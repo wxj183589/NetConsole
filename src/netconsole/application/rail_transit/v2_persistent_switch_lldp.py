@@ -329,6 +329,26 @@ class NativeSwitchLldpParseFailure(ValueError):
     """Verified durable Raw cannot be interpreted as a complete known LLDP table."""
 
 
+def _read_verified_switch_lldp_pair(root, site, held: ExitStack, approval: ApprovedSwitchLldpProjection) -> tuple[bytes, int]:
+    """Read the existing native Raw pair while its original identities remain pinned."""
+    folder = _pin_switch_lldp_folder(root, site, approval, held)
+    raw, raw_id = _pin_raw_object(root, folder / "1.raw", held)
+    index, index_id = _pin_raw_object(root, folder / "1.receipt", held)
+    if (raw_id, index_id) != (approval.raw_file_id, approval.receipt_file_id):
+        raise ValueError("Switch LLDP native Raw identities differ from approval")
+    payload = root.api.read_snapshot(raw, root.api.snapshot_length(raw, _RAW_LIMIT))
+    receipt = root.api.read_snapshot(index, root.api.snapshot_length(index, _RECEIPT_LIMIT))
+    if not payload or sha256(receipt).hexdigest() != approval.receipt_sha256:
+        raise ValueError("Switch LLDP native Raw receipt is empty or unapproved")
+    metadata = json.loads(receipt)
+    stamp = require_id(metadata.get("observed_at_ns") if type(metadata) is dict else None)
+    if (approval.observed_at_ns is not None and stamp != approval.observed_at_ns) or receipt != _switch_lldp_receipt(
+        approval.request, approval.approved_address, approval.session_id, payload, stamp, vendor=approval.vendor,
+    ):
+        raise ValueError("Switch LLDP Raw bytes, timestamp or integer scope do not match receipt")
+    return payload, stamp
+
+
 def publish_native_switch_lldp(
     approval: ApprovedSwitchLldpProjection, *, admission: CollectionAdmission | None = None,
 ) -> int:
@@ -350,19 +370,7 @@ def publish_native_switch_lldp(
         ) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
             raise PermissionError("Switch LLDP native root or current target differs from approval")
 
-        folder = _pin_switch_lldp_folder(root, site, approval, held)
-        raw, raw_id = _pin_raw_object(root, folder / "1.raw", held)
-        index, index_id = _pin_raw_object(root, folder / "1.receipt", held)
-        if (raw_id, index_id) != (approval.raw_file_id, approval.receipt_file_id):
-            raise ValueError("Switch LLDP native Raw identities differ from approval")
-        payload = root.api.read_snapshot(raw, root.api.snapshot_length(raw, _RAW_LIMIT))
-        receipt = root.api.read_snapshot(index, root.api.snapshot_length(index, _RECEIPT_LIMIT))
-        if not payload or sha256(receipt).hexdigest() != approval.receipt_sha256:
-            raise ValueError("Switch LLDP native Raw receipt is empty or unapproved")
-        metadata = json.loads(receipt)
-        stamp = require_id(metadata.get("observed_at_ns") if type(metadata) is dict else None)
-        if (approval.observed_at_ns is not None and stamp != approval.observed_at_ns) or receipt != _switch_lldp_receipt(request, approval.approved_address, approval.session_id, payload, stamp, vendor=approval.vendor):
-            raise ValueError("Switch LLDP Raw bytes, timestamp or integer scope do not match receipt")
+        payload, stamp = _read_verified_switch_lldp_pair(root, site, held, approval)
         try:
             rows = _verified_switch_lldp_raw(payload, approval.vendor)
             if len(rows) > 1000:

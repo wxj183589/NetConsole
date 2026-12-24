@@ -8,6 +8,7 @@ import json
 from sqlite3 import DatabaseError
 from threading import Event, Lock
 from time import time_ns
+from typing import Literal
 
 from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
@@ -16,7 +17,7 @@ from netconsole.application.rail_transit.v2_integer_persistent_collector_lease i
 )
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.application.rail_transit.v2_persistent_switch_lldp import (
-    ApprovedSwitchLldpSlot, IntegerTracksideSwitchRequest, NativeSwitchLldpParseFailure,
+    ApprovedSwitchLldpProjection, ApprovedSwitchLldpSlot, IntegerTracksideSwitchRequest, NativeSwitchLldpParseFailure,
     capture_native_switch_lldp, publish_native_switch_lldp,
 )
 from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import _create_file
@@ -29,7 +30,7 @@ from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSamp
 from netconsole.core.v2_integer_identity import decode_id, encode_id
 from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment, TrustedV2CatalogEnrollment
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    _read_completed_raw_binding, admit_collection_task, finish_collection_task, read_collection_history_task,
+    CollectionAdmission, _read_completed_raw_binding, admit_collection_task, finish_collection_task, read_collection_history_task,
     transition_collection_task,
 )
 from netconsole.repositories.v2_persistent_switch_lldp import read_switch_lldp_current
@@ -68,6 +69,17 @@ class _Grant:
             slot.reservation.enrollment.approved_root_file_id, slot.reservation.guard_file_id, slot.static_file_id,
             slot.dynamic_file_id, slot.raw_directory_id, slot.raw_file_id, slot.receipt_file_id,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingLldpIndex:
+    """One original admission and its sealed witness after confirmed native SSH exit."""
+
+    admission: CollectionAdmission
+    index_ids: tuple[str, str]
+    witness: ApprovedSwitchLldpProjection
+    outcome: Literal["RAW_ONLY", "CANCELLED"]
+    reason: Literal["parse_failed", "not_published", "cancelled"]
 
 
 @contextmanager
@@ -133,6 +145,7 @@ class ProductSwitchLldpOwner:
         self._exit_probe = None
         self._last_task_id: int | None = None
         self._readback: ExactFiniteCollectionReadback | None = None
+        self._pending_index: _PendingLldpIndex | None = None
 
     @property
     def live_static_enrollment(self):
@@ -317,6 +330,7 @@ class ProductSwitchLldpOwner:
                     transition_collection_task(task_site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
                     transition_collection_task(task_site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
                 witness = None
+                native_closed = False
                 try:
                     self._claim(grant, evidence)
                     if self._session is not None:
@@ -328,6 +342,7 @@ class ProductSwitchLldpOwner:
                                 budget=self._budget, sample=self._sample, stop=self._stop,
                             ) as session:
                                 witness = self._capture(session)
+                            native_closed = True
                         except HostFitApSshCloseUnconfirmed:
                             self._close_unconfirmed = True
                             raise
@@ -360,16 +375,22 @@ class ProductSwitchLldpOwner:
                             result = {**result, "status": "observed", "count": count}
                             outcome = "OBSERVED"
                     if outcome != "OBSERVED":
-                        with _reserve_persistent_v2_collector(
-                            grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id,
-                        ) as task_site:
-                            finish_collection_task(
-                                task_site, admission, outcome=outcome, error_code=reason,
-                                raw_receipt_sha256=witness.receipt_sha256, raw_file_id=grant.slot.raw_file_id,
-                                receipt_file_id=grant.slot.receipt_file_id,
-                                raw_locator=f"switch_lldp/session-{grant.slot.session_id}/1.raw",
-                                observed_at_ns=witness.observed_at_ns,
-                            )
+                        try:
+                            with _reserve_persistent_v2_collector(
+                                grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id,
+                            ) as task_site:
+                                finish_collection_task(
+                                    task_site, admission, outcome=outcome, error_code=reason,
+                                    raw_receipt_sha256=witness.receipt_sha256, raw_file_id=grant.slot.raw_file_id,
+                                    receipt_file_id=grant.slot.receipt_file_id,
+                                    raw_locator=f"switch_lldp/session-{grant.slot.session_id}/1.raw",
+                                    observed_at_ns=witness.observed_at_ns,
+                                )
+                        except (OSError, ValueError, RuntimeError, DatabaseError):
+                            if (native_closed and isinstance(self._credential_provider, PendingSwitchLldpCredential)
+                                    and type(witness) is ApprovedSwitchLldpProjection and witness.observed_at_ns is not None):
+                                self._pending_index = _PendingLldpIndex(admission, index_ids, witness, outcome, reason)
+                            raise
                     self._readback = ExactFiniteCollectionReadback(
                         admission, index_ids, outcome, result["count"], witness.receipt_sha256,
                         grant.slot.raw_directory_id, grant.slot.raw_file_id, grant.slot.receipt_file_id,

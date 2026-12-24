@@ -426,7 +426,8 @@ def test_zte_first_read_timeout_is_not_swallowed():
         raw._capture_zte_lldp(Unavailable(), ResourceBudget(), lambda: ResourceSample(disk_free_bytes=1<<40), Event())
 
 
-def test_native_lldp_cold_current_preserves_last_confirmed_projection(ordinary,monkeypatch):
+@pytest.mark.parametrize("interruption", ["observed_only", "both_writes_locked", "cancelled_write_locked", "fallback_postcommit"])
+def test_native_lldp_cold_current_preserves_last_confirmed_projection(ordinary,monkeypatch,interruption):
     from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task,read_collection_raw_evidence
     f=ordinary;site=f.site
     device=site.register_device("Switch at interruption",kind="switch")
@@ -441,10 +442,20 @@ def test_native_lldp_cold_current_preserves_last_confirmed_projection(ordinary,m
     class Host:
         host="192.0.2.81"
         def send_command_timing(self,command,**kw):return (_HEADER+_ROW+_END).decode()
+    locked = None
+    lock_on_exit = False
+    exits = []
     @contextmanager
     def session(slot,*,credential_provider,**kw):
+        nonlocal locked
         assert credential_provider(slot).slot==slot and kw["vendor"]=="H3C"
         yield Host()
+        exits.append(slot.session_id)
+        if lock_on_exit and interruption!="fallback_postcommit":
+            locked=sqlite3.connect(site.directory/"tasks.sqlite3",check_same_thread=False)
+            locked.execute("BEGIN IMMEDIATE")
+            if interruption=="cancelled_write_locked":
+                owner.exact_dispatch_owner(device,address,"c"*32)._stop.set()
     monkeypatch.setattr(fixed,"open_native_switch_ssh_session",session)
     @contextmanager
     def live_scope(enrollment,**kwargs):
@@ -502,15 +513,93 @@ def test_native_lldp_cold_current_preserves_last_confirmed_projection(ordinary,m
             commit(db,active_site,task,**fields)
             if fields["outcome"]=="OBSERVED":
                 raise sqlite3.OperationalError("injected interruption before atomic LLDP commit")
-        monkeypatch.setattr(collection_tasks,"_commit_collection_finish",fail_before_commit)
+        attempted=[]
+        original_finish=fixed.finish_collection_task
+        original_publish=fixed.publish_native_switch_lldp
+        def attempt_publish(*args,**kwargs):
+            attempted.append("OBSERVED")
+            return original_publish(*args,**kwargs)
+        def attempt_finish(*args,**kwargs):
+            attempted.append(kwargs["outcome"])
+            result=original_finish(*args,**kwargs)
+            if interruption=="fallback_postcommit" and kwargs["outcome"]=="RAW_ONLY":
+                raise OSError("injected failure after fallback COMMIT")
+            return result
+        if interruption in {"observed_only", "fallback_postcommit"}:
+            monkeypatch.setattr(collection_tasks,"_commit_collection_finish",fail_before_commit)
+        if interruption!="observed_only":
+            monkeypatch.setattr(fixed,"publish_native_switch_lldp",attempt_publish)
+            monkeypatch.setattr(fixed,"finish_collection_task",attempt_finish)
+            lock_on_exit=True
         prepare(owner,"c"*32)
-        failed=client.post(path+"/collect",params=params,headers=headers|{"x-netconsole-switch-request":"c"*32})
-        assert failed.status_code==200 and failed.json()["status"]=="raw_only",failed.text
-        failed_task=int(failed.json()["task_id"])
+        exact_headers=headers|{"x-netconsole-switch-request":"c"*32}
+        expected_outcome="CANCELLED" if interruption=="cancelled_write_locked" else "RAW_ONLY"
+        try:
+            failed=client.post(path+"/collect",params=params,headers=exact_headers)
+            if interruption=="observed_only":
+                assert failed.status_code==200 and failed.json()["status"]=="raw_only",failed.text
+                failed_task=int(failed.json()["task_id"])
+            else:
+                from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
+                assert failed.status_code==503,failed.text
+                assert attempted==(["CANCELLED"] if interruption=="cancelled_write_locked" else ["OBSERVED","RAW_ONLY"])
+                exact_owner=owner.exact_dispatch_owner(device,address,"c"*32)
+                failed_task=exact_owner.last_task_id
+                session_id=exact_owner._drain_admission().session_id
+                assert exits[-1]==session_id
+                folder=site.directory/"raw"/"switch_lldp"/f"session-{session_id}"
+                pair=tuple((folder/name).read_bytes() for name in ("1.raw","1.receipt"))
+                assert pair[0]==_HEADER+_ROW+_END and pair[1]
+                recover=path+"/collect/recover"
+                assert client.post(recover,params=params,headers=headers).status_code==403
+                assert client.post(recover,params=params|{"address_id":str(address+1)},headers=exact_headers).status_code==403
+                stopped=client.post(path+"/collect/stop",params=params,headers=exact_headers)
+                assert stopped.status_code==202 and stopped.json()["drain"]=="DRAIN_PENDING"
+                assert not exact_owner.shutdown_drained
+                with pytest.raises(RuntimeError,match="prepared-owner budget"):
+                    prepare(owner,"e"*32)
+                assert client.get(path,params=params,headers=headers).status_code==503
+                with f.runtime.hold_site() as (native_site,_,__):
+                    status=read_collection_task(native_site,failed_task)
+                    indexed=read_collection_history_task(native_site,failed_task)
+                    if interruption=="fallback_postcommit":
+                        assert status.state=="RAW_ONLY" and indexed.outcome=="RAW_ONLY"
+                    else:
+                        assert status.state=="RUNNING" and indexed is None
+                if interruption!="fallback_postcommit":
+                    assert client.post(recover,params=params,headers=exact_headers).json()["status"]=="unconfirmed"
+                assert tuple((folder/name).read_bytes() for name in ("1.raw","1.receipt"))==pair
+        finally:
+            lock_on_exit=False
+            if locked is not None:
+                locked.close()
+        if interruption!="observed_only":
+            candidate=folder/"1.raw"
+            candidate.write_bytes(pair[0]+b"tampered fixture")
+            try:
+                assert client.post(recover,params=params,headers=exact_headers).json()["status"]=="unconfirmed"
+            finally:
+                candidate.write_bytes(pair[0])
+            def reject_another_write(*args,**kwargs):
+                pytest.fail("exact retry must not rewrite an already indexed outcome")
+            if interruption=="fallback_postcommit":
+                from netconsole.backend import v2_product_runtime_switch_lldp as runtime_lldp
+                monkeypatch.setattr(runtime_lldp,"finish_collection_task",reject_another_write)
+            assert client.post(recover,params=params,headers=exact_headers).json()["status"]=="drained"
+            from netconsole.backend import v2_product_runtime_switch_lldp as runtime_lldp
+            monkeypatch.setattr(runtime_lldp,"finish_collection_task",reject_another_write)
+            monkeypatch.setattr(fixed,"finish_collection_task",reject_another_write)
+            assert client.post(recover,params=params,headers=exact_headers).json()["status"]=="drained"
+            monkeypatch.setattr(runtime_lldp,"finish_collection_task",original_finish)
+            monkeypatch.setattr(fixed,"finish_collection_task",original_finish)
+            assert len(exits)==2
         with f.runtime.hold_site() as (native_site,_,__):
-            assert read_collection_task(native_site,failed_task).state=="RAW_ONLY"
+            assert read_collection_task(native_site,failed_task).state==expected_outcome
             retained=read_collection_raw_evidence(native_site,failed_task)
-            assert retained[0].outcome=="RAW_ONLY" and retained[1]
+            assert retained[0].outcome==expected_outcome and retained[0].fact_count is None and retained[1]
+            if interruption!="observed_only":
+                assert retained[1:]==pair
+                assert retained[0].observed_at_ns==json.loads(pair[1])["observed_at_ns"]
         with closing(site._open("dynamic")) as db:
             assert db.execute("SELECT evidence FROM switch_lldp_current WHERE device_id=? AND address_id=?",(device,address)).fetchone()==(prior[0].raw_receipt_sha256,)
     reopened=admission.ProductRuntimeAdmission(f.runtime._selection,f.runtime._receipt,"d"*32)

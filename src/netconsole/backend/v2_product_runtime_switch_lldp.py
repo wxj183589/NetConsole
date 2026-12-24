@@ -2,22 +2,23 @@
 from contextlib import closing, contextmanager
 from hashlib import sha256
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from sqlite3 import DatabaseError
 
 from netconsole.application.rail_transit.v2_persistent_switch_lldp import (
-    ApprovedSwitchLldpSlot, _switch_lldp_receipt, _verified_switch_lldp_raw, _RAW_LIMIT, _RECEIPT_LIMIT,
+    ApprovedSwitchLldpSlot, _read_verified_switch_lldp_pair, _switch_lldp_receipt, _verified_switch_lldp_raw, _RAW_LIMIT, _RECEIPT_LIMIT,
 )
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.application.rail_transit.v2_integer_trackside_switch import IntegerTracksideSwitchRequest, _read_current_switch_address
 from netconsole.backend.v2_product_switch_lldp_approval import ProductSwitchLldpOwner
+from netconsole.backend.v2_product_finite_collection_readback import ExactFiniteCollectionReadback, read_exact_finite_collection
 from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator, BoundedSwitchPreparations
 from netconsole.backend.v2_product_fit_ap_credentials import PendingSwitchLldpCredential
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
 from netconsole.core.v2_integer_identity import encode_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task,
-    read_collection_history, _read_completed_raw_binding,
+    read_collection_history, read_collection_history_task, _read_completed_raw_binding,
 )
 from netconsole.repositories.v2_persistent_switch_lldp import _qualify, _READ, read_switch_lldp_current, _lldp_transaction_guard
 from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target, preview_runtime_target
@@ -41,6 +42,7 @@ class RuntimeSwitchLldpOwner(RuntimeFiniteSshDrainOwner, ProductSwitchLldpOwner)
     def __init__(self, runtime, binding, *, budget, sample):
         self._runtime_admission, self._runtime_binding = runtime, binding
         self._cancelled_unstarted = False
+        self._index_recovered_at: int | None = None
         self._initialize_runtime_drain()
         super().__init__(runtime._selection, runtime._receipt, runtime.launch_id,
                          credential_provider=PendingSwitchLldpCredential(runtime.launch_id, binding.slot),
@@ -93,6 +95,91 @@ class RuntimeSwitchLldpOwner(RuntimeFiniteSshDrainOwner, ProductSwitchLldpOwner)
     def _claim(self, grant, evidence):
         if grant != self._runtime_binding or evidence is not None:
             raise PermissionError("runtime LLDP durable dispatch changed")
+
+    @property
+    def index_recovery_pending(self):
+        return self._pending_index is not None
+
+    @property
+    def shutdown_drained(self):
+        return super().shutdown_drained and not self.index_recovery_pending
+
+    def recover_pending_index(self) -> bool | None:
+        """Explicit original-dispatch repair; never run from native drain or prepare."""
+        if not self._runtime_capture_lock.acquire(blocking=False):
+            return False
+        try:
+            if not self._lock.acquire(blocking=False):
+                return False
+            try:
+                pending, recovered_at = self._pending_index, self._index_recovered_at
+                if pending is None and recovered_at is None:
+                    return None
+                if self._close_unconfirmed or self._parked_guard is not None:
+                    return False
+                runtime = self._runtime_admission
+                with (
+                    self._hold_grant(self._selection, self._receipt, self._grant.launch) as grant,
+                    runtime.hold_site() as (site, root, held),
+                    runtime.hold_local_source(site),
+                    site.transaction_guard(),
+                ):
+                    if pending is not None:
+                        witness = pending.witness
+                        slot = grant.slot
+                        if ((pending.admission, pending.index_ids) != (grant.admission, self._expected_index_ids())
+                                or witness != replace(
+                                    witness, reservation=slot.reservation, request=slot.request,
+                                    approved_address=slot.approved_address, session_id=slot.session_id,
+                                    static_file_id=slot.static_file_id, dynamic_file_id=slot.dynamic_file_id,
+                                    vendor=slot.vendor, raw_directory_id=slot.raw_directory_id,
+                                    raw_file_id=slot.raw_file_id, receipt_file_id=slot.receipt_file_id,
+                                )):
+                            return False
+                        _, recovered_at = _read_verified_switch_lldp_pair(root, site, held, witness)
+                        item = pending.admission
+                        proof = ExactFiniteCollectionReadback(
+                            item, pending.index_ids, pending.outcome, None, witness.receipt_sha256,
+                            witness.raw_directory_id, witness.raw_file_id, witness.receipt_file_id,
+                            f"switch_lldp/session-{item.session_id}/1.raw",
+                        )
+                        status = read_collection_task(site, item.task_id)
+                        if status is None or (status.session_id, status.operation) != (item.session_id, item.operation):
+                            return False
+                        if status.state == "RUNNING":
+                            if (status.outcome, status.fact_count, status.completed_at_ns) != (None, None, None):
+                                return False
+                            if read_collection_history_task(site, item.task_id) is not None:
+                                return False
+                            finish_collection_task(
+                                site, item, outcome=pending.outcome, error_code=pending.reason,
+                                raw_receipt_sha256=proof.receipt_sha256, raw_file_id=proof.raw_file_id,
+                                receipt_file_id=proof.receipt_file_id, raw_locator=proof.raw_locator,
+                                observed_at_ns=recovered_at,
+                            )
+                    else:
+                        proof = self._readback
+                    if proof is None:
+                        return False
+                    verified = read_exact_finite_collection(root, site, held, proof=proof, forbidden_ids=grant.data_ids)
+                    if verified.item.observed_at_ns != recovered_at:
+                        return False
+                    item = verified.item
+                    exact = _read_completed_raw_binding(
+                        site, operation=item.operation, locator=item.raw_locator, source_id=item.source_id,
+                        generation_id=item.generation_id, device_id=item.device_id, address_id=item.address_id,
+                        role=item.role, fact_count=None, receipt_sha256=proof.receipt_sha256,
+                        allow_raw_only=proof.outcome == "RAW_ONLY", allow_cancelled=proof.outcome == "CANCELLED",
+                    )
+                    if exact != item:
+                        return False
+                self._readback, self._index_recovered_at = proof, recovered_at
+                self._pending_index = None
+                return True
+            finally:
+                self._lock.release()
+        finally:
+            self._runtime_capture_lock.release()
 
     @property
     def unattended_state(self):
@@ -179,6 +266,21 @@ def _verify_native_lldp_current(site,root,held,row,target):
 class ProductRuntimeSwitchLldpCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshDrainCoordinator, ProductRuntimeFiniteCoordinator):
     operations = frozenset({"SWITCH_LLDP"})
 
+    def _is_live(self, item):
+        return super()._is_live(item) or item.owner.index_recovery_pending
+
+    def recover_exact(self, device_id, address_id, dispatch_id):
+        owner = self.exact_dispatch_owner(device_id, address_id, dispatch_id)
+        confirmed = owner.recover_pending_index()
+        return super().recover_exact(device_id, address_id, dispatch_id) if confirmed is None else confirmed
+
+    def cancel_exact_task(self, scheduler, task_id, session_id):
+        owner = self._task_owner(task_id, session_id).owner
+        result = super().cancel_exact_task(scheduler, task_id, session_id)
+        if owner.index_recovery_pending:
+            return {**result, "drain": "DRAIN_PENDING"}
+        return result
+
     def control_snapshot(self,scheduler):
         current=self._current_switch_items()
         if not current:
@@ -243,7 +345,7 @@ class ProductRuntimeSwitchLldpCoordinator(BoundedSwitchPreparations, RuntimeFini
     def read_current(self, *, device_id, address_id, limit, cursor):
         with self._lock:
             latest = self._latest(device_id, address_id)
-        if latest and latest.unattended_state in {"BUSY", "DRAIN_UNCONFIRMED"}:
+        if latest and (latest.unattended_state in {"BUSY", "DRAIN_UNCONFIRMED"} or latest.index_recovery_pending):
             raise RuntimeError("runtime LLDP Current waits for confirmed drain")
         from netconsole.backend.v2_product_local_source import hold_profile
         from netconsole.repositories.v2_persistent_collector_source import read_local_source_identity
