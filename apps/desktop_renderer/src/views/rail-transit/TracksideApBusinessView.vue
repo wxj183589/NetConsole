@@ -253,9 +253,18 @@ const nativeOpticalFilter = ref<NativeTracksideRow['ap_optical_state'] | ''>('')
 const nativeAssociationFilter = ref<NativeTracksideRow['association_state'] | ''>('')
 const nativeReportedDraft = ref('')
 const nativeReportedQuery = ref('')
+const nativeThresholdDraft = ref('-13.99')
+const nativeThresholdApplied = ref<number>()
+const nativeAnomalyOnly=ref(false)
+const nativeThresholdError=ref('')
+function applyNativeThreshold():void {
+  const value=nativeThresholdDraft.value.trim()
+  if(!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value)||!Number.isFinite(Number(value))){nativeThresholdError.value='请输入有限的 dBm 收光阈值';return}
+  nativeThresholdError.value='';nativeThresholdApplied.value=Number(value);queryNativeEvidence()
+}
 const nativeEvidenceCounts = computed(() => countTracksidePageEvidence(nativePage.value?.items || []))
 const nativeVisibleRows = computed(() => nativePage.value?.items || [])
-const nativeEvidenceFiltered = computed(() => !!(nativeOpticalFilter.value || nativeAssociationFilter.value || nativeReportedQuery.value))
+const nativeEvidenceFiltered = computed(() => !!(nativeOpticalFilter.value || nativeAssociationFilter.value || nativeReportedQuery.value || nativeAnomalyOnly.value))
 // Keep an explicit bounded basket across pages/station filters. The
 // normal runtime admission must receive only these exact checked identities;
 // selecting a station filter never silently authorizes every matching AP.
@@ -728,14 +737,14 @@ const nativeDraft = reactive({ apName: '', station: '', includeDescendants: fals
 const nativeApplied = ref<TracksideApFilters>({ apName: '', station: '' })
 const nativeWorkbookBusy=ref(false)
 const nativeWorkbookAvailable=computed(()=>!!nativeScope.value&&getRuntimeConfig().v2LocalSshConfiguration===true)
-const nativeWorkbookFiltered=computed(()=>!!(nativeReportedQuery.value||nativeApplied.value.apName||nativeApplied.value.station||nativeApplied.value.stationId!==undefined||nativeApplied.value.organizationId!==undefined))
+const nativeWorkbookFiltered=computed(()=>!!(nativeAnomalyOnly.value||nativeReportedQuery.value||nativeApplied.value.apName||nativeApplied.value.station||nativeApplied.value.stationId!==undefined||nativeApplied.value.organizationId!==undefined))
 async function exportNativeCurrentWorkbook(mode:'visible'|'selected'|'filtered'){
   const scope=nativeScope.value,key=nativeScopeKey.value
   if(!scope||!nativeWorkbookAvailable.value||nativeWorkbookBusy.value||nativeLoading.value)return
   try{
     const query=tracksideApWorkbookQuery(scope,mode==='filtered'?{filters:{...nativeApplied.value},opticalState:nativeOpticalFilter.value||undefined,
-      associationState:nativeAssociationFilter.value||undefined,reportedQuery:nativeReportedQuery.value||undefined}:
-      {ids:(mode==='visible'?nativeVisibleRows.value:nativeSelectedApRows.value).map(row=>row.fit_ap_id)})
+      associationState:nativeAssociationFilter.value||undefined,reportedQuery:nativeReportedQuery.value||undefined,rxThresholdDbm:nativeThresholdApplied.value,opticalAnomalyOnly:nativeAnomalyOnly.value||undefined}:
+      {ids:(mode==='visible'?nativeVisibleRows.value:nativeSelectedApRows.value).map(row=>row.fit_ap_id),rxThresholdDbm:nativeThresholdApplied.value})
     nativeWorkbookBusy.value=true
     const result=await downloadBackendResource({apiPath:'/api/v2/integer/catalog/trackside-ap/export',query,
       suggestedName:'NetConsole-V2-轨旁AP-'+exportTimestamp()+'.xlsx',filters:[{name:'Excel 工作簿',extensions:['xlsx']}]})
@@ -1380,6 +1389,7 @@ function invalidateNative(clearFilters = false): void {
     nativeOrganizationNavigationError.value = ''
     nativeOpticalFilter.value = nativeAssociationFilter.value = ''
     nativeReportedDraft.value = nativeReportedQuery.value = ''
+    nativeThresholdDraft.value='-13.99';nativeThresholdApplied.value=undefined;nativeAnomalyOnly.value=false;nativeThresholdError.value=''
     nativeApplied.value = { apName: '', station: '' }
     nativeStationOptions.value = []
     nativeStationsIncomplete.value = false
@@ -1424,7 +1434,7 @@ async function loadNativeRows(cursors: (number | string | undefined)[] = [undefi
   try {
     const result = await getTracksideApBusinessPage(scope, {
       after: cursors[cursors.length - 1], ...nativeApplied.value,
-      opticalState:nativeOpticalFilter.value||undefined,associationState:nativeAssociationFilter.value||undefined,reportedQuery:nativeReportedQuery.value||undefined,
+      opticalState:nativeOpticalFilter.value||undefined,associationState:nativeAssociationFilter.value||undefined,reportedQuery:nativeReportedQuery.value||undefined,rxThresholdDbm:nativeThresholdApplied.value,opticalAnomalyOnly:nativeAnomalyOnly.value||undefined,
       signal: current.signal,
     })
     if (current.signal.aborted || nativeRowsController !== current || key !== nativeScopeKey.value) return
@@ -2884,7 +2894,12 @@ onBeforeUnmount(() => {
         <span class="work-scope-filter-hint">按已登记直属组织筛选；包含子组织仅使用已登记父子关系，不按区间端点推断归属。</span>
         <span v-if="nativeStationsIncomplete" class="work-scope-filter-hint">组织列表可能未完整加载，也可输入站点完整名称（同名将全部匹配）。</span>
         <el-input v-model="nativeReportedDraft" maxlength="200" clearable placeholder="已核证交换机/接口/MAC（全局）" :disabled="!nativeScope || nativeLoading" @keyup.enter="queryNative" />
-        <span class="work-scope-filter-hint">交换机、接口、MAC 检索仅匹配已核证的 LLDP 报告；光衰阈值异常判定尚未接管。</span>
+        <span class="work-scope-filter-hint">交换机、接口、MAC 检索仅匹配已核证的 LLDP 报告。</span>
+        <el-input v-model="nativeThresholdDraft" placeholder="本次收光阈值（dBm）" :disabled="!nativeScope || nativeLoading" @keyup.enter="applyNativeThreshold" />
+        <el-button :disabled="!nativeScope || nativeLoading" @click="applyNativeThreshold">应用收光阈值</el-button>
+        <el-checkbox v-model="nativeAnomalyOnly" :disabled="nativeThresholdApplied===undefined || nativeLoading" @change="queryNativeEvidence">仅显示低于阈值的 AP（跨页）</el-checkbox>
+        <span class="work-scope-filter-hint">{{ nativeThresholdApplied===undefined ? '尚未应用阈值；建议值 -13.99 dBm。' : '本次业务阈值 ' + nativeThresholdApplied + ' dBm。' }} 只判定已核实收光，AP 与交换机观测分别保留；未知不视为正常或异常，不修改全局设置；本页导出携带本次阈值，文件菜单的全局导出独立。</span>
+        <el-alert v-if="nativeThresholdError" :title="nativeThresholdError" type="warning" :closable="false" />
         <el-select v-model="nativeOpticalFilter" clearable placeholder="AP 光衰观测（跨页）" :disabled="!nativeScope || nativeLoading" @change="queryNativeEvidence">
           <el-option v-for="(label, state) in TRACKSIDE_OPTICAL_EVIDENCE_LABELS" :key="state" :label="label" :value="state" />
         </el-select>

@@ -9,7 +9,7 @@ from openpyxl.styles import Font
 from netconsole.application.rail_transit.v2_static_catalog_publish import _publish_approved_export_bytes
 from netconsole.core.v2_integer_identity import decode_id, require_id
 from netconsole.repositories.v2_persistent_trackside_ap import (iter_trackside_ap_snapshot_pages,
-    matches_trackside_ap_evidence, validate_trackside_ap_evidence_filters)
+    matches_trackside_ap_evidence, validate_trackside_ap_evidence_filters, validate_trackside_ap_rx_evaluation)
 from netconsole.services.excel_autosize import apply_worksheet_autofit
 from netconsole.storage.v2_persistent_bootstrap import HeldPrivateWindowsDirectory
 
@@ -53,13 +53,15 @@ def _append_business(sheet, row):
         # marked unknown. Timestamp stays exact Unix ns text.
         if value is None and field not in {"switch_rx_power", "ap_rx_power"}:
             value = "未知"
+        if field in {"switch_optical_status","ap_optical_status"} and value in {"normal","abnormal"}:
+            value="低于阈值" if value=="abnormal" else "阈值内"
         fields.append(value)
     _append_literal(sheet, fields)
 
 
 def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=None, station_id=None,
                                organization_id=None, include_descendants=False, selected_ids=(),
-                               optical_state=None, association_state=None, reported_query=None) -> TracksideApWorkbook:
+                               optical_state=None, association_state=None, reported_query=None,rx_threshold_dbm=None,optical_anomaly_only=False) -> TracksideApWorkbook:
     """Read all bounded pages only with a closed full native Catalog lease.
 
     The caller's read-only native share pins must remain held across all
@@ -74,8 +76,9 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
     ):
         raise PermissionError("trackside AP workbook requires a closed exact site Catalog")
     validate_trackside_ap_evidence_filters(optical_state, association_state, reported_query)
-    bounded_scope = any(value is not None for value in (ap_name,station,station_id,organization_id,reported_query))
-    evidence_filtered = optical_state is not None or association_state is not None or reported_query is not None
+    validate_trackside_ap_rx_evaluation(rx_threshold_dbm,optical_anomaly_only)
+    bounded_scope = any(value is not None for value in (ap_name,station,station_id,organization_id,reported_query)) or optical_anomaly_only
+    evidence_filtered = optical_state is not None or association_state is not None or reported_query is not None or optical_anomaly_only
     if selected_ids and (bounded_scope or evidence_filtered):
         raise ValueError("explicit AP selection cannot be mixed with filters")
     if evidence_filtered and not bounded_scope:
@@ -95,7 +98,7 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
         total, scanned, cursor, zero_count = 0, 0, None, None
         actual=set()
         for page in iter_trackside_ap_snapshot_pages(site,ap_name=ap_name,station=station,station_id=station_id,
-                organization_id=organization_id,include_descendants=include_descendants,selected_ids=selected_ids):
+                organization_id=organization_id,include_descendants=include_descendants,selected_ids=selected_ids,rx_threshold_dbm=rx_threshold_dbm):
             if not site.active():
                 raise PermissionError("trackside AP Catalog closed during export")
             if page["facts_status"] != "available" or page["verified_zero_switch_observations"] is None:
@@ -115,7 +118,7 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
                 if scanned > _MAX_ROWS:
                     raise ValueError("trackside AP full export exceeds bounded row limit")
                 actual.add(ap_id)
-                if not matches_trackside_ap_evidence(row,optical_state,association_state,reported_query):
+                if not matches_trackside_ap_evidence(row,optical_state,association_state,reported_query,optical_anomaly_only):
                     continue
                 total += 1
                 _append_business(business, row)
@@ -141,6 +144,7 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
             ("已核查范围内 AP 数", scanned),
             ("AP光衰观测状态筛选", optical_state or "全部"), ("LLDP关联状态筛选", association_state or "全部"),
             ("已核证交换机/接口/MAC检索",reported_query),
+            ("本次业务收光阈值（dBm）",rx_threshold_dbm),("仅收光低于阈值","是" if optical_anomaly_only else "否"),
             ("已验证零邻居交换机管理地址观测数", zero_count),
             ("导出范围", scope_description),
             ("AP名称筛选",ap_name),("站点名称筛选",station),("站点/组织整数编号",str(station_id or organization_id) if station_id or organization_id else None),
@@ -150,7 +154,7 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
             ("关联证据", "仅接受唯一 LLDP 报告管理 IP；重复或未核实关系不推断。MAC 为报告值。"),
             ("交换机厂商", "仅来自唯一已关联交换机的用户确认 Static 档案，不由协议/光衰推断；该时间不计入业务更新时间。"),
             ("交换机端口证据", "链路及收光仅为同一已核实 LLDP 关联交换机、管理地址及端口的独立观测；不代表 AP 在线。"),
-            ("完整范围限制", "不含尚未实现的阈值判定或 AP 在线率；未知不等于失败。"),
+            ("完整范围限制", "本次指定阈值仅按已核实收光进行业务判定，未指定则不判定；不含 AP 实时在线率，未知不等于失败。"),
         ):
             _append_literal(notes, [key, value])
         for sheet in workbook.worksheets:

@@ -765,6 +765,45 @@ describe('TracksideApBusinessView mounted behavior', () => {
     wrapper.unmount()
   })
 
+  it('applies an explicit optical threshold and exports only globally matched measured anomalies',async()=>{
+    const a={siteId:'9007199254740993',launchId:'a'.repeat(32)}
+    platformMocks.hostType='electron';platformMocks.v2LocalSshConfiguration=true;platformMocks.runtimeBinding=a
+    setSiteContextMode('v2-product');setActiveSiteContext({site_id:a.siteId,revision:a.launchId})
+    const row:NativeRow={fit_ap_id:31,ac_id:null,planning_state:'not_recorded',association_state:'not_observed',ap_optical_state:'observed',
+      lldp_observed_at_ns:null,ap_optical_observed_at_ns:'101',site:'TEST station',device_name:null,switch_vendor:null,
+      interface_name:null,link_status:null,ap_mac:null,ap_name:'TEST low AP',switch_rx_power:null,switch_optical_status:null,
+      ap_rx_power:-14.1,ap_optical_status:null,updated_at:'101'}
+    const observed={site_id:a.siteId,launch_id:a.launchId,items:[row],next_cursor:null,facts_status:'available' as const,
+      verified_zero_switch_observations:0}
+    nativeApi.getTracksideApBusinessPage.mockImplementation(async(_scope,options)=>options.rxThresholdDbm===undefined?observed:
+      {...observed,rx_threshold_dbm:options.rxThresholdDbm,scanned_count:options.opticalAnomalyOnly?85:undefined,
+        items:[{...row,ap_optical_status:'abnormal'}]})
+    nativeApi.getTracksideApInventorySummary.mockResolvedValue({site_id:a.siteId,launch_id:a.launchId,
+      inventory_count:85,planned_count:0,assigned_station_count:0,linked_ac_count:0})
+    const wrapper=await mountView()
+    const field=wrapper.get('input[placeholder="本次收光阈值（dBm）"]')
+    expect(nativeApi.getTracksideApBusinessPage.mock.lastCall?.[1].rxThresholdDbm).toBeUndefined()
+    await field.setValue('-13.99')
+    await buttons(wrapper,'应用收光阈值')[0].trigger('click')
+    await flushPromises()
+    expect(nativeApi.getTracksideApBusinessPage.mock.lastCall?.[1]).toMatchObject({rxThresholdDbm:-13.99})
+    const table=wrapper.getComponent(NcDataTableStub)
+    const data=table.props('data') as NativeRow[]
+    expect(data[0].ap_optical_status).toBe('abnormal')
+    expect(data[0].switch_optical_status).toBeNull()
+    const label=wrapper.findAll('label').find(item=>item.text().includes('仅显示低于阈值的 AP'))
+    expect(label).toBeDefined()
+    await label!.get('input').setValue(true)
+    await flushPromises()
+    expect(nativeApi.getTracksideApBusinessPage.mock.lastCall?.[1]).toMatchObject({rxThresholdDbm:-13.99,opticalAnomalyOnly:true})
+    await buttons(wrapper,'导出当前范围与观测筛选 Excel（跨页）')[0].trigger('click')
+    await flushPromises()
+    expect(platformMocks.downloadBackendResource).toHaveBeenLastCalledWith(expect.objectContaining({query:{
+      site_id:a.siteId,requested_launch_id:a.launchId,mode:'filtered',rx_threshold_dbm:'-13.99',optical_anomaly_only:'1'}}))
+    expect(api.listTracksideApBusiness).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('queries actual AC-reported status for the whole applied inventory without inferring missing AP offline', async () => {
     const a={siteId:'9007199254740993',launchId:'a'.repeat(32)}
     platformMocks.hostType='electron'

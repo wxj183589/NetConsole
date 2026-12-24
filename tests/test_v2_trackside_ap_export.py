@@ -392,3 +392,75 @@ def test_reported_switch_interface_mac_global_http_and_workbook_beyond_first_pag
     with TestClient(static) as client:
         assert client.get(catalog,params=params|{"reported_query":"switch"},headers=headers).status_code==503
     assert before=={p.name:p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+
+
+def test_explicit_rx_threshold_anomaly_scope_exact_ap_switch_evidence_and_export(inventory,monkeypatch):
+    from contextlib import closing,contextmanager
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+    from netconsole.repositories import v2_persistent_trackside_ap as reader
+    from netconsole.repositories.v2_persistent_fit_ap_optical import _publish_verified_fit_ap_optical
+    from test_v2_persistent_trackside_ap import publish_trackside_switch_port
+    site,scope,first,missing,_,ac,source,*_=inventory
+    optics=inventory[-1]
+    optics(stamp=104,rx=-14.01)
+    publish_trackside_switch_port(inventory,ports=({"interface_name":"GigabitEthernet1/0/1","link_status":"UP","rx_power":"-13.99"},),stamp=105)
+    for index in range(50):
+        site.register_device(f"TEST no Rx {index:02}",kind="fit_ap")
+    late=site.register_device("TEST later low AP",kind="fit_ap")
+    site.enroll_fit_ap(late,ac)
+    addr=site.register_management_address(late,"PRIMARY","192.0.2.200")
+    with closing(site._open("static")) as db:
+        generation=db.execute("SELECT max(generation_id) FROM source_generations WHERE source_id=?",(source,)).fetchone()[0]
+    site.bind_source_device(SourceDeviceKey(source,generation,90),late)
+    assert _publish_verified_fit_ap_optical(scope,((late,addr,"GE1/0/2",ac,source,generation,106,-15.0,-4.0,"d"*64),))
+    before={p.name:p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+    @contextmanager
+    def hold_site(*,exclusive):
+        assert exclusive
+        yield scope,None,None
+    runtime=SimpleNamespace(enrollment=SimpleNamespace(site_id=site.site_id,root=site.directory.parent),
+        matches=lambda enrollment,launch:launch==_LAUNCH,collector_guard_drained=True,hold_site=hold_site)
+    app=FastAPI();token="c"*32
+    app.add_middleware(DesktopSessionMiddleware,token=token)
+    install_persistent_trackside_ap_route(app,scope,_LAUNCH,runtime=runtime)
+    path="/api/v2/integer/catalog/trackside-ap"
+    base={"site_id":str(site.site_id),"requested_launch_id":_LAUNCH}
+    with TestClient(app) as client:
+        headers={DESKTOP_SESSION_HEADER:token}
+        plain=client.get(path,params=base,headers=headers).json()
+        assert plain["items"][0]["ap_optical_status"] is None
+        evaluated=client.get(path,params=base|{"rx_threshold_dbm":"-13.99"},headers=headers).json()
+        row=evaluated["items"][0]
+        assert evaluated["rx_threshold_dbm"]==-13.99
+        assert row["ap_optical_status"]=="abnormal" and row["switch_optical_status"]=="normal"
+        assert row["ap_optical_observed_at_ns"]=="104" and row["switch_port_observed_at_ns"]=="105"
+        assert evaluated["items"][1]["ap_optical_status"] is None and evaluated["items"][1]["switch_optical_status"] is None
+        exact=client.get(path,params=base|{"rx_threshold_dbm":"-14.01"},headers=headers).json()["items"][0]
+        assert exact["ap_optical_status"]=="normal"
+        options=base|{"rx_threshold_dbm":"-13.99","optical_anomaly_only":"1"}
+        a=client.get(path,params=options|{"limit":1},headers=headers).json()
+        assert a["next_cursor"]==first and a["scanned_count"]==53
+        b=client.get(path,params=options|{"limit":1,"after_id":str(first)},headers=headers).json()
+        assert [row["fit_ap_id"] for row in a["items"]+b["items"]]==[first,late]
+        response=client.get(path+"/export",params=options|{"mode":"filtered"},headers=headers)
+        assert response.status_code==200,response.text
+        workbook=load_workbook(BytesIO(response.content),data_only=True)
+        try:
+            values=list(workbook["轨旁AP业务"].values)[1:]
+            assert [row[6] for row in values]==[row["ap_name"] for row in a["items"]+b["items"]]
+            assert values[0][8]=="阈值内" and values[0][10]=="低于阈值"
+            assert values[1][8]=="未知" and values[1][10]=="低于阈值"
+            notes=dict(list(workbook["证据范围"].values)[1:])
+            assert notes["本次业务收光阈值（dBm）"]==-13.99 and notes["仅收光低于阈值"]=="是"
+        finally:
+            workbook.close()
+        assert client.get(path+"/export",params=base|{"mode":"selected","selected_ids":str(first),"rx_threshold_dbm":"-13.99"},headers=headers).status_code==200
+        assert client.get(path,params=base|{"optical_anomaly_only":"1"},headers=headers).status_code==400
+        assert client.get(path,params=base|{"rx_threshold_dbm":"nan"},headers=headers).status_code==400
+        monkeypatch.setattr(reader,"_MAX_FILTER_SCAN",40)
+        assert client.get(path,params=options,headers=headers).status_code==409
+    assert before=={p.name:p.read_bytes() for p in site.directory.glob("*.sqlite3")}

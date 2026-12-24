@@ -7,7 +7,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from netconsole.application.rail_transit.v2_trackside_ap_export import build_trackside_ap_workbook
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_trackside_ap import (read_trackside_ap_business, read_trackside_ap_inventory_summary,
-    read_trackside_ap_placement, read_trackside_ap_selection, read_trackside_ap_reported_states, TracksideEvidenceScopeLimit, validate_trackside_ap_evidence_filters)
+    read_trackside_ap_placement, read_trackside_ap_selection, read_trackside_ap_reported_states, TracksideEvidenceScopeLimit, validate_trackside_ap_evidence_filters, validate_trackside_ap_rx_evaluation)
 
 _NO_STORE = {"Cache-Control": "no-store"}
 
@@ -113,12 +113,14 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
         station_id: str | None = Query(None, max_length=19),
         organization_id: str | None = Query(None, max_length=19), include_descendants: str | None = Query(None, max_length=1),
         optical_state:str|None=Query(None,max_length=20),association_state:str|None=Query(None,max_length=20),
-        reported_query:str|None=Query(None,max_length=200),
+        reported_query:str|None=Query(None,max_length=200),rx_threshold_dbm:float|None=None,optical_anomaly_only:str|None=Query(None,max_length=1),
     ) -> dict:
         require_scope(request, response, site_id, requested_launch_id,
-                      {"site_id", "requested_launch_id", "after_id", "limit", "ap_name", "station", "station_id", "organization_id", "include_descendants", "optical_state", "association_state", "reported_query"})
+                      {"site_id", "requested_launch_id", "after_id", "limit", "ap_name", "station", "station_id", "organization_id", "include_descendants", "optical_state", "association_state", "reported_query", "rx_threshold_dbm", "optical_anomaly_only"})
         try:
             validate_trackside_ap_evidence_filters(optical_state,association_state,reported_query)
+            if optical_anomaly_only not in (None,"0","1"):raise ValueError
+            validate_trackside_ap_rx_evaluation(rx_threshold_dbm,optical_anomaly_only=="1")
         except ValueError:
             raise HTTPException(400,"invalid AP evidence filter",headers=_NO_STORE) from None
         station_key = require_filters(ap_name, station, station_id)
@@ -131,7 +133,7 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
             raise HTTPException(400, "invalid trackside AP cursor", headers=_NO_STORE) from None
         try:
             options=dict(after_id=cursor,limit=limit,ap_name=ap_name,station=station,station_id=station_key,
-                organization_id=organization,include_descendants=descendants,optical_state=optical_state,association_state=association_state,reported_query=reported_query)
+                organization_id=organization,include_descendants=descendants,optical_state=optical_state,association_state=association_state,reported_query=reported_query,rx_threshold_dbm=rx_threshold_dbm,optical_anomaly_only=optical_anomaly_only=="1")
             if runtime is not None and "dynamic" not in site.domains:
                 try:
                     with runtime.hold_site() as (native,_,__),native.transaction_guard():
@@ -147,7 +149,8 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
             raise HTTPException(409,"AP evidence range exceeds bounded scan; narrow inventory scope",headers=_NO_STORE) from None
         except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
             raise HTTPException(503, "persistent V2 trackside AP data unavailable", headers=_NO_STORE) from None
-        return {"site_id": encode_id(site.site_id), "launch_id": launch_id, **page}
+        return {"site_id": encode_id(site.site_id), "launch_id": launch_id, **page,
+                **({"rx_threshold_dbm":rx_threshold_dbm} if rx_threshold_dbm is not None else {})}
 
 
     if runtime is not None:
@@ -159,12 +162,12 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
             selected_ids:str|None=Query(None,max_length=1280),ap_name:str|None=Query(None,max_length=200),
             station:str|None=Query(None,max_length=200),station_id:str|None=None,organization_id:str|None=None,include_descendants:str|None=None,
             optical_state:str|None=Query(None,max_length=20),association_state:str|None=Query(None,max_length=20),
-            reported_query:str|None=Query(None,max_length=200)):
-            allowed={"site_id","requested_launch_id","mode","selected_ids","ap_name","station","station_id","organization_id","include_descendants","optical_state","association_state","reported_query"}
+            reported_query:str|None=Query(None,max_length=200),rx_threshold_dbm:float|None=None,optical_anomaly_only:str|None=Query(None,max_length=1)):
+            allowed={"site_id","requested_launch_id","mode","selected_ids","ap_name","station","station_id","organization_id","include_descendants","optical_state","association_state","reported_query","rx_threshold_dbm","optical_anomaly_only"}
             require_scope(request,response,site_id,requested_launch_id,allowed)
             selected=()
             if mode=="selected":
-                if selected_ids is None or set(request.query_params.keys()) & {"ap_name","station","station_id","organization_id","include_descendants","optical_state","association_state","reported_query"}:
+                if selected_ids is None or set(request.query_params.keys()) & {"ap_name","station","station_id","organization_id","include_descendants","optical_state","association_state","reported_query","optical_anomaly_only"}:
                     raise HTTPException(400,"exact selected AP scope required",headers=_NO_STORE)
                 try:
                     values=selected_ids.split(",")
@@ -175,11 +178,13 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
                 raise HTTPException(400,"invalid AP export scope",headers=_NO_STORE)
             try:
                 validate_trackside_ap_evidence_filters(optical_state,association_state,reported_query)
+                if optical_anomaly_only not in (None,"0","1"):raise ValueError
+                validate_trackside_ap_rx_evaluation(rx_threshold_dbm,optical_anomaly_only=="1")
             except ValueError:
                 raise HTTPException(400,"invalid AP evidence filter",headers=_NO_STORE) from None
             station_key=require_filters(ap_name,station,station_id)
             organization,descendants=require_organization(station,station_id,organization_id,include_descendants)
-            if mode=="filtered" and all(v is None for v in (ap_name,station,station_key,organization,reported_query)):
+            if mode=="filtered" and all(v is None for v in (ap_name,station,station_key,organization,reported_query)) and optical_anomaly_only!="1":
                 raise HTTPException(400,"explicit AP inventory filter required",headers=_NO_STORE)
             try:
                 # A full multi-page Current report is a point-in-time read.
@@ -188,7 +193,7 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
                 with runtime.hold_site(exclusive=True) as (native,_,__),native.transaction_guard():
                     workbook=build_trackside_ap_workbook(native,launch_id=launch_id,ap_name=ap_name,station=station,
                         station_id=station_key,organization_id=organization,include_descendants=descendants,selected_ids=selected,
-                        optical_state=optical_state,association_state=association_state,reported_query=reported_query)
+                        optical_state=optical_state,association_state=association_state,reported_query=reported_query,rx_threshold_dbm=rx_threshold_dbm,optical_anomaly_only=optical_anomaly_only=="1")
                 if not site.active():raise PermissionError("trackside AP export lease ended")
             except (OSError,ValueError,RuntimeError,sqlite3.DatabaseError):
                 raise HTTPException(409,"trackside AP export requires consistent available Current data; stop active capture if needed",headers=_NO_STORE) from None

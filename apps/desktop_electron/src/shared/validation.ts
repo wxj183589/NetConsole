@@ -128,7 +128,7 @@ const DOWNLOAD_ENDPOINTS = [
   { pattern: /^\/api\/v2\/integer\/tasks\/history\/[1-9][0-9]{0,18}\/raw$/, query:new Set(['site_id','requested_launch_id','session_id','receipt_sha256']),required:new Set(['site_id','requested_launch_id','session_id','receipt_sha256']) },
   { pattern: /^\/api\/v2\/integer\/history-index\/(?:mr|ac)-mesh\/[1-9][0-9]{0,18}\/result\/raw$/, query:new Set(['site_id','requested_launch_id','device_id','address_id','role','session_id','receipt_sha256']),required:new Set(['site_id','requested_launch_id','device_id','address_id','role','session_id','receipt_sha256']) },
   { pattern: /^\/api\/v2\/integer\/catalog\/ac-fit-ap-resources\/export$/, query: new Set(['site_id','requested_launch_id','ac_id','address_id','role','address','source_id','generation_id','observed_at_ns','evidence']), required: new Set(['site_id','requested_launch_id','ac_id','address_id','role','address','source_id','generation_id','observed_at_ns','evidence']) },
-  { pattern: /^\/api\/v2\/integer\/catalog\/trackside-ap\/export$/,query:new Set(['site_id','requested_launch_id','mode','selected_ids','ap_name','station','station_id','organization_id','include_descendants','optical_state','association_state','reported_query']),required:new Set(['site_id','requested_launch_id','mode']) },
+  { pattern: /^\/api\/v2\/integer\/catalog\/trackside-ap\/export$/,query:new Set(['site_id','requested_launch_id','mode','selected_ids','ap_name','station','station_id','organization_id','include_descendants','optical_state','association_state','reported_query','rx_threshold_dbm','optical_anomaly_only']),required:new Set(['site_id','requested_launch_id','mode']) },
   { pattern: /^\/api\/v2\/integer\/local-diagnostic\/wireless-export$/, query: new Set(['site_id','requested_launch_id','scan_ref','rows','format']), required: new Set(['site_id','requested_launch_id','scan_ref','rows','format']) },
   { pattern: /^\/api\/v2\/integer\/catalog\/rail-base-data\/export$/, query: new Set(['site_id','requested_launch_id','category']), required: new Set(['site_id','requested_launch_id','category']) },
   { pattern: /^\/api\/v2\/integer\/catalog\/fit-ap-inventory\/export$/, query: new Set(['site_id','requested_launch_id','ac_id','mode','search','org_id','unassigned','selected_ids']), required: new Set(['site_id','requested_launch_id','ac_id','mode']) },
@@ -1137,10 +1137,12 @@ function validateArtifactEndpoint(apiPath: string, query: Record<string, string>
   if(apiPath==='/api/v2/integer/catalog/trackside-ap/export'){
     const validId=(value:string|undefined)=>Boolean(value&&/^[1-9][0-9]{0,18}$/.test(value)&&BigInt(value)<=9223372036854775807n)
     const values=query.selected_ids?.split(',')??[],filters=['ap_name','station','station_id','organization_id','include_descendants'].filter(k=>k in query)
-    const evidence=['optical_state','association_state','reported_query'].filter(k=>k in query)
+    const evidence=['optical_state','association_state','reported_query','optical_anomaly_only'].filter(k=>k in query)
     if(!validId(query.site_id)||!/^[a-f0-9]{32}$/.test(query.requested_launch_id)||!['selected','filtered'].includes(query.mode)
         ||(query.mode==='selected'?(!values.length||values.length>64||new Set(values).size!==values.length||!values.every(validId)||filters.length>0||evidence.length>0)
-          :('selected_ids' in query||!filters.some(k=>k!=='include_descendants')&&!('reported_query' in query)))
+          :('selected_ids' in query||!filters.some(k=>k!=='include_descendants')&&!('reported_query' in query)&&query.optical_anomaly_only!=='1'))
+        ||('rx_threshold_dbm' in query&&(!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(query.rx_threshold_dbm)||!Number.isFinite(Number(query.rx_threshold_dbm))))
+        ||('optical_anomaly_only' in query&&(query.optical_anomaly_only!=='1'||!('rx_threshold_dbm' in query)))
         ||('optical_state' in query&&!['observed','rx_unavailable','ambiguous','not_observed','unavailable'].includes(query.optical_state))
         ||('association_state' in query&&!['reported_ip_match','ambiguous','not_observed','unavailable'].includes(query.association_state))
         ||('station_id' in query&&(!validId(query.station_id)||'station' in query))

@@ -177,3 +177,17 @@ it('validates whole-resource AC report counts, exact cursor and unknown evidence
   expect(()=>assertTracksideApReportedPage(scope,{...report,items:[report.items[0],{...report.items[1],state:'offline'}]})).toThrow()
   expect(()=>assertTracksideApReportedPage(scope,{...report,first_observed_at_ns:'101'})).toThrow()
 })
+
+
+it('binds optical anomaly selection and workbook to the same explicit finite Rx threshold',()=>{
+  const filter={rxThresholdDbm:-13.99,opticalAnomalyOnly:true}
+  const query=new URL(tracksideApPath(scope,undefined,filter),'http://localhost').searchParams
+  expect(query.get('rx_threshold_dbm')).toBe('-13.99')
+  expect(query.get('optical_anomaly_only')).toBe('1')
+  expect(tracksideApWorkbookQuery(scope,{filters:{},...filter})).toEqual({site_id:scope.siteId,requested_launch_id:scope.launchId,mode:'filtered',
+    rx_threshold_dbm:'-13.99',optical_anomaly_only:'1'})
+  expect(tracksideApWorkbookQuery(scope,{ids:[1],rxThresholdDbm:-13.99}).rx_threshold_dbm).toBe('-13.99')
+  expect(()=>tracksideApPath(scope,undefined,{opticalAnomalyOnly:true})).toThrow()
+  expect(()=>tracksideApPath(scope,undefined,{rxThresholdDbm:Infinity})).toThrow()
+  expect(()=>assertTracksideApPage(scope,{...page,rx_threshold_dbm:-14},undefined,{rxThresholdDbm:-13.99})).toThrow()
+})

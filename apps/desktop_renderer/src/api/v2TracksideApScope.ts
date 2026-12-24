@@ -66,6 +66,8 @@ export interface TracksideApEvidenceFilters {
   opticalState?: TracksideApBusinessRow['ap_optical_state']
   associationState?: TracksideApBusinessRow['association_state']
   reportedQuery?: string
+  rxThresholdDbm?: number
+  opticalAnomalyOnly?: boolean
 }
 export interface TracksideApBusinessPage {
   site_id: IntegerWireId
@@ -75,6 +77,7 @@ export interface TracksideApBusinessPage {
   facts_status: 'available' | 'unavailable'
   verified_zero_switch_observations: number | null
   scanned_count?: number
+  rx_threshold_dbm?: number
 }
 
 export interface TracksideApInventorySummary {
@@ -180,6 +183,15 @@ function reportedQueryMatches(row:TracksideApBusinessRow, query:string):boolean 
   return [row.device_name,row.interface_name,row.ap_mac].some(value=>typeof value==='string'&&value.toLowerCase().includes(query.toLowerCase()))
 }
 function applyEvidenceFilters(params:URLSearchParams, filters:TracksideApEvidenceFilters) {
+  if(filters.rxThresholdDbm!==undefined){
+    if(typeof filters.rxThresholdDbm!=='number'||!Number.isFinite(filters.rxThresholdDbm))throw new Error('收光阈值无效')
+    params.set('rx_threshold_dbm',String(filters.rxThresholdDbm))
+  }
+  if(filters.opticalAnomalyOnly){
+    if(filters.rxThresholdDbm===undefined)throw new Error('请先应用收光阈值')
+    params.set('optical_anomaly_only','1')
+  }
+
   if(filters.reportedQuery!==undefined){
     const value=filters.reportedQuery
     if(typeof value!=='string'||!value||value.trim()!==value||[...value].length>200||/[\x00-\x1f]/.test(value))throw new Error('交换机/接口/MAC检索无效')
@@ -194,15 +206,17 @@ function applyEvidenceFilters(params:URLSearchParams, filters:TracksideApEvidenc
     params.set('association_state',filters.associationState)
   }
 }
-export function tracksideApWorkbookQuery(scope:TracksideApBusinessScope,selection:{ids:IntegerWireId[]}|({filters:TracksideApFilters}&TracksideApEvidenceFilters)):Record<string,string>{
+export function tracksideApWorkbookQuery(scope:TracksideApBusinessScope,selection:({ids:IntegerWireId[];rxThresholdDbm?:number})|({filters:TracksideApFilters}&TracksideApEvidenceFilters)):Record<string,string>{
   if('ids' in selection){
     const ids=selection.ids.map(tracksideApId)
     if(!ids.length||ids.length>64||new Set(ids).size!==ids.length)throw new Error('每份勾选报告最多64个明确 AP')
-    return Object.fromEntries([...tracksideFilterParams(scope,{}),['mode','selected'],['selected_ids',ids.join(',')]])
+    const params=tracksideFilterParams(scope,{})
+    applyEvidenceFilters(params,{rxThresholdDbm:selection.rxThresholdDbm})
+    return Object.fromEntries([...params,['mode','selected'],['selected_ids',ids.join(',')]])
   }
   const params=tracksideFilterParams(scope,selection.filters)
   applyEvidenceFilters(params,selection)
-  if(!['ap_name','station','station_id','organization_id','reported_query'].some(k=>params.has(k)))throw new Error('请先应用明确筛选范围')
+  if(!['ap_name','station','station_id','organization_id','reported_query','optical_anomaly_only'].some(k=>params.has(k)))throw new Error('请先应用明确筛选范围')
   params.set('mode','filtered')
   return Object.fromEntries(params)
 }
@@ -276,7 +290,7 @@ export function assertTracksideApPage(
   scope: TracksideApBusinessScope, page: TracksideApBusinessPage, after?: IntegerWireId,
   filters: TracksideApEvidenceFilters = {},
 ): void {
-  const filtered = filters.opticalState !== undefined || filters.associationState !== undefined || filters.reportedQuery !== undefined
+  const filtered = filters.opticalState !== undefined || filters.associationState !== undefined || filters.reportedQuery !== undefined || filters.opticalAnomalyOnly === true
   const available = page?.facts_status === 'available'
   if (
     !page || tracksideApId(page.site_id) !== tracksideApId(scope.siteId) || page.launch_id !== scope.launchId
@@ -285,7 +299,8 @@ export function assertTracksideApPage(
       || (page.verified_zero_switch_observations as number) < 0
       : page.facts_status !== 'unavailable' || page.verified_zero_switch_observations !== null)
   ) throw new Error('轨旁 AP 页面范围或事实状态无效')
-  if (filters.reportedQuery !== undefined && !available) throw new Error('已核证关联不可读取，不能报告零匹配')
+  if(page.rx_threshold_dbm!==filters.rxThresholdDbm)throw new Error('轨旁 AP 收光阈值响应不一致')
+  if ((filters.reportedQuery !== undefined || filters.opticalAnomalyOnly) && !available) throw new Error('已核证关联不可读取，不能报告零匹配')
   if (filtered && (!Number.isSafeInteger(page.scanned_count) || page.scanned_count! < page.items.length
     || page.scanned_count! > 10000 || (page.next_cursor !== null && (page.items.length !== PAGE_LIMIT || page.scanned_count! <= page.items.length))))
     throw new Error('轨旁 AP 观测筛选范围或分页不完整')
@@ -332,7 +347,9 @@ export function assertTracksideApPage(
         || BigInt(portTime) < BigInt(row.lldp_observed_at_ns)
         || !timestamp(row.updated_at) || row.updated_at === null || BigInt(row.updated_at) < BigInt(portTime)
       ) : portTime !== null)
-      || row.switch_optical_status !== null || row.ap_optical_status !== null
+      || row.switch_optical_status !== (filters.rxThresholdDbm===undefined||row.switch_rx_power===null?null:row.switch_rx_power<filters.rxThresholdDbm?'abnormal':'normal')
+      || row.ap_optical_status !== (filters.rxThresholdDbm===undefined||row.ap_rx_power===null?null:row.ap_rx_power<filters.rxThresholdDbm?'abnormal':'normal')
+      || (filters.opticalAnomalyOnly && ![row.switch_optical_status,row.ap_optical_status].includes('abnormal'))
       || ![row.updated_at, row.lldp_observed_at_ns, row.ap_optical_observed_at_ns].every(timestamp)
       || (row.association_state === 'reported_ip_match'
         ? !row.device_name || !row.interface_name || !row.lldp_observed_at_ns
@@ -362,6 +379,7 @@ export function assertTracksideApPage(
 export function tracksideApDisplayValue(row: TracksideApBusinessRow, key: TracksideApColumn): string {
   const value = row[key]
   if (value === null) return '未知'
+  if (key === 'switch_optical_status' || key === 'ap_optical_status') return value === 'abnormal' ? '低于阈值' : value === 'normal' ? '阈值内' : String(value)
   if (key !== 'updated_at') return String(value)
   // Keep the exact witnessed ns timestamp; readable local time is only a
   // presentation of the same timestamp, not a current collection claim.

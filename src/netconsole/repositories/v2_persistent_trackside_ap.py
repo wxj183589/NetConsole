@@ -12,6 +12,7 @@ import re
 import sqlite3
 
 from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
+from netconsole.core.optical_rx_threshold import evaluate_optical_rx
 from netconsole.repositories.v2_persistent_fit_ap_optical import _qualify as _qualify_optical
 from netconsole.repositories.v2_persistent_switch_lldp import _qualify as _qualify_lldp
 from netconsole.repositories.v2_persistent_switch_ports import (
@@ -43,9 +44,19 @@ def validate_trackside_ap_evidence_filters(optical_state, association_state, rep
         raise ValueError("invalid trackside AP reported query")
 
 
-def matches_trackside_ap_evidence(row, optical_state, association_state, reported_query=None):
+def validate_trackside_ap_rx_evaluation(rx_threshold_dbm, optical_anomaly_only):
+    if (type(optical_anomaly_only) is not bool
+            or optical_anomaly_only and rx_threshold_dbm is None
+            or rx_threshold_dbm is not None and (type(rx_threshold_dbm) not in (int,float)
+                or not math.isfinite(rx_threshold_dbm))):
+        raise ValueError("invalid explicit AP optical threshold")
+
+
+def matches_trackside_ap_evidence(row, optical_state, association_state, reported_query=None, optical_anomaly_only=False):
     if not ((optical_state is None or row["ap_optical_state"] == optical_state)
             and (association_state is None or row["association_state"] == association_state)):
+        return False
+    if optical_anomaly_only and "abnormal" not in (row["switch_optical_status"],row["ap_optical_status"]):
         return False
     if reported_query is None:
         return True
@@ -451,7 +462,7 @@ def _inventory_rows(static,*,after_id,limit,ap_name,station,station_id,organizat
     return rows
 
 
-def _project_page(rows,limit,evidence=None,*,static=None):
+def _project_page(rows,limit,evidence=None,*,static=None,rx_threshold_dbm=None):
     page=rows[:limit]
     facts_available=evidence is not None
     devices,candidates,ambiguous,optical,zero_count,switch_ports=evidence or ({},{},set(),{},None,{})
@@ -476,6 +487,9 @@ def _project_page(rows,limit,evidence=None,*,static=None):
         if optical_state in {"observed", "rx_unavailable"}:
             optical_time, rx = optics[0]
         port_time, link, switch_rx = switch_ports.get(ap, (None, None, None)) if facts_available else (None, None, None)
+        # A per-query business judgment is not collector/device alarm state.
+        ap_status=evaluate_optical_rx(rx,threshold_dbm=rx_threshold_dbm).status if rx is not None and rx_threshold_dbm is not None else None
+        switch_status=evaluate_optical_rx(switch_rx,threshold_dbm=rx_threshold_dbm).status if switch_rx is not None and rx_threshold_dbm is not None else None
         times = [stamp for stamp in (lldp_time, optical_time, port_time) if stamp is not None]
         # Keep independent observation timestamps: physical port status
         # does not prove AP reachability or threshold alarm state.
@@ -496,7 +510,7 @@ def _project_page(rows,limit,evidence=None,*,static=None):
             "switch_vendor_source": "USER_CONFIRMED" if vendor is not None else None,
             "switch_vendor_updated_at_ns": vendor_updated, "interface_name": interface,
             "link_status": link, "ap_mac": mac, "ap_name": name, "switch_rx_power": switch_rx,
-            "switch_optical_status": None, "ap_rx_power": rx, "ap_optical_status": None,
+            "switch_optical_status": switch_status, "ap_rx_power": rx, "ap_optical_status": ap_status,
             "updated_at": str(max(times)) if times else None,
         })
     return {
@@ -667,15 +681,17 @@ def read_trackside_ap_business(
     ap_name: str | None = None, station: str | None = None, station_id: int | None = None,
     organization_id: int | None = None, include_descendants: bool = False, selected_ids: tuple[int,...] = (),
     optical_state=None, association_state=None, reported_query=None,
+    rx_threshold_dbm=None, optical_anomaly_only=False,
 ) -> dict:
     """One exact site page. Static rows remain visible even if Dynamic is unavailable."""
     validate_trackside_ap_evidence_filters(optical_state, association_state, reported_query)
-    if optical_state is not None or association_state is not None or reported_query is not None:
+    validate_trackside_ap_rx_evaluation(rx_threshold_dbm,optical_anomaly_only)
+    if optical_state is not None or association_state is not None or reported_query is not None or optical_anomaly_only:
         if selected_ids:
             raise ValueError("explicit selected APs cannot be combined with evidence filters")
         return _read_filtered_trackside_ap_business(site,after_id=after_id,limit=limit,
             ap_name=ap_name,station=station,station_id=station_id,organization_id=organization_id,
-            include_descendants=include_descendants,optical_state=optical_state,association_state=association_state,reported_query=reported_query)
+            include_descendants=include_descendants,optical_state=optical_state,association_state=association_state,reported_query=reported_query,rx_threshold_dbm=rx_threshold_dbm,optical_anomaly_only=optical_anomaly_only)
     options=_read_options(site,after_id=after_id,limit=limit,ap_name=ap_name,station=station,station_id=station_id,
         organization_id=organization_id,include_descendants=include_descendants,selected_ids=selected_ids)
     with closing(site._open("static")) as static:
@@ -689,7 +705,7 @@ def read_trackside_ap_business(
                     evidence=_read_current(static,dynamic,site.site_id,rows[:limit])
             except (OSError,ValueError,sqlite3.DatabaseError):
                 pass # Explicit Static-only; unavailable evidence is not zero.
-        return _project_page(rows,limit,evidence,static=static)
+        return _project_page(rows,limit,evidence,static=static,rx_threshold_dbm=rx_threshold_dbm)
 
 
 _EXPORT_WINDOW_PAGES=10
@@ -732,7 +748,7 @@ def _window_matches(dynamic,addresses):
 
 
 def iter_trackside_ap_snapshot_pages(site,*,ap_name=None,station=None,station_id=None,organization_id=None,
-                                     include_descendants=False,selected_ids=(),after_id=None,max_scan=None):
+                                     include_descendants=False,selected_ids=(),after_id=None,max_scan=None,rx_threshold_dbm=None):
     """Bounded projection iterator under the caller's held native site scope.
 
     Export requires an exclusive closed scope; live evidence filtering
@@ -777,14 +793,14 @@ def iter_trackside_ap_snapshot_pages(site,*,ap_name=None,station=None,station_id
                     if not site.active():raise PermissionError("trackside AP snapshot lease ended")
                     evidence=_read_current(static,dynamic,site.site_id,rows[:limit],
                         page_addresses=page_addresses,matching=matching,zero=zero,qualified=True,port_index=port_index)
-                    yield _project_page(rows,limit,evidence,static=static)
+                    yield _project_page(rows,limit,evidence,static=static,rx_threshold_dbm=rx_threshold_dbm)
     except (OSError,ValueError,sqlite3.DatabaseError) as exc:
         if isinstance(exc,(PermissionError,TracksideEvidenceScopeLimit)):raise
         raise ValueError("trackside AP Dynamic facts unavailable; workbook not exported") from exc
 
 
 
-def _read_filtered_trackside_ap_business(site, *, after_id, limit, optical_state, association_state, reported_query, **scope):
+def _read_filtered_trackside_ap_business(site, *, after_id, limit, optical_state, association_state, reported_query, rx_threshold_dbm, optical_anomaly_only, **scope):
     """Keyset paging of the same native projection as scoped workbook export.
 
     Within one request, all examined observations come from one bounded read
@@ -808,7 +824,7 @@ def _read_filtered_trackside_ap_business(site, *, after_id, limit, optical_state
                     scanned+=1
                     if scanned>_MAX_FILTER_SCAN:
                         raise TracksideEvidenceScopeLimit("AP evidence filtering exceeds bounded scan; narrow inventory scope")
-                    if matches_trackside_ap_evidence(row,optical_state,association_state,reported_query):
+                    if matches_trackside_ap_evidence(row,optical_state,association_state,reported_query,optical_anomaly_only):
                         items.append(row)
                         if len(items)>limit:
                             return {"items":items[:limit],"next_cursor":items[limit-1]["fit_ap_id"],
@@ -821,14 +837,14 @@ def _read_filtered_trackside_ap_business(site, *, after_id, limit, optical_state
 
     if "dynamic" in site.domains:
         try:
-            return collect(iter_trackside_ap_snapshot_pages(site,after_id=after_id,max_scan=_MAX_FILTER_SCAN,**scope))
+            return collect(iter_trackside_ap_snapshot_pages(site,after_id=after_id,max_scan=_MAX_FILTER_SCAN,rx_threshold_dbm=rx_threshold_dbm,**scope))
         except TracksideEvidenceScopeLimit:
             raise
         except (OSError,ValueError,sqlite3.DatabaseError):
             pass
     # Do not present unobserved or offline as the outcome of an unavailable
     # read. Only an explicit unavailable-state query can show Static rows.
-    if reported_query is not None or optical_state not in (None,"unavailable") or association_state not in (None,"unavailable"):
+    if optical_anomaly_only or reported_query is not None or optical_state not in (None,"unavailable") or association_state not in (None,"unavailable"):
         raise ValueError("trackside AP evidence unavailable; selected observations cannot be verified")
 
     def static_pages():
@@ -845,7 +861,7 @@ def _read_filtered_trackside_ap_business(site, *, after_id, limit, optical_state
                 options["limit"]=limit
                 rows=_inventory_rows(static,**options)
                 prepared+=min(len(rows),limit)
-                page=_project_page(rows,limit)
+                page=_project_page(rows,limit,rx_threshold_dbm=rx_threshold_dbm)
                 yield page
                 if page["next_cursor"] is None:
                     break
