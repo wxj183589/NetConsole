@@ -1,0 +1,116 @@
+<script setup lang="ts">
+import {onBeforeUnmount,ref,watch} from 'vue'
+import {readApConnectionEvents,readNativeApConnectionRaw,type ApConnectionCursor,type ApConnectionEvent} from '../../api/v2ApConnectionEvidence'
+import type {MrHistoryTarget} from '../../api/v2NativeMrHistory'
+import {getPlatformAdapter} from '../../platform/runtime'
+import {wmeshReceivedUtc} from './nativeWmeshHistory'
+
+const props=defineProps<{target:MrHistoryTarget}>()
+const rows=ref<ApConnectionEvent[]|null>(null),page=ref(1),scanned=ref(0),next=ref<ApConnectionCursor|null>(null)
+const loading=ref(false),error=ref(''),rawLoading=ref(false),rawError=ref(''),copyStatus=ref('')
+const raw=ref<{key:string;text:string;base64:string;length:number}|null>(null)
+let request:AbortController|undefined,rawRequest:AbortController|undefined,epoch=0
+let starts:Array<ApConnectionCursor|undefined>=[undefined]
+const scopeKey=()=>JSON.stringify(props.target)
+const rowKey=(row:ApConnectionEvent)=>[row.raw_session_id,row.raw_stream_id,row.sequence].join('/')
+const labels={LINK_UP:'设备报告链路建立',LINK_DOWN:'设备报告链路断开',ACTIVE_LINK_SWITCH:'设备报告主链路切换'}
+const reported={MESH_LINKUP:'链路建立原文',MESH_LINKDOWN:'链路断开原文',MESH_ACTIVELINK_SWITCH:'主链路切换原文'}
+function clearRaw(){
+  rawRequest?.abort();rawRequest=undefined;raw.value=null;rawLoading.value=false;rawError.value='';copyStatus.value=''
+}
+function reset(){
+  ++epoch;request?.abort();request=undefined;clearRaw()
+  rows.value=null;page.value=1;scanned.value=0;next.value=null;starts=[undefined];loading.value=false;error.value=''
+}
+async function load(direction:'first'|'next'|'previous'='first'){
+  if(loading.value||direction==='next'&&!next.value||direction==='previous'&&page.value===1)return
+  const index=direction==='first'?0:direction==='next'?page.value:page.value-2
+  const cursor=direction==='next'?next.value!:direction==='previous'?starts[index]:undefined
+  if(direction==='first')reset()
+  else clearRaw()
+  const k=scopeKey(),current=epoch,controller=request=new AbortController()
+  loading.value=true;error.value=''
+  try{
+    const result=await readApConnectionEvents(props.target,{after:cursor,signal:controller.signal})
+    if(current!==epoch||scopeKey()!==k||request!==controller||controller.signal.aborted)return
+    rows.value=result.items;page.value=index+1;scanned.value=result.scanned_count;next.value=result.next_cursor
+    starts[index]=cursor;starts.splice(index+1)
+  }catch(cause){
+    if(current===epoch&&scopeKey()===k&&request===controller&&!controller.signal.aborted)
+      error.value=cause instanceof Error?cause.message:'当前 AP 连接证据不可读'
+  }finally{if(request===controller)loading.value=false}
+}
+async function readRaw(row:ApConnectionEvent){
+  if(loading.value||!rows.value?.includes(row)||row.origin!=='NATIVE_CAPTURE')return
+  clearRaw()
+  const k=scopeKey(),current=epoch,selectedRows=rows.value
+  const controller=rawRequest=new AbortController()
+  rawLoading.value=true
+  try{
+    const bytes=await readNativeApConnectionRaw(props.target,row,{after:starts[page.value-1],signal:controller.signal})
+    if(current!==epoch||scopeKey()!==k||rawRequest!==controller||controller.signal.aborted||rows.value!==selectedRows)return
+    let binary=''
+    for(let offset=0;offset<bytes.length;offset+=8192)binary+=String.fromCharCode(...bytes.subarray(offset,offset+8192))
+    raw.value={key:rowKey(row),text:new TextDecoder().decode(bytes),base64:btoa(binary),length:bytes.length}
+  }catch(cause){
+    if(current===epoch&&scopeKey()===k&&rawRequest===controller&&!controller.signal.aborted)
+      rawError.value=cause instanceof Error?cause.message:'原始报文不可读'
+  }finally{if(rawRequest===controller)rawLoading.value=false}
+}
+async function copyRaw(row:ApConnectionEvent){
+  const value=raw.value,k=scopeKey()
+  if(!value||value.key!==rowKey(row)||!rows.value?.includes(row))return
+  copyStatus.value=''
+  try{
+    const result=await getPlatformAdapter().writeClipboardText(value.base64)
+    if(raw.value===value&&scopeKey()===k)copyStatus.value=result.success?'已复制完整已核证原始报文 Base64。':'复制失败'
+  }catch{if(raw.value===value&&scopeKey()===k)copyStatus.value='复制失败'}
+}
+watch(scopeKey,reset,{flush:'sync'})
+onBeforeUnmount(reset)
+</script>
+<template>
+  <section aria-label="AP 连接事件原始证据" class="ap-connection-evidence">
+    <h4>AP 连接事件（设备显式报告）</h4>
+    <p>独立于上方日志筛选，仅列出当前管理地址及接收时间窗内已提交、已核证的 WMESH 日志事件。MR/AC 命令采样和设备报告的无年份切换历史不混入此事件表；不推断 AP 整数身份、列车位置、在线时长或丢包因果。未关联及仅原始/未提交记录不在此索引内。</p>
+    <div class="ap-event-actions">
+      <el-button data-testid="ap-connection-read" :disabled="loading" @click="load()">查询 AP 连接事件</el-button>
+      <el-button v-if="rows" data-testid="ap-connection-prev" :disabled="loading||page===1" @click="load('previous')">上一页</el-button>
+      <el-button v-if="rows" data-testid="ap-connection-next" :disabled="loading||!next" @click="load('next')">下一批已提交日志</el-button>
+    </div>
+    <p v-if="loading" role="status">正在核证本页已提交日志…</p>
+    <p v-if="error" role="alert">{{error}}</p>
+    <template v-if="rows">
+      <p data-testid="ap-connection-coverage" role="status">第 {{page}} 页，已扫描 {{scanned}} 条已提交且已关联日志；本页 {{rows.length}} 条 AP 连接报告。{{next?'仍有下一批日志。':'已到所选索引窗口末页。'}}空页不代表未发生事件，或其他原始数据不存在。</p>
+      <article v-for="row in rows" :key="rowKey(row)" data-testid="ap-connection-row">
+        <h5>{{row.event_kind?labels[row.event_kind]:reported[row.reported_event_type]+'（证据不足，不确认事件）'}}</h5>
+        <p>接收时间：{{wmeshReceivedUtc(row.received_ns)}} · 设备原时钟：{{row.reported_time_text||'未记载'}} <span v-if="row.device_time_with_offset">· {{row.device_time_with_offset}}</span></p>
+        <p>当前目录{{row.current_catalog_role==='PRIMARY'?'主用':'备用'}}地址；采集时地址角色未核证。实际来源 {{row.source_ip}}:{{row.source_port}} · {{row.transport}} · {{row.evidence_state}}</p>
+        <p>报告 Peer MAC：{{row.peer_mac||'未记录'}}；此前 Peer MAC：{{row.previous_peer_mac||'未记录'}}<span v-if="row.old_active_link_missing">（设备报告无旧活动链路）</span>。报告 Radio MAC：{{row.peer_radio_mac||'未记录'}}；此前 Radio MAC：{{row.previous_peer_radio_mac||'未记录'}}。AP 身份未确认。</p>
+        <p>报告 RSSI：{{row.reported_rssi??'未记录'}}；此前 RSSI：{{row.previous_reported_rssi??'未记录'}}；原因：{{row.reason_raw||row.reason_code||'未记录'}}</p>
+        <details>
+          <summary>采集来源与原始证据定位</summary>
+          <p>{{row.origin==='NATIVE_CAPTURE'?'本机原生采集':'已有回传记录'}} · {{row.source_catalog_name||'来源名称未登记'}} · 来源 {{row.source_id}} / 代次 {{row.generation_id}}</p>
+          <p>任务 {{row.task_id}} / 任务会话 {{row.task_session_id}} · Raw 会话 {{row.raw_session_id}} / 流 {{row.raw_stream_id}} / 序号 {{row.sequence}}</p>
+          <p>原始位置 {{row.raw_locator}}；报文字节数 {{row.raw_bytes}}</p>
+          <p>报文 SHA-256：{{row.raw_sha256}}；分段收据：{{row.segment_receipt_sha256}}</p>
+          <el-button v-if="row.origin==='NATIVE_CAPTURE'" data-testid="ap-connection-raw-read" :disabled="loading||rawLoading" @click="readRaw(row)">读取此条核证原始报文</el-button>
+          <p v-if="raw?.key===rowKey(row)" role="status">完整原始字节 {{raw.length}} · SHA-256 及收据已核证。以下为 UTF-8 解码预览，不替代原始字节。</p>
+          <pre v-if="raw?.key===rowKey(row)" class="ap-event-raw">{{raw.text}}</pre>
+          <el-button v-if="raw?.key===rowKey(row)" data-testid="ap-connection-raw-copy" @click="copyRaw(row)">复制完整原始字节（Base64）</el-button>
+          <p v-if="raw?.key===rowKey(row)&&copyStatus" role="status">{{copyStatus}}</p>
+        </details>
+      </article>
+      <p v-if="rawLoading" role="status">正在重新核证所选原始报文…</p>
+      <p v-if="rawError" role="alert">{{rawError}}</p>
+    </template>
+  </section>
+</template>
+<style scoped>
+.ap-connection-evidence{border-top:1px solid var(--el-border-color);padding-top:12px;display:grid;gap:8px}
+.ap-event-actions{display:flex;gap:8px;flex-wrap:wrap}
+.ap-connection-evidence article{padding:8px;border:1px solid var(--el-border-color-light);border-radius:6px}
+.ap-connection-evidence h4,.ap-connection-evidence h5,.ap-connection-evidence p{margin:0}
+.ap-connection-evidence p{overflow-wrap:anywhere}
+.ap-event-raw{max-height:250px;overflow:auto;white-space:pre-wrap}
+</style>

@@ -252,7 +252,8 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
         assert client.get(ap_endpoint,params=ap_query|{"role":"PRIMARY"},headers=headers).status_code==403
         assert client.get(ap_endpoint,params=ap_query|{"source_id":"1"},headers=headers).status_code==400
         assert client.get(ap_endpoint,params=ap_query|{"after_session_id":"1"},headers=headers).status_code==400
-        seen=[];scanned=0;continuation={};empty=0
+        assert client.get(ap_endpoint,params=ap_query|{"raw_sequence":"1"},headers=headers).status_code==400
+        seen=[];scanned=0;continuation={};empty=0;raw_queries={}
         while True:
             observed=client.get(ap_endpoint,params=ap_query|continuation,headers=headers)
             assert observed.status_code==200,observed.text
@@ -264,6 +265,26 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
             assert ap_page["scanned_count"]==1
             scanned+=ap_page["scanned_count"]
             seen.extend(ap_page["items"])
+            for selected in ap_page["items"]:
+                original_query=ap_query|continuation|{
+                    "source_id":str(selected["source_id"]),"generation_id":str(selected["generation_id"]),
+                    "raw_task_id":str(selected["task_id"]),"raw_task_session_id":str(selected["task_session_id"]),
+                    "raw_session_id":str(selected["raw_session_id"]),"raw_stream_id":str(selected["raw_stream_id"]),
+                    "raw_sequence":str(selected["sequence"]),"raw_sha256":selected["raw_sha256"],
+                    "segment_receipt_sha256":selected["segment_receipt_sha256"],
+                }
+                raw_queries[selected["raw_locator"]]=original_query
+                verified=client.get(ap_endpoint,params=original_query,headers=headers)
+                assert verified.status_code==200,verified.text
+                assert verified.headers["content-type"]=="application/octet-stream"
+                assert verified.headers["cache-control"]=="no-store"
+                assert verified.headers["x-netconsole-raw-payload-sha256"]==selected["raw_sha256"]
+                assert verified.headers["x-netconsole-raw-receipt-sha256"]==selected["segment_receipt_sha256"]
+                assert len(verified.content)==selected["raw_bytes"] and sha256(verified.content).hexdigest()==selected["raw_sha256"]
+                assert verified.content in {datagrams[0],datagrams[1],streams[0]}
+                for wrong in ({"raw_sha256":"f"*64},{"raw_sequence":"999999"},{"raw_task_id":"999999"},
+                              {"segment_receipt_sha256":"e"*64},{"generation_id":str(int(selected["generation_id"])+1)}):
+                    assert client.get(ap_endpoint,params=original_query|wrong,headers=headers).status_code==403
             empty+=int(not ap_page["items"])
             if not ap_page["has_more"]:
                 assert ap_page["next_cursor"] is None
@@ -351,6 +372,8 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
             export.build_enrolled_unattended_history_export(reopened,**selection)
         assert client.get(endpoint,params=params,headers=headers).status_code == 503
         assert client.get(ap_endpoint,params=ap_query|{"scan_limit":32},headers=headers).status_code==503
+        exact_tampered=raw_queries[raw_path.relative_to(leaf/"raw").as_posix()]
+        assert client.get(ap_endpoint,params=exact_tampered,headers=headers).status_code==503
         denied=client.get(export_endpoint,params=query,headers=headers)
         assert denied.status_code==409 and "content-disposition" not in denied.headers
         raw_path.write_bytes(original)

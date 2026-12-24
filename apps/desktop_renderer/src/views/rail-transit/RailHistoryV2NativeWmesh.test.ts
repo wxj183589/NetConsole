@@ -5,6 +5,7 @@ import { apiRequest } from '../../api/client'
 import { clearSiteContext, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
 import RailHistoryV2View from './RailHistoryV2View.vue'
 import GroundArchiveWmeshSwitches from './GroundArchiveWmeshSwitches.vue'
+import NativeApConnectionEvidence from './NativeApConnectionEvidence.vue'
 import GroundNativeMrHistory from '../../components/ground-unattended/GroundNativeMrHistory.vue'
 
 const binding = { siteId: '41', launchId: 'a'.repeat(32) }
@@ -514,6 +515,8 @@ it('opens independent V2 MR archive, reuses the mature verified Raw workspace, a
     const vm=pane.vm as unknown as {nativeDevice:string;nativeAddress:string;collectNativeMrMesh:()=>Promise<void>}
     vm.nativeDevice='21';await flushPromises();vm.nativeAddress='23';await flushPromises()
     expect(pane.find('[data-testid="native-mr-mesh-collect"]').exists()).toBe(false)
+    expect(pane.findComponent(NativeApConnectionEvidence).props('target')).toEqual({...binding,deviceId:'21',addressId:'23',role:'BACKUP',from:pane.props('startTime'),before:pane.props('endTime')})
+
     await vm.collectNativeMrMesh()
     expect(runtime.collect).not.toHaveBeenCalled()
     await pane.get('[data-testid="native-mr-mesh-history"]').trigger('click');await flushPromises()
