@@ -11,6 +11,14 @@ from netconsole.services.local_network_services.protocols import (
 )
 
 
+TCP_CONNECTION_CAPACITY_REJECTION = "tcp_connection_capacity"
+
+
+class _IntegerSyslogTcpServer(TcpServer):
+    def report_capacity_rejection(self, client_address):
+        self.report_syslog_rejection(client_address, TCP_CONNECTION_CAPACITY_REJECTION)
+
+
 class _AdmissionClosed(Exception):
     pass
 
@@ -138,7 +146,7 @@ def open_integer_syslog_tcp(
         submit_batch is not None and not callable(submit_batch)
     ):
         raise ValueError("invalid native Syslog TCP batch contract")
-    server = TcpServer(address, _IntegerSyslogTcpHandler, bind_and_activate=False)
+    server = _IntegerSyslogTcpServer(address, _IntegerSyslogTcpHandler, bind_and_activate=False)
     server.stopping = stop_requested
     server.log = logging.getLogger(__name__)
     server.request_timeout = SYSLOG_TCP_IDLE_TIMEOUT_SECONDS

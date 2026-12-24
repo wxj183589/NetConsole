@@ -696,3 +696,40 @@ def test_native_tcp_keeps_idle_connection_and_delayed_frame_until_explicit_stop(
             assert tcp.recv(1) == b""
     finally:
         ingress.stop()
+
+
+def test_native_tcp_connection_capacity_is_reported_without_claiming_record_loss():
+    from contextlib import ExitStack
+
+    class NativeBatch(MemoryIntegerRaw):
+        def persist_batch(self, envelopes):
+            return tuple(self.persist(item) for item in envelopes)
+
+    durable = NativeBatch()
+    published = []
+    ingress = IntegerSyslogIngress(site_id=SITE_ID, run_id=RUN_ID, durable=durable,
+                                   publish=lambda env, receipt: published.append((env, receipt)))
+    address = ingress.start()
+    try:
+        with ExitStack() as sockets:
+            clients = []
+            for count in range(1, 33):
+                clients.append(sockets.enter_context(socket.create_connection(address, timeout=2)))
+                _wait_for(lambda: len(ingress._listeners.tcp._clients) == count)
+            excess = sockets.enter_context(socket.create_connection(address, timeout=2))
+            assert excess.recv(1) == b""
+            _wait_for(lambda: ingress.loss_snapshot().get("tcp_connections_rejected_at_capacity") == 1)
+            assert len(ingress._listeners.tcp._clients) == 32
+            # Connection rejection does not establish how many frames sender lost.
+            assert ingress.loss_snapshot()["capacity_rejections"] == 0
+            assert ingress.loss_snapshot()["rejected_before_admission"] == 0
+            clients[0].sendall(b"3 TCP")
+            udp = sockets.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            udp.sendto(b"UDP", address)
+            _wait_for(lambda: len(published) == 2)
+            assert {env.payload for env, _ in published} == {b"TCP", b"UDP"}
+            assert ingress.stop(timeout=2)
+            assert ingress.loss_snapshot().get("tcp_connections_rejected_at_capacity") == 1
+            assert not ingress.loss_snapshot().get("failure_code")
+    finally:
+        ingress.stop()

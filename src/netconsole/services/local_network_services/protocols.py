@@ -52,13 +52,20 @@ class _BoundedThreads(socketserver.ThreadingMixIn):
 
     def process_request(self, request, client_address):
         if not self.slots.acquire(blocking=False):
-            self.shutdown_request(request)
+            try:
+                self.report_capacity_rejection(client_address)
+            finally:
+                self.shutdown_request(request)
             return
         try:
             super().process_request(request, client_address)
         except RuntimeError:
             self.slots.release()
             self.shutdown_request(request)
+
+    def report_capacity_rejection(self, client_address):
+        # Other bounded services retain their existing rejection behaviour.
+        pass
 
     def process_request_thread(self, request, client_address):
         try:
