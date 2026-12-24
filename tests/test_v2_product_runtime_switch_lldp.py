@@ -272,6 +272,42 @@ def test_ordinary_lldp_selected_address_raw_current_readback_and_cancel(ordinary
                 finally:
                     with closing(site._open("tasks",writable=True)) as db,db:
                         db.execute("UPDATE collection_admissions SET role='BACKUP' WHERE task_id=?",(proof.item.task_id,))
+        observed = next(row for row in rows if row["outcome"] == "OBSERVED")
+        exact_query = query | {"session_id": str(observed["session_id"]),
+                               "receipt_sha256": observed["raw_receipt_sha256"]}
+        detail_path = f"{history_path}/{observed['task_id']}/switch-lldp-neighbors"
+        raw_path = f"{history_path}/{observed['task_id']}/raw"
+        original_detail = client.get(detail_path, params=exact_query, headers=headers).json()
+        original_raw = client.get(raw_path, params=exact_query, headers=headers).content
+        # Current labels can change or disappear independently of the admitted
+        # historical address. Keep the original role, receipt and Raw authority.
+        for change, current_address in (("changed_ip", "192.0.2.182"),
+                                        ("changed_role", None),
+                                        ("no_addresses", None),
+                                        ("retired", None)):
+            with closing(site._open("static", writable=True)) as db, db:
+                if change == "changed_ip":
+                    db.execute("UPDATE management_addresses SET address=? WHERE address_id=?",
+                               (current_address, backup))
+                elif change == "changed_role":
+                    db.execute("UPDATE management_addresses SET role='PRIMARY' WHERE address_id=?", (backup,))
+                elif change == "no_addresses":
+                    db.execute("DELETE FROM management_addresses WHERE device_id=?", (device,))
+                else:
+                    db.execute("UPDATE devices SET retired=1 WHERE device_id=?", (device,))
+            filtered = client.get(history_path, params=query | {"operation": "SWITCH_LLDP",
+                "device_id": str(device), "address_id": str(backup), "role": "BACKUP"}, headers=headers)
+            assert filtered.status_code == 200, (change, filtered.text)
+            historical = next(row for row in filtered.json()["items"] if row["task_id"] == observed["task_id"])
+            assert historical["current_address"] == current_address
+            assert historical["role"] == "BACKUP"
+            assert historical["raw_receipt_sha256"] == observed["raw_receipt_sha256"]
+            detail = client.get(detail_path, params=exact_query, headers=headers)
+            assert detail.status_code == 200, (change, detail.text)
+            assert detail.json() == original_detail
+            saved = client.get(raw_path, params=exact_query, headers=headers)
+            assert saved.status_code == 200 and saved.content == original_raw
+            assert original_detail["captured_address"] == "192.0.2.82"
 
 
 def test_runtime_lldp_capability_requires_actual_dynamic_schema(ordinary):

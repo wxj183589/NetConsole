@@ -136,6 +136,39 @@ it('isolates same-site management-address changes from late LLDP and port pages'
   wrapper.unmount()
 })
 
+it('clears a removed selected address and rejects its late Current responses', async () => {
+  let finishLldp!: (page: SwitchLldpPage) => void
+  let finishPorts!: (page: unknown) => void
+  mocks.getSwitchLldpPage.mockReturnValueOnce(new Promise(resolve => { finishLldp = resolve }))
+    .mockResolvedValueOnce({ ...absent, address_id: 13 })
+  mocks.getSwitchPortInventory.mockReturnValueOnce(new Promise(resolve => { finishPorts = resolve }))
+    .mockResolvedValueOnce({ ...absent, address_id: 13 })
+  const backup = { address_id: 13, role: 'BACKUP', address: '192.0.2.13' }
+  const wrapper = mount(Panel, { props: { ...props, addresses: [...props.addresses, backup] } })
+  await wrapper.get('select').setValue('12')
+  const lldpSignal = mocks.getSwitchLldpPage.mock.calls[0][1].signal
+  const portSignal = mocks.getSwitchPortInventory.mock.calls[0][1]
+  await wrapper.setProps({ addresses: [backup] })
+  expect((wrapper.get('select').element as HTMLSelectElement).value).toBe('')
+  expect(lldpSignal.aborted).toBe(true)
+  expect(portSignal.aborted).toBe(true)
+  finishLldp({ ...observed, items: [{ local_interface: 'Removed-LLDP' }] })
+  finishPorts({ ...observed, items: [{ interface_name: 'Removed-Port' }] })
+  await flushPromises()
+  expect(wrapper.text()).not.toContain('Removed-')
+  expect(wrapper.text()).not.toContain('无当前 LLDP 观测记录')
+  expect(wrapper.find('[aria-label="SWITCH_PORT_INVENTORY 当前端口"]').exists()).toBe(false)
+  await wrapper.get('select').setValue('13')
+  await flushPromises()
+  expect(mocks.getSwitchLldpPage.mock.calls[1][0].addressId).toBe('13')
+  expect(wrapper.text()).toContain('无当前 LLDP 观测记录')
+  await wrapper.setProps({ addresses: [] })
+  expect(wrapper.find('select').exists()).toBe(false)
+  expect(wrapper.text()).toContain('无可用管理地址')
+  expect(wrapper.text()).not.toContain('无当前 LLDP 观测记录')
+  wrapper.unmount()
+})
+
 it('offers one explicit POST only for exact available scope, then refreshes true zero observation', async () => {
   mocks.getSwitchLldpCollectionStatus.mockResolvedValueOnce(availability(true))
   mocks.getSwitchLldpPage.mockResolvedValueOnce(absent).mockResolvedValueOnce(observed)

@@ -512,6 +512,26 @@ describe('JobCenterView V2 product integration', () => {
     wrapper.unmount()
   })
 
+  it('keeps exact historical address filtering when the current address is gone', async () => {
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    await flushPromises()
+    const row={session_id:31,task_id:30,operation:'SWITCH_LLDP',state:'COMPLETED',device_id:11,address_id:22,role:'BACKUP',
+      device_name:null,current_address:null,admitted_at_ns:100,completed_at_ns:200,outcome:'OBSERVED',fact_count:1,
+      raw_receipt_sha256:'b'.repeat(64),quick_ping_fact_evidence:null,first_probe_received_at:null,last_probe_received_at:null}
+    const result={site_id:scope.siteId,launch_id:scope.launchId,items:[row],next_cursor:null,unknown_time_count:0}
+    mocks.apiRequest.mockResolvedValue(result)
+    const history=wrapper.get('[data-testid="v2-task-history"]')
+    await history.get('[data-testid="v2-task-history-query"]').trigger('click');await flushPromises()
+    expect(history.text()).toContain('无当前设备登记')
+    await history.get('[data-testid="v2-task-history-filter-address"]').trigger('click');await flushPromises()
+    const sent=new URL(mocks.apiRequest.mock.calls[1][0],'http://localhost').searchParams
+    expect(sent.get('device_id')).toBe('11');expect(sent.get('address_id')).toBe('22');expect(sent.get('role')).toBe('BACKUP')
+    expect(history.get('[data-testid="v2-task-history-target"]').text()).toContain('历史管理地址')
+    expect(history.find('[data-testid="v2-task-switch-lldp-neighbors"]').exists()).toBe(true)
+    expect(history.find('[data-testid="v2-persisted-task-raw"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
   it('opens the exact selected historical switch port Facts, never Current, and removes stale detail',async()=>{
     const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
     await flushPromises()
