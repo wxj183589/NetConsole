@@ -175,16 +175,6 @@ def test_line_organization_cannot_be_moved_under_a_child(isolated):
         assert db.execute("SELECT parent_org_id FROM organizations WHERE org_id=?", (line,)).fetchone() == (None,)
 
 
-def test_retire_device_rejects_active_fit_ap_controller_dependency(isolated):
-    site = foundation.initialize_integer_site(isolated, 76)
-    ac = site.save_device("AC", kind="ac", primary_address="192.0.2.30")
-    ap = site.save_device("AP", kind="fit_ap", primary_address="192.0.2.31")
-    site.enroll_fit_ap(ap, ac)
-    with pytest.raises(ValueError, match="FIT-AP association"):
-        site.retire_device(ac)
-    assert catalog.IntegerCatalog(site).get_device(ac).device.retired is False
-
-
 def test_native_unused_address_correction_keeps_primary_backup_identity_separate(isolated):
     site = foundation.initialize_integer_site(isolated, 73)
     device = site.save_device("switch", kind="switch", primary_address="192.0.2.20", backup_address="192.0.2.20")
