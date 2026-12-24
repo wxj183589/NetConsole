@@ -511,6 +511,7 @@ onUnmounted(reset)
     </template>
     <section v-if="addressId" aria-label="SWITCH_PORT_INVENTORY 当前端口">
       <h4>交换机端口 Current</h4>
+      <p>请在设备档案确认厂商后采集。H3C（华三）及 ZTE（中兴）5960X-ES V2.00.20.03 支持端口采集；未知厂商不会发送华三命令。</p>
       <button v-if="portCollectionAvailable && !portCollecting && !portCollectionUnconfirmed && !portUncertainAddress && !portPendingAddress && !uncertainAddress && !ordinaryPendingAddress && !portRecoveryBusy" type="button" @click="collectPortInventory">
         采集一次交换机端口
       </button>

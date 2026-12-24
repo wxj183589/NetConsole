@@ -162,7 +162,7 @@ def test_machine_transfer_revision_conflict_and_switch_fact_return(isolated):
         import_machine_return(site, conflicting, source_id=source, generation_id=generation)
 
 
-def _native_collection_fixture(site, source, generation, device, operation, role, stamp, *, native_path_ids=False, native_projection=False, native_unauthenticated=False):
+def _native_collection_fixture(site, source, generation, device, operation, role, stamp, *, native_path_ids=False, native_projection=False, native_unauthenticated=False, native_vendor="H3C"):
     """Provision isolated, deterministic completed evidence, not actual Windows capture."""
     from threading import Event
     from netconsole.core.v2_integer_identity import SourceDeviceKey
@@ -202,10 +202,12 @@ def _native_collection_fixture(site, source, generation, device, operation, role
             resource_items=list(_resource_rows(outputs,device,stamp))
         else:
             from netconsole.application.rail_transit.v2_persistent_switch_ports import IntegerSwitchPortCapture,_raw_envelope,parse_switch_port_outputs
-            from test_v2_persistent_switch_ports import _INTERFACE,_LLDP,_OPTICAL
+            from test_v2_persistent_switch_ports import _INTERFACE,_LLDP,_OPTICAL,_zte_outputs
             outputs={"display interface brief":_INTERFACE,"display lldp neighbor-information list":_LLDP,"display transceiver diagnosis interface":_OPTICAL}
-            raw_payload=_raw_envelope(IntegerSwitchPortCapture(site.site_id,source,generation,device,address_id,address),stamp,outputs)
-            switch_items=parse_switch_port_outputs(outputs)
+            if native_vendor == "ZTE":
+                outputs = _zte_outputs()
+            raw_payload=_raw_envelope(IntegerSwitchPortCapture(site.site_id,source,generation,device,address_id,address,native_vendor),stamp,outputs)
+            switch_items=parse_switch_port_outputs(outputs,vendor=native_vendor)
     digest = sha256(raw_payload).hexdigest()
     capture = dict(
         site_id=site.site_id, source_id=source, generation_id=generation,
@@ -221,6 +223,8 @@ def _native_collection_fixture(site, source, generation, device, operation, role
         )
     else:
         capture.update(device_id=device)
+        if native_vendor == "ZTE":
+            capture["vendor"]="ZTE"
         kind, domain = "switch-port-inventory", "switch_port_inventory"
         count = publish_switch_port_snapshot(
             owner, task_id=admission.task_id, session_id=admission.session_id, device_id=device,
@@ -2992,7 +2996,7 @@ def test_opaque_v2_resource_raw_is_not_reprojection_evidence():
         _verify_native_base_return_projection(fact,b'{"kind":"switch-port-inventory"}',site_id=8,source_id=1,generation_id=1)
 
 
-@pytest.mark.parametrize("stage",["normal","before_raw","after_facts","shared_address","normal_old"])
+@pytest.mark.parametrize("stage",["normal","before_raw","after_facts","shared_address","normal_old","normal_zte"])
 def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,enrolled,stage):
     from io import StringIO
     from types import SimpleNamespace
@@ -3018,7 +3022,13 @@ def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,e
     selected=sender.resolve_target(ac,sender_addr)
     source,generation=selected.source_id,selected.generation_id
     first,ac_raw,_=_native_collection_fixture(site,source,generation,ac,"AC_FIT_AP_RESOURCES","PRIMARY",100,native_path_ids=True,native_projection=True,native_unauthenticated=stage!='normal_old')
-    second,sw_raw,_=_native_collection_fixture(site,source,generation,switch,"SWITCH_PORT_INVENTORY","BACKUP",110,native_path_ids=True,native_projection=True)
+    second,sw_raw,_=_native_collection_fixture(site,source,generation,switch,"SWITCH_PORT_INVENTORY","BACKUP",110,native_path_ids=True,native_projection=True,native_vendor="ZTE" if stage=="normal_zte" else "H3C")
+    if stage=="normal_zte":
+        from netconsole.application.rail_transit.v2_persistent_switch_ports import parse_switch_port_outputs
+        from test_v2_persistent_switch_ports import _zte_outputs
+        switch_count=len(parse_switch_port_outputs(_zte_outputs(),vendor="ZTE"))
+    else:
+        switch_count=2
     if stage=="shared_address":
         third,sw_primary_raw,_=_native_collection_fixture(site,source,generation,switch,"SWITCH_PORT_INVENTORY","PRIMARY",120,native_path_ids=True,native_projection=True)
 
@@ -3050,7 +3060,7 @@ def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,e
     receiver.register_local_source(11,21)
     prior=receiver.static_receipt
     assert action(receiver,"import-lldp-transfer")=="failed"
-    if stage not in {"normal","shared_address","normal_old"}:
+    if stage not in {"normal","shared_address","normal_old","normal_zte"}:
         helper="_write_raw" if stage=="before_raw" else "finish_collection_task"
         original=getattr(transfer,helper)
         def fail(*_a,**_k):
@@ -3099,7 +3109,7 @@ def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,e
         for operation,device,address,expected in (("AC_FIT_AP_RESOURCES",host_ac,ac_addr,ac_raw),("SWITCH_PORT_INVENTORY",host_sw,sw_addr,sw_raw)):
             item,=read_collection_history(site,operation=operation,device_id=device,address_id=address)
             bound,data,_=read_collection_raw_evidence(site,item.task_id)
-            assert data==expected and bound.fact_count==(1 if operation=="AC_FIT_AP_RESOURCES" else 2)
+            assert data==expected and bound.fact_count==(1 if operation=="AC_FIT_AP_RESOURCES" else switch_count)
     budget=ResourceBudget()
     owners={"AC_FIT_AP_RESOURCES":ProductRuntimeAcResourceCoordinator(host,"AC_FIT_AP_RESOURCES",budget=budget,sample=lambda:ResourceSample(budget.disk_soft_bytes+1)),
             "SWITCH_PORT_INVENTORY":ProductRuntimeSwitchPortCoordinator(host,"SWITCH_PORT_INVENTORY",budget=budget,sample=lambda:ResourceSample(budget.disk_soft_bytes+1))}
@@ -3113,7 +3123,7 @@ def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,e
             assert client.get(url,params=params).status_code==401
             result=client.get(url,params=params,headers={"x-netconsole-session":token})
             assert result.status_code==200,result.text
-            assert result.json()["status"]=="observed" and len(result.json()["items"])==(1 if route=="ac-fit-ap-resources" else 2)
+            assert result.json()["status"]=="observed" and len(result.json()["items"])==(1 if route=="ac-fit-ap-resources" else switch_count)
             if route=="ac-fit-ap-resources":
                 current=result.json()
                 unauth_params=params|{"role":"PRIMARY","address":"192.0.2.77",
@@ -3141,13 +3151,13 @@ def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,e
                 assert client.get(url+"/unauthenticated",params=unauth_params,headers={"x-netconsole-session":token}).json()==report.json()
 
         _assert_resource_peer_history(client,host,host_ac,ac_addr,"AC_FIT_AP_RESOURCES",100,100,ac_raw,"COMMITTED_FACTS_NATIVE_RAW_REPARSED",source)
-        _assert_resource_peer_history(client,host,host_sw,sw_addr,"SWITCH_PORT_INVENTORY",110,110,sw_raw,"COMMITTED_FACTS_NATIVE_RAW_REPARSED",source)
+        _assert_resource_peer_history(client,host,host_sw,sw_addr,"SWITCH_PORT_INVENTORY",110,110,sw_raw,"COMMITTED_FACTS_NATIVE_RAW_REPARSED",source,expected_count=switch_count)
         if stage=="shared_address":
             _assert_resource_peer_history(client,host,host_sw,sw_primary_addr,"SWITCH_PORT_INVENTORY",120,120,sw_primary_raw,"COMMITTED_FACTS_NATIVE_RAW_REPARSED",source)
 
 
 
-def _assert_resource_peer_history(client,host,device,address,operation,capture_at,terminal_at,payload,evidence,source):
+def _assert_resource_peer_history(client,host,device,address,operation,capture_at,terminal_at,payload,evidence,source,*,expected_count=None):
     url="/api/v2/integer/history-index/resource-return"
     params={"site_id":str(host.enrollment.site_id),"requested_launch_id":host.launch_id,"operation":operation,
         "device_id":str(device),"address_id":str(address)}
@@ -3160,7 +3170,7 @@ def _assert_resource_peer_history(client,host,device,address,operation,capture_a
     assert result["evidence"]=="MACHINE_RESOURCE_RETURN_RECONCILED"
     assert result["sources"]==[{"source_id":str(source),"name":"sender"}]
     item,=result["items"]
-    assert item["resource_evidence"]==evidence and item["capture_at_ns"]==str(capture_at) and len(item["observations"])==(2 if operation=="SWITCH_PORT_INVENTORY" else 1)
+    assert item["resource_evidence"]==evidence and item["capture_at_ns"]==str(capture_at) and len(item["observations"])==(expected_count if expected_count is not None else (2 if operation=="SWITCH_PORT_INVENTORY" else 1))
     page=client.get(url,params=params|window|{"source_id":str(source)},headers=headers)
     assert page.status_code==200 and page.json()["items"]==result["items"]
     page=client.get(url,params=params|window|{"source_id":"123456"},headers=headers)

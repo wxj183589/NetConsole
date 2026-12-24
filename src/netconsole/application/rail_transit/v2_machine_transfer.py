@@ -608,12 +608,12 @@ def _verify_native_base_return_projection(fact,payload,*,site_id,source_id,gener
             raise ValueError("native AC resource Raw command envelope differs")
         projected=_resource_rows(envelope,fact["device_local_id"],fact["observed_at_ns"])
     else:
-        from netconsole.application.rail_transit.v2_persistent_switch_ports import IntegerSwitchPortCapture,_COMMANDS,_raw_envelope,_reject_cli_error,parse_switch_port_outputs
+        from netconsole.application.rail_transit.v2_persistent_switch_ports import IntegerSwitchPortCapture,_capture_commands,_raw_envelope,_reject_cli_error,parse_switch_port_outputs
         from netconsole.repositories.v2_persistent_switch_ports import _ports_json as canonical
         try:
             scope=IntegerSwitchPortCapture(**envelope["scope"])
             commands=envelope["commands"]
-            if type(commands) is not list or [entry["command"] for entry in commands]!=list(_COMMANDS):
+            if type(commands) is not list or [entry["command"] for entry in commands]!=list(_capture_commands(scope)):
                 raise ValueError("native switch command sequence differs")
             outputs={entry["command"]:entry["output"] for entry in commands}
             if any(type(value) is not str for value in outputs.values()): raise ValueError("native switch Raw output invalid")
@@ -623,8 +623,8 @@ def _verify_native_base_return_projection(fact,payload,*,site_id,source_id,gener
                 !=(site_id,source_id,generation_id,fact["device_local_id"],fact["address"])
                 or _raw_envelope(scope,fact["observed_at_ns"],outputs)!=payload):
             raise ValueError("native switch Raw capture scope differs")
-        for command,value in outputs.items(): _reject_cli_error(command,value)
-        projected=parse_switch_port_outputs(outputs)
+        for command,value in outputs.items(): _reject_cli_error(command,value,scope.vendor)
+        projected=parse_switch_port_outputs(outputs,vendor=scope.vendor)
     expected=fact["items"]
     if operation=="AC_FIT_AP_RESOURCES":
         # The reused legacy parser injects processing-wall-clock updated_at,
@@ -880,6 +880,15 @@ def capture_machine_return_facts(
                 }
                 if item.operation == "AC_FIT_AP_RESOURCES":
                     capture["role"] = item.role
+                elif item.operation == "SWITCH_PORT_INVENTORY":
+                    # The new vendor-qualified envelope is rederived below; never
+                    # infer a current vendor from the destination Static profile.
+                    try:
+                        scope = json.loads(payload).get("scope", {})
+                    except (ValueError, AttributeError):
+                        scope = {}
+                    if isinstance(scope, dict) and scope.get("vendor") == "ZTE":
+                        capture["vendor"] = "ZTE"
                 if json.loads(receipt) != {
                     "kind": kind, "schema": 1, "capture": capture, "session_id": item.session_id,
                     "observed_at_ns": item.observed_at_ns, "size": len(payload), "raw_sha256": fact[7],

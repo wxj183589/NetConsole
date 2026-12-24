@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import ExitStack, closing
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from hashlib import sha256
 import json
 import re
@@ -15,7 +15,7 @@ from netconsole.application.rail_transit.v2_integer_persistent_collector_lease i
 )
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object, _publish_approved_empty_pair
 from netconsole.application.rail_transit.v2_persistent_switch_ports import (
-    H3cSwitchPortSession, IntegerSwitchPortCapture, capture_h3c_switch_ports, parse_switch_port_outputs, _COMMANDS, _reject_cli_error, _raw_envelope,
+    H3cSwitchPortSession, IntegerSwitchPortCapture, capture_h3c_switch_ports, parse_switch_port_outputs, _capture_commands, _capture_scope, _reject_cli_error, _raw_envelope,
 )
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
@@ -101,7 +101,7 @@ def _pin_folder(root, site, slot, held):
 
 def _receipt(target: IntegerSwitchPortCapture, session_id: int, payload: bytes, observed_at_ns: int) -> bytes:
     return json.dumps({
-        "kind": "switch-port-inventory", "schema": 1, "capture": asdict(target),
+        "kind": "switch-port-inventory", "schema": 1, "capture": _capture_scope(target),
         "session_id": require_id(session_id), "observed_at_ns": require_id(observed_at_ns),
         "size": len(payload), "raw_sha256": sha256(payload).hexdigest(),
     }, sort_keys=True, separators=(",", ":")).encode("ascii")
@@ -215,17 +215,18 @@ def publish_approved_switch_ports(projection: ApprovedSwitchPortProjection, *, t
 def verify_switch_port_readback(site, target, task_id, session_id, stamp, payload, count):
     body = json.loads(payload)
     commands = body.get("commands") if type(body) is dict else None
-    if type(commands) is not list or len(commands) != len(_COMMANDS):
+    expected_commands = _capture_commands(target)
+    if type(commands) is not list or len(commands) != len(expected_commands):
         raise ValueError("switch port retained Raw is not a complete observation")
     outputs = {}
-    for command, entry in zip(_COMMANDS, commands, strict=True):
+    for command, entry in zip(expected_commands, commands, strict=True):
         if type(entry) is not dict or entry.get("command") != command or type(entry.get("output")) is not str:
             raise ValueError("switch port Raw command sequence differs")
-        _reject_cli_error(command, entry["output"])
+        _reject_cli_error(command, entry["output"], target.vendor)
         outputs[command] = entry["output"]
     if _raw_envelope(target, stamp, outputs) != payload:
         raise ValueError("switch port retained Raw scope/digest differs")
-    ports = parse_switch_port_outputs(outputs)
+    ports = parse_switch_port_outputs(outputs, vendor=target.vendor)
     expected = {
         "task_id": task_id, "session_id": session_id, "site_id": target.site_id,
         "device_id": target.device_id, "address_id": target.address_id, "source_id": target.source_id,

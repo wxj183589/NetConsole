@@ -18,13 +18,14 @@ from netconsole.backend import v2_persistent_catalog as product
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 from test_v2_product_runtime_optical import ordinary  # noqa: F401
-from test_v2_persistent_switch_ports import _INTERFACE, _LLDP, _OPTICAL
+from test_v2_persistent_switch_ports import _INTERFACE, _LLDP, _OPTICAL, _zte_outputs
 
 
-@pytest.mark.parametrize("use_saved", [False, True])
-def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(ordinary, monkeypatch, use_saved):
+@pytest.mark.parametrize("use_saved,vendor", [(False,"H3C"),(True,"H3C"),(True,"ZTE")])
+def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(ordinary, monkeypatch, use_saved, vendor):
     f = ordinary
     site = f.site
     device = site.register_device("Ordinary switch", kind="switch")
@@ -43,7 +44,10 @@ def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(o
         pytest.fail("ordinary switch port may not open external grant")
         yield
     monkeypatch.setattr(fixed,"_hold_native_grant",external)
-    outputs=dict(zip(ports._COMMANDS,(_INTERFACE,_LLDP,_OPTICAL),strict=True))
+    outputs=_zte_outputs() if vendor == "ZTE" else dict(zip(ports._COMMANDS,(_INTERFACE,_LLDP,_OPTICAL),strict=True))
+    expected_rows=ports.parse_switch_port_outputs(outputs,vendor=vendor)
+    expected_rx="-11.9" if vendor == "ZTE" else "-2.10"
+    optical_port="xgei-0/1/1/2" if vendor == "ZTE" else "GigabitEthernet1/0/1"
     calls = []
     class Host:
         host = "192.0.2.82"
@@ -53,6 +57,7 @@ def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(o
     host = Host()
     @contextmanager
     def session(slot, *, credential_provider, **kw):
+        assert kw["vendor"] == vendor
         assert credential_provider(slot).slot == slot
         assert slot.approved_address == host.host
         yield host
@@ -70,6 +75,9 @@ def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(o
         return private({"command":"prepare-runtime-collection","operation":"switch-port-inventory","request_id":token,
             "site_id":str(site.site_id),"launch_id":f.launch,"device_id":str(device),"address_id":str(target)})
     assert prepare("a"*32,f.other_address)["status"]=="failed"
+    assert prepare("f"*32)["status"]=="failed"  # unconfirmed vendor never issues H3C fallback
+    assert not calls
+    write_device_metadata(site,device,vendor=vendor,model=None,serial=None,expected_updated_at_ns=None)
     assert prepare("b"*32)["status"]=="prepared"
     scope=json.loads(output.getvalue().splitlines()[-1])["scope"]
     assert scope["role"]=="BACKUP" and scope["address"]==host.host
@@ -131,7 +139,7 @@ def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(o
             assert not calls
             result=client.post(path+"/collect",params=params,headers=headers|{"x-netconsole-switch-port-request":"b"*32})
             assert result.status_code==200,result.text
-            assert result.json()["status"]=="observed" and result.json()["count"]==2
+            assert result.json()["status"]=="observed" and result.json()["count"]==len(expected_rows)
             proof=owner.read_collection_evidence(int(result.json()["task_id"]))
             assert [item["output"] for item in json.loads(proof.payload)["commands"]]==list(outputs.values()) and proof.task.state=="COMPLETED"
             task_id=str(result.json()["task_id"])
@@ -147,19 +155,20 @@ def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(o
             response=client.get(f"/api/v2/integer/collection-history/{task_id}/raw",params=query,headers=headers)
             assert response.status_code==200 and response.content==proof.payload
             current=client.get(path,params=params,headers=headers).json()
-            assert current["items"][0]["rx_power"]=="-2.10"
+            assert next(row for row in current["items"] if row["interface_name"]==optical_port)["rx_power"]==expected_rx
             assert int(current["observed_at_ns"])==proof.item.observed_at_ns
             assert client.get(path,params=params|{"address_id":str(primary)},headers=headers).json()["status"]=="absent"
             assert owner.task_snapshot()["tasks"][0]["operation"]=="SWITCH_PORT_INVENTORY"
-            outputs[ports._COMMANDS[1]]="% Unrecognized command"
+            previous_output=list(outputs.values())[0]
+            outputs[list(outputs)[1]]="% Unrecognized command"
             next_scope=prepare("c"*32)["scope"]
             assert private({"command":"provide-switch-port-inventory-credential","request_id":"c"*32,
                 "scope":next_scope,"port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
             failed=client.post(path+"/collect",params=params,headers=headers|{"x-netconsole-switch-port-request":"c"*32})
             assert failed.status_code==200 and failed.json()["status"]=="raw_only"
             evidence=owner.read_collection_evidence(int(failed.json()["task_id"]))
-            assert [item["output"] for item in json.loads(evidence.payload)["commands"]]==[_INTERFACE,"% Unrecognized command"] and evidence.task.state=="RAW_ONLY"
-            assert client.get(path,params=params,headers=headers).json()["items"][0]["rx_power"]=="-2.10"
+            assert [item["output"] for item in json.loads(evidence.payload)["commands"]]==[previous_output,"% Unrecognized command"] and evidence.task.state=="RAW_ONLY"
+            assert next(row for row in client.get(path,params=params,headers=headers).json()["items"] if row["interface_name"]==optical_port)["rx_power"]==expected_rx
             # The retained Raw/index alone cannot certify corrupted business Facts.
             with closing(site._open("history",writable=True)) as db,db:
                 db.execute("UPDATE switch_port_facts SET ports_json='[]' WHERE task_id=?",(task_id,))
@@ -191,6 +200,8 @@ def test_two_selected_switches_share_finite_scheduler_and_exact_task_ownership(o
 
     f=ordinary;site=f.site
     device_a,device_b=(site.register_device(name,kind="switch") for name in ("Switch A","Switch B"))
+    for device in (device_a, device_b):
+        write_device_metadata(site, device, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
     a=site.register_management_address(device_a,"PRIMARY","192.0.2.81")
     alternate=site.register_management_address(device_a,"BACKUP","192.0.2.82")
     b=site.register_management_address(device_b,"PRIMARY","192.0.2.83")

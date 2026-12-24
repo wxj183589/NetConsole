@@ -18,6 +18,7 @@ from netconsole.backend import v2_persistent_catalog as product
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 from test_v2_product_runtime_optical import ordinary  # noqa: F401
 from test_v2_persistent_switch_lldp import _HEADER, _ROW, _END
@@ -27,6 +28,7 @@ def test_ordinary_lldp_selected_address_raw_current_readback_and_cancel(ordinary
     f = ordinary
     site = f.site
     device = site.register_device("Ordinary switch", kind="switch")
+    write_device_metadata(site, device, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
     primary = site.register_management_address(device, "PRIMARY", "192.0.2.81")
     backup = site.register_management_address(device, "BACKUP", "192.0.2.82")
     monkeypatch.setattr(raw,"pin_persistent_windows_root",admission.pin_persistent_windows_root)
@@ -193,7 +195,10 @@ def test_two_selected_lldp_switches_share_finite_scheduler_and_exact_task_owners
 
     f=ordinary;site=f.site
     device_a,device_b=(site.register_device(name,kind="switch") for name in ("Switch A","Switch B"))
+    for device in (device_a, device_b):
+        write_device_metadata(site, device, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
     device_c=site.register_device("Switch C",kind="switch")
+    write_device_metadata(site, device_c, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
     c=site.register_management_address(device_c,"PRIMARY","192.0.2.84")
     a=site.register_management_address(device_a,"PRIMARY","192.0.2.81")
     alternate=site.register_management_address(device_a,"BACKUP","192.0.2.82")

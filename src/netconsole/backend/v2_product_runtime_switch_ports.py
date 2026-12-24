@@ -5,7 +5,7 @@ from sqlite3 import DatabaseError
 
 from netconsole.application.rail_transit.v2_persistent_switch_lldp import ApprovedSwitchLldpSlot
 from netconsole.application.rail_transit.v2_persistent_switch_port_capture import ApprovedSwitchPortSlot
-from netconsole.application.rail_transit.v2_persistent_switch_ports import IntegerSwitchPortCapture
+from netconsole.application.rail_transit.v2_persistent_switch_ports import IntegerSwitchPortCapture, confirmed_switch_port_vendor
 from netconsole.application.rail_transit.v2_integer_trackside_switch import IntegerTracksideSwitchRequest, _read_current_switch_address
 from netconsole.backend.v2_product_switch_ports_approval import ProductSwitchPortOwner
 from netconsole.backend.v2_product_fit_ap_credentials import PendingSwitchPortCredential
@@ -79,6 +79,8 @@ class RuntimeSwitchPortOwner(RuntimeFiniteSshDrainOwner, ProductSwitchPortOwner)
         with site.transaction_guard(), closing(site._open("static")) as db:
             if _read_current_switch_address(db, request) != (grant.slot.target.approved_address,):
                 raise PermissionError("runtime switch port selected target changed")
+        if confirmed_switch_port_vendor(site, request.device_id) != grant.slot.target.vendor:
+            raise PermissionError("runtime switch port confirmed vendor changed")
         current = read_collection_task(site, grant.admission.task_id)
         if current is None or (current.session_id, current.operation, current.state) != (
             grant.admission.session_id, "SWITCH_PORT_INVENTORY", "ADMITTED",
@@ -89,6 +91,9 @@ class RuntimeSwitchPortOwner(RuntimeFiniteSshDrainOwner, ProductSwitchPortOwner)
     def _revalidate_analysis(self):
         request = self._runtime_binding.host_slot.request
         current = self._runtime_admission.resolve_target(request.device_id, request.address_id, "SWITCH_PORT_INVENTORY")
+        with self._runtime_admission.hold_site() as (site, _, __):
+            if confirmed_switch_port_vendor(site, request.device_id) != self._runtime_binding.slot.target.vendor:
+                raise PermissionError("runtime switch port confirmed vendor changed before projection")
         if (current.kind,current.source_id,current.generation_id,current.local_device_id,current.role,current.address) != (
             "switch",request.source_id,request.generation_id,request.local_device_id,request.role,self._runtime_binding.host_slot.approved_address,
         ):
@@ -160,11 +165,15 @@ class ProductRuntimeSwitchPortCoordinator(BoundedSwitchPreparations, RuntimeFini
         preview = runtime.preview_target(device_id, address_id)
         if preview.kind != "switch":
             raise PermissionError("runtime switch port selection is not a switch")
+        with runtime.hold_site() as (site, _, __):
+            vendor = confirmed_switch_port_vendor(site, device_id)
         allocated = runtime.allocate_target(device_id, address_id, self.operation)
         with runtime.hold_site() as (site, root, held), runtime.hold_local_source(site) as identity:
             target = resolve_runtime_target(site, device_id, address_id, source_id=identity.source_id, generation_id=identity.generation_id)
             if target != allocated or target.kind != preview.kind or (target.address, target.role) != (preview.address, preview.role):
                 raise PermissionError("runtime switch port selected target changed during allocation")
+            if confirmed_switch_port_vendor(site, device_id) != vendor:
+                raise PermissionError("runtime switch port confirmed vendor changed during allocation")
             qualify_runtime_switch_port(site)
             request = IntegerTracksideSwitchRequest(
                 site.site_id, target.source_id, target.generation_id, target.local_device_id,
@@ -179,7 +188,7 @@ class ProductRuntimeSwitchPortCoordinator(BoundedSwitchPreparations, RuntimeFini
                     root, site, held, operation_directory="switch_port_inventory", session_id=admitted.session_id,
                 )
                 capture = IntegerSwitchPortCapture(site.site_id,target.source_id,target.generation_id,
-                    target.device_id,target.address_id,target.address)
+                    target.device_id,target.address_id,target.address,vendor)
                 slot = ApprovedSwitchPortSlot(p.reservation,capture,admitted.session_id,p.dynamic_file_id,
                     directory,raw,receipt,p.static_file_id)
                 host_slot = ApprovedSwitchLldpSlot(p.reservation,request,target.address,admitted.session_id,

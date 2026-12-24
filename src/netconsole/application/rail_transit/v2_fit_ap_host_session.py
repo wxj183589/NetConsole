@@ -14,7 +14,7 @@ from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample, decide_pressure
 from netconsole.repositories.v2_persistent_fit_ap_target import _read_current_fit_ap_address
-from netconsole.services.netmiko_connection import H3C_NETMIKO_DEVICE_TYPE, ConnectionTarget, build_netmiko_params
+from netconsole.services.netmiko_connection import H3C_NETMIKO_DEVICE_TYPE, ZTE_NETMIKO_DEVICE_TYPE, ConnectionTarget, build_netmiko_params, encoding_for_vendor
 
 _SETUP_SECONDS = 40
 _CLOSE_SECONDS = 2
@@ -165,12 +165,15 @@ def _verify_setup_monitor(watcher) -> bool:
     return not watcher.is_alive()
 
 
-def _open_direct(address, credential, stop, *, connector):
-    # Reuse NetConsole's H3C type/encoding and bounded connection parameters,
+def _open_direct(address, credential, stop, *, connector, device_type=H3C_NETMIKO_DEVICE_TYPE):
+    # Reuse verified vendor type/encoding and bounded connection parameters,
     # but do not invoke the legacy Site Registry/Device/SSH relay resolver.
+    if device_type not in (H3C_NETMIKO_DEVICE_TYPE, ZTE_NETMIKO_DEVICE_TYPE):
+        raise PermissionError("unsupported native switch SSH driver")
     params = build_netmiko_params(ConnectionTarget(
-        "SSH", H3C_NETMIKO_DEVICE_TYPE, address, credential.port,
+        "SSH", device_type, address, credential.port,
         credential.username, credential.password,
+        encoding=encoding_for_vendor("ZTE" if device_type==ZTE_NETMIKO_DEVICE_TYPE else "H3C"),
     ))
     params.pop("_netconsole_protocol")
     owned = session = None
