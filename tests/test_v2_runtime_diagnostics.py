@@ -34,7 +34,7 @@ def test_actual_product_catalog_diagnostic_scope_and_redaction(ordinary,monkeypa
         result=client.get(diagnostic,params=params,headers=headers)
         assert result.status_code==200 and result.headers["cache-control"]=="no-store",result.text
         snapshot=result.json()
-        assert snapshot["retention"]=="CURRENT_LAUNCH_BOUNDED"
+        assert snapshot["retention"]=="CURRENT_LAUNCH_BOUNDED" and snapshot["runtime_kind"]=="PRODUCT"
         assert [item["route_template"] for item in snapshot["items"]]==[devices+"/{device_id}",devices]
         assert [item["http_status"] for item in snapshot["items"]]==[404,200]
         assert all(item["completed"] for item in snapshot["items"])

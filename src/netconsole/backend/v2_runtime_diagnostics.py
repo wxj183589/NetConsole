@@ -73,7 +73,11 @@ class RuntimeRequestJournalMiddleware:
                                     status=status, completed=completed, elapsed=monotonic()-start)
 
 
-def install_runtime_request_diagnostics(app: FastAPI, site, launch_id):
+def install_runtime_request_diagnostics(app: FastAPI, site, launch_id, *, stopped_copy=False):
+    if stopped_copy:
+        from netconsole.repositories.v2_integer_site_copy_read import _StoppedCopyReadLease
+        if type(site) is not _StoppedCopyReadLease:
+            raise ValueError("independently verified stopped-copy diagnostics lease required")
     journal = RuntimeRequestJournal()
     app.add_middleware(RuntimeRequestJournalMiddleware, journal=journal)
 
@@ -89,4 +93,5 @@ def install_runtime_request_diagnostics(app: FastAPI, site, launch_id):
         if not site.active():
             raise HTTPException(503, "runtime diagnostic scope ended", headers=_NO_STORE)
         return {"site_id": str(site.site_id), "launch_id": launch_id,
-                "retention": "CURRENT_LAUNCH_BOUNDED", **journal.snapshot()}
+                "retention": "CURRENT_LAUNCH_BOUNDED", "runtime_kind":"STOPPED_COPY" if stopped_copy else "PRODUCT",
+                **journal.snapshot()}

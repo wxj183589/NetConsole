@@ -10,6 +10,7 @@ const route=useRoute(),router=useRouter()
 const tab=computed(()=>route.query.tab==='about'?'about':'logs')
 const rows=ref<RuntimeRequestEvent[]>([]),total=ref<number|null>(null),loading=ref(false),error=ref('')
 const keyword=ref(''),level=ref('all')
+const runtimeKind=ref<'PRODUCT'|'STOPPED_COPY'|null>(null)
 const copying=ref(false),copyNotice=ref('')
 const runtimeReady=ref(getPlatformRuntimeStatus().state==='ready')
 let confirmedScope: {siteId:string;launchId:string}|undefined
@@ -35,7 +36,7 @@ let disposed=false
 function invalidate(){
   generation++;confirmedScope=undefined;copying.value=false;copyNotice.value=''
   pending?.abort();pending=undefined
-  rows.value=[];total.value=null;loading.value=false;error.value=''
+  rows.value=[];total.value=null;runtimeKind.value=null;loading.value=false;error.value=''
 }
 async function refresh(){
   invalidate()
@@ -48,7 +49,7 @@ async function refresh(){
     const current=scope()
     if(disposed||pending!==request||current?.siteId!==binding.siteId||current.launchId!==binding.launchId)return
     confirmedScope={siteId:binding.siteId,launchId:binding.launchId}
-    rows.value=result.items;total.value=result.total_observed
+    rows.value=result.items;total.value=result.total_observed;runtimeKind.value=result.runtime_kind
   }catch{if(pending===request)error.value='当前运行 API 诊断记录暂不可读，请重试。'}
   finally{if(pending===request){pending=undefined;loading.value=false}}
 }
@@ -56,7 +57,7 @@ async function copyVisibleDiagnostics(){
   const binding=scope()
   if(disposed||loading.value||copying.value||!runtimeReady.value||getPlatformRuntimeStatus().state!=='ready'||
     !binding||!confirmedScope||binding.siteId!==confirmedScope.siteId||binding.launchId!==confirmedScope.launchId||
-    total.value===null||visibleRows.value.length===0)return
+    total.value===null||runtimeKind.value===null||visibleRows.value.length===0)return
   const currentGeneration=generation
   copying.value=true;copyNotice.value=''
   // Copy only exact fields the native journal explicitly exposes. In
@@ -67,9 +68,9 @@ async function copyVisibleDiagnostics(){
     http_status:item.http_status,completed:item.completed,elapsed_ms:item.elapsed_ms,
   }))
   const report=JSON.stringify({kind:'netconsole-v2-runtime-request-diagnostics',schema:1,
-    retention:'CURRENT_LAUNCH_BOUNDED',capacity:200,total_observed:total.value,
+    retention:'CURRENT_LAUNCH_BOUNDED',runtime_kind:runtimeKind.value,capacity:200,total_observed:total.value,
     retained_count:rows.value.length,selection:'CURRENT_VISIBLE_FILTERED_METADATA',selected_count:items.length,items,
-    note:'仅当前运行的筛选请求元数据，不是完整应用日志或业务验收记录。未包含实际请求路径、内容、凭据、局点或运行编号。'},null,2)
+    note:runtimeKind.value==='STOPPED_COPY'?'仅本次独立只读副本后端请求元数据，不是源电脑或原业务日志。未包含实际请求路径、内容、凭据、局点或运行编号。':'仅当前运行的筛选请求元数据，不是完整应用日志或业务验收记录。未包含实际请求路径、内容、凭据、局点或运行编号。'},null,2)
   try{
     const result=await getPlatformAdapter().writeClipboardText(report)
     if(!disposed&&generation===currentGeneration)
@@ -99,7 +100,8 @@ onBeforeUnmount(()=>{disposed=true;invalidate();remove?.()})
     </header>
     <el-tabs :model-value="tab" type="border-card" class="maintenance-tabs" @tab-change="selectTab">
       <el-tab-pane label="当前运行诊断" name="logs">
-        <p class="hint">仅保留当前正式 V2 后端最近 200 条已认证 API 请求元数据，关闭或切换局点后不保留。不是完整应用日志、设备原始日志或任务验收记录；不读取请求内容、地址、凭据或业务数据库。</p>
+        <p v-if="runtimeKind==='STOPPED_COPY'" class="hint">当前独立只读副本：仅保留本次副本后端最近 200 条已认证 API 请求元数据，关闭副本后不保留。不读取源电脑日志、业务原始日志、请求内容、地址、凭据或业务数据库。</p>
+        <p v-else class="hint">仅保留当前 V2 后端最近 200 条已认证 API 请求元数据，关闭或切换局点后不保留。不是完整应用日志、设备原始日志或任务验收记录；不读取请求内容、地址、凭据或业务数据库。</p>
         <div class="log-tools"><el-input v-model="keyword" clearable placeholder="搜索接口模板或方法" />
           <el-select v-model="level" aria-label="响应筛选"><el-option label="全部" value="all"/><el-option label="正常响应" value="ok"/><el-option label="错误或未确认响应" value="error"/></el-select>
           <span v-if="total!==null">当前记录 {{rows.length}} / 本次运行累计 {{total}} 条；筛选 {{visibleRows.length}} 条</span>

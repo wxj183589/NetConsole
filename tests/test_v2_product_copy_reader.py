@@ -746,3 +746,43 @@ def test_stopped_copy_persisted_task_history_is_manifest_bound_not_live_owner(re
                 assert app.state.wait_copy_drained(0.1)
     assert _directory_rows(f.source.directory)==source_before
     assert _directory_rows(result.directory)==copy_before
+
+
+def test_copy_current_runtime_diagnostics_are_bounded_and_never_source_logs(reader_copy):
+    f,result,device,operator,record,stage,source_before,copy_before=reader_copy
+    stage(record)
+    diagnostic=_PREFIX+"/diagnostics/requests"
+    params={"site_id":str(result.site_id),"requested_launch_id":_LAUNCH}
+    devices=_PREFIX+"/catalog/devices"
+    with reader.hold_approved_product_copy_reader(operator) as (enrollment,manifest):
+        with open_v2_stopped_copy_catalog(enrollment,manifest,session_token=_TOKEN,launch_id=_LAUNCH) as app:
+            with TestClient(app) as client:
+                assert client.get(diagnostic,params=params).status_code==401
+                assert client.get(diagnostic,params={**params,"site_id":"999"},headers=_HEADERS).status_code==409
+                assert client.get(diagnostic,params={**params,"requested_launch_id":"0"*32},headers=_HEADERS).status_code==409
+                assert client.get(diagnostic,params={**params,"secret":"SECRET_QUERY"},headers=_HEADERS).status_code==400
+                assert client.get(diagnostic,params=params,headers=_HEADERS).json()["items"]==[]
+                for _ in range(201):
+                    assert client.get(_PREFIX+"/ready",headers=_HEADERS).status_code==200
+                assert client.get(devices,params={"site_id":params["site_id"],"name":"SECRET_NAME"},headers=_HEADERS).status_code==200
+                assert client.get(devices+"/999999",params={"site_id":params["site_id"]},headers=_HEADERS).status_code==404
+                assert client.get(devices,params={"site_id":params["site_id"]}).status_code==401
+                assert client.post(devices,params={"site_id":params["site_id"]},headers=_HEADERS,content="SECRET_BODY").status_code==405
+                response=client.get(diagnostic,params=params,headers=_HEADERS)
+                assert response.status_code==200 and response.headers["cache-control"]=="no-store"
+                data=response.json()
+                assert data["runtime_kind"]=="STOPPED_COPY" and data["retention"]=="CURRENT_LAUNCH_BOUNDED"
+                assert data["total_observed"]==203 and data["capacity"]==len(data["items"])==200
+                assert [row["route_template"] for row in data["items"][:2]]==[devices+"/{device_id}",devices]
+                assert [row["http_status"] for row in data["items"][:2]]==[404,200]
+                assert [row["sequence"] for row in data["items"]]==list(range(203,3,-1))
+                assert all(set(row)=={"sequence","observed_at","method","route_template","http_status","completed","elapsed_ms"} for row in data["items"])
+                assert all(secret not in response.text for secret in ("SECRET_NAME","SECRET_QUERY","SECRET_BODY","999999",_TOKEN))
+                assert client.get(diagnostic,params=params,headers=_HEADERS).json()==data
+        # The journal is neither embedded in the copy nor inherited from another launch.
+        with open_v2_stopped_copy_catalog(enrollment,manifest,session_token=_TOKEN,launch_id="a"*32) as app:
+            with TestClient(app) as client:
+                result_read=client.get(diagnostic,params={**params,"requested_launch_id":"a"*32},headers=_HEADERS)
+                assert result_read.status_code==200 and result_read.json()["items"]==[]
+    assert _directory_rows(f.source.directory)==source_before
+    assert _directory_rows(result.directory)==copy_before

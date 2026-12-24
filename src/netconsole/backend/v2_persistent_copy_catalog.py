@@ -81,6 +81,8 @@ def open_v2_stopped_copy_catalog(
         app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
         app.add_middleware(_ReadOnlyCopyMethods)
         app.add_middleware(DesktopSessionMiddleware, token=session_token)
+        from netconsole.backend.v2_runtime_diagnostics import install_runtime_request_diagnostics
+        install_runtime_request_diagnostics(app,site,launch_id,stopped_copy=True)
         app.state.begin_copy_shutdown = site.begin_shutdown
         app.state.wait_copy_drained = site.wait_drained
         profile=IntegerCatalog(site).get_site_profile()

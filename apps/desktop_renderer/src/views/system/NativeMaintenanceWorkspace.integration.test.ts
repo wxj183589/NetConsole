@@ -14,7 +14,7 @@ vi.mock('../../platform/runtime',()=>({
 }))
 vi.mock('./SystemMaintenanceView.vue',()=>({default:{template:'<div data-testid="legacy">legacy</div>'}}))
 import SystemMaintenanceEntry from './SystemMaintenanceEntry.vue'
-const snapshot=()=>({site_id:'3',launch_id:m.launch,retention:'CURRENT_LAUNCH_BOUNDED',capacity:200,total_observed:2,items:[
+const snapshot=()=>({site_id:'3',launch_id:m.launch,retention:'CURRENT_LAUNCH_BOUNDED',runtime_kind:'PRODUCT',capacity:200,total_observed:2,items:[
   {sequence:2,observed_at:'2026-12-23T00:00:00Z',method:'GET',route_template:'/api/v2/integer/catalog/devices/{device_id}',http_status:404,completed:true,elapsed_ms:2.6},
   {sequence:1,observed_at:'2026-12-23T00:00:00Z',method:'POST',route_template:'/api/v2/integer/terminal/sessions/{handle}/input',http_status:200,completed:true,elapsed_ms:1.2},
 ]})
@@ -118,5 +118,41 @@ it('no diagnostic export or stale refresh while runtime rebinds, and failed clip
     expect(m.clipboard.mock.calls.length).toBe(2)
     expect(view.text()).not.toContain('已复制点击时')
     expect(view.text()).not.toContain('devices/{device_id}')
+  }finally{view.unmount()}
+})
+
+it('reads, filters and copies current stopped-copy request metadata, not any source machine logs',async()=>{
+  const copied={...snapshot(),runtime_kind:'STOPPED_COPY',items:[
+    {...snapshot().items[0],actual_path:'PRIVATE_PATH',request_body:'SECRET_PAYLOAD'},
+    {...snapshot().items[1],method:'GET',route_template:'/api/v2/integer/ready'},
+  ]}
+  m.api.mockResolvedValue(copied)
+  const {view}=await mounted()
+  try{
+    expect(view.text()).toContain('当前独立只读副本')
+    expect(view.text()).toContain('不读取源电脑日志')
+    expect(view.text()).toContain('devices/{device_id} 404')
+    await view.get('select').setValue('error')
+    await view.get('input').setValue('catalog')
+    await flushPromises()
+    expect(view.text()).not.toContain('/api/v2/integer/ready 200')
+    await view.get('[data-testid="copy-runtime-diagnostics"]').trigger('click');await flushPromises()
+    expect(m.clipboard).toHaveBeenCalledOnce()
+    const text=m.clipboard.mock.lastCall![0] as string
+    const output=JSON.parse(text)
+    expect(output.runtime_kind).toBe('STOPPED_COPY')
+    expect(output.selected_count).toBe(1)
+    expect(output.note).toContain('不是源电脑')
+    expect(output.items).toEqual([snapshot().items[0]])
+    expect(text).not.toContain('PRIVATE_PATH')
+    expect(text).not.toContain('SECRET_PAYLOAD')
+    expect(text).not.toContain(m.launch)
+    expect(view.text()).toContain('已复制点击时筛选的 1 条诊断')
+    // A malformed or stale source discriminator never becomes normal data.
+    m.api.mockResolvedValue({...copied,runtime_kind:'SOURCE_MACHINE'})
+    await view.findAll('button').find(btn=>btn.text()==='刷新日志')!.trigger('click');await flushPromises()
+    expect(view.text()).toContain('当前运行 API 诊断记录暂不可读')
+    expect(view.text()).not.toContain('devices/{device_id}')
+    expect(m.clipboard).toHaveBeenCalledOnce()
   }finally{view.unmount()}
 })
