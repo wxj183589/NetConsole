@@ -32,6 +32,7 @@ export interface IntegerUnattendedStatus {
   terminal_for_launch: boolean
   aggregate_start_available: boolean
   aggregate_request_pending?: boolean
+  aggregate_reserved_owners?: Array<'quick_ping'|'heartbeat'>
   live_targets?: IntegerUnattendedLiveTarget[]
   heartbeat_batch?: {
     active: boolean
@@ -100,6 +101,13 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
   if (result.live_targets !== undefined && (!Array.isArray(result.live_targets) || result.live_targets.length>128
     || result.live_targets.some(item=>!validLiveTarget(item))
     || new Set(result.live_targets.map(liveTargetKey)).size!==result.live_targets.length)) throw new Error('实时采集选择范围未确认')
+  const reserved = result.aggregate_reserved_owners
+  if (reserved !== undefined && (!Array.isArray(reserved) || reserved.length>2
+    || reserved.some(owner=>owner!=='quick_ping' && owner!=='heartbeat')
+    || new Set(reserved).size!==reserved.length
+    || reserved.some(owner=>!result.owners[owner].configured)
+    || (result.cycle?.active && reserved.length===0)
+    || (reserved.length>0 && !result.aggregate_request_pending && !result.cycle?.active))) throw new Error('无人值守预约所有者范围未确认')
   const hbBatch = result.heartbeat_batch
   if (hbBatch !== undefined) {
     const count = (value:number|null)=>value===null || Number.isSafeInteger(value) && value>=0 && value<=64

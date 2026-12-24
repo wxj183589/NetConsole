@@ -325,6 +325,7 @@ def test_heartbeat_only_continuation_does_not_reserve_quick_ping(monkeypatch,tmp
         assert client.post("/api/v2/integer/unattended/start",params=scope,headers=headers,json=plan).status_code==202
         try:
             _wait(lambda:client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["cycle"]["rounds_completed"]==1)
+            assert client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["aggregate_reserved_owners"]==["heartbeat"]
             assert client.post("/api/v2/integer/heartbeat/start",params=scope,headers=headers,json=chosen).status_code==409
             # Reach the independent batch's real input validation, rather
             # than an erroneous 409 from the unrelated Heartbeat cycle.
@@ -574,6 +575,8 @@ def test_quick_ping_only_continuation_allows_independent_heartbeat_without_bypas
         executor=ThreadPoolExecutor(max_workers=1)
         try:
             assert qp_entered.wait(5)
+            owner_status=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()
+            assert owner_status["aggregate_reserved_owners"]==["quick_ping"]
             hb=executor.submit(client.post,"/api/v2/integer/heartbeat/start",params=scope,headers=headers,json=target)
             if same_device:
                 denied=hb.result(timeout=3)

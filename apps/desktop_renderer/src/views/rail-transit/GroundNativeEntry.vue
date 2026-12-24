@@ -173,6 +173,16 @@ const unattendedStartBlocked = computed(() => {
   return aggregatePending.value || !!status?.aggregate_request_pending || !!status?.cycle?.active || unattendedBusy.value === 'stop' || status?.state !== 'OPEN'
     || unattendedStopRequestedFor.value === `${status.site_id}/${status.launch_id}`
 })
+function independentStartBlocked(owner:'quick_ping'|'heartbeat'):boolean {
+  if(!unattendedStartBlocked.value)return false
+  const status=unattendedStatus.value
+  if(!status||status.state!=='OPEN'||aggregatePending.value||status.aggregate_request_pending||unattendedBusy.value==='stop'
+    ||stopRequestedForCurrentScope.value||!status.cycle?.active)return true
+  // Only the current Host reservation releases the independent page;
+  // unknown/older status contracts remain conservatively blocked.
+  const reserved=status.aggregate_reserved_owners
+  return !reserved||reserved.includes(owner)
+}
 const unattendedStateLabel = computed(() => {
   const status = unattendedStatus.value
   if (status?.state === 'OPEN') {
@@ -346,10 +356,10 @@ async function changeTab(tab: string | number) {
   </section>
   <el-tabs v-if="supportedTab" :key="tabRevision" :model-value="activeTab" class="ground-tabs" @tab-change="changeTab">
     <el-tab-pane name="quick-ping" :label="t('ground.quick_ping', '快速 Ping')">
-      <QuickPing v-if="props.initialTab === 'quick-ping'" native-only :native-start-blocked="unattendedStartBlocked" :active="active" :trains="trains" />
+      <QuickPing v-if="props.initialTab === 'quick-ping'" native-only :native-start-blocked="independentStartBlocked('quick_ping')" :active="active" :trains="trains" />
     </el-tab-pane>
     <el-tab-pane name="heartbeat" :label="t('ground.heartbeat', '心跳检测')">
-      <Heartbeat v-if="props.initialTab === 'heartbeat'" native-only :native-start-blocked="unattendedStartBlocked"
+      <Heartbeat v-if="props.initialTab === 'heartbeat'" native-only :native-start-blocked="independentStartBlocked('heartbeat')"
         :trains="trains" :ping-targets="pingTargets" :train-columns="trainColumns" :ping-columns="pingColumns"
         :train-table-max-height="trainTableMaxHeight" :ping-table-max-height="pingTableMaxHeight"
         :train-filter="trainFilter" :ping-filter="pingFilter" :location-stats="locationStats"
