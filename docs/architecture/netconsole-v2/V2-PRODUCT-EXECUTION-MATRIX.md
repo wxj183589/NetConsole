@@ -1,6 +1,24 @@
 # NetConsole V2 全项目研发与验收台账
 
-> 2026-12-21 现行 P0：[全新整数身份底座](V2-INTEGER-FOUNDATION.md)。以下旧库、旧历史、UUID 及旧轻量包兼容条目保留为阶段证据，不再要求实现或验收，不代表正式接管。杭9/10仅独立重建已核实的基础资料。车辆通信质量模型待现场积累新 V2 数据后恢复。
+> 当前 P0 以[整数身份底座](V2-INTEGER-FOUNDATION.md)和正式产品闭环为准。V1 历史作为受控一次性转换和逐局点对账的输入，保留原件。禁止复用旧库运行、以 UUID 作为新业务主键或建立永久兼容链。旧版轻量包协作留在 P2。车辆质量只使用有可信分母和时间证据的观测。
+
+## V1 → V2 单机业务接管矩阵
+
+按最小可操作业务判定。`NOT_IMPLEMENTED` 未实现，`UI_ONLY` 仅页面，`BACKEND_ONLY` 仅后端，`TEST_ONLY` 仅测试路径，`PARTIAL` 已接管部分流程，`INTEGRATED` 正式路径已连通，`VERIFIED` 已用真实数据完成业务验收。表内状态不替代下方历史阶段证据。
+
+以 AC MESH 为例，正式采集经 `requestV2NativeCollection` 和 Electron 白名单桥提交，适用操作受运行范围约束。常规查询由 Renderer 的 `apiRequest` 携带桌面会话调用 FastAPI，须分别验证桥接操作和页面回读。表中后端简称对应 `src/netconsole/backend/v2_persistent_*.py`。每条采集链还要按同一局点、整数设备和任务核对 Raw、Facts、Tasks、History，缺一项就保留验收缺口。
+
+| V1 成熟操作 | V2 正式入口与后端 | 存储与证据 | 状态 | 下一项验收 |
+| --- | --- | --- | --- | --- |
+| 组织、设备、地址、端口、配置 | 设备页、ConfigCollectionNativeWorkspace → catalog_writer、config_snapshot | Static 整数身份、配置原件 | PARTIAL | 批量修改和 Excel 往返，重复导入与冲突保护 |
+| AC、FIT-AP、光衰 | 资源页 → ac_resources、fit_ap_resources、fit_ap_optical | Dynamic 资源事实、History 光衰 | PARTIAL | 批量采集后按 AC 回读原始证据及历史 |
+| 交换机、LLDP、轨旁 AP | V2TracksideApBusinessPanel → trackside_ap、switch_ports、switch_lldp | Static 关联、Dynamic 观察、端口证据 | PARTIAL | 无布点查询与导出，缺测和身份冲突保持未知 |
+| MESH、MR、AP 连接 | AcMeshLinkPage、NativeMrArchiveWorkspace → ac_mesh_link、mr_mesh_link、history_index | 原始日志、观测索引 | PARTIAL | 翻页、断链和离线回放，快照不得充当连接事件 |
+| Quick Ping、Heartbeat、无人值守 | GroundNativeEntry → unattended、quick_ping_control、heartbeat | Tasks 终态、采样及归档 | PARTIAL | 同一运行异常恢复、停止、回放和导出 |
+| Syslog 收取与历史 | GroundNativeHistoryPlayback → syslog_control、history_index | 原始封段、按地址过滤的事实 | PARTIAL | TCP/UDP 跨启动查询、未解析原文与导出 |
+| 任务中心只读副本历史 | JobCenterView → PersistentTaskHistory | 允许历史读，限制原件操作 | INTEGRATED | Windows 桌面实测副本与正式局点切换 |
+| 车辆通信质量与历史 | GroundNativeCombinedHistory、nativeHistoryQuality | 采样时间、区间与分母 | PARTIAL | 对账站间区间、丢包和缺采，不推算在线率 |
+| 真实历史逐站导入并在正式页面回读 | 一次性工具与产品查询分开验收 | 清单、来源、逐站转换、重复与失败数 | PARTIAL | 验证四库写入、幂等重试、中断恢复和页面对账 |
 
 本表长期滚动维护产品阶段 R0–R3，不是发布证书，也不是[原始架构矩阵](V2-ARCHITECTURE-COMPLIANCE-MATRIX.md)的原 R0–R9 路线编号。唯一交付分支为 GitHub nc-v2；main 保留、不合并、不改。既有 [C15 34 项模块清单](C15-module-migration.md#34-项台账)覆盖 M01–M34（KEEP 6、REUSE 13、REFACTOR 13、REPLACE 0、DEPRECATE 2），是旧路径、长期处置及逐模块原验收条件的权威。本表按 ID 连接，不重做 G03 全量审计，只补最新证据、缺口和依赖，迁移决策不是切换授权。
 
