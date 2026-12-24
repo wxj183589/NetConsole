@@ -1,0 +1,184 @@
+"""Offline V1 Ground to V2 ready-to-approve evidence, without writing a V2 store."""
+
+import base64
+import gzip
+import json
+import sqlite3
+from contextlib import closing
+from hashlib import sha256
+from pathlib import Path
+
+import pytest
+
+from netconsole.application.rail_transit import v2_legacy_wmesh_conversion as conversion
+from netconsole.application.rail_transit.v2_legacy_wmesh_conversion import prepare_legacy_wmesh_conversion
+from netconsole.storage.quiescent_sqlite import QuiescentSqliteError
+
+_WHEN = "2026-12-22T12:00:00.123456789+08:00"
+_UTC_NS = 1797912000123456789
+_UP = (Path(__file__).parent / "fixtures/ground_unattended/h3c_mr_syslog_3cd.txt").read_bytes().splitlines()[1]
+_PARTIAL = b"<189>Dec 22 12:00:00 host WMESH/5/MESH_LINKUP: peer TEST-PEER_0200-0000-0001"
+
+
+def _raw(payload=_UP, **changes):
+    record = {
+        "site_id": "fixture", "device_uuid": "mr-fixture", "device_id": 17,
+        "train_id": "fixture-train", "mr_role": "CW", "source_ip": "192.0.2.10", "identity_status": "VERIFIED",
+        "receive_time": _WHEN, "source_port": 6349, "transport": "UDP",
+        "raw_bytes_base64": base64.b64encode(payload).decode("ascii"),
+        "raw_text": _UP.decode("utf-8"),
+    }
+    return (json.dumps(record | changes) + "\n").encode("utf-8")
+
+
+def _index(root):
+    index = root / "sites/fixture/files/rail_transit/ground_unattended/index.sqlite"
+    index.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(index)) as conn, conn:
+        conn.executescript("""
+            CREATE TABLE ground_unattended_wmesh_events (
+                id INTEGER PRIMARY KEY, site_id TEXT, run_id TEXT, device_uuid TEXT, device_id INTEGER,
+                train_id TEXT, mr_role TEXT, event_type TEXT, receive_time TEXT, source_ip TEXT,
+                raw_file_id TEXT, raw_line_number INTEGER
+            );
+            CREATE TABLE ground_unattended_raw_files (
+                file_id TEXT PRIMARY KEY, site_id TEXT, run_id TEXT, device_uuid TEXT, data_type TEXT,
+                status TEXT, archive_status TEXT, relative_path TEXT, gzip_path TEXT,
+                record_count INTEGER, size_bytes INTEGER, sha256 TEXT
+            );
+        """)
+    return index
+
+
+def _segment(index, filename, lines, *, state="CLOSED", digest=None, relative=None, archive_status="PENDING"):
+    name = relative or "active/run/" + filename + ".ndjson"
+    file_id = "raw_" + sha256(name.encode("utf-8")).hexdigest()[:32]
+    data = b"".join(lines)
+    suffix = ".gz" if state == "RAW_PURGED" else ""
+    if relative is None:
+        output = index.parent / (name + suffix)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(gzip.compress(data) if suffix else data)
+    with closing(sqlite3.connect(index)) as conn, conn:
+        conn.execute("INSERT INTO ground_unattended_raw_files VALUES (?, 'fixture', 'run', 'mr-fixture', 'syslog', ?, ?, ?, ?, ?, ?, ?)",
+                     (file_id, state, archive_status, name, name + suffix if suffix else "", len(lines), len(data),
+                      digest or sha256(data).hexdigest()))
+    return file_id
+
+
+def _event(index, file_id, number, *, event_type="MESH_LINKUP", receive_time=_WHEN, source_ip="192.0.2.10"):
+    with closing(sqlite3.connect(index)) as conn, conn:
+        conn.execute("INSERT INTO ground_unattended_wmesh_events VALUES (NULL, 'fixture', 'run', 'mr-fixture', 17, 'fixture-train', 'CW', ?, ?, ?, ?, ?)",
+                     (event_type, receive_time, source_ip, file_id, number))
+
+
+def test_converts_exact_plain_and_registered_gzip_originals_with_nanosecond_receive_time(tmp_path):
+    index = _index(tmp_path)
+    payload = _UP + b"\x00\r\n"
+    line = _raw(payload)
+    plain = _segment(index, "plain", [line], state="RECOVERED")
+    compressed = _segment(index, "purged", [_raw(_PARTIAL, transport="TCP")], state="RAW_PURGED")
+    _event(index, plain, 1, receive_time="2026-12-22T04:00:00.123456789Z")
+    _event(index, compressed, 1)
+    _event(index, None, None, event_type="CFGMAN_CFGCHANGED")
+    files_before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+
+    result = prepare_legacy_wmesh_conversion(index, site_id="fixture")
+
+    assert [row.legacy_event_id for row in result.candidates] == [1, 2]
+    first, second = result.candidates
+    assert first.received_ns == second.received_ns == _UTC_NS
+    assert first.payload == payload and first.payload_sha256 == sha256(payload).hexdigest()
+    assert first.raw_file_sha256 == first.raw_line_sha256 == sha256(line).hexdigest()
+    assert first.source_ip == "192.0.2.10" and first.source_port == 6349 and first.transport.value == "UDP"
+    assert first.radio_event.state == "PARSED" and first.radio_event.event_type == "MESH_LINKUP"
+    assert (first.legacy_device_id, first.legacy_mr_position, first.legacy_identity_status) == (17, "CW", "VERIFIED")
+    assert second.payload == _PARTIAL and second.radio_event.state == "PARTIAL" and second.transport.value == "TCP"
+    assert [(row.legacy_event_id, row.reason) for row in result.excluded] == [(3, "NOT_A_WMESH_CONNECTION_REPORT")]
+    assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == files_before
+
+
+def test_reports_unproven_raw_time_mismatch_and_event_without_reconstructing(tmp_path):
+    index = _index(tmp_path)
+    file_id = _segment(index, "proof", [
+        _raw(raw_bytes_base64=""), _raw(receive_time="2026-12-22T12:00:00"),
+        _raw(source_port=0), _raw(device_uuid="unrelated"), _raw(b"<189>Dec 22 12:00:00 host CFGMAN/5/CFGMAN_CFGCHANGED: other"),
+        _raw(b"\xff"), _raw(), _raw(), _raw(receive_time="2026-12-22T12:00:00.123456788+08:00"),
+    ])
+    for number in range(1, 11):
+        _event(index, file_id, number)
+    _event(index, file_id, 8)
+    _event(index, "unregistered", 1)
+
+    result = prepare_legacy_wmesh_conversion(index, site_id="fixture")
+
+    assert [row.legacy_event_id for row in result.candidates] == [7]
+    assert {row.legacy_event_id: row.reason for row in result.excluded} == {
+        1: "ORIGINAL_PAYLOAD_UNAVAILABLE", 2: "RECEIVE_TIME_UNVERIFIED", 3: "TRANSPORT_METADATA_UNVERIFIED",
+        4: "RAW_EVENT_SCOPE_MISMATCH", 5: "PAYLOAD_EVENT_TYPE_MISMATCH", 6: "PAYLOAD_NOT_SUPPORTED_BY_V2",
+        8: "DUPLICATE_RAW_REFERENCE", 9: "RECEIVE_TIME_UNVERIFIED", 10: "RAW_LINE_NOT_FOUND",
+        11: "DUPLICATE_RAW_REFERENCE", 12: "RAW_REFERENCE_UNAVAILABLE",
+    }
+
+
+def test_rejects_tampered_or_unsealed_files_and_outside_locators_per_item(tmp_path):
+    index = _index(tmp_path)
+    for key, kwargs in (
+        ("tampered", {"state": "RAW_PURGED", "digest": "0" * 64}),
+        ("active", {"state": "OPEN"}),
+        ("escape", {"relative": "active/../outside.ndjson"}),
+        ("archived", {"archive_status": "ARCHIVED"}),
+        ("missing", {"relative": "active/run/missing.ndjson"}),
+    ):
+        _event(index, _segment(index, key, [_raw()], **kwargs), 1)
+    result = prepare_legacy_wmesh_conversion(index, site_id="fixture")
+    assert not result.candidates
+    assert [entry.reason for entry in result.excluded] == [
+        "RAW_SEAL_MISMATCH", "RAW_NOT_SEALED", "UNSAFE_RAW_LOCATOR",
+        "UNSUPPORTED_ARCHIVE_CONTAINER", "RAW_FILE_MISSING",
+    ]
+
+
+def test_refuses_to_read_an_uncheckpointed_source(tmp_path):
+    index = _index(tmp_path)
+    with closing(sqlite3.connect(index)) as conn:
+        assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        with conn:
+            conn.execute("INSERT INTO ground_unattended_wmesh_events(id) VALUES (1)")
+        with pytest.raises(QuiescentSqliteError, match="sidecar"):
+            prepare_legacy_wmesh_conversion(index, site_id="fixture")
+
+
+def test_only_selected_development_or_isolated_fixture_paths_can_reach_sqlite(tmp_path, monkeypatch):
+    index = _index(tmp_path)
+    accessed = []
+    monkeypatch.setattr(conversion, "read_quiescent_sqlite", lambda path, reader: accessed.append(path))
+    root = Path(tmp_path.anchor)
+    tail = Path("sites/fixture/files/rail_transit/ground_unattended/index.sqlite")
+    for unapproved in (root / "NetConsoleData" / tail, root / "NetConsoleData-dev-v2" / tail,
+                       root / "other" / tail, tmp_path / "index.sqlite", tmp_path / ".." / tail):
+        with pytest.raises(ValueError, match="explicit absolute|selected V1"):
+            prepare_legacy_wmesh_conversion(unapproved, site_id="fixture")
+    with pytest.raises(ValueError, match="selected V1"):
+        prepare_legacy_wmesh_conversion(index, site_id="another")
+    with pytest.raises(ValueError, match="site ID"):
+        prepare_legacy_wmesh_conversion(index, site_id="../fixture")
+    assert accessed == []
+    assert prepare_legacy_wmesh_conversion(index, site_id="fixture") is None
+    if conversion._DEVELOPMENT_ROOT.is_absolute():
+        assert prepare_legacy_wmesh_conversion(conversion._DEVELOPMENT_ROOT / tail, site_id="fixture") is None
+    assert accessed[0] == index
+
+
+@pytest.mark.parametrize(("budget", "limit", "message"), [
+    ("_MAX_BATCH_PAYLOAD", len(_UP), "retained payload budget"),
+    ("_MAX_BATCH_RAW", len(_raw()), "total Raw scan budget"),
+    ("_MAX_ROW_METADATA", 12, "metadata budget"),
+])
+def test_batch_budget_rejects_the_whole_read_instead_of_silently_truncating(tmp_path, monkeypatch, budget, limit, message):
+    index = _index(tmp_path)
+    for name in ("first", "second"):
+        _event(index, _segment(index, name, [_raw()]), 1)
+    monkeypatch.setattr(conversion, budget, limit)
+    with pytest.raises(ValueError, match=message):
+        prepare_legacy_wmesh_conversion(index, site_id="fixture")
