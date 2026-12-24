@@ -34,6 +34,8 @@
 
 旧设备 UUID 和整数 ID 一致只证明目录对照一致。历史发送身份未确认、地址缺证和无线字段部分解析均保留对应原因。即使当前地址恰好唯一匹配，也不能据此确定历史主备角色。该工具无产品写入、任务登记或回放授权，不生成原生采集收据。
 
+通过逐站核验的原始报文可供隔离先导验证。`v2_legacy_wmesh_history` 只接受持有停止租约的 Workspace TEST 目标、独立批准的单段收据摘要和已登记的 Raw 文件身份。原文与接收时间冷读对账后使用既有 `syslog_facts`，来源为 `LEGACY_WMESH_CONVERSION`，归属为 `UNMAPPED`。先导不写任务、设备目录或当前事实，不连接产品路由，也不授权生产写入。证据不全的 Raw 对保留，复跑不会清空或覆盖它。
+
 ## V1 交换机观测回放
 
 `query_v1_switch_observations.py` 复用设备 Static 转换的精确 UUID 对账结果，按目标交换机整数 ID 分页查询 V1 LLDP 或交换机光衰。依赖主线 `convert_v1_device_static.py` 与 `quiescent_sqlite`，只接受获准的真实开发库或隔离运行目录。

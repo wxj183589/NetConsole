@@ -1,0 +1,106 @@
+"""V1 original WMESH bytes through isolated V2 Raw and the shared History index."""
+
+from contextlib import ExitStack, closing
+from dataclasses import replace
+from hashlib import sha256
+import os
+import sqlite3
+
+import pytest
+
+from netconsole.application.rail_transit import v2_legacy_wmesh_history as history
+from netconsole.application.rail_transit import v2_persistent_raw_pair as pair
+from netconsole.repositories.v2_persistent_syslog_facts import (
+    read_stopped_copy_syslog_facts, read_stopped_copy_unassociated_syslog_facts,
+)
+from test_v2_legacy_wmesh_conversion import _event, _index, _PARTIAL, _raw, _segment, _UP, _UTC_NS
+from test_v2_persistent_syslog_raw_run import _fixture, _native_id, rolling
+
+
+@pytest.mark.parametrize("native", [False, pytest.param(True, marks=pytest.mark.skipif(os.name != "nt", reason="Windows handles"))])
+def test_approved_original_raw_import_is_unmapped_and_idempotent(tmp_path, monkeypatch, native):
+    import netconsole.application.rail_transit.v2_legacy_wmesh_conversion as conversion
+
+    index = _index(tmp_path)
+    file_id = _segment(index, "source", [_raw(source_ip="192.0.2.9"), _raw(_PARTIAL, source_ip="192.0.2.9")])
+    _event(index, file_id, 1, source_ip="192.0.2.9")
+    _event(index, file_id, 2, source_ip="192.0.2.9")
+    sources = conversion.prepare_legacy_wmesh_conversion(index, site_id="fixture").candidates
+    with pytest.raises(ValueError, match="one source site"):
+        history.encode_legacy_wmesh_segment(sources, source_site="other", target_site=12, run_id=77)
+    with pytest.raises(ValueError, match="repeated provenance"):
+        history.encode_legacy_wmesh_segment((sources[0], sources[0]), source_site="fixture", target_site=12, run_id=77)
+    raw, receipt = history.encode_legacy_wmesh_segment(sources, source_site="fixture", target_site=12, run_id=77)
+    assert raw == _UP + _PARTIAL and b"mr-fixture" not in receipt
+    approved, api, unused, _ = _fixture(monkeypatch, tmp_path, native=native, with_history=True)
+    if not native:
+        monkeypatch.setattr(history, "_publish_approved_empty_pair", lambda *args, **kwargs:
+                            pair._publish_approved_empty_pair(*args, **kwargs, write_and_flush=api.flush))
+    target = unused.parents[2]
+    run = unused.with_name("run-77-session-77-stream-77")
+    run.mkdir(parents=True)
+    for suffix in ("raw", "receipt"):
+        (run / f"1.{suffix}").touch(exist_ok=False)
+    if native:
+        with ExitStack() as held:
+            _, fid = api.open_checked(run, held, directory=True)
+            directory_id = bytes(fid.file_id).hex()
+    else:
+        directory_id = _native_id(api, run, native=False)
+    enrollment = approved.reservation.enrollment
+    grant = history.LegacyWmeshHistoryGrant(
+        "fixture", 12, 77, enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
+        _native_id(api, target / "history.sqlite3", native=native), approved.raw_layer_id, directory_id,
+        _native_id(api, run / "1.raw", native=native), _native_id(api, run / "1.receipt", native=native),
+        sha256(receipt).hexdigest(),
+    )
+    paths = (target / "tasks.sqlite3", target / "static.sqlite3", target / "dynamic.sqlite3")
+    untouched = {path: path.read_bytes() for path in paths}
+    with rolling._reserve_persistent_v2_collector(approved.reservation) as site, rolling.pin_persistent_windows_root(enrollment.root) as root:
+        with monkeypatch.context() as forbidden:
+            forbidden.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
+            with pytest.raises(PermissionError, match="isolated TEST"):
+                history.publish_held_legacy_wmesh_segment(site, root, grant, raw=raw, receipt=receipt)
+        with pytest.raises(ValueError, match="source, target"):
+            history.publish_held_legacy_wmesh_segment(site, root, replace(grant, target_site=13), raw=raw, receipt=receipt)
+        with pytest.raises(ValueError, match="source, target"):
+            history.publish_held_legacy_wmesh_segment(site, root, replace(grant, source_site="other"), raw=raw, receipt=receipt)
+        with pytest.raises(ValueError, match="approved digest"):
+            history.publish_held_legacy_wmesh_segment(site, root, replace(grant, approved_receipt_sha256="f" * 64), raw=raw, receipt=receipt)
+        assert not (run / "1.raw").read_bytes() and not (run / "1.receipt").read_bytes()
+        if not native:
+            api.fail_flush = "1.receipt"
+            with pytest.raises(OSError, match="fixture flush|synthetic native flush"):
+                history.publish_held_legacy_wmesh_segment(site, root, grant, raw=raw, receipt=receipt)
+            with closing(site._open("history")) as db:
+                assert db.execute("SELECT COUNT(*) FROM syslog_facts").fetchone() == (0,)
+            with pytest.raises(ValueError, match="retain evidence"):
+                history.publish_held_legacy_wmesh_segment(site, root, grant, raw=raw, receipt=receipt)
+            assert (run / "1.raw").read_bytes() == raw and not (run / "1.receipt").read_bytes()
+            # Restore only the owned synthetic test slot to exercise the success path.
+            (run / "1.raw").write_bytes(b"")
+            api.fail_flush = None
+        result = history.publish_held_legacy_wmesh_segment(site, root, grant, raw=raw, receipt=receipt)
+        unchanged = (target / "history.sqlite3").read_bytes()
+        assert history.publish_held_legacy_wmesh_segment(site, root, grant, raw=raw, receipt=receipt) == result
+        assert (target / "history.sqlite3").read_bytes() == unchanged
+        assert history.read_held_legacy_wmesh_segment(site, root, grant) == result
+        assert result.origin == "LEGACY_WMESH_CONVERSION"
+        assert result.payloads == (_UP, _PARTIAL)
+        assert [item.state for item in result.radio_events] == ["PARSED", "PARTIAL"]
+        limits = {"received_from_ns": _UTC_NS, "received_before_ns": _UTC_NS + 1}
+        rows, more = read_stopped_copy_unassociated_syslog_facts(site, source_ip="192.0.2.9", mapping_state="UNMAPPED", **limits)
+        assert not more and [row[8] for row in rows] == [_UTC_NS, _UTC_NS]
+        assert all(row[-3:] == (None, None, "UNMAPPED") for row in rows)
+        assert read_stopped_copy_unassociated_syslog_facts(site, source_ip="192.0.2.10", mapping_state="UNMAPPED", **limits) == ((), False)
+        assert read_stopped_copy_unassociated_syslog_facts(site, source_ip="192.0.2.9", mapping_state="UNMAPPED",
+                                                          received_from_ns=_UTC_NS + 1, received_before_ns=_UTC_NS + 2) == ((), False)
+        assert read_stopped_copy_syslog_facts(site, device_id=1, address_id=1, **limits) == ((), False)
+        with closing(site._open("history")) as db:
+            assert db.execute("SELECT COUNT(*) FROM collection_history_index").fetchone() == (0,)
+        (run / "1.raw").write_bytes(b"different")
+        with pytest.raises(ValueError, match="receipt source, target, or Raw"):
+            history.read_held_legacy_wmesh_segment(site, root, grant)
+    assert {path: path.read_bytes() for path in paths} == untouched
+    with closing(sqlite3.connect(target / "history.sqlite3")) as db:
+        assert db.execute("SELECT COUNT(*) FROM syslog_facts").fetchone() == (2,)
