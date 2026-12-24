@@ -4,6 +4,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import GroundNativeHistoryPlayback from './GroundNativeHistoryPlayback.vue'
 import GroundNativeMrHistory from './GroundNativeMrHistory.vue'
+import HistoryV2TimeNavigator from '../charts/HistoryV2TimeNavigator.vue'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 
 const binding = { siteId: '19', launchId: 'a'.repeat(32) }
@@ -1054,12 +1055,38 @@ it('queries three independent native history sources over the same selected addr
   expect(wrapper.text()).toContain('MR/MESH 独立结构化事件历史暂未接入')
   await wrapper.findAll('button').find(item=>item.text()==='查看采样证据')!.trigger('click'); await flushPromises()
   expect(mocks.facts).toHaveBeenCalledWith('19',binding.launchId,'6','8',expect.objectContaining({priorLaunchId:row.capture_launch_id}))
-  await wrapper.findAll('button').find(item=>item.text()==='下一页')!.trigger('click'); await flushPromises()
-  expect(mocks.index.mock.calls.at(-1)?.[1].after).toEqual({received_utc:row.received_utc,collection_id:8,sequence:0})
-  expect(mocks.enrolledSyslog).toHaveBeenCalledOnce()
-  siteContextState.value='switching'; await flushPromises()
-  expect(wrapper.find('[aria-label="多来源历史回放"]').exists()).toBe(false)
-  wrapper.unmount()
+  try {
+    const lane = wrapper.findAll('.lane')[0]!
+    const laneButton = (label: string) => lane.findAll('button').find(item=>item.text()===label)!
+    const markerIds = () => (wrapper.getComponent(HistoryV2TimeNavigator).props('events') ?? []).map(event=>event.event_id)
+    const nextRow = {...row,task_id:16,session_id:18,sequence:1}
+    let releaseNext!: (value:unknown)=>void
+    mocks.index.mockImplementationOnce(()=>new Promise(resolve=>{releaseNext=resolve}))
+    mocks.facts.mockClear()
+    const firstMarkers = markerIds()
+    await laneButton('下一页').trigger('click'); await flushPromises()
+    expect(mocks.index.mock.calls.at(-1)?.[1].after).toEqual({received_utc:row.received_utc,collection_id:8,sequence:0})
+    await laneButton('查看采样证据').trigger('click'); await flushPromises()
+    expect(mocks.facts).not.toHaveBeenCalled()
+    expect(laneButton('查看采样证据').attributes('disabled')).toBeDefined()
+    expect(wrapper.findAll('.lane')[1]!.findAll('button').find(item=>item.text()==='查看采样证据')!.attributes('disabled')).toBeUndefined()
+    expect(markerIds()).toEqual(firstMarkers.filter(key=>!key.startsWith('QUICK_PING:')))
+    releaseNext({items:[nextRow],has_more:false,next_cursor:null}); await flushPromises()
+    expect(lane.text()).toContain('第 2 页')
+    await laneButton('查看采样证据').trigger('click'); await flushPromises()
+    expect(mocks.facts).toHaveBeenLastCalledWith('19',binding.launchId,'16','18',expect.objectContaining({priorLaunchId:row.capture_launch_id}))
+    mocks.index.mockRejectedValueOnce(new Error('unavailable'))
+    await laneButton('上一页').trigger('click'); await flushPromises()
+    expect(lane.text()).toContain('第 2 页')
+    expect(laneButton('查看采样证据').attributes('disabled')).toBeUndefined()
+    await laneButton('上一页').trigger('click'); await flushPromises()
+    expect(mocks.index.mock.calls.at(-1)?.[1].after).toBeUndefined()
+    expect(lane.text()).toContain('第 1 页')
+    expect(markerIds()).toEqual(firstMarkers)
+    expect(mocks.enrolledSyslog).toHaveBeenCalledOnce()
+    siteContextState.value='switching'; await flushPromises()
+    expect(wrapper.find('[aria-label="多来源历史回放"]').exists()).toBe(false)
+  } finally { wrapper.unmount() }
 })
 
 it('cancels a delayed combined history source without displaying its late result, and keeps other source failures explicit', async () => {
