@@ -192,6 +192,8 @@ class AutomaticApOrganizationService:
                     observation["local_interface"] = normalize_interface_name(
                         observation.get("local_interface")
                     )
+                    if not observation["local_interface"]:
+                        observation["identity_conflict"] = "LOCAL_INTERFACE_MISSING"
                     entity_id = _text(matched["entity_id"])
                     if allowed_entities is not None and entity_id not in allowed_entities:
                         continue
