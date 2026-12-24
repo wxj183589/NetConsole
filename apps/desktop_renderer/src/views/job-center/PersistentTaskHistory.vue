@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onDeactivated, ref } from 'vue'
+import { getRuntimeConfig,downloadBackendResource } from '../../platform/runtime'
 import { apiErrorDetail } from '../../api/client'
 import { readPersistedTaskHistory, taskHistoryOperations, taskHistoryStates, taskHistoryTimeKinds, type TaskHistoryTimeKind, type PersistedTaskRow } from '../../api/v2PersistentTaskHistory'
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
@@ -18,8 +19,11 @@ const cursors = ref<(IntegerWireId | null)[]>([null])
 const loaded = ref(false)
 const loading = ref(false)
 const error = ref('')
+const savingRaw=ref(''),rawNotice=ref('')
+let generation=0
 let active: AbortController | undefined
 function reset() {
+  generation++;savingRaw.value=rawNotice.value=''
   active?.abort()
   active = undefined
   rows.value = []; next.value = null; cursors.value = [null]
@@ -35,6 +39,7 @@ function selectedTime() {
   return {kind:timeKind.value,from:from.toISOString(),before:before.toISOString()}
 }
 async function query(cursor:IntegerWireId | null, direction:'first'|'next'|'previous') {
+  generation++;rawNotice.value='';savingRaw.value=''
   active?.abort()
   const controller = new AbortController()
   active = controller
@@ -59,6 +64,21 @@ async function query(cursor:IntegerWireId | null, direction:'first'|'next'|'prev
   } finally {
     if (active === controller) loading.value = false
   }
+}
+async function saveRaw(row:PersistedTaskRow){
+  const scope=getRuntimeConfig().integerPersistentReadOnly,receipt=row.raw_receipt_sha256
+  if(props.copyReadonly||savingRaw.value||loading.value||!receipt||!rows.value.includes(row)
+    ||scope?.siteId!==props.siteId||scope.launchId!==props.launchId)return
+  const version=generation,task=String(row.task_id)
+  const current=()=>{const checked=getRuntimeConfig().integerPersistentReadOnly;return generation===version&&checked?.siteId===props.siteId&&checked.launchId===props.launchId}
+  savingRaw.value=task;rawNotice.value=''
+  try{
+    const result=await downloadBackendResource({apiPath:`/api/v2/integer/tasks/history/${task}/raw`,
+      query:{site_id:props.siteId,requested_launch_id:props.launchId,session_id:String(row.session_id),receipt_sha256:receipt},
+      suggestedName:`NetConsole-V2-${row.operation}-${task}.raw`})
+    if(current())rawNotice.value=result.status==='saved'?'已校验并保存所选历史 Raw':result.status==='cancelled'?'已取消保存历史 Raw':'历史 Raw 保存未确认，请核对证据。'
+  }catch{if(current())rawNotice.value='历史 Raw 保存未确认，请核对证据。'}
+  finally{if(current())savingRaw.value=''}
 }
 function displayTime(ns:IntegerWireId | null) {
   if (ns === null) return '—'
@@ -94,9 +114,10 @@ onDeactivated(reset)
     </div>
     <p v-if="timeKind">按电脑本地时间选择，结束不包含在范围内。未知时间不视为匹配；探测时间仅匹配已提交的 Quick Ping 实际探测。</p>
     <p v-if="loaded && unknownTimeCount" data-testid="v2-task-history-unknown-time">本页 {{unknownTimeCount}} 条记录的所选时间未知，未列入结果。</p>
+    <p v-if="rawNotice" role="status">{{rawNotice}}</p>
     <el-alert v-if="error" :title="error" type="warning" :closable="false" />
     <table v-if="rows.length" class="history-table">
-      <thead><tr><th>采集业务</th><th>设备 / 地址</th><th>持久状态</th><th>提交结果</th><th>接纳时间</th><th>完成时间</th></tr></thead>
+      <thead><tr><th>采集业务</th><th>设备 / 地址</th><th>持久状态</th><th>提交结果</th><th>接纳时间</th><th>完成时间</th><th v-if="!copyReadonly">原始证据</th></tr></thead>
       <tbody><tr v-for="row in rows" :key="String(row.session_id)">
         <td>{{taskHistoryOperations[row.operation]}}</td>
         <td><RouterLink v-if="row.device_name && row.device_id!==null" :to="scopedDeviceArchiveRoute(siteId,row.device_id)">{{row.device_name}}</RouterLink><template v-else>{{row.device_name || (row.device_id === null ? '局点' : '无当前设备登记')}}</template><span v-if="row.current_address"> · {{row.current_address}}</span>
@@ -104,6 +125,7 @@ onDeactivated(reset)
         <td>{{taskHistoryStates[row.state]}}</td><td>{{row.outcome || (row.quick_ping_fact_evidence==='COMMITTED_HISTORY'?'已提交 History':row.quick_ping_fact_evidence==='UNAVAILABLE'?'Facts 证据缺失或不一致':'—')}}<span v-if="row.fact_count!==null"> · Facts {{row.fact_count}}</span></td>
         <td>{{displayTime(row.admitted_at_ns)}}<small v-if="row.first_probe_received_at">首条探测：{{row.first_probe_received_at}}</small></td>
         <td>{{displayTime(row.completed_at_ns)}}<small v-if="row.last_probe_received_at">末条探测：{{row.last_probe_received_at}}</small></td>
+        <td v-if="!copyReadonly"><el-button v-if="row.raw_receipt_sha256" data-testid="v2-persisted-task-raw" :disabled="loading||!!savingRaw" :loading="savingRaw===String(row.task_id)" @click="saveRaw(row)">校验并保存 Raw</el-button><span v-else>{{row.operation==='QUICK_PING'?'专用探测 Facts':'未登记可核证 Raw'}}</span></td>
       </tr></tbody>
     </table>
     <p v-else-if="loaded">本页没有匹配记录。{{next!==null?'可继续查询下一页。':''}}</p>

@@ -201,7 +201,7 @@ export class BackendDownloadManager {
     )
     try {
       await assertSaveTargetUnchanged(finalPath, expectedTarget)
-      const exclusive=this.options.exclusivePublication||(route==='v2_fit_ap_inventory'||route==='v2_rail_base_data'||route==='v2_wireless_observations'||route==='v2_mesh_result_raw')
+      const exclusive=this.options.exclusivePublication||(route==='v2_fit_ap_inventory'||route==='v2_rail_base_data'||route==='v2_wireless_observations'||route==='v2_mesh_result_raw'||route==='v2_persisted_task_raw')
       if(exclusive&&expectedTarget.kind!=='missing')
         throw new DownloadFailure('SAVE_TARGET_CHANGED','证据导出不覆盖已有文件，请选择新文件名。')
       const runtime = this.options.backend.getRuntimeInfo()
@@ -237,11 +237,12 @@ export class BackendDownloadManager {
             response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!=='application/octet-stream')
             throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','本次 MESH 原始响应收据、长度或格式未确认。')
         }
-        if(route==='v2_collection_raw'){
+        if(route==='v2_collection_raw'||route==='v2_persisted_task_raw'){
           const receipt=response.headers.get('x-netconsole-raw-receipt-sha256')
           nativePayloadSha=response.headers.get('x-netconsole-raw-payload-sha256')??undefined
           if(exactSize===undefined||exactSize>4*1024*1024||!receipt||!nativePayloadSha||!(/^[a-f0-9]{64}$/).test(receipt)||!(/^[a-f0-9]{64}$/).test(nativePayloadSha)
-              ||response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!=='text/plain')
+              ||(route==='v2_persisted_task_raw'&&(receipt!==request.query?.receipt_sha256||response.headers.get('cache-control')!=='no-store'))
+              ||response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!==(route==='v2_persisted_task_raw'?'application/octet-stream':'text/plain'))
             throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','Raw 原始证据摘要、长度或格式未确认。')
         }
         if(route==='v2_unattended_history'&&this.options.exclusivePublication&&(exactSize===undefined||exactSize>64*1024*1024
@@ -555,6 +556,7 @@ function downloadRouteCategory(apiPath: string): string {
   if (apiPath.startsWith('/api/file-management/')) return 'file_management'
   if (apiPath.startsWith('/api/config-collection/')) return 'config_collection'
   if (apiPath.startsWith('/api/rail-transit/mesh-analysis/')) return 'mesh_analysis'
+  if (/^\/api\/v2\/integer\/tasks\/history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)) return 'v2_persisted_task_raw'
   if (/^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)) return 'v2_collection_raw'
   if (/^\/api\/v2\/integer\/history-index\/(?:mr|ac)-mesh\/[1-9][0-9]{0,18}\/result\/raw$/.test(apiPath)) return 'v2_mesh_result_raw'
   if (apiPath === '/api/v2/integer/catalog/trackside-ap/export') return 'v2_trackside_ap'

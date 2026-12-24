@@ -676,4 +676,26 @@ describe('JobCenterView V2 product integration', () => {
     expect(mocks.apiRequest).not.toHaveBeenCalled()
     wrapper.unmount()
   })
+it('saves after-restart task Raw with exact historical session and receipt rather than a mounted owner',async()=>{
+  const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+  try{
+    await flushPromises()
+    const row={session_id:29,task_id:28,operation:'HEARTBEAT',state:'COMPLETED',device_id:11,address_id:22,role:'BACKUP',
+      device_name:'历史设备',current_address:'192.0.2.9',admitted_at_ns:null,completed_at_ns:null,outcome:'OBSERVED',fact_count:1,
+      raw_receipt_sha256:'b'.repeat(64),quick_ping_fact_evidence:null,first_probe_received_at:null,last_probe_received_at:null}
+    mocks.apiRequest.mockResolvedValueOnce({site_id:scope.siteId,launch_id:scope.launchId,items:[row],next_cursor:null,unknown_time_count:0})
+    const history=wrapper.get('[data-testid="v2-task-history"]')
+    await history.get('[data-testid="v2-task-history-query"]').trigger('click');await flushPromises()
+    expect(mocks.downloadBackendResource).not.toHaveBeenCalled()
+    mocks.downloadBackendResource.mockResolvedValueOnce({status:'cancelled'}).mockResolvedValueOnce({status:'saved'})
+    await history.get('[data-testid="v2-persisted-task-raw"]').trigger('click');await flushPromises()
+    expect(history.text()).toContain('已取消保存历史 Raw')
+    await history.get('[data-testid="v2-persisted-task-raw"]').trigger('click');await flushPromises()
+    expect(mocks.downloadBackendResource).toHaveBeenLastCalledWith({apiPath:'/api/v2/integer/tasks/history/28/raw',
+      query:{site_id:scope.siteId,requested_launch_id:scope.launchId,session_id:'29',receipt_sha256:'b'.repeat(64)},suggestedName:'NetConsole-V2-HEARTBEAT-28.raw'})
+    expect(history.text()).toContain('已校验并保存所选历史 Raw')
+    expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+  }finally{wrapper.unmount()}
+})
+
 })
