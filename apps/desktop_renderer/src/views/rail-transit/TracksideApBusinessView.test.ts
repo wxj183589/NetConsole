@@ -1213,6 +1213,119 @@ describe('TracksideApBusinessView mounted behavior', () => {
     wrapper.unmount()
   })
 
+  it.each(['next', 'list-pages', 'empty-tail', 'ac-drift', 'failure', 'site-switch', 'stop'] as const)('continues one exact optical address across multiple ACs without mixing pages (%s)', async scenario => {
+    const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
+    const base: NativeRow = {
+      fit_ap_id: '9007199254740995', ac_id: 3, planning_state: 'not_recorded', association_state: 'unavailable',
+      ap_optical_state: 'unavailable', lldp_observed_at_ns: null, ap_optical_observed_at_ns: null,
+      site: 'TEST station', device_name: null, switch_vendor: null, interface_name: null, link_status: null,
+      ap_mac: null, ap_name: 'AP from AC 3', switch_rx_power: null, switch_optical_status: null,
+      ap_rx_power: null, ap_optical_status: null, updated_at: null,
+    }
+    const rows = [base, { ...base, fit_ap_id: '9007199254740997', ac_id: 4, ap_name: 'AP from AC 4' }]
+    nativeApi.getTracksideApBusinessPage.mockImplementation(async (_scope, options) => ({ site_id: scope.siteId, launch_id: scope.launchId,
+      items: scenario === 'list-pages' ? [options.after ? rows[1] : rows[0]] : rows,
+      next_cursor: scenario === 'list-pages' && !options.after ? base.fit_ap_id : null,
+      facts_status: 'unavailable', verified_zero_switch_observations: null }))
+    let drift = false
+    nativeApi.getIntegerCatalogDevice.mockImplementation(async (_site: string, id: string) => {
+      const row = rows.find(item => item.fit_ap_id === id)!
+      return { site_id: scope.siteId, launch_id: scope.launchId,
+        device: { device_id: id, name: row.ap_name, kind: 'fit_ap', retired: false, org_id: 1 },
+        controller_id: drift && id === base.fit_ap_id ? 8 : row.ac_id,
+        addresses: { items: [{ address_id: id, role: 'PRIMARY', address: id === base.fit_ap_id ? '192.0.2.11' : '192.0.2.12' }], has_more: false, next_cursor: null },
+        ports: { items: [], has_more: false, next_cursor: null } }
+    })
+    let release!: () => void
+    nativeApi.getFitApOpticalPage.mockImplementation(async (target: { fitApId: string; addressId: string }, options: { after?: string }) => {
+      if (options.after) {
+        if (scenario === 'failure') throw new Error('read failed')
+        if (scenario === 'site-switch' || scenario === 'stop') await new Promise<void>(resolve => { release = resolve })
+      }
+      const row = rows.find(item => item.fit_ap_id === target.fitApId)!
+      if (scenario === 'empty-tail' && options.after) return { site_id: scope.siteId, launch_id: scope.launchId,
+        fit_ap_id: target.fitApId, address_id: target.addressId, next_cursor: null, items: [] }
+      return { site_id: scope.siteId, launch_id: scope.launchId, fit_ap_id: target.fitApId, address_id: target.addressId,
+        next_cursor: row === base && !options.after ? 'GE1/0/1' : null, items: [{
+          interface: options.after ? 'GE1/0/2' : 'GE1/0/1', ac_id: row.ac_id, source_id: row.ac_id, generation_id: 1,
+          observed_at_ns: '1797990123456789012', rx_dbm: options.after ? -8 : row === base ? -3 : -4, tx_dbm: null,
+        }] }
+    })
+    nativeApi.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId, items: [], has_more: false })
+    platformMocks.hostType = 'electron'
+    platformMocks.runtimeBinding = scope
+    platformMocks.v2LocalSshConfiguration = true
+    setSiteContextMode('v2-product')
+    setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId })
+    const wrapper = await mountView()
+    await buttons(wrapper, '选择本页 AP')[0].trigger('click')
+    if (scenario === 'list-pages') {
+      await buttons(wrapper, '下一页')[0].trigger('click')
+      await flushPromises()
+      expect(nativeApi.getTracksideApBusinessPage.mock.lastCall?.[1].after).toBe(base.fit_ap_id)
+      await buttons(wrapper, '选择本页 AP')[0].trigger('click')
+      await buttons(wrapper, '导出已选 AP Excel（最多64）')[0].trigger('click')
+      await flushPromises()
+      expect(platformMocks.downloadBackendResource).toHaveBeenLastCalledWith(expect.objectContaining({
+        query: { site_id: scope.siteId, requested_launch_id: scope.launchId, mode: 'selected',
+          selected_ids: rows.map(row => row.fit_ap_id).join(',') },
+      }))
+      await buttons(wrapper, '导出本页显示 Excel')[0].trigger('click')
+      await flushPromises()
+      expect(platformMocks.downloadBackendResource).toHaveBeenLastCalledWith(expect.objectContaining({
+        query: { site_id: scope.siteId, requested_launch_id: scope.launchId, mode: 'selected', selected_ids: rows[1].fit_ap_id },
+      }))
+    }
+    await buttons(wrapper, '核对采集目标')[0].trigger('click')
+    await flushPromises()
+    await buttons(wrapper, '查询已核实地址当前光衰')[0].trigger('click')
+    await flushPromises()
+    expect(buttons(wrapper, '下一页光衰')).toHaveLength(1)
+    drift = scenario === 'ac-drift'
+    await buttons(wrapper, '下一页光衰')[0].trigger('click')
+    await flushPromises()
+    if (scenario === 'site-switch' || scenario === 'stop') {
+      if (scenario === 'site-switch') markSiteContextSwitching()
+      else await buttons(wrapper, '停止查询')[0].trigger('click')
+      release()
+      await flushPromises()
+    }
+    if (scenario === 'site-switch') {
+      expect(wrapper.find('[aria-label="已选地址光衰查询"]').exists()).toBe(false)
+    } else {
+      const review = wrapper.get('[aria-label="已选地址光衰查询"]')
+      expect(review.text()).toContain('AP from AC 4')
+      expect(review.text()).toContain('-4')
+      if (scenario === 'next' || scenario === 'list-pages') {
+        expect(nativeApi.getFitApOpticalPage.mock.lastCall?.[0]).toEqual({ ...scope, fitApId: base.fit_ap_id, addressId: base.fit_ap_id })
+        expect(nativeApi.getFitApOpticalPage.mock.lastCall?.[1]).toMatchObject({ after: 'GE1/0/1' })
+        expect(review.text()).toContain('第 2 页')
+        expect(review.text()).toContain('GE1/0/2')
+        expect(buttons(wrapper, '下一页光衰')).toHaveLength(0)
+      } else {
+        expect(review.text()).not.toContain('GE1/0/2')
+        expect(review.text()).toContain(scenario === 'stop' ? '未读取' : scenario === 'empty-tail' ? '本页无记录' : '当前事实不可读取')
+        if (scenario === 'empty-tail') expect(review.text()).toContain('0 个无观测')
+        if (scenario === 'ac-drift') expect(nativeApi.getFitApOpticalPage).toHaveBeenCalledTimes(2)
+      }
+      await buttons(wrapper, '复制已读取光衰事实')[0].trigger('click')
+      await flushPromises()
+      const output = platformMocks.writeClipboardText.mock.lastCall?.[0] as string
+      expect(output).toContain('AP from AC 4')
+      if (scenario === 'next' || scenario === 'list-pages') {
+        expect(output).toContain('AP from AC 3')
+        expect(output).toContain('GE1/0/2')
+        expect(output).not.toContain('\t-3\t')
+        await buttons(wrapper, '返回光衰首页')[0].trigger('click')
+        await flushPromises()
+        expect(nativeApi.getFitApOpticalPage.mock.lastCall?.[1].after).toBeUndefined()
+        expect(wrapper.get('[aria-label="已选地址光衰查询"]').text()).not.toContain('GE1/0/2')
+      } else expect(output).not.toContain('AP from AC 3')
+    }
+    expect(platformMocks.requestV2NativeCollection).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it.each(['raw-only', 'operator-stop', 'site-change','drain-unconfirmed','start-unconfirmed','start-old-batch','reopen-active','target-drift','prepare-unconfirmed'] as const)('uses ordinary runtime selected AP collection, exact readback and safe queue stop (%s)', async scenario => {
     const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
     const base: NativeRow = {
