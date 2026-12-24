@@ -177,3 +177,253 @@ def test_output_is_exclusive_and_requires_existing_task_run(tmp_path, monkeypatc
     with pytest.raises(FileExistsError):
         write_output(path, b"changed")
     assert path.read_bytes() == b"snapshot"
+
+
+@pytest.fixture
+def fit_ap_source(tmp_path):
+    source = tmp_path / "source" / "db" / "devices.db"
+    source.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(source)) as db, db:
+        db.executescript(
+            "CREATE TABLE device_groups(id INTEGER,site_id TEXT,name TEXT);"
+            "CREATE TABLE devices(id INTEGER,device_uuid TEXT,name TEXT,device_type TEXT,group_id INTEGER,"
+            "primary_address TEXT,backup_address TEXT,password TEXT);"
+            "CREATE TABLE ac_fit_ap_resources(id INTEGER,ap_uuid TEXT,ac_device_uuid TEXT,ap_name TEXT,"
+            "ap_mac TEXT,site_key TEXT,ap_ip TEXT,state TEXT);"
+            "CREATE TABLE ap_entities(id INTEGER,ap_uuid TEXT,ac_device_uuid TEXT,ap_name TEXT,"
+            "ap_mac TEXT,site_key TEXT,site_id TEXT);"
+        )
+        db.execute("INSERT INTO device_groups VALUES(4,'source','group')")
+        db.executemany("INSERT INTO devices VALUES(?,?,?,?,?,?,?,?)", [
+            (7, "ac-a", "Shared AP", "AC", 4, "192.0.2.1", None, "NEVER_EXPORT"),
+            (9, "ac-b", "Shared AP", "AC", 4, "192.0.2.1", None, "NEVER_EXPORT"),
+        ])
+        # Resource order and AP names cannot determine identity or new ID order.
+        db.executemany("INSERT INTO ac_fit_ap_resources VALUES(?,?,?,?,?,?,?,?)", [
+            (1, "ap-b", "ac-b", "Shared AP", "02aa-bbcc-dd02", "source", "203.0.113.99", "online"),
+            (2, "ap-a", "ac-a", "Shared AP", "02aa-bbcc-dd01", "source", "203.0.113.99", "offline"),
+        ])
+        db.executemany("INSERT INTO ap_entities VALUES(?,?,?,?,?,?,?)", [
+            (3, "ap-a", "ac-a", "Shared AP", "02:aa:bb:cc:dd:01", "source", "source"),
+            (4, "ap-b", "ac-b", "Shared AP", "02:aa:bb:cc:dd:02", "source", "source"),
+        ])
+    return source
+
+
+_FIT_AP_ARGS = dict(source_site="source", target_site=12, display_name="line")
+
+
+def test_optional_fit_aps_use_single_pinned_read_and_leave_default_conversion_unchanged(fit_ap_source, monkeypatch):
+    from scripts.storage import convert_v1_device_static as converter
+    before = fit_ap_source.read_bytes()
+    calls = []
+    queries = []
+    original = converter.read_quiescent_sqlite
+    def read_once(source, reader):
+        calls.append(source)
+        def capture(db):
+            db.set_trace_callback(queries.append)
+            return reader(db)
+        return original(source, capture)
+    monkeypatch.setattr(converter, "read_quiescent_sqlite", read_once)
+    legacy, legacy_report = convert(fit_ap_source, **_FIT_AP_ARGS)
+    expected = dict(kind="netconsole-v2-static-snapshot", schema=3, site_id=12, records=dict(
+        organizations=[dict(org_id=4, parent_org_id=5, kind="other", name="group"),
+                       dict(org_id=5, parent_org_id=None, kind="line", name="line")],
+        devices=[dict(device_id=key, name="Shared AP", kind="ac", org_id=4, retired=False) for key in (7, 9)],
+        management_addresses=[dict(address_id=key, device_id=device_id, role="PRIMARY", address="192.0.2.1")
+                              for key, device_id in ((1, 7), (2, 9))],
+        ports=[], fit_ap_ac=[], rail_segments=[], fit_ap_segments=[], vehicles=[],
+        site_profile=[dict(site_id=12, display_name="line", line_org_id=5)]))
+    assert legacy == json.dumps(expected, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    assert legacy_report == dict(source_devices=2, source_groups=1, target_devices=2, target_groups=1, addresses=2,
+        types_without_exact_target={}, source_sha256=sha256(before).hexdigest(), credentials_exported=False,
+        inferred_associations=0, source_modified=False)
+    assert len(calls) == 1
+    assert not any("ac_fit_ap_resources" in sql or "ap_entities" in sql for sql in queries)
+    assert convert(fit_ap_source, **_FIT_AP_ARGS, include_fit_aps=False) == (legacy, legacy_report)
+    calls.clear()
+    queries.clear()
+    raw, report = convert(fit_ap_source, **_FIT_AP_ARGS, include_fit_aps=True)
+    assert calls == [fit_ap_source]
+    assert sum("FROM ac_fit_ap_resources" in sql for sql in queries) == 1
+    assert sum("FROM ap_entities" in sql for sql in queries) == 1
+    records = json.loads(raw)["records"]
+    assert records["devices"] == [*json.loads(legacy)["records"]["devices"],
+        dict(device_id=10, name="Shared AP", kind="fit_ap", org_id=None, retired=False),
+        dict(device_id=11, name="Shared AP", kind="fit_ap", org_id=None, retired=False)]
+    assert records["fit_ap_ac"] == [dict(fit_ap_id=10, ac_id=7), dict(fit_ap_id=11, ac_id=9)]
+    assert records["management_addresses"] == json.loads(legacy)["records"]["management_addresses"]
+    assert report["fit_aps"] == dict(source_resources=2, source_entities=2, included=2, excluded=0,
+                                    excluded_by_reason={}, entities_without_resource=0)
+    assert report["source_devices"] == 2 and report["target_devices"] == 4
+    assert report["source_sha256"] == sha256(before).hexdigest()
+    assert report["inferred_associations"] == 0 and not report["source_modified"]
+    for forbidden in (b"203.0.113.99", b"NEVER_EXPORT", b"ap-a", b"ap-b", b"online", b"offline"):
+        assert forbidden not in raw
+    assert fit_ap_source.read_bytes() == before
+    assert convert(fit_ap_source, **_FIT_AP_ARGS, include_fit_aps=True) == (raw, report)
+    # The option does not affect any pre-existing output record or report field.
+    for key, value in json.loads(legacy)["records"].items():
+        if key not in {"devices", "fit_ap_ac"}:
+            assert records[key] == value
+    assert "fit_aps" not in legacy_report
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ("UPDATE ac_fit_ap_resources SET site_key='other' WHERE ap_uuid='ap-a'", "site_conflict"),
+    ("UPDATE ap_entities SET site_key='other' WHERE ap_uuid='ap-a'", "site_conflict"),
+    ("UPDATE ap_entities SET site_id='other' WHERE ap_uuid='ap-a'", "site_conflict"),
+    ("UPDATE ac_fit_ap_resources SET site_key=NULL WHERE ap_uuid='ap-a'", "site_conflict"),
+    ("UPDATE ac_fit_ap_resources SET ap_uuid='' WHERE ap_uuid='ap-a'", "missing_ap_uuid"),
+    ("UPDATE ac_fit_ap_resources SET ap_uuid=' ap-a' WHERE ap_uuid='ap-a'", "missing_ap_uuid"),
+    ("DELETE FROM ap_entities WHERE ap_uuid='ap-a'", "missing_entity"),
+    ("INSERT INTO ap_entities SELECT * FROM ap_entities WHERE ap_uuid='ap-a'", "duplicate_entity_uuid"),
+    ("UPDATE ac_fit_ap_resources SET ac_device_uuid='missing' WHERE ap_uuid='ap-a'", "ac_identity_unconfirmed"),
+    ("UPDATE ap_entities SET ac_device_uuid='ac-b' WHERE ap_uuid='ap-a'", "ac_identity_unconfirmed"),
+    ("UPDATE devices SET device_type='SW' WHERE device_uuid='ac-a'", "ac_identity_unconfirmed"),
+    ("UPDATE ac_fit_ap_resources SET ap_name='other' WHERE ap_uuid='ap-a'", "ap_name_unconfirmed"),
+    ("UPDATE ap_entities SET ap_name=NULL WHERE ap_uuid='ap-a'", "ap_name_unconfirmed"),
+    ("UPDATE ac_fit_ap_resources SET ap_mac='02aa-bbcc-dd03' WHERE ap_uuid='ap-a'", "physical_mac_unconfirmed"),
+    ("UPDATE ap_entities SET ap_mac=NULL WHERE ap_uuid='ap-a'", "physical_mac_unconfirmed"),
+    ("UPDATE ac_fit_ap_resources SET ap_uuid='ac-a'; UPDATE ap_entities SET ap_uuid='ac-a'", "duplicate_resource_uuid"),
+])
+def test_optional_fit_ap_evidence_rejects_conflicts_without_guessing(fit_ap_source, change, reason):
+    with closing(sqlite3.connect(fit_ap_source)) as db, db:
+        db.executescript(change)
+    before = fit_ap_source.read_bytes()
+    raw, report = convert(fit_ap_source, **_FIT_AP_ARGS, include_fit_aps=True)
+    stats = report["fit_aps"]
+    assert stats["excluded_by_reason"][reason] >= 1
+    assert stats["included"] + stats["excluded"] == stats["source_resources"]
+    assert stats["included"] <= 1
+    records = json.loads(raw)["records"]
+    assert all(row["ac_id"] == 9 for row in records["fit_ap_ac"])
+    assert fit_ap_source.read_bytes() == before
+
+
+@pytest.mark.parametrize("mac", [None, "", "garbage", "0000-0000-0000", "ffff-ffff-ffff", "0100-5e00-0001"])
+def test_optional_fit_aps_require_valid_unicast_physical_mac(fit_ap_source, mac):
+    with closing(sqlite3.connect(fit_ap_source)) as db, db:
+        db.execute("UPDATE ac_fit_ap_resources SET ap_mac=? WHERE ap_uuid='ap-a'", (mac,))
+        db.execute("UPDATE ap_entities SET ap_mac=? WHERE ap_uuid='ap-a'", (mac,))
+    _, report = convert(fit_ap_source, **_FIT_AP_ARGS, include_fit_aps=True)
+    assert report["fit_aps"]["excluded_by_reason"] == {"physical_mac_unconfirmed": 1}
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE ac_fit_ap_resources SET ap_mac='02aa-bbcc-dd01' WHERE ap_uuid='ap-b'",
+    "UPDATE ap_entities SET ap_mac='02aa-bbcc-dd01' WHERE ap_uuid='ap-b'",
+    "UPDATE ac_fit_ap_resources SET ap_mac='02aa-bbcc-dd01'; UPDATE ap_entities SET ap_mac='02aa-bbcc-dd01'",
+    "INSERT INTO ac_fit_ap_resources SELECT * FROM ac_fit_ap_resources",
+])
+def test_optional_fit_aps_never_publish_duplicate_physical_or_resource_identity(fit_ap_source, change):
+    with closing(sqlite3.connect(fit_ap_source)) as db, db:
+        db.executescript(change)
+    raw, report = convert(fit_ap_source, **_FIT_AP_ARGS, include_fit_aps=True)
+    assert not json.loads(raw)["records"]["fit_ap_ac"]
+    assert report["fit_aps"]["included"] == 0
+    assert report["fit_aps"]["excluded"] == report["fit_aps"]["source_resources"]
+
+
+@pytest.mark.parametrize("same_uuid", [False, True])
+def test_optional_fit_aps_do_not_reuse_device_uuid_namespace(fit_ap_source, same_uuid):
+    with closing(sqlite3.connect(fit_ap_source)) as db, db:
+        db.execute("INSERT INTO devices VALUES(20,?,'Shared AP','FIT-AP',4,'203.0.113.99',NULL,'NEVER_EXPORT')",
+                   ("ap-a" if same_uuid else "legacy-device-ap",))
+    baseline, _ = convert(fit_ap_source, **_FIT_AP_ARGS)
+    raw, report = convert(fit_ap_source, **_FIT_AP_ARGS, include_fit_aps=True)
+    assert raw == baseline
+    assert report["fit_aps"]["excluded_by_reason"] == {"existing_fit_ap_identity_ambiguous": 2}
+
+
+def test_optional_fit_ap_device_uuid_collision_is_excluded(fit_ap_source):
+    with closing(sqlite3.connect(fit_ap_source)) as db, db:
+        db.execute("UPDATE devices SET device_uuid='ap-a' WHERE id=7")
+        db.execute("UPDATE ac_fit_ap_resources SET ac_device_uuid='ap-a' WHERE ap_uuid='ap-a'")
+        db.execute("UPDATE ap_entities SET ac_device_uuid='ap-a' WHERE ap_uuid='ap-a'")
+    _, report = convert(fit_ap_source, **_FIT_AP_ARGS, include_fit_aps=True)
+    assert report["fit_aps"]["excluded_by_reason"] == {"device_uuid_namespace_conflict": 1}
+
+
+def test_optional_fit_aps_import_and_reconcile_without_expanding_device_uuid_authority(fit_ap_source, tmp_path, monkeypatch):
+    from netconsole.repositories import v2_integer_foundation as foundation
+    monkeypatch.setattr(foundation, "test_data_root_base", lambda: tmp_path)
+    monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA", raising=False)
+    raw, report = convert(fit_ap_source, **_FIT_AP_ARGS, include_fit_aps=True)
+    root = tmp_path / "_runs" / "fit-ap" / "fixture"
+    root.mkdir(parents=True)
+    target = initialize_integer_site_from_snapshot(root, 12, raw)
+    with target._open("static") as db:
+        assert db.execute("SELECT fit_ap_id,ac_id FROM fit_ap_ac ORDER BY fit_ap_id").fetchall() == [(10, 7), (11, 9)]
+        assert db.execute("SELECT COUNT(*) FROM management_addresses WHERE device_id IN (10,11)").fetchone()[0] == 0
+    snapshot = target.export_static_snapshot(include_site_profile=True)
+    arguments = dict(**_FIT_AP_ARGS, expected_source_sha256=report["source_sha256"], target_snapshot=snapshot)
+    proof = reconcile_device_identities(fit_ap_source, **arguments, include_fit_aps=True)
+    assert dict(proof.device_ids) == {"ac-a": 7, "ac-b": 9}
+    with pytest.raises(ValueError, match="UUID is absent"):
+        proof.device_id_for_uuid(source_site="source", device_uuid="ap-a")
+    with pytest.raises(ValueError, match="Static records differ"):
+        reconcile_device_identities(fit_ap_source, **arguments)
+    changed = json.loads(snapshot)
+    changed["records"]["fit_ap_ac"][0]["ac_id"] = 9
+    with pytest.raises(ValueError):
+        reconcile_device_identities(fit_ap_source, **{**arguments, "target_snapshot": json.dumps(changed).encode()},
+                                    include_fit_aps=True)
+
+
+def test_optional_fit_ap_orphan_entity_is_counted_without_creating_a_device(fit_ap_source):
+    with closing(sqlite3.connect(fit_ap_source)) as db, db:
+        db.execute("INSERT INTO ap_entities VALUES(5,'orphan','ac-a','orphan AP','02aa-bbcc-dd03','source','source')")
+    raw, report = convert(fit_ap_source, **_FIT_AP_ARGS, include_fit_aps=True)
+    assert report["fit_aps"]["entities_without_resource"] == 1
+    assert report["fit_aps"]["included"] == 2
+    assert len(json.loads(raw)["records"]["devices"]) == 4
+
+
+@pytest.mark.parametrize("flag", [None, 1, "true"])
+def test_optional_fit_ap_flag_requires_explicit_boolean(fit_ap_source, flag):
+    with pytest.raises(ValueError, match="explicit boolean"):
+        convert(fit_ap_source, **_FIT_AP_ARGS, include_fit_aps=flag)
+
+
+def test_optional_fit_ap_source_row_budget_is_checked_before_processing():
+    from scripts.storage.convert_v1_device_static import _fit_ap_records
+    for resources, entities in (([None] * 50001, []), ([], [None] * 50001)):
+        with pytest.raises(ValueError, match="row budget"):
+            _fit_ap_records(resources, entities, [], "source")
+
+
+def test_optional_fit_ap_ids_follow_uuid_order_and_preserve_large_integers(fit_ap_source):
+    with closing(sqlite3.connect(fit_ap_source)) as db, db:
+        db.execute("UPDATE devices SET id=9007199254740993 WHERE id=9")
+    first, _ = convert(fit_ap_source, **_FIT_AP_ARGS, include_fit_aps=True)
+    with closing(sqlite3.connect(fit_ap_source)) as db, db:
+        db.execute("UPDATE ac_fit_ap_resources SET id=-id")
+        db.execute("UPDATE ap_entities SET id=-id")
+    second, _ = convert(fit_ap_source, **_FIT_AP_ARGS, include_fit_aps=True)
+    assert first == second
+    assert json.loads(first)["records"]["fit_ap_ac"] == [
+        dict(fit_ap_id="9007199254740994", ac_id=7),
+        dict(fit_ap_id="9007199254740995", ac_id="9007199254740993"),
+    ]
+
+
+def test_optional_fit_ap_id_allocation_refuses_integer_overflow(fit_ap_source):
+    with closing(sqlite3.connect(fit_ap_source)) as db, db:
+        db.execute("UPDATE devices SET id=9223372036854775807 WHERE id=9")
+    with pytest.raises(ValueError, match="positive SQLite integer ID"):
+        convert(fit_ap_source, **_FIT_AP_ARGS, include_fit_aps=True)
+
+
+def test_optional_fit_ap_cli_is_explicit_and_read_only(fit_ap_source, monkeypatch, capsys):
+    from scripts.storage import convert_v1_device_static as converter
+    arguments = ["convert", str(fit_ap_source), "--source-site", "source", "--target-site", "12", "--display-name", "line"]
+    monkeypatch.setattr("sys.argv", arguments)
+    converter.main()
+    assert "fit_aps" not in json.loads(capsys.readouterr().out)
+    monkeypatch.setattr("sys.argv", [*arguments, "--include-fit-aps"])
+    before = fit_ap_source.read_bytes()
+    converter.main()
+    assert json.loads(capsys.readouterr().out)["fit_aps"]["included"] == 2
+    assert fit_ap_source.read_bytes() == before

@@ -16,6 +16,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping
 
+from netconsole.core.ap_identity.normalizers import normalize_mac_key
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
 from netconsole.core.runtime_environment import test_data_root_base
@@ -53,7 +54,7 @@ def write_output(path: Path, raw: bytes):
         stream.write(raw)
 
 
-def read_inventory(db, source):
+def read_inventory(db, source, *, include_fit_aps=False):
     """Materialize allowed columns while the shared reader holds its pins."""
     with source.open("rb") as stream:
         digest = file_digest(stream, "sha256").hexdigest()
@@ -61,7 +62,91 @@ def read_inventory(db, source):
     devices = db.execute(
         "SELECT id,device_uuid,name,device_type,group_id,primary_address,backup_address FROM devices ORDER BY id LIMIT 50001"
     ).fetchall()
-    return groups, devices, digest
+    if not include_fit_aps:
+        return groups, devices, digest
+    resources = db.execute(
+        "SELECT ap_uuid,ac_device_uuid,ap_name,ap_mac,site_key "
+        "FROM ac_fit_ap_resources ORDER BY id LIMIT 50001"
+    ).fetchall()
+    entities = db.execute(
+        "SELECT ap_uuid,ac_device_uuid,ap_name,ap_mac,site_key,site_id "
+        "FROM ap_entities ORDER BY id LIMIT 50001"
+    ).fetchall()
+    return groups, devices, digest, resources, entities
+
+
+def _physical_mac(value):
+    key = normalize_mac_key(value) if type(value) is str else None
+    if not key or key == "000000000000" or int(key[:2], 16) & 1:
+        return None
+    return key
+
+
+def _fit_ap_records(resources, entities, devices, source_site):
+    """Require two exact identity sources before allocating fresh Static IDs."""
+    if len(resources) > 50000 or len(entities) > 50000:
+        raise ValueError("source FIT-AP evidence exceeds Static row budget")
+    resource_counts = Counter(row[0] for row in resources)
+    by_uuid = {}
+    mac_owners = {}
+    for row in entities:
+        by_uuid.setdefault(row[0], []).append(row)
+    for row in (*resources, *entities):
+        # Conflicting selected-site evidence also blocks a second UUID from
+        # claiming the same physical AP. Foreign-site MACs grant no identity.
+        if source_site in row[4:]:
+            mac = _physical_mac(row[3])
+            if mac:
+                mac_owners.setdefault(mac, set()).add(row[0])
+    original = {row[1]: row for row in devices}
+    has_existing_fit_aps = any(row[3] == "FIT-AP" for row in devices)
+    excluded = Counter()
+    accepted = []
+    for uuid, ac_uuid, name, mac, site_key in resources:
+        matches = by_uuid.get(uuid, [])
+        entity = matches[0] if len(matches) == 1 else None
+        physical_mac = _physical_mac(mac)
+        ac = original.get(ac_uuid)
+        reason = None
+        if type(uuid) is not str or not uuid or uuid != uuid.strip():
+            reason = "missing_ap_uuid"
+        elif resource_counts[uuid] != 1:
+            reason = "duplicate_resource_uuid"
+        elif not matches:
+            reason = "missing_entity"
+        elif len(matches) != 1:
+            reason = "duplicate_entity_uuid"
+        elif site_key != source_site or entity[4] != source_site or entity[5] != source_site:
+            reason = "site_conflict"
+        elif not ac or ac[3] != "AC" or entity[1] != ac_uuid:
+            reason = "ac_identity_unconfirmed"
+        elif type(name) is not str or not name.strip() or len(name) > 255 or entity[2] != name:
+            reason = "ap_name_unconfirmed"
+        elif not physical_mac or _physical_mac(entity[3]) != physical_mac:
+            reason = "physical_mac_unconfirmed"
+        elif len(mac_owners[physical_mac]) != 1:
+            reason = "physical_mac_conflict"
+        elif has_existing_fit_aps:
+            # V1 device_uuid and ap_uuid are separate namespaces. Matching
+            # strings, names or addresses cannot prove an existing AP identity.
+            reason = "existing_fit_ap_identity_ambiguous"
+        elif uuid in original:
+            reason = "device_uuid_namespace_conflict"
+        if reason:
+            excluded[reason] += 1
+        else:
+            accepted.append((uuid, name, ac[0]))
+    new_devices = []
+    relationships = []
+    last_id = max((require_id(row[0]) for row in devices), default=0)
+    for offset, (_, name, ac_id) in enumerate(sorted(accepted), start=1):
+        ap_id = encode_id(require_id(last_id + offset))
+        new_devices.append(dict(device_id=ap_id, name=name, kind="fit_ap", org_id=None, retired=False))
+        relationships.append(dict(fit_ap_id=ap_id, ac_id=encode_id(ac_id)))
+    report = dict(source_resources=len(resources), source_entities=len(entities), included=len(accepted),
+                  excluded=sum(excluded.values()), excluded_by_reason=dict(sorted(excluded.items())),
+                  entities_without_resource=sum(row[0] not in resource_counts for row in entities))
+    return new_devices, relationships, report
 
 
 def metadata_site_id(metadata):
@@ -84,8 +169,10 @@ def metadata_site_id(metadata):
     return value.get("site_id")
 
 
-def _convert_inventory(source: Path, *, source_site: str, target_site: int, display_name: str):
+def _convert_inventory(source: Path, *, source_site: str, target_site: int, display_name: str, include_fit_aps=False):
     """Return deterministic validated bytes and credential-free reconciliation."""
+    if type(include_fit_aps) is not bool:
+        raise ValueError("include_fit_aps must be an explicit boolean")
     source = checked_path(source)
     if not isinstance(source_site, str) or not source_site or source_site != source_site.strip():
         raise ValueError("invalid selected site identity")
@@ -98,7 +185,8 @@ def _convert_inventory(source: Path, *, source_site: str, target_site: int, disp
     if source.name != "devices.db" or source.parent.name != "db":
         raise ValueError("source must be the selected site db/devices.db")
     target_site = require_id(target_site)
-    groups, devices, before = read_quiescent_sqlite(source, lambda db: read_inventory(db, source))
+    inventory = read_quiescent_sqlite(source, lambda db: read_inventory(db, source, include_fit_aps=include_fit_aps))
+    groups, devices, before = inventory[:3]
     if len(groups) > 50000 or len(devices) > 50000:
         raise ValueError("source exceeds Static row budget")
     if any(site != source_site for _, site, _ in groups):
@@ -136,6 +224,11 @@ def _convert_inventory(source: Path, *, source_site: str, target_site: int, disp
             address_id += 1
             records["management_addresses"].append(dict(address_id=encode_id(address_id), device_id=encode_id(key),
                                                        role=role, address=str(ip_address(value))))
+    fit_ap_report = None
+    if include_fit_aps:
+        additions, relationships, fit_ap_report = _fit_ap_records(inventory[3], inventory[4], devices, source_site)
+        records["devices"].extend(additions)
+        records["fit_ap_ac"].extend(relationships)
     raw = json.dumps(dict(kind="netconsole-v2-static-snapshot", schema=3, site_id=encode_id(target_site), records=records),
                      ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     checked = preflight_static_snapshot(raw, expected_site_id=target_site)
@@ -143,13 +236,15 @@ def _convert_inventory(source: Path, *, source_site: str, target_site: int, disp
                   target_groups=len(checked.records["organizations"])-1, addresses=address_id,
                   types_without_exact_target=dict(sorted(Counter(row[3] for row in devices if row[3] not in TYPE_MAP).items())),
                   source_sha256=before, credentials_exported=False, inferred_associations=0, source_modified=False)
+    if include_fit_aps:
+        report["fit_aps"] = fit_ap_report
     return raw, report, devices
 
 
-def convert(source: Path, *, source_site: str, target_site: int, display_name: str):
+def convert(source: Path, *, source_site: str, target_site: int, display_name: str, include_fit_aps=False):
     """Return deterministic Static bytes without exposing legacy UUIDs."""
     raw, report, _ = _convert_inventory(
-        source, source_site=source_site, target_site=target_site, display_name=display_name,
+        source, source_site=source_site, target_site=target_site, display_name=display_name, include_fit_aps=include_fit_aps,
     )
     return raw, report
 
@@ -176,6 +271,7 @@ class DeviceIdentityReconciliation:
 def reconcile_device_identities(
     source: Path, *, source_site: str, target_site: int, display_name: str,
     expected_source_sha256: str, target_snapshot: bytes,
+    include_fit_aps=False,
 ) -> DeviceIdentityReconciliation:
     """Re-read an explicitly authorized source and prove exact Static equality.
 
@@ -188,7 +284,7 @@ def reconcile_device_identities(
             or any(char not in "0123456789abcdef" for char in expected_source_sha256)):
         raise ValueError("expected source SHA-256 must be an explicit lowercase digest")
     raw, report, devices = _convert_inventory(
-        source, source_site=source_site, target_site=target_site, display_name=display_name,
+        source, source_site=source_site, target_site=target_site, display_name=display_name, include_fit_aps=include_fit_aps,
     )
     if report["source_sha256"] != expected_source_sha256:
         raise ValueError("source digest differs from the approved conversion")
@@ -209,9 +305,11 @@ def main():
     parser.add_argument("--source-site", required=True)
     parser.add_argument("--target-site", type=int, required=True)
     parser.add_argument("--display-name", required=True)
+    parser.add_argument("--include-fit-aps", action="store_true", help="Include only FIT-APs proven by exact same-site resource and entity evidence.")
     parser.add_argument("--output", type=Path, help="Absent means read-only preflight. Existing files are never overwritten.")
     args = parser.parse_args()
-    raw, report = convert(args.source, source_site=args.source_site, target_site=args.target_site, display_name=args.display_name)
+    raw, report = convert(args.source, source_site=args.source_site, target_site=args.target_site, display_name=args.display_name,
+                          include_fit_aps=args.include_fit_aps)
     if args.output:
         write_output(args.output, raw)
     print(json.dumps(report, ensure_ascii=False, sort_keys=True))
