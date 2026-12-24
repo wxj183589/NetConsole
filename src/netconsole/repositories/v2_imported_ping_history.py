@@ -10,6 +10,7 @@ import json
 from math import isfinite
 import re
 from sqlite3 import IntegrityError
+import stat
 from unicodedata import category
 from zlib import error as ZlibError
 
@@ -17,7 +18,7 @@ from netconsole.core.test_storage import safe_path
 from netconsole.core.v2_history_index_scope import history_utc_millis
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import IntegerSite, _verify_exact_table
-from netconsole.repositories.v2_persistent_catalog import _no_live_journals
+from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
 from netconsole.storage.v2_collection_file_raw import _one, _read
 
 _MAX_BYTES = 8 * 1024 * 1024
@@ -212,7 +213,15 @@ def decode_v1_ping_history_gzip(
     return raw
 
 
-def _paths(site: IntegerSite, approval: V1PingHistoryApproval):
+def _private_regular_file(path):
+    if safe_path(path) != path:
+        raise ValueError("unsafe V2 History database path")
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or getattr(info, "st_file_attributes", 0) & 0x400:
+        raise ValueError("V2 History needs private regular files")
+
+
+def _paths(site: IntegerSite, approval: V1PingHistoryApproval, *, recover_rollback=False):
     if type(site) is not IntegerSite or type(approval) is not V1PingHistoryApproval or site.site_id != approval.site_id:
         raise PermissionError("explicit isolated V2 integer site and independent V1 history approval required")
     folder = site.directory  # Rechecks RuntimeMode.TEST, no production writes and canonical test scope.
@@ -220,11 +229,22 @@ def _paths(site: IntegerSite, approval: V1PingHistoryApproval):
     if safe_path(raw_dir) != raw_dir or not raw_dir.is_dir():
         raise ValueError("missing or unsafe V2 raw layer")
     history = folder / "history.sqlite3"
-    if safe_path(history) != history:
-        raise ValueError("unsafe V2 History database path")
-    _no_live_journals(history)
-    if history.stat().st_nlink != 1:
-        raise ValueError("V2 history must be a private database")
+    _private_regular_file(history)
+    with history.open("rb") as handle:
+        _rollback_header(handle.read(100))
+    if not recover_rollback:
+        _no_live_journals(history)
+    else:
+        # Only an explicit isolated adoption may reopen a DELETE journal.
+        # SQLite acquires its own locks and rolls back; never unlink a journal.
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = history.with_name(history.name + suffix)
+            try:
+                _private_regular_file(sidecar)
+            except FileNotFoundError:
+                continue
+            if suffix != "-journal":
+                raise ValueError("V1 history adoption cannot recover a WAL or SHM sidecar")
     return raw_dir / f"v1-ping-history-{approval.sha256}.ndjson"
 
 
@@ -273,7 +293,7 @@ class V1PingHistoryReceipt:
 
 def adopt_v1_ping_history(site: IntegerSite, approval: V1PingHistoryApproval, raw: bytes) -> V1PingHistoryReceipt:
     """Store one fully checked segment. An interrupted Raw-only write is safely reusable."""
-    destination = _paths(site, approval)
+    destination = _paths(site, approval, recover_rollback=True)
     records = _parse(raw, approval)
     with closing(site._open("history", writable=True)) as db:
         db.execute("PRAGMA trusted_schema=OFF")

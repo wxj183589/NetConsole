@@ -1,8 +1,12 @@
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import asdict, replace
 from gzip import compress
 from hashlib import sha256
 import json
+import os
+from pathlib import Path
+from subprocess import run
+import sys
 
 import pytest
 
@@ -188,6 +192,58 @@ def test_retries_after_history_rollback_without_rewriting_raw(site, monkeypatch)
     assert history.adopt_v1_ping_history(site, approval, raw).inserted
     assert history.read_v1_ping_history(site, approval) == raw
     assert (raw_file.stat().st_ino, raw_file.stat().st_mtime_ns) == (old_file.st_ino, old_file.st_mtime_ns)
+
+
+def test_reopens_delete_journal_after_process_exit(site):
+    previous = _raw(_quick())
+    raw = _raw(*(_heartbeat(seq=seq) for seq in range(30)))
+    approval = _approval(raw, "HEARTBEAT")
+    history.adopt_v1_ping_history(site, _approval(previous), previous)
+    child = """
+import json, os, sys
+from pathlib import Path
+from netconsole.repositories import v2_imported_ping_history as h
+from netconsole.repositories.v2_integer_foundation import IntegerSite
+
+def fault(*_args):
+    os._exit(73)
+
+h._verify_rows = fault
+request = json.load(sys.stdin)
+h.adopt_v1_ping_history(IntegerSite(Path(request['root']), 81),
+                        h.V1PingHistoryApproval(**request['approval']), bytes.fromhex(request['raw']))
+"""
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+    process = run(
+        [sys.executable, "-B", "-c", child], env=env, capture_output=True, text=True, check=False,
+        input=json.dumps({"root": str(site.root), "approval": asdict(approval), "raw": raw.hex()}),
+        timeout=30,
+    )
+    assert process.returncode == 73, process.stderr
+    journal = site.directory / "history.sqlite3-journal"
+    assert journal.is_file() and journal.stat().st_size > 0
+    raw_file = site.directory / "raw" / f"v1-ping-history-{approval.sha256}.ndjson"
+    before = raw_file.stat()
+    with pytest.raises(ValueError, match="closed, checkpointed"):
+        history.read_v1_ping_history(site, approval)
+    assert history.adopt_v1_ping_history(site, approval, raw).inserted
+    assert not journal.exists()
+    assert history.read_v1_ping_history(site, approval) == raw
+    assert history.read_v1_ping_history(site, _approval(previous)) == previous
+    assert (raw_file.stat().st_ino, raw_file.stat().st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm"])
+def test_recovery_never_adopts_wal_or_shm_sidecars(site, suffix):
+    raw = _raw(_quick())
+    sidecar = site.directory / ("history.sqlite3" + suffix)
+    sidecar.write_bytes(b"unowned sidecar")
+    try:
+        with pytest.raises(ValueError, match="cannot recover a WAL or SHM"):
+            history.adopt_v1_ping_history(site, _approval(raw), raw)
+        assert sidecar.read_bytes() == b"unowned sidecar"
+    finally:
+        sidecar.unlink()
 
 
 def test_only_explicit_isolated_site_and_exact_scope_allowed(site, monkeypatch):

@@ -136,7 +136,9 @@ Heartbeat 由 `FleetPingSupervisor` 写入 schema 2 NDJSON，每行包含
 
 `adopt_v1_ping_history` 先验证完整段，再在同一整数站点的 Raw 中保存精确解码原行，
 在既有 History 库中以事务登记段、位置、记录摘要和历史字段。异常只留下相同的
-Raw 原件时可整段重试。同一段重放不增加事实。不同段对同一采样的重叠会明确
+Raw 原件时可整段重试。若进程退出后留下 DELETE journal，只有显式隔离采用允许
+SQLite 自行加锁回滚。只读查询拒绝未恢复的 journal，采用也拒绝 WAL 和 SHM。
+同一段重放不增加事实。不同段对同一采样的重叠会明确
 拒绝整个新段。Heartbeat 使用原记录的样本身份，Quick Ping 使用运行、目标、
 声明时间和探测序号检查重叠。匹配不到已知时区时保留原时间文本，UTC 为空。
 
