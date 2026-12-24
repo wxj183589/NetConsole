@@ -24,6 +24,9 @@ class RuntimeFiniteSshDrainOwner:
     def _drain_forbidden_ids(self):
         return self._runtime_binding.data_ids
 
+    def _recover_closed_terminal(self):
+        return False
+
     def run(self, *, dispatch_id=None):
         # Keep the same native physical guard from preflight until actual
         # SSH close, Raw, Current and terminal History are all known. A
@@ -55,7 +58,7 @@ class RuntimeFiniteSshDrainOwner:
             self._parked_scheduler = (scheduler,key)
 
     def recover_drain(self):
-        """Recheck only this owner's retained native handles, then commit failed drain proof."""
+        """Complete this owner's exact pending terminal work before releasing its native guard."""
         if not self._runtime_capture_lock.acquire(blocking=False):
             return False
         try:
@@ -64,23 +67,29 @@ class RuntimeFiniteSshDrainOwner:
             try:
                 if self._parked_guard is None:
                     return not self._close_unconfirmed
-                if self._parked_scheduler is None or self._exit_probe is None or not self._exit_probe():
+                if self._parked_scheduler is None:
                     return False
                 try:
-                    item = self._drain_admission()
-                    with self._runtime_admission.hold_site() as (site, root, held):
-                        confirm_collection_drain(site, item, confirmed_at_ns=time_ns())
-                        task = read_collection_task(site,item.task_id)
-                        history = read_collection_history_task(site,item.task_id)
-                        if (task is None or history is None or task.state != "FAILED" or history.outcome != "FAILED"
-                                or task.session_id != item.session_id or history.session_id != item.session_id):
-                            return False
-                        if self._readback is not None:
-                            read_exact_finite_collection(root,site,held,proof=self._readback,
-                                forbidden_ids=self._drain_forbidden_ids())
                     scheduler,key = self._parked_scheduler
                     if not scheduler.owns_parked_device(key,self):
                         return False
+                    if self._exit_probe is None:
+                        if not self._recover_closed_terminal():
+                            return False
+                    else:
+                        if not self._exit_probe():
+                            return False
+                        item = self._drain_admission()
+                        with self._runtime_admission.hold_site() as (site, root, held):
+                            confirm_collection_drain(site, item, confirmed_at_ns=time_ns())
+                            task = read_collection_task(site,item.task_id)
+                            history = read_collection_history_task(site,item.task_id)
+                            if (task is None or history is None or task.state != "FAILED" or history.outcome != "FAILED"
+                                    or task.session_id != item.session_id or history.session_id != item.session_id):
+                                return False
+                            if self._readback is not None:
+                                read_exact_finite_collection(root,site,held,proof=self._readback,
+                                    forbidden_ids=self._drain_forbidden_ids())
                     self._parked_guard.close()
                     if not scheduler.release_parked_device(key,self):
                         return False
