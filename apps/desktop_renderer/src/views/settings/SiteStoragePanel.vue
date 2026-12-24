@@ -235,6 +235,8 @@ const productMode = ref(Boolean(getRuntimeConfig().integerPersistentReadOnly)
   || siteContextMode.value === 'v2-product')
 const productSite = ref<{ siteId: string; launchId: string; displayName: string; canCreate:boolean; canRename:boolean; canHealthCheck:boolean }>()
 const productHealth=ref<IntegerSiteDatabaseHealthResult>()
+const productHealthChecking=ref(false)
+let healthRead:AbortController|undefined
 const productRuntimeReady = ref(getPlatformRuntimeStatus().state === 'ready')
 let productRead: AbortController | undefined
 let stopRuntimeStatus: (() => void) | undefined
@@ -242,6 +244,9 @@ function clearProductSite(): void {
   productRead?.abort()
   productRead = undefined
   productSite.value = undefined
+  healthRead?.abort()
+  healthRead=undefined
+  productHealthChecking.value=false
   productHealth.value=undefined
   loading.value = false
   error.value = ''
@@ -362,17 +367,22 @@ async function focus(): Promise<void> {
 
 async function checkProductDatabases():Promise<void>{
   const previous=productSite.value
-  if(!previous?.canHealthCheck||busy.value||!productRuntimeReady.value)return
-  if(!await confirmAction({type:'WARNING',title:'检查当前局点数据库',message:'确认已停止并排空当前局点所有采集任务？',
+  if(!previous?.canHealthCheck||busy.value||productHealthChecking.value||!productRuntimeReady.value)return
+  const request=healthRead=new AbortController()
+  productHealthChecking.value=true
+  const currentRequest=()=>{
+    const binding=getRuntimeConfig().integerPersistentReadOnly
+    return panelMounted&&healthRead===request&&!request.signal.aborted&&productRuntimeReady.value
+      &&binding?.siteId===previous.siteId&&binding.launchId===previous.launchId
+  }
+  try{
+    if(!await confirmAction({type:'WARNING',title:'检查当前局点数据库',message:'确认已停止并排空当前局点所有采集任务？',
     detail:'仅检查四库 SQLite 结构与本地外键，不检查 Raw 或历史数据的完整性。不自动停止采集、不修复或删除数据。大库可能超时。',
     confirmText:'开始只读检查'}))return
-  const binding=getRuntimeConfig().integerPersistentReadOnly
-  if(!productRuntimeReady.value||binding?.siteId!==previous.siteId||binding.launchId!==previous.launchId)return
-  busy.value=true;productHealth.value=undefined
-  try{
-    const result=await checkIntegerSiteDatabaseHealth(previous.siteId,previous.launchId)
-    const current=getRuntimeConfig().integerPersistentReadOnly
-    if(!productRuntimeReady.value||current?.siteId!==previous.siteId||current.launchId!==previous.launchId)return
+    if(!currentRequest()||busy.value)return
+    productHealth.value=undefined
+    const result=await checkIntegerSiteDatabaseHealth(previous.siteId,previous.launchId,request.signal)
+    if(!currentRequest())return
     if(identity(result.site_id)!==previous.siteId||result.launch_id!==previous.launchId||
       result.scope!=='SQLITE_STRUCTURE_AND_LOCAL_FOREIGN_KEYS_ONLY'||!Array.isArray(result.databases)||
       result.databases.map(row=>row.domain).join(',')!=='static,dynamic,tasks,history'||
@@ -382,10 +392,14 @@ async function checkProductDatabases():Promise<void>{
       throw new Error('健康检查回执未确认')
     productHealth.value=result
   }catch{
-    const current=getRuntimeConfig().integerPersistentReadOnly
-    if(current?.siteId===previous.siteId&&current.launchId===previous.launchId)
+    if(currentRequest())
       ElMessage.warning('数据库检查未确认，请先停止并排空采集，再重新检查；未修改数据。')
-  }finally{busy.value=false}
+  }finally{
+    if(healthRead===request){
+      healthRead=undefined
+      productHealthChecking.value=false
+    }
+  }
 }
 const healthStatusLabels={OK:'结构与本地外键正常',ISSUES:'发现结构或外键问题（未修复）',TIMEOUT:'检查超时（未验收）',UNCONFIRMED:'检查未确认'}
 const healthDomainLabels={static:'Static 静态库',dynamic:'Dynamic 动态库',tasks:'Tasks 任务库',history:'History 历史库'}
@@ -393,7 +407,7 @@ const productHealthBytes=computed(()=>productHealth.value?.databases.reduce((sum
 async function copyProductHealth():Promise<void>{
   const report=productHealth.value,site=productSite.value
   const current=getRuntimeConfig().integerPersistentReadOnly
-  if(!report||!site||!productRuntimeReady.value||busy.value||current?.siteId!==site.siteId||current.launchId!==site.launchId||
+  if(!report||!site||!productRuntimeReady.value||busy.value||productHealthChecking.value||current?.siteId!==site.siteId||current.launchId!==site.launchId||
     identity(report.site_id)!==site.siteId||report.launch_id!==site.launchId)return
   const text=JSON.stringify({kind:'netconsole-v2-site-health-report',schema:1,site_name:site.displayName,
     checked_at:report.checked_at,scope:report.scope,database_main_file_bytes:productHealthBytes.value,
@@ -409,7 +423,7 @@ async function copyProductHealth():Promise<void>{
 
 async function renameProductSite():Promise<void>{
   const previous=productSite.value
-  if(!previous?.canRename||busy.value||!productRuntimeReady.value)return
+  if(!previous?.canRename||busy.value||productHealthChecking.value||!productRuntimeReady.value)return
   const displayName=(await prompt('请输入新的局点显示名称','重命名 V2 局点',previous.displayName))?.trim()
   if(!displayName||displayName===previous.displayName)return
   if(!await confirmAction({type:'WARNING',title:'重命名 V2 局点',
@@ -436,7 +450,7 @@ async function renameProductSite():Promise<void>{
 
 async function newProductSite(): Promise<void> {
   const previous=productSite.value
-  if (!previous?.canCreate || busy.value || !productRuntimeReady.value) return
+  if (!previous?.canCreate || busy.value || productHealthChecking.value || !productRuntimeReady.value) return
   const displayName=(await prompt('请输入新局点/线路名称','新建 V2 局点'))?.trim()
   if (!displayName) return
   if (!await confirmAction({type:'WARNING',title:'新建 V2 局点',message:`创建独立局点「${displayName}」？`,
@@ -1395,9 +1409,9 @@ function displayValue(value: unknown): string { if (value === null || value === 
     <div class="panel-heading">
       <div><h2>局点与数据管理</h2><p>当前局点使用 V2 独立业务数据。</p></div>
       <div class="actions">
-        <el-button v-if="productSite?.canHealthCheck" data-testid="check-product-databases" :disabled="busy || !productRuntimeReady" @click="checkProductDatabases">检查数据库</el-button>
-        <el-button v-if="productSite?.canRename" data-testid="rename-product-site" :disabled="busy || !productRuntimeReady" @click="renameProductSite">重命名局点</el-button>
-        <el-button v-if="productSite?.canCreate" data-testid="create-product-site" :disabled="busy || !productRuntimeReady" @click="newProductSite">新建局点</el-button>
+        <el-button v-if="productSite?.canHealthCheck" data-testid="check-product-databases" :loading="productHealthChecking" :disabled="busy || productHealthChecking || !productRuntimeReady" @click="checkProductDatabases">检查数据库</el-button>
+        <el-button v-if="productSite?.canRename" data-testid="rename-product-site" :disabled="busy || productHealthChecking || !productRuntimeReady" @click="renameProductSite">重命名局点</el-button>
+        <el-button v-if="productSite?.canCreate" data-testid="create-product-site" :disabled="busy || productHealthChecking || !productRuntimeReady" @click="newProductSite">新建局点</el-button>
         <el-button data-testid="refresh-product-site" :loading="loading" :disabled="!productRuntimeReady" @click="reloadProductSite">刷新当前局点</el-button>
       </div>
     </div>
@@ -1426,7 +1440,7 @@ function displayValue(value: unknown): string { if (value === null || value === 
       <p v-if="productHealth.volume">数据所在卷：剩余 {{ formatBytes(productHealth.volume.free_bytes) }} / 总容量 {{ formatBytes(productHealth.volume.total_bytes) }}（整个卷，不是局点总占用）</p>
       <p v-else>数据所在卷容量未确认</p>
       <p v-for="row in productHealth.databases" :key="row.domain">{{ healthDomainLabels[row.domain] }} · {{ formatBytes(row.bytes) }} · {{ healthStatusLabels[row.status] }}</p>
-      <el-button data-testid="copy-product-db-health" :disabled="busy || !productRuntimeReady" @click="copyProductHealth">复制检查报告</el-button>
+      <el-button data-testid="copy-product-db-health" :disabled="busy || productHealthChecking || !productRuntimeReady" @click="copyProductHealth">复制检查报告</el-button>
     </section>
     <p class="product-storage-note">基础资料导入、导出及停止后复制整站 Data，请使用窗口顶部“文件”菜单中已开放的操作。</p>
   </section>

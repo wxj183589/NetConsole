@@ -497,9 +497,9 @@ export interface IntegerSiteDatabaseHealthResult {
   volume:{total_bytes:number;free_bytes:number}|null
   databases:Array<{domain:'static'|'dynamic'|'tasks'|'history';bytes:number;status:'OK'|'ISSUES'|'TIMEOUT'|'UNCONFIRMED'}>
 }
-export function checkIntegerSiteDatabaseHealth(site:string,launch:string):Promise<IntegerSiteDatabaseHealthResult> {
+export function checkIntegerSiteDatabaseHealth(site:string,launch:string,signal?:AbortSignal):Promise<IntegerSiteDatabaseHealthResult> {
   const params=new URLSearchParams({site_id:site,requested_launch_id:launch})
   return apiRequest<IntegerSiteDatabaseHealthResult>(`/api/v2/integer/catalog/site-storage/health?${params}`,{
-    method:'POST',body:JSON.stringify({confirmed:true}),coalesce:false,
+    method:'POST',body:JSON.stringify({confirmed:true}),coalesce:false,signal,
   })
 }

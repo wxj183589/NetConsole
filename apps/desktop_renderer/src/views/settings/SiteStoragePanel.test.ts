@@ -1524,7 +1524,7 @@ describe('mature site storage in V2 product', () => {
     expect(integer.checkIntegerSiteDatabaseHealth).not.toHaveBeenCalled()
     await wrapper.get('[data-testid="check-product-databases"]').trigger('click')
     await flushPromises()
-    expect(integer.checkIntegerSiteDatabaseHealth).toHaveBeenCalledWith(siteA,launchA)
+    expect(integer.checkIntegerSiteDatabaseHealth).toHaveBeenCalledWith(siteA,launchA,expect.any(AbortSignal))
     const report=wrapper.get('[data-testid="product-db-health"]').text()
     expect(report).toContain('发现结构或外键问题（未修复）')
     expect(report).toContain('检查超时（未验收）')
@@ -1545,6 +1545,79 @@ describe('mature site storage in V2 product', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="copy-product-db-health"]').exists()).toBe(false)
     expect(api.auditSite).not.toHaveBeenCalled()
+  })
+  it('releases a health read on runtime rebind and never lets its old same-scope result overwrite a newer check',async()=>{
+    setSiteContextMode('v2-product')
+    bind(siteA,launchA,'杭州9号线')
+    vi.mocked(integer.getIntegerRuntimeReady).mockResolvedValue({
+      model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',
+      site_id:siteA,launch_id:launchA,site_health_check_enabled:true,
+    })
+    vi.spyOn(ElMessageBox,'confirm').mockResolvedValue('confirm' as never)
+    type Health=Awaited<ReturnType<typeof integer.checkIntegerSiteDatabaseHealth>>
+    const make=(bytes:number):Health=>({site_id:siteA,launch_id:launchA,
+      scope:'SQLITE_STRUCTURE_AND_LOCAL_FOREIGN_KEYS_ONLY',checked_at:'2026-12-23T05:10:00Z',volume:null,
+      databases:(['static','dynamic','tasks','history'] as const).map(domain=>({domain,bytes,status:'OK'}))})
+    let resolveOld!:(value:Health)=>void
+    let resolveNew!:(value:Health)=>void
+    vi.mocked(integer.checkIntegerSiteDatabaseHealth)
+      .mockImplementationOnce(()=>new Promise(resolve=>{resolveOld=resolve}))
+      .mockImplementationOnce(()=>new Promise(resolve=>{resolveNew=resolve}))
+    const wrapper=mountPanel({global:{directives:{loading:()=>undefined}}})
+    await flushPromises()
+    await wrapper.get('[data-testid="check-product-databases"]').trigger('click')
+    await flushPromises()
+    const stale=vi.mocked(integer.checkIntegerSiteDatabaseHealth).mock.lastCall?.[2]
+    expect(stale?.aborted).toBe(false)
+    expect(wrapper.get('[data-testid="check-product-databases"]').attributes('disabled')).toBeDefined()
+    emitRuntimeState('starting')
+    await flushPromises()
+    expect(stale?.aborted).toBe(true)
+    // The same scope can be exposed again; request identity, not ids alone, must decide.
+    emitRuntimeState('ready')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="check-product-databases"]').attributes('disabled')).toBeUndefined()
+    await wrapper.get('[data-testid="check-product-databases"]').trigger('click')
+    await flushPromises()
+    const fresh=vi.mocked(integer.checkIntegerSiteDatabaseHealth).mock.lastCall?.[2]
+    expect(fresh?.aborted).toBe(false)
+    resolveOld(make(1024))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="product-db-health"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="check-product-databases"]').attributes('disabled')).toBeDefined()
+    resolveNew(make(2048))
+    await flushPromises()
+    expect(wrapper.get('[data-testid="product-db-health"]').text()).toContain('四库主文件合计：8.0 KB')
+    expect(wrapper.get('[data-testid="check-product-databases"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+  it('invalidates health confirmation before a request and aborts an outstanding read on unmount',async()=>{
+    setSiteContextMode('v2-product')
+    bind(siteA,launchA,'杭州9号线')
+    vi.mocked(integer.getIntegerRuntimeReady).mockResolvedValue({
+      model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',
+      site_id:siteA,launch_id:launchA,site_health_check_enabled:true,
+    })
+    let confirmOld!:(value:never)=>void
+    vi.spyOn(ElMessageBox,'confirm').mockImplementationOnce(()=>new Promise(resolve=>{confirmOld=resolve as (value:never)=>void}))
+    const wrapper=mountPanel({global:{directives:{loading:()=>undefined}}})
+    await flushPromises()
+    await wrapper.get('[data-testid="check-product-databases"]').trigger('click')
+    emitRuntimeState('starting')
+    await flushPromises()
+    emitRuntimeState('ready')
+    await flushPromises()
+    confirmOld('confirm' as never)
+    await flushPromises()
+    expect(integer.checkIntegerSiteDatabaseHealth).not.toHaveBeenCalled()
+    vi.spyOn(ElMessageBox,'confirm').mockResolvedValueOnce('confirm' as never)
+    vi.mocked(integer.checkIntegerSiteDatabaseHealth).mockImplementationOnce(()=>new Promise(()=>{}))
+    await wrapper.get('[data-testid="check-product-databases"]').trigger('click')
+    await flushPromises()
+    const signal=vi.mocked(integer.checkIntegerSiteDatabaseHealth).mock.lastCall?.[2]
+    expect(signal?.aborted).toBe(false)
+    wrapper.unmount()
+    expect(signal?.aborted).toBe(true)
   })
   it('disables refresh while rebinding and drops an old delayed profile even if its previous binding still exists', async () => {
     setSiteContextMode('v2-product')
