@@ -774,3 +774,42 @@ def test_batch_completed_target_history_does_not_wait_for_unrelated_slow_target(
             executor.shutdown(wait=True)
         assert result.status_code==200 and result.json()["status"]=="completed",result.text
         _wait(lambda:client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers).status_code==200)
+
+def test_direct_batch_early_stop_is_bound_to_pending_request(monkeypatch,tmp_path,enrolled):
+    from threading import Event
+    from concurrent.futures import ThreadPoolExecutor
+    from netconsole.backend.v2_product_quick_ping_batch import ProductQuickPingBatch
+    owned,_,__,___,____=runtime_site_fixture(monkeypatch,tmp_path,enrolled,extra_devices=True)
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    headers={"x-netconsole-session":"a"*32}
+    chosen={"device_id":"11","address_id":"22"}
+    entered,release=Event(),Event()
+    original=ProductQuickPingBatch.start
+    def delayed_start(batch,*args,**kwargs):
+        entered.set()
+        assert release.wait(8)
+        return original(batch,*args,**kwargs)
+    monkeypatch.setattr(ProductQuickPingBatch,"start",delayed_start)
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token="a"*32,launch_id=owned.launch_id,
+        runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json=chosen).status_code==200
+        executor=ThreadPoolExecutor(max_workers=1)
+        token="1"*32
+        future=executor.submit(client.post,"/api/v2/integer/quick-ping/batch/start",params={**scope,"request_token":token},headers=headers,json={"targets":[chosen]})
+        try:
+            assert entered.wait(5)
+            wrong=client.post("/api/v2/integer/quick-ping/batch/stop",params={**scope,"request_token":"2"*32},headers=headers)
+            assert wrong.status_code==409,wrong.text
+            stopped=client.post("/api/v2/integer/quick-ping/batch/stop",params={**scope,"request_token":token},headers=headers)
+            assert stopped.status_code==200,stopped.text
+            assert stopped.json()["batch_sequence"]==0 and not future.done()
+        finally:
+            release.set()
+            result=future.result(timeout=8)
+            executor.shutdown(wait=True)
+        assert result.status_code==200,result.text
+        assert result.json()["status"]=="cancelled"
+        assert result.json()["items"][0]["task_id"] is None
+        assert result.json()["items"][0]["admission"]=="NOT_SUBMITTED"
+        assert client.post("/api/v2/integer/quick-ping/batch/stop",params={**scope,"request_token":token},headers=headers).status_code==409
+        assert not client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()["quick_ping_batch_tasks"]
