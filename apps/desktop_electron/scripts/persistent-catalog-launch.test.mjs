@@ -1469,3 +1469,42 @@ input.on('line',line=>{
     assert.equal(owners.length,2)
   }finally{for(const owner of owners)await owner.close().catch(()=>undefined);await unlink(executable);await rmdir(root)}
 })
+
+test('exact current Static upgrade preview returns unchanged without a write token', {
+  skip: process.platform === 'win32' || /\s/u.test(process.execPath),
+}, async () => {
+  const root=await mkdtemp(join(tmpdir(),'netconsole-current-upgrade-'))
+  const executable=join(root,'fake.mjs')
+  await writeFile(executable,`#!${process.execPath}
+import {createServer} from 'node:http'
+import {createInterface} from 'node:readline'
+const input=createInterface({input:process.stdin})
+const emit=value=>process.stdout.write(JSON.stringify(value)+'\\n')
+let initial,server
+input.on('line',line=>{
+ const msg=JSON.parse(line)
+ if(!initial){
+   initial=msg
+   server=createServer((req,res)=>{
+     if(req.headers['x-netconsole-session']!==initial.session_token){res.writeHead(401).end();return}
+     res.setHeader('Cache-Control','no-store')
+     res.end(JSON.stringify({model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',site_id:'8',launch_id:initial.launch_id}))
+   })
+   server.listen(0,'127.0.0.1',()=>emit({event:'listening',port:server.address().port,site_id:'8',site_choices:['8'],requested_launch_id:initial.launch_id,launch_id:initial.launch_id,selected_static_export:true,selected_static_upgrade:true}))
+ } else if(msg.command==='shutdown'){input.close();server.close(()=>emit({event:'closed'}));server.closeAllConnections()}
+ else if(msg.command==='preview-selected-static-upgrade'){
+   emit({event:'static-upgrade-preview',request_id:msg.request_id,status:msg.path.endsWith('current.json')?'unchanged':'failed'})
+ } else if(msg.command==='apply-selected-static-upgrade'){
+   emit({event:'static-upgrade-apply',request_id:msg.request_id,status:'failed'})
+ }
+})
+`,{mode:0o700})
+  let owned
+  try {
+    owned=await launchApprovedCatalog({operatorDirectory:join(root,'NetConsole-V2-Operator'),pythonExecutable:executable,backendSourceRoot:root},{surface:'product',timeoutMs:3000})
+    assert.equal(await owned.previewSelectedStaticUpgrade('D:\\current.json'),'unchanged')
+    assert.equal(await owned.previewSelectedStaticUpgrade('D:\\wrong.json'),'failed')
+    assert.equal(await owned.applySelectedStaticUpgrade('a'.repeat(32)),'failed')
+    await owned.close();owned=undefined
+  } finally {if(owned)await owned.close().catch(()=>undefined);await unlink(executable);await rmdir(root)}
+})

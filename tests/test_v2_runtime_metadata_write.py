@@ -1257,6 +1257,18 @@ def test_exact_full_static_version_upgrade_adds_resources_and_keeps_real_history
     assert preview["preview"]["counts"]=={"organizations":1,"devices":1,"management_addresses":2,"ports":1}
     assert command("apply-selected-static-upgrade",preview_id=preview["preview_id"])["status"]=="imported"
     assert command("apply-selected-static-upgrade",preview_id=preview["preview_id"])["status"]=="failed"
+    committed_snapshot=writer._static_snapshot(admitted.site)
+    committed_static_bytes=(admitted.site.directory/"static.sqlite3").read_bytes()
+    committed_receipt=owner.static_receipt
+    # Selecting the same file again is an exact read-only no-op. No new
+    # preview token, no replay of the consumed approval and no data write.
+    duplicate=command("preview-selected-static-upgrade",path=str(upgrade_path))
+    assert duplicate["status"]=="unchanged",duplicate
+    assert "preview_id" not in duplicate and "preview" not in duplicate
+    assert command("apply-selected-static-upgrade",preview_id="a"*32)["status"]=="failed"
+    assert writer._static_snapshot(admitted.site)==committed_snapshot and owner.static_receipt==committed_receipt
+    assert (admitted.site.directory/"static.sqlite3").read_bytes()==committed_static_bytes
+    assert all(p.read_bytes()==value for p,value in before.items())
     output_path=download/"exported.json"
     assert command("export-selected-static-upgrade",base_path=str(base_path),path=str(output_path))["status"]=="saved"
     assert output_path.read_bytes()==package
@@ -1347,6 +1359,8 @@ def test_exact_full_static_version_upgrade_adds_resources_and_keeps_real_history
     assert command("apply-selected-static-upgrade",preview_id=preview["preview_id"])["status"]=="failed"
     assert native_events[-1]=={"event":"site-label-updated","site_id":"8","launch_id":owner.launch_id,"name":"new display name"}
     assert owner.static_receipt.static_snapshot_sha256==sha256(evolved).hexdigest()
+    assert command("preview-selected-static-upgrade",path=str(upgrade_path))["status"]=="failed"
+    assert command("preview-selected-static-upgrade",path=str(evolved_path))["status"]=="unchanged"
     again=admitted.admission()
     with again.hold_site() as (site,_,__):
         with closing(site._open("static")) as db:

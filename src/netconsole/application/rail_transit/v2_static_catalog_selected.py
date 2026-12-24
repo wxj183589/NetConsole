@@ -125,6 +125,10 @@ def apply_selected_static(selected: SelectedStaticImport, *, operator: Path, pri
         return IntegerPersistentAddSiteOperator(primary.root, plan, raw).construct()
 
 
+class StaticUpgradeAlreadyCurrent(ValueError):
+    """The selected package target is exactly the enrolled current Static."""
+
+
 @dataclass(frozen=True,slots=True)
 class SelectedStaticUpgrade:
     path: Path
@@ -154,7 +158,13 @@ def _read_selected_upgrade(path,*,operator,runtime,capture):
         site_id=runtime.enrollment.site_id
         base_digest,target_digest,target=read_static_upgrade(raw,site_id=site_id)
         base=capture()
-        if sha256(base).hexdigest()!=base_digest or runtime.static_receipt.static_snapshot_sha256!=base_digest:
+        current_digest=sha256(base).hexdigest()
+        enrolled_digest=runtime.static_receipt.static_snapshot_sha256
+        if base_digest!=target_digest and current_digest==target_digest==enrolled_digest and base==target:
+            # No upgrade is needed; do not issue a preview or a write grant.
+            # Exact contents do not establish which earlier file was applied.
+            raise StaticUpgradeAlreadyCurrent("selected upgrade target is already current")
+        if current_digest!=base_digest or enrolled_digest!=base_digest:
             raise ValueError("selected upgrade base does not match the current exact enrolled Static")
         previous,following,delta=compare_static_upgrade(base,target,site_id=site_id,allow_existing=json.loads(raw)["schema"]==2)
         old_orgs={row["org_id"]:row for row in previous.records["organizations"]}
