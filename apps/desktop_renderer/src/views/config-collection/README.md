@@ -2,6 +2,8 @@
 
 本目录呈现配置快照、差异、批量采集和导出状态。采集、原始文本、数据库和后台任务全部由 Core/Job Center 管理，页面只负责交互和状态绑定。
 
+V2 原生配置中心的“加载更多设备”沿用当前已应用的设备名称/地址关键字与类型，并保留整数分页游标。编辑搜索框只修改草稿，点击筛选、刷新或按 Enter 后才从新筛选的第一页读取，不能将旧游标与未应用的关键字组合查询。
+
 设备档案的「配置」支持选择两个历史快照，或比较最近两个运行配置版本。原始快照 TXT 使用现有 Artifact 下载。差异 TXT、差异 JSON 和版本信息 JSON 通过原生保存协调器提交后台导出，版本 JSON 分别保存内容摘要与原始文件字节摘要。配置中心保留既有 DIFF 导出。
 
 主要入口为 `ConfigCollectionView.vue`、`configDiff.ts` 和 `configDiffAdapter.ts`。页面只把后台结果适配为共享模型；只读 Monaco、工具栏、导航、结构化明细和降级统一位于 `apps/desktop_renderer/src/components/config-diff/`。

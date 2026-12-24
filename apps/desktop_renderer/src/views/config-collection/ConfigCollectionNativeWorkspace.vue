@@ -29,6 +29,7 @@ const rebindNotice=computed(()=>currentAppLocale()==='en_US'
   : '正在等待局点重新绑定，确认后自动恢复设备列表。')
 const available=ref(false),loading=ref(false),busy=ref(false),exporting=ref(false),error=ref(''),message=ref('')
 const search=ref(''),kind=ref('switch')
+let appliedDeviceFilters={search:'',kind:'switch'}
 const devices=ref<InventoryDevice[]>([]),cursor=ref<string|number|null>(null),selected=ref<InventoryDetail>(),address=ref('')
 const histories=ref<ConfigHistoryItem[]>([]),content=ref<NativeConfigContent>(),resultKind=ref<'running'|'saved'|'compare'>('running')
 type SnapshotChoice=ConfigSnapshotChoice & {name:string;addressLabel:string;stamp:string}
@@ -139,10 +140,13 @@ async function load(append=false) {
   const configured=configuredScope(),scope=context(configured)
   available.value=!!scope;awaitingSite.value=!!configured&&!scope
   if (!scope) return
-  if (!append) {clearTarget();groupSelection.value=[];devices.value=[];cursor.value=null}
+  if (!append) {
+    appliedDeviceFilters={search:search.value.trim(),kind:kind.value}
+    clearTarget();groupSelection.value=[];devices.value=[];cursor.value=null
+  }
   listRequest?.abort();const call=listRequest=new AbortController();loading.value=true
   try {
-    const page=await listIntegerInventory(scope.siteId,{search:search.value.trim(),organization:'',kind:kind.value},
+    const page=await listIntegerInventory(scope.siteId,{...appliedDeviceFilters,organization:''},
       {limit:100,...(append&&cursor.value!==null?{afterId:cursor.value}:{}),signal:call.signal})
     if (!scopeSame(scope)||call.signal.aborted||listRequest!==call) return
     if (String(page.site_id)!==scope.siteId||page.launch_id!==scope.launchId)throw new Error('设备目录范围变化')
