@@ -1169,14 +1169,15 @@ def test_enrolled_primary_product_new_sites_allocate_persisted_ids_and_cold_read
         monkeypatch.setattr(creation,"_replace_roster_file",lambda *_: (_ for _ in ()).throw(OSError("injected atomic roster replace failure")))
         assert client.post(path,params=params,headers=headers,json={"display_name":"Interrupted","confirmed":True}).status_code==409
         monkeypatch.setattr(creation,"_replace_roster_file",original)
-        assert client.post(path,params=params,headers=headers,json={"display_name":"Cannot reuse ID","confirmed":True}).status_code==409
-        assert json.loads((operator/"site-create-pending-22.json").read_bytes())["state"]=="PENDING"
+        recovered=client.post(path,params=params,headers=headers,json={"display_name":"Recovered next line","confirmed":True})
+        assert recovered.status_code==200 and recovered.json()["created_site_id"]==23
+        assert json.loads((operator/"site-create-pending-22.json").read_bytes())["state"]=="COMMITTED"
         assert (admitted.root/"22").exists() and (operator/"catalog-control-22").exists()
-        assert (operator/"catalog-site-roster.json").read_bytes()==old_roster
-        assert (operator/"site-create-roster-22.part").exists()
+        assert (operator/"catalog-site-roster.json").read_bytes()!=old_roster
+        assert not (operator/"site-create-roster-22.part").exists()
     assert all(p.read_bytes()==raw for p,raw in before.items())
-    assert json.loads((operator/"site-create-highwater.json").read_bytes())["last_site_id"]==22
-    assert set(controls.read_fixed_catalog_roster(operator,8))=={9,10,20,21}
+    assert json.loads((operator/"site-create-highwater.json").read_bytes())["last_site_id"]==23
+    assert set(controls.read_fixed_catalog_roster(operator,8))=={9,10,20,21,22,23}
     from netconsole.backend import v2_product_native_launch as native, v2_product_launch_rotation as rotation
     for module in (native,rotation):
         monkeypatch.setattr(module,"_protected_profile",profile)

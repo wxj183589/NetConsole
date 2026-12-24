@@ -102,6 +102,101 @@ def _publish_roster(authority,path,value,forbidden,prior,site_id):
     return stage_id
 
 
+def _recover_pending_site_creations(authority, primary, operator):
+    """Complete only an exact site publication interrupted after roster replace.
+
+    A pending marker is never treated as an import grant. Recovery requires the
+    already-created additive DATA/CONTROL/READY objects and an exact roster image
+    before it writes the final COMMITTED marker.
+    """
+    from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
+    from netconsole.repositories.v2_persistent_catalog import _no_live_journals
+    from netconsole.backend.v2_persistent_catalog_writer import _static_snapshot
+    roster_path = operator / "catalog-site-roster.json"
+    pending_entries = [
+        (entry, re.fullmatch(r"site-create-pending-([1-9][0-9]{0,18})\.json", entry.name))
+        for entry in sorted(operator.iterdir(), key=lambda item: item.name)
+    ]
+    pending_entries = [(entry, match) for entry, match in pending_entries if match is not None]
+    if not pending_entries:
+        return
+    prior = _read_optional(authority, roster_path)
+    if prior is None:
+        raise PermissionError("pending site creation requires the protected Catalog roster")
+    current = read_fixed_catalog_roster(operator, primary.site_id)
+    for entry, match in pending_entries:
+        pending_id, pending = _read_optional(authority, entry) or (None, None)
+        if pending_id is None or pending is None:
+            raise PermissionError("pending site creation evidence disappeared")
+        value = json.loads(pending)
+        if (type(value) is dict and value.get("kind") == "netconsole-v2-site-create-pending"
+                and value.get("schema") == 1 and value.get("state") == "COMMITTED"):
+            continue
+        if (type(value) is not dict or value.get("kind") != "netconsole-v2-site-create-pending"
+                or value.get("schema") != 1 or value.get("state") != "PENDING"
+                or decode_id(value.get("site_id")) != require_id(int(match[1]))
+                or value.get("root_volume_id") != primary.root_volume_id
+                or value.get("root_file_id") != primary.root_file_id
+                or not re.fullmatch(r"[0-9a-f]{64}", str(value.get("static_snapshot_sha256")))
+                or not re.fullmatch(r"[0-9a-f]{64}", str(value.get("primary_ready_marker_sha256")))
+                or _canonical(value) != pending):
+            raise PermissionError("pending site creation evidence is invalid")
+        site_id = require_id(int(match[1]))
+        folder = operator / f"catalog-control-{site_id}"
+        with _protected_profile(folder) as control:
+            location = TrustedCatalogReceiptLocation(folder, control.volume_id, control.file_id)
+            receipt = read_approved_catalog_receipt(
+                location, expected_site_id=site_id, expected_site_schema=3, additive=True,
+            )
+            if (receipt.root != primary.root or receipt.root_volume_id != primary.root_volume_id
+                    or receipt.root_file_id != primary.root_file_id
+                    or receipt.primary_site_id != primary.site_id
+                    or receipt.static_snapshot_sha256 != value["static_snapshot_sha256"]
+                    or receipt.primary_ready_marker_sha256 != value["primary_ready_marker_sha256"]):
+                raise PermissionError("pending site creation receipt differs")
+        site_dir = primary.root / str(site_id)
+        if not site_dir.is_dir() or site_dir.is_symlink():
+            raise PermissionError("pending site creation DATA directory is missing")
+        for domain in ("static", "dynamic", "tasks", "history"):
+            path = site_dir / f"{domain}.sqlite3"
+            if not path.is_file() or path.is_symlink():
+                raise PermissionError("pending site creation database set is incomplete")
+            _no_live_journals(path)
+        if sha256(_static_snapshot(PersistentIntegerSite(primary.root, site_id))).hexdigest() != value["static_snapshot_sha256"]:
+            raise PermissionError("pending site creation Static digest differs")
+        ready = site_dir / ".netconsole-v2-site-ready"
+        if not ready.is_file() or sha256(ready.read_bytes()).hexdigest() != receipt.ready_marker_sha256:
+            raise PermissionError("pending site creation READY marker differs")
+        expected = dict(current)
+        existing = expected.get(site_id)
+        if existing is not None and existing != location:
+            raise PermissionError("pending site creation roster identity conflicts")
+        expected[site_id] = location
+        roster_value = {"kind":"netconsole-v2-catalog-site-roster","schema":1,
+                        "primary_site_id":encode_id(primary.site_id),
+                        "sites":[{"site_id":encode_id(key),"volume_id":loc.volume_id,"file_id":loc.file_id}
+                                 for key,loc in sorted(expected.items())]}
+        roster_bytes = _canonical(roster_value)
+        part = operator / f"site-create-roster-{site_id}.part"
+        part_read = _read_optional(authority, part)
+        if current.get(site_id) != location:
+            if part_read is not None:
+                if part_read[1] != roster_bytes:
+                    raise PermissionError("pending site creation roster staging differs")
+                _replace_roster_file(part, roster_path)
+            else:
+                _publish_roster(authority, roster_path, roster_bytes,
+                                {authority.file_id, primary.root_file_id, location.file_id}, prior, site_id)
+            if read_fixed_catalog_roster(operator, primary.site_id) != expected:
+                raise PermissionError("pending site creation roster recovery readback differs")
+        committed = _canonical({**value, "state": "COMMITTED"})
+        _write_verified(authority, entry, committed,
+                        {authority.file_id, primary.root_file_id, location.file_id},
+                        existing=(pending_id, pending))
+        current = expected
+        prior = _read_optional(authority, roster_path)
+
+
 @contextmanager
 def hold_other_site_labels(runtime,name):
     """Hold other registered native READY/Static pins while changing a label."""
@@ -234,6 +329,8 @@ def _create_product_site(runtime,name,*,incoming=None):
     operator=selection.location.directory.parent
     if operator.name!="NetConsole-V2-Operator":
         raise PermissionError("fixed protected operator required")
+    with runtime.hold_site(exclusive=True) as (_recovery_site,_root,_held), _protected_profile(operator) as authority:
+        _recover_pending_site_creations(authority, primary, operator)
     with runtime.hold_site(exclusive=True) as (_site,_root,_held), _protected_profile(operator) as authority, hold_other_site_labels(runtime,name):
         from contextlib import closing
         with closing(_site._open("static")) as db:
