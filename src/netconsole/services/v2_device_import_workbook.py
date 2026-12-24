@@ -29,7 +29,9 @@ def _check_archive(content: bytes) -> None:
             for item in items:
                 name = item.filename
                 path = PurePosixPath(name)
-                if (path.is_absolute() or ".." in path.parts or ":" in name
+                # ZipInfo normalizes Windows separators and truncates NULs in filename.
+                if (name != item.orig_filename or "\\" in name or path.is_absolute()
+                    or ".." in path.parts or ":" in name
                     or item.flag_bits & 1 or item.compress_type not in (ZIP_DEFLATED, ZIP_STORED)):
                     raise ValueError("工作簿包含不支持的内部条目")
                 if "vbaproject" in name.lower() or name.lower().startswith("xl/externallinks/"):
