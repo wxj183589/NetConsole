@@ -158,6 +158,27 @@ describe('standalone V2 integer Syslog view', () => {
     wrapper.unmount()
   })
 
+  it('fails closed when a continued History page has an invalid sequence cursor', async () => {
+    mocks.getIntegerSyslogStatus.mockRejectedValue(new ApiRequestError('operator Syslog approval required', 403))
+    const malformedPage = {
+      ...running, capture_launch_id: 'b'.repeat(32), run_id: '1', session_id: '2', raw_stream_id: '3', segment_id: '4',
+      items: Array.from({ length: 32 }, (_, index) => ({ sequence: String(index + 1) })),
+      has_more: true, next_cursor: '31',
+    }
+    mocks.getIntegerSyslogHistory.mockResolvedValue(malformedPage as never)
+    const wrapper = mount(V2IntegerSyslogView, {
+      props: { expectedSiteId: siteId, expectedLaunchId: launchId,
+        approvedHistoryScope: { captureLaunchId: 'b'.repeat(32), runId: '1', sessionId: '2', rawStreamId: '3', segmentId: '4' } },
+    })
+    await flushPromises()
+    await wrapper.get('section.history button').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="integer-syslog-history"]').exists()).toBe(false)
+    expect(wrapper.get('section.history [role="alert"]').text()).toContain('当前不可用')
+    wrapper.unmount()
+  })
+
   it('cancels a stale scope discovery when the site or launch changes', async () => {
     mocks.getIntegerSyslogStatus.mockResolvedValue(running)
     mocks.getIntegerSyslogReadback.mockResolvedValue({ ...running, readback: [], count: 0 })
