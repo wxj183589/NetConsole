@@ -1014,6 +1014,38 @@ def test_local_process_adapter_cancel_uses_grace_then_terminate_and_kill(tmp_pat
     assert not (job_dir / f"{job_id}.cancel").exists()
 
 
+def test_local_process_adapter_cancel_dispatch_failure_forces_worker_stop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths, service = _service(tmp_path)
+    job_id = "local-cancel-dispatch-failed"
+    process = _FakeProcess(auto_finish=False, terminate_exits=False)
+    adapter = LocalProcessAdapter(
+        service,
+        popen_factory=_PopenFactory(process),
+        process_tree_factory=lambda _process: None,
+        terminate_timeout_seconds=0.01,
+    )
+    adapter.start_job(_job(paths, job_id, cancel_grace_ms=60000))
+    original_start = threading.Thread.start
+
+    def fail_cancel_thread_start(thread: threading.Thread) -> None:
+        if thread.name == f"local-job-cancel-{job_id}":
+            raise RuntimeError("thread start rejected")
+        original_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", fail_cancel_thread_start)
+
+    assert adapter.cancel_job(job_id) is True
+    _wait_until(lambda: not adapter.is_running(job_id))
+
+    assert process.terminate_called is True
+    assert process.kill_called is True
+    assert service.get_task(job_id).status is TaskState.CANCELLED
+    assert adapter.active_worker_snapshot()["process_budget_active"] == 0
+
+
 def test_local_process_adapter_force_stop_is_immediate_and_bounded(tmp_path: Path) -> None:
     paths, service = _service(tmp_path)
     job_id = "local-force-stop"
