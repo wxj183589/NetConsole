@@ -19,7 +19,7 @@ from netconsole.repositories.v2_integer_foundation import (
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
 
 _OPERATIONS = frozenset({
-    "FIT_AP_OPTICAL", "SWITCH_LLDP", "AC_MESH_LINK", "MR_MESH_LINK", "HEARTBEAT", "SYSLOG",
+    "FIT_AP_OPTICAL", "SWITCH_LLDP", "AC_MESH_LINK", "MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "HEARTBEAT", "SYSLOG",
     "AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY", "CONFIG_SNAPSHOT",
 })
 _ROLES = frozenset({"PRIMARY", "BACKUP"})
@@ -973,6 +973,7 @@ def read_collection_raw_evidence(site: _ReadOnlySite, task_id: int) -> tuple[Col
     expected_kind = {
         "FIT_AP_OPTICAL": "fit-ap-optical", "SWITCH_LLDP": "switch-lldp",
         "AC_MESH_LINK": "ac-mesh-link-v9", "MR_MESH_LINK": "mr-mesh-link-command",
+        "MR_MESH_SWITCH_HISTORY": "mr-mesh-switch-history-command",
         "HEARTBEAT": "heartbeat-timed-output",
         "AC_FIT_AP_RESOURCES": "ac-fit-ap-resources",
         "SWITCH_PORT_INVENTORY": "switch-port-inventory",

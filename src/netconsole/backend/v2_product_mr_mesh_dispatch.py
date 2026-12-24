@@ -21,6 +21,7 @@ from netconsole.application.rail_transit.v2_persistent_mr_mesh_link import (
     ApprovedMrMeshProjection,
     ApprovedMrMeshRawSlot,
     canonical_mr_mesh_receipt,
+    mr_command_contract,
     project_mr_mesh,
     read_mr_mesh,
 )
@@ -37,7 +38,6 @@ from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnroll
 from netconsole.repositories.v2_persistent_mr_mesh_link import current_mr_mesh_scope
 from netconsole.services.online_mr.v2_native_mesh_projection import (
     MAX_MR_MESH_RAW,
-    MR_MESH_COMMAND,
 )
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 
@@ -74,13 +74,14 @@ def capture_mr_mesh(
         or type(stop) is not Event
     ):
         raise ValueError("MR Mesh-Link requires an approved Host session and resource evidence")
+    domain_name, _, command, _ = mr_command_contract(slot.operation)
     enrollment = slot.reservation.enrollment
     with _reserve_persistent_v2_collector(
         slot.reservation,
         approved_static_file_id=slot.static_file_id,
         approved_tasks_file_id=slot.tasks_file_id,
     ) as site, pin_persistent_windows_root(enrollment.root) as root:
-        address, state = current_mr_mesh_scope(site, slot.target, slot.task_id, slot.session_id)
+        address, state = current_mr_mesh_scope(site, slot.target, slot.task_id, slot.session_id, operation=slot.operation)
         if address != slot.address or state not in {"DISPATCH_CLAIMED", "RUNNING"}:
             raise PermissionError("MR Mesh-Link task is not the approved dispatch scope")
         if (root.volume_id, root.file_id) != (
@@ -88,7 +89,7 @@ def capture_mr_mesh(
         ):
             raise PermissionError("MR Mesh-Link Raw root differs from Host approval")
         layer = site.directory / "raw"
-        domain = layer / "mr_mesh_link"
+        domain = layer / domain_name
         folder = domain / f"session-{slot.session_id}"
         with ExitStack() as held:
             _pin_raw_object(root, layer, held, directory=True)
@@ -105,7 +106,7 @@ def capture_mr_mesh(
             if stop.is_set() or not decide_pressure(sample(), budget).may_start_capture:
                 raise InterruptedError("MR Mesh-Link stopped or resource budget unavailable")
             response = session.send_command_timing(
-                MR_MESH_COMMAND, read_timeout=12, last_read=2,
+                command, read_timeout=12, last_read=2,
                 strip_prompt=False, strip_command=False,
             )
             if type(response) is not str or not 1 <= len(response) <= MAX_MR_MESH_RAW:

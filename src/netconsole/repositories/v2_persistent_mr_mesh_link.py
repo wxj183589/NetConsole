@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import sqlite3
 
 from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id
-from netconsole.repositories.v2_integer_foundation import _MR_MESH_LINK_DDL, _SCHEMA_VERSION
+from netconsole.repositories.v2_integer_foundation import _MR_MESH_LINK_DDL, _MR_SWITCH_HISTORY_FACTS_DDL, _SCHEMA_VERSION
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
 from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task
 
@@ -51,8 +51,10 @@ def current_mr_mesh_address(site: _ReadOnlySite, target: IntegerMrMeshTarget) ->
     return address[0]
 
 
-def read_exact_mr_mesh_task(site: _ReadOnlySite, target: IntegerMrMeshTarget, task_id: int, session_id: int):
+def read_exact_mr_mesh_task(site: _ReadOnlySite, target: IntegerMrMeshTarget, task_id: int, session_id: int, *, operation="MR_MESH_LINK"):
     """Read one exact independently approved MR admission, not the site-wide task list."""
+    if operation not in {"MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY"}:
+        raise ValueError("unsupported exact MR operation")
     require_id(task_id)
     require_id(session_id)
     address = current_mr_mesh_address(site, target)
@@ -62,23 +64,23 @@ def read_exact_mr_mesh_task(site: _ReadOnlySite, target: IntegerMrMeshTarget, ta
             """SELECT t.state FROM tasks t JOIN sessions s ON s.task_id=t.task_id
                JOIN collection_admissions ca ON ca.task_id=t.task_id AND ca.session_id=s.session_id
                WHERE t.task_id=? AND s.session_id=? AND s.source_id=? AND s.generation_id=?
-                 AND ca.operation='MR_MESH_LINK' AND ca.source_id=s.source_id AND ca.generation_id=s.generation_id
+                 AND ca.operation=? AND ca.source_id=s.source_id AND ca.generation_id=s.generation_id
                  AND ca.device_id=? AND ca.address_id=? AND ca.role=?""",
-            (task_id, session_id, key.source_id, key.generation_id, target.device_id, target.address_id, target.role),
+            (task_id, session_id, key.source_id, key.generation_id, operation, target.device_id, target.address_id, target.role),
         ).fetchone()
     if task is None:
         raise PermissionError("MR Mesh-Link approved address, generation or task/session scope changed")
     status = read_collection_task(site, task_id)
-    if status is None or (status.session_id, status.operation, status.state) != (session_id, "MR_MESH_LINK", task[0]):
+    if status is None or (status.session_id, status.operation, status.state) != (session_id, operation, task[0]):
         raise PermissionError("MR Mesh-Link task readback changed")
     return address, status
 
 
 def current_mr_mesh_scope(
-    site: _ReadOnlySite, target: IntegerMrMeshTarget, task_id: int, session_id: int, *, preclaim: bool = False, allow_raw_only: bool = False,
+    site: _ReadOnlySite, target: IntegerMrMeshTarget, task_id: int, session_id: int, *, preclaim: bool = False, allow_raw_only: bool = False, operation="MR_MESH_LINK",
 ) -> tuple[str, str]:
     """Check active native Static and Tasks under the caller-held site guard."""
-    address, status = read_exact_mr_mesh_task(site, target, task_id, session_id)
+    address, status = read_exact_mr_mesh_task(site, target, task_id, session_id, operation=operation)
     allowed = {"ADMITTED"} if preclaim else {"DISPATCH_CLAIMED", "RUNNING", "COMPLETED"}
     if allow_raw_only and not preclaim:
         allowed.add("RAW_ONLY")
@@ -87,16 +89,31 @@ def current_mr_mesh_scope(
     return address, status.state
 
 
-def _qualify(db, site_id):
+_SWITCH_COLUMNS = ("session_id,sequence,ordinal,device_id,address_id,source_id,generation_id,received_ns,"
+                   "peer_name,peer_mac,reported_role,reported_reason,in_rssi,out_rssi,reported_switched_at,reported_active_time,receipt_sha256")
+
+
+def _observation_contract(operation):
+    if operation == "MR_MESH_LINK":
+        return "mr_mesh_link_observations", _MR_MESH_LINK_DDL, _COLUMNS
+    if operation == "MR_MESH_SWITCH_HISTORY":
+        return "mr_mesh_switch_history_facts", _MR_SWITCH_HISTORY_FACTS_DDL, _SWITCH_COLUMNS
+    raise ValueError("unsupported MR observation operation")
+
+
+def _qualify(db, site_id, operation="MR_MESH_LINK"):
+    table, ddl, _ = _observation_contract(operation)
     if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [(site_id, "history", _SCHEMA_VERSION)]:
         raise ValueError("MR Mesh-Link native History identity mismatch")
-    if db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name='mr_mesh_link_observations'").fetchone() != (_MR_MESH_LINK_DDL,) or db.execute(
-        "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name='mr_mesh_link_observations'",
+    if db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone() != (ddl,) or db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name=?", (table,),
     ).fetchone() is not None:
         raise ValueError("MR Mesh-Link History schema was not independently provisioned")
 
 
-def publish_mr_mesh_observations(site, rows):
+def publish_mr_mesh_observations(site, rows, *, operation="MR_MESH_LINK"):
+    table, _, columns = _observation_contract(operation)
+    read = f"SELECT {columns} FROM {table} WHERE session_id=? AND sequence=? ORDER BY ordinal"
     if not site.active() or not 1 <= len(rows) <= 256 or any(row[:2] != rows[0][:2] for row in rows):
         raise ValueError("MR Mesh-Link publication requires one bounded verified command response")
     with site.transaction_guard():
@@ -109,8 +126,8 @@ def publish_mr_mesh_observations(site, rows):
                 raise ValueError("MR Mesh-Link requires rollback-format History")
             db.execute("BEGIN IMMEDIATE")
             try:
-                _qualify(db, site.site_id)
-                existing = tuple(db.execute(_READ, rows[0][:2]).fetchall())
+                _qualify(db, site.site_id, operation)
+                existing = tuple(db.execute(read, rows[0][:2]).fetchall())
                 expected_by_key = {row[:3]: row for row in rows}
                 existing_by_key = {row[:3]: row for row in existing}
                 if len(expected_by_key) != len(rows) or len(existing_by_key) != len(existing):
@@ -119,7 +136,7 @@ def publish_mr_mesh_observations(site, rows):
                     raise ValueError("MR Mesh-Link immutable response conflicts with earlier observations")
                 missing = [row for key, row in expected_by_key.items() if key not in existing_by_key]
                 if missing:
-                    db.executemany(f"INSERT INTO mr_mesh_link_observations ({_COLUMNS}) VALUES ({','.join('?' for _ in range(17))})", missing)
+                    db.executemany(f"INSERT INTO {table} ({columns}) VALUES ({','.join('?' for _ in range(17))})", missing)
                 if not site.active():
                     raise PermissionError("MR Mesh-Link collector reservation ended")
                 db.execute("COMMIT")
@@ -127,15 +144,17 @@ def publish_mr_mesh_observations(site, rows):
                 if db.in_transaction:
                     db.execute("ROLLBACK")
                 raise
-    return len(read_mr_mesh_observations(site, rows))
+    return len(read_mr_mesh_observations(site, rows, operation=operation))
 
 
-def read_mr_mesh_observations(site, expected):
+def read_mr_mesh_observations(site, expected, *, operation="MR_MESH_LINK"):
+    table, _, columns = _observation_contract(operation)
+    read = f"SELECT {columns} FROM {table} WHERE session_id=? AND sequence=? ORDER BY ordinal"
     if not expected or not site.active():
         raise PermissionError("MR Mesh-Link exact verified observation scope required")
     with site.transaction_guard(), closing(site._open("history")) as db:
-        _qualify(db, site.site_id)
-        rows = tuple(db.execute(_READ, expected[0][:2]).fetchall())
+        _qualify(db, site.site_id, operation)
+        rows = tuple(db.execute(read, expected[0][:2]).fetchall())
     if rows != expected:
         raise ValueError("MR Mesh-Link committed observations differ from exact verified Raw")
     return rows
@@ -145,7 +164,7 @@ def read_native_mesh_history_page(site, *, operation, device_id, address_id, rol
                                 start, before, after=None, limit=8):
     """Bounded terminal native command index, ordered by actual Raw receipt."""
     from netconsole.repositories.v2_persistent_collection_tasks import CollectionHistoryItem, _verify_collection_schema
-    if operation not in {"MR_MESH_LINK","AC_MESH_LINK"} or not site.active() or not 1 <= limit <= 8 or not 0 < start < before:
+    if operation not in {"MR_MESH_LINK","AC_MESH_LINK","MR_MESH_SWITCH_HISTORY"} or not site.active() or not 1 <= limit <= 8 or not 0 < start < before:
         raise ValueError("invalid native Mesh-Link history range")
     scope = (site.site_id, operation, device_id, address_id, role, source_id, generation_id, start, before)
     where = ("site_id=? AND operation=? AND device_id=? AND address_id=? AND role=? "

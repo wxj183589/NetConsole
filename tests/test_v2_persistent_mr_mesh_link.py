@@ -28,7 +28,9 @@ _RESPONSE = (f"<MR>{MR_MESH_COMMAND}\n"
 
 
 @pytest.fixture
-def native_mr(tmp_path, monkeypatch):
+def native_mr(tmp_path, monkeypatch, request):
+    operation = getattr(request, "param", "MR_MESH_LINK")
+    switch = operation == "MR_MESH_SWITCH_HISTORY"
     run = tmp_path / "_runs" / "mr-mesh" / "isolated"
     run.mkdir(parents=True)
     monkeypatch.setattr(foundation, "test_data_root_base", lambda: tmp_path)
@@ -37,7 +39,7 @@ def native_mr(tmp_path, monkeypatch):
     monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA", raising=False)
     site = foundation.IntegerSite(run, 8)
     site.directory.mkdir()
-    foundation._build_integer_site(site.directory, 8, include_formal_mr_mesh=True)
+    foundation._build_integer_site(site.directory, 8, include_formal_mr_mesh=True, include_formal_mr_switch_history=switch)
     mr = site.register_device("MR", kind="mr")
     address = site.register_management_address(mr, "BACKUP", "192.0.2.12")
     source = site.register_source("collector")
@@ -49,13 +51,13 @@ def native_mr(tmp_path, monkeypatch):
         db.execute("INSERT INTO sessions(session_id,task_id,source_id,generation_id) VALUES (12,11,?,?)", (source,generation))
         db.execute(
             """INSERT INTO collection_admissions(task_id,session_id,operation,source_id,generation_id,device_id,address_id,role,admitted_at_ns)
-            VALUES (11,12,'MR_MESH_LINK',?,?,?,?,'BACKUP',1)""", (source,generation,mr,address),
+            VALUES (11,12,?,?,?,?,?,'BACKUP',1)""", (operation,source,generation,mr,address),
         )
 
     enrollment = TrustedV2CatalogEnrollment(run, 8, "a"*64, "a"*16, "b"*32, "c"*64)
     reservation = ApprovedV2CollectorReservation(enrollment, "d"*32)
     target = mesh.IntegerMrMeshTarget(8, key, mr, address, "BACKUP")
-    folder = site.directory / "raw" / "mr_mesh_link" / "session-12"
+    folder = site.directory / "raw" / mesh.mr_command_contract(operation)[0] / "session-12"
     folder.mkdir(parents=True)
     raw, receipt = folder / "1.raw", folder / "1.receipt"
     raw.touch()
@@ -117,7 +119,7 @@ def native_mr(tmp_path, monkeypatch):
     monkeypatch.setattr(mesh, "_reserve_persistent_v2_collector", reserve)
     monkeypatch.setattr(mesh, "runtime_mode", lambda: RuntimeMode.DESKTOP)
     slot = mesh.ApprovedMrMeshRawSlot(reservation,target,"192.0.2.12",11,12,1,"e"*32,"7"*32,
-                                      identities[history].hex(),identities[folder].hex(),identities[raw].hex(),identities[receipt].hex())
+                                      identities[history].hex(),identities[folder].hex(),identities[raw].hex(),identities[receipt].hex(),operation)
 
     def confirmed_response(payload=_RESPONSE):
         # TEST stand-in for the missing independently authorized production MR
@@ -129,6 +131,86 @@ def native_mr(tmp_path, monkeypatch):
         return mesh.ApprovedMrMeshProjection(slot,sha256(body).hexdigest())
 
     return site, slot, raw, receipt, events, confirmed_response
+
+
+@pytest.mark.parametrize("native_mr", ["MR_MESH_SWITCH_HISTORY"], indirect=True)
+def test_native_switch_history_exact_raw_to_cold_facts(native_mr, monkeypatch):
+    from netconsole.backend import v2_product_mr_mesh_dispatch as dispatch
+    from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+    from netconsole.services.online_mr.v2_native_switch_history_projection import MR_SWITCH_HISTORY_COMMAND
+    site,slot,raw,receipt,events,_ = native_mr
+    payload=(f"<MR>{MR_SWITCH_HISTORY_COMMAND}\n"
+             " Peer Name Peer MAC Reason In/Out RSSI Switched At ActiveTime\n"
+             " bc5a-3457-cde0 bc5a-3457-cdef(A) N/A 54/0 01-01 00:00:01 01h 07m 41s\n"
+             "                0000-0000-0000(A) Link establish 0 /0 12-31 23:59:59 00h 00m 07s\n"
+             " bc5a-3457-cc60 bc5a-3457-cc7f(A) Active link fault 27/27 12-31 23:59:59 00h 00m 00s\n"
+             "<MR>\n").encode()
+    from netconsole.services.online_mr.v2_native_switch_history_projection import parse_native_mr_switch_history
+    for bad in (payload.removesuffix(b"<MR>\n"),payload.replace(b"12-31 23:59:59",b"02-30 23:59:59"),
+                payload.replace(b"Active link fault",b"--More--")):
+        with pytest.raises(ValueError):
+            parse_native_mr_switch_history(bad)
+    monkeypatch.setattr(dispatch,"_reserve_persistent_v2_collector",mesh._reserve_persistent_v2_collector)
+    monkeypatch.setattr(dispatch,"pin_persistent_windows_root",mesh.pin_persistent_windows_root)
+    def flush(path,data):
+        events.append(path.name)
+        with path.open("rb+") as stream:
+            stream.write(data);stream.flush();os.fsync(stream.fileno())
+    monkeypatch.setattr(dispatch,"_publish_approved_empty_pair",lambda root,folder,**kwargs:
+        _publish_approved_empty_pair(root,folder,write_and_flush=flush,**kwargs))
+    class Host:
+        host=slot.address
+        def send_command_timing(self, command, **kwargs):
+            assert command==MR_SWITCH_HISTORY_COMMAND
+            return payload.decode()
+    budget=ResourceBudget()
+    from netconsole.repositories.v2_persistent_collection_tasks import bind_existing_collection_task, transition_collection_task
+    with mesh._reserve_persistent_v2_collector(slot.reservation,approved_static_file_id=slot.static_file_id,
+            approved_tasks_file_id=slot.tasks_file_id) as owned:
+        admission=bind_existing_collection_task(owned,task_id=slot.task_id,session_id=slot.session_id,
+            operation=slot.operation,source_id=slot.target.source.source_id,generation_id=slot.target.source.generation_id,
+            device_id=slot.target.device_id,address_id=slot.target.address_id,role=slot.target.role)
+        transition_collection_task(owned,admission,expected="DISPATCH_CLAIMED",state="RUNNING")
+    approval=dispatch.capture_mr_mesh(slot, session=Host(), budget=budget,
+                                     sample=lambda:ResourceSample(budget.disk_soft_bytes+1),stop=Event())
+    assert events==["1.raw","1.receipt"] and raw.read_bytes()==payload
+    assert mesh.project_mr_mesh(approval)==3
+    assert mesh.project_mr_mesh(approval)==3
+    rows=mesh.read_mr_mesh(approval)
+    assert [row[14] for row in rows]==["01-01 00:00:01","12-31 23:59:59","12-31 23:59:59"]
+    assert rows[1][9]=="0000-0000-0000" and rows[1][8]==""
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT count(*) FROM mr_mesh_link_observations").fetchone()==(0,)
+        assert db.execute("SELECT operation,outcome,fact_count,raw_locator FROM collection_history_index").fetchone()==(
+            "MR_MESH_SWITCH_HISTORY","OBSERVED",3,"mr_mesh_switch_history/session-12/1.raw")
+    from netconsole.repositories.v2_persistent_collection_tasks import bind_existing_collection_task, finish_collection_task
+    # Existing owner finishes only after its session has closed and verified Facts.
+    with mesh._reserve_persistent_v2_collector(slot.reservation,approved_static_file_id=slot.static_file_id,
+            approved_tasks_file_id=slot.tasks_file_id) as owned:
+        admission=bind_existing_collection_task(owned,task_id=slot.task_id,session_id=slot.session_id,
+            operation=slot.operation,source_id=slot.target.source.source_id,generation_id=slot.target.source.generation_id,
+            device_id=slot.target.device_id,address_id=slot.target.address_id,role=slot.target.role)
+        finish_collection_task(owned,admission,outcome="OBSERVED",fact_count=3,raw_receipt_sha256=approval.receipt_sha256,
+            raw_file_id=slot.raw_file_id,receipt_file_id=slot.receipt_file_id,raw_locator="mr_mesh_switch_history/session-12/1.raw",
+            observed_at_ns=approval.received_ns)
+    from netconsole.backend.v2_product_runtime_mr_history import _verified_command
+    from netconsole.repositories.v2_persistent_mr_mesh_link import read_native_mesh_history_page
+    with mesh._reserve_persistent_v2_collector(slot.reservation,approved_static_file_id=slot.static_file_id,
+            approved_tasks_file_id=slot.tasks_file_id) as reopened, mesh.pin_persistent_windows_root(slot.reservation.enrollment.root) as root:
+        page,more=read_native_mesh_history_page(reopened,operation=slot.operation,device_id=slot.target.device_id,
+            address_id=slot.target.address_id,role=slot.target.role,source_id=slot.target.source.source_id,
+            generation_id=slot.target.source.generation_id,start=approval.received_ns-1,before=approval.received_ns+1)
+        assert not more and len(page)==1
+        actual=_verified_command(reopened,root,page[0])
+        assert actual["observation_semantics"]=="DEVICE_REPORTED_SWITCH_HISTORY"
+        assert actual["historical_role"]=="BACKUP" and actual["raw_sha256"]==sha256(payload).hexdigest()
+        assert [row["reported_switched_at"] for row in actual["observations"]]==[row[14] for row in rows]
+        assert all(row["event_at_ns"] is None and row["ap_device_id"] is None for row in actual["observations"])
+    with pytest.raises(PermissionError):
+        mesh.read_mr_mesh(replace(approval,slot=replace(slot,operation="MR_MESH_LINK")))
+    raw.write_bytes(payload+b"changed")
+    with pytest.raises(ValueError,match="receipt changed"):
+        mesh.read_mr_mesh(approval)
 
 
 def test_original_parser_exact_complete_table_no_inferred_radio_or_clock():

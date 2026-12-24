@@ -14,10 +14,11 @@ from netconsole.repositories.v2_persistent_mr_mesh_link import read_native_mesh_
 from netconsole.repositories.v2_persistent_ac_mesh_link import IntegerAcMeshTarget, read_exact_ac_mesh_task, read_ac_mesh_observations
 from netconsole.application.rail_transit.v2_persistent_ac_mesh_link import _rows as ac_rows, _MAX_RAW as MAX_AC_MESH_RAW, C08_MESH_V9
 from types import SimpleNamespace
-from netconsole.services.online_mr.v2_native_mesh_projection import parse_native_mr_mesh_rows, MR_MESH_COMMAND, MAX_MR_MESH_RAW
+from netconsole.services.online_mr.v2_native_mesh_projection import MAX_MR_MESH_RAW
 
 _PATH = "/api/v2/integer/history-index/mr-mesh"
 _AC_PATH = "/api/v2/integer/history-index/ac-mesh"
+_SWITCH_PATH = "/api/v2/integer/history-index/mr-mesh-switch-history"
 _NO_STORE = {"Cache-Control":"no-store"}
 
 
@@ -40,9 +41,14 @@ def _observation_evidence(item, payload, receipt, *, original_receipt, origin):
 
 def _verified_command(site, root, item, *, include_raw=False):
     ac = item.operation == "AC_MESH_LINK"
-    if item.operation not in {"MR_MESH_LINK","AC_MESH_LINK"}:
+    switch = item.operation == "MR_MESH_SWITCH_HISTORY"
+    if item.operation not in {"MR_MESH_LINK","AC_MESH_LINK","MR_MESH_SWITCH_HISTORY"}:
         raise ValueError("invalid Mesh-Link operation")
-    domain_name = "ac_mesh_link" if ac else "mr_mesh_link"
+    from netconsole.application.rail_transit.v2_persistent_mr_mesh_link import mr_command_contract
+    if ac:
+        domain_name,kind,wire_command,parser = "ac_mesh_link","ac-mesh-link-v9",C08_MESH_V9,None
+    else:
+        domain_name,kind,wire_command,parser = mr_command_contract(item.operation)
     task = read_collection_task(site, item.task_id)
     if task is None or (task.session_id,task.operation,task.state,task.outcome,task.fact_count,task.completed_at_ns) != (
         item.session_id,item.operation,"COMPLETED","OBSERVED",item.fact_count,item.observed_at_ns):
@@ -71,12 +77,12 @@ def _verified_command(site, root, item, *, include_raw=False):
             raise ValueError("MR original receipt target malformed")
         source=target["source"]
         target_field = "ac_id" if ac else "device_id"
-        expected={"kind":"ac-mesh-link-v9" if ac else "mr-mesh-link-command","schema":1,"target": {
+        expected={"kind":kind,"schema":1,"target": {
             "site_id":item.site_id,target_field:item.device_id,"address_id":item.address_id,"role":item.role,
             "source":{"source_id":item.source_id,"generation_id":item.generation_id,
                       "local_device_id":require_id(source.get("local_device_id"))}},
             "address":fields.get("address"),"task_id":item.task_id,"session_id":item.session_id,
-            "sequence":sequence,"command":C08_MESH_V9 if ac else MR_MESH_COMMAND,"received_ns":item.observed_at_ns,
+            "sequence":sequence,"command":wire_command,"received_ns":item.observed_at_ns,
             "size":len(payload),"raw_sha256":sha256(payload).hexdigest()}
         from ipaddress import ip_address
         if str(ip_address(expected["address"]))!=expected["address"] or body!=json.dumps(expected,sort_keys=True,separators=(",",":")).encode("ascii") or sha256(body).hexdigest()!=item.raw_receipt_sha256:
@@ -86,7 +92,7 @@ def _verified_command(site, root, item, *, include_raw=False):
                                      item.device_id,item.address_id,item.role)
         with site.transaction_guard():
             _current_address, exact = (read_exact_ac_mesh_task if ac else read_exact_mr_mesh_task)(
-                site,target_identity,item.task_id,item.session_id)
+                site,target_identity,item.task_id,item.session_id,**({} if ac else {"operation":item.operation}))
             if exact != task:
                 raise ValueError("Mesh-Link exact admission changed")
         if ac:
@@ -96,21 +102,29 @@ def _verified_command(site, root, item, *, include_raw=False):
         else:
             rows=tuple((item.session_id,sequence,ordinal,item.device_id,item.address_id,item.source_id,item.generation_id,
                         item.observed_at_ns,*record,item.raw_receipt_sha256)
-                       for ordinal,record in enumerate(parse_native_mr_mesh_rows(payload),1))
+                       for ordinal,record in enumerate(parser(payload),1))
         if len(rows)!=item.fact_count or not 1<=len(rows)<=256:
             raise ValueError("Mesh-Link original observation count differs")
         with site.transaction_guard():
-            (read_ac_mesh_observations if ac else read_mr_mesh_observations)(site,rows)
+            (read_ac_mesh_observations if ac else read_mr_mesh_observations)(site,rows,**({} if ac else {"operation":item.operation}))
         observations=wire_mesh_observations(item.operation,tuple(row[8:-1] for row in rows))
         command={"task_id":encode_id(item.task_id),"session_id":encode_id(item.session_id),
                  "received_ns":str(item.observed_at_ns),"source_id":encode_id(item.source_id),
                  "generation_id":encode_id(item.generation_id),"observed_address":expected["address"],
                  "observations":observations,
                  **_observation_evidence(item,payload,body,original_receipt=body,origin="NATIVE_CAPTURE")}
+        if switch:
+            command["observation_semantics"]="DEVICE_REPORTED_SWITCH_HISTORY"
         return (command,payload,body) if include_raw else command
 
 
 def wire_mesh_observations(operation,records):
+    if operation=="MR_MESH_SWITCH_HISTORY":
+        return [{"ordinal":i,"peer_name":r[0],"peer_mac":r[1],"reported_role":r[2],
+                 "reported_reason":r[3],"in_rssi":r[4],"out_rssi":r[5],
+                 "reported_switched_at":r[6],"reported_active_time":r[7],
+                 "event_at_ns":None,"ap_device_id":None,"ap_identity_state":"UNKNOWN"}
+                for i,r in enumerate(records,1)]
     if operation=="AC_MESH_LINK":
         return [{"ordinal":i,"device_clock":r[0],"local_ap_name":r[1],"peer_name":r[2],"peer_mac":r[3],
                  "local_mac":r[4],"reported_link_state":r[5],"rssi":r[6],"rx_packets":encode_id(r[7]) if r[7] else 0,
@@ -142,10 +156,11 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
     install_mesh_observation_export(app,runtime,lease_active=lease_active)
     @app.get(_PATH)
     @app.get(_AC_PATH)
+    @app.get(_SWITCH_PATH)
     def history(request:Request,response:Response,site_id:str,requested_launch_id:str,device_id:str,address_id:str,
                 role:str,from_ns:str,before_ns:str,after_ns:str|None=None,after_task_id:str|None=None,
                 limit:int=Query(4,ge=1,le=8)):
-        operation = "AC_MESH_LINK" if request.url.path == _AC_PATH else "MR_MESH_LINK"
+        operation = {_AC_PATH:"AC_MESH_LINK",_SWITCH_PATH:"MR_MESH_SWITCH_HISTORY"}.get(request.url.path,"MR_MESH_LINK")
         response.headers.update(_NO_STORE)
         if getattr(request.state,"desktop_session_authenticated",False) is not True:
             raise HTTPException(401,"desktop session required",headers=_NO_STORE)

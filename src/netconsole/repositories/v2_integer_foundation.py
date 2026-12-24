@@ -184,6 +184,38 @@ _COLLECTION_ADMISSION_DDL = _PRE_CONFIG_ADMISSION_DDL.replace(
 _COLLECTION_HISTORY_INDEX_DDL = _PRE_CONFIG_HISTORY_DDL.replace(
     "'SWITCH_PORT_INVENTORY'))", "'SWITCH_PORT_INVENTORY','CONFIG_SNAPSHOT'))",
 )
+# Independently provisioned native MR switch history: no startup migration.
+_MR_SWITCH_HISTORY_ADMISSION_DDL = _COLLECTION_ADMISSION_DDL.replace(
+    "'CONFIG_SNAPSHOT'))", "'CONFIG_SNAPSHOT','MR_MESH_SWITCH_HISTORY'))",
+)
+_MR_SWITCH_HISTORY_INDEX_DDL = _COLLECTION_HISTORY_INDEX_DDL.replace(
+    "'CONFIG_SNAPSHOT'))", "'CONFIG_SNAPSHOT','MR_MESH_SWITCH_HISTORY'))",
+)
+_MR_SWITCH_HISTORY_FACTS_DDL = """CREATE TABLE mr_mesh_switch_history_facts (
+    session_id INTEGER NOT NULL CHECK(session_id > 0),
+    sequence INTEGER NOT NULL CHECK(sequence > 0),
+    ordinal INTEGER NOT NULL CHECK(ordinal > 0),
+    device_id INTEGER NOT NULL CHECK(device_id > 0),
+    address_id INTEGER NOT NULL CHECK(address_id > 0),
+    source_id INTEGER NOT NULL CHECK(source_id > 0),
+    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
+    received_ns INTEGER NOT NULL CHECK(received_ns > 0),
+    peer_name TEXT NOT NULL CHECK(length(peer_name) <= 17),
+    peer_mac TEXT NOT NULL CHECK(length(peer_mac) BETWEEN 1 AND 17),
+    reported_role TEXT NOT NULL CHECK(length(reported_role) <= 32),
+    reported_reason TEXT NOT NULL CHECK(length(reported_reason) BETWEEN 1 AND 256),
+    in_rssi INTEGER NOT NULL,
+    out_rssi INTEGER NOT NULL,
+    reported_switched_at TEXT NOT NULL CHECK(length(reported_switched_at) BETWEEN 14 AND 20),
+    reported_active_time TEXT NOT NULL CHECK(length(reported_active_time) <= 20),
+    receipt_sha256 TEXT NOT NULL CHECK(length(receipt_sha256) = 64),
+    PRIMARY KEY(session_id,sequence,ordinal)
+) STRICT, WITHOUT ROWID"""
+_MR_SWITCH_HISTORY_RANGE_DDL = (
+    "CREATE INDEX mr_mesh_switch_history_range ON mr_mesh_switch_history_facts("
+    "device_id,address_id,source_id,generation_id,received_ns,session_id,sequence,ordinal)"
+)
+
 _CONFIG_SNAPSHOT_FACTS_DDL = """CREATE TABLE config_snapshot_facts (
     task_id INTEGER NOT NULL CHECK(task_id > 0),
     session_id INTEGER NOT NULL CHECK(session_id > 0),
@@ -234,11 +266,11 @@ def _verify_exact_table(
         raise ValueError(f"{label} schema cannot contain triggers")
 
 
-def _collection_contract(connection, schema, table, previous, current):
+def _collection_contract(connection, schema, table, previous, current, extended):
     row = connection.execute(
         f"SELECT sql FROM {schema}.sqlite_schema WHERE type='table' AND name=?", (table,),
     ).fetchone()
-    return previous if row and " ".join(row[0].split()) == " ".join(previous.split()) else current
+    return next((ddl for ddl in (previous, current, extended) if row and " ".join(row[0].split()) == " ".join(ddl.split())), current)
 
 
 def _verify_collection_schema(connection: sqlite3.Connection, domain: str, *, schema: str = "main") -> None:
@@ -246,12 +278,12 @@ def _verify_collection_schema(connection: sqlite3.Connection, domain: str, *, sc
         raise ValueError("unsupported SQLite schema name")
     if domain == "tasks":
         _verify_exact_table(
-            connection, "collection_admissions", _collection_contract(connection, schema, "collection_admissions", _PRE_CONFIG_ADMISSION_DDL, _COLLECTION_ADMISSION_DDL),
+            connection, "collection_admissions", _collection_contract(connection, schema, "collection_admissions", _PRE_CONFIG_ADMISSION_DDL, _COLLECTION_ADMISSION_DDL, _MR_SWITCH_HISTORY_ADMISSION_DDL),
             "Tasks collection admission", schema=schema,
         )
     elif domain == "history":
         _verify_exact_table(
-            connection, "collection_history_index", _collection_contract(connection, schema, "collection_history_index", _PRE_CONFIG_HISTORY_DDL, _COLLECTION_HISTORY_INDEX_DDL),
+            connection, "collection_history_index", _collection_contract(connection, schema, "collection_history_index", _PRE_CONFIG_HISTORY_DDL, _COLLECTION_HISTORY_INDEX_DDL, _MR_SWITCH_HISTORY_INDEX_DDL),
             "History collection index", schema=schema,
         )
         row = connection.execute(
@@ -1690,12 +1722,13 @@ def _build_integer_site(
     include_heartbeat_test_history: bool = False, include_formal_quick_ping: bool = False,
     include_formal_syslog: bool = False, include_formal_heartbeat: bool = False,
     include_formal_ac_mesh: bool = False, include_formal_mr_mesh: bool = False,
+    include_formal_mr_switch_history: bool = False,
 ) -> None:
     """Build one already-admitted directory with the canonical V2 foundation."""
     site_id = require_id(site_id)
     if not isinstance(folder, Path) or not folder.is_dir():
         raise ValueError("integer site build directory must already exist")
-    if (include_formal_quick_ping or include_formal_syslog or include_formal_heartbeat or include_formal_ac_mesh or include_formal_mr_mesh) and (
+    if (include_formal_quick_ping or include_formal_syslog or include_formal_heartbeat or include_formal_ac_mesh or include_formal_mr_mesh or include_formal_mr_switch_history) and (
         include_heartbeat_test_history or any(folder.iterdir())
     ):
         capability = ("Quick Ping" if include_formal_quick_ping else "Syslog" if include_formal_syslog
@@ -1706,6 +1739,8 @@ def _build_integer_site(
         if folder.name != str(site_id) or safe_path(folder) != folder:
             raise ValueError("Heartbeat TEST History requires the canonical isolated integer site")
     for domain, schema in _STORES.items():
+        if include_formal_mr_switch_history:
+            schema = schema.replace(_COLLECTION_ADMISSION_DDL, _MR_SWITCH_HISTORY_ADMISSION_DDL).replace(_COLLECTION_HISTORY_INDEX_DDL, _MR_SWITCH_HISTORY_INDEX_DDL)
         location = folder / f"{domain}.sqlite3"
         with closing(sqlite3.connect(location)) as connection, connection:
             connection.execute("PRAGMA foreign_keys=ON")
@@ -1730,6 +1765,9 @@ def _build_integer_site(
                 if domain == "history":
                     connection.execute(_SYSLOG_HISTORY_RANGE_DDL)
                     connection.execute(_SYSLOG_SITE_RANGE_DDL)
+            if include_formal_mr_switch_history and domain == "history":
+                connection.execute(_MR_SWITCH_HISTORY_FACTS_DDL)
+                connection.execute(_MR_SWITCH_HISTORY_RANGE_DDL)
             if include_formal_mr_mesh and domain == "history":
                 connection.execute(_MR_MESH_LINK_DDL)
                 connection.execute(_MR_MESH_HISTORY_RANGE_DDL)

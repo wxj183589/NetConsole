@@ -28,7 +28,17 @@ from netconsole.repositories.v2_persistent_mr_mesh_link import (
 from netconsole.services.online_mr.v2_native_mesh_projection import MR_MESH_COMMAND, MAX_MR_MESH_RAW, parse_native_mr_mesh_rows
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 
+from netconsole.services.online_mr.v2_native_switch_history_projection import MR_SWITCH_HISTORY_COMMAND, parse_native_mr_switch_history
+
 _RECEIPT_LIMIT = 4096
+
+
+def mr_command_contract(operation):
+    if operation == "MR_MESH_LINK":
+        return "mr_mesh_link", "mr-mesh-link-command", MR_MESH_COMMAND, parse_native_mr_mesh_rows
+    if operation == "MR_MESH_SWITCH_HISTORY":
+        return "mr_mesh_switch_history", "mr-mesh-switch-history-command", MR_SWITCH_HISTORY_COMMAND, parse_native_mr_switch_history
+    raise ValueError("unsupported native MR command")
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,8 +55,10 @@ class ApprovedMrMeshRawSlot:
     directory_id: str
     raw_file_id: str
     receipt_file_id: str
+    operation: str = "MR_MESH_LINK"
 
     def __post_init__(self):
+        mr_command_contract(self.operation)
         identities = (self.static_file_id, self.tasks_file_id, self.history_file_id, self.directory_id,
                       self.raw_file_id, self.receipt_file_id)
         if (type(self.reservation) is not ApprovedV2CollectorReservation or type(self.target) is not IntegerMrMeshTarget
@@ -80,10 +92,11 @@ def canonical_mr_mesh_receipt(slot: ApprovedMrMeshRawSlot, payload: bytes, recei
     """Exact wire contract for a future approved producer, not a receipt issuer."""
     if type(slot) is not ApprovedMrMeshRawSlot or type(payload) is not bytes or not 1 <= len(payload) <= MAX_MR_MESH_RAW:
         raise ValueError("MR Mesh-Link bounded command output required")
+    _, kind, command, _ = mr_command_contract(slot.operation)
     return json.dumps({
-        "kind": "mr-mesh-link-command", "schema": 1, "target": asdict(slot.target),
+        "kind": kind, "schema": 1, "target": asdict(slot.target),
         "address": slot.address, "task_id": slot.task_id, "session_id": slot.session_id, "sequence": slot.sequence,
-        "command": MR_MESH_COMMAND, "received_ns": require_id(received_ns),
+        "command": command, "received_ns": require_id(received_ns),
         "size": len(payload), "raw_sha256": sha256(payload).hexdigest(),
     }, sort_keys=True, separators=(",", ":")).encode("ascii")
 
@@ -93,6 +106,7 @@ def _held_verified_mr_observations(approval, *, publish, allow_raw_only=False):
     if runtime_mode() is not RuntimeMode.DESKTOP or type(approval) is not ApprovedMrMeshProjection:
         raise PermissionError("MR Mesh-Link requires an independently approved exact Desktop Raw receipt")
     slot = approval.slot
+    domain_name, _, _, parse = mr_command_contract(slot.operation)
     enrollment = slot.reservation.enrollment
     with (
         _reserve_persistent_v2_collector(slot.reservation, approved_static_file_id=slot.static_file_id,
@@ -101,14 +115,14 @@ def _held_verified_mr_observations(approval, *, publish, allow_raw_only=False):
         ExitStack() as held,
     ):
         address, task_state = current_mr_mesh_scope(
-            site, slot.target, slot.task_id, slot.session_id, allow_raw_only=allow_raw_only,
+            site, slot.target, slot.task_id, slot.session_id, allow_raw_only=allow_raw_only, operation=slot.operation,
         )
         if address != slot.address or (root.volume_id, root.file_id) != (
             enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
         ):
             raise PermissionError("MR Mesh-Link approved root or management address changed")
         raw_layer = site.directory / "raw"
-        domain = raw_layer / "mr_mesh_link"
+        domain = raw_layer / domain_name
         folder = domain / f"session-{slot.session_id}"
         _pin_raw_object(root, raw_layer, held, directory=True)
         _pin_raw_object(root, domain, held, directory=True)
@@ -143,7 +157,7 @@ def _held_verified_mr_observations(approval, *, publish, allow_raw_only=False):
             slot.session_id, slot.sequence, ordinal, slot.target.device_id, slot.target.address_id,
             slot.target.source.source_id, slot.target.source.generation_id, received,
             *record, approval.receipt_sha256,
-        ) for ordinal, record in enumerate(parse_native_mr_mesh_rows(payload), 1))
+        ) for ordinal, record in enumerate(parse(payload), 1))
         yield site, rows, task_state
 
 
@@ -152,26 +166,26 @@ def project_mr_mesh(approval: ApprovedMrMeshProjection) -> int:
     with _held_verified_mr_observations(approval, publish=True) as (site, rows, state):
         slot = approval.slot
         admission = bind_existing_collection_task(
-            site, task_id=slot.task_id, session_id=slot.session_id, operation="MR_MESH_LINK",
+            site, task_id=slot.task_id, session_id=slot.session_id, operation=slot.operation,
             source_id=slot.target.source.source_id, generation_id=slot.target.source.generation_id,
             device_id=slot.target.device_id, address_id=slot.target.address_id, role=slot.target.role,
         )
         if state == "COMPLETED":
-            count = len(read_mr_mesh_observations(site, rows))
+            count = len(read_mr_mesh_observations(site, rows, operation=approval.slot.operation))
             finish_collection_task(
                 site, admission, outcome="OBSERVED", fact_count=count,
                 raw_receipt_sha256=approval.receipt_sha256, raw_file_id=slot.raw_file_id,
                 receipt_file_id=slot.receipt_file_id,
-                raw_locator=f"mr_mesh_link/session-{slot.session_id}/{slot.sequence}.raw",
+                raw_locator=f"{mr_command_contract(slot.operation)[0]}/session-{slot.session_id}/{slot.sequence}.raw",
                 observed_at_ns=rows[0][7], advance_task_state=False,
             )
             return count
-        count = publish_mr_mesh_observations(site, rows)
+        count = publish_mr_mesh_observations(site, rows, operation=approval.slot.operation)
         finish_collection_task(
             site, admission, outcome="OBSERVED", fact_count=count,
             raw_receipt_sha256=approval.receipt_sha256, raw_file_id=slot.raw_file_id,
             receipt_file_id=slot.receipt_file_id,
-            raw_locator=f"mr_mesh_link/session-{slot.session_id}/{slot.sequence}.raw",
+            raw_locator=f"{mr_command_contract(slot.operation)[0]}/session-{slot.session_id}/{slot.sequence}.raw",
             observed_at_ns=rows[0][7], advance_task_state=False,
         )
         return count
@@ -180,7 +194,7 @@ def project_mr_mesh(approval: ApprovedMrMeshProjection) -> int:
 def read_mr_mesh(approval: ApprovedMrMeshProjection):
     """Read exact verified, committed command observations without scanning other runs."""
     with _held_verified_mr_observations(approval, publish=False) as (site, rows, _state):
-        return read_mr_mesh_observations(site, rows)
+        return read_mr_mesh_observations(site, rows, operation=approval.slot.operation)
 
 
 
@@ -192,9 +206,9 @@ def _require_indexed_mr_recovery(site, approval, rows, state):
         raise PermissionError("MR Mesh-Link recovery requires an exact prior terminal task")
     item = read_collection_history_task(site, slot.task_id)
     expected = (
-        slot.task_id, slot.session_id, target.site_id, "MR_MESH_LINK", key.source_id, key.generation_id,
+        slot.task_id, slot.session_id, target.site_id, slot.operation, key.source_id, key.generation_id,
         target.device_id, target.address_id, target.role, rows[0][7], approval.receipt_sha256,
-        slot.raw_file_id, slot.receipt_file_id, f"mr_mesh_link/session-{slot.session_id}/{slot.sequence}.raw",
+        slot.raw_file_id, slot.receipt_file_id, f"{mr_command_contract(slot.operation)[0]}/session-{slot.session_id}/{slot.sequence}.raw",
     )
     if item is None or (
         item.task_id, item.session_id, item.site_id, item.operation, item.source_id, item.generation_id,
@@ -211,7 +225,7 @@ def preview_mr_mesh_raw_only(approval: ApprovedMrMeshProjection) -> tuple[str, i
     with _held_verified_mr_observations(approval, publish=False, allow_raw_only=True) as (site, rows, state):
         _require_indexed_mr_recovery(site, approval, rows, state)
         if state == "COMPLETED":
-            read_mr_mesh_observations(site, rows)
+            read_mr_mesh_observations(site, rows, operation=approval.slot.operation)
         return state, len(rows)
 
 
@@ -227,17 +241,17 @@ def promote_mr_mesh_raw_only(approval: ApprovedMrMeshProjection) -> int:
         _require_indexed_mr_recovery(site, approval, rows, state)
         slot = approval.slot
         if state == "COMPLETED":
-            return len(read_mr_mesh_observations(site, rows))
+            return len(read_mr_mesh_observations(site, rows, operation=approval.slot.operation))
         admission = bind_existing_collection_task(
-            site, task_id=slot.task_id, session_id=slot.session_id, operation="MR_MESH_LINK",
+            site, task_id=slot.task_id, session_id=slot.session_id, operation=slot.operation,
             source_id=slot.target.source.source_id, generation_id=slot.target.source.generation_id,
             device_id=slot.target.device_id, address_id=slot.target.address_id, role=slot.target.role,
         )
-        count = publish_mr_mesh_observations(site, rows)
+        count = publish_mr_mesh_observations(site, rows, operation=approval.slot.operation)
         finish_collection_task(
             site, admission, outcome="OBSERVED", fact_count=count,
             raw_receipt_sha256=approval.receipt_sha256, raw_file_id=slot.raw_file_id,
-            receipt_file_id=slot.receipt_file_id, raw_locator=f"mr_mesh_link/session-{slot.session_id}/{slot.sequence}.raw",
+            receipt_file_id=slot.receipt_file_id, raw_locator=f"{mr_command_contract(slot.operation)[0]}/session-{slot.session_id}/{slot.sequence}.raw",
             observed_at_ns=rows[0][7],
         )
         return count

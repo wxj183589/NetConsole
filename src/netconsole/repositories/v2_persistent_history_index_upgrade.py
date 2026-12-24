@@ -8,7 +8,7 @@ import sqlite3
 
 from netconsole.core.v2_history_index_scope import history_epoch_millis
 from netconsole.repositories.v2_integer_foundation import (
-    _AC_MESH_LINK_DDL, _MR_MESH_LINK_DDL, _AC_MESH_HISTORY_RANGE_DDL, _MR_MESH_HISTORY_RANGE_DDL, _CONFIG_SNAPSHOT_FACTS_DDL, _HISTORY_RECEIVED_MS, _SCHEMA_VERSION, _COLLECTION_HISTORY_RAW_LOCATOR_DDL, _QUICK_PING_COMPLETION_EVIDENCE_DDL, _SYSLOG_HISTORY_RANGE_DDL, _SYSLOG_SITE_RANGE_DDL,
+    _AC_MESH_LINK_DDL, _MR_MESH_LINK_DDL, _MR_SWITCH_HISTORY_FACTS_DDL, _MR_SWITCH_HISTORY_RANGE_DDL, _AC_MESH_HISTORY_RANGE_DDL, _MR_MESH_HISTORY_RANGE_DDL, _CONFIG_SNAPSHOT_FACTS_DDL, _HISTORY_RECEIVED_MS, _SCHEMA_VERSION, _COLLECTION_HISTORY_RAW_LOCATOR_DDL, _QUICK_PING_COMPLETION_EVIDENCE_DDL, _SYSLOG_HISTORY_RANGE_DDL, _SYSLOG_SITE_RANGE_DDL,
     _verify_formal_heartbeat_schema, _verify_formal_quick_ping_schema, _verify_formal_syslog_schema, _verify_collection_schema,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
@@ -32,6 +32,7 @@ _ORDER = {
     "collection_history_index": "operation,device_id,address_id,observed_at_ns,task_id",
     "ac_mesh_link_observations": "session_id,sequence,ordinal",
     "mr_mesh_link_observations": "session_id,sequence,ordinal",
+    "mr_mesh_switch_history_facts": "session_id,sequence,ordinal",
 }
 # Syslog copy pages order by an integer nanosecond key, not the generic
 # offset-aware metadata reader's received_at expression.  Keep that reader's
@@ -41,6 +42,7 @@ _MAINTENANCE_KINDS = {
     **{kind: value[:3] for kind, value in _KINDS.items()},
     "AC_MESH_LINK": ("ac_mesh_link_observations", "ac_mesh_link_history_range", _AC_MESH_HISTORY_RANGE_DDL),
     "MR_MESH_LINK": ("mr_mesh_link_observations", "mr_mesh_link_history_range", _MR_MESH_HISTORY_RANGE_DDL),
+    "MR_MESH_SWITCH_HISTORY": ("mr_mesh_switch_history_facts", "mr_mesh_switch_history_range", _MR_SWITCH_HISTORY_RANGE_DDL),
     "SYSLOG": ("syslog_facts", "syslog_facts_mapped_history_range", _SYSLOG_HISTORY_RANGE_DDL),
     "SYSLOG_SITE_RANGE": ("syslog_facts", "syslog_facts_site_history_range", _SYSLOG_SITE_RANGE_DDL),
     "COLLECTION_RAW_LOCATOR": ("collection_history_index", "collection_history_raw_locator", _COLLECTION_HISTORY_RAW_LOCATOR_DDL),
@@ -95,6 +97,7 @@ def _optional_mesh_schema(db):
     present = set()
     for table, ddl in (("ac_mesh_link_observations", _AC_MESH_LINK_DDL),
                        ("mr_mesh_link_observations", _MR_MESH_LINK_DDL),
+                       ("mr_mesh_switch_history_facts", _MR_SWITCH_HISTORY_FACTS_DDL),
                        ("quick_ping_completion_evidence", _QUICK_PING_COMPLETION_EVIDENCE_DDL),
                        ("config_snapshot_facts", _CONFIG_SNAPSHOT_FACTS_DDL)):
         row = db.execute("SELECT type,tbl_name,sql FROM sqlite_schema WHERE name=?", (table,)).fetchone()

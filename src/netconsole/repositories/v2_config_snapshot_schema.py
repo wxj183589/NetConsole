@@ -148,7 +148,9 @@ def require_config_snapshot_schema(site):
             ("history", "collection_history_index", f._COLLECTION_HISTORY_INDEX_DDL),
         ):
             with closing(site._open(domain)) as db:
-                f._verify_exact_table(db, table, ddl, "configuration collection requires stopped schema upgrade")
+                extended = (f._MR_SWITCH_HISTORY_ADMISSION_DDL if domain == "tasks" else f._MR_SWITCH_HISTORY_INDEX_DDL)
+                selected = f._collection_contract(db, "main", table, ddl, ddl, extended)
+                f._verify_exact_table(db, table, selected, "configuration collection requires stopped schema upgrade")
                 if domain == "history":
                     f._verify_exact_table(db, "config_snapshot_facts", f._CONFIG_SNAPSHOT_FACTS_DDL,
                                           "configuration collection Facts")

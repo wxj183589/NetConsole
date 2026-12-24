@@ -11,7 +11,7 @@ from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import (
     _FORMAL_QUICK_PING_SCHEMA, _FORMAL_SYSLOG_SCHEMA, _SCHEMA_VERSION, _STORES,
     _AC_MESH_LINK_DDL, _MR_MESH_LINK_DDL, _CONFIG_SNAPSHOT_FACTS_DDL, _QUICK_PING_COMPLETION_EVIDENCE_DDL,
-    _DEVICE_METADATA_DDL,_ORGANIZATION_RETIREMENT_DDL,
+    _DEVICE_METADATA_DDL,_ORGANIZATION_RETIREMENT_DDL,_MR_SWITCH_HISTORY_FACTS_DDL,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 
@@ -67,7 +67,7 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
     optional = {}
     if domain == "history":
         optional = {"ac_mesh_link_observations": _AC_MESH_LINK_DDL, "mr_mesh_link_observations": _MR_MESH_LINK_DDL,
-            "config_snapshot_facts":_CONFIG_SNAPSHOT_FACTS_DDL,"quick_ping_completion_evidence":_QUICK_PING_COMPLETION_EVIDENCE_DDL}
+            "mr_mesh_switch_history_facts":_MR_SWITCH_HISTORY_FACTS_DDL, "config_snapshot_facts":_CONFIG_SNAPSHOT_FACTS_DDL,"quick_ping_completion_evidence":_QUICK_PING_COMPLETION_EVIDENCE_DDL}
     elif domain=="static":
         optional={"device_metadata":_DEVICE_METADATA_DDL,"organization_retirements":_ORGANIZATION_RETIREMENT_DDL}
     expected = _expected_tables(domain)
