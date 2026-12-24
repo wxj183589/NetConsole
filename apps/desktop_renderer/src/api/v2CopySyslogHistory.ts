@@ -10,6 +10,8 @@ export interface SyslogReplaySelection {
   addressId: string
   from: string
   before: string
+  runId?: string
+  sessionId?: string
   transport?: 'TCP'|'UDP'
   keyword?: string
 }
@@ -48,6 +50,8 @@ export interface CopySyslogPage {
   address_id: IntegerWireId
   received_from_ns: string
   received_before_ns: string
+  run_id?: IntegerWireId
+  session_id?: IntegerWireId
   evidence: 'MANIFEST_BOUND_COMMITTED_FACTS' | 'ENROLLED_TASKS_RAW_FACTS_RECONCILED'
   coverage: 'MAPPED_COMMITTED_FACTS_ONLY'
   filter?: { transport: ''|'TCP'|'UDP'; keyword: string }

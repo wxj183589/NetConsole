@@ -171,7 +171,7 @@ it.each([false, 'invalid', [], { ...heartbeatFactResponse.fact, ...returnedOrigi
 it('adds exact collection_id to the history query and requires the same returned scope', async () => {
   const scoped = { ...selection, collectionId: '9223372036854775800' }
   const scopedPage = { ...page, collection_id: '9223372036854775800', has_more: false, next_cursor: null }
-  const fetchMock = vi.fn(async () => json(scopedPage))
+  const fetchMock = vi.fn(async (_input: RequestInfo | URL) => json(scopedPage))
   vi.stubGlobal('fetch', fetchMock)
   await expect(getIntegerHistoryIndex(scoped, { limit: 1 })).resolves.toEqual(scopedPage)
   const url = new URL(String(fetchMock.mock.calls[0]?.[0]), 'http://localhost')
