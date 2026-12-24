@@ -261,6 +261,8 @@ const en: Record<string, string> = {
   'trackside_ap.optical.history_address': 'History address: ',
   'trackside_ap.optical.primary': 'Primary',
   'trackside_ap.optical.backup': 'Backup',
+  'trackside_ap.lldp.prior_history_target': 'Previously verified LLDP history target: ',
+  'trackside_ap.history.unknown_name': 'Unknown name',
   'device_inventory.fit_ap.search_label': 'Find associated FIT-APs by name or address',
   'device_inventory.fit_ap.search_placeholder': 'Search by name or address',
   'device_inventory.fit_ap.search': 'Find FIT-APs',
