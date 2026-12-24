@@ -3,7 +3,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from sqlite3 import DatabaseError
 
-from netconsole.application.rail_transit.v2_persistent_ac_resources import ApprovedAcResourceSlot, _read_current_address, read_current_ac_unauthenticated
+from netconsole.application.rail_transit.v2_persistent_ac_resources import ApprovedAcResourceSlot, _read_current_address, read_current_ac_unauthenticated, verify_native_ac_current
 from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import IntegerAcResourceCapture
 from netconsole.backend.v2_product_ac_resources_approval import ProductAcResourceOwner
 from netconsole.backend.v2_product_fit_ap_credentials import PendingAcResourceCredential
@@ -303,11 +303,34 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
             raise
 
     def read_current(self,*,ac_id,address_id):
-        with self._admission.hold_site() as (site,_,__):
-            from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
-            if preview_runtime_target(site,ac_id,address_id).kind!="ac":
+        from netconsole.backend.v2_product_local_source import hold_profile
+        from netconsole.repositories.v2_persistent_collector_source import read_local_source_identity
+        from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
+        runtime=self._admission
+        with runtime.hold_site() as (site,root,held),site.transaction_guard():
+            target=preview_runtime_target(site,ac_id,address_id)
+            if target.kind!="ac":
                 raise PermissionError("runtime AC resource read target kind changed")
-            return read_fit_ap_resource_current(site,ac_id=ac_id,address_id=address_id)
+            current=read_fit_ap_resource_current(site,ac_id=ac_id,address_id=address_id)
+            if current["status"]=="absent":
+                return current
+            # Only independently registered local native capture is changed
+            # here; existing peer return retains its separate reader contract.
+            with hold_profile(runtime) as (_,__,local,file_id):
+                if local is None:
+                    if runtime._local_profile_id is not None:
+                        raise ValueError("AC Current local source profile disappeared")
+                elif (local.state!="COMMITTED" or file_id!=runtime._local_profile_id
+                      or not read_local_source_identity(site,local.source_id,local.generation_id,local.name)):
+                    raise ValueError("AC Current local source profile differs")
+                elif current["source_id"]==local.source_id:
+                    if current["generation_id"]!=local.generation_id:
+                        raise ValueError("AC Current local source generation differs")
+                    try:
+                        verify_native_ac_current(site,root,held,current,role=target.role,address=target.address)
+                    except PermissionError as exc:
+                        raise ValueError("AC Current terminal evidence is unconfirmed") from exc
+            return current
 
     def read_unauthenticated(self, **selection):
         with self._admission.hold_site() as (site,root,held):
