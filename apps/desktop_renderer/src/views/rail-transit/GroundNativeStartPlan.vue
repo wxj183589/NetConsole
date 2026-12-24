@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { apiErrorDetail } from '../../api/client'
 import { ElButton, ElCheckbox, ElInput, ElOption, ElSelect, ElTag, ElMessageBox } from 'element-plus'
 import GroundNativeBatchTargets from './GroundNativeBatchTargets.vue'
 import { getIntegerCatalogDevice, integerQuickPingIdText, listIntegerCatalogDevices } from '../../api/v2IntegerCatalog'
@@ -159,11 +160,11 @@ async function readPlanInfo(){
     const saved=await getIntegerSavedUnattendedPlan(scope,request.signal)
     if(request!==planRequest||!matches(scope,saved))return
     savedPlan.value=saved;planEnabled.value=true
-  }catch{
+  }catch(cause){
     if(request===planRequest&&!request.signal.aborted){
       // An older/native backend without the verified persistent capability
       // cannot expose a working Save. Keep ordinary collection independent.
-      if(planEnabled.value)planError.value='已保存方案暂不可核实，请刷新后再保存。'
+      if(planEnabled.value||apiErrorDetail(cause).status!==404)planError.value='已保存方案暂不可核实，请刷新后再保存。'
       savedPlan.value=undefined
     }
   }finally{if(request===planRequest){planRequest=undefined;planLoading.value=false}}
@@ -215,9 +216,9 @@ async function savePlan(){
     const saved=await saveIntegerUnattendedPlan(scope,plan,previous.revision,syslogRevision,request.signal)
     if(request!==planRequest||!matches(scope,saved))return
     savedPlan.value=saved;planNotice.value='采集方案已保存并确认回读；不会自动启动。'
-  }catch{
+  }catch(cause){
     if(request===planRequest&&!request.signal.aborted){
-      savedPlan.value=undefined;planError.value='采集方案保存未确认；请刷新已保存方案，勿直接重复覆盖。'
+      savedPlan.value=undefined;planError.value=apiErrorDetail(cause).status===409 ? '当前计划或采集状态已变化；确认停止相关采集后刷新已保存方案再保存。' : '采集方案保存未确认；请刷新已保存方案，勿直接重复覆盖。'
     }
   }finally{if(request===planRequest){planRequest=undefined;planSaving.value=false}}
 }
@@ -267,6 +268,9 @@ const resultNames={ACCEPTED:'已受理（以实际状态为准）',PARTIAL:'部�
         <span>每轮执行独立的真实任务，等待上轮排空后才继续，不积压补跑。</span>
       </div>
       <p v-if="unavailableTargets" role="alert">有 {{ unavailableTargets }} 个目标未通过当前局点核实；请移除后重新选择管理地址。</p>
+      <div v-if="!planEnabled && planError" class="ground-plan-row">
+        <p role="alert">{{planError}}</p><el-button :disabled="planLoading || starting" @click="readPlanInfo">重试读取已保存方案</el-button>
+      </div>
       <div v-if="planEnabled" class="ground-plan-row" data-testid="ground-saved-plan">
         <el-button :disabled="!available || starting || planLoading || planSaving" @click="readPlanInfo">刷新已保存方案</el-button>
         <el-button :disabled="!available || starting || planLoading || planSaving || !savedPlan?.plan" data-testid="ground-plan-load" @click="loadSavedPlan">读取已保存方案</el-button>

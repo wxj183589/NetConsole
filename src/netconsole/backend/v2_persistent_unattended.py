@@ -20,6 +20,7 @@ def install_persistent_unattended_routes(
     app: FastAPI, binding: dict, *, lease_active: Callable[[], bool],
     snapshot: Callable[[], dict], drain: Callable[[], str], tasks_snapshot: Callable[[], dict],
     start_plan: Callable[..., list[dict]] | None = None,
+    read_saved_plan: Callable[[], dict] | None = None, save_saved_plan: Callable[..., dict] | None = None,
 ) -> None:
     def require_scope(request: Request, response: Response, site_id: str, launch_id: str, *, starting=False):
         response.headers.update(_NO_STORE)
@@ -54,6 +55,23 @@ def install_persistent_unattended_routes(
         # failure is not a clean drain even when all native resources closed.
         response.status_code = {"pending": 202, "closed": 200, "failed": 503}[result]
         return {**binding, **snapshot()}
+
+    if read_saved_plan is not None and save_saved_plan is not None:
+        from netconsole.backend.v2_unattended_plan import parse_saved_unattended_write
+
+        @app.get(f"{_PATH}/plan")
+        def read_plan(request: Request, response: Response, site_id: str, launch_id: str) -> dict:
+            require_scope(request,response,site_id,launch_id)
+            return {**binding, **read_saved_plan()}
+
+        @app.put(f"{_PATH}/plan")
+        def save_plan(request: Request, response: Response, site_id: str, launch_id: str, payload: object=Body(...)) -> dict:
+            require_scope(request,response,site_id,launch_id)
+            try:
+                plan,expected,syslog_revision=parse_saved_unattended_write(payload)
+            except (ValueError,TypeError):
+                raise HTTPException(400,"select exact saved unattended configuration",headers=_NO_STORE) from None
+            return {**binding,**save_saved_plan(response,site_id,plan,expected,syslog_revision)}
 
     if start_plan is not None:
         @app.post(f"{_PATH}/start", status_code=202)

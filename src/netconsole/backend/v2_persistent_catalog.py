@@ -506,6 +506,7 @@ def open_v2_persistent_catalog(
         aggregate_heartbeat_selected = False
         runtime_heartbeat_request = Lock()
         runtime_heartbeat_stop_request = Lock()
+        runtime_plan_write = Lock()
 
         def aggregate_owns_quick_ping():
             # Caller holds quick_ping_scope_lock.  Only plans actually
@@ -1063,14 +1064,15 @@ def open_v2_persistent_catalog(
                 raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
             return write_session
 
-        def mutate(write_session, operation, *, device_metadata=False, organization_retirement=False):
-            if (device_metadata or organization_retirement) and write_session is not runtime_metadata:
+        def mutate(write_session, operation, *, device_metadata=False, organization_retirement=False, unattended_plan=False):
+            if (device_metadata or organization_retirement or unattended_plan) and write_session is not runtime_metadata:
                 raise HTTPException(403,"device metadata requires ordinary native runtime writer",headers=_NO_STORE)
             try:
                 if write_session is runtime_metadata:
                     owner = runtime_metadata.metadata_writer()
                     with owner.open(runtime=runtime_metadata) as session:
-                        return session.mutate(operation,device_metadata=device_metadata,organization_retirement=organization_retirement)
+                        return session.mutate(operation,device_metadata=device_metadata,organization_retirement=organization_retirement,
+                                              **({"unattended_plan":True} if unattended_plan else {}))
                 return write_session.mutate(operation)
             except (PersistentCatalogWriteBlocked, OSError, sqlite3.DatabaseError) as exc:
                 raise HTTPException(
@@ -2545,6 +2547,9 @@ def open_v2_persistent_catalog(
             if aggregate_start_lock.locked():
                 shutdown_error = "unattended aggregate request exit remains unconfirmed"
                 return "pending"
+            if runtime_plan_write.locked():
+                shutdown_error = "saved plan native Static write remains unconfirmed"
+                return "pending"
             if runtime_quick_ping_request.locked():
                 shutdown_error = "Quick Ping native request exit remains unconfirmed"
                 return "pending"
@@ -3073,7 +3078,7 @@ def open_v2_persistent_catalog(
             nonlocal aggregate_quick_ping_selected, aggregate_heartbeat_selected
             with quick_ping_scope_lock:
                 if (runtime_admission is None or quick_ping_stopping.is_set()
-                        or unattended_cycles.active or ((heartbeat is not None or heartbeat_targets) and (runtime_heartbeat_request.locked() or runtime_heartbeat_stop_request.locked()))
+                        or unattended_cycles.active or runtime_plan_write.locked() or ((heartbeat is not None or heartbeat_targets) and (runtime_heartbeat_request.locked() or runtime_heartbeat_stop_request.locked()))
                         or not aggregate_start_lock.acquire(blocking=False)):
                     raise HTTPException(409, "unattended start unavailable or already pending", headers=_NO_STORE)
                 aggregate_quick_ping_selected = bool(targets)
@@ -3412,10 +3417,67 @@ def open_v2_persistent_catalog(
             except (OSError,RuntimeError,ValueError,TypeError,sqlite3.DatabaseError):
                 raise HTTPException(503,"bounded live groups unavailable",headers=_NO_STORE) from None
 
+        def read_saved_unattended_plan():
+            from netconsole.backend.v2_unattended_plan import reviewed_unattended_plan
+            from netconsole.repositories.v2_persistent_unattended_plan import read_unattended_plan,unattended_plan_schema_present
+            try:
+                with runtime_metadata.hold_site() as (current,_,__),current.transaction_guard():
+                    return reviewed_unattended_plan(current,read_unattended_plan(current),
+                                                    schema_ready=unattended_plan_schema_present(current))
+            except (PermissionError,OSError,RuntimeError,ValueError,sqlite3.DatabaseError):
+                raise HTTPException(503,"saved unattended configuration unavailable",headers=_NO_STORE) from None
+
+        def save_saved_unattended_plan(response, site_id, plan, expected, syslog_revision):
+            from netconsole.backend.v2_unattended_plan import reviewed_unattended_plan
+            from netconsole.repositories.v2_persistent_unattended_plan import save_unattended_plan,read_unattended_plan,plan_digest
+            with quick_ping_scope_lock:
+                if (quick_ping_stopping.is_set() or aggregate_start_lock.locked() or unattended_cycles.active
+                        or (collection_scheduler is not None and (collection_scheduler.active_count or collection_scheduler.pending_count))
+                        or not runtime_plan_write.acquire(blocking=False)):
+                    raise HTTPException(409,"stop current unattended capture before saving its configuration",headers=_NO_STORE)
+            try:
+                writer=write_scope(site_id,response,metadata=True)
+                if writer is not runtime_metadata:
+                    raise HTTPException(403,"ordinary saved plan writer unavailable",headers=_NO_STORE)
+                def review_desired(current):
+                    desired=reviewed_unattended_plan(current,plan.repository_payload(current.site_id),schema_ready=True)["plan"]
+                    if any(row["state"]!="READY" for key in ("quick_ping_targets","heartbeat_targets") for row in desired[key]):
+                        raise ValueError("saved plan target unavailable")
+                    if plan.syslog:
+                        address,port,tcp,udp=read_native_syslog_listener_settings(current)
+                        if syslog_listener_revision(current.site_id,SyslogListenerConfig(address,port,tcp,udp))!=syslog_revision:
+                            raise ValueError("saved Syslog listener changed")
+                # Invalid scope/targets/config or a stale CAS cannot trigger
+                # the first explicit extension backup.
+                with runtime_metadata.hold_site() as (current,_,__),current.transaction_guard():
+                    previous=read_unattended_plan(current)
+                    if expected!=(None if previous is None else plan_digest(previous)):
+                        raise ValueError("saved unattended plan changed")
+                    review_desired(current)
+                def write(current):
+                    review_desired(current)
+                    return save_unattended_plan(current,plan.repository_payload(current.site_id),expected)
+                saved=mutate(writer,write,unattended_plan=True)
+                if saved!=plan.repository_payload(site.site_id):
+                    raise ValueError("saved plan commit differs")
+                result=read_saved_unattended_plan()
+                if (result["revision"]!=plan.revision(site.site_id) or not result["schema_ready"]
+                        or any(row["state"]!="READY" for key in ("quick_ping_targets","heartbeat_targets") for row in result["plan"][key])):
+                    raise ValueError("saved plan cold readback differs")
+                return result
+            except PermissionError:
+                raise HTTPException(403,"saved unattended configuration writer unavailable",headers=_NO_STORE) from None
+            except (ValueError,OSError,RuntimeError,sqlite3.DatabaseError):
+                raise HTTPException(409,"saved plan changed or current acquisition prevents safe configuration save; refresh",headers=_NO_STORE) from None
+            finally:
+                runtime_plan_write.release()
+
         install_persistent_unattended_routes(
             app, binding, lease_active=site.active, snapshot=unattended_snapshot, drain=probe_shutdown,
             tasks_snapshot=unattended_tasks_snapshot,
             start_plan=start_unattended_plan if runtime_admission is not None else None,
+            read_saved_plan=read_saved_unattended_plan if runtime_metadata is not None else None,
+            save_saved_plan=save_saved_unattended_plan if runtime_metadata is not None else None,
         )
         def product_probe_shutdown():
             signal_failures = signal_local_product_shutdowns()
