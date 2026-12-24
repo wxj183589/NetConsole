@@ -215,6 +215,13 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
         assert len(items) == 4 and {item["run_id"] for item in items} == set(run_ids) and not second.json()["has_more"]
         assert {item["message"] for item in items} == expected_messages
         assert len({(item["session_id"],item["raw_stream_id"],item["sequence"]) for item in items}) == 4
+        selected_run = client.get(endpoint, params=params | {"run_id":str(run_ids[0])}, headers=headers)
+        assert selected_run.status_code == 200
+        assert {item["run_id"] for item in selected_run.json()["items"]} == {run_ids[0]}
+        selected_session = client.get(endpoint, params=params | {"session_id":str(items[0]["session_id"])}, headers=headers)
+        assert selected_session.status_code == 200
+        assert {item["session_id"] for item in selected_session.json()["items"]} == {items[0]["session_id"]}
+        assert client.get(endpoint, params=params | {"run_id":"0"}, headers=headers).status_code == 400
         events={item["radio_event"]["event_type"]:item["radio_event"] for item in items}
         assert events["MESH_LINKUP"]["reported_rssi"]==25
         assert events["MESH_LINKDOWN"]["reason_code"]=="WEAK_RSSI_LOCAL"

@@ -211,7 +211,7 @@ _COPY_UNASSOCIATED_SCOPE = _COPY_UNASSOCIATED_IDENTITY + " AND received_ns>=? AN
 
 def read_stopped_copy_syslog_facts(site, *, device_id, address_id, received_from_ns,
                                   received_before_ns, after=None, limit=32, max_work=None,
-                                  transport="", keyword=""):
+                                  run_id=None, session_id=None, transport="", keyword=""):
     """One bounded committed mapped page; never reconstruct identities or read Raw."""
     require_id(device_id)
     require_id(address_id)
@@ -219,6 +219,7 @@ def read_stopped_copy_syslog_facts(site, *, device_id, address_id, received_from
         site, _COPY_SCOPE, (device_id, address_id),
         lambda row: row[-3:] == (device_id, address_id, "MAPPED"),
         received_from_ns, received_before_ns, after, limit, max_work=max_work,
+        run_id=run_id, session_id=session_id,
         transport=transport, keyword=keyword,
     )
 
@@ -237,7 +238,7 @@ def read_stopped_copy_unassociated_syslog_facts(site, *, source_ip, mapping_stat
 
 
 def _read_copy_syslog_scoped(site, scope, identity, matches, received_from_ns, received_before_ns, after, limit, *, max_work=None,
-                              transport="", keyword=""):
+                              run_id=None, session_id=None, transport="", keyword=""):
     if (type(received_from_ns) is not int or type(received_before_ns) is not int
             or not 0 <= received_from_ns < received_before_ns <= (1 << 63) - 1
             or received_before_ns - received_from_ns > 31 * 86_400 * 10**9
@@ -250,6 +251,12 @@ def _read_copy_syslog_scoped(site, scope, identity, matches, received_from_ns, r
     if not mapped_scope and (transport or keyword):
         raise ValueError("Syslog Facts filters require exact mapped device and address")
     identity_scope = _COPY_MAPPED_IDENTITY if mapped_scope else _COPY_UNASSOCIATED_IDENTITY
+    if run_id is not None:
+        identity_scope += " AND run_id=?"
+        identity = (*identity, require_id(run_id))
+    if session_id is not None:
+        identity_scope += " AND session_id=?"
+        identity = (*identity, require_id(session_id))
     # Bind literal text to instr (not LIKE wildcards or regex); matching is
     # case-sensitive, against the already committed parsed message only.
     if transport:

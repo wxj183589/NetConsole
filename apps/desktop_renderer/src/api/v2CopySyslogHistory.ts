@@ -82,6 +82,8 @@ function compare(a: bigint[], b: bigint[]) {
 export function assertMappedSyslogFact(row: MappedSyslogFact, selection: SyslogReplaySelection): void {
   assertCopySyslogObservation(row)
   if (integerQuickPingIdText(row.device_id) !== selection.deviceId || integerQuickPingIdText(row.address_id) !== selection.addressId
+      || (selection.runId !== undefined && integerQuickPingIdText(row.run_id) !== selection.runId)
+      || (selection.sessionId !== undefined && integerQuickPingIdText(row.session_id) !== selection.sessionId)
       || row.mapping_state !== 'MAPPED') throw new Error('Syslog 事实无效或映射不匹配')
 }
 function validRadioEvent(event: IntegerSyslogRadioEvent | null | undefined): boolean {
@@ -119,6 +121,7 @@ async function getVerifiedSyslogHistory(selection: SyslogReplaySelection, eviden
   const { after, limit = 32, signal } = options
   const from = syslogHistoryDateNs(selection.from), before = syslogHistoryDateNs(selection.before)
   if (selection.kind !== 'SYSLOG' || ![selection.siteId, selection.deviceId, selection.addressId].every(validIntegerId)
+    || ![selection.runId, selection.sessionId].every(value => value === undefined || validIntegerId(value))
     || !/^[0-9a-f]{32}$/.test(selection.launchId) || from >= before || before - from > 31n * 86_400_000_000_000n
     || !Number.isInteger(limit) || limit < 1 || limit > 64) throw new Error('副本 Syslog 查询范围无效')
   const transport=selection.transport ?? '', keyword=selection.keyword ?? ''
@@ -127,6 +130,8 @@ async function getVerifiedSyslogHistory(selection: SyslogReplaySelection, eviden
     || filtered&&evidence!=='ENROLLED_TASKS_RAW_FACTS_RECONCILED')throw new Error('Syslog 筛选范围无效')
   const params = new URLSearchParams({ site_id: selection.siteId, requested_launch_id: selection.launchId,
     device_id: selection.deviceId, address_id: selection.addressId, received_from_ns: String(from), received_before_ns: String(before), limit: String(limit) })
+  if (selection.runId !== undefined) params.set('run_id', selection.runId)
+  if (selection.sessionId !== undefined) params.set('session_id', selection.sessionId)
   if(transport)params.set('transport',transport)
   if(keyword)params.set('keyword',keyword)
   let previous = after ? cursorKey(after, from, before) : undefined
@@ -139,6 +144,8 @@ async function getVerifiedSyslogHistory(selection: SyslogReplaySelection, eviden
   signal?.throwIfAborted()
   if (!page || page.model !== 'netconsole-v2-integer' || page.schema_version !== 1 || integerQuickPingIdText(page.site_id) !== selection.siteId || page.launch_id !== selection.launchId
     || integerQuickPingIdText(page.device_id) !== selection.deviceId || integerQuickPingIdText(page.address_id) !== selection.addressId
+    || (page.run_id === undefined ? undefined : integerQuickPingIdText(page.run_id)) !== selection.runId
+    || (page.session_id === undefined ? undefined : integerQuickPingIdText(page.session_id)) !== selection.sessionId
     || page.received_from_ns !== String(from) || page.received_before_ns !== String(before) || page.evidence !== evidence || page.coverage !== 'MAPPED_COMMITTED_FACTS_ONLY'
     || !Array.isArray(page.items) || page.items.length > limit || typeof page.has_more !== 'boolean'
     || (filtered ? page.filter?.transport!==transport||page.filter?.keyword!==keyword : page.filter!==undefined)) throw new Error('副本 Syslog 历史范围或证据不匹配')
