@@ -509,6 +509,34 @@ describe('JobCenterView V2 product integration', () => {
     wrapper.unmount()
   })
 
+  it('shows verified original LLDP neighbors with no historical Static association inference',async()=>{
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    await flushPromises()
+    const row={session_id:29,task_id:28,operation:'SWITCH_LLDP',state:'COMPLETED',device_id:11,address_id:22,role:'BACKUP',
+      device_name:'历史交换机',current_address:'127.0.0.1',admitted_at_ns:100,completed_at_ns:200,outcome:'OBSERVED',fact_count:1,raw_receipt_sha256:'a'.repeat(64),
+      quick_ping_fact_evidence:null,first_probe_received_at:null,last_probe_received_at:null}
+    const list={site_id:scope.siteId,launch_id:scope.launchId,items:[row],next_cursor:null,unknown_time_count:0}
+    const exact={site_id:scope.siteId,launch_id:scope.launchId,task_id:28,session_id:29,device_id:11,address_id:22,role:'BACKUP',observed_at_ns:200,
+      receipt_sha256:row.raw_receipt_sha256,captured_address:'192.0.2.82',vendor:'ZTE',evidence:'NATIVE_RAW_REPARSED_TERMINAL_NEIGHBORS',
+      items:[{local_interface:'xgei-0/1/1/2',neighbor_sysname:'REPORTED-NEIGHBOR',neighbor_interface:null,neighbor_ip:'192.0.2.27'}]}
+    mocks.apiRequest.mockResolvedValueOnce(list).mockResolvedValueOnce(exact).mockResolvedValueOnce({...exact,evidence:'NATIVE_RAW_REPARSED_COMMITTED_FACTS'})
+    const history=wrapper.get('[data-testid="v2-task-history"]')
+    await history.get('[data-testid="v2-task-history-query"]').trigger('click');await flushPromises()
+    await history.get('[data-testid="v2-task-switch-lldp-neighbors"]').trigger('click');await flushPromises()
+    const sent=new URL(mocks.apiRequest.mock.calls[1][0],'http://localhost')
+    expect(sent.pathname).toBe('/api/v2/integer/tasks/history/28/switch-lldp-neighbors')
+    expect(sent.searchParams.get('session_id')).toBe('29')
+    const details=history.get('[data-testid="v2-task-switch-lldp-detail"]')
+    expect(details.text()).toContain('REPORTED-NEIGHBOR')
+    expect(details.text()).toContain('192.0.2.27')
+    expect(details.text()).toContain('未报告')
+    expect(details.text()).toContain('不使用当前邻居')
+    await history.get('[data-testid="v2-task-switch-lldp-neighbors"]').trigger('click');await flushPromises()
+    expect(history.find('[data-testid="v2-task-switch-lldp-detail"]').exists()).toBe(false)
+    expect(history.text()).toContain('LLDP 原始邻居无法核实')
+    wrapper.unmount()
+  })
+
   it('accepts local calendar time with explicit task/probe semantics and preserves unknown counts', async () => {
     const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
     await flushPromises()
