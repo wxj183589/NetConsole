@@ -374,9 +374,8 @@ class IntegerSyslogIngress:
                     listeners = bind_integer_test_ephemeral_syslog_listeners(**callbacks)
                 else:
                     listeners = bind_syslog_listeners(config, **callbacks)
-                if listeners.tcp is not None:
-                    # Keep this isolated owner bounded without changing shared framing.
-                    listeners.tcp.request_timeout = _RECEIVE_TIMEOUT_SECONDS
+                # TCP transport owns its idle timeout. The short accept-loop
+                # poll below is not a per-client framing/receive deadline.
                 if listeners.tcp is None and listeners.udp is None:
                     reason = self._listener_unavailable_reason(listeners)
                     self._fail_closed(reason)
@@ -535,11 +534,8 @@ class IntegerSyslogIngress:
     def _close_listeners(listeners: BoundSyslogListeners) -> tuple[Thread, ...]:
         handler_threads: tuple[Thread, ...] = ()
         if listeners.tcp is not None:
-            for client in tuple(getattr(listeners.tcp, "_clients", ())):
-                try:
-                    client.settimeout(_RECEIVE_TIMEOUT_SECONDS)
-                except OSError:
-                    pass
+            # server_close interrupts tracked client sockets directly; do not
+            # race the framing workers by rewriting their receive timeout.
             active_threads = getattr(listeners.tcp, "_threads", ())
             if isinstance(active_threads, list):
                 handler_threads = tuple(
