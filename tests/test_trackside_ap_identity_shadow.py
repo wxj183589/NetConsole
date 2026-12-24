@@ -271,8 +271,11 @@ def test_snapshot_and_compatibility_job_append_shadow_after_old_rows(
     )
 
     assert snapshot.rows == ()
-    assert snapshot.identity_shadow["available"] is True
+    # Business snapshots no longer compute the diagnostics shadow (N18);
+    # the compatibility job still attaches it on demand.
+    assert snapshot.identity_shadow["available"] is False
     assert snapshot.identity_shadow["total"] == 0
+    assert "未在业务快照加载中计算" in snapshot.identity_shadow["warnings"][0]
     assert job.ok is True
     assert job.result["row_count"] == 0
     assert "rows" not in job.result
@@ -306,11 +309,34 @@ def test_aggregate_shadow_failure_does_not_change_rows_or_finished(
     )
 
     assert snapshot.rows == ()
+    # Snapshot loads no longer invoke the shadow service at all, so its
+    # failure cannot affect them; the job path still degrades gracefully.
     assert snapshot.identity_shadow["available"] is False
+    assert "未在业务快照加载中计算" in snapshot.identity_shadow["warnings"][0]
     assert job.ok is True
     assert job.result["row_count"] == 0
     assert "rows" not in job.result
     assert job.result["identity_shadow"]["available"] is False
+
+
+def test_snapshot_load_never_calls_shadow_rows(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    database = _database(tmp_path)
+    calls: list[object] = []
+
+    def record(*_args, **_kwargs):
+        calls.append(object())
+        raise RuntimeError("shadow must not run during snapshot loads")
+
+    monkeypatch.setattr(TracksideApIdentityShadowService, "shadow_rows", record)
+    snapshot = load_trackside_ap_business_snapshot(
+        DeviceRepository(database), "demo", 1
+    )
+
+    assert calls == []
+    assert snapshot.identity_shadow["available"] is False
 
 
 def test_trackside_refresh_terminal_payload_omits_business_rows(

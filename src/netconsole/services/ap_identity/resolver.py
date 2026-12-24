@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 
 from .models import (
     ApIdentityCandidate,
@@ -8,7 +8,6 @@ from .models import (
     ApMatchResult,
     ApMatchStatus,
     ApObservation,
-    CanonicalApRadioIdentity,
 )
 from .normalizers import normalize_ap_name, normalize_identifier, normalize_mac, normalize_mileage
 
@@ -17,13 +16,112 @@ PEER_MAC_DUPLICATE_WARNING = "peer_mac 与 peer_radio_mac 规范化后重复"
 PEER_AP_MAC_FALLBACK_WARNING = "peer observation 仅命中 AP MAC，未发现显式 Radio/BSSID 映射"
 
 
+class _CandidateIndex:
+    """Dictionary lookups for every resolver strategy key space.
+
+    Built once per candidate collection so matching N observations against
+    N candidates stays linear instead of rescanning every candidate for
+    every strategy (the shadow adapters resolve one observation per row).
+    Candidate order within each key list preserves the input order, and a
+    candidate appears at most once per key, mirroring the previous scans.
+    """
+
+    __slots__ = (
+        "by_ac_ap_id",
+        "by_ac_ap_mac",
+        "by_ac_ap_name",
+        "by_ap_mac",
+        "by_ap_name",
+        "by_ap_uuid",
+        "by_bssid",
+        "by_peer_radio",
+        "by_radio_mac",
+    )
+
+    def __init__(self, candidates: tuple[ApIdentityCandidate, ...]) -> None:
+        self.by_ap_uuid: dict[str, list[ApIdentityCandidate]] = {}
+        self.by_ac_ap_id: dict[str, list[ApIdentityCandidate]] = {}
+        self.by_ac_ap_mac: dict[str, list[ApIdentityCandidate]] = {}
+        self.by_ap_mac: dict[str, list[ApIdentityCandidate]] = {}
+        self.by_radio_mac: dict[str, list[ApIdentityCandidate]] = {}
+        self.by_bssid: dict[str, list[ApIdentityCandidate]] = {}
+        self.by_peer_radio: dict[str, list[ApIdentityCandidate]] = {}
+        self.by_ac_ap_name: dict[str, list[ApIdentityCandidate]] = {}
+        self.by_ap_name: dict[str, list[ApIdentityCandidate]] = {}
+        for candidate in candidates:
+            identity = candidate.identity
+            ac_key = _key(identity.ac_uuid)
+            _add(self.by_ap_uuid, _key(identity.ap_uuid), candidate)
+            ap_id_key = _key(identity.ap_id)
+            if ac_key and ap_id_key:
+                _add(self.by_ac_ap_id, f"{ac_key}:{ap_id_key}", candidate)
+            ap_mac_key = normalize_mac(identity.ap_mac)
+            if ac_key and ap_mac_key:
+                _add(self.by_ac_ap_mac, f"{ac_key}:{ap_mac_key}", candidate)
+            _add(self.by_ap_mac, ap_mac_key, candidate)
+            name_key = _name_key(identity.ap_name)
+            if ac_key and name_key:
+                _add(self.by_ac_ap_name, f"{ac_key}:{name_key}", candidate)
+            _add(self.by_ap_name, name_key, candidate)
+            radio_mac_values: set[str] = set()
+            bssid_values: set[str] = set()
+            peer_values: set[str] = set()
+            for radio in candidate.radios:
+                radio_mac = normalize_mac(radio.radio_mac)
+                bssid = normalize_mac(radio.bssid)
+                bbssid = normalize_mac(radio.bbssid)
+                if radio_mac:
+                    radio_mac_values.add(radio_mac)
+                if bssid:
+                    bssid_values.add(bssid)
+                if bbssid:
+                    bssid_values.add(bbssid)
+                peer_values.update(value for value in (radio_mac, bssid, bbssid) if value)
+            for value in radio_mac_values:
+                _add(self.by_radio_mac, value, candidate)
+            for value in bssid_values:
+                _add(self.by_bssid, value, candidate)
+            for value in peer_values:
+                _add(self.by_peer_radio, value, candidate)
+
+
+def _add(index: dict[str, list[ApIdentityCandidate]], key: str | None, candidate: ApIdentityCandidate) -> None:
+    if key:
+        index.setdefault(key, []).append(candidate)
+
+
+def _lookup(
+    index: dict[str, list[ApIdentityCandidate]],
+    field: str,
+    observation_value: str | None,
+    confidence: int,
+    reason: str,
+):
+    if not observation_value:
+        return (), ()
+    matched = tuple(index.get(observation_value, ()))
+    evidence = tuple(
+        ApMatchEvidence(field, observation_value, observation_value, confidence, reason)
+        for _candidate in matched
+    )
+    return matched, evidence
+
+
 class ApIdentityResolver:
+    def __init__(self) -> None:
+        # Single-entry identity cache: shadow adapters resolve many
+        # observations against the same immutable candidates tuple, so the
+        # index is built once and reused until a different tuple arrives.
+        # The strong reference prevents id reuse while entries are cached.
+        self._cached_candidates: tuple[ApIdentityCandidate, ...] | None = None
+        self._cached_index: _CandidateIndex | None = None
+
     def resolve(
         self,
         observation: ApObservation,
         candidates: Sequence[ApIdentityCandidate],
     ) -> ApMatchResult:
-        candidate_rows = tuple(candidates)
+        index = self._index_for(candidates)
         base_evidence, warnings = _observation_warnings(observation)
         strategies = (
             self._match_ap_uuid,
@@ -37,15 +135,12 @@ class ApIdentityResolver:
             self._match_ap_name,
         )
         for strategy in strategies:
-            matched, evidence = strategy(observation, candidate_rows)
+            matched, evidence = strategy(observation, index)
             if not matched:
                 continue
             return _result_for_matches(matched, (*base_evidence, *evidence), warnings, observation)
 
-        peer_candidates, peer_evidence = self._peer_ap_mac_fallback(
-            observation,
-            candidate_rows,
-        )
+        peer_candidates, peer_evidence = self._peer_ap_mac_fallback(observation, index)
         if peer_candidates:
             return ApMatchResult(
                 status=ApMatchStatus.UNRESOLVED,
@@ -55,88 +150,64 @@ class ApIdentityResolver:
             )
         return ApMatchResult(status=ApMatchStatus.UNRESOLVED, evidence=base_evidence, warnings=warnings)
 
-    @staticmethod
-    def _match_ap_uuid(observation: ApObservation, candidates: tuple[ApIdentityCandidate, ...]):
-        value = _key(observation.ap_uuid)
-        return _identity_matches(candidates, "ap_uuid", value, lambda item: _key(item.identity.ap_uuid), 100, "ap_uuid 精确匹配")
+    def _index_for(self, candidates: Sequence[ApIdentityCandidate]) -> _CandidateIndex:
+        if not isinstance(candidates, tuple):
+            return _CandidateIndex(tuple(candidates))
+        if candidates is self._cached_candidates and self._cached_index is not None:
+            return self._cached_index
+        index = _CandidateIndex(candidates)
+        self._cached_candidates = candidates
+        self._cached_index = index
+        return index
 
     @staticmethod
-    def _match_scoped_ap_id(observation: ApObservation, candidates: tuple[ApIdentityCandidate, ...]):
+    def _match_ap_uuid(observation: ApObservation, index: _CandidateIndex):
+        return _lookup(index.by_ap_uuid, "ap_uuid", _key(observation.ap_uuid), 100, "ap_uuid 精确匹配")
+
+    @staticmethod
+    def _match_scoped_ap_id(observation: ApObservation, index: _CandidateIndex):
         ac_uuid = _key(observation.ac_uuid)
         ap_id = _key(observation.ap_id)
-        if not ac_uuid or not ap_id:
-            return (), ()
-        return _matches(
-            candidates,
-            "ac_uuid+ap_id",
-            f"{ac_uuid}:{ap_id}",
-            lambda item: f"{_key(item.identity.ac_uuid)}:{_key(item.identity.ap_id)}" if _key(item.identity.ac_uuid) and _key(item.identity.ap_id) else None,
-            98,
-            "AC 作用域内 APID 精确匹配",
-        )
+        key = f"{ac_uuid}:{ap_id}" if ac_uuid and ap_id else None
+        return _lookup(index.by_ac_ap_id, "ac_uuid+ap_id", key, 98, "AC 作用域内 APID 精确匹配")
 
     @staticmethod
-    def _match_scoped_ap_mac(observation: ApObservation, candidates: tuple[ApIdentityCandidate, ...]):
+    def _match_scoped_ap_mac(observation: ApObservation, index: _CandidateIndex):
         ac_uuid = _key(observation.ac_uuid)
         ap_mac = normalize_mac(observation.ap_mac)
-        if not ac_uuid or not ap_mac:
-            return (), ()
-        return _matches(
-            candidates,
-            "ac_uuid+ap_mac",
-            f"{ac_uuid}:{ap_mac}",
-            lambda item: f"{_key(item.identity.ac_uuid)}:{normalize_mac(item.identity.ap_mac)}" if _key(item.identity.ac_uuid) and normalize_mac(item.identity.ap_mac) else None,
-            96,
-            "AC 作用域内 AP MAC 精确匹配",
-        )
+        key = f"{ac_uuid}:{ap_mac}" if ac_uuid and ap_mac else None
+        return _lookup(index.by_ac_ap_mac, "ac_uuid+ap_mac", key, 96, "AC 作用域内 AP MAC 精确匹配")
 
     @staticmethod
-    def _match_ap_mac(observation: ApObservation, candidates: tuple[ApIdentityCandidate, ...]):
-        return _identity_matches(candidates, "ap_mac", normalize_mac(observation.ap_mac), lambda item: normalize_mac(item.identity.ap_mac), 92, "AP MAC 精确匹配")
+    def _match_ap_mac(observation: ApObservation, index: _CandidateIndex):
+        return _lookup(index.by_ap_mac, "ap_mac", normalize_mac(observation.ap_mac), 92, "AP MAC 精确匹配")
 
     @staticmethod
-    def _match_scoped_ap_name(observation: ApObservation, candidates: tuple[ApIdentityCandidate, ...]):
+    def _match_scoped_ap_name(observation: ApObservation, index: _CandidateIndex):
         ac_uuid = _key(observation.ac_uuid)
         ap_name = _name_key(observation.ap_name)
-        if not ac_uuid or not ap_name:
-            return (), ()
-        return _matches(
-            candidates,
-            "ac_uuid+ap_name",
-            f"{ac_uuid}:{ap_name}",
-            lambda item: f"{_key(item.identity.ac_uuid)}:{_name_key(item.identity.ap_name)}" if _key(item.identity.ac_uuid) and _name_key(item.identity.ap_name) else None,
-            85,
-            "AC 作用域内 AP 名称精确匹配",
-        )
+        key = f"{ac_uuid}:{ap_name}" if ac_uuid and ap_name else None
+        return _lookup(index.by_ac_ap_name, "ac_uuid+ap_name", key, 85, "AC 作用域内 AP 名称精确匹配")
 
     @staticmethod
-    def _match_ap_name(observation: ApObservation, candidates: tuple[ApIdentityCandidate, ...]):
-        return _identity_matches(candidates, "ap_name", _name_key(observation.ap_name), lambda item: _name_key(item.identity.ap_name), 75, "AP 名称精确匹配")
+    def _match_ap_name(observation: ApObservation, index: _CandidateIndex):
+        return _lookup(index.by_ap_name, "ap_name", _name_key(observation.ap_name), 75, "AP 名称精确匹配")
 
     @staticmethod
-    def _match_radio_mac(observation: ApObservation, candidates: tuple[ApIdentityCandidate, ...]):
-        return _radio_matches(candidates, "radio_mac", normalize_mac(observation.radio_mac), lambda radio: (normalize_mac(radio.radio_mac),), 90, "显式 Radio MAC 映射")
+    def _match_radio_mac(observation: ApObservation, index: _CandidateIndex):
+        return _lookup(index.by_radio_mac, "radio_mac", normalize_mac(observation.radio_mac), 90, "显式 Radio MAC 映射")
 
     @staticmethod
-    def _match_bssid(observation: ApObservation, candidates: tuple[ApIdentityCandidate, ...]):
-        return _radio_matches(
-            candidates,
-            "bssid",
-            normalize_mac(observation.bssid),
-            lambda radio: (normalize_mac(radio.bssid), normalize_mac(radio.bbssid)),
-            90,
-            "显式 BSSID/BBSSID 映射",
-        )
+    def _match_bssid(observation: ApObservation, index: _CandidateIndex):
+        return _lookup(index.by_bssid, "bssid", normalize_mac(observation.bssid), 90, "显式 BSSID/BBSSID 映射")
 
     @staticmethod
-    def _match_peer_radio(observation: ApObservation, candidates: tuple[ApIdentityCandidate, ...]):
+    def _match_peer_radio(observation: ApObservation, index: _CandidateIndex):
         for field, value in (("peer_radio_mac", observation.peer_radio_mac), ("peer_mac", observation.peer_mac)):
-            normalized = normalize_mac(value)
-            matched, evidence = _radio_matches(
-                candidates,
+            matched, evidence = _lookup(
+                index.by_peer_radio,
                 field,
-                normalized,
-                lambda radio: (normalize_mac(radio.radio_mac), normalize_mac(radio.bssid), normalize_mac(radio.bbssid)),
+                normalize_mac(value),
                 80,
                 "Peer observation 命中显式 Radio/BSSID 映射",
             )
@@ -145,20 +216,19 @@ class ApIdentityResolver:
         return (), ()
 
     @staticmethod
-    def _peer_ap_mac_fallback(observation: ApObservation, candidates: tuple[ApIdentityCandidate, ...]):
+    def _peer_ap_mac_fallback(observation: ApObservation, index: _CandidateIndex):
         for field, value in (("peer_radio_mac", observation.peer_radio_mac), ("peer_mac", observation.peer_mac)):
-            normalized = normalize_mac(value)
-            matched, evidence = _identity_matches(
-                candidates,
+            matched, evidence = _lookup(
+                index.by_ap_mac,
                 field,
-                normalized,
-                lambda item: normalize_mac(item.identity.ap_mac),
+                normalize_mac(value),
                 55,
                 "Peer observation 低置信命中 AP MAC",
             )
             if matched:
                 return matched, evidence
         return (), ()
+
 
 def _result_for_matches(
     matches: tuple[ApIdentityCandidate, ...],
@@ -176,57 +246,6 @@ def _result_for_matches(
         evidence=(*evidence, *_location_evidence(observation, candidate)),
         warnings=warnings,
     )
-
-
-def _identity_matches(
-    candidates: tuple[ApIdentityCandidate, ...],
-    field: str,
-    observation_value: str | None,
-    candidate_value: Callable[[ApIdentityCandidate], str | None],
-    confidence: int,
-    reason: str,
-):
-    return _matches(candidates, field, observation_value, candidate_value, confidence, reason)
-
-
-def _radio_matches(
-    candidates: tuple[ApIdentityCandidate, ...],
-    field: str,
-    observation_value: str | None,
-    radio_values: Callable[[CanonicalApRadioIdentity], tuple[str | None, ...]],
-    confidence: int,
-    reason: str,
-):
-    if not observation_value:
-        return (), ()
-    matched = tuple(
-        candidate
-        for candidate in candidates
-        if any(observation_value in {value for value in radio_values(radio) if value} for radio in candidate.radios)
-    )
-    evidence = tuple(
-        ApMatchEvidence(field, observation_value, observation_value, confidence, reason)
-        for _candidate in matched
-    )
-    return matched, evidence
-
-
-def _matches(
-    candidates: tuple[ApIdentityCandidate, ...],
-    field: str,
-    observation_value: str | None,
-    candidate_value: Callable[[ApIdentityCandidate], str | None],
-    confidence: int,
-    reason: str,
-):
-    if not observation_value:
-        return (), ()
-    matched = tuple(candidate for candidate in candidates if candidate_value(candidate) == observation_value)
-    evidence = tuple(
-        ApMatchEvidence(field, observation_value, candidate_value(candidate) or "", confidence, reason)
-        for candidate in matched
-    )
-    return matched, evidence
 
 
 def _location_evidence(observation: ApObservation, candidate: ApIdentityCandidate) -> tuple[ApMatchEvidence, ...]:

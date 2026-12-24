@@ -265,6 +265,76 @@ def test_duplicate_peer_and_peer_radio_mac_records_warning_without_dropping_obse
     assert observation.peer_mac == "AA-BB-CC-DD-EE-FF"
 
 
+def test_resolver_index_cache_never_serves_stale_candidates():
+    first = candidate(ap_uuid="ap-1", ap_mac="aa:bb:cc:dd:ee:01")
+    second = candidate(ap_uuid="ap-2", ap_mac="aa:bb:cc:dd:ee:02")
+    resolver = ApIdentityResolver()
+    observation = ApObservation(ap_mac="aa:bb:cc:dd:ee:02")
+
+    # Lists are re-indexed per call; tuples reuse the cached index until a
+    # different tuple object arrives. Results must follow the candidates
+    # actually passed in every case.
+    assert resolver.resolve(observation, [first]).status is ApMatchStatus.UNRESOLVED
+    assert resolver.resolve(observation, (first, second)).candidate is second
+    assert resolver.resolve(observation, (first,)).status is ApMatchStatus.UNRESOLVED
+    assert resolver.resolve(observation, (first, second)).candidate is second
+
+
+def test_radio_index_counts_each_candidate_once_per_value():
+    doubled = candidate(
+        ap_uuid="ap-1",
+        radios=(
+            CanonicalApRadioIdentity(radio_id=1, radio_mac="aa:bb:cc:dd:ee:01", bssid="aa:bb:cc:dd:ee:09"),
+            CanonicalApRadioIdentity(radio_id=2, radio_mac="AA-BB-CC-DD-EE-01", bbssid="aa:bb:cc:dd:ee:09"),
+        ),
+    )
+    other = candidate(
+        ap_uuid="ap-2",
+        radios=(CanonicalApRadioIdentity(radio_id=1, bssid="aa:bb:cc:dd:ee:09"),),
+    )
+    resolver = ApIdentityResolver()
+
+    matched = resolver.resolve(ApObservation(radio_mac="aabb.ccdd.ee01"), (doubled,))
+    ambiguous = resolver.resolve(ApObservation(bssid="aa:bb:cc:dd:ee:09"), (doubled, other))
+
+    assert matched.status is ApMatchStatus.MATCHED
+    assert matched.candidate is doubled
+    assert ambiguous.status is ApMatchStatus.AMBIGUOUS
+    assert ambiguous.candidates == (doubled, other)
+
+
+def test_resolver_stays_linear_when_many_observations_share_one_candidate_set():
+    import time
+
+    candidates = tuple(
+        candidate(
+            ap_uuid=f"ap-{index}",
+            ap_id=str(index),
+            ap_mac=f"aa:bb:cc:{index >> 8:02x}:{index & 0xFF:02x}:00",
+            ap_name=f"AP-{index}",
+            ac_uuid="ac-1",
+        )
+        for index in range(3000)
+    )
+    observations = [
+        ApObservation(ap_mac=f"aa-bb-cc-{index >> 8:02x}-{index & 0xFF:02x}-00", ac_uuid="ac-1")
+        for index in range(3000)
+    ]
+    resolver = ApIdentityResolver()
+
+    started = time.perf_counter()
+    matched = sum(
+        resolver.resolve(observation, candidates).status is ApMatchStatus.MATCHED
+        for observation in observations
+    )
+    elapsed = time.perf_counter() - started
+
+    assert matched == 3000
+    # Indexed resolution takes well under a second; the previous per-row
+    # candidate scans needed tens of seconds at this scale.
+    assert elapsed < 10.0
+
+
 def test_location_fields_add_evidence_but_cannot_select_an_ap():
     location = CanonicalApLocation(site="Site-A", station=None, section="Section-A", mileage="ZDK1+020")
     ap = candidate(ap_uuid="ap-1", location=location)

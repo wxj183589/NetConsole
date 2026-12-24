@@ -57,8 +57,7 @@ from netconsole.services.trackside_ap_business import (
     normalize_trackside_ap_business_row,
 )
 from netconsole.services.rail_transit.trackside_ap_identity_shadow import (
-    TracksideApIdentityShadowService,
-    unavailable_trackside_identity_shadow,
+    not_collected_trackside_identity_shadow,
 )
 from netconsole.services.rail_transit.effective_trackside_ap_scope import (
     configured_maintenance_device_ids,
@@ -711,10 +710,10 @@ def _load_trackside_ap_business_snapshot_once(
         rows,
         planned_ap_total=scope.planned_ap_total,
     )
-    try:
-        identity_shadow = TracksideApIdentityShadowService().shadow_rows(rows, fit_ap_resource_rows).to_payload()
-    except Exception as exc:
-        identity_shadow = unavailable_trackside_identity_shadow(len(rows), exc)
+    # The identity shadow is a diagnostics-only comparison; the business
+    # snapshot never consumes it (the rows API embeds it unread), so loads
+    # must not pay its cost. Job handlers compute it on demand instead.
+    identity_shadow = not_collected_trackside_identity_shadow(len(rows))
     build_ms = int((perf_counter() - build_start) * 1000)
     row_count = len(rows)
     empty_reason = ""

@@ -11,7 +11,7 @@
 | N01 | P0 | 已复现 · 本分支已修复 | 停止超过约 3 s（关闭应用约 2 s）即强杀 Worker，当前 AC 的全部结果丢失 | F02/F09 |
 | N02 | P1 | 已复现 · 本分支已修复 | 失败 AP 过多时终态帧超过 1 MiB，任务被判为协议损坏 | 新 |
 | N16/N04 | P1 | 已复现 · 本分支已修复 | 缺索引 + 逐 AP 全表扫描，读放大随规模平方增长 | F08 |
-| N18 | P1 | 已复现 | 轨旁快照计算前端从不使用的 O(N²) `identity_shadow` | 新 |
+| N18 | P1 | 已复现 · 本分支已修复 | 轨旁快照计算前端从不使用的 O(N²) `identity_shadow` | 新 |
 | N08 | P2 | 已复现 | Raw 归档每次保存都在全局锁内解析全部历史清单 | F01/F03 |
 | N05 | P2 | 已复现 | 每 AP 约 3 个事件，每个事件一次读 + 一次写事务 | F05 |
 | N06 | P2 | 已复现 | `/ws/tasks` 重复推送事件 | F06/F07 |
@@ -189,7 +189,7 @@ AOCI 索引中 `ap_identity_repository.py` 条目仍写“漂移即整体失败�
 
 ---
 
-## N18 · P1 · 已复现：业务快照计算无人使用的 O(N²) `identity_shadow`
+## N18 · P1 · 已复现 · 本分支已修复：业务快照计算无人使用的 O(N²) `identity_shadow`
 
 **位置**：`services/trackside_ap_export_service.py:715` 每次生成快照都调用 `TracksideApIdentityShadowService().shadow_rows`；其解析器对每一行线性扫描全部候选（`services/ap_identity/resolver.py:58`、`:224`）。5000 AP 即 2500 万次比较。
 
@@ -205,6 +205,14 @@ AOCI 索引中 `ap_identity_repository.py` 条目仍写“漂移即整体失败�
 `/rows` 响应中 `identity_shadow` 不分页（2000 AP 时 2.2/2.85 MB；5000 AP 时 5.5/6.1 MB），Renderer 只声明了类型，**从不读取**。任务结束后页面必然触发一次冷加载：5000 AP 经真实接口实测首次 19–20 s、数据变化后约 18 s（缓存命中约 1.3 s），Backend 峰值 RSS 约 700–750 MB；索引对这条路径没有帮助。
 
 **建议**：业务接口不再计算（诊断页按需单独计算）；若必须保留，按 `ap_uuid`/MAC 建字典索引。同时给 `unmatched_online_items`（0.42 MB，不分页）设上限。
+
+**正式修复（本分支）**：
+
+- 快照加载不再计算 shadow：`trackside_ap_export_service` 删除 `shadow_rows` 调用（含其 try/except），改填 `not_collected_trackside_identity_shadow(total)` 轻量标记（`available=False` + 说明 warning，载荷键与原报告一致）。`/rows` 响应随之去掉 5000 AP 时约 5.5 MB 的 unread 载荷，冷加载省去 shadow 的全部计算（调查机实测 5000 AP 约 8.4 s）。
+- 解析器字典索引：`ApIdentityResolver` 改为按 9 个策略键空间建索引（ap_uuid、AC 作用域 ap_id/MAC/name、ap_mac、radio_mac、bssid、peer radio），策略顺序、置信度、证据与 ambiguous 语义逐字保留；对同一不可变 candidates 元组用单条目身份缓存复用索引，各 shadow 适配器的逐行循环由 O(N²) 降为 O(N)。本机合成基准（5000×5000）：180.31 s → 0.17 s。
+- `unmatched_online_items` 复核：行 DTO 已截断 200 条、OnlineStatusDTO 置空并有专用分页端点、导出工作簿全量属设计内行为，无需再改。
+
+**验证证据**：`test_ap_identity.py` 46 个既有测试原样通过（归一化/作用域/冲突语义不变式）；新增索引缓存切换、Radio 去重/歧义、3000×3000 线性冒烟与「快照加载绝不调用 shadow_rows」共 4 个测试；消费者集合（trackside web/snapshot/statistics/export、AC 身份适配器、光衰 shadow、Mesh shadow、诊断摘要、架构边界共 12 文件）275 通过 / 1 失败，唯一失败为基线同样复现的 Linux 工具平台环境问题；变更文件 Ruff 较基线少 1 条（删除的 BLE001）。
 
 ---
 

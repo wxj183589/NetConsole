@@ -266,6 +266,22 @@ def unavailable_trackside_identity_shadow(total: int, exc: Exception) -> dict[st
     ).to_payload()
 
 
+def not_collected_trackside_identity_shadow(total: int) -> dict[str, object]:
+    """Snapshot marker: business snapshot loads never compute the shadow.
+
+    The report used to be calculated on every snapshot load (quadratic in
+    AP count) and embedded unpaginated in the rows response, although no
+    consumer reads it. Diagnosis summaries are produced on demand by the
+    job handlers instead (see legacy_tasks / ac_jobs shadow payloads).
+    """
+
+    return TracksideIdentityShadowReport(
+        available=False,
+        total=total,
+        warnings=("identity shadow 未在业务快照加载中计算；诊断摘要由任务按需生成",),
+    ).to_payload()
+
+
 def _observation(row: Mapping[str, object], *, source: str) -> ApObservation:
     return ApObservation(
         ap_uuid=_text(row.get("ap_uuid")),
