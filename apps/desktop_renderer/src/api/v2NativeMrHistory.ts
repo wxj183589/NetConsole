@@ -102,17 +102,18 @@ export async function getNativeMeshExactRaw(target:ExactMeshResultTarget,expecte
   return new Uint8Array(payload)
 }
 interface MrPage {site_id:string|number;launch_id:string;device_id:string|number;address_id:string|number;role:string;operation:string;from_ns:string;before_ns:string;evidence:string;items:MrCommand[];has_more:boolean;next_cursor:MrHistoryCursor|null}
-export async function getNativeMrHistory(target:MrHistoryTarget,{after,signal,operation='MR_MESH_LINK',peer=false}:{after?:MrHistoryCursor;signal:AbortSignal;operation?:'MR_MESH_LINK'|'AC_MESH_LINK';peer?:boolean}):Promise<MrPage>{
+export async function getNativeMrHistory(target:MrHistoryTarget,{after,signal,operation='MR_MESH_LINK',peer=false,limit=4}:{after?:MrHistoryCursor;signal:AbortSignal;operation?:'MR_MESH_LINK'|'AC_MESH_LINK';peer?:boolean;limit?:number}):Promise<MrPage>{
   const from=syslogHistoryDateNs(target.from),before=syslogHistoryDateNs(target.before)
   const params=new URLSearchParams({site_id:target.siteId,requested_launch_id:target.launchId,device_id:target.deviceId,address_id:target.addressId,
     role:target.role,from_ns:String(from),before_ns:String(before)})
-  if(!peer)params.set('limit','4')
+  if(!Number.isSafeInteger(limit)||limit<1||limit>8||peer&&limit!==4)throw Error('MR 历史每页范围无效')
+  if(!peer)params.set('limit',String(limit))
   if(after){params.set('after_ns',after.received_ns);params.set('after_task_id',String(after.task_id))}
   const page=await apiRequest<MrPage>('/api/v2/integer/history-index/'+(operation==='AC_MESH_LINK'?'ac':'mr')+'-mesh'+(peer?'-return/observations':'')+'?'+params,{signal,coalesce:false})
   signal.throwIfAborted()
   if(!page||integerQuickPingIdText(page.site_id)!==target.siteId||page.launch_id!==target.launchId||integerQuickPingIdText(page.device_id)!==target.deviceId||
     integerQuickPingIdText(page.address_id)!==target.addressId||page.role!==target.role||page.from_ns!==String(from)||page.before_ns!==String(before)||
-    page.operation!==operation||page.evidence!==(peer?'MACHINE_RETURN_TASKS_RAW_FACTS_RECONCILED':'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED')||!Array.isArray(page.items)||page.items.length>4||typeof page.has_more!=='boolean')throw Error('MR 历史范围无效')
+    page.operation!==operation||page.evidence!==(peer?'MACHINE_RETURN_TASKS_RAW_FACTS_RECONCILED':'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED')||!Array.isArray(page.items)||page.items.length>limit||typeof page.has_more!=='boolean')throw Error('MR 历史范围无效')
   let previous=after
   for(const item of page.items){
     const ns=syslogHistoryNs(item.received_ns),task=integerQuickPingIdText(item.task_id)
@@ -122,7 +123,7 @@ export async function getNativeMrHistory(target:MrHistoryTarget,{after,signal,op
       previous&&(ns<BigInt(previous.received_ns)||ns===BigInt(previous.received_ns)&&BigInt(task)<=BigInt(previous.task_id)))throw Error('MR 原始观测无效')
     previous=item
   }
-  if(page.has_more? page.items.length!==4||!page.next_cursor||!previous||page.next_cursor.received_ns!==previous.received_ns||integerQuickPingIdText(page.next_cursor.task_id)!==integerQuickPingIdText(previous.task_id):page.next_cursor!==null)throw Error('MR 历史游标无效')
+  if(page.has_more? page.items.length!==limit||!page.next_cursor||!previous||page.next_cursor.received_ns!==previous.received_ns||integerQuickPingIdText(page.next_cursor.task_id)!==integerQuickPingIdText(previous.task_id):page.next_cursor!==null)throw Error('MR 历史游标无效')
   return page
 }
 

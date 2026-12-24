@@ -932,6 +932,34 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
         assert owner.task_snapshot()["tasks"][0]["state"]=="CANCELLED"
         assert len(host.calls)==len(secondary_host.calls)==1
         assert client.post(recovery,params=third_params,headers={**headers,"x-netconsole-ac-mesh-request":third_ticket}).json()["status"]=="drained"
+        # Persist a second actual command on the same address and exact
+        # receipt clock; pagination must preserve both task identities.
+        from netconsole.application.rail_transit import v2_persistent_ac_mesh_link as ac_capture
+        @contextmanager
+        def repeat_session(slot,*,credential_provider,budget,sample,stop):
+            assert credential_provider(slot).slot==slot
+            yield host
+        monkeypatch.setattr(approvals,"open_native_ac_mesh_ssh_session",repeat_session)
+        monkeypatch.setattr(ac_capture,"time_ns",lambda:observed)
+        repeat_ticket="7"*32
+        repeat_scope=owner.prepare(old_slot.target.ac_id,old_slot.target.address_id,repeat_ticket)
+        owner.provide(repeat_ticket,repeat_scope,22,"fixture","secret")
+        repeated=client.post(path+"/collect",params=params,headers={**headers,"x-netconsole-ac-mesh-request":repeat_ticket})
+        assert repeated.status_code==200 and repeated.json()["status"]=="observed",repeated.text
+        first_page=client.get("/api/v2/integer/history-index/ac-mesh",params=selected|{"limit":"1"},headers=headers)
+        assert first_page.status_code==200,first_page.text
+        first_body=first_page.json()
+        assert first_body["has_more"] and first_body["items"][0]["task_id"]==command["task_id"]
+        cursor=first_body["next_cursor"]
+        assert cursor=={"received_ns":str(observed),"task_id":command["task_id"]}
+        next_page=client.get("/api/v2/integer/history-index/ac-mesh",params=selected|{"limit":"1","after_ns":cursor["received_ns"],"after_task_id":str(cursor["task_id"])},headers=headers)
+        assert next_page.status_code==200,next_page.text
+        second_body=next_page.json()
+        assert not second_body["has_more"] and second_body["next_cursor"] is None
+        repeated_command,=second_body["items"]
+        assert repeated_command["task_id"]==repeated.json()["task_id"] and repeated_command["received_ns"]==str(observed)
+        assert repeated_command["raw_sha256"]==command["raw_sha256"]
+        assert repeated_command["raw_receipt_sha256"]!=command["raw_receipt_sha256"]
         with pytest.raises(PermissionError):
             owner.prepare(old_slot.target.ac_id,old_slot.target.address_id,dispatch)
         stopped=client.post("/api/v2/integer/unattended/stop",params={"site_id":"8","launch_id":launch},headers=headers)
