@@ -299,8 +299,6 @@ def install_persistent_history_index_route(
             "site_id": encode_id(enrollment.site_id), "launch_id": launch_id,
             "device_id": encode_id(device), "address_id": encode_id(address),
             "received_from_ns": str(start), "received_before_ns": str(end),
-            **({"run_id": encode_id(run)} if run is not None else {}),
-            **({"session_id": encode_id(session)} if session is not None else {}),
             "evidence": "ENROLLED_TASKS_RAW_FACTS_RECONCILED", "coverage": "MAPPED_COMMITTED_FACTS_ONLY",
             "items": [{**cursor_for(row), "run_id": encode_id(row[3]), "segment_id": encode_id(row[4]),
                        "transport": row[5], "source_ip": row[6], "source_port": row[7],

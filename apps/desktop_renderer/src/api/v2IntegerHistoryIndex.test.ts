@@ -134,6 +134,39 @@ it('requires exact enrolled Tasks/Raw/Facts evidence, never copy-only evidence',
   await expect(getEnrolledHeartbeatFact(heartbeatSelection, hbRow)).rejects.toThrow('Heartbeat')
 })
 
+const returnedOrigin = { origin_run_id: '9007199254740992', origin_slot_sequence: 4 }
+const returnedEvidence = 'ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED'
+it('decodes only a valid pair from a reconciled machine return', async () => {
+  const fact = { ...heartbeatFactResponse.fact, ...returnedOrigin }
+  vi.stubGlobal('fetch', vi.fn(async () => json({ ...heartbeatFactResponse, evidence: returnedEvidence, fact })))
+  await expect(getEnrolledHeartbeatFact(heartbeatSelection, hbRow)).resolves.toEqual({ ...fact, machine_return: true })
+})
+
+it.each([
+  { origin_run_id: 1 }, { origin_slot_sequence: 1 }, { ...returnedOrigin, origin_run_id: null },
+  { ...returnedOrigin, origin_run_id: 9007199254740992 }, { ...returnedOrigin, origin_run_id: '01' },
+  { ...returnedOrigin, origin_slot_sequence: 0 }, { ...returnedOrigin, origin_slot_sequence: true },
+])('rejects incomplete or invalid origin IDs', async origin => {
+  vi.stubGlobal('fetch', vi.fn(async () => json({ ...heartbeatFactResponse, evidence: returnedEvidence, fact: { ...heartbeatFactResponse.fact, ...origin } })))
+  await expect(getEnrolledHeartbeatFact(heartbeatSelection, hbRow)).rejects.toThrow('Heartbeat')
+})
+
+it('rejects origin IDs on native and copy facts, and a wire-supplied return flag', async () => {
+  const fact = { ...heartbeatFactResponse.fact, ...returnedOrigin }
+  vi.stubGlobal('fetch', vi.fn(async () => json({ ...heartbeatFactResponse, evidence: 'ENROLLED_TASKS_RAW_FACTS_RECONCILED', fact })))
+  await expect(getEnrolledHeartbeatFact(heartbeatSelection, hbRow)).rejects.toThrow('Heartbeat')
+  vi.stubGlobal('fetch', vi.fn(async () => json({ ...heartbeatFactResponse, fact })))
+  await expect(getCopyHeartbeatFact(heartbeatSelection, hbRow)).rejects.toThrow('Heartbeat')
+  vi.stubGlobal('fetch', vi.fn(async () => json({ ...heartbeatFactResponse, fact: { ...heartbeatFactResponse.fact, machine_return: true } })))
+  await expect(getCopyHeartbeatFact(heartbeatSelection, hbRow)).rejects.toThrow('Heartbeat')
+})
+
+it.each([false, 'invalid', [], { ...heartbeatFactResponse.fact, ...returnedOrigin, raw_locator: 'unexpected' }])(
+  'fails closed on malformed fact bodies and unknown fields', async fact => {
+    vi.stubGlobal('fetch', vi.fn(async () => json({ ...heartbeatFactResponse, evidence: returnedEvidence, fact })))
+    await expect(getEnrolledHeartbeatFact(heartbeatSelection, hbRow)).rejects.toThrow('Heartbeat')
+  },
+)
 
 it('adds exact collection_id to the history query and requires the same returned scope', async () => {
   const scoped = { ...selection, collectionId: '9223372036854775800' }

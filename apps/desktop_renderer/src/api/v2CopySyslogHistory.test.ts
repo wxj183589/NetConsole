@@ -91,3 +91,22 @@ it('preserves verified original radio event metadata and rejects inconsistent ev
   vi.stubGlobal('fetch',vi.fn(async()=>json({...envelope,items:[{...classified,radio_event:{...classified.radio_event,event_type:'IFNET_PHY_UPDOWN'}}]})))
   await expect(getEnrolledSyslogHistory(selection,{limit:1})).rejects.toThrow('Syslog')
 })
+
+it('checks literal committed message and protocol across exact enrolled keyset pages',async()=>{
+  const filtered:SyslogReplaySelection={...selection,transport:'TCP',keyword:'真实%_'}
+  const matched={...row,message:'真实%_日志'}
+  const envelope={...page,evidence:'ENROLLED_TASKS_RAW_FACTS_RECONCILED',filter:{transport:'TCP',keyword:'真实%_'},items:[matched]}
+  const fetchMock=vi.fn().mockResolvedValueOnce(json(envelope)).mockResolvedValueOnce(json({...envelope,
+    items:[{...matched,sequence:4}],has_more:false,next_cursor:null}))
+  vi.stubGlobal('fetch',fetchMock)
+  expect((await getEnrolledSyslogHistory(filtered,{limit:1})).items).toEqual([matched])
+  await getEnrolledSyslogHistory(filtered,{limit:1,after:cursor})
+  const url=new URL(String(fetchMock.mock.calls[1]?.[0]),'http://localhost')
+  expect(Object.fromEntries(url.searchParams)).toMatchObject({transport:'TCP',keyword:'真实%_',after_sequence:'3'})
+  for(const wrong of [{...envelope,filter:{transport:'UDP',keyword:'真实%_'}},{...envelope,filter:undefined},
+    {...envelope,items:[{...matched,message:'真实XY日志'}]},{...envelope,items:[{...matched,transport:'UDP'}]}]) {
+    vi.stubGlobal('fetch',vi.fn(async()=>json(wrong)))
+    await expect(getEnrolledSyslogHistory(filtered,{limit:1})).rejects.toThrow('Syslog')
+  }
+  await expect(getCopySyslogHistory(filtered,{limit:1})).rejects.toThrow('Syslog')
+})
