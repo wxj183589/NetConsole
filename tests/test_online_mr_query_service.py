@@ -370,6 +370,26 @@ def test_log_chunks_use_byte_cursor_tail_and_utf8_replacement(tmp_path: Path) ->
     assert [line.text for line in tail.lines] == ["new"]
 
 
+@pytest.mark.parametrize("trailing_newline", [False, True])
+def test_archived_log_tail_returns_requested_line_count(
+    tmp_path: Path, trailing_newline: bool
+) -> None:
+    service = _service(tmp_path)
+    session = _session(service, f"archived-log-tail-{trailing_newline}")
+    raw = session / "logs" / "collector.log"
+    raw.write_bytes(("one\ntwo\nthree\nfour" + ("\n" if trailing_newline else "")).encode())
+    package = session / "outputs" / f"{session.name}.zip"
+    with zipfile.ZipFile(package, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.write(raw, "logs/collector.log")
+    raw.unlink()
+
+    result = service.read_log_chunk(
+        "site-a", session.name, "collector", limit=2, tail=True
+    )
+
+    assert [line.text for line in result.lines] == ["three", "four"]
+
+
 def test_log_errors_are_controlled(tmp_path: Path) -> None:
     service = _service(tmp_path)
     _session(service, "logs")
