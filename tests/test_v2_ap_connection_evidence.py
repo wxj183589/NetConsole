@@ -24,6 +24,12 @@ from test_v2_persistent_syslog_raw_run import runtime_syslog_test_receive_bounds
 
 def test_verified_native_cold_radio_events_preserve_exact_provenance_without_guessing_ap(monkeypatch,tmp_path,enrolled):
     owned,leaf,_,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    # Model the actual MR sender in this isolated fixture, not the helper's
+    # default switch kind. This is a test-only seeded Static resource.
+    import sqlite3
+    from contextlib import closing
+    with closing(sqlite3.connect(leaf/"static.sqlite3")) as db,db:
+        db.execute("UPDATE devices SET kind='mr' WHERE device_id=11")
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
     monkeypatch.setattr(integer_syslog_ingress,"_GROUP_WAIT_SECONDS",0.075)
     for module in (raw,history,segment):
