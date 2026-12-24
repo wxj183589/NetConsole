@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import { assertTracksideApPage, assertTracksideApSummary, assertTracksideApPlacement, tracksideApPlacementPath, tracksideApPageTsv, tracksideApWorkbookQuery, tracksideApPath, tracksideApSummaryPath, tracksideApSelectionPath, assertTracksideApSelection, type TracksideApSelection } from './v2TracksideApScope'
-import type { TracksideApBusinessPage, TracksideApPlacement } from './v2TracksideApScope'
+import type { TracksideApBusinessPage, TracksideApPlacement, TracksideApInventorySummary } from './v2TracksideApScope'
 
 const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
 const page: TracksideApBusinessPage = {
@@ -23,6 +23,26 @@ it('scopes resource totals to exact site, launch and inventory filters without c
   expect(() => assertTracksideApSummary(scope, summary)).not.toThrow()
   expect(() => assertTracksideApSummary(scope, { ...summary, linked_ac_count: 3 })).toThrow()
   expect(() => assertTracksideApSummary(scope, { ...summary, launch_id: 'b'.repeat(32) })).toThrow()
+})
+
+it('validates last reported state totals, real sample times and unknown planning separately', () => {
+  const summary: TracksideApInventorySummary = {
+    site_id: scope.siteId, launch_id: scope.launchId, inventory_count: 3, planned_count: 0,
+    assigned_station_count: 3, linked_ac_count: 3, status_basis: 'last_verified_observation', status_facts: 'available',
+    last_reported_online_count: 1, last_reported_offline_count: 1, unknown_count: 1,
+    oldest_status_observed_at_ns: '100', newest_status_observed_at_ns: '110',
+    planning_target_count: null, completion_rate: null,
+  }
+  expect(() => assertTracksideApSummary(scope, summary)).not.toThrow()
+  for (const invalid of [
+    { ...summary, unknown_count: 0 }, { ...summary, last_reported_offline_count: -1 },
+    { ...summary, oldest_status_observed_at_ns: '111' }, { ...summary, newest_status_observed_at_ns: null },
+    { ...summary, oldest_status_observed_at_ns: null, newest_status_observed_at_ns: null },
+    { ...summary, status_facts: 'unavailable' as const }, { ...summary, planning_target_count: 0 as never },
+  ]) expect(() => assertTracksideApSummary(scope, invalid)).toThrow()
+  expect(() => assertTracksideApSummary(scope, { ...summary, status_facts: 'unavailable',
+    last_reported_online_count: 0, last_reported_offline_count: 0, unknown_count: 3,
+    oldest_status_observed_at_ns: null, newest_status_observed_at_ns: null })).not.toThrow()
 })
 
 it('uses the exact integer organization identity for same-name stations', () => {

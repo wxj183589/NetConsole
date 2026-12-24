@@ -2799,7 +2799,7 @@ onBeforeUnmount(() => {
     <section class="scope-summary">
       <span>包含已登记 FIT-AP 及已验证事实，不要求区间规划。交换机端口链路及收光为独立观测，不代表 AP 在线率。交换机厂商仅来自已确认设备档案，并非本次采集推断。</span>
       <span v-if="nativeRuntimeOptical">正常运行时可核对所选或整站 AP，统一使用各地址已保存的本机凭据；每个目标独立保存原始数据与事实。本次最多1000台。全新局点若尚未初始化本机采集身份，可在 Quick Ping 完成一次初始化；无需为每次采集准备外部文件。Excel 导出使用「文件」菜单。</span>
-      <span v-else>在 AP 详情页对已批准目标执行单任务采集，Excel 导出使用「文件」菜单。返回后读取实际发布的数据；全站批量更新、工程编辑、在线统计和 WPS 同步仍不可用。</span>
+      <span v-else>在 AP 详情页对已批准目标执行单任务采集，Excel 导出使用「文件」菜单。返回后读取实际发布的数据；全站批量更新、工程编辑、实时在线统计和 WPS 同步仍不可用。</span>
     </section>
     <section class="kpi-strip" data-testid="native-trackside-inventory-summary">
       <div class="kpi-primary">
@@ -2807,8 +2807,17 @@ onBeforeUnmount(() => {
         <span class="kpi-item"><small>已登记区间</small><strong>{{ nativeSummary?.planned_count ?? '—' }}</strong></span>
         <span class="kpi-item"><small>直属站点/场段</small><strong>{{ nativeSummary?.assigned_station_count ?? '—' }}</strong></span>
         <span class="kpi-item"><small>有 AC 关联</small><strong>{{ nativeSummary?.linked_ac_count ?? '—' }}</strong></span>
+        <span class="kpi-item" title="完整 MAC 与当前来源代次核验后的 AC 最近一次状态，非实时在线率"><small>最近采集在线</small><strong>{{ nativeSummary?.last_reported_online_count ?? '—' }}</strong></span>
+        <span class="kpi-item" title="仅计 AC 明确报告离线，未采集、失败或来源失效保留未知"><small>最近采集离线</small><strong>{{ nativeSummary?.last_reported_offline_count ?? '—' }}</strong></span>
+        <span class="kpi-item"><small>状态未知</small><strong>{{ nativeSummary?.unknown_count ?? '—' }}</strong></span>
       </div>
-      <small v-if="nativeSummaryError">资源统计暂不可读</small><small v-else>基础资料统计，不代表在线率</small>
+      <small v-if="nativeSummaryError">资源统计暂不可读</small>
+      <small v-else-if="nativeSummary?.status_facts === 'unavailable'">基础资料可读，状态事实暂不可读</small>
+      <small v-else-if="nativeSummary?.newest_status_observed_at_ns"
+        :title="nativeObservationHint('最早状态采样', nativeSummary.oldest_status_observed_at_ns ?? null) + '；' + nativeObservationHint('最新状态采样', nativeSummary.newest_status_observed_at_ns)">
+        最近一次采集状态 · 最新采样 {{ nativeTime(nativeSummary.newest_status_observed_at_ns) }} · 规划目标及完成率未知
+      </small>
+      <small v-else>基础资料统计，不代表在线率</small>
     </section>
     <el-alert v-if="!nativeScope" title="当前局点尚未就绪，暂不能查询轨旁 AP。" type="warning" :closable="false" show-icon />
     <el-alert v-else-if="nativeError" :title="nativeError" type="error" :closable="false" show-icon />

@@ -252,10 +252,11 @@ def _zero_switch_rows(dynamic):
 
 
 def _read_current(static, dynamic, site_id, page, *, page_addresses=None, matching=None, zero=None, qualified=False,
-                  port_index=None, _verify_optical=None):
+                  port_index=None, include_optical=True, _verify_optical=None):
     if not qualified:
         _qualify_lldp(dynamic, site_id)
-        _qualify_optical(dynamic, site_id)
+        if include_optical:
+            _qualify_optical(dynamic, site_id)
     ids=tuple(row[0] for row in page)
     if page_addresses is None:page_addresses=_page_addresses(static,page)
     ips = sorted({row[2] for row in page_addresses})
@@ -281,7 +282,7 @@ def _read_current(static, dynamic, site_id, page, *, page_addresses=None, matchi
         f"""SELECT fit_ap_id,address_id,interface,ac_id,source_id,generation_id,observed_at_ns,rx_dbm,tx_dbm,evidence
             FROM fit_ap_optical_current WHERE fit_ap_id IN ({_placeholders(ids)}) LIMIT ?""",
         (*ids, _MAX_EVIDENCE + 1),
-    ), _MAX_EVIDENCE) if ids else []
+    ), _MAX_EVIDENCE) if ids and include_optical else []
 
     switch_ids = {r[0] for r in matching + zero}
     ac_ids = {row[3] for row in optical}
@@ -322,7 +323,11 @@ def _read_current(static, dynamic, site_id, page, *, page_addresses=None, matchi
             continue
         # Multiple management interfaces of the same switch may report the
         # same port. They agree only if the reported MAC also agrees.
-        key = row[0], peer["local_interface"], peer.get("neighbor_mac")
+        reported_mac = peer.get("neighbor_mac")
+        mac_key = re.sub(r"[^0-9a-f]", "", reported_mac.lower()) if (
+            reported_mac is not None and _MAC.fullmatch(reported_mac)
+        ) else reported_mac
+        key = row[0], normalize_interface_name(peer["local_interface"]).casefold(), mac_key
         old = candidates[ap].get(key)
         if old is None or row[4] > old[0]:
             candidates[ap][key] = row[4], peer, row[1]
@@ -393,9 +398,9 @@ def _validate_inventory_filters(ap_name: str | None, station: str | None, statio
 
 def read_trackside_ap_inventory_summary(
     site, *, ap_name: str | None = None, station: str | None = None, station_id: int | None = None,
-    organization_id: int | None = None, include_descendants: bool = False,
+    organization_id: int | None = None, include_descendants: bool = False, _verify_resources=None,
 ) -> dict:
-    """Filtered Static resource counts, not online status or inferred reachability."""
+    """Filtered inventory and last verified reports, never live reachability."""
     if not site.active():
         raise ValueError("invalid active trackside AP summary scope")
     _validate_inventory_filters(ap_name, station, station_id, organization_id, include_descendants)
@@ -423,7 +428,152 @@ def read_trackside_ap_inventory_summary(
                  AND (? IS NULL OR ap.org_id IN (SELECT org_id FROM selected_orgs))""",
             (organization_id, int(include_descendants), ap_name, ap_name, station, station, station_id, station_id, organization_id),
         ).fetchone()
-    return {"inventory_count": total, "planned_count": planned, "assigned_station_count": grouped, "linked_ac_count": linked}
+        states = _last_reported_summary(static, site, total, verify_resources=_verify_resources, ap_name=ap_name, station=station,
+            station_id=station_id, organization_id=organization_id, include_descendants=include_descendants)
+    return {"inventory_count": total, "planned_count": planned, "assigned_station_count": grouped, "linked_ac_count": linked,
+            "planning_target_count": None, "completion_rate": None, **states}
+
+
+def _complete_mac(value):
+    if type(value) is not str or not _MAC.fullmatch(value):
+        return None
+    mac = re.sub(r"[^0-9a-f]", "", value.lower())
+    return mac if mac != "000000000000" and not int(mac[:2], 16) & 1 else None
+
+
+def _reported_category(item):
+    from netconsole.parsers.h3c.ac.state_mapper import (
+        FIT_AP_RUNNING_STATE_DISPLAYS, FIT_AP_RUNNING_STATE_TOKENS, normalize_fit_ap_state_token,
+    )
+    categories = set()
+    for field in ("state_raw", "state"):
+        value = item.get(field)
+        if type(value) is not str or not value.strip():
+            continue
+        token = normalize_fit_ap_state_token(value)
+        if token in FIT_AP_RUNNING_STATE_TOKENS or value.strip().casefold() in FIT_AP_RUNNING_STATE_DISPLAYS:
+            categories.add("online")
+        elif token in {"OFFLINE", "DOWN"} or value.strip() == "离线":
+            categories.add("offline")
+        else:
+            categories.add("unknown")
+    return next(iter(categories)) if len(categories) == 1 else "unknown"
+
+
+def _load_status_reports(static, dynamic, site_id, acs, cache, verify_resources):
+    from netconsole.repositories.v2_integer_foundation import _FIT_AP_RESOURCE_CURRENT_DDL
+    from netconsole.repositories.v2_persistent_fit_ap_resources import _qualify, _resources_json
+
+    acs = sorted(set(acs) - cache["reports"].keys())
+    if not acs:
+        return
+    _qualify(dynamic, site_id, "dynamic", "fit_ap_resource_current", _FIT_AP_RESOURCE_CURRENT_DDL)
+    addresses = _approved_addresses(static, acs)
+    bindings = _latest_bindings(static, acs)
+    for ac in acs:
+        cache["reports"][ac] = []
+    rows = dynamic.execute(
+        f"SELECT ac_id,address_id,source_id,generation_id,observed_at_ns,evidence,resources_json "
+        f"FROM fit_ap_resource_current WHERE ac_id IN ({_placeholders(acs)})", acs,
+    )
+    for ac, address, source, generation, stamp, proof, raw in rows:
+        cache["rows"] += 1
+        if cache["rows"] > _MAX_EVIDENCE:
+            raise ValueError("FIT-AP status observation scope exceeds bounded read")
+        if (ac, address) not in addresses or (ac, source, generation) not in bindings:
+            continue
+        require_id(stamp)
+        if type(proof) is not str or not _PROOF.fullmatch(proof) or type(raw) is not str:
+            raise ValueError("invalid FIT-AP status observation proof")
+        cache["bytes"] += len(raw.encode("utf-8"))
+        if cache["bytes"] > 16 * 1024 * 1024:
+            raise ValueError("FIT-AP status observation bytes exceed bounded read")
+        items = json.loads(raw)
+        if _resources_json(items) != raw:
+            raise ValueError("invalid FIT-AP status observation payload")
+        if verify_resources is not None and not verify_resources({"status": "observed",
+            "ac_id": ac, "address_id": address, "source_id": source, "generation_id": generation,
+            "observed_at_ns": stamp, "evidence": proof, "items": items}):
+            raise ValueError("FIT-AP status native evidence is unavailable")
+        by_mac = {}
+        for item in items:
+            mac = _complete_mac(item.get("ap_mac"))
+            if mac is not None:
+                by_mac[mac] = "unknown" if mac in by_mac else _reported_category(item)
+        cache["reports"][ac].append((source, generation, stamp, by_mac))
+
+
+def _last_reported_page(static, dynamic, site_id, page, cache, verify_resources):
+    _, candidates, ambiguous, _, _, _ = _read_current(static, dynamic, site_id, page, include_optical=False)
+    targets = {}
+    for ap, _, _, ac, *_ in page:
+        matches = candidates.get(ap, {})
+        for _, _, reported_mac in matches:
+            mac = _complete_mac(reported_mac)
+            if mac is not None:
+                cache["owners"][mac].add(ap)
+        if ap in ambiguous or len(matches) != 1:
+            continue
+        (_, _, mac), _ = next(iter(matches.items()))
+        mac = _complete_mac(mac)
+        if mac is not None:
+            cache["owners"][mac].add(ap)
+            if ac is not None:
+                targets[ap] = ac, mac
+    if not targets:
+        return {}
+    _load_status_reports(static, dynamic, site_id, (ac for ac, _ in targets.values()), cache, verify_resources)
+    bindings = _latest_bindings(static, targets)
+    reports = defaultdict(list)
+    for ap, (ac, mac) in targets.items():
+        for source, generation, stamp, by_mac in cache["reports"][ac]:
+            if (ap, source, generation) not in bindings:
+                continue
+            reports[ap].append((stamp, by_mac.get(mac, "unknown")))
+    result = {}
+    for ap, observations in reports.items():
+        newest = max(stamp for stamp, _ in observations)
+        categories = {category for stamp, category in observations if stamp == newest}
+        category = next(iter(categories)) if len(categories) == 1 else "unknown"
+        result[ap] = targets[ap], category, newest
+    return result
+
+
+def _last_reported_summary(static, site, total, *, verify_resources=None, **filters):
+    result = {"status_basis": "last_verified_observation", "status_facts": "unavailable",
+        "last_reported_online_count": 0, "last_reported_offline_count": 0, "unknown_count": total,
+        "oldest_status_observed_at_ns": None, "newest_status_observed_at_ns": None}
+    if "dynamic" not in site.domains or total > _MAX_FILTER_SCAN:
+        return result
+    try:
+        selected = {row[0] for row in _inventory_rows(static, after_id=None, limit=_MAX_FILTER_SCAN, selected_ids=(), **filters)}
+        # A query filter never establishes uniqueness. Inspect all active AP
+        # identities in this pinned site before aggregating the selected range.
+        rows = _inventory_rows(static, after_id=None, limit=_MAX_FILTER_SCAN, selected_ids=(),
+            ap_name=None, station=None, station_id=None, organization_id=None, include_descendants=False)
+        if len(rows) > _MAX_FILTER_SCAN:
+            return result
+        reports = {}
+        cache = {"reports": {}, "bytes": 0, "rows": 0, "owners": defaultdict(set)}
+        with closing(site._open("dynamic")) as dynamic:
+            _begin_read(dynamic)
+            for start in range(0, len(rows), _MAX_PAGE):
+                reports.update(_last_reported_page(static, dynamic, site.site_id, rows[start:start + _MAX_PAGE],
+                    cache, verify_resources))
+        times = []
+        for ap, (identity, category, stamp) in reports.items():
+            if ap not in selected or len(cache["owners"][identity[1]]) != 1 or category == "unknown":
+                continue
+            result[f"last_reported_{category}_count"] += 1
+            result["unknown_count"] -= 1
+            times.append(stamp)
+        if times:
+            result["oldest_status_observed_at_ns"] = str(min(times))
+            result["newest_status_observed_at_ns"] = str(max(times))
+        result["status_facts"] = "available"
+    except (OSError, ValueError, sqlite3.DatabaseError):
+        pass
+    return result
 
 
 def _inventory_rows(static,*,after_id,limit,ap_name,station,station_id,organization_id,include_descendants,selected_ids):
@@ -472,7 +622,8 @@ def _project_page(rows,limit,evidence=None,*,static=None):
         )
         switch_name = interface = mac = rx = lldp_time = optical_time = switch_id = switch_address_id = None
         if association == "reported_ip_match":
-            (switch_id, interface, reported_mac), (lldp_time, _peer, switch_address_id) = next(iter(ll.items()))
+            (switch_id, _, _), (lldp_time, _peer, switch_address_id) = next(iter(ll.items()))
+            interface, reported_mac = _peer["local_interface"], _peer.get("neighbor_mac")
             switch_name = devices[switch_id][0]
             mac = reported_mac if reported_mac is not None and _MAC.fullmatch(reported_mac) else None
         vendor, vendor_updated = vendors.get(switch_id, (None, None))

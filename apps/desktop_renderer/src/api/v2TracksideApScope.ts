@@ -83,6 +83,15 @@ export interface TracksideApInventorySummary {
   planned_count: number
   assigned_station_count: number
   linked_ac_count: number
+  status_basis?: 'last_verified_observation'
+  status_facts?: 'available' | 'unavailable'
+  last_reported_online_count?: number
+  last_reported_offline_count?: number
+  unknown_count?: number
+  oldest_status_observed_at_ns?: string | null
+  newest_status_observed_at_ns?: string | null
+  planning_target_count?: null
+  completion_rate?: null
 }
 
 const PAGE_LIMIT = 40
@@ -185,6 +194,24 @@ export function assertTracksideApSummary(scope: TracksideApBusinessScope, summar
     || ![summary.planned_count, summary.assigned_station_count, summary.linked_ac_count]
       .every((count) => Number.isSafeInteger(count) && count >= 0 && count <= total)) {
     throw new Error('轨旁 AP 资源统计范围或数量无效')
+  }
+  if (summary.status_basis !== undefined || summary.status_facts !== undefined
+    || summary.last_reported_online_count !== undefined || summary.last_reported_offline_count !== undefined
+    || summary.unknown_count !== undefined) {
+    const counts = [summary.last_reported_online_count, summary.last_reported_offline_count, summary.unknown_count]
+    if (summary.status_basis !== 'last_verified_observation'
+      || !['available', 'unavailable'].includes(summary.status_facts ?? '')
+      || !counts.every((count) => Number.isSafeInteger(count) && count! >= 0 && count! <= total)
+      || counts.reduce<number>((sum, count) => sum + count!, 0) !== total
+      || !timestamp(summary.oldest_status_observed_at_ns) || !timestamp(summary.newest_status_observed_at_ns)
+      || (summary.oldest_status_observed_at_ns === null) !== (summary.newest_status_observed_at_ns === null)
+      || (counts[0]! + counts[1]! > 0) !== (summary.oldest_status_observed_at_ns !== null)
+      || (summary.oldest_status_observed_at_ns != null && summary.newest_status_observed_at_ns != null
+        && BigInt(summary.oldest_status_observed_at_ns) > BigInt(summary.newest_status_observed_at_ns))
+      || (summary.status_facts === 'unavailable' && (counts[0] !== 0 || counts[1] !== 0))
+      || summary.planning_target_count !== null || summary.completion_rate !== null) {
+      throw new Error('轨旁 AP 最近采集统计证据无效')
+    }
   }
 }
 

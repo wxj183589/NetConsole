@@ -5,6 +5,7 @@ import sqlite3
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 
+from netconsole.application.rail_transit.v2_persistent_ac_resources import verify_native_ac_current
 from netconsole.application.rail_transit.v2_trackside_ap_export import build_trackside_ap_workbook
 from netconsole.backend.v2_product_local_source import hold_profile
 from netconsole.backend.v2_product_runtime_optical import _verify_native_optical_page
@@ -43,6 +44,43 @@ def _hold_native_trackside_optical_verifier(runtime, site, root):
                 _verify_native_optical_page(site, root, rows, fit_ap_id=fit_ap_id,
                                             address_id=address_id, target=target, local=local)
             except _OPTICAL_PROOF_ERRORS:
+                return False
+            return True
+
+        yield verify
+
+
+_STATUS_PROOF_ERRORS = (OSError, ValueError, RuntimeError, sqlite3.DatabaseError)
+
+
+@contextmanager
+def _hold_native_trackside_status_verifier(runtime, site, root, raw_handles):
+    """Recheck local Raw/Tasks/History using the existing native AC verifier."""
+    with ExitStack() as held:
+        try:
+            _, _, local, file_id = held.enter_context(hold_profile(runtime))
+            if local is None:
+                # A cold start forgets the former profile id. Its absence
+                # cannot prove that already-persisted Current is imported.
+                raise ValueError("trackside status source profile unavailable")
+            elif (local.state != "COMMITTED" or file_id != runtime._local_profile_id
+                  or not read_local_source_identity(site, local.source_id, local.generation_id, local.name)):
+                raise ValueError("trackside status source profile differs")
+        except _STATUS_PROOF_ERRORS:
+            yield lambda *_: False
+            return
+
+        def verify(current):
+            if current["source_id"] != local.source_id:
+                return True  # Keep the existing peer/imported reader contract.
+            try:
+                if current["generation_id"] != local.generation_id:
+                    return False
+                target = preview_runtime_target(site, current["ac_id"], current["address_id"])
+                if target.kind != "ac":
+                    return False
+                verify_native_ac_current(site, root, raw_handles, current, role=target.role, address=target.address)
+            except _STATUS_PROOF_ERRORS:
                 return False
             return True
 
@@ -104,10 +142,17 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
         station_key = require_filters(ap_name, station, station_id)
         organization, descendants = require_organization(station, station_id, organization_id, include_descendants)
         try:
-            summary = read_trackside_ap_inventory_summary(
-                site, ap_name=ap_name, station=station, station_id=station_key,
-                organization_id=organization, include_descendants=descendants,
-            )
+            options = dict(ap_name=ap_name, station=station, station_id=station_key,
+                organization_id=organization, include_descendants=descendants)
+            if runtime is not None and "dynamic" not in site.domains:
+                try:
+                    with runtime.hold_site() as (native, root, held), native.transaction_guard():
+                        with _hold_native_trackside_status_verifier(runtime, native, root, held) as verify:
+                            summary = read_trackside_ap_inventory_summary(native, _verify_resources=verify, **options)
+                except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
+                    summary = read_trackside_ap_inventory_summary(site, **options)
+            else:
+                summary = read_trackside_ap_inventory_summary(site, **options)
         except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
             raise HTTPException(503, "persistent V2 trackside AP summary unavailable", headers=_NO_STORE) from None
         return {"site_id": encode_id(site.site_id), "launch_id": launch_id, **summary}

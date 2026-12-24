@@ -1,7 +1,8 @@
 """Read-only 12-column business projection from synthetic current integer facts."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -206,13 +207,321 @@ def test_actual_filtered_inventory_summary_distinguishes_resources_from_online(i
         result = client.get(_PATH + "/summary", params=params, headers=headers)
         assert result.status_code == 200
         assert result.json() == {"site_id": str(site.site_id), "launch_id": _LAUNCH, "inventory_count": 2,
-                                 "planned_count": 1, "assigned_station_count": 1, "linked_ac_count": 1}
+            "planned_count": 1, "assigned_station_count": 1, "linked_ac_count": 1,
+            "planning_target_count": None, "completion_rate": None,
+            "status_basis": "last_verified_observation", "status_facts": "available",
+            "last_reported_online_count": 0, "last_reported_offline_count": 0, "unknown_count": 2,
+            "oldest_status_observed_at_ns": None, "newest_status_observed_at_ns": None}
         filtered = client.get(_PATH + "/summary", params=params | {"ap_name": "unplanned", "station": "TEST station"}, headers=headers).json()
         assert filtered["inventory_count"] == filtered["assigned_station_count"] == filtered["linked_ac_count"] == 1
         assert filtered["planned_count"] == 0
         assert client.get(_PATH + "/summary", params=params | {"after_id": "1"}, headers=headers).status_code == 400
         assert client.get(_PATH + "/summary", params=params | {"station": " other"}, headers=headers).status_code == 400
     assert before == {file.name: file.read_bytes() for file in site.directory.glob("*.sqlite3")}
+
+
+def publish_trackside_ap_states(inventory, items, *, stamp=110, backup=False):
+    from netconsole.repositories.v2_persistent_fit_ap_resources import publish_fit_ap_resource_snapshot
+
+    site, scope, _, _, _, ac, source, *_ = inventory
+    role, ip = ("BACKUP", "192.0.2.201") if backup else ("PRIMARY", "192.0.2.200")
+    with closing(site._open("static")) as db:
+        row = db.execute("SELECT address_id FROM management_addresses WHERE device_id=? AND role=?", (ac, role)).fetchone()
+    address = row[0] if row else site.register_management_address(ac, role, ip)
+    publish_fit_ap_resource_snapshot(scope, task_id=stamp, session_id=stamp + 1000, ac_id=ac, address_id=address,
+        source_id=source, generation_id=1, observed_at_ns=stamp, evidence="d"*64, resources=items)
+
+
+@pytest.mark.parametrize(("state", "online", "offline"), [
+    ("R/M", 1, 0), ("R/B", 1, 0), ("OFFLINE", 0, 1), ("DOWN", 0, 1),
+    ("Idle", 0, 0), ("Join", 0, 0), ("unrecognized", 0, 0),
+])
+def test_last_reported_states_require_full_mac_without_planning(inventory, state, online, offline):
+    from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_inventory_summary
+
+    site, scope, *_ = inventory
+    publish_trackside_ap_states(inventory, [{"ap_mac": "aabb.ccdd.eeff", "state_raw": state}])
+    before = {file.name: file.read_bytes() for file in site.directory.glob("*.sqlite3")}
+    summary = read_trackside_ap_inventory_summary(scope, ap_name="unplanned")
+    assert summary["inventory_count"] == 1 and summary["planned_count"] == 0
+    assert summary["planning_target_count"] is summary["completion_rate"] is None
+    assert summary["last_reported_online_count"] == online
+    assert summary["last_reported_offline_count"] == offline
+    assert summary["unknown_count"] == 1 - online - offline
+    assert summary["newest_status_observed_at_ns"] == ("110" if online or offline else None)
+    assert summary["status_basis"] == "last_verified_observation"
+    assert before == {file.name: file.read_bytes() for file in site.directory.glob("*.sqlite3")}
+
+
+@pytest.mark.parametrize("items", [
+    [{"ap_name": "TEST unplanned AP", "ip": "192.0.2.21", "state_raw": "OFFLINE"}],
+    [{"ap_mac": "bb:cc:dd:ee:ff:00", "state_raw": "OFFLINE"}],
+    [{"ap_mac": "aa:bb:cc:dd:ee:ff", "state_raw": "OFFLINE", "state": "R/M"}],
+    [{"ap_mac": "aa:bb:cc:dd:ee:ff", "online": True, "radio_status": "UP"}],
+    [{"ap_mac": "aa:bb:cc:dd:ee:ff", "state_raw": "OFFLINE"}]*2,
+    [],
+])
+def test_absent_conflicting_or_name_only_status_is_unknown(inventory, items):
+    from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_inventory_summary
+
+    _, scope, *_ = inventory
+    publish_trackside_ap_states(inventory, items)
+    result = read_trackside_ap_inventory_summary(scope)
+    assert result["last_reported_online_count"] == result["last_reported_offline_count"] == 0
+    assert result["unknown_count"] == 2
+
+
+def test_stale_generation_unavailable_and_failed_collection_never_mean_offline(inventory):
+    from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_inventory_summary
+
+    site, scope, _, _, _, _, source, *_ = inventory
+    publish_trackside_ap_states(inventory, [{"ap_mac": "aa:bb:cc:dd:ee:ff", "state_raw": "R/M"}])
+    # An unrelated failed capture does not publish a replacement or change sample time.
+    with pytest.raises(ValueError):
+        publish_trackside_ap_states(inventory, [{"state_raw": object()}], stamp=111)
+    first = read_trackside_ap_inventory_summary(scope)
+    assert first["last_reported_online_count"] == 1 and first["newest_status_observed_at_ns"] == "110"
+    site.enroll_source_generation(source)
+    stale = read_trackside_ap_inventory_summary(scope)
+    assert stale["unknown_count"] == 2 and stale["last_reported_offline_count"] == 0
+    live = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
+    unavailable = read_trackside_ap_inventory_summary(live)
+    assert unavailable["status_facts"] == "unavailable" and unavailable["unknown_count"] == 2
+    with closing(site._open("dynamic", writable=True)) as db, db:
+        db.execute("UPDATE fit_ap_resource_current SET resources_json='invalid'")
+    # Re-admit the recorded generation to exercise corrupt payload fail-closed.
+    with closing(site._open("static", writable=True)) as db, db:
+        db.execute("DELETE FROM source_generations WHERE generation_id=2")
+    corrupt = read_trackside_ap_inventory_summary(scope)
+    assert corrupt["status_facts"] == "unavailable" and corrupt["unknown_count"] == 2
+
+
+def test_latest_ac_address_report_wins_and_equal_time_conflicts_remain_unknown(inventory):
+    from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_inventory_summary
+
+    _, scope, *_ = inventory
+    publish_trackside_ap_states(inventory, [{"ap_mac": "aa:bb:cc:dd:ee:ff", "state_raw": "R/M"}])
+    publish_trackside_ap_states(inventory, [{"ap_mac": "aabb.ccdd.eeff", "state_raw": "OFFLINE"}], stamp=111, backup=True)
+    summary = read_trackside_ap_inventory_summary(scope)
+    assert summary["last_reported_offline_count"] == 1 and summary["newest_status_observed_at_ns"] == "111"
+    site = inventory[0]
+    with closing(site._open("dynamic", writable=True)) as db, db:
+        db.execute("UPDATE fit_ap_resource_current SET observed_at_ns=111")
+    assert read_trackside_ap_inventory_summary(scope)["unknown_count"] == 2
+    # A newer complete zero snapshot invalidates the previous presence,
+    # without turning absence into explicit offline evidence.
+    publish_trackside_ap_states(inventory, [], stamp=112, backup=True)
+    absent = read_trackside_ap_inventory_summary(scope)
+    assert absent["unknown_count"] == 2 and absent["last_reported_offline_count"] == 0
+
+
+def test_status_summary_spans_pages_and_deduplicates_shared_mac(inventory, monkeypatch):
+    from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_inventory_summary
+    from netconsole.repositories import v2_persistent_fit_ap_resources as resources_repository
+
+    site, scope, _, _, _, ac, source, peer, lldp, _ = inventory
+    peers = [peer]
+    resources = [{"ap_mac": peer["neighbor_mac"], "state_raw": "R/M"}]
+    for index in range(40):
+        ap = site.register_device(f"TEST additional AP {index}", kind="fit_ap")
+        site.enroll_fit_ap(ap, ac)
+        site.bind_source_device(SourceDeviceKey(source, 1, 20 + index), ap)
+        ip, mac = f"198.51.100.{index + 1}", f"02:00:00:00:00:{index:02x}"
+        site.register_management_address(ap, "PRIMARY", ip)
+        peers.append({"neighbor_ip": ip, "neighbor_mac": mac, "local_interface": f"GE1/0/{index + 2}"})
+        resources.append({"ap_mac": mac, "state_raw": "R/B"})
+    lldp(peers, stamp=109)
+    publish_trackside_ap_states(inventory, resources)
+    original = resources_repository._resources_json
+    parsed = []
+
+    def canonical_resources(items):
+        parsed.append(len(items))
+        return original(items)
+
+    monkeypatch.setattr(resources_repository, "_resources_json", canonical_resources)
+    result = read_trackside_ap_inventory_summary(scope)
+    assert parsed == [41]  # The shared AC payload is validated only once across pages.
+    assert result["inventory_count"] == 42
+    assert result["last_reported_online_count"] == 41 and result["unknown_count"] == 1
+    # One full MAC shared by two Static APs cannot count twice, even across pages.
+    peers[-1]["neighbor_mac"] = peer["neighbor_mac"]
+    lldp(peers, stamp=111)
+    result = read_trackside_ap_inventory_summary(scope)
+    assert result["last_reported_online_count"] == 39 and result["unknown_count"] == 3
+
+
+@pytest.mark.parametrize("separate_ac", [False, True])
+def test_status_mac_owners_are_site_wide_even_with_name_or_station_filter(inventory, separate_ac):
+    from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_inventory_summary
+    from netconsole.repositories.v2_persistent_fit_ap_resources import publish_fit_ap_resource_snapshot
+
+    site, scope, ap, _, _, ac, source, peer, lldp, _ = inventory
+    other_station = site.register_organization("TEST duplicate station", "station")
+    duplicate = site.register_device("TEST duplicate AP", kind="fit_ap", org_id=other_station)
+    site.bind_source_device(SourceDeviceKey(source, 1, 30), duplicate)
+    site.register_management_address(duplicate, "PRIMARY", "198.51.100.7")
+    controller = site.register_device("TEST second AC", kind="ac") if separate_ac else ac
+    site.enroll_fit_ap(duplicate, controller)
+    lldp([peer, peer | {"neighbor_ip": "198.51.100.7", "local_interface": "GE1/0/7"}], stamp=109)
+    items = [{"ap_mac": peer["neighbor_mac"], "state_raw": "R/M"}]
+    publish_trackside_ap_states(inventory, items)
+    if separate_ac:
+        site.bind_source_device(SourceDeviceKey(source, 1, 31), controller)
+        address = site.register_management_address(controller, "PRIMARY", "198.51.100.200")
+        publish_fit_ap_resource_snapshot(scope, task_id=120, session_id=1120, ac_id=controller, address_id=address,
+            source_id=source, generation_id=1, observed_at_ns=120, evidence="e"*64, resources=items)
+    with closing(site._open("static")) as db:
+        station = db.execute("SELECT org_id FROM devices WHERE device_id=?", (ap,)).fetchone()[0]
+    for filters, count in (({}, 3), ({"ap_name": "unplanned"}, 1), ({"station_id": station}, 1),
+                           ({"ap_name": "duplicate AP"}, 1), ({"station_id": other_station}, 1)):
+        summary = read_trackside_ap_inventory_summary(scope, **filters)
+        assert summary["inventory_count"] == summary["unknown_count"] == count
+        assert summary["last_reported_online_count"] == summary["last_reported_offline_count"] == 0
+
+
+def test_status_without_lldp_does_not_trust_name_ip_or_ac_membership(inventory):
+    from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_inventory_summary
+
+    _, scope, _, _, _, _, _, peer, lldp, _ = inventory
+    publish_trackside_ap_states(inventory, [{"ap_mac": peer["neighbor_mac"], "state_raw": "OFFLINE",
+        "ap_name": "TEST unplanned AP", "ip": "192.0.2.21"}])
+    lldp([], stamp=111)
+    summary = read_trackside_ap_inventory_summary(scope, ap_name="unplanned")
+    assert summary["unknown_count"] == 1 and summary["last_reported_offline_count"] == 0
+
+
+def test_status_same_name_aps_keep_exact_mac_states_separate(inventory):
+    from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_inventory_summary
+
+    site, scope, _, _, _, ac, source, peer, lldp, _ = inventory
+    duplicate = site.register_device("TEST unplanned AP", kind="fit_ap")
+    site.enroll_fit_ap(duplicate, ac)
+    site.bind_source_device(SourceDeviceKey(source, 1, 30), duplicate)
+    site.register_management_address(duplicate, "PRIMARY", "198.51.100.7")
+    lldp([peer, {"neighbor_ip": "198.51.100.7", "neighbor_mac": "02:00:00:00:00:07",
+                 "local_interface": "GE1/0/7"}], stamp=109)
+    publish_trackside_ap_states(inventory, [{"ap_mac": peer["neighbor_mac"], "state_raw": "OFFLINE"},
+        {"ap_mac": "02:00:00:00:00:07", "state_raw": "R/M"}])
+    summary = read_trackside_ap_inventory_summary(scope, ap_name="unplanned")
+    assert summary["inventory_count"] == 2 and summary["unknown_count"] == 0
+    assert summary["last_reported_online_count"] == summary["last_reported_offline_count"] == 1
+
+
+def test_status_native_verifier_receives_exact_current_and_rejects_without_older_fallback(inventory):
+    from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_inventory_summary
+
+    _, scope, _, _, _, ac, source, *_ = inventory
+    items = [{"ap_mac": "aa:bb:cc:dd:ee:ff", "state_raw": "R/M"}]
+    publish_trackside_ap_states(inventory, items)
+    publish_trackside_ap_states(inventory, items, stamp=111, backup=True)
+    currents = []
+
+    def verify(current):
+        currents.append(current)
+        return current["observed_at_ns"] != 111
+
+    summary = read_trackside_ap_inventory_summary(scope, _verify_resources=verify)
+    assert summary["status_facts"] == "unavailable" and summary["unknown_count"] == 2
+    assert summary["last_reported_online_count"] == 0
+    assert currents[-1]["ac_id"] == ac and currents[-1]["source_id"] == source
+    assert currents[-1]["status"] == "observed" and currents[-1]["items"] == items
+    assert currents[-1]["generation_id"] == 1 and currents[-1]["evidence"] == "d"*64
+
+
+@pytest.mark.parametrize("failure", [None, "profile_missing", "cold_profile_missing", "profile_changed", "identity_changed",
+                                      "generation_changed", "wrong_kind", "raw_missing"])
+def test_status_native_proof_helper_uses_existing_ac_verifier(inventory, monkeypatch, failure):
+    from netconsole.backend import v2_persistent_trackside_ap as routes
+
+    site, _, _, _, _, ac, source, *_ = inventory
+    runtime = SimpleNamespace(_local_profile_id=None if failure == "cold_profile_missing" else "profile-id")
+    local = SimpleNamespace(source_id=source, generation_id=1, name="TEST local", state="COMMITTED")
+    current = {"ac_id": ac, "address_id": 123, "source_id": source, "generation_id": 1}
+    if failure == "generation_changed":
+        current["generation_id"] = 2
+
+    @contextmanager
+    def hold_profile(_):
+        yield None, None, None if failure in {"profile_missing", "cold_profile_missing"} else local, (
+            "changed" if failure == "profile_changed" else "profile-id")
+
+    calls = []
+
+    def verify(*args, **kwargs):
+        calls.append((args, kwargs))
+        if failure == "raw_missing":
+            raise PermissionError("native Raw no longer available")
+
+    monkeypatch.setattr(routes, "hold_profile", hold_profile)
+    monkeypatch.setattr(routes, "read_local_source_identity", lambda *args: failure != "identity_changed")
+    monkeypatch.setattr(routes, "preview_runtime_target", lambda *args: SimpleNamespace(
+        kind="switch" if failure == "wrong_kind" else "ac", role="PRIMARY", address="192.0.2.200"))
+    monkeypatch.setattr(routes, "verify_native_ac_current", verify)
+    root, handles = object(), object()
+    with routes._hold_native_trackside_status_verifier(runtime, site, root, handles) as check:
+        assert check(current) is (failure is None)
+    if failure in (None, "raw_missing"):
+        assert calls == [((site, root, handles, current), {"role": "PRIMARY", "address": "192.0.2.200"})]
+    else:
+        assert calls == []
+
+
+def test_formal_summary_route_reads_native_runtime_facts_with_static_fallback(inventory, monkeypatch):
+    from netconsole.backend import v2_persistent_trackside_ap as routes
+
+    site, scope, _, _, _, _, source, *_ = inventory
+    publish_trackside_ap_states(inventory, [{"ap_mac": "aa:bb:cc:dd:ee:ff", "state_raw": "R/B"}])
+    live = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
+    failed = False
+    profile_missing = False
+    local = SimpleNamespace(source_id=source, generation_id=1, name="TEST local", state="COMMITTED")
+
+    @contextmanager
+    def hold_profile(runtime):
+        yield None, None, None if profile_missing else local, "profile-id"
+
+    monkeypatch.setattr(routes, "hold_profile", hold_profile)
+    monkeypatch.setattr(routes, "read_local_source_identity", lambda *args: True)
+    monkeypatch.setattr(routes, "verify_native_ac_current", lambda *args, **kwargs: None)
+
+    @contextmanager
+    def hold_site(**kwargs):
+        if failed:
+            raise PermissionError("runtime temporarily unavailable")
+        yield scope, None, None
+
+    runtime = SimpleNamespace(enrollment=SimpleNamespace(site_id=site.site_id, root=site.directory.parent),
+        matches=lambda *_: True, hold_site=hold_site, _local_profile_id="profile-id")
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=_TOKEN)
+    install_persistent_trackside_ap_route(app, live, _LAUNCH, runtime=runtime)
+    with TestClient(app) as client:
+        params = {"site_id": str(site.site_id), "requested_launch_id": _LAUNCH, "ap_name": "unplanned"}
+        result = client.get(_PATH + "/summary", params=params, headers={DESKTOP_SESSION_HEADER: _TOKEN})
+        assert result.status_code == 200 and result.json()["last_reported_online_count"] == 1
+        assert result.json()["planned_count"] == 0 and result.json()["planning_target_count"] is None
+        profile_missing = True
+        for remembered_profile in ("profile-id", None):
+            runtime._local_profile_id = remembered_profile
+            result = client.get(_PATH + "/summary", params=params, headers={DESKTOP_SESSION_HEADER: _TOKEN})
+            assert result.status_code == 200 and result.json()["unknown_count"] == 1
+            assert result.json()["last_reported_online_count"] == 0 and result.json()["status_facts"] == "unavailable"
+        failed = True
+        result = client.get(_PATH + "/summary", params=params, headers={DESKTOP_SESSION_HEADER: _TOKEN})
+        assert result.status_code == 200 and result.json()["inventory_count"] == 1
+        assert result.json()["unknown_count"] == 1 and result.json()["status_facts"] == "unavailable"
+
+
+def test_status_reports_remain_independent_of_unavailable_optical_store(inventory):
+    from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_inventory_summary
+
+    site, scope, *_ = inventory
+    publish_trackside_ap_states(inventory, [{"ap_mac": "aa:bb:cc:dd:ee:ff", "state_raw": "R/M"}])
+    with closing(site._open("dynamic", writable=True)) as db, db:
+        db.execute("DROP TABLE fit_ap_optical_current")
+    summary = read_trackside_ap_inventory_summary(scope)
+    assert summary["last_reported_online_count"] == 1 and summary["unknown_count"] == 1
 
 
 def test_station_identity_filters_distinguish_same_name_organizations(inventory):
@@ -238,7 +547,8 @@ def test_station_identity_filters_distinguish_same_name_organizations(inventory)
         assert client.get(_PATH + "/summary", params=params | {"station_id": "01"}, headers=headers).status_code == 400
 
 
-def test_exact_switch_detail_identity_disambiguates_management_address_observation(inventory):
+@pytest.mark.parametrize("alias", [False, True])
+def test_exact_switch_detail_identity_disambiguates_management_address_observation(inventory, alias):
     site, scope, ap, _, _, _, source, peer, _, _ = inventory
     initial = read_trackside_ap_business(scope)["items"][0]
     switch = initial["switch_device_id"]
@@ -247,6 +557,8 @@ def test_exact_switch_detail_identity_disambiguates_management_address_observati
     assert original_address is not None
     backup = site.register_management_address(switch, "BACKUP", "192.0.2.19")
     generation = 1  # inventory enrolls the source once
+    if alias:
+        peer = peer | {"local_interface": "GigabitEthernet1/0/1", "neighbor_mac": "aabb.ccdd.eeff"}
     data = json.dumps([peer], sort_keys=True, separators=(",", ":"))
     _publish_verified_switch_lldp(scope, (switch, backup, source, generation, 100, "b"*64, data))
     tied = read_trackside_ap_business(scope)["items"][0]
