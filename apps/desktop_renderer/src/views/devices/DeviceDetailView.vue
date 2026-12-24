@@ -1,5 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { getRuntimeConfig } from '../../platform/runtime'
+import { siteContextMode } from '../../stores/siteContext'
+import DeviceArchiveListView from './DeviceArchiveListView.vue'
+import { scopedDeviceArchiveIdentity } from './deviceInventoryIdentity'
 import { ArrowLeft } from '@element-plus/icons-vue'
 import { useRoute, useRouter } from 'vue-router'
 
@@ -13,6 +17,8 @@ const router = useRouter()
 const deviceUuid = computed(() => String(route.params.deviceId || ''))
 const opticalHistoryInterface = computed(() => typeof route.query.optical_history_interface === 'string' ? route.query.optical_history_interface : '')
 const siteChanged = ref(false)
+const nativeMode = computed(() => Boolean(getRuntimeConfig().integerPersistentReadOnly) || siteContextMode.value==='v2-product')
+const nativeTarget = computed(() => scopedDeviceArchiveIdentity(route.query.site_id,route.params.deviceId))
 
 function leavePreviousSiteDetail(): void {
   siteChanged.value = true
@@ -28,7 +34,11 @@ function backToDevices(): void {
 </script>
 
 <template>
-  <section class="device-detail-page">
+  <template v-if="nativeMode">
+    <DeviceArchiveListView v-if="nativeTarget && !siteChanged" :key="nativeTarget.siteId+':'+nativeTarget.deviceId" :focused-device-id="nativeTarget.deviceId" :focused-site-id="nativeTarget.siteId" />
+    <el-alert v-else title="设备档案局点身份无法核实，请返回档案列表。" type="error" :closable="false" />
+  </template>
+  <section v-else class="device-detail-page">
     <div class="page-heading">
       <div>
         <el-button link :icon="ArrowLeft" @click="backToDevices">{{ t('device_archive.back', '返回档案列表') }}</el-button>

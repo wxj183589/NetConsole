@@ -4,6 +4,7 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { clearSiteContext, markSiteContextSwitching, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
 import DeviceArchiveListView from './DeviceArchiveListView.vue'
+import DeviceDetailView from './DeviceDetailView.vue'
 
 const m = vi.hoisted(() => ({
   config: vi.fn(), observe: vi.fn(), ready: vi.fn(), profile: vi.fn(), organizations: vi.fn(),
@@ -65,14 +66,15 @@ beforeEach(() => {
 })
 afterEach(() => { clearSiteContext(); setSiteContextMode('legacy') })
 
-async function render() {
+async function render(focusedSite?:string) {
   const router = createRouter({ history: createMemoryHistory(), routes: [
     { path: '/devices/archive', name: 'device-archives', component: DeviceArchiveListView },
+    { path: '/devices/:deviceId', name: 'device-detail', component: DeviceDetailView },
     { path: '/network/devices', name: 'device-management', component: { template: '<div />' } },
   ] })
-  await router.push('/devices/archive')
+  await router.push(focusedSite ? {name:'device-detail',params:{deviceId:device},query:{site_id:focusedSite}} : '/devices/archive')
   await router.isReady()
-  const wrapper = mount(DeviceArchiveListView, { global: { plugins: [router], directives: { loading: () => undefined }, stubs: {
+  const wrapper = mount(focusedSite ? DeviceDetailView : DeviceArchiveListView, { global: { plugins: [router], directives: { loading: () => undefined }, stubs: {
     DeviceGroupPanel: { props: ['organizationTree'], emits: ['select'], template: '<button @click="$emit(\'select\',[organizationTree[0].children[0].id])">选择车站</button>' },
     NcDataTable: { props: ['data'], template: '<div v-for="row in data" :key="row.device_id">{{ row.name }}<slot name="cell-actions" :row="row"/></div>' },
     ContextPanel: { template: '<aside><slot /></aside>' },
@@ -106,6 +108,7 @@ it('opens the original archive route on actual integer inventory, exact address 
   expect(wrapper.text()).toContain('GE1/0/1')
   expect(wrapper.text()).toContain(row.backup_address)
   expect(wrapper.text()).not.toContain(device)
+  expect(wrapper.findAll('a').find(a=>a.text()==='独立打开设备档案')?.attributes('href')).toContain('/devices/'+device+'?site_id='+site)
   await wrapper.get('select[aria-label="档案管理地址"]').setValue(backup)
   await wrapper.get('select[aria-label="档案观测类型"]').setValue('SWITCH_LLDP')
   await button(wrapper, '读取采集档案').trigger('click')
@@ -226,6 +229,29 @@ it('reads the manifest-bound original device archives in independently opened co
   expect(m.raw.mock.lastCall?.slice(1,3)).toEqual(['3',digest])
   await wrapper.get('select[aria-label="档案管理地址"]').setValue('1')
   expect(wrapper.text()).not.toContain('独立核验的原始 LLDP')
+  assertNoLegacy()
+  wrapper.unmount()
+})
+
+it('opens exact independent integer device archive through original detail route, without loading unrelated inventory or V1', async()=>{
+  const wrapper=await render(site)
+  expect(m.detail).toHaveBeenCalledWith(site,device,expect.objectContaining({signal:expect.any(AbortSignal)}))
+  expect(m.inventory).not.toHaveBeenCalled()
+  expect(m.archiveRead).toHaveBeenCalledWith({siteId:site,launchId:launch,deviceId:device},expect.any(AbortSignal))
+  expect(wrapper.text()).toContain(row.name)
+  expect(wrapper.text()).toContain('返回档案列表')
+  expect(wrapper.text()).toContain(row.backup_address)
+  assertNoLegacy()
+  markSiteContextSwitching()
+  await flushPromises()
+  expect(wrapper.text()).not.toContain(row.name)
+  wrapper.unmount()
+})
+it('rejects a same-integer archive from another site before any device API',async()=>{
+  const wrapper=await render('123')
+  expect(wrapper.text()).toContain('设备档案所属局点与当前局点不一致')
+  expect(m.detail).not.toHaveBeenCalled()
+  expect(m.inventory).not.toHaveBeenCalled()
   assertNoLegacy()
   wrapper.unmount()
 })

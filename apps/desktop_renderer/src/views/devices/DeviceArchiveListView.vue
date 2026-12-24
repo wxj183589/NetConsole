@@ -55,7 +55,8 @@ interface TableSelectionController<Row> {
   toggleRowSelection?(row: Row, selected?: boolean): void
 }
 
-const nativeArchiveMode = ref(Boolean(getRuntimeConfig().integerPersistentReadOnly) || siteContextMode.value === 'v2-product')
+const props=defineProps<{focusedDeviceId?:string;focusedSiteId?:string}>()
+const nativeArchiveMode = ref(Boolean(props.focusedDeviceId) || Boolean(getRuntimeConfig().integerPersistentReadOnly) || siteContextMode.value === 'v2-product')
 const nativeArchiveScope = ref<{ siteId: string; launchId: string; siteName: string; copyReadonly: boolean; archiveEditable: boolean; peerSourceEnabled: boolean; portCreateEnabled:boolean;fitApControllerCreateEnabled:boolean }>()
 const nativeArchiveError = ref('')
 let nativeArchiveRequest: AbortController | undefined
@@ -72,6 +73,10 @@ async function loadNativeArchiveScope() {
   const binding = runtime.hostType === 'electron' ? runtime.integerPersistentReadOnly : undefined
   if (!binding) {
     nativeArchiveError.value = '当前 V2 局点未就绪，设备档案不会回退到旧数据。'
+    return
+  }
+  if(props.focusedDeviceId && binding.siteId!==props.focusedSiteId){
+    nativeArchiveError.value='设备档案所属局点与当前局点不一致，请返回档案列表。'
     return
   }
   const context = activeSiteContext.value
@@ -412,7 +417,7 @@ onBeforeUnmount(() => {
   <section class="device-archive-list" aria-label="设备档案">
     <template v-if="nativeArchiveMode">
       <DeviceArchiveNativeWorkspace v-if="nativeArchiveScope" :key="`${nativeArchiveScope.siteId}:${nativeArchiveScope.launchId}`"
-        :expected-site-id="nativeArchiveScope.siteId" :expected-launch-id="nativeArchiveScope.launchId" :site-name="nativeArchiveScope.siteName" :copy-readonly="nativeArchiveScope.copyReadonly" :archive-editable="nativeArchiveScope.archiveEditable" :port-create-enabled="nativeArchiveScope.portCreateEnabled" :fit-ap-controller-create-enabled="nativeArchiveScope.fitApControllerCreateEnabled" :peer-source-enabled="nativeArchiveScope.peerSourceEnabled" />
+        :focused-device-id="props.focusedDeviceId" :expected-site-id="nativeArchiveScope.siteId" :expected-launch-id="nativeArchiveScope.launchId" :site-name="nativeArchiveScope.siteName" :copy-readonly="nativeArchiveScope.copyReadonly" :archive-editable="nativeArchiveScope.archiveEditable" :port-create-enabled="nativeArchiveScope.portCreateEnabled" :fit-ap-controller-create-enabled="nativeArchiveScope.fitApControllerCreateEnabled" :peer-source-enabled="nativeArchiveScope.peerSourceEnabled" />
       <div v-else-if="nativeArchiveError" class="archive-main">
         <el-alert type="error" :title="nativeArchiveError" :closable="false" />
         <el-button @click="loadNativeArchiveScope">重试</el-button>

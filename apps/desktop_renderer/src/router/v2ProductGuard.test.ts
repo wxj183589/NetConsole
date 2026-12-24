@@ -17,6 +17,13 @@ describe('V2 product route guard', () => {
     }
   })
 
+  it('allows only explicit site-scoped integer device archives, never old UUID or unscoped IDs',()=>{
+    const target={name:'device-detail',meta:{title:'设备档案'},hash:'',params:{deviceId:'9007199254740995'},query:{site_id:'9007199254740993'}}
+    expect(enforceV2ProductRoute(target as never,true)).toBeUndefined()
+    for(const bad of [{params:{deviceId:'legacy-uuid'}},{query:{}},{query:{site_id:'1',bad:'x'}},{params:{deviceId:'9223372036854775808'}}]){
+      expect(enforceV2ProductRoute({...target,...bad} as never,true)).toMatchObject({name:'v2-product-unavailable'})
+    }
+  })
   it('admits only native SFTP view in the file manager',()=>{
     expect(enforceV2ProductRoute(route('device-file-manager','文件管理',{view:'sftp'}),true)).toBeUndefined()
     for(const view of ['local','downloads','unknown']){
