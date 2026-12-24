@@ -182,6 +182,8 @@ export interface OwnedPersistentCatalog {
     Promise<'failed'|'exists'|'unconfirmed'|{requestId:string;scope:{target:string;session:NativeTerminalSession}}>
   readonly prepareRuntimeSftpRename?: (handle:string,source:string,name:string)=>
     Promise<'failed'|'exists'|'unconfirmed'|{requestId:string;scope:{source:string;target:string;session:NativeTerminalSession}}>
+  readonly prepareRuntimeSftpDelete?: (handle:string,source:string)=>
+    Promise<'failed'|'exists'|'unconfirmed'|{requestId:string;scope:{source:string;session:NativeTerminalSession}}>
   readonly prepareRuntimeSftpUpload?: (handle:string,directory:string,name:string,length:number,digest:string)=>
     Promise<'failed'|'exists'|'unconfirmed'|{requestId:string;scope:{target:string;session:NativeTerminalSession}}>
   readonly runtimeCollectionOperations?: readonly V2NativeCollectionOperation[]

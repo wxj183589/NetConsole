@@ -34,6 +34,7 @@ import { bindCatalogWindowTitle, catalogSiteLabel, catalogCollectorSourcePrepara
 import { promptFitApCredential } from './fit-ap-credential-dialog'
 import { saveNativeSftpDownload } from '../../scripts/persistent-sftp-download.mjs'
 import { uploadNativeSftpFile } from '../../scripts/persistent-sftp-upload.mjs'
+import { deleteNativeSftpFile } from '../../scripts/persistent-sftp-delete.mjs'
 import { renameNativeSftpFile } from '../../scripts/persistent-sftp-rename.mjs'
 import { createNativeSftpDirectory } from '../../scripts/persistent-sftp-directory.mjs'
 import { saveNativeConfigExport, validateNativeConfigExport } from '../../scripts/persistent-config-export.mjs'
@@ -63,6 +64,7 @@ const localSshChannel = 'netconsole:v2-catalog:configure-ssh'
 const nativeTerminalChannel = 'netconsole:v2-catalog:native-terminal'
 const nativeSftpDownloadChannel = 'netconsole:v2-catalog:sftp-download'
 const nativeSftpUploadChannel = 'netconsole:v2-catalog:sftp-upload'
+const nativeSftpDeleteChannel = 'netconsole:v2-catalog:sftp-delete'
 const nativeSftpRenameChannel = 'netconsole:v2-catalog:sftp-rename'
 const nativeSftpDirectoryChannel = 'netconsole:v2-catalog:sftp-mkdir'
 const nativeConfigExportChannel = 'netconsole:v2-catalog:config-export'
@@ -1445,6 +1447,21 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     try{return {status:await pending}}
     finally{if(fileActionPending===pending)fileActionPending=undefined}
   })
+  ipcMain.handle(nativeSftpDeleteChannel,async(event,value:unknown)=>{
+    requireShell(event)
+    if(surface!=='product'||owned.copyReadonly||!owned.runtimeTerminalEnabled||!owned.prepareRuntimeSftpDelete||fileActionBusy())
+      throw new Error('当前产品 SFTP 文件删除不可用')
+    const request=value as {handle:string;remoteSource:string}
+    if(!request||typeof request!=='object'||Object.keys(request).sort().join(',')!=='handle,remoteSource'
+      ||typeof request.handle!=='string'||typeof request.remoteSource!=='string')throw new Error('SFTP 文件选择无效')
+    const pending=deleteNativeSftpFile({owned,handle:request.handle,remoteSource:request.remoteSource,isCurrent,
+      confirm:async({remoteSource,address,role})=>(await dialog.showMessageBox(window,{type:'warning',title:'删除远程文件',
+        message:`SSH ${address}（${role==='PRIMARY'?'主管理地址':'备用管理地址'}）`,detail:`将永久删除所选远程文件：\n${remoteSource}\n无法撤销；仅删除这个文件，不删除目录或递归处理。`,
+        buttons:['取消','确认永久删除'],defaultId:0,cancelId:0})).response===1})
+    fileActionPending=pending
+    try{return {status:await pending}}
+    finally{if(fileActionPending===pending)fileActionPending=undefined}
+  })
   ipcMain.handle(nativeSftpUploadChannel,async(event,value:unknown)=>{
     requireShell(event)
     if(surface!=='product'||owned.copyReadonly||!owned.runtimeTerminalEnabled||!owned.prepareRuntimeSftpUpload||fileActionBusy())
@@ -1536,6 +1553,7 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     ipcMain.removeHandler(nativeSftpUploadChannel)
     ipcMain.removeHandler(nativeSftpDirectoryChannel)
     ipcMain.removeHandler(nativeSftpRenameChannel)
+    ipcMain.removeHandler(nativeSftpDeleteChannel)
     ipcMain.removeHandler(nativeConfigExportChannel)
     ipcMain.removeHandler(DESKTOP_IPC.downloadBackendResource)
     ipcMain.removeHandler(DESKTOP_IPC.writeClipboardText)

@@ -240,6 +240,30 @@ def test_native_sftp_real_ssh_sidecar_browse_download_and_close(tmp_path,ordinar
             assert prepare_rename(rid,name="wrong.bin",source="/home/renamed.bin")["status"]=="prepared"
             assert client.post(rename_path.replace("/1/sftp/","/2/sftp/"),params=params,headers=headers|{"x-netconsole-sftp-rename-request":rid}).status_code==403
             assert not (home/"wrong.bin").exists()
+            delete_path=path+"/delete"
+            def prepare_delete(request_id,source="/home/renamed.bin",handle="1"):
+                assert runtime_terminal_private_command({"command":"prepare-runtime-sftp-delete","request_id":request_id,
+                    "site_id":str(site.site_id),"launch_id":ordinary.launch,"handle":handle,
+                    "source":source},requests=requests,site_id=site.site_id,
+                    launch_id=ordinary.launch,running=lambda:True,output=output)
+                return json.loads(output.getvalue().splitlines()[-1])
+            assert client.post(delete_path,params=params,headers=headers).status_code==403
+            assert prepare_delete("1"*32,source="/outside.txt")["status"]=="failed"
+            assert prepare_delete("2"*32,source="/home/sub")["status"]=="failed"
+            assert prepare_delete("3"*32)["scope"]["source"]=="/home/renamed.bin"
+            assert client.post(delete_path.replace("/1/sftp/","/2/sftp/"),params=params,headers=headers|{"x-netconsole-sftp-delete-request":"3"*32}).status_code==403
+            assert (home/"renamed.bin").exists()
+            assert prepare_delete("4"*32)["status"]=="prepared"
+            (home/"renamed.bin").write_bytes(b"changed after confirmation")
+            assert client.post(delete_path,params=params,headers=headers|{"x-netconsole-sftp-delete-request":"4"*32}).status_code==403
+            assert (home/"renamed.bin").read_bytes()==b"changed after confirmation"
+            assert prepare_delete("5"*32)["status"]=="prepared"
+            assert client.delete(path,params=params,headers=headers).json()["status"]=="busy"
+            result=client.post(delete_path,params=params,headers=headers|{"x-netconsole-sftp-delete-request":"5"*32})
+            assert result.status_code==200 and result.json()["status"]=="deleted"
+            assert not (home/"renamed.bin").exists()
+            assert client.post(delete_path,params=params,headers=headers|{"x-netconsole-sftp-delete-request":"5"*32}).status_code==403
+            assert (home/"sub").is_dir() and (root/"outside.txt").read_bytes()==b"outside"
             assert client.delete(path,params=params,headers=headers).json()["status"]=="closed"
             assert transport._sftp is None and not shell_channel.closed
             assert client.delete("/api/v2/integer/terminal/sessions/1",params=params,headers=headers).json()["status"]=="closed"
@@ -292,3 +316,25 @@ def test_native_sftp_rename_lost_ack_does_not_retry_or_undo(tmp_path):
     with pytest.raises(NativeSftpRenameUnconfirmed):
         browser.rename_file("/home/source","target",expected,Event())
     assert server.calls==1 and not (root/"source").exists() and (root/"target").read_bytes()==b"original"
+
+
+def test_native_sftp_delete_lost_ack_does_not_repeat(tmp_path):
+    import posixpath
+    from types import SimpleNamespace
+    from netconsole.application.rail_transit.v2_native_sftp import NativeSftpDeleteUnconfirmed
+    root=tmp_path/"home";root.mkdir();(root/"source").write_bytes(b"original");(root/"neighbor").write_bytes(b"preserve")
+    class LostAck:
+        calls=0
+        def normalize(self,path):return "/home" if path=="." else posixpath.normpath(path)
+        def lstat(self,path):
+            result=(tmp_path/path.lstrip("/")).lstat()
+            return SimpleNamespace(st_mode=result.st_mode,st_size=result.st_size,st_mtime=int(result.st_mtime))
+        def remove(self,source):
+            self.calls+=1
+            (tmp_path/source.lstrip("/")).unlink()
+            raise OSError("remote acknowledgement lost")
+    server=LostAck();browser=NativeSftpBrowser(server)
+    expected=browser.delete_target("/home/source")
+    with pytest.raises(NativeSftpDeleteUnconfirmed):
+        browser.delete_file("/home/source",expected,Event())
+    assert server.calls==1 and not (root/"source").exists() and (root/"neighbor").read_bytes()==b"preserve"

@@ -63,6 +63,7 @@ export function createElectronAdapter(bridge: NetConsoleDesktopBridge): Platform
     },
     mkdirV2NativeSftp: async request=>{if(!bridge.mkdirV2NativeSftp)throw new Error("V2 SFTP新建目录不可用");return bridge.mkdirV2NativeSftp(request)},
     renameV2NativeSftp: async request=>{if(!bridge.renameV2NativeSftp)throw new Error("V2 SFTP改名不可用");return bridge.renameV2NativeSftp(request)},
+    deleteV2NativeSftp: async request=>{if(!bridge.deleteV2NativeSftp)throw new Error("V2 SFTP删除不可用");return bridge.deleteV2NativeSftp(request)},
     uploadV2NativeSftp: async request => {
       if (!bridge.uploadV2NativeSftp) throw new Error("V2 SFTP 上传不可用")
       return bridge.uploadV2NativeSftp(request)

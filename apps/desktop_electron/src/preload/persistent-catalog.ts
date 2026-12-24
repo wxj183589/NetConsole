@@ -26,6 +26,7 @@ contextBridge.exposeInMainWorld('netconsoleDesktop', Object.freeze({
   downloadV2NativeSftp: (request: {handle:string;remotePath:string}) => ipcRenderer.invoke('netconsole:v2-catalog:sftp-download',request),
   mkdirV2NativeSftp: (request:{handle:string;remoteDirectory:string;name:string}) => ipcRenderer.invoke('netconsole:v2-catalog:sftp-mkdir',request),
   renameV2NativeSftp: (request:{handle:string;remoteSource:string;name:string}) => ipcRenderer.invoke('netconsole:v2-catalog:sftp-rename',request),
+  deleteV2NativeSftp: (request:{handle:string;remoteSource:string}) => ipcRenderer.invoke('netconsole:v2-catalog:sftp-delete',request),
   uploadV2NativeSftp: (request: {handle:string;remoteDirectory:string}) => ipcRenderer.invoke('netconsole:v2-catalog:sftp-upload',request),
   writeClipboardText: (text:string)=>ipcRenderer.invoke(DESKTOP_IPC.writeClipboardText,validateClipboardText(text)),
   downloadBackendResource: (request:BackendDownloadRequest)=>ipcRenderer.invoke(DESKTOP_IPC.downloadBackendResource,request),
