@@ -381,7 +381,7 @@ def _validate_inventory_filters(ap_name: str | None, station: str | None, statio
 
 def read_trackside_ap_inventory_summary(
     site, *, ap_name: str | None = None, station: str | None = None, station_id: int | None = None,
-    organization_id: int | None = None, include_descendants: bool = False,
+    organization_id: int | None = None, include_descendants: bool = False, _verify_resources=None,
 ) -> dict:
     """Filtered inventory and last verified reports, never live reachability."""
     if not site.active():
@@ -411,7 +411,7 @@ def read_trackside_ap_inventory_summary(
                  AND (? IS NULL OR ap.org_id IN (SELECT org_id FROM selected_orgs))""",
             (organization_id, int(include_descendants), ap_name, ap_name, station, station, station_id, station_id, organization_id),
         ).fetchone()
-        states = _last_reported_summary(static, site, total, ap_name=ap_name, station=station,
+        states = _last_reported_summary(static, site, total, verify_resources=_verify_resources, ap_name=ap_name, station=station,
             station_id=station_id, organization_id=organization_id, include_descendants=include_descendants)
     return {"inventory_count": total, "planned_count": planned, "assigned_station_count": grouped, "linked_ac_count": linked,
             "planning_target_count": None, "completion_rate": None, **states}
@@ -443,57 +443,76 @@ def _reported_category(item):
     return next(iter(categories)) if len(categories) == 1 else "unknown"
 
 
-def _last_reported_page(static, dynamic, site_id, page):
+def _load_status_reports(static, dynamic, site_id, acs, cache, verify_resources):
     from netconsole.repositories.v2_integer_foundation import _FIT_AP_RESOURCE_CURRENT_DDL
     from netconsole.repositories.v2_persistent_fit_ap_resources import _qualify, _resources_json
 
-    _, candidates, ambiguous, _, _, _ = _read_current(static, dynamic, site_id, page, include_optical=False)
-    targets = {}
-    for ap, _, _, ac, *_ in page:
-        matches = candidates.get(ap, {})
-        if ac is None or ap in ambiguous or len(matches) != 1:
-            continue
-        (_, _, mac), _ = next(iter(matches.items()))
-        mac = _complete_mac(mac)
-        if mac is not None:
-            targets[ap] = ac, mac
-    if not targets:
-        return {}
+    acs = sorted(set(acs) - cache["reports"].keys())
+    if not acs:
+        return
     _qualify(dynamic, site_id, "dynamic", "fit_ap_resource_current", _FIT_AP_RESOURCE_CURRENT_DDL)
-    acs = sorted({ac for ac, _ in targets.values()})
     addresses = _approved_addresses(static, acs)
-    bindings = _latest_bindings(static, {*targets, *acs})
-    reports = defaultdict(list)
+    bindings = _latest_bindings(static, acs)
+    for ac in acs:
+        cache["reports"][ac] = []
     rows = dynamic.execute(
         f"SELECT ac_id,address_id,source_id,generation_id,observed_at_ns,evidence,resources_json "
         f"FROM fit_ap_resource_current WHERE ac_id IN ({_placeholders(acs)})", acs,
     )
-    raw_bytes = 0
-    for index, (ac, address, source, generation, stamp, proof, raw) in enumerate(rows):
-        if index >= _MAX_EVIDENCE:
+    for ac, address, source, generation, stamp, proof, raw in rows:
+        cache["rows"] += 1
+        if cache["rows"] > _MAX_EVIDENCE:
             raise ValueError("FIT-AP status observation scope exceeds bounded read")
         if (ac, address) not in addresses or (ac, source, generation) not in bindings:
             continue
         require_id(stamp)
         if type(proof) is not str or not _PROOF.fullmatch(proof) or type(raw) is not str:
             raise ValueError("invalid FIT-AP status observation proof")
-        raw_bytes += len(raw.encode("utf-8"))
-        if raw_bytes > 16 * 1024 * 1024:
+        cache["bytes"] += len(raw.encode("utf-8"))
+        if cache["bytes"] > 16 * 1024 * 1024:
             raise ValueError("FIT-AP status observation bytes exceed bounded read")
         items = json.loads(raw)
         if _resources_json(items) != raw:
             raise ValueError("invalid FIT-AP status observation payload")
-        by_mac = defaultdict(list)
+        if verify_resources is not None and not verify_resources({"status": "observed",
+            "ac_id": ac, "address_id": address, "source_id": source, "generation_id": generation,
+            "observed_at_ns": stamp, "evidence": proof, "items": items}):
+            raise ValueError("FIT-AP status native evidence is unavailable")
+        by_mac = {}
         for item in items:
             mac = _complete_mac(item.get("ap_mac"))
             if mac is not None:
-                by_mac[mac].append(item)
-        for ap, (controller, mac) in targets.items():
-            if controller != ac or (ap, source, generation) not in bindings:
+                by_mac[mac] = "unknown" if mac in by_mac else _reported_category(item)
+        cache["reports"][ac].append((source, generation, stamp, by_mac))
+
+
+def _last_reported_page(static, dynamic, site_id, page, cache, verify_resources):
+    _, candidates, ambiguous, _, _, _ = _read_current(static, dynamic, site_id, page, include_optical=False)
+    targets = {}
+    for ap, _, _, ac, *_ in page:
+        matches = candidates.get(ap, {})
+        for _, _, reported_mac in matches:
+            mac = _complete_mac(reported_mac)
+            if mac is not None:
+                cache["owners"][mac].add(ap)
+        if ap in ambiguous or len(matches) != 1:
+            continue
+        (_, _, mac), _ = next(iter(matches.items()))
+        mac = _complete_mac(mac)
+        if mac is not None:
+            cache["owners"][mac].add(ap)
+            if ac is not None:
+                targets[ap] = ac, mac
+    if not targets:
+        return {}
+    _load_status_reports(static, dynamic, site_id, (ac for ac, _ in targets.values()), cache, verify_resources)
+    bindings = _latest_bindings(static, targets)
+    reports = defaultdict(list)
+    for ap, (ac, mac) in targets.items():
+        for source, generation, stamp, by_mac in cache["reports"][ac]:
+            if (ap, source, generation) not in bindings:
                 continue
-            items = by_mac.get(mac, [])
-            category = _reported_category(items[0]) if len(items) == 1 else "unknown"
-            reports[ap].append((stamp, category))
+            reports[ap].append((stamp, by_mac.get(mac, "unknown")))
     result = {}
     for ap, observations in reports.items():
         newest = max(stamp for stamp, _ in observations)
@@ -503,25 +522,30 @@ def _last_reported_page(static, dynamic, site_id, page):
     return result
 
 
-def _last_reported_summary(static, site, total, **filters):
+def _last_reported_summary(static, site, total, *, verify_resources=None, **filters):
     result = {"status_basis": "last_verified_observation", "status_facts": "unavailable",
         "last_reported_online_count": 0, "last_reported_offline_count": 0, "unknown_count": total,
         "oldest_status_observed_at_ns": None, "newest_status_observed_at_ns": None}
     if "dynamic" not in site.domains or total > _MAX_FILTER_SCAN:
         return result
     try:
-        rows = _inventory_rows(static, after_id=None, limit=_MAX_FILTER_SCAN, selected_ids=(), **filters)
+        selected = {row[0] for row in _inventory_rows(static, after_id=None, limit=_MAX_FILTER_SCAN, selected_ids=(), **filters)}
+        # A query filter never establishes uniqueness. Inspect all active AP
+        # identities in this pinned site before aggregating the selected range.
+        rows = _inventory_rows(static, after_id=None, limit=_MAX_FILTER_SCAN, selected_ids=(),
+            ap_name=None, station=None, station_id=None, organization_id=None, include_descendants=False)
+        if len(rows) > _MAX_FILTER_SCAN:
+            return result
         reports = {}
+        cache = {"reports": {}, "bytes": 0, "rows": 0, "owners": defaultdict(set)}
         with closing(site._open("dynamic")) as dynamic:
             _begin_read(dynamic)
             for start in range(0, len(rows), _MAX_PAGE):
-                reports.update(_last_reported_page(static, dynamic, site.site_id, rows[start:start + _MAX_PAGE]))
-        owners = defaultdict(set)
-        for ap, (identity, _, _) in reports.items():
-            owners[identity].add(ap)
+                reports.update(_last_reported_page(static, dynamic, site.site_id, rows[start:start + _MAX_PAGE],
+                    cache, verify_resources))
         times = []
         for ap, (identity, category, stamp) in reports.items():
-            if len(owners[identity]) != 1 or category == "unknown":
+            if ap not in selected or len(cache["owners"][identity[1]]) != 1 or category == "unknown":
                 continue
             result[f"last_reported_{category}_count"] += 1
             result["unknown_count"] -= 1

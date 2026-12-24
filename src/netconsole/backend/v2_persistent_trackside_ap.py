@@ -1,15 +1,54 @@
 """Read-only trackside AP business surface on the authenticated integer Catalog."""
+from contextlib import ExitStack, contextmanager
 import re
 import sqlite3
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 
 from netconsole.application.rail_transit.v2_trackside_ap_export import build_trackside_ap_workbook
+from netconsole.application.rail_transit.v2_persistent_ac_resources import verify_native_ac_current
+from netconsole.backend.v2_product_local_source import hold_profile
 from netconsole.core.v2_integer_identity import encode_id, require_id
+from netconsole.repositories.v2_persistent_collector_source import read_local_source_identity
 from netconsole.repositories.v2_persistent_trackside_ap import (read_trackside_ap_business, read_trackside_ap_inventory_summary,
     read_trackside_ap_placement, read_trackside_ap_selection, TracksideEvidenceScopeLimit, validate_trackside_ap_evidence_filters)
+from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
 
 _NO_STORE = {"Cache-Control": "no-store"}
+_STATUS_PROOF_ERRORS = (OSError, ValueError, RuntimeError, sqlite3.DatabaseError)
+
+
+@contextmanager
+def _hold_native_trackside_status_verifier(runtime, site, root, raw_handles):
+    """Recheck local Raw/Tasks/History using the existing native AC verifier."""
+    with ExitStack() as held:
+        try:
+            _, _, local, file_id = held.enter_context(hold_profile(runtime))
+            if local is None:
+                if runtime._local_profile_id is not None:
+                    raise ValueError("trackside status source profile disappeared")
+            elif (local.state != "COMMITTED" or file_id != runtime._local_profile_id
+                  or not read_local_source_identity(site, local.source_id, local.generation_id, local.name)):
+                raise ValueError("trackside status source profile differs")
+        except _STATUS_PROOF_ERRORS:
+            yield lambda *_: False
+            return
+
+        def verify(current):
+            if local is None or current["source_id"] != local.source_id:
+                return True  # Keep the existing peer/imported reader contract.
+            try:
+                if current["generation_id"] != local.generation_id:
+                    return False
+                target = preview_runtime_target(site, current["ac_id"], current["address_id"])
+                if target.kind != "ac":
+                    return False
+                verify_native_ac_current(site, root, raw_handles, current, role=target.role, address=target.address)
+            except _STATUS_PROOF_ERRORS:
+                return False
+            return True
+
+        yield verify
 
 
 def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,runtime=None) -> None:
@@ -71,8 +110,9 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
                 organization_id=organization, include_descendants=descendants)
             if runtime is not None and "dynamic" not in site.domains:
                 try:
-                    with runtime.hold_site() as (native, _, __), native.transaction_guard():
-                        summary = read_trackside_ap_inventory_summary(native, **options)
+                    with runtime.hold_site() as (native, root, held), native.transaction_guard():
+                        with _hold_native_trackside_status_verifier(runtime, native, root, held) as verify:
+                            summary = read_trackside_ap_inventory_summary(native, _verify_resources=verify, **options)
                 except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
                     summary = read_trackside_ap_inventory_summary(site, **options)
             else:
