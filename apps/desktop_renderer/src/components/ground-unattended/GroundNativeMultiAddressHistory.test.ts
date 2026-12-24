@@ -121,12 +121,47 @@ it('merges independent local and peer Mesh commands by original receive nanoseco
   expect(rows[2]!.text()).toContain('.123000001')
   expect(rows[0]!.text()).not.toContain('CONNECTED')
   await rows[0]!.get('button').trigger('click')
+  expect(wrapper.get('[data-testid="native-replay-clock"]').text()).toContain('已到达 1 / 3')
   expect(wrapper.text()).toContain('任务终态时间')
   expect(wrapper.text()).toContain('真实AP')
   expect(wrapper.text()).toContain('CONNECTED')
   expect(mesh).toHaveBeenCalledWith(expect.objectContaining({deviceId:'17',addressId:'13',role:'BACKUP'}),expect.objectContaining({operation:'MR_MESH_LINK',peer:false}))
   expect(mesh).toHaveBeenCalledWith(expect.objectContaining({deviceId:'17',addressId:'13',role:'BACKUP'}),expect.objectContaining({operation:'MR_MESH_LINK',peer:true}))
   wrapper.unmount()
+})
+
+it('resumes across midnight at the exact first nanosecond of the next address page and preserves unparsed logs', async () => {
+  const start = '2026-12-21T23:59:59.999Z', midnight = '2026-12-22T00:00:00.000Z', end = '2026-12-22T00:00:00.001Z'
+  const ns = BigInt(Date.parse(midnight)) * 1_000_000n
+  const logTargets = targets.map(target => ({ ...target, kind: 'SYSLOG' as const, from: start, before: end }))
+  logs.mockReset().mockImplementation(async (selection, options) => {
+    const tail = selection.addressId === '14', count = tail ? 2 : 32
+    expect(options.after).toBeUndefined()
+    expect([selection.from, selection.before]).toEqual([start, end])
+    return { items: Array.from({ length: count }, (_, index) => ({
+      device_id: 17, address_id: Number(selection.addressId), session_id: 9, raw_stream_id: tail ? 4 : 3,
+      run_id: 1, segment_id: 1, source_port: 514, mapping_state: 'MAPPED',
+      sequence: index + 1, received_ns: String(ns + BigInt(tail ? index + 1 : index - 32)),
+      source_ip: tail ? '10.0.0.4' : '10.0.0.3', transport: 'TCP', origin: 'NATIVE_CAPTURE',
+      parse_state: tail ? 'UNINTERPRETED' : 'PARSED', format: tail ? null : 'rfc3164',
+      priority: tail ? null : 13, message: tail ? null : '跨日前日志', reported_time_text: null,
+      device_time_with_offset: null, radio_event: null,
+    })), has_more: false, next_cursor: null }
+  })
+  const wrapper = mount(GroundNativeMultiAddressHistory, { props: { targets: logTargets }, global: {
+    stubs: { ElButton: button, HistoryV2TimeNavigator: true, V2SyslogRadioEventCell: true },
+  } })
+  try {
+    await flushPromises()
+    expect(wrapper.findAll('li')).toHaveLength(32)
+    await wrapper.findAll('button').find(item => item.text() === '下一页')!.trigger('click'); await flushPromises()
+    const observations = wrapper.findAll('li')
+    expect(observations.map(row => row.text())).toEqual([
+      expect.stringContaining('.000000001'), expect.stringContaining('.000000002'),
+    ])
+    expect(observations.every(row => row.text().includes('10.0.0.4') && row.text().includes('未解析'))).toBe(true)
+    expect(wrapper.get('[data-testid="native-replay-clock"]').text()).toContain('已到达 1 / 2')
+  } finally { wrapper.unmount() }
 })
 
 it('exports only the explicitly selected Mesh lane over the current zoom window, and suppresses stale completion',async()=>{
