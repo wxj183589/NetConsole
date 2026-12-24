@@ -2145,6 +2145,49 @@ def test_native_device_archive_csv_exports_exact_filtered_scope_without_credenti
     assert _snapshot(site.root) == before
 
 
+def test_native_archive_csv_preserves_every_management_address_in_role_order(enrolled):
+    import csv
+    from io import StringIO
+
+    site, issue = enrolled
+    line = site.register_organization('Address line', 'line')
+    site.register_site_profile('Synthetic site', line)
+    device = site.register_device('=unsafe', kind='ac', org_id=line)
+    expected = {'PRIMARY': ['192.0.2.9', '2001:db8::1', '192.0.2.2'],
+                'BACKUP': ['192.0.2.9', '2001:db8::2']}
+    for role, addresses in expected.items():
+        for address in addresses:
+            site.register_management_address(device, role, address)
+    enrollment = issue()
+    before = _snapshot(site.root)
+    with _open(enrollment) as app, TestClient(app) as client:
+        response = client.get('/api/v2/integer/catalog/device-archive/export', headers=_HEADERS,
+                              params={'site_id': str(_SITE), 'requested_launch_id': _LAUNCH, 'search': '2001:db8::1'})
+        assert response.status_code == 200, response.text
+        rows = list(csv.reader(StringIO(response.content.decode('utf-8-sig'))))
+        assert len(rows) == 2 and all(len(row) == 12 for row in rows)
+        assert rows[1][1] == "'=unsafe"
+        assert rows[1][4].splitlines() == expected['PRIMARY']
+        assert rows[1][5].splitlines() == expected['BACKUP']
+        assert response.headers['content-length'] == str(len(response.content))
+    assert _snapshot(site.root) == before
+
+
+def test_native_archive_csv_preserves_size_limit_without_partial_download(enrolled, monkeypatch):
+    from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+
+    _, issue = enrolled
+    # Check the response cap without allocating hundreds of thousands of database rows.
+    row = (1, 'Large address list', 'ac', None, False, '192.0.2.1\n' * (2 * 1024 * 1024),
+           None, None, None, None, None, None, None, None)
+    monkeypatch.setattr(IntegerCatalog, 'export_archive_inventory', lambda self, **filters: [row])
+    with _open(issue()) as app, TestClient(app) as client:
+        response = client.get('/api/v2/integer/catalog/device-archive/export', headers=_HEADERS,
+                              params={'site_id': str(_SITE), 'requested_launch_id': _LAUNCH})
+        assert response.status_code == 413 and 'content-disposition' not in response.headers
+        assert response.headers['cache-control'] == 'no-store'
+
+
 def test_native_archive_csv_rejects_excess_scope_without_partial_download(enrolled):
     site, issue = enrolled
     with closing(site._open("static", writable=True)) as db, db:

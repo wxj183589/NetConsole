@@ -366,6 +366,14 @@ class IntegerCatalog:
     def export_archive_inventory(self, *, search: str | None = None, organization_id: int | None = None,
                                  unassigned: bool = False, kind: str | None = None) -> list[tuple]:
         """A single pinned Static read, including the actual direct organization label."""
+        # Inventory rows summarize the first address per role. The exported archive
+        # must retain every registered address, including later matching addresses.
+        address_columns = ", ".join(
+            "(SELECT group_concat(address, char(10)) FROM (SELECT address FROM management_addresses "
+            f"WHERE device_id=d.device_id AND role='{role}' ORDER BY address_id))"
+            for role in ("PRIMARY", "BACKUP")
+        )
+        export_columns = "d.device_id, d.name, d.kind, d.org_id, d.retired, " + address_columns
         cte, where, params = _inventory_filter(search=search, organization_id=organization_id,
             unassigned=unassigned, kind=kind, after_id=None)
         from netconsole.repositories.v2_persistent_device_metadata import _table, _text
@@ -376,7 +384,7 @@ class IntegerCatalog:
             fields = ", m.vendor, m.model, m.serial, m.source, m.updated_at_ns" if metadata else ", NULL,NULL,NULL,NULL,NULL"
             join = " LEFT JOIN device_metadata m ON m.device_id=d.device_id " if metadata else " "
             with closing(connection.execute(
-                cte + "SELECT " + _INVENTORY_DEVICE_COLUMNS + ", o.name, (SELECT display_name FROM site_profile WHERE site_id = ?)" + fields + " FROM devices d "
+                cte + "SELECT " + export_columns + ", o.name, (SELECT display_name FROM site_profile WHERE site_id = ?)" + fields + " FROM devices d "
                 "LEFT JOIN organizations o ON o.org_id=d.org_id" + join + "WHERE " + where
                 + " ORDER BY d.device_id LIMIT ?", (*params[:1], self.site.site_id, *params[1:], 5001) if cte else (self.site.site_id, *params, 5001),
             )) as cursor:
