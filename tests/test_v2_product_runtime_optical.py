@@ -1266,3 +1266,103 @@ def test_local_optical_history_reopens_original_values_and_exact_receipt_without
                     db.execute("UPDATE collection_admissions SET raw_receipt_sha256=? WHERE task_id=?",(item.raw_receipt_sha256,tasks[0]))
                     db.commit()
     assert calls==f.calls
+
+
+def test_native_optical_cold_current_refuses_unconfirmed_projection(ordinary,monkeypatch):
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task,read_collection_raw_evidence
+    f=ordinary;site=f.site
+    budget=ResourceBudget()
+    def new_owner(runtime):
+        return ProductRuntimeOpticalCoordinator(runtime,"FIT_AP_OPTICAL",budget=budget,
+            sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
+    def prepare(owner,token):
+        selected=owner.prepare(f.ap,f.backup,token)
+        owner.provide(token,selected,22,"fixture","synthetic")
+    def app_for(runtime,owner,scheduler):
+        app=FastAPI()
+        app.add_middleware(DesktopSessionMiddleware,token="b"*32)
+        view=_ReadOnlySite(site.directory,site.site_id,Event(),domains=("static",))
+        install_persistent_fit_ap_optical_route(app,view,runtime.launch_id,runtime_owner=owner,scheduler=scheduler)
+        return app
+    path="/api/v2/integer/catalog/fit-ap-optical"
+    params={"site_id":str(site.site_id),"requested_launch_id":f.launch,"fit_ap_id":str(f.ap),"address_id":str(f.backup)}
+    headers={DESKTOP_SESSION_HEADER:"b"*32}
+    prepare(f.coordinator,"b"*32)
+    with open_catalog_collection_scheduler() as scheduler,TestClient(app_for(f.runtime,f.coordinator,scheduler)) as client:
+        first=client.post(path+"/collect",params=params,headers=headers|{"x-netconsole-optical-request":"b"*32})
+        assert first.status_code==200 and first.json()["status"]=="observed",first.text
+        first_task=int(first.json()["task_id"])
+        assert client.get(path,params=params,headers=headers).json()["items"][0]["rx_dbm"]==-7.55
+        with f.runtime.hold_site() as (native_site,_,__):
+            prior=read_collection_raw_evidence(native_site,first_task)
+        with closing(site._open("dynamic",writable=True)) as db,db:
+            old_evidence,old_rx=db.execute("SELECT evidence,rx_dbm FROM fit_ap_optical_current WHERE fit_ap_id=? AND address_id=?",(f.ap,f.backup)).fetchone()
+            db.execute("UPDATE fit_ap_optical_current SET evidence=? WHERE fit_ap_id=? AND address_id=?",("0"*64,f.ap,f.backup))
+        try:
+            assert client.get(path,params=params,headers=headers).status_code==503
+        finally:
+            with closing(site._open("dynamic",writable=True)) as db,db:
+                db.execute("UPDATE fit_ap_optical_current SET evidence=?,rx_dbm=? WHERE fit_ap_id=? AND address_id=?",(old_evidence,old_rx+1,f.ap,f.backup))
+        try:
+            assert client.get(path,params=params,headers=headers).status_code==503
+        finally:
+            with closing(site._open("dynamic",writable=True)) as db,db:
+                db.execute("UPDATE fit_ap_optical_current SET rx_dbm=? WHERE fit_ap_id=? AND address_id=?",(old_rx,f.ap,f.backup))
+        assert client.get(path,params=params,headers=headers).status_code==200
+        publish=optical.publish_native_fit_ap_optical
+        def commit_then_fail(projection,*,stop=None):
+            assert publish(projection,stop=stop)>0
+            raise OSError("injected optical post-projection interruption")
+        monkeypatch.setattr(optical,"publish_native_fit_ap_optical",commit_then_fail)
+        prepare(f.coordinator,"c"*32)
+        failed=client.post(path+"/collect",params=params,headers=headers|{"x-netconsole-optical-request":"c"*32})
+        assert failed.status_code==200 and failed.json()["status"]=="raw_only",failed.text
+        failed_task=int(failed.json()["task_id"])
+        with f.runtime.hold_site() as (native_site,_,__):
+            assert read_collection_task(native_site,failed_task).state=="RAW_ONLY"
+            retained=read_collection_raw_evidence(native_site,failed_task)
+            assert retained[0].outcome=="RAW_ONLY"
+        with closing(site._open("dynamic")) as db:
+            assert db.execute("SELECT DISTINCT evidence FROM fit_ap_optical_current WHERE fit_ap_id=? AND address_id=?",
+                (f.ap,f.backup)).fetchall()==[(retained[0].raw_receipt_sha256,)]
+    f.coordinator.request_shutdown()
+    assert f.coordinator.shutdown_drained
+    restart=admission_module.ProductRuntimeAdmission(f.runtime._selection,f.runtime._receipt,"d"*32)
+    cold=new_owner(restart)
+    before={p:p.read_bytes() for p in site.directory.rglob("*") if p.is_file()}
+    with open_catalog_collection_scheduler() as scheduler,TestClient(app_for(restart,cold,scheduler)) as client:
+        response=client.get(path,params=params|{"requested_launch_id":restart.launch_id},headers=headers)
+        assert response.status_code==503,response.text
+        with restart.hold_site() as (native_site,_,__):
+            assert read_collection_raw_evidence(native_site,first_task)==prior
+            assert read_collection_raw_evidence(native_site,failed_task)==retained
+    assert all(p.read_bytes()==value for p,value in before.items())
+    # No automatic repair. Explicit new positive collection recovers Current.
+    monkeypatch.setattr(optical,"publish_native_fit_ap_optical",publish)
+    final=admission_module.ProductRuntimeAdmission(f.runtime._selection,f.runtime._receipt,"e"*32)
+    recovered=new_owner(final);prepare(recovered,"d"*32)
+    query=params|{"requested_launch_id":final.launch_id}
+    with open_catalog_collection_scheduler() as scheduler,TestClient(app_for(final,recovered,scheduler)) as client:
+        third=client.post(path+"/collect",params=query,headers=headers|{"x-netconsole-optical-request":"d"*32})
+        assert third.status_code==200 and third.json()["status"]=="observed",third.text
+        third_task=int(third.json()["task_id"])
+        with final.hold_site() as (native_site,_,__):
+            third_proof=read_collection_raw_evidence(native_site,third_task)
+        assert client.get(path,params=query,headers=headers).json()["items"][0]["rx_dbm"]==-7.55
+        # Synthetic same-time unrelated terminal row must not be mistaken
+        # for the receipt. Two matching receipt digests must be refused.
+        with closing(site._open("history",writable=True)) as db,db:
+            old_time,old_digest=db.execute("SELECT observed_at_ns,raw_receipt_sha256 FROM collection_history_index WHERE task_id=?",(first_task,)).fetchone()
+            db.execute("UPDATE collection_history_index SET observed_at_ns=? WHERE task_id=?",(third_proof[0].observed_at_ns,first_task))
+        try:
+            assert client.get(path,params=query,headers=headers).status_code==200
+            with closing(site._open("history",writable=True)) as db,db:
+                db.execute("UPDATE collection_history_index SET raw_receipt_sha256=? WHERE task_id=?",(third_proof[0].raw_receipt_sha256,first_task))
+            assert client.get(path,params=query,headers=headers).status_code==503
+        finally:
+            with closing(site._open("history",writable=True)) as db,db:
+                db.execute("UPDATE collection_history_index SET observed_at_ns=?,raw_receipt_sha256=? WHERE task_id=?",(old_time,old_digest,first_task))
+        assert client.get(path,params=query,headers=headers).status_code==200
+        with final.hold_site() as (native_site,_,__):
+            assert read_collection_raw_evidence(native_site,first_task)==prior
+            assert read_collection_raw_evidence(native_site,failed_task)==retained
