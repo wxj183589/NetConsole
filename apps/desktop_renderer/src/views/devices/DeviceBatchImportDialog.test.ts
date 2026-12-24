@@ -31,7 +31,8 @@ async function open(){
     ElOption:{props:['label','value'],template:'<option :value="value">{{label}}</option>'},
     ElInput:{props:['modelValue'],emits:['update:modelValue'],template:'<textarea :value="modelValue" @input="$emit(\'update:modelValue\',$event.target.value)"/>'},
     ElButton:{props:['disabled'],template:'<button :disabled="disabled"><slot/></button>'},
-    ElAlert:{props:['title'],template:'<p>{{title}}</p>'},ElTable:true,ElTableColumn:true}}})
+    ElAlert:{props:['title'],template:'<p>{{title}}</p>'},ElTable:true,ElTableColumn:true,
+    NcDataTable:{props:['data'],template:'<ul><li v-for="r in data" :key="r.device_id">{{r.line}}: {{r.device_id}} {{r.name}}</li></ul>'}}}})
   await w.get('[data-testid="batch-import-destination"]').setValue('1')
   await w.get('[data-testid="batch-import-text"]').setValue(text)
   return w
@@ -115,6 +116,29 @@ it('requires valid preview and explicit confirmation before native enrollment',a
   await w.get('[data-testid="batch-import-confirm"]').trigger('click');await flushPromises()
   expect(m.create).toHaveBeenCalledExactlyOnceWith('8',m.scope.launchId,text,{org_id:'1',name:'Line',kind:'line',parent_org_id:null},'1'.repeat(64))
   expect(w.text()).toContain('已独立读回 1 台');expect(w.emitted('created')).toEqual([[1]])
+  const receipt=w.get('[data-testid="batch-import-receipt"]')
+  expect(receipt.text()).toContain('目标组织： Line')
+  expect(receipt.text()).toContain('2: 99 Switch A')
+  await w.setProps({expectedLaunchId:'b'.repeat(32)})
+  expect(w.find('[data-testid="batch-import-receipt"]').exists()).toBe(false)
+  w.unmount()
+})
+
+it('keeps large wire IDs exact and never presents an unverified receipt',async()=>{
+  const w=await open()
+  const largeId='9223372036854775807'
+  m.create.mockResolvedValueOnce({...binding,rows:[{...row,device_id:largeId}]})
+  const preview=()=>w.get('[data-testid="batch-import-preview"]').trigger('click')
+  const confirm=()=>w.get('[data-testid="batch-import-confirm"]').trigger('click')
+  await preview();await flushPromises()
+  await confirm();await flushPromises()
+  expect(w.get('[data-testid="batch-import-receipt"]').text()).toContain(`2: ${largeId}`)
+  m.create.mockResolvedValueOnce({...binding,rows:[{...row,device_id:null}]})
+  await preview();await flushPromises()
+  await confirm();await flushPromises()
+  expect(w.find('[data-testid="batch-import-receipt"]').exists()).toBe(false)
+  expect(w.text()).toContain('新增结果未确认')
+  expect(w.emitted('created')).toEqual([[1]])
   w.unmount()
 })
 
