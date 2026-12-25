@@ -308,7 +308,11 @@ describe('QuickPingPage', () => {
     }finally{wrapper.unmount()}
   })
 
-  it('restores an active batch and stops that actual owned batch without single/legacy stop',async()=>{
+  it.each([
+    ['CANCELLED','DISPATCH_CLAIMED','OWNER_STOPPED','已停止，取消结果未确认'],
+    ['FAILED_UNCONFIRMED','DISPATCH_CLAIMED','CANCELLATION_TASK_READBACK_UNCONFIRMED','已停止，取消结果未确认'],
+    ['CANCELLED','PREPARATION_ABANDONED','OWNER_STOPPED','已取消'],
+  ])('renders owned batch stop %s with persisted state %s',async(state,persisted_state,reason,label)=>{
     enableNative()
     nativeApi.ready.mockResolvedValue({...nativeTarget,status:'ready',quick_ping_runtime_admission:false,quick_ping_batch_supported:true,quick_ping_batch_admission:false})
     const base={model:'netconsole-v2-integer',schema_version:1,site_id:nativeScope.siteId,launch_id:nativeScope.launchId,batch_sequence:1,drain_unconfirmed:false}
@@ -318,7 +322,8 @@ describe('QuickPingPage', () => {
       task_id:null,session_id:null,persisted_state:null,facts:null,raw_records:null,reason:'WAITING_FOR_SHARED_SLOT'}
     nativeApi.batchStatus.mockResolvedValue({...base,status:'running',items:[active,later]})
     nativeApi.batchStop.mockResolvedValue({...base,status:'cancelled',items:[
-      {...active,state:'CANCELLED',persisted_state:'DISPATCH_CLAIMED',raw_records:1,reason:'OWNER_STOPPED'},{...later,reason:'STOPPED_BEFORE_ADMISSION'},
+      {...active,state,persisted_state,raw_records:persisted_state==='PREPARATION_ABANDONED'?0:1,reason},
+      {...later,reason:'STOPPED_BEFORE_ADMISSION'},
     ]})
     const wrapper=shallowMount(QuickPingPage,{props:{trains:[],active:true}})
     try{
@@ -327,7 +332,9 @@ describe('QuickPingPage', () => {
       expect(wrapper.get('[data-testid="native-batch-results"]').text()).toContain('等待共享采集资源（尚未接纳）')
       expect(vm.batchCanStop).toBe(true);await vm.stopNativeBatch()
       expect(nativeApi.batchStop).toHaveBeenCalledWith(nativeScope.siteId,nativeScope.launchId,undefined,{batchSequence:1})
-      expect(wrapper.get('[data-testid="native-batch-results"]').text()).toContain('已取消')
+      const results=wrapper.get('[data-testid="native-batch-results"]')
+      expect(results.text()).toContain(label)
+      if(persisted_state==='DISPATCH_CLAIMED') expect(results.text()).not.toContain('已取消')
       expect(wrapper.get('[data-testid="native-batch-results"]').text()).toContain('未启动')
       expect(nativeApi.stop).not.toHaveBeenCalled();expect(api.stop).not.toHaveBeenCalled()
     }finally{wrapper.unmount()}
