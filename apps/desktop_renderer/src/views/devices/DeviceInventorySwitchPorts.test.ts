@@ -28,7 +28,7 @@ const launch = 'a'.repeat(32)
 const deviceId = '9007199254740993'
 const detail = {
   site_id: 8, launch_id: launch, device: { device_id: deviceId, kind: 'switch', name: 'Switch', retired: false,
-    org_id: null, primary_address: '192.0.2.3', backup_address: '192.0.2.4' },
+    org_id: null },
   controller_id: null, controller_name: null,
   addresses: { items: [{ address_id: 3, role: 'PRIMARY', address: '192.0.2.3' },
     { address_id: 4, role: 'BACKUP', address: '192.0.2.4' }], has_more: false, next_cursor: null },
