@@ -8,6 +8,55 @@ from netconsole.core.v2_collection_resources import Pressure, ResourceAction
 from netconsole.core.v2_collection_scheduler import ScheduleAdmission
 
 
+def test_scheduler_constructor_rolls_back_started_workers_when_later_start_fails(monkeypatch):
+    from threading import Thread
+
+    import pytest
+
+    from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
+    from netconsole.core.v2_collection_scheduler import CollectionScheduler
+
+    entered = Event()
+    captured: list[CollectionScheduler] = []
+    started: list[Thread] = []
+    original_start = Thread.start
+    original_worker = CollectionScheduler._worker
+
+    def observe_worker(scheduler):
+        captured.append(scheduler)
+        entered.set()
+        original_worker(scheduler)
+
+    def fail_second(worker):
+        if len(started) == 1:
+            assert entered.wait(2)
+            raise RuntimeError("synthetic worker start failure")
+        original_start(worker)
+        started.append(worker)
+
+    try:
+        with monkeypatch.context() as failure:
+            failure.setattr(Thread, "start", fail_second)
+            failure.setattr(CollectionScheduler, "_worker", observe_worker)
+            with pytest.raises(RuntimeError, match="synthetic worker start failure"):
+                with open_catalog_collection_scheduler(runtime_shared=True):
+                    pytest.fail("partially started scheduler entered the catalog")
+        assert len(started) == 1 and not started[0].is_alive()
+        budget = captured[0].budget_snapshot()
+        assert budget["admission_closed"] and budget["dispatched_slots"] == budget["pending_tickets"] == 0
+    finally:
+        # Also drain the original implementation when reproducing the bug.
+        if captured:
+            captured[0].shutdown(wait=False)
+        for worker in started:
+            worker.join(timeout=2)
+
+    with open_catalog_collection_scheduler(runtime_shared=True) as scheduler:
+        admission, future = scheduler.submit("restart", "device-restart", lambda _stop: "ok")
+        assert admission == ScheduleAdmission.ACCEPTED and future is not None
+        assert future.result(timeout=2) == "ok"
+
+
 def test_scheduler_caps_workers_and_rejects_duplicate_device():
     scheduler = CollectionEngine().create_scheduler(max_queue=4)
     entered, release = Event(), Event()
