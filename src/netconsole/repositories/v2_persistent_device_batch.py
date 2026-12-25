@@ -79,7 +79,13 @@ def move_device_organizations(site,targets,destination):
 def readback_device_organizations(site,targets,destination,changed):
     with closing(site._open("static")) as db:
         db.execute("PRAGMA query_only=ON");db.execute("BEGIN")
-        target=_validate_destination(db,destination);after=_read_devices(db,targets)
+        try:
+            target=_validate_destination(db,destination)
+        except BatchScopeChanged:
+            # The move has committed. A stale independent readback must not
+            # reuse a pre-write rejection that promises no devices moved.
+            raise BatchScopeChanged("batch organization readback mismatch") from None
+        after=_read_devices(db,targets)
         if any(after.get(r[0])!=(r[1],r[2],target,r[4],r[5],0) for r in targets):raise BatchScopeChanged("batch organization readback mismatch")
     return {"device_ids":[encode_id(r[0]) for r in targets],"changed_ids":[encode_id(i) for i in changed],"org_id":None if target is None else encode_id(target)}
 

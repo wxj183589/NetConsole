@@ -512,6 +512,8 @@ ${r.name}（${r.primary_address??r.backup_address??"无管理地址"}）`).join(
         const detail=apiErrorDetail(cause)
         if (!retiring && detail.status === 409 && detail.originalMessage === 'batch destination device identity conflict') {
           summary.value = t('devices.batch.organization_conflict', '调整会使目标组织内出现相同名称、类型和主地址的设备档案（含退役档案），整批未写入。')
+        } else if (!retiring && detail.status === 409 && ['destination organization changed', 'destination organization retired'].includes(detail.originalMessage)) {
+          summary.value = t('devices.batch.organization_target_changed', '目标组织已变化或退役，整批未写入。请刷新组织结构后重新选择目标。')
         } else {
           summary.value=detail.status===409&&detail.originalMessage.includes("current FIT-AP dependents")?"所选AC仍有在役FIT-AP未明确选中，整批未退役。":detail.status===409&&detail.originalMessage.includes("selected device metadata changed")?"所选设备资料已变化，整批未写入。":dispatched?"批量结果未确认，请刷新核对，不要重复提交。":"未执行写入。"
         }
