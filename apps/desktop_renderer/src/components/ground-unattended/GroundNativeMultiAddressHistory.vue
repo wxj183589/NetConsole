@@ -323,7 +323,9 @@ function show(row:Row,nearby=false){
   else emit('detail',row.item,selection)
 }
 function toggleMeshDetail(row: Extract<Row,{kind:'MESH'}>){
-  pause();focused.value=focused.value===rowKey(row)?null:rowKey(row);playhead.value=order(row)[0]!
+  const key=rowKey(row)
+  if(focused.value!==key)emit('clearDetail')
+  pause();focused.value=focused.value===key?null:key;playhead.value=order(row)[0]!
 }
 </script>
 <template>
