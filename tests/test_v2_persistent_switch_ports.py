@@ -294,6 +294,39 @@ def test_switch_port_capture_keeps_all_raw_multi_neighbor_reports_without_last_w
     assert duplicate["neighbor_mac"] == "0011.2233.4455"
 
 
+@pytest.mark.parametrize("command", ports._COMMANDS)
+@pytest.mark.parametrize("marker", ("---- More ----", "--more--", "-- More --\x08\x08"))
+def test_switch_port_projection_rejects_incomplete_paging_in_any_command(command, marker):
+    outputs = dict(zip(ports._COMMANDS, (_INTERFACE, _LLDP, _OPTICAL), strict=True))
+    outputs[command] += marker
+    # A first-page LLDP peer is not proof of a unique peer. Another neighbor
+    # on the same port may be on the next page. Optical/port rows may be missing.
+    with pytest.raises(ValueError, match="incomplete paging"):
+        ports.parse_switch_port_outputs(outputs)
+
+
+def test_switch_port_capture_retains_incomplete_raw_without_publishing_projection(switch_site, monkeypatch):
+    from netconsole.application.rail_transit.v2_persistent_switch_port_capture import verify_switch_port_readback
+
+    monkeypatch.setattr(ports, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    outputs = dict(zip(ports._COMMANDS, (_INTERFACE, _LLDP + "---- More ----", _OPTICAL), strict=True))
+    retained = []
+    with pytest.raises(ValueError, match="incomplete paging"):
+        ports.capture_h3c_switch_ports(
+            _target(switch_site), session=Session(outputs), budget=ResourceBudget(),
+            sample=_sample, stop=Event(), persist_raw=lambda payload, stamp: retained.append((payload, stamp)),
+        )
+    assert len(retained) == 1
+    envelope = json.loads(retained[0][0])
+    assert envelope["commands"][1]["output"] == outputs[ports._COMMANDS[1]]
+    assert envelope["observed_at_ns"] == retained[0][1]
+    assert read_switch_port_current(switch_site[0], device_id=switch_site[1], address_id=switch_site[2])["items"] == []
+    with pytest.raises(ValueError, match="incomplete paging"):
+        verify_switch_port_readback(
+            switch_site[0], _target(switch_site), 1, 2, retained[0][1], retained[0][0], 2,
+        )
+
+
 def test_live_switch_port_current_uses_only_exact_idle_owner_and_pinned_dynamic(switch_site, monkeypatch, finite_catalog_scheduler):
     from contextlib import contextmanager
     from dataclasses import replace

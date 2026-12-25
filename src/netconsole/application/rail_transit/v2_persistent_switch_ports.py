@@ -40,6 +40,7 @@ _ZTE_COMMANDS = (
 _CLI_ERROR_RE = re.compile(
     r"(?i)(?:invalid input|unrecognized command|unknown command|command not found|%\s*error|error:)",
 )
+_INCOMPLETE_PAGING_RE = re.compile(r"--\s*more\s*--", re.IGNORECASE)
 
 
 class H3cSwitchPortSession(Protocol):
@@ -134,6 +135,10 @@ def parse_switch_port_outputs(outputs: Mapping[str, str], *, vendor: str = "H3C"
     values = {command: outputs.get(command, "") for command in _COMMANDS}
     if any(type(value) is not str or len(value.encode("utf-8")) > _COMMAND_LIMIT for value in values.values()):
         raise ValueError("switch port command output exceeds its byte bound")
+    # A first page cannot establish either the complete port set or a unique
+    # LLDP peer. Raw is retained by capture before this projection is attempted.
+    if any(_INCOMPLETE_PAGING_RE.search(value) for value in values.values()):
+        raise ValueError("H3C switch port inventory has incomplete paging")
     interfaces = parse_interfaces(values[_COMMANDS[0]])
     if not interfaces:
         raise ValueError("H3C switch port inventory has no interface rows")
