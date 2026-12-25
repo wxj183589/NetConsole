@@ -213,7 +213,7 @@ def qualify_runtime_switch_lldp(site):
 
 
 def _verify_native_lldp_current(site,root,held,row,target,*,native_required=True):
-    """Exact native terminal proof for the stored reported-neighbor snapshot.
+    """Exact terminal proof for the stored reported-neighbor snapshot.
 
     LLDP holds the current facts in Dynamic and immutable evidence in the
     existing collection History/Raw; it has no separate LLDP fact table.
@@ -237,6 +237,18 @@ def _verify_native_lldp_current(site,root,held,row,target,*,native_required=True
     if (item.observed_at_ns,item.source_id,item.generation_id,item.role,item.outcome,item.raw_receipt_sha256)!=(
         stamp,source,generation,target.role,"OBSERVED",digest) or type(item.fact_count) is not int or item.fact_count<0:
         raise ValueError("LLDP Current terminal History unconfirmed")
+    if (item.raw_locator or "").startswith("machine-transfer/"):
+        # Imported History records terminal time. The original receipt must
+        # independently prove this Current observation time and neighbors.
+        from netconsole.application.rail_transit.v2_machine_transfer import verify_imported_resource_history
+        try:
+            _,body,neighbors,_,_,observed_at=verify_imported_resource_history(site,root,held,item)
+        except (KeyError,TypeError) as exc:
+            raise ValueError("LLDP Current imported evidence is malformed") from exc
+        if (observed_at!=stamp or sha256(body).hexdigest()!=digest
+                or json.dumps(neighbors,sort_keys=True,separators=(",",":"),ensure_ascii=True)!=neighbors_json):
+            raise ValueError("LLDP Current differs from imported original receipt observations")
+        return
     locator=f"switch_lldp/session-{item.session_id}/1.raw"
     if item.raw_locator!=locator:
         raise ValueError("LLDP Current native Raw locator differs")
