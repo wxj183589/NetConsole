@@ -7,6 +7,7 @@ from ipaddress import ip_address
 import json
 from math import isfinite
 import re
+import sqlite3
 
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
     ApprovedV2CollectorReservation, _reserve_persistent_v2_collector,
@@ -199,7 +200,9 @@ def _cold_project(root, folder, held, slot, seal):
     return _project(slot, payload, stamp, timeout, seal)
 
 
-def _persist_held_heartbeat_slot(site, root, folder, history, slot, payload, received_at, timeout_ms, retain=None):
+def _persist_held_heartbeat_slot(
+    site, root, folder, history, slot, payload, received_at, timeout_ms, retain=None, *, on_history_busy=None,
+):
     """Persist one pair under an already held run/slot reservation."""
     receipt, seal = _receipt(slot, payload, received_at, timeout_ms)
     _publish_approved_empty_pair(
@@ -211,8 +214,23 @@ def _persist_held_heartbeat_slot(site, root, folder, history, slot, payload, rec
         expected = _cold_project(root, folder, pair_readers, slot, seal)
         if retain is not None and retain(slot, seal) is not True:
             raise ValueError("Heartbeat independent seal retention not confirmed; preserve Raw")
-        rows = publish_native_heartbeat_fact(site, history, slot.scope()[:2], expected)
+        try:
+            rows = publish_native_heartbeat_fact(site, history, slot.scope()[:2], expected)
+        except sqlite3.OperationalError as error:
+            if (retain is not None and on_history_busy is not None
+                    and getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_BUSY):
+                on_history_busy(seal, expected)
+            raise
     return seal, rows
+
+
+def _resume_held_heartbeat_history(site, root, folder, history, slot, seal, expected):
+    """Recheck the sealed slot and publish only its original Raw projection."""
+    require_current_heartbeat_target(site, slot)
+    with ExitStack() as pair_readers:
+        if _cold_project(root, folder, pair_readers, slot, seal) != expected:
+            raise ValueError("Heartbeat retry differs from the original Raw projection")
+        return publish_native_heartbeat_fact(site, history, slot.scope()[:2], expected)
 
 
 def persist_heartbeat_native_slot(slot, payload: bytes, received_at: str, timeout_ms: int):
