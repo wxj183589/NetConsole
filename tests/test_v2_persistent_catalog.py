@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from netconsole.backend.v2_persistent_catalog import open_v2_persistent_catalog
+from netconsole.backend.v2_persistent_catalog import _heartbeat_batch_status, open_v2_persistent_catalog
 from netconsole.application.rail_transit.v2_integer_syslog_desktop import syslog_listener_revision
 from netconsole.repositories import v2_persistent_catalog as catalog
 from netconsole.core.runtime_environment import test_data_root_base as isolated_base
@@ -34,6 +34,16 @@ _TOKEN = "a-synthetic-desktop-session-value-for-v2"
 _LAUNCH = "a" * 32
 _PATH = "/api/v2/integer/catalog/devices"
 _HEADERS = {"x-netconsole-session": _TOKEN}
+
+
+@pytest.mark.parametrize(("state", "complete_windows", "expected"), [
+    ("COMPLETED", [1], "COMPLETED"),
+    ("PARTIAL", [1], "PARTIAL"),
+    ("UNCONFIRMED", [1], "UNCONFIRMED"),
+    ("CANCELLED", [], "CANCELLED"),
+])
+def test_heartbeat_batch_status_uses_declared_state(state, complete_windows, expected):
+    assert _heartbeat_batch_status({"state": state, "complete_windows": complete_windows}) == expected
 
 
 def _snapshot(root):

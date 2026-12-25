@@ -88,6 +88,18 @@ from netconsole.repositories.v2_static_catalog_export import export_static_catal
 _NO_STORE = {"Cache-Control": "no-store"}
 
 
+def _heartbeat_batch_status(result: dict) -> str:
+    """Map the batch's declared terminal state without inferring success from counts."""
+    state = result["state"]
+    if state == "COMPLETED":
+        return "COMPLETED"
+    if state == "PARTIAL":
+        return "PARTIAL"
+    if state == "CANCELLED":
+        return "CANCELLED"
+    return "UNCONFIRMED"
+
+
 def _optional_id(value: str | None) -> int | None:
     if value is None:
         return None
@@ -2980,10 +2992,8 @@ def open_v2_persistent_catalog(
                                 try:
                                     result = runtime_heartbeat_batch.run(heartbeat_targets)
                                     state = result["state"]
-                                    outcomes.append({"owner":"heartbeat","status":(
-                                        "COMPLETED" if state=="COMPLETED" else "PARTIAL" if result["complete_windows"]
-                                        else "CANCELLED" if state=="CANCELLED" else "UNCONFIRMED")})
-                                    if not result["complete_windows"] and not quick_ping_stopping.is_set():
+                                    outcomes.append({"owner":"heartbeat","status":_heartbeat_batch_status(result)})
+                                    if state not in {"COMPLETED", "PARTIAL", "CANCELLED"} and not quick_ping_stopping.is_set():
                                         fault=fault or "HEARTBEAT_WINDOW_FAILED"
                                 except (OSError,RuntimeError,TypeError,ValueError,sqlite3.DatabaseError,HTTPException):
                                     outcomes.append({"owner":"heartbeat","status":"UNCONFIRMED"})
