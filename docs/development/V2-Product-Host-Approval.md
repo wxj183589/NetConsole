@@ -161,6 +161,12 @@ and allocated identities remain for reconciliation. If publication may have
 been attempted, or the grant or abandonment cannot be verified, preserve
 the pending evidence; never automatically reuse the grant or identifiers.
 
+After the native site guard confirms the site has stopped, a verified
+abandoned Quick Ping preparation permits the read-only SQLite health check.
+The check requires its original Tasks and Static identities to agree and
+rejects conflicting History evidence. It leaves all rows and Raw files in
+place and grants no permission to dispatch, resume or write.
+
 ### Independent authorization dependency
 
 Catalog enrollment and selection prove where the approved site is, not who
