@@ -107,6 +107,9 @@ it('opens, compares and exports history across the first 100 on its exact target
     expect(model.modified.content.endsWith('MODIFIED TAIL')).toBe(true)
     expect(model.rows).toHaveLength(1200)
     expect(model.rows.at(-1)).toMatchObject({ originalLine: 1200, modifiedLine: 1200, originalText: 'ORIGINAL TAIL', modifiedText: 'MODIFIED TAIL', status: 'modified' })
+    await wrapper.get('[data-testid="config-snapshot-type"]').setValue('running')
+    expect(wrapper.findComponent({ name: 'ConfigDiffViewer' }).props('model')).toEqual(model)
+    expect(wrapper.get('[data-testid="right-snapshot-choice"]').text()).toContain('保存配置')
     await click('导出 JSON'); await flushPromises()
     expect(m.exportFile).toHaveBeenLastCalledWith({ kind: 'comparison', format: 'json',
       left: { deviceId: devices[0]!.device_id, addressId: '11', taskId: '200', configType: 'running' },
@@ -172,6 +175,48 @@ it('rejects another same-name same-IP device returned in a snapshot response', a
     expect(wrapper.find('[data-testid="config-result-source"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('running TEST')
     expect(m.exportFile).not.toHaveBeenCalled()
+  } finally { wrapper.unmount() }
+})
+
+it('discards a pending snapshot when its configuration type changes away and back', async () => {
+  const { wrapper, click, choose, setDelay, finishOld, signal } = open()
+  try {
+    await flushPromises(); await choose(0)
+    await click('设为左侧')
+    setDelay(); await click('查看'); await flushPromises()
+    await wrapper.get('[data-testid="config-snapshot-type"]').setValue('saved')
+    await wrapper.get('[data-testid="config-snapshot-type"]').setValue('running')
+    expect(signal()?.aborted).toBe(true)
+    finishOld(); await flushPromises()
+    expect(wrapper.find('[data-testid="config-result-source"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('running TEST 0')
+    expect(wrapper.get('[data-testid="left-snapshot-choice"]').text()).toContain('运行配置')
+    expect(wrapper.text()).toContain('1 次采集')
+    await wrapper.get('[data-testid="config-snapshot-type"]').setValue('saved')
+    await click('查看'); await flushPromises()
+    expect(wrapper.text()).toContain('saved TEST 0')
+    expect(wrapper.text()).not.toContain('running TEST 0')
+    await click('导出 TXT'); await flushPromises()
+    expect(m.exportFile).toHaveBeenLastCalledWith({ kind: 'snapshot', format: 'txt', snapshot: {
+      deviceId: '9007199254740993', addressId: '11', taskId: '21', configType: 'saved' } })
+  } finally { wrapper.unmount() }
+})
+
+it('clears displayed content on configuration type changes without clearing history or manual comparison choices', async () => {
+  const { wrapper, click, choose } = open()
+  try {
+    await flushPromises(); await choose(0)
+    await click('设为左侧'); await click('查看'); await flushPromises()
+    expect(wrapper.text()).toContain('running TEST 0')
+    await wrapper.get('[data-testid="config-snapshot-type"]').setValue('saved')
+    expect(wrapper.find('[data-testid="config-result-source"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('running TEST 0')
+    expect(wrapper.text()).toContain('1 次采集')
+    expect(wrapper.get('[data-testid="left-snapshot-choice"]').text()).toContain('运行配置')
+    await click('设为右侧')
+    expect(wrapper.get('[data-testid="right-snapshot-choice"]').text()).toContain('保存配置')
+    await click('查看'); await flushPromises()
+    expect(wrapper.text()).toContain('saved TEST 0')
   } finally { wrapper.unmount() }
 })
 

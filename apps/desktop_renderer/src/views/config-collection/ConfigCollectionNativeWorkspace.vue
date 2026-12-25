@@ -295,6 +295,9 @@ async function exportDisplayed(format:'txt'|'json'){
 watch(()=>[comparisonKey(leftChoice.value),comparisonKey(rightChoice.value)],()=>{
   comparisonRequest?.abort();crossModel.value=undefined;comparing.value=false
 },{flush:'sync'})
+watch(snapshotType,()=>{
+  contentRequest?.abort();contentRequest=undefined;content.value=undefined
+},{flush:'sync'})
 watch(address,()=>{void loadHistory()})
 function reloadForScopeChange() {
   observedScope=configuredScope()
