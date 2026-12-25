@@ -148,7 +148,7 @@ export function useOrganizationInventoryCreate(
         await reload()
         if (!active(site, launch, stamp)) return
         const current = organizations().find(item => identity(item.org_id) === identity(previous.org_id))
-        if (!current || current.name !== previous.name || current.kind !== previous.kind
+        if (!current || current.retired || current.name !== previous.name || current.kind !== previous.kind
           || identity(current.parent_org_id) !== identity(previous.parent_org_id)) {
           throw new Error('组织资料已经变化，请关闭后重新读取。')
         }
@@ -197,7 +197,7 @@ export function useOrganizationInventoryCreate(
       await reload()
       if (!active(site, launch, stamp)) return
       const actual = organizations().find(item => identity(item.org_id) === id)
-      if (!actual || actual.name !== name || actual.kind !== kind
+      if (!actual || actual.retired || actual.name !== name || actual.kind !== kind
         || identity(actual.parent_org_id) !== parent) throw new Error('组织写入后的真实读回未确认')
       visible.value = false
       select(id)
