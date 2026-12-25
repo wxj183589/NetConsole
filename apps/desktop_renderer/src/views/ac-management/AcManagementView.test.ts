@@ -59,7 +59,6 @@ describe('AC Management resource view', () => {
     expect(source).not.toContain('未关联 AP 离线')
     expect(source).toContain('配置采集与对比')
     expect(source).not.toContain('label="FIT-AP 光衰"')
-    expect(source).not.toContain('Radio 3')
     expect(source).not.toContain('client_count')
     expect(source).toContain('window-id="fit-ap-detail"')
     expect(source).toContain('window-id="ac-detail"')
@@ -74,6 +73,12 @@ describe('AC Management resource view', () => {
     expect(source).toContain('getAcActionPlan')
     expect(source).toContain('getAcActionAudit')
     expect(source).not.toContain('save force')
+  })
+
+  it('omits Radio 3 from the legacy AC view', () => {
+    const legacyTemplate = source.match(/^  <section v-else class="ac-management">([\s\S]*?)^<\/template>$/m)?.[1]
+    expect(legacyTemplate).toContain('<h3>Radio</h3>')
+    expect(legacyTemplate).not.toContain('Radio 3')
   })
 
   it.each([
