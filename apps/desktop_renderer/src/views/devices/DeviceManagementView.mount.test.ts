@@ -20,6 +20,8 @@ const mocks = vi.hoisted(() => ({
   updateDevice: vi.fn(),
   issueDeviceDeleteToken: vi.fn(),
   deleteDevices: vi.fn(),
+  previewDeviceImport: vi.fn(),
+  confirmDeviceImport: vi.fn(),
   startBatchRefreshDetails: vi.fn(),
   startDeviceConnectionHealthCheck: vi.fn(),
   getDeviceConnectionHealthCheck: vi.fn(),
@@ -74,6 +76,8 @@ vi.mock('../../api/deviceManagement', async (importOriginal) => ({
   updateDevice: mocks.updateDevice,
   issueDeviceDeleteToken: mocks.issueDeviceDeleteToken,
   deleteDevices: mocks.deleteDevices,
+  previewDeviceImport: mocks.previewDeviceImport,
+  confirmDeviceImport: mocks.confirmDeviceImport,
   startBatchRefreshDetails: mocks.startBatchRefreshDetails,
   startDeviceConnectionHealthCheck: mocks.startDeviceConnectionHealthCheck,
   getDeviceConnectionHealthCheck: mocks.getDeviceConnectionHealthCheck,
@@ -1030,6 +1034,25 @@ describe('DeviceManagementView mounted interactions', () => {
     releaseToken({ confirmation_token: 'stale-delete-token', device_uuids: ['device-1'], expires_at: '2026-12-04T03:00:00Z' })
     await flushPromises()
     expect(mocks.deleteDevices).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('closes an open import preview and ignores its late response after a site switch', async () => {
+    let releasePreview!: (value: unknown) => void
+    mocks.previewDeviceImport.mockReturnValueOnce(new Promise(resolve => { releasePreview = resolve }))
+    const wrapper = await renderView()
+    await wrapper.findAll('button').find(button => button.text() === '导入')!.trigger('click')
+    const fileInput = wrapper.find<HTMLInputElement>('input[type="file"]')
+    Object.defineProperty(fileInput.element, 'files', { configurable: true, value: [new File(['name'], 'devices.csv', { type: 'text/csv' })] })
+    await fileInput.element.dispatchEvent(new Event('change'))
+    await flushPromises()
+    expect(mocks.previewDeviceImport).toHaveBeenCalledOnce()
+    window.dispatchEvent(new CustomEvent(SITE_CONTEXT_CHANGED_EVENT, { detail: { siteId: 'other-site' } }))
+    releasePreview({ source_name: 'stale.csv', detected_encoding: 'utf-8', source_sha256: 'a'.repeat(64), total_rows: 1, valid_rows: 1, invalid_rows: 0, vendor_summary: {}, collection_supported_rows: 1, collection_unsupported_rows: 0, create_count: 1, update_count: 0, unchanged_count: 0, not_found_count: 0, conflict_count: 0, has_hard_errors: false, warnings: [], errors: [], rows: [] })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('stale.csv')
+    expect(wrapper.find('input[type="file"]').exists()).toBe(false)
+    expect(mocks.confirmDeviceImport).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 
