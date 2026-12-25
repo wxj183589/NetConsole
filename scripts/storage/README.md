@@ -72,7 +72,7 @@
 
 ## 探测历史的只读采用预检
 
-较早的 Heartbeat FleetPing 存档可以明确选择 `HEARTBEAT_LEGACY_UNVERSIONED`。此 profile 仅接受旧写入器的 34 个原始字段，沿用独立审核的局点、运行和整段字节校验。缺少历史主备声明的旧记录只进入原文分页，设备、地址和探测状态不投影，不写入原生 History。损坏的版本化记录不回退到旧 profile。重复样本坐标拒绝整段。
+较早的 Heartbeat FleetPing 存档可以明确选择 `HEARTBEAT_LEGACY_UNVERSIONED`。此 profile 仅接受旧写入器的 34 个原始字段，沿用独立审核的局点、运行和整段字节校验。缺少历史主备声明的旧记录只进入原文分页，设备、地址和探测状态不投影，不写入原生 History。损坏的版本化记录不回退到旧 profile。同时验证有代次和无代次的旧样本坐标。无代次格式的零序号保留原值，不用坐标中的正整数替换。坐标时间必须匹配原始时间或其无偏移的毫秒文字。重复样本坐标拒绝整段。
 
 一次性转换可调用 `scripts.storage.verify_v1_ping_history.verify_segment`。传入独立审核的原段类型、旧局点、旧运行 ID、解码后 SHA-256、总字节数和记录数，并传入 `reconcile_device_identities` 的内存结果和同一份 V2 Static 导出。工具验证整个原段，逐条保留原字节、偏移、序号和时间。只有原时钟带明确偏移时才生成 UTC。同设备 UUID、原 IP 和原主备声明全部精确匹配时才返回设备和地址 ID。无法绑定的记录只保留原文和原因。汇总不输出设备 UUID 或地址。
 

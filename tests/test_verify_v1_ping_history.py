@@ -272,6 +272,49 @@ def _legacy_heartbeat(seq=3, stamp="2026-12-17T18:30:26.240+08:00"):
     }
 
 
+@pytest.mark.parametrize(("generation", "sequence", "coordinate", "source_clock"), [
+    (None, 3, 3, "2026-12-17T18:30:26.240+08:00"),
+    (None, 0, 812, "2026-12-17T18:30:26.240"),
+    (None, None, 1, "2026-12-17T18:30:26.240"),
+    ("12345678", 0, 0, "2026-12-17T18:30:26.240+08:00"),
+    ("", 3, 3, "2026-12-17T18:30:26.240"),
+])
+def test_unversioned_heartbeat_accepts_both_original_coordinate_formats(
+        scope, generation, sequence, coordinate, source_clock):
+    suffix = "" if generation is None else generation + ":"
+    row = _legacy_heartbeat() | {"seq": sequence, "sample_id": f"old-run:192.0.2.1:{suffix}{coordinate}:{source_clock}"}
+    raw, approved = _selected("HEARTBEAT_LEGACY_UNVERSIONED", row)
+    segment = verify_segment(raw, approved, *scope)
+    item, = read_unbound_replay_page(segment, UnboundReplaySelection(approved, 8)).items
+    assert (item.sequence, item.utc, item.original_line) == (sequence, "2026-12-17T10:30:26.240Z", raw)
+    assert item.binding_mismatch == "HISTORICAL_ADDRESS_ROLE_MISSING"
+
+
+@pytest.mark.parametrize(("sequence", "coordinate"), [
+    (3, "3:2026-12-17T18:30:26.241"),
+    (3, "3:2026-12-17T18:30:26.240+07:00"),
+    (3, "3:2026-12-17T10:30:26.240Z"),
+    (3, "4:2026-12-17T18:30:26.240"),
+    (3, "03:2026-12-17T18:30:26.240"),
+    (0, "0:2026-12-17T18:30:26.240"),
+    (None, "0:2026-12-17T18:30:26.240"),
+    (0, "abcdef12:812:2026-12-17T18:30:26.240"),
+])
+def test_unversioned_heartbeat_rejects_mismatched_legacy_coordinates(scope, sequence, coordinate):
+    row = _legacy_heartbeat() | {"seq": sequence, "sample_id": f"old-run:192.0.2.1:{coordinate}"}
+    raw, approved = _selected("HEARTBEAT_LEGACY_UNVERSIONED", row)
+    with pytest.raises(ValueError, match="ordinal 1"):
+        verify_segment(raw, approved, *scope)
+
+
+def test_unversioned_heartbeat_no_generation_duplicate_remains_ambiguous(scope):
+    row = _legacy_heartbeat() | {"sample_id": "old-run:192.0.2.1:3:2026-12-17T18:30:26.240"}
+    for second in (row, row | {"ok": True, "rtt_ms": 0.5}):
+        raw, approved = _selected("HEARTBEAT_LEGACY_UNVERSIONED", row, second)
+        with pytest.raises(ValueError, match="ordinal 2"):
+            verify_segment(raw, approved, *scope)
+
+
 def test_unversioned_heartbeat_is_explicitly_raw_unbound_with_pinned_coordinates(scope):
     unknown = _legacy_heartbeat(stamp="2026-12-17T18:30:26.241") | {"seq": None}
     raw, approved = _selected("HEARTBEAT_LEGACY_UNVERSIONED", _legacy_heartbeat(), unknown)

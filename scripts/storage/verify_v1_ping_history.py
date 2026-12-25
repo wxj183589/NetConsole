@@ -3,6 +3,7 @@
 import json
 from collections import Counter
 from dataclasses import dataclass, field
+from datetime import datetime
 from hashlib import sha256
 from ipaddress import IPv4Address
 from math import isfinite
@@ -300,6 +301,31 @@ def _reject_constant(_value):
     raise ValueError("non-finite JSON constant in historical segment")
 
 
+def _legacy_heartbeat_coordinate_matches(tail: str, sequence: int | None, clock: str) -> bool:
+    first, _, rest = tail.partition(":")
+    second, _, stamp = rest.partition(":")
+    has_generation = second.isascii() and second.isdecimal()
+    if has_generation and first and (len(first) != 8 or any(char not in "0123456789abcdef" for char in first)):
+        return False
+    coordinate, source_clock = (second, stamp) if has_generation else (first, rest)
+    if not 1 <= len(coordinate) <= 19 or not coordinate.isascii() or not coordinate.isdecimal():
+        return False
+    written_sequence = int(coordinate)
+    if coordinate != str(written_sequence) or written_sequence >= 2**63:
+        return False
+    # Before c2389345e, zero took the same count-based fallback as a missing sequence.
+    exact_sequence = sequence is not None and (has_generation or sequence != 0)
+    if (written_sequence != sequence if exact_sequence else written_sequence < 1):
+        return False
+    try:
+        recorded = datetime.fromisoformat(clock)
+    except ValueError:
+        return False
+    local_clock = recorded.replace(tzinfo=None).isoformat(timespec="milliseconds")
+    return (clock == recorded.isoformat(timespec="milliseconds")
+            and source_clock in (clock, local_clock))
+
+
 def _legacy_heartbeat_fields(row, selection):
     if (type(row) is not dict or row.keys() != _LEGACY_HEARTBEAT_KEYS
             or any(type(row[key]) is not str for key in _LEGACY_HEARTBEAT_TEXT)
@@ -319,11 +345,10 @@ def _legacy_heartbeat_fields(row, selection):
         raise ValueError("invalid unversioned Heartbeat clock, target, sequence or result")
     sample_id = row["sample_id"]
     prefix = f"{selection.legacy_run}:{target}:"
-    parts = sample_id[len(prefix):].split(":", 2)
-    if (not sample_id.startswith(prefix) or len(parts) != 3 or not parts[2]
-            or not parts[1].isascii() or not parts[1].isdecimal()
-            or (sequence is not None and parts[1] != str(sequence))):
-        raise ValueError("unversioned Heartbeat sample differs from its approved run or coordinate")
+    if not sample_id.startswith(prefix):
+        raise ValueError("unversioned Heartbeat sample differs from its approved run or target")
+    if not _legacy_heartbeat_coordinate_matches(sample_id[len(prefix):], sequence, clock):
+        raise ValueError("unversioned Heartbeat sample differs from its source sequence or clock")
     # Preserve only source coordinates here. Identity and results remain in the original line.
     return (sample_id,), target, clock, sequence, None, None, None, None, None, None
 
