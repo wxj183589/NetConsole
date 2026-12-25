@@ -44,3 +44,23 @@ def test_projects_verified_reported_link_event_without_ap_identity_inference():
             site_id=8, row=row, event=event, origin="NATIVE_CAPTURE",
             original=(payload + b"tampered", (41, 42)), bound=bound, current_role="BACKUP",
         )
+
+@pytest.mark.parametrize(("payload", "event_type", "kind", "state"), [
+    (b"APMGR/6/APMGR_AP_ONLINE: AP platform-ap-01 went online. State changed to Run.",
+     "APMGR_AP_ONLINE", "AP_ONLINE", "RUN"),
+    (b"APMGR/6/APMGR_AP_OFFLINE: AP platform-ap-01 went offline. State changed to Idle.",
+     "APMGR_AP_OFFLINE", "AP_OFFLINE", "IDLE"),
+])
+def test_projects_reported_apmgr_transition_without_inventing_integer_ap_identity(payload, event_type, kind, state):
+    _old_payload, old_row, bound, _old_event, _digest, receipt = _evidence()
+    digest = sha256(payload).hexdigest()
+    row = (*old_row[:9], len(payload), digest, receipt, *old_row[12:])
+    event = SyslogRadioEvent("PARSED", "APMGR", event_type, ap_name="platform-ap-01", ap_reported_state=state)
+    item = project_verified_syslog_ap_connection(
+        site_id=8, row=row, event=event, origin="NATIVE_CAPTURE",
+        original=(payload, (41, 42)), bound=bound, current_role="BACKUP",
+    )
+    assert item is not None
+    assert (item["event_kind"], item["reported_event_type"]) == (kind, event_type)
+    assert (item["ap_name"], item["ap_reported_state"]) == ("platform-ap-01", state)
+    assert item["ap_device_id"] is None and item["ap_identity_state"] == "UNKNOWN"
