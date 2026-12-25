@@ -5,6 +5,7 @@ import json
 
 import pytest
 
+from scripts.storage import build_v1_v2_history_import_plan as module
 from scripts.storage.build_v1_v2_history_import_plan import ImportPlanError, _checked_output, build_import_plan
 
 
@@ -47,7 +48,7 @@ def test_plan_binds_selected_sites_domain_hashes_and_unproven_fields() -> None:
     plan = build_import_plan(inventory, source_site_id="legacy-east", target_site_id=42, static_snapshot=snapshot, inventory_sha256=digest)
     assert plan["source"]["site_id"] == "legacy-east"
     assert set(plan["source"]["domains"]) == {"device_static", "tasks", "external_history", "business_files"}
-    assert all(len(item["sha256"]) == 64 for item in plan["source"]["domains"].values())
+    assert all(len(item["normalized_inventory_evidence_sha256"]) == 64 for item in plan["source"]["domains"].values())
     assert plan["target"]["site_id"] == 42
     assert plan["authorization"] == {"business_database_writes": False, "history_import_enabled": False}
     assert plan == build_import_plan(inventory, source_site_id="legacy-east", target_site_id=42, static_snapshot=snapshot, inventory_sha256=digest)
@@ -81,3 +82,34 @@ def test_output_must_be_new_and_inside_existing_workspace_run(tmp_path) -> None:
     existing.write_text("{}", encoding="utf-8")
     with pytest.raises(FileExistsError):
         _checked_output(existing, workspace)
+
+
+def test_cli_output_uses_canonical_workspace_test_data_root(tmp_path, monkeypatch, capsys) -> None:
+    workspace = tmp_path / "NetConsole-Workspace"
+    root = workspace / "test-data" / "NetConsole"
+    run = root / "_runs" / "b-026" / "run-1"
+    run.mkdir(parents=True)
+    inventory, snapshot, digest = _evidence()
+    inventory_path = tmp_path / "inventory.json"
+    snapshot_path = tmp_path / "snapshot.json"
+    inventory_bytes = json.dumps(inventory, sort_keys=True, separators=(",", ":")).encode()
+    inventory_path.write_bytes(inventory_bytes)
+    snapshot_path.write_bytes(snapshot)
+    digest = hashlib.sha256(inventory_bytes).hexdigest()
+    monkeypatch.setattr(module, "test_data_root_base", lambda _: root)
+    output = run / "plan.json"
+    assert module.main([
+        "--inventory", str(inventory_path), "--inventory-sha256", digest,
+        "--source-site", "legacy-east", "--target-site-id", "42",
+        "--static-snapshot", str(snapshot_path), "--output", str(output),
+    ]) == 0
+    assert json.loads(output.read_text(encoding="utf-8"))["read_only"] is True
+    assert json.loads(capsys.readouterr().out)["output"] == str(output)
+    wrong_root_output = workspace / "_runs" / "b-026" / "run-1" / "rejected.json"
+    with pytest.raises(SystemExit):
+        module.main([
+            "--inventory", str(inventory_path), "--inventory-sha256", digest,
+            "--source-site", "legacy-east", "--target-site-id", "42",
+            "--static-snapshot", str(snapshot_path), "--output", str(wrong_root_output),
+        ])
+    assert not wrong_root_output.exists()
