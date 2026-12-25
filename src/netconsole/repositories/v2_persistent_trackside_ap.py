@@ -80,8 +80,10 @@ def _current_devices(static, ids):
     ids = sorted(ids)
     for start in range(0, len(ids), 128):
         part = ids[start:start + 128]
-        devices.update((row[0], (row[1], row[2])) for row in static.execute(
-            f"""SELECT device_id,name,kind FROM devices WHERE retired=0 AND device_id IN ({_placeholders(part)})""",
+        devices.update((row[0], (row[1], row[2], row[3])) for row in static.execute(
+            f"""SELECT d.device_id,d.name,d.kind,o.org_id FROM devices d
+                LEFT JOIN organizations o ON o.org_id=d.org_id AND o.kind IN ('station','depot','parking_yard')
+                WHERE d.retired=0 AND d.device_id IN ({_placeholders(part)})""",
             part,
         ))
     return devices
@@ -325,6 +327,12 @@ def _read_current(static, dynamic, site_id, page, *, page_addresses=None, matchi
         ap = next(iter(matched))
         if ap not in ids:
             continue
+        # A unique reported IP cannot choose between conflicting formal stations.
+        ap_station, switch_station = devices[ap][2], devices[row[0]][2]
+        if ap_station is not None and switch_station is not None and ap_station != switch_station:
+            ambiguous.add(ap)
+            # Retain reported MAC ownership for site-wide status ambiguity.
+            # The ambiguous flag prevents location, port and drill-down use.
         # Multiple management interfaces of the same switch may report the
         # same port. They agree only if the reported MAC also agrees.
         reported_mac = peer.get("neighbor_mac")
