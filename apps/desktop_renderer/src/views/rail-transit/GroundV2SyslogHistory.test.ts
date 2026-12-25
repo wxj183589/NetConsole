@@ -204,6 +204,26 @@ describe('existing Ground archive replay route: optional V2 Syslog proof', () =>
     },
   )
 
+  it('rejects a pinned Quick Ping sample with a non-finite RTT', async () => {
+    const row = {
+      ...evidence.items[0], record_id: 'invalid-rtt', data_type: 'quick_ping', event_type: 'QUICK_PING_SAMPLE',
+      mr_role: 'PRIMARY', mr_id: 'MR-X', status: 'REPLY', details: {
+        source_mode: 'v2_pinned_quick_ping', capture_format: 'process_output_bytes', target: '192.0.2.4',
+        site_alias: 'site-a', device_state: 'UNKNOWN', device_time: null, address_role: 'PRIMARY',
+        ok: true, rtt_ms: Number.POSITIVE_INFINITY,
+      },
+    }
+    mocks.request.mockResolvedValueOnce({ site_id: 'site-a', modes: [], v2_quick_ping_history_available: true })
+      .mockResolvedValueOnce({ ...evidence, items: [row], sources: { quick_ping: 'AVAILABLE' } })
+    const { wrapper } = setup()
+    await flushPromises()
+    await wrapper.get('[data-test="select-v2-ping"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-test="pinned-v2-ping-sample"]').exists()).toBe(false)
+    expect(wrapper.get('[role="alert"]').text()).toContain('未改用旧历史')
+    wrapper.unmount()
+  })
+
   it.each([false, true])('displays only an intact scoped batch (mixed role: %s)', async (mixed) => {
     const first = {
       ...evidence.items[0], record_id: 'obs-1', data_type: 'quick_ping', event_type: 'QUICK_PING_SAMPLE',

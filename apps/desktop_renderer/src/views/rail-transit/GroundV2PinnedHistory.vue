@@ -63,7 +63,7 @@ function validPing(item: GroundHistoryRecord, site: string) {
     && d.site_alias === site && d.device_state === 'UNKNOWN' && d.device_time === null
     && (item.mr_role === 'PRIMARY' || item.mr_role === 'BACKUP') && item.mr_role === d.address_role
     && typeof d.target === 'string' && d.target.length > 0
-    && ((d.ok === true && item.status === 'REPLY' && typeof d.rtt_ms === 'number' && d.rtt_ms >= 0)
+    && ((d.ok === true && item.status === 'REPLY' && typeof d.rtt_ms === 'number' && Number.isFinite(d.rtt_ms) && d.rtt_ms >= 0)
       || (d.ok === false && item.status === 'TIMEOUT' && d.rtt_ms === null))
 }
 function validHeartbeat(item: GroundHistoryRecord, site: string) {
