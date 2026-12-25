@@ -28,6 +28,7 @@ const collectionAvailable = ref(false)
 const availabilityState = ref<'idle' | 'checking' | 'ready' | 'unavailable'>('idle')
 const collecting = ref(false)
 const collectionResult = ref<SwitchLldpCollectionResult | { status: 'observed' | 'raw_only'; count: null; reason?: undefined }>()
+const lldpReadback = ref<{ state: 'pending' | 'confirmed' | 'unavailable'; previous: string | null }>()
 const collectionUnconfirmed = ref(false)
 const uncertainAddress = ref('')
 const ordinaryPendingAddress = ref('')
@@ -93,6 +94,7 @@ function reset() {
   availabilityState.value = 'idle'
   collecting.value = false
   collectionResult.value = undefined
+  lldpReadback.value = undefined
   collectionUnconfirmed.value = !!addressId.value && uncertainAddress.value === addressId.value
   recoveryGeneration += 1
   recoveryBusy.value = false
@@ -295,6 +297,8 @@ watch(() => props.addresses.map(address => [String(address.address_id), address.
 
 watch(() => props.refreshToken, (token, previous) => {
   if (token === undefined || token === previous || token === 0 || !addressId.value) return
+  collectionResult.value = undefined
+  lldpReadback.value = undefined
   historyRevision.value += 1
   void Promise.all([load(), readPortInventory()])
 }, { flush: 'sync' })
@@ -309,6 +313,7 @@ async function load(cursor?: string) {
   collectionAvailable.value = false
   availabilityState.value = 'checking'
   const scope = currentScope()
+  if (lldpReadback.value) lldpReadback.value.state = 'pending'
   // Read-only availability is independent from Dynamic current lookup; a
   // missing/invalid status response cannot grant a collection action.
   if (ordinaryLldpEnabled()) {
@@ -332,14 +337,23 @@ async function load(cursor?: string) {
     if (request !== current || current.signal.aborted) return
     page.value = result
     state.value = 'ready'
+    if (lldpReadback.value) {
+      const previous = lldpReadback.value.previous
+      lldpReadback.value.state = result.status === 'observed' && result.observed_at_ns !== null
+        && (previous === null || BigInt(result.observed_at_ns) > BigInt(previous)) ? 'confirmed' : 'unavailable'
+    }
   } catch {
-    if (request === current && !current.signal.aborted) state.value = 'error'
+    if (request === current && !current.signal.aborted) {
+      state.value = 'error'
+      if (lldpReadback.value) lldpReadback.value.state = 'unavailable'
+    }
   }
 }
 
 async function collect() {
-  if (!hasAddress() || !collectionAvailable.value || collecting.value || collectionUnconfirmed.value || recoveryBusy.value || uncertainAddress.value || ordinaryPendingAddress.value || portUncertainAddress.value || portPendingAddress.value) return
+  if (!hasAddress() || !collectionAvailable.value || collecting.value || lldpReadback.value?.state === 'pending' || collectionUnconfirmed.value || recoveryBusy.value || uncertainAddress.value || ordinaryPendingAddress.value || portUncertainAddress.value || portPendingAddress.value) return
   const scope = currentScope()
+  const previous = page.value?.observed_at_ns ?? null
   const ordinary = ordinaryLldpEnabled()
   const sameDevice = () => String(props.siteId) === String(scope.siteId) && props.launchId === scope.launchId
     && String(props.deviceId) === String(scope.deviceId)
@@ -354,6 +368,7 @@ async function collect() {
   collecting.value = true
   collectionAvailable.value = false
   collectionResult.value = undefined
+  lldpReadback.value = undefined
   collectionUnconfirmed.value = false
   recoveryMessage.value = ''
   ordinaryFailed.value = false
@@ -384,6 +399,7 @@ async function collect() {
       if (collectionRequest !== current || current.signal.aborted) return
       collectionResult.value = result
     }
+    if (collectionResult.value?.status === 'observed') lldpReadback.value = { state: 'pending', previous }
     lldpHistoryRevision.value += 1
     collecting.value = false
     await load()
@@ -466,9 +482,13 @@ onUnmounted(reset)
     </label>
     <p v-else>无可用管理地址。</p>
     <div v-if="addressId">
-      <button v-if="collectionAvailable && !collecting && !collectionUnconfirmed && !uncertainAddress && !ordinaryPendingAddress && !portUncertainAddress && !portPendingAddress && !recoveryBusy" type="button" @click="collect">采集一次 LLDP</button>
+      <button v-if="collectionAvailable && !collecting && lldpReadback?.state !== 'pending' && !collectionUnconfirmed && !uncertainAddress && !ordinaryPendingAddress && !portUncertainAddress && !portPendingAddress && !recoveryBusy" type="button" @click="collect">采集一次 LLDP</button>
       <p v-if="collecting" role="status">正在执行已批准的 LLDP 采集并保存原始数据…</p>
-      <p v-else-if="collectionResult?.status === 'observed'" role="status">
+      <p v-else-if="lldpReadback?.state === 'pending'" role="status">采集任务已完成，正在核对当前 LLDP…</p>
+      <p v-else-if="lldpReadback?.state === 'unavailable'" role="alert">
+        采集任务已完成，但当前 LLDP 读回未确认。下方记录不代表本次采集结果。请核对 History，不要重复采集。
+      </p>
+      <p v-else-if="collectionResult?.status === 'observed' && lldpReadback?.state === 'confirmed'" role="status">
         本次采集已发布<span v-if="collectionResult.count !== null">：{{ collectionResult.count }} 个邻居</span>。
       </p>
       <p v-else-if="collectionResult?.status === 'raw_only'" role="alert">
