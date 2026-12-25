@@ -6,7 +6,7 @@ import GroundNativeHistoryPlayback from './GroundNativeHistoryPlayback.vue'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 
 const binding = { siteId: '19', launchId: 'a'.repeat(32) }
-const mocks = vi.hoisted(() => ({ mr: vi.fn(), locations:vi.fn(),locationDevices:vi.fn(),locationAddresses:vi.fn(),ready: vi.fn(), devices: vi.fn(), detail: vi.fn(), index: vi.fn(), scope: vi.fn(), facts: vi.fn(), heartbeat: vi.fn(), enrolledHeartbeat: vi.fn(), nativeHeartbeatFacts: vi.fn(), syslog: vi.fn(), enrolledSyslog: vi.fn(), unassociated: vi.fn(), enrolledUnassociated:vi.fn(), liveSyslog: vi.fn(), runtime: vi.fn(), status: vi.fn(), clipboard: vi.fn(), download: vi.fn() }))
+const mocks = vi.hoisted(() => ({ mr: vi.fn(), locations:vi.fn(),locationDevices:vi.fn(),locationAddresses:vi.fn(),ready: vi.fn(), devices: vi.fn(), detail: vi.fn(), index: vi.fn(), scope: vi.fn(), facts: vi.fn(), heartbeat: vi.fn(), enrolledHeartbeat: vi.fn(), nativeHeartbeatFacts: vi.fn(), syslog: vi.fn(), enrolledSyslog: vi.fn(), unassociated: vi.fn(), enrolledUnassociated:vi.fn(), liveSyslog: vi.fn(), liveSyslogScope: vi.fn(), runtime: vi.fn(), status: vi.fn(), clipboard: vi.fn(), download: vi.fn() }))
 vi.mock('../../api/v2IntegerCatalog', async original => ({ ...await original<typeof import('../../api/v2IntegerCatalog')>(),
   getIntegerRuntimeReady: mocks.ready, listIntegerCatalogDevices: mocks.devices, getIntegerCatalogDevice: mocks.detail, getIntegerQuickPingHistory: mocks.facts,
 }))
@@ -20,7 +20,7 @@ vi.mock('./QuickPingChart.vue', async () => {
     setup() { return () => h('div', { 'data-testid': 'actual-probe-chart' }) } }) }
 })
 vi.mock('../../api/v2CopySyslogHistory', async original => ({ ...await original<typeof import('../../api/v2CopySyslogHistory')>(), getCopySyslogHistory: mocks.syslog, getEnrolledSyslogHistory: mocks.enrolledSyslog, getCopyUnassociatedSyslogHistory: mocks.unassociated, getEnrolledUnassociatedSyslogHistory: mocks.enrolledUnassociated }))
-vi.mock('../../api/v2LiveSyslogReplay', () => ({ getLiveSyslogReplay: mocks.liveSyslog }))
+vi.mock('../../api/v2LiveSyslogReplay', () => ({ getLiveSyslogReplay: mocks.liveSyslog, getLiveSyslogReplayScope: mocks.liveSyslogScope }))
 vi.mock('../../platform/runtime', () => ({ downloadBackendResource: mocks.download, getRuntimeConfig: mocks.runtime, onPlatformRuntimeStatusChanged: mocks.status, getPlatformAdapter: () => ({writeClipboardText: mocks.clipboard}) }))
 vi.mock('../table/NcDataTable.vue', async () => {
   const { defineComponent, h } = await import('vue')
@@ -36,9 +36,10 @@ const select = defineComponent({ name: 'ElSelect', props: ['modelValue'], emits:
 const input = defineComponent({ name: 'ElInput', props: ['modelValue'], emits: ['update:modelValue'], setup() { return () => h('div') } })
 const picker = defineComponent({ name: 'ElDatePicker', props: ['modelValue'], emits: ['update:modelValue'], setup() { return () => h('div') } })
 const button = defineComponent({ props: { disabled: Boolean }, emits: ['click'], setup(props, { emit, slots }) { return () => h('button', { disabled: props.disabled, onClick: (event: MouseEvent) => emit('click', event) }, slots.default?.()) } })
+const routerLink = defineComponent({ name: 'RouterLink', props: ['to'], setup(_, { slots }) { return () => h('a', slots.default?.()) } })
 const alert = defineComponent({ name:'ElAlert', props:['title'], setup(props) { return () => h('div', {role:'alert'}, props.title) } })
 function open() {
-  return mount(GroundNativeHistoryPlayback, { global: { stubs: { ElSelect: select, ElOption: true, ElDatePicker: picker, ElInput: input, ElButton: button, ElAlert: alert, ElTable: true, ElTableColumn: true } } })
+  return mount(GroundNativeHistoryPlayback, { global: { stubs: { ElSelect: select, ElOption: true, ElDatePicker: picker, ElInput: input, ElButton: button, ElAlert: alert, ElTable: true, ElTableColumn: true, RouterLink: routerLink } } })
 }
 beforeEach(() => {
   activeSiteContext.value = { siteId: binding.siteId, displayName: '站点', revision: binding.launchId }
@@ -49,6 +50,7 @@ beforeEach(() => {
   mocks.runtime.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: binding })
   mocks.ready.mockResolvedValue({ ...wire, status: 'ready', profile: 'persistent-readonly', model: 'netconsole-v2-integer', schema_version: 1 })
   mocks.scope.mockResolvedValue(undefined)
+  mocks.liveSyslogScope.mockRejectedValue(new Error('no fixed Syslog grant'))
   mocks.devices.mockResolvedValue({ ...wire, items: [device], has_more: false, next_cursor: null })
   mocks.detail.mockResolvedValue({ ...wire, device, addresses: { items: [{ address_id: 13, address: '10.0.0.3', role: 'BACKUP' }], has_more: false, next_cursor: null } })
   mocks.index.mockResolvedValue({ items: [row], has_more: true, next_cursor: { received_utc: row.received_utc, collection_id: 8, sequence: 0 } })
@@ -57,6 +59,75 @@ beforeEach(() => {
     facts: [{ probe_sequence: 0, received_at: row.received_at, outcome: 'REPLY', rtt_ms: 3 }] })
 })
 afterEach(() => { vi.resetAllMocks(); activeSiteContext.value = null; siteContextState.value = 'loading' })
+
+const priorLaunchReady = () => ({ ...wire, status: 'ready', profile: 'persistent-readonly',
+  model: 'netconsole-v2-integer', schema_version: 1, launch_fallback_reason: 'PRIOR_LAUNCH_CLOSE_PROOF_MISSING' })
+const recoveryNotice = '[data-testid="v2-ground-archive-prior-launch"]'
+
+it.each(['missing', 'failed'] as const)('shows recovery guidance without generic replay queries when independent history scope is %s', async outcome => {
+  mocks.ready.mockResolvedValue(priorLaunchReady())
+  if (outcome === 'failed') mocks.scope.mockRejectedValueOnce(new Error('history unavailable'))
+  const wrapper = open()
+  try {
+    await flushPromises()
+    expect(wrapper.get(recoveryNotice).text()).toContain('无法确认上一次运行的归档')
+    expect(wrapper.get(recoveryNotice).text()).toContain('请保留数据库、原始数据和日志')
+    expect(wrapper.get('[data-testid="v2-ground-archive-prior-tasks"]').text()).toBe('任务中心')
+    expect(wrapper.getComponent({ name: 'RouterLink' }).props('to')).toEqual({ name: 'tasks' })
+    expect(wrapper.text()).not.toContain('查询回放')
+    expect(wrapper.text()).not.toContain('导出 V2 Raw/Facts')
+    expect(mocks.scope).toHaveBeenCalledExactlyOnceWith(binding, expect.any(AbortSignal))
+    expect(mocks.liveSyslogScope).toHaveBeenCalledExactlyOnceWith(binding, expect.any(AbortSignal))
+    expect(mocks.devices).not.toHaveBeenCalled()
+    expect(mocks.index).not.toHaveBeenCalled()
+    expect(mocks.download).not.toHaveBeenCalled()
+  } finally { wrapper.unmount() }
+})
+
+it('keeps a verified independent history scope available despite the missing prior shutdown proof', async () => {
+  mocks.ready.mockResolvedValue(priorLaunchReady())
+  const approved = { ...binding, kind: 'QUICK_PING', deviceId: '17', addressId: '13', role: 'BACKUP',
+    from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
+  mocks.scope.mockResolvedValue(approved)
+  const wrapper = open()
+  try {
+    await flushPromises()
+    expect(wrapper.find(recoveryNotice).exists()).toBe(false)
+    await wrapper.findAll('button').find(item => item.text() === '查询回放')!.trigger('click')
+    await flushPromises()
+    expect(mocks.index).toHaveBeenCalledWith(approved, expect.objectContaining({ signal: expect.any(AbortSignal) }))
+  } finally { wrapper.unmount() }
+})
+
+it('preserves independently granted Syslog replay when no probe history scope is available', async () => {
+  mocks.ready.mockResolvedValue(priorLaunchReady())
+  mocks.liveSyslogScope.mockResolvedValue({ captureLaunchId: 'b'.repeat(32), runId: '6', sessionId: '7', rawStreamId: '8', segmentId: '9' })
+  const wrapper = open()
+  try {
+    await flushPromises()
+    expect(wrapper.find(recoveryNotice).exists()).toBe(false)
+    expect(wrapper.findAllComponents({ name: 'ElSelect' })[0]!.props('modelValue')).toBe('SYSLOG')
+    expect(mocks.devices).toHaveBeenCalledOnce()
+    expect(mocks.liveSyslog).not.toHaveBeenCalled()
+  } finally { wrapper.unmount() }
+})
+
+it('does not show fallback guidance from an old launch after the site switches', async () => {
+  let resolveScope!: (scope: undefined) => void
+  mocks.ready.mockResolvedValueOnce(priorLaunchReady())
+  mocks.scope.mockReturnValueOnce(new Promise(resolve => { resolveScope = resolve }))
+  const wrapper = open()
+  try {
+    await flushPromises()
+    expect(mocks.scope).toHaveBeenCalledOnce()
+    siteContextState.value = 'switching'
+    expect((mocks.scope.mock.calls[0]![1] as AbortSignal).aborted).toBe(true)
+    resolveScope(undefined)
+    await flushPromises()
+    expect(wrapper.find(recoveryNotice).exists()).toBe(false)
+    expect(mocks.devices).not.toHaveBeenCalled()
+  } finally { wrapper.unmount() }
+})
 
 it('uses visible device, role and date selection, keyset page and selected fact without manual IDs', async () => {
   const wrapper = open(); await flushPromises()

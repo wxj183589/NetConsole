@@ -10,17 +10,22 @@ export interface LiveSyslogReplayPage {
   coverage: 'APPROVED_SEGMENT_MAPPED_ONLY'
 }
 
+/** Verify the independently granted fixed closed segment without reading any facts. */
+export async function getLiveSyslogReplayScope(binding: Pick<SyslogReplaySelection, 'siteId' | 'launchId'>, signal?: AbortSignal): Promise<IntegerSyslogHistoryScope> {
+  const discovered = await getIntegerSyslogHistoryScope(binding.siteId, binding.launchId, signal)
+  if (!discovered || integerQuickPingIdText(discovered.site_id) !== binding.siteId || discovered.launch_id !== binding.launchId
+    || typeof discovered.capture_launch_id !== 'string' || !/^[0-9a-f]{32}$/.test(discovered.capture_launch_id)
+    || [discovered.run_id, discovered.session_id, discovered.raw_stream_id, discovered.segment_id].some(id => !integerQuickPingIdText(id))) throw new Error('独立批准的 Syslog 历史段暂不可读')
+  return { captureLaunchId: discovered.capture_launch_id, runId: discovered.run_id!, sessionId: discovered.session_id!,
+    rawStreamId: discovered.raw_stream_id!, segmentId: discovered.segment_id! }
+}
+
 /** Native live product only has an independent read grant to one verified, closed Syslog segment (at most 64 rows). */
 export async function getLiveSyslogReplay(selection: SyslogReplaySelection, signal?: AbortSignal): Promise<LiveSyslogReplayPage> {
   const from = syslogHistoryDateNs(selection.from), before = syslogHistoryDateNs(selection.before)
   if (selection.kind !== 'SYSLOG' || ![selection.siteId, selection.deviceId, selection.addressId].every(validIntegerId) || !/^[0-9a-f]{32}$/.test(selection.launchId)
     || from >= before || before - from > 31n * 86_400_000_000_000n) throw new Error('Syslog 查询范围无效')
-  const discovered = await getIntegerSyslogHistoryScope(selection.siteId, selection.launchId, signal)
-  if (!discovered || integerQuickPingIdText(discovered.site_id) !== selection.siteId || discovered.launch_id !== selection.launchId
-    || typeof discovered.capture_launch_id !== 'string' || !/^[0-9a-f]{32}$/.test(discovered.capture_launch_id)
-    || [discovered.run_id, discovered.session_id, discovered.raw_stream_id, discovered.segment_id].some(id => !integerQuickPingIdText(id))) throw new Error('独立批准的 Syslog 历史段暂不可读')
-  const scope: IntegerSyslogHistoryScope = { captureLaunchId: discovered.capture_launch_id, runId: discovered.run_id!, sessionId: discovered.session_id!,
-    rawStreamId: discovered.raw_stream_id!, segmentId: discovered.segment_id! }
+  const scope = await getLiveSyslogReplayScope(selection, signal)
   const page = await getIntegerSyslogHistory(selection.siteId, selection.launchId, scope, { limit: 64, signal })
   if (!page || integerQuickPingIdText(page.site_id) !== selection.siteId || page.launch_id !== selection.launchId || page.capture_launch_id !== scope.captureLaunchId
     || integerQuickPingIdText(page.run_id) !== String(scope.runId) || integerQuickPingIdText(page.session_id) !== String(scope.sessionId)

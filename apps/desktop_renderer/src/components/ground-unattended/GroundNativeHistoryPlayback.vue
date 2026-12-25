@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { Refresh } from '@element-plus/icons-vue'
+import { RouterLink } from 'vue-router'
 import NcDataTable from '../table/NcDataTable.vue'
 import type { NcTableColumn } from '../table/NcTableColumn'
 import { formatBusinessDateTime } from '../../utils/dateTime'
+import { t } from '../../i18n/runtime'
 import { downloadBackendResource, getPlatformAdapter, getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getIntegerCatalogDevice, getIntegerRuntimeReady, listIntegerCatalogDevices, getIntegerQuickPingHistory,
@@ -11,7 +13,7 @@ import { getIntegerCatalogDevice, getIntegerRuntimeReady, listIntegerCatalogDevi
 import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFact, getEnrolledHeartbeatFact, historyScopeMatches as scopeMatches, exactHistoryReceiptTime, historyReceiptUtc, type CopyHeartbeatFact, type HistoryCursor, type HistoryIndexItem, type HistoryIndexPage, type HistoryKind, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
 import { getIntegerHeartbeatFacts, integerHeartbeatIdText, type IntegerHeartbeatFact } from '../../api/v2IntegerHeartbeat'
 import { getCopySyslogHistory, getEnrolledSyslogHistory, type SyslogReplaySelection, type CopySyslogPage, type CopySyslogCursor, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
-import { getLiveSyslogReplay, type LiveSyslogReplayPage } from '../../api/v2LiveSyslogReplay'
+import { getLiveSyslogReplay, getLiveSyslogReplayScope, type LiveSyslogReplayPage } from '../../api/v2LiveSyslogReplay'
 import { historyPageClipboard } from './nativeHistoryPageClipboard'
 import QuickPingChart from './QuickPingChart.vue'
 import GroundNativeCombinedHistory from './GroundNativeCombinedHistory.vue'
@@ -188,6 +190,7 @@ const historicalAddress = ref<string | null>(null)
 const factEvidence = ref<'independent' | 'copy' | 'enrolled' | 'machine-return'>('independent')
 const stoppedCopy = ref(false)
 const enrolledHistory = ref(false)
+const priorLaunchArchiveUnavailable = ref(false)
 const pagedSyslog = computed(() => stoppedCopy.value || enrolledHistory.value)
 const unassociatedMode = ref(false)
 type HeartbeatReplayFact = HeartbeatProbeFact & { evidence: 'independent' | 'copy' | 'enrolled' | 'machine-return' }
@@ -300,6 +303,7 @@ function reset() {
   clearLocationAddresses();multiTargets.value=[];multiOtherProbe.value=false;multiSyslog.value=false;multiMeshLocal.value=false;multiMeshPeer.value=false
   locationRequest?.abort();locationRequest=undefined;locationChoices.value=undefined;locationKey.value='';locationLoading.value=false;locationError.value=''
   priorQueriedRange.value = undefined
+  priorLaunchArchiveUnavailable.value = false
   catalogRequest?.abort(); catalogRequest = undefined; scope.value = undefined; stoppedCopy.value = false; enrolledHistory.value = false; unassociatedMode.value = false; approvedPrefilled.value = false; range.value = []; if (kind.value === 'SYSLOG') kind.value = 'QUICK_PING'; devices.value = []; deviceNext.value = null
   deviceSearch.value = ''; activeDeviceSearch.value = ''; devicePage.value = 0; deviceCursors.value = [undefined]
   deviceId.value = ''; addressId.value = ''; addresses.value = []; addressNext.value = null; catalogLoading.value = false; clearHistory()
@@ -360,8 +364,21 @@ async function refresh() {
     if (!scopeMatches(ready, binding) || ready.model !== 'netconsole-v2-integer' || ready.status !== 'ready' || ready.schema_version !== 1 || ready.profile !== 'persistent-readonly') throw new Error('局点不匹配')
     scope.value = binding; stoppedCopy.value = (ready as typeof ready & { stopped_copy_readonly?: unknown }).stopped_copy_readonly === true
     enrolledHistory.value = !stoppedCopy.value && (ready as typeof ready & { enrolled_history_read?: unknown }).enrolled_history_read === true
+    const missingProof = !stoppedCopy.value && !enrolledHistory.value && 'launch_fallback_reason' in ready
+      && ready.launch_fallback_reason === 'PRIOR_LAUNCH_CLOSE_PROOF_MISSING'
     if (!stoppedCopy.value && await prefillApproved(binding, controller)) return
-    if (catalogRequest === controller && current(binding, controller)) await loadDevices(binding)
+    if (catalogRequest !== controller || !current(binding, controller)) return
+    if (missingProof) {
+      const syslogScope = await getLiveSyslogReplayScope(binding, controller.signal).catch(() => undefined)
+      if (catalogRequest !== controller || !current(binding, controller)) return
+      if (!syslogScope) {
+        scope.value = undefined
+        priorLaunchArchiveUnavailable.value = true
+        return
+      }
+      kind.value = 'SYSLOG'
+    }
+    await loadDevices(binding)
   } catch { if (catalogRequest === controller && current(binding, controller)) error.value = '当前局点历史目录尚不可用。' }
   finally { if (catalogRequest === controller) catalogLoading.value = false }
 }
@@ -730,7 +747,12 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
 <template>
   <section class="playback-workspace" aria-label="历史回放">
     <header class="playback-heading"><h2>运行回放</h2><el-button :icon="Refresh" :loading="catalogLoading" @click="refresh">刷新</el-button></header>
-    <div class="playback-toolbar">
+    <section v-if="priorLaunchArchiveUnavailable" class="playback-boundary" data-testid="v2-ground-archive-prior-launch" role="status">
+      <p>{{ t('ground.archive.prior_launch_missing', '缺少上一次运行的停机证明，无法确认上一次运行的归档。当前窗口未核验到独立的历史回放授权。') }}</p>
+      <p>{{ t('ground.archive.prior_launch_action', '请保留数据库、原始数据和日志，并联系维护人员核查。可前往任务中心查看已保存的任务摘要。') }}</p>
+      <RouterLink :to="{ name: 'tasks' }" data-testid="v2-ground-archive-prior-tasks">{{ t('shell.task_center', '任务中心') }}</RouterLink>
+    </section>
+    <div v-else class="playback-toolbar">
       <span>{{ siteName }}</span>
       <el-select v-model="kind" aria-label="采集来源"><el-option label="快速 Ping" value="QUICK_PING" /><el-option label="Heartbeat" value="HEARTBEAT" /><el-option label="Syslog" value="SYSLOG" /></el-select>
       <el-button v-if="pagedSyslog && kind === 'SYSLOG'" @click="toggleUnassociatedMode">{{ unassociatedMode ? '返回已关联设备' : '查询未关联来源' }}</el-button>
@@ -812,7 +834,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
     <p v-if="locationError" role="alert">{{locationError}}</p>
     <p v-if="locationChoices" class="playback-boundary">工程位置筛选依据当前登记关系：车站仅筛选该组织树内设备；区间仅筛选明确登记的 FIT-AP。{{location ? '当前选择：'+location.label+'。' : ''}}选择后继续指定实际设备、管理地址及接收时间窗；可逐个加入明确多地址导出范围，不等同整站/区间所有设备的历史汇总。当前工程归属不是历史时刻位置，不推断车辆、邻站或历史漫游关系；未登记设备不自动纳入。</p>
     <p v-if="approvedPrefilled" class="playback-boundary">已选定当前局点独立登记的历史范围，可直接查询或搜索其他设备；实际查询仍按已批准范围核验。</p>
-    <p class="playback-boundary">历史回放只读已落盘数据；时间选择器按本机时区，列表以北京时间显示，时间范围最长 31 天，结束时间不含在查询内。索引仅列出已提交事实，不枚举仅原始输出或缺失记录，不能据此推断丢包、在线状态或历史 IP。</p>
+    <p v-if="!priorLaunchArchiveUnavailable" class="playback-boundary">历史回放只读已落盘数据；时间选择器按本机时区，列表以北京时间显示，时间范围最长 31 天，结束时间不含在查询内。索引仅列出已提交事实，不枚举仅原始输出或缺失记录，不能据此推断丢包、在线状态或历史 IP。</p>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
     <p v-if="copyNotice" class="playback-boundary" role="status">{{ copyNotice }}</p>
     <p v-if="exportNotice" class="playback-boundary" role="status">{{ exportNotice }}</p>

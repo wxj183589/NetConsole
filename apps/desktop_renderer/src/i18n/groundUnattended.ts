@@ -1,5 +1,7 @@
 /** English labels for Ground V2. Chinese fallbacks live beside each control. */
 export const groundUnattendedEn: Record<string, string> = {
+  "ground.archive.prior_launch_missing": "The previous run has no shutdown proof, so its archive cannot be confirmed. No independent replay approval was verified for this window.",
+  "ground.archive.prior_launch_action": "Keep the databases, raw data, and logs, and contact support. Saved task summaries are available in Task center.",
   "ground.prior_launch_title": "Read-only site",
   "ground.prior_launch_missing": "The previous session has no saved shutdown proof. This site is read-only.",
   "ground.prior_launch_tasks_hint": "Saved task summaries are available. The previous tasks cannot be stopped and their Raw data cannot be replayed.",
