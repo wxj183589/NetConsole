@@ -19,7 +19,9 @@ from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import (
     open_persistent_syslog_raw_run,
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
-from netconsole.repositories.v2_persistent_collection_tasks import finish_collection_task, read_collection_task
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    CollectionAdmission, finish_collection_task, read_collection_task, read_syslog_finalization_binding,
+)
 
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
@@ -64,6 +66,7 @@ class NativeSyslogDesktopHandoff:
     before_start: Callable[[], None] | None = None
     project_after_close: bool = False
     before_listen: Callable[[_ReadOnlySite], None] | None = None
+    read_retained_history: Callable[[int], tuple[PublishedSyslogFact, ...]] | None = None
 
     def __post_init__(self) -> None:
         if type(self.raw) is not TrustedPersistentSyslogRawRun or not callable(self.retain):
@@ -74,6 +77,8 @@ class NativeSyslogDesktopHandoff:
             raise TypeError("invalid Syslog launch preflight")
         if self.before_listen is not None and not callable(self.before_listen):
             raise TypeError("invalid Syslog guarded listener preflight")
+        if self.read_retained_history is not None and not callable(self.read_retained_history):
+            raise TypeError("invalid Syslog retained History reader")
         if type(self.project_after_close) is not bool:
             raise TypeError("invalid Syslog Facts projection mode")
         ids = (self.static_file_id, self.history_file_id)
@@ -99,6 +104,7 @@ class _NativeRunHandoff:
         self._collection_entries = {}
         self._collection_index_ids = None
         self._facts: list[dict[str, object]] = []
+        self._pending_promotion: tuple[CollectionAdmission, RetainedSyslogSegment, tuple[PublishedSyslogFact, ...]] | None = None
         self._terminal_storage: dict[str, int | bool] = {}
 
     def begin(self):
@@ -166,19 +172,43 @@ class _NativeRunHandoff:
             self.release_uncertain = False
         if clean and self.closed is not None and self.approval.project_after_close and entries:
             try:
-                for admission, segment in entries:
+                for index, (admission, segment) in enumerate(entries):
                     facts = self.history(segment, publish=True)
-                    observed = self._promote_collection_task(admission, segment, len(facts))
-                    self._collection_entries[admission.task_id] = (observed, admission, segment)
-                    self._facts.extend(asdict(item) for item in facts)
-                    self._collection_tasks[admission.task_id].update(
-                        state="COMPLETED", outcome="OBSERVED", fact_count=len(facts),
-                    )
+                    try:
+                        observed = self._promote_collection_task(admission, segment, len(facts))
+                    except Exception:
+                        # Earlier interruptions can leave unpublished segments.
+                        # Leave them to cold recovery without confirming stop.
+                        if index == len(entries) - 1 and self.approval.read_retained_history is not None:
+                            self._pending_promotion = (admission, segment, facts)
+                        raise
+                    self._record_promotion(admission, segment, facts, observed)
             except BaseException:
                 self.stop_failed = True
                 raise
 
-    def _promote_collection_task(self, admission, segment, fact_count: int) -> None:
+    def retry_finalization(self) -> bool:
+        """Retry only this run's persisted Facts-to-Tasks promotion."""
+        if self._pending_promotion is None or self.writer is not None or self.closed is None or self.release_uncertain:
+            return False
+        admission, segment, facts = self._pending_promotion
+        read_retained_history = self.approval.read_retained_history
+        if read_retained_history is None or read_retained_history(segment.slot.segment_id) != facts:
+            return False
+        observed = self._promote_collection_task(admission, segment, len(facts), verify_binding=True)
+        self._record_promotion(admission, segment, facts, observed)
+        self._pending_promotion = None
+        self.stop_failed = False
+        return True
+
+    def _record_promotion(self, admission, segment, facts, observed):
+        self._collection_entries[admission.task_id] = (observed, admission, segment)
+        self._facts.extend(asdict(item) for item in facts)
+        self._collection_tasks[admission.task_id].update(
+            state="COMPLETED", outcome="OBSERVED", fact_count=len(facts),
+        )
+
+    def _promote_collection_task(self, admission, segment, fact_count: int, *, verify_binding: bool = False) -> int:
         raw = self.approval.raw
         if self._collection_index_ids is None:
             raise PermissionError("Syslog collection index was not pinned under actual writer")
@@ -194,11 +224,23 @@ class _NativeRunHandoff:
                 if raw_run._pin_collection_indexes(root, site, held, {root.file_id, raw.reservation.guard_file_id,
                         raw.raw_layer_id, self.approval.static_file_id}) != self._collection_index_ids:
                     raise PermissionError("Syslog Tasks/History identities changed before completion")
+                scope = segment.slot.scope
+                locator = f"syslog/run-{scope.run_id}-session-{scope.session_id}-stream-{scope.raw_stream_id}/{segment.slot.segment_id}.raw"
+                if verify_binding:
+                    binding = read_syslog_finalization_binding(
+                        site, locator=locator, fact_count=fact_count, receipt_sha256=segment.seal.receipt_sha256,
+                    )
+                    if (binding.task_id, binding.session_id, binding.raw_file_id, binding.receipt_file_id) != (
+                        admission.task_id, admission.session_id, segment.slot.raw_file_id, segment.slot.receipt_file_id,
+                    ):
+                        raise PermissionError("Syslog retry Tasks binding differs from retained segment")
+                    if binding.outcome == "OBSERVED":
+                        return binding.observed_at_ns
                 finish_collection_task(
                     site, admission, outcome="OBSERVED", fact_count=fact_count,
                     raw_receipt_sha256=segment.seal.receipt_sha256, raw_file_id=segment.slot.raw_file_id,
                     receipt_file_id=segment.slot.receipt_file_id,
-                    raw_locator=f"syslog/run-{segment.slot.scope.run_id}-session-{segment.slot.scope.session_id}-stream-{segment.slot.scope.raw_stream_id}/{segment.slot.segment_id}.raw",
+                    raw_locator=locator,
                 )
                 completed = read_collection_task(site, admission.task_id)
                 if completed is None or completed.state != "COMPLETED" or completed.outcome != "OBSERVED" or completed.fact_count != fact_count or completed.completed_at_ns is None:
@@ -382,6 +424,8 @@ class IntegerSyslogDesktopRuntime:
                     self._previous_stop_failure = loss
                     return False
                 return True
+            if self._shutdown_resources_released and self._native.stop_failed:
+                return self._native.retry_finalization()
             clean = not self._native.stop_failed and not self._ingress.loss_snapshot().get("failure_code")
             active = self._native.writer is not None
             try:

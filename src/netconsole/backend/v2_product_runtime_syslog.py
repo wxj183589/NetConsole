@@ -190,8 +190,12 @@ class ProductRuntimeSyslog:
             with runtime.hold_local_source(site) as current:
                 if current != identity:
                     raise PermissionError("Syslog local source changed before binding")
+        def read_retained_history(segment_id):
+            return evidence.closed_history_segment(
+                runtime._receipt, segment_id, static_file_id=p.static_file_id, history_file_id=p.history_file_id,
+            )
         native = replace(evidence.make_handoff(runtime._receipt, static_file_id=p.static_file_id, history_file_id=p.history_file_id),
-                         before_start=preflight, before_listen=before_listen)
+                         before_start=preflight, before_listen=before_listen, read_retained_history=read_retained_history)
         return raw, IntegerSyslogDesktopRuntime(TrustedIntegerSyslogDesktopApproval(
             runtime.enrollment.site_id, run_id, config, revision, native,
         ))
@@ -243,8 +247,8 @@ class ProductRuntimeSyslog:
             if self._owner is None:
                 return True
             if self._held is None:
-                # Confirmed earlier resource release, but do not claim an
-                # unsuccessful Raw close was an archived run.
+                # Same-owner retry can use the original retained evidence
+                # only after the writer and its site guard have drained.
                 return self._owner.stop()
             try:
                 return self._owner.stop()
