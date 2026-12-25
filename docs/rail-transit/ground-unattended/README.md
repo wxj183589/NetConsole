@@ -191,6 +191,9 @@ Raw Persist、Parse Complete、Position Commit 等阶段时间与 Event/Receive 
 接收/解析积压进入当前运行的受管 spool；正常停止有界排空并登记，异常恢复采用 at-least-once 重放。
 应用层 `dropped=0` 不能证明网络 UDP 没有丢包，也不能证明跨崩溃 exactly-once。
 
+整数模型 V2 的未关联 Syslog 回放和“复制当前页”保留设备自报时间。无法确认时间偏移时，
+标为“仅报文原文”。筛选、排序和翻页仍使用接收时间。
+
 每个 MR 独立文件键和目录，未知/冲突来源隔离，不能猜测绑定其他 MR。
 文件按小时或 10MiB 关闭轮转；后台压缩逐段校验 SHA-256 与原始大小后登记，失败保留原始证据。
 现有 RawCompressionWorker 保留 NDJSON 与登记的 gzip 副本，原始查询/READY ZIP 读取契约继续有效。

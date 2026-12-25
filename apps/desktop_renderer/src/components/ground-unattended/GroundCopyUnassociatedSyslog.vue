@@ -76,18 +76,24 @@ function originLabel(origin: UnassociatedSyslogFact['origin'], verified = false)
     default: return '已保存事实'
   }
 }
+function reportedDeviceTime(row: UnassociatedSyslogFact) {
+  if (row.reported_time_text) {
+    return row.device_time_with_offset ? row.reported_time_text : `${row.reported_time_text}（仅报文原文）`
+  }
+  return row.device_time_with_offset ?? '未记录'
+}
 async function copyCurrentPage() {
   const requested = selection.value, currentPage = page.value
   if (!requested || !currentPage?.items.length || loading.value || copying.value) return
   let text: string
   try {
     text = historyPageClipboard(
-      ['证据', '接收时间 (UTC+8)', '实际来源 IP', '来源端口', '协议', '保存关联状态', '设备时间（原偏移）', '解析状态', '消息'],
+      ['证据', '接收时间 (UTC+8)', '实际来源 IP', '来源端口', '协议', '保存关联状态', '设备自报时间', '解析状态', '消息'],
       currentPage.items.map(row => [
         currentPage.evidence === 'MANIFEST_BOUND_COMMITTED_FACTS' || !props.enrolled
           ? '整站副本已提交未关联事实' : originLabel(row.origin, true), format(row.received_ns), row.source_ip, row.source_port, row.transport,
         row.mapping_state === 'UNMAPPED' ? '未关联' : '多重匹配未关联',
-        row.device_time_with_offset ?? '未确认', row.parse_state === 'PARSED' ? '已解析' : '未解释',
+        reportedDeviceTime(row), row.parse_state === 'PARSED' ? '已解析' : '未解释',
         row.message ?? '未解析消息',
       ]),
     )
@@ -122,7 +128,7 @@ const columns: NcTableColumn<UnassociatedSyslogFact>[] = [
   {key:'transport',label:'协议'},
   {key:'origin',label:'记录来源',displayValue:row=>originLabel(row.origin)},
   {key:'mapping_state',label:'保存关联状态',displayValue:row=>row.mapping_state === 'UNMAPPED' ? '未关联' : '多重匹配未关联'},
-  {key:'device_time_with_offset',label:'设备时间（原偏移）',displayValue:row=>row.device_time_with_offset ?? '未确认'},
+  {key:'device_time_with_offset',label:'设备自报时间',showOverflowTooltip:true,displayValue:reportedDeviceTime},
   {key:'parse_state',label:'解析状态',displayValue:row=>row.parse_state === 'PARSED' ? '已解析' : '未解释'},
   {key:'message',label:'消息',valueType:'description',showOverflowTooltip:true,displayValue:row=>row.message ?? '未解析消息'},
 ]

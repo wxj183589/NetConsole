@@ -774,11 +774,11 @@ it('offers unassociated source only inside verified copy and clears pending resu
   wrapper.unmount()
 })
 
-it('copies only visible unassociated facts with escaped cells and clears on range or scope change', async () => {
+it('copies visible unassociated facts with original device time and escaped cells', async () => {
   mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,stopped_copy_readonly:true})
   const fact = {received_ns:'1797811200000000001', session_id:1,raw_stream_id:2,sequence:3,run_id:4,segment_id:5,
     device_id:null,address_id:null,source_ip:'192.0.2.5',source_port:514,transport:'TCP',mapping_state:'UNMAPPED',
-    parse_state:'PARSED',format:null,priority:null,reported_time_text:null,device_time_with_offset:null,message:'=SUM(1,2)\tline\nnext'}
+    parse_state:'PARSED',format:'rfc3164',priority:null,reported_time_text:'Dec 22 12:00:00',device_time_with_offset:null,message:'=SUM(1,2)\tline\nnext'}
   const wrapper = open(); await flushPromises()
   wrapper.findAllComponents({name:'ElSelect'})[0]!.vm.$emit('update:modelValue','SYSLOG'); await flushPromises()
   await wrapper.findAll('button').find(item=>item.text()==='查询未关联来源')!.trigger('click'); await flushPromises()
@@ -791,6 +791,7 @@ it('copies only visible unassociated facts with escaped cells and clears on rang
   const text = mocks.clipboard.mock.calls[0]?.[0]
   expect(text.split('\r\n')).toHaveLength(2)
   expect(text).toContain('整站副本已提交未关联事实')
+  expect(text).toContain('Dec 22 12:00:00（仅报文原文）')
   expect(text).toContain(" '=SUM".trim() + "(1,2)\\tline\\nnext")
   expect(text).toContain('192.0.2.5\t514\tTCP\t未关联')
   expect(text).not.toContain(binding.launchId)
