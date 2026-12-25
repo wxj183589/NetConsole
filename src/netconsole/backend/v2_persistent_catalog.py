@@ -3498,8 +3498,9 @@ def open_v2_persistent_catalog(
                             else:
                                 try:
                                     result = runtime_heartbeat_batch.run(heartbeat_targets,cancel_before_start=plan_stop)
-                                    outcomes.append({"owner":"heartbeat","status":_heartbeat_batch_status(result)})
-                                    if state not in {"COMPLETED", "PARTIAL", "CANCELLED"} and not round_stopping():
+                                    status = _heartbeat_batch_status(result)
+                                    outcomes.append({"owner":"heartbeat","status":status})
+                                    if status == "UNCONFIRMED" and not round_stopping():
                                         fault=fault or "HEARTBEAT_WINDOW_FAILED"
                                 except (OSError,RuntimeError,TypeError,ValueError,sqlite3.DatabaseError,HTTPException):
                                     outcomes.append({"owner":"heartbeat","status":"UNCONFIRMED"})
