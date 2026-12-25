@@ -183,6 +183,10 @@ class _SelectedStaticActions:
         self.runtime = runtime
         self.preview = None
 
+    @property
+    def can_import(self) -> bool:
+        return self.runtime is not None and self.receipt.primary_site_id is None
+
     def upgrade_command(self,message,*,site_id,launch_id,output):
         from netconsole.application.rail_transit.v2_static_catalog_selected import (
             apply_selected_upgrade,export_selected_upgrade,preview_selected_upgrade,
@@ -259,6 +263,8 @@ class _SelectedStaticActions:
                 or not self.verify_owner()
             ):
                 raise PermissionError("Static selected owner scope declined")
+            if command != "export-selected-static" and not self.can_import:
+                raise PermissionError("Static import requires the enrolled primary runtime")
             if command == "import-selected-static":
                 if saved is None or message["preview_id"] != saved[0] or saved[2] != self.receipt:
                     raise PermissionError("Static import confirmation is missing or stale")
@@ -1840,7 +1846,7 @@ def serve_from_parent(
                 {"import_site_id": str(import_approval.target_site_id), "import_preview": import_preview}
                 if import_approval is not None and import_preview is not None else {}
             ), **({"selected_static_export": True,
-                    **({"selected_static_import": True} if receipt.primary_site_id is None and runtime_admission is not None else {}),
+                    **({"selected_static_import": True} if selected_static.can_import else {}),
                     **({"selected_static_upgrade":True} if runtime_admission is not None else {})}
                    if selected_static is not None else {}),
                 **({"copy_reader_scope": copy_reader_scope} if copy_reader_scope is not None else {}),

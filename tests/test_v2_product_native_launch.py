@@ -168,32 +168,48 @@ def test_managed_product_child_emits_verified_launch_correlation(monkeypatch, tm
         def close(self):
             pass
 
+    control_readers = []
+
     class FakeServer:
         started = should_exit = False
 
         def run(self, *, sockets):
-            assert len(sockets) == 1 and self.should_exit
+            assert len(sockets) == 1
             self.started = True
+            reader, = control_readers
+            reader()
+            assert self.should_exit
 
     monkeypatch.setattr(child, "socket", SimpleNamespace(AF_INET=2, SOCK_STREAM=1, socket=lambda *_: FakeSocket()))
     monkeypatch.setattr(child, "uvicorn", SimpleNamespace(Config=lambda *_a, **_k: None, Server=lambda *_: FakeServer()))
-    monkeypatch.setattr(child, "Thread", lambda *, target, **_kwargs: SimpleNamespace(start=target))
+    monkeypatch.setattr(child, "Thread", lambda *, target, **_kwargs: SimpleNamespace(
+        start=lambda: control_readers.append(target),
+    ))
     requested_launch = _LAUNCH if case == "occupied-guess" else "b" * 32
     wire = {
         "schema": 1, "profile": "persistent-readonly", "session_token": "synthetic-correlation-only-token",
         "operator_directory": str(f.control.parent), "launch_id": requested_launch,
     }
+    expected = _LAUNCH if case == "approved" else requested_launch
+    from netconsole.application.rail_transit import v2_static_catalog_selected as selected
+    monkeypatch.setattr(selected, "preview_selected_static", lambda *_a, **_kw: pytest.fail("unadmitted import preview"))
+    monkeypatch.setattr(selected, "apply_selected_static", lambda *_a, **_kw: pytest.fail("unadmitted import write"))
+    common = {"site_id": 12, "launch_id": expected}
+    preview = {**common, "command": "preview-selected-static", "request_id": "c" * 32,
+               "path": str(tmp_path / "selected-static.json")}
+    apply = {**common, "command": "import-selected-static", "request_id": "d" * 32, "preview_id": "c" * 32}
     output = StringIO()
     assert child.serve_from_parent(
-        StringIO(json.dumps(wire) + "\n"), output, app_owner=owner,
+        StringIO("".join(json.dumps(message) + "\n" for message in (wire, preview, apply))), output, app_owner=owner,
         product_approval_provider=host.ProductCollectorApprovalProvider(),
     ) == 0
     events = [json.loads(line) for line in output.getvalue().splitlines()]
-    expected = _LAUNCH if case == "approved" else requested_launch
     assert events == [
         {"event": "listening", "port": 12345, "site_id": "12", "site_choices": ["12"],
          "launch_id": expected, "requested_launch_id": requested_launch,
-         "selected_static_export": True, "selected_static_import": True},
+         "selected_static_export": True},
+        {"event": "static-selected-preview", "request_id": "c" * 32, "status": "failed"},
+        {"event": "static-selected-import", "request_id": "d" * 32, "status": "failed"},
         {"event": "closed"},
     ]
     assert seen[0]["launch_id"] == expected
