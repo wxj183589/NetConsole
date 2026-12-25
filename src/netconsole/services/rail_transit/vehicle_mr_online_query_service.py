@@ -321,20 +321,16 @@ class VehicleMrOnlineQueryService:
         ap_name: str = "",
         limit: int = 200,
     ) -> VehicleMrEventPageDTO:
-        size = min(max(int(limit), 1), 2000)
-        if any((start_time, end_time, car_end_label, status, station, ap_name)):
-            rows = self._store(site_id).query_events(
-                train_id,
-                start_time,
-                end_time,
-                car_end_label=car_end_label,
-                status=status,
-                station=station,
-                ap_name=ap_name,
-                limit=size,
-            )
-        else:
-            rows = self._store(site_id).list_events(train_id, size)
+        rows = self._store(site_id).list_history_events(
+            train_id,
+            start_time=start_time,
+            end_time=end_time,
+            car_end_label=car_end_label,
+            status=status,
+            station=station,
+            ap_name=ap_name,
+            limit=limit,
+        )
         return VehicleMrEventPageDTO(items=rows, total=len(rows))
 
     def _store(self, site_id: str) -> VehicleMrOnlineStore:

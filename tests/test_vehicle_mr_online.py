@@ -10,6 +10,7 @@ from netconsole.core.paths import PathResolver
 from netconsole.models.ap_identity_index import ApIdentityBatchResult, ApIdentityMatch
 from netconsole.models.device import Device
 from netconsole.models.online_mr_models import OnlineMrConnectionConfig
+from netconsole.models.api.vehicle_mr_online import VehicleMrHistoryExportRequestDTO
 from netconsole.repositories.device_group_repository import DeviceGroupRepository
 from netconsole.repositories.device_repository import DeviceRepository
 from netconsole.services.ap_identity import ApIdentityQueryService
@@ -1259,3 +1260,79 @@ def test_vehicle_mr_history_export_writes_rows(tmp_path: Path) -> None:
     assert sheet.max_row == 2
     assert sheet.cell(2, 2).value == "TC1"
     assert sheet.cell(2, 4).value == "鼓楼站"
+
+
+def test_vehicle_mr_history_export_matches_history_filters_and_limit(tmp_path: Path) -> None:
+    path = tmp_path / "history-limited.xlsx"
+    paths = PathResolver(tmp_path)
+    store = VehicleMrOnlineStore(paths, "demo")
+    rows = [
+        ("TC1", "在线", "鼓楼站", "AP-A", 41),
+        ("TC2", "双端在线", "鼓楼站", "AP-A", 42),
+        ("TC1", "单端在线", "鼓楼站", "AP-A", 43),
+        ("TC1", "离线", "鼓楼站", "AP-A", None),
+        ("TC1", "在线", "西门口站", "AP-B", 45),
+    ]
+    with store.connect() as conn:
+        conn.executemany(
+            """
+            INSERT INTO vehicle_mr_train_pass_events (
+                train_id, train_display_name, train_no, car_end_label, event_time,
+                status, station, ap_name, rssi, event_type, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    "列车06", "06车", "06", end,
+                    f"2026-06-26 01:0{index}:00", status, station, ap, rssi,
+                    status, f"2026-06-26 01:0{index}:00",
+                )
+                for index, (end, status, station, ap, rssi) in enumerate(rows)
+            ],
+        )
+
+    filters = {
+        "start_time": "2026-06-26 01:00:00",
+        "end_time": "2026-06-26 02:00:00",
+        "car_end_label": ["TC1", "TC2"],
+        "status": ["在线"],
+        "station": "鼓楼",
+        "ap_name": "AP-A",
+        "limit": 2,
+    }
+    request = VehicleMrHistoryExportRequestDTO(train_id="列车06", **filters)
+    assert request.model_dump(exclude={"train_id"}) == filters
+    history_rows = store.list_history_events(
+        "列车06", **request.model_dump(exclude={"train_id"})
+    )
+    assert [(row["status"], row["rssi"]) for row in history_rows] == [("在线", 41), ("双端在线", 42)]
+
+    spec = vehicle_mr_history_xlsx_spec(
+        path, app_root=paths.app_root, data_root=paths.data_root, site_name="demo",
+        train_id="列车06", filters=filters, title="导出历史记录",
+    )
+    job = spec.to_job("vehicle-mr-history-filter-parity-test")
+    job = ExportJob.from_dict({**job.to_dict(), "tmp_path": str(tmp_path / "history-limited.xlsx.tmp")})
+    run_generic_export_handler(job)
+
+    from openpyxl import load_workbook
+
+    sheet = load_workbook(path).active
+    assert sheet.max_row == len(history_rows) + 1
+    assert [sheet.cell(row, 3).value for row in range(2, sheet.max_row + 1)] == ["在线", "双端在线"]
+    assert [sheet.cell(row, 6).value for row in range(2, sheet.max_row + 1)] == [41, 42]
+
+    latest_rows = store.list_history_events("列车06", limit=2)
+    latest_path = tmp_path / "history-latest.xlsx"
+    latest_spec = vehicle_mr_history_xlsx_spec(
+        latest_path, app_root=paths.app_root, data_root=paths.data_root, site_name="demo",
+        train_id="列车06", filters={"limit": 2}, title="导出最近历史",
+    )
+    latest_job = latest_spec.to_job("vehicle-mr-history-latest-parity-test")
+    latest_job = ExportJob.from_dict({**latest_job.to_dict(), "tmp_path": str(tmp_path / "history-latest.xlsx.tmp")})
+    run_generic_export_handler(latest_job)
+    latest_sheet = load_workbook(latest_path).active
+    assert latest_sheet.max_row == len(latest_rows) + 1
+    assert [latest_sheet.cell(row, 3).value for row in range(2, latest_sheet.max_row + 1)] == [
+        row["status"] for row in latest_rows
+    ]

@@ -101,6 +101,7 @@ class VehicleMrCollectionStartRequestDTO(ApiModel):
 
 class VehicleMrHistoryExportRequestDTO(ApiModel):
     train_id: str
+    limit: int = Field(default=1000, ge=1, le=2000)
     start_time: str = ""
     end_time: str = ""
     car_end_label: str | list[str] = ""

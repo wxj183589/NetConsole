@@ -391,15 +391,15 @@ def export_vehicle_mr_history_xlsx(
     store = VehicleMrOnlineStore(_path_resolver_from_payload(payload), str(payload.get("site_name") or ""))
     _emit(progress, "query_vehicle_mr_history", 0, 1, "正在查询车载 MR 历史")
     _check_cancel(should_cancel)
-    rows = store.query_events(
+    rows = store.list_history_events(
         str(payload.get("train_id") or ""),
-        str(filters.get("start_time") or ""),
-        str(filters.get("end_time") or ""),
+        start_time=str(filters.get("start_time") or ""),
+        end_time=str(filters.get("end_time") or ""),
         car_end_label=filters.get("car_end_label") or "",
         status=filters.get("status") or "",
         station=str(filters.get("station") or ""),
         ap_name=str(filters.get("ap_name") or ""),
-        limit=1_000_000,
+        limit=int(filters.get("limit") or 1000),
     )
     headers = ["时间", "端别", "状态", "车站", "轨旁AP", "RSSI", "事件类型", "判断说明"]
     workbook = Workbook()
