@@ -3,6 +3,7 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  findNavigation,
   flattenNavigation,
   navigationRegistry,
   normalizeNavigationItem,
@@ -137,9 +138,12 @@ describe('Web navigation registry', () => {
     Object.defineProperty(window, 'netconsoleDesktop', { configurable: true, value: {} })
     expect(flattenNavigation(visibleV2ProductNavigation()).map(item => item.navigation_id)).toEqual([
       'device-records', 'devices', 'device-archives', 'device-console', 'ac', 'ac.controllers', 'rail', 'rail.infrastructure',
-      'rail.trackside-ap-business', 'rail.base-data', 'rail.ap-design', 'rail.ground-unattended', 'rail.ground-unattended-replay', 'rail.history-v2',
+      'rail.trackside-ap-business', 'rail.base-data', 'rail.ap-design', 'rail.ground-unattended', 'rail.ground-unattended-replay', 'rail.mesh-analysis', 'rail.history-v2',
       'device-tasks', 'files.config-collection', 'tasks', 'network-services', 'tools.connectivity', 'maintenance', 'logs', 'runtime-self-check', 'site-storage', 'settings',
     ])
+    expect(flattenNavigation(visibleV2ProductNavigation()).find(item => item.navigation_id === 'rail.mesh-analysis'))
+      .toMatchObject({ route_name: 'v2-mr-log-preview', route_path: '/rail-transit/mr-log-preview' })
+    expect(findNavigation('rail.mesh-analysis')).toMatchObject({ route_name: 'mesh-analysis' })
     if (previous === undefined) Reflect.deleteProperty(window, 'netconsoleDesktop')
     else Object.defineProperty(window, 'netconsoleDesktop', { configurable: true, value: previous })
   })

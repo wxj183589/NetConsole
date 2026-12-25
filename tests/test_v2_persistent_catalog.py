@@ -154,6 +154,22 @@ def test_product_catalog_real_authenticated_query_no_writes_or_fallback(enrolled
         assert client.get(_PATH, params=q, headers=_HEADERS).status_code == 503
 
 
+def test_product_catalog_mounts_local_mesh_inspection_without_writing_or_opening_v1(enrolled):
+    _, issue = enrolled
+    enrollment = issue()
+    before = _snapshot(enrollment.root)
+    with _open(enrollment) as app, TestClient(app) as client:
+        raw = b"[1] 2025/12/03 10:12:33.579 (3)\r\n"
+        response = client.post("/api/v2/integer/local-mesh-log/inspect", content=raw,
+                               params={"site_id": str(_SITE), "requested_launch_id": _LAUNCH, "format": "text"},
+                               headers={**_HEADERS, "Content-Type": "application/octet-stream"})
+        assert response.status_code == 200, response.text
+        assert response.json()["preview_first_log_time"] == "2025-12-03T10:12:33.579000"
+        assert response.json()["observations"] == []
+        assert client.get("/api/rail-transit/mesh-analysis/profiles", headers=_HEADERS).status_code == 404
+    assert _snapshot(enrollment.root) == before
+
+
 def test_site_profile_is_authenticated_scoped_read_and_missing_is_explicit(enrolled):
     site, issue = enrolled
     line = site.register_organization("SYNTHETIC LINE", "line")

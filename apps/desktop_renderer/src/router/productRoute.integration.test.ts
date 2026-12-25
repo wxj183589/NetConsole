@@ -63,6 +63,7 @@ describe('V2 product route integration', () => {
       ['/rail-transit/trackside-ap-business', 'rail-trackside-ap-business'],
       ['/rail-transit/ground-unattended-replay', 'ground-unattended-replay'],
       ['/rail-transit/history-v2', 'rail-history-v2'],
+      ['/rail-transit/mr-log-preview', 'v2-mr-log-preview'],
       ['/storage-management', 'site-storage'],
       ['/runtime-self-check', 'runtime-self-check'],
       ['/logs?tab=about', 'logs'],
@@ -74,6 +75,9 @@ describe('V2 product route integration', () => {
 
     await router.push('/rail-transit/ground-unattended?tab=syslog')
     expect(router.currentRoute.value.name).toBe('ground-unattended')
+
+    await router.push('/rail-transit/mesh-analysis')
+    expect(router.currentRoute.value.name).toBe('v2-product-unavailable')
 
     await router.push('/devices/123')
     expect(router.currentRoute.value.name).toBe('v2-product-unavailable')

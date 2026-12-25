@@ -1,0 +1,133 @@
+import asyncio
+import gzip
+from hashlib import sha256
+from types import SimpleNamespace
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+import pytest
+
+from netconsole.application.rail_transit import v2_local_mesh_log as mesh
+from netconsole.backend.desktop_session import DesktopSessionMiddleware
+from netconsole.backend.v2_local_mesh_log import LOCAL_MESH_INSPECT_PATH, install_local_mesh_log_inspection
+from netconsole.models.mesh_log_models import PAIRED_METRICS
+from netconsole.parsers.mesh_log_parser import inspect_mesh_log_bytes
+
+_SCOPE = {"site_id": "41", "requested_launch_id": "a" * 32, "format": "text"}
+_HEADERS = {"X-NetConsole-Session": "synthetic", "Content-Type": "application/octet-stream"}
+_CLOCK = b"[1] 2025/12/03 10:12:33.579 (3)\r\n"
+_ACTIVE = ("[1] Active 30f5-277a-5a2f 2025/12/03 10:12:30 0d 00h 00m 03s 1 "
+           + " ".join(["36/43"] * len(PAIRED_METRICS)) + "\r\n").encode()
+_STANDBY = _ACTIVE.replace(b"Active", b"Standy").replace(b"30f5-277a-5a2f", b"30f5-277a-5a30")
+
+
+@pytest.fixture
+def site():
+    return SimpleNamespace(site_id=41, active=lambda: True)
+
+
+@pytest.fixture
+def app(site):
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token="synthetic")
+    install_local_mesh_log_inspection(app, site, "a" * 32)
+    return app
+
+
+def _post(app, body, *, headers=None, **params):
+    with TestClient(app) as client:
+        return client.post(LOCAL_MESH_INSPECT_PATH, params={**_SCOPE, **params},
+                           headers=_HEADERS if headers is None else headers, content=body)
+
+
+@pytest.mark.parametrize("compressed", (False, True))
+def test_inspection_preserves_raw_clocks_and_observations_with_two_digest_layers(app, compressed):
+    text = b"\xef\xbb\xbf" + _CLOCK + _ACTIVE + _STANDBY + "设备附注\r\n".encode("gb18030")
+    raw = gzip.compress(text, mtime=1) if compressed else text
+    check = inspect_mesh_log_bytes(raw, "test.log.gz" if compressed else "test.log")
+    response = _post(app, raw, format="gzip" if compressed else "text", expected_sha256=check.raw_sha256)
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    result = response.json()
+    assert result["scope"] == "LOCAL_FILE_PREVIEW_ONLY"
+    assert result["verification"] == "MATCHED_EXPECTED_RAW_SHA256"
+    assert result["raw_sha256"] == check.raw_sha256 and result["content_sha256"] == check.content_sha256
+    assert "设备附注" in result["preview"]
+    assert result["preview_first_log_time"] == result["preview_last_log_time"] == "2025-12-03T10:12:33.579000"
+    assert [row["reported_link_state"] for row in result["observations"]] == ["Active", "Standy"]
+    assert [row["line"] for row in result["observations"]] == [2, 3]
+    assert result["observations"][0]["local_rssi"] == 36
+    assert not {"events", "tasks", "history", "facts"} & result.keys()
+
+
+def test_stream_accepts_split_bom_and_concatenated_gzip_members():
+    text = b"\xef\xbb\xbf" + _CLOCK + _ACTIVE
+    raw = gzip.compress(text[:1]) + b"\x00\x00" + gzip.compress(text[1:])
+    scanner = mesh.LocalMeshLogInspection(compressed=True)
+    for byte in raw:
+        scanner.feed(bytes((byte,)))
+    result = scanner.result(expected_sha256=None)
+    assert result["raw_sha256"] == sha256(raw).hexdigest()
+    assert result["content_sha256"] == sha256(text[3:]).hexdigest()
+    assert len(result["observations"]) == 1
+
+
+def test_preview_omits_partial_lines_but_hashes_all_bytes(app, monkeypatch):
+    raw = _CLOCK + _ACTIVE + _STANDBY
+    monkeypatch.setattr(mesh, "MESH_PREVIEW_BYTES", len(_CLOCK + _ACTIVE) + 3)
+    response = _post(app, raw)
+    result = response.json()
+    assert result["verification"] == "COMPUTED_RAW_SHA256"
+    assert result["preview_truncated"] is True
+    assert result["preview"].encode() == (_CLOCK + _ACTIVE).replace(b"\r\n", b"\n")
+    assert result["raw_sha256"] == sha256(raw).hexdigest()
+    assert result["preview_observation_count"] == 1
+
+
+def test_readable_log_without_observations_is_separate_from_corrupt_input(app):
+    result = _post(app, b"log note without a clock\n").json()
+    assert result["preview_observation_count"] == 0 and result["observations"] == []
+    assert result["preview_first_log_time"] is None
+    assert _post(app, b"\x01\x00\x00").status_code == 422
+    assert _post(app, b"").status_code == 422
+    assert _post(app, b"invalid gzip", format="gzip").status_code == 422
+    assert _post(app, gzip.compress(_CLOCK)[:-2], format="gzip").status_code == 422
+
+
+def test_auth_scope_digest_lease_and_expansion_limits(app, site, monkeypatch):
+    assert _post(app, _CLOCK, headers={}).status_code == 401
+    assert _post(app, _CLOCK, site_id="42").status_code == 409
+    assert _post(app, _CLOCK, path="D:/unrelated.log").status_code == 400
+    assert _post(app, _CLOCK, expected_sha256="0" * 64).status_code == 422
+    assert _post(app, _CLOCK, headers={**_HEADERS, "Content-Encoding": "gzip"}).status_code == 415
+    monkeypatch.setattr(mesh, "MAX_MESH_LOG_BYTES", 128)
+    assert _post(app, gzip.compress(b"x" * 1024), format="gzip").status_code == 413
+    site.active = lambda: False
+    assert _post(app, _CLOCK).status_code == 503
+
+
+def test_disconnected_upload_does_not_leave_an_active_inspection(app):
+    async def disconnect():
+        events = iter((
+            {"type": "http.request", "body": _CLOCK, "more_body": True},
+            {"type": "http.disconnect"},
+        ))
+        sent = []
+
+        async def receive():
+            return next(events)
+
+        async def send(message):
+            sent.append(message)
+
+        await app({
+            "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+            "scheme": "http", "path": LOCAL_MESH_INSPECT_PATH,
+            "query_string": f"site_id=41&requested_launch_id={'a' * 32}&format=text".encode(),
+            "headers": [(name.lower().encode(), value.encode()) for name, value in _HEADERS.items()],
+            "server": ("test", 80), "client": ("test", 9999),
+        }, receive, send)
+        return sent
+
+    assert asyncio.run(disconnect())[0]["status"] == 408
+    assert _post(app, _CLOCK).status_code == 200

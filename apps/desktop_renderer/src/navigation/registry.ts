@@ -122,6 +122,10 @@ export function visibleNavigation(
       ...(nativeProduct && entry.navigation_id === 'rail.history-v2'
         ? { title: '无线通信历史', internal_only: false, parity_state: 'READ_ONLY' as const }
         : {}),
+      ...(nativeProduct && entry.navigation_id === 'rail.mesh-analysis'
+        ? { title: 'MR 原始 MESH 日志预览', route_name: 'v2-mr-log-preview', route_path: '/rail-transit/mr-log-preview',
+            parity_state: 'READ_ONLY' as const }
+        : {}),
       ...(nativeProduct && entry.navigation_id === 'files.config-collection' ? { internal_only: false } : {}),
       ...(nativeProduct && entry.navigation_id === 'logs' ? { title: '运行日志与关于' } : {}),
       children: visibleNavigation(isVisible, entry.children, nativeProduct),
@@ -139,7 +143,7 @@ export function visibleNavigation(
 const V2_PRODUCT_NAVIGATION_IDS = new Set([
   'device-records', 'devices', 'device-archives', 'device-console', 'ac', 'ac.controllers', 'rail', 'rail.infrastructure',
   'rail.trackside-ap-business', 'rail.ap-design', 'rail.base-data', 'rail.ground-unattended', 'rail.ground-unattended-replay',
-  'rail.history-v2', 'device-tasks', 'files.config-collection', 'tasks', 'maintenance', 'logs', 'runtime-self-check', 'site-storage', 'settings', 'network-services', 'tools.connectivity',
+  'rail.mesh-analysis', 'rail.history-v2', 'device-tasks', 'files.config-collection', 'tasks', 'maintenance', 'logs', 'runtime-self-check', 'site-storage', 'settings', 'network-services', 'tools.connectivity',
 ])
 
 function keepV2ProductNavigation(item: NavigationItem): NavigationItem | undefined {

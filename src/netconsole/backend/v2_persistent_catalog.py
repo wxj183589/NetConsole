@@ -484,6 +484,8 @@ def open_v2_persistent_catalog(
             install_runtime_request_diagnostics(app,site,launch_id)
         from netconsole.backend.v2_local_network_calculator import install_local_network_calculator
         install_local_network_calculator(app)
+        from netconsole.backend.v2_local_mesh_log import install_local_mesh_log_inspection
+        install_local_mesh_log_inspection(app, site, launch_id)
         from netconsole.backend.v2_local_tcp_diagnostic import install_local_tcp_diagnostic
         install_local_tcp_diagnostic(app,site,launch_id)
         from netconsole.backend.v2_local_host_diagnostic import install_local_host_diagnostic
