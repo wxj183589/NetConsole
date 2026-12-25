@@ -11,7 +11,7 @@ from hashlib import file_digest, sha256
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import stat
 
@@ -32,6 +32,41 @@ _STREAMS = {
 }
 
 
+def _bounded_sqlite_text(column: str, limit: int) -> str:
+    # SQLite substr coerces numbers to text and truncates at embedded NUL.
+    # Return a small non-text marker for invalid fields in both reads.
+    return (f"CASE WHEN {column} IS NULL THEN NULL "
+            f"WHEN typeof({column})='text' AND instr({column},char(0))=0 "
+            f"THEN substr({column},1,{limit}) ELSE 1 END")
+
+
+def _raw_reference_status(reference: object, run: object, uuid: object, *, has_run_contract: bool = True) -> str:
+    """Classify stored text only, without resolving, opening or locating Raw.
+
+    EXACT_RELATIVE_CANDIDATE means only the strict device/run path shape
+    matches. File existence, stable bytes and historical provenance remain
+    unverified until their separate bounded checks.
+    """
+    if reference is None or reference == "":
+        return "MISSING_REFERENCE"
+    if type(reference) is not str:
+        return "INVALID_REFERENCE"
+    windows = PureWindowsPath(reference)
+    if windows.drive or windows.root:
+        return "NON_RELATIVE_REFERENCE"
+    if not has_run_contract:
+        return "MISSING_RUN_CONTRACT"
+    if run is None or run == "":
+        return "MISSING_RUN"
+    if type(run) is not str or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", run) is None:
+        return "INVALID_RUN"
+    if type(uuid) is not str or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", uuid) is None:
+        return "INVALID_DEVICE_IDENTITY"
+    if reference != f"files/config_center/raw_logs/collect/{run}/{uuid}.log":
+        return "REFERENCE_MISMATCH"
+    return "EXACT_RELATIVE_CANDIDATE"
+
+
 def query_switch_observations(
     source: Path, identity: DeviceIdentityReconciliation, *, device_id: int, stream: str,
     after_id: int | None = None, limit: int = 40,
@@ -41,6 +76,7 @@ def query_switch_observations(
     The source digest binds pagination to the reconciliation. Missing or
     conflicting scope is counted separately and cannot acquire authority
     through a matching name, IP, interface or MAC. Raw references stay private.
+    Their status classifies stored text only and never promises a readable file.
     """
     if type(identity) is not DeviceIdentityReconciliation:
         raise ValueError("an exact Static device reconciliation is required")
@@ -75,12 +111,16 @@ def query_switch_observations(
         selected = (*_COMMON, *fields, *(("change_kind",) if basis == "legacy_retained_change" else ()))
         if not {*selected, "device_uuid", "site_id", "raw_log_path"} <= columns:
             raise ValueError("legacy observation table lacks the explicit scope contract")
+        has_run_contract = "collect_run_uuid" in columns
+        raw_field = _bounded_sqlite_text("raw_log_path", 4097)
+        run_field = _bounded_sqlite_text("collect_run_uuid", 129) if has_run_contract else "NULL"
         total, confirmed = db.execute(
             f"SELECT COUNT(*),COUNT(CASE WHEN site_id=? THEN 1 END) FROM {table} WHERE device_uuid=?",
             (identity.source_site, matches[0]),
         ).fetchone()
         rows = db.execute(
-            f"SELECT {','.join(selected)},CASE WHEN raw_log_path IS NOT NULL AND raw_log_path!='' THEN 1 ELSE 0 END "
+            f"SELECT {','.join(selected)},CASE WHEN raw_log_path IS NOT NULL AND raw_log_path!='' THEN 1 ELSE 0 END,"
+            f"{raw_field},{run_field} "
             f"FROM {table} WHERE device_uuid=? AND site_id=? AND id>? ORDER BY id LIMIT ?",
             (matches[0], identity.source_site, after_id or 0, limit + 1),
         ).fetchall()
@@ -89,11 +129,14 @@ def query_switch_observations(
             source_row = require_id(row[0])
             if any(type(value) not in (str, int, float, type(None)) or
                    (type(value) is float and not math.isfinite(value)) or
-                   (type(value) is str and len(value.encode("utf-8")) > 16384) for value in row):
+                   (type(value) is str and len(value.encode("utf-8")) > 16384) for value in row[:-2]):
                 raise ValueError("legacy observation exceeds the bounded field contract")
-            item = dict(zip(selected, row[:-1], strict=True))
+            item = dict(zip(selected, row[:-3], strict=True))
             item["id"] = encode_id(source_row)
-            item["raw_reference_present"] = bool(row[-1])
+            item["raw_reference_present"] = bool(row[-3])
+            item["raw_reference_status"] = _raw_reference_status(
+                row[-2], row[-1], matches[0], has_run_contract=has_run_contract,
+            )
             items.append(item)
         return {
             "source_site": identity.source_site, "target_site_id": encode_id(identity.target_site),
@@ -140,15 +183,15 @@ def read_switch_raw_page(
         columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
         if "collect_run_uuid" not in columns:
             raise ValueError("legacy observation lacks the explicit raw run contract")
-        row = db.execute(f"SELECT substr(raw_log_path,1,4097),substr(collect_run_uuid,1,129) FROM {table} "
+        raw_field = _bounded_sqlite_text("raw_log_path", 4097)
+        run_field = _bounded_sqlite_text("collect_run_uuid", 129)
+        row = db.execute(f"SELECT {raw_field},{run_field} FROM {table} "
                          "WHERE id=? AND device_uuid=? AND site_id=?",
                          (observation_id, uuid, identity.source_site)).fetchone()
         if row is None:
             raise ValueError("observation disappeared before raw read")
         reference, run = row
-        if (type(run) is not str or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", run) is None or
-                type(uuid) is not str or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", uuid) is None or
-                reference != f"files/config_center/raw_logs/collect/{run}/{uuid}.log"):
+        if _raw_reference_status(reference, run, uuid) != "EXACT_RELATIVE_CANDIDATE":
             raise ValueError("raw reference is not the exact selected-site device/run relative file")
         raw_path = checked_path(source.parent.parent / reference)
         if not raw_path.is_file():

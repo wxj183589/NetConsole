@@ -158,6 +158,77 @@ def test_query_rejects_weak_identity_unbounded_scope_and_arbitrary_tables(legacy
         query.query_switch_observations(source, identity, **({"device_id": 7, "stream": "lldp-history"} | options))
 
 
+@pytest.mark.parametrize("stream", tuple(query._STREAMS))
+@pytest.mark.parametrize("reference,run,status", [
+    (None, "run-1", "MISSING_REFERENCE"),
+    ("", "run-1", "MISSING_REFERENCE"),
+    ("D:/old-root/sites/source/files/private.log", "run-1", "NON_RELATIVE_REFERENCE"),
+    ("D:/old-root/files/record.log".replace("/", chr(92)), "run-1", "NON_RELATIVE_REFERENCE"),
+    ("//server/private/record.log", "run-1", "NON_RELATIVE_REFERENCE"),
+    ("files/config_center/raw_logs/collect/run-1/other-switch-uuid.log", "run-1", "REFERENCE_MISMATCH"),
+    ("files/config_center/raw_logs/collect/run-2/switch-uuid.log", "run-1", "REFERENCE_MISMATCH"),
+    ("../other/record.log", "run-1", "REFERENCE_MISMATCH"),
+    ("files/config_center/raw_logs/collect/run-1/switch-uuid.log", None, "MISSING_RUN"),
+    ("files/config_center/raw_logs/collect/run-1/switch-uuid.log", "", "MISSING_RUN"),
+    ("files/config_center/raw_logs/collect/run-1/switch-uuid.log", "../run-1", "INVALID_RUN"),
+    ("files/config_center/raw_logs/collect/run-1/switch-uuid.log", "run-1", "EXACT_RELATIVE_CANDIDATE"),
+])
+def test_page_classifies_raw_references_without_opening_or_resolving_logs(
+    legacy, monkeypatch, stream, reference, run, status,
+):
+    source, identity = legacy
+    table = query._STREAMS[stream][0]
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute(f"ALTER TABLE {table} ADD COLUMN collect_run_uuid TEXT")
+        db.execute(f"UPDATE {table} SET raw_log_path=?,collect_run_uuid=? WHERE id=1", (reference, run))
+    identity = replace(identity, source_sha256=sha256(source.read_bytes()).hexdigest())
+    before = source.read_bytes()
+    checked = query.checked_path
+    def check_only_database_roots(path):
+        assert path in (source, query.DEV_SITES), "observation classification must not resolve Raw paths"
+        return checked(path)
+    monkeypatch.setattr(query, "checked_path", check_only_database_roots)
+    page = query.query_switch_observations(source, identity, device_id=7, stream=stream, limit=1)
+    item = page["items"][0]
+    assert item["raw_reference_status"] == status
+    assert item["raw_reference_present"] is bool(reference)
+    assert not page["native_raw_verified"] and not page["event_importable"]
+    assert all(secret not in json.dumps(page) for secret in ("old-root", "server", "switch-uuid", "raw_log_path"))
+    assert source.read_bytes() == before
+    assert not (source.parent.parent / "files").exists()
+    if status != "EXACT_RELATIVE_CANDIDATE":
+        with pytest.raises(ValueError, match="exact selected-site"):
+            query.read_switch_raw_page(source, identity, device_id=7, stream=stream, observation_id=1)
+
+
+@pytest.mark.parametrize("reference,run,status", [
+    ("files/config_center/raw_logs/collect/123/switch-uuid.log", 123, "INVALID_RUN"),
+    (b"files/config_center/raw_logs/collect/123/switch-uuid.log", "123", "INVALID_REFERENCE"),
+    ("files/config_center/raw_logs/collect/123/switch-uuid.log\x00extra", "123", "INVALID_REFERENCE"),
+    ("files/config_center/raw_logs/collect/123/switch-uuid.log", "123\x00extra", "INVALID_RUN"),
+])
+def test_page_and_exact_reader_reject_invalid_sqlite_text(legacy, reference, run, status):
+    source, identity = legacy
+    table = query._STREAMS["lldp-current"][0]
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute(f"ALTER TABLE {table} ADD COLUMN collect_run_uuid")
+        db.execute(f"UPDATE {table} SET raw_log_path=?,collect_run_uuid=? WHERE id=1", (reference, run))
+    identity = replace(identity, source_sha256=sha256(source.read_bytes()).hexdigest())
+    page = query.query_switch_observations(source, identity, device_id=7, stream="lldp-current", limit=1)
+    assert page["items"][0]["raw_reference_status"] == status
+    with pytest.raises(ValueError, match="exact selected-site"):
+        query.read_switch_raw_page(source, identity, device_id=7, stream="lldp-current", observation_id=1)
+
+
+def test_page_keeps_old_schema_queryable_without_raw_run_contract(legacy):
+    source, identity = legacy
+    page = query.query_switch_observations(source, identity, device_id=7, stream="lldp-current", limit=1)
+    assert page["items"][0]["raw_reference_present"]
+    assert page["items"][0]["raw_reference_status"] == "MISSING_RUN_CONTRACT"
+    with pytest.raises(ValueError, match="explicit raw run contract"):
+        query.read_switch_raw_page(source, identity, device_id=7, stream="lldp-current", observation_id=1)
+
+
 def test_changed_source_cannot_reuse_reconciled_cursor_or_identity(legacy):
     source, identity = legacy
     with closing(sqlite3.connect(source)) as db, db:
