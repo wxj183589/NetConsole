@@ -10,7 +10,7 @@ import { useDeviceConsoleTab } from '../../composables/useDeviceConsoleTab'
 import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import {
-  getIntegerHeartbeatHistory, getIntegerHeartbeatHistoryScope, getIntegerHeartbeatReadback, getIntegerHeartbeatStatus,
+  getIntegerHeartbeatHistory, getIntegerHeartbeatHistoryRaw, getIntegerHeartbeatHistoryScope, getIntegerHeartbeatReadback, getIntegerHeartbeatStatus,
   integerHeartbeatIdText, startIntegerHeartbeat, stopIntegerHeartbeat,
   type IntegerHeartbeatFact, type IntegerHeartbeatHistoryItem, type IntegerHeartbeatHistoryScope,
   type IntegerHeartbeatHistoryScopeDiscovery, type IntegerHeartbeatScope, type IntegerHeartbeatStatus,
@@ -73,11 +73,15 @@ const nativeHistoryScope = ref<IntegerHeartbeatHistoryScope>()
 const nativeHistory = ref<IntegerHeartbeatHistoryItem[]>([])
 const nativeHistoryState = ref<'idle' | 'loading' | 'ready' | 'unavailable' | 'failed'>('idle')
 const nativeHistoryError = ref('')
+const nativeRawHistory = ref<{ sequence: string; text: string } | null>(null)
+const nativeRawHistorySequence = ref<string | null>(null)
+const nativeRawHistoryError = ref('')
 const nativeHistoryRange = ref<Date[] | null>([])
 const nativeHistoryHasMore = ref(false)
 const nativeHistoryCursor = ref<IntegerWireId | null>(null)
 let nativeRequest: AbortController | undefined
 let nativeHistoryRequest: AbortController | undefined
+let nativeRawHistoryRequest: AbortController | undefined
 let removeNativeRuntimeListener: (() => void) | undefined
 let nativeGeneration = 0
 let nativeStatusTimer: ReturnType<typeof setTimeout> | undefined
@@ -162,6 +166,7 @@ function isCurrentNativeScope(scope: IntegerHeartbeatScope): boolean {
 function resetNative(message = ''): void {
   nativeGeneration += 1
   nativeRequest?.abort(); nativeHistoryRequest?.abort(); resetNativeTarget()
+  nativeRawHistoryRequest?.abort(); nativeRawHistoryRequest = undefined
   if (nativeStatusTimer) clearTimeout(nativeStatusTimer)
   nativeStatusTimer = undefined
   nativeRequest = undefined; nativeHistoryRequest = undefined
@@ -169,6 +174,7 @@ function resetNative(message = ''): void {
   nativeBusy.value = ''; nativeMayNeedStop.value = false; nativeError.value = message; nativeFacts.value = []
   nativeHistoryScope.value = undefined; nativeHistory.value = []; nativeHistoryState.value = message ? 'failed' : 'idle'
   nativeHistoryError.value = ''; nativeHistoryRange.value = []; nativeHistoryHasMore.value = false; nativeHistoryCursor.value = null
+  nativeRawHistory.value = null; nativeRawHistorySequence.value = null; nativeRawHistoryError.value = ''
 }
 function discoverNativeHistoryScope(result: IntegerHeartbeatHistoryScopeDiscovery, scope: IntegerHeartbeatScope): IntegerHeartbeatHistoryScope | undefined {
   if (result.site_id === undefined || result.launch_id === undefined) return undefined
@@ -203,6 +209,26 @@ async function loadNativeHistory(afterSequence?: IntegerWireId): Promise<void> {
       ? t('ground.heartbeat.history_continue_failed', '继续加载失败，已读取记录保持不变。')
       : cause instanceof Error ? cause.message : '历史记录暂时不可用，请稍后重试。'
   } finally { if (nativeHistoryRequest === request) nativeHistoryRequest = undefined }
+}
+async function loadNativeHistoryRaw(item: IntegerHeartbeatHistoryItem): Promise<void> {
+  const scope = nativeScope.value, historyScope = nativeHistoryScope.value
+  const selected = nativeHistory.value.find(row => String(row.sequence) === String(item.sequence) && row.projection === 'RAW_ONLY')
+  if (!scope || !historyScope || !selected || !isCurrentNativeScope(scope) || nativeRawHistorySequence.value !== null) return
+  nativeRawHistoryRequest?.abort()
+  const request = nativeRawHistoryRequest = new AbortController()
+  const sequence = String(selected.sequence)
+  nativeRawHistory.value = null; nativeRawHistoryError.value = ''; nativeRawHistorySequence.value = sequence
+  try {
+    const bytes = await getIntegerHeartbeatHistoryRaw(scope, historyScope.priorLaunchId, String(historyScope.runId), selected, request.signal)
+    if (request.signal.aborted || nativeRawHistoryRequest !== request || !isCurrentNativeScope(scope)) return
+    nativeRawHistory.value = { sequence, text: new TextDecoder('utf-8').decode(bytes) }
+  } catch (cause) {
+    if (request.signal.aborted || nativeRawHistoryRequest !== request || !isCurrentNativeScope(scope)) return
+    nativeRawHistoryError.value = cause instanceof Error ? cause.message : 'Heartbeat Raw 历史证据暂不可用。'
+  } finally {
+    if (nativeRawHistoryRequest === request) nativeRawHistoryRequest = undefined
+    if (nativeRawHistorySequence.value === sequence) nativeRawHistorySequence.value = null
+  }
 }
 async function readNativeFacts(scope: IntegerHeartbeatScope, request: AbortController): Promise<void> {
   const result = await getIntegerHeartbeatReadback(scope, request.signal)
@@ -593,9 +619,14 @@ const metrics = computed(() => {
           <thead><tr><th>管理角色</th><th>接收时间</th><th>结果</th><th>RTT (ms)</th><th>超时 (ms)</th></tr></thead>
           <tbody><tr v-for="item in nativeVisibleHistory" :key="String(item.sequence)">
             <template v-if="item.fact"><td>{{ item.fact.role === 'PRIMARY' ? '主用' : '备用' }}</td><td>{{ formatUserDateTime(item.fact.received_at) }}</td><td>{{ item.fact.outcome === 'REPLY' ? '成功' : '未收到回复' }}</td><td>{{ item.fact.rtt_ms ?? '—' }}</td><td>{{ item.fact.timeout_ms }}</td></template>
-            <template v-else><td colspan="5">已保留原始证据，暂无可显示事实</td></template>
+            <template v-else><td colspan="5">
+              <span>已保留原始证据，暂无可显示事实</span>
+              <el-button size="small" :loading="nativeRawHistorySequence === String(item.sequence)" :disabled="nativeRawHistorySequence !== null" @click="loadNativeHistoryRaw(item)">查看 Raw</el-button>
+              <pre v-if="nativeRawHistory?.sequence === String(item.sequence)" class="native-heartbeat-raw" :data-testid="`heartbeat-raw-${item.sequence}`">{{ nativeRawHistory.text }}</pre>
+            </td></template>
           </tr></tbody>
         </table>
+        <el-alert v-if="nativeRawHistoryError" :title="nativeRawHistoryError" type="error" :closable="false" />
         <p v-else-if="nativeHistoryState === 'ready'" class="empty">{{ nativeHistoryHasMore
           ? t('ground.heartbeat.history_no_match_yet', '当前已读取的记录中没有匹配项，可继续加载。')
           : t('ground.heartbeat.history_no_match', '已读取的记录中没有匹配的已验证事实。') }}</p>
@@ -662,6 +693,7 @@ const metrics = computed(() => {
 .native-heartbeat-metrics small { font-size: 12px; font-weight: 400; }
 .native-heartbeat-table { width: 100%; border-collapse: collapse; }
 .native-heartbeat-table th, .native-heartbeat-table td { padding: 8px; border-bottom: 1px solid var(--el-border-color-lighter); text-align: left; }
+.native-heartbeat-raw { max-height: 320px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0 0; padding: 8px; background: var(--el-fill-color-light); }
 .native-heartbeat-history { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; border-top: 1px solid var(--el-border-color-light); }
 .native-heartbeat-history header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .native-heartbeat-history h3 { margin: 0; font-size: 16px; }

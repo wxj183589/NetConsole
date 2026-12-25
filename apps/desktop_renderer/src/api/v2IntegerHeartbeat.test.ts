@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 
 import {
-  getIntegerHeartbeatFacts, getIntegerHeartbeatHistory, getIntegerHeartbeatHistoryScope, getIntegerHeartbeatReadback, getIntegerHeartbeatStatus,
+  getIntegerHeartbeatFacts, getIntegerHeartbeatHistory, getIntegerHeartbeatHistoryRaw, getIntegerHeartbeatHistoryScope, getIntegerHeartbeatReadback, getIntegerHeartbeatStatus,
   startIntegerHeartbeat, stopIntegerHeartbeat, type IntegerHeartbeatFact,
 } from './v2IntegerHeartbeat'
 
@@ -20,6 +20,10 @@ const readback = { ...binding, readback: [fact], count: 1 }
 const json = (payload: unknown, statusCode = 200) => new Response(JSON.stringify(payload), {
   status: statusCode, headers: { 'Content-Type': 'application/json' },
 })
+vi.mock('../platform/runtime', () => ({
+  getRuntimeConfig: () => ({ hostType: 'browser', apiBaseUrl: '', apiToken: '' }),
+  resolveApiUrl: (path: string) => path,
+}))
 
 afterEach(() => vi.unstubAllGlobals())
 
@@ -74,6 +78,39 @@ it('rejects invalid request scope before any HTTP call', async () => {
   vi.stubGlobal('fetch', fetchMock)
   await expect(startIntegerHeartbeat({ ...scope, siteId: 9007199254740992 })).rejects.toThrow('Heartbeat')
   await expect(startIntegerHeartbeat({ ...scope, launchId: 'a'.repeat(32) + '\n' })).rejects.toThrow('Heartbeat')
+  expect(fetchMock).not.toHaveBeenCalled()
+})
+
+it('reads exact approved prior Heartbeat Raw slot bytes and verifies response binding and payload digest', async () => {
+  const bytes = new TextEncoder().encode('raw heartbeat output\r\n')
+  const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), byte => byte.toString(16).padStart(2, '0')).join('')
+  const fetchMock = vi.fn(async () => new Response(bytes, { status: 200, headers: {
+    'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store',
+    'X-NetConsole-Raw-Receipt-SHA256': 'c'.repeat(64), 'X-NetConsole-Raw-Payload-SHA256': digest,
+  } }))
+  vi.stubGlobal('fetch', fetchMock)
+  const item = { sequence: '9223372036854775807', projection: 'RAW_ONLY' as const, fact: null }
+  await expect(getIntegerHeartbeatHistoryRaw(scope, priorLaunchId, binding.run_id, item)).resolves.toEqual(bytes)
+  const [url, init] = fetchMock.mock.calls[0] as unknown as [RequestInfo | URL, RequestInit]
+  expect(String(url)).toBe('/api/v2/integer/heartbeat/history?site_id=' + scope.siteId + '&launch_id=' + scope.launchId + '&prior_launch_id=' + priorLaunchId + '&run_id=' + binding.run_id + '&sequence=' + item.sequence)
+  expect(init.redirect).toBe('error')
+  expect(init.body).toBeUndefined()
+})
+
+it.each([
+  { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-NetConsole-Raw-Receipt-SHA256': 'c'.repeat(64), 'X-NetConsole-Raw-Payload-SHA256': 'd'.repeat(64) },
+  { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'public', 'X-NetConsole-Raw-Receipt-SHA256': 'c'.repeat(64), 'X-NetConsole-Raw-Payload-SHA256': 'd'.repeat(64) },
+  { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store', 'X-NetConsole-Raw-Receipt-SHA256': 'bad', 'X-NetConsole-Raw-Payload-SHA256': 'd'.repeat(64) },
+  { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store', 'X-NetConsole-Raw-Receipt-SHA256': 'c'.repeat(64), 'X-NetConsole-Raw-Payload-SHA256': 'd'.repeat(64) },
+])('rejects Raw response headers or payload digest that do not match the approved byte contract', async headers => {
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(new TextEncoder().encode('raw'), { status: 200, headers })))
+  await expect(getIntegerHeartbeatHistoryRaw(scope, priorLaunchId, binding.run_id, { sequence: '2', projection: 'RAW_ONLY', fact: null })).rejects.toThrow()
+})
+
+it('rejects a non-RAW_ONLY slot before transport', async () => {
+  const fetchMock = vi.fn()
+  vi.stubGlobal('fetch', fetchMock)
+  await expect(getIntegerHeartbeatHistoryRaw(scope, priorLaunchId, binding.run_id, { sequence: '2', projection: 'FACT', fact })).rejects.toThrow('Heartbeat Raw')
   expect(fetchMock).not.toHaveBeenCalled()
 })
 

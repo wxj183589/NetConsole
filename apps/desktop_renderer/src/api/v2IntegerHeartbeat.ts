@@ -1,5 +1,6 @@
 import { apiRequest } from './client'
 import { integerQuickPingIdText, validIntegerId, type IntegerWireId } from './v2IntegerCatalog'
+import { getRuntimeConfig, resolveApiUrl } from '../platform/runtime'
 
 export interface IntegerHeartbeatScope {
   siteId: IntegerWireId
@@ -56,6 +57,46 @@ export type IntegerHeartbeatHistoryItem = {
   sequence: IntegerWireId
   projection: 'FACT' | 'RAW_ONLY'
   fact: IntegerHeartbeatFact | null
+}
+
+const RAW_SHA256 = /^[0-9a-f]{64}$/
+const DESKTOP_SESSION_HEADER = 'X-NetConsole-Session'
+
+/** Fetches only an explicitly selected, approved RAW_ONLY prior-run slot. */
+export async function getIntegerHeartbeatHistoryRaw(
+  scope: IntegerHeartbeatScope, priorLaunchId: string, runId: string, item: IntegerHeartbeatHistoryItem,
+  signal?: AbortSignal,
+): Promise<Uint8Array> {
+  if (
+    item?.projection !== 'RAW_ONLY' || item.fact !== null
+    || !integerHeartbeatIdText(item.sequence)
+    || priorLaunchId.length !== 32 || !/^[0-9a-f]{32}$/.test(priorLaunchId) || priorLaunchId === scope.launchId
+    || !validIntegerId(runId) || runId !== runId.trim()
+  ) throw new Error('Heartbeat Raw 历史槽位范围无效')
+  const params = new URLSearchParams({
+    site_id: String(scope.siteId), launch_id: scope.launchId, prior_launch_id: priorLaunchId,
+    run_id: runId, sequence: String(item.sequence),
+  })
+  const runtime = getRuntimeConfig()
+  const response = await fetch(resolveApiUrl(`/api/v2/integer/heartbeat/history?${params}`), {
+    signal, redirect: 'error',
+    credentials: runtime.hostType === 'electron' ? 'include' : 'same-origin',
+    headers: runtime.apiToken ? { [DESKTOP_SESSION_HEADER]: runtime.apiToken } : undefined,
+  })
+  if (!response.ok) throw new Error(`Heartbeat Raw 历史证据读取失败 (${response.status})`)
+  const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase()
+  const receiptSha256 = response.headers.get('x-netconsole-raw-receipt-sha256')
+  const payloadSha256 = response.headers.get('x-netconsole-raw-payload-sha256')
+  if (contentType !== 'application/octet-stream' || response.headers.get('cache-control') !== 'no-store'
+    || !receiptSha256 || !RAW_SHA256.test(receiptSha256) || !payloadSha256 || !RAW_SHA256.test(payloadSha256)) {
+    throw new Error('Heartbeat Raw 收据绑定或响应摘要无效，未显示证据。')
+  }
+  const payload = await response.arrayBuffer()
+  if (payload.byteLength < 1 || payload.byteLength > 4 * 1024 * 1024) throw new Error('Heartbeat Raw 历史证据长度无效。')
+  const digest = await crypto.subtle.digest('SHA-256', payload)
+  const actual = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+  if (actual !== payloadSha256) throw new Error('Heartbeat Raw SHA-256 校验不匹配，未显示证据。')
+  return new Uint8Array(payload)
 }
 
 export interface IntegerHeartbeatHistoryPage extends IntegerHeartbeatBinding {
