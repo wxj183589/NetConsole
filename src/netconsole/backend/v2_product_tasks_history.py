@@ -11,6 +11,7 @@ from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
     read_collection_history_task,
     read_collection_task,
+    read_collection_task_summary,
     read_exact_persisted_task_raw,
     read_persisted_task_page,
 )
@@ -97,7 +98,7 @@ def _install_task_summary_page(app: FastAPI, site, launch_id: str, runtime):
             with scope as (owned, _, __):
                 if "tasks" not in owned.domains:
                     raise ValueError("persistent Tasks domain is not admitted")
-                status = read_collection_task(owned, exact_task_id)
+                status = read_collection_task_summary(owned, exact_task_id)
         except (OSError, ValueError, TypeError, RuntimeError, DatabaseError, PermissionError):
             raise HTTPException(409, "persisted Tasks unavailable or invalid scope", headers=_NO_STORE) from None
         if not site.active():

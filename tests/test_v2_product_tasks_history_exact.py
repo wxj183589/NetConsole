@@ -1,7 +1,9 @@
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+import sqlite3
 from threading import Event
 
 from fastapi.testclient import TestClient
+import pytest
 
 from netconsole.backend import v2_persistent_catalog as backend
 from netconsole.backend import v2_product_tasks_history as tasks_history
@@ -26,7 +28,8 @@ def _open_closed_app(view, monkeypatch):
 
 def test_exact_tasks_summary_is_tasks_only_and_strict(collection_raw_pair, monkeypatch):
     view, admission, _raw, _receipt = collection_raw_pair
-    app, token, launch = _open_closed_app(view, monkeypatch)
+    tasks_only = _ReadOnlySite(view.directory, view.site_id, Event(), domains=("tasks",))
+    app, token, launch = _open_closed_app(tasks_only, monkeypatch)
     endpoint = f"/api/v2/integer/tasks/{admission.task_id}"
     scope = {"site_id": str(view.site_id), "requested_launch_id": launch}
     headers = {"x-netconsole-session": token}
@@ -77,7 +80,7 @@ def test_exact_tasks_summary_prefers_lease_loss_over_missing_task(collection_raw
     endpoint = f"/api/v2/integer/tasks/{admission.task_id + 1}"
     scope = {"site_id": str(view.site_id), "requested_launch_id": launch}
     headers = {"x-netconsole-session": token}
-    read_task = tasks_history.read_collection_task
+    read_task = tasks_history.read_collection_task_summary
 
     def lose_lease_after_read(owned, task_id):
         assert owned is view and task_id == admission.task_id + 1
@@ -86,11 +89,43 @@ def test_exact_tasks_summary_prefers_lease_loss_over_missing_task(collection_raw
         owned.closed.set()
         return status
 
-    monkeypatch.setattr(tasks_history, "read_collection_task", lose_lease_after_read)
+    monkeypatch.setattr(tasks_history, "read_collection_task_summary", lose_lease_after_read)
     with app as opened, TestClient(opened) as client:
         response = client.get(endpoint, params=scope, headers=headers)
     assert response.status_code == 409
     assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize("damage", ["missing", "owner", "source", "generation"])
+def test_exact_tasks_summary_rejects_session_mismatch_without_writing(collection_raw_pair, monkeypatch, damage):
+    view, admission, raw, receipt = collection_raw_pair
+    tasks = view.directory / "tasks.sqlite3"
+    with closing(sqlite3.connect(tasks)) as db, db:
+        if damage == "missing":
+            db.execute("DELETE FROM sessions WHERE session_id=?", (admission.session_id,))
+        elif damage == "owner":
+            other = db.execute("INSERT INTO tasks(state) VALUES ('ADMITTED')").lastrowid
+            db.execute("UPDATE sessions SET task_id=? WHERE session_id=?", (other, admission.session_id))
+        elif damage == "source":
+            db.execute("UPDATE sessions SET source_id=source_id+1 WHERE session_id=?", (admission.session_id,))
+        else:
+            db.execute("UPDATE sessions SET generation_id=generation_id+1 WHERE session_id=?", (admission.session_id,))
+
+    paths = tuple(view.directory / f"{domain}.sqlite3" for domain in ("static", "dynamic", "tasks", "history"))
+    paths += (raw, receipt)
+    before = tuple(path.read_bytes() for path in paths)
+    app, token, launch = _open_closed_app(view, monkeypatch)
+    scope = {"site_id": str(view.site_id), "requested_launch_id": launch}
+    headers = {"x-netconsole-session": token}
+    with app as opened, TestClient(opened) as client:
+        summary = client.get(f"/api/v2/integer/tasks/{admission.task_id}", params=scope, headers=headers)
+        assert summary.status_code == 409
+        assert summary.headers["cache-control"] == "no-store"
+        raw_response = client.get(
+            f"/api/v2/integer/collection-history/{admission.task_id}/raw", params=scope, headers=headers,
+        )
+        assert raw_response.status_code == 403
+    assert tuple(path.read_bytes() for path in paths) == before
 
 
 def test_exact_tasks_summary_rejects_non_tasks_lease(collection_raw_pair, monkeypatch):
