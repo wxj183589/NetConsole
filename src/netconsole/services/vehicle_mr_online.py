@@ -1453,6 +1453,32 @@ class VehicleMrOnlineStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def list_history_events(
+        self,
+        train_id: str,
+        *,
+        start_time: str = "",
+        end_time: str = "",
+        car_end_label: str | Sequence[str] = "",
+        status: str | Sequence[str] = "",
+        station: str = "",
+        ap_name: str = "",
+        limit: int = 200,
+    ) -> list[dict[str, object]]:
+        size = min(max(int(limit), 1), 2000)
+        if not any((start_time, end_time, car_end_label, status, station, ap_name)):
+            return self.list_events(train_id, size)
+        return self.query_events(
+            train_id,
+            start_time,
+            end_time,
+            car_end_label=car_end_label,
+            status=status,
+            station=station,
+            ap_name=ap_name,
+            limit=size,
+        )
+
     def query_events(
         self,
         train_identifier: str,
