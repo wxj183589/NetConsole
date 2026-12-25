@@ -185,7 +185,7 @@ it('archive reads exact original command receive window and same-ns pages only, 
   const target={deviceId:'31',addressId:'44',role:'BACKUP',name:'MR',address:'192.0.2.44'}
   const window={from:'2026-12-20T00:00:00.000Z',before:'2026-12-20T01:00:00.000Z'}
   const ns=(iso:string)=>String(BigInt(Date.parse(iso))*1_000_000n)
-  let defer=false,finish!:()=>void,oldSignal:AbortSignal|undefined,tampered=false
+  let defer=false,finish!:()=>void,oldSignal:AbortSignal|undefined,tampered=false,failNext=false
   let restoreDigest: (()=>void)|undefined
   const firstPageRaw='fixture first page switch response'
   const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(firstPageRaw))
@@ -196,7 +196,10 @@ it('archive reads exact original command receive window and same-ns pages only, 
     const from=q.get('from_ns')!,before=q.get('before_ns')!,received=String(BigInt(from)+1n),rawOnly=q.get('outcome')==='RAW_ONLY'
     if(defer){oldSignal=options?.signal??undefined;await new Promise<void>(r=>{finish=r})}
     const sameWindow=from===ns(window.from),next=q.has('after_task_id')
-    if(next){expect(q.get('after_ns')).toBe(received);expect(q.get('after_task_id')).toBe('4')}
+    if(next){
+      expect(q.get('after_ns')).toBe(received);expect(q.get('after_task_id')).toBe('4')
+      if(failNext)throw Error('Fixture history page unavailable')
+    }
     const command=(task_id:number)=>({site_id:41,device_id:31,address_id:44,observed_address:target.address,task_id,session_id:10+task_id,received_ns:received,terminal_at_ns:received,historical_role:'BACKUP',origin:'NATIVE_CAPTURE',source_id:1,generation_id:1,raw_receipt_sha256:'a'.repeat(64),raw_sha256:digestHex,
       observation_semantics:rawOnly?'RAW_ONLY_UNPARSED':'DEVICE_REPORTED_SWITCH_HISTORY',observations:rawOnly?[]:[{ordinal:1,peer_name:'AP '+task_id,peer_mac:'bc5a-3457-cdef',reported_role:'A',reported_reason:'Better RSSI',in_rssi:54,out_rssi:0,reported_switched_at:'12-31 23:59:59',reported_active_time:'00h 00m 07s',event_at_ns:null,ap_device_id:null,ap_identity_state:'UNKNOWN'}]})
     return {site_id:41,launch_id:binding.launchId,device_id:31,address_id:44,role:'BACKUP',operation:'MR_MESH_SWITCH_HISTORY',from_ns:tampered?String(BigInt(from)-1n):from,before_ns:before,evidence:rawOnly?'NATIVE_LOCAL_SOURCE_TASKS_RAW_ONLY_RECONCILED':'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED',
@@ -212,15 +215,34 @@ it('archive reads exact original command receive window and same-ns pages only, 
     const rows=()=>(wrapper.findComponent(NcDataTable) as unknown as {props(key:string):unknown[]}).props('data') as Array<{peer_name:string;reported_switched_at:string;event_at_ns:null}>
     expect(rows().map(row=>row.peer_name)).toEqual(['AP 1','AP 2','AP 3','AP 4'])
     expect(rows().every(row=>row.reported_switched_at==='12-31 23:59:59'&&row.event_at_ns===null)).toBe(true)
-    let finishDigest!: (value:ArrayBuffer)=>void
-    const delayDigest=vi.spyOn(crypto.subtle,'digest').mockImplementationOnce(()=>new Promise(resolve=>{finishDigest=resolve}))
-    restoreDigest=()=>delayDigest.mockRestore()
     let rawSignal: AbortSignal|null|undefined
     vi.stubGlobal('fetch',vi.fn(async (_url: RequestInfo | URL, options?:RequestInit)=>{
       rawSignal=options?.signal
       return new Response(firstPageRaw,{headers:{'cache-control':'no-store','x-netconsole-raw-receipt-sha256':'a'.repeat(64),'x-netconsole-raw-payload-sha256':digestHex}})
     }))
-    await wrapper.findAll('[data-testid="mr-switch-history-raw"]')[0].trigger('click');await flushPromises()
+    const rawButtons = () => wrapper.findAll('[data-testid="mr-switch-history-raw"]')
+    const commandRows = () => wrapper.findAll('div.switch-actions').slice(1)
+    await rawButtons()[1]!.trigger('click')
+    await vi.waitFor(() => expect(wrapper.text()).toContain(firstPageRaw))
+    expect(commandRows()[1]!.text()).toContain('Task 2 · Session 12')
+    expect(commandRows()[1]!.get('pre').text()).toBe(firstPageRaw)
+    expect(commandRows()[0]!.find('pre').exists()).toBe(false)
+
+    failNext=true
+    await wrapper.findAll('button').find(b=>b.text()==='下一页')!.trigger('click');await flushPromises()
+    expect(wrapper.text()).toContain('Fixture history page unavailable')
+    expect(rows().map(row=>row.peer_name)).toEqual(['AP 1','AP 2','AP 3','AP 4'])
+    expect(commandRows()[1]!.get('pre').text()).toBe(firstPageRaw)
+    failNext=false
+    await wrapper.findAll('button').find(b=>b.text()==='下一页')!.trigger('click');await flushPromises()
+    expect(rows().map(row=>row.peer_name)).toEqual(['AP 5'])
+    expect(wrapper.text()).not.toContain(firstPageRaw)
+    await wrapper.findAll('button').find(b=>b.text()==='上一页')!.trigger('click');await flushPromises()
+
+    let finishDigest!: (value:ArrayBuffer)=>void
+    const delayDigest=vi.spyOn(crypto.subtle,'digest').mockImplementationOnce(()=>new Promise(resolve=>{finishDigest=resolve}))
+    restoreDigest=()=>delayDigest.mockRestore()
+    await rawButtons()[0]!.trigger('click');await flushPromises()
     expect(delayDigest).toHaveBeenCalledOnce()
     defer=true
     await wrapper.findAll('button').find(b=>b.text()==='下一页')!.trigger('click');await flushPromises()
