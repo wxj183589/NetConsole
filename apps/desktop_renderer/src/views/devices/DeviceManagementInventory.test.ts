@@ -578,6 +578,73 @@ describe('mature inventory write authorization', () => {
     wrapper.unmount()
   })
 
+  it.each([['switch', false], ['switch', true], ['ac', false], ['ac', true]] as const)('requires historical config access confirmation before changing %s type, accepted %s', async (kind, accepted) => {
+    const detail = await m.detail('8', highId, {})
+    m.detail.mockResolvedValue({ ...detail, device:{ ...device, kind } })
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '编辑'); await flushPromises()
+    wrapper.findAllComponents({name:'ElSelect'}).at(-1)!.vm.$emit('update:modelValue', 'other'); await flushPromises()
+    m.confirm.mockResolvedValueOnce(accepted)
+    const previous = await m.detail.mock.results[0].value
+    m.update.mockResolvedValueOnce({ site_id:8, launch_id:launch, device_id:highId })
+    m.detail.mockResolvedValueOnce({ ...previous, device:{ ...device, kind:'other' } })
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
+    expect(m.confirm).toHaveBeenCalledTimes(1)
+    expect(m.confirm.mock.lastCall?.[0].message).toContain('快照数据保留')
+    expect(m.confirm.mock.lastCall?.[0].message).toContain('历史查看、对比和导出入口将不可用')
+    expect(m.confirm.mock.lastCall?.[0].message).toContain(device.name)
+    expect(m.confirm.mock.lastCall?.[0].message).toContain(highId)
+    if (accepted) expect(m.update).toHaveBeenCalledWith('8',highId,expect.objectContaining({kind:'other',expected_kind:kind}))
+    else expect(m.update).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('does not apply an old type confirmation after the site changes', async () => {
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '编辑'); await flushPromises()
+    wrapper.findAllComponents({name:'ElSelect'}).at(-1)!.vm.$emit('update:modelValue', 'other'); await flushPromises()
+    let finish!:(value:boolean)=>void
+    m.confirm.mockImplementationOnce(()=>new Promise<boolean>(resolve=>{finish=resolve}))
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
+    expect(m.confirm).toHaveBeenCalledTimes(1)
+    const nextLaunch='b'.repeat(32)
+    m.runtime.mockReturnValue({ hostType:'electron',integerPersistentReadOnly:{siteId:'9',launchId:nextLaunch} })
+    await wrapper.setProps({expectedSiteId:'9',expectedLaunchId:nextLaunch}); await flushPromises()
+    finish(true); await flushPromises()
+    expect(m.update).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each(['authorization', 'metadata-only authorization', 'draft'])('does not apply a type confirmation after %s changes', async change => {
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '编辑'); await flushPromises()
+    wrapper.findAllComponents({name:'ElSelect'}).at(-1)!.vm.$emit('update:modelValue', 'other'); await flushPromises()
+    let finish!:(value:boolean)=>void
+    m.confirm.mockImplementationOnce(()=>new Promise<boolean>(resolve=>{finish=resolve}))
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
+    expect(m.confirm).toHaveBeenCalledTimes(1)
+    if (change === 'authorization') m.ready.mockResolvedValue({ ...ready, write_enabled:false })
+    else if (change === 'metadata-only authorization') m.ready.mockResolvedValue({ ...ready, write_enabled:false, metadata_edit_enabled:true })
+    else await wrapper.get('[data-testid="inventory-device-name"]').setValue('Changed while confirming')
+    finish(true); await flushPromises()
+    expect(m.update).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain(change === 'draft' ? '设备资料已变化' : '当前运行范围未授权设备类型修改')
+    wrapper.unmount()
+  })
+
+  it('keeps configuration history eligible for switch to AC without an extra type confirmation', async () => {
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '编辑'); await flushPromises()
+    wrapper.findAllComponents({name:'ElSelect'}).at(-1)!.vm.$emit('update:modelValue', 'ac'); await flushPromises()
+    const previous = await m.detail.mock.results[0].value
+    m.update.mockResolvedValueOnce({ site_id:8, launch_id:launch, device_id:highId })
+    m.detail.mockResolvedValueOnce({ ...previous, device:{ ...device, kind:'ac' } })
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
+    expect(m.confirm).not.toHaveBeenCalled()
+    expect(m.update).toHaveBeenCalledWith('8',highId,expect.objectContaining({kind:'ac',expected_kind:'switch'}))
+    wrapper.unmount()
+  })
+
   it('shows every loaded address for repeated roles and preserves them in metadata-only saves', async () => {
     m.ready.mockResolvedValue({ ...ready, address_correction_enabled: true })
     const base = await m.detail('8', highId, {})

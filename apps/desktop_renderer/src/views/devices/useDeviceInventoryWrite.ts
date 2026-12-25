@@ -217,6 +217,24 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
       if (action === 'update' && metadataOnly.value && payload.kind !== baselineDevice.value?.kind) {
         throw new Error('普通基础资料编辑不得改变设备类型')
       }
+      const originalDevice = baselineDevice.value
+      if (action === 'update' && originalDevice && ['switch', 'ac'].includes(originalDevice.kind)
+        && !['switch', 'ac'].includes(payload.kind)) {
+        const accepted = await confirm({ type:'WARNING',
+          title:t('devices.editor.kind_change_title','更改设备类型会影响配置历史入口'),
+          message:t('devices.editor.kind_change_history','设备「{name}」（ID {id}）改为其他类型后，已有配置快照数据保留，但配置中心的历史查看、对比和导出入口将不可用。请先保存需要的配置证据，再确认继续。')
+            .replace('{name}',()=>originalDevice.name).replace('{id}',original),
+          confirmText:t('devices.editor.kind_change_confirm','继续更改类型') })
+        if (!accepted || !active(site, launch, stamp) || !visible.value || mode.value !== 'edit'
+          || editing.value !== original || baselineDevice.value !== originalDevice) return
+        if (form.kind !== payload.kind || form.name.trim() !== payload.name || canonicalOrg(form.organization) !== payload.org_id
+          || form.primary.trim() !== (primary ?? '') || form.backup.trim() !== (backup ?? '')) {
+          throw new Error(t('devices.editor.kind_change_stale','设备资料已变化，请重新保存并确认。'))
+        }
+        if (!await refreshCapability() || !active(site, launch, stamp) || !capability.value.update || metadataOnly.value) {
+          throw new Error(t('devices.editor.kind_change_unavailable','当前运行范围未授权设备类型修改。'))
+        }
+      }
       if (correction) {
         if (addingBackup ? !canAddBackup() : addingPrimary ? !canAddPrimary() : !addressCorrectionAuthorized.value) throw new Error(addingAddress ? '当前局点未获管理地址新增授权' : '当前局点未获管理地址校正授权')
         const request = readbackRequest = new AbortController()
