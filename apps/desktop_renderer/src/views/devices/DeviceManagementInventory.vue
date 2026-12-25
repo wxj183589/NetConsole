@@ -136,6 +136,19 @@ function snapshotMatches(before: InventoryDevice, after: InventoryDevice): boole
     && before.backup_address === after.backup_address
 }
 
+function canCopyDraft(row: InventoryDevice): boolean {
+  return capability.value.create && ordinaryCreate.value && !busy.value && !loading.value && !row.retired
+    && canSelect.value && currentInventoryScope() && getRuntimeConfig().hostType === 'electron'
+    && rows.value.some(current => snapshotMatches(row, current))
+    && (row.org_id === null || batchDestinationOptions.value.some(option => option.valid
+      && identity(option.row.org_id) === identity(row.org_id)))
+}
+function copyAsNew(row: InventoryDevice) {
+  if (!canCopyDraft(row)) return
+  openCreate(identity(row.org_id))
+  form.kind = row.kind
+}
+
 async function restorePageSelection() {
   const generation = ++selectionRestoreGeneration
   restoringSelection = true
@@ -448,6 +461,7 @@ async function exportInventory(selectedOnly = false) {
                   <el-button link :disabled="!capability.update || row.retired || busy" @click="openEdit(row)">编辑</el-button>
                   <el-dropdown trigger="click"><el-button link :icon="MoreFilled">更多</el-button>
                     <template #dropdown><el-dropdown-menu><el-dropdown-item @click="openDetail(row)">设备资料</el-dropdown-item>
+                      <el-dropdown-item :disabled="!canCopyDraft(row)" @click="copyAsNew(row)">{{t('devices.inventory.copy_as_new','复制为新建')}}</el-dropdown-item>
                       <el-dropdown-item :disabled="!capability.retire || row.retired || busy" @click="retire(row)">退役设备</el-dropdown-item>
                     </el-dropdown-menu></template>
                   </el-dropdown>
