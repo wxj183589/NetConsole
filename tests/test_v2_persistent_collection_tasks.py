@@ -160,6 +160,59 @@ def test_terminal_retry_preserves_first_error_code_and_rejects_conflict(collecti
         finish_collection_task(view, admission, outcome="FAILED", error_code="SECOND_FAILURE", observed_at_ns=21)
 
 
+@pytest.mark.parametrize(("column", "changed"), [
+    ("completed_at_ns", 22), ("fact_count", 5), ("raw_file_id", "d" * 32),
+    ("receipt_file_id", "e" * 32), ("raw_receipt_sha256", "f" * 64),
+    ("raw_locator", "switch_lldp/session-1/2.raw"), ("outcome", "RAW_ONLY"),
+    ("outcome", None),
+])
+def test_terminal_retry_preserves_divergent_tasks_and_history(collection_site, column, changed):
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    admission = admit_collection_task(
+        view, operation="SWITCH_LLDP", session_id=None, source_id=2, generation_id=3,
+        device_id=4, address_id=5, role="PRIMARY", admitted_at_ns=20,
+    )
+    transition_collection_task(view, admission, expected="ADMITTED", state="RUNNING")
+    proof = dict(outcome="OBSERVED", fact_count=4, raw_receipt_sha256="a" * 64,
+                 raw_file_id="b" * 32, receipt_file_id="c" * 32, raw_locator="switch_lldp/session-1/1.raw")
+    finish_collection_task(view, admission, **proof, observed_at_ns=21)
+    tasks, history = (collection_site.directory / name for name in ("tasks.sqlite3", "history.sqlite3"))
+    with closing(sqlite3.connect(tasks)) as db, db:
+        db.execute(f"UPDATE collection_admissions SET {column}=? WHERE task_id=?", (changed, admission.task_id))
+    before = tasks.read_bytes(), history.read_bytes()
+
+    restarted = _ReadOnlySite(collection_site.directory, 1, Event())
+    with pytest.raises(ValueError, match="terminal Tasks evidence"):
+        finish_collection_task(restarted, admission, **proof, observed_at_ns=30)
+    assert (tasks.read_bytes(), history.read_bytes()) == before
+
+
+def test_terminal_retry_rebuilds_missing_history_only_from_matching_tasks(collection_site):
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    admission = admit_collection_task(
+        view, operation="SWITCH_LLDP", session_id=None, source_id=2, generation_id=3,
+        device_id=4, address_id=5, role="PRIMARY", admitted_at_ns=20,
+    )
+    transition_collection_task(view, admission, expected="ADMITTED", state="RUNNING")
+    proof = dict(outcome="OBSERVED", fact_count=4, raw_receipt_sha256="a" * 64,
+                 raw_file_id="b" * 32, receipt_file_id="c" * 32, raw_locator="switch_lldp/session-1/1.raw")
+    finish_collection_task(view, admission, **proof, observed_at_ns=21)
+    history = collection_site.directory / "history.sqlite3"
+    with closing(sqlite3.connect(history)) as db, db:
+        db.execute("DELETE FROM collection_history_index WHERE task_id=?", (admission.task_id,))
+
+    restarted = _ReadOnlySite(collection_site.directory, 1, Event())
+    with pytest.raises(ValueError, match="terminal Tasks evidence"):
+        finish_collection_task(restarted, admission, **(proof | {"fact_count": 5}), observed_at_ns=30)
+    assert read_collection_history(restarted, operation="SWITCH_LLDP", device_id=4, address_id=5) == ()
+    assert read_collection_task(restarted, admission.task_id).fact_count == 4
+    finish_collection_task(restarted, admission, **proof, observed_at_ns=30)
+    finish_collection_task(restarted, admission, **proof, observed_at_ns=31)
+    restored, = read_collection_history(restarted, operation="SWITCH_LLDP", device_id=4, address_id=5)
+    assert restored.observed_at_ns == 21
+    assert read_collection_task(restarted, admission.task_id).completed_at_ns == 21
+
+
 def test_drain_retry_keeps_confirmation_evidence(collection_site):
     from netconsole.repositories.v2_persistent_collection_tasks import confirm_collection_drain, read_collection_task
 
