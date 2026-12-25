@@ -305,8 +305,15 @@ class ProductRuntimeSyslog:
             with runtime.hold_local_source(site) as current:
                 if current != identity:
                     raise PermissionError("Syslog local source changed before binding")
+        def verify_retained_close(witness, group):
+            runtime._check_receipt()
+            if evidence.read_close(static_file_id=p.static_file_id, history_file_id=p.history_file_id) != witness:
+                raise PermissionError("Syslog retry close proof differs from the original run")
+            for admission, segment in group:
+                if evidence.read_bound_segment(segment.slot.segment_id) != (segment, admission):
+                    raise PermissionError("Syslog retry segment proof differs from the original Tasks binding")
         native = replace(evidence.make_handoff(runtime._receipt, static_file_id=p.static_file_id, history_file_id=p.history_file_id),
-                         before_start=preflight, before_listen=before_listen)
+                         before_start=preflight, before_listen=before_listen, verify_retained_close=verify_retained_close)
         return raw, IntegerSyslogDesktopRuntime(TrustedIntegerSyslogDesktopApproval(
             runtime.enrollment.site_id, run_id, config, revision, native,
         )), tuple(sorted(unclosed, reverse=True)), more_runs

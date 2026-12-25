@@ -1416,7 +1416,8 @@ def test_enrolled_restart_finalizes_only_verified_committed_syslog_facts(monkeyp
     endpoint="/api/v2/integer/syslog"
     scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
     config=SyslogListenerConfig("127.0.0.1",_port(),True,True)
-    with pytest.raises(RuntimeError,match="Syslog owner drain remains unconfirmed"), catalog.open_v2_persistent_catalog(
+    with monkeypatch.context() as persistent_failure, pytest.raises(
+            RuntimeError,match="Syslog owner drain remains unconfirmed"), catalog.open_v2_persistent_catalog(
             owned.enrollment,session_token=token,launch_id=owned.launch_id,runtime_admission=owned,
             live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
         assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json={"device_id":"11","address_id":"22"}).status_code==200
@@ -1432,6 +1433,7 @@ def test_enrolled_restart_finalizes_only_verified_committed_syslog_facts(monkeyp
                 _wait(lambda:status()["storage"]["sealed_records"]==2)
         with monkeypatch.context() as interruption:
             interruption.setattr(desktop._NativeRunHandoff,"_promote_collection_task",fail_promotion)
+            interruption.setattr(desktop._NativeRunHandoff,"_promote_collection_group",fail_promotion)
             if case=="partial":
                 # Reproduce an existing V2 pre-batch interrupted close: the
                 # first exact segment committed, second never reached Facts.
@@ -1442,6 +1444,9 @@ def test_enrolled_restart_finalizes_only_verified_committed_syslog_facts(monkeyp
             assert client.post(endpoint+"/stop",params=scope,headers=headers).status_code==503
             assert client.post(endpoint+"/stop",params=scope,headers=headers).status_code==503
             assert owned.collector_guard_drained
+        # Keep the fault active through automatic shutdown so this fixture
+        # reaches the cold path even when same-owner retry is available.
+        persistent_failure.setattr(desktop._NativeRunHandoff,"_promote_collection_group",fail_promotion)
     old_run,=(leaf/"raw"/"syslog").glob("run-*")
     assert (old_run/"run.closed").exists()
     assert len(list(control.glob("syslog-runtime-*-closed.proof")))==1
@@ -1528,6 +1533,126 @@ def test_enrolled_restart_finalizes_only_verified_committed_syslog_facts(monkeyp
             assert item.outcome=="OBSERVED" and payload==(leaf/"raw"/tasks[0][1]).read_bytes()
         assert client.post(endpoint+"/stop",params=scope,headers=headers).status_code==200
     assert {path.name:path.read_bytes() for path in old_run.iterdir()}==original
+
+
+@pytest.mark.parametrize("failure", ["earlier_group", "final_group", "after_commit"])
+def test_runtime_syslog_retries_only_exact_final_group(monkeypatch, tmp_path, enrolled, failure):
+    from contextlib import nullcontext
+
+    from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
+    from netconsole.backend import v2_product_runtime_syslog_history as replay
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+
+    owned, leaf, control, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
+    monkeypatch.setattr(desktop, "NATIVE_SYSLOG_FACTS_GROUP", 2)
+    for module in (raw, history, segment):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
+    for module in (raw, evidence):
+        monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    for module in (evidence, replay):
+        monkeypatch.setattr(module, "_protected_profile", protected)
+    monkeypatch.setattr(segment, "_publish_approved_empty_pair", lambda *a, **kw:
+        pair._publish_approved_empty_pair(*a, **kw, write_and_flush=lambda path, data: path.write_bytes(data)))
+
+    token = "a" * 32
+    headers = {"x-netconsole-session": token}
+    endpoint = "/api/v2/integer/syslog"
+    scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
+    config = SyslogListenerConfig("127.0.0.1", _port(), True, True)
+    fails_early = failure == "earlier_group"
+    close_expectation = pytest.raises(RuntimeError, match="Syslog owner drain remains unconfirmed") if fails_early else nullcontext()
+    promote = desktop._NativeRunHandoff._promote_collection_group
+
+    def fail_promotion(owner, entries):
+        current = entries[0][1].slot.segment_id
+        if current != (1 if fails_early else 3):
+            return promote(owner, entries)
+        if failure == "after_commit":
+            promote(owner, entries)
+        raise OSError("injected collection group promotion failure")
+
+    with close_expectation, catalog.open_v2_persistent_catalog(
+        owned.enrollment, session_token=token, launch_id=owned.launch_id, runtime_admission=owned,
+        live_static_enrollment=owned.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source", params=scope, headers=headers,
+                           json={"device_id": "11", "address_id": "22"}).status_code == 200
+        revision = client.get(endpoint + "/config", params=scope, headers=headers).json()["saved_listener"]["revision"]
+        assert client.put(endpoint + "/config", params=scope, headers=headers,
+                          json={**config.as_settings(), "expected_revision": revision}).status_code == 200
+        assert client.post(endpoint + "/reopen", params=scope, headers=headers).status_code == 200
+
+        def sealed():
+            return client.get(endpoint + "/status", params=scope, headers=headers).json()["storage"]["sealed_records"]
+
+        with socket.create_connection(("127.0.0.1", config.port), timeout=2) as tcp:
+            for count in range(1, 5):
+                tcp.sendall(f"1 {count}".encode())
+                _wait(lambda: sealed() == count)
+
+        with monkeypatch.context() as interruption:
+            interruption.setattr(desktop._NativeRunHandoff, "_promote_collection_group", fail_promotion)
+            assert client.post(endpoint + "/stop", params=scope, headers=headers).status_code == 503
+        assert owned.collector_guard_drained
+        run, = (leaf / "raw" / "syslog").glob("run-*")
+        raw_before = {path.name: path.read_bytes() for path in run.iterdir()}
+        old_rows, before = runtime_syslog_finalization_rows(leaf)
+        if fails_early:
+            assert len(old_rows) == 2 and [row[0] for row in before] == ["RAW_ONLY"] * 4
+            assert client.post(endpoint + "/stop", params=scope, headers=headers).status_code == 503
+            assert runtime_syslog_finalization_rows(leaf) == (old_rows, before)
+        else:
+            assert len(old_rows) == 4 and [row[0] for row in before] == (
+                ["OBSERVED"] * 4 if failure == "after_commit" else ["OBSERVED"] * 2 + ["RAW_ONLY"] * 2
+            )
+            close_proof, = control.glob("syslog-runtime-*-closed.proof")
+            segment_proof, = control.glob("syslog-runtime-*-4.proof")
+            for proof in (close_proof, segment_proof):
+                original = proof.read_bytes()
+                try:
+                    value = json.loads(original)
+                    if proof == segment_proof:
+                        value["task_session_id"] += 999
+                    else:
+                        value["chain_sha256"] = "f" * 64
+                    proof.write_bytes(segment._canonical(value))
+                    assert client.post(endpoint + "/stop", params=scope, headers=headers).status_code == 503
+                    assert runtime_syslog_finalization_rows(leaf) == (old_rows, before)
+                finally:
+                    proof.write_bytes(original)
+            response = client.post(endpoint + "/stop", params=scope, headers=headers)
+            assert response.status_code == 200, response.text
+            assert response.json()["storage"]["closed"]
+            readback = client.get(endpoint + "/readback", params=scope, headers=headers).json()
+            assert readback["count"] == 4 and [row["message"] for row in readback["readback"]] == list("1234")
+            rows, after = runtime_syslog_finalization_rows(leaf)
+            assert rows == old_rows and [row[0] for row in after] == ["OBSERVED"] * 4
+            assert after[:2] == before[:2]
+            if failure == "after_commit":
+                assert after == before
+            assert client.post(endpoint + "/stop", params=scope, headers=headers).status_code == 200
+            assert runtime_syslog_finalization_rows(leaf) == (rows, after)
+        assert list((leaf / "raw" / "syslog").glob("run-*")) == [run]
+        assert {path.name: path.read_bytes() for path in run.iterdir()} == raw_before
+
+    if fails_early:
+        restarted = ProductRuntimeAdmission(owned._selection, owned._receipt, "b" * 32)
+        scope = {"site_id": str(restarted.enrollment.site_id), "launch_id": restarted.launch_id}
+        with catalog.open_v2_persistent_catalog(
+            restarted.enrollment, session_token=token, launch_id=restarted.launch_id, runtime_admission=restarted,
+            live_static_enrollment=restarted.live_static_enrollment,
+        ) as app, TestClient(app) as client:
+            if not client.get(endpoint + "/status", params=scope, headers=headers).json()["runtime_admission"]:
+                assert client.post("/api/v2/integer/runtime/local-source", params=scope, headers=headers,
+                                   json={"device_id": "11", "address_id": "22"}).status_code == 200
+            started = client.post(endpoint + "/reopen", params=scope, headers=headers)
+            assert started.status_code == 200, started.text
+            recovery = started.json()["finalization_recovery"]
+            assert recovery["state"] == "PARTIAL" and recovery["promoted_segments"] == 2
+            rows, after = runtime_syslog_finalization_rows(leaf)
+            assert rows == old_rows and [row[0] for row in after] == ["OBSERVED"] * 2 + ["RAW_ONLY"] * 2
+            assert client.post(endpoint + "/stop", params=scope, headers=headers).status_code == 200
 
 
 def test_runtime_syslog_high_water_streams_all_reserved_native_names(monkeypatch,tmp_path,enrolled):

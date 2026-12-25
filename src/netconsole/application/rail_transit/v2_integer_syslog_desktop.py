@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass
 import hashlib
 from heapq import nsmallest
 import json
+import sqlite3
 from threading import Event, Lock, RLock
 from typing import Callable
 
@@ -22,7 +23,8 @@ from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import (
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    NativeSyslogRawFinalization, finish_collection_task, finish_native_syslog_observed_batch, read_collection_task,
+    CollectionAdmission, NativeSyslogRawFinalization, finish_collection_task, finish_native_syslog_observed_batch,
+    read_collection_task, read_syslog_finalization_binding,
 )
 
 from netconsole.core.runtime_environment import runtime_mode
@@ -40,6 +42,8 @@ _REVISION_LENGTH = 64
 # Historical Facts stay in SQLite. Current-run readback is an explicitly
 # bounded diagnostic preview, never the full persisted History.
 _READBACK_PREVIEW_LIMIT = 128
+_FinalizationGroup = tuple[tuple[CollectionAdmission, RetainedSyslogSegment], ...]
+_FactsGroup = tuple[tuple[PublishedSyslogFact, ...], ...]
 
 
 def syslog_listener_revision(site_id: int, config: SyslogListenerConfig) -> str:
@@ -72,6 +76,7 @@ class NativeSyslogDesktopHandoff:
     project_after_close: bool = False
     before_listen: Callable[[_ReadOnlySite], None] | None = None
     retain_fixed_history_index: bool = True
+    verify_retained_close: Callable[[ClosedSyslogRawRun, _FinalizationGroup], None] | None = None
 
     def __post_init__(self) -> None:
         if type(self.raw) is not TrustedPersistentSyslogRawRun or not callable(self.retain):
@@ -82,6 +87,8 @@ class NativeSyslogDesktopHandoff:
             raise TypeError("invalid Syslog launch preflight")
         if self.before_listen is not None and not callable(self.before_listen):
             raise TypeError("invalid Syslog guarded listener preflight")
+        if self.verify_retained_close is not None and not callable(self.verify_retained_close):
+            raise TypeError("invalid Syslog retained close verifier")
         if type(self.project_after_close) is not bool or type(self.retain_fixed_history_index) is not bool:
             raise TypeError("invalid Syslog Facts projection or fixed History mode")
         ids = (self.static_file_id, self.history_file_id)
@@ -126,6 +133,7 @@ class _NativeRunHandoff:
         self._live_raw_lock = Lock()
         self._live_raw_preview: deque[dict[str, object]] = deque(maxlen=_LIVE_RAW_PREVIEW_LIMIT)
         self._live_raw_total = 0
+        self._pending_promotion: tuple[_FinalizationGroup, _FactsGroup] | None = None
 
     def begin(self):
         if self.used:
@@ -216,23 +224,56 @@ class _NativeRunHandoff:
                     # History is durable and independently cold-read before
                     # any Tasks OBSERVED promotion. Interruption still leaves
                     # a recoverable RAW_ONLY task with its committed Facts.
-                    if len(group)==1:
-                        observed_times=(self._promote_collection_task(group[0][0],group[0][1],len(facts_group[0])),)
-                    else:
-                        observed_times=self._promote_collection_group(tuple(
-                            (admission,segment,len(facts)) for (admission,segment),facts in zip(group,facts_group,strict=True)
-                        ))
-                    for (admission,segment),facts,observed in zip(group,facts_group,observed_times,strict=True):
-                        if self.approval.retain_fixed_history_index:
-                            self._collection_entries[admission.task_id] = (observed, admission, segment)
-                        self._facts_preview.extend(facts)
-                        self._facts_total += len(facts)
-                        self._collection_tasks[admission.task_id].update(
-                            state="COMPLETED", outcome="OBSERVED", fact_count=len(facts),
-                        )
+                    try:
+                        if len(group)==1:
+                            observed_times=(self._promote_collection_task(group[0][0],group[0][1],len(facts_group[0])),)
+                        else:
+                            observed_times=self._promote_collection_group(tuple(
+                                (admission,segment,len(facts)) for (admission,segment),facts in zip(group,facts_group,strict=True)
+                            ))
+                    except (OSError, RuntimeError, ValueError, sqlite3.DatabaseError):
+                        # An earlier failure can leave subsequent groups without Facts.
+                        # Only the final, fully published group can confirm this stop.
+                        if (self.approval.verify_retained_close is not None and start + len(group) == len(entries)
+                                and group[-1][1].slot.segment_id == self.closed.segments
+                                and len(group) == len(facts_group)
+                                and self._facts_total + sum(map(len, facts_group)) == self.closed.records
+                                and all(len(facts) == segment.seal.count
+                                        for (_, segment), facts in zip(group, facts_group, strict=True))):
+                            self._pending_promotion = (group, facts_group)
+                        raise
+                    self._record_promotion(group, facts_group, observed_times)
             except BaseException:
                 self.stop_failed = True
                 raise
+
+    def retry_finalization(self) -> bool:
+        pending = self._pending_promotion
+        if pending is None or self.writer is not None or self.closed is None or self.release_uncertain:
+            return False
+        entries, facts_group = pending
+        verify = self.approval.verify_retained_close
+        if verify is None:
+            return False
+        verify(self.closed, entries)
+        for (_, segment), expected in zip(entries, facts_group, strict=True):
+            if self.history(segment, publish=False) != expected:
+                raise ValueError("Syslog retry Facts differ from the original committed group")
+        observed_times = self._promote_collection_group(tuple(
+            (admission, segment, len(facts)) for (admission, segment), facts in zip(entries, facts_group, strict=True)
+        ), verify_retry=True)
+        self._record_promotion(entries, facts_group, observed_times)
+        self._pending_promotion = None
+        self.stop_failed = False
+        return True
+
+    def _record_promotion(self, group, facts_group, observed_times):
+        for (admission, segment), facts, observed in zip(group, facts_group, observed_times, strict=True):
+            if self.approval.retain_fixed_history_index:
+                self._collection_entries[admission.task_id] = (observed, admission, segment)
+            self._facts_preview.extend(facts)
+            self._facts_total += len(facts)
+            self._collection_tasks[admission.task_id].update(state="COMPLETED", outcome="OBSERVED", fact_count=len(facts))
 
     @contextmanager
     def _held_promotion_site(self):
@@ -253,14 +294,26 @@ class _NativeRunHandoff:
                     raise PermissionError("Syslog Tasks/History identities changed before completion")
                 yield site
 
-    def _promote_collection_group(self, entries):
+    def _promote_collection_group(self, entries, *, verify_retry=False):
         with self._held_promotion_site() as site:
-            return finish_native_syslog_observed_batch(site,tuple(
+            plans = tuple(
                 NativeSyslogRawFinalization(admission,count,segment.seal.receipt_sha256,segment.slot.raw_file_id,
                     segment.slot.receipt_file_id,
                     f"syslog/run-{segment.slot.scope.run_id}-session-{segment.slot.scope.session_id}-stream-{segment.slot.scope.raw_stream_id}/{segment.slot.segment_id}.raw")
                 for admission,segment,count in entries
-            ))
+            )
+            if verify_retry:
+                bindings = tuple(read_syslog_finalization_binding(
+                    site, locator=plan.raw_locator, fact_count=plan.fact_count, receipt_sha256=plan.raw_receipt_sha256,
+                ) for plan in plans)
+                if any((binding.task_id, binding.session_id, binding.raw_file_id, binding.receipt_file_id) != (
+                    plan.admission.task_id, plan.admission.session_id, plan.raw_file_id, plan.receipt_file_id,
+                ) for plan, binding in zip(plans, bindings, strict=True)):
+                    raise PermissionError("Syslog retry Tasks binding differs from retained segment")
+                if all(binding.outcome == "OBSERVED" for binding in bindings):
+                    # The initial transaction may have committed before its cold read failed.
+                    return tuple(binding.observed_at_ns for binding in bindings)
+            return finish_native_syslog_observed_batch(site, plans)
 
     def _promote_collection_task(self, admission, segment, fact_count: int) -> int:
         with self._held_promotion_site() as site:
@@ -491,6 +544,8 @@ class IntegerSyslogDesktopRuntime:
                     self._previous_stop_failure = loss
                     return False
                 return True
+            if self._shutdown_resources_released and self._native.stop_failed:
+                return self._native.retry_finalization()
             clean = not self._native.stop_failed and not self._ingress.loss_snapshot().get("failure_code")
             active = self._native.writer is not None
             try:
