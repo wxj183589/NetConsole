@@ -159,6 +159,82 @@ it('offers one explicit POST only for exact available scope, then refreshes true
   wrapper.unmount()
 })
 
+it.each(['failed', 'absent', 'old', 'zero', 'fresh'])(
+  'confirms LLDP Current after native completion with %s readback', async mode => {
+    mocks.runtimeOperations = ['switch-lldp']
+    mocks.canNative.mockReturnValue(true)
+    mocks.requestNative.mockResolvedValue({ status: 'observed' })
+    const previous = { ...observed, observed_at_ns: '100', items: [{ local_interface: 'OLD-PORT' }] }
+    const fresh = { ...observed, observed_at_ns: '101', items: [{ local_interface: 'NEW-PORT' }] }
+    let finish!: (page: SwitchLldpPage) => void
+    let reject!: (cause: Error) => void
+    mocks.getSwitchLldpPage.mockResolvedValueOnce(previous).mockReturnValueOnce(new Promise((resolve, fail) => {
+      finish = resolve; reject = fail
+    })).mockResolvedValue(fresh)
+    const wrapper = mount(Panel, { props: { ...props, refreshToken: 0 } })
+    await wrapper.get('select').setValue('12')
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === '采集一次 LLDP')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('本次采集已发布')
+    expect(wrapper.text()).not.toContain('OLD-PORT')
+    if (mode === 'failed') reject(new Error('Current unavailable'))
+    else finish(mode === 'absent' ? absent : mode === 'old' ? previous : mode === 'zero' ? { ...fresh, items: [] } : fresh)
+    await flushPromises()
+    if (mode === 'fresh' || mode === 'zero') {
+      expect(wrapper.text()).toContain('本次采集已发布')
+      if (mode === 'zero') expect(wrapper.text()).toContain('已验证：0 个邻居')
+      else expect(wrapper.text()).toContain('NEW-PORT')
+      // A batch refresh is a different operation and must retire this
+      // mounted panel's previous single-collection success banner.
+      mocks.getSwitchLldpPage.mockRejectedValueOnce(new Error('batch Current unavailable'))
+      await wrapper.setProps({ refreshToken: 1 })
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('本次采集已发布')
+    } else {
+      expect(wrapper.text()).not.toContain('本次采集已发布')
+      expect(wrapper.text()).toContain('当前 LLDP 读回未确认')
+      expect(wrapper.text()).toContain('不要重复采集')
+      const retry = wrapper.findAll('button').find(button => ['从首页重试', '刷新', '返回首页'].includes(button.text()))!
+      await retry.trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('本次采集已发布')
+      expect(wrapper.text()).toContain('NEW-PORT')
+    }
+    expect(mocks.requestNative).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  },
+)
+
+it.each(['device', 'address'])('discards pending LLDP readback after changing %s', async mode => {
+  mocks.runtimeOperations = ['switch-lldp']
+  mocks.canNative.mockReturnValue(true)
+  mocks.requestNative.mockResolvedValue({ status: 'observed' })
+  let finish!: (page: SwitchLldpPage) => void
+  mocks.getSwitchLldpPage.mockResolvedValueOnce({ ...observed, observed_at_ns: '100' })
+    .mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    .mockImplementation(scope => Promise.resolve({ ...absent, device_id: scope.deviceId, address_id: scope.addressId }))
+  const wrapper = mount(Panel, { props: { ...props, addresses: [
+    ...props.addresses, { address_id: 13, role: 'BACKUP', address: '192.0.2.13' },
+  ] } })
+  await wrapper.get('select').setValue('12')
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text() === '采集一次 LLDP')!.trigger('click')
+  await flushPromises()
+  if (mode === 'device') {
+    await wrapper.setProps({ deviceId: 10 })
+    await wrapper.get('select').setValue('12')
+  } else await wrapper.get('select').setValue('13')
+  finish({ ...observed, observed_at_ns: '101', items: [{ local_interface: 'DETACHED-PORT' }] })
+  await flushPromises()
+  expect(wrapper.text()).not.toContain('本次采集已发布')
+  expect(wrapper.text()).not.toContain('当前 LLDP 读回未确认')
+  expect(wrapper.text()).not.toContain('DETACHED-PORT')
+  expect(wrapper.text()).toContain('无当前 LLDP 观测记录')
+  expect(mocks.requestNative).toHaveBeenCalledTimes(1)
+  wrapper.unmount()
+})
+
 it('distinguishes Raw retained parse failure from a previous valid observation', async () => {
   mocks.getSwitchLldpCollectionStatus.mockResolvedValueOnce(availability(true))
   mocks.getSwitchLldpPage.mockResolvedValue(observed)
