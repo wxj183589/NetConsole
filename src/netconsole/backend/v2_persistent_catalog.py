@@ -815,6 +815,7 @@ def open_v2_persistent_catalog(
                     spool = build_enrolled_unattended_history_export(
                         runtime_admission, operation=operation, from_at=from_at, before_at=before_at,
                         device_id=_optional_id(device_id), address_id=_optional_id(address_id), targets=selected_targets,
+                        collection_id=_optional_id(collection_id),
                     )
                     if not site.active():
                         raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)

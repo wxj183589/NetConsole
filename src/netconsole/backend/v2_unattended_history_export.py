@@ -133,6 +133,7 @@ def build_v2_unattended_history_export(
     before_at: str,
     device_id: int | None,
     address_id: int | None,
+    collection_id: int | None = None,
     read_history: Callable,
     read_task: Callable,
     read_raw: Callable,
@@ -145,11 +146,13 @@ def build_v2_unattended_history_export(
     """
     if operation not in _OPERATIONS:
         raise ValueError("当前 V2 无人值守导出仅支持 Heartbeat 和 Syslog")
+    if collection_id is not None:
+        require_id(collection_id)
     start = _utc_ns(from_at)
     end = _utc_ns(before_at)
     if end <= start or end - start > 31 * 86_400 * 1_000_000_000:
         raise ValueError("导出时间范围必须为非空且不超过 31 天的半开区间")
-    if operation == "SYSLOG" and (device_id is not None or address_id is not None):
+    if operation == "SYSLOG" and (device_id is not None or address_id is not None or collection_id is not None):
         raise ValueError("Syslog V2 导出不接受设备或地址筛选")
     if operation == "HEARTBEAT" and (device_id is None or address_id is None):
         raise ValueError("Heartbeat V2 导出必须指定整数设备和管理地址")
@@ -159,6 +162,7 @@ def build_v2_unattended_history_export(
         operation=operation,
         device_id=device_id,
         address_id=address_id,
+        **({"collection_id": collection_id} if collection_id is not None else {}),
         after_observed_at_ns=start,
         before_observed_at_ns=end,
         limit=_MAX_ROWS,
@@ -206,6 +210,7 @@ def build_v2_unattended_history_export(
         "evidence": "V2_TASKS_HISTORY_RAW_FACTS_RECONCILED",
         "site_id": str(site.site_id),
         "operation": operation,
+        **({"collection_id": collection_id} if collection_id is not None else {}),
         "interval": {"from": from_at, "before": before_at, "end_inclusive": False},
         "items": items,
     }
@@ -227,7 +232,7 @@ def iter_enrolled_export(spool):
         spool.close()
 
 
-def build_enrolled_unattended_history_export(runtime, *, operation, from_at, before_at, device_id=None, address_id=None, targets=None):
+def build_enrolled_unattended_history_export(runtime, *, operation, from_at, before_at, device_id=None, address_id=None, collection_id=None, targets=None):
     """Build an atomic-to-caller receipt-time export in a temporary disk spool.
 
     Only committed Facts in the exact half-open interval are enumerated. The
@@ -256,11 +261,13 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
         raise PermissionError("exact enrolled runtime export required")
     if operation not in _ENROLLED_OPERATIONS:
         raise ValueError("当前 V2 无人值守导出不支持该 operation")
+    if collection_id is not None:
+        require_id(collection_id)
     start_text, end_text = history_utc_millis(from_at), history_utc_millis(before_at)
     start, end = history_epoch_millis(start_text)*1_000_000, history_epoch_millis(end_text)*1_000_000
     if not 0 <= start < end <= (1<<63)-1 or end-start > 31*86_400*10**9:
         raise ValueError("导出时间范围必须为非空且不超过 31 天的半开区间")
-    if operation == "SYSLOG" and (device_id is not None or address_id is not None or targets is not None):
+    if operation == "SYSLOG" and (device_id is not None or address_id is not None or targets is not None or collection_id is not None):
         raise ValueError("Syslog V2 导出仅接受明确的整站范围，不接受设备或地址筛选")
     combined = operation == "PROBE_COMBINED"
     probe_kinds = ("QUICK_PING", "HEARTBEAT") if combined else (operation,)
@@ -463,6 +470,7 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                         after_observed_at_ns=start if history_cursor is None else history_cursor[0],
                         before_observed_at_ns=end, limit=_ENROLLED_PAGE,
                         after_task_id=None if history_cursor is None else history_cursor[1],
+                        collection_id=collection_id,
                     )
                     candidates.extend(page)
                     if len(page) < _ENROLLED_PAGE:
