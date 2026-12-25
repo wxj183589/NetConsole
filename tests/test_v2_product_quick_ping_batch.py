@@ -17,7 +17,7 @@ from netconsole.application.rail_transit import (
 )
 from netconsole.backend import electron_integer_quick_ping as desktop
 from netconsole.backend import v2_persistent_catalog as catalog
-from netconsole.backend.v2_product_quick_ping_batch import ProductQuickPingBatch
+from netconsole.backend.v2_product_quick_ping_batch import ProductQuickPingBatch, _TargetOutcome
 from test_v2_persistent_collector_lease import enrolled as enrolled
 from test_v2_product_heartbeat_approval import _wait
 from test_v2_product_runtime_heartbeat import runtime_site_fixture
@@ -208,3 +208,44 @@ def test_batch_continues_after_one_scheduler_admission_rejection(monkeypatch):
     assert result["status"] == "partial"
     assert result["items"][0]["reason"] == "ADMISSION_REJECTED"
     assert result["items"][1]["state"] == "NOT_STARTED"
+
+
+@pytest.mark.parametrize("blocked_by", ["task-readback", "scheduler-release"])
+def test_parked_quick_ping_release_requires_both_proofs_and_is_retryable(blocked_by):
+    batch = object.__new__(ProductQuickPingBatch)
+    batch._runtime = type("Runtime", (), {"enrollment": type("Enrollment", (), {"site_id": 8})()})()
+    batch._lock = Lock()
+    batch._drain_lock = Lock()
+    batch._running = False
+    batch._state = "DRAIN_UNCONFIRMED"
+    row = _TargetOutcome(11, 22, task_id=33, session_id=44)
+    class Application:
+        def release_after_confirmed_exit(self):
+            return application_release["value"]
+
+    application = Application()
+    batch._active = {(11, 22): (application, row)}
+    batch._scheduler = type("Scheduler", (), {
+        "owns_job": lambda self, job, token: False,
+        "owns_parked_device": lambda self, key, owner: True,
+    })()
+    release_calls = []
+    unblock = Event()
+    def release_parked(key, owner):
+        release_calls.append((key, owner))
+        return unblock.is_set()
+    batch._scheduler.release_parked_device = release_parked
+    batch._stop = Event()
+    batch._lease_active = lambda: True
+    application_release = {"value": True}
+    readback = {"value": blocked_by != "task-readback"}
+    batch._record_persisted = lambda _application, _row: "PREPARATION_ABANDONED" if readback["value"] else None
+
+    assert batch.shutdown_drained() is False
+    assert batch.busy and row.state == "NOT_STARTED"
+    assert len(release_calls) == 0 if blocked_by == "task-readback" else len(release_calls) == 1
+    unblock.set()
+    readback["value"] = True
+    assert batch.shutdown_drained() is True
+    assert not batch.busy and row.state == "FAILED_UNCONFIRMED"
+    assert batch.shutdown_drained() is True

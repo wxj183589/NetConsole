@@ -143,18 +143,9 @@ class ProductQuickPingBatch:
             try:application.request_stop()
             except Exception:self._update(row,reason="STOP_REQUEST_UNCONFIRMED")
             self._scheduler.cancel_owned(job,row)
-            # Only a parked exact application, whose scheduled worker has
-            # returned, may be released outside its ordinary capture finally.
-            if not self._scheduler.owns_job(job,row) and self._drain_lock.acquire(blocking=False):
+            if self._drain_lock.acquire(blocking=False):
                 try:
-                    device_key=f"{self._runtime.enrollment.site_id}:{row.device_id}"
-                    if self._scheduler.owns_parked_device(device_key,application) and application.release_after_confirmed_exit():
-                        persisted=self._record_persisted(application,row)
-                        if persisted is not None and self._scheduler.release_parked_device(device_key,application):
-                            with self._lock:
-                                if self._active.get(key)==(application,row):self._active.pop(key,None)
-                                row.state,row.reason="FAILED_UNCONFIRMED","DRAIN_CONFIRMED_AFTER_FAILURE"
-                                if not self._active and not self._running and self._state=="DRAIN_UNCONFIRMED":self._state="PARTIAL"
+                    self._try_release_parked(key, application, row, settled_state="PARTIAL")
                 finally:self._drain_lock.release()
         with self._lock:
             current=self._active.get(key)
@@ -200,6 +191,31 @@ class ProductQuickPingBatch:
             self._closed = True
         self.request_stop()
 
+    def _try_release_parked(self, key, application, row, *, settled_state):
+        """Keep the exact recovery owner until its Task and scheduler release are verified."""
+        site_id = self._runtime.enrollment.site_id
+        job = catalog_collection_job_id("QUICK_PING", site_id, row.device_id)
+        device_key = f"{site_id}:{row.device_id}"
+        with self._lock:
+            if self._active.get(key) != (application, row):
+                return
+        if self._scheduler.owns_job(job, row) or not self._scheduler.owns_parked_device(device_key, application):
+            return
+        try:
+            if application.release_after_confirmed_exit() is not True:
+                return
+        except Exception:
+            return
+        if self._record_persisted(application, row) is None:
+            return
+        if self._scheduler.release_parked_device(device_key, application) is not True:
+            return
+        with self._lock:
+            self._active.pop(key)
+            row.state, row.reason = "FAILED_UNCONFIRMED", "DRAIN_CONFIRMED_AFTER_FAILURE"
+            if not self._active and not self._running and self._state == "DRAIN_UNCONFIRMED":
+                self._state = settled_state
+
     def shutdown_drained(self):
         if not self._drain_lock.acquire(blocking=False):
             return False
@@ -209,22 +225,8 @@ class ProductQuickPingBatch:
                     return False
                 active = tuple(self._active.items())
             for key, (application, row) in active:
-                try:
-                    if not application.release_after_confirmed_exit():
-                        continue
-                except Exception:
-                    continue
-                self._record_persisted(application, row)
-                self._scheduler.release_parked_device(f"{self._runtime.enrollment.site_id}:{row.device_id}", application)
-                with self._lock:
-                    self._active.pop(key, None)
-                    row.state, row.reason = "FAILED_UNCONFIRMED", "DRAIN_CONFIRMED_AFTER_FAILURE"
-            with self._lock:
-                if self._active:
-                    return False
-                if active:
-                    self._state = "FAILED"
-                return True
+                self._try_release_parked(key, application, row, settled_state="FAILED")
+            return not self.busy
         finally:
             self._drain_lock.release()
 
