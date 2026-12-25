@@ -102,6 +102,9 @@ async function saveOrganization(){
     const refreshed=await getRailBaseData(current)
     if(scope.value!==current||!matches(current))return
     verify(current,refreshed)
+    const renamed=('kind' in row?refreshed.homes:refreshed.stations).filter(item=>identity(item.org_id)===identity(row.org_id))
+    if(renamed.length!==1||renamed[0].name!==name||identity(renamed[0].parent_org_id)!==identity(row.parent_org_id)
+      ||('kind' in row&&(!('kind' in renamed[0])||renamed[0].kind!==row.kind)))throw Error('基础组织修改结果未核实，请刷新后确认。')
     data.value=refreshed;editingOrg.value=undefined;organizationName.value='';notice.value='基础组织已修改并重新读取'
   }catch(cause){if(scope.value===current&&matches(current))error.value=String(cause)}
   finally{if(scope.value===current)busy.value=false}
@@ -119,6 +122,7 @@ async function retireOrganization(row:RailBaseData['stations'][number]|RailBaseD
     const refreshed=await getRailBaseData(current)
     if(scope.value!==current||!matches(current))return
     verify(current,refreshed)
+    if([...refreshed.stations,...refreshed.homes].some(item=>identity(item.org_id)===identity(row.org_id)))throw Error('基础组织退役结果未核实，请刷新后确认。')
     data.value=refreshed;notice.value='基础组织已安全退役并重新读取'
   }catch(cause){if(scope.value===current&&matches(current))error.value=String(cause)}
   finally{if(scope.value===current)busy.value=false}
