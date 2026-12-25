@@ -510,6 +510,9 @@ def test_formal_collection_history_http_composite_cursor_is_exact_and_closed_sco
             "observed_at_ns": first[-1]["observed_at_ns"],
             "task_id": first[-1]["task_id"],
         }
+        exact = client.get(endpoint, params=scope | {"collection_id": first[0]["session_id"]}, headers=headers)
+        assert exact.status_code == 200
+        assert [item["task_id"] for item in exact.json()["items"]] == [first[0]["task_id"]]
         cursor = {**scope, "after_observed_at_ns":first[-1]["observed_at_ns"], "after_task_id":first[-1]["task_id"]}
         response = client.get(endpoint, params=cursor, headers=headers)
         assert response.status_code == 200
