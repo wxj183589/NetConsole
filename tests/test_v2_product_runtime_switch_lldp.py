@@ -25,6 +25,112 @@ from test_v2_product_runtime_optical import ordinary  # noqa: F401
 from test_v2_persistent_switch_lldp import _HEADER, _ROW, _END
 
 
+@pytest.mark.parametrize("profile_state", ["missing", "replaced"])
+@pytest.mark.parametrize("damage", ["raw_missing", "raw_changed", "projection_changed", "digest_changed"])
+def test_native_lldp_pages_keep_original_proof_after_profile_loss(ordinary, monkeypatch, profile_state, damage):  # noqa: F811
+    from fastapi import FastAPI
+    from netconsole.backend.desktop_session import DesktopSessionMiddleware
+    from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
+    from netconsole.backend.v2_persistent_switch_lldp import install_persistent_switch_lldp_route
+
+    f = ordinary
+    site = f.site
+    device = site.register_device("Original LLDP switch", kind="switch")
+    address = site.register_management_address(device, "BACKUP", "192.0.2.82")
+    write_device_metadata(site, device, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
+    for module in (raw, fixed):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", admission.pin_persistent_windows_root)
+        monkeypatch.setattr(module, "_reserve_persistent_v2_collector", admission._reserve_persistent_v2_collector)
+    monkeypatch.setattr(raw, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    original = raw._publish_approved_empty_pair
+    monkeypatch.setattr(raw, "_publish_approved_empty_pair",
+        lambda *a, **kw: original(*a, **kw, write_and_flush=lambda p, b: p.write_bytes(b)))
+    payload = _HEADER + _ROW + _ROW.replace(b"GE1/0/1", b"GE1/0/3").replace(b"NEIGHBOR", b"SECOND__") + _END
+    calls = []
+    class Host:
+        host = "192.0.2.82"
+        def send_command_timing(self, command, **kwargs):
+            calls.append(command)
+            return payload.decode()
+    @contextmanager
+    def session(slot, *, credential_provider, **kwargs):
+        assert slot.approved_address == Host.host and credential_provider(slot).slot == slot
+        yield Host()
+    monkeypatch.setattr(fixed, "open_native_switch_ssh_session", session)
+    budget = ResourceBudget()
+    def new_owner(runtime):
+        return ProductRuntimeSwitchLldpCoordinator(runtime, "SWITCH_LLDP", budget=budget,
+            sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
+    def app_for(runtime, owner, scheduler):
+        app = FastAPI()
+        app.add_middleware(DesktopSessionMiddleware, token="b" * 32)
+        view = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
+        install_persistent_switch_lldp_route(app, view, runtime.launch_id, runtime_owner=owner, scheduler=scheduler)
+        return app
+    path = "/api/v2/integer/catalog/switch-lldp"
+    headers = {DESKTOP_SESSION_HEADER: "b" * 32}
+    params = {"site_id": str(site.site_id), "requested_launch_id": f.launch,
+              "device_id": str(device), "address_id": str(address)}
+    owner = new_owner(f.runtime)
+    selected = owner.prepare(device, address, "b" * 32)
+    owner.provide("b" * 32, selected, 22, "fixture", "synthetic")
+    with open_catalog_collection_scheduler() as scheduler, TestClient(app_for(f.runtime, owner, scheduler)) as client:
+        result = client.post(path + "/collect", params=params, headers=headers | {"x-netconsole-switch-request": "b" * 32})
+        assert result.status_code == 200 and result.json()["status"] == "observed", result.text
+        proof = owner.read_collection_evidence(int(result.json()["task_id"]))
+        assert proof.payload == payload and proof.item.fact_count == 2
+    owner.request_shutdown()
+    assert owner.shutdown_drained
+    f.profile_path.unlink()
+    restart = admission.ProductRuntimeAdmission(f.runtime._selection, f.runtime._receipt, "c" * 32)
+    assert restart.local_source_state() == "SETUP_REQUIRED"
+    if profile_state == "replaced":
+        restart.register_local_source(device, address)
+        assert restart.resolve_target(device, address).source_id != proof.item.source_id
+    query = params | {"requested_launch_id": restart.launch_id, "limit": "1"}
+    with open_catalog_collection_scheduler() as scheduler, TestClient(app_for(restart, new_owner(restart), scheduler)) as client:
+        before = {p: p.read_bytes() for p in site.directory.rglob("*") if p.is_file()}
+        first = client.get(path, params=query, headers=headers)
+        assert first.status_code == 200, first.text
+        assert first.json()["items"][0]["neighbor_sysname"] == "NEIGHBOR"
+        cursor = first.json()["next_cursor"]
+        second = client.get(path, params=query | {"cursor": cursor}, headers=headers)
+        assert second.status_code == 200 and second.json()["items"][0]["neighbor_sysname"] == "SECOND__", second.text
+        assert all(p.read_bytes() == content for p, content in before.items())
+        raw_path = site.directory / "raw" / proof.item.raw_locator
+        original_raw = raw_path.read_bytes()
+        with closing(site._open("dynamic")) as db:
+            digest, neighbors = db.execute("SELECT evidence,neighbors_json FROM switch_lldp_current WHERE device_id=? AND address_id=?",
+                (device, address)).fetchone()
+        if damage == "raw_missing":
+            raw_path.unlink()
+        elif damage == "raw_changed":
+            raw_path.write_bytes(original_raw.replace(b"NEIGHBOR", b"OTHER___"))
+        else:
+            changed = json.loads(neighbors)
+            # Corrupt only the second page; reading the first page must also
+            # prove the complete native observation rather than a partial view.
+            changed[1]["neighbor_sysname"] = "UNOBSERVED"
+            with closing(site._open("dynamic", writable=True)) as db, db:
+                db.execute("UPDATE switch_lldp_current SET evidence=?,neighbors_json=? WHERE device_id=? AND address_id=?",
+                    ("0" * 64 if damage == "digest_changed" else digest,
+                     neighbors if damage == "digest_changed" else json.dumps(changed, sort_keys=True, separators=(",", ":")), device, address))
+        try:
+            response = client.get(path, params=query, headers=headers)
+            assert response.status_code == 503, response.text
+            if damage != "digest_changed":
+                assert client.get(path, params=query | {"cursor": cursor}, headers=headers).status_code == 503
+        finally:
+            if damage.startswith("raw_"):
+                raw_path.write_bytes(original_raw)
+            else:
+                with closing(site._open("dynamic", writable=True)) as db, db:
+                    db.execute("UPDATE switch_lldp_current SET evidence=?,neighbors_json=? WHERE device_id=? AND address_id=?",
+                        (digest, neighbors, device, address))
+        assert client.get(path, params=query, headers=headers).json() == first.json()
+    assert len(calls) == 1
+
+
 @pytest.mark.parametrize("vendor", ["H3C", "ZTE"])
 def test_ordinary_lldp_selected_address_raw_current_readback_and_cancel(ordinary, monkeypatch, vendor):
     f = ordinary
