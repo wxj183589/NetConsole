@@ -27,6 +27,14 @@ def _database(path: Path, schema: str) -> None:
         connection.executescript(schema)
 
 
+def _v2_database(path: Path, *, site_id: int, domain: str, version: int = 3) -> None:
+    _database(
+        path,
+        "CREATE TABLE site_meta (site_id INTEGER NOT NULL, domain TEXT NOT NULL, version INTEGER NOT NULL);"
+        f" INSERT INTO site_meta VALUES ({site_id}, '{domain}', {version});",
+    )
+
+
 def _hash(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -122,6 +130,52 @@ def test_inventory_reports_missing_v2_database_instead_of_guessing_a_target(
     assert product["target_contract"]["four_databases_present"] is False
     assert report["summary"]["legacy_history_source_tables"] == ["device_facts_history", "task_events"]
     assert report["summary"]["v2_database_status_counts"] == {"PASS": 3, "MISSING": 1}
+
+
+def test_inventory_accepts_only_matching_v2_four_database_identity(tmp_path: Path) -> None:
+    v1 = tmp_path / "v1"
+    v2 = tmp_path / "v2"
+    _database(
+        v1 / "sites" / "s" / "db" / "devices.db",
+        "CREATE TABLE device_facts_history (id INTEGER PRIMARY KEY);",
+    )
+    _database(v1 / "sites" / "s" / "db" / "tasks.db", "CREATE TABLE task_events (id INTEGER PRIMARY KEY);")
+    site = v2 / "42"
+    for name in ("static.sqlite3", "dynamic.sqlite3", "tasks.sqlite3", "history.sqlite3"):
+        _v2_database(site / name, site_id=42, domain=Path(name).stem)
+    with closing(sqlite3.connect(site / "history.sqlite3")) as connection, connection:
+        connection.execute("CREATE TABLE collection_history_index (task_id TEXT)")
+
+    product = inventory_v1_v2_history(v1, v2)["v2_sites"][0]
+    assert product["target_contract"]["four_database_identity_valid"] is True
+    assert product["identity_mismatches"] == []
+    assert all(item["identity"]["status"] == "PASS" for item in product["databases"].values())
+
+
+@pytest.mark.parametrize(
+    ("database", "site_id", "domain", "version"),
+    [
+        ("static.sqlite3", 7, "dynamic", 3),
+        ("tasks.sqlite3", 7, "tasks", 2),
+    ],
+)
+def test_inventory_rejects_swapped_or_old_v2_database_identity(
+    tmp_path: Path, database: str, site_id: int, domain: str, version: int,
+) -> None:
+    v1 = tmp_path / "v1"
+    v2 = tmp_path / "v2"
+    _database(v1 / "sites" / "s" / "db" / "devices.db", "CREATE TABLE device_facts_history (id INTEGER PRIMARY KEY);")
+    _database(v1 / "sites" / "s" / "db" / "tasks.db", "CREATE TABLE task_events (id INTEGER PRIMARY KEY);")
+    site = v2 / "7"
+    for name in ("static.sqlite3", "dynamic.sqlite3", "tasks.sqlite3", "history.sqlite3"):
+        metadata = (site_id, domain, version) if name == database else (7, Path(name).stem, 3)
+        _v2_database(site / name, site_id=metadata[0], domain=metadata[1], version=metadata[2])
+
+    product = inventory_v1_v2_history(v1, v2)["v2_sites"][0]
+    assert product["target_contract"]["four_databases_present"] is True
+    assert product["target_contract"]["four_database_identity_valid"] is False
+    assert product["identity_mismatches"] == [database]
+    assert product["databases"][database]["identity"]["status"] == "MISMATCH"
 
 
 @pytest.fixture
