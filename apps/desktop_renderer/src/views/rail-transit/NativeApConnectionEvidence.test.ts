@@ -30,7 +30,7 @@ function row(sha:string,second=false):ApConnectionEvent{
 }
 const header={model:'netconsole-v2-ap-connection-events',schema_version:1,site_id:8,launch_id:target.launchId,device_id:11,address_id:22,current_catalog_role:'BACKUP',source_id:null,generation_id:null,
   received_from_ns:from,received_before_ns:before,time_basis:'ORIGINAL_RECEIVED_NS_BEFORE_EXCLUSIVE',evidence:'MAPPED_COMMITTED_TASKS_RAW_FACTS_RECONCILED',
-  coverage:'COMMITTED_MAPPED_CLOSED_SYSLOG_ROWS_ONLY_RAW_ONLY_UNMAPPED_OR_MISSING_NOT_ENUMERATED',projection:'REPORTED_WMESH_EVENTS_ONLY_NOT_CONNECTION_STATE',
+  coverage:'COMMITTED_MAPPED_CLOSED_SYSLOG_ROWS_ONLY_RAW_ONLY_UNMAPPED_OR_MISSING_NOT_ENUMERATED',projection:'REPORTED_WMESH_AND_APMGR_EVENTS_ONLY_NOT_CONNECTION_STATE',
   cursor_scope:'SCANNED_MAPPED_SYSLOG_ROWS_NOT_RETURNED_EVENTS',scan_limit:32}
 const stubs={ElButton:{props:['disabled'],template:'<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>'}}
 it.each([
@@ -50,6 +50,8 @@ it.each([
   {reported_event_type:'APMGR_AP_CREATED',event_kind:null},
   {reported_event_type:'APMGR_AP_ONLINE',event_kind:'AP_OFFLINE'},
   {reported_event_type:'APMGR_AP_OFFLINE',event_kind:'AP_OFFLINE',evidence_state:'PARTIAL'},
+  {reported_event_type:'APMGR_AP_ONLINE',event_kind:'AP_ONLINE',ap_reported_state:'IDLE'},
+  {reported_event_type:'APMGR_AP_OFFLINE',event_kind:'AP_OFFLINE',ap_reported_state:'RUN'},
 ] as const)('rejects an invalid or inconsistent APMGR event from the API contract',async(change)=>{
   m.api.mockResolvedValue({...header,items:[{...row('a'.repeat(64)),...change}],scanned_count:1,has_more:false,next_cursor:null})
   await expect(readApConnectionEvents(target,{signal:new AbortController().signal})).rejects.toThrow('AP 连接事件证据范围或语义无效')
