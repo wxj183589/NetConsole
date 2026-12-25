@@ -359,6 +359,7 @@ const en: Record<string, string> = {
   'ground.history.syslog_raw': 'Raw Syslog files',
   'ground.history.syslog_parsed': 'Parsed Syslog',
   'ground.history.syslog_source_port': 'Actual source port',
+  'ground.history.syslog_reported_time': 'Reported device time text',
   'ground.history.ac_snapshot': 'AC snapshot',
   'ground.history.deep': 'Deep collection',
   'ground.history.timeline': 'Timeline',

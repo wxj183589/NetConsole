@@ -716,12 +716,14 @@ function formatNs(value: string) {
 }
 function syslogRowKey(row: MappedSyslogFact) { return syslogObservationKey(row) }
 const syslogSourcePortLabel = t('ground.history.syslog_source_port', '实际来源端口')
+const syslogReportedTimeLabel = t('ground.history.syslog_reported_time', '设备自报时间原文')
 const syslogColumns: NcTableColumn<MappedSyslogFact>[] = [
   { key: 'received_ns', label: '接收时间 (UTC+8)', valueType: 'datetime', displayValue: row => formatNs(row.received_ns) },
   { key: 'source_ip', label: '实际来源 IP', valueType: 'ip' },
   { key: 'source_port', label: syslogSourcePortLabel, valueType: 'number' },
   { key: 'transport', label: '协议' },
   { key: 'origin', label: '采集来源', displayValue: row => row.origin === 'MACHINE_RETURN' ? '其他电脑回传' : row.origin === 'NATIVE_CAPTURE' ? '本机原生采集' : '已保存事实' },
+  { key: 'reported_time_text', label: syslogReportedTimeLabel, showOverflowTooltip: true },
   { key: 'device_time_with_offset', label: '设备时间（原偏移）', displayValue: row => row.device_time_with_offset ?? '未确认' },
   { key: 'parse_state', label: '解析状态', displayValue: row => row.parse_state === 'PARSED' ? '已解析' : '未解释' },
   { key: 'message', label: '消息', valueType: 'description', showOverflowTooltip: true, displayValue: row => row.message ?? '未解析消息' },
@@ -778,10 +780,10 @@ async function copyCurrentPage() {
   const commonHeaders = ['当前目录设备', '当前目录地址（不代表历史地址）', '证据']
   let text: string
   try {
-    text = syslog ? historyPageClipboard([...commonHeaders, '接收时间（UTC+8）', '实际来源 IP', syslogSourcePortLabel, '协议', '设备时间（原偏移）', '解析状态', '消息'],
+    text = syslog ? historyPageClipboard([...commonHeaders, '接收时间（UTC+8）', '实际来源 IP', syslogSourcePortLabel, '协议', syslogReportedTimeLabel, '设备时间（原偏移）', '解析状态', '消息'],
       visibleSyslogItems.value.map(row => [device, catalogAddress,
         syslog.evidence === 'MANIFEST_BOUND_COMMITTED_FACTS' ? '整站副本已提交事实（仅保存映射）' : syslog.evidence === 'ENROLLED_TASKS_RAW_FACTS_RECONCILED' ? '原始日志、任务及已提交事实对账' : '独立批准的单个已关段',
-        formatNs(row.received_ns), row.source_ip, row.source_port, row.transport, row.device_time_with_offset, row.parse_state, row.message]))
+        formatNs(row.received_ns), row.source_ip, row.source_port, row.transport, row.reported_time_text, row.device_time_with_offset, row.parse_state, row.message]))
       : historyPageClipboard([...commonHeaders, '接收时间（UTC+8）', '来源', '地址角色'],
         visibleHistoryItems.value.map(row => [device, catalogAddress, '仅已提交事实索引', format(row.received_at), requested.kind === 'QUICK_PING' ? '快速 Ping' : 'Heartbeat', addressLabel(row.role)]))
   } catch { copyNotice.value = '当前页无法完整复制，未改变剪贴板。'; return }

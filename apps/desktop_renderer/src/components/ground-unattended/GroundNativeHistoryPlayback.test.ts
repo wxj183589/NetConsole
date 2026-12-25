@@ -1501,7 +1501,11 @@ it('opens the same actual timeline player directly for the ordinary selected add
   wrapper.unmount()
 })
 
-it('queries exact Syslog keyword/protocol across pages and disables broader export until filters cleared',async()=>{
+it.each([
+  {format:'rfc3164', reported_time_text:'Dec 21 10:20:30', device_time_with_offset:null, parse_state:'PARSED'},
+  {format:'rfc5424', reported_time_text:'2026-12-21T10:20:30+08:00', device_time_with_offset:'2026-12-21T10:20:30+08:00', parse_state:'PARSED'},
+  {format:null, reported_time_text:null, device_time_with_offset:null, parse_state:'UNINTERPRETED'},
+])('queries exact Syslog keyword/protocol across pages and keeps $format source evidence in the copied page',async(clock)=>{
   mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,enrolled_history_read:true})
   const wrapper=open(true);await flushPromises()
   const choose=(label:string)=>wrapper.findAllComponents({name:'ElSelect'}).find(w=>w.attributes('aria-label')===label)!
@@ -1517,12 +1521,16 @@ it('queries exact Syslog keyword/protocol across pages and disables broader expo
   const fact={...cursor,run_id:'7',segment_id:'1',transport:'TCP',source_ip:'10.0.0.3',source_port:45141,
     parse_state:'PARSED',format:'rfc3164',priority:13,message:'error%first',reported_time_text:null,device_time_with_offset:null,device_id:'17',address_id:'13',mapping_state:'MAPPED'}
   const first={evidence:'ENROLLED_TASKS_RAW_FACTS_RECONCILED',filter:{transport:'TCP',keyword:'error%'},items:[fact],has_more:true,next_cursor:cursor}
-  mocks.enrolledSyslog.mockResolvedValueOnce(first).mockResolvedValueOnce({...first,items:[{...fact,sequence:'2',source_port:45142,message:'error%second'}],has_more:false,next_cursor:null})
+  mocks.enrolledSyslog.mockResolvedValueOnce(first).mockResolvedValueOnce({...first,items:[{...fact,...clock,sequence:'2',source_port:45142,message:'error%second'}],has_more:false,next_cursor:null})
   await wrapper.findAll('button').find(w=>w.text()==='查询回放')!.trigger('click');await flushPromises()
   expect(mocks.enrolledSyslog).toHaveBeenCalledWith(expect.objectContaining({transport:'TCP',keyword:'error%',deviceId:'17',addressId:'13'}),expect.any(Object))
   expect(wrapper.get('[data-testid="syslog-history-active-filter"]').text()).toContain('error%')
   const table=wrapper.findAllComponents({name:'NcDataTable'}).find(item=>item.props('tableId')==='ground-native-syslog')!
-  expect(table.props('columns')).toEqual(expect.arrayContaining([expect.objectContaining({key:'source_port',label:'实际来源端口'})]))
+  expect(table.props('columns')).toEqual(expect.arrayContaining([
+    expect.objectContaining({key:'source_port',label:'实际来源端口'}),
+    expect.objectContaining({key:'reported_time_text',label:'设备自报时间原文'}),
+    expect.objectContaining({key:'device_time_with_offset',label:'设备时间（原偏移）'}),
+  ]))
   await wrapper.findAll('button').find(w=>w.text()==='下一页')!.trigger('click');await flushPromises()
   expect(mocks.enrolledSyslog).toHaveBeenLastCalledWith(expect.objectContaining({transport:'TCP',keyword:'error%'}),expect.objectContaining({after:cursor}))
   expect(wrapper.text()).toContain('第 2 页')
@@ -1532,6 +1540,9 @@ it('queries exact Syslog keyword/protocol across pages and disables broader expo
   const portColumn=header!.indexOf('实际来源端口')
   expect(portColumn).toBeGreaterThanOrEqual(0)
   expect(record?.[portColumn]).toBe('45142')
+  expect(record?.[header!.indexOf('设备自报时间原文')]).toBe(clock.reported_time_text??'')
+  expect(record?.[header!.indexOf('设备时间（原偏移）')]).toBe(clock.device_time_with_offset??'')
+  expect(record?.[header!.indexOf('接收时间（UTC+8）')]).toMatch(/2026-12-21/)
   expect(copied).not.toContain('45141')
   expect(wrapper.findAll('button').find(w=>w.text()==='下一页')!.attributes('disabled')).toBeDefined()
   await wrapper.findAll('button').find(w=>w.text()==='清除日志筛选')!.trigger('click');await flushPromises()
