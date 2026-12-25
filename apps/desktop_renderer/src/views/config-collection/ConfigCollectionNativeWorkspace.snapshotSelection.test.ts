@@ -128,6 +128,19 @@ it('does not open an incomplete observed history row',async()=>{
     expect(m.content).not.toHaveBeenCalled()
   }finally{wrapper.unmount()}
 })
+it('does not use an incomplete observed history row for comparison',async()=>{
+  const {wrapper,rows,choose}=open()
+  try{
+    await flushPromises();await choose();await flushPromises()
+    rows()[0]!.fact_count=1
+    await flushPromises()
+    const left=wrapper.findAll('button').find(button=>button.text()==='设为左侧')!
+    expect(left.attributes('disabled')).toBe('')
+    await left.trigger('click');await flushPromises()
+    expect(wrapper.get('[data-testid="left-snapshot-choice"]').text()).toContain('尚未选择')
+    expect(m.compare).not.toHaveBeenCalled()
+  }finally{wrapper.unmount()}
+})
 it.each(['cancelled','failed','exists','rejected'] as const)('reports history save %s truthfully',async status=>{
   const {wrapper,click,choose}=open()
   try{
