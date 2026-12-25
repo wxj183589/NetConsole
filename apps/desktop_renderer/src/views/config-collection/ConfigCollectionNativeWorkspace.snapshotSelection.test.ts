@@ -116,6 +116,18 @@ it.each(['running','saved'] as const)('downloads complete history %s TXT without
     await choose(configType==='saved'?'1':'2');expect(wrapper.text()).not.toContain('配置证据已保存到选择的本机文件')
   }finally{wrapper.unmount()}
 })
+it('does not open an incomplete observed history row',async()=>{
+  const {wrapper,rows,choose}=open()
+  try{
+    await flushPromises();await choose();await flushPromises()
+    rows()[0]!.fact_count=1
+    await flushPromises()
+    const view=wrapper.findAll('button').find(button=>button.text()==='查看')!
+    expect(view.attributes('disabled')).toBe('')
+    await view.trigger('click');await flushPromises()
+    expect(m.content).not.toHaveBeenCalled()
+  }finally{wrapper.unmount()}
+})
 it.each(['cancelled','failed','exists','rejected'] as const)('reports history save %s truthfully',async status=>{
   const {wrapper,click,choose}=open()
   try{

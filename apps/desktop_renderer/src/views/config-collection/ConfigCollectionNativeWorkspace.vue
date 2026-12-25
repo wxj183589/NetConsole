@@ -285,7 +285,7 @@ async function openPersistedSnapshot(scope:ConfigTarget,taskId:string,stillSelec
 }
 function view(row:ConfigHistoryItem) {
   const scope=target()
-  if(scope&&row.outcome==='OBSERVED')return openPersistedSnapshot(scope,row.task_id,()=>same(scope))
+  if(scope&&downloadableHistory(row))return openPersistedSnapshot(scope,row.task_id,()=>same(scope))
 }
 function viewBatchSnapshot(item:ConfigBatchItem) {
   const scope=context(),batchId=group.value?.batch_id,taskId=item.task_id
@@ -445,7 +445,7 @@ onBeforeUnmount(()=>{disposed=true;unsubscribeRuntime?.();resetGroup();generatio
       </div>
       <p v-if="checkedSnapshots.length" role="status" data-testid="config-checked-snapshots">{{checkedPair?t('config.history.checked_pair','已选择两条快照用于比较'):t('config.history.choose_two','请选择当前历史中的两条完整快照')}}<el-button link @click="clearHistorySelection">{{t('config.history.clear_selection','清空勾选')}}</el-button></p>
       <NcDataTable ref="historyTable" :data="histories" :columns="historyColumns" table-id="config-snapshots" route-key="/config-collection" row-key="task_id" height="100%" @selection-change="selectSnapshots">
-        <template #cell-actions="{row}"><el-button link :disabled="row.outcome!=='OBSERVED'" @click="chooseSnapshot(row,'left')">设为左侧</el-button><el-button link :disabled="row.outcome!=='OBSERVED'" @click="chooseSnapshot(row,'right')">设为右侧</el-button><el-button link type="primary" :icon="View" :disabled="row.outcome!=='OBSERVED'" @click="view(row)">查看</el-button><el-button link :disabled="exporting||historyLoading||!downloadableHistory(row)" @click="exportHistory(row)">{{t('config.history.download_txt','下载 TXT')}}</el-button></template>
+        <template #cell-actions="{row}"><el-button link :disabled="row.outcome!=='OBSERVED'" @click="chooseSnapshot(row,'left')">设为左侧</el-button><el-button link :disabled="row.outcome!=='OBSERVED'" @click="chooseSnapshot(row,'right')">设为右侧</el-button><el-button link type="primary" :icon="View" :disabled="!downloadableHistory(row)" @click="view(row)">查看</el-button><el-button link :disabled="exporting||historyLoading||!downloadableHistory(row)" @click="exportHistory(row)">{{t('config.history.download_txt','下载 TXT')}}</el-button></template>
       </NcDataTable>
       <el-button v-if="historyMore" data-testid="config-history-more" :disabled="busy||historyLoading" :loading="historyLoading" @click="loadHistory(true)">{{t('config.history.load_more','加载更早历史')}}</el-button>
     </div>
