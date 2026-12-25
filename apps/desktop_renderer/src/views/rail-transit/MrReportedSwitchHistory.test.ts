@@ -171,6 +171,10 @@ it('archive reads exact original command receive window and same-ns pages only, 
   const window={from:'2026-12-20T00:00:00.000Z',before:'2026-12-20T01:00:00.000Z'}
   const ns=(iso:string)=>String(BigInt(Date.parse(iso))*1_000_000n)
   let defer=false,finish!:()=>void,oldSignal:AbortSignal|undefined,tampered=false
+  let restoreDigest: (()=>void)|undefined
+  const firstPageRaw='fixture first page switch response'
+  const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(firstPageRaw))
+  const digestHex=Array.from(new Uint8Array(digest),byte=>byte.toString(16).padStart(2,'0')).join('')
   vi.mocked(apiRequest).mockImplementation(async(path,options)=>{
     const q=new URL(path,'http://localhost').searchParams
     expect(path).toContain('/history-index/mr-mesh-switch-history?');expect(q.get('device_id')).toBe('31');expect(q.get('address_id')).toBe('44');expect(q.get('role')).toBe('BACKUP')
@@ -178,7 +182,7 @@ it('archive reads exact original command receive window and same-ns pages only, 
     if(defer){oldSignal=options?.signal??undefined;await new Promise<void>(r=>{finish=r})}
     const sameWindow=from===ns(window.from),next=q.has('after_task_id')
     if(next){expect(q.get('after_ns')).toBe(received);expect(q.get('after_task_id')).toBe('4')}
-    const command=(task_id:number)=>({site_id:41,device_id:31,address_id:44,observed_address:target.address,task_id,session_id:10+task_id,received_ns:received,terminal_at_ns:received,historical_role:'BACKUP',origin:'NATIVE_CAPTURE',source_id:1,generation_id:1,raw_receipt_sha256:'a'.repeat(64),raw_sha256:'b'.repeat(64),
+    const command=(task_id:number)=>({site_id:41,device_id:31,address_id:44,observed_address:target.address,task_id,session_id:10+task_id,received_ns:received,terminal_at_ns:received,historical_role:'BACKUP',origin:'NATIVE_CAPTURE',source_id:1,generation_id:1,raw_receipt_sha256:'a'.repeat(64),raw_sha256:digestHex,
       observation_semantics:rawOnly?'RAW_ONLY_UNPARSED':'DEVICE_REPORTED_SWITCH_HISTORY',observations:rawOnly?[]:[{ordinal:1,peer_name:'AP '+task_id,peer_mac:'bc5a-3457-cdef',reported_role:'A',reported_reason:'Better RSSI',in_rssi:54,out_rssi:0,reported_switched_at:'12-31 23:59:59',reported_active_time:'00h 00m 07s',event_at_ns:null,ap_device_id:null,ap_identity_state:'UNKNOWN'}]})
     return {site_id:41,launch_id:binding.launchId,device_id:31,address_id:44,role:'BACKUP',operation:'MR_MESH_SWITCH_HISTORY',from_ns:tampered?String(BigInt(from)-1n):from,before_ns:before,evidence:rawOnly?'NATIVE_LOCAL_SOURCE_TASKS_RAW_ONLY_RECONCILED':'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED',
       items:!sameWindow?[]:next?[command(5)]:[1,2,3,4].map(command),has_more:sameWindow&&!next,next_cursor:sameWindow&&!next?{received_ns:received,task_id:4}:null}
@@ -193,8 +197,25 @@ it('archive reads exact original command receive window and same-ns pages only, 
     const rows=()=>(wrapper.findComponent(NcDataTable) as unknown as {props(key:string):unknown[]}).props('data') as Array<{peer_name:string;reported_switched_at:string;event_at_ns:null}>
     expect(rows().map(row=>row.peer_name)).toEqual(['AP 1','AP 2','AP 3','AP 4'])
     expect(rows().every(row=>row.reported_switched_at==='12-31 23:59:59'&&row.event_at_ns===null)).toBe(true)
+    let finishDigest!: (value:ArrayBuffer)=>void
+    const delayDigest=vi.spyOn(crypto.subtle,'digest').mockImplementationOnce(()=>new Promise(resolve=>{finishDigest=resolve}))
+    restoreDigest=()=>delayDigest.mockRestore()
+    let rawSignal: AbortSignal|null|undefined
+    vi.stubGlobal('fetch',vi.fn(async (_url: RequestInfo | URL, options?:RequestInit)=>{
+      rawSignal=options?.signal
+      return new Response(firstPageRaw,{headers:{'cache-control':'no-store','x-netconsole-raw-receipt-sha256':'a'.repeat(64),'x-netconsole-raw-payload-sha256':digestHex}})
+    }))
+    await wrapper.findAll('[data-testid="mr-switch-history-raw"]')[0].trigger('click');await flushPromises()
+    expect(delayDigest).toHaveBeenCalledOnce()
+    defer=true
     await wrapper.findAll('button').find(b=>b.text()==='下一页')!.trigger('click');await flushPromises()
+    expect(rawSignal?.aborted).toBe(true)
+    const rawEnabledWhilePaging=wrapper.findAll('[data-testid="mr-switch-history-raw"]').some(button=>button.attributes('disabled')===undefined)
+    defer=false;finish();await flushPromises()
     expect(rows().map(row=>row.peer_name)).toEqual(['AP 5'])
+    finishDigest(digest);await flushPromises()
+    expect(wrapper.text()).not.toContain(firstPageRaw)
+    expect(rawEnabledWhilePaging).toBe(false)
     await wrapper.findAll('button').find(b=>b.text()==='上一页')!.trigger('click');await flushPromises()
     expect(rows()).toHaveLength(4)
     const calls=vi.mocked(apiRequest).mock.calls.length
@@ -213,5 +234,7 @@ it('archive reads exact original command receive window and same-ns pages only, 
     expect(wrapper.text()).toContain('归档接收时间范围不匹配')
     expect(wrapper.findComponent(NcDataTable).exists()).toBe(false)
     expect(runtime.collect).not.toHaveBeenCalled()
-  }finally{wrapper.unmount()}
+    await wrapper.setProps({fixedWindow:undefined});await flushPromises()
+    expect(wrapper.find('[data-testid="mr-switch-history-raw"]').exists()).toBe(false)
+  }finally{restoreDigest?.();wrapper.unmount()}
 })

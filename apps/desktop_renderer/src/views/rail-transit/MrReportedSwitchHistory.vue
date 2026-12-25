@@ -82,8 +82,10 @@ async function history(direction:'first'|'next'|'previous'='first'){
   finally{if(g===generation)loading.value=false}
 }
 async function readRaw(command:Command){
-  const s=binding.value,k=key.value;if(!s||rawLoading.value||!commands.value.includes(command))return
+  const s=binding.value,k=key.value;if(!s||loading.value||rawLoading.value||!commands.value.includes(command))return
   rawRequest?.abort();const controller=new AbortController();rawRequest=controller
+  // Cancelling the fetch cannot interrupt a digest already in progress.
+  const current=()=>!controller.signal.aborted&&key.value===k&&rawRequest===controller&&commands.value.includes(command)
   rawLoading.value=true;rawPreview.value=''
   try{
     const runtime=getRuntimeConfig()
@@ -96,8 +98,8 @@ async function readRaw(command:Command){
     if(!payload.byteLength||payload.byteLength>4*1024*1024)throw new Error('原始响应长度无效')
     const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',payload)),b=>b.toString(16).padStart(2,'0')).join('')
     if(digest!==command.raw_sha256)throw new Error('原始响应摘要不符')
-    if(key.value===k&&rawRequest===controller){const limit=64*1024;rawPreview.value=new TextDecoder().decode(payload.slice(0,limit))+(payload.byteLength>limit?'\n【仅显示前64 KiB，完整原始响应已核证并保留】':'')}
-  }catch(e){if(key.value===k&&rawRequest===controller&&!controller.signal.aborted)message.value=String(e)}
+    if(current()){const limit=64*1024;rawPreview.value=new TextDecoder().decode(payload.slice(0,limit))+(payload.byteLength>limit?'\n【仅显示前64 KiB，完整原始响应已核证并保留】':'')}
+  }catch(e){if(current())message.value=String(e)}
   finally{if(rawRequest===controller)rawLoading.value=false}
 }
 function canSaveRaw(command:Command){
@@ -225,7 +227,7 @@ onBeforeUnmount(()=>{generation++;request?.abort();rawRequest?.abort();cancelTas
     <el-empty v-else :description="origin==='NATIVE_RAW_ONLY'?commands.length?'仅原始响应，未确认结构化记录':'暂无核证的仅原始响应':'暂无核证的设备报告切换记录'" />
     <div v-for="entry in commands" :key="String(entry.task_id)" class="switch-actions">
       <span>采集接收时间 {{ wmeshReceivedUtc(entry.received_ns) }}{{entry.observation_semantics==='RAW_ONLY_UNPARSED'?' · 仅原始，未确认结构化记录':''}}</span>
-      <el-button data-testid="mr-switch-history-raw" :disabled="rawLoading" @click="readRaw(entry)">查看核证原始响应</el-button>
+      <el-button data-testid="mr-switch-history-raw" :disabled="loading||rawLoading" @click="readRaw(entry)">查看核证原始响应</el-button>
       <el-button v-if="canSaveRaw(entry)" data-testid="mr-switch-history-save-raw" :disabled="savingRaw" @click="saveRaw(entry)">保存完整原始响应</el-button>
     </div>
     <p v-if="savingRaw||saveNotice" data-testid="mr-switch-history-save-status" role="status">{{savingRaw?'正在核证及保存完整原始响应；如已打开保存窗口，请完成或取消。':saveNotice}}</p>
