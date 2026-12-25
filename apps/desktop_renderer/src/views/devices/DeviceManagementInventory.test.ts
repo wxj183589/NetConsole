@@ -625,6 +625,41 @@ describe('mature inventory write authorization', () => {
     expect(wrapper.text()).toContain('本机凭据配置已确认')
     wrapper.unmount()
   })
+  it.each(['accepted', 'failed', 'rejected'].flatMap(outcome => ['device', 'scope'].map(change => ({outcome, change}))))('ignores a late SSH $outcome result after a $change change and return', async ({outcome, change}) => {
+    m.runtime.mockReturnValue({hostType:'electron',integerPersistentReadOnly:{siteId:'8',launchId:launch},v2LocalSshConfiguration:true})
+    const second = { ...device, device_id: '9007199254740994' }
+    m.list.mockResolvedValue(page([device, second], null))
+    const original = await m.detail('8', highId)
+    m.detail.mockImplementation(async (_site: string, id: string) => ({ ...original, device: id === highId ? device : second }))
+    let finish!: (value: { status: string }) => void
+    let fail!: (cause: Error) => void
+    m.configureSsh.mockReset().mockReturnValueOnce(new Promise((resolve, reject) => { finish = resolve; fail = reject }))
+    const wrapper = open(); await flushPromises()
+    try {
+      await clickText(wrapper, '详情'); await flushPromises()
+      await clickText(wrapper, 'SSH 配置'); await flushPromises()
+      if (change === 'device') {
+        await wrapper.findAll('button').filter(item => item.text() === '详情')[1]!.trigger('click'); await flushPromises()
+      } else {
+        m.runtime.mockReturnValue({hostType:'electron',integerPersistentReadOnly:{siteId:'9',launchId:'b'.repeat(32)},v2LocalSshConfiguration:true})
+        await wrapper.setProps({expectedSiteId:'9',expectedLaunchId:'b'.repeat(32)}); await flushPromises()
+        m.runtime.mockReturnValue({hostType:'electron',integerPersistentReadOnly:{siteId:'8',launchId:launch},v2LocalSshConfiguration:true})
+        await wrapper.setProps(params); await flushPromises()
+      }
+      await clickText(wrapper, '详情'); await flushPromises()
+      if (outcome === 'rejected') fail(new Error('late IPC failure'))
+      else finish({ status: outcome })
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('本机凭据配置已确认')
+      expect(wrapper.text()).not.toContain('凭据配置未确认')
+      expect(wrapper.text()).not.toContain('设备连接配置不可用')
+      expect(m.configureSsh).toHaveBeenCalledExactlyOnceWith({deviceId:highId,addressId:'3'})
+      m.configureSsh.mockResolvedValueOnce({ status: 'accepted' })
+      await clickText(wrapper, 'SSH 配置'); await flushPromises()
+      expect(wrapper.text()).toContain('本机凭据配置已确认')
+    } finally { wrapper.unmount() }
+  })
+
   it('enables only exact backend write readiness and edits by precise persistent ID, not row index', async () => {
     const wrapper = open(); await flushPromises()
     expect(wrapper.get('[data-testid="inventory-create"]').attributes('disabled')).toBeUndefined()
