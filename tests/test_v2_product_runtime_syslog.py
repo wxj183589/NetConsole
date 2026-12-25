@@ -2,6 +2,7 @@
 import json
 from dataclasses import replace
 import socket
+from types import SimpleNamespace
 import pytest
 
 from fastapi.testclient import TestClient
