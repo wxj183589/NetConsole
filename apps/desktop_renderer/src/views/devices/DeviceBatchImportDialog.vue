@@ -74,7 +74,7 @@ function chosen(){
 }
 const inputKey=computed(()=>{
   const target=chosen()
-  return target&&(!workbookFile.value||selectedSheet.value)?JSON.stringify([text.value,target.row,sourceFile.value,selectedSheet.value]):null
+  return target&&(!workbookFile.value||selectedSheet.value)?JSON.stringify([text.value,target.row,target.label,sourceFile.value,selectedSheet.value]):null
 })
 let inputRevision=0
 watch(inputKey,()=>{inputRevision++;result.value=undefined;snapshot.value=undefined;error.value='';notice.value=''},{flush:'sync'})

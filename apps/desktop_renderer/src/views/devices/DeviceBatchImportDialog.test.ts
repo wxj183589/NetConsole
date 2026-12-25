@@ -16,6 +16,26 @@ const validPreview={...binding,rows:[row],errors:[],preview_digest:'1'.repeat(64
 const ready={...binding,model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',device_batch_create_enabled:true}
 const text='名称\t类型\t主地址\t备用地址\nSwitch A\tswitch\t192.0.2.1\t'
 const singleSheet={...binding,text,sheets:['Sheet'],sheet_name:'Sheet'}
+
+it.each(['preview', 'confirmation', 'readiness'] as const)('invalidates an import when its destination path changes during %s', async phase=>{
+  const w=await open()
+  await w.setProps({destinations:[{...destination,label:'Old line / Station'}]})
+  let release!:()=>void
+  if(phase==='preview')m.preview.mockReturnValueOnce(new Promise(resolve=>{release=()=>resolve(validPreview)}))
+  await w.get('[data-testid="batch-import-preview"]').trigger('click');await flushPromises()
+  if(phase!=='preview'){
+    if(phase==='confirmation')m.confirm.mockReturnValueOnce(new Promise(resolve=>{release=()=>resolve(true)}))
+    else m.ready.mockReturnValueOnce(new Promise(resolve=>{release=()=>resolve(ready)}))
+    await w.get('[data-testid="batch-import-confirm"]').trigger('click');await flushPromises()
+  }
+  await w.setProps({destinations:[{...destination,label:'Renamed line / Station'}]})
+  release();await flushPromises()
+  expect(w.get<HTMLButtonElement>('[data-testid="batch-import-confirm"]').element.disabled).toBe(true)
+  expect(m.create).not.toHaveBeenCalled()
+  expect(w.text()).toContain('请重新预览')
+  expect(w.find('[data-testid="batch-import-receipt"]').exists()).toBe(false)
+  w.unmount()
+})
 beforeEach(()=>{
   vi.resetAllMocks()
   m.preview.mockResolvedValue(validPreview)
