@@ -28,6 +28,7 @@ const emit = defineEmits<{detail:[row:HistoryIndexItem,selection:HistorySelectio
   lossContext:[probe:VerifiedPageProbe,side:SyslogContextSide];clearDetail:[]}>()
 const rows=ref<Row[]>([])
 const chartEnabled=ref(false),chartRows=ref<VerifiedProbeChartRow[]>([]),chartLoading=ref(false),chartFailed=ref(false),chartCancelled=ref(false)
+const chartBlocksPaging=computed(()=>chartEnabled.value&&(chartLoading.value||chartFailed.value||chartCancelled.value))
 const qualityTargets = computed(() => props.targets.filter((target): target is ProbeTarget => target.kind === 'HEARTBEAT' || target.kind === 'QUICK_PING'))
 let chartRequest:AbortController|undefined
 function clearChart(){
@@ -257,7 +258,7 @@ function selectMarker(eventId:string){
 }
 function tick(){
   const now=performance.now(),elapsed=Math.max(0,now-lastTick);lastTick=now
-  if(!playing.value||loading.value||failed.value||cancelled.value||playhead.value===null||chartEnabled.value&&(chartLoading.value||chartFailed.value||chartCancelled.value))return
+  if(!playing.value||loading.value||failed.value||cancelled.value||playhead.value===null||chartBlocksPaging.value)return
   const end=BigInt(viewEnd.value)*nsPerMs
   const advanced=playhead.value+BigInt(Math.floor(elapsed*speed.value*Number(nsPerMs)))
   const proposed=advanced<end?advanced:end
@@ -276,12 +277,13 @@ function startPlayback(){
 }
 function toggleReplay(){
   if(playing.value){pause();return}
-  if(loading.value||failed.value||cancelled.value||playhead.value===null||!page.value||chartEnabled.value&&(chartLoading.value||chartFailed.value||chartCancelled.value))return
+  if(loading.value||failed.value||cancelled.value||playhead.value===null||!page.value||chartBlocksPaging.value)return
   if(playhead.value>=BigInt(viewEnd.value)*nsPerMs){restart(true);return}
   startPlayback()
 }
 function updateSpeed(value:0.5|1|2|5){if([0.5,1,2,5].includes(value)){lastTick=performance.now();speed.value=value}}
 async function manualNext(){
+  if(chartBlocksPaging.value)return
   pause();const generation=queryGeneration,previous=page.value
   if(!await read()||queryGeneration!==generation||page.value===previous||!rows.value.length)return
   playhead.value=order(rows.value[0]!)[0]!
@@ -360,7 +362,7 @@ function toggleMeshDetail(row: Extract<Row,{kind:'MESH'}>){
         <p>只绘制本页已逐项核对 Raw/Tasks/Facts 的真实快速 Ping/Heartbeat 单包结果，与上方同一时间游标及事件标记对齐。未收到回复为已观察单包失败，不是持续离线；空白不补零、不连线。跨页会重新核验，不累计所有历史到内存。</p>
         <p v-if="chartLoading" role="status">正在独立核验本页真实采样；未核验完成前不绘图。</p>
         <p v-if="chartFailed" role="alert">本页存在探测证据核验失败，未绘制部分结果；重新核验或关闭图表后继续。</p>
-        <p v-if="chartCancelled" role="status">已停止核验；未绘制未经核对的记录。</p>
+        <p v-if="chartCancelled" role="status">已停止核验。重新核验本页或关闭图表后继续。</p>
         <p v-if="pageReadComplete&&!chartLoading&&!chartFailed&&!chartCancelled&&!chartRows.length">本页没有已核证的探测结果。</p>
         <GroundHistoryQualitySummary v-if="!chartLoading && !chartFailed && !chartCancelled && (pageReadComplete || chartRows.length)"
           :targets="qualityTargets" :rows="chartRows" :context-disabled="loading" @context="showLossContext" />
@@ -397,7 +399,7 @@ function toggleMeshDetail(row: Extract<Row,{kind:'MESH'}>){
       </li>
     </ol>
     <span v-if="page">第 {{page}} 页</span>
-    <el-button :disabled="loading||!more" @click="manualNext">{{failed||cancelled?'重试当前读取':'下一页'}}</el-button>
+    <el-button :disabled="loading||!more||chartBlocksPaging" @click="manualNext">{{failed||cancelled?'重试当前读取':'下一页'}}</el-button>
   </section>
 </template>
 <style scoped>

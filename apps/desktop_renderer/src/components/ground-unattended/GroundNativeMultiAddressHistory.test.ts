@@ -599,6 +599,42 @@ it('shows independent quality rows for local and returned probes at the same cat
   }finally{wrapper.unmount()}
 })
 
+it('does not advance the index page while active probe verification is pending, failed, or stopped',async()=>{
+  const firstRows=Array.from({length:32},(_,i)=>({run_id:1,session_id:null,sequence:i+1,task_id:null,capture_launch_id:null,
+    source_id:4,generation_id:5,device_id:17,address_id:13,role:'BACKUP',received_at:binding.from,received_utc:binding.from}))
+  request.mockReset().mockImplementation(async(selection:HistorySelection,options:{after?:unknown})=>{
+    if(selection.addressId==='14')return {items:[],has_more:false,next_cursor:null}
+    return options.after?{items:[{...firstRows[0]!,sequence:33}],has_more:false,next_cursor:null}:
+      {items:firstRows,has_more:true,next_cursor:{received_utc:binding.from,collection_id:1,sequence:32}}
+  })
+  let rejectVerification!:(error:Error)=>void
+  chartProof.mockReset()
+    .mockImplementationOnce(()=>new Promise((_resolve,reject)=>{rejectVerification=reject}))
+    .mockImplementationOnce(()=>new Promise(()=>{}))
+  const wrapper=mount(GroundNativeMultiAddressHistory,{props:{targets},global:{stubs:{ElButton:button,QuickPingChart:true}}})
+  const control=(label:string)=>wrapper.findAll('button').find(b=>b.text()===label)!
+  try{
+    await flushPromises()
+    const initialRequests=request.mock.calls.length
+    await control('核验本页探测并绘图').trigger('click');await flushPromises()
+    expect(control('下一页').attributes('disabled')).toBeDefined()
+    rejectVerification(Error('Raw unavailable'));await flushPromises()
+    expect(wrapper.text()).toContain('未绘制部分结果')
+    expect(control('下一页').attributes('disabled')).toBeDefined()
+    await control('下一页').trigger('click');await flushPromises()
+    expect(request).toHaveBeenCalledTimes(initialRequests)
+    await control('重新核验本页').trigger('click');await flushPromises()
+    await control('停止核验探测').trigger('click');await flushPromises()
+    expect(control('下一页').attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('第 1 页')
+    await control('关闭本页探测图').trigger('click');await flushPromises()
+    expect(control('下一页').attributes('disabled')).toBeUndefined()
+    await control('下一页').trigger('click');await flushPromises()
+    expect(request).toHaveBeenCalledTimes(initialRequests+1)
+    expect(wrapper.text()).toContain('第 2 页')
+  }finally{wrapper.unmount()}
+})
+
 it('opens actual mature scatter only after all current-page probe evidence and clears it on failed new scope',async()=>{
   const stamp=binding.from
   const item={run_id:1,session_id:null,sequence:1,task_id:null,capture_launch_id:null,source_id:4,generation_id:5,device_id:17,address_id:13,role:'BACKUP',received_at:stamp,received_utc:stamp}
