@@ -723,7 +723,7 @@ def open_v2_persistent_catalog(
                 if "history" in site.domains:
                     items = read_collection_history(
                         site, operation=operation, device_id=device, address_id=address,
-                        after_observed_at_ns=after, before_observed_at_ns=before, limit=limit,
+                        after_observed_at_ns=after, before_observed_at_ns=before, limit=limit + 1,
                         after_task_id=cursor_task,
                     )
                 elif operation == "SYSLOG":
@@ -739,6 +739,13 @@ def open_v2_persistent_catalog(
                         item for item in live_finite_history(operation, device, address)
                         if item.observed_at_ns >= after and (before is None or item.observed_at_ns < before)
                     )
+                next_cursor = None
+                if len(items) > limit:
+                    items = items[:limit]
+                    next_cursor = {
+                        "observed_at_ns": str(items[-1].observed_at_ns),
+                        "task_id": encode_id(items[-1].task_id),
+                    }
                 unpublished_reasons = switch_port_unpublished_reasons(tuple(
                     (item.task_id, item.session_id) for item in items
                     if item.operation == "SWITCH_PORT_INVENTORY" and item.outcome == "RAW_ONLY"
@@ -755,6 +762,7 @@ def open_v2_persistent_catalog(
                 "site_id": encode_id(site.site_id), "launch_id": launch_id, "operation": operation,
                 "device_id": None if device is None else encode_id(device),
                 "address_id": None if address is None else encode_id(address),
+                "next_cursor": next_cursor,
                 "evidence": "COMMITTED_RAW_AND_CURRENT_INDEX", "items": [
                     {**_wire_collection_history_item(item), **(
                         {"unpublished_reason": unpublished_reasons.get(item.task_id)}
