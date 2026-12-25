@@ -11,6 +11,7 @@ import { configCollectionDiffModel } from './configDiffAdapter'
 import { activeSiteContext } from '../../stores/siteContext'
 import { currentAppLocale, t } from '../../i18n/runtime'
 import { getRuntimeConfig,getPlatformAdapter,onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { apiRequest } from '../../api/client'
 import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import { listIntegerInventory,getIntegerInventoryDetail,type InventoryDevice,type InventoryDetail } from '../../api/v2DeviceInventory'
 import { listNativeConfigHistory,readNativeConfigContent,compareNativeConfigs,exportNativeConfig,type ConfigTarget,type ConfigHistoryItem,type NativeConfigContent,type ConfigSnapshotChoice,readConfigBatch,previewConfigBatch,type ConfigBatchStatus,type ConfigBatchItem } from '../../api/v2ConfigSnapshot'
@@ -69,6 +70,9 @@ const batchAvailable=computed(()=>getRuntimeConfig().v2ConfigBatch===true&&!!con
 const groupSelection=ref<InventoryDevice[]>([]),groupRole=ref<"PRIMARY"|"BACKUP">("PRIMARY")
 const previewBusy=ref(false);let previewRequest:AbortController|undefined
 const groupTargets=ref<BatchTarget[]>([]),group=ref<ConfigBatchStatus>(),groupPending=ref(false)
+type BatchTaskEvidence={task_id:string;session_id:string;operation:string;state:string;outcome:string|null;fact_count:number|null;completed_at_ns:string|null}
+const batchTaskEvidence=ref<BatchTaskEvidence>(),batchTaskError=ref('')
+let batchTaskRequest:AbortController|undefined
 const groupStatusVerified=ref(false)
 const groupStatusError=ref('')
 const groupBusy=computed(()=>groupPending.value||['preflight','running','drain_unconfirmed'].includes(group.value?.status??''))
@@ -108,7 +112,7 @@ function removeGroupTarget(index:number){
   cancelGroupPreview();groupTargets.value.splice(index,1)
 }
 function resetGroup(){
-  groupRequest?.abort();cancelGroupPreview();clearTimeout(groupTimer);groupSelection.value=[];groupTargets.value=[];group.value=undefined;groupPending.value=false;groupStatusVerified.value=false;groupStatusError.value=''
+  groupRequest?.abort();batchTaskRequest?.abort();cancelGroupPreview();clearTimeout(groupTimer);groupSelection.value=[];groupTargets.value=[];group.value=undefined;groupPending.value=false;groupStatusVerified.value=false;groupStatusError.value='';batchTaskEvidence.value=undefined;batchTaskError.value=''
 }
 async function refreshGroup(expected?:string,stop=false){
   const scope=context()
@@ -125,6 +129,22 @@ async function refreshGroup(expected?:string,stop=false){
     groupStatusError.value=''
     if(['preflight','running','drain_unconfirmed'].includes(value.status))groupTimer=setTimeout(()=>void refreshGroup(value.batch_id??undefined),1000)
   }catch{if(scopeSame(scope)&&!call.signal.aborted)groupStatusError.value='配置批次状态未确认；请刷新核验，不重复提交'}
+}
+function exactBatchTaskRow(item:ConfigBatchItem,batchId:string){
+  return group.value?.batch_id===batchId&&group.value.items.some(row=>row.device_id===item.device_id&&row.address_id===item.address_id&&row.role===item.role&&row.task_id===item.task_id&&row.session_id===item.session_id&&row.state===item.state)
+}
+async function viewBatchTask(item:ConfigBatchItem){
+  const scope=context(),batchId=group.value?.batch_id,taskId=item.task_id,sessionId=item.session_id
+  if(!scope||!batchId||!taskId||!sessionId||!exactBatchTaskRow(item,batchId))return
+  batchTaskRequest?.abort();const call=batchTaskRequest=new AbortController();batchTaskEvidence.value=undefined;batchTaskError.value=''
+  try{
+    const params=new URLSearchParams({site_id:scope.siteId,requested_launch_id:scope.launchId})
+    const value=await apiRequest<{site_id:string;launch_id:string;task:BatchTaskEvidence}>('/api/v2/integer/tasks/'+taskId+'?'+params,{signal:call.signal,coalesce:false})
+    if(!scopeSame(scope)||call.signal.aborted||batchTaskRequest!==call||!exactBatchTaskRow(item,batchId))return
+    const task=value?.task
+    if(value.site_id!==scope.siteId||value.launch_id!==scope.launchId||!task||task.task_id!==taskId||task.session_id!==sessionId||task.operation!=='CONFIG_SNAPSHOT'||!/^\d+$/.test(task.task_id)||!/^\d+$/.test(task.session_id))throw new Error('任务证据范围未确认')
+    batchTaskEvidence.value=task
+  }catch{if(scopeSame(scope)&&!call.signal.aborted&&batchTaskRequest===call)batchTaskError.value='任务证据未确认，请刷新批次状态后重试'}
 }
 async function startGroup(){
   const scope=context(),start=getPlatformAdapter().startV2ConfigBatch
@@ -398,7 +418,10 @@ onBeforeUnmount(()=>{disposed=true;unsubscribeRuntime?.();resetGroup();generatio
     <el-alert v-if="group?.status==='drain_unconfirmed'" title="原采集资源尚未确认关闭，不能继续提交，请在任务中心核验。" type="warning" :closable="false"/>
     <div v-for="item in group?.items??[]" :key="item.device_id+':'+item.address_id">{{item.role==='PRIMARY'?'主':'备'}} {{item.address}} · {{batchStateLabel[item.state]}} · Task {{item.task_id||'—'}} · Session {{item.session_id||'—'}} · Facts {{item.fact_count??'—'}} · Raw receipt {{item.raw_receipt_sha256||'—'}}
       <el-button v-if="item.state==='observed'&&item.task_id" link type="primary" :icon="View" @click="viewBatchSnapshot(item)">{{t('config.batch.view_snapshot','查看本次快照')}}</el-button>
+      <el-button v-else-if="item.task_id&&item.session_id" link type="primary" @click="viewBatchTask(item)">查看任务证据</el-button>
     </div>
+    <el-alert v-if="batchTaskError" :title="batchTaskError" type="warning" :closable="false"/>
+    <div v-if="batchTaskEvidence" data-testid="config-batch-task-evidence">任务 {{batchTaskEvidence.task_id}} · Session {{batchTaskEvidence.session_id}} · {{batchTaskEvidence.state}} · {{batchTaskEvidence.outcome||'—'}} · Facts {{batchTaskEvidence.fact_count??'—'}}</div>
   </div>
   <div v-if="content||crossModel" class="content-card result-card">
     <div class="card-heading"><div><h2>配置结果</h2><p v-if="content" data-testid="config-result-source">{{t('config.snapshot.source_device','设备 ID')}} {{content.device_id}} · {{t('config.snapshot.source_address','地址 ID')}} {{content.address_id}} · Task {{content.task_id}}</p><p v-else>已核验的原始配置快照</p></div><div class="heading-actions">
