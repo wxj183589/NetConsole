@@ -41,6 +41,42 @@ def _port():
     raise OSError("unable to reserve a dual-protocol loopback test port")
 
 
+def test_runtime_syslog_readback_rechecks_current_receipt_before_closed_rows():
+    calls = []
+
+    class Runtime:
+        def _check_receipt(self):
+            calls.append("receipt")
+            raise PermissionError("catalog receipt changed")
+
+    owner = SimpleNamespace(readback=lambda: [{"message": "stale"}])
+    product = ProductRuntimeSyslog.__new__(ProductRuntimeSyslog)
+    product._runtime = Runtime()
+    product._owner = owner
+
+    with pytest.raises(PermissionError, match="catalog receipt changed"):
+        product.readback()
+    assert calls == ["receipt"]
+
+
+def test_runtime_syslog_collection_tasks_rechecks_current_receipt_before_task_summary():
+    calls = []
+
+    class Runtime:
+        def _check_receipt(self):
+            calls.append("receipt")
+            raise PermissionError("catalog receipt changed")
+
+    owner = SimpleNamespace(collection_tasks=lambda: [{"task_id": "stale"}])
+    product = ProductRuntimeSyslog.__new__(ProductRuntimeSyslog)
+    product._runtime = Runtime()
+    product._owner = owner
+
+    with pytest.raises(PermissionError, match="catalog receipt changed"):
+        product.collection_tasks()
+    assert calls == ["receipt"]
+
+
 @pytest.mark.parametrize("additive", [False, True])
 def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch, tmp_path, enrolled, additive):
     from pathlib import Path
