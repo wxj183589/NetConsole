@@ -502,6 +502,46 @@ function verifiedBackup(stamp: string) {
       returned:false,receivedAt:stamp,outcome:'REPLY' as const,rttMs:0}}
 }
 
+it('shows an empty quality result only after the selected receive window finishes reading', async () => {
+  const empty = {items:[],has_more:false,next_cursor:null}
+  request.mockReset().mockResolvedValueOnce(empty)
+  const wrapper=mount(GroundNativeMultiAddressHistory,{props:{targets:[targets[0]!]},
+    global:{stubs:{ElButton:button,QuickPingChart:true}}})
+  try {
+    await flushPromises()
+    const click=async(label:string)=>{await wrapper.findAll('button').find(b=>b.text()===label)!.trigger('click');await flushPromises()}
+    const noResult='本页没有已核证的探测结果。'
+    await click('核验本页探测并绘图')
+    expect(wrapper.text()).toContain(noResult)
+    expect(wrapper.get('[data-testid="quality-loss"]').text()).toBe('无本页样本')
+
+    let finish!:(result:typeof empty)=>void
+    request.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+    const from=new Date(Date.parse(binding.from)+1000).toISOString()
+    wrapper.getComponent({name:'HistoryV2TimeNavigator'}).vm.$emit('update:viewport',{start_time:from,end_time:binding.before})
+    await flushPromises()
+    expect(request).toHaveBeenLastCalledWith(expect.objectContaining({from,before:binding.before}),expect.anything())
+    expect(wrapper.get('[data-testid="native-replay-clock"]').text()).toContain('读取所选来源')
+    expect(wrapper.text()).not.toContain(noResult)
+    expect(wrapper.find('[data-testid="ground-history-quality"]').exists()).toBe(false)
+
+    await click('停止多地址查询')
+    finish(empty);await flushPromises()
+    expect(wrapper.text()).toContain('查询已停止')
+    expect(wrapper.text()).not.toContain(noResult)
+
+    request.mockRejectedValueOnce(Error('scope unavailable'))
+    await click('从起始时间重新查询')
+    expect(wrapper.get('[role="alert"]').text()).toContain('读取失败')
+    expect(wrapper.text()).not.toContain(noResult)
+
+    request.mockResolvedValueOnce(empty)
+    await click('重试当前读取')
+    expect(wrapper.text()).toContain(noResult)
+    expect(wrapper.get('[data-testid="quality-loss"]').text()).toBe('无本页样本')
+  } finally { wrapper.unmount() }
+})
+
 it('shows independent quality rows for local and returned probes at the same catalog address',async()=>{
   const stamp=binding.from, local=verifiedBackup(stamp)
   const item={run_id:1,session_id:null,sequence:1,task_id:null,capture_launch_id:null,source_id:4,generation_id:5,

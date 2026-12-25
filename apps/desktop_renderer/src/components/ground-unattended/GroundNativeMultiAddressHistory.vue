@@ -60,6 +60,7 @@ let lanes:Lane[]=[]
 let controller:AbortController|undefined
 let queryGeneration=0
 const loading=ref(false),failed=ref(false),cancelled=ref(false),page=ref(0),more=ref(false)
+const pageReadComplete=computed(()=>page.value>0&&!loading.value&&!failed.value&&!cancelled.value)
 const failedTargets=ref<string[]>([])
 const targetCount=computed(()=>new Set(props.targets.map(t=>t.deviceId+':'+t.addressId)).size)
 const focused=ref<string|null>(null)
@@ -319,7 +320,7 @@ function toggleMeshDetail(row: Extract<Row,{kind:'MESH'}>){
       <p v-for="target in failedTargets" :key="target">{{ target }}</p>
     </div>
     <p v-if="cancelled" role="status">查询已停止，此前已核验的记录和图表保持不变。</p>
-    <p v-if="page&&!rows.length&&!loading">没有已提交的匹配事实。</p>
+    <p v-if="pageReadComplete&&!rows.length">没有已提交的匹配事实。</p>
     <HistoryV2TimeNavigator v-if="targets.length" :full-start="fullStart" :full-end="fullEnd" :viewport="viewport" :events="markers" :selected-time="cursorTime" select-marker-by-id
       source-mode="archive-read-only" :replay-playing="playing" :playback-speed="speed" @toggle-replay="toggleReplay" @reset-replay="restart()"
       @update:playback-speed="updateSpeed" @update:viewport="changeViewport" @select-event="selectMarker"/>
@@ -358,8 +359,8 @@ function toggleMeshDetail(row: Extract<Row,{kind:'MESH'}>){
         <p v-if="chartLoading" role="status">正在独立核验本页真实采样；未核验完成前不绘图。</p>
         <p v-if="chartFailed" role="alert">本页存在探测证据核验失败，未绘制部分结果；重新核验或关闭图表后继续。</p>
         <p v-if="chartCancelled" role="status">已停止核验；未绘制未经核对的记录。</p>
-        <p v-if="!chartLoading&&!chartFailed&&!chartCancelled&&!chartRows.length">本页没有已核证的探测结果。</p>
-        <GroundHistoryQualitySummary v-if="page && !chartLoading && !chartFailed && !chartCancelled && (!loading || chartRows.length)"
+        <p v-if="pageReadComplete&&!chartLoading&&!chartFailed&&!chartCancelled&&!chartRows.length">本页没有已核证的探测结果。</p>
+        <GroundHistoryQualitySummary v-if="!chartLoading && !chartFailed && !chartCancelled && (pageReadComplete || chartRows.length)"
           :targets="qualityTargets" :rows="chartRows" :context-disabled="loading" @context="showLossContext" />
         <QuickPingChart v-if="chartRows.length" :rows="chartRows" :interval-ms="0" :active="true" :start="fullStart" :end="fullEnd"
           :visible-start="viewport?.start_time??fullStart" :visible-end="viewport?.end_time??fullEnd" :selected-time="cursorTime??''" discrete-samples
