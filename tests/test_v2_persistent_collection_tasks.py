@@ -394,6 +394,44 @@ def test_collection_history_and_raw_reject_row_with_wrong_site(collection_raw_pa
         read_collection_raw(view, admission.task_id)
 
 
+@pytest.mark.parametrize("task_digest", [None, "f" * 64])
+def test_exact_finite_raw_readback_requires_matching_tasks_receipt(collection_raw_pair, monkeypatch, task_digest):
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+
+    from netconsole.backend import v2_product_finite_collection_readback as finite
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
+
+    view, admission, raw, receipt = collection_raw_pair
+    item = read_collection_history_task(view, admission.task_id)
+    proof = finite.ExactFiniteCollectionReadback(
+        admission, ("1" * 32, "2" * 32), item.outcome, item.fact_count, item.raw_receipt_sha256,
+        "3" * 32, item.raw_file_id, item.receipt_file_id, item.raw_locator,
+    )
+    native_ids = {raw.parent: proof.raw_directory_id, raw: proof.raw_file_id, receipt: proof.receipt_file_id}
+    monkeypatch.setattr(finite, "pin_collection_indexes", lambda *_args, **_kwargs: proof.index_ids)
+    monkeypatch.setattr(finite, "_pin_raw_object", lambda _root, path, _held, **_kwargs: (path, native_ids.get(path)))
+    root = SimpleNamespace(api=SimpleNamespace(
+        snapshot_length=lambda path, _limit: path.stat().st_size,
+        read_snapshot=lambda path, size: path.read_bytes()[:size],
+    ))
+    with ExitStack() as held:
+        verified = finite.read_exact_finite_collection(root, view, held, proof=proof, forbidden_ids=())
+        assert verified.item == item and verified.payload == raw.read_bytes()
+
+    tasks = view.directory / "tasks.sqlite3"
+    with closing(sqlite3.connect(tasks)) as db, db:
+        db.execute("UPDATE collection_admissions SET raw_receipt_sha256=? WHERE task_id=?",
+                   (task_digest, admission.task_id))
+    preserved = (tasks, view.directory / "history.sqlite3", raw, receipt)
+    before = tuple(path.read_bytes() for path in preserved)
+
+    with ExitStack() as held, pytest.raises(PermissionError, match="terminal Tasks and History evidence differs"):
+        finite.read_exact_finite_collection(root, view, held, proof=proof, forbidden_ids=())
+
+    assert tuple(path.read_bytes() for path in preserved) == before
+
+
 def test_exact_completed_receipt_retry_restores_missing_history_index(collection_raw_pair):
     from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task, read_collection_raw
 

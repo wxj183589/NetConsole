@@ -82,10 +82,11 @@ def read_exact_finite_collection(
     task = read_collection_task(view, admission.task_id)
     item = read_collection_history_task(view, admission.task_id)
     if task is None or item is None or (
-        task.task_id, task.session_id, task.operation, task.state, task.outcome, task.fact_count
+        task.task_id, task.session_id, task.operation, task.state, task.outcome, task.fact_count,
+        task.raw_receipt_sha256,
     ) != (
         admission.task_id, admission.session_id, admission.operation, _TERMINAL_STATE.get(proof.outcome),
-        proof.outcome, proof.count,
+        proof.outcome, proof.count, proof.receipt_sha256,
     ) or (
         item.task_id, item.session_id, item.site_id, item.operation, item.source_id, item.generation_id,
         item.device_id, item.address_id, item.role, item.outcome, item.fact_count,
