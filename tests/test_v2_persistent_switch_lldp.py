@@ -156,6 +156,7 @@ def test_catalog_switch_lldp_distinguishes_absent_zero_failed_and_changed_page(n
 
         assert get(requested_launch_id="stale").status_code == 409
         assert get(address_id="999").status_code == 404
+        assert get(unexpected="1").status_code == 400
         assert get().json()["status"] == "absent"
         assert get().json()["observed_at_ns"] is None
         assert switch.publish_native_switch_lldp(approved) == 2
