@@ -30,7 +30,7 @@ it('reads actual reported device-clock text, requests the distinct native operat
   setActiveSiteContext({site_id:binding.siteId,revision:binding.launchId,display_name:'fixture'})
   runtime.collect.mockResolvedValue({status:'observed'})
   const target={deviceId:'31',addressId:'44',role:'BACKUP',name:'MR',address:'192.0.2.44'}
-  let wrong=false
+  let wrong:'target'|'window'|'entry-address'|'end-exclusive'|'cursor'|undefined
   const original='device reported switch table\n'
   const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(original))),b=>b.toString(16).padStart(2,'0')).join('')
   let tampered=false
@@ -43,9 +43,14 @@ it('reads actual reported device-clock text, requests the distinct native operat
     expect(url.searchParams.get('device_id')).toBe('31')
     expect(url.searchParams.get('address_id')).toBe('44')
     expect(url.searchParams.get('role')).toBe('BACKUP')
-    return {site_id:'41',launch_id:binding.launchId,device_id:wrong?'32':'31',address_id:'44',role:'BACKUP',
-      operation:'MR_MESH_SWITCH_HISTORY',evidence:rawOnly?'NATIVE_LOCAL_SOURCE_TASKS_RAW_ONLY_RECONCILED':'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED',has_more:false,next_cursor:null,
-      items:[{site_id:41,device_id:31,address_id:44,observed_address:target.address,terminal_at_ns:'1797897600123456789',task_id:9,session_id:11,received_ns:'1797897600123456789',historical_role:'BACKUP',origin:'NATIVE_CAPTURE',source_id:1,generation_id:1,raw_receipt_sha256:'a'.repeat(64),raw_sha256:digest,
+    const from=url.searchParams.get('from_ns')!,before=url.searchParams.get('before_ns')!
+    const received=wrong==='end-exclusive'?before:String(BigInt(from)+1n)
+    const hasMore=wrong==='cursor'
+    return {site_id:'41',launch_id:binding.launchId,device_id:wrong==='target'?'32':'31',address_id:'44',role:'BACKUP',
+      from_ns:wrong==='window'?String(BigInt(from)-1n):from,before_ns:before,
+      operation:'MR_MESH_SWITCH_HISTORY',evidence:rawOnly?'NATIVE_LOCAL_SOURCE_TASKS_RAW_ONLY_RECONCILED':'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED',
+      has_more:hasMore,next_cursor:hasMore?{received_ns:received,task_id:9}:null,
+      items:[{site_id:41,device_id:31,address_id:44,observed_address:wrong==='entry-address'?'192.0.2.45':target.address,terminal_at_ns:received,task_id:9,session_id:11,received_ns:received,historical_role:'BACKUP',origin:'NATIVE_CAPTURE',source_id:1,generation_id:1,raw_receipt_sha256:'a'.repeat(64),raw_sha256:digest,
         observation_semantics:rawOnly?'RAW_ONLY_UNPARSED':'DEVICE_REPORTED_SWITCH_HISTORY',observations:rawOnly?[]:[{ordinal:1,peer_name:'AP',peer_mac:'bc5a-3457-cdef',reported_role:'A',
           reported_reason:'Better RSSI',in_rssi:54,out_rssi:0,reported_switched_at:'12-31 23:59:59',reported_active_time:'00h 00m 07s',
           event_at_ns:null,ap_device_id:null,ap_identity_state:'UNKNOWN'}]}]}
@@ -65,11 +70,20 @@ it('reads actual reported device-clock text, requests the distinct native operat
   await wrapper.get('[data-testid="mr-switch-history-raw"]').trigger('click');await flushPromises()
   expect(wrapper.text()).not.toContain(original.trim())
   await vi.waitFor(()=>expect(wrapper.text()).toContain('原始响应摘要不符'))
-  wrong=true
+  wrong='target'
   await wrapper.get('[data-testid="mr-switch-history-collect"]').trigger('click');await flushPromises()
   expect(wrapper.findComponent(NcDataTable).exists()).toBe(false)
   expect(wrapper.text()).toContain('返回的切换历史证据不完整')
-  wrong=false;tampered=false
+  const queryButton=wrapper.findAll('button').find(button=>button.text()==='读取切换历史')!
+  for(const [failure,message] of [['window','接收时间范围不匹配'],['entry-address','命令范围、时间或顺序无效'],
+    ['end-exclusive','命令范围、时间或顺序无效'],['cursor','分页游标不匹配']] as const){
+    wrong=failure
+    await queryButton.trigger('click');await flushPromises()
+    expect(wrapper.text()).toContain(message)
+    expect(wrapper.findComponent(NcDataTable).exists()).toBe(false)
+    expect(wrapper.find('[data-testid="mr-switch-history-raw"]').exists()).toBe(false)
+  }
+  wrong=undefined;tampered=false
   runtime.collect.mockResolvedValueOnce({status:'raw_only'})
   await wrapper.get('[data-testid="mr-switch-history-collect"]').trigger('click');await flushPromises()
   expect(wrapper.findComponent(NcDataTable).exists()).toBe(false)
@@ -105,7 +119,8 @@ it('reopens an actual selected running switch-history task, stops exact identity
       return result
     }
     const q=new URL(path,'http://localhost').searchParams
-    return {site_id:41,launch_id:binding.launchId,device_id:q.get('device_id'),address_id:q.get('address_id'),role:q.get('role'),operation:'MR_MESH_SWITCH_HISTORY',
+    return {site_id:41,launch_id:binding.launchId,device_id:q.get('device_id'),address_id:q.get('address_id'),role:q.get('role'),
+      from_ns:q.get('from_ns'),before_ns:q.get('before_ns'),operation:'MR_MESH_SWITCH_HISTORY',
       evidence:'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED',has_more:false,next_cursor:null,items:[]}
   })
   const wrapper=shallowMount(MrReportedSwitchHistory,{props:{target},global:{stubs:{
@@ -231,7 +246,7 @@ it('archive reads exact original command receive window and same-ns pages only, 
     expect(wrapper.find('[data-testid="mr-switch-history-save-status"]').exists()).toBe(false)
     expect(wrapper.findComponent(NcDataTable).exists()).toBe(false)
     tampered=true;await wrapper.setProps({fixedWindow:window});await flushPromises()
-    expect(wrapper.text()).toContain('归档接收时间范围不匹配')
+    expect(wrapper.text()).toContain('切换历史接收时间范围不匹配')
     expect(wrapper.findComponent(NcDataTable).exists()).toBe(false)
     expect(runtime.collect).not.toHaveBeenCalled()
     await wrapper.setProps({fixedWindow:undefined});await flushPromises()
