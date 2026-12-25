@@ -30,15 +30,35 @@ def _clock_key(line: str) -> _ClockKey | None:
     return match.group("radio").lstrip("0"), parse_log_timestamp_line(line), match.group("tag")
 
 
+def _empty_scan() -> dict[str, int]:
+    return {"complete_clock_blocks": 0, "invalid_active_snapshots": 0,
+            "zero_count_rows": 0, "oversize_clock_blocks": 0}
+
+
 def _preview_fields(raw: bytes, lines: list[str], *, parsed_line_count: int | None = None,
                     line_offset: int = 0) -> dict:
-    clocks = [stamp for line in lines if (stamp := parse_log_timestamp_line(line)) is not None]
+    scan = _empty_scan()
+    clocks = []
+    previous = None
+    for index, line in enumerate(lines):
+        key = _clock_key(line)
+        if key is None:
+            continue
+        if key[1] is not None:
+            clocks.append(key[1])
+            if key != previous and (parsed_line_count is None or index < parsed_line_count):
+                scan["complete_clock_blocks"] += 1
+        previous = key
     records, issues = parse_mesh_link_table("".join(lines[:parsed_line_count]), source_label="local-mesh-log")
+    # The mature parser replaces zero-slot notes in a rejected Active snapshot with one group note.
+    scan["invalid_active_snapshots"] = sum(issue.issue_type == "无效主链快照" for issue in issues)
+    scan["zero_count_rows"] = sum(issue.issue_type == "无效 LinkCnt 槽位" for issue in issues)
     return {
         "preview": "".join(lines), "preview_bytes": len(raw),
         "preview_first_log_time": clocks[0].isoformat() if clocks else None,
         "preview_last_log_time": clocks[-1].isoformat() if clocks else None,
         "preview_observation_count": len(records), "preview_issue_count": len(issues),
+        "scan": scan,
         "observations": [
             {"line": line_offset + row.source_line_number, "radio": row.radio,
              "sample_time": row.sample_time.isoformat(), "reported_link_state": row.link_state_raw,
@@ -62,17 +82,23 @@ class _ObservationSearch:
         self._block: bytearray | None = None
         self._block_key: _ClockKey | None = None
         self._block_line = 0
+        self._scan = _empty_scan()
         self.match: dict | None = None
 
     def _close_block(self, next_offset: int | None) -> None:
-        if self._block is None:
+        block, self._block = self._block, None
+        key, self._block_key = self._block_key, None
+        if block is None:
+            if key is not None and key[1] is not None:
+                self._scan["oversize_clock_blocks"] += 1
             return
-        raw = bytes(self._block)
-        self._block = None
+        raw = bytes(block)
         fields = _preview_fields(raw, [_decode(line) for line in raw.splitlines(keepends=True)],
                                  line_offset=self._block_line - 1)
+        for name, count in fields["scan"].items():
+            self._scan[name] += count
         if fields["preview_observation_count"]:
-            self.match = {**fields, "preview_search": "FOUND", "next_preview_offset": next_offset}
+            self.match = {**fields, "scan": self._scan, "preview_search": "FOUND", "next_preview_offset": next_offset}
 
     def _part(self, part: bytes, *, end_of_line: bool) -> None:
         self._line_size += len(part)
@@ -128,7 +154,8 @@ class _ObservationSearch:
                 self._close_block(None)
         if self.match is not None:
             return self.match
-        return {**_preview_fields(b"", []), "preview_search": "EOF_WITHOUT_OBSERVATIONS", "next_preview_offset": None}
+        return {**_preview_fields(b"", []), "scan": self._scan,
+                "preview_search": "EOF_WITHOUT_OBSERVATIONS", "next_preview_offset": None}
 
 
 class LocalMeshLogInspection:

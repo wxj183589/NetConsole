@@ -23,6 +23,12 @@ export interface LocalMeshInspection {
   preview_last_log_time: string | null
   preview_observation_count: number
   preview_issue_count: number
+  scan: {
+    complete_clock_blocks: number
+    invalid_active_snapshots: number
+    zero_count_rows: number
+    oversize_clock_blocks: number
+  }
   observations: Array<{
     line: number
     radio: number
@@ -60,6 +66,7 @@ export async function inspectLocalMeshLog(
   })
   signal.throwIfAborted()
   const next = result?.next_preview_offset
+  const scan = result?.scan
   if (!result || result.site_id !== scope.siteId || result.launch_id !== scope.launchId
     || result.scope !== 'LOCAL_FILE_PREVIEW_ONLY' || result.raw_size !== file.size
     || !Number.isSafeInteger(result.expanded_size) || result.expanded_size < 1 || result.expanded_size > MAX_LOCAL_MESH_BYTES
@@ -69,6 +76,12 @@ export async function inspectLocalMeshLog(
     || typeof result.preview !== 'string' || result.preview.length > previewLimit
     || !Number.isSafeInteger(result.preview_bytes) || result.preview_bytes < 0 || result.preview_bytes > previewLimit
     || !Array.isArray(result.observations) || result.observations.length > 100
+    || !scan || [scan.complete_clock_blocks, scan.invalid_active_snapshots, scan.zero_count_rows,
+      scan.oversize_clock_blocks, result.preview_observation_count, result.preview_issue_count]
+      .some(count => !Number.isSafeInteger(count) || count < 0 || count > result.expanded_size)
+    || (scan.complete_clock_blocks === 0 && (scan.invalid_active_snapshots > 0 || scan.zero_count_rows > 0
+      || result.preview_observation_count > 0))
+    || result.preview_observation_count < result.observations.length
     || (next !== null && (next === undefined || !Number.isSafeInteger(next) || next < 0
       || next >= result.expanded_size || (searchFrom !== undefined && next <= searchFrom)))
     || result.preview_truncated !== (next !== null)
