@@ -1,7 +1,7 @@
 import type { BackendDownloadRequest } from '../../../desktop_electron/src/shared/bridge'
 import type { HistoryRole } from './v2IntegerHistoryIndex'
 
-export type V2UnattendedExportOperation = 'QUICK_PING' | 'HEARTBEAT' | 'SYSLOG' | 'PROBE_COMBINED'
+export type V2UnattendedExportOperation = 'QUICK_PING' | 'HEARTBEAT' | 'SYSLOG' | 'PROBE_COMBINED' | 'FIT_AP_OPTICAL'
 
 function validRole(role: unknown): role is HistoryRole {
   return role === 'PRIMARY' || role === 'BACKUP'
@@ -30,10 +30,12 @@ export function v2UnattendedHistoryDownloadRequest(selection: V2UnattendedExport
       || new Set(targets.map(t => t.deviceId + ':' + t.addressId)).size !== targets.length) throw new Error('V2 多地址导出范围无效')
   }
   if (targets === undefined && selection.operation === 'PROBE_COMBINED') throw new Error('联合探测导出必须明确选择管理地址')
+  if (targets !== undefined && selection.operation === 'FIT_AP_OPTICAL') throw new Error('FIT-AP 光衰导出不接受多地址范围')
   if (targets === undefined && selection.operation !== 'SYSLOG' && (!selection.deviceId || !selection.addressId)) throw new Error('V2 导出缺少整数设备或地址')
-  if (selection.operation === 'QUICK_PING' && targets === undefined && !validRole(selection.role)) throw new Error('V2 导出缺少所选管理地址角色')
+  if ((selection.operation === 'QUICK_PING' || selection.operation === 'FIT_AP_OPTICAL') && targets === undefined && !validRole(selection.role)) throw new Error(selection.operation === 'FIT_AP_OPTICAL' ? 'FIT-AP 光衰导出缺少管理地址角色' : 'V2 导出缺少所选管理地址角色')
   if (selection.role !== undefined && !validRole(selection.role)) throw new Error('V2 导出的管理地址角色无效')
   if (selection.operation === 'SYSLOG' && (selection.deviceId || selection.addressId || selection.collectionId !== undefined || selection.role !== undefined)) throw new Error('Syslog V2 导出不接受设备或地址筛选')
+  if (selection.collectionId !== undefined && selection.operation === 'FIT_AP_OPTICAL') throw new Error('FIT-AP 光衰导出不接受运行或会话筛选')
   if (selection.collectionId !== undefined && (!/^[1-9][0-9]{0,18}$/.test(selection.collectionId) || BigInt(selection.collectionId) > 9223372036854775807n)) throw new Error('V2 运行或会话筛选无效')
   const query: Record<string, string> = {
     site_id: selection.siteId,

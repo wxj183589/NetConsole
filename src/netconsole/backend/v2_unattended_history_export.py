@@ -26,7 +26,7 @@ from netconsole.services.ground_unattended.integer_syslog_ingress import Integer
 _MAX_ROWS = 100
 _MAX_BYTES = 16 * 1024 * 1024
 _OPERATIONS = {"HEARTBEAT", "SYSLOG"}
-_ENROLLED_OPERATIONS = _OPERATIONS | {"QUICK_PING", "PROBE_COMBINED", "MR_MESH_LINK", "AC_MESH_LINK"}
+_ENROLLED_OPERATIONS = _OPERATIONS | {"QUICK_PING", "PROBE_COMBINED", "MR_MESH_LINK", "AC_MESH_LINK", "FIT_AP_OPTICAL"}
 _QUICK_PING_FIELDS = (
     "session_id", "probe_sequence", "site_id", "task_id", "source_id", "generation_id",
     "device_id", "address_id", "role", "received_at", "outcome", "rtt_ms",
@@ -148,6 +148,8 @@ def build_v2_unattended_history_export(
         raise ValueError("当前 V2 无人值守导出仅支持 Heartbeat 和 Syslog")
     if collection_id is not None:
         require_id(collection_id)
+        if operation == "FIT_AP_OPTICAL":
+            raise ValueError("FIT-AP 光衰导出不接受运行或会话筛选")
     start = _utc_ns(from_at)
     end = _utc_ns(before_at)
     if end <= start or end - start > 31 * 86_400 * 1_000_000_000:
@@ -279,7 +281,7 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
     if combined and targets is None:
         raise ValueError("联合探测导出必须明确选择管理地址")
     probe = operation in {"HEARTBEAT", "QUICK_PING", "PROBE_COMBINED"}
-    if role is not None and (not probe or targets is not None or role not in ("PRIMARY", "BACKUP")):
+    if role is not None and ((not probe and operation != "FIT_AP_OPTICAL") or targets is not None or role not in ("PRIMARY", "BACKUP")):
         raise ValueError("V2 探测导出的所选管理地址角色无效")
     expected_roles = {}
     if targets is not None:
@@ -297,13 +299,17 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                 raise ValueError("完整多目标导出不允许重复设备地址")
             expected_roles[pair] = selected_role
         selections_requested = tuple(sorted(expected_roles))
-    elif probe or operation in {"MR_MESH_LINK", "AC_MESH_LINK"}:
+    elif probe or operation in {"MR_MESH_LINK", "AC_MESH_LINK", "FIT_AP_OPTICAL"}:
         require_id(device_id)
         require_id(address_id)
         selections_requested = ((device_id, address_id),)
         if probe:
             if role is None:
                 raise ValueError("V2 探测导出缺少所选管理地址角色")
+            expected_roles[device_id, address_id] = role
+        elif operation == "FIT_AP_OPTICAL":
+            if role not in ("PRIMARY", "BACKUP"):
+                raise ValueError("FIT-AP 光衰导出必须指定管理地址角色")
             expected_roles[device_id, address_id] = role
     else:
         selections_requested = ()
@@ -388,7 +394,7 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                 "device_id":device_id,"address_id":address_id,"collection_id":collection_id,
             }
             selections=[]
-            if selections_requested and operation not in {"MR_MESH_LINK", "AC_MESH_LINK"}:
+            if selections_requested and operation not in {"MR_MESH_LINK", "AC_MESH_LINK", "FIT_AP_OPTICAL"}:
                 catalog=IntegerCatalog(site)
                 for selected_device,selected_address in selections_requested:
                     detail=catalog.get_device(selected_device,after_address_id=selected_address-1 or None,limit=1)
@@ -413,7 +419,48 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                     header["coverage_scope"]="EXPLICIT_PROBE_TARGETS_ONLY"
                     header["ordering"]="FIRST_VERIFIED_OBSERVATION_RECEIVED_AT; COMPLETE_QUICK_PING_RUN_GROUPED"
             write(json.dumps(header,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode("utf-8")[:-1]+b',"items":[')
-            if operation in {"HEARTBEAT", "QUICK_PING", "PROBE_COMBINED"}:
+            if operation == "FIT_AP_OPTICAL":
+                from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import read_native_fit_ap_optical_history
+                from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+
+                cursor = None
+                while True:
+                    page = read_native_fit_ap_optical_history(
+                        site, root, fit_ap_id=device_id, address_id=address_id, role=role,
+                        from_ns=start, before_ns=end,
+                        **({"cursor_ns": cursor[0], "cursor_task": cursor[1]} if cursor else {}),
+                        limit=8,
+                    )
+                    for projected in page["items"]:
+                        task_id = require_id(int(projected["task_id"]))
+                        bound, payload, receipt = read_collection_raw_evidence(site, task_id)
+                        task = read_collection_task(site, task_id)
+                        if (
+                            task is None
+                            or bound.operation != "FIT_AP_OPTICAL"
+                            or bound.device_id != device_id or bound.address_id != address_id
+                            or bound.role != role or bound.outcome != "OBSERVED"
+                            or bound.raw_receipt_sha256 != projected["raw_receipt_sha256"]
+                            or bound.fact_count != len(projected["observations"])
+                            or task.state != "COMPLETED" or task.outcome != "OBSERVED"
+                            or task.completed_at_ns != bound.observed_at_ns
+                            or task.fact_count != bound.fact_count
+                        ):
+                            raise ValueError("FIT-AP 光衰导出 Tasks/History/Raw 身份不一致")
+                        emit_item({
+                            "history": asdict(bound), "task": asdict(task),
+                            "facts": projected["observations"], "origin": "NATIVE_CAPTURE",
+                            "raw": {
+                                "sha256": hashlib.sha256(payload).hexdigest(), "size_bytes": len(payload),
+                                "payload_base64": base64.b64encode(payload).decode("ascii"),
+                                "receipt_base64": base64.b64encode(receipt).decode("ascii"),
+                            },
+                        }, bound.fact_count)
+                    marker = page.get("next_cursor")
+                    if marker is None:
+                        break
+                    cursor = (require_id(int(marker["observed_at_ns"])), require_id(int(marker["task_id"])))
+            elif operation in {"HEARTBEAT", "QUICK_PING", "PROBE_COMBINED"}:
                 from heapq import merge
                 def pages(scope):
                     cursor=None

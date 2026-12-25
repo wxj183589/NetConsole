@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onUnmounted, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
@@ -14,6 +14,7 @@ const props = defineProps<{
 }>()
 
 const addressId = ref('')
+const addressRole = computed(() => props.addresses.find(address => String(address.address_id) === addressId.value)?.role)
 const page = ref<FitApOpticalPage>()
 const state = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
 let request: AbortController | undefined
@@ -100,6 +101,6 @@ onUnmounted(reset)
     <V2CollectionHistoryPanel
       v-if="addressId"
       :site-id="props.siteId" :launch-id="props.launchId" operation="FIT_AP_OPTICAL"
-      :device-id="props.fitApId" :address-id="addressId" />
+      :device-id="props.fitApId" :address-id="addressId" :address-role="addressRole" />
   </section>
 </template>

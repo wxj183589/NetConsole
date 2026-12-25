@@ -898,16 +898,18 @@ def open_v2_persistent_catalog(
                 raise HTTPException(400, "invalid V2 unattended export query", headers=_NO_STORE)
             if format != "json":
                 raise HTTPException(400, "V2 无人值守导出仅支持 JSON", headers=_NO_STORE)
-            if operation not in ({"HEARTBEAT", "SYSLOG", "QUICK_PING", "PROBE_COMBINED"} if runtime_admission is not None
+            if operation not in ({"HEARTBEAT", "SYSLOG", "QUICK_PING", "PROBE_COMBINED", "FIT_AP_OPTICAL"} if runtime_admission is not None
                                  else {"HEARTBEAT", "SYSLOG"}):
                 raise HTTPException(409, "当前 V2 无人值守导出不支持该业务范围", headers=_NO_STORE)
             probe = operation in {"HEARTBEAT", "QUICK_PING", "PROBE_COMBINED"}
-            if role is not None and (runtime_admission is None or not probe or targets is not None
+            if role is not None and (runtime_admission is None or (not probe and operation != "FIT_AP_OPTICAL") or targets is not None
                                      or role not in {"PRIMARY", "BACKUP"}):
                 raise HTTPException(400, "invalid V2 probe export role", headers=_NO_STORE)
-            if runtime_admission is not None and operation in {"HEARTBEAT", "QUICK_PING"} and targets is None and role is None:
-                raise HTTPException(400, "V2 探测导出缺少所选管理地址角色", headers=_NO_STORE)
+            if runtime_admission is not None and operation in {"HEARTBEAT", "QUICK_PING", "FIT_AP_OPTICAL"} and targets is None and role is None:
+                raise HTTPException(400, "FIT-AP 光衰导出缺少管理地址角色" if operation == "FIT_AP_OPTICAL" else "V2 探测导出缺少所选管理地址角色", headers=_NO_STORE)
             selected_targets=None
+            if operation == 'FIT_AP_OPTICAL' and targets is not None:
+                raise HTTPException(400, "FIT-AP 光衰导出不接受多地址范围", headers=_NO_STORE)
             if operation == 'PROBE_COMBINED' and targets is None:
                 raise HTTPException(400,'combined probe export requires explicit targets',headers=_NO_STORE)
             if targets is not None:

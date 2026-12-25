@@ -1258,9 +1258,10 @@ function validateNativeUnattendedExportScope(query: Record<string, string>, allo
     || from < 0 || before > 9223372036854 || before <= from || before - from > 31 * 86_400_000
     || ('collection_id' in query && (!['HEARTBEAT', 'QUICK_PING'].includes(query.operation) || 'targets' in query || !validId(query.collection_id)))
     || (allowTargets && (('role' in query && (!validRole(query.role) || query.operation === 'SYSLOG'))
-      || (query.operation === 'QUICK_PING' && !('targets' in query) && !validRole(query.role))))
+      || ((query.operation === 'QUICK_PING' || query.operation === 'FIT_AP_OPTICAL') && !('targets' in query) && !validRole(query.role))))
     || (query.operation === 'PROBE_COMBINED' && !validTargets)
-    || (query.operation === 'HEARTBEAT' || query.operation === 'QUICK_PING' || query.operation === 'PROBE_COMBINED'
+    || (query.operation === 'FIT_AP_OPTICAL' && ('targets' in query || !('device_id' in query) || !('address_id' in query) || !('role' in query)))
+    || (query.operation === 'HEARTBEAT' || query.operation === 'QUICK_PING' || query.operation === 'PROBE_COMBINED' || query.operation === 'FIT_AP_OPTICAL'
       ? ('targets' in query ? !validTargets : !validId(query.device_id) || !validId(query.address_id))
       : query.operation !== 'SYSLOG' || 'device_id' in query || 'address_id' in query || 'targets' in query)) {
     throw new TypeError('invalid native V2 unattended export scope')

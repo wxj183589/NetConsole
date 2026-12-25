@@ -264,7 +264,8 @@ function selectAddress(id: string) {
     <V2CollectionHistoryPanel
       v-if="selectedAddress && kind === 'fit_ap'"
       :site-id="props.siteId" :launch-id="props.launchId" operation="FIT_AP_OPTICAL"
-      :device-id="props.detail.device.device_id" :address-id="selectedAddress" />
+      :device-id="props.detail.device.device_id" :address-id="selectedAddress"
+      :address-role="addresses.find(address => identity(address.address_id) === selectedAddress)?.role" />
   </section>
 </template>
 

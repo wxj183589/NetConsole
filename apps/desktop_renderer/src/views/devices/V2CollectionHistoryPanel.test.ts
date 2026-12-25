@@ -3,8 +3,9 @@
 import { flushPromises, mount, shallowMount } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
 
-const mocks = vi.hoisted(() => ({ getV2CollectionHistory: vi.fn(), getV2CollectionHistoryRaw: vi.fn(), getV2CollectionHistoryRawEvidence:vi.fn(), getV2CollectionTaskStatus: vi.fn(), getV2ImportedMrMeshHistory:vi.fn(),getV2ImportedResourceHistory:vi.fn() }))
+const mocks = vi.hoisted(() => ({ getV2CollectionHistory: vi.fn(), getV2CollectionHistoryRaw: vi.fn(), getV2CollectionHistoryRawEvidence:vi.fn(), getV2CollectionTaskStatus: vi.fn(), getV2ImportedMrMeshHistory:vi.fn(),getV2ImportedResourceHistory:vi.fn(), downloadBackendResource: vi.fn() }))
 vi.mock('../../api/v2CollectionHistory', () => mocks)
+vi.mock('../../platform/runtime', () => ({ downloadBackendResource: mocks.downloadBackendResource }))
 const opticalMocks=vi.hoisted(()=>({getLocalOpticalHistory:vi.fn()}))
 vi.mock('../../api/v2FitApOptical',()=>opticalMocks)
 import Panel from './V2CollectionHistoryPanel.vue'
@@ -16,6 +17,33 @@ const props = {
 }
 
 afterEach(() => {Object.values(mocks).forEach(mock => mock.mockReset());opticalMocks.getLocalOpticalHistory.mockReset()})
+
+it('exports FIT-AP optical History JSON through the native Save As path', async () => {
+  mocks.downloadBackendResource.mockResolvedValue({ status: 'saved' })
+  const wrapper = mount(Panel, { props: { ...props, addressRole: 'PRIMARY' } })
+  await wrapper.get('input[aria-label="回传历史开始"]').setValue('2026-12-23T12:00')
+  await wrapper.get('input[aria-label="回传历史结束"]').setValue('2026-12-23T13:00')
+  await wrapper.get('[data-testid="export-optical-history"]').trigger('click')
+  await flushPromises()
+  expect(mocks.downloadBackendResource).toHaveBeenCalledWith(expect.objectContaining({
+    apiPath: '/api/v2/integer/unattended/history/export',
+    suggestedName: 'netconsole-v2-unattended-fit_ap_optical.json',
+    query: expect.objectContaining({ operation: 'FIT_AP_OPTICAL', device_id: props.deviceId, address_id: props.addressId, role: 'PRIMARY' }),
+    filters: [{ name: 'JSON 文件', extensions: ['json'] }],
+  }))
+  expect(wrapper.get('[role="status"]').text()).toContain('已保存')
+  wrapper.unmount()
+})
+
+it('reports Save As cancellation without creating another request', async () => {
+  mocks.downloadBackendResource.mockResolvedValue({ status: 'cancelled' })
+  const wrapper = mount(Panel, { props: { ...props, addressRole: 'BACKUP' } })
+  await wrapper.get('[data-testid="export-optical-history"]').trigger('click')
+  await flushPromises()
+  expect(mocks.downloadBackendResource).toHaveBeenCalledOnce()
+  expect(wrapper.get('[role="status"]').text()).toContain('取消保存')
+  wrapper.unmount()
+})
 
 it('queries the formal History index and replays the linked Raw evidence', async () => {
   mocks.getV2CollectionHistory.mockResolvedValueOnce({

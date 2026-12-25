@@ -11,6 +11,9 @@ import GroundNativeMrHistory from '../../components/ground-unattended/GroundNati
 import type { MrHistoryTarget } from '../../api/v2NativeMrHistory'
 import { getLocalOpticalHistory } from '../../api/v2FitApOptical'
 import type { LocalOpticalHistoryPage, LocalOpticalHistoryCursor } from '../../api/v2FitApOpticalScope'
+import { v2UnattendedHistoryDownloadRequest } from '../../api/v2UnattendedExport'
+import { downloadBackendResource } from '../../platform/runtime'
+import { exportDefinition } from '../../platform/exportActionRegistry'
 
 const props = withDefaults(defineProps<{
   siteId: IntegerWireId
@@ -32,6 +35,8 @@ const localOptical=ref(false)
 const localOpticalPage=ref<LocalOpticalHistoryPage>()
 const localOpticalCursor=ref<LocalOpticalHistoryCursor|null>(null)
 const nativeOpticalHistory = computed(() => !imported.value && props.operation === 'FIT_AP_OPTICAL')
+const exporting = ref(false)
+const exportNotice = ref('')
 const sourceChoice=ref("")
 const returnedSources=ref<Array<{source_id:string;name:string}>>([])
 const peerRows=ref<V2ImportedResourceHistoryItem[]>([])
@@ -77,7 +82,36 @@ function reset(keepSources=false) {
   if(!keepSources){sourceChoice.value='';returnedSources.value=[]}
   peerRows.value=[]
   ++epoch; controller?.abort(); imported.value=false; importedCursor.value=null; formalCursor.value=null; items.value=[]; rawPreview.value=undefined
-  state.value='idle'; error.value=''; replaying.value=undefined
+  state.value='idle'; error.value=''; exportNotice.value=''; replaying.value=undefined
+}
+function opticalExportRange() {
+  const from = Date.parse(rangeStart.value), before = Date.parse(rangeEnd.value)
+  if (!Number.isFinite(from) || !Number.isFinite(before) || before <= from) throw new Error('请选择有效的光衰历史时间范围。')
+  return { from: new Date(from).toISOString(), before: new Date(before).toISOString() }
+}
+async function exportOpticalHistory() {
+  if (props.operation !== 'FIT_AP_OPTICAL' || exporting.value) return
+  const current = epoch
+  try {
+    if (props.addressRole !== 'PRIMARY' && props.addressRole !== 'BACKUP') throw new Error('FIT-AP 光衰导出缺少管理地址角色。')
+    const range = opticalExportRange()
+    const request = v2UnattendedHistoryDownloadRequest({
+      siteId: String(props.siteId), launchId: props.launchId, operation: 'FIT_AP_OPTICAL',
+      from: range.from, before: range.before, deviceId: String(props.deviceId),
+      addressId: String(props.addressId), role: props.addressRole,
+    })
+    request.filters = exportDefinition('rail.history_v2_facts_json').filters
+    exporting.value = true; exportNotice.value = ''
+    const result = await downloadBackendResource(request)
+    if (current !== epoch) return
+    exportNotice.value = result.status === 'saved' ? 'FIT-AP 光衰历史 JSON 已保存。'
+      : result.status === 'cancelled' ? '已取消保存 FIT-AP 光衰历史 JSON。'
+      : 'FIT-AP 光衰历史 JSON 保存未确认。'
+  } catch (cause) {
+    if (current === epoch) exportNotice.value = cause instanceof Error ? cause.message : 'FIT-AP 光衰历史导出失败。'
+  } finally {
+    if (current === epoch) exporting.value = false
+  }
 }
 watch(()=>[props.siteId,props.launchId,props.operation,props.deviceId,props.addressId,props.addressRole],()=>reset(),{flush:'sync'})
 watch([rangeStart,rangeEnd],()=>{if(imported.value||meshMode.value||localOptical.value)reset()},{flush:'sync'})
@@ -299,11 +333,13 @@ async function replay(item: V2CollectionHistoryItem) {
         <button type="button" :data-testid="operation === 'AC_MESH_LINK' ? 'ac-complete-peer-history' : 'mr-complete-peer-history'" :disabled="!meshTarget" @click="openMeshMode('peer')">回传选定接收时间窗观测</button>
       </template>
       <button v-if="operation==='FIT_AP_OPTICAL'" type="button" :disabled="state==='loading'" data-testid="local-optical-history" @click="loadLocalOptical()">查看本机光衰历史数值</button>
+      <button v-if="operation==='FIT_AP_OPTICAL'" type="button" :disabled="state==='loading' || exporting || !addressRole" data-testid="export-optical-history" @click="exportOpticalHistory()">{{ exporting ? '导出中…' : '导出光衰历史 JSON' }}</button>
       <button v-if="localOptical&&localOpticalCursor" type="button" :disabled="state==='loading'" data-testid="local-optical-next" @click="loadLocalOptical(true)">下一页本机光衰</button>
       <button type="button" :data-testid="operation === 'AC_MESH_LINK' ? 'imported-ac-mesh-history' : operation === 'MR_MESH_LINK' ? 'imported-mr-mesh-history' : 'imported-resource-history'" :disabled="state === 'loading'" @click="loadImported()">读取其他电脑回传历史</button>
       <p v-if="imported && state === 'ready'">已核对回传原始命令回显及事实；每页检查 16 个历史任务，未枚举后续页不得当作完整范围。</p>
       <button v-if="imported && importedCursor" type="button" data-testid="collection-history-imported-next" @click="loadImported(true)">下一页</button>
       <button v-if="!imported && formalCursor" type="button" data-testid="collection-history-next" :disabled="state === 'loading'" @click="load(true)">下一页</button>
+      <p v-if="exportNotice" role="status">{{ exportNotice }}</p>
     </div>
     <GroundNativeMrHistory v-if="meshMode && meshTarget" :key="meshMode" :target="meshTarget" :focused="null" :ac="operation === 'AC_MESH_LINK'" :peer="meshMode==='peer'" />
     <p v-if="state === 'error'" role="alert">{{ error }}</p>

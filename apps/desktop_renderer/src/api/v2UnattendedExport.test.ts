@@ -4,6 +4,13 @@ import { v2UnattendedHistoryDownloadRequest } from './v2UnattendedExport'
 const base = { siteId: '19', launchId: 'a'.repeat(32), from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
 
 describe('v2UnattendedHistoryDownloadRequest', () => {
+  it('creates an exact FIT-AP optical History JSON scope with role', () => {
+    const request = v2UnattendedHistoryDownloadRequest({ ...base, operation: 'FIT_AP_OPTICAL', deviceId: '17', addressId: '13', role: 'BACKUP' })
+    expect(request.query).toMatchObject({ operation: 'FIT_AP_OPTICAL', device_id: '17', address_id: '13', role: 'BACKUP', format: 'json' })
+    expect(() => v2UnattendedHistoryDownloadRequest({ ...base, operation: 'FIT_AP_OPTICAL', deviceId: '17', addressId: '13' })).toThrow('管理地址角色')
+    expect(() => v2UnattendedHistoryDownloadRequest({ ...base, operation: 'FIT_AP_OPTICAL', deviceId: '17', addressId: '13', role: 'PRIMARY', collectionId: '8' })).toThrow('运行或会话')
+    expect(() => v2UnattendedHistoryDownloadRequest({ ...base, operation: 'FIT_AP_OPTICAL', targets: [{ deviceId: '17', addressId: '13', role: 'PRIMARY' }] })).toThrow('多地址')
+  })
   it('creates a bounded Heartbeat V2 export request with integer target identity', () => {
     const request = v2UnattendedHistoryDownloadRequest({ ...base, operation: 'HEARTBEAT', deviceId: '17', addressId: '13' })
     expect(request.apiPath).toBe('/api/v2/integer/unattended/history/export')
