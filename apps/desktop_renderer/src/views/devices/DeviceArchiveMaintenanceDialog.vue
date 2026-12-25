@@ -54,6 +54,7 @@ const options = ref<DeviceMaintenanceOptions | null>(null)
 const profile = ref<Record<string, unknown>>({})
 const original = ref<Record<string, unknown>>({})
 const enabled = reactive<Partial<Record<DeviceMaintenanceField, boolean>>>({})
+let initialiseGeneration = 0
 
 const phaseOptions: Array<{ value: ProjectPhase; label: string }> = [
   { value: 'phase_1', label: '一期' }, { value: 'phase_2', label: '二期' },
@@ -91,6 +92,11 @@ function reset(): void {
 }
 
 async function initialise(): Promise<void> {
+  const generation = ++initialiseGeneration
+  const targetKey = `${props.mode}:${props.group}:${props.device?.device_uuid || ''}:${props.deviceUuids.join(',')}`
+  const isCurrent = (): boolean => generation === initialiseGeneration
+    && props.modelValue
+    && targetKey === `${props.mode}:${props.group}:${props.device?.device_uuid || ''}:${props.deviceUuids.join(',')}`
   reset()
   loading.value = true
   try {
@@ -99,6 +105,7 @@ async function initialise(): Promise<void> {
       const [editProfile, maintenanceOptions] = await Promise.all([
         getDeviceEditProfile(props.device.device_uuid), optionRequest,
       ])
+      if (!isCurrent()) return
       const values = {
         ...editProfile,
         base_revision: editProfile.base_revision || maintenanceOptions?.revision || '',
@@ -111,22 +118,32 @@ async function initialise(): Promise<void> {
       original.value = structuredClone(values)
       options.value = maintenanceOptions
     } else {
-      options.value = await optionRequest
+      const maintenanceOptions = await optionRequest
+      if (!isCurrent()) return
+      options.value = maintenanceOptions
       profile.value = {
         project_phase: 'unspecified', work_scope_status: 'included', debugging_status: 'included', work_scope_reason: '', location: '',
         device_vendor: '', device_category: '', device_subcategory: '', login_protocol: 'SSH', remark: '',
         line_uid: '', station_uid: '', section_uid: '', engineering_node_uid: '', construction_project_uid: '', service_station_uids: [],
       }
     }
+    if (!isCurrent()) return
   } catch (cause) {
+    if (!isCurrent()) return
     ElMessage.error(cause instanceof Error ? cause.message : '设备维护资料加载失败')
     emit('update:modelValue', false)
   } finally {
-    loading.value = false
+    if (isCurrent()) loading.value = false
   }
 }
 
-watch(() => props.modelValue, value => { if (value) void initialise() })
+watch(() => [props.modelValue, props.mode, props.group, props.device?.device_uuid, props.deviceUuids.join(',')], values => {
+  if (values[0]) void initialise()
+  else {
+    initialiseGeneration += 1
+    loading.value = false
+  }
+})
 
 function valuesEqual(a: unknown, b: unknown): boolean {
   return JSON.stringify(a ?? null) === JSON.stringify(b ?? null)

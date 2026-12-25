@@ -39,4 +39,13 @@ describe('device archive maintenance dialog', () => {
     expect(source).toContain('startDeviceMaintenanceResultExport(batchId)')
     expect(source).not.toContain('new Blob(')
   })
+
+  it('ignores late profile and options responses after the dialog target changes or closes', () => {
+    expect(source).toContain('let initialiseGeneration = 0')
+    expect(source).toContain('const generation = ++initialiseGeneration')
+    expect(source).toContain('const isCurrent = (): boolean => generation === initialiseGeneration')
+    expect(source).toContain('&& props.modelValue')
+    expect(source).toContain('if (!isCurrent()) return')
+    expect(source).toContain('initialiseGeneration += 1')
+  })
 })
