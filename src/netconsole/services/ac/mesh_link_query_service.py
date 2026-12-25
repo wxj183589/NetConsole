@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from netconsole.core.database import Database
 from netconsole.core.paths import PathResolver
 from netconsole.services.site_manager import SiteManager
+from netconsole.utils.text_encoding import read_text_with_fallback
 from netconsole.models.api.ac_management import AcApDetailDTO, AcRadioDTO
 from netconsole.models.api.ac_mesh_link import (
     AcMeshApDTO,
@@ -746,7 +747,15 @@ class AcMeshLinkQueryService:
             return AcMeshRawTailDTO(message="暂无 Mesh-Link 快照。")
         raw_path = self._raw_path(site_id, snapshot)
         if raw_path.is_file():
-            lines = raw_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            try:
+                lines = read_text_with_fallback(raw_path, replace_on_failure=False).splitlines()
+            except ValueError:
+                return AcMeshRawTailDTO(
+                    snapshot_id=snapshot.id,
+                    source_reference=self._raw_reference(site_id, snapshot),
+                    updated_at=snapshot.collected_at,
+                    message="现有 AC Mesh-Link 原始回显编码无法识别，未返回损坏文本。",
+                )
             selected = lines[-max(1, min(int(limit), 300)) :]
             return AcMeshRawTailDTO(
                 snapshot_id=snapshot.id,

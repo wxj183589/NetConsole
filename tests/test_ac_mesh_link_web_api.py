@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from tests.support.ac_mesh_link_web_fixture import build_ac_mesh_link_fixture
@@ -65,6 +66,58 @@ def test_mesh_link_get_api_is_read_only_and_raw_unavailable_is_not_an_error(tmp_
     assert {"link_status", "ap_online_status", "optical_status"}.isdisjoint(mrs.json()["items"][0])
     assert "client" not in "".join((summary.text, links.text, mrs.text, detail.text)).casefold()
     assert after == before
+
+
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-8", "gb18030", "gbk"])
+def test_mesh_link_raw_tail_uses_external_text_encoding_fallback(tmp_path: Path, encoding: str) -> None:
+    paths, _devices_db, _mesh_db = build_ac_mesh_link_fixture(tmp_path)
+    raw_path = paths.ac_mesh_link_snapshot_dir("demo", "mesh-session-1") / "raw" / "mesh_link_raw.log"
+    raw_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_path.write_bytes("display wlan mesh-link ap\r\n车地原始回显\r\n".encode(encoding))
+    app = create_app(
+        RuntimeMode.SERVER,
+        paths=paths,
+        task_service=object(),  # type: ignore[arg-type]
+        agent_service=_NoopAsyncService(),  # type: ignore[arg-type]
+        traffic_service=_NoopAsyncService(),  # type: ignore[arg-type]
+        frontend_dist=tmp_path / "missing",
+    )
+
+    with TestClient(app) as client:
+        response = client.get(
+            "/api/ac-management/mesh-links/raw-tail",
+            params={"snapshot_id": 1, "limit": 10},
+        )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["available"] is True
+    assert payload["lines"][-1] == "车地原始回显"
+    assert "�" not in "\n".join(payload["lines"])
+
+
+def test_mesh_link_raw_tail_reports_unrecognized_encoding_without_replacement(tmp_path: Path) -> None:
+    paths, _devices_db, _mesh_db = build_ac_mesh_link_fixture(tmp_path)
+    raw_path = paths.ac_mesh_link_snapshot_dir("demo", "mesh-session-1") / "raw" / "mesh_link_raw.log"
+    raw_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_path.write_bytes(b"\xff\xfe\x00\x81\x82\x83")
+    app = create_app(
+        RuntimeMode.SERVER,
+        paths=paths,
+        task_service=object(),  # type: ignore[arg-type]
+        agent_service=_NoopAsyncService(),  # type: ignore[arg-type]
+        traffic_service=_NoopAsyncService(),  # type: ignore[arg-type]
+        frontend_dist=tmp_path / "missing",
+    )
+
+    with TestClient(app) as client:
+        response = client.get("/api/ac-management/mesh-links/raw-tail", params={"snapshot_id": 1})
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["available"] is False
+    assert "编码无法识别" in payload["message"]
+    assert payload["lines"] == []
 
 
 def test_mesh_link_router_exposes_one_controlled_post_operation(tmp_path: Path) -> None:

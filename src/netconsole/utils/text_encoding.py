@@ -134,12 +134,14 @@ def read_text_auto(path: Path) -> str:
     return decode_text_auto(Path(path).read_bytes())
 
 
-def read_text_with_fallback(path: Path) -> str:
-    return read_text_with_encoding(path).text
+def read_text_with_fallback(path: Path, *, replace_on_failure: bool = True) -> str:
+    return read_text_with_encoding(path, replace_on_failure=replace_on_failure).text
 
 
-def read_text_with_encoding(path: Path) -> TextDecodeResult:
-    return decode_bytes_with_fallback(Path(path).read_bytes())
+def read_text_with_encoding(path: Path, *, replace_on_failure: bool = True) -> TextDecodeResult:
+    return decode_bytes_with_fallback(
+        Path(path).read_bytes(), replace_on_failure=replace_on_failure
+    )
 
 
 def clean_device_text(text: str) -> str:
