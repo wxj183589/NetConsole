@@ -320,6 +320,7 @@ describe('persisted heartbeat UI', () => {
       expect(vm.nativeVisibleHistory).toHaveLength(33)
       await flushPromises()
       expect(wrapper.get('[data-testid="mature-heartbeat-history"]').text()).toContain('成功')
+      expect(wrapper.text()).not.toContain('已读取的记录中没有匹配的已验证事实。')
       expect(nativeApi.history).toHaveBeenCalledTimes(2)
     } finally { wrapper.unmount() }
   })

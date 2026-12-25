@@ -628,7 +628,7 @@ const metrics = computed(() => {
           </tr></tbody>
         </table>
         <el-alert v-if="nativeRawHistoryError" :title="nativeRawHistoryError" type="error" :closable="false" />
-        <p v-else-if="nativeHistoryState === 'ready'" class="empty">{{ nativeHistoryHasMore
+        <p v-else-if="nativeHistoryState === 'ready' && !nativeVisibleHistory.length" class="empty">{{ nativeHistoryHasMore
           ? t('ground.heartbeat.history_no_match_yet', '当前已读取的记录中没有匹配项，可继续加载。')
           : t('ground.heartbeat.history_no_match', '已读取的记录中没有匹配的已验证事实。') }}</p>
       </template>
