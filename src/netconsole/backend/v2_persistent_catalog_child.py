@@ -1489,7 +1489,8 @@ def serve_from_parent(
                     if isinstance(exc, PersistentCatalogSidecarsPresent):
                         _event(output, failed, reason="DATABASE_SIDECARS_REQUIRE_REVIEW")
                         return 1
-                    if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_BUSY:
+                    code = getattr(exc, "sqlite_errorcode", None)
+                    if type(code) is int and (code & 0xff) == sqlite3.SQLITE_BUSY:
                         _event(output, failed, reason="DATABASE_BUSY")
                         return 1
                 raise

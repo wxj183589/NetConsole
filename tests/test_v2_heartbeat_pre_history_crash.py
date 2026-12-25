@@ -75,9 +75,22 @@ def _capture_before_first_history(folder, reservation, leaf, guard, reached, bou
             Event().wait()
 
 
-def _serve_after_exit(folder):
+def _serve_after_exit(folder, sqlite_code=None):
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(controls, "_BOUNDARY_NAMES", frozenset())
+        if sqlite_code is not None:
+            original_open = repository._ReadOnlySite._open
+
+            def open_site(site, store):
+                try:
+                    return original_open(site, store)
+                except sqlite3.OperationalError as error:
+                    assert error.sqlite_errorcode == sqlite3.SQLITE_BUSY
+                    extended = sqlite3.OperationalError(str(error))
+                    extended.sqlite_errorcode = int(sqlite_code)
+                    raise extended from error
+
+            patch.setattr(repository._ReadOnlySite, "_open", open_site)
         return _serve_after_exit_bound(folder)
 
 
@@ -284,7 +297,7 @@ def _product_child_command(folder):
     (folder / "catalog-runtime").mkdir(exist_ok=True)
     command = [sys.executable, "-c", "from pathlib import Path; import sys; "
                "from test_v2_heartbeat_pre_history_crash import _serve_after_exit; "
-               "raise SystemExit(_serve_after_exit(Path(sys.argv[1])))", str(folder)]
+               "raise SystemExit(_serve_after_exit(Path(sys.argv[1]), *sys.argv[2:]))", str(folder)]
     wire = {"schema": 1, "profile": "persistent-readonly", "session_token": _TOKEN,
             "operator_directory": str(folder), "launch_id": "b" * 32}
     return source, env, command, wire
@@ -309,12 +322,16 @@ def test_formal_startup_distinguishes_sqlite_busy_and_retained_sidecars(monkeypa
     journal = database.with_suffix(".sqlite3-journal")
     source, env, command, wire = _product_child_command(tmp_path)
 
-    def assert_refusal(reason):
+    def assert_refusal(reason, sqlite_code=None):
         evidence = {p: p.read_bytes() for root in (leaf, profile) for p in root.rglob("*") if p.is_file()}
-        result = subprocess.run(command, cwd=source, env=env, input=json.dumps(wire) + chr(10),
+        args = command if sqlite_code is None else [*command, str(sqlite_code)]
+        result = subprocess.run(args, cwd=source, env=env, input=json.dumps(wire) + chr(10),
                                 capture_output=True, text=True, encoding="utf-8", timeout=25, check=False)
         assert result.returncode == 1, result.stderr
-        assert [json.loads(line) for line in result.stdout.splitlines()] == [{"event": "startup-blocked", "reason": reason}]
+        event = {"event": "startup-blocked"}
+        if reason is not None:
+            event["reason"] = reason
+        assert [json.loads(line) for line in result.stdout.splitlines()] == [event]
         assert {p: p.read_bytes() for root in (leaf, profile) for p in root.rglob("*") if p.is_file()} == evidence
 
     if crash:
@@ -338,6 +355,8 @@ def test_formal_startup_distinguishes_sqlite_busy_and_retained_sidecars(monkeypa
             db.execute("BEGIN EXCLUSIVE")
             assert not journal.exists()
             assert_refusal("DATABASE_BUSY")
+            assert_refusal("DATABASE_BUSY", sqlite3.SQLITE_BUSY_TIMEOUT)
+            assert_refusal(None, sqlite3.SQLITE_LOCKED_SHAREDCACHE)
             db.rollback()
         reopened = subprocess.run(command, cwd=source, env=env, input=json.dumps(wire) + chr(10),
                                   capture_output=True, text=True, encoding="utf-8", timeout=25, check=False)
