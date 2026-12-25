@@ -110,7 +110,10 @@ def test_history_uses_system_name_alias_and_rejects_reversed_range(tmp_path: Pat
         conn.execute("UPDATE devices SET system_name = 'MR-01-ALIAS' WHERE device_uuid = 'mr-01-ct'")
         conn.commit()
     with closing(sqlite3.connect(links_db)) as conn:
-        conn.execute("UPDATE vehicle_mr_online_links SET peer_name = 'MR-01-ALIAS' WHERE peer_name = '列车01-MR-CT'")
+        conn.execute(
+            "UPDATE vehicle_mr_online_links SET peer_name = 'MR-01-ALIAS', peer_mac = '10:00:00:00:00:01' "
+            "WHERE peer_name = '列车01-MR-CT'"
+        )
         conn.commit()
     service = AcMeshLinkQueryService(paths, now_provider=lambda: datetime(2026, 7, 14, 12, 0, 10))
     detail = service.get_mr_link_detail("demo", "mr-01-ct")
