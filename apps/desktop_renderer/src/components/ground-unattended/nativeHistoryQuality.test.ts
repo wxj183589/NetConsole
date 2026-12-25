@@ -58,3 +58,12 @@ it('does not join repeated Quick Ping sequence numbers across tasks in one sessi
   expect(rows).toHaveLength(1)
   expect(rows[0]).toMatchObject({ missingSequences:1n, runs:[{count:2,first:{task:'7',sequence:1n},last:{task:'7',sequence:2n}}] })
 })
+
+it('does not join returned Heartbeat loss streaks across distinct origin runs', () => {
+  const returned = [
+    probe(primary, 1n, null, { returned: true, originRunId: '9007199254740992', originSlotSequence: '4' } as Partial<VerifiedPageProbe>),
+    probe(primary, 2n, null, { returned: true, originRunId: '9007199254740993', originSlotSequence: '1' } as Partial<VerifiedPageProbe>),
+  ]
+  const [row] = summarizeHistoryQuality([primary], returned)
+  expect(row).toMatchObject({ returned: true, total: 2, missingReplies: 2, missingSequences: 0n, runs: [] })
+})

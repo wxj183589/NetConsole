@@ -63,3 +63,15 @@ it('rejects a Heartbeat fact whose probe sequence does not match the selected pa
   await expect(verifyPageProbeChart([{ target: hb, item: hbRow }], new AbortController().signal))
     .rejects.toThrow('Heartbeat 原始证据不匹配')
 })
+
+it('carries verified returned Heartbeat origin identity into the quality proof', async () => {
+  heartbeat.mockReset().mockResolvedValue({
+    received_at: stamp, probe_sequence: 1, outcome: 'NO_REPLY', rtt_ms: null,
+    observed_target: '192.0.2.14', timeout_ms: 1000, machine_return: true,
+    origin_run_id: '9007199254740992', origin_slot_sequence: 4,
+  })
+  const hb = { ...target, kind: 'HEARTBEAT' as const, addressId: '14' }
+  const hbRow = { ...row, address_id: 14, run_id: 9, session_id: null, task_id: null, capture_launch_id: null, sequence: 1 }
+  const [result] = await verifyPageProbeChart([{ target: hb, item: hbRow }], new AbortController().signal)
+  expect(result?.proof).toMatchObject({ originRunId: '9007199254740992', originSlotSequence: '4' })
+})
