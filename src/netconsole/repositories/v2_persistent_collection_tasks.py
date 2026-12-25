@@ -753,6 +753,35 @@ def read_pending_heartbeat_recovery_page(site, *, source_id, generation_id, befo
     return rows[:32], rows[31][0] if len(rows) > 32 else None
 
 
+def _require_raw_tasks_history_binding(site: _ReadOnlySite, item: CollectionHistoryItem) -> None:
+    """Check the persisted Tasks and session owner of one closed History row."""
+    _require_collection_read_domains(site, "tasks")
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
+        db.execute("BEGIN")
+        _verify_collection_schema(db, "tasks")
+        task = db.execute(
+            """SELECT ca.session_id,ca.operation,ca.source_id,ca.generation_id,ca.device_id,ca.address_id,ca.role,
+               s.task_id,s.source_id,s.generation_id,t.state,ca.completed_at_ns,ca.outcome,ca.fact_count,
+               ca.raw_receipt_sha256,ca.raw_file_id,ca.receipt_file_id,ca.raw_locator
+               FROM collection_admissions AS ca JOIN tasks AS t USING(task_id)
+               JOIN sessions AS s ON s.session_id=ca.session_id WHERE ca.task_id=?""",
+            (item.task_id,),
+        ).fetchone()
+    expected_state = {
+        "OBSERVED": "COMPLETED",
+        "RAW_ONLY": "RAW_ONLY",
+        "FAILED": "FAILED",
+        "CANCELLED": "CANCELLED",
+        "DRAIN_UNCONFIRMED": "DRAIN_UNCONFIRMED",
+    }.get(item.outcome)
+    if not site.active() or expected_state is None or task != (
+        item.session_id, item.operation, item.source_id, item.generation_id, item.device_id, item.address_id, item.role,
+        item.task_id, item.source_id, item.generation_id, expected_state, item.observed_at_ns, item.outcome,
+        item.fact_count, item.raw_receipt_sha256, item.raw_file_id, item.receipt_file_id, item.raw_locator,
+    ):
+        raise PermissionError("collection Raw Tasks/History terminal binding differs")
+
+
 def read_collection_history(
     site: _ReadOnlySite, *, operation: str, device_id: int | None, address_id: int | None,
     after_observed_at_ns: int = 0, before_observed_at_ns: int | None = None, limit: int = 100,
@@ -1157,6 +1186,14 @@ def read_exact_persisted_task_raw(site, task_id:int, session_id:int, receipt_sha
     if verified!=item:
         raise PermissionError("persisted Raw original binding changed")
     return item,payload
+
+
+def read_closed_collection_raw(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHistoryItem, bytes]:
+    """Return closed History Raw only when its original Tasks binding agrees."""
+    with site.transaction_guard():
+        item, payload, _receipt = read_collection_raw_evidence(site, task_id)
+        _require_raw_tasks_history_binding(site, item)
+    return item, payload
 
 
 def read_persisted_task_page(site, *, operation=None, state=None, before_session_id=None, limit=50,

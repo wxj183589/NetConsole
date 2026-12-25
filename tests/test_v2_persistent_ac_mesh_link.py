@@ -143,12 +143,14 @@ def _capture(slot, host, *, stop=None):
     return mesh.capture_ac_mesh(slot, session=host, budget=budget, sample=sample, stop=stop or Event())
 
 
-def test_approved_ac_mesh_history_serves_formal_100_row_window_and_raw(native_ac, monkeypatch):
+def test_approved_ac_mesh_history_serves_formal_100_row_window_and_raw(formal_ac_owner, monkeypatch):
     from fastapi.testclient import TestClient
     from netconsole.backend import v2_persistent_catalog as catalog
 
-    site, slot, _, _, _, host = native_ac
-    assert mesh.publish_ac_mesh(_capture(slot, host), stop=Event()) == 1
+    site, slot, _, _, _, _, bind = formal_ac_owner
+    owner = bind()
+    assert owner.run()["status"] == "observed"
+    assert owner.task_snapshot()["tasks"][0]["state"] == "COMPLETED"
     with closing(site._open("history")) as db:
         (observed_at_ns,) = db.execute(
             "SELECT observed_at_ns FROM collection_history_index WHERE task_id=?", (slot.task_id,),
