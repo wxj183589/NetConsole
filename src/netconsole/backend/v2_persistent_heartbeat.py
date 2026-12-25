@@ -177,7 +177,7 @@ class _HeartbeatProductOwner:
                     with self._lock:
                         if application is None and self._application is not prior:
                             application=self._application
-                        if application is not None and (not application.drained or not self._terminal_evidence(application)):
+                        if application is not None and not application.drained:
                             self._scheduler.park_device(key,token)
 
             try:

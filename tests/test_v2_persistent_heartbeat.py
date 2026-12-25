@@ -24,7 +24,7 @@ _REPLY = b'{"resp":{"host":"192.0.2.9","seq":1,"rtt":12.25}}'
 _TIMEOUT = b'{"timeout":{"host":"192.0.2.9","seq":2}}'
 
 
-def test_heartbeat_single_owner_keeps_parked_slot_until_terminal_evidence():
+def test_heartbeat_single_owner_releases_native_drained_slot_without_task_readback():
     released = []
     owner = _HeartbeatProductOwner.__new__(_HeartbeatProductOwner)
     owner._lock = __import__("threading").RLock()
@@ -36,11 +36,47 @@ def test_heartbeat_single_owner_keeps_parked_slot_until_terminal_evidence():
         owns_parked_device=lambda key, owned_token: True,
         release_parked_device=lambda key, owned_token: released.append((key, owned_token)) or True,
     )
-    assert owner._schedule_release_after_native() is False
-    assert released == []
-    owner._application.collection_tasks = lambda: [{"outcome": "OBSERVED"}]
     assert owner._schedule_release_after_native() is True
     assert released == [("device", token)]
+
+
+def test_heartbeat_dispatch_does_not_park_native_drained_owner():
+    from concurrent.futures import Future
+
+    from netconsole.core.v2_collection_scheduler import ScheduleAdmission
+
+    class Scheduler:
+        def __init__(self):
+            self.parked = []
+
+        def submit(self, _job, _key, dispatch, **_kwargs):
+            future = Future()
+            dispatch(Event())
+            future.set_result(None)
+            return ScheduleAdmission.ACCEPTED, future
+
+        def owns_parked_device(self, _key, _token):
+            return False
+
+        def park_device(self, key, token):
+            self.parked.append((key, token))
+
+    scheduler = Scheduler()
+    owner = _HeartbeatProductOwner(
+        None,
+        SimpleNamespace(enrollment=SimpleNamespace(site_id=9)),
+        scheduler,
+    )
+    application = SimpleNamespace(drained=True)
+
+    def start_native(_selection):
+        owner._application = application
+        return {"state": "STOPPED"}
+
+    owner._start_native = start_native
+    assert owner.start((4, 5)) == {"state": "STOPPED"}
+    assert scheduler.parked == []
+    assert owner._scheduled is None
 
 
 def _fixture(monkeypatch, tmp_path, *, enabled=True, native=False):
