@@ -621,13 +621,8 @@ class IntegerSyslogIngress:
                     self._native_receive_scope = None
                     self._tcp_thread = None
                     self._retired_tcp_workers = ()
-                if stopped and self._failure_code == "DRAIN_UNCONFIRMED" and callable(getattr(self._durable,"persist_batch",None)):
-                    # Native workers retain every admitted group until its
-                    # exact receipt or a real terminal failure. This is now
-                    # positively drained; an earlier join timeout alone must
-                    # not force abort of a subsequently verified Raw run.
-                    # Any genuine durability/publication failure replaces
-                    # DRAIN_UNCONFIRMED and cannot enter this branch.
+                if stopped and self._failure_code == "DRAIN_UNCONFIRMED":
+                    # A terminal Raw or publication error replaces the temporary drain error.
                     self._state = IntegerSyslogIngressState.STOPPED
                     self._failure_code = None
                     self._last_error = None
