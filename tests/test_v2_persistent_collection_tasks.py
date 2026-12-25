@@ -396,6 +396,76 @@ def test_collection_history_and_raw_reject_row_with_wrong_site(collection_raw_pa
         read_collection_raw(view, admission.task_id)
 
 
+def test_exact_completed_receipt_retry_restores_missing_history_index(collection_raw_pair):
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task, read_collection_raw
+
+    view, admission, raw, receipt_path = collection_raw_pair
+    with closing(sqlite3.connect(view.directory / "history.sqlite3")) as db, db:
+        original = db.execute(
+            "SELECT * FROM collection_history_index WHERE task_id=?", (admission.task_id,),
+        ).fetchone()
+        assert original is not None
+        db.execute("DELETE FROM collection_history_index WHERE task_id=?", (admission.task_id,))
+
+    assert read_collection_history_task(view, admission.task_id) is None
+
+    finish_collection_task(
+        view, admission, outcome="OBSERVED", fact_count=original[11],
+        raw_receipt_sha256=original[12], raw_file_id=original[13], receipt_file_id=original[14],
+        raw_locator=original[15], observed_at_ns=original[9] + 100,
+    )
+
+    restored = read_collection_history_task(view, admission.task_id)
+    assert restored == type(restored)(*original)
+    assert restored.observed_at_ns == original[9]
+    assert receipt_path.read_bytes()
+    assert read_collection_raw(view, admission.task_id) == (restored, raw.read_bytes())
+    with closing(sqlite3.connect(view.directory / "tasks.sqlite3")) as db:
+        assert db.execute(
+            "SELECT state,outcome,completed_at_ns FROM tasks JOIN collection_admissions USING(task_id) WHERE task_id=?",
+            (admission.task_id,),
+        ).fetchone() == ("COMPLETED", "OBSERVED", original[9])
+
+
+@pytest.mark.parametrize("change", [
+    {"fact_count": None},
+    {"raw_file_id": None},
+    {"raw_receipt_sha256": "f" * 64},
+    {"raw_locator": "switch_lldp/session-9001/2.raw"},
+    {"admission": "wrong_generation"},
+])
+def test_completed_receipt_retry_refuses_missing_or_conflicting_proof(collection_raw_pair, change):
+    view, admission, _, _ = collection_raw_pair
+    with closing(sqlite3.connect(view.directory / "history.sqlite3")) as db, db:
+        original = db.execute(
+            "SELECT * FROM collection_history_index WHERE task_id=?", (admission.task_id,),
+        ).fetchone()
+        assert original is not None
+        db.execute("DELETE FROM collection_history_index WHERE task_id=?", (admission.task_id,))
+
+    kwargs = dict(
+        outcome="OBSERVED", fact_count=original[11], raw_receipt_sha256=original[12],
+        raw_file_id=original[13], receipt_file_id=original[14], raw_locator=original[15],
+        observed_at_ns=original[9] + 100,
+    )
+    target = admission
+    if change.get("admission") == "wrong_generation":
+        target = replace(admission, generation_id=admission.generation_id + 1)
+    else:
+        kwargs.update(change)
+
+    with pytest.raises(ValueError):
+        finish_collection_task(view, target, **kwargs)
+
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
+    assert read_collection_history_task(view, admission.task_id) is None
+    with closing(sqlite3.connect(view.directory / "tasks.sqlite3")) as db:
+        assert db.execute(
+            "SELECT state,outcome,completed_at_ns FROM tasks JOIN collection_admissions USING(task_id) WHERE task_id=?",
+            (admission.task_id,),
+        ).fetchone() == ("COMPLETED", "OBSERVED", original[9])
+
+
 
 def test_collection_history_cursor_preserves_equal_timestamp_tasks_without_duplicates(collection_site):
     view = _ReadOnlySite(collection_site.directory, 1, Event())
