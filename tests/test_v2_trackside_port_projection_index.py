@@ -85,3 +85,29 @@ def test_snapshot_port_index_matches_plain_pages_and_cap_fallback(inventory,monk
     assert updated["Scope AP 4"]["switch_port_observed_at_ns"]=="230"
     assert updated["Scope AP 4"]["lldp_observed_at_ns"]=="200"
     assert list(reader.iter_trackside_ap_snapshot_pages(scope))==plain_pages()
+
+
+def test_equivalent_ipv6_port_and_lldp_peer_keep_verified_port_projection(inventory):  # noqa: F811
+    site,scope,ap,_,_,_,source,peer,lldp,*_=inventory
+    site.register_management_address(ap,"BACKUP","2001:db8::21")
+    reported=peer|{"neighbor_ip":"2001:0DB8:0000:0000:0000:0000:0000:0021"}
+    lldp([reported],stamp=102)
+    with site._open("static") as db:
+        [(switch,address)]=db.execute("SELECT d.device_id,a.address_id FROM devices d JOIN management_addresses a USING(device_id) WHERE d.name='TEST switch'").fetchall()
+    port={"interface_name":"GE1/0/1","link_status":"UP","neighbor_ip":"2001:db8::21",
+          "neighbor_mac":peer["neighbor_mac"],"rx_power":"-4.4"}
+    publish_switch_port_snapshot(scope,task_id=400,session_id=401,device_id=switch,address_id=address,
+        source_id=source,generation_id=1,observed_at_ns=103,evidence="d"*64,ports=[port])
+
+    row=next(row for row in reader.read_trackside_ap_business(scope)["items"] if row["fit_ap_id"]==ap)
+
+    assert row["association_state"]=="reported_ip_match"
+    assert row["switch_port_observed_at_ns"]=="103"
+    assert row["link_status"]=="UP" and row["switch_rx_power"]==-4.4
+    with site._open("dynamic") as db:
+        [(lldp_raw,port_raw)]=db.execute("SELECT l.neighbors_json,p.ports_json FROM switch_lldp_current l JOIN switch_port_current p USING(device_id,address_id) WHERE l.device_id=? AND l.address_id=?",(switch,address)).fetchall()
+    assert json.loads(lldp_raw)==[reported]
+    assert json.loads(port_raw)==[port]
+    with site._open("history") as db:
+        [(history_raw,evidence)]=db.execute("SELECT ports_json,evidence FROM switch_port_facts WHERE task_id=400").fetchall()
+    assert json.loads(history_raw)==[port] and evidence=="d"*64

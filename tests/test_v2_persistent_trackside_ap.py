@@ -145,6 +145,23 @@ def test_conflicting_station_candidate_does_not_fall_back_to_another_switch(inve
         assert json.loads(db.execute("SELECT neighbors_json FROM switch_lldp_current WHERE device_id=?",(switch,)).fetchone()[0])==[peer]
 
 
+def test_equivalent_ipv6_management_address_matches_current_lldp_without_rewriting_report(inventory):
+    site, scope, ap, _, _, _, _, peer, lldp, _ = inventory
+    site.register_management_address(ap, "BACKUP", "2001:db8::21")
+    reported = peer | {"neighbor_ip": "2001:0DB8:0000:0000:0000:0000:0000:0021"}
+    lldp([reported], stamp=102)
+
+    row = read_trackside_ap_business(scope)["items"][0]
+
+    assert row["association_state"] == "reported_ip_match"
+    assert row["interface_name"] == reported["local_interface"]
+    with closing(site._open("static")) as db:
+        [(switch,)] = db.execute("SELECT device_id FROM devices WHERE name='TEST switch'").fetchall()
+    with closing(site._open("dynamic")) as db:
+        [(raw_json,)] = db.execute("SELECT neighbors_json FROM switch_lldp_current WHERE device_id=?", (switch,)).fetchall()
+    assert json.loads(raw_json) == [reported]
+
+
 def test_zero_replaces_old_neighbors_and_stale_generation_never_reappears(inventory):
     site, scope, ap, _, _, _, source, _, lldp, _ = inventory
     lldp([], stamp=102)
