@@ -11,6 +11,7 @@ import pytest
 
 from netconsole.application.rail_transit import v2_persistent_heartbeat as hb
 from netconsole.application.rail_transit import v2_persistent_raw_pair as pair
+from netconsole.backend.v2_persistent_heartbeat import _HeartbeatProductOwner
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import ApprovedV2CollectorReservation
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.repositories.v2_integer_foundation import _build_integer_site
@@ -21,6 +22,25 @@ from test_v2_persistent_syslog_raw_run import RunDriver
 _STAMP = "2026-01-01T12:00:00.123+08:00"
 _REPLY = b'{"resp":{"host":"192.0.2.9","seq":1,"rtt":12.25}}'
 _TIMEOUT = b'{"timeout":{"host":"192.0.2.9","seq":2}}'
+
+
+def test_heartbeat_single_owner_keeps_parked_slot_until_terminal_evidence():
+    released = []
+    owner = _HeartbeatProductOwner.__new__(_HeartbeatProductOwner)
+    owner._lock = __import__("threading").RLock()
+    token = object()
+    owner._scheduled = ("job", "device", token, None)
+    owner._application = SimpleNamespace(state="STOPPED", drained=True, collection_tasks=lambda: [{"outcome": None}])
+    owner._scheduler = SimpleNamespace(
+        owns_job=lambda job, owned_token: False,
+        owns_parked_device=lambda key, owned_token: True,
+        release_parked_device=lambda key, owned_token: released.append((key, owned_token)) or True,
+    )
+    assert owner._schedule_release_after_native() is False
+    assert released == []
+    owner._application.collection_tasks = lambda: [{"outcome": "OBSERVED"}]
+    assert owner._schedule_release_after_native() is True
+    assert released == [("device", token)]
 
 
 def _fixture(monkeypatch, tmp_path, *, enabled=True, native=False):
