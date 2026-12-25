@@ -584,6 +584,31 @@ def read_collection_task_summary(site: _ReadOnlySite, task_id: int) -> Collectio
     return CollectionTaskStatus(*row[:7])
 
 
+def read_pending_heartbeat_recovery_page(site, *, source_id, generation_id, before_session_id):
+    """Walk exact pending local Tasks by session ID, without relying on History coverage."""
+    _require_collection_domains(site, "tasks")
+    scope = (require_id(source_id), require_id(generation_id))
+    cursor = ""
+    if before_session_id is not None:
+        cursor = " AND s.session_id < ?"
+        scope = (*scope, require_id(before_session_id))
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        _verify_collection_schema(db, "tasks")
+        rows = db.execute(
+            """SELECT s.session_id, s.task_id, ca.device_id, ca.address_id, ca.role FROM sessions AS s
+               JOIN collection_admissions AS ca ON ca.session_id=s.session_id AND ca.task_id=s.task_id
+               JOIN tasks AS t ON t.task_id=s.task_id
+               WHERE s.source_id=? AND s.generation_id=? AND ca.source_id=s.source_id
+                 AND ca.generation_id=s.generation_id AND ca.operation='HEARTBEAT' AND t.state='RUNNING'
+                 AND ca.outcome IS NULL AND ca.completed_at_ns IS NULL AND ca.fact_count IS NULL"""
+            + cursor + " ORDER BY s.session_id DESC LIMIT 33", scope,
+        ).fetchall()
+    if not site.active():
+        raise PermissionError("Heartbeat recovery Tasks lease ended")
+    return rows[:32], rows[31][0] if len(rows) > 32 else None
+
+
 def _require_raw_tasks_history_binding(site: _ReadOnlySite, item: CollectionHistoryItem) -> None:
     """Check the persisted Tasks and session owner of one closed History row."""
     _require_collection_read_domains(site, "tasks")

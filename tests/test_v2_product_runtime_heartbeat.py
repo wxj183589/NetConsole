@@ -1131,3 +1131,67 @@ def test_heartbeat_drain_retains_failed_slot_across_busy_terminal_write(monkeypa
         ]
         assert cold.execute("SELECT COUNT(*) FROM heartbeat_facts").fetchone() == (0,)
     assert all(path.read_bytes() == original for path, original in untouched.items())
+
+
+def _heartbeat_exit_after_fact(tmp_path, reservation, leaf, guard):
+    import os
+
+    with pytest.MonkeyPatch.context() as patch:
+        owned, *_ = runtime_site_fixture(patch, tmp_path, (reservation, leaf, guard, [], set()), reuse=True)
+
+        def fping(**kwargs):
+            kwargs["process_observer"](_Child())
+            payload = json.dumps({"resp": {"host": kwargs["target"], "seq": 1, "rtt": 2.25}}).encode()
+            kwargs["persist_timed_output"](payload, _STAMP, kwargs["timeout_ms"])
+            return iter(())
+
+        def hard_exit(_site, _admission, **kwargs):
+            if kwargs["outcome"] == "OBSERVED":
+                os._exit(73)
+            raise RuntimeError("Heartbeat hard-exit injection did not reach the verified Fact boundary")
+
+        patch.setattr(adapter, "run_fping_v5_json", fping)
+        patch.setattr(adapter, "finish_collection_task", hard_exit)
+        application = runtime_hb.prepare_runtime_heartbeat(owned, 11, 22)()
+        application.start()
+        Event().wait(10)
+        raise RuntimeError("Heartbeat hard-exit injection was not reached")
+
+
+def test_new_runtime_recovers_verified_heartbeat_after_process_exit(monkeypatch, tmp_path, enrolled):
+    import multiprocessing
+    import sqlite3
+
+    owned, leaf, control, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    owned.register_local_source(11, 22)
+    reservation, _, guard, _, _ = enrolled
+    child = multiprocessing.get_context("spawn").Process(
+        target=_heartbeat_exit_after_fact, args=(tmp_path, reservation, leaf, guard),
+    )
+    child.start()
+    child.join(15)
+    try:
+        assert child.exitcode == 73
+    finally:
+        if child.is_alive():
+            child.kill()
+            child.join(5)
+        child.close()
+
+    binding, = control.glob("heartbeat-runtime-*-task-*.proof")
+    task_id = int(json.loads(binding.read_bytes())["task_id"])
+    with sqlite3.connect(leaf / "tasks.sqlite3") as db:
+        assert db.execute("SELECT state FROM tasks WHERE task_id=?", (task_id,)).fetchone() == ("RUNNING",)
+    with sqlite3.connect(leaf / "history.sqlite3") as db:
+        original_fact, = db.execute("SELECT * FROM heartbeat_facts").fetchall()
+        assert db.execute("SELECT count(*) FROM collection_history_index").fetchone() == (0,)
+
+    restarted = runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, "b" * 32)
+    assert restarted.collector_guard_drained
+    with sqlite3.connect(leaf / "history.sqlite3") as db:
+        assert db.execute("SELECT * FROM heartbeat_facts").fetchall() == [original_fact]
+        assert db.execute(
+            "SELECT task_id,outcome,fact_count,raw_receipt_sha256 FROM collection_history_index",
+        ).fetchone() == (task_id, "OBSERVED", 1, original_fact[-1])
+    with sqlite3.connect(leaf / "tasks.sqlite3") as db:
+        assert db.execute("SELECT state FROM tasks WHERE task_id=?", (task_id,)).fetchone() == ("COMPLETED",)
