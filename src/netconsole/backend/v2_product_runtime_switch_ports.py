@@ -173,6 +173,16 @@ def _verified_native_port_current(site, root, current, *, device_id, address_id,
     if (item.observed_at_ns,item.source_id,item.generation_id,item.role,item.outcome,item.fact_count)!=(
         stamp,source,generation,role,"OBSERVED",len(current["items"])):
         raise ValueError("switch port Current terminal History is unconfirmed")
+    if (item.raw_locator or "").startswith("machine-transfer/"):
+        from netconsole.application.rail_transit.v2_machine_transfer import verify_imported_resource_history
+        with ExitStack() as held:
+            try:
+                payload,_,facts,_,_,_=verify_imported_resource_history(site,root,held,item)
+            except (KeyError,TypeError) as exc:
+                raise ValueError("switch port Current imported evidence is malformed") from exc
+            if sha256(payload).hexdigest()!=current["evidence"] or facts!=current["items"]:
+                raise ValueError("switch port Current differs from imported immutable Facts")
+        return
     locator=f"switch_port_inventory/session-{item.session_id}/1.raw"
     if item.raw_locator!=locator or not item.raw_receipt_sha256:
         raise ValueError("switch port Current native locator differs")

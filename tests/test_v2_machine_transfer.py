@@ -3020,7 +3020,9 @@ def test_opaque_v2_resource_raw_is_not_reprojection_evidence():
         _verify_native_base_return_projection(fact,b'{"kind":"switch-port-inventory"}',site_id=8,source_id=1,generation_id=1)
 
 
-@pytest.mark.parametrize("stage",["normal","before_raw","after_facts","shared_address","normal_zte"])
+@pytest.mark.parametrize("stage",["normal","before_raw","after_facts","shared_address","normal_zte",
+    "tamper_current","tamper_facts","tamper_raw","tamper_receipt","tamper_ledger",
+    "tamper_history_source","tamper_current_source","tamper_task_outcome"])
 def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,enrolled,stage):
     from io import StringIO
     from types import SimpleNamespace
@@ -3084,7 +3086,7 @@ def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,e
     receiver.register_local_source(11,21)
     prior=receiver.static_receipt
     assert action(receiver,"import-lldp-transfer")=="failed"
-    if stage not in {"normal","shared_address","normal_zte"}:
+    if stage in {"before_raw","after_facts"}:
         helper="_write_raw" if stage=="before_raw" else "finish_collection_task"
         original=getattr(transfer,helper)
         def fail(*_a,**_k):
@@ -3148,6 +3150,58 @@ def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,e
             result=client.get(url,params=params,headers={"x-netconsole-session":token})
             assert result.status_code==200,result.text
             assert result.json()["status"]=="observed" and len(result.json()["items"])==(1 if route=="ac-fit-ap-resources" else switch_count)
+
+        if stage.startswith("tamper_"):
+            with host.hold_site() as (view,_,__):
+                imported,=read_collection_history(view,operation="SWITCH_PORT_INVENTORY",device_id=host_sw,address_id=sw_addr)
+            url="/api/v2/integer/catalog/switch-port-inventory"
+            params=shared|{"device_id":str(host_sw),"address_id":str(sw_addr)}
+            headers={"x-netconsole-session":token}
+            before=client.get(url,params=params,headers=headers).json()
+            if stage in {"tamper_raw","tamper_receipt","tamper_ledger"}:
+                path=recipient.directory/"raw"/imported.raw_locator
+                if stage=="tamper_receipt":
+                    path=path.with_suffix(".receipt")
+                elif stage=="tamper_ledger":
+                    path=recipient.directory/"raw"/"machine-transfer"/"import-ledger.json"
+                original=path.read_bytes()
+                path.write_bytes(b"{}")
+                def restore():
+                    path.write_bytes(original)
+            else:
+                domain,table,column,key,value={
+                    "tamper_current":("dynamic","switch_port_current","ports_json","device_id",host_sw),
+                    "tamper_facts":("history","switch_port_facts","ports_json","task_id",imported.task_id),
+                    "tamper_history_source":("history","collection_history_index","source_id","task_id",imported.task_id),
+                    "tamper_current_source":("dynamic","switch_port_current","source_id","device_id",host_sw),
+                    "tamper_task_outcome":("tasks","collection_admissions","outcome","task_id",imported.task_id),
+                }[stage]
+                with closing(recipient._open(domain,writable=True)) as db,db:
+                    original=db.execute(f"SELECT {column} FROM {table} WHERE {key}=?",(value,)).fetchone()[0]
+                    if column=="ports_json":
+                        from netconsole.repositories.v2_persistent_switch_ports import _ports_json
+                        changed=json.loads(original)
+                        changed[0]["interface_name"]="GE9/9/9"
+                        changed=_ports_json(changed)
+                    else:
+                        changed=source+1 if column=="source_id" else "RAW_ONLY"
+                    db.execute(f"UPDATE {table} SET {column}=? WHERE {key}=?",(changed,value))
+                def restore():
+                    with closing(recipient._open(domain,writable=True)) as db,db:
+                        db.execute(f"UPDATE {table} SET {column}=? WHERE {key}=?",(original,value))
+            try:
+                rejected=client.get(url,params=params,headers=headers)
+                if stage=="tamper_current_source":
+                    # The existing repository hides an unbound source/device.
+                    assert rejected.status_code==200 and rejected.json()["status"]=="absent",rejected.text
+                    assert rejected.json()["items"]==[]
+                else:
+                    assert rejected.status_code in {403,503},rejected.text
+                    assert "items" not in rejected.json()
+            finally:
+                restore()
+            recovered=client.get(url,params=params,headers=headers)
+            assert recovered.status_code==200 and recovered.json()==before,recovered.text
 
         _assert_resource_peer_history(client,host,host_ac,ac_addr,"AC_FIT_AP_RESOURCES",100,100,ac_raw,"COMMITTED_FACTS_NATIVE_RAW_REPARSED",source)
         _assert_resource_peer_history(client,host,host_sw,sw_addr,"SWITCH_PORT_INVENTORY",110,110,sw_raw,"COMMITTED_FACTS_NATIVE_RAW_REPARSED",source,expected_count=switch_count)
