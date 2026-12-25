@@ -31,9 +31,16 @@ V1_DATABASES = ("devices.db", "tasks.db")
 V1_TASK_TABLES = ("task_events", "task_results", "task_snapshots")
 V2_HISTORY_TABLES = (
     "collection_history_index",
+    "config_snapshot_facts",
     "device_events",
+    "heartbeat_facts",
+    "heartbeat_test_facts_v1",
     "fit_ap_resource_facts",
+    "mr_mesh_switch_history_facts",
+    "quick_ping_completion_evidence",
+    "quick_ping_facts",
     "quick_ping_test_samples_v1",
+    "syslog_facts",
     "switch_port_facts",
     "ac_mesh_link_observations",
     "mr_mesh_link_observations",
