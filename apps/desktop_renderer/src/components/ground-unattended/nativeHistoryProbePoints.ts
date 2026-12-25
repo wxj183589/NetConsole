@@ -14,7 +14,7 @@ export type HeartbeatProbeFact = Pick<CopyHeartbeatFact, 'received_at' | 'probe_
 /** Plot persisted outcomes only. No inferred cadence, loss samples, or current-IP identity. */
 function actualProbeChart(facts: ProbeFact[], targetLabel: string): NativeProbeChart | undefined {
   const times = facts.map(fact => Date.parse(fact.received_at))
-  if (!facts.length || !targetLabel || times.some(time => !Number.isFinite(time)) || new Set(times).size !== times.length
+  if (!facts.length || !targetLabel || times.some(time => !Number.isFinite(time))
       || facts.some(fact => fact.outcome === 'REPLY'
         ? typeof fact.rtt_ms !== 'number' || !Number.isFinite(fact.rtt_ms) || fact.rtt_ms < 0
         : fact.outcome !== 'NO_REPLY' || fact.rtt_ms !== null)) return undefined
@@ -28,7 +28,7 @@ function actualProbeChart(facts: ProbeFact[], targetLabel: string): NativeProbeC
 }
 
 export function completeQuickPingProbeChart(facts: IntegerQuickPingFact[], roleLabel: string, historicalAddress: string | null): NativeProbeChart | undefined {
-  // The native finite Quick Ping contract commits sequence 0, 1 and 2. Partial time selections are not complete groups.
+  // Sequence identifies each probe. Buffered reads can give distinct probes the same receive millisecond.
   if (facts.length !== 3 || ![0, 1, 2].every(sequence => facts.some(fact => fact.probe_sequence === sequence))) return undefined
   return actualProbeChart(facts, historicalAddress ? `${roleLabel} · ${historicalAddress}` : roleLabel)
 }

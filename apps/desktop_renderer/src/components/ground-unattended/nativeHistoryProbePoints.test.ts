@@ -15,7 +15,16 @@ it('requires all three actual native Quick Ping sequences and preserves observed
     [facts[0]!.received_at, 'SUCCESS', 8, 0], [facts[1]!.received_at, 'PACKET_LOSS', null, 100], [facts[2]!.received_at, 'SUCCESS', 0, 0],
   ])
   expect(chart.rows.every(row => row.target_ip === '备用管理地址')).toBe(true)
-  expect(completeQuickPingProbeChart([facts[0]!, { ...facts[1]!, received_at: facts[0]!.received_at }, facts[2]!], '主管理地址', null)).toBeUndefined()
+})
+
+it('plots all three verified probe identities when the collector recorded the same receive millisecond', () => {
+  const received = '2026-12-21T08:00:00.000+08:00'
+  const chart = completeQuickPingProbeChart(facts.map(fact => ({ ...fact, received_at: received })), '主管理地址', '10.0.0.2')
+  expect(chart?.rows.map(row => [row.received_at, row.status, row.rtt_display_ms])).toEqual([
+    [received, 'SUCCESS', 8], [received, 'PACKET_LOSS', null], [received, 'SUCCESS', 0],
+  ])
+  expect(chart?.start).toBe('2026-12-20T23:59:59.000Z')
+  expect(chart?.end).toBe('2026-12-21T00:00:01.000Z')
 })
 
 it('uses exactly the persisted copied Heartbeat probe and literal observed IP, not an inferred run', () => {

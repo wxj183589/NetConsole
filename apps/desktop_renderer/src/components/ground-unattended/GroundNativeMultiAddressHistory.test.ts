@@ -665,3 +665,32 @@ it('opens actual mature scatter only after all current-page probe evidence and c
   expect(wrapper.get('[data-testid="native-replay-clock"]').text()).toContain('1 / 1 条观测')
   wrapper.unmount()
 })
+
+it('discards late Heartbeat proof after switching the current catalog address',async()=>{
+  const stamp=binding.from
+  request.mockReset().mockImplementation(async (selection: HistorySelection) => ({items:[{
+    run_id:selection.addressId,session_id:null,sequence:1,task_id:null,capture_launch_id:null,
+    source_id:4,generation_id:5,device_id:17,address_id:selection.addressId,role:selection.role,received_at:stamp,received_utc:stamp,
+  }],has_more:false,next_cursor:null}))
+  const older=verifiedBackup(stamp)
+  const newer={...older,target_ip:'10.0.0.4',proof:{...older.proof,target:targets[1]!,observedAddress:'10.0.0.4',collection:'14'}}
+  let resolveOld!:(rows:typeof older[])=>void
+  let signal!:AbortSignal
+  chartProof.mockReset().mockImplementationOnce((_rows,requestSignal:AbortSignal)=>{
+    signal=requestSignal
+    return new Promise(resolve=>{resolveOld=resolve})
+  }).mockResolvedValueOnce([newer])
+  const wrapper=mount(GroundNativeMultiAddressHistory,{props:{targets:[targets[0]!]},global:{stubs:{ElButton:button,QuickPingChart:true}}})
+  try{
+    await flushPromises()
+    await wrapper.findAll('button').find(b=>b.text()==='核验本页探测并绘图')!.trigger('click')
+    await wrapper.setProps({targets:[targets[1]!]})
+    await flushPromises()
+    expect(signal.aborted).toBe(true)
+    expect(chartProof).toHaveBeenLastCalledWith([{target:targets[1],item:expect.objectContaining({address_id:'14'})}],expect.anything())
+    expect(wrapper.getComponent({name:'QuickPingChart'}).props('rows')).toEqual([newer])
+    resolveOld([older]);await flushPromises()
+    expect(wrapper.getComponent({name:'QuickPingChart'}).props('rows')).toEqual([newer])
+    expect(wrapper.get('[data-testid="ground-history-quality"]').text()).not.toContain('10.0.0.3')
+  }finally{wrapper.unmount()}
+})
