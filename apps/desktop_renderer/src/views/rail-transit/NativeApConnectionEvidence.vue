@@ -23,7 +23,11 @@ const visibleRows=computed(()=>{
 })
 interface LocatedEvent {row:ApConnectionEvent;after?:ApConnectionCursor}
 const reconnect=shallowRef<{start:LocatedEvent;end?:LocatedEvent;ambiguous?:true}|null>(null)
-const reconnectEndpoints=computed(()=>reconnect.value?.end?[reconnect.value.start,reconnect.value.end]:[])
+const reconnectEndpoints=computed(()=>{
+  const pair=reconnect.value
+  if(!pair)return []
+  return pair.end?[pair.start,pair.end]:[pair.start]
+})
 const reconnectSeconds=computed(()=>{
   const pair=reconnect.value
   if(!pair?.end)return ''
@@ -146,20 +150,18 @@ onBeforeUnmount(reset)
         <h5>{{ t('ground.ap_connection.reconnect', '断开与重连报告') }} · {{ reconnect.start.row.peer_mac }}</h5>
         <p v-if="reconnect.ambiguous" role="status">{{ t('ground.ap_connection.reconnect_ambiguous', '后续报告存在重复断开、端点不明或接收时间相同的情况，无法配对。') }}</p>
         <p v-else-if="!reconnect.end" role="status">{{ next?t('ground.ap_connection.reconnect_next', '已扫描批次未找到匹配的建立报告。请继续读取下一批日志。'):t('ground.ap_connection.reconnect_missing', '已扫描批次未找到匹配的建立报告。') }}</p>
-        <template v-else>
-          <p>{{ t('ground.ap_connection.reconnect_elapsed', '两条报告的接收时间差') }} {{ reconnectSeconds }} s。{{ t('ground.ap_connection.reconnect_coverage', '日志可能缺段，无法据此确认实际断开时长或期间的链路状态。') }}</p>
-          <div v-for="evidence in reconnectEndpoints" :key="rowKey(evidence.row)">
-            <p>{{ labels[evidence.row.event_kind!] }} · {{ wmeshReceivedUtc(evidence.row.received_ns) }} · {{ evidence.row.interface_name || '接口未记载' }}</p>
-            <p>任务 {{ evidence.row.task_id }} / 任务会话 {{ evidence.row.task_session_id }} · Raw 会话 {{ evidence.row.raw_session_id }} / 流 {{ evidence.row.raw_stream_id }} / 序号 {{ evidence.row.sequence }}</p>
-            <el-button data-testid="ap-reconnect-raw" :disabled="loading||rawLoading" @click="readRaw(evidence.row,evidence)">{{ t('ground.ap_connection.reconnect_raw', '读取这条报告的原始报文') }}</el-button>
-            <template v-if="raw?.evidence===evidence">
-              <p role="status">完整原始字节 {{raw.length}} · SHA-256 及收据已核证。以下为 UTF-8 解码预览。</p>
-              <pre class="ap-event-raw">{{raw.text}}</pre>
-              <el-button @click="copyRaw(evidence.row)">复制完整原始字节（Base64）</el-button>
-              <p v-if="copyStatus" role="status">{{ copyStatus }}</p>
-            </template>
-          </div>
-        </template>
+        <p v-else>{{ t('ground.ap_connection.reconnect_elapsed', '两条报告的接收时间差') }} {{ reconnectSeconds }} s。{{ t('ground.ap_connection.reconnect_coverage', '日志可能缺段，无法据此确认实际断开时长或期间的链路状态。') }}</p>
+        <div v-for="evidence in reconnectEndpoints" :key="rowKey(evidence.row)">
+          <p>{{ labels[evidence.row.event_kind!] }} · {{ wmeshReceivedUtc(evidence.row.received_ns) }} · {{ evidence.row.interface_name || '接口未记载' }}</p>
+          <p>任务 {{ evidence.row.task_id }} / 任务会话 {{ evidence.row.task_session_id }} · Raw 会话 {{ evidence.row.raw_session_id }} / 流 {{ evidence.row.raw_stream_id }} / 序号 {{ evidence.row.sequence }}</p>
+          <el-button data-testid="ap-reconnect-raw" :disabled="loading||rawLoading" @click="readRaw(evidence.row,evidence)">{{ t('ground.ap_connection.reconnect_raw', '读取这条报告的原始报文') }}</el-button>
+          <template v-if="raw?.evidence===evidence">
+            <p role="status">完整原始字节 {{raw.length}} · SHA-256 及收据已核证。以下为 UTF-8 解码预览。</p>
+            <pre class="ap-event-raw">{{raw.text}}</pre>
+            <el-button @click="copyRaw(evidence.row)">复制完整原始字节（Base64）</el-button>
+            <p v-if="copyStatus" role="status">{{ copyStatus }}</p>
+          </template>
+        </div>
       </article>
       <article v-for="row in visibleRows" :key="rowKey(row)" data-testid="ap-connection-row">
         <h5>{{row.event_kind?labels[row.event_kind]:reported[row.reported_event_type]+'（证据不足，不确认事件）'}}</h5>
