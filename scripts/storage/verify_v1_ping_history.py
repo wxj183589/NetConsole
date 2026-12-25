@@ -422,7 +422,7 @@ def verify_segment(raw: bytes, selection: SegmentSelection, static: ReconciledSt
         addresses.setdefault(key, []).append(decode_id(row["address_id"]))
 
     legacy_heartbeat = selection.profile == _LEGACY_HEARTBEAT_PROFILE
-    keys, rows, offset = set(), [], 0
+    first_ordinals, rows, offset = {}, [], 0
     # The preflight fixed the exact LF count. Walk those boundaries without
     # holding a second collection of copied line payloads.
     for ordinal in range(1, selection.row_count + 1):
@@ -433,11 +433,13 @@ def verify_segment(raw: bytes, selection: SegmentSelection, static: ReconciledSt
             line = raw[offset:end]
             value = json.loads(line.decode("utf-8"), object_pairs_hook=_unique_fields, parse_constant=_reject_constant)
             key, target, clock, sequence, identifier, old_id, role, ok, rtt, warmup = _fields(value, selection)
-            if key in keys:
-                raise ValueError("duplicate or ambiguous probe coordinate")
-            keys.add(key)
         except (ValueError, RecursionError):
             raise ValueError(f"invalid historical probe at ordinal {ordinal}") from None
+        first_ordinal = first_ordinals.setdefault(key, ordinal)
+        if first_ordinal != ordinal:
+            reason = "identical bytes" if rows[first_ordinal - 1].original_line == line else "different bytes"
+            raise ValueError(f"invalid historical probe at ordinal {ordinal}: "
+                             f"duplicate coordinate with ordinal {first_ordinal} ({reason})")
         try:
             utc = history_utc_millis(clock)
         except ValueError:

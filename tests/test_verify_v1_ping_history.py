@@ -307,6 +307,27 @@ def test_unversioned_heartbeat_rejects_mismatched_legacy_coordinates(scope, sequ
         verify_segment(raw, approved, *scope)
 
 
+@pytest.mark.parametrize("profile", ["QUICK_PING", "HEARTBEAT_LEGACY_UNVERSIONED"])
+@pytest.mark.parametrize("byte_change", ["same", "format", "result"])
+def test_duplicate_probe_reports_both_source_ordinals_without_payload(scope, profile, byte_change):
+    if profile == "QUICK_PING":
+        first, second, third = (_quick(seq=i) for i in (1, 2, 3))
+        different_result = second | {"sample": second["sample"] | {"ok": True, "rtt_ms": 0.5}}
+    else:
+        first, second, third = (_legacy_heartbeat(seq=i) for i in (1, 2, 3))
+        different_result = second | {"ok": True, "rtt_ms": 0.5}
+    raw, approved = _selected(profile, first, second, third, different_result if byte_change == "result" else second)
+    if byte_change == "format":
+        # Same decoded record and coordinate, different original line bytes.
+        raw = raw[:-2] + bytes([10])
+        approved = replace(approved, sha256=sha256(raw).hexdigest(), byte_length=len(raw))
+    with pytest.raises(ValueError) as error:
+        verify_segment(raw, approved, *scope)
+    reason = "identical bytes" if byte_change == "same" else "different bytes"
+    assert str(error.value) == f"invalid historical probe at ordinal 4: duplicate coordinate with ordinal 2 ({reason})"
+    assert error.value.__context__ is None
+
+
 def test_unversioned_heartbeat_no_generation_duplicate_remains_ambiguous(scope):
     row = _legacy_heartbeat() | {"sample_id": "old-run:192.0.2.1:3:2026-12-17T18:30:26.240"}
     for second in (row, row | {"ok": True, "rtt_ms": 0.5}):
