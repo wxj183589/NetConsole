@@ -32,7 +32,7 @@ it('reconciles each selected page observation, caches one QP proof, preserves eq
 it('joins adjacent returned slots across different host runs without changing local identity', async () => {
   const hb={...target,kind:'HEARTBEAT' as const,address:'192.0.2.13'}
   const item={...row,run_id:50,session_id:null,task_id:null,capture_launch_id:null,sequence:1}
-  const returned={received_at:stamp,probe_sequence:0,outcome:'NO_REPLY',rtt_ms:null,observed_target:hb.address,timeout_ms:1000,machine_return:true,origin_run_id:8}
+  const returned={received_at:stamp,probe_sequence:1,outcome:'NO_REPLY',rtt_ms:null,observed_target:hb.address,timeout_ms:1000,machine_return:true,origin_run_id:8}
   heartbeat.mockReset().mockResolvedValueOnce({...returned,origin_slot_sequence:4}).mockResolvedValueOnce({...returned,origin_slot_sequence:5})
   const rows=[{target:hb,item},{target:hb,item:{...item,run_id:51}}]
   const chart=await verifyPageProbeChart(rows,new AbortController().signal)
