@@ -385,7 +385,20 @@ def recover_local_quick_ping_completions(site, root, *, source_id, generation_id
                     admitted = AdmittedQuickPing(site.site_id, target.admission_id, task_id, session_id)
                     proof = json.loads(payload, object_pairs_hook=_unique)
                     _verify_native_quick_ping_completion(site, root, raw_pins, admitted, target, rows, payload, proof, launch_id)
-                    _mark_exact_quick_ping_complete(site, admitted, target)
+                    try:
+                        _mark_exact_quick_ping_complete(site, admitted, target)
+                    except OperationalError as exc:
+                        if not _is_sqlite_busy(exc):
+                            raise
+                        # The Tasks transaction rolled back. Keep the original Raw pinned while the reader drains.
+                        sleep(0.05)
+                        saved_target, _, saved_rows, saved_payload = _read_quick_ping_completion_evidence(
+                            site, task_id=task_id, session_id=session_id, launch_id=launch_id,
+                            expected_state="DISPATCH_CLAIMED",
+                        )
+                        if (saved_target, saved_rows, saved_payload) != (target, rows, payload):
+                            raise ValueError("Quick Ping committed History changed before recovery retry")
+                        _mark_exact_quick_ping_complete(site, admitted, target)
             except (OSError, ValueError, RuntimeError, TypeError, DatabaseError):
                 unconfirmed += 1
             else:
