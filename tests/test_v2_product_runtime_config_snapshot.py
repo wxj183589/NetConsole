@@ -19,6 +19,47 @@ from test_v2_product_runtime_optical import ordinary  # noqa: F401
 from test_v2_config_snapshot_capture import _RUNNING,_SAVED
 
 
+def test_config_history_route_passes_exact_paging_cursor_and_rejects_partial_scope(monkeypatch,tmp_path):
+    from fastapi import FastAPI
+    from types import SimpleNamespace
+    from netconsole.backend import v2_persistent_config_snapshot as routes
+
+    calls=[]
+    class Scheduler:
+        pass
+
+    class Owner:
+        live_static_enrollment=SimpleNamespace(catalog=SimpleNamespace(root=tmp_path))
+        def matches(self,*args):
+            return True
+        def attach_batch(self,*args):
+            pass
+        def snapshot_history(self,device,address,*,before=None):
+            calls.append((device,address,before))
+            return []
+
+    monkeypatch.setattr(routes,"ProductRuntimeConfigSnapshotCoordinator",Owner)
+    monkeypatch.setattr(routes,"CollectionScheduler",Scheduler)
+    app=FastAPI()
+    @app.middleware("http")
+    async def authenticated(request,call_next):
+        request.state.desktop_session_authenticated=True
+        return await call_next(request)
+
+    routes.install_persistent_config_snapshot_routes(app,SimpleNamespace(site_id=1,directory=tmp_path/"1",active=lambda:True),
+        "a"*32,owner=Owner(),scheduler=Scheduler())
+    params={"site_id":"1","requested_launch_id":"a"*32,"device_id":"9007199254740993","address_id":"2"}
+    path="/api/v2/integer/catalog/config-snapshot"
+    with TestClient(app) as client:
+        assert client.get(path,params=params).status_code==200
+        assert client.get(path,params=params|{"before_observed_at_ns":"40","before_task_id":"9007199254740994"}).status_code==200
+        assert calls==[(9007199254740993,2,None),(9007199254740993,2,(40,9007199254740994))]
+        for extra in ({"before_task_id":"1"},{"before_observed_at_ns":"40"},
+                      {"before_observed_at_ns":"0","before_task_id":"1"}):
+            assert client.get(path,params=params|extra).status_code==400
+        assert len(calls)==2
+
+
 def test_runtime_config_exact_private_prepare_raw_facts_and_rejected_capture(ordinary,monkeypatch,tmp_path):
     f=ordinary;site=f.site
     # Model a real existing native site before the new capability. Preserve
@@ -188,6 +229,13 @@ def test_runtime_config_exact_private_prepare_raw_facts_and_rejected_capture(ord
         history=client.get(path,params=reopened_params,headers=reopened_headers)
         assert history.status_code==200,history.text
         assert {row["outcome"] for row in history.json()["items"]}=={"OBSERVED","RAW_ONLY"}
+        newest=history.json()["items"][0]
+        older=client.get(path,params=reopened_params|{"before_observed_at_ns":newest["observed_at_ns"],
+            "before_task_id":newest["task_id"]},headers=reopened_headers)
+        assert older.status_code==200,older.text
+        assert older.json()["items"]==history.json()["items"][1:]
+        for invalid in ({"before_task_id":newest["task_id"]},{"before_observed_at_ns":"0","before_task_id":"1"}):
+            assert client.get(path,params=reopened_params|invalid,headers=reopened_headers).status_code==400
         payload=client.get(path+"/"+first["task_id"],params=reopened_params,headers=reopened_headers)
         assert payload.status_code==200 and payload.json()["running"]==body["running"]
 

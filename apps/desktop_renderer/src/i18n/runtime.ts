@@ -16,6 +16,7 @@ const en: Record<string, string> = {
   'devices.editor.primary_address': 'Primary management address',
   'devices.editor.backup_address': 'Backup management address',
   'config.batch.view_snapshot': 'View snapshot from this batch',
+  'config.history.load_more': 'Load older history',
   'config.snapshot.source_device': 'Device ID',
   'config.snapshot.source_address': 'Address ID',
   'shell.global_navigation': 'Global navigation',
