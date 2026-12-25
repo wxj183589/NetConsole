@@ -42,7 +42,11 @@ async function load() {
     scope.value=current;data.value=result;editable.value=ready.rail_placement_edit_enabled===true
   } catch(cause) {if(!controller.signal.aborted) error.value=String(cause)}
 }
-const stationNames=computed(()=>new Map(data.value?.stations.map(s=>[s.org_id,s.name])))
+const stationNames=computed(()=>{
+  const counts=new Map<string,number>()
+  for(const s of data.value?.stations||[])counts.set(s.name,(counts.get(s.name)||0)+1)
+  return new Map(data.value?.stations.map(s=>[s.org_id,(counts.get(s.name)||0)>1?`${s.name} (#${s.org_id})`:s.name]))
+})
 function apLabel(a:RailPlacement['aps'][number]) {return [a.name,a.organization,a.controller].filter(Boolean).join(' · ')}
 const apNames=computed(()=>new Map(data.value?.aps.map(a=>[a.device_id,apLabel(a)])))
 const ambiguousAps=computed(()=>{
@@ -54,7 +58,12 @@ const segments=computed(()=>data.value?.segments.filter(s=>!station.value||s.fro
 function directionLabel(d:string){return d.toUpperCase()==='UP'?'上行':d.toUpperCase()==='DOWN'?'下行':d}
 const directions=computed(()=>[...new Set(segments.value.map(s=>s.direction))])
 const filtered=computed(()=>segments.value.filter(s=>!direction.value||s.direction===direction.value))
-const segmentNames=computed(()=>new Map((data.value?.segments||[]).map(s=>[s.segment_id,`${stationNames.value.get(s.from_org_id)} → ${stationNames.value.get(s.to_org_id)} · ${directionLabel(s.direction)}`])))
+const segmentNames=computed(()=>{
+  const labels=(data.value?.segments||[]).map(s=>({id:s.segment_id,label:`${stationNames.value.get(s.from_org_id)} → ${stationNames.value.get(s.to_org_id)} · ${directionLabel(s.direction)}`}))
+  const counts=new Map<string,number>()
+  for(const s of labels)counts.set(s.label,(counts.get(s.label)||0)+1)
+  return new Map(labels.map(s=>[s.id,(counts.get(s.label)||0)>1?`${s.label} (#${s.id})`:s.label]))
+})
 type Row={name:string;interval:string;direction:string;key:string}
 const rows=computed<Row[]>(()=> {
   const bySegment=new Map(filtered.value.map(s=>[s.segment_id,s]))
@@ -139,7 +148,7 @@ onBeforeUnmount(()=>{unsubscribe?.();clear()})
     <template v-if="data">
       <el-button v-if="editable" data-testid="rail-import-open" :disabled="busy" @click="importOpen=true">批量导入工程关联</el-button>
       <div class="placement-controls">
-        <label>车站 <select v-model="station" :disabled="busy" @change="direction='';segment=''"><option value="">所有车站</option><option v-for="s in data.stations" :key="s.org_id" :value="s.org_id">{{s.name}}</option></select></label>
+        <label>车站 <select v-model="station" :disabled="busy" @change="direction='';segment=''"><option value="">所有车站</option><option v-for="s in data.stations" :key="s.org_id" :value="s.org_id">{{stationNames.get(s.org_id)}}</option></select></label>
         <label>方向 <select v-model="direction" :disabled="busy" @change="segment=''"><option value="">所有方向</option><option v-for="d in directions" :key="d" :value="d">{{directionLabel(d)}}</option></select></label>
         <label>区间 <select v-model="segment" :disabled="busy"><option value="">请选择已登记区间</option><option v-for="s in filtered" :key="s.segment_id" :value="s.segment_id">{{segmentNames.get(s.segment_id)}}</option></select></label>
         <label>AP <select v-model="ap" :disabled="busy"><option value="">请选择已登记 AP</option><option v-for="a in data.aps" :key="a.device_id" :value="a.device_id" :disabled="ambiguousAps.has(apLabel(a))">{{apLabel(a)}}{{ambiguousAps.has(apLabel(a)) ? "（身份待核对）" : ""}}</option></select></label>
@@ -148,8 +157,8 @@ onBeforeUnmount(()=>{unsubscribe?.();clear()})
       <div v-if="editable" class="placement-controls">
         <el-button :disabled="busy" @click="showRegister=!showRegister">{{showRegister?'取消登记':'登记真实区间'}}</el-button>
         <template v-if="showRegister">
-          <label>起点站 <select v-model="startStation" :disabled="busy"><option value="">请选择</option><option v-for="s in data.stations" :key="s.org_id" :value="s.org_id">{{s.name}}</option></select></label>
-          <label>终点站 <select v-model="endStation" :disabled="busy"><option value="">请选择</option><option v-for="s in data.stations" :key="s.org_id" :value="s.org_id" :disabled="s.org_id===startStation">{{s.name}}</option></select></label>
+          <label>起点站 <select v-model="startStation" :disabled="busy"><option value="">请选择</option><option v-for="s in data.stations" :key="s.org_id" :value="s.org_id">{{stationNames.get(s.org_id)}}</option></select></label>
+          <label>终点站 <select v-model="endStation" :disabled="busy"><option value="">请选择</option><option v-for="s in data.stations" :key="s.org_id" :value="s.org_id" :disabled="s.org_id===startStation">{{stationNames.get(s.org_id)}}</option></select></label>
           <label>实际方向 <select v-model="newDirection" :disabled="busy"><option value="">请选择</option><option value="UP">上行</option><option value="DOWN">下行</option></select></label>
           <el-button type="primary" :disabled="busy||!startStation||!endStation||startStation===endStation||!newDirection" @click="createSegment">确认登记区间</el-button>
         </template>

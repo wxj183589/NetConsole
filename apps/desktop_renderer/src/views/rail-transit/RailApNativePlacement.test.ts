@@ -7,6 +7,48 @@ vi.mock('../../platform/runtime',()=>({getRuntimeConfig:()=>({integerPersistentR
 vi.mock('../../api/client',()=>({apiRequest:mocks.request}))
 vi.mock('../../components/feedback/useConfirm',()=>({useConfirm:()=>({confirm:mocks.confirm})}))
 describe('native AP engineering workspace',()=>{
+  it('distinguishes same-name stations and segments when changing an exact saved association',async()=>{
+    const data={site_id:8,launch_id:mocks.binding.launchId,
+      stations:[{org_id:1,name:'站A'},{org_id:2,name:'站B'},{org_id:7,name:'站A'},{org_id:8,name:'站B'}],
+      segments:[{segment_id:3,from_org_id:1,to_org_id:2,direction:'UP'},{segment_id:6,from_org_id:7,to_org_id:8,direction:'UP'},{segment_id:9,from_org_id:7,to_org_id:8,direction:'up'}],
+      aps:[{device_id:4,name:'AP-1'},{device_id:5,name:'AP-2'}],placements:[{device_id:4,segment_id:3},{device_id:5,segment_id:9}]}
+    let placements=[...data.placements]
+    mocks.request.mockClear()
+    mocks.request.mockImplementation(async(path:string,options?:{method?:string;body?:string})=>{
+      if(path.includes('/ready'))return {status:'ready',site_id:8,launch_id:mocks.binding.launchId,rail_placement_edit_enabled:true}
+      if(options?.method==='PATCH'){
+        expect(JSON.parse(options.body!)).toEqual({device_id:'4',expected_segment_id:'3',replacement_device_id:'4',replacement_segment_id:'6'})
+        placements=[{device_id:4,segment_id:6},{device_id:5,segment_id:9}]
+      }
+      return {...data,placements}
+    })
+    const wrapper=mount(RailApNativePlacement,{global:{stubs:{ElButton:{props:['disabled'],template:'<button :disabled="disabled"><slot/></button>'},ElAlert:{props:['title'],template:'<p>{{title}}</p>'}}}})
+    await flushPromises()
+    const stations=wrapper.findAll('select')[0]!
+    expect(stations.get('option[value="1"]').text()).toBe('站A (#1)')
+    expect(stations.get('option[value="7"]').text()).toBe('站A (#7)')
+    await stations.setValue('7')
+    const segments=wrapper.findAll('select')[2]!
+    expect(segments.find('option[value="3"]').exists()).toBe(false)
+    expect(segments.get('option[value="6"]').text()).toBe('站A (#7) → 站B (#8) · 上行 (#6)')
+    expect(segments.get('option[value="9"]').text()).toBe('站A (#7) → 站B (#8) · 上行 (#9)')
+    await wrapper.findAll('button').find(button=>button.text()==='登记真实区间')!.trigger('click')
+    expect(wrapper.findAll('select')[4]!.get('option[value="7"]').text()).toBe('站A (#7)')
+    expect(wrapper.findAll('select')[5]!.get('option[value="8"]').text()).toBe('站B (#8)')
+    await stations.setValue('')
+    await wrapper.findAll('button').find(button=>button.text()==='修改关联')!.trigger('click')
+    const replacement=wrapper.get('[data-testid="placement-editor"]').findAll('select')[1]!
+    expect(replacement.get('option[value="6"]').text()).toBe(segments.get('option[value="6"]').text())
+    await replacement.setValue('6')
+    await wrapper.findAll('button').find(button=>button.text()==='保存关联修改')!.trigger('click');await flushPromises()
+    expect(mocks.request.mock.calls.filter(([,options])=>options?.method==='PATCH')).toHaveLength(1)
+    const rows=wrapper.findAll('.association-row').map(row=>row.text())
+    expect(rows).toHaveLength(2)
+    expect(rows[0]).toContain('AP-1 · 站A (#7) → 站B (#8) · 上行 (#6)')
+    expect(rows[1]).toContain('AP-2 · 站A (#7) → 站B (#8) · 上行 (#9)')
+    expect(wrapper.text()).toContain('布点关联已更新并重新读取')
+    wrapper.unmount()
+  })
   it('loads actual registered interval and saves an explicit selected association with readback',async()=>{
     const data={site_id:8,launch_id:mocks.binding.launchId,stations:[{org_id:1,name:'站A'},{org_id:2,name:'站B'}],segments:[{segment_id:3,from_org_id:1,to_org_id:2,direction:'上行'}],aps:[{device_id:4,name:'AP-1'},{device_id:5,name:'AP-2'}],placements:[]}
     mocks.request.mockImplementation(async(path:string,options?:{method?:string})=>path.includes('/ready')?{status:'ready',site_id:8,launch_id:mocks.binding.launchId,rail_placement_edit_enabled:true}:options?.method==='PUT'?{...data,placements:[{device_id:4,segment_id:3}]}:data)
