@@ -300,7 +300,9 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
     """
     from threading import Event, Lock
     from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
     import json
+    import sqlite3
     from netconsole.application.rail_transit import (
         v2_integer_persistent_collector_lease as collector,
         v2_persistent_heartbeat_desktop as adapter,
@@ -444,16 +446,31 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
         outcomes={item["owner"]:item["status"] for item in started.json()["start_results"]}
         assert outcomes["syslog"]=="ACCEPTED"
         assert outcomes["heartbeat"]==("NOT_STARTED" if cancel_batch else "ACCEPTED")
-        assert outcomes["quick_ping"] == ("CANCELLED" if cancel_batch else "ACCEPTED")
+        assert outcomes["quick_ping"] == ("PARTIAL" if cancel_batch else "ACCEPTED")
         assert set(spawned) == {"127.0.0.1","192.0.2.3"}
         completed = client.get(url+"quick-ping/batch/status",params=scope,headers=headers).json()
-        assert completed["status"] == ("cancelled" if cancel_batch else "completed") and len(completed["items"]) == 2
+        assert completed["status"] == ("partial" if cancel_batch else "completed") and len(completed["items"]) == 2
         _wait(lambda: client.post(url+"unattended/stop",params=scope,headers=headers).status_code == 200)
         result = client.get(url+"unattended/status",params=scope,headers=headers).json()
         assert result["state"] == "DRAINED" and result["terminal_for_launch"]
         assert result["owners"]["heartbeat"]["drain"] == result["owners"]["syslog"]["drain"] == "DRAINED"
-        # Both owners finalized real durable business records; no terminal
-        # aggregate claim can be inferred merely from their child exit.
+        if cancel_batch:
+            # Native exit released both slots. The dispatch was already claimed
+            # and no durable cancellation or completion was recorded.
+            assert completed["drain_unconfirmed"] is False
+            assert result["owners"]["quick_ping"]["drain"] == "DRAINED"
+            assert {(item["device_id"], item["address_id"]) for item in completed["items"]} == {(11, 22), (33, 23)}
+            response = client.get(url+"unattended/tasks", params=scope, headers=headers)
+            assert response.status_code == 200, response.text
+            controls = response.json()["quick_ping_batch_tasks"]
+            assert len(controls) == 2
+            assert {(row["task_id"], row["session_id"]) for row in controls} == {
+                (item["task_id"], item["session_id"]) for item in completed["items"]
+            }
+            assert all((row["operation"], row["state"], row["native_outcome"], row["individual_cancel_available"]) == (
+                "QUICK_PING", "DISPATCH_CLAIMED", "FAILED_UNCONFIRMED", False,
+            ) for row in controls)
+        # Confirm persisted Heartbeat and Syslog results independently of drain.
         runs = task_runs()
         hb_tasks, syslog_tasks = runs.get("heartbeat",{}).get("tasks",[]), runs["syslog"]["tasks"]
         assert sum(task["outcome"] == "OBSERVED" and task["fact_count"] == 1 for task in hb_tasks) == (0 if cancel_batch else 2)
@@ -494,7 +511,10 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
         for item in completed["items"]:
             prior = client.get(url+"quick-ping/batch/history",params=scope|{"task_id":item["task_id"],"session_id":item["session_id"]},headers=headers)
             if cancel_batch:
-                assert item["persisted_state"]!="COMPLETED" and item["raw_records"]>=1
+                assert item["state"] == "FAILED_UNCONFIRMED"
+                assert item["reason"] == "CANCELLATION_TASK_READBACK_UNCONFIRMED"
+                assert item["admission"] == "DURABLY_ADMITTED" and item["persisted_state"] == "DISPATCH_CLAIMED"
+                assert item["facts"] is None and item["raw_records"] >= 1
                 assert prior.status_code==403
             else:
                 assert item["facts"]==3 and item["persisted_state"]=="COMPLETED"
@@ -530,6 +550,22 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
             assert quiescent.active()
         assert len(list(control.glob("heartbeat-runtime-*-slot-*.proof"))) == (0 if cancel_batch else 2)
         assert len(list(control.glob("syslog-runtime-*-closed.proof"))) == 1
+    if cancel_batch:
+        with closing(sqlite3.connect((leaf/"tasks.sqlite3").as_uri()+"?mode=ro", uri=True)) as tasks, closing(
+            sqlite3.connect((leaf/"history.sqlite3").as_uri()+"?mode=ro", uri=True),
+        ) as persisted_history:
+            for item in completed["items"]:
+                identity = (item["task_id"], item["session_id"])
+                assert tasks.execute(
+                    "SELECT tasks.state FROM tasks JOIN sessions USING (task_id) WHERE task_id=? AND session_id=?",
+                    identity,
+                ).fetchall() == [("DISPATCH_CLAIMED",)]
+                assert persisted_history.execute(
+                    "SELECT COUNT(*) FROM quick_ping_facts WHERE task_id=? AND session_id=?", identity,
+                ).fetchone() == (0,)
+                assert persisted_history.execute(
+                    "SELECT COUNT(*) FROM quick_ping_completion_evidence WHERE task_id=? AND session_id=?", identity,
+                ).fetchone() == (0,)
     assert len(list((leaf/"raw"/"heartbeat").glob("run-*/*.raw"))) == (0 if cancel_batch else 16)
     assert 1 <= len(list((leaf/"raw"/"syslog").glob("run-*/*.raw"))) <= 2
     if additive:
