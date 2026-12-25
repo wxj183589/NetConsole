@@ -46,6 +46,51 @@ def test_heartbeat_parked_release_waits_for_task_readback():
     assert row == {"run_id": 17, "reason": "TASK_READBACK_UNCONFIRMED", "state": "UNCONFIRMED"}
 
 
+def test_unattended_periodic_heartbeat_only_preserves_verified_round(monkeypatch, tmp_path, enrolled):  # noqa: F811
+    from contextlib import closing
+    import sqlite3
+
+    from test_v2_product_heartbeat_approval import _wait
+
+    owned, leaf, _, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled, extra_devices=True)
+
+    def fping(**kwargs):
+        kwargs["process_observer"](_Child())
+        payload = json.dumps({"resp": {"host": kwargs["target"], "seq": 1, "rtt": 2.25}}).encode()
+        kwargs["persist_timed_output"](payload, _STAMP, kwargs["timeout_ms"])
+        return iter(())
+
+    monkeypatch.setattr(adapter, "run_fping_v5_json", fping)
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
+    source = {"device_id": "11", "address_id": "22"}
+    base = "/api/v2/integer/"
+    plan = {"quick_ping_targets": [], "heartbeat_targets": [source, {"device_id": "33", "address_id": "23"}],
+            "syslog": False, "syslog_revision": None, "period_seconds": 3600}
+    with catalog.open_v2_persistent_catalog(
+        owned.enrollment, session_token="a" * 32, launch_id=owned.launch_id,
+        runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        assert client.post(base + "runtime/local-source", params=scope, headers=headers, json=source).status_code == 200
+        started = client.post(base + "unattended/start", params=scope, headers=headers, json=plan)
+        assert started.status_code == 202, started.text
+
+        def read_cycle():
+            return client.get(base + "unattended/status", params=scope, headers=headers).json()["cycle"]
+
+        _wait(lambda: read_cycle()["state"] in {"WAITING", "FAILED"})
+        cycle = read_cycle()
+        assert cycle["state"] == "WAITING" and cycle["fault"] is None, cycle
+        assert cycle["rounds_started"] == cycle["rounds_completed"] == 1
+        assert cycle["last_results"] == [{"owner": "heartbeat", "status": "PARTIAL"}]
+        _wait(lambda: client.post(base + "unattended/stop", params=scope, headers=headers).status_code == 200)
+        assert read_cycle()["state"] == "STOPPED"
+        assert owned.collector_guard_drained
+
+    with closing(sqlite3.connect(leaf / "history.sqlite3")) as db:
+        assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (2,)
+
+
 def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False, writable_receipt=False, extra_devices=False, reuse=False):
     reservation, leaf, guard, _, exclusive = enrolled
     enrollment = reservation.enrollment
