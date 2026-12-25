@@ -1,6 +1,11 @@
 import type { BackendDownloadRequest } from '../../../desktop_electron/src/shared/bridge'
+import type { HistoryRole } from './v2IntegerHistoryIndex'
 
 export type V2UnattendedExportOperation = 'QUICK_PING' | 'HEARTBEAT' | 'SYSLOG' | 'PROBE_COMBINED'
+
+function validRole(role: unknown): role is HistoryRole {
+  return role === 'PRIMARY' || role === 'BACKUP'
+}
 
 export interface V2UnattendedExportSelection {
   siteId: string
@@ -11,7 +16,8 @@ export interface V2UnattendedExportSelection {
   deviceId?: string
   addressId?: string
   collectionId?: string
-  targets?: readonly { deviceId: string; addressId: string }[]
+  role?: HistoryRole
+  targets?: readonly { deviceId: string; addressId: string; role: HistoryRole }[]
 }
 
 export function v2UnattendedHistoryDownloadRequest(selection: V2UnattendedExportSelection): BackendDownloadRequest {
@@ -19,13 +25,15 @@ export function v2UnattendedHistoryDownloadRequest(selection: V2UnattendedExport
   const targets = selection.targets
   if (targets !== undefined) {
     const validId = (id: string) => /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n
-    if (selection.operation === 'SYSLOG' || selection.deviceId !== undefined || selection.addressId !== undefined || selection.collectionId !== undefined
-      || targets.length < 1 || targets.length > 16 || targets.some(t => !validId(t.deviceId) || !validId(t.addressId))
+    if (selection.operation === 'SYSLOG' || selection.deviceId !== undefined || selection.addressId !== undefined || selection.collectionId !== undefined || selection.role !== undefined
+      || targets.length < 1 || targets.length > 16 || targets.some(t => !validId(t.deviceId) || !validId(t.addressId) || !validRole(t.role))
       || new Set(targets.map(t => t.deviceId + ':' + t.addressId)).size !== targets.length) throw new Error('V2 多地址导出范围无效')
   }
   if (targets === undefined && selection.operation === 'PROBE_COMBINED') throw new Error('联合探测导出必须明确选择管理地址')
   if (targets === undefined && selection.operation !== 'SYSLOG' && (!selection.deviceId || !selection.addressId)) throw new Error('V2 导出缺少整数设备或地址')
-  if (selection.operation === 'SYSLOG' && (selection.deviceId || selection.addressId || selection.collectionId !== undefined)) throw new Error('Syslog V2 导出不接受设备或地址筛选')
+  if (selection.operation === 'QUICK_PING' && targets === undefined && !validRole(selection.role)) throw new Error('V2 导出缺少所选管理地址角色')
+  if (selection.role !== undefined && !validRole(selection.role)) throw new Error('V2 导出的管理地址角色无效')
+  if (selection.operation === 'SYSLOG' && (selection.deviceId || selection.addressId || selection.collectionId !== undefined || selection.role !== undefined)) throw new Error('Syslog V2 导出不接受设备或地址筛选')
   if (selection.collectionId !== undefined && (!/^[1-9][0-9]{0,18}$/.test(selection.collectionId) || BigInt(selection.collectionId) > 9223372036854775807n)) throw new Error('V2 运行或会话筛选无效')
   const query: Record<string, string> = {
     site_id: selection.siteId,
@@ -36,10 +44,11 @@ export function v2UnattendedHistoryDownloadRequest(selection: V2UnattendedExport
     format: 'json',
   }
   if (targets !== undefined) {
-    query.targets = JSON.stringify(targets.map(t => [t.deviceId,t.addressId]))
+    query.targets = JSON.stringify(targets.map(t => [t.deviceId,t.addressId,t.role]))
   } else if (selection.operation !== 'SYSLOG') {
     query.device_id = selection.deviceId!
     query.address_id = selection.addressId!
+    if (selection.role !== undefined) query.role = selection.role
   }
   if (selection.collectionId !== undefined) query.collection_id = selection.collectionId
   return {

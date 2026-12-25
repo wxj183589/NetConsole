@@ -588,7 +588,7 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
             assert {row["address_id"] for row in heartbeat_facts.json()["facts"]} == {22}
             combined_params={"site_id":scope["site_id"],"requested_launch_id":scope["launch_id"],
                 "operation":"PROBE_COMBINED","from_at":"2026-12-20T16:01:00.000Z","before_at":"2026-12-20T16:01:02.000Z",
-                "targets":json.dumps([["11","22"],["33","23"]])}
+                "targets":json.dumps([["11","22","BACKUP"],["33","23","PRIMARY"]])}
             combined=client.get(url+"unattended/history/export",params=combined_params,headers=headers)
             assert combined.status_code==200,combined.text
             assert int(combined.headers["content-length"])==len(combined.content)
@@ -1171,7 +1171,7 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
                 result=client.get(url+"unattended/history/export",params={
                     "site_id":scope["site_id"],"requested_launch_id":reopened.launch_id,"operation":"HEARTBEAT",
                     "from_at":"2026-01-01T04:00:00.000Z","before_at":"2026-01-01T04:00:01.000Z",
-                    **target,
+                    "role": "BACKUP" if target["address_id"] == "22" else "PRIMARY", **target,
                 },headers=headers)
                 assert result.status_code==200,result.text
                 assert result.json()["summary"]=={"items":2,"facts":2,"complete_committed_range":True}

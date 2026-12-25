@@ -265,7 +265,7 @@ it('exports Heartbeat Raw/Facts for the chosen address, run and zoom window', as
     expect(download).toHaveBeenCalledWith(expect.objectContaining({
       apiPath:'/api/v2/integer/unattended/history/export',
       query:{ site_id:binding.siteId, requested_launch_id:binding.launchId, operation:'HEARTBEAT', device_id:'17',
-        address_id:'13', collection_id:selectedRun, from_at:zoom.start_time, before_at:zoom.end_time, format:'json' },
+        address_id:'13', role:first.role, collection_id:selectedRun, from_at:zoom.start_time, before_at:zoom.end_time, format:'json' },
     }))
     expect(wrapper.get('[data-testid="multi-history-export-status"]').text()).toContain('已保存')
   } finally { wrapper.unmount() }

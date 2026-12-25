@@ -123,7 +123,7 @@ const multiExportSelection = computed(() => {
     ||!Number.isFinite(start.getTime())||!Number.isFinite(end.getTime())||end<=start||end.getTime()-start.getTime()>31*86_400_000
     ||kind.value==='SYSLOG')return undefined
   return {...binding,operation:kind.value,from:start.toISOString(),before:end.toISOString(),
-    targets:multiTargets.value.map(({deviceId,addressId})=>({deviceId,addressId}))}
+    targets:multiTargets.value.map(({deviceId,addressId,role})=>({deviceId,addressId,role}))}
 })
 const multiQueryOpen=ref(false),singleReplayOpen=ref(false)
 const multiOtherProbe=ref(false),multiSyslog=ref(false),multiMeshLocal=ref(false),multiMeshPeer=ref(false)
@@ -280,7 +280,7 @@ const exportSelection = computed(() => {
   if (!requested || (requested.kind === 'QUICK_PING' && !enrolledHistory.value) || unassociatedMode.value || syslogFilterActive.value) return undefined
   return requested.kind === 'SYSLOG'
     ? { ...requested, operation: 'SYSLOG' as const, deviceId: undefined, addressId: undefined }
-    : { ...requested, operation: requested.kind }
+    : { ...requested, role: enrolledHistory.value ? requested.role : undefined, operation: requested.kind }
 })
 const selectedSyslogExport = computed(() => {
   const requested=selection.value

@@ -12,10 +12,10 @@ describe('v2UnattendedHistoryDownloadRequest', () => {
   })
 
   it('requests the exact selected Quick Ping address, not all addresses', () => {
-    const request = v2UnattendedHistoryDownloadRequest({ ...base, operation: 'QUICK_PING', deviceId: '17', addressId: '14' })
+    const request = v2UnattendedHistoryDownloadRequest({ ...base, operation: 'QUICK_PING', deviceId: '17', addressId: '14', role: 'BACKUP' })
     expect(request.apiPath).toBe('/api/v2/integer/unattended/history/export')
     expect(request.query).toEqual({site_id:'19',requested_launch_id:base.launchId,operation:'QUICK_PING',
-      from_at:base.from,before_at:base.before,format:'json',device_id:'17',address_id:'14'})
+      from_at:base.from,before_at:base.before,format:'json',device_id:'17',address_id:'14',role:'BACKUP'})
     expect(() => v2UnattendedHistoryDownloadRequest({ ...base, operation: 'QUICK_PING', deviceId: '17' })).toThrow('整数设备或地址')
   })
 
@@ -24,6 +24,7 @@ describe('v2UnattendedHistoryDownloadRequest', () => {
     expect(request.query?.operation).toBe('SYSLOG')
     expect(request.query).not.toHaveProperty('device_id')
     expect(request.query).not.toHaveProperty('address_id')
+    expect(request.query).not.toHaveProperty('role')
   })
 
   it('rejects incomplete export scopes before invoking the platform download', () => {
@@ -33,31 +34,37 @@ describe('v2UnattendedHistoryDownloadRequest', () => {
 })
 
 it('encodes only explicit distinct multi-address QP/HB targets and never widens Syslog', () => {
-  const targets=[{deviceId:'17',addressId:'13'},{deviceId:'17',addressId:'14'}]
+  const targets=[{deviceId:'17',addressId:'13',role:'PRIMARY'},{deviceId:'17',addressId:'14',role:'BACKUP'}] as const
   const request=v2UnattendedHistoryDownloadRequest({...base,operation:'HEARTBEAT',targets})
-  expect(JSON.parse(request.query!.targets!)).toEqual([['17','13'],['17','14']])
+  expect(JSON.parse(request.query!.targets!)).toEqual([['17','13','PRIMARY'],['17','14','BACKUP']])
   expect(request.query).not.toHaveProperty('device_id')
   expect(request.query).not.toHaveProperty('address_id')
   expect(()=>v2UnattendedHistoryDownloadRequest({...base,operation:'SYSLOG',targets})).toThrow('多地址')
-  expect(()=>v2UnattendedHistoryDownloadRequest({...base,operation:'QUICK_PING',targets:[targets[0]!,targets[0]!]})).toThrow('多地址')
+  expect(()=>v2UnattendedHistoryDownloadRequest({...base,operation:'QUICK_PING',targets:[targets[0]!,{...targets[0]!,role:'BACKUP'}]})).toThrow('多地址')
   expect(()=>v2UnattendedHistoryDownloadRequest({...base,operation:'QUICK_PING',targets,deviceId:'17'})).toThrow('多地址')
 })
 
-it('makes a single combined probe request requiring explicit address pairs, without site-wide Syslog',()=>{
-  const targets=[{deviceId:'17',addressId:'13'},{deviceId:'17',addressId:'14'}]
+it('requires explicit address roles for combined probe exports',()=>{
+  const targets=[{deviceId:'17',addressId:'13',role:'PRIMARY'},{deviceId:'17',addressId:'14',role:'BACKUP'}] as const
   expect(v2UnattendedHistoryDownloadRequest({...base,operation:'PROBE_COMBINED',targets}).query).toEqual({
     site_id:base.siteId,requested_launch_id:base.launchId,operation:'PROBE_COMBINED',format:'json',from_at:base.from,before_at:base.before,
-    targets:'[["17","13"],["17","14"]]'})
+    targets:'[["17","13","PRIMARY"],["17","14","BACKUP"]]'})
   expect(()=>v2UnattendedHistoryDownloadRequest({...base,operation:'PROBE_COMBINED',deviceId:'17',addressId:'13'})).toThrow('明确选择')
 })
 
 
 it('adds collection_id for Heartbeat and Quick Ping exports', () => {
   expect(v2UnattendedHistoryDownloadRequest({ ...base, operation: 'HEARTBEAT', deviceId: '17', addressId: '13', collectionId: '21' }).query).toMatchObject({ collection_id: '21' })
-  expect(v2UnattendedHistoryDownloadRequest({ ...base, operation: 'QUICK_PING', deviceId: '17', addressId: '13', collectionId: '22' }).query).toMatchObject({ collection_id: '22' })
+  expect(v2UnattendedHistoryDownloadRequest({ ...base, operation: 'QUICK_PING', deviceId: '17', addressId: '13', role: 'BACKUP', collectionId: '22' }).query).toMatchObject({ collection_id: '22' })
 })
 
 it('rejects collection_id for Syslog and invalid values', () => {
   expect(() => v2UnattendedHistoryDownloadRequest({ ...base, operation: 'SYSLOG', collectionId: '21' })).toThrow('Syslog')
   expect(() => v2UnattendedHistoryDownloadRequest({ ...base, operation: 'HEARTBEAT', deviceId: '17', addressId: '13', collectionId: '0' })).toThrow('筛选无效')
+})
+
+
+it('requires the selected Quick Ping role and keeps it out of site-level Syslog', () => {
+  expect(() => v2UnattendedHistoryDownloadRequest({ ...base, operation: 'QUICK_PING', deviceId: '17', addressId: '13' })).toThrow('管理地址角色')
+  expect(() => v2UnattendedHistoryDownloadRequest({ ...base, operation: 'SYSLOG', role: 'BACKUP' })).toThrow('Syslog')
 })

@@ -232,7 +232,7 @@ def iter_enrolled_export(spool):
         spool.close()
 
 
-def build_enrolled_unattended_history_export(runtime, *, operation, from_at, before_at, device_id=None, address_id=None, collection_id=None, targets=None):
+def build_enrolled_unattended_history_export(runtime, *, operation, from_at, before_at, device_id=None, address_id=None, collection_id=None, targets=None, role=None):
     """Build an atomic-to-caller receipt-time export in a temporary disk spool.
 
     Only committed Facts in the exact half-open interval are enumerated. The
@@ -273,20 +273,35 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
     probe_kinds = ("QUICK_PING", "HEARTBEAT") if combined else (operation,)
     if combined and targets is None:
         raise ValueError("联合探测导出必须明确选择管理地址")
+    probe = operation in {"HEARTBEAT", "QUICK_PING", "PROBE_COMBINED"}
+    if role is not None and (not probe or targets is not None or role not in ("PRIMARY", "BACKUP")):
+        raise ValueError("V2 探测导出的所选管理地址角色无效")
+    expected_roles = {}
     if targets is not None:
-        if (device_id is not None or address_id is not None or type(targets) is not tuple
-                or not 1<=len(targets)<=16 or any(type(pair) is not tuple or len(pair)!=2 for pair in targets)):
-            raise ValueError("完整多目标导出要求1至16个明确设备及管理地址，不允许混用单目标")
-        for pair in targets:
-            for value in pair: require_id(value)
-        if len(set(targets))!=len(targets):
-            raise ValueError("完整多目标导出不允许重复设备地址")
-        selections_requested=tuple(sorted(targets))
-    elif operation in {"HEARTBEAT","QUICK_PING","MR_MESH_LINK","AC_MESH_LINK"}:
-        require_id(device_id);require_id(address_id)
-        selections_requested=((device_id,address_id),)
+        if (not probe or device_id is not None or address_id is not None or collection_id is not None
+                or type(targets) is not tuple or not 1 <= len(targets) <= 16
+                or any(type(target) is not tuple or len(target) != 3 for target in targets)):
+            raise ValueError("完整多目标导出要求 1 至 16 个明确设备、管理地址及角色，不允许混用单目标")
+        for selected_device, selected_address, selected_role in targets:
+            require_id(selected_device)
+            require_id(selected_address)
+            if selected_role not in ("PRIMARY", "BACKUP"):
+                raise ValueError("V2 探测导出的所选管理地址角色无效")
+            pair = (selected_device, selected_address)
+            if pair in expected_roles:
+                raise ValueError("完整多目标导出不允许重复设备地址")
+            expected_roles[pair] = selected_role
+        selections_requested = tuple(sorted(expected_roles))
+    elif probe or operation in {"MR_MESH_LINK", "AC_MESH_LINK"}:
+        require_id(device_id)
+        require_id(address_id)
+        selections_requested = ((device_id, address_id),)
+        if probe:
+            if role is None:
+                raise ValueError("V2 探测导出缺少所选管理地址角色")
+            expected_roles[device_id, address_id] = role
     else:
-        selections_requested=()
+        selections_requested = ()
     if not runtime.collector_guard_drained:
         raise ValueError("当前局点采集或读取仍在进行，完整范围导出需停止采集并等待数据排空后重试")
 
@@ -374,11 +389,13 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                     detail=catalog.get_device(selected_device,after_address_id=selected_address-1 or None,limit=1)
                     if detail is None or len(detail.addresses.items)!=1 or detail.addresses.items[0].address_id!=selected_address:
                         raise PermissionError("设备和管理地址不属于当前局点")
-                    role=detail.addresses.items[0].role
+                    selected_role = expected_roles[selected_device, selected_address]
+                    if detail.addresses.items[0].role != selected_role:
+                        raise ValueError("所选管理地址角色已变化，请刷新回放范围后重试")
                     for kind in probe_kinds:
-                        scope=HistoryIndexSelection(kind,selected_device,selected_address,role,start_text,end_text,
+                        scope=HistoryIndexSelection(kind,selected_device,selected_address,selected_role,start_text,end_text,
                                                      collection_id)
-                        other=HistoryIndexSelection(kind,selected_device,selected_address,"BACKUP" if role=="PRIMARY" else "PRIMARY",start_text,end_text,collection_id)
+                        other=HistoryIndexSelection(kind,selected_device,selected_address,"BACKUP" if selected_role=="PRIMARY" else "PRIMARY",start_text,end_text,collection_id)
                         if read_history_index(site,other,limit=1)[0]:
                             raise PermissionError("历史地址角色与当前登记不一致，拒绝不完整导出")
                         selections.append(scope)

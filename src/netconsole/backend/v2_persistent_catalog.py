@@ -832,6 +832,7 @@ def open_v2_persistent_catalog(
             request: Request, response: Response, site_id: str, requested_launch_id: str,
             operation: str, from_at: str, before_at: str, device_id: str | None = None,
             address_id: str | None = None, collection_id: str | None = None, format: str = "json", targets: str | None = None,
+            role: str | None = None,
         ) -> Response:
             response.headers.update(_NO_STORE)
             if getattr(request.state, "desktop_session_authenticated", False) is not True:
@@ -841,7 +842,7 @@ def open_v2_persistent_catalog(
             keys = [key for key, _ in request.query_params.multi_items()]
             if len(keys) != len(set(keys)) or set(keys) - {
                 "site_id", "requested_launch_id", "operation", "from_at", "before_at",
-                "device_id", "address_id", "collection_id", "format", "targets",
+                "device_id", "address_id", "collection_id", "format", "targets", "role",
             }:
                 raise HTTPException(400, "invalid V2 unattended export query", headers=_NO_STORE)
             if format != "json":
@@ -849,6 +850,12 @@ def open_v2_persistent_catalog(
             if operation not in ({"HEARTBEAT", "SYSLOG", "QUICK_PING", "PROBE_COMBINED"} if runtime_admission is not None
                                  else {"HEARTBEAT", "SYSLOG"}):
                 raise HTTPException(409, "当前 V2 无人值守导出不支持该业务范围", headers=_NO_STORE)
+            probe = operation in {"HEARTBEAT", "QUICK_PING", "PROBE_COMBINED"}
+            if role is not None and (runtime_admission is None or not probe or targets is not None
+                                     or role not in {"PRIMARY", "BACKUP"}):
+                raise HTTPException(400, "invalid V2 probe export role", headers=_NO_STORE)
+            if runtime_admission is not None and operation in {"HEARTBEAT", "QUICK_PING"} and targets is None and role is None:
+                raise HTTPException(400, "V2 探测导出缺少所选管理地址角色", headers=_NO_STORE)
             selected_targets=None
             if operation == 'PROBE_COMBINED' and targets is None:
                 raise HTTPException(400,'combined probe export requires explicit targets',headers=_NO_STORE)
@@ -858,9 +865,13 @@ def open_v2_persistent_catalog(
                 import json
                 try:
                     values=json.loads(targets)
-                    if (type(values) is not list or not 1<=len(values)<=16 or any(type(pair) is not list or len(pair)!=2 or any(type(value) is not str for value in pair) for pair in values)):
+                    if (type(values) is not list or not 1 <= len(values) <= 16
+                            or any(type(target) is not list or len(target) != 3
+                                   or any(type(value) is not str for value in target)
+                                   or target[2] not in {"PRIMARY", "BACKUP"} for target in values)):
                         raise ValueError
-                    selected_targets=tuple(tuple(_optional_id(value) for value in pair) for pair in values)
+                    selected_targets = tuple((_optional_id(device), _optional_id(address), selected_role)
+                                             for device, address, selected_role in values)
                 except (ValueError,TypeError,RecursionError):
                     raise HTTPException(400,"invalid enrolled V2 multi-target export selection",headers=_NO_STORE) from None
             if runtime_admission is not None:
@@ -872,7 +883,7 @@ def open_v2_persistent_catalog(
                     spool = build_enrolled_unattended_history_export(
                         runtime_admission, operation=operation, from_at=from_at, before_at=before_at,
                         device_id=_optional_id(device_id), address_id=_optional_id(address_id),
-                        collection_id=_optional_id(collection_id), targets=selected_targets,
+                        collection_id=_optional_id(collection_id), targets=selected_targets, role=role,
                     )
                     if not site.active():
                         raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)

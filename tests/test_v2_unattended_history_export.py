@@ -321,12 +321,15 @@ def test_enrolled_mesh_export_reconciles_history_tasks_facts_and_raw(monkeypatch
     assert base64.b64decode(item["raw"]["receipt_base64"]) == receipt
 
 
-@pytest.mark.parametrize("opposite_run,selected_run,allowed", [
-    (112, 111, True),
-    (112, None, False),
-    (111, 111, False),
+@pytest.mark.parametrize("opposite_run,selected_run,registered_role,allowed", [
+    (112, 111, "PRIMARY", True),
+    (112, None, "PRIMARY", False),
+    (111, 111, "PRIMARY", False),
+    (112, 111, "BACKUP", False),
 ])
-def test_enrolled_heartbeat_export_checks_other_role_within_selected_run(monkeypatch, opposite_run, selected_run, allowed):
+def test_enrolled_heartbeat_export_checks_other_role_within_selected_run(
+    monkeypatch, opposite_run, selected_run, registered_role, allowed,
+):
     from contextlib import contextmanager, nullcontext
     from io import BytesIO
     import tempfile
@@ -369,16 +372,26 @@ def test_enrolled_heartbeat_export_checks_other_role_within_selected_run(monkeyp
     monkeypatch.setattr(ProductRuntimeAdmission, "collector_guard_drained", property(lambda _: True))
     monkeypatch.setattr(tempfile, "TemporaryFile", lambda **_: BytesIO())
     monkeypatch.setattr(catalog.IntegerCatalog, "get_device", lambda *_a, **_k:
-                        SimpleNamespace(addresses=SimpleNamespace(items=[SimpleNamespace(address_id=13, role="PRIMARY")])))
+                        SimpleNamespace(addresses=SimpleNamespace(items=[SimpleNamespace(address_id=13, role=registered_role)])))
     monkeypatch.setattr(probe_history, "read_enrolled_heartbeat_fact", verified)
     monkeypatch.setattr(tasks, "read_collection_task", lambda *_: terminal)
     selection = dict(operation="HEARTBEAT", from_at=stamp, before_at="2027-01-16T00:00:00Z",
-                     device_id=17, address_id=13, collection_id=selected_run)
+                     device_id=17, address_id=13, collection_id=selected_run, role="PRIMARY")
     with closing(site._open("history")) as db:
         with db:
             db.execute(foundation._HEARTBEAT_FACTS_DDL)
             db.execute(foundation._HEARTBEAT_HISTORY_RANGE_DDL)
             db.executemany("INSERT INTO heartbeat_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (primary, opposite))
+        if registered_role != selection["role"]:
+            # Current registration alone would choose BACKUP; it must never replace the replay role.
+            def unexpected_read(*_args, **_kwargs):
+                pytest.fail("changed role must be rejected before reading history")
+
+            from netconsole.repositories import v2_persistent_history_index as index
+            monkeypatch.setattr(index, "read_history_index", unexpected_read)
+            with pytest.raises(ValueError, match="所选管理地址角色已变化"):
+                enrolled_export.build_enrolled_unattended_history_export(runtime, **selection)
+            return
         if not allowed:
             with pytest.raises(PermissionError, match="历史地址角色与当前登记不一致"):
                 enrolled_export.build_enrolled_unattended_history_export(runtime, **selection)

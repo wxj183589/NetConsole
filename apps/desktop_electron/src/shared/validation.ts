@@ -134,7 +134,7 @@ const DOWNLOAD_ENDPOINTS = [
   { pattern: /^\/api\/v2\/integer\/catalog\/fit-ap-inventory\/export$/, query: new Set(['site_id','requested_launch_id','ac_id','mode','search','org_id','unassigned','selected_ids']), required: new Set(['site_id','requested_launch_id','ac_id','mode']) },
   { pattern: /^\/api\/v2\/integer\/history-index\/syslog-unassociated-export$/, query: new Set(['site_id','requested_launch_id','source_ip','mapping_state','from_at','before_at','format']), required: new Set(['site_id','requested_launch_id','source_ip','mapping_state','from_at','before_at','format']) },
   { pattern: /^\/api\/v2\/integer\/history-index\/wmesh-event-export$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','event_type','mac','mac_field','keyword','format']), required: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','event_type','format']) },
-  { pattern: /^\/api\/v2\/integer\/unattended\/history\/export$/, query: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format', 'device_id', 'address_id', 'targets', 'collection_id']), required: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format']) },
+  { pattern: /^\/api\/v2\/integer\/unattended\/history\/export$/, query: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format', 'device_id', 'address_id', 'targets', 'collection_id', 'role']), required: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format']) },
   { pattern: new RegExp(`^/api/rail-transit/ground-unattended/artifacts/${GROUND_ARCHIVE_ID}/download$`), query: new Set<string>(), required: new Set<string>() },
   { pattern: new RegExp(`^/api/rail-transit/ground-unattended/artifacts/${GROUND_ARCHIVE_ID}/summary-download$`), query: new Set<string>(), required: new Set<string>() },
   { pattern: /^\/api\/rail-transit\/base-data\/station-template$/, query: new Set(['site_id']), required: new Set<string>() },
@@ -1231,20 +1231,24 @@ function validateNativeUnattendedExportScope(query: Record<string, string>, allo
     return Number.isFinite(millis) && new Date(millis).toISOString() === value ? millis : NaN
   }
   const from = exactUtc(query.from_at), before = exactUtc(query.before_at)
+  const validRole = (role: unknown) => role === 'PRIMARY' || role === 'BACKUP'
   let validTargets = false
-  if ('targets' in query && allowTargets && !('device_id' in query) && !('address_id' in query)) {
+  if ('targets' in query && allowTargets && !('device_id' in query) && !('address_id' in query) && !('role' in query)) {
     try {
       const targets: unknown = JSON.parse(query.targets)
       validTargets = Array.isArray(targets) && targets.length >= 1 && targets.length <= 16
-        && targets.every(t => Array.isArray(t) && t.length === 2 && t.every(id => typeof id === 'string' && validId(id)))
-        && new Set(targets.map(t => t.join(':'))).size === targets.length
+        && targets.every(t => Array.isArray(t) && t.length === 3
+          && typeof t[0] === 'string' && validId(t[0]) && typeof t[1] === 'string' && validId(t[1]) && validRole(t[2]))
+        && new Set(targets.map(t => t[0] + ':' + t[1])).size === targets.length
     } catch { validTargets = false }
   }
   if (!validId(query.site_id) || !/^[a-f0-9]{32}$/.test(query.requested_launch_id)
     || query.format !== 'json' || !Number.isFinite(from) || !Number.isFinite(before)
     || from < 0 || before > 9223372036854 || before <= from || before - from > 31 * 86_400_000
     || ('collection_id' in query && (!['HEARTBEAT', 'QUICK_PING'].includes(query.operation) || 'targets' in query || !validId(query.collection_id)))
-    || (query.operation === 'PROBE_COMBINED' ? !validTargets : false)
+    || (allowTargets && (('role' in query && (!validRole(query.role) || query.operation === 'SYSLOG'))
+      || (query.operation === 'QUICK_PING' && !('targets' in query) && !validRole(query.role))))
+    || (query.operation === 'PROBE_COMBINED' && !validTargets)
     || (query.operation === 'HEARTBEAT' || query.operation === 'QUICK_PING' || query.operation === 'PROBE_COMBINED'
       ? ('targets' in query ? !validTargets : !validId(query.device_id) || !validId(query.address_id))
       : query.operation !== 'SYSLOG' || 'device_id' in query || 'address_id' in query || 'targets' in query)) {

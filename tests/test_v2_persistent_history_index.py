@@ -539,7 +539,7 @@ def test_enrolled_heartbeat_fact_reconciles_terminal_tasks_original_receipt_and_
         import base64
         from netconsole.backend import v2_unattended_history_export as export
         selection = dict(operation="HEARTBEAT",from_at=_START,before_at=_END,
-                         device_id=slot.device_id,address_id=slot.address_id)
+                         device_id=slot.device_id,address_id=slot.address_id,role=slot.role)
         spool = export.build_enrolled_unattended_history_export(admission,**selection)
         assert exclusive_requests[-1] is True
         document = json.loads(b"".join(export.iter_enrolled_export(spool)))

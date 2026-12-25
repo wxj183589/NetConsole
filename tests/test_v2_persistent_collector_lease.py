@@ -1974,7 +1974,7 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
         endpoint = "/api/v2/integer/unattended/history/export"
         export_params = {"operation":"QUICK_PING", "site_id":params["site_id"],
                          "requested_launch_id":reopened.launch_id, "format":"json",
-                         "device_id":"11", "address_id":"22",
+                         "device_id":"11", "address_id":"22", "role":"BACKUP",
                          "from_at":"2026-12-20T16:01:00.000Z", "before_at":"2026-12-20T16:01:02.000Z"}
         assert client.get(endpoint, params=export_params).status_code == 401
         response = client.get(endpoint, params=export_params, headers=headers)
@@ -1988,10 +1988,14 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
         assert filtered.status_code == 200, filtered.text
         assert filtered.json()["summary"] == {"items":1,"facts":3,"complete_committed_range":True}
         assert str(filtered.json()["items"][0]["task"]["session_id"]) == str(session)
-        wrong_address = client.get(endpoint, params=export_params | {"collection_id":session, "address_id":"21"}, headers=headers)
+        wrong_address = client.get(endpoint, params=export_params | {"collection_id":session, "address_id":"21", "role":"PRIMARY"}, headers=headers)
         assert wrong_address.status_code == 404, wrong_address.text
         assert "content-disposition" not in wrong_address.headers
-        primary_export = client.get(endpoint, params=export_params | {"address_id":"21"}, headers=headers)
+        stale_role = client.get(endpoint, params=export_params | {"role":"PRIMARY"}, headers=headers)
+        assert stale_role.status_code == 409, stale_role.text
+        assert "所选管理地址角色已变化" in stale_role.json()["detail"]
+        assert "content-disposition" not in stale_role.headers
+        primary_export = client.get(endpoint, params=export_params | {"address_id":"21", "role":"PRIMARY"}, headers=headers)
         assert primary_export.status_code == 200
         assert primary_export.json()["summary"]["items"] == 1
         assert primary_export.json()["items"][0]["target"]["role"] == "PRIMARY"
@@ -2006,6 +2010,7 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
     monkeypatch.setattr(export, "_ENROLLED_PAGE", 1)
     def export_target(address_id, **kwargs):
         selection = dict(operation="QUICK_PING",device_id=11,address_id=address_id,
+                         role="BACKUP" if address_id == 22 else "PRIMARY",
                          from_at="2026-12-20T16:01:00.000Z",before_at="2026-12-20T16:01:02.000Z")
         selection.update(kwargs)
         with export.build_enrolled_unattended_history_export(reopened, **selection) as spool:

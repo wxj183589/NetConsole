@@ -123,6 +123,7 @@ it('exports only the supported Heartbeat V2 range through the native download ca
     query: expect.objectContaining({operation:'HEARTBEAT',device_id:'17',address_id:'13'}),
     suggestedName: 'netconsole-v2-unattended-heartbeat.json',
   }))
+  expect(mocks.download.mock.lastCall?.[0].query).not.toHaveProperty('role')
   expect(wrapper.text()).toContain('V2 Raw/Facts 对账文件已保存')
   wrapper.unmount()
 })
@@ -178,7 +179,7 @@ it.each([undefined, '9007199254740993'])('exports Quick Ping only from enrolled 
   expect(request.query).toEqual({
     site_id: '19', requested_launch_id: binding.launchId, operation: 'QUICK_PING',
     from_at: '2026-12-21T00:00:00.000Z', before_at: '2026-12-22T00:00:00.000Z', format: 'json',
-    device_id: '17', address_id: '13', ...(session ? { collection_id: session } : {}),
+    device_id: '17', address_id: '13', role: 'BACKUP', ...(session ? { collection_id: session } : {}),
   })
   expect(wrapper.text()).toContain('V2 Raw/Facts 对账文件已保存')
   wrapper.unmount()
@@ -1289,7 +1290,7 @@ it.each(['QUICK_PING', 'HEARTBEAT'] as const)('blocks multi-address actions whil
     await button('查询回放').trigger('click');await flushPromises()
     expect(mocks.index).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({kind,addressId:'14',collectionId}),expect.anything())
     await button('导出 V2 Raw/Facts').trigger('click');await flushPromises()
-    expect(mocks.download).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({query:expect.objectContaining({operation:kind,address_id:'14',collection_id:collectionId})}))
+    expect(mocks.download).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({query:expect.objectContaining({operation:kind,address_id:'14',role:'PRIMARY',collection_id:collectionId})}))
     mocks.index.mockClear();mocks.download.mockClear()
     input.vm.$emit('update:modelValue', '');await flushPromises()
     expect(area().text()).not.toContain('运行或会话 ID 仅用于单地址')
@@ -1299,7 +1300,7 @@ it.each(['QUICK_PING', 'HEARTBEAT'] as const)('blocks multi-address actions whil
     await button(actions[1]!).trigger('click');await flushPromises()
     await button(actions[2]!).trigger('click');await flushPromises()
     expect(mocks.download.mock.calls.map(([request])=>[request.query.operation,request.query.targets,request.query.collection_id])).toEqual([
-      [kind,'[["17","13"],["17","14"]]',undefined],['PROBE_COMBINED','[["17","13"],["17","14"]]',undefined],
+      [kind,'[["17","13","BACKUP"],["17","14","PRIMARY"]]',undefined],['PROBE_COMBINED','[["17","13","BACKUP"],["17","14","PRIMARY"]]',undefined],
     ])
   } finally { wrapper.unmount() }
 })
@@ -1319,7 +1320,7 @@ it('retains two explicitly selected addresses for one exact multi-address save, 
   await button('导出所选多地址 Raw/Facts').trigger('click');await flushPromises()
   expect(mocks.download).toHaveBeenCalledOnce()
   expect(mocks.download.mock.calls[0]?.[0].query).toEqual({site_id:'19',requested_launch_id:binding.launchId,operation:'QUICK_PING',
-    from_at:'2026-12-21T00:00:00.000Z',before_at:'2026-12-22T00:00:00.000Z',format:'json',targets:'[["17","13"],["17","14"]]'})
+    from_at:'2026-12-21T00:00:00.000Z',before_at:'2026-12-22T00:00:00.000Z',format:'json',targets:'[["17","13","BACKUP"],["17","14","PRIMARY"]]'})
   expect(wrapper.text()).toContain('多地址 V2 Raw/Facts 对账文件已保存')
   siteContextState.value='switching';await flushPromises()
   expect(wrapper.find('[aria-label="多地址连续时间范围导出"]').exists()).toBe(false)
@@ -1419,7 +1420,7 @@ it('exports both verified probe sources together only after an explicit combined
   wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]);await flushPromises()
   await button('联合导出快速 Ping + Heartbeat').trigger('click');await flushPromises()
   expect(mocks.download).toHaveBeenCalledOnce()
-  expect(mocks.download.mock.calls[0]?.[0].query).toMatchObject({operation:'PROBE_COMBINED',targets:'[["17","13"]]'})
+  expect(mocks.download.mock.calls[0]?.[0].query).toMatchObject({operation:'PROBE_COMBINED',targets:'[["17","13","BACKUP"]]'})
   expect(wrapper.text()).toContain('Quick Ping + Heartbeat 联合 Raw/Facts 对账文件已保存')
   wrapper.unmount()
 })
@@ -1477,7 +1478,7 @@ it('selects explicitly checked management addresses from the actual station cand
   expect(wrapper.text()).toContain('已选 2 / 16')
   wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]);await flushPromises()
   await button('联合导出快速 Ping + Heartbeat').trigger('click');await flushPromises()
-  expect(mocks.download.mock.calls[0]?.[0].query).toMatchObject({operation:'PROBE_COMBINED',targets:'[["17","13"],["18","14"]]'})
+  expect(mocks.download.mock.calls[0]?.[0].query).toMatchObject({operation:'PROBE_COMBINED',targets:'[["17","13","PRIMARY"],["18","14","BACKUP"]]'})
   loc.vm.$emit('update:modelValue','');loc.vm.$emit('change','');await flushPromises()
   expect(wrapper.find('[aria-label="工程范围管理地址"]').exists()).toBe(false)
   expect(wrapper.text()).toContain('已选 0 / 16')

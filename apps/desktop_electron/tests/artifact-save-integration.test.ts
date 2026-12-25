@@ -133,7 +133,7 @@ describe('artifact save bridge integration', () => {
     } : native ? {
       apiPath: '/api/v2/integer/unattended/history/export',
       query: { site_id:'19',requested_launch_id:'a'.repeat(32),operation:combined ? 'PROBE_COMBINED' : quickPing ? 'QUICK_PING' : 'SYSLOG',from_at:'2026-12-21T00:00:00.000Z',
-        before_at:'2026-12-22T00:00:00.000Z',format:'json', ...(multi ? {targets:'[["17","13"],["17","14"]]'} : quickPing ? {device_id:'17',address_id:'14'} : {}) },
+        before_at:'2026-12-22T00:00:00.000Z',format:'json', ...(multi ? {targets:'[["17","13","PRIMARY"],["17","14","BACKUP"]]'} : quickPing ? {device_id:'17',address_id:'14',role:'BACKUP'} : {}) },
       suggestedName:quickPing ? 'netconsole-v2-unattended-quick_ping.json' : 'netconsole-v2-unattended-syslog.json',
     } : {
       apiPath:'/api/device-management/exports/integration-task/download',query:{artifact_id:'integration-artifact'},
@@ -190,12 +190,14 @@ it('rejects ambiguous, oversized, or widened native multi-address history scopes
   const base={site_id:scope.siteId,requested_launch_id:scope.launchId,operation:'HEARTBEAT',
     from_at:'2026-12-21T00:00:00.000Z',before_at:'2026-12-22T00:00:00.000Z',format:'json'}
   const request=(query:Record<string,string>)=>({apiPath:'/api/v2/integer/unattended/history/export',query:{...base,...query},suggestedName:'history.json'})
-  expect(validatePersistentArtifactRequest(request({targets:'[["17","13"],["17","14"]]'}),scope).query?.targets).toBe('[["17","13"],["17","14"]]')
+  expect(validatePersistentArtifactRequest(request({targets:'[["17","13","PRIMARY"],["17","14","BACKUP"]]'}),scope).query?.targets).toBe('[["17","13","PRIMARY"],["17","14","BACKUP"]]')
   const malformed:Record<string,string>[]=[
-    {targets:'[["17","13"],["17","13"]]'}, {targets:'[[17,13]]'}, {targets:'[]'},
-    {targets:JSON.stringify(Array.from({length:17},(_,i)=>['17',String(i+1)]))},
-    {targets:'[["17","13"]]',device_id:'17'}, {targets:'[["17","13"]]',operation:'SYSLOG'},
-    {targets:'[["17","9223372036854775808"]]'},
+    {targets:'[["17","13","PRIMARY"],["17","13","BACKUP"]]'}, {targets:'[[17,13,"PRIMARY"]]'}, {targets:'[]'},
+    {targets:'[["17","13"]]'}, {targets:'[["17","13","UNKNOWN"]]'},
+    {targets:'[["17","13","PRIMARY"]]',role:'PRIMARY'},
+    {targets:JSON.stringify(Array.from({length:17},(_,i)=>['17',String(i+1),'PRIMARY']))},
+    {targets:'[["17","13","PRIMARY"]]',device_id:'17'}, {targets:'[["17","13","PRIMARY"]]',operation:'SYSLOG'},
+    {targets:'[["17","9223372036854775808","PRIMARY"]]'},
     {operation:'PROBE_COMBINED',device_id:'17',address_id:'13'},
   ]
   for(const query of malformed) expect(()=>validatePersistentArtifactRequest(request(query),scope)).toThrow('invalid native V2 unattended export scope')
@@ -210,7 +212,7 @@ it.each(['HEARTBEAT', 'QUICK_PING'])('accepts an exact single-address %s collect
     query: {
       site_id: scope.siteId, requested_launch_id: scope.launchId, operation,
       from_at: '2026-12-21T00:00:00.000Z', before_at: '2026-12-22T00:00:00.000Z', format: 'json',
-      device_id: '17', address_id: '14', collection_id: '9007199254740993',
+      device_id: '17', address_id: '14', role: 'BACKUP', collection_id: '9007199254740993',
     },
   }
   expect(validatePersistentArtifactRequest(request, scope).query).toEqual(request.query)
@@ -219,9 +221,10 @@ it.each(['HEARTBEAT', 'QUICK_PING'])('accepts an exact single-address %s collect
     { ...request.query, collection_id: '01' },
     { ...request.query, operation: 'SYSLOG' },
     { ...request.query, address_id: '' },
-    Object.fromEntries(Object.entries({ ...request.query, targets: '[["17","14"]]' })
+    { ...request.query, role: 'UNKNOWN' },
+    Object.fromEntries(Object.entries({ ...request.query, targets: '[["17","14","BACKUP"]]' })
       .filter(([key]) => key !== 'device_id' && key !== 'address_id')),
-    Object.fromEntries(Object.entries({ ...request.query, operation: 'PROBE_COMBINED', targets: '[["17","14"]]' })
+    Object.fromEntries(Object.entries({ ...request.query, operation: 'PROBE_COMBINED', targets: '[["17","14","BACKUP"]]' })
       .filter(([key]) => key !== 'device_id' && key !== 'address_id')),
   ]) {
     expect(() => validatePersistentArtifactRequest({ ...request, query }, scope)).toThrow('invalid native V2 unattended export scope')

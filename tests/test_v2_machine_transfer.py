@@ -1493,7 +1493,7 @@ def test_private_runtime_quick_ping_transfer_selected_peer(monkeypatch,tmp_path,
         monkeypatch.setattr(export,"_ENROLLED_PAGE",1)
         start=history_utc_millis(_RAW_TIME);before=history_utc_millis((datetime.fromisoformat(start.replace("Z","+00:00"))+timedelta(seconds=1)).isoformat(timespec="milliseconds"))
         request={"site_id":str(reopened.enrollment.site_id),"requested_launch_id":reopened.launch_id,"operation":"QUICK_PING",
-                 "from_at":start,"before_at":before,"targets":json.dumps([["11","22"],["11","21"]])}
+                 "from_at":start,"before_at":before,"targets":json.dumps([["11","22","BACKUP"],["11","21","PRIMARY"]])}
         endpoint="/api/v2/integer/unattended/history/export"
         for module in (facts_owner,runner,provision,raw):
             monkeypatch.setattr(module,"pin_persistent_windows_root",_pin)

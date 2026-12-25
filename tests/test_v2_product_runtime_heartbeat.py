@@ -324,10 +324,16 @@ def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_pat
         assert ids[1]>ids[0]
         export = "/api/v2/integer/unattended/history/export"
         selection = {"site_id":params["site_id"],"requested_launch_id":launch,"operation":"HEARTBEAT",
-                     "from_at":"2026-01-01T04:00:00.000Z","before_at":"2026-01-01T04:00:01.000Z",**chosen}
+                     "from_at":"2026-01-01T04:00:00.000Z","before_at":"2026-01-01T04:00:01.000Z","role":"BACKUP",**chosen}
         assert client.get(export,params=selection).status_code == 401
         assert client.get(export,params=selection|{"site_id":"999"},headers=headers).status_code==409
         assert client.get(export,params=selection|{"address_id":"23"},headers=headers).status_code==403
+        missing_role = {key: value for key, value in selection.items() if key != "role"}
+        denied = client.get(export, params=missing_role, headers=headers)
+        assert denied.status_code == 400 and "content-disposition" not in denied.headers
+        denied = client.get(export, params=selection | {"role": "PRIMARY"}, headers=headers)
+        assert denied.status_code == 409 and "content-disposition" not in denied.headers
+        assert "所选管理地址角色已变化" in denied.text
         result=client.get(export,params=selection,headers=headers)
         assert result.status_code==200, result.text
         assert int(result.headers["content-length"])==len(result.content)
@@ -1034,7 +1040,7 @@ def test_enrolled_export_multi_address_and_native_drain(monkeypatch,tmp_path,enr
     export="/api/v2/integer/unattended/history/export"
     selection={"site_id":params["site_id"],"requested_launch_id":launch,"operation":"HEARTBEAT",
                "from_at":"2026-01-01T04:00:00.000Z","before_at":"2026-01-01T04:00:01.000Z",
-               "targets":json.dumps([["11","22"],["11","21"]])}
+               "targets":json.dumps([["11","22","BACKUP"],["11","21","PRIMARY"]])}
     entered=Event()
     def fping(**kwargs):
         address=kwargs["target"]
@@ -1070,7 +1076,12 @@ def test_enrolled_export_multi_address_and_native_drain(monkeypatch,tmp_path,enr
         assert [item["facts"][0]["role"] for item in document["items"]]==["BACKUP","BACKUP","PRIMARY","PRIMARY"]
         assert document["summary"]=={"items":4,"facts":4,"complete_committed_range":True,
             "targets":[{"device_id":11,"address_id":21,"facts":2},{"device_id":11,"address_id":22,"facts":2}]}
-        for target_list in ([["11","22"],["11","22"]],[["11","999"]],[["11",str(i+1)] for i in range(17)]):
+        stale_targets = [["11", "22", "PRIMARY"], ["11", "21", "PRIMARY"]]
+        denied = client.get(export, params=selection | {"targets": json.dumps(stale_targets)}, headers=headers)
+        assert denied.status_code == 409 and "content-disposition" not in denied.headers
+        assert "所选管理地址角色已变化" in denied.text
+        for target_list in ([["11","22","BACKUP"],["11","22","PRIMARY"]], [["11","22"]],
+                            [["11","999","BACKUP"]], [["11",str(i+1),"PRIMARY"] for i in range(17)]):
             rejected=client.get(export,params=selection|{"targets":json.dumps(target_list)},headers=headers)
             assert rejected.status_code in {400,403,409} and "content-disposition" not in rejected.headers
         rejected=client.get(export,params=selection|{"device_id":"11","address_id":"22"},headers=headers)
@@ -1568,7 +1579,7 @@ def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch,
         ) as app, TestClient(app) as client:
             result = client.get("/api/v2/integer/unattended/history/export", headers={"x-netconsole-session": "a" * 32}, params={
                 "site_id": str(restarted.enrollment.site_id), "requested_launch_id": restarted.launch_id,
-                "operation": "HEARTBEAT", "device_id": "11", "address_id": "22",
+                "operation": "HEARTBEAT", "device_id": "11", "address_id": "22", "role": "BACKUP",
                 "from_at": "2026-01-01T04:00:00.000Z", "before_at": "2026-01-01T04:00:01.000Z",
             })
             assert result.status_code == 200, result.text
