@@ -239,6 +239,7 @@ function resetFull(){
 function changeViewport(next:HistoryV2Viewport){
   const from=Date.parse(next.start_time),before=Date.parse(next.end_time)
   if(!Number.isFinite(from)||!Number.isFinite(before)||from<Date.parse(fullStart.value)||before>Date.parse(fullEnd.value)||before<=from)return
+  if(from===viewStart.value&&before===viewEnd.value)return
   viewport.value={start_time:new Date(from).toISOString(),end_time:new Date(before).toISOString()};restart()
 }
 function seek(ms:number){
