@@ -8385,6 +8385,7 @@ def test_state_engine_three_pages_same_input_same_output():
     )
     assert device_color == STATUS_COLORS["alarm"]
 
+
 def test_fit_ap_optical_releases_permit_before_post_processing(monkeypatch, tmp_path):
     from threading import Semaphore
     from types import SimpleNamespace
