@@ -75,3 +75,11 @@
 一次性转换可调用 `scripts.storage.verify_v1_ping_history.verify_segment`。传入独立审核的原段类型、旧局点、旧运行 ID、解码后 SHA-256、总字节数和记录数，并传入 `reconcile_device_identities` 的内存结果和同一份 V2 Static 导出。工具验证整个原段，逐条保留原字节、偏移、序号和时间。只有原时钟带明确偏移时才生成 UTC。同设备 UUID、原 IP 和原主备声明全部精确匹配时才返回设备和地址 ID。无法绑定的记录只保留原文和原因。汇总不输出设备 UUID 或地址。
 
 输出供后续显式历史回放核验。现有 Quick Ping 正式事实要求真实 Task、Session、完成证明及序号 0～2，不接收旧长批次。不得拆分旧批次以伪造任务。Heartbeat 车端位置字段不代表管理地址角色。此工具无数据库读取或写入、无网络采集，不注册来源，也不发布历史接口。
+
+## V1 MR Raw 逐站对账
+
+离线入口 `reconcile_v1_mr_raw(catalog, source_site=...)` 接受显式源站的 `files/rail_transit/mr_raw_mesh/catalog.sqlite`。源仅限开发 Authority 或 Workspace `_runs` 下的隔离测试站，运行前须停止源写入。工具逐项查询目录索引并核对 MR 相对 Raw 路径两种摘要。缺少目录库时单独报告，无目录索引的文件不在此入口范围。
+
+优先核对 `<safe_folder_name>/raw/<stored_filename>`，仅在该路径缺失时读取同 MR 的 `mesh.sqlite`，用 `source_files.id` 和 `mr_id` 精确查找。存档名称和两种摘要必须与目录库一致，`raw_relative_path` 必须完整等于由旧记录 `log_date` 和存档名称限定的 `raw/YYYY/MM/<stored_filename>`。候选文件大小必须一致。工具不扫描目录，不使用原始文件名、绝对存档路径或相邻局点替补。
+
+原始与解压内容摘要、重复内容、历史解析状态、Raw 可读性以及日志内时间分别保留。日志时间为未指定时区的墙上时钟。日志内未找到时间时保持未知，归档日期和文件时间不用于补齐。工具不创建任务、业务事实、索引或 V2 导入收据。定向测试为 `tests/test_v1_mr_raw_reconciliation.py`。
