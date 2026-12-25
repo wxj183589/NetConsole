@@ -1,15 +1,15 @@
 """One-time, read-only V1 probe verification after V2 Static reconciliation."""
 
+import json
 from collections import Counter
 from dataclasses import dataclass, field
 from hashlib import sha256
 from ipaddress import IPv4Address
-import json
 from math import isfinite
-from typing import Protocol
+from typing import Literal, Protocol
 
 from netconsole.core.v2_history_index_scope import history_utc_millis
-from netconsole.core.v2_integer_identity import decode_id
+from netconsole.core.v2_integer_identity import decode_id, require_id
 from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
 
 
@@ -52,6 +52,17 @@ class HistoricalProbe:
     device_id: int | None
     address_id: int | None
     mismatch: str | None
+    ok: bool | None
+    rtt_ms: int | float | None
+    warmup_ignored: bool | None
+
+    @property
+    def outcome(self) -> Literal["SUCCESS", "FAILURE", "UNKNOWN", "IGNORED_WARMUP"]:
+        if self.warmup_ignored is True:
+            return "IGNORED_WARMUP"
+        if self.ok is None:
+            return "UNKNOWN"
+        return "SUCCESS" if self.ok else "FAILURE"
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +93,78 @@ class VerifiedSegment:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class ReplaySelection:
+    source: SegmentSelection
+    target_site: int
+    device_id: int
+    address_id: int
+    role: str
+    received_from: str
+    received_before: str
+
+    def __post_init__(self):
+        for value in (self.target_site, self.device_id, self.address_id):
+            require_id(value)
+        if type(self.source) is not SegmentSelection or self.role not in ("PRIMARY", "BACKUP"):
+            raise ValueError("exact historical segment and management role required")
+        start = history_utc_millis(self.received_from)
+        end = history_utc_millis(self.received_before)
+        if start != self.received_from or end != self.received_before or start >= end:
+            raise ValueError("canonical UTC millisecond bounds in increasing order required")
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayCursor:
+    selection: ReplaySelection
+    static_sha256: str
+    inventory_sha256: str
+    ordinal: int
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayPage:
+    items: tuple[HistoricalProbe, ...] = field(repr=False)
+    next_cursor: ReplayCursor | None
+
+
+def read_replay_page(segment: VerifiedSegment, selection: ReplaySelection, *,
+                     after: ReplayCursor | None = None, limit: int = 100) -> ReplayPage:
+    """Read verified rows in UTC order, using raw line ordinal to break ties.
+
+    A row without exact address binding or a known clock cannot enter replay.
+    No probes are created for gaps and no loss is inferred. Each row retains
+    its 1-based original line ordinal, byte offset, line bytes, and raw result.
+    """
+    if (type(segment) is not VerifiedSegment or type(selection) is not ReplaySelection
+            or selection.source != segment.selection or selection.target_site != segment.target_site):
+        raise ValueError("replay selection differs from the verified segment or target site")
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("replay page limit must be between 1 and 100")
+    if after is not None and (type(after) is not ReplayCursor or after.selection != selection
+            or after.static_sha256 != segment.static_sha256 or after.inventory_sha256 != segment.inventory_sha256
+            or type(after.ordinal) is not int):
+        raise ValueError("replay cursor differs from the verified selection")
+    rows = sorted(
+        (row for row in segment.rows if row.mismatch is None and row.device_id == selection.device_id
+         and row.address_id == selection.address_id and row.declared_role == selection.role
+         and row.utc is not None and selection.received_from <= row.utc < selection.received_before),
+        key=lambda row: (row.utc or "", row.ordinal),
+    )
+    start = 0
+    if after is not None:
+        for index, row in enumerate(rows):
+            if row.ordinal == after.ordinal:
+                start = index + 1
+                break
+        else:
+            raise ValueError("replay cursor does not identify a row in the verified selection")
+    items = tuple(rows[start:start + limit])
+    next_cursor = (ReplayCursor(selection, segment.static_sha256, segment.inventory_sha256, items[-1].ordinal)
+                   if start + limit < len(rows) else None)
+    return ReplayPage(items, next_cursor)
+
+
 def _unique_fields(pairs):
     values = {}
     for key, value in pairs:
@@ -109,6 +192,7 @@ def _fields(row, selection):
             raise ValueError("Quick Ping sample differs from its approved run or envelope")
         identifier, old_id, role = row.get("mr_id"), None, row.get("address_role")
         key = (identifier, target, clock, sample.get("seq"))
+        warmup_ignored = None
     else:
         if (row.get("automation_run_id") != selection.legacy_run or "quick_ping_run_id" in row
                 or type(row.get("_heartbeat_projection")) is not dict or type(row.get("warmup_ignored")) is not bool):
@@ -119,6 +203,7 @@ def _fields(row, selection):
         if type(sample_id) is not str or not sample_id.startswith(f"{selection.legacy_run}:{target}:"):
             raise ValueError("Heartbeat sample differs from its approved run or target")
         key = (sample_id,)
+        warmup_ignored = row["warmup_ignored"]
     sequence = sample.get("seq")
     ok, rtt = sample.get("ok"), sample.get("rtt_ms")
     if (type(clock) is not str or not clock or len(clock) > 64
@@ -130,7 +215,7 @@ def _fields(row, selection):
             or (ok is not None and type(ok) is not bool)
             or (rtt is not None and (type(rtt) not in (int, float) or not 0 <= rtt <= 2**63 or not isfinite(rtt)))):
         raise ValueError("invalid historical probe identity, clock, or result")
-    return key, target, clock, sequence, identifier, old_id, role
+    return key, target, clock, sequence, identifier, old_id, role, ok, rtt, warmup_ignored
 
 
 def verify_segment(raw: bytes, selection: SegmentSelection, static: ReconciledStatic,
@@ -165,7 +250,7 @@ def verify_segment(raw: bytes, selection: SegmentSelection, static: ReconciledSt
             if len(line) > 128 * 1024:
                 raise ValueError("historical probe line exceeds the byte limit")
             value = json.loads(payload.decode("utf-8"), object_pairs_hook=_unique_fields, parse_constant=_reject_constant)
-            key, target, clock, sequence, identifier, old_id, role = _fields(value, selection)
+            key, target, clock, sequence, identifier, old_id, role, ok, rtt, warmup = _fields(value, selection)
             if key in keys:
                 raise ValueError("duplicate or ambiguous probe coordinate")
             keys.add(key)
@@ -187,6 +272,7 @@ def verify_segment(raw: bytes, selection: SegmentSelection, static: ReconciledSt
             "HISTORICAL_ADDRESS_NOT_EXACT" if len(exact) != 1 else None
         )
         rows.append(HistoricalProbe(ordinal, offset, line, sequence, clock, utc, target, role,
-                                    device if mismatch is None else None, exact[0] if mismatch is None else None, mismatch))
+                                    device if mismatch is None else None, exact[0] if mismatch is None else None,
+                                    mismatch, ok, rtt, warmup))
         offset += len(line)
     return VerifiedSegment(selection, static.target_site, digest, static.source_sha256, tuple(rows))

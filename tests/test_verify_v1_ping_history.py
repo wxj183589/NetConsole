@@ -1,19 +1,25 @@
+import json
 from dataclasses import replace
 from hashlib import sha256
-import json
 from types import SimpleNamespace
 
 import pytest
 
-from scripts.storage.verify_v1_ping_history import SegmentSelection, verify_segment
+from scripts.storage.verify_v1_ping_history import (
+    ReplaySelection,
+    SegmentSelection,
+    read_replay_page,
+    verify_segment,
+)
 
 
 @pytest.fixture
 def scope():
-    records = dict(organizations=[], devices=[{"device_id":5,"org_id":None,"name":"MR","kind":"mr","retired":False}],
-                   management_addresses=[{"address_id":10,"device_id":5,"role":"PRIMARY","address":"192.0.2.1"}],
-                   ports=[], fit_ap_ac=[])
-    snapshot = json.dumps(dict(kind="netconsole-v2-static-snapshot",schema=1,site_id=8,records=records),
+    records = {"organizations": [], "devices": [{"device_id":5,"org_id":None,"name":"MR","kind":"mr","retired":False}],
+                   "management_addresses": [{"address_id":10,"device_id":5,"role":"PRIMARY","address":"192.0.2.1"},
+                                         {"address_id":11,"device_id":5,"role":"BACKUP","address":"192.0.2.2"}],
+                   "ports": [], "fit_ap_ac": []}
+    snapshot = json.dumps({"kind": "netconsole-v2-static-snapshot","schema": 1,"site_id": 8,"records": records},
                           sort_keys=True,separators=(",",":")).encode()
 
     def lookup(*, source_site, device_uuid):
@@ -26,9 +32,10 @@ def scope():
                            source_sha256="a"*64,device_id_for_uuid=lookup), snapshot
 
 
-def _quick(*, seq=6183, ip="192.0.2.1", role="PRIMARY", uid="known", stamp="2026-12-17T18:59:59.894+08:00"):
-    return dict(site_id="old-site",report_schema=2,quick_ping_run_id="old-run",mr_id=uid,address_role=role,
-                target_ip=ip,received_at=stamp,sample=dict(seq=seq,target=ip,ts=stamp,ok=False,rtt_ms=None))
+def _quick(*, seq=6183, ip="192.0.2.1", role="PRIMARY", uid="known", stamp="2026-12-17T18:59:59.894+08:00",
+           ok=False, rtt_ms=None):
+    return {"site_id": "old-site","report_schema": 2,"quick_ping_run_id": "old-run","mr_id": uid,"address_role": role,
+                "target_ip": ip,"received_at": stamp,"sample": {"seq": seq,"target": ip,"ts": stamp,"ok": ok,"rtt_ms": rtt_ms}}
 
 
 def _selected(profile, *rows):
@@ -66,9 +73,9 @@ def test_quick_ping_never_falls_back_to_current_static_or_ip_only(scope,payload,
 
 def test_heartbeat_position_cannot_supply_management_role_and_naive_clock_remains_original(scope):
     stamp = "2026-12-17T18:30:26.237"
-    raw, approved = _selected("HEARTBEAT", dict(site_id="old-site",report_schema=2,automation_run_id="old-run",
-        mr_role="CT",target_ip="192.0.2.1",device_uuid="known",device_id=5,ts=stamp,seq=0,
-        ok=False,rtt_ms=None,warmup_ignored=False,_heartbeat_projection={},sample_id="old-run:192.0.2.1:0"))
+    raw, approved = _selected("HEARTBEAT", {"site_id": "old-site","report_schema": 2,"automation_run_id": "old-run",
+        "mr_role": "CT","target_ip": "192.0.2.1","device_uuid": "known","device_id": 5,"ts": stamp,"seq": 0,
+        "ok": False,"rtt_ms": None,"warmup_ignored": False,"_heartbeat_projection": {},"sample_id": "old-run:192.0.2.1:0"})
     segment = verify_segment(raw, approved, *scope)
     row, = segment.rows
     assert row.mismatch == "HISTORICAL_ADDRESS_ROLE_MISSING"
@@ -91,3 +98,83 @@ def test_verification_rejects_drift_duplicate_coordinates_and_wrong_site(scope):
     duplicate, selected = _selected("QUICK_PING", _quick(), _quick())
     with pytest.raises(ValueError, match="ordinal 2"):
         verify_segment(duplicate, selected, *scope)
+
+
+def test_replay_pages_exact_bound_probes_with_a_half_open_utc_window_and_original_coordinates(scope):
+    end = "2026-12-17T11:00:00.000Z"
+    start = "2026-12-17T10:59:59.894Z"
+    raw, approved = _selected("QUICK_PING",
+        _quick(seq=9, stamp=end),
+        _quick(seq=42, stamp="2026-12-17T10:59:59.900Z"),
+        _quick(seq=0, ok=True, rtt_ms=0),
+        _quick(seq=7, ok=None),
+        _quick(seq=2, uid="unresolved"),
+        _quick(seq=3, role="BACKUP"),
+        _quick(seq=4, stamp="2026-12-17T10:59:59.893Z"),
+        _quick(seq=5, stamp="2026-12-17T18:59:59.895"),
+        _quick(seq=6, ip="192.0.2.2", role="BACKUP"),
+    )
+    segment = verify_segment(raw, approved, *scope)
+    selection = ReplaySelection(approved, 8, 5, 10, "PRIMARY", start, end)
+    first = read_replay_page(segment, selection, limit=1)
+    assert first.next_cursor is not None
+    second = read_replay_page(segment, selection, after=first.next_cursor, limit=2)
+    assert second.next_cursor is None
+    probes = first.items + second.items
+    assert [(row.sequence, row.outcome, row.rtt_ms) for row in probes] == [
+        (0, "SUCCESS", 0), (7, "UNKNOWN", None), (42, "FAILURE", None),
+    ]
+    assert [row.ordinal for row in probes] == [3, 4, 2]
+    for row in probes:
+        assert raw[row.offset:row.offset + len(row.original_line)] == row.original_line
+    adjacent = replace(selection, received_from=end, received_before="2026-12-17T11:00:00.001Z")
+    assert [row.sequence for row in read_replay_page(segment, adjacent).items] == [9]
+    assert not read_replay_page(segment, replace(selection, device_id=6)).items
+    assert not read_replay_page(segment, replace(selection, address_id=11)).items
+    assert not read_replay_page(segment, replace(selection, role="BACKUP")).items
+    backup = replace(selection, address_id=11, role="BACKUP")
+    assert [row.sequence for row in read_replay_page(segment, backup).items] == [6]
+
+
+def test_replay_rejects_noncanonical_bounds_wrong_source_and_stale_cursors(scope):
+    raw, approved = _selected("QUICK_PING", _quick(seq=1), _quick(seq=2))
+    segment = verify_segment(raw, approved, *scope)
+    selection = ReplaySelection(approved, 8, 5, 10, "PRIMARY", "2026-12-17T10:59:59.894Z", "2026-12-17T11:00:00.000Z")
+    cursor = read_replay_page(segment, selection, limit=1).next_cursor
+    assert cursor is not None
+    for other in (replace(selection, source=replace(approved, legacy_run="different")), replace(selection, target_site=9)):
+        with pytest.raises(ValueError, match="verified segment or target site"):
+            read_replay_page(segment, other)
+    with pytest.raises(ValueError, match="canonical UTC"):
+        replace(selection, received_before="2026-12-17T19:00:00.000+08:00")
+    with pytest.raises(ValueError, match="canonical UTC"):
+        replace(selection, received_before=selection.received_from)
+    for other in (replace(selection, received_before="2026-12-17T11:30:00.000Z"), replace(selection, role="BACKUP")):
+        with pytest.raises(ValueError, match="verified selection"):
+            read_replay_page(segment, other, after=cursor)
+    for other in (replace(segment, static_sha256="b" * 64), replace(segment, inventory_sha256="c" * 64)):
+        with pytest.raises(ValueError, match="verified selection"):
+            read_replay_page(other, selection, after=cursor)
+    with pytest.raises(ValueError, match="does not identify a row"):
+        read_replay_page(segment, selection, after=replace(cursor, ordinal=3))
+    with pytest.raises(ValueError, match="page limit"):
+        read_replay_page(segment, selection, limit=True)
+
+
+def test_replay_preserves_heartbeat_warmup_and_null_outcomes(scope):
+    stamp = "2026-12-17T18:30:26.237+08:00"
+    row = {"site_id": "old-site", "report_schema": 2, "automation_run_id": "old-run", "target_ip": "192.0.2.1",
+               "address_role": "PRIMARY", "device_uuid": "known", "device_id": 5, "ts": stamp, "rtt_ms": None, "_heartbeat_projection": {}}
+    raw, approved = _selected("HEARTBEAT",
+        row | {"seq": 0, "ok": False, "warmup_ignored": True, "sample_id": "old-run:192.0.2.1:0"},
+        row | {"seq": 3, "ok": None, "warmup_ignored": False, "sample_id": "old-run:192.0.2.1:3"},
+        row | {"seq": 4, "ok": True, "warmup_ignored": False, "rtt_ms": 1.25, "sample_id": "old-run:192.0.2.1:4"},
+    )
+    segment = verify_segment(raw, approved, *scope)
+    selection = ReplaySelection(approved, 8, 5, 10, "PRIMARY", "2026-12-17T10:30:26.237Z", "2026-12-17T10:30:26.238Z")
+    assert [(row.sequence, row.ok, row.warmup_ignored, row.outcome, row.rtt_ms)
+            for row in read_replay_page(segment, selection).items] == [
+        (0, False, True, "IGNORED_WARMUP", None),
+        (3, None, False, "UNKNOWN", None),
+        (4, True, False, "SUCCESS", 1.25),
+    ]
