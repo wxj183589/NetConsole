@@ -60,24 +60,22 @@ def test_hz9_equivalent_static_scale_keeps_integer_ids_and_relationships(
     site = foundation.initialize_integer_site(_isolated(tmp_path, monkeypatch), 9)
     line = site.register_organization("HZ9 line", "line")
 
-    ac_ids = [site.register_device(f"HZ9 AC {index}", kind="ac", org_id=line) for index in range(3)]
+    ac_ids = [site.register_device(f"HZ9 AC {index}", kind="ac", org_id=line) for index in range(counts["ac_devices"])]
     switch_ids = [
         site.register_device(f"HZ9 switch {index}", kind="switch", org_id=line)
-        for index in range(32)
+        for index in range(counts["switch_devices"])
     ]
-    fit_ap_ids = [
-        site.register_device(f"HZ9 AP {index}", kind="fit_ap", org_id=line)
-        for index in range(82)
+    # The legacy Cloud-AP category has no exact V2 device kind in this fixture.
+    # Keep these devices distinct from the separate AC-managed FIT-AP resources.
+    cloud_ap_ids = [
+        site.register_device(f"HZ9 Cloud-AP {index}", kind="other", org_id=line)
+        for index in range(counts["cloud_ap_devices"])
     ]
-    assert len(set(ac_ids + switch_ids + fit_ap_ids)) == counts["devices"]
+    assert len(set(ac_ids + switch_ids + cloud_ap_ids)) == counts["devices"]
 
     for index, device_id in enumerate(ac_ids + switch_ids, start=1):
         address = site.register_management_address(device_id, "PRIMARY", f"192.0.2.{index}")
         assert site.register_management_address(device_id, "PRIMARY", f"192.0.2.{index}") == address
-    for index, fit_ap_id in enumerate(fit_ap_ids):
-        site.enroll_fit_ap(fit_ap_id, ac_ids[index % len(ac_ids)])
-        site.enroll_fit_ap(fit_ap_id, ac_ids[index % len(ac_ids)])
-
     port_ids: list[int] = []
     for switch_index, switch_id in enumerate(switch_ids):
         port_count = 34 if switch_index < 20 else 33
@@ -91,6 +89,7 @@ def test_hz9_equivalent_static_scale_keeps_integer_ids_and_relationships(
     assert len(snapshot["records"]["devices"]) == counts["devices"]
     assert len(snapshot["records"]["management_addresses"]) == 35
     assert len(snapshot["records"]["ports"]) == counts["switch_ports"]
-    assert len(snapshot["records"]["fit_ap_ac"]) == counts["cloud_ap_devices"]
+    assert snapshot["records"]["fit_ap_ac"] == []
+    assert {row["device_id"] for row in snapshot["records"]["devices"] if row["kind"] == "other"} == set(cloud_ap_ids)
     assert all(isinstance(row["device_id"], int) for row in snapshot["records"]["devices"])
     assert all(isinstance(row["port_id"], int) for row in snapshot["records"]["ports"])
