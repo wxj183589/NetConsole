@@ -65,6 +65,12 @@ def test_inventory_binds_v1_sources_to_v2_four_database_targets_without_writes(
             "CREATE TABLE collection_history_index (task_id TEXT, session_id TEXT)"
         )
         connection.execute("INSERT INTO collection_history_index VALUES ('t1', 's1')")
+        for table in (
+            "config_snapshot_facts", "heartbeat_facts", "heartbeat_test_facts_v1",
+            "mr_mesh_switch_history_facts", "quick_ping_completion_evidence",
+            "quick_ping_facts", "syslog_facts",
+        ):
+            connection.execute(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY)")
     raw = v2 / "101" / "raw" / "syslog" / "r1.raw"
     raw.parent.mkdir(parents=True)
     raw.write_bytes(b"raw")
@@ -81,7 +87,16 @@ def test_inventory_binds_v1_sources_to_v2_four_database_targets_without_writes(
     assert legacy["external_history_files"] == ["db/history/catalog.db"]
     product = report["v2_sites"][0]
     assert product["target_contract"]["four_databases_present"] is True
-    assert product["history_tables"] == ["collection_history_index"]
+    assert product["history_tables"] == [
+        "collection_history_index",
+        "config_snapshot_facts",
+        "heartbeat_facts",
+        "heartbeat_test_facts_v1",
+        "mr_mesh_switch_history_facts",
+        "quick_ping_completion_evidence",
+        "quick_ping_facts",
+        "syslog_facts",
+    ]
     assert product["raw_files"] == ["raw/syslog/r1.raw"]
     assert report["summary"]["v1_to_v2_import_entrypoint_present"] is False
     assert report["read_only"] is True
