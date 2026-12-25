@@ -39,3 +39,22 @@ it('keeps evidence and history rows on the newest selected train when requests f
   expect(history?.props('data')).toEqual([{car_end_label:'TC2', rssi:0}])
   w.unmount()
 })
+
+it('warns when the vehicle history query reaches its fixed result cap', async () => {
+  const train = { train_id: 'alpha', train_name: 'alpha', ct: { endpoint: 'CT' }, tc: { endpoint: 'TC' } }
+  api.listVehicleMrOnline.mockResolvedValue({ site_id: 'demo', items: [train] })
+  api.getVehicleMrOnlineDetail.mockResolvedValue(train)
+  api.listVehicleMrEvents.mockResolvedValue({ items: Array.from({ length: 1000 }, (_, id) => ({ id })), total: 1000 })
+  const w = shallowMount(View, { global: {
+    config: { warnHandler: () => {} },
+    stubs: {
+      NcFloatingWindow: { template: '<div><slot /></div>' }, VehicleHistorySignalEvidence: false,
+      'el-alert': { props: ['title'], template: '<div data-testid="vehicle-history-limit-warning">{{ title }}</div>' },
+    },
+  } })
+  await flushPromises()
+  w.findAllComponents({ name: 'NcDataTable' })[0].vm.$emit('row-dblclick', train)
+  await flushPromises()
+  expect(w.get('[data-testid=vehicle-history-limit-warning]').text()).toContain('可能还有更多记录')
+  w.unmount()
+})

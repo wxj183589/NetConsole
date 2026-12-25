@@ -46,6 +46,7 @@ const { confirm } = useConfirm()
 const userSelectedExport = useUserSelectedExport()
 const storageKey = 'netconsole.vehicle-mr-online.last-task'
 const terminalStates = new Set(['COMPLETED', 'FAILED', 'CANCELLED'])
+const historyQueryLimit = 1000
 const loading = ref(false)
 const error = ref('')
 const page = ref<VehicleMrOnlinePage | null>(null)
@@ -200,7 +201,7 @@ function currentHistoryFilters(): VehicleMrHistoryFilters {
   return {
     start_time: historyRange.value[0] || '', end_time: historyRange.value[1] || '',
     car_end_label: historyFilters.car_end_label, event_status: historyFilters.event_status,
-    station: historyFilters.station, ap_name: historyFilters.ap_name, limit: 1000,
+    station: historyFilters.station, ap_name: historyFilters.ap_name, limit: historyQueryLimit,
   }
 }
 const selectedHistory = computed(() => {
@@ -386,6 +387,7 @@ onBeforeUnmount(stopPolling)
       </div>
       <h3>最近状态变化</h3>
       <div class="history-toolbar"><el-date-picker v-model="historyRange" type="datetimerange" value-format="YYYY-MM-DD HH:mm:ss" start-placeholder="开始时间" end-placeholder="结束时间" /><NcMultiValueFilter v-model="historyFilters.car_end_label" :options="['TC1','TC2']" placeholder="全部端别" /><NcMultiValueFilter v-model="historyFilters.event_status" :options="['在线','离线']" placeholder="全部状态" /><el-input v-model="historyFilters.station" clearable placeholder="车站" /><el-input v-model="historyFilters.ap_name" clearable placeholder="轨旁 AP" /><el-button type="primary" :loading="loading" @click="loadEvents">查询</el-button><el-button @click="resetHistory">重置</el-button><el-button :disabled="!isFeatureEnabled('capability.train_online.history_export') || taskRunning" @click="exportHistory">导出</el-button></div>
+      <el-alert v-if="selectedHistory && selectedHistory.rows.length >= historyQueryLimit" data-testid="vehicle-history-limit-warning" title="结果已达到单次查询上限，可能还有更多记录。请缩小时间范围或筛选条件后查询。" type="warning" :closable="false" />
       <VehicleHistorySignalEvidence v-if="selectedHistory" :rows="selectedHistory.rows" />
       <NcDataTable table-id="rail-vehicle-mr-online-history" route-key="/rail-transit/train-online" :data="selectedHistory?.rows || []" :columns="eventColumns" :show-column-settings="false" :stripe="false" border height="360" empty-text="暂无经过历史" />
     </div></NcFloatingWindow>
