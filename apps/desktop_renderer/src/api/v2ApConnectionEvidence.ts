@@ -7,7 +7,8 @@ import type {MrHistoryTarget} from './v2NativeMrHistory'
 export interface ApConnectionCursor {
   received_ns:string;session_id:IntegerWireId;raw_stream_id:IntegerWireId;sequence:IntegerWireId
 }
-const events={MESH_LINKUP:'LINK_UP',MESH_LINKDOWN:'LINK_DOWN',MESH_ACTIVELINK_SWITCH:'ACTIVE_LINK_SWITCH'} as const
+const events={MESH_LINKUP:'LINK_UP',MESH_LINKDOWN:'LINK_DOWN',MESH_ACTIVELINK_SWITCH:'ACTIVE_LINK_SWITCH',
+  APMGR_AP_ONLINE:'AP_ONLINE',APMGR_AP_OFFLINE:'AP_OFFLINE'} as const
 export interface ApConnectionEvent {
   site_id:IntegerWireId;source_id:IntegerWireId;generation_id:IntegerWireId;device_id:IntegerWireId;address_id:IntegerWireId
   current_catalog_role:'PRIMARY'|'BACKUP';historical_role:null;task_id:IntegerWireId;task_session_id:IntegerWireId
@@ -15,6 +16,7 @@ export interface ApConnectionEvent {
   received_ns:string;reported_time_text:string|null;device_time_with_offset:string|null
   raw_locator:string;raw_sha256:string;segment_receipt_sha256:string;raw_bytes:number;origin:'NATIVE_CAPTURE'|'MACHINE_RETURN'
   reported_event_type:keyof typeof events;event_kind:typeof events[keyof typeof events]|null;evidence_state:'PARSED'|'PARTIAL'|'MALFORMED'
+  ap_name:string|null;ap_reported_state:string|null
   peer_mac:string|null;previous_peer_mac:string|null;peer_radio_mac:string|null;previous_peer_radio_mac:string|null;old_active_link_missing:boolean|null
   ap_device_id:null;previous_ap_device_id:null;ap_identity_state:'UNKNOWN';previous_ap_identity_state:'UNKNOWN'
   transport:'TCP'|'UDP';source_ip:string;source_port:number
@@ -62,6 +64,7 @@ function validateRow(row:ApConnectionEvent,target:MrHistoryTarget,from:bigint,be
     !validCursor(cursorOf(row),from,before)||!Object.hasOwn(events,row.reported_event_type)||
     !['PARSED','PARTIAL','MALFORMED'].includes(row.evidence_state)||
     row.event_kind!==(row.evidence_state==='PARSED'?events[row.reported_event_type]:null)||
+    !textOrNull(row.ap_name)||!textOrNull(row.ap_reported_state)||
     row.ap_device_id!==null||row.previous_ap_device_id!==null||row.ap_identity_state!=='UNKNOWN'||row.previous_ap_identity_state!=='UNKNOWN'||
     !['NATIVE_CAPTURE','MACHINE_RETURN'].includes(row.origin)||!digest(row.raw_sha256)||!digest(row.segment_receipt_sha256)||
     !Number.isSafeInteger(row.raw_bytes)||row.raw_bytes<1||row.raw_bytes>65535||
