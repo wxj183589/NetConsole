@@ -15,11 +15,11 @@ const time = (stamp: string) => formatBusinessDateTime(stamp) + '.' + stamp.slic
 <template>
   <div v-if="quality.length" class="quality-summary" data-testid="ground-history-quality">
     <h4>{{ t('ground.quality.title', '本页通信质量') }}</h4>
-    <p>{{ t('ground.quality.boundary', '按目录设备、管理地址与历史角色比较本页已核证探测。空白不是离线；缺少完整状态边界与应采样总量，无法计算在线率、在线/离线时长和计划采样率。MR/MESH 与 Syslog 观测不计入探测数。时段丢包率不可用（缺少完整发送量）。') }}</p>
+    <p>{{ t('ground.quality.boundary', '本页已核证探测按目录设备、地址、历史角色和实际探测 IP 分组。空白不是离线；缺少完整状态边界与应采样总量，无法计算在线率、在线/离线时长和计划采样率。MR/MESH 与 Syslog 观测不计入探测数。时段丢包率不可用（缺少完整发送量）。') }}</p>
     <div class="quality-table">
       <table>
         <thead><tr>
-          <th scope="col">{{ t('ground.quality.device', '设备／管理地址') }}</th>
+          <th scope="col">{{ t('ground.quality.device', '目录设备／地址') }}</th>
           <th scope="col">{{ t('ground.quality.source', '探测／角色') }}</th>
           <th scope="col">{{ t('ground.quality.probe_counts', '本页已核证未回复数／探测数') }}</th>
           <th scope="col">{{ t('ground.quality.rtt', 'RTT 样本数 · 最小 / P50 / P95 / 最大（ms）') }}</th>
@@ -27,7 +27,13 @@ const time = (stamp: string) => formatBusinessDateTime(stamp) + '.' + stamp.slic
           <th scope="col">{{ t('ground.quality.streaks', '连续未回复（≥2）') }}</th>
         </tr></thead>
         <tbody v-for="entry in quality" :key="entry.key"><tr>
-          <th scope="row">{{ entry.target.name }} (#{{ entry.target.deviceId }}) · {{ entry.target.address }} (#{{ entry.target.addressId }})</th>
+          <th scope="row">
+            {{ entry.target.name }} (#{{ entry.target.deviceId }}) · {{ entry.target.address }} (#{{ entry.target.addressId }})
+            <div v-if="entry.total" data-testid="quality-observed-address">
+              {{ entry.observedAddress === null ? t('ground.quality.no_observed_address', '未记录实际探测地址')
+                : t('ground.quality.observed_address', '实际探测 IP {address}').replace('{address}', entry.observedAddress) }}
+            </div>
+          </th>
           <td>{{ entry.target.kind === 'HEARTBEAT' ? 'Heartbeat' : t('ground.quality.quick', '快速 Ping') }} · {{ entry.target.role }}<template v-if="entry.returned !== null"> · {{ entry.returned ? t('ground.quality.returned', '其他电脑回传') : t('ground.quality.local', '本机') }}</template></td>
           <td data-testid="quality-loss">{{ entry.total ? `${entry.missingReplies} / ${entry.total}` : t('ground.quality.no_samples', '无本页样本') }}</td>
           <td data-testid="quality-rtt">{{ entry.min === null ? t('ground.quality.no_rtt', '无 RTT 样本') : `${entry.rttCount} · ${entry.min} / ${entry.p50} / ${entry.p95} / ${entry.max}` }}</td>

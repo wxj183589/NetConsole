@@ -32,13 +32,14 @@ it('uses only proven attempts, preserves true zero RTT, and keeps missing backup
 })
 
 it('does not count missing sequence numbers as loss or join streaks across source, generation, run, address or origin', () => {
-  const [row, returned] = summarizeHistoryQuality([primary], [probe(primary, 3n, null), probe(primary, 1n, null),
+  const [row, otherIp, returned] = summarizeHistoryQuality([primary], [probe(primary, 3n, null), probe(primary, 1n, null),
     probe(primary, 2n, null), probe(primary, 6n, null), probe(primary, 7n, null, {returned:true}),
     probe(primary, 7n, null, {source:'2'}), probe(primary, 8n, null, {generation:'3'}),
     probe(primary, 9n, null, {collection:'4'}), probe(primary, 10n, null, {observedAddress:'192.0.2.90'}),
     probe(primary, 7n, 0), probe(primary, 8n, null),
   ])
-  expect(row).toMatchObject({ returned:false, total:10, missingReplies:9, missingSequences:2n, runs:[{count:3, first:{sequence:1n}, last:{sequence:3n}}] })
+  expect(row).toMatchObject({ returned:false, total:9, missingReplies:8, missingSequences:2n, runs:[{count:3, first:{sequence:1n}, last:{sequence:3n}}] })
+  expect(otherIp).toMatchObject({ observedAddress:'192.0.2.90', total:1, missingReplies:1, missingSequences:null })
   expect(returned).toMatchObject({ returned:true, total:1, missingReplies:1, missingSequences:null, continuityKnown:false, runs:[] })
 })
 
@@ -55,11 +56,33 @@ it('keeps RTT and verified counts separate across origins even when probe identi
 it.each<[string, Partial<VerifiedPageProbe>]>([
   ['source',{source:'9'}], ['generation',{generation:'9'}], ['address',{observedAddress:'192.0.2.90'}], ['original run',{originSlot:{run:'9',sequence:5n}}],
 ])('does not join adjacent original slots across different returned %s', (_name, extra) => {
-  const [row] = summarizeHistoryQuality([primary], [
+  const rows = summarizeHistoryQuality([primary], [
     probe(primary,1n,null,{returned:true,originSlot:{run:'8',sequence:4n}}),
     probe(primary,1n,null,{returned:true,collection:'4',originSlot:{run:'8',sequence:5n},...extra}),
   ])
-  expect(row).toMatchObject({total:2,missingReplies:2,continuityKnown:false,missingSequences:null,runs:[]})
+  const counts = extra.observedAddress ? [1, 1] : [2]
+  expect(rows).toHaveLength(counts.length)
+  rows.forEach((row,index) => expect(row).toMatchObject({total:counts[index],missingReplies:counts[index],continuityKnown:false,missingSequences:null,runs:[]}))
+})
+
+it('keeps old and current probed IP denominators separate under the same catalog address ID', () => {
+  const oldIp = '192.0.2.90'
+  const rows = [
+    probe(primary, 1n, null, { observedAddress:oldIp }),
+    probe(primary, 2n, 12, { observedAddress:primary.address }),
+    probe(primary, 3n, null, { observedAddress:null }),
+    probe(primary, 4n, null, { observedAddress:null }),
+  ]
+  const quality = summarizeHistoryQuality([primary], rows)
+  expect(quality.map(row => [row.observedAddress,row.missingReplies,row.total,row.rttCount,row.missingSequences])).toEqual([
+    [oldIp,1,1,0,null], [primary.address,0,1,1,null], [null,2,2,0,null],
+  ])
+  const wrapper = mount(GroundHistoryQualitySummary, { props:{targets:[primary], rows:rows.map(proof=>({proof})), contextDisabled:true} })
+  expect(wrapper.findAll('[data-testid="quality-observed-address"]').map(node=>node.text())).toEqual([
+    '实际探测 IP '+oldIp, '实际探测 IP '+primary.address, '未记录实际探测地址',
+  ])
+  expect(wrapper.findAll('[data-testid="quality-loss"]').map(node=>node.text())).toEqual(['1 / 1','0 / 1','2 / 2'])
+  wrapper.unmount()
 })
 
 it('does not join repeated Quick Ping sequence numbers across tasks in one session', () => {

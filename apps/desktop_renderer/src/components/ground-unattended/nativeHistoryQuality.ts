@@ -29,21 +29,27 @@ export function summarizeHistoryQuality(targets: readonly QualityTarget[], probe
     || Number(a.role === 'BACKUP') - Number(b.role === 'BACKUP'))
   return lanes.flatMap(([key, target]) => {
     const lane = byLane.get(key) ?? []
-    if (!lane.length) return [summarizeLane(key, target, null, lane)]
+    if (!lane.length) return [summarizeLane(key, target, null, null, lane)]
     return [false, true].flatMap(returned => {
-      const samples = lane.filter(probe => probe.returned === returned)
-      return samples.length ? [summarizeLane(key, target, returned, samples)] : []
+      const byAddress = new Map<string | null, VerifiedPageProbe[]>()
+      for (const probe of lane) {
+        if (probe.returned !== returned) continue
+        const samples = byAddress.get(probe.observedAddress) ?? []
+        samples.push(probe)
+        byAddress.set(probe.observedAddress, samples)
+      }
+      return [...byAddress].map(([observedAddress, samples]) => summarizeLane(key, target, returned, observedAddress, samples))
     })
   })
 }
 
-function summarizeLane(key: string, target: QualityTarget, returned: boolean | null, lane: VerifiedPageProbe[]) {
+function summarizeLane(key: string, target: QualityTarget, returned: boolean | null, observedAddress: string | null, lane: VerifiedPageProbe[]) {
   const rtts = lane.flatMap(probe => probe.rttMs === null ? [] : [probe.rttMs]).sort((a, b) => a - b)
   const percentile = (fraction: number) => rtts[Math.ceil(fraction * rtts.length) - 1] ?? null
   const lossEvents = lane.filter(probe => probe.outcome === 'NO_REPLY').sort((a, b) => a.receivedAt.localeCompare(b.receivedAt))
   const missingReplies = lossEvents.length
   const streams = new Map<string, { probe: VerifiedPageProbe; sequence: bigint }[]>()
-  let sequenceIdentityKnown = true
+  let sequenceIdentityKnown = observedAddress !== null
   for (const probe of lane) {
     const needsOrigin = probe.returned && probe.target.kind === 'HEARTBEAT'
     const identity = needsOrigin ? probe.originSlot : { run: probe.collection, sequence: probe.sequence }
@@ -81,7 +87,7 @@ function summarizeLane(key: string, target: QualityTarget, returned: boolean | n
       previous = entry
     }
   }
-  return { key: JSON.stringify([key, returned]), target, returned, total: lane.length, missingReplies, rttCount: rtts.length,
+  return { key: JSON.stringify([key, returned, observedAddress]), target, returned, observedAddress, total: lane.length, missingReplies, rttCount: rtts.length,
     min: rtts[0] ?? null, p50: percentile(0.5), p95: percentile(0.95), max: rtts.at(-1) ?? null,
     continuityKnown, comparableProbeCount, missingSequences: continuityKnown ? missingSequences : null, runs, lossEvents, rttBins: rttDistribution(rtts) }
 }
