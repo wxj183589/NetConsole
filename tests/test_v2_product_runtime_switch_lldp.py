@@ -385,6 +385,13 @@ def test_ordinary_lldp_selected_address_raw_current_readback_and_cancel(ordinary
         raw_path = f"{history_path}/{observed['task_id']}/raw"
         original_detail = client.get(detail_path, params=exact_query, headers=headers).json()
         original_raw = client.get(raw_path, params=exact_query, headers=headers).content
+        # Historical LLDP must remain readable when the mutable source binding
+        # is cleaned up after capture. Tasks/History and the receipt remain the
+        # authoritative identity for this exact observation.
+        with closing(site._open("static", writable=True)) as db, db:
+            db.execute("DELETE FROM source_device_bindings")
+        detail = client.get(detail_path, params=exact_query, headers=headers)
+        assert detail.status_code == 200 and detail.json() == original_detail
         # Current labels can change or disappear independently of the admitted
         # historical address. Keep the original role, receipt and Raw authority.
         for change, current_address in (("changed_ip", "192.0.2.182"),
