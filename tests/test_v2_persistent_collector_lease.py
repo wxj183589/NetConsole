@@ -2081,7 +2081,7 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
                 running.join(2)
                 assert not running.is_alive()
                 stopped=final_http[0].json()
-                assert stopped["status"]=="cancelled" and sorted(r["task_id"] for r in stopped["items"])==[6,7]
+                assert stopped["status"]=="partial" and sorted(r["task_id"] for r in stopped["items"])==[6,7]
                 assert all((r["state"],r["persisted_state"],r["raw_records"],r["reason"])==
                     ("FAILED_UNCONFIRMED","DISPATCH_CLAIMED",1,"CANCELLATION_TASK_READBACK_UNCONFIRMED")
                     for r in stopped["items"]),stopped
@@ -2182,7 +2182,7 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
                 batch.request_stop()
                 active_thread.join(2)
                 assert not active_thread.is_alive()
-                assert final[0]["status"]=="cancelled"
+                assert final[0]["status"]=="partial"
                 first,later=final[0]["items"]
                 assert (first["state"],first["task_id"],first["persisted_state"],first["raw_records"])==("FAILED_UNCONFIRMED",11,"DISPATCH_CLAIMED",1)
                 assert first["reason"]=="CANCELLATION_TASK_READBACK_UNCONFIRMED"

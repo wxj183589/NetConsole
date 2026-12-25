@@ -798,6 +798,28 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
     } finally { wrapper.unmount() }
   }, 15000)
 
+  it('shows a stopped Ground plan with unconfirmed Quick Ping results when reopening the route', async () => {
+    runtime.aggregateAvailable = true
+    const wrapper = await openPage('quick-ping', true)
+    try {
+      await waitPage(wrapper, '.native-quick-ping-page')
+      await wrapper.routeRouter.push({ name: 'ground-unattended-replay' })
+      await waitPage(wrapper, '[data-testid="ground-replay-route"]')
+      runtime.cycle = {
+        active: false, state: 'STOPPED', period_seconds: 20, rounds_started: 1, rounds_completed: 0,
+        last_results: [{ owner: 'quick_ping', status: 'PARTIAL' }], fault: null,
+        generation: 7, local_stop_available: false, local_stop_pending: false,
+      }
+      runtime.ownerStates.quick_ping = 'PARTIAL'
+      await wrapper.routeRouter.push({ name: 'ground-unattended', query: { tab: 'quick-ping' } })
+      await waitPage(wrapper, '.native-quick-ping-page')
+      await vi.waitFor(() => expect(wrapper.text()).toContain('快速 Ping · 批次未完整结束，请核对结果'))
+      expect(wrapper.find('[data-testid="v2-unattended-cycle-stop"]').exists()).toBe(false)
+      expect(runtime.requests.every(request => request.method === 'GET')).toBe(true)
+      assertNoLegacy()
+    } finally { wrapper.unmount() }
+  }, 15000)
+
   it.each([401, 403, 409, 'wrong launch'] as const)('ends status recovery after definitive failure %s', async (failure) => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
     runtime.statusError = 503

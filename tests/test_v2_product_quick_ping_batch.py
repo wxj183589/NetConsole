@@ -19,11 +19,13 @@ from netconsole.backend import electron_integer_quick_ping as desktop
 from netconsole.backend import v2_persistent_catalog as catalog
 from netconsole.backend.v2_product_quick_ping_batch import ProductQuickPingBatch
 from test_v2_persistent_collector_lease import enrolled as enrolled
+from test_v2_product_heartbeat_approval import _wait
 from test_v2_product_runtime_heartbeat import runtime_site_fixture
 
 
 @pytest.mark.parametrize("during_claim", [False, True], ids=["raw-preflight", "dispatch-claim"])
-def test_exact_batch_cancel_before_native_launch_never_starts_child(monkeypatch, tmp_path, enrolled, during_claim):
+@pytest.mark.parametrize("cycle_stop", [False, True], ids=["exact-task-stop", "ground-cycle-stop"])
+def test_exact_batch_cancel_before_native_launch_never_starts_child(monkeypatch, tmp_path, enrolled, during_claim, cycle_stop):
     owned, leaf, _, pin, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
     for module in (facts, raw, provision, runner):
         monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
@@ -72,20 +74,50 @@ def test_exact_batch_cancel_before_native_launch_never_starts_child(monkeypatch,
         runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
     ) as app, TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as pool:
         assert client.post(base + "runtime/local-source", params=scope, headers=headers, json=selection).status_code == 200
-        future = pool.submit(client.post, base + "quick-ping/batch/start", params=scope, headers=headers,
-                             json={"targets": [selection]})
+        batch_status_path = base + "quick-ping/batch/status"
+        ground_status_path = base + "unattended/status"
+        if cycle_stop:
+            started = client.post(base + "unattended/start", params=scope, headers=headers, json={
+                "quick_ping_targets": [selection], "heartbeat_targets": [], "syslog": False,
+                "syslog_revision": None, "period_seconds": 20,
+            })
+            assert started.status_code == 202, started.text
+            plan = {"generation": started.json()["cycle"]["generation"]}
+            cycle_stop_path = base + "unattended/cycle/stop"
+        else:
+            future = pool.submit(client.post, base + "quick-ping/batch/start", params=scope, headers=headers,
+                                 json={"targets": [selection]})
         try:
-            assert paused.wait(5), future.result().text if future.done() else "native preflight did not start"
-            status = client.get(base + "quick-ping/batch/status", params=scope, headers=headers).json()
+            assert paused.wait(5), "native preflight did not start"
+            status = client.get(batch_status_path, params=scope, headers=headers).json()
             item, = status["items"]
             cancel_path = base + f"unattended/tasks/{item['task_id']}/cancel"
             cancel_scope = {**scope, "session_id": item["session_id"], "operation": "QUICK_PING"}
-            accepted = client.post(cancel_path, params=cancel_scope, headers=headers)
-            assert accepted.status_code == 202, accepted.text
-            assert accepted.json()["state"] == ("DISPATCH_CLAIMED" if during_claim else "ADMITTED")
+            if cycle_stop:
+                accepted = client.post(cycle_stop_path, params=scope, headers=headers, json=plan)
+                assert accepted.status_code == 202, accepted.text
+                assert accepted.json()["cycle"]["local_stop_pending"]
+            else:
+                accepted = client.post(cancel_path, params=cancel_scope, headers=headers)
+                assert accepted.status_code == 202, accepted.text
+                assert accepted.json()["state"] == ("DISPATCH_CLAIMED" if during_claim else "ADMITTED")
         finally:
             resume.set()
-        completed = future.result(timeout=5)
+        if cycle_stop:
+            _wait(lambda: not client.get(ground_status_path, params=scope, headers=headers).json()["cycle"]["active"])
+            drained = client.post(cycle_stop_path, params=scope, headers=headers, json=plan)
+            assert drained.status_code == 200, drained.text
+            reopened = client.get(ground_status_path, params=scope, headers=headers).json()
+            assert reopened["state"] == "OPEN" and not reopened["terminal_for_launch"]
+            assert reopened["aggregate_start_available"] and not reopened["cycle"]["local_stop_pending"]
+            assert reopened["cycle"]["state"] == "STOPPED"
+            assert reopened["cycle"]["last_results"] == [{"owner": "quick_ping", "status": "PARTIAL" if during_claim else "CANCELLED"}]
+            assert reopened["owners"]["quick_ping"]["state"] == ("PARTIAL" if during_claim else "STOPPED")
+            completed = client.get(batch_status_path, params=scope, headers=headers)
+            assert completed.json()["status"] == ("partial" if during_claim else "cancelled")
+            assert not completed.json()["drain_unconfirmed"]
+        else:
+            completed = future.result(timeout=5)
         assert completed.status_code == 200, completed.text
         assert not launches, "an already-cancelled probe must not launch a native child"
         item, = completed.json()["items"]

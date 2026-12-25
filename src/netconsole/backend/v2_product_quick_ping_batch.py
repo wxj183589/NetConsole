@@ -310,9 +310,13 @@ class ProductQuickPingBatch:
                     self._state = "DRAIN_UNCONFIRMED"
                 elif all(row.state == "COMPLETED" for row in self._rows):
                     self._state = "COMPLETED"
-                elif self._stop.is_set():
+                elif self._stop.is_set() and all(
+                    row.state in {"COMPLETED", "CANCELLED", "NOT_STARTED"} for row in self._rows
+                ):
                     self._state = "CANCELLED"
                 else:
+                    # Releasing native resources is independent of confirming
+                    # every admitted task's result after cancellation.
                     self._state = "PARTIAL"
                 self._pending.clear()
                 self._running = False
