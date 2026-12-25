@@ -1162,7 +1162,7 @@ describe('DeviceManagementView mounted interactions', () => {
   it('closes an open device editor when the active site changes', async () => {
     const wrapper = await renderView()
     await openEdit(wrapper)
-    expect(wrapper.get('[data-testid="device-save"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="device-save"]').exists()).toBe(true)
 
     window.dispatchEvent(new CustomEvent(SITE_CONTEXT_CHANGED_EVENT, {
       detail: { siteId: 'site-2' },
