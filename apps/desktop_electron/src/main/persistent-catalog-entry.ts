@@ -1037,12 +1037,12 @@ async function presentPersistentCatalog(
         const response=await fetch(owned.baseUrl+'/api/v2/integer/catalog/ac-fit-ap-resources/batch/status?'+query,{
           headers:{'X-NetConsole-Session':owned.token},redirect:'error',signal:AbortSignal.timeout(3000),
         })
-        if (!response.ok || response.headers.get('cache-control')!=='no-store') return
-        const value=await response.json()
-        if (value?.site_id!==owned.siteId || value?.launch_id!==owned.launchId || value?.batch_id!==batchId) return
-        if (['completed','cancelled','partial','failed'].includes(value.status)) { acResourceBatchFenced=false; return }
-        if (!['running','preflight','drain_unconfirmed'].includes(value.status)) return
-      } catch { return }
+        if (response.ok && response.headers.get('cache-control')==='no-store') {
+          const value=await response.json()
+          if (value?.site_id===owned.siteId && value?.launch_id===owned.launchId && value?.batch_id===batchId
+            && ['completed','cancelled','partial','failed'].includes(value.status)) { acResourceBatchFenced=false; return }
+        }
+      } catch { /* Keep the accepted batch fenced and retry its exact status. */ }
       await new Promise(resolve => setTimeout(resolve,1000))
     }
   }
