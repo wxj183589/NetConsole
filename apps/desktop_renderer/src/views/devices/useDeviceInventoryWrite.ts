@@ -26,7 +26,7 @@ function canonicalOrg(value: string) {
   return BigInt(id) <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(id) : id
 }
 
-export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Promise<void>) {
+export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Promise<boolean>) {
   const capability = ref<Capability>(disabled())
   const capabilityRefreshing = ref(false)
   const busy = ref(false)
@@ -511,7 +511,13 @@ ${r.name}（${r.primary_address??r.backup_address??"无管理地址"}）`).join(
         if(!("changed_ids" in receipt)||identity(receipt.org_id)!==(target?.org_id??"")||receipt.changed_ids.some(i=>!expected.has(identity(i))))throw new Error("组织调整未核实")
         summary.value=`已独立读回 ${ids.length} 台，其中 ${receipt.changed_ids.length} 台归属已调整。`
       }
-      ElMessage.success(summary.value);await reload().catch(()=>undefined)
+      const reloaded = await reload().catch(() => false)
+      if (!reloaded) {
+        summary.value = '批量写入已回读确认，但列表刷新失败，请手动刷新核对。'
+        ElMessage.warning(summary.value)
+        return false
+      }
+      ElMessage.success(summary.value)
       return active(site,launch,stamp)
     }catch(cause){
       if(active(site,launch,stamp)){
