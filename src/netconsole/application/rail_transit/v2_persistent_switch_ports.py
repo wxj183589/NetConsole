@@ -135,6 +135,8 @@ def parse_switch_port_outputs(outputs: Mapping[str, str], *, vendor: str = "H3C"
     values = {command: outputs.get(command, "") for command in _COMMANDS}
     if any(type(value) is not str or len(value.encode("utf-8")) > _COMMAND_LIMIT for value in values.values()):
         raise ValueError("switch port command output exceeds its byte bound")
+    if any(not value.strip() for value in values.values()):
+        raise ValueError("H3C switch port inventory has missing command evidence")
     # A first page cannot establish either the complete port set or a unique
     # LLDP peer. Raw is retained by capture before this projection is attempted.
     if any(_INCOMPLETE_PAGING_RE.search(value) for value in values.values()):
