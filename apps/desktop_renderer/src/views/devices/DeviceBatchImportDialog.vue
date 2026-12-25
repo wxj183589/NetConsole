@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed,ref,shallowRef,watch,onBeforeUnmount } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage,type InputInstance } from 'element-plus'
 import { ApiRequestError } from '../../api/client'
 import { createDeviceBatchImport,previewDeviceBatchImport,readDeviceImportWorkbook,type DeviceBatchDestination,type DeviceImportError,type DeviceImportPreview,type DeviceImportRow } from '../../api/v2DeviceInventory'
 import { getIntegerRuntimeReady,type IntegerCatalogOrganization } from '../../api/v2IntegerCatalog'
@@ -18,6 +18,7 @@ const emptyTable='名称\t类型\t主地址\t备用地址\n'
 const text=ref(emptyTable),destination=ref(''),sourceFile=ref('')
 const workbookFile=shallowRef<File>(),sheets=ref<string[]>([]),selectedSheet=ref('')
 const fileInput=ref<HTMLInputElement>()
+const textInput=ref<InputInstance>()
 const source=shallowRef<{text:string;columns:string[]}>()
 const importFields=['name','kind','primary_address','backup_address'] as const
 function errorLocation(e:DeviceImportError){
@@ -30,6 +31,23 @@ function errorLocation(e:DeviceImportError){
   return original&&original.text===text.value
     ? `${selectedSheet.value}!${original.columns[index]}${e.line}（${label}）：`
     : `${row}（${label}）：`
+}
+function errorLineRange(e:DeviceImportError){
+  const textarea=textInput.value?.textarea
+  if(!textarea||!Number.isSafeInteger(e.line)||e.line<1)return
+  // csv.reader 的物理行号包含表头、空行和引号内换行。
+  // 使用当前 textarea 自身的字符偏移，避免 CRLF 归一化后选错位置。
+  const lines=textarea.value.split('\n')
+  if(e.line>lines.length)return
+  const start=lines.slice(0,e.line-1).reduce((offset,line)=>offset+line.length+1,0)
+  return {textarea,start,end:start+lines[e.line-1]!.replace(/\r$/,'').length}
+}
+function locateError(e:DeviceImportError){
+  if(busy.value)return
+  const range=errorLineRange(e)
+  if(!range)return
+  range.textarea.focus()
+  range.textarea.setSelectionRange(range.start,range.end)
 }
 const result=shallowRef<DeviceImportPreview>(),busy=ref(false),error=ref(''),notice=ref('')
 const templateBusy=ref(false)
@@ -157,7 +175,8 @@ async function submit(){
   }catch(cause){if(active(saved.site,saved.launch,stamp)){
     if(cause instanceof ApiRequestError&&cause.code==='DEVICE_IMPORT_REJECTED'&&Array.isArray(cause.details.errors)){
       error.value='表格或局点资料变化，整批未写入，请重新预览。'
-      result.value={...prior,errors:cause.details.errors.filter((item):item is DeviceImportError=>Boolean(item&&typeof item==='object'&&typeof item.line==='number'&&typeof item.message==='string')),preview_digest:null}
+      if(snapshot.value===saved&&inputKey.value===saved.inputKey)
+        result.value={...prior,errors:cause.details.errors.filter((item):item is DeviceImportError=>Boolean(item&&typeof item==='object'&&typeof item.line==='number'&&typeof item.message==='string')),preview_digest:null}
     }else error.value=(dispatched?'新增结果未确认，刷新核对后重新预览，不要重复提交。':'未执行新建。')+' '+String(cause)
     if(dispatched)snapshot.value=undefined
   }}finally{if(active(saved.site,saved.launch,stamp))busy.value=false}
@@ -172,10 +191,10 @@ async function submit(){
     <el-button v-if="workbookFile" :disabled="busy" data-testid="batch-import-clear-workbook" @click="clearWorkbook">{{t('devices.batch.clear_workbook','清除工作簿')}}</el-button>
     <span v-if="selectedSheet">{{sourceFile}} / {{selectedSheet}}</span>
     <label>导入组织 <el-select v-model="destination" data-testid="batch-import-destination" :disabled="busy"><el-option label="未分组" value="__ungrouped__"/><el-option v-for="o in destinations" :key="identity(o.row.org_id)" :label="o.label" :disabled="!o.valid" :value="identity(o.row.org_id)"/></el-select></label>
-    <el-input v-model="text" data-testid="batch-import-text" type="textarea" :maxlength="65536" :rows="8" :disabled="busy||Boolean(workbookFile&&!selectedSheet)"/>
+    <el-input ref="textInput" v-model="text" data-testid="batch-import-text" type="textarea" :maxlength="65536" :rows="8" :disabled="busy||Boolean(workbookFile&&!selectedSheet)"/>
     <el-alert v-if="error" :title="error" type="error" :closable="false"/><el-alert v-if="notice" :title="notice" type="success" :closable="false"/>
     <template v-if="result"><p>可新增 {{result.rows.length}} 条；错误 {{result.errors.length}} 条。</p>
-      <ul><li v-for="(e,i) in result.errors" :key="i">{{errorLocation(e)}}{{e.message}}</li></ul>
+      <ul><li v-for="(e,i) in result.errors" :key="i"><el-button link data-testid="batch-import-error-location" :disabled="busy||!errorLineRange(e)" :title="t('devices.batch.locate_error_line','定位并选中当前表格中的错误文本行')" @click="locateError(e)">{{errorLocation(e)}}{{e.message}}</el-button></li></ul>
       <el-table v-if="result.rows.length" :data="result.rows" max-height="320"><el-table-column prop="line" label="来源行"/><el-table-column prop="name" label="名称"/><el-table-column prop="kind" label="类型"/><el-table-column prop="primary_address" label="主地址"/><el-table-column prop="backup_address" label="备用地址"/></el-table>
     </template>
     <section v-if="confirmed" data-testid="batch-import-receipt">
