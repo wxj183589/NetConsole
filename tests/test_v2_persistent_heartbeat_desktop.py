@@ -12,6 +12,7 @@ import pytest
 from netconsole.application.rail_transit import v2_persistent_heartbeat as hb
 from netconsole.application.rail_transit import v2_persistent_heartbeat_desktop as adapter
 from netconsole.backend.electron_integer_heartbeat import IntegerHeartbeatDesktopApplication
+from netconsole.core.ping.fping_v5_runner import FpingProcessExitUnconfirmed
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw
@@ -164,7 +165,8 @@ def test_seal_rejection_preserves_raw_and_stops_before_fact(monkeypatch, tmp_pat
         assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (0,)
 
 
-def test_unknown_exit_fences_lease_and_tool_pins(monkeypatch, tmp_path):
+@pytest.mark.parametrize("error_type", [RuntimeError, FpingProcessExitUnconfirmed])
+def test_unknown_exit_fences_lease_and_tool_pins(monkeypatch, tmp_path, error_type):
     approval, _, _, _, closed_tools = _run_fixture(monkeypatch, tmp_path)
     child = _Child()
     child.status = None
@@ -172,7 +174,7 @@ def test_unknown_exit_fences_lease_and_tool_pins(monkeypatch, tmp_path):
     def fping(**kwargs):
         kwargs["process_observer"](child)
         kwargs["persist_timed_output"](_REPLY, _STAMP, 100)
-        raise RuntimeError("simulated runner failure")
+        raise error_type("simulated runner failure")
         yield
 
     monkeypatch.setattr(adapter, "run_fping_v5_json", fping)

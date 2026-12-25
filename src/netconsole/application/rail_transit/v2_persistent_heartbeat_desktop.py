@@ -284,7 +284,7 @@ class _PinnedHeartbeatChild:
         self.unconfirmed_cleanup = False
 
     def poll(self):
-        if not self.finished or self.unconfirmed_cleanup:
+        if not self.finished:
             return None
         if self.no_spawn:
             self.tools.close()
