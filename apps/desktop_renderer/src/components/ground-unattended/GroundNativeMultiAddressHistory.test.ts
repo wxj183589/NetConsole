@@ -241,6 +241,41 @@ it('exports verified Syslog messages for one selected address in the current zoo
   }finally{wrapper.unmount()}
 })
 
+it('exports complete Quick Ping evidence for one selected address and the zoom window independently of the page', async () => {
+  const quick = { ...targets[1]!, kind:'QUICK_PING' as const }
+  request.mockResolvedValue({ items:[], has_more:false, next_cursor:null })
+  download.mockReset().mockResolvedValueOnce({ status:'cancelled' }).mockResolvedValueOnce({ status:'saved' })
+  const wrapper = mount(GroundNativeMultiAddressHistory, {
+    props:{ targets:[targets[0]!,quick] }, global:{ stubs:{ ElButton:button, HistoryV2TimeNavigator:true } },
+  })
+  try {
+    await flushPromises()
+    expect(download).not.toHaveBeenCalled()
+    const zoom = { start_time:'2026-12-21T02:01:00.000Z', end_time:'2026-12-21T03:02:00.000Z' }
+    wrapper.findComponent({ name:'HistoryV2TimeNavigator' }).vm.$emit('update:viewport',zoom)
+    const source = wrapper.get('[data-testid="history-export-source"]')
+    expect(source.findAll('option').map(option=>option.text())).toContainEqual(expect.stringContaining('快速 Ping · A · 10.0.0.4'))
+    await source.setValue('1')
+    expect(wrapper.text()).toContain('如果窗口截断运行，请扩大时间范围')
+    const action = () => wrapper.findAll('button').find(item=>item.text()==='导出此来源的时间窗口')!
+    const status = () => wrapper.get('[data-testid="multi-history-export-status"]').text()
+    await action().trigger('click'); await flushPromises()
+    expect(status()).toBe('已取消保存。')
+    await action().trigger('click'); await flushPromises()
+    expect(status()).toContain('快速 Ping Raw/Facts 对账文件')
+    expect(download).toHaveBeenCalledTimes(2)
+    const nativeRequest = download.mock.calls[0]![0]
+    expect(nativeRequest).toMatchObject({
+      apiPath:'/api/v2/integer/unattended/history/export',
+      query:{ site_id:binding.siteId, requested_launch_id:binding.launchId, operation:'QUICK_PING',
+        device_id:quick.deviceId, address_id:quick.addressId, from_at:zoom.start_time, before_at:zoom.end_time, format:'json' },
+    })
+    expect(nativeRequest.query).not.toHaveProperty('targets')
+    expect(nativeRequest.query).not.toHaveProperty('after')
+    expect(download.mock.calls[1]![0]).toEqual(nativeRequest)
+  } finally { wrapper.unmount() }
+})
+
 it('exports Heartbeat Raw/Facts for the chosen address, run and zoom window', async () => {
   const selectedRun = '9007199254740993'
   const first = { ...targets[0]!, collectionId: selectedRun }
@@ -256,6 +291,7 @@ it('exports Heartbeat Raw/Facts for the chosen address, run and zoom window', as
     const source = wrapper.get('[data-testid="history-export-source"]')
     expect(source.findAll('option').map(option=>option.text())).toEqual([
       '请选择一个来源', expect.stringContaining('Heartbeat · A · 10.0.0.3'), expect.stringContaining('Heartbeat · A · 10.0.0.4'),
+      expect.stringContaining('快速 Ping · A · 10.0.0.3'),
     ])
     const action = () => wrapper.findAll('button').find(item=>item.text()==='导出此来源的时间窗口')!
     expect(action().attributes('disabled')).toBeDefined()

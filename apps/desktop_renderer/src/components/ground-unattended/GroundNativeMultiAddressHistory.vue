@@ -18,7 +18,6 @@ import type { SyslogContextSide } from './nativeHistoryNeighbors'
 import GroundHistoryQualitySummary from './GroundHistoryQualitySummary.vue'
 
 type ProbeTarget = HistorySelection & {name:string;address:string}
-type HeartbeatTarget = ProbeTarget & {kind:'HEARTBEAT'}
 type LogTarget = Omit<ProbeTarget,'kind'> & {kind:'SYSLOG'}
 type MeshTarget = Omit<ProbeTarget,'kind'> & {kind:'MR_MESH_LINK'|'AC_MESH_LINK';peer:boolean}
 type Target = ProbeTarget | LogTarget | MeshTarget
@@ -89,8 +88,7 @@ const viewport=ref<HistoryV2Viewport|null>(null)
 const playhead=ref<bigint|null>(null),playing=ref(false),speed=ref<0.5|1|2|5>(1)
 const viewStart=computed(()=>Date.parse(viewport.value?.start_time??fullStart.value))
 const viewEnd=computed(()=>Date.parse(viewport.value?.end_time??fullEnd.value))
-const exportTargets=computed(()=>props.targets.filter((target):target is HeartbeatTarget|LogTarget|MeshTarget=>
-  target.kind==='HEARTBEAT'||target.kind==='SYSLOG'||target.kind==='MR_MESH_LINK'||target.kind==='AC_MESH_LINK'))
+const exportTargets=computed(()=>props.targets)
 const exportIndex=ref(''), exporting=ref(false), exportNotice=ref('')
 const exportTarget=computed(()=>exportIndex.value===''?undefined:exportTargets.value[Number(exportIndex.value)])
 const exportRange=computed(()=>({from:viewport.value?.start_time??fullStart.value,before:viewport.value?.end_time??fullEnd.value}))
@@ -108,16 +106,18 @@ async function exportLane(){
   try{
     const request=target.kind==='SYSLOG'
       ? syslogMessageDownloadRequest(target,{...target,startTime:range.from,endTime:range.before})
-      : target.kind==='HEARTBEAT'
-        ? v2UnattendedHistoryDownloadRequest({...target,...range,operation:'HEARTBEAT'})
-        : meshObservationDownloadRequest({...target,...range},{ac:target.kind==='AC_MESH_LINK',peer:target.peer})
+      : 'peer' in target
+        ? meshObservationDownloadRequest({...target,...range},{ac:target.kind==='AC_MESH_LINK',peer:target.peer})
+        : v2UnattendedHistoryDownloadRequest({...target,...range,operation:target.kind})
     const result=await downloadBackendResource(request)
     if(!current())return
     const saved=target.kind==='SYSLOG'
       ? t('ground.history.syslog_export_saved','已保存所选地址与时间窗口的原始日志及已核证事实。')
       : target.kind==='HEARTBEAT'
         ? t('ground.history.heartbeat_export_saved','已保存所选地址与时间窗口的 Heartbeat Raw/Facts 对账文件。')
-        : t('ground.history.mesh_export_saved','已保存所选来源与时间窗的已核证命令观测及原始回显。')
+        : target.kind==='QUICK_PING'
+          ? t('ground.history.quick_ping_export_saved','已保存所选地址与时间窗口的快速 Ping Raw/Facts 对账文件。')
+          : t('ground.history.mesh_export_saved','已保存所选来源与时间窗的已核证命令观测及原始回显。')
     exportNotice.value=result.status==='saved'?saved:
       result.status==='cancelled'?t('ground.history.mesh_export_cancelled','已取消保存。'):
       result.status==='started'?t('ground.history.mesh_export_started','已发起保存，尚未确认完成。'):failure()
@@ -345,6 +345,8 @@ function toggleMeshDetail(row: Extract<Row,{kind:'MESH'}>){
         ? t('ground.history.syslog_export_boundary','按当前缩放窗口导出所选地址的已提交原始日志及事实（含起点、不含终点），不受游标或页码限制。请先停止采集。')
         : exportTarget.kind === 'HEARTBEAT'
           ? t('ground.history.heartbeat_export_boundary','按当前缩放窗口及运行筛选导出所选地址已提交的 Heartbeat 事实和对应原始证据（含起点、不含终点）。仅有原始证据的记录不会导出。请先停止采集。')
+          : exportTarget.kind === 'QUICK_PING'
+          ? t('ground.history.quick_ping_export_boundary','按当前缩放窗口导出所选地址已核证的完整快速 Ping 运行与原始证据（含起点、不含终点），不受游标或页码限制。如果窗口截断运行，请扩大时间范围。请先停止采集。')
           : t('ground.history.mesh_export_boundary','按当前缩放窗口导出单一来源的已提交完整命令（含起点、不含终点），不受游标或页码限制。请先停止采集。') }}
         <time :datetime="exportRange.from">{{ time(exportRange.from) }}</time> → <time :datetime="exportRange.before">{{ time(exportRange.before) }}</time>
       </p>

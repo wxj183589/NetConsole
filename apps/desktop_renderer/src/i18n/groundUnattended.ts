@@ -11,6 +11,8 @@ export const groundUnattendedEn: Record<string, string> = {
   'ground.history.heartbeat_export_saved': 'The reconciled Heartbeat Raw/Facts file for the selected address and time window was saved.',
   'ground.history.heartbeat_export_boundary': 'Exports committed Heartbeat facts and their raw evidence for the selected address, zoom window (start included, end excluded), and run filter. Raw-only records are excluded. Stop collection first.',
   'ground.history.heartbeat_export_run': 'Run',
+  'ground.history.quick_ping_export_saved': 'The reconciled Quick Ping Raw/Facts file for the selected address and time window was saved.',
+  'ground.history.quick_ping_export_boundary': 'Exports complete verified Quick Ping runs and raw evidence for the selected address within the current zoom window (start included, end excluded), regardless of the cursor or page. If the window cuts through a run, widen the time range. Stop collection first.',
   'ground.history.mesh_export_choose': 'Select one source',
   'ground.history.mesh_export_window': 'Export this source for the current time window',
   'ground.history.mesh_export_boundary': 'Exports complete committed commands for one source in the current zoom window (start included, end excluded), regardless of the cursor or page. Stop collection first.',
