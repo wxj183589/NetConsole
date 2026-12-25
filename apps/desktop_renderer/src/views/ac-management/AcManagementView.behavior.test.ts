@@ -28,6 +28,7 @@ const mocks = vi.hoisted(() => ({
   getNativeSwitchAssociation: vi.fn(),
   getNativeLldpPage: vi.fn(),
   getCollectionHistory: vi.fn(),
+  getCollectionTaskStatus: vi.fn(),
   getCollectionHistoryRaw: vi.fn(),
   getCollectionHistoryRawEvidence: vi.fn(),
   getImportedMrMeshHistory: vi.fn(),
@@ -67,6 +68,7 @@ vi.mock('../../api/v2TracksideAp', () => ({ getTracksideApBusinessPage: mocks.ge
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: mocks.getNativeLldpPage }))
 vi.mock('../../api/v2CollectionHistory', () => ({
   getV2CollectionHistory: mocks.getCollectionHistory,
+  getV2CollectionTaskStatus: mocks.getCollectionTaskStatus,
   getV2CollectionHistoryRaw: mocks.getCollectionHistoryRaw,
   getV2CollectionHistoryRawEvidence: mocks.getCollectionHistoryRawEvidence,
   getV2ImportedMrMeshHistory: mocks.getImportedMrMeshHistory,
@@ -1157,6 +1159,122 @@ it('automatically reads Current and formal History for successful AC batch targe
     expect(mocks.getCollectionHistory).toHaveBeenCalledWith(expect.objectContaining({
       siteId: scope.siteId, launchId: scope.launchId, operation: 'AC_FIT_AP_RESOURCES', deviceId: ac1.device_id, addressId: '11',
     }), expect.objectContaining({ limit: 20 }))
+  } finally {
+    wrapper.unmount()
+    setSiteContextMode('legacy')
+    clearSiteContext()
+    mocks.nativeBinding = undefined
+  }
+})
+
+
+it.each(['partial', 'cancelled'] as const)('binds %s AC batch evidence to the exact target and receipt', async batchStatus => {
+  const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
+  const wired = { site_id: scope.siteId, launch_id: scope.launchId }
+  const first = { ac_id: '9007199254740994', address_id: '9007199254740995', role: 'BACKUP', address: '192.0.2.9', name: 'AC backup',
+    state: 'observed', reason: null, task_id: '9007199254740996', session_id: '9007199254740997', fact_count: 4, raw_receipt_sha256: 'c'.repeat(64) }
+  const second = { ac_id: '2', address_id: '12', role: 'PRIMARY', address: '192.0.2.2', name: 'AC failed',
+    state: 'failed', reason: 'capture_or_verified_readback_failed', task_id: '52', session_id: '62', fact_count: null, raw_receipt_sha256: null }
+  const third = { ...second, ac_id: '3', address_id: '13', address: '192.0.2.3', name: 'AC cancelled',
+    state: 'cancelled', reason: 'individual_task_stopped', task_id: '53', session_id: '63' }
+  const fourth = { ...second, ac_id: '4', address_id: '14', address: '192.0.2.4', name: 'AC raw only',
+    state: 'raw_only', reason: null, task_id: '54', session_id: '64', raw_receipt_sha256: 'd'.repeat(64) }
+  const fifth = { ...second, ac_id: '5', address_id: '15', address: '192.0.2.5', name: 'AC queued',
+    state: 'not_submitted', reason: 'stopped_before_admission', task_id: null, session_id: null }
+  const task = (item: { task_id: string; session_id: string; fact_count: number | null }, state: string, outcome: string) => ({ ...wired,
+    task_id: item.task_id, session_id: item.session_id, operation: 'AC_FIT_AP_RESOURCES',
+    state, outcome, fact_count: item.fact_count, completed_at_ns: '55' })
+  const bytes = (outputs: Record<string, string>) => new TextEncoder().encode(JSON.stringify(outputs))
+  let returnOldRaw!: (value: Uint8Array) => void
+  const view = '[data-testid="native-ac-batch-evidence"]'
+  const output = '[data-testid="native-ac-batch-evidence-output"]'
+  mocks.nativeBinding = scope
+  mocks.acResourceBatchSupported = true
+  mocks.runtimeCollectionOperations = ['ac-fit-ap-resources']
+  mocks.listInventory.mockResolvedValue({ ...wired, items: [], next_cursor: null, has_more: false })
+  mocks.listNativeOrgs.mockResolvedValue({ ...wired, items: [], next_cursor: null, has_more: false })
+  mocks.getAcResourceBatch.mockResolvedValue({ ...wired, batch_id: 'b'.repeat(32), status: batchStatus, items: [first, second, third, fourth, fifth] })
+  mocks.getCollectionTaskStatus.mockReset().mockImplementation(async (_scope, id) => {
+    if (id === first.task_id) return task(first, 'COMPLETED', 'OBSERVED')
+    if (id === second.task_id) return task(second, 'FAILED', 'FAILED')
+    if (id === fourth.task_id) return task(fourth, 'RAW_ONLY', 'RAW_ONLY')
+    throw new Error('HTTP 403')
+  })
+  mocks.getCollectionHistoryRaw.mockClear()
+  mocks.getCollectionHistoryRawEvidence.mockReset().mockResolvedValueOnce(bytes({
+    'display wlan ap all': 'Backup actual output\n<raw text>',
+    'display wlan ap all address': 'Backup address output',
+    'display wlan ap all radio': 'Backup radio output',
+  })).mockImplementationOnce(() => new Promise<Uint8Array>(resolve => { returnOldRaw = resolve }))
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId, display_name: '批量局点' })
+  const wrapper = mountView()
+  try {
+    await flushPromises()
+    const rows = wrapper.findAll('[data-testid="native-ac-resource-batch-evidence"]')
+    expect(rows).toHaveLength(5)
+    const historyReads = mocks.getCollectionHistory.mock.calls.length
+    await rows[0]!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get(view).text()).toContain('192.0.2.9 · 备用管理地址')
+    expect(wrapper.get(output).text()).toContain('Backup actual output\n<raw text>')
+    await wrapper.get('[data-testid="native-ac-batch-evidence-command"]').setValue('display wlan ap all address')
+    expect(wrapper.get(output).text()).toBe('Backup address output')
+    expect(mocks.getCollectionTaskStatus).toHaveBeenCalledWith(scope, first.task_id, expect.any(AbortSignal))
+    expect(mocks.getCollectionHistoryRawEvidence).toHaveBeenCalledWith(scope, first.task_id, first.raw_receipt_sha256, expect.any(AbortSignal))
+
+    await rows[3]!.trigger('click')
+    await flushPromises()
+    expect(wrapper.find(output).exists()).toBe(false)
+    expect(mocks.getCollectionHistoryRawEvidence).toHaveBeenLastCalledWith(scope, fourth.task_id, fourth.raw_receipt_sha256, expect.any(AbortSignal))
+    const obsoleteSignal = mocks.getCollectionHistoryRawEvidence.mock.calls.at(-1)?.[3] as AbortSignal
+    await rows[1]!.trigger('click')
+    await flushPromises()
+    expect(obsoleteSignal.aborted).toBe(true)
+    returnOldRaw(bytes({ 'display wlan ap all': 'Obsolete command output' }))
+    await flushPromises()
+    expect(wrapper.get(view).text()).toContain('192.0.2.2')
+    expect(wrapper.get(view).text()).toContain('采集或证据回读失败')
+    expect(wrapper.get(view).text()).toContain('FAILED')
+    expect(wrapper.get(view).text()).toContain('没有可核证的原始回显')
+    expect(wrapper.find(output).exists()).toBe(false)
+    await rows[2]!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get(view).text()).toContain('本次任务已停止')
+    expect(wrapper.get(view).text()).toContain('任务状态无法回读')
+    expect(wrapper.find(output).exists()).toBe(false)
+    await rows[4]!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get(view).text()).toContain('准入前已停止')
+    expect(mocks.getCollectionTaskStatus).toHaveBeenCalledTimes(4)
+
+    mocks.getCollectionTaskStatus.mockResolvedValueOnce({ ...task(first, 'COMPLETED', 'OBSERVED'), session_id: '999' })
+    await rows[0]!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get(view).text()).toContain('与本次批次记录不一致')
+    expect(mocks.getCollectionHistoryRawEvidence).toHaveBeenCalledTimes(2)
+    expect(mocks.getCollectionHistory).toHaveBeenCalledTimes(historyReads)
+    expect(mocks.getCollectionHistoryRaw).not.toHaveBeenCalled()
+
+    const rawOnly = '部分采集回显'.repeat(1400)
+    mocks.getCollectionHistoryRawEvidence.mockResolvedValueOnce(bytes({ 'display wlan ap all': rawOnly }))
+    await rows[3]!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get(view).text()).toContain('RAW_ONLY')
+    expect(wrapper.get(view).text()).toContain('前 8192 个字符')
+    expect(wrapper.get(output).text()).toBe(rawOnly.slice(0, 8192))
+
+    mocks.getCollectionHistoryRawEvidence.mockImplementationOnce(() => new Promise<Uint8Array>(resolve => { returnOldRaw = resolve }))
+    await rows[0]!.trigger('click')
+    await flushPromises()
+    const siteSignal = mocks.getCollectionHistoryRawEvidence.mock.calls.at(-1)?.[3] as AbortSignal
+    markSiteContextSwitching()
+    await flushPromises()
+    expect(siteSignal.aborted).toBe(true)
+    returnOldRaw(bytes({ 'display wlan ap all': 'Old site output' }))
+    await flushPromises()
+    expect(wrapper.find(view).exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('Old site output')
   } finally {
     wrapper.unmount()
     setSiteContextMode('legacy')

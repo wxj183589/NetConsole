@@ -35,6 +35,8 @@ import type { FitApResourceCurrent } from '../../api/v2FitApResources'
 import { getAcResourceBatch, stopAcResourceBatch } from '../../api/v2AcResourceBatch'
 import type { AcResourceBatchStatus } from '../../api/v2AcResourceBatch'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
+import AcResourceBatchEvidence from './AcResourceBatchEvidence.vue'
+import { acResourceBatchEvidenceLabel } from '../../i18n/acResourceBatchEvidence'
 import { getTracksideApBusinessPage } from '../../api/v2TracksideAp'
 import type { TracksideApBusinessRow } from '../../api/v2TracksideApScope'
 import { getSwitchLldpPage } from '../../api/v2SwitchLldp'
@@ -227,6 +229,16 @@ type NativeAcBatchAddress = { address_id: IntegerWireId; role: 'PRIMARY' | 'BACK
 const nativeAcBatchAddresses = ref<Record<string, NativeAcBatchAddress[]>>({})
 const nativeAcBatchAddressByDevice = ref<Record<string, string>>({})
 const nativeAcBatchStatus = ref<AcResourceBatchStatus | null>(null)
+const nativeAcBatchEvidenceSelection = ref<{ batchId: string; acId: string; addressId: string; role: 'PRIMARY' | 'BACKUP' }>()
+const nativeAcBatchEvidenceTarget = computed(() => {
+  const selection = nativeAcBatchEvidenceSelection.value
+  const batch = nativeAcBatchStatus.value
+  const scope = nativeScope.value
+  if (!selection || !batch || selection.batchId !== batch.batch_id || !scope
+    || String(batch.site_id) !== scope.siteId || batch.launch_id !== scope.launchId) return undefined
+  return batch.items.find(item => String(item.ac_id) === selection.acId && String(item.address_id) === selection.addressId
+    && item.role === selection.role)
+})
 const nativeAcBatchHistoryTarget = ref<AcResourceBatchStatus['items'][number] | null>(null)
 const nativeAcBatchHistoryRevision = ref(0)
 const nativeAcBatchBusy = ref(false)
@@ -768,6 +780,7 @@ function resetNativeAcBatch(): void {
   nativeAcBatchAddresses.value = {}
   nativeAcBatchAddressByDevice.value = {}
   nativeAcBatchStatus.value = null
+  nativeAcBatchEvidenceSelection.value = undefined
   nativeAcBatchHistoryTarget.value = null
   nativeAcBatchHistoryRevision.value = 0
   nativeAcBatchBusy.value = false
@@ -853,6 +866,12 @@ function openNativeAcBatchHistory(item: AcResourceBatchStatus['items'][number]):
   }
 }
 
+function openNativeAcBatchEvidence(item: AcResourceBatchStatus['items'][number]): void {
+  const batchId = nativeAcBatchStatus.value?.batch_id
+  if (!batchId) return
+  nativeAcBatchEvidenceSelection.value = { batchId, acId: String(item.ac_id), addressId: String(item.address_id), role: item.role }
+}
+
 function refreshNativeAcCurrentAfterBatch(result: AcResourceBatchStatus): void {
   if (!['completed', 'cancelled', 'partial', 'failed'].includes(result.status)) return
   const successful = result.items.filter(item => item.state === 'observed' || item.state === 'raw_only')
@@ -906,6 +925,7 @@ async function startNativeAcResourceBatch(): Promise<void> {
     || nativeAcBatchActive.value || nativeAcBatchBusy.value) return
   nativeAcBatchBusy.value = true
   nativeAcBatchError.value = ''
+  nativeAcBatchEvidenceSelection.value = undefined
   nativeAcBatchHistoryTarget.value = null
   nativeAcBatchHistoryRevision.value = 0
   nativeAcBatchReadbackKey = ''
@@ -1844,9 +1864,18 @@ function formatBytes(value: number): string {
           <tbody><tr v-for="item in nativeAcBatchStatus.items" :key="item.ac_id">
             <td>{{ item.name || item.ac_id }}</td><td>{{ item.address }} · {{ item.role === 'PRIMARY' ? '主管理' : '备用' }}</td>
             <td>{{ nativeAcBatchStateLabel(item.state) }}</td><td>{{ item.task_id || '—' }}</td><td>{{ item.session_id || '—' }}</td><td>{{ item.fact_count ?? '—' }}</td><td>{{ item.raw_receipt_sha256 || '—' }}</td><td>{{ item.reason || '—' }}</td>
-            <td><button v-if="['observed', 'raw_only', 'readback_unconfirmed'].includes(item.state)" type="button" data-testid="native-ac-resource-batch-history" @click="openNativeAcBatchHistory(item)">读取 History / Raw</button><span v-else>—</span></td>
+            <td>
+              <button v-if="['observed', 'raw_only', 'failed', 'cancelled', 'blocked', 'not_submitted', 'readback_unconfirmed', 'drain_unconfirmed'].includes(item.state)"
+                type="button" data-testid="native-ac-resource-batch-evidence" @click="openNativeAcBatchEvidence(item)">{{ acResourceBatchEvidenceLabel('open') }}</button>
+              <button v-if="['observed', 'raw_only', 'readback_unconfirmed'].includes(item.state)" type="button"
+                data-testid="native-ac-resource-batch-history" @click="openNativeAcBatchHistory(item)">{{ acResourceBatchEvidenceLabel('history') }}</button>
+            </td>
           </tr></tbody>
         </table>
+        <AcResourceBatchEvidence v-if="nativeAcBatchEvidenceTarget && nativeAcBatchEvidenceSelection"
+          :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" :batch-id="nativeAcBatchEvidenceSelection.batchId"
+          :item="nativeAcBatchEvidenceTarget" :state-label="nativeAcBatchStateLabel(nativeAcBatchEvidenceTarget.state)"
+          @close="nativeAcBatchEvidenceSelection = undefined" />
         <V2CollectionHistoryPanel
           v-if="nativeAcBatchHistoryTarget && nativeHistorySiteId"
           :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="AC_FIT_AP_RESOURCES"
