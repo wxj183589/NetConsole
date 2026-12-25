@@ -212,6 +212,37 @@ it('requires explicit sheet selection and clears a previous preview when changin
   w.unmount()
 })
 
+it.each(['request failure','invalid response'] as const)('retains the edited Excel draft and preview when switching sheets encounters %s',async failure=>{
+  const w=await open()
+  const file=new File([], 'multiple.xlsx'),sheets=['First','Second']
+  m.workbook.mockResolvedValueOnce({...binding,sheets,sheet_name:null,text:null})
+  await chooseFile(w.get<HTMLInputElement>('[data-testid="batch-import-file"]'),file);await flushPromises()
+  m.workbook.mockResolvedValueOnce({...singleSheet,sheets,sheet_name:'First'})
+  const select=w.get<HTMLSelectElement>('[data-testid="batch-import-sheet"]')
+  await select.setValue('First');await flushPromises()
+  const draft=text.replace('Switch A','Corrected switch')
+  await w.get('[data-testid="batch-import-text"]').setValue(draft)
+  m.preview.mockResolvedValueOnce({...validPreview,rows:[{...row,name:'Corrected switch'}]})
+  await w.get('[data-testid="batch-import-preview"]').trigger('click');await flushPromises()
+  let finish!:()=>void
+  m.workbook.mockReturnValueOnce(new Promise((resolve,reject)=>{finish=()=>failure==='request failure'
+    ?reject(new ApiRequestError('sheet read failed',503))
+    :resolve({...singleSheet,sheets,sheet_name:'Second',launch_id:'b'.repeat(32)})}))
+  await select.setValue('Second');await flushPromises()
+  const confirm=w.get<HTMLButtonElement>('[data-testid="batch-import-confirm"]')
+  expect(confirm.element.disabled).toBe(true)
+  finish();await flushPromises()
+  expect(w.get<HTMLTextAreaElement>('[data-testid="batch-import-text"]').element.value).toBe(draft)
+  expect(select.element.value).toBe('First')
+  expect(w.text()).toContain('multiple.xlsx / First')
+  expect(confirm.element.disabled).toBe(false)
+  m.create.mockResolvedValueOnce({...binding,rows:[{...row,name:'Corrected switch',device_id:99}]})
+  await confirm.trigger('click');await flushPromises()
+  expect(m.create).toHaveBeenCalledExactlyOnceWith('8',m.scope.launchId,draft,{org_id:'1',name:'Line',kind:'line',parent_org_id:null},'1'.repeat(64))
+  expect(w.emitted('created')).toEqual([[1]])
+  w.unmount()
+})
+
 it('locates a field in the original reordered sheet only while the source text is unchanged',async()=>{
   const w=await open()
   m.workbook.mockResolvedValueOnce({...singleSheet,source_columns:['B','D','C','A']})
