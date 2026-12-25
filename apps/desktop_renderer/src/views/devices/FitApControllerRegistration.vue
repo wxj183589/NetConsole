@@ -4,6 +4,7 @@ import { ElMessage } from 'element-plus'
 import { getIntegerRuntimeReady } from '../../api/v2IntegerCatalog'
 import { listIntegerInventory,addFitApController,type InventoryDetail,type InventoryDevice } from '../../api/v2DeviceInventory'
 import { getRuntimeConfig } from '../../platform/runtime'
+import { activeSiteContext,siteContextState } from '../../stores/siteContext'
 import { apiErrorDetail } from '../../api/client'
 import { identity,inventoryFitApControllerCreateReady } from './deviceInventoryIdentity'
 import { useConfirm } from '../../components/feedback/useConfirm'
@@ -14,15 +15,18 @@ const open=ref(false),busy=ref(false),selected=ref(''),notice=ref('')
 const acs=ref<InventoryDevice[]>([])
 let generation=0
 let request:AbortController|undefined
+const siteReady=computed(()=>siteContextState.value==='ready'&&activeSiteContext.value?.siteId===props.siteId
+  &&activeSiteContext.value?.revision===props.launchId)
 function scope(){return {site:props.siteId,launch:props.launchId,ap:identity(props.detail.device.device_id),stamp:generation}}
 function active(s:ReturnType<typeof scope>){
   const r=getRuntimeConfig()
-  return s.stamp===generation&&r.hostType==='electron'&&r.integerPersistentReadOnly?.siteId===s.site&&r.integerPersistentReadOnly.launchId===s.launch
+  return siteReady.value&&s.stamp===generation&&r.hostType==='electron'&&r.integerPersistentReadOnly?.siteId===s.site&&r.integerPersistentReadOnly.launchId===s.launch
     &&props.siteId===s.site&&props.launchId===s.launch&&identity(props.detail.site_id)===s.site&&props.detail.launch_id===s.launch
     &&identity(props.detail.device.device_id)===s.ap&&props.detail.device.kind==='fit_ap'&&!props.detail.device.retired&&props.detail.controller_id===null
 }
-function reset(){generation++;request?.abort();open.value=false;busy.value=false;selected.value='';acs.value=[];notice.value=''}
-watch(()=>[props.siteId,props.launchId,props.detail.device.device_id,props.detail.device.retired,props.detail.controller_id],reset)
+function reset(){generation++;request?.abort();request=undefined;open.value=false;busy.value=false;selected.value='';acs.value=[];notice.value=''}
+watch(()=>[props.siteId,props.launchId,props.detail.device.device_id,props.detail.device.retired,props.detail.controller_id,
+  siteContextState.value,activeSiteContext.value?.siteId,activeSiteContext.value?.revision],reset,{flush:'sync'})
 onBeforeUnmount(reset)
 const options=computed(()=>{
   const list=acs.value.map(row=>({row,label:[row.name,row.org_id===null?'未分组':props.names.get(identity(row.org_id))??'组织待核实',row.primary_address??'无主地址',row.backup_address??''].filter(Boolean).join(' · ')}))
@@ -80,7 +84,7 @@ async function save(){
 </script>
 <template>
   <div>
-    <el-button v-if="!open" link :disabled="busy||disabled" data-testid="fit-ap-controller-open" @click="load">登记所属 AC</el-button>
+    <el-button v-if="!open" link :disabled="busy||disabled||!siteReady" data-testid="fit-ap-controller-open" @click="load">登记所属 AC</el-button>
     <template v-else>
       <el-select v-model="selected" data-testid="fit-ap-controller-select" :disabled="busy" placeholder="选择已登记且在役的AC" filterable>
         <el-option v-for="o in options" :key="identity(o.row.device_id)" :label="o.label" :value="identity(o.row.device_id)" :disabled="!o.valid"/>
