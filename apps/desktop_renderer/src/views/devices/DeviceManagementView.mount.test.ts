@@ -1015,6 +1015,24 @@ describe('DeviceManagementView mounted interactions', () => {
     expect(items.some((item) => item.key.startsWith('copy-'))).toBe(false)
   })
 
+  it('cancels a pending deletion when the site context changes', async () => {
+    let releaseToken!: (value: unknown) => void
+    mocks.issueDeviceDeleteToken.mockReturnValueOnce(new Promise(resolve => { releaseToken = resolve }))
+    const wrapper = await renderView()
+    const table = wrapper.findComponent(NcDataTable) as unknown as VueWrapper
+    const items = (table.vm.$props as unknown as { contextMenuItems: Array<{
+      key: string
+      action: (context: { row: typeof listItem; rowIndex: number; columnKey: string; cellValue: unknown }) => void | Promise<void>
+    }> }).contextMenuItems
+    void items.find(item => item.key === 'delete-device')!.action({ row: listItem, rowIndex: 0, columnKey: 'actions', cellValue: undefined })
+    await flushPromises()
+    window.dispatchEvent(new CustomEvent(SITE_CONTEXT_CHANGED_EVENT, { detail: { siteId: 'other-site' } }))
+    releaseToken({ confirmation_token: 'stale-delete-token', device_uuids: ['device-1'], expires_at: '2026-12-04T03:00:00Z' })
+    await flushPromises()
+    expect(mocks.deleteDevices).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('checks optical history explicitly without falling back to permanent deletion', async () => {
     const wrapper = await renderView()
     const table = wrapper.findComponent(NcDataTable) as unknown as VueWrapper
