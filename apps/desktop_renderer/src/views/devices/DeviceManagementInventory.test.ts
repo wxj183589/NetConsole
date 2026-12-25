@@ -1673,6 +1673,44 @@ describe('mature inventory write authorization', () => {
     wrapper.unmount()
   })
 
+  it.each(['destination organization changed', 'destination organization retired',
+    'batch organization readback mismatch', 'unrecognized write conflict'])(
+    'distinguishes target rejection from uncertainty across group and page selections for %s', async reason => {
+      const other = { ...device, device_id: '9007199254740994', org_id: 1 }
+      m.ready.mockResolvedValue({ ...ready, metadata_edit_enabled: true, device_batch_organization_enabled: true })
+      m.list.mockResolvedValueOnce(page([device], null)).mockResolvedValueOnce(page([device], null))
+        .mockResolvedValueOnce(page([other], other.device_id))
+        .mockResolvedValueOnce(page([], null)).mockResolvedValue(page([other], null))
+      m.moveBatch.mockReset().mockRejectedValueOnce(new ApiRequestError(reason, 409))
+      const wrapper = open(); await flushPromises()
+      await wrapper.get('[data-testid="station"]').trigger('click'); await flushPromises()
+      await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+      const groups = wrapper.getComponent('#device-group-pane') as VueWrapper
+      groups.vm.$emit('select', ['1']); await flushPromises()
+      await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+      await clickText(wrapper, '下一页'); await flushPromises()
+      expect(wrapper.text()).toContain('已选 2 台 · 本页 0 台')
+      const destination = wrapper.findComponent('[data-testid="inventory-batch-destination"]')
+      ;(destination as VueWrapper).vm.$emit('update:modelValue', '2'); await flushPromises()
+      await wrapper.get('[data-testid="inventory-batch-organization"]').trigger('click'); await flushPromises()
+      expect(m.moveBatch).toHaveBeenCalledExactlyOnceWith('8', launch, [device, other].map(row => ({
+        device_id: row.device_id, name: row.name, kind: row.kind, org_id: String(row.org_id),
+        primary_address: row.primary_address, backup_address: row.backup_address,
+      })), { org_id: '2', name: 'Station', kind: 'station', parent_org_id: '1' })
+      expect(m.confirm.mock.calls[0]?.[0].message).toContain('所选 2 台')
+      if (reason.startsWith('destination organization ')) {
+        expect(wrapper.text()).toContain('目标组织已变化或退役，整批未写入。请刷新组织结构后重新选择目标。')
+        expect(wrapper.text()).not.toContain('批量结果未确认')
+      } else {
+        expect(wrapper.text()).toContain('批量结果未确认，请刷新核对，不要重复提交。')
+        expect(wrapper.text()).not.toContain('整批未写入')
+      }
+      expect(m.success).not.toHaveBeenCalled()
+      expect(m.warning).toHaveBeenCalledTimes(1)
+      wrapper.unmount()
+    },
+  )
+
   it('keeps explicit batch selection across pages, rejects over-budget additions, and clears selections on a scope change', async () => {
     const makeRows = (start: number, end: number) => Array.from({ length: end - start }, (_, index) => ({
       ...device, device_id: (BigInt(highId) + BigInt(start + index)).toString(), name: 'Switch ' + (start + index),

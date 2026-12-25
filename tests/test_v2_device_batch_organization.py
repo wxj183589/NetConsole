@@ -8,6 +8,50 @@ from netconsole.backend import v2_persistent_catalog as catalog
 pytest_plugins = ("test_v2_runtime_metadata_write",)
 
 
+@pytest.mark.parametrize("change", ["changed", "retired", "readback"])
+def test_target_rejection_is_distinct_from_post_write_readback_failure(admitted, monkeypatch, change):
+    from netconsole.repositories import v2_persistent_device_batch as batch
+
+    owner = admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as writer:
+        station = writer.mutate(lambda site: site.register_organization("Destination", "station", admitted.line))
+        if change == "retired":
+            writer.mutate(lambda site: site.retire_unused_organization(
+                station, expected_name="Destination", expected_kind="station", expected_parent_id=admitted.line,
+            ), organization_retirement=True)
+    target = {"device_id": str(admitted.device), "name": "before", "kind": "switch",
+              "org_id": str(admitted.line), "primary_address": "192.0.2.1", "backup_address": None}
+    destination = {"org_id": str(station), "name": "Destination", "kind": "station",
+                   "parent_org_id": str(admitted.line)}
+    if change == "changed":
+        destination["name"] = "Old destination name"
+    if change == "readback":
+        actual_readback = batch.readback_device_organizations
+
+        def mismatched_target(site, targets, destination, changed):
+            stale = (destination[0], "Old destination name", *destination[2:])
+            return actual_readback(site, targets, stale, changed)
+
+        monkeypatch.setattr(batch, "readback_device_organizations", mismatched_target)
+    before = {path: path.read_bytes() for path in admitted.site.directory.glob("*.sqlite3")}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        response = client.post("/api/v2/integer/catalog/devices/batch-organization",
+                               params={"site_id": "8", "requested_launch_id": owner.launch_id},
+                               headers={"x-netconsole-session": "a" * 32},
+                               json={"targets": [target], "destination": destination})
+    assert response.status_code == 409, response.text
+    expected = "batch organization readback mismatch" if change == "readback" else f"destination organization {change}"
+    assert response.json()["detail"] == expected
+    if change == "readback":
+        with owner.hold_site() as (site, _, __), closing(site._open("static")) as db:
+            assert db.execute("SELECT org_id FROM devices WHERE device_id=?", (admitted.device,)).fetchone() == (station,)
+    else:
+        assert all(path.read_bytes() == raw for path, raw in before.items())
+
+
 def test_atomic_move_retire_preserves_resources_and_rejects_scope(admitted):
     owner=admitted.owner
     with owner.metadata_writer().open(runtime=owner) as session:
