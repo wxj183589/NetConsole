@@ -28,6 +28,7 @@ function canonicalOrg(value: string) {
 
 export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Promise<void>) {
   const capability = ref<Capability>(disabled())
+  const capabilityRefreshing = ref(false)
   const busy = ref(false)
   const state = ref('')
   const batchRetireSummary = ref('')
@@ -72,6 +73,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
 
   async function refreshCapability(): Promise<boolean> {
     statusRequest?.abort()
+    capabilityRefreshing.value = true
     capability.value = disabled()
     addressCorrectionAuthorized.value = false
     backupAddAuthorized.value = false
@@ -81,7 +83,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
     batchOrganizationAllowed.value=false;batchRetireAtomicAllowed.value=false;batchCreateAllowed.value=false;portCreateAllowed.value=false;fitApControllerCreateAllowed.value=false
     const request = statusRequest = new AbortController()
     const site = scope.expectedSiteId, launch = scope.expectedLaunchId, stamp = generation
-    if (!active(site, launch, stamp)) return false
+    if (!active(site, launch, stamp)) { capabilityRefreshing.value = false; return false }
     try {
       const result = await getIntegerRuntimeReady(request.signal)
       if (request.signal.aborted || statusRequest !== request || !active(site, launch, stamp)) return false
@@ -102,6 +104,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
       primaryAddAuthorized.value = !full && inventoryPrimaryAddReady(result, site, launch)
       return true
     } catch { return false }
+    finally { if (statusRequest === request) capabilityRefreshing.value = false }
   }
 
   function openCreate(organization: string) {
@@ -394,7 +397,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
   // Freeze selection before confirmation; never retry an uncertain write.
   async function retireBatch(rows: InventoryDevice[]) {
     if (!capability.value.retire || busy.value || rows.length < 2 || rows.length > 100 || rows.some(row => row.retired)) return
-    if(batchRetireAtomicAllowed.value)return batchEdit(rows,null,"",true)
+    if(batchRetireAtomicAllowed.value)return await batchEdit(rows,null,"",true) ? rows.map(row => identity(row.device_id)) : []
     const site = scope.expectedSiteId, launch = scope.expectedLaunchId, stamp = generation
     if (!active(site, launch, stamp)) return
     const selection = rows.map(row => ({ ...row, id: identity(row.device_id) }))
@@ -403,6 +406,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
     batchRetireSummary.value = ''
     let confirmed = false
     let completed = 0
+    const completedIds: string[] = []
     let stopped = false
     let dispatched = false
     try {
@@ -441,6 +445,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
         verifyBinding(after, site, launch)
         if (identity(after.device.device_id) !== row.id || !after.device.retired) throw new Error('退役读回未确认')
         completed++
+        completedIds.push(row.id)
         dispatched = false
         batchRetireSummary.value = `已核验退役 ${completed}/${selection.length} 台`
       }
@@ -463,6 +468,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
         batchRetireSummary.value = ''
       }
     }
+    if (active(site, launch, stamp)) return completedIds
   }
 
   async function batchEdit(rows:InventoryDevice[],destination:DeviceBatchDestination|null,label:string,retiring=false):Promise<boolean>{
@@ -523,10 +529,11 @@ ${r.name}（${r.primary_address??r.backup_address??"无管理地址"}）`).join(
 
   function reset() {
     generation++; statusRequest?.abort(); readbackRequest?.abort()
+    capabilityRefreshing.value = false
     capability.value = disabled(); visible.value = false; editing.value = ''; busy.value = false; editorLoading.value = false; clearAddressBaseline(); addressCorrectionAuthorized.value = false; metadataOnly.value = false; ordinaryCreate.value = false; state.value = ''; batchRetireSummary.value = '';batchOrganizationAllowed.value=false;batchRetireAtomicAllowed.value=false;batchOrganizationSummary.value='';batchCreateAllowed.value=false;portCreateAllowed.value=false;fitApControllerCreateAllowed.value=false
   }
   watch(() => [scope.expectedSiteId, scope.expectedLaunchId], () => { reset(); void refreshCapability() }, { immediate: true })
   onBeforeUnmount(() => { mounted = false; reset() })
 
-  return { capability, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchCreateAllowed,portCreateAllowed,fitApControllerCreateAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary, addressListRequired, addressListNotice, editorAddresses: baselineAddressRows }
+  return { capability, capabilityRefreshing, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchCreateAllowed,portCreateAllowed,fitApControllerCreateAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary, addressListRequired, addressListNotice, editorAddresses: baselineAddressRows }
 }

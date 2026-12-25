@@ -116,7 +116,9 @@ async function applyBatchOrganization(){
 }
 async function retireSelected(){
   if(selection.value.length===1){await retire(selection.value[0]);return}
-  if(await retireBatch(selection.value))clearSelection()
+  const retired = new Set(await retireBatch(selection.value))
+  selection.value = selection.value.filter(row => !retired.has(identity(row.device_id)))
+  void restorePageSelection()
 }
 
 const inventoryTable = ref<{ clearSelection?: () => void; toggleRowSelection?: (row: InventoryDevice, selected?: boolean) => void }>()
@@ -187,7 +189,8 @@ function updateSelection(currentRows: InventoryDevice[]) {
 
 watch(rows, () => { void restorePageSelection() }, { flush: 'sync' })
 watch(inventoryTable, () => { void restorePageSelection() })
-watch(canWrite, value => {
+watch([canWrite, writer.capabilityRefreshing], ([value, refreshing]) => {
+  if (refreshing) return
   if (value) void restorePageSelection()
   else clearSelection()
 }, { flush: 'sync' })

@@ -1233,6 +1233,93 @@ describe('mature inventory write authorization', () => {
     expect(wrapper.text()).toContain('未执行写入')
     wrapper.unmount()
   })
+  it.each(['success', 'write-failure', 'readback-failure'])('removes only confirmed cross-page retirements, outcome=%s', async outcome => {
+    batchFixture()
+    const partial = outcome !== 'success'
+    const third = { ...device, device_id: '9007199254740995', name: 'Third switch' }
+    const fourth = { ...device, device_id: '9007199254740996', name: 'Fourth switch' }
+    const rows = partial ? [device, second, third, fourth] : [device, second]
+    const retired = new Set<string>()
+    const readDetail = m.detail.getMockImplementation()!
+    m.detail.mockImplementation(async (site: string, id: string) => ({ ...await readDetail(site, id),
+      device: { ...rows.find(row => row.device_id === id)!, retired: retired.has(id) && !(outcome === 'readback-failure' && id === third.device_id) } }))
+    m.list.mockImplementation(async (_site: string, _filters: unknown, options: { afterId?: string }) => {
+      const index = options.afterId ? rows.findIndex(row => row.device_id === options.afterId) + 1 : 0
+      const row = rows[index]!
+      return page([{ ...row, retired: retired.has(row.device_id) }], index < rows.length - 1 ? row.device_id : null)
+    })
+    m.retire.mockImplementation(async (_site: string, id: string) => {
+      if (outcome === 'write-failure' && id === third.device_id) throw new Error('retirement unavailable')
+      retired.add(id)
+      return { site_id: 8, launch_id: launch, device_id: id, retired: true }
+    })
+    const wrapper = open()
+    try {
+      await flushPromises()
+      for (let index = 0; index < rows.length; index++) {
+        await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+        if (index < rows.length - 1) { await clickText(wrapper, '下一页'); await flushPromises() }
+      }
+      await clickText(wrapper, '逐项退役'); await flushPromises()
+      expect(m.retire.mock.calls.map(call => call[1])).toEqual(rows.slice(0, partial ? 3 : 2).map(row => row.device_id))
+      if (partial) {
+        expect(wrapper.get('[aria-label="已选设备操作"]').text()).toContain('已选 2 台')
+        expect(wrapper.text()).toContain('已核验退役 2 台')
+        expect(wrapper.text()).toContain('结果未确认')
+        expect(wrapper.text()).toContain('未执行后续 1 台')
+        expect(m.success).not.toHaveBeenCalled()
+      } else expect(wrapper.find('[aria-label="已选设备操作"]').exists()).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+  it('preserves selection while readiness refreshes and clears it after confirmed permission loss', async () => {
+    batchFixture()
+    const wrapper = open(); await flushPromises()
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click')
+    let resolveReady!: (value: typeof ready) => void
+    m.ready.mockImplementationOnce(() => new Promise(resolve => { resolveReady = resolve }))
+    await clickText(wrapper, '逐项退役'); await flushPromises()
+    expect(wrapper.text()).toContain('已选 2 台')
+    expect(m.retire).not.toHaveBeenCalled()
+    m.ready.mockResolvedValue({ ...ready, write_enabled: false })
+    resolveReady({ ...ready, write_enabled: false }); await flushPromises()
+    expect(wrapper.find('[aria-label="已选设备操作"]').exists()).toBe(false)
+    expect(m.retire).not.toHaveBeenCalled()
+    expect(m.success).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+  it('keeps sequential retirement cancellation silent and preserves selection', async () => {
+    batchFixture()
+    const wrapper = open(); await flushPromises()
+    m.confirm.mockResolvedValueOnce(false)
+    await chooseBatch(wrapper)
+    expect(wrapper.text()).toContain('已选 2 台')
+    expect(m.retire).not.toHaveBeenCalled()
+    expect(m.warning).not.toHaveBeenCalled()
+    expect(m.success).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+  it('ignores a previous site retirement receipt and preserves the new site selection', async () => {
+    batchFixture()
+    let finish!: (value: unknown) => void
+    m.retire.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = open(); await flushPromises()
+    await chooseBatch(wrapper)
+    const launchB = 'b'.repeat(32)
+    m.runtime.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: { siteId: '9', launchId: launchB } })
+    m.ready.mockResolvedValue({ ...ready, site_id: 9, launch_id: launchB })
+    m.list.mockResolvedValue({ ...page([device], null), site_id: 9, launch_id: launchB })
+    m.organizations.mockResolvedValue({ ...orgPage, site_id: 9, launch_id: launchB })
+    await wrapper.setProps({ expectedSiteId: '9', expectedLaunchId: launchB }); await flushPromises()
+    expect(wrapper.find('[aria-label="已选设备操作"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+    finish({ site_id: 8, launch_id: launch, device_id: highId, retired: true }); await flushPromises()
+    expect(wrapper.text()).toContain('已选 1 台')
+    expect(wrapper.text()).not.toContain('已核验退役')
+    expect(m.retire).toHaveBeenCalledExactlyOnceWith('8', highId)
+    expect(m.success).not.toHaveBeenCalled()
+    expect(m.warning).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
   it('fails before writing when the selected device readback has a different identity', async () => {
     batchFixture()
     const actualDetail = await m.detail('8', highId)
