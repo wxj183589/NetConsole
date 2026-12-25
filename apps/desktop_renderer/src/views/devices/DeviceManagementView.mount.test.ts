@@ -127,6 +127,7 @@ import {
   resetUserSelectedExportForTests,
   saveReadyArtifact,
 } from '../../composables/useUserSelectedExport'
+import { SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
 
 const classificationCatalog = {
   version: 'smarthub-device-v1.0.9-r6',
@@ -1156,6 +1157,20 @@ describe('DeviceManagementView mounted interactions', () => {
 
     expect(mocks.messages.error).toHaveBeenCalledWith('设备数据库写入失败')
     writeFailed.unmount()
+  })
+
+  it('closes an open device editor when the active site changes', async () => {
+    const wrapper = await renderView()
+    await openEdit(wrapper)
+    expect(wrapper.get('[data-testid="device-save"]').exists()).toBe(true)
+
+    window.dispatchEvent(new CustomEvent(SITE_CONTEXT_CHANGED_EVENT, {
+      detail: { siteId: 'site-2' },
+    }))
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="device-save"]').exists()).toBe(false)
+    expect(mocks.updateDevice).not.toHaveBeenCalled()
   })
 
   it.each([
