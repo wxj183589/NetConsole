@@ -26,7 +26,7 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str) -> Non
 
     @app.post(LOCAL_MESH_INSPECT_PATH)
     async def inspect(request: Request, response: Response, site_id: str, requested_launch_id: str,
-                      format: str, expected_sha256: str | None = None):
+                      format: str, expected_sha256: str | None = None, search_from: int | None = None):
         response.headers.update(_HEADERS)
         if getattr(request.state, "desktop_session_authenticated", False) is not True:
             raise HTTPException(401, "desktop session required", headers=_HEADERS)
@@ -34,8 +34,9 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str) -> Non
             raise HTTPException(409, "MESH inspection scope changed", headers=_HEADERS)
         keys = [key for key, _ in request.query_params.multi_items()]
         if (len(keys) != len(set(keys))
-                or set(keys) - {"site_id", "requested_launch_id", "format", "expected_sha256"}
+                or set(keys) - {"site_id", "requested_launch_id", "format", "expected_sha256", "search_from"}
                 or format not in {"text", "gzip"}
+                or search_from is not None and (expected_sha256 is None or not 0 <= search_from < MAX_MESH_LOG_BYTES)
                 or expected_sha256 is not None and not _SHA256.fullmatch(expected_sha256)):
             raise HTTPException(400, "invalid MESH file inspection scope", headers=_HEADERS)
         if (request.headers.get("content-type") != "application/octet-stream"
@@ -50,7 +51,7 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str) -> Non
             raise HTTPException(409, "another MESH inspection is running", headers=_HEADERS)
 
         try:
-            scanner = LocalMeshLogInspection(compressed=format == "gzip")
+            scanner = LocalMeshLogInspection(compressed=format == "gzip", search_from=search_from)
             async with asyncio.timeout(60):
                 async for chunk in request.stream():
                     for start in range(0, len(chunk), _BLOCK):

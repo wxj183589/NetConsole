@@ -17,6 +17,8 @@ export interface LocalMeshInspection {
   preview: string
   preview_bytes: number
   preview_truncated: boolean
+  preview_search: 'INITIAL' | 'FOUND' | 'EOF_WITHOUT_OBSERVATIONS'
+  next_preview_offset: number | null
   preview_first_log_time: string | null
   preview_last_log_time: string | null
   preview_observation_count: number
@@ -34,6 +36,7 @@ export interface LocalMeshInspection {
 
 export async function inspectLocalMeshLog(
   scope: { siteId: string; launchId: string }, file: File, expected: string, signal: AbortSignal,
+  searchFrom?: number,
 ): Promise<LocalMeshInspection> {
   const name = file.name.toLowerCase()
   if (!/\.(log|txt|gz)$/.test(name) || file.size < 1 || file.size > MAX_LOCAL_MESH_BYTES) {
@@ -43,22 +46,36 @@ export async function inspectLocalMeshLog(
   if (expectedSha && !sha256.test(expectedSha)) {
     throw Error(t('mesh_local.invalid_digest', '原始文件 SHA-256 必须为 64 位十六进制。'))
   }
+  if (searchFrom !== undefined && (!expectedSha || !Number.isSafeInteger(searchFrom)
+    || searchFrom < 0 || searchFrom >= MAX_LOCAL_MESH_BYTES)) {
+    throw Error(t('mesh_local.invalid_result', '返回的文件范围或摘要无效。'))
+  }
   const query = new URLSearchParams({
     site_id: scope.siteId, requested_launch_id: scope.launchId, format: name.endsWith('.gz') ? 'gzip' : 'text',
   })
   if (expectedSha) query.set('expected_sha256', expectedSha)
+  if (searchFrom !== undefined) query.set('search_from', String(searchFrom))
   const result = await apiRequest<LocalMeshInspection>('/api/v2/integer/local-mesh-log/inspect?' + query, {
     method: 'POST', body: file, signal, redirect: 'error', headers: { 'Content-Type': 'application/octet-stream' },
   })
   signal.throwIfAborted()
+  const next = result?.next_preview_offset
   if (!result || result.site_id !== scope.siteId || result.launch_id !== scope.launchId
     || result.scope !== 'LOCAL_FILE_PREVIEW_ONLY' || result.raw_size !== file.size
+    || !Number.isSafeInteger(result.expanded_size) || result.expanded_size < 1 || result.expanded_size > MAX_LOCAL_MESH_BYTES
     || !sha256.test(result.raw_sha256) || !sha256.test(result.content_sha256)
     || result.verification !== (expectedSha ? 'MATCHED_EXPECTED_RAW_SHA256' : 'COMPUTED_RAW_SHA256')
     || (expectedSha && result.raw_sha256 !== expectedSha)
     || typeof result.preview !== 'string' || result.preview.length > previewLimit
     || !Number.isSafeInteger(result.preview_bytes) || result.preview_bytes < 0 || result.preview_bytes > previewLimit
-    || !Array.isArray(result.observations) || result.observations.length > 100) {
+    || !Array.isArray(result.observations) || result.observations.length > 100
+    || (next !== null && (next === undefined || !Number.isSafeInteger(next) || next < 0
+      || next >= result.expanded_size || (searchFrom !== undefined && next <= searchFrom)))
+    || result.preview_truncated !== (next !== null)
+    || (searchFrom === undefined ? result.preview_search !== 'INITIAL'
+      : result.preview_search !== 'FOUND' && result.preview_search !== 'EOF_WITHOUT_OBSERVATIONS')
+    || (result.preview_search === 'FOUND' && !result.observations.length)
+    || (result.preview_search === 'EOF_WITHOUT_OBSERVATIONS' && (next !== null || result.preview_bytes || result.observations.length))) {
     throw Error(t('mesh_local.invalid_result', '返回的文件范围或摘要无效。'))
   }
   return result

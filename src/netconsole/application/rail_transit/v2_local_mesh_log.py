@@ -1,30 +1,148 @@
 """Bounded, disposable inspection of a single explicitly supplied MESH log."""
 
+from datetime import datetime
 from hashlib import sha256
+import re
 import zlib
 
-from netconsole.parsers.mesh_log_parser import parse_log_timestamp_line, parse_mesh_link_table
+from netconsole.parsers.mesh_log_parser import TIMESTAMP_RE, parse_log_timestamp_line, parse_mesh_link_table
 from netconsole.utils.text_encoding import decode_bytes_with_fallback
 
 MAX_MESH_LOG_BYTES = 100 * 1024 * 1024
 MESH_PREVIEW_BYTES = 64 * 1024
 _MAX_ROWS = 100
+_LINE_END = re.compile(rb"\r\n|[\r\n]")
+_ClockKey = tuple[str, datetime | None, str | None]
 
 
 class MeshInspectionLimit(ValueError):
     pass
 
 
+def _decode(raw: bytes) -> str:
+    return decode_bytes_with_fallback(raw, replace_on_failure=False).text
+
+
+def _clock_key(line: str) -> _ClockKey | None:
+    match = TIMESTAMP_RE.match(line.strip())
+    if match is None:
+        return None
+    return match.group("radio").lstrip("0"), parse_log_timestamp_line(line), match.group("tag")
+
+
+def _preview_fields(raw: bytes, lines: list[str], *, parsed_line_count: int | None = None,
+                    line_offset: int = 0) -> dict:
+    clocks = [stamp for line in lines if (stamp := parse_log_timestamp_line(line)) is not None]
+    records, issues = parse_mesh_link_table("".join(lines[:parsed_line_count]), source_label="local-mesh-log")
+    return {
+        "preview": "".join(lines), "preview_bytes": len(raw),
+        "preview_first_log_time": clocks[0].isoformat() if clocks else None,
+        "preview_last_log_time": clocks[-1].isoformat() if clocks else None,
+        "preview_observation_count": len(records), "preview_issue_count": len(issues),
+        "observations": [
+            {"line": line_offset + row.source_line_number, "radio": row.radio,
+             "sample_time": row.sample_time.isoformat(), "reported_link_state": row.link_state_raw,
+             "peer_mac": row.peer_mac_raw, "local_rssi": row.metrics.get("local_rssi_db"),
+             "peer_rssi": row.metrics.get("peer_rssi_db")}
+            for row in records[:_MAX_ROWS]
+        ],
+    }
+
+
+class _ObservationSearch:
+    """Find one complete clock block, without buffering the preceding log."""
+
+    def __init__(self, minimum_offset: int):
+        self._minimum_offset = minimum_offset
+        self._line = bytearray()
+        self._line_size = 0
+        self._line_number = 1
+        self._line_offset = 0
+        self._pending_cr = False
+        self._block: bytearray | None = None
+        self._block_key: _ClockKey | None = None
+        self._block_line = 0
+        self.match: dict | None = None
+
+    def _close_block(self, next_offset: int | None) -> None:
+        if self._block is None:
+            return
+        raw = bytes(self._block)
+        self._block = None
+        fields = _preview_fields(raw, [_decode(line) for line in raw.splitlines(keepends=True)],
+                                 line_offset=self._block_line - 1)
+        if fields["preview_observation_count"]:
+            self.match = {**fields, "preview_search": "FOUND", "next_preview_offset": next_offset}
+
+    def _part(self, part: bytes, *, end_of_line: bool) -> None:
+        self._line_size += len(part)
+        in_range = self._line_offset >= self._minimum_offset
+        if in_range and self._line_size <= MESH_PREVIEW_BYTES:
+            self._line.extend(part)
+        else:
+            self._line.clear()
+        if not end_of_line:
+            return
+        if in_range:
+            raw = bytes(self._line)
+            first = raw.removeprefix(b"\xef\xbb\xbf").lstrip()[:1]
+            key = _clock_key(_decode(raw)) if first == b"[" or (first and first[0] >= 128) else None
+            if key is not None and (key[1] is None or key != self._block_key):
+                self._close_block(self._line_offset)
+                if self.match is not None:
+                    return
+                self._block = bytearray()
+                self._block_key = key
+                self._block_line = self._line_number
+            if self._block is not None:
+                if len(raw) != self._line_size or len(self._block) + len(raw) > MESH_PREVIEW_BYTES:
+                    self._block = None
+                else:
+                    self._block.extend(raw)
+        self._line_offset += self._line_size
+        self._line_number += 1
+        self._line_size = 0
+        self._line.clear()
+
+    def feed(self, data: bytes) -> None:
+        if not data or self.match is not None:
+            return
+        if self._pending_cr:
+            data = b"\r" + data
+        self._pending_cr = data.endswith(b"\r")
+        if self._pending_cr:
+            data = data[:-1]
+        start = 0
+        for ending in _LINE_END.finditer(data):
+            self._part(data[start:ending.end()], end_of_line=True)
+            if self.match is not None:
+                return
+            start = ending.end()
+        self._part(data[start:], end_of_line=False)
+
+    def finish(self) -> dict:
+        if self.match is None:
+            if self._pending_cr or self._line_size:
+                self._part(b"\r" if self._pending_cr else b"", end_of_line=True)
+            if self.match is None:
+                self._close_block(None)
+        if self.match is not None:
+            return self.match
+        return {**_preview_fields(b"", []), "preview_search": "EOF_WITHOUT_OBSERVATIONS", "next_preview_offset": None}
+
+
 class LocalMeshLogInspection:
     """Hash the whole input while retaining only a bounded text preview."""
 
-    def __init__(self, *, compressed: bool):
+    def __init__(self, *, compressed: bool, search_from: int | None = None):
         self.raw_size = 0
         self.content_size = 0
         self._raw_digest = sha256()
         self._content_digest = sha256()
         self._content_head: bytearray | None = bytearray()
         self._preview = bytearray()
+        self._search = _ObservationSearch(search_from) if search_from is not None else None
+        self._search_from = search_from
         self._gzip = zlib.decompressobj(wbits=31) if compressed else None
 
     def _accept(self, data: bytes) -> None:
@@ -33,7 +151,10 @@ class LocalMeshLogInspection:
             raise MeshInspectionLimit("expanded MESH log exceeds the supported byte limit")
         if b"\x00" in data:
             raise ValueError("MESH log is not supported text")
-        self._preview.extend(data[:MESH_PREVIEW_BYTES - len(self._preview)])
+        if self._search is not None:
+            self._search.feed(data)
+        else:
+            self._preview.extend(data[:MESH_PREVIEW_BYTES + 1 - len(self._preview)])
         if self._content_head is not None:
             need = 3 - len(self._content_head)
             self._content_head.extend(data[:need])
@@ -73,30 +194,43 @@ class LocalMeshLogInspection:
         if expected_sha256 is not None and raw_sha != expected_sha256:
             raise ValueError("original MESH log SHA-256 differs from the supplied digest")
 
-        preview = bytes(self._preview)
-        truncated = self.content_size > len(preview)
-        if truncated:
-            preview = preview[:max(preview.rfind(b"\n"), preview.rfind(b"\r")) + 1]
-        lines = [decode_bytes_with_fallback(line, replace_on_failure=False).text
-                 for line in preview.splitlines(keepends=True)]
-        text = "".join(lines)
-        if not truncated and not text.strip():
-            raise ValueError("empty MESH log")
-        clocks = [stamp for line in lines if (stamp := parse_log_timestamp_line(line)) is not None]
-        records, issues = parse_mesh_link_table(text, source_label="local-mesh-log")
+        if self._search is None:
+            fields = self._initial_preview()
+        else:
+            if self._search_from is None or self._search_from >= self.content_size:
+                raise ValueError("MESH preview continuation is outside the expanded log")
+            fields = self._search.finish()
         return {
             "scope": "LOCAL_FILE_PREVIEW_ONLY",
             "verification": "MATCHED_EXPECTED_RAW_SHA256" if expected_sha256 else "COMPUTED_RAW_SHA256",
             "raw_size": self.raw_size, "expanded_size": self.content_size,
             "raw_sha256": raw_sha, "content_sha256": content.hexdigest(),
-            "preview": text, "preview_bytes": len(preview), "preview_truncated": truncated,
-            "preview_first_log_time": clocks[0].isoformat() if clocks else None,
-            "preview_last_log_time": clocks[-1].isoformat() if clocks else None,
-            "preview_observation_count": len(records), "preview_issue_count": len(issues),
-            "observations": [
-                {"line": row.source_line_number, "radio": row.radio, "sample_time": row.sample_time.isoformat(),
-                 "reported_link_state": row.link_state_raw, "peer_mac": row.peer_mac_raw,
-                 "local_rssi": row.metrics.get("local_rssi_db"), "peer_rssi": row.metrics.get("peer_rssi_db")}
-                for row in records[:_MAX_ROWS]
-            ],
+            "preview_truncated": fields["next_preview_offset"] is not None,
+            **fields,
         }
+
+    def _initial_preview(self) -> dict:
+        raw = bytes(self._preview[:MESH_PREVIEW_BYTES])
+        truncated = self.content_size > len(raw)
+        if truncated:
+            if raw.endswith(b"\r") and self._preview[-1:] == b"\n":
+                raw = raw[:-1]
+            raw = raw[:max(raw.rfind(b"\n"), raw.rfind(b"\r")) + 1]
+        raw_lines = raw.splitlines(keepends=True)
+        lines = [_decode(line) for line in raw_lines]
+        if not truncated and not "".join(lines).strip():
+            raise ValueError("empty MESH log")
+        count = None
+        next_offset = None
+        if truncated:
+            # The final clock block can still receive rows beyond the byte limit.
+            # Revisit that block from its real header during the explicit search.
+            headers = [(i, key) for i, line in enumerate(lines) if (key := _clock_key(line)) is not None]
+            count = len(lines)
+            if headers:
+                count, last_key = headers.pop()
+                while headers and last_key[1] is not None and headers[-1][1] == last_key:
+                    count, _ = headers.pop()
+            next_offset = sum(map(len, raw_lines[:count]))
+        return {**_preview_fields(raw, lines, parsed_line_count=count), "preview_search": "INITIAL",
+                "next_preview_offset": next_offset}

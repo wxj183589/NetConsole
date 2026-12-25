@@ -15,6 +15,7 @@ import V2LocalMeshLogView from './V2LocalMeshLogView.vue'
 
 const readable = {
   preview: '日志内容', verification: 'COMPUTED_RAW_SHA256', preview_truncated: false,
+  preview_search: 'INITIAL', next_preview_offset: null, raw_sha256: 'a'.repeat(64), content_sha256: 'b'.repeat(64),
   preview_observation_count: 0, preview_issue_count: 0, observations: [],
 }
 
@@ -43,7 +44,7 @@ describe('V2 local MR log preview', () => {
     expect(mocks.inspect).toHaveBeenCalledWith(mocks.runtime.integerPersistentReadOnly, file, '', expect.any(AbortSignal))
     expect(wrapper.text()).toContain('mr.log')
     expect(wrapper.get('pre').text()).toBe('日志内容')
-    expect(wrapper.text()).toContain('预览内未识别到链路观测')
+    expect(wrapper.text()).toContain('当前预览内未识别到完整链路观测')
     wrapper.unmount()
   })
 
@@ -65,6 +66,40 @@ describe('V2 local MR log preview', () => {
     await flushPromises()
     expect(wrapper.get('[role="alert"]').text()).toBe('损坏的 GZIP')
     expect(wrapper.find('pre').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('searches only on demand using the selected File and keeps its previous preview at EOF', async () => {
+    const wrapper = mount(V2LocalMeshLogView)
+    const file = new File(['test'], 'mr.log.gz')
+    const first = { ...readable, next_preview_offset: 0, preview_truncated: true }
+    mocks.inspect.mockResolvedValueOnce(first)
+    await choose(wrapper, file)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(mocks.inspect).toHaveBeenCalledTimes(1)
+
+    mocks.inspect.mockResolvedValueOnce({
+      ...readable, next_preview_offset: 200,
+      verification: 'MATCHED_EXPECTED_RAW_SHA256', preview_search: 'FOUND', preview: '后续采样块',
+      preview_observation_count: 1,
+      observations: [{ line: 5, sample_time: '2025-12-03T10:12:34', radio: 1, peer_mac: '30f5-277a-5a2f' }],
+    })
+    await wrapper.get('button[type="button"]').trigger('click')
+    await flushPromises()
+    expect(mocks.inspect).toHaveBeenNthCalledWith(2, mocks.runtime.integerPersistentReadOnly, file,
+      first.raw_sha256, expect.any(AbortSignal), 0)
+    expect(wrapper.get('pre').text()).toBe('后续采样块')
+    expect(wrapper.get('tbody tr').text()).toContain('30f5-277a-5a2f')
+
+    mocks.inspect.mockResolvedValueOnce({ ...readable, preview: '', preview_search: 'EOF_WITHOUT_OBSERVATIONS' })
+    await wrapper.get('button[type="button"]').trigger('click')
+    await flushPromises()
+    expect(mocks.inspect).toHaveBeenNthCalledWith(3, mocks.runtime.integerPersistentReadOnly, file,
+      first.raw_sha256, expect.any(AbortSignal), 200)
+    expect(wrapper.get('[role="status"]').text()).toContain('已查到文件末尾')
+    expect(wrapper.get('pre').text()).toBe('后续采样块')
+    expect(wrapper.find('button[type="button"]').exists()).toBe(false)
     wrapper.unmount()
   })
 })
