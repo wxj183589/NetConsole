@@ -27,7 +27,7 @@ from test_v2_product_heartbeat_approval import _Child
 from test_v2_persistent_heartbeat import _STAMP, seed_runtime_heartbeat_catalog, assert_runtime_heartbeat_counts
 
 
-def test_heartbeat_parked_release_waits_for_task_readback():
+def test_heartbeat_parked_native_release_does_not_wait_for_task_readback():
     released = []
     batch = ProductHeartbeatBatch.__new__(ProductHeartbeatBatch)
     batch._runtime = SimpleNamespace(enrollment=SimpleNamespace(site_id=9))
@@ -40,9 +40,13 @@ def test_heartbeat_parked_release_waits_for_task_readback():
     batch._lock = __import__("threading").Lock()
     batch._record = lambda row, owner: False
     batch._update = lambda row, **values: row.update(values)
+    owner = object()
     row = {"run_id": 17, "reason": "NATIVE_EXIT_UNCONFIRMED"}
-    assert batch._finish_parked((4, 5), object(), row) is False
-    assert released == []
+    batch._owners[(4, 5)] = (owner, row)
+    assert batch._finish_parked((4, 5), owner, row) is True
+    assert released == [("9:4", owner)]
+    assert batch._owners == {}
+    assert batch._drained_runs == {17}
     assert row == {"run_id": 17, "reason": "TASK_READBACK_UNCONFIRMED", "state": "UNCONFIRMED"}
 
 
