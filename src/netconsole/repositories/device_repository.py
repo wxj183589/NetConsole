@@ -898,6 +898,7 @@ class DeviceRepository:
             ),
             "ac_history": (
                 ("ac_fit_ap_resource_history", "ac_device_uuid"),
+                ("ac_fit_ap_connection_history", "ac_device_uuid"),
                 ("ac_fit_ap_unauthenticated_history", "ac_device_uuid"),
                 ("ac_fit_ap_optical_history", "ac_device_uuid"),
                 ("ac_fit_ap_lldp_history", "ac_device_uuid"),
@@ -1101,6 +1102,7 @@ class DeviceRepository:
             ("device_lldp_neighbors_history", "device_uuid"),
             ("device_fact_recent", "device_uuid"),
             ("ac_fit_ap_resource_history", "ac_device_uuid"),
+            ("ac_fit_ap_connection_history", "ac_device_uuid"),
             ("ac_fit_ap_unauthenticated_history", "ac_device_uuid"),
             ("ac_fit_ap_optical_history", "ac_device_uuid"),
             ("ac_fit_ap_lldp_history", "ac_device_uuid"),

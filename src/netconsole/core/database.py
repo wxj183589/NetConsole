@@ -410,6 +410,7 @@ def _trackside_ap_revision_schema(*, include_legacy_ap_metadata: bool = True) ->
         ),
         "trackside_ap_history_revision": (
             "ap_lldp_history",
+            "ac_fit_ap_connection_history",
             "ac_fit_ap_lldp_history",
             "ac_fit_ap_unauthenticated_history",
             "fit_ap_lldp_current",
@@ -1176,6 +1177,31 @@ CREATE TABLE IF NOT EXISTS ac_fit_ap_resource_history (
 );
 CREATE INDEX IF NOT EXISTS idx_fit_ap_resource_history_ac_time
     ON ac_fit_ap_resource_history(ac_device_uuid, collected_at DESC, id DESC);
+"""
+
+AC_FIT_AP_CONNECTION_HISTORY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS ac_fit_ap_connection_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id TEXT NOT NULL,
+    site_key TEXT NOT NULL DEFAULT '',
+    ac_device_uuid TEXT NOT NULL,
+    ap_uuid TEXT NOT NULL,
+    ap_name TEXT NOT NULL DEFAULT '',
+    ap_mac TEXT NOT NULL DEFAULT '',
+    connection_ip TEXT NOT NULL DEFAULT '',
+    connection_state TEXT NOT NULL DEFAULT '',
+    connection_time TEXT NOT NULL DEFAULT '',
+    raw_time TEXT NOT NULL DEFAULT '',
+    resolved_time TEXT,
+    raw_line TEXT NOT NULL DEFAULT '',
+    collected_at TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'ac_connection_record',
+    created_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_ac_fit_ap_connection_history_ap_time
+    ON ac_fit_ap_connection_history(site_id, ap_uuid, collected_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_ac_fit_ap_connection_history_ac_time
+    ON ac_fit_ap_connection_history(ac_device_uuid, collected_at DESC, id DESC);
 """
 
 AP_EXTENSION_POINTS_SCHEMA = """
@@ -5550,6 +5576,7 @@ class Database:
             AP_EXTENSION_POINTS_SCHEMA,
             AP_EXTENSION_IMPORT_BATCHES_SCHEMA,
             AC_FIT_AP_RESOURCE_HISTORY_SCHEMA,
+            AC_FIT_AP_CONNECTION_HISTORY_SCHEMA,
             AC_FIT_AP_UNAUTHENTICATED_SCHEMA,
             AC_FIT_AP_UNAUTHENTICATED_HISTORY_SCHEMA,
             AC_FIT_AP_UNAUTHENTICATED_SUMMARY_SCHEMA,

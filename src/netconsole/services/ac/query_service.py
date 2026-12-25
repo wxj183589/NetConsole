@@ -98,6 +98,24 @@ from netconsole.utils.natural_sort import natural_text_key
 
 
 _AP_HISTORY_FIELDS = {
+    "connection": (
+        "id",
+        "site_id",
+        "site_key",
+        "ac_device_uuid",
+        "ap_uuid",
+        "ap_name",
+        "ap_mac",
+        "connection_ip",
+        "connection_state",
+        "connection_time",
+        "raw_time",
+        "resolved_time",
+        "raw_line",
+        "collected_at",
+        "source",
+        "created_at",
+    ),
     "radio": (
         "id",
         "changed_at",

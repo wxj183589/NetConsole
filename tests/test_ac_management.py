@@ -2565,6 +2565,24 @@ def test_connection_record_authority_persists_stable_transitions(tmp_path):
     assert entity["connection_reonline_count"] == 1
     assert repository.list_offline_ap_entities("ac-1") == []
 
+    invalid_time = "02-30 10:00:00"
+    observed_at = "2026-03-02 00:00:00"
+    rows = parse_wlan_ap_connection_record_rows(
+        f"AP name  IP address  State  Time\nAP-1  192.0.2.1  Run  {invalid_time}\n",
+        collected_at=observed_at,
+        site_key="NBO12",
+    )
+    assert repository.apply_fit_ap_connection_records("ac-1", rows) == 1
+    [resource] = repository.list_fit_ap_resources("ac-1")
+    [entity] = repository.list_ap_entities("ac-1")
+    for row in (resource, entity):
+        assert row["ap_uuid"] == "ap-1"
+        assert row["connection_record_raw_time"] == invalid_time
+        assert row["connection_record_collected_at"] == observed_at
+        assert row["connection_record_resolved_time"] == "2026-01-01 12:00:00"
+    assert repository.count_fit_ap_history("connection", "ap-1", "ac-1") == 4
+    assert entity["last_online_time"] == "2026-01-01 12:00:00"
+
 
 def test_connection_record_invalid_resolved_time_preserves_resource_and_entity_value(tmp_path):
     repository = AcRepository(make_database(tmp_path))

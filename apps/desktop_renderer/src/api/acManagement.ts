@@ -67,7 +67,7 @@ export function getAcApDetail(apId: string): Promise<AcApDetail> {
 
 export function getAcApRecentChanges(
   apId: string,
-  kind: 'radio' | 'lldp' | 'optical',
+  kind: 'radio' | 'lldp' | 'optical' | 'connection',
   page = 1,
   pageSize = 10,
   options: { siteId?: string; startTime?: string; endTime?: string; signal?: AbortSignal } = {},
