@@ -136,6 +136,7 @@ def build_v2_unattended_history_export(
     read_history: Callable,
     read_task: Callable,
     read_raw: Callable,
+    collection_id: int | None = None,
 ) -> bytes:
     """Return one complete JSON file, or fail before returning any bytes.
 
@@ -143,6 +144,8 @@ def build_v2_unattended_history_export(
     immutable Facts are read from History and compared with the projection
     of the validated Raw pair; metadata counts alone are not evidence.
     """
+    if collection_id is not None:
+        require_id(collection_id)
     if operation not in _OPERATIONS:
         raise ValueError("当前 V2 无人值守导出仅支持 Heartbeat 和 Syslog")
     start = _utc_ns(from_at)
@@ -162,6 +165,7 @@ def build_v2_unattended_history_export(
         after_observed_at_ns=start,
         before_observed_at_ns=end,
         limit=_MAX_ROWS,
+        collection_id=collection_id,
     )
     if not rows:
         raise LookupError("所选范围没有已提交的 V2 History")
@@ -206,6 +210,7 @@ def build_v2_unattended_history_export(
         "evidence": "V2_TASKS_HISTORY_RAW_FACTS_RECONCILED",
         "site_id": str(site.site_id),
         "operation": operation,
+        **({"collection_id": collection_id} if collection_id is not None else {}),
         "interval": {"from": from_at, "before": before_at, "end_inclusive": False},
         "items": items,
     }

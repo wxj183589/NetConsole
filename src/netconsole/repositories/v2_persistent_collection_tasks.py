@@ -494,7 +494,7 @@ def read_collection_task(site: _ReadOnlySite, task_id: int) -> CollectionTaskSta
 def read_collection_history(
     site: _ReadOnlySite, *, operation: str, device_id: int | None, address_id: int | None,
     after_observed_at_ns: int = 0, before_observed_at_ns: int | None = None, limit: int = 100,
-    after_task_id: int | None = None,
+    after_task_id: int | None = None, collection_id: int | None = None,
 ) -> tuple[CollectionHistoryItem, ...]:
     _require_collection_read_domains(site, "history")
     if operation not in _OPERATIONS:
@@ -506,6 +506,8 @@ def read_collection_history(
         raise ValueError("device History requires an integer device target")
     else:
         device_id, address_id = _positive(device_id, "device_id"), _positive(address_id, "address_id")
+    if collection_id is not None:
+        collection_id = _positive(collection_id, "collection_id")
     if type(after_observed_at_ns) is not int:
         raise ValueError("after_observed_at_ns must be an integer timestamp")
     after_observed_at_ns = _positive(after_observed_at_ns, "after_observed_at_ns") if after_observed_at_ns else 0
@@ -523,6 +525,9 @@ def read_collection_history(
         _verify_collection_schema(db, "history")
         clauses = ["operation=?", "observed_at_ns>=?"]
         args: list[object] = [operation, after_observed_at_ns]
+        if collection_id is not None:
+            clauses.append("session_id=?")
+            args.append(collection_id)
         if operation != "SYSLOG":
             clauses[1:1] = ["device_id=?", "address_id=?"]
             args[1:1] = [device_id, address_id]
