@@ -10,7 +10,8 @@ from sqlite3 import DatabaseError
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 
 from netconsole.application.rail_transit.v2_persistent_heartbeat import (
-    HeartbeatNativeSeal, TrustedHeartbeatNativeRead, TrustedHeartbeatNativeSlot, read_heartbeat_native_slots,
+    HeartbeatNativeSeal, TrustedHeartbeatNativeRead, TrustedHeartbeatNativeSlot,
+    read_heartbeat_native_slot_raw, read_heartbeat_native_slots,
 )
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.core.v2_integer_identity import encode_id, require_id
@@ -180,6 +181,42 @@ class TrustedProductHeartbeatHistoryReader:
                 })
             return tuple(items)
 
+    def read_raw(self, sequence: int) -> tuple[bytes, HeartbeatNativeSeal]:
+        """Cold-verify and return one exact approved Raw-only slot."""
+        if type(sequence) is not int:
+            raise ValueError("exact Heartbeat sequence required")
+        a = self.approval
+        selected = tuple(slot for slot in a.slots if slot.sequence == sequence)
+        if len(selected) != 1:
+            raise PermissionError("Heartbeat Raw sequence is outside the approved selection")
+        identities = a.forbidden_proof_identities()
+        with self.hold_approval() as current, _protected_profile(a.location.directory) as evidence, ExitStack() as held:
+            if current != a or (evidence.volume_id, evidence.file_id) != (a.location.volume_id, a.location.file_id):
+                raise PermissionError("operator Heartbeat History approval changed")
+            consumed_name = f"heartbeat-site-{a.enrollment.site_id}-run-{a.run_id}-consumed.proof"
+            consumed_data, _ = _proof(evidence, a.location.directory / consumed_name, held, identities)
+            if consumed_data != _canonical({
+                **_base(a, "netconsole-v2-product-heartbeat-consumed-proof"),
+                "slots": a.capture_slot_count,
+            }):
+                raise ValueError("Heartbeat consumed proof differs from the approved prior run")
+            approvals = []
+            for approved_slot in a.slots:
+                proof_name = f"heartbeat-{a.capture_launch_id}-{a.run_id}-{approved_slot.sequence}.proof"
+                proof_data, value = _proof(evidence, a.location.directory / proof_name, held, identities)
+                seal = HeartbeatNativeSeal(value.get("raw_sha256"), value.get("receipt_sha256"))
+                approved = TrustedHeartbeatNativeRead(approved_slot, seal)
+                if proof_data != _canonical({
+                    **_base(a, "netconsole-v2-product-heartbeat-slot-proof"),
+                    "sequence": str(approved_slot.sequence), "raw_file_id": approved_slot.raw_file_id,
+                    "receipt_file_id": approved_slot.receipt_file_id,
+                    "raw_sha256": seal.raw_sha256, "receipt_sha256": seal.receipt_sha256,
+                }):
+                    raise ValueError("Heartbeat retained seal differs from the approved slot")
+                approvals.append(approved)
+            selected_approval = next(item for item in approvals if item.slot.sequence == sequence)
+            return read_heartbeat_native_slot_raw(selected_approval, tuple(approvals)), selected_approval.seal
+
     def scope(self) -> tuple[str, int]:
         """Return the currently revalidated prior-run scope for UI discovery."""
         with self.hold_approval() as current:
@@ -240,18 +277,19 @@ def install_persistent_heartbeat_history_route(
         response.headers.update(_NO_STORE)
         return payload
 
-    @app.get(_PATH)
+    @app.get(_PATH, response_model=None)
     def history(
         request: Request, response: Response, site_id: str, launch_id: str, prior_launch_id: str,
-        run_id: str, after_sequence: str | None = None, limit: int = Query(default=16, ge=1, le=_MAX_SLOTS),
-    ) -> dict:
+        run_id: str, after_sequence: str | None = None, sequence: str | None = None,
+        limit: int = Query(default=16, ge=1, le=_MAX_SLOTS),
+    ) -> dict | Response:
         if getattr(request.state, "desktop_session_authenticated", False) is not True:
             raise HTTPException(401, "desktop session required", headers=_NO_STORE)
         if (site_id, launch_id) != (str(enrollment.site_id), audience_launch_id):
             raise HTTPException(409, "persistent V2 Heartbeat History scope changed", headers=_NO_STORE)
         keys = [key for key, _ in request.query_params.multi_items()]
         if len(keys) != len(set(keys)) or set(keys) - {
-            "site_id", "launch_id", "prior_launch_id", "run_id", "after_sequence", "limit",
+            "site_id", "launch_id", "prior_launch_id", "run_id", "after_sequence", "sequence", "limit",
         }:
             raise HTTPException(400, "invalid integer Heartbeat History query", headers=_NO_STORE)
         if reader is None:
@@ -259,6 +297,28 @@ def install_persistent_heartbeat_history_route(
         approved = reader.approval
         if (prior_launch_id, _id(run_id)) != (approved.capture_launch_id, approved.run_id):
             raise HTTPException(403, "operator Heartbeat History approval required", headers=_NO_STORE)
+        if sequence is not None:
+            if set(keys) != {"site_id", "launch_id", "prior_launch_id", "run_id", "sequence"}:
+                raise HTTPException(400, "invalid exact Heartbeat Raw query", headers=_NO_STORE)
+            exact_sequence = _id(sequence)
+            if exact_sequence not in approved.sequences:
+                raise HTTPException(403, "operator Heartbeat History approval required", headers=_NO_STORE)
+            if not lease_active():
+                raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+            try:
+                payload, seal = reader.read_raw(exact_sequence)
+            except PermissionError:
+                raise HTTPException(403, "operator Heartbeat History approval required", headers=_NO_STORE) from None
+            except (OSError, RuntimeError, TypeError, ValueError, DatabaseError):
+                raise HTTPException(503, "persistent V2 Heartbeat Raw unavailable", headers=_NO_STORE) from None
+            if not lease_active():
+                raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+            response.headers.update(_NO_STORE)
+            return Response(payload, media_type="application/octet-stream", headers={
+                **_NO_STORE,
+                "X-NetConsole-Raw-Receipt-SHA256": seal.receipt_sha256,
+                "X-NetConsole-Raw-Payload-SHA256": seal.raw_sha256,
+            })
         after = _id(after_sequence) if after_sequence is not None else 0
         if after != 0 and after not in approved.sequences:
             raise HTTPException(400, "Heartbeat History cursor is outside approved slots", headers=_NO_STORE)

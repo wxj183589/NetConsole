@@ -183,7 +183,7 @@ def _held(slot, *, writer):
         yield site, root, folder, history, held
 
 
-def _cold_project(root, folder, held, slot, seal):
+def _cold_project(root, folder, held, slot, seal, *, include_payload=False):
     raw, raw_id = _pin_raw_object(root, folder / f"{slot.sequence}.raw", held)
     receipt, receipt_id = _pin_raw_object(root, folder / f"{slot.sequence}.receipt", held)
     if (raw_id, receipt_id) != (slot.raw_file_id, slot.receipt_file_id):
@@ -197,7 +197,8 @@ def _cold_project(root, folder, held, slot, seal):
     canonical, actual = _receipt(slot, payload, stamp, timeout)
     if canonical != body or actual != seal:
         raise ValueError("Heartbeat Raw receipt differs from independently retained seal")
-    return _project(slot, payload, stamp, timeout, seal)
+    projection = _project(slot, payload, stamp, timeout, seal)
+    return (projection, payload) if include_payload else projection
 
 
 def _persist_held_heartbeat_slot(
@@ -255,6 +256,45 @@ def read_heartbeat_native_slot(approval):
         with site.transaction_guard():
             expected = _cold_project(root, folder, held, slot, approval.seal)
             return read_native_heartbeat_fact(site, slot.scope()[:2], expected)
+
+
+def read_heartbeat_native_slot_raw(approval, approvals=()):
+    """Return bytes only when the exact independently approved slot still reconciles."""
+    if runtime_mode() is not RuntimeMode.DESKTOP or type(approval) is not TrustedHeartbeatNativeRead:
+        raise PermissionError("Heartbeat Raw requires independent Desktop History approval")
+    slot = approval.slot
+    if type(approvals) is not tuple or not approvals:
+        approvals = (approval,)
+    if any(type(item) is not TrustedHeartbeatNativeRead for item in approvals):
+        raise PermissionError("Heartbeat Raw requires independent Desktop History approvals")
+    if approval not in approvals:
+        raise PermissionError("Heartbeat Raw target is outside the approved History selection")
+    slots = tuple(item.slot for item in approvals)
+    first = slots[0]
+    keys = (
+        "reservation", "run_id", "source_id", "generation_id", "device_id", "address_id", "role", "target",
+        "static_file_id", "history_file_id", "raw_layer_id", "directory_id",
+    )
+    if (
+        tuple(slot.sequence for slot in slots) != tuple(sorted({slot.sequence for slot in slots}))
+        or any(getattr(slot, key) != getattr(first, key) for slot in slots for key in keys)
+    ):
+        raise PermissionError("Heartbeat Raw approvals must share one ordered native run")
+    with _held(slot, writer=False) as (site, root, folder, _history, held):
+        with site.transaction_guard():
+            selection = []
+            payload = None
+            for item in approvals:
+                projected = _cold_project(root, folder, held, item.slot, item.seal, include_payload=item is approval)
+                expected, item_payload = projected if item is approval else (projected, None)
+                selection.append((item.slot.scope()[:2], expected))
+                if item is approval:
+                    payload = item_payload
+            verified = read_native_heartbeat_facts(site, tuple(selection))
+            target_rows = verified[tuple(item.slot for item in approvals).index(slot)]
+            if target_rows != () or payload is None:
+                raise ValueError("Heartbeat Raw differs from its exact approved History projection")
+            return payload
 
 
 def read_heartbeat_native_slots(approvals):
