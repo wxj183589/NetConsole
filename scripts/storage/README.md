@@ -37,3 +37,11 @@
 通过逐站核验的原始报文可供隔离先导验证。`v2_legacy_wmesh_history` 的写入入口只接受持有停止租约的 Workspace TEST 目标、独立批准的单段收据摘要和已登记的 Raw 文件身份。原文与接收时间冷读对账后使用既有 `syslog_facts`，来源为 `LEGACY_WMESH_CONVERSION`，归属为 `UNMAPPED`。先导不写任务、设备目录或当前事实，不授权正式数据写入。证据不全的 Raw 对保留，复跑不会清空或覆盖它。
 
 已登记产品的未关联来源 IP 回放只读取当前受保护 CONTROL 下固定的 `legacy-wmesh-site-<site-id>-run-<run-id>.proof`。该证明由独立批准方提供，必须绑定 CONTROL、目标 DATA 根、History、Raw 目录、原文与收据的文件身份和批准的收据摘要。查询在同一局点核验原始段和已提交事实，页面与剪贴板标记「V1 历史转换」。证明缺失、错误或不同局点的迁移段不能回放。映射查询、任务索引和整站副本保持原契约。产品回放入口只读，未启用正式数据批量迁移。
+
+### V1 MR Raw 逐站对账
+
+离线入口 `reconcile_v1_mr_raw(catalog, source_site=...)` 接受显式源站的 `files/rail_transit/mr_raw_mesh/catalog.sqlite`。源仅限开发 Authority 或 Workspace `_runs` 下的隔离测试站，运行前须停止源写入。工具逐项查询目录索引并核对 MR 相对 Raw 路径两种摘要。缺少目录库时单独报告，无目录索引的文件不在此入口范围。
+
+优先核对 `<safe_folder_name>/raw/<stored_filename>`，仅在该路径缺失时读取同 MR 的 `mesh.sqlite`，用 `source_files.id` 和 `mr_id` 精确查找。存档名称和两种摘要必须与目录库一致，`raw_relative_path` 必须完整等于由旧记录 `log_date` 和存档名称限定的 `raw/YYYY/MM/<stored_filename>`。候选文件大小必须一致。工具不扫描目录，不使用原始文件名、绝对存档路径或相邻局点替补。
+
+原始与解压内容摘要、重复内容、历史解析状态、Raw 可读性以及日志内时间分别保留。日志时间为未指定时区的墙上时钟。日志内未找到时间时保持未知，归档日期和文件时间不用于补齐。工具不创建任务、业务事实、索引或 V2 导入收据。定向测试为 `tests/test_v1_mr_raw_reconciliation.py`。
