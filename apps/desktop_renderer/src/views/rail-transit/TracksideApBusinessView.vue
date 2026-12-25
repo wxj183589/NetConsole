@@ -951,7 +951,26 @@ const nativeLldpError = ref('')
 const nativeCollectionBusy = ref(false)
 const nativeCollectionError = ref('')
 const nativeCollectionStatus = ref('')
+const nativeFitApOpticalUnconfirmedKeys = ref<ReadonlySet<string>>(new Set())
+const nativeFitApOpticalUnconfirmed = computed(() => {
+  const scope = nativeScope.value
+  const row = nativeDetailRow.value
+  const addressId = nativeOpticalAddress.value
+  return !!scope && !!row && !!addressId
+    && nativeFitApOpticalUnconfirmedKeys.value.has([scope.siteId, scope.launchId, row.fit_ap_id, addressId].join(':'))
+})
 const nativeOpticalHistoryRevision = ref(0)
+function nativeFitApOpticalKey(siteId: string, launchId: string, deviceId: string, addressId: string): string {
+  return [siteId, launchId, deviceId, addressId].join(':')
+}
+function markNativeFitApOpticalUnconfirmed(key: string): void {
+  nativeFitApOpticalUnconfirmedKeys.value = new Set([...nativeFitApOpticalUnconfirmedKeys.value, key])
+}
+function clearNativeFitApOpticalUnconfirmed(key: string): void {
+  const next = new Set(nativeFitApOpticalUnconfirmedKeys.value)
+  next.delete(key)
+  nativeFitApOpticalUnconfirmedKeys.value = next
+}
 const nativeApprovedOpticalTargets = computed(() => {
   nativeRuntimeRevision.value
   if (!nativeScope.value) return []
@@ -1203,8 +1222,10 @@ async function recoverNativeFitApOptical() {
   const recovery=getPlatformAdapter().recoverV2NativeCollection
   const row=nativeDetailRow.value, addressId=nativeOpticalAddress.value, key=nativeScopeKey.value
   const revision = nativeRevision
-  if(!recovery||!row||!addressId||!key||nativeCollectionBusy.value||nativeBatchBusy.value||nativeBatchUnconfirmed.value) return
+  const scope=nativeScope.value
+  if(!recovery||!scope||!row||!addressId||!key||nativeCollectionBusy.value||nativeBatchBusy.value||nativeBatchUnconfirmed.value) return
   const deviceId=tracksideApId(row.fit_ap_id)
+  const operationKey=nativeFitApOpticalKey(scope.siteId,scope.launchId,deviceId,addressId)
   const current=()=>revision===nativeRevision&&pageActive.value&&nativeDetailVisible.value&&key===nativeScopeKey.value
     &&String(nativeDetailRow.value?.fit_ap_id)===deviceId&&nativeOpticalAddress.value===addressId
   nativeCollectionBusy.value=true
@@ -1212,6 +1233,7 @@ async function recoverNativeFitApOptical() {
     const result=await recovery({operation:"fit-ap",deviceId,addressId})
     if (!current()) return
     if(result.status==='drained'){
+      clearNativeFitApOpticalUnconfirmed(operationKey)
       nativeCollectionError.value=''
       nativeCollectionStatus.value='原任务资源已确认关闭；原失败记录及原始数据保留，未重新采集。'
       nativeOpticalHistoryRevision.value++
@@ -1222,17 +1244,23 @@ async function recoverNativeFitApOptical() {
 }
 async function collectNativeFitApOptical(): Promise<void> {
   const row = nativeDetailRow.value
+  const scope = nativeScope.value
   const key = nativeScopeKey.value
   const revision = nativeRevision
   const generation = nativeDetailGeneration
   const addressId = nativeOpticalAddress.value
-  if (nativeCollectionBusy.value || nativeOpticalReviewBusy.value || !key || !row || !addressId || !nativeDetail.value
+  if (nativeCollectionBusy.value || nativeOpticalReviewBusy.value || !scope || !key || !row || !addressId || !nativeDetail.value
     || !nativeOpticalAddresses.value.some(address => String(address.address_id) === addressId)
     || nativeDetail.value.controller_id === null || String(nativeDetail.value.controller_id) !== String(row.ac_id)) return
   const isCurrent = () => revision === nativeRevision && generation === nativeDetailGeneration
     && key === nativeScopeKey.value && pageActive.value && nativeDetailVisible.value
     && String(nativeDetailRow.value?.fit_ap_id) === String(row.fit_ap_id) && nativeOpticalAddress.value === addressId
   const deviceId = String(row.fit_ap_id)
+  const operationKey = nativeFitApOpticalKey(scope.siteId, scope.launchId, deviceId, addressId)
+  if (nativeFitApOpticalUnconfirmedKeys.value.has(operationKey)) {
+    nativeCollectionError.value = '原任务尚未确认排空，请先核对原任务；不要重复采集。'
+    return
+  }
   if (!canRequestV2NativeCollection('fit-ap', deviceId, addressId)) {
     nativeCollectionError.value = '当前 AP/地址不在已批准的一次采集范围内。'
     return
@@ -1240,8 +1268,11 @@ async function collectNativeFitApOptical(): Promise<void> {
   nativeCollectionBusy.value = true
   nativeCollectionError.value = ''
   nativeCollectionStatus.value = '正在采集已批准的 AP 地址…'
+  let responseReceived = false
   try {
     const result = await requestV2NativeCollection({ operation: 'fit-ap', deviceId, addressId })
+    responseReceived = true
+    if (result.status === 'unconfirmed') markNativeFitApOpticalUnconfirmed(operationKey)
     if (!isCurrent()) return
     nativeOpticalHistoryRevision.value += 1
     nativeCollectionStatus.value = result.status === 'observed' ? '原始数据已保存，当前事实已发布；正在重新读取。'
@@ -1261,9 +1292,12 @@ async function collectNativeFitApOptical(): Promise<void> {
     }
     await refreshNativeBusinessAfterCollection()
   } catch (cause) {
+    if (!responseReceived) markNativeFitApOpticalUnconfirmed(operationKey)
     if (isCurrent()) {
       nativeCollectionStatus.value = ''
-      nativeCollectionError.value = cause instanceof Error ? cause.message : 'AP 光衰采集失败。'
+      nativeCollectionError.value = nativeFitApOpticalUnconfirmedKeys.value.has(operationKey)
+        ? '采集结果尚未确认，请先核对原任务并确认排空；不要重复采集。'
+        : cause instanceof Error ? cause.message : 'AP 光衰采集失败。'
     }
   } finally {
     if (revision === nativeRevision) nativeCollectionBusy.value = false
@@ -3205,7 +3239,7 @@ onBeforeUnmount(() => {
               <el-option v-for="address in nativeOpticalAddresses" :key="String(address.address_id)" :value="String(address.address_id)" :label="`${address.role === 'PRIMARY' ? '主管理' : '备用'} · ${address.address}`" />
             </el-select>
             <el-button :disabled="!nativeOpticalAddress || nativeOpticalLoading || nativeDetail.controller_id === null" @click="loadNativeOptical()">刷新光衰</el-button>
-            <el-button v-if="nativeOpticalAddress && canRequestV2NativeCollection('fit-ap', String(nativeDetailRow.fit_ap_id), nativeOpticalAddress)" type="primary" :loading="nativeCollectionBusy" :disabled="nativeCollectionBusy || nativeOpticalReviewBusy" @click="collectNativeFitApOptical">采集当前光衰</el-button>
+            <el-button v-if="nativeOpticalAddress && canRequestV2NativeCollection('fit-ap', String(nativeDetailRow.fit_ap_id), nativeOpticalAddress)" type="primary" :loading="nativeCollectionBusy" :disabled="nativeCollectionBusy || nativeOpticalReviewBusy || nativeFitApOpticalUnconfirmed" @click="collectNativeFitApOptical">采集当前光衰</el-button>
             <el-button v-if="nativeRuntimeOptical && nativeOpticalAddress && getPlatformAdapter().recoverV2NativeCollection"
               :disabled="nativeCollectionBusy || nativeBatchBusy || nativeBatchUnconfirmed" @click="recoverNativeFitApOptical">确认原任务排空</el-button>
             <span v-if="nativeDetail.addresses.has_more">当前仅显示首批管理地址。</span>
@@ -3213,6 +3247,7 @@ onBeforeUnmount(() => {
           <p v-if="!nativeOpticalAddresses.length">没有可用管理地址。</p>
           <el-alert v-if="nativeOpticalError" :title="nativeOpticalError" type="warning" :closable="false" />
           <el-alert v-if="nativeCollectionError" :title="nativeCollectionError" type="warning" :closable="false" />
+          <p v-if="nativeFitApOpticalUnconfirmed" role="status">原 AP 与管理地址已锁定。确认原任务排空后，才可再次采集。</p>
           <p v-if="nativeCollectionStatus" role="status">{{ nativeCollectionStatus }}</p>
           <p v-if="nativeOpticalLoading">正在读取已保存的当前光衰…</p>
           <NcDataTable v-if="nativeOpticalPage" table-id="trackside-native-ap-optical" route-key="/rail-transit/trackside-ap-business" :data="nativeOpticalPage.items" :columns="nativeOpticalColumns" :row-key="nativeOpticalRowKey" :show-column-settings="false" :height="240" empty-text="本页无已验证的当前光衰记录" />
