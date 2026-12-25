@@ -10,14 +10,14 @@
 
 | V1 成熟操作 | V2 正式入口与后端 | 存储与证据 | 状态 | 下一项验收 |
 | --- | --- | --- | --- | --- |
-| 组织、设备、地址、端口、配置 | 设备页、ConfigCollectionNativeWorkspace → catalog_writer、config_snapshot | Static 整数身份、配置原件 | PARTIAL | 批量修改和 Excel 往返，重复导入与冲突保护 |
-| AC、FIT-AP、光衰 | 资源页 → ac_resources、fit_ap_resources、fit_ap_optical | Dynamic 资源事实、History 光衰 | PARTIAL | 批量采集后按 AC 回读原始证据及历史 |
-| 交换机、LLDP、轨旁 AP | V2TracksideApBusinessPanel → trackside_ap、switch_ports、switch_lldp | Static 关联、Dynamic 观察、端口证据 | PARTIAL | 无布点查询与导出，缺测和身份冲突保持未知 |
-| MESH、MR、AP 连接 | AcMeshLinkPage、NativeMrArchiveWorkspace → ac_mesh_link、mr_mesh_link、history_index | 原始日志、观测索引 | PARTIAL | 翻页、断链和离线回放，快照不得充当连接事件 |
-| Quick Ping、Heartbeat、无人值守 | GroundNativeEntry → unattended、quick_ping_control、heartbeat | Tasks 终态、采样及归档 | PARTIAL | 新运行取得受信授权后，按本机来源和代次分页检查待确认的 Quick Ping 任务，核验已提交的 History 与原 Raw 后补写 Tasks 终态。缺证或坏证的任务保持原状态，后续页继续检查。没有旧运行关闭证明时，仍由启动器拒绝轮换。其余异常恢复、停止、回放和导出继续验收 |
-| Syslog 收取与历史 | GroundNativeHistoryPlayback → syslog_control、history_index | 原始封段、按地址过滤的事实 | PARTIAL | TCP/UDP 跨启动查询、未解析原文与导出 |
-| 任务中心只读副本历史 | JobCenterView → PersistentTaskHistory | 允许历史读，限制原件操作 | INTEGRATED | Windows 桌面实测副本与正式局点切换 |
-| 车辆通信质量与历史 | GroundNativeCombinedHistory、nativeHistoryQuality | 采样时间、区间与分母 | PARTIAL | 对账站间区间、丢包和缺采，不推算在线率 |
+| 组织、设备、地址、端口、配置 | `DeviceManagementRouteView`、`DeviceArchiveListView`、`ConfigCollectionEntry` → catalog_writer、config_snapshot | Static 整数身份、配置原件 | PARTIAL | 批量修改和 Excel 往返，重复导入与冲突保护 |
+| AC、FIT-AP、光衰 | `WirelessWorkbenchView` → `AcManagementView` → ac_resources、fit_ap_resources、fit_ap_optical | Dynamic 资源事实、History 光衰 | PARTIAL | 批量采集后按 AC 回读原始证据及历史 |
+| 交换机、LLDP、轨旁 AP | `TracksideApBusinessView` 的 V2 模式 → trackside_ap、switch_ports、switch_lldp | Static 关联、Dynamic 观察、端口证据 | PARTIAL | 无布点查询与导出，缺测和身份冲突保持未知 |
+| MESH、MR、AP 连接 | 地面无人值守中的 `AcMeshLinkPage`，车载 MR 归档和无线通信历史中的 `NativeMrArchiveWorkspace` → ac_mesh_link、mr_mesh_link、history_index | 原始日志、观测索引 | PARTIAL | 翻页、断链和离线回放，快照不得充当连接事件 |
+| Quick Ping、Heartbeat、无人值守 | `GroundUnattendedEntry` → `GroundNativeEntry` → unattended、quick_ping_control、heartbeat | Tasks 终态、采样及归档 | PARTIAL | 新运行取得受信授权后，按本机来源和代次分页检查待确认的 Quick Ping 任务，核验已提交的 History 与原 Raw 后补写 Tasks 终态。缺证或坏证的任务保持原状态，后续页继续检查。没有旧运行关闭证明时，仍由启动器拒绝轮换。其余异常恢复、停止、回放和导出继续验收 |
+| Syslog 收取与历史 | `GroundUnattendedEntry` 的 Syslog 页和 `GroundUnattendedReplayView` 的 `GroundNativeHistoryPlayback` → syslog_control、history_index | 原始封段、按地址过滤的事实 | PARTIAL | TCP/UDP 跨启动查询、未解析原文与导出 |
+| 任务中心只读副本历史 | `JobCenterView` → `PersistentTaskHistory` | 允许历史读，限制原件操作 | INTEGRATED | Windows 桌面实测副本与正式局点切换 |
+| 车辆通信质量与历史 | `GroundUnattendedReplayView` → `GroundNativeHistoryPlayback` → `GroundNativeCombinedHistory`、`nativeHistoryQuality` | 采样时间、区间与分母 | PARTIAL | 对账站间区间、丢包和缺采，不推算在线率 |
 | 真实历史逐站导入并在正式页面回读 | 一次性工具与产品查询分开验收 | 四站 Static 转换、设备与 AC 分页核对、探测原文对账、WMESH 隔离导入 | PARTIAL | 完成正式启动及 History 回读，验证中断恢复与局点切换。隔离证据见下节 |
 
 本表长期滚动维护产品阶段 R0–R3，不是发布证书，也不是[原始架构矩阵](V2-ARCHITECTURE-COMPLIANCE-MATRIX.md)的原 R0–R9 路线编号。唯一交付分支为 GitHub nc-v2；main 保留、不合并、不改。既有 [C15 34 项模块清单](C15-module-migration.md#34-项台账)覆盖 M01–M34（KEEP 6、REUSE 13、REFACTOR 13、REPLACE 0、DEPRECATE 2），是旧路径、长期处置及逐模块原验收条件的权威。本表按 ID 连接，不重做 G03 全量审计，只补最新证据、缺口和依赖，迁移决策不是切换授权。
@@ -30,7 +30,7 @@
 - **设备及 AC 管理页面**。用 `10dd5c56d` 构建 Renderer 和 Electron，在真实隐藏窗口中使用 TEST 只读租约。设备页此前在 8 页逐台核对了 298 台设备及其 453 个地址。本次在有 950 条 FIT-AP 关联的局点复验，从 AP 详情返回 AC 列表后保留已浏览的 600 条，续读 950 条顺序一致；仅从首批 100 条开始时，仍能精确搜索第 950 条，从详情返回时保留查询条件。设备页 30 次 API GET，四站 AC 管理 88 次 API GET，AC 管理 22 页逐页同序核对全部 1,633 条关联，在线状态仍为未知。四库字节未改变。链路经过正式 preload、路由、IPC、API 和 SQLite，窗口及租约由测试注入。完整正式启动仍待验收。
 - **设备 CSV 与 AC Excel**。`fcfc46d8` 的真实 Electron 隐藏窗口按四站 TEST 只读租约保存并回读实际文件。设备 CSV 全量 1,931 行，逐条核对 453 个管理地址及主备角色。按已应用的 FIT-AP 筛选分别返回 2、680、950、1 行。导出请求没有未应用的搜索草稿或分页游标，取消未写文件且未增加导出 GET。5 个非空 AC 的 Excel 共 1,633 行，顺序及局点、AC、AP 名称一致，未取证字段留空。沿用 `10dd5c56d` 的 Main/Preload，保存对话框由测试控制，四库字节未改变。原生保存对话框及正式启动仍待验证。
 - **设备详情逐台复验**。用 `3f50fa211` 的 Renderer 和 `10dd5c56d` 的 Main/Preload 在真实隐藏 Electron 窗口逐台打开详情，再按 Esc 关闭。四站 8 页共 298 台旧版设备，名称及 453 个管理地址的主备角色全部匹配，338 次 API GET 均成功，四库摘要不变。站点范围由 TEST 只读租约提供。真实样本没有同一角色配置多个地址的设备，该场景和完整正式启动均未验收。
-- **旧交换机观测与原文引用**。四站同局点观测共 18,035 条。对账中 15,339 条旧盘符引用保持未打开，1,150 条无引用，1,546 条符合精确相对路径约定。独立 SQL 汇总与引用分类一致，离线查询抽查 404 行，结果未披露原文路径或采集批次标识。精确相对引用中，16 条对应 8 个缺失文件，1,530 条对应本机 14 个文件。按 362 页复核共 5,820,491 字节及摘要，只证明本机读取时的内容一致性。未证明观测与这些原文存在历史因果关系，未写入 V2 原生历史。`ab4042eb5` 另以合成反例验证列表和精确读取都拒绝异常字段类型及内嵌 NUL。
+- **旧交换机观测与原文引用**。使用 `ab4042eb5` 在四站复验 18,035 条同局点观测。15,339 条旧盘符引用保持未打开，1,150 条无引用，1,546 条符合精确相对路径约定。独立 SQL 汇总与引用分类一致，离线查询抽查 404 行，结果未披露原文路径或采集批次标识。精确相对引用中，16 条对应 8 个缺失文件，1,530 条对应本机 14 个文件。按 362 页复核共 5,820,491 字节及摘要，只证明本机读取时的内容一致性。未证明观测与这些原文存在历史因果关系，未写入 V2 原生历史。合成反例另验证了列表和精确读取都拒绝异常字段类型及内嵌 NUL。
 - **Quick Ping 与 Heartbeat**。Quick Ping 6,184 条原文完成精确地址对账。Heartbeat 744 条没有可核验的历史地址角色，保留原文。这两类对账均未写入原生 History。
 - **WMESH**。四站隔离 TEST 导入 2,258 条记录，全部保留为 `UNMAPPED`，覆盖 37 段、74 页。独立进程冷读确认原文、来源和纳秒时间一致，幂等重放未修改 History。去敏报告摘要为 `8a0a22964510d241ea7ce73bafba2482bb82f305fd1236f090b7e798d2678b54`。未验证正式 CONTROL 运行及正式 GUI。
 
