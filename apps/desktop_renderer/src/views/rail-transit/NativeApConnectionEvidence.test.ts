@@ -32,10 +32,15 @@ const header={model:'netconsole-v2-ap-connection-events',schema_version:1,site_i
   coverage:'COMMITTED_MAPPED_CLOSED_SYSLOG_ROWS_ONLY_RAW_ONLY_UNMAPPED_OR_MISSING_NOT_ENUMERATED',projection:'REPORTED_WMESH_EVENTS_ONLY_NOT_CONNECTION_STATE',
   cursor_scope:'SCANNED_MAPPED_SYSLOG_ROWS_NOT_RETURNED_EVENTS',scan_limit:32}
 const stubs={ElButton:{props:['disabled'],template:'<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>'}}
-it('shows exact reported event/partial evidence after empty scan page, then verifies one actual raw packet and copies lossless bytes',async()=>{
+it.each(['NATIVE_CAPTURE','MACHINE_RETURN'] as const)('verifies and copies one %s raw packet from the selected scan page',async(origin)=>{
   const sha=hex(await crypto.subtle.digest('SHA-256',rawBytes))
   const cursor={received_ns:received,session_id:3,raw_stream_id:4,sequence:33}
   const rows=[row(sha),row(sha,true)]
+  if(origin==='MACHINE_RETURN'){
+    Object.assign(rows[0]!,{origin,raw_session_id:32,raw_stream_id:32,run_id:32,segment_id:1,
+      raw_locator:'machine-transfer/0123456789abcdef-31.raw',source_catalog_name:'回传采集机'})
+    rows[1]!.received_ns=String(BigInt(received)+1n)
+  }
   let tampered=false,late=false,finish!:()=>void,oldSignal:AbortSignal|undefined
   m.api.mockImplementation(async (path:string,options:RequestInit)=>{
     const q=new URL(path,'http://localhost').searchParams
@@ -52,8 +57,11 @@ it('shows exact reported event/partial evidence after empty scan page, then veri
   vi.stubGlobal('fetch',vi.fn(async(input:RequestInfo|URL)=>{
     const q=new URL(String(input)).searchParams
     expect(q.get('after_sequence')).toBe('33')
-    expect(q.get('raw_task_id')).toBe('31');expect(q.get('raw_task_session_id')).toBe('32');expect(q.get('raw_session_id')).toBe('3')
-    expect(q.get('raw_stream_id')).toBe('4');expect(q.get('raw_sequence')).toBe('34');expect(q.get('source_id')).toBe('1');expect(q.get('generation_id')).toBe('2')
+    expect(q.get('raw_origin')).toBe(origin==='MACHINE_RETURN'?origin:null)
+    expect(q.get('raw_task_id')).toBe('31');expect(q.get('raw_task_session_id')).toBe('32')
+    expect(q.get('raw_session_id')).toBe(origin==='MACHINE_RETURN'?'32':'3')
+    expect(q.get('raw_stream_id')).toBe(origin==='MACHINE_RETURN'?'32':'4')
+    expect(q.get('raw_sequence')).toBe('34');expect(q.get('source_id')).toBe('1');expect(q.get('generation_id')).toBe('2')
     expect(q.get('raw_sha256')).toBe(sha);expect(q.get('segment_receipt_sha256')).toBe('b'.repeat(64))
     const data=rawBytes.slice();if(tampered)data[0]^=1
     return new Response(data,{headers:{'cache-control':'no-store','content-type':'application/octet-stream','x-netconsole-raw-payload-sha256':sha,
@@ -72,6 +80,7 @@ it('shows exact reported event/partial evidence after empty scan page, then veri
     expect(wrapper.text()).toContain('AP 身份未确认')
     expect(wrapper.text()).toContain('采集时地址角色未核证')
     expect(wrapper.text()).toContain('Dec 24 08:00:00')
+    expect(wrapper.text()).toContain(origin==='MACHINE_RETURN'?'已有回传记录':'本机原生采集')
     await wrapper.findAll('[data-testid="ap-connection-raw-read"]')[0].trigger('click');await flushPromises()
     await vi.waitFor(()=>expect(wrapper.text()).toContain('原始字节'))
     expect(wrapper.text()).toContain('MR WMESH/5/MESH_ACTIVELINK_SWITCH: original')

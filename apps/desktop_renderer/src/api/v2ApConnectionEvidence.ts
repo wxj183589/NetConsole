@@ -98,10 +98,10 @@ export async function readApConnectionEvents(target:MrHistoryTarget,options:{aft
     throw Error('AP 连接事件分页游标无效')
   return page
 }
-export async function readNativeApConnectionRaw(target:MrHistoryTarget,row:ApConnectionEvent,options:{after?:ApConnectionCursor;signal:AbortSignal}){
+export async function readApConnectionRaw(target:MrHistoryTarget,row:ApConnectionEvent,options:{after?:ApConnectionCursor;signal:AbortSignal}){
   const {q,from,before}=query(target,options.after)
   validateRow(row,target,from,before)
-  if(row.origin!=='NATIVE_CAPTURE')throw Error('当前仅提供本机事件原始报文定位')
+  if(row.origin==='MACHINE_RETURN')q.set('raw_origin',row.origin)
   Object.entries({source_id:row.source_id,generation_id:row.generation_id,raw_task_id:row.task_id,raw_task_session_id:row.task_session_id,
     raw_session_id:row.raw_session_id,raw_stream_id:row.raw_stream_id,raw_sequence:row.sequence,raw_sha256:row.raw_sha256,
     segment_receipt_sha256:row.segment_receipt_sha256}).forEach(([key,value])=>q.set(key,String(value)))

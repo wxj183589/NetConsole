@@ -93,6 +93,29 @@ def test_actual_peer_ledger_page(monkeypatch,tmp_path,enrolled):
         assert all(item["origin"]=="MACHINE_RETURN" and item["raw_sha256"]==sha256(data).hexdigest()
                    and item["ap_identity_state"]=="UNKNOWN" for item in expected["items"])
         assert len({item["raw_locator"] for item in expected["items"]})==segment_count
+        selected = expected["items"][1]
+        raw_query = q | {
+            "source_id": str(selected["source_id"]), "generation_id": str(selected["generation_id"]),
+            "raw_origin": "MACHINE_RETURN", "raw_task_id": str(selected["task_id"]),
+            "raw_task_session_id": str(selected["task_session_id"]), "raw_session_id": str(selected["raw_session_id"]),
+            "raw_stream_id": str(selected["raw_stream_id"]), "raw_sequence": str(selected["sequence"]),
+            "raw_sha256": selected["raw_sha256"], "segment_receipt_sha256": selected["segment_receipt_sha256"],
+        }
+        verified = client.get(ap_path, params=raw_query, headers=headers)
+        assert verified.status_code == 200 and verified.content == data
+        assert verified.headers["content-type"] == "application/octet-stream"
+        assert verified.headers["cache-control"] == "no-store"
+        assert verified.headers["x-netconsole-raw-payload-sha256"] == selected["raw_sha256"]
+        assert verified.headers["x-netconsole-raw-receipt-sha256"] == selected["segment_receipt_sha256"]
+        assert client.get(ap_path, params=raw_query).status_code == 401
+        assert client.get(ap_path, params=q | {"raw_origin": "MACHINE_RETURN"}, headers=headers).status_code == 400
+        assert client.get(ap_path, params=raw_query | {"raw_origin": "UNKNOWN"}, headers=headers).status_code == 400
+        assert client.get(ap_path, params={k: v for k, v in raw_query.items() if k != "raw_origin"},
+                          headers=headers).status_code == 403
+        for wrong in ({"raw_origin": "NATIVE_CAPTURE"}, {"raw_task_id": str(expected["items"][0]["task_id"])},
+                      {"generation_id": str(gen + 1)}, {"raw_sha256": "0" * 64},
+                      {"segment_receipt_sha256": "0" * 64}):
+            assert client.get(ap_path, params=raw_query | wrong, headers=headers).status_code == 403
         actual_reader=transfer.read_imported_syslog_segment
 
         # Distinct segments are still independently verified; a changed ledger
@@ -120,6 +143,8 @@ def test_actual_peer_ledger_page(monkeypatch,tmp_path,enrolled):
         try:
             rejected = client.get(ap_path, params=q, headers=headers)
             assert rejected.status_code in (403, 503) and "items" not in rejected.json()
+            replay_rejected = client.get(ap_path, params=raw_query, headers=headers)
+            assert replay_rejected.status_code in (403, 503) and replay_rejected.content != data
         finally:
             target_raw.write_bytes(original_raw)
 

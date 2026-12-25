@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import {computed,onBeforeUnmount,ref,watch} from 'vue'
-import {readApConnectionEvents,readNativeApConnectionRaw,type ApConnectionCursor,type ApConnectionEvent} from '../../api/v2ApConnectionEvidence'
+import {readApConnectionEvents,readApConnectionRaw,type ApConnectionCursor,type ApConnectionEvent} from '../../api/v2ApConnectionEvidence'
 import type {MrHistoryTarget} from '../../api/v2NativeMrHistory'
 import {getPlatformAdapter} from '../../platform/runtime'
 import {t} from '../../i18n/runtime'
@@ -54,13 +54,13 @@ async function load(direction:'first'|'next'|'previous'='first'){
   }finally{if(request===controller)loading.value=false}
 }
 async function readRaw(row:ApConnectionEvent){
-  if(loading.value||!visibleRows.value.includes(row)||row.origin!=='NATIVE_CAPTURE')return
+  if(loading.value||!visibleRows.value.includes(row))return
   clearRaw()
   const k=scopeKey(),current=epoch,selectedRows=rows.value
   const controller=rawRequest=new AbortController()
   rawLoading.value=true
   try{
-    const bytes=await readNativeApConnectionRaw(props.target,row,{after:starts[page.value-1],signal:controller.signal})
+    const bytes=await readApConnectionRaw(props.target,row,{after:starts[page.value-1],signal:controller.signal})
     if(current!==epoch||scopeKey()!==k||rawRequest!==controller||controller.signal.aborted||rows.value!==selectedRows)return
     let binary=''
     for(let offset=0;offset<bytes.length;offset+=8192)binary+=String.fromCharCode(...bytes.subarray(offset,offset+8192))
@@ -119,7 +119,7 @@ onBeforeUnmount(reset)
           <p>任务 {{row.task_id}} / 任务会话 {{row.task_session_id}} · Raw 会话 {{row.raw_session_id}} / 流 {{row.raw_stream_id}} / 序号 {{row.sequence}}</p>
           <p>原始位置 {{row.raw_locator}}；报文字节数 {{row.raw_bytes}}</p>
           <p>报文 SHA-256：{{row.raw_sha256}}；分段收据：{{row.segment_receipt_sha256}}</p>
-          <el-button v-if="row.origin==='NATIVE_CAPTURE'" data-testid="ap-connection-raw-read" :disabled="loading||rawLoading" @click="readRaw(row)">读取此条核证原始报文</el-button>
+          <el-button data-testid="ap-connection-raw-read" :disabled="loading||rawLoading" @click="readRaw(row)">读取此条核证原始报文</el-button>
           <p v-if="raw?.key===rowKey(row)" role="status">完整原始字节 {{raw.length}} · SHA-256 及收据已核证。以下为 UTF-8 解码预览，不替代原始字节。</p>
           <pre v-if="raw?.key===rowKey(row)" class="ap-event-raw">{{raw.text}}</pre>
           <el-button v-if="raw?.key===rowKey(row)" data-testid="ap-connection-raw-copy" @click="copyRaw(row)">复制完整原始字节（Base64）</el-button>

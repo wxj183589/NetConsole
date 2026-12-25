@@ -22,6 +22,7 @@ _FIELDS = {
     "generation_id", "received_from_ns", "received_before_ns", "after_received_ns",
     "after_session_id", "after_raw_stream_id", "after_sequence", "scan_limit",
     "raw_task_id","raw_task_session_id","raw_session_id","raw_stream_id","raw_sequence","raw_sha256","segment_receipt_sha256",
+    "raw_origin",
 }
 
 
@@ -54,6 +55,7 @@ def install_ap_connection_history(app, runtime, *, lease_active):
         raw_task_id: str | None = None, raw_task_session_id: str | None = None,
         raw_session_id: str | None = None, raw_stream_id: str | None = None, raw_sequence: str | None = None,
         raw_sha256: str | None = None, segment_receipt_sha256: str | None = None,
+        raw_origin: str | None = None,
     ):
         response.headers.update(_NO_STORE)
         if getattr(request.state, "desktop_session_authenticated", False) is not True:
@@ -88,6 +90,9 @@ def install_ap_connection_history(app, runtime, *, lease_active):
                 raw_selection=(*map(_number,selection[:5]),*selection[5:])
             else:
                 raw_selection=None
+            if raw_origin is not None and (raw_selection is None or raw_origin not in {"NATIVE_CAPTURE", "MACHINE_RETURN"}):
+                raise ValueError("valid Raw origin requires an exact Raw selection")
+            selected_origin=raw_origin or "NATIVE_CAPTURE"
 
         except (TypeError, ValueError):
             raise HTTPException(400, "invalid AP connection History query", headers=_NO_STORE) from None
@@ -120,7 +125,7 @@ def install_ap_connection_history(app, runtime, *, lease_active):
                     if item is not None:
                         items.append(item)
                         item_sources.append(evidence_source)
-                        if raw_selection is not None and item["origin"]=="NATIVE_CAPTURE" and (
+                        if raw_selection is not None and item["origin"]==selected_origin and (
                             int(item["task_id"]),int(item["task_session_id"]),int(item["raw_session_id"]),
                             int(item["raw_stream_id"]),int(item["sequence"]),item["raw_sha256"],item["segment_receipt_sha256"],
                         )==raw_selection:
@@ -128,7 +133,7 @@ def install_ap_connection_history(app, runtime, *, lease_active):
                                 raise ValueError("duplicate exact Raw event evidence")
                             selected_payload=original[0]
                 if raw_selection is not None and selected_payload is None:
-                    raise PermissionError("selected Raw event is not in the verified native page")
+                    raise PermissionError("selected Raw event is not in the verified page for the requested origin")
 
                 labels = read_registered_source_names(site, tuple(item_sources))
                 for item, key in zip(items, item_sources, strict=True):
