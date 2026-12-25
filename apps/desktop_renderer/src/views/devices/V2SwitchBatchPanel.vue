@@ -22,6 +22,7 @@ const message = ref('')
 const result = ref<V2SwitchBatchResult>()
 const historyTarget = ref<V2SwitchBatchItemResult>()
 const recoveryKey = ref('')
+let generation = 0
 
 const switchRows = computed(() => props.rows.filter(row => row.kind === 'switch' && row.state !== '已退役'))
 const canStart = computed(() => getRuntimeConfig().v2SwitchBatch === true && selectedRows().length > 0 && state.value !== 'loading')
@@ -32,6 +33,15 @@ watch(switchRows, rows => {
   if (next.length !== selectedIds.value.length) selectedIds.value = next
 })
 
+watch(() => [props.siteId, props.launchId], () => {
+  generation++
+  selectedIds.value = []
+  state.value = 'idle'
+  result.value = undefined
+  historyTarget.value = undefined
+  message.value = ''
+})
+
 function selectedRows(): SwitchRow[] {
   const ids = new Set(selectedIds.value)
   return switchRows.value.filter(row => ids.has(row.device_id))
@@ -39,6 +49,7 @@ function selectedRows(): SwitchRow[] {
 
 async function start(): Promise<void> {
   if (!canStart.value) return
+  const stamp = generation
   state.value = 'loading'
   message.value = ''
   result.value = undefined
@@ -47,6 +58,7 @@ async function start(): Promise<void> {
     // Only catalog detail resolution happens here. Collection itself is one
     // batch bridge call; Renderer never invokes one collection per row.
     const details = await Promise.all(selectedRows().map(row => getIntegerCatalogDevice(props.siteId, row.device_id)))
+    if (stamp !== generation) return
     const targets: V2SwitchBatchTarget[] = details.map(detail => {
       if (String(detail.site_id) !== props.siteId || detail.launch_id !== props.launchId || detail.device.kind !== 'switch') {
         throw new Error('交换机批量范围与当前局点不一致')
@@ -60,6 +72,7 @@ async function start(): Promise<void> {
       }
     })
     const current = await startSwitchBatch({ operation: operation.value, targets })
+    if (stamp !== generation) return
     result.value = current
     state.value = current.status
     historyTarget.value = current.items.find(item => item.status === 'observed' || item.status === 'raw_only')
@@ -74,6 +87,7 @@ async function start(): Promise<void> {
           ? '批量采集存在未确认目标，禁止自动重试，请先按目标恢复并核对任务历史。'
           : '批量采集未完成，未自动重试。'
   } catch (cause) {
+    if (stamp !== generation) return
     state.value = 'failed'
     message.value = cause instanceof Error ? cause.message : '交换机批量采集失败'
   }

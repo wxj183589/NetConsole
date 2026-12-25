@@ -145,3 +145,20 @@ it('drops selections removed by a catalog refresh before allowing a new batch', 
   expect(wrapper.findAll('select[aria-label="选择交换机"] option:checked')).toHaveLength(0)
   expect(mocks.start).not.toHaveBeenCalled()
 })
+
+it('drops an old batch response after the active site changes while resolving details', async () => {
+  let finish!: (value: ReturnType<typeof detail>) => void
+  mocks.getDetail.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+  const wrapper = mount(Panel, { props, global: { stubs: { V2CollectionHistoryPanel: HistoryStub } } })
+
+  await wrapper.get('select[aria-label="选择交换机"]').setValue(['11'])
+  await wrapper.get('button').trigger('click')
+  await wrapper.setProps({ siteId: '10', launchId: 'b'.repeat(32), rows: [{ device_id: '21', name: 'New switch', kind: 'switch', state: '当前' }] })
+  finish(detail('11', '21', 'PRIMARY', '192.0.2.11'))
+  await flushPromises()
+
+  expect(mocks.start).not.toHaveBeenCalled()
+  expect(wrapper.text()).not.toContain('Switch 11')
+  expect(wrapper.text()).not.toContain('采集失败')
+  expect(wrapper.get('button').text()).toContain('开始交换机批量采集')
+})
