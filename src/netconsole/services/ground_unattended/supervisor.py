@@ -1149,7 +1149,10 @@ class GroundUnattendedSupervisor:
                 requested_by="profile",
                 previous_state=str(run.get("state") or ""),
                 next_state="STOPPING",
-                run_state="STOPPING",
+            )
+            self.repository.update_run(
+                str(run["run_id"]),
+                state="STOPPING",
                 requested_action="disabled",
             )
         else:
@@ -1161,7 +1164,10 @@ class GroundUnattendedSupervisor:
                 requested_by="supervisor_recovery",
                 previous_state=str(run.get("state") or ""),
                 next_state="FINALIZING",
-                run_state="FINALIZING",
+            )
+            self.repository.update_run(
+                str(run["run_id"]),
+                state="FINALIZING",
                 requested_action="restart_after_window",
             )
 
@@ -1342,21 +1348,20 @@ class GroundUnattendedSupervisor:
                 and isinstance(stop_failures, list)
             ):
                 # An interrupted terminal operation update must not erase an
-                # exact, already recorded resource stop failure. Require agreement
+                # exact, already recorded Syslog failure. Require agreement
                 # between the same run's end record and finalization receipt.
                 code, reason = run.get("error_code"), run.get("error_message")
                 if (
-                    type(code) is str
+                    type(code) is str and code in {
+                        "SYSLOG_RAW_INCOMPLETE",
+                        "SYSLOG_PROJECTION_DEFERRED",
+                        "SYSLOG_INGRESS_RECOVERY_REQUIRED",
+                    }
                     and type(reason) is str and bool(reason.strip())
                     and any(
-                        isinstance(item, dict)
+                        isinstance(item, dict) and item.get("component") == "syslog"
+                        and item.get("state") == "FAILED"
                         and item.get("code") == code and item.get("message") == reason
-                        and (item.get("component"), item.get("state"), code) in (
-                            ("syslog", "FAILED", "SYSLOG_RAW_INCOMPLETE"),
-                            ("syslog", "FAILED", "SYSLOG_PROJECTION_DEFERRED"),
-                            ("syslog", "FAILED", "SYSLOG_INGRESS_RECOVERY_REQUIRED"),
-                            ("ac_resident_poller", "TIMED_OUT", "AC_POLLER_STOP_TIMEOUT"),
-                        )
                         for item in stop_failures
                     )
                 ):
@@ -1465,8 +1470,9 @@ class GroundUnattendedSupervisor:
                     requested_by="profile",
                     previous_state=str(run.get("state") or ""),
                     next_state="STOPPING",
-                    run_state="STOPPING",
-                    requested_action="disabled",
+                )
+                self.repository.update_run(
+                    str(run["run_id"]), state="STOPPING", requested_action="disabled"
                 )
             return
 
@@ -1518,8 +1524,9 @@ class GroundUnattendedSupervisor:
                 requested_by="schedule",
                 previous_state=str(run.get("state") or ""),
                 next_state="STOPPING",
-                run_state="STOPPING",
-                requested_action="window_end",
+            )
+            self.repository.update_run(
+                str(run["run_id"]), state="STOPPING", requested_action="window_end"
             )
             return
 
@@ -2839,9 +2846,6 @@ class GroundUnattendedSupervisor:
                 previous_state=str(run.get("state") or ""),
                 next_state="FINALIZING",
             )
-        # The durable operation can win the stop slot after this tick read the
-        # run. Use its mode for finalization, including during startup recovery.
-        archive = operation["operation_type"] == "STOP_AND_ARCHIVE"
         operation_id = str(operation["operation_id"])
         component_failures: list[dict[str, Any]] = [
             dict(item)

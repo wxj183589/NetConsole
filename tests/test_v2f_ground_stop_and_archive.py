@@ -328,60 +328,6 @@ def test_overlapping_stop_modes_report_the_durable_existing_mode(legacy, archive
         assert "archive_outcome" not in terminal.json() and repo.list_archives() == []
 
 
-@pytest.mark.parametrize("automatic_archive", [False, True], ids=["profile-disabled", "schedule-end"])
-@pytest.mark.parametrize("recovering", [False, True], ids=["live-tick", "startup-recovery"])
-def test_automatic_stop_preserves_user_stop_mode(legacy, monkeypatch, automatic_archive, recovering):
-    paths, _, repo, supervisor, client = legacy
-    run = _start(client, supervisor)
-    run_id = run["run_id"]
-    _inject(supervisor.syslog_receiver, _FIRST)
-    _wait(lambda: supervisor.syslog_receiver.health_snapshot()["written"] == 1)
-    if automatic_archive:
-        monkeypatch.setattr(supervisor, "_run_schedule_is_active", lambda *_: False)
-    else:
-        repo.save_profile(repo.get_profile().model_copy(update={"enabled": False}))
-
-    # The HTTP handler commits before it notifies the supervisor. Leave that
-    # notification undelivered while the supervisor consumes the durable row.
-    queued = []
-    monkeypatch.setattr(supervisor, "request", lambda *args, **kwargs: queued.append((args, kwargs)))
-    original_ensure = supervisor._ensure_stop_operation
-    accepted = []
-    route = "stop" if automatic_archive else "stop-and-archive"
-
-    def accept_user_stop_then_resume(*args, **kwargs):
-        if not accepted:
-            assert kwargs["archive"] is automatic_archive
-            response = client.post(f"{_ROOT}/{route}", json={"expected_site_id": _SITE, "expected_run_id": run_id})
-            assert response.status_code == 202, response.text
-            accepted.append(response.json()["operation_id"])
-        return original_ensure(*args, **kwargs)
-
-    monkeypatch.setattr(supervisor, "_ensure_stop_operation", accept_user_stop_then_resume)
-    if recovering:
-        supervisor._recover_on_start()
-    else:
-        supervisor._tick()
-    [operation_id] = accepted
-    assert queued == [(('stop',), {"archive": not automatic_archive, "operation_id": operation_id})]
-    assert repo.get_run(run_id)["requested_action"] == ("stop" if automatic_archive else "stop_and_archive")
-    supervisor._tick()
-
-    receipt = client.get(f"{_ROOT}/operations/{operation_id}").json()
-    assert receipt["operation_state"] == "COMPLETED"
-    assert len(repo.list_operations(run_id=run_id)) == 1
-    if automatic_archive:
-        assert receipt["operation_type"] == "STOP"
-        assert "archive_outcome" not in receipt and repo.list_archives() == []
-        assert _active_raw(repo, run_id)
-    else:
-        assert receipt["operation_type"] == "STOP_AND_ARCHIVE"
-        assert receipt["archive_outcome"] == {"kind": "READY"}
-        [archive] = repo.list_archives()
-        artifact = paths.ground_unattended_root(_SITE) / archive["relative_path"]
-        assert sha256(artifact.read_bytes()).hexdigest() == archive["sha256"]
-
-
 @pytest.mark.parametrize("stale_route", ["stop", "stop-and-archive"])
 def test_delayed_stop_does_not_reopen_a_run_that_finished_archiving(legacy, monkeypatch, stale_route):
     paths, _, repo, supervisor, client = legacy
@@ -920,16 +866,15 @@ def test_managed_dual_stop_during_lifespan_exit_retains_only_confirmed_raw(manag
         sinks["syslog"].verify_seal()
 
 
-@pytest.mark.parametrize("archive, ac_failed_to_drain", [(False, False), (False, True), (True, True)])
-def test_cold_recovery_between_run_end_and_stop_receipt_keeps_drain_result(
-    legacy, monkeypatch, archive, ac_failed_to_drain,
+@pytest.mark.parametrize("ac_failed_to_drain", [False, True])
+def test_cold_recovery_between_run_end_and_normal_stop_receipt_keeps_drain_result(
+    legacy, monkeypatch, ac_failed_to_drain,
 ):
     paths, _, repo, supervisor, client = legacy
     run_id = _start(client, supervisor)["run_id"]
     _inject(supervisor.syslog_receiver, _FIRST)
     _wait(lambda: supervisor.syslog_receiver.health_snapshot()["written"] == 1)
-    route = "stop-and-archive" if archive else "stop"
-    operation = client.post(f"{_ROOT}/{route}", json={"expected_site_id": _SITE, "expected_run_id": run_id})
+    operation = client.post(_ROOT + "/stop", json={"expected_site_id": _SITE, "expected_run_id": run_id})
     assert operation.status_code == 202, operation.text
     operation_id = operation.json()["operation_id"]
     update = repo.update_operation
@@ -970,9 +915,6 @@ def test_cold_recovery_between_run_end_and_stop_receipt_keeps_drain_result(
         recovered = lookup.json()
         assert recovered["operation_state"] == ("FAILED" if ac_failed_to_drain else "COMPLETED")
         assert recovered["failure_code"] == (durable_run["error_code"] if ac_failed_to_drain else "")
-        if archive:
-            assert recovered["failure_reason"] == durable_run["error_message"]
-            assert cold_repo.list_archives() == []
         assert recovered["result_summary"]["stop_failures"] == failures
         assert _active_raw(cold_repo, run_id) == before
         assert cold_repo.get_run(run_id) == durable_run
