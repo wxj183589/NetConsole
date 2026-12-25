@@ -13,6 +13,11 @@ from netconsole.core.v2_integer_identity import decode_id, require_id
 from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
 
 
+_MAX_SEGMENT_BYTES = 16 * 1024 * 1024
+_MAX_SEGMENT_ROWS = 20_000
+_MAX_LINE_BYTES = 128 * 1024
+
+
 class ReconciledStatic(Protocol):
     @property
     def source_site(self) -> str: ...
@@ -328,13 +333,14 @@ def verify_segment(raw: bytes, selection: SegmentSelection, static: ReconciledSt
 
     Supply the separately approved segment pins and D's reconciled Static
     object. This returns historical JSON rows in memory for offline replay.
+    A complete segment may contain up to 16 MiB and 20,000 rows.
     It opens no databases and grants no permission to write native History.
     """
     if (type(selection) is not SegmentSelection or selection.profile not in ("QUICK_PING", "HEARTBEAT")
             or type(selection.source_site) is not str or not selection.source_site
             or type(selection.legacy_run) is not str or not selection.legacy_run
-            or type(selection.byte_length) is not int or not 1 <= selection.byte_length <= 8 * 1024 * 1024
-            or type(selection.row_count) is not int or not 1 <= selection.row_count <= 10_000
+            or type(selection.byte_length) is not int or not 1 <= selection.byte_length <= _MAX_SEGMENT_BYTES
+            or type(selection.row_count) is not int or not 1 <= selection.row_count <= _MAX_SEGMENT_ROWS
             or type(raw) is not bytes or len(raw) != selection.byte_length or sha256(raw).hexdigest() != selection.sha256
             or not raw.endswith(b"\n") or raw.count(b"\n") != selection.row_count):
         raise ValueError("historical segment differs from its approved profile or complete bytes")
@@ -348,12 +354,15 @@ def verify_segment(raw: bytes, selection: SegmentSelection, static: ReconciledSt
         addresses.setdefault(key, []).append(decode_id(row["address_id"]))
 
     keys, rows, offset = set(), [], 0
-    for ordinal, payload in enumerate(raw.split(b"\n")[:-1], 1):
-        line = raw[offset:offset + len(payload) + 1]
+    # The preflight fixed the exact LF count. Walk those boundaries without
+    # holding a second collection of copied line payloads.
+    for ordinal in range(1, selection.row_count + 1):
+        end = raw.index(b"\n", offset) + 1
         try:
-            if len(line) > 128 * 1024:
+            if end - offset > _MAX_LINE_BYTES:
                 raise ValueError("historical probe line exceeds the byte limit")
-            value = json.loads(payload.decode("utf-8"), object_pairs_hook=_unique_fields, parse_constant=_reject_constant)
+            line = raw[offset:end]
+            value = json.loads(line.decode("utf-8"), object_pairs_hook=_unique_fields, parse_constant=_reject_constant)
             key, target, clock, sequence, identifier, old_id, role, ok, rtt, warmup = _fields(value, selection)
             if key in keys:
                 raise ValueError("duplicate or ambiguous probe coordinate")
@@ -378,5 +387,5 @@ def verify_segment(raw: bytes, selection: SegmentSelection, static: ReconciledSt
         rows.append(HistoricalProbe(ordinal, offset, line, sequence, clock, utc, target, role,
                                     device if mismatch is None else None, exact[0] if mismatch is None else None,
                                     mismatch, ok, rtt, warmup))
-        offset += len(line)
+        offset = end
     return VerifiedSegment(selection, static.target_site, digest, static.source_sha256, tuple(rows))

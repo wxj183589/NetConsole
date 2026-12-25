@@ -280,3 +280,52 @@ def test_unbound_replay_returns_a_744_row_segment_without_gaps_or_binding(scope)
     assert {row.binding_mismatch for row in recovered} == {"HISTORICAL_ADDRESS_ROLE_MISSING"}
     assert segment.report()["address_bound"] == 0
     assert not segment.report()["native_history_written"]
+
+
+def _large_quick_segment(byte_length, row_count):
+    line_size, remainder = divmod(byte_length, row_count)
+    raw = b"".join(
+        json.dumps(_quick(seq=seq, role=None)).encode().ljust(line_size + (seq < remainder) - 2) + b"\r\n"
+        for seq in range(row_count)
+    )
+    assert len(raw) == byte_length
+    return raw, SegmentSelection("QUICK_PING", "old-site", "old-run", sha256(raw).hexdigest(), byte_length, row_count)
+
+
+def test_verify_complete_segment_at_byte_and_row_limits(scope):
+    raw, approved = _large_quick_segment(16 * 1024 * 1024, 20_000)
+    segment = verify_segment(raw, approved, *scope)
+    assert len(segment.rows) == 20_000
+    reconstructed = sha256()
+    offset = 0
+    for ordinal, row in enumerate(segment.rows, 1):
+        assert (row.ordinal, row.offset, row.sequence) == (ordinal, offset, ordinal - 1)
+        assert row.mismatch == "HISTORICAL_ADDRESS_ROLE_MISSING"
+        assert row.device_id is row.address_id is None
+        reconstructed.update(row.original_line)
+        offset += len(row.original_line)
+    assert offset == len(raw) and reconstructed.hexdigest() == approved.sha256
+    assert segment.report()["address_bound"] == 0
+    assert not segment.report()["native_history_written"]
+
+    # A fully pinned input with a duplicate in its last row must still fail.
+    offset = segment.rows[-1].offset
+    duplicate = raw[:offset] + raw[offset:].replace(b'"seq": 19999', b'"seq": 19998')
+    with pytest.raises(ValueError, match="ordinal 20000"):
+        verify_segment(duplicate, replace(approved, sha256=sha256(duplicate).hexdigest()), *scope)
+
+
+@pytest.mark.parametrize(("byte_length", "row_count"), [
+    (16 * 1024 * 1024 + 1, 20_000),
+    (16 * 1024 * 1024, 20_001),
+])
+def test_verify_rejects_fully_pinned_segment_beyond_each_limit(scope, byte_length, row_count):
+    raw, approved = _large_quick_segment(byte_length, row_count)
+    with pytest.raises(ValueError, match="complete bytes"):
+        verify_segment(raw, approved, *scope)
+
+
+def test_verify_rejects_oversized_line_even_inside_new_segment_limits(scope):
+    raw, approved = _large_quick_segment(128 * 1024 + 1, 1)
+    with pytest.raises(ValueError, match="ordinal 1"):
+        verify_segment(raw, approved, *scope)
