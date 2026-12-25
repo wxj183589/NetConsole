@@ -59,7 +59,7 @@ def _append_business(sheet, row):
 
 def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=None, station_id=None,
                                organization_id=None, include_descendants=False, selected_ids=(),
-                               optical_state=None, association_state=None, planning_state=None, _verify_optical=None, _verify_ports=None) -> TracksideApWorkbook:
+                               optical_state=None, association_state=None, planning_state=None, _verify_optical=None, _verify_ports=None, _verify_lldp=None) -> TracksideApWorkbook:
     """Read all bounded pages only with a closed full native Catalog lease.
 
     The caller's read-only native share pins must remain held across all
@@ -96,7 +96,7 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
         actual=set()
         for page in iter_trackside_ap_snapshot_pages(site,ap_name=ap_name,station=station,station_id=station_id,
                 organization_id=organization_id,include_descendants=include_descendants,selected_ids=selected_ids,
-                _verify_optical=_verify_optical, _verify_ports=_verify_ports):
+                _verify_optical=_verify_optical, _verify_ports=_verify_ports, _verify_lldp=_verify_lldp):
             if not site.active():
                 raise PermissionError("trackside AP Catalog closed during export")
             if page["facts_status"] != "available" or page["verified_zero_switch_observations"] is None:

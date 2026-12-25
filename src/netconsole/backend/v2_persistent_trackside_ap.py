@@ -1,5 +1,5 @@
 """Read-only trackside AP business surface on the authenticated integer Catalog."""
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import re
 import sqlite3
 
@@ -9,6 +9,7 @@ from netconsole.application.rail_transit.v2_persistent_ac_resources import verif
 from netconsole.application.rail_transit.v2_trackside_ap_export import build_trackside_ap_workbook
 from netconsole.backend.v2_product_local_source import hold_profile
 from netconsole.backend.v2_product_runtime_optical import _verify_native_optical_page
+from netconsole.backend.v2_product_runtime_switch_lldp import _verify_native_lldp_current
 from netconsole.backend.v2_product_runtime_switch_ports import _verified_native_port_current
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_collector_source import read_local_source_identity
@@ -51,6 +52,54 @@ def _hold_native_trackside_optical_verifier(runtime, site, root):
 
 
 _STATUS_PROOF_ERRORS = (OSError, ValueError, RuntimeError, sqlite3.DatabaseError)
+
+
+@contextmanager
+def _hold_native_trackside_lldp_verifier(runtime, site, root):
+    """Prove bounded association candidates using the existing LLDP reader."""
+    with ExitStack() as held:
+        try:
+            _, _, local, file_id = held.enter_context(hold_profile(runtime))
+            if local is None:
+                if runtime._local_profile_id is not None:
+                    raise ValueError("trackside LLDP source profile disappeared")
+            elif (local.state != "COMMITTED" or file_id != runtime._local_profile_id
+                  or not read_local_source_identity(site, local.source_id, local.generation_id, local.name)):
+                raise ValueError("trackside LLDP source profile differs")
+        except _STATUS_PROOF_ERRORS:
+            yield lambda *_: False
+            return
+
+        checked = {}
+
+        def verify(candidate):
+            identity = candidate[:6]
+            if identity in checked:
+                return checked[identity]
+            try:
+                device, address, source, generation = candidate[:4]
+                native_required = local is not None and source == local.source_id
+                if native_required and generation != local.generation_id:
+                    raise ValueError("trackside LLDP local generation differs")
+                target = preview_runtime_target(site, device, address)
+                if target.kind != "switch":
+                    raise ValueError("trackside LLDP target differs")
+                with closing(site._open("dynamic")) as db:
+                    row = db.execute("SELECT device_id,address_id,source_id,generation_id,observed_at_ns,evidence,neighbors_json "
+                        "FROM switch_lldp_current WHERE device_id=? AND address_id=?", (device, address)).fetchone()
+                if row is None or row[:6] != identity:
+                    raise ValueError("trackside LLDP Current changed")
+                with ExitStack() as raw_handles:
+                    _verify_native_lldp_current(site, root, raw_handles, row, target, native_required=native_required)
+                valid = True
+            except _STATUS_PROOF_ERRORS:
+                valid = False
+            if len(checked) >= 128:
+                checked.clear()
+            checked[identity] = valid
+            return valid
+
+        yield verify
 
 
 @contextmanager
@@ -234,7 +283,8 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
                         with ExitStack() as held:
                             optical=held.enter_context(_hold_native_trackside_optical_verifier(runtime,native,root))
                             ports=held.enter_context(_hold_native_trackside_port_verifier(runtime,native,root))
-                            page=read_trackside_ap_business(native,_verify_optical=optical,_verify_ports=ports,**options)
+                            lldp=held.enter_context(_hold_native_trackside_lldp_verifier(runtime,native,root))
+                            page=read_trackside_ap_business(native,_verify_optical=optical,_verify_ports=ports,_verify_lldp=lldp,**options)
                         if not native.active():
                             raise PermissionError("trackside AP native lease ended")
                 except TracksideEvidenceScopeLimit:
@@ -287,14 +337,15 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
                 if not runtime.collector_guard_drained:raise PermissionError("active native capture prevents consistent export")
                 with runtime.hold_site(exclusive=True) as (native,root,_),native.transaction_guard():
                     with ExitStack() as held:
-                        verify_optical = verify_ports = None
+                        verify_optical = verify_ports = verify_lldp = None
                         if "dynamic" not in site.domains:
                             verify_optical = held.enter_context(_hold_native_trackside_optical_verifier(runtime,native,root))
                             verify_ports = held.enter_context(_hold_native_trackside_port_verifier(runtime,native,root))
+                            verify_lldp = held.enter_context(_hold_native_trackside_lldp_verifier(runtime,native,root))
                         workbook=build_trackside_ap_workbook(native,launch_id=launch_id,ap_name=ap_name,station=station,
                             station_id=station_key,organization_id=organization,include_descendants=descendants,selected_ids=selected,
                             optical_state=optical_state,association_state=association_state,planning_state=planning_state,
-                            _verify_optical=verify_optical,_verify_ports=verify_ports)
+                            _verify_optical=verify_optical,_verify_ports=verify_ports,_verify_lldp=verify_lldp)
                     if not native.active():
                         raise PermissionError("trackside AP native lease ended")
                 if not site.active():raise PermissionError("trackside AP export lease ended")

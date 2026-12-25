@@ -162,6 +162,50 @@ def test_equivalent_ipv6_management_address_matches_current_lldp_without_rewriti
     assert json.loads(raw_json) == [reported]
 
 
+def test_unconfirmed_lldp_candidate_never_promotes_other_candidate_or_erases_optical(inventory):
+    site, scope, ap, missing, _, _, source, peer, _, _ = inventory
+    with closing(site._open("static")) as db:
+        switch, address = db.execute("SELECT d.device_id,a.address_id FROM devices d JOIN management_addresses a USING(device_id) WHERE d.name='TEST zero switch'").fetchone()
+    data = json.dumps([peer], sort_keys=True, separators=(",", ":"))
+    _publish_verified_switch_lldp(scope, (switch, address, source, 1, 102, "e"*64, data))
+    page = read_trackside_ap_business(scope, _verify_lldp=lambda row: row[0] != switch)
+    row, absent = page["items"]
+    assert row["fit_ap_id"] == ap and row["association_state"] == "unavailable"
+    assert row["switch_device_id"] is row["interface_name"] is row["link_status"] is None
+    assert row["ap_optical_state"] == "observed" and row["ap_rx_power"] == -7.5
+    assert absent["fit_ap_id"] == missing and absent["association_state"] == "not_observed"
+
+
+def test_unconfirmed_zero_is_excluded_from_verified_zero_count(inventory):
+    _, scope, *_ = inventory
+    seen = []
+
+    def verify(row):
+        seen.append(row)
+        return row[5] != "c"*64
+
+    page = read_trackside_ap_business(scope, _verify_lldp=verify)
+    assert page["verified_zero_switch_observations"] == 0
+    assert page["items"][0]["association_state"] == "reported_ip_match"
+    assert len(seen) == 2
+
+
+def test_trackside_native_lldp_verifier_preserves_unindexed_legacy(inventory, monkeypatch):
+    from netconsole.backend import v2_persistent_trackside_ap as routes
+
+    _, scope, *_ = inventory
+
+    @contextmanager
+    def profile(runtime):
+        yield None, None, None, None
+
+    monkeypatch.setattr(routes, "hold_profile", profile)
+    with routes._hold_native_trackside_lldp_verifier(SimpleNamespace(_local_profile_id=None), scope, None) as verify:
+        page = read_trackside_ap_business(scope, _verify_lldp=verify)
+    assert page["items"][0]["association_state"] == "reported_ip_match"
+    assert page["verified_zero_switch_observations"] == 1
+
+
 def test_zero_replaces_old_neighbors_and_stale_generation_never_reappears(inventory):
     site, scope, ap, _, _, _, source, _, lldp, _ = inventory
     lldp([], stamp=102)
@@ -764,7 +808,12 @@ def test_native_page_and_export_use_same_port_proof_callback(inventory, monkeypa
         finally:
             active_verifiers.remove("optical")
 
+    @contextmanager
+    def lldp_verifier(*args):
+        yield lambda *_: True
+
     monkeypatch.setattr(routes, "_hold_native_trackside_optical_verifier", optical_verifier)
+    monkeypatch.setattr(routes, "_hold_native_trackside_lldp_verifier", lldp_verifier)
     monkeypatch.setattr(routes, "_hold_native_trackside_port_verifier", port_verifier)
     runtime = SimpleNamespace(enrollment=SimpleNamespace(site_id=site.site_id, root=site.directory.parent),
         matches=lambda *_: True, hold_site=hold_site, collector_guard_drained=True)
