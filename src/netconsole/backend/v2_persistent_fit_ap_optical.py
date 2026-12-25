@@ -117,9 +117,16 @@ def install_persistent_fit_ap_optical_route(
 
     @app.get("/api/v2/integer/catalog/fit-ap-optical")
     def fit_ap_optical(
-        response: Response, site_id: str, requested_launch_id: str, fit_ap_id: str, address_id: str,
+        request: Request, response: Response, site_id: str, requested_launch_id: str, fit_ap_id: str, address_id: str,
         after: str = Query("", max_length=80), limit: int = Query(40, ge=1, le=100),
     ) -> dict:
+        query_keys = [key for key, _ in request.query_params.multi_items()]
+        if (
+            len(query_keys) != len(set(query_keys))
+            or not {"site_id", "requested_launch_id", "fit_ap_id", "address_id"} <= set(query_keys)
+            or set(query_keys) - {"site_id", "requested_launch_id", "fit_ap_id", "address_id", "after", "limit"}
+        ):
+            raise HTTPException(400, "invalid FIT-AP optical current scope", headers=_NO_STORE)
         if site_id != str(site.site_id) or requested_launch_id != launch_id:
             raise HTTPException(409, "persistent V2 optical scope changed", headers=_NO_STORE)
         ap, address = _id(fit_ap_id), _id(address_id)
