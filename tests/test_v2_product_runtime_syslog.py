@@ -572,9 +572,15 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
         assert {path.name:path.read_bytes() for path in primary.glob("*.sqlite3")} == primary_before
 
 
-@pytest.mark.parametrize("disk_hold,multi_hb,cancel_multi", [(True,False,False),(False,False,False),(False,True,False),(False,True,True)])
-def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(monkeypatch, tmp_path, enrolled, disk_hold,multi_hb,cancel_multi):
+@pytest.mark.parametrize("disk_hold,multi_hb,cancel_multi,syslog_bind_failure", [
+    (True,False,False,False),(False,False,False,False),(False,True,False,False),(False,True,True,False),
+    (False,False,False,True),
+])
+def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(
+    monkeypatch, tmp_path, enrolled, request, disk_hold, multi_hb, cancel_multi, syslog_bind_failure,
+):
     """Two real native persisted rounds, one continuous Syslog socket owner."""
+    from contextlib import nullcontext
     import json
     from time import monotonic, sleep
     from threading import Barrier, Lock, Event
@@ -657,10 +663,21 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
     chosen={"device_id":"11","address_id":"22"}
     url="/api/v2/integer/"
     config=SyslogListenerConfig("127.0.0.1",_port(),True,True)
+    if syslog_bind_failure:
+        occupied_tcp=socket.socket()
+        occupied_tcp.bind(("127.0.0.1",config.port))
+        occupied_tcp.listen()
+        request.addfinalizer(occupied_tcp.close)
+        occupied_udp=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+        if hasattr(socket,"SO_EXCLUSIVEADDRUSE"):
+            occupied_udp.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
+        occupied_udp.bind(("127.0.0.1",config.port))
+        request.addfinalizer(occupied_udp.close)
     external = collector.ApprovedV2CollectorReservation(owned.enrollment,owned.pins.reservation.guard_file_id)
     completed=[]
     heartbeat_ids=[]
-    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token=token,launch_id=owned.launch_id,
+    expected_exit = pytest.raises(RuntimeError, match="^Syslog owner drain remains unconfirmed$") if syslog_bind_failure else nullcontext()
+    with expected_exit, catalog.open_v2_persistent_catalog(owned.enrollment,session_token=token,launch_id=owned.launch_id,
         runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app, TestClient(app) as client:
         assert client.post(url+"runtime/local-source",params=scope,headers=headers,json=chosen).status_code==200
         original=client.get(url+"syslog/config",params=scope,headers=headers).json()["saved_listener"]
@@ -675,7 +692,8 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
         started=client.post(endpoint,params=scope,headers=headers,json=selection)
         assert started.status_code==202,started.text
         assert {row["owner"]:row["status"] for row in started.json()["start_results"]}=={
-            "heartbeat":"QUEUED","quick_ping":"QUEUED","syslog":"ACCEPTED"}
+            "heartbeat":"QUEUED","quick_ping":"QUEUED",
+            "syslog":"UNCONFIRMED" if syslog_bind_failure else "ACCEPTED"}
         assert client.post(endpoint,params=scope,headers=headers,json=selection).status_code==409
         if cancel_multi:
             assert entered_both.wait(8)
@@ -701,6 +719,22 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
                 if observed["cycle"]["state"]=="FAILED":pytest.fail(str(observed["cycle"]))
                 sleep(.02)
             pytest.fail("expected real completed continuous round")
+        if syslog_bind_failure:
+            _wait(lambda: client.get(url+"unattended/status",params=scope,headers=headers).json()["cycle"]["state"]=="FAILED")
+            paused=client.get(url+"unattended/status",params=scope,headers=headers).json()
+            cycle=paused["cycle"]
+            assert cycle["state"]=="FAILED" and cycle["fault"]=="SYSLOG_CAPTURE_UNCONFIRMED"
+            assert cycle["rounds_started"]==1 and cycle["rounds_completed"]==0
+            assert {row["owner"]:row["status"] for row in cycle["last_results"]}=={
+                "heartbeat":"PARTIAL","quick_ping":"COMPLETED"}
+            assert len(ping_runs)==2
+            assert client.get(url+"quick-ping/batch/status",params=scope,headers=headers).json()["status"]=="completed"
+            assert client.get(url+"heartbeat/facts",params=scope,headers=headers).json()["count"]==1
+            _wait(lambda:client.post(url+"unattended/stop",params=scope,headers=headers).status_code==200)
+            terminal=client.get(url+"unattended/status",params=scope,headers=headers).json()
+            assert terminal["state"]=="DRAINED" and not terminal["cycle"]["active"]
+            assert owned.collector_guard_drained
+            return
         for idx in (1,2):
             observed=waiting_for(idx)
             assert observed["cycle"]["rounds_started"]==idx and observed["cycle"]["active"]
