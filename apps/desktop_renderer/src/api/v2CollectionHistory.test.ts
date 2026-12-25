@@ -1,10 +1,17 @@
 import { describe, expect, it, vi } from 'vitest'
-import { getV2CollectionHistory } from './v2CollectionHistory'
+import { getV2CollectionHistory, getV2ImportedMrMeshHistory } from './v2CollectionHistory'
 
 const mocks = vi.hoisted(() => ({ apiRequest: vi.fn() }))
 vi.mock('./client', () => mocks)
 
 describe('native collection History paging', () => {
+  it('forwards the selected exact role into imported Mesh History scope', async () => {
+    mocks.apiRequest.mockResolvedValue({ items: [] })
+    await getV2ImportedMrMeshHistory({ siteId: '1', launchId: 'a'.repeat(32), deviceId: '4', addressId: '5', operation: 'MR_MESH_LINK', role: 'PRIMARY' },
+      { afterObservedAtNs: '10', beforeObservedAtNs: '20' })
+    const query = new URL(mocks.apiRequest.mock.calls.at(-1)![0], 'http://localhost').searchParams
+    expect(query.get('role')).toBe('PRIMARY')
+  })
   it('forwards exact decimal timestamp and task cursor without numeric coercion', async () => {
     const scope = { siteId: '1', launchId: 'a'.repeat(32), operation: 'SWITCH_LLDP' as const, deviceId: '4', addressId: '5' }
     mocks.apiRequest.mockResolvedValue({ items: [] })

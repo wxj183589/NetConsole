@@ -16,6 +16,7 @@ export interface ApConnectionEvent {
   received_ns:string;reported_time_text:string|null;device_time_with_offset:string|null
   raw_locator:string;raw_sha256:string;segment_receipt_sha256:string;raw_bytes:number;origin:'NATIVE_CAPTURE'|'MACHINE_RETURN'
   reported_event_type:keyof typeof events;event_kind:typeof events[keyof typeof events]|null;evidence_state:'PARSED'|'PARTIAL'|'MALFORMED'
+  ap_name:string|null;ap_reported_state:string|null
   peer_mac:string|null;previous_peer_mac:string|null;peer_radio_mac:string|null;previous_peer_radio_mac:string|null;old_active_link_missing:boolean|null
   ap_device_id:null;previous_ap_device_id:null;ap_identity_state:'UNKNOWN';previous_ap_identity_state:'UNKNOWN'
   transport:'TCP'|'UDP';source_ip:string;source_port:number
@@ -57,12 +58,16 @@ function query(target:MrHistoryTarget,after?:ApConnectionCursor){
   return {q,from,before}
 }
 function validateRow(row:ApConnectionEvent,target:MrHistoryTarget,from:bigint,before:bigint){
+  const expectedApReportedState=row?.reported_event_type==='APMGR_AP_ONLINE'?'RUN':
+    row?.reported_event_type==='APMGR_AP_OFFLINE'?'IDLE':null
   if(!row||integerQuickPingIdText(row.site_id)!==target.siteId||integerQuickPingIdText(row.device_id)!==target.deviceId||
     integerQuickPingIdText(row.address_id)!==target.addressId||row.current_catalog_role!==target.role||row.historical_role!==null||
     ![row.source_id,row.generation_id,row.task_id,row.task_session_id,row.raw_session_id,row.raw_stream_id,row.run_id,row.segment_id,row.sequence].every(id)||
     !validCursor(cursorOf(row),from,before)||!Object.hasOwn(events,row.reported_event_type)||
     !['PARSED','PARTIAL','MALFORMED'].includes(row.evidence_state)||
     row.event_kind!==(row.evidence_state==='PARSED'?events[row.reported_event_type]:null)||
+    !textOrNull(row.ap_name)||!textOrNull(row.ap_reported_state)||
+    (row.evidence_state==='PARSED'&&expectedApReportedState!==null&&row.ap_reported_state!==expectedApReportedState)||
     row.ap_device_id!==null||row.previous_ap_device_id!==null||row.ap_identity_state!=='UNKNOWN'||row.previous_ap_identity_state!=='UNKNOWN'||
     !['NATIVE_CAPTURE','MACHINE_RETURN'].includes(row.origin)||!digest(row.raw_sha256)||!digest(row.segment_receipt_sha256)||
     !Number.isSafeInteger(row.raw_bytes)||row.raw_bytes<1||row.raw_bytes>65535||
@@ -84,7 +89,7 @@ export async function readApConnectionEvents(target:MrHistoryTarget,options:{aft
     integerQuickPingIdText(page.address_id)!==target.addressId||page.current_catalog_role!==target.role||page.source_id!==null||page.generation_id!==null||
     page.received_from_ns!==String(from)||page.received_before_ns!==String(before)||page.time_basis!=='ORIGINAL_RECEIVED_NS_BEFORE_EXCLUSIVE'||
     page.evidence!=='MAPPED_COMMITTED_TASKS_RAW_FACTS_RECONCILED'||page.coverage!=='COMMITTED_MAPPED_CLOSED_SYSLOG_ROWS_ONLY_RAW_ONLY_UNMAPPED_OR_MISSING_NOT_ENUMERATED'||
-    page.projection!=='REPORTED_WMESH_EVENTS_ONLY_NOT_CONNECTION_STATE'||page.cursor_scope!=='SCANNED_MAPPED_SYSLOG_ROWS_NOT_RETURNED_EVENTS'||
+    page.projection!=='REPORTED_WMESH_AND_APMGR_EVENTS_ONLY_NOT_CONNECTION_STATE'||page.cursor_scope!=='SCANNED_MAPPED_SYSLOG_ROWS_NOT_RETURNED_EVENTS'||
     page.scan_limit!==32||!Number.isSafeInteger(page.scanned_count)||page.scanned_count<0||page.scanned_count>32||!Array.isArray(page.items)||
     page.items.length>page.scanned_count||typeof page.has_more!=='boolean')throw Error('AP 连接事件页范围无效')
   let previous=options.after
