@@ -43,6 +43,7 @@ export const groundUnattendedEn: Record<string, string> = {
   'ground.quality.event_identity': 'Ordered by receive time; local history index IDs are source / generation / run or session / sequence.',
   'ground.quality.locate_event': 'Locate time',
   'ground.quality.returned': 'Returned from another computer',
+  'ground.quality.task_id': 'Task #{id}',
   'ground.quality.local': 'Local',
   'ground.quality.no_observed_address': 'Observed probe address not recorded',
   'ground.quality.method': 'RTT percentiles use nearest rank. Gaps and streaks require at least two observations on this page from the same source, generation, observed address and run or Quick Ping task. Returned Heartbeat uses the original run and slot. Missing origin identity or repeated slots make continuity indeterminate. Gaps and streaks use only comparable samples. Streaks end at page boundaries, and missing sequences never count as losses.',
