@@ -9,7 +9,7 @@ from fastapi import HTTPException, Query, Request, Response
 from netconsole.application.rail_transit.v2_persistent_history_index import _require_enrolled_history_target
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.core.v2_integer_identity import encode_id, require_id, SourceDeviceKey
-from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence, read_collection_task
+from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence, read_collection_task, read_collection_tasks
 from netconsole.repositories.v2_persistent_mr_mesh_link import read_native_mesh_history_page, read_mr_mesh_observations, IntegerMrMeshTarget, read_exact_mr_mesh_task
 from netconsole.repositories.v2_persistent_ac_mesh_link import IntegerAcMeshTarget, read_exact_ac_mesh_task, read_ac_mesh_observations
 from netconsole.application.rail_transit.v2_persistent_ac_mesh_link import _rows as ac_rows, _MAX_RAW as MAX_AC_MESH_RAW, C08_MESH_V9
@@ -20,6 +20,36 @@ _PATH = "/api/v2/integer/history-index/mr-mesh"
 _AC_PATH = "/api/v2/integer/history-index/ac-mesh"
 _SWITCH_PATH = "/api/v2/integer/history-index/mr-mesh-switch-history"
 _NO_STORE = {"Cache-Control":"no-store"}
+
+
+def _history_number(value):
+    if not isinstance(value, str) or re.fullmatch(r"[1-9][0-9]{0,18}", value) is None:
+        raise ValueError("invalid integer scope")
+    return require_id(int(value))
+
+
+def _archive_items(site, page):
+    """Reconcile committed index metadata with bounded exact Tasks IDs. Raw is checked on opening a row."""
+    tasks = read_collection_tasks(site, [item.task_id for item in page])
+    items = []
+    for item in page:
+        task = tasks.get(item.task_id)
+        raw_only = item.outcome == "RAW_ONLY"
+        if (task is None or (task.session_id, task.operation, task.state, task.outcome, task.fact_count,
+                            task.completed_at_ns, task.raw_receipt_sha256) != (
+                item.session_id, item.operation, "RAW_ONLY" if raw_only else "COMPLETED", item.outcome,
+                item.fact_count, item.observed_at_ns, item.raw_receipt_sha256)
+                or (item.fact_count is not None if raw_only else not 1 <= (item.fact_count or 0) <= 256)
+                or re.fullmatch(r"[0-9a-f]{64}", item.raw_receipt_sha256 or "") is None
+                or re.fullmatch(rf"mr_mesh_link/session-{item.session_id}/[1-9][0-9]*\.raw", item.raw_locator or "") is None
+                or not item.raw_file_id or not item.receipt_file_id):
+            raise ValueError("MR archive terminal evidence does not match its index")
+        items.append({"site_id": encode_id(item.site_id), "operation": item.operation,
+                      "device_id": encode_id(item.device_id), "address_id": encode_id(item.address_id), "role": item.role,
+                      "task_id": encode_id(item.task_id), "session_id": encode_id(item.session_id),
+                      "observed_at_ns": str(item.observed_at_ns), "outcome": item.outcome, "fact_count": item.fact_count,
+                      "raw_receipt_sha256": item.raw_receipt_sha256, "raw_locator": item.raw_locator})
+    return items
 
 
 def _observation_evidence(item, payload, receipt, *, original_receipt, origin):
@@ -166,6 +196,52 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
     install_native_mesh_latest(app,runtime,lease_active=lease_active,verify_command=_verified_command)
     from netconsole.backend.v2_mesh_observation_export import install_mesh_observation_export
     install_mesh_observation_export(app,runtime,lease_active=lease_active)
+
+    @app.get(_PATH + "/archive")
+    def archive(request: Request, response: Response, site_id: str, requested_launch_id: str, device_id: str,
+                address_id: str, role: str, from_ns: str, before_ns: str, after_ns: str | None = None,
+                after_task_id: str | None = None, limit: int = Query(50, ge=1, le=50)):
+        response.headers.update(_NO_STORE)
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        if (site_id, requested_launch_id) != (str(runtime.enrollment.site_id), runtime.launch_id):
+            raise HTTPException(409, "MR archive scope changed", headers=_NO_STORE)
+        try:
+            keys = [key for key, _ in request.query_params.multi_items()]
+            allowed = {"site_id", "requested_launch_id", "device_id", "address_id", "role", "from_ns", "before_ns",
+                       "after_ns", "after_task_id", "limit"}
+            if len(keys) != len(set(keys)) or set(keys) - allowed:
+                raise ValueError("invalid archive query")
+            device, address, start, end = map(_history_number, (device_id, address_id, from_ns, before_ns))
+            if role not in {"PRIMARY", "BACKUP"} or not 0 < end-start <= 31 * 86400 * 10**9 or (after_ns is None) != (after_task_id is None):
+                raise ValueError("invalid archive window")
+            after = None if after_ns is None else (_history_number(after_ns), _history_number(after_task_id))
+            if after is not None and not start <= after[0] < end:
+                raise ValueError("archive cursor outside window")
+        except ValueError:
+            raise HTTPException(400, "invalid MR archive scope", headers=_NO_STORE) from None
+        if not lease_active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        try:
+            with runtime.hold_site() as (site, _root, _held), runtime.hold_local_source(site) as identity:
+                _require_enrolled_history_target(site, device, address, role)
+                page, more = read_native_mesh_history_page(
+                    site, operation="MR_MESH_LINK", device_id=device, address_id=address, role=role,
+                    source_id=identity.source_id, generation_id=identity.generation_id, start=start, before=end,
+                    after=after, limit=limit, outcome=None,
+                )
+                items = _archive_items(site, page)
+        except PermissionError:
+            raise HTTPException(403, "MR archive scope unavailable", headers=_NO_STORE) from None
+        except (ValueError, TypeError, LookupError, OSError, RuntimeError, DatabaseError):
+            raise HTTPException(503, "MR archive index unavailable", headers=_NO_STORE) from None
+        if not lease_active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        cursor = None if not more else {key: items[-1][key] for key in ("observed_at_ns", "task_id")}
+        return {"site_id": site_id, "launch_id": requested_launch_id, "device_id": device_id, "address_id": address_id,
+                "role": role, "from_ns": from_ns, "before_ns": before_ns, "operation": "MR_MESH_LINK",
+                "evidence": "NATIVE_LOCAL_SOURCE_TASKS_INDEXED", "items": items, "next_cursor": cursor}
+
     @app.get(_PATH)
     @app.get(_AC_PATH)
     @app.get(_SWITCH_PATH)
@@ -178,20 +254,16 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
             raise HTTPException(401,"desktop session required",headers=_NO_STORE)
         if (site_id,requested_launch_id)!=(str(runtime.enrollment.site_id),runtime.launch_id):
             raise HTTPException(409,"MR history scope changed",headers=_NO_STORE)
-        def number(value):
-            if not isinstance(value,str) or re.fullmatch(r"[1-9][0-9]{0,18}",value) is None:
-                raise ValueError("invalid integer scope")
-            return require_id(int(value))
         try:
             keys=[k for k,_ in request.query_params.multi_items()]
             if len(keys)!=len(set(keys)) or set(keys)-{"site_id","requested_launch_id","device_id","address_id","role","from_ns","before_ns","after_ns","after_task_id","limit","outcome"}:
                 raise ValueError("invalid keys")
             if ("outcome" in keys and operation!="MR_MESH_SWITCH_HISTORY") or outcome not in {"OBSERVED","RAW_ONLY"}:
                 raise ValueError("invalid keys")
-            device,address,start,end=map(number,(device_id,address_id,from_ns,before_ns))
+            device,address,start,end=map(_history_number,(device_id,address_id,from_ns,before_ns))
             if role not in {"PRIMARY","BACKUP"} or not 0<end-start<=31*86400*10**9 or (after_ns is None)!=(after_task_id is None):
                 raise ValueError("invalid range")
-            after=None if after_ns is None else (number(after_ns),number(after_task_id))
+            after=None if after_ns is None else (_history_number(after_ns),_history_number(after_task_id))
         except ValueError:
             raise HTTPException(400,"invalid MR history scope",headers=_NO_STORE) from None
         if not lease_active():

@@ -4,6 +4,7 @@ import { integerQuickPingIdText,validIntegerId } from './v2IntegerCatalog'
 import { getRuntimeConfig,resolveApiUrl } from '../platform/runtime'
 import { syslogHistoryDateNs, syslogHistoryNs } from './v2CopySyslogHistory'
 import type { HistorySelection } from './v2IntegerHistoryIndex'
+import type { V2CollectionHistoryItem } from './v2CollectionHistory'
 export type MrHistoryTarget = Omit<HistorySelection,'kind'>
 export interface MrHistoryCursor { received_ns:string; task_id:string|number }
 export interface MrObservation {ordinal:number;peer_name:string;peer_mac:string;bssid:string;interface:string;reported_link_state:string;rssi:number;radio_mode:string;reported_online_time:string}
@@ -89,17 +90,72 @@ export function meshExactRawDownloadRequest(target:ExactMeshResultTarget):Backen
     filters:[{name:'原始命令响应',extensions:['raw']}]}
 }
 export async function getNativeMeshExactRaw(target:ExactMeshResultTarget,expectedDigest:string,signal:AbortSignal):Promise<Uint8Array>{
+  return readNativeMeshExactRaw(target,signal,expectedDigest)
+}
+export function getNativeMrArchiveRaw(target:ExactMeshResultTarget,signal:AbortSignal):Promise<Uint8Array>{
+  if(target.operation!=='MR_MESH_LINK')throw Error('原始证据必须来自所选 MR')
+  return readNativeMeshExactRaw(target,signal)
+}
+async function readNativeMeshExactRaw(target:ExactMeshResultTarget,signal:AbortSignal,expectedDigest?:string):Promise<Uint8Array>{
   const runtime=getRuntimeConfig()
   const res=await fetch(resolveApiUrl(exactMeshPath(target,true)),{signal,redirect:'error',
     credentials:runtime.hostType==='electron'?'include':'same-origin',headers:runtime.apiToken?{'X-NetConsole-Session':runtime.apiToken}:undefined})
+  const payloadDigest=res.headers.get('x-netconsole-raw-payload-sha256')
   if(!res.ok||res.headers.get('cache-control')!=='no-store'||res.headers.get('x-netconsole-raw-receipt-sha256')!==target.receiptSha256||
-    res.headers.get('x-netconsole-raw-payload-sha256')!==expectedDigest||!/^[a-f0-9]{64}$/.test(expectedDigest))throw Error('本次批次 Raw 收据校验不匹配')
+    !payloadDigest||!/^[a-f0-9]{64}$/.test(payloadDigest)||(expectedDigest!==undefined&&payloadDigest!==expectedDigest))throw Error('所选 Raw 收据校验不匹配')
   const payload=await res.arrayBuffer()
-  if(!payload.byteLength||payload.byteLength>4*1024*1024)throw Error('本次批次 Raw 长度无效')
+  if(!payload.byteLength||payload.byteLength>4*1024*1024)throw Error('所选 Raw 长度无效')
   const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',payload)),b=>b.toString(16).padStart(2,'0')).join('')
-  if(digest!==expectedDigest)throw Error('本次批次 Raw SHA-256 校验不匹配')
+  if(digest!==payloadDigest)throw Error('所选 Raw SHA-256 校验不匹配')
   signal.throwIfAborted()
   return new Uint8Array(payload)
+}
+
+export type MrArchiveRow=Pick<V2CollectionHistoryItem,'site_id'|'operation'|'device_id'|'address_id'|'role'|'task_id'|'session_id'|
+  'observed_at_ns'|'outcome'|'fact_count'|'raw_receipt_sha256'|'raw_locator'>
+export type MrArchiveCursor=Pick<MrArchiveRow,'observed_at_ns'|'task_id'>
+interface MrArchivePage {
+  site_id:string|number; launch_id:string; device_id:string|number; address_id:string|number; role:string;
+  operation:string; from_ns:string; before_ns:string; evidence:string; items:MrArchiveRow[]; next_cursor:MrArchiveCursor|null
+}
+type MrArchiveWireRow=Omit<MrArchiveRow,'site_id'|'device_id'|'address_id'|'task_id'|'session_id'> & {
+  site_id:string|number; device_id:string|number; address_id:string|number; task_id:string|number; session_id:string|number
+}
+export async function getNativeMrArchive(target:MrHistoryTarget,{after,signal}:{after?:MrArchiveCursor;signal:AbortSignal}):Promise<MrArchivePage>{
+  const from=syslogHistoryDateNs(target.from),before=syslogHistoryDateNs(target.before),limit=50
+  const params=new URLSearchParams({site_id:target.siteId,requested_launch_id:target.launchId,device_id:target.deviceId,address_id:target.addressId,
+    role:target.role,from_ns:String(from),before_ns:String(before),limit:String(limit)})
+  if(after){params.set('after_ns',after.observed_at_ns);params.set('after_task_id',after.task_id)}
+  const page=await apiRequest<Omit<MrArchivePage,'items'|'next_cursor'> & {
+    items:MrArchiveWireRow[]; next_cursor:{observed_at_ns:string;task_id:string|number}|null
+  }>('/api/v2/integer/history-index/mr-mesh/archive?'+params,{signal,coalesce:false})
+  signal.throwIfAborted()
+  if(!page||integerQuickPingIdText(page.site_id)!==target.siteId||page.launch_id!==target.launchId||page.role!==target.role||
+    integerQuickPingIdText(page.device_id)!==target.deviceId||integerQuickPingIdText(page.address_id)!==target.addressId||
+    page.from_ns!==String(from)||page.before_ns!==String(before)||page.operation!=='MR_MESH_LINK'||
+    page.evidence!=='NATIVE_LOCAL_SOURCE_TASKS_INDEXED'||!Array.isArray(page.items)||page.items.length>limit)
+    throw Error('MR 归档索引范围无效。')
+  let previous=after
+  const items=page.items.map(row=>{
+    const time=syslogHistoryNs(row?.observed_at_ns)
+    const siteId=integerQuickPingIdText(row?.site_id),deviceId=integerQuickPingIdText(row?.device_id),addressId=integerQuickPingIdText(row?.address_id)
+    const taskId=integerQuickPingIdText(row?.task_id),sessionId=integerQuickPingIdText(row?.session_id)
+    if(!row||siteId!==target.siteId||row.operation!=='MR_MESH_LINK'||deviceId!==target.deviceId||addressId!==target.addressId||
+      row.role!==target.role||!taskId||!sessionId||time===null||time<from||time>=before||
+      !row.raw_receipt_sha256||!/^[a-f0-9]{64}$/.test(row.raw_receipt_sha256)||typeof row.raw_locator!=='string'||
+      !['OBSERVED','RAW_ONLY'].includes(row.outcome)||
+      (row.outcome==='OBSERVED'?typeof row.fact_count!=='number'||!Number.isSafeInteger(row.fact_count)||row.fact_count<1||row.fact_count>256:row.fact_count!==null)||
+      (previous&&(time<BigInt(previous.observed_at_ns)||time===BigInt(previous.observed_at_ns)&&BigInt(taskId)<=BigInt(previous.task_id))))
+      throw Error('MR 归档记录或分页游标无效。')
+    const normalized={...row,site_id:siteId,device_id:deviceId,address_id:addressId,task_id:taskId,session_id:sessionId}
+    previous=normalized
+    return normalized
+  })
+  const last=items.at(-1)
+  if(page.next_cursor!==null&&(!page.next_cursor||items.length!==limit||!last||
+    page.next_cursor.observed_at_ns!==last.observed_at_ns||integerQuickPingIdText(page.next_cursor.task_id)!==last.task_id))
+    throw Error('MR 归档分页游标无效。')
+  return {...page,items,next_cursor:page.next_cursor&&last?{observed_at_ns:last.observed_at_ns,task_id:last.task_id}:null}
 }
 interface MrPage {site_id:string|number;launch_id:string;device_id:string|number;address_id:string|number;role:string;operation:string;from_ns:string;before_ns:string;evidence:string;items:MrCommand[];has_more:boolean;next_cursor:MrHistoryCursor|null}
 export async function getNativeMrHistory(target:MrHistoryTarget,{after,signal,operation='MR_MESH_LINK',peer=false,limit=4}:{after?:MrHistoryCursor;signal:AbortSignal;operation?:'MR_MESH_LINK'|'AC_MESH_LINK';peer?:boolean;limit?:number}):Promise<MrPage>{

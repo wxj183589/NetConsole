@@ -1809,6 +1809,96 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             assert read_collection_raw_evidence(cold_site,older.task_id)[1]==_RESPONSE
             assert read_collection_raw_evidence(cold_site,newer.task_id)[1]==unsupported
             assert read_collection_history(cold_site,**window,after_task_id=newer.task_id)==()
+        from netconsole.backend import v2_persistent_catalog as product
+
+        @contextmanager
+        def cold_static_scope(enrollment, **_kwargs):
+            assert enrollment == cold_admission.live_static_enrollment
+            view = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
+            try:
+                yield view
+            finally:
+                view.closed.set()
+
+        monkeypatch.setattr(product, "open_pinned_live_static_catalog_scope", cold_static_scope)
+        cold_owner = ProductRuntimeMeshCoordinator(cold_admission, "MR_MESH_LINK", budget=budget,
+                                                   sample=lambda: ResourceSample(budget.disk_soft_bytes+1))
+        token = "synthetic-mr-desktop-session-token"
+        with product.open_v2_persistent_catalog(
+            cold_admission.enrollment, session_token=token, launch_id=cold_launch,
+            live_static_enrollment=cold_admission.live_static_enrollment, runtime_admission=cold_admission,
+            runtime_finite_owners={"MR_MESH_LINK": cold_owner},
+        ) as catalog_app, TestClient(catalog_app) as cold:
+            browser = {"x-netconsole-session": token}
+            target = params | {"requested_launch_id": cold_launch}
+            launch_scope = {"site_id": "8", "requested_launch_id": cold_launch}
+            start, end = str(older.observed_at_ns), str(older.observed_at_ns + 1)
+            generic = "/api/v2/integer/collection-history"
+            page = cold.get(generic, headers=browser, params=target | {
+                "operation": "MR_MESH_LINK", "after_observed_at_ns": start, "before_observed_at_ns": end,
+            })
+            assert page.status_code == 200 and page.json()["items"] == []
+            assert cold.get(f"{generic}/{older.task_id}/raw", headers=browser, params=launch_scope).status_code == 403
+
+            archive_url = history_url + "/archive"
+            query = target | {"role": "BACKUP", "from_ns": start, "before_ns": end, "limit": 1}
+            first = cold.get(archive_url, headers=browser, params=query)
+            assert first.status_code == 200, first.text
+            assert first.headers["cache-control"] == "no-store"
+            first_page = first.json()
+            assert first_page["evidence"] == "NATIVE_LOCAL_SOURCE_TASKS_INDEXED"
+            observed, = first_page["items"]
+            assert observed["task_id"] == older.task_id and observed["outcome"] == "OBSERVED", first_page
+            assert first_page["next_cursor"] == {"observed_at_ns": start, "task_id": older.task_id}
+            cursor = {"after_ns": start, "after_task_id": str(older.task_id)}
+            second = cold.get(archive_url, headers=browser, params=query | cursor)
+            assert second.status_code == 200, second.text
+            raw_only, = second.json()["items"]
+            assert raw_only["task_id"] == newer.task_id and raw_only["outcome"] == "RAW_ONLY", second.json()
+            assert raw_only["fact_count"] is None and second.json()["next_cursor"] is None
+
+            assert cold.get(archive_url, params=query).status_code == 401
+            assert cold.get(archive_url, headers=browser, params=query | {"requested_launch_id": launch}).status_code == 409
+            assert cold.get(archive_url, headers=browser, params=query | {"site_id": "99"}).status_code == 409
+            assert cold.get(archive_url, headers=browser, params=query | {"role": "PRIMARY"}).status_code == 403
+            assert cold.get(archive_url, headers=browser, params=query | {"address_id": second_params["address_id"]}).status_code == 403
+            assert cold.get(archive_url, headers=browser, params=query | {"after_ns": end, "after_task_id": str(newer.task_id)}).status_code == 400
+            assert cold.get(archive_url, headers=browser, params=query | cursor | {"after_task_id": str(2**63-1)}).status_code == 503
+            body = cold.get(archive_url, headers=browser, params=query | {"from_ns": "1", "limit": 50})
+            assert body.status_code == 400  # arbitrarily large scans are outside the MR archive window
+
+            other_source = site.register_source("local-collector:archive-other")
+            other_generation = site.enroll_source_generation(other_source)
+
+            @contextmanager
+            def different_profile(_runtime):
+                yield None, None, runtime.LocalSourceIdentity(other_source, other_generation, "local-collector:archive-other",
+                    old_slot.target.device_id, old_slot.target.address_id, 1, "COMMITTED"), "c"*32
+
+            with monkeypatch.context() as changed:
+                changed.setattr(runtime, "hold_profile", different_profile)
+                other_page = cold.get(archive_url, headers=browser, params=query)
+                assert other_page.status_code == 200 and other_page.json()["items"] == []
+                assert cold.get(archive_url, headers=browser, params=query | cursor).status_code == 503
+
+            for entry, original in ((older, _RESPONSE), (newer, unsupported)):
+                exact = target | {"role": "BACKUP", "session_id": str(entry.session_id), "receipt_sha256": entry.raw_receipt_sha256}
+                raw_url = f"{history_url}/{entry.task_id}/result/raw"
+                response = cold.get(raw_url, headers=browser, params=exact)
+                assert response.status_code == 200 and response.content == original, response.text
+                assert response.headers["x-netconsole-raw-receipt-sha256"] == entry.raw_receipt_sha256
+                assert cold.get(raw_url, headers=browser, params=exact | {"receipt_sha256": "f"*64}).status_code == 403
+                path = site.directory / "raw" / entry.raw_locator
+                try:
+                    path.write_bytes(b"tampered archive response")
+                    assert cold.get(raw_url, headers=browser, params=exact).status_code == 503
+                finally:
+                    path.write_bytes(original)
+                with monkeypatch.context() as changed:
+                    changed.setattr(runtime, "hold_profile", different_profile)
+                    assert cold.get(raw_url, headers=browser, params=exact).status_code == 403
+            assert not cold_owner.owns_task(older.task_id) and not cold_owner.owns_task(newer.task_id)
+
         cold_app=FastAPI();cold_app.middleware("http")(desktop)
         install_runtime_mr_history(cold_app,cold_admission,lease_active=lambda:True)
         from netconsole.backend.v2_product_tasks_history import install_persisted_task_history

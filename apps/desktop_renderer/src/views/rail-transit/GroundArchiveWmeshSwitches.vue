@@ -8,8 +8,8 @@ import { getIntegerCatalogDevice, listIntegerCatalogDevices, validIntegerId, typ
 import { getIntegerSyslogHistory, getIntegerSyslogHistoryScope } from '../../api/v2IntegerSyslog'
 import { wmeshEventDownloadRequest } from '../../api/v2WmeshEventExport'
 import { getEnrolledSyslogHistory, type CopySyslogCursor } from '../../api/v2CopySyslogHistory'
-import { getV2CollectionHistory, getV2ImportedMrMeshHistory, getV2CollectionHistoryRawEvidence, type V2CollectionHistoryItem } from '../../api/v2CollectionHistory'
-import { meshExactRawDownloadRequest,type ExactMeshResultTarget } from '../../api/v2NativeMrHistory'
+import { getV2ImportedMrMeshHistory, getV2CollectionHistoryRawEvidence } from '../../api/v2CollectionHistory'
+import { getNativeMrArchive, getNativeMrArchiveRaw, meshExactRawDownloadRequest, type ExactMeshResultTarget, type MrArchiveRow } from '../../api/v2NativeMrHistory'
 import { approvedWmeshScope, isWireId, isWmeshLinkQuery, nativeWmeshEvidenceCsv, nativeWmeshMac, selectNativeWmeshHistory, filterNativeWmeshRows, type NativeWmeshRow, validWmeshWindow, wmeshReceivedTime, wmeshReceivedUtc, type NativeWmeshBinding, type NativeWmeshEventType, type NativeWmeshMacField } from './nativeWmeshHistory'
 import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import V2SyslogRadioEventCell from '../devices/V2SyslogRadioEventCell.vue'
@@ -57,14 +57,13 @@ const eventCursor=ref<CopySyslogCursor|null>(null)
 const eventPageNumber=ref(0)
 const eventExporting=ref(false)
 const eventExportNotice=ref('')
-const nativeMrMeshHistory = ref<V2CollectionHistoryItem[] | null>(null)
+const nativeMrMeshHistory = ref<MrArchiveRow[] | null>(null)
 const meshMode=ref<'local'|'peer'|null>(null)
 const importedMrMesh = ref(false)
 const importedMrMeshCursor = ref<{observed_at_ns:string;task_id:string}|null>(null)
 type LocalMrCursor={observed_at_ns:string;task_id:string}
 const localMrMeshCursor=ref<LocalMrCursor|null>(null),localMrMeshPage=ref(0)
 let localMrMeshStarts:Array<LocalMrCursor|undefined>=[undefined]
-const LOCAL_MR_PAGE=50
 const nativeMrMeshHistoryError = ref('')
 const nativeMrMeshHistoryLoading = ref(false)
 const nativeMrMeshCollecting = ref(false)
@@ -238,14 +237,14 @@ function stopEventRead(){
     : t('ground.wmesh.next_cancelled', '已停止读取下一批日志，当前页保持不变。')
 }
 function eventRowKey(row:NativeWmeshRow){return 'session_id' in row?`${row.session_id}:${row.raw_stream_id}:${row.sequence}`:String(row.sequence)}
-function validMrMeshHistory(page: unknown, key: NativeWmeshBinding, selection: NonNullable<typeof meshSelection.value>, imported = false): V2CollectionHistoryItem[] {
+function validImportedMrMeshHistory(page: unknown, key: NativeWmeshBinding, selection: NonNullable<typeof meshSelection.value>): MrArchiveRow[] {
   if (!page || typeof page !== 'object') throw new Error('MR Mesh-Link History 响应无效。')
   const value = page as Record<string, unknown>
   const items = value.items
   if (!isWireId(value.site_id) || String(value.site_id) !== key.siteId || value.launch_id !== key.launchId || value.operation !== 'MR_MESH_LINK'
     || !isWireId(value.device_id) || String(value.device_id) !== selection.deviceId
     || !isWireId(value.address_id) || String(value.address_id) !== selection.addressId
-    || value.evidence !== (imported ? 'MACHINE_RETURN_RECONCILED' : 'COMMITTED_RAW_AND_CURRENT_INDEX') || !Array.isArray(items) || items.length > 100) {
+    || value.evidence !== 'MACHINE_RETURN_RECONCILED' || !Array.isArray(items) || items.length > 100) {
     throw new Error('MR Mesh-Link History 作用域或证据不一致，未显示结果。')
   }
   return items.map((item) => {
@@ -260,7 +259,7 @@ function validMrMeshHistory(page: unknown, key: NativeWmeshBinding, selection: N
       || !['OBSERVED', 'RAW_ONLY', 'FAILED', 'CANCELLED', 'DRAIN_UNCONFIRMED'].includes(String(row.outcome))) {
       throw new Error('MR Mesh-Link History 记录作用域或状态无效。')
     }
-    return row as unknown as V2CollectionHistoryItem
+    return row as unknown as MrArchiveRow
   })
 }
 function nativeMrMeshCanCollect() {
@@ -284,39 +283,22 @@ async function collectNativeMrMesh() {
   } finally { nativeMrMeshCollecting.value = false }
 }
 async function readNativeMrMeshHistory(direction:'first'|'next'|'previous'='first') {
-  const key = props.nativeScope; const selection = meshSelection.value
-  if (!key || !selection || nativeMrMeshHistoryLoading.value || !currentBinding(key)) return
+  const key = props.nativeScope; const selection = meshSelection.value; const target=meshTarget.value
+  if (!key || !selection || !target || nativeMrMeshHistoryLoading.value || !currentBinding(key)) return
   if(direction!=='first'&&(importedMrMesh.value||nativeMrMeshHistory.value===null))return
   if(direction==='next'&&!localMrMeshCursor.value||direction==='previous'&&localMrMeshPage.value===0)return
   const pageNumber=direction==='first'?0:direction==='next'?localMrMeshPage.value+1:localMrMeshPage.value-1
   const start=direction==='next'?localMrMeshCursor.value!:direction==='previous'?localMrMeshStarts[pageNumber]:undefined
-  const from=BigInt(Date.parse(selection.startTime))*1000000n,to=BigInt(Date.parse(selection.endTime))*1000000n
   meshMode.value=null
   if(direction==='first')clearMrMeshHistory()
   else {cancelMrMeshRaw();nativeMrMeshRaw.value=null;++localMrHistoryEpoch;localMrRawSaveNotice.value=''}
   nativeMrMeshHistoryLoading.value=true;nativeMrMeshHistoryError.value=''
   const signal = (mrMeshHistoryRequest = new AbortController()).signal
   try {
-    // The existing native index's lower time boundary is inclusive;
-    // continuation requires one previously committed exact (time,Task) key.
-    // Read one extra checked row so the Next button never implies a partial
-    // result is the entire selected time window.
-    const page = await getV2CollectionHistory({ siteId:key.siteId,launchId:key.launchId,operation:'MR_MESH_LINK',deviceId:selection.deviceId,addressId:selection.addressId },
-      {afterObservedAtNs:start?.observed_at_ns??String(from),beforeObservedAtNs:String(to),afterTaskId:start?.task_id,limit:LOCAL_MR_PAGE+1,signal})
+    const page = await getNativeMrArchive(target,{after:start,signal})
     if(signal.aborted||!currentBinding(key)||meshSelection.value!==selection||mrMeshHistoryRequest?.signal!==signal)return
-    const rows=validMrMeshHistory(page,key,selection)
-    if(rows.length>LOCAL_MR_PAGE+1)throw Error('MR 历史页范围无效。')
-    let previous=start
-    for(const row of rows){
-      if(!/^[1-9][0-9]{0,18}$/.test(row.task_id)||!/^[1-9][0-9]{0,18}$/.test(row.session_id)||!/^[1-9][0-9]{0,18}$/.test(row.observed_at_ns)||
-        BigInt(row.observed_at_ns)<from||BigInt(row.observed_at_ns)>=to||
-        (previous&&(BigInt(row.observed_at_ns)<BigInt(previous.observed_at_ns)||row.observed_at_ns===previous.observed_at_ns&&BigInt(row.task_id)<=BigInt(previous.task_id))))
-        throw Error('MR 历史记录时间或分页游标不一致。')
-      previous={observed_at_ns:row.observed_at_ns,task_id:row.task_id}
-    }
-    const shown=rows.slice(0,LOCAL_MR_PAGE),last=shown.at(-1)
-    nativeMrMeshHistory.value=shown;localMrMeshPage.value=pageNumber
-    localMrMeshCursor.value=rows.length>LOCAL_MR_PAGE&&last?{observed_at_ns:last.observed_at_ns,task_id:last.task_id}:null
+    nativeMrMeshHistory.value=page.items;localMrMeshPage.value=pageNumber
+    localMrMeshCursor.value=page.next_cursor
     localMrMeshStarts[pageNumber]=start;localMrMeshStarts.splice(pageNumber+1)
   } catch (cause) {
     if(!signal.aborted&&currentBinding(key)&&meshSelection.value===selection&&mrMeshHistoryRequest?.signal===signal)
@@ -341,7 +323,7 @@ async function readImportedMrMeshHistory(next = false) {
     const page=await getV2ImportedMrMeshHistory({siteId:key.siteId,launchId:key.launchId,deviceId:selection.deviceId,addressId:selection.addressId},
       {afterObservedAtNs:cursor?.observed_at_ns ?? String(from),beforeObservedAtNs:String(to),afterTaskId:cursor?.task_id,signal})
     if (signal.aborted || !currentBinding(key) || meshSelection.value!==selection) return
-    const rows=validMrMeshHistory(page,key,selection,true)
+    const rows=validImportedMrMeshHistory(page,key,selection)
     if (rows.some(row=>row.outcome!=='OBSERVED' || !row.raw_locator?.startsWith('machine-transfer/') || !row.raw_receipt_sha256)) throw new Error('回传证据不一致。')
     const mark=page.next_cursor
     if (mark!==null && (!/^[1-9][0-9]{0,18}$/.test(mark.task_id) || !/^[1-9][0-9]{0,18}$/.test(mark.observed_at_ns)
@@ -358,7 +340,7 @@ async function readImportedMrMeshHistory(next = false) {
     if (mrMeshHistoryRequest?.signal===signal) { mrMeshHistoryRequest=null; nativeMrMeshHistoryLoading.value=false }
   }
 }
-async function readNativeMrMeshRaw(row: V2CollectionHistoryItem) {
+async function readNativeMrMeshRaw(row: MrArchiveRow) {
   const key = props.nativeScope; const selection = meshSelection.value
   const taskId = row.task_id; const imported = importedMrMesh.value
   if (!key || !selection || !taskId || nativeMrMeshHistoryLoading.value || !nativeMrMeshHistory.value?.includes(row) || !currentBinding(key)) return
@@ -369,9 +351,10 @@ async function readNativeMrMeshRaw(row: V2CollectionHistoryItem) {
   const current = () => mrMeshRawRequest===request && !request.signal.aborted && currentBinding(key)
     && meshSelection.value===selection && importedMrMesh.value===imported && nativeMrMeshHistory.value?.includes(row)
   try {
-    const payload = await getV2CollectionHistoryRawEvidence(
-      { siteId: key.siteId, launchId: key.launchId }, taskId, row.raw_receipt_sha256?.toLowerCase() ?? '', request.signal, imported ? {deviceId:selection.deviceId,addressId:selection.addressId} : undefined,
-    )
+    const exact=exactLocalMrRawTarget(row)
+    if(!imported&&!exact)throw Error('MR 归档原始证据的任务身份无效。')
+    const payload=exact?await getNativeMrArchiveRaw(exact,request.signal):await getV2CollectionHistoryRawEvidence(
+      key,taskId,row.raw_receipt_sha256?.toLowerCase() ?? '',request.signal,{deviceId:selection.deviceId,addressId:selection.addressId})
     if (!current()) return
     const preview=imported?payload:payload.slice(0,64*1024)
     nativeMrMeshRaw.value = { taskId, text: new TextDecoder().decode(preview)+(preview.length<payload.length?'\n【仅显示前64 KiB，完整原始响应已核证】':''), integrity: 'VERIFIED' }
@@ -381,7 +364,7 @@ async function readNativeMrMeshRaw(row: V2CollectionHistoryItem) {
     if (mrMeshRawRequest===request) mrMeshRawRequest=null
   }
 }
-function exactLocalMrRawTarget(row:V2CollectionHistoryItem):ExactMeshResultTarget|undefined {
+function exactLocalMrRawTarget(row:MrArchiveRow):ExactMeshResultTarget|undefined {
   const key=props.nativeScope,selected=meshSelection.value
   if(importedMrMesh.value||!key||!selected||!currentBinding(key)||!nativeMrMeshHistory.value?.includes(row)||
     row.operation!=='MR_MESH_LINK'||String(row.site_id)!==key.siteId||String(row.device_id)!==selected.deviceId||
@@ -392,7 +375,7 @@ function exactLocalMrRawTarget(row:V2CollectionHistoryItem):ExactMeshResultTarge
   return {...key,deviceId:selected.deviceId,addressId:selected.addressId,address:selected.address,role:selected.role,operation:'MR_MESH_LINK',
     taskId:row.task_id,sessionId:row.session_id,receiptSha256:row.raw_receipt_sha256,outcome:row.outcome,factCount:row.fact_count}
 }
-async function saveLocalMrRaw(row:V2CollectionHistoryItem){
+async function saveLocalMrRaw(row:MrArchiveRow){
   const exact=exactLocalMrRawTarget(row),epoch=localMrHistoryEpoch
   if(!exact||localMrRawSaving.value||nativeMrMeshHistoryLoading.value)return
   localMrRawSaving.value=true;localMrRawSaveNotice.value=''
@@ -546,7 +529,7 @@ async function readSwitches() {
         <p v-else-if="nativeMrMeshHistoryError" role="alert">{{ nativeMrMeshHistoryError }}</p>
         <template v-if="nativeMrMeshHistory">
           <p v-if="importedMrMesh">其他电脑回传 MR 事实与原始证据已核对；每页只检查 16 个历史任务。</p>
-          <p data-testid="native-mr-mesh-history-source">历史来源：{{ importedMrMesh ? '其他电脑回传（MACHINE_RETURN_RECONCILED）' : '本机采集（COMMITTED_RAW_AND_CURRENT_INDEX）' }}</p>
+          <p data-testid="native-mr-mesh-history-source">历史来源：{{ importedMrMesh ? '其他电脑回传（MACHINE_RETURN_RECONCILED）' : '本机采集（任务与归档索引已核对，打开时校验原始响应）' }}</p>
           <p v-if="!nativeMrMeshHistory.length">当前页没有已登记的 MR Mesh-Link History。</p>
           <div v-if="!importedMrMesh" role="status" data-testid="local-mr-mesh-page">接收时间 {{startTime}} 至 {{endTime}}（不含结束） · 第 {{localMrMeshPage+1}} 页 · 本页 {{nativeMrMeshHistory.length}} 条任务证据
             <button type="button" data-testid="local-mr-mesh-previous" :disabled="nativeMrMeshHistoryLoading || localMrMeshPage===0" @click="readNativeMrMeshHistory('previous')">上一页</button>
