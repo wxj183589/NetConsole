@@ -11,6 +11,8 @@ from time import monotonic
 
 from netconsole.core.v2_collection_resources import Pressure, ResourceAction
 
+_START_ROLLBACK_TIMEOUT = 2.0
+
 
 class ScheduleAdmission(str):
     ACCEPTED = "ACCEPTED"
@@ -92,8 +94,23 @@ class CollectionScheduler:
             Thread(target=self._worker, name=f"v2-collection-{index}", daemon=True)
             for index in range(max_active)
         ]
-        for worker in self._workers:
-            worker.start()
+        started: list[Thread] = []
+        try:
+            for worker in self._workers:
+                worker.start()
+                started.append(worker)
+        except BaseException as error:
+            # Constructor failure must not orphan workers already started.
+            # The partially constructed scheduler has no public shutdown path.
+            with self._condition:
+                self._closed = True
+                self._condition.notify_all()
+            deadline = monotonic() + _START_ROLLBACK_TIMEOUT
+            for worker in started:
+                worker.join(timeout=max(0.0, deadline - monotonic()))
+            if any(worker.is_alive() for worker in started):
+                raise RuntimeError("collection scheduler startup rollback did not drain") from error
+            raise
 
     def submit(
         self,
