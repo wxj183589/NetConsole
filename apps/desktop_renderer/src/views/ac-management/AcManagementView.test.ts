@@ -1,4 +1,10 @@
-import { describe, expect, it } from 'vitest'
+// @vitest-environment happy-dom
+
+import { flushPromises, mount } from '@vue/test-utils'
+import { describe, expect, it, vi } from 'vitest'
+
+import { getV2CollectionHistoryRawEvidence, getV2CollectionTaskStatus } from '../../api/v2CollectionHistory'
+import AcResourceBatchEvidence from './AcResourceBatchEvidence.vue'
 
 import source from './AcManagementView.vue?raw'
 import omniPeekSource from './AcOmniPeekExportDialog.vue?raw'
@@ -219,4 +225,49 @@ describe('AC Management resource view', () => {
     expect(source).not.toContain('cancelRefreshTask')
     expect(source).not.toContain('下发')
   })
+})
+
+vi.mock('../../api/v2CollectionHistory', () => ({
+  getV2CollectionHistoryRawEvidence: vi.fn(),
+  getV2CollectionTaskStatus: vi.fn(),
+}))
+
+it('keeps verified AC batch output readable when the optional command returns empty text', async () => {
+  const siteId = '3'
+  const launchId = 'a'.repeat(32)
+  const receipt = 'c'.repeat(64)
+  const taskId = '51'
+  const sessionId = '61'
+  const optionalCommand = 'display wlan ap unauthenticated'
+  vi.mocked(getV2CollectionTaskStatus).mockResolvedValue({
+    site_id: siteId, launch_id: launchId, task_id: taskId, session_id: sessionId, operation: 'AC_FIT_AP_RESOURCES',
+    state: 'COMPLETED', outcome: 'OBSERVED', fact_count: 1, completed_at_ns: '55',
+  })
+  vi.mocked(getV2CollectionHistoryRawEvidence).mockResolvedValue(new TextEncoder().encode(JSON.stringify({
+    'display wlan ap all': 'FIT-AP inventory',
+    'display wlan ap all address': 'FIT-AP addresses',
+    'display wlan ap all radio': 'FIT-AP radios',
+    [optionalCommand]: '',
+  })))
+  const wrapper = mount(AcResourceBatchEvidence, {
+    props: { siteId, launchId, batchId: 'b'.repeat(32), stateLabel: '已确认', item: {
+      ac_id: '1', address_id: '11', role: 'BACKUP', address: '192.0.2.9', name: 'Fixture AC', state: 'observed',
+      reason: null, task_id: taskId, session_id: sessionId, fact_count: 1, raw_receipt_sha256: receipt,
+    } },
+  })
+  try {
+    await flushPromises()
+    expect(getV2CollectionHistoryRawEvidence).toHaveBeenCalledWith({ siteId, launchId }, taskId, receipt, expect.any(AbortSignal))
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    const command = wrapper.get('[data-testid="native-ac-batch-evidence-command"]')
+    const output = '[data-testid="native-ac-batch-evidence-output"]'
+    expect(wrapper.get(output).text()).toBe('FIT-AP inventory')
+    await command.setValue(optionalCommand)
+    expect(wrapper.find(output).exists()).toBe(false)
+    expect(wrapper.text()).toContain('此命令的原始回显为空。')
+    await command.setValue('display wlan ap all radio')
+    expect(wrapper.get(output).text()).toBe('FIT-AP radios')
+  } finally {
+    wrapper.unmount()
+  }
 })

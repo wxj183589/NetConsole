@@ -55,7 +55,7 @@ watch(evidenceKey, async (key, _previous, onCleanup) => {
     const outputs: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(payload))
     if (!outputs || typeof outputs !== 'object' || Array.isArray(outputs)) throw new Error()
     const entries = Object.entries(outputs)
-    if (!entries.length || entries.some(([command, output]) => !command || typeof output !== 'string' || !output)) throw new Error()
+    if (!entries.length || entries.some(([command, output]) => !command || typeof output !== 'string')) throw new Error()
     commands.value = entries.map(([command, output]: [string, string]) => ({
       command, text: output.slice(0, previewLimit), truncated: output.length > previewLimit,
     }))
@@ -87,7 +87,8 @@ watch(evidenceKey, async (key, _previous, onCleanup) => {
         </select>
       </label>
       <p v-if="preview.truncated">{{ label('truncated') }}</p>
-      <pre data-testid="native-ac-batch-evidence-output">{{ preview.text }}</pre>
+      <p v-if="preview.text === ''">{{ label('emptyOutput') }}</p>
+      <pre v-else data-testid="native-ac-batch-evidence-output">{{ preview.text }}</pre>
     </template>
   </section>
 </template>
