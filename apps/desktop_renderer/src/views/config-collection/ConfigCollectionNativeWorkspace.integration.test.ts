@@ -120,11 +120,15 @@ it('selects a registered device backup address, runs ordinary native collection 
     await wrapper.findAll('button').find(b=>b.text()==='比较左右快照')!.trigger('click')
     await flushPromises()
     expect(wrapper.get('[data-testid="config-diff"]').text()).toContain('sysname B → sysname C')
+    await wrapper.get('[data-testid="config-snapshot-type"]').setValue('running')
+    expect(wrapper.get('[data-testid="config-diff"]').text()).toContain('sysname B → sysname C')
+    expect(wrapper.get('[data-testid="right-snapshot-choice"]').text()).toContain('保存配置')
     await wrapper.findAll('button').find(b=>b.text()==='导出 JSON')!.trigger('click')
     await flushPromises()
     expect(m.exportFile).toHaveBeenLastCalledWith({kind:'comparison',format:'json',
       left:{deviceId:device.device_id,addressId:'12',taskId:'13',configType:'running'},
       right:{deviceId:device.device_id,addressId:'12',taskId:'15',configType:'saved'}})
+    await wrapper.get('[data-testid="config-snapshot-type"]').setValue('saved')
     historyMissing=true
     await wrapper.get('[data-testid="config-collect"]').trigger('click')
     await flushPromises()
