@@ -17,7 +17,7 @@
 | N06 | P2 | 已复现 | `/ws/tasks` 重复推送事件 | F06/F07 |
 | N11 | P2 | 源码确认 | 每台交换机/AC 完成后在写事务内加载全站数据做组织同步 | 新 |
 | N14 | P2 | 源码确认 · 本分支已修复 | 磁盘低于阈值时 Raw 归档静默跳过 | 新 |
-| N17 | P2 | 源码检索确认 | 单 AP 原始日志目录没有保留期/清理 | 新 |
+| N17 | P2 | 源码检索确认 | 单 AP 原始日志目录没有保留期/清理 | 已修复 ✓ |
 | N03 | P2 | 源码确认 | AP 连接许可持有到落盘、DB 匹配结束 | 新 |
 | N07 | P3 | 源码确认 | 重试覆盖同名单 AP 原始日志 | 新 |
 | N09 | P3 | 源码确认 | 同一任务内 AP Identity 全量重建两次，第二次无异常保护 | 新 |
@@ -271,9 +271,11 @@ AOCI 索引中 `ap_identity_repository.py` 条目仍写“漂移即整体失败�
 
 **验证证据**：新增测试覆盖磁盘不足、容量上限、已保存、已禁用四种返回值（warning 仅在前两类出现）；`test_raw_capture.py` 30 全过；消费者集合（AC 管理 + 轨旁 Web + FIT-AP 部分成功 + ground unattended raw 生命周期）358 全过；变更文件 Ruff 与基线一致。
 
-## N17 · P2 · 源码检索确认：单 AP 原始日志无清理
+## N17 · P2 · 源码检索确认：单 AP 原始日志无清理（已修复 ✓）
 
 `files/rail_transit/trackside_ap/raw/ac/<run>/` 每次运行为每个 AP 写 `.log` 和 `.jsonl`。自动清理、局点保留期、Raw 归档清理均未引用该目录。5000 AP 每次约 1 万个文件，长期累积。
+
+修复（`h3c_ac_collect_service._cleanup_stale_ac_raw_runs`）：FIT-AP 光衰采集启动时顺带做一次保留期扫描——超过 Raw 归档保留期设置（`diagnostic/raw_capture_retention_days`，默认 30 天）的 run 目录被删除，扫描每小时至多一次（`runtime_cache/diagnostic/ac_raw_last_cleanup` 标记），符号链接与普通文件跳过，清理失败不影响采集（best-effort），删除数记入应用日志 `AC_RAW_RUNS_CLEANED`。正在运行的 run 目录 mtime 为当前时间，不可能落入过期范围。
 
 ## N03 · P2 · 源码确认：连接许可持有过久
 

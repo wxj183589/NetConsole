@@ -83,6 +83,7 @@ from netconsole.services.h3c_ac_collect_service import (
 )
 from netconsole.services.h3c_ac_collect_service import FitApOpticalCollectResult
 from netconsole.services.h3c_ac_collect_service import _select_fit_ap_neighbor_match
+from netconsole.services.h3c_ac_collect_service import _cleanup_stale_ac_raw_runs
 from netconsole.services.rail_transit import trackside_optical_collection
 from netconsole.services.rail_transit.trackside_optical_collection import (
     DEFAULT_TRACKSIDE_OPTICAL_CONCURRENCY,
@@ -8584,3 +8585,70 @@ def test_state_engine_three_pages_same_input_same_output():
         interface_name="GigabitEthernet2/0/10",
     )
     assert device_color == STATUS_COLORS["alarm"]
+
+
+def test_cleanup_stale_ac_raw_runs_removes_expired_runs_only(tmp_path):
+    import os
+    import time
+
+    paths = PathResolver(tmp_path)
+    ac_root = paths.trackside_ap_raw_dir("demo") / "ac"
+    now = time.time()
+    day = 86400
+
+    def _make_run(name: str, age_days: float) -> Path:
+        run_dir = ac_root / name
+        (run_dir / "fit_ap").mkdir(parents=True)
+        (run_dir / "fit_ap" / "ap-a.log").write_text("log", encoding="utf-8")
+        (run_dir / "ac-1.log").write_text("log", encoding="utf-8")
+        old = now - age_days * day
+        os.utime(run_dir, (old, old))
+        return run_dir
+
+    expired = _make_run("run-expired", 31)
+    fresh = _make_run("run-fresh", 2)
+    stray_file = ac_root / "stray.txt"
+    stray_file.parent.mkdir(parents=True, exist_ok=True)
+    stray_file.write_text("not a run", encoding="utf-8")
+    link_target = tmp_path / "outside-target"
+    link_target.mkdir(parents=True)
+    (link_target / "keep.log").write_text("log", encoding="utf-8")
+    stale_link = ac_root / "run-link"
+    stale_link.symlink_to(link_target, target_is_directory=True)
+
+    removed = _cleanup_stale_ac_raw_runs(paths, "demo")
+
+    assert removed == 1
+    assert not expired.exists()
+    assert fresh.exists()
+    assert stray_file.exists()
+    # Symlinks are never followed or removed, even when their target is old.
+    assert stale_link.is_symlink()
+    assert link_target.exists()
+
+    # Throttled: a second sweep within the hour is a no-op.
+    another_expired = _make_run("run-expired-2", 31)
+    assert _cleanup_stale_ac_raw_runs(paths, "demo") == 0
+    assert another_expired.exists()
+
+
+def test_cleanup_stale_ac_raw_runs_honors_retention_setting(tmp_path):
+    import os
+    import time
+
+    from netconsole.core.settings import SettingsStore
+    from netconsole.services.raw_capture import RAW_CAPTURE_RETENTION_DAYS_KEY
+
+    paths = PathResolver(tmp_path)
+    SettingsStore(paths).set_value(RAW_CAPTURE_RETENTION_DAYS_KEY, 7)
+    ac_root = paths.trackside_ap_raw_dir("demo") / "ac"
+    run_dir = ac_root / "run-ten-days"
+    run_dir.mkdir(parents=True)
+    (run_dir / "ap-a.log").write_text("log", encoding="utf-8")
+    ten_days_ago = time.time() - 10 * 86400
+    os.utime(run_dir, (ten_days_ago, ten_days_ago))
+
+    removed = _cleanup_stale_ac_raw_runs(paths, "demo")
+
+    assert removed == 1
+    assert not run_dir.exists()

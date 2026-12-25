@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import sys
 import time
 import traceback
@@ -89,7 +90,7 @@ from netconsole.services.neighbor_matcher import (
 )
 from netconsole.services.netmiko_connection import build_netmiko_params, choose_connection_target, sanitize_sensitive_text
 from netconsole.services.offline_ap_ledger import is_fit_ap_offline
-from netconsole.services.raw_capture import RawCaptureStore
+from netconsole.services.raw_capture import RAW_CAPTURE_RETENTION_DAYS_KEY, RawCaptureStore
 from netconsole.services.rail_transit.auto_ap_organization import AutomaticApOrganizationService
 from netconsole.services.terminal_profiles import (
     DEFAULT_FIT_AP_TELNET_PASSWORD,
@@ -1375,6 +1376,7 @@ def collect_h3c_fit_ap_optical(
         }
     )
     _safe_log_info("FIT_AP_OPTICAL_STARTED", _detail(ac_device, collect_run_uuid))
+    _cleanup_stale_ac_raw_runs(paths, site_name)
     progress("\u51c6\u5907\u66f4\u65b0FIT-AP\u5149\u8870...")
     try:
         _safe_log_info("FIT_AP_OPTICAL_AC_ENABLE_STARTED", _detail(ac_device, collect_run_uuid))
@@ -3306,6 +3308,64 @@ def _write_raw_files(
 
 def _persist_raw_logs() -> bool:
     return True
+
+
+_AC_RAW_CLEANUP_INTERVAL_SECONDS = 3600
+
+
+def _cleanup_stale_ac_raw_runs(paths: PathResolver, site_name: str) -> int:
+    """Best-effort retention sweep for per-run AC raw log directories.
+
+    Raw capture archives have their own retention, but the per-run
+    ``raw/ac/<run-uuid>`` directories (per-AP ``.log`` / ``_commands.jsonl``
+    files) previously had none and accumulated indefinitely — a 5000-AP run
+    alone writes ~10k files. Runs older than the raw capture retention
+    setting are removed, at most once per hour. Running collections are
+    never affected: their run directory mtime is current, far newer than
+    any retention cutoff. Failures never interrupt collection.
+    """
+
+    marker = paths.runtime_cache_dir / "diagnostic" / "ac_raw_last_cleanup"
+    try:
+        if time.time() - marker.stat().st_mtime < _AC_RAW_CLEANUP_INTERVAL_SECONDS:
+            return 0
+    except OSError:
+        pass
+    try:
+        retention_days = int(SettingsStore(paths).get_value(RAW_CAPTURE_RETENTION_DAYS_KEY, 30))
+    except (TypeError, ValueError):
+        retention_days = 30
+    if retention_days <= 0:
+        retention_days = 30
+    cutoff = time.time() - retention_days * 86400
+    root = paths.trackside_ap_raw_dir(site_name) / "ac"
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        entries = []
+    removed = 0
+    for entry in entries:
+        try:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            if entry.stat().st_mtime >= cutoff:
+                continue
+            shutil.rmtree(entry, ignore_errors=True)
+            if not entry.exists():
+                removed += 1
+        except OSError:
+            continue
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(_now(), encoding="utf-8")
+    except OSError:
+        pass
+    if removed:
+        _safe_log_info(
+            "AC_RAW_RUNS_CLEANED",
+            {"site": site_name, "removed": removed, "retention_days": retention_days},
+        )
+    return removed
 
 
 def _raise_if_cancelled(should_cancel: CancelCheck) -> None:
