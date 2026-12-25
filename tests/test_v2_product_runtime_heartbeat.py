@@ -50,7 +50,7 @@ def test_heartbeat_parked_native_release_does_not_wait_for_task_readback():
     assert row == {"run_id": 17, "reason": "TASK_READBACK_UNCONFIRMED", "state": "UNCONFIRMED"}
 
 
-def test_quick_ping_stop_cannot_be_lost_before_scheduled_launch(monkeypatch, tmp_path, enrolled):
+def test_quick_ping_stop_cannot_be_lost_before_scheduled_launch(monkeypatch, tmp_path, enrolled):  # noqa: F811
     from threading import Thread
 
     owned, *_ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
