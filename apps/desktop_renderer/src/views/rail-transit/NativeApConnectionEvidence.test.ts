@@ -111,6 +111,22 @@ it('rejects an unverified inferred AP or forged event while retaining no mislead
   }finally{wrapper.unmount()}
 })
 
+it.each([
+  ['APMGR_AP_ONLINE','AP_ONLINE','RUN'],
+  ['APMGR_AP_OFFLINE','AP_OFFLINE','IDLE'],
+] as const)('accepts verified %s evidence without inferring an AP identity',async(reportedEvent,eventKind,reportedState)=>{
+  const sha=hex(await crypto.subtle.digest('SHA-256',rawBytes))
+  const event={...row(sha),reported_event_type:reportedEvent,event_kind:eventKind,ap_name:'platform-ap-01',ap_reported_state:reportedState}
+  m.api.mockResolvedValue({...header,items:[event],has_more:false,next_cursor:null,scanned_count:1})
+  const wrapper=shallowMount(NativeApConnectionEvidence,{props:{target},global:{stubs}})
+  try{
+    await wrapper.get('[data-testid="ap-connection-read"]').trigger('click');await flushPromises()
+    expect(wrapper.findAll('[data-testid="ap-connection-row"]')).toHaveLength(1)
+    expect(wrapper.text()).toContain(eventKind==='AP_ONLINE'?'AC 报告 AP 上线':'AC 报告 AP 下线')
+    expect(wrapper.text()).not.toContain('证据范围或语义无效')
+  }finally{wrapper.unmount()}
+})
+
 it('filters reported Peer and Radio MACs exactly across scanned batches without merging distinct evidence',async()=>{
   const sha=hex(await crypto.subtle.digest('SHA-256',rawBytes))
   const first={...row(sha),peer_mac:'0200-0000-00b1',peer_radio_mac:'0200-0000-00a1'}

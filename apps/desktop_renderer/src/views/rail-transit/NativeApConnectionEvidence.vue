@@ -41,8 +41,10 @@ let starts:Array<ApConnectionCursor|undefined>=[undefined]
 const identityKey=(target:MrHistoryTarget)=>JSON.stringify([target.siteId,target.launchId,target.deviceId,target.addressId,target.role])
 const scopeKey=(target=props.target)=>JSON.stringify([identityKey(target),target.from,target.before])
 const rowKey=(row:ApConnectionEvent)=>[row.raw_session_id,row.raw_stream_id,row.sequence].join('/')
-const labels={LINK_UP:'设备报告链路建立',LINK_DOWN:'设备报告链路断开',ACTIVE_LINK_SWITCH:'设备报告主链路切换'}
-const reported={MESH_LINKUP:'链路建立原文',MESH_LINKDOWN:'链路断开原文',MESH_ACTIVELINK_SWITCH:'主链路切换原文'}
+const labels={LINK_UP:'设备报告链路建立',LINK_DOWN:'设备报告链路断开',ACTIVE_LINK_SWITCH:'设备报告主链路切换',
+  AP_ONLINE:'AC 报告 AP 上线',AP_OFFLINE:'AC 报告 AP 下线'}
+const reported={MESH_LINKUP:'链路建立原文',MESH_LINKDOWN:'链路断开原文',MESH_ACTIVELINK_SWITCH:'主链路切换原文',
+  APMGR_AP_ONLINE:'AP 上线原文',APMGR_AP_OFFLINE:'AP 下线原文'}
 function clearRaw(){
   rawRequest?.abort();rawRequest=undefined;raw.value=null;rawLoading.value=false;rawError.value='';copyStatus.value=''
 }

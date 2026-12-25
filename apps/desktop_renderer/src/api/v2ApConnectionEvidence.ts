@@ -7,7 +7,8 @@ import type {MrHistoryTarget} from './v2NativeMrHistory'
 export interface ApConnectionCursor {
   received_ns:string;session_id:IntegerWireId;raw_stream_id:IntegerWireId;sequence:IntegerWireId
 }
-const events={MESH_LINKUP:'LINK_UP',MESH_LINKDOWN:'LINK_DOWN',MESH_ACTIVELINK_SWITCH:'ACTIVE_LINK_SWITCH'} as const
+const events={MESH_LINKUP:'LINK_UP',MESH_LINKDOWN:'LINK_DOWN',MESH_ACTIVELINK_SWITCH:'ACTIVE_LINK_SWITCH',
+  APMGR_AP_ONLINE:'AP_ONLINE',APMGR_AP_OFFLINE:'AP_OFFLINE'} as const
 export interface ApConnectionEvent {
   site_id:IntegerWireId;source_id:IntegerWireId;generation_id:IntegerWireId;device_id:IntegerWireId;address_id:IntegerWireId
   current_catalog_role:'PRIMARY'|'BACKUP';historical_role:null;task_id:IntegerWireId;task_session_id:IntegerWireId
