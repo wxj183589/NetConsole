@@ -758,6 +758,7 @@ async function initializeSiteContext(committedSiteId = ''): Promise<void> {
 
 function handleSiteContextChanged(event: Event): void {
   deviceOperationSiteGeneration++
+  deleteSubmitting.value = false
   writeVisible.value = false
   clearWriteSecrets()
   clearEditingProfileState()
@@ -1506,12 +1507,18 @@ function deletePreviewText(rows: DeviceListItem[], token: DeviceDeleteToken): st
 
 async function deleteDeviceRows(rows: DeviceListItem[], requireOpticalHistoryRetention = false): Promise<void> {
   if (!rows.length || deleteSubmitting.value) return
+  const operationSiteGeneration = deviceOperationSiteGeneration
+  const operationSiteId = activeSiteId.value
+  const operationActive = (): boolean => componentActive
+    && operationSiteGeneration === deviceOperationSiteGeneration
+    && operationSiteId === activeSiteId.value
   deleteSubmitting.value = true
   try {
     const deviceUuids = rows.map(row => row.device_uuid)
     const token = requireOpticalHistoryRetention
       ? await issueDeviceDeleteToken(deviceUuids, true)
       : await issueDeviceDeleteToken(deviceUuids)
+    if (!operationActive()) return
     const accepted = await confirm({
       type: 'DESTRUCTIVE',
       title: requireOpticalHistoryRetention ? '检查光模块历史后删除设备' : rows.length === 1 ? '永久删除设备' : `永久删除 ${rows.length} 台设备`,
@@ -1526,10 +1533,12 @@ async function deleteDeviceRows(rows: DeviceListItem[], requireOpticalHistoryRet
       width: 'min(720px, calc(100vw - 32px))',
     })
     if (!accepted) return
+    if (!operationActive()) return
     cancelDeviceListRequests()
     const response = requireOpticalHistoryRetention
       ? await deleteDevices(deviceUuids, token.confirmation_token, true)
       : await deleteDevices(deviceUuids, token.confirmation_token)
+    if (!operationActive()) return
     deleteResults.value = deviceDeleteResultRows(rows, response)
     deleteResultsVisible.value = rows.length > 1 || deleteResults.value.some(item => item.status === 'failed')
     notifyDeviceInventoryChanged({ siteId: activeSiteId.value, deletedDeviceUuids: response.device_uuids.length ? response.device_uuids : deviceUuids })
@@ -1537,9 +1546,9 @@ async function deleteDeviceRows(rows: DeviceListItem[], requireOpticalHistoryRet
     if (failed) ElMessage.warning(`删除完成：成功 ${deleteResults.value.length - failed}，失败 ${failed}`)
     else ElMessage.success(rows.length === 1 ? '设备已永久删除' : `已删除 ${response.deleted} 台设备`)
   } catch (cause) {
-    ElMessage.error(errorMessage(cause, '设备删除失败'))
+    if (operationActive()) ElMessage.error(errorMessage(cause, '设备删除失败'))
   } finally {
-    deleteSubmitting.value = false
+    if (operationActive()) deleteSubmitting.value = false
   }
 }
 
