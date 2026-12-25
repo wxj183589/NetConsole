@@ -10,6 +10,7 @@ import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../p
 import { formatBusinessDateTime } from '../../utils/dateTime'
 import { identity } from './deviceInventoryIdentity'
 import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
+import V2SwitchLldpPanel from './V2SwitchLldpPanel.vue'
 
 const props = defineProps<{ siteId: string; launchId: string; detail: InventoryDetail }>()
 const selectedAddress = ref('')
@@ -72,6 +73,13 @@ function current(site: string, launch: string, device: string, address: string) 
     && identity(props.detail.device.device_id) === device && selectedAddress.value === address
     && addresses.value.some(row => identity(row.address_id) === address)
 }
+
+const portAddressId = computed(() => {
+  try {
+    return current(props.siteId, props.launchId, identity(props.detail.device.device_id), selectedAddress.value)
+      ? selectedAddress.value : ''
+  } catch { return '' }
+})
 
 function switchScope(): SwitchLldpScope {
   return {
@@ -250,13 +258,9 @@ function selectAddress(id: string) {
       v-if="selectedAddress && kind === 'switch'"
       :site-id="props.siteId" :launch-id="props.launchId" operation="SWITCH_LLDP"
       :device-id="props.detail.device.device_id" :address-id="selectedAddress" />
-    <details v-if="selectedAddress && kind === 'switch'" class="switch-port-task-history">
-      <summary>交换机端口采集历史与原文</summary>
-      <p>RAW_ONLY 表示仅保存原文，未发布当前端口事实。已保存观测可能来自之前的采集，请按任务核对原文。</p>
-      <V2CollectionHistoryPanel
-        :site-id="props.siteId" :launch-id="props.launchId" operation="SWITCH_PORT_INVENTORY"
-        :device-id="props.detail.device.device_id" :address-id="selectedAddress" />
-    </details>
+    <V2SwitchLldpPanel v-if="kind === 'switch'" ports-only
+      :site-id="props.siteId" :launch-id="props.launchId" :device-id="props.detail.device.device_id"
+      :addresses="addresses" :selected-address-id="portAddressId" />
     <V2CollectionHistoryPanel
       v-if="selectedAddress && kind === 'fit_ap'"
       :site-id="props.siteId" :launch-id="props.launchId" operation="FIT_AP_OPTICAL"
