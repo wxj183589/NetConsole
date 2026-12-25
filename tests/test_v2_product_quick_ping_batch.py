@@ -23,9 +23,16 @@ from test_v2_product_heartbeat_approval import _wait
 from test_v2_product_runtime_heartbeat import runtime_site_fixture
 
 
-@pytest.mark.parametrize("during_claim", [False, True], ids=["raw-preflight", "dispatch-claim"])
-@pytest.mark.parametrize("cycle_stop", [False, True], ids=["exact-task-stop", "ground-cycle-stop"])
-def test_exact_batch_cancel_before_native_launch_never_starts_child(monkeypatch, tmp_path, enrolled, during_claim, cycle_stop):
+@pytest.mark.parametrize("during_claim,cycle_stop,syslog_busy", [
+    pytest.param(False, False, False, id="raw-preflight-exact-task-stop"),
+    pytest.param(True, False, False, id="dispatch-claim-exact-task-stop"),
+    pytest.param(False, True, False, id="raw-preflight-ground-cycle-stop"),
+    pytest.param(True, True, False, id="dispatch-claim-ground-cycle-stop"),
+    pytest.param(False, True, True, id="ground-cycle-stop-independent-syslog-busy"),
+])
+def test_exact_batch_cancel_before_native_launch_never_starts_child(
+    monkeypatch, tmp_path, enrolled, during_claim, cycle_stop, syslog_busy,
+):
     owned, leaf, _, pin, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
     for module in (facts, raw, provision, runner):
         monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
@@ -105,7 +112,33 @@ def test_exact_batch_cancel_before_native_launch_never_starts_child(monkeypatch,
             resume.set()
         if cycle_stop:
             _wait(lambda: not client.get(ground_status_path, params=scope, headers=headers).json()["cycle"]["active"])
-            drained = client.post(cycle_stop_path, params=scope, headers=headers, json=plan)
+            if syslog_busy:
+                # The independent status route holds the Syslog lock without
+                # acquiring a listener. The selected batch has already drained.
+                assert owned.collector_guard_drained
+                status_entered, release_status = Event(), Event()
+                refresh = catalog.ProductRuntimeSyslog.refresh_idle_config
+
+                def pause_status(application):
+                    status_entered.set()
+                    assert release_status.wait(8)
+                    return refresh(application)
+
+                monkeypatch.setattr(catalog.ProductRuntimeSyslog, "refresh_idle_config", pause_status)
+                status_request = pool.submit(client.get, base + "syslog/status", params=scope, headers=headers)
+                try:
+                    assert status_entered.wait(5)
+                    drained = client.post(cycle_stop_path, params=scope, headers=headers, json=plan)
+                    assert not status_request.done()
+                    assert drained.status_code == 200, drained.text
+                    assert drained.json()["aggregate_start_available"]
+                    assert not drained.json()["aggregate_reserved_owners"]
+                    assert drained.json()["cycle"]["state"] == "STOPPED"
+                finally:
+                    release_status.set()
+                assert status_request.result(timeout=5).status_code == 200
+            else:
+                drained = client.post(cycle_stop_path, params=scope, headers=headers, json=plan)
             assert drained.status_code == 200, drained.text
             reopened = client.get(ground_status_path, params=scope, headers=headers).json()
             assert reopened["state"] == "OPEN" and not reopened["terminal_for_launch"]
