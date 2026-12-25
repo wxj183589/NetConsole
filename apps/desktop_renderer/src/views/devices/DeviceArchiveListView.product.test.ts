@@ -124,6 +124,37 @@ it('opens the original archive route on actual integer inventory, exact address 
   wrapper.unmount()
 })
 
+it('opens and verifies History with numeric IDs from the product backend', async () => {
+  const numericDevice = { ...row, device_id: 15 }
+  const numericAddresses = addresses.map((address, index) => ({ ...address, address_id: 16 + index }))
+  m.inventory.mockResolvedValue({ ...scope, items: [numericDevice], next_cursor: null, has_more: false })
+  m.detail.mockResolvedValue({ ...scope, device: numericDevice, controller_id: null, controller_name: null,
+    addresses: { items: numericAddresses, next_cursor: null, has_more: false },
+    ports: { items: [], next_cursor: null, has_more: false }, fit_aps: { items: [], next_cursor: null, has_more: false },
+  })
+  const page = { ...scope, operation: 'SWITCH_LLDP', device_id: 15, address_id: 17,
+    evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', next_cursor: null }
+  const numericItem = { ...item, device_id: 15, address_id: 17, task_id: 18, session_id: 9 }
+  m.history.mockResolvedValueOnce({ ...page, items: [numericItem] })
+  const wrapper = await render()
+  await button(wrapper, '查看').trigger('click'); await flushPromises()
+  await wrapper.get('select[aria-label="档案管理地址"]').setValue('17')
+  await wrapper.get('select[aria-label="档案观测类型"]').setValue('SWITCH_LLDP')
+  await button(wrapper, '读取采集档案').trigger('click'); await flushPromises()
+  expect(m.history.mock.lastCall?.[0]).toMatchObject({ deviceId: '15', addressId: '17', role: 'BACKUP' })
+  expect(wrapper.text()).toContain('已发布 · 事实 2 条')
+  await button(wrapper, '查看原始证据').trigger('click'); await flushPromises()
+  expect(m.raw.mock.lastCall?.slice(1, 3)).toEqual(['18', digest])
+  expect(wrapper.text()).toContain('独立核验的原始 LLDP')
+
+  m.history.mockResolvedValueOnce({ ...page, items: [{ ...numericItem, address_id: 16 }] })
+  await button(wrapper, '读取采集档案').trigger('click'); await flushPromises()
+  expect(wrapper.text()).toContain('采集档案不可读取或无法核实')
+  expect(button(wrapper, '查看原始证据')).toBeUndefined()
+  assertNoLegacy()
+  wrapper.unmount()
+})
+
 it('rejects mis-scoped history and clears old evidence after target change or runtime loss', async () => {
   const wrapper = await render()
   await button(wrapper, '查看').trigger('click'); await flushPromises()
