@@ -257,6 +257,81 @@ def test_unbound_replay_rejects_changed_scope_and_filtered_cursor(unbound_heartb
         read_unbound_replay_page(segment, selection, limit=101)
 
 
+def _legacy_heartbeat(seq=3, stamp="2026-12-17T18:30:26.240+08:00"):
+    return {
+        "sample_id": f"old-run:192.0.2.1:e842bbac:{seq}:{stamp}", "ts": stamp,
+        "site_id": "old-site", "automation_run_id": "old-run", "target_ip": "192.0.2.1",
+        "train_id": "train", "train_no": "01", "mr_id": "known", "mr_name": "MR",
+        "mr_position_code": "CT", "mr_role": "CT", "device_id": 5, "device_uuid": "known",
+        "seq": seq, "ok": False, "rtt_ms": None, "timeout_ms": 3000, "packet_size": 56,
+        "backend": "fping_v5_json", "error": "", "shard_id": "shard",
+        "current_ap_identity": "", "current_ap_name": "", "current_ap_mac": "", "station": "",
+        "section": "", "mileage": "", "rssi": None, "ac_snapshot_id": None, "ac_received_at": "",
+        "position_quality": "UNKNOWN", "ap_transition_context": "", "warmup_ignored": False,
+        "target_activation_started_at": "",
+    }
+
+
+def test_unversioned_heartbeat_is_explicitly_raw_unbound_with_pinned_coordinates(scope):
+    unknown = _legacy_heartbeat(stamp="2026-12-17T18:30:26.241") | {"seq": None}
+    raw, approved = _selected("HEARTBEAT_LEGACY_UNVERSIONED", _legacy_heartbeat(), unknown)
+    assert len(_legacy_heartbeat()) == 34
+
+    def no_lookup(**_kwargs):
+        pytest.fail("unversioned Heartbeat must not consult current device mapping")
+
+    static = SimpleNamespace(**(vars(scope[0]) | {"device_id_for_uuid": no_lookup}))
+    segment = verify_segment(raw, approved, static, scope[1])
+    assert segment.report()["address_bound"] == 0
+    assert segment.report()["unresolved_clocks"] == 1
+    assert not segment.report()["native_history_written"]
+    assert all(row.device_id is row.address_id is row.declared_role is row.ok is row.rtt_ms is row.warmup_ignored is None
+               for row in segment.rows)
+    selection = UnboundReplaySelection(approved, 8)
+    first = read_unbound_replay_page(segment, selection, limit=1)
+    assert first.next_cursor is not None
+    second = read_unbound_replay_page(segment, selection, after=first.next_cursor, limit=1)
+    assert second.next_cursor is None
+    items = first.items + second.items
+    assert [(row.ordinal, row.sequence, row.utc) for row in items] == [(1, 3, "2026-12-17T10:30:26.240Z"), (2, None, None)]
+    assert {row.binding_mismatch for row in items} == {"HISTORICAL_ADDRESS_ROLE_MISSING"}
+    assert [row.offset for row in items] == [0, len(items[0].original_line)]
+    assert b"".join(row.original_line for row in items) == raw
+    assert [row.ordinal for row in read_unbound_replay_page(segment, replace(selection, clock="KNOWN")).items] == [1]
+    assert [row.ordinal for row in read_unbound_replay_page(segment, replace(selection, clock="UNKNOWN")).items] == [2]
+    bound = ReplaySelection(approved, 8, 5, 10, "PRIMARY", "2026-12-17T10:30:26.000Z", "2026-12-17T10:30:27.000Z")
+    assert not read_replay_page(segment, bound).items
+    with pytest.raises(ValueError, match="verified selection"):
+        read_unbound_replay_page(segment, replace(selection, clock="KNOWN"), after=first.next_cursor)
+
+
+@pytest.mark.parametrize("change", [
+    {"site_id": "another-site"}, {"automation_run_id": "other-run"}, {"sample_id": "old-run:192.0.2.2:gen:3:time"},
+    {"sample_id": "old-run:192.0.2.1:gen:12:time"}, {"ok": None}, {"seq": True}, {"rtt_ms": 1e309},
+    {"position_quality": "invalid"}, {"device_uuid": "different"}, {"report_schema": 2},
+    {"_heartbeat_projection": {}}, {"address_role": "PRIMARY"}, {"quick_ping_run_id": "other-run"},
+])
+def test_unversioned_heartbeat_rejects_drift_and_versioned_envelopes(scope, change):
+    raw, approved = _selected("HEARTBEAT_LEGACY_UNVERSIONED", _legacy_heartbeat() | change)
+    with pytest.raises(ValueError, match="ordinal 1"):
+        verify_segment(raw, approved, *scope)
+
+
+def test_unversioned_heartbeat_cannot_downgrade_and_rejects_missing_fields_and_duplicates(scope):
+    original = _legacy_heartbeat()
+    raw, approved = _selected("HEARTBEAT", original)
+    with pytest.raises(ValueError, match="ordinal 1"):
+        verify_segment(raw, approved, *scope)
+    for change in ({}, {"ok": True, "rtt_ms": 2.0}):
+        raw, approved = _selected("HEARTBEAT_LEGACY_UNVERSIONED", original, original | change)
+        with pytest.raises(ValueError, match="ordinal 2"):
+            verify_segment(raw, approved, *scope)
+    del original["position_quality"]
+    raw, approved = _selected("HEARTBEAT_LEGACY_UNVERSIONED", original)
+    with pytest.raises(ValueError, match="ordinal 1"):
+        verify_segment(raw, approved, *scope)
+
+
 def test_unbound_replay_returns_a_744_row_segment_without_gaps_or_binding(scope):
     rows = [{"site_id": "old-site", "report_schema": 2, "automation_run_id": "old-run", "target_ip": "192.0.2.1",
              "device_uuid": "known", "device_id": 5, "ok": None, "rtt_ms": None, "mr_role": "CT",

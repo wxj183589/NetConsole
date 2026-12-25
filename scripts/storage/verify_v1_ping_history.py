@@ -18,6 +18,19 @@ _MAX_SEGMENT_ROWS = 20_000
 _MAX_LINE_BYTES = 128 * 1024
 
 
+_LEGACY_HEARTBEAT_PROFILE = "HEARTBEAT_LEGACY_UNVERSIONED"
+# Exact unversioned FleetPing payload from 3d09057f8^, without optional extensions.
+_LEGACY_HEARTBEAT_TEXT = frozenset({
+    "sample_id", "ts", "site_id", "automation_run_id", "target_ip", "train_id", "train_no", "mr_id",
+    "mr_name", "mr_position_code", "mr_role", "device_uuid", "backend", "error", "shard_id",
+    "current_ap_identity", "current_ap_name", "current_ap_mac", "station", "section", "mileage",
+    "ac_received_at", "position_quality", "ap_transition_context", "target_activation_started_at",
+})
+_LEGACY_HEARTBEAT_KEYS = _LEGACY_HEARTBEAT_TEXT | {
+    "device_id", "seq", "ok", "rtt_ms", "timeout_ms", "packet_size", "rssi", "ac_snapshot_id", "warmup_ignored",
+}
+
+
 class ReconciledStatic(Protocol):
     @property
     def source_site(self) -> str: ...
@@ -287,7 +300,37 @@ def _reject_constant(_value):
     raise ValueError("non-finite JSON constant in historical segment")
 
 
+def _legacy_heartbeat_fields(row, selection):
+    if (type(row) is not dict or row.keys() != _LEGACY_HEARTBEAT_KEYS
+            or any(type(row[key]) is not str for key in _LEGACY_HEARTBEAT_TEXT)
+            or row["site_id"] != selection.source_site or row["automation_run_id"] != selection.legacy_run
+            or row["device_uuid"] != row["mr_id"] or row["mr_role"] != row["mr_position_code"]
+            or type(row["ok"]) is not bool or type(row["warmup_ignored"]) is not bool
+            or any(type(row[key]) is not int or row[key] < 0 for key in ("timeout_ms", "packet_size"))
+            or any(row[key] is not None and type(row[key]) is not int for key in ("rssi", "ac_snapshot_id"))
+            or row["device_id"] is not None and (type(row["device_id"]) is not int or not 0 < row["device_id"] < 2**63)
+            or row["position_quality"] not in ("MATCHED", "UNKNOWN")
+            or row["ap_transition_context"] not in ("", "BEFORE_AP_TRANSITION", "AFTER_AP_TRANSITION")):
+        raise ValueError("unexpected unversioned Heartbeat payload or source run")
+    target, clock, sequence, rtt = (row[key] for key in ("target_ip", "ts", "seq", "rtt_ms"))
+    if (str(IPv4Address(target)) != target or not clock or len(clock) > 64
+            or (sequence is not None and (type(sequence) is not int or not 0 <= sequence < 2**63))
+            or (rtt is not None and (type(rtt) not in (int, float) or not 0 <= rtt <= 2**63 or not isfinite(rtt)))):
+        raise ValueError("invalid unversioned Heartbeat clock, target, sequence or result")
+    sample_id = row["sample_id"]
+    prefix = f"{selection.legacy_run}:{target}:"
+    parts = sample_id[len(prefix):].split(":", 2)
+    if (not sample_id.startswith(prefix) or len(parts) != 3 or not parts[2]
+            or not parts[1].isascii() or not parts[1].isdecimal()
+            or (sequence is not None and parts[1] != str(sequence))):
+        raise ValueError("unversioned Heartbeat sample differs from its approved run or coordinate")
+    # Preserve only source coordinates here. Identity and results remain in the original line.
+    return (sample_id,), target, clock, sequence, None, None, None, None, None, None
+
+
 def _fields(row, selection):
+    if selection.profile == _LEGACY_HEARTBEAT_PROFILE:
+        return _legacy_heartbeat_fields(row, selection)
     if (type(row) is not dict or type(row.get("report_schema")) is not int or row["report_schema"] != 2
             or row.get("site_id") != selection.source_site):
         raise ValueError("unexpected historical probe schema or source site")
@@ -336,7 +379,7 @@ def verify_segment(raw: bytes, selection: SegmentSelection, static: ReconciledSt
     A complete segment may contain up to 16 MiB and 20,000 rows.
     It opens no databases and grants no permission to write native History.
     """
-    if (type(selection) is not SegmentSelection or selection.profile not in ("QUICK_PING", "HEARTBEAT")
+    if (type(selection) is not SegmentSelection or selection.profile not in ("QUICK_PING", "HEARTBEAT", _LEGACY_HEARTBEAT_PROFILE)
             or type(selection.source_site) is not str or not selection.source_site
             or type(selection.legacy_run) is not str or not selection.legacy_run
             or type(selection.byte_length) is not int or not 1 <= selection.byte_length <= _MAX_SEGMENT_BYTES
@@ -353,6 +396,7 @@ def verify_segment(raw: bytes, selection: SegmentSelection, static: ReconciledSt
         key = decode_id(row["device_id"]), row["role"], row["address"]
         addresses.setdefault(key, []).append(decode_id(row["address_id"]))
 
+    legacy_heartbeat = selection.profile == _LEGACY_HEARTBEAT_PROFILE
     keys, rows, offset = set(), [], 0
     # The preflight fixed the exact LF count. Walk those boundaries without
     # holding a second collection of copied line payloads.
@@ -379,6 +423,7 @@ def verify_segment(raw: bytes, selection: SegmentSelection, static: ReconciledSt
             device = None
         exact = addresses.get((device, role, target), ())
         mismatch = (
+            "HISTORICAL_ADDRESS_ROLE_MISSING" if legacy_heartbeat else
             "DEVICE_UUID_UNRESOLVED" if device is None else
             "DEVICE_ID_CONFLICT" if old_id is not None and old_id != device else
             "HISTORICAL_ADDRESS_ROLE_MISSING" if role is None else
