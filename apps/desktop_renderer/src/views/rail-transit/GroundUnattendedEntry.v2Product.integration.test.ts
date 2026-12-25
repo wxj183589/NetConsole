@@ -26,6 +26,8 @@ const runtime = vi.hoisted(() => ({
   syslogStopFailed: false,
   failTasks: false,
   taskGate:undefined as Promise<void>|undefined,failStatus:false,loseStopResponse:false,
+  statusError: 0,
+  wrongStatusLaunch: false,
   failCatalog:false,failListener:false,catalogGate:undefined as Promise<void>|undefined,batchMode:false,
   aggregateAvailable: false,
   aggregateRequestPending: false,
@@ -158,7 +160,11 @@ function installTransport() {
         runtime.savedPlan={...binding,schema_ready:true,revision:'c'.repeat(64),plan:{...body.plan,quick_ping_targets:review(body.plan.quick_ping_targets),heartbeat_targets:review(body.plan.heartbeat_targets)}}
         return response(runtime.savedPlan)
       }
-      case 'unattended/status': return runtime.failStatus?response({detail:'status unavailable'},503):response(aggregateSnapshot())
+      case 'unattended/status': {
+        if (runtime.statusError || runtime.failStatus) return response({ detail: 'status unavailable' }, runtime.statusError || 503)
+        const status = aggregateSnapshot()
+        return response(runtime.wrongStatusLaunch ? { ...status, launch_id: 'wrong-launch' } : status)
+      }
       case 'unattended/live-summary': {
         expect(url.searchParams.get('device_id')).toBe('4')
         expect(url.searchParams.get('address_id')).toBe('5')
@@ -304,6 +310,7 @@ beforeEach(() => {
   runtime.config.integerPersistentReadOnly = scope
   runtime.requests.length = 0
   runtime.taskRuns = []
+  runtime.statusError = 0; runtime.wrongStatusLaunch = false
   runtime.drainState = 'OPEN'; runtime.stopResults = []; runtime.stopGate = undefined; runtime.failTasks = false;runtime.taskGate=undefined;runtime.failStatus=false;runtime.loseStopResponse=false; runtime.failCatalog=false;runtime.failListener=false;runtime.catalogGate=undefined;runtime.batchMode=false
   runtime.finiteStopCalls=[];runtime.groundSyslog=undefined;runtime.groundSyslogStops=0;runtime.aggregateAvailable=false;runtime.aggregateRequestPending=false;runtime.planBody=undefined;runtime.startGate=undefined;runtime.cycle=undefined;runtime.ownerStates={};runtime.resourceAction=undefined;runtime.heartbeatBatch=undefined;runtime.liveTargets=undefined;runtime.reservedOwners=undefined;runtime.heartbeatReady=false;runtime.heartbeatStartBody=undefined;runtime.planCapability=false;runtime.savedPlan=undefined;runtime.savedPutBody=undefined;runtime.syslogStartResult="PARTIAL"
   runtime.syslogStopRelease = undefined; runtime.syslogStopFailed = false
@@ -737,6 +744,76 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       assertNoLegacy()
     } finally { wrapper.unmount() }
   })
+
+  it.each(['startup', 'local cancellation'] as const)('recovers pending Host %s after remount and a transient status error', async (pending) => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    runtime.aggregateAvailable = true
+    const wrapper = await openPage('syslog', true)
+    try {
+      await waitPage(wrapper, '.native-syslog-page')
+      await wrapper.routeRouter.push({ name: 'ground-unattended-replay' })
+      await waitPage(wrapper, '[data-testid="ground-replay-route"]')
+      if (pending === 'startup') runtime.aggregateRequestPending = true
+      else runtime.cycle = {
+        active: false, state: 'STOPPING', period_seconds: 7, rounds_started: 1, rounds_completed: 0,
+        last_results: [], fault: null, generation: 7, local_stop_available: true, local_stop_pending: true,
+      }
+      runtime.statusError = 503
+      await wrapper.routeRouter.push({ name: 'ground-unattended', query: { tab: 'syslog' } })
+      await waitPage(wrapper, '.native-syslog-page')
+      await vi.waitFor(() => expect(wrapper.text()).toContain('V2 无人值守状态暂不可读取'))
+      expect(wrapper.find('[data-testid="ground-plan-start"]').exists()).toBe(false)
+      expect(wrapper.get('[data-testid="mature-syslog-start"]').attributes('disabled')).toBeDefined()
+
+      runtime.statusError = 0
+      const reads = countPath('/unattended/status')
+      await vi.advanceTimersByTimeAsync(5000)
+      await flushPromises()
+      expect(countPath('/unattended/status')).toBe(reads + 1)
+      if (pending === 'startup') {
+        expect(wrapper.text()).toContain('统一采集启动处理中')
+        expect(wrapper.get('[data-testid="mature-syslog-start"]').attributes('disabled')).toBeDefined()
+      } else {
+        expect(wrapper.text()).toContain('本监测计划排空中')
+        expect(wrapper.get('[data-testid="v2-unattended-cycle-stop"]').text()).toBe('继续确认本计划排空')
+        expect(wrapper.find('[data-testid="ground-plan-start"]').exists()).toBe(false)
+      }
+
+      runtime.statusError = 503
+      await vi.advanceTimersByTimeAsync(5000)
+      await vi.waitFor(() => expect(wrapper.text()).toContain('V2 无人值守状态暂不可读取'))
+      const readsBeforeLeaving = countPath('/unattended/status')
+      await wrapper.routeRouter.push({ name: 'ground-unattended-replay' })
+      await waitPage(wrapper, '[data-testid="ground-replay-route"]')
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(countPath('/unattended/status')).toBe(readsBeforeLeaving)
+      expect(runtime.requests.every(request => request.method === 'GET')).toBe(true)
+      assertNoLegacy()
+    } finally { wrapper.unmount() }
+  }, 15000)
+
+  it.each([401, 403, 409, 'wrong launch'] as const)('ends status recovery after definitive failure %s', async (failure) => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    runtime.statusError = 503
+    const wrapper = await openPage('syslog', true)
+    try {
+      await waitPage(wrapper, '.native-syslog-page')
+      await vi.waitFor(() => expect(wrapper.text()).toContain('V2 无人值守状态暂不可读取'))
+      runtime.statusError = typeof failure === 'number' ? failure : 0
+      runtime.wrongStatusLaunch = failure === 'wrong launch'
+      const reads = countPath('/unattended/status')
+      await vi.advanceTimersByTimeAsync(5000)
+      await flushPromises()
+      expect(countPath('/unattended/status')).toBe(reads + 1)
+      runtime.statusError = 0
+      runtime.wrongStatusLaunch = false
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(countPath('/unattended/status')).toBe(reads + 1)
+      expect(wrapper.get('[data-testid="mature-syslog-start"]').attributes('disabled')).toBeDefined()
+      expect(runtime.requests.every(request => request.method === 'GET')).toBe(true)
+      assertNoLegacy()
+    } finally { wrapper.unmount() }
+  }, 15000)
 
   it('serializes aggregate stop and polling, retries a confirmed pending drain, and blocks child starts for that launch', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })

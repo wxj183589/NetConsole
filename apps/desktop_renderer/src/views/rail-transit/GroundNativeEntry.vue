@@ -10,6 +10,7 @@ import GroundNativeResources from './GroundNativeResources.vue'
 import { provideGroundContext } from './useGroundUnattended'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { ApiRequestError } from '../../api/client'
 import { getIntegerUnattendedStatus, getIntegerUnattendedTasks, stopIntegerUnattended, stopIntegerUnattendedFinitePlan, stopIntegerSyslogRun } from '../../api/v2IntegerUnattended'
 import type { IntegerUnattendedStatus, IntegerUnattendedTasks, UnattendedOwner } from '../../api/v2IntegerUnattended'
 
@@ -39,6 +40,7 @@ const unattendedBusy = ref<'refresh' | 'stop' | ''>('')
 let unattendedRequest: AbortController | undefined
 let unattendedTaskRequest: AbortController | undefined
 let unattendedTimer: ReturnType<typeof setInterval> | undefined
+let unattendedStatusFailure: 'transient' | 'definitive' | undefined
 let removeUnattendedRuntimeListener: (() => void) | undefined
 const unattendedRuntimeAvailable = ref(true)
 const unattendedStopRequestedFor = ref('')
@@ -62,6 +64,7 @@ function cancelUnattendedTaskRead():void {
 function resetUnattended(message = ''): void {
   unattendedRequest?.abort()
   unattendedRequest = undefined
+  unattendedStatusFailure = undefined
   cancelUnattendedTaskRead()
   unattendedBusy.value = ''
   unattendedStatus.value = undefined; unattendedTasks.value = undefined
@@ -76,6 +79,12 @@ function applyUnattendedStatus(status: IntegerUnattendedStatus): void {
     throw new Error('Host 无人值守终止状态不一致，未确认当前状态')
   }
   unattendedStatus.value = status
+  unattendedStatusFailure = undefined
+}
+function isTransientStatusFailure(cause: unknown): boolean {
+  return cause instanceof ApiRequestError && ([502, 503, 504].includes(cause.status)
+    || cause.status === 0 && ['CONNECTION_RESET', 'BACKEND_CONNECTION_INTERRUPTED', 'BACKEND_RESTARTED',
+      'REQUEST_TIMEOUT', 'RAW_QUERY_TIMEOUT'].includes(cause.code))
 }
 async function readUnattendedStatus(
   scope: NonNullable<ReturnType<typeof unattendedScope>>, request: AbortController,
@@ -87,6 +96,7 @@ async function readUnattendedStatus(
     if(status.terminal_for_launch||unattendedError.value!=='V2 无人值守停止未确认，请核对状态。')unattendedError.value=''
   }catch(cause){
     if(!currentUnattendedRequest(scope,request))return
+    unattendedStatusFailure = isTransientStatusFailure(cause) ? 'transient' : 'definitive'
     // Keep a verified terminal receipt even if a follow-up cannot read it.
     if(!unattendedStatus.value?.terminal_for_launch)unattendedStatus.value=undefined
     unattendedError.value ||= cause instanceof Error&&cause.message==='Host 无人值守终止状态不一致，未确认当前状态'
@@ -327,7 +337,9 @@ onMounted(() => {
   })
   if (active.value) void refreshUnattended()
   unattendedTimer = setInterval(() => {
-    if(active.value&&(['OPEN','DRAIN_PENDING'].includes(unattendedStatus.value?.state||'')||!unattendedStatus.value&&stopRequestedForCurrentScope.value)) void refreshUnattended(true)
+    if (!active.value || !unattendedScope() || unattendedStatusFailure === 'definitive') return
+    if (unattendedStatusFailure === 'transient' || ['OPEN', 'DRAIN_PENDING'].includes(unattendedStatus.value?.state || '')
+      || !unattendedStatus.value && stopRequestedForCurrentScope.value) void refreshUnattended(true)
   }, 5000)
 })
 onBeforeUnmount(() => {
