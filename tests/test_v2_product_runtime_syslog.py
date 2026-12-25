@@ -3043,8 +3043,11 @@ def test_native_syslog_abandoned_recovery_skips_damaged_newer_run(monkeypatch, t
     assert len(tuple((leaf / "raw" / "syslog").glob("run-*"))) == {"same_page": 3, "next_launch": 4, "torn_cursor": 5}[paging]
 
 
-@pytest.mark.parametrize("one_shot,independent_during_cycle",[(False,False),(True,False),(False,True)])
-def test_ground_single_syslog_plan_stops_exact_run_without_closing_launch(monkeypatch,tmp_path,enrolled,one_shot,independent_during_cycle):
+@pytest.mark.parametrize("one_shot,independent_during_cycle,terminal_stop", [
+    (False, False, False), (True, False, False), (False, True, False),
+    (False, False, True),
+])
+def test_ground_single_syslog_plan_stops_exact_run(monkeypatch, tmp_path, enrolled, one_shot, independent_during_cycle, terminal_stop):
     from hashlib import sha256
     import sqlite3
     from netconsole.application.rail_transit import (
@@ -3111,6 +3114,27 @@ def test_ground_single_syslog_plan_stops_exact_run_without_closing_launch(monkey
         payload=b"<34>Dec 22 12:00:00 host syslog-only-plan"
         with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:udp.sendto(payload,("127.0.0.1",config.port))
         _wait(lambda:client.get(path+"syslog/status",params=scope,headers=headers).json()["traffic"]["UDP"]["raw_confirmed_records"]==1)
+        if terminal_stop:
+            from netconsole.backend.v2_product_runtime_syslog import ProductRuntimeSyslog
+            from test_v2_persistent_syslog_raw_run import assert_synthetic_syslog_raw_hashes
+
+            endpoint = path + "unattended/stop"
+            with monkeypatch.context() as delay:
+                delay.setattr(ProductRuntimeSyslog, "stop", lambda self: False)
+                pending = client.post(endpoint, params=scope, headers=headers)
+                assert pending.status_code == 202, pending.text
+                assert "ground_syslog_run" not in pending.json()
+                assert not list(control.glob("syslog-runtime-*-closed.proof"))
+            for _ in range(2):
+                stopped = client.post(endpoint, params=scope, headers=headers)
+                assert stopped.status_code == 200 and stopped.json()["state"] == "DRAINED", stopped.text
+                assert stopped.json()["ground_syslog_run"] == {**ground, "state": "ARCHIVED"}
+            status = client.get(path + "unattended/status", params=scope, headers=headers)
+            assert status.json()["ground_syslog_run"] == {**ground, "state": "ARCHIVED"}
+            assert len(list(control.glob("syslog-runtime-*-closed.proof"))) == 1
+            assert_synthetic_syslog_raw_hashes(leaf, (payload,))
+            assert owned.collector_guard_drained
+            return
         stop_path=path+"unattended/syslog-runs/"+str(ground["run_id"])+"/stop"
         assert client.post(stop_path,params={**scope,"session_id":str(int(ground["session_id"])+1)},headers=headers).status_code==403
         from netconsole.backend.v2_product_runtime_syslog import ProductRuntimeSyslog

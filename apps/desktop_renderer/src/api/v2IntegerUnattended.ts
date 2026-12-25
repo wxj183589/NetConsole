@@ -115,7 +115,8 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
     || (reserved.length>0 && !result.aggregate_request_pending && !result.cycle?.active && !result.cycle?.local_stop_pending))) throw new Error('无人值守预约所有者范围未确认')
   const groundSyslog=result.ground_syslog_run
   if(groundSyslog!==undefined && (!groundSyslog || !integerQuickPingIdText(groundSyslog.run_id) || !integerQuickPingIdText(groundSyslog.session_id)
-    || !['STOP_AVAILABLE','UNCONFIRMED','ARCHIVED'].includes(groundSyslog.state) || result.state!=='OPEN'
+    || !['STOP_AVAILABLE','UNCONFIRMED','ARCHIVED'].includes(groundSyslog.state)
+    || (result.state !== 'OPEN' && !(result.state === 'DRAINED' && groundSyslog.state === 'ARCHIVED'))
     || result.aggregate_request_pending || result.cycle?.active || result.cycle?.local_stop_pending || !result.owners.syslog.configured))
     throw new Error('本计划 Syslog 运行身份未确认')
   const hbBatch = result.heartbeat_batch

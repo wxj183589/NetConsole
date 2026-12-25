@@ -52,6 +52,29 @@ it.each([
   await expect(getIntegerUnattendedStatus(scope)).rejects.toThrow('Host')
 })
 
+it('accepts a verified archive after terminal drain while keeping old responses and pending rules', async () => {
+  const run = { run_id: '9007199254740993', session_id: '9007199254740995', state: 'ARCHIVED' }
+  const drained = {
+    ...ready, state: 'DRAINED', terminal_for_launch: true,
+    owners: { ...ready.owners, syslog: { configured: true, state: 'STOPPED', drain: 'DRAINED' } },
+  }
+  const openRun = { ...ready, ground_syslog_run: { ...run, state: 'STOP_AVAILABLE' } }
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce(json(openRun))
+    .mockResolvedValueOnce(json(drained))
+    .mockResolvedValueOnce(json({ ...drained, ground_syslog_run: run }))
+    .mockResolvedValueOnce(json({ ...pending, ground_syslog_run: run }))
+    .mockResolvedValueOnce(json({ ...drained, ground_syslog_run: { ...run, state: 'STOP_AVAILABLE' } }))
+    .mockResolvedValueOnce(json({ ...drained, state: 'DRAIN_FAILED', owners: { ...ready.owners, syslog: { configured: true, state: 'STOPPED', drain: 'FINALIZATION_FAILED' } }, ground_syslog_run: run }))
+  vi.stubGlobal('fetch', fetchMock)
+  expect(await getIntegerUnattendedStatus(scope)).toEqual(openRun)
+  expect(await getIntegerUnattendedStatus(scope)).toEqual(drained)
+  expect(await stopIntegerUnattended(scope)).toMatchObject({ ground_syslog_run: run })
+  await expect(getIntegerUnattendedStatus(scope)).rejects.toThrow('本计划 Syslog')
+  await expect(getIntegerUnattendedStatus(scope)).rejects.toThrow('本计划 Syslog')
+  await expect(getIntegerUnattendedStatus(scope)).rejects.toThrow('本计划 Syslog')
+})
+
 it('does not issue malformed identities or a newline-suffixed launch', async () => {
   const fetchMock = vi.fn()
   vi.stubGlobal('fetch', fetchMock)

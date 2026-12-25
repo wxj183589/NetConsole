@@ -100,7 +100,9 @@ function aggregateSnapshot() {
   const readyOwner = { ...activeOwner, state: drained || failed ? 'STOPPED' : 'READY' }
   return { ...binding, state, availability: 'ALL_CONFIGURED', terminal_for_launch: state !== 'OPEN', aggregate_start_available: runtime.aggregateAvailable && state === 'OPEN' && !runtime.cycle?.active && !runtime.cycle?.local_stop_pending && !runtime.aggregateRequestPending,aggregate_request_pending:runtime.aggregateRequestPending,
     ...(runtime.cycle ? {cycle:runtime.cycle} : {}),
-    ...(runtime.groundSyslog?{ground_syslog_run:runtime.groundSyslog}:{}),
+    ...(runtime.groundSyslog && (state === 'OPEN' || drained)
+      ? { ground_syslog_run: drained ? { ...runtime.groundSyslog, state: 'ARCHIVED' } : runtime.groundSyslog }
+      : {}),
     ...(runtime.heartbeatBatch ? {heartbeat_batch:runtime.heartbeatBatch} : {}),
     ...(runtime.liveTargets ? {live_targets:runtime.liveTargets} : {}),
     ...(runtime.reservedOwners ? {aggregate_reserved_owners:runtime.reservedOwners} : {}),
@@ -864,6 +866,7 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
   it('serializes aggregate stop and polling, retries a confirmed pending drain, and blocks child starts for that launch', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
     runtime.stopResults = ['DRAIN_PENDING', 'DRAINED']
+    runtime.groundSyslog = { run_id: 10, session_id: 11, state: 'STOP_AVAILABLE' }
     let release!: () => void
     runtime.stopGate = new Promise<void>(resolve => { release = resolve })
     const wrapper = await openPage('quick-ping')
@@ -890,8 +893,11 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       await vi.waitFor(() => expect(stop.attributes('disabled')).toBeUndefined())
       expect(wrapper.text()).toContain('仍有所有者排空未确认')
       expect(wrapper.text()).not.toContain('V2 无人值守：已停止')
+      expect(wrapper.find('[data-testid="v2-ground-syslog-run"]').exists()).toBe(false)
       await stop.trigger('click')
       await vi.waitFor(() => expect(wrapper.text()).toContain('V2 无人值守：已停止'))
+      expect(wrapper.get('[data-testid="v2-ground-syslog-run"]').text()).toContain('已停止并确认归档')
+      expect(wrapper.find('[data-testid="v2-ground-syslog-stop"]').exists()).toBe(false)
       expect(countPath('/unattended/stop')).toBe(2)
       expect(stop.attributes('disabled')).toBeDefined()
       expect(wrapper.findAll('button').find(button => button.text() === '开始检测')?.element.disabled).toBe(true)

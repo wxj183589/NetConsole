@@ -2618,6 +2618,7 @@ def open_v2_persistent_catalog(
         def _probe_shutdown_locked() -> str:
             """Shared terminal drain; never restart or release an unconfirmed owner."""
             nonlocal shutdown_result, shutdown_error
+            nonlocal ground_syslog_archive_confirmed
             if shutdown_result is not None:
                 return shutdown_result
             signal_failures = request_shutdown()
@@ -2638,6 +2639,10 @@ def open_v2_persistent_catalog(
                     if syslog_application is None:
                         syslog_closed = True
                     else:
+                        ground_run = (
+                            type(syslog_application) is ProductRuntimeSyslog
+                            and ground_syslog_scope == (syslog_application, syslog_application.current_scope)
+                        )
                         try:
                             syslog_closed = syslog_application.stop() is True
                         except Exception:
@@ -2647,6 +2652,8 @@ def open_v2_persistent_catalog(
                         # shutdown, nor keep an idle backend forever.
                         if type(syslog_application) in {IntegerSyslogDesktopRuntime, ProductRuntimeSyslog}:
                             syslog_released = syslog_application.shutdown_resources_released
+                        if ground_run and syslog_closed and syslog_released:
+                            ground_syslog_archive_confirmed = ground_syslog_scope
                 finally:
                     syslog_lock.release()
             heartbeat_closed = (drain_confirmed(heartbeat_owner.close) and not runtime_heartbeat_request.locked()
@@ -2888,7 +2895,8 @@ def open_v2_persistent_catalog(
                 **({"cycle": cycle_status, "heartbeat_batch": hb_batch_state,
                     "live_targets": live_scope_targets, "aggregate_reserved_owners": reserved_owners}
                    if runtime_admission is not None else {}),
-                **({"ground_syslog_run":ground_listener} if ground_listener is not None and state=="OPEN"
+                **({"ground_syslog_run": ground_listener} if ground_listener is not None
+                    and (state == "OPEN" or (state == "DRAINED" and ground_listener["state"] == "ARCHIVED"))
                     and not aggregate_pending and not cycle_status["active"] and not cycle_status["local_stop_pending"] else {}),
                 "availability": (
                     "EMPTY" if configured_count == 0 else
