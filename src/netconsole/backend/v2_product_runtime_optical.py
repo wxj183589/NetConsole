@@ -199,7 +199,7 @@ class RuntimeFitApOpticalOwner(ProductFitApOpticalOwner):
 
 
 def _verify_native_optical_page(site,root,rows,*,fit_ap_id,address_id,target,local):
-    """Verify each distinct receipt once; without a profile, prove every group.
+    """Verify each distinct persisted receipt independently of today's profile.
 
     Dynamic stores capture time; terminal History records task completion
     time. Seek on the existing target/time index from capture time, then
@@ -207,10 +207,10 @@ def _verify_native_optical_page(site,root,rows,*,fit_ap_id,address_id,target,loc
     Never scan beyond the bounded candidate page or invent a terminal result.
     """
     from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
-    proof_rows = rows if local is None else [row for row in rows if row[2] == local.source_id]
+    proof_rows = rows
     if not proof_rows:
         return
-    if local is not None and any(row[3] != local.generation_id for row in proof_rows):
+    if local is not None and any(row[2] == local.source_id and row[3] != local.generation_id for row in proof_rows):
         raise ValueError("optical Current local generation differs")
     interfaces=[row[0] for row in proof_rows]
     with closing(site._open("dynamic")) as db:
@@ -228,14 +228,14 @@ def _verify_native_optical_page(site,root,rows,*,fit_ap_id,address_id,target,loc
         groups.setdefault(key,[]).append(row)
     for (ac_id,source,generation,stamp,digest),selected in groups.items():
         candidates=read_collection_history(site,operation="FIT_AP_OPTICAL",device_id=fit_ap_id,address_id=address_id,
-            after_observed_at_ns=stamp,limit=33 if local is None else 32)
+            after_observed_at_ns=stamp,limit=33)
         matches=[item for item in candidates if item.raw_receipt_sha256==digest]
-        if (local is None and len(candidates) > 32) or len(matches)!=1:
+        if len(candidates) > 32 or len(matches)!=1:
             raise ValueError("optical Current terminal receipt unavailable or ambiguous")
         item=matches[0]
         if (item.source_id,item.generation_id,item.role,item.outcome)!=(source,generation,target.role,"OBSERVED") or type(item.fact_count) is not int or not 1<=item.fact_count<=128:
             raise ValueError("optical Current terminal History unconfirmed")
-        if local is None and (item.raw_locator or "").startswith("machine-transfer/"):
+        if (item.raw_locator or "").startswith("machine-transfer/"):
             # The locator selects the verifier only. No fallback on failed peer proof.
             _verify_peer_optical_group(site, root, item, ac_id=ac_id, stamp=stamp, selected=selected)
             continue

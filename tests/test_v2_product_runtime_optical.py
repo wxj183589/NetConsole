@@ -1434,19 +1434,19 @@ def test_native_optical_cold_current_refuses_unconfirmed_projection(ordinary,mon
         with closing(load_workbook(BytesIO(response.content),read_only=True)) as workbook:
             return list(workbook["轨旁AP业务"].values)[1:],list(workbook["观测证据"].values)[1:]
 
-    def assert_trackside_unavailable(client, launch_id=f.launch, *, profile_available=True):
+    def assert_trackside_unavailable(client, launch_id=f.launch, *, port_available=True):
         row=trackside(client,launch_id)
         assert row["ap_optical_state"]=="unavailable",row
         assert row["ap_rx_power"] is None and row["ap_optical_observed_at_ns"] is None
         assert row["association_state"]=="reported_ip_match" and row["switch_device_id"]==switch
-        # A missing local profile leaves this imported port's evidence unverified.
-        port_time, link, switch_rx = ("110", "UP", -3.4) if profile_available else (None, None, None)
+        # A disappeared pinned profile blocks port proof in the existing launch.
+        port_time, link, switch_rx = ("110", "UP", -3.4) if port_available else (None, None, None)
         assert row["lldp_observed_at_ns"] == "100" and row["switch_port_observed_at_ns"] == port_time
         assert (row["link_status"], row["switch_rx_power"], row["updated_at"]) == (link, switch_rx, port_time or "100")
         assert trackside(client,launch_id,optical_state="unavailable")==row
         assert trackside(client,launch_id,optical_state="observed") is None
-        if profile_available:
-            assert trackside(client,launch_id,fit_ap_id=peer_ap,optical_state="observed")["ap_rx_power"]==-9.5
+        assert trackside(client,launch_id,fit_ap_id=peer_ap)["ap_optical_state"]=="unavailable"
+        assert trackside(client,launch_id,fit_ap_id=peer_ap,optical_state="observed") is None
         rows,evidence=workbook_rows(client,launch_id,mode="selected",selected_ids=str(f.ap))
         assert len(rows)==len(evidence)==1 and rows[0][7]==switch_rx and rows[0][9] is None
         assert evidence[0][4:9]==("reported_ip_match","unavailable","100",None,port_time)
@@ -1479,7 +1479,7 @@ def test_native_optical_cold_current_refuses_unconfirmed_projection(ordinary,mon
         assert observed["ap_optical_state"]=="observed" and observed["ap_rx_power"]==-7.55
         with monkeypatch.context() as absent:
             absent.setattr(profile,"_pin_raw_object",missing_profile)
-            assert_trackside_unavailable(client,profile_available=False)
+            assert_trackside_unavailable(client,port_available=False)
         with f.runtime.hold_site() as (native_site,_,__):
             prior=read_collection_raw_evidence(native_site,first_task)
         with monkeypatch.context() as absent:
@@ -1492,7 +1492,7 @@ def test_native_optical_cold_current_refuses_unconfirmed_projection(ordinary,mon
                 with closing(site._open("dynamic",writable=True)) as db,db:
                     db.execute("UPDATE fit_ap_optical_current SET rx_dbm=-2 WHERE fit_ap_id=?",(f.ap,))
                 try:
-                    assert_trackside_unavailable(cold_client,unconfigured.launch_id,profile_available=False)
+                    assert_trackside_unavailable(cold_client,unconfigured.launch_id)
                 finally:
                     with closing(site._open("dynamic",writable=True)) as db,db:
                         db.execute("UPDATE fit_ap_optical_current SET rx_dbm=-7.55 WHERE fit_ap_id=?",(f.ap,))

@@ -39,8 +39,6 @@ def _hold_native_trackside_optical_verifier(runtime, site, root):
             return
 
         def verify(fit_ap_id, address_id, rows):
-            if local is not None and not any(row[2] == local.source_id for row in rows):
-                return True  # Peer/imported projection keeps its existing semantics.
             try:
                 target = preview_runtime_target(site, fit_ap_id, address_id)
                 _verify_native_optical_page(site, root, rows, fit_ap_id=fit_ap_id,
