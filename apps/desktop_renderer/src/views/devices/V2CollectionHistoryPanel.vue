@@ -107,6 +107,14 @@ async function load(next=false) {
       ...(cursor?{afterObservedAtNs:cursor.observed_at_ns,afterTaskId:cursor.task_id}:{}), limit: 20,
     })
     if(current!==epoch)return
+    if (page.site_id !== String(props.siteId) || page.launch_id !== props.launchId
+      || page.operation !== props.operation || String(page.device_id ?? '') !== String(props.deviceId)
+      || String(page.address_id ?? '') !== String(props.addressId)
+      || page.evidence !== 'COMMITTED_RAW_AND_CURRENT_INDEX' || !Array.isArray(page.items)
+      || page.items.some(item => item.site_id !== String(props.siteId) || item.operation !== props.operation
+        || String(item.device_id ?? '') !== String(props.deviceId) || String(item.address_id ?? '') !== String(props.addressId))) {
+      throw new Error('统一采集历史证据范围不一致')
+    }
     items.value = page.items
     formalCursor.value = page.next_cursor ?? null
     state.value = 'ready'

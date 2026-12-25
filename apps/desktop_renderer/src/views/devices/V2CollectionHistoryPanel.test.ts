@@ -46,6 +46,20 @@ it('queries the formal History index and replays the linked Raw evidence', async
   wrapper.unmount()
 })
 
+it('rejects a LLDP History page whose scope or evidence identity differs', async () => {
+  const switchProps = { ...props, operation: 'SWITCH_LLDP' as const }
+  mocks.getV2CollectionHistory.mockResolvedValueOnce({
+    site_id: props.siteId, launch_id: props.launchId, operation: 'SWITCH_PORT_INVENTORY',
+    device_id: props.deviceId, address_id: props.addressId, evidence: 'WRONG_EVIDENCE', items: [],
+  })
+  const wrapper = mount(Panel, { props: switchProps })
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+  expect(wrapper.get('[role="alert"]').text()).toContain('统一采集历史证据范围不一致')
+  expect(wrapper.find('tbody').exists()).toBe(false)
+  wrapper.unmount()
+})
+
 it.each([
   ['SWITCH_PORT_INCOMPLETE_PAGING', '命令回显分页未完成'],
   ['SWITCH_PORT_MISSING_COMMAND_EVIDENCE', '命令回显为空或缺失'],
