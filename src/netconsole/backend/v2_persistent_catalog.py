@@ -850,11 +850,14 @@ def open_v2_persistent_catalog(
                         spool.close()
                     raise
 
+            if collection_id is not None:
+                raise HTTPException(
+                    409, "当前只读历史不支持按运行筛选导出。清空运行 ID 后可按时间范围导出。", headers=_NO_STORE,
+                )
             try:
                 payload = build_v2_unattended_history_export(
                     site, operation=operation, from_at=from_at, before_at=before_at,
                     device_id=_optional_id(device_id), address_id=_optional_id(address_id),
-                    collection_id=_optional_id(collection_id),
                     read_history=read_collection_history, read_task=read_collection_task,
                     read_raw=read_collection_raw_evidence,
                 )
