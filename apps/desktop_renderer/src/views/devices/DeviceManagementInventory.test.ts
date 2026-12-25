@@ -1129,7 +1129,7 @@ describe('mature inventory write authorization', () => {
     wrapper.unmount()
   })
 
-  it('shows the exact persisted new device outside the current search without changing the filter or duplicating detail GET', async () => {
+  it.each(['edit','runtime','launch','refresh','create-only'] as const)('shows and safely manages exact persisted device outside the current search: %s', async change => {
     const wrapper = open(); await flushPromises()
     await wrapper.get('[data-testid="station"]').trigger('click'); await flushPromises()
     await wrapper.get('input').setValue('Old search')
@@ -1143,11 +1143,48 @@ describe('mature inventory write authorization', () => {
       controller_id: null, controller_name: null,
       addresses: { items: [], has_more: false, next_cursor: null },
       ports: { items: [], has_more: false, next_cursor: null }, fit_aps: { items: [], has_more: false, next_cursor: null } })
+    if(change==='create-only')m.ready.mockResolvedValueOnce(ready).mockResolvedValue({...ready,write_enabled:false,metadata_edit_enabled:false,device_create_enabled:true})
     await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
     expect(m.detail).toHaveBeenCalledTimes(1)
     expect(m.list.mock.lastCall?.[1]).toEqual({ search: 'Old search', organization: '2', kind: '' })
     expect(wrapper.text()).toContain('New device outside search')
     expect(wrapper.text()).toContain('不在当前筛选结果或本页中')
+    const savedEdit=wrapper.get('.device-detail-actions').findAll('button').find(button=>button.text()==='编辑')!
+    if(change==='create-only'){
+      expect(savedEdit.attributes('disabled')).toBe('')
+      const savedRetire=wrapper.get('.device-detail-actions').findAll('button').find(button=>button.text()==='退役')!
+      expect(savedRetire.attributes('disabled')).toBe('')
+      await savedEdit.trigger('click');await savedRetire.trigger('click');await flushPromises()
+      expect(m.detail).toHaveBeenCalledTimes(1);expect(m.update).not.toHaveBeenCalled();expect(m.retire).not.toHaveBeenCalled()
+      wrapper.unmount();return
+    }
+    expect(savedEdit.attributes('disabled')).toBeUndefined()
+    if(change==='runtime'){
+      m.runtime.mockReturnValue({hostType:'electron',integerPersistentReadOnly:{siteId:'9',launchId:launch}})
+      await savedEdit.trigger('click');await flushPromises()
+      expect(m.detail).toHaveBeenCalledTimes(1);expect(wrapper.find('[data-testid="inventory-save"]').exists()).toBe(false)
+      expect(m.update).not.toHaveBeenCalled();expect(m.retire).not.toHaveBeenCalled();wrapper.unmount();return
+    }
+    if(change==='launch'||change==='refresh'){
+      if(change==='launch')await wrapper.setProps({expectedLaunchId:'b'.repeat(32)})
+      else await clickText(wrapper,'刷新')
+      await flushPromises();expect(wrapper.find('.device-detail-actions').exists()).toBe(false)
+      expect(m.update).not.toHaveBeenCalled();expect(m.retire).not.toHaveBeenCalled();wrapper.unmount();return
+    }
+    const savedRetire=wrapper.get('.device-detail-actions').findAll('button').find(button=>button.text()==='退役')!
+    expect(savedRetire.attributes('disabled')).toBeUndefined()
+    m.confirm.mockResolvedValueOnce(false)
+    await savedRetire.trigger('click');await flushPromises()
+    expect(m.confirm.mock.lastCall?.[0].message).toContain('New device outside search')
+    expect(m.retire).not.toHaveBeenCalled()
+    const persisted = await m.detail.mock.results[0]!.value
+    m.detail.mockResolvedValueOnce(persisted)
+    await savedEdit.trigger('click'); await flushPromises()
+    expect(m.detail).toHaveBeenCalledTimes(2)
+    expect(m.detail.mock.lastCall?.[1]).toBe(highId)
+    expect(wrapper.get('[data-testid="inventory-device-name"]').element).toHaveProperty('value','New device outside search')
+    expect(m.update).not.toHaveBeenCalled()
+    await clickText(wrapper,'取消'); await flushPromises()
     await clickText(wrapper, '查看所属组织')
     expect(m.routePush.mock.lastCall?.[0].query.org_id).toBe('2')
     expect(wrapper.text()).not.toContain(highId)
