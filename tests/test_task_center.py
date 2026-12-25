@@ -1865,3 +1865,80 @@ def test_fastapi_serves_vue_spa_routes(tmp_path: Path) -> None:
     assert nested.status_code == 200 and 'id="app"' in nested.text
     assert desktop_tasks.status_code == 200 and 'id="app"' in desktop_tasks.text
     assert health.status_code == 200
+
+
+def test_task_websocket_does_not_replay_events_sent_by_db_poll() -> None:
+    """Events already delivered by the DB poll must not be replayed when the
+    realtime stream later yields their queued copies (and vice versa)."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from netconsole.backend.api.task_router import task_events_socket
+
+    class ScriptExhausted(RuntimeError):
+        pass
+
+    class FakeSubscription:
+        def __init__(self, items: list[dict]) -> None:
+            self._items = list(items)
+
+        def get(self, timeout: float = 0.5) -> dict:
+            if self._items:
+                return self._items.pop(0)
+            raise ScriptExhausted("script exhausted")
+
+        def close(self) -> None:
+            pass
+
+    db_batches = [
+        [
+            {"id": "e1", "sequence": 1, "type": "log"},
+            {"id": "e2", "sequence": 2, "type": "log"},
+        ],
+    ]
+
+    class FakeService:
+        def __init__(self) -> None:
+            self.events = SimpleNamespace(open_stream=lambda: subscription)
+
+        def last_event_sequence(self) -> int:
+            return 0
+
+        def list_tasks(self, limit: int = 200):
+            return []
+
+        def list_all_events(self, after_sequence: int = 0, limit: int = 500):
+            if db_batches:
+                return db_batches.pop(0)
+            return []
+
+    # e1 arrives via realtime first (its DB copy must be skipped in round 1);
+    # e2 is delivered by the DB poll in round 1 and its realtime copy arrives
+    # in round 2 (must be skipped there).
+    subscription = FakeSubscription(
+        [
+            {"id": "e1", "type": "log"},
+            {"id": "e2", "type": "log"},
+        ]
+    )
+    service = FakeService()
+    sent: list[dict] = []
+
+    class FakeWebSocket:
+        app = SimpleNamespace(state=SimpleNamespace(task_service=service))
+        query_params = SimpleNamespace(getlist=lambda _name: [])
+
+        async def accept(self) -> None:
+            pass
+
+        async def send_json(self, payload: dict) -> None:
+            sent.append(payload)
+
+        async def receive(self) -> dict:
+            await asyncio.sleep(3600)
+            return {"type": "websocket.disconnect"}  # pragma: no cover
+
+    asyncio.run(task_events_socket(FakeWebSocket()))
+
+    delivered_ids = [str(frame.get("id") or "") for frame in sent if frame.get("type") == "log"]
+    assert delivered_ids == ["e1", "e2"]
