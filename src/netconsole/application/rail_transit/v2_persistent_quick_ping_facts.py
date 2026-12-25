@@ -232,8 +232,18 @@ def publish_verified_quick_ping_completion(
             "slots": [[slot.sequence, slot.raw_file_id, slot.receipt_file_id] for slot in approval.slots],
             "receipts": [asdict(item) for item in run.receipts],
         }, sort_keys=True, separators=(",", ":")).encode("ascii")
-        _publish_verified_facts(site, history, run.claim.admitted.session_id, rows, proof=proof)
         admitted, target = run.claim.admitted, run.claim.approved_target
+        try:
+            _publish_verified_facts(site, history, admitted.session_id, rows, proof=proof)
+        except OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", None) != SQLITE_BUSY:
+                raise
+            # The repository rolls back any open transaction. Keep the same
+            # pinned Raw and owner proof for one bounded retry.
+            sleep(0.05)
+            with site.transaction_guard():
+                _require_claimed_raw_scope(site, run.claim)
+                _publish_verified_facts(site, history, admitted.session_id, rows, proof=proof)
         try:
             _mark_quick_ping_complete(site, run.claim)
         except OperationalError as exc:

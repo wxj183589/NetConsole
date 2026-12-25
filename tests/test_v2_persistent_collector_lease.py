@@ -1193,6 +1193,60 @@ def test_formal_desktop_quick_ping_retries_exact_terminal_after_real_sqlite_busy
     assert _head_task(tasks) == (("COMPLETED" if lock_outcome == "released" else "DISPATCH_CLAIMED"),)
 
 
+@pytest.mark.parametrize("lock_outcome", ["released", "held", "target_changed"])
+def test_formal_quick_ping_retries_first_history_commit_after_real_sqlite_busy(facts_trial, monkeypatch, lock_outcome):
+    facts, execution, tasks, history, paths, capture = facts_trial
+    run = capture(losses=(1,))
+    original_raw = [path.read_bytes() for path in paths[1:]]
+    before = history.read_bytes()
+    attempts = []
+    waits = []
+    publish = facts._publish_verified_facts
+
+    def track_publish(site, path, session, rows, *, proof):
+        attempts.append((session, rows, proof))
+        return publish(site, path, session, rows, proof=proof)
+
+    with closing(sqlite3.connect(history.as_uri() + "?mode=ro", uri=True, isolation_level=None)) as reader:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT count(*) FROM quick_ping_facts").fetchone() == (0,)
+
+        def wait_for_reader(seconds):
+            waits.append(seconds)
+            assert _head_task(tasks) == ("DISPATCH_CLAIMED",)
+            assert reader.execute("SELECT count(*) FROM quick_ping_facts").fetchone() == (0,)
+            assert reader.execute("SELECT count(*) FROM quick_ping_completion_evidence").fetchone() == (0,)
+            if lock_outcome != "held":
+                reader.rollback()
+            if lock_outcome == "target_changed":
+                with closing(sqlite3.connect(tasks.parent / "static.sqlite3")) as db, db:
+                    db.execute("UPDATE management_addresses SET address='127.0.0.2' WHERE address_id=22")
+
+        monkeypatch.setattr(facts, "_publish_verified_facts", track_publish)
+        monkeypatch.setattr(facts, "sleep", wait_for_reader)
+        if lock_outcome == "released":
+            complete = facts.publish_verified_quick_ping_completion(execution, run, current_launch_id=execution.launch_id)
+            approved = _completed_history_approval(facts, execution, complete)
+            assert [probe.outcome for probe in facts.read_completed_quick_ping_history(approved)] == [
+                "REPLY", "NO_REPLY", "REPLY",
+            ]
+            assert _head_task(tasks) == ("COMPLETED",)
+        else:
+            expected = sqlite3.OperationalError if lock_outcome == "held" else ValueError
+            message = "database is locked" if lock_outcome == "held" else "Raw target is not current"
+            with pytest.raises(expected, match=message) as error:
+                facts.publish_verified_quick_ping_completion(execution, run, current_launch_id=execution.launch_id)
+            if lock_outcome == "held":
+                assert error.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+            assert _head_task(tasks) == ("DISPATCH_CLAIMED",)
+            assert history.read_bytes() == before
+
+    assert waits == [0.05]
+    assert len(attempts) == (1 if lock_outcome == "target_changed" else 2)
+    assert all(attempt == attempts[0] for attempt in attempts)
+    assert original_raw == [path.read_bytes() for path in paths[1:]]
+
+
 def test_prior_read_consumes_independent_evidence_without_execution_or_raw(facts_trial, monkeypatch):
     facts, execution, tasks, _history, _paths, proof = facts_trial
     completion = facts.publish_verified_quick_ping_completion(
