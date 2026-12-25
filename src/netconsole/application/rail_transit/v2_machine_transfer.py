@@ -2730,38 +2730,41 @@ def _read_completed_collection_raw_evidence(
 ):
     try:
         return read_collection_raw_evidence(host, task)
-    except LookupError:
+    except (LookupError, ValueError) as exc:
+        from netconsole.repositories.v2_persistent_collection_tasks import (
+            CollectionAdmission, _require_committed_admission, read_collection_history_task,
+        )
+
+        # An admission alone does not authorize filesystem repair. The
+        # durable session must belong to the same task and source generation,
+        # even if its History row or Raw members have disappeared.
+        admission = CollectionAdmission(host.site_id, task, session, fact["operation"], source_id,
+                                        generation_id, target, address_id, fact["role"])
+        with closing(host._open("tasks")) as db:
+            _require_committed_admission(db, admission)
+        history = read_collection_history_task(host, task)
+        if history is not None and (
+            history.task_id, history.session_id, history.site_id, history.operation, history.source_id,
+            history.generation_id, history.device_id, history.address_id, history.role,
+        ) != (task, session, host.site_id, fact["operation"], source_id,
+              generation_id, target, address_id, fact["role"]):
+            raise ValueError("machine transfer completed Tasks and History identities differ; no replay") from exc
+
         if _restore_completed_collection_raw_pair(
             host, package_id=package_id, fact=fact, payload=payload, task=task, session=session,
             target=target, address_id=address_id, source_id=source_id, generation_id=generation_id,
         ):
             return read_collection_raw_evidence(host, task)
-        _restore_completed_collection_raw_pair_from_tasks(
-            host, package_id=package_id, fact=fact, payload=payload, task=task, session=session,
-            target=target, address_id=address_id, source_id=source_id, generation_id=generation_id,
-        )
-        _restore_completed_collection_history(
-            host,
-            package_id=package_id,
-            fact=fact,
-            payload=payload,
-            task=task,
-            session=session,
-            target=target,
-            address_id=address_id,
-            source_id=source_id,
-            generation_id=generation_id,
-        )
-        return read_collection_raw_evidence(host, task)
-    except ValueError:
-        if _restore_completed_collection_raw_pair(
-            host, package_id=package_id, fact=fact, payload=payload, task=task, session=session,
-            target=target, address_id=address_id, source_id=source_id, generation_id=generation_id,
-        ):
-            return read_collection_raw_evidence(host, task)
-        if not _restore_completed_mesh_raw_receipt(
-            host, package_id=package_id, fact=fact, payload=payload, task=task,
-        ):
+        if isinstance(exc, LookupError):
+            _restore_completed_collection_raw_pair_from_tasks(
+                host, package_id=package_id, fact=fact, payload=payload, task=task, session=session,
+                target=target, address_id=address_id, source_id=source_id, generation_id=generation_id,
+            )
+            _restore_completed_collection_history(
+                host, package_id=package_id, fact=fact, payload=payload, task=task, session=session,
+                target=target, address_id=address_id, source_id=source_id, generation_id=generation_id,
+            )
+        elif not _restore_completed_mesh_raw_receipt(host, package_id=package_id, fact=fact, payload=payload, task=task):
             raise
         return read_collection_raw_evidence(host, task)
 
@@ -2929,18 +2932,20 @@ def _check_completed_return(site, host, package_id, fact, payload, record, *, so
         source_id=source_id,
         generation_id=generation_id,
     )
-    status = read_collection_task(host, task)
-    if status is not None and status.state != "COMPLETED" and item.outcome == "OBSERVED":
-        _restore_completed_collection_task_state(host, status, item)
-        status = read_collection_task(host, task)
     if (
         (item.task_id,item.session_id,item.site_id,item.operation,item.source_id,item.generation_id,item.device_id,
          item.address_id,item.role,item.observed_at_ns,item.outcome,item.fact_count,item.raw_locator)
         != (task,session,site.site_id,fact["operation"],source_id,generation_id,target,address_id,
             fact["role"],stamp,"OBSERVED",len(fact["items"]),locator)
         or actual_payload != payload or receipt != expected_receipt
-        or status is None or (status.session_id,status.operation,status.state,status.outcome,status.fact_count,status.completed_at_ns)
-        != (session,fact["operation"],"COMPLETED","OBSERVED",len(fact["items"]),stamp)
+    ):
+        raise ValueError("machine transfer completed task evidence differs; no replay")
+    status = read_collection_task(host, task)
+    if status is not None and status.state != "COMPLETED":
+        _restore_completed_collection_task_state(host, status, item)
+        status = read_collection_task(host, task)
+    if status is None or (status.session_id,status.operation,status.state,status.outcome,status.fact_count,status.completed_at_ns) != (
+        session,fact["operation"],"COMPLETED","OBSERVED",len(fact["items"]),stamp,
     ):
         raise ValueError("machine transfer completed task evidence differs; no replay")
     with closing(host._open("tasks")) as db:
