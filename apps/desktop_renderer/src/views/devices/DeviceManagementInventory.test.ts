@@ -8,12 +8,12 @@ import { routerKey } from 'vue-router'
 import { ApiRequestError } from '../../api/client'
 
 const m = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), organizations: vi.fn(),
-  download: vi.fn(), lldp: vi.fn(), lldpStatus: vi.fn(), lldpCollect: vi.fn(), optical: vi.fn(), history: vi.fn(), raw: vi.fn(), nativeCollect: vi.fn(), configureSsh: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(),moveBatch:vi.fn(),retireSelection:vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
+  download: vi.fn(), lldp: vi.fn(), lldpStatus: vi.fn(), lldpCollect: vi.fn(), optical: vi.fn(), history: vi.fn(), rawEvidence: vi.fn(), nativeCollect: vi.fn(), configureSsh: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(),moveBatch:vi.fn(),retireSelection:vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: m.lldp, getSwitchLldpCollectionStatus: m.lldpStatus, collectSwitchLldp: m.lldpCollect }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: m.optical }))
 vi.mock('../../api/v2CollectionHistory', async importOriginal => ({
   ...(await importOriginal<typeof import('../../api/v2CollectionHistory')>()),
-  getV2CollectionHistory: m.history, getV2CollectionHistoryRaw: m.raw,
+  getV2CollectionHistory: m.history, getV2CollectionHistoryRawEvidence: m.rawEvidence,
 }))
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail,moveDeviceOrganizations:m.moveBatch,retireDeviceSelection:m.retireSelection }))
 vi.mock('../../api/v2IntegerCatalog', () => ({
@@ -72,7 +72,7 @@ describe('mature persistent inventory', () => {
     m.lldpStatus.mockReset().mockResolvedValue({ site_id: 8, launch_id: launch, device_id: highId, address_id: 3, collection_available: false })
     m.lldpCollect.mockReset()
     m.history.mockReset()
-    m.raw.mockReset()
+    m.rawEvidence.mockReset()
     m.ready.mockReset().mockResolvedValue({ model:'netconsole-v2-integer', schema_version:1, site_id:8, launch_id:launch,
       status:'ready', profile:'persistent-readonly', write_enabled:false })
     m.create.mockReset(); m.update.mockReset(); m.retire.mockReset(); m.routePush.mockReset().mockResolvedValue(undefined)
@@ -235,7 +235,7 @@ describe('mature persistent inventory', () => {
         raw_receipt_sha256: 'a'.repeat(64), raw_file_id: 'b'.repeat(32), receipt_file_id: 'c'.repeat(32),
         raw_locator: 'switch_port_inventory/session-14/1.raw' }],
     })
-    m.raw.mockResolvedValue(new TextEncoder().encode('this-task-port-raw ---- More ----'))
+    m.rawEvidence.mockResolvedValue(new TextEncoder().encode('this-task-port-raw ---- More ----'))
     const wrapper = open(); await flushPromises()
     await clickText(wrapper, '详情'); await flushPromises()
     await clickText(wrapper, '主 · 192.0.2.1'); await flushPromises()
@@ -250,7 +250,7 @@ describe('mature persistent inventory', () => {
     expect(wrapper.text()).not.toContain('本次 LLDP 已发布')
     await history!.findAll('button').find(button => button.text() === '回放 Raw')!.trigger('click')
     await flushPromises()
-    expect(m.raw).toHaveBeenCalledWith({ siteId: '8', launchId: launch }, taskId, expect.any(AbortSignal))
+    expect(m.rawEvidence).toHaveBeenCalledWith({ siteId: '8', launchId: launch }, taskId, 'a'.repeat(64), expect.any(AbortSignal))
     expect(history!.get('[data-testid="collection-history-raw"]').text()).toContain(`Task ${taskId}`)
     expect(history!.text()).toContain('this-task-port-raw ---- More ----')
     await clickText(wrapper, '备 · 198.51.100.8'); await flushPromises()
