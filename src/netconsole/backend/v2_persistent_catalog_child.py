@@ -34,7 +34,9 @@ from netconsole.application.rail_transit.v2_static_catalog_publish import (
 from netconsole.application.rail_transit.v2_trackside_ap_export import publish_trackside_ap_workbook
 from netconsole.backend.v2_persistent_catalog import open_v2_persistent_catalog
 from netconsole.backend.v2_product_closed_site_copy import copy_closed_product_site, preview_stopped_product_copy
-from netconsole.backend.v2_product_site_create import hold_other_site_labels, import_new_product_site
+from netconsole.backend.v2_product_site_create import (
+    ProductSiteImportUnconfirmed, hold_other_site_labels, import_new_product_site,
+)
 from netconsole.backend.v2_persistent_copy_catalog import serve_stopped_copy_from_parent
 from netconsole.backend.v2_product_copy_reader import copy_origin_binding, copy_reader_binding, hold_approved_product_copy_reader
 from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider
@@ -287,6 +289,8 @@ class _SelectedStaticActions:
                     result = "preview"
         except FileExistsError:
             result = "exists"
+        except ProductSiteImportUnconfirmed:
+            result = "unconfirmed"
         except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
             result = "failed"
         _event(output, commands[command], request_id=request_id, status=result, **fields)
