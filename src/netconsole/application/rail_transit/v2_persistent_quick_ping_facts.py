@@ -6,7 +6,8 @@ from hashlib import sha256
 from ipaddress import ip_address
 import json
 from math import isfinite
-from sqlite3 import DatabaseError
+from sqlite3 import DatabaseError, OperationalError, SQLITE_BUSY
+from time import sleep
 from types import SimpleNamespace
 import re
 
@@ -232,8 +233,24 @@ def publish_verified_quick_ping_completion(
             "receipts": [asdict(item) for item in run.receipts],
         }, sort_keys=True, separators=(",", ":")).encode("ascii")
         _publish_verified_facts(site, history, run.claim.admitted.session_id, rows, proof=proof)
-        _mark_quick_ping_complete(site, run.claim)
         admitted, target = run.claim.admitted, run.claim.approved_target
+        try:
+            _mark_quick_ping_complete(site, run.claim)
+        except OperationalError as exc:
+            if (getattr(exc, "sqlite_errorcode", 0) & 0xff) != SQLITE_BUSY:
+                raise
+            # The failed Tasks transaction has rolled back. Give a reader one
+            # short opportunity to release its lock while we still hold Raw.
+            sleep(0.05)
+            with site.transaction_guard():
+                _require_claimed_raw_scope(site, run.claim)
+                saved_target, _, saved_rows, saved_proof = _read_quick_ping_completion_evidence(
+                    site, task_id=admitted.task_id, session_id=admitted.session_id,
+                    launch_id=approval.launch_id, expected_state="DISPATCH_CLAIMED",
+                )
+                if (saved_target, saved_rows, saved_proof) != (target, rows, proof):
+                    raise ValueError("Quick Ping committed History changed before terminal retry")
+                _mark_quick_ping_complete(site, run.claim)
         facts_digest = _facts_content_sha256(rows)
         _require_completed_facts_scope(site, target, admitted)
         _read_published_facts(site, admitted, target, approval.launch_id, expected_facts_sha256=facts_digest)
