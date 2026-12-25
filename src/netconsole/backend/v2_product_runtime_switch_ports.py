@@ -162,10 +162,10 @@ def _verified_native_port_current(site, root, current, *, device_id, address_id,
     # of an indexed observation. Exact target, source, generation and timestamp
     # require the terminal proof even if its locator is missing or damaged.
     # Peer/import observations without that index keep their reader contract.
-    if not native_required and not any(
-        (item.source_id,item.generation_id)==(source,generation)
-        for item in items
-    ):
+    # Only an unindexed legacy peer observation may use this compatibility
+    # path. An existing target/time History row with a different provenance
+    # is conflicting evidence and must pass the exact checks below.
+    if not native_required and not items:
         return
     if len(items)!=1:
         raise ValueError("switch port Current terminal History is not unique")

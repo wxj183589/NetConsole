@@ -28,7 +28,7 @@ from test_v2_persistent_switch_ports import _INTERFACE, _LLDP, _OPTICAL, _zte_ou
 
 
 @pytest.mark.parametrize("profile_state", ["missing", "replaced"])
-@pytest.mark.parametrize("damage", ["raw_missing", "raw_changed", "projection_changed", "locator_missing", "locator_changed"])
+@pytest.mark.parametrize("damage", ["raw_missing", "raw_changed", "projection_changed", "locator_missing", "locator_changed", "history_source_changed"])
 def test_native_switch_current_verifies_original_target_after_profile_loss(ordinary, monkeypatch, profile_state, damage):  # noqa: F811
     from fastapi import FastAPI
     from netconsole.backend.desktop_session import DesktopSessionMiddleware
@@ -146,6 +146,10 @@ def test_native_switch_current_verifies_original_target_after_profile_loss(ordin
             raw_path.unlink()
         elif damage == "raw_changed":
             raw_path.write_bytes(original_raw.replace(b"-2.10", b"-1.11"))
+        elif damage == "history_source_changed":
+            with closing(site._open("history", writable=True)) as db, db:
+                db.execute("UPDATE collection_history_index SET source_id=? WHERE task_id=?",
+                    (peer_source, proofs[0].item.task_id))
         elif damage.startswith("locator_"):
             with closing(site._open("history", writable=True)) as db, db:
                 db.execute("UPDATE collection_history_index SET raw_locator=? WHERE task_id=?",
@@ -170,6 +174,8 @@ def test_native_switch_current_verifies_original_target_after_profile_loss(ordin
             assert history(1).json()["items"][0]["rx_dbm"] == -8.4
             if damage == "locator_missing":
                 assert history(0).json()["items"] == []
+            elif damage == "history_source_changed":
+                assert history(0).status_code == 403
             elif damage.startswith(("raw_", "locator_")):
                 assert history(0).status_code == 503
             else:
@@ -178,6 +184,10 @@ def test_native_switch_current_verifies_original_target_after_profile_loss(ordin
         finally:
             if damage.startswith("raw_"):
                 raw_path.write_bytes(original_raw)
+            elif damage == "history_source_changed":
+                with closing(site._open("history", writable=True)) as db, db:
+                    db.execute("UPDATE collection_history_index SET source_id=? WHERE task_id=?",
+                        (proofs[0].item.source_id, proofs[0].item.task_id))
             elif damage.startswith("locator_"):
                 with closing(site._open("history", writable=True)) as db, db:
                     db.execute("UPDATE collection_history_index SET raw_locator=? WHERE task_id=?",
