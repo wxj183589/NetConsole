@@ -17,6 +17,37 @@ vi.mock('../../api/v2IntegerHistoryIndex',async original=>({...await original<ty
 const button=defineComponent({props:{disabled:Boolean},emits:['click'],setup(props,{slots,emit}){return()=>h('button',{disabled:props.disabled,onClick:()=>emit('click')},slots.default?.())}})
 const binding={siteId:'19',launchId:'a'.repeat(32),kind:'HEARTBEAT' as const,deviceId:'17',from:'2026-12-21T00:00:00.000Z',before:'2026-12-22T00:00:00.000Z'}
 const targets=[{...binding,addressId:'13',role:'BACKUP' as const,name:'A',address:'10.0.0.3'},{...binding,addressId:'14',role:'PRIMARY' as const,name:'A',address:'10.0.0.4'}]
+
+it('clears evidence from the previous observation before opening details for another address', async () => {
+  request.mockReset().mockImplementation(async (selection: HistorySelection) => ({
+    items: [{ run_id: 1, session_id: null, sequence: 1, task_id: null, capture_launch_id: null,
+      source_id: 4, generation_id: 5, device_id: 17, address_id: Number(selection.addressId), role: selection.role,
+      received_at: binding.from, received_utc: binding.from }],
+    has_more: false, next_cursor: null,
+  }))
+  const actions: string[] = []
+  const wrapper = mount(GroundNativeMultiAddressHistory, {
+    props: { targets },
+    attrs: {
+      onClearDetail: () => actions.push('clear'),
+      onDetail: (_row: unknown, selection: HistorySelection) => actions.push('detail ' + selection.addressId),
+      onNearby: (_row: unknown, selection: HistorySelection) => actions.push('nearby ' + selection.addressId),
+    },
+    global: { stubs: { ElButton: button } },
+  })
+  try {
+    await flushPromises()
+    actions.length = 0
+    const [backup, primary] = wrapper.findAll('ol > li')
+    await backup!.findAll('button')[0]!.trigger('click')
+    await backup!.findAll('button')[1]!.trigger('click')
+    await primary!.findAll('button')[1]!.trigger('click')
+    await backup!.findAll('button')[0]!.trigger('click')
+    expect(actions).toEqual(['clear', 'detail 13', 'nearby 13', 'clear', 'nearby 14', 'clear', 'detail 13'])
+    expect(wrapper.get('ol > li.focused').text()).toContain('10.0.0.3')
+  } finally { wrapper.unmount() }
+})
+
 it('retains all equal-time observations across bounded lane pages and does not advance on another lane failure',async()=>{
   let fail=true
   request.mockImplementation(async (selection:HistorySelection,options:{after?:{sequence:number}})=>{
@@ -686,6 +717,13 @@ it('locates the exact verified Heartbeat loss from the quality list in the repla
     expect(wrapper.get('ol li.focused').text()).toContain('08:00:00.456')
     expect(wrapper.findComponent({name:'HistoryV2TimeNavigator'}).props('selectedTime')).toBe(second)
     expect(wrapper.get('[data-testid="native-replay-clock"]').text()).toContain('已暂停')
+    const clearCount = wrapper.emitted('clearDetail')!.length
+    await quality.findAll('button').find(item => item.text() === '段前 Syslog')!.trigger('click')
+    expect(wrapper.emitted('clearDetail')).toHaveLength(clearCount + 1)
+    expect(wrapper.emitted('lossContext')?.[0]).toEqual([
+      expect.objectContaining({ target: expect.objectContaining({ addressId: '13' }), receivedAt: first }), 'before',
+    ])
+    expect(wrapper.findComponent({name:'HistoryV2TimeNavigator'}).props('selectedTime')).toBe(first)
   }finally{wrapper.unmount()}
 })
 
