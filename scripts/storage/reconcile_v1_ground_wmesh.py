@@ -15,6 +15,7 @@ from ipaddress import ip_address
 from pathlib import Path
 
 from netconsole.application.rail_transit.v2_legacy_wmesh_conversion import (
+    preflight_legacy_wmesh_source,
     prepare_legacy_wmesh_conversion,
 )
 from netconsole.core.v2_static_snapshot_validation import MAX_SNAPSHOT_BYTES, preflight_static_snapshot
@@ -60,15 +61,16 @@ def reconcile_v1_ground_wmesh(
     Set include_fit_aps only if the approved Static conversion used it.
     Historical role proof and import receipts are separate contracts.
     """
+    site_root, _ = preflight_legacy_wmesh_source(index, site_id=source_site, received_window=received_window)
+    checked_path(index)
     snapshot = preflight_static_snapshot(target_snapshot, expected_site_id=target_site)
-    evidence = prepare_legacy_wmesh_conversion(index, site_id=source_site, received_window=received_window)
-    site_root = index.parents[3]
     options = {} if include_fit_aps is False else {"include_fit_aps": include_fit_aps}
     identity = reconcile_device_identities(
         site_root / "db/devices.db", source_site=source_site, target_site=target_site,
         display_name=display_name, expected_source_sha256=approved_device_sha256, target_snapshot=target_snapshot,
         **options,
     )
+    evidence = prepare_legacy_wmesh_conversion(index, site_id=source_site, received_window=received_window)
     mrs = {row["device_id"] for row in snapshot.records["devices"] if row["kind"] == "mr"}
     addresses = {}
     for row in snapshot.records["management_addresses"]:

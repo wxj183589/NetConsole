@@ -393,14 +393,9 @@ def _read_candidates(conn: sqlite3.Connection, root: Path, site_id: str,
     )
 
 
-def prepare_legacy_wmesh_conversion(index: Path, *, site_id: str,
-                                    received_window: tuple[str, str] | None = None) -> LegacyWmeshConversion:
-    """Read one selected stopped V1 development site or an isolated fixture.
-
-    Candidates must be mapped to an approved V2 site/device/address and committed
-    through a migration-aware receipt path before any formal V2 event readback.
-    Partial or malformed report details remain original Raw evidence only.
-    """
+def preflight_legacy_wmesh_source(index: Path, *, site_id: str,
+                                 received_window: tuple[str, str] | None = None) -> tuple[Path, tuple[int, int] | None]:
+    """Validate the requested scope and return its site root without opening evidence."""
     window = None
     if received_window is not None:
         if not isinstance(received_window, tuple) or len(received_window) != 2:
@@ -418,4 +413,16 @@ def prepare_legacy_wmesh_conversion(index: Path, *, site_id: str,
         if (not index.is_relative_to(test_runs) or len(index.relative_to(test_runs).parts) < 2 + len(expected)
                 or index.parts[-len(expected):] != expected):
             raise ValueError("source must be the selected V1 development site or an isolated Workspace fixture")
+    return index.parents[len(_INDEX_TAIL) - 1], window
+
+
+def prepare_legacy_wmesh_conversion(index: Path, *, site_id: str,
+                                    received_window: tuple[str, str] | None = None) -> LegacyWmeshConversion:
+    """Read one selected stopped V1 development site or an isolated fixture.
+
+    Candidates must be mapped to an approved V2 site/device/address and committed
+    through a migration-aware receipt path before any formal V2 event readback.
+    Partial or malformed report details remain original Raw evidence only.
+    """
+    _, window = preflight_legacy_wmesh_source(index, site_id=site_id, received_window=received_window)
     return read_quiescent_sqlite(index, lambda conn: _read_candidates(conn, index.parent, site_id, window))

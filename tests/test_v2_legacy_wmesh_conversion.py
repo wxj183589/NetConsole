@@ -18,6 +18,7 @@ from netconsole.application.rail_transit.v2_legacy_wmesh_conversion import (
     prepare_legacy_wmesh_conversion,
 )
 from netconsole.storage.quiescent_sqlite import QuiescentSqliteError
+from scripts.storage import reconcile_v1_ground_wmesh as wmesh_audit
 from scripts.storage.convert_v1_device_static import convert
 from scripts.storage.reconcile_v1_ground_wmesh import main, preview_v1_ground_wmesh, reconcile_v1_ground_wmesh
 
@@ -216,7 +217,7 @@ def test_batch_budget_rejects_the_whole_read_instead_of_silently_truncating(tmp_
     pytest.param("示例12号线", False, id="chinese-site"),
     pytest.param("fixture", True, id="with-fit-aps"),
 ])
-def test_site_audit_requires_original_identity_and_never_infers_address_role(tmp_path, site_id, include_fit_aps):
+def test_site_audit_requires_original_identity_and_never_infers_address_role(tmp_path, site_id, include_fit_aps, monkeypatch):
     index = _index(tmp_path, site_id)
     source = index.parents[3] / "db/devices.db"
     source.parent.mkdir()
@@ -305,8 +306,16 @@ def test_site_audit_requires_original_identity_and_never_infers_address_role(tmp
     )
     assert json.loads(cli.stdout) == preview
     assert not cli.stderr
-    with pytest.raises(ValueError, match="digest differs"):
-        reconcile_v1_ground_wmesh(index, **(args | {"approved_device_sha256": "0" * 64}), **options)
+    with monkeypatch.context() as guards:
+        guards.setattr(conversion, "read_quiescent_sqlite", lambda *a: pytest.fail("must not open Ground index"))
+        guards.setattr(conversion, "_verified_lines", lambda *a: pytest.fail("must not open Raw"))
+        with pytest.raises(ValueError, match="digest differs"):
+            reconcile_v1_ground_wmesh(index, **(args | {"approved_device_sha256": "0" * 64}), **options)
+        with pytest.raises(ValueError, match="Static records differ"):
+            preview_v1_ground_wmesh(
+                index, received_window=(_WHEN, "2026-12-22T12:01:00+08:00"),
+                **(args | {"display_name": "Different approval"}), **options,
+            )
     with pytest.raises(ValueError, match="site"):
         reconcile_v1_ground_wmesh(index, **(args | {"target_site": 13}), **options)
     if include_fit_aps:
@@ -332,6 +341,17 @@ def test_preview_cli_requires_explicit_window_and_rejects_snapshot_outside_run(t
     output = capsys.readouterr()
     assert not output.out
     assert "WMESH_PREVIEW_BLOCKED" in output.err and "private-" not in output.err
+
+
+def test_preview_validates_index_location_and_window_before_opening_source_databases(tmp_path, monkeypatch):
+    index = _index(tmp_path)
+    monkeypatch.setattr(wmesh_audit, "reconcile_device_identities", lambda *a, **k: pytest.fail("must not open devices"))
+    monkeypatch.setattr(conversion, "read_quiescent_sqlite", lambda *a: pytest.fail("must not open Ground index"))
+    args = {"target_site": 12, "display_name": "fixture", "target_snapshot": b"", "approved_device_sha256": "0" * 64}
+    with pytest.raises(ValueError, match="selected V1 development site"):
+        preview_v1_ground_wmesh(index, source_site="other", received_window=(_WHEN, "2026-12-22T12:01:00+08:00"), **args)
+    with pytest.raises(ValueError, match="receive-time offset"):
+        preview_v1_ground_wmesh(index, source_site="fixture", received_window=(_WHEN, "2026-12-22T12:01:00"), **args)
 
 
 def _add_receive_indexes(index):
