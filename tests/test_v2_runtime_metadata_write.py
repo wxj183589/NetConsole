@@ -225,6 +225,8 @@ def test_exact_organization_rename_uses_enrolled_native_guard_and_successor(admi
 
 def test_primary_metadata_successor_chain_preserves_additive_original_anchor(admitted, monkeypatch):
     """Primary actual mutation + independently anchored secondary data; no rebase writes."""
+    from contextlib import closing
+
     owner = admitted.owner
     old = owner.static_receipt
     # Build an independently initialized secondary in staging; its original
@@ -269,8 +271,11 @@ def test_primary_metadata_successor_chain_preserves_additive_original_anchor(adm
     assert proof.current_marker_sha256==current.ready_marker_sha256
     enrollment=primary_anchor.enrollment_for_receipt(secondary,verified_primary_anchor=proof)
     with repo_catalog.open_pinned_catalog_scope(enrollment) as site:
-        with site._open("static") as db:
+        # sqlite3.Connection's context manager leaves the file open on Windows.
+        # Release this test-owned handle before simulating a directory replacement.
+        with closing(site._open("static")) as db:
             assert db.execute("SELECT device_id,name FROM devices").fetchall()==[(second_device,"second")]
+    assert not any(admitted.locks.values())
     assert {p.relative_to(destination):p.read_bytes() for p in destination.rglob("*") if p.is_file()}==before
     edge=admitted.control/f"primary-static-successor-{old.ready_marker_sha256}.json"
     original=edge.read_bytes()
@@ -331,6 +336,7 @@ def test_primary_metadata_successor_chain_preserves_additive_original_anchor(adm
         with primary_anchor.hold_primary_dependents(admitted.selection,current):
             destination.rename(detached)
             shutil.copytree(detached,destination)
+    assert not any(admitted.locks.values())
     shutil.rmtree(destination)
     detached.rename(destination)
     destination.rename(detached)
