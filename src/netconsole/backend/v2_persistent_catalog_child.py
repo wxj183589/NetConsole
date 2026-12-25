@@ -63,6 +63,7 @@ from netconsole.core.test_storage import safe_path
 from netconsole.core.v2_integer_identity import decode_id
 from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
 from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
+from netconsole.repositories.v2_persistent_catalog import PersistentCatalogSidecarsPresent
 from netconsole.storage.v2_catalog_operator_receipt import (
     ApprovedCatalogSelection, TrustedCatalogReceiptLocation, _hex, read_approved_catalog_receipt, read_fixed_catalog_roster, read_fixed_catalog_selection,
 )
@@ -1386,7 +1387,19 @@ def serve_from_parent(
                 # still opens that grant only for its exact private action.
                 if host_approval.catalog_write_owner is not None and runtime_admission is None:
                     owner_kwargs["catalog_write_owner"] = host_approval.catalog_write_owner
-            app = held.enter_context(app_owner(enrollment, **owner_kwargs))
+            try:
+                app = held.enter_context(app_owner(enrollment, **owner_kwargs))
+            except (PersistentCatalogSidecarsPresent, sqlite3.OperationalError) as exc:
+                # Diagnostics only. The gate must still refuse to open the
+                # site and must never use SQLite to examine or recover a sidecar.
+                if product_approval_provider is not None:
+                    if isinstance(exc, PersistentCatalogSidecarsPresent):
+                        _event(output, failed, reason="DATABASE_SIDECARS_REQUIRE_REVIEW")
+                        return 1
+                    if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_BUSY:
+                        _event(output, failed, reason="DATABASE_BUSY")
+                        return 1
+                raise
             export_destination = import_approval = import_preview = None
             if is_fixed:
                 from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile

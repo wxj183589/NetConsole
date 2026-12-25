@@ -7,6 +7,7 @@ import multiprocessing
 import os
 from pathlib import Path
 from queue import Queue
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -211,17 +212,10 @@ def test_pre_history_kill_reopens_read_only_without_terminal_evidence(monkeypatc
             runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, "9" * 32)
     assert {path: path.read_bytes() for path in retained} == retained
 
-    child_source = Path(__file__).resolve().parents[1]
-    runtime_dir = tmp_path / "catalog-runtime"
-    runtime_dir.mkdir()
-    command = [sys.executable, "-c", "from pathlib import Path; import sys; "
-               "from test_v2_heartbeat_pre_history_crash import _serve_after_exit; "
-               "raise SystemExit(_serve_after_exit(Path(sys.argv[1])))", str(tmp_path)]
+    child_source, child_env, command, wire = _product_child_command(tmp_path)
     events = Queue()
-    wire = {"schema": 1, "profile": "persistent-readonly", "session_token": _TOKEN,
-            "operator_directory": str(tmp_path), "launch_id": "b" * 32}
     with (tmp_path / "heartbeat-fallback-stderr.log").open("w", encoding="utf-8") as log:
-        process = subprocess.Popen(command, cwd=child_source, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        process = subprocess.Popen(command, cwd=child_source, env=child_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=log, text=True, encoding="utf-8")
         def pump():
             for line in process.stdout:
@@ -236,7 +230,7 @@ def test_pre_history_kill_reopens_read_only_without_terminal_evidence(monkeypatc
             assert line is not None, (tmp_path / "heartbeat-fallback-stderr.log").read_text(encoding="utf-8")
             listening = json.loads(line)
             if boundary == "before-commit":
-                assert listening == {"event": "startup-blocked"}, listening
+                assert listening == {"event": "startup-blocked", "reason": "DATABASE_SIDECARS_REQUIRE_REVIEW"}, listening
                 assert process.wait(timeout=10) != 0
                 assert not closed.exists()
                 assert {path: path.read_bytes() for path in retained} == retained
@@ -282,3 +276,122 @@ def test_pre_history_kill_reopens_read_only_without_terminal_evidence(monkeypatc
     assert not closed.exists()
     assert sorted(p.name for p in profile.iterdir() if p.is_file()) == sorted(p.name for p in retained if p.parent == profile)
     assert {path: path.read_bytes() for path in retained} == retained
+
+def _product_child_command(folder):
+    source = Path(__file__).resolve().parents[1]
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(map(str, (source / "tests", source / "src")))}
+    (folder / "catalog-runtime").mkdir(exist_ok=True)
+    command = [sys.executable, "-c", "from pathlib import Path; import sys; "
+               "from test_v2_heartbeat_pre_history_crash import _serve_after_exit; "
+               "raise SystemExit(_serve_after_exit(Path(sys.argv[1])))", str(folder)]
+    wire = {"schema": 1, "profile": "persistent-readonly", "session_token": _TOKEN,
+            "operator_directory": str(folder), "launch_id": "b" * 32}
+    return source, env, command, wire
+
+
+def _hold_uncommitted_update(database, reached):
+    with closing(sqlite3.connect(database)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("UPDATE site_meta SET version=version+1")
+        reached.set()
+        Event().wait()
+
+
+@pytest.mark.parametrize(("domain", "crash"), [("tasks", False), ("dynamic", True), ("tasks", True)])
+def test_formal_startup_distinguishes_sqlite_busy_and_retained_sidecars(monkeypatch, tmp_path, enrolled, domain, crash):  # noqa: F811
+    owned, leaf, profile, _, protect = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    monkeypatch.setattr(approval_storage, "_protected_profile", protect)
+    monkeypatch.setattr(launch, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    stage(profile, {**launch_record(owned._receipt), "launch_id": owned.launch_id})
+    assert launch.consume_product_native_launch(owned._selection, owned._receipt) == owned.launch_id
+    database = leaf / f"{domain}.sqlite3"
+    journal = database.with_suffix(".sqlite3-journal")
+    source, env, command, wire = _product_child_command(tmp_path)
+
+    def assert_refusal(reason):
+        evidence = {p: p.read_bytes() for root in (leaf, profile) for p in root.rglob("*") if p.is_file()}
+        result = subprocess.run(command, cwd=source, env=env, input=json.dumps(wire) + chr(10),
+                                capture_output=True, text=True, encoding="utf-8", timeout=25, check=False)
+        assert result.returncode == 1, result.stderr
+        assert [json.loads(line) for line in result.stdout.splitlines()] == [{"event": "startup-blocked", "reason": reason}]
+        assert {p: p.read_bytes() for root in (leaf, profile) for p in root.rglob("*") if p.is_file()} == evidence
+
+    if crash:
+        ctx = multiprocessing.get_context("spawn")
+        reached = ctx.Event()
+        child = ctx.Process(target=_hold_uncommitted_update, args=(database, reached))
+        child.start()
+        try:
+            assert reached.wait(15), child.exitcode
+            assert journal.is_file()
+        finally:
+            if child.is_alive():
+                child.kill()
+            child.join(5)
+            assert child.exitcode not in (None, 0)
+            child.close()
+        assert journal.is_file()
+        assert_refusal("DATABASE_SIDECARS_REQUIRE_REVIEW")
+    else:
+        with closing(sqlite3.connect(database)) as db:
+            db.execute("BEGIN EXCLUSIVE")
+            assert not journal.exists()
+            assert_refusal("DATABASE_BUSY")
+            db.rollback()
+        reopened = subprocess.run(command, cwd=source, env=env, input=json.dumps(wire) + chr(10),
+                                  capture_output=True, text=True, encoding="utf-8", timeout=25, check=False)
+        assert reopened.returncode == 0, reopened.stderr
+        assert [json.loads(line)["event"] for line in reopened.stdout.splitlines()] == ["listening", "closed"]
+        assert not journal.exists()
+
+
+def test_electron_launcher_accepts_only_a_confirmed_startup_refusal(tmp_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node is required for the Electron owner protocol check")
+    source = Path(__file__).resolve().parents[1]
+    fake_backend = tmp_path / "netconsole" / "backend"
+    fake_backend.mkdir(parents=True)
+    (fake_backend.parent / "__init__.py").write_bytes(b"")
+    (fake_backend / "__init__.py").write_bytes(b"")
+    # Standalone module executed by the real launcher through its fixed spawn
+    # contract, without any Windows profile or actual command authority.
+    (fake_backend / "v2_persistent_product_child.py").write_text(
+        "import json, sys\n"
+        "request = json.loads(sys.stdin.readline())\n"
+        "case = request['operator_directory'].split('/')[-1].split(chr(92))[-1]\n"
+        "reason = {'busy': 'DATABASE_BUSY', 'review': 'DATABASE_SIDECARS_REQUIRE_REVIEW',\n"
+        "          'extra': 'DATABASE_BUSY', 'duplicate': 'DATABASE_BUSY', 'clean': 'DATABASE_BUSY',\n"
+        "          'listening': 'DATABASE_BUSY', 'partial': 'DATABASE_BUSY'}.get(case, 'unknown')\n"
+        "event = dict(event='startup-blocked', reason=reason)\n"
+        "if case == 'extra': event['data'] = '__PRIVATE_FIXTURE__'\n"
+        "print(json.dumps(event), flush=True)\n"
+        "if case == 'duplicate': print(json.dumps(event), flush=True)\n"
+        "if case == 'listening': print(json.dumps(dict(event='listening', port=1)), flush=True)\n"
+        "if case == 'partial': sys.stdout.write('{'); sys.stdout.flush()\n"
+        "sys.exit(0 if case == 'clean' else 1)\n",
+        encoding="utf-8",
+    )
+    script = """
+import assert from 'node:assert/strict'
+import {join} from 'node:path'
+const [module, pythonExecutable, backendSourceRoot] = process.argv.slice(1)
+const {launchApprovedCatalog} = await import(module)
+for (const [name, expected] of [['busy', 'DATABASE_BUSY'], ['review', 'DATABASE_SIDECARS_REQUIRE_REVIEW'],
+    ['unknown', undefined], ['extra', undefined], ['duplicate', undefined], ['clean', undefined],
+    ['listening', undefined], ['partial', undefined]]) {
+  const operatorDirectory = join(backendSourceRoot, name)
+  await assert.rejects(launchApprovedCatalog({pythonExecutable, backendSourceRoot, operatorDirectory},
+    {surface: 'product', timeoutMs: 3000}), err => {
+      assert.equal(err.childClosed, true)
+      assert.equal(err.startupReason, expected, name)
+      assert.equal(err.message, 'Persistent V2 Catalog start unconfirmed')
+      assert.equal(err.retryClose, undefined)
+      return true
+    })
+}
+"""
+    launcher = source / "apps" / "desktop_electron" / "scripts" / "persistent-catalog-launch.mjs"
+    result = subprocess.run([node, "--input-type=module", "-e", script, launcher.as_uri(), sys.executable, str(tmp_path)],
+                            capture_output=True, text=True, encoding="utf-8", timeout=35, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr

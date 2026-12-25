@@ -335,8 +335,8 @@ export function createCatalogChildShutdown(child, { confirmedClosed, timeoutMs =
     return true
   }
 
-  async function close(requireClosedEvent) {
-    request()
+  async function close(requireClosedEvent, requestClose = true) {
+    if (requestClose) request()
     const settled = await waitForExit()
     if (!settled || (requireClosedEvent && (
       settled.code !== 0 || settled.signal !== null || !confirmedClosed()
@@ -347,7 +347,7 @@ export function createCatalogChildShutdown(child, { confirmedClosed, timeoutMs =
     close: () => close(true),
     // Only a failed launch whose renderer authority was never handed out
     // can use a process-exit proof without a collector drain event.
-    closeUnpresented: () => close(false),
+    closeUnpresented: (observeOnly = false) => close(false, !observeOnly),
     requested: () => requested,
     request,
   }
@@ -445,6 +445,8 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let childExited = false
   let childExitClean = false
   let announced
+  let startupReason
+  let startupRefusalExited = false
   let buffered = ''
   const shutdown = createCatalogChildShutdown(child, {
     confirmedClosed: () => closedEvent && !protocolFailure && buffered.length === 0,
@@ -994,7 +996,12 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
       buffered = buffered.slice(newline + 1)
       try {
         const msg = JSON.parse(line)
-        if (msg?.event === 'listening' && Number.isInteger(msg.port) && announced === undefined
+        if (startupReason !== undefined) throw new Error('Unexpected output after Catalog startup refusal')
+        if (msg?.event === 'startup-blocked' && surface === 'product' && !copyReadonly
+            && announced === undefined && Object.keys(msg).length === 2
+            && ['DATABASE_BUSY', 'DATABASE_SIDECARS_REQUIRE_REVIEW'].includes(msg.reason)) {
+          startupReason = msg.reason
+        } else if (msg?.event === 'listening' && Number.isInteger(msg.port) && announced === undefined
           && (fixedSelection ? canonicalSite(msg.site_id) : msg.site_id === undefined)) {
           launchId = resolveCatalogListeningLaunchId(surface, requestedLaunchId, msg)
           if (copyReadonly) {
@@ -1290,6 +1297,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   child.once(copyReadonly ? 'close' : 'exit', (code, signal) => {
     childExited = true
     childExitClean = code === 0 && signal === null
+    startupRefusalExited = code === 1 && signal === null
     for (const listener of statusListeners) {
       try { listener({ state: childExitClean && closedEvent && !protocolFailure && (!copyReadonly || buffered.length === 0) ? 'stopped' : 'failed' }) } catch { /* owner closed */ }
     }
@@ -1302,7 +1310,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
       schema: 1, profile, ...selectionWire, session_token: token, launch_id: requestedLaunchId,
     }) + '\n')
     const deadline = AbortSignal.timeout(timeoutMs)
-    while (!deadline.aborted && !protocolFailure && !childExited) {
+    while (!deadline.aborted && !protocolFailure && !childExited && startupReason === undefined) {
       if (announced !== undefined && siteId !== undefined && launchId !== undefined) {
         try {
           const baseUrl = await confirmCatalogReadiness({ port: announced, token, launchId, siteId, signal: deadline, copyReadonly })
@@ -1395,9 +1403,10 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     let childClosed = false
     // No renderer/session authority was returned; only exact process exit
     // proves this failed candidate safe to retire. Retain its waiter on timeout.
-    try { await shutdown.closeUnpresented(); childClosed = true } catch { /* No force-kill or new owner. */ }
+    try { await shutdown.closeUnpresented(startupReason !== undefined); childClosed = true } catch { /* No force-kill or new owner. */ }
     throw Object.assign(new Error('Persistent V2 Catalog start unconfirmed'), {
       childClosed, ...(!childClosed ? { retryClose: shutdown.closeUnpresented } : {}),
+      ...(childClosed && startupRefusalExited && !protocolFailure && buffered.length === 0 && startupReason !== undefined ? { startupReason } : {}),
     })
   }
 }
