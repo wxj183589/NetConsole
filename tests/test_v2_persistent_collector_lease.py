@@ -1125,6 +1125,74 @@ def test_formal_desktop_run_returns_exact_completion_after_commit(facts_trial, m
         facts.read_completed_quick_ping_history(replace(approved, expected_facts_sha256="f" * 64))
 
 
+@pytest.mark.parametrize("lock_outcome", ["released", "held", "proof_changed"])
+def test_formal_desktop_quick_ping_retries_exact_terminal_after_real_sqlite_busy(facts_trial, monkeypatch, lock_outcome):
+    from netconsole.backend import electron_integer_quick_ping as desktop
+
+    facts, execution, tasks, history, paths, proof = facts_trial
+    raw_files = paths[1:]
+    monkeypatch.setattr(desktop, "runtime_mode", lambda: desktop.RuntimeMode.DESKTOP)
+    captures = []
+    attempts = []
+    saved_history = []
+    modified_history = []
+    saved_raw = []
+    original_publish = facts._publish_verified_facts
+    original_terminal = facts._mark_quick_ping_complete
+
+    def capture():
+        run = proof(losses=(1,))
+        captures.append(run)
+        saved_raw.extend(path.read_bytes() for path in raw_files)
+        return run
+
+    with closing(sqlite3.connect(tasks.as_uri() + "?mode=ro", uri=True, isolation_level=None)) as reader:
+        def publish_then_hold_reader(*args, **kwargs):
+            original_publish(*args, **kwargs)
+            saved_history.append(history.read_bytes())
+            reader.execute("BEGIN")
+            assert reader.execute("SELECT state FROM tasks").fetchone() == ("DISPATCH_CLAIMED",)
+
+        def terminal(*args):
+            attempts.append(args[1])
+            try:
+                return original_terminal(*args)
+            except sqlite3.OperationalError as error:
+                assert error.sqlite_errorcode == sqlite3.SQLITE_BUSY
+                if lock_outcome != "held":
+                    reader.rollback()
+                if lock_outcome == "proof_changed":
+                    new_proof = b'{"fixture":"replaced"}'
+                    with closing(sqlite3.connect(history)) as db, db:
+                        db.execute("UPDATE quick_ping_completion_evidence SET proof=?,proof_sha256=?",
+                                   (new_proof, hashlib.sha256(new_proof).hexdigest()))
+                    modified_history.append(history.read_bytes())
+                raise
+
+        monkeypatch.setattr(desktop, "WindowsDesktopQuickPingAdapter", lambda *_: SimpleNamespace(run=capture))
+        monkeypatch.setattr(facts, "_publish_verified_facts", publish_then_hold_reader)
+        monkeypatch.setattr(facts, "_mark_quick_ping_complete", terminal)
+        app = desktop.IntegerQuickPingDesktopApplication(execution)
+        if lock_outcome == "held":
+            with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+                app.run_verified()
+        elif lock_outcome == "proof_changed":
+            with pytest.raises(ValueError, match="committed History changed"):
+                app.run_verified()
+        else:
+            completed = app.run_verified()
+            assert (completed.admitted, completed.launch_id, completed.probes) == (
+                execution.start.approved_admission, execution.launch_id, 3,
+            )
+
+    assert len(captures) == 1
+    assert len(attempts) == (1 if lock_outcome == "proof_changed" else 2)
+    assert all(claim is captures[0].claim for claim in attempts)
+    assert len(saved_history) == 1 and (modified_history or saved_history) == [history.read_bytes()]
+    assert saved_raw == [path.read_bytes() for path in raw_files]
+    assert _head_task(tasks) == (("COMPLETED" if lock_outcome == "released" else "DISPATCH_CLAIMED"),)
+
+
 def test_prior_read_consumes_independent_evidence_without_execution_or_raw(facts_trial, monkeypatch):
     facts, execution, tasks, _history, _paths, proof = facts_trial
     completion = facts.publish_verified_quick_ping_completion(
