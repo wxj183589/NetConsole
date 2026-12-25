@@ -25,7 +25,7 @@ from test_v2_persistent_switch_ports import _INTERFACE, _LLDP, _OPTICAL, _zte_ou
 
 
 @pytest.mark.parametrize("profile_state", ["missing", "replaced"])
-@pytest.mark.parametrize("damage", ["raw_missing", "raw_changed", "projection_changed"])
+@pytest.mark.parametrize("damage", ["raw_missing", "raw_changed", "projection_changed", "locator_missing", "locator_changed"])
 def test_native_switch_current_verifies_original_target_after_profile_loss(ordinary, monkeypatch, profile_state, damage):  # noqa: F811
     from fastapi import FastAPI
     from netconsole.backend.desktop_session import DesktopSessionMiddleware
@@ -119,6 +119,11 @@ def test_native_switch_current_verifies_original_target_after_profile_loss(ordin
             raw_path.unlink()
         elif damage == "raw_changed":
             raw_path.write_bytes(original_raw.replace(b"-2.10", b"-1.11"))
+        elif damage.startswith("locator_"):
+            with closing(site._open("history", writable=True)) as db, db:
+                db.execute("UPDATE collection_history_index SET raw_locator=? WHERE task_id=?",
+                    (None if damage == "locator_missing" else "switch_port_inventory/session-999999/1.raw",
+                     proofs[0].item.task_id))
         else:
             changed = json.loads(original_ports)
             next(row for row in changed if row["interface_name"] == "GigabitEthernet1/0/1")["rx_power"] = "-1.11"
@@ -126,19 +131,27 @@ def test_native_switch_current_verifies_original_target_after_profile_loss(ordin
                 db.execute("UPDATE switch_port_current SET ports_json=? WHERE device_id=? AND address_id=?",
                     (json.dumps(changed), devices[0], addresses[0]))
         try:
+            damaged = {p: p.read_bytes() for p in site.directory.rglob("*") if p.is_file()}
             response = client.get(path, params=params(restart, 0), headers=headers)
             assert response.status_code == 503, response.text
             other = client.get(path, params=params(restart, 1), headers=headers)
             assert other.status_code == 200, other.text
             assert next(row for row in other.json()["items"] if row["interface_name"] == "GigabitEthernet1/0/1")["rx_power"] == "-8.40"
             assert history(1).json()["items"][0]["rx_dbm"] == -8.4
-            if damage.startswith("raw_"):
+            if damage == "locator_missing":
+                assert history(0).json()["items"] == []
+            elif damage.startswith(("raw_", "locator_")):
                 assert history(0).status_code == 503
             else:
                 assert history(0).json()["items"][0]["rx_dbm"] == -2.1
+            assert all(p.read_bytes() == content for p, content in damaged.items())
         finally:
             if damage.startswith("raw_"):
                 raw_path.write_bytes(original_raw)
+            elif damage.startswith("locator_"):
+                with closing(site._open("history", writable=True)) as db, db:
+                    db.execute("UPDATE collection_history_index SET raw_locator=? WHERE task_id=?",
+                        (proofs[0].item.raw_locator, proofs[0].item.task_id))
             else:
                 with closing(site._open("dynamic", writable=True)) as db, db:
                     db.execute("UPDATE switch_port_current SET ports_json=? WHERE device_id=? AND address_id=?",
