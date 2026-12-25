@@ -1759,8 +1759,10 @@ def open_v2_persistent_catalog(
                 ):
                     raise HTTPException(400, "select a device and management address", headers=_NO_STORE)
                 device_id, address_id = _optional_id(payload["device_id"]), _optional_id(payload["address_id"])
-                if not acquire_quick_ping_request():
-                    raise HTTPException(409, "Quick Ping request is already admitted", headers=_NO_STORE)
+                with quick_ping_lock:
+                    if not acquire_quick_ping_request():
+                        raise HTTPException(409, "Quick Ping request is already admitted", headers=_NO_STORE)
+                    runtime_quick_ping_cancel.clear()
                 def run_selected():
                     try:
                         with runtime_admission.hold_site():
@@ -1769,7 +1771,6 @@ def open_v2_persistent_catalog(
                         raise HTTPException(503, "native runtime identity unavailable", headers=_NO_STORE) from None
 
                 try:
-                    runtime_quick_ping_cancel.clear()
                     return run_catalog_collection(
                         collection_scheduler, operation="QUICK_PING", site_id=site.site_id, device_id=device_id,
                         lease_active=lambda: site.active() and not quick_ping_stopping.is_set() and not runtime_quick_ping_cancel.is_set(),
