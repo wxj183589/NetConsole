@@ -150,8 +150,8 @@ describe('JobCenterView V2 product integration', () => {
 
   it('explains read-only task summaries when the matching launch has no prior shutdown proof', async () => {
     mocks.getIntegerRuntimeReady.mockResolvedValue(priorLaunchFallback)
-    mocks.getIntegerUnattendedTasks.mockRejectedValueOnce(new Error('native task owner unavailable'))
-    mocks.getIntegerUnattendedStatus.mockRejectedValueOnce(new Error('native status owner unavailable'))
+    mocks.getIntegerUnattendedTasks.mockImplementation(() => new Promise(() => {}))
+    mocks.getIntegerUnattendedStatus.mockImplementation(() => new Promise(() => {}))
     mocks.apiRequest.mockResolvedValueOnce({
       site_id: scope.siteId, launch_id: scope.launchId, next_cursor: null, unknown_time_count: 0,
       items: [{
@@ -167,7 +167,8 @@ describe('JobCenterView V2 product integration', () => {
       await flushPromises()
       expect(wrapper.get(priorLaunchNotice).text()).toContain('缺少上一次正式运行的停机证明')
       expect(wrapper.get(priorLaunchNotice).text()).toContain('可查询已保存的任务摘要')
-      expect(wrapper.text()).not.toContain('native task owner unavailable')
+      expect(mocks.getIntegerUnattendedTasks).not.toHaveBeenCalled()
+      expect(mocks.getIntegerUnattendedStatus).not.toHaveBeenCalled()
       expect(wrapper.find('[data-testid="v2-task-stop"]').exists()).toBe(false)
       const history = wrapper.get('[data-testid="v2-task-history"]')
       await history.get('[data-testid="v2-task-history-query"]').trigger('click')
@@ -179,6 +180,12 @@ describe('JobCenterView V2 product integration', () => {
       expect(history.find('[data-testid="v2-persisted-task-raw"]').exists()).toBe(false)
       expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
       expect(mocks.downloadBackendResource).not.toHaveBeenCalled()
+      mocks.getIntegerRuntimeReady.mockRejectedValueOnce(new Error('ready temporarily unavailable'))
+      await wrapper.get('[data-testid="v2-task-refresh"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find(priorLaunchNotice).exists()).toBe(true)
+      expect(mocks.getIntegerUnattendedTasks).not.toHaveBeenCalled()
+      expect(mocks.getIntegerUnattendedStatus).not.toHaveBeenCalled()
     } finally { wrapper.unmount() }
   })
 

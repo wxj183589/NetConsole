@@ -368,7 +368,6 @@ function v2ScopeReady(): boolean {
 }
 
 function applyV2RuntimeStatus(ready: IntegerRuntimeReady): void {
-  v2PriorLaunchCloseProofMissing.value = false
   v2Budget.value = undefined
   v2Resources.value = undefined
   v2HistoryCopyReadonly.value = true
@@ -420,23 +419,23 @@ async function refreshV2StopStatus():Promise<void>{
   }catch{/* The explicit stop can still be retried in this exact launch. */}
   finally{if(version===v2StatusVersion)v2StatusReading.value=false}
 }
+let v2LiveTaskReadVersion = 0
 async function refreshV2Tasks(): Promise<void> {
   if (!v2Product||v2Stopping.value||!v2ScopeReady())return
-  void refreshV2StopStatus()
-  if(v2Loading.value)return
+  if (v2Loading.value) {
+    if (v2LiveTaskReadVersion === v2RequestVersion) void refreshV2StopStatus()
+    return
+  }
   const version = ++v2RequestVersion
   const scope={...v2Scope!}
   v2Loading.value = true
   if(!v2StopRequested.value||v2StopReceipt.value)v2Error.value = ''
   try {
-    // Use existing cadence; scheduler reservations never materialize tasks.
-    const [tasks, ready] = await Promise.allSettled([
-      getIntegerUnattendedTasks(scope), getIntegerRuntimeReady(),
-    ])
+    // Resolve the read-only fallback before polling owners that may be unavailable.
+    const ready = await getIntegerRuntimeReady().catch(() => undefined)
     if (version !== v2RequestVersion || !v2ScopeReady()) return
-    if (ready.status === 'fulfilled') applyV2RuntimeStatus(ready.value)
+    if (ready) applyV2RuntimeStatus(ready)
     else {
-      v2PriorLaunchCloseProofMissing.value = false
       v2Budget.value = undefined
       v2Resources.value = undefined
       v2HistoryCopyReadonly.value = true
@@ -448,20 +447,23 @@ async function refreshV2Tasks(): Promise<void> {
       v2StatusReading.value = false
       return
     }
-    if (tasks.status === 'rejected') throw tasks.reason
-    if(v2StopReceipt.value&&!applyV2StopReceipt(tasks.value)){
+    v2LiveTaskReadVersion = version
+    void refreshV2StopStatus()
+    const tasks = await getIntegerUnattendedTasks(scope)
+    if (version !== v2RequestVersion || !v2ScopeReady()) return
+    if(v2StopReceipt.value&&!applyV2StopReceipt(tasks)){
       // An older OPEN or nonmatching terminal response is not current task
       // evidence after an independently witnessed stop receipt.
       return
     }
-    if(tasks.value.terminal_for_launch&&!applyV2StopReceipt(tasks.value))return
-    v2ObservedStatus.value=tasks.value
-    v2Snapshot.value = tasks.value
+    if(tasks.terminal_for_launch&&!applyV2StopReceipt(tasks))return
+    v2ObservedStatus.value=tasks
+    v2Snapshot.value = tasks
     // Bound the receipt set to identities still visible in this accepted current snapshot.
     const visible=new Set([
-      ...tasks.value.other_runs.filter(run=>run.owner==='heartbeat').map(run=>heartbeatStopKey(run.run_id)),
-      ...(tasks.value.heartbeat_batch_windows||[]).map(run=>heartbeatStopKey(run.run_id)),
-      ...tasks.value.other_runs.filter(run=>run.owner==='syslog').map(run=>syslogStopKey(run.run_id,run.session_id)),
+      ...tasks.other_runs.filter(run=>run.owner==='heartbeat').map(run=>heartbeatStopKey(run.run_id)),
+      ...(tasks.heartbeat_batch_windows||[]).map(run=>heartbeatStopKey(run.run_id)),
+      ...tasks.other_runs.filter(run=>run.owner==='syslog').map(run=>syslogStopKey(run.run_id,run.session_id)),
       ...v2TaskRows.value.map(finiteStopKey),
     ])
     v2IndividualReceipts.value=new Set([...v2IndividualReceipts.value].filter(key=>visible.has(key)))
