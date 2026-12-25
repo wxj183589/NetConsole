@@ -333,7 +333,7 @@ async function readImportedMrMeshHistory(next = false) {
   nativeMrMeshHistoryLoading.value=true; nativeMrMeshHistoryError.value=''
   const signal=(mrMeshHistoryRequest=new AbortController()).signal
   try {
-    const page=await getV2ImportedMrMeshHistory({siteId:key.siteId,launchId:key.launchId,deviceId:selection.deviceId,addressId:selection.addressId},
+    const page=await getV2ImportedMrMeshHistory({siteId:key.siteId,launchId:key.launchId,deviceId:selection.deviceId,addressId:selection.addressId,role:selection.role},
       {afterObservedAtNs:cursor?.observed_at_ns ?? String(from),beforeObservedAtNs:String(to),afterTaskId:cursor?.task_id,signal})
     if (signal.aborted || !currentBinding(key) || meshSelection.value!==selection) return
     const rows=validImportedMrMeshHistory(page,key,selection)

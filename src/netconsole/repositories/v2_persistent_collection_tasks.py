@@ -809,12 +809,14 @@ def _require_raw_tasks_history_binding(site: _ReadOnlySite, item: CollectionHist
 def read_collection_history(
     site: _ReadOnlySite, *, operation: str, device_id: int | None, address_id: int | None,
     after_observed_at_ns: int = 0, before_observed_at_ns: int | None = None, limit: int = 100,
-    after_task_id: int | None = None, collection_id: int | None = None,
+    after_task_id: int | None = None, collection_id: int | None = None, role: str | None = None,
     include_lookahead: bool = False,
 ) -> tuple[CollectionHistoryItem, ...]:
     _require_collection_read_domains(site, "history")
     if operation not in _OPERATIONS:
         raise ValueError("invalid collection History scope")
+    if role is not None and role not in _ROLES:
+        raise ValueError("invalid collection History role")
     if collection_id is not None:
         collection_id = _positive(collection_id, "collection_id")
     if operation == "SYSLOG":
@@ -849,6 +851,9 @@ def read_collection_history(
             args[1:1] = [device_id, address_id]
         else:
             clauses[1:1] = ["device_id IS NULL", "address_id IS NULL"]
+        if role is not None:
+            clauses.append("role=?")
+            args.append(role)
         if before is not None:
             clauses.append("observed_at_ns<?")
             args.append(before)
