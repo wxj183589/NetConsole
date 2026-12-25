@@ -550,6 +550,59 @@ describe('JobCenterView V2 product integration', () => {
     wrapper.unmount()
   })
 
+  it.each(['copy', 'mismatched-ready', 'unavailable-ready'] as const)('keeps formal task history actions closed for %s runtime readiness', async readiness => {
+    if (readiness === 'unavailable-ready') mocks.getIntegerRuntimeReady.mockRejectedValue(new Error('unavailable'))
+    else mocks.getIntegerRuntimeReady.mockResolvedValue({
+      model: 'netconsole-v2-integer', schema_version: 1, site_id: readiness === 'copy' ? scope.siteId : '42',
+      launch_id: scope.launchId, status: 'ready', profile: 'persistent-readonly', stopped_copy_readonly: readiness === 'copy',
+    })
+    mocks.getIntegerUnattendedTasks.mockRejectedValue(new Error('no live owner'))
+    const row = { session_id: 29, task_id: 28, operation: 'SWITCH_PORT_INVENTORY', state: 'COMPLETED',
+      device_id: 11, address_id: 22, role: 'BACKUP', device_name: '副本交换机', current_address: '192.0.2.82',
+      admitted_at_ns: 100, completed_at_ns: 200, outcome: 'OBSERVED', fact_count: 1,
+      raw_receipt_sha256: 'a'.repeat(64), quick_ping_fact_evidence: null, first_probe_received_at: null, last_probe_received_at: null }
+    mocks.apiRequest.mockResolvedValueOnce({ site_id: scope.siteId, launch_id: scope.launchId, next_cursor: null, unknown_time_count: 0,
+      items: [row, { ...row, session_id: 27, task_id: 26, operation: 'SWITCH_LLDP' }] })
+    const wrapper = mount(JobCenterView, {global: {stubs: {'el-button': ButtonStub, 'el-alert': true, 'el-skeleton': true, RouterLink: true}}})
+    try {
+      await flushPromises()
+      const history = wrapper.get('[data-testid="v2-task-history"]')
+      await history.get('[data-testid="v2-task-history-query"]').trigger('click'); await flushPromises()
+      expect(history.findAll('tbody tr')).toHaveLength(2)
+      for (const action of ['v2-persisted-task-raw', 'v2-task-switch-port-facts', 'v2-task-switch-lldp-neighbors'])
+        expect(history.find(`[data-testid="${action}"]`).exists()).toBe(false)
+      expect(mocks.apiRequest).toHaveBeenCalledTimes(1)
+      expect(mocks.downloadBackendResource).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
+  it('discards in-flight exact history when a refreshed runtime is identified as a copy', async () => {
+    const row = { session_id: 29, task_id: 28, operation: 'SWITCH_LLDP', state: 'COMPLETED',
+      device_id: 11, address_id: 22, role: 'BACKUP', device_name: '原站交换机', current_address: '192.0.2.82',
+      admitted_at_ns: 100, completed_at_ns: 200, outcome: 'OBSERVED', fact_count: 1,
+      raw_receipt_sha256: 'a'.repeat(64), quick_ping_fact_evidence: null, first_probe_received_at: null, last_probe_received_at: null }
+    let release!: (value: unknown) => void
+    mocks.apiRequest.mockResolvedValueOnce({ site_id: scope.siteId, launch_id: scope.launchId, next_cursor: null, unknown_time_count: 0, items: [row] })
+      .mockImplementationOnce(() => new Promise(resolve => { release = resolve }))
+    const wrapper = mount(JobCenterView, {global: {stubs: {'el-button': ButtonStub, 'el-alert': true, 'el-skeleton': true, RouterLink: true}}})
+    try {
+      await flushPromises()
+      const history = wrapper.get('[data-testid="v2-task-history"]')
+      await history.get('[data-testid="v2-task-history-query"]').trigger('click'); await flushPromises()
+      await history.get('[data-testid="v2-task-switch-lldp-neighbors"]').trigger('click'); await flushPromises()
+      const signal = mocks.apiRequest.mock.calls[1][1].signal as AbortSignal
+      expect(signal.aborted).toBe(false)
+      mocks.getIntegerRuntimeReady.mockResolvedValue({model: 'netconsole-v2-integer', schema_version: 1,
+        site_id: scope.siteId, launch_id: scope.launchId, status: 'ready', profile: 'persistent-readonly', stopped_copy_readonly: true})
+      await wrapper.get('[data-testid="v2-task-refresh"]').trigger('click'); await flushPromises()
+      expect(signal.aborted).toBe(true)
+      release({}); await flushPromises()
+      expect(wrapper.find('[data-testid="v2-task-switch-lldp-detail"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="v2-persisted-task-raw"]').exists()).toBe(false)
+      expect(mocks.downloadBackendResource).not.toHaveBeenCalled()
+    } finally { release?.({}); wrapper.unmount() }
+  })
+
   it('shows copy history without exposing original Raw or exact switch history actions', async () => {
     const row = {
       session_id: 29, task_id: 28, operation: 'SWITCH_PORT_INVENTORY', state: 'COMPLETED',

@@ -100,6 +100,7 @@ let pendingTaskId = ''
 const v2Snapshot = ref<IntegerUnattendedTasks>()
 const v2Budget = ref<IntegerRuntimeReady['collection_finite_budget']>()
 const v2Resources = ref<IntegerRuntimeReady['collection_disk_resources']>()
+const v2HistoryCopyReadonly = ref(true)
 const v2ResourceLabel = computed(() => ({
   NORMAL: '资源正常', DEFER_ANALYSIS: '资源偏紧，优先采集落地',
   STOP_CAPTURE: '资源不足或未确认，暂停新增采集',
@@ -338,6 +339,7 @@ function stopPolling(): void {
   v2Loading.value = false
   v2Budget.value = undefined
   v2Resources.value = undefined
+  v2HistoryCopyReadonly.value = true
   clearTimeout(searchTimer)
   searchTimer = undefined
   taskQuery.cancel()
@@ -366,8 +368,11 @@ function v2ScopeReady(): boolean {
 function applyV2ResourceStatus(ready: IntegerRuntimeReady): void {
   v2Budget.value = undefined
   v2Resources.value = undefined
+  v2HistoryCopyReadonly.value = true
   if (!v2Scope || ready.model !== 'netconsole-v2-integer' || ready.schema_version !== 1
     || ready.status !== 'ready' || String(ready.site_id) !== String(v2Scope.siteId) || ready.launch_id !== v2Scope.launchId) return
+  const copied = (ready as IntegerRuntimeReady & {stopped_copy_readonly?: unknown}).stopped_copy_readonly
+  v2HistoryCopyReadonly.value = copied !== undefined && copied !== false
   const count = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0
   const budget = ready.collection_finite_budget
   if (budget && [budget.dispatched_slots,budget.pending_tickets,budget.max_active_slots,budget.max_admitted_tickets,
@@ -424,7 +429,7 @@ async function refreshV2Tasks(): Promise<void> {
     ])
     if (version !== v2RequestVersion || !v2ScopeReady()) return
     if (ready.status === 'fulfilled') applyV2ResourceStatus(ready.value)
-    else { v2Budget.value = undefined; v2Resources.value = undefined }
+    else { v2Budget.value = undefined; v2Resources.value = undefined; v2HistoryCopyReadonly.value = true }
     if (tasks.status === 'rejected') throw tasks.reason
     if(v2StopReceipt.value&&!applyV2StopReceipt(tasks.value)){
       // An older OPEN or nonmatching terminal response is not current task
@@ -844,7 +849,7 @@ function residentProgressLabel(task: TaskItem): string {
             </table>
           </template>
           <PersistentTaskHistory v-if="v2Scope && v2ScopeMatches()"
-            :key="String(v2Scope.siteId)+':'+v2Scope.launchId" :site-id="String(v2Scope.siteId)" :launch-id="v2Scope.launchId" />
+            :key="String(v2Scope.siteId)+':'+v2Scope.launchId+':'+v2HistoryCopyReadonly" :site-id="String(v2Scope.siteId)" :launch-id="v2Scope.launchId" :copy-readonly="v2HistoryCopyReadonly" />
         </div>
       </div>
     </template>
