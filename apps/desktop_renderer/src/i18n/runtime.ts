@@ -47,6 +47,7 @@ const en: Record<string, string> = {
   'infrastructure.ap_details': 'AP details',
   'infrastructure.related_tasks': 'Related tasks',
   'shell.runtime_logs': 'Runtime logs',
+  'job_center.prior_launch_summaries': 'Saved task summaries are available. Stopping tasks from the previous session and replaying historical Raw are unavailable.',
   'runtime_self_check.prior_launch_title': 'Read-only site',
   'runtime_self_check.prior_launch_missing': 'The previous product session has no saved shutdown proof. This site is read-only.',
   'runtime_self_check.prior_launch_action': 'If the previous session is still running, exit it normally and reopen the app. If this warning persists, keep the data and logs and contact support.',

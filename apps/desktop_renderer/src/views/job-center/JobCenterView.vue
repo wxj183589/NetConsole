@@ -95,6 +95,7 @@ let searchTimer: ReturnType<typeof setTimeout> | undefined
 let pageActive = false
 let pendingTaskId = ''
 const v2Snapshot = ref<IntegerUnattendedTasks>()
+const v2PriorLaunchCloseProofMissing = ref(false)
 const v2Budget = ref<IntegerRuntimeReady['collection_finite_budget']>()
 const v2Resources = ref<IntegerRuntimeReady['collection_disk_resources']>()
 const v2ResourceLabel = computed(() => ({
@@ -278,6 +279,7 @@ function stopPolling(): void {
   v2PollingTimer = undefined
   v2RequestVersion += 1
   v2Loading.value = false
+  v2PriorLaunchCloseProofMissing.value = false
   v2Budget.value = undefined
   v2Resources.value = undefined
   clearTimeout(searchTimer)
@@ -299,11 +301,15 @@ function v2ScopeReady(): boolean {
   return true
 }
 
-function applyV2ResourceStatus(ready: IntegerRuntimeReady): void {
+function applyV2RuntimeStatus(ready: IntegerRuntimeReady): void {
+  v2PriorLaunchCloseProofMissing.value = false
   v2Budget.value = undefined
   v2Resources.value = undefined
   if (!v2Scope || ready.model !== 'netconsole-v2-integer' || ready.schema_version !== 1
     || ready.status !== 'ready' || String(ready.site_id) !== String(v2Scope.siteId) || ready.launch_id !== v2Scope.launchId) return
+  v2PriorLaunchCloseProofMissing.value = ready.profile === 'persistent-readonly'
+    && ready.launch_fallback_reason === 'PRIOR_LAUNCH_CLOSE_PROOF_MISSING'
+  if (v2PriorLaunchCloseProofMissing.value) return
   const count = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0
   const budget = ready.collection_finite_budget
   if (budget && [budget.dispatched_slots,budget.pending_tickets,budget.max_active_slots,budget.max_admitted_tickets,
@@ -333,8 +339,16 @@ async function refreshV2Tasks(): Promise<void> {
       getIntegerUnattendedTasks(v2Scope!), getIntegerRuntimeReady(),
     ])
     if (version !== v2RequestVersion || !v2ScopeReady()) return
-    if (ready.status === 'fulfilled') applyV2ResourceStatus(ready.value)
-    else { v2Budget.value = undefined; v2Resources.value = undefined }
+    if (ready.status === 'fulfilled') applyV2RuntimeStatus(ready.value)
+    else {
+      v2PriorLaunchCloseProofMissing.value = false
+      v2Budget.value = undefined
+      v2Resources.value = undefined
+    }
+    if (v2PriorLaunchCloseProofMissing.value) {
+      v2Snapshot.value = undefined
+      return
+    }
     if (tasks.status === 'rejected') throw tasks.reason
     v2Snapshot.value = tasks.value
   } catch (cause) {
@@ -465,7 +479,12 @@ async function refreshTasks(): Promise<void> {
 
 watch([() => activeSiteContext.value?.siteId, siteContextState], ([site, state], [previousSite, previousState]) => {
   if (v2Product) {
+    v2RequestVersion += 1
+    v2Loading.value = false
     v2Snapshot.value = undefined
+    v2PriorLaunchCloseProofMissing.value = false
+    v2Budget.value = undefined
+    v2Resources.value = undefined
     v2Error.value = ''
     if (v2PollingTimer !== undefined) void refreshV2Tasks()
     return
@@ -628,7 +647,7 @@ function residentProgressLabel(task: TaskItem): string {
             <div><h2>当前任务</h2></div>
             <div class="job-toolbar-actions">
               <el-button :icon="Refresh" :loading="v2Loading" data-testid="v2-task-refresh" @click="refreshV2Tasks">刷新</el-button>
-              <el-button type="danger" :loading="v2Stopping" :disabled="!v2CanStop" data-testid="v2-task-stop" @click="stopV2Tasks">停止并排空</el-button>
+              <el-button v-if="!v2PriorLaunchCloseProofMissing" type="danger" :loading="v2Stopping" :disabled="!v2CanStop" data-testid="v2-task-stop" @click="stopV2Tasks">停止并排空</el-button>
             </div>
           </div>
           <el-alert v-if="v2Error" :title="v2Error" type="warning" :closable="false" show-icon />
@@ -638,7 +657,11 @@ function residentProgressLabel(task: TaskItem): string {
             <span v-if="v2Resources">数据盘可用 {{ mib(v2Resources.free_bytes) }} · 主机 CPU {{ v2Resources.host_cpu_percent == null ? '未确认' : v2Resources.host_cpu_percent.toFixed(1) + '%' }} · 后端常驻内存 {{ mib(v2Resources.backend_rss_bytes) }}</span>
             <small>调度槽位和等待项不是已持久化任务；资源不足时仅阻止新增，已接收数据仍需排空。</small>
           </div>
-          <el-skeleton v-if="v2Loading && !v2Snapshot" class="job-error" :rows="4" aria-label="正在加载任务" />
+          <el-alert v-if="v2PriorLaunchCloseProofMissing" data-testid="v2-task-prior-launch-notice"
+            :title="t('runtime_self_check.prior_launch_missing', '缺少上一次正式运行的停机证明，当前局点只能读取。')"
+            :description="t('job_center.prior_launch_summaries', '可查询已保存的任务摘要。当前无法停止旧任务或回放历史 Raw。')"
+            type="warning" :closable="false" show-icon />
+          <el-skeleton v-else-if="v2Loading && !v2Snapshot" class="job-error" :rows="4" aria-label="正在加载任务" />
           <template v-else>
             <p v-if="v2HeartbeatWindow">Heartbeat {{ v2HeartbeatWindow.target?.address }} · {{ v2HeartbeatWindow.target?.role==='BACKUP'?'备用地址':'主管理地址' }}
               <el-button link type="danger" :loading="v2HeartbeatStopping" :disabled="v2HeartbeatStopping" data-testid="v2-heartbeat-window-stop" @click="stopV2HeartbeatWindow()">停止此 Heartbeat 窗口</el-button>
