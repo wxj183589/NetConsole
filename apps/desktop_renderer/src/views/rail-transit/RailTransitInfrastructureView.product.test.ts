@@ -237,6 +237,38 @@ describe('mature native organization workspace', () => {
     expect(wrapper.text()).toContain('已保存组织并重新读取实际资料')
     wrapper.unmount()
   })
+  it('rejects an organization retired after opening its edit dialog before dispatch', async () => {
+    const wrapper = await openOrganizationEdit()
+    await wrapper.get('input[aria-label="组织名称"]').setValue('Renamed station')
+    m.organizations.mockResolvedValue(pages(editableRows.map(org => org.org_id === highId
+      ? { ...org, retired: true } : org)))
+    await button(wrapper, '保存').trigger('click'); await flushPromises()
+    expect(m.updateOrg).not.toHaveBeenCalled()
+    expect(m.renameOrg).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('组织资料已经变化')
+    wrapper.unmount()
+  })
+  it.each(['create', 'edit'])('does not report %s success when exact readback is retired', async mode => {
+    m.ready.mockResolvedValue({ ...ready, write_enabled: true })
+    const wrapper = mode === 'edit' ? await openOrganizationEdit() : await open()
+    await flushPromises()
+    if (mode === 'create') await enterCreate(wrapper)
+    else await wrapper.get('input[aria-label="组织名称"]').setValue('Renamed station')
+    const id = mode === 'edit' ? highId : '9007199254740996'
+    const write = mode === 'edit' ? m.updateOrg : m.create
+    write.mockImplementationOnce(async () => {
+      m.organizations.mockResolvedValue(pages(mode === 'edit'
+        ? editableRows.map(org => org.org_id === highId ? { ...org, name: 'Renamed station', retired: true } : org)
+        : [...orgRows, { org_id: id, parent_org_id: highId, kind: 'station', name: 'New Station', retired: true }]))
+      return { ...scope, org_id: id }
+    })
+    await button(wrapper, '保存').trigger('click'); await flushPromises()
+    expect(write).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain(mode === 'edit' ? '组织修改结果未确认' : '组织新增结果未确认')
+    expect(wrapper.text()).not.toContain('并重新读取实际资料')
+    expect(wrapper.find('input[aria-label="组织名称"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
 
   it('moves a real enrolled node through the mature edit dialog only after explicit confirmation and actual readback', async () => {
     const rows = [...orgRows, { org_id: targetOrg, name:'Region', kind:'other', parent_org_id:1 }]
