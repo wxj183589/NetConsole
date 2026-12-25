@@ -108,10 +108,18 @@ def test_port_optical_history_exact_cold_original_and_missing(ordinary,monkeypat
         assert result.status_code==200,result.text
         assert result.json()["next_cursor"] is None and result.json()["items"][0]["rx_dbm"]==-10.1
         assert result.json()["items"][0]["task_id"]=="9007199254740995"
+        assert before=={p.name:p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+        with closing(site._open("static", writable=True)) as db,db:
+            db.execute("UPDATE management_addresses SET role='PRIMARY' WHERE address_id=?", (backup,))
+        retained = client.get(route,params=query,headers=headers)
+        assert retained.status_code == 200
+        assert retained.json()["items"][0]["captured_address"] == "192.0.2.82"
+        assert retained.json()["items"][0]["role"] == "BACKUP"
+        with closing(site._open("static", writable=True)) as db,db:
+            db.execute("UPDATE management_addresses SET role='BACKUP' WHERE address_id=?", (backup,))
         missing=client.get(route,params=query|{"interface":"GE2/0/9"},headers=headers).json()
         assert all(row["rx_dbm"] is None and row["state"]=="MISSING_PORT" for row in missing["items"])
         assert client.get(route,params=query|{"address_id":str(primary)},headers=headers).json()["items"]==[]
-        assert before=={p.name:p.read_bytes() for p in site.directory.glob("*.sqlite3")}
         with closing(site._open("history",writable=True)) as db,db:
             db.execute("UPDATE switch_port_facts SET ports_json='[]' WHERE task_id=?",(tasks[0],))
         assert client.get(route,params=query,headers=headers).status_code==503
