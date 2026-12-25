@@ -706,12 +706,67 @@ def test_ordinary_ac_resource_hard_exit_cold_reopen_fails_closed(tmp_path):
         view.closed.set()
 
 
-def test_ac_owner_hard_exit_child(ordinary, enrolled_fit_ap, monkeypatch):
-    """Child-only helper that kills a real AC ProductOwner after RUNNING."""
-    if os.environ.get("NETCONSOLE_AC_OWNER_HARD_EXIT_CHILD") != "1":
-        pytest.skip("child-process helper")
-    f = ordinary
-    site, old, *_ = enrolled_fit_ap
+def test_product_runtime_admission_startup_recovers_stale_ac_task(ordinary, enrolled_fit_ap, monkeypatch):  # noqa: F811
+    owner, _ = _prepare_recovery_test_owner(ordinary, enrolled_fit_ap, monkeypatch)
+    admission = owner._runtime_binding.admission
+    with ordinary.runtime.hold_site() as (site, _, __):
+        collection_tasks.transition_collection_task(
+            site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED",
+        )
+        collection_tasks.transition_collection_task(site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+        assert collection_tasks.read_collection_history_task(site, admission.task_id) is None
+    assert ordinary.runtime.collector_guard_drained
+
+    fresh = admission_module.ProductRuntimeAdmission(
+        ordinary.runtime._selection, ordinary.runtime._receipt, "8" * 32,
+    )
+    with fresh.hold_site() as (site, _, __):
+        task = collection_tasks.read_collection_task(site, admission.task_id)
+        history = collection_tasks.read_collection_history_task(site, admission.task_id)
+        assert (task.state, task.outcome) == ("FAILED", "FAILED")
+        assert (history.session_id, history.outcome, history.observed_at_ns) == (
+            admission.session_id, "FAILED", task.completed_at_ns,
+        )
+
+
+def test_ac_recovery_cannot_finalize_task_while_owner_guard_is_held(ordinary, enrolled_fit_ap, monkeypatch):  # noqa: F811
+    runtime = ordinary.runtime
+    owner, dispatch = _prepare_recovery_test_owner(ordinary, enrolled_fit_ap, monkeypatch)
+    original_reserve = admission_module._reserve_persistent_v2_collector
+    denied = []
+
+    @contextmanager
+    def reserve(reservation, **kwargs):
+        # The fixture emulates native opens. Add the native sharing conflict
+        # when the running owner's broker still has the pinned guard open.
+        if reservation.runtime_guard is None and not runtime.collector_guard_drained:
+            denied.append(reservation.guard_file_id)
+            raise PermissionError("active owner holds the collector guard")
+        with original_reserve(reservation, **kwargs) as site:
+            yield site
+
+    def capture_while_guard_is_held(*_args, **_kwargs):
+        assert not runtime.collector_guard_drained
+        task_id = owner.last_task_id
+        with runtime.hold_site() as (site, _, __):
+            before = collection_tasks.read_collection_task(site, task_id)
+        assert (before.state, before.outcome, before.completed_at_ns) == ("RUNNING", None, None)
+        assert recover_prior_ac_resource_tasks(runtime) == (0, 1)
+        assert denied == [runtime.pins.reservation.guard_file_id]
+        with runtime.hold_site() as (site, _, __):
+            assert collection_tasks.read_collection_task(site, task_id) == before
+            assert collection_tasks.read_collection_history_task(site, task_id) is None
+        raise ValueError("fixture ends capture after testing the guard")
+
+    monkeypatch.setattr(admission_module, "_reserve_persistent_v2_collector", reserve)
+    monkeypatch.setattr(fixed, "capture_approved_ac_resources", capture_while_guard_is_held)
+    with pytest.raises(ValueError, match="fixture ends capture"):
+        owner.run(dispatch_id=dispatch)
+    assert runtime.collector_guard_drained
+
+
+def _prepare_recovery_test_owner(ordinary_fixture, enrolled_fixture, monkeypatch):
+    site, old, *_ = enrolled_fixture
     ac = old.request.ac_id
     address = site.register_management_address(ac, "BACKUP", "192.0.2.45")
     for module in (raw, fixed):
@@ -724,13 +779,22 @@ def test_ac_owner_hard_exit_child(ordinary, enrolled_fit_ap, monkeypatch):
         yield SimpleNamespace(host="192.0.2.45")
     monkeypatch.setattr(fixed, "open_native_ac_resource_ssh_session", synthetic_session)
     coordinator = ProductRuntimeAcResourceCoordinator(
-        f.runtime, "AC_FIT_AP_RESOURCES", budget=ResourceBudget(),
+        ordinary_fixture.runtime, "AC_FIT_AP_RESOURCES", budget=ResourceBudget(),
         sample=lambda: ResourceSample(1 << 40),
     )
     request_id = "f" * 32
     scope = coordinator.prepare(ac, address, request_id)
     coordinator.provide(request_id, scope, 22, "fixture", "synthetic")
-    owner = coordinator._prepared[request_id].owner
+    return coordinator._prepared[request_id].owner, request_id
+
+
+def test_ac_owner_hard_exit_child(ordinary, enrolled_fit_ap, monkeypatch):  # noqa: F811
+    """Child-only helper that kills a real AC ProductOwner after RUNNING."""
+    if os.environ.get("NETCONSOLE_AC_OWNER_HARD_EXIT_CHILD") != "1":
+        pytest.skip("child-process helper")
+    f = ordinary
+    site = f.site
+    owner, request_id = _prepare_recovery_test_owner(f, enrolled_fit_ap, monkeypatch)
 
     def hard_exit_after_running(*_args, **_kwargs):
         with f.runtime.hold_site() as (native_site, _, __):
