@@ -17,6 +17,7 @@ const emit = defineEmits<{ (event: 'finished', result: V2SwitchBatchResult): voi
 
 const selectedIds = ref<string[]>([])
 const operation = ref<V2SwitchBatchOperation>('switch-port-inventory')
+const resultOperation = ref<V2SwitchBatchOperation>('switch-port-inventory')
 const state = ref<'idle' | 'loading' | 'completed' | 'partial' | 'failed' | 'cancelled' | 'unconfirmed'>('idle')
 const message = ref('')
 const result = ref<V2SwitchBatchResult>()
@@ -50,6 +51,7 @@ function selectedRows(): SwitchRow[] {
 async function start(): Promise<void> {
   if (!canStart.value) return
   const stamp = generation
+  const requestedOperation = operation.value
   state.value = 'loading'
   message.value = ''
   result.value = undefined
@@ -71,8 +73,9 @@ async function start(): Promise<void> {
         role: address.role === 'PRIMARY' ? 'PRIMARY' : 'BACKUP', address: address.address,
       }
     })
-    const current = await startSwitchBatch({ operation: operation.value, targets })
+    const current = await startSwitchBatch({ operation: requestedOperation, targets })
     if (stamp !== generation) return
+    resultOperation.value = requestedOperation
     result.value = current
     state.value = current.status
     historyTarget.value = current.items.find(item => item.status === 'observed' || item.status === 'raw_only')
@@ -104,7 +107,7 @@ async function recover(item: V2SwitchBatchItemResult): Promise<void> {
   recoveryKey.value = key
   try {
     const proof = await adapter.recoverV2NativeCollection({
-      operation: operation.value, deviceId: item.device_id, addressId: item.address_id,
+      operation: resultOperation.value, deviceId: item.device_id, addressId: item.address_id,
     })
     if (proof.status !== 'drained') {
       message.value = `${item.address} 仍未确认排空，禁止自动重试。`
@@ -162,9 +165,9 @@ function openHistory(item: V2SwitchBatchItemResult): void {
     </ul>
     <section v-if="historyTarget" data-testid="native-switch-batch-history-panel">
       <V2CollectionHistoryPanel
-        :key="`${operation}-${historyTarget.device_id}-${historyTarget.address_id}`"
+        :key="`${resultOperation}-${historyTarget.device_id}-${historyTarget.address_id}`"
         :site-id="props.siteId" :launch-id="props.launchId"
-        :operation="operation === 'switch-lldp' ? 'SWITCH_LLDP' : 'SWITCH_PORT_INVENTORY'"
+        :operation="resultOperation === 'switch-lldp' ? 'SWITCH_LLDP' : 'SWITCH_PORT_INVENTORY'"
         :device-id="historyTarget.device_id" :address-id="historyTarget.address_id" :address-role="historyTarget.role" auto-load />
     </section>
   </section>

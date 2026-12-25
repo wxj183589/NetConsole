@@ -127,6 +127,32 @@ it('shows operator cancellation separately from a failed batch', async () => {
   expect(wrapper.text()).not.toContain('批量采集未完成')
 })
 
+it.each(['observed', 'unconfirmed'] as const)('keeps an earlier LLDP batch %s action bound after changing the next collection type', async status => {
+  mocks.getDetail.mockResolvedValue(detail('11', '21', 'PRIMARY', '192.0.2.11'))
+  mocks.start.mockResolvedValue({
+    status: status === 'observed' ? 'completed' : 'unconfirmed',
+    items: [{ device_id: '11', address_id: '21', role: 'PRIMARY', address: '192.0.2.11', status, task_id: '301', session_id: '401' }],
+  })
+  mocks.recover.mockResolvedValue({ status: 'drained' })
+  const wrapper = mount(Panel, { props, global: { stubs: { V2CollectionHistoryPanel: HistoryStub } } })
+  try {
+    await wrapper.get('select[aria-label="交换机批量采集类型"]').setValue('switch-lldp')
+    await wrapper.get('select[aria-label="选择交换机"]').setValue(['11'])
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    await wrapper.get('select[aria-label="交换机批量采集类型"]').setValue('switch-port-inventory')
+    if (status === 'observed') {
+      await wrapper.get('[data-testid="native-switch-batch-history"]').trigger('click')
+      expect(wrapper.getComponent(HistoryStub).props('operation')).toBe('SWITCH_LLDP')
+    } else {
+      await wrapper.get('[data-testid="native-switch-batch-recover"]').trigger('click')
+      await flushPromises()
+      expect(mocks.recover).toHaveBeenCalledExactlyOnceWith({ operation: 'switch-lldp', deviceId: '11', addressId: '21' })
+    }
+    expect(mocks.start).toHaveBeenCalledExactlyOnceWith({ operation: 'switch-lldp', targets: [{ device_id: '11', address_id: '21', role: 'PRIMARY', address: '192.0.2.11' }] })
+  } finally { wrapper.unmount() }
+})
+
 it('keeps the formal entry unavailable when Electron did not advertise switch batch', async () => {
   mocks.config = {}
   const wrapper = mount(Panel, { props })
