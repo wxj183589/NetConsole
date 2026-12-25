@@ -59,16 +59,23 @@ class ProductHeartbeatBatch:
 
     def _finish_parked(self,key,owner,row):
         device_key=f"{self._runtime.enrollment.site_id}:{key[0]}"
-        if not self._scheduler.owns_parked_device(device_key,owner):return False
-        if not self._record(row, owner):
-            self._update(row, state="UNCONFIRMED", reason="TASK_READBACK_UNCONFIRMED")
+        if not self._scheduler.owns_parked_device(device_key,owner):
             return False
-        if row["reason"] == "NATIVE_EXIT_UNCONFIRMED":
-            self._update(row, reason=None)
-        if not self._scheduler.release_parked_device(device_key,owner):return False
+        if not self._scheduler.release_parked_device(device_key,owner):
+            return False
+        try:
+            recorded=self._record(row,owner)
+        except Exception:
+            recorded=False
+        if not recorded:
+            self._update(row,state="UNCONFIRMED",reason="TASK_READBACK_UNCONFIRMED")
+        elif row["reason"] == "NATIVE_EXIT_UNCONFIRMED":
+            self._update(row,reason=None)
         with self._lock:
-            if self._owners.get(key)==(owner,row):self._owners.pop(key,None)
-            if row["run_id"] is not None:self._drained_runs.add(int(row["run_id"]))
+            if self._owners.get(key)==(owner,row):
+                self._owners.pop(key,None)
+            if row["run_id"] is not None:
+                self._drained_runs.add(int(row["run_id"]))
         return True
 
     def _read_drained_window(self, row, owner):

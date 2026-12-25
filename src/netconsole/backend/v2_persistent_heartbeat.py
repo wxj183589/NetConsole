@@ -113,17 +113,6 @@ class _HeartbeatProductOwner:
                if self._runtime is not None else {}),
         }
 
-    @staticmethod
-    def _terminal_evidence(application):
-        """Require native drain and terminal outcome for every admitted sample."""
-        if application.state == "READY" and application.drained:
-            return True
-        try:
-            tasks = application.collection_tasks()
-            return bool(tasks) and all(task["outcome"] not in (None, "DRAIN_UNCONFIRMED") for task in tasks)
-        except Exception:
-            return False
-
     def _schedule_release_after_native(self):
         with self._lock:
             ticket=self._scheduled
@@ -134,7 +123,7 @@ class _HeartbeatProductOwner:
                 return False
             if self._scheduler.owns_parked_device(key,token):
                 owner=self._application
-                if owner is None or owner is prior or not owner.drained or not self._terminal_evidence(owner):
+                if owner is None or owner is prior or not owner.drained:
                     return False
                 if not self._scheduler.release_parked_device(key,token):
                     return False
