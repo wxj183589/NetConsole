@@ -1771,6 +1771,97 @@ describe('TracksideApBusinessView mounted behavior', () => {
     }
   })
 
+  it.each(['observed', 'read-failed', 'ac-drift', 'empty', 'closed', 'reopened'] as const)('confirms optical Current before collection success (%s)', async scenario => {
+    const scope = { siteId: '8', launchId: 'a'.repeat(32) }
+    const row: NativeRow = {
+      fit_ap_id: 5, ac_id: 3, planning_state: 'not_recorded',
+      switch_device_id: null, switch_address_id: null, association_state: 'unavailable', ap_optical_state: 'unavailable',
+      lldp_observed_at_ns: null, ap_optical_observed_at_ns: null, site: null, device_name: null,
+      switch_vendor: null, interface_name: null, link_status: null, ap_mac: null, ap_name: 'Synthetic AP',
+      switch_rx_power: null, switch_optical_status: null, ap_rx_power: null, ap_optical_status: null, updated_at: null,
+    }
+    const address = { address_id: 9, role: 'BACKUP', address: '192.0.2.13' }
+    const optical = { site_id: scope.siteId, launch_id: scope.launchId, fit_ap_id: row.fit_ap_id,
+      address_id: address.address_id, next_cursor: null, items: [{ interface: 'GE1/0/1', ac_id: 3,
+        source_id: 4, generation_id: 1, observed_at_ns: '101', rx_dbm: -7.55, tx_dbm: null }] }
+    nativeApi.getTracksideApBusinessPage.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,
+      items: [row], next_cursor: null, facts_status: 'unavailable', verified_zero_switch_observations: 0 })
+    nativeApi.getIntegerCatalogDevice.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,
+      device: { device_id: row.fit_ap_id, name: row.ap_name, kind: 'fit_ap', retired: false, org_id: 1 },
+      controller_id: 3, addresses: { items: [address], has_more: false, next_cursor: null },
+      ports: { items: [], has_more: false, next_cursor: null } })
+    nativeApi.getFitApOpticalPage.mockResolvedValue(optical)
+    nativeApi.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId, items: [], has_more: false })
+    platformMocks.v2NativeCollectionScopes = [{ operation: 'fit-ap', deviceId: '5', addressId: '9' }]
+    platformMocks.hostType = 'electron'
+    platformMocks.runtimeBinding = scope
+    platformMocks.requestV2NativeCollection.mockResolvedValue({ status: 'observed' })
+    setSiteContextMode('v2-product')
+    setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId })
+    const wrapper = mount(TracksideApBusinessView, { global: { directives: { loading: () => undefined }, stubs: {
+      ...ElementStubs, NcDataTable: NcDataTableStub, NcMultiValueFilter: NcMultiValueFilterStub,
+      V2CollectionHistoryPanel: defineComponent({ template: '<div>History</div>' }),
+      NcFloatingWindow: defineComponent({ name: 'OpticalDetailStub', props: { modelValue: Boolean, title: String },
+        emits: ['update:modelValue'], template: '<div v-if="modelValue"><h2>{{ title }}</h2><slot /></div>' }),
+    } } })
+    const success = vi.spyOn(ElMessage, 'success').mockImplementation(() => '' as never)
+    const warning = vi.spyOn(ElMessage, 'warning').mockImplementation(() => '' as never)
+    let resolveRead!: (value: typeof optical) => void
+    let rejectRead!: (reason: Error) => void
+    try {
+      await flushPromises()
+      await buttons(wrapper, '定位本页已批准光衰目标')[0].trigger('click')
+      await flushPromises()
+      nativeApi.getFitApOpticalPage.mockImplementationOnce(() => new Promise((resolve, reject) => { resolveRead = resolve; rejectRead = reject }))
+      await buttons(wrapper, '采集当前光衰')[0].trigger('click')
+      await flushPromises()
+      expect(success).not.toHaveBeenCalled()
+      expect(wrapper.text()).toContain('正在重新读取')
+      if (scenario === 'closed' || scenario === 'reopened') {
+        wrapper.findComponent({ name: 'OpticalDetailStub' }).vm.$emit('update:modelValue', false)
+        await flushPromises()
+        if (scenario === 'reopened') {
+          await buttons(wrapper, 'Synthetic AP')[0].trigger('click')
+          await flushPromises()
+          expect(wrapper.text()).toContain('Synthetic AP · AP 业务详情')
+        }
+        resolveRead(optical)
+        await flushPromises()
+        expect(success).not.toHaveBeenCalled()
+        expect(warning).not.toHaveBeenCalled()
+        expect(wrapper.text()).not.toContain('已重新读取当前光衰事实')
+        return
+      }
+      if (scenario === 'read-failed') {
+        nativeApi.getFitApOpticalPage.mockRejectedValue(new Error('synthetic Current evidence unavailable'))
+        rejectRead(new Error('synthetic Current evidence unavailable'))
+      } else {
+        const result = scenario === 'empty' ? { ...optical, items: [] } : scenario === 'ac-drift'
+          ? { ...optical, items: [{ ...optical.items[0], ac_id: 4 }] } : optical
+        nativeApi.getFitApOpticalPage.mockResolvedValue(result)
+        resolveRead(result)
+      }
+      await flushPromises()
+      if (scenario === 'observed') {
+        expect(success).toHaveBeenCalledExactlyOnceWith('AP 光衰已采集并发布到 V2 当前事实；原始数据已保存。')
+        expect(warning).not.toHaveBeenCalled()
+        expect(wrapper.text()).toContain('已重新读取当前光衰事实')
+      } else {
+        expect(success).not.toHaveBeenCalled()
+        expect(warning).toHaveBeenCalledExactlyOnceWith('AP 光衰采集已返回，但当前事实未能读回；请核对历史记录，不要重复采集。')
+        expect(wrapper.text()).toContain('当前光衰事实未能读回')
+        expect(wrapper.text()).not.toContain('已重新读取当前光衰事实')
+        if (scenario !== 'empty') expect(wrapper.text()).toContain('当前光衰数据不可读取')
+      }
+    } finally {
+      resolveRead?.(optical)
+      await flushPromises()
+      success.mockRestore()
+      warning.mockRestore()
+      wrapper.unmount()
+    }
+  })
+
   it('locates only the visible approved AP address and reads persisted facts after explicit collection', async () => {
     const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
     const row: NativeRow = {
