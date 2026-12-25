@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import queue
 
 from anyio import CancelScope
@@ -125,19 +126,39 @@ async def task_events_socket(websocket: WebSocket) -> None:
         last_sequence, snapshot = await asyncio.to_thread(initial_snapshot)
         await websocket.send_json(snapshot)
         heartbeat = 0
+        # Realtime envelopes carry no DB sequence, so cross-path dedupe must
+        # key on event id across poll rounds: an event delivered by the DB
+        # poll can still sit in the subscription queue and would otherwise be
+        # replayed on a later round (and vice versa). The stream queue holds
+        # at most 1000 undelivered events, so remembering the last 4096 ids
+        # is more than enough to cover every replay window.
+        sent_ids: set[str] = set()
+        sent_order: collections.deque[str] = collections.deque()
+
+        def remember(event_id: str) -> None:
+            if not event_id or event_id in sent_ids:
+                return
+            sent_ids.add(event_id)
+            sent_order.append(event_id)
+            while len(sent_order) > 4096:
+                sent_ids.discard(sent_order.popleft())
+
         while True:
-            sent_ids: set[str] = set()
             try:
                 event = await asyncio.to_thread(subscription.get, 0.5)
-                sent_ids.add(str(event.get("id") or ""))
-                await websocket.send_json(event)
+                event_id = str(event.get("id") or "")
+                if event_id not in sent_ids:
+                    remember(event_id)
+                    await websocket.send_json(event)
             except queue.Empty:
                 pass
             events = await asyncio.to_thread(service.list_all_events, after_sequence=last_sequence, limit=500)
             for event in events:
                 last_sequence = max(last_sequence, int(event["sequence"]))
-                if str(event.get("id") or "") in sent_ids:
+                event_id = str(event.get("id") or "")
+                if event_id in sent_ids:
                     continue
+                remember(event_id)
                 await websocket.send_json(event)
             heartbeat += 1
             if heartbeat >= 4:
