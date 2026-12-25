@@ -19,14 +19,14 @@ it('selects a registered device backup address, runs ordinary native collection 
   const scope={site_id:m.site,launch_id:m.launch,device_id:'9007199254740994',address_id:'12'}
   const device={device_id:scope.device_id,name:'Synthetic switch',kind:'switch',org_id:null,retired:false,primary_address:'192.0.2.1',backup_address:'192.0.2.2'}
   const empty={items:[],next_cursor:null,has_more:false}
-  let captured=false, batchStarted=false, batchStopped=false, batchCompleted=false, contentFails=false
+  let captured=false, batchStarted=false, batchStopped=false, batchCompleted=false, contentFails=false, historyMissing=false
   let deferredContent:Promise<unknown>|undefined
   let finishContent:((value:unknown)=>void)|undefined
   const batchContent={...scope,address_id:'11',task_id:'19',observed_at_ns:'3000000000000',
     saved:'sysname BatchSaved',running:'sysname BatchRunning',comparison:null}
   const batchId="b".repeat(32)
   m.batch.mockImplementation(async()=>{batchStarted=true;return {status:"accepted",batchId}})
-  m.request.mockImplementation(async()=>{captured=true;return {status:'observed'}})
+  m.request.mockImplementation(async()=>{captured=true;return {status:'observed',task_id:'13'}})
   m.exportFile.mockResolvedValue({status:'saved'})
   m.api.mockImplementation(async(path:string)=>{
     if(path.includes('/catalog/devices?'))return {...scope,items:[device],next_cursor:null,has_more:false}
@@ -52,7 +52,7 @@ it('selects a registered device backup address, runs ordinary native collection 
       if(contentFails)return {...batchContent,address_id:'12'}
       return deferredContent??batchContent
     }
-    if(path.includes('/config-snapshot?'))return {...scope,address_id:new URL(path,'http://localhost').searchParams.get('address_id'),items:captured?[{task_id:'13',session_id:'14',observed_at_ns:'1000000000000',outcome:'OBSERVED',fact_count:2},{task_id:'15',session_id:'16',observed_at_ns:'2000000000000',outcome:'OBSERVED',fact_count:2}]:[]}
+    if(path.includes('/config-snapshot?'))return {...scope,address_id:new URL(path,'http://localhost').searchParams.get('address_id'),items:captured&&!historyMissing?[{task_id:'13',session_id:'14',observed_at_ns:'1000000000000',outcome:'OBSERVED',fact_count:2},{task_id:'15',session_id:'16',observed_at_ns:'2000000000000',outcome:'OBSERVED',fact_count:2}]:[]}
     if(path.includes('/config-snapshot/compare?')){
       const query=new URL(path,'http://localhost').searchParams
       expect(query.get('task_id')).toBe('13');expect(query.get('config_type')).toBe('running')
@@ -107,6 +107,17 @@ it('selects a registered device backup address, runs ordinary native collection 
     expect(m.exportFile).toHaveBeenLastCalledWith({kind:'comparison',format:'json',
       left:{deviceId:device.device_id,addressId:'12',taskId:'13',configType:'running'},
       right:{deviceId:device.device_id,addressId:'12',taskId:'15',configType:'saved'}})
+    historyMissing=true
+    await wrapper.get('[data-testid="config-collect"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('配置快照历史回读未确认')
+    expect(wrapper.text()).not.toContain('运行与保存配置已写入快照历史')
+    historyMissing=false
+    m.request.mockResolvedValueOnce({status:'observed'})
+    await wrapper.get('[data-testid="config-collect"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('配置快照历史回读未确认')
+    expect(wrapper.text()).not.toContain('运行与保存配置已写入快照历史')
     await wrapper.findAll('button').find(b=>b.text()==='将当前设备地址加入批次')!.trigger('click')
     wrapper.findAllComponents({name:'NcDataTable'})[0]!.vm.$emit('selection-change',[device])
     await flushPromises()
