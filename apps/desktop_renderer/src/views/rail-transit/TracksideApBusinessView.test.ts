@@ -45,6 +45,11 @@ const api = vi.hoisted(() => ({
   tracksideApBusinessDownloadRequest: vi.fn(),
 }))
 const nativeApi = vi.hoisted(() => ({ getTracksideApBusinessPage: vi.fn(), getTracksideApInventorySummary: vi.fn(), getTracksideApPlacement: vi.fn(), getTracksideApSelection: vi.fn(), listIntegerCatalogOrganizations: vi.fn(), getIntegerCatalogDevice: vi.fn(), getFitApOpticalPage: vi.fn(), getSwitchLldpPage: vi.fn() }))
+const opticalRaw = vi.hoisted(() => vi.fn())
+vi.mock('../../api/v2CollectionHistory', async importOriginal => ({
+  ...await importOriginal<typeof import('../../api/v2CollectionHistory')>(),
+  getV2CollectionHistoryRawEvidence: opticalRaw,
+}))
 const taskApi = vi.hoisted(() => ({
   acknowledgeAllTaskAlerts: vi.fn(),
   acknowledgeTask: vi.fn(),
@@ -1476,7 +1481,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
       items:targets.map((target,index)=>({...target,name:rows[index].ap_name,
         state:index===0?'observed':index===1&&scenario==='raw-only'?'raw_only':index===1&&scenario==='drain-unconfirmed'?'drain_unconfirmed':'not_submitted',
         task_id:index===0?'11':index===1&&scenario==='raw-only'?'12':null,session_id:index===0?'21':index===1&&scenario==='raw-only'?'22':null,
-        raw_receipt_sha256:index===0||index===1&&scenario==='raw-only'?'a'.repeat(64):null,fact_count:index===0?1:null,reason:null}))})
+        raw_receipt_sha256:index===0?'a'.repeat(64):index===1&&scenario==='raw-only'?'b'.repeat(64):null,fact_count:index===0?1:null,reason:null}))})
     await flushPromises()
     expect(platformMocks.requestV2NativeCollection).not.toHaveBeenCalled()
     if (scenario === 'site-change') {
@@ -1518,7 +1523,27 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(counts).toContain(scenario === 'raw-only' ? '待处理或未提交 1' : '待处理或未提交 2')
     const historyButtons = buttons(wrapper, '查看该地址采集历史')
     expect(historyButtons).toHaveLength(scenario === 'raw-only' ? 2 : 1)
-    await historyButtons[scenario === 'raw-only' ? 1 : 0].trigger('click')
+    if (scenario === 'raw-only') {
+      opticalRaw.mockReset()
+      let finishFirstRaw!: (value: Uint8Array) => void
+      opticalRaw.mockImplementationOnce(() => new Promise<Uint8Array>(resolve => { finishFirstRaw = resolve }))
+      opticalRaw.mockResolvedValueOnce(new TextEncoder().encode('Second AP optical raw'))
+      await historyButtons[0].trigger('click')
+      await wrapper.get('[data-testid="native-optical-batch-raw-read"]').trigger('click')
+      const previousSignal = opticalRaw.mock.calls[0]![3] as AbortSignal
+      expect(opticalRaw).toHaveBeenNthCalledWith(1, scope, '11', 'a'.repeat(64), previousSignal)
+      await historyButtons[1].trigger('click')
+      expect(previousSignal.aborted).toBe(true)
+      await wrapper.get('[data-testid="native-optical-batch-raw-read"]').trigger('click')
+      await flushPromises()
+      expect(opticalRaw).toHaveBeenNthCalledWith(2, scope, '12', 'b'.repeat(64), expect.any(AbortSignal))
+      finishFirstRaw(new TextEncoder().encode('First AP stale optical raw'))
+      await flushPromises()
+      const preview = wrapper.get('[data-testid="native-optical-batch-raw-preview"]')
+      expect(preview.text()).toContain('Task 12 · Session 22')
+      expect(preview.text()).toContain('Second AP optical raw')
+      expect(wrapper.text()).not.toContain('First AP stale optical raw')
+    } else await historyButtons[0].trigger('click')
     const history = wrapper.get('[data-testid="batch-history-stub"]').text()
     expect(history).toContain(`${scope.siteId} ${scope.launchId} FIT_AP_OPTICAL ${rows[scenario === 'raw-only' ? 1 : 0].fit_ap_id} ${scenario === 'raw-only' ? '42' : '41'}`)
     expect(api.startTracksideApUpdate).not.toHaveBeenCalled()
