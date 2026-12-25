@@ -33,7 +33,7 @@ const page = (items = [device], cursor: string | null = highId) => ({
 const orgPage = { site_id: 8, launch_id: launch, has_more: false, next_cursor: null,
   items: [{ org_id: 1, parent_org_id: null, kind: 'line', name: 'Line' }, { org_id: 2, parent_org_id: 1, kind: 'station', name: 'Station' }] }
 
-function open() {
+function open(copyMenu = false) {
   return mount(DeviceManagementInventory, { props: params, global: {
     provide: { [routerKey]: { push: m.routePush } },
     directives: { loading: () => undefined },
@@ -44,7 +44,10 @@ function open() {
       NcDataTable: { props: ['data', 'columns'], emits: ['selection-change'], template: '<div><button data-testid="select-current-page" @click="$emit(\'selection-change\',data)">选择当前页</button><div v-for="row in data" :key="row.device_id"><span>{{row.name}}</span><span>{{row.primary_address}}</span><span>{{row.backup_address}}</span><slot name="cell-actions" :row="row"/></div></div>' },
       'el-button': { props: ['disabled'], emits: ['click'], template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>' },
       'el-input': { props: ['modelValue'], emits: ['update:modelValue'], template: '<input :value="modelValue" @input="$emit(\'update:modelValue\',$event.target.value)"/>' },
-      'el-select': true, 'el-option': true, 'el-dropdown': true, 'el-dropdown-menu': true, 'el-dropdown-item': true,
+      'el-select': true, 'el-option': true,
+      'el-dropdown': copyMenu ? {template:'<div><slot/><slot name="dropdown"/></div>'} : true,
+      'el-dropdown-menu': copyMenu ? {template:'<div><slot/></div>'} : true,
+      'el-dropdown-item': copyMenu ? {props:['disabled'],template:'<button :disabled="disabled"><slot/></button>'} : true,
       'el-dialog': { props: ['modelValue'], template: '<section v-if="modelValue"><slot/><slot name="footer"/></section>' },
       'el-form': { template: '<form><slot/></form>' }, 'el-form-item': { template: '<div><slot/></div>' },
       'el-tree-select': true,
@@ -570,6 +573,66 @@ describe('mature inventory write authorization', () => {
       addresses:{items:[{address_id: 3, role:'PRIMARY',address:'192.0.2.1'}],has_more:false,next_cursor:null},
       ports:{items:[],has_more:false,next_cursor:null},fit_aps:{items:[],has_more:false,next_cursor:null},
     })
+  })
+  it('copies only type and organization into an empty new-device draft and cancellation writes nothing', async () => {
+    m.ready.mockResolvedValue({...ready,write_enabled:false,metadata_edit_enabled:true,device_create_enabled:true})
+    const wrapper=open(true);await flushPromises()
+    await clickText(wrapper,'复制为新建');await flushPromises()
+    expect(wrapper.get('[data-testid="inventory-device-name"]').element).toHaveProperty('value','')
+    expect(wrapper.get('[data-testid="inventory-primary-address"]').element).toHaveProperty('value','')
+    expect(wrapper.get('[data-testid="inventory-backup-address"]').element).toHaveProperty('value','')
+    const draft=wrapper.get('form.device-write-form')
+    expect(draft.get('el-tree-select-stub').attributes('modelvalue')).toBe('2')
+    expect(draft.get('el-select-stub').attributes('modelvalue')).toBe('switch')
+    expect(m.detail).not.toHaveBeenCalled();expect(m.create).not.toHaveBeenCalled()
+    await clickText(wrapper,'取消');await flushPromises()
+    expect(wrapper.find('[data-testid="inventory-save"]').exists()).toBe(false)
+    expect(m.create).not.toHaveBeenCalled();expect(m.update).not.toHaveBeenCalled();wrapper.unmount()
+  })
+  it('requires new identity fields and submits a copied draft through the existing ordinary creation contract', async () => {
+    m.ready.mockResolvedValue({...ready,write_enabled:false,metadata_edit_enabled:true,device_create_enabled:true})
+    const wrapper=open(true);await flushPromises()
+    await clickText(wrapper,'复制为新建');await flushPromises()
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click');await flushPromises()
+    expect(m.create).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid="inventory-device-name"]').setValue('Fresh switch')
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click');await flushPromises()
+    expect(m.create).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid="inventory-primary-address"]').setValue('192.0.2.55')
+    const freshId='9007199254741000'
+    m.create.mockResolvedValueOnce({site_id:8,launch_id:launch,device_id:freshId})
+    m.detail.mockResolvedValueOnce({site_id:8,launch_id:launch,device:{...device,device_id:freshId,name:'Fresh switch',backup_address:null,primary_address:'192.0.2.55'},
+      controller_id:null,controller_name:null,addresses:{items:[{address_id:'101',role:'PRIMARY',address:'192.0.2.55'}],has_more:false,next_cursor:null},
+      ports:{items:[],has_more:false,next_cursor:null},fit_aps:{items:[],has_more:false,next_cursor:null}})
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click');await flushPromises()
+    expect(m.create).toHaveBeenCalledExactlyOnceWith('8',{name:'Fresh switch',kind:'switch',org_id:2,primary_address:'192.0.2.55',backup_address:null})
+    expect(m.detail.mock.calls[0]![1]).toBe(freshId);expect(m.update).not.toHaveBeenCalled()
+    expect(m.success).toHaveBeenCalledWith('设备已创建');wrapper.unmount()
+  })
+  it.each(['readonly','catalog','retired','runtime','organization'] as const)('refuses copy-as-new in %s scope',async invalid=>{
+    m.ready.mockResolvedValue({...ready,write_enabled:false,metadata_edit_enabled:true,device_create_enabled:true})
+    if(invalid==='readonly')m.ready.mockResolvedValue({...ready,write_enabled:false})
+    if(invalid==='catalog')m.ready.mockResolvedValue(ready)
+    if(invalid==='retired')m.list.mockResolvedValue(page([{...device,retired:true}],null))
+    if(invalid==='organization')m.list.mockResolvedValue(page([{...device,org_id:999}],null))
+    const wrapper=open(true);await flushPromises()
+    if(invalid==='runtime')m.runtime.mockReturnValue({hostType:'electron',integerPersistentReadOnly:{siteId:'9',launchId:launch}})
+    await clickText(wrapper,'复制为新建');await flushPromises()
+    expect(wrapper.find('[data-testid="inventory-save"]').exists()).toBe(false)
+    expect(m.create).not.toHaveBeenCalled();expect(m.detail).not.toHaveBeenCalled();wrapper.unmount()
+  })
+  it('closes a copied draft on launch changes and rechecks create authority on explicit save',async()=>{
+    const allowed={...ready,write_enabled:false,metadata_edit_enabled:true,device_create_enabled:true}
+    m.ready.mockResolvedValue(allowed)
+    const wrapper=open(true);await flushPromises()
+    await clickText(wrapper,'复制为新建');await flushPromises()
+    await wrapper.get('[data-testid="inventory-device-name"]').setValue('Fresh switch')
+    await wrapper.get('[data-testid="inventory-primary-address"]').setValue('192.0.2.55')
+    m.ready.mockResolvedValue({...ready,write_enabled:false})
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click');await flushPromises()
+    expect(m.create).not.toHaveBeenCalled()
+    await wrapper.setProps({expectedLaunchId:'b'.repeat(32)});await flushPromises()
+    expect(wrapper.find('[data-testid="inventory-save"]').exists()).toBe(false);wrapper.unmount()
   })
   it('opens private local SSH configuration from exact mature device address, without returning credentials', async () => {
     m.runtime.mockReturnValue({hostType:'electron',integerPersistentReadOnly:{siteId:'8',launchId:launch},v2LocalSshConfiguration:true})
