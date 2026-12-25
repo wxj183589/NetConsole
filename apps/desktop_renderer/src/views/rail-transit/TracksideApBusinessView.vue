@@ -341,8 +341,8 @@ const nativeRuntimeOptical = computed(() => {
   nativeRuntimeRevision.value
   return Boolean(nativeScope.value && getRuntimeConfig().v2RuntimeCollectionOperations?.includes('fit-ap'))
 })
-type NativeOpticalReviewState = 'waiting' | 'reading' | 'observed' | 'partial' | 'absent' | 'unavailable' | 'not_read'
-const nativeOpticalReview = ref<{ target: NativeApSelectionTarget; state: NativeOpticalReviewState; rows: TracksideApOpticalFactExportRow[] }[]>([])
+type NativeOpticalReviewState = 'waiting' | 'reading' | 'observed' | 'partial' | 'absent' | 'end' | 'unavailable' | 'not_read'
+const nativeOpticalReview = ref<{ target: NativeApSelectionTarget; state: NativeOpticalReviewState; rows: TracksideApOpticalFactExportRow[]; nextCursor: string | null; page: number }[]>([])
 const nativeOpticalReviewBusy = ref(false)
 const nativeOpticalReviewStopped = ref(false)
 let nativeOpticalReviewController: AbortController | undefined
@@ -355,7 +355,7 @@ const nativeOpticalReviewCounts = computed(() => ({
 }))
 const nativeOpticalReviewLabels: Record<NativeOpticalReviewState, string> = {
   waiting: '待读取', reading: '正在读取', observed: '已读取当前事实', partial: '已读取本页（还有记录）',
-  absent: '无当前已核实事实', unavailable: '当前事实不可读取或范围变化', not_read: '未读取',
+  absent: '无当前已核实事实', end: '本页无记录，可返回首页刷新', unavailable: '当前事实不可读取或范围变化', not_read: '未读取',
 }
 function invalidateNativeOpticalReview(): void {
   nativeOpticalReviewController?.abort()
@@ -379,37 +379,45 @@ async function recheckNativeOpticalTarget(scope: { siteId: string; launchId: str
   }
   return detail.device.name
 }
-async function queryNativeSelectedOptical(): Promise<void> {
+async function queryNativeSelectedOptical(deviceId?: string, after?: string): Promise<void> {
   const scope = nativeScope.value
   const key = nativeScopeKey.value
   if (!scope || !nativeSelectionChecked.value || !nativeSelectionTargets.value.length
     || nativeOpticalReviewBusy.value || nativeSelectionBusy.value || nativeBatchBusy.value || nativeCollectionBusy.value) return
-  invalidateNativeOpticalReview()
+  const selected = deviceId === undefined ? undefined : nativeOpticalReview.value.find(entry => entry.target.deviceId === deviceId)
+  if (deviceId !== undefined && (!selected || after !== undefined && selected.nextCursor !== after)) return
+  const requestedPage = after === undefined ? 1 : selected!.page + 1
+  if (!selected) invalidateNativeOpticalReview()
+  else nativeOpticalReviewStopped.value = false
   const controller = nativeOpticalReviewController = new AbortController()
-  const targets = [...nativeSelectionTargets.value]
+  const targets = selected ? [selected.target] : [...nativeSelectionTargets.value]
   const current = () => controller === nativeOpticalReviewController && key === nativeScopeKey.value && pageActive.value
   const isCurrent = () => current() && !controller.signal.aborted
   nativeOpticalReviewBusy.value = true
-  nativeOpticalReview.value = targets.map(target => ({ target, state: 'waiting' as const, rows: [] }))
+  if (!selected) nativeOpticalReview.value = targets.map(target => ({ target, state: 'waiting' as const, rows: [], nextCursor: null, page: 1 }))
   try {
     // Native Current pins the whole-site guard. Sequential exact addresses
-    // avoid concurrent lease contention; each target gets only one bounded
-    // page rather than silently walking a possibly changing Current cursor.
-    for (const [index, target] of targets.entries()) {
+    // avoid concurrent lease contention. Each explicit continuation replaces
+    // that target's page, without joining possibly changing Current snapshots.
+    for (const target of targets) {
       if (!isCurrent()) break
-      const entry = nativeOpticalReview.value[index]
+      const entry = nativeOpticalReview.value.find(item => item.target.deviceId === target.deviceId)!
+      entry.rows = []
+      entry.nextCursor = null
       entry.state = 'reading'
       try {
         const verifyTarget = () => recheckNativeOpticalTarget(scope, target, controller.signal)
         const name = await verifyTarget()
         if (!isCurrent()) break
         const page = await getFitApOpticalPage(
-          { ...scope, fitApId: target.deviceId, addressId: target.addressId }, { signal: controller.signal },
+          { ...scope, fitApId: target.deviceId, addressId: target.addressId }, { after, signal: controller.signal },
         )
         if (!isCurrent()) break
         if (String(page.site_id) !== scope.siteId || page.launch_id !== scope.launchId
           || String(page.fit_ap_id) !== target.deviceId || String(page.address_id) !== target.addressId
-          || !Array.isArray(page.items) || page.items.length > 40 || (page.next_cursor !== null && !page.items.length)) {
+          || !Array.isArray(page.items) || page.items.length > 40 || (page.next_cursor !== null && (
+            !page.items.length || typeof page.next_cursor !== 'string' || !page.next_cursor || page.next_cursor.length > 80
+            || page.next_cursor === after))) {
           throw new Error('光衰范围已变化')
         }
         const interfaces = new Set<string>()
@@ -433,7 +441,9 @@ async function queryNativeSelectedOptical(): Promise<void> {
         if (await verifyTarget() !== name) throw new Error('AP 名称已变化')
         if (!isCurrent()) break
         entry.rows = rows
-        entry.state = !rows.length ? 'absent' : page.next_cursor === null ? 'observed' : 'partial'
+        entry.nextCursor = page.next_cursor
+        entry.page = requestedPage
+        entry.state = !rows.length ? after === undefined ? 'absent' : 'end' : page.next_cursor === null ? 'observed' : 'partial'
       } catch {
         if (!isCurrent()) break
         entry.state = 'unavailable'
@@ -2882,7 +2892,7 @@ onBeforeUnmount(() => {
           <p v-for="target in nativeSelectionTargets" :key="target.deviceId">{{ target.name }} · {{ target.address }}</p>
           <p v-for="failure in nativeSelectionFailures" :key="`${failure.name}:${failure.reason}`">{{ failure.name }}：{{ failure.reason }}</p>
           <el-button :loading="nativeOpticalReviewBusy" :disabled="nativeBatchBusy || nativeCollectionBusy || !nativeSelectionTargets.length"
-            @click="queryNativeSelectedOptical">查询已核实地址当前光衰</el-button>
+            @click="queryNativeSelectedOptical()">查询已核实地址当前光衰</el-button>
           <el-button v-if="nativeOpticalBatchAvailable" type="primary"
             :disabled="nativeCollectionBusy || nativeOpticalReviewBusy || nativeSelectionFailures.length > 0 || !nativeSelectionTargets.length" @click="runNativeSelectedAp">采集所选光衰</el-button>
         </template>
@@ -2890,12 +2900,12 @@ onBeforeUnmount(() => {
           <strong>已选地址当前光衰（只读）</strong>
           <p>查询 {{ nativeOpticalReviewCounts.targets }} 个已核实地址；实际返回 {{ nativeOpticalReviewFacts.length }} 条观测。
             {{ nativeOpticalReviewCounts.partial }} 个地址还有记录；{{ nativeOpticalReviewCounts.absent }} 个无观测；
-            {{ nativeOpticalReviewCounts.unavailable }} 个未读或不可读取。不是完整全站快照；不推断缺失光衰或在线状态。</p>
+            {{ nativeOpticalReviewCounts.unavailable }} 个未读或不可读取。仅含各地址当前页，不代表完整快照，不推断缺失光衰或在线状态。</p>
           <p v-if="nativeOpticalReviewStopped" role="status">查询已停止，仅保留已核实返回事实。</p>
           <el-button v-if="nativeOpticalReviewBusy" @click="stopNativeOpticalReview">停止查询</el-button>
           <el-button :disabled="nativeOpticalReviewBusy || !nativeOpticalReviewFacts.length" @click="copyNativeOpticalReview">复制已读取光衰事实</el-button>
           <div v-for="entry in nativeOpticalReview" :key="entry.target.deviceId">
-            <p>{{ entry.target.name }} · {{ entry.target.address }}：{{ nativeOpticalReviewLabels[entry.state] }}</p>
+            <p>{{ entry.target.name }} · {{ entry.target.address }}：{{ nativeOpticalReviewLabels[entry.state] }} · 第 {{ entry.page }} 页</p>
             <table v-if="entry.rows.length" class="optical-review-table">
               <thead><tr><th>接口</th><th>收光(dBm)</th><th>发光(dBm)</th><th>观测时间</th></tr></thead>
               <tbody><tr v-for="row in entry.rows" :key="row.interface">
@@ -2903,6 +2913,8 @@ onBeforeUnmount(() => {
                 <td>{{ nativeTime(row.observed_at_ns) }}</td>
               </tr></tbody>
             </table>
+            <el-button v-if="entry.page > 1 || entry.state === 'unavailable' || entry.state === 'not_read'" :disabled="nativeOpticalReviewBusy" @click="queryNativeSelectedOptical(entry.target.deviceId)">返回光衰首页</el-button>
+            <el-button v-if="entry.nextCursor !== null" :disabled="nativeOpticalReviewBusy" @click="queryNativeSelectedOptical(entry.target.deviceId, entry.nextCursor)">下一页光衰</el-button>
           </div>
         </section>
       </section>
