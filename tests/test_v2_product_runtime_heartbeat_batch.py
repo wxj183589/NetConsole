@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from concurrent.futures import Future
 from threading import Event
 from types import SimpleNamespace
 
@@ -12,6 +13,29 @@ from netconsole.core.v2_collection_scheduler import ScheduleAdmission
 from test_v2_persistent_collector_lease import enrolled as enrolled
 from test_v2_product_heartbeat_approval import _wait
 from test_v2_product_runtime_heartbeat import _STAMP, runtime_site_fixture
+
+
+def test_heartbeat_batch_drain_does_not_ignore_pending_scheduler_future():
+    class Runtime:
+        enrollment = SimpleNamespace(site_id=8)
+
+    class Scheduler:
+        def cancel_pending(self, *_args):
+            return False
+
+    batch = ProductHeartbeatBatch(Runtime(), Scheduler(), lambda: True)
+    pending = Future()
+    batch._pending["HEARTBEAT:8:11"] = pending
+
+    assert batch.busy
+    assert batch.snapshot()["active"]
+    assert batch.shutdown_drained() is False
+
+    pending.cancel()
+    batch._pending.clear()
+    assert not batch.busy
+    assert not batch.snapshot()["active"]
+    assert batch.shutdown_drained() is True
 
 
 def test_heartbeat_batch_continues_after_one_scheduler_admission_rejection():

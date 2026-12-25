@@ -26,12 +26,12 @@ class ProductHeartbeatBatch:
     @property
     def busy(self):
         with self._lock:
-            return self._running or bool(self._owners)
+            return self._running or bool(self._owners) or bool(self._pending)
 
     def snapshot(self):
         with self._lock:
             rows = [dict(row) for row in self._rows]
-            active = self._running or bool(self._owners)
+            active = self._running or bool(self._owners) or bool(self._pending)
             complete = bool(rows) and all(row["state"] in {"COMPLETED","PARTIAL"} for row in rows)
             if self._owners and not self._running:
                 status = "DRAIN_UNCONFIRMED"
