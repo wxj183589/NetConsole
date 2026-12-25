@@ -692,7 +692,10 @@ def test_dual_listener_serializes_admission_through_raw_and_facts(
                 # No lifecycle/state mutex is held by the fsync path. The first
                 # accepted frame has not returned, so a timed stop cannot claim drain.
                 assert session.stop(timeout=0.05) is False
+                assert session.state is IntegerSyslogIngressState.UNAVAILABLE
                 assert session.loss_snapshot()["failure_code"] == "DRAIN_UNCONFIRMED"
+                with pytest.raises(RuntimeError, match="ingress is already running"):
+                    session.start()
             assert attempts == [(1, first)]
             assert db.execute("SELECT COUNT(*) FROM integer_syslog_receipt").fetchone() == (0,)
         finally:
@@ -708,12 +711,9 @@ def test_dual_listener_serializes_admission_through_raw_and_facts(
         loss = session.loss_snapshot()
         assert loss["rejected_before_admission"] == int(cancel_pending)
         assert loss["capacity_rejections"] == 0
-        if cancel_pending:
-            assert session.state is IntegerSyslogIngressState.UNAVAILABLE
-            assert loss["failure_code"] == "DRAIN_UNCONFIRMED"
-        else:
-            assert session.state is IntegerSyslogIngressState.STOPPED
-            assert "failure_code" not in loss
+        # All workers have exited. The stop clears only the temporary drain error.
+        assert session.state is IntegerSyslogIngressState.STOPPED
+        assert "failure_code" not in loss
         rows = db.execute(
             "SELECT r.sequence, r.offset, r.size, r.digest, r.transport, f.raw_sha256 "
             "FROM integer_syslog_receipt r JOIN integer_syslog_fact f USING(sequence) ORDER BY r.sequence"
