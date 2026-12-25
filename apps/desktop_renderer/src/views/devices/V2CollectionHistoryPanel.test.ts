@@ -51,6 +51,32 @@ it('queries the formal History index and replays the linked Raw evidence', async
   wrapper.unmount()
 })
 
+it.each(['SWITCH_LLDP', 'SWITCH_PORT_INVENTORY'] as const)('replays %s only through receipt-bound Raw evidence', async operation => {
+  const switchProps = { ...props, operation }
+  const item = {
+    task_id: '12', session_id: '13', site_id: props.siteId, operation, source_id: '2', generation_id: '3',
+    device_id: props.deviceId, address_id: props.addressId, role: 'PRIMARY', observed_at_ns: '101',
+    outcome: 'OBSERVED', fact_count: 1, raw_receipt_sha256: 'a'.repeat(64), raw_file_id: 'b'.repeat(32),
+    receipt_file_id: 'c'.repeat(32), raw_locator: `switch-${operation === 'SWITCH_LLDP' ? 'lldp' : 'port-inventory'}/session-13/1.raw`,
+  }
+  mocks.getV2CollectionHistory.mockResolvedValueOnce({
+    site_id: props.siteId, launch_id: props.launchId, operation, device_id: props.deviceId, address_id: props.addressId,
+    evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [item],
+  })
+  mocks.getV2CollectionHistoryRawEvidence.mockResolvedValueOnce(new TextEncoder().encode(`${operation} raw`))
+  const wrapper = mount(Panel, { props: switchProps })
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text() === '回放 Raw')!.trigger('click')
+  await flushPromises()
+  expect(mocks.getV2CollectionHistoryRawEvidence).toHaveBeenCalledWith(
+    { siteId: props.siteId, launchId: props.launchId }, '12', 'a'.repeat(64), expect.any(AbortSignal),
+  )
+  expect(mocks.getV2CollectionHistoryRaw).not.toHaveBeenCalled()
+  expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain(`${operation} raw`)
+  wrapper.unmount()
+})
+
 it('fails closed when formal resource History returns a mismatched scope or cursor', async () => {
   mocks.getV2CollectionHistory.mockResolvedValue({
     site_id: props.siteId, launch_id: props.launchId, operation: props.operation,

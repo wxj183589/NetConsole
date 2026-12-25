@@ -261,7 +261,9 @@ async function replay(item: V2CollectionHistoryItem) {
       payload = await getV2CollectionHistoryRawEvidence(key, item.task_id, item.raw_receipt_sha256 ?? '', request.signal,
         { deviceId: String(props.deviceId), addressId: String(props.addressId), operation: props.operation })
     } else {
-      payload = await getV2CollectionHistoryRaw(key, item.task_id, request.signal)
+      payload = ['SWITCH_LLDP', 'SWITCH_PORT_INVENTORY'].includes(props.operation)
+        ? await getV2CollectionHistoryRawEvidence(key, item.task_id, item.raw_receipt_sha256 ?? '', request.signal)
+        : await getV2CollectionHistoryRaw(key, item.task_id, request.signal)
     }
     if(!stillCurrent())return
     const previewBytes = payload.slice(0, 8192)
