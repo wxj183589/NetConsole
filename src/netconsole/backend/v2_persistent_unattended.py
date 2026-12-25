@@ -191,7 +191,8 @@ class UnattendedCycleOwner:
                     "generation": self._generation, "local_stop_available": self._local_stop is not None and (active or self._local_pending) and not self._stop.is_set(),
                     "local_stop_pending": self._local_pending}
 
-    def start(self, period: int, execute_round: Callable[[], tuple[list[dict], str | None]], *, local_stop: Event | None = None) -> None:
+    def start(self, period: int, execute_round: Callable[[], tuple[list[dict], str | None]], *,
+              local_stop: Event | None = None, check_renewal: Callable[[], str | None] | None = None) -> None:
         if type(period) is not int or not 1 <= period <= 3600 or not callable(execute_round):
             raise ValueError("invalid continuation bounds")
         with self._lock:
@@ -205,7 +206,7 @@ class UnattendedCycleOwner:
             self._fault = None
             self._state = "RUNNING"
             try:
-                thread = self._thread = Thread(target=self._run, args=(execute_round,local_stop), daemon=True,
+                thread = self._thread = Thread(target=self._run, args=(execute_round,local_stop,check_renewal), daemon=True,
                                                name="native-unattended-continuation")
                 thread.start()
             except BaseException:
@@ -213,7 +214,7 @@ class UnattendedCycleOwner:
                 self._state, self._fault = "FAILED", "WORKER_START_FAILED"
                 raise
 
-    def _run(self, execute_round,local_stop):
+    def _run(self, execute_round,local_stop,check_renewal):
         def stopping():
             return self._stop.is_set() or local_stop is not None and local_stop.is_set()
         try:
@@ -242,6 +243,13 @@ class UnattendedCycleOwner:
                     while not stopping() and monotonic()<deadline:
                         local_stop.wait(max(0,min(.1,deadline-monotonic())))
                     if stopping():return
+                if not stopping() and check_renewal is not None:
+                    fault = check_renewal()
+                    if fault is not None:
+                        with self._lock:
+                            if not stopping():
+                                self._state, self._fault = "FAILED", fault
+                        return
         except Exception:
             with self._lock:
                 self._state, self._fault = "FAILED", "ROUND_UNCONFIRMED"

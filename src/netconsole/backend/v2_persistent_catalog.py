@@ -3260,10 +3260,9 @@ def open_v2_persistent_catalog(
                     raise HTTPException(409, "Heartbeat owner is already admitted", headers=_NO_STORE)
                 retained_instance = retained_scope = None
 
-                def verified_retained_syslog(application):
-                    # Reuse is only an explicit finite-work recovery with the
-                    # already pinned current launch's live Syslog run. Never
-                    # reopen it or allocate a new Raw run.
+                def verified_live_syslog(application):
+                    # Check the saved listener, exact native resources and
+                    # healthy Raw writer without opening or replacing a run.
                     if (type(application) is not ProductRuntimeSyslog or application.shutdown_resources_released
                             or application.current_scope is None or application.current_scope.site_id != site.site_id
                             or application.saved_revision != syslog_revision or application.saved_listener != config):
@@ -3288,7 +3287,7 @@ def open_v2_persistent_catalog(
                     with syslog_lock:
                         if syslog_application is not None and not syslog_application.shutdown_resources_released:
                             if (not (targets or heartbeat is not None or heartbeat_targets)
-                                    or verified_retained_syslog(syslog_application) is None):
+                                    or verified_live_syslog(syslog_application) is None):
                                 raise HTTPException(409, "Syslog owner is already admitted or unconfirmed", headers=_NO_STORE)
                             retained_instance,retained_scope=syslog_application,syslog_application.current_scope
 
@@ -3323,7 +3322,7 @@ def open_v2_persistent_catalog(
 
                 if retained_scope is not None:
                     with syslog_lock:
-                        retained=(verified_retained_syslog(syslog_application)
+                        retained=(verified_live_syslog(syslog_application)
                                   if syslog_application is retained_instance and syslog_application.current_scope==retained_scope
                                   and not syslog_stopping.is_set() and not quick_ping_stopping.is_set() else None)
                         if retained is None:
@@ -3365,6 +3364,20 @@ def open_v2_persistent_catalog(
                     if syslog_revision is not None and retained_scope is None:
                         attempt("syslog", start_saved_syslog)
                         syslog_start_unconfirmed = results[-1]["status"] not in {"ACCEPTED", "PARTIAL"}
+                    expected_syslog = ((retained_instance, retained_scope) if retained_scope is not None
+                                       else ground_syslog_scope if syslog_revision is not None else None)
+
+                    def syslog_runtime_fault():
+                        if syslog_revision is None:
+                            return None
+                        with syslog_lock:
+                            if expected_syslog is not None:
+                                application, expected_scope = expected_syslog
+                                if (syslog_application is application and application.current_scope == expected_scope
+                                        and not syslog_stopping.is_set() and verified_live_syslog(application) is not None):
+                                    return None
+                        return "SYSLOG_RUNTIME_UNCONFIRMED"
+
                     wire_targets = {"targets": [{"device_id":str(target.device_id),"address_id":str(target.address_id)}
                                                 for target in targets]}
 
@@ -3478,13 +3491,17 @@ def open_v2_persistent_catalog(
                         # Keep the finite siblings' evidence, but a selected
                         # listener that never started makes this round ineligible
                         # for automatic renewal. Leave its drain to the exact owner.
-                        if syslog_start_unconfirmed and not round_stopping():
-                            fault = "SYSLOG_CAPTURE_UNCONFIRMED"
+                        if not round_stopping():
+                            if syslog_start_unconfirmed:
+                                fault = "SYSLOG_CAPTURE_UNCONFIRMED"
+                            else:
+                                fault = syslog_runtime_fault() or fault
                         return outcomes, fault
 
                     names = (["heartbeat"] if heartbeat is not None or heartbeat_targets else []) + (["quick_ping"] if targets else [])
                     try:
-                        unattended_cycles.start(period, execute_round,local_stop=plan_stop)
+                        unattended_cycles.start(period, execute_round, local_stop=plan_stop,
+                                                check_renewal=syslog_runtime_fault if syslog_revision is not None else None)
                         results.extend({"owner":name,"status":"QUEUED"} for name in names)
                     except (RuntimeError, ValueError, OSError):
                         results.extend({"owner":name,"status":"UNCONFIRMED"} for name in names)

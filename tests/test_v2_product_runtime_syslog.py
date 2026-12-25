@@ -639,9 +639,15 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
         assert {path.name:path.read_bytes() for path in primary.glob("*.sqlite3")} == primary_before
 
 
-@pytest.mark.parametrize("disk_hold,multi_hb,cancel_multi,resume_after_hold,partial_resume,local_stop_mode", [(True,False,False,False,False,None),(False,False,False,False,False,None),(False,True,False,False,False,None),(False,True,True,False,False,None),(True,False,False,True,False,None),(True,False,False,True,True,None),(False,True,False,False,False,"owned"),(False,True,False,False,False,"independent"),(True,True,False,True,False,"resumed"),(True,True,False,False,False,"hold_exact"),(False,False,False,False,False,"syslog_bind_failure")])
+@pytest.mark.parametrize("disk_hold,multi_hb,cancel_multi,resume_after_hold,partial_resume,local_stop_mode", [(True,False,False,False,False,None),(False,False,False,False,False,None),(False,True,False,False,False,None),(False,True,True,False,False,None),(True,False,False,True,False,None),(True,False,False,True,True,None),(False,True,False,False,False,"owned"),(False,True,False,False,False,"independent"),(True,True,False,True,False,"resumed"),(True,True,False,False,False,"hold_exact"),(False,False,False,False,False,"syslog_bind_failure"),
+    (False,False,False,False,False,"syslog_sole_listener_loss"),
+    (False,False,False,False,False,"syslog_sole_listener_loss_during_round"),
+    (False,False,False,False,False,"syslog_partial_listener_loss"),
+    (False,False,False,False,False,"syslog_durability_failure"),
+])
 def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(monkeypatch, tmp_path, enrolled, request, disk_hold,multi_hb,cancel_multi,resume_after_hold,partial_resume,local_stop_mode):
     """Two real native persisted rounds, one continuous Syslog socket owner."""
+    import errno
     from contextlib import nullcontext
     import json
     from time import monotonic, sleep
@@ -675,6 +681,8 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
     active_devices=set()
     active_lock=Lock()
     entered_both=Event()
+    during_round = local_stop_mode == "syslog_sole_listener_loss_during_round"
+    ping_entered, ping_release = Event(), Event()
     persisted_hb=0
     def fping(**kwargs):
         nonlocal persisted_hb
@@ -710,6 +718,9 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
         def finish(self):return 0
     def spawn(target,count,elapsed):
         ping_runs.append(target)
+        if during_round:
+            ping_entered.set()
+            assert ping_release.wait(10)
         return QuickChild(target)
     monkeypatch.setattr(qp_native,"_spawn_desktop",spawn)
     pressure = False
@@ -724,7 +735,32 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
     scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
     chosen={"device_id":"11","address_id":"22"}
     url="/api/v2/integer/"
-    config=SyslogListenerConfig("127.0.0.1",_port(),True,True)
+    sole_listener = local_stop_mode == "syslog_sole_listener_loss" or during_round
+    listener_loss = sole_listener or local_stop_mode == "syslog_partial_listener_loss"
+    durability_failure = local_stop_mode == "syslog_durability_failure"
+    config=SyslogListenerConfig("127.0.0.1",_port(),not sole_listener,True)
+    fault_payload=b"<34>Dec 22 12:00:00 host fixture-durability-failure"
+    if listener_loss:
+        from netconsole.services.ground_unattended import integer_syslog_ingress as ingress
+
+        receive = ingress.receive_complete_udp_datagram
+
+        def fail_one_receive(sock, limit):
+            result = receive(sock, limit)
+            if result[0] == fault_payload:
+                raise OSError(errno.EIO, "fixture terminal UDP receive fault")
+            return result
+
+        monkeypatch.setattr(ingress, "receive_complete_udp_datagram", fail_one_receive)
+    if durability_failure:
+        persist = raw._PersistentSyslogRawRun.persist_batch
+
+        def fail_one_persist(owner, envelopes):
+            if any(envelope.payload == fault_payload for envelope in envelopes):
+                raise OSError(errno.EIO, "fixture Raw write failure")
+            return persist(owner, envelopes)
+
+        monkeypatch.setattr(raw._PersistentSyslogRawRun, "persist_batch", fail_one_persist)
     syslog_bind_failure = local_stop_mode == "syslog_bind_failure"
     if partial_resume or syslog_bind_failure:
         occupied=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
@@ -741,7 +777,7 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
     external = collector.ApprovedV2CollectorReservation(owned.enrollment,owned.pins.reservation.guard_file_id)
     completed=[]
     heartbeat_ids=[]
-    expected_exit = pytest.raises(RuntimeError,match="^Syslog owner drain remains unconfirmed$") if syslog_bind_failure else nullcontext()
+    expected_exit = pytest.raises(RuntimeError,match="^Syslog owner drain remains unconfirmed$") if syslog_bind_failure or durability_failure else nullcontext()
     with expected_exit, catalog.open_v2_persistent_catalog(owned.enrollment,session_token=token,launch_id=owned.launch_id,
         runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app, TestClient(app) as client:
         assert client.post(url+"runtime/local-source",params=scope,headers=headers,json=chosen).status_code==200
@@ -803,6 +839,62 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
                 if observed["cycle"]["state"]=="FAILED":pytest.fail(str(observed["cycle"]))
                 sleep(.02)
             pytest.fail("expected real completed continuous round")
+
+        if listener_loss or durability_failure:
+            original=b"<34>Dec 22 12:00:00 host persisted-before-fault"
+
+            def status():
+                return client.get(url+"syslog/status",params=scope,headers=headers).json()
+
+            try:
+                if during_round:
+                    assert ping_entered.wait(8)
+                    first = None
+                else:
+                    first = waiting_for(1)
+                marker, = control.glob("syslog-runtime-*-allocated.proof")
+                with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
+                    udp.sendto(original,("127.0.0.1",config.port))
+                    _wait(lambda: status()["traffic"]["UDP"]["raw_confirmed_records"]==1)
+                    udp.sendto(fault_payload,("127.0.0.1",config.port))
+                expected_state = "UNAVAILABLE" if sole_listener or durability_failure else "PARTIAL"
+                _wait(lambda: status()["state"] == expected_state)
+            finally:
+                ping_release.set()
+            if durability_failure:
+                assert status()["loss"]["failure_code"] == "DURABILITY_UNCONFIRMED"
+            else:
+                assert status()["udp_address"] is None and status()["receive_errors"] == {"UDP":errno.EIO}
+            if expected_state == "PARTIAL":
+                assert waiting_for(2)["owners"]["syslog"]["state"] == "PARTIAL"
+                assert list(control.glob("syslog-runtime-*-allocated.proof")) == [marker]
+                return
+
+            def after_wait():
+                observed=client.get(url+"unattended/status",params=scope,headers=headers).json()
+                cycle=observed["cycle"]
+                return observed if cycle["state"]=="FAILED" or cycle["rounds_started"]>1 else None
+
+            _wait(after_wait)
+            paused=after_wait()
+            cycle=paused["cycle"]
+            assert cycle["state"] == "FAILED" and cycle["fault"] == "SYSLOG_RUNTIME_UNCONFIRMED"
+            assert cycle["rounds_started"] == 1 and cycle["rounds_completed"] == (0 if during_round else 1)
+            if first is not None:
+                assert cycle["last_results"] == first["cycle"]["last_results"]
+            else:
+                assert {row["owner"]:row["status"] for row in cycle["last_results"]} == {
+                    "heartbeat":"PARTIAL","quick_ping":"COMPLETED"}
+            assert list(control.glob("syslog-runtime-*-allocated.proof")) == [marker]
+            assert not list(control.glob("syslog-runtime-*-closed.proof"))
+            if sole_listener:
+                exact=paused["ground_syslog_run"]
+                stop_url=url+f"unattended/syslog-runs/{exact['run_id']}/stop"
+                _wait(lambda:client.post(stop_url,params=scope|{"session_id":exact["session_id"]},headers=headers).status_code==200)
+                from test_v2_persistent_syslog_raw_run import assert_synthetic_syslog_raw_hashes
+
+                assert_synthetic_syslog_raw_hashes(leaf,[original],expected_runs=1)
+            return
         for idx in (1,2):
             observed=waiting_for(idx)
             assert observed["cycle"]["rounds_started"]==idx and observed["cycle"]["active"]
