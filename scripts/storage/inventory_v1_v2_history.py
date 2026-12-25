@@ -27,6 +27,7 @@ from netconsole.core.data_root_configuration import read_machine_data_root
 from netconsole.storage.quiescent_sqlite import QuiescentSqliteError, read_quiescent_sqlite
 
 V2_DATABASES = ("static.sqlite3", "dynamic.sqlite3", "tasks.sqlite3", "history.sqlite3")
+V2_SCHEMA_VERSION = 3
 V1_DATABASES = ("devices.db", "tasks.db")
 V1_TASK_TABLES = ("task_events", "task_results", "task_snapshots")
 V2_HISTORY_TABLES = (
@@ -153,7 +154,11 @@ def _quote_identifier(value: str) -> str:
     return '"' + value.replace('"', '""') + '"'
 
 
-def _read_database(path: Path) -> dict[str, Any]:
+def _read_database(
+    path: Path,
+    *,
+    expected_identity: tuple[int, str, int] | None = None,
+) -> dict[str, Any]:
     def collect(connection: sqlite3.Connection) -> dict[str, Any]:
         tables: list[dict[str, Any]] = []
         names = sorted(
@@ -165,7 +170,42 @@ def _read_database(path: Path) -> dict[str, Any]:
             columns = [str(item[1]) for item in connection.execute(f"PRAGMA table_info({identifier})")]
             count = int(connection.execute(f"SELECT COUNT(*) FROM {identifier}").fetchone()[0])
             tables.append({"name": name, "rows": count, "columns": columns})
-        return {"path": path.name, "status": "PASS", "bytes": path.stat().st_size, "tables": tables}
+        result: dict[str, Any] = {
+            "path": path.name,
+            "status": "PASS",
+            "bytes": path.stat().st_size,
+            "tables": tables,
+        }
+        if expected_identity is not None:
+            expected_site_id, expected_domain, expected_version = expected_identity
+            expected = {
+                "site_id": expected_site_id,
+                "domain": expected_domain,
+                "version": expected_version,
+            }
+            site_meta = _table_map({"tables": tables}).get("site_meta")
+            observed: list[tuple[Any, ...]] = []
+            identity_status = "MISSING"
+            if site_meta is not None:
+                columns = site_meta["columns"]
+                if columns == ["site_id", "domain", "version"]:
+                    observed = [
+                        tuple(row)
+                        for row in connection.execute(
+                            "SELECT site_id, domain, version FROM site_meta"
+                        ).fetchall()
+                    ]
+                    identity_status = "PASS" if observed == [
+                        (expected_site_id, expected_domain, expected_version)
+                    ] else "MISMATCH"
+                else:
+                    identity_status = "INVALID"
+            result["identity"] = {
+                "status": identity_status,
+                "expected": expected,
+                "observed": [list(row) for row in observed],
+            }
+        return result
 
     try:
         return read_quiescent_sqlite(path, collect)
@@ -211,9 +251,29 @@ def _legacy_site(site: Path) -> dict[str, Any]:
 
 
 def _v2_site(site: Path) -> dict[str, Any]:
-    databases = {name: _read_database(site / name) for name in V2_DATABASES}
+    try:
+        site_id = int(site.name)
+    except ValueError:
+        site_id = None
+    identity_expectations = {
+        name: (site_id, Path(name).stem, V2_SCHEMA_VERSION)
+        for name in V2_DATABASES
+    } if site_id is not None and site_id > 0 and str(site_id) == site.name else {}
+    databases = {
+        name: _read_database(
+            site / name,
+            expected_identity=identity_expectations.get(name),
+        )
+        for name in V2_DATABASES
+    }
     history = _table_map(databases["history.sqlite3"])
     missing = [name for name, item in databases.items() if item["status"] != "PASS"]
+    identity_mismatches = [
+        name for name, item in databases.items()
+        if item.get("status") == "PASS" and item.get("identity", {}).get("status") != "PASS"
+    ]
+    if not identity_expectations:
+        identity_mismatches = list(V2_DATABASES)
     return {
         "site_id": site.name,
         "databases": databases,
@@ -223,8 +283,10 @@ def _v2_site(site: Path) -> dict[str, Any]:
             "four_databases_present": not missing,
             "history_index_present": "collection_history_index" in history,
             "raw_is_external_to_history": True,
+            "four_database_identity_valid": not identity_mismatches and not missing,
         },
         "missing_or_unreadable": missing,
+        "identity_mismatches": identity_mismatches,
     }
 
 
