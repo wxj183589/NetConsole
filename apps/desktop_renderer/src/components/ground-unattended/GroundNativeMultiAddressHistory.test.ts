@@ -624,6 +624,31 @@ it('shows independent quality rows for local and returned probes at the same cat
   }finally{wrapper.unmount()}
 })
 
+
+it('locates the exact verified Heartbeat loss from the quality list in the replay cursor',async()=>{
+  const first='2026-12-21T00:00:00.123Z',second='2026-12-21T00:00:00.456Z'
+  const metadata=(sequence:number,received_utc:string)=>({run_id:1,session_id:null,sequence,task_id:null,capture_launch_id:null,
+    source_id:4,generation_id:5,device_id:17,address_id:13,role:'BACKUP',received_at:received_utc,received_utc})
+  const noReply=(target:typeof targets[number],sequence:bigint,receivedAt:string)=>({target_ip:'实际备用地址',received_at:receivedAt,status:'PACKET_LOSS',rtt_display_ms:null,loss_percent:100,
+    proof:{target,source:'4',generation:'5',collection:'1',sequence,observedAddress:'10.0.0.3',returned:false,
+      receivedAt,outcome:'NO_REPLY' as const,rttMs:null}})
+  request.mockReset().mockResolvedValue({items:[metadata(1,first),metadata(2,second)],has_more:false,next_cursor:null})
+  chartProof.mockReset().mockImplementation(async(probes:{target:typeof targets[number];item:{sequence:number;received_utc:string}}[])=>
+    probes.map(({target,item})=>noReply(target,BigInt(item.sequence),item.received_utc)))
+  const wrapper=mount(GroundNativeMultiAddressHistory,{props:{targets:[targets[0]!]},global:{stubs:{ElButton:button,QuickPingChart:true}}})
+  try{
+    await flushPromises()
+    await wrapper.findAll('button').find(item=>item.text()==='核验本页探测并绘图')!.trigger('click');await flushPromises()
+    const quality=wrapper.get('[data-testid="ground-history-quality"]')
+    await quality.get('summary').trigger('click')
+    expect(quality.findAll('button').filter(item=>item.text()==='定位时间')).toHaveLength(2)
+    await quality.findAll('button').filter(item=>item.text()==='定位时间')[1]!.trigger('click')
+    expect(wrapper.get('ol li.focused').text()).toContain('08:00:00.456')
+    expect(wrapper.findComponent({name:'HistoryV2TimeNavigator'}).props('selectedTime')).toBe(second)
+    expect(wrapper.get('[data-testid="native-replay-clock"]').text()).toContain('已暂停')
+  }finally{wrapper.unmount()}
+})
+
 it('does not advance the index page while active probe verification is pending, failed, or stopped',async()=>{
   const firstRows=Array.from({length:32},(_,i)=>({run_id:1,session_id:null,sequence:i+1,task_id:null,capture_launch_id:null,
     source_id:4,generation_id:5,device_id:17,address_id:13,role:'BACKUP',received_at:binding.from,received_utc:binding.from}))

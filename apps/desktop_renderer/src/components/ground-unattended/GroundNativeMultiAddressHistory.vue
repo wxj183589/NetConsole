@@ -301,6 +301,17 @@ function showLossContext(probe:VerifiedPageProbe, side:SyslogContextSide){
   pause();focused.value=null;playhead.value=BigInt(Date.parse(probe.receivedAt))*nsPerMs
   emit('lossContext',probe,side)
 }
+function locateQualityProbe(probe:VerifiedPageProbe){
+  if(loading.value||chartLoading.value||!chartRows.value.some(row=>row.proof===probe))return
+  const row=rows.value.find((candidate):candidate is Extract<Row,{kind:'PROBE'}>=>candidate.kind==='PROBE'
+    && candidate.target===probe.target&&candidate.item.received_utc===probe.receivedAt
+    && String(candidate.item.source_id)===probe.source&&String(candidate.item.generation_id)===probe.generation
+    && String(candidate.item.run_id??candidate.item.session_id)===probe.collection
+    && BigInt(candidate.item.sequence)===probe.sequence
+    && (candidate.target.kind!=='QUICK_PING'||String(candidate.item.task_id)===probe.task))
+  if(!row)return
+  pause();focused.value=rowKey(row);playhead.value=order(row)[0]!;emit('clearDetail')
+}
 function show(row:Row,nearby=false){
   if(row.kind!=='PROBE')return
   pause();focused.value=rowKey(row);playhead.value=order(row)[0]!
@@ -366,7 +377,7 @@ function toggleMeshDetail(row: Extract<Row,{kind:'MESH'}>){
         <p v-if="chartCancelled" role="status">已停止核验。重新核验本页或关闭图表后继续。</p>
         <p v-if="pageReadComplete&&!chartLoading&&!chartFailed&&!chartCancelled&&!chartRows.length">本页没有已核证的探测结果。</p>
         <GroundHistoryQualitySummary v-if="!chartLoading && !chartFailed && !chartCancelled && (pageReadComplete || chartRows.length)"
-          :targets="qualityTargets" :rows="chartRows" :context-disabled="loading" @context="showLossContext" />
+          :targets="qualityTargets" :rows="chartRows" :context-disabled="loading" @context="showLossContext" @locate="locateQualityProbe" />
         <QuickPingChart v-if="chartRows.length" :rows="chartRows" :interval-ms="0" :active="true" :start="fullStart" :end="fullEnd"
           :visible-start="viewport?.start_time??fullStart" :visible-end="viewport?.end_time??fullEnd" :selected-time="cursorTime??''" discrete-samples
           @viewport-change="changeViewport({start_time:$event.start,end_time:$event.end})"/>

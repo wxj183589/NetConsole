@@ -35,6 +35,7 @@ export const groundUnattendedEn: Record<string, string> = {
   'ground.quality.no_rtt': 'No RTT samples',
   'ground.quality.rtt_distribution': 'RTT distribution (ms, replies only)',
   'ground.quality.loss_events': 'Verified no-reply events',
+  'ground.quality.locate_event': 'Locate time',
   'ground.quality.event_identity': 'Ordered by receive time; IDs are source / generation / run or session / sequence.',
   'ground.quality.returned': 'Returned from another computer',
   'ground.quality.local': 'Local',
