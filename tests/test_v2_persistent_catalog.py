@@ -2142,6 +2142,28 @@ def test_native_device_archive_csv_exports_exact_filtered_scope_without_credenti
                                 ({"unassigned": "true"}, 400), ({"org_id": "01"}, 400),
                                 ({"kind": "all"}, 400), ({"search": " "}, 400)):
             assert client.get(path, params=query | invalid, headers=_HEADERS).status_code == status
+        selected = {"site_id": str(_SITE), "requested_launch_id": _LAUNCH,
+                    "mode": "selected", "selected_ids": f"{wrong},{first}"}
+        selected_response = client.get(path, params=selected, headers=_HEADERS)
+        assert selected_response.status_code == 200, selected_response.text
+        exported = list(csv.reader(StringIO(selected_response.content.decode("utf-8-sig"))))
+        assert {row[1] for row in exported[1:]} == {"'=unsafe", "Switch outside"}
+        assert len(exported) == 3
+        large_response = client.get(path, params=selected | {"selected_ids": str(_SITE)}, headers=_HEADERS)
+        assert large_response.status_code == 200
+        assert [row[1] for row in list(csv.reader(StringIO(large_response.content.decode("utf-8-sig"))))[1:]] == ["large device"]
+        assert client.get(path, params=selected).status_code == 401
+        assert client.get(path, params={"site_id": str(_SITE), "requested_launch_id": _LAUNCH, "mode": "selected"}, headers=_HEADERS).status_code == 400
+        for invalid in ({"selected_ids": f"{first},{first}"}, {"selected_ids": f"0{first}"},
+                        {"selected_ids": ""}, {"selected_ids": "0"}, {"selected_ids": "9223372036854775808"},
+                        {"selected_ids": ",".join(str(n) for n in range(1, 102))},
+                        {"kind": "switch"}, {"search": "x"}, {"org_id": str(line)},
+                        {"unassigned": "false"}, {"mode": "all"}, {"unknown": "x"}):
+            assert client.get(path, params=selected | invalid, headers=_HEADERS).status_code == 400
+        assert client.get(path, params=selected | {"selected_ids": f"{first},9223372036854775807"}, headers=_HEADERS).status_code == 409
+        assert client.get(path, params=selected | {"site_id": "2"}, headers=_HEADERS).status_code == 409
+        assert client.get(path, params=selected | {"requested_launch_id": "b"*32}, headers=_HEADERS).status_code == 409
+        assert client.get(path, params=list(selected.items()) + [("mode", "selected")], headers=_HEADERS).status_code == 400
     assert _snapshot(site.root) == before
 
 

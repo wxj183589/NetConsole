@@ -123,7 +123,7 @@ const DOWNLOAD_ENDPOINTS = [
   { pattern: new RegExp(`^/api/ac-management/fit-aps/artifacts/${DOWNLOAD_SEGMENT}/download$`), query: new Set<string>(), required: new Set<string>() },
   { pattern: new RegExp(`^/api/rail-transit/mesh-analysis/sessions/${DOWNLOAD_SEGMENT}/artifacts/${DOWNLOAD_SEGMENT}/download$`), query: new Set<string>(), required: new Set<string>() },
   { pattern: new RegExp(`^/api/rail-transit/trackside-ap-business/artifacts/${DOWNLOAD_SEGMENT}/download$`), query: new Set<string>(), required: new Set<string>() },
-  { pattern: /^\/api\/v2\/integer\/catalog\/device-archive\/export$/, query: new Set(['site_id', 'requested_launch_id', 'search', 'org_id', 'unassigned', 'kind']), required: new Set(['site_id', 'requested_launch_id']) },
+  { pattern: /^\/api\/v2\/integer\/catalog\/device-archive\/export$/, query: new Set(['site_id', 'requested_launch_id', 'search', 'org_id', 'unassigned', 'kind', 'mode', 'selected_ids']), required: new Set(['site_id', 'requested_launch_id']) },
   { pattern: /^\/api\/v2\/integer\/history-index\/mesh-observation-export$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','operation','origin','format']), required: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','operation','origin','format']) },
   { pattern: /^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/, query: new Set(['site_id','requested_launch_id']), required: new Set(['site_id','requested_launch_id']) },
   { pattern: /^\/api\/v2\/integer\/catalog\/ac-fit-ap-resources\/export$/, query: new Set(['site_id','requested_launch_id','ac_id','address_id','role','address','source_id','generation_id','observed_at_ns','evidence']), required: new Set(['site_id','requested_launch_id','ac_id','address_id','role','address','source_id','generation_id','observed_at_ns','evidence']) },
@@ -1166,7 +1166,12 @@ function validateArtifactEndpoint(apiPath: string, query: Record<string, string>
   }
   if (apiPath === '/api/v2/integer/catalog/device-archive/export') {
     const validId = (value: string | undefined): boolean => Boolean(value && /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n)
+    const selected = query.selected_ids?.split(',') ?? []
     if (!validId(query.site_id) || !/^[a-f0-9]{32}$/.test(query.requested_launch_id)
+      || ('mode' in query && query.mode !== 'selected')
+      || (query.mode === 'selected') !== ('selected_ids' in query)
+      || ('selected_ids' in query && (!selected.length || selected.length > 100 || new Set(selected).size !== selected.length || !selected.every(validId)
+        || ['org_id','unassigned','kind','search'].some(key => key in query)))
       || ('org_id' in query && !validId(query.org_id))
       || ('unassigned' in query && (query.unassigned !== 'true' || 'org_id' in query))
       || ('kind' in query && !['switch', 'ac', 'fit_ap', 'mr', 'other'].includes(query.kind))

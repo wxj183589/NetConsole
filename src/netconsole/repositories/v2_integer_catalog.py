@@ -364,8 +364,14 @@ class IntegerCatalog:
         return _page(rows, limit, _inventory_device)
 
     def export_archive_inventory(self, *, search: str | None = None, organization_id: int | None = None,
-                                 unassigned: bool = False, kind: str | None = None) -> list[tuple]:
+                                 unassigned: bool = False, kind: str | None = None, selected: tuple[int, ...] = ()) -> list[tuple]:
         """A single pinned Static read, including the actual direct organization label."""
+        if type(selected) is not tuple or len(selected) > 100 or len(set(selected)) != len(selected):
+            raise ValueError("invalid selected archive scope")
+        for device_id in selected:
+            require_id(device_id)
+        if selected and (search is not None or organization_id is not None or unassigned or kind is not None):
+            raise ValueError("selected archive cannot mix filters")
         # Inventory rows summarize the first address per role. The exported archive
         # must retain every registered address, including later matching addresses.
         address_columns = ", ".join(
@@ -376,6 +382,9 @@ class IntegerCatalog:
         export_columns = "d.device_id, d.name, d.kind, d.org_id, d.retired, " + address_columns
         cte, where, params = _inventory_filter(search=search, organization_id=organization_id,
             unassigned=unassigned, kind=kind, after_id=None)
+        if selected:
+            where += " AND d.device_id IN (" + ",".join("?" for _ in selected) + ")"
+            params = (*params, *selected)
         from netconsole.repositories.v2_persistent_device_metadata import _table, _text
         with closing(self.site._open("static")) as connection:
             connection.execute("PRAGMA query_only = ON").close()
@@ -389,6 +398,8 @@ class IntegerCatalog:
                 + " ORDER BY d.device_id LIMIT ?", (*params[:1], self.site.site_id, *params[1:], 5001) if cte else (self.site.site_id, *params, 5001),
             )) as cursor:
                 rows=cursor.fetchall()
+                if selected and (len(rows) != len(selected) or {row[0] for row in rows} != set(selected)):
+                    raise LookupError("selected archive identities are not fully present in this site")
                 for row in rows:
                     if row[12] is None:
                         if any(value is not None for value in (*row[9:12],row[13])):

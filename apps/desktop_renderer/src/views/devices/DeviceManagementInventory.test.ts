@@ -1449,6 +1449,42 @@ describe('mature inventory write authorization', () => {
     wrapper.unmount()
   })
 
+  it('exports exact cross-page selected IDs without applying current filters or unsafe numeric conversion', async () => {
+    m.download.mockReset().mockResolvedValue({status:'saved'})
+    const other = { ...device, device_id: '9007199254740994', name: 'Other switch' }
+    m.list.mockResolvedValueOnce(page([device], highId)).mockResolvedValueOnce(page([other], null))
+    const wrapper = open(); await flushPromises()
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+    await clickText(wrapper, '下一页'); await flushPromises()
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+    await wrapper.get('input').setValue('different current filter')
+    await clickText(wrapper,'搜索'); await flushPromises()
+    await clickText(wrapper, '导出勾选 CSV'); await flushPromises()
+    expect(m.download).toHaveBeenCalledExactlyOnceWith({apiPath:'/api/v2/integer/catalog/device-archive/export',
+      query:{site_id:'8',requested_launch_id:launch,mode:'selected',selected_ids:highId+',9007199254740994'},
+      suggestedName:'NetConsole-V2-设备档案.csv',filters:[{name:'CSV 文件',extensions:['csv']}]})
+    expect(wrapper.text()).toContain('已保存勾选设备的档案 CSV')
+    wrapper.unmount()
+  })
+
+  it.each(['cancelled','selection','site','filter'])('does not claim selected CSV saved after %s', async change => {
+    m.download.mockReset()
+    const wrapper = open(); await flushPromises()
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+    let finish!: (value:{status:string}) => void
+    m.download.mockImplementationOnce(() => new Promise(resolve => {finish=resolve}))
+    await clickText(wrapper,'导出勾选 CSV')
+    const frozen = {...m.download.mock.calls[0][0].query}
+    if(change==='selection') {await clickText(wrapper,'清空选择'); await flushPromises()}
+    if(change==='site') m.runtime.mockReturnValue({hostType:'electron',integerPersistentReadOnly:{siteId:'9',launchId:launch}})
+    if(change==='filter') {await wrapper.get('input').setValue('new filter');await clickText(wrapper,'搜索');await flushPromises()}
+    finish({status:change==='cancelled'?'cancelled':'saved'}); await flushPromises()
+    expect(wrapper.text()).not.toContain('已保存勾选设备的档案 CSV')
+    expect(m.download.mock.calls[0][0].query).toEqual(frozen)
+    expect(m.download).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
   it('drops a previously selected snapshot when the real device metadata changes on returning to its page', async () => {
     const second = { ...device, device_id: '9007199254740994', name: 'Other switch' }
     m.list.mockResolvedValueOnce(page([device], highId))
