@@ -719,7 +719,7 @@ def test_port_proof_helper_reuses_native_verifier_and_checks_each_snapshot_once(
         assert args[:2] == (site, root) and args[2]["observed_at_ns"] == "103"
         assert args[2]["items"][0]["link_status"] == "UP"
         assert kwargs == {"device_id": 1, "address_id": 1, "role": "PRIMARY",
-                          "address": "192.0.2.10", "source": source, "generation": 1}
+                          "address": "192.0.2.10", "source": source, "generation": 1, "native_required": True}
     else:
         assert calls == []
 

@@ -34,6 +34,9 @@ def test_native_switch_current_verifies_original_target_after_profile_loss(ordin
     from netconsole.backend.desktop_session import DesktopSessionMiddleware
     from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
     from netconsole.backend.v2_persistent_switch_ports import install_persistent_switch_ports_route
+    from netconsole.backend.v2_persistent_trackside_ap import _hold_native_trackside_port_verifier
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+    from netconsole.repositories.v2_persistent_switch_ports import publish_switch_port_snapshot, read_switch_port_current
 
     f = ordinary
     site = f.site
@@ -80,6 +83,14 @@ def test_native_switch_current_verifies_original_target_after_profile_loss(ordin
     def params(runtime, index):
         return {"site_id": str(site.site_id), "requested_launch_id": runtime.launch_id,
                 "device_id": str(devices[index]), "address_id": str(addresses[index])}
+    def trackside_verified(runtime, index):
+        with runtime.hold_site() as (native, root, _), native.transaction_guard():
+            with closing(native._open("dynamic")) as db:
+                row = db.execute("SELECT device_id,address_id,source_id,generation_id,observed_at_ns,evidence,ports_json "
+                    "FROM switch_port_current WHERE device_id=? AND address_id=?",
+                    (devices[index], addresses[index])).fetchone()
+            with _hold_native_trackside_port_verifier(runtime, native, root) as verify:
+                return verify(row)
     owner = new_owner(f.runtime)
     proofs = []
     with open_catalog_collection_scheduler() as scheduler, TestClient(app_for(f.runtime, owner, scheduler)) as client:
@@ -91,6 +102,18 @@ def test_native_switch_current_verifies_original_target_after_profile_loss(ordin
                 headers=headers | {"x-netconsole-switch-port-request": token})
             assert response.status_code == 200 and response.json()["status"] == "observed", response.text
             proofs.append(owner.read_collection_evidence(int(response.json()["task_id"])))
+    peer = site.register_device("Independent peer switch", kind="switch")
+    peer_address = site.register_management_address(peer, "PRIMARY", "192.0.2.83")
+    peer_source = site.register_source("local-collector:independent-peer")
+    peer_generation = site.enroll_source_generation(peer_source)
+    site.bind_source_device(SourceDeviceKey(peer_source, peer_generation, 1), peer)
+    with f.runtime.hold_site() as (native, _, __):
+        current = read_switch_port_current(native, device_id=devices[0], address_id=addresses[0])
+        publish_switch_port_snapshot(native, task_id=9001, session_id=9002, device_id=peer, address_id=peer_address,
+            source_id=peer_source, generation_id=peer_generation, observed_at_ns=proofs[0].item.observed_at_ns,
+            evidence=current["evidence"], ports=current["items"])
+    devices.append(peer)
+    addresses.append(peer_address)
     owner.request_shutdown()
     assert owner.shutdown_drained
     f.profile_path.unlink()
@@ -105,6 +128,7 @@ def test_native_switch_current_verifies_original_target_after_profile_loss(ordin
             result = client.get(path, params=params(restart, i), headers=headers)
             assert result.status_code == 200, result.text
             assert next(row for row in result.json()["items"] if row["interface_name"] == "GigabitEthernet1/0/1")["rx_power"] == expected
+            assert trackside_verified(restart, i)
         assert all(p.read_bytes() == content for p, content in before.items())
         def history(index):
             stamp = proofs[index].item.observed_at_ns
@@ -137,6 +161,9 @@ def test_native_switch_current_verifies_original_target_after_profile_loss(ordin
             damaged = {p: p.read_bytes() for p in site.directory.rglob("*") if p.is_file()}
             response = client.get(path, params=params(restart, 0), headers=headers)
             assert response.status_code == 503, response.text
+            assert not trackside_verified(restart, 0)
+            assert trackside_verified(restart, 1)
+            assert trackside_verified(restart, 2)
             other = client.get(path, params=params(restart, 1), headers=headers)
             assert other.status_code == 200, other.text
             assert next(row for row in other.json()["items"] if row["interface_name"] == "GigabitEthernet1/0/1")["rx_power"] == "-8.40"
