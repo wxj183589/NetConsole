@@ -1223,11 +1223,13 @@ async function collectNativeFitApOptical(): Promise<void> {
   const row = nativeDetailRow.value
   const key = nativeScopeKey.value
   const revision = nativeRevision
+  const generation = nativeDetailGeneration
   const addressId = nativeOpticalAddress.value
   if (nativeCollectionBusy.value || nativeOpticalReviewBusy.value || !key || !row || !addressId || !nativeDetail.value
     || !nativeOpticalAddresses.value.some(address => String(address.address_id) === addressId)
     || nativeDetail.value.controller_id === null || String(nativeDetail.value.controller_id) !== String(row.ac_id)) return
-  const isCurrent = () => revision === nativeRevision && key === nativeScopeKey.value && pageActive.value && nativeDetailVisible.value
+  const isCurrent = () => revision === nativeRevision && generation === nativeDetailGeneration
+    && key === nativeScopeKey.value && pageActive.value && nativeDetailVisible.value
     && String(nativeDetailRow.value?.fit_ap_id) === String(row.fit_ap_id) && nativeOpticalAddress.value === addressId
   const deviceId = String(row.fit_ap_id)
   if (!canRequestV2NativeCollection('fit-ap', deviceId, addressId)) {
@@ -1244,15 +1246,18 @@ async function collectNativeFitApOptical(): Promise<void> {
     nativeCollectionStatus.value = result.status === 'observed' ? '原始数据已保存，当前事实已发布；正在重新读取。'
       : result.status === 'raw_only' ? '仅原始数据已保存，当前事实尚未发布。' : ''
 
-    if (result.status === 'observed') ElMessage.success('AP 光衰已采集并发布到 V2 当前事实；原始数据已保存。')
-    else if (result.status === 'raw_only') ElMessage.warning('AP 光衰原始数据已保存，但当前事实尚未发布。')
-    else throw new Error(result.status === 'unconfirmed' ? '采集结果尚未确认，请勿重复操作。' : 'AP 光衰采集未完成验收，请核对原任务与持久状态，必要时确认排空。')
+    if (result.status === 'raw_only') ElMessage.warning('AP 光衰原始数据已保存，但当前事实尚未发布。')
+    else if (result.status !== 'observed') throw new Error(result.status === 'unconfirmed' ? '采集结果尚未确认，请勿重复操作。' : 'AP 光衰采集未完成验收，请核对原任务与持久状态，必要时确认排空。')
     await loadNativeOptical()
     if (!isCurrent()) return
     const readback = nativeOpticalPage.value
     nativeCollectionStatus.value = result.status === 'observed'
       ? (readback?.items.length ? '已重新读取当前光衰事实；历史记录可独立核对。' : '当前光衰事实未能读回，请核对历史记录；不要重复采集。')
       : '仅原始数据已保存，当前事实尚未发布。'
+    if (result.status === 'observed') {
+      if (readback?.items.length) ElMessage.success('AP 光衰已采集并发布到 V2 当前事实；原始数据已保存。')
+      else ElMessage.warning('AP 光衰采集已返回，但当前事实未能读回；请核对历史记录，不要重复采集。')
+    }
     await refreshNativeBusinessAfterCollection()
   } catch (cause) {
     if (isCurrent()) {
