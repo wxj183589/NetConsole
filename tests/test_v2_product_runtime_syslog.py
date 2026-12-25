@@ -1,5 +1,6 @@
 """Ordinary product Syslog dual-protocol sockets, native Raw/Facts and restart."""
 import socket
+from types import SimpleNamespace
 import pytest
 
 from fastapi.testclient import TestClient
@@ -12,6 +13,7 @@ from netconsole.application.rail_transit import (
 )
 from netconsole.backend import v2_product_syslog_evidence as evidence
 from netconsole.backend import v2_persistent_catalog as catalog
+from netconsole.backend.v2_product_runtime_syslog import ProductRuntimeSyslog
 from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
 from test_v2_product_runtime_heartbeat import runtime_site_fixture, enrolled  # noqa: F401
 from test_v2_product_heartbeat_approval import _wait
@@ -36,6 +38,24 @@ def _port():
         except OSError:
             continue
     raise OSError("unable to reserve a dual-protocol loopback test port")
+
+
+def test_runtime_syslog_readback_rechecks_current_receipt_before_closed_rows():
+    calls = []
+
+    class Runtime:
+        def _check_receipt(self):
+            calls.append("receipt")
+            raise PermissionError("catalog receipt changed")
+
+    owner = SimpleNamespace(readback=lambda: [{"message": "stale"}])
+    product = ProductRuntimeSyslog.__new__(ProductRuntimeSyslog)
+    product._runtime = Runtime()
+    product._owner = owner
+
+    with pytest.raises(PermissionError, match="catalog receipt changed"):
+        product.readback()
+    assert calls == ["receipt"]
 
 
 @pytest.mark.parametrize("additive", [False, True])

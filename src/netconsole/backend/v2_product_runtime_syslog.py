@@ -106,6 +106,7 @@ class ProductRuntimeSyslog:
         return self._run.scope if self._run is not None else None
 
     def readback(self):
+        self._runtime._check_receipt()
         return self._owner.readback() if self._owner is not None else ()
 
     def collection_tasks(self):
