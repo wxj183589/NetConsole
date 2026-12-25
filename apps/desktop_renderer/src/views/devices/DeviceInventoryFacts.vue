@@ -28,6 +28,7 @@ const kind = computed(() => props.detail.device.kind)
 const next = computed(() => lldp.value?.next_cursor ?? optical.value?.next_cursor ?? null)
 let request: AbortController | undefined
 let collectionRequest: AbortController | undefined
+function isActiveRead(controller: AbortController) { return request === controller && !controller.signal.aborted }
 
 function resetFacts() {
   request?.abort()
@@ -135,8 +136,8 @@ async function collectSwitch(): Promise<void> {
   try {
     const result = await collectSwitchLldp(scope, controller.signal)
     if (collectionRequest !== controller || controller.signal.aborted) return
-    await read()
-    if (collectionRequest === controller || selectedAddress.value === String(scope.addressId)) collectionResult.value = result
+    const refreshed = await read()
+    if (refreshed && isActiveRead(refreshed)) collectionResult.value = result
   } catch {
     if (collectionRequest === controller && !controller.signal.aborted) collectionUnconfirmed.value = true
   } finally {
@@ -176,6 +177,7 @@ async function read(cursor?: string) {
       optical.value = response
     } else return
     state.value = 'ready'
+    return controller
   } catch {
     if (request === controller && !controller.signal.aborted) state.value = 'error'
   }
