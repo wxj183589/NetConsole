@@ -565,19 +565,42 @@ class AcMeshLinkQueryService:
             if not self._table_exists(conn, "vehicle_mr_online_links"):
                 return [], 0
             device = next((item for item in devices if item.uuid == mr.mr_id), None)
-            # Prefer the persisted MR MAC when available. Names remain a fallback
-            # for legacy rows that have no peer MAC, avoiding duplicate-name
-            # histories from inflating the total for one MR.
+            observed_mac = _normalize_vehicle_mac(mr.mr_mac)
+            registered_mac = device.mac_address if device else None
+            history_mac = observed_mac or registered_mac
             names = (mr.mr_name, device.system_name if device else mr.mr_name)
-            if mr.mr_mac:
+            if history_mac:
+                conn.create_function("mesh_peer_mac", 1, _normalize_vehicle_mac, deterministic=True)
                 clauses = [
-                    "(peer_mac = ? OR (TRIM(COALESCE(peer_mac, '')) = ''"
+                    "(mesh_peer_mac(peer_mac) = ? OR (TRIM(COALESCE(peer_mac, '')) = ''"
                     " AND (peer_name = ? OR peer_name = ?)))"
                 ]
-                params: list[object] = [mr.mr_mac, *names]
+                params: list[object] = [history_mac, *names]
             else:
                 clauses = ["(peer_name = ? OR peer_name = ?)"]
                 params = list(names)
+            if registered_mac and not observed_mac:
+                # An absent current link leaves the catalog as the identity source.
+                # Apply its existing resolution rules before COUNT and pagination.
+                unique_names = {
+                    name for name in names if name and sum(
+                        name.casefold() in {item.name.casefold(), item.system_name.casefold()}
+                        for item in devices
+                    ) == 1
+                }
+
+                def matches_registered_mr(peer_name: str | None, peer_mac: str | None) -> bool:
+                    if not str(peer_mac or "").strip():
+                        return peer_name in unique_names
+                    match = self._match_mr_device(
+                        {"peer_name": peer_name, "peer_mac": peer_mac},
+                        devices,
+                        _parse_train_identity(peer_name or ""),
+                    )
+                    return match is not None and match.uuid == mr.mr_id
+
+                conn.create_function("matches_registered_mr", 2, matches_registered_mr, deterministic=True)
+                clauses.append("matches_registered_mr(peer_name, peer_mac)")
             if start_time:
                 datetime.fromisoformat(start_time)
                 clauses.append("COALESCE(NULLIF(ac_time, ''), created_at) >= ?")
