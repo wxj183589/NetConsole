@@ -3,7 +3,10 @@
 import base64
 import gzip
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
@@ -16,7 +19,7 @@ from netconsole.application.rail_transit.v2_legacy_wmesh_conversion import (
 )
 from netconsole.storage.quiescent_sqlite import QuiescentSqliteError
 from scripts.storage.convert_v1_device_static import convert
-from scripts.storage.reconcile_v1_ground_wmesh import preview_v1_ground_wmesh, reconcile_v1_ground_wmesh
+from scripts.storage.reconcile_v1_ground_wmesh import main, preview_v1_ground_wmesh, reconcile_v1_ground_wmesh
 
 _WHEN = "2026-12-22T12:00:00.123456789+08:00"
 _UTC_NS = 1797912000123456789
@@ -286,6 +289,22 @@ def test_site_audit_requires_original_identity_and_never_infers_address_role(tmp
     assert preview["not_established"] == ["HISTORICAL_ADDRESS_ROLE", "V2_SOURCE_GENERATION",
                                          "PRODUCT_HISTORY_IMPORT_RECEIPT"]
     assert "mr-fixture" not in repr(preview) and "192.0.2.10" not in repr(preview)
+    snapshot_path = tmp_path / "approved-static.json"
+    snapshot_path.write_bytes(snapshot)
+    files_before[snapshot_path] = snapshot
+    cli_args = [str(index), "--source-site", site_id, "--target-site", "12", "--display-name", "line",
+                "--source-sha256", report["source_sha256"], "--target-snapshot", str(snapshot_path),
+                "--received-from", "2026-12-22T04:00:00.123456789Z",
+                "--received-before", "2026-12-22T04:00:00.123456790Z"]
+    if include_fit_aps:
+        cli_args.append("--include-fit-aps")
+    repo = Path(__file__).resolve().parents[1]
+    cli = subprocess.run(
+        [sys.executable, "-m", "scripts.storage.reconcile_v1_ground_wmesh", *cli_args],
+        cwd=repo, env=os.environ | {"PYTHONPATH": str(repo / "src")}, capture_output=True, timeout=30, check=True,
+    )
+    assert json.loads(cli.stdout) == preview
+    assert not cli.stderr
     with pytest.raises(ValueError, match="digest differs"):
         reconcile_v1_ground_wmesh(index, **(args | {"approved_device_sha256": "0" * 64}), **options)
     with pytest.raises(ValueError, match="site"):
@@ -297,6 +316,22 @@ def test_site_audit_requires_original_identity_and_never_infers_address_role(tmp
         with pytest.raises(ValueError, match="Static records differ"):
             reconcile_v1_ground_wmesh(index, **(args | {"target_snapshot": changed_snapshot}), **options)
     assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == files_before
+
+
+def test_preview_cli_requires_explicit_window_and_rejects_snapshot_outside_run(tmp_path, capsys):
+    args = [str(tmp_path / "private-index.sqlite"), "--source-site", "fixture", "--target-site", "12",
+            "--display-name", "line", "--source-sha256", "0" * 64, "--target-snapshot", "private-snapshot.json"]
+    with pytest.raises(SystemExit) as failure:
+        main(args)
+    assert failure.value.code == 2
+    output = capsys.readouterr()
+    assert not output.out
+    assert "--received-from" in output.err and "--received-before" in output.err
+
+    assert main(args + ["--received-from", _WHEN, "--received-before", "2026-12-22T12:01:00+08:00"]) == 2
+    output = capsys.readouterr()
+    assert not output.out
+    assert "WMESH_PREVIEW_BLOCKED" in output.err and "private-" not in output.err
 
 
 def _add_receive_indexes(index):

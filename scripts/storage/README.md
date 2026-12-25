@@ -48,6 +48,14 @@
 
 受控预览调用同模块的 `preview_v1_ground_wmesh`，额外传入 `received_window=(from, before)`，范围为原始接收时间 `[from, before)`。两个端点都必须带时区且窗口最长 31 天。它使用已存在的局点接收时间索引定位候选，在读取任何 Raw 文件之前按原始时间戳精确比较。缺索引、无法索引的接收时间或超出行数及字节预算时，预览拒绝。只打开至少有一条符合范围且通过局点、运行和 Raw 引用校验的记录所引用的 Raw 文件；原始文件校验仍需读取整个被引用的封段。预览只返回匿名计数和未能证明的历史角色、V2 来源与代次及正式导入收据。它不查询设备报文事件时间，也不更改原事件时钟字段。
 
+在仓库根使用项目 Python 并设置 `PYTHONPATH=src`，即可调用同一个预览。以下命令使用隔离运行目录中的合成证据路径：
+
+```text
+python -m scripts.storage.reconcile_v1_ground_wmesh "<绝对索引路径>" --source-site "<V1局点ID>" --target-site <V2整数ID> --display-name "<局点名称>" --source-sha256 <批准的设备库SHA256> --target-snapshot "<隔离运行内Static快照绝对路径>" --received-from "2026-12-22T04:00:00Z" --received-before "2026-12-22T04:01:00Z"
+```
+
+若批准转换使用了 `--include-fit-aps`，预览也须显式传入该选项。运行前确认源局点读取已获授权并停止源写入。目标快照须为 Workspace `_runs/<task>/<run>/` 中的既有文件。成功时标准输出只有匿名 JSON，失败以退出码 2 返回并且不输出部分报告。
+
 旧设备 UUID 和整数 ID 一致只证明目录对照一致。历史发送身份未确认、地址缺证和无线字段部分解析均保留对应原因。即使当前地址恰好唯一匹配，也不能据此确定历史主备角色。该工具无产品写入、任务登记或回放授权，不生成原生采集收据。
 
 通过逐站核验的原始报文可供隔离先导验证。`v2_legacy_wmesh_history` 的写入入口只接受持有停止租约的 Workspace TEST 目标、独立批准的单段收据摘要和已登记的 Raw 文件身份。原文与接收时间冷读对账后使用既有 `syslog_facts`，来源为 `LEGACY_WMESH_CONVERSION`，归属为 `UNMAPPED`。先导不写任务、设备目录或当前事实，不授权正式数据写入。证据不全的 Raw 对保留，复跑不会清空或覆盖它。

@@ -4,6 +4,11 @@ This offline audit has no V2 History writer. A current exact address match
 does not establish the sender's historical management address role.
 """
 
+import argparse
+import json
+import sqlite3
+import stat
+import sys
 from collections import Counter
 from dataclasses import dataclass
 from ipaddress import ip_address
@@ -12,8 +17,8 @@ from pathlib import Path
 from netconsole.application.rail_transit.v2_legacy_wmesh_conversion import (
     prepare_legacy_wmesh_conversion,
 )
-from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
-from scripts.storage.convert_v1_device_static import reconcile_device_identities
+from netconsole.core.v2_static_snapshot_validation import MAX_SNAPSHOT_BYTES, preflight_static_snapshot
+from scripts.storage.convert_v1_device_static import checked_path, output_base, reconcile_device_identities
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,3 +129,54 @@ def preview_v1_ground_wmesh(
         "counts": audit.counts(),
         "not_established": ["HISTORICAL_ADDRESS_ROLE", "V2_SOURCE_GENERATION", "PRODUCT_HISTORY_IMPORT_RECEIPT"],
     }
+
+
+def _read_preview_snapshot(path: Path) -> bytes:
+    base = output_base()
+    if not path.is_absolute() or ".." in path.parts or not path.is_relative_to(base):
+        raise ValueError("target snapshot must belong to an isolated run")
+    if len(path.relative_to(base).parts) < 3:
+        raise ValueError("target snapshot must belong to an isolated task/run directory")
+    path = checked_path(path)
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= MAX_SNAPSHOT_BYTES:
+        raise ValueError("invalid target snapshot file")
+    with path.open("rb") as handle:
+        snapshot = handle.read(MAX_SNAPSHOT_BYTES + 1)
+    if not 0 < len(snapshot) <= MAX_SNAPSHOT_BYTES:
+        raise ValueError("invalid target snapshot size")
+    return snapshot
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Preview one V1 Ground WMESH original receive-time window.")
+    parser.add_argument("index", type=Path, help="Absolute path to the selected site's Ground index.sqlite.")
+    parser.add_argument("--source-site", required=True)
+    parser.add_argument("--target-site", required=True, type=int)
+    parser.add_argument("--display-name", required=True)
+    parser.add_argument("--source-sha256", required=True, help="Approved source devices.db SHA-256.")
+    parser.add_argument("--target-snapshot", required=True, type=Path, help="Absolute path inside an isolated Workspace run.")
+    parser.add_argument("--received-from", required=True, help="Inclusive original receive timestamp with timezone.")
+    parser.add_argument("--received-before", required=True, help="Exclusive original receive timestamp with timezone.")
+    parser.add_argument("--include-fit-aps", action="store_true", help="Use the same option as the approved Static conversion.")
+    args = parser.parse_args(argv)
+    try:
+        snapshot = _read_preview_snapshot(args.target_snapshot)
+    except (ValueError, OSError):
+        print("WMESH_PREVIEW_BLOCKED: target Static snapshot could not be read from an isolated run", file=sys.stderr)
+        return 2
+    try:
+        report = preview_v1_ground_wmesh(
+            args.index, source_site=args.source_site, target_site=args.target_site, display_name=args.display_name,
+            approved_device_sha256=args.source_sha256, target_snapshot=snapshot,
+            received_window=(args.received_from, args.received_before), include_fit_aps=args.include_fit_aps,
+        )
+    except (ValueError, OSError, sqlite3.Error):
+        print("WMESH_PREVIEW_BLOCKED: check the receive window, source evidence, indexes, and read budgets", file=sys.stderr)
+        return 2
+    print(json.dumps(report, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
