@@ -40,15 +40,16 @@ def site(tmp_path):
     return _ReadOnlySite(folder, 19, Event())
 
 
-def _seed(site, operation, *, publish=True, device_id=17, address_id=13, target_ip="192.0.2.1", syslog_span_ns=1):
+def _seed(site, operation, *, publish=True, device_id=17, address_id=13, target_ip="192.0.2.1", syslog_span_ns=1,
+          heartbeat_run_id=111):
     if operation == "HEARTBEAT":
-        scope = (111, 222, site.site_id, 3, 4, device_id, address_id, "PRIMARY", target_ip)
+        scope = (heartbeat_run_id, 222, site.site_id, 3, 4, device_id, address_id, "PRIMARY", target_ip)
         slot = SimpleNamespace(scope=lambda: scope, target=scope[-1])
         payload = json.dumps({"resp": {"host": target_ip, "seq": 9, "rtt": 2.5}}, separators=(",", ":")).encode()
         stamp = "2027-01-15T08:00:00.000+08:00"
         receipt, seal = _receipt(slot, payload, stamp, 200)
         row = _project(slot, payload, stamp, 200, seal)
-        locator = "heartbeat/run-111/222.raw"
+        locator = f"heartbeat/run-{heartbeat_run_id}/222.raw"
         if publish:
             publish_native_heartbeat_fact(site, site.directory / "history.sqlite3", scope[:2], row)
         count = 1
@@ -193,7 +194,9 @@ def test_formal_catalog_export_route_requires_committed_facts(site, monkeypatch)
     from fastapi.testclient import TestClient
     from netconsole.backend import v2_persistent_catalog as backend
 
-    _seed(site, "HEARTBEAT")
+    first, _, _ = _seed(site, "HEARTBEAT")
+    second, _, _ = _seed(site, "HEARTBEAT", heartbeat_run_id=first.session_id)
+    assert first.session_id != second.session_id
 
     @contextmanager
     def held(_enrollment):
@@ -215,8 +218,15 @@ def test_formal_catalog_export_route_requires_committed_facts(site, monkeypatch)
         assert prohibited.status_code == 409 and "content-disposition" not in prohibited.headers
         response = client.get(endpoint, params=request, headers=headers)
         assert response.status_code == 200
-        assert response.json()["items"][0]["facts"][0]["rtt_ms"] == 2.5
+        items = response.json()["items"]
+        assert [item["task"]["session_id"] for item in items] == [first.session_id, second.session_id]
+        assert [item["facts"][0]["run_id"] for item in items] == [111, first.session_id]
+        assert items[0]["facts"][0]["rtt_ms"] == 2.5
         assert response.headers["content-disposition"].startswith("attachment;")
+        # A requested run can share its integer with a different run's task session.
+        scoped = client.get(endpoint, params={**request, "collection_id": str(first.session_id)}, headers=headers)
+        assert scoped.status_code == 409 and "content-disposition" not in scoped.headers
+        assert "运行筛选" in scoped.json()["detail"]
         with closing(sqlite3.connect(site.directory / "history.sqlite3")) as db, db:
             db.execute("DELETE FROM heartbeat_facts")
         rejected = client.get(endpoint, params=request, headers=headers)
