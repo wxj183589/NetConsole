@@ -299,6 +299,7 @@ function logTime(ns:string){
 function showLossContext(probe:VerifiedPageProbe, side:SyslogContextSide){
   if(loading.value || !chartRows.value.some(row=>row.proof===probe))return
   pause();focused.value=null;playhead.value=BigInt(Date.parse(probe.receivedAt))*nsPerMs
+  emit('clearDetail')
   emit('lossContext',probe,side)
 }
 function locateQualityProbe(probe:VerifiedPageProbe){
@@ -314,7 +315,9 @@ function locateQualityProbe(probe:VerifiedPageProbe){
 }
 function show(row:Row,nearby=false){
   if(row.kind!=='PROBE')return
-  pause();focused.value=rowKey(row);playhead.value=order(row)[0]!
+  const key=rowKey(row)
+  if(focused.value!==key)emit('clearDetail')
+  pause();focused.value=key;playhead.value=order(row)[0]!
   const {name:_name,address:_address,...selection}=row.target
   if(nearby)emit('nearby',row.item,selection)
   else emit('detail',row.item,selection)
