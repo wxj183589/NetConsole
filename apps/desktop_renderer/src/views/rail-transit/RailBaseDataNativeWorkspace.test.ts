@@ -13,7 +13,7 @@ it('maintains native rail resources and verifies the registered station pair on 
   let current={...data}
   let mismatchedReadback=true
   m.request.mockImplementation(async(path:string,options?:{method?:string;body?:string})=>{
-    if(path.includes('/ready'))return {site_id:8,launch_id:m.scope.launchId,status:'ready',rail_vehicle_create_enabled:true,rail_vehicle_edit_enabled:true,rail_placement_edit_enabled:true}
+    if(path.includes('/ready'))return {site_id:8,launch_id:m.scope.launchId,status:'ready',rail_vehicle_create_enabled:true,rail_vehicle_edit_enabled:true,rail_placement_edit_enabled:true,organization_rename_enabled:true,organization_retire_unused_enabled:true}
     if(path.includes('/organizations/4/rename')){const payload=JSON.parse(options?.body||'{}');current={...current,homes:current.homes.map(row=>row.org_id===4?{...row,name:payload.name}:row)};return {site_id:8,launch_id:m.scope.launchId,org_id:4}}
     if(path.includes('/organizations/1/rename')){const payload=JSON.parse(options?.body||'{}');current={...current,stations:current.stations.map(row=>row.org_id===1?{...row,name:payload.name}:row)};return {site_id:8,launch_id:m.scope.launchId,org_id:1}}
     if(path.includes('/organizations/4/retire')){current={...current,homes:current.homes.filter(row=>row.org_id!==4)};return {site_id:8,launch_id:m.scope.launchId,org_id:4,retired:true}}
@@ -94,7 +94,8 @@ function mountOrganizations(){
     ElAlert:{props:['title'],template:'<p>{{title}}</p>'},
     ElTabs:{template:'<section><slot/></section>'},ElTabPane:{template:'<section><slot/></section>'},
     ElInput:{props:['modelValue'],emits:['update:modelValue'],template:'<input :value="modelValue" @input="$emit(\'update:modelValue\',$event.target.value)"/>'},
-    ElSelect:true,ElOption:true,RouterLink:true,
+    ElSelect:{props:['modelValue'],emits:['update:modelValue'],template:'<select :value="modelValue" @change="$emit(\'update:modelValue\',$event.target.value)"><slot/></select>'},
+    ElOption:{props:['label','value'],template:'<option :value="value">{{label}}</option>'},RouterLink:true,
     ElDialog:{props:['modelValue'],template:'<section v-if="modelValue"><slot/><slot name="footer"/></section>'},
     NcDataTable:{props:['data'],template:'<div>{{JSON.stringify(data)}}<slot v-for="row in data" name="cell-actions" :row="row"/></div>'},
   }}})
@@ -102,7 +103,7 @@ function mountOrganizations(){
 function organizationFixture(){
   const data=organizationData()
   m.request.mockImplementation(async(path:string)=>path.includes('/ready')
-    ?{site_id:m.scope.siteId,launch_id:m.scope.launchId,status:'ready',rail_vehicle_create_enabled:true}
+    ?{site_id:m.scope.siteId,launch_id:m.scope.launchId,status:'ready',rail_vehicle_create_enabled:true,organization_rename_enabled:true,organization_retire_unused_enabled:true}
     :path.includes('/organizations/')?{site_id:m.scope.siteId,launch_id:m.scope.launchId,org_id:4,retired:true}:data)
   return data
 }
@@ -112,6 +113,48 @@ async function organizationAction(wrapper:ReturnType<typeof mountOrganizations>,
     await wrapper.findAll('input').at(-1)!.setValue('Depot renamed')
   }
   return wrapper.findAll('button').find(button=>button.text()===(action==='rename'?'保存名称':'安全退役'))!
+}
+
+it.each(['rename','retire'] as const)('uses the actual organization %s permission independently from vehicle creation',async action=>{
+  const data=organizationData()
+  const flag=action==='rename'?'organization_rename_enabled':'organization_retire_unused_enabled'
+  let permitted=false
+  m.request.mockImplementation(async(path:string)=>path.includes('/ready')
+    ?{site_id:m.scope.siteId,launch_id:m.scope.launchId,status:'ready',rail_vehicle_create_enabled:!permitted,[flag]:permitted}:data)
+  const wrapper=mountOrganizations();await flushPromises()
+  const label=action==='rename'?'修改名称':'安全退役'
+  expect(wrapper.findAll('button').some(button=>button.text()===label)).toBe(false)
+  permitted=true
+  await wrapper.findAll('button').find(button=>button.text()==='刷新')!.trigger('click');await flushPromises()
+  expect(wrapper.findAll('button').some(button=>button.text()===label)).toBe(true)
+  expect(wrapper.find('[data-testid="vehicle-register"]').exists()).toBe(false)
+  wrapper.unmount()
+})
+
+for(const action of ['rename','retire'] as const){
+  it.each(['revoked','unavailable','wrong-launch'] as const)(`rechecks organization ${action} permission after confirmation when %s`,async state=>{
+    organizationFixture()
+    const wrapper=mountOrganizations();await flushPromises()
+    let accept!:(value:boolean)=>void
+    m.confirm.mockReturnValueOnce(new Promise<boolean>(resolve=>{accept=resolve}))
+    const button=await organizationAction(wrapper,action)
+    await button.trigger('click');await flushPromises()
+    const before=m.request.getMockImplementation()!
+    const flag=action==='rename'?'organization_rename_enabled':'organization_retire_unused_enabled'
+    m.request.mockImplementation(async(path:string,options?:unknown)=>{
+      if(!path.includes('/ready'))return before(path,options)
+      if(state==='unavailable')throw Error('readiness offline')
+      return {site_id:'8',launch_id:state==='wrong-launch'?'f'.repeat(32):m.scope.launchId,status:'ready',
+        rail_vehicle_create_enabled:true,organization_rename_enabled:true,organization_retire_unused_enabled:true,[flag]:state!=='revoked'}
+    })
+    accept(true);await flushPromises()
+    expect(m.request.mock.calls.filter(([path])=>String(path).includes('/organizations/'))).toHaveLength(0)
+    expect(wrapper.text()).toContain('当前操作授权未确认，未执行写入。请刷新后重试。')
+    expect(wrapper.text()).not.toContain('基础组织已修改')
+    expect(wrapper.text()).not.toContain('基础组织已安全退役')
+    if(action==='rename')expect(wrapper.findAll('button').find(item=>item.text()==='保存名称')!.element.disabled).toBe(true)
+    wrapper.unmount()
+  })
 }
 
 it.each(['rename','retire'] as const)('prevents duplicate organization %s while confirmation is pending',async action=>{
@@ -135,6 +178,7 @@ it.each(['rename','retire'] as const)('releases the organization %s lock after c
   const button=await organizationAction(wrapper,action)
   await button.trigger('click');await flushPromises()
   expect(m.request.mock.calls.filter(([path])=>String(path).includes('/organizations/'))).toHaveLength(0)
+  expect(m.request.mock.calls.filter(([path])=>String(path).includes('/ready'))).toHaveLength(1)
   expect(wrapper.findAll('button').find(item=>item.text()==='刷新')!.element.disabled).toBe(false)
   await button.trigger('click');await flushPromises()
   expect(m.confirm).toHaveBeenCalledTimes(2)
@@ -165,7 +209,7 @@ it('ignores the retired organization readback after rebinding to another site',a
   let finish!:(value:ReturnType<typeof organizationData>)=>void
   const pending=new Promise<ReturnType<typeof organizationData>>(resolve=>{finish=resolve})
   m.request.mockImplementation(async(path:string)=>{
-    if(path.includes('/ready'))return {site_id:m.scope.siteId,launch_id:m.scope.launchId,status:'ready',rail_vehicle_create_enabled:true}
+    if(path.includes('/ready'))return {site_id:m.scope.siteId,launch_id:m.scope.launchId,status:'ready',rail_vehicle_create_enabled:true,organization_rename_enabled:true,organization_retire_unused_enabled:true}
     if(path.includes('/organizations/'))return {site_id:'8',launch_id:old.launch_id,org_id:4,retired:true}
     if(path.includes('site_id=8'))return pending
     return organizationData('Site B Depot')
@@ -181,3 +225,85 @@ it('ignores the retired organization readback after rebinding to another site',a
   expect(wrapper.text()).not.toContain('基础组织已安全退役')
   wrapper.unmount()
 })
+
+for(const action of ['create','edit'] as const){
+  it.each(['revoked','unavailable','wrong-launch'] as const)(`rechecks vehicle ${action} permission after confirmation when %s`,async state=>{
+    const data={...organizationData(),vehicles:[{vehicle_id:6,fleet_code:'Existing train',home_org_id:4,home_name:'Depot A'}]}
+    const ready={site_id:'8',launch_id:m.scope.launchId,status:'ready',rail_vehicle_create_enabled:true,rail_vehicle_edit_enabled:true}
+    m.request.mockImplementation(async(path:string)=>path.includes('/ready')?ready:{...data,vehicle_id:6})
+    const wrapper=mountOrganizations();await flushPromises()
+    if(action==='edit'){await wrapper.findAll('button').find(button=>button.text()==='编辑')!.trigger('click');await flushPromises()}
+    await wrapper.findAll('input')[0]!.setValue('Updated train')
+    await wrapper.get('[data-testid="vehicle-home"]').setValue('4')
+    let accept!:(value:boolean)=>void
+    m.confirm.mockReturnValueOnce(new Promise<boolean>(resolve=>{accept=resolve}))
+    await wrapper.get('[data-testid="vehicle-register"]').trigger('click');await flushPromises()
+    const flag=action==='create'?'rail_vehicle_create_enabled':'rail_vehicle_edit_enabled'
+    m.request.mockImplementation(async(path:string)=>{
+      if(!path.includes('/ready'))return {...data,vehicle_id:6}
+      if(state==='unavailable')throw Error('readiness offline')
+      return {...ready,launch_id:state==='wrong-launch'?'f'.repeat(32):ready.launch_id,[flag]:state!=='revoked'}
+    })
+    accept(true);await flushPromises()
+    expect(m.request.mock.calls.filter(([path])=>String(path).includes('/vehicles'))).toHaveLength(0)
+    expect(wrapper.text()).toContain('当前操作授权未确认，未执行写入。请刷新后重试。')
+    expect(wrapper.text()).not.toContain('车辆基础信息已保存')
+    if(action==='edit')expect(wrapper.get('[data-testid="vehicle-register"]').element.disabled).toBe(true)
+    wrapper.unmount()
+  })
+}
+
+it.each(['create','edit'] as const)('cancels vehicle %s without rechecking or writing',async action=>{
+  const data={...organizationData(),vehicles:[{vehicle_id:6,fleet_code:'Existing train',home_org_id:4,home_name:'Depot A'}]}
+  m.request.mockImplementation(async(path:string)=>path.includes('/ready')
+    ?{site_id:'8',launch_id:m.scope.launchId,status:'ready',rail_vehicle_create_enabled:true,rail_vehicle_edit_enabled:true}:data)
+  const wrapper=mountOrganizations();await flushPromises()
+  if(action==='edit'){await wrapper.findAll('button').find(button=>button.text()==='编辑')!.trigger('click');await flushPromises()}
+  await wrapper.findAll('input')[0]!.setValue('Updated train')
+  await wrapper.get('[data-testid="vehicle-home"]').setValue('4')
+  m.confirm.mockResolvedValueOnce(false)
+  await wrapper.get('[data-testid="vehicle-register"]').trigger('click');await flushPromises()
+  expect(m.request.mock.calls.filter(([path])=>String(path).includes('/ready'))).toHaveLength(1)
+  expect(m.request.mock.calls.filter(([path])=>String(path).includes('/vehicles'))).toHaveLength(0)
+  expect(wrapper.get('[data-testid="vehicle-register"]').element.disabled).toBe(false)
+  wrapper.unmount()
+})
+
+for(const action of ['rename','retire'] as const){
+  it.each(['rebound','unmounted'] as const)(`ignores late organization ${action} authorization after the workspace is %s`,async state=>{
+    organizationFixture()
+    const wrapper=mountOrganizations();await flushPromises()
+    const original={...m.scope}
+    let complete!:(value:unknown)=>void
+    let signal:AbortSignal|undefined
+    let held=false
+    m.request.mockImplementation(async(path:string,options?:{signal?:AbortSignal})=>{
+      if(path.includes('/ready')){
+        if(!held){held=true;signal=options?.signal;return new Promise(resolve=>{complete=resolve})}
+        return {site_id:m.scope.siteId,launch_id:m.scope.launchId,status:'ready',organization_rename_enabled:true,organization_retire_unused_enabled:true}
+      }
+      return organizationData('Rebound depot')
+    })
+    const button=await organizationAction(wrapper,action)
+    await button.trigger('click');await flushPromises()
+    expect(held).toBe(true)
+    if(state==='unmounted')wrapper.unmount()
+    else{
+      m.scope={siteId:original.siteId,launchId:'b'.repeat(32)}
+      for(const listener of m.listeners)listener({state:'ready'})
+      await flushPromises()
+      expect(wrapper.text()).toContain('Rebound depot')
+    }
+    expect(signal?.aborted).toBe(true)
+    complete({site_id:original.siteId,launch_id:original.launchId,status:'ready',organization_rename_enabled:true,organization_retire_unused_enabled:true})
+    await flushPromises()
+    expect(m.request.mock.calls.filter(([path])=>String(path).includes('/organizations/'))).toHaveLength(0)
+    if(state==='rebound'){
+      expect(wrapper.text()).toContain('Rebound depot')
+      expect(wrapper.text()).not.toContain('当前操作授权未确认')
+      expect(wrapper.text()).not.toContain('基础组织已修改')
+      expect(wrapper.text()).not.toContain('基础组织已安全退役')
+      wrapper.unmount()
+    }
+  })
+}

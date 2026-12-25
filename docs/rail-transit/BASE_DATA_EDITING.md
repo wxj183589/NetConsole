@@ -88,3 +88,11 @@ NETCONSOLE_ALLOW_REAL_BASE_DATA_WRITE=1  # 正式局点的额外授权
 pnpm exec vitest run src/views/rail-transit/RailTransitBaseDataView.behavior.test.ts src/components/rail-transit/base-data/TracksideApPlanningTab.behavior.test.ts src/stores/railTransitBaseData.test.ts
 .venv/Scripts/python.exe -m pytest tests/test_rail_transit_base_data_edit_api.py tests/test_rail_transit_write_guard.py -q
 ```
+
+## V2 整数身份基础资料写入复核
+
+`RailBaseDataNativeWorkspace.vue` 使用当前整数局点与 launch 的 ready 能力分别控制组织改名、空组织安全退役、车辆创建和车辆编辑。组织操作不继承车辆创建权限。
+
+用户接受确认后，页面在提交写入前重新读取 ready，核对局点、launch、ready 状态及本次动作的独立权限。权限撤销、读取失败或范围不一致时不发起写入，关闭写入入口并提示刷新。用户取消确认时既不复核 ready，也不写入。刷新、局点重新绑定或页面卸载会取消在途授权读取，旧范围迟到结果不产生写入或覆盖新范围反馈。
+
+本轮不改变后端整数身份、expected 字段、事务或写入后独立回读契约。车辆新增/编辑及组织改名/退役继续按原接口提交，页面只在核验当前范围的回执或回读结果后报告成功。
