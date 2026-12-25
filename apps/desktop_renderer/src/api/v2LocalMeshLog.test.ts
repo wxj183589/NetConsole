@@ -17,6 +17,8 @@ it('sends exactly the selected File bytes and validates the bound result and dig
     verification: 'MATCHED_EXPECTED_RAW_SHA256', raw_size: file.size, expanded_size: 100,
     raw_sha256: expected, content_sha256: 'b'.repeat(64), preview_bytes: 0, preview: '', observations: [],
     preview_search: 'INITIAL', next_preview_offset: 0, preview_truncated: true,
+    preview_observation_count: 0, preview_issue_count: 0,
+    scan: { complete_clock_blocks: 0, invalid_active_snapshots: 0, zero_count_rows: 0, oversize_clock_blocks: 0 },
   }
   mocks.apiRequest.mockResolvedValueOnce(result)
   await expect(inspectLocalMeshLog(scope, file, expected.toUpperCase(), signal)).resolves.toEqual(result)
@@ -39,4 +41,9 @@ it('sends exactly the selected File bytes and validates the bound result and dig
 
   mocks.apiRequest.mockResolvedValueOnce({ ...eof, next_preview_offset: 0, preview_truncated: true })
   await expect(inspectLocalMeshLog(scope, file, expected, signal, 0)).rejects.toThrow('返回的文件范围或摘要无效')
+
+  for (const scan of [undefined, { ...eof.scan, zero_count_rows: -1 }, { ...eof.scan, invalid_active_snapshots: 1 }]) {
+    mocks.apiRequest.mockResolvedValueOnce({ ...eof, scan })
+    await expect(inspectLocalMeshLog(scope, file, expected, signal, 0)).rejects.toThrow('返回的文件范围或摘要无效')
+  }
 })

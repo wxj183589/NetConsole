@@ -10,7 +10,7 @@ const expected = ref('')
 const result = shallowRef<LocalMeshInspection>()
 const error = ref('')
 const busy = ref(false)
-const searchExhausted = ref(false)
+const searchEnd = shallowRef<LocalMeshInspection['scan']>()
 let request: AbortController | undefined
 
 const scope = computed(() => {
@@ -30,7 +30,7 @@ function resetInspection() {
   cancelRead()
   result.value = undefined
   error.value = ''
-  searchExhausted.value = false
+  searchEnd.value = undefined
 }
 
 function selectFile(event: Event) {
@@ -62,7 +62,7 @@ async function inspect(previous?: LocalMeshInspection) {
     if (previous && previous.content_sha256 !== value.content_sha256) {
       throw Error(t('mesh_local.invalid_result', '返回的文件范围或摘要无效。'))
     }
-    if (value.preview_search === 'EOF_WITHOUT_OBSERVATIONS') searchExhausted.value = true
+    if (value.preview_search === 'EOF_WITHOUT_OBSERVATIONS') searchEnd.value = value.scan
     else result.value = value
   } catch (cause) {
     if (current()) error.value = cause instanceof Error ? cause.message : t('mesh_local.failed', '无法读取此原始日志。')
@@ -72,6 +72,17 @@ async function inspect(previous?: LocalMeshInspection) {
       busy.value = false
     }
   }
+}
+
+function scanSummary(scan: LocalMeshInspection['scan']) {
+  const counts = [t('mesh_local.scan_complete', '已检查 {count} 个完整采样时间块').replace('{count}', String(scan.complete_clock_blocks))]
+  if (scan.invalid_active_snapshots) counts.push(t('mesh_local.scan_invalid_active', '主链 LinkCnt=0，排除 {count} 个快照')
+    .replace('{count}', String(scan.invalid_active_snapshots)))
+  if (scan.zero_count_rows) counts.push(t('mesh_local.scan_zero_slots', '另有 {count} 条 LinkCnt=0 槽位未计入观测')
+    .replace('{count}', String(scan.zero_count_rows)))
+  if (scan.oversize_clock_blocks) counts.push(t('mesh_local.scan_oversize', '跳过 {count} 个超过预览上限的采样块')
+    .replace('{count}', String(scan.oversize_clock_blocks)))
+  return counts.join(' · ')
 }
 
 watch(scope, () => {
@@ -126,11 +137,14 @@ onBeforeUnmount(resetInspection)
         {{ t('mesh_local.clock_unknown_zone', '（日志原时钟，时区未知）') }}
       </p>
       <p v-else>{{ t('mesh_local.clock_missing', '预览内未找到日志时间。') }}</p>
+      <p>{{ scanSummary(result.scan) }}</p>
       <p v-if="result.preview_observation_count || result.preview_issue_count">
         {{ t('mesh_local.observation_count', '观测') }} {{ result.preview_observation_count }} ·
         {{ t('mesh_local.issue_count', '解析提示') }} {{ result.preview_issue_count }}
       </p>
-      <p v-if="!result.observations.length">{{ t('mesh_local.no_observations', '当前预览内未识别到完整链路观测。') }}</p>
+      <p v-if="!result.observations.length">{{ result.scan.complete_clock_blocks === 0
+        ? t('mesh_local.no_complete_block', '本次未能检查完整采样时间块，无法判断是否有有效链路。')
+        : t('mesh_local.no_observations', '已检查的采样块中没有可用的链路记录。') }}</p>
       <p v-else-if="result.preview_observation_count > result.observations.length">{{ t('mesh_local.row_limit', '显示前 100 条观测。') }}</p>
       <div v-if="result.observations.length" class="mesh-table">
         <table>
@@ -145,9 +159,9 @@ onBeforeUnmount(resetInspection)
           </tr></tbody>
         </table>
       </div>
-      <button v-if="!searchExhausted && result.next_preview_offset != null" type="button" :disabled="busy"
+      <button v-if="!searchEnd && result.next_preview_offset != null" type="button" :disabled="busy"
         @click="inspect(result)">{{ t('mesh_local.search_next', '查找后续观测') }}</button>
-      <p v-else-if="searchExhausted" role="status">{{ t('mesh_local.search_eof', '已查到文件末尾，未找到后续完整链路观测。') }}</p>
+      <p v-else-if="searchEnd" role="status">{{ t('mesh_local.search_eof', '查找已到文件末尾，未找到后续有效链路观测。') }} {{ scanSummary(searchEnd) }}</p>
       <p v-else-if="result.preview_search === 'FOUND'">{{ t('mesh_local.preview_eof', '此预览已到文件末尾。') }}</p>
     </template>
   </section>

@@ -17,6 +17,7 @@ const readable = {
   preview: '日志内容', verification: 'COMPUTED_RAW_SHA256', preview_truncated: false,
   preview_search: 'INITIAL', next_preview_offset: null, raw_sha256: 'a'.repeat(64), content_sha256: 'b'.repeat(64),
   preview_observation_count: 0, preview_issue_count: 0, observations: [],
+  scan: { complete_clock_blocks: 0, invalid_active_snapshots: 0, zero_count_rows: 0, oversize_clock_blocks: 0 },
 }
 
 async function choose(wrapper: VueWrapper, file?: File) {
@@ -44,7 +45,28 @@ describe('V2 local MR log preview', () => {
     expect(mocks.inspect).toHaveBeenCalledWith(mocks.runtime.integerPersistentReadOnly, file, '', expect.any(AbortSignal))
     expect(wrapper.text()).toContain('mr.log')
     expect(wrapper.get('pre').text()).toBe('日志内容')
-    expect(wrapper.text()).toContain('当前预览内未识别到完整链路观测')
+    expect(wrapper.text()).toContain('本次未能检查完整采样时间块，无法判断是否有有效链路')
+    wrapper.unmount()
+  })
+
+  it('reports zero-link evidence separately from a readable block with no usable link rows', async () => {
+    const wrapper = mount(V2LocalMeshLogView)
+    await choose(wrapper, new File(['test'], 'mr.log'))
+    mocks.inspect.mockResolvedValueOnce({ ...readable, scan: { ...readable.scan, complete_clock_blocks: 1 } })
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.text()).toContain('已检查 1 个完整采样时间块')
+    expect(wrapper.text()).toContain('已检查的采样块中没有可用的链路记录')
+    expect(wrapper.text()).not.toContain('LinkCnt=0')
+
+    mocks.inspect.mockResolvedValueOnce({ ...readable, preview: 'Active … LinkCnt=0',
+      scan: { ...readable.scan, complete_clock_blocks: 2, invalid_active_snapshots: 1, zero_count_rows: 1 } })
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.get('pre').text()).toContain('LinkCnt=0')
+    expect(wrapper.text()).toContain('主链 LinkCnt=0，排除 1 个快照')
+    expect(wrapper.text()).toContain('另有 1 条 LinkCnt=0 槽位未计入观测')
+    expect(wrapper.find('tbody').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -83,6 +105,7 @@ describe('V2 local MR log preview', () => {
       ...readable, next_preview_offset: 200,
       verification: 'MATCHED_EXPECTED_RAW_SHA256', preview_search: 'FOUND', preview: '后续采样块',
       preview_observation_count: 1,
+      scan: { ...readable.scan, complete_clock_blocks: 2, invalid_active_snapshots: 1 },
       observations: [{ line: 5, sample_time: '2025-12-03T10:12:34', radio: 1, peer_mac: '30f5-277a-5a2f' }],
     })
     await wrapper.get('button[type="button"]').trigger('click')
@@ -91,13 +114,17 @@ describe('V2 local MR log preview', () => {
       first.raw_sha256, expect.any(AbortSignal), 0)
     expect(wrapper.get('pre').text()).toBe('后续采样块')
     expect(wrapper.get('tbody tr').text()).toContain('30f5-277a-5a2f')
+    expect(wrapper.text()).toContain('主链 LinkCnt=0，排除 1 个快照')
 
-    mocks.inspect.mockResolvedValueOnce({ ...readable, preview: '', preview_search: 'EOF_WITHOUT_OBSERVATIONS' })
+    mocks.inspect.mockResolvedValueOnce({ ...readable, preview: '', preview_search: 'EOF_WITHOUT_OBSERVATIONS',
+      scan: { ...readable.scan, complete_clock_blocks: 1, zero_count_rows: 1, oversize_clock_blocks: 2 } })
     await wrapper.get('button[type="button"]').trigger('click')
     await flushPromises()
     expect(mocks.inspect).toHaveBeenNthCalledWith(3, mocks.runtime.integerPersistentReadOnly, file,
       first.raw_sha256, expect.any(AbortSignal), 200)
-    expect(wrapper.get('[role="status"]').text()).toContain('已查到文件末尾')
+    expect(wrapper.get('[role="status"]').text()).toContain('查找已到文件末尾')
+    expect(wrapper.get('[role="status"]').text()).toContain('另有 1 条 LinkCnt=0 槽位未计入观测')
+    expect(wrapper.get('[role="status"]').text()).toContain('跳过 2 个超过预览上限的采样块')
     expect(wrapper.get('pre').text()).toBe('后续采样块')
     expect(wrapper.find('button[type="button"]').exists()).toBe(false)
     wrapper.unmount()

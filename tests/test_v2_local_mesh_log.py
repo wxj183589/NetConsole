@@ -84,6 +84,7 @@ def test_preview_omits_partial_lines_but_hashes_all_bytes(app, monkeypatch):
     assert result["preview"].encode() == (_CLOCK + _ACTIVE).replace(b"\r\n", b"\n")
     assert result["raw_sha256"] == sha256(raw).hexdigest()
     assert result["preview_observation_count"] == 0
+    assert result["scan"]["complete_clock_blocks"] == 0
     assert result["next_preview_offset"] == 0
 
 
@@ -115,11 +116,14 @@ def test_explicit_search_revisits_the_cut_snapshot_and_skips_to_a_valid_observat
     assert found["preview_bytes"] == len(later_clock + _ACTIVE)
     assert found["observations"][0]["line"] == 9007
     assert found["observations"][0]["sample_time"] == "2025-12-03T10:12:34.579000"
+    assert found["scan"] == {"complete_clock_blocks": 1, "invalid_active_snapshots": 0,
+                             "zero_count_rows": 0, "oversize_clock_blocks": 1}
     assert found["next_preview_offset"] == len(text) - len(last_clock)
 
     eof = _post(app, raw, **params, search_from=found["next_preview_offset"], expected_sha256=expected).json()
     assert eof["preview_search"] == "EOF_WITHOUT_OBSERVATIONS"
     assert eof["next_preview_offset"] is None and not eof["observations"]
+    assert eof["scan"]["complete_clock_blocks"] == 1
     assert _post(app, raw, **params, search_from=cursor).status_code == 400
     assert _post(app, raw, **params, search_from=cursor, expected_sha256="0" * 64).status_code == 422
 
@@ -156,6 +160,46 @@ def test_initial_preview_preserves_a_complete_block_before_the_cut(app, monkeypa
     assert found["next_preview_offset"] is None
 
 
+def test_initial_preview_separates_invalid_active_snapshots_and_other_zero_slots(app):
+    zero_active = _ACTIVE.replace(b"03s 1 ", b"03s 0 ")
+    zero_standby = _STANDBY.replace(b"03s 1 ", b"03s 0 ")
+    later_clock = _CLOCK.replace(b"33.579 (3)", b"34.579 (4)")
+    text = _CLOCK + _STANDBY + _CLOCK + zero_active + later_clock + _ACTIVE + zero_standby
+
+    result = _post(app, text).json()
+    assert result["scan"] == {"complete_clock_blocks": 2, "invalid_active_snapshots": 1,
+                              "zero_count_rows": 1, "oversize_clock_blocks": 0}
+    assert result["preview_observation_count"] == 1
+    assert [row["line"] for row in result["observations"]] == [6]
+    assert zero_active.decode().strip() in result["preview"]
+    assert result["preview_issue_count"] == 2
+
+
+def test_search_reports_zero_evidence_even_when_skipping_or_hitting_eof(app):
+    zero_active = _ACTIVE.replace(b"03s 1 ", b"03s 0 ")
+    zero_standby = _STANDBY.replace(b"03s 1 ", b"03s 0 ")
+    later_clock = _CLOCK.replace(b"33.579 (3)", b"34.579 (4)")
+    last_clock = _CLOCK.replace(b"33.579 (3)", b"35.579 (5)")
+    first = _CLOCK + zero_active
+    second = later_clock + _ACTIVE
+    text = first + second + last_clock + zero_standby
+    digest = sha256(text).hexdigest()
+
+    found = _post(app, text, expected_sha256=digest, search_from=0).json()
+    assert found["preview_search"] == "FOUND"
+    assert found["scan"] == {"complete_clock_blocks": 2, "invalid_active_snapshots": 1,
+                             "zero_count_rows": 0, "oversize_clock_blocks": 0}
+    assert found["next_preview_offset"] == len(first + second)
+    assert found["preview_observation_count"] == 1
+    assert [row["line"] for row in found["observations"]] == [4]
+
+    eof = _post(app, text, expected_sha256=digest, search_from=found["next_preview_offset"]).json()
+    assert eof["preview_search"] == "EOF_WITHOUT_OBSERVATIONS"
+    assert eof["scan"] == {"complete_clock_blocks": 1, "invalid_active_snapshots": 0,
+                           "zero_count_rows": 1, "oversize_clock_blocks": 0}
+    assert eof["preview_observation_count"] == 0 and eof["observations"] == []
+
+
 @pytest.mark.parametrize("invalid_clock", [b"[1] 2025-02-30 10:12:33.579 (4)\r\n", b"[1] 2025/12/03 25:12:33.579 (4)\r\n"])
 def test_invalid_clock_disqualifies_only_its_observations(app, tmp_path, invalid_clock):
     next_clock = b"[1] 2025/12/03 10:12:34.579 (5)\r\n"
@@ -189,6 +233,9 @@ def test_readable_log_without_observations_is_separate_from_corrupt_input(app):
     result = _post(app, b"log note without a clock\n").json()
     assert result["preview_observation_count"] == 0 and result["observations"] == []
     assert result["preview_first_log_time"] is None
+    assert result["scan"]["complete_clock_blocks"] == 0
+    clock_only = _post(app, _CLOCK).json()
+    assert clock_only["scan"]["complete_clock_blocks"] == 1 and not clock_only["observations"]
     assert _post(app, b"\x01\x00\x00").status_code == 422
     assert _post(app, b"").status_code == 422
     assert _post(app, b"invalid gzip", format="gzip").status_code == 422
