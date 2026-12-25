@@ -1046,8 +1046,10 @@ def _read_completed_raw_binding(site, *, operation, locator, source_id, generati
         _verify_collection_schema(db, "tasks")
         task = db.execute(
             "SELECT ca.session_id,ca.operation,ca.source_id,ca.generation_id,ca.device_id,ca.address_id,ca.role,"
-            "t.state,ca.completed_at_ns,ca.outcome,ca.fact_count,ca.raw_receipt_sha256,ca.raw_file_id,ca.receipt_file_id,ca.raw_locator "
-            "FROM collection_admissions ca JOIN tasks t USING(task_id) WHERE ca.task_id=? LIMIT 2",
+            "t.state,ca.completed_at_ns,ca.outcome,ca.fact_count,ca.raw_receipt_sha256,ca.raw_file_id,ca.receipt_file_id,ca.raw_locator,"
+            "s.task_id,s.source_id,s.generation_id FROM collection_admissions ca "
+            "JOIN tasks t ON t.task_id=ca.task_id JOIN sessions s ON s.session_id=ca.session_id "
+            "WHERE ca.task_id=? LIMIT 2",
             (item.task_id,),
         ).fetchall()
     if task != [(
@@ -1055,6 +1057,7 @@ def _read_completed_raw_binding(site, *, operation, locator, source_id, generati
         "CANCELLED" if allow_cancelled else "FAILED" if allow_failed_optical else "RAW_ONLY" if item.outcome=="RAW_ONLY" else "COMPLETED",
         item.observed_at_ns,item.outcome,item.fact_count,
         item.raw_receipt_sha256,item.raw_file_id,item.receipt_file_id,item.raw_locator,
+        item.task_id,item.source_id,item.generation_id,
     )] or not site.active():
         raise PermissionError("committed Tasks and History binding differs")
     return item

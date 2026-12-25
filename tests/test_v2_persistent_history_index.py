@@ -570,6 +570,25 @@ def test_enrolled_heartbeat_fact_reconciles_terminal_tasks_original_receipt_and_
         assert client.get(endpoint, params=params, headers=_HEADERS).status_code == 403
         with closing(sqlite3.connect(f.directory/"tasks.sqlite3")) as db, db:
             db.execute("UPDATE collection_admissions SET raw_file_id=? WHERE task_id=?", (slot.raw_file_id, task.task_id))
+        # The History index and terminal admission still agree. The owning
+        # Tasks session must also agree before the slot can be read or exported.
+        tasks_path = f.directory / "tasks.sqlite3"
+        for column, original in (("source_id", slot.source_id), ("generation_id", slot.generation_id),
+                                 ("task_id", task.task_id), ("session_id", task.session_id)):
+            changed = original + 100
+            with closing(sqlite3.connect(tasks_path)) as db, db:
+                assert db.execute(f"UPDATE sessions SET {column}=? WHERE session_id=?",
+                                  (changed, task.session_id)).rowcount == 1
+            try:
+                assert client.get(endpoint, params=params, headers=_HEADERS).status_code == 403
+                with pytest.raises(PermissionError, match="Tasks and History binding differs"):
+                    export.build_enrolled_unattended_history_export(admission, **selection)
+                assert all(p.read_bytes() == before[p] for p in (raw, receipt))
+            finally:
+                with closing(sqlite3.connect(tasks_path)) as db, db:
+                    key = changed if column == "session_id" else task.session_id
+                    assert db.execute(f"UPDATE sessions SET {column}=? WHERE session_id=?",
+                                      (original, key)).rowcount == 1
         if not real_native:
             f.driver.ids[raw] = bytes.fromhex("f"*32)
             assert client.get(endpoint, params=params, headers=_HEADERS).status_code == 403
