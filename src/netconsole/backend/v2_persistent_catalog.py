@@ -2941,6 +2941,8 @@ def open_v2_persistent_catalog(
                     wire_targets = {"targets": [{"device_id":str(target.device_id),"address_id":str(target.address_id)}
                                                 for target in targets]}
 
+                    cycle_local_stop = Event() if (heartbeat is not None and not targets and not heartbeat_targets and syslog_revision is None) else None
+
                     def execute_round():
                         outcomes = []
                         fault = None
@@ -2951,10 +2953,12 @@ def open_v2_persistent_catalog(
                         if runtime_admission.local_source_state() != "READY":
                             return outcomes, "SOURCE_UNAVAILABLE"
                         heartbeat_started = False
+                        heartbeat_run_id = None
                         if heartbeat is not None and not heartbeat_collides:
                             try:
                                 hb = heartbeat_owner.start(heartbeat)
                                 heartbeat_started = hb["state"] in {"RUNNING", "COMPLETED", "STOPPED"}
+                                heartbeat_run_id = hb.get("run_id")
                                 if not heartbeat_started:
                                     fault = "HEARTBEAT_WINDOW_FAILED"
                             except (HTTPException, OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
@@ -2979,6 +2983,7 @@ def open_v2_persistent_catalog(
                             try:
                                 hb = heartbeat_owner.start(heartbeat)
                                 heartbeat_started = hb["state"] in {"RUNNING", "COMPLETED", "STOPPED"}
+                                heartbeat_run_id = hb.get("run_id")
                                 if not heartbeat_started:
                                     fault = "HEARTBEAT_WINDOW_FAILED"
                             except (HTTPException, OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
@@ -3001,7 +3006,7 @@ def open_v2_persistent_catalog(
                         if heartbeat_started:
                             try:
                                 deadline = monotonic() + 45.0
-                                while not quick_ping_stopping.is_set():
+                                while not quick_ping_stopping.is_set() and not (cycle_local_stop and cycle_local_stop.is_set()):
                                     hb = heartbeat_owner.status()
                                     if hb["drained"]:
                                         break
@@ -3009,7 +3014,12 @@ def open_v2_persistent_catalog(
                                         hb = heartbeat_owner.stop()
                                         break
                                     quick_ping_stopping.wait(0.25)
-                                if quick_ping_stopping.is_set():
+                                if cycle_local_stop is not None and cycle_local_stop.is_set() and heartbeat_run_id is not None:
+                                    drained=heartbeat_owner.stop_exact_run(int(heartbeat_run_id))
+                                    outcomes.append({"owner":"heartbeat","status":"CANCELLED" if drained["drain"]=="DRAINED" else "UNCONFIRMED"})
+                                    if drained["drain"] != "DRAINED":
+                                        fault=fault or "HEARTBEAT_DRAIN_UNCONFIRMED"
+                                elif quick_ping_stopping.is_set():
                                     outcomes.append({"owner":"heartbeat","status":"CANCELLED"})
                                 elif not hb["drained"] or hb["state"] not in {"COMPLETED","STOPPED"}:
                                     outcomes.append({"owner":"heartbeat","status":"UNCONFIRMED"})
@@ -3037,7 +3047,7 @@ def open_v2_persistent_catalog(
 
                     names = (["heartbeat"] if heartbeat is not None or heartbeat_targets else []) + (["quick_ping"] if targets else [])
                     try:
-                        unattended_cycles.start(period, execute_round)
+                        unattended_cycles.start(period, execute_round, local_stop=cycle_local_stop)
                         results.extend({"owner":name,"status":"QUEUED"} for name in names)
                     except (RuntimeError, ValueError, OSError):
                         results.extend({"owner":name,"status":"UNCONFIRMED"} for name in names)
@@ -3170,10 +3180,20 @@ def open_v2_persistent_catalog(
             except (OSError,RuntimeError,ValueError,TypeError,sqlite3.DatabaseError):
                 raise HTTPException(503,"bounded live groups unavailable",headers=_NO_STORE) from None
 
+        def stop_finite_unattended_plan(generation):
+            try:
+                unattended_cycles.request_local_stop(generation)
+            except ValueError:
+                raise HTTPException(409, "exact active finite plan unavailable", headers=_NO_STORE) from None
+            if unattended_cycles.active or heartbeat_owner.status()["drained"] is not True:
+                return False
+            return unattended_cycles.confirm_local_stop()
+
         install_persistent_unattended_routes(
             app, binding, lease_active=site.active, snapshot=unattended_snapshot, drain=probe_shutdown,
             tasks_snapshot=unattended_tasks_snapshot,
             start_plan=start_unattended_plan if runtime_admission is not None else None,
+            stop_finite_plan=stop_finite_unattended_plan if runtime_admission is not None else None,
         )
         def product_probe_shutdown():
             result = probe_shutdown()

@@ -91,6 +91,49 @@ def test_unattended_periodic_heartbeat_only_preserves_verified_round(monkeypatch
         assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (2,)
 
 
+def test_unattended_cycle_local_stop_drains_exact_single_heartbeat(monkeypatch,tmp_path,enrolled):  # noqa: F811
+    entered,exited=Event(),Event()
+    owned,_,_,_,_=runtime_site_fixture(monkeypatch,tmp_path,enrolled,extra_devices=True)
+    def fping(**kwargs):
+        kwargs["process_observer"](_Child())
+        kwargs["persist_timed_output"](json.dumps({"resp":{"host":kwargs["target"],"seq":1,"rtt":2.25}}).encode(),_STAMP,kwargs["timeout_ms"])
+        entered.set()
+        try:
+            assert kwargs["stop_event"].wait(10)
+        finally:
+            exited.set()
+        return iter(())
+    monkeypatch.setattr(adapter,"run_fping_v5_json",fping)
+    base="/api/v2/integer/"
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    headers={"x-netconsole-session":"a"*32}
+    source={"device_id":"11","address_id":"22"}
+    plan={"quick_ping_targets":[],"heartbeat_target":source,"syslog":False,"syslog_revision":None,"period_seconds":3600}
+    from test_v2_product_heartbeat_approval import _wait
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token="a"*32,launch_id=owned.launch_id,
+        runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
+        assert client.post(base+"runtime/local-source",params=scope,headers=headers,json=source).status_code==200
+        assert client.post(base+"unattended/start",params=scope,headers=headers,json=plan).status_code==202
+        try:
+            assert entered.wait(5)
+            cycle=client.get(base+"unattended/status",params=scope,headers=headers).json()["cycle"]
+            assert cycle["local_stop_available"]
+            generation=cycle["generation"]
+            assert client.post(base+"unattended/cycle/stop",params=scope,headers=headers,json={"generation":generation+1}).status_code==409
+            def stop():
+                response=client.post(base+"unattended/cycle/stop",params=scope,headers=headers,json={"generation":generation})
+                assert response.status_code in (200,202),response.text
+                return response.status_code==200
+            _wait(stop)
+            assert exited.wait(3)
+            status=client.get(base+"unattended/status",params=scope,headers=headers).json()
+            assert status["cycle"]["state"]=="STOPPED" and not status["cycle"]["local_stop_pending"]
+            assert client.get(base+"heartbeat/status",params=scope,headers=headers).json()["drained"]
+            assert client.get(base+"heartbeat/facts",params=scope,headers=headers).json()["count"]==1
+        finally:
+            _wait(lambda:client.post(base+"unattended/stop",params=scope,headers=headers).status_code==200)
+
+
 def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False, writable_receipt=False, extra_devices=False, reuse=False):
     reservation, leaf, guard, _, exclusive = enrolled
     enrollment = reservation.enrollment

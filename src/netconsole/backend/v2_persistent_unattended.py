@@ -11,6 +11,7 @@ from netconsole.backend.v2_product_quick_ping_batch import parse_quick_ping_batc
 from netconsole.core.v2_integer_identity import require_id
 import re
 from threading import Event, Lock, Thread
+from time import monotonic
 
 _PATH = "/api/v2/integer/unattended"
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -20,6 +21,7 @@ def install_persistent_unattended_routes(
     app: FastAPI, binding: dict, *, lease_active: Callable[[], bool],
     snapshot: Callable[[], dict], drain: Callable[[], str], tasks_snapshot: Callable[[], dict],
     start_plan: Callable[..., list[dict]] | None = None,
+    stop_finite_plan: Callable[[int], bool] | None = None,
 ) -> None:
     def require_scope(request: Request, response: Response, site_id: str, launch_id: str, *, starting=False):
         response.headers.update(_NO_STORE)
@@ -54,6 +56,17 @@ def install_persistent_unattended_routes(
         # failure is not a clean drain even when all native resources closed.
         response.status_code = {"pending": 202, "closed": 200, "failed": 503}[result]
         return {**binding, **snapshot()}
+
+    if stop_finite_plan is not None:
+        @app.post(f"{_PATH}/cycle/stop")
+        def stop_cycle(request: Request, response: Response, site_id: str, launch_id: str, payload: object = Body(...)):
+            require_scope(request,response,site_id,launch_id,starting=True)
+            if (type(payload) is not dict or set(payload)!={"generation"}
+                    or type(payload["generation"]) is not int or not 1<=payload["generation"]<=2**53-1):
+                raise HTTPException(400,"exact finite plan generation required",headers=_NO_STORE)
+            drained=stop_finite_plan(payload["generation"])
+            response.status_code=200 if drained else 202
+            return {**binding,**snapshot()}
 
     if start_plan is not None:
         @app.post(f"{_PATH}/start", status_code=202)
@@ -116,27 +129,50 @@ class UnattendedCycleOwner:
         self._started = self._completed = 0
         self._last = []
         self._fault = None
+        self._generation = 0
+        self._local_stop = None
+        self._local_pending = False
 
     @property
     def active(self) -> bool:
         with self._lock:
             return self._thread is not None and self._thread.is_alive()
 
+    def request_local_stop(self,generation):
+        with self._lock:
+            if self._local_stop is None or self._generation!=generation or not (self._local_pending or self._thread is not None and self._thread.is_alive()):
+                raise ValueError("finite plan no longer selected")
+            self._local_pending=True
+            self._local_stop.set()
+
+    def confirm_local_stop(self):
+        with self._lock:
+            if self._local_pending and not (self._thread is not None and self._thread.is_alive()):
+                self._local_pending=False
+                self._state="STOPPED"
+                return True
+            return False
+
     def snapshot(self) -> dict:
         with self._lock:
             active = self._thread is not None and self._thread.is_alive()
-            state = "STOPPING" if active and self._stop.is_set() else self._state
+            state = "STOPPING" if self._local_pending or active and self._stop.is_set() else self._state
             return {"active": active, "state": state, "period_seconds": self._period,
                     "rounds_started": self._started, "rounds_completed": self._completed,
-                    "last_results": [dict(result) for result in self._last], "fault": self._fault}
+                    "last_results": [dict(result) for result in self._last], "fault": self._fault,
+                    "generation":self._generation,"local_stop_available":self._local_stop is not None and (active or self._local_pending),
+                    "local_stop_pending":self._local_pending}
 
-    def start(self, period: int, execute_round: Callable[[], tuple[list[dict], str | None]]) -> None:
+    def start(self, period: int, execute_round: Callable[[], tuple[list[dict], str | None]], *, local_stop: Event | None = None) -> None:
         if type(period) is not int or not 1 <= period <= 3600 or not callable(execute_round):
             raise ValueError("invalid continuation bounds")
         with self._lock:
-            if self._stop.is_set() or self._thread is not None and self._thread.is_alive():
+            if self._stop.is_set() or self._local_pending or self._thread is not None and self._thread.is_alive():
                 raise RuntimeError("unattended continuation already active or stopping")
             self._period = period
+            self._generation += 1
+            self._local_stop=local_stop
+            self._local_pending=False
             self._started = self._completed = 0
             self._last = []
             self._fault = None
@@ -151,15 +187,17 @@ class UnattendedCycleOwner:
                 raise
 
     def _run(self, execute_round):
+        def stopping():
+            return self._stop.is_set() or self._local_stop is not None and self._local_stop.is_set()
         try:
-            while not self._stop.is_set():
+            while not stopping():
                 with self._lock:
                     self._state = "RUNNING"
                     self._started += 1
                 results, fault = execute_round()
                 with self._lock:
                     self._last = [dict(result) for result in results]
-                    if self._stop.is_set():
+                    if stopping():
                         self._state = "STOPPED"
                         return
                     if fault is not None:
@@ -169,14 +207,21 @@ class UnattendedCycleOwner:
                     self._state = "WAITING"
                 # Delay after the prior verified window/batch completes.
                 # No catch-up jobs or overlap with a previous round.
-                if self._stop.wait(self._period):
-                    return
+                if self._local_stop is None:
+                    if self._stop.wait(self._period):
+                        return
+                else:
+                    deadline=monotonic()+self._period
+                    while not stopping() and monotonic()<deadline:
+                        self._local_stop.wait(min(.1,deadline-monotonic()))
+                    if stopping():
+                        return
         except Exception:
             with self._lock:
                 self._state, self._fault = "FAILED", "ROUND_UNCONFIRMED"
         finally:
             with self._lock:
-                if self._stop.is_set():
+                if stopping():
                     self._state = "STOPPED"
                 elif self._state != "FAILED":
                     self._state, self._fault = "FAILED", "ROUND_UNCONFIRMED"
