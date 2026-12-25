@@ -70,6 +70,8 @@ const meshTarget=computed<MrHistoryTarget|undefined>(()=>{
   return {siteId:String(props.siteId),launchId:props.launchId,deviceId:String(props.deviceId),addressId:String(props.addressId),
           role,from:new Date(start).toISOString(),before:new Date(end).toISOString()}
 })
+const importedMeshRoleReady=computed(()=>
+  !['AC_MESH_LINK','MR_MESH_LINK'].includes(props.operation)||props.addressRole==='PRIMARY'||props.addressRole==='BACKUP')
 function openMeshMode(mode:'local'|'peer'){if(meshTarget.value){reset();meshMode.value=mode}}
 
 let epoch=0
@@ -191,6 +193,9 @@ function formatOpticalHistoryTime(stamp:string){
 async function loadImported(next=false) {
   const mesh=props.operation==='AC_MESH_LINK'||props.operation==='MR_MESH_LINK'
   const meshOperation=props.operation==='AC_MESH_LINK'?'AC_MESH_LINK':'MR_MESH_LINK'
+  const addressRole=props.addressRole
+  const selectedRole=addressRole==='PRIMARY'||addressRole==='BACKUP'?addressRole:undefined
+  if(mesh&&!selectedRole){state.value='error';error.value='回传 Mesh-Link 历史需要当前管理地址角色。';return}
   const cursor=next ? importedCursor.value : null
   if(next&&!cursor)return
   const start=Date.parse(rangeStart.value),end=Date.parse(rangeEnd.value)
@@ -202,12 +207,15 @@ async function loadImported(next=false) {
   const lower=BigInt(start)*1000000n,upper=BigInt(end)*1000000n
   try {
     const range={afterObservedAtNs:cursor?.observed_at_ns??String(lower),beforeObservedAtNs:String(upper),afterTaskId:cursor?.task_id,signal}
-    const page=mesh ? await getV2ImportedMrMeshHistory({...key,operation:meshOperation},range) : await getV2ImportedResourceHistory(key,{...range,sourceId:sourceChoice.value||undefined})
+    const page=mesh ? await getV2ImportedMrMeshHistory({...key,operation:meshOperation,role:selectedRole},range) : await getV2ImportedResourceHistory(key,{...range,sourceId:sourceChoice.value||undefined})
     if(current!==epoch||signal.aborted)return
+    const pageRole=mesh&&'role' in page?page.role:undefined
     if(page.evidence!==(mesh?'MACHINE_RETURN_RECONCILED':'MACHINE_RESOURCE_RETURN_RECONCILED')||page.operation!==key.operation||String(page.site_id)!==key.siteId||page.launch_id!==key.launchId
         ||String(page.device_id)!==key.deviceId||String(page.address_id)!==key.addressId||!Array.isArray(page.items)||page.items.length>16
+        ||mesh&&pageRole!==selectedRole
         ||page.items.some(row=>row.operation!==key.operation||String(row.site_id)!==key.siteId||String(row.device_id)!==key.deviceId||String(row.address_id)!==key.addressId
-          ||row.outcome!=='OBSERVED'||!row.raw_locator?.startsWith('machine-transfer/')||!row.raw_receipt_sha256||!/^[0-9a-f]{64}$/.test(row.raw_receipt_sha256)))
+          ||row.outcome!=='OBSERVED'||!row.raw_locator?.startsWith('machine-transfer/')||!row.raw_receipt_sha256||!/^[0-9a-f]{64}$/.test(row.raw_receipt_sha256)
+          ||mesh&&(row.role!==selectedRole||row.role!==pageRole)))
       throw new Error('回传记录范围或证据不一致。')
     let previousObserved=cursor?BigInt(cursor.observed_at_ns):lower
     let previousTask=cursor?BigInt(cursor.task_id):undefined
@@ -335,7 +343,7 @@ async function replay(item: V2CollectionHistoryItem) {
       <button v-if="operation==='FIT_AP_OPTICAL'" type="button" :disabled="state==='loading'" data-testid="local-optical-history" @click="loadLocalOptical()">查看本机光衰历史数值</button>
       <button v-if="operation==='FIT_AP_OPTICAL'" type="button" :disabled="state==='loading' || exporting || !addressRole" data-testid="export-optical-history" @click="exportOpticalHistory()">{{ exporting ? '导出中…' : '导出光衰历史 JSON' }}</button>
       <button v-if="localOptical&&localOpticalCursor" type="button" :disabled="state==='loading'" data-testid="local-optical-next" @click="loadLocalOptical(true)">下一页本机光衰</button>
-      <button type="button" :data-testid="operation === 'AC_MESH_LINK' ? 'imported-ac-mesh-history' : operation === 'MR_MESH_LINK' ? 'imported-mr-mesh-history' : 'imported-resource-history'" :disabled="state === 'loading'" @click="loadImported()">读取其他电脑回传历史</button>
+      <button type="button" :data-testid="operation === 'AC_MESH_LINK' ? 'imported-ac-mesh-history' : operation === 'MR_MESH_LINK' ? 'imported-mr-mesh-history' : 'imported-resource-history'" :disabled="state === 'loading' || !importedMeshRoleReady" @click="loadImported()">读取其他电脑回传历史</button>
       <p v-if="imported && state === 'ready'">已核对回传原始命令回显及事实；每页检查 16 个历史任务，未枚举后续页不得当作完整范围。</p>
       <button v-if="imported && importedCursor" type="button" data-testid="collection-history-imported-next" @click="loadImported(true)">下一页</button>
       <button v-if="!imported && formalCursor" type="button" data-testid="collection-history-next" :disabled="state === 'loading'" @click="load(true)">下一页</button>

@@ -126,15 +126,17 @@ export async function getV2CollectionHistoryRawEvidence(
 
 export interface V2ImportedMrMeshPage extends Omit<V2CollectionHistoryPage, 'evidence'> {
   evidence: 'MACHINE_RETURN_RECONCILED'
+  role?: 'PRIMARY' | 'BACKUP'
   next_cursor: { observed_at_ns: string; task_id: string } | null
 }
 
 export function getV2ImportedMrMeshHistory(
-  scope: { siteId: string; launchId: string; deviceId: string; addressId: string; operation?: "AC_MESH_LINK" | "MR_MESH_LINK" },
+  scope: { siteId: string; launchId: string; deviceId: string; addressId: string; role?: "PRIMARY" | "BACKUP"; operation?: "AC_MESH_LINK" | "MR_MESH_LINK" },
   range: { afterObservedAtNs: string; beforeObservedAtNs: string; afterTaskId?: string; signal?: AbortSignal },
 ): Promise<V2ImportedMrMeshPage> {
   const params = new URLSearchParams({site_id:scope.siteId,requested_launch_id:scope.launchId,
     device_id:scope.deviceId,address_id:scope.addressId,after_observed_at_ns:range.afterObservedAtNs,before_observed_at_ns:range.beforeObservedAtNs})
+  if (scope.role) params.set('role',scope.role)
   if (range.afterTaskId) params.set('after_task_id',range.afterTaskId)
   return apiRequest<V2ImportedMrMeshPage>(`/api/v2/integer/history-index/${scope.operation === "AC_MESH_LINK" ? "ac" : "mr"}-mesh-return?${params}`,{signal:range.signal,coalesce:false})
 }
