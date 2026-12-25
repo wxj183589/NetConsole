@@ -1311,6 +1311,56 @@ def test_unattended_continuation_reports_worker_start_failure(monkeypatch, tmp_p
         assert db.execute("SELECT count(*) FROM tasks").fetchone() == (0,)
 
 
+def test_unattended_stop_waits_for_preflight_request_to_exit(monkeypatch, tmp_path, enrolled):  # noqa: F811
+    from concurrent.futures import ThreadPoolExecutor
+
+    owned, _, _, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled, extra_devices=True)
+    scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
+    headers = {"x-netconsole-session": "a" * 32}
+    chosen = {"device_id": "11", "address_id": "22"}
+    entered, release = Event(), Event()
+    original_preview = owned.preview_target
+
+    def blocked_preview(device_id, address_id):
+        entered.set()
+        assert release.wait(8)
+        return original_preview(device_id, address_id)
+
+    monkeypatch.setattr(owned, "preview_target", blocked_preview)
+    base = "/api/v2/integer/"
+    plan = {"quick_ping_targets": [chosen], "heartbeat_targets": [],
+            "syslog": False, "syslog_revision": None}
+    with catalog.open_v2_persistent_catalog(
+        owned.enrollment, session_token=headers["x-netconsole-session"], launch_id=owned.launch_id,
+        runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        assert client.post(base + "runtime/local-source", params=scope, headers=headers, json=chosen).status_code == 200
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            starting = pool.submit(
+                client.post, base + "unattended/start", params=scope, headers=headers, json=plan,
+            )
+            try:
+                assert entered.wait(5)
+                before_stop = client.get(base + "unattended/status", params=scope, headers=headers).json()
+                assert before_stop["state"] == "OPEN"
+                assert not before_stop["aggregate_start_available"]
+                pending = client.post(base + "unattended/stop", params=scope, headers=headers)
+                assert pending.status_code == 202, pending.text
+                assert pending.json()["state"] == "DRAIN_PENDING"
+                assert not starting.done()
+            finally:
+                release.set()
+            rejected = starting.result(timeout=8)
+            assert rejected.status_code == 409, rejected.text
+            drained = client.post(base + "unattended/stop", params=scope, headers=headers)
+            assert drained.status_code == 200 and drained.json()["state"] == "DRAINED", drained.text
+            assert not drained.json()["live_targets"]
+            tasks = client.get(base + "unattended/tasks", params=scope, headers=headers).json()
+            assert tasks["quick_ping_task"] == {"status": "NOT_BOUND", "task": None}
+            assert not tasks["quick_ping_batch_tasks"] and not tasks["other_runs"]
+        assert owned.collector_guard_drained
+
+
 def _heartbeat_exit_after_fact(tmp_path, reservation, leaf, guard):
     import os
 
