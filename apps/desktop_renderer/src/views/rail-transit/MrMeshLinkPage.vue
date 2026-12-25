@@ -38,7 +38,7 @@ const columns = [
         </template>
         <span v-if="native.target.value">{{ native.target.value.name }} · {{ native.target.value.address }} ({{ native.target.value.role }})</span>
         <el-button type="primary" :icon="Refresh" :loading="native.busy.value" :disabled="!native.canCollect.value" @click="native.collect">采集 MR Mesh-Link</el-button>
-        <el-button :disabled="!native.target.value || native.busy.value || native.historyLoading.value" @click="native.loadHistory">读取 History</el-button>
+        <el-button :disabled="!native.target.value || native.busy.value || native.historyLoading.value" @click="native.loadHistory()">读取 History</el-button>
         <el-button v-if="native.historyHasMore.value" data-testid="mr-mesh-history-next" :disabled="native.busy.value || native.historyLoading.value" @click="native.loadMoreHistory">读取更多 History</el-button>
         <el-button v-if="native.currentTask.value?.individualCancelAvailable" data-testid="mr-mesh-stop" :disabled="native.stopping.value || (native.busy.value && !native.collecting.value) || switchFenced" :loading="native.stopping.value" @click="native.stopCurrentTask">停止当前任务</el-button>
         <el-button v-if="native.recoveryAvailable.value" data-testid="mr-mesh-recover" type="warning" :disabled="native.busy.value" @click="native.recoverCurrent">确认恢复/排空</el-button>

@@ -111,7 +111,7 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
     'cache-control': 'no-store', 'x-netconsole-raw-receipt-sha256': 'b'.repeat(64), 'x-netconsole-raw-payload-sha256': rawDigest,
   } })))
   const wrapper = shallowMount(MrMeshLinkPage, { props: { nativeOnly: true }, global: { stubs: {
-    ElButton: { props: ['disabled'], template: '<button :disabled="disabled"><slot /></button>' },
+    ElButton: { props: ['disabled'], emits: ['click'], template: `<button :disabled="disabled" @click="$emit('click', $event)"><slot /></button>` },
     ElInput: { template: '<input />' }, ElSelect: { props: ['modelValue'], template: '<div><slot /></div>' },
     ElOption: { props: ['label'], template: '<span>{{ label }}</span>' },
     NativeMeshLatestObservation:false,
@@ -131,11 +131,27 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
     expect(wrapper.text()).toContain('MR-CT')
     expect(wrapper.text()).toContain('AP-1')
     expect(wrapper.find('[data-testid="mr-mesh-history-next"]').exists()).toBe(true)
+    const readHistory = wrapper.findAll('button').find(button => button.text() === '读取 History')!
+    const historyQueries = () => api.mock.calls.flatMap(([path]) => path.startsWith('/api/v2/integer/history-index/mr-mesh?')
+      ? [new URL(path, 'http://localhost').searchParams] : [])
+    async function expectFreshHistory() {
+      const before = historyQueries().length
+      await readHistory.trigger('click')
+      await flushPromises()
+      expect(historyQueries()).toHaveLength(before + 1)
+      expect(historyQueries().at(-1)?.has('after_ns')).toBe(false)
+      expect(historyQueries().at(-1)?.has('after_task_id')).toBe(false)
+      expect(vm.native.observations.value.map(row => row.peer_name)).toEqual(['AP-1'])
+    }
+    await expectFreshHistory()
     await vm.native.loadMoreHistory()
     await flushPromises()
     expect(vm.native.observations.value.map(row => row.peer_name)).toEqual(['AP-1', 'AP-2'])
     expect(vm.native.historyHasMore.value).toBe(false)
     expect(wrapper.find('[data-testid="mr-mesh-history-next"]').exists()).toBe(false)
+    await expectFreshHistory()
+    await vm.native.loadMoreHistory()
+    await flushPromises()
     expect(wrapper.get('[data-testid="mr-mesh-current-task-evidence"]').text()).toContain(`Task 51 · Session 52 · RUNNING · Facts — · Raw receipt SHA-256 ${'b'.repeat(64)}`)
     expect(vm.native.canCollect.value).toBe(false)
     expect(wrapper.get('[data-testid="mesh-latest-summary"]').text()).toContain('1 条设备报告观测')
