@@ -73,7 +73,7 @@ async function query(cursor:IntegerWireId | null, direction:'first'|'next'|'prev
 function selectTarget(row:PersistedTaskRow, exactAddress:boolean) {
   if(loading.value||!rows.value.includes(row)||row.device_id===null||exactAddress&&(row.address_id===null||row.role===null))return
   target.value={deviceId:row.device_id,...(exactAddress?{addressId:row.address_id!,role:row.role!}:{})}
-  targetLabel.value=(row.device_name||'所选历史设备')+(exactAddress?' · '+(row.current_address||'历史管理地址')+' · '+(row.role==='BACKUP'?'备用':'主用'):'（全部管理地址）')
+  targetLabel.value=(row.device_name||'所选历史设备')+(exactAddress?' · '+(row.current_address?'当前登记地址 '+row.current_address:'历史管理地址（无当前登记）')+' · 采集时'+(row.role==='BACKUP'?'备用':'主用'):'（全部管理地址）')
   reset();void query(null,'first')
 }
 function clearTarget(){target.value=undefined;targetLabel.value='';reset();void query(null,'first')}
@@ -144,8 +144,8 @@ onDeactivated(leave)
       <thead><tr><th>采集业务</th><th>设备 / 地址</th><th>持久状态</th><th>提交结果</th><th>接纳时间</th><th>完成时间</th><th v-if="!copyReadonly">原始证据</th></tr></thead>
       <tbody><tr v-for="row in rows" :key="String(row.session_id)">
         <td>{{taskHistoryOperations[row.operation]}}</td>
-        <td><RouterLink v-if="row.device_name && row.device_id!==null" :to="scopedDeviceArchiveRoute(siteId,row.device_id)">{{row.device_name}}</RouterLink><template v-else>{{row.device_name || (row.device_id === null ? '局点' : '无当前设备登记')}}</template><span v-if="row.current_address"> · {{row.current_address}}</span>
-          <span v-if="row.role"> · {{row.role==='BACKUP'?'备用':'主用'}}</span>
+        <td><RouterLink v-if="row.device_name && row.device_id!==null" :to="scopedDeviceArchiveRoute(siteId,row.device_id)">{{row.device_name}}</RouterLink><template v-else>{{row.device_name || (row.device_id === null ? '局点' : '无当前设备登记')}}</template><span v-if="row.current_address"> · 当前登记地址 {{row.current_address}}</span>
+          <span v-if="row.role"> · 采集时{{row.role==='BACKUP'?'备用':'主用'}}</span>
           <div v-if="row.device_id!==null"><el-button data-testid="v2-task-history-filter-device" :disabled="loading" @click="selectTarget(row,false)">仅此设备</el-button><el-button v-if="row.address_id!==null&&row.role!==null" data-testid="v2-task-history-filter-address" :disabled="loading" @click="selectTarget(row,true)">仅此管理地址</el-button></div></td>
         <td>{{taskHistoryStates[row.state]}}</td><td>{{row.outcome || (row.quick_ping_fact_evidence==='COMMITTED_HISTORY'?'已提交 History':row.quick_ping_fact_evidence==='UNAVAILABLE'?'Facts 证据缺失或不一致':'—')}}<span v-if="row.fact_count!==null"> · {{row.operation==='SYSLOG'&&row.outcome==='DRAIN_UNCONFIRMED'?'已记录 Raw 条目数（未封存 / Facts 未确认）':row.operation==='SYSLOG'&&row.outcome==='RAW_ONLY'?'Raw 封段记录数（Facts 未确认）':'Facts'}} {{row.fact_count}}</span></td>
         <td>{{displayTime(row.admitted_at_ns)}}<small v-if="row.first_probe_received_at">首条探测：{{row.first_probe_received_at}}</small></td>
