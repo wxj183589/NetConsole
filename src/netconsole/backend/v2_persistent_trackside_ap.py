@@ -60,10 +60,9 @@ def _hold_native_trackside_lldp_verifier(runtime, site, root):
     with ExitStack() as held:
         try:
             _, _, local, file_id = held.enter_context(hold_profile(runtime))
-            if local is None:
-                if runtime._local_profile_id is not None:
-                    raise ValueError("trackside LLDP source profile disappeared")
-            elif (local.state != "COMMITTED" or file_id != runtime._local_profile_id
+            # A missing collection profile does not invalidate independent LLDP.
+            # Indexed native observations still require exact History/Raw proof.
+            if local is not None and (local.state != "COMMITTED" or file_id != runtime._local_profile_id
                   or not read_local_source_identity(site, local.source_id, local.generation_id, local.name)):
                 raise ValueError("trackside LLDP source profile differs")
         except _STATUS_PROOF_ERRORS:

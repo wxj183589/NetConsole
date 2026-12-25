@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from netconsole.application.rail_transit import v2_persistent_switch_lldp as raw
 from netconsole.backend import v2_product_runtime_admission as admission
 from netconsole.backend import v2_product_switch_lldp_approval as fixed
+from netconsole.backend import v2_product_local_source as profile
 from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
 from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
 from netconsole.backend.v2_persistent_switch_lldp import install_persistent_switch_lldp_route
@@ -26,7 +27,8 @@ from test_v2_product_runtime_optical import ordinary  # noqa: F401
 
 
 @pytest.mark.parametrize("damage", ["raw_missing", "raw_changed"])
-def test_native_trackside_association_rejects_unconfirmed_lldp(ordinary, monkeypatch, damage):  # noqa: F811
+@pytest.mark.parametrize("profile_missing", [False, True])
+def test_native_trackside_association_rejects_unconfirmed_lldp(ordinary, monkeypatch, damage, profile_missing):  # noqa: F811
     f = ordinary
     site = f.site
     station = site.register_organization("Network station", "station")
@@ -80,6 +82,15 @@ def test_native_trackside_association_rejects_unconfirmed_lldp(ordinary, monkeyp
                 headers=headers | {"x-netconsole-switch-request": token})
             assert result.status_code == 200 and result.json()["status"] == "observed", result.text
             proof = owner.read_collection_evidence(int(result.json()["task_id"]))
+            if profile_missing:
+                pin_profile = profile._pin_raw_object
+
+                def missing_profile(root, path, *args, **kwargs):
+                    if path == f.profile_path:
+                        raise FileNotFoundError(path)
+                    return pin_profile(root, path, *args, **kwargs)
+
+                monkeypatch.setattr(profile, "_pin_raw_object", missing_profile)
             scoped = query | {"station_id": str(station)}
             before = client.get(business, params=scoped, headers=headers)
             assert before.status_code == 200, before.text
