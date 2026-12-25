@@ -120,13 +120,17 @@ def _ready_marker(
         raise ValueError("persistent V2 enrollment is not the approved READY site")
 
 
+class PersistentCatalogSidecarsPresent(ValueError):
+    """A protected Catalog database has an unexamined SQLite sidecar."""
+
+
 def _no_live_journals(database: Path) -> None:
     for suffix in ("-wal", "-shm", "-journal"):
         try:
             database.with_name(database.name + suffix).lstat()
         except FileNotFoundError:
             continue
-        raise ValueError("persistent V2 Catalog requires closed, checkpointed databases")
+        raise PersistentCatalogSidecarsPresent("persistent V2 Catalog requires closed, checkpointed databases")
 
 
 def _rollback_header(prefix: bytes) -> None:

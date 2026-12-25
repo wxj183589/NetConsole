@@ -224,10 +224,26 @@ export async function startSelectedPersistentCatalog(
       },
     })
     app.exit(0)
-  } catch {
+  } catch (error) {
     process.stderr.write(surface === 'product'
       ? 'NETCONSOLE_V2_PRODUCT_UNAVAILABLE\n'
       : 'NETCONSOLE_PERSISTENT_CATALOG_UNAVAILABLE\n')
+    const reason = (error as { startupReason?: unknown } | null)?.startupReason
+    if (surface === 'product' && (reason === 'DATABASE_BUSY' || reason === 'DATABASE_SIDECARS_REQUIRE_REVIEW')) {
+      try {
+        await app.whenReady()
+        await dialog.showMessageBox({
+          type: 'warning', title: 'NetConsole V2 · 局点未能打开',
+          ...(reason === 'DATABASE_BUSY' ? {
+            message: '当前局点的数据库正在使用。',
+            detail: '请等待其他会话正常结束，然后重新打开软件。',
+          } : {
+            message: '当前局点存在需要核查的 SQLite 日志或辅助文件。',
+            detail: '请保留数据库、辅助文件和运行日志，核实上一次运行是否结束，并联系维护人员。软件不会自动恢复或清理这些文件。',
+          }),
+        })
+      } catch { /* A failed dialog must not change the startup result. */ }
+    }
     app.exit(78)
   } finally {
     app.removeListener('before-quit', onQuit)
