@@ -246,6 +246,34 @@ it('does not upload a cancelled picker or a locally rejected file',async()=>{
   w.unmount()
 })
 
+it.each(['pasted', 'workbook'].flatMap(source => ['format', 'size'].map(rejection => ({source, rejection}))))('keeps the $source draft and preview when a selected file fails $rejection validation',async({source,rejection})=>{
+  const w=await open()
+  try{
+    const input=w.get<HTMLInputElement>('[data-testid="batch-import-file"]')
+    if(source==='workbook'){
+      chooseFile(input,new File([], 'original.xlsx'));await flushPromises()
+    }
+    const draft=text+'\n'
+    await w.get('[data-testid="batch-import-text"]').setValue(draft)
+    await w.get('[data-testid="batch-import-preview"]').trigger('click');await flushPromises()
+    const uploaded=m.workbook.mock.calls.length
+    const invalid=rejection==='format'?new File([], 'wrong.csv'):new File(['x'.repeat(1024*1024+1)], 'large.xlsx')
+    chooseFile(input,invalid);await flushPromises()
+    expect(w.text()).toContain(rejection==='format'?'请选择 .xlsx 工作簿':'工作簿超过 1 MiB')
+    expect(w.get<HTMLTextAreaElement>('[data-testid="batch-import-text"]').element.value).toBe(draft)
+    expect(input.element.value).toBe('')
+    expect(m.workbook).toHaveBeenCalledTimes(uploaded)
+    expect(m.create).not.toHaveBeenCalled()
+    expect(w.find('[data-testid="batch-import-clear-workbook"]').exists()).toBe(source==='workbook')
+    if(source==='workbook')expect(w.text()).toContain('original.xlsx / Sheet')
+    const submit=w.get<HTMLButtonElement>('[data-testid="batch-import-confirm"]')
+    expect(submit.element.disabled).toBe(false)
+    await submit.trigger('click');await flushPromises()
+    expect(m.create).toHaveBeenCalledExactlyOnceWith('8',m.scope.launchId,draft,{org_id:'1',name:'Line',kind:'line',parent_org_id:null},'1'.repeat(64))
+    expect(w.emitted('created')).toEqual([[1]])
+  }finally{w.unmount()}
+})
+
 it('requires valid preview and explicit confirmation before native enrollment',async()=>{
   m.preview.mockResolvedValueOnce({...binding,rows:[],errors:[{line:2,message:'重复'}],preview_digest:null})
   const w=await open()

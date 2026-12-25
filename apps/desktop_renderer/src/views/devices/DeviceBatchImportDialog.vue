@@ -100,10 +100,10 @@ const canConfirm=computed(()=>Boolean(snapshot.value&&snapshot.value.inputKey===
 async function loadWorkbook(event:Event){
   const input=event.currentTarget as HTMLInputElement,file=input.files?.item(0)
   if(!file||busy.value)return
-  clearWorkbook()
   input.value=''
   if(file.size>1024*1024){error.value='工作簿超过 1 MiB，请精简后再试。';return}
   if(!file.name.toLowerCase().endsWith('.xlsx')){error.value='请选择 .xlsx 工作簿。';return}
+  clearWorkbook()
   workbookFile.value=file
   await readWorkbook()
 }
