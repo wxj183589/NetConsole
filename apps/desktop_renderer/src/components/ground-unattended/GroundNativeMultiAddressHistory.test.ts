@@ -254,6 +254,7 @@ it('exports Heartbeat Raw/Facts for the chosen address, run and zoom window', as
     const source = wrapper.get('[data-testid="history-export-source"]')
     expect(source.findAll('option').map(option=>option.text())).toEqual([
       '请选择一个来源', expect.stringContaining('Heartbeat · A · 10.0.0.3'), expect.stringContaining('Heartbeat · A · 10.0.0.4'),
+      expect.stringContaining('快速 Ping · A · 10.0.0.3'),
     ])
     const action = () => wrapper.findAll('button').find(item=>item.text()==='导出此来源的时间窗口')!
     expect(action().attributes('disabled')).toBeDefined()
@@ -268,6 +269,47 @@ it('exports Heartbeat Raw/Facts for the chosen address, run and zoom window', as
         address_id:'13', role:first.role, collection_id:selectedRun, from_at:zoom.start_time, before_at:zoom.end_time, format:'json' },
     }))
     expect(wrapper.get('[data-testid="multi-history-export-status"]').text()).toContain('已保存')
+  } finally { wrapper.unmount() }
+})
+
+it('exports complete Quick Ping for the exact selected session, role and zoom window', async () => {
+  const session = '9007199254740993'
+  const quick = { ...targets[1]!, kind:'QUICK_PING' as const, collectionId:session }
+  request.mockReset().mockResolvedValue({ items:[], has_more:false, next_cursor:null })
+  download.mockReset().mockResolvedValueOnce({ status:'cancelled' })
+    .mockRejectedValueOnce(new Error('BACKEND_DOWNLOAD_FAILED')).mockResolvedValueOnce({ status:'saved' })
+  const wrapper = mount(GroundNativeMultiAddressHistory, {
+    props:{ targets:[targets[0]!,quick] }, global:{ stubs:{ ElButton:button, HistoryV2TimeNavigator:true } },
+  })
+  try {
+    await flushPromises()
+    const source = wrapper.get('[data-testid="history-export-source"]')
+    const action = () => wrapper.findAll('button').find(item=>item.text()==='导出此来源的时间窗口')!
+    const status = () => wrapper.get('[data-testid="multi-history-export-status"]').text()
+    expect(action().attributes('disabled')).toBeDefined()
+    expect(source.findAll('option')[2]!.text().replace(/\s+/g,' ')).toContain('快速 Ping · A · 10.0.0.4 · #17/14 · PRIMARY · 会话 #' + session)
+    expect(download).not.toHaveBeenCalled()
+    const zoom = { start_time:'2026-12-21T02:01:00.000Z', end_time:'2026-12-21T03:02:00.000Z' }
+    wrapper.findComponent({ name:'HistoryV2TimeNavigator' }).vm.$emit('update:viewport',zoom)
+    await wrapper.get('input[aria-label="回放时间游标"]').setValue('1000')
+    await source.setValue('1'); await action().trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('窗口截断任一运行时，整个导出不生成文件')
+    const expected = expect.objectContaining({
+      apiPath:'/api/v2/integer/unattended/history/export',
+      query:{ site_id:binding.siteId, requested_launch_id:binding.launchId, operation:'QUICK_PING', device_id:'17',
+        address_id:'14', role:'PRIMARY', collection_id:session, from_at:zoom.start_time, before_at:zoom.end_time, format:'json' },
+    })
+    expect(download).toHaveBeenCalledTimes(1)
+    expect(download).toHaveBeenLastCalledWith(expected)
+    expect(status()).toBe('已取消保存。')
+    await action().trigger('click'); await flushPromises()
+    expect(download).toHaveBeenCalledTimes(2)
+    expect(download).toHaveBeenLastCalledWith(expected)
+    expect(status()).toBe('导出未完成，可重试。')
+    await action().trigger('click'); await flushPromises()
+    expect(download).toHaveBeenCalledTimes(3)
+    expect(download).toHaveBeenLastCalledWith(expected)
+    expect(status()).toContain('已保存所选地址与时间窗口的完整快速 Ping')
   } finally { wrapper.unmount() }
 })
 
