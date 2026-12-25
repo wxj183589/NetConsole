@@ -111,6 +111,40 @@ def test_exact_business_columns_and_unplanned_first_discovery_from_current_facts
     assert before == {p.name: p.read_bytes() for p in site.directory.glob("*.sqlite3")}
 
 
+@pytest.mark.parametrize("kind", ["station", "depot", "parking_yard", "line", "other", None])
+def test_conflicting_formal_stations_never_authorize_switch_location(inventory, kind):
+    site, scope, ap, _, _, _, _, _, _, _ = inventory
+    # Same display text cannot reconcile different formal station identities.
+    parent = site.register_organization("TEST another line", "line")
+    organization = site.register_organization("TEST station", kind, parent) if kind is not None else None
+    site.save_device("TEST unplanned AP", kind="fit_ap", org_id=organization, device_id=ap)
+    before={p.name:p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+    conflict = kind in {"station", "depot", "parking_yard"}
+    for filters in ({}, {"ap_name": "unplanned"}, {"organization_id": organization} if organization else {}):
+        row=next(row for row in read_trackside_ap_business(scope, **filters)["items"] if row["fit_ap_id"]==ap)
+        assert row["association_state"]==("ambiguous" if conflict else "reported_ip_match")
+        if conflict:
+            assert all(row[key] is None for key in ("switch_device_id", "switch_address_id", "device_name",
+                "interface_name", "ap_mac", "lldp_observed_at_ns", "link_status", "switch_rx_power"))
+        assert row["ap_optical_state"]=="observed" and row["ap_rx_power"]==-7.5
+    assert before=={p.name:p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+
+
+def test_conflicting_station_candidate_does_not_fall_back_to_another_switch(inventory):
+    site, scope, ap, _, _, _, source, peer, _, _ = inventory
+    with closing(site._open("static")) as db:
+        switch, address=db.execute("SELECT d.device_id,a.address_id FROM devices d JOIN management_addresses a USING(device_id) WHERE d.name='TEST zero switch'").fetchone()
+    other=site.register_organization("Another station", "station")
+    site.save_device("TEST zero switch",kind="switch",org_id=other,device_id=switch)
+    data=json.dumps([peer],sort_keys=True,separators=(",",":"))
+    _publish_verified_switch_lldp(scope,(switch,address,source,1,102,"e"*64,data))
+    row=read_trackside_ap_business(scope)["items"][0]
+    assert row["fit_ap_id"]==ap and row["association_state"]=="ambiguous"
+    assert row["switch_device_id"] is row["switch_address_id"] is None
+    with closing(site._open("dynamic")) as db:
+        assert json.loads(db.execute("SELECT neighbors_json FROM switch_lldp_current WHERE device_id=?",(switch,)).fetchone()[0])==[peer]
+
+
 def test_zero_replaces_old_neighbors_and_stale_generation_never_reappears(inventory):
     site, scope, ap, _, _, _, source, _, lldp, _ = inventory
     lldp([], stamp=102)

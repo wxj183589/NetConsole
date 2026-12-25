@@ -3039,6 +3039,7 @@ onBeforeUnmount(() => {
       <div class="content-card" style="width: 100%; min-width: 0; overflow: auto; padding: 12px">
         <p>站点：{{ nativeDetailRow.site || '未知' }} · {{ nativeDetailRow.planning_state === 'segment_recorded' ? '已登记区间资料' : '未登记区间资料' }}</p>
         <p v-if="nativeDetailRow.association_state === 'reported_ip_match'">已验证 LLDP 关联：{{ nativeDetailRow.device_name }} / {{ nativeDetailRow.interface_name }} · MAC {{ nativeDetailRow.ap_mac || '未知' }}</p>
+        <p v-else-if="nativeDetailRow.association_state === 'ambiguous'" role="alert">当前 LLDP 关联存在多个候选、管理地址或正式站点归属冲突，不能唯一定位交换机。请核对完整 LLDP、已登记管理地址与站点归属；原始报告保留，不推断设备离线。</p>
         <p v-else>没有可确认的当前 LLDP 关联，不推断设备离线。</p>
         <p v-if="nativeDetailRow.association_state === 'reported_ip_match'">
           交换机厂商：{{ nativeDetailRow.switch_vendor ?? '未知' }}

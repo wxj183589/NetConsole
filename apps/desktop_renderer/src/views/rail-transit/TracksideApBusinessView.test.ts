@@ -1611,6 +1611,41 @@ describe('TracksideApBusinessView mounted behavior', () => {
     wrapper.unmount()
   })
 
+  it('explains unresolved switch conflicts without offering an inferred switch target', async () => {
+    const scope={siteId:'8',launchId:'a'.repeat(32)}
+    const row: NativeRow={fit_ap_id:5,ac_id:null,planning_state:'not_recorded',
+      association_state:'ambiguous',ap_optical_state:'unavailable',lldp_observed_at_ns:null,ap_optical_observed_at_ns:null,
+      switch_device_id:null,switch_address_id:null,site:'Same station name',device_name:null,switch_vendor:null,
+      interface_name:null,link_status:null,ap_mac:null,ap_name:'Conflicting AP',switch_rx_power:null,switch_optical_status:null,
+      ap_rx_power:null,ap_optical_status:null,updated_at:null}
+    nativeApi.getTracksideApBusinessPage.mockResolvedValue({site_id:scope.siteId,launch_id:scope.launchId,items:[row],
+      next_cursor:null,facts_status:'available',verified_zero_switch_observations:0})
+    platformMocks.hostType='electron'
+    platformMocks.runtimeBinding=scope
+    platformMocks.v2RuntimeCollectionOperations=['fit-ap']
+    setSiteContextMode('v2-product')
+    setActiveSiteContext({site_id:scope.siteId,revision:scope.launchId})
+    const historyStub=defineComponent({props:{operation:String},template:'<div>{{ operation }}</div>'})
+    const wrapper=mount(TracksideApBusinessView,{global:{directives:{loading:()=>undefined},stubs:{
+      ...ElementStubs,NcDataTable:NcDataTableStub,NcMultiValueFilter:NcMultiValueFilterStub,RouterLink:true,
+      V2CollectionHistoryPanel:historyStub,NativeSwitchOpticalHistory:true,
+      NcFloatingWindow:defineComponent({props:{modelValue:Boolean},template:'<div v-if="modelValue"><slot /></div>'}),
+    }}})
+    try {
+      await flushPromises()
+      await buttons(wrapper,'Conflicting AP')[0].trigger('click')
+      await flushPromises()
+      expect(wrapper.get('p[role="alert"]').text()).toContain('正式站点归属冲突，不能唯一定位交换机')
+      expect(wrapper.text()).toContain('原始报告保留，不推断设备离线')
+      expect(buttons(wrapper,'查看交换机 LLDP')).toHaveLength(0)
+      expect(buttons(wrapper,'采集当前 LLDP')).toHaveLength(0)
+      expect(buttons(wrapper,'采集交换机端口')).toHaveLength(0)
+      expect(wrapper.findAllComponents(historyStub)).toHaveLength(0)
+      expect(nativeApi.getSwitchLldpPage).not.toHaveBeenCalled()
+      expect(platformMocks.requestV2NativeCollection).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
   it.each(
     (['unchanged', 'other-target', 'reopened-target', 'closed'] as const).flatMap(navigation =>
       (['observed', 'raw_only', 'failed', 'unconfirmed', 'rejected'] as const).map(outcome => ({ navigation, outcome }))),
