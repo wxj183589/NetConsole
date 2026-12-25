@@ -274,6 +274,32 @@ def test_missing_or_invalid_receipt_never_publishes_received_bytes() -> None:
     assert "DURABILITY_UNCONFIRMED" in (ingress.last_error or "")
 
 
+def test_stop_drains_started_worker_when_other_listener_thread_fails_to_start(monkeypatch):
+    ingress = IntegerSyslogIngress(
+        site_id=SITE_ID, run_id=RUN_ID, durable=MemoryIntegerRaw(), publish=lambda *_: None,
+    )
+    original_start = Thread.start
+    started = []
+
+    def start_worker(worker):
+        if worker.name == "ground-integer-syslog-tcp":
+            assert len(started) == 1 and started[0].is_alive()
+            raise RuntimeError("can't start new thread")
+        original_start(worker)
+        started.append(worker)
+
+    with monkeypatch.context() as failure:
+        failure.setattr(Thread, "start", start_worker)
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            ingress.start()
+
+    assert ingress.tcp_address is not None and ingress.udp_address is not None
+    assert ingress.stop(timeout=1)
+    assert not started[0].is_alive()
+    assert ingress.tcp_address is None and ingress.udp_address is None
+    assert ingress.stop(timeout=1)
+
+
 def test_transport_independent_handoff_preserves_labeled_bytes_and_scope_sequence() -> None:
     durable = MemoryIntegerRaw()
     published: list[tuple[IntegerSyslogEnvelope, IntegerSyslogDurableReceipt]] = []
