@@ -193,15 +193,21 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
                     if self._pending_slot_completion is not None:
                         # The native runner must exit before this exact sealed slot can resume.
                         raise
-                    self._finish_collection_task(admission, outcome="FAILED", error_code="HEARTBEAT_CAPTURE_FAILED")
-                    for pending in self._collection_admissions[slot_index + 1:]:
-                        self._finish_collection_task(pending, outcome="CANCELLED", error_code="HEARTBEAT_CAPTURE_FAILED")
-                    self._cursor = len(self.approval.slots)
+                    # Keep this terminal decision under the same lease if Tasks or
+                    # History cannot commit it before the native runner exits.
+                    self._pending_slot_completion = partial(self._complete_failed_capture, admission, slot_index)
+                    self._finish_pending_slot()
                     raise
                 # Raw and Facts have already been verified. Hold the exact
                 # task completion so drain can retry without capturing again.
                 self._stage_task_completion(admission, slot, seal, rows)
                 self._finish_pending_slot()
+
+    def _complete_failed_capture(self, admission, slot_index):
+        self._finish_collection_task(admission, outcome="FAILED", error_code="HEARTBEAT_CAPTURE_FAILED")
+        for pending in self._collection_admissions[slot_index + 1:]:
+            self._finish_collection_task(pending, outcome="CANCELLED", error_code="HEARTBEAT_CAPTURE_FAILED")
+        self._cursor = len(self.approval.slots)
 
     def _complete_deferred_history(self, admission, slot, seal, expected):
         site = self._scope[0]

@@ -1636,3 +1636,61 @@ def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch,
             assert result.json()["summary"]["facts"] == 1
     assert {path.name: path.read_bytes() for path in run.iterdir()} == preserved
     assert {path.name: path.read_bytes() for path in control.iterdir()} == proofs
+
+
+@pytest.mark.parametrize("locked_domain", ["tasks", "history"])
+def test_heartbeat_drain_retains_failed_slot_across_busy_terminal_write(monkeypatch, tmp_path, enrolled, locked_domain):
+    import sqlite3
+    from contextlib import closing
+
+    owned, leaf, control, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    owned.register_local_source(11, 22)
+    monkeypatch.setattr(runtime_hb, "_SLOT_COUNT", 2)
+    factory = runtime_hb.prepare_runtime_heartbeat(owned, 11, 22)
+    durable = adapter.NativeHeartbeatDurable(adapter.TrustedHeartbeatNativeRun(
+        factory.slots, 1000, 1000, 2000, factory._retain, factory._hold, factory._claim,
+        retain_task_binding=factory._retain_task_binding,
+    ))
+    durable.admit(owned.enrollment.site_id, factory.run_id, "127.0.0.1")
+    first, second = (task["task_id"] for task in durable.collection_tasks())
+    payload = b'{"resp":{"host":"127.0.0.1","seq":1,"rtt":12.25}}'
+    untouched = {leaf / f"{domain}.sqlite3": (leaf / f"{domain}.sqlite3").read_bytes()
+                 for domain in ("static", "dynamic")}
+
+    def reject_history(*_args):
+        raise ValueError("fixture fault after retaining Heartbeat Raw")
+
+    monkeypatch.setattr(heartbeat, "publish_native_heartbeat_fact", reject_history)
+    run = leaf / "raw" / "heartbeat" / f"run-{factory.run_id}"
+    try:
+        with closing(sqlite3.connect(leaf / f"{locked_domain}.sqlite3")) as reader:
+            reader.execute("BEGIN")
+            reader.execute("SELECT domain FROM site_meta").fetchone()
+            with pytest.raises(sqlite3.OperationalError) as failure:
+                durable.persist_raw_fact(payload, _STAMP, 1000)
+            assert failure.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+            assert isinstance(failure.value.__context__, ValueError)
+            assert durable.read_facts() == ()
+            assert [task["state"] for task in durable.collection_tasks()] == ["RUNNING", "RUNNING"]
+            with pytest.raises(sqlite3.OperationalError) as blocked_drain:
+                durable.close_after_confirmed_exit()
+            assert blocked_drain.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+            reader.rollback()
+        untouched.update({path: path.read_bytes() for path in (*run.iterdir(), *control.glob("*.proof"))})
+        assert untouched[run / "1.raw"] == payload and untouched[run / "1.receipt"]
+        assert untouched[run / "2.raw"] == untouched[run / "2.receipt"] == b""
+    finally:
+        durable.close_after_confirmed_exit()
+    assert [task["state"] for task in durable.collection_tasks()] == ["FAILED", "CANCELLED"]
+    with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as cold:
+        assert cold.execute("SELECT t.task_id,t.state,a.outcome,a.error_code FROM tasks t "
+                            "JOIN collection_admissions a USING(task_id) ORDER BY task_id").fetchall() == [
+            (first, "FAILED", "FAILED", "HEARTBEAT_CAPTURE_FAILED"),
+            (second, "CANCELLED", "CANCELLED", "HEARTBEAT_CAPTURE_FAILED"),
+        ]
+    with closing(sqlite3.connect(leaf / "history.sqlite3")) as cold:
+        assert cold.execute("SELECT task_id,outcome FROM collection_history_index ORDER BY task_id").fetchall() == [
+            (first, "FAILED"), (second, "CANCELLED"),
+        ]
+        assert cold.execute("SELECT COUNT(*) FROM heartbeat_facts").fetchone() == (0,)
+    assert all(path.read_bytes() == original for path, original in untouched.items())
