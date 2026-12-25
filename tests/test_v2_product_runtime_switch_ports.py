@@ -14,6 +14,7 @@ from netconsole.backend import v2_product_runtime_admission as admission
 from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER
 from netconsole.backend.v2_product_runtime_mesh import runtime_finite_private_command
 from netconsole.backend.v2_product_runtime_switch_ports import ProductRuntimeSwitchPortCoordinator, qualify_runtime_switch_port
+from netconsole.backend.v2_catalog_switch_collection_service import CatalogSwitchCollectionService
 from netconsole.backend import v2_persistent_catalog as product
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.core.runtime_mode import RuntimeMode
@@ -73,7 +74,9 @@ def test_native_switch_current_verifies_original_target_after_profile_loss(ordin
         app = FastAPI()
         app.add_middleware(DesktopSessionMiddleware, token="b" * 32)
         view = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
-        install_persistent_switch_ports_route(app, view, runtime.launch_id, runtime_owner=owner, scheduler=scheduler, runtime=runtime)
+        child_service = CatalogSwitchCollectionService(view, scheduler, port_owner=owner)
+        install_persistent_switch_ports_route(app, view, runtime.launch_id, runtime_owner=owner, scheduler=scheduler,
+                                              runtime=runtime, child_service=child_service)
         return app
     path = "/api/v2/integer/catalog/switch-port-inventory"
     headers = {DESKTOP_SESSION_HEADER: "b" * 32}

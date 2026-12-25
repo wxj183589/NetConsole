@@ -25,7 +25,7 @@ def _id(value: str) -> int:
 
 def install_persistent_switch_ports_route(
     app: FastAPI, site, launch_id: str, *, owner: ProductSwitchPortOwner | None = None,
-    scheduler: CollectionScheduler | None = None, runtime_owner=None, runtime=None,
+    scheduler: CollectionScheduler | None = None, runtime_owner=None, runtime=None, child_service=None,
 ) -> None:
     if (owner is not None or runtime_owner is not None) and type(scheduler) is not CollectionScheduler:
         raise ValueError("Host collection owner requires the shared Catalog scheduler")
@@ -43,8 +43,11 @@ def install_persistent_switch_ports_route(
                 or not runtime_owner.matches(runtime_owner.live_static_enrollment.catalog, launch_id)
                 or runtime_owner.live_static_enrollment.catalog.root / str(site.site_id) != site.directory):
             raise ValueError("runtime switch port owner differs from authenticated Catalog scope")
+    if child_service is not None and (runtime_owner is None or not child_service.matches(site, scheduler, "SWITCH_PORT_INVENTORY", runtime_owner)):
+        raise ValueError("switch port child service differs from Catalog owner scope")
 
-    install_exact_switch_stop_route(app,site,launch_id,operation="SWITCH_PORT_INVENTORY",runtime_owner=runtime_owner,scheduler=scheduler)
+    install_exact_switch_stop_route(app,site,launch_id,operation="SWITCH_PORT_INVENTORY",runtime_owner=runtime_owner,
+                                    scheduler=scheduler,child_service=child_service)
 
     @app.get("/api/v2/integer/catalog/switch-port-inventory")
     def switch_port_inventory(
@@ -167,7 +170,8 @@ def install_persistent_switch_ports_route(
         if not site.active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         try:
-            confirmed = runtime_owner.recover_exact(device,address,dispatch_id)
+            confirmed = (child_service.recover("SWITCH_PORT_INVENTORY", device, address, dispatch_id)
+                         if child_service is not None else runtime_owner.recover_exact(device,address,dispatch_id))
         except PermissionError:
             raise HTTPException(403, "original switch port recovery scope differs",headers=_NO_STORE) from None
         except (OSError, RuntimeError, ValueError, sqlite3.DatabaseError):
@@ -200,11 +204,12 @@ def install_persistent_switch_ports_route(
             return {
                 "site_id": encode_id(site.site_id), "launch_id": launch_id,
                 "device_id": encode_id(device), "address_id": encode_id(address),
-                **run_native_finite_ssh_collection(
-                    scheduler,site=site,operation="SWITCH_PORT_INVENTORY",device_id=device,address_id=address,
-                    dispatch_id=dispatch_id,runtime_owner=runtime_owner if use_runtime else None,
-                    fixed_owner=owner if not use_runtime else None,
-                ),
+                **(child_service.run("SWITCH_PORT_INVENTORY", device, address, dispatch_id)
+                   if use_runtime and child_service is not None else run_native_finite_ssh_collection(
+                       scheduler,site=site,operation="SWITCH_PORT_INVENTORY",device_id=device,address_id=address,
+                       dispatch_id=dispatch_id,runtime_owner=runtime_owner if use_runtime else None,
+                       fixed_owner=owner if not use_runtime else None,
+                   )),
             }
         except PermissionError:
             raise HTTPException(403, "operator switch port approval unavailable", headers=_NO_STORE) from None

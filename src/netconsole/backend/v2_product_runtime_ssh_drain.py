@@ -331,7 +331,7 @@ class RuntimeFiniteSshDrainCoordinator:
 
 
 
-def install_exact_switch_stop_route(app, site, launch_id, *, operation, runtime_owner, scheduler):
+def install_exact_switch_stop_route(app, site, launch_id, *, operation, runtime_owner, scheduler, child_service=None):
     """A batch may stop only the owners whose private dispatch it prepared."""
     from fastapi import HTTPException, Request, Response
     from netconsole.core.v2_integer_identity import require_id
@@ -368,7 +368,8 @@ def install_exact_switch_stop_route(app, site, launch_id, *, operation, runtime_
             admission=owner._drain_admission()
             if (admission.operation,admission.site_id,admission.device_id,admission.address_id)!=(operation,site.site_id,device,address):
                 raise PermissionError("exact switch admission differs")
-            result=runtime_owner.cancel_exact_task(scheduler,admission.task_id,admission.session_id)
+            result=(child_service.cancel(operation,device,address,dispatch) if child_service is not None
+                    else runtime_owner.cancel_exact_task(scheduler,admission.task_id,admission.session_id))
             if result["drain"]=="DRAINED" and (result.get("raw_receipt_sha256") is not None or result["state"]=="CANCELLED"):
                 # The batch result is a user-visible Raw claim, not merely an
                 # indexed task summary. Reuse the exact native proof readback.

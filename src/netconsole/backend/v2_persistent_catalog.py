@@ -62,6 +62,7 @@ from netconsole.backend.v2_persistent_quick_ping_history import (
 )
 from netconsole.backend.v2_persistent_switch_lldp import install_persistent_switch_lldp_route
 from netconsole.backend.v2_persistent_switch_ports import install_persistent_switch_ports_route
+from netconsole.backend.v2_catalog_switch_collection_service import CatalogSwitchCollectionService
 from netconsole.backend.v2_persistent_trackside_ap import install_persistent_trackside_ap_route
 from netconsole.backend.v2_persistent_unattended import UnattendedCycleOwner, install_persistent_unattended_routes
 from netconsole.backend.v2_persistent_syslog_history import (
@@ -481,6 +482,12 @@ def open_v2_persistent_catalog(
         ) if runtime_admission is not None or any(owner is not None for owner in finite_owners) else nullcontext()
     ) as collection_scheduler:
         app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
+        switch_collection_service = None
+        if runtime_switch_lldp is not None or runtime_switch_ports is not None:
+            switch_collection_service = CatalogSwitchCollectionService(
+                site, collection_scheduler, lldp_owner=runtime_switch_lldp, port_owner=runtime_switch_ports,
+            )
+            app.state.catalog_switch_collection_service = switch_collection_service
         app.add_middleware(DesktopSessionMiddleware, token=session_token)
         if runtime_admission is not None:
             from netconsole.backend.v2_runtime_diagnostics import install_runtime_request_diagnostics
@@ -1013,8 +1020,12 @@ def open_v2_persistent_catalog(
         install_persistent_fit_ap_optical_route(app, site, launch_id, owner=fit_ap_optical_owner, scheduler=collection_scheduler, runtime_owner=runtime_optical)
         install_persistent_fit_ap_resources_route(app, site, launch_id, owner=ac_resource_owner, runtime_owner=runtime_ac_resources)
         install_persistent_ac_resource_route(app, site, launch_id, owner=ac_resource_owner, scheduler=collection_scheduler, runtime_owner=runtime_ac_resources)
-        install_persistent_switch_lldp_route(app, site, launch_id, owner=switch_lldp_owner, scheduler=collection_scheduler, runtime_owner=runtime_switch_lldp)
-        install_persistent_switch_ports_route(app, site, launch_id, owner=switch_port_owner, scheduler=collection_scheduler, runtime_owner=runtime_switch_ports, runtime=runtime_admission)
+        install_persistent_switch_lldp_route(app, site, launch_id, owner=switch_lldp_owner, scheduler=collection_scheduler,
+                                             runtime_owner=runtime_switch_lldp,
+                                             child_service=switch_collection_service if runtime_switch_lldp is not None else None)
+        install_persistent_switch_ports_route(app, site, launch_id, owner=switch_port_owner, scheduler=collection_scheduler,
+                                              runtime_owner=runtime_switch_ports, runtime=runtime_admission,
+                                              child_service=switch_collection_service if runtime_switch_ports is not None else None)
         install_persistent_mr_mesh_collect_route(app, site, launch_id, owner=mr_mesh_owner, scheduler=collection_scheduler, runtime_owner=runtime_mr)
         install_persistent_mr_switch_history_collect_route(app, site, launch_id, scheduler=collection_scheduler, runtime_owner=runtime_mr_switch)
         install_persistent_ac_mesh_collect_route(app, site, launch_id, owner=ac_mesh_owner, scheduler=collection_scheduler, runtime_owner=runtime_ac)

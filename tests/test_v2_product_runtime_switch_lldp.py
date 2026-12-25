@@ -14,6 +14,7 @@ from netconsole.backend import v2_product_runtime_admission as admission
 from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER
 from netconsole.backend.v2_product_runtime_mesh import runtime_finite_private_command
 from netconsole.backend.v2_product_runtime_switch_lldp import ProductRuntimeSwitchLldpCoordinator, qualify_runtime_switch_lldp
+from netconsole.backend.v2_catalog_switch_collection_service import CatalogSwitchCollectionService
 from netconsole.backend import v2_persistent_catalog as product
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.core.runtime_mode import RuntimeMode
@@ -62,24 +63,29 @@ def test_native_lldp_pages_keep_original_proof_after_profile_loss(ordinary, monk
     def new_owner(runtime):
         return ProductRuntimeSwitchLldpCoordinator(runtime, "SWITCH_LLDP", budget=budget,
             sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
-    def app_for(runtime, owner, scheduler):
+    def app_for(runtime, owner, scheduler, view=None, *, with_service=False):
         app = FastAPI()
         app.add_middleware(DesktopSessionMiddleware, token="b" * 32)
-        view = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
-        install_persistent_switch_lldp_route(app, view, runtime.launch_id, runtime_owner=owner, scheduler=scheduler)
-        return app
+        view = view or _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
+        child_service = CatalogSwitchCollectionService(view, scheduler, lldp_owner=owner)
+        install_persistent_switch_lldp_route(app, view, runtime.launch_id, runtime_owner=owner,
+                                             scheduler=scheduler, child_service=child_service)
+        return (app, child_service) if with_service else app
     path = "/api/v2/integer/catalog/switch-lldp"
     headers = {DESKTOP_SESSION_HEADER: "b" * 32}
     params = {"site_id": str(site.site_id), "requested_launch_id": f.launch,
               "device_id": str(device), "address_id": str(address)}
     owner = new_owner(f.runtime)
-    selected = owner.prepare(device, address, "b" * 32)
-    owner.provide("b" * 32, selected, 22, "fixture", "synthetic")
-    with open_catalog_collection_scheduler() as scheduler, TestClient(app_for(f.runtime, owner, scheduler)) as client:
-        result = client.post(path + "/collect", params=params, headers=headers | {"x-netconsole-switch-request": "b" * 32})
-        assert result.status_code == 200 and result.json()["status"] == "observed", result.text
-        proof = owner.read_collection_evidence(int(result.json()["task_id"]))
-        assert proof.payload == payload and proof.item.fact_count == 2
+    with open_catalog_collection_scheduler() as scheduler:
+        view = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
+        app, child_service = app_for(f.runtime, owner, scheduler, view, with_service=True)
+        selected = child_service.prepare("SWITCH_LLDP", device, address, "b" * 32)
+        owner.provide("b" * 32, selected, 22, "fixture", "synthetic")
+        with TestClient(app) as client:
+            result = client.post(path + "/collect", params=params, headers=headers | {"x-netconsole-switch-request": "b" * 32})
+            assert result.status_code == 200 and result.json()["status"] == "observed", result.text
+            proof = owner.read_collection_evidence(int(result.json()["task_id"]))
+            assert proof.payload == payload and proof.item.fact_count == 2
     peer_device = site.register_device("Independent peer switch", kind="switch")
     peer_address = site.register_management_address(peer_device, "PRIMARY", "192.0.2.83")
     peer_source = site.register_source("local-collector:independent-peer")
