@@ -305,6 +305,27 @@ def test_switch_port_projection_rejects_incomplete_paging_in_any_command(command
         ports.parse_switch_port_outputs(outputs)
 
 
+@pytest.mark.parametrize("command", ports._COMMANDS[1:])
+@pytest.mark.parametrize("empty", (None, "", " \r\n\t"))
+def test_switch_port_projection_rejects_missing_or_blank_command_evidence(command, empty):
+    outputs = dict(zip(ports._COMMANDS, (_INTERFACE, _LLDP, _OPTICAL), strict=True))
+    if empty is None:
+        del outputs[command]
+    else:
+        outputs[command] = empty
+    with pytest.raises(ValueError, match="missing command evidence"):
+        ports.parse_switch_port_outputs(outputs)
+
+
+def test_switch_port_projection_keeps_explicit_empty_table_and_no_optical_rows():
+    outputs = dict(zip(ports._COMMANDS, (_INTERFACE,
+        "<SW>display lldp neighbor-information list\nLocal Interface Chassis ID Port ID\n<SW>",
+        "<SW>display transceiver diagnosis interface\n<SW>"), strict=True))
+    rows = ports.parse_switch_port_outputs(outputs)
+    assert len(rows) == 2
+    assert all(not key.startswith("neighbor_") and key != "rx_power" for row in rows for key in row)
+
+
 def test_switch_port_capture_retains_incomplete_raw_without_publishing_projection(switch_site, monkeypatch):
     from netconsole.application.rail_transit.v2_persistent_switch_port_capture import verify_switch_port_readback
 

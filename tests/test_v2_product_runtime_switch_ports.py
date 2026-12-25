@@ -27,8 +27,11 @@ from test_v2_product_runtime_optical import ordinary  # noqa: F401
 from test_v2_persistent_switch_ports import _INTERFACE, _LLDP, _OPTICAL, _zte_outputs
 
 
-@pytest.mark.parametrize("use_saved,vendor", [(False,"H3C"),(True,"H3C"),(True,"ZTE")])
-def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(ordinary, monkeypatch, use_saved, vendor):
+@pytest.mark.parametrize("use_saved,vendor,failure_kind", [
+    (False,"H3C","cli_error"),(True,"H3C","cli_error"),(True,"ZTE","cli_error"),
+    (True,"H3C","empty_lldp"),(True,"H3C","empty_optical"),
+])
+def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(ordinary, monkeypatch, use_saved, vendor, failure_kind):
     f = ordinary
     site = f.site
     device = site.register_device("Ordinary switch", kind="switch")
@@ -205,14 +208,20 @@ def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(o
             finally:
                 cold_fault_view.closed.set()
             previous_output=list(outputs.values())[0]
-            outputs[list(outputs)[1]]="% Unrecognized command"
+            if failure_kind == "cli_error":
+                outputs[list(outputs)[1]]="% Unrecognized command"
+                failed_outputs=[previous_output,"% Unrecognized command"]
+            else:
+                outputs[ports._COMMANDS[1 if failure_kind == "empty_lldp" else 2]]=" \r\n\t"
+                failed_outputs=list(outputs.values())
             next_scope=prepare("c"*32)["scope"]
             assert private({"command":"provide-switch-port-inventory-credential","request_id":"c"*32,
                 "scope":next_scope,"port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
             failed=client.post(path+"/collect",params=params,headers=headers|{"x-netconsole-switch-port-request":"c"*32})
             assert failed.status_code==200 and failed.json()["status"]=="raw_only"
             evidence=owner.read_collection_evidence(int(failed.json()["task_id"]))
-            assert [item["output"] for item in json.loads(evidence.payload)["commands"]]==[previous_output,"% Unrecognized command"] and evidence.task.state=="RAW_ONLY"
+            assert [item["output"] for item in json.loads(evidence.payload)["commands"]]==failed_outputs and evidence.task.state=="RAW_ONLY"
+            assert client.get(path,params=params,headers=headers).json()==current
             assert next(row for row in client.get(path,params=params,headers=headers).json()["items"] if row["interface_name"]==optical_port)["rx_power"]==expected_rx
             # The retained Raw/index alone cannot certify corrupted business Facts.
             with closing(site._open("history",writable=True)) as db,db:
