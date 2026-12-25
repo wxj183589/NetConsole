@@ -110,6 +110,7 @@ class ProductRuntimeSyslog:
         return self._owner.readback() if self._owner is not None else ()
 
     def collection_tasks(self):
+        self._runtime._check_receipt()
         return self._owner.collection_tasks() if self._owner is not None else ()
 
     def save_config(self, config, expected_revision):
