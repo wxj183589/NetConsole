@@ -1543,6 +1543,23 @@ describe('mature inventory write authorization', () => {
     wrapper.unmount()
   })
 
+  it('does not report atomic batch success when the post-write inventory refresh fails', async () => {
+    m.ready.mockResolvedValue({ ...ready, metadata_edit_enabled: true, device_batch_organization_enabled: true })
+    m.moveBatch.mockReset().mockResolvedValue({ site_id: 8, launch_id: launch,
+      device_ids: [highId], changed_ids: [highId], org_id: 1 })
+    const wrapper = open(); await flushPromises()
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+    const destination = wrapper.findComponent('[data-testid="inventory-batch-destination"]')
+    ;(destination as VueWrapper).vm.$emit('update:modelValue', '1'); await flushPromises()
+    m.list.mockRejectedValueOnce(new Error('inventory refresh failed'))
+    await wrapper.get('[data-testid="inventory-batch-organization"]').trigger('click'); await flushPromises()
+    expect(m.moveBatch).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('批量写入已回读确认，但列表刷新失败，请手动刷新核对。')
+    expect(m.warning).toHaveBeenCalledWith('批量写入已回读确认，但列表刷新失败，请手动刷新核对。')
+    expect(m.success).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it.each(['organization', 'retirement'] as const)('reports %s preflight failure without dispatching a write', async action => {
     const enabled = { ...ready, metadata_edit_enabled: true, device_retire_enabled: true,
       device_batch_organization_enabled: true, device_batch_retire_enabled: true }

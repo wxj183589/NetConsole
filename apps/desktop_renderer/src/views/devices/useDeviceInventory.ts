@@ -78,7 +78,7 @@ export function useDeviceInventory(scope: InventoryScope) {
     }
   }
 
-  async function load(reset = false) {
+  async function load(reset = false): Promise<boolean> {
     rowRequest?.abort()
     closeDetail()
     if (reset) { page.value = 1; cursors.value = [undefined]; next.value = null }
@@ -91,7 +91,7 @@ export function useDeviceInventory(scope: InventoryScope) {
     try {
       const result = await listIntegerInventory(site, { search: search.value, organization: group.value, kind: kind.value },
         { limit: size.value, afterId: cursors.value[page.value - 1], signal: request.signal })
-      if (request.signal.aborted || rowRequest !== request) return
+      if (request.signal.aborted || rowRequest !== request) return false
       if (!sameScope(result, site, launch)) throw new Error('设备目录局点已变更')
       const ids = result.items.map(item => identity(item.device_id))
       const tail = cursors.value[page.value - 1]
@@ -102,8 +102,10 @@ export function useDeviceInventory(scope: InventoryScope) {
       rows.value = result.items
       next.value = result.has_more ? result.next_cursor : null
       loaded.value = true
+      return true
     } catch (cause) {
       if (!request.signal.aborted && rowRequest === request) error.value = cause instanceof Error ? cause.message : '设备目录读取失败'
+      return false
     } finally {
       if (rowRequest === request) loading.value = false
     }
