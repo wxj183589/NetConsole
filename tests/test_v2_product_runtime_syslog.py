@@ -983,6 +983,8 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
             assert native_status["cycle"]["local_stop_available"]
             assert native_status["cycle"]["syslog_ownership"]==("OWNED" if local_stop_mode=="owned" else "RETAINED_INDEPENDENT")
             if local_stop_mode=="owned":
+                tasks = client.get(url+"unattended/tasks",params=scope,headers=headers).json()
+                ground_run, = (run for run in tasks["other_runs"] if run["owner"]=="syslog")
                 assert client.post(url+"syslog/stop",params=scope,headers=headers).status_code==409
                 assert client.post(url+"syslog/reopen",params=scope,headers=headers).status_code==409
                 assert client.post(url+"syslog/config/restart",params=scope,headers=headers,
@@ -993,6 +995,8 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
                     blocked.setattr(ProductRuntimeSyslog,"stop",lambda self:False)
                     pending=client.post(url+"unattended/cycle/stop",params=scope,headers=headers,json={"generation":generation})
                     assert pending.status_code==202 and pending.json()["cycle"]["local_stop_pending"]
+                    assert "ground_syslog_run" not in pending.json()
+                    assert client.post(endpoint,params=scope,headers=headers,json=selection).status_code==409
                     assert pending.json()["aggregate_reserved_owners"]
                     assert client.get(url+"syslog/status",params=scope,headers=headers).json()["state"]=="RUNNING"
                     assert not list(control.glob("syslog-runtime-*-closed.proof"))
@@ -1007,8 +1011,12 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
             status=client.get(url+"syslog/status",params=scope,headers=headers).json()
             if local_stop_mode=="owned":
                 assert status["state"]=="STOPPED"
+                assert terminal["ground_syslog_run"]=={
+                    "run_id":ground_run["run_id"],"session_id":ground_run["session_id"],"state":"ARCHIVED",
+                }
                 assert len(list(control.glob("syslog-runtime-*-closed.proof")))==1
             else:
+                assert "ground_syslog_run" not in terminal
                 assert status["state"]=="RUNNING"
                 assert list(control.glob("syslog-runtime-*-allocated.proof"))==[independent_marker]
                 assert independent_marker.read_bytes()==independent_bytes

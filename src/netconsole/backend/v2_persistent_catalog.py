@@ -3726,7 +3726,8 @@ def open_v2_persistent_catalog(
 
         finite_plan_stop_lock=Lock()
         def stop_finite_unattended_plan(generation):
-            nonlocal cycle_syslog_scope,ground_syslog_scope,cycle_syslog_external
+            nonlocal cycle_syslog_scope,cycle_syslog_external
+            nonlocal ground_syslog_archive_confirmed
             if not finite_plan_stop_lock.acquire(blocking=False):
                 raise HTTPException(409,"finite plan stop already being checked",headers=_NO_STORE)
             try:
@@ -3748,7 +3749,8 @@ def open_v2_persistent_catalog(
                 try:
                     if cycle_syslog_scope is not None:
                         application,expected_scope=cycle_syslog_scope
-                        if syslog_application is not application or application.current_scope!=expected_scope:
+                        if (syslog_application is not application or application.current_scope!=expected_scope
+                                or cycle_syslog_scope!=ground_syslog_scope):
                             raise RuntimeError("Ground Syslog owner changed without drain proof")
                         try:sealed=application.stop() is True
                         except (OSError,RuntimeError,TypeError,ValueError,sqlite3.DatabaseError):sealed=False
@@ -3756,6 +3758,7 @@ def open_v2_persistent_catalog(
                             if application.shutdown_resources_released:
                                 unattended_cycles.mark_local_drain_fault("SYSLOG_ARCHIVE_UNCONFIRMED")
                             return False
+                        ground_syslog_archive_confirmed=cycle_syslog_scope
                 finally:
                     syslog_lock.release()
                 if unattended_cycles.active:return False
@@ -3765,8 +3768,6 @@ def open_v2_persistent_catalog(
                 if not ping_drained or not hb_drained:return False
                 with quick_ping_scope_lock:
                     if not unattended_cycles.confirm_local_stop():return False
-                    if cycle_syslog_scope is not None and cycle_syslog_scope==ground_syslog_scope:
-                        ground_syslog_scope=None
                     cycle_syslog_scope=None
                     cycle_syslog_external=False
                     return True
