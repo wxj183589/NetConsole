@@ -83,7 +83,6 @@ class ProductRuntimeAdmission:
         if identity is not None and identity.state == "COMMITTED":
             self._recover_heartbeat_completions()
             self._recover_quick_ping_completions()
-            self._recover_heartbeat_completions()
 
     def _recover_heartbeat_completions(self):
         from netconsole.backend.v2_product_runtime_heartbeat_recovery import recover_prior_heartbeat_completions
@@ -112,19 +111,6 @@ class ProductRuntimeAdmission:
             _logger.warning("Quick Ping terminal recovery incomplete: recovered=%d unconfirmed=%d", recovered, unconfirmed)
         elif recovered:
             _logger.info("Quick Ping terminal recovery restored %d task(s)", recovered)
-
-    def _recover_heartbeat_completions(self):
-        from netconsole.backend.v2_product_runtime_heartbeat_recovery import recover_prior_heartbeat_completions
-
-        try:
-            recovered, unconfirmed = recover_prior_heartbeat_completions(self)
-        except (OSError, ValueError, TypeError, RuntimeError, DatabaseError) as exc:
-            _logger.warning("Heartbeat terminal recovery unavailable: %s", type(exc).__name__)
-            return
-        if unconfirmed:
-            _logger.warning("Heartbeat terminal recovery incomplete: recovered=%d unconfirmed=%d", recovered, unconfirmed)
-        elif recovered:
-            _logger.info("Heartbeat terminal recovery restored %d task(s)", recovered)
 
     @staticmethod
     def _pin_index(root, path, held):
