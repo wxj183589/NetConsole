@@ -91,6 +91,8 @@ FIT-AP 运行态由 AC 原始状态统一判定：`R/M`、`R/B` 为在线，其�
 
 业务行按目标类型显式区分外部终端契约。车站交换机只使用生成业务行时已经确定的 `devices.device_uuid`，继续走设备管理通用预检与批量启动接口；轨旁 AP 只使用同一业务投影中已精确关联 FIT-AP 资源的 `ac_device_uuid + ap_uuid`，并复用 AC 管理的 FIT-AP options/launch API。AP MAC 与当前轨旁 AP 两列提交同一组稳定 ID，不查询设备管理中的 AP 记录，不使用 AP 名称、MAC 前缀、Radio MAC、首条同名结果或 AP Identity shadow 结果。DTO 只返回语义 ID、可用状态和不可用原因，不返回凭据、程序路径或启动参数；缺少 AC/AP ID、管理 IP 或明确在线状态时保持不可用。
 
+本机 V2 FIT-AP 光衰历史按所选 AP 管理地址列出任务。逐条回放需匹配局点、启动、Task、Session、终态和 Facts 数量，再核对该条收据与原始报文。已保留原文的失败或仅 Raw 任务可核实回显，任务状态保持原样。无收据的失败、取消或排空未确认的记录仍可查看状态，页面不读取其他任务的原文补位。
+
 ## 5. 迁移与兼容
 
 数据库初始化幂等增加物理关系列和索引，并为已有正式站点/区间主记录补齐确定性 ID。对升级前已存在、仅缺 `station_id` 的轨旁 AP 基础记录，业务查询可按记录自身站名经既有 `canonical_station_name` 规范化后的完整名称唯一等值命中当前局点正式站点，从而建立只读兼容投影；零候选或多候选继续排除并返回诊断，不写库、不跨站、不使用模糊名称，也不据此生成 AP 规划。跨表持久关系仍由 `scripts/maintenance/backfill_trackside_ap_station_identity.py` 在数据库副本上迁移：默认 dry-run；apply 必须提供报告哈希和 `APPLY_RAIL_BASE_IDENTITY_BACKFILL` 显式确认。报告分别列出主记录、设备绑定、AP 站点/区间和规划关系的既有、安全、歧义、未解析与已应用数量；歧义项不写入。
