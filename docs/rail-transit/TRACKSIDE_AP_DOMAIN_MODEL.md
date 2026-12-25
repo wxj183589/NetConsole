@@ -122,3 +122,11 @@ device ID/chassis MAC/管理地址/system name 稳定优先级解析，规划缺
 | `TracksideApDTO` | `station_id`、`section_id`、`identity_entity_id` | 名称、关联状态、LLDP 建议证据 | LLDP 建议只有用户应用后才进入草稿 |
 | `TracksideApPlanRowDTO` | `station_id` | 名称、relation status、候选 ID | 无有效 ID 的历史行必须返回，不得过滤或自动绑定 |
 | `TracksideApBusinessRowDTO` | switch/AP/planning/effective 四类站点 ID；交换机/AP 终端设备 UUID | Identity、LLDP、一致性原因、终端可用状态 | 只读，不反写基础资料、规划或设备凭据 |
+
+## 8. V2 原生轨旁区间资料筛选
+
+V2 正式轨旁页的「区间资料」可跨页筛选 `not_recorded`（未登记区间）和 `segment_recorded`（已登记区间），仅依据 Static 中实际保存的 AP 区间关系。未登记区间不代表设备离线、没有 LLDP 或已确认轨旁归属。动态事实不可读取时仍可筛选区间资料，LLDP 与光衰保留不可用。
+
+列表与现有 Excel 导出共同接收 `planning_state`，可与名称、直属组织和观测状态组合。单独选择区间资料状态也可导出对应范围，复用现有 10000 个 AP 有界扫描和冻结读快照，超限拒绝且不截断。工作簿的「证据范围」记录区间资料筛选条件，业务表继续使用原有 12 列。
+
+区间资料和观测筛选只限定列表与导出。上方 KPI 保持已应用名称/组织的基础资料范围统计，整站光衰范围核对继续枚举完整已登记组织，不因当前区间资料筛选缩小采集对象。选中 AP 导出仍只使用明确 ID，不能同时混入筛选条件。

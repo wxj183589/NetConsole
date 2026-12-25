@@ -171,4 +171,12 @@ it('uses the same evidence filters for native page queries and validates scanned
   expect(()=>assertTracksideApPage(scope,{...result,scanned_count:0},undefined,filters)).toThrow()
   expect(()=>assertTracksideApPage(scope,{...result,next_cursor:3},undefined,filters)).toThrow()
   expect(()=>assertTracksideApPage(scope,result,undefined,{...filters,opticalState:'ambiguous'})).toThrow()
+  expect(new URL(tracksideApPath(scope,undefined,{planningState:'not_recorded'}),'http://localhost').searchParams.get('planning_state')).toBe('not_recorded')
+  expect(tracksideApWorkbookQuery(scope,{filters:{},planningState:'not_recorded'})).toEqual({
+    site_id:scope.siteId,requested_launch_id:scope.launchId,planning_state:'not_recorded',mode:'filtered',
+  })
+  expect(()=>assertTracksideApPage(scope,result,undefined,{planningState:'not_recorded'})).not.toThrow()
+  expect(()=>assertTracksideApPage(scope,result,undefined,{planningState:'segment_recorded'})).toThrow()
+  expect(()=>tracksideApPath(scope,undefined,{planningState:'unplanned_online' as never})).toThrow()
+  expect(()=>tracksideApWorkbookQuery(scope,{filters:{},planningState:'invalid' as never})).toThrow()
 })

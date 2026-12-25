@@ -67,6 +67,28 @@ def inventory(isolated):  # noqa: F811
     return site, scope, ap, missing, missing_addr, ac, source, peer, lldp, optics
 
 
+def test_planning_filter_reads_static_without_inventing_runtime_association(inventory):
+    site, scope, ap, missing, *_ = inventory
+    before={p.name:p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+    live=_ReadOnlySite(site.directory,site.site_id,Event(),domains=frozenset({"static"}))
+    app=FastAPI()
+    app.add_middleware(DesktopSessionMiddleware,token=_TOKEN)
+    install_persistent_trackside_ap_route(app,live,_LAUNCH)
+    with TestClient(app) as client:
+        query={"site_id":str(site.site_id),"requested_launch_id":_LAUNCH,"planning_state":"not_recorded"}
+        headers={DESKTOP_SESSION_HEADER:_TOKEN}
+        response=client.get(_PATH,params=query,headers=headers)
+        assert response.status_code==200,response.text
+        page=response.json()
+        assert [row["fit_ap_id"] for row in page["items"]]==[ap]
+        assert page["facts_status"]=="unavailable" and page["items"][0]["association_state"]=="unavailable"
+        assert client.get(_PATH,params={**query,"association_state":"not_observed"},headers=headers).status_code==503
+        got=client.get(_PATH,params={**query,"planning_state":"segment_recorded"},headers=headers).json()
+        assert [row["fit_ap_id"] for row in got["items"]]==[missing]
+        assert client.get(_PATH,params={**query,"planning_state":"unplanned_online"},headers=headers).status_code==400
+    assert before=={p.name:p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+
+
 def test_exact_business_columns_and_unplanned_first_discovery_from_current_facts(inventory):
     site, scope, ap, missing, *_ = inventory
     before = {p.name: p.read_bytes() for p in site.directory.glob("*.sqlite3")}

@@ -341,9 +341,47 @@ def test_filtered_native_http_workbook_matches_evidence_across_pages_and_bounds_
         assert len(first["items"])==40 and len(second["items"])==4 and second["next_cursor"] is None
         assert first["scanned_count"]==42 and second["scanned_count"]==4
         assert [row["ap_name"] for row in first["items"]+second["items"]]==names
+        # Planning is a Static fact and supplies an explicit scope by itself.
+        for planning, expected in (("not_recorded", 44), ("segment_recorded", 1)):
+            planning_query={"site_id":str(site.site_id),"requested_launch_id":_LAUNCH,
+                "mode":"filtered","planning_state":planning}
+            response=client.get(path,params=planning_query,headers=headers)
+            assert response.status_code==200,response.text
+            workbook=load_workbook(BytesIO(response.content),data_only=True)
+            try:
+                exported=[row[6] for row in list(workbook["轨旁AP业务"].values)[1:]]
+                assert len(exported)==expected
+                assert all(row[3]==planning for row in list(workbook["观测证据"].values)[1:])
+                assert dict(list(workbook["证据范围"].values)[1:])["区间资料状态筛选"]==planning
+            finally:
+                workbook.close()
+            list_scope={k:v for k,v in planning_query.items() if k!="mode"}
+            actual=[]
+            while True:
+                got=client.get("/api/v2/integer/catalog/trackside-ap",params=list_scope,headers=headers)
+                assert got.status_code==200,got.text
+                page=got.json()
+                actual.extend(row["ap_name"] for row in page["items"])
+                if page["next_cursor"] is None:
+                    break
+                list_scope["after_id"]=str(page["next_cursor"])
+            assert actual==exported
+        combined=client.get(path,params={**query,"planning_state":"not_recorded"},headers=headers)
+        assert combined.status_code==200,combined.text
+        workbook=load_workbook(BytesIO(combined.content),data_only=True)
+        try:
+            assert len(list(workbook["轨旁AP业务"].values))==44
+            assert all(row[3:6]==("not_recorded","not_observed","not_observed")
+                for row in list(workbook["观测证据"].values)[1:])
+        finally:
+            workbook.close()
+        assert client.get(path,params={**query,"planning_state":"unplanned_online"},headers=headers).status_code==400
+        assert client.get(path,params={"site_id":str(site.site_id),"requested_launch_id":_LAUNCH,
+            "mode":"selected","selected_ids":str(ap),"planning_state":"not_recorded"},headers=headers).status_code==400
         # A very selective filter still cannot traverse beyond the input
         # inventory limit and silently publish a truncated report.
         monkeypatch.setattr(export,"_MAX_ROWS",40)
+        assert client.get(path,params={**query,"planning_state":"segment_recorded"},headers=headers).status_code==409
         assert client.get(path,params={**query,"optical_state":"observed"},headers=headers).status_code==409
         assert client.get(path,params={**query,"optical_state":"offline"},headers=headers).status_code==400
         assert client.get(path,params={k:v for k,v in query.items() if k!="ap_name"},headers=headers).status_code==400

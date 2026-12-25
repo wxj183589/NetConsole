@@ -208,12 +208,12 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
         ap_name: str | None = Query(None, max_length=200), station: str | None = Query(None, max_length=200),
         station_id: str | None = Query(None, max_length=19),
         organization_id: str | None = Query(None, max_length=19), include_descendants: str | None = Query(None, max_length=1),
-        optical_state:str|None=Query(None,max_length=20),association_state:str|None=Query(None,max_length=20),
+        optical_state:str|None=Query(None,max_length=20),association_state:str|None=Query(None,max_length=20),planning_state:str|None=Query(None,max_length=20),
     ) -> dict:
         require_scope(request, response, site_id, requested_launch_id,
-                      {"site_id", "requested_launch_id", "after_id", "limit", "ap_name", "station", "station_id", "organization_id", "include_descendants", "optical_state", "association_state"})
+                      {"site_id", "requested_launch_id", "after_id", "limit", "ap_name", "station", "station_id", "organization_id", "include_descendants", "optical_state", "association_state", "planning_state"})
         try:
-            validate_trackside_ap_evidence_filters(optical_state,association_state)
+            validate_trackside_ap_evidence_filters(optical_state,association_state,planning_state)
         except ValueError:
             raise HTTPException(400,"invalid AP evidence filter",headers=_NO_STORE) from None
         station_key = require_filters(ap_name, station, station_id)
@@ -226,7 +226,7 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
             raise HTTPException(400, "invalid trackside AP cursor", headers=_NO_STORE) from None
         try:
             options=dict(after_id=cursor,limit=limit,ap_name=ap_name,station=station,station_id=station_key,
-                organization_id=organization,include_descendants=descendants,optical_state=optical_state,association_state=association_state)
+                organization_id=organization,include_descendants=descendants,optical_state=optical_state,association_state=association_state,planning_state=planning_state)
             if runtime is not None and "dynamic" not in site.domains:
                 try:
                     with runtime.hold_site() as (native,root,_),native.transaction_guard():
@@ -258,12 +258,12 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
         def export_selected(request:Request,response:Response,site_id:str,requested_launch_id:str,mode:str,
             selected_ids:str|None=Query(None,max_length=1280),ap_name:str|None=Query(None,max_length=200),
             station:str|None=Query(None,max_length=200),station_id:str|None=None,organization_id:str|None=None,include_descendants:str|None=None,
-            optical_state:str|None=Query(None,max_length=20),association_state:str|None=Query(None,max_length=20)):
-            allowed={"site_id","requested_launch_id","mode","selected_ids","ap_name","station","station_id","organization_id","include_descendants","optical_state","association_state"}
+            optical_state:str|None=Query(None,max_length=20),association_state:str|None=Query(None,max_length=20),planning_state:str|None=Query(None,max_length=20)):
+            allowed={"site_id","requested_launch_id","mode","selected_ids","ap_name","station","station_id","organization_id","include_descendants","optical_state","association_state","planning_state"}
             require_scope(request,response,site_id,requested_launch_id,allowed)
             selected=()
             if mode=="selected":
-                if selected_ids is None or set(request.query_params.keys()) & {"ap_name","station","station_id","organization_id","include_descendants","optical_state","association_state"}:
+                if selected_ids is None or set(request.query_params.keys()) & {"ap_name","station","station_id","organization_id","include_descendants","optical_state","association_state","planning_state"}:
                     raise HTTPException(400,"exact selected AP scope required",headers=_NO_STORE)
                 try:
                     values=selected_ids.split(",")
@@ -273,12 +273,12 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
             elif mode!="filtered" or selected_ids is not None:
                 raise HTTPException(400,"invalid AP export scope",headers=_NO_STORE)
             try:
-                validate_trackside_ap_evidence_filters(optical_state,association_state)
+                validate_trackside_ap_evidence_filters(optical_state,association_state,planning_state)
             except ValueError:
                 raise HTTPException(400,"invalid AP evidence filter",headers=_NO_STORE) from None
             station_key=require_filters(ap_name,station,station_id)
             organization,descendants=require_organization(station,station_id,organization_id,include_descendants)
-            if mode=="filtered" and all(v is None for v in (ap_name,station,station_key,organization)):
+            if mode=="filtered" and all(v is None for v in (ap_name,station,station_key,organization,planning_state)):
                 raise HTTPException(400,"explicit AP inventory filter required",headers=_NO_STORE)
             try:
                 # A full multi-page Current report is a point-in-time read.
@@ -292,7 +292,7 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
                             verify_ports = held.enter_context(_hold_native_trackside_port_verifier(runtime,native,root))
                         workbook=build_trackside_ap_workbook(native,launch_id=launch_id,ap_name=ap_name,station=station,
                             station_id=station_key,organization_id=organization,include_descendants=descendants,selected_ids=selected,
-                            optical_state=optical_state,association_state=association_state,
+                            optical_state=optical_state,association_state=association_state,planning_state=planning_state,
                             _verify_optical=verify_optical,_verify_ports=verify_ports)
                     if not native.active():
                         raise PermissionError("trackside AP native lease ended")

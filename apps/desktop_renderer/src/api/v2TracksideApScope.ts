@@ -63,6 +63,7 @@ export interface TracksideApBusinessRow {
   updated_at: string | null
 }
 export interface TracksideApEvidenceFilters {
+  planningState?: TracksideApBusinessRow['planning_state']
   opticalState?: TracksideApBusinessRow['ap_optical_state']
   associationState?: TracksideApBusinessRow['association_state']
 }
@@ -116,6 +117,10 @@ function tracksideFilterParams(scope: TracksideApBusinessScope, filters: Tracksi
   return params
 }
 function applyEvidenceFilters(params:URLSearchParams, filters:TracksideApEvidenceFilters) {
+  if (filters.planningState !== undefined) {
+    if (!['segment_recorded', 'not_recorded'].includes(filters.planningState)) throw new Error('区间资料筛选无效')
+    params.set('planning_state', filters.planningState)
+  }
   if (filters.opticalState !== undefined) {
     if (!Object.hasOwn(TRACKSIDE_OPTICAL_EVIDENCE_LABELS, filters.opticalState)) throw new Error('光衰筛选无效')
     params.set('optical_state',filters.opticalState)
@@ -132,8 +137,8 @@ export function tracksideApWorkbookQuery(scope:TracksideApBusinessScope,selectio
     return Object.fromEntries([...tracksideFilterParams(scope,{}),['mode','selected'],['selected_ids',ids.join(',')]])
   }
   const params=tracksideFilterParams(scope,selection.filters)
-  if(!['ap_name','station','station_id','organization_id'].some(k=>params.has(k)))throw new Error('请先应用明确筛选范围')
   applyEvidenceFilters(params,selection)
+  if(!['ap_name','station','station_id','organization_id','planning_state'].some(k=>params.has(k)))throw new Error('请先应用明确筛选范围')
   params.set('mode','filtered')
   return Object.fromEntries(params)
 }
@@ -225,7 +230,7 @@ export function assertTracksideApPage(
   scope: TracksideApBusinessScope, page: TracksideApBusinessPage, after?: IntegerWireId,
   filters: TracksideApEvidenceFilters = {},
 ): void {
-  const filtered = filters.opticalState !== undefined || filters.associationState !== undefined
+  const filtered = filters.opticalState !== undefined || filters.associationState !== undefined || filters.planningState !== undefined
   const available = page?.facts_status === 'available'
   if (
     !page || tracksideApId(page.site_id) !== tracksideApId(scope.siteId) || page.launch_id !== scope.launchId
@@ -240,7 +245,8 @@ export function assertTracksideApPage(
   let last = after === undefined ? 0n : BigInt(tracksideApId(after))
   for (const row of page.items) {
     if (!row) throw new Error('轨旁 AP 记录无效')
-    if ((filters.opticalState !== undefined && row.ap_optical_state !== filters.opticalState)
+    if ((filters.planningState !== undefined && row.planning_state !== filters.planningState)
+      || (filters.opticalState !== undefined && row.ap_optical_state !== filters.opticalState)
       || (filters.associationState !== undefined && row.association_state !== filters.associationState))
       throw new Error('轨旁 AP 观测状态与请求筛选不符')
     const current = BigInt(tracksideApId(row.fit_ap_id))
