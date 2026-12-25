@@ -208,19 +208,32 @@ def _install_catalog_device_reads(app, scope, binding):
                         headers={**_NO_STORE, "Content-Disposition": 'attachment; filename="NetConsole-V2-device-import.xlsx"'})
 
     @app.get("/api/v2/integer/catalog/device-archive/export")
-    def export_device_archive(response: Response, site_id: str, requested_launch_id: str,
+    def export_device_archive(request: Request, response: Response, site_id: str, requested_launch_id: str,
                               search: str | None = Query(None, max_length=100),
                               org_id: str | None = None, unassigned: bool = False,
-                              kind: str | None = None) -> Response:
+                              kind: str | None = None, mode: str | None = None,
+                              selected_ids: str | None = Query(None, max_length=2000)) -> Response:
         catalog = scope(site_id, response)
         if requested_launch_id != binding["launch_id"]:
             raise HTTPException(409, "persistent V2 archive scope changed", headers=_NO_STORE)
+        keys = [key for key, _ in request.query_params.multi_items()]
+        allowed = {"site_id", "requested_launch_id", "search", "org_id", "unassigned", "kind", "mode", "selected_ids"}
+        if (len(keys) != len(set(keys)) or set(keys) - allowed or mode not in (None, "selected")
+                or (mode == "selected") != (selected_ids is not None)
+                or (mode == "selected" and set(keys) & {"search", "org_id", "unassigned", "kind"})):
+            raise HTTPException(400, "invalid persistent V2 archive selection", headers=_NO_STORE)
+        selected = () if selected_ids is None else tuple(_optional_id(value) for value in selected_ids.split(","))
+        if selected_ids is not None and (not selected or len(selected) > 100 or None in selected or len(set(selected)) != len(selected)):
+            raise HTTPException(400, "invalid persistent V2 archive identities", headers=_NO_STORE)
         if (org_id is not None and unassigned) or (
             kind is not None and kind not in {"switch", "ac", "fit_ap", "mr", "other"}
         ) or (search is not None and (not search or search != search.strip() or any(ord(c) < 32 for c in search))):
             raise HTTPException(400, "invalid persistent V2 archive filter", headers=_NO_STORE)
-        rows = _read_catalog(lambda: catalog.export_archive_inventory(search=search, organization_id=_optional_id(org_id),
-                                                                         unassigned=unassigned, kind=kind))
+        try:
+            rows = _read_catalog(lambda: catalog.export_archive_inventory(search=search, organization_id=_optional_id(org_id),
+                                                                         unassigned=unassigned, kind=kind, selected=selected))
+        except LookupError:
+            raise HTTPException(409, "selected archive identities unavailable in this site", headers=_NO_STORE) from None
         if len(rows) > 5000:
             raise HTTPException(413, "archive export exceeds 5000 devices; narrow the filter", headers=_NO_STORE)
         if not catalog.site.active():

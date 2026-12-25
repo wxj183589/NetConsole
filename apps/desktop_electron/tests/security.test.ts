@@ -277,6 +277,12 @@ it('only admits the bounded native archive CSV endpoint and exact site/launch/fi
     expect(() => validateBackendDownloadRequest({...valid, query:{...valid.query,...extra}})).toThrow()
   }
   expect(() => validateBackendDownloadRequest({...valid,suggestedName:'archive.json'})).toThrow()
+  const selected={...valid,query:{site_id:'19',requested_launch_id:'a'.repeat(32),mode:'selected',selected_ids:'9007199254740993,2'}}
+  expect(validateBackendDownloadRequest(selected)).toMatchObject(selected)
+  for(const extra of [{selected_ids:''},{selected_ids:'01'},{selected_ids:'1,1'},{selected_ids:'1,9223372036854775808'},
+    {selected_ids:Array.from({length:101},(_,i)=>String(i+1)).join(',')},{mode:'all'},{org_id:'2'},{search:'x'},{unassigned:'false'},{kind:'switch'}])
+    expect(()=>validateBackendDownloadRequest({...selected,query:{...selected.query,...extra}})).toThrow()
+  expect(()=>validateBackendDownloadRequest({...valid,query:{...valid.query,selected_ids:'1'}})).toThrow()
 })
 
 it('accepts only bounded exact selected WMESH event range downloads',()=>{

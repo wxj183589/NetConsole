@@ -147,6 +147,27 @@ describe('backend download manager', () => {
     await manager.shutdown()
   })
 
+  it('cancels selected device CSV before requesting and saves only its frozen exact site selection',async()=>{
+    const scope={siteId:'8',launchId:'a'.repeat(32)}
+    const request={apiPath:'/api/v2/integer/catalog/device-archive/export',
+      query:{site_id:scope.siteId,requested_launch_id:scope.launchId,mode:'selected',selected_ids:'9007199254740993,2'},suggestedName:'selected.csv'}
+    const directory=await tempDirectory(),target=resolve(directory,'selected.csv')
+    const payload=Buffer.from('设备名称\r\n测试\r\n','utf8')
+    const fetchImpl=vi.fn<typeof fetch>().mockResolvedValue(new Response(payload,{headers:{'Content-Type':'text/csv','Content-Length':String(payload.length)}}))
+    const dialog={showSaveDialog:vi.fn(async()=>({canceled:true,filePath:target}))}
+    const manager=new BackendDownloadManager({backend:{getRuntimeInfo:()=>({baseUrl:'http://127.0.0.1:43123',apiToken:'x'.repeat(48)})},
+      dialog,window:{},pathRegistry:new GrantedPathRegistry(),fetchImpl})
+    expect((await manager.download(validatePersistentArtifactRequest(request,scope))).status).toBe('cancelled')
+    expect(fetchImpl).not.toHaveBeenCalled()
+    expect(await readdir(directory)).toEqual([])
+    expect(()=>validatePersistentArtifactRequest(request,{...scope,siteId:'9'})).toThrow()
+    dialog.showSaveDialog.mockResolvedValueOnce({canceled:false,filePath:target})
+    expect((await manager.download(validatePersistentArtifactRequest(request,scope))).status).toBe('saved')
+    const url=new URL(String(fetchImpl.mock.calls[0][0]))
+    expect(Object.fromEntries(url.searchParams)).toEqual(request.query)
+    expect(await readFile(target)).toEqual(payload)
+    await manager.shutdown()
+  })
   it('cancels or saves only the exact scoped blank device XLSX template',async()=>{
     const scope={siteId:'8',launchId:'a'.repeat(32)}
     const request={apiPath:'/api/v2/integer/catalog/devices/batch-create/template',
