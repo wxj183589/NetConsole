@@ -3400,7 +3400,7 @@ def open_v2_persistent_catalog(
                             hb_state=result.get("state") if result else "CANCELLED" if round_stopping() else None
                             hb_complete=bool(result and result["complete_windows"])
                             outcomes.append({"owner":"heartbeat","status":"COMPLETED" if hb_state=="COMPLETED" else
-                                             "PARTIAL" if hb_complete else "CANCELLED" if hb_state=="CANCELLED" else "UNCONFIRMED"})
+                                             "PARTIAL" if hb_state=="PARTIAL" else "CANCELLED" if hb_state=="CANCELLED" else "UNCONFIRMED"})
                             if not hb_complete and not round_stopping():
                                 fault=fault or "HEARTBEAT_WINDOW_FAILED"
                         elif targets and not round_stopping():
@@ -3435,7 +3435,7 @@ def open_v2_persistent_catalog(
                                     result = runtime_heartbeat_batch.run(heartbeat_targets,cancel_before_start=plan_stop)
                                     state = result["state"]
                                     outcomes.append({"owner":"heartbeat","status":(
-                                        "COMPLETED" if state=="COMPLETED" else "PARTIAL" if result["complete_windows"]
+                                        "COMPLETED" if state=="COMPLETED" else "PARTIAL" if state=="PARTIAL"
                                         else "CANCELLED" if state=="CANCELLED" else "UNCONFIRMED")})
                                     if not result["complete_windows"] and not round_stopping():
                                         fault=fault or "HEARTBEAT_WINDOW_FAILED"

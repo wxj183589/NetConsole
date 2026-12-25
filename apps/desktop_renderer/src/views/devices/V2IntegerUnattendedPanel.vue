@@ -32,7 +32,7 @@ const ownerLabels: Record<IntegerUnattendedStatus['owners'][UnattendedOwner]['st
   NOT_CONFIGURED: '未绑定', NOT_STARTED: '未启动', ATTEMPTED: '曾尝试执行（非完成证明）',
   OWNED: '仍持有所有者', QUEUED: '等待调度（未启动）', BUSY: '操作处理中（可能为查询）', UNKNOWN: '未知',
   READY: '就绪', RUNNING: '运行中', PARTIAL: '部分可用', STOPPED: '已停止',
-  UNAVAILABLE: '不可用', COMPLETED: '已完成', FAILED: '失败', DRAIN_UNCONFIRMED: '排空未确认',
+  UNAVAILABLE: '不可用', COMPLETED: '已完成', CANCELLED: '已取消', FAILED: '失败', DRAIN_UNCONFIRMED: '排空未确认',
 }
 const drainLabels: Record<IntegerUnattendedStatus['owners'][UnattendedOwner]['drain'], string> = {
   NOT_CONFIGURED: '不适用', NOT_PROBED: '尚未检查', DRAINED: '已确认排空',

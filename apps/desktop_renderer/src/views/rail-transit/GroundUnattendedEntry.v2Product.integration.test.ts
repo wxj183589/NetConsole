@@ -1154,3 +1154,30 @@ it('shows other in-flight aggregate requests and blocks duplicate mature start w
     assertNoLegacy()
   }finally{wrapper.unmount()}
 },15000)
+
+it.each([true, false])('renders the stopped Heartbeat plan with confirmed slot failure %s', async (failed) => {
+  const wrapper = await openPage('heartbeat', true)
+  try {
+    await waitPage(wrapper, '.native-heartbeat-page')
+    await wrapper.routeRouter.push({ name: 'ground-unattended-replay' })
+    await waitPage(wrapper, '[data-testid="ground-replay-route"]')
+    const state = failed ? 'PARTIAL' : 'CANCELLED'
+    runtime.cycle = { active: false, state: 'STOPPED', period_seconds: 20, rounds_started: 1, rounds_completed: 0,
+      last_results: [{ owner: 'heartbeat', status: state }], fault: null, generation: 7,
+      local_stop_available: false, local_stop_pending: false }
+    runtime.heartbeatBatch = { active: false, round: 1, state, complete_windows: false, items: [
+      { device_id: 4, address_id: 5, address: '192.0.2.10', role: 'PRIMARY', run_id: 7,
+        state: failed ? 'UNCONFIRMED' : 'CANCELLED', reason: null, task_count: 16, observed: 0,
+        raw_only: 0, unobserved: failed ? 15 : 16, failed: failed ? 1 : 0, pending: 0 },
+    ] }
+    runtime.ownerStates.heartbeat = state
+    await wrapper.routeRouter.push({ name: 'ground-unattended', query: { tab: 'heartbeat' } })
+    await waitPage(wrapper, '[data-testid="v2-heartbeat-batch"]')
+    expect(wrapper.get('[data-testid="v2-heartbeat-batch"]').text()).toContain(failed ? '未确认' : '已取消')
+    expect(wrapper.get('[data-owner="heartbeat"]').text()).toContain(failed ? '部分结束，请核对结果' : '已取消')
+    expect(wrapper.text()).toContain(failed ? 'Heartbeat · 批次未完整结束，请核对结果' : 'Heartbeat · 已取消')
+    expect(wrapper.find('[data-testid="v2-unattended-cycle-stop"]').exists()).toBe(false)
+    expect(runtime.requests.every(request => request.method === 'GET')).toBe(true)
+    assertNoLegacy()
+  } finally { wrapper.unmount() }
+}, 15000)

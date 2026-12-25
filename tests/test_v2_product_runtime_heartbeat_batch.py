@@ -1,8 +1,17 @@
 from dataclasses import dataclass
+from threading import Event
 from types import SimpleNamespace
 
+import pytest
+from fastapi.testclient import TestClient
+
+from netconsole.application.rail_transit import v2_persistent_heartbeat_desktop as desktop
+from netconsole.backend import v2_persistent_catalog as catalog
 from netconsole.backend.v2_product_runtime_heartbeat_batch import ProductHeartbeatBatch
 from netconsole.core.v2_collection_scheduler import ScheduleAdmission
+from test_v2_persistent_collector_lease import enrolled as enrolled
+from test_v2_product_heartbeat_approval import _wait
+from test_v2_product_runtime_heartbeat import _STAMP, runtime_site_fixture
 
 
 def test_heartbeat_batch_continues_after_one_scheduler_admission_rejection():
@@ -38,3 +47,74 @@ def test_heartbeat_batch_continues_after_one_scheduler_admission_rejection():
     assert calls == ["HEARTBEAT:8:11", "HEARTBEAT:8:33"]
     assert result["state"] == "FAILED"
     assert all(row["reason"] == ScheduleAdmission.RESOURCE_HOLD for row in result["items"])
+
+
+@pytest.mark.parametrize("capture_fails", [False, True], ids=["verified-cancel", "failed-slot"])
+def test_ground_cycle_stop_retains_heartbeat_slot_evidence(monkeypatch, tmp_path, enrolled, capture_fails):
+    owned, *_ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    entered, stopping, release = Event(), Event(), Event()
+
+    class Child:
+        def poll(self):
+            return 0 if release.is_set() else None
+
+    def listen(**kwargs):
+        kwargs["process_observer"](Child())
+        entered.set()
+        assert kwargs["stop_event"].wait(5)
+        stopping.set()
+        assert release.wait(5)
+        if capture_fails:
+            kwargs["persist_timed_output"](b"unavailable frame", _STAMP, kwargs["timeout_ms"])
+        return iter(())
+
+    def failed_slot(*_args, **_kwargs):
+        raise OSError("injected Heartbeat slot write failure")
+
+    monkeypatch.setattr(desktop, "run_fping_v5_json", listen)
+    if capture_fails:
+        monkeypatch.setattr(desktop.native, "_persist_held_heartbeat_slot", failed_slot)
+    token = "a" * 32
+    headers = {"x-netconsole-session": token}
+    scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
+    target = {"device_id": "11", "address_id": "22"}
+    base = "/api/v2/integer/"
+    with catalog.open_v2_persistent_catalog(
+        owned.enrollment, session_token=token, launch_id=owned.launch_id,
+        runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        assert client.post(base + "runtime/local-source", params=scope, headers=headers, json=target).status_code == 200
+        selection = {"quick_ping_targets": [], "heartbeat_targets": [target], "syslog": False,
+                     "syslog_revision": None, "period_seconds": 20}
+        endpoint = base + "unattended/"
+        started = client.post(endpoint + "start", params=scope, headers=headers, json=selection)
+        assert started.status_code == 202, started.text
+        generation = {"generation": started.json()["cycle"]["generation"]}
+
+        def stop():
+            response = client.post(endpoint + "cycle/stop", params=scope, headers=headers, json=generation)
+            assert response.status_code in {200, 202}, response.text
+            return response
+
+        try:
+            assert entered.wait(5)
+            pending = stop()
+            assert pending.status_code == 202 and pending.json()["cycle"]["local_stop_pending"]
+            assert stopping.wait(5)
+            duplicate = client.post(endpoint + "start", params=scope, headers=headers, json=selection)
+            assert duplicate.status_code == 409, duplicate.text
+        finally:
+            release.set()
+        _wait(lambda: stop().status_code == 200)
+        reopened = client.get(endpoint + "status", params=scope, headers=headers).json()
+        assert reopened["state"] == "OPEN" and reopened["cycle"]["state"] == "STOPPED"
+        assert reopened["aggregate_start_available"] and owned.collector_guard_drained
+        batch = reopened["heartbeat_batch"]
+        assert not batch["active"] and not batch["complete_windows"]
+        item, = batch["items"]
+        assert item["failed"] == int(capture_fails) and item["pending"] == 0
+        assert item["state"] == ("UNCONFIRMED" if capture_fails else "CANCELLED")
+        assert batch["state"] == ("PARTIAL" if capture_fails else "CANCELLED")
+        assert reopened["cycle"]["last_results"] == [
+            {"owner": "heartbeat", "status": "PARTIAL" if capture_fails else "CANCELLED"},
+        ]

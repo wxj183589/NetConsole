@@ -287,7 +287,7 @@ const ownerStateLabel = (state: string, key: UnattendedOwner) => state === 'PART
   NOT_CONFIGURED: '未配置', NOT_STARTED: '未启动', ATTEMPTED: '已尝试', OWNED: '任务持有中',
   QUEUED: '等待采集资源', BUSY: '处理中', UNKNOWN: '状态未确认', READY: '待启动',
   RUNNING: '运行中', PARTIAL: '部分运行', STOPPED: '已停止', UNAVAILABLE: '不可用',
-  COMPLETED: '已完成', FAILED: '失败', DRAIN_UNCONFIRMED: '排空未确认',
+  COMPLETED: '已完成', CANCELLED: '已取消', FAILED: '失败', DRAIN_UNCONFIRMED: '排空未确认',
 } as Record<string, string>)[state] || '状态未确认'
 const ownerDrainLabel = (drain: string) => ({
   NOT_CONFIGURED: '未配置', NOT_PROBED: '未检查排空', DRAINED: '已经排空',

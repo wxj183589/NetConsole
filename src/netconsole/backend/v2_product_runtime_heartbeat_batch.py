@@ -40,7 +40,8 @@ class ProductHeartbeatBatch:
             elif complete:
                 status = "COMPLETED" if all(row["state"] == "COMPLETED" for row in rows) else "PARTIAL"
             elif self._stop.is_set() and rows:
-                status = "CANCELLED"
+                status = "CANCELLED" if all(row["state"] in {"COMPLETED", "PARTIAL", "CANCELLED", "NOT_STARTED"}
+                                            for row in rows) else "PARTIAL"
             elif any(row["state"] in {"COMPLETED","PARTIAL","CANCELLED"} for row in rows):
                 status = "PARTIAL"
             else:
@@ -131,8 +132,15 @@ class ProductHeartbeatBatch:
                       raw_only=raw_only,unobserved=unobserved,failed=failed,pending=pending)
         if terminal:
             with self._lock:individual=int(evidence["run_id"]) in self._individual_stopping
-            counts["state"] = ("CANCELLED" if self._stop.is_set() or individual else "UNCONFIRMED" if failed or pending or not observed
-                               else "COMPLETED" if observed==len(tasks) else "PARTIAL")
+            stopping = self._stop.is_set() or individual
+            if not tasks or failed or pending or stopping and raw_only:
+                counts["state"] = "UNCONFIRMED"
+            elif observed == len(tasks):
+                counts["state"] = "COMPLETED"
+            elif stopping:
+                counts["state"] = "CANCELLED"
+            else:
+                counts["state"] = "PARTIAL" if observed else "UNCONFIRMED"
         self._update(row,**counts)
         return bool(tasks) and pending==0 and all(task["outcome"]!="DRAIN_UNCONFIRMED" for task in tasks)
 
