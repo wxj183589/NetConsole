@@ -758,6 +758,9 @@ async function initializeSiteContext(committedSiteId = ''): Promise<void> {
 
 function handleSiteContextChanged(event: Event): void {
   deviceOperationSiteGeneration++
+  writeVisible.value = false
+  clearWriteSecrets()
+  clearEditingProfileState()
   stopBatchRefreshPolling(true)
   batchRefreshSubmitting.value = false
   batchRefreshTargetCount.value = 0
