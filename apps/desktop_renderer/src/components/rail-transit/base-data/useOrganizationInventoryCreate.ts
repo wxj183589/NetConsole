@@ -162,6 +162,9 @@ export function useOrganizationInventoryCreate(
         if (!exactMoveAllowed.value || !targetExpected || !parent || name !== previous?.name || !knownParent(parent)) throw new Error("请单独修改上级组织，名称修改可另行保存。")
         if (!await confirm({ type: "WARNING", title: "移动组织", message: `确定将「${previous?.name}」移动至「${targetExpected.name}」？`, detail: "保留原组织身份、直属设备、子节点及历史引用；仅改变上级组织。", confirmText: "确认移动" })) return
         if (!active(site, launch, stamp)) return
+        if (!await refreshCapability() || !active(site, launch, stamp) || !exactMoveAllowed.value) {
+          throw new Error('当前局点没有组织写入授权，或上级组织已变更。')
+        }
       }
       const exactRename = editing && !exactMove && (editingRenameOnly.value || !authorized.value)
       if (editing ? (exactRename
