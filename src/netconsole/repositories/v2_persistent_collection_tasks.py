@@ -730,6 +730,54 @@ def read_collection_tasks(site: _ReadOnlySite, task_ids: tuple[int,...] | list[i
     return result
 
 
+def read_running_collection_admissions_page(
+    site: _ReadOnlySite, *, operation: str, after_task_id: int = 0, limit: int = 128,
+) -> tuple[CollectionAdmission, ...]:
+    """Read exact, unfinalized RUNNING admissions for fenced recovery.
+
+    Callers must hold the operation's native exclusive guard before paging. A
+    row with partial terminal evidence or a mismatched session is a conflict,
+    so the complete page fails closed instead of manufacturing an admission.
+    """
+    _require_collection_read_domains(site, "tasks")
+    if operation not in _OPERATIONS or type(after_task_id) is not int or after_task_id < 0:
+        raise ValueError("invalid collection recovery cursor or operation")
+    if type(limit) is not int or not 1 <= limit <= 128:
+        raise ValueError("collection recovery page limit is outside its bound")
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
+        db.execute("BEGIN")
+        _verify_collection_schema(db, "tasks")
+        rows = db.execute(
+            """SELECT ca.task_id,ca.session_id,ca.operation,ca.source_id,ca.generation_id,
+                      ca.device_id,ca.address_id,ca.role,t.state,ca.outcome,ca.fact_count,
+                      ca.completed_at_ns,ca.raw_receipt_sha256,ca.raw_file_id,ca.receipt_file_id,
+                      ca.raw_locator,ca.error_code,s.task_id,s.source_id,s.generation_id
+               FROM collection_admissions AS ca JOIN tasks AS t USING(task_id)
+               JOIN sessions AS s ON s.session_id=ca.session_id
+               WHERE ca.operation=? AND t.state='RUNNING' AND ca.task_id>?
+               ORDER BY ca.task_id LIMIT ?""",
+            (operation, after_task_id, limit),
+        ).fetchall()
+    if not site.active():
+        raise ValueError("persistent collection recovery lease ended during query")
+    result = []
+    for row in rows:
+        (task_id, session_id, actual_operation, source_id, generation_id, device_id, address_id, role,
+         state, outcome, fact_count, completed_at_ns, raw_receipt_sha256, raw_file_id, receipt_file_id,
+         raw_locator, error_code, session_task_id, session_source_id, session_generation_id) = row
+        if (state != "RUNNING" or outcome is not None or fact_count is not None or completed_at_ns is not None
+                or any(value is not None for value in
+                       (raw_receipt_sha256, raw_file_id, receipt_file_id, raw_locator, error_code))
+                or (session_task_id, session_source_id, session_generation_id)
+                != (task_id, source_id, generation_id)):
+            raise PermissionError("running collection admission has conflicting terminal or session evidence")
+        result.append(CollectionAdmission(
+            site.site_id, task_id, session_id, actual_operation, source_id, generation_id,
+            device_id, address_id, role,
+        ))
+    return tuple(result)
+
+
 def read_pending_heartbeat_recovery_page(site, *, source_id, generation_id, before_session_id):
     """Walk exact pending local Tasks by session ID, with no dependency on History coverage."""
     _require_collection_domains(site, "tasks")

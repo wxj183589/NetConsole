@@ -11,7 +11,7 @@ from threading import Event
 
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import (
-    _FIT_AP_RESOURCE_CURRENT_DDL, _FIT_AP_RESOURCE_FACTS_DDL, _SCHEMA_VERSION,
+    _FIT_AP_RESOURCE_CURRENT_DDL, _FIT_AP_RESOURCE_FACTS_DDL, _SCHEMA_VERSION, _verify_exact_table,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _ReadOnlySite
 from netconsole.repositories import v2_persistent_collection_tasks as collection_tasks
@@ -294,3 +294,24 @@ def verify_fit_ap_resource_fact(
     if not site.active() or row!=expected and not compatible:
         raise ValueError("FIT-AP resource committed Fact differs from exact Raw projection")
     return len(resources)
+
+
+def fit_ap_resource_fact_exists(site: _ReadOnlySite, *, task_id: int) -> bool:
+    """Check whether an exact task already published an AC resource Fact."""
+    task_id = require_id(task_id)
+    if not site.active() or "history" not in site.domains:
+        raise PermissionError("FIT-AP resource Fact read lease is unavailable")
+    with _ac_transaction_guard(site), closing(site._open("history")) as db:
+        row = db.execute(
+            "SELECT sql FROM sqlite_schema WHERE type='table' AND name='fit_ap_resource_facts'",
+        ).fetchone()
+        if row is None:
+            return False
+        _verify_exact_table(db, "fit_ap_resource_facts", _FIT_AP_RESOURCE_FACTS_DDL,
+                            "FIT-AP resource Facts")
+        exists = db.execute(
+            "SELECT 1 FROM fit_ap_resource_facts WHERE task_id=? LIMIT 1", (task_id,),
+        ).fetchone() is not None
+    if not site.active():
+        raise PermissionError("FIT-AP resource Fact read lease ended during query")
+    return exists

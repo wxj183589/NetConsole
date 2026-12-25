@@ -2,8 +2,13 @@
 from contextlib import closing, contextmanager
 from io import StringIO
 import json
+import os
+from pathlib import Path
+import subprocess
+import sys
 import sqlite3
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -12,6 +17,7 @@ from netconsole.application.rail_transit import v2_persistent_ac_resources as ra
 from netconsole.application.rail_transit import v2_persistent_fit_ap_resources as capture
 from netconsole.backend import v2_product_ac_resources_approval as fixed
 from netconsole.backend import v2_product_runtime_admission as admission_module
+from netconsole.backend.v2_product_runtime_ac_resource_recovery import recover_prior_ac_resource_tasks
 from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER
 from netconsole.backend.v2_product_runtime_ac_resources import ProductRuntimeAcResourceCoordinator, qualify_runtime_ac_resource
 from netconsole.backend import v2_persistent_catalog as product
@@ -638,3 +644,105 @@ def test_native_ac_cold_current_refuses_unconfirmed_projection(ordinary,enrolled
         with final.hold_site() as (native_site,_,__):
             assert read_collection_raw_evidence(native_site,first_task)==prior
             assert read_collection_raw_evidence(native_site,failed_task)==retained
+
+
+def test_ordinary_ac_resource_hard_exit_cold_reopen_fails_closed(tmp_path):
+    """Hard-exit a real owner in a child, then cold-read Tasks and History.
+
+    The child uses the existing synthetic native-handle adapter. It proves owner
+    lifecycle and SQLite persistence across processes, while actual Windows handle
+    behavior remains outside this test's claim.
+    """
+    state_path = tmp_path / "ac-owner-hard-exit.json"
+    repo = Path(__file__).resolve().parents[1]
+    env = os.environ | {
+        "NETCONSOLE_AC_OWNER_HARD_EXIT_CHILD": "1",
+        "NETCONSOLE_AC_OWNER_HARD_EXIT_STATE": str(state_path),
+        "PYTHONPATH": os.pathsep.join((str(repo / "src"), str(repo / "tests"))),
+    }
+    process = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q",
+         "tests/test_v2_product_runtime_ac_resources.py::test_ac_owner_hard_exit_child"],
+        cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8", timeout=60, check=False,
+    )
+    assert process.returncode == 79, process.stdout + process.stderr
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    view = _ReadOnlySite(Path(state["site_directory"]), int(state["site_id"]), Event())
+    try:
+        @contextmanager
+        def hold_site(*, exclusive=False):
+            assert exclusive
+            yield view, None, None
+
+        @contextmanager
+        def hold_local_source(_site):
+            yield SimpleNamespace(source_id=1, generation_id=1)
+
+        runtime = SimpleNamespace(hold_site=hold_site, hold_local_source=hold_local_source)
+        recovered, unconfirmed = recover_prior_ac_resource_tasks(runtime)
+        assert (recovered, unconfirmed) == (1, 0)
+        pending = collection_tasks.read_collection_task(view, int(state["task_id"]))
+        assert pending is not None
+        assert (pending.state, pending.outcome) == ("FAILED", "FAILED")
+        assert pending.completed_at_ns is not None
+        history = collection_tasks.read_collection_history_task(view, pending.task_id)
+        assert history is not None
+        assert (history.task_id, history.session_id, history.site_id, history.operation, history.outcome) == (
+            pending.task_id, pending.session_id, view.site_id, "AC_FIT_AP_RESOURCES", "FAILED",
+        )
+        with closing(view._open("tasks")) as db:
+            assert db.execute("SELECT error_code FROM collection_admissions WHERE task_id=?",
+                              (pending.task_id,)).fetchone() == ("OWNER_EXITED_BEFORE_TERMINAL",)
+        assert (history.raw_locator, history.raw_receipt_sha256, history.raw_file_id, history.receipt_file_id) == (
+            None, None, None, None,
+        )
+        with closing(view._open("history")) as db:
+            assert db.execute("SELECT task_id FROM fit_ap_resource_facts WHERE task_id=?",
+                              (pending.task_id,)).fetchone() is None
+        raw_folder = Path(state["site_directory"]) / "raw" / "ac_fit_ap_resources" / f"session-{pending.session_id}"
+        assert (raw_folder / "1.raw").is_file()
+        assert (raw_folder / "1.receipt").is_file()
+    finally:
+        view.closed.set()
+
+
+def test_ac_owner_hard_exit_child(ordinary, enrolled_fit_ap, monkeypatch):
+    """Child-only helper that kills a real AC ProductOwner after RUNNING."""
+    if os.environ.get("NETCONSOLE_AC_OWNER_HARD_EXIT_CHILD") != "1":
+        pytest.skip("child-process helper")
+    f = ordinary
+    site, old, *_ = enrolled_fit_ap
+    ac = old.request.ac_id
+    address = site.register_management_address(ac, "BACKUP", "192.0.2.45")
+    for module in (raw, fixed):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", admission_module.pin_persistent_windows_root)
+        monkeypatch.setattr(module, "_reserve_persistent_v2_collector", admission_module._reserve_persistent_v2_collector)
+    monkeypatch.setattr(raw, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.setattr(capture, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    @contextmanager
+    def synthetic_session(*_args, **_kwargs):
+        yield SimpleNamespace(host="192.0.2.45")
+    monkeypatch.setattr(fixed, "open_native_ac_resource_ssh_session", synthetic_session)
+    coordinator = ProductRuntimeAcResourceCoordinator(
+        f.runtime, "AC_FIT_AP_RESOURCES", budget=ResourceBudget(),
+        sample=lambda: ResourceSample(1 << 40),
+    )
+    request_id = "f" * 32
+    scope = coordinator.prepare(ac, address, request_id)
+    coordinator.provide(request_id, scope, 22, "fixture", "synthetic")
+    owner = coordinator._prepared[request_id].owner
+
+    def hard_exit_after_running(*_args, **_kwargs):
+        with f.runtime.hold_site() as (native_site, _, __):
+            task = collection_tasks.read_collection_task(native_site, owner.last_task_id)
+            assert task.state == "RUNNING"
+        state_path = Path(os.environ["NETCONSOLE_AC_OWNER_HARD_EXIT_STATE"])
+        state_path.write_text(json.dumps({
+            "site_directory": str(site.directory), "site_id": str(site.site_id),
+            "task_id": str(owner.last_task_id),
+        }), encoding="utf-8")
+        os._exit(79)
+
+    monkeypatch.setattr(fixed, "capture_approved_ac_resources", hard_exit_after_running)
+    owner.run(dispatch_id=request_id)
+    pytest.fail("hard-exit hook was not reached")
