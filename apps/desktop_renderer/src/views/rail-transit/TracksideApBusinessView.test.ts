@@ -795,6 +795,54 @@ describe('TracksideApBusinessView mounted behavior', () => {
     wrapper.unmount()
   })
 
+  it('queries and exports the exact unplanned AP scope across pages without changing the whole-group scope', async () => {
+    const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
+    const row: NativeRow = {
+      fit_ap_id: '9007199254740995', ac_id: null, planning_state: 'not_recorded',
+      association_state: 'not_observed', ap_optical_state: 'not_observed',
+      lldp_observed_at_ns: null, ap_optical_observed_at_ns: null, site: null, device_name: null,
+      switch_vendor: null, interface_name: null, link_status: null, ap_mac: null, ap_name: 'Unplanned AP',
+      switch_rx_power: null, switch_optical_status: null, ap_rx_power: null, ap_optical_status: null, updated_at: null,
+    }
+    nativeApi.getTracksideApBusinessPage.mockImplementation(async (_scope, options) => ({
+      site_id: scope.siteId, launch_id: scope.launchId, items: [row],
+      next_cursor: options.after ? null : row.fit_ap_id, scanned_count: 44,
+      facts_status: 'available', verified_zero_switch_observations: 0,
+    }))
+    platformMocks.hostType = 'electron'
+    platformMocks.v2LocalSshConfiguration = true
+    platformMocks.runtimeBinding = scope
+    setSiteContextMode('v2-product')
+    setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId })
+    const wrapper = await mountView()
+    try {
+      await flushPromises()
+      await wrapper.get('select[aria-label="区间资料筛选"]').setValue('not_recorded')
+      await flushPromises()
+      expect(nativeApi.getTracksideApBusinessPage.mock.lastCall?.[1]).toMatchObject({planningState:'not_recorded',after:undefined})
+      expect(wrapper.text()).toContain('基础资料范围总数（非观测匹配数）')
+      expect(wrapper.text()).toContain('本页资料与观测筛选结果')
+      await buttons(wrapper, '下一页')[0].trigger('click')
+      await flushPromises()
+      expect(nativeApi.getTracksideApBusinessPage.mock.lastCall?.[1]).toMatchObject({planningState:'not_recorded',after:row.fit_ap_id})
+      await buttons(wrapper, '导出当前范围与观测筛选 Excel（跨页）')[0].trigger('click')
+      await flushPromises()
+      expect(platformMocks.downloadBackendResource).toHaveBeenLastCalledWith(expect.objectContaining({
+        query:{site_id:scope.siteId,requested_launch_id:scope.launchId,mode:'filtered',planning_state:'not_recorded'},
+      }))
+      expect(nativeApi.getTracksideApInventorySummary.mock.lastCall?.[1]).not.toHaveProperty('planningState')
+      expect(platformMocks.startOpticalBatch).not.toHaveBeenCalled()
+      expect(api.listTracksideApBusiness).not.toHaveBeenCalled()
+      markSiteContextSwitching()
+      await flushPromises()
+      setActiveSiteContext({site_id:scope.siteId,revision:scope.launchId})
+      await flushPromises()
+      expect(wrapper.get('select[aria-label="区间资料筛选"]').element).toHaveProperty('value','')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('runs the original mature workspace on scoped integer inventory, real global filters and no legacy calls', async () => {
     const a = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
     const b = { siteId: '9007199254740994', launchId: 'b'.repeat(32) }
@@ -936,7 +984,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(evidence()).toContain('光衰观测歧义 1')
     expect(wrapper.get('[data-testid="native-trackside-inventory-summary"]').text()).toContain('筛选资源总数4')
     const filters = wrapper.findAll('select')
-    expect(filters.length).toBe(3)
+    expect(filters.length).toBe(4)
     await filters[1].setValue('ambiguous')
     await flushPromises()
     expect(nativeApi.getTracksideApBusinessPage.mock.lastCall?.[1]).toMatchObject({after:undefined,opticalState:'ambiguous'})
