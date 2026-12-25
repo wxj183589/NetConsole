@@ -8,7 +8,9 @@ import pytest
 from scripts.storage.verify_v1_ping_history import (
     ReplaySelection,
     SegmentSelection,
+    UnboundReplaySelection,
     read_replay_page,
+    read_unbound_replay_page,
     verify_segment,
 )
 
@@ -178,3 +180,103 @@ def test_replay_preserves_heartbeat_warmup_and_null_outcomes(scope):
         (3, None, False, "UNKNOWN", None),
         (4, True, False, "SUCCESS", 1.25),
     ]
+
+
+@pytest.fixture
+def unbound_heartbeat(scope):
+    base = {"site_id": "old-site", "report_schema": 2, "automation_run_id": "old-run", "target_ip": "192.0.2.1",
+            "device_uuid": "known", "device_id": 5, "ok": None, "rtt_ms": None,
+            "warmup_ignored": False, "_heartbeat_projection": {}}
+    rows = [
+        base | {"mr_role": "CT", "ts": "2026-12-17T18:30:26.290+08:00"},
+        base | {"mr_role": "CW", "ts": "2026-12-17T18:30:26.240"},
+        base | {"address_role": "PRIMARY", "ts": "2026-12-17T18:30:26.240+08:00"},
+        base | {"address_role": "PRIMARY", "ts": "2026-12-17T18:30:26.241"},
+        base | {"device_uuid": None, "ts": "2026-12-17T10:30:26.240Z"},
+        base | {"mr_role": "CT", "ts": "2026-12-17T10:30:26.300Z"},
+    ]
+    for index, row in enumerate(rows, 10):
+        row.update(seq=index, sample_id=f"old-run:192.0.2.1:{index}")
+    raw, approved = _selected("HEARTBEAT", *rows)
+    return raw, approved, verify_segment(raw, approved, *scope)
+
+
+def test_unbound_replay_retains_exact_original_lines_in_segment_order(unbound_heartbeat):
+    raw, approved, segment = unbound_heartbeat
+    selection = UnboundReplaySelection(approved, 8, from_ordinal=1, before_ordinal=6)
+    first = read_unbound_replay_page(segment, selection, limit=2)
+    assert first.next_cursor is not None
+    second = read_unbound_replay_page(segment, selection, after=first.next_cursor, limit=2)
+    assert second.next_cursor is None
+    rows = first.items + second.items
+    assert [(r.ordinal, r.sequence, r.binding_mismatch, r.utc) for r in rows] == [
+        (1, 10, "HISTORICAL_ADDRESS_ROLE_MISSING", "2026-12-17T10:30:26.290Z"),
+        (2, 11, "HISTORICAL_ADDRESS_ROLE_MISSING", None),
+        (5, 14, "DEVICE_UUID_UNRESOLVED", "2026-12-17T10:30:26.240Z"),
+    ]
+    assert rows[1].recorded_at == "2026-12-17T18:30:26.240"
+    assert [r.original_line for r in rows] == [raw.splitlines(keepends=True)[i] for i in (0, 1, 4)]
+    for row in rows:
+        assert raw[row.offset:row.offset + len(row.original_line)] == row.original_line
+        assert not any(hasattr(row, key) for key in ("device_id", "address_id", "task_id", "declared_role", "outcome"))
+
+
+def test_unbound_replay_filters_explicit_clock_separately_from_binding(unbound_heartbeat):
+    _, approved, segment = unbound_heartbeat
+    selection = UnboundReplaySelection(approved, 8)
+    timed = replace(selection, received_from="2026-12-17T10:30:26.240Z", received_before="2026-12-17T10:30:26.300Z")
+    assert [r.ordinal for r in read_unbound_replay_page(segment, timed).items] == [1, 5]
+    assert [r.ordinal for r in read_unbound_replay_page(segment, replace(selection, clock="KNOWN")).items] == [1, 5, 6]
+    assert [r.ordinal for r in read_unbound_replay_page(segment, replace(selection, clock="UNKNOWN")).items] == [2]
+    for changes in ({"received_from": None}, {"received_from": "2026-12-17T18:30:26.240+08:00"}, {"clock": "UNKNOWN"}):
+        with pytest.raises(ValueError, match="canonical UTC"):
+            replace(timed, **changes)
+    for changes in ({"from_ordinal": True}, {"before_ordinal": 8}, {"from_ordinal": 6, "before_ordinal": 6}):
+        with pytest.raises(ValueError, match="ordinal range"):
+            replace(selection, **changes)
+
+
+def test_unbound_replay_rejects_changed_scope_and_filtered_cursor(unbound_heartbeat):
+    _, approved, segment = unbound_heartbeat
+    selection = UnboundReplaySelection(approved, 8)
+    cursor = read_unbound_replay_page(segment, selection, limit=1).next_cursor
+    assert cursor is not None
+    for other in (replace(selection, source=replace(approved, legacy_run="different")), replace(selection, target_site=9)):
+        with pytest.raises(ValueError, match="verified segment or target site"):
+            read_unbound_replay_page(segment, other)
+    for other in (replace(selection, clock="KNOWN"), replace(selection, before_ordinal=6)):
+        with pytest.raises(ValueError, match="verified selection"):
+            read_unbound_replay_page(segment, other, after=cursor)
+    for other in (replace(segment, static_sha256="b" * 64), replace(segment, inventory_sha256="c" * 64)):
+        with pytest.raises(ValueError, match="verified selection"):
+            read_unbound_replay_page(other, selection, after=cursor)
+    for ordinal in (0, 3, 4, 7):
+        with pytest.raises(ValueError, match="does not identify a row"):
+            read_unbound_replay_page(segment, selection, after=replace(cursor, ordinal=ordinal))
+    with pytest.raises(ValueError, match="page limit"):
+        read_unbound_replay_page(segment, selection, limit=101)
+
+
+def test_unbound_replay_returns_a_744_row_segment_without_gaps_or_binding(scope):
+    rows = [{"site_id": "old-site", "report_schema": 2, "automation_run_id": "old-run", "target_ip": "192.0.2.1",
+             "device_uuid": "known", "device_id": 5, "ok": None, "rtt_ms": None, "mr_role": "CT",
+             "warmup_ignored": False, "_heartbeat_projection": {}, "ts": "2026-12-17T18:30:26.240+08:00",
+             "seq": i, "sample_id": f"old-run:192.0.2.1:{i}"} for i in range(744)]
+    raw, approved = _selected("HEARTBEAT", *rows)
+    segment = verify_segment(raw, approved, *scope)
+    selection = UnboundReplaySelection(approved, 8)
+    cursor = None
+    recovered, page_sizes = [], []
+    for _ in range(8):
+        page = read_unbound_replay_page(segment, selection, after=cursor)
+        page_sizes.append(len(page.items))
+        recovered.extend(page.items)
+        cursor = page.next_cursor
+        if cursor is None:
+            break
+    assert cursor is None and page_sizes == [100] * 7 + [44]
+    assert [row.ordinal for row in recovered] == list(range(1, 745))
+    assert b"".join(row.original_line for row in recovered) == raw
+    assert {row.binding_mismatch for row in recovered} == {"HISTORICAL_ADDRESS_ROLE_MISSING"}
+    assert segment.report()["address_bound"] == 0
+    assert not segment.report()["native_history_written"]
