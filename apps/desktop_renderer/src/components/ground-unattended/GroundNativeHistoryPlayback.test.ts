@@ -26,7 +26,7 @@ vi.mock('../../api/v2LiveSyslogReplay', () => ({ getLiveSyslogReplay: mocks.live
 vi.mock('../../platform/runtime', () => ({ downloadBackendResource: mocks.download, getRuntimeConfig: mocks.runtime, onPlatformRuntimeStatusChanged: mocks.status, getPlatformAdapter: () => ({writeClipboardText: mocks.clipboard}) }))
 vi.mock('../table/NcDataTable.vue', async () => {
   const { defineComponent, h } = await import('vue')
-  return { default: defineComponent({ props: { data: Array }, setup(props, { slots }) {
+  return { default: defineComponent({ name: 'NcDataTable', props: { data: Array, columns: Array, tableId: String }, setup(props, { slots }) {
     return () => h('section', props.data?.map(row => h('div', slots['cell-actions']?.({ row }))))
   } }) }
 })
@@ -1513,16 +1513,25 @@ it('queries exact Syslog keyword/protocol across pages and disables broader expo
   expect(wrapper.find('[data-testid="export-selected-syslog-messages"]').exists()).toBe(false)
   expect(wrapper.text()).toContain('完整地址/整站导出及回放请先清除筛选')
   const cursor={received_ns:'1797811200000000000',session_id:'8',raw_stream_id:'9',sequence:'1'}
-  const fact={...cursor,run_id:'7',segment_id:'1',transport:'TCP',source_ip:'10.0.0.3',source_port:514,
+  const fact={...cursor,run_id:'7',segment_id:'1',transport:'TCP',source_ip:'10.0.0.3',source_port:45141,
     parse_state:'PARSED',format:'rfc3164',priority:13,message:'error%first',reported_time_text:null,device_time_with_offset:null,device_id:'17',address_id:'13',mapping_state:'MAPPED'}
   const first={evidence:'ENROLLED_TASKS_RAW_FACTS_RECONCILED',filter:{transport:'TCP',keyword:'error%'},items:[fact],has_more:true,next_cursor:cursor}
-  mocks.enrolledSyslog.mockResolvedValueOnce(first).mockResolvedValueOnce({...first,items:[{...fact,sequence:'2',message:'error%second'}],has_more:false,next_cursor:null})
+  mocks.enrolledSyslog.mockResolvedValueOnce(first).mockResolvedValueOnce({...first,items:[{...fact,sequence:'2',source_port:45142,message:'error%second'}],has_more:false,next_cursor:null})
   await wrapper.findAll('button').find(w=>w.text()==='查询回放')!.trigger('click');await flushPromises()
   expect(mocks.enrolledSyslog).toHaveBeenCalledWith(expect.objectContaining({transport:'TCP',keyword:'error%',deviceId:'17',addressId:'13'}),expect.any(Object))
   expect(wrapper.get('[data-testid="syslog-history-active-filter"]').text()).toContain('error%')
+  const table=wrapper.findAllComponents({name:'NcDataTable'}).find(item=>item.props('tableId')==='ground-native-syslog')!
+  expect(table.props('columns')).toEqual(expect.arrayContaining([expect.objectContaining({key:'source_port',label:'实际来源端口'})]))
   await wrapper.findAll('button').find(w=>w.text()==='下一页')!.trigger('click');await flushPromises()
   expect(mocks.enrolledSyslog).toHaveBeenLastCalledWith(expect.objectContaining({transport:'TCP',keyword:'error%'}),expect.objectContaining({after:cursor}))
   expect(wrapper.text()).toContain('第 2 页')
+  await wrapper.findAll('button').find(w=>w.text()==='复制当前页')!.trigger('click');await flushPromises()
+  const copied=mocks.clipboard.mock.lastCall?.[0] as string
+  const [header,record]=copied.split('\r\n').map(line=>line.split('\t'))
+  const portColumn=header!.indexOf('实际来源端口')
+  expect(portColumn).toBeGreaterThanOrEqual(0)
+  expect(record?.[portColumn]).toBe('45142')
+  expect(copied).not.toContain('45141')
   expect(wrapper.findAll('button').find(w=>w.text()==='下一页')!.attributes('disabled')).toBeDefined()
   await wrapper.findAll('button').find(w=>w.text()==='清除日志筛选')!.trigger('click');await flushPromises()
   expect(wrapper.find('[data-testid="syslog-history-active-filter"]').exists()).toBe(false)
