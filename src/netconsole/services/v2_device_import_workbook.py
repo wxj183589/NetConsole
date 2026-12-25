@@ -6,13 +6,43 @@ from pathlib import PurePosixPath
 from xml.etree.ElementTree import ParseError
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
+from openpyxl.comments import Comment
+from openpyxl.styles import Font, PatternFill
 from openpyxl.utils.exceptions import InvalidFileException
 
 MAX_WORKBOOK_BYTES = 1024 * 1024
 _MAX_EXPANDED_BYTES = 4 * MAX_WORKBOOK_BYTES
 _MAX_XML_PART_BYTES = 1024 * 1024
 _HEADERS = ("名称", "类型", "主地址", "备用地址")
+
+
+def build_device_import_template() -> bytes:
+    """Build the bounded four-column blank template entirely in memory."""
+    workbook = Workbook()
+    try:
+        sheet = workbook.active
+        sheet.title = "设备导入"
+        sheet.append(_HEADERS)
+        sheet.freeze_panes = "A2"
+        notes = ("设备名称按文本填写，可保留前导零。",
+                 "填写 switch、ac、fit_ap、mr、other，或对应的中文类型。",
+                 "填写单个 IPv4 或 IPv6 地址，不能为空。",
+                 "可留空，填写时使用单个 IPv4 或 IPv6 地址。")
+        for column, width, note in zip("ABCD", (28, 20, 26, 26), notes, strict=True):
+            sheet.column_dimensions[column].width = width
+            sheet.column_dimensions[column].number_format = "@"
+            header = sheet[f"{column}1"]
+            header.font = Font(bold=True, color="FFFFFF")
+            header.fill = PatternFill(fill_type="solid", fgColor="245A81")
+            header.comment = Comment(note, "NetConsole")
+            for row in range(2, 102):
+                sheet[f"{column}{row}"].number_format = "@"
+        output = BytesIO()
+        workbook.save(output)
+        return output.getvalue()
+    finally:
+        workbook.close()
 
 
 def _check_archive(content: bytes) -> None:

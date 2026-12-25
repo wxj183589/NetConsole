@@ -32,7 +32,7 @@ afterEach(async () => {
 })
 
 describe('artifact save bridge integration', () => {
-  it.each(['legacy CSV', 'native V2 JSON', 'native Quick Ping JSON', 'native multi-address JSON', 'native combined probe JSON', 'native WMESH event JSON', 'native Syslog message JSON', 'native unassociated Syslog JSON', 'native Mesh observation JSON', 'native device archive CSV'] as const)('writes and verifies a real file through Preload bridge, Main IPC and download manager (%s)', async (variant) => {
+  it.each(['legacy CSV', 'native V2 JSON', 'native Quick Ping JSON', 'native multi-address JSON', 'native combined probe JSON', 'native WMESH event JSON', 'native Syslog message JSON', 'native unassociated Syslog JSON', 'native Mesh observation JSON', 'native device archive CSV', 'native device template XLSX'] as const)('writes and verifies a real file through Preload bridge, Main IPC and download manager (%s)', async (variant) => {
     const native = variant !== 'legacy CSV'
     const combined = variant === 'native combined probe JSON'
     const multi = variant === 'native multi-address JSON' || combined
@@ -42,14 +42,15 @@ describe('artifact save bridge integration', () => {
     const unknownSyslog = variant === 'native unassociated Syslog JSON'
     const mesh = variant === 'native Mesh observation JSON'
     const archive = variant === 'native device archive CSV'
-    const content = Buffer.from(native && !archive ? JSON.stringify({coverage:'COMMITTED_FACTS_ONLY_RAW_ONLY_OR_MISSING_NOT_ENUMERATED', facts:['原始回采']})
+    const template = variant === 'native device template XLSX'
+    const content = Buffer.from(template ? 'bounded template transport fixture' : native && !archive ? JSON.stringify({coverage:'COMMITTED_FACTS_ONLY_RAW_ONLY_OR_MISSING_NOT_ENUMERATED', facts:['原始回采']})
       : '\uFEFF名称,厂商\r\nAC-1,H3C\r\nSW-1,ZTE\r\n', 'utf8')
     const sha256 = createHash('sha256').update(content).digest('hex')
     let requestedUrl = ''
     const server = await loopbackServer((request, response) => {
       requestedUrl = request.url || ''
       response.writeHead(200, {
-        'Content-Type': native && !archive ? 'application/json' : 'text/csv; charset=utf-8',
+        'Content-Type': template ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' : native && !archive ? 'application/json' : 'text/csv; charset=utf-8',
         'Content-Length': String(content.byteLength),
       })
       response.end(content)
@@ -61,7 +62,7 @@ describe('artifact save bridge integration', () => {
       ? dirname(configuredTarget)
       : await mkdtemp(resolve(tmpdir(), 'netconsole-artifact-save-integration-'))
     if (!configuredTarget) cleanup.push(() => rm(testDirectory, { recursive: true, force: true }))
-    const target = configuredTarget || resolve(testDirectory, native && !archive ? '用户选择历史.json' : '设备表.csv')
+    const target = configuredTarget || resolve(testDirectory, template ? '设备模板.xlsx' : native && !archive ? '用户选择历史.json' : '设备表.csv')
     if (!isAbsolute(target)) throw new Error('NETCONSOLE_ARTIFACT_ACCEPTANCE_PATH must be absolute')
     await mkdir(dirname(target), { recursive: true })
 
@@ -114,7 +115,10 @@ describe('artifact save bridge integration', () => {
     }
     const bridge = createDesktopBridge(ipcRenderer)
 
-    const request: BackendDownloadRequest = archive ? {
+    const request: BackendDownloadRequest = template ? {
+      apiPath:'/api/v2/integer/catalog/devices/batch-create/template',
+      query:{site_id:'19',requested_launch_id:'a'.repeat(32)},suggestedName:'设备模板.xlsx',
+    } : archive ? {
       apiPath: '/api/v2/integer/catalog/device-archive/export',
       query: { site_id: '19', requested_launch_id: 'a'.repeat(32), org_id: '2', kind: 'switch' },
       suggestedName: 'netconsole-v2-device-archive.csv',

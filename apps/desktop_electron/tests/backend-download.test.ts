@@ -146,6 +146,46 @@ describe('backend download manager', () => {
     expect(await readFile(target)).toEqual(bytes)
     await manager.shutdown()
   })
+
+  it('cancels or saves only the exact scoped blank device XLSX template',async()=>{
+    const scope={siteId:'8',launchId:'a'.repeat(32)}
+    const request={apiPath:'/api/v2/integer/catalog/devices/batch-create/template',
+      query:{site_id:scope.siteId,requested_launch_id:scope.launchId},suggestedName:'设备导入模板.xlsx'}
+    for(const query of [{...request.query,site_id:'9'},{...request.query,site_id:'08'},
+      {...request.query,requested_launch_id:'wrong'},{...request.query,path:'forbidden'}])
+      expect(()=>validatePersistentArtifactRequest({...request,query},scope)).toThrow()
+    expect(()=>validatePersistentArtifactRequest({...request,suggestedName:'template.csv'},scope)).toThrow()
+    const bytes=Buffer.from('bounded template response')
+    const directory=await tempDirectory(),target=resolve(directory,'设备模板.xlsx')
+    const fetchImpl=vi.fn<typeof fetch>(async()=>new Response(bytes,{headers:{'Cache-Control':'no-store',
+      'Content-Type':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet','Content-Length':String(bytes.length)}}))
+    const dialog={showSaveDialog:vi.fn(async()=>({canceled:true,filePath:target}))}
+    const manager=new BackendDownloadManager({backend:{getRuntimeInfo:()=>({baseUrl:'http://127.0.0.1:18199',apiToken:'a'.repeat(48)})},
+      dialog,window:{},pathRegistry:new GrantedPathRegistry(),fetchImpl,exclusivePublication:true})
+    expect((await manager.download(validatePersistentArtifactRequest(request,scope))).status).toBe('cancelled')
+    expect(fetchImpl).not.toHaveBeenCalled()
+    dialog.showSaveDialog.mockResolvedValueOnce({canceled:false,filePath:target})
+    const result=await manager.download(validatePersistentArtifactRequest(request,scope))
+    expect(result).toMatchObject({status:'saved',sizeBytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')})
+    expect(await readFile(target)).toEqual(bytes)
+    expect(fetchImpl.mock.calls[0]?.[0]).toContain('/api/v2/integer/catalog/devices/batch-create/template?')
+    await manager.shutdown()
+  })
+
+  it.each(['format','oversized','missing-length'] as const)('rejects a device XLSX template with %s before publishing a file',async failure=>{
+    const directory=await tempDirectory(),target=resolve(directory,'template.xlsx')
+    const headers:Record<string,string>={'Cache-Control':'no-store',
+      'Content-Type':failure==='format'?'text/html':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}
+    if(failure!=='missing-length')headers['Content-Length']=failure==='oversized'?'65537':'5'
+    const manager=new BackendDownloadManager({backend:{getRuntimeInfo:()=>({baseUrl:'http://127.0.0.1:18199',apiToken:'a'.repeat(48)})},
+      dialog:{showSaveDialog:async()=>({canceled:false,filePath:target})},window:{},pathRegistry:new GrantedPathRegistry(),
+      fetchImpl:vi.fn(async()=>new Response('12345',{headers})),exclusivePublication:true})
+    const result=await manager.download({apiPath:'/api/v2/integer/catalog/devices/batch-create/template',
+      query:{site_id:'8',requested_launch_id:'a'.repeat(32)},suggestedName:'template.xlsx'})
+    expect(result).toMatchObject({status:'failed',errorCode:'FILE_INTEGRITY_MISMATCH'})
+    expect(await readdir(directory)).toEqual([])
+    await manager.shutdown()
+  })
   it('uses system Downloads, remembers selected directories, and ignores cancellation or missing directories', async () => {
     const root = await tempDirectory()
     let remembered: unknown = null

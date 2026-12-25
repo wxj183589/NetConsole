@@ -112,6 +112,16 @@ const LOCAL_PATH_SELECTION_ENTRIES = [
 ] as const
 
 describe('visible import/export entry audit', () => {
+  it('downloads the existing blank XLSX template only through an explicit native save',()=>{
+    const source=readSource('views/devices/DeviceBatchImportDialog.vue')
+    const body=functionBody(source,'downloadTemplate')
+    expect(body).toContain('downloadBackendResource({apiPath:')
+    expect(body).toContain('/api/v2/integer/catalog/devices/batch-create/template')
+    expect(body).toContain("exportDefinition('devices.template_xlsx').filters")
+    expect(body).not.toContain('destinationPath')
+    expect(source).toContain('@click="downloadTemplate"')
+    expect(source).not.toContain('anchor.download')
+  })
   it('uses the existing bounded archive response for explicit device inventory CSV saves', () => {
     const source = readSource('views/devices/DeviceManagementInventory.vue')
     const body = functionBody(source, 'exportInventory')
@@ -150,6 +160,7 @@ describe('visible import/export entry audit', () => {
     }
 
     // Retain the registered action for existing PDF tasks and artifacts.
+    auditedActions.add('devices.template_xlsx') // Existing in-memory template response, no export task.
     expect(registeredActions.delete('rail.ap_design_pdf')).toBe(true)
     expect(auditedActions).toEqual(registeredActions)
     expect(readSource('views/rail-transit/RailApDesignView.vue')).not.toContain('startRailDesignPdfExport')

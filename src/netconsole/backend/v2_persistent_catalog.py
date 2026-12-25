@@ -180,6 +180,21 @@ def _install_catalog_device_reads(app, scope, binding):
             ))
         return {**binding, **_wire_page(page)}
 
+    @app.get("/api/v2/integer/catalog/devices/batch-create/template")
+    def download_device_import_template(request: Request, response: Response, site_id: str,
+                                        requested_launch_id: str) -> Response:
+        from netconsole.services.v2_device_import_workbook import build_device_import_template
+
+        catalog = scope(site_id, response)
+        if (requested_launch_id != binding["launch_id"]
+            or sorted(key for key, _ in request.query_params.multi_items()) != ["requested_launch_id", "site_id"]):
+            raise HTTPException(409, "device import template scope changed", headers=_NO_STORE)
+        content = build_device_import_template()
+        if not catalog.site.active():
+            raise HTTPException(503, "device import template lease ended", headers=_NO_STORE)
+        return Response(content, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        headers={**_NO_STORE, "Content-Disposition": 'attachment; filename="NetConsole-V2-device-import.xlsx"'})
+
     @app.get("/api/v2/integer/catalog/device-archive/export")
     def export_device_archive(response: Response, site_id: str, requested_launch_id: str,
                               search: str | None = Query(None, max_length=100),

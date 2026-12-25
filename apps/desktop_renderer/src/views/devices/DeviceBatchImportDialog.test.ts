@@ -3,10 +3,10 @@ import { mount,flushPromises } from '@vue/test-utils'
 import { beforeEach,expect,it,vi } from 'vitest'
 import DeviceBatchImportDialog from './DeviceBatchImportDialog.vue'
 import { ApiRequestError } from '../../api/client'
-const m=vi.hoisted(()=>({preview:vi.fn(),create:vi.fn(),workbook:vi.fn(),ready:vi.fn(),confirm:vi.fn(),scope:{siteId:'8',launchId:'a'.repeat(32)}}))
+const m=vi.hoisted(()=>({preview:vi.fn(),create:vi.fn(),workbook:vi.fn(),ready:vi.fn(),confirm:vi.fn(),download:vi.fn(),scope:{siteId:'8',launchId:'a'.repeat(32)}}))
 vi.mock('../../api/v2DeviceInventory',()=>({previewDeviceBatchImport:m.preview,createDeviceBatchImport:m.create,readDeviceImportWorkbook:m.workbook}))
 vi.mock('../../api/v2IntegerCatalog',()=>({getIntegerRuntimeReady:m.ready}))
-vi.mock('../../platform/runtime',()=>({getRuntimeConfig:()=>({integerPersistentReadOnly:m.scope})}))
+vi.mock('../../platform/runtime',()=>({getRuntimeConfig:()=>({integerPersistentReadOnly:m.scope}),downloadBackendResource:m.download}))
 vi.mock('../../components/feedback/useConfirm',()=>({useConfirm:()=>({confirm:m.confirm})}))
 vi.mock('element-plus',async original=>({...await original<typeof import('element-plus')>(),ElMessage:{success:vi.fn()}}))
 const row={line:2,name:'Switch A',kind:'switch',primary_address:'192.0.2.1',backup_address:null}
@@ -42,6 +42,37 @@ function chooseFile(target:{element:HTMLInputElement}|HTMLInputElement,file:File
   Object.defineProperty(input,'files',{configurable:true,value:{item:(index:number)=>index===0?file:null}})
   return input.dispatchEvent(new Event('change'))
 }
+it.each(['saved','started','cancelled','failed'] as const)('downloads an exact blank XLSX template on click and reports %s truthfully',async status=>{
+  const wrapper=await open()
+  expect(m.download).not.toHaveBeenCalled()
+  m.download.mockResolvedValueOnce({status})
+  await wrapper.get('[data-testid="batch-import-template"]').trigger('click');await flushPromises()
+  expect(m.download).toHaveBeenCalledExactlyOnceWith({
+    apiPath:'/api/v2/integer/catalog/devices/batch-create/template',query:{site_id:'8',requested_launch_id:m.scope.launchId},
+    suggestedName:'NetConsole-V2-设备导入模板.xlsx',filters:[{name:'Excel 工作簿',extensions:['xlsx']}],
+  })
+  expect(wrapper.text().includes('空白 Excel 模板已保存。')).toBe(status==='saved')
+  expect(wrapper.text().includes('浏览器已开始下载空白 Excel 模板。')).toBe(status==='started')
+  expect(wrapper.text().includes('模板未保存，请重试。')).toBe(status==='failed')
+  expect(m.preview).not.toHaveBeenCalled();expect(m.create).not.toHaveBeenCalled();expect(m.workbook).not.toHaveBeenCalled()
+  expect(wrapper.get<HTMLTextAreaElement>('[data-testid="batch-import-text"]').element.value).toBe(text)
+  wrapper.unmount()
+})
+it.each(['closed','site','launch','unmounted'] as const)('prevents duplicate template saves and ignores completion after %s',async change=>{
+  const wrapper=await open()
+  let finish!:(value:{status:string})=>void
+  m.download.mockReturnValueOnce(new Promise(resolve=>{finish=resolve}))
+  await wrapper.get('[data-testid="batch-import-template"]').trigger('click');await flushPromises()
+  await wrapper.get('[data-testid="batch-import-template"]').trigger('click');await flushPromises()
+  expect(m.download).toHaveBeenCalledTimes(1)
+  if(change==='closed')await wrapper.setProps({modelValue:false})
+  else if(change==='site')await wrapper.setProps({expectedSiteId:'9'})
+  else if(change==='launch')await wrapper.setProps({expectedLaunchId:'b'.repeat(32)})
+  else wrapper.unmount()
+  finish({status:'saved'});await flushPromises()
+  expect(wrapper.text()).not.toContain('空白 Excel 模板已保存。')
+  if(change!=='unmounted')wrapper.unmount()
+})
 it('clears picker on cancel and accepts the same xlsx again before native enrollment',async()=>{
   const w=await open()
   const input=w.get<HTMLInputElement>('[data-testid="batch-import-file"]')
