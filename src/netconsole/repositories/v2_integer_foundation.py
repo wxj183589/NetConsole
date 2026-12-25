@@ -1479,19 +1479,21 @@ class IntegerSite:
 
     def add_managed_device_address(self, device_id: int, name: str, *, kind: str,
                                    org_id: int | None, primary_address: str | None,
-                                   backup_address: str | None, expected_role: str | None = None) -> int:
+                                   backup_address: str | None, expected_role: str | None = None,
+                                   expected_metadata: tuple[str, str, int | None] | None = None) -> int:
         """Add one missing role; preserve every existing address ID and literal."""
         expected_roles = None if expected_role is None else frozenset({expected_role})
         return self.add_managed_device_addresses(
             device_id, name, kind=kind, org_id=org_id,
             primary_address=primary_address, backup_address=backup_address,
-            expected_roles=expected_roles,
+            expected_roles=expected_roles, expected_metadata=expected_metadata,
         )
 
     def add_managed_device_addresses(self, device_id: int, name: str, *, kind: str,
                                      org_id: int | None, primary_address: str | None,
                                      backup_address: str | None,
-                                     expected_roles: frozenset[str] | None = None) -> int:
+                                     expected_roles: frozenset[str] | None = None,
+                                     expected_metadata: tuple[str, str, int | None] | None = None) -> int:
         """Add the exact missing management roles in one native transaction."""
 
         device_id = require_id(device_id)
@@ -1509,6 +1511,10 @@ class IntegerSite:
             connection.execute("BEGIN IMMEDIATE")
             if self._require_current_device(connection, device_id) != kind:
                 raise ValueError("ordinary device edits cannot change device type")
+            if expected_metadata is not None and connection.execute(
+                "SELECT name,kind,org_id FROM devices WHERE device_id=?", (device_id,),
+            ).fetchone() != expected_metadata:
+                raise DeviceEditConflict("device metadata changed; refresh before editing")
             if org_id is not None and connection.execute(
                 "SELECT 1 FROM organizations WHERE org_id=?", (org_id,),
             ).fetchone() is None:
