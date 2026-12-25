@@ -1,5 +1,6 @@
 import asyncio
 import gzip
+from datetime import datetime
 from hashlib import sha256
 from types import SimpleNamespace
 
@@ -10,8 +11,9 @@ import pytest
 from netconsole.application.rail_transit import v2_local_mesh_log as mesh
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
 from netconsole.backend.v2_local_mesh_log import LOCAL_MESH_INSPECT_PATH, install_local_mesh_log_inspection
+from netconsole.core.mr_collect.parser.online_mr_parser import parse_mesh_link_text
 from netconsole.models.mesh_log_models import PAIRED_METRICS
-from netconsole.parsers.mesh_log_parser import inspect_mesh_log_bytes
+from netconsole.parsers.mesh_log_parser import MeshLogParser, inspect_mesh_log_bytes
 
 _SCOPE = {"site_id": "41", "requested_launch_id": "a" * 32, "format": "text"}
 _HEADERS = {"X-NetConsole-Session": "synthetic", "Content-Type": "application/octet-stream"}
@@ -82,6 +84,35 @@ def test_preview_omits_partial_lines_but_hashes_all_bytes(app, monkeypatch):
     assert result["preview"].encode() == (_CLOCK + _ACTIVE).replace(b"\r\n", b"\n")
     assert result["raw_sha256"] == sha256(raw).hexdigest()
     assert result["preview_observation_count"] == 1
+
+
+@pytest.mark.parametrize("invalid_clock", [b"[1] 2025-02-30 10:12:33.579 (4)\r\n", b"[1] 2025/12/03 25:12:33.579 (4)\r\n"])
+def test_invalid_clock_disqualifies_only_its_observations(app, tmp_path, invalid_clock):
+    next_clock = b"[1] 2025/12/03 10:12:34.579 (5)\r\n"
+    text = _CLOCK + _ACTIVE + invalid_clock + _STANDBY + next_clock + _STANDBY
+    original = datetime(2025, 12, 3, 10, 12, 33, 579000)
+    recovered = datetime(2025, 12, 3, 10, 12, 34, 579000)
+    expected = [(2, original, "3"), (6, recovered, "5")]
+
+    response = _post(app, text)
+    assert response.status_code == 200
+    result = response.json()
+    assert "Standy" in result["preview"]
+    assert [(row["line"], row["sample_time"]) for row in result["observations"]] == [
+        (2, original.isoformat()), (6, recovered.isoformat()),
+    ]
+
+    path = tmp_path / "broken-clock-meshlog.log"
+    path.write_bytes(text)
+    _, offline, issues = MeshLogParser().parse_file(path)
+    assert [(row.source_line_number, row.sample_time, row.timestamp_tag) for row in offline] == expected
+    assert (3, "时间格式异常") in {(issue.line_number, issue.issue_type) for issue in issues}
+    assert (4, "缺少采样时间") in {(issue.line_number, issue.issue_type) for issue in issues}
+
+    online, state, message = parse_mesh_link_text(text.decode(), datetime(2025, 12, 3))
+    assert [(row.source_line_number, row.sample_time, row.timestamp_tag) for row in online] == expected
+    assert state == "PARTIAL"
+    assert "采样时间格式异常" in message
 
 
 def test_readable_log_without_observations_is_separate_from_corrupt_input(app):

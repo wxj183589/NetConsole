@@ -508,7 +508,8 @@ def parse_mesh_link_table(
                 current_sample_time = _parse_sample_time(ts_match.group("date"), ts_match.group("time"))
                 current_tag = ts_match.group("tag")
             except ValueError:
-                issues.append(ParseIssue(str(path), line_number, "鏃堕棿鏍煎紡寮傚父", "閲囨牱鏃堕棿鏍煎紡寮傚父", raw_line))
+                current_radio = current_sample_time = current_tag = None
+                issues.append(ParseIssue(str(path), line_number, "时间格式异常", "采样时间格式异常", raw_line))
             continue
         if not stripped.startswith("["):
             continue
