@@ -2664,7 +2664,12 @@ def test_catalog_child_mesh_machine_return_schema_roundtrip(request,tmp_path,mon
     assert not duplicate.imported and duplicate.task_bindings==imported.task_bindings
 
 
-@pytest.mark.parametrize("stage",["normal","before_raw","after_facts","after_ledger","normal_zte"])
+@pytest.mark.parametrize("stage",[
+    "normal","before_raw","after_facts","after_ledger","normal_zte",
+    "equal","equal_zte","equal_zero","tamper_current","tamper_raw","missing_raw",
+    "tamper_receipt","missing_receipt","tamper_ledger","tamper_history_source",
+    "tamper_current_source","tamper_task_outcome","tamper_current_time",
+])
 def test_private_runtime_lldp_return_reopens_peer_current(monkeypatch,tmp_path,enrolled,stage):
     from io import StringIO
     from types import SimpleNamespace
@@ -2686,7 +2691,10 @@ def test_private_runtime_lldp_return_reopens_peer_current(monkeypatch,tmp_path,e
     source,generation=selected.source_id,selected.generation_id
     payload=(b"<TEST-SW>display lldp neighbor-information list\r\nLocal Interface    Neighbor Sysname    Neighbor Interface    Management Address\r\n"
              b"GE1/0/1            NEIGHBOR            GE1/0/2               192.0.2.20\r\n<TEST-SW>\r\n")
-    vendor = "ZTE" if stage == "normal_zte" else "H3C"
+    expected_count=0 if stage=="equal_zero" else 1
+    if not expected_count:
+        payload=payload.replace(b"GE1/0/1            NEIGHBOR            GE1/0/2               192.0.2.20\r\n",b"")
+    vendor = "ZTE" if stage.endswith("zte") else "H3C"
     if vendor == "ZTE":
         from test_v2_persistent_switch_ports import _zte_outputs
         from netconsole.application.rail_transit import v2_persistent_switch_lldp as zte_lldp
@@ -2695,7 +2703,9 @@ def test_private_runtime_lldp_return_reopens_peer_current(monkeypatch,tmp_path,e
         for command in zte_lldp._ZTE_LLDP_COMMANDS[1:]:
             selected[command] = command + "\n" + selected[command] + "ZXR10#\n"
         payload = zte_lldp._zte_lldp_payload(selected)
-    fixture,receipt=_native_lldp_return_fixture(site,source,generation,new_device,new_device,100,110,payload,native_path_ids=True,vendor=vendor)
+    stamp=99 if stage=="tamper_current_time" else 100
+    terminal=110 if stage in {"normal","before_raw","after_facts","after_ledger","normal_zte"} else 100
+    fixture,receipt=_native_lldp_return_fixture(site,source,generation,new_device,new_device,stamp,terminal,payload,native_path_ids=True,vendor=vendor)
     exchange=tmp_path/"lldp-exchange";exchange.mkdir()
     with pin(sender.enrollment.root) as root:
         destination=SimpleNamespace(canonical_root=exchange,api=root.api,acl=root.acl,volume_id=root.volume_id,file_id="f"*32)
@@ -2783,7 +2793,7 @@ def test_private_runtime_lldp_return_reopens_peer_current(monkeypatch,tmp_path,e
                 assert tuple(db.iterdump())==original_state
         assert action(receiver,"import-lldp-transfer")=="imported"
         assert not marker.exists() and ledger_path.read_bytes()==ledger_before
-    elif stage not in {"normal","normal_zte"}:
+    elif stage in {"before_raw","after_facts"}:
         helper="_write_raw" if stage=="before_raw" else "finish_collection_task"
         original=getattr(transfer,helper)
         def fail(*_a,**_k):
@@ -2821,9 +2831,9 @@ def test_private_runtime_lldp_return_reopens_peer_current(monkeypatch,tmp_path,e
         address=_address_id(recipient,target,"BACKUP","192.0.2.78")
         item,=read_collection_history(site,operation="SWITCH_LLDP",device_id=target,address_id=address)
         bound,data,wrapper=read_collection_raw_evidence(site,item.task_id)
-        assert data==payload and json.loads(wrapper)["source_receipt"].encode()==receipt and bound.fact_count==1
+        assert data==payload and json.loads(wrapper)["source_receipt"].encode()==receipt and bound.fact_count==expected_count
         current=read_switch_lldp_current(site,device_id=target,address_id=address,limit=100,cursor=None)
-        assert current["observed_at_ns"]=="100" and len(current["items"])==1
+        assert current["observed_at_ns"]==str(stamp) and len(current["items"])==expected_count
     from fastapi.testclient import TestClient
     from netconsole.backend import v2_persistent_catalog as catalog
     from netconsole.backend.v2_product_runtime_switch_lldp import ProductRuntimeSwitchLldpCoordinator
@@ -2840,8 +2850,46 @@ def test_private_runtime_lldp_return_reopens_peer_current(monkeypatch,tmp_path,e
         assert client.get(url,params=params).status_code==401
         result=client.get(url,params=params,headers={"x-netconsole-session":token})
         assert result.status_code==200,result.text
-        assert result.json()["items"]==current["items"] and result.json()["observed_at_ns"]=="100"
-        _assert_resource_peer_history(client,host,target,address,"SWITCH_LLDP",100,110,payload,"ORIGINAL_RECEIPT_REPARSED_AND_TASK_INDEX",source)
+        assert result.json()["items"]==current["items"] and result.json()["observed_at_ns"]==str(stamp)
+        _assert_resource_peer_history(client,host,target,address,"SWITCH_LLDP",stamp,terminal,payload,"ORIGINAL_RECEIPT_REPARSED_AND_TASK_INDEX",source,expected_count=expected_count)
+        if stage.startswith(("tamper_","missing_")):
+            from contextlib import ExitStack
+            headers={"x-netconsole-session":token}
+            with ExitStack() as restore:
+                if stage in {"tamper_raw","missing_raw","tamper_receipt","missing_receipt","tamper_ledger"}:
+                    changed=recipient.directory/"raw"/item.raw_locator
+                    if stage in {"tamper_receipt","missing_receipt"}:
+                        changed=changed.with_suffix(".receipt")
+                    elif stage=="tamper_ledger":
+                        changed=transfer._ledger_path(recipient)
+                    original=changed.read_bytes()
+                    restore.callback(changed.write_bytes,original)
+                    if stage.startswith("missing_"):
+                        changed.unlink()
+                    else:
+                        changed.write_bytes(original+b"tampered")
+                else:
+                    domain,table,column,value,key,identity={
+                        "tamper_current_time":("dynamic","switch_lldp_current","observed_at_ns",terminal,"device_id",target),
+                        "tamper_current":("dynamic","switch_lldp_current","neighbors_json","[]","device_id",target),
+                        "tamper_history_source":("history","collection_history_index","source_id",source+1,"task_id",item.task_id),
+                        "tamper_current_source":("dynamic","switch_lldp_current","source_id",source+1,"device_id",target),
+                        "tamper_task_outcome":("tasks","collection_admissions","outcome","FAILED","task_id",item.task_id),
+                    }[stage]
+                    def restore_column(domain,table,column,original):
+                        with closing(recipient._open(domain,writable=True)) as db,db:
+                            db.execute(f"UPDATE {table} SET {column}=? WHERE {key}=?",(original,identity))
+                    with closing(recipient._open(domain,writable=True)) as db,db:
+                        original=db.execute(f"SELECT {column} FROM {table} WHERE {key}=?",(identity,)).fetchone()[0]
+                        db.execute(f"UPDATE {table} SET {column}=? WHERE {key}=?",(value,identity))
+                    restore.callback(restore_column,domain,table,column,original)
+                invalid=client.get(url,params=params,headers=headers)
+                if stage=="tamper_current_source":
+                    assert invalid.status_code==200 and invalid.json()["status"]=="absent" and invalid.json()["items"]==[]
+                else:
+                    assert invalid.status_code==503,invalid.text
+                    assert "items" not in invalid.json()
+            assert client.get(url,params=params,headers=headers).json()==result.json()
 
 
 
