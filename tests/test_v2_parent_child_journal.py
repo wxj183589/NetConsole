@@ -1,0 +1,337 @@
+from contextlib import closing
+from dataclasses import replace
+import sqlite3
+from threading import Event
+
+import pytest
+
+from netconsole.application.rail_transit.v2_frozen_static_scope import capture_frozen_static_scope
+from netconsole.repositories import v2_integer_foundation as foundation
+from netconsole.repositories.v2_parent_child_journal import (
+    ParentChildIdentity,
+    admit_parent_child_attempt,
+    bind_child_attempt,
+    create_parent_journal,
+    finish_child_attempt,
+    read_parent_children,
+    read_unfinished_parent_journals_page,
+    request_parent_cancel,
+    resolve_child_drain,
+)
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    admit_collection_task, confirm_collection_drain, finish_collection_task, transition_collection_task,
+)
+
+
+@pytest.fixture
+def parent_site(tmp_path, monkeypatch):
+    for key, value in (
+        ("NETCONSOLE_RUNTIME_MODE", "test"),
+        ("NETCONSOLE_STORAGE_MODE", "isolated_test"),
+        ("NETCONSOLE_COLLECTION_MODE", "disabled"),
+        ("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0"),
+    ):
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(foundation, "test_data_root_base", lambda: tmp_path)
+    root = tmp_path / "_runs" / "b-033" / "fixture"
+    root.mkdir(parents=True)
+    site = foundation.initialize_integer_site(root, 733)
+    device_id = site.register_device("SW-1", kind="switch")
+    address_id = site.register_management_address(device_id, "PRIMARY", "192.0.2.33")
+    return site, device_id, address_id
+
+
+def test_parent_and_complete_children_are_persisted_idempotently(parent_site):
+    integer_site, device_id, address_id = parent_site
+    scope = capture_frozen_static_scope(integer_site)
+    view = _ReadOnlySite(integer_site.directory, integer_site.site_id, Event())
+    children = [ParentChildIdentity("SWITCH_LLDP", device_id, device_id, None, address_id, "PRIMARY")]
+    parent = create_parent_journal(
+        view, operation="TRACKSIDE_AP_UPDATE_ALL", idempotency_key="a" * 32,
+        scope=scope, children=children, created_at_ns=100,
+    )
+    retry = create_parent_journal(
+        view, operation="TRACKSIDE_AP_UPDATE_ALL", idempotency_key="a" * 32,
+        scope=scope, children=children, created_at_ns=101,
+    )
+
+    assert retry == parent
+    assert parent.revision == 0 and parent.aggregate_state == "PENDING"
+    assert parent.restore_scope() == scope
+    assert read_parent_children(view, parent.parent_task_id)[0].identity == children[0]
+    assert [item.parent_task_id for item in read_unfinished_parent_journals_page(view)] == [parent.parent_task_id]
+
+
+def test_parent_idempotency_rejects_changed_child_set_and_cancel_is_cas(parent_site):
+    integer_site, device_id, address_id = parent_site
+    scope = capture_frozen_static_scope(integer_site)
+    view = _ReadOnlySite(integer_site.directory, integer_site.site_id, Event())
+    parent = create_parent_journal(
+        view, operation="TRACKSIDE_AP_UPDATE_ALL", idempotency_key="b" * 32,
+        scope=scope,
+        children=[ParentChildIdentity("SWITCH_LLDP", device_id, device_id, None, address_id, "PRIMARY")],
+        created_at_ns=200,
+    )
+    with pytest.raises(ValueError, match="different parent request"):
+        create_parent_journal(
+            view, operation="FIT_AP_OPTICAL", idempotency_key="b" * 32,
+            scope=scope,
+            children=[ParentChildIdentity("SWITCH_LLDP", device_id, device_id, None, address_id, "PRIMARY")],
+            created_at_ns=201,
+        )
+    cancelled = request_parent_cancel(view, parent.parent_task_id, expected_revision=0)
+    assert cancelled.cancel_intent is True and cancelled.revision == 1
+    assert request_parent_cancel(view, parent.parent_task_id, expected_revision=1) == cancelled
+    with pytest.raises(RuntimeError, match="revision conflict"):
+        request_parent_cancel(view, parent.parent_task_id, expected_revision=0)
+
+
+def test_child_address_must_match_frozen_scope_and_ac_identity_is_explicit(parent_site):
+    integer_site, device_id, address_id = parent_site
+    scope = capture_frozen_static_scope(integer_site)
+    view = _ReadOnlySite(integer_site.directory, integer_site.site_id, Event())
+    with pytest.raises(ValueError, match="frozen target address"):
+        create_parent_journal(
+            view, operation="TRACKSIDE_AP_UPDATE_ALL", idempotency_key="c" * 32,
+            scope=scope,
+            children=[ParentChildIdentity("SWITCH_LLDP", device_id, device_id, None, address_id + 1, "PRIMARY")],
+        )
+    with pytest.raises(ValueError, match="outside the frozen membership"):
+        create_parent_journal(
+            view, operation="TRACKSIDE_AP_UPDATE_ALL", idempotency_key="d" * 32,
+            scope=scope,
+            children=[ParentChildIdentity("AC_FIT_AP_RESOURCES", device_id + 10, device_id + 20, None, address_id, "PRIMARY")],
+        )
+
+
+def test_recovery_matches_owner_address_and_terminal_receipt(parent_site):
+    integer_site, device_id, address_id = parent_site
+    scope = capture_frozen_static_scope(integer_site)
+    view = _ReadOnlySite(integer_site.directory, integer_site.site_id, Event())
+    parent = create_parent_journal(
+        view, operation="TRACKSIDE_AP_UPDATE_ALL", idempotency_key="e" * 32, scope=scope,
+        children=[ParentChildIdentity("SWITCH_LLDP", device_id, device_id, None, address_id, "PRIMARY")],
+    )
+    child = read_parent_children(view, parent.parent_task_id)[0]
+    for target_address in (address_id + 1, address_id):
+        owner = admit_collection_task(
+            view, operation="SWITCH_LLDP", session_id=None, source_id=2, generation_id=3,
+            device_id=device_id, address_id=target_address, role="PRIMARY",
+        )
+        owner_identity = dict(
+            owner_task_id=owner.task_id, owner_session_id=owner.session_id,
+            source_id=owner.source_id, generation_id=owner.generation_id,
+        )
+        if target_address != address_id:
+            with pytest.raises(ValueError, match="differs from frozen child"):
+                bind_child_attempt(view, parent.parent_task_id, child.child_ref, expected_revision=0, **owner_identity)
+            continue
+        assert bind_child_attempt(view, parent.parent_task_id, child.child_ref, expected_revision=0, **owner_identity) == 1
+        assert bind_child_attempt(view, parent.parent_task_id, child.child_ref, expected_revision=1, **owner_identity) == 1
+
+    restarted = _ReadOnlySite(integer_site.directory, integer_site.site_id, Event())
+    recovered_parent, = read_unfinished_parent_journals_page(restarted)
+    recovered_child, = read_parent_children(restarted, recovered_parent.parent_task_id)
+    assert recovered_parent.restore_scope() == scope
+    assert recovered_parent.revision == 1
+    assert recovered_child.latest_attempt.owner_session_id == owner.session_id
+    transition_collection_task(view, owner, expected="ADMITTED", state="DISPATCH_CLAIMED")
+    transition_collection_task(view, owner, expected="DISPATCH_CLAIMED", state="RUNNING")
+    receipt = dict(
+        outcome="OBSERVED", fact_count=1, raw_receipt_sha256="a" * 64,
+        receipt_refs=[{"kind": "raw_receipt", "id": "c" * 32, "sha256": "a" * 64}],
+    )
+    with pytest.raises(ValueError, match="differs from exact owner"):
+        finish_child_attempt(restarted, parent.parent_task_id, child.child_ref, 1, expected_revision=1, **receipt)
+    finish_collection_task(
+        view, owner, outcome="OBSERVED", fact_count=1, raw_receipt_sha256="a" * 64,
+        raw_file_id="b" * 32, receipt_file_id="c" * 32, raw_locator="switch_lldp/1.raw",
+    )
+    finished = finish_child_attempt(restarted, parent.parent_task_id, child.child_ref, 1, expected_revision=1, **receipt)
+    assert finished.aggregate_state == "SUCCEEDED"
+    assert read_unfinished_parent_journals_page(restarted) == ()
+    assert read_parent_children(restarted, parent.parent_task_id)[0].latest_attempt.fact_count == 1
+
+
+def test_atomic_parent_child_admission_persists_exact_owner_and_revision(parent_site):
+    integer_site, device_id, address_id = parent_site
+    scope = capture_frozen_static_scope(integer_site)
+    view = _ReadOnlySite(integer_site.directory, integer_site.site_id, Event())
+    parent = create_parent_journal(
+        view, operation="TRACKSIDE_AP_UPDATE_ALL", idempotency_key="2" * 32, scope=scope,
+        children=[ParentChildIdentity("SWITCH_LLDP", device_id, device_id, None, address_id, "PRIMARY")],
+    )
+    child, = read_parent_children(view, parent.parent_task_id)
+
+    bound = admit_parent_child_attempt(
+        view, parent.parent_task_id, child.child_ref, expected_revision=0,
+        source_id=2, generation_id=3, admitted_at_ns=20, started_at_ns=21,
+    )
+
+    assert bound.child_ref == child.child_ref
+    assert bound.attempt_number == 1 and bound.parent_revision == 1
+    assert bound.admission.site_id == integer_site.site_id
+    assert bound.admission.operation == "SWITCH_LLDP"
+    assert (bound.admission.source_id, bound.admission.generation_id) == (2, 3)
+    assert (bound.admission.device_id, bound.admission.address_id, bound.admission.role) == (device_id, address_id, "PRIMARY")
+    assert bound.admission.task_id > 0 and bound.admission.session_id > 0
+    assert read_parent_children(view, parent.parent_task_id)[0].latest_attempt.owner_task_id == bound.admission.task_id
+
+    restarted = _ReadOnlySite(integer_site.directory, integer_site.site_id, Event())
+    recovered_parent, = read_unfinished_parent_journals_page(restarted)
+    recovered_child, = read_parent_children(restarted, parent.parent_task_id)
+    assert recovered_parent.revision == bound.parent_revision
+    assert recovered_child.latest_attempt.owner_session_id == bound.admission.session_id
+    assert recovered_child.latest_attempt.source_id == bound.admission.source_id
+    assert recovered_child.latest_attempt.generation_id == bound.admission.generation_id
+    with closing(sqlite3.connect(integer_site.directory / "tasks.sqlite3")) as db:
+        assert db.execute("SELECT state FROM tasks WHERE task_id=?", (bound.admission.task_id,)).fetchone() == ("ADMITTED",)
+        assert db.execute("SELECT COUNT(*) FROM collection_admissions WHERE task_id=?", (bound.admission.task_id,)).fetchone() == (1,)
+
+
+@pytest.mark.parametrize("failure", ["revision", "cancelled", "child"])
+def test_atomic_parent_child_admission_rejects_without_owner_rows(parent_site, failure):
+    integer_site, device_id, address_id = parent_site
+    scope = capture_frozen_static_scope(integer_site)
+    view = _ReadOnlySite(integer_site.directory, integer_site.site_id, Event())
+    parent = create_parent_journal(
+        view, operation="TRACKSIDE_AP_UPDATE_ALL", idempotency_key="3" * 32, scope=scope,
+        children=[ParentChildIdentity("SWITCH_LLDP", device_id, device_id, None, address_id, "PRIMARY")],
+    )
+    child, = read_parent_children(view, parent.parent_task_id)
+    if failure == "cancelled":
+        request_parent_cancel(view, parent.parent_task_id, expected_revision=0)
+    expected_revision = 99 if failure == "revision" else 0 if failure == "cancelled" else 0
+    child_ref = "f" * 64 if failure == "child" else child.child_ref
+
+    with pytest.raises((RuntimeError, KeyError)):
+        admit_parent_child_attempt(
+            view, parent.parent_task_id, child_ref, expected_revision=expected_revision,
+            source_id=2, generation_id=3, admitted_at_ns=30, started_at_ns=31,
+        )
+    with closing(sqlite3.connect(integer_site.directory / "tasks.sqlite3")) as db:
+        assert db.execute("SELECT COUNT(*) FROM collection_admissions").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM parent_child_attempts").fetchone() == (0,)
+
+
+def test_atomic_parent_child_admission_rolls_back_owner_if_attempt_insert_fails(parent_site, monkeypatch):
+    import netconsole.repositories.v2_parent_child_journal as journal
+
+    integer_site, device_id, address_id = parent_site
+    scope = capture_frozen_static_scope(integer_site)
+    view = _ReadOnlySite(integer_site.directory, integer_site.site_id, Event())
+    parent = create_parent_journal(
+        view, operation="TRACKSIDE_AP_UPDATE_ALL", idempotency_key="4" * 32, scope=scope,
+        children=[ParentChildIdentity("SWITCH_LLDP", device_id, device_id, None, address_id, "PRIMARY")],
+    )
+    child, = read_parent_children(view, parent.parent_task_id)
+    insert = journal._insert_collection_admission
+
+    def insert_then_fail(*args, **kwargs):
+        insert(*args, **kwargs)
+        raise sqlite3.IntegrityError("injected child-attempt failure")
+
+    monkeypatch.setattr(journal, "_insert_collection_admission", insert_then_fail)
+    with pytest.raises(sqlite3.IntegrityError, match="injected child-attempt failure"):
+        admit_parent_child_attempt(
+            view, parent.parent_task_id, child.child_ref, expected_revision=0,
+            source_id=2, generation_id=3, admitted_at_ns=40, started_at_ns=41,
+        )
+    with closing(sqlite3.connect(integer_site.directory / "tasks.sqlite3")) as db:
+        assert db.execute("SELECT COUNT(*) FROM collection_admissions").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM sessions").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM parent_child_attempts").fetchone() == (0,)
+        assert db.execute("SELECT revision,aggregate_state FROM parent_task_journals WHERE parent_task_id=?", (parent.parent_task_id,)).fetchone() == (0, "PENDING")
+
+
+def test_atomic_parent_child_admission_advances_revision_for_each_child(parent_site):
+    integer_site, device_id, address_id = parent_site
+    second_device = integer_site.register_device("SW-2", kind="switch")
+    second_address = integer_site.register_management_address(second_device, "PRIMARY", "192.0.2.34")
+    scope = capture_frozen_static_scope(integer_site)
+    view = _ReadOnlySite(integer_site.directory, integer_site.site_id, Event())
+    parent = create_parent_journal(
+        view, operation="TRACKSIDE_AP_UPDATE_ALL", idempotency_key="5" * 32, scope=scope,
+        children=[
+            ParentChildIdentity("SWITCH_LLDP", device_id, device_id, None, address_id, "PRIMARY"),
+            ParentChildIdentity("SWITCH_LLDP", second_device, second_device, None, second_address, "PRIMARY"),
+        ],
+    )
+    children = read_parent_children(view, parent.parent_task_id)
+    first = admit_parent_child_attempt(
+        view, parent.parent_task_id, children[0].child_ref, expected_revision=0,
+        source_id=2, generation_id=3, admitted_at_ns=50, started_at_ns=51,
+    )
+    second = admit_parent_child_attempt(
+        view, parent.parent_task_id, children[1].child_ref, expected_revision=first.parent_revision,
+        source_id=2, generation_id=3, admitted_at_ns=52, started_at_ns=53,
+    )
+
+    assert (first.parent_revision, second.parent_revision) == (1, 2)
+    assert {item.latest_attempt.owner_task_id for item in read_parent_children(view, parent.parent_task_id)} == {
+        first.admission.task_id, second.admission.task_id,
+    }
+
+
+def test_unconfirmed_drain_stays_recoverable_until_exact_owner_resolves(parent_site):
+    integer_site, device_id, address_id = parent_site
+    scope = capture_frozen_static_scope(integer_site)
+    view = _ReadOnlySite(integer_site.directory, integer_site.site_id, Event())
+    parent = create_parent_journal(
+        view, operation="TRACKSIDE_AP_UPDATE_ALL", idempotency_key="1" * 32, scope=scope,
+        children=[ParentChildIdentity("SWITCH_LLDP", device_id, device_id, None, address_id, "PRIMARY")],
+    )
+    child, = read_parent_children(view, parent.parent_task_id)
+    owner = admit_collection_task(
+        view, operation="SWITCH_LLDP", session_id=None, source_id=2, generation_id=3,
+        device_id=device_id, address_id=address_id, role="PRIMARY", admitted_at_ns=5,
+    )
+    assert bind_child_attempt(
+        view, parent.parent_task_id, child.child_ref, expected_revision=0,
+        owner_task_id=owner.task_id, owner_session_id=owner.session_id,
+        source_id=2, generation_id=3, started_at_ns=6,
+    ) == 1
+    transition_collection_task(view, owner, expected="ADMITTED", state="DISPATCH_CLAIMED")
+    transition_collection_task(view, owner, expected="DISPATCH_CLAIMED", state="RUNNING")
+    finish_collection_task(view, owner, outcome="DRAIN_UNCONFIRMED", error_code="HOST_CLOSE_UNCONFIRMED", observed_at_ns=20)
+    unconfirmed = finish_child_attempt(
+        view, parent.parent_task_id, child.child_ref, 1, expected_revision=1,
+        outcome="DRAIN_UNCONFIRMED", fact_count=None, raw_receipt_sha256=None, receipt_refs=[], completed_at_ns=21,
+    )
+    assert unconfirmed.aggregate_state == "RUNNING"
+    assert read_unfinished_parent_journals_page(view) == (unconfirmed,)
+    with pytest.raises(ValueError, match="not durably resolved"):
+        resolve_child_drain(view, parent.parent_task_id, child.child_ref, 1, expected_revision=2)
+    confirm_collection_drain(view, owner, confirmed_at_ns=25)
+    resolved = resolve_child_drain(view, parent.parent_task_id, child.child_ref, 1, expected_revision=2, completed_at_ns=26)
+    assert resolved.aggregate_state == "FAILED" and resolved.revision == 3
+    assert read_unfinished_parent_journals_page(view) == ()
+
+
+def test_legacy_recovery_is_read_only_and_first_creation_is_atomic(parent_site):
+    integer_site, device_id, address_id = parent_site
+    scope = capture_frozen_static_scope(integer_site)
+    view = _ReadOnlySite(integer_site.directory, integer_site.site_id, Event())
+    path = integer_site.directory / "tasks.sqlite3"
+    with closing(sqlite3.connect(path)) as db, db:
+        for table in ("parent_child_attempts", "parent_child_journals", "parent_task_journals"):
+            db.execute(f"DROP TABLE {table}")
+        db.execute("INSERT INTO tasks(state) VALUES ('RUNNING')")
+    before = path.read_bytes()
+    assert read_unfinished_parent_journals_page(view) == ()
+    assert path.read_bytes() == before
+    identity = ParentChildIdentity("SWITCH_LLDP", device_id, device_id, None, address_id, "PRIMARY")
+    with pytest.raises(sqlite3.IntegrityError):
+        create_parent_journal(
+            view, operation="TRACKSIDE_AP_UPDATE_ALL", idempotency_key="f" * 32,
+            scope=scope, children=[identity, replace(identity, child_kind="X" * 81)],
+        )
+    assert path.read_bytes() == before
+    created = create_parent_journal(
+        view, operation="TRACKSIDE_AP_UPDATE_ALL", idempotency_key="f" * 32, scope=scope, children=[identity],
+    )
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT state FROM tasks WHERE task_id=1").fetchone() == ("RUNNING",)
+    assert [journal.parent_task_id for journal in read_unfinished_parent_journals_page(view)] == [created.parent_task_id]
+
