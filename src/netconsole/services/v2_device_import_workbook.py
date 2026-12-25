@@ -72,8 +72,12 @@ def read_device_workbook(
             output = StringIO(newline="")
             writer = csv.writer(output, delimiter="\t", lineterminator="\n")
             column_order: tuple[int, ...] = ()
+            last_content_position = 0
             for line, cells in enumerate(sheet.iter_rows(), 1):
+                has_content = any(cell.value is not None for cell in cells)
                 if line > 101:
+                    if not has_content:
+                        continue
                     raise ValueError("工作表只允许表头和最多 100 行数据")
                 if any(cell.value is not None for cell in cells[4:]):
                     raise ValueError(f"第 {line} 行只能填写四列")
@@ -93,9 +97,11 @@ def read_device_workbook(
                         raise ValueError("第 1 行必须各填写一次标准表头：名称、类型、主地址、备用地址")
                     column_order = tuple(values.index(header) for header in _HEADERS)
                 writer.writerow(values[index] for index in column_order)
+                if has_content:
+                    last_content_position = output.tell()
                 if output.tell() > 65536:
                     raise ValueError("表格超过 64 KiB，请分批")
-            text = output.getvalue()
+            text = output.getvalue()[:last_content_position]
             if not text or len(text.encode("utf-8")) > 65536:
                 raise ValueError("工作表为空或超过 64 KiB")
             return list(visible), text, tuple("ABCD"[index] for index in column_order)
