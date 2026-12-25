@@ -72,6 +72,7 @@ const platformMocks = vi.hoisted(() => ({
   v2RuntimeCollectionOperations: [] as Array<'fit-ap'>,
   v2LocalSshConfiguration:false,
   requestV2NativeCollection: vi.fn(),
+  recoverV2NativeCollection: vi.fn(),
   v2OpticalBatch: false, startV2OpticalBatch: vi.fn(), startOpticalBatch: vi.fn(), getOpticalBatch: vi.fn(), stopOpticalBatch: vi.fn(),
 }))
 const confirmMocks = vi.hoisted(() => ({
@@ -123,6 +124,7 @@ vi.mock('../../platform/runtime', () => ({
     openExternalUrl: platformMocks.openExternalUrl,
     writeClipboardText: platformMocks.writeClipboardText,
     requestV2NativeCollection: platformMocks.requestV2NativeCollection,
+    recoverV2NativeCollection: platformMocks.recoverV2NativeCollection,
     startV2OpticalBatch: platformMocks.startV2OpticalBatch,
   }),
 }))
@@ -1327,6 +1329,72 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(nativeApi.getTracksideApBusinessPage.mock.calls.length).toBe(beforeRows)
     expect(nativeApi.getFitApOpticalPage.mock.calls.length).toBe(beforeOptical)
     expect(wrapper.text()).not.toContain('已重新读取当前光衰事实')
+    wrapper.unmount()
+  })
+
+  it.each(['unconfirmed', 'rejected'] as const)('blocks retry of a single AP optical task after an %s outcome until exact drain is confirmed', async outcome => {
+    const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
+    const row: NativeRow = {
+      fit_ap_id: '9007199254740995', ac_id: 3, planning_state: 'not_recorded',
+      switch_device_id: null, switch_address_id: null, association_state: 'unavailable', ap_optical_state: 'unavailable',
+      lldp_observed_at_ns: null, ap_optical_observed_at_ns: null, site: 'TEST station', device_name: null,
+      switch_vendor: null, interface_name: null, link_status: null, ap_mac: null, ap_name: 'Uncertain AP',
+      switch_rx_power: null, switch_optical_status: null, ap_rx_power: null, ap_optical_status: null, updated_at: null,
+    }
+    const address = { address_id: '9007199254740998', role: 'PRIMARY', address: '192.0.2.12' }
+    nativeApi.getTracksideApBusinessPage.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,
+      items: [row], next_cursor: null, facts_status: 'unavailable', verified_zero_switch_observations: 0 })
+    nativeApi.getIntegerCatalogDevice.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,
+      device: { device_id: row.fit_ap_id, name: row.ap_name, kind: 'fit_ap', retired: false, org_id: 1 },
+      controller_id: 3, addresses: { items: [address], has_more: false, next_cursor: null }, ports: { items: [], has_more: false, next_cursor: null } })
+    nativeApi.getFitApOpticalPage.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,
+      fit_ap_id: row.fit_ap_id, address_id: address.address_id, next_cursor: null, items: [] })
+    nativeApi.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId, items: [], has_more: false })
+    platformMocks.v2NativeCollectionScopes = [{ operation: 'fit-ap', deviceId: String(row.fit_ap_id), addressId: String(address.address_id) }]
+    platformMocks.v2RuntimeCollectionOperations = ['fit-ap']
+    platformMocks.hostType = 'electron'
+    platformMocks.runtimeBinding = scope
+    platformMocks.requestV2NativeCollection.mockReset()
+    if (outcome === 'unconfirmed') platformMocks.requestV2NativeCollection.mockResolvedValueOnce({ status: 'unconfirmed' })
+    else platformMocks.requestV2NativeCollection.mockRejectedValueOnce(new Error('Electron response interrupted'))
+    platformMocks.requestV2NativeCollection.mockResolvedValue({ status: 'observed' })
+    platformMocks.recoverV2NativeCollection.mockReset().mockResolvedValueOnce({ status: 'unconfirmed' }).mockResolvedValue({ status: 'drained' })
+    setSiteContextMode('v2-product')
+    setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId })
+    const wrapper = mount(TracksideApBusinessView, { global: { directives: { loading: () => undefined }, stubs: {
+      ...ElementStubs, NcDataTable: NcDataTableStub, NcMultiValueFilter: NcMultiValueFilterStub,
+      V2CollectionHistoryPanel: defineComponent({ template: '<div>History</div>' }),
+      NcFloatingWindow: defineComponent({ props: { modelValue: Boolean, title: String }, template: '<div v-if="modelValue"><h2>{{ title }}</h2><slot /></div>' }),
+    } } })
+    await flushPromises()
+    await buttons(wrapper, '定位本页已批准光衰目标')[0].trigger('click')
+    await flushPromises()
+    const collect = () => buttons(wrapper, '采集当前光衰')[0]!
+    const recover = () => buttons(wrapper, '确认原任务排空')[0]!
+    expect(collect().attributes('disabled')).toBeUndefined()
+    await collect().trigger('click')
+    await flushPromises()
+    expect(platformMocks.requestV2NativeCollection).toHaveBeenCalledExactlyOnceWith({
+      operation: 'fit-ap', deviceId: row.fit_ap_id, addressId: address.address_id,
+    })
+    expect(collect().attributes('disabled')).toBeDefined()
+    expect(recover().attributes('disabled')).toBeUndefined()
+    expect(wrapper.text()).toContain('不要重复采集')
+    await collect().trigger('click')
+    expect(platformMocks.requestV2NativeCollection).toHaveBeenCalledTimes(1)
+    await recover().trigger('click')
+    await flushPromises()
+    expect(platformMocks.recoverV2NativeCollection).toHaveBeenCalledExactlyOnceWith({
+      operation: 'fit-ap', deviceId: row.fit_ap_id, addressId: address.address_id,
+    })
+    expect(collect().attributes('disabled')).toBeDefined()
+    await recover().trigger('click')
+    await flushPromises()
+    expect(platformMocks.recoverV2NativeCollection).toHaveBeenCalledTimes(2)
+    expect(collect().attributes('disabled')).toBeUndefined()
+    await collect().trigger('click')
+    await flushPromises()
+    expect(platformMocks.requestV2NativeCollection).toHaveBeenCalledTimes(2)
     wrapper.unmount()
   })
 
