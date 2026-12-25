@@ -43,27 +43,29 @@ function summarizeLane(key: string, target: QualityTarget, returned: boolean | n
   const lossEvents = lane.filter(probe => probe.outcome === 'NO_REPLY').sort((a, b) => a.receivedAt.localeCompare(b.receivedAt))
   const missingReplies = lossEvents.length
   const streams = new Map<string, { probe: VerifiedPageProbe; sequence: bigint }[]>()
-  let continuityKnown = lane.length > 0
+  let sequenceIdentityKnown = true
   for (const probe of lane) {
     const needsOrigin = probe.returned && probe.target.kind === 'HEARTBEAT'
     const identity = needsOrigin ? probe.originSlot : { run: probe.collection, sequence: probe.sequence }
     if (!identity) {
-      continuityKnown = false
+      sequenceIdentityKnown = false
       break
     }
     const stream = JSON.stringify([probe.source, probe.generation, identity.run, probe.target.kind === 'QUICK_PING' ? probe.task ?? null : null, probe.observedAddress])
     const entries = streams.get(stream) ?? []
     if (needsOrigin && entries.some(entry => entry.sequence === identity.sequence)) {
-      continuityKnown = false
+      sequenceIdentityKnown = false
       break
     }
     entries.push({ probe, sequence: identity.sequence })
     streams.set(stream, entries)
   }
-  continuityKnown &&= [...streams.values()].some(entries => entries.length > 1)
+  const comparableStreams = sequenceIdentityKnown ? [...streams.values()].filter(entries => entries.length > 1) : []
+  const comparableProbeCount = comparableStreams.reduce((count, entries) => count + entries.length, 0)
+  const continuityKnown = comparableProbeCount > 0
   let missingSequences = 0n
   const runs: { first: VerifiedPageProbe; last: VerifiedPageProbe; count: number }[] = []
-  for (const entries of continuityKnown ? streams.values() : []) {
+  for (const entries of comparableStreams) {
     entries.sort((a, b) => a.sequence < b.sequence ? -1 : a.sequence > b.sequence ? 1 : 0)
     let previous: typeof entries[number] | undefined
     let streak: typeof runs[number] | undefined
@@ -81,5 +83,5 @@ function summarizeLane(key: string, target: QualityTarget, returned: boolean | n
   }
   return { key: JSON.stringify([key, returned]), target, returned, total: lane.length, missingReplies, rttCount: rtts.length,
     min: rtts[0] ?? null, p50: percentile(0.5), p95: percentile(0.95), max: rtts.at(-1) ?? null,
-    continuityKnown, missingSequences: continuityKnown ? missingSequences : null, runs, lossEvents, rttBins: rttDistribution(rtts) }
+    continuityKnown, comparableProbeCount, missingSequences: continuityKnown ? missingSequences : null, runs, lossEvents, rttBins: rttDistribution(rtts) }
 }

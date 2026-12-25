@@ -15,7 +15,7 @@ const time = (stamp: string) => formatBusinessDateTime(stamp) + '.' + stamp.slic
 <template>
   <div v-if="quality.length" class="quality-summary" data-testid="ground-history-quality">
     <h4>{{ t('ground.quality.title', '本页通信质量') }}</h4>
-    <p>{{ t('ground.quality.boundary', '按目录设备、管理地址与历史角色比较本页已核证探测。空白不是离线；在线/离线时长和采样覆盖率无法计算（缺少完整状态边界与应采样总量）。MR/MESH 与 Syslog 观测不计入探测数。时段丢包率不可用（缺少完整发送量）。') }}</p>
+    <p>{{ t('ground.quality.boundary', '按目录设备、管理地址与历史角色比较本页已核证探测。空白不是离线；缺少完整状态边界与应采样总量，无法计算在线率、在线/离线时长和计划采样率。MR/MESH 与 Syslog 观测不计入探测数。时段丢包率不可用（缺少完整发送量）。') }}</p>
     <div class="quality-table">
       <table>
         <thead><tr>
@@ -31,7 +31,13 @@ const time = (stamp: string) => formatBusinessDateTime(stamp) + '.' + stamp.slic
           <td>{{ entry.target.kind === 'HEARTBEAT' ? 'Heartbeat' : t('ground.quality.quick', '快速 Ping') }} · {{ entry.target.role }}<template v-if="entry.returned !== null"> · {{ entry.returned ? t('ground.quality.returned', '其他电脑回传') : t('ground.quality.local', '本机') }}</template></td>
           <td data-testid="quality-loss">{{ entry.total ? `${entry.missingReplies} / ${entry.total}` : t('ground.quality.no_samples', '无本页样本') }}</td>
           <td data-testid="quality-rtt">{{ entry.min === null ? t('ground.quality.no_rtt', '无 RTT 样本') : `${entry.rttCount} · ${entry.min} / ${entry.p50} / ${entry.p95} / ${entry.max}` }}</td>
-          <td>{{ entry.missingSequences?.toString() ?? (entry.total ? t('ground.quality.continuity_unknown', '不可判定') : '—') }}</td>
+          <td>
+            {{ entry.missingSequences?.toString() ?? (entry.total ? t('ground.quality.continuity_unknown', '不可判定') : '—') }}
+            <small v-if="entry.continuityKnown && entry.comparableProbeCount < entry.total" class="quality-comparable"
+              data-testid="quality-comparable">
+              {{ t('ground.quality.comparable_probes', '序号可比较样本') }} {{ entry.comparableProbeCount }} / {{ entry.total }}
+            </small>
+          </td>
           <td>
             <template v-if="entry.runs.length">
               <div v-for="run in entry.runs" :key="qualityProbeKey(run.first)" class="quality-streak">
@@ -71,7 +77,7 @@ const time = (stamp: string) => formatBusinessDateTime(stamp) + '.' + stamp.slic
         </tbody>
       </table>
     </div>
-    <p>{{ t('ground.quality.method', 'RTT 百分位采用最近秩。序号缺口和连续未回复至少需要同一采集身份的两条本页观测。仅比较相同来源、代次和探测地址下的同一运行或快速 Ping 任务。回传 Heartbeat 使用原运行与原槽位，缺少原身份或槽位重复时无法判定。页边界不续接，序号缺口不计为丢包。') }}</p>
+    <p>{{ t('ground.quality.method', 'RTT 百分位采用最近秩。序号缺口和连续未回复至少需要同一采集身份的两条本页观测。仅比较相同来源、代次和探测地址下的同一运行或快速 Ping 任务。回传 Heartbeat 使用原运行与原槽位，缺少原身份或槽位重复时无法判定。序号缺口和连续未回复只统计可比较的样本。页边界不续接，缺失序号不计为丢包。') }}</p>
   </div>
 </template>
 
@@ -83,6 +89,7 @@ const time = (stamp: string) => formatBusinessDateTime(stamp) + '.' + stamp.slic
 .quality-table table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
 .quality-table th, .quality-table td { border-bottom: 1px solid var(--el-border-color-light); padding: 8px; text-align: left; vertical-align: top; }
 .quality-streak { white-space: nowrap; }
+.quality-comparable { display: block; color: var(--el-text-color-secondary); }
 .quality-bins { display: flex; flex-wrap: wrap; gap: 8px 20px; }
 .quality-bins dd { margin: 0; }
 .quality-table summary { cursor: pointer; }

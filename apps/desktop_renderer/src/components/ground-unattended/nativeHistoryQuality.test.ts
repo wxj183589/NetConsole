@@ -99,5 +99,23 @@ it('displays an exact timeout alongside indeterminate continuity until a compara
     await wrapper.setProps({rows:[timeout,{proof:probe(primary, 2n, 20)}]})
     expect(wrapper.get('[data-testid="quality-loss"]').text()).toBe('1 / 2')
     expect(cells().slice(-2)).toEqual(['0','0'])
+    expect(wrapper.find('[data-testid="quality-comparable"]').exists()).toBe(false)
+  } finally { wrapper.unmount() }
+})
+
+
+it('qualifies sequence counts when a page also contains an isolated sample from a different run', async () => {
+  const rows = [probe(primary, 1n, 12), probe(primary, 2n, 20), probe(primary, 7n, null, { collection:'8' })]
+  const [summary] = summarizeHistoryQuality([primary], rows)
+  expect(summary).toMatchObject({ total:3, missingReplies:1, comparableProbeCount:2, missingSequences:0n, runs:[] })
+  const wrapper = mount(GroundHistoryQualitySummary, { props:{targets:[primary],rows:rows.map(proof=>({proof})),contextDisabled:false} })
+  try {
+    expect(wrapper.get('[data-testid="quality-loss"]').text()).toBe('1 / 3')
+    expect(wrapper.get('[data-testid="quality-comparable"]').text()).toBe('序号可比较样本 2 / 3')
+    expect(wrapper.text()).toContain('无法计算在线率、在线/离线时长和计划采样率')
+    await wrapper.setProps({ rows:[{proof:rows[2]!}] })
+    expect(wrapper.get('[data-testid="quality-loss"]').text()).toBe('1 / 1')
+    expect(wrapper.find('[data-testid="quality-comparable"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('不可判定')
   } finally { wrapper.unmount() }
 })
