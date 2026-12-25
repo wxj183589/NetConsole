@@ -197,6 +197,8 @@ def test_authenticated_catalog_optics_filters_scope_and_stale_generation(native_
         assert client.get(path, params=params).status_code == 401
         assert client.get(path, params=params | {"site_id": "99"}, headers=headers).status_code == 409
         assert client.get(path, params=params | {"requested_launch_id": "wrong"}, headers=headers).status_code == 409
+        assert client.get(path, params=params | {"unexpected": "1"}, headers=headers).status_code == 400
+        assert client.get(path, params=[*params.items(), ("limit", "2")], headers=headers).status_code == 400
         response = client.get(path, params=params, headers=headers)
         assert response.status_code == 200 and response.headers["Cache-Control"] == "no-store"
         [item] = response.json()["items"]
