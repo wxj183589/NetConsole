@@ -40,7 +40,7 @@ it('queries the formal History index and replays the linked Raw evidence', async
   await wrapper.findAll('button').find(button => button.text() === '回放 Raw')!.trigger('click')
   await flushPromises()
   expect(mocks.getV2CollectionHistoryRaw).toHaveBeenCalledWith(
-    { siteId: props.siteId, launchId: props.launchId }, '12',
+    { siteId: props.siteId, launchId: props.launchId }, '12', expect.any(AbortSignal),
   )
   expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('optical raw')
   wrapper.unmount()
@@ -91,6 +91,77 @@ it('accepts AC Mesh-Link as the formal History and Raw replay operation', async 
     deviceId: meshProps.deviceId, addressId: meshProps.addressId,
   }, { limit: 20 })
   wrapper.unmount()
+})
+
+function rawReplayPage(operation: 'FIT_AP_OPTICAL' | 'AC_FIT_AP_RESOURCES' = 'FIT_AP_OPTICAL', addressId = props.addressId) {
+  const binding = { site_id: props.siteId, operation, device_id: props.deviceId, address_id: addressId }
+  return { ...binding, launch_id: props.launchId, evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', next_cursor: null,
+    items: ['12', '14'].map((taskId, index) => ({ ...binding, task_id: taskId, session_id: '13',
+      observed_at_ns: String(101 + index), role: 'PRIMARY', outcome: 'OBSERVED', fact_count: 1,
+      raw_receipt_sha256: 'a'.repeat(64) })) }
+}
+
+it.each(['FIT_AP_OPTICAL', 'AC_FIT_AP_RESOURCES'] as const)('keeps the most recently chosen %s Raw when another row finishes late', async operation => {
+  const encode = new TextEncoder()
+  let finishFirst!: (value: Uint8Array) => void
+  mocks.getV2CollectionHistory.mockResolvedValue(rawReplayPage(operation))
+  mocks.getV2CollectionHistoryRaw.mockImplementationOnce(() => new Promise(resolve => { finishFirst = resolve }))
+    .mockResolvedValueOnce(encode.encode('second selected Raw'))
+  const wrapper = mount(Panel, { props: { ...props, operation, autoLoad: true } })
+  try {
+    await flushPromises()
+    const rows = wrapper.findAll('tbody tr')
+    await rows[0]!.get('button').trigger('click')
+    await rows[1]!.get('button').trigger('click'); await flushPromises()
+    expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('second selected Raw')
+    finishFirst(encode.encode('first stale Raw')); await flushPromises()
+    expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('second selected Raw')
+    expect(wrapper.text()).not.toContain('first stale Raw')
+    expect(mocks.getV2CollectionHistoryRaw.mock.calls[0]![2]).toMatchObject({ aborted: true })
+  } finally { wrapper.unmount() }
+})
+
+it('clears the previous Raw preview and shows a current read failure without losing History rows', async () => {
+  mocks.getV2CollectionHistory.mockResolvedValue(rawReplayPage())
+  let rejectRead!: (reason: Error) => void
+  mocks.getV2CollectionHistoryRaw.mockResolvedValueOnce(new TextEncoder().encode('previous Raw'))
+    .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectRead = reject }))
+  const wrapper = mount(Panel, { props: { ...props, autoLoad: true } })
+  try {
+    await flushPromises()
+    const rows = wrapper.findAll('tbody tr')
+    await rows[0]!.get('button').trigger('click'); await flushPromises()
+    expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('previous Raw')
+    await rows[1]!.get('button').trigger('click'); await flushPromises()
+    expect(wrapper.find('[data-testid="collection-history-raw"]').exists()).toBe(false)
+    rejectRead(new Error('原始证据暂不可读取')); await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('原始证据暂不可读取')
+    expect(wrapper.findAll('tbody tr')).toHaveLength(2)
+    expect(wrapper.find('[data-testid="collection-history-raw"]').exists()).toBe(false)
+  } finally { wrapper.unmount() }
+})
+
+it.each(['address', 'page'] as const)('cancels pending optical Raw on a %s change and keeps the new page empty', async transition => {
+  const first = rawReplayPage()
+  const nextAddress = transition === 'address' ? '24' : props.addressId
+  mocks.getV2CollectionHistory.mockResolvedValueOnce({ ...first, next_cursor: { observed_at_ns: '102', task_id: '14' } })
+    .mockResolvedValueOnce({ ...rawReplayPage('FIT_AP_OPTICAL', nextAddress), items: [] })
+  let finishRaw!: (value: Uint8Array) => void
+  mocks.getV2CollectionHistoryRaw.mockImplementationOnce(() => new Promise(resolve => { finishRaw = resolve }))
+  const wrapper = mount(Panel, { props: { ...props, autoLoad: true } })
+  try {
+    await flushPromises()
+    await wrapper.get('tbody tr button').trigger('click')
+    if (transition === 'address') {
+      await wrapper.setProps({ addressId: nextAddress })
+      await wrapper.get('button').trigger('click')
+    } else await wrapper.get('[data-testid="collection-history-next"]').trigger('click')
+    await flushPromises()
+    finishRaw(new TextEncoder().encode('Raw from the previous scope')); await flushPromises()
+    expect(wrapper.get('[role="status"]').text()).toBe('暂无已索引的历史任务。')
+    expect(wrapper.find('[data-testid="collection-history-raw"]').exists()).toBe(false)
+    expect(mocks.getV2CollectionHistoryRaw.mock.calls[0]![2]).toMatchObject({ aborted: true })
+  } finally { wrapper.unmount() }
 })
 
 it.each(['MR_MESH_LINK', 'AC_MESH_LINK'] as const)('renders %s formal evidence identities', async operation => {
@@ -164,7 +235,7 @@ it('reads only reconciled imported AC in the selected time range and clears evid
   expect(mocks.getV2ImportedMrMeshHistory).toHaveBeenCalledWith({...meshProps},expect.objectContaining({beforeObservedAtNs:String(BigInt(Date.parse('2026-12-22T00:01'))*1000000n)}))
   expect(wrapper.text()).toContain('已核对回传原始命令回显及事实')
   await wrapper.findAll('button').find(button=>button.text()==='回放 Raw')!.trigger('click');await flushPromises()
-  expect(mocks.getV2CollectionHistoryRawEvidence).toHaveBeenCalledWith({siteId:props.siteId,launchId:props.launchId},'12',item.raw_receipt_sha256,undefined,
+  expect(mocks.getV2CollectionHistoryRawEvidence).toHaveBeenCalledWith({siteId:props.siteId,launchId:props.launchId},'12',item.raw_receipt_sha256,expect.any(AbortSignal),
     {deviceId:props.deviceId,addressId:props.addressId,operation:'AC_MESH_LINK'})
   expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('real AC response')
   await wrapper.setProps({deviceId:'123'})
@@ -193,7 +264,7 @@ it('shows exact resource returned source and Raw-derived optical evidence withou
   expect(mocks.getV2ImportedResourceHistory).toHaveBeenLastCalledWith(expect.objectContaining({operation:'FIT_AP_OPTICAL'}),expect.objectContaining({sourceId:'2'}))
   mocks.getV2CollectionHistoryRawEvidence.mockResolvedValueOnce(new TextEncoder().encode('verified optical peer raw'))
   await wrapper.findAll('button').find(button=>button.text()==='回放 Raw')!.trigger('click');await flushPromises()
-  expect(mocks.getV2CollectionHistoryRawEvidence).toHaveBeenCalledWith({siteId:props.siteId,launchId:props.launchId},'12',row.raw_receipt_sha256,undefined,
+  expect(mocks.getV2CollectionHistoryRawEvidence).toHaveBeenCalledWith({siteId:props.siteId,launchId:props.launchId},'12',row.raw_receipt_sha256,expect.any(AbortSignal),
     {deviceId:props.deviceId,addressId:props.addressId,operation:'FIT_AP_OPTICAL'})
   expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('verified optical peer raw')
   await wrapper.setProps({launchId:'b'.repeat(32)})
