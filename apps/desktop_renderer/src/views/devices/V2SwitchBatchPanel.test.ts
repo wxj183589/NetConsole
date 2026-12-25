@@ -75,6 +75,19 @@ it('resolves selected switch addresses then submits one batch request', async ()
   expect(wrapper.get('[data-testid="history-stub"]').text()).toContain('9 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa SWITCH_PORT_INVENTORY 11 21 PRIMARY')
 })
 
+it('rejects a catalog detail whose device ID differs from the selected batch row', async () => {
+  mocks.getDetail.mockResolvedValue(detail('12', '21', 'PRIMARY', '192.0.2.11'))
+  const wrapper = mount(Panel, { props, global: { stubs: { V2CollectionHistoryPanel: HistoryStub } } })
+
+  await wrapper.get('select[aria-label="选择交换机"]').setValue(['11'])
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+
+  expect(mocks.start).not.toHaveBeenCalled()
+  expect(wrapper.get('[role="status"]').text()).toContain('批量范围与当前局点不一致')
+  wrapper.unmount()
+})
+
 it('maps LLDP batch results to the exact target History and Raw entry', async () => {
   mocks.getDetail.mockResolvedValue(detail('11', '21', 'PRIMARY', '192.0.2.11'))
   mocks.start.mockResolvedValue({

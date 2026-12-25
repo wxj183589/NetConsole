@@ -47,8 +47,10 @@ async function start(): Promise<void> {
     // Only catalog detail resolution happens here. Collection itself is one
     // batch bridge call; Renderer never invokes one collection per row.
     const details = await Promise.all(selectedRows().map(row => getIntegerCatalogDevice(props.siteId, row.device_id)))
-    const targets: V2SwitchBatchTarget[] = details.map(detail => {
-      if (String(detail.site_id) !== props.siteId || detail.launch_id !== props.launchId || detail.device.kind !== 'switch') {
+    const selected = selectedRows()
+    const targets: V2SwitchBatchTarget[] = details.map((detail, index) => {
+      if (String(detail.site_id) !== props.siteId || detail.launch_id !== props.launchId
+        || String(detail.device.device_id) !== selected[index]?.device_id || detail.device.kind !== 'switch') {
         throw new Error('交换机批量范围与当前局点不一致')
       }
       const address = detail.addresses.items.find(item => item.role === 'PRIMARY')
