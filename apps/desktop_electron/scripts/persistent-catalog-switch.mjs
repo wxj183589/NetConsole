@@ -204,11 +204,11 @@ export async function runCatalogSiteWindows({ launch, present, isStopping, onClo
     if (!onCloseUnconfirmed) return close()
     for (;;) {
       try { await close(); return } catch (error) {
-        // A definitively exited read-only copy cannot later produce a missing
-        // close proof. Report abnormal exit and stop, never launch another
-        // site from this failure. An alive/unknown child still retains ownership.
-        if (copyReadonly && error?.childExited === true) {
-          try { await onCloseUnconfirmed({ copyReadonly: true, terminal: true }) } catch { /* already exited */ }
+        // Once the exact child has exited, it cannot supply a missing close
+        // proof. End the desktop session without handing off to another child.
+        // An alive or unknown child still retains ownership.
+        if (error?.childExited === true) {
+          try { await onCloseUnconfirmed({ copyReadonly, terminal: true }) } catch { /* already exited */ }
           throw error
         }
         // The operator can request another bounded observation. A failed

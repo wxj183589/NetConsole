@@ -330,6 +330,38 @@ test('failed independently approved copy launch can restore source only after ex
     ['observed candidate exit'], ['launch', a], ['closed source']])
 })
 
+test('confirmed local child exit without clean proof prevents reopen and reports once', async () => {
+  const { spawn } = await import('node:child_process')
+  const { once } = await import('node:events')
+  const { createCatalogChildShutdown } = await import('./persistent-catalog-launch.mjs')
+  for (const code of [0, 17]) {
+    const child = spawn(process.execPath, ['-e', 'process.exit(Number(process.argv[1]))', String(code)],
+      { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true })
+    const shutdown = createCatalogChildShutdown(child, { confirmedClosed: () => false })
+    const exited = once(child, 'exit')
+    const notices = []
+    let launches = 0, closeAttempts = 0
+    await assert.rejects(runCatalogSiteWindows({
+      isStopping: () => false,
+      launch: async () => {
+        assert.equal(++launches, 1, 'no replacement child may launch without clean proof')
+        return { siteId: a, siteChoices: [a, b], copyReadonly: false, close: async () => {
+          // Bound the regression on older versions that would poll forever.
+          if (++closeAttempts === 1) await shutdown.close()
+        } }
+      },
+      present: async () => {
+        assert.deepEqual(await exited, [code, null])
+        return b
+      },
+      onCloseUnconfirmed: async context => notices.push(context),
+    }), error => error.childExited === true && /close unconfirmed/.test(error.message))
+    assert.equal(launches, 1)
+    assert.equal(closeAttempts, 1)
+    assert.deepEqual(notices, [{ copyReadonly: false, terminal: true }])
+  }
+})
+
 test('read-only copy timeout allows observation, terminal abnormal exit does not reopen source', async () => {
   for (const terminal of [false, true]) {
     const notices = []
