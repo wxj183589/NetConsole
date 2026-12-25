@@ -132,6 +132,7 @@ class ProductRuntimeSyslog:
         return self._run.scope if self._run is not None else None
 
     def readback_summary(self):
+        self._runtime._check_receipt()
         owner = self._owner
         return owner.readback_summary() if owner is not None else ((), 0)
 
