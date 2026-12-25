@@ -302,19 +302,19 @@ it('advances formal Mesh History with the exact timestamp and task cursor', asyn
 })
 
 it('reads only reconciled imported AC in the selected time range and clears evidence on device change', async () => {
-  const meshProps={...props,operation:'AC_MESH_LINK' as const}
+  const meshProps={...props,operation:'AC_MESH_LINK' as const,addressRole:'BACKUP'}
   const item={task_id:'12',session_id:'13',site_id:props.siteId,operation:'AC_MESH_LINK',
     source_id:'2',generation_id:'3',device_id:props.deviceId,address_id:props.addressId,
     role:'BACKUP',observed_at_ns:String(BigInt(Date.parse('2026-12-22T00:00:30'))*1000000n),outcome:'OBSERVED',fact_count:1,
     raw_receipt_sha256:'a'.repeat(64),raw_locator:'machine-transfer/abcdef0123456789-9.raw'}
-  mocks.getV2ImportedMrMeshHistory.mockResolvedValueOnce({site_id:props.siteId,launch_id:props.launchId,operation:'AC_MESH_LINK',
+  mocks.getV2ImportedMrMeshHistory.mockResolvedValueOnce({site_id:props.siteId,launch_id:props.launchId,operation:'AC_MESH_LINK',role:'BACKUP',
     device_id:props.deviceId,address_id:props.addressId,evidence:'MACHINE_RETURN_RECONCILED',items:[item],next_cursor:null})
   mocks.getV2CollectionHistoryRawEvidence.mockResolvedValueOnce(new TextEncoder().encode('real AC response'))
   const wrapper=mount(Panel,{props:meshProps})
   await wrapper.get('input[aria-label="回传历史开始"]').setValue('2026-12-22T00:00')
   await wrapper.get('input[aria-label="回传历史结束"]').setValue('2026-12-22T00:01')
   await wrapper.get('[data-testid="imported-ac-mesh-history"]').trigger('click');await flushPromises()
-  expect(mocks.getV2ImportedMrMeshHistory).toHaveBeenCalledWith({...meshProps},expect.objectContaining({beforeObservedAtNs:String(BigInt(Date.parse('2026-12-22T00:01'))*1000000n)}))
+  expect(mocks.getV2ImportedMrMeshHistory).toHaveBeenCalledWith({siteId:props.siteId,launchId:props.launchId,deviceId:props.deviceId,addressId:props.addressId,operation:'AC_MESH_LINK',role:'BACKUP'},expect.objectContaining({beforeObservedAtNs:String(BigInt(Date.parse('2026-12-22T00:01'))*1000000n)}))
   expect(wrapper.text()).toContain('已核对回传原始命令回显及事实')
   await wrapper.findAll('button').find(button=>button.text()==='回放 Raw')!.trigger('click');await flushPromises()
   expect(mocks.getV2CollectionHistoryRawEvidence).toHaveBeenCalledWith({siteId:props.siteId,launchId:props.launchId},'12',item.raw_receipt_sha256,expect.any(AbortSignal),
@@ -323,6 +323,43 @@ it('reads only reconciled imported AC in the selected time range and clears evid
   await wrapper.setProps({deviceId:'123'})
   expect(wrapper.find('[data-testid="collection-history-raw"]').exists()).toBe(false)
   expect(wrapper.text()).not.toContain('real AC response')
+  wrapper.unmount()
+})
+
+it('reads imported MR only for the selected PRIMARY role and rejects a mismatched response row',async()=>{
+  const meshProps={...props,operation:'MR_MESH_LINK' as const,addressRole:'PRIMARY'}
+  const item={task_id:'12',session_id:'13',site_id:props.siteId,operation:'MR_MESH_LINK',source_id:'2',generation_id:'3',
+    device_id:props.deviceId,address_id:props.addressId,role:'BACKUP',observed_at_ns:String(BigInt(Date.parse('2026-12-22T00:00:30'))*1000000n),
+    outcome:'OBSERVED',fact_count:1,raw_receipt_sha256:'a'.repeat(64),raw_locator:'machine-transfer/abcdef0123456789-9.raw'}
+  mocks.getV2ImportedMrMeshHistory.mockResolvedValueOnce({site_id:props.siteId,launch_id:props.launchId,operation:'MR_MESH_LINK',role:'PRIMARY',
+    device_id:props.deviceId,address_id:props.addressId,evidence:'MACHINE_RETURN_RECONCILED',items:[item],next_cursor:null})
+  const wrapper=mount(Panel,{props:meshProps})
+  await wrapper.get('input[aria-label="回传历史开始"]').setValue('2026-12-22T00:00')
+  await wrapper.get('input[aria-label="回传历史结束"]').setValue('2026-12-22T00:01')
+  await wrapper.get('[data-testid="imported-mr-mesh-history"]').trigger('click');await flushPromises()
+  expect(mocks.getV2ImportedMrMeshHistory).toHaveBeenCalledWith({siteId:props.siteId,launchId:props.launchId,deviceId:props.deviceId,addressId:props.addressId,operation:'MR_MESH_LINK',role:'PRIMARY'},expect.anything())
+  expect(wrapper.get('[role="alert"]').text()).toContain('范围或证据不一致')
+  wrapper.unmount()
+})
+
+it('rejects an imported MR page whose echoed role differs from the selected address role',async()=>{
+  const meshProps={...props,operation:'MR_MESH_LINK' as const,addressRole:'PRIMARY'}
+  mocks.getV2ImportedMrMeshHistory.mockResolvedValueOnce({site_id:props.siteId,launch_id:props.launchId,operation:'MR_MESH_LINK',role:'BACKUP',
+    device_id:props.deviceId,address_id:props.addressId,evidence:'MACHINE_RETURN_RECONCILED',items:[],next_cursor:null})
+  const wrapper=mount(Panel,{props:meshProps})
+  await wrapper.get('input[aria-label="回传历史开始"]').setValue('2026-12-22T00:00')
+  await wrapper.get('input[aria-label="回传历史结束"]').setValue('2026-12-22T00:01')
+  await wrapper.get('[data-testid="imported-mr-mesh-history"]').trigger('click');await flushPromises()
+  expect(wrapper.get('[role="alert"]').text()).toContain('范围或证据不一致')
+  wrapper.unmount()
+})
+
+it('keeps imported Mesh History unavailable when the address role is absent',async()=>{
+  const wrapper=mount(Panel,{props:{...props,operation:'MR_MESH_LINK'}})
+  const button=wrapper.get('[data-testid="imported-mr-mesh-history"]')
+  expect(button.attributes('disabled')).toBeDefined()
+  await button.trigger('click')
+  expect(mocks.getV2ImportedMrMeshHistory).not.toHaveBeenCalled()
   wrapper.unmount()
 })
 
