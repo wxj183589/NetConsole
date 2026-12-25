@@ -1,0 +1,105 @@
+// @vitest-environment happy-dom
+import { flushPromises, mount } from '@vue/test-utils'
+import { afterEach, expect, it, vi } from 'vitest'
+import { clearSiteContext, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
+import type { ConfigHistoryItem } from '../../api/v2ConfigSnapshot'
+
+const m=vi.hoisted(()=>({list:vi.fn(),detail:vi.fn(),history:vi.fn(),compare:vi.fn(),exportFile:vi.fn(),clearSelection:vi.fn()}))
+const site='8',launch='a'.repeat(32)
+vi.mock('../../platform/runtime',()=>({getRuntimeConfig:()=>({hostType:'electron',integerPersistentReadOnly:{siteId:'8',launchId:'a'.repeat(32)},v2RuntimeCollectionOperations:['config-snapshot']}),onPlatformRuntimeStatusChanged:()=>()=>undefined,getPlatformAdapter:()=>({})}))
+vi.mock('../../api/v2DeviceInventory',()=>({listIntegerInventory:m.list,getIntegerInventoryDetail:m.detail}))
+vi.mock('../../api/v2ConfigSnapshot',()=>({listNativeConfigHistory:m.history,readNativeConfigContent:vi.fn(),compareNativeConfigs:m.compare,exportNativeConfig:m.exportFile,readConfigBatch:vi.fn(),previewConfigBatch:vi.fn()}))
+vi.mock('../../components/config-diff/ConfigDiffViewer.vue',()=>({default:{name:'ConfigDiffViewer',props:['model'],template:'<div data-testid="selection-diff" />'}}))
+import ConfigCollectionNativeWorkspace from './ConfigCollectionNativeWorkspace.vue'
+
+afterEach(()=>{setSiteContextMode('legacy');clearSiteContext();vi.clearAllMocks()})
+function open(){
+  setSiteContextMode('v2-product');setActiveSiteContext({site_id:site,display_name:'配置选择 TEST',revision:launch})
+  const devices=[1,2].map(index=>({device_id:String(index),name:'Same name',kind:'switch',org_id:null,retired:false,primary_address:'192.0.2.1',backup_address:'192.0.2.2'}))
+  m.list.mockResolvedValue({site_id:site,launch_id:launch,items:devices,has_more:false,next_cursor:null})
+  m.detail.mockImplementation(async(_:string,id:string)=>({site_id:site,launch_id:launch,device:devices.find(row=>row.device_id===id),addresses:{items:[{address_id:'11',role:'PRIMARY',address:'192.0.2.1'},{address_id:'12',role:'BACKUP',address:'192.0.2.2'}]}}))
+  m.history.mockImplementation(async()=>[101,102,103].map(id=>({task_id:String(id),session_id:String(id+100),observed_at_ns:String(BigInt(id)*1000000000n),outcome:'OBSERVED',fact_count:2})))
+  m.compare.mockResolvedValue({left:{content:'old'},right:{content:'new'},comparison:{rows:[{left_line:1,left_text:'old',right_line:1,right_text:'new',status:'~'}],summary:{added:0,removed:0,modified:1}}})
+  m.exportFile.mockResolvedValue('saved')
+  const wrapper=mount(ConfigCollectionNativeWorkspace,{global:{directives:{loading:()=>undefined},stubs:{
+    NcDataTable:{name:'NcDataTable',props:['data','columns','tableId'],emits:['row-click','selection-change'],setup:()=>({clearSelection:m.clearSelection}),template:'<div><div v-for="row in data" :key="row.device_id||row.task_id"><button v-if="row.device_id" :data-device="row.device_id" @click="$emit(\'row-click\',row)">{{row.name}}</button><slot v-else name="cell-actions" :row="row"/></div></div>'},
+    ElButton:{props:['disabled'],template:'<button :disabled="disabled"><slot/></button>'},
+    ElSelect:{props:['modelValue'],emits:['update:modelValue'],template:'<select :value="modelValue" @change="$emit(\'update:modelValue\',$event.target.value)"><slot/></select>'},
+    ElOption:{props:['label','value'],template:'<option :value="value">{{label}}</option>'},
+    ElInput:true,ElAlert:{props:['title'],template:'<p>{{title}}</p>'},RouterLink:true,
+  }}})
+  const history=()=>wrapper.findAllComponents({name:'NcDataTable'}).find(table=>table.props('tableId')==='config-snapshots')!
+  const rows=()=>history().props('data') as ConfigHistoryItem[]
+  const check=async(values:ConfigHistoryItem[])=>{history().vm.$emit('selection-change',values);await flushPromises()}
+  const click=(text:string)=>wrapper.findAll('button').find(button=>button.text()===text)!.trigger('click')
+  const choose=async(id='1')=>{await wrapper.get('[data-device="'+id+'"]').trigger('click');await flushPromises()}
+  return {wrapper,history,rows,check,click,choose}
+}
+it.each(['running','saved'] as const)('compares two checked %s snapshots and exports precisely that pair in both formats',async configType=>{
+  const {wrapper,history,rows,check,click,choose}=open()
+  try{
+    await flushPromises();await choose()
+    await wrapper.get('[data-testid="config-snapshot-type"]').setValue(configType)
+    expect(history().props('columns')).toContainEqual(expect.objectContaining({type:'selection',valueType:'selection'}))
+    await check([rows()[1]!,rows()[0]!]);await click('比较左右快照');await flushPromises()
+    expect(m.compare).toHaveBeenCalledWith(expect.objectContaining({deviceId:'1',addressId:'11',taskId:'102',configType}),expect.objectContaining({deviceId:'1',addressId:'11',taskId:'101',configType}),expect.any(AbortSignal))
+    for(const format of ['txt','json']){
+      await click('导出 '+format.toUpperCase());await flushPromises()
+      expect(m.exportFile).toHaveBeenLastCalledWith(site,launch,{kind:'comparison',format,left:{deviceId:'1',addressId:'11',taskId:'102',configType},right:{deviceId:'1',addressId:'11',taskId:'101',configType}})
+    }
+  }finally{wrapper.unmount()}
+})
+it.each([1,3])('does not fall back to a manual comparison while %s history rows are checked',async count=>{
+  const {wrapper,rows,check,click,choose}=open()
+  try{
+    await flushPromises();await choose();await click('设为左侧');await choose('2');await click('设为右侧')
+    await check(rows().slice(0,count))
+    expect(wrapper.findAll<HTMLButtonElement>('button').find(button=>button.text()==='比较左右快照')!.element.disabled).toBe(true)
+    expect(wrapper.find('[data-testid="selection-diff"]').exists()).toBe(false)
+    expect(m.compare).not.toHaveBeenCalled();expect(m.exportFile).not.toHaveBeenCalled()
+    await check([]);await click('比较左右快照');await flushPromises()
+    expect(m.compare).toHaveBeenCalledWith(expect.objectContaining({deviceId:'1'}),expect.objectContaining({deviceId:'2'}),expect.any(AbortSignal))
+  }finally{wrapper.unmount()}
+})
+it.each(['device','address','type','refresh'] as const)('clears checked history rows on %s while retaining the explicit cross-device pair',async change=>{
+  const {wrapper,rows,check,click,choose}=open()
+  try{
+    await flushPromises();await choose();await click('设为左侧');await choose('2');await click('设为右侧')
+    const oldRows=rows();await check(oldRows.slice(0,2));m.clearSelection.mockClear()
+    if(change==='device')await choose()
+    if(change==='address')await wrapper.get('[data-testid="config-address"]').setValue('12')
+    if(change==='type')await wrapper.get('[data-testid="config-snapshot-type"]').setValue('saved')
+    if(change==='refresh')await click('刷新历史')
+    await flushPromises()
+    expect(m.clearSelection).toHaveBeenCalled()
+    await click('比较左右快照');await flushPromises()
+    expect(m.compare).toHaveBeenLastCalledWith(expect.objectContaining({deviceId:'1',addressId:'11',configType:'running'}),expect.objectContaining({deviceId:'2',addressId:'11',configType:'running'}),expect.any(AbortSignal))
+  }finally{wrapper.unmount()}
+})
+it('discards a late comparison after the checked pair is reduced to one snapshot',async()=>{
+  const {wrapper,rows,check,click,choose}=open()
+  let finish!:(value:unknown)=>void
+  const result={left:{content:''},right:{content:''},comparison:{rows:[],summary:{added:0,removed:0,modified:0}}}
+  m.compare.mockReturnValueOnce(new Promise(resolve=>{finish=resolve}))
+  try{
+    await flushPromises();await choose();await check(rows().slice(0,2));await click('比较左右快照');await flushPromises()
+    const signal=m.compare.mock.calls[0]![2] as AbortSignal
+    await check(rows().slice(0,1));expect(signal.aborted).toBe(true)
+    finish(result);await flushPromises()
+    expect(wrapper.find('[data-testid="selection-diff"]').exists()).toBe(false)
+    expect(wrapper.findAll('button').some(button=>button.text()==='导出 JSON')).toBe(false)
+  }finally{wrapper.unmount()}
+})
+it.each(['stale','duplicate','incomplete'] as const)('rejects a %s checked pair without silently using manual choices',async failure=>{
+  const {wrapper,rows,check,click,choose}=open()
+  try{
+    await flushPromises();await choose();await click('设为左侧')
+    const oldRows=rows()
+    if(failure==='incomplete')m.history.mockResolvedValueOnce([{...oldRows[0],outcome:'RAW_ONLY',fact_count:null},oldRows[1]])
+    await choose('2');await click('设为右侧')
+    await check(failure==='stale'?oldRows.slice(0,2):failure==='duplicate'?[rows()[0]!,rows()[0]!]:rows())
+    expect(wrapper.findAll<HTMLButtonElement>('button').find(button=>button.text()==='比较左右快照')!.element.disabled).toBe(true)
+    expect(m.compare).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="selection-diff"]').exists()).toBe(false)
+  }finally{wrapper.unmount()}
+})
