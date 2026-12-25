@@ -60,12 +60,20 @@ class ProductHeartbeatBatch:
     def _finish_parked(self,key,owner,row):
         device_key=f"{self._runtime.enrollment.site_id}:{key[0]}"
         if not self._scheduler.owns_parked_device(device_key,owner):return False
-        if not self._record(row,owner):return False
+        self._read_drained_window(row, owner)
         if not self._scheduler.release_parked_device(device_key,owner):return False
         with self._lock:
             if self._owners.get(key)==(owner,row):self._owners.pop(key,None)
             if row["run_id"] is not None:self._drained_runs.add(int(row["run_id"]))
         return True
+
+    def _read_drained_window(self, row, owner):
+        # Native close has confirmed release before this read. Keep an
+        # unavailable or incomplete Task result visible without parking it.
+        if not self._record(row, owner):
+            self._update(row, state="UNCONFIRMED", reason="TASK_READBACK_UNCONFIRMED")
+        elif row["reason"] == "NATIVE_EXIT_UNCONFIRMED":
+            self._update(row, reason=None)
 
     def stop_exact_run(self,run_id):
         with self._lock:
@@ -154,10 +162,6 @@ class ProductHeartbeatBatch:
                     owner.stop()
                     break
                 self._stop.wait(.2)
-            if owner.status()["drained"]:
-                self._record(row,owner)
-            else:
-                self._update(row,state="DRAIN_UNCONFIRMED",reason="NATIVE_EXIT_UNCONFIRMED")
         except Exception:
             self._update(row,state="UNCONFIRMED",reason="WINDOW_FAILED")
         finally:
@@ -165,7 +169,9 @@ class ProductHeartbeatBatch:
                 drained=owner.status()["drained"]
             except Exception:
                 drained=False
-            if drained and (row["run_id"] is None or self._record(row,owner)):
+            if drained:
+                if row["run_id"] is not None:
+                    self._read_drained_window(row, owner)
                 with self._lock:
                     self._owners.pop(key,None)
                     if row["run_id"] is not None:self._drained_runs.add(int(row["run_id"]))

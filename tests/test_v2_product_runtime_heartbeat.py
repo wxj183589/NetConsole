@@ -16,6 +16,7 @@ from netconsole.application.rail_transit import (
 )
 from netconsole.backend import v2_product_runtime_admission as runtime, v2_product_runtime_heartbeat as runtime_hb
 from netconsole.backend import v2_persistent_catalog as catalog
+from netconsole.backend.electron_integer_heartbeat import IntegerHeartbeatDesktopApplication
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.repositories.v2_integer_foundation import _build_integer_site
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
@@ -311,7 +312,20 @@ def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_pat
                 assert blocked.status_code==503 and "DRAIN_UNCONFIRMED" in blocked.text,blocked.text
                 assert client.post(base+"/start",params=params,headers=headers,json=chosen).status_code==409
                 native_exit.set()
-                stopped=client.post(path,params=params,headers=headers)
+                def unavailable_tasks(_owner):
+                    raise OSError("fixture Heartbeat task readback unavailable")
+
+                with monkeypatch.context() as readback:
+                    readback.setattr(IntegerHeartbeatDesktopApplication, "collection_tasks", unavailable_tasks)
+                    stopped=client.post(path,params=params,headers=headers)
+                    budget=client.get("/api/v2/integer/ready",headers=headers).json()["collection_finite_budget"]
+                    assert budget["parked_native_slots"]==0
+                    assert stopped.status_code==200 and stopped.json()["drain"]=="DRAINED",stopped.text
+                    assert client.get(base+"/status",params=params,headers=headers).json()["drained"] is True
+                    observed=client.get("/api/v2/integer/unattended/tasks",params=params,headers=headers).json()
+                    original=next(run for run in observed["other_runs"] if run["owner"]=="heartbeat")
+                    assert original["run_id"]==body["run_id"] and original["tasks_binding"]=="UNAVAILABLE"
+                    assert original["tasks"]==[] and not original["individual_stop_available"]
             assert stopped.status_code==200, stopped.text
             assert stopped.json()["drain"]=="DRAINED"
             assert client.get("/api/v2/integer/unattended/status",params=params,headers=headers).json()["state"]=="OPEN"
@@ -819,7 +833,8 @@ def test_private_runtime_heartbeat_transfer_selected_peer_roundtrip(monkeypatch,
     assert action(host,"import-heartbeat-transfer","first.zip")=="failed"
 
 
-def test_heartbeat_batch_individual_window_preserves_sibling_and_native_fence(monkeypatch,tmp_path,enrolled):
+@pytest.mark.parametrize("readback_unavailable", [False, True])
+def test_heartbeat_batch_individual_window_preserves_sibling_and_native_fence(monkeypatch,tmp_path,enrolled,readback_unavailable):
     from threading import Thread,Lock
     from time import monotonic,sleep
     owned,leaf,control,_,_=runtime_site_fixture(monkeypatch,tmp_path,enrolled,extra_devices=True)
@@ -878,10 +893,24 @@ def test_heartbeat_batch_individual_window_preserves_sibling_and_native_fence(mo
         assert status["items"][3]["observed"]==1 and status["items"][3]["state"]=="PARTIAL"
         assert status["state"]=="DRAIN_UNCONFIRMED"
         original_exit.set()
-        recovered=client.post(path,params=scope,headers=headers)
+        with monkeypatch.context() as readback:
+            if readback_unavailable:
+                def unavailable_tasks(_owner):
+                    raise OSError("fixture Heartbeat task readback unavailable")
+
+                readback.setattr(IntegerHeartbeatDesktopApplication, "collection_tasks", unavailable_tasks)
+            recovered=client.post(path,params=scope,headers=headers)
+            budget=client.get("/api/v2/integer/ready",headers=headers).json()["collection_finite_budget"]
+            assert budget["parked_native_slots"]==0
         assert recovered.status_code==200 and recovered.json()["drain"]=="DRAINED",recovered.text
         status=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["heartbeat_batch"]
-        assert status["items"][0]["state"]=="CANCELLED" and status["items"][0]["observed"]==1
+        first=status["items"][0]
+        if readback_unavailable:
+            assert first["state"]=="UNCONFIRMED" and first["reason"]=="TASK_READBACK_UNCONFIRMED"
+            assert not status["active"] and not status["complete_windows"]
+        else:
+            assert first["state"]=="CANCELLED" and first["observed"]==1
+            assert first["reason"] is None
         assert status["items"][2]["state"]=="PARTIAL" and status["items"][3]["state"]=="PARTIAL"
         assert owned.collector_guard_drained
         assert client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["state"]=="OPEN"
