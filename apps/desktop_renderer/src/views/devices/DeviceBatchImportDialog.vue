@@ -114,8 +114,7 @@ function clearWorkbook(){
 async function readWorkbook(sheetName?:string){
   const file=workbookFile.value,site=props.expectedSiteId,launch=props.expectedLaunchId,stamp=generation
   if(!file||busy.value||!active(site,launch,stamp))return
-  busy.value=true;selectedSheet.value='';sourceFile.value='';source.value=undefined;text.value=emptyTable
-  result.value=undefined;snapshot.value=undefined;error.value='';notice.value=''
+  busy.value=true;error.value='';notice.value=''
   try{
     const loaded=await readDeviceImportWorkbook(site,launch,file,sheetName)
     if(!active(site,launch,stamp))return
@@ -127,6 +126,7 @@ async function readWorkbook(sheetName?:string){
     if(typeof loaded.text!=='string'||new TextEncoder().encode(loaded.text).length>65536||loaded.sheet_name===null||
        !loaded.sheets.includes(loaded.sheet_name)||loaded.sheet_name!==(sheetName??loaded.sheets[0])||
        (sheetName===undefined&&loaded.sheets.length!==1))throw Error('工作簿导入范围未核实')
+    result.value=undefined;snapshot.value=undefined;source.value=undefined
     const columns=loaded.source_columns
     if(Array.isArray(columns)&&columns.length===4&&new Set(columns).size===4&&columns.every(c=>typeof c==='string'&&/^[A-D]$/.test(c)))
       source.value={text:loaded.text,columns}
