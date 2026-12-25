@@ -40,6 +40,7 @@ describe('AC Management resource view', () => {
     expect(source).not.toContain('保存手工覆盖')
     expect(source).toContain("openRecentChanges('radio')")
     expect(source).toContain("openRecentChanges('lldp')")
+    expect(source).toContain("openRecentChanges('connection')")
     expect(source).toContain('getAcApRecentChanges')
     expect(source).toContain('最近变化：暂无')
     expect(source).toContain('recent_change_counts')

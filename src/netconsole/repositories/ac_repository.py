@@ -267,6 +267,24 @@ FIT_AP_RESOURCE_HISTORY_FIELDS = (
     "created_at",
 )
 
+FIT_AP_CONNECTION_HISTORY_FIELDS = (
+    "site_id",
+    "site_key",
+    "ac_device_uuid",
+    "ap_uuid",
+    "ap_name",
+    "ap_mac",
+    "connection_ip",
+    "connection_state",
+    "connection_time",
+    "raw_time",
+    "resolved_time",
+    "raw_line",
+    "collected_at",
+    "source",
+    "created_at",
+)
+
 AP_EXTENSION_POINT_FIELDS = (
     "site_id",
     "line_name",
@@ -1416,9 +1434,8 @@ class AcRepository:
                     """
                     SELECT * FROM ac_fit_ap_resources
                     WHERE ac_device_uuid = ?
-                      AND (site_key = ? OR site_key IS NULL OR site_key = '')
                     """,
-                    (ac_device_uuid, self.site_id),
+                    (ac_device_uuid,),
                 ).fetchall()
             ]
             entities = [
@@ -1459,7 +1476,7 @@ class AcRepository:
                         UPDATE ac_fit_ap_resources
                         SET connection_ip = ?, connection_state = ?, connection_time = ?,
                             site_key = ?, connection_record_raw_time = ?,
-                            connection_record_resolved_time = ?,
+                            connection_record_resolved_time = COALESCE(?, connection_record_resolved_time),
                             connection_record_collected_at = ?, updated_at = ?
                         WHERE ac_device_uuid = ? AND ap_uuid = ?
                         """,
@@ -1476,6 +1493,29 @@ class AcRepository:
                             ap_uuid,
                         ),
                     )
+                now = self._now()
+                self._insert(
+                    conn,
+                    "ac_fit_ap_connection_history",
+                    FIT_AP_CONNECTION_HISTORY_FIELDS,
+                    {
+                        "site_id": self.site_id,
+                        "site_key": str(payload.get("site_key") or ""),
+                        "ac_device_uuid": ac_device_uuid,
+                        "ap_uuid": ap_uuid,
+                        "ap_name": str(payload.get("ap_name") or ""),
+                        "ap_mac": str(payload.get("ap_mac") or ""),
+                        "connection_ip": str(payload.get("connection_ip") or ""),
+                        "connection_state": str(payload.get("connection_state") or ""),
+                        "connection_time": str(payload.get("connection_time") or ""),
+                        "raw_time": str(payload.get("connection_record_raw_time") or ""),
+                        "resolved_time": payload.get("connection_record_resolved_time"),
+                        "raw_line": str(source.get("raw_line") or ""),
+                        "collected_at": str(payload.get("connection_record_collected_at") or ""),
+                        "source": "ac_connection_record",
+                        "created_at": now,
+                    },
+                )
                 self._upsert_ap_entity(conn, payload)
                 updated += 1
             if self._transaction is None:
@@ -2595,6 +2635,7 @@ class AcRepository:
             "radio": ("fit_ap_radio_history", "ap_identity"),
             "lldp": ("fit_ap_lldp_history", "resource_key"),
             "optical": ("optical_history", "ap_identity"),
+            "connection": ("ac_fit_ap_connection_history", "ap_uuid"),
         }.get(normalized_kind, ("", ""))
         if not table:
             _fit_ap_history_table(history_kind)
@@ -2602,7 +2643,10 @@ class AcRepository:
         if (start_time is None) != (end_time is None):
             raise ValueError("历史时间范围必须同时提供开始和结束时间")
         with self.database.connect_readonly() as conn:
-            if normalized_kind == "lldp":
+            if normalized_kind == "connection":
+                identity_sql = "site_id=? AND ap_uuid=? AND ac_device_uuid=?"
+                identity_params = (self.site_id, str(ap_uuid), str(ac_device_uuid or ""))
+            elif normalized_kind == "lldp":
                 scope_sql = " AND ac_device_uuid=?" if str(ac_device_uuid or "").strip() else ""
                 scope_params = (str(ac_device_uuid),) if scope_sql else ()
                 identity_sql = f"{identity_column}=?{scope_sql}"
@@ -2610,21 +2654,23 @@ class AcRepository:
             else:
                 identity_sql = f"site_id=? AND {identity_column}=?"
                 identity_params = (self.site_id, str(ap_uuid))
+            order_column = "collected_at" if normalized_kind == "connection" else "changed_at"
+            fallback_column = "created_at" if normalized_kind == "connection" else "changed_at"
             if start_time is None:
                 rows = conn.execute(
                     f"SELECT * FROM {table} WHERE {identity_sql} "
-                    "ORDER BY changed_at DESC, id DESC LIMIT ? OFFSET ?",
+                    f"ORDER BY {order_column} DESC, id DESC LIMIT ? OFFSET ?",
                     (*identity_params, max(1, int(limit)), max(0, int(offset))),
                 ).fetchall()
             else:
                 recent_limit = "LIMIT 10" if normalized_kind in {"radio", "lldp"} else ""
                 rows = conn.execute(
                     f"WITH recent AS (SELECT * FROM {table} WHERE {identity_sql} "
-                    f"ORDER BY changed_at DESC, id DESC {recent_limit}) "
+                    f"ORDER BY {order_column} DESC, id DESC {recent_limit}) "
                     "SELECT * FROM recent "
-                    "WHERE julianday(COALESCE(NULLIF(collected_at, ''), changed_at)) >= julianday(?) "
-                    "AND julianday(COALESCE(NULLIF(collected_at, ''), changed_at)) <= julianday(?) "
-                    "ORDER BY julianday(COALESCE(NULLIF(collected_at, ''), changed_at)) DESC, id DESC "
+                    f"WHERE julianday(COALESCE(NULLIF(collected_at, ''), {fallback_column})) >= julianday(?) "
+                    f"AND julianday(COALESCE(NULLIF(collected_at, ''), {fallback_column})) <= julianday(?) "
+                    f"ORDER BY julianday(COALESCE(NULLIF(collected_at, ''), {fallback_column})) DESC, id DESC "
                     "LIMIT ? OFFSET ?",
                     (*identity_params, start_time, end_time, max(1, int(limit)), max(0, int(offset))),
                 ).fetchall()
@@ -2649,6 +2695,7 @@ class AcRepository:
             "radio": ("fit_ap_radio_history", "ap_identity"),
             "lldp": ("fit_ap_lldp_history", "resource_key"),
             "optical": ("optical_history", "ap_identity"),
+            "connection": ("ac_fit_ap_connection_history", "ap_uuid"),
         }.get(normalized_kind, ("", ""))
         if not table:
             _fit_ap_history_table(history_kind)
@@ -2656,7 +2703,10 @@ class AcRepository:
         if (start_time is None) != (end_time is None):
             raise ValueError("历史时间范围必须同时提供开始和结束时间")
         with self.database.connect_readonly() as conn:
-            if normalized_kind == "lldp":
+            if normalized_kind == "connection":
+                identity_sql = "site_id=? AND ap_uuid=? AND ac_device_uuid=?"
+                identity_params = (self.site_id, str(ap_uuid), str(ac_device_uuid or ""))
+            elif normalized_kind == "lldp":
                 scope_sql = " AND ac_device_uuid=?" if str(ac_device_uuid or "").strip() else ""
                 scope_params = (str(ac_device_uuid),) if scope_sql else ()
                 identity_sql = f"{identity_column}=?{scope_sql}"
@@ -2671,19 +2721,21 @@ class AcRepository:
                 ).fetchone()
             else:
                 recent_limit = "LIMIT 10" if normalized_kind in {"radio", "lldp"} else ""
+                order_column = "collected_at" if normalized_kind == "connection" else "changed_at"
+                fallback_column = "created_at" if normalized_kind == "connection" else "changed_at"
                 row = conn.execute(
                     f"WITH recent AS (SELECT * FROM {table} WHERE {identity_sql} "
-                    f"ORDER BY changed_at DESC, id DESC {recent_limit}) "
+                    f"ORDER BY {order_column} DESC, id DESC {recent_limit}) "
                     "SELECT COUNT(*) AS total FROM recent "
-                    "WHERE julianday(COALESCE(NULLIF(collected_at, ''), changed_at)) >= julianday(?) "
-                    "AND julianday(COALESCE(NULLIF(collected_at, ''), changed_at)) <= julianday(?)",
+                    f"WHERE julianday(COALESCE(NULLIF(collected_at, ''), {fallback_column})) >= julianday(?) "
+                    f"AND julianday(COALESCE(NULLIF(collected_at, ''), {fallback_column})) <= julianday(?)",
                     (*identity_params, start_time, end_time),
                 ).fetchone()
         total = int(row["total"] if row is not None else 0)
-        return total if normalized_kind == "optical" else min(10, total)
+        return total if normalized_kind == "optical" or start_time is not None else min(10, total)
 
     def get_fit_ap_recent_change_counts(self, ap_uuid: str) -> dict[str, int]:
-        counts = {"radio": 0, "lldp": 0, "optical": 0}
+        counts = {"radio": 0, "lldp": 0, "optical": 0, "connection": 0}
         if not str(ap_uuid or "").strip():
             return counts
         queries = {
@@ -2700,6 +2752,11 @@ class AcRepository:
             "optical": (
                 "SELECT COUNT(*) AS total FROM optical_history "
                 "WHERE site_id=? AND ap_identity=?",
+                (self.site_id, str(ap_uuid)),
+            ),
+            "connection": (
+                "SELECT COUNT(*) AS total FROM ac_fit_ap_connection_history "
+                "WHERE site_id=? AND ap_uuid=?",
                 (self.site_id, str(ap_uuid)),
             ),
         }
@@ -4154,7 +4211,7 @@ class AcRepository:
                 "last_resource_update_at": payload.get("collected_at") or now,
                 "connection_state": connection_state or existing_data.get("connection_state"),
                 "connection_record_raw_time": (
-                    self._clean_identity_value(payload.get("connection_record_raw_time"))
+                    str(payload.get("connection_record_raw_time") or "").strip() or None
                     if connection_observed
                     else existing_data.get("connection_record_raw_time")
                 ),

@@ -113,7 +113,7 @@ let recentRequest = 0
 const recentLoading = ref(false)
 const recentError = ref('')
 const recentPage = ref<AcApHistoryPage | null>(null)
-const recentKind = ref<'radio' | 'lldp' | 'optical'>('radio')
+const recentKind = ref<'radio' | 'lldp' | 'optical' | 'connection'>('radio')
 const currentLldpRows = ref<AcCurrentLldp[]>([])
 const currentLldpLoading = ref(false)
 const currentLldpError = ref('')
@@ -128,7 +128,7 @@ const resourceExportBusy = ref(false)
 const resourceExportSaving = ref(false)
 const lastResourceExportTask = ref<AcWebTask | null>(null)
 const recentInvariantWarnings = new Set<string>()
-const recentTitle = computed(() => ({ radio: 'Radio 最近变化', lldp: 'LLDP 最近变化', optical: '光衰最近变化' }[recentKind.value]))
+const recentTitle = computed(() => ({ radio: 'Radio 最近变化', lldp: 'LLDP 最近变化', optical: '光衰最近变化', connection: '连接记录最近变化' }[recentKind.value]))
 const fitApAdvancedFilterCount = computed(() => [
   store.displayedApFilters?.models.length,
   store.displayedApFilters?.switches.length,
@@ -137,7 +137,7 @@ const fitApAdvancedFilterCount = computed(() => [
 ].filter(Boolean).length)
 const fitApAdvancedFiltersActive = computed(() => fitApAdvancedFilterCount.value > 0)
 
-function recentChangeCount(kind: 'radio' | 'lldp' | 'optical'): number {
+function recentChangeCount(kind: 'radio' | 'lldp' | 'optical' | 'connection'): number {
   const count = Number(store.selected?.recent_change_counts?.[kind] || 0)
   if (count > 10) {
     const warningKey = `ac:${kind}`
@@ -1323,6 +1323,10 @@ const recentColumns = computed<NcTableColumn<Record<string, unknown>>[]>(() => (
     ['module_model', '模块型号'], ['module_vendor', '厂商'],
     ['wavelength', '波长'], ['transmission_distance', '传输距离'], ['connector_type', '连接器'], ['status', '状态'], ['error_message', '错误'],
   ],
+  connection: [
+    ['collected_at', '采集时间'], ['connection_state', '连接状态'], ['connection_ip', '连接 IP'],
+    ['connection_time', '设备时间'], ['raw_time', '原始时间'], ['resolved_time', '解析时间'],
+  ],
 }[recentKind.value] as string[][]).map(([key, label]) => acColumn(key, label, key === 'collected_at' ? 'datetime' : key.includes('interface') ? 'port' : key.includes('mac') || key === 'bbssid' ? 'mac' : key.includes('error') ? 'error' : 'text', {
   displayValue: (row) => displayColumnValue(key, row[key]),
   ...(key.includes('error') ? { align: 'left' as const, alignmentReason: 'long-text' } : {}),
@@ -1575,7 +1579,7 @@ async function startVerboseRefresh(scope: 'all' | 'selected'): Promise<void> {
   await store.startFitApVerbose(scope, ids)
 }
 
-async function openRecentChanges(kind: 'radio' | 'lldp' | 'optical'): Promise<void> {
+async function openRecentChanges(kind: 'radio' | 'lldp' | 'optical' | 'connection'): Promise<void> {
   if (!store.selected) return
   if (recentChangeCount(kind) <= 0) return
   const request = ++recentRequest
@@ -2389,7 +2393,7 @@ function formatBytes(value: number): string {
 
             <RouterLink :to="{ name: 'rail-trackside-ap-business', query: { engineering_ap: store.selected.ap.id } }">在轨交中编辑工程关联</RouterLink>
 
-            <h3 class="detail-section-title">AC 连接记录</h3>
+            <div class="section-heading"><h3>AC 连接记录</h3><el-button v-if="isFeatureEnabled('capability.ac.fit_ap.history') && recentChangeCount('connection') > 0" link type="primary" @click="openRecentChanges('connection')">最近变化 ({{ recentChangeCount('connection') }})</el-button><span v-else-if="isFeatureEnabled('capability.ac.fit_ap.history')" class="recent-change-empty">最近变化：暂无</span></div>
             <el-descriptions :column="2" border>
               <el-descriptions-item label="连接状态">{{ display(store.selected.connection.state) }}</el-descriptions-item>
               <el-descriptions-item label="连接 IP">{{ display(store.selected.connection.ip_address) }}</el-descriptions-item>
