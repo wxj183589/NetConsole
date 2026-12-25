@@ -2,6 +2,7 @@
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import DeviceManagementInventory from './DeviceManagementInventory.vue'
+import DeviceInventoryFacts from './DeviceInventoryFacts.vue'
 import { organizationTree } from './useDeviceInventory'
 import { routerKey } from 'vue-router'
 import { ApiRequestError } from '../../api/client'
@@ -166,6 +167,48 @@ describe('mature persistent inventory', () => {
     await clickText(wrapper, '备 · 198.51.100.8'); await flushPromises()
     expect(m.lldp).toHaveBeenCalledTimes(3)
     expect(wrapper.text()).not.toContain('已验证：0 个邻居')
+    wrapper.unmount()
+  })
+
+  it.each([
+    { kind: 'switch', role: 'BACKUP', address: '192.0.2.1' },
+    { kind: 'switch', role: 'PRIMARY', address: '192.0.2.99' },
+    { kind: 'fit_ap', role: 'BACKUP', address: '192.0.2.1' },
+    { kind: 'fit_ap', role: 'PRIMARY', address: '192.0.2.99' },
+  ])('invalidates displayed and pending $kind facts when the same address ID becomes $role $address', async ({ kind, role, address }) => {
+    const original = { address_id: 3, role: 'PRIMARY', address: '192.0.2.1' }
+    m.detail.mockResolvedValueOnce({ site_id: 8, launch_id: launch, device: { ...device, kind },
+      controller_id: null, controller_name: null, addresses: { items: [original], has_more: false, next_cursor: null },
+      ports: { items: [], has_more: false, next_cursor: null }, fit_aps: { items: [], has_more: false, next_cursor: null } })
+    const response = { site_id: 8, launch_id: launch, device_id: highId, fit_ap_id: highId, address_id: 3,
+      status: 'observed', observed_at_ns: '1797916500000000000', next_cursor: null,
+      items: [{ local_interface: 'Previous-Evidence', interface: 'Previous-Evidence', rx_dbm: -3, tx_dbm: null,
+        observed_at_ns: '1797916500000000000' }] }
+    const read = kind === 'switch' ? m.lldp : m.optical
+    read.mockReset().mockResolvedValueOnce(response)
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '详情'); await flushPromises()
+    await clickText(wrapper, '主 · 192.0.2.1'); await flushPromises()
+    const facts = wrapper.getComponent(DeviceInventoryFacts)
+    expect(facts.text()).toContain('Previous-Evidence')
+    const detail = facts.props('detail')
+    detail.addresses.items = [{ ...original }]
+    await flushPromises()
+    expect(facts.text()).toContain('Previous-Evidence')
+    detail.addresses.items = [{ address_id: 3, role, address }]
+    await flushPromises()
+    expect(facts.text()).not.toContain('Previous-Evidence')
+    expect(facts.find('[aria-pressed="true"]').exists()).toBe(false)
+    let finish!: (value: typeof response) => void
+    read.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await clickText(wrapper, `${role === 'PRIMARY' ? '主' : '备'} · ${address}`)
+    const signal = read.mock.lastCall?.[1].signal as AbortSignal
+    detail.addresses.items = [{ ...original }]
+    await flushPromises()
+    expect(signal.aborted).toBe(true)
+    finish(response); await flushPromises()
+    expect(facts.text()).not.toContain('Previous-Evidence')
+    expect(facts.findComponent({ name: 'V2CollectionHistoryPanel' }).exists()).toBe(false)
     wrapper.unmount()
   })
 
