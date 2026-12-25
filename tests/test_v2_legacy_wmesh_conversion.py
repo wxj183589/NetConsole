@@ -16,7 +16,7 @@ from netconsole.application.rail_transit.v2_legacy_wmesh_conversion import (
 )
 from netconsole.storage.quiescent_sqlite import QuiescentSqliteError
 from scripts.storage.convert_v1_device_static import convert
-from scripts.storage.reconcile_v1_ground_wmesh import reconcile_v1_ground_wmesh
+from scripts.storage.reconcile_v1_ground_wmesh import preview_v1_ground_wmesh, reconcile_v1_ground_wmesh
 
 _WHEN = "2026-12-22T12:00:00.123456789+08:00"
 _UTC_NS = 1797912000123456789
@@ -277,6 +277,15 @@ def test_site_audit_requires_original_identity_and_never_infers_address_role(tmp
         "PARTIAL_RADIO_REPORT": 1, "CURRENT_STATIC_ADDRESS_NOT_FOUND": 1, "NOT_A_WMESH_CONNECTION_REPORT": 1,
     }
     assert "mr-fixture" not in repr(audit) and "192.0.2.10" not in repr(audit)
+    _add_receive_indexes(index)
+    files_before[index] = index.read_bytes()
+    preview = preview_v1_ground_wmesh(index, received_window=("2026-12-22T04:00:00.123456789Z", "2026-12-22T04:00:00.123456790Z"),
+                                      **args, **options)
+    assert preview["time_basis"] == "ORIGINAL_RECEIVE_TIME" and preview["before_exclusive"] is True
+    assert preview["counts"] == audit.counts()
+    assert preview["not_established"] == ["HISTORICAL_ADDRESS_ROLE", "V2_SOURCE_GENERATION",
+                                         "PRODUCT_HISTORY_IMPORT_RECEIPT"]
+    assert "mr-fixture" not in repr(preview) and "192.0.2.10" not in repr(preview)
     with pytest.raises(ValueError, match="digest differs"):
         reconcile_v1_ground_wmesh(index, **(args | {"approved_device_sha256": "0" * 64}), **options)
     with pytest.raises(ValueError, match="site"):
@@ -288,3 +297,72 @@ def test_site_audit_requires_original_identity_and_never_infers_address_role(tmp
         with pytest.raises(ValueError, match="Static records differ"):
             reconcile_v1_ground_wmesh(index, **(args | {"target_snapshot": changed_snapshot}), **options)
     assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == files_before
+
+
+def _add_receive_indexes(index):
+    with closing(sqlite3.connect(index)) as con, con:
+        con.executescript("""
+            CREATE INDEX idx_ground_history_wmesh_events_time_desc ON ground_unattended_wmesh_events
+                (site_id, julianday(receive_time) DESC, CAST(id AS TEXT) ASC);
+            CREATE INDEX idx_ground_wmesh_raw_line ON ground_unattended_wmesh_events
+                (site_id, raw_file_id, raw_line_number);
+        """)
+
+
+def test_original_receive_window_filters_before_raw_and_keeps_exact_offset_boundary(tmp_path, monkeypatch):
+    index = _index(tmp_path)
+    _add_receive_indexes(index)
+    stamps = (
+        "2026-12-19T16:00:00.123456788Z", "2026-12-20T00:00:00.123456789+08:00",
+        "2026-12-19T16:00:00.123456790Z", "2026-12-19T16:00:00.123456791Z",
+    )
+    for number, stamp in enumerate(stamps):
+        file_id = _segment(index, f"segment-{number}", [_raw(receive_time=stamp)])
+        _event(index, file_id, 1, receive_time=stamp)
+    before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    read = conversion._verified_lines
+    opened = []
+
+    def tracked(root, row, line_numbers):
+        opened.append(row["relative_path"])
+        return read(root, row, line_numbers)
+
+    monkeypatch.setattr(conversion, "_verified_lines", tracked)
+    received = ("2026-12-19T16:00:00.123456789Z", stamps[-1])
+    result = prepare_legacy_wmesh_conversion(index, site_id="fixture", received_window=received)
+    assert [row.legacy_event_id for row in result.candidates] == [2, 3]
+    assert sorted(opened) == ["active/run/segment-1.ndjson", "active/run/segment-2.ndjson"]
+    assert not result.excluded
+    assert {path: path.read_bytes() for path in before} == before
+    assert {path for path in tmp_path.rglob("*") if path.is_file()} == before.keys()
+    opened.clear()
+    monkeypatch.setattr(conversion, "_MAX_EVENTS", 3)
+    with pytest.raises(ValueError, match="bounded conversion size"):
+        prepare_legacy_wmesh_conversion(index, site_id="fixture", received_window=received)
+    assert not opened
+
+
+def test_receive_window_fails_closed_without_indexes_or_indexable_clock(tmp_path, monkeypatch):
+    index = _index(tmp_path)
+    window = ("2026-12-19T16:00:00Z", "2026-12-19T16:01:00Z")
+    monkeypatch.setattr(conversion, "_verified_lines", lambda *args: pytest.fail("must not open Raw"))
+    with pytest.raises(ValueError, match="preview indexes unavailable"):
+        prepare_legacy_wmesh_conversion(index, site_id="fixture", received_window=window)
+    _add_receive_indexes(index)
+    _event(index, None, None, receive_time="not-a-timestamp")
+    with pytest.raises(ValueError, match="unindexed WMESH receive time"):
+        prepare_legacy_wmesh_conversion(index, site_id="fixture", received_window=window)
+
+
+def test_duplicate_raw_locator_outside_the_window_is_still_rejected(tmp_path, monkeypatch):
+    index = _index(tmp_path)
+    _add_receive_indexes(index)
+    inside = "2026-12-19T16:00:00Z"
+    file_id = _segment(index, "shared", [_raw(receive_time=inside)])
+    _event(index, file_id, 1, receive_time=inside)
+    _event(index, file_id, 1, receive_time="2026-12-20T16:00:00Z")
+    monkeypatch.setattr(conversion, "_verified_lines", lambda *args: pytest.fail("must not open duplicate Raw"))
+    result = prepare_legacy_wmesh_conversion(index, site_id="fixture",
+                                            received_window=(inside, "2026-12-19T16:01:00Z"))
+    assert not result.candidates
+    assert [item.reason for item in result.excluded] == ["DUPLICATE_RAW_REFERENCE"]

@@ -47,6 +47,7 @@ class WmeshSiteAudit:
 def reconcile_v1_ground_wmesh(
     index: Path, *, source_site: str, target_site: int, display_name: str,
     approved_device_sha256: str, target_snapshot: bytes, include_fit_aps: bool = False,
+    received_window: tuple[str, str] | None = None,
 ) -> WmeshSiteAudit:
     """Check the selected-site index, including per-row missing evidence.
 
@@ -55,7 +56,7 @@ def reconcile_v1_ground_wmesh(
     Historical role proof and import receipts are separate contracts.
     """
     snapshot = preflight_static_snapshot(target_snapshot, expected_site_id=target_site)
-    evidence = prepare_legacy_wmesh_conversion(index, site_id=source_site)
+    evidence = prepare_legacy_wmesh_conversion(index, site_id=source_site, received_window=received_window)
     site_root = index.parents[3]
     options = {} if include_fit_aps is False else {"include_fit_aps": include_fit_aps}
     identity = reconcile_device_identities(
@@ -102,3 +103,24 @@ def reconcile_v1_ground_wmesh(
         result.append(WmeshIdentityAuditRow(row.legacy_event_id, inventory_id_matches, device_id, address_id, tuple(findings)))
     return WmeshSiteAudit(source_site, target_site, identity.source_sha256, identity.target_static_sha256,
                           tuple(sorted(result, key=lambda row: row.legacy_event_id)))
+
+
+def preview_v1_ground_wmesh(
+    index: Path, *, source_site: str, target_site: int, display_name: str,
+    approved_device_sha256: str, target_snapshot: bytes, received_window: tuple[str, str],
+    include_fit_aps: bool = False,
+) -> dict:
+    """Return anonymous counts for one original receive-time window."""
+    if received_window is None:
+        raise ValueError("a half-open original receive-time window is required")
+    audit = reconcile_v1_ground_wmesh(
+        index, source_site=source_site, target_site=target_site, display_name=display_name,
+        approved_device_sha256=approved_device_sha256, target_snapshot=target_snapshot,
+        include_fit_aps=include_fit_aps, received_window=received_window,
+    )
+    return {
+        "time_basis": "ORIGINAL_RECEIVE_TIME",
+        "before_exclusive": True,
+        "counts": audit.counts(),
+        "not_established": ["HISTORICAL_ADDRESS_ROLE", "V2_SOURCE_GENERATION", "PRODUCT_HISTORY_IMPORT_RECEIPT"],
+    }

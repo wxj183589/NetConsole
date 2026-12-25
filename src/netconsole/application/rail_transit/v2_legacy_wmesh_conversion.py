@@ -262,7 +262,43 @@ def _candidate(row: sqlite3.Row, line: bytes) -> LegacyWmeshCandidate:
     )
 
 
-def _read_candidates(conn: sqlite3.Connection, root: Path, site_id: str) -> LegacyWmeshConversion:
+_TIME_INDEX = "idx_ground_history_wmesh_events_time_desc"
+_LOCATOR_INDEX = "idx_ground_wmesh_raw_line"
+
+
+def _require_index_search(conn, sql, args, index, range_terms):
+    details = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + sql, args)]
+    if (any("AUTOMATIC" in detail or "TEMP B-TREE" in detail for detail in details)
+            or not any("SEARCH " in detail and index in detail and range_terms in detail for detail in details)):
+        raise ValueError("indexed WMESH preview range unavailable")
+
+
+def _window_clauses(conn, site_id, window):
+    # SQLite's Julian-day expression rounds the fractional timestamp. Enlarge
+    # the seek by one second per endpoint, then use exact integer nanoseconds
+    # on the bounded candidates before opening any Raw object.
+    start, end = window
+    missing = f"""SELECT 1 FROM ground_unattended_wmesh_events INDEXED BY {_TIME_INDEX}
+                  WHERE site_id=? AND julianday(receive_time) IS NULL LIMIT 1"""
+    duplicate = f"""SELECT id FROM ground_unattended_wmesh_events INDEXED BY {_LOCATOR_INDEX}
+                    WHERE site_id=? AND raw_file_id=? AND raw_line_number=? LIMIT 2"""
+    try:
+        _require_index_search(conn, missing, (site_id,), _TIME_INDEX, "<expr>=?")
+        _require_index_search(conn, duplicate, (site_id, "", 1), _LOCATOR_INDEX, "raw_line_number=?")
+    except sqlite3.OperationalError as exc:
+        raise ValueError("required WMESH preview indexes unavailable") from exc
+    if conn.execute(missing, (site_id,)).fetchone():
+        raise ValueError("unindexed WMESH receive time prevents a complete window preview")
+    index = f"INDEXED BY {_TIME_INDEX}"
+    where = "WHERE e.site_id=? AND julianday(e.receive_time)>=? AND julianday(e.receive_time)<=?"
+    julian = 2440587.5
+    day_ns = 86_400_000_000_000
+    return index, where, (site_id, julian + (start - 10**9) / day_ns,
+                          julian + (end + 10**9) / day_ns), duplicate
+
+
+def _read_candidates(conn: sqlite3.Connection, root: Path, site_id: str,
+                     window: tuple[int, int] | None = None) -> LegacyWmeshConversion:
     conn.row_factory = sqlite3.Row
     raw_columns = {row[1] for row in conn.execute("PRAGMA table_info('ground_unattended_raw_files')")}
     if "gzip_path" in raw_columns:
@@ -272,24 +308,33 @@ def _read_candidates(conn: sqlite3.Connection, root: Path, site_id: str) -> Lega
         gzip_projection = "NULL AS gzip_path"
     else:
         raise ValueError("unrecognized legacy WMESH Raw index schema")
-    cursor = conn.execute(
-        f"""
+    index, where, bounds, duplicate = _window_clauses(conn, site_id, window) if window is not None else ("", "", (), "")
+    order = "julianday(e.receive_time) DESC, CAST(e.id AS TEXT) ASC" if window is not None else "e.id"
+    sql = f"""
         SELECT e.id, e.site_id, e.run_id, e.device_uuid, e.device_id, e.train_id, e.mr_role,
                e.event_type, e.receive_time, e.source_ip, e.raw_file_id, e.raw_line_number,
                r.file_id AS registered_id, r.site_id AS raw_site, r.run_id AS raw_run,
                r.device_uuid AS raw_device, r.data_type, r.status AS raw_status, r.archive_status,
                r.relative_path, {gzip_projection}, r.record_count, r.size_bytes, r.sha256
-          FROM ground_unattended_wmesh_events AS e
+          FROM ground_unattended_wmesh_events AS e {index}
           LEFT JOIN ground_unattended_raw_files AS r ON r.file_id = e.raw_file_id
-         ORDER BY e.id LIMIT ?
-        """, (_MAX_EVENTS + 1,),
-    )
+          {where}
+         ORDER BY {order} LIMIT ?
+        """
+    args = (*bounds, _MAX_EVENTS + 1)
+    if window is not None:
+        _require_index_search(conn, sql, args, _TIME_INDEX, "<expr>>? AND <expr><?")
+        _require_index_search(conn, sql, args, "SEARCH r ", "file_id=?")
     rows = []
-    for row in cursor:
-        if len(rows) == _MAX_EVENTS:
+    for count, row in enumerate(conn.execute(sql, args), 1):
+        if count > _MAX_EVENTS:
             raise ValueError("legacy WMESH source exceeds the bounded conversion size")
         if sum(len(value) for value in row if isinstance(value, (str, bytes))) > _MAX_ROW_METADATA:
             raise ValueError("legacy WMESH index row exceeds the metadata budget")
+        if window is not None:
+            timestamp = _receive_ns(row["receive_time"])
+            if not window[0] <= timestamp < window[1]:
+                continue
         rows.append(row)
     excluded = []
     candidates = []
@@ -307,7 +352,8 @@ def _read_candidates(conn: sqlite3.Connection, root: Path, site_id: str) -> Lega
             exclude(row, "NOT_A_WMESH_CONNECTION_REPORT")
         elif not row["registered_id"] or type(locator[1]) is not int or locator[1] <= 0:
             exclude(row, "RAW_REFERENCE_UNAVAILABLE")
-        elif locators[locator] != 1:
+        elif (locators[locator] != 1 or (window is not None and
+                len(conn.execute(duplicate, (site_id, *locator)).fetchall()) != 1)):
             exclude(row, "DUPLICATE_RAW_REFERENCE")
         elif (row["data_type"] != "syslog" or row["raw_site"] != site_id or row["raw_run"] != row["run_id"]
               or row["raw_device"] not in (None, "", row["device_uuid"])):
@@ -347,13 +393,22 @@ def _read_candidates(conn: sqlite3.Connection, root: Path, site_id: str) -> Lega
     )
 
 
-def prepare_legacy_wmesh_conversion(index: Path, *, site_id: str) -> LegacyWmeshConversion:
+def prepare_legacy_wmesh_conversion(index: Path, *, site_id: str,
+                                    received_window: tuple[str, str] | None = None) -> LegacyWmeshConversion:
     """Read one selected stopped V1 development site or an isolated fixture.
 
     Candidates must be mapped to an approved V2 site/device/address and committed
     through a migration-aware receipt path before any formal V2 event readback.
     Partial or malformed report details remain original Raw evidence only.
     """
+    window = None
+    if received_window is not None:
+        if not isinstance(received_window, tuple) or len(received_window) != 2:
+            raise ValueError("a half-open original receive-time window is required")
+        start, end = map(_receive_ns, received_window)
+        if not 0 <= start < end or end - start > 31 * 86_400_000_000_000:
+            raise ValueError("original receive-time window must be nonempty and at most 31 days")
+        window = start, end
     site_id = require_legacy_wmesh_site_id(site_id)
     if not isinstance(index, Path) or not index.is_absolute() or ".." in index.parts:
         raise ValueError("an explicit absolute V1 Ground index path is required")
@@ -363,4 +418,4 @@ def prepare_legacy_wmesh_conversion(index: Path, *, site_id: str) -> LegacyWmesh
         if (not index.is_relative_to(test_runs) or len(index.relative_to(test_runs).parts) < 2 + len(expected)
                 or index.parts[-len(expected):] != expected):
             raise ValueError("source must be the selected V1 development site or an isolated Workspace fixture")
-    return read_quiescent_sqlite(index, lambda conn: _read_candidates(conn, index.parent, site_id))
+    return read_quiescent_sqlite(index, lambda conn: _read_candidates(conn, index.parent, site_id, window))
