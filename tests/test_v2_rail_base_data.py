@@ -66,6 +66,11 @@ def test_vehicle_base_data_explicit_home_and_cold_read(admitted):  # noqa: F811
         refreshed = c.get(path, params=scope, headers=headers).json()
         assert refreshed["stations"][0] == station | {"name": "A renamed"}
         assert refreshed["segments"][0] == segment | {"from_station": "A renamed"}
+        for category in ("stations", "segments"):
+            exported = c.get(path+"/export", params=scope|{"category":category}, headers=headers)
+            assert exported.status_code == 200, exported.text
+            rows = list(csv.reader(StringIO(exported.content.decode("utf-8-sig"))))
+            assert rows[1][1] == refreshed["stations"][0]["name"] == refreshed["segments"][0]["from_station"]
     restarted=admitted.admission()
     with restarted.hold_site() as (s,_,__), closing(s._open("static")) as db:
         assert db.execute("SELECT vehicle_id,fleet_code,home_org_id FROM vehicles ORDER BY vehicle_id").fetchall()[0]==(identity,"Train-A-corrected",None)

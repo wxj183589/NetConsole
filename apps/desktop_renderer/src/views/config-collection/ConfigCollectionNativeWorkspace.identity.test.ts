@@ -12,7 +12,7 @@ vi.mock('../../platform/runtime', () => ({
   getPlatformAdapter: () => ({ requestV2NativeCollection: m.collect, startV2ConfigBatch: m.start, exportV2ConfigSnapshot: m.exportFile }),
 }))
 vi.mock('../../api/client', () => ({ apiRequest: m.api }))
-vi.mock('../../components/config-diff/ConfigDiffViewer.vue', () => ({ default: { template: '<div />' } }))
+vi.mock('../../components/config-diff/ConfigDiffViewer.vue', () => ({ default: { name: 'ConfigDiffViewer', props: ['model'], template: '<div />' } }))
 import ConfigCollectionNativeWorkspace from './ConfigCollectionNativeWorkspace.vue'
 
 afterEach(() => { setSiteContextMode('legacy'); clearSiteContext(); vi.clearAllMocks() })
@@ -40,6 +40,17 @@ function open() {
     const index = devices.findIndex(row => row.device_id === query.get('device_id'))
     if (index < 0) throw new Error('unexpected target ' + path)
     expect(query.get('address_id')).toBe(String(11 + index))
+    if (url.pathname.endsWith('/config-snapshot/compare') && historyPages) {
+      expect(query.get('task_id')).toBe('200'); expect(query.get('config_type')).toBe('running')
+      expect(query.get('right_device_id')).toBe(devices[index]!.device_id); expect(query.get('right_address_id')).toBe(String(11 + index))
+      expect(query.get('right_task_id')).toBe('21'); expect(query.get('right_config_type')).toBe('saved')
+      const lines = Array.from({ length: 1200 }, (_, row) => 'line ' + (row + 1))
+      const original = [...lines.slice(0, -1), 'ORIGINAL TAIL'], modified = [...lines.slice(0, -1), 'MODIFIED TAIL']
+      return { ...scope, left: { ...snapshot(index), task_id: '200', config_type: 'running', content: original.join('\n') },
+        right: { ...snapshot(index), config_type: 'saved', content: modified.join('\n') }, comparison: {
+          rows: original.map((text, row) => ({ left_line: row + 1, right_line: row + 1, left_text: text, right_text: modified[row], status: row === 1199 ? '~' : '=' })),
+          summary: { added: 0, removed: 0, modified: 1 } } }
+    }
     if (url.pathname.endsWith('/config-snapshot') && historyPages) {
       const before = query.get('before_task_id')
       if (before) {
@@ -76,17 +87,30 @@ function open() {
   }
 }
 
-it('loads and opens a snapshot older than the first 100 on its exact target', async () => {
-  const { wrapper, choose, setHistoryPages } = open()
+it('opens, compares and exports history across the first 100 on its exact target with complete details', async () => {
+  const { wrapper, choose, click, devices, setHistoryPages } = open()
   try {
     await flushPromises(); setHistoryPages(); await choose(0)
     expect(wrapper.text()).toContain('100 次采集')
+    await wrapper.findAll('button').filter(button => button.text() === '设为左侧')[0]!.trigger('click')
+    await wrapper.get('[data-testid="config-snapshot-type"]').setValue('saved')
     await wrapper.get('[data-testid="config-history-more"]').trigger('click'); await flushPromises()
     expect(wrapper.text()).toContain('101 次采集')
     expect(wrapper.find('[data-testid="config-history-more"]').exists()).toBe(false)
     await wrapper.findAll('button').filter(button => button.text() === '查看').at(-1)!.trigger('click'); await flushPromises()
     expect(wrapper.get('[data-testid="config-result-source"]').text()).toContain('Task 21')
-    expect(wrapper.text()).toContain('running TEST 0')
+    expect(wrapper.text()).toContain('saved TEST 0')
+    await wrapper.findAll('button').filter(button => button.text() === '设为右侧').at(-1)!.trigger('click')
+    await click('比较左右快照'); await flushPromises()
+    const model = wrapper.findComponent({ name: 'ConfigDiffViewer' }).props('model')
+    expect(model.original.content.endsWith('ORIGINAL TAIL')).toBe(true)
+    expect(model.modified.content.endsWith('MODIFIED TAIL')).toBe(true)
+    expect(model.rows).toHaveLength(1200)
+    expect(model.rows.at(-1)).toMatchObject({ originalLine: 1200, modifiedLine: 1200, originalText: 'ORIGINAL TAIL', modifiedText: 'MODIFIED TAIL', status: 'modified' })
+    await click('导出 JSON'); await flushPromises()
+    expect(m.exportFile).toHaveBeenLastCalledWith({ kind: 'comparison', format: 'json',
+      left: { deviceId: devices[0]!.device_id, addressId: '11', taskId: '200', configType: 'running' },
+      right: { deviceId: devices[0]!.device_id, addressId: '11', taskId: '21', configType: 'saved' } })
   } finally { wrapper.unmount() }
 })
 
