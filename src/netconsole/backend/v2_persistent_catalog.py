@@ -3785,18 +3785,18 @@ def open_v2_persistent_catalog(
                         raise HTTPException(409,"exact active finite plan unavailable",headers=_NO_STORE) from None
                     ping_selected=aggregate_quick_ping_selected
                     hb_selected=aggregate_heartbeat_selected
+                    owned_syslog=cycle_syslog_scope
                 # The selected owners remain reserved until both real native
                 # drain and the continuation thread's exit are confirmed.
                 if ping_selected:runtime_quick_ping_batch.request_stop()
                 if hb_selected:runtime_heartbeat_batch.request_stop()
-                # Stop only a run this plan actually acquired (or retained
-                # from a prior Ground plan), never an independent listener.
-                if not syslog_lock.acquire(blocking=False):return False
-                try:
-                    if cycle_syslog_scope is not None:
-                        application,expected_scope=cycle_syslog_scope
+                # Only a listener owned by this reserved plan can delay its drain.
+                if owned_syslog is not None:
+                    if not syslog_lock.acquire(blocking=False):return False
+                    try:
+                        application,expected_scope=owned_syslog
                         if (syslog_application is not application or application.current_scope!=expected_scope
-                                or cycle_syslog_scope!=ground_syslog_scope):
+                                or owned_syslog!=ground_syslog_scope):
                             raise RuntimeError("Ground Syslog owner changed without drain proof")
                         try:sealed=application.stop() is True
                         except (OSError,RuntimeError,TypeError,ValueError,sqlite3.DatabaseError):sealed=False
@@ -3804,9 +3804,9 @@ def open_v2_persistent_catalog(
                             if application.shutdown_resources_released:
                                 unattended_cycles.mark_local_drain_fault("SYSLOG_ARCHIVE_UNCONFIRMED")
                             return False
-                        ground_syslog_archive_confirmed=cycle_syslog_scope
-                finally:
-                    syslog_lock.release()
+                        ground_syslog_archive_confirmed=owned_syslog
+                    finally:
+                        syslog_lock.release()
                 if unattended_cycles.active:return False
                 ping_drained = not ping_selected or (not runtime_quick_ping_request.locked()
                     and drain_confirmed(runtime_quick_ping_batch.shutdown_drained))
