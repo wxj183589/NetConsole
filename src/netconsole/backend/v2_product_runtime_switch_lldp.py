@@ -125,7 +125,7 @@ def qualify_runtime_switch_lldp(site):
         _qualify(db, site.site_id)
 
 
-def _verify_native_lldp_current(site,root,held,row,target):
+def _verify_native_lldp_current(site,root,held,row,target,*,native_required=True):
     """Exact native terminal proof for the stored reported-neighbor snapshot.
 
     LLDP holds the current facts in Dynamic and immutable evidence in the
@@ -135,6 +135,16 @@ def _verify_native_lldp_current(site,root,held,row,target):
     device,address,source,generation,stamp,digest,neighbors_json=row
     rows=read_collection_history(site,operation="SWITCH_LLDP",device_id=device,address_id=address,
         after_observed_at_ns=stamp,before_observed_at_ns=stamp+1 if stamp<9223372036854775807 else None,limit=2)
+    # The private Profile can be lost or registered again. Exact historical
+    # target, source, generation, timestamp and native locator still identify
+    # the original observation. Do not infer native origin from a missing
+    # Profile or source name; independent imported provenance stays separate.
+    if not native_required and not any(
+        (item.source_id,item.generation_id)==(source,generation)
+        and item.raw_locator==f"switch_lldp/session-{item.session_id}/1.raw"
+        for item in rows
+    ):
+        return
     if len(rows)!=1:
         raise ValueError("LLDP Current terminal History not unique")
     item=rows[0]
@@ -260,8 +270,6 @@ class ProductRuntimeSwitchLldpCoordinator(BoundedSwitchPreparations, RuntimeFini
                 row=db.execute(_READ,(device_id,address_id)).fetchone()
             if row is None or str(row[4])!=current["observed_at_ns"]:
                 raise ValueError("LLDP Current changed during verification")
-            # Independent machine return keeps its already established
-            # reader; this correction concerns registered local capture.
             with hold_profile(runtime) as (_,__,local,file_id):
                 if local is None:
                     if runtime._local_profile_id is not None:
@@ -272,8 +280,9 @@ class ProductRuntimeSwitchLldpCoordinator(BoundedSwitchPreparations, RuntimeFini
                 elif row[2]==local.source_id:
                     if row[3]!=local.generation_id:
                         raise ValueError("LLDP Current local generation differs")
-                    try:
-                        _verify_native_lldp_current(site,root,held,row,target)
-                    except PermissionError as exc:
-                        raise ValueError("LLDP Current terminal evidence unconfirmed") from exc
+                try:
+                    _verify_native_lldp_current(site,root,held,row,target,
+                        native_required=local is not None and row[2]==local.source_id)
+                except PermissionError as exc:
+                    raise ValueError("LLDP Current terminal evidence unconfirmed") from exc
             return current
