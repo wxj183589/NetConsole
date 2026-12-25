@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   listIntegerCatalogDevices: vi.fn(),
   listIntegerCatalogOrganizations: vi.fn(),
   startIntegerQuickPing: vi.fn(),
+  updateIntegerCatalogDevice: vi.fn(),
 }))
 
 vi.mock('../../api/v2IntegerCatalog', async (importOriginal) => ({
@@ -28,6 +29,7 @@ vi.mock('../../api/v2IntegerCatalog', async (importOriginal) => ({
   listIntegerCatalogDevices: mocks.listIntegerCatalogDevices,
   listIntegerCatalogOrganizations: mocks.listIntegerCatalogOrganizations,
   startIntegerQuickPing: mocks.startIntegerQuickPing,
+  updateIntegerCatalogDevice: mocks.updateIntegerCatalogDevice,
 }))
 vi.mock('../../stores/siteContext', () => ({
   activeSiteContext: mocks.activeSiteContext,
@@ -69,6 +71,7 @@ afterEach(() => {
   mocks.listIntegerCatalogDevices.mockReset()
   mocks.listIntegerCatalogOrganizations.mockReset()
   mocks.startIntegerQuickPing.mockReset()
+  mocks.updateIntegerCatalogDevice.mockReset()
 })
 
 describe('V2 integer device management route', () => {
@@ -761,6 +764,43 @@ const exactDetail = {
   addresses: relatedPage([{ address_id: 1, role: 'PRIMARY', address: '192.0.2.1' }]),
   ports: relatedPage([{ port_id: '9007199254740997', name: 'Synthetic port' }]),
 }
+
+it.each(['saved','stale'] as const)('keeps device organization edit open until exact readback is %s', async resultState => {
+  const organization = { org_id: '88', parent_org_id: null, name: 'Target station', kind: 'station' }
+  mocks.listIntegerCatalogDevices.mockResolvedValue({ ...scopeA, items: [exactDevice], next_cursor: null, has_more: false })
+  mocks.listIntegerCatalogOrganizations.mockResolvedValue({ ...scopeA, items: [organization], next_cursor: null, has_more: false })
+  mocks.updateIntegerCatalogDevice.mockResolvedValue({ ...scopeA, device_id: exactDevice.device_id })
+  const changedDetail = { ...exactDetail, device: { ...exactDevice, org_id: '88' } }
+  mocks.getIntegerCatalogDevice
+    .mockResolvedValueOnce(exactDetail)
+    .mockResolvedValueOnce(resultState === 'saved' ? changedDetail : exactDetail)
+    .mockResolvedValueOnce(changedDetail)
+  const wrapper = mount(V2IntegerDeviceManagementView, {
+    props: { expectedSiteId: scopeA.site_id, expectedLaunchId: scopeA.launch_id, persistentReadOnly: false },
+    global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
+  })
+  await flushPromises()
+  await wrapper.get('button.detail-link').trigger('click')
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text() === '编辑设备')!.trigger('click')
+  const editor = wrapper.get('section[aria-label="V2 设备编辑"]')
+  await editor.findAll('select')[1]!.setValue('88')
+  await editor.get('form').trigger('submit')
+  await flushPromises()
+  expect(mocks.updateIntegerCatalogDevice).toHaveBeenCalledWith(scopeA.site_id, exactDevice.device_id, expect.objectContaining({
+    org_id: '88', expected_org_id: null,
+  }))
+  if (resultState === 'saved') {
+    expect(wrapper.find('section[aria-label="V2 设备编辑"]').exists()).toBe(false)
+    expect(mocks.getIntegerCatalogDevice).toHaveBeenCalledTimes(3)
+  } else {
+    expect(wrapper.find('section[aria-label="V2 设备编辑"]').exists()).toBe(true)
+    expect(wrapper.get('[role="alert"]').text()).toContain('设备组织关联读回与目标不一致')
+    expect(editor.findAll('select')[1]!.element).toHaveProperty('value', '88')
+    expect(mocks.getIntegerCatalogDevice).toHaveBeenCalledTimes(2)
+  }
+  wrapper.unmount()
+})
 
 function mountPersistent(persistentReadOnly = true) {
   mocks.listIntegerCatalogDevices.mockImplementation(async (site: string) => ({
