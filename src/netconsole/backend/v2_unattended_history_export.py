@@ -378,7 +378,7 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                     for kind in probe_kinds:
                         scope=HistoryIndexSelection(kind,selected_device,selected_address,role,start_text,end_text,
                                                      collection_id)
-                        other=HistoryIndexSelection(kind,selected_device,selected_address,"BACKUP" if role=="PRIMARY" else "PRIMARY",start_text,end_text)
+                        other=HistoryIndexSelection(kind,selected_device,selected_address,"BACKUP" if role=="PRIMARY" else "PRIMARY",start_text,end_text,collection_id)
                         if read_history_index(site,other,limit=1)[0]:
                             raise PermissionError("历史地址角色与当前登记不一致，拒绝不完整导出")
                         selections.append(scope)

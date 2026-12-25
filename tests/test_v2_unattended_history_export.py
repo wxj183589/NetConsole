@@ -319,3 +319,72 @@ def test_enrolled_mesh_export_reconciles_history_tasks_facts_and_raw(monkeypatch
     assert item["facts"] == [{"peer_name": "peer-a", "reported_link_state": "UP"}]
     assert base64.b64decode(item["raw"]["payload_base64"]) == payload
     assert base64.b64decode(item["raw"]["receipt_base64"]) == receipt
+
+
+@pytest.mark.parametrize("opposite_run,selected_run,allowed", [
+    (112, 111, True),
+    (112, None, False),
+    (111, 111, False),
+])
+def test_enrolled_heartbeat_export_checks_other_role_within_selected_run(monkeypatch, opposite_run, selected_run, allowed):
+    from contextlib import contextmanager, nullcontext
+    from io import BytesIO
+    import tempfile
+    from netconsole.application.rail_transit import v2_persistent_history_index as probe_history
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.repositories import v2_integer_catalog as catalog
+    from netconsole.repositories import v2_persistent_collection_tasks as tasks
+
+    runtime = object.__new__(ProductRuntimeAdmission)
+    folder = "file:heartbeat-role-scope?mode=memory&cache=shared"
+    site = SimpleNamespace(site_id=19, active=lambda: True, transaction_guard=nullcontext,
+                           _open=lambda domain: sqlite3.connect(folder, uri=True))
+    stamp = "2027-01-15T00:00:00.000+00:00"
+    target_ip = "192.0.2.1"
+    payload = b'{"resp":{"host":"192.0.2.1","seq":9,"rtt":2.5}}'
+
+    def evidence(run, sequence, role):
+        scope = (run, sequence, site.site_id, 3, 4, 17, 13, role, target_ip)
+        slot = SimpleNamespace(scope=lambda: scope, target=target_ip)
+        receipt, seal = _receipt(slot, payload, stamp, 200)
+        return _project(slot, payload, stamp, 200, seal), receipt
+
+    primary, receipt = evidence(111, 222, "PRIMARY")
+    opposite, _ = evidence(opposite_run, 223, "BACKUP")
+    bound = CollectionHistoryItem(101, 202, 19, "HEARTBEAT", 3, 4, 17, 13, "PRIMARY", _OBSERVED,
+                                  "OBSERVED", 1, sha256(receipt).hexdigest(), "b"*32, "c"*32,
+                                  "heartbeat/run-111/222.raw")
+    terminal = CollectionTaskStatus(101, 202, "HEARTBEAT", "COMPLETED", "OBSERVED", 1, _OBSERVED)
+
+    @contextmanager
+    def held(_runtime, *, exclusive=False):
+        assert exclusive
+        yield site, None, None
+
+    def verified(_site, _root, _held, **scope):
+        assert (scope["run_id"], scope["sequence"], scope["role"], scope["include_raw"]) == (111, 222, "PRIMARY", True)
+        return primary, bound, payload, receipt
+
+    monkeypatch.setattr(ProductRuntimeAdmission, "hold_site", held)
+    monkeypatch.setattr(ProductRuntimeAdmission, "collector_guard_drained", property(lambda _: True))
+    monkeypatch.setattr(tempfile, "TemporaryFile", lambda **_: BytesIO())
+    monkeypatch.setattr(catalog.IntegerCatalog, "get_device", lambda *_a, **_k:
+                        SimpleNamespace(addresses=SimpleNamespace(items=[SimpleNamespace(address_id=13, role="PRIMARY")])))
+    monkeypatch.setattr(probe_history, "read_enrolled_heartbeat_fact", verified)
+    monkeypatch.setattr(tasks, "read_collection_task", lambda *_: terminal)
+    selection = dict(operation="HEARTBEAT", from_at=stamp, before_at="2027-01-16T00:00:00Z",
+                     device_id=17, address_id=13, collection_id=selected_run)
+    with closing(site._open("history")) as db:
+        with db:
+            db.execute(foundation._HEARTBEAT_FACTS_DDL)
+            db.execute(foundation._HEARTBEAT_HISTORY_RANGE_DDL)
+            db.executemany("INSERT INTO heartbeat_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (primary, opposite))
+        if not allowed:
+            with pytest.raises(PermissionError, match="历史地址角色与当前登记不一致"):
+                enrolled_export.build_enrolled_unattended_history_export(runtime, **selection)
+            return
+        spool = enrolled_export.build_enrolled_unattended_history_export(runtime, **selection)
+        document = json.loads(b"".join(enrolled_export.iter_enrolled_export(spool)))
+    assert document["collection_id"] == 111
+    assert [(fact["run_id"], fact["role"]) for item in document["items"] for fact in item["facts"]] == [(111, "PRIMARY")]
+    assert document["summary"] == {"items": 1, "facts": 1, "complete_committed_range": True}
