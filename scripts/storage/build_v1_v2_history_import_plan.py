@@ -12,6 +12,8 @@ import stat
 from pathlib import Path
 from typing import Any
 
+from netconsole.core.runtime_environment import test_data_root_base
+
 V2_DATABASES = ("static.sqlite3", "dynamic.sqlite3", "tasks.sqlite3", "history.sqlite3")
 UNPROVEN_IDENTITY_FIELDS = (
     "v1_device_uuid_to_v2_device_id",
@@ -97,7 +99,7 @@ def build_import_plan(
         "source": {
             "site_id": source_site_id,
             "inventory_sha256": inventory_sha256,
-            "domains": {name: {"inventory": evidence, "sha256": _sha256(_canonical(evidence))}
+            "domains": {name: {"inventory": evidence, "normalized_inventory_evidence_sha256": _sha256(_canonical(evidence))}
                          for name, evidence in sorted(domain_evidence.items())},
         },
         "target": {
@@ -149,7 +151,8 @@ def main(argv: list[str] | None = None) -> int:
             inventory, source_site_id=args.source_site, target_site_id=args.target_site_id,
             static_snapshot=args.static_snapshot.read_bytes(), inventory_sha256=args.inventory_sha256,
         )
-        output = _checked_output(args.output, Path(__file__).absolute().parents[2])
+        repository_root = Path(__file__).absolute().parents[2]
+        output = _checked_output(args.output, test_data_root_base(repository_root))
         payload = json.dumps(plan, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
         with output.open("x", encoding="utf-8") as stream:
             stream.write(payload)
