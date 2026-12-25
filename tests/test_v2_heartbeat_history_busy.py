@@ -14,7 +14,7 @@ from test_v2_product_runtime_heartbeat import _STAMP, adapter, catalog, heartbea
 
 
 @pytest.mark.parametrize("fault", [
-    "tasks-locked", "history-transient", "history-still-locked", "native-exit-pending",
+    "tasks-locked", "history-transient", "history-extended-busy", "history-still-locked", "native-exit-pending",
     "task-binding-changed", "raw-changed", "history-already-committed", "history-then-tasks-locked",
     "history-raw-only",
 ])
@@ -47,8 +47,14 @@ def test_heartbeat_resumes_exact_slot_after_real_sqlite_busy(monkeypatch, tmp_pa
         except sqlite3.OperationalError as error:
             attempts.append((error.sqlite_errorname, error.sqlite_errorcode))
             saw_busy.set()
-            if fault == "history-transient":
+            if fault in {"history-transient", "history-extended-busy"}:
                 assert released.wait(5)
+            if fault == "history-extended-busy":
+                # Keep the actual SQLite lock and emulate a build returning its
+                # extended BUSY code at the adapter boundary.
+                extended = sqlite3.OperationalError(str(error))
+                extended.sqlite_errorcode = sqlite3.SQLITE_BUSY_TIMEOUT
+                raise extended from error
             raise
 
     def publish_fact(*args, **kwargs):
@@ -167,7 +173,7 @@ def test_heartbeat_resumes_exact_slot_after_real_sqlite_busy(monkeypatch, tmp_pa
             assert len(facts) == 1 and facts[0][-1] == digest
         if after_commit:
             assert facts == committed
-        if fault == "history-then-tasks-locked":
+        if fault in {"history-then-tasks-locked", "history-extended-busy"}:
             assert len(publications) == 2
         indexed = query(history, "SELECT outcome, fact_count, raw_receipt_sha256 FROM collection_history_index WHERE task_id=?", (task_id,))
         expected_outcome = "RAW_ONLY" if raw_only else "OBSERVED"
