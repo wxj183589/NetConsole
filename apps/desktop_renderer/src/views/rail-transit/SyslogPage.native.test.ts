@@ -141,6 +141,46 @@ describe('mature Syslog native page', () => {
     wrapper.unmount()
   })
 
+  it.each([false, true])('allows listener correction after reopening only with verified release %s', async (released) => {
+    const listener = { ...savedListener, revision: 'a'.repeat(64) }
+    const failed = { ...readyStatus, state: 'UNAVAILABLE', saved_listener: listener, runtime_owner: true,
+      runtime_admission: released, resources_released: released, loss: { failure_code: 'LISTENER_UNAVAILABLE' } }
+    const changed = { ...listener, port: 6514, revision: 'b'.repeat(64) }
+    nativeApi.status.mockResolvedValue(failed)
+    nativeApi.config.mockResolvedValue({ ...binding, saved_listener: listener })
+    nativeApi.save.mockImplementation(async () => {
+      nativeApi.status.mockResolvedValue({ ...failed, saved_listener: changed })
+      return { ...binding, saved_listener: changed }
+    })
+    const first = shallowMount(SyslogPage, { props: { nativeStartBlocked: true } })
+    try {
+      await flushPromises()
+      expect(first.get('[data-testid="mature-syslog-edit-config"]').attributes('disabled')).toBeDefined()
+    } finally { first.unmount() }
+
+    const reopened = shallowMount(SyslogPage)
+    try {
+      await flushPromises()
+      const vm = reopened.vm as unknown as { nativeDraft?: { port: number }; nativeConfigEditable: boolean;
+        editNativeConfig: () => void; saveNativeConfig: () => Promise<void> }
+      expect(vm.nativeConfigEditable).toBe(released)
+      vm.editNativeConfig()
+      if (released) {
+        expect(vm.nativeDraft).toBeDefined()
+        vm.nativeDraft!.port = changed.port
+        await vm.saveNativeConfig()
+        expect(nativeApi.save).toHaveBeenCalledExactlyOnceWith(scope.siteId, scope.launchId,
+          { address: listener.address, port: changed.port, tcp_enabled: true, udp_enabled: true },
+          listener.revision, expect.any(AbortSignal))
+      } else {
+        expect(vm.nativeDraft).toBeUndefined()
+        expect(nativeApi.save).not.toHaveBeenCalled()
+      }
+      expect(nativeApi.reopen).not.toHaveBeenCalled()
+      expect(nativeApi.stop).not.toHaveBeenCalled()
+    } finally { reopened.unmount() }
+  })
+
   it('blocks duplicate listener start after an ambiguous response and permits a scoped stop retry', async () => {
     nativeApi.reopen.mockRejectedValueOnce(new Error('connection interrupted after start'))
     nativeApi.stop.mockRejectedValueOnce(new Error('drain not confirmed'))
