@@ -156,10 +156,6 @@ class _BoundedQuickPingOwner:
         self._held = held
         try:
             self._child = spawn(claim.address, len(self._slots), _RUN_SECONDS)
-            with self._lock:
-                stop_requested = self._stop_requested
-            if stop_requested:
-                self._child.request_stop()
         except (ProcessBudgetExceeded, _ProvenQuickPingPrelaunchRejection):
             # The process budget or native prelaunch rejected before Popen.
             # The one-shot claim remains consumed, but no process depends on
@@ -168,7 +164,17 @@ class _BoundedQuickPingOwner:
             self._held = None
             raise
         receipts = []
+        stop_error: Exception | None = None
         try:
+            with self._lock:
+                stop_requested = self._stop_requested
+            if stop_requested:
+                try:
+                    self._child.request_stop()
+                except Exception as error:
+                    # A child exists. Preserve buffered Raw and confirm exit
+                    # before propagating the stop request failure.
+                    stop_error = error
             for payload, stamp, timeout in self._child.records():
                 # Cancellation stops new process output; it must not discard
                 # already accepted bytes during the bounded pipe drain.
@@ -183,13 +189,18 @@ class _BoundedQuickPingOwner:
         finally:
             status = self._child.finish()
             if type(status) is not int:
-                raise RuntimeError("Quick Ping child exit unconfirmed; reservation held")
+                error = RuntimeError("Quick Ping child exit unconfirmed; reservation held")
+                if stop_error is not None:
+                    raise error from stop_error
+                raise error
             with self._lock:
                 self._finished = True
                 stop_requested = self._stop_requested
             held.close()
             self._held = None
             self._child = None
+        if stop_error is not None:
+            raise stop_error
         if stop_requested:
             raise QuickPingStopped("Quick Ping stopped before Raw capture completed")
         # The pinned single-target fping uses 1 for an unreachable host. Only

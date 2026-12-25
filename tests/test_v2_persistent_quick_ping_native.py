@@ -12,7 +12,12 @@ import pytest
 from netconsole.application.rail_transit import v2_persistent_quick_ping_native as native
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.services.job_center.local_process_adapter import ProcessBudget, ProcessBudgetExceeded
-from test_v2_persistent_collector_lease import enrolled
+from test_v2_persistent_collector_lease import (
+    bounded_owner as bounded_owner,
+    enrolled as enrolled,
+    pending_dispatch as pending_dispatch,
+    quick_ping as quick_ping,
+)
 
 
 class _Child:
@@ -388,3 +393,55 @@ def test_stop_drains_already_received_native_pipe_and_releases_budget(registry):
     assert tuple(record[0] for record in records) == lines[1:]
     assert adapter.finish() == -1
     assert not registry and child.stdout.closed and budget.snapshot().active == 0
+
+
+@pytest.mark.parametrize("bounded_owner", [4], indirect=True)
+@pytest.mark.parametrize("late_exit", [False, True])
+def test_stop_during_native_launch_keeps_buffered_raw_after_stop_error(bounded_owner, monkeypatch, registry, late_exit):
+    owner, tasks, paths, writes, exclusive = bounded_owner
+    line = b"already buffered before the first stop attempt\r\n"
+    budget = ProcessBudget(limit=1)
+    released, stop_attempts = [], []
+
+    class Child(_Child):
+        def terminate(self):
+            stop_attempts.append(True)
+            raise OSError("native stop failed")
+
+        def wait(self, timeout):
+            if late_exit:
+                raise native.subprocess.TimeoutExpired("fping", timeout)
+            return super().wait(timeout)
+
+    child = Child(line, natural_status=1)
+
+    def pin_tools(stack):
+        stack.callback(released.append, True)
+        return tasks.parent / "fping.exe"
+
+    def popen(*_args, **_kwargs):
+        assert owner.request_stop() and not stop_attempts
+        return child
+
+    monkeypatch.setattr(native, "default_process_budget", lambda: budget)
+    monkeypatch.setattr(native, "_pin_tools", pin_tools)
+    monkeypatch.setattr(native.subprocess, "Popen", popen)
+
+    if late_exit:
+        with pytest.raises(RuntimeError, match="exit unconfirmed") as pending:
+            owner.run(native._spawn_desktop, allow_unreachable=True)
+        assert isinstance(pending.value.__cause__, OSError)
+        assert exclusive and registry == {child} and budget.snapshot().active == 1 and not released
+        assert not owner.release_after_confirmed_exit()
+        assert exclusive and registry == {child} and budget.snapshot().active == 1 and not released
+        child.status = 1
+    else:
+        with pytest.raises(OSError, match="native stop failed"):
+            owner.run(native._spawn_desktop, allow_unreachable=True)
+        assert not exclusive and len(stop_attempts) == 1
+
+    assert stop_attempts and owner.received_count == 1
+    assert writes == paths[1:3] and paths[1].read_bytes() == line and paths[2].read_bytes()
+    assert owner.release_after_confirmed_exit()
+    assert not exclusive and not registry and child.stdout.closed
+    assert budget.snapshot().active == 0 and released == [True]
