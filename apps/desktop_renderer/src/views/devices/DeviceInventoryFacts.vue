@@ -47,8 +47,10 @@ function resetFacts() {
 }
 function resetScope() { selectedAddress.value = ''; resetFacts() }
 watch(() => [props.siteId, props.launchId, props.detail.device.device_id, kind.value], resetScope, { flush: 'sync' })
-watch(addresses, rows => {
-  if (!rows.some(row => identity(row.address_id) === selectedAddress.value)) resetScope()
+watch(() => addresses.value.map(row => [identity(row.address_id), row.role, row.address]), (rows, previous) => {
+  const selected = rows.find(row => row[0] === selectedAddress.value)
+  const before = previous.find(row => row[0] === selectedAddress.value)
+  if (!selected || !before || selected[1] !== before[1] || selected[2] !== before[2]) resetScope()
 }, { flush: 'sync' })
 onBeforeUnmount(resetFacts)
 
