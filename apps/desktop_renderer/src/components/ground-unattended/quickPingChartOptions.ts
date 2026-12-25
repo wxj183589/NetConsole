@@ -19,10 +19,11 @@ export function quickPingChartOption(
     // Archived samples are flat DTOs; live harness rows may wrap the sample.
     const nested = row.sample
     const sample = nested && typeof nested === 'object' ? nested as Record<string, unknown> : row
-    const time = Date.parse(String(row.received_at || row.ts || sample.received_at || sample.ts || ''))
+    const receivedAt = String(row.received_at || row.ts || sample.received_at || sample.ts || '')
+    const time = Date.parse(receivedAt)
     if (!Number.isFinite(time) || (hasFullDomain && (time < axisStart || time > axisEnd))) return []
     const target = String(row.target_ip || sample.target_ip || sample.mr_name || sample.mr_role || '目标')
-    return [{ target, time, ...pingPointValues(sample) }]
+    return [{ target, time, ...(discreteSamples ? { receivedAt } : {}), ...pingPointValues(sample) }]
   }).sort((a, b) => a.time - b.time || a.target.localeCompare(b.target))
   const targetKeys = [...new Set(points.map((point) => point.target))]
   const renderedPoints = boundPointsByTime(points, targetKeys)

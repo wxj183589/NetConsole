@@ -155,6 +155,31 @@ it('discrete mode without facts has no series and no fabricated loss', () => {
   expect(option.series).toEqual([])
 })
 
+it('keeps the exact receipt clock and selected address for a discrete probe, with no tooltip in a gap', () => {
+  const reply = '2026-12-21T08:00:00.123+08:00'
+  const noReply = '2026-12-21T08:00:00.323+08:00'
+  const tooltips = (target: string) => {
+    const option = quickPingChartOption([
+      { target_ip: target, received_at: reply, status: 'SUCCESS', rtt_display_ms: 0 },
+      { target_ip: target, received_at: noReply, status: 'PACKET_LOSS', rtt_display_ms: null },
+    ], 0, readNetConsoleChartTokens(), { connectNulls: false }, undefined, '', undefined, [], true) as {
+      tooltip: { formatter: (params: unknown) => string }
+    }
+    return (axisValue: number) => option.tooltip.formatter([{ axisValue }])
+  }
+  const beforeSwitch = tooltips('192.0.2.4')
+  expect(beforeSwitch(Date.parse(reply))).toContain('接收时间：' + reply)
+  expect(beforeSwitch(Date.parse(reply))).toContain('目标：192.0.2.4')
+  expect(beforeSwitch(Date.parse(reply))).toContain('状态：收到回复')
+  expect(beforeSwitch(Date.parse(reply) + 100)).toBe('')
+  const afterSwitch = tooltips('192.0.2.8')
+  const failed = afterSwitch(Date.parse(noReply))
+  expect(failed).toContain('接收时间：' + noReply)
+  expect(failed).toContain('目标：192.0.2.8')
+  expect(failed).toContain('状态：未收到回复')
+  expect(failed).not.toContain('192.0.2.4')
+})
+
 it('discrete history tooltip preserves differing verified outcomes at the exact same millisecond and marks the shared cursor',()=>{
   const stamp='2026-12-21T00:00:00.123Z',time=Date.parse(stamp)
   const option=quickPingChartOption([

@@ -16,6 +16,7 @@ export interface PingChartPoint {
   errorReason?: string
   target: string
   time: number
+  receivedAt?: string
   rtt: number | null
   loss: number | null
   status: PingChartStatus
@@ -170,7 +171,8 @@ export function pingTooltipFormatter(points: PingChartPoint[], params: unknown, 
   const targets = [...new Set(points.map((point) => point.target))]
   const atTime = discreteSamples ? points.filter((point) => point.time === time) : targets.map((target) => points.find((point) => point.target === target && point.time === time)).filter((point): point is PingChartPoint => Boolean(point))
   const body = atTime.map((point) => [
-    targets.length > 1 ? `目标：${escape(point.target)}` : '',
+    discreteSamples && point.receivedAt ? `接收时间：${escape(point.receivedAt)}` : '',
+    discreteSamples || targets.length > 1 ? `目标：${escape(point.target)}` : '',
     `RTT：${point.rtt === null ? '无数据' : `${escape(point.rtt)} ms`}`,
     `状态：${discreteSamples && point.status === 'SUCCESS' ? PING_REPLY_LABEL
       : discreteSamples && isPingFailureStatus(point.status) ? PING_NO_REPLY_LABEL
@@ -178,7 +180,8 @@ export function pingTooltipFormatter(points: PingChartPoint[], params: unknown, 
     discreteSamples ? '' : `丢包：${point.loss === null ? '无数据' : `${escape(point.loss)}%`}`,
     point.errorReason ? `原因：${escape(point.errorReason)}` : '',
   ].filter(Boolean).join('<br>'))
-  if (!discreteSamples && !body.length && rows[0]?.seriesName) {
+  if (discreteSamples) return body.join('<br><br>')
+  if (!body.length && rows[0]?.seriesName) {
     const target = targetFromSeries(rows[0].seriesName, targets)
     const point = points.find((item) => item.target === target && item.time === time)
     if (point) body.push(`目标：${escape(point.target)}<br>RTT：${point.rtt === null ? (point.status === 'SUCCESS' || point.status === 'UNKNOWN' ? '无数据' : '超时') : `${escape(point.rtt)} ms`}<br>状态：${pingStatusLabel(point.status)}<br>丢包：${point.loss === null ? '无数据' : `${escape(point.loss)}%`}`)
