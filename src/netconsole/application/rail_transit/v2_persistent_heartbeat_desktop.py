@@ -251,10 +251,10 @@ class _PinnedHeartbeatChild:
         self.child = None
         self.finished = False
         self.no_spawn = False
-        self.unconfirmed_cleanup = False
+        self.stop_watcher = None
 
     def poll(self):
-        if not self.finished:
+        if not self.finished or (self.stop_watcher is not None and self.stop_watcher.is_alive()):
             return None
         if self.no_spawn:
             self.tools.close()
@@ -306,8 +306,9 @@ def _bounded_runner(approval, stop, observe, persist):
             pass
         if holder.child is None:
             holder.no_spawn = True  # normal early cancellation before the runner's Popen
-    except FpingProcessExitUnconfirmed:
-        holder.unconfirmed_cleanup = True
+    except FpingProcessExitUnconfirmed as exc:
+        # On a later stop, check that the original watcher and child both exited.
+        holder.stop_watcher = exc.stop_watcher
         raise
     finally:
         if timer is not None:

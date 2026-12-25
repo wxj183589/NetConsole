@@ -106,6 +106,10 @@ class FpingOutputError(RuntimeError):
 class FpingProcessExitUnconfirmed(RuntimeError):
     """A launched child has not been confirmed exited and stays registered."""
 
+    def __init__(self, message: str, *, stop_watcher: threading.Thread | None = None):
+        super().__init__(message)
+        self.stop_watcher = stop_watcher
+
 def run_fping_v5_json(
     target: str = "",
     period_ms: int = 100,
@@ -237,7 +241,7 @@ def run_fping_v5_json(
                 stop_watcher.join(timeout=4.5)
             if process is not None:
                 if stop_watcher is not None and stop_watcher.is_alive():
-                    raise FpingProcessExitUnconfirmed("fping stop is still in progress")
+                    raise FpingProcessExitUnconfirmed("fping stop is still in progress", stop_watcher=stop_watcher)
                 try:
                     _stop_process(process)
                 except Exception as exc:
