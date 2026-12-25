@@ -113,6 +113,37 @@ describe('JobCenterView V2 product integration', () => {
 
   afterEach(() => clearSiteContext())
 
+  it.each([
+    ['ALL_CONFIGURED', '全部已配置'],
+    ['PARTIAL', '部分已配置'],
+  ])('reports %s as configuration when the Tasks lease is denied', async (availability, label) => {
+    const configured = snapshot()
+    if (availability === 'ALL_CONFIGURED') {
+      for (const owner of Object.values(configured.owners)) {
+        if (!owner.configured) Object.assign(owner, { configured: true, state: 'UNAVAILABLE', drain: 'NOT_PROBED' })
+      }
+    }
+    mocks.getIntegerUnattendedTasks.mockResolvedValue({
+      ...configured, availability, aggregate_start_available: false,
+      quick_ping_task: { status: 'UNAVAILABLE', task: null }, other_runs: [],
+    })
+    mocks.apiRequest.mockRejectedValueOnce(Object.assign(new Error('persisted Tasks unavailable or invalid scope'), { status: 409 }))
+    const AlertStub = defineComponent({ props: ['title'], template: '<div>{{ title }}</div>' })
+    const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': AlertStub, 'el-skeleton': true, RouterLink: true } } })
+    try {
+      await flushPromises()
+      const history = wrapper.get('[data-testid="v2-task-history"]')
+      await history.get('[data-testid="v2-task-history-query"]').trigger('click')
+      await flushPromises()
+      expect(history.text()).toContain('persisted Tasks unavailable or invalid scope')
+      const metrics = wrapper.get('[data-testid="v2-job-metrics"]').text()
+      expect(metrics).toContain('采集配置')
+      expect(metrics).toContain(label)
+      expect(metrics).not.toContain('可用')
+      expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
   it('uses the mature layout with real host-bound task evidence and no legacy task API', async () => {
     const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': true, 'el-skeleton': true } } })
     await flushPromises()

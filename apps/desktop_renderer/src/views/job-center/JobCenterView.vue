@@ -803,7 +803,7 @@ function residentProgressLabel(task: TaskItem): string {
     <template v-if="v2Product">
       <div class="job-metrics" data-testid="v2-job-metrics">
         <article><span>总体状态</span><strong>{{ v2StateLabel }}</strong></article>
-        <article class="active"><span>可用采集</span><strong>{{ v2NativeStatus?.availability === 'ALL_CONFIGURED' ? '全部可用' : v2NativeStatus?.availability === 'PARTIAL' ? '部分可用' : v2NativeStatus?.availability === 'EMPTY' ? '暂无配置' : '未读取' }}</strong></article>
+        <article class="active"><span>采集配置</span><strong>{{ v2NativeStatus?.availability === 'ALL_CONFIGURED' ? '全部已配置' : v2NativeStatus?.availability === 'PARTIAL' ? '部分已配置' : v2NativeStatus?.availability === 'EMPTY' ? '暂无配置' : '未读取' }}</strong></article>
         <article><span>任务证据</span><strong>{{ v2Task ? '已读取' : '暂无可展示任务' }}</strong></article>
       </div>
 
