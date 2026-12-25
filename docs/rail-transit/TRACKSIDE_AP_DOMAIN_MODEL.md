@@ -122,3 +122,5 @@ device ID/chassis MAC/管理地址/system name 稳定优先级解析，规划缺
 | `TracksideApDTO` | `station_id`、`section_id`、`identity_entity_id` | 名称、关联状态、LLDP 建议证据 | LLDP 建议只有用户应用后才进入草稿 |
 | `TracksideApPlanRowDTO` | `station_id` | 名称、relation status、候选 ID | 无有效 ID 的历史行必须返回，不得过滤或自动绑定 |
 | `TracksideApBusinessRowDTO` | switch/AP/planning/effective 四类站点 ID；交换机/AP 终端设备 UUID | Identity、LLDP、一致性原因、终端可用状态 | 只读，不反写基础资料、规划或设备凭据 |
+
+V2 的唯一 LLDP 管理 IP 报告仍需核对正式站点归属。AP 与报告交换机都直接绑定到车站、车辆段或停车场，且组织 ID 不同时，关联保留 `ambiguous`，业务页和工作簿不选择交换机或接口，不授权该 AP 的交换机下钻或采集。同名组织仍按不同 ID 处理。原始 LLDP 报告和 Current 观测不改写，独立 AP 光衰保留。线路、其他组织、子组与未登记直属组织不自动推导为站点冲突。

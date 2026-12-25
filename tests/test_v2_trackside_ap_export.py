@@ -21,6 +21,24 @@ _HEADERS = (
 )
 
 
+def test_workbook_marks_formal_station_conflict_without_discarding_independent_optical(inventory):  # noqa: F811
+    site, scope, ap, *_ = inventory
+    parent=site.register_organization("TEST another line", "line")
+    other=site.register_organization("TEST station", "station", parent)
+    site.save_device("TEST unplanned AP",kind="fit_ap",org_id=other,device_id=ap)
+    before={p.name:p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+    result=export.build_trackside_ap_workbook(scope,launch_id=_LAUNCH,ap_name="unplanned")
+    workbook=load_workbook(BytesIO(result.data),data_only=True)
+    try:
+        values=list(workbook["轨旁AP业务"].values)
+        assert len(values)==2 and values[1][1]==values[1][3]=="未知"
+        assert values[1][9]==-7.5
+        evidence=list(workbook["观测证据"].values)[1]
+        assert evidence[1]==str(ap) and evidence[4]=="ambiguous" and evidence[5]=="observed"
+    finally:
+        workbook.close()
+    assert before=={p.name:p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+
 def test_actual_workbook_all_pages_unplanned_station_depot_parking_and_exact_values(inventory):  # noqa: F811
     site, scope, ap, missing, *_ = inventory
     optics = inventory[-1]
