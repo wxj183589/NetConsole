@@ -3,16 +3,19 @@ from io import BytesIO
 
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
+from openpyxl.styles import PatternFill
 
 pytest_plugins = ("test_v2_runtime_metadata_write",)
 
 from netconsole.backend import v2_persistent_catalog as catalog
 
 
-def workbook_bytes_for_device_import(*, multiple=False, invalid_row=False):
+def workbook_bytes_for_device_import(*, multiple=False, invalid_row=False, formatted_tail=False):
     workbook = Workbook()
     workbook.active.append(("名称", "类型", "主地址", "备用地址"))
     workbook.active.append(("Excel Switch", "switch", "192.0.2.44", None))
+    if formatted_tail:
+        workbook.active["A200"].fill = PatternFill(fill_type="solid", fgColor="FFFF00")
     if multiple:
         second = workbook.create_sheet("设备二组 + B")
         second.append(("备用地址", "名称", "主地址", "类型"))
@@ -33,7 +36,7 @@ def workbook_bytes_for_device_import(*, multiple=False, invalid_row=False):
 def test_native_workbook_upload_is_preview_input_only_and_checks_runtime_scope(admitted):
     owner=admitted.owner;headers={"x-netconsole-session":"a"*32};scope={"site_id":"8","requested_launch_id":owner.launch_id}
     d={"org_id":str(admitted.line),"name":"line","kind":"line","parent_org_id":None}
-    content=workbook_bytes_for_device_import()
+    content=workbook_bytes_for_device_import(formatted_tail=True)
     before={p:p.read_bytes() for p in admitted.site.directory.glob("*.sqlite3")}
     with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app,TestClient(app) as c:
         path="/api/v2/integer/catalog/devices/batch-create/workbook"

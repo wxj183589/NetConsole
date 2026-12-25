@@ -3,6 +3,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
 from openpyxl import Workbook
+from openpyxl.styles import PatternFill
 
 from netconsole.services.v2_device_import_workbook import (
     _check_archive,
@@ -46,6 +47,35 @@ def test_maps_reordered_headers_without_losing_blank_source_rows():
     _, text, columns = read_device_workbook("devices.xlsx", content)
     assert columns == ("D", "B", "C", "A")
     assert text == "名称\t类型\t主地址\t备用地址\n\t\t\t\n交换机A\tswitch\t192.0.2.1\t192.0.2.2\n"
+
+
+@pytest.mark.parametrize("last_row", [200, 1048576])
+def test_ignores_empty_formatted_tail_without_hiding_device_rows(last_row):
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.append(HEADERS)
+    sheet.append(("交换机A", "switch", "192.0.2.1", None))
+    sheet[f"A{last_row}"].fill = PatternFill(fill_type="solid", fgColor="FFFF00")
+    stream = BytesIO()
+    workbook.save(stream)
+    workbook.close()
+
+    _, text, _ = read_device_workbook("devices.xlsx", stream.getvalue())
+    assert text == "名称\t类型\t主地址\t备用地址\n交换机A\tswitch\t192.0.2.1\t\n"
+
+
+def test_rejects_nonempty_tail_after_blank_rows_instead_of_silently_truncating():
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.append(HEADERS)
+    sheet.append(("交换机A", "switch", "192.0.2.1", None))
+    sheet["A200"] = "不能丢失的设备"
+    stream = BytesIO()
+    workbook.save(stream)
+    workbook.close()
+
+    with pytest.raises(ValueError, match="最多 100 行"):
+        read_device_workbook("devices.xlsx", stream.getvalue())
 
 
 @pytest.mark.parametrize("headers", [("名称", "名称", "主地址", "备用地址"), ("名称", "类型", "主地址"),
