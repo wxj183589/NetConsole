@@ -316,6 +316,43 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
     } finally { release();wrapper.unmount() }
   })
 
+  it('distinguishes Heartbeat release from unconfirmed Task evidence and allows a fresh plan', async () => {
+    const window = { device_id: 4, address_id: 5, address: '192.0.2.10', role: 'PRIMARY', run_id: 9,
+      task_count: null, observed: null, raw_only: null, unobserved: null, failed: null, pending: null }
+    runtime.heartbeatBatch = { active: true, round: 1, state: 'DRAIN_UNCONFIRMED', complete_windows: false,
+      items: [{ ...window, state: 'DRAIN_UNCONFIRMED', reason: 'NATIVE_EXIT_UNCONFIRMED' }] }
+    const wrapper = await openPage('heartbeat')
+    try {
+      const batch = '[data-testid="v2-heartbeat-batch"]'
+      await waitPage(wrapper, batch)
+      expect(wrapper.get(batch).text()).toContain('排空未确认')
+      expect(wrapper.find('.ground-plan').exists()).toBe(false)
+      expect(countPath('/unattended/start')).toBe(0)
+
+      runtime.aggregateAvailable = true
+      runtime.heartbeatBatch = { active: false, round: 1, state: 'FAILED', complete_windows: false,
+        items: [{ ...window, state: 'UNCONFIRMED', reason: 'TASK_READBACK_UNCONFIRMED' }] }
+      await wrapper.findAll('button').find(button => button.text() === '刷新统一状态')!.trigger('click')
+      await waitPage(wrapper, '.ground-plan')
+      expect(wrapper.get(batch).text()).toContain('采集资源已释放，任务结果未确认')
+      expect(wrapper.get(batch).text()).not.toContain('排空未确认')
+      expect(wrapper.get(batch).text()).toContain('已观测 —')
+      expect(countPath('/unattended/start')).toBe(0)
+
+      const plan = wrapper.get('.ground-plan')
+      await plan.findAll('button').find(button => button.text() === '统一采集配置')!.trigger('click')
+      await flushPromises()
+      wrapper.getComponent({ name: 'GroundNativeStartPlan' }).findComponent({ name: 'ElSelect' }).vm.$emit('update:modelValue', '4')
+      await flushPromises()
+      await plan.findAll('button').find(button => button.text() === '加入 Heartbeat')!.trigger('click')
+      const start = plan.get('[data-testid="ground-plan-start"]')
+      expect(start.attributes('disabled')).toBeUndefined()
+      await start.trigger('click')
+      await vi.waitFor(() => expect(countPath('/unattended/start')).toBe(1))
+      assertNoLegacy()
+    } finally { wrapper.unmount() }
+  })
+
   it('opens the V2 History/Raw replay route from the formal unattended entry', async () => {
     const wrapper = await openPage('heartbeat', true)
     try {

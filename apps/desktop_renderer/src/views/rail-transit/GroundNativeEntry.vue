@@ -157,8 +157,12 @@ const heartbeatBatchReason = (reason:string|null)=>({STOPPED_BEFORE_DISPATCH:'�
   RESOURCE_STOP:'资源约束',ALREADY_ACTIVE:'设备正在采集',SATURATED:'队列资源已满',
   WINDOW_FAILED:'窗口失败',DISPATCH_FAILED:'派发失败',NATIVE_EXIT_UNCONFIRMED:'原生退出未确认',
 } as Record<string,string>)[reason || ''] || (reason ? '请核对当前状态' : '')
-const heartbeatBatchLabel = (state:string)=>({NOT_STARTED:'未启动',QUEUED:'排队',RUNNING:'采集中',COMPLETED:'已完成',
-  PARTIAL:'已结束部分窗口',CANCELLED:'已取消',UNCONFIRMED:'未确认',DRAIN_UNCONFIRMED:'排空未确认'} as Record<string,string>)[state] || '未确认'
+function heartbeatBatchLabel(state:string, reason:string|null):string {
+  if (state==='UNCONFIRMED' && reason==='TASK_READBACK_UNCONFIRMED') return '采集资源已释放，任务结果未确认'
+  const label = ({NOT_STARTED:'未启动',QUEUED:'排队',RUNNING:'采集中',COMPLETED:'已完成',
+    PARTIAL:'已结束部分窗口',CANCELLED:'已取消',UNCONFIRMED:'未确认',DRAIN_UNCONFIRMED:'排空未确认'} as Record<string,string>)[state] || '未确认'
+  return reason ? label + ' · ' + heartbeatBatchReason(reason) : label
+}
 const cycleStateLabel = computed(() => ({
   IDLE:'未启动',RUNNING:'本轮采集中',WAITING:'等候下一轮',STOPPING:'停止并排空中',STOPPED:'已停止',FAILED:'续轮暂停',
 }[unattendedStatus.value?.cycle?.state || 'IDLE']))
@@ -262,9 +266,8 @@ async function changeTab(tab: string | number) {
     <div v-if="unattendedStatus?.heartbeat_batch?.items.length" class="v2-unattended-history" data-testid="v2-heartbeat-batch">
       <strong>Heartbeat 当前轮各管理地址</strong>
       <span v-for="item in unattendedStatus.heartbeat_batch.items" :key="String(item.device_id)+'/'+String(item.address_id)">
-        {{item.role==='PRIMARY'?'主 ':item.role==='BACKUP'?'备 ':''}}{{item.address || '尚未读取地址'}} · {{heartbeatBatchLabel(item.state)}}
-        <template v-if="item.reason"> · {{heartbeatBatchReason(item.reason)}}</template>
-        · 已观测 {{item.observed ?? '—'}} · 待采 {{item.pending ?? '—'}} · 仅原始 {{item.raw_only ?? '—'}} · 未观测槽位 {{item.unobserved ?? '—'}} · 失败 {{item.failed ?? '—'}}
+        {{item.role==='PRIMARY'?'主 ':item.role==='BACKUP'?'备 ':''}}{{item.address || '尚未读取地址'}} · {{heartbeatBatchLabel(item.state, item.reason)}}
+          · 已观测 {{item.observed ?? '—'}} · 待采 {{item.pending ?? '—'}} · 仅原始 {{item.raw_only ?? '—'}} · 未观测槽位 {{item.unobserved ?? '—'}} · 失败 {{item.failed ?? '—'}}
       </span>
     </div>
     <div v-if="ownerRows.length" class="v2-unattended-owners" data-testid="v2-unattended-owner-status" aria-label="当前各业务真实采集状态">
