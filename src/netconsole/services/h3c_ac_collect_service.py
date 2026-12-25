@@ -2879,6 +2879,16 @@ def _collect_single_fit_ap_optical(
     command_results: list[CommandResult] = []
     connection = None
     permit_acquired = False
+
+    def _release_connection_and_permit() -> None:
+        nonlocal connection, permit_acquired
+        if connection is not None:
+            _disconnect(connection)
+            connection = None
+        if permit_acquired and connection_semaphore is not None:
+            connection_semaphore.release()
+            permit_acquired = False
+
     try:
         _safe_log_info("FIT_AP_OPTICAL_AP_STARTED", _detail(ac_device, collect_run_uuid, ap=ap_name))
         target = choose_connection_target(temp_device)
@@ -2905,6 +2915,9 @@ def _collect_single_fit_ap_optical(
             command_results.append(result)
             if result.success:
                 outputs[command] = result.output
+        # The device session is done; free the concurrency permit before the
+        # local-only post-processing (raw log write, parse, DB neighbor match).
+        _release_connection_and_permit()
         _write_raw_files(raw_log_file, commands_file, temp_device, collect_run_uuid, command_results)
         parsed = parse_fit_ap_optical(
             outputs.get("display lldp neighbor-information list", ""),
@@ -2981,6 +2994,7 @@ def _collect_single_fit_ap_optical(
             "_diagnostic_command_results": command_results,
         }
     except CollectionCancelled:
+        _release_connection_and_permit()
         try:
             _write_raw_files(raw_log_file, commands_file, temp_device, collect_run_uuid, command_results)
         except Exception as raw_exc:
@@ -2991,6 +3005,7 @@ def _collect_single_fit_ap_optical(
         message = sanitize_sensitive_text(str(exc), temp_device)
         category = _fit_ap_optical_error_category(message)
         trace = _sanitized_traceback(exc, temp_device)
+        _release_connection_and_permit()
         try:
             _write_raw_files(raw_log_file, commands_file, temp_device, collect_run_uuid, command_results, fatal_error=message)
         except Exception as raw_exc:
@@ -3011,10 +3026,7 @@ def _collect_single_fit_ap_optical(
             "_diagnostic_command_results": command_results,
         }
     finally:
-        if connection is not None:
-            _disconnect(connection)
-        if permit_acquired and connection_semaphore is not None:
-            connection_semaphore.release()
+        _release_connection_and_permit()
 
 
 def _select_fit_ap_neighbor_match(
