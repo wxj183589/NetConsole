@@ -1551,7 +1551,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     wrapper.unmount()
   })
 
-  it('collects only the approved exact switch-port target in native AP detail and rereads current evidence', async () => {
+  it.each(['advanced', 'unchanged'] as const)('collects only the approved exact switch-port target and verifies current readback ($readback)', async readback => {
     const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
     const row: NativeRow = {
       fit_ap_id: '9007199254740995', ac_id: 3, planning_state: 'not_recorded',
@@ -1565,7 +1565,9 @@ describe('TracksideApBusinessView mounted behavior', () => {
     }
     const page: NativePage = { site_id: scope.siteId, launch_id: scope.launchId, items: [row], next_cursor: null,
       facts_status: 'available', verified_zero_switch_observations: 0 }
-    const afterRow: NativeRow = { ...row, link_status: 'UP', switch_rx_power: 0, switch_port_observed_at_ns: '102', updated_at: '102' }
+    const afterRow: NativeRow = readback === 'advanced'
+      ? { ...row, link_status: 'UP', switch_rx_power: 0, switch_port_observed_at_ns: '102', updated_at: '102' }
+      : row
     nativeApi.getTracksideApBusinessPage.mockResolvedValueOnce(page).mockResolvedValue({ ...page, items: [afterRow] })
     nativeApi.getIntegerCatalogDevice.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,
       device: { device_id: row.fit_ap_id, name: row.ap_name, kind: 'fit_ap', retired: false, org_id: 1 },
@@ -1593,14 +1595,24 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(wrapper.get('span[title^="AP 光衰观测："]').attributes('title')).toContain('99 ns')
 
     expect(wrapper.text()).not.toContain('已核实交换机端口观测：链路 UP')
+    const success = vi.spyOn(ElMessage, 'success').mockImplementation(() => '' as never)
+    const warning = vi.spyOn(ElMessage, 'warning').mockImplementation(() => '' as never)
     await buttons(wrapper, '采集交换机端口')[0].trigger('click')
     await flushPromises()
     expect(platformMocks.requestV2NativeCollection).toHaveBeenCalledExactlyOnceWith({
       operation: 'switch-port-inventory', deviceId: String(row.switch_device_id), addressId: String(row.switch_address_id),
     })
     expect(nativeApi.getTracksideApBusinessPage).toHaveBeenCalledTimes(2)
-    expect(wrapper.text()).toContain('已核实交换机端口观测：链路 UP · 收光 0 dBm')
-    expect(wrapper.get('span[title^="交换机端口观测："]').attributes('title')).toContain('102 ns')
+    if (readback === 'advanced') {
+      expect(success).toHaveBeenCalledWith('交换机端口已采集并发布到 V2 当前事实；原始数据已保存。')
+      expect(warning).not.toHaveBeenCalled()
+      expect(wrapper.text()).toContain('已核实交换机端口观测：链路 UP · 收光 0 dBm')
+      expect(wrapper.get('span[title^="交换机端口观测："]').attributes('title')).toContain('102 ns')
+    } else {
+      expect(success).not.toHaveBeenCalled()
+      expect(warning).toHaveBeenCalledWith('交换机端口采集已返回，但当前事实未能读回；请核对历史记录，不要重复采集。')
+      expect(wrapper.text()).not.toContain('已核实交换机端口观测：链路 UP')
+    }
     expect(wrapper.get('span[title^="AP 光衰观测："]').attributes('title')).toContain('99 ns')
     expect(wrapper.get('span[title^="已显示观测中最新时间"]').attributes('title')).toContain('100 ns')
     expect(wrapper.get('span[title^="已显示观测中最新时间"]').attributes('title')).not.toContain('5000000000')
@@ -1608,6 +1620,8 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(wrapper.text()).toContain('SWITCH_PORT_INVENTORY')
     expect(api.startTracksideApUpdate).not.toHaveBeenCalled()
     expect(api.listTracksideApBusiness).not.toHaveBeenCalled()
+    success.mockRestore()
+    warning.mockRestore()
     wrapper.unmount()
   })
 
@@ -1714,8 +1728,11 @@ describe('TracksideApBusinessView mounted behavior', () => {
       await flushPromises()
       if (navigation === 'unchanged') {
         const published = outcome === 'observed' || outcome === 'raw_only'
-        expect(success).toHaveBeenCalledTimes(outcome === 'observed' ? 1 : 0)
-        expect(warning).toHaveBeenCalledTimes(outcome === 'raw_only' ? 1 : 0)
+        expect(success).not.toHaveBeenCalled()
+        expect(warning).toHaveBeenCalledTimes(outcome === 'observed' || outcome === 'raw_only' ? 1 : 0)
+        if (outcome === 'observed') {
+          expect(warning).toHaveBeenCalledWith('交换机端口采集已返回，但当前事实未能读回；请核对历史记录，不要重复采集。')
+        }
         expect(nativeApi.getTracksideApBusinessPage).toHaveBeenCalledTimes(businessReads + Number(published))
         expect(nativeApi.getTracksideApInventorySummary).toHaveBeenCalledTimes(summaryReads + (published ? 2 : 0))
         if (published) expect(historyKeys()).not.toEqual(keysBefore)

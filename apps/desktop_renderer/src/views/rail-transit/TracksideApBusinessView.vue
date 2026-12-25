@@ -1258,6 +1258,7 @@ async function collectNativeSwitchPort(): Promise<void> {
     || row?.switch_device_id == null || row.switch_address_id == null) return
   const deviceId = tracksideApId(row.switch_device_id)
   const addressId = tracksideApId(row.switch_address_id)
+  const previous = row.switch_port_observed_at_ns ?? null
   const isCurrent = () => revision === nativeRevision && key === nativeScopeKey.value && pageActive.value && nativeDetailVisible.value
     && detailGeneration === nativeDetailGeneration
     && String(nativeDetailRow.value?.switch_device_id) === deviceId
@@ -1271,11 +1272,17 @@ async function collectNativeSwitchPort(): Promise<void> {
   try {
     const result = await requestV2NativeCollection({ operation: 'switch-port-inventory', deviceId, addressId })
     if (!isCurrent()) return
-    if (result.status === 'observed') ElMessage.success('交换机端口原始数据已保存，当前事实已发布。')
-    else if (result.status === 'raw_only') ElMessage.warning('交换机端口原始数据已保存，但当前事实尚未发布。')
-    else throw new Error(result.status === 'unconfirmed' ? '采集结果尚未确认，请勿重复操作。' : '交换机端口采集失败，未发布当前事实。')
+    if (result.status === 'raw_only') ElMessage.warning('交换机端口原始数据已保存，但当前事实尚未发布。')
+    else if (result.status !== 'observed') throw new Error(result.status === 'unconfirmed' ? '采集结果尚未确认，请勿重复操作。' : '交换机端口采集失败，未发布当前事实。')
     nativeSwitchPortHistoryRevision.value += 1
     await refreshNativeBusinessAfterCollection()
+    if (!isCurrent()) return
+    if (result.status === 'observed') {
+      const observedAt = nativeDetailRow.value?.switch_port_observed_at_ns ?? null
+      if (observedAt !== null && (previous === null || BigInt(observedAt) > BigInt(previous))) {
+        ElMessage.success('交换机端口已采集并发布到 V2 当前事实；原始数据已保存。')
+      } else ElMessage.warning('交换机端口采集已返回，但当前事实未能读回；请核对历史记录，不要重复采集。')
+    }
   } catch (cause) {
     if (isCurrent()) nativeCollectionError.value = cause instanceof Error ? cause.message : '交换机端口采集失败。'
   } finally {
