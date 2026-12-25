@@ -227,7 +227,15 @@ async function collect() {
     if(disposed||!same(scope)||current!==generation)return
     await loadHistory()
     if(disposed||!same(scope)||current!==generation)return
-    message.value=result.status==='observed'?'运行与保存配置已写入快照历史':result.status==='raw_only'?'原始响应已保留，未确认完整配置':'未确认采集完成'
+    if(result.status==='observed'){
+      const taskId=typeof result.task_id==='string'?result.task_id
+        :Number.isSafeInteger(result.task_id)&&Number(result.task_id)>0?String(result.task_id):''
+      if(!/^[1-9][0-9]{0,18}$/.test(taskId)||!histories.value.some(row=>row.task_id===taskId&&row.outcome==='OBSERVED')){
+        error.value='配置快照历史回读未确认，采集结果未标记为保存成功'
+        return
+      }
+      message.value='运行与保存配置已写入快照历史'
+    }else message.value=result.status==='raw_only'?'原始响应已保留，未确认完整配置':'未确认采集完成'
   }catch{if(!disposed&&same(scope)&&current===generation)error.value='配置采集未确认完成'}
   finally{if(current===generation)busy.value=false}
 }
