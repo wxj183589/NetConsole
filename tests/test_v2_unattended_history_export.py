@@ -136,6 +136,13 @@ def test_stopped_copy_syslog_query_filters_exact_run_and_session(site):
     assert rows == () and not more
 
 
+def test_export_can_filter_exact_collection_session(site):
+    admission, _raw, _receipt = _seed(site, "HEARTBEAT")
+    payload = json.loads(_build(site, "HEARTBEAT", collection_id=admission.session_id))
+    assert [item["task"]["task_id"] for item in payload["items"]] == [admission.task_id]
+    assert payload["collection_id"] == admission.session_id
+
+
 @pytest.mark.parametrize("operation", ["HEARTBEAT", "SYSLOG"])
 def test_export_rejects_missing_facts_despite_matching_tasks_history_and_raw(site, operation):
     _seed(site, operation, publish=False)

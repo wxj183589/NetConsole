@@ -146,6 +146,8 @@ def build_v2_unattended_history_export(
     """
     if operation not in _OPERATIONS:
         raise ValueError("当前 V2 无人值守导出仅支持 Heartbeat 和 Syslog")
+    if collection_id is not None:
+        require_id(collection_id)
     start = _utc_ns(from_at)
     end = _utc_ns(before_at)
     if end <= start or end - start > 31 * 86_400 * 1_000_000_000:
@@ -211,6 +213,7 @@ def build_v2_unattended_history_export(
         "evidence": "V2_TASKS_HISTORY_RAW_FACTS_RECONCILED",
         "site_id": str(site.site_id),
         "operation": operation,
+        **({"collection_id": collection_id} if collection_id is not None else {}),
         "interval": {"from": from_at, "before": before_at, "end_inclusive": False},
         "items": items,
     }
@@ -261,6 +264,8 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
         raise PermissionError("exact enrolled runtime export required")
     if operation not in _ENROLLED_OPERATIONS:
         raise ValueError("当前 V2 无人值守导出不支持该 operation")
+    if collection_id is not None:
+        require_id(collection_id)
     start_text, end_text = history_utc_millis(from_at), history_utc_millis(before_at)
     start, end = history_epoch_millis(start_text)*1_000_000, history_epoch_millis(end_text)*1_000_000
     if not 0 <= start < end <= (1<<63)-1 or end-start > 31*86_400*10**9:
@@ -489,6 +494,7 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                         after_observed_at_ns=start if history_cursor is None else history_cursor[0],
                         before_observed_at_ns=end, limit=_ENROLLED_PAGE,
                         after_task_id=None if history_cursor is None else history_cursor[1],
+                        collection_id=collection_id,
                     )
                     candidates.extend(page)
                     if len(page) < _ENROLLED_PAGE:
