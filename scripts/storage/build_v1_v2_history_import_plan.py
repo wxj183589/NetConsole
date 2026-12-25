@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from netconsole.core.runtime_environment import test_data_root_base
+from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
 
 V2_DATABASES = ("static.sqlite3", "dynamic.sqlite3", "tasks.sqlite3", "history.sqlite3")
 UNPROVEN_IDENTITY_FIELDS = (
@@ -84,13 +85,9 @@ def build_import_plan(
             raise ImportPlanError(f"target database identity mismatch: {filename}")
         identities[filename] = expected
     try:
-        snapshot = json.loads(static_snapshot.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ImportPlanError("Static snapshot must be valid UTF-8 JSON") from exc
-    if (not isinstance(snapshot, dict) or snapshot.get("kind") != "netconsole-v2-static-snapshot"
-            or snapshot.get("schema") != 3 or snapshot.get("site_id") != target_site_id
-            or not isinstance(snapshot.get("records"), dict)):
-        raise ImportPlanError("Static snapshot identity does not match the selected V2 target")
+        preflight_static_snapshot(static_snapshot, expected_site_id=target_site_id)
+    except ValueError as exc:
+        raise ImportPlanError(f"Static snapshot failed V2 preflight: {exc}") from exc
     domain_evidence = _domain_evidence(source)
     return {
         "kind": "netconsole-v1-v2-history-import-plan",
