@@ -15,7 +15,7 @@
 | 交换机、LLDP、轨旁 AP | `TracksideApBusinessView` 的 V2 模式 → trackside_ap、switch_ports、switch_lldp | Static 关联、Dynamic 观察、端口证据 | PARTIAL | 无布点查询与导出，缺测和身份冲突保持未知 |
 | MESH、MR、AP 连接 | 地面无人值守中的 `AcMeshLinkPage`，车载 MR 归档和无线通信历史中的 `NativeMrArchiveWorkspace` → ac_mesh_link、mr_mesh_link、history_index | 原始日志、观测索引 | PARTIAL | 翻页、断链和离线回放，快照不得充当连接事件 |
 | Quick Ping、Heartbeat、无人值守 | `GroundUnattendedEntry` → `GroundNativeEntry` → unattended、quick_ping_control、heartbeat | Tasks 终态、采样及归档 | PARTIAL | 新运行取得受信授权后，按本机来源和代次分页检查待确认的 Quick Ping 任务，核验已提交的 History 与原 Raw 后补写 Tasks 终态。缺证或坏证的任务保持原状态，后续页继续检查。没有旧运行关闭证明时，仍由启动器拒绝轮换。其余异常恢复、停止、回放和导出继续验收 |
-| Syslog 收取与历史 | `GroundUnattendedEntry` 的 Syslog 页和 `GroundUnattendedReplayView` 的 `GroundNativeHistoryPlayback` → syslog_control、history_index | 原始封段、按地址过滤的事实 | PARTIAL | TCP/UDP 跨启动查询、未解析原文与导出 |
+| Syslog 收取与历史 | `GroundUnattendedEntry` 的 Syslog 页和 `GroundUnattendedReplayView` 的 `GroundNativeHistoryPlayback` → syslog_control、history_index | 原始封段、按地址过滤的事实 | PARTIAL | 已在 Windows Electron TEST 核对端口冲突、保存和手动重开；待验普通租约固定封段、跨启动查询及导出 |
 | 任务中心只读副本历史 | `JobCenterView` → `PersistentTaskHistory` | 允许历史读，限制原件操作 | INTEGRATED | Windows 桌面实测副本与正式局点切换 |
 | 车辆通信质量与历史 | `GroundUnattendedReplayView` → `GroundNativeHistoryPlayback` → `GroundNativeCombinedHistory`、`nativeHistoryQuality` | 采样时间、区间与分母 | PARTIAL | 对账站间区间、丢包和缺采，不推算在线率 |
 | 真实历史逐站导入并在正式页面回读 | 一次性工具与产品查询分开验收 | 四站 Static 转换、设备与 AC 分页核对、探测原文对账、WMESH 隔离导入 | PARTIAL | 完成正式启动及 History 回读，验证中断恢复与局点切换。隔离证据见下节 |
@@ -32,6 +32,7 @@
 - **设备详情逐台复验**。用 `3f50fa211` 的 Renderer 和 `10dd5c56d` 的 Main/Preload 在真实隐藏 Electron 窗口逐台打开详情，再按 Esc 关闭。四站 8 页共 298 台旧版设备，名称及 453 个管理地址的主备角色全部匹配，338 次 API GET 均成功，四库摘要不变。站点范围由 TEST 只读租约提供。真实样本没有同一角色配置多个地址的设备，该场景和完整正式启动均未验收。
 - **旧交换机观测与原文引用**。使用 `ab4042eb5` 在四站复验 18,035 条同局点观测。15,339 条旧盘符引用保持未打开，1,150 条无引用，1,546 条符合精确相对路径约定。独立 SQL 汇总与引用分类一致，离线查询抽查 404 行，结果未披露原文路径或采集批次标识。精确相对引用中，16 条对应 8 个缺失文件，1,530 条对应本机 14 个文件。按 362 页复核共 5,820,491 字节及摘要，只证明本机读取时的内容一致性。未证明观测与这些原文存在历史因果关系，未写入 V2 原生历史。合成反例另验证了列表和精确读取都拒绝异常字段类型及内嵌 NUL。
 - **Quick Ping 与 Heartbeat**。四站 Quick Ping 用 `6659d9d0b` 完成 6,184 条、62 页原文对账，3,134 条成功，3,050 条报告失败，核对了原文、RTT、半开时间窗和去重。隔离测试通过 `4f6ee46cf` 核对 744 条、8 页 Heartbeat 未绑定记录，两个来源目标及原时钟明确，原字节、行号、偏移和相邻 UTC 时间窗一致。由于缺少可核验的历史主备角色，保留原文并维持未绑定。两类离线对账均未写入原生 History。
+- **V1 Quick Ping 与 Heartbeat 完整段离线核验**。主控在 `bdfe78911188393fff7b4dde9ae3238b932bba72` 对四站 Ground 的 Quick Ping 和 Heartbeat/Fleet Ping 的 gzip 与 NDJSON 原件逐段核验。852 件中跳过 108 件同摘要副本。740 段共 481,682 行、5,268 页，逐页确认原字节及偏移。Quick Ping 101,754 行全部精确绑定，包含 61,284 行成功与 40,470 行报告失败。Heartbeat 379,928 行缺少可核验的历史主备角色，仅保留只读未绑定原文，不能据此推算在线率。另 4 段有 8 处重复坐标，整段拒绝，38,813 行未计入通过数量。四库保持不变，未写入 V2 原生 History。正式历史页回读、导入及现场验收仍待验证。
 - **WMESH 隔离导入与 API**。四站 TEST 导入 2,258 条记录，全部保留为 `UNMAPPED`，覆盖 37 段。独立进程冷读确认原文、来源和纳秒时间一致，幂等重放未修改 History。使用 `a1219ef6a` 在同卷 TEST 中注入与核定收据绑定的 CONTROL 证明、只读租约和 ACL，实际 `/history-index/syslog-unassociated-facts` 查询 41 页，覆盖两个空站及五个来源 IP。核对接收纳秒、端口、设备自报时间、分页、相邻 1 ns 时间窗与跨站拒绝。四库、Raw 和收据保持不变。去敏报告摘要为 `8a0a22964510d241ea7ce73bafba2482bb82f305fd1236f090b7e798d2678b54`。
 - **WMESH 真实 Electron 回放与导出**。使用 `718a31da3` 的干净 Renderer、后端及 Main 源码，沿用源码一致的 `10dd5c56d` Preload。在隐藏窗口逐步进入归档回放、Syslog 未关联来源，通过日历选择范围并遍历五个来源 IP。74 页共 2,258 行，逐行核对接收纳秒、IP、端口、协议、V1 转换来源、未关联状态、自报时间和解析状态，98 次 GET 均成功。随后实际保存并重读两站五个来源的 5 份 JSON，逐条对账 2,258 条记录和 447,949 字节原报文的 SHA-256、收据、时钟、端口与空身份。两次取消均未增加下载请求。导出沿用同版 Renderer，后端包含正在验证的 Syslog 停止恢复修改，导出与历史模块没有差异。回放和导出均使用 TEST 临时证明及只读租约，保存对话框由测试控制，四库及 Raw 未改变。正式启动和原生保存对话框仍待验证。
 - **任务中心异常退出读回**。在同一版 Electron TEST 隐藏窗口打开任务中心，查询其他网络设备任务。在缺少上一轮关闭证明的合成场景中，MR 显示运行中，名称、地址和采集时备用角色匹配，未出现 Raw 动作。13 次 GET 均成功，四库未改变。该分项使用注入的 TEST 只读租约，完整启动、任务恢复及现场验收仍待验证。
@@ -39,6 +40,8 @@
 - **V1 MR 原始日志与解析**。用 `431c9bf31` 的只读工具和 `5e00072a6` 的解析器逐站复核，四站目录索引分别为 0、5、18、7 条，第一站缺少目录库。30 份日志的原文和解压内容摘要均匹配。两份按同一 MR 库的年月路径精确定位，4 个无索引文件未绑定会话。文件共 89,791,374 字节，解压为 378,366,470 字节，站内未发现重复摘要。离线解析得到 1,796,345 条观测。28 份与旧计数一致，1 份原标记不可读且无旧计数，本次读出 112,221 条，另有 1 份从旧计数 113,074 条变为 99,581 条。逐条核对确认该差值来自 13,493 条无效槽位或主链失效快照被排除，原文保留。29 份时间范围匹配。此项未导入 V2 History，未验证 AP 区间、正式回放和现场采集。
 
 - **V2 桌面 MR 原始日志预览**。主控用干净的 `66c3562bc` 以 V2 产品模式构建 Renderer（`1.6.0-dev.0`），配合同源 Main 与实际 Preload，在 Electron TEST 隐藏窗口从“新建页面”打开“MR 原始 MESH 日志预览”。三站分别核查 5、18、7 份日志，30 份原文和解压内容的双摘要均逐份匹配，27 份从首段显示观测表格，其余 3 份点击查找后首次命中原始行 52307、53623、3510，与此前的独立全文解析逐份一致。60 次 API 请求均成功，三站各自的四库摘要不变。此轮使用注入的 TEST 临时只读租约与自动文件选择。正式启动、手工选文件、History 导入、AP 区间与现场采集仍待验证，整项保持 `PARTIAL`。
+
+- **V2 桌面 Syslog 配置与双协议重开**。主控用 `5f9f0aceb6a08f64d4d9986ebc468365a39cbf35` 的产品模式 Renderer 配合 `5bbfdb1b6f6c35252126ec80799427feac162ec8` 的后端，在 Windows Electron TEST 隐藏窗口注入测试租约与 pin。实际回环 TCP、UDP 端口同时被占用时，启动返回 503，状态确认侦听资源已释放。经正式地面无人值守的 Syslog 页修改并保存配置，保存后未自动启动。手动重开后，TCP、UDP 各一条原始消息可见，停止后历史 API 成功读回两条。普通租约下固定封段的查询范围仍为空，需另行复验。尚未覆盖完整正式启动、冷重开固定封段、安装态或现场验收。
 
 一次性工具及适用边界见[存储维护说明](../../../scripts/storage/README.md)。上述结果保留逐站隔离和来源限制，尚未覆盖完整正式启动、全部历史页面或现场验收。
 
