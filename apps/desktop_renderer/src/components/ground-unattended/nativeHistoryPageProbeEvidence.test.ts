@@ -82,3 +82,15 @@ it('keeps equal per-task probe sequences distinct inside one Quick Ping session'
   expect(result.map(item=>item.proof.task)).toEqual(['6','7'])
   expect(quick.mock.calls.map(call=>call[2])).toEqual(['6','7'])
 })
+
+it('rejects a Heartbeat fact whose probe sequence does not match the selected page row', async () => {
+  quick.mockReset().mockResolvedValue(proof)
+  heartbeat.mockReset().mockResolvedValue({
+    received_at: stamp, probe_sequence: 2, outcome: 'REPLY', rtt_ms: 3,
+    observed_target: '192.0.2.14', timeout_ms: 1000, machine_return: true,
+  })
+  const hb = { ...target, kind: 'HEARTBEAT' as const, addressId: '14' }
+  const hbRow = { ...row, address_id: 14, run_id: 9, session_id: null, task_id: null, capture_launch_id: null, sequence: 1 }
+  await expect(verifyPageProbeChart([{ target: hb, item: hbRow }], new AbortController().signal))
+    .rejects.toThrow('Heartbeat 原始证据不匹配')
+})

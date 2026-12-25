@@ -67,7 +67,7 @@ export async function verifyPageProbeChart(rows:PageProbe[],signal:AbortSignal):
     }else{
       const verified=await getEnrolledHeartbeatFact(selection,item,signal)
       signal.throwIfAborted()
-      if(verified.received_at!==item.received_at||!validOutcome(verified))throw Error('本页 Heartbeat 原始证据不匹配')
+      if(verified.received_at!==item.received_at||integerQuickPingIdText(verified.probe_sequence)!==sequence.toString()||!validOutcome(verified))throw Error('本页 Heartbeat 原始证据不匹配')
       fact=verified;observedAddress=verified.observed_target;returned=verified.machine_return===true
       if(returned&&verified.origin_run_id!==undefined&&verified.origin_slot_sequence!==undefined){
         originSlot={run:inputId(verified.origin_run_id),sequence:BigInt(inputId(verified.origin_slot_sequence))}
