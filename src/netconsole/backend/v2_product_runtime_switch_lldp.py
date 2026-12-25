@@ -136,12 +136,11 @@ def _verify_native_lldp_current(site,root,held,row,target,*,native_required=True
     rows=read_collection_history(site,operation="SWITCH_LLDP",device_id=device,address_id=address,
         after_observed_at_ns=stamp,before_observed_at_ns=stamp+1 if stamp<9223372036854775807 else None,limit=2)
     # The private Profile can be lost or registered again. Exact historical
-    # target, source, generation, timestamp and native locator still identify
-    # the original observation. Do not infer native origin from a missing
-    # Profile or source name; independent imported provenance stays separate.
+    # target, source, generation and timestamp require terminal proof even
+    # when its locator is missing or damaged. Do not infer origin from a
+    # missing Profile or source name; imported provenance stays separate.
     if not native_required and not any(
         (item.source_id,item.generation_id)==(source,generation)
-        and item.raw_locator==f"switch_lldp/session-{item.session_id}/1.raw"
         for item in rows
     ):
         return
