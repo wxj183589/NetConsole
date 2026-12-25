@@ -14,6 +14,7 @@ const messages = {
   taskMismatch: ['任务回读与本次批次记录不一致，未显示原始回显。', 'Task readback does not match this batch record. Command output is hidden.'],
   rawUnavailable: ['本次原始回显读取或校验失败。', 'Command output could not be read or verified for this batch.'],
   command: ['已核验的命令回显', 'Verified command output'],
+  emptyOutput: ['此命令的原始回显为空。', 'The raw output for this command is empty.'],
   truncated: ['仅预览此命令的前 8192 个字符。', 'Preview shows the first 8192 characters of this command output.'],
   capture_or_verified_readback_failed: ['采集或证据回读失败', 'Collection or evidence readback failed'],
   individual_task_stopped: ['本次任务已停止', 'This task was stopped'],
