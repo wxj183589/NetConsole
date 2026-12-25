@@ -207,12 +207,10 @@ def _verify_native_optical_page(site,root,rows,*,fit_ap_id,address_id,target,loc
     Never scan beyond the bounded candidate page or invent a terminal result.
     """
     from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
-    local_rows=[row for row in rows if row[2]==local.source_id]
-    if not local_rows:
-        return
+    local_rows=[row for row in rows if local is not None and row[2]==local.source_id]
     if any(row[3]!=local.generation_id for row in local_rows):
         raise ValueError("optical Current local generation differs")
-    interfaces=[row[0] for row in local_rows]
+    interfaces=[row[0] for row in rows]
     with closing(site._open("dynamic")) as db:
         _qualify(db,site.site_id)
         physical=db.execute("SELECT interface,ac_id,source_id,generation_id,observed_at_ns,rx_dbm,tx_dbm,evidence "
@@ -220,19 +218,26 @@ def _verify_native_optical_page(site,root,rows,*,fit_ap_id,address_id,target,loc
             + ",".join("?" for _ in interfaces)+")",(fit_ap_id,address_id,*interfaces)).fetchall()
     by_interface={row[0]:row for row in physical}
     groups={}
-    for row in local_rows:
+    for row in rows:
         matched=by_interface.get(row[0])
         if matched is None or matched[:-1]!=row or type(matched[-1]) is not str or re.fullmatch(r"[0-9a-f]{64}",matched[-1]) is None:
             raise ValueError("optical Current changed during verification")
         key=(row[1],row[2],row[3],row[4],matched[-1])
         groups.setdefault(key,[]).append(row)
-    ap=resolve_runtime_target(site,fit_ap_id,address_id,source_id=local.source_id,generation_id=local.generation_id)
-    if (ap.kind,ap.role,ap.address)!=("fit_ap",target.role,target.address):
-        raise ValueError("optical Current target changed")
     for (ac_id,source,generation,stamp,digest),selected in groups.items():
         candidates=read_collection_history(site,operation="FIT_AP_OPTICAL",device_id=fit_ap_id,address_id=address_id,
             after_observed_at_ns=stamp,limit=32)
         matches=[item for item in candidates if item.raw_receipt_sha256==digest]
+        # A private Profile can disappear or be registered with a new source.
+        # The original exact receipt and native History locator still identify
+        # this observation. Never infer origin from a missing Profile, source
+        # name, or hostname. Independent peer/import readers keep their contract.
+        if (local is None or source!=local.source_id) and not any(
+            (item.source_id,item.generation_id)==(source,generation)
+            and re.fullmatch(r"fit_ap_optical/session-([1-9][0-9]{0,18})/([1-9][0-9]{0,18})\.raw",item.raw_locator or "")
+            for item in matches
+        ):
+            continue
         if len(matches)!=1:
             raise ValueError("optical Current terminal receipt unavailable or ambiguous")
         item=matches[0]
@@ -246,6 +251,9 @@ def _verify_native_optical_page(site,root,rows,*,fit_ap_id,address_id,target,loc
             device_id=fit_ap_id,address_id=address_id,role=target.role,fact_count=item.fact_count,receipt_sha256=digest)
         if exact!=item:
             raise ValueError("optical Current Tasks/History binding changed")
+        ap=resolve_runtime_target(site,fit_ap_id,address_id,source_id=source,generation_id=generation)
+        if (ap.kind,ap.role,ap.address)!=("fit_ap",target.role,target.address):
+            raise ValueError("optical Current target changed")
         with closing(site._open("static")) as db:
             bindings=db.execute("SELECT local_device_id FROM source_device_bindings WHERE device_id=? AND source_id=? AND generation_id=? LIMIT 2",
                 (ac_id,source,generation)).fetchall()
@@ -633,9 +641,8 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                 elif (local.state!="COMMITTED" or file_id!=runtime._local_profile_id
                       or not read_local_source_identity(site,local.source_id,local.generation_id,local.name)):
                     raise ValueError("optical Current local source profile differs")
-                else:
-                    try:
-                        _verify_native_optical_page(site,root,rows,fit_ap_id=fit_ap_id,address_id=address_id,target=target,local=local)
-                    except PermissionError as exc:
-                        raise ValueError("optical Current terminal evidence unconfirmed") from exc
+                try:
+                    _verify_native_optical_page(site,root,rows,fit_ap_id=fit_ap_id,address_id=address_id,target=target,local=local)
+                except PermissionError as exc:
+                    raise ValueError("optical Current terminal evidence unconfirmed") from exc
             return rows,cursor

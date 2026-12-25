@@ -1268,6 +1268,80 @@ def test_local_optical_history_reopens_original_values_and_exact_receipt_without
     assert calls==f.calls
 
 
+@pytest.mark.parametrize("profile_state", ["missing", "replaced"])
+@pytest.mark.parametrize("damage", ["raw_missing", "raw_changed", "projection_changed"])
+def test_native_optical_current_keeps_original_evidence_checks_after_profile_loss(ordinary, profile_state, damage):
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+    f = ordinary
+    token = "b" * 32
+    selected = f.coordinator.prepare(f.ap, f.backup, token)
+    f.coordinator.provide(token, selected, 22, "fixture", "synthetic")
+    path = "/api/v2/integer/catalog/fit-ap-optical"
+    headers = {DESKTOP_SESSION_HEADER: "b" * 32}
+    params = {"site_id": str(f.site.site_id), "requested_launch_id": f.launch,
+              "fit_ap_id": str(f.ap), "address_id": str(f.backup)}
+    def app_for(runtime, owner, scheduler):
+        app = FastAPI()
+        app.add_middleware(DesktopSessionMiddleware, token="b" * 32)
+        view = _ReadOnlySite(f.site.directory, f.site.site_id, Event(), domains=("static",))
+        install_persistent_fit_ap_optical_route(app, view, runtime.launch_id, runtime_owner=owner, scheduler=scheduler)
+        return app
+    with open_catalog_collection_scheduler() as scheduler, TestClient(app_for(f.runtime, f.coordinator, scheduler)) as client:
+        result = client.post(path + "/collect", params=params, headers=headers | {"x-netconsole-optical-request": token})
+        assert result.status_code == 200 and result.json()["status"] == "observed", result.text
+        task_id = int(result.json()["task_id"])
+        proof = f.coordinator.read_collection_evidence(task_id)
+        assert proof.payload == f.payload
+        with f.runtime.hold_site() as (site, _, __):
+            original_item = read_collection_raw_evidence(site, task_id)[0]
+    f.coordinator.request_shutdown()
+    assert f.coordinator.shutdown_drained
+    # Only fixture CONTROL is removed. Re-register through the real product
+    # writer when requested, without adopting the old or independent source.
+    f.profile_path.unlink()
+    restart = admission_module.ProductRuntimeAdmission(f.runtime._selection, f.runtime._receipt, "c" * 32)
+    assert restart.local_source_state() == "SETUP_REQUIRED"
+    if profile_state == "replaced":
+        restart.register_local_source(f.ap, f.backup)
+        assert restart.resolve_target(f.ap, f.backup).source_id != original_item.source_id
+    budget = ResourceBudget()
+    owner = ProductRuntimeOpticalCoordinator(restart, "FIT_AP_OPTICAL", budget=budget,
+        sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
+    query = params | {"requested_launch_id": restart.launch_id}
+    with open_catalog_collection_scheduler() as scheduler, TestClient(app_for(restart, owner, scheduler)) as client:
+        assert client.get(path, params=query, headers=headers).json()["items"][0]["rx_dbm"] == -7.55
+        raw = f.site.directory / "raw" / original_item.raw_locator
+        original = raw.read_bytes()
+        if damage == "raw_missing":
+            raw.unlink()
+        elif damage == "raw_changed":
+            raw.write_bytes(original.replace(b"-7.55", b"-1.11"))
+        else:
+            with closing(f.site._open("dynamic", writable=True)) as db, db:
+                db.execute("UPDATE fit_ap_optical_current SET rx_dbm=? WHERE fit_ap_id=? AND address_id=?",
+                           (-1.11, f.ap, f.backup))
+        try:
+            response = client.get(path, params=query, headers=headers)
+            assert response.status_code == 503, response.text
+        finally:
+            if damage.startswith("raw_"):
+                raw.write_bytes(original)
+            else:
+                with closing(f.site._open("dynamic", writable=True)) as db, db:
+                    db.execute("UPDATE fit_ap_optical_current SET rx_dbm=? WHERE fit_ap_id=? AND address_id=?",
+                               (-7.55, f.ap, f.backup))
+        assert client.get(path, params=query, headers=headers).status_code == 200
+        # Original Raw/History remains readable without today's local Profile.
+        history = client.get(path + "/local-history", params=query | {
+            "from_ns": str(original_item.observed_at_ns - 1),
+            "before_ns": str(original_item.observed_at_ns + 1),
+        }, headers=headers)
+        assert history.status_code == 200, history.text
+        assert history.json()["items"][0]["observations"][0]["rx_dbm"] == -7.55
+        with restart.hold_site() as (site, _, __):
+            assert read_collection_raw_evidence(site, task_id)[1] == f.payload
+
+
 def test_native_optical_cold_current_refuses_unconfirmed_projection(ordinary,monkeypatch):
     from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task,read_collection_raw_evidence
     f=ordinary;site=f.site

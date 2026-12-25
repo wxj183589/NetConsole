@@ -2985,6 +2985,26 @@ def test_private_runtime_optical_return_reopens_peer_current(monkeypatch,tmp_pat
         assert result.status_code==200,result.text
         assert len(result.json()["items"])==1 and result.json()["items"][0]["rx_dbm"]==-7.55
         _assert_resource_peer_history(client,host,target,address,"FIT_AP_OPTICAL",100,110,payload,"ORIGINAL_RECEIPT_REPARSED_AND_TASK_INDEX",source)
+    # Imported optical evidence owns an independent machine-transfer wrapper.
+    # Losing or re-registering today's local Profile must not adopt that source
+    # or prevent its formally imported Current and original History from reading.
+    from netconsole.backend.v2_product_local_source import profile_filename
+    for profile_state,launch in (("missing","d"*32),("replaced","e"*32)):
+        if profile_state=="missing":
+            (_control/profile_filename(host.enrollment.site_id)).unlink()
+        else:
+            host.register_local_source(11,21)
+            assert host.resolve_target(11,21).source_id!=source
+        host=ProductRuntimeAdmission(host._selection,host._receipt,launch)
+        coordinator=ProductRuntimeOpticalCoordinator(host,"FIT_AP_OPTICAL",budget=budget,
+            sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
+        with catalog.open_v2_persistent_catalog(host.enrollment,session_token=token,launch_id=host.launch_id,
+              runtime_admission=host,live_static_enrollment=host.live_static_enrollment,runtime_finite_owners={"FIT_AP_OPTICAL":coordinator}) as app,TestClient(app) as client:
+            query=params|{"requested_launch_id":host.launch_id}
+            result=client.get(url,params=query,headers={"x-netconsole-session":token})
+            assert result.status_code==200,result.text
+            assert result.json()["items"][0]["rx_dbm"]==-7.55
+            _assert_resource_peer_history(client,host,target,address,"FIT_AP_OPTICAL",100,110,payload,"ORIGINAL_RECEIPT_REPARSED_AND_TASK_INDEX",source)
 
 
 def test_opaque_v2_resource_raw_is_not_reprojection_evidence():
