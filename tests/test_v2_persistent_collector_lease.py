@@ -1323,6 +1323,75 @@ def test_no_completion_witness_before_verified_terminal_commit(facts_trial, monk
     assert len(facts.read_completed_quick_ping_history(_completed_history_approval(facts, execution, completion))) == 3
 
 
+@pytest.mark.parametrize("lock_outcome", ["released", "held", "proof_changed"])
+def test_cold_quick_ping_recovery_retries_terminal_after_real_sqlite_busy(facts_trial, monkeypatch, lock_outcome):
+    facts, execution, tasks, history, paths, capture = facts_trial
+    run = capture(losses=(1,))
+    target = run.claim.approved_target
+    scope = execution.start.scope
+
+    def interrupt_terminal(*_args):
+        raise sqlite3.OperationalError("simulated interruption after History commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(facts, "_mark_quick_ping_complete", interrupt_terminal)
+        with pytest.raises(sqlite3.OperationalError, match="after History commit"):
+            facts.publish_verified_quick_ping_completion(execution, run, current_launch_id=execution.launch_id)
+
+    raw = {path: path.read_bytes() for path in paths[1:]}
+    expected_history = history.read_bytes()
+    attempts = []
+    waits = []
+    mark_complete = facts._mark_exact_quick_ping_complete
+
+    def record_attempt(*args):
+        try:
+            mark_complete(*args)
+        except sqlite3.OperationalError as error:
+            assert error.sqlite_errorcode == sqlite3.SQLITE_BUSY
+            attempts.append("busy")
+            raise
+        attempts.append("committed")
+
+    with closing(sqlite3.connect(tasks.as_uri() + "?mode=ro", uri=True, isolation_level=None)) as reader:
+        def wait_for_reader(seconds):
+            nonlocal expected_history
+            waits.append(seconds)
+            assert attempts == ["busy"]
+            if lock_outcome != "held":
+                reader.rollback()
+            if lock_outcome == "proof_changed":
+                proof = b'{"fixture":"changed"}'
+                with closing(sqlite3.connect(history)) as db, db:
+                    db.execute("UPDATE quick_ping_completion_evidence SET proof=?,proof_sha256=?",
+                               (proof, hashlib.sha256(proof).hexdigest()))
+                expected_history = history.read_bytes()
+
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT state FROM tasks").fetchone() == ("DISPATCH_CLAIMED",)
+        monkeypatch.setattr(facts, "_mark_exact_quick_ping_complete", record_attempt)
+        monkeypatch.setattr(facts, "sleep", wait_for_reader)
+        with facts._held_quick_ping_history(scope.reservation, scope.tasks_file_id, execution.history_file_id,
+                                           writer=True) as (site, root, _held, _history):
+            selected = dict(source_id=target.source_id, generation_id=target.generation_id, current_launch_id="b" * 32)
+            expected = (1, 0) if lock_outcome == "released" else (0, 1)
+            assert facts.recover_local_quick_ping_completions(site, root, **selected) == expected
+            if lock_outcome == "released":
+                assert facts.recover_local_quick_ping_completions(site, root, **selected) == (0, 0)
+                with ExitStack() as replay:
+                    assert facts.read_enrolled_quick_ping_completion(
+                        site, root, replay, task_id=run.claim.admitted.task_id,
+                        session_id=run.claim.admitted.session_id, capture_launch_id=execution.launch_id,
+                    )[0] == target
+
+    assert waits == [0.05]
+    assert attempts == {"released": ["busy", "committed"], "held": ["busy", "busy"],
+                        "proof_changed": ["busy"]}[lock_outcome]
+    assert _head_task(tasks) == (("COMPLETED" if lock_outcome == "released" else "DISPATCH_CLAIMED"),)
+    assert history.read_bytes() == expected_history
+    assert {path: path.read_bytes() for path in raw} == raw
+
+
 def test_scope_drift_between_history_and_tasks_commit_cannot_publish_completion(facts_trial, monkeypatch):
     facts, execution, tasks, history, _paths, proof = facts_trial
     run = proof()
