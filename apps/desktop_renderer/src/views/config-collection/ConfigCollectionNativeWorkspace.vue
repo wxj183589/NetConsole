@@ -72,7 +72,16 @@ const previewBusy=ref(false);let previewRequest:AbortController|undefined
 const groupTargets=ref<BatchTarget[]>([]),group=ref<ConfigBatchStatus>(),groupPending=ref(false)
 type BatchTaskEvidence={task_id:string;session_id:string;operation:string;state:string;outcome:string|null;fact_count:number|null;completed_at_ns:string|null}
 const batchTaskEvidence=ref<BatchTaskEvidence>(),batchTaskError=ref('')
+let batchTaskBinding:{scope:{siteId:string;launchId:string};batchId:string;item:ConfigBatchItem}|undefined
 let batchTaskRequest:AbortController|undefined
+function clearBatchTask(){
+  batchTaskRequest?.abort();batchTaskRequest=undefined;batchTaskBinding=undefined
+  batchTaskEvidence.value=undefined;batchTaskError.value=''
+}
+watch(group,()=>{
+  const bound=batchTaskBinding
+  if(bound&&(!scopeSame(bound.scope)||!exactBatchTaskRow(bound.item,bound.batchId)))clearBatchTask()
+},{flush:'sync',deep:true})
 const groupStatusVerified=ref(false)
 const groupStatusError=ref('')
 const groupBusy=computed(()=>groupPending.value||['preflight','running','drain_unconfirmed'].includes(group.value?.status??''))
@@ -112,6 +121,7 @@ function removeGroupTarget(index:number){
   cancelGroupPreview();groupTargets.value.splice(index,1)
 }
 function resetGroup(){
+  clearBatchTask()
   groupRequest?.abort();batchTaskRequest?.abort();cancelGroupPreview();clearTimeout(groupTimer);groupSelection.value=[];groupTargets.value=[];group.value=undefined;groupPending.value=false;groupStatusVerified.value=false;groupStatusError.value='';batchTaskEvidence.value=undefined;batchTaskError.value=''
 }
 async function refreshGroup(expected?:string,stop=false){
@@ -137,19 +147,22 @@ async function viewBatchTask(item:ConfigBatchItem){
   const scope=context(),batchId=group.value?.batch_id,taskId=item.task_id,sessionId=item.session_id
   if(!scope||!batchId||!taskId||!sessionId||!exactBatchTaskRow(item,batchId))return
   batchTaskRequest?.abort();const call=batchTaskRequest=new AbortController();batchTaskEvidence.value=undefined;batchTaskError.value=''
+  const frozen={...item}
+  batchTaskBinding={scope:{...scope},batchId,item:frozen}
   try{
     const params=new URLSearchParams({site_id:scope.siteId,requested_launch_id:scope.launchId})
     const value=await apiRequest<{site_id:string;launch_id:string;task:BatchTaskEvidence}>('/api/v2/integer/tasks/'+taskId+'?'+params,{signal:call.signal,coalesce:false})
-    if(!scopeSame(scope)||call.signal.aborted||batchTaskRequest!==call||!exactBatchTaskRow(item,batchId))return
+    if(!scopeSame(scope)||call.signal.aborted||batchTaskRequest!==call||!exactBatchTaskRow(frozen,batchId))return
     const task=value?.task
     if(value.site_id!==scope.siteId||value.launch_id!==scope.launchId||!task||task.task_id!==taskId||task.session_id!==sessionId||task.operation!=='CONFIG_SNAPSHOT'||!/^\d+$/.test(task.task_id)||!/^\d+$/.test(task.session_id))throw new Error('任务证据范围未确认')
     batchTaskEvidence.value=task
-  }catch{if(scopeSame(scope)&&!call.signal.aborted&&batchTaskRequest===call)batchTaskError.value='任务证据未确认，请刷新批次状态后重试'}
+  }catch{if(scopeSame(scope)&&!call.signal.aborted&&batchTaskRequest===call&&exactBatchTaskRow(frozen,batchId))batchTaskError.value='任务证据未确认，请刷新批次状态后重试'}
 }
 async function startGroup(){
   const scope=context(),start=getPlatformAdapter().startV2ConfigBatch
   if(!scope||!batchAvailable.value||!start||!groupTargets.value.length||busy.value||groupBusy.value||previewBusy.value||!groupStatusVerified.value)return
   const selected=groupTargets.value.map(({name,...t})=>t)
+  clearBatchTask()
   groupPending.value=true
   try{
     const result=await start(selected)

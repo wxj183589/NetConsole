@@ -20,6 +20,7 @@ it('selects a registered device backup address, runs ordinary native collection 
   const device={device_id:scope.device_id,name:'Synthetic switch',kind:'switch',org_id:null,retired:false,primary_address:'192.0.2.1',backup_address:'192.0.2.2'}
   const empty={items:[],next_cursor:null,has_more:false}
   let captured=false, batchStarted=false, batchStopped=false, batchCompleted=false, contentFails=false, historyMissing=false
+  let terminalBatchState='raw_only'
   let deferredContent:Promise<unknown>|undefined
   let finishContent:((value:unknown)=>void)|undefined
   const batchContent={...scope,address_id:'11',task_id:'19',observed_at_ns:'3000000000000',
@@ -42,7 +43,7 @@ it('selects a registered device backup address, runs ordinary native collection 
     if(path.includes('/config-snapshot/batch?')){
       if(batchCompleted)return {...scope,batch_id:displayedBatchId,status:'partial',items:[
         {device_id:device.device_id,address_id:'11',role:'PRIMARY',address:'192.0.2.1',state:'observed',reason:null,task_id:'19',session_id:'20',fact_count:2,raw_receipt_sha256:observedReceipt},
-        {device_id:device.device_id,address_id:'12',role:'BACKUP',address:'192.0.2.2',state:'raw_only',reason:null,task_id:'17',session_id:'18',fact_count:null,raw_receipt_sha256:'c'.repeat(64)},
+        {device_id:device.device_id,address_id:'12',role:'BACKUP',address:'192.0.2.2',state:terminalBatchState,reason:null,task_id:'17',session_id:'18',fact_count:null,raw_receipt_sha256:'c'.repeat(64)},
       ]}
       return {...scope,batch_id:batchStarted?batchId:null,status:batchStarted?(batchStopped?'cancelled':'running'):'idle',items:batchStarted?[{device_id:device.device_id,address_id:'12',role:'BACKUP',address:'192.0.2.2',state:batchStopped?'cancelled':'running',reason:null,task_id:'17',session_id:'18',fact_count:batchStopped?null:2,raw_receipt_sha256:batchStopped?null:'c'.repeat(64)}]:[]}
     }
@@ -162,6 +163,21 @@ it('selects a registered device backup address, runs ordinary native collection 
     await wrapper.findAll('button').find(b=>b.text()==='查看任务证据')!.trigger('click')
     await flushPromises()
     expect(wrapper.get('[data-testid="config-batch-task-evidence"]').text()).toContain('任务 17 · Session 18 · RAW_ONLY')
+    terminalBatchState='failed'
+    await wrapper.findAll('button').find(b=>b.text()==='刷新批次状态')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="config-batch-task-evidence"]').exists()).toBe(false)
+    await wrapper.findAll('button').find(b=>b.text()==='查看任务证据')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="config-batch-task-evidence"]').exists()).toBe(true)
+    displayedBatchId='e'.repeat(32)
+    await wrapper.findAll('button').find(b=>b.text()==='刷新批次状态')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="config-batch-task-evidence"]').exists()).toBe(false)
+    displayedBatchId=batchId
+    terminalBatchState='raw_only'
+    await wrapper.findAll('button').find(b=>b.text()==='刷新批次状态')!.trigger('click')
+    await flushPromises()
 
     const clickButton=(text:string)=>wrapper.findAll('button').find(b=>b.text()===text)!.trigger('click')
     for (const outcome of ['saved','exists','reject','unchanged'] as const) {
