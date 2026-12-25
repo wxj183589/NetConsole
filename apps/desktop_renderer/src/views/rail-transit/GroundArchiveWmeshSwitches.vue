@@ -9,11 +9,12 @@ import { getIntegerSyslogHistory, getIntegerSyslogHistoryScope } from '../../api
 import { wmeshEventDownloadRequest } from '../../api/v2WmeshEventExport'
 import { getEnrolledSyslogHistory, type CopySyslogCursor } from '../../api/v2CopySyslogHistory'
 import { getV2ImportedMrMeshHistory, getV2CollectionHistoryRawEvidence } from '../../api/v2CollectionHistory'
-import { getNativeMrArchive, getNativeMrArchiveRaw, meshExactRawDownloadRequest, type ExactMeshResultTarget, type MrArchiveRow } from '../../api/v2NativeMrHistory'
+import { getNativeMeshExactResult, getNativeMrArchive, getNativeMrArchiveRaw, meshExactRawDownloadRequest, type ExactMeshResultTarget, type MrArchiveRow, type MrCommand } from '../../api/v2NativeMrHistory'
 import { approvedWmeshScope, isWireId, isWmeshLinkQuery, nativeWmeshEvidenceCsv, nativeWmeshMac, selectNativeWmeshHistory, filterNativeWmeshRows, type NativeWmeshRow, validWmeshWindow, wmeshReceivedTime, wmeshReceivedUtc, type NativeWmeshBinding, type NativeWmeshEventType, type NativeWmeshMacField } from './nativeWmeshHistory'
 import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import V2SyslogRadioEventCell from '../devices/V2SyslogRadioEventCell.vue'
 import GroundNativeMrHistory from '../../components/ground-unattended/GroundNativeMrHistory.vue'
+import GroundNativeMrRssi from '../../components/ground-unattended/GroundNativeMrRssi.vue'
 import NativeApConnectionEvidence from './NativeApConnectionEvidence.vue'
 import MrReportedSwitchHistory from './MrReportedSwitchHistory.vue'
 
@@ -87,6 +88,10 @@ let catalogRequest: AbortController | null = null
 let nativeHistoryRequest: AbortController | null = null
 let mrMeshHistoryRequest: AbortController | null = null
 let mrMeshRawRequest: AbortController | null = null
+let mrTaskAnalysisRequest: AbortController | undefined
+const mrTaskAnalysis = ref<({ taskId: string } & (
+  { state: 'loading' | 'error' } | { state: 'ready'; command: MrCommand }
+))>()
 const currentAddress = computed(() => nativeAddresses.value.find(row => String(row.address_id) === nativeAddress.value))
 const meshSelection = computed(() => {
   const key = props.nativeScope, target = currentAddress.value
@@ -114,9 +119,15 @@ const archivedSwitchTarget=computed(()=>{
 function cancelMrMeshRaw() {
   mrMeshRawRequest?.abort(); mrMeshRawRequest=null
 }
+function clearMrTaskAnalysis() {
+  mrTaskAnalysisRequest?.abort()
+  mrTaskAnalysisRequest = undefined
+  mrTaskAnalysis.value = undefined
+}
 function clearMrMeshHistory() {
   ++localMrHistoryEpoch;localMrRawSaveNotice.value=''
   mrMeshHistoryRequest?.abort(); mrMeshHistoryRequest=null; cancelMrMeshRaw()
+  clearMrTaskAnalysis()
   nativeMrMeshHistoryLoading.value=false; nativeMrMeshHistory.value=null; nativeMrMeshRaw.value=null; nativeMrMeshHistoryError.value=''
   importedMrMesh.value=false; importedMrMeshCursor.value=null
   localMrMeshCursor.value=null;localMrMeshPage.value=0;localMrMeshStarts=[undefined]
@@ -291,7 +302,7 @@ async function readNativeMrMeshHistory(direction:'first'|'next'|'previous'='firs
   const start=direction==='next'?localMrMeshCursor.value!:direction==='previous'?localMrMeshStarts[pageNumber]:undefined
   meshMode.value=null
   if(direction==='first')clearMrMeshHistory()
-  else {cancelMrMeshRaw();nativeMrMeshRaw.value=null;++localMrHistoryEpoch;localMrRawSaveNotice.value=''}
+  else {cancelMrMeshRaw();clearMrTaskAnalysis();nativeMrMeshRaw.value=null;++localMrHistoryEpoch;localMrRawSaveNotice.value=''}
   nativeMrMeshHistoryLoading.value=true;nativeMrMeshHistoryError.value=''
   const signal = (mrMeshHistoryRequest = new AbortController()).signal
   try {
@@ -375,6 +386,26 @@ function exactLocalMrRawTarget(row:MrArchiveRow):ExactMeshResultTarget|undefined
   return {...key,deviceId:selected.deviceId,addressId:selected.addressId,address:selected.address,role:selected.role,operation:'MR_MESH_LINK',
     taskId:row.task_id,sessionId:row.session_id,receiptSha256:row.raw_receipt_sha256,outcome:row.outcome,factCount:row.fact_count}
 }
+async function analyzeMrTask(row: MrArchiveRow) {
+  const target = exactLocalMrRawTarget(row), selection = meshSelection.value
+  if (!props.historyOnly || !selection || target?.outcome !== 'OBSERVED' || nativeMrMeshHistoryLoading.value) return
+  clearMrTaskAnalysis()
+  const request = mrTaskAnalysisRequest = new AbortController()
+  const taskId = target.taskId
+  mrTaskAnalysis.value = { taskId, state: 'loading' }
+  const isCurrent = () => mrTaskAnalysisRequest === request && !request.signal.aborted && props.historyOnly
+    && currentBinding(target) && meshSelection.value === selection && nativeMrMeshHistory.value?.includes(row)
+  try {
+    const { command } = await getNativeMeshExactResult(target, request.signal)
+    if (!isCurrent()) return
+    if (command.received_ns !== row.observed_at_ns) throw new Error('任务接收时间与归档索引不一致')
+    mrTaskAnalysis.value = { taskId, state: 'ready', command }
+  } catch {
+    if (isCurrent()) mrTaskAnalysis.value = { taskId, state: 'error' }
+  } finally {
+    if (mrTaskAnalysisRequest === request) mrTaskAnalysisRequest = undefined
+  }
+}
 async function saveLocalMrRaw(row:MrArchiveRow){
   const exact=exactLocalMrRawTarget(row),epoch=localMrHistoryEpoch
   if(!exact||localMrRawSaving.value||nativeMrMeshHistoryLoading.value)return
@@ -408,6 +439,7 @@ watch(() => [props.nativeMode, props.nativeScope?.siteId, props.nativeScope?.lau
   if (props.nativeMode && props.nativeScope) void readDevices()
 }, { immediate: true, flush: 'sync' })
 watch(() => [nativeAddress.value, props.startTime, props.endTime], resetNativeHistory, { flush: 'sync' })
+watch([meshSelection, () => props.historyOnly], clearMrTaskAnalysis, { flush: 'sync' })
 watch(() => [eventType.value, nativeKeyword.value, nativeMac.value, nativeMacField.value], resetEventHistory, { flush: 'sync' })
 watch(nativeDevice, (device) => {
   if (device) void readNativeAddresses(device)
@@ -540,6 +572,14 @@ async function readSwitches() {
           <details v-for="row in nativeMrMeshHistory" :key="row.task_id">
             <summary>任务 {{ row.task_id }} · {{ row.outcome }} · {{ row.observed_at_ns }}</summary>
             <p data-testid="native-mr-mesh-history-evidence">Task ID：{{ row.task_id }} · Session ID：{{ row.session_id }} · Facts：{{ row.fact_count ?? '未生成' }} · Raw receipt SHA-256：{{ row.raw_receipt_sha256 || '未登记' }}</p>
+            <button v-if="historyOnly && row.outcome === 'OBSERVED' && exactLocalMrRawTarget(row)" type="button" data-testid="local-mr-task-rssi"
+              :disabled="nativeMrMeshHistoryLoading || (mrTaskAnalysis?.taskId === row.task_id && mrTaskAnalysis.state === 'loading')" @click="analyzeMrTask(row)">分析该任务 RSSI</button>
+            <template v-if="mrTaskAnalysis?.taskId === row.task_id">
+              <p v-if="mrTaskAnalysis.state === 'loading'" role="status">正在核证任务观测…</p>
+              <p v-else-if="mrTaskAnalysis.state === 'error'" role="alert">无法核证该任务的 RSSI 观测。可以重试。</p>
+              <GroundNativeMrRssi v-else-if="mrTaskAnalysis.state === 'ready' && meshTarget" :commands="[mrTaskAnalysis.command]"
+                :from="meshTarget.from" :before="meshTarget.before" :page="localMrMeshPage + 1" />
+            </template>
             <button type="button" data-testid="native-mr-mesh-raw" :disabled="nativeMrMeshHistoryLoading || nativeMrMeshRaw?.taskId === row.task_id" @click="readNativeMrMeshRaw(row)">读取该任务 Raw</button>
             <button v-if="exactLocalMrRawTarget(row)" type="button" data-testid="local-mr-mesh-raw-save" :disabled="nativeMrMeshHistoryLoading || localMrRawSaving" @click="saveLocalMrRaw(row)">保存完整原始响应</button>
             <p v-if="nativeMrMeshRaw?.taskId === row.task_id" role="status">Raw 完整性：{{ nativeMrMeshRaw.integrity === 'VERIFIED' ? 'SHA-256 已验证' : '未登记 SHA-256，未做摘要校验' }}</p>

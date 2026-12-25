@@ -9,6 +9,7 @@ import NativeMrArchiveWorkspace from './NativeMrArchiveWorkspace.vue'
 import NativeApConnectionEvidence from './NativeApConnectionEvidence.vue'
 import MrReportedSwitchHistory from './MrReportedSwitchHistory.vue'
 import GroundNativeMrHistory from '../../components/ground-unattended/GroundNativeMrHistory.vue'
+import GroundNativeMrRssi from '../../components/ground-unattended/GroundNativeMrRssi.vue'
 
 const binding = { siteId: '41', launchId: 'a'.repeat(32) }
 const runtime = vi.hoisted(() => ({ binding: undefined as { siteId: string; launchId: string } | undefined, download:vi.fn(async (_request:unknown)=>({status:'saved' as const})), clipboard: vi.fn(async (_text: string) => ({ success: true })), collect: vi.fn(async (_request: unknown) => ({ status: 'observed' as const })), mrApproved: false }))
@@ -22,6 +23,97 @@ vi.mock('../../api/client', async original => ({ ...await original<typeof import
 const api = vi.mocked(apiRequest)
 const slots = { template: '<div><slot/></div>' }
 afterEach(() => { runtime.binding = undefined; runtime.mrApproved = false; vi.unstubAllGlobals(); setSiteContextMode('legacy'); clearSiteContext(); vi.resetAllMocks() })
+
+it('analyzes only the selected local observed MR task and discards superseded or invalid evidence', async () => {
+  runtime.binding = binding
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({ site_id: '41', revision: binding.launchId })
+  const token = { site_id: 41, launch_id: binding.launchId }
+  const device = { device_id: 21, name: 'MR-A', kind: 'mr', retired: false, org_id: null }
+  const address = { address_id: 23, role: 'BACKUP', address: '192.0.2.2' }
+  const startTime = '2026-12-22T00:00:00Z', endTime = '2026-12-22T00:01:00Z'
+  const toNs = (time: string) => String(BigInt(Date.parse(time)) * 1000000n)
+  const row = { site_id: 41, device_id: 21, address_id: 23, role: 'BACKUP', operation: 'MR_MESH_LINK',
+    task_id: 30, session_id: 45, observed_at_ns: toNs('2026-12-22T00:00:20Z'), outcome: 'OBSERVED', fact_count: 1,
+    raw_receipt_sha256: 'a'.repeat(64), raw_locator: 'mr_mesh_link/session-45/1.raw' }
+  const other = { ...row, task_id: 31, session_id: 46, raw_receipt_sha256: 'b'.repeat(64) }
+  const raw = { ...row, task_id: 32, outcome: 'RAW_ONLY', fact_count: null }
+  const result = (selected: typeof row, receipt = selected.raw_receipt_sha256) => ({
+    ...token, device_id: 21, address_id: 23, role: 'BACKUP', operation: 'MR_MESH_LINK', outcome: 'OBSERVED', fact_count: 1,
+    evidence: 'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED', command: {
+      ...selected, historical_role: 'BACKUP', observed_address: address.address, received_ns: row.observed_at_ns,
+      terminal_at_ns: row.observed_at_ns, source_id: 4, generation_id: 5, origin: 'NATIVE_CAPTURE',
+      observation_semantics: 'OBSERVATION_ONLY', raw_sha256: 'c'.repeat(64), raw_receipt_sha256: receipt, original_receipt_sha256: receipt,
+      observations: [{ ordinal: 1, peer_name: 'peer', peer_mac: '00:11:22:33:44:55', bssid: '00:11:22:33:44:56',
+        interface: 'WLAN-Radio1/0/1', reported_link_state: 'ACTIVE', rssi: selected.task_id === 30 ? -73 : -51,
+        radio_mode: '802.11ax', reported_online_time: '1s' }],
+    },
+  })
+  let finish!: (response: ReturnType<typeof result>) => void
+  let signal: AbortSignal | null | undefined
+  let mismatch: 'receipt' | 'time' | undefined
+  api.mockImplementation(async (path, options) => {
+    if (path.startsWith('/api/v2/integer/catalog/devices?')) return { ...token, items: [device], has_more: false, next_cursor: null }
+    if (path.startsWith('/api/v2/integer/catalog/devices/21?')) return { ...token, device, addresses: { items: [address], has_more: false, next_cursor: null }, ports: { items: [], has_more: false, next_cursor: null } }
+    if (path.startsWith('/api/v2/integer/history-index/mr-mesh/archive?')) return { ...token, ...row,
+      evidence: 'NATIVE_LOCAL_SOURCE_TASKS_INDEXED', from_ns: toNs(startTime), before_ns: toNs(endTime), items: [row, other, raw], next_cursor: null }
+    const url = new URL(path, 'http://localhost')
+    const selected = url.pathname.endsWith('/31/result') ? other : row
+    expect(url.pathname).toBe('/api/v2/integer/history-index/mr-mesh/' + selected.task_id + '/result')
+    expect(Object.fromEntries(url.searchParams)).toEqual({ site_id: '41', requested_launch_id: binding.launchId, device_id: '21',
+      address_id: '23', role: 'BACKUP', session_id: String(selected.session_id), receipt_sha256: selected.raw_receipt_sha256 })
+    if (selected === other) {
+      const response = result(other, mismatch === 'receipt' ? 'd'.repeat(64) : undefined)
+      if (mismatch === 'time') response.command.received_ns = response.command.terminal_at_ns = toNs(endTime)
+      return response
+    }
+    signal = options?.signal
+    return new Promise(resolve => { finish = resolve })
+  })
+  const wrapper = shallowMount(GroundArchiveWmeshSwitches, {
+    props: { nativeMode: true, nativeScope: binding, siteId: '41', mrId: '', startTime, endTime, historyOnly: true },
+    global: { stubs: { GroundNativeMrRssi: false } },
+  })
+  try {
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { nativeDevice: string; nativeAddress: string }
+    vm.nativeDevice = '21'; await flushPromises(); vm.nativeAddress = '23'; await flushPromises()
+    await wrapper.get('[data-testid="native-mr-mesh-history"]').trigger('click'); await flushPromises()
+    const analyze = () => wrapper.findAll('[data-testid="local-mr-task-rssi"]')
+    const points = () => wrapper.findAll('[data-testid="native-mr-rssi-point"]')
+    expect(analyze()).toHaveLength(2)
+    await wrapper.setProps({ historyOnly: false })
+    expect(analyze()).toHaveLength(0)
+    await wrapper.setProps({ historyOnly: true })
+    expect(api.mock.calls.some(([path]) => path.includes('/result'))).toBe(false)
+    await analyze()[0].trigger('click')
+    await analyze()[1].trigger('click'); await flushPromises()
+    expect(signal?.aborted).toBe(true)
+    finish(result(row)); await flushPromises()
+    expect(points().map(point => [point.attributes('data-task'), point.attributes('data-rssi')])).toEqual([['31', '-51']])
+    for (const invalid of ['receipt', 'time'] as const) {
+      mismatch = invalid
+      await analyze()[1].trigger('click'); await flushPromises()
+      expect(points()).toHaveLength(0)
+      expect(wrapper.get('[role="alert"]').text()).toContain('无法核证该任务')
+    }
+    await analyze()[0].trigger('click')
+    vm.nativeAddress = ''; await flushPromises()
+    expect(signal?.aborted).toBe(true)
+    finish(result(row)); await flushPromises()
+    expect(points()).toHaveLength(0)
+    vm.nativeAddress = '23'; await flushPromises()
+    await wrapper.get('[data-testid="native-mr-mesh-history"]').trigger('click'); await flushPromises()
+    await analyze()[0].trigger('click')
+    setActiveSiteContext({ site_id: '42', revision: 'e'.repeat(32) }); await flushPromises()
+    expect(signal?.aborted).toBe(true)
+    finish(result(row)); await flushPromises()
+    expect(points()).toHaveLength(0)
+    expect(analyze()).toHaveLength(0)
+    expect(runtime.download).not.toHaveBeenCalled()
+    expect(runtime.collect).not.toHaveBeenCalled()
+  } finally { wrapper.unmount() }
+})
 
 it('connects existing mature archive evidence inside the original product workspace with no legacy API calls', async () => {
   runtime.binding = binding
