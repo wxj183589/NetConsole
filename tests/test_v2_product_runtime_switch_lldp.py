@@ -26,12 +26,14 @@ from test_v2_persistent_switch_lldp import _HEADER, _ROW, _END
 
 
 @pytest.mark.parametrize("profile_state", ["missing", "replaced"])
-@pytest.mark.parametrize("damage", ["raw_missing", "raw_changed", "projection_changed", "digest_changed"])
+@pytest.mark.parametrize("damage", ["raw_missing", "raw_changed", "projection_changed", "digest_changed", "locator_missing", "locator_changed"])
 def test_native_lldp_pages_keep_original_proof_after_profile_loss(ordinary, monkeypatch, profile_state, damage):  # noqa: F811
     from fastapi import FastAPI
     from netconsole.backend.desktop_session import DesktopSessionMiddleware
     from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
     from netconsole.backend.v2_persistent_switch_lldp import install_persistent_switch_lldp_route
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+    from netconsole.repositories.v2_persistent_switch_lldp import _publish_verified_switch_lldp
 
     f = ordinary
     site = f.site
@@ -79,6 +81,15 @@ def test_native_lldp_pages_keep_original_proof_after_profile_loss(ordinary, monk
         assert result.status_code == 200 and result.json()["status"] == "observed", result.text
         proof = owner.read_collection_evidence(int(result.json()["task_id"]))
         assert proof.payload == payload and proof.item.fact_count == 2
+    peer_device = site.register_device("Independent peer switch", kind="switch")
+    peer_address = site.register_management_address(peer_device, "PRIMARY", "192.0.2.83")
+    peer_source = site.register_source("local-collector:independent-peer")
+    peer_generation = site.enroll_source_generation(peer_source)
+    site.bind_source_device(SourceDeviceKey(peer_source, peer_generation, 1), peer_device)
+    with f.runtime.hold_site() as (native_site, _, __):
+        _publish_verified_switch_lldp(native_site, (peer_device, peer_address, peer_source, peer_generation,
+            proof.item.observed_at_ns, "e" * 64,
+            json.dumps(raw._verified_switch_lldp_raw(payload), sort_keys=True, separators=(",", ":"), ensure_ascii=True)))
     owner.request_shutdown()
     assert owner.shutdown_drained
     f.profile_path.unlink()
@@ -106,6 +117,10 @@ def test_native_lldp_pages_keep_original_proof_after_profile_loss(ordinary, monk
             raw_path.unlink()
         elif damage == "raw_changed":
             raw_path.write_bytes(original_raw.replace(b"NEIGHBOR", b"OTHER___"))
+        elif damage.startswith("locator_"):
+            with closing(site._open("history", writable=True)) as db, db:
+                db.execute("UPDATE collection_history_index SET raw_locator=? WHERE task_id=?",
+                    (None if damage == "locator_missing" else "switch_lldp/session-999999/1.raw", proof.item.task_id))
         else:
             changed = json.loads(neighbors)
             # Corrupt only the second page; reading the first page must also
@@ -116,13 +131,21 @@ def test_native_lldp_pages_keep_original_proof_after_profile_loss(ordinary, monk
                     ("0" * 64 if damage == "digest_changed" else digest,
                      neighbors if damage == "digest_changed" else json.dumps(changed, sort_keys=True, separators=(",", ":")), device, address))
         try:
+            damaged = {p: p.read_bytes() for p in site.directory.rglob("*") if p.is_file()}
             response = client.get(path, params=query, headers=headers)
             assert response.status_code == 503, response.text
+            peer = client.get(path, params=query | {"device_id": str(peer_device), "address_id": str(peer_address)}, headers=headers)
+            assert peer.status_code == 200 and peer.json()["items"] == first.json()["items"], peer.text
             if damage != "digest_changed":
                 assert client.get(path, params=query | {"cursor": cursor}, headers=headers).status_code == 503
+            assert all(p.read_bytes() == content for p, content in damaged.items())
         finally:
             if damage.startswith("raw_"):
                 raw_path.write_bytes(original_raw)
+            elif damage.startswith("locator_"):
+                with closing(site._open("history", writable=True)) as db, db:
+                    db.execute("UPDATE collection_history_index SET raw_locator=? WHERE task_id=?",
+                        (proof.item.raw_locator, proof.item.task_id))
             else:
                 with closing(site._open("dynamic", writable=True)) as db, db:
                     db.execute("UPDATE switch_lldp_current SET evidence=?,neighbors_json=? WHERE device_id=? AND address_id=?",
