@@ -109,13 +109,9 @@ def install_persistent_switch_ports_route(
             raise HTTPException(400, "invalid switch optical History selection", headers=_NO_STORE)
         from netconsole.backend.v2_product_switch_port_history import read_exact_switch_port_history
         from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history
-        from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
         from math import isfinite
         try:
             with runtime.hold_site() as (native_site, _, __):
-                target = preview_runtime_target(native_site, device, address)
-                if target.kind != "switch":
-                    raise PermissionError("selected target is not a switch")
                 page = read_collection_history(native_site,operation="SWITCH_PORT_INVENTORY",device_id=device,address_id=address,
                     after_observed_at_ns=cursor[0] if cursor else start,before_observed_at_ns=end,
                     after_task_id=cursor[1] if cursor else None,limit=9)
@@ -124,8 +120,6 @@ def install_persistent_switch_ports_route(
                 # Other sources and incomplete captures never become optical values.
                 if item.outcome!="OBSERVED" or not (item.raw_locator or "").startswith("switch_port_inventory/"):
                     continue
-                if item.role!=target.role:
-                    raise PermissionError("switch optical History role differs")
                 exact=read_exact_switch_port_history(runtime,item.task_id,item.session_id,item.raw_receipt_sha256)
                 if (exact["device_id"],exact["address_id"],exact["role"],exact["observed_at_ns"],exact["receipt_sha256"]) != (
                         encode_id(device),encode_id(address),item.role,encode_id(item.observed_at_ns),item.raw_receipt_sha256):
