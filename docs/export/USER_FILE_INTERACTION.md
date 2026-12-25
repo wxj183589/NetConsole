@@ -73,6 +73,8 @@ async function exportData(): Promise<void> {
 
 历史 Artifact、单个已有配置文件、已生成归档和现成模板响应不需要新建 Export Task。用户点击“下载”或“另存 Artifact”时调用 [`downloadBackendResource(...)`](../../apps/desktop_renderer/src/platform/runtime.ts)，且不传 `destinationPath`，由 Electron Main 当次弹出一次 Save As。
 
+V2 设备四列空白 XLSX 模板属于现成模板响应，固定动作登记为 `devices.template_xlsx`，固定端点为 `/api/v2/integer/catalog/devices/batch-create/template`。下载只接受当前整数局点和 launch，要求 XLSX 扩展名、明确长度及工作簿 MIME，最大 64 KiB。用户取消 Save As 时不请求模板，不创建任务或 Artifact。
+
 页面加载、Tab 恢复和历史任务恢复不得自动弹窗或自动保存。已有文件若需要“导出副本”，仍属于用户最终副本，必须由用户当次选择路径。
 
 文件管理中的服务根目录文件沿用已有文件另存流程。用户点击后通过固定 `/api/file-management/workspace/files/{32位小写十六进制引用}` 请求 Native Bridge，Backend 将引用限定到当前局点和已初始化服务根。Renderer 不传真实路径或最终保存目录，Main 当次弹出 Save As。复制、移动及受管上传使用独立文件操作任务，用户取消选择文件时不提交任务。

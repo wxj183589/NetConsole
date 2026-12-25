@@ -107,6 +107,7 @@ const OPENABLE_ARTIFACT_SUFFIXES = [
 const DOWNLOAD_SEGMENT = String.raw`(?:[A-Za-z0-9._~-]|%[0-9A-Fa-f]{2})+`
 const GROUND_ARCHIVE_ID = String.raw`[A-Za-z0-9][A-Za-z0-9_-]{0,159}`
 const DOWNLOAD_ENDPOINTS = [
+  { pattern: new RegExp('^/api/v2/integer/catalog/devices/batch-create/template$'), query: new Set(['site_id','requested_launch_id']), required: new Set(['site_id','requested_launch_id']) },
   { pattern: /^\/api\/file-management\/workspace\/files\/[a-f0-9]{32}$/, query: new Set<string>(), required: new Set<string>() },
   { pattern: /^\/api\/terminal\/quick-buttons\/export$/, query: new Set<string>(), required: new Set<string>() },
   { pattern: /^\/api\/terminal\/rules\/(?:highlight|dangerous)\/export$/, query: new Set<string>(), required: new Set<string>() },
@@ -793,6 +794,8 @@ export function validateBackendDownloadRequest(value: unknown): BackendDownloadR
   }
   validateArtifactEndpoint(apiPath, query ?? {})
   const artifactSuffix = validateArtifactFileName(saveOptions.suggestedName)
+  if(apiPath==='/api/v2/integer/catalog/devices/batch-create/template'&&artifactSuffix!=='.xlsx')
+    throw new TypeError('V2 device import template requires XLSX')
   if (/^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath) && artifactSuffix!=='.raw') throw new TypeError('V2 Raw requires .raw file')
   if(apiPath==='/api/v2/integer/catalog/trackside-ap/export'&&artifactSuffix!=='.xlsx')throw new TypeError('轨旁 AP 工作簿必须为 XLSX')
   if ((apiPath === '/api/v2/integer/catalog/fit-ap-inventory/export'||apiPath === '/api/v2/integer/catalog/ac-fit-ap-resources/export') && artifactSuffix !== '.xlsx') throw new TypeError('V2 FIT-AP resource workbook requires XLSX')
@@ -1110,6 +1113,9 @@ function validateBackendApiPath(value: unknown): string {
 }
 
 function validateArtifactEndpoint(apiPath: string, query: Record<string, string>): void {
+  if(apiPath==='/api/v2/integer/catalog/devices/batch-create/template'&&(!/^[1-9][0-9]{0,18}$/.test(query.site_id)
+    ||BigInt(query.site_id)>9223372036854775807n||!/^[a-f0-9]{32}$/.test(query.requested_launch_id)))
+    throw new TypeError('invalid native device template scope')
   const endpoint = DOWNLOAD_ENDPOINTS.find(({ pattern }) => pattern.test(apiPath))
   if (
     !endpoint

@@ -1,6 +1,7 @@
 import type { BackendDownloadRequest } from '../shared/bridge'
 import { validateBackendDownloadRequest } from '../shared/validation'
 const paths=new Set([
+  '/api/v2/integer/catalog/devices/batch-create/template',
   '/api/v2/integer/catalog/device-archive/export',
   '/api/v2/integer/catalog/rail-base-data/export',
   '/api/v2/integer/catalog/fit-ap-inventory/export',

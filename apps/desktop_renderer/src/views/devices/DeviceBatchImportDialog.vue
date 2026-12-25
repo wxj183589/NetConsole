@@ -4,7 +4,8 @@ import { ElMessage } from 'element-plus'
 import { ApiRequestError } from '../../api/client'
 import { createDeviceBatchImport,previewDeviceBatchImport,readDeviceImportWorkbook,type DeviceBatchDestination,type DeviceImportError,type DeviceImportPreview,type DeviceImportRow } from '../../api/v2DeviceInventory'
 import { getIntegerRuntimeReady,type IntegerCatalogOrganization } from '../../api/v2IntegerCatalog'
-import { getRuntimeConfig } from '../../platform/runtime'
+import { getRuntimeConfig,downloadBackendResource } from '../../platform/runtime'
+import { exportDefinition } from '../../platform/exportActionRegistry'
 import { identity,inventoryDeviceBatchCreateReady } from './deviceInventoryIdentity'
 import { useConfirm } from '../../components/feedback/useConfirm'
 import { t } from '../../i18n/runtime'
@@ -31,6 +32,7 @@ function errorLocation(e:DeviceImportError){
     : `${row}（${label}）：`
 }
 const result=shallowRef<DeviceImportPreview>(),busy=ref(false),error=ref(''),notice=ref('')
+const templateBusy=ref(false)
 const snapshot=shallowRef<{site:string;launch:string;text:string;destination:DeviceBatchDestination|null;label:string;digest:string;inputKey:string}>()
 type ReceiptRow=DeviceImportRow&{device_id:string}
 const confirmed=shallowRef<{label:string;rows:ReceiptRow[]}>()
@@ -48,8 +50,23 @@ const receiptColumns=computed<NcTableColumn<ReceiptRow>[]>(()=>[
 let generation=0
 function active(site:string,launch:string,stamp:number){const r=getRuntimeConfig().integerPersistentReadOnly;return props.modelValue&&generation===stamp&&props.expectedSiteId===site&&props.expectedLaunchId===launch&&r?.siteId===site&&r.launchId===launch}
 function reset(){generation++;busy.value=false;confirmed.value=undefined;result.value=undefined;snapshot.value=undefined;text.value=emptyTable;sourceFile.value='';workbookFile.value=undefined;sheets.value=[];selectedSheet.value='';source.value=undefined;if(fileInput.value)fileInput.value.value='';destination.value='';error.value='';notice.value=''}
-watch(()=>[props.modelValue,props.expectedSiteId,props.expectedLaunchId],reset)
+watch(()=>[props.modelValue,props.expectedSiteId,props.expectedLaunchId],()=>{templateBusy.value=false;reset()})
 onBeforeUnmount(()=>generation++)
+async function downloadTemplate(){
+  const site=props.expectedSiteId,launch=props.expectedLaunchId,stamp=generation
+  if(busy.value||templateBusy.value||!active(site,launch,stamp))return
+  templateBusy.value=true;error.value='';notice.value=''
+  try{
+    const result=await downloadBackendResource({apiPath:'/api/v2/integer/catalog/devices/batch-create/template',
+      query:{site_id:site,requested_launch_id:launch},suggestedName:'NetConsole-V2-设备导入模板.xlsx',
+      filters:exportDefinition('devices.template_xlsx').filters})
+    if(!active(site,launch,stamp))return
+    if(result.status==='saved')notice.value=t('devices.batch.template_saved','空白 Excel 模板已保存。')
+    else if(result.status==='started')notice.value=t('devices.batch.template_started','浏览器已开始下载空白 Excel 模板。')
+    else if(result.status==='failed')error.value=t('devices.batch.template_failed','模板未保存，请重试。')
+  }catch{if(active(site,launch,stamp))error.value=t('devices.batch.template_failed','模板未保存，请重试。')}
+  finally{if(generation===stamp)templateBusy.value=false}
+}
 function chosen(){
   if(destination.value==='__ungrouped__')return {row:null,label:'未分组'}
   const item=props.destinations.find(i=>i.valid&&identity(i.row.org_id)===destination.value)
@@ -150,6 +167,7 @@ async function submit(){
   <el-dialog :model-value="modelValue" title="设备基础资料表格导入" width="min(960px,95vw)" :close-on-click-modal="false" :close-on-press-escape="false" :show-close="!busy" @update:model-value="(v:boolean)=>!busy&&emit('update:modelValue',v)">
     <p>{{t('devices.batch.sheet_help','Excel：选择一张可见工作表，首行填写名称、类型、主地址、备用地址，四列顺序不限。粘贴 TSV 时按上述顺序并保留表头。支持交换机、AC、FIT-AP、MR、其他；主地址必填，备用可空。每批最多 100 条，只新增。')}} {{t('devices.batch.import_scope','每台设备仅支持一主一备，不覆盖既有设备。档案 CSV 不能直接导入，也不能作为完整备份。')}}</p>
     <label>Excel 文件 <input ref="fileInput" data-testid="batch-import-file" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" :disabled="busy" @change="loadWorkbook"/></label>
+    <el-button data-testid="batch-import-template" :disabled="busy||templateBusy" @click="downloadTemplate">{{t('devices.batch.template_download','下载空白 Excel 模板')}}</el-button>
     <label v-if="sheets.length>1">{{t('devices.batch.sheet','工作表')}} <el-select :model-value="selectedSheet" data-testid="batch-import-sheet" :disabled="busy" :placeholder="t('devices.batch.choose_sheet','请选择工作表')" @update:model-value="readWorkbook"><el-option v-for="sheet in sheets" :key="sheet" :label="sheet" :value="sheet"/></el-select></label>
     <el-button v-if="workbookFile" :disabled="busy" data-testid="batch-import-clear-workbook" @click="clearWorkbook">{{t('devices.batch.clear_workbook','清除工作簿')}}</el-button>
     <span v-if="selectedSheet">{{sourceFile}} / {{selectedSheet}}</span>

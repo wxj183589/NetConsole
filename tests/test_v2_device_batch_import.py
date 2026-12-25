@@ -2,12 +2,63 @@ from contextlib import closing
 from io import BytesIO
 
 from fastapi.testclient import TestClient
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.styles import PatternFill
 
 pytest_plugins = ("test_v2_runtime_metadata_write",)
 
 from netconsole.backend import v2_persistent_catalog as catalog
+
+
+def test_native_blank_template_is_readonly_scoped_and_empty_import_creates_nothing(admitted):
+    from netconsole.services.v2_device_import_workbook import read_device_workbook
+
+    owner = admitted.owner
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    prefix = "/api/v2/integer/catalog/devices/batch-create"
+    before = {p: p.read_bytes() for p in admitted.site.directory.glob("*.sqlite3")}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        assert client.get(prefix + "/template", params=scope).status_code == 401
+        for params in (scope | {"site_id": "9"}, scope | {"requested_launch_id": "b" * 32},
+                       scope | {"path": "arbitrary.xlsx"}, [*scope.items(), ("site_id", "8")]):
+            assert client.get(prefix + "/template", params=params, headers=headers).status_code >= 400
+        response = client.get(prefix + "/template", params=scope, headers=headers)
+        assert response.status_code == 200, response.text
+        assert response.headers["cache-control"] == "no-store"
+        assert response.headers["content-type"] == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        assert int(response.headers["content-length"]) == len(response.content) < 65536
+        _, text, _ = read_device_workbook("template.xlsx", response.content)
+        payload = {"text": text, "destination": None}
+        preview = client.post(prefix + "/preview", params=scope, headers=headers, json=payload).json()
+        assert preview["rows"] == [] and preview["preview_digest"] is None
+        assert preview["errors"] == [{"line": 2, "message": "没有设备记录"}]
+        rejected = client.post(prefix, params=scope, headers=headers,
+                               json=payload | {"preview_digest": "0" * 64})
+        assert rejected.status_code == 409
+        assert all(path.read_bytes() == raw for path, raw in before.items())
+
+        workbook = load_workbook(BytesIO(response.content))
+        try:
+            for column, value in enumerate(("0007", "switch", "192.0.2.7", None), 1):
+                workbook.active.cell(2, column).value = value
+            stream = BytesIO()
+            workbook.save(stream)
+        finally:
+            workbook.close()
+        upload = client.post(prefix + "/workbook", params=scope | {"filename": "template.xlsx"},
+                             headers=headers | {"content-type": response.headers["content-type"]}, content=stream.getvalue())
+        assert upload.status_code == 200, upload.text
+        payload["text"] = upload.json()["text"]
+        preview = client.post(prefix + "/preview", params=scope, headers=headers, json=payload).json()
+        assert not preview["errors"]
+        created = client.post(prefix, params=scope, headers=headers,
+                              json=payload | {"preview_digest": preview["preview_digest"]})
+        assert created.status_code == 200, created.text
+        assert [row["name"] for row in created.json()["rows"]] == ["0007"]
 
 
 def workbook_bytes_for_device_import(*, multiple=False, invalid_row=False, formatted_tail=False):

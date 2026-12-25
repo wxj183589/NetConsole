@@ -236,6 +236,9 @@ export class BackendDownloadManager {
               ||response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!=='text/plain')
             throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','Raw 原始证据摘要、长度或格式未确认。')
         }
+        if(route==='v2_device_import_template'&&(!response.headers.has('content-length')||exactSize===undefined||exactSize>65536
+          ||response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!=='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'))
+          throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','设备模板长度或格式未核实。')
         if(route==='v2_unattended_history'&&this.options.exclusivePublication&&(exactSize===undefined||exactSize>64*1024*1024
             ||response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!=='application/json'))
           throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','历史证据长度或格式未确认。')
@@ -536,6 +539,7 @@ function downloadErrorCode(cause: unknown): string {
 }
 
 function downloadRouteCategory(apiPath: string): string {
+  if (apiPath === '/api/v2/integer/catalog/devices/batch-create/template') return 'v2_device_import_template'
   if (apiPath.startsWith('/api/device-management/')) return 'device_management'
   if (apiPath.startsWith('/api/file-management/')) return 'file_management'
   if (apiPath.startsWith('/api/config-collection/')) return 'config_collection'

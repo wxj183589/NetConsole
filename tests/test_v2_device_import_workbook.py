@@ -2,7 +2,7 @@ from io import BytesIO
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.styles import PatternFill
 
 from netconsole.services.v2_device_import_workbook import (
@@ -11,6 +11,42 @@ from netconsole.services.v2_device_import_workbook import (
 )
 
 HEADERS = ("名称", "类型", "主地址", "备用地址")
+
+
+def test_empty_download_template_has_exact_headers_and_text_input_cells():
+    from netconsole.services.v2_device_import_workbook import build_device_import_template
+
+    content = build_device_import_template()
+    assert len(content) < 65536
+    workbook = load_workbook(BytesIO(content))
+    try:
+        assert workbook.sheetnames == ["设备导入"]
+        sheet = workbook.active
+        assert tuple(cell.value for cell in sheet[1]) == HEADERS
+        assert sheet.max_column == 4 and sheet.max_row == 101
+        assert all(cell.value is None and cell.number_format == "@"
+                   for row in sheet.iter_rows(min_row=2, max_row=101) for cell in row)
+        assert sheet.freeze_panes == "A2"
+    finally:
+        workbook.close()
+    assert read_device_workbook("设备模板.xlsx", content) == (
+        ["设备导入"], "名称\t类型\t主地址\t备用地址\n", ("A", "B", "C", "D"),
+    )
+
+
+def test_template_round_trip_preserves_a_text_device_name_with_leading_zeros():
+    from netconsole.services.v2_device_import_workbook import build_device_import_template
+
+    workbook = load_workbook(BytesIO(build_device_import_template()))
+    try:
+        for column, value in enumerate(("0007", "switch", "192.0.2.7", "192.0.2.8"), 1):
+            workbook.active.cell(2, column).value = value
+        output = BytesIO()
+        workbook.save(output)
+    finally:
+        workbook.close()
+    _, text, _ = read_device_workbook("已填写模板.xlsx", output.getvalue())
+    assert text == "名称\t类型\t主地址\t备用地址\n0007\tswitch\t192.0.2.7\t192.0.2.8\n"
 
 
 def workbook_bytes(rows=(), *, headers=HEADERS, extra_columns=False, formula=False):

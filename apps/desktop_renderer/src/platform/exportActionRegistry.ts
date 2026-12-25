@@ -25,6 +25,7 @@ export const userSelectedExportDefinitions = {
   'devices.maintenance_results': csvDefinition('devices', '设备档案维护结果'),
   'devices.generated_config': textDefinition('devices', '待审阅配置', 'txt'),
   'devices.template': csvDefinition('devices', '设备导入模板'),
+  'devices.template_xlsx': xlsxDefinition('devices', 'V2 设备导入模板'),
   'devices.securecrt': zipDefinition('devices', 'SecureCRT 会话'),
   'devices.diagnostics': zipDefinition('devices', '设备诊断信息'),
   'ac.fit_ap_resources': xlsxDefinition('ac', 'FIT-AP 资源'),
