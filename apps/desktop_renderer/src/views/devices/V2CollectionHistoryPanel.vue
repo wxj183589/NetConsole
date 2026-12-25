@@ -2,10 +2,11 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import {
-  getV2CollectionHistory, getV2CollectionHistoryRaw, getV2CollectionHistoryRawEvidence, getV2ImportedMrMeshHistory, getV2ImportedResourceHistory,
+  getV2CollectionHistory, getV2CollectionHistoryRaw, getV2CollectionHistoryRawEvidence, getV2CollectionTaskStatus, getV2ImportedMrMeshHistory, getV2ImportedResourceHistory,
   type V2CollectionHistoryItem, type V2CollectionHistoryOperation, type V2ImportedResourceHistoryItem,
 } from '../../api/v2CollectionHistory'
-import type { IntegerWireId } from '../../api/v2IntegerCatalog'
+import { validIntegerId, type IntegerWireId } from '../../api/v2IntegerCatalog'
+import { fitApOpticalHistoryLabel } from '../../i18n/fitApOpticalHistory'
 import GroundNativeMrHistory from '../../components/ground-unattended/GroundNativeMrHistory.vue'
 import type { MrHistoryTarget } from '../../api/v2NativeMrHistory'
 import { getLocalOpticalHistory } from '../../api/v2FitApOptical'
@@ -25,11 +26,12 @@ const items = ref<V2CollectionHistoryItem[]>([])
 const state = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
 const error = ref('')
 const replaying = ref<string>()
-const rawPreview = ref<{ taskId: string; bytes: number; text: string; truncated: boolean }>()
+const rawPreview = ref<{ taskId: string; sessionId?: string; bytes: number; text: string; truncated: boolean }>()
 const imported = ref(false)
 const localOptical=ref(false)
 const localOpticalPage=ref<LocalOpticalHistoryPage>()
 const localOpticalCursor=ref<LocalOpticalHistoryCursor|null>(null)
+const nativeOpticalHistory = computed(() => !imported.value && props.operation === 'FIT_AP_OPTICAL')
 const sourceChoice=ref("")
 const returnedSources=ref<Array<{source_id:string;name:string}>>([])
 const peerRows=ref<V2ImportedResourceHistoryItem[]>([])
@@ -212,9 +214,31 @@ async function loadImported(next=false) {
   }
 }
 
+function nativeOpticalRawBinding(item: V2CollectionHistoryItem) {
+  const key = scope()
+  const taskId = item.task_id, sessionId = item.session_id
+  const receipt = item.raw_receipt_sha256
+  const locator = /^fit_ap_optical\/session-([1-9][0-9]{0,18})\/[1-9][0-9]{0,18}\.raw$/.exec(item.raw_locator ?? '')
+  const expectedState = item.outcome === 'OBSERVED' ? 'COMPLETED'
+    : item.outcome === 'RAW_ONLY' || item.outcome === 'FAILED' ? item.outcome : undefined
+  if (!expectedState || item.operation !== 'FIT_AP_OPTICAL' || String(item.site_id) !== key.siteId
+    || String(item.device_id) !== key.deviceId || String(item.address_id) !== key.addressId
+    || (item.role !== 'PRIMARY' && item.role !== 'BACKUP') || (props.addressRole && item.role !== props.addressRole)
+    || typeof taskId !== 'string' || typeof sessionId !== 'string' || !validIntegerId(taskId) || !validIntegerId(sessionId)
+    || !receipt || !/^[0-9a-f]{64}$/.test(receipt)
+    || locator?.[1] !== sessionId
+    || (item.outcome === 'OBSERVED'
+      ? typeof item.fact_count !== 'number' || !Number.isSafeInteger(item.fact_count) || item.fact_count < 0
+      : item.fact_count !== null)) return undefined
+  return { taskId, sessionId, expectedState, receipt }
+}
+
 async function replay(item: V2CollectionHistoryItem) {
   if(!items.value.includes(item))return
   const current=epoch; const peer=imported.value
+  const optical = nativeOpticalHistory.value
+  const binding = optical ? nativeOpticalRawBinding(item) : undefined
+  if (optical && !binding) return
   rawRequest?.abort()
   const request=rawRequest=new AbortController()
   const stillCurrent=()=>current===epoch&&rawRequest===request&&!request.signal.aborted&&items.value.includes(item)
@@ -222,14 +246,27 @@ async function replay(item: V2CollectionHistoryItem) {
   rawPreview.value = undefined
   error.value = ''
   try {
-    const payload = peer ? await getV2CollectionHistoryRawEvidence({siteId:String(props.siteId),launchId:props.launchId},item.task_id,item.raw_receipt_sha256??'',request.signal,
-      {deviceId:String(props.deviceId),addressId:String(props.addressId),operation:props.operation}) : await getV2CollectionHistoryRaw(
-      { siteId: String(props.siteId), launchId: props.launchId }, item.task_id, request.signal,
-    )
+    const key = { siteId: String(props.siteId), launchId: props.launchId }
+    let payload: Uint8Array
+    if (binding) {
+      const status = await getV2CollectionTaskStatus(key, binding.taskId, request.signal)
+      if (!stillCurrent()) return
+      if (!status || status.site_id !== key.siteId || status.launch_id !== key.launchId || status.operation !== 'FIT_AP_OPTICAL'
+        || status.task_id !== binding.taskId || status.session_id !== binding.sessionId
+        || status.state !== binding.expectedState || status.outcome !== item.outcome || status.fact_count !== item.fact_count) {
+        throw new Error(fitApOpticalHistoryLabel('taskMismatch'))
+      }
+      payload = await getV2CollectionHistoryRawEvidence(key, binding.taskId, binding.receipt, request.signal)
+    } else if (peer) {
+      payload = await getV2CollectionHistoryRawEvidence(key, item.task_id, item.raw_receipt_sha256 ?? '', request.signal,
+        { deviceId: String(props.deviceId), addressId: String(props.addressId), operation: props.operation })
+    } else {
+      payload = await getV2CollectionHistoryRaw(key, item.task_id, request.signal)
+    }
     if(!stillCurrent())return
     const previewBytes = payload.slice(0, 8192)
     rawPreview.value = {
-      taskId: item.task_id, bytes: payload.byteLength,
+      taskId: item.task_id, sessionId: binding?.sessionId, bytes: payload.byteLength,
       text: new TextDecoder().decode(previewBytes), truncated: payload.byteLength > previewBytes.byteLength,
     }
   } catch (cause) {
@@ -274,7 +311,10 @@ async function replay(item: V2CollectionHistoryItem) {
       <tbody>
         <tr v-for="item in items" :key="item.task_id">
           <td>{{ operationLabel }}</td><td>{{ item.task_id }}</td><td>{{ item.session_id }}</td><td>{{ item.outcome }}</td><td>{{ item.fact_count ?? '—' }}</td><td>{{ item.raw_receipt_sha256 ?? '—' }}</td><td>{{ item.observed_at_ns }}</td>
-          <td><button type="button" :disabled="replaying === item.task_id" @click="replay(item)">{{ replaying === item.task_id ? '读取中…' : '回放 Raw' }}</button></td>
+          <td>
+            <span v-if="nativeOpticalHistory && !nativeOpticalRawBinding(item)">{{ fitApOpticalHistoryLabel('noRaw') }}</span>
+            <button v-else type="button" :disabled="replaying === item.task_id" @click="replay(item)">{{ replaying === item.task_id ? '读取中…' : '回放 Raw' }}</button>
+          </td>
         </tr>
       </tbody>
     </table>
@@ -300,7 +340,7 @@ async function replay(item: V2CollectionHistoryItem) {
       </dl>
     </details>
     <p v-if="state === 'ready' && error" role="alert">{{ error }}</p>
-    <pre v-if="rawPreview" data-testid="collection-history-raw">Task {{ rawPreview.taskId }} · {{ rawPreview.bytes }} bytes{{ rawPreview.truncated ? ' · 仅显示前 8192 bytes' : '' }}
+    <pre v-if="rawPreview" data-testid="collection-history-raw">Task {{ rawPreview.taskId }}<template v-if="rawPreview.sessionId"> · Session {{ rawPreview.sessionId }}</template> · {{ rawPreview.bytes }} bytes{{ rawPreview.truncated ? ' · 仅显示前 8192 bytes' : '' }}
 {{ rawPreview.text }}</pre>
   </section>
 </template>
