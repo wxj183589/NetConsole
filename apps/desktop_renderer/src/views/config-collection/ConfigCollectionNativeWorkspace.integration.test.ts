@@ -61,6 +61,7 @@ it('selects a registered device backup address, runs ordinary native collection 
         right:{...scope,task_id:'15',config_type:'saved',observed_at_ns:'2000000000000',content:'sysname C'},
         comparison:{rows:[{left_line:1,left_text:'sysname B',right_line:1,right_text:'sysname C',status:'~'}],summary:{added:0,removed:0,modified:1}}}
     }
+    if(path.includes('/api/v2/integer/tasks/17?'))return {site_id:m.site,launch_id:m.launch,task:{task_id:'17',session_id:'18',operation:'CONFIG_SNAPSHOT',state:'RAW_ONLY',outcome:'RAW_ONLY',fact_count:null,completed_at_ns:null}}
     if(path.includes('/config-snapshot/13?'))return {...scope,task_id:'13',observed_at_ns:'1000000000000',saved:'sysname A',running:'sysname B',comparison:{rows:[{left_line:1,left_text:'sysname A',right_line:1,right_text:'sysname B',status:'~'}],summary:{added:0,removed:0,modified:1}}}
     throw new Error('unexpected '+path)
   })
@@ -157,6 +158,9 @@ it('selects a registered device backup address, runs ordinary native collection 
     await wrapper.findAll('button').find(b=>b.text()==='导出 TXT')!.trigger('click')
     await flushPromises()
     expect(m.exportFile).toHaveBeenLastCalledWith({kind:'snapshot',format:'txt',snapshot:{deviceId:device.device_id,addressId:'11',taskId:'19',configType:'running'}})
+    await wrapper.findAll('button').find(b=>b.text()==='查看任务证据')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="config-batch-task-evidence"]').text()).toContain('任务 17 · Session 18 · RAW_ONLY')
 
     contentFails=true
     await batchViews()[0]!.trigger('click')
