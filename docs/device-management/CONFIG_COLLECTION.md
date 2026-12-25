@@ -32,7 +32,7 @@ Electron 页面 `/config-center` 负责 H3C/Comware 配置采集、保存配置�
 
 配置正文的业务裁剪由 Python `extract_h3c_configuration_body()` 完成。当前实现清理设备文本后，从首个独立 `#` 截取到最后一个 `return`（包含两端）；找不到完整边界时走 fallback 清理。它没有实现“从 `display version` 到末尾最后一个 `#` 前”的规则。若该规则仍是产品要求，需要修改服务与 fixture，不能只改 Vue 或文档。修改时必须覆盖空文本、相同文本、尾部提示符和多段 `#`。
 
-当前页面使用设备表、快照表和结果卡片布局，没有“左侧树收起”控件；结果区和代码区已有滚动。左侧树收起属于尚未实现的交互，不得写成已上线。
+当前页面使用设备表、快照表和结果卡片布局，没有传统左侧树。设备选择卡片提供收起/展开操作，收起时保留设备及地址选择并隐藏设备表，展开后恢复；结果区和代码区可滚动。
 
 ## Monaco 展示边界
 
@@ -70,4 +70,4 @@ Electron 页面 `/config-center` 负责 H3C/Comware 配置采集、保存配置�
 - `tests/test_config_collection_web_api.py`
 - `apps/desktop_renderer/src/views/config-collection/ConfigCollectionView.test.ts`
 
-提交 `631a52e1` 修复了“两条已勾选快照未成为实际对比输入”的状态问题。`display version -> 末尾 #` 裁剪和左树收起仍未实现；真实设备、Electron 离线加载与大配置人工验收完成前不得提升为 `COMPLETE`。
+提交 `631a52e1` 修复了“两条已勾选快照未成为实际对比输入”的状态问题。`display version -> 末尾 #` 裁剪仍未实现；真实设备、Electron 离线加载与大配置人工验收完成前不得提升为 `COMPLETE`。

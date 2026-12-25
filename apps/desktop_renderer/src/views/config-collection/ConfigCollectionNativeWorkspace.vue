@@ -29,6 +29,7 @@ const rebindNotice=computed(()=>currentAppLocale()==='en_US'
   ? 'Waiting for the site to reconnect. The device list will refresh automatically.'
   : '正在等待局点重新绑定，确认后自动恢复设备列表。')
 const available=ref(false),loading=ref(false),busy=ref(false),exporting=ref(false),error=ref(''),message=ref('')
+const devicePanelCollapsed=ref(false)
 const search=ref(''),kind=ref('switch')
 let appliedDeviceFilters={search:'',kind:'switch'}
 const devices=ref<InventoryDevice[]>([]),cursor=ref<string|number|null>(null),selected=ref<InventoryDetail>(),address=ref('')
@@ -431,15 +432,19 @@ onBeforeUnmount(()=>{disposed=true;unsubscribeRuntime?.();resetGroup();generatio
   <el-alert v-if="awaitingSite" :title="rebindNotice" type="info" :closable="false"/>
   <el-alert v-else-if="!available" title="当前局点尚未启用原生配置采集。请从“文件 → 启用配置采集中心”执行受控备份升级后重新打开局点。" type="info" :closable="false"/>
   <el-alert v-if="error" :title="error" type="error" :closable="false"/><el-alert v-if="message" :title="message" type="info" :closable="false"/>
-  <div v-if="available" class="main-grid">
-    <div class="content-card device-card">
-      <div class="card-heading"><div><h2>设备选择</h2><p>选择已登记的 H3C 设备及其管理地址</p></div></div>
+  <div v-if="available" class="main-grid" :class="{ 'is-device-collapsed':devicePanelCollapsed }">
+    <div class="content-card device-card" :class="{ 'is-collapsed':devicePanelCollapsed }">
+      <div class="card-heading"><div><h2>设备选择</h2><p>选择已登记的 H3C 设备及其管理地址</p></div>
+        <el-button link :aria-expanded="!devicePanelCollapsed" aria-controls="config-device-selection" @click="devicePanelCollapsed=!devicePanelCollapsed">{{devicePanelCollapsed?'展开设备选择':'收起设备选择'}}</el-button>
+      </div>
+      <div id="config-device-selection" v-show="!devicePanelCollapsed" class="device-selection-body">
       <div class="heading-actions">
         <el-select v-model="address" :disabled="busy || !selected" placeholder="管理地址" data-testid="config-address"><el-option v-for="a in addresses" :key="a.address_id" :value="String(a.address_id)" :label="`${a.role==='PRIMARY'?'主':'备'} ${a.address}`"/></el-select>
         <el-button data-testid="config-collect" type="primary" :loading="busy" :disabled="!ready" @click="collect">采集 running / saved</el-button>
       </div>
       <NcDataTable v-loading="loading" :data="devices" :columns="tableColumns" table-id="config-devices" route-key="/config-collection" row-key="device_id" height="100%" @row-click="chooseDevice" @selection-change="groupSelection=$event"/>
       <el-button v-if="cursor!==null" :disabled="loading||busy" @click="load(true)">加载更多设备</el-button>
+      </div>
     </div>
     <div class="content-card snapshot-card">
       <div class="card-heading"><div><h2>快照历史</h2><p>{{selected?.device.name||'请选择设备'}} · {{histories.length}} 次采集</p></div><div class="heading-actions"><el-select v-model="snapshotType" aria-label="配置快照类型" data-testid="config-snapshot-type"><el-option label="运行配置" value="running"/><el-option label="保存配置" value="saved"/></el-select><el-button :disabled="!selected||busy||historyLoading" @click="loadHistory()">刷新历史</el-button></div></div>
@@ -489,8 +494,8 @@ onBeforeUnmount(()=>{disposed=true;unsubscribeRuntime?.();resetGroup();generatio
 .page-header h1,.card-heading h2{margin:0}.page-header p,.card-heading p{margin:4px 0;color:var(--el-text-color-secondary)}
 .main-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;flex:1;min-height:420px}
 .content-card{border:1px solid var(--el-border-color);border-radius:6px;padding:12px;display:flex;flex-direction:column;gap:10px;min-width:0;min-height:0}
-.device-card,.snapshot-card{min-height:350px}.result-card{min-height:320px}.code-panel{max-height:520px;overflow:auto;white-space:pre-wrap;margin:0;background:var(--el-fill-color-light);padding:12px}
+.device-card,.snapshot-card{min-height:350px}.device-card.is-collapsed{min-height:0}.device-selection-body{display:flex;min-height:0;flex:1;flex-direction:column}.device-selection-body>.nc-data-table{min-height:0;flex:1}.result-card{min-height:320px}.code-panel{max-height:520px;overflow:auto;white-space:pre-wrap;margin:0;background:var(--el-fill-color-light);padding:12px}
 .heading-actions .el-input,.heading-actions .el-select{width:180px}
 .comparison-basket{display:grid;grid-template-columns:1fr 1fr auto;gap:8px;align-items:center}.snapshot-choice{display:flex;min-width:0;flex-direction:column;border:1px solid var(--el-border-color-light);padding:8px}.snapshot-choice strong{overflow:hidden;text-overflow:ellipsis}.snapshot-choice span{color:var(--el-text-color-secondary)}
-@media(max-width:1200px){.main-grid{grid-template-columns:1fr;min-height:0}}
+@media(max-width:1200px){.main-grid{grid-template-columns:1fr;min-height:0}.main-grid.is-device-collapsed{flex:0 0 auto}}
 </style>
