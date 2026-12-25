@@ -423,6 +423,22 @@ def test_collection_history_cursor_preserves_equal_timestamp_tasks_without_dupli
         read_collection_history(view, **scope, after_task_id=tasks[0].task_id)
 
 
+def test_collection_history_can_filter_one_exact_session(collection_site):
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    sessions = []
+    for session_id in (7001, 7002):
+        admission = admit_collection_task(
+            view, operation="SWITCH_LLDP", session_id=session_id, source_id=2, generation_id=3,
+            device_id=4, address_id=5, role="PRIMARY", admitted_at_ns=20,
+        )
+        transition_collection_task(view, admission, expected="ADMITTED", state="RUNNING")
+        finish_collection_task(view, admission, outcome="OBSERVED", fact_count=1, observed_at_ns=21)
+        sessions.append(admission)
+
+    rows = read_collection_history(view, operation="SWITCH_LLDP", device_id=4, address_id=5, collection_id=7002)
+    assert [row.task_id for row in rows] == [sessions[1].task_id]
+
+
 
 @pytest.mark.parametrize("terminal", [False, True])
 def test_collection_transaction_rolls_back_if_lease_ends_after_admission_check(collection_site, monkeypatch, terminal):
@@ -545,6 +561,9 @@ def test_formal_collection_history_http_composite_cursor_is_exact_and_closed_sco
             "observed_at_ns": first[-1]["observed_at_ns"],
             "task_id": first[-1]["task_id"],
         }
+        exact = client.get(endpoint, params=scope | {"collection_id": first[0]["session_id"]}, headers=headers)
+        assert exact.status_code == 200
+        assert [item["task_id"] for item in exact.json()["items"]] == [first[0]["task_id"]]
         cursor = {**scope, "after_observed_at_ns":first[-1]["observed_at_ns"], "after_task_id":first[-1]["task_id"]}
         response = client.get(endpoint, params=cursor, headers=headers)
         assert response.status_code == 200
