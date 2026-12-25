@@ -250,6 +250,23 @@ onMounted(async () => {
 onBeforeUnmount(() => { mounted = false })
 const currentRow = computed(() => rows.value.find(row => String(row.device_id) === selected.value))
 const savedDetailId = ref('')
+const detailRow = computed<InventoryDevice | undefined>(() => {
+  const record = detail.value
+  if (!record || savedDetailId.value !== selected.value || !currentDetailScope()
+    || detailLoading.value || detailError.value) return undefined
+  return {
+    ...record.device,
+    primary_address: record.addresses.items.find(item => item.role === 'PRIMARY')?.address ?? null,
+    backup_address: record.addresses.items.find(item => item.role === 'BACKUP')?.address ?? null,
+  }
+})
+const actionRow = computed(() => currentRow.value ?? detailRow.value)
+function editDetail() {
+  if (currentDetailScope() && !detailLoading.value && actionRow.value) void openEdit(actionRow.value)
+}
+function retireDetail() {
+  if (currentDetailScope() && !detailLoading.value && actionRow.value) void retire(actionRow.value)
+}
 async function saveAndPresent() {
   const site = props.expectedSiteId, launch = props.expectedLaunchId
   const actual = await save()
@@ -527,10 +544,10 @@ async function exportInventory(selectedOnly = false) {
               <DeviceInventoryFacts v-if="detail.device.kind === 'switch' || detail.device.kind === 'fit_ap'"
                 :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" />
               <div class="device-detail-actions">
-                <el-button :disabled="!capability.update || detail.device.retired || busy || !currentRow"
-                  @click="currentRow && openEdit(currentRow)">编辑</el-button>
-                <el-button type="danger" plain :disabled="!capability.retire || detail.device.retired || busy || !currentRow"
-                  @click="currentRow && retire(currentRow)">退役</el-button>
+                <el-button :disabled="!capability.update || detail.device.retired || busy || !actionRow"
+                  @click="editDetail">编辑</el-button>
+                <el-button type="danger" plain :disabled="!capability.retire || detail.device.retired || busy || !actionRow"
+                  @click="retireDetail">退役</el-button>
               </div>
             </template>
           </div>
