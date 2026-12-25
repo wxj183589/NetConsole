@@ -74,7 +74,7 @@ from netconsole.repositories.v2_persistent_catalog import (
     open_pinned_live_static_catalog_scope,
 )
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    read_collection_history, read_collection_raw, read_collection_raw_evidence, read_collection_task,
+    read_closed_collection_raw, read_collection_history, read_collection_raw_evidence, read_collection_task,
 )
 from netconsole.backend.v2_unattended_history_export import (
     build_enrolled_unattended_history_export, build_v2_unattended_history_export, iter_enrolled_export,
@@ -751,7 +751,7 @@ def open_v2_persistent_catalog(
                 raise HTTPException(400, "invalid collection Raw task identity", headers=_NO_STORE)
             try:
                 if "history" in site.domains:
-                    item, payload = read_collection_raw(site, task)
+                    item, payload = read_closed_collection_raw(site, task)
                 else:
                     evidence = live_finite_task_evidence(task)
                     item, payload = evidence.item, evidence.payload

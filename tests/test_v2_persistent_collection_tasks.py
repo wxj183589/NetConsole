@@ -309,7 +309,7 @@ def test_collection_finish_rejects_changed_session_binding(collection_site):
 
 
 @pytest.fixture
-def collection_raw_pair(collection_site):
+def collection_raw_pair(collection_site, request):
     view = _ReadOnlySite(collection_site.directory, 1, Event())
     admission = admit_collection_task(
         view, operation="SWITCH_LLDP", session_id=9001, source_id=2, generation_id=3,
@@ -324,12 +324,73 @@ def collection_raw_pair(collection_site):
     raw.write_bytes(payload)
     receipt = json.dumps({"kind": "switch-lldp", "raw_sha256": hashlib.sha256(payload).hexdigest()}).encode()
     receipt_path.write_bytes(receipt)
+    outcome = getattr(request, "param", "OBSERVED")
     finish_collection_task(
-        view, admission, outcome="OBSERVED", fact_count=1, raw_receipt_sha256=hashlib.sha256(receipt).hexdigest(),
+        view, admission, outcome=outcome, fact_count=1 if outcome in {"OBSERVED", "RAW_ONLY"} else None,
+        raw_receipt_sha256=hashlib.sha256(receipt).hexdigest(),
         raw_file_id="b" * 32, receipt_file_id="c" * 32, raw_locator="switch_lldp/session-9001/1.raw",
         observed_at_ns=21,
     )
     return view, admission, raw, receipt_path
+
+
+@pytest.mark.parametrize(
+    ("collection_raw_pair", "expected"),
+    [(outcome, outcome) for outcome in ("RAW_ONLY", "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED")],
+    indirect=["collection_raw_pair"],
+)
+def test_closed_history_raw_keeps_consistent_non_success_receipts(collection_raw_pair, expected):
+    from netconsole.repositories.v2_persistent_collection_tasks import read_closed_collection_raw
+
+    view, admission, raw, _ = collection_raw_pair
+    reopened = _ReadOnlySite(view.directory, view.site_id, Event())
+    item, payload = read_closed_collection_raw(reopened, admission.task_id)
+
+    assert item.outcome == expected
+    assert payload == raw.read_bytes()
+
+
+@pytest.mark.parametrize("table, column, changed", [
+    ("tasks", "state", "RUNNING"),
+    ("sessions", "generation_id", 99),
+    ("collection_admissions", "raw_receipt_sha256", None),
+    ("collection_admissions", "raw_receipt_sha256", "f" * 64),
+    ("collection_admissions", "raw_locator", "switch_lldp/session-9001/2.raw"),
+])
+def test_closed_history_raw_http_requires_matching_terminal_tasks(collection_raw_pair, monkeypatch, table, column, changed):
+    from contextlib import contextmanager
+
+    from fastapi.testclient import TestClient
+
+    from netconsole.backend import v2_persistent_catalog as backend
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+
+    view, admission, raw, receipt = collection_raw_pair
+
+    @contextmanager
+    def held(_enrollment):
+        yield _ReadOnlySite(view.directory, view.site_id, Event())
+
+    monkeypatch.setattr(backend, "open_pinned_catalog_scope", held)
+    enrollment = backend.TrustedV2CatalogEnrollment(view.directory.parent, view.site_id, "b" * 64)
+    token, launch = "synthetic-desktop-session-closed-raw-12345", "a" * 32
+    endpoint = f"/api/v2/integer/collection-history/{admission.task_id}/raw"
+    params = {"site_id": str(view.site_id), "requested_launch_id": launch}
+    headers = {"x-netconsole-session": token}
+    with backend.open_v2_persistent_catalog(enrollment, session_token=token, launch_id=launch) as app, TestClient(app) as client:
+        original = client.get(endpoint, params=params, headers=headers)
+        assert original.status_code == 200 and original.content == raw.read_bytes()
+
+        tasks = view.directory / "tasks.sqlite3"
+        with closing(sqlite3.connect(tasks)) as db, db:
+            db.execute(f"UPDATE {table} SET {column}=? WHERE task_id=?", (changed, admission.task_id))
+        preserved = tuple(view.directory / f"{domain}.sqlite3" for domain in ("static", "dynamic", "tasks", "history")) + (raw, receipt)
+        before = tuple(path.read_bytes() for path in preserved)
+
+        rejected = client.get(endpoint, params=params, headers=headers)
+        assert rejected.status_code == 403
+        assert read_collection_raw_evidence(view, admission.task_id)[1:] == (original.content, receipt.read_bytes())
+        assert tuple(path.read_bytes() for path in preserved) == before
 
 
 @pytest.mark.parametrize("target, limit", [("raw", 4 * 1024 * 1024), ("receipt", 4096)])
