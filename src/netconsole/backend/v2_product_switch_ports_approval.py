@@ -366,7 +366,33 @@ class ProductSwitchPortOwner:
                     _, identity = _pin_raw_object(root, site.directory / "dynamic.sqlite3", held)
                     if identity != slot.dynamic_file_id:
                         raise PermissionError("switch port Current Dynamic differs from approval")
-                    return read_switch_port_current(site, device_id=device_id, address_id=address_id)
+                    current = read_switch_port_current(site, device_id=device_id, address_id=address_id)
+                    if current["status"] == "absent":
+                        return current
+                    with closing(site._open("dynamic")) as db:
+                        provenance = db.execute(
+                            "SELECT source_id,generation_id,observed_at_ns,evidence FROM switch_port_current "
+                            "WHERE device_id=? AND address_id=?",
+                            (device_id, address_id),
+                        ).fetchone()
+                    if provenance is None or (str(provenance[2]), provenance[3]) != (
+                        current["observed_at_ns"], current["evidence"],
+                    ):
+                        raise ValueError("switch port Current changed during verification")
+                    # A fixed native grant is an independent source authority.
+                    # Its exact source requires terminal proof even if runtime
+                    # profile state is unavailable. Preserve the verifier's
+                    # bounded legacy peer path for other source identities.
+                    if provenance[0] == slot.target.source_id and provenance[1] != slot.target.generation_id:
+                        raise ValueError("switch port Current generation differs from approval")
+                    from netconsole.backend.v2_product_runtime_switch_ports import _verified_native_port_current
+                    _verified_native_port_current(
+                        site, root, current, device_id=device_id, address_id=address_id,
+                        role=grant.host_slot.request.role, address=grant.host_slot.approved_address,
+                        source=provenance[0], generation=provenance[1],
+                        native_required=provenance[0] == slot.target.source_id,
+                    )
+                    return current
         finally:
             self._lock.release()
 

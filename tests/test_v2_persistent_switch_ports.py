@@ -395,7 +395,11 @@ def test_live_switch_port_current_uses_only_exact_idle_owner_and_pinned_dynamic(
     reservation = ApprovedV2CollectorReservation(enrollment, "d"*32)
     slot = ApprovedSwitchPortSlot(reservation, _target(switch_site), 12, "1"*32, "2"*32, "3"*32, "4"*32, "5"*32)
     launch, token = "a"*32, "b"*32
-    grant = SimpleNamespace(slot=slot, launch=launch)
+    grant = SimpleNamespace(
+        slot=slot, host_slot=SimpleNamespace(request=SimpleNamespace(role="PRIMARY"),
+                                            approved_address=slot.target.approved_address),
+        launch=launch,
+    )
     identity = slot.dynamic_file_id
     pins = []
 
@@ -432,8 +436,12 @@ def test_live_switch_port_current_uses_only_exact_idle_owner_and_pinned_dynamic(
     owner = owner_module.ProductSwitchPortOwner(None, None, launch, credential_provider=lambda *_: None,
                                                 budget=ResourceBudget(), sample=_sample)
     static_only = replace(site, domains=("static",))
+    writer = foundation.IntegerSite(site.directory.parent, site.site_id)
+    peer_source = writer.register_source("legacy peer source")
+    peer_generation = writer.enroll_source_generation(peer_source)
+    writer.bind_source_device(SourceDeviceKey(peer_source, peer_generation, 181), device_id)
     publish_switch_port_snapshot(site, task_id=51, session_id=52, device_id=device_id, address_id=address_id,
-                                 source_id=source_id, generation_id=generation_id, observed_at_ns=101,
+                                 source_id=peer_source, generation_id=peer_generation, observed_at_ns=101,
                                  evidence="a"*64, ports=({"interface_name": "GE1/0/1", "link_status": "UP"},))
     app = FastAPI()
     app.add_middleware(DesktopSessionMiddleware, token=token)
@@ -442,7 +450,6 @@ def test_live_switch_port_current_uses_only_exact_idle_owner_and_pinned_dynamic(
               "device_id": str(device_id), "address_id": str(address_id)}
     headers = {DESKTOP_SESSION_HEADER: token}
     uri = "/api/v2/integer/catalog/switch-port-inventory"
-    before = {path.name: path.read_bytes() for path in site.directory.glob("*.sqlite3")}
     with TestClient(app) as client:
         assert client.get(uri, params=params).status_code == 401
         assert client.get(uri, params=params | {"address_id": str(address_id + 1)}, headers=headers).status_code == 403
@@ -459,6 +466,11 @@ def test_live_switch_port_current_uses_only_exact_idle_owner_and_pinned_dynamic(
         identity = "9"*32
         assert client.get(uri, params=params, headers=headers).status_code == 403
         identity = slot.dynamic_file_id
+        publish_switch_port_snapshot(site, task_id=53, session_id=54, device_id=device_id, address_id=address_id,
+                                     source_id=source_id, generation_id=generation_id, observed_at_ns=102,
+                                     evidence="b"*64, ports=({"interface_name": "GE1/0/1", "link_status": "UP"},))
+        before = {path.name: path.read_bytes() for path in site.directory.glob("*.sqlite3")}
+        assert client.get(uri, params=params, headers=headers).status_code == 503
         owner._close_unconfirmed = True
         assert client.get(uri, params=params, headers=headers).status_code == 503
         owner._close_unconfirmed = False
