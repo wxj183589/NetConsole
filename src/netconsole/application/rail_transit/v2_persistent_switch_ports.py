@@ -191,6 +191,7 @@ def _parse_zte_switch_port_outputs(outputs: Mapping[str, str]):
     values = [outputs.get(command, "") for command in _ZTE_COMMANDS]
     if any(type(value) is not str or len(value.encode("utf-8")) > _COMMAND_LIMIT for value in values):
         raise ValueError("ZTE switch command output exceeds its byte bound")
+    _verify_zte_port_command_framing(dict(zip(_ZTE_COMMANDS, values, strict=True)))
     identity = zxr10.parse_device_identity(values[0])
     if (identity.status != "OK" or identity.value.get("product_family") != "5960X-ES"
             or identity.value.get("base_version") != "V2.00.20.03"):
@@ -243,6 +244,28 @@ def _parse_zte_switch_port_outputs(outputs: Mapping[str, str]):
         if len(observations) == 1:
             merged[name].update(next(iter(observations.values())))
     return _canonical_ports(tuple(merged.values()))
+
+
+def _verify_zte_port_command_framing(outputs: Mapping[str, str]) -> None:
+    """Require terminal framing for the commands that form the port snapshot.
+
+    ZTE parsers can return usable rows from a prefix of a paged response. The
+    terminal prompt is the only bounded signal that the live command finished,
+    so a truncated response must remain Raw-only instead of publishing a
+    partial Current snapshot. LLDP commands retain their existing parser
+    contract because their dedicated owner validates their own framing.
+    """
+    version = outputs.get("show version", "")
+    lines = [line.strip() for line in version.splitlines() if line.strip()]
+    prompt = lines[-1] if lines else ""
+    if not re.fullmatch(r"[A-Za-z0-9_.:/()-]{1,128}[>#]", prompt):
+        raise ValueError("ZTE switch version reply lacks terminal prompt")
+    for command in ("show interface brief", "show opticalinfo brief"):
+        value = outputs.get(command, "")
+        rows = [line.strip() for line in value.splitlines() if line.strip()]
+        if (len(rows) < 3 or rows[0] not in (command, prompt + command)
+                or rows[-1] != prompt or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", value)):
+            raise ValueError(f"ZTE {command} reply has incomplete command framing")
 
 
 def _reject_cli_error(command: str, output: str, vendor: str = "H3C") -> None:

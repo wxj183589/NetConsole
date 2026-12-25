@@ -648,3 +648,11 @@ def test_zte_native_capture_profile_verifies_identity_before_port_reads(switch_s
     assert [command for command, _ in wrong.calls] == ["show version"]
     assert len(retained) == 1 and len(json.loads(retained[0])["commands"]) == 1
     assert "vendor" not in ports._capture_scope(_target(switch_site))
+
+
+@pytest.mark.parametrize("command", ("show version", "show interface brief", "show opticalinfo brief"))
+def test_zte_port_projection_rejects_truncated_framed_command(command):
+    outputs = _zte_outputs()
+    outputs[command] = "\n".join(outputs[command].splitlines()[:-1])
+    with pytest.raises(ValueError, match="incomplete command framing|lacks terminal prompt"):
+        ports.parse_switch_port_outputs(outputs, vendor="ZTE")
