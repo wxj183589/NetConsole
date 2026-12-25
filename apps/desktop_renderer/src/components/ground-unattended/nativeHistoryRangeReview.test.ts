@@ -38,3 +38,13 @@ it('keeps only completed verified pages if authority changes, pagination regress
   const cancelled = vi.fn().mockResolvedValueOnce(first).mockImplementationOnce(async () => { abort.abort(); return {items:['101'],has_more:false,next_cursor:null} })
   expect(await review(cancelled, abort.signal)).toMatchObject({ status:'CANCELLED', rows:100, pages:1 })
 })
+
+it('rejects a cursor cycle that repeats a non-adjacent page', async () => {
+  const readPage = vi.fn()
+    .mockResolvedValueOnce({ items: Array.from({length:100}, (_, i) => String(i + 1)), has_more:true, next_cursor:100 })
+    .mockResolvedValueOnce({ items: Array.from({length:100}, (_, i) => String(i + 101)), has_more:true, next_cursor:200 })
+    .mockResolvedValueOnce({ items: Array.from({length:100}, (_, i) => String(i + 201)), has_more:true, next_cursor:100 })
+
+  expect(await review(readPage)).toMatchObject({ status:'FAILED', rows:200, pages:2, last:'200' })
+  expect(readPage).toHaveBeenCalledTimes(3)
+})

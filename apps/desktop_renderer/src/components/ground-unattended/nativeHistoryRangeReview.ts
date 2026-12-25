@@ -24,6 +24,7 @@ export async function reviewHistoryRange<Row, Cursor>(options: {
   const { signal, pageSize, progress } = options
   let state: HistoryReviewResult = { status: 'RUNNING', pages: 0, rows: 0, first: null, last: null }
   let cursor: Cursor | undefined
+  const seenCursors = new Set<string>()
   const notify = (status: HistoryReviewStatus) => { state = { ...state, status }; progress(state); return state }
   if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100) return notify('FAILED')
   progress(state)
@@ -35,7 +36,11 @@ export async function reviewHistoryRange<Row, Cursor>(options: {
       if (signal.aborted) return notify('CANCELLED')
       if (!Array.isArray(page.items) || page.items.length > limit || typeof page.has_more !== 'boolean'
           || (page.has_more ? page.items.length !== limit || page.next_cursor == null : page.next_cursor !== null)) return notify('FAILED')
-      if (page.has_more && cursor !== undefined && options.cursorKey(cursor) === options.cursorKey(page.next_cursor!)) return notify('FAILED')
+      if (page.has_more) {
+        const nextKey = options.cursorKey(page.next_cursor!)
+        if (seenCursors.has(nextKey)) return notify('FAILED')
+        seenCursors.add(nextKey)
+      }
       let first = state.first, last = state.last
       for (const row of page.items) {
         const received = options.received(row)
