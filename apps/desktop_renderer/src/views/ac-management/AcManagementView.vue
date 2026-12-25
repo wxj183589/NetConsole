@@ -303,6 +303,9 @@ const nativeAcBatchHistoryTarget = ref<AcResourceBatchStatus['items'][number] | 
 const nativeAcBatchHistoryRevision = ref(0)
 const nativeAcBatchBusy = ref(false)
 const nativeAcBatchError = ref('')
+const nativeAcBatchStatusKnown = ref(false)
+const nativeAcBatchReading = ref(false)
+let nativeAcBatchExpectedId: string | undefined
 let nativeAcBatchRequest: AbortController | undefined
 let nativeAcBatchTimer: ReturnType<typeof setTimeout> | undefined
 let nativeAcBatchGeneration = 0
@@ -315,9 +318,12 @@ function ordinaryAcResources(): boolean { return Boolean(getRuntimeConfig().v2Ru
 const nativeAcBatchSupported = computed(() => nativeMode.value && getRuntimeConfig().v2AcResourceBatch === true
   && typeof getPlatformAdapter().startV2AcResourceBatch === 'function')
 const nativeAcBatchActive = computed(() => ['preflight', 'running', 'drain_unconfirmed'].includes(nativeAcBatchStatus.value?.status || ''))
+const nativeAcBatchBlocksCollection = computed(() => nativeAcBatchActive.value || nativeAcBatchBusy.value
+  || nativeAcBatchSupported.value && !nativeAcBatchStatusKnown.value)
 const nativeAcBatchCanStop = computed(() => nativeAcBatchActive.value && !!nativeAcBatchStatus.value?.batch_id && !nativeAcBatchBusy.value)
 const nativeAcBatchCanStart = computed(() => nativeAcBatchSupported.value && nativeAcBatchSelection.value.length >= 2
   && !nativeAcBatchActive.value && !nativeAcBatchBusy.value && !!nativeScope.value
+  && !nativeAcBatchBlocksCollection.value && !!nativeScope.value
   && nativeAcBatchSelection.value.every(row => !!selectedNativeAcBatchAddress(row)))
 let nativeAcResourceRequest: AbortController | undefined
 const nativeApDetail = ref<InventoryDetail>()
@@ -849,6 +855,9 @@ function resetNativeAcBatch(): void {
   nativeAcBatchHistoryRevision.value = 0
   nativeAcBatchBusy.value = false
   nativeAcBatchError.value = ''
+  nativeAcBatchStatusKnown.value = false
+  nativeAcBatchReading.value = false
+  nativeAcBatchExpectedId = undefined
   nativeAcBatchReadbackKey = ''
 }
 
@@ -977,29 +986,42 @@ function refreshNativeAcCurrentAfterBatch(result: AcResourceBatchStatus): void {
   }
 }
 
-async function refreshNativeAcBatch(expectedBatchId?: string): Promise<void> {
+async function refreshNativeAcBatch(expectedBatchId = nativeAcBatchExpectedId): Promise<void> {
   const scope = nativeScope.value
   if (!scope || !nativeAcBatchSupported.value) return
+  nativeAcBatchExpectedId = expectedBatchId
+  clearNativeAcBatchTimer()
   nativeAcBatchRequest?.abort()
   const request = nativeAcBatchRequest = new AbortController()
   const generation = nativeAcBatchGeneration
+  nativeAcBatchReading.value = true
   try {
     const result = await getAcResourceBatch(scope, request.signal, expectedBatchId)
     if (request !== nativeAcBatchRequest || request.signal.aborted || generation !== nativeAcBatchGeneration || scope !== nativeScope.value) return
     nativeAcBatchStatus.value = result
+    nativeAcBatchStatusKnown.value = true
+    nativeAcBatchExpectedId = undefined
     nativeAcBatchError.value = ''
-    clearNativeAcBatchTimer()
     refreshNativeAcCurrentAfterBatch(result)
     if (['preflight', 'running', 'drain_unconfirmed'].includes(result.status) && result.batch_id !== null) {
       nativeAcBatchTimer = setTimeout(() => { void refreshNativeAcBatch(result.batch_id || undefined) }, 1000)
     }
   } catch (cause) {
     if (request === nativeAcBatchRequest && !request.signal.aborted && generation === nativeAcBatchGeneration) {
+      nativeAcBatchStatusKnown.value = false
       nativeAcBatchError.value = cause instanceof Error ? cause.message : 'AC/FIT-AP 批量状态读取失败。'
     }
   } finally {
-    if (request === nativeAcBatchRequest) nativeAcBatchRequest = undefined
+    if (request === nativeAcBatchRequest) {
+      nativeAcBatchRequest = undefined
+      nativeAcBatchReading.value = false
+    }
   }
+}
+
+function retryNativeAcBatchStatus(): void {
+  if (nativeAcBatchBusy.value || nativeAcBatchReading.value) return
+  void refreshNativeAcBatch()
 }
 
 async function startNativeAcResourceBatch(): Promise<void> {
@@ -1017,6 +1039,7 @@ async function startNativeAcResourceBatch(): Promise<void> {
   nativeAcBatchReadbackKey = ''
   nativeAcBatchGeneration++
   nativeAcBatchRequest?.abort()
+  nativeAcBatchReading.value = false
   const request = nativeAcBatchRequest = new AbortController()
   const key = nativeKey.value
   try {
@@ -1047,6 +1070,8 @@ async function startNativeAcResourceBatch(): Promise<void> {
       }
     })
     if (conflicts.length) throw new Error(`AC ${conflicts.join('、')} 管理地址或设备范围已变化，请重新选择冲突目标；本次批量采集未启动`)
+    nativeAcBatchStatusKnown.value = false
+    nativeAcBatchExpectedId = undefined
     const result = await adapter.startV2AcResourceBatch(targets)
     if (request.signal.aborted || key !== nativeKey.value || scope !== nativeScope.value) return
     if (result.status === 'accepted') {
@@ -1054,17 +1079,26 @@ async function startNativeAcResourceBatch(): Promise<void> {
       await refreshNativeAcBatch(result.batchId)
       if (!nativeAcBatchError.value) ElMessage.info(`已提交 ${targets.length} 个 AC 的批量资源采集`)
     } else if (result.status === 'cancelled') {
+      nativeAcBatchStatusKnown.value = true
       nativeAcBatchError.value = 'AC/FIT-AP 批量采集已取消，未自动重试。'
     } else if (result.status === 'unconfirmed') {
+      nativeAcBatchStatus.value = null
       nativeAcBatchError.value = 'AC/FIT-AP 批量采集结果未确认，正在读取正式批次状态。'
       // The IPC start result is not the ownership authority. Re-read the
       // scoped backend batch before exposing stop/recovery to the operator.
       await refreshNativeAcBatch()
     } else {
+      nativeAcBatchStatusKnown.value = true
       nativeAcBatchError.value = 'AC/FIT-AP 批量采集未启动，未提交任何目标。'
     }
   } catch (cause) {
-    if (!request.signal.aborted && key === nativeKey.value) nativeAcBatchError.value = cause instanceof Error ? cause.message : 'AC/FIT-AP 批量采集未启动。'
+    if (request.signal.aborted || key !== nativeKey.value) return
+    if (!nativeAcBatchStatusKnown.value) {
+      nativeAcBatchStatus.value = null
+      await refreshNativeAcBatch()
+    } else {
+      nativeAcBatchError.value = cause instanceof Error ? cause.message : 'AC/FIT-AP 批量采集未启动。'
+    }
   } finally {
     if (request === nativeAcBatchRequest) nativeAcBatchRequest = undefined
     if (key === nativeKey.value) nativeAcBatchBusy.value = false
@@ -1076,9 +1110,11 @@ async function stopNativeAcResourceBatch(): Promise<void> {
   const batchId = nativeAcBatchStatus.value?.batch_id
   if (!scope || !batchId || !nativeAcBatchCanStop.value) return
   nativeAcBatchBusy.value = true
+  nativeAcBatchExpectedId = batchId
   nativeAcBatchError.value = ''
   clearNativeAcBatchTimer()
   nativeAcBatchRequest?.abort()
+  nativeAcBatchReading.value = false
   const request = nativeAcBatchRequest = new AbortController()
   try {
     const result = await stopAcResourceBatch(scope, batchId, request.signal)
@@ -1089,7 +1125,10 @@ async function stopNativeAcResourceBatch(): Promise<void> {
     if (nativeAcBatchRequest === request) nativeAcBatchRequest = undefined
     await refreshNativeAcBatch(batchId)
   } catch (cause) {
-    if (!request.signal.aborted) nativeAcBatchError.value = cause instanceof Error ? cause.message : 'AC/FIT-AP 批量停止失败。'
+    if (!request.signal.aborted) {
+      nativeAcBatchStatusKnown.value = false
+      nativeAcBatchError.value = cause instanceof Error ? cause.message : 'AC/FIT-AP 批量停止失败。'
+    }
   } finally {
     if (request === nativeAcBatchRequest) nativeAcBatchRequest = undefined
     if (scope === nativeScope.value) nativeAcBatchBusy.value = false
@@ -1138,7 +1177,7 @@ function selectNativeAcResourceAddress(addressId: string): void {
 async function collectNativeAcFitApResources(addressId: IntegerWireId): Promise<void> {
   const scope = nativeScope.value
   const detail = nativeControllerDetail.value
-  if (!scope || nativeAcBatchActive.value || !detail || detail.device.retired || !nativeController.value || nativeController.value.retired || nativeAcResourceCollectionBusy.value || nativeAcUncertainAddress.value || nativeAcPendingAddress.value) return
+  if (!scope || nativeAcBatchBlocksCollection.value || !detail || detail.device.retired || !nativeController.value || nativeController.value.retired || nativeAcResourceCollectionBusy.value || nativeAcUncertainAddress.value || nativeAcPendingAddress.value) return
   const deviceId = nativeId(detail.device.device_id)
   const targetAddressId = nativeId(addressId)
   if (nativeAcResourceAddressId.value !== targetAddressId || !canRequestV2NativeCollection('ac-fit-ap-resources', deviceId, targetAddressId)) {
@@ -1938,7 +1977,10 @@ function formatBytes(value: number): string {
           <span class="muted">已选 {{ nativeAcBatchSelection.length }} 个 AC；每个 AC 使用唯一可核验管理地址，一次提交。</span>
           <el-button type="primary" data-testid="native-ac-resource-batch-start" :loading="nativeAcBatchBusy" :disabled="!nativeAcBatchCanStart" @click="startNativeAcResourceBatch">开始批量采集</el-button>
           <el-button v-if="nativeAcBatchCanStop" type="danger" plain data-testid="native-ac-resource-batch-stop" :disabled="nativeAcBatchBusy" @click="stopNativeAcResourceBatch">停止批量</el-button>
-          <span v-if="nativeAcBatchStatus">状态：{{ nativeAcBatchStatusLabel(nativeAcBatchStatus.status) }}</span>
+          <el-button v-if="!nativeAcBatchStatusKnown" data-testid="native-ac-resource-batch-retry-status"
+            :disabled="nativeAcBatchBusy || nativeAcBatchReading" @click="retryNativeAcBatchStatus">{{ t('ac.batch.retry_status', '重新读取批次状态') }}</el-button>
+          <span v-if="!nativeAcBatchStatusKnown && !nativeAcBatchBusy && !nativeAcBatchReading" role="status">{{ t('ac.batch.unknown_status', '批次状态未确认，暂不能开始新采集。') }}</span>
+          <span v-if="nativeAcBatchStatus">{{ nativeAcBatchStatusKnown ? '状态' : t('ac.batch.last_known_status', '最近确认状态') }}：{{ nativeAcBatchStatusLabel(nativeAcBatchStatus.status) }}</span>
           <span v-if="nativeAcBatchStatus?.batch_id">批次 {{ nativeAcBatchStatus.batch_id }}</span>
         </div>
         <div v-if="nativeAcBatchSelection.length" class="selected-targets">
@@ -1998,7 +2040,7 @@ function formatBytes(value: number): string {
             <el-button v-if="nativeAcResourceAddress" :disabled="nativeAcBatchActive || nativeAcResourceBusy || nativeAcResourceCollectionBusy"
               @click="readNativeAcResource(nativeControllerDetail)">重新读取 AC 资源首页</el-button>
             <el-button
-              v-if="nativeAcResourceAddress && !nativeAcBatchActive && !nativeAcUncertainAddress && !nativeAcPendingAddress && canRequestV2NativeCollection('ac-fit-ap-resources', nativeId(nativeControllerDetail.device.device_id), nativeId(nativeAcResourceAddress.address_id))"
+              v-if="nativeAcResourceAddress && !nativeAcBatchBlocksCollection && !nativeAcUncertainAddress && !nativeAcPendingAddress && canRequestV2NativeCollection('ac-fit-ap-resources', nativeId(nativeControllerDetail.device.device_id), nativeId(nativeAcResourceAddress.address_id))"
               link type="primary" :loading="nativeAcResourceCollectionBusy" :disabled="nativeAcResourceCollectionBusy"
               @click="collectNativeAcFitApResources(nativeAcResourceAddress.address_id)"
             >采集 AC/FIT-AP 资源</el-button>
