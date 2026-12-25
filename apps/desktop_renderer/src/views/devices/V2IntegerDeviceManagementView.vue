@@ -351,6 +351,9 @@ function editorMetadataPayload(): IntegerDeviceUpdatePayload {
 
 async function saveEditor(): Promise<void> {
   if (props.persistentReadOnly) return
+  const requestedSiteId = props.expectedSiteId
+  const requestedLaunchId = props.expectedLaunchId
+  const requestedDeviceId = editorDeviceId.value
   const payload = editorPayload()
   if (!payload.name) {
     editorError.value = '设备名称不能为空'
@@ -359,18 +362,30 @@ async function saveEditor(): Promise<void> {
   editorSaving.value = true
   editorError.value = ''
   try {
-    const result = editorDeviceId.value
-      ? await updateIntegerCatalogDevice(props.expectedSiteId, editorDeviceId.value, editorMetadataPayload())
-      : await createIntegerCatalogDevice(props.expectedSiteId, payload)
-    if (String(result.site_id) !== props.expectedSiteId || result.launch_id !== props.expectedLaunchId) {
+    const result = requestedDeviceId
+      ? await updateIntegerCatalogDevice(requestedSiteId, requestedDeviceId, editorMetadataPayload())
+      : await createIntegerCatalogDevice(requestedSiteId, payload)
+    if (props.expectedSiteId !== requestedSiteId || props.expectedLaunchId !== requestedLaunchId) return
+    if (String(result.site_id) !== requestedSiteId || result.launch_id !== requestedLaunchId) {
       throw new Error('设备保存结果与当前局点不匹配')
     }
     const savedId = String(result.device_id)
+    if (requestedDeviceId) {
+      const readback = await getIntegerCatalogDevice(requestedSiteId, requestedDeviceId)
+      if (props.expectedSiteId !== requestedSiteId || props.expectedLaunchId !== requestedLaunchId) return
+      if (String(readback.site_id) !== requestedSiteId || readback.launch_id !== requestedLaunchId
+          || String(readback.device.device_id) !== requestedDeviceId
+          || readback.device.name !== payload.name || readback.device.kind !== payload.kind
+          || (readback.device.org_id == null ? null : String(readback.device.org_id)) !== payload.org_id) {
+        throw new Error('设备组织关联读回与目标不一致，编辑内容已保留。请刷新后核对。')
+      }
+    }
     resetEditor()
     await load()
     await loadDetail(savedId)
   } catch (cause) {
-    editorError.value = apiErrorDetail(cause).message
+    if (props.expectedSiteId === requestedSiteId && props.expectedLaunchId === requestedLaunchId
+        && editorDeviceId.value === requestedDeviceId) editorError.value = apiErrorDetail(cause).message
   } finally {
     editorSaving.value = false
   }
