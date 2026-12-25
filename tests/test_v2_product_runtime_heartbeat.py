@@ -25,7 +25,7 @@ from test_v2_product_heartbeat_approval import _Child
 from test_v2_persistent_heartbeat import _STAMP, seed_runtime_heartbeat_catalog, assert_runtime_heartbeat_counts
 
 
-def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False, writable_receipt=False, extra_devices=False):
+def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False, writable_receipt=False, extra_devices=False, reuse=False):
     reservation, leaf, guard, _, exclusive = enrolled
     enrollment = reservation.enrollment
     if additive:
@@ -50,14 +50,15 @@ def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False, wri
         reservation = collector.ApprovedV2CollectorReservation(enrollment, (b"q"*16).hex())
     tasks = leaf / "tasks.sqlite3"
     # Use the complete official fresh-site schema, not the older QP-only test fixture.
-    full = tmp_path / "full-synthetic-site"
-    full.mkdir()
-    _build_integer_site(full, enrollment.site_id, include_formal_quick_ping=True,
-                        include_formal_syslog=True, include_formal_heartbeat=True,
-                        include_formal_ac_mesh=True, include_formal_mr_mesh=True)
-    for domain in ("static", "dynamic", "tasks", "history"):
-        (leaf / f"{domain}.sqlite3").write_bytes((full / f"{domain}.sqlite3").read_bytes())
-    seed_runtime_heartbeat_catalog(tasks.parent)
+    if not reuse:
+        full = tmp_path / "full-synthetic-site"
+        full.mkdir()
+        _build_integer_site(full, enrollment.site_id, include_formal_quick_ping=True,
+                            include_formal_syslog=True, include_formal_heartbeat=True,
+                            include_formal_ac_mesh=True, include_formal_mr_mesh=True)
+        for domain in ("static", "dynamic", "tasks", "history"):
+            (leaf / f"{domain}.sqlite3").write_bytes((full / f"{domain}.sqlite3").read_bytes())
+        seed_runtime_heartbeat_catalog(tasks.parent)
     if extra_devices:
         import sqlite3
         with sqlite3.connect(tasks.parent/"static.sqlite3") as db:
@@ -119,7 +120,8 @@ def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False, wri
     from netconsole.storage import v2_catalog_operator_receipt as controls
     monkeypatch.setattr(controls, "_BOUNDARY_NAMES", frozenset())
     control = tmp_path / "synthetic-operator-control"
-    control.mkdir()
+    if not reuse:
+        control.mkdir()
     @contextmanager
     def protected(path):
         assert path == control
