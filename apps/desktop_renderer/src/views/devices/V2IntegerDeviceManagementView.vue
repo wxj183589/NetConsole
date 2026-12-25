@@ -61,6 +61,19 @@ const nextOrganization = ref<IntegerWireId | null>(null)
 const organizationError = ref('')
 const organizationLoading = ref(false)
 let organizationRequest: AbortController | undefined
+const organizationLabels = computed(() => {
+  const counts = new Map<string, number>()
+  for (const organization of organizations.value) {
+    const key = organization.name + '\0' + organization.kind
+    counts.set(key, (counts.get(key) ?? 0) + 1)
+  }
+  return new Map(organizations.value.map(organization => {
+    const id = String(organization.org_id)
+    const label = organization.name + ' · ' + organization.kind
+    const key = organization.name + '\0' + organization.kind
+    return [id, (counts.get(key) ?? 0) > 1 ? label + ' (#' + id + ')' : label]
+  }))
+})
 const detail = ref<IntegerCatalogDeviceDetail>()
 const selectedDevice = ref('')
 const detailError = ref('')
@@ -915,7 +928,7 @@ onBeforeUnmount(() => {
           </select>
         </label>
         <label>组织
-          <select v-model="editorOrganization"><option value="">未关联组织</option><option v-for="organization in organizations" :key="String(organization.org_id)" :value="String(organization.org_id)">{{ organization.name }} · {{ organization.kind }}</option></select>
+          <select v-model="editorOrganization"><option value="">未关联组织</option><option v-for="organization in organizations" :key="String(organization.org_id)" :value="String(organization.org_id)">{{ organizationLabels.get(String(organization.org_id)) }}</option></select>
         </label>
         <label>主地址（可选） <input v-model="editorPrimaryAddress" :disabled="Boolean(editorDeviceId)" inputmode="url" maxlength="45" placeholder="IPv4 / IPv6" /></label>
         <label>备用地址（可选） <input v-model="editorBackupAddress" :disabled="Boolean(editorDeviceId)" inputmode="url" maxlength="45" placeholder="IPv4 / IPv6" /></label>
