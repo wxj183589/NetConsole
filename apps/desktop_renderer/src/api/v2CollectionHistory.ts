@@ -5,6 +5,9 @@ const DESKTOP_SESSION_HEADER = 'X-NetConsole-Session'
 
 export type V2CollectionHistoryOperation = 'FIT_AP_OPTICAL' | 'SWITCH_LLDP' | 'AC_MESH_LINK' | 'MR_MESH_LINK' | 'MR_MESH_SWITCH_HISTORY' | 'HEARTBEAT' | 'SYSLOG' | 'AC_FIT_AP_RESOURCES' | 'SWITCH_PORT_INVENTORY' | 'CONFIG_SNAPSHOT'
 
+export type V2SwitchPortUnpublishedReason = 'SWITCH_PORT_INCOMPLETE_PAGING'
+  | 'SWITCH_PORT_MISSING_COMMAND_EVIDENCE' | 'SWITCH_PORT_COMMAND_FAILED'
+
 export interface V2CollectionHistoryItem {
   task_id: string
   session_id: string
@@ -22,6 +25,7 @@ export interface V2CollectionHistoryItem {
   raw_file_id: string | null
   receipt_file_id: string | null
   raw_locator: string | null
+  unpublished_reason?: V2SwitchPortUnpublishedReason | null
 }
 
 export interface V2CollectionHistoryPage {
@@ -45,6 +49,7 @@ export interface V2CollectionTaskStatus {
   outcome: V2CollectionHistoryItem['outcome'] | null
   fact_count: number | null
   completed_at_ns: string | null
+  unpublished_reason?: V2SwitchPortUnpublishedReason | null
 }
 
 export function getV2CollectionHistory(

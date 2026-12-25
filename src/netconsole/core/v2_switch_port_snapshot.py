@@ -6,6 +6,28 @@ from collections.abc import Mapping
 import json
 
 
+SWITCH_PORT_UNPUBLISHED_REASONS = frozenset({
+    "SWITCH_PORT_INCOMPLETE_PAGING",
+    "SWITCH_PORT_MISSING_COMMAND_EVIDENCE",
+    "SWITCH_PORT_COMMAND_FAILED",
+})
+
+
+class SwitchPortEvidenceError(ValueError):
+    """Stable classification for new native captures, without device text."""
+
+    def __init__(self, reason: str):
+        messages = {
+            "SWITCH_PORT_INCOMPLETE_PAGING": "switch port inventory has incomplete paging",
+            "SWITCH_PORT_MISSING_COMMAND_EVIDENCE": "switch port inventory has missing command evidence",
+            "SWITCH_PORT_COMMAND_FAILED": "switch command failed",
+        }
+        if reason not in SWITCH_PORT_UNPUBLISHED_REASONS:
+            raise ValueError("unsupported switch port evidence reason")
+        self.reason = reason
+        super().__init__(messages[reason])
+
+
 _PORT_FIELDS = frozenset({
     "interface_name", "link_status", "protocol_status", "description", "speed", "duplex",
     "interface_type", "port_status", "pvid", "vlan", "ip_address", "mac_address", "status",

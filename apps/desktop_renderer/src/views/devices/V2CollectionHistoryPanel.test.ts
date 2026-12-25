@@ -46,6 +46,32 @@ it('queries the formal History index and replays the linked Raw evidence', async
   wrapper.unmount()
 })
 
+it.each([
+  ['SWITCH_PORT_INCOMPLETE_PAGING', '命令回显分页未完成'],
+  ['SWITCH_PORT_MISSING_COMMAND_EVIDENCE', '命令回显为空或缺失'],
+  ['SWITCH_PORT_COMMAND_FAILED', '设备报告命令执行失败'],
+  [null, '具体原因未记录'], [undefined, '具体原因未记录'],
+  ['synthetic-sensitive-exception-text', '具体原因未记录'],
+])('shows only a stable explanation for switch-port RawOnly reason %s', async (reason, label) => {
+  const switchProps = { ...props, operation: 'SWITCH_PORT_INVENTORY' as const }
+  mocks.getV2CollectionHistory.mockResolvedValueOnce({
+    site_id: props.siteId, launch_id: props.launchId, operation: switchProps.operation,
+    device_id: props.deviceId, address_id: props.addressId, evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX',
+    items: [{ task_id: '12', session_id: '13', site_id: props.siteId, operation: switchProps.operation,
+      source_id: '2', generation_id: '3', device_id: props.deviceId, address_id: props.addressId,
+      role: 'PRIMARY', observed_at_ns: '101', outcome: 'RAW_ONLY', fact_count: null,
+      raw_receipt_sha256: 'a'.repeat(64), raw_file_id: 'b'.repeat(32), receipt_file_id: 'c'.repeat(32),
+      raw_locator: 'switch_port_inventory/session-13/1.raw', unpublished_reason: reason }],
+  })
+  const wrapper = mount(Panel, { props: switchProps })
+  await wrapper.get('button').trigger('click'); await flushPromises()
+  expect(wrapper.text()).toContain('未发布当前端口事实')
+  expect(wrapper.text()).toContain(label)
+  expect(wrapper.text()).not.toContain('synthetic-sensitive-exception-text')
+  expect(wrapper.findAll('button').some(button => button.text() === '回放 Raw')).toBe(true)
+  wrapper.unmount()
+})
+
 it('automatically reads formal Tasks / History when the batch page requests a refresh', async () => {
   mocks.getV2CollectionHistory.mockResolvedValueOnce({
     site_id: props.siteId, launch_id: props.launchId, operation: props.operation,

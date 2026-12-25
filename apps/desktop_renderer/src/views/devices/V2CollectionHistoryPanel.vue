@@ -47,6 +47,14 @@ const operationLabels:Record<string,string>={
   SWITCH_LLDP:'交换机 LLDP',SWITCH_PORT_INVENTORY:'交换机端口',AC_FIT_AP_RESOURCES:'AC/FIT-AP 资源',
 }
 const operationLabel=computed(()=>operationLabels[props.operation]??props.operation)
+function switchPortUnpublishedReason(value: unknown): string {
+  switch (value) {
+    case 'SWITCH_PORT_INCOMPLETE_PAGING': return '命令回显分页未完成'
+    case 'SWITCH_PORT_MISSING_COMMAND_EVIDENCE': return '命令回显为空或缺失'
+    case 'SWITCH_PORT_COMMAND_FAILED': return '设备报告命令执行失败'
+    default: return '具体原因未记录'
+  }
+}
 function localTime(ms:number) {
   const date=new Date(ms)
   return new Date(ms-date.getTimezoneOffset()*60000).toISOString().slice(0,16)
@@ -240,7 +248,7 @@ async function replay(item: V2CollectionHistoryItem) {
       <thead><tr><th>语义</th><th>Task</th><th>Session</th><th>结果</th><th>Facts</th><th>Raw receipt SHA-256</th><th>观测时间</th><th>证据</th></tr></thead>
       <tbody>
         <tr v-for="item in items" :key="item.task_id">
-          <td>{{ operationLabel }}</td><td>{{ item.task_id }}</td><td>{{ item.session_id }}</td><td>{{ item.outcome }}</td><td>{{ item.fact_count ?? '—' }}</td><td>{{ item.raw_receipt_sha256 ?? '—' }}</td><td>{{ item.observed_at_ns }}</td>
+          <td>{{ operationLabel }}</td><td>{{ item.task_id }}</td><td>{{ item.session_id }}</td><td>{{ item.outcome }}<span v-if="item.operation === 'SWITCH_PORT_INVENTORY' && item.outcome === 'RAW_ONLY'"> · 未发布当前端口事实 · {{ switchPortUnpublishedReason(item.unpublished_reason) }}</span></td><td>{{ item.fact_count ?? '—' }}</td><td>{{ item.raw_receipt_sha256 ?? '—' }}</td><td>{{ item.observed_at_ns }}</td>
           <td><button type="button" :disabled="replaying === item.task_id" @click="replay(item)">{{ replaying === item.task_id ? '读取中…' : '回放 Raw' }}</button></td>
         </tr>
       </tbody>

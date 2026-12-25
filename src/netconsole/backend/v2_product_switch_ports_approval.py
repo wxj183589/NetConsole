@@ -315,7 +315,8 @@ class ProductSwitchPortOwner:
                                 error_code="HOST_CLOSE_UNCONFIRMED",observed_at_ns=time_ns())
                     raise
                 except SwitchPortRawOnly as exc:
-                    result = self._record_raw(grant,admission,index_ids,"RAW_ONLY",exc.witness,error_code=type(exc).__name__)
+                    result = self._record_raw(grant,admission,index_ids,"RAW_ONLY",exc.witness,
+                                              error_code=exc.reason or type(exc).__name__)
                     self._close_unconfirmed = False
                     return result
                 except BaseException as exc:

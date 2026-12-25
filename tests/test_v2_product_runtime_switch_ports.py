@@ -27,6 +27,7 @@ from test_v2_persistent_switch_ports import _INTERFACE, _LLDP, _OPTICAL, _zte_ou
 @pytest.mark.parametrize("use_saved,vendor,failure_kind", [
     (False,"H3C","cli_error"),(True,"H3C","cli_error"),(True,"ZTE","cli_error"),
     (True,"H3C","empty_lldp"),(True,"H3C","empty_optical"),
+    (True,"H3C","paged_lldp"),
 ])
 def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(ordinary, monkeypatch, use_saved, vendor, failure_kind):
     f = ordinary
@@ -166,6 +167,9 @@ def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(o
             if failure_kind == "cli_error":
                 outputs[list(outputs)[1]]="% Unrecognized command"
                 failed_outputs=[previous_output,"% Unrecognized command"]
+            elif failure_kind == "paged_lldp":
+                outputs[ports._COMMANDS[1]] += "---- More ----"
+                failed_outputs=list(outputs.values())
             else:
                 outputs[ports._COMMANDS[1 if failure_kind == "empty_lldp" else 2]]=" \r\n\t"
                 failed_outputs=list(outputs.values())
@@ -176,6 +180,35 @@ def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(o
             assert failed.status_code==200 and failed.json()["status"]=="raw_only"
             evidence=owner.read_collection_evidence(int(failed.json()["task_id"]))
             assert [item["output"] for item in json.loads(evidence.payload)["commands"]]==failed_outputs and evidence.task.state=="RAW_ONLY"
+            expected_reason = ("SWITCH_PORT_COMMAND_FAILED" if failure_kind == "cli_error"
+                else "SWITCH_PORT_INCOMPLETE_PAGING" if failure_kind == "paged_lldp"
+                else "SWITCH_PORT_MISSING_COMMAND_EVIDENCE")
+            failed_task_id = str(failed.json()["task_id"])
+            exact_failed = client.get(f"/api/v2/integer/collection-tasks/{failed_task_id}", params=query, headers=headers)
+            assert exact_failed.status_code == 200
+            assert exact_failed.json()["unpublished_reason"] == expected_reason
+            failed_history = client.get("/api/v2/integer/collection-history", params={**query,
+                "operation":"SWITCH_PORT_INVENTORY","device_id":str(device),"address_id":str(backup)},headers=headers).json()
+            assert next(row for row in failed_history["items"] if str(row["task_id"]) == failed_task_id)["unpublished_reason"] == expected_reason
+            from netconsole.repositories.v2_persistent_collection_tasks import read_switch_port_unpublished_reasons
+            with f.runtime.hold_site() as (reason_site, _, __):
+                with pytest.raises(ValueError, match="Task/Session differs"):
+                    read_switch_port_unpublished_reasons(reason_site, ((int(failed_task_id), evidence.item.session_id + 1),))
+                assert read_switch_port_unpublished_reasons(reason_site, ((int(task_id), proof.item.session_id),)) == {}
+            # Old and unrecognized error text remains unknown, never inferred
+            # from the retained Raw or returned as an exception/credential.
+            for legacy_code in ("SwitchPortRawOnly", "synthetic-sensitive-exception-text"):
+                with closing(site._open("tasks", writable=True)) as db, db:
+                    db.execute("UPDATE collection_admissions SET error_code=? WHERE task_id=?", (legacy_code, int(failed_task_id)))
+                legacy = client.get(f"/api/v2/integer/collection-tasks/{failed_task_id}", params=query, headers=headers)
+                assert legacy.status_code == 200 and legacy.json()["unpublished_reason"] is None
+                assert legacy_code not in legacy.text
+                legacy_history = client.get("/api/v2/integer/collection-history", params={**query,
+                    "operation":"SWITCH_PORT_INVENTORY","device_id":str(device),"address_id":str(backup)},headers=headers)
+                assert legacy_history.status_code == 200 and legacy_code not in legacy_history.text
+                assert next(row for row in legacy_history.json()["items"] if str(row["task_id"]) == failed_task_id)["unpublished_reason"] is None
+            with closing(site._open("tasks", writable=True)) as db, db:
+                db.execute("UPDATE collection_admissions SET error_code=? WHERE task_id=?", (expected_reason, int(failed_task_id)))
             assert client.get(path,params=params,headers=headers).json()==current
             assert next(row for row in client.get(path,params=params,headers=headers).json()["items"] if row["interface_name"]==optical_port)["rx_power"]==expected_rx
             # The retained Raw/index alone cannot certify corrupted business Facts.
@@ -196,6 +229,7 @@ def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(o
     try:
         item,preserved=read_exact_persisted_task_raw(cold,evidence.item.task_id,evidence.item.session_id,evidence.item.raw_receipt_sha256)
         assert item.outcome=="RAW_ONLY" and preserved==evidence.payload
+        assert read_switch_port_unpublished_reasons(cold, ((item.task_id, item.session_id),)) == {item.task_id: expected_reason}
     finally:
         cold.closed.set()
 

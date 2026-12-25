@@ -21,6 +21,7 @@ from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.core.v2_integer_identity import require_id
+from netconsole.core.v2_switch_port_snapshot import SWITCH_PORT_UNPUBLISHED_REASONS, SwitchPortEvidenceError
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 from netconsole.repositories.v2_persistent_switch_ports import publish_switch_port_snapshot, read_switch_port_facts
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
@@ -82,9 +83,12 @@ class SwitchPortRawWitness:
 
 
 class SwitchPortRawOnly(RuntimeError):
-    def __init__(self, witness):
+    def __init__(self, witness, *, reason=None):
         super().__init__("switch port Raw retained without complete projection")
+        if reason is not None and reason not in SWITCH_PORT_UNPUBLISHED_REASONS:
+            raise ValueError("unsupported switch port unpublished reason")
         self.witness = witness
+        self.reason = reason
 
 
 def _pin_folder(root, site, slot, held):
@@ -155,7 +159,8 @@ def capture_approved_switch_ports(
             )
         except BaseException as exc:
             if witness is not None:
-                raise SwitchPortRawOnly(witness) from exc
+                reason = exc.reason if isinstance(exc, SwitchPortEvidenceError) else None
+                raise SwitchPortRawOnly(witness, reason=reason) from exc
             raise
         if witness is None or witness.observed_at_ns != capture.observed_at_ns:
             raise ValueError("switch port Raw receipt was not confirmed")

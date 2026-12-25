@@ -37,6 +37,21 @@ dispatch. Required later: a supervised C11 queue, actual protocol entrypoint
 wiring, explicit GAP metadata, runtime resource telemetry and product E2E.
 
 
+## 交换机端口 RAW_ONLY 原因只读契约
+
+新产生的原生交换机端口采集在原文已保存而 Facts 未发布时，可将已明确识别的原因写入现有 Tasks 的 error_code。只保存以下稳定枚举，不保存设备回显或异常消息。
+
+| 枚举 | 含义 |
+| --- | --- |
+| SWITCH_PORT_INCOMPLETE_PAGING | 必需命令回显仍有 More 分页标记 |
+| SWITCH_PORT_MISSING_COMMAND_EVIDENCE | 必需命令响应缺失或全空白 |
+| SWITCH_PORT_COMMAND_FAILED | 设备回显命中既有命令执行失败判定 |
+
+认证后的 collection-history 列表和 collection-tasks 精确查询，仅为 SWITCH_PORT_INVENTORY 的 RAW_ONLY 记录返回可空 unpublished_reason。查询按已选 Task / Session 对读取现有 Tasks，仅输出白名单枚举。缺少可用 Tasks lease、旧异常类型名和未知值均返回 null，不从 Raw、Current 或异常文本推断。旧客户端可以忽略新增字段。其他领域的 DTO、终态和返回结构不变。
+
+本契约不迁移数据库、不回填旧记录、不修改原文及回执、不更新旧 Current，不把 RAW_ONLY 当作成功发布。正式设备详情通过既有统一历史组件显示枚举对应说明，并按精确 Task 打开原文。导出与机器回传维持原契约，未携带原因的历史继续显示具体原因未记录。
+
+
 ## PC-10 Syslog TCP 优先 UDP 兼容
 
 这条规则适用于 V2 无人值守正式产品，不改变旧版或当前隔离 TEST 的默认行为。默认监听 0.0.0.0:514、TCP 和 UDP 同开；两种协议各用自己的 Socket，共用唯一可编辑地址及端口（整数 1–65535），至少开启一种。界面只显示一个地址、一个端口和两个独立开关。使用现有统一任务配置持久化，重启时读取；运行中修改通过受控停止、排空及重新绑定生效，端口不能作为设备整数 ID、历史或存储路径的一部分。仅按设备能力选 TCP 优先、UDP 兼容，设备目标端口与接收端一致，不未经授权修改设备配置。

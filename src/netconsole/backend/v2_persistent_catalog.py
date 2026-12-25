@@ -76,6 +76,7 @@ from netconsole.repositories.v2_persistent_catalog import (
 )
 from netconsole.repositories.v2_persistent_collection_tasks import (
     read_collection_history, read_collection_raw, read_collection_raw_evidence, read_collection_task,
+    read_switch_port_unpublished_reasons,
 )
 from netconsole.backend.v2_unattended_history_export import (
     build_enrolled_unattended_history_export, build_v2_unattended_history_export, iter_enrolled_export,
@@ -667,6 +668,18 @@ def open_v2_persistent_catalog(
                 return ()
             return (live_finite_task_evidence(owner.last_task_id).item,)
 
+        def switch_port_unpublished_reasons(task_ids):
+            if not task_ids:
+                return {}
+            if "tasks" in site.domains:
+                return read_switch_port_unpublished_reasons(site, task_ids)
+            if runtime_admission is not None:
+                with runtime_admission.hold_site() as (native_site, _, __):
+                    return read_switch_port_unpublished_reasons(native_site, task_ids)
+            # A fixed live reader without an admitted Tasks lease cannot infer
+            # causes from Raw, a current value, or an exception name.
+            return {}
+
         @app.get("/api/v2/integer/collection-history")
         def collection_history(
             request: Request, response: Response, site_id: str, requested_launch_id: str, operation: str,
@@ -726,6 +739,10 @@ def open_v2_persistent_catalog(
                         item for item in live_finite_history(operation, device, address)
                         if item.observed_at_ns >= after and (before is None or item.observed_at_ns < before)
                     )
+                unpublished_reasons = switch_port_unpublished_reasons(tuple(
+                    (item.task_id, item.session_id) for item in items
+                    if item.operation == "SWITCH_PORT_INVENTORY" and item.outcome == "RAW_ONLY"
+                ))
             except PermissionError:
                 raise HTTPException(403, "finite collection History readback not approved", headers=_NO_STORE) from None
             except (OSError, RuntimeError):
@@ -738,7 +755,12 @@ def open_v2_persistent_catalog(
                 "site_id": encode_id(site.site_id), "launch_id": launch_id, "operation": operation,
                 "device_id": None if device is None else encode_id(device),
                 "address_id": None if address is None else encode_id(address),
-                "evidence": "COMMITTED_RAW_AND_CURRENT_INDEX", "items": [_wire_collection_history_item(item) for item in items],
+                "evidence": "COMMITTED_RAW_AND_CURRENT_INDEX", "items": [
+                    {**_wire_collection_history_item(item), **(
+                        {"unpublished_reason": unpublished_reasons.get(item.task_id)}
+                        if item.operation == "SWITCH_PORT_INVENTORY" and item.outcome == "RAW_ONLY" else {}
+                    )} for item in items
+                ],
             }
 
         @app.get("/api/v2/integer/collection-tasks/{task_id}")
@@ -757,6 +779,10 @@ def open_v2_persistent_catalog(
             try:
                 status = (read_collection_task(site, task) if "tasks" in site.domains
                           else live_finite_task_evidence(task).task)
+                unpublished_reasons = switch_port_unpublished_reasons(((task, status.session_id),)) if (
+                    status is not None and status.operation == "SWITCH_PORT_INVENTORY" and status.state == "RAW_ONLY"
+                    and status.outcome == "RAW_ONLY"
+                ) else {}
             except PermissionError:
                 raise HTTPException(403, "finite collection Tasks readback not approved", headers=_NO_STORE) from None
             except (OSError, RuntimeError, sqlite3.DatabaseError, TypeError, ValueError):
@@ -770,6 +796,8 @@ def open_v2_persistent_catalog(
                 payload[key] = encode_id(payload[key])
             if payload["completed_at_ns"] is not None:
                 payload["completed_at_ns"] = str(payload["completed_at_ns"])
+            if status.operation == "SWITCH_PORT_INVENTORY" and status.outcome == "RAW_ONLY":
+                payload["unpublished_reason"] = unpublished_reasons.get(task)
             return {"site_id": encode_id(site.site_id), "launch_id": launch_id, **payload}
 
         @app.get("/api/v2/integer/collection-history/{task_id}/raw")

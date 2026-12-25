@@ -19,7 +19,7 @@ from typing import Protocol
 
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.runtime_environment import runtime_mode
-from netconsole.core.v2_switch_port_snapshot import canonicalize_switch_ports
+from netconsole.core.v2_switch_port_snapshot import SwitchPortEvidenceError, canonicalize_switch_ports
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample, decide_pressure
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.parsers.h3c.interface_parser import parse_interfaces
@@ -136,11 +136,11 @@ def parse_switch_port_outputs(outputs: Mapping[str, str], *, vendor: str = "H3C"
     if any(type(value) is not str or len(value.encode("utf-8")) > _COMMAND_LIMIT for value in values.values()):
         raise ValueError("switch port command output exceeds its byte bound")
     if any(not value.strip() for value in values.values()):
-        raise ValueError("H3C switch port inventory has missing command evidence")
+        raise SwitchPortEvidenceError("SWITCH_PORT_MISSING_COMMAND_EVIDENCE")
     # A first page cannot establish either the complete port set or a unique
     # LLDP peer. Raw is retained by capture before this projection is attempted.
     if any(_INCOMPLETE_PAGING_RE.search(value) for value in values.values()):
-        raise ValueError("H3C switch port inventory has incomplete paging")
+        raise SwitchPortEvidenceError("SWITCH_PORT_INCOMPLETE_PAGING")
     interfaces = parse_interfaces(values[_COMMANDS[0]])
     if not interfaces:
         raise ValueError("H3C switch port inventory has no interface rows")
@@ -239,7 +239,7 @@ def _parse_zte_switch_port_outputs(outputs: Mapping[str, str]):
 
 def _reject_cli_error(command: str, output: str, vendor: str = "H3C") -> None:
     if _CLI_ERROR_RE.search(output):
-        raise ValueError(f"{vendor} switch command failed: {command}")
+        raise SwitchPortEvidenceError("SWITCH_PORT_COMMAND_FAILED")
 
 
 def _raw_envelope(target: IntegerSwitchPortCapture, stamp: int, outputs: Mapping[str, str]) -> bytes:

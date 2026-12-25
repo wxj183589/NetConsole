@@ -686,6 +686,43 @@ def read_collection_tasks(site: _ReadOnlySite, task_ids: tuple[int,...] | list[i
     return result
 
 
+def read_switch_port_unpublished_reasons(site, task_sessions: tuple[tuple[int, int], ...]) -> dict[int, str]:
+    """Read only stable new reasons for exact native RAW_ONLY Tasks.
+
+    Legacy exception names/text remain unclassified. This projection does not
+    change shared Task/History DTOs, receipts, old rows or database schemas.
+    """
+    from netconsole.core.v2_switch_port_snapshot import SWITCH_PORT_UNPUBLISHED_REASONS
+
+    _require_collection_read_domains(site, "tasks")
+    if type(task_sessions) is not tuple or len(task_sessions) > 100:
+        raise ValueError("bounded switch port Tasks identity set required")
+    if any(type(pair) is not tuple or len(pair) != 2 for pair in task_sessions):
+        raise ValueError("exact switch port Task/Session pairs required")
+    pairs = tuple((_positive(task_id, "task_id"), _positive(session_id, "session_id"))
+                  for task_id, session_id in task_sessions)
+    expected = dict(pairs)
+    ids = tuple(expected)
+    if len(ids) != len(pairs):
+        raise ValueError("switch port Tasks identities must be unique")
+    if not ids:
+        return {}
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
+        db.execute("BEGIN")
+        _verify_collection_schema(db, "tasks")
+        placeholders = ",".join("?" for _ in ids)
+        rows = db.execute(
+            "SELECT ca.task_id,ca.session_id,ca.error_code FROM collection_admissions AS ca JOIN tasks AS t USING(task_id) "
+            "WHERE ca.operation='SWITCH_PORT_INVENTORY' AND ca.outcome='RAW_ONLY' AND t.state='RAW_ONLY' "
+            f"AND ca.task_id IN ({placeholders})", ids,
+        ).fetchall()
+    if not site.active():
+        raise ValueError("persistent switch port Tasks lease ended during query")
+    if any(expected[task_id] != session_id for task_id, session_id, _ in rows):
+        raise ValueError("switch port unpublished reason Task/Session differs")
+    return {task_id: code for task_id, _, code in rows if code in SWITCH_PORT_UNPUBLISHED_REASONS}
+
+
 def read_collection_history(
     site: _ReadOnlySite, *, operation: str, device_id: int | None, address_id: int | None,
     after_observed_at_ns: int = 0, before_observed_at_ns: int | None = None, limit: int = 100,
