@@ -495,6 +495,23 @@ def test_collection_history_cursor_preserves_equal_timestamp_tasks_without_dupli
         read_collection_history(view, **scope, after_task_id=tasks[0].task_id)
 
 
+def test_collection_history_lookahead_is_internal_and_keeps_public_limit_bounded(collection_site):
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    for index in range(101):
+        admission = admit_collection_task(
+            view, operation="SWITCH_LLDP", session_id=None, source_id=2, generation_id=3,
+            device_id=4, address_id=5, role="PRIMARY", admitted_at_ns=20,
+        )
+        transition_collection_task(view, admission, expected="ADMITTED", state="RUNNING")
+        finish_collection_task(view, admission, outcome="OBSERVED", fact_count=1, observed_at_ns=21 + index)
+
+    scope = dict(operation="SWITCH_LLDP", device_id=4, address_id=5, limit=100)
+    assert len(read_collection_history(view, **scope)) == 100
+    assert len(read_collection_history(view, **scope, include_lookahead=True)) == 101
+    with pytest.raises(ValueError, match="bounded collection History page required"):
+        read_collection_history(view, **{**scope, "limit": 101})
+
+
 def test_collection_history_can_filter_one_exact_session(collection_site):
     view = _ReadOnlySite(collection_site.directory, 1, Event())
     sessions = []
@@ -633,6 +650,11 @@ def test_formal_collection_history_http_composite_cursor_is_exact_and_closed_sco
             "observed_at_ns": first[-1]["observed_at_ns"],
             "task_id": first[-1]["task_id"],
         }
+        # The public page cap remains 100 while the History route may read one
+        # internal lookahead row to decide whether a cursor is needed.
+        hundred = client.get(endpoint, params=scope | {"limit": "100"}, headers=headers)
+        assert hundred.status_code == 200
+        assert len(hundred.json()["items"]) == 4
         exact = client.get(endpoint, params=scope | {"collection_id": first[0]["session_id"]}, headers=headers)
         assert exact.status_code == 200
         assert [item["task_id"] for item in exact.json()["items"]] == [first[0]["task_id"]]

@@ -757,6 +757,7 @@ def read_collection_history(
     site: _ReadOnlySite, *, operation: str, device_id: int | None, address_id: int | None,
     after_observed_at_ns: int = 0, before_observed_at_ns: int | None = None, limit: int = 100,
     after_task_id: int | None = None, collection_id: int | None = None,
+    include_lookahead: bool = False,
 ) -> tuple[CollectionHistoryItem, ...]:
     _require_collection_read_domains(site, "history")
     if operation not in _OPERATIONS:
@@ -810,11 +811,12 @@ def read_collection_history(
                 raise ValueError("collection History cursor is outside the committed selected scope")
             clauses.append("(observed_at_ns,task_id)>(?,?)")
             args.extend(cursor)
+        query_limit = limit + 1 if include_lookahead else limit
         rows = db.execute(
             "SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,"
             "observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator "
             "FROM collection_history_index WHERE " + " AND ".join(clauses)
-            + " ORDER BY observed_at_ns,task_id LIMIT ?", (*args, limit),
+            + " ORDER BY observed_at_ns,task_id LIMIT ?", (*args, query_limit),
         ).fetchall()
     if not site.active():
         raise ValueError("persistent collection History lease ended during query")
