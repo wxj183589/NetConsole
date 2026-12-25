@@ -341,6 +341,26 @@ def test_cancel_after_receiving_preserves_raw_as_cancelled_not_zero(protected_sw
     assert read["status"] == "absent"
 
 
+def test_fixed_lldp_owner_rejects_same_identity_dynamic_tamper(protected_switch):
+    f = protected_switch
+
+    class Session:
+        host = f.slot.approved_address
+
+        def send_command_timing(self, *_args, **_kwargs):
+            return (_HEADER + _ROW + _END).decode()
+
+    owner = f.owner(session=Session())
+    with TestClient(f.app(owner)) as client:
+        collected = client.post(_PATH + "/collect", params=f.params, headers=_HEADERS)
+        assert collected.status_code == 200 and collected.json()["status"] == "observed"
+        with closing(sqlite3.connect(f.site.directory / "dynamic.sqlite3")) as db, db:
+            db.execute("UPDATE switch_lldp_current SET neighbors_json=? WHERE device_id=? AND address_id=?",
+                       ('[{\"local_interface\":\"TAMPERED\"}]', f.slot.request.device_id, f.slot.request.address_id))
+        current = client.get(_PATH, params=f.params, headers=_HEADERS)
+        assert current.status_code == 503
+
+
 @pytest.fixture
 def simulated_switch():
     listener = socket.socket()

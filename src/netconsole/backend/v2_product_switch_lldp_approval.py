@@ -1,7 +1,7 @@
 """Fixed independently approved product Host Switch LLDP operation and live current reader."""
 
 from collections.abc import Callable
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -9,6 +9,7 @@ from sqlite3 import DatabaseError
 from threading import Event, Lock
 from time import time_ns
 from typing import Literal
+from types import SimpleNamespace
 
 from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
@@ -500,6 +501,27 @@ class ProductSwitchLldpOwner:
                 _, identity = _pin_raw_object(root, site.directory / "dynamic.sqlite3", held)
                 if identity != slot.dynamic_file_id:
                     raise PermissionError("switch LLDP current read Dynamic changed")
-                return read_switch_lldp_current(site, device_id=device_id, address_id=address_id, limit=limit, cursor=cursor)
+                current = read_switch_lldp_current(site, device_id=device_id, address_id=address_id, limit=limit, cursor=cursor)
+                if current["status"] == "absent":
+                    return current
+                with closing(site._open("dynamic")) as db:
+                    row = db.execute(
+                        "SELECT device_id,address_id,source_id,generation_id,observed_at_ns,evidence,neighbors_json "
+                        "FROM switch_lldp_current WHERE device_id=? AND address_id=?",
+                        (device_id, address_id),
+                    ).fetchone()
+                if row is None or str(row[4]) != current["observed_at_ns"]:
+                    raise ValueError("LLDP Current changed during verification")
+                # The fixed owner must use the same terminal Raw/History proof
+                # as the runtime owner before exposing Dynamic facts. The
+                # import is lazy because the runtime coordinator subclasses
+                # this owner.
+                from netconsole.backend.v2_product_runtime_switch_lldp import _verify_native_lldp_current
+                _verify_native_lldp_current(
+                    site, root, held, row,
+                    SimpleNamespace(role=self.request.role, address=slot.approved_address),
+                    native_required=True,
+                )
+                return current
         finally:
             self._lock.release()
