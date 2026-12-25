@@ -50,7 +50,9 @@ function open(initialBatchReadFailure = false) {
       NcDataTable: { name: 'NcDataTable', props: ['data'], emits: ['row-click', 'selection-change'],
         template: '<div><button v-for="row in data" :key="row.device_id" @click="$emit(\'row-click\', row)">{{row.name}}</button></div>' },
       ElButton: { name: 'ElButton', props: ['disabled'], emits: ['click'], template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot /></button>' },
-      ElSelect: true, ElOption: true, ElInput: true, ElAlert: { props: ['title'], template: '<p>{{title}}</p>' }, RouterLink: true,
+      ElSelect: { props: ['modelValue'], emits: ['update:modelValue'], template: '<select :value="modelValue" @change="$emit(\'update:modelValue\', $event.target.value)"><slot /></select>' },
+      ElOption: { props: ['label', 'value'], template: '<option :value="value">{{label}}</option>' },
+      ElInput: true, ElAlert: { props: ['title'], template: '<p>{{title}}</p>' }, RouterLink: true,
     },
   } })
   const button = (text: string) => wrapper.findAll('button').find(value => value.text() === text)!
@@ -101,6 +103,30 @@ it.each(['清空范围', '移除'])('cancels the pending address preview on %s a
     expect(button('批量只读采集（0）').attributes('disabled')).toBeDefined()
     expect(m.start).not.toHaveBeenCalled()
     expect(wrapper.text()).not.toContain('勾选设备管理地址未确认')
+  } finally { wrapper.unmount() }
+})
+
+it.each(['role', 'selection'] as const)('cancels a pending preview when the checked-device %s changes and keeps confirmed targets', async change => {
+  const { wrapper, button, devices, previewSignal, resolvePreview } = open()
+  try {
+    await flushPromises()
+    await button('Synthetic switch 1').trigger('click'); await flushPromises()
+    await button('将当前设备地址加入批次').trigger('click')
+    const table = wrapper.findAllComponents({ name: 'NcDataTable' })[0]!
+    table.vm.$emit('selection-change', [devices[1]])
+    await flushPromises()
+    await button('加入勾选设备（1）').trigger('click'); await flushPromises()
+    if (change === 'role') await wrapper.get('[aria-label="勾选设备管理地址角色"]').setValue('BACKUP')
+    else { table.vm.$emit('selection-change', [devices[0]]); await flushPromises() }
+    expect(previewSignal().aborted).toBe(true)
+    resolvePreview(); await flushPromises()
+    expect(button('批量只读采集（1）').attributes('disabled')).toBeUndefined()
+    expect(wrapper.findAll('button').some(value => value.text() === '批量只读采集（2）')).toBe(false)
+    expect(wrapper.text()).not.toContain('勾选设备管理地址未确认')
+    await button('批量只读采集（1）').trigger('click'); await flushPromises()
+    expect(m.start).toHaveBeenCalledExactlyOnceWith([
+      { device_id: '1', address_id: '11', role: 'PRIMARY', address: '192.0.2.1' },
+    ])
   } finally { wrapper.unmount() }
 })
 
