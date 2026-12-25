@@ -27,7 +27,7 @@ it('queries the formal History index and replays the linked Raw evidence', async
       raw_locator: 'fit_ap_optical/session-13/1.raw',
     }],
   })
-  mocks.getV2CollectionHistoryRaw.mockResolvedValueOnce(new TextEncoder().encode('optical raw'))
+  mocks.getV2CollectionHistoryRawEvidence.mockResolvedValueOnce(new TextEncoder().encode('optical raw'))
   const wrapper = mount(Panel, { props })
   await wrapper.get('button').trigger('click')
   await flushPromises()
@@ -37,10 +37,29 @@ it('queries the formal History index and replays the linked Raw evidence', async
   }, { limit: 20 })
   await wrapper.findAll('button').find(button => button.text() === '回放 Raw')!.trigger('click')
   await flushPromises()
-  expect(mocks.getV2CollectionHistoryRaw).toHaveBeenCalledWith(
-    { siteId: props.siteId, launchId: props.launchId }, '12',
+  expect(mocks.getV2CollectionHistoryRawEvidence).toHaveBeenCalledWith(
+    { siteId: props.siteId, launchId: props.launchId }, '12', 'a'.repeat(64), undefined, undefined,
   )
   expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('optical raw')
+  wrapper.unmount()
+})
+
+it('disables formal Raw replay when History has no committed receipt digest', async () => {
+  mocks.getV2CollectionHistory.mockResolvedValueOnce({
+    site_id: props.siteId, launch_id: props.launchId, operation: props.operation,
+    device_id: props.deviceId, address_id: props.addressId, evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX',
+    items: [{
+      task_id: '14', session_id: '15', site_id: props.siteId, operation: props.operation,
+      source_id: '2', generation_id: '3', device_id: props.deviceId, address_id: props.addressId,
+      role: 'PRIMARY', observed_at_ns: '102', outcome: 'FAILED', fact_count: null,
+      raw_receipt_sha256: null, raw_file_id: null, receipt_file_id: null, raw_locator: null,
+    }],
+  })
+  const wrapper = mount(Panel, { props })
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+  expect(wrapper.findAll('button').find(button => button.text() === '回放 Raw')?.attributes('disabled')).toBeDefined()
+  expect(mocks.getV2CollectionHistoryRawEvidence).not.toHaveBeenCalled()
   wrapper.unmount()
 })
 

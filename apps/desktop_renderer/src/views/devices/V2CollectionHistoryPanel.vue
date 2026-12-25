@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import {
-  getV2CollectionHistory, getV2CollectionHistoryRaw, getV2CollectionHistoryRawEvidence, getV2ImportedMrMeshHistory, getV2ImportedResourceHistory,
+  getV2CollectionHistory, getV2CollectionHistoryRawEvidence, getV2ImportedMrMeshHistory, getV2ImportedResourceHistory,
   type V2CollectionHistoryItem, type V2CollectionHistoryOperation, type V2ImportedResourceHistoryItem,
 } from '../../api/v2CollectionHistory'
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
@@ -183,10 +183,9 @@ async function replay(item: V2CollectionHistoryItem) {
   replaying.value = item.task_id
   error.value = ''
   try {
-    const payload = peer ? await getV2CollectionHistoryRawEvidence({siteId:String(props.siteId),launchId:props.launchId},item.task_id,item.raw_receipt_sha256??'',undefined,
-      {deviceId:String(props.deviceId),addressId:String(props.addressId),operation:props.operation}) : await getV2CollectionHistoryRaw(
-      { siteId: String(props.siteId), launchId: props.launchId }, item.task_id,
-    )
+    if (!item.raw_receipt_sha256) throw new Error('未登记 Raw 收据摘要，不读取该证据。')
+    const payload = await getV2CollectionHistoryRawEvidence({siteId:String(props.siteId),launchId:props.launchId},item.task_id,item.raw_receipt_sha256,undefined,
+      peer ? {deviceId:String(props.deviceId),addressId:String(props.addressId),operation:props.operation} : undefined)
     if(current!==epoch||!items.value.includes(item))return
     const previewBytes = payload.slice(0, 8192)
     rawPreview.value = {
@@ -233,7 +232,7 @@ async function replay(item: V2CollectionHistoryItem) {
       <tbody>
         <tr v-for="item in items" :key="item.task_id">
           <td>{{ operationLabel }}</td><td>{{ item.task_id }}</td><td>{{ item.session_id }}</td><td>{{ item.outcome }}</td><td>{{ item.fact_count ?? '—' }}</td><td>{{ item.raw_receipt_sha256 ?? '—' }}</td><td>{{ item.observed_at_ns }}</td>
-          <td><button type="button" :disabled="replaying === item.task_id" @click="replay(item)">{{ replaying === item.task_id ? '读取中…' : '回放 Raw' }}</button></td>
+          <td><button type="button" :disabled="replaying === item.task_id || !item.raw_receipt_sha256" @click="replay(item)">{{ replaying === item.task_id ? '读取中…' : '回放 Raw' }}</button></td>
         </tr>
       </tbody>
     </table>
