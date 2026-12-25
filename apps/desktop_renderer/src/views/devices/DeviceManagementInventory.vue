@@ -123,6 +123,7 @@ async function retireSelected(){
 
 const inventoryTable = ref<{ clearSelection?: () => void; toggleRowSelection?: (row: InventoryDevice, selected?: boolean) => void }>()
 const canWrite = computed(() => capability.value.create || capability.value.update || capability.value.retire)
+const canSelect = computed(() => loaded.value && !error.value && currentInventoryScope())
 const currentPageIds = computed(() => new Set(rows.value.map(row => identity(row.device_id))))
 const selectedOnPage = computed(() => selection.value.filter(row => currentPageIds.value.has(identity(row.device_id))).length)
 let selectionRestoreGeneration = 0
@@ -141,7 +142,7 @@ async function restorePageSelection() {
   await nextTick()
   if (generation !== selectionRestoreGeneration) return
   const table = inventoryTable.value
-  if (table && canWrite.value) {
+  if (table && canSelect.value) {
     const byId = new Map(rows.value.map(row => [identity(row.device_id), row]))
     const valid = selection.value.filter(row => {
       const current = byId.get(identity(row.device_id))
@@ -167,7 +168,7 @@ function clearSelection() {
   void restorePageSelection()
 }
 function updateSelection(currentRows: InventoryDevice[]) {
-  if (restoringSelection || loading.value || busy.value || !canWrite.value) return
+  if (restoringSelection || loading.value || busy.value || !canSelect.value) return
   const byId = new Map(rows.value.map(row => [identity(row.device_id), row]))
   const retained = selection.value.filter(row => !byId.has(identity(row.device_id)))
   const seen = new Set<string>()
@@ -189,16 +190,15 @@ function updateSelection(currentRows: InventoryDevice[]) {
 
 watch(rows, () => { void restorePageSelection() }, { flush: 'sync' })
 watch(inventoryTable, () => { void restorePageSelection() })
-watch([canWrite, writer.capabilityRefreshing], ([value, refreshing]) => {
-  if (refreshing) return
+watch(canSelect, value => {
   if (value) void restorePageSelection()
   else clearSelection()
 }, { flush: 'sync' })
 watch(() => [props.expectedSiteId, props.expectedLaunchId], clearSelection, { flush: 'sync' })
 onBeforeUnmount(() => { selectionRestoreGeneration++; selection.value = [] })
 const columns = computed<NcTableColumn<InventoryDevice>[]>(() => [
-  ...(canWrite.value ? [{ key: 'selection', label: '', type: 'selection' as const, valueType: 'selection' as const, fixed: 'left' as const, hideable: false,
-    columnAttrs: { selectable: (row: InventoryDevice) => !row.retired && !busy.value } }] : []),
+  ...(canSelect.value ? [{ key: 'selection', label: '', type: 'selection' as const, valueType: 'selection' as const, fixed: 'left' as const, hideable: false,
+    columnAttrs: { selectable: (row: InventoryDevice) => !row.retired && !busy.value && !loading.value } }] : []),
   { key: 'name', label: '设备名称', valueType: 'name', fixed: 'left', stretch: 'priority', stretchWeight: 5, minWidth: 220, maxWidth: 680 },
   { key: 'primary_address', label: '管理 IP', valueType: 'ip', minWidth: 160, stretch: 'normal', displayValue: row => row.primary_address ?? '—' },
   { key: 'backup_address', label: '备用管理 IP', valueType: 'ip', minWidth: 160, stretch: 'normal', displayValue: row => row.backup_address ?? '—' },

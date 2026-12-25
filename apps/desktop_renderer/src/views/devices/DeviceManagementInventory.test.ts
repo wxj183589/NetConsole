@@ -507,6 +507,73 @@ describe('mature persistent inventory', () => {
     wrapper.unmount()
   })
 
+  it('allows readonly cross-page selection and exact CSV export while all device writes remain disabled', async () => {
+    const other = { ...device, device_id: '9007199254740994', name: 'Readonly second' }
+    m.list.mockResolvedValueOnce(page([device], highId)).mockResolvedValueOnce(page([other], null))
+    const wrapper = open(); await flushPromises()
+    const table = wrapper.findComponent('[table-id="device-inventory-v2"]') as VueWrapper
+    expect(table.props()).toEqual(expect.objectContaining({columns:expect.arrayContaining([expect.objectContaining({type:'selection'})])}))
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+    await clickText(wrapper, '下一页'); await flushPromises()
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('已选 2 台 · 本页 1 台')
+    await clickText(wrapper, '导出勾选 CSV'); await flushPromises()
+    expect(m.download.mock.lastCall?.[0].query).toEqual({site_id:'8',requested_launch_id:launch,mode:'selected',selected_ids:highId+',9007199254740994'})
+    for (const name of ['编辑', '逐项退役']) {
+      const buttons = wrapper.findAll('button').filter(button => button.text() === name)
+      expect(buttons.length).toBeGreaterThan(0)
+      for (const button of buttons) { expect(button.attributes('disabled')).toBeDefined(); await button.trigger('click') }
+    }
+    expect(wrapper.find('[data-testid="inventory-batch-organization"]').exists()).toBe(false)
+    expect(m.create).not.toHaveBeenCalled();expect(m.update).not.toHaveBeenCalled();expect(m.retire).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('keeps readonly selection bounded and drops changed metadata and a previous site selection', async () => {
+    const many = Array.from({length:101},(_,i)=>({...device,device_id:(BigInt(highId)+BigInt(i)).toString()}))
+    m.list.mockResolvedValueOnce(page(many,null))
+    const wrapper=open();await flushPromises()
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click');await flushPromises()
+    expect(wrapper.text()).toContain('最多选择 100 台')
+    expect(wrapper.find('[aria-label="已选设备操作"]').exists()).toBe(false)
+    m.list.mockResolvedValueOnce(page([device],null))
+    await clickText(wrapper,'刷新');await flushPromises()
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click');await flushPromises()
+    expect(wrapper.text()).toContain('已选 1 台')
+    const changed={...device,name:'Changed device'}
+    m.list.mockResolvedValueOnce(page([changed],null))
+    await clickText(wrapper,'刷新');await flushPromises()
+    expect(wrapper.text()).toContain('部分所选设备资料已变化')
+    expect(wrapper.find('[aria-label="已选设备操作"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click');await flushPromises()
+    m.runtime.mockReturnValue({hostType:'electron',integerPersistentReadOnly:{siteId:'9',launchId:launch}})
+    m.list.mockResolvedValue({...page([changed],null),site_id:9})
+    m.organizations.mockResolvedValue({...orgPage,site_id:9})
+    await wrapper.setProps({expectedSiteId:'9'});await flushPromises()
+    expect(wrapper.find('[aria-label="已选设备操作"]').exists()).toBe(false)
+    expect(m.download).not.toHaveBeenCalled();wrapper.unmount()
+  })
+
+  it('clears readonly selection if reloading the visible inventory fails', async () => {
+    const wrapper=open();await flushPromises()
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click');await flushPromises()
+    expect(wrapper.text()).toContain('已选 1 台')
+    m.list.mockRejectedValueOnce(new Error('inventory read failed'))
+    await clickText(wrapper,'刷新');await flushPromises()
+    expect(wrapper.find('[aria-label="已选设备操作"]').exists()).toBe(false)
+    expect(m.download).not.toHaveBeenCalled();wrapper.unmount()
+  })
+
+  it('does not expose readonly selection when the runtime does not own the visible site', async () => {
+    m.runtime.mockReturnValue({hostType:'electron',integerPersistentReadOnly:{siteId:'9',launchId:launch}})
+    const wrapper=open();await flushPromises()
+    const table = wrapper.findComponent('[table-id="device-inventory-v2"]') as VueWrapper
+    expect(table.props()).not.toEqual(expect.objectContaining({columns:expect.arrayContaining([expect.objectContaining({type:'selection'})])}))
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click');await flushPromises()
+    expect(wrapper.find('[aria-label="已选设备操作"]').exists()).toBe(false)
+    expect(m.download).not.toHaveBeenCalled();wrapper.unmount()
+  })
+
   it('exports the applied device filter through the existing native CSV download without paging or draft search', async () => {
     const wrapper = open(); await flushPromises()
     expect(m.download).not.toHaveBeenCalled()
@@ -1271,7 +1338,7 @@ describe('mature inventory write authorization', () => {
       } else expect(wrapper.find('[aria-label="已选设备操作"]').exists()).toBe(false)
     } finally { wrapper.unmount() }
   })
-  it('preserves selection while readiness refreshes and clears it after confirmed permission loss', async () => {
+  it('preserves readonly selection after write permission loss and keeps retirement disabled', async () => {
     batchFixture()
     const wrapper = open(); await flushPromises()
     await wrapper.get('[data-testid="select-current-page"]').trigger('click')
@@ -1282,7 +1349,8 @@ describe('mature inventory write authorization', () => {
     expect(m.retire).not.toHaveBeenCalled()
     m.ready.mockResolvedValue({ ...ready, write_enabled: false })
     resolveReady({ ...ready, write_enabled: false }); await flushPromises()
-    expect(wrapper.find('[aria-label="已选设备操作"]').exists()).toBe(false)
+    expect(wrapper.get('[aria-label="已选设备操作"]').text()).toContain('已选 2 台')
+    expect(wrapper.findAll('button').find(button=>button.text()==='逐项退役')!.attributes('disabled')).toBeDefined()
     expect(m.retire).not.toHaveBeenCalled()
     expect(m.success).not.toHaveBeenCalled()
     wrapper.unmount()
