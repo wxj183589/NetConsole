@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from hashlib import sha256
 import socket
+from threading import Event
 from time import monotonic, sleep
 
 import pytest
@@ -65,9 +66,11 @@ def _free_high_port() -> int:
         return int(probe.getsockname()[1])
 
 
-def _approval(durable: _Durable, port: int) -> TrustedIntegerSyslogDesktopApproval:
+def _approval(
+    durable: _Durable, port: int, *, host: str = "0.0.0.0",
+) -> TrustedIntegerSyslogDesktopApproval:
     config = SyslogListenerConfig(
-        address="0.0.0.0",
+        address=host,
         port=port,
         tcp_enabled=True,
         udp_enabled=True,
@@ -142,4 +145,43 @@ def test_desktop_adapter_owns_saved_dual_listener_and_restarts_from_raw_facts(mo
         finally:
             restarted.stop()
     finally:
+        application.stop()
+
+
+@pytest.mark.parametrize("persist_fails", [False, True])
+def test_desktop_syslog_retries_stop_after_raw_worker_drains(monkeypatch, persist_fails):
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
+    entered, release = Event(), Event()
+
+    class DelayedStore(_Durable):
+        def persist(self, envelope: IntegerSyslogEnvelope) -> IntegerSyslogDurableReceipt:
+            entered.set()
+            assert release.wait(5.0)
+            if persist_fails:
+                raise OSError("Raw write failed")
+            return super().persist(envelope)
+
+    durable = DelayedStore()
+    application = IntegerSyslogDesktopApplication(_approval(durable, _free_high_port(), host="127.0.0.1"))
+    try:
+        address = application.start()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            sender.sendto(b"<13>desktop pending Raw", address)
+        assert entered.wait(2.0)
+        assert application.stop(timeout=0.0) is False
+        assert application.loss_snapshot["failure_code"] == "DRAIN_UNCONFIRMED"
+
+        release.set()
+        assert application.stop() is (not persist_fails)
+        assert application.stop() is (not persist_fails)
+        if persist_fails:
+            assert application.loss_snapshot["failure_code"] == "DURABILITY_UNCONFIRMED"
+            assert application.readback() == ()
+        else:
+            assert "failure_code" not in application.loss_snapshot
+            assert [fact["sequence"] for fact in application.readback()] == [1]
+            assert application.reopen() == address
+            assert application.tcp_address == application.udp_address == address
+    finally:
+        release.set()
         application.stop()

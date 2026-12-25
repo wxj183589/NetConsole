@@ -466,6 +466,11 @@ class IntegerSyslogIngress:
                 self._thread = self._workers[0] if self._workers else None
                 if stopped:
                     self._native_receive_scope = None
+                    # A terminal Raw or publication error replaces the temporary drain error.
+                    if self._failure_code == "DRAIN_UNCONFIRMED":
+                        self._state = IntegerSyslogIngressState.STOPPED
+                        self._failure_code = None
+                        self._last_error = None
                 if stopped and self._state in {
                     IntegerSyslogIngressState.RUNNING,
                     IntegerSyslogIngressState.PARTIAL,
