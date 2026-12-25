@@ -250,6 +250,13 @@ function selectAddress(id: string) {
       v-if="selectedAddress && kind === 'switch'"
       :site-id="props.siteId" :launch-id="props.launchId" operation="SWITCH_LLDP"
       :device-id="props.detail.device.device_id" :address-id="selectedAddress" />
+    <details v-if="selectedAddress && kind === 'switch'" class="switch-port-task-history">
+      <summary>交换机端口采集历史与原文</summary>
+      <p>RAW_ONLY 表示仅保存原文，未发布当前端口事实。已保存观测可能来自之前的采集，请按任务核对原文。</p>
+      <V2CollectionHistoryPanel
+        :site-id="props.siteId" :launch-id="props.launchId" operation="SWITCH_PORT_INVENTORY"
+        :device-id="props.detail.device.device_id" :address-id="selectedAddress" />
+    </details>
     <V2CollectionHistoryPanel
       v-if="selectedAddress && kind === 'fit_ap'"
       :site-id="props.siteId" :launch-id="props.launchId" operation="FIT_AP_OPTICAL"

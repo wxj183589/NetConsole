@@ -8,9 +8,13 @@ import { routerKey } from 'vue-router'
 import { ApiRequestError } from '../../api/client'
 
 const m = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), organizations: vi.fn(),
-  lldp: vi.fn(), lldpStatus: vi.fn(), lldpCollect: vi.fn(), optical: vi.fn(), nativeCollect: vi.fn(), configureSsh: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(),moveBatch:vi.fn(),retireSelection:vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
+  lldp: vi.fn(), lldpStatus: vi.fn(), lldpCollect: vi.fn(), optical: vi.fn(), history: vi.fn(), raw: vi.fn(), nativeCollect: vi.fn(), configureSsh: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(),moveBatch:vi.fn(),retireSelection:vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: m.lldp, getSwitchLldpCollectionStatus: m.lldpStatus, collectSwitchLldp: m.lldpCollect }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: m.optical }))
+vi.mock('../../api/v2CollectionHistory', async importOriginal => ({
+  ...(await importOriginal<typeof import('../../api/v2CollectionHistory')>()),
+  getV2CollectionHistory: m.history, getV2CollectionHistoryRaw: m.raw,
+}))
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail,moveDeviceOrganizations:m.moveBatch,retireDeviceSelection:m.retireSelection }))
 vi.mock('../../api/v2IntegerCatalog', () => ({
   listIntegerCatalogOrganizations: m.organizations, getIntegerRuntimeReady: m.ready,
@@ -64,6 +68,7 @@ describe('mature persistent inventory', () => {
     m.runtime.mockReset().mockReturnValue({ hostType:'electron', integerPersistentReadOnly:{ siteId:'8', launchId:launch } })
     m.lldpStatus.mockReset().mockResolvedValue({ site_id: 8, launch_id: launch, device_id: highId, address_id: 3, collection_available: false })
     m.lldpCollect.mockReset()
+    m.history.mockReset(); m.raw.mockReset()
     m.ready.mockReset().mockResolvedValue({ model:'netconsole-v2-integer', schema_version:1, site_id:8, launch_id:launch,
       status:'ready', profile:'persistent-readonly', write_enabled:false })
     m.create.mockReset(); m.update.mockReset(); m.retire.mockReset(); m.routePush.mockReset().mockResolvedValue(undefined)
@@ -209,6 +214,42 @@ describe('mature persistent inventory', () => {
     finish(response); await flushPromises()
     expect(facts.text()).not.toContain('Previous-Evidence')
     expect(facts.findComponent({ name: 'V2CollectionHistoryPanel' }).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('opens the exact raw-only switch-port task from the formal detail without relabeling old Current', async () => {
+    const taskId = '9007199254740995'
+    m.lldp.mockResolvedValue({ site_id: 8, launch_id: launch, device_id: highId, address_id: 3,
+      status: 'observed', observed_at_ns: '1797916500000000000', next_cursor: null,
+      items: [{ local_interface: 'GE1/0/1', neighbor_sysname: 'Previous-LLDP' }] })
+    m.history.mockResolvedValue({ site_id: '8', launch_id: launch, operation: 'SWITCH_PORT_INVENTORY',
+      device_id: highId, address_id: '3', evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', next_cursor: null,
+      items: [{ task_id: taskId, session_id: '14', site_id: '8', operation: 'SWITCH_PORT_INVENTORY',
+        source_id: '1', generation_id: '1', device_id: highId, address_id: '3', role: 'PRIMARY',
+        observed_at_ns: '1797916600000000000', outcome: 'RAW_ONLY', fact_count: null,
+        raw_receipt_sha256: 'a'.repeat(64), raw_file_id: 'b'.repeat(32), receipt_file_id: 'c'.repeat(32),
+        raw_locator: 'switch_port_inventory/session-14/1.raw' }],
+    })
+    m.raw.mockResolvedValue(new TextEncoder().encode('this-task-port-raw ---- More ----'))
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '详情'); await flushPromises()
+    await clickText(wrapper, '主 · 192.0.2.1'); await flushPromises()
+    const history = wrapper.findAllComponents({ name: 'V2CollectionHistoryPanel' })
+      .find(panel => panel.props('operation') === 'SWITCH_PORT_INVENTORY')
+    expect(history, 'formal device detail must expose switch-port task evidence').toBeDefined()
+    await history!.get('button').trigger('click'); await flushPromises()
+    expect(m.history).toHaveBeenCalledWith({ siteId: '8', launchId: launch, operation: 'SWITCH_PORT_INVENTORY',
+      deviceId: highId, addressId: '3' }, { limit: 20 })
+    expect(wrapper.text()).toContain('未发布当前端口事实')
+    expect(wrapper.text()).toContain('Previous-LLDP')
+    expect(wrapper.text()).not.toContain('本次 LLDP 已发布')
+    await history!.findAll('button').find(button => button.text() === '回放 Raw')!.trigger('click')
+    await flushPromises()
+    expect(m.raw).toHaveBeenCalledWith({ siteId: '8', launchId: launch }, taskId)
+    expect(history!.get('[data-testid="collection-history-raw"]').text()).toContain(`Task ${taskId}`)
+    expect(history!.text()).toContain('this-task-port-raw ---- More ----')
+    await clickText(wrapper, '备 · 198.51.100.8'); await flushPromises()
+    expect(wrapper.find('[data-testid="collection-history-raw"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
