@@ -6,7 +6,7 @@ import { clearSiteContext, setActiveSiteContext } from '../../stores/siteContext
 import SyslogPage from './SyslogPage.vue'
 
 const nativeApi = vi.hoisted(() => ({
-  config: vi.fn(), save: vi.fn(), status: vi.fn(), historyScope: vi.fn(), history: vi.fn(), reopen: vi.fn(), stop: vi.fn(),
+  config: vi.fn(), save: vi.fn(), status: vi.fn(), historyScope: vi.fn(), history: vi.fn(), readback: vi.fn(), reopen: vi.fn(), stop: vi.fn(),
 }))
 const runtime = vi.hoisted(() => ({
   config: {} as { integerPersistentReadOnly?: { siteId: string; launchId: string } },
@@ -21,6 +21,7 @@ vi.mock('../../api/v2IntegerSyslog', () => ({
   getIntegerSyslogStatus: nativeApi.status,
   getIntegerSyslogHistoryScope: nativeApi.historyScope,
   getIntegerSyslogHistory: nativeApi.history,
+  getIntegerSyslogReadback: nativeApi.readback,
   reopenIntegerSyslog: nativeApi.reopen,
   stopIntegerSyslog: nativeApi.stop,
 }))
@@ -280,6 +281,146 @@ describe('mature Syslog native page', () => {
       await flushPromises()
       expect(wrapper.find('[data-testid="mature-syslog-finalization-recovery"]').exists()).toBe(false)
     } finally { wrapper.unmount() }
+  })
+
+  describe('current native Syslog committed preview', () => {
+    const stopped = {
+      ...readyStatus, state: 'STOPPED', runtime_owner: true, resources_released: true, confirmed_facts: 130,
+      storage: { closed: true, sealed_segments: 2, sealed_records: 130, message_payload_bytes: 2000,
+        raw_file_bytes: 3000, receipt_file_bytes: 900, close_marker_bytes: 100 },
+    }
+    const preview = {
+      ...binding, coverage: 'LATEST_COMMITTED_PREVIEW', count: 128, total_count: 130, has_more: true,
+      readback: Array.from({ length: 128 }, (_, index) => ({ ...facts[index % 2], sequence: index + 3,
+        received_ns: 1766383200000000000, message: index === 0 ? '<recent UDP message>' : 'stored preview message' })),
+    }
+    const readButton = '[data-testid="mature-syslog-committed-preview-query"]'
+    const rows = '[data-testid="mature-syslog-committed-preview-rows"]'
+    const mountPreview = () => shallowMount(SyslogPage, { global: { stubs: {
+      SyslogCommittedPreview: false,
+      ElButton: { template: '<button type="button"><slot /></button>' },
+    } } })
+
+    it('reads the capped current preview after stop without a fixed history segment', async () => {
+      nativeApi.status.mockResolvedValue({ ...stopped, state: 'RUNNING', resources_released: false,
+        address: { host: '0.0.0.0', port: 5514 }, storage: { ...stopped.storage, closed: false } })
+      nativeApi.stop.mockResolvedValue(stopped)
+      nativeApi.historyScope.mockResolvedValue({})
+      nativeApi.readback.mockResolvedValue(preview)
+      const wrapper = mountPreview()
+      try {
+        await flushPromises()
+        expect(wrapper.find(readButton).exists()).toBe(false)
+        await (wrapper.vm as unknown as { performNative: (action: 'stop') => Promise<void> }).performNative('stop')
+        expect(nativeApi.readback).not.toHaveBeenCalled()
+        await wrapper.get(readButton).trigger('click')
+        await flushPromises()
+        expect(nativeApi.readback).toHaveBeenCalledExactlyOnceWith(scope.siteId, scope.launchId, expect.any(AbortSignal))
+        expect(nativeApi.history).not.toHaveBeenCalled()
+        expect(wrapper.get(rows).findAll('tbody tr')).toHaveLength(128)
+        expect(wrapper.get(rows).text()).toContain('<recent UDP message>')
+        expect(wrapper.get(rows).html()).toContain('&lt;recent UDP message&gt;')
+        expect(wrapper.get(rows).text()).not.toContain('设备 4')
+        expect(wrapper.text()).toContain('128 / 130')
+      } finally { wrapper.unmount() }
+    })
+
+    it('still selects the existing fixed History controls when a segment is authorized', async () => {
+      nativeApi.status.mockResolvedValue(stopped)
+      const wrapper = mountPreview()
+      try {
+        await flushPromises()
+        expect(wrapper.find(readButton).exists()).toBe(false)
+        expect(wrapper.find('[data-testid="mature-syslog-history-query"]').exists()).toBe(true)
+        expect(nativeApi.readback).not.toHaveBeenCalled()
+      } finally { wrapper.unmount() }
+    })
+
+    it.each([{ launch_id: 'f'.repeat(32) }, { coverage: undefined }, { total_count: 129 }, { has_more: false }, { readback: [{ ...preview.readback[0], transport: 'SSH' }, ...preview.readback.slice(1)] }])(
+      'rejects an invalid current preview response %j', async override => {
+        nativeApi.status.mockResolvedValue(stopped)
+        nativeApi.historyScope.mockResolvedValue({})
+        nativeApi.readback.mockResolvedValue({ ...preview, ...override })
+        const wrapper = mountPreview()
+        try {
+          await flushPromises()
+          await wrapper.get(readButton).trigger('click')
+          await flushPromises()
+          expect(wrapper.find(rows).exists()).toBe(false)
+          expect(wrapper.text()).toContain('封存预览未能核对')
+        } finally { wrapper.unmount() }
+      })
+
+    it.each([{ runtime_owner: false }, { resources_released: false }, { confirmed_facts: 0 },
+      { storage: { ...stopped.storage, closed: false } }, { tcp_address: { host: '127.0.0.1', port: 5514 } }])(
+      'hides the read action without confirmed stop and sealing %j', async override => {
+        nativeApi.status.mockResolvedValue({ ...stopped, ...override })
+        nativeApi.historyScope.mockResolvedValue({})
+        const wrapper = mountPreview()
+        try {
+          await flushPromises()
+          expect(wrapper.find(readButton).exists()).toBe(false)
+          expect(nativeApi.readback).not.toHaveBeenCalled()
+        } finally { wrapper.unmount() }
+      })
+
+    it('clears a previously loaded preview if the next request is denied', async () => {
+      nativeApi.status.mockResolvedValue(stopped)
+      nativeApi.historyScope.mockResolvedValue({})
+      nativeApi.readback.mockResolvedValueOnce(preview).mockRejectedValueOnce({ status: 403 })
+      const wrapper = mountPreview()
+      try {
+        await flushPromises()
+        await wrapper.get(readButton).trigger('click')
+        await flushPromises()
+        expect(wrapper.find(rows).exists()).toBe(true)
+        await wrapper.get(readButton).trigger('click')
+        await flushPromises()
+        expect(wrapper.find(rows).exists()).toBe(false)
+        expect(wrapper.text()).toContain('封存预览未能核对')
+      } finally { wrapper.unmount() }
+    })
+
+    it('cancels the preview when the same launch reopens the listener', async () => {
+      nativeApi.status.mockResolvedValue({ ...stopped, runtime_admission: true })
+      nativeApi.historyScope.mockResolvedValue({})
+      let finish!: (value: unknown) => void
+      nativeApi.readback.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      const wrapper = mountPreview()
+      try {
+        await flushPromises()
+        await wrapper.get(readButton).trigger('click')
+        const signal = nativeApi.readback.mock.calls[0][2] as AbortSignal
+        await (wrapper.vm as unknown as { performNative: (action: 'start') => Promise<void> }).performNative('start')
+        await flushPromises()
+        expect(nativeApi.reopen).toHaveBeenCalledExactlyOnceWith(scope.siteId, scope.launchId, expect.any(AbortSignal))
+        expect(signal.aborted).toBe(true)
+        finish(preview)
+        await flushPromises()
+        expect(wrapper.find(rows).exists()).toBe(false)
+        expect(wrapper.find(readButton).exists()).toBe(false)
+      } finally { wrapper.unmount() }
+    })
+
+    it('cancels a pending preview when switching sites and discards the old reply', async () => {
+      nativeApi.status.mockResolvedValue(stopped)
+      nativeApi.historyScope.mockResolvedValue({})
+      let finish!: (value: unknown) => void
+      nativeApi.readback.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      const wrapper = mountPreview()
+      try {
+        await flushPromises()
+        await wrapper.get(readButton).trigger('click')
+        const signal = nativeApi.readback.mock.calls[0][2] as AbortSignal
+        setActiveSiteContext({ site_id: '99', display_name: 'Other site', revision: 'r2' })
+        await flushPromises()
+        expect(signal.aborted).toBe(true)
+        finish(preview)
+        await flushPromises()
+        expect(wrapper.find(rows).exists()).toBe(false)
+        expect(wrapper.find(readButton).exists()).toBe(false)
+      } finally { wrapper.unmount() }
+    })
   })
 
   it('does not call native APIs when Host scope and active site disagree', async () => {
