@@ -25,7 +25,8 @@ const terminal=(state:string)=>['COMPLETED','RAW_ONLY','FAILED','CANCELLED'].inc
 const currentActive=computed(()=>!!currentTask.value&&(!terminal(currentTask.value.state)||currentTask.value.individual_cancel_available===true))
 watch([busy,unconfirmed,currentActive],()=>emit('fence',busy.value||unconfirmed.value||currentActive.value))
 const pageNumber=ref(0),starts=ref<(Page['next_cursor'])[]>([null])
-const more=ref(false), commands=ref<Command[]>([]), rawPreview=ref(""), rawLoading=ref(false)
+const more=ref(false), commands=ref<Command[]>([]), rawLoading=ref(false)
+const rawPreview=ref<{taskId:WireId;sessionId:WireId;text:string}>()
 const savingRaw=ref(false),saveNotice=ref('')
 let rawRequest:AbortController|undefined
 let range:{start:string;end:string}|undefined, cursor:Page['next_cursor']=null, request:AbortController|undefined, generation=0
@@ -46,8 +47,9 @@ async function history(direction:'first'|'next'|'previous'='first'){
   const s=binding.value;if(!s||!capable.value||loading.value||direction==='next'&&!cursor||direction==='previous'&&pageNumber.value===0)return
   const scopeKey=key.value,g=++generation,selectedOrigin=origin.value
   request?.abort();request=new AbortController();loading.value=true;message.value='';saveNotice.value=''
-  rawRequest?.abort();rawPreview.value="";rawLoading.value=false
+  rawRequest?.abort();rawLoading.value=false
   if(direction==='first'){
+    rawPreview.value=undefined
     const end=props.historyOnly?BigInt(Date.parse(props.fixedWindow!.before))*1_000_000n:BigInt(Date.now()+1)*1_000_000n
     const start=props.historyOnly?BigInt(Date.parse(props.fixedWindow!.from))*1_000_000n:end-BigInt(hours.value)*3600n*1_000_000_000n
     range={start:String(start),end:String(end)};cursor=null;rows.value=[];commands.value=[];more.value=false;pageNumber.value=0;starts.value=[null]
@@ -74,6 +76,7 @@ async function history(direction:'first'|'next'|'previous'='first'){
       prior=entry
     }
     if(page.has_more&&(page.items.length!==4||page.next_cursor!.received_ns!==prior?.received_ns||String(page.next_cursor!.task_id)!==String(prior?.task_id)))throw new Error('切换历史分页游标不匹配')
+    rawPreview.value=undefined
     commands.value=page.items
     rows.value=page.items.flatMap(c=>c.observations.map(r=>({...r,record_key:`${c.task_id}/${r.ordinal}`,received_time:wmeshReceivedUtc(c.received_ns)})))
     cursor=page.next_cursor;more.value=page.has_more;pageNumber.value=nextPage;starts.value[nextPage]=after;starts.value.splice(nextPage+1)
@@ -85,7 +88,7 @@ async function readRaw(command:Command){
   rawRequest?.abort();const controller=new AbortController();rawRequest=controller
   // Cancelling the fetch cannot interrupt a digest already in progress.
   const current=()=>!controller.signal.aborted&&key.value===k&&rawRequest===controller&&commands.value.includes(command)
-  rawLoading.value=true;rawPreview.value=''
+  rawLoading.value=true;rawPreview.value=undefined
   try{
     const runtime=getRuntimeConfig()
     const params=new URLSearchParams({site_id:s.siteId,requested_launch_id:s.launchId,device_id:s.deviceId,address_id:s.addressId,role:s.role})
@@ -97,7 +100,11 @@ async function readRaw(command:Command){
     if(!payload.byteLength||payload.byteLength>4*1024*1024)throw new Error('原始响应长度无效')
     const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',payload)),b=>b.toString(16).padStart(2,'0')).join('')
     if(digest!==command.raw_sha256)throw new Error('原始响应摘要不符')
-    if(current()){const limit=64*1024;rawPreview.value=new TextDecoder().decode(payload.slice(0,limit))+(payload.byteLength>limit?'\n【仅显示前64 KiB，完整原始响应已核证并保留】':'')}
+    if(current()){
+      const limit=64*1024
+      const text=new TextDecoder().decode(payload.slice(0,limit))+(payload.byteLength>limit?'\n【仅显示前64 KiB，完整原始响应已核证并保留】':'')
+      rawPreview.value={taskId:command.task_id,sessionId:command.session_id,text}
+    }
   }catch(e){if(current())message.value=String(e)}
   finally{if(rawRequest===controller)rawLoading.value=false}
 }
@@ -190,7 +197,7 @@ async function recover(){
 const columns=[{key:'reported_switched_at',label:'设备报告时间（无年份/时区）',minWidth:200},{key:'peer_name',label:'对端名称',minWidth:130},{key:'peer_mac',label:'对端 MAC',minWidth:145},{key:'reported_reason',label:'报告切换原因',minWidth:145},{key:'in_rssi',label:'In RSSI',width:85},{key:'out_rssi',label:'Out RSSI',width:90},{key:'reported_active_time',label:'报告持续时间',minWidth:150},{key:'received_time',label:'采集接收时间 (UTC)',minWidth:180}]
 watch(key,()=>{
   generation++;request?.abort();rawRequest?.abort();cancelTaskRead();stopRequest?.abort();stopRequest=undefined
-  range=undefined;cursor=null;pageNumber.value=0;starts.value=[null];rows.value=[];commands.value=[];rawPreview.value="";rawLoading.value=false;more.value=false;message.value='';saveNotice.value='';
+  range=undefined;cursor=null;pageNumber.value=0;starts.value=[null];rows.value=[];commands.value=[];rawPreview.value=undefined;rawLoading.value=false;more.value=false;message.value='';saveNotice.value='';
   currentTask.value=undefined;ownerOccupied.value=false;taskReady.value=false;taskError.value='';loading.value=false;busy.value=false;stopping.value=false;unconfirmed.value=false
   if(key.value&&capable.value){void history();if(!props.historyOnly)void pollTask()}
 },{immediate:true,flush:'sync'})
@@ -225,12 +232,12 @@ onBeforeUnmount(()=>{generation++;request?.abort();rawRequest?.abort();cancelTas
     <NcDataTable v-if="rows.length" table-id="mr-reported-switch-history" route-key="ground-mr" :data="rows" :columns="columns" compact />
     <el-empty v-else :description="origin==='NATIVE_RAW_ONLY'?commands.length?'仅原始响应，未确认结构化记录':'暂无核证的仅原始响应':'暂无核证的设备报告切换记录'" />
     <div v-for="entry in commands" :key="String(entry.task_id)" class="switch-actions">
-      <span>采集接收时间 {{ wmeshReceivedUtc(entry.received_ns) }}{{entry.observation_semantics==='RAW_ONLY_UNPARSED'?' · 仅原始，未确认结构化记录':''}}</span>
+      <span>采集接收时间 {{ wmeshReceivedUtc(entry.received_ns) }} · Task {{entry.task_id}} · Session {{entry.session_id}}{{entry.observation_semantics==='RAW_ONLY_UNPARSED'?' · 仅原始，未确认结构化记录':''}}</span>
       <el-button data-testid="mr-switch-history-raw" :disabled="loading||rawLoading" @click="readRaw(entry)">查看核证原始响应</el-button>
       <el-button v-if="canSaveRaw(entry)" data-testid="mr-switch-history-save-raw" :disabled="savingRaw" @click="saveRaw(entry)">保存完整原始响应</el-button>
+      <pre v-if="rawPreview?.taskId===entry.task_id&&rawPreview.sessionId===entry.session_id" class="raw-preview">{{rawPreview.text}}</pre>
     </div>
     <p v-if="savingRaw||saveNotice" data-testid="mr-switch-history-save-status" role="status">{{savingRaw?'正在核证及保存完整原始响应；如已打开保存窗口，请完成或取消。':saveNotice}}</p>
-    <pre v-if="rawPreview" class="raw-preview">{{rawPreview}}</pre>
   </section>
 </template>
-<style scoped>.switch-history{border-top:1px solid var(--el-border-color);padding-top:12px;display:flex;flex-direction:column;gap:8px}.switch-history h3,.switch-history p{margin:0}.switch-history p{color:var(--el-text-color-secondary);font-size:12px}.switch-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.raw-preview{max-height:280px;overflow:auto;white-space:pre-wrap;background:var(--el-fill-color-light);padding:10px}</style>
+<style scoped>.switch-history{border-top:1px solid var(--el-border-color);padding-top:12px;display:flex;flex-direction:column;gap:8px}.switch-history h3,.switch-history p{margin:0}.switch-history p{color:var(--el-text-color-secondary);font-size:12px}.switch-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.raw-preview{flex-basis:100%;min-width:0;max-height:280px;overflow:auto;white-space:pre-wrap;background:var(--el-fill-color-light);padding:10px}</style>
