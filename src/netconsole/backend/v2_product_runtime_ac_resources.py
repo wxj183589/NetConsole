@@ -3,7 +3,10 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from sqlite3 import DatabaseError
 
-from netconsole.application.rail_transit.v2_persistent_ac_resources import ApprovedAcResourceSlot, _read_current_address, read_current_ac_unauthenticated, verify_native_ac_current
+from netconsole.application.rail_transit.v2_persistent_ac_resources import (
+    ApprovedAcResourceSlot, _current_ac_history_item, _read_current_address,
+    read_current_ac_unauthenticated, verify_native_ac_current,
+)
 from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import IntegerAcResourceCapture
 from netconsole.backend.v2_product_ac_resources_approval import ProductAcResourceOwner
 from netconsole.backend.v2_product_fit_ap_credentials import PendingAcResourceCredential
@@ -314,6 +317,13 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
             current=read_fit_ap_resource_current(site,ac_id=ac_id,address_id=address_id)
             if current["status"]=="absent":
                 return current
+            # A different source from this machine's Profile can still claim
+            # an indexed native observation. Reject conflicting provenance
+            # before the legacy peer path can return that Current.
+            try:
+                _current_ac_history_item(site,current,role=target.role)
+            except PermissionError as exc:
+                raise ValueError("AC Current indexed source evidence differs") from exc
             # Only independently registered local native capture is changed
             # here; existing peer return retains its separate reader contract.
             with hold_profile(runtime) as (_,__,local,file_id):

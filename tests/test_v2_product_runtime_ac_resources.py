@@ -174,6 +174,27 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
                 with closing(site._open("dynamic",writable=True)) as db,db:
                     db.execute("UPDATE fit_ap_resource_current SET resources_json=? WHERE ac_id=? AND address_id=?",
                         (original_current,ac,backup))
+            # An independently registered peer is not evidence that this
+            # exact native observation was collected by that peer.
+            peer = old.request.controller
+            with closing(site._open("dynamic",writable=True)) as db,db:
+                db.execute("UPDATE fit_ap_resource_current SET source_id=?,generation_id=? WHERE ac_id=? AND address_id=?",
+                    (peer.source_id,peer.generation_id,ac,backup))
+            try:
+                forged=client.get(path,params=params,headers=headers)
+                assert forged.status_code==503,forged.text
+                # An unindexed legacy peer Current remains on its existing
+                # read contract. It has no exact native History claim to
+                # conflict with the source identity.
+                with closing(site._open("dynamic",writable=True)) as db,db:
+                    db.execute("UPDATE fit_ap_resource_current SET observed_at_ns=? WHERE ac_id=? AND address_id=?",
+                        (int(current["observed_at_ns"])+1,ac,backup))
+                legacy=client.get(path,params=params,headers=headers)
+                assert legacy.status_code==200 and legacy.json()["source_id"]==peer.source_id,legacy.text
+            finally:
+                with closing(site._open("dynamic",writable=True)) as db,db:
+                    db.execute("UPDATE fit_ap_resource_current SET source_id=?,generation_id=?,observed_at_ns=? WHERE ac_id=? AND address_id=?",
+                        (int(current["source_id"]),int(current["generation_id"]),int(current["observed_at_ns"]),ac,backup))
             assert client.get(unauth_path,params={**unauth_params,"limit":1},headers=headers).json()==body
             from openpyxl import load_workbook
             from io import BytesIO
