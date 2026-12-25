@@ -10,7 +10,7 @@ import HeartbeatPage from './HeartbeatPage.vue'
 import OverviewPage from './OverviewPage.vue'
 
 const api = vi.hoisted(() => ({ heartbeat: vi.fn(), timeline: vi.fn(), syslog: vi.fn() }))
-const nativeApi = vi.hoisted(() => ({ devices: vi.fn(), device: vi.fn(), status: vi.fn(), start: vi.fn(), stop: vi.fn(), readback: vi.fn(), historyScope: vi.fn(), history: vi.fn() }))
+const nativeApi = vi.hoisted(() => ({ devices: vi.fn(), device: vi.fn(), status: vi.fn(), start: vi.fn(), stop: vi.fn(), readback: vi.fn(), historyScope: vi.fn(), history: vi.fn(), historyRaw: vi.fn() }))
 const runtime = vi.hoisted(() => ({ config: {} as { integerPersistentReadOnly?: { siteId: string; launchId: string } }, listener: undefined as (() => void) | undefined }))
 const injected = vi.hoisted(() => ({ current: {} as Record<string, unknown> }))
 vi.mock('../../api/groundUnattended', () => ({ getGroundHeartbeat: api.heartbeat, listGroundTimeline: api.timeline, requestGroundSyslogControl: api.syslog }))
@@ -21,6 +21,7 @@ vi.mock('../../api/v2IntegerHeartbeat', () => ({
   getIntegerHeartbeatReadback: nativeApi.readback,
   getIntegerHeartbeatHistoryScope: nativeApi.historyScope,
   getIntegerHeartbeatHistory: nativeApi.history,
+  getIntegerHeartbeatHistoryRaw: nativeApi.historyRaw,
   integerHeartbeatIdText: (value: unknown) => String(value),
 }))
 vi.mock('../../api/v2IntegerCatalog', async original => ({
@@ -228,6 +229,29 @@ describe('persisted heartbeat UI', () => {
       expect(rows()).toHaveLength(0)
       expect(action('继续加载')).toBeUndefined()
       expect(wrapper.get('el-alert-stub').attributes('title')).toBe('历史授权已撤销')
+    } finally { wrapper.unmount() }
+  })
+
+  it('replays a RAW_ONLY history slot only after an explicit click and renders verified UTF-8 text', async () => {
+    const scope = { siteId: '41', launchId: 'a'.repeat(32) }
+    const historyScope = { site_id: scope.siteId, launch_id: scope.launchId, prior_launch_id: 'b'.repeat(32), run_id: '8' }
+    runtime.config = { integerPersistentReadOnly: scope }
+    setActiveSiteContext({ site_id: scope.siteId, display_name: 'Synthetic site', revision: 'r1' })
+    nativeApi.status.mockResolvedValue({ ...historyScope, state: 'READY', drained: true, drain_unconfirmed: false })
+    nativeApi.historyScope.mockResolvedValue(historyScope)
+    const item = { sequence: '1', projection: 'RAW_ONLY' as const, fact: null }
+    nativeApi.history.mockResolvedValue({ items: [item], has_more: false, next_cursor: null })
+    nativeApi.historyRaw.mockResolvedValue(new TextEncoder().encode('raw output\r\n'))
+    const wrapper = shallowMount(HeartbeatPage, { props: props as never, global })
+    try {
+      await flushPromises()
+      const historyButton = wrapper.findAll('button').find(button => button.text() === '读取历史记录')!
+      await historyButton.trigger('click'); await flushPromises()
+      expect(nativeApi.historyRaw).not.toHaveBeenCalled()
+      const replay = wrapper.findAll('button').find(button => button.text() === '查看 Raw')!
+      await replay.trigger('click'); await flushPromises()
+      expect(nativeApi.historyRaw).toHaveBeenCalledWith(scope, historyScope.prior_launch_id, historyScope.run_id, item, expect.any(AbortSignal))
+      expect(wrapper.get('[data-testid="heartbeat-raw-1"]').text()).toContain('raw output')
     } finally { wrapper.unmount() }
   })
 
