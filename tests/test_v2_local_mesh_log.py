@@ -83,7 +83,77 @@ def test_preview_omits_partial_lines_but_hashes_all_bytes(app, monkeypatch):
     assert result["preview_truncated"] is True
     assert result["preview"].encode() == (_CLOCK + _ACTIVE).replace(b"\r\n", b"\n")
     assert result["raw_sha256"] == sha256(raw).hexdigest()
-    assert result["preview_observation_count"] == 1
+    assert result["preview_observation_count"] == 0
+    assert result["next_preview_offset"] == 0
+
+
+@pytest.mark.parametrize("compressed", (False, True))
+def test_explicit_search_revisits_the_cut_snapshot_and_skips_to_a_valid_observation(app, compressed):
+    prefix = b"x" * (mesh.MESH_PREVIEW_BYTES - len(_CLOCK + _STANDBY + _CLOCK) - 3) + b"\r\n"
+    zero_active = _ACTIVE.replace(b"03s 1 ", b"03s 0 ")
+    later_clock = _CLOCK.replace(b"33.579 (3)", b"34.579 (4)")
+    last_clock = _CLOCK.replace(b"33.579 (3)", b"35.579 (5)")
+    blank_region = b"non-observation line\r\n" * 9000
+    # The first partial snapshot appears usable until the truncated Active LinkCnt=0 row is read.
+    text = prefix + _CLOCK + _STANDBY + _CLOCK + zero_active + blank_region + later_clock + _ACTIVE + last_clock
+    raw = gzip.compress(text, mtime=1) if compressed else text
+    params = {"format": "gzip" if compressed else "text"}
+    expected = sha256(raw).hexdigest()
+
+    first = _post(app, raw, **params).json()
+    assert first["preview_search"] == "INITIAL"
+    assert first["preview_observation_count"] == 0
+    assert "Standy" in first["preview"]
+    assert first["next_preview_offset"] == len(prefix)
+
+    cursor = first["next_preview_offset"]
+    found = _post(app, raw, **params, search_from=cursor, expected_sha256=expected).json()
+    assert found["preview_search"] == "FOUND"
+    assert found["verification"] == "MATCHED_EXPECTED_RAW_SHA256"
+    assert found["raw_sha256"] == first["raw_sha256"] == expected
+    assert found["content_sha256"] == first["content_sha256"] == sha256(text).hexdigest()
+    assert found["preview_bytes"] == len(later_clock + _ACTIVE)
+    assert found["observations"][0]["line"] == 9007
+    assert found["observations"][0]["sample_time"] == "2025-12-03T10:12:34.579000"
+    assert found["next_preview_offset"] == len(text) - len(last_clock)
+
+    eof = _post(app, raw, **params, search_from=found["next_preview_offset"], expected_sha256=expected).json()
+    assert eof["preview_search"] == "EOF_WITHOUT_OBSERVATIONS"
+    assert eof["next_preview_offset"] is None and not eof["observations"]
+    assert _post(app, raw, **params, search_from=cursor).status_code == 400
+    assert _post(app, raw, **params, search_from=cursor, expected_sha256="0" * 64).status_code == 422
+
+
+def test_search_handles_chunked_crlf_and_closes_a_snapshot_at_eof():
+    text = b"\xef\xbb\xbfA\rB\r\nC\n" + _CLOCK + _ACTIVE.rstrip()
+    scanner = mesh.LocalMeshLogInspection(compressed=False, search_from=0)
+    for byte in text:
+        scanner.feed(bytes((byte,)))
+    result = scanner.result(expected_sha256=sha256(text).hexdigest())
+    assert result["preview_search"] == "FOUND"
+    assert result["next_preview_offset"] is None
+    assert result["observations"][0]["line"] == 5
+
+
+def test_initial_preview_does_not_cut_through_crlf(app, monkeypatch):
+    raw = _CLOCK + _ACTIVE
+    monkeypatch.setattr(mesh, "MESH_PREVIEW_BYTES", len(_CLOCK) - 1)
+    result = _post(app, raw).json()
+    assert result["preview_bytes"] == 0
+    assert result["next_preview_offset"] == 0
+
+
+def test_initial_preview_preserves_a_complete_block_before_the_cut(app, monkeypatch):
+    later_clock = _CLOCK.replace(b"33.579 (3)", b"34.579 (4)")
+    first_block = _CLOCK + _ACTIVE
+    text = first_block + later_clock + _STANDBY
+    monkeypatch.setattr(mesh, "MESH_PREVIEW_BYTES", len(first_block + later_clock) + 2)
+    first = _post(app, text).json()
+    assert [row["line"] for row in first["observations"]] == [2]
+    assert first["next_preview_offset"] == len(first_block)
+    found = _post(app, text, search_from=first["next_preview_offset"], expected_sha256=first["raw_sha256"]).json()
+    assert [row["line"] for row in found["observations"]] == [4]
+    assert found["next_preview_offset"] is None
 
 
 @pytest.mark.parametrize("invalid_clock", [b"[1] 2025-02-30 10:12:33.579 (4)\r\n", b"[1] 2025/12/03 25:12:33.579 (4)\r\n"])

@@ -14,8 +14,9 @@ it('sends exactly the selected File bytes and validates the bound result and dig
   const expected = 'a'.repeat(64)
   const result = {
     site_id: scope.siteId, launch_id: scope.launchId, scope: 'LOCAL_FILE_PREVIEW_ONLY',
-    verification: 'MATCHED_EXPECTED_RAW_SHA256', raw_size: file.size,
+    verification: 'MATCHED_EXPECTED_RAW_SHA256', raw_size: file.size, expanded_size: 100,
     raw_sha256: expected, content_sha256: 'b'.repeat(64), preview_bytes: 0, preview: '', observations: [],
+    preview_search: 'INITIAL', next_preview_offset: 0, preview_truncated: true,
   }
   mocks.apiRequest.mockResolvedValueOnce(result)
   await expect(inspectLocalMeshLog(scope, file, expected.toUpperCase(), signal)).resolves.toEqual(result)
@@ -28,4 +29,14 @@ it('sends exactly the selected File bytes and validates the bound result and dig
   expect(options).toMatchObject({ method: 'POST', body: file, signal })
   mocks.apiRequest.mockResolvedValueOnce({ ...result, site_id: '42' })
   await expect(inspectLocalMeshLog(scope, file, expected, signal)).rejects.toThrow('返回的文件范围或摘要无效')
+
+  const eof = { ...result, preview_search: 'EOF_WITHOUT_OBSERVATIONS', next_preview_offset: null, preview_truncated: false }
+  mocks.apiRequest.mockResolvedValueOnce(eof)
+  await expect(inspectLocalMeshLog(scope, file, expected, signal, 0)).resolves.toEqual(eof)
+  const [nextPath, nextOptions] = mocks.apiRequest.mock.calls[2]
+  expect(new URL(nextPath, 'http://localhost').searchParams.get('search_from')).toBe('0')
+  expect(nextOptions.body).toBe(file)
+
+  mocks.apiRequest.mockResolvedValueOnce({ ...eof, next_preview_offset: 0, preview_truncated: true })
+  await expect(inspectLocalMeshLog(scope, file, expected, signal, 0)).rejects.toThrow('返回的文件范围或摘要无效')
 })
