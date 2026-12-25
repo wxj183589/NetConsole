@@ -647,6 +647,71 @@ def test_address_enrollment_rejects_stale_metadata_without_overwriting_current_a
         assert {(role, value) for _, role, value in addresses} == {("PRIMARY", "192.0.2.1"), ("BACKUP", "192.0.2.2")}
 
 
+@pytest.mark.parametrize("changed", ["name", "organization", "ungrouped"])
+@pytest.mark.parametrize("retired_peer", [False, True])
+@pytest.mark.parametrize("extra_primary", [False, True])
+def test_metadata_edit_rejects_existing_device_identity_atomically(admitted, changed, retired_peer, extra_primary):
+    owner = admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as session:
+        other_org = session.mutate(lambda site: site.register_organization("Other", "station", admitted.line))
+        target_name = "existing peer" if changed == "name" else "before"
+        target_org = None if changed == "ungrouped" else other_org if changed == "organization" else admitted.line
+        peer = session.mutate(lambda site: site.create_managed_device(
+            target_name, kind="switch", org_id=target_org,
+            primary_address="192.0.2.8" if extra_primary else "192.0.2.1"))
+        if extra_primary:
+            session.mutate(lambda site: site.register_management_address(peer, "PRIMARY", "192.0.2.1"))
+        if retired_peer:
+            session.mutate(lambda site: site.retire_managed_device(peer))
+    receipt = owner.static_receipt
+    before = {path:path.read_bytes() for path in admitted.site.directory.glob("*.sqlite3")}
+    payload = {"name":target_name, "kind":"switch", "org_id":target_org,
+               "expected_name":"before", "expected_kind":"switch", "expected_org_id":str(admitted.line)}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a"*32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        path = f"/api/v2/integer/catalog/devices/{admitted.device}"
+        response = client.put(path, params={"site_id":"8"}, headers={"x-netconsole-session":"a"*32}, json=payload)
+        assert response.status_code == 409, response.text
+        assert "identity already exists" in response.json()["detail"]
+        assert owner.static_receipt == receipt
+        assert all(path.read_bytes() == raw for path, raw in before.items())
+        # A distinct identity remains editable using the same current baseline.
+        payload["name"] = "distinct edited device"
+        accepted = client.put(path, params={"site_id":"8"}, headers={"x-netconsole-session":"a"*32}, json=payload)
+        assert accepted.status_code == 200, accepted.text
+    restarted = admitted.admission()
+    with restarted.hold_site() as (site, _, __), site._open("static") as db:
+        assert db.execute("SELECT name,org_id FROM devices WHERE device_id=?", (admitted.device,)).fetchone() == (
+            "distinct edited device", target_org)
+        assert db.execute("SELECT address_id,address FROM management_addresses WHERE device_id=?", (admitted.device,)).fetchall() == [
+            (1, "192.0.2.1")]
+        assert db.execute("SELECT name,org_id,retired FROM devices WHERE device_id=?", (peer,)).fetchone() == (
+            target_name, target_org, int(retired_peer))
+
+
+@pytest.mark.parametrize("same_primary", [False, True])
+def test_metadata_edit_keeps_different_primary_and_unchanged_legacy_identity_valid(admitted, same_primary):
+    owner = admitted.owner
+    name = "before" if same_primary else "same name different primary"
+    with owner.metadata_writer().open(runtime=owner) as session:
+        session.mutate(lambda site: site.save_device(
+            name, kind="switch", org_id=admitted.line,
+            primary_address="192.0.2.1" if same_primary else "192.0.2.2"))
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a"*32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        response = client.put(f"/api/v2/integer/catalog/devices/{admitted.device}",
+            params={"site_id":"8"}, headers={"x-netconsole-session":"a"*32},
+            json={"name":name, "kind":"switch", "org_id":admitted.line,
+                  "expected_name":"before", "expected_kind":"switch", "expected_org_id":str(admitted.line)})
+        assert response.status_code == 200, response.text
+    with admitted.admission().hold_site() as (site, _, __), site._open("static") as db:
+        assert db.execute("SELECT name FROM devices WHERE device_id=?", (admitted.device,)).fetchone() == (name,)
+
+
 def test_enrolled_backup_enrollment_http_retains_old_address_id_and_history(admitted):
     owner=admitted.owner
     headers={"x-netconsole-session":"a"*32}
