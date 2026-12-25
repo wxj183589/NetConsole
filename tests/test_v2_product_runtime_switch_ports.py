@@ -24,6 +24,129 @@ from test_v2_product_runtime_optical import ordinary  # noqa: F401
 from test_v2_persistent_switch_ports import _INTERFACE, _LLDP, _OPTICAL, _zte_outputs
 
 
+@pytest.mark.parametrize("profile_state", ["missing", "replaced"])
+@pytest.mark.parametrize("damage", ["raw_missing", "raw_changed", "projection_changed"])
+def test_native_switch_current_verifies_original_target_after_profile_loss(ordinary, monkeypatch, profile_state, damage):  # noqa: F811
+    from fastapi import FastAPI
+    from netconsole.backend.desktop_session import DesktopSessionMiddleware
+    from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
+    from netconsole.backend.v2_persistent_switch_ports import install_persistent_switch_ports_route
+
+    f = ordinary
+    site = f.site
+    devices = [site.register_device(name, kind="switch") for name in ("Switch A", "Switch B")]
+    addresses = [site.register_management_address(device, "PRIMARY", f"192.0.2.{81 + i}")
+                 for i, device in enumerate(devices)]
+    for device in devices:
+        write_device_metadata(site, device, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
+    for module in (raw, fixed):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", admission.pin_persistent_windows_root)
+        monkeypatch.setattr(module, "_reserve_persistent_v2_collector", admission._reserve_persistent_v2_collector)
+    monkeypatch.setattr(raw, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.setattr(ports, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    original = raw._publish_approved_empty_pair
+    monkeypatch.setattr(raw, "_publish_approved_empty_pair",
+        lambda *a, **kw: original(*a, **kw, write_and_flush=lambda p, b: p.write_bytes(b)))
+    calls = []
+    class Host:
+        def __init__(self, host):
+            self.host = host
+        def send_command_timing(self, command, **kwargs):
+            calls.append((self.host, command))
+            # Both switches expose the same port and LLDP neighbor. Only the
+            # actual captured target and optical value distinguish their facts.
+            optical = _OPTICAL if self.host.endswith("81") else _OPTICAL.replace("-2.10", "-8.40")
+            return dict(zip(ports._COMMANDS, (_INTERFACE, _LLDP, optical), strict=True))[command]
+    @contextmanager
+    def session(slot, *, credential_provider, **kwargs):
+        assert credential_provider(slot).slot == slot
+        yield Host(slot.approved_address)
+    monkeypatch.setattr(fixed, "open_native_switch_ssh_session", session)
+    budget = ResourceBudget()
+    def new_owner(runtime):
+        return ProductRuntimeSwitchPortCoordinator(runtime, "SWITCH_PORT_INVENTORY", budget=budget,
+            sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
+    def app_for(runtime, owner, scheduler):
+        app = FastAPI()
+        app.add_middleware(DesktopSessionMiddleware, token="b" * 32)
+        view = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
+        install_persistent_switch_ports_route(app, view, runtime.launch_id, runtime_owner=owner, scheduler=scheduler, runtime=runtime)
+        return app
+    path = "/api/v2/integer/catalog/switch-port-inventory"
+    headers = {DESKTOP_SESSION_HEADER: "b" * 32}
+    def params(runtime, index):
+        return {"site_id": str(site.site_id), "requested_launch_id": runtime.launch_id,
+                "device_id": str(devices[index]), "address_id": str(addresses[index])}
+    owner = new_owner(f.runtime)
+    proofs = []
+    with open_catalog_collection_scheduler() as scheduler, TestClient(app_for(f.runtime, owner, scheduler)) as client:
+        for i in range(2):
+            token = str(i + 1) * 32
+            selected = owner.prepare(devices[i], addresses[i], token)
+            owner.provide(token, selected, 22, "fixture", "synthetic")
+            response = client.post(path + "/collect", params=params(f.runtime, i),
+                headers=headers | {"x-netconsole-switch-port-request": token})
+            assert response.status_code == 200 and response.json()["status"] == "observed", response.text
+            proofs.append(owner.read_collection_evidence(int(response.json()["task_id"])))
+    owner.request_shutdown()
+    assert owner.shutdown_drained
+    f.profile_path.unlink()
+    restart = admission.ProductRuntimeAdmission(f.runtime._selection, f.runtime._receipt, "c" * 32)
+    assert restart.local_source_state() == "SETUP_REQUIRED"
+    if profile_state == "replaced":
+        restart.register_local_source(devices[0], addresses[0])
+        assert restart.resolve_target(devices[0], addresses[0]).source_id != proofs[0].item.source_id
+    with open_catalog_collection_scheduler() as scheduler, TestClient(app_for(restart, new_owner(restart), scheduler)) as client:
+        before = {p: p.read_bytes() for p in site.directory.rglob("*") if p.is_file()}
+        for i, expected in enumerate(("-2.10", "-8.40")):
+            result = client.get(path, params=params(restart, i), headers=headers)
+            assert result.status_code == 200, result.text
+            assert next(row for row in result.json()["items"] if row["interface_name"] == "GigabitEthernet1/0/1")["rx_power"] == expected
+        assert all(p.read_bytes() == content for p, content in before.items())
+        def history(index):
+            stamp = proofs[index].item.observed_at_ns
+            return client.get(path + "/optical-history", params=params(restart, index) | {
+                "interface": "GE1/0/1", "from_ns": str(stamp - 1), "before_ns": str(stamp + 1),
+            }, headers=headers)
+        assert history(0).json()["items"][0]["rx_dbm"] == -2.1
+        assert history(1).json()["items"][0]["rx_dbm"] == -8.4
+        raw_path = site.directory / "raw" / proofs[0].item.raw_locator
+        original_raw = raw_path.read_bytes()
+        with closing(site._open("dynamic")) as db:
+            original_ports = db.execute("SELECT ports_json FROM switch_port_current WHERE device_id=? AND address_id=?",
+                (devices[0], addresses[0])).fetchone()[0]
+        if damage == "raw_missing":
+            raw_path.unlink()
+        elif damage == "raw_changed":
+            raw_path.write_bytes(original_raw.replace(b"-2.10", b"-1.11"))
+        else:
+            changed = json.loads(original_ports)
+            next(row for row in changed if row["interface_name"] == "GigabitEthernet1/0/1")["rx_power"] = "-1.11"
+            with closing(site._open("dynamic", writable=True)) as db, db:
+                db.execute("UPDATE switch_port_current SET ports_json=? WHERE device_id=? AND address_id=?",
+                    (json.dumps(changed), devices[0], addresses[0]))
+        try:
+            response = client.get(path, params=params(restart, 0), headers=headers)
+            assert response.status_code == 503, response.text
+            other = client.get(path, params=params(restart, 1), headers=headers)
+            assert other.status_code == 200, other.text
+            assert next(row for row in other.json()["items"] if row["interface_name"] == "GigabitEthernet1/0/1")["rx_power"] == "-8.40"
+            assert history(1).json()["items"][0]["rx_dbm"] == -8.4
+            if damage.startswith("raw_"):
+                assert history(0).status_code == 503
+            else:
+                assert history(0).json()["items"][0]["rx_dbm"] == -2.1
+        finally:
+            if damage.startswith("raw_"):
+                raw_path.write_bytes(original_raw)
+            else:
+                with closing(site._open("dynamic", writable=True)) as db, db:
+                    db.execute("UPDATE switch_port_current SET ports_json=? WHERE device_id=? AND address_id=?",
+                        (original_ports, devices[0], addresses[0]))
+        assert client.get(path, params=params(restart, 0), headers=headers).status_code == 200
+    assert len(calls) == 6
+
+
 @pytest.mark.parametrize("use_saved,vendor,failure_kind", [
     (False,"H3C","cli_error"),(True,"H3C","cli_error"),(True,"ZTE","cli_error"),
     (True,"H3C","empty_lldp"),(True,"H3C","empty_optical"),

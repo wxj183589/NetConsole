@@ -146,7 +146,7 @@ def qualify_runtime_switch_port(site):
                 raise ValueError("runtime switch port exact schema differs")
 
 
-def _verified_native_port_current(site, root, current, *, device_id, address_id, role, address, source, generation):
+def _verified_native_port_current(site, root, current, *, device_id, address_id, role, address, source, generation, native_required=True):
     """Prove one terminal native observation by the existing exact History index.
 
     Dynamic and Facts can already be committed when the later Tasks/History
@@ -158,6 +158,16 @@ def _verified_native_port_current(site, root, current, *, device_id, address_id,
     bound=stamp+1 if stamp<9223372036854775807 else None
     items=read_collection_history(site,operation="SWITCH_PORT_INVENTORY",device_id=device_id,
         address_id=address_id,after_observed_at_ns=stamp,before_observed_at_ns=bound,limit=2)
+    # A lost or newly registered private Profile does not change the origin
+    # of an indexed observation. Exact target, source, generation, timestamp
+    # and native locator identify it independently. Peer/import observations
+    # without that native index keep their existing reader contract.
+    if not native_required and not any(
+        (item.source_id,item.generation_id)==(source,generation)
+        and item.raw_locator==f"switch_port_inventory/session-{item.session_id}/1.raw"
+        for item in items
+    ):
+        return
     if len(items)!=1:
         raise ValueError("switch port Current terminal History is not unique")
     item=items[0]
@@ -283,8 +293,6 @@ class ProductRuntimeSwitchPortCoordinator(BoundedSwitchPreparations, RuntimeFini
                     "WHERE device_id=? AND address_id=?",(device_id,address_id)).fetchone()
             if provenance is None or (str(provenance[2]),provenance[3])!=(current["observed_at_ns"],current["evidence"]):
                 raise ValueError("switch port Current changed during read")
-            # This correction is scoped to native single-computer capture.
-            # Existing peer return remains in its established evidence path.
             with hold_profile(runtime) as (_,__,local,file_id):
                 if local is None:
                     if runtime._local_profile_id is not None:
@@ -295,6 +303,7 @@ class ProductRuntimeSwitchPortCoordinator(BoundedSwitchPreparations, RuntimeFini
                 elif provenance[0]==local.source_id:
                     if provenance[1]!=local.generation_id:
                         raise ValueError("switch port Current local generation differs")
-                    _verified_native_port_current(site,root,current,device_id=device_id,address_id=address_id,
-                        role=target.role,address=target.address,source=provenance[0],generation=provenance[1])
+                _verified_native_port_current(site,root,current,device_id=device_id,address_id=address_id,
+                    role=target.role,address=target.address,source=provenance[0],generation=provenance[1],
+                    native_required=local is not None and provenance[0]==local.source_id)
             return current
