@@ -1,0 +1,70 @@
+from __future__ import annotations
+
+import hashlib
+import json
+
+import pytest
+
+from scripts.storage.build_v1_v2_history_import_plan import ImportPlanError, build_import_plan
+
+
+def _evidence() -> tuple[dict[str, object], bytes, str]:
+    filenames = ("static.sqlite3", "dynamic.sqlite3", "tasks.sqlite3", "history.sqlite3")
+    databases = {
+        name: {
+            "status": "PASS",
+            "identity": {
+                "status": "PASS",
+                "expected": {"site_id": 42, "domain": name.removesuffix(".sqlite3"), "version": 3},
+            },
+        }
+        for name in filenames
+    }
+    inventory: dict[str, object] = {
+        "read_only": True,
+        "legacy_sites": [{
+            "site_id": "legacy-east",
+            "databases": {"devices.db": {"status": "PASS", "bytes": 64}, "tasks.db": {"status": "PASS", "bytes": 32}},
+            "legacy_history_tables": ["device_history"],
+            "task_history_sources": ["task_events"],
+            "external_history_files": ["db/history/a.jsonl"],
+            "business_indexes": {},
+            "business_files": {},
+        }],
+        "v2_sites": [{
+            "site_id": "42",
+            "target_contract": {"four_database_identity_valid": True},
+            "databases": databases,
+        }],
+    }
+    snapshot = json.dumps({"kind": "netconsole-v2-static-snapshot", "schema": 3, "site_id": 42, "records": {}}, separators=(",", ":")).encode()
+    inventory_hash = hashlib.sha256(json.dumps(inventory, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return inventory, snapshot, inventory_hash
+
+
+def test_plan_binds_selected_sites_domain_hashes_and_unproven_fields() -> None:
+    inventory, snapshot, digest = _evidence()
+    plan = build_import_plan(inventory, source_site_id="legacy-east", target_site_id=42, static_snapshot=snapshot, inventory_sha256=digest)
+    assert plan["source"]["site_id"] == "legacy-east"
+    assert set(plan["source"]["domains"]) == {"device_static", "tasks", "external_history", "business_files"}
+    assert all(len(item["sha256"]) == 64 for item in plan["source"]["domains"].values())
+    assert plan["target"]["site_id"] == 42
+    assert plan["authorization"] == {"business_database_writes": False, "history_import_enabled": False}
+    assert plan == build_import_plan(inventory, source_site_id="legacy-east", target_site_id=42, static_snapshot=snapshot, inventory_sha256=digest)
+
+
+@pytest.mark.parametrize("change", ["source", "snapshot", "identity"])
+def test_plan_rejects_unbound_source_or_target_evidence(change: str) -> None:
+    inventory, snapshot, digest = _evidence()
+    if change == "source":
+        with pytest.raises(ImportPlanError, match="exactly one"):
+            build_import_plan(inventory, source_site_id="missing", target_site_id=42, static_snapshot=snapshot, inventory_sha256=digest)
+    elif change == "snapshot":
+        wrong = json.dumps({"kind": "netconsole-v2-static-snapshot", "schema": 3, "site_id": 43, "records": {}}).encode()
+        with pytest.raises(ImportPlanError, match="snapshot identity"):
+            build_import_plan(inventory, source_site_id="legacy-east", target_site_id=42, static_snapshot=wrong, inventory_sha256=digest)
+    else:
+        target = inventory["v2_sites"][0]
+        target["databases"]["history.sqlite3"]["identity"]["status"] = "MISMATCH"
+        with pytest.raises(ImportPlanError, match="identity mismatch"):
+            build_import_plan(inventory, source_site_id="legacy-east", target_site_id=42, static_snapshot=snapshot, inventory_sha256=digest)
