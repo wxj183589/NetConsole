@@ -98,6 +98,7 @@ async function addCheckedGroup(){
 function cancelGroupPreview(){
   previewRequest?.abort();previewRequest=undefined;previewBusy.value=false
 }
+watch([groupRole,groupSelection],cancelGroupPreview,{flush:'sync'})
 function clearGroupTargets(){
   if(groupBusy.value)return
   cancelGroupPreview();groupTargets.value=[]
