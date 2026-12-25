@@ -41,7 +41,8 @@ const nativeConfigError = ref('')
 const nativePollError = ref('')
 const nativeDraft = ref<{address:string;port:number;tcp_enabled:boolean;udp_enabled:boolean}>()
 const nativeConfigEditable = computed(() => nativeStatusCurrent.value && nativeStatus.value?.runtime_owner === true
-  && !nativeMayNeedStop.value && ['READY','STOPPED'].includes(nativeStatus.value.state) && !nativeBusy.value && !props.nativeStartBlocked)
+  && !nativeMayNeedStop.value && !nativeBusy.value && !props.nativeStartBlocked
+  && (['READY','STOPPED'].includes(nativeStatus.value.state) || nativeResourcesReleased(nativeStatus.value)))
 const nativeHistory = ref<IntegerSyslogHistoryFact[]>([])
 const nativeHistoryScope = ref<IntegerSyslogHistoryScope>()
 const nativeHistoryState = ref<'idle' | 'loading' | 'ready' | 'unavailable' | 'failed'>('idle')
