@@ -36,10 +36,21 @@ const historyLoading=ref(false),historyMore=ref(false)
 type SnapshotChoice=ConfigSnapshotChoice & {name:string;addressLabel:string;stamp:string}
 const snapshotType=ref<'running'|'saved'>('running')
 const leftChoice=ref<SnapshotChoice>(),rightChoice=ref<SnapshotChoice>()
+const checkedSnapshots=ref<ConfigHistoryItem[]>([])
+const historyTable=ref<{clearSelection?:()=>void}>()
+const checkedPair=computed(()=>{
+  const rows=checkedSnapshots.value
+  if(rows.length!==2||rows[0]!.task_id===rows[1]!.task_id
+    ||rows.some(row=>row.outcome!=='OBSERVED'||!histories.value.includes(row)))return
+  const left=snapshotChoice(rows[0]!),right=snapshotChoice(rows[1]!)
+  return left&&right?{left,right}:undefined
+})
+const effectiveLeft=computed(()=>checkedSnapshots.value.length?checkedPair.value?.left:leftChoice.value)
+const effectiveRight=computed(()=>checkedSnapshots.value.length?checkedPair.value?.right:rightChoice.value)
 const crossModel=ref<SharedConfigDiffModel>(),comparing=ref(false)
 let comparisonRequest:AbortController|undefined
 const comparisonKey=(choice:SnapshotChoice|undefined)=>choice?[choice.siteId,choice.launchId,choice.deviceId,choice.addressId,choice.taskId,choice.configType].join(':'):''
-const canCompare=computed(()=>!!leftChoice.value&&!!rightChoice.value&&comparisonKey(leftChoice.value)!==comparisonKey(rightChoice.value)&&!comparing.value)
+const canCompare=computed(()=>!!effectiveLeft.value&&!!effectiveRight.value&&comparisonKey(effectiveLeft.value)!==comparisonKey(effectiveRight.value)&&!comparing.value)
 function label(choice:SnapshotChoice|undefined){
   if(!choice)return '尚未选择'
   return `${choice.name} · ${choice.addressLabel} · ${choice.configType==='running'?'运行配置':'保存配置'} · ${new Date(Number(BigInt(choice.stamp)/1000000n)).toLocaleString()}`
@@ -138,6 +149,7 @@ const tableColumns:NcTableColumn<InventoryDevice>[]=[
   {key:'kind',label:'设备类型',valueType:'text',displayValue:row=>row.kind==='ac'?'无线控制器':'交换机'},
 ]
 const historyColumns:NcTableColumn<ConfigHistoryItem>[]=[
+  {key:'selection',label:'',type:'selection',valueType:'selection',hideable:false},
   {key:'observed_at_ns',label:'采集时间',valueType:'text',displayValue:row=>new Date(Number(BigInt(row.observed_at_ns)/1000000n)).toLocaleString()},
   {key:'outcome',label:'状态',valueType:'text',displayValue:row=>({OBSERVED:'运行配置 + 保存配置',RAW_ONLY:'仅原始结果已保存',FAILED:'失败',CANCELLED:'取消',DRAIN_UNCONFIRMED:'未确认结束'})[row.outcome]},
   {key:'actions',label:'操作',valueType:'actions',cellKind:'actions',actionLabels:['查看','设为左侧','设为右侧'],minWidth:180},
@@ -146,6 +158,7 @@ const model=computed(()=> content.value?.comparison ? configCollectionDiffModel(
   originalLabel:'保存配置 (saved)',modifiedLabel:'运行配置 (running)',originalText:content.value.saved,modifiedText:content.value.running,
   summary:content.value.comparison.summary,rows:content.value.comparison.rows,rawDiff:''}) : undefined)
 function clearEvidence() {
+  clearHistorySelection()
   historyRequest?.abort();contentRequest?.abort();comparisonRequest?.abort();histories.value=[];content.value=undefined
   historyLoading.value=false;historyMore.value=false
   crossModel.value=undefined;comparing.value=false;error.value='';message.value=''
@@ -240,17 +253,31 @@ function viewBatchSnapshot(item:ConfigBatchItem) {
     row.task_id===taskId&&row.session_id===item.session_id&&row.raw_receipt_sha256===item.raw_receipt_sha256)
   if(stillPresent())return openPersistedSnapshot({...scope,deviceId:item.device_id,addressId:item.address_id},taskId,stillPresent)
 }
-function chooseSnapshot(row:ConfigHistoryItem,side:'left'|'right'){
+function snapshotChoice(row:ConfigHistoryItem):SnapshotChoice|undefined{
   const scope=target(),device=selected.value?.device
   const management=addresses.value.find(item=>String(item.address_id)===address.value)
   if(!scope||!device||!management||row.outcome!=='OBSERVED')return
-  const choice:SnapshotChoice={...scope,taskId:row.task_id,configType:snapshotType.value,
+  return {...scope,taskId:row.task_id,configType:snapshotType.value,
     name:device.name,addressLabel:`${management.role==='PRIMARY'?'主':'备'} ${management.address}`,stamp:row.observed_at_ns}
+}
+function clearHistorySelection(){
+  checkedSnapshots.value=[]
+  historyTable.value?.clearSelection?.()
+}
+function selectSnapshots(rows:ConfigHistoryItem[]){
+  checkedSnapshots.value=[...rows]
+  if(rows.length){contentRequest?.abort();content.value=undefined}
+}
+watch(snapshotType,clearHistorySelection,{flush:'sync'})
+function chooseSnapshot(row:ConfigHistoryItem,side:'left'|'right'){
+  const choice=snapshotChoice(row)
+  if(!choice)return
+  clearHistorySelection()
   if(side==='left')leftChoice.value=choice
   else rightChoice.value=choice
 }
 async function compareSelected(){
-  const left=leftChoice.value,right=rightChoice.value,scope=context()
+  const left=effectiveLeft.value,right=effectiveRight.value,scope=context()
   if(!left||!right||!scope||!canCompare.value||left.siteId!==scope.siteId||left.launchId!==scope.launchId
     ||right.siteId!==scope.siteId||right.launchId!==scope.launchId)return
   comparisonRequest?.abort();contentRequest?.abort();content.value=undefined;crossModel.value=undefined
@@ -259,7 +286,7 @@ async function compareSelected(){
   try{
     const result=await compareNativeConfigs(left,right,call.signal)
     if(!scopeSame(scope)||call.signal.aborted||comparisonRequest!==call
-      ||comparisonKey(left)!==comparisonKey(leftChoice.value)||comparisonKey(right)!==comparisonKey(rightChoice.value))return
+      ||comparisonKey(left)!==comparisonKey(effectiveLeft.value)||comparisonKey(right)!==comparisonKey(effectiveRight.value))return
     if(!result.comparison){message.value='两个完整快照已核验，但配置规模超出差异计算上限。可分别查看正文。';return}
     crossModel.value=configCollectionDiffModel({comparisonId:comparisonKey(left)+'|'+comparisonKey(right),
       originalLabel:label(left),modifiedLabel:label(right),originalText:result.left.content,modifiedText:result.right.content,
@@ -273,8 +300,8 @@ async function exportDisplayed(format:'txt'|'json'){
   if(!scope||exporting.value||(!content.value&&!crossModel.value))return
   const selection=(choice:ConfigSnapshotChoice)=>({deviceId:choice.deviceId,addressId:choice.addressId,taskId:choice.taskId,configType:choice.configType})
   let request:import('../../../../desktop_electron/src/shared/bridge').V2ConfigExportRequest
-  if(crossModel.value&&leftChoice.value&&rightChoice.value){
-    request={kind:'comparison',format,left:selection(leftChoice.value),right:selection(rightChoice.value)}
+  if(crossModel.value&&effectiveLeft.value&&effectiveRight.value){
+    request={kind:'comparison',format,left:selection(effectiveLeft.value),right:selection(effectiveRight.value)}
   }else if(content.value){
     const snapshot={deviceId:content.value.device_id,addressId:content.value.address_id,taskId:content.value.task_id}
     if(resultKind.value==='compare'){
@@ -292,7 +319,7 @@ async function exportDisplayed(format:'txt'|'json'){
   }catch{if(scopeSame(scope))error.value='配置导出未确认'}
   finally{exporting.value=false}
 }
-watch(()=>[comparisonKey(leftChoice.value),comparisonKey(rightChoice.value)],()=>{
+watch(()=>[comparisonKey(effectiveLeft.value),comparisonKey(effectiveRight.value)],()=>{
   comparisonRequest?.abort();crossModel.value=undefined;comparing.value=false
 },{flush:'sync'})
 watch(snapshotType,()=>{
@@ -340,11 +367,12 @@ onBeforeUnmount(()=>{disposed=true;unsubscribeRuntime?.();resetGroup();generatio
     <div class="content-card snapshot-card">
       <div class="card-heading"><div><h2>快照历史</h2><p>{{selected?.device.name||'请选择设备'}} · {{histories.length}} 次采集</p></div><div class="heading-actions"><el-select v-model="snapshotType" aria-label="配置快照类型" data-testid="config-snapshot-type"><el-option label="运行配置" value="running"/><el-option label="保存配置" value="saved"/></el-select><el-button :disabled="!selected||busy||historyLoading" @click="loadHistory()">刷新历史</el-button></div></div>
       <div class="comparison-basket" aria-label="配置快照左右选择篮">
-        <div class="snapshot-choice" data-testid="left-snapshot-choice"><span>左侧快照</span><strong>{{label(leftChoice)}}</strong><el-button link :disabled="!leftChoice" @click="leftChoice=undefined">清除</el-button></div>
-        <div class="snapshot-choice" data-testid="right-snapshot-choice"><span>右侧快照</span><strong>{{label(rightChoice)}}</strong><el-button link :disabled="!rightChoice" @click="rightChoice=undefined">清除</el-button></div>
+        <div class="snapshot-choice" data-testid="left-snapshot-choice"><span>左侧快照</span><strong>{{label(effectiveLeft)}}</strong><el-button v-if="!checkedSnapshots.length" link :disabled="!leftChoice" @click="leftChoice=undefined">清除</el-button></div>
+        <div class="snapshot-choice" data-testid="right-snapshot-choice"><span>右侧快照</span><strong>{{label(effectiveRight)}}</strong><el-button v-if="!checkedSnapshots.length" link :disabled="!rightChoice" @click="rightChoice=undefined">清除</el-button></div>
         <el-button type="primary" :loading="comparing" :disabled="!canCompare" @click="compareSelected">比较左右快照</el-button>
       </div>
-      <NcDataTable :data="histories" :columns="historyColumns" table-id="config-snapshots" route-key="/config-collection" row-key="task_id" height="100%">
+      <p v-if="checkedSnapshots.length" role="status" data-testid="config-checked-snapshots">{{checkedPair?t('config.history.checked_pair','已选择两条快照用于比较'):t('config.history.choose_two','请选择当前历史中的两条完整快照')}}<el-button link @click="clearHistorySelection">{{t('config.history.clear_selection','清空勾选')}}</el-button></p>
+      <NcDataTable ref="historyTable" :data="histories" :columns="historyColumns" table-id="config-snapshots" route-key="/config-collection" row-key="task_id" height="100%" @selection-change="selectSnapshots">
         <template #cell-actions="{row}"><el-button link :disabled="row.outcome!=='OBSERVED'" @click="chooseSnapshot(row,'left')">设为左侧</el-button><el-button link :disabled="row.outcome!=='OBSERVED'" @click="chooseSnapshot(row,'right')">设为右侧</el-button><el-button link type="primary" :icon="View" :disabled="row.outcome!=='OBSERVED'" @click="view(row)">查看</el-button></template>
       </NcDataTable>
       <el-button v-if="historyMore" data-testid="config-history-more" :disabled="busy||historyLoading" :loading="historyLoading" @click="loadHistory(true)">{{t('config.history.load_more','加载更早历史')}}</el-button>
