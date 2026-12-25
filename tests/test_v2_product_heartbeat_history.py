@@ -183,6 +183,23 @@ def test_prior_heartbeat_history_verifies_all_approved_slots_and_pages_without_r
         assert all_items[1] == {"sequence": 2, "projection": "RAW_ONLY", "fact": None}
         assert all_items[0]["fact"]["outcome"] == "REPLY" and all_items[0]["fact"]["rtt_ms"] == 12.25
         assert all_items[2]["fact"]["outcome"] == "NO_REPLY" and all_items[2]["fact"]["rtt_ms"] is None
+        leases.clear()
+        raw_only = f.folder / "2.raw"
+        receipt_only = raw_only.with_suffix(".receipt")
+        raw_response = client.get(_PATH, params={
+            "site_id": "12", "launch_id": _CURRENT, "prior_launch_id": _LAUNCH,
+            "run_id": "21", "sequence": "2",
+        }, headers=_HEADERS)
+        assert leases == [2]
+        assert raw_response.status_code == 200 and raw_response.content == raw_only.read_bytes()
+        assert raw_response.headers["content-type"] == "application/octet-stream"
+        assert raw_response.headers["cache-control"] == "no-store"
+        assert raw_response.headers["x-netconsole-raw-receipt-sha256"] == sha256(receipt_only.read_bytes()).hexdigest()
+        assert raw_response.headers["x-netconsole-raw-payload-sha256"] == sha256(raw_only.read_bytes()).hexdigest()
+        assert client.get(_PATH, params=params | {"sequence": "1"}, headers=_HEADERS).status_code == 400
+        assert client.get(_PATH, params=params | {"sequence": "2", "limit": 1}, headers=_HEADERS).status_code == 400
+        duplicate_sequence = [*params.items(), ("sequence", "2")]
+        assert client.get(_PATH, params=duplicate_sequence, headers=_HEADERS).status_code == 400
         for item in (all_items[0], all_items[2]):
             assert not {"receipt_sha256", "target", "raw_file_id", "raw_sha256"} & item["fact"].keys()
         assert client.get(_PATH, params=params | {"after_sequence": "3"}, headers=_HEADERS).json()["items"] == []
