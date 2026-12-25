@@ -62,6 +62,7 @@ const time = (stamp: string) => formatBusinessDateTime(stamp) + '.' + stamp.slic
                 <li v-for="probe in entry.lossEvents" :key="qualityProbeKey(probe)">
                   <time :datetime="probe.receivedAt">{{ time(probe.receivedAt) }}</time>
                   · {{ probe.source }}/{{ probe.generation }}/{{ probe.collection }}/{{ probe.sequence.toString() }}
+                  <template v-if="probe.task"> · {{ t('ground.quality.task_id', '任务 #{id}').replace('{id}', probe.task) }}</template>
                   · {{ probe.returned ? t('ground.quality.returned', '其他电脑回传') : t('ground.quality.local', '本机') }}
                   · {{ probe.observedAddress ?? t('ground.quality.no_observed_address', '未记录实际探测地址') }}
                   <el-button link :disabled="contextDisabled" @click="emit('locate', probe)">{{ t('ground.quality.locate_event', '定位时间') }}</el-button>

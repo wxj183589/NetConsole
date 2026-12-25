@@ -38,6 +38,7 @@ export const groundUnattendedEn: Record<string, string> = {
   'ground.quality.locate_event': 'Locate time',
   'ground.quality.event_identity': 'Ordered by receive time; IDs are source / generation / run or session / sequence.',
   'ground.quality.returned': 'Returned from another computer',
+  'ground.quality.task_id': 'Task #{id}',
   'ground.quality.local': 'Local',
   'ground.quality.no_observed_address': 'Observed probe address not recorded',
   'ground.quality.method': 'RTT percentiles use nearest rank. Streaks require adjacent sequence numbers on this page from the same source, generation, collection and observed address. They do not carry across pages, and missing sequences never count as losses.',
