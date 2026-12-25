@@ -1328,6 +1328,54 @@ def test_scope_drift_between_history_and_tasks_commit_cannot_publish_completion(
     db.close()
 
 
+@pytest.mark.parametrize(("evidence", "field"), [
+    (None, None),
+    *[(evidence, field) for evidence in ("fact", "receipt")
+      for field in ("source_id", "generation_id", "session_id")],
+])
+def test_cold_quick_ping_recovery_requires_exact_fact_and_receipt_scope(facts_trial, monkeypatch, evidence, field):
+    facts, execution, tasks, history, paths, capture = facts_trial
+    run = capture(losses=(1,))
+    target = run.claim.approved_target
+    scope = execution.start.scope
+
+    def fail_terminal(*_args):
+        raise sqlite3.OperationalError("simulated interruption after History commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(facts, "_mark_quick_ping_complete", fail_terminal)
+        with pytest.raises(sqlite3.OperationalError, match="after History commit"):
+            facts.publish_verified_quick_ping_completion(execution, run, current_launch_id=execution.launch_id)
+    assert _head_task(tasks) == ("DISPATCH_CLAIMED",)
+
+    if evidence == "fact":
+        with closing(sqlite3.connect(history)) as db, db:
+            assert db.execute(f"UPDATE quick_ping_facts SET {field}={field}+100 WHERE probe_sequence=0").rowcount == 1
+    elif evidence == "receipt":
+        receipt = next(path for path in paths if path.name == "1.receipt")
+        value = json.loads(receipt.read_bytes())
+        envelope = "admitted" if field == "session_id" else "target"
+        value[envelope][field] += 100
+        receipt.write_bytes(json.dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii"))
+
+    raw_and_history = {path: path.read_bytes() for path in (history, *paths[1:])}
+    with facts._held_quick_ping_history(scope.reservation, scope.tasks_file_id, execution.history_file_id,
+                                       writer=True) as (site, root, _held, _history):
+        assert facts.recover_local_quick_ping_completions(
+            site, root, source_id=target.source_id, generation_id=target.generation_id, current_launch_id="b" * 32,
+        ) == ((1, 0) if evidence is None else (0, 1))
+        with ExitStack() as replay:
+            selected = dict(task_id=run.claim.admitted.task_id, session_id=run.claim.admitted.session_id,
+                            capture_launch_id=execution.launch_id)
+            if evidence is None:
+                assert facts.read_enrolled_quick_ping_completion(site, root, replay, **selected)[0] == target
+            else:
+                with pytest.raises(PermissionError, match="completed Quick Ping task"):
+                    facts.read_enrolled_quick_ping_completion(site, root, replay, **selected)
+    assert _head_task(tasks) == (("COMPLETED" if evidence is None else "DISPATCH_CLAIMED"),)
+    assert {path: path.read_bytes() for path in raw_and_history} == raw_and_history
+
+
 def test_formal_quick_ping_facts_approval_accepts_a_real_target(facts_trial):
     facts, authority, _tasks, _history, _paths, _proof = facts_trial
     start = collector.TrustedQuickPingDispatchApproval(
