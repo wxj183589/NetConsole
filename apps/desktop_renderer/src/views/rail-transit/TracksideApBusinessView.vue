@@ -44,6 +44,7 @@ import type { SwitchLldpAssociation, SwitchLldpPage } from '../../api/v2SwitchLl
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
+import { getV2CollectionHistoryRawEvidence } from '../../api/v2CollectionHistory'
 import { getOpticalBatch, startOpticalBatch, stopOpticalBatch, type OpticalBatchStatus } from '../../api/v2OpticalBatch'
 import { getTracksideApBusinessPage, getTracksideApInventorySummary, getTracksideApPlacement, getTracksideApSelection } from '../../api/v2TracksideAp'
 import { TRACKSIDE_AP_COLUMNS, TRACKSIDE_OPTICAL_EVIDENCE_LABELS, TRACKSIDE_ASSOCIATION_EVIDENCE_LABELS, countTracksidePageEvidence, tracksideApDisplayValue, tracksideApId, tracksideApPageTsv, tracksideApOpticalFactTsv,tracksideApWorkbookQuery } from '../../api/v2TracksideApScope'
@@ -281,6 +282,50 @@ type NativeBatchResult = {
 }
 const nativeBatchResults = ref<NativeBatchResult[]>([])
 const nativeBatchHistoryTarget = ref<NativeApSelectionTarget>()
+const nativeBatchHistoryEvidence = computed(() => {
+  const target = nativeBatchHistoryTarget.value
+  if (!target || nativeBatchBusy.value) return
+  const result = nativeBatchResults.value.find(({ target: row }) => row.deviceId === target.deviceId
+    && row.addressId === target.addressId && row.acId === target.acId && row.role === target.role
+    && row.address === target.address)
+  if (!result?.task_id || !result.session_id || !result.raw_receipt_sha256) return
+  return { taskId: result.task_id, sessionId: result.session_id, receipt: result.raw_receipt_sha256 }
+})
+const nativeBatchRawPreview = ref<{ text: string; bytes: number; truncated: boolean }>()
+const nativeBatchRawLoading = ref(false)
+const nativeBatchRawError = ref(false)
+let nativeBatchRawRequest: AbortController | undefined
+function clearNativeBatchRaw() {
+  nativeBatchRawRequest?.abort()
+  nativeBatchRawRequest = undefined
+  nativeBatchRawPreview.value = undefined
+  nativeBatchRawLoading.value = false
+  nativeBatchRawError.value = false
+}
+watch([nativeBatchHistoryEvidence, nativeScopeKey, pageActive], clearNativeBatchRaw, { flush: 'sync' })
+onBeforeUnmount(clearNativeBatchRaw)
+async function readNativeBatchRaw() {
+  const scope = nativeScope.value, selected = nativeBatchHistoryEvidence.value
+  if (!scope || !selected || !pageActive.value || nativeBatchRawLoading.value) return
+  clearNativeBatchRaw()
+  const request = nativeBatchRawRequest = new AbortController()
+  nativeBatchRawLoading.value = true
+  try {
+    const payload = await getV2CollectionHistoryRawEvidence(scope, selected.taskId, selected.receipt, request.signal)
+    if (nativeBatchRawRequest !== request || request.signal.aborted) return
+    const preview = payload.subarray(0, 8192)
+    nativeBatchRawPreview.value = {
+      text: new TextDecoder().decode(preview), bytes: payload.byteLength, truncated: preview.length !== payload.length,
+    }
+  } catch {
+    if (nativeBatchRawRequest === request && !request.signal.aborted) nativeBatchRawError.value = true
+  } finally {
+    if (nativeBatchRawRequest === request) {
+      nativeBatchRawRequest = undefined
+      nativeBatchRawLoading.value = false
+    }
+  }
+}
 const nativeBatchNotice = ref('')
 const nativeBatchCounts = computed(() => {
   const states = nativeBatchResults.value.map(result => result.state)
@@ -2844,6 +2889,16 @@ onBeforeUnmount(() => {
         <section v-if="nativeBatchHistoryTarget && nativeScope" aria-label="所选 AP 地址采集历史">
           <p>{{ nativeBatchHistoryTarget.name }} · {{ nativeBatchHistoryTarget.address }}（此地址已有历史，包含此前采集；按实际任务证据核对）</p>
           <el-button link @click="nativeBatchHistoryTarget = undefined">关闭历史</el-button>
+          <div v-if="nativeBatchHistoryEvidence">
+            <el-button link data-testid="native-optical-batch-raw-read" :disabled="nativeBatchRawLoading"
+              @click="readNativeBatchRaw">读取本次采集原始回显</el-button>
+            <p v-if="nativeBatchRawLoading" role="status">正在核对本次采集的原始回显…</p>
+            <p v-if="nativeBatchRawError" role="alert">本次采集的原始回显不可用或校验失败，可重试。</p>
+            <div v-if="nativeBatchRawPreview" data-testid="native-optical-batch-raw-preview">
+              <p>Task {{ nativeBatchHistoryEvidence.taskId }} · Session {{ nativeBatchHistoryEvidence.sessionId }} · 原始数据 {{ nativeBatchRawPreview.bytes }} 字节 · UTF-8 预览<span v-if="nativeBatchRawPreview.truncated">（前 8192 字节）</span></p>
+              <pre class="native-optical-batch-raw">{{ nativeBatchRawPreview.text }}</pre>
+            </div>
+          </div>
           <V2CollectionHistoryPanel :key="`batch-history-${nativeBatchHistoryTarget.deviceId}-${nativeBatchHistoryTarget.addressId}`"
             :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="FIT_AP_OPTICAL"
             :device-id="nativeBatchHistoryTarget.deviceId" :address-id="nativeBatchHistoryTarget.addressId" />
@@ -3252,6 +3307,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.native-optical-batch-raw { max-height: 16rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .native-placement-detail { display: block; color: var(--nc-text-muted); }
 .trackside-page{display:flex;height:100%;min-height:0;min-width:0;overflow:hidden;flex-direction:column;gap:7px}
 .page-heading,.actions,.toolbar,.pagination,.scope-summary{display:flex;align-items:center;gap:10px}
