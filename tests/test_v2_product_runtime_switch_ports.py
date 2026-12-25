@@ -24,7 +24,7 @@ from netconsole.repositories.v2_persistent_switch_ports import publish_switch_po
 from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 from test_v2_product_runtime_optical import ordinary  # noqa: F401
-from test_v2_persistent_switch_ports import _INTERFACE, _LLDP, _OPTICAL, _zte_outputs
+from test_v2_persistent_switch_ports import _INTERFACE, _LLDP, _OPTICAL, _FRAMED_LLDP, _zte_outputs
 
 
 @pytest.mark.parametrize("profile_state", ["missing", "replaced"])
@@ -203,6 +203,7 @@ def test_native_switch_current_verifies_original_target_after_profile_loss(ordin
 @pytest.mark.parametrize("use_saved,vendor,failure_kind", [
     (False,"H3C","cli_error"),(True,"H3C","cli_error"),(True,"ZTE","cli_error"),
     (True,"H3C","empty_lldp"),(True,"H3C","empty_optical"),
+    (True,"H3C","truncated_lldp"),(True,"H3C","mismatched_lldp"),(True,"H3C","partial_lldp_row"),
 ])
 def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(ordinary, monkeypatch, use_saved, vendor, failure_kind):
     f = ordinary
@@ -384,6 +385,13 @@ def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(o
             if failure_kind == "cli_error":
                 outputs[list(outputs)[1]]="% Unrecognized command"
                 failed_outputs=[previous_output,"% Unrecognized command"]
+            elif failure_kind in {"truncated_lldp","mismatched_lldp","partial_lldp_row"}:
+                outputs[ports._COMMANDS[1]]={
+                    "truncated_lldp":_FRAMED_LLDP.rsplit("<SW>",1)[0],
+                    "mismatched_lldp":_FRAMED_LLDP.rsplit("<SW>",1)[0]+"<OTHER>\n",
+                    "partial_lldp_row":_FRAMED_LLDP.replace("192.0.2.20\n","192.0.2.20\nGE1/0/2 SECOND-NEIGHBOR\n"),
+                }[failure_kind]
+                failed_outputs=list(outputs.values())
             else:
                 outputs[ports._COMMANDS[1 if failure_kind == "empty_lldp" else 2]]=" \r\n\t"
                 failed_outputs=list(outputs.values())
