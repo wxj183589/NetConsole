@@ -1684,6 +1684,27 @@ def test_fit_ap_optical_final_rows_count_each_ap_once_after_retry():
     assert by_uuid["ap-stable"]["status"] == "success"
 
 
+def test_fit_ap_optical_retry_and_results_keep_distinct_aps_with_same_ac_apid():
+    first = {"ac_device_uuid": "ac-1", "apid": "1346", "ap_uuid": "ap-first"}
+    second = {"ac_device_uuid": "ac-1", "apid": "1346", "ap_uuid": "ap-second"}
+    first_success = {**first, "status": "success", "rx_power": "-7.34"}
+    second_failure = {**second, "status": "timeout"}
+
+    retry_targets = h3c_ac_collect_service._retry_fit_ap_optical_targets(
+        [first, second], [second_failure, first_success]
+    )
+    assert retry_targets == [second]
+
+    second_success = {**second, "status": "success", "rx_power": "-8.20"}
+    final_rows = h3c_ac_collect_service._final_fit_ap_optical_rows(
+        [second_failure, first_success, second_success]
+    )
+    assert {row["ap_uuid"]: row["rx_power"] for row in final_rows} == {
+        "ap-first": "-7.34",
+        "ap-second": "-8.20",
+    }
+
+
 def test_fit_ap_optical_round_isolates_single_future_failure(monkeypatch, tmp_path):
     ac_device = make_ac_device()
     ac_device.device_uuid = "ac-1"

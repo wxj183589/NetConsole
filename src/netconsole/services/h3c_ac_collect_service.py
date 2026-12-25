@@ -2461,11 +2461,16 @@ def _persist_successful_fit_ap_optical_rows(
 
 
 def _fit_ap_optical_identity(row: dict[str, object | None]) -> str:
+    # AP UUID is the AC-scoped physical identity. APID is only a device-local
+    # display/index value and may legitimately repeat across distinct APs.
+    ap_uuid = str(row.get("ap_uuid") or "").strip().casefold()
+    if ap_uuid and ap_uuid not in {"-", "n/a"}:
+        return f"ap_uuid:{ap_uuid}"
     ac_uuid = str(row.get("ac_device_uuid") or "").strip().casefold()
     apid = str(row.get("apid") or row.get("ap_id") or "").strip().casefold()
     if ac_uuid and apid and apid not in {"-", "n/a"}:
         return f"apid:{ac_uuid}:{apid}"
-    for field_name in ("ap_uuid", "serial_number", "ap_mac", "ap_name"):
+    for field_name in ("serial_number", "ap_mac", "ap_name"):
         if field_name == "ap_mac":
             text = _normalize_mac_text(row.get(field_name))
         else:
