@@ -75,6 +75,9 @@ def _install_task_summary_page(app: FastAPI, site, launch_id: str, runtime):
             raise HTTPException(400, "invalid exact task identity", headers=_NO_STORE)
         try:
             exact_task_id = require_id(int(task_id))
+        except ValueError:
+            raise HTTPException(400, "invalid exact task identity", headers=_NO_STORE) from None
+        try:
             scope = runtime.hold_site() if runtime is not None else nullcontext((site, None, None))
             with scope as (owned, _, __):
                 if "tasks" not in owned.domains:
@@ -82,10 +85,10 @@ def _install_task_summary_page(app: FastAPI, site, launch_id: str, runtime):
                 status = read_collection_task(owned, exact_task_id)
         except (OSError, ValueError, TypeError, RuntimeError, DatabaseError, PermissionError):
             raise HTTPException(409, "persisted Tasks unavailable or invalid scope", headers=_NO_STORE) from None
-        if status is None:
-            raise HTTPException(404, "collection task not found", headers=_NO_STORE)
         if not site.active():
             raise HTTPException(409, "selected site/runtime changed", headers=_NO_STORE)
+        if status is None:
+            raise HTTPException(404, "collection task not found", headers=_NO_STORE)
         summary = asdict(status)
         summary.pop("raw_receipt_sha256", None)
         for name in ("task_id", "session_id"):
