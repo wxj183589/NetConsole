@@ -309,15 +309,22 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
       }
     } catch (cause) {
       if (!active(site, launch, stamp)) return
-      const failureStatus = apiErrorDetail(cause).status ?? 0
+      const failure = apiErrorDetail(cause)
+      const failureStatus = failure.status ?? 0
+      const identityConflict = !wrote && dispatched && failure.code === 'HTTP_ERROR' && (
+        ordinaryAllocation && failureStatus === 400
+          && failure.originalMessage === 'ordinary device identity already exists; reconcile before new allocation'
+        || action === 'update' && failureStatus === 409
+          && failure.originalMessage === 'device identity already exists; reconcile before editing'
+      )
       const uncertain = wrote || (dispatched && (
-        (ordinaryAllocation || addingAddress) && failureStatus === 409 || ![400, 401, 403, 404, 409, 422].includes(failureStatus)
+        (ordinaryAllocation || addingAddress) && failureStatus === 409 && !identityConflict
+        || ![400, 401, 403, 404, 409, 422].includes(failureStatus)
       ))
       state.value = uncertain ? '写入结果或真实读回未确认；请刷新核对，不要重复提交。'
         : cause instanceof Error ? cause.message : '设备保存失败'
-      if (ordinaryAllocation && dispatched && !uncertain && failureStatus === 400
-          && apiErrorDetail(cause).originalMessage.includes('identity already exists')) {
-        state.value = '相同名称、类型、组织及主管理地址的设备已存在（包括退役设备），请核对后处理，不重复生成身份。'
+      if (identityConflict && !uncertain) {
+        state.value = t('devices.editor.identity_conflict','相同名称、类型、组织及主管理地址的设备已存在（包括退役设备），本次未写入。请核对或调整后重试。')
       }
       if (correction && dispatched && !uncertain) {
         const detail = apiErrorDetail(cause)

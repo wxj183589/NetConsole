@@ -25,6 +25,7 @@ const en: Record<string, string> = {
   'devices.editor.kind_change_confirm': 'Continue changing type',
   'devices.editor.kind_change_stale': 'Device information changed. Save and confirm again.',
   'devices.editor.kind_change_unavailable': 'The current runtime is not authorized to change device types.',
+  'devices.editor.identity_conflict': 'A device with the same name, type, organization and primary management address already exists, including retired devices. Nothing was written. Check the existing device or adjust this draft before retrying.',
   'config.batch.view_snapshot': 'View snapshot from this batch',
   'config.history.load_more': 'Load older history',
   'config.snapshot.source_device': 'Device ID',

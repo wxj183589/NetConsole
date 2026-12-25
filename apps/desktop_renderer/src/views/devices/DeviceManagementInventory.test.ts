@@ -720,6 +720,95 @@ describe('mature inventory write authorization', () => {
     expect(m.success).not.toHaveBeenCalled()
     wrapper.unmount()
   })
+  it.each(['PRIMARY', 'BACKUP', 'METADATA'] as const)('keeps a definitively rejected %s identity conflict editable and retries the corrected draft', async role => {
+    m.ready.mockResolvedValue({ ...ready, write_enabled:false, metadata_edit_enabled:true,
+      device_primary_add_enabled:true, device_backup_add_enabled:true })
+    const fixture = await m.detail('8', highId, {})
+    const base = { ...fixture, addresses:{ ...fixture.addresses, items:role === 'PRIMARY'
+      ? [{address_id:4,role:'BACKUP',address:device.backup_address}]
+      : fixture.addresses.items } }
+    m.detail.mockClear().mockResolvedValue(base)
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '编辑'); await flushPromises()
+    const address = role === 'PRIMARY' ? '192.0.2.2' : '198.51.100.8'
+    const addressSelector = '[data-testid="inventory-' + role.toLowerCase() + '-address"]'
+    if (role !== 'METADATA') await wrapper.get(addressSelector).setValue(address)
+    else await wrapper.get('[data-testid="inventory-device-name"]').setValue('Conflicting name')
+    m.update.mockRejectedValueOnce(new ApiRequestError('请求失败',409,'HTTP_ERROR',
+      {original_message:'device identity already exists; reconcile before editing'}))
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('相同名称、类型、组织及主管理地址')
+    expect(wrapper.text()).toContain('本次未写入')
+    expect(wrapper.find('[data-testid="inventory-save"]').exists()).toBe(true)
+    expect(m.warning).not.toHaveBeenCalled()
+    expect(m.success).not.toHaveBeenCalled()
+    expect(m.list).toHaveBeenCalledTimes(1)
+    if (role !== 'METADATA') expect((wrapper.get(addressSelector).element as HTMLInputElement).value).toBe(address)
+    await wrapper.get('[data-testid="inventory-device-name"]').setValue('Corrected target')
+    m.update.mockImplementationOnce(async () => {
+      m.detail.mockResolvedValue({ ...base, device:{ ...device,name:'Corrected target' },
+        addresses:{ ...base.addresses,items:role === 'METADATA' ? base.addresses.items
+          : [...base.addresses.items,{address_id:role === 'PRIMARY' ? 5 : 4,role,address}] } })
+      return {site_id:8,launch_id:launch,device_id:highId}
+    })
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
+    expect(m.update).toHaveBeenCalledTimes(2)
+    expect(m.update).toHaveBeenLastCalledWith('8',highId,expect.objectContaining({
+      name:'Corrected target',expected_name:device.name,expected_org_id:'2' }))
+    expect(m.success).toHaveBeenCalledWith('设备已保存')
+    wrapper.unmount()
+  })
+
+  it.each([
+    {status:409,code:'HTTP_ERROR',message:'persistent V2 Catalog write could not be committed',readback:false},
+    {status:500,code:'HTTP_ERROR',message:'device identity already exists; reconcile before editing',readback:false},
+    {status:409,code:'INVALID_JSON_RESPONSE',message:'device identity already exists; reconcile before editing',readback:false},
+    {status:409,code:'HTTP_ERROR',message:'device identity already exists; reconcile before editing',readback:true},
+  ])('keeps an uncertain address write distinct from a proven identity rejection %#', async failure => {
+    m.ready.mockResolvedValue({ ...ready, write_enabled:false, metadata_edit_enabled:true,device_backup_add_enabled:true })
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '编辑'); await flushPromises()
+    await wrapper.get('[data-testid="inventory-backup-address"]').setValue('198.51.100.8')
+    const error = new ApiRequestError('请求失败',failure.status,failure.code,{original_message:failure.message})
+    if (failure.readback) m.update.mockImplementationOnce(async () => {
+      m.detail.mockRejectedValueOnce(error)
+      return {site_id:8,launch_id:launch,device_id:highId}
+    })
+    else m.update.mockRejectedValueOnce(error)
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
+    expect(m.warning).toHaveBeenCalledWith('写入结果或真实读回未确认；请刷新核对，不要重复提交。')
+    expect(wrapper.find('[data-testid="inventory-save"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('本次未写入')
+    expect(m.update).toHaveBeenCalledTimes(1)
+    expect(m.success).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('reports an ordinary create identity rejection and retries only the corrected draft', async () => {
+    m.ready.mockResolvedValue({ ...ready,write_enabled:false,metadata_edit_enabled:true,device_create_enabled:true })
+    const wrapper = open(); await flushPromises()
+    await wrapper.get('[data-testid="station"]').trigger('click'); await flushPromises()
+    await wrapper.get('[data-testid="inventory-create"]').trigger('click')
+    await wrapper.get('[data-testid="inventory-device-name"]').setValue('Conflicting new device')
+    await wrapper.get('[data-testid="inventory-primary-address"]').setValue('192.0.2.9')
+    m.create.mockRejectedValueOnce(new ApiRequestError('请求失败',400,'HTTP_ERROR',
+      {original_message:'ordinary device identity already exists; reconcile before new allocation'}))
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('本次未写入')
+    expect(m.warning).not.toHaveBeenCalled()
+    expect(m.detail).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid="inventory-device-name"]').setValue('Corrected new device')
+    m.create.mockResolvedValueOnce({site_id:8,launch_id:launch,device_id:highId})
+    m.detail.mockResolvedValueOnce({site_id:8,launch_id:launch,device:{...device,name:'Corrected new device',kind:'other'},
+      addresses:{items:[{address_id:9,role:'PRIMARY',address:'192.0.2.9'}],has_more:false,next_cursor:null},
+      ports:{items:[],has_more:false,next_cursor:null},fit_aps:{items:[],has_more:false,next_cursor:null},controller_id:null,controller_name:null})
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
+    expect(m.create).toHaveBeenCalledTimes(2)
+    expect(m.create).toHaveBeenLastCalledWith('8',{name:'Corrected new device',kind:'other',org_id:2,primary_address:'192.0.2.9',backup_address:null})
+    expect(m.success).toHaveBeenCalledWith('设备已创建')
+    wrapper.unmount()
+  })
+
   it('ordinary enrolled operator supplies missing primary and keeps the original backup integer address', async () => {
     m.ready.mockResolvedValue({ ...ready, write_enabled:false, metadata_edit_enabled:true, device_primary_add_enabled:true })
     m.detail.mockResolvedValue({site_id:8,launch_id:launch,device:{...device,primary_address:null},
