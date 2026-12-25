@@ -281,16 +281,20 @@ def test_missing_or_invalid_receipt_never_publishes_received_bytes() -> None:
         "raw_confirmed_records":0,"raw_confirmed_payload_bytes":0,"rejected_before_admission":0}
 
 
-def test_stop_drains_started_worker_when_other_listener_thread_fails_to_start(monkeypatch):
+def test_worker_start_failure_rolls_back_both_bound_listeners(monkeypatch):
     ingress = IntegerSyslogIngress(
         site_id=SITE_ID, run_id=RUN_ID, durable=MemoryIntegerRaw(), publish=lambda *_: None,
     )
     original_start = Thread.start
     started = []
+    bound_port = None
 
     def start_worker(worker):
+        nonlocal bound_port
         if worker.name == "ground-integer-syslog-tcp":
             assert len(started) == 1 and started[0].is_alive()
+            assert ingress._listeners is not None
+            bound_port = int(ingress._listeners.tcp.server_address[1])
             raise RuntimeError("can't start new thread")
         original_start(worker)
         started.append(worker)
@@ -300,10 +304,16 @@ def test_stop_drains_started_worker_when_other_listener_thread_fails_to_start(mo
         with pytest.raises(RuntimeError, match="can't start new thread"):
             ingress.start()
 
-    assert ingress.tcp_address is not None and ingress.udp_address is not None
-    assert ingress.stop(timeout=1)
-    assert not started[0].is_alive()
+    assert len(started) == 1 and not started[0].is_alive()
+    assert ingress.state is IntegerSyslogIngressState.UNAVAILABLE
+    assert ingress.loss_snapshot()["failure_code"] == "INGRESS_UNAVAILABLE"
+    assert "INTEGER_SYSLOG_LISTENER_START_FAILED" in (ingress.last_error or "")
     assert ingress.tcp_address is None and ingress.udp_address is None
+    assert bound_port is not None
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as rebound_tcp:
+        rebound_tcp.bind(("127.0.0.1", bound_port))
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rebound_udp:
+        rebound_udp.bind(("127.0.0.1", bound_port))
     assert ingress.stop(timeout=1)
 
 

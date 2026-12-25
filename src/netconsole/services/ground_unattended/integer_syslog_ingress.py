@@ -581,8 +581,37 @@ class IntegerSyslogIngress:
                 )
                 self._last_error = partial_error
                 self._failure_code = None
-            for worker in workers:
-                worker.start()
+            try:
+                for worker in workers:
+                    worker.start()
+            except BaseException as exc:
+                # Thread startup is part of listener startup. If one worker
+                # cannot start, release both sockets and drain the workers
+                # that already started before reporting the owner unavailable.
+                self._stop.set()
+                with self._lock:
+                    self._admission = None
+                handler_threads = self._close_listeners(listeners)
+                drain_threads = list(dict.fromkeys(workers + list(handler_threads)))
+                deadline = monotonic() + 2.0
+                for worker in drain_threads:
+                    if worker.ident is not None:
+                        worker.join(timeout=max(0.0, deadline - monotonic()))
+                with self._lock:
+                    if self._listeners is listeners:
+                        self._listeners = None
+                        self._socket = None
+                    self._workers = [worker for worker in drain_threads if worker.is_alive()]
+                    self._thread = self._workers[0] if self._workers else None
+                    if not self._workers:
+                        self._native_receive_scope = None
+                        self._tcp_thread = None
+                        self._retired_tcp_workers = ()
+                listeners = None
+                self._fail_closed(
+                    f"INTEGER_SYSLOG_LISTENER_START_FAILED: {exc.__class__.__name__}: {exc}"
+                )
+                raise
             address = self.address
             if address is None:
                 self.stop(timeout=0)

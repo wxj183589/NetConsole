@@ -9,7 +9,7 @@ import hashlib
 from heapq import nsmallest
 import json
 import sqlite3
-from threading import Event, Lock, RLock
+from threading import Lock, RLock
 from typing import Callable
 
 from netconsole.application.rail_transit import v2_persistent_syslog_raw_run as raw_run
@@ -529,7 +529,18 @@ class IntegerSyslogDesktopRuntime:
             # shortcut: reuse the shared bounded ingress until it exposes a
             # public Desktop-configured start; the approval remains the only
             # source of listener settings.
-            return self._ingress._start_listeners(self._approval.saved_listener)
+            try:
+                return self._ingress._start_listeners(self._approval.saved_listener)
+            except BaseException:
+                try:
+                    self._shutdown_resources_released = self._ingress.stop(timeout=2.0)
+                except BaseException:
+                    self._shutdown_resources_released = False
+                if self._shutdown_resources_released:
+                    loss = self._ingress.loss_snapshot()
+                    if loss.get("failure_code"):
+                        self._previous_stop_failure = loss
+                raise
 
     def stop(self, *, timeout: float = 2.0) -> bool:
         with self._lock:
