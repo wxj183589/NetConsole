@@ -299,3 +299,61 @@ def test_import_preview_tracks_destination_ancestors_without_global_invalidation
                               json=payload | {"preview_digest": refreshed["preview_digest"]})
         assert created.status_code == 200, created.text
         assert len(created.json()["rows"]) == 1
+
+
+def test_excel_conflict_correction_repreviews_entire_batch_and_preserves_existing_device(admitted):
+    owner = admitted.owner
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    destination = {"org_id": str(admitted.line), "name": "line", "kind": "line", "parent_org_id": None}
+    path = "/api/v2/integer/catalog/devices/batch-create"
+    workbook = Workbook()
+    workbook.active.append(("备用地址", "名称", "主地址", "类型"))
+    workbook.active.append(("192.0.2.93", "Fresh switch", "192.0.2.91", "switch"))
+    workbook.active.append((None, None, None, None))
+    workbook.active.append(("192.0.2.94", "before", "192.0.2.1", "switch"))
+    output = BytesIO()
+    workbook.save(output)
+    workbook.close()
+    before = {p: p.read_bytes() for p in admitted.site.directory.glob("*.sqlite3")}
+    with closing(admitted.site._open("static")) as db:
+        existing_devices = db.execute("SELECT * FROM devices").fetchall()
+        existing_addresses = db.execute("SELECT * FROM management_addresses").fetchall()
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        loaded = client.post(path + "/workbook", params=scope | {"filename": "devices.xlsx"},
+                             headers=headers | {"content-type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+                             content=output.getvalue())
+        assert loaded.status_code == 200, loaded.text
+        assert loaded.json()["source_columns"] == ["B", "D", "C", "A"]
+        payload = {"text": loaded.json()["text"], "destination": destination}
+        preview = client.post(path + "/preview", params=scope, headers=headers, json=payload).json()
+        assert [row["line"] for row in preview["rows"]] == [2]
+        assert [error["line"] for error in preview["errors"]] == [4]
+        assert "已存在" in preview["errors"][0]["message"]
+        assert preview["preview_digest"] is None
+        rejected = client.post(path, params=scope, headers=headers, json=payload | {"preview_digest": "0" * 64})
+        assert rejected.status_code == 409, rejected.text
+        assert all(p.read_bytes() == data for p, data in before.items())
+        corrected = payload | {"text": payload["text"].replace("before\tswitch\t192.0.2.1", "Corrected switch\tswitch\t192.0.2.92")}
+        refreshed = client.post(path + "/preview", params=scope, headers=headers, json=corrected).json()
+        assert refreshed["errors"] == []
+        assert [row["line"] for row in refreshed["rows"]] == [2, 4]
+        assert all(p.read_bytes() == data for p, data in before.items())
+        created = client.post(path, params=scope, headers=headers,
+                              json=corrected | {"preview_digest": refreshed["preview_digest"]})
+        assert created.status_code == 200, created.text
+        receipts = created.json()["rows"]
+        assert [row["name"] for row in receipts] == ["Fresh switch", "Corrected switch"]
+    restarted = admitted.admission()
+    with restarted.hold_site() as (site, _, __), closing(site._open("static")) as db:
+        assert db.execute("SELECT * FROM devices WHERE device_id=?", (existing_devices[0][0],)).fetchall() == existing_devices
+        assert db.execute("SELECT * FROM management_addresses WHERE device_id=?", (existing_devices[0][0],)).fetchall() == existing_addresses
+        for row in receipts:
+            assert db.execute("SELECT name,kind,org_id,retired FROM devices WHERE device_id=?", (row["device_id"],)).fetchone() == (
+                row["name"], row["kind"], admitted.line, 0)
+            assert db.execute("SELECT role,address FROM management_addresses WHERE device_id=? ORDER BY address_id",
+                              (row["device_id"],)).fetchall() == [("PRIMARY", row["primary_address"]), ("BACKUP", row["backup_address"])]
+    assert all(p.read_bytes() == data for p, data in before.items() if p.name != "static.sqlite3")

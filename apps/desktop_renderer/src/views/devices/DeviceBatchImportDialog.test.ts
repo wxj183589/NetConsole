@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { mount,flushPromises } from '@vue/test-utils'
 import { beforeEach,expect,it,vi } from 'vitest'
+import { ref } from 'vue'
 import DeviceBatchImportDialog from './DeviceBatchImportDialog.vue'
 import { ApiRequestError } from '../../api/client'
 const m=vi.hoisted(()=>({preview:vi.fn(),create:vi.fn(),workbook:vi.fn(),ready:vi.fn(),confirm:vi.fn(),download:vi.fn(),scope:{siteId:'8',launchId:'a'.repeat(32)}}))
@@ -44,12 +45,12 @@ beforeEach(()=>{
   m.ready.mockResolvedValue(ready)
   m.confirm.mockResolvedValue(true)
 })
-async function open(){
+async function open(realTextInput=false){
   const w=mount(DeviceBatchImportDialog,{props:{modelValue:true,expectedSiteId:'8',expectedLaunchId:m.scope.launchId,destinations:[destination]},global:{stubs:{
     ElDialog:{template:'<section><slot/><slot name="footer"/></section>'},
     ElSelect:{props:['modelValue'],emits:['update:modelValue'],template:'<select :value="modelValue" @change="$emit(\'update:modelValue\',$event.target.value)"><slot/></select>'},
     ElOption:{props:['label','value'],template:'<option :value="value">{{label}}</option>'},
-    ElInput:{props:['modelValue'],emits:['update:modelValue'],template:'<textarea :value="modelValue" @input="$emit(\'update:modelValue\',$event.target.value)"/>'},
+    ElInput:realTextInput?false:{props:['modelValue'],emits:['update:modelValue'],setup:()=>({textarea:ref<HTMLTextAreaElement>()}),template:'<textarea ref="textarea" :value="modelValue" @input="$emit(\'update:modelValue\',$event.target.value)"/>'},
     ElButton:{props:['disabled'],template:'<button :disabled="disabled"><slot/></button>'},
     ElAlert:{props:['title'],template:'<p>{{title}}</p>'},ElTable:true,ElTableColumn:true,
     NcDataTable:{name:'NcDataTable',props:['data','columns'],template:'<ul><li v-for="r in data" :key="r.device_id">{{r.line}}: {{r.device_id}} {{r.name}}<span v-for="column in columns" :key="column.key">{{column.displayValue ? column.displayValue(r) : r[column.key]}}</span></li></ul>'}}}})
@@ -62,6 +63,67 @@ function chooseFile(target:{element:HTMLInputElement}|HTMLInputElement,file:File
   Object.defineProperty(input,'files',{configurable:true,value:{item:(index:number)=>index===0?file:null}})
   return input.dispatchEvent(new Event('change'))
 }
+it('locates an error using the existing Element Plus textarea public instance',async()=>{
+  const w=await open(true)
+  m.preview.mockResolvedValueOnce({...binding,rows:[],errors:[{line:2,message:'设备身份冲突'}],preview_digest:null})
+  await w.get('[data-testid="batch-import-preview"]').trigger('click');await flushPromises()
+  const button=w.get<HTMLButtonElement>('[data-testid="batch-import-error-location"]')
+  expect(button.element.disabled).toBe(false)
+  await button.trigger('click')
+  const textarea=w.get<HTMLTextAreaElement>('[data-testid="batch-import-text"]').element
+  expect(textarea.value.slice(textarea.selectionStart,textarea.selectionEnd)).toBe(text.split('\n')[1])
+  w.unmount()
+})
+it.each([
+  {value:'名称\t类型\t主地址\t备用地址\n\nBad\tswitch\tbad-ip\t\n',line:3,selected:'Bad\tswitch\tbad-ip\t'},
+  {value:'名称\t类型\t主地址\t备用地址\r\n\r\n"Quoted name"\tswitch\tbad-ip\t\r\n',line:3,selected:'"Quoted name"\tswitch\tbad-ip\t'},
+  {value:'名称\t类型\t主地址\t备用地址\n"Bad\nname"\tswitch\t192.0.2.1\t\n',line:3,selected:'name"\tswitch\t192.0.2.1\t'},
+])('locates the reported physical source line $line without dropping blanks or quote characters',async({value,line,selected})=>{
+  const w=await open()
+  await w.get('[data-testid="batch-import-text"]').setValue(value)
+  m.preview.mockResolvedValueOnce({...binding,rows:[],errors:[{line,message:'请修正这一行'}],preview_digest:null})
+  await w.get('[data-testid="batch-import-preview"]').trigger('click');await flushPromises()
+  const textarea=w.get<HTMLTextAreaElement>('[data-testid="batch-import-text"]').element
+  const focus=vi.spyOn(textarea,'focus')
+  await w.get('[data-testid="batch-import-error-location"]').trigger('click')
+  expect(focus).toHaveBeenCalledOnce()
+  expect(textarea.value.slice(textarea.selectionStart,textarea.selectionEnd)).toBe(selected)
+  expect(m.create).not.toHaveBeenCalled()
+  await w.get('[data-testid="batch-import-text"]').setValue(text)
+  expect(w.find('[data-testid="batch-import-error-location"]').exists()).toBe(false)
+  await w.get('[data-testid="batch-import-preview"]').trigger('click');await flushPromises()
+  await w.get('[data-testid="batch-import-confirm"]').trigger('click');await flushPromises()
+  expect(m.create).toHaveBeenCalledExactlyOnceWith('8',m.scope.launchId,text,{org_id:'1',name:'Line',kind:'line',parent_org_id:null},'1'.repeat(64))
+  expect(w.emitted('created')).toEqual([[1]])
+  w.unmount()
+})
+it('keeps whole-table and out-of-range errors visible without offering a misleading line location',async()=>{
+  const w=await open()
+  m.preview.mockResolvedValueOnce({...binding,rows:[],errors:[{line:0,message:'范围变化'},{line:99,message:'越界行'},{line:1,message:'错误表头'}],preview_digest:null})
+  await w.get('[data-testid="batch-import-preview"]').trigger('click');await flushPromises()
+  const buttons=w.findAll<HTMLButtonElement>('[data-testid="batch-import-error-location"]')
+  expect(buttons.map(button=>button.element.disabled)).toEqual([true,true,false])
+  await buttons[2]!.trigger('click')
+  const textarea=w.get<HTMLTextAreaElement>('[data-testid="batch-import-text"]').element
+  expect(textarea.value.slice(textarea.selectionStart,textarea.selectionEnd)).toBe('名称\t类型\t主地址\t备用地址')
+  w.unmount()
+})
+it.each([false,true])('does not attach an earlier rejected commit error after the destination changed, restored=%s',async restored=>{
+  const w=await open()
+  await w.get('[data-testid="batch-import-preview"]').trigger('click');await flushPromises()
+  let reject!:(error:ApiRequestError)=>void
+  m.create.mockReturnValueOnce(new Promise((_,fail)=>{reject=fail}))
+  await w.get('[data-testid="batch-import-confirm"]').trigger('click');await flushPromises()
+  await w.setProps({destinations:[{...destination,label:'Changed path'}]})
+  if(restored)await w.setProps({destinations:[destination]})
+  reject(new ApiRequestError('input changed',409,'DEVICE_IMPORT_REJECTED',{errors:[{line:2,message:'旧目标内设备冲突'}]}))
+  await flushPromises()
+  expect(w.find('[data-testid="batch-import-error-location"]').exists()).toBe(false)
+  expect(w.text()).not.toContain('旧目标内设备冲突')
+  expect(w.text()).toContain('请重新预览')
+  expect(w.emitted('created')).toBeUndefined()
+  w.unmount()
+})
 it.each(['saved','started','cancelled','failed'] as const)('downloads an exact blank XLSX template on click and reports %s truthfully',async status=>{
   const wrapper=await open()
   expect(m.download).not.toHaveBeenCalled()
@@ -321,6 +383,9 @@ it('shows atomic rejection at the original Excel cell and requires another previ
   await button.trigger('click');await flushPromises()
   expect(w.text()).toContain('整批未写入')
   expect(w.text()).toContain('Sheet!A2（备用地址）：备用地址已失效')
+  await w.get('[data-testid="batch-import-error-location"]').trigger('click')
+  const textarea=w.get<HTMLTextAreaElement>('[data-testid="batch-import-text"]').element
+  expect(textarea.value.slice(textarea.selectionStart,textarea.selectionEnd)).toBe(text.split('\n')[1])
   expect(button.element.disabled).toBe(true)
   expect(w.find('[data-testid="batch-import-receipt"]').exists()).toBe(false)
   expect(w.emitted('created')).toBeUndefined()
