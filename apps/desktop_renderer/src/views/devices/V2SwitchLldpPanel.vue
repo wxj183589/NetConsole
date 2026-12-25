@@ -19,6 +19,8 @@ const props = defineProps<{
   deviceId: IntegerWireId
   addresses: { address_id: IntegerWireId; role: string; address: string }[]
   refreshToken?: number
+  portsOnly?: boolean
+  selectedAddressId?: string
 }>()
 
 const addressId = ref('')
@@ -187,7 +189,7 @@ async function readPortInventory() {
 }
 
 function updateOrdinaryLldpAvailability() {
-  if (ordinaryLldpEnabled()) {
+  if (!props.portsOnly && ordinaryLldpEnabled()) {
     collectionAvailable.value = hasAddress() && !uncertainAddress.value && !ordinaryPendingAddress.value
       && !portUncertainAddress.value && !portPendingAddress.value
       && canRequestV2NativeCollection('switch-lldp',String(props.deviceId),addressId.value)
@@ -302,7 +304,7 @@ watch(() => props.refreshToken, (token, previous) => {
 }, { flush: 'sync' })
 
 async function load(cursor?: string) {
-  if (!hasAddress() || collecting.value) return
+  if (props.portsOnly || !hasAddress() || collecting.value) return
   request?.abort()
   const current = new AbortController()
   request = current
@@ -463,11 +465,16 @@ watch(addressId, () => {
     void Promise.all([load(), readPortInventory()])
   }
 }, { flush: 'sync' })
+watch(() => props.selectedAddressId, selected => {
+  if (selected === undefined) return
+  addressId.value = props.addresses.some(address => String(address.address_id) === selected) ? selected : ''
+}, { flush: 'sync', immediate: true })
 onUnmounted(reset)
 </script>
 
 <template>
-  <section aria-label="交换机当前 LLDP">
+  <section :aria-label="portsOnly ? '交换机当前端口' : '交换机当前 LLDP'">
+    <template v-if="!portsOnly">
     <h3>交换机当前 LLDP</h3>
     <label v-if="addresses.length">
       管理地址
@@ -531,6 +538,7 @@ onUnmounted(reset)
       <button type="button" :disabled="collecting" @click="load()">返回首页</button>
       <button v-if="page.next_cursor !== null" type="button" :disabled="collecting" @click="load(page.next_cursor)">下一页</button>
     </template>
+    </template>
     <section v-if="addressId" aria-label="SWITCH_PORT_INVENTORY 当前端口">
       <h4>交换机端口 Current</h4>
       <p>请在设备档案确认厂商后采集。H3C（华三）及 ZTE（中兴）5960X-ES V2.00.20.03 支持端口采集；未知厂商不会发送华三命令。</p>
@@ -586,7 +594,7 @@ onUnmounted(reset)
       <p v-else role="status">尚未读取交换机端口 Current。</p>
     </section>
     <V2CollectionHistoryPanel
-      v-if="addressId"
+      v-if="addressId && !portsOnly"
       :key="`switch-lldp-${addressId}-${historyRevision}-${lldpHistoryRevision}`"
       :site-id="props.siteId" :launch-id="props.launchId" operation="SWITCH_LLDP"
       :device-id="props.deviceId" :address-id="addressId" :auto-load="historyRevision > 0 || lldpHistoryRevision > 0" />
