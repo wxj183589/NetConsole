@@ -730,10 +730,10 @@ def read_collection_tasks(site: _ReadOnlySite, task_ids: tuple[int,...] | list[i
     return result
 
 
-def read_running_collection_admissions_page(
+def read_unfinished_collection_admissions_page(
     site: _ReadOnlySite, *, operation: str, after_task_id: int = 0, limit: int = 128,
 ) -> tuple[CollectionAdmission, ...]:
-    """Read exact, unfinalized RUNNING admissions for fenced recovery.
+    """Read exact, unfinished admissions for fenced recovery.
 
     Callers must hold the operation's native exclusive guard before paging. A
     row with partial terminal evidence or a mismatched session is a conflict,
@@ -754,7 +754,7 @@ def read_running_collection_admissions_page(
                       ca.raw_locator,ca.error_code,s.task_id,s.source_id,s.generation_id
                FROM collection_admissions AS ca JOIN tasks AS t USING(task_id)
                JOIN sessions AS s ON s.session_id=ca.session_id
-               WHERE ca.operation=? AND t.state='RUNNING' AND ca.task_id>?
+               WHERE ca.operation=? AND t.state IN ('ADMITTED', 'DISPATCH_CLAIMED', 'RUNNING') AND ca.task_id>?
                ORDER BY ca.task_id LIMIT ?""",
             (operation, after_task_id, limit),
         ).fetchall()
@@ -765,12 +765,13 @@ def read_running_collection_admissions_page(
         (task_id, session_id, actual_operation, source_id, generation_id, device_id, address_id, role,
          state, outcome, fact_count, completed_at_ns, raw_receipt_sha256, raw_file_id, receipt_file_id,
          raw_locator, error_code, session_task_id, session_source_id, session_generation_id) = row
-        if (state != "RUNNING" or outcome is not None or fact_count is not None or completed_at_ns is not None
+        if (state not in {"ADMITTED", "DISPATCH_CLAIMED", "RUNNING"}
+                or outcome is not None or fact_count is not None or completed_at_ns is not None
                 or any(value is not None for value in
                        (raw_receipt_sha256, raw_file_id, receipt_file_id, raw_locator, error_code))
                 or (session_task_id, session_source_id, session_generation_id)
                 != (task_id, source_id, generation_id)):
-            raise PermissionError("running collection admission has conflicting terminal or session evidence")
+            raise PermissionError("unfinished collection admission has conflicting terminal or session evidence")
         result.append(CollectionAdmission(
             site.site_id, task_id, session_id, actual_operation, source_id, generation_id,
             device_id, address_id, role,

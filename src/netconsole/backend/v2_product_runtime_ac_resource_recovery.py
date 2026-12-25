@@ -5,7 +5,7 @@ from sqlite3 import DatabaseError
 
 from netconsole.repositories.v2_persistent_collection_tasks import (
     finish_collection_task, read_collection_history_task, read_collection_task,
-    read_running_collection_admissions_page,
+    read_unfinished_collection_admissions_page,
 )
 from netconsole.repositories.v2_persistent_fit_ap_resources import fit_ap_resource_fact_exists
 
@@ -27,7 +27,7 @@ def recover_prior_ac_resource_tasks(runtime) -> tuple[int, int]:
             with runtime.hold_local_source(site):
                 after_task_id = 0
                 while True:
-                    admissions = read_running_collection_admissions_page(
+                    admissions = read_unfinished_collection_admissions_page(
                         site, operation=_OPERATION, after_task_id=after_task_id, limit=_PAGE_SIZE,
                     )
                     if not admissions:

@@ -706,14 +706,18 @@ def test_ordinary_ac_resource_hard_exit_cold_reopen_fails_closed(tmp_path):
         view.closed.set()
 
 
-def test_product_runtime_admission_startup_recovers_stale_ac_task(ordinary, enrolled_fit_ap, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("stale_state", ["ADMITTED", "DISPATCH_CLAIMED", "RUNNING"])
+def test_product_runtime_admission_startup_recovers_stale_ac_task(ordinary, enrolled_fit_ap, monkeypatch, stale_state):  # noqa: F811
     owner, _ = _prepare_recovery_test_owner(ordinary, enrolled_fit_ap, monkeypatch)
     admission = owner._runtime_binding.admission
     with ordinary.runtime.hold_site() as (site, _, __):
-        collection_tasks.transition_collection_task(
-            site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED",
-        )
-        collection_tasks.transition_collection_task(site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+        if stale_state != "ADMITTED":
+            collection_tasks.transition_collection_task(
+                site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED",
+            )
+        if stale_state == "RUNNING":
+            collection_tasks.transition_collection_task(site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+        assert collection_tasks.read_collection_task(site, admission.task_id).state == stale_state
         assert collection_tasks.read_collection_history_task(site, admission.task_id) is None
     assert ordinary.runtime.collector_guard_drained
 
