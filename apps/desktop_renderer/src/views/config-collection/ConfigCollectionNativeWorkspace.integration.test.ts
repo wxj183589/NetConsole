@@ -70,7 +70,7 @@ it('selects a registered device backup address, runs ordinary native collection 
     NcDataTable:{name:'NcDataTable',props:['data'],emits:['row-click','selection-change'],template:'<div><div v-for="row in data" :key="row.device_id||row.task_id"><button v-if="row.device_id" @click="$emit(\'row-click\',row)">{{row.name}}</button><slot v-else name="cell-actions" :row="row"/></div></div>'},
     ElSelect:{props:['modelValue'],emits:['update:modelValue','change'],template:'<select :value="modelValue" @change="$emit(\'update:modelValue\',$event.target.value);$emit(\'change\')"><slot/></select>'},
     ElOption:{props:['label','value'],template:'<option :value="value">{{label}}</option>'},
-    ElButton:{props:['disabled'],template:'<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>'},
+    ElButton:{props:['disabled'],emits:['click'],template:'<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>'},
     ElInput:true,ElAlert:{props:['title'],template:'<div>{{title}}</div>'},RouterLink:true,
   },directives:{loading:()=>{}}}})
   try{
@@ -78,10 +78,25 @@ it('selects a registered device backup address, runs ordinary native collection 
     expect(wrapper.find('[data-testid="legacy-config"]').exists()).toBe(false)
     setSiteContextMode('v2-product')
     await flushPromises()
+    const devicePanelToggle=wrapper.get('button[aria-controls="config-device-selection"]')
+    expect(devicePanelToggle.attributes('aria-expanded')).toBe('true')
+    expect(wrapper.get('#config-device-selection').attributes('style')).toBeUndefined()
+    await devicePanelToggle.trigger('click')
+    await flushPromises()
+    expect(devicePanelToggle.attributes('aria-expanded')).toBe('false')
+    expect(wrapper.get('#config-device-selection').attributes('style')).toContain('display: none')
+    await wrapper.get('button[aria-controls="config-device-selection"]').trigger('click')
+    expect(wrapper.get('button[aria-controls="config-device-selection"]').attributes('aria-expanded')).toBe('true')
+    expect(wrapper.get('#config-device-selection').attributes('style')).toBeUndefined()
     await wrapper.findAll('button').find(b=>b.text()==='Synthetic switch')!.trigger('click')
     await flushPromises()
     await wrapper.get('[data-testid="config-address"]').setValue('12')
     await flushPromises()
+    await wrapper.get('button[aria-controls="config-device-selection"]').trigger('click')
+    expect(wrapper.get('button[aria-controls="config-device-selection"]').attributes('aria-expanded')).toBe('false')
+    await wrapper.get('button[aria-controls="config-device-selection"]').trigger('click')
+    expect(wrapper.get('button[aria-controls="config-device-selection"]').attributes('aria-expanded')).toBe('true')
+    expect(wrapper.get('[data-testid="config-address"]').element).toHaveProperty('value','12')
     await wrapper.get('[data-testid="config-collect"]').trigger('click')
     await flushPromises()
     expect(m.request).toHaveBeenCalledExactlyOnceWith({operation:'config-snapshot',deviceId:device.device_id,addressId:'12'})
