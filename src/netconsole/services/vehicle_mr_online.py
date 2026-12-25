@@ -58,6 +58,20 @@ ONLINE_POLICY_LABELS = {
 }
 ONLINE_POLICY_VALUES_BY_LABEL = {label: value for value, label in ONLINE_POLICY_LABELS.items()}
 
+# History filters expose the business labels used by the UI. A single "在线"
+# choice includes every persisted online-state variant, while unknown labels
+# continue to use exact matching for forward compatibility.
+HISTORY_STATUS_GROUPS: Mapping[str, frozenset[str]] = MappingProxyType({
+    "在线": frozenset({
+        TRAIN_STATUS_ONLINE,
+        TRAIN_STATUS_DUAL_ONLINE,
+        TRAIN_STATUS_PARTIAL,
+        TRAIN_STATUS_ABNORMAL_SINGLE,
+        TRAIN_STATUS_UNEXPECTED_END,
+    }),
+    "离线": frozenset({TRAIN_STATUS_OFFLINE}),
+})
+
 
 @dataclass(frozen=True)
 class VehicleMrMeshLink:
@@ -1463,7 +1477,11 @@ class VehicleMrOnlineStore:
         if car_end_values:
             clauses.append(f"car_end_label IN ({','.join('?' for _ in car_end_values)})")
             params.extend(sorted(car_end_values))
-        status_values = _filter_values(status)
+        status_values = {
+            expanded
+            for value in _filter_values(status)
+            for expanded in HISTORY_STATUS_GROUPS.get(value, frozenset({value}))
+        }
         if status_values:
             clauses.append(f"status IN ({','.join('?' for _ in status_values)})")
             params.extend(sorted(status_values))

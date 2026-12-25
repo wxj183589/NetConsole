@@ -1190,6 +1190,37 @@ def test_vehicle_mr_store_query_events_filters_by_time_end_status_station_and_ap
     assert [row["event_type"] for row in store.query_events("06车", "2026-06-26 00:00:00", "2026-06-26 03:00:00", status="离线")] == ["offline"]
 
 
+def test_vehicle_mr_store_history_status_labels_expand_online_group_only(tmp_path: Path) -> None:
+    store = VehicleMrOnlineStore(PathResolver(tmp_path), "demo")
+    statuses = [
+        "在线",
+        "双端在线",
+        "单端在线",
+        "异常单端",
+        "非预期端在线",
+        "离线",
+        "待确认",
+    ]
+    with store.connect() as conn:
+        conn.executemany(
+            """
+            INSERT INTO vehicle_mr_train_pass_events (
+                train_id, train_display_name, train_no, car_end_label, event_time,
+                status, station, ap_name, event_type, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                ("列车06", "06车", "06", "TC1", f"2026-06-26 01:0{index}:00", status, "鼓楼站", "AP-A", status, f"2026-06-26 01:0{index}:00")
+                for index, status in enumerate(statuses)
+            ],
+        )
+
+    online = store.query_events("06车", "2026-06-26 00:00:00", "2026-06-26 02:00:00", status="在线")
+    assert [row["status"] for row in online] == statuses[:5]
+    assert [row["status"] for row in store.query_events("06车", "2026-06-26 00:00:00", "2026-06-26 02:00:00", status="离线")] == ["离线"]
+    assert [row["status"] for row in store.query_events("06车", "2026-06-26 00:00:00", "2026-06-26 02:00:00", status="待确认")] == ["待确认"]
+
+
 def test_vehicle_mr_history_export_writes_rows(tmp_path: Path) -> None:
     path = tmp_path / "history.xlsx"
     paths = PathResolver(tmp_path)
