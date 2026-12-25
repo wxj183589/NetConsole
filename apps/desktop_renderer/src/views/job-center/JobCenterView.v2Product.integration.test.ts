@@ -27,7 +27,8 @@ vi.mock('../../platform/runtime', () => ({
   getRuntimeConfig: mocks.getRuntimeConfig,
   downloadBackendResource: mocks.downloadBackendResource,
 }))
-vi.mock('../../api/v2IntegerUnattended', () => ({
+vi.mock('../../api/v2IntegerUnattended', async original => ({
+  ...await original<typeof import('../../api/v2IntegerUnattended')>(),
   getIntegerUnattendedTasks: mocks.getIntegerUnattendedTasks,
   getIntegerUnattendedStatus:mocks.getIntegerUnattendedStatus,
   stopIntegerUnattended: mocks.stopIntegerUnattended,
@@ -995,6 +996,29 @@ describe('JobCenterView V2 product integration', () => {
       expect(wrapper.text()).not.toContain('Task 12')
       expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
     }finally{release?.(snapshot());wrapper.unmount()}
+  })
+
+  it('recovers the exact retained Syslog archive without enabling aggregate stop or admission', async () => {
+    const marker = { run_id: 10, session_id: 11, previous_drain: 'FINALIZATION_FAILED' } as const
+    const failed = { ...snapshot(), state: 'DRAIN_FAILED', terminal_for_launch: true,
+      ground_syslog_terminal_recovery: { ...marker, state: 'RETRY_AVAILABLE' } }
+    const recovered = { ...failed, state: 'DRAINED',
+      ground_syslog_terminal_recovery: { ...marker, state: 'RECOVERED' } }
+    mocks.getIntegerUnattendedStatus.mockResolvedValue(failed)
+    mocks.getIntegerUnattendedTasks.mockResolvedValue(failed)
+    const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': true, 'el-skeleton': true } } })
+    try {
+      await flushPromises()
+      const retry=wrapper.get('[data-testid="v2-task-syslog-terminal-retry"]')
+      mocks.stopIntegerSyslogRun.mockResolvedValueOnce({ drain: 'DRAINED', archive_confirmed: true })
+      mocks.getIntegerUnattendedStatus.mockResolvedValue(recovered)
+      mocks.getIntegerUnattendedTasks.mockResolvedValue(recovered)
+      await retry.trigger('click');await flushPromises()
+      expect(mocks.stopIntegerSyslogRun).toHaveBeenCalledExactlyOnceWith(scope,'10','11')
+      expect(wrapper.text()).toContain('上次 Syslog 归档失败，本次复核已确认。')
+      expect(wrapper.get('[data-testid="v2-task-stop"]').attributes('disabled')).toBeDefined()
+      expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
   })
 
   it('stops through the trusted V2 drain contract without falling back to legacy tasks', async () => {

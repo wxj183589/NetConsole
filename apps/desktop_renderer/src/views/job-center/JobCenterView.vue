@@ -18,7 +18,7 @@ import type { TaskItem, TaskSummary } from '../../types/task'
 import { taskStatusLabel } from '../../utils/taskStatus'
 import { formatTaskDateTime } from '../../utils/dateTime'
 import { cancelDeviceTaskSchedule, deviceMaintenanceTask, listDeviceTaskSchedules, deviceTaskLabels, type DeviceTaskKind, type DeviceTaskSchedule } from '../../api/deviceOperations'
-import { getIntegerUnattendedTasks, getIntegerUnattendedStatus, stopIntegerUnattended, cancelIntegerFiniteTask, stopIntegerHeartbeatWindow, stopIntegerSyslogRun, type IntegerUnattendedTasks, type IntegerUnattendedStatus, type UnattendedOwner } from '../../api/v2IntegerUnattended'
+import { getIntegerUnattendedTasks, getIntegerUnattendedStatus, isExactGroundSyslogTerminalRecovery, stopIntegerUnattended, cancelIntegerFiniteTask, stopIntegerHeartbeatWindow, stopIntegerSyslogRun, type IntegerUnattendedTasks, type IntegerUnattendedStatus, type UnattendedOwner } from '../../api/v2IntegerUnattended'
 import { stopOpticalBatch } from '../../api/v2OpticalBatch'
 import { getIntegerRuntimeReady, type IntegerRuntimeReady } from '../../api/v2IntegerCatalog'
 import { downloadBackendResource } from '../../platform/runtime'
@@ -399,13 +399,15 @@ function applyV2StopReceipt(status:IntegerUnattendedStatus):boolean {
   if(!v2ScopeMatches()||String(status.site_id)!==String(v2Scope!.siteId)||status.launch_id!==v2Scope!.launchId
     ||!status.terminal_for_launch||!['DRAIN_PENDING','DRAINED','DRAIN_FAILED'].includes(status.state))return false
   const previous=v2StopReceipt.value
-  if(previous&&['DRAINED','DRAIN_FAILED'].includes(previous.state)&&status.state!==previous.state)return false
+  if(previous&&['DRAINED','DRAIN_FAILED'].includes(previous.state)&&status.state!==previous.state
+    &&!isExactGroundSyslogTerminalRecovery(previous,status))return false
   v2StopReceipt.value=status
   return true
 }
 async function refreshV2StopStatus():Promise<void>{
   if(v2PriorLaunchCloseProofMissing.value||(!v2StopRequested.value&&v2Snapshot.value)||v2Stopping.value||v2StatusReading.value||!v2ScopeMatches()
-    ||['DRAINED','DRAIN_FAILED'].includes(v2StopReceipt.value?.state||''))return
+    ||v2StopReceipt.value?.state==='DRAINED'
+    ||v2StopReceipt.value?.state==='DRAIN_FAILED'&&v2StopReceipt.value.ground_syslog_terminal_recovery?.state!=='RETRY_AVAILABLE')return
   const scope={...v2Scope!},version=++v2StatusVersion
   v2StatusReading.value=true
   try{
@@ -539,6 +541,26 @@ async function stopV2HeartbeatWindow(selected?:{run_id:string|number|null}):Prom
 }
 const v2SyslogRun=computed(()=>v2Snapshot.value?.other_runs.find(run=>run.owner==='syslog'&&run.individual_stop_available&&run.run_id!==null&&run.session_id!==null))
 const v2SyslogStopping=ref(false)
+async function retryV2SyslogTerminalArchive():Promise<void>{
+  const failed=v2StopReceipt.value
+  const run=failed?.ground_syslog_terminal_recovery
+  if(failed?.state!=='DRAIN_FAILED'||run?.state!=='RETRY_AVAILABLE'||!v2ScopeReady()||v2SyslogStopping.value)return
+  const scope={...v2Scope!}
+  const current=()=>v2ScopeMatches()&&scope.siteId===v2Scope!.siteId&&scope.launchId===v2Scope!.launchId
+  v2SyslogStopping.value=true
+  v2Error.value=''
+  try{
+    const result=await stopIntegerSyslogRun(scope,String(run.run_id),String(run.session_id))
+    if(!current())return
+    if(!result.archive_confirmed)throw new Error('Syslog 归档仍未确认。')
+    const status=await getIntegerUnattendedStatus(scope)
+    if(!current())return
+    if(!isExactGroundSyslogTerminalRecovery(failed,status)||!applyV2StopReceipt(status))throw new Error('Syslog 归档恢复回执未确认。')
+    ElMessage.success('已重新核验该次 Syslog 归档。')
+    void refreshV2Tasks()
+  }catch(cause){if(current())v2Error.value=apiErrorDetail(cause).message||'Syslog 归档仍未确认。'}
+  finally{v2SyslogStopping.value=false}
+}
 async function stopV2SyslogRun():Promise<void>{
   const run=v2SyslogRun.value
   if(!run||run.run_id===null||run.session_id===null||!v2ScopeReady()||v2SyslogStopping.value)return
@@ -819,6 +841,8 @@ function residentProgressLabel(task: TaskItem): string {
             <div class="job-toolbar-actions">
               <el-button :icon="Refresh" :loading="v2Loading" data-testid="v2-task-refresh" @click="refreshV2Tasks">刷新</el-button>
               <el-button v-if="!v2PriorLaunchCloseProofMissing" type="danger" :loading="v2Stopping" :disabled="!v2CanStop" data-testid="v2-task-stop" @click="stopV2Tasks">{{v2NativeStatus?.state==='DRAIN_PENDING'?'继续确认排空':v2StopRequested&&!v2StopReceipt?'重试停止确认':'停止并排空'}}</el-button>
+              <el-button v-if="v2StopReceipt?.ground_syslog_terminal_recovery?.state==='RETRY_AVAILABLE'" :loading="v2SyslogStopping" data-testid="v2-task-syslog-terminal-retry" @click="retryV2SyslogTerminalArchive">重新核验本次 Syslog 归档</el-button>
+              <span v-if="v2StopReceipt?.ground_syslog_terminal_recovery?.state==='RECOVERED'">上次 Syslog 归档失败，本次复核已确认。</span>
             </div>
           </div>
           <el-alert v-if="v2Error" :title="v2Error" type="warning" :closable="false" show-icon />

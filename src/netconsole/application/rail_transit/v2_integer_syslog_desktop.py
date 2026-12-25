@@ -565,6 +565,13 @@ class IntegerSyslogDesktopRuntime:
         """Positive resource-release evidence, distinct from a clean Raw seal."""
         return self._shutdown_resources_released
 
+    @property
+    def exact_finalization_retry_available(self) -> bool:
+        with self._lock:
+            native = self._native
+            return (self._shutdown_resources_released and native is not None and native.stop_failed
+                    and native._pending_promotion is not None)
+
     def desktop_stop_status(self) -> dict[str, object]:
         """Current release and same-owner recovery for the typed Raw/Facts adapter."""
         with self._lock:

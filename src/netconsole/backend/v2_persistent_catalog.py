@@ -2622,8 +2622,15 @@ def open_v2_persistent_catalog(
 
         shutdown_lock = Lock()
         shutdown_result: str | None = None
+        # (original application, original scope, exact archive confirmed).
+        # Keep the initial terminal failure as the diagnostic record.
+        ground_syslog_terminal_recovery = None
         drain_observations: dict[str, str] = {}
         shutdown_error = "Collector owner exit remains unconfirmed"
+
+        def terminal_result():
+            recovery = ground_syslog_terminal_recovery
+            return "closed" if recovery is not None and recovery[2] else shutdown_result
 
         def drain_confirmed(probe):
             try:
@@ -2637,8 +2644,9 @@ def open_v2_persistent_catalog(
             """Shared terminal drain; never restart or release an unconfirmed owner."""
             nonlocal shutdown_result, shutdown_error
             nonlocal ground_syslog_archive_confirmed
+            nonlocal ground_syslog_terminal_recovery
             if shutdown_result is not None:
-                return shutdown_result
+                return terminal_result()
             signal_failures = request_shutdown()
             ping_closed = False
             if quick_ping_lock.acquire(blocking=False):
@@ -2652,6 +2660,7 @@ def open_v2_persistent_catalog(
 
             syslog_closed = False
             syslog_released = False
+            retryable_ground_syslog = None
             if syslog_lock.acquire(blocking=False):
                 try:
                     if syslog_application is None:
@@ -2672,6 +2681,8 @@ def open_v2_persistent_catalog(
                             syslog_released = syslog_application.shutdown_resources_released
                         if ground_run and syslog_closed and syslog_released:
                             ground_syslog_archive_confirmed = ground_syslog_scope
+                        if ground_run and not syslog_closed and syslog_released and syslog_application.exact_finalization_retry_available:
+                            retryable_ground_syslog = (*ground_syslog_scope, False)
                 finally:
                     syslog_lock.release()
             heartbeat_closed = (drain_confirmed(heartbeat_owner.close) and not runtime_heartbeat_request.locked()
@@ -2751,6 +2762,7 @@ def open_v2_persistent_catalog(
             if not config_closed or not ac_mesh_closed or not mr_mesh_closed or not ping_closed or not (syslog_closed or syslog_released) or not heartbeat_closed or not optical_closed or not switch_closed or not switch_port_closed or not ac_resource_closed:
                 return "pending"
             unattended_cycles.confirm_local_stop()
+            ground_syslog_terminal_recovery = retryable_ground_syslog
             shutdown_result = "closed" if syslog_closed else "failed"
             return shutdown_result
 
@@ -2879,9 +2891,22 @@ def open_v2_persistent_catalog(
                 switch_state=runtime_mesh_state(runtime_mr_switch,None,"MR_MESH_SWITCH_HISTORY",None)
                 if switch_state in {"DRAIN_UNCONFIRMED","BUSY","QUEUED"} or states["mr_mesh_link"]=="NOT_STARTED":
                     states["mr_mesh_link"]=switch_state
-            stopping = quick_ping_stopping.is_set()
             result = shutdown_result
+            recovery = ground_syslog_terminal_recovery if result == "failed" else None
+            if recovery is not None and recovery[2]:
+                result = "closed"
+            stopping = result is not None or quick_ping_stopping.is_set()
             observations = dict(drain_observations)
+            recovery_receipt = None
+            if recovery is not None:
+                _, run, recovered = recovery
+                recovery_receipt = {"run_id": encode_id(run.run_id), "session_id": encode_id(run.session_id),
+                                    "state": "RECOVERED" if recovered else "RETRY_AVAILABLE",
+                                    "previous_drain": "FINALIZATION_FAILED"}
+                if recovered:
+                    observations["syslog"] = "DRAINED"
+                    ground_listener = {"run_id": encode_id(run.run_id), "session_id": encode_id(run.session_id),
+                                       "state": "ARCHIVED"}
             if not stopping and syslog_drain is not None:
                 observations["syslog"] = syslog_drain
             configured_count = sum(configured.values())
@@ -2916,6 +2941,7 @@ def open_v2_persistent_catalog(
                 **({"ground_syslog_run": ground_listener} if ground_listener is not None
                     and (state == "OPEN" or (state == "DRAINED" and ground_listener["state"] == "ARCHIVED"))
                     and not aggregate_pending and not cycle_status["active"] and not cycle_status["local_stop_pending"] else {}),
+                **({"ground_syslog_terminal_recovery": recovery_receipt} if recovery_receipt is not None else {}),
                 "availability": (
                     "EMPTY" if configured_count == 0 else
                     "PARTIAL" if configured_count < len(configured) else "ALL_CONFIGURED"
@@ -2998,6 +3024,7 @@ def open_v2_persistent_catalog(
         @app.post("/api/v2/integer/unattended/syslog-runs/{run_id}/stop")
         def stop_unattended_syslog_run(request: Request,response: Response,run_id: str,site_id: str,launch_id: str,session_id: str):
             nonlocal ground_syslog_archive_confirmed,ground_syslog_stop_requested
+            nonlocal ground_syslog_terminal_recovery
             response.headers.update(_NO_STORE)
             if getattr(request.state,"desktop_session_authenticated",False) is not True:
                 raise HTTPException(401,"desktop session required",headers=_NO_STORE)
@@ -3014,7 +3041,8 @@ def open_v2_persistent_catalog(
                 selected,session=require_id(int(run_id)),require_id(int(session_id))
             except ValueError:
                 raise HTTPException(400,"invalid Syslog run identity",headers=_NO_STORE) from None
-            with syslog_lock:
+            # Serialize exact retry with terminal drain's proof of all other owners.
+            with shutdown_lock, syslog_lock:
                 application=syslog_application
                 raw_scope=application.current_scope if type(application) is ProductRuntimeSyslog else None
                 if raw_scope is None or (raw_scope.run_id,raw_scope.session_id)!=(selected,session):
@@ -3027,6 +3055,8 @@ def open_v2_persistent_catalog(
                 drain="DRAINED" if sealed and released else "DRAIN_FAILED" if released else "DRAIN_PENDING"
                 if drain=="DRAINED" and ground_syslog_scope==(application,raw_scope):
                     ground_syslog_archive_confirmed=ground_syslog_scope
+                    if ground_syslog_terminal_recovery == (application, raw_scope, False):
+                        ground_syslog_terminal_recovery = (application, raw_scope, True)
                 result={"site_id":encode_id(site.site_id),"launch_id":launch_id,"run_id":encode_id(selected),
                         "session_id":encode_id(session),"drain":drain,"archive_confirmed":sealed and released}
             response.status_code=200 if drain=="DRAINED" else 202 if drain=="DRAIN_PENDING" else 503
@@ -3851,7 +3881,7 @@ def open_v2_persistent_catalog(
                 # Private Host-only snapshot after the real collector drain.
                 # A writer updates its receipt only after all native generation
                 # publications have independently read back successfully.
-                if shutdown_result != "closed" or not write_session.is_available(site.active):
+                if terminal_result() != "closed" or not write_session.is_available(site.active):
                     return None
                 return write_session.receipt if write_session.receipt != catalog_write_owner.receipt else None
 
@@ -3859,7 +3889,7 @@ def open_v2_persistent_catalog(
         elif runtime_metadata is not None:
             original_runtime_receipt = runtime_metadata.static_receipt
             def capture_runtime_catalog_successor():
-                if shutdown_result != "closed":
+                if terminal_result() != "closed":
                     return None
                 with runtime_metadata.hold_site():
                     return runtime_metadata.static_receipt if runtime_metadata.static_receipt != original_runtime_receipt else None

@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import {
   getIntegerUnattendedStatus, startIntegerUnattended, stopIntegerUnattended, getIntegerUnattendedTasks, getIntegerSavedUnattendedPlan, saveIntegerUnattendedPlan, cancelIntegerFiniteTask, stopIntegerHeartbeatWindow, stopIntegerSyslogRun, type IntegerUnattendedStatus,
 } from './v2IntegerUnattended'
+import { isExactGroundSyslogTerminalRecovery } from './v2IntegerUnattended'
 
 const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
 const absent = { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' } as const
@@ -73,6 +74,36 @@ it('accepts a verified archive after terminal drain while keeping old responses 
   await expect(getIntegerUnattendedStatus(scope)).rejects.toThrow('本计划 Syslog')
   await expect(getIntegerUnattendedStatus(scope)).rejects.toThrow('本计划 Syslog')
   await expect(getIntegerUnattendedStatus(scope)).rejects.toThrow('本计划 Syslog')
+})
+
+it('allows recovery only for the witnessed launch and exact Syslog run and session', async () => {
+  const marker = { run_id: 13, session_id: 14, previous_drain: 'FINALIZATION_FAILED' } as const
+  const failed: IntegerUnattendedStatus = {
+    ...ready, state: 'DRAIN_FAILED', terminal_for_launch: true,
+    owners: { ...ready.owners, syslog: { configured: true, state: 'UNAVAILABLE', drain: 'FINALIZATION_FAILED' } },
+    ground_syslog_terminal_recovery: { ...marker, state: 'RETRY_AVAILABLE' },
+  }
+  const recovered: IntegerUnattendedStatus = {
+    ...failed, state: 'DRAINED',
+    owners: { ...ready.owners, syslog: { configured: true, state: 'STOPPED', drain: 'DRAINED' } },
+    ground_syslog_run: { run_id: 13, session_id: 14, state: 'ARCHIVED' },
+    ground_syslog_terminal_recovery: { ...marker, state: 'RECOVERED' },
+  }
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce(json(failed))
+    .mockResolvedValueOnce(json(recovered))
+    .mockResolvedValueOnce(json({ ...recovered, ground_syslog_run: { ...recovered.ground_syslog_run, session_id: 15 } }))
+    .mockResolvedValueOnce(json({ ...failed, owners: { ...failed.owners, heartbeat: { configured: true, state: 'RUNNING', drain: 'UNCONFIRMED' } } }))
+    .mockResolvedValueOnce(json({ ...recovered, launch_id: 'b'.repeat(32) }))
+  vi.stubGlobal('fetch', fetchMock)
+  expect(isExactGroundSyslogTerminalRecovery(await getIntegerUnattendedStatus(scope), await getIntegerUnattendedStatus(scope))).toBe(true)
+  await expect(getIntegerUnattendedStatus(scope)).rejects.toThrow('本计划 Syslog')
+  await expect(getIntegerUnattendedStatus(scope)).rejects.toThrow('本计划 Syslog')
+  await expect(getIntegerUnattendedStatus(scope)).rejects.toThrow('Host')
+  expect(isExactGroundSyslogTerminalRecovery(failed, { ...recovered, ground_syslog_terminal_recovery: undefined })).toBe(false)
+  expect(isExactGroundSyslogTerminalRecovery(failed, { ...recovered, launch_id: 'b'.repeat(32) })).toBe(false)
+  expect(isExactGroundSyslogTerminalRecovery(failed, { ...recovered, ground_syslog_terminal_recovery: { ...marker, state: 'RECOVERED', session_id: 15 } })).toBe(false)
+  expect(isExactGroundSyslogTerminalRecovery(recovered, failed)).toBe(false)
 })
 
 it('does not issue malformed identities or a newline-suffixed launch', async () => {

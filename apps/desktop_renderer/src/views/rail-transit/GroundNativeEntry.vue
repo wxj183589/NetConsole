@@ -11,7 +11,7 @@ import { provideGroundContext } from './useGroundUnattended'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { ApiRequestError } from '../../api/client'
-import { getIntegerUnattendedStatus, getIntegerUnattendedTasks, stopIntegerUnattended, stopIntegerUnattendedFinitePlan, stopIntegerSyslogRun } from '../../api/v2IntegerUnattended'
+import { getIntegerUnattendedStatus, getIntegerUnattendedTasks, isExactGroundSyslogTerminalRecovery, stopIntegerUnattended, stopIntegerUnattendedFinitePlan, stopIntegerSyslogRun } from '../../api/v2IntegerUnattended'
 import type { IntegerUnattendedStatus, IntegerUnattendedTasks, UnattendedOwner } from '../../api/v2IntegerUnattended'
 
 const props = defineProps<{ initialTab?: string }>()
@@ -75,7 +75,8 @@ function applyUnattendedStatus(status: IntegerUnattendedStatus): void {
   // let a delayed read erase the Host's terminal-for-launch acknowledgement.
   const previous = unattendedStatus.value
   if (previous?.terminal_for_launch && (!status.terminal_for_launch
-    || (previous.state === 'DRAINED' || previous.state === 'DRAIN_FAILED') && previous.state !== status.state)) {
+    || (previous.state === 'DRAINED' || previous.state === 'DRAIN_FAILED') && previous.state !== status.state
+      && !isExactGroundSyslogTerminalRecovery(previous, status))) {
     throw new Error('Host 无人值守终止状态不一致，未确认当前状态')
   }
   unattendedStatus.value = status
@@ -180,17 +181,21 @@ async function stopFinitePlan():Promise<void> {
     if(request===unattendedRequest){unattendedRequest=undefined;unattendedBusy.value='';void refreshUnattended(true)}
   }
 }
-async function stopGroundSyslog():Promise<void> {
-  const scope=unattendedScope(),current=unattendedStatus.value?.ground_syslog_run
-  if(!scope||!current||current.state==='ARCHIVED'||unattendedBusy.value==='stop')return
+async function stopGroundSyslog(retryTerminal = false):Promise<void> {
+  const scope=unattendedScope(),status=unattendedStatus.value
+  const current=status?.ground_syslog_run
+  const recovery=status?.ground_syslog_terminal_recovery
+  const target=retryTerminal ? (status?.state==='DRAIN_FAILED' && recovery?.state==='RETRY_AVAILABLE' ? recovery : undefined)
+    : (current?.state!=='ARCHIVED' ? current : undefined)
+  if(!scope||!target||unattendedBusy.value==='stop')return
   unattendedRequest?.abort()
   cancelUnattendedTaskRead()
   const request=unattendedRequest=new AbortController()
   unattendedBusy.value='stop';unattendedError.value=''
   try{
-    const result=await stopIntegerSyslogRun(scope,String(current.run_id),String(current.session_id),request.signal)
+    const result=await stopIntegerSyslogRun(scope,String(target.run_id),String(target.session_id),request.signal)
     if(!currentUnattendedRequest(scope,request))return
-    if(result.archive_confirmed && unattendedStatus.value?.ground_syslog_run===current)
+    if(result.archive_confirmed && !retryTerminal && current && unattendedStatus.value?.ground_syslog_run===current)
       unattendedStatus.value={...unattendedStatus.value,ground_syslog_run:{...current,state:'ARCHIVED'}}
     else if(!result.archive_confirmed)unattendedError.value='该 Syslog 仍在排空或归档尚未确认，请继续核对。'
   }catch{
@@ -372,6 +377,9 @@ async function changeTab(tab: string | number) {
       <button type="button" :disabled="!unattendedCanStop" data-testid="v2-unattended-stop" @click="stopUnattended">{{ unattendedStatus?.state === 'DRAIN_PENDING' ? '继续确认排空' : !unattendedStatus&&stopRequestedForCurrentScope ? '重试停止确认' : '停止本局点全部采集并排空' }}</button>
       <span v-if="unattendedStatus?.state === 'DRAIN_PENDING'">已提交停止，仍有所有者排空未确认；请继续确认。</span>
       <span v-if="unattendedStatus?.state === 'DRAIN_FAILED'">排空或持久化终态未确认成功；不可重新启动此运行。</span>
+      <button v-if="unattendedStatus?.ground_syslog_terminal_recovery?.state==='RETRY_AVAILABLE'" type="button"
+        :disabled="unattendedBusy!==''" data-testid="v2-ground-syslog-terminal-retry" @click="stopGroundSyslog(true)">重新核验本次 Syslog 归档</button>
+      <span v-if="unattendedStatus?.ground_syslog_terminal_recovery?.state==='RECOVERED'">上次 Syslog 归档失败，本次复核已确认。</span>
       <span v-if="unattendedStatus?.state === 'DRAINED'" data-testid="v2-reopen-current-site-hint">全部采集已排空。如需再次采集，请在“局点 → 重新打开当前局点（已停止采集）”执行；原数据会保留。</span>
 
       <button type="button" data-testid="v2-unattended-open-replay" @click="openHistoryReplay">打开 History / Raw 回放</button>
@@ -398,7 +406,7 @@ async function changeTab(tab: string | number) {
       <span v-if="unattendedStatus.ground_syslog_run.state==='ARCHIVED'">已停止并确认归档</span>
       <span v-else-if="unattendedStatus.ground_syslog_run.state==='UNCONFIRMED'">原始数据归档尚未确认</span>
       <button v-if="unattendedStatus.ground_syslog_run.state!=='ARCHIVED'" type="button" :disabled="unattendedBusy==='stop'"
-        data-testid="v2-ground-syslog-stop" @click="stopGroundSyslog">{{unattendedStatus.ground_syslog_run.state==='UNCONFIRMED'?'继续确认本计划 Syslog 归档':'停止本计划 Syslog 并归档'}}</button>
+        data-testid="v2-ground-syslog-stop" @click="stopGroundSyslog()">{{unattendedStatus.ground_syslog_run.state==='UNCONFIRMED'?'继续确认本计划 Syslog 归档':'停止本计划 Syslog 并归档'}}</button>
     </div>
     <div v-if="unattendedStatus?.heartbeat_batch?.items.length" class="v2-unattended-history" data-testid="v2-heartbeat-batch">
       <strong>Heartbeat 当前轮各管理地址</strong>

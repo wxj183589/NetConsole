@@ -124,6 +124,12 @@ class ProductRuntimeSyslog:
         return self._held is None and (self._owner is None or self._owner.shutdown_resources_released)
 
     @property
+    def exact_finalization_retry_available(self):
+        with self._lock:
+            return (self._held is None and self._owner is not None
+                    and self._owner.exact_finalization_retry_available)
+
+    @property
     def runtime_admission(self):
         return not self._stopping.is_set() and self._held is None and self._runtime.local_source_state() == "READY"
 

@@ -21,6 +21,7 @@ const runtime = vi.hoisted(() => ({
   stopGate: undefined as Promise<void> | undefined,
   finiteStopCalls:[] as number[],
   groundSyslog:undefined as {run_id:number;session_id:number;state:string}|undefined,
+  groundSyslogTerminalRecovery: false,
   groundSyslogStops:0,
   syslogStopRelease: undefined as boolean | null | undefined,
   syslogStopFailed: false,
@@ -103,6 +104,9 @@ function aggregateSnapshot() {
     ...(runtime.groundSyslog && (state === 'OPEN' || drained)
       ? { ground_syslog_run: drained ? { ...runtime.groundSyslog, state: 'ARCHIVED' } : runtime.groundSyslog }
       : {}),
+    ...(runtime.groundSyslogTerminalRecovery && (failed || drained) ? { ground_syslog_terminal_recovery: {
+      run_id: 10, session_id: 11, previous_drain: 'FINALIZATION_FAILED', state: drained ? 'RECOVERED' : 'RETRY_AVAILABLE',
+    } } : {}),
     ...(runtime.heartbeatBatch ? {heartbeat_batch:runtime.heartbeatBatch} : {}),
     ...(runtime.liveTargets ? {live_targets:runtime.liveTargets} : {}),
     ...(runtime.reservedOwners ? {aggregate_reserved_owners:runtime.reservedOwners} : {}),
@@ -151,6 +155,11 @@ function installTransport() {
     if(path==='unattended/syslog-runs/10/stop'){
       expect(url.searchParams.get('session_id')).toBe('11')
       runtime.groundSyslogStops++
+      if(runtime.groundSyslogTerminalRecovery){
+        runtime.drainState='DRAINED'
+        runtime.groundSyslog={run_id:10,session_id:11,state:'ARCHIVED'}
+        return response({...binding,run_id:10,session_id:11,drain:'DRAINED',archive_confirmed:true})
+      }
       const pending=runtime.groundSyslogStops===1
       runtime.groundSyslog={run_id:10,session_id:11,state:pending?'UNCONFIRMED':'ARCHIVED'}
       return response({...binding,run_id:10,session_id:11,drain:pending?'DRAIN_PENDING':'DRAINED',archive_confirmed:!pending},pending?202:200)
@@ -318,6 +327,7 @@ beforeEach(() => {
   runtime.requests.length = 0
   runtime.taskRuns = []
   runtime.statusError = 0; runtime.wrongStatusLaunch = false
+  runtime.groundSyslogTerminalRecovery = false
   runtime.drainState = 'OPEN'; runtime.stopResults = []; runtime.stopGate = undefined; runtime.failTasks = false;runtime.taskGate=undefined;runtime.failStatus=false;runtime.loseStopResponse=false; runtime.failCatalog=false;runtime.failListener=false;runtime.catalogGate=undefined;runtime.batchMode=false
   runtime.finiteStopCalls=[];runtime.groundSyslog=undefined;runtime.groundSyslogStops=0;runtime.aggregateAvailable=false;runtime.aggregateRequestPending=false;runtime.planBody=undefined;runtime.startGate=undefined;runtime.cycle=undefined;runtime.ownerStates={};runtime.resourceAction=undefined;runtime.heartbeatBatch=undefined;runtime.liveTargets=undefined;runtime.reservedOwners=undefined;runtime.heartbeatReady=false;runtime.heartbeatStartBody=undefined;runtime.planCapability=false;runtime.savedPlan=undefined;runtime.savedPutBody=undefined;runtime.syslogStartResult="PARTIAL"
   runtime.syslogStopRelease = undefined; runtime.syslogStopFailed = false
@@ -952,6 +962,30 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       expect(wrapper.text()).not.toContain('V2 无人值守：已停止')
       expect(stop.attributes('disabled')).toBeDefined()
       expect(wrapper.get('[data-testid="mature-syslog-start"]').attributes('disabled')).toBeDefined()
+      assertNoLegacy()
+    } finally { wrapper.unmount() }
+  })
+
+  it('explicitly retries only the failed exact archive and keeps terminal admission closed', async () => {
+    runtime.groundSyslogTerminalRecovery = true
+    runtime.drainState = 'DRAIN_FAILED'
+    const wrapper = await openPage('syslog')
+    const retry = '[data-testid="v2-ground-syslog-terminal-retry"]'
+    try {
+      await vi.waitFor(() => expect(wrapper.find(retry).exists()).toBe(true))
+      expect(wrapper.get('[data-testid="v2-unattended-stop"]').attributes('disabled')).toBeDefined()
+      await wrapper.get(retry).trigger('click')
+      await vi.waitFor(() => expect(wrapper.text()).toContain('上次 Syslog 归档失败，本次复核已确认。'))
+      expect(wrapper.find(retry).exists()).toBe(false)
+      expect(wrapper.get('[data-testid="v2-ground-syslog-run"]').text()).toContain('已停止并确认归档')
+      expect(wrapper.get('[data-testid="mature-syslog-start"]').attributes('disabled')).toBeDefined()
+      expect(runtime.groundSyslogStops).toBe(1)
+      expect(countPath('/unattended/stop')).toBe(0)
+      runtime.drainState = 'DRAIN_FAILED'
+      await wrapper.findAll('button').find(button => button.text() === '刷新统一状态')!.trigger('click')
+      await vi.waitFor(() => expect(wrapper.text()).toContain('Host 无人值守终止状态不一致'))
+      expect(wrapper.find(retry).exists()).toBe(false)
+      expect(wrapper.text()).toContain('已停止并确认归档')
       assertNoLegacy()
     } finally { wrapper.unmount() }
   })

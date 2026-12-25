@@ -1535,9 +1535,9 @@ def test_enrolled_restart_finalizes_only_verified_committed_syslog_facts(monkeyp
     assert {path.name:path.read_bytes() for path in old_run.iterdir()}==original
 
 
-@pytest.mark.parametrize("failure", ["earlier_group", "final_group", "after_commit"])
+@pytest.mark.parametrize("failure", ["earlier_group", "final_group", "after_commit", "aggregate_final_group", "aggregate_earlier_group", "aggregate_independent"])
 def test_runtime_syslog_retries_only_exact_final_group(monkeypatch, tmp_path, enrolled, failure):  # noqa: F811
-    from contextlib import nullcontext
+    from contextlib import ExitStack, contextmanager
 
     from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
     from netconsole.backend import v2_product_runtime_syslog_history as replay
@@ -1560,8 +1560,9 @@ def test_runtime_syslog_retries_only_exact_final_group(monkeypatch, tmp_path, en
     endpoint = "/api/v2/integer/syslog"
     scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
     config = SyslogListenerConfig("127.0.0.1", _port(), True, True)
-    fails_early = failure == "earlier_group"
-    close_expectation = pytest.raises(RuntimeError, match="Syslog owner drain remains unconfirmed") if fails_early else nullcontext()
+    fails_early = failure in {"earlier_group", "aggregate_earlier_group"}
+    aggregate_recovery = failure.startswith("aggregate_")
+    independent = failure == "aggregate_independent"
     promote = desktop._NativeRunHandoff._promote_collection_group
 
     def fail_promotion(owner, entries):
@@ -1572,16 +1573,50 @@ def test_runtime_syslog_retries_only_exact_final_group(monkeypatch, tmp_path, en
             promote(owner, entries)
         raise OSError("injected collection group promotion failure")
 
-    with close_expectation, catalog.open_v2_persistent_catalog(
-        owned.enrollment, session_token=token, launch_id=owned.launch_id, runtime_admission=owned,
-        live_static_enrollment=owned.live_static_enrollment,
-    ) as app, TestClient(app) as client:
+    @contextmanager
+    def open_catalog():
+        lifecycle = ExitStack()
+        app = lifecycle.enter_context(catalog.open_v2_persistent_catalog(
+            owned.enrollment, session_token=token, launch_id=owned.launch_id, runtime_admission=owned,
+            live_static_enrollment=owned.live_static_enrollment,
+        ))
+        shutdown_error = None
+        try:
+            yield app
+        finally:
+            try:
+                lifecycle.close()
+            except RuntimeError as error:
+                shutdown_error = str(error)
+        assert shutdown_error == ("Syslog owner drain remains unconfirmed" if fails_early or independent else None)
+
+    with open_catalog() as app, TestClient(app) as client:
         assert client.post("/api/v2/integer/runtime/local-source", params=scope, headers=headers,
                            json={"device_id": "11", "address_id": "22"}).status_code == 200
         revision = client.get(endpoint + "/config", params=scope, headers=headers).json()["saved_listener"]["revision"]
-        assert client.put(endpoint + "/config", params=scope, headers=headers,
-                          json={**config.as_settings(), "expected_revision": revision}).status_code == 200
-        assert client.post(endpoint + "/reopen", params=scope, headers=headers).status_code == 200
+        saved = client.put(endpoint + "/config", params=scope, headers=headers,
+                           json={**config.as_settings(), "expected_revision": revision})
+        assert saved.status_code == 200
+        aggregate_endpoint = "/api/v2/integer/unattended"
+        if aggregate_recovery:
+            selection = {"quick_ping_targets": [], "heartbeat_targets": [], "syslog": True,
+                         "syslog_revision": saved.json()["saved_listener"]["revision"]}
+            if independent:
+                assert client.post(endpoint + "/reopen", params=scope, headers=headers).status_code == 200
+                tasks = client.get(aggregate_endpoint + "/tasks", params=scope, headers=headers).json()
+                run_info, = (run for run in tasks["other_runs"] if run["owner"] == "syslog")
+                ground_run = {key: run_info[key] for key in ("run_id", "session_id")}
+            else:
+                started = client.post(aggregate_endpoint + "/start", params=scope, headers=headers, json=selection)
+                assert started.status_code == 202, started.text
+                ground_run = started.json()["ground_syslog_run"]
+            retry_endpoint = aggregate_endpoint + f"/syslog-runs/{ground_run['run_id']}/stop"
+            retry_scope = {**scope, "session_id": ground_run["session_id"]}
+            first_stop_endpoint = aggregate_endpoint + "/stop"
+        else:
+            assert client.post(endpoint + "/reopen", params=scope, headers=headers).status_code == 200
+            retry_endpoint = first_stop_endpoint = endpoint + "/stop"
+            retry_scope = scope
 
         def sealed():
             return client.get(endpoint + "/status", params=scope, headers=headers).json()["storage"]["sealed_records"]
@@ -1593,14 +1628,33 @@ def test_runtime_syslog_retries_only_exact_final_group(monkeypatch, tmp_path, en
 
         with monkeypatch.context() as interruption:
             interruption.setattr(desktop._NativeRunHandoff, "_promote_collection_group", fail_promotion)
-            assert client.post(endpoint + "/stop", params=scope, headers=headers).status_code == 503
+            if aggregate_recovery:
+                # Another owner without drain proof must prevent a terminal retry receipt.
+                with monkeypatch.context() as pending_owner:
+                    pending_owner.setattr(catalog.ProductQuickPingBatch, "shutdown_drained", lambda _: False)
+                    pending_stop = client.post(first_stop_endpoint, params=scope, headers=headers)
+                    assert pending_stop.status_code == 202, pending_stop.text
+                    assert "ground_syslog_terminal_recovery" not in pending_stop.json()
+            failed_stop = client.post(first_stop_endpoint, params=scope, headers=headers)
+            assert failed_stop.status_code == 503, failed_stop.text
+            if aggregate_recovery:
+                assert failed_stop.json()["state"] == "DRAIN_FAILED" and failed_stop.json()["terminal_for_launch"]
+                assert failed_stop.json()["owners"]["syslog"]["drain"] == "FINALIZATION_FAILED"
+                if fails_early or independent:
+                    assert "ground_syslog_terminal_recovery" not in failed_stop.json()
+                else:
+                    retry_receipt = {"run_id": ground_run["run_id"], "session_id": ground_run["session_id"],
+                                     "state": "RETRY_AVAILABLE", "previous_drain": "FINALIZATION_FAILED"}
+                    assert client.post(retry_endpoint, params={**retry_scope, "session_id": str(int(ground_run["session_id"]) + 1)},
+                                       headers=headers).status_code == 403
+                    assert client.post(retry_endpoint, params={**retry_scope, "launch_id": "b" * 32}, headers=headers).status_code == 409
         assert owned.collector_guard_drained
         run, = (leaf / "raw" / "syslog").glob("run-*")
         raw_before = {path.name: path.read_bytes() for path in run.iterdir()}
         old_rows, before = runtime_syslog_finalization_rows(leaf)
         if fails_early:
             assert len(old_rows) == 2 and [row[0] for row in before] == ["RAW_ONLY"] * 4
-            assert client.post(endpoint + "/stop", params=scope, headers=headers).status_code == 503
+            assert client.post(retry_endpoint, params=retry_scope, headers=headers).status_code == 503
             assert runtime_syslog_finalization_rows(leaf) == (old_rows, before)
         else:
             assert len(old_rows) == 4 and [row[0] for row in before] == (
@@ -1617,22 +1671,47 @@ def test_runtime_syslog_retries_only_exact_final_group(monkeypatch, tmp_path, en
                     else:
                         value["chain_sha256"] = "f" * 64
                     proof.write_bytes(segment._canonical(value))
-                    assert client.post(endpoint + "/stop", params=scope, headers=headers).status_code == 503
+                    assert client.post(retry_endpoint, params=retry_scope, headers=headers).status_code == 503
                     assert runtime_syslog_finalization_rows(leaf) == (old_rows, before)
+                    if aggregate_recovery:
+                        assert client.post(first_stop_endpoint, params=scope, headers=headers).status_code == 503
                 finally:
                     proof.write_bytes(original)
-            response = client.post(endpoint + "/stop", params=scope, headers=headers)
+            response = client.post(retry_endpoint, params=retry_scope, headers=headers)
             assert response.status_code == 200, response.text
-            assert response.json()["storage"]["closed"]
-            readback = client.get(endpoint + "/readback", params=scope, headers=headers).json()
-            assert readback["count"] == 4 and [row["message"] for row in readback["readback"]] == list("1234")
+            if aggregate_recovery:
+                assert response.json()["archive_confirmed"] and response.json()["drain"] == "DRAINED"
+                assert (response.json()["run_id"], response.json()["session_id"]) == (ground_run["run_id"], ground_run["session_id"])
+            else:
+                assert response.json()["storage"]["closed"]
+                readback = client.get(endpoint + "/readback", params=scope, headers=headers).json()
+                assert readback["count"] == 4 and [row["message"] for row in readback["readback"]] == list("1234")
             rows, after = runtime_syslog_finalization_rows(leaf)
             assert rows == old_rows and [row[0] for row in after] == ["OBSERVED"] * 4
             assert after[:2] == before[:2]
             if failure == "after_commit":
                 assert after == before
-            assert client.post(endpoint + "/stop", params=scope, headers=headers).status_code == 200
+            assert client.post(retry_endpoint, params=retry_scope, headers=headers).status_code == 200
             assert runtime_syslog_finalization_rows(leaf) == (rows, after)
+            if aggregate_recovery:
+                if independent:
+                    refused = client.post(first_stop_endpoint, params=scope, headers=headers)
+                    assert refused.status_code == 503 and refused.json()["state"] == "DRAIN_FAILED"
+                    assert "ground_syslog_terminal_recovery" not in refused.json()
+                    assert app.state.probe_owned_shutdown() == "failed"
+                else:
+                    for aggregate in (client.get(aggregate_endpoint + "/status", params=scope, headers=headers),
+                                      client.post(first_stop_endpoint, params=scope, headers=headers)):
+                        assert aggregate.status_code == 200, aggregate.text
+                        assert aggregate.json()["state"] == "DRAINED" and aggregate.json()["terminal_for_launch"]
+                        assert not aggregate.json()["aggregate_start_available"]
+                        assert all(owner["drain"] == "DRAINED" for owner in aggregate.json()["owners"].values() if owner["configured"])
+                        assert aggregate.json()["ground_syslog_run"] == {**ground_run, "state": "ARCHIVED"}
+                        assert aggregate.json()["ground_syslog_terminal_recovery"] == {**retry_receipt, "state": "RECOVERED"}
+                    assert failed_stop.json()["ground_syslog_terminal_recovery"] == retry_receipt
+                    assert app.state.probe_owned_shutdown() == "closed"
+                assert client.post(aggregate_endpoint + "/start", params=scope, headers=headers, json=selection).status_code == 409
+                assert client.post(endpoint + "/reopen", params=scope, headers=headers).status_code == 503
         assert list((leaf / "raw" / "syslog").glob("run-*")) == [run]
         assert {path.name: path.read_bytes() for path in run.iterdir()} == raw_before
 
