@@ -24,6 +24,9 @@ const runtime = vi.hoisted(() => ({
   groundSyslogStops:0,
   syslogStopRelease: undefined as boolean | null | undefined,
   syslogStopFailed: false,
+  syslogRuntimeOwner: false,
+  syslogStatusError: 0,
+  syslogAdmitAfterRelease: true,
   failTasks: false,
   taskGate:undefined as Promise<void>|undefined,failStatus:false,loseStopResponse:false,
   statusError: 0,
@@ -235,8 +238,9 @@ function installTransport() {
         run_id: 7, sequence: 1, site_id: 41, source_id: 2, generation_id: 3, device_id: 4, address_id: 5,
         role: 'PRIMARY', received_at: '2026-12-22T05:00:00Z', probe_sequence: 0, outcome: 'REPLY', rtt_ms: 4, timeout_ms: 100,
       }] })
-      case 'syslog/status': return response({ ...binding, state: runtime.syslogStopFailed ? 'UNAVAILABLE' : 'READY',
+      case 'syslog/status': return runtime.syslogStatusError ? response({ detail: 'Syslog status unavailable' }, runtime.syslogStatusError) : response({ ...binding, state: runtime.syslogStopFailed ? 'UNAVAILABLE' : 'READY',
         saved_listener: listener, address: null, tcp_address: null, udp_address: null,
+        ...(runtime.syslogRuntimeOwner ? { runtime_owner: true, runtime_admission: !runtime.syslogStopFailed || runtime.syslogAdmitAfterRelease && runtime.syslogStopRelease === true } : {}),
         loss: runtime.syslogStopFailed ? { failure_code: 'PUBLICATION_FAILED' } : {},
         ...(runtime.syslogStopFailed && typeof runtime.syslogStopRelease === 'boolean' ? {
           resources_released: runtime.syslogStopRelease, restart_available: runtime.syslogStopRelease,
@@ -247,6 +251,7 @@ function installTransport() {
       case 'syslog/history/scope': return response({})
       case 'syslog/reopen': return response({ ...binding, state: 'RUNNING', saved_listener: listener, address: null,
         tcp_address: { host: '0.0.0.0', port: 5514 }, udp_address: { host: '0.0.0.0', port: 5514 }, loss: {},
+        ...(runtime.syslogRuntimeOwner ? { runtime_owner: true, runtime_admission: false } : {}),
         ...(runtime.syslogStopFailed ? { previous_stop_failure: { failure_code: 'PUBLICATION_FAILED' } } : {}),
       })
       case 'syslog/stop': {
@@ -314,6 +319,7 @@ beforeEach(() => {
   runtime.drainState = 'OPEN'; runtime.stopResults = []; runtime.stopGate = undefined; runtime.failTasks = false;runtime.taskGate=undefined;runtime.failStatus=false;runtime.loseStopResponse=false; runtime.failCatalog=false;runtime.failListener=false;runtime.catalogGate=undefined;runtime.batchMode=false
   runtime.finiteStopCalls=[];runtime.groundSyslog=undefined;runtime.groundSyslogStops=0;runtime.aggregateAvailable=false;runtime.aggregateRequestPending=false;runtime.planBody=undefined;runtime.startGate=undefined;runtime.cycle=undefined;runtime.ownerStates={};runtime.resourceAction=undefined;runtime.heartbeatBatch=undefined;runtime.liveTargets=undefined;runtime.reservedOwners=undefined;runtime.heartbeatReady=false;runtime.heartbeatStartBody=undefined;runtime.planCapability=false;runtime.savedPlan=undefined;runtime.savedPutBody=undefined;runtime.syslogStartResult="PARTIAL"
   runtime.syslogStopRelease = undefined; runtime.syslogStopFailed = false
+  runtime.syslogRuntimeOwner = false; runtime.syslogStatusError = 0; runtime.syslogAdmitAfterRelease = true
   runtime.listeners.clear()
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: siteId, display_name: 'Synthetic site', revision: launchId })
@@ -965,6 +971,50 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       }
     } finally { wrapper.unmount() }
   })
+
+  it.each(['admitted', 'admission denied', 'status forbidden'] as const)('reconciles delayed formal Syslog stop readback when %s', async (result) => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    runtime.syslogRuntimeOwner = true
+    runtime.syslogStopRelease = true
+    runtime.syslogAdmitAfterRelease = result === 'admitted'
+    const wrapper = await openPage('syslog', true)
+    try {
+      await waitPage(wrapper, '.native-syslog-page')
+      const start = wrapper.get<HTMLButtonElement>('[data-testid="mature-syslog-start"]')
+      const stop = wrapper.get<HTMLButtonElement>('[data-testid="mature-syslog-stop"]')
+      await vi.waitFor(() => expect(start.element.disabled).toBe(false))
+      await start.trigger('click')
+      await vi.waitFor(() => expect(stop.element.disabled).toBe(false))
+
+      runtime.syslogStatusError = 503
+      await stop.trigger('click')
+      await vi.waitFor(() => expect(stop.element.disabled).toBe(false))
+      expect(wrapper.text()).toContain('停止尚未确认完成')
+      expect(start.element.disabled).toBe(true)
+
+      runtime.syslogStatusError = result === 'status forbidden' ? 403 : 0
+      const reads = countPath('/syslog/status')
+      await vi.advanceTimersByTimeAsync(2000)
+      await flushPromises()
+      expect(countPath('/syslog/status')).toBe(reads + 1)
+      if (result === 'status forbidden') {
+        runtime.syslogStatusError = 0
+        await vi.advanceTimersByTimeAsync(4000)
+        expect(countPath('/syslog/status')).toBe(reads + 1)
+        expect(wrapper.text()).toContain('停止尚未确认完成')
+        expect(wrapper.text()).toContain('当前工作区暂未授权 Syslog')
+        expect(start.element.disabled).toBe(true)
+      } else {
+        expect(wrapper.text()).toContain('监听已停止，持久化收尾未确认')
+        expect(wrapper.text()).not.toContain('停止尚未确认完成')
+        expect(stop.element.disabled).toBe(true)
+        expect(start.element.disabled).toBe(result === 'admission denied')
+      }
+      expect(countPath('/syslog/reopen')).toBe(1)
+      expect(countPath('/syslog/stop')).toBe(1)
+      assertNoLegacy()
+    } finally { wrapper.unmount() }
+  }, 15000)
 
   it('mounts the actual Syslog and Quick Ping pages, switches safely, and never falls back after scope loss', async () => {
     const wrapper = await openPage('quick-ping', true)

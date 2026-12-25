@@ -1421,6 +1421,7 @@ def open_v2_persistent_catalog(
                 "loss": dict(loss),
                 **(application.desktop_stop_status() if type(application) is IntegerSyslogDesktopRuntime else {}),
                 **({"runtime_owner": True, "runtime_admission": application.runtime_admission,
+                    "resources_released": application.shutdown_resources_released,
                     "storage": application.storage_snapshot,
                     "traffic": application.traffic_snapshot,
                     "bind_errors": application.bind_errors,

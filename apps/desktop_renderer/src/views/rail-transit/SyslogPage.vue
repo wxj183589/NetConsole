@@ -55,6 +55,8 @@ let nativeHistoryRequest: AbortController | undefined
 let nativeTrafficRequest: AbortController | undefined
 let nativeTrafficTimer: ReturnType<typeof setInterval> | undefined
 let nativeTrafficVisible = false
+// An ambiguous stop only permits readback within the current native generation.
+let nativeStopRead: 'pending' | 'blocked' | undefined
 let removeNativeRuntimeListener: (() => void) | undefined
 let nativeGeneration = 0
 
@@ -63,7 +65,8 @@ const nativeStatusLabel = computed(() => !nativeStatusCurrent.value
   : ({ READY: '就绪', RUNNING: '运行中', PARTIAL: '部分监听', STOPPED: '已停止', UNAVAILABLE: '不可用' } as Record<string, string>)[nativeStatus.value?.state || ''] || '未确认')
 const nativeCanStart = computed(() => !props.nativeStartBlocked && !nativeBusy.value && nativeStatusCurrent.value
   && !nativeMayNeedStop.value && !nativeDraft.value && (nativeStatus.value?.runtime_owner === true
-    ? nativeStatus.value.runtime_admission === true && ['READY','STOPPED'].includes(nativeStatus.value.state)
+    ? nativeStatus.value.runtime_admission === true && (['READY','STOPPED'].includes(nativeStatus.value.state)
+      || nativeStatus.value.state === 'UNAVAILABLE' && nativeResourcesReleased(nativeStatus.value))
     : nativeStatus.value?.state === 'READY' || nativeStatus.value?.restart_available === true))
 const nativeLiveRestartEditable = computed(() => !props.nativeStartBlocked && nativeStatusCurrent.value
   && !nativeBusy.value && nativeStatus.value?.runtime_owner === true && nativeMayNeedStop.value
@@ -220,6 +223,30 @@ function nativeResourcesReleased(status: IntegerSyslogStatus): boolean {
     && status.address === null && status.tcp_address === null && status.udp_address === null
 }
 
+function isTransientNativeRequestFailure(cause: unknown): boolean {
+  const { status, code } = apiErrorDetail(cause)
+  return [502, 503, 504].includes(status) || status === 0 && ['CONNECTION_RESET', 'BACKEND_CONNECTION_INTERRUPTED',
+    'BACKEND_RESTARTED', 'REQUEST_TIMEOUT', 'RAW_QUERY_TIMEOUT'].includes(code)
+}
+
+function reconcileNativeStopRead(status: IntegerSyslogStatus): boolean {
+  if (nativeStopRead !== 'pending') return false
+  if (!nativeResourcesReleased(status)) {
+    nativeMayNeedStop.value = true
+    return false
+  }
+  nativeStopRead = undefined
+  nativeError.value = '监听已停止，持久化收尾未确认。'
+  return true
+}
+
+function handleNativeStopReadFailure(cause: unknown): void {
+  if (nativeStopRead === 'pending' && !isTransientNativeRequestFailure(cause)) {
+    nativeStopRead = 'blocked'
+    nativePollError.value = nativeErrorText(cause, 'status')
+  }
+}
+
 function applyNativeStatus(result: IntegerSyslogStatus, scope: NativeSyslogScope): void {
   const status = requireNativeBinding(result, scope)
   nativeStatus.value = status; nativeStatusCurrent.value = true; nativePollError.value = ''
@@ -278,7 +305,8 @@ function cancelNativeTrafficPoll(): void {
 async function pollNativeTraffic(): Promise<void> {
   const scope = nativeScope.value
   if (!nativeTrafficVisible || !nativeMode.value || (props.nativeOnly && props.active === false) || !scope || !isCurrentNativeScope(scope)
-    || nativeBusy.value || nativeTrafficRequest || nativeStatus.value?.runtime_owner !== true || !nativeMayNeedStop.value) return
+    || nativeBusy.value || nativeTrafficRequest || nativeStopRead === 'blocked'
+    || (nativeStopRead !== 'pending' && (nativeStatus.value?.runtime_owner !== true || !nativeMayNeedStop.value))) return
   const request = nativeTrafficRequest = new AbortController()
   const generation = nativeGeneration
   try {
@@ -286,17 +314,21 @@ async function pollNativeTraffic(): Promise<void> {
     if (nativeTrafficRequest !== request || request.signal.aborted || generation !== nativeGeneration || !isCurrentNativeScope(scope)) return
     const wasRunning = nativeMayNeedStop.value
     applyNativeStatus(result,scope)
-    if (wasRunning && result.state === 'STOPPED' && !nativeMayNeedStop.value) await refreshNativeHistoryScope(scope,request.signal,generation)
+    if (reconcileNativeStopRead(result) || wasRunning && result.state === 'STOPPED' && !nativeMayNeedStop.value) {
+      await refreshNativeHistoryScope(scope,request.signal,generation)
+    }
   } catch (cause) {
     if (nativeTrafficRequest === request && !request.signal.aborted && generation === nativeGeneration && isCurrentNativeScope(scope)) {
       nativeStatusCurrent.value = false
       nativePollError.value = nativeErrorText(cause,'status')
+      handleNativeStopReadFailure(cause)
     }
   } finally { if (nativeTrafficRequest === request) nativeTrafficRequest = undefined }
 }
 
 function resetNative(message = ''): void {
   nativeGeneration += 1
+  nativeStopRead = undefined
   cancelNativeTrafficPoll()
   nativeRequest?.abort(); nativeHistoryRequest?.abort()
   nativeRequest = undefined; nativeHistoryRequest = undefined
@@ -337,6 +369,7 @@ async function initializeNative(): Promise<void> {
   const scope = currentNativeScope()
   if (!scope) { resetNative(siteContextState.value === 'switching' ? '正在切换局点，请稍候。' : '当前局点暂时无法进行 Syslog。'); return }
   const generation = ++nativeGeneration
+  nativeStopRead = undefined
   fullNativeHistoryOpen.value = false
   cancelNativeTrafficPoll()
   nativeRequest?.abort(); nativeHistoryRequest?.abort()
@@ -480,7 +513,9 @@ async function performNative(operation: 'status' | 'start' | 'stop' | 'retry'): 
   nativeRequest?.abort()
   const request = nativeRequest = new AbortController()
   const generation = nativeGeneration
-  nativeBusy.value = operation; nativeError.value = ''
+  nativeBusy.value = operation
+  if (operation === 'status' && nativeStopRead) nativeStopRead = 'pending'
+  else { nativeStopRead = undefined; nativeError.value = '' }
   if (operation !== 'status') nativeStatusCurrent.value = false
   if (operation === 'start') nativeMayNeedStop.value = true
   try {
@@ -493,27 +528,29 @@ async function performNative(operation: 'status' | 'start' | 'stop' | 'retry'): 
           : await getIntegerSyslogStatus(scope.siteId, scope.launchId, request.signal)
     if (request.signal.aborted || generation !== nativeGeneration || !isCurrentNativeScope(scope)) return
     applyNativeStatus(result, scope)
-    if (operation === 'stop') await refreshNativeHistoryScope(scope, request.signal, generation)
+    if (operation === 'stop' || operation === 'status' && reconcileNativeStopRead(result)) {
+      await refreshNativeHistoryScope(scope, request.signal, generation)
+    }
   } catch (cause) {
     if (!request.signal.aborted && generation === nativeGeneration && isCurrentNativeScope(scope)) {
       const code = apiErrorDetail(cause).status
       nativeStatusCurrent.value = false
       if (operation === 'start' && (code === 401 || code === 403)) nativeMayNeedStop.value = false
       nativeError.value = nativeErrorText(cause, operation)
-      if (operation === 'stop' && code === 503) {
+      if (operation === 'status') handleNativeStopReadFailure(cause)
+      if (operation === 'stop' && isTransientNativeRequestFailure(cause)) {
+        nativeStopRead = 'pending'
         try {
           const status = await getIntegerSyslogStatus(scope.siteId, scope.launchId, request.signal)
           if (request.signal.aborted || generation !== nativeGeneration || !isCurrentNativeScope(scope)) return
           applyNativeStatus(status, scope)
-          if (nativeResourcesReleased(status)) {
-            nativeError.value = '监听已停止，持久化收尾未确认。'
-          } else {
-            nativeMayNeedStop.value = true
+          if (reconcileNativeStopRead(status)) await refreshNativeHistoryScope(scope, request.signal, generation)
+        } catch (readError) {
+          if (!request.signal.aborted && generation === nativeGeneration && isCurrentNativeScope(scope)) {
+            handleNativeStopReadFailure(readError)
           }
-        } catch {
-          // Keep the stop result unconfirmed without current Host evidence.
         }
-      }
+      } else if (operation === 'stop') nativeStopRead = 'blocked'
     }
   } finally {
     if (nativeRequest === request) { nativeRequest = undefined; nativeBusy.value = '' }

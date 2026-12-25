@@ -1063,10 +1063,18 @@ def test_runtime_syslog_failed_group_restart_keeps_uncertain_raw_and_reserves_ne
         status = lambda: client.get(endpoint+"/status",params=scope,headers=headers).json()
         _wait(lambda: status()["loss"].get("failure_code") == "DURABILITY_UNCONFIRMED")
         assert status()["loss"]["unconfirmed_records"] == 2
+        running = status()
         assert client.post(endpoint+"/stop",params=scope,headers=headers).status_code==503
         assert owned.collector_guard_drained
+        released = status()
         assert status()["storage"]["sealed_records"] == 0 and not status()["storage"]["closed"]
         assert client.get(endpoint+"/readback",params=scope,headers=headers).json()["count"] == 0
+    # The expected shutdown exception must not hide status assertion failures.
+    assert running["resources_released"] is False
+    assert released["runtime_owner"] and released["runtime_admission"]
+    assert released["state"] == "UNAVAILABLE" and released["resources_released"] is True
+    assert all(released[key] is None for key in ("address", "tcp_address", "udp_address"))
+    assert released["loss"]["failure_code"] == "DURABILITY_UNCONFIRMED"
     old_run, = (leaf/"raw"/"syslog").glob("run-*")
     old_id = int(old_run.name.split("-")[1])
     original = {path.name:path.read_bytes() for path in old_run.iterdir()}
