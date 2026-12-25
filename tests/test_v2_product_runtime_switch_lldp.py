@@ -25,7 +25,7 @@ from test_v2_persistent_switch_lldp import _HEADER, _ROW, _END
 
 
 @pytest.mark.parametrize("profile_state", ["missing", "replaced"])
-@pytest.mark.parametrize("damage", ["raw_missing", "raw_changed", "projection_changed", "digest_changed", "locator_missing", "locator_changed"])
+@pytest.mark.parametrize("damage", ["raw_missing", "raw_changed", "projection_changed", "digest_changed", "locator_missing", "locator_changed", "history_source_changed"])
 def test_native_lldp_pages_keep_original_proof_after_profile_loss(ordinary, monkeypatch, profile_state, damage):  # noqa: F811
     from fastapi import FastAPI
     from netconsole.backend.desktop_session import DesktopSessionMiddleware
@@ -116,6 +116,10 @@ def test_native_lldp_pages_keep_original_proof_after_profile_loss(ordinary, monk
             raw_path.unlink()
         elif damage == "raw_changed":
             raw_path.write_bytes(original_raw.replace(b"NEIGHBOR", b"OTHER___"))
+        elif damage == "history_source_changed":
+            with closing(site._open("history", writable=True)) as db, db:
+                db.execute("UPDATE collection_history_index SET source_id=? WHERE task_id=?",
+                    (peer_source, proof.item.task_id))
         elif damage.startswith("locator_"):
             with closing(site._open("history", writable=True)) as db, db:
                 db.execute("UPDATE collection_history_index SET raw_locator=? WHERE task_id=?",
@@ -141,6 +145,10 @@ def test_native_lldp_pages_keep_original_proof_after_profile_loss(ordinary, monk
         finally:
             if damage.startswith("raw_"):
                 raw_path.write_bytes(original_raw)
+            elif damage == "history_source_changed":
+                with closing(site._open("history", writable=True)) as db, db:
+                    db.execute("UPDATE collection_history_index SET source_id=? WHERE task_id=?",
+                        (proof.item.source_id, proof.item.task_id))
             elif damage.startswith("locator_"):
                 with closing(site._open("history", writable=True)) as db, db:
                     db.execute("UPDATE collection_history_index SET raw_locator=? WHERE task_id=?",

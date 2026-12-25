@@ -139,10 +139,10 @@ def _verify_native_lldp_current(site,root,held,row,target,*,native_required=True
     # target, source, generation and timestamp require terminal proof even
     # when its locator is missing or damaged. Do not infer origin from a
     # missing Profile or source name; imported provenance stays separate.
-    if not native_required and not any(
-        (item.source_id,item.generation_id)==(source,generation)
-        for item in rows
-    ):
+    # Only an unindexed legacy peer observation may use this compatibility
+    # path. An existing target/time History row with a different provenance
+    # is conflicting evidence and must pass the exact checks below.
+    if not native_required and not rows:
         return
     if len(rows)!=1:
         raise ValueError("LLDP Current terminal History not unique")
