@@ -215,6 +215,15 @@ export async function startSelectedPersistentCatalog(
           })
           return
         }
+        if (context?.terminal) {
+          await dialog.showMessageBox({
+            type: 'warning', title: 'NetConsole V2 · 局点后端异常退出',
+            message: '已确认本局点后端进程退出，缺少正常停机证明。',
+            detail: '采集排空和归档状态尚未确认，软件不会自动重开局点或恢复采集。请保留数据和日志。重新打开软件时，如局点显示只读，请联系维护人员核查。',
+            buttons: ['关闭软件'], defaultId: 0, cancelId: 0, noLink: true,
+          })
+          return
+        }
         await dialog.showMessageBox({
           type: 'warning', title: 'NetConsole V2 · 停止尚未确认',
           message: '旧局点后端关闭或采集排空尚未确认，禁止切站和退出。',
