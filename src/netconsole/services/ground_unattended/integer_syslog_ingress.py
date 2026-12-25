@@ -609,7 +609,10 @@ class IntegerSyslogIngress:
                 handler_threads = self._close_listeners(listeners)
             drain_threads = list(dict.fromkeys(workers + list(handler_threads)))
             for worker in drain_threads:
-                worker.join(timeout=max(0.0, deadline - monotonic()))
+                # A partial startup can leave a registered worker whose
+                # Thread.start() failed. It has no execution to drain.
+                if worker.ident is not None:
+                    worker.join(timeout=max(0.0, deadline - monotonic()))
             stopped = all(not worker.is_alive() for worker in drain_threads)
             with self._lock:
                 if self._listeners is listeners:

@@ -43,6 +43,66 @@ def _port():
     raise OSError("unable to reserve a dual-protocol loopback test port")
 
 
+def test_product_syslog_releases_writer_and_guard_after_partial_thread_start(monkeypatch, tmp_path, enrolled):
+    from threading import Thread
+
+    owned, leaf, _, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
+    for module in (raw, history, segment):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
+    for module in (raw, evidence):
+        monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    monkeypatch.setattr(evidence, "_protected_profile", protected)
+    monkeypatch.setattr(segment, "_publish_approved_empty_pair", lambda *a, **kw:
+        pair._publish_approved_empty_pair(*a, **kw, write_and_flush=lambda path, data: path.write_bytes(data)))
+
+    original_start = Thread.start
+    udp_workers = []
+
+    def fail_tcp_worker(worker):
+        if worker.name == "ground-integer-syslog-tcp":
+            assert len(udp_workers) == 1 and udp_workers[0].is_alive()
+            raise RuntimeError("can't start new thread")
+        original_start(worker)
+        if worker.name == "ground-integer-syslog-udp":
+            udp_workers.append(worker)
+
+    token = "a" * 32
+    headers = {"x-netconsole-session": token}
+    scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
+    url = "/api/v2/integer/syslog"
+    parent = leaf / "raw" / "syslog"
+    port = _port()
+    with catalog.open_v2_persistent_catalog(
+        owned.enrollment, session_token=token, launch_id=owned.launch_id,
+        runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source", params=scope, headers=headers,
+                           json={"device_id": "11", "address_id": "22"}).status_code == 200
+        revision = client.get(url + "/config", params=scope, headers=headers).json()["saved_listener"]["revision"]
+        config = SyslogListenerConfig("127.0.0.1", port, True, True)
+        saved = client.put(url + "/config", params=scope, headers=headers,
+                           json={**config.as_settings(), "expected_revision": revision})
+        assert saved.status_code == 200, saved.text
+        with monkeypatch.context() as failure:
+            failure.setattr(Thread, "start", fail_tcp_worker)
+            failed = client.post(url + "/reopen", params=scope, headers=headers)
+        assert failed.status_code == 503, failed.text
+        assert len(udp_workers) == 1 and not udp_workers[0].is_alive()
+        assert owned.collector_guard_drained
+        first, = parent.glob("run-*")
+        assert not (first / "run.closed").exists()
+
+        restarted = client.post(url + "/reopen", params=scope, headers=headers)
+        assert restarted.status_code == 200, restarted.text
+        assert restarted.json()["tcp_address"] == restarted.json()["udp_address"] == {"host": "127.0.0.1", "port": port}
+        second, = set(parent.glob("run-*")) - {first}
+        stopped = client.post(url + "/stop", params=scope, headers=headers)
+        assert stopped.status_code == 200, stopped.text
+        assert (second / "run.closed").is_file() and not (first / "run.closed").exists()
+        assert owned.collector_guard_drained
+
+
 def test_runtime_syslog_readback_rechecks_current_receipt_before_closed_rows():
     calls = []
 
