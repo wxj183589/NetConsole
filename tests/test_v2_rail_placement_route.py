@@ -1,7 +1,7 @@
 """The mature engineering operation uses the ordinary native Static writer."""
 from fastapi.testclient import TestClient
 from netconsole.backend import v2_persistent_catalog as catalog
-from test_v2_runtime_metadata_write import admitted  # noqa: F401
+from test_v2_runtime_metadata_write import admitted  # noqa: F401,F811
 
 
 def test_rail_placement_explicit_registered_segment_and_cold_read(admitted):
@@ -121,3 +121,25 @@ def test_rail_placement_replace_and_remove_exact_references(admitted):
         assert current["placements"]==[]
         assert [row["device_id"] for row in current["aps"]]==[ap,other_ap]
         assert [row["segment_id"] for row in current["segments"]]==[segment,other_segment]
+
+
+def test_rail_segment_direction_update_preserves_identity_and_rejects_stale_or_duplicate(admitted):
+    owner=admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as session:
+        start=session.mutate(lambda s:s.register_organization("A","station",admitted.line))
+        end=session.mutate(lambda s:s.register_organization("B","station",admitted.line))
+        segment=session.mutate(lambda s:s.register_rail_segment(start,end,"UP"))
+    headers={"x-netconsole-session":"a"*32}
+    path="/api/v2/integer/catalog/rail-placement"
+    endpoint=path+f"/segments/{segment}"
+    scope={"site_id":"8","requested_launch_id":owner.launch_id}
+    with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,
+        runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app,TestClient(app) as client:
+        assert client.put(endpoint,params=scope,headers=headers,json={"expected_direction":"UP","direction":"DOWN"}).status_code==200
+        current=client.get(path,params=scope,headers=headers).json()
+        assert current["segments"]==[{"segment_id":segment,"from_org_id":start,"to_org_id":end,"direction":"DOWN"}]
+        assert client.put(endpoint,params=scope,headers=headers,json={"expected_direction":"UP","direction":"DOWN"}).status_code==409
+        duplicate=client.post(path+"/segments",params=scope,headers=headers,json={"from_org_id":str(start),"to_org_id":str(end),"direction":"UP"})
+        assert duplicate.status_code==200
+        assert client.put(endpoint,params=scope,headers=headers,json={"expected_direction":"DOWN","direction":"UP"}).status_code==400
+        assert client.put(endpoint,params=scope,headers=headers,json={"expected_direction":"DOWN","direction":"UP","segment_id":str(segment)}).status_code==422

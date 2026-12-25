@@ -162,3 +162,31 @@ def register_rail_placement_segment(site, from_org_id: int, to_org_id: int, dire
             raise ValueError("rail placement workspace limit exceeded")
         cursor=db.execute("INSERT INTO rail_segments(from_org_id,to_org_id,direction) VALUES (?,?,?)",(start,end,direction))
         return require_id(cursor.lastrowid)
+
+
+class RailSegmentConflict(ValueError):
+    """The registered segment changed after the editor loaded its snapshot."""
+
+
+def update_rail_placement_segment(site, segment_id: int, expected_direction: str, direction: str) -> int:
+    segment_id=require_id(segment_id)
+    if (type(expected_direction) is not str or not 1<=len(expected_direction)<=32
+            or expected_direction.strip()!=expected_direction
+            or type(direction) is not str or not 1<=len(direction)<=32
+            or direction.strip()!=direction or any(ord(c)<32 or ord(c)==127 for c in direction)):
+        raise ValueError("explicit current and replacement direction required")
+    with closing(site._open("static",writable=True)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        row=db.execute("SELECT from_org_id,to_org_id,direction FROM rail_segments WHERE segment_id=?",(segment_id,)).fetchone()
+        if row is None:
+            raise ValueError("registered rail segment required")
+        start,end,current=row
+        if current!=expected_direction:
+            raise RailSegmentConflict("registered rail segment direction changed")
+        if db.execute("SELECT count(*) FROM organizations WHERE org_id IN (?,?) AND kind='station'",(start,end)).fetchone()[0]!=2 or _active_station_ids(db,(start,end))!={start,end}:
+            raise ValueError("active registered station endpoints required")
+        prior=db.execute("SELECT segment_id,direction FROM rail_segments WHERE from_org_id=? AND to_org_id=? AND segment_id<>?",(start,end,segment_id)).fetchall()
+        if any(normalize_rail_direction(existing)==normalize_rail_direction(direction) for _,existing in prior):
+            raise ValueError("equivalent directed station segment already registered")
+        db.execute("UPDATE rail_segments SET direction=? WHERE segment_id=?",(direction,segment_id))
+        return segment_id

@@ -63,6 +63,16 @@ export async function registerRailSegment(scope:RailPlacementScope,fromOrgId:str
   return {value,segment}
 }
 
+export async function updateRailSegmentDirection(scope:RailPlacementScope,segmentId:string,expectedDirection:string,direction:string) {
+  if(!validIntegerId(segmentId)||!['UP','DOWN'].includes(expectedDirection)||!['UP','DOWN'].includes(direction)) throw new Error('区间方向或整数身份无效')
+  const endpoint=path(scope).replace('/rail-placement?','/rail-placement/segments/'+segmentId+'?')
+  const result=await apiRequest<RailPlacement & {segment_id:string}>(endpoint,{method:'PUT',body:JSON.stringify({expected_direction:expectedDirection,direction}),coalesce:false})
+  const value=validate(scope,result)
+  const segment=value.segments.find(row=>row.segment_id===segmentId)
+  if(!segment||segment.direction!==direction||String(result.segment_id)!==segmentId) throw new Error('区间方向修改未核实')
+  return {value,segment}
+}
+
 export interface RailImportRow {line:number;device_id:string|number;segment_id:string|number;ap_name:string;organization:string|null;controller:string|null;from_station:string;to_station:string;direction:string;existing_count:number}
 export interface RailImportPreview {site_id:string|number;launch_id:string;rows:RailImportRow[];errors:{line:number;message:string}[];preview_digest:string|null}
 export function previewRailImport(scope:RailPlacementScope,text:string){

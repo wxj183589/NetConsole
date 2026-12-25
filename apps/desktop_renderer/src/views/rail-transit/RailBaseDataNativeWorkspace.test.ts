@@ -17,6 +17,11 @@ it('maintains native rail resources and verifies the registered station pair on 
     if(path.includes('/organizations/4/rename')){const payload=JSON.parse(options?.body||'{}');current={...current,homes:current.homes.map(row=>row.org_id===4?{...row,name:payload.name}:row)};return {site_id:8,launch_id:m.scope.launchId,org_id:4}}
     if(path.includes('/organizations/1/rename')){const payload=JSON.parse(options?.body||'{}');current={...current,stations:current.stations.map(row=>row.org_id===1?{...row,name:payload.name}:row)};return {site_id:8,launch_id:m.scope.launchId,org_id:1}}
     if(path.includes('/organizations/4/retire')){current={...current,homes:current.homes.filter(row=>row.org_id!==4)};return {site_id:8,launch_id:m.scope.launchId,org_id:4,retired:true}}
+    if(path.includes('/rail-placement/segments/7')){
+      const payload=JSON.parse(options?.body||'{}')
+      current={...current,segments:current.segments.map(row=>row.segment_id===7?{...row,direction:payload.direction}:row)}
+      return {site_id:8,launch_id:m.scope.launchId,segment_id:7,stations:current.stations,segments:current.segments,aps:[],placements:[]}
+    }
     if(path.includes('/rail-placement/segments')){
       const segment={segment_id:7,from_org_id:1,to_org_id:2,direction:'UP'}
       current={...current,segments:[{...segment,to_org_id:mismatchedReadback?1:2,from_station:'A-renamed',to_station:'A'}]}
@@ -77,6 +82,13 @@ it('maintains native rail resources and verifies the registered station pair on 
   await register.trigger('click');await flushPromises()
   expect(wrapper.text()).toContain('区间 7 已登记并重新读取')
   expect(from.element.value).toBe('')
+  const segmentTable=wrapper.get('[table-id="rail-base-native-segments"]')
+  await segmentTable.findAll('button').find(button=>button.text()==='修改方向')!.trigger('click')
+  await wrapper.findAll('select').at(-1)!.setValue('DOWN')
+  await wrapper.findAll('button').find(button=>button.text()==='保存方向')!.trigger('click');await flushPromises()
+  expect(m.request).toHaveBeenCalledWith(expect.stringContaining('/rail-placement/segments/7?site_id=8'),expect.objectContaining({method:'PUT',body:'{"expected_direction":"UP","direction":"DOWN"}'}))
+  expect(wrapper.text()).toContain('区间 7 方向已修改并重新读取')
+  expect(wrapper.get('[table-id="rail-base-native-segments"]').text()).toContain('DOWN')
   await wrapper.findAll('button').find(b=>b.text()==='安全退役')!.trigger('click');await flushPromises()
   expect(m.request).toHaveBeenCalledWith(expect.stringContaining('/organizations/4/retire?site_id=8'),expect.objectContaining({method:'DELETE'}))
   expect(wrapper.get('[table-id="rail-base-native-homes"]').text()).not.toContain('Line 1')
@@ -294,7 +306,7 @@ for(const action of ['create','edit'] as const){
     expect(m.request.mock.calls.filter(([path])=>String(path).includes('/vehicles'))).toHaveLength(0)
     expect(wrapper.text()).toContain('当前操作授权未确认，未执行写入。请刷新后重试。')
     expect(wrapper.text()).not.toContain('车辆基础信息已保存')
-    if(action==='edit')expect(wrapper.get('[data-testid="vehicle-register"]').element.disabled).toBe(true)
+    if(action==='edit')expect((wrapper.get('[data-testid="vehicle-register"]').element as HTMLButtonElement).disabled).toBe(true)
     wrapper.unmount()
   })
 }
@@ -311,7 +323,7 @@ it.each(['create','edit'] as const)('cancels vehicle %s without rechecking or wr
   await wrapper.get('[data-testid="vehicle-register"]').trigger('click');await flushPromises()
   expect(m.request.mock.calls.filter(([path])=>String(path).includes('/ready'))).toHaveLength(1)
   expect(m.request.mock.calls.filter(([path])=>String(path).includes('/vehicles'))).toHaveLength(0)
-  expect(wrapper.get('[data-testid="vehicle-register"]').element.disabled).toBe(false)
+  expect((wrapper.get('[data-testid="vehicle-register"]').element as HTMLButtonElement).disabled).toBe(false)
   wrapper.unmount()
 })
 
