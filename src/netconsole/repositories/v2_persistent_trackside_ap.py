@@ -232,8 +232,10 @@ def _switch_port_evidence(dynamic, site_id, candidates, ambiguous, is_current_sw
             if port is None or row[4] < lldp_stamp:
                 continue
             reported_ip,reported_mac,link,raw_rx,status=port
-            if reported_ip and reported_ip != peer.get("neighbor_ip"):
-                continue
+            if reported_ip:
+                port_ip, lldp_ip = _canonical_ip(reported_ip), _canonical_ip(peer.get("neighbor_ip"))
+                if port_ip is None or lldp_ip is None or port_ip != lldp_ip:
+                    continue
             if reported_mac and mac and (
                 not _MAC.fullmatch(reported_mac) or not _MAC.fullmatch(mac)
                 or re.sub(r"[^0-9a-f]", "", reported_mac.lower()) != re.sub(r"[^0-9a-f]", "", mac.lower())
