@@ -231,6 +231,30 @@ describe('mature persistent inventory', () => {
     wrapper.unmount()
   })
 
+  it('does not attach an old LLDP collection receipt after leaving and reselecting its address during refresh', async () => {
+    const observed = { site_id: 8, launch_id: launch, device_id: highId, address_id: 3,
+      status: 'observed', observed_at_ns: '1797916500000000000', next_cursor: null, items: [] }
+    let finish!: (value: typeof observed) => void
+    m.lldp.mockReset().mockResolvedValue(observed)
+      .mockResolvedValueOnce(observed).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    m.lldpStatus.mockResolvedValue({ ...observed, collection_available: true })
+    m.lldpCollect.mockResolvedValue({ ...observed, status: 'observed', count: 7 })
+    const wrapper = open()
+    try {
+      await flushPromises(); await clickText(wrapper, '详情'); await flushPromises()
+      await clickText(wrapper, '主 · 192.0.2.1'); await flushPromises()
+      await clickText(wrapper, '采集一次 LLDP'); await flushPromises()
+      const stale = m.lldp.mock.lastCall?.[1].signal as AbortSignal
+      await clickText(wrapper, '备 · 198.51.100.8'); await flushPromises()
+      await clickText(wrapper, '主 · 192.0.2.1'); await flushPromises()
+      expect(stale.aborted).toBe(true)
+      expect(wrapper.text()).toContain('已验证：0 个邻居')
+      finish(observed); await flushPromises()
+      expect(wrapper.text()).not.toContain('本次 LLDP 已发布：7 个邻居')
+      expect(wrapper.text()).toContain('已验证：0 个邻居')
+    } finally { finish?.(observed); wrapper.unmount() }
+  })
+
   it('reads true AP optical values in mature detail (including zero versus unrecorded) without starting collection', async () => {
     m.optical.mockReset().mockResolvedValue({ site_id: '8', launch_id: launch, fit_ap_id: highId, address_id: '3', next_cursor: null,
       items: [{ interface: 'GE1', ac_id: 1, source_id: 2, generation_id: 3, observed_at_ns: '1797916500000000000',
