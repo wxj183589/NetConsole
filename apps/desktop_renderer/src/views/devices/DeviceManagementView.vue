@@ -759,6 +759,7 @@ async function initializeSiteContext(committedSiteId = ''): Promise<void> {
 function handleSiteContextChanged(event: Event): void {
   deviceOperationSiteGeneration++
   deleteSubmitting.value = false
+  closeImportDialog()
   writeVisible.value = false
   clearWriteSecrets()
   clearEditingProfileState()

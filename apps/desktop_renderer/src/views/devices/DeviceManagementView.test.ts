@@ -208,6 +208,8 @@ describe('Device Management Web view', () => {
     expect(coordinatorSource).toContain('expectedSha256: artifact.sha256!')
     expect(coordinatorSource).toContain('重新选择保存位置')
     expect(source).toContain('openWindow = true')
+    expect(source).toContain('function handleSiteContextChanged(event: Event)')
+    expect(source).toContain('  closeImportDialog()')
     for (const featureId of [
       'capability.devices.write',
       'capability.devices.collect',
