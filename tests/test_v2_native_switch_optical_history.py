@@ -72,7 +72,7 @@ def test_port_optical_history_exact_cold_original_and_missing(ordinary,monkeypat
                     # before a real admission to exercise exact decimal wire IDs.
                     with closing(site._open("tasks",writable=True)) as db,db:
                         db.execute("UPDATE sqlite_sequence SET seq=? WHERE name='tasks'",(9007199254740993,))
-                outputs[ports._COMMANDS[2]]=_OPTICAL.replace("-2.10",f"-{i+2}.10")
+                outputs[ports._COMMANDS[2]]=_OPTICAL.replace("-2.10",f"-{i+2}.10").replace("-1.80",f"-{i+1}.80")
                 token=f"{i+1:032x}"
                 prepared=private({"command":"prepare-runtime-collection","operation":"switch-port-inventory","request_id":token,
                     "site_id":str(site.site_id),"launch_id":f.launch,"device_id":str(device),"address_id":str(backup)})
@@ -100,6 +100,7 @@ def test_port_optical_history_exact_cold_original_and_missing(ordinary,monkeypat
         data=result.json()
         assert data["scanned_count"]==8
         assert [row["rx_dbm"] for row in data["items"]]==[-(i+2.1) for i in range(8)]
+        assert [row["tx_dbm"] for row in data["items"]]==[-(i+1.8) for i in range(8)]
         assert all(row["role"]=="BACKUP" and row["captured_address"]=="192.0.2.82" for row in data["items"])
         cursor=data["next_cursor"]
         assert type(data["items"][0]["task_id"]) is int
@@ -118,7 +119,7 @@ def test_port_optical_history_exact_cold_original_and_missing(ordinary,monkeypat
         with closing(site._open("static", writable=True)) as db,db:
             db.execute("UPDATE management_addresses SET role='BACKUP' WHERE address_id=?", (backup,))
         missing=client.get(route,params=query|{"interface":"GE2/0/9"},headers=headers).json()
-        assert all(row["rx_dbm"] is None and row["state"]=="MISSING_PORT" for row in missing["items"])
+        assert all(row["rx_dbm"] is None and row["tx_dbm"] is None and row["state"]=="MISSING_PORT" for row in missing["items"])
         assert client.get(route,params=query|{"address_id":str(primary)},headers=headers).json()["items"]==[]
         with closing(site._open("history",writable=True)) as db,db:
             db.execute("UPDATE switch_port_facts SET ports_json='[]' WHERE task_id=?",(tasks[0],))

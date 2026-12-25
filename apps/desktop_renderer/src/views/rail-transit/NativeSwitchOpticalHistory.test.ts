@@ -7,7 +7,7 @@ import Panel from './NativeSwitchOpticalHistory.vue'
 const props={siteId:'901',launchId:'a'.repeat(32),deviceId:'902',addressId:'903',interfaceName:'GE1/0/1'}
 const stamp=String(BigInt(Date.parse('2026-12-20T10:10:00'))*1000000n)
 const later=String(BigInt(Date.parse('2026-12-20T10:20:00'))*1000000n)
-const item={task_id:12,observed_at_ns:stamp,captured_address:'192.0.2.82',role:'BACKUP',vendor:'H3C',rx_dbm:-2.1,
+const item={task_id:12,observed_at_ns:stamp,captured_address:'192.0.2.82',role:'BACKUP',vendor:'H3C',rx_dbm:-2.1,tx_dbm:-1.8,
   state:'OBSERVED',receipt_sha256:'b'.repeat(64)}
 const page={site_id:'901',launch_id:props.launchId,device_id:'902',address_id:'903',interface:'GE1/0/1',
  evidence:'NATIVE_RAW_REPARSED_COMMITTED_FACTS',scanned_count:8,items:[item,{...item,task_id:"9007199254740994",observed_at_ns:later,rx_dbm:null,state:'MISSING_RX'}],
@@ -24,6 +24,7 @@ it('plots only real physical-port readings, explains no historical AP associatio
   expect(url.searchParams.get('interface')).toBe('GE1/0/1')
   expect(wrapper.text()).toContain('不代表该 AP 当时连接此端口')
   expect(wrapper.text()).toContain('-2.1')
+  expect(wrapper.text()).toContain('-1.8')
   expect(wrapper.text()).toContain('原观测未报告收光')
   expect(wrapper.findAll('circle')).toHaveLength(1)
   await wrapper.findAll('button')[1]!.trigger('click');await flushPromises()
