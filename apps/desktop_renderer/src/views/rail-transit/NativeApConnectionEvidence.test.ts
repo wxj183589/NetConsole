@@ -250,6 +250,37 @@ it('continues a reconnect at the adjacent receive-window boundary and opens each
   }finally{wrapper.unmount()}
 })
 
+it('keeps all-zero reports unconfirmed and stops a reconnect across adjacent receive windows',async()=>{
+  const sha='a'.repeat(64)
+  const following={...target,from:target.before,before:'2026-12-24T02:00:00.000Z'}
+  const followingBefore=String(BigInt(Date.parse(following.before))*1_000_000n)
+  const down={...row(sha),received_ns:String(BigInt(before)-1n),reported_event_type:'MESH_LINKDOWN',event_kind:'LINK_DOWN'} as const
+  const unknownDown={...down,received_ns:String(BigInt(before)-2n),sequence:33,peer_mac:'0000-0000-0000',event_kind:null,evidence_state:'PARTIAL'} as const
+  const unknownUp={...row(sha),received_ns:before,sequence:35,reported_event_type:'MESH_LINKUP',event_kind:null,
+    evidence_state:'PARTIAL',peer_mac:'0000-0000-0000'} as const
+  const up={...row(sha),received_ns:String(BigInt(before)+1n),sequence:36,reported_event_type:'MESH_LINKUP',event_kind:'LINK_UP'} as const
+  m.api.mockResolvedValueOnce({...header,items:[unknownDown,down],scanned_count:2,has_more:false,next_cursor:null})
+    .mockResolvedValueOnce({...header,received_from_ns:before,received_before_ns:followingBefore,
+      items:[unknownUp,up],scanned_count:2,has_more:false,next_cursor:null})
+  const wrapper=shallowMount(NativeApConnectionEvidence,{props:{target},global:{stubs}})
+  const read=()=>wrapper.get('[data-testid="ap-connection-read"]').trigger('click')
+  try{
+    await read();await flushPromises()
+    const unknown=wrapper.findAll('[data-testid="ap-connection-row"]')[0]!
+    expect(unknown.text()).toContain('证据不足，不确认事件')
+    expect(unknown.text()).toContain('0000-0000-0000')
+    expect(unknown.find('[data-testid="ap-reconnect-find"]').exists()).toBe(false)
+    expect(unknown.find('[data-testid="ap-connection-raw-read"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="ap-reconnect-find"]').trigger('click')
+    await wrapper.setProps({target:following})
+    await read();await flushPromises()
+    const evidence=wrapper.get('[data-testid="ap-reconnect-evidence"]')
+    expect(evidence.text()).toContain('无法配对')
+    expect(evidence.text()).not.toContain('两条报告的接收时间差')
+    expect(evidence.findAll('[data-testid="ap-reconnect-raw"]')).toHaveLength(1)
+  }finally{wrapper.unmount()}
+})
+
 it.each([
   ['gap',{from:'2026-12-24T01:01:00.000Z'},false],
   ['overlap',{from:'2026-12-24T00:59:00.000Z'},false],

@@ -9,6 +9,7 @@ do not equate reported MACs, names, or current LLDP with historical AP identity.
 from hashlib import sha256
 import re
 
+from netconsole.core.ap_identity.normalizers import normalize_mac_key
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_collection_tasks import CollectionHistoryItem
 from netconsole.services.local_network_services.v2_syslog_radio_event import SyslogRadioEvent
@@ -75,9 +76,14 @@ def project_verified_syslog_ap_connection(*,site_id:int,row:tuple,event:SyslogRa
     # as evidence but cannot assert a transition. A LINK_DOWN does not prove
     # the AP or the device is offline; a switch to a new link is not a train
     # location or per-AP uptime estimate.
-    confirmed=event.state=="PARSED" and bool(event.peer_mac)
-    if event.event_type=="MESH_ACTIVELINK_SWITCH":
-        confirmed=confirmed and (bool(event.previous_peer_mac) or event.old_active_link_missing is True)
+    peer = normalize_mac_key(event.peer_mac)
+    confirmed = event.state == "PARSED" and peer not in (None, "000000000000")
+    if event.event_type == "MESH_ACTIVELINK_SWITCH":
+        previous_peer = normalize_mac_key(event.previous_peer_mac)
+        confirmed = confirmed and (
+            previous_peer not in (None, "000000000000")
+            or (event.previous_peer_mac is None and event.old_active_link_missing is True)
+        )
 
     return {
         "site_id":encode_id(site_id),"source_id":source_id,"generation_id":generation_id,

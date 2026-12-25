@@ -4,7 +4,10 @@ import pytest
 
 from netconsole.application.rail_transit.v2_ap_connection_evidence import project_verified_syslog_ap_connection
 from netconsole.repositories.v2_persistent_collection_tasks import CollectionHistoryItem
-from netconsole.services.local_network_services.v2_syslog_radio_event import SyslogRadioEvent
+from netconsole.services.local_network_services.v2_syslog_radio_event import (
+    SyslogRadioEvent,
+    classify_verified_syslog_radio_event,
+)
 
 
 def _evidence():
@@ -44,3 +47,43 @@ def test_projects_verified_reported_link_event_without_ap_identity_inference():
             site_id=8, row=row, event=event, origin="NATIVE_CAPTURE",
             original=(payload + b"tampered", (41, 42)), bound=bound, current_role="BACKUP",
         )
+
+
+@pytest.mark.parametrize(("payload", "kind", "peer", "previous", "old_missing"), [
+    (b"WMESH/5/MESH_LINKDOWN: Mesh link on interface WLAN-MeshLink1 is down: "
+     b"peer MAC = 0000-0000-0000, RSSI = 15, reason: Weak RSSI (local).",
+     None, "0000-0000-0000", None, None),
+    (b"WMESH/5/MESH_ACTIVELINK_SWITCH: Switch an active link "
+     b"from 0200-0000-00a1_0000-0000-0000(15) to 0200-0000-00b1_0200-0000-0002(25): "
+     b"peer quantity = 1, link quantity = 2, switch reason = 4.",
+     None, "0200-0000-0002", "0000-0000-0000", False),
+    (b"WMESH/5/MESH_ACTIVELINK_SWITCH: Switch an active link "
+     b"from NA_0000-0000-0000(0) to 0200-0000-00b1_0000-0000-0000(25): "
+     b"peer quantity = 1, link quantity = 2, switch reason = 4.",
+     None, "0000-0000-0000", None, True),
+    (b"WMESH/5/MESH_ACTIVELINK_SWITCH: Switch an active link "
+     b"from NA_0000-0000-0000(0) to 0200-0000-00b1_0200-0000-0002(25): "
+     b"peer quantity = 1, link quantity = 2, switch reason = 4.",
+     "ACTIVE_LINK_SWITCH", "0200-0000-0002", None, True),
+    (b"WMESH/5/MESH_ACTIVELINK_SWITCH: Switch an active link "
+     b"from 0200-0000-00a1_0200-0000-0001(15) to 0200-0000-00b1_0200-0000-0002(25): "
+     b"peer quantity = 1, link quantity = 2, switch reason = 4.",
+     "ACTIVE_LINK_SWITCH", "0200-0000-0002", "0200-0000-0001", False),
+])
+def test_unknown_peer_does_not_confirm_a_reported_transition(payload, kind, peer, previous, old_missing):
+    _, fixture, bound, _, _, receipt = _evidence()
+    digest = sha256(payload).hexdigest()
+    row = (*fixture[:9], len(payload), digest, *fixture[11:])
+    event = classify_verified_syslog_radio_event(payload, parsed=True)
+    assert event.state == "PARSED"
+    item = project_verified_syslog_ap_connection(
+        site_id=8, row=row, event=event, origin="NATIVE_CAPTURE",
+        original=(payload, (41, 42)), bound=bound, current_role="BACKUP",
+    )
+    assert item is not None
+    assert item["event_kind"] == kind
+    assert item["evidence_state"] == ("PARTIAL" if kind is None else "PARSED")
+    assert (item["peer_mac"], item["previous_peer_mac"], item["old_active_link_missing"]) == (peer, previous, old_missing)
+    assert item["raw_sha256"] == digest and item["segment_receipt_sha256"] == receipt
+    assert (item["source_id"], item["generation_id"], item["task_id"], item["task_session_id"]) == (41, 42, 31, 32)
+    assert item["ap_device_id"] is None and item["previous_ap_device_id"] is None

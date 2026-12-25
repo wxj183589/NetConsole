@@ -51,23 +51,27 @@ function reset(keepReconnect=false){
   if(!keepReconnect)reconnect.value=null
   rows.value=null;page.value=1;scanned.value=0;next.value=null;starts=[undefined];loading.value=false;error.value=''
 }
+function reconnectPeer(value:string|null){
+  const mac=nativeWmeshMac(value)
+  return mac==='000000000000'?null:mac
+}
 function scanReconnect(items:readonly ApConnectionEvent[],target:MrHistoryTarget,after?:ApConnectionCursor){
   const search=reconnect.value
   if(!search||search.end||search.ambiguous)return
-  const start=search.start.row,peer=nativeWmeshMac(start.peer_mac)
+  const start=search.start.row,peer=reconnectPeer(start.peer_mac)
   const match=items.find(row=>{
     if(row.reported_event_type==='MESH_ACTIVELINK_SWITCH'||String(row.source_id)!==String(start.source_id)||
       String(row.generation_id)!==String(start.generation_id))return false
-    const reportedPeer=nativeWmeshMac(row.peer_mac)
+    const reportedPeer=reconnectPeer(row.peer_mac)
     return !reportedPeer||reportedPeer===peer
   })
   if(!match)return
-  reconnect.value=match.event_kind==='LINK_UP'&&nativeWmeshMac(match.peer_mac)===peer&&BigInt(match.received_ns)>BigInt(start.received_ns)
+  reconnect.value=match.event_kind==='LINK_UP'&&reconnectPeer(match.peer_mac)===peer&&BigInt(match.received_ns)>BigInt(start.received_ns)
     ?{...search,end:{row:match,target,after}}:{...search,ambiguous:true}
 }
 function findReconnect(row:ApConnectionEvent){
   const current=rows.value
-  if(loading.value||!current||!visibleRows.value.includes(row)||row.event_kind!=='LINK_DOWN'||!nativeWmeshMac(row.peer_mac))return
+  if(loading.value||!current||!visibleRows.value.includes(row)||row.event_kind!=='LINK_DOWN'||!reconnectPeer(row.peer_mac))return
   clearRaw()
   const after=starts[page.value-1],target={...props.target}
   reconnect.value={start:{row,target,after}}
@@ -178,7 +182,7 @@ onBeforeUnmount(reset)
       <p>当前目录{{row.current_catalog_role==='PRIMARY'?'主用':'备用'}}地址；采集时地址角色未核证。实际来源 {{row.source_ip}}:{{row.source_port}} · {{row.transport}} · {{row.evidence_state}}</p>
       <p>报告 Peer MAC：{{row.peer_mac||'未记录'}}；此前 Peer MAC：{{row.previous_peer_mac||'未记录'}}<span v-if="row.old_active_link_missing">（设备报告无旧活动链路）</span>。报告 Radio MAC：{{row.peer_radio_mac||'未记录'}}；此前 Radio MAC：{{row.previous_peer_radio_mac||'未记录'}}。AP 身份未确认。</p>
       <p>报告 RSSI：{{row.reported_rssi??'未记录'}}；此前 RSSI：{{row.previous_reported_rssi??'未记录'}}；原因：{{row.reason_raw||row.reason_code||'未记录'}}</p>
-      <el-button v-if="row.event_kind==='LINK_DOWN'&&nativeWmeshMac(row.peer_mac)" data-testid="ap-reconnect-find" :disabled="loading" @click="findReconnect(row)">{{ t('ground.ap_connection.reconnect_find', '查找重连报告') }}</el-button>
+      <el-button v-if="row.event_kind==='LINK_DOWN'&&reconnectPeer(row.peer_mac)" data-testid="ap-reconnect-find" :disabled="loading" @click="findReconnect(row)">{{ t('ground.ap_connection.reconnect_find', '查找重连报告') }}</el-button>
       <details>
         <summary>采集来源与原始证据定位</summary>
         <p>{{row.origin==='NATIVE_CAPTURE'?'本机原生采集':'已有回传记录'}} · {{row.source_catalog_name||'来源名称未登记'}} · 来源 {{row.source_id}} / 代次 {{row.generation_id}}</p>
