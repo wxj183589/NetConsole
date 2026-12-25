@@ -1,5 +1,5 @@
 """Exact persisted switch observations, never the mutable Current projection."""
-from contextlib import contextmanager, closing
+from contextlib import contextmanager
 from ipaddress import ip_address
 import json
 
@@ -66,12 +66,9 @@ def read_exact_switch_lldp_history(runtime, task, session, receipt_sha256):
         local_id=request_scope.get("local_device_id")
         request=IntegerTracksideSwitchRequest(site.site_id,item.source_id,item.generation_id,local_id,
                                               item.device_id,item.address_id,item.role)
-        # Resolve only the historical integer mapping. Do not require a current
-        # generation, non-retired device, or equal current address string.
-        with closing(site._open("static")) as static:
-            if static.execute("SELECT device_id FROM source_device_bindings WHERE source_id=? AND generation_id=? AND local_device_id=?",
-                              (item.source_id,item.generation_id,local_id)).fetchall()!=[(item.device_id,)]:
-                raise ValueError("native LLDP historical integer mapping differs")
+        # The committed Tasks/History identity and receipt already bind the
+        # captured integer target. Do not require the mutable current binding
+        # table to retain a row after a source/device cleanup or retirement.
         address=metadata.get("address")
         if type(address) is not str or "%" in address:
             raise ValueError("native LLDP receipt address invalid")
