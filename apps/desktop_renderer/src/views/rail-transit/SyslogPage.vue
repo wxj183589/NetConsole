@@ -18,6 +18,7 @@ import type { GroundSyslogTableKey } from './groundSyslogPresentation'
 import V2QueryToolbar from '../../components/workspace/V2QueryToolbar.vue'
 import V2StatusStrip, { type V2StatusStripItem } from '../../components/workspace/V2StatusStrip.vue'
 import V2VirtualDataList from '../../components/workspace/V2VirtualDataList.vue'
+import SyslogCommittedPreview from './SyslogCommittedPreview.vue'
 const GroundNativeHistoryPlayback = defineAsyncComponent(() => import('../../components/ground-unattended/GroundNativeHistoryPlayback.vue'))
 const props = defineProps<{ nativeOnly?: boolean; nativeStartBlocked?: boolean; active?: boolean }>()
 const { Delete, Refresh, NcDataTable, NcMultiValueFilter, NcLogWorkspace, groundEventLabel, groundSourceLabel, groundStatusLabel, health, syslogRecords, syslogCategoryPages, syslogCategoryRevision, syslogTotal, syslogLoading, syslogAutoRefresh, syslogDiagnostics, syslogTotalExact, syslogBackendState, syslogRequestId, syslogLastAttemptAt, syslogFailureCount, syslogErrorCode, selectedSyslogRecords, syslogAdvancedFiltersOpen, syslogDeleteDerived, syslogDeleteLoading, syslogTimeRange, syslogFilter, syslogIssue, historicalRun, syslogDeleteBlocked, syslogAdvancedFilterCount, syslogHasActiveFilters, syslogColumns, loadSyslog, resetSyslogCategoryPages, openBackendLogs, showSyslogRecord, syslogRowKey, deleteSyslog } = useGroundContext()
@@ -125,6 +126,19 @@ const nativeRunStorage = computed(() => {
     storage.raw_file_bytes, storage.receipt_file_bytes, storage.close_marker_bytes]
   return counts.every(value => Number.isSafeInteger(value) && value >= 0) ? storage : undefined
 })
+const nativeCommittedPreview = computed(() => {
+  const scope = nativeScope.value
+  const status = nativeStatus.value
+  if (!scope || !isCurrentNativeScope(scope) || !nativeStatusCurrent.value || nativeBusy.value || nativeHistoryScope.value
+    || status?.runtime_owner !== true || status.state !== 'STOPPED' || !nativeResourcesReleased(status)
+    || nativeRunStorage.value?.closed !== true || !('confirmed_facts' in status)) return undefined
+  const total = status.confirmed_facts
+  return typeof total === 'number' && Number.isSafeInteger(total) && total > 0 ? { scope, total } : undefined
+})
+function isCurrentCommittedPreview(siteId: string, launchId: string, total: number): boolean {
+  const current = nativeCommittedPreview.value
+  return current?.scope.siteId === siteId && current.scope.launchId === launchId && current.total === total
+}
 const nativeRecoveryMessage = computed(() => {
   const recovery = nativeStatusCurrent.value && nativeStatus.value?.runtime_owner === true
     ? nativeStatus.value.finalization_recovery : undefined
@@ -784,6 +798,10 @@ function changeCategoryPageSize(page: { page: number }): void {
       </table>
       <p v-else-if="nativeHistoryState === 'ready'" class="muted">没有可显示的 History。</p>
     </template>
+    <SyslogCommittedPreview v-else-if="nativeCommittedPreview"
+      :key="`${nativeCommittedPreview.scope.siteId}:${nativeCommittedPreview.scope.launchId}`"
+      :site-id="nativeCommittedPreview.scope.siteId" :launch-id="nativeCommittedPreview.scope.launchId"
+      :total="nativeCommittedPreview.total" :is-current="isCurrentCommittedPreview" />
     <p v-else class="muted">当前没有可读取的已授权 History；停止并完成 Host 归档后再查询。</p>
   </section>
 </section>
