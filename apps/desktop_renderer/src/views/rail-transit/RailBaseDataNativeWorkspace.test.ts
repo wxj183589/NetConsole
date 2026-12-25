@@ -115,6 +115,52 @@ async function organizationAction(wrapper:ReturnType<typeof mountOrganizations>,
   return wrapper.findAll('button').find(button=>button.text()===(action==='rename'?'保存名称':'安全退役'))!
 }
 
+for(const category of ['stations','homes'] as const){
+  const states=(['unchanged','missing','wrong-id','moved','duplicate','wrong-kind','saved'] as const).filter(state=>category==='homes'||state!=='wrong-kind')
+  it.each(states)(`verifies ${category} rename readback when %s`,async state=>{
+    const data=organizationData()
+    const original=data.homes[0]!
+    const row=category==='stations'?{org_id:original.org_id,name:original.name,parent_org_id:original.parent_org_id,parent_name:original.parent_name}:original
+    const initial={...data,[category]:[row],...(category==='stations'?{homes:[]}: {})}
+    m.request.mockImplementation(async(path:string)=>path.includes('/ready')
+      ?{site_id:m.scope.siteId,launch_id:m.scope.launchId,status:'ready',organization_rename_enabled:true}:initial)
+    const wrapper=mountOrganizations();await flushPromises()
+    const button=await organizationAction(wrapper,'rename')
+    const updated={...row,name:state==='unchanged'?row.name:'Depot renamed',
+      org_id:state==='wrong-id'?44:row.org_id,parent_org_id:state==='moved'?20:row.parent_org_id,
+      ...(state==='wrong-kind'?{kind:'parking_yard'}:{})}
+    const rows=state==='missing'?[]:state==='duplicate'?[updated,updated]:[updated]
+    const before=m.request.getMockImplementation()!
+    m.request.mockImplementation(async(path:string)=>path.includes('/ready')?before(path)
+      :path.includes('/organizations/')?{site_id:m.scope.siteId,launch_id:m.scope.launchId,org_id:row.org_id}:{...initial,[category]:rows})
+    await button.trigger('click');await flushPromises()
+    const accepted=state==='saved'
+    expect(wrapper.text().includes('基础组织已修改并重新读取')).toBe(accepted)
+    if(!accepted){
+      expect(wrapper.text()).toContain('基础组织修改结果未核实')
+      expect(wrapper.findAll('input').at(-1)!.element.value).toBe('Depot renamed')
+      expect(wrapper.get(`[table-id="rail-base-native-${category}"]`).text()).toContain('Depot A')
+    }
+    wrapper.unmount()
+  })
+}
+
+it.each(['unchanged','other-category','retired'] as const)('verifies organization retirement readback when %s',async state=>{
+  const initial=organizationFixture()
+  const wrapper=mountOrganizations();await flushPromises()
+  const button=await organizationAction(wrapper,'retire')
+  const before=m.request.getMockImplementation()!
+  m.request.mockImplementation(async(path:string)=>path.includes('/ready')||path.includes('/organizations/')?before(path)
+    :{...initial,homes:state==='unchanged'?initial.homes:[],stations:state==='other-category'?[initial.homes[0]!]:[]})
+  await button.trigger('click');await flushPromises()
+  expect(wrapper.text().includes('基础组织已安全退役并重新读取')).toBe(state==='retired')
+  if(state!=='retired'){
+    expect(wrapper.text()).toContain('基础组织退役结果未核实')
+    expect(wrapper.get('[table-id="rail-base-native-homes"]').text()).toContain('Depot A')
+  }
+  wrapper.unmount()
+})
+
 it.each(['rename','retire'] as const)('uses the actual organization %s permission independently from vehicle creation',async action=>{
   const data=organizationData()
   const flag=action==='rename'?'organization_rename_enabled':'organization_retire_unused_enabled'
