@@ -7,7 +7,7 @@ import type { SyslogContextSide } from './nativeHistoryNeighbors'
 import { qualityProbeKey, summarizeHistoryQuality, type QualityTarget } from './nativeHistoryQuality'
 
 const props = defineProps<{ targets: QualityTarget[]; rows: VerifiedProbeChartRow[]; contextDisabled: boolean }>()
-const emit = defineEmits<{ context: [probe: VerifiedPageProbe, side: SyslogContextSide] }>()
+const emit = defineEmits<{ context: [probe: VerifiedPageProbe, side: SyslogContextSide]; locate: [probe: VerifiedPageProbe] }>()
 const quality = computed(() => summarizeHistoryQuality(props.targets, props.rows.map(row => row.proof)))
 const time = (stamp: string) => formatBusinessDateTime(stamp) + '.' + stamp.slice(20, 23)
 </script>
@@ -76,6 +76,7 @@ const time = (stamp: string) => formatBusinessDateTime(stamp) + '.' + stamp.slic
                   · {{ probe.source }}/{{ probe.generation }}/{{ probe.collection }}/{{ probe.sequence.toString() }}
                   · {{ probe.returned ? t('ground.quality.returned', '其他电脑回传') : t('ground.quality.local', '本机') }}
                   · {{ probe.observedAddress ?? t('ground.quality.no_observed_address', '未记录实际探测地址') }}
+                  <el-button link :disabled="contextDisabled" @click="emit('locate', probe)">{{ t('ground.quality.locate_event', '定位时间') }}</el-button>
                 </li>
               </ul>
             </details>
