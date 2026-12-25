@@ -745,6 +745,11 @@ def test_native_page_and_export_use_same_port_proof_callback(inventory, monkeypa
             return False
         yield reject
 
+    @contextmanager
+    def optical_verifier(*args):
+        yield lambda *_: False
+
+    monkeypatch.setattr(routes, "_hold_native_trackside_optical_verifier", optical_verifier)
     monkeypatch.setattr(routes, "_hold_native_trackside_port_verifier", verifier)
     runtime = SimpleNamespace(enrollment=SimpleNamespace(site_id=site.site_id, root=site.directory.parent),
         matches=lambda *_: True, hold_site=hold_site, collector_guard_drained=True)

@@ -5,9 +5,10 @@ import sqlite3
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 
-from netconsole.application.rail_transit.v2_trackside_ap_export import build_trackside_ap_workbook
 from netconsole.application.rail_transit.v2_persistent_ac_resources import verify_native_ac_current
+from netconsole.application.rail_transit.v2_trackside_ap_export import build_trackside_ap_workbook
 from netconsole.backend.v2_product_local_source import hold_profile
+from netconsole.backend.v2_product_runtime_optical import _verify_native_optical_page
 from netconsole.backend.v2_product_runtime_switch_ports import _verified_native_port_current
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_collector_source import read_local_source_identity
@@ -17,6 +18,38 @@ from netconsole.repositories.v2_persistent_trackside_ap import (read_trackside_a
 from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
 
 _NO_STORE = {"Cache-Control": "no-store"}
+_OPTICAL_PROOF_ERRORS = (OSError, ValueError, RuntimeError, sqlite3.DatabaseError)
+
+
+@contextmanager
+def _hold_native_trackside_optical_verifier(runtime, site, root):
+    """Use the already-held lease; never allocate a source or retry a capture."""
+    with ExitStack() as held:
+        try:
+            _, _, local, file_id = held.enter_context(hold_profile(runtime))
+            if local is None:
+                if runtime._local_profile_id is not None:
+                    raise ValueError("trackside optical source profile disappeared")
+            elif (local.state != "COMMITTED" or file_id != runtime._local_profile_id
+                  or not read_local_source_identity(site, local.source_id, local.generation_id, local.name)):
+                raise ValueError("trackside optical source profile differs")
+        except _OPTICAL_PROOF_ERRORS:
+            # Provenance is unavailable; don't guess which candidates are local.
+            yield lambda *_: False
+            return
+
+        def verify(fit_ap_id, address_id, rows):
+            try:
+                target = preview_runtime_target(site, fit_ap_id, address_id)
+                _verify_native_optical_page(site, root, rows, fit_ap_id=fit_ap_id,
+                                            address_id=address_id, target=target, local=local)
+            except _OPTICAL_PROOF_ERRORS:
+                return False
+            return True
+
+        yield verify
+
+
 _STATUS_PROOF_ERRORS = (OSError, ValueError, RuntimeError, sqlite3.DatabaseError)
 
 
@@ -198,8 +231,12 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
             if runtime is not None and "dynamic" not in site.domains:
                 try:
                     with runtime.hold_site() as (native,root,_),native.transaction_guard():
-                        with _hold_native_trackside_port_verifier(runtime,native,root) as verify:
-                            page=read_trackside_ap_business(native,_verify_ports=verify,**options)
+                        with ExitStack() as held:
+                            optical=held.enter_context(_hold_native_trackside_optical_verifier(runtime,native,root))
+                            ports=held.enter_context(_hold_native_trackside_port_verifier(runtime,native,root))
+                            page=read_trackside_ap_business(native,_verify_optical=optical,_verify_ports=ports,**options)
+                        if not native.active():
+                            raise PermissionError("trackside AP native lease ended")
                 except TracksideEvidenceScopeLimit:
                     raise
                 except (OSError,ValueError,RuntimeError,sqlite3.DatabaseError):
@@ -250,10 +287,16 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
                 if not runtime.collector_guard_drained:raise PermissionError("active native capture prevents consistent export")
                 with runtime.hold_site(exclusive=True) as (native,root,_),native.transaction_guard():
                     with ExitStack() as held:
-                        verify = held.enter_context(_hold_native_trackside_port_verifier(runtime,native,root)) if "dynamic" not in site.domains else None
+                        verify_optical = verify_ports = None
+                        if "dynamic" not in site.domains:
+                            verify_optical = held.enter_context(_hold_native_trackside_optical_verifier(runtime,native,root))
+                            verify_ports = held.enter_context(_hold_native_trackside_port_verifier(runtime,native,root))
                         workbook=build_trackside_ap_workbook(native,launch_id=launch_id,ap_name=ap_name,station=station,
                             station_id=station_key,organization_id=organization,include_descendants=descendants,selected_ids=selected,
-                            optical_state=optical_state,association_state=association_state,planning_state=planning_state,_verify_ports=verify)
+                            optical_state=optical_state,association_state=association_state,planning_state=planning_state,
+                            _verify_optical=verify_optical,_verify_ports=verify_ports)
+                    if not native.active():
+                        raise PermissionError("trackside AP native lease ended")
                 if not site.active():raise PermissionError("trackside AP export lease ended")
             except (OSError,ValueError,RuntimeError,sqlite3.DatabaseError):
                 raise HTTPException(409,"trackside AP export requires consistent available Current data; stop active capture if needed",headers=_NO_STORE) from None
