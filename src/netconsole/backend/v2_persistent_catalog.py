@@ -665,7 +665,8 @@ def open_v2_persistent_catalog(
                 if "history" in site.domains:
                     items = read_collection_history(
                         site, operation=operation, device_id=device, address_id=address,
-                        after_observed_at_ns=after, before_observed_at_ns=before, limit=limit + 1,
+                        after_observed_at_ns=after, before_observed_at_ns=before, limit=limit,
+                        include_lookahead=True,
                         after_task_id=cursor_task, collection_id=collection,
                     )
                 elif operation == "SYSLOG":
