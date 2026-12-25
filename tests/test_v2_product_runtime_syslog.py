@@ -1,4 +1,5 @@
 """Ordinary product Syslog dual-protocol sockets, native Raw/Facts and restart."""
+from dataclasses import replace
 import socket
 import pytest
 
@@ -10,6 +11,7 @@ from netconsole.application.rail_transit import (
     v2_persistent_syslog_segment as segment,
     v2_persistent_raw_pair as pair,
 )
+from netconsole.backend import v2_product_runtime_admission as runtime
 from netconsole.backend import v2_product_syslog_evidence as evidence
 from netconsole.backend import v2_persistent_catalog as catalog
 from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
@@ -150,9 +152,29 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
                 "close_marker_bytes": (run_directory / "run.closed").stat().st_size}
             assert status["loss"] == {"capacity_rejections": 0, "rejected_before_admission": 0}
             assert client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["state"]=="OPEN"
-            rows=client.get(url+"/readback",params=scope,headers=headers).json()["readback"]
+            preview = client.get(url+"/readback",params=scope,headers=headers)
+            assert preview.status_code == 200, preview.text
+            assert preview.headers["cache-control"] == "no-store"
+            rows = preview.json()["readback"]
             assert {row["transport"] for row in rows}=={"UDP","TCP"}
             assert all(row["device_id"]==11 for row in rows)
+            if idx == 0:
+                changed_receipt = replace(owned._receipt, ready_marker_sha256="f" * 64)
+                with monkeypatch.context() as drift:
+                    drift.setattr(runtime, "read_approved_catalog_receipt", lambda *_a, **_k: changed_receipt)
+                    for alias in ("readback", "facts"):
+                        endpoint = f"{url}/{alias}"
+                        assert client.get(endpoint, params=scope).status_code == 401
+                        wrong_launch = {**scope, "launch_id": "b" * 32}
+                        assert client.get(endpoint, params=wrong_launch, headers=headers).status_code == 409
+                        denied = client.get(endpoint, params=scope, headers=headers)
+                        assert denied.status_code == 503
+                        assert denied.headers["cache-control"] == "no-store"
+                        assert set(denied.json()) == {"detail"}
+                for alias in ("readback", "facts"):
+                    restored = client.get(f"{url}/{alias}", params=scope, headers=headers)
+                    assert restored.status_code == 200, restored.text
+                    assert restored.json()[alias] == rows
             current=task_run()
             run_ids.append(current["run_id"])
             assert current["tasks_binding"]=="READ"
