@@ -50,6 +50,119 @@ def test_heartbeat_parked_native_release_does_not_wait_for_task_readback():
     assert row == {"run_id": 17, "reason": "TASK_READBACK_UNCONFIRMED", "state": "UNCONFIRMED"}
 
 
+def test_quick_ping_stop_cannot_be_lost_before_scheduled_launch(monkeypatch, tmp_path, enrolled):
+    from threading import Thread
+
+    owned, *_ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
+    headers = {"x-netconsole-session": "a" * 32}
+    chosen = {"device_id": "11", "address_id": "22"}
+    clear_entered, release_clear = Event(), Event()
+    scheduled, stop_started, stop_lock_attempted, stop_done, launched = (
+        Event(), Event(), Event(), Event(), Event()
+    )
+    stop_saw_lock_held = []
+
+    def gated_collection(_scheduler, *, lease_active, **_kwargs):
+        scheduled.set()
+        assert stop_done.wait(3)
+        if lease_active():
+            launched.set()
+        return {"status": "cancelled"}
+
+    with catalog.open_v2_persistent_catalog(
+        owned.enrollment, session_token="a" * 32, launch_id=owned.launch_id,
+        runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        assert client.post(
+            "/api/v2/integer/runtime/local-source", params=scope, headers=headers, json=chosen,
+        ).status_code == 200
+        monkeypatch.setattr(catalog, "run_catalog_collection", gated_collection)
+        start_route = next(
+            route.endpoint for route in app.routes
+            if getattr(route, "path", None) == "/api/v2/integer/quick-ping/start"
+        )
+        closure = dict(zip(start_route.__code__.co_freevars, start_route.__closure__, strict=True))
+        cancel = closure["runtime_quick_ping_cancel"].cell_contents
+        stop_route = next(
+            route.endpoint for route in app.routes
+            if getattr(route, "path", None) == "/api/v2/integer/quick-ping/stop"
+        )
+        stop_closure = dict(zip(stop_route.__code__.co_freevars, stop_route.__closure__, strict=True))
+        lock_cell = stop_closure["quick_ping_lock"]
+        original_lock = lock_cell.cell_contents
+
+        class ObservedLock:
+            def acquire(self, *args, **kwargs):
+                if clear_entered.is_set() and not release_clear.is_set():
+                    stop_saw_lock_held.append(original_lock.locked())
+                    stop_lock_attempted.set()
+                return original_lock.acquire(*args, **kwargs)
+
+            def release(self):
+                return original_lock.release()
+
+            def locked(self):
+                return original_lock.locked()
+
+            def __enter__(self):
+                self.acquire()
+                return self
+
+            def __exit__(self, *_exc):
+                self.release()
+
+        lock_cell.cell_contents = ObservedLock()
+        clear = cancel.clear
+
+        def paused_clear():
+            clear_entered.set()
+            assert release_clear.wait(10)
+            clear()
+
+        monkeypatch.setattr(cancel, "clear", paused_clear)
+        starts, stops = [], []
+        starter = Thread(target=lambda: starts.append(client.post(
+            "/api/v2/integer/quick-ping/start", params=scope, headers=headers, json=chosen,
+        )))
+
+        def stop_request():
+            stop_started.set()
+            stops.append(client.post(
+                "/api/v2/integer/quick-ping/stop", params=scope, headers=headers,
+            ))
+            stop_done.set()
+
+        stopper = Thread(target=stop_request, name="quick-ping-stop")
+        starter.start()
+        try:
+            assert clear_entered.wait(3)
+            stopper.start()
+            assert stop_started.wait(3)
+            assert stop_lock_attempted.wait(3)
+            # If stop can enter before clear finishes, let it deliver its
+            # cancellation first and check whether start erases the signal.
+            if not stop_saw_lock_held[0]:
+                assert stop_done.wait(3)
+            release_clear.set()
+            assert scheduled.wait(3)
+            assert stop_done.wait(3)
+            starter.join(3)
+            stopper.join(3)
+            assert not starter.is_alive() and not stopper.is_alive()
+            assert stops[0].status_code == 409
+            assert starts[0].status_code == 200
+            assert cancel.is_set()
+            assert not launched.is_set()
+        finally:
+            release_clear.set()
+            if starter.is_alive():
+                starter.join(3)
+            if stopper.is_alive():
+                stopper.join(3)
+            lock_cell.cell_contents = original_lock
+
+
 def test_unattended_periodic_heartbeat_only_preserves_verified_round(monkeypatch, tmp_path, enrolled):  # noqa: F811
     from contextlib import closing
     import sqlite3
