@@ -1437,6 +1437,7 @@ class AcRepository:
                 if not target or not str(target.get("ap_uuid") or "").strip():
                     continue
                 ap_uuid = str(target["ap_uuid"])
+                resolved_time = self._clean_identity_value(source.get("resolved_time")) or None
                 payload = {
                     **target,
                     **source,
@@ -1447,7 +1448,7 @@ class AcRepository:
                     "connection_state": source.get("connection_state") or source.get("state"),
                     "connection_time": source.get("connection_time") or source.get("raw_time"),
                     "connection_record_raw_time": source.get("raw_time") or source.get("connection_time"),
-                    "connection_record_resolved_time": source.get("resolved_time"),
+                    "connection_record_resolved_time": resolved_time,
                     "connection_record_collected_at": source.get("collected_at"),
                     "connection_record_observed": True,
                 }
@@ -1459,7 +1460,7 @@ class AcRepository:
                         UPDATE ac_fit_ap_resources
                         SET connection_ip = ?, connection_state = ?, connection_time = ?,
                             site_key = ?, connection_record_raw_time = ?,
-                            connection_record_resolved_time = ?,
+                            connection_record_resolved_time = COALESCE(?, connection_record_resolved_time),
                             connection_record_collected_at = ?, updated_at = ?
                         WHERE ac_device_uuid = ? AND ap_uuid = ?
                         """,
@@ -1469,7 +1470,7 @@ class AcRepository:
                             source.get("connection_time") or source.get("raw_time"),
                             payload["site_key"],
                             source.get("raw_time") or source.get("connection_time"),
-                            source.get("resolved_time"),
+                            resolved_time,
                             source.get("collected_at"),
                             self._now(),
                             ac_device_uuid,

@@ -2545,6 +2545,76 @@ def test_connection_record_authority_persists_stable_transitions(tmp_path):
     assert repository.list_offline_ap_entities("ac-1") == []
 
 
+def test_connection_record_invalid_resolved_time_preserves_resource_and_entity_value(tmp_path):
+    repository = AcRepository(make_database(tmp_path))
+    site_key = repository.site_id
+    repository.replace_fit_ap_resources(
+        "ac-1",
+        [
+            {
+                "ap_uuid": "ap-1",
+                "ap_name": "AP-1",
+                "ap_mac": "0011-2233-4455",
+                "site_key": site_key,
+                "state": "R/M",
+            },
+            {
+                "ap_uuid": "ap-2",
+                "ap_name": "AP-2",
+                "ap_mac": "0011-2233-4466",
+                "site_key": site_key,
+                "state": "R/M",
+            },
+        ],
+    )
+
+    repository.apply_fit_ap_connection_records(
+        "ac-1",
+        [
+            {
+                "ap_name": "AP-1",
+                "ap_mac": "0011-2233-4455",
+                "connection_state": "Run",
+                "raw_time": "12-24 10:00:00",
+                "resolved_time": "2026-12-24 10:00:00",
+                "collected_at": "2026-12-24 10:01:00",
+                "site_key": site_key,
+            },
+        ],
+    )
+    repository.apply_fit_ap_connection_records(
+        "ac-1",
+        [
+            {
+                "ap_name": "AP-1",
+                "ap_mac": "0011-2233-4455",
+                "connection_state": "Run",
+                "raw_time": "02-30 10:00:00",
+                "resolved_time": None,
+                "collected_at": "2026-12-25 10:01:00",
+                "site_key": site_key,
+            },
+            {
+                "ap_name": "AP-2",
+                "ap_mac": "0011-2233-4466",
+                "connection_state": "Run",
+                "raw_time": "02-30 10:00:00",
+                "resolved_time": None,
+                "collected_at": "2026-12-25 10:01:00",
+                "site_key": site_key,
+            },
+        ],
+    )
+
+    resources = {row["ap_uuid"]: row for row in repository.list_fit_ap_resources("ac-1")}
+    entities = {row["ap_uuid"]: row for row in repository.list_ap_entities("ac-1")}
+    assert resources["ap-1"]["connection_record_resolved_time"] == "2026-12-24 10:00:00"
+    assert entities["ap-1"]["connection_record_resolved_time"] == "2026-12-24 10:00:00"
+    assert resources["ap-1"]["connection_record_resolved_time"] == entities["ap-1"]["connection_record_resolved_time"]
+    assert resources["ap-2"]["connection_record_resolved_time"] is None
+    assert entities["ap-2"]["connection_record_resolved_time"] is None
+
+
 def test_fit_ap_optical_parser_extracts_lldp_and_power_summary():
     parsed = parse_fit_ap_optical(
         fixture("display_fit_ap_lldp.txt"),
