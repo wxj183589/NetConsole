@@ -202,7 +202,8 @@ describe('mature native organization workspace', () => {
     })
     await button(wrapper, '保存').trigger('click'); await flushPromises()
     expect(m.updateOrg).toHaveBeenCalledTimes(1)
-    expect(m.updateOrg).toHaveBeenCalledWith(site, highId, { name: 'Renamed station', parent_id: targetOrg })
+    expect(m.updateOrg).toHaveBeenCalledWith(site, highId, { name: 'Renamed station', parent_id: targetOrg,
+      expected_name:'Demo Station', expected_kind:'station', expected_parent_id:1 })
     expect(m.list.mock.lastCall?.[1].organization).toBe(highId)
     expect(wrapper.text()).toContain('已保存组织并重新读取实际资料')
     expect(wrapper.text()).toContain('Renamed station')
@@ -260,6 +261,28 @@ describe('mature native organization workspace', () => {
     wrapper.unmount()
   })
 
+  it.each(['revoked', 'unavailable'])('does not move an organization when authorization becomes %s during confirmation', async state => {
+    m.organizations.mockResolvedValue(pages([...orgRows, { org_id:targetOrg, name:'Region', kind:'other', parent_org_id:1 }]))
+    m.ready.mockResolvedValue({ ...ready, organization_move_enabled:true, organization_rename_enabled:true })
+    const wrapper = await open('?org_id=' + highId + '&org_site=' + site + '&org_launch=' + launch)
+    await flushPromises()
+    await button(wrapper, '编辑节点').trigger('click'); await flushPromises()
+    await wrapper.get('select[aria-label="上级组织"]').setValue(targetOrg)
+    let finish!:(value:boolean)=>void
+    m.confirm.mockImplementationOnce(()=>new Promise<boolean>(resolve=>{finish=resolve}))
+    await button(wrapper, '保存').trigger('click'); await flushPromises()
+    expect(m.confirm).toHaveBeenCalledTimes(1)
+    if (state === 'revoked') m.ready.mockResolvedValue({ ...ready, organization_rename_enabled:true })
+    else m.ready.mockRejectedValue(new Error('ready unavailable'))
+    finish(true); await flushPromises()
+    expect(m.moveOrg).not.toHaveBeenCalled()
+    expect(m.updateOrg).not.toHaveBeenCalled()
+    expect(m.renameOrg).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('当前局点没有组织写入授权')
+    expect(wrapper.text()).not.toContain('已保存组织并重新读取实际资料')
+    wrapper.unmount()
+  })
+
   it('ordinary rename rejects revoked capability and no optimistic overwrite', async () => {
     m.ready.mockResolvedValue({ ...ready, organization_rename_enabled: true })
     const wrapper = await open('?org_id=' + highId + '&org_site=' + site + '&org_launch=' + launch)
@@ -297,7 +320,8 @@ describe('mature native organization workspace', () => {
     await wrapper.get('input[aria-label="组织名称"]').setValue('Renamed station')
     m.updateOrg.mockRejectedValueOnce(new ApiRequestError('duplicate organization under the same parent', 400))
     await button(wrapper, '保存').trigger('click'); await flushPromises()
-    expect(m.updateOrg).toHaveBeenCalledWith(site, highId, { name: 'Renamed station', parent_id: null })
+    expect(m.updateOrg).toHaveBeenCalledWith(site, highId, { name: 'Renamed station', parent_id: null,
+      expected_name:'Demo Station', expected_kind:'station', expected_parent_id:1 })
     expect(m.updateOrg).toHaveBeenCalledTimes(1)
     expect(wrapper.text()).toContain('目标上级下已存在同名同类别组织')
     expect(wrapper.text()).not.toContain('已保存组织并重新读取实际资料')
@@ -348,7 +372,8 @@ describe('mature native organization workspace', () => {
     await wrapper.get('select[aria-label="目标组织"]').setValue('1')
     await button(wrapper, '保存归属').trigger('click'); await flushPromises()
     expect(m.update).toHaveBeenCalledTimes(1)
-    expect(m.update).toHaveBeenCalledWith(site, row.device_id, { name: row.name, kind: row.kind, org_id: 1 })
+    expect(m.update).toHaveBeenCalledWith(site, row.device_id, { name: row.name, kind: row.kind, org_id: 1,
+      expected_name:row.name, expected_kind:row.kind, expected_org_id:highId })
     expect(m.detail.mock.calls.length).toBeGreaterThanOrEqual(3)
     expect(m.list.mock.lastCall?.[1].organization).toBe(highId)
     expect(wrapper.find('select[aria-label="目标组织"]').exists()).toBe(false)
