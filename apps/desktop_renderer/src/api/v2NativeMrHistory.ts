@@ -5,10 +5,17 @@ import { syslogHistoryDateNs, syslogHistoryNs } from './v2CopySyslogHistory'
 import type { HistorySelection } from './v2IntegerHistoryIndex'
 export type MrHistoryTarget = Omit<HistorySelection,'kind'>
 export interface MrHistoryCursor { received_ns:string; task_id:string|number }
-export interface MrObservation {ordinal:number;peer_name:string;peer_mac:string;bssid:string;interface:string;reported_link_state:string;rssi:number;radio_mode:string;reported_online_time:string}
+export interface MrObservation {ordinal:number;raw_line_number?:number;peer_name:string;peer_mac:string;bssid:string;interface:string;reported_link_state:string;rssi:number;radio_mode:string;reported_online_time:string}
 export interface AcObservation {ordinal:number;device_clock:string|null;local_ap_name:string;peer_name:string;peer_mac:string;local_mac:string;reported_link_state:string;rssi:number|null;rx_packets:string|number;tx_packets:string|number}
 export interface MrCommand extends MrHistoryCursor {terminal_at_ns?:string;session_id:string|number;source_id:string|number;generation_id:string|number;observed_address:string;observations:(MrObservation|AcObservation)[]}
 interface MrPage {site_id:string|number;launch_id:string;device_id:string|number;address_id:string|number;role:string;operation:string;from_ns:string;before_ns:string;evidence:string;items:MrCommand[];has_more:boolean;next_cursor:MrHistoryCursor|null}
+
+export function validMrRawLineNumbers(rows:readonly (MrObservation|AcObservation)[]):boolean {
+  const lines=rows.map(row=>row && typeof row==='object' && 'interface' in row ? row.raw_line_number : undefined)
+  return lines.every(line=>line===undefined)||lines.every((line,i)=>
+    typeof line==='number'&&Number.isSafeInteger(line)&&line>(lines[i-1]??0))
+}
+
 export async function getNativeMrHistory(target:MrHistoryTarget,{after,signal,operation='MR_MESH_LINK',peer=false}:{after?:MrHistoryCursor;signal:AbortSignal;operation?:'MR_MESH_LINK'|'AC_MESH_LINK';peer?:boolean}):Promise<MrPage>{
   const from=syslogHistoryDateNs(target.from),before=syslogHistoryDateNs(target.before)
   const params=new URLSearchParams({site_id:target.siteId,requested_launch_id:target.launchId,device_id:target.deviceId,address_id:target.addressId,
@@ -25,7 +32,8 @@ export async function getNativeMrHistory(target:MrHistoryTarget,{after,signal,op
     const ns=syslogHistoryNs(item.received_ns),task=integerQuickPingIdText(item.task_id)
     if(ns===null||ns<from||ns>=before||!task||peer&&(syslogHistoryNs(item.terminal_at_ns)===null||BigInt(item.terminal_at_ns!)<ns)||!integerQuickPingIdText(item.session_id)||!integerQuickPingIdText(item.source_id)||!integerQuickPingIdText(item.generation_id)||
       typeof item.observed_address!=='string'||!Array.isArray(item.observations)||!item.observations.length||item.observations.length>256||
-      item.observations.some((row,i)=>row.ordinal!==i+1||[row.peer_name,row.peer_mac,row.reported_link_state].some(v=>typeof v!=='string')||
+      (operation==='MR_MESH_LINK'&&!validMrRawLineNumbers(item.observations))||
+      item.observations.some((row,i)=>!row||row.ordinal!==i+1||[row.peer_name,row.peer_mac,row.reported_link_state].some(v=>typeof v!=='string')||
         (operation==='AC_MESH_LINK'? !('local_ap_name' in row)||[row.local_ap_name,row.local_mac].some(v=>typeof v!=='string')||
           (row.rssi!==null&&!Number.isSafeInteger(row.rssi))||(row.device_clock!==null&&typeof row.device_clock!=='string')||
           [row.rx_packets,row.tx_packets].some(v=>v!==0&&!integerQuickPingIdText(v))

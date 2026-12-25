@@ -2082,6 +2082,9 @@ def test_mr_mesh_return_verifies_original_command_and_host_positive_observations
         assert command["received_ns"]==str(received) and command["terminal_at_ns"]==str(bound.observed_at_ns)
         assert int(command["terminal_at_ns"])>received
         assert command["observations"][0]["rssi"]==51
+        assert [row["raw_line_number"] for row in command["observations"]]==[3,4]
+        for row in command["observations"]:
+            assert row["interface"].encode() in payload.splitlines()[row["raw_line_number"]-1]
         assert observed.json()["evidence"]=="MACHINE_RETURN_TASKS_RAW_FACTS_RECONCILED"
         from datetime import UTC,datetime
         import base64

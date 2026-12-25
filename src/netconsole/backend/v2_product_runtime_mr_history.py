@@ -14,7 +14,7 @@ from netconsole.repositories.v2_persistent_mr_mesh_link import read_native_mesh_
 from netconsole.repositories.v2_persistent_ac_mesh_link import IntegerAcMeshTarget, read_exact_ac_mesh_task, read_ac_mesh_observations
 from netconsole.application.rail_transit.v2_persistent_ac_mesh_link import _rows as ac_rows, _MAX_RAW as MAX_AC_MESH_RAW, C08_MESH_V9
 from types import SimpleNamespace
-from netconsole.services.online_mr.v2_native_mesh_projection import parse_native_mr_mesh_rows, MR_MESH_COMMAND, MAX_MR_MESH_RAW
+from netconsole.services.online_mr.v2_native_mesh_projection import locate_native_mr_mesh_rows, MR_MESH_COMMAND, MAX_MR_MESH_RAW
 
 _PATH = "/api/v2/integer/history-index/mr-mesh"
 _AC_PATH = "/api/v2/integer/history-index/ac-mesh"
@@ -72,19 +72,21 @@ def _verified_command(site, root, item, *, include_raw=False):
                 site,target_identity,item.task_id,item.session_id)
             if exact != task:
                 raise ValueError("Mesh-Link exact admission changed")
+        located = ()
         if ac:
             projection = SimpleNamespace(slot=SimpleNamespace(session_id=item.session_id,sequence=sequence,target=target_identity),
                                          receipt_sha256=item.raw_receipt_sha256)
             rows=ac_rows(projection,payload,item.observed_at_ns)
         else:
+            located = locate_native_mr_mesh_rows(payload)
             rows=tuple((item.session_id,sequence,ordinal,item.device_id,item.address_id,item.source_id,item.generation_id,
                         item.observed_at_ns,*record,item.raw_receipt_sha256)
-                       for ordinal,record in enumerate(parse_native_mr_mesh_rows(payload),1))
+                       for ordinal,(_,record) in enumerate(located,1))
         if len(rows)!=item.fact_count or not 1<=len(rows)<=256:
             raise ValueError("Mesh-Link original observation count differs")
         with site.transaction_guard():
             (read_ac_mesh_observations if ac else read_mr_mesh_observations)(site,rows)
-        observations=wire_mesh_observations(item.operation,tuple(row[8:-1] for row in rows))
+        observations=wire_mesh_observations(item.operation,tuple(row[8:-1] for row in rows),raw_rows=located)
         command={"task_id":encode_id(item.task_id),"session_id":encode_id(item.session_id),
                  "received_ns":str(item.observed_at_ns),"source_id":encode_id(item.source_id),
                  "generation_id":encode_id(item.generation_id),"observed_address":expected["address"],
@@ -92,15 +94,17 @@ def _verified_command(site, root, item, *, include_raw=False):
         return (command,payload,body) if include_raw else command
 
 
-def wire_mesh_observations(operation,records):
+def wire_mesh_observations(operation,records,*,raw_rows=()):
     if operation=="AC_MESH_LINK":
         return [{"ordinal":i,"device_clock":r[0],"local_ap_name":r[1],"peer_name":r[2],"peer_mac":r[3],
                  "local_mac":r[4],"reported_link_state":r[5],"rssi":r[6],"rx_packets":encode_id(r[7]) if r[7] else 0,
                  "tx_packets":encode_id(r[8]) if r[8] else 0} for i,r in enumerate(records,1)]
     if operation=="MR_MESH_LINK":
-        return [{"ordinal":i,"peer_name":r[0],"peer_mac":r[1],"bssid":r[2],"interface":r[3],
+        if tuple(record for _, record in raw_rows) != tuple(records):
+            raise ValueError("MR Raw row locators do not reconcile with the verified observations")
+        return [{"ordinal":i,"raw_line_number":line,"peer_name":r[0],"peer_mac":r[1],"bssid":r[2],"interface":r[3],
                  "reported_link_state":r[4],"rssi":r[5],"radio_mode":r[6],"reported_online_time":r[7]}
-                for i,r in enumerate(records,1)]
+                for i,(line,r) in enumerate(raw_rows,1)]
     raise ValueError("invalid Mesh-Link observations operation")
 
 
@@ -110,9 +114,10 @@ def verified_peer_command(site,root,item,received,*,operation,include_raw=False)
         payload,body,records,source=_verify_imported_mesh_evidence(site,root,pins,item,operation=operation,include_observations=True)
     if source["received_ns"]!=received or len(records)!=item.fact_count:
         raise ValueError("peer Mesh-Link original receipt differs from selected observation")
+    located = locate_native_mr_mesh_rows(payload) if operation=="MR_MESH_LINK" else ()
     command={"task_id":encode_id(item.task_id),"session_id":encode_id(item.session_id),"received_ns":str(received),
              "terminal_at_ns":str(item.observed_at_ns),"source_id":encode_id(item.source_id),"generation_id":encode_id(item.generation_id),
-             "observed_address":source["address"],"observations":wire_mesh_observations(operation,records)}
+             "observed_address":source["address"],"observations":wire_mesh_observations(operation,records,raw_rows=located)}
     return (command,payload,body) if include_raw else command
 
 

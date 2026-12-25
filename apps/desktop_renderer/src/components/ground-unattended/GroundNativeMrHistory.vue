@@ -61,7 +61,7 @@ defineExpose({stop,restart:()=>load(),loading})
       <p v-if="item.terminal_at_ns">原接收时间见标题，任务终态记录：{{stamp(item.terminal_at_ns)}}</p>
       <ul><li v-for="row in item.observations" :key="row.ordinal">{{row.peer_name || row.peer_mac}} · {{row.reported_link_state}} · RSSI {{row.rssi ?? '未报告'}} ·
         <template v-if="'local_ap_name' in row">本端 {{row.local_ap_name}} · MAC {{row.local_mac}} · RX {{row.rx_packets}} / TX {{row.tx_packets}} · 设备报告时间 {{row.device_clock ?? '未报告'}}</template>
-        <template v-else>{{row.interface}} · {{row.radio_mode}} · 在线时长 {{row.reported_online_time}} · BSSID {{row.bssid}}</template></li></ul>
+        <template v-else>{{row.interface}} · {{row.radio_mode}} · 在线时长 {{row.reported_online_time}} · BSSID {{row.bssid}}<template v-if="row.raw_line_number !== undefined"> · 原始回显第 {{row.raw_line_number}} 行</template></template></li></ul>
     </details>
   </div>
   <el-button :disabled="loading||index===0" @click="load(index-1,cursors[index-1])">{{ac?'AC':'MR'}} 上一页</el-button> 第 {{index+1}} 页

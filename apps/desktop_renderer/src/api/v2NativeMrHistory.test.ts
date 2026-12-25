@@ -21,3 +21,18 @@ it.each([{...page,evidence:'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED'},{..
  vi.stubGlobal('fetch',vi.fn(async()=>response(value)))
  await expect(getNativeMrHistory(target,{peer:true,signal:new AbortController().signal})).rejects.toThrow('MR')
 })
+
+const pageWithRawLines=(lines:readonly unknown[])=>({...page,items:[{...item,observations:lines.map((line,i)=>({
+  ...item.observations[0],ordinal:i+1,raw_line_number:line,
+}))}]})
+
+it('keeps original raw line gaps without changing observation order',async()=>{
+ const located=pageWithRawLines([5,7])
+ vi.stubGlobal('fetch',vi.fn(async()=>response(located)))
+ expect((await getNativeMrHistory(target,{peer:true,signal:new AbortController().signal})).items).toEqual(located.items)
+})
+
+it.each([[0,7],[5,5],[7,5],[5,undefined],[undefined,7],[5,'7'],[5,7.5]])('rejects invalid raw lines %s and %s',async(first,second)=>{
+ vi.stubGlobal('fetch',vi.fn(async()=>response(pageWithRawLines([first,second]))))
+ await expect(getNativeMrHistory(target,{peer:true,signal:new AbortController().signal})).rejects.toThrow('MR')
+})

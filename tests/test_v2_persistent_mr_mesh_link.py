@@ -17,7 +17,7 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_integer_identity import SourceDeviceKey
 from netconsole.repositories import v2_integer_foundation as foundation
 from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment, _ReadOnlySite
-from netconsole.services.online_mr.v2_native_mesh_projection import MR_MESH_COMMAND, parse_native_mr_mesh_rows
+from netconsole.services.online_mr.v2_native_mesh_projection import MR_MESH_COMMAND, locate_native_mr_mesh_rows, parse_native_mr_mesh_rows
 
 # Exact real H3C table field form from the existing mature online MR parser tests.
 _RESPONSE = (f"<MR>{MR_MESH_COMMAND}\n"
@@ -25,6 +25,16 @@ _RESPONSE = (f"<MR>{MR_MESH_COMMAND}\n"
              " bc5a-3457-7540         bc5a-3457-755f 51   74ad-cb9d-3321 WLAN-MeshLink694  Active(ax)       00h 36m 52s\n"
              "                        4ce9-e4ef-aae0 30   5cf7-9605-960f WLAN-MeshLink24   Standby(a)       00h 43m 07s\n"
              "<MR>\n").encode()
+
+
+def test_mr_mesh_raw_line_numbers_preserve_blank_lines_and_separators():
+    opening, header, active, standby, closing_prompt = _RESPONSE.splitlines()
+    raw = b"\r\n".join((b"", opening, header, b"--- ---", active, b"  ", standby, closing_prompt, b""))
+    located = locate_native_mr_mesh_rows(raw)
+    assert [line for line, _ in located] == [5, 7]
+    assert tuple(record for _, record in located) == parse_native_mr_mesh_rows(_RESPONSE)
+    for line, record in located:
+        assert record[3].encode() in raw.splitlines()[line - 1]
 
 
 @pytest.fixture
@@ -1056,7 +1066,7 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
     enrollment=old_slot.reservation.enrollment
     receipt=ApprovedCatalogReceipt(enrollment.root,enrollment.approved_root_volume_id,enrollment.approved_root_file_id,
         site.site_id,_SCHEMA_VERSION,enrollment.approved_snapshot_sha256,enrollment.approved_ready_marker_sha256)
-    selection=ApprovedCatalogSelection(TrustedCatalogReceiptLocation(Path("/isolated-runtime-control"),"a"*16,"9"*32),site.site_id)
+    selection=ApprovedCatalogSelection(TrustedCatalogReceiptLocation(Path.cwd()/"NetConsole-V2-Operator"/"mr-runtime-control-profile","a"*16,"9"*32),site.site_id)
     @contextmanager
     def reserve(approved,*,approved_static_file_id,approved_tasks_file_id,native_static_write=False):
         assert approved.enrollment==enrollment and approved_static_file_id==old_slot.static_file_id
@@ -1143,6 +1153,9 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         item, = history.json()["items"]
         assert item["source_id"]==local_source and item["received_ns"]==str(observed)
         assert [row["reported_link_state"] for row in item["observations"]]==["Active(ax)","Standby(a)"]
+        assert [row["raw_line_number"] for row in item["observations"]]==[3,4]
+        for row in item["observations"]:
+            assert row["interface"].encode() in _RESPONSE.splitlines()[row["raw_line_number"]-1]
         assert history.json()["has_more"] is False
         from datetime import datetime,UTC
         import base64
