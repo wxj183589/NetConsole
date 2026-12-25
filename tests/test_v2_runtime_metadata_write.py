@@ -604,6 +604,49 @@ def test_enrolled_retire_preserves_integer_references_and_history(admitted):
     assert all(path.read_bytes()==before for path,before in nonstatic.items())
     assert (admitted.site.directory/"raw"/"preserved.bin").read_bytes()==b"isolated historical raw"
 
+@pytest.mark.parametrize("changed", ["name", "organization"])
+@pytest.mark.parametrize("role", ["PRIMARY", "BACKUP"])
+def test_address_enrollment_rejects_stale_metadata_without_overwriting_current_archive(admitted, changed, role):
+    owner = admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as session:
+        device = admitted.device if role == "BACKUP" else session.mutate(lambda site: site.save_device(
+            "before", kind="switch", org_id=admitted.line, primary_address=None, backup_address="192.0.2.2"))
+        other = session.mutate(lambda site: site.register_organization("Other", "station", admitted.line))
+        current_name = "Changed independently" if changed == "name" else "before"
+        current_org = other if changed == "organization" else admitted.line
+        session.mutate(lambda site: site.save_device(
+            current_name, kind="switch", org_id=current_org, device_id=device))
+    payload = {"name":"before", "kind":"switch", "org_id":admitted.line,
+               "primary_address":"192.0.2.1", "backup_address":"192.0.2.2",
+               "expected_name":"before", "expected_kind":"switch", "expected_org_id":str(admitted.line),
+               "expected_primary_address":"192.0.2.1" if role == "BACKUP" else None,
+               "expected_backup_address":"192.0.2.2" if role == "PRIMARY" else None}
+    with owner.hold_site() as (site, _, __), site._open("static") as db:
+        original_addresses = db.execute("SELECT address_id,role,address FROM management_addresses WHERE device_id=? ORDER BY address_id", (device,)).fetchall()
+    before = {path:path.read_bytes() for path in admitted.site.directory.glob("*.sqlite3")}
+    receipt = owner.static_receipt
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a"*32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        path = f"/api/v2/integer/catalog/devices/{device}"
+        response = client.put(path, params={"site_id":"8"}, headers={"x-netconsole-session":"a"*32}, json=payload)
+        assert response.status_code == 409, response.text
+        assert response.json()["detail"] == "device metadata changed; refresh before editing"
+        assert owner.static_receipt == receipt
+        assert all(path.read_bytes() == raw for path, raw in before.items())
+        # A fresh explicit baseline permits the intended addition and metadata edit.
+        payload.update(expected_name=current_name, expected_org_id=str(current_org))
+        accepted = client.put(path, params={"site_id":"8"}, headers={"x-netconsole-session":"a"*32}, json=payload)
+        assert accepted.status_code == 200, accepted.text
+    restarted = admitted.admission()
+    with restarted.hold_site() as (site, _, __), site._open("static") as db:
+        assert db.execute("SELECT name,org_id FROM devices WHERE device_id=?", (device,)).fetchone() == ("before", admitted.line)
+        addresses = db.execute("SELECT address_id,role,address FROM management_addresses WHERE device_id=? ORDER BY address_id", (device,)).fetchall()
+        assert len(addresses) == 2 and addresses[:1] == original_addresses
+        assert {(role, value) for _, role, value in addresses} == {("PRIMARY", "192.0.2.1"), ("BACKUP", "192.0.2.2")}
+
+
 def test_enrolled_backup_enrollment_http_retains_old_address_id_and_history(admitted):
     owner=admitted.owner
     headers={"x-netconsole-session":"a"*32}
