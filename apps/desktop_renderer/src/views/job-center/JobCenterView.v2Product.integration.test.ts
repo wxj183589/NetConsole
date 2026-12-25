@@ -119,6 +119,7 @@ describe('JobCenterView V2 product integration', () => {
 
     expect(mocks.getIntegerUnattendedTasks).toHaveBeenCalledWith(scope)
     expect(mocks.apiRequest).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="v2-task-prior-launch-notice"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="v2-job-metrics"]').exists()).toBe(true)
     expect(wrapper.text()).toContain('Quick Ping')
     expect(wrapper.text()).toContain('结果已验证')
@@ -139,6 +140,69 @@ describe('JobCenterView V2 product integration', () => {
     expect(resources).toContain('后端常驻内存 150.0 MiB')
     expect(resources).toContain('不是已持久化任务')
     wrapper.unmount()
+  })
+
+  const priorLaunchFallback = {
+    model: 'netconsole-v2-integer', schema_version: 1, status: 'ready', profile: 'persistent-readonly',
+    site_id: scope.siteId, launch_id: scope.launchId, launch_fallback_reason: 'PRIOR_LAUNCH_CLOSE_PROOF_MISSING',
+  }
+  const priorLaunchNotice = '[data-testid="v2-task-prior-launch-notice"]'
+
+  it('explains read-only task summaries when the matching launch has no prior shutdown proof', async () => {
+    mocks.getIntegerRuntimeReady.mockResolvedValue(priorLaunchFallback)
+    mocks.getIntegerUnattendedTasks.mockRejectedValueOnce(new Error('native task owner unavailable'))
+    mocks.getIntegerUnattendedStatus.mockRejectedValueOnce(new Error('native status owner unavailable'))
+    mocks.apiRequest.mockResolvedValueOnce({
+      site_id: scope.siteId, launch_id: scope.launchId, next_cursor: null, unknown_time_count: 0,
+      items: [{
+        task_id: 12, session_id: 13, operation: 'HEARTBEAT', state: 'RUNNING',
+        device_id: 11, address_id: 22, device_name: '测试设备', current_address: '127.0.0.1', role: 'BACKUP',
+        outcome: null, completed_at_ns: null, admitted_at_ns: null, fact_count: null, raw_receipt_sha256: null,
+        quick_ping_fact_evidence: null, first_probe_received_at: null, last_probe_received_at: null,
+      }],
+    })
+    const AlertStub = defineComponent({ props: ['title', 'description'], template: '<div>{{ title }} {{ description }}</div>' })
+    const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': AlertStub, 'el-skeleton': true, RouterLink: true } } })
+    try {
+      await flushPromises()
+      expect(wrapper.get(priorLaunchNotice).text()).toContain('缺少上一次正式运行的停机证明')
+      expect(wrapper.get(priorLaunchNotice).text()).toContain('可查询已保存的任务摘要')
+      expect(wrapper.text()).not.toContain('native task owner unavailable')
+      expect(wrapper.find('[data-testid="v2-task-stop"]').exists()).toBe(false)
+      const history = wrapper.get('[data-testid="v2-task-history"]')
+      await history.get('[data-testid="v2-task-history-query"]').trigger('click')
+      await flushPromises()
+      const row = history.get('tbody tr').text()
+      expect(row).toContain('记录为运行中')
+      expect(row).not.toContain('已完成')
+      expect(row).not.toContain('Facts 0')
+      expect(history.find('[data-testid="v2-persisted-task-raw"]').exists()).toBe(false)
+      expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+      expect(mocks.downloadBackendResource).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([{ site_id: '42' }, { launch_id: 'b'.repeat(32) }])('ignores a fallback reason from another scope (%j)', async (mismatch) => {
+    mocks.getIntegerRuntimeReady.mockResolvedValue({ ...priorLaunchFallback, ...mismatch })
+    const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': true, 'el-skeleton': true } } })
+    try {
+      await flushPromises()
+      expect(wrapper.find(priorLaunchNotice).exists()).toBe(false)
+      expect(wrapper.text()).toContain('结果已验证')
+    } finally { wrapper.unmount() }
+  })
+
+  it('ignores a pending fallback response after the active site changes', async () => {
+    let deliver!: (ready: typeof priorLaunchFallback) => void
+    mocks.getIntegerRuntimeReady.mockReturnValueOnce(new Promise(resolve => { deliver = resolve }))
+    const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': true, 'el-skeleton': true } } })
+    try {
+      setActiveSiteContext({ site_id: '42', display_name: '其他局点', revision: 'b'.repeat(32) })
+      deliver(priorLaunchFallback)
+      await flushPromises()
+      expect(wrapper.find(priorLaunchNotice).exists()).toBe(false)
+      expect(wrapper.find('[data-testid="v2-task-history"]').exists()).toBe(false)
+    } finally { wrapper.unmount() }
   })
 
   it('keeps MR and AC Mesh Raw replay and state refresh semantics separate', async () => {

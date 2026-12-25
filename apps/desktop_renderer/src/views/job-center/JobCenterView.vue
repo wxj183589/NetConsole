@@ -98,6 +98,7 @@ let searchTimer: ReturnType<typeof setTimeout> | undefined
 let pageActive = false
 let pendingTaskId = ''
 const v2Snapshot = ref<IntegerUnattendedTasks>()
+const v2PriorLaunchCloseProofMissing = ref(false)
 const v2Budget = ref<IntegerRuntimeReady['collection_finite_budget']>()
 const v2Resources = ref<IntegerRuntimeReady['collection_disk_resources']>()
 const v2HistoryCopyReadonly = ref(true)
@@ -235,7 +236,7 @@ const v2TaskEvidenceLabel = computed(() => {
 const v2NativeStatus=computed(()=>v2ScopeMatches()?v2StopReceipt.value??v2Snapshot.value??v2ObservedStatus.value:undefined)
 const v2StateLabel=computed(()=>v2StopRequested.value&&!v2StopReceipt.value?'停止未确认'
   :v2NativeStatus.value?v2StateLabels[v2NativeStatus.value.state]:'未读取')
-const v2CanStop = computed(() => v2ScopeMatches()&&!v2Stopping.value&&!v2Confirming.value
+const v2CanStop = computed(() => v2ScopeMatches()&&!v2PriorLaunchCloseProofMissing.value&&!v2Stopping.value&&!v2Confirming.value
   && (['OPEN','DRAIN_PENDING'].includes(v2NativeStatus.value?.state||'')||v2StopRequested.value&&!v2NativeStatus.value))
 const v2OwnerRows = computed(() => {
   const status=v2NativeStatus.value
@@ -337,6 +338,7 @@ function stopPolling(): void {
   v2RequestVersion += 1
   v2StatusVersion+=1;v2StatusReading.value=false
   v2Loading.value = false
+  v2PriorLaunchCloseProofMissing.value = false
   v2Budget.value = undefined
   v2Resources.value = undefined
   v2HistoryCopyReadonly.value = true
@@ -365,12 +367,16 @@ function v2ScopeReady(): boolean {
   return true
 }
 
-function applyV2ResourceStatus(ready: IntegerRuntimeReady): void {
+function applyV2RuntimeStatus(ready: IntegerRuntimeReady): void {
+  v2PriorLaunchCloseProofMissing.value = false
   v2Budget.value = undefined
   v2Resources.value = undefined
   v2HistoryCopyReadonly.value = true
   if (!v2Scope || ready.model !== 'netconsole-v2-integer' || ready.schema_version !== 1
     || ready.status !== 'ready' || String(ready.site_id) !== String(v2Scope.siteId) || ready.launch_id !== v2Scope.launchId) return
+  v2PriorLaunchCloseProofMissing.value = ready.profile === 'persistent-readonly'
+    && ready.launch_fallback_reason === 'PRIOR_LAUNCH_CLOSE_PROOF_MISSING'
+  if (v2PriorLaunchCloseProofMissing.value) return
   const copied = (ready as IntegerRuntimeReady & {stopped_copy_readonly?: unknown}).stopped_copy_readonly
   v2HistoryCopyReadonly.value = copied !== undefined && copied !== false
   const count = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0
@@ -399,7 +405,7 @@ function applyV2StopReceipt(status:IntegerUnattendedStatus):boolean {
   return true
 }
 async function refreshV2StopStatus():Promise<void>{
-  if((!v2StopRequested.value&&v2Snapshot.value)||v2Stopping.value||v2StatusReading.value||!v2ScopeMatches()
+  if(v2PriorLaunchCloseProofMissing.value||(!v2StopRequested.value&&v2Snapshot.value)||v2Stopping.value||v2StatusReading.value||!v2ScopeMatches()
     ||['DRAINED','DRAIN_FAILED'].includes(v2StopReceipt.value?.state||''))return
   const scope={...v2Scope!},version=++v2StatusVersion
   v2StatusReading.value=true
@@ -428,8 +434,20 @@ async function refreshV2Tasks(): Promise<void> {
       getIntegerUnattendedTasks(scope), getIntegerRuntimeReady(),
     ])
     if (version !== v2RequestVersion || !v2ScopeReady()) return
-    if (ready.status === 'fulfilled') applyV2ResourceStatus(ready.value)
-    else { v2Budget.value = undefined; v2Resources.value = undefined; v2HistoryCopyReadonly.value = true }
+    if (ready.status === 'fulfilled') applyV2RuntimeStatus(ready.value)
+    else {
+      v2PriorLaunchCloseProofMissing.value = false
+      v2Budget.value = undefined
+      v2Resources.value = undefined
+      v2HistoryCopyReadonly.value = true
+    }
+    if (v2PriorLaunchCloseProofMissing.value) {
+      v2Snapshot.value = undefined
+      v2ObservedStatus.value = undefined
+      v2StatusVersion += 1
+      v2StatusReading.value = false
+      return
+    }
     if (tasks.status === 'rejected') throw tasks.reason
     if(v2StopReceipt.value&&!applyV2StopReceipt(tasks.value)){
       // An older OPEN or nonmatching terminal response is not current task
@@ -494,7 +512,7 @@ async function stopV2Tasks(): Promise<void> {
   }
 }
 
-const v2CanIndividualStop=computed(()=>v2ScopeMatches()&&!v2Stopping.value&&!v2StopRequested.value&&v2NativeStatus.value?.state==='OPEN')
+const v2CanIndividualStop=computed(()=>v2ScopeMatches()&&!v2PriorLaunchCloseProofMissing.value&&!v2Stopping.value&&!v2StopRequested.value&&v2NativeStatus.value?.state==='OPEN')
 const v2HeartbeatWindow = computed(()=>v2Snapshot.value?.other_runs.find(run=>run.owner==='heartbeat'&&run.individual_stop_available&&run.run_id!==null))
 const v2HeartbeatStopping=ref(false)
 async function stopV2HeartbeatWindow(selected?:{run_id:string|number|null}):Promise<void>{
@@ -634,6 +652,7 @@ watch([() => activeSiteContext.value?.siteId, siteContextState, () => activeSite
     v2StatusVersion+=1;v2StatusReading.value=false
     v2Snapshot.value = undefined
     v2ObservedStatus.value=undefined
+    v2PriorLaunchCloseProofMissing.value = false
     if(!v2ScopeMatches()){v2StopReceipt.value=undefined;v2StopRequested.value=false;v2IndividualReceipts.value.clear()}
     v2Error.value = ''
     if (v2PollingTimer !== undefined) void refreshV2Tasks()
@@ -797,7 +816,7 @@ function residentProgressLabel(task: TaskItem): string {
             <div><h2>当前任务</h2></div>
             <div class="job-toolbar-actions">
               <el-button :icon="Refresh" :loading="v2Loading" data-testid="v2-task-refresh" @click="refreshV2Tasks">刷新</el-button>
-              <el-button type="danger" :loading="v2Stopping" :disabled="!v2CanStop" data-testid="v2-task-stop" @click="stopV2Tasks">{{v2NativeStatus?.state==='DRAIN_PENDING'?'继续确认排空':v2StopRequested&&!v2StopReceipt?'重试停止确认':'停止并排空'}}</el-button>
+              <el-button v-if="!v2PriorLaunchCloseProofMissing" type="danger" :loading="v2Stopping" :disabled="!v2CanStop" data-testid="v2-task-stop" @click="stopV2Tasks">{{v2NativeStatus?.state==='DRAIN_PENDING'?'继续确认排空':v2StopRequested&&!v2StopReceipt?'重试停止确认':'停止并排空'}}</el-button>
             </div>
           </div>
           <el-alert v-if="v2Error" :title="v2Error" type="warning" :closable="false" show-icon />
@@ -807,7 +826,11 @@ function residentProgressLabel(task: TaskItem): string {
             <span v-if="v2Resources">数据盘可用 {{ mib(v2Resources.free_bytes) }} · 主机 CPU {{ v2Resources.host_cpu_percent == null ? '未确认' : v2Resources.host_cpu_percent.toFixed(1) + '%' }} · 后端常驻内存 {{ mib(v2Resources.backend_rss_bytes) }}</span>
             <small>调度槽位和等待项不是已持久化任务；资源不足时仅阻止新增，已接收数据仍需排空。</small>
           </div>
-          <el-skeleton v-if="v2Loading && !v2Snapshot && !v2NativeStatus" class="job-error" :rows="4" aria-label="正在加载任务" />
+          <el-alert v-if="v2PriorLaunchCloseProofMissing" data-testid="v2-task-prior-launch-notice"
+            :title="t('runtime_self_check.prior_launch_missing', '缺少上一次正式运行的停机证明，当前局点只能读取。')"
+            :description="t('job_center.prior_launch_summaries', '可查询已保存的任务摘要。当前无法停止旧任务或回放历史 Raw。')"
+            type="warning" :closable="false" show-icon />
+          <el-skeleton v-else-if="v2Loading && !v2Snapshot && !v2NativeStatus" class="job-error" :rows="4" aria-label="正在加载任务" />
           <template v-else>
             <p v-if="v2HeartbeatWindow">Heartbeat {{ v2HeartbeatWindow.target?.address }} · {{ v2HeartbeatWindow.target?.role==='BACKUP'?'备用地址':'主管理地址' }}
               <el-button link type="danger" :loading="v2HeartbeatStopping" :disabled="v2HeartbeatStopping || !v2CanIndividualStop || hasIndividualReceipt(heartbeatStopKey(v2HeartbeatWindow.run_id))" data-testid="v2-heartbeat-window-stop" @click="stopV2HeartbeatWindow()">{{ hasIndividualReceipt(heartbeatStopKey(v2HeartbeatWindow.run_id)) ? '退出已确认' : '停止此 Heartbeat 窗口' }}</el-button>
