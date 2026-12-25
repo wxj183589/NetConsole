@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from fastapi.testclient import TestClient
+from netconsole.backend.v2_product_runtime_syslog import ProductRuntimeSyslog
 
 from netconsole.application.rail_transit import (
     v2_persistent_syslog_raw_run as raw,
