@@ -4,6 +4,7 @@ from io import BytesIO
 from fastapi.testclient import TestClient
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import PatternFill
+import pytest
 
 pytest_plugins = ("test_v2_runtime_metadata_write",)
 
@@ -250,3 +251,51 @@ def test_native_import_preview_atomic_create_and_duplicate_rejection(admitted):
         assert db.execute("SELECT name FROM devices ORDER BY device_id").fetchall()==[("before",),("AC A",),("B",)]
         assert db.execute("SELECT role,address FROM management_addresses WHERE device_id=?",(created[0]["device_id"],)).fetchall()==[("PRIMARY","192.0.2.10")]
     assert all(p.read_bytes()==raw for p,raw in before.items() if p.name!="static.sqlite3")
+
+
+@pytest.mark.parametrize("changed_node", ["parent", "grandparent", "unrelated"])
+def test_import_preview_tracks_destination_ancestors_without_global_invalidation(admitted, changed_node):
+    owner = admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as writer:
+        area = writer.mutate(lambda site: site.register_organization("Area", "other", admitted.line))
+        station = writer.mutate(lambda site: site.register_organization("Station", "station", area))
+        unrelated = writer.mutate(lambda site: site.register_organization("Unrelated", "other", admitted.line))
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    path = "/api/v2/integer/catalog/devices/batch-create"
+    destination = {"org_id": str(station), "name": "Station", "kind": "station",
+                   "parent_org_id": str(area)}
+    payload = {"text": "名称\t类型\t主地址\t备用地址\nNew switch\tswitch\t192.0.2.88\t",
+               "destination": destination}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        preview = client.post(path + "/preview", params=scope, headers=headers, json=payload)
+        assert preview.status_code == 200 and not preview.json()["errors"]
+        changed_id, old_name, kind, parent = {
+            "parent": (area, "Area", "other", admitted.line),
+            "grandparent": (admitted.line, "line", "line", None),
+            "unrelated": (unrelated, "Unrelated", "other", admitted.line),
+        }[changed_node]
+        renamed = client.put(f"/api/v2/integer/catalog/organizations/{changed_id}/rename",
+                             params={"site_id": "8"}, headers=headers, json={"name": "Renamed organization",
+                             "expected_name": old_name, "expected_kind": kind, "expected_parent_id": parent})
+        assert renamed.status_code == 200, renamed.text
+        refreshed = client.post(path + "/preview", params=scope, headers=headers, json=payload).json()
+        assert not refreshed["errors"]
+        before = {p: p.read_bytes() for p in admitted.site.directory.glob("*.sqlite3")}
+        stale = client.post(path, params=scope, headers=headers,
+                            json=payload | {"preview_digest": preview.json()["preview_digest"]})
+        if changed_node == "unrelated":
+            assert refreshed["preview_digest"] == preview.json()["preview_digest"]
+            assert stale.status_code == 200 and len(stale.json()["rows"]) == 1
+            return
+        assert stale.status_code == 409, stale.text
+        assert stale.json()["detail"]["code"] == "DEVICE_IMPORT_REJECTED"
+        assert all(p.read_bytes() == raw for p, raw in before.items())
+        assert refreshed["preview_digest"] != preview.json()["preview_digest"]
+        created = client.post(path, params=scope, headers=headers,
+                              json=payload | {"preview_digest": refreshed["preview_digest"]})
+        assert created.status_code == 200, created.text
+        assert len(created.json()["rows"]) == 1

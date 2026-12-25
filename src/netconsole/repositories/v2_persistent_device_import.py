@@ -21,6 +21,22 @@ def parse_import_scope(payload,*,commit=False):
         d=(_id(d["org_id"]),d["name"],d["kind"],_id(d["parent_org_id"],True))
     if commit and (type(digest) is not str or len(digest)!=64 or any(c not in "0123456789abcdef" for c in digest)):raise ValueError("exact preview digest required")
     return text,d,digest
+def _destination_path(db, org):
+    path = []
+    seen = set()
+    while org is not None:
+        if org in seen:
+            raise BatchScopeChanged("destination organization hierarchy changed")
+        seen.add(org)
+        row = db.execute(
+            "SELECT org_id,name,kind,parent_org_id FROM organizations WHERE org_id=?", (org,),
+        ).fetchone()
+        if row is None:
+            raise BatchScopeChanged("destination organization hierarchy changed")
+        path.append(row)
+        org = row[3]
+    return path
+
 def _preview(db,text,d):
     org=_validate_destination(db,d);rows=[];errors=[];seen=set();count=0
     reader=csv.reader(StringIO(text.lstrip("\ufeff")),delimiter="\t",strict=True)
@@ -70,7 +86,7 @@ def _preview(db,text,d):
                 errors.append(error)
     except csv.Error:errors.append({"line":reader.line_num,"message":"表格格式无法解析"})
     if not count:errors.append({"line":2,"message":"没有设备记录"})
-    digest=sha256(json.dumps({"rows":rows,"destination":d},ensure_ascii=False,separators=(",",":"),sort_keys=True).encode()).hexdigest() if not errors else None
+    digest=sha256(json.dumps({"rows":rows,"destination":d,"destination_path":_destination_path(db,org)},ensure_ascii=False,separators=(",",":"),sort_keys=True).encode()).hexdigest() if not errors else None
     return rows,errors,digest
 def preview_device_import(site,text,d):
     with closing(site._open("static")) as db:
