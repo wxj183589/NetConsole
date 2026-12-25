@@ -41,8 +41,10 @@ let starts:Array<ApConnectionCursor|undefined>=[undefined]
 const identityKey=(target:MrHistoryTarget)=>JSON.stringify([target.siteId,target.launchId,target.deviceId,target.addressId,target.role])
 const scopeKey=(target=props.target)=>JSON.stringify([identityKey(target),target.from,target.before])
 const rowKey=(row:ApConnectionEvent)=>[row.raw_session_id,row.raw_stream_id,row.sequence].join('/')
-const labels={LINK_UP:'设备报告链路建立',LINK_DOWN:'设备报告链路断开',ACTIVE_LINK_SWITCH:'设备报告主链路切换'}
-const reported={MESH_LINKUP:'链路建立原文',MESH_LINKDOWN:'链路断开原文',MESH_ACTIVELINK_SWITCH:'主链路切换原文'}
+const labels={LINK_UP:'设备报告链路建立',LINK_DOWN:'设备报告链路断开',ACTIVE_LINK_SWITCH:'设备报告主链路切换',
+  AP_ONLINE:'APMGR 报告 AP 上线',AP_OFFLINE:'APMGR 报告 AP 下线'}
+const reported={MESH_LINKUP:'链路建立原文',MESH_LINKDOWN:'链路断开原文',MESH_ACTIVELINK_SWITCH:'主链路切换原文',
+  APMGR_AP_ONLINE:'AP 上线原文',APMGR_AP_OFFLINE:'AP 下线原文'}
 function clearRaw(){
   rawRequest?.abort();rawRequest=undefined;raw.value=null;rawLoading.value=false;rawError.value='';copyStatus.value=''
 }
@@ -58,20 +60,25 @@ function reconnectPeer(value:string|null){
 function scanReconnect(items:readonly ApConnectionEvent[],target:MrHistoryTarget,after?:ApConnectionCursor){
   const search=reconnect.value
   if(!search||search.end||search.ambiguous)return
-  const start=search.start.row,peer=reconnectPeer(start.peer_mac)
+  const start=search.start.row,peer=reconnectPeer(start.peer_mac),apName=start.ap_name
   const match=items.find(row=>{
-    if(row.reported_event_type==='MESH_ACTIVELINK_SWITCH'||String(row.source_id)!==String(start.source_id)||
-      String(row.generation_id)!==String(start.generation_id))return false
+    if(String(row.source_id)!==String(start.source_id)||String(row.generation_id)!==String(start.generation_id))return false
+    if(start.event_kind==='AP_ONLINE')return row.reported_event_type.startsWith('APMGR_')&&(row.ap_name===apName||!row.ap_name?.trim())
+    if(row.reported_event_type.startsWith('APMGR_')||row.reported_event_type==='MESH_ACTIVELINK_SWITCH')return false
     const reportedPeer=reconnectPeer(row.peer_mac)
     return !reportedPeer||reportedPeer===peer
   })
   if(!match)return
-  reconnect.value=match.event_kind==='LINK_UP'&&reconnectPeer(match.peer_mac)===peer&&BigInt(match.received_ns)>BigInt(start.received_ns)
+  const expectedEnd=start.event_kind==='AP_ONLINE'?'AP_OFFLINE':'LINK_UP'
+  const sameEndpoint=start.event_kind==='AP_ONLINE'?match.ap_name===apName:reconnectPeer(match.peer_mac)===peer
+  reconnect.value=match.event_kind===expectedEnd&&sameEndpoint&&BigInt(match.received_ns)>BigInt(start.received_ns)
     ?{...search,end:{row:match,target,after}}:{...search,ambiguous:true}
 }
-function findReconnect(row:ApConnectionEvent){
+function findConnectionInterval(row:ApConnectionEvent){
   const current=rows.value
-  if(loading.value||!current||!visibleRows.value.includes(row)||row.event_kind!=='LINK_DOWN'||!reconnectPeer(row.peer_mac))return
+  const meshStart=row.event_kind==='LINK_DOWN'&&!!reconnectPeer(row.peer_mac)
+  const apStart=row.event_kind==='AP_ONLINE'&&!!row.ap_name?.trim()
+  if(loading.value||!current||!visibleRows.value.includes(row)||(!meshStart&&!apStart))return
   clearRaw()
   const after=starts[page.value-1],target={...props.target}
   reconnect.value={start:{row,target,after}}
@@ -141,7 +148,7 @@ onBeforeUnmount(reset)
 <template>
   <section aria-label="AP 连接事件原始证据" class="ap-connection-evidence">
     <h4>AP 连接事件（设备显式报告）</h4>
-    <p>独立于上方日志筛选，仅列出当前管理地址及接收时间窗内已提交、已核证的 WMESH 日志事件。MR/AC 命令采样和设备报告的无年份切换历史不混入此事件表；不推断 AP 整数身份、列车位置、在线时长或丢包因果。未关联及仅原始/未提交记录不在此索引内。</p>
+    <p>独立于上方日志筛选，仅列出当前管理地址及接收时间窗内已提交、已核证的 WMESH/APMGR 日志事件。MR/AC 命令采样和设备报告的无年份切换历史不混入此事件表；不推断 AP 整数身份、列车位置、在线时长或丢包因果。未关联及仅原始/未提交记录不在此索引内。</p>
     <div class="ap-event-actions">
       <label>{{ t('ground.ap_connection.mac_field', '本批 MAC 字段') }}
         <select v-model="macField" data-testid="ap-connection-mac-field">
@@ -159,13 +166,13 @@ onBeforeUnmount(reset)
     <p v-if="error" role="alert">{{error}}</p>
     <p v-if="rows" data-testid="ap-connection-coverage" role="status">第 {{page}} 页，已扫描 {{scanned}} 条已提交且已关联日志；本页 {{rows.length}} 条 AP 连接报告。<span v-if="hasMacFilter">{{ t('ground.ap_connection.mac_matches', '本批筛选显示 {count} 条，匹配所选字段的当前或此前端点。').replace('{count}', String(visibleRows.length)) }}</span>{{next?'仍有下一批日志。':'已到所选索引窗口末页。'}}空页不代表未发生事件，或其他原始数据不存在。</p>
     <article v-if="reconnect" data-testid="ap-reconnect-evidence">
-      <h5>{{ t('ground.ap_connection.reconnect', '断开与重连报告') }} · {{ reconnect.start.row.peer_mac }}</h5>
-      <p v-if="reconnect.ambiguous" role="status">{{ t('ground.ap_connection.reconnect_ambiguous', '后续报告存在重复断开、端点不明或接收时间相同的情况，无法配对。') }}</p>
-      <p v-else-if="!rows" role="status">{{ t('ground.ap_connection.reconnect_adjacent', '已保留前一时间窗的断开报告。请查询当前时间窗以继续查找重连。') }}</p>
-      <p v-else-if="!reconnect.end" role="status">{{ next?t('ground.ap_connection.reconnect_next', '已扫描批次未找到匹配的建立报告。请继续读取下一批日志。'):t('ground.ap_connection.reconnect_missing', '已扫描批次未找到匹配的建立报告。') }}</p>
-      <p v-else>{{ t('ground.ap_connection.reconnect_elapsed', '两条报告的接收时间差') }} {{ reconnectSeconds }} s。{{ t('ground.ap_connection.reconnect_coverage', '日志可能缺段，无法据此确认实际断开时长或期间的链路状态。') }}</p>
+      <h5>{{ reconnect.start.row.event_kind==='AP_ONLINE'?'AP 上下线报告区间':'断开与重连报告' }} · {{ reconnect.start.row.ap_name||reconnect.start.row.peer_mac }}</h5>
+      <p v-if="reconnect.ambiguous" role="status">{{ t('ground.ap_connection.reconnect_ambiguous', '后续报告存在重复状态、端点不明或接收时间相同的情况，无法配对。') }}</p>
+      <p v-else-if="!rows" role="status">{{ t('ground.ap_connection.reconnect_adjacent', '已保留前一时间窗的起始报告。请查询相邻时间窗以继续查找结束报告。') }}</p>
+      <p v-else-if="!reconnect.end" role="status">{{ next?t('ground.ap_connection.reconnect_next', '已扫描批次未找到匹配的结束报告。请继续读取下一批日志。'):t('ground.ap_connection.reconnect_missing', '已扫描批次未找到匹配的结束报告。') }}</p>
+      <p v-else>{{ reconnect.start.row.event_kind==='AP_ONLINE'?'两条 APMGR 上下线报告的接收时间差':'两条链路报告的接收时间差' }} {{ reconnectSeconds }} s。{{ reconnect.start.row.event_kind==='AP_ONLINE'?'这只是设备报告的接收时间差，不能证明实际在线时长。':'日志可能缺段，无法据此确认实际断开时长或期间的链路状态。' }}</p>
       <div v-for="evidence in reconnectEndpoints" :key="rowKey(evidence.row)">
-        <p>{{ labels[evidence.row.event_kind!] }} · {{ wmeshReceivedUtc(evidence.row.received_ns) }} · {{ evidence.row.interface_name || '接口未记载' }}</p>
+        <p>{{ labels[evidence.row.event_kind!] }} · {{ wmeshReceivedUtc(evidence.row.received_ns) }} · {{ evidence.row.ap_name||evidence.row.interface_name||'接口未记载' }}</p>
         <p>任务 {{ evidence.row.task_id }} / 任务会话 {{ evidence.row.task_session_id }} · Raw 会话 {{ evidence.row.raw_session_id }} / 流 {{ evidence.row.raw_stream_id }} / 序号 {{ evidence.row.sequence }}</p>
         <el-button data-testid="ap-reconnect-raw" :disabled="loading||rawLoading" @click="readRaw(evidence.row,evidence)">{{ t('ground.ap_connection.reconnect_raw', '读取这条报告的原始报文') }}</el-button>
         <template v-if="raw?.evidence===evidence">
@@ -180,9 +187,11 @@ onBeforeUnmount(reset)
       <h5>{{row.event_kind?labels[row.event_kind]:reported[row.reported_event_type]+'（证据不足，不确认事件）'}}</h5>
       <p>接收时间：{{wmeshReceivedUtc(row.received_ns)}} · 设备原时钟：{{row.reported_time_text||'未记载'}} <span v-if="row.device_time_with_offset">· {{row.device_time_with_offset}}</span></p>
       <p>当前目录{{row.current_catalog_role==='PRIMARY'?'主用':'备用'}}地址；采集时地址角色未核证。实际来源 {{row.source_ip}}:{{row.source_port}} · {{row.transport}} · {{row.evidence_state}}</p>
-      <p>报告 Peer MAC：{{row.peer_mac||'未记录'}}；此前 Peer MAC：{{row.previous_peer_mac||'未记录'}}<span v-if="row.old_active_link_missing">（设备报告无旧活动链路）</span>。报告 Radio MAC：{{row.peer_radio_mac||'未记录'}}；此前 Radio MAC：{{row.previous_peer_radio_mac||'未记录'}}。AP 身份未确认。</p>
-      <p>报告 RSSI：{{row.reported_rssi??'未记录'}}；此前 RSSI：{{row.previous_reported_rssi??'未记录'}}；原因：{{row.reason_raw||row.reason_code||'未记录'}}</p>
-      <el-button v-if="row.event_kind==='LINK_DOWN'&&reconnectPeer(row.peer_mac)" data-testid="ap-reconnect-find" :disabled="loading" @click="findReconnect(row)">{{ t('ground.ap_connection.reconnect_find', '查找重连报告') }}</el-button>
+      <p v-if="row.reported_event_type.startsWith('APMGR_')">设备报告 AP 名称：{{row.ap_name||'未记录'}}；设备报告状态：{{row.ap_reported_state||'未记录'}}。历史 AP 整数身份未确认。</p>
+      <p v-else>报告 Peer MAC：{{row.peer_mac||'未记录'}}；此前 Peer MAC：{{row.previous_peer_mac||'未记录'}}<span v-if="row.old_active_link_missing">（设备报告无旧活动链路）</span>。报告 Radio MAC：{{row.peer_radio_mac||'未记录'}}；此前 Radio MAC：{{row.previous_peer_radio_mac||'未记录'}}。AP 身份未确认。</p>
+      <p v-if="!row.reported_event_type.startsWith('APMGR_')">报告 RSSI：{{row.reported_rssi??'未记录'}}；此前 RSSI：{{row.previous_reported_rssi??'未记录'}}；原因：{{row.reason_raw||row.reason_code||'未记录'}}</p>
+      <el-button v-if="row.event_kind==='LINK_DOWN'&&reconnectPeer(row.peer_mac)" data-testid="ap-reconnect-find" :disabled="loading" @click="findConnectionInterval(row)">{{ t('ground.ap_connection.reconnect_find', '查找重连报告') }}</el-button>
+      <el-button v-if="row.event_kind==='AP_ONLINE'&&row.ap_name?.trim()" data-testid="ap-interval-find" :disabled="loading" @click="findConnectionInterval(row)">查找同来源 AP 下线报告</el-button>
       <details>
         <summary>采集来源与原始证据定位</summary>
         <p>{{row.origin==='NATIVE_CAPTURE'?'本机原生采集':'已有回传记录'}} · {{row.source_catalog_name||'来源名称未登记'}} · 来源 {{row.source_id}} / 代次 {{row.generation_id}}</p>

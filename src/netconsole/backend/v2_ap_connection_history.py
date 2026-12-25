@@ -172,7 +172,7 @@ def install_ap_connection_history(app, runtime, *, lease_active):
             "time_basis": "ORIGINAL_RECEIVED_NS_BEFORE_EXCLUSIVE",
             "evidence": "MAPPED_COMMITTED_TASKS_RAW_FACTS_RECONCILED",
             "coverage": "COMMITTED_MAPPED_CLOSED_SYSLOG_ROWS_ONLY_RAW_ONLY_UNMAPPED_OR_MISSING_NOT_ENUMERATED",
-            "projection": "REPORTED_WMESH_EVENTS_ONLY_NOT_CONNECTION_STATE",
+            "projection": "REPORTED_WMESH_AND_APMGR_EVENTS_ONLY_NOT_CONNECTION_STATE",
             "scan_limit": scan_limit,
             "scanned_count": len(rows),
             "items": items,

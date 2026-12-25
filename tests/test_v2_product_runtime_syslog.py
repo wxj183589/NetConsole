@@ -391,7 +391,7 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
             assert observed.headers["cache-control"]=="no-store"
             ap_page=observed.json()
             assert ap_page["time_basis"]=="ORIGINAL_RECEIVED_NS_BEFORE_EXCLUSIVE"
-            assert ap_page["projection"]=="REPORTED_WMESH_EVENTS_ONLY_NOT_CONNECTION_STATE"
+            assert ap_page["projection"]=="REPORTED_WMESH_AND_APMGR_EVENTS_ONLY_NOT_CONNECTION_STATE"
             assert ap_page["cursor_scope"]=="SCANNED_MAPPED_SYSLOG_ROWS_NOT_RETURNED_EVENTS"
             assert ap_page["scanned_count"]==1
             scanned+=ap_page["scanned_count"]
