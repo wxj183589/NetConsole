@@ -1,13 +1,26 @@
 <script setup lang="ts">
-import {onBeforeUnmount,ref,watch} from 'vue'
+import {computed,onBeforeUnmount,ref,watch} from 'vue'
 import {readApConnectionEvents,readNativeApConnectionRaw,type ApConnectionCursor,type ApConnectionEvent} from '../../api/v2ApConnectionEvidence'
 import type {MrHistoryTarget} from '../../api/v2NativeMrHistory'
 import {getPlatformAdapter} from '../../platform/runtime'
-import {wmeshReceivedUtc} from './nativeWmeshHistory'
+import {t} from '../../i18n/runtime'
+import {nativeWmeshMac,wmeshReceivedUtc} from './nativeWmeshHistory'
 
 const props=defineProps<{target:MrHistoryTarget}>()
 const rows=ref<ApConnectionEvent[]|null>(null),page=ref(1),scanned=ref(0),next=ref<ApConnectionCursor|null>(null)
 const loading=ref(false),error=ref(''),rawLoading=ref(false),rawError=ref(''),copyStatus=ref('')
+const macInput=ref(''),macField=ref<'PEER'|'RADIO'>('PEER')
+const hasMacFilter=computed(()=>macInput.value.trim()!=='')
+const macFilter=computed(()=>nativeWmeshMac(macInput.value))
+const invalidMac=computed(()=>hasMacFilter.value&&!macFilter.value)
+const visibleRows=computed(()=>{
+  const current=rows.value??[]
+  if(!hasMacFilter.value)return current
+  const mac=macFilter.value
+  if(!mac)return []
+  return current.filter(row=>(macField.value==='PEER'?[row.peer_mac,row.previous_peer_mac]:
+    [row.peer_radio_mac,row.previous_peer_radio_mac]).some(value=>nativeWmeshMac(value)===mac))
+})
 const raw=ref<{key:string;text:string;base64:string;length:number}|null>(null)
 let request:AbortController|undefined,rawRequest:AbortController|undefined,epoch=0
 let starts:Array<ApConnectionCursor|undefined>=[undefined]
@@ -41,7 +54,7 @@ async function load(direction:'first'|'next'|'previous'='first'){
   }finally{if(request===controller)loading.value=false}
 }
 async function readRaw(row:ApConnectionEvent){
-  if(loading.value||!rows.value?.includes(row)||row.origin!=='NATIVE_CAPTURE')return
+  if(loading.value||!visibleRows.value.includes(row)||row.origin!=='NATIVE_CAPTURE')return
   clearRaw()
   const k=scopeKey(),current=epoch,selectedRows=rows.value
   const controller=rawRequest=new AbortController()
@@ -59,7 +72,7 @@ async function readRaw(row:ApConnectionEvent){
 }
 async function copyRaw(row:ApConnectionEvent){
   const value=raw.value,k=scopeKey()
-  if(!value||value.key!==rowKey(row)||!rows.value?.includes(row))return
+  if(!value||value.key!==rowKey(row)||!visibleRows.value.includes(row))return
   copyStatus.value=''
   try{
     const result=await getPlatformAdapter().writeClipboardText(value.base64)
@@ -67,6 +80,10 @@ async function copyRaw(row:ApConnectionEvent){
   }catch{if(raw.value===value&&scopeKey()===k)copyStatus.value='复制失败'}
 }
 watch(scopeKey,reset,{flush:'sync'})
+watch([()=>props.target.siteId,()=>props.target.launchId,()=>props.target.deviceId,()=>props.target.addressId,()=>props.target.role],()=>{
+  macInput.value='';macField.value='PEER'
+},{flush:'sync'})
+watch([macFilter,hasMacFilter,macField],clearRaw,{flush:'sync'})
 onBeforeUnmount(reset)
 </script>
 <template>
@@ -74,15 +91,23 @@ onBeforeUnmount(reset)
     <h4>AP 连接事件（设备显式报告）</h4>
     <p>独立于上方日志筛选，仅列出当前管理地址及接收时间窗内已提交、已核证的 WMESH 日志事件。MR/AC 命令采样和设备报告的无年份切换历史不混入此事件表；不推断 AP 整数身份、列车位置、在线时长或丢包因果。未关联及仅原始/未提交记录不在此索引内。</p>
     <div class="ap-event-actions">
+      <label>{{ t('ground.ap_connection.mac_field', '本批 MAC 字段') }}
+        <select v-model="macField" data-testid="ap-connection-mac-field">
+          <option value="PEER">{{ t('ground.ap_connection.peer_mac', '设备报告 Peer MAC') }}</option>
+          <option value="RADIO">{{ t('ground.ap_connection.radio_mac', '设备报告 Radio MAC') }}</option>
+        </select>
+      </label>
+      <label>{{ t('ground.ap_connection.mac_value', '完整 MAC') }} <input v-model="macInput" data-testid="ap-connection-mac" :aria-invalid="invalidMac" maxlength="64" /></label>
       <el-button data-testid="ap-connection-read" :disabled="loading" @click="load()">查询 AP 连接事件</el-button>
       <el-button v-if="rows" data-testid="ap-connection-prev" :disabled="loading||page===1" @click="load('previous')">上一页</el-button>
       <el-button v-if="rows" data-testid="ap-connection-next" :disabled="loading||!next" @click="load('next')">下一批已提交日志</el-button>
     </div>
+    <p v-if="invalidMac" role="alert">{{ t('ground.ap_connection.mac_invalid', '请输入完整 MAC，例如 02:00:00:00:00:B1。') }}</p>
     <p v-if="loading" role="status">正在核证本页已提交日志…</p>
     <p v-if="error" role="alert">{{error}}</p>
     <template v-if="rows">
-      <p data-testid="ap-connection-coverage" role="status">第 {{page}} 页，已扫描 {{scanned}} 条已提交且已关联日志；本页 {{rows.length}} 条 AP 连接报告。{{next?'仍有下一批日志。':'已到所选索引窗口末页。'}}空页不代表未发生事件，或其他原始数据不存在。</p>
-      <article v-for="row in rows" :key="rowKey(row)" data-testid="ap-connection-row">
+      <p data-testid="ap-connection-coverage" role="status">第 {{page}} 页，已扫描 {{scanned}} 条已提交且已关联日志；本页 {{rows.length}} 条 AP 连接报告。<span v-if="hasMacFilter">{{ t('ground.ap_connection.mac_matches', '本批筛选显示 {count} 条，匹配所选字段的当前或此前端点。').replace('{count}', String(visibleRows.length)) }}</span>{{next?'仍有下一批日志。':'已到所选索引窗口末页。'}}空页不代表未发生事件，或其他原始数据不存在。</p>
+      <article v-for="row in visibleRows" :key="rowKey(row)" data-testid="ap-connection-row">
         <h5>{{row.event_kind?labels[row.event_kind]:reported[row.reported_event_type]+'（证据不足，不确认事件）'}}</h5>
         <p>接收时间：{{wmeshReceivedUtc(row.received_ns)}} · 设备原时钟：{{row.reported_time_text||'未记载'}} <span v-if="row.device_time_with_offset">· {{row.device_time_with_offset}}</span></p>
         <p>当前目录{{row.current_catalog_role==='PRIMARY'?'主用':'备用'}}地址；采集时地址角色未核证。实际来源 {{row.source_ip}}:{{row.source_port}} · {{row.transport}} · {{row.evidence_state}}</p>

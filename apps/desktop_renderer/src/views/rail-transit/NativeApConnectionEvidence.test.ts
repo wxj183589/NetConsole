@@ -101,3 +101,37 @@ it('rejects an unverified inferred AP or forged event while retaining no mislead
     expect(wrapper.find('[data-testid="ap-connection-raw-read"]').exists()).toBe(false)
   }finally{wrapper.unmount()}
 })
+
+it('filters reported Peer and Radio MACs exactly across scanned batches without merging distinct evidence',async()=>{
+  const sha=hex(await crypto.subtle.digest('SHA-256',rawBytes))
+  const first={...row(sha),peer_mac:'0200-0000-00b1',peer_radio_mac:'0200-0000-00a1'}
+  const second={...row(sha,true),previous_peer_mac:'02:00:00:00:00:B1',peer_radio_mac:'0200-0000-00a2'}
+  const third={...row(sha),sequence:36,peer_radio_mac:'0200-0000-00b1'}
+  m.api.mockResolvedValueOnce({...header,items:[first,second],scanned_count:32,has_more:true,
+    next_cursor:{received_ns:received,session_id:3,raw_stream_id:4,sequence:35}})
+  m.api.mockResolvedValueOnce({...header,items:[third],scanned_count:1,has_more:false,next_cursor:null})
+  const wrapper=shallowMount(NativeApConnectionEvidence,{props:{target},global:{stubs}})
+  const input=()=>wrapper.get('[data-testid="ap-connection-mac"]')
+  const field=()=>wrapper.get('[data-testid="ap-connection-mac-field"]')
+  const visible=()=>wrapper.findAll('[data-testid="ap-connection-row"]')
+  try{
+    await input().setValue('00:B1')
+    expect(wrapper.get('[role="alert"]').text()).toContain('完整 MAC')
+    await input().setValue('02:00:00:00:00:b1')
+    await wrapper.get('[data-testid="ap-connection-read"]').trigger('click');await flushPromises()
+    expect(visible()).toHaveLength(2)
+    expect(visible().every(entry=>entry.text().includes('AP 身份未确认'))).toBe(true)
+    expect(wrapper.get('[data-testid="ap-connection-coverage"]').text()).toContain('本批筛选显示 2 条')
+    await field().setValue('RADIO')
+    expect(visible()).toHaveLength(0)
+    expect(wrapper.get('[data-testid="ap-connection-coverage"]').text()).toContain('仍有下一批日志')
+    await wrapper.get('[data-testid="ap-connection-next"]').trigger('click');await flushPromises()
+    expect(visible()).toHaveLength(1)
+    expect(visible()[0]!.text()).toContain('序号 36')
+    expect(m.api).toHaveBeenLastCalledWith(expect.stringContaining('after_sequence=35'),expect.any(Object))
+    await wrapper.setProps({target:{...target,deviceId:'12'}})
+    expect((input().element as HTMLInputElement).value).toBe('')
+    expect((field().element as HTMLSelectElement).value).toBe('PEER')
+    expect(visible()).toHaveLength(0)
+  }finally{wrapper.unmount()}
+})
