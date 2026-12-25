@@ -248,7 +248,7 @@ for(const action of ['create','edit'] as const){
     expect(m.request.mock.calls.filter(([path])=>String(path).includes('/vehicles'))).toHaveLength(0)
     expect(wrapper.text()).toContain('当前操作授权未确认，未执行写入。请刷新后重试。')
     expect(wrapper.text()).not.toContain('车辆基础信息已保存')
-    if(action==='edit')expect(wrapper.get('[data-testid="vehicle-register"]').element.disabled).toBe(true)
+    if(action==='edit')expect(wrapper.get('[data-testid="vehicle-register"]').attributes('disabled')).toBeDefined()
     wrapper.unmount()
   })
 }
@@ -265,7 +265,7 @@ it.each(['create','edit'] as const)('cancels vehicle %s without rechecking or wr
   await wrapper.get('[data-testid="vehicle-register"]').trigger('click');await flushPromises()
   expect(m.request.mock.calls.filter(([path])=>String(path).includes('/ready'))).toHaveLength(1)
   expect(m.request.mock.calls.filter(([path])=>String(path).includes('/vehicles'))).toHaveLength(0)
-  expect(wrapper.get('[data-testid="vehicle-register"]').element.disabled).toBe(false)
+  expect(wrapper.get('[data-testid="vehicle-register"]').attributes('disabled')).toBeUndefined()
   wrapper.unmount()
 })
 
