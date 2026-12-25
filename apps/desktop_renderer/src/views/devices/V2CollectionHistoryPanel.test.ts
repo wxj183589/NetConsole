@@ -98,10 +98,30 @@ it.each(['SWITCH_LLDP', 'SWITCH_PORT_INVENTORY'] as const)('replays %s only thro
   await wrapper.findAll('button').find(button => button.text() === '回放 Raw')!.trigger('click')
   await flushPromises()
   expect(mocks.getV2CollectionHistoryRawEvidence).toHaveBeenCalledWith(
-    { siteId: props.siteId, launchId: props.launchId }, '12', 'a'.repeat(64), expect.any(AbortSignal),
+    { siteId: props.siteId, launchId: props.launchId }, '12', 'a'.repeat(64), expect.any(AbortSignal), undefined,
   )
   expect(mocks.getV2CollectionHistoryRaw).not.toHaveBeenCalled()
   expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain(`${operation} raw`)
+  wrapper.unmount()
+})
+
+it('disables formal Raw replay when History has no committed receipt digest', async () => {
+  const panelProps = { ...props, operation: 'AC_FIT_AP_RESOURCES' as const }
+  mocks.getV2CollectionHistory.mockResolvedValueOnce({
+    site_id: props.siteId, launch_id: props.launchId, operation: panelProps.operation,
+    device_id: props.deviceId, address_id: props.addressId, evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX',
+    items: [{
+      task_id: '14', session_id: '15', site_id: props.siteId, operation: panelProps.operation,
+      source_id: '2', generation_id: '3', device_id: props.deviceId, address_id: props.addressId,
+      role: 'PRIMARY', observed_at_ns: '102', outcome: 'FAILED', fact_count: null,
+      raw_receipt_sha256: null, raw_file_id: null, receipt_file_id: null, raw_locator: null,
+    }],
+  })
+  const wrapper = mount(Panel, { props: panelProps })
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+  expect(wrapper.findAll('button').find(button => button.text() === '回放 Raw')?.attributes('disabled')).toBeDefined()
+  expect(mocks.getV2CollectionHistoryRawEvidence).not.toHaveBeenCalled()
   wrapper.unmount()
 })
 
@@ -172,8 +192,7 @@ it.each(['FIT_AP_OPTICAL', 'AC_FIT_AP_RESOURCES'] as const)('keeps the most rece
   let finishFirst!: (value: Uint8Array) => void
   mocks.getV2CollectionHistory.mockResolvedValue(rawReplayPage(operation))
   mockOpticalTaskStatus()
-  const optical = operation === 'FIT_AP_OPTICAL'
-  const readRaw = optical ? mocks.getV2CollectionHistoryRawEvidence : mocks.getV2CollectionHistoryRaw
+  const readRaw = mocks.getV2CollectionHistoryRawEvidence
   readRaw.mockImplementationOnce(() => new Promise(resolve => { finishFirst = resolve }))
     .mockResolvedValueOnce(encode.encode('second selected Raw'))
   const wrapper = mount(Panel, { props: { ...props, operation, autoLoad: true } })
@@ -186,7 +205,7 @@ it.each(['FIT_AP_OPTICAL', 'AC_FIT_AP_RESOURCES'] as const)('keeps the most rece
     finishFirst(encode.encode('first stale Raw')); await flushPromises()
     expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('second selected Raw')
     expect(wrapper.text()).not.toContain('first stale Raw')
-    expect(readRaw.mock.calls[0]![optical ? 3 : 2]).toMatchObject({ aborted: true })
+    expect(readRaw.mock.calls[0]![3]).toMatchObject({ aborted: true })
   } finally { wrapper.unmount() }
 })
 

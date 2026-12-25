@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import {
-  getV2CollectionHistory, getV2CollectionHistoryRaw, getV2CollectionHistoryRawEvidence, getV2CollectionTaskStatus, getV2ImportedMrMeshHistory, getV2ImportedResourceHistory,
+  getV2CollectionHistory, getV2CollectionHistoryRawEvidence, getV2CollectionTaskStatus, getV2ImportedMrMeshHistory, getV2ImportedResourceHistory,
   type V2CollectionHistoryItem, type V2CollectionHistoryOperation, type V2ImportedResourceHistoryItem,
 } from '../../api/v2CollectionHistory'
 import { validIntegerId, type IntegerWireId } from '../../api/v2IntegerCatalog'
@@ -299,13 +299,10 @@ async function replay(item: V2CollectionHistoryItem) {
         throw new Error(fitApOpticalHistoryLabel('taskMismatch'))
       }
       payload = await getV2CollectionHistoryRawEvidence(key, binding.taskId, binding.receipt, request.signal)
-    } else if (peer) {
-      payload = await getV2CollectionHistoryRawEvidence(key, item.task_id, item.raw_receipt_sha256 ?? '', request.signal,
-        { deviceId: String(props.deviceId), addressId: String(props.addressId), operation: props.operation })
     } else {
-      payload = ['SWITCH_LLDP', 'SWITCH_PORT_INVENTORY'].includes(props.operation)
-        ? await getV2CollectionHistoryRawEvidence(key, item.task_id, item.raw_receipt_sha256 ?? '', request.signal)
-        : await getV2CollectionHistoryRaw(key, item.task_id, request.signal)
+      if (!item.raw_receipt_sha256) throw new Error('未登记 Raw 收据摘要，不读取该证据。')
+      payload = await getV2CollectionHistoryRawEvidence(key, item.task_id, item.raw_receipt_sha256, request.signal,
+        peer ? { deviceId: String(props.deviceId), addressId: String(props.addressId), operation: props.operation } : undefined)
     }
     if(!stillCurrent())return
     const previewBytes = payload.slice(0, 8192)
@@ -359,7 +356,7 @@ async function replay(item: V2CollectionHistoryItem) {
           <td>{{ operationLabel }}</td><td>{{ item.task_id }}</td><td>{{ item.session_id }}</td><td>{{ item.outcome }}</td><td>{{ item.fact_count ?? '—' }}</td><td>{{ item.raw_receipt_sha256 ?? '—' }}</td><td>{{ item.observed_at_ns }}</td>
           <td>
             <span v-if="nativeOpticalHistory && !nativeOpticalRawBinding(item)">{{ fitApOpticalHistoryLabel('noRaw') }}</span>
-            <button v-else type="button" :disabled="replaying === item.task_id" @click="replay(item)">{{ replaying === item.task_id ? '读取中…' : '回放 Raw' }}</button>
+            <button v-else type="button" :disabled="replaying === item.task_id || !item.raw_receipt_sha256" @click="replay(item)">{{ replaying === item.task_id ? '读取中…' : '回放 Raw' }}</button>
           </td>
         </tr>
       </tbody>
