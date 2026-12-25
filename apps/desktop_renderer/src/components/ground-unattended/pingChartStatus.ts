@@ -105,7 +105,7 @@ export function heartbeatWindowStatistics(samples: GroundPingSample[], start: st
   let averageTotal = 0, rttCount = 0, maxRtt: number | null = null, recoveries = 0
   let open: typeof offlineIntervals[number] | undefined
   for (const row of samples) {
-    if (!inWindow(row.ts)) continue
+    if (row.warmup_ignored || !inWindow(row.ts)) continue
     const status = heartbeatPointValues(row as unknown as Record<string, unknown>).status
     if (status === 'SUCCESS') success++
     else if (isPingFailureStatus(status)) failure++
@@ -116,7 +116,7 @@ export function heartbeatWindowStatistics(samples: GroundPingSample[], start: st
       maxRtt = Math.max(maxRtt ?? row.rtt_ms, row.rtt_ms)
     }
   }
-  const stateRows = samples.filter((row) => inWindow(heartbeatStateTime(row))).sort(compareHeartbeatStateTime)
+  const stateRows = samples.filter((row) => !row.warmup_ignored && inWindow(heartbeatStateTime(row))).sort(compareHeartbeatStateTime)
   for (const row of stateRows) {
     const time = heartbeatStateTime(row)
     if (row.connection_state === 'OFFLINE') {

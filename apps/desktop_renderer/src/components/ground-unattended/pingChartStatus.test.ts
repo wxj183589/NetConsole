@@ -1,6 +1,17 @@
 // @vitest-environment happy-dom
 import { describe, expect, it } from 'vitest'
-import { heartbeatPointValues, heartbeatStatusStatistics, pingPointValues, pingStatusColor, pingStatusLabel, pingTooltipFormatter } from './pingChartStatus'
+import type { GroundPingSample } from '../../types/groundUnattended'
+import { heartbeatPointValues, heartbeatStatusStatistics, heartbeatWindowStatistics, pingPointValues, pingStatusColor, pingStatusLabel, pingTooltipFormatter } from './pingChartStatus'
+
+function heartbeatSample(overrides: Partial<GroundPingSample>): GroundPingSample {
+  return {
+    sample_id: '', ts: '', target_ip: '', train_id: '', train_no: '', mr_id: '', mr_name: '', mr_position_code: '', seq: null, ok: false,
+    status: 'UNKNOWN', heartbeat_status: 'UNKNOWN', loss_percent: null, rtt_display_ms: null, rtt_ms: null, timeout_ms: null, packet_size: null,
+    current_ap_identity: '', current_ap_name: '', current_ap_mac: '', station: '', section: '', mileage: '', rssi: null, ac_snapshot_id: null, ac_received_at: '', position_quality: '',
+    ap_transition_context: '', warmup_ignored: false, target_activation_started_at: '', archive_entry: '', data_source: 'ACTIVE',
+    ...overrides,
+  }
+}
 
 describe('Ping chart state mapping', () => {
   it.each([
@@ -36,6 +47,24 @@ describe('Ping chart state mapping', () => {
     expect(heartbeatStatusStatistics([
       { heartbeat_status: 'SUCCESS', rtt_ms: null }, { heartbeat_status: 'PACKET_LOSS', rtt_ms: null }, { heartbeat_status: 'UNKNOWN' },
     ])).toEqual({ success: 1, failure: 1, unknown: 1, valid: 2, connectivityRate: 50 })
+  })
+
+  it('excludes warmup samples from Heartbeat window counts and state intervals', () => {
+    const stats = heartbeatWindowStatistics([
+      heartbeatSample({
+        ts: '2026-12-25T00:00:00Z', state_effective_at: '2026-12-25T00:00:00Z', heartbeat_status: 'TIMEOUT',
+        connection_state: 'OFFLINE', warmup_ignored: true,
+      }),
+      heartbeatSample({
+        ts: '2026-12-25T00:00:01Z', state_effective_at: '2026-12-25T00:00:01Z', heartbeat_status: 'SUCCESS',
+        connection_state: 'ONLINE', rtt_ms: 5,
+      }),
+    ], '2026-12-25T00:00:00Z', '2026-12-25T00:00:02Z')
+
+    expect(stats).toMatchObject({
+      success: 1, failure: 0, unknown: 0, offlineIntervals: [], recoveries: 0,
+      connectivityRate: 100, averageRtt: 5, maxRtt: 5, state: 'ONLINE',
+    })
   })
 
   it('distinguishes a single packet loss, sustained unreachability, probe error, and unscheduled samples', () => {
