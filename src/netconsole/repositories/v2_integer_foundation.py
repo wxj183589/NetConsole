@@ -1379,7 +1379,7 @@ class IntegerSite:
                 ).lastrowid)
             else:
                 row = connection.execute(
-                    "SELECT retired, kind FROM devices WHERE device_id = ?", (device_id,),
+                    "SELECT retired, kind, name, org_id FROM devices WHERE device_id = ?", (device_id,),
                 ).fetchone()
                 if row is None:
                     raise ValueError("V2 device does not exist")
@@ -1444,6 +1444,16 @@ class IntegerSite:
                         # Reject any newly materialized evidence before Static
                         # commits, while the cross-store read locks remain held.
                         self._require_empty_address_evidence_layers()
+                if (name, kind, org_id) != (row[2], row[1], row[3]) and connection.execute(
+                    """SELECT 1 FROM management_addresses current_address
+                       JOIN devices peer ON peer.device_id <> current_address.device_id
+                       JOIN management_addresses peer_address ON peer_address.device_id = peer.device_id
+                       WHERE current_address.device_id = ? AND current_address.role = 'PRIMARY'
+                         AND peer.name = ? AND peer.kind = ? AND peer.org_id IS ?
+                         AND peer_address.role = 'PRIMARY' AND peer_address.address = current_address.address
+                       LIMIT 1""", (device_id, name, kind, org_id),
+                ).fetchone():
+                    raise DeviceEditConflict("device identity already exists; reconcile before editing")
                 connection.execute(
                     "UPDATE devices SET name = ?, kind = ?, org_id = ? WHERE device_id = ?",
                     (name, kind, org_id, device_id),
@@ -1561,9 +1571,10 @@ class IntegerSite:
             connection.execute("BEGIN IMMEDIATE")
             if self._require_current_device(connection, device_id) != kind:
                 raise ValueError("ordinary device edits cannot change device type")
-            if expected_metadata is not None and connection.execute(
+            current_metadata = connection.execute(
                 "SELECT name,kind,org_id FROM devices WHERE device_id=?", (device_id,),
-            ).fetchone() != expected_metadata:
+            ).fetchone()
+            if expected_metadata is not None and current_metadata != expected_metadata:
                 raise DeviceEditConflict("device metadata changed; refresh before editing")
             if org_id is not None and connection.execute(
                 "SELECT 1 FROM organizations WHERE org_id=?", (org_id,),
@@ -1579,6 +1590,13 @@ class IntegerSite:
                     or (expected_roles is None and len(missing)!=1)
                     or (expected_roles is not None and missing != expected_roles)):
                 raise ValueError("ordinary address enrollment requires exact missing roles and unchanged existing addresses")
+            if ("PRIMARY" in missing or current_metadata != (name, kind, org_id)) and connection.execute(
+                """SELECT 1 FROM devices peer JOIN management_addresses address USING(device_id)
+                   WHERE peer.device_id <> ? AND peer.name = ? AND peer.kind = ? AND peer.org_id IS ?
+                     AND address.role = 'PRIMARY' AND address.address = ? LIMIT 1""",
+                (device_id, name, kind, org_id, primary),
+            ).fetchone():
+                raise DeviceEditConflict("device identity already exists; reconcile before editing")
             for role in sorted(missing):
                 address=requested[role]
                 ip=ip_address(address)
