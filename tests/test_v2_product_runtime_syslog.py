@@ -1536,7 +1536,7 @@ def test_enrolled_restart_finalizes_only_verified_committed_syslog_facts(monkeyp
 
 
 @pytest.mark.parametrize("failure", ["earlier_group", "final_group", "after_commit"])
-def test_runtime_syslog_retries_only_exact_final_group(monkeypatch, tmp_path, enrolled, failure):
+def test_runtime_syslog_retries_only_exact_final_group(monkeypatch, tmp_path, enrolled, failure):  # noqa: F811
     from contextlib import nullcontext
 
     from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
