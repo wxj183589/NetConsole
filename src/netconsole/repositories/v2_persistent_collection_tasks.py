@@ -393,6 +393,35 @@ def _commit_collection_finish(db, site, admission, *, outcome, fact_count, raw_r
                               raw_file_id, receipt_file_id, raw_locator, error_code, completed,
                               state, facts, config_raw_sha256, advance_task_state):
     _require_committed_admission(db, admission)
+    existing = db.execute(
+        """SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,
+           observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator
+           FROM history_db.collection_history_index WHERE task_id=?""", (admission.task_id,),
+    ).fetchone()
+    persisted = db.execute(
+        """SELECT completed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator,error_code
+           FROM collection_admissions WHERE task_id=?""", (admission.task_id,),
+    ).fetchone()
+    if persisted is None:
+        raise ValueError("collection admission disappeared before completion")
+    receipt_fields = (outcome, fact_count, raw_receipt_sha256, raw_file_id, receipt_file_id, raw_locator)
+    if persisted[1] is None:
+        if any(value is not None for value in persisted):
+            raise ValueError("collection terminal Tasks evidence is incomplete")
+    elif existing is not None:
+        # Match the old receipt before any RAW_ONLY promotion can update it.
+        if persisted[:-1] != existing[9:]:
+            raise ValueError("collection terminal Tasks evidence differs from committed History")
+    elif persisted[0] is None or persisted[1:-1] != receipt_fields:
+        raise ValueError("collection terminal Tasks evidence differs from the requested History receipt")
+    else:
+        # An exact retry may restore a missing index with the original time.
+        completed = persisted[0]
+    expected = (
+        admission.task_id, admission.session_id, site.site_id, admission.operation,
+        admission.source_id, admission.generation_id, admission.device_id, admission.address_id,
+        admission.role, completed, *receipt_fields,
+    )
     if facts:
         from netconsole.repositories.v2_integer_foundation import _verify_exact_table, _CONFIG_SNAPSHOT_FACTS_DDL
         _verify_exact_table(db, "config_snapshot_facts", _CONFIG_SNAPSHOT_FACTS_DDL,
@@ -409,17 +438,6 @@ def _commit_collection_finish(db, site, admission, *, outcome, fact_count, raw_r
             raise ValueError("configuration committed Facts differ from exact Raw")
         if not old_facts:
             db.executemany("INSERT INTO history_db.config_snapshot_facts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", expected_facts)
-    existing = db.execute(
-        """SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,
-           observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator
-           FROM history_db.collection_history_index WHERE task_id=?""", (admission.task_id,),
-    ).fetchone()
-    expected = (
-        admission.task_id, admission.session_id, site.site_id, admission.operation,
-        admission.source_id, admission.generation_id, admission.device_id, admission.address_id,
-        admission.role, completed, outcome, fact_count, raw_receipt_sha256, raw_file_id,
-        receipt_file_id, raw_locator,
-    )
     if existing is None:
         db.execute(
             """INSERT INTO history_db.collection_history_index(
@@ -436,12 +454,6 @@ def _commit_collection_finish(db, site, admission, *, outcome, fact_count, raw_r
         raise ValueError("collection History evidence differs from the existing committed row")
     else:
         completed = existing[9]
-    persisted = db.execute(
-        "SELECT completed_at_ns,outcome,error_code FROM collection_admissions WHERE task_id=?",
-        (admission.task_id,),
-    ).fetchone()
-    if persisted is None:
-        raise ValueError("collection admission disappeared before completion")
     resolved_error_code = error_code
     # Terminal error evidence is immutable across idempotent retries. A
     # retry without an error code must never erase the first failure
@@ -449,9 +461,9 @@ def _commit_collection_finish(db, site, admission, *, outcome, fact_count, raw_r
     # OBSERVED promotion follows the same rule so the original evidence
     # remains available to recovery callers.
     if persisted[1] is not None:
-        if persisted[2] is not None and error_code is None:
-            resolved_error_code = persisted[2]
-        elif persisted[2] != error_code:
+        if persisted[-1] is not None and error_code is None:
+            resolved_error_code = persisted[-1]
+        elif persisted[-1] != error_code:
             raise ValueError("collection terminal error evidence differs")
     if db.execute(
         """UPDATE collection_admissions SET completed_at_ns=?,outcome=?,fact_count=?,raw_receipt_sha256=?,
