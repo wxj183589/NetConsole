@@ -3361,8 +3361,10 @@ def open_v2_persistent_catalog(
                 if period is not None:
                     # Start the saved listener only once. Its actual Raw
                     # owner remains live while finite sibling windows renew.
+                    syslog_start_unconfirmed = False
                     if syslog_revision is not None and retained_scope is None:
                         attempt("syslog", start_saved_syslog)
+                        syslog_start_unconfirmed = results[-1]["status"] not in {"ACCEPTED", "PARTIAL"}
                     wire_targets = {"targets": [{"device_id":str(target.device_id),"address_id":str(target.address_id)}
                                                 for target in targets]}
 
@@ -3473,6 +3475,11 @@ def open_v2_persistent_catalog(
                             except (HTTPException, OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
                                 outcomes.append({"owner":"heartbeat","status":"UNCONFIRMED"})
                                 fault = fault or "HEARTBEAT_WINDOW_FAILED"
+                        # Keep the finite siblings' evidence, but a selected
+                        # listener that never started makes this round ineligible
+                        # for automatic renewal. Leave its drain to the exact owner.
+                        if syslog_start_unconfirmed and not round_stopping():
+                            fault = "SYSLOG_CAPTURE_UNCONFIRMED"
                         return outcomes, fault
 
                     names = (["heartbeat"] if heartbeat is not None or heartbeat_targets else []) + (["quick_ping"] if targets else [])

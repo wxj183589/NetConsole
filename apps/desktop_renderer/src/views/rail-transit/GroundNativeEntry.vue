@@ -273,6 +273,7 @@ const cycleFaultLabel = computed(() => ({
   ROUND_UNCONFIRMED:'轮次未确认',HEARTBEAT_WINDOW_FAILED:'Heartbeat 窗口失败',
   QUICK_PING_ROUND_INCOMPLETE:'快速 Ping 批次未完整结束',WORKER_START_FAILED:'续轮未启动',
   SYSLOG_ARCHIVE_UNCONFIRMED:'Syslog 接收资源已释放，但原始数据归档尚未确认，请勿重新启动本计划',
+  SYSLOG_CAPTURE_UNCONFIRMED:'所选 Syslog 监听未确认启动，已暂停自动续轮',
 } as Record<string,string>)[unattendedStatus.value?.cycle?.fault || ''] || '请核对采集状态')
 const unattendedOwnerCount = computed(() => unattendedStatus.value ? Object.values(unattendedStatus.value.owners).filter(owner => owner.configured).length : 0)
 const unattendedTaskStateLabel = (value: string): string => ({

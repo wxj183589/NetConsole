@@ -739,6 +739,21 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
     } finally {wrapper.unmount()}
   })
 
+  it('reads a paused mixed cycle with completed Quick Ping and an unconfirmed Syslog start', async () => {
+    runtime.cycle={active:false,state:'FAILED',period_seconds:5,rounds_started:1,rounds_completed:0,
+      last_results:[{owner:'quick_ping',status:'COMPLETED'},{owner:'heartbeat',status:'PARTIAL'}],
+      fault:'SYSLOG_CAPTURE_UNCONFIRMED'}
+    const wrapper=await openPage('heartbeat')
+    try {
+      await vi.waitFor(()=>expect(wrapper.get('[data-testid="v2-unattended-cycle"]').text()).toContain('所选 Syslog 监听未确认启动，已暂停自动续轮'))
+      const cycle=wrapper.get('[data-testid="v2-unattended-cycle"]')
+      expect(cycle.text()).toContain('轮次已完成')
+      expect(countPath('/unattended/start')).toBe(0)
+      expect(countPath('/unattended/stop')).toBe(0)
+      assertNoLegacy()
+    } finally {wrapper.unmount()}
+  })
+
   it('opens the V2 History/Raw replay route from the formal unattended entry', async () => {
     const wrapper = await openPage('heartbeat', true)
     try {

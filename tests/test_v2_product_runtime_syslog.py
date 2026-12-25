@@ -639,9 +639,10 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
         assert {path.name:path.read_bytes() for path in primary.glob("*.sqlite3")} == primary_before
 
 
-@pytest.mark.parametrize("disk_hold,multi_hb,cancel_multi,resume_after_hold,partial_resume,local_stop_mode", [(True,False,False,False,False,None),(False,False,False,False,False,None),(False,True,False,False,False,None),(False,True,True,False,False,None),(True,False,False,True,False,None),(True,False,False,True,True,None),(False,True,False,False,False,"owned"),(False,True,False,False,False,"independent"),(True,True,False,True,False,"resumed"),(True,True,False,False,False,"hold_exact")])
+@pytest.mark.parametrize("disk_hold,multi_hb,cancel_multi,resume_after_hold,partial_resume,local_stop_mode", [(True,False,False,False,False,None),(False,False,False,False,False,None),(False,True,False,False,False,None),(False,True,True,False,False,None),(True,False,False,True,False,None),(True,False,False,True,True,None),(False,True,False,False,False,"owned"),(False,True,False,False,False,"independent"),(True,True,False,True,False,"resumed"),(True,True,False,False,False,"hold_exact"),(False,False,False,False,False,"syslog_bind_failure")])
 def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(monkeypatch, tmp_path, enrolled, request, disk_hold,multi_hb,cancel_multi,resume_after_hold,partial_resume,local_stop_mode):
     """Two real native persisted rounds, one continuous Syslog socket owner."""
+    from contextlib import nullcontext
     import json
     from time import monotonic, sleep
     from threading import Barrier, Lock, Event
@@ -724,16 +725,24 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
     chosen={"device_id":"11","address_id":"22"}
     url="/api/v2/integer/"
     config=SyslogListenerConfig("127.0.0.1",_port(),True,True)
-    if partial_resume:
+    syslog_bind_failure = local_stop_mode == "syslog_bind_failure"
+    if partial_resume or syslog_bind_failure:
         occupied=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
         occupied.bind(("127.0.0.1",config.port))
         occupied.listen()
         request.addfinalizer(occupied.close)
+    if syslog_bind_failure:
+        udp_occupied=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+        if hasattr(socket,"SO_EXCLUSIVEADDRUSE"):
+            udp_occupied.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
+        udp_occupied.bind(("127.0.0.1",config.port))
+        request.addfinalizer(udp_occupied.close)
     expected_syslog="PARTIAL" if partial_resume else "RUNNING"
     external = collector.ApprovedV2CollectorReservation(owned.enrollment,owned.pins.reservation.guard_file_id)
     completed=[]
     heartbeat_ids=[]
-    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token=token,launch_id=owned.launch_id,
+    expected_exit = pytest.raises(RuntimeError,match="^Syslog owner drain remains unconfirmed$") if syslog_bind_failure else nullcontext()
+    with expected_exit, catalog.open_v2_persistent_catalog(owned.enrollment,session_token=token,launch_id=owned.launch_id,
         runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app, TestClient(app) as client:
         assert client.post(url+"runtime/local-source",params=scope,headers=headers,json=chosen).status_code==200
         original=client.get(url+"syslog/config",params=scope,headers=headers).json()["saved_listener"]
@@ -752,7 +761,23 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
         started=client.post(endpoint,params=scope,headers=headers,json=selection)
         assert started.status_code==202,started.text
         assert {row["owner"]:row["status"] for row in started.json()["start_results"]}=={
-            "heartbeat":"QUEUED","quick_ping":"QUEUED","syslog":"RETAINED" if local_stop_mode=="independent" else "PARTIAL" if partial_resume else "ACCEPTED"}
+            "heartbeat":"QUEUED","quick_ping":"QUEUED","syslog":"UNCONFIRMED" if syslog_bind_failure else
+            "RETAINED" if local_stop_mode=="independent" else "PARTIAL" if partial_resume else "ACCEPTED"}
+        if syslog_bind_failure:
+            def read_finished_round():
+                body=client.get(url+"unattended/status",params=scope,headers=headers).json()
+                return body if body["cycle"]["state"] in {"FAILED","WAITING"} else None
+
+            _wait(read_finished_round)
+            cycle=read_finished_round()["cycle"]
+            assert cycle["state"]=="FAILED" and cycle["fault"]=="SYSLOG_CAPTURE_UNCONFIRMED"
+            assert cycle["rounds_started"]==1 and cycle["rounds_completed"]==0
+            assert {row["owner"]:row["status"] for row in cycle["last_results"]}=={
+                "heartbeat":"PARTIAL","quick_ping":"COMPLETED"}
+            assert client.get(url+"quick-ping/batch/status",params=scope,headers=headers).json()["status"]=="completed"
+            assert client.get(url+"heartbeat/facts",params=scope,headers=headers).json()["count"]==1
+            assert not list(control.glob("syslog-runtime-*-closed.proof"))
+            return
         assert client.post(endpoint,params=scope,headers=headers,json=selection).status_code==409
         if cancel_multi:
             assert entered_both.wait(8)
