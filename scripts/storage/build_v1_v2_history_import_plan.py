@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import json
 import os
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -112,10 +113,19 @@ def build_import_plan(
 def _checked_output(output: Path, workspace: Path) -> Path:
     output = Path(os.path.abspath(output))
     workspace = Path(os.path.abspath(workspace))
-    if output.is_symlink() or workspace.is_symlink() or not output.is_relative_to(workspace / "_runs"):
+    if not output.is_relative_to(workspace / "_runs"):
         raise ImportPlanError("output must be in an existing Workspace _runs task directory")
     if len(output.relative_to(workspace / "_runs").parts) < 3 or not output.parent.is_dir():
         raise ImportPlanError("output task and run directories must already exist")
+    for component in (*reversed(output.parents), output):
+        try:
+            metadata = component.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(metadata.st_mode) or getattr(metadata, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+            raise ImportPlanError(f"output path contains a link or reparse point: {component}")
+        if component != output and not stat.S_ISDIR(metadata.st_mode):
+            raise ImportPlanError(f"output path ancestor is not a directory: {component}")
     if output.exists():
         raise FileExistsError(f"output already exists: {output}")
     return output

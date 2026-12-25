@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from scripts.storage.build_v1_v2_history_import_plan import ImportPlanError, build_import_plan
+from scripts.storage.build_v1_v2_history_import_plan import ImportPlanError, _checked_output, build_import_plan
 
 
 def _evidence() -> tuple[dict[str, object], bytes, str]:
@@ -68,3 +68,16 @@ def test_plan_rejects_unbound_source_or_target_evidence(change: str) -> None:
         target["databases"]["history.sqlite3"]["identity"]["status"] = "MISMATCH"
         with pytest.raises(ImportPlanError, match="identity mismatch"):
             build_import_plan(inventory, source_site_id="legacy-east", target_site_id=42, static_snapshot=snapshot, inventory_sha256=digest)
+
+
+def test_output_must_be_new_and_inside_existing_workspace_run(tmp_path) -> None:
+    workspace = tmp_path / "workspace"
+    output_dir = workspace / "_runs" / "task" / "run"
+    output_dir.mkdir(parents=True)
+    assert _checked_output(output_dir / "plan.json", workspace) == output_dir / "plan.json"
+    with pytest.raises(ImportPlanError, match="Workspace _runs"):
+        _checked_output(tmp_path / "outside.json", workspace)
+    existing = output_dir / "existing.json"
+    existing.write_text("{}", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        _checked_output(existing, workspace)
