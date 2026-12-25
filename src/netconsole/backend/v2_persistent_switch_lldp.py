@@ -50,9 +50,18 @@ def install_persistent_switch_lldp_route(
 
     @app.get("/api/v2/integer/catalog/switch-lldp")
     def switch_lldp(
-        response: Response, site_id: str, requested_launch_id: str, device_id: str, address_id: str,
+        request: Request, response: Response, site_id: str, requested_launch_id: str, device_id: str, address_id: str,
         cursor: str | None = Query(None, max_length=68), limit: int = Query(40, ge=1, le=100),
     ) -> dict:
+        expected_keys = ["address_id", "device_id", "requested_launch_id", "site_id"]
+        if "limit" in request.query_params:
+            expected_keys.append("limit")
+        if cursor is not None:
+            expected_keys.append("cursor")
+        if (sorted(key for key, _ in request.query_params.multi_items()) != sorted(expected_keys)
+                or request.headers.get("content-length") not in (None, "0")
+                or "transfer-encoding" in request.headers):
+            raise HTTPException(400, "switch LLDP accepts only exact scope", headers=_NO_STORE)
         if site_id != str(site.site_id) or requested_launch_id != launch_id:
             raise HTTPException(409, "persistent V2 switch LLDP scope changed", headers=_NO_STORE)
         switch, address = _id(device_id), _id(address_id)
