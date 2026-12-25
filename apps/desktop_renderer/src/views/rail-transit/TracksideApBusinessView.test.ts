@@ -1559,6 +1559,102 @@ describe('TracksideApBusinessView mounted behavior', () => {
     wrapper.unmount()
   })
 
+  it.each(
+    (['unchanged', 'other-target', 'reopened-target', 'closed'] as const).flatMap(navigation =>
+      (['observed', 'raw_only', 'failed', 'unconfirmed', 'rejected'] as const).map(outcome => ({ navigation, outcome }))),
+  )('binds switch-port receipts to the opened detail ($navigation, $outcome)', async ({ navigation, outcome }) => {
+    const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
+    const first: NativeRow = {
+      fit_ap_id: '9007199254740995', ac_id: 3, planning_state: 'not_recorded',
+      switch_device_id: '9007199254740997', switch_address_id: '9007199254740998',
+      association_state: 'reported_ip_match', ap_optical_state: 'unavailable',
+      lldp_observed_at_ns: '100', ap_optical_observed_at_ns: null, site: 'TEST station',
+      device_name: 'First switch', switch_vendor: 'H3C', interface_name: 'GE1/0/1',
+      link_status: null, ap_mac: null, ap_name: 'First AP', switch_rx_power: null,
+      switch_optical_status: null, ap_rx_power: null, ap_optical_status: null, updated_at: '100',
+    }
+    const second: NativeRow = { ...first, fit_ap_id: '9007199254740996', ap_name: 'Second AP',
+      switch_device_id: '9007199254740999', switch_address_id: '9007199254741000', device_name: 'Second switch' }
+    nativeApi.getTracksideApBusinessPage.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,
+      items: [first, second], next_cursor: null, facts_status: 'available', verified_zero_switch_observations: 0 })
+    nativeApi.getIntegerCatalogDevice.mockImplementation(async (_site: string, id: string) => ({
+      site_id: scope.siteId, launch_id: scope.launchId,
+      device: { device_id: id, name: id === first.fit_ap_id ? first.ap_name : second.ap_name, kind: 'fit_ap', retired: false, org_id: 1 },
+      controller_id: 3, addresses: { items: [], has_more: false, next_cursor: null }, ports: { items: [], has_more: false, next_cursor: null },
+    }))
+    nativeApi.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId, items: [], has_more: false })
+    platformMocks.hostType = 'electron'
+    platformMocks.runtimeBinding = scope
+    platformMocks.v2NativeCollectionScopes = [{ operation: 'switch-port-inventory',
+      deviceId: String(first.switch_device_id), addressId: String(first.switch_address_id) }]
+    let finish!: (result: { status: string }) => void
+    let reject!: (cause: Error) => void
+    platformMocks.requestV2NativeCollection.mockReturnValue(new Promise((resolve, fail) => { finish = resolve; reject = fail }))
+    setSiteContextMode('v2-product')
+    setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId })
+    const historyStub = defineComponent({ props: { operation: String, deviceId: String, addressId: String },
+      template: '<div>{{ operation }} {{ deviceId }} {{ addressId }}</div>' })
+    const floatingStub = defineComponent({ props: { modelValue: Boolean, title: String }, emits: ['update:modelValue'],
+      template: '<div v-if="modelValue"><h2>{{ title }}</h2><slot /></div>' })
+    const wrapper = mount(TracksideApBusinessView, { global: { directives: { loading: () => undefined }, stubs: {
+      ...ElementStubs, NcDataTable: NcDataTableStub, NcMultiValueFilter: NcMultiValueFilterStub,
+      V2CollectionHistoryPanel: historyStub, NcFloatingWindow: floatingStub, NativeSwitchOpticalHistory: true, RouterLink: true,
+    } } })
+    await flushPromises()
+    await buttons(wrapper, 'First AP')[0].trigger('click')
+    await flushPromises()
+    await buttons(wrapper, '采集交换机端口')[0].trigger('click')
+    expect(platformMocks.requestV2NativeCollection).toHaveBeenCalledExactlyOnceWith({
+      operation: 'switch-port-inventory', deviceId: String(first.switch_device_id), addressId: String(first.switch_address_id),
+    })
+    if (navigation !== 'unchanged') {
+      wrapper.getComponent(floatingStub).vm.$emit('update:modelValue', false)
+      await flushPromises()
+    }
+    if (navigation !== 'closed' && navigation !== 'unchanged') {
+      await buttons(wrapper, navigation === 'other-target' ? 'Second AP' : 'First AP')[0].trigger('click')
+      await flushPromises()
+    }
+    const historyKeys = () => wrapper.findAllComponents(historyStub).map(component => component.vm.$.vnode.key)
+    const keysBefore = historyKeys()
+    const businessReads = nativeApi.getTracksideApBusinessPage.mock.calls.length
+    const summaryReads = nativeApi.getTracksideApInventorySummary.mock.calls.length
+    const success = vi.spyOn(ElMessage, 'success').mockImplementation(() => '' as never)
+    const warning = vi.spyOn(ElMessage, 'warning').mockImplementation(() => '' as never)
+    try {
+      if (outcome === 'rejected') reject(new Error('Old target transport failed'))
+      else finish({ status: outcome })
+      await flushPromises()
+      if (navigation === 'unchanged') {
+        const published = outcome === 'observed' || outcome === 'raw_only'
+        expect(success).toHaveBeenCalledTimes(outcome === 'observed' ? 1 : 0)
+        expect(warning).toHaveBeenCalledTimes(outcome === 'raw_only' ? 1 : 0)
+        expect(nativeApi.getTracksideApBusinessPage).toHaveBeenCalledTimes(businessReads + Number(published))
+        expect(nativeApi.getTracksideApInventorySummary).toHaveBeenCalledTimes(summaryReads + (published ? 2 : 0))
+        if (published) expect(historyKeys()).not.toEqual(keysBefore)
+        else {
+          expect(historyKeys()).toEqual(keysBefore)
+          expect(wrapper.text()).toContain(outcome === 'rejected' ? 'Old target transport failed'
+            : outcome === 'unconfirmed' ? '采集结果尚未确认，请勿重复操作。' : '交换机端口采集失败，未发布当前事实。')
+        }
+        expect(buttons(wrapper, '采集交换机端口')[0].attributes('disabled')).toBeUndefined()
+        return
+      }
+      expect(success).not.toHaveBeenCalled()
+      expect(warning).not.toHaveBeenCalled()
+      expect(nativeApi.getTracksideApBusinessPage).toHaveBeenCalledTimes(businessReads)
+      expect(nativeApi.getTracksideApInventorySummary).toHaveBeenCalledTimes(summaryReads)
+      expect(historyKeys()).toEqual(keysBefore)
+      expect(wrapper.text()).not.toContain('Old target transport failed')
+      expect(wrapper.text()).not.toContain('交换机端口采集失败，未发布当前事实。')
+      expect(wrapper.text()).not.toContain('采集结果尚未确认，请勿重复操作。')
+    } finally {
+      success.mockRestore()
+      warning.mockRestore()
+      wrapper.unmount()
+    }
+  })
+
   it('locates only the visible approved AP address and reads persisted facts after explicit collection', async () => {
     const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
     const row: NativeRow = {

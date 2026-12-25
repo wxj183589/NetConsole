@@ -817,6 +817,7 @@ const nativeColumns: NcTableColumn<NativeTracksideRow>[] = TRACKSIDE_AP_COLUMNS.
 const nativeRowKey = (row: NativeTracksideRow) => String(row.fit_ap_id)
 const nativeDetailVisible = ref(false)
 const nativeDetailRow = ref<NativeTracksideRow>()
+let nativeDetailGeneration = 0
 const nativeLldpHistoryTarget = ref<{ deviceId: string; addressId: string; name: string }>()
 watch(nativeDetailRow, row => {
   if (!row) nativeLldpHistoryTarget.value = undefined
@@ -1082,6 +1083,7 @@ function nativeLldpRowKey(row: NativeLldpDisplayRow): string {
   return String(row.rowIndex)
 }
 function closeNativeDetail(): void {
+  nativeDetailGeneration += 1
   invalidateNativePlacement()
   nativeCollectionStatus.value = ''
   nativeCollectionError.value = ''
@@ -1231,9 +1233,15 @@ async function collectNativeSwitchLldp(): Promise<void> {
 async function collectNativeSwitchPort(): Promise<void> {
   const row = nativeDetailRow.value
   const key = nativeScopeKey.value
-  if (nativeCollectionBusy.value || nativeOpticalReviewBusy.value || !key || row?.switch_device_id == null || row.switch_address_id == null) return
+  const detailGeneration = nativeDetailGeneration
+  if (nativeCollectionBusy.value || nativeOpticalReviewBusy.value || !key || !pageActive.value || !nativeDetailVisible.value
+    || row?.switch_device_id == null || row.switch_address_id == null) return
   const deviceId = tracksideApId(row.switch_device_id)
   const addressId = tracksideApId(row.switch_address_id)
+  const isCurrent = () => key === nativeScopeKey.value && pageActive.value && nativeDetailVisible.value
+    && detailGeneration === nativeDetailGeneration
+    && String(nativeDetailRow.value?.switch_device_id) === deviceId
+    && String(nativeDetailRow.value?.switch_address_id) === addressId
   if (!canRequestV2NativeCollection('switch-port-inventory', deviceId, addressId)) {
     nativeCollectionError.value = '当前交换机端口不在已批准的一次采集范围内。'
     return
@@ -1242,14 +1250,14 @@ async function collectNativeSwitchPort(): Promise<void> {
   nativeCollectionError.value = ''
   try {
     const result = await requestV2NativeCollection({ operation: 'switch-port-inventory', deviceId, addressId })
-    if (key !== nativeScopeKey.value || !pageActive.value) return
+    if (!isCurrent()) return
     if (result.status === 'observed') ElMessage.success('交换机端口原始数据已保存，当前事实已发布。')
     else if (result.status === 'raw_only') ElMessage.warning('交换机端口原始数据已保存，但当前事实尚未发布。')
     else throw new Error(result.status === 'unconfirmed' ? '采集结果尚未确认，请勿重复操作。' : '交换机端口采集失败，未发布当前事实。')
     nativeSwitchPortHistoryRevision.value += 1
     await refreshNativeBusinessAfterCollection()
   } catch (cause) {
-    if (key === nativeScopeKey.value && pageActive.value) nativeCollectionError.value = cause instanceof Error ? cause.message : '交换机端口采集失败。'
+    if (isCurrent()) nativeCollectionError.value = cause instanceof Error ? cause.message : '交换机端口采集失败。'
   } finally {
     nativeCollectionBusy.value = false
   }
