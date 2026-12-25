@@ -768,7 +768,7 @@ const exactDetail = {
 it.each(['saved','stale'] as const)('keeps device organization edit open until exact readback is %s', async resultState => {
   const organization = { org_id: '88', parent_org_id: null, name: 'Target station', kind: 'station' }
   mocks.listIntegerCatalogDevices.mockResolvedValue({ ...scopeA, items: [exactDevice], next_cursor: null, has_more: false })
-  mocks.listIntegerCatalogOrganizations.mockResolvedValue({ ...scopeA, items: [organization], next_cursor: null, has_more: false })
+  mocks.listIntegerCatalogOrganizations.mockResolvedValue({ ...scopeA, items: [organization, { ...organization, org_id: '89' }], next_cursor: null, has_more: false })
   mocks.updateIntegerCatalogDevice.mockResolvedValue({ ...scopeA, device_id: exactDevice.device_id })
   const changedDetail = { ...exactDetail, device: { ...exactDevice, org_id: '88' } }
   mocks.getIntegerCatalogDevice
@@ -784,6 +784,8 @@ it.each(['saved','stale'] as const)('keeps device organization edit open until e
   await flushPromises()
   await wrapper.findAll('button').find(button => button.text() === '编辑设备')!.trigger('click')
   const editor = wrapper.get('section[aria-label="V2 设备编辑"]')
+  expect(editor.get('option[value="88"]').text()).toBe('Target station · station (#88)')
+  expect(editor.get('option[value="89"]').text()).toBe('Target station · station (#89)')
   await editor.findAll('select')[1]!.setValue('88')
   await editor.get('form').trigger('submit')
   await flushPromises()
