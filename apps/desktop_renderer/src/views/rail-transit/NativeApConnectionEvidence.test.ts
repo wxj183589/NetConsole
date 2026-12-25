@@ -144,3 +144,74 @@ it('filters reported Peer and Radio MACs exactly across scanned batches without 
     expect(visible()).toHaveLength(0)
   }finally{wrapper.unmount()}
 })
+
+it('reads both exact original reports for a reconnect across scan pages and acquisition sessions',async()=>{
+  const downBytes=new TextEncoder().encode('WMESH/5/MESH_LINKDOWN: Mesh link on interface WLAN-MeshLink1 is down: peer MAC = 0200-0000-0002, RSSI = 15, reason: Weak RSSI (local).')
+  const upBytes=new TextEncoder().encode('WMESH/5/MESH_LINKUP: Mesh link on interface WLAN-MeshLink2 is up: peer MAC = 0200-0000-0002, peer radio mode = 3, RSSI = 25')
+  const down={...row(hex(await crypto.subtle.digest('SHA-256',downBytes))),reported_event_type:'MESH_LINKDOWN',event_kind:'LINK_DOWN',raw_bytes:downBytes.length} as const
+  const resumedAt=String(BigInt(received)+1_234_567_890n)
+  const up={...row(hex(await crypto.subtle.digest('SHA-256',upBytes))),reported_event_type:'MESH_LINKUP',event_kind:'LINK_UP',raw_bytes:upBytes.length,
+    received_ns:resumedAt,peer_mac:'02:00:00:00:00:02',task_id:41,task_session_id:42,raw_session_id:7,raw_stream_id:8,run_id:9,
+    raw_locator:'syslog/run-9-session-7-stream-8/6.raw',interface_name:'WLAN-MeshLink2',segment_receipt_sha256:'c'.repeat(64)} as const
+  const firstCursor={received_ns:received,session_id:3,raw_stream_id:4,sequence:34}
+  const emptyCursor={...firstCursor,sequence:60}
+  m.api.mockResolvedValueOnce({...header,items:[down],scanned_count:32,has_more:true,next_cursor:firstCursor})
+  m.api.mockResolvedValueOnce({...header,items:[],scanned_count:32,has_more:true,next_cursor:emptyCursor})
+  m.api.mockResolvedValueOnce({...header,items:[{...row(up.raw_sha256),received_ns:String(BigInt(received)+1n)},
+    {...up,source_id:99,sequence:30},{...up,peer_mac:'0200-0000-0022',sequence:31},up],scanned_count:4,has_more:false,next_cursor:null})
+  const fetchRaw=vi.fn(async(input:RequestInfo|URL)=>{
+    const q=new URL(String(input)).searchParams
+    const isDown=q.get('raw_task_id')==='31'
+    const event=isDown?down:up
+    expect(q.get('after_sequence')).toBe(isDown?null:'60')
+    expect(q.get('address_id')).toBe(target.addressId)
+    expect(q.get('source_id')).toBe(String(event.source_id))
+    expect(q.get('raw_task_session_id')).toBe(String(event.task_session_id))
+    expect(q.get('raw_session_id')).toBe(String(event.raw_session_id))
+    expect(q.get('raw_sha256')).toBe(event.raw_sha256)
+    expect(q.get('segment_receipt_sha256')).toBe(event.segment_receipt_sha256)
+    return new Response(isDown?downBytes:upBytes,{headers:{'cache-control':'no-store','content-type':'application/octet-stream',
+      'x-netconsole-raw-payload-sha256':event.raw_sha256,'x-netconsole-raw-receipt-sha256':event.segment_receipt_sha256}})
+  })
+  vi.stubGlobal('fetch',fetchRaw)
+  const wrapper=shallowMount(NativeApConnectionEvidence,{props:{target},global:{stubs}})
+  const evidence=()=>wrapper.get('[data-testid="ap-reconnect-evidence"]')
+  try{
+    await wrapper.get('[data-testid="ap-connection-read"]').trigger('click');await flushPromises()
+    await wrapper.get('[data-testid="ap-reconnect-find"]').trigger('click')
+    expect(evidence().text()).toContain('未找到匹配的建立报告')
+    await wrapper.get('[data-testid="ap-connection-next"]').trigger('click');await flushPromises()
+    expect(evidence().text()).toContain('未找到匹配的建立报告')
+    await wrapper.get('[data-testid="ap-connection-next"]').trigger('click');await flushPromises()
+    expect(evidence().text()).toContain('1.23456789 s')
+    expect(evidence().text()).toContain('任务会话 32 · Raw 会话 3')
+    expect(evidence().text()).toContain('任务会话 42 · Raw 会话 7')
+    expect(evidence().text()).toContain('日志可能缺段')
+    const [readDown,readUp]=evidence().findAll('[data-testid="ap-reconnect-raw"]')
+    await readDown!.trigger('click')
+    await vi.waitFor(()=>expect(evidence().get('pre').text()).toContain('MESH_LINKDOWN:'))
+    await readUp!.trigger('click')
+    await vi.waitFor(()=>expect(evidence().get('pre').text()).toContain('MESH_LINKUP:'))
+    expect(fetchRaw).toHaveBeenCalledTimes(2)
+    await wrapper.setProps({target:{...target,addressId:'23'}})
+    expect(wrapper.find('[data-testid="ap-reconnect-evidence"]').exists()).toBe(false)
+  }finally{wrapper.unmount()}
+})
+
+it.each(['equal receive time','partial endpoint','second disconnect'] as const)('withholds a reconnect interval after %s',async(kind)=>{
+  const sha='a'.repeat(64)
+  const down={...row(sha),reported_event_type:'MESH_LINKDOWN',event_kind:'LINK_DOWN'} as const
+  const up={...row(sha),reported_event_type:'MESH_LINKUP',event_kind:'LINK_UP',sequence:36,received_ns:String(BigInt(received)+2n)} as const
+  const nextRow=kind==='equal receive time'?{...up,sequence:35,received_ns:received}:kind==='partial endpoint'?
+    {...up,sequence:35,received_ns:String(BigInt(received)+1n),evidence_state:'PARTIAL',event_kind:null,peer_mac:null}:
+    {...down,sequence:35,received_ns:String(BigInt(received)+1n)}
+  m.api.mockResolvedValue({...header,items:[down,nextRow,up],scanned_count:3,has_more:false,next_cursor:null})
+  const wrapper=shallowMount(NativeApConnectionEvidence,{props:{target},global:{stubs}})
+  try{
+    await wrapper.get('[data-testid="ap-connection-read"]').trigger('click');await flushPromises()
+    await wrapper.findAll('[data-testid="ap-reconnect-find"]')[0]!.trigger('click')
+    const evidence=wrapper.get('[data-testid="ap-reconnect-evidence"]')
+    expect(evidence.text()).toContain('无法配对')
+    expect(evidence.find('[data-testid="ap-reconnect-raw"]').exists()).toBe(false)
+  }finally{wrapper.unmount()}
+})
