@@ -260,6 +260,7 @@ const importVisible = ref(false)
 const importFile = ref<File | null>(null)
 const importFileInput = ref<HTMLInputElement | null>(null)
 const importLoading = ref(false)
+let importPreviewGeneration = 0
 const importPreview = ref<DeviceImportPreview | null>(null)
 const importMatchStrategy = ref<DeviceImportMatchStrategy>('SITE_PRIMARY_IP')
 const importWriteMode = ref<DeviceImportWriteMode>('UPSERT')
@@ -1798,18 +1799,25 @@ async function saveBatchClassification(): Promise<void> {
 }
 
 async function runImportPreview(): Promise<void> {
-  if (!importFile.value) return
+  const file = importFile.value
+  if (!file) return
+  const generation = ++importPreviewGeneration
   importLoading.value = true
   try {
-    importPreview.value = await previewDeviceImport(
-      importFile.value,
+    const preview = await previewDeviceImport(
+      file,
       importMatchStrategy.value,
       importWriteMode.value,
     )
+    if (generation === importPreviewGeneration && importVisible.value && importFile.value === file) {
+      importPreview.value = preview
+    }
   } catch (cause) {
-    ElMessage.error(errorMessage(cause, 'CSV 预览失败'))
+    if (generation === importPreviewGeneration && importVisible.value && importFile.value === file) {
+      ElMessage.error(errorMessage(cause, 'CSV 预览失败'))
+    }
   } finally {
-    importLoading.value = false
+    if (generation === importPreviewGeneration) importLoading.value = false
   }
 }
 
@@ -1835,6 +1843,7 @@ function chooseImportFile(): void {
 }
 
 function openImportDialog(writeMode: DeviceImportWriteMode): void {
+  importPreviewGeneration++
   importWriteMode.value = writeMode
   importMatchStrategy.value = 'SITE_PRIMARY_IP'
   importActionFilter.value = 'ALL'
@@ -1843,6 +1852,7 @@ function openImportDialog(writeMode: DeviceImportWriteMode): void {
 }
 
 function invalidateImportPreview(): void {
+  importPreviewGeneration++
   importPreview.value = null
 }
 
@@ -1850,11 +1860,13 @@ function onImportFileChange(event: Event): void {
   const input = event.target as HTMLInputElement
   importFile.value = input.files?.[0] ?? null
   input.value = ''
+  importPreviewGeneration++
   importPreview.value = null
   if (importFile.value) void runImportPreview()
 }
 
 function closeImportDialog(): void {
+  importPreviewGeneration++
   importVisible.value = false
   importFile.value = null
   importPreview.value = null
