@@ -608,6 +608,7 @@ def test_enrolled_retire_preserves_integer_references_and_history(admitted):
 @pytest.mark.parametrize("role", ["PRIMARY", "BACKUP"])
 def test_address_enrollment_rejects_stale_metadata_without_overwriting_current_archive(admitted, changed, role):
     owner = admitted.owner
+    primary = "192.0.2.3" if role == "PRIMARY" else "192.0.2.1"
     with owner.metadata_writer().open(runtime=owner) as session:
         device = admitted.device if role == "BACKUP" else session.mutate(lambda site: site.save_device(
             "before", kind="switch", org_id=admitted.line, primary_address=None, backup_address="192.0.2.2"))
@@ -617,7 +618,7 @@ def test_address_enrollment_rejects_stale_metadata_without_overwriting_current_a
         session.mutate(lambda site: site.save_device(
             current_name, kind="switch", org_id=current_org, device_id=device))
     payload = {"name":"before", "kind":"switch", "org_id":admitted.line,
-               "primary_address":"192.0.2.1", "backup_address":"192.0.2.2",
+               "primary_address":primary, "backup_address":"192.0.2.2",
                "expected_name":"before", "expected_kind":"switch", "expected_org_id":str(admitted.line),
                "expected_primary_address":"192.0.2.1" if role == "BACKUP" else None,
                "expected_backup_address":"192.0.2.2" if role == "PRIMARY" else None}
@@ -644,7 +645,7 @@ def test_address_enrollment_rejects_stale_metadata_without_overwriting_current_a
         assert db.execute("SELECT name,org_id FROM devices WHERE device_id=?", (device,)).fetchone() == ("before", admitted.line)
         addresses = db.execute("SELECT address_id,role,address FROM management_addresses WHERE device_id=? ORDER BY address_id", (device,)).fetchall()
         assert len(addresses) == 2 and addresses[:1] == original_addresses
-        assert {(role, value) for _, role, value in addresses} == {("PRIMARY", "192.0.2.1"), ("BACKUP", "192.0.2.2")}
+        assert {(role, value) for _, role, value in addresses} == {("PRIMARY", primary), ("BACKUP", "192.0.2.2")}
 
 
 @pytest.mark.parametrize("changed", ["name", "organization", "ungrouped"])
@@ -710,6 +711,95 @@ def test_metadata_edit_keeps_different_primary_and_unchanged_legacy_identity_val
         assert response.status_code == 200, response.text
     with admitted.admission().hold_site() as (site, _, __), site._open("static") as db:
         assert db.execute("SELECT name FROM devices WHERE device_id=?", (admitted.device,)).fetchone() == (name,)
+
+
+@pytest.mark.parametrize("addition", ["PRIMARY", "BOTH", "BACKUP_RENAME", "BACKUP_MOVE"])
+@pytest.mark.parametrize("retired_peer", [False, True])
+def test_address_addition_rejects_duplicate_device_identity_without_partial_writes(admitted, addition, retired_peer):
+    owner = admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as session:
+        other_org = session.mutate(lambda site: site.register_organization("Other", "station", admitted.line))
+        device = admitted.device
+        if addition in {"PRIMARY", "BOTH"}:
+            device = session.mutate(lambda site: site.save_device(
+                "before", kind="switch", org_id=admitted.line,
+                backup_address="192.0.2.2" if addition == "PRIMARY" else None))
+        name = "peer" if addition == "BACKUP_RENAME" else "before"
+        org = other_org if addition == "BACKUP_MOVE" else admitted.line
+        peer = admitted.device if addition in {"PRIMARY", "BOTH"} else session.mutate(
+            lambda site: site.create_managed_device(name, kind="switch", org_id=org, primary_address="192.0.2.1"))
+        if retired_peer:
+            session.mutate(lambda site: site.retire_managed_device(peer))
+    receipt = owner.static_receipt
+    before = {path:path.read_bytes() for path in admitted.site.directory.glob("*.sqlite3")}
+    values = {"name":name, "kind":"switch", "org_id":org,
+              "primary_address":"192.0.2.1", "backup_address":"192.0.2.2"}
+    if addition == "BOTH":
+        with owner.metadata_writer().open(runtime=owner) as session:
+            with pytest.raises(foundation.DeviceEditConflict, match="identity already exists"):
+                session.mutate(lambda site: site.add_managed_device_addresses(
+                    device, **values, expected_roles=frozenset({"PRIMARY", "BACKUP"}),
+                    expected_metadata=("before", "switch", admitted.line)))
+    else:
+        payload = {**values, "expected_name":"before", "expected_kind":"switch", "expected_org_id":str(admitted.line),
+                   "expected_primary_address":None if addition == "PRIMARY" else "192.0.2.1",
+                   "expected_backup_address":"192.0.2.2" if addition == "PRIMARY" else None}
+        with catalog.open_v2_persistent_catalog(
+            owner.enrollment, session_token="a"*32, launch_id=owner.launch_id,
+            runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+        ) as app, TestClient(app) as client:
+            response = client.put(f"/api/v2/integer/catalog/devices/{device}",
+                params={"site_id":"8"}, headers={"x-netconsole-session":"a"*32}, json=payload)
+            assert response.status_code == 409, response.text
+            assert "identity already exists" in response.json()["detail"]
+    assert owner.static_receipt == receipt
+    assert all(path.read_bytes() == raw for path, raw in before.items())
+    assert admitted.admission().static_receipt == receipt
+
+
+@pytest.mark.parametrize("different", ["name", "kind", "organization"])
+@pytest.mark.parametrize("both_roles", [False, True])
+def test_address_addition_allows_shared_ip_for_distinct_device_identity(admitted, different, both_roles):
+    owner = admitted.owner
+    name = "distinct name" if different == "name" else "before"
+    with owner.metadata_writer().open(runtime=owner) as session:
+        org = session.mutate(lambda site: site.register_organization("Other", "station", admitted.line)) if different == "organization" else admitted.line
+        if different == "kind":
+            session.mutate(lambda site: site.save_device("before", kind="ac", org_id=admitted.line, device_id=admitted.device))
+        device = session.mutate(lambda site: site.save_device(name, kind="switch", org_id=org,
+            backup_address=None if both_roles else "192.0.2.2"))
+    values = {"name":name, "kind":"switch", "org_id":org,
+              "primary_address":"192.0.2.1", "backup_address":"192.0.2.2"}
+    if both_roles:
+        with owner.metadata_writer().open(runtime=owner) as session:
+            assert session.mutate(lambda site: site.add_managed_device_addresses(device, **values,
+                expected_roles=frozenset({"PRIMARY", "BACKUP"}))) == device
+    else:
+        with catalog.open_v2_persistent_catalog(
+            owner.enrollment, session_token="a"*32, launch_id=owner.launch_id,
+            runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+        ) as app, TestClient(app) as client:
+            response = client.put(f"/api/v2/integer/catalog/devices/{device}",
+                params={"site_id":"8"}, headers={"x-netconsole-session":"a"*32}, json=values)
+            assert response.status_code == 200, response.text
+    with admitted.admission().hold_site() as (site, _, __), site._open("static") as db:
+        assert db.execute("SELECT name,kind,org_id FROM devices WHERE device_id=?", (device,)).fetchone() == (name, "switch", org)
+        assert db.execute("SELECT role,address FROM management_addresses WHERE device_id=? ORDER BY role", (device,)).fetchall() == [
+            ("BACKUP", "192.0.2.2"), ("PRIMARY", "192.0.2.1")]
+        assert db.execute("SELECT address_id,address FROM management_addresses WHERE device_id=?", (admitted.device,)).fetchall() == [(1, "192.0.2.1")]
+
+
+def test_backup_addition_preserves_unchanged_legacy_duplicate_identity(admitted):
+    owner = admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as session:
+        device = session.mutate(lambda site: site.save_device(
+            "before", kind="switch", org_id=admitted.line, primary_address="192.0.2.1"))
+        assert session.mutate(lambda site: site.add_managed_device_address(
+            device, "before", kind="switch", org_id=admitted.line,
+            primary_address="192.0.2.1", backup_address="192.0.2.1")) == device
+    with admitted.admission().hold_site() as (site, _, __), site._open("static") as db:
+        assert db.execute("SELECT role,address FROM management_addresses WHERE device_id=? ORDER BY role", (device,)).fetchall() == [
+            ("BACKUP", "192.0.2.1"), ("PRIMARY", "192.0.2.1")]
 
 
 def test_enrolled_backup_enrollment_http_retains_old_address_id_and_history(admitted):
