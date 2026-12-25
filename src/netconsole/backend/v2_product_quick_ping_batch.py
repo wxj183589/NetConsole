@@ -112,6 +112,8 @@ class ProductQuickPingBatch:
             state=read_persisted_quick_ping_task_state(approval)
         else:
             state=row.persisted_state
+        if state is None:
+            raise RuntimeError("Quick Ping persisted task readback unconfirmed")
         if state not in {"ADMITTED","DISPATCH_CLAIMED","COMPLETED","PREPARATION_ABANDONED"}:
             raise PermissionError("Quick Ping persisted task unavailable")
         job=catalog_collection_job_id("QUICK_PING",self._runtime.enrollment.site_id,row.device_id)
@@ -150,10 +152,14 @@ class ProductQuickPingBatch:
                     device_key=f"{self._runtime.enrollment.site_id}:{row.device_id}"
                     if self._scheduler.owns_parked_device(device_key,application) and application.release_after_confirmed_exit():
                         persisted=self._record_persisted(application,row)
-                        if persisted is not None and self._scheduler.release_parked_device(device_key,application):
+                        # Only the exact native exit controls device release.
+                        # Task readback failure must remain a separate result.
+                        if self._scheduler.release_parked_device(device_key,application):
                             with self._lock:
                                 if self._active.get(key)==(application,row):self._active.pop(key,None)
-                                row.state,row.reason="FAILED_UNCONFIRMED","DRAIN_CONFIRMED_AFTER_FAILURE"
+                                row.state = "FAILED_UNCONFIRMED"
+                                row.reason = ("DRAIN_CONFIRMED_AFTER_FAILURE" if persisted is not None
+                                              else "CANCELLATION_TASK_READBACK_UNCONFIRMED")
                                 if not self._active and not self._running and self._state=="DRAIN_UNCONFIRMED":self._state="PARTIAL"
                 finally:self._drain_lock.release()
         with self._lock:

@@ -105,6 +105,77 @@ def test_exact_batch_cancel_before_native_launch_never_starts_child(monkeypatch,
             assert db.execute("SELECT count(*) FROM collection_history_index WHERE task_id=?", (int(item["task_id"]),)).fetchone() == (0,)
 
 
+def test_exact_batch_stop_releases_exited_child_when_task_readback_fails(monkeypatch, tmp_path, enrolled):
+    from netconsole.backend import v2_product_quick_ping_batch as batch_module
+
+    owned, leaf, _, pin, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    for module in (facts, raw, provision, runner):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
+    for module in (raw, provision):
+        monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    monkeypatch.setattr(desktop, "runtime_mode", lambda: desktop.RuntimeMode.DESKTOP)
+    monkeypatch.setattr(native, "runtime_mode", lambda: desktop.RuntimeMode.DESKTOP)
+    child_exited = Event()
+
+    class Child:
+        def request_stop(self):
+            pass
+
+        def records(self):
+            return iter(())
+
+        def finish(self):
+            return 0 if child_exited.is_set() else None
+
+    def unavailable_task(_approval):
+        raise OSError("fixture Task readback unavailable")
+
+    monkeypatch.setattr(native, "_spawn_desktop", lambda *args: Child())
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
+    selection = {"device_id": "11", "address_id": "22"}
+    base = "/api/v2/integer/"
+    with catalog.open_v2_persistent_catalog(
+        owned.enrollment, session_token="a" * 32, launch_id=owned.launch_id,
+        runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        assert client.post(base + "runtime/local-source", params=scope, headers=headers, json=selection).status_code == 200
+        started = client.post(base + "quick-ping/batch/start", params=scope, headers=headers, json={"targets": [selection]})
+        assert started.status_code == 200, started.text
+        item, = started.json()["items"]
+        assert item["state"] == "DRAIN_UNCONFIRMED"
+        endpoint = base + f"unattended/tasks/{item['task_id']}/cancel"
+        exact = {**scope, "operation": "QUICK_PING", "session_id": item["session_id"]}
+
+        def parked_slots():
+            ready = client.get(base + "ready", headers=headers).json()
+            return ready["collection_finite_budget"]["parked_native_slots"]
+
+        try:
+            pending = client.post(endpoint, params=exact, headers=headers)
+            assert pending.status_code == 202 and pending.json()["drain"] == "DRAIN_PENDING", pending.text
+            assert parked_slots() == 1
+        finally:
+            child_exited.set()
+
+        wrong = client.post(endpoint, params=exact | {"session_id": str(int(item["session_id"]) + 1)}, headers=headers)
+        assert wrong.status_code == 403 and parked_slots() == 1
+        with monkeypatch.context() as readback:
+            readback.setattr(batch_module, "read_persisted_quick_ping_task_state", unavailable_task)
+            retry = client.post(endpoint, params=exact, headers=headers)
+            assert parked_slots() == 0
+            assert retry.status_code == 503, retry.text
+            observed = client.get(base + "quick-ping/batch/status", params=scope, headers=headers).json()
+            assert observed["status"] == "partial" and observed["drain_unconfirmed"] is False
+            final, = observed["items"]
+            assert (final["task_id"], final["session_id"]) == (item["task_id"], item["session_id"])
+            assert final["state"] == "FAILED_UNCONFIRMED" and final["persisted_state"] is None
+            assert final["reason"] == "CANCELLATION_TASK_READBACK_UNCONFIRMED"
+        assert owned.collector_guard_drained
+        with sqlite3.connect(leaf / "tasks.sqlite3") as db:
+            assert db.execute("SELECT state FROM tasks WHERE task_id=?", (int(item["task_id"]),)).fetchone() == ("DISPATCH_CLAIMED",)
+
+
 def test_batch_continues_after_one_scheduler_admission_rejection(monkeypatch):
     batch = object.__new__(ProductQuickPingBatch)
     batch._runtime = object()
