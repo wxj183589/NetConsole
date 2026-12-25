@@ -2599,6 +2599,10 @@ def open_v2_persistent_catalog(
             ]
 
         _install_catalog_device_reads(app, scope, binding)
+        if runtime_admission is not None:
+            from netconsole.backend.v2_product_ac_web import install_ac_web_target
+
+            install_ac_web_target(app, site, launch_id)
 
         @app.get("/api/v2/integer/catalog/organizations")
         def organizations(response: Response, site_id: str, after_id: str | None = None,

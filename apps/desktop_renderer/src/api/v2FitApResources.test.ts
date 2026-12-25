@@ -1,10 +1,26 @@
 import { describe, expect, it, vi } from 'vitest'
-import { assertFitApResourceCurrent, fitApResourceCurrentPath, getFitApUnauthenticatedCurrent } from './v2FitApResources'
+import { assertFitApResourceCurrent, fitApResourceCurrentPath, getFitApAcWebTarget, getFitApUnauthenticatedCurrent } from './v2FitApResources'
 
 const request=vi.hoisted(()=>vi.fn())
 vi.mock('./client',()=>({apiRequest:request}))
 
 const scope = { siteId: '41', launchId: 'a'.repeat(32), acId: '43', addressId: '44' }
+
+it.each([['192.0.2.44', '192.0.2.44'], ['2001:db8::44', '[2001:db8::44]']])(
+  'accepts HTTPS 443 only for the authenticated AC address %s', async (address, host) => {
+    const selected = { ...scope, role: 'BACKUP' as const, address }
+    const wire = { site_id: 41, launch_id: scope.launchId, ac_id: 43, address_id: 44, role: 'BACKUP', address, url: 'https://' + host + ':443' }
+    request.mockReset().mockResolvedValueOnce(wire)
+    expect(await getFitApAcWebTarget(selected)).toBe(wire.url)
+    expect(request.mock.calls[0][0]).toBe('/api/v2/integer/catalog/ac-web-target?site_id=41&requested_launch_id=' + scope.launchId + '&ac_id=43&address_id=44')
+    for (const invalid of [{ role: 'PRIMARY' }, { address_id: 45 }, { launch_id: 'b'.repeat(32) }, { site_id: 42 },
+      { url: 'https://' + host + ':8443' }, { url: wire.url + '/path' }, { url: 'http://' + host + ':443' },
+      { url: 'https://user@192.0.2.44:443' }, { url: 'https://192.0.2.99:443' }]) {
+      request.mockResolvedValueOnce({ ...wire, ...invalid })
+      await expect(getFitApAcWebTarget(selected)).rejects.toThrow('AC Web 目标范围无效')
+    }
+  },
+)
 
 describe('v2 AC FIT-AP resources', () => {
   it('builds an exact integer read path', () => {

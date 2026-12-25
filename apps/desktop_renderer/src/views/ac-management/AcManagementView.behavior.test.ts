@@ -24,6 +24,7 @@ const mocks = vi.hoisted(() => ({
   listInventory: vi.fn(),
   getInventoryDetail: vi.fn(),
   getNativeOptical: vi.fn(),
+  getNativeAcWebTarget: vi.fn(),
   getNativeAcResourceCurrent: vi.fn(),
   getNativeUnauthenticated:vi.fn(),
   getNativeSwitchAssociation: vi.fn(),
@@ -64,7 +65,7 @@ vi.mock('../../platform/v2NativeCollection', async importOriginal => ({
 }))
 vi.mock('../../api/v2IntegerCatalog', async (importOriginal) => ({ ...await importOriginal<typeof import('../../api/v2IntegerCatalog')>(), listIntegerCatalogOrganizations: mocks.listNativeOrgs }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: mocks.getNativeOptical }))
-vi.mock('../../api/v2FitApResources', () => ({ getFitApResourceCurrent: mocks.getNativeAcResourceCurrent, getFitApUnauthenticatedCurrent:mocks.getNativeUnauthenticated }))
+vi.mock('../../api/v2FitApResources', () => ({ getFitApAcWebTarget: mocks.getNativeAcWebTarget, getFitApResourceCurrent: mocks.getNativeAcResourceCurrent, getFitApUnauthenticatedCurrent:mocks.getNativeUnauthenticated }))
 vi.mock('../../api/v2TracksideAp', () => ({ getTracksideApBusinessPage: mocks.getNativeSwitchAssociation }))
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: mocks.getNativeLldpPage }))
 vi.mock('../../api/v2CollectionHistory', () => ({
@@ -1482,6 +1483,76 @@ it.each(['missing', 'changed-ip', 'changed-role', 'wrong-launch'] as const)(
     }
   }finally{wrapper.unmount();setSiteContextMode('legacy');clearSiteContext();mocks.nativeBinding=undefined}
 })
+
+it.each(['primary', 'backup', 'disabled', 'browser', 'bridge failure', 'stale'] as const)(
+  'opens only the authorized native AC Web target for %s', async (mode) => {
+    const scope = { siteId: '12', launchId: 'a'.repeat(32) }
+    const wire = { site_id: scope.siteId, launch_id: scope.launchId }
+    const ac = { device_id: 21, name: 'Example AC', kind: 'ac', org_id: null, retired: false, primary_address: '192.0.2.1', backup_address: '192.0.2.2' }
+    const empty = { items: [], next_cursor: null, has_more: false }
+    const addresses = [{ address_id: 31, role: 'PRIMARY', address: ac.primary_address },
+      { address_id: 32, role: 'BACKUP', address: ac.backup_address }]
+    mocks.hostType = mode === 'browser' ? 'browser' : 'electron'
+    mocks.nativeBinding = scope
+    setSiteContextMode('v2-product')
+    setActiveSiteContext({ ...wire, revision: scope.launchId, display_name: 'Fixture' })
+    mocks.listInventory.mockReset().mockResolvedValue({ ...wire, ...empty, items: [ac] })
+    mocks.listNativeOrgs.mockReset().mockResolvedValue({ ...wire, ...empty })
+    mocks.getInventoryDetail.mockReset().mockResolvedValue({ ...wire, device: ac, ports: empty,
+      addresses: { ...empty, items: addresses }, fit_aps: empty,
+      fit_ap_summary: { total: 0, retired: 0, unassigned: 0, segment_unrecorded: 0 } })
+    mocks.getNativeAcResourceCurrent.mockReset().mockResolvedValue(undefined)
+    mocks.getNativeAcWebTarget.mockReset().mockImplementation(async ({ address }) => {
+      if (mode === 'disabled') throw new Error('AC Web unavailable')
+      return 'https://' + address + ':443'
+    })
+    mocks.openExternalUrl.mockReset().mockResolvedValue({ success: mode !== 'bridge failure' })
+    const error = vi.spyOn(ElMessage, 'error').mockImplementation(() => ({ close: () => undefined }))
+    const wrapper = mountView(optical(), '', WirelessWorkbenchView, { RouterLink: passthrough })
+    const webAction = '[data-testid="native-ac-open-web"]'
+    const button = (label: string) => wrapper.findAll('button').find(candidate => candidate.text() === label)!
+    try {
+      await vi.dynamicImportSettled(); await flushPromises()
+      await button(ac.name).trigger('click'); await flushPromises()
+      expect(mocks.getNativeAcWebTarget).not.toHaveBeenCalled()
+      await button('AC 详情').trigger('click'); await flushPromises()
+      expect(mocks.openExternalUrl).not.toHaveBeenCalled()
+      if (mode === 'disabled' || mode === 'browser') {
+        expect(wrapper.find(webAction).exists()).toBe(false)
+        if (mode === 'browser') expect(mocks.getNativeAcWebTarget).not.toHaveBeenCalled()
+        return
+      }
+      const selector = wrapper.get('select[data-native-select="选择 AC 资源管理地址"]')
+      if (mode === 'backup') { await selector.setValue('32'); await flushPromises() }
+      if (mode === 'stale') {
+        let finish!: (url: string) => void
+        mocks.getNativeAcWebTarget.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+        await wrapper.get(webAction).trigger('click')
+        await selector.setValue('32'); await flushPromises()
+        finish('https://192.0.2.1:443'); await flushPromises()
+        expect(mocks.openExternalUrl).not.toHaveBeenCalled()
+        expect(error).not.toHaveBeenCalled()
+        return
+      }
+      await wrapper.get(webAction).trigger('click'); await flushPromises()
+      const selected = mode === 'backup' ? addresses[1] : addresses[0]
+      expect(mocks.getNativeAcWebTarget).toHaveBeenLastCalledWith({ ...scope, acId: ac.device_id,
+        addressId: selected.address_id, role: selected.role, address: selected.address }, expect.any(AbortSignal))
+      expect(mocks.openExternalUrl).toHaveBeenCalledExactlyOnceWith('https://' + selected.address + ':443')
+      if (mode === 'bridge failure') expect(error).toHaveBeenCalledExactlyOnceWith('无法打开 AC Web 管理地址')
+      else expect(error).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+      error.mockRestore()
+      mocks.hostType = 'electron'
+      mocks.nativeBinding = undefined
+      mocks.getNativeAcWebTarget.mockReset()
+      clearSiteContext()
+      setSiteContextMode('legacy')
+      await flushPromises()
+    }
+  },
+)
 
 it.each(['unchanged', 'address', 'return', 'new observation'] as const)('keeps AC snapshot export feedback scoped after %s', async (transition) => {
   const scope = { siteId: '12', launchId: 'a'.repeat(32) }

@@ -91,6 +91,30 @@ export async function getFitApResourceCurrent(scope: FitApResourceScope, signal?
   return value
 }
 
+export type FitApAcWebSelection = FitApResourceScope & { role: 'PRIMARY' | 'BACKUP'; address: string }
+
+export async function getFitApAcWebTarget(scope: FitApAcWebSelection, signal?: AbortSignal): Promise<string> {
+  const params = scopeParams(scope)
+  params.delete('limit')
+  const value = await apiRequest<{
+    site_id: IntegerWireId; launch_id: string; ac_id: IntegerWireId; address_id: IntegerWireId;
+    role: string; address: string; url: string;
+  }>(
+    '/api/v2/integer/catalog/ac-web-target?' + params, { signal, coalesce: false },
+  )
+  const address = scope.address
+  const ipv6 = address.includes(':')
+  const host = ipv6 ? '[' + address + ']' : address
+  if (exactId(value?.site_id) !== exactId(scope.siteId) || value.launch_id !== scope.launchId
+    || exactId(value.ac_id) !== exactId(scope.acId) || exactId(value.address_id) !== exactId(scope.addressId)
+    || value.role !== scope.role || value.address !== address
+    || !(ipv6 ? /^[0-9a-f:.]+$/ : /^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$/).test(address)
+    || value.url !== 'https://' + host + ':443' || new URL(value.url).hostname !== host) {
+    throw new Error('AC Web 目标范围无效')
+  }
+  return value.url
+}
+
 export interface FitApUnauthenticatedRow {
   ap_name:string
   apid:string

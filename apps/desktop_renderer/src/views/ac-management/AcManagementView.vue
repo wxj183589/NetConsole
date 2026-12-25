@@ -8,7 +8,7 @@ const pendingFitApOptical = reactiveCollectionState(new Set<string>())
 <script setup lang="ts">
 import { requestTaskCenterOpen } from '../../task-center/events'
 import NcFloatingWindow from '../../components/workspace/NcFloatingWindow.vue'
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { Download, MoreFilled, Refresh, View } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { useRoute, useRouter } from 'vue-router'
@@ -30,8 +30,8 @@ import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../p
 import { activeSiteContext, siteContextMode, siteContextState } from '../../stores/siteContext'
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
-import { getFitApResourceCurrent, getFitApUnauthenticatedCurrent } from '../../api/v2FitApResources'
-import type { FitApResourceCurrent, FitApUnauthenticatedPage } from '../../api/v2FitApResources'
+import { getFitApAcWebTarget, getFitApResourceCurrent, getFitApUnauthenticatedCurrent } from '../../api/v2FitApResources'
+import type { FitApAcWebSelection, FitApResourceCurrent, FitApUnauthenticatedPage } from '../../api/v2FitApResources'
 import { getAcResourceBatch, stopAcResourceBatch } from '../../api/v2AcResourceBatch'
 import type { AcResourceBatchStatus } from '../../api/v2AcResourceBatch'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
@@ -353,6 +353,51 @@ const nativeNeighborProofError = ref('')
 let nativeNeighborProofRequest: AbortController | undefined
 const nativeApVisible = ref(false)
 const nativeAcVisible = ref(false)
+const nativeAcWebSelection = computed<FitApAcWebSelection | undefined>(() => {
+  const scope = nativeScope.value, detail = nativeControllerDetail.value, controller = nativeController.value
+  const address = nativeAcResourceAddress.value
+  if (!scope || !nativeAcVisible.value || !desktopHost.value || !controller || controller.retired || !detail || detail.device.retired
+    || detail.device.kind !== 'ac' || String(detail.device.device_id) !== String(controller.device_id)
+    || String(detail.site_id) !== scope.siteId || detail.launch_id !== scope.launchId || !address
+    || (address.role !== 'PRIMARY' && address.role !== 'BACKUP')) return undefined
+  return { ...scope, acId: detail.device.device_id, addressId: address.address_id, role: address.role, address: address.address }
+})
+const nativeAcWebReady = shallowRef<{ selection: FitApAcWebSelection; signal: AbortSignal }>()
+const nativeAcWebOpening = ref(false)
+watch(nativeAcWebSelection, async (selection, _previous, onCleanup) => {
+  nativeAcWebReady.value = undefined
+  if (!selection) return
+  const request = new AbortController()
+  onCleanup(() => request.abort())
+  try {
+    const url = await getFitApAcWebTarget(selection, request.signal)
+    if (url && !request.signal.aborted && nativeAcWebSelection.value === selection) {
+      nativeAcWebReady.value = { selection, signal: request.signal }
+    }
+  } catch { /* Missing or disabled native capability leaves the action unavailable. */ }
+})
+
+async function openNativeAcWeb(): Promise<void> {
+  const ready = nativeAcWebReady.value
+  if (!ready || nativeAcWebOpening.value || ready.selection !== nativeAcWebSelection.value) return
+  const current = () => !ready.signal.aborted && ready.selection === nativeAcWebSelection.value
+  nativeAcWebOpening.value = true
+  try {
+    const url = await getFitApAcWebTarget(ready.selection, ready.signal).catch(() => undefined)
+    if (!current()) return
+    if (!url) {
+      nativeAcWebReady.value = undefined
+      ElMessage.error(t('ac.web.open_failed', '无法打开 AC Web 管理地址'))
+      return
+    }
+    const result = await getPlatformAdapter().openExternalUrl(url)
+    if (!result.success && current()) ElMessage.error(t('ac.web.open_failed', '无法打开 AC Web 管理地址'))
+  } catch {
+    if (current()) ElMessage.error(t('ac.web.open_failed', '无法打开 AC Web 管理地址'))
+  } finally {
+    nativeAcWebOpening.value = false
+  }
+}
 const nativeControllerQuery = ref('')
 const nativeControllerApplied = ref('')
 const nativeApQuery = ref('')
@@ -2037,6 +2082,10 @@ function formatBytes(value: number): string {
               <el-option v-for="address in nativeControllerDetail.addresses.items" :key="String(address.address_id)"
                 :value="String(address.address_id)" :label="`${address.role === 'PRIMARY' ? '主管理' : '备用'} · ${address.address}`" />
             </el-select>
+            <el-button v-if="nativeAcWebReady && nativeAcWebReady.selection === nativeAcWebSelection"
+              link type="primary" data-testid="native-ac-open-web" :loading="nativeAcWebOpening" :disabled="nativeAcWebOpening"
+              :title="t('ac.web.https_port', '在浏览器打开所选管理地址的 HTTPS 443 端口')" @click="openNativeAcWeb"
+            >{{ t('ac.web.open', '打开 AC Web') }}</el-button>
             <el-button v-if="nativeAcResourceAddress" :disabled="nativeAcBatchActive || nativeAcResourceBusy || nativeAcResourceCollectionBusy"
               @click="readNativeAcResource(nativeControllerDetail)">重新读取 AC 资源首页</el-button>
             <el-button

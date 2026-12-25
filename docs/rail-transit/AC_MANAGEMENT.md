@@ -105,6 +105,8 @@ Radio State/Usage/Clients 来自真实 `display wlan ap all radio` fixture；Mod
 
 Electron 的“打开 AC Web”使用固定 HTTPS URL 规则：优先使用已采集端口，缺失或无效时回退 443；Python DTO 生成受控 URL，Vue 只通过现有 Electron 外部 URL Bridge 打开。
 
+V2 的“打开 AC Web”位于无线管理的 AC 详情。产品功能配置允许时，页面仅为当前选择的已登记主管理或备用地址提供入口。V2 目录尚无 Web 端口字段，因此固定使用 HTTPS 443。点击后重新核对当前局点、会话、控制器和地址，再通过已有桌面桥接打开系统浏览器。未授权、已退役或无法确认的地址不提供入口。此操作不采集设备数据，不改写目录记录。
+
 FIT-AP 详情已提供站点、里程、点位说明和方向保存入口；保存通过受控后台任务写入现有元数据表。归属站点缺失时，Query Service 只在 LLDP 已匹配/部分匹配且邻居唯一对应有站点的交换机时返回建议；页面明确标记“保存后才写入”，不自动修改元数据。Radio、LLDP、光衰历史按 AP UUID 分页读取，仅返回展示白名单字段，不向 Web 暴露 `raw_log_path`，并继续遵守 Web 既有序列号脱敏边界。受控现场采集已覆盖一台 WA6522、一台 WA6624X 和同一 H3C AC 的 974 台 FIT-AP 资源刷新；该证据不替代 Electron 全量人工验收。
 
 ## FIT-AP 离线身份连续性
