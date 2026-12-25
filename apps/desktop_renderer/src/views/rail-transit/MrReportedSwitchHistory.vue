@@ -12,8 +12,8 @@ const emit=defineEmits<{fence:[value:boolean]}>()
 const props=defineProps<{target?:{deviceId:string;addressId:string;name:string;address:string;role:string}; blocked?:boolean;historyOnly?:boolean;fixedWindow?:{from:string;before:string}}>()
 type WireId=number|string
 interface Row {ordinal:number;peer_name:string;peer_mac:string;reported_role:string;reported_reason:string;in_rssi:number;out_rssi:number;reported_switched_at:string;reported_active_time:string;event_at_ns:null;ap_device_id:null;ap_identity_state:'UNKNOWN'}
-interface Command {site_id?:WireId;device_id?:WireId;address_id?:WireId;observed_address?:string;terminal_at_ns?:string;task_id:WireId;session_id:WireId;received_ns:string;observation_semantics:'DEVICE_REPORTED_SWITCH_HISTORY'|'RAW_ONLY_UNPARSED';historical_role:string;origin:'NATIVE_CAPTURE';source_id:WireId;generation_id:WireId;raw_receipt_sha256:string;raw_sha256:string;observations:Row[]}
-interface Page {from_ns?:string;before_ns?:string;site_id:WireId;launch_id:string;device_id:WireId;address_id:WireId;role:string;operation:'MR_MESH_SWITCH_HISTORY';evidence:string;items:Command[];has_more:boolean;next_cursor:{received_ns:string;task_id:WireId}|null}
+interface Command {site_id:WireId;device_id:WireId;address_id:WireId;observed_address:string;terminal_at_ns:string;task_id:WireId;session_id:WireId;received_ns:string;observation_semantics:'DEVICE_REPORTED_SWITCH_HISTORY'|'RAW_ONLY_UNPARSED';historical_role:string;origin:'NATIVE_CAPTURE';source_id:WireId;generation_id:WireId;raw_receipt_sha256:string;raw_sha256:string;observations:Row[]}
+interface Page {from_ns:string;before_ns:string;site_id:WireId;launch_id:string;device_id:WireId;address_id:WireId;role:string;operation:'MR_MESH_SWITCH_HISTORY';evidence:string;items:Command[];has_more:boolean;next_cursor:{received_ns:string;task_id:WireId}|null}
 const operation='mr-mesh-switch-history' as const
 const revision=ref(0), rows=ref<Array<Row&{received_time:string;record_key:string}>>([]), hours=ref(24)
 const origin=ref<"NATIVE_CAPTURE"|"NATIVE_RAW_ONLY">("NATIVE_CAPTURE")
@@ -37,7 +37,7 @@ const binding=computed(()=>{
   return {...scope,...target}
 })
 const capable=computed(()=>{void revision.value;return getRuntimeConfig().v2RuntimeCollectionOperations?.includes(operation)===true})
-const key=computed(()=>{const scope=binding.value;return scope?[scope.siteId,scope.launchId,scope.deviceId,scope.addressId,scope.role,props.historyOnly?props.fixedWindow?.from:'',props.historyOnly?props.fixedWindow?.before:''].join('/'):''})
+const key=computed(()=>{const scope=binding.value;return scope?[scope.siteId,scope.launchId,scope.deviceId,scope.addressId,scope.address,scope.role,props.historyOnly?props.fixedWindow?.from:'',props.historyOnly?props.fixedWindow?.before:''].join('/'):''})
 const canCollect=computed(()=>{const s=binding.value;return !props.historyOnly&&!!s&&capable.value&&origin.value==="NATIVE_CAPTURE"&&!props.blocked&&!busy.value&&!stopping.value&&!unconfirmed.value&&taskReady.value&&!taskLoading.value&&!ownerOccupied.value&&canRequestV2NativeCollection(operation,s.deviceId,s.addressId)})
 const validId=(id:unknown)=>typeof id==='string'?/^[1-9][0-9]{0,18}$/.test(id)&&BigInt(id)<=9223372036854775807n:typeof id==='number'&&Number.isSafeInteger(id)&&id>0
 const validRow=(row:Row)=>row&&Number.isSafeInteger(row.ordinal)&&row.ordinal>0&&['peer_name','peer_mac','reported_role','reported_reason','reported_switched_at','reported_active_time'].every(k=>typeof row[k as keyof Row]==='string')
@@ -55,7 +55,8 @@ async function history(direction:'first'|'next'|'previous'='first'){
   const nextPage=direction==='next'?pageNumber.value+1:direction==='previous'?pageNumber.value-1:0
   const after=direction==='next'?cursor:direction==='previous'?starts.value[nextPage]:null
   try{
-    const params=new URLSearchParams({site_id:s.siteId,requested_launch_id:s.launchId,device_id:s.deviceId,address_id:s.addressId,role:s.role,from_ns:range!.start,before_ns:range!.end,limit:'4'})
+    const {start,end}=range!
+    const params=new URLSearchParams({site_id:s.siteId,requested_launch_id:s.launchId,device_id:s.deviceId,address_id:s.addressId,role:s.role,from_ns:start,before_ns:end,limit:'4'})
     if(after){params.set('after_ns',after.received_ns);params.set('after_task_id',String(after.task_id))}
     if(selectedOrigin==='NATIVE_RAW_ONLY')params.set('outcome','RAW_ONLY')
     const endpoint='mr-mesh-switch-history'
@@ -63,18 +64,16 @@ async function history(direction:'first'|'next'|'previous'='first'){
     if(g!==generation||key.value!==scopeKey||origin.value!==selectedOrigin)return
     if(String(page.site_id)!==s.siteId||page.launch_id!==s.launchId||String(page.device_id)!==s.deviceId||String(page.address_id)!==s.addressId||page.role!==s.role||page.operation!=='MR_MESH_SWITCH_HISTORY'||page.evidence!==(selectedOrigin==='NATIVE_RAW_ONLY'?'NATIVE_LOCAL_SOURCE_TASKS_RAW_ONLY_RECONCILED':'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED')||!Array.isArray(page.items)||page.items.length>4||typeof page.has_more!=='boolean'||page.has_more!==!!page.next_cursor||page.items.some(c=>!validId(c.task_id)||!validId(c.session_id)||!validId(c.received_ns)||c.observation_semantics!==(selectedOrigin==='NATIVE_RAW_ONLY'?'RAW_ONLY_UNPARSED':'DEVICE_REPORTED_SWITCH_HISTORY')||c.historical_role!==s.role||c.origin!=='NATIVE_CAPTURE'||!validId(c.source_id)||!validId(c.generation_id)||!(/^[a-f0-9]{64}$/.test(c.raw_receipt_sha256))||!(/^[a-f0-9]{64}$/.test(c.raw_sha256))||!Array.isArray(c.observations)||(selectedOrigin==='NATIVE_RAW_ONLY'?c.observations.length!==0:c.observations.length>256)||!c.observations.every(validRow)))throw new Error('返回的切换历史证据不完整')
     if(page.next_cursor&&(!validId(page.next_cursor.task_id)||!validId(page.next_cursor.received_ns)))throw new Error('历史分页游标无效')
-    if(props.historyOnly){
-      if(page.from_ns!==range!.start||page.before_ns!==range!.end)throw new Error('归档接收时间范围不匹配')
-      let prior=after
-      for(const entry of page.items){
-        const received=BigInt(entry.received_ns)
-        if(String(entry.site_id)!==s.siteId||String(entry.device_id)!==s.deviceId||String(entry.address_id)!==s.addressId||entry.observed_address!==s.address||entry.terminal_at_ns!==entry.received_ns||
-          received<BigInt(range!.start)||received>=BigInt(range!.end)||prior&&(received<BigInt(prior.received_ns)||received===BigInt(prior.received_ns)&&BigInt(entry.task_id)<=BigInt(prior.task_id))||
-          entry.observations.some((row,index)=>row.ordinal!==index+1)||entry.observation_semantics==='DEVICE_REPORTED_SWITCH_HISTORY'&&!entry.observations.length)throw new Error('归档命令时间或顺序无效')
-        prior=entry
-      }
-      if(page.has_more&&(page.items.length!==4||page.next_cursor!.received_ns!==prior?.received_ns||String(page.next_cursor!.task_id)!==String(prior?.task_id)))throw new Error('归档分页游标不匹配')
+    if(page.from_ns!==start||page.before_ns!==end)throw new Error('切换历史接收时间范围不匹配')
+    let prior=after
+    for(const entry of page.items){
+      const received=BigInt(entry.received_ns)
+      if(String(entry.site_id)!==s.siteId||String(entry.device_id)!==s.deviceId||String(entry.address_id)!==s.addressId||entry.observed_address!==s.address||entry.terminal_at_ns!==entry.received_ns||
+        received<BigInt(start)||received>=BigInt(end)||prior&&(received<BigInt(prior.received_ns)||received===BigInt(prior.received_ns)&&BigInt(entry.task_id)<=BigInt(prior.task_id))||
+        entry.observations.some((row,index)=>row.ordinal!==index+1)||entry.observation_semantics==='DEVICE_REPORTED_SWITCH_HISTORY'&&!entry.observations.length)throw new Error('切换历史命令范围、时间或顺序无效')
+      prior=entry
     }
+    if(page.has_more&&(page.items.length!==4||page.next_cursor!.received_ns!==prior?.received_ns||String(page.next_cursor!.task_id)!==String(prior?.task_id)))throw new Error('切换历史分页游标不匹配')
     commands.value=page.items
     rows.value=page.items.flatMap(c=>c.observations.map(r=>({...r,record_key:`${c.task_id}/${r.ordinal}`,received_time:wmeshReceivedUtc(c.received_ns)})))
     cursor=page.next_cursor;more.value=page.has_more;pageNumber.value=nextPage;starts.value[nextPage]=after;starts.value.splice(nextPage+1)
