@@ -125,7 +125,7 @@ def _serve_reopened_fixture(folder: Path, active=False):
         def protected(path):
             assert path in (profile, profile / "heartbeat-evidence")
             native = SimpleNamespace(api=driver, acl=SimpleNamespace(check=lambda *_a, **_k: None),
-                                     volume_id=volume, file_id=driver.ids[path].hex())
+                                     canonical_root=path, volume_id=volume, file_id=driver.ids[path].hex())
             # Mirror native directory read sharing, preserving per-file
             # exclusive fake handle checks.
             if path in driver.handles:
