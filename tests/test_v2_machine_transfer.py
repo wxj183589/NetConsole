@@ -1120,6 +1120,93 @@ print(json.dumps({"imported": result.imported, "task_bindings": result.task_bind
     assert bound.raw_locator == original[15] and restored_receipt == (site.directory / "raw" / original[15]).with_suffix(".receipt").read_bytes()
 
 
+@pytest.mark.parametrize("conflict", ["session", "session_missing_history", "history", "both_with_raw"])
+@pytest.mark.parametrize("identity", ["source_id", "generation_id"])
+def test_completed_return_refuses_source_conflict_before_recovery(isolated, conflict, identity):
+    from threading import Event
+
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+
+    host_root = isolated / "host"
+    host_root.mkdir()
+    site = foundation.initialize_integer_site(host_root, 513)
+    source = site.register_source("original")
+    other_generation = site.enroll_source_generation(source)
+    generation = site.enroll_source_generation(source)
+    other_source = site.register_source("different")
+    payload = b"source-scoped-ac-response"
+    resource = _resource(92, "returned AC", "ac", "192.0.2.92")
+    fact = _fact(102, 92, "AC_FIT_AP_RESOURCES", "192.0.2.92", [{"ap": "FIT-AP-92", "online": True}],
+                 "raw/102.bin", payload, 30)
+    package = isolated / "exchange" / "session-conflict.zip"
+    export_machine_return(
+        package, site_id=513, source_id=source, generation_id=generation, base_revision=0,
+        revision=1, resources=[resource], facts=[fact], raw={fact["raw_member"]: payload},
+    )
+    first = import_machine_return(site, package, source_id=source, generation_id=generation)
+    task_id = dict(first.task_bindings)[102]
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    item, original_raw, original_receipt = read_collection_raw_evidence(view, task_id)
+    raw_path = site.directory / "raw" / item.raw_locator
+    receipt_path = raw_path.with_suffix(".receipt")
+    keep_raw = conflict == "both_with_raw"
+    if not keep_raw:
+        raw_path.unlink()
+        receipt_path.unlink()
+    if conflict == "session_missing_history":
+        with closing(site._open("history", writable=True)) as db, db:
+            db.execute("DELETE FROM collection_history_index WHERE task_id=?", (task_id,))
+    conflicting = other_source if identity == "source_id" else other_generation
+    original = source if identity == "source_id" else generation
+    assert conflicting != original
+    targets = {
+        "session": [("tasks", "sessions")],
+        "session_missing_history": [("tasks", "sessions")],
+        "history": [("history", "collection_history_index")],
+        "both_with_raw": [("tasks", "sessions"), ("tasks", "collection_admissions"),
+                          ("history", "collection_history_index")],
+    }[conflict]
+
+    def set_source(value):
+        for domain, table in targets:
+            with closing(site._open(domain, writable=True)) as db, db:
+                assert db.execute(f"UPDATE {table} SET {identity}=? WHERE session_id=?",
+                                  (value, item.session_id)).rowcount == 1
+
+    set_source(conflicting)
+    if keep_raw:
+        with closing(site._open("tasks", writable=True)) as db, db:
+            db.execute("UPDATE tasks SET state='RUNNING' WHERE task_id=?", (task_id,))
+
+    databases = tuple(site.directory / f"{domain}.sqlite3" for domain in ("static", "dynamic", "tasks", "history"))
+    package_before = package.read_bytes()
+    before = tuple(path.read_bytes() for path in databases)
+    with pytest.raises(ValueError, match="scope changed|(?:identities|task evidence) differ[s]?; no replay"):
+        import_machine_return(foundation.PersistentIntegerSite(host_root, 513), package,
+                              source_id=source, generation_id=generation)
+    if keep_raw:
+        assert (raw_path.read_bytes(), receipt_path.read_bytes()) == (original_raw, original_receipt)
+    else:
+        assert not raw_path.exists() and not receipt_path.exists()
+    assert tuple(path.read_bytes() for path in databases) == before
+    assert package.read_bytes() == package_before
+
+    set_source(original)
+    after = None
+    for _ in range(2):
+        reopened = foundation.PersistentIntegerSite(host_root, 513)
+        result = import_machine_return(reopened, package, source_id=source, generation_id=generation)
+        assert not result.imported and result.task_bindings == first.task_bindings
+        assert (raw_path.read_bytes(), receipt_path.read_bytes()) == (original_raw, original_receipt)
+        assert read_collection_raw_evidence(_ReadOnlySite(reopened.directory, 513, Event()), task_id)[0] == item
+        assert package.read_bytes() == package_before
+        current = tuple(path.read_bytes() for path in databases)
+        if after is not None:
+            assert current == after
+        after = current
+
+
 def test_completed_fact_history_recovers_missing_raw_and_task_terminal_state(isolated):
     from threading import Event
     from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
