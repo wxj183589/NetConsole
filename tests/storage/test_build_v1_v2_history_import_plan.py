@@ -38,7 +38,22 @@ def _evidence() -> tuple[dict[str, object], bytes, str]:
             "databases": databases,
         }],
     }
-    snapshot = json.dumps({"kind": "netconsole-v2-static-snapshot", "schema": 3, "site_id": 42, "records": {}}, separators=(",", ":")).encode()
+    snapshot = json.dumps({
+        "kind": "netconsole-v2-static-snapshot",
+        "schema": 3,
+        "site_id": 42,
+        "records": {
+            "organizations": [{"org_id": 1, "parent_org_id": None, "kind": "line", "name": "Line"}],
+            "devices": [],
+            "management_addresses": [],
+            "ports": [],
+            "fit_ap_ac": [],
+            "rail_segments": [],
+            "fit_ap_segments": [],
+            "site_profile": [{"site_id": 42, "display_name": "Site", "line_org_id": 1}],
+            "vehicles": [],
+        },
+    }, sort_keys=True, separators=(",", ":")).encode()
     inventory_hash = hashlib.sha256(json.dumps(inventory, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return inventory, snapshot, inventory_hash
 
@@ -61,14 +76,32 @@ def test_plan_rejects_unbound_source_or_target_evidence(change: str) -> None:
         with pytest.raises(ImportPlanError, match="exactly one"):
             build_import_plan(inventory, source_site_id="missing", target_site_id=42, static_snapshot=snapshot, inventory_sha256=digest)
     elif change == "snapshot":
-        wrong = json.dumps({"kind": "netconsole-v2-static-snapshot", "schema": 3, "site_id": 43, "records": {}}).encode()
-        with pytest.raises(ImportPlanError, match="snapshot identity"):
+        wrong = json.dumps(
+            {"kind": "netconsole-v2-static-snapshot", "schema": 3, "site_id": 43, "records": {}},
+            sort_keys=True, separators=(",", ":"),
+        ).encode()
+        with pytest.raises(ImportPlanError, match="Static snapshot failed V2 preflight: Static snapshot belongs to a different site"):
             build_import_plan(inventory, source_site_id="legacy-east", target_site_id=42, static_snapshot=wrong, inventory_sha256=digest)
     else:
         target = inventory["v2_sites"][0]
         target["databases"]["history.sqlite3"]["identity"]["status"] = "MISMATCH"
         with pytest.raises(ImportPlanError, match="identity mismatch"):
             build_import_plan(inventory, source_site_id="legacy-east", target_site_id=42, static_snapshot=snapshot, inventory_sha256=digest)
+
+
+def test_plan_rejects_static_snapshot_that_fails_relationship_preflight() -> None:
+    inventory, snapshot, digest = _evidence()
+    invalid = json.loads(snapshot)
+    invalid["records"]["organizations"][0]["kind"] = "station"
+    invalid_snapshot = json.dumps(invalid, sort_keys=True, separators=(",", ":")).encode()
+    with pytest.raises(
+        ImportPlanError,
+        match="Static snapshot failed V2 preflight: site profile must identify a line organization",
+    ):
+        build_import_plan(
+            inventory, source_site_id="legacy-east", target_site_id=42,
+            static_snapshot=invalid_snapshot, inventory_sha256=digest,
+        )
 
 
 def test_output_must_be_new_and_inside_existing_workspace_run(tmp_path) -> None:
