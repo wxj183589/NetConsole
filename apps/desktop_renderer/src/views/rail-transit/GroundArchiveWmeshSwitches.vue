@@ -255,6 +255,7 @@ function validImportedMrMeshHistory(page: unknown, key: NativeWmeshBinding, sele
   if (!isWireId(value.site_id) || String(value.site_id) !== key.siteId || value.launch_id !== key.launchId || value.operation !== 'MR_MESH_LINK'
     || !isWireId(value.device_id) || String(value.device_id) !== selection.deviceId
     || !isWireId(value.address_id) || String(value.address_id) !== selection.addressId
+    || value.role !== selection.role
     || value.evidence !== 'MACHINE_RETURN_RECONCILED' || !Array.isArray(items) || items.length > 100) {
     throw new Error('MR Mesh-Link History 作用域或证据不一致，未显示结果。')
   }
@@ -264,6 +265,7 @@ function validImportedMrMeshHistory(page: unknown, key: NativeWmeshBinding, sele
     if (row.operation !== 'MR_MESH_LINK' || !isWireId(row.site_id) || String(row.site_id) !== key.siteId
       || !isWireId(row.device_id) || String(row.device_id) !== selection.deviceId
       || !isWireId(row.address_id) || String(row.address_id) !== selection.addressId
+      || row.role !== selection.role
       || typeof row.task_id !== 'string' || typeof row.session_id !== 'string'
       || typeof row.observed_at_ns !== 'string'
       || (row.raw_receipt_sha256 !== null && (typeof row.raw_receipt_sha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(row.raw_receipt_sha256)))

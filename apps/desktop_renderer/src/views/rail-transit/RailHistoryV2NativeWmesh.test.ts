@@ -437,6 +437,7 @@ it('reads paged peer MR history and verified Raw independently of WMESH filters'
   const cursor={observed_at_ns:row.observed_at_ns,task_id:row.task_id}
   const nextRow={...row,task_id:'9007199254740999',observed_at_ns:String(BigInt(row.observed_at_ns)+100n)}
   const continuations:string[]=[]
+  let wrongRole=false
   const firstPageOther={...row,task_id:'9007199254740991',observed_at_ns:String(BigInt(row.observed_at_ns)-100n)}
   api.mockImplementation(async path => {
     if (path.startsWith('/api/v2/integer/catalog/devices?')) return { ...token, items: [device], has_more: false, next_cursor: null }
@@ -453,7 +454,7 @@ it('reads paged peer MR history and verified Raw independently of WMESH filters'
       expect(query.get('after_observed_at_ns')).toBe(cursor.observed_at_ns)
       if(continuations.length===1) throw new Error('transient archive error')
     }
-    return {...token,operation:'MR_MESH_LINK',device_id:'21',address_id:'23',evidence:'MACHINE_RETURN_RECONCILED',items:more?[nextRow]:[firstPageOther,row],next_cursor:more?null:cursor}
+    return {...token,operation:'MR_MESH_LINK',device_id:'21',address_id:'23',role:wrongRole?'PRIMARY':'BACKUP',evidence:'MACHINE_RETURN_RECONCILED',items:more?[nextRow]:[firstPageOther,row],next_cursor:more?null:cursor}
   })
   const wrapper=shallowMount(GroundArchiveWmeshSwitches,{props:{nativeMode:true,nativeScope:binding,siteId:'41',mrId:'',startTime:'2026-12-22T00:00:00Z',endTime:'2026-12-22T00:01:00Z'}})
   try {
@@ -515,6 +516,11 @@ it('reads paged peer MR history and verified Raw independently of WMESH filters'
     expect(wrapper.text()).not.toContain('verified mr mesh raw')
     await wrapper.get('[data-testid="imported-mr-mesh-history"]').trigger('click');await flushPromises()
     expect(wrapper.find(next).exists()).toBe(true)
+    wrongRole=true
+    await wrapper.get('[data-testid="imported-mr-mesh-history"]').trigger('click');await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('当前局点历史不可读，请重试')
+    wrongRole=false
+    await wrapper.get('[data-testid="imported-mr-mesh-history"]').trigger('click');await flushPromises()
     let rejectOld!:(error:Error)=>void
     rawFetch.mockImplementationOnce(()=>new Promise((_resolve,reject)=>{rejectOld=reject}))
     await rawActions()[0]!.trigger('click')
