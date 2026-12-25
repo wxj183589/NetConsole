@@ -18,6 +18,8 @@ _EVENTS={
     "MESH_LINKUP":"LINK_UP",
     "MESH_LINKDOWN":"LINK_DOWN",
     "MESH_ACTIVELINK_SWITCH":"ACTIVE_LINK_SWITCH",
+    "APMGR_AP_ONLINE":"AP_ONLINE",
+    "APMGR_AP_OFFLINE":"AP_OFFLINE",
 }
 _HEX64=re.compile(r"[a-f0-9]{64}")
 _MACHINE_LOCATOR=re.compile(r"machine-transfer/[a-f0-9]{16}-[1-9][0-9]{0,18}\.raw")
@@ -45,7 +47,9 @@ def project_verified_syslog_ap_connection(*,site_id:int,row:tuple,event:SyslogRa
     """
     if type(event) is not SyslogRadioEvent:
         raise ValueError("typed verified radio event required")
-    if event.family!="WMESH" or event.event_type not in _EVENTS:
+    if event.event_type not in _EVENTS:
+        return None
+    if event.family not in ("WMESH", "APMGR"):
         return None
     if (type(row) is not tuple or len(row)!=21 or type(bound) is not CollectionHistoryItem
         or bound.site_id!=require_id(site_id) or bound.operation!="SYSLOG" or bound.outcome!="OBSERVED"
@@ -76,14 +80,22 @@ def project_verified_syslog_ap_connection(*,site_id:int,row:tuple,event:SyslogRa
     # as evidence but cannot assert a transition. A LINK_DOWN does not prove
     # the AP or the device is offline; a switch to a new link is not a train
     # location or per-AP uptime estimate.
-    peer = normalize_mac_key(event.peer_mac)
-    confirmed = event.state == "PARSED" and peer not in (None, "000000000000")
-    if event.event_type == "MESH_ACTIVELINK_SWITCH":
-        previous_peer = normalize_mac_key(event.previous_peer_mac)
-        confirmed = confirmed and (
-            previous_peer not in (None, "000000000000")
-            or (event.previous_peer_mac is None and event.old_active_link_missing is True)
+    if event.family == "APMGR":
+        expected_state = "RUN" if event.event_type == "APMGR_AP_ONLINE" else "IDLE"
+        confirmed = (
+            event.state == "PARSED"
+            and bool(event.ap_name)
+            and event.ap_reported_state == expected_state
         )
+    else:
+        peer = normalize_mac_key(event.peer_mac)
+        confirmed = event.state == "PARSED" and peer not in (None, "000000000000")
+        if event.event_type == "MESH_ACTIVELINK_SWITCH":
+            previous_peer = normalize_mac_key(event.previous_peer_mac)
+            confirmed = confirmed and (
+                previous_peer not in (None, "000000000000")
+                or (event.previous_peer_mac is None and event.old_active_link_missing is True)
+            )
 
     return {
         "site_id":encode_id(site_id),"source_id":source_id,"generation_id":generation_id,
@@ -96,6 +108,7 @@ def project_verified_syslog_ap_connection(*,site_id:int,row:tuple,event:SyslogRa
         "raw_locator":raw_locator,"raw_sha256":row[10],"segment_receipt_sha256":row[11],
         "raw_bytes":row[9],"origin":origin,
         "reported_event_type":event.event_type,"event_kind":_EVENTS[event.event_type] if confirmed else None,
+        "ap_name":event.ap_name,"ap_reported_state":event.ap_reported_state,
         "evidence_state":event.state if confirmed or event.state!="PARSED" else "PARTIAL",
         "peer_mac":event.peer_mac,"previous_peer_mac":event.previous_peer_mac,
         "peer_radio_mac":event.peer_radio_mac,"previous_peer_radio_mac":event.previous_peer_radio_mac,

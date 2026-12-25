@@ -63,3 +63,28 @@ def test_radio_report_quantities_keep_zero_and_reject_unbounded_wire_numbers():
     malformed = classify_verified_syslog_radio_event(oversized, parsed=True)
     assert malformed.state == "MALFORMED"
     assert malformed.reported_peer_quantity is None and malformed.peer_mac is None
+
+
+@pytest.mark.parametrize(("payload", "event_type", "ap_name", "reported_state"), [
+    (b"APMGR/6/APMGR_AP_ONLINE: AP platform-ap-01 went online. State changed to Run.",
+     "APMGR_AP_ONLINE", "platform-ap-01", "RUN"),
+    (b"APMGR/6/APMGR_AP_OFFLINE: AP platform-ap-01 went offline. State changed to Idle.",
+     "APMGR_AP_OFFLINE", "platform-ap-01", "IDLE"),
+])
+def test_classifies_reported_ac_ap_state_transition_from_original_syslog(payload, event_type, ap_name, reported_state):
+    event = classify_verified_syslog_radio_event(payload, parsed=True)
+    assert (event.state, event.family, event.event_type) == ("PARSED", "APMGR", event_type)
+    assert (event.ap_name, event.ap_reported_state) == (ap_name, reported_state)
+    assert event.peer_mac is None and event.previous_peer_mac is None
+
+
+@pytest.mark.parametrize("payload", [
+    b"APMGR/6/APMGR_AP_ONLINE: AP platform-ap-01 went offline. State changed to Idle.",
+    b"APMGR/6/APMGR_AP_OFFLINE: AP platform-ap-01 went online. State changed to Run.",
+    b"APMGR/6/APMGR_AP_ONLINE: AP platform-ap-01 went online. State changed to Idle.",
+    b"APMGR/6/APMGR_AP_OFFLINE: AP platform-ap-01 went offline. State changed to Run.",
+    b"APMGR/6/APMGR_AP_ONLINE: AP platform-ap-01 changed state.",
+])
+def test_does_not_confirm_inconsistent_or_unrecognized_ac_ap_state_report(payload):
+    event = classify_verified_syslog_radio_event(payload, parsed=True)
+    assert (event.state, event.family) == ("MALFORMED", "APMGR")

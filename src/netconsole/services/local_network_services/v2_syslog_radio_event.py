@@ -1,8 +1,19 @@
 """Bounded read-time interpretation of an independently verified H3C Syslog payload."""
 
 from dataclasses import dataclass
+import re
 
 from netconsole.services.local_network_services.wmesh_event_parser import WmeshRealtimeParser, _event_identity
+
+_APMGR_EVENT_RE = re.compile(
+    r"APMGR/\d+/(?P<event>APMGR_AP_ONLINE|APMGR_AP_OFFLINE)\s*:\s*",
+    re.IGNORECASE,
+)
+_APMGR_AP_STATE_RE = re.compile(
+    r"AP\s+(?P<ap_name>.+?)\s+went\s+(?P<direction>online|offline)\.\s+"
+    r"State\s+changed\s+to\s+(?P<state>Run|Idle)\.\s*",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,6 +39,8 @@ class SyslogRadioEvent:
     reported_peer_radio_mode: int | None = None
     reason_raw: str | None = None
     interface_type: str | None = None
+    ap_name: str | None = None
+    ap_reported_state: str | None = None
 
 
 def classify_verified_syslog_radio_event(payload: bytes, *, parsed: bool) -> SyslogRadioEvent:
@@ -41,6 +54,25 @@ def classify_verified_syslog_radio_event(payload: bytes, *, parsed: bool) -> Sys
     if not parsed:
         return SyslogRadioEvent("RAW_ONLY")
     raw_text = payload.rstrip(b"\x00\r\n").decode("utf-8", errors="strict")
+    apmgr = _APMGR_EVENT_RE.search(raw_text)
+    if apmgr is not None:
+        family, event_type = "APMGR", apmgr.group("event").upper()
+        match = _APMGR_AP_STATE_RE.fullmatch(raw_text[apmgr.end():].strip())
+        if match is None:
+            return SyslogRadioEvent("MALFORMED", family, event_type)
+        direction = match.group("direction").upper()
+        reported_state = match.group("state").upper()
+        expected_direction = ("ONLINE" if event_type == "APMGR_AP_ONLINE" else "OFFLINE")
+        expected_state = "RUN" if expected_direction == "ONLINE" else "IDLE"
+        ap_name = match.group("ap_name").strip()
+        if (direction != expected_direction or reported_state != expected_state
+                or not ap_name or len(ap_name) > 128
+                or any(ord(char) < 32 or ord(char) == 127 for char in ap_name)):
+            return SyslogRadioEvent("MALFORMED", family, event_type)
+        return SyslogRadioEvent(
+            "PARSED", family, event_type, ap_name=ap_name,
+            ap_reported_state=reported_state,
+        )
     identity = _event_identity(raw_text)
     if identity is None:
         return SyslogRadioEvent("UNSUPPORTED")
@@ -86,4 +118,6 @@ def classify_verified_syslog_radio_event(payload: bytes, *, parsed: bool) -> Sys
         reported_peer_radio_mode=details.get("peer_radio_mode"),
         reason_raw=details.get("reason_raw") or None,
         interface_type=details.get("interface_type"),
+        ap_name=details.get("ap_name"),
+        ap_reported_state=details.get("ap_reported_state"),
     )
