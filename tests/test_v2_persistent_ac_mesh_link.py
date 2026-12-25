@@ -143,6 +143,60 @@ def _capture(slot, host, *, stop=None):
     return mesh.capture_ac_mesh(slot, session=host, budget=budget, sample=sample, stop=stop or Event())
 
 
+def test_approved_ac_mesh_history_serves_formal_100_row_window_and_raw(native_ac, monkeypatch):
+    from fastapi.testclient import TestClient
+    from netconsole.backend import v2_persistent_catalog as catalog
+
+    site, slot, _, _, _, host = native_ac
+    assert mesh.publish_ac_mesh(_capture(slot, host), stop=Event()) == 1
+    with closing(site._open("history")) as db:
+        (observed_at_ns,) = db.execute(
+            "SELECT observed_at_ns FROM collection_history_index WHERE task_id=?", (slot.task_id,),
+        ).fetchone()
+
+    @contextmanager
+    def approved_history(enrollment):
+        assert enrollment == slot.reservation.enrollment
+        view = _ReadOnlySite(site.directory, site.site_id, Event())
+        try:
+            yield view
+        finally:
+            view.closed.set()
+
+    monkeypatch.setattr(catalog, "open_pinned_catalog_scope", approved_history)
+    launch = "c" * 32
+    token = "synthetic-ac-history-session-token"
+    headers = {"x-netconsole-session": token}
+    scope = {"site_id": str(site.site_id), "requested_launch_id": launch}
+    after_ns = (observed_at_ns // 1_000_000) * 1_000_000
+    query = scope | {
+        "operation": "AC_MESH_LINK",
+        "device_id": str(slot.target.ac_id),
+        "address_id": str(slot.target.address_id),
+        "after_observed_at_ns": str(after_ns),
+        "before_observed_at_ns": str(after_ns + 1_000_000),
+        "limit": 100,
+    }
+    path = "/api/v2/integer/collection-history"
+    with catalog.open_v2_persistent_catalog(slot.reservation.enrollment, session_token=token, launch_id=launch) as app:
+        client = TestClient(app)
+        response = client.get(path, params=query, headers=headers)
+        assert response.status_code == 200, response.text
+        page = response.json()
+        assert page["operation"] == "AC_MESH_LINK" and page["evidence"] == "COMMITTED_RAW_AND_CURRENT_INDEX"
+        assert page.get("next_cursor") is None
+        (item,) = page["items"]
+        assert (str(item["task_id"]), str(item["session_id"])) == (str(slot.task_id), str(slot.session_id))
+        assert (item["role"], item["outcome"], int(item["observed_at_ns"])) == ("BACKUP", "OBSERVED", observed_at_ns)
+        assert client.get(path, params=query | {"limit": 101}, headers=headers).status_code == 422
+
+        replay = client.get(f"{path}/{item['task_id']}/raw", params=scope, headers=headers)
+        assert replay.status_code == 200, replay.text
+        assert replay.content == _RESPONSE.encode()
+        assert replay.headers["x-netconsole-raw-receipt-sha256"] == item["raw_receipt_sha256"]
+        assert replay.headers["x-netconsole-raw-payload-sha256"] == sha256(_RESPONSE.encode()).hexdigest()
+
+
 def test_capture_before_publish_and_exact_cold_read(native_ac):
     site, slot, raw, receipt, events, host = native_ac
     projection = _capture(slot, host)
