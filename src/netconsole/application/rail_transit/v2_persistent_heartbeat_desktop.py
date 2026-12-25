@@ -8,6 +8,7 @@ subprocess output or authorize a subsequent capture.
 from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass
+from functools import partial
 from threading import Lock, Timer
 
 from netconsole.application.rail_transit.v2_integer_heartbeat_desktop import (
@@ -50,6 +51,7 @@ class TrustedHeartbeatNativeRun:
     retain_seal: Callable[[native.TrustedHeartbeatNativeSlot, native.HeartbeatNativeSeal], bool]
     hold_operator_approval: Callable[[], AbstractContextManager] | None = None
     claim_operator_run: Callable[[], None] | None = None
+    retain_task_binding: Callable[[native.TrustedHeartbeatNativeSlot, native.HeartbeatNativeSeal, CollectionAdmission], None] | None = None
 
     def __post_init__(self):
         if (
@@ -62,6 +64,7 @@ class TrustedHeartbeatNativeRun:
             or (self.hold_operator_approval is None) != (self.claim_operator_run is None)
             or (self.hold_operator_approval is not None and
                 (not callable(self.hold_operator_approval) or not callable(self.claim_operator_run)))
+            or (self.retain_task_binding is not None and not callable(self.retain_task_binding))
         ):
             raise ValueError("Heartbeat requires an exact bounded ordered native run allocation and seal retainer")
         first = self.slots[0]
@@ -89,6 +92,7 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
         self._scope = None
         self._used = False
         self._cursor = 0
+        self._pending_slot_completion: Callable[[], None] | None = None
         self._rows = []
         self._rows_lock = Lock()
         self._lock = Lock()
@@ -158,6 +162,8 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
         with self._lock:
             if self._owned is None or self._scope is None or self._cursor >= len(self.approval.slots):
                 raise RuntimeError("Heartbeat native Raw allocation unavailable or exhausted")
+            if self._pending_slot_completion is not None:
+                raise RuntimeError("Heartbeat prior slot completion is unconfirmed")
             if type(timeout_ms) is not int or timeout_ms != self.approval.timeout_ms:
                 raise PermissionError("Heartbeat capture timeout differs from approved run")
             slot_index = self._cursor
@@ -166,9 +172,16 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
             # Consume the slot even when write, seal retention or Facts verification fails.
             self._cursor += 1
             with self._scope[0].transaction_guard():
+                def retain(captured_slot, seal):
+                    if self.approval.retain_seal(captured_slot, seal) is not True:
+                        return False
+                    if self.approval.retain_task_binding is not None:
+                        self.approval.retain_task_binding(captured_slot, seal, admission)
+                    return True
+
                 try:
                     seal, rows = native._persist_held_heartbeat_slot(
-                        *self._scope, slot, payload, received_at, timeout_ms, retain=self.approval.retain_seal,
+                        *self._scope, slot, payload, received_at, timeout_ms, retain=retain,
                     )
                 except BaseException:
                     self._finish_collection_task(admission, outcome="FAILED", error_code="HEARTBEAT_CAPTURE_FAILED")
@@ -176,14 +189,27 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
                         self._finish_collection_task(pending, outcome="CANCELLED", error_code="HEARTBEAT_CAPTURE_FAILED")
                     self._cursor = len(self.approval.slots)
                     raise
-                self._finish_collection_task(
-                    admission, outcome="OBSERVED" if rows else "RAW_ONLY", fact_count=len(rows),
+                # Raw and Facts have already been verified. Hold the exact
+                # task completion so drain can retry without capturing again.
+                self._pending_slot_completion = partial(
+                    self._complete_verified_slot, admission, rows,
                     raw_receipt_sha256=seal.receipt_sha256, raw_file_id=slot.raw_file_id,
                     receipt_file_id=slot.receipt_file_id,
                     raw_locator=f"heartbeat/run-{slot.run_id}/{slot.sequence}.raw",
                 )
-            with self._rows_lock:
-                self._rows.extend(rows)
+                self._finish_pending_slot()
+
+    def _complete_verified_slot(self, admission, rows, **raw):
+        self._finish_collection_task(
+            admission, outcome="OBSERVED" if rows else "RAW_ONLY", fact_count=len(rows), **raw,
+        )
+        with self._rows_lock:
+            self._rows.extend(rows)
+
+    def _finish_pending_slot(self):
+        if self._pending_slot_completion is not None:
+            self._pending_slot_completion()
+            self._pending_slot_completion = None
 
     def read_facts(self):
         # Current-run observations already verified synchronously with Raw and
@@ -208,6 +234,7 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
         with self._lock:
             if self._scope is not None and self._collection_admissions:
                 with self._scope[0].transaction_guard():
+                    self._finish_pending_slot()
                     for admission in self._collection_admissions[self._cursor:]:
                         self._finish_collection_task(admission, outcome="CANCELLED", error_code="HEARTBEAT_WINDOW_STOPPED")
             if self._owned is not None:
@@ -255,8 +282,7 @@ def _bounded_runner(approval, stop, observe, persist):
         raise
     holder = _PinnedHeartbeatChild(tools)
     observe(holder)
-    timer = Timer(durable.approval.window_ms / 1000, stop.set)
-    timer.daemon = True
+    timer = None
 
     def on_output(payload, stamp, timeout):
         persist(payload, stamp, timeout)
@@ -265,8 +291,11 @@ def _bounded_runner(approval, stop, observe, persist):
 
     try:
         try:
+            timer = Timer(durable.approval.window_ms / 1000, stop.set)
+            timer.daemon = True
             timer.start()
         except BaseException:
+            # The native runner has not been called, so no fping child exists.
             holder.no_spawn = True
             raise
         for _ in run_fping_v5_json(
@@ -281,9 +310,10 @@ def _bounded_runner(approval, stop, observe, persist):
         holder.unconfirmed_cleanup = True
         raise
     finally:
-        timer.cancel()
-        if timer.ident is not None:
-            timer.join()
+        if timer is not None:
+            timer.cancel()
+            if timer.ident is not None:
+                timer.join()
         holder.finished = True
 
 
