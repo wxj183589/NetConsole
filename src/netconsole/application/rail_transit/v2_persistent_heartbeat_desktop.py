@@ -6,7 +6,7 @@ subprocess output or authorize a subsequent capture.
 """
 
 from collections.abc import Callable
-from contextlib import AbstractContextManager, ExitStack
+from contextlib import AbstractContextManager, ExitStack, closing
 from dataclasses import dataclass
 from functools import partial
 from threading import Lock, Timer
@@ -24,8 +24,8 @@ from netconsole.repositories.v2_persistent_heartbeat_facts import (
     read_native_heartbeat_facts, require_current_heartbeat_target,
 )
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    CollectionAdmission, admit_collection_task, finish_collection_task,
-    transition_collection_task,
+    CollectionAdmission, _require_committed_admission, admit_collection_task,
+    finish_collection_task, read_collection_task, transition_collection_task,
 )
 
 _MAX_SLOTS = 32
@@ -179,11 +179,20 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
                         self.approval.retain_task_binding(captured_slot, seal, admission)
                     return True
 
+                def defer_history(seal, expected):
+                    self._pending_slot_completion = partial(
+                        self._complete_deferred_history, admission, slot, seal, expected,
+                    )
+
                 try:
                     seal, rows = native._persist_held_heartbeat_slot(
-                        *self._scope, slot, payload, received_at, timeout_ms, retain=retain,
+                        *self._scope, slot, payload, received_at, timeout_ms,
+                        retain=retain, on_history_busy=defer_history,
                     )
                 except BaseException:
+                    if self._pending_slot_completion is not None:
+                        # The native runner must exit before this exact sealed slot can resume.
+                        raise
                     self._finish_collection_task(admission, outcome="FAILED", error_code="HEARTBEAT_CAPTURE_FAILED")
                     for pending in self._collection_admissions[slot_index + 1:]:
                         self._finish_collection_task(pending, outcome="CANCELLED", error_code="HEARTBEAT_CAPTURE_FAILED")
@@ -191,13 +200,28 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
                     raise
                 # Raw and Facts have already been verified. Hold the exact
                 # task completion so drain can retry without capturing again.
-                self._pending_slot_completion = partial(
-                    self._complete_verified_slot, admission, rows,
-                    raw_receipt_sha256=seal.receipt_sha256, raw_file_id=slot.raw_file_id,
-                    receipt_file_id=slot.receipt_file_id,
-                    raw_locator=f"heartbeat/run-{slot.run_id}/{slot.sequence}.raw",
-                )
+                self._stage_task_completion(admission, slot, seal, rows)
                 self._finish_pending_slot()
+
+    def _complete_deferred_history(self, admission, slot, seal, expected):
+        site = self._scope[0]
+        with closing(site._open("tasks")) as db:
+            _require_committed_admission(db, admission)
+        status = read_collection_task(site, admission.task_id)
+        if status is None or (status.session_id, status.state, status.outcome) != (admission.session_id, "RUNNING", None):
+            raise ValueError("Heartbeat original task is no longer pending")
+        rows = native._resume_held_heartbeat_history(*self._scope, slot, seal, expected)
+        # If Tasks fails next, the owner retries only Tasks through the existing path.
+        self._stage_task_completion(admission, slot, seal, rows)
+        self._pending_slot_completion()
+
+    def _stage_task_completion(self, admission, slot, seal, rows):
+        self._pending_slot_completion = partial(
+            self._complete_verified_slot, admission, rows,
+            raw_receipt_sha256=seal.receipt_sha256, raw_file_id=slot.raw_file_id,
+            receipt_file_id=slot.receipt_file_id,
+            raw_locator=f"heartbeat/run-{slot.run_id}/{slot.sequence}.raw",
+        )
 
     def _complete_verified_slot(self, admission, rows, **raw):
         self._finish_collection_task(
