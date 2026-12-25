@@ -57,6 +57,7 @@ const assignableTree = computed(() => {
 })
 const sshConfigBusy = ref(false)
 const sshConfigStatus = ref('')
+let sshConfigRevision = 0
 const sshConfigAvailable = computed(() => {
   try { return getRuntimeConfig().v2LocalSshConfiguration === true && getRuntimeConfig().integerPersistentReadOnly?.siteId === props.expectedSiteId
     && getRuntimeConfig().integerPersistentReadOnly?.launchId === props.expectedLaunchId }
@@ -64,8 +65,8 @@ const sshConfigAvailable = computed(() => {
 })
 async function configureSsh(addressId: string) {
   if (!sshConfigAvailable.value || !detail.value || detail.value.device.retired || sshConfigBusy.value) return
-  const site=props.expectedSiteId, launch=props.expectedLaunchId, deviceId=identity(detail.value.device.device_id)
-  const active=()=>site===props.expectedSiteId && launch===props.expectedLaunchId && detail.value?.device.device_id != null
+  const site=props.expectedSiteId, launch=props.expectedLaunchId, deviceId=identity(detail.value.device.device_id), revision=sshConfigRevision
+  const active=()=>revision===sshConfigRevision && site===props.expectedSiteId && launch===props.expectedLaunchId && detail.value?.device.device_id != null
     && identity(detail.value.device.device_id)===deviceId
   sshConfigBusy.value=true; sshConfigStatus.value=''
   try {
@@ -77,7 +78,8 @@ async function configureSsh(addressId: string) {
   } catch { if (active()) sshConfigStatus.value='设备连接配置不可用。' }
   finally { sshConfigBusy.value=false }
 }
-watch([()=>props.expectedSiteId,()=>props.expectedLaunchId,()=>detail.value?.device.device_id],()=>{sshConfigStatus.value=''})
+watch([()=>props.expectedSiteId,()=>props.expectedLaunchId,()=>detail.value?.device.device_id],()=>{sshConfigRevision++;sshConfigStatus.value=''}, {flush:'sync'})
+onBeforeUnmount(()=>sshConfigRevision++)
 const labels: Record<string, string> = { switch: '交换机', ac: '无线控制器 AC', fit_ap: 'FIT-AP', mr: 'MR', other: '其他' }
 const organizationName = (row: InventoryDevice) => row.org_id === null ? '未分组' : names.value.get(String(row.org_id)) ?? '组织待核实'
 const writer = useDeviceInventoryWrite(props, () => load(true))
