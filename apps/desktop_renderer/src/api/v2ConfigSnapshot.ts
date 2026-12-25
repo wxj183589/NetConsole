@@ -11,14 +11,40 @@ function requireScope(target:ConfigTarget,value:ConfigBinding) {
   if (value.site_id!==target.siteId || value.launch_id!==target.launchId || value.device_id!==target.deviceId || value.address_id!==target.addressId) throw new Error('配置快照局点或设备范围已变化')
 }
 const id=(value:unknown)=>typeof value==='string'&&/^[1-9][0-9]{0,18}$/.test(value)
-function validComparison(value:NativeConfigContent['comparison']):boolean {
+function validComparison(value:NativeConfigContent['comparison'],original:string,modified:string):boolean {
   if(value===null)return true
   if(!value||!Array.isArray(value.rows)||value.rows.length>6000||!value.summary)return false
   const count=(number:unknown)=>typeof number==='number'&&Number.isSafeInteger(number)&&number>=0
   const line=(number:unknown)=>number===null|| (count(number)&&number!==0)
-  return [value.summary.added,value.summary.removed,value.summary.modified].every(count)
+  if(!([value.summary.added,value.summary.removed,value.summary.modified].every(count)
     &&value.rows.every(row=>row&&['=','+','-','~'].includes(row.status)&&line(row.left_line)&&line(row.right_line)
-      &&typeof row.left_text==='string'&&typeof row.right_text==='string')
+      &&typeof row.left_text==='string'&&typeof row.right_text==='string')))return false
+  // Match Python splitlines without recomputing the backend comparison.
+  const lines=(text:string)=>{
+    if(!text)return []
+    const rows=text.split(/\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/)
+    if(rows.at(-1)==='')rows.pop()
+    return rows
+  }
+  const left=lines(original),right=lines(modified)
+  let leftIndex=0,rightIndex=0,added=0,removed=0,modifiedBlocks=0,inModified=false
+  for(const row of value.rows){
+    if(row.left_line!==null){
+      if(row.left_line!==leftIndex+1||left[leftIndex]!==row.left_text)return false
+      leftIndex++
+    }else if(row.left_text!=='')return false
+    if(row.right_line!==null){
+      if(row.right_line!==rightIndex+1||right[rightIndex]!==row.right_text)return false
+      rightIndex++
+    }else if(row.right_text!=='')return false
+    if(row.status==='+'){if(row.left_line!==null||row.right_line===null)return false;added++}
+    else if(row.status==='-'){if(row.right_line!==null||row.left_line===null)return false;removed++}
+    else if(row.left_line===null||row.right_line===null||(row.status==='='&&row.left_text!==row.right_text))return false
+    if(row.status==='~'&&!inModified)modifiedBlocks++
+    inModified=row.status==='~'
+  }
+  return leftIndex===left.length&&rightIndex===right.length&&added===value.summary.added
+    &&removed===value.summary.removed&&modifiedBlocks===value.summary.modified
 }
 export interface ConfigHistoryCursor { observed_at_ns:string;task_id:string }
 export async function listNativeConfigHistory(target:ConfigTarget,signal?:AbortSignal,before?:ConfigHistoryCursor) {
@@ -44,7 +70,7 @@ export async function readNativeConfigContent(target:ConfigTarget,taskId:string,
   const value=await apiRequest<NativeConfigContent>(path+'/'+taskId+'?'+query(target),{signal,coalesce:false})
   requireScope(target,value)
   if (value.task_id!==taskId||!id(value.observed_at_ns)||typeof value.running!=='string'||typeof value.saved!=='string'||value.running.length>1048576||value.saved.length>1048576
-      || !validComparison(value.comparison)) throw new Error('配置快照正文无效')
+      || !validComparison(value.comparison,value.saved,value.running)) throw new Error('配置快照正文无效')
   return value
 }
 
@@ -63,7 +89,7 @@ export async function compareNativeConfigs(left:ConfigSnapshotChoice,right:Confi
     &&side.task_id===choice.taskId&&side.config_type===choice.configType&&id(side.observed_at_ns)
     &&typeof side.content==='string'&&side.content.length<=1048576
   if(value.site_id!==left.siteId||value.launch_id!==left.launchId||!matches(value.left,left)||!matches(value.right,right)
-      ||!validComparison(value.comparison))
+      ||!validComparison(value.comparison,value.left.content,value.right.content))
     throw new Error('配置快照对比结果未确认')
   return value
 }

@@ -12,8 +12,9 @@ vi.mock('../../platform/runtime', () => ({
   getPlatformAdapter: () => ({ requestV2NativeCollection: m.collect, startV2ConfigBatch: m.start, exportV2ConfigSnapshot: m.exportFile }),
 }))
 vi.mock('../../api/client', () => ({ apiRequest: m.api }))
-vi.mock('../../components/config-diff/ConfigDiffViewer.vue', () => ({ default: { template: '<div />' } }))
+vi.mock('../../components/config-diff/ConfigDiffViewer.vue', () => ({ default: { name: 'ConfigDiffViewer', props: ['model'], template: '<div />' } }))
 import ConfigCollectionNativeWorkspace from './ConfigCollectionNativeWorkspace.vue'
+import { readNativeConfigContent } from '../../api/v2ConfigSnapshot'
 
 afterEach(() => { setSiteContextMode('legacy'); clearSiteContext(); vi.clearAllMocks() })
 
@@ -149,6 +150,89 @@ it('rejects another same-name same-IP device returned in a snapshot response', a
     expect(wrapper.text()).not.toContain('running TEST')
     expect(m.exportFile).not.toHaveBeenCalled()
   } finally { wrapper.unmount() }
+})
+
+it.each(['truncated', 'wrong-text', 'wrong-summary', 'false-equal'])('rejects %s native comparison details instead of reporting an incomplete replay as verified', async failure => {
+  const { wrapper, click, choose } = open()
+  const original = m.api.getMockImplementation()!
+  m.api.mockImplementation((path: string, options?: { signal: AbortSignal }) => {
+    const query = new URL(path, 'http://localhost').searchParams
+    if (!path.includes('/config-snapshot/compare?')) return original(path, options)
+    const lines = Array.from({ length: 1200 }, (_, index) => 'interface TEST-' + index)
+    const right = [...lines.slice(0, -1), 'DIFFERENT TAIL']
+    const rows = lines.map((text, index) => ({ left_line: index + 1, right_line: index + 1,
+      left_text: text, right_text: right[index], status: index === 1199 ? '~' : '=' }))
+    if (failure === 'wrong-text') rows[0]!.left_text = 'unrelated body'
+    if (failure === 'false-equal') rows.at(-1)!.status = '='
+    return { site_id: site, launch_id: launch,
+      left: { device_id: query.get('device_id'), address_id: query.get('address_id'), task_id: query.get('task_id'),
+        config_type: query.get('config_type'), observed_at_ns: '1000000000000', content: lines.join('\n') },
+      right: { device_id: query.get('right_device_id'), address_id: query.get('right_address_id'), task_id: query.get('right_task_id'),
+        config_type: query.get('right_config_type'), observed_at_ns: '1000000000000', content: right.join('\n') },
+      comparison: { rows: failure === 'truncated' ? rows.slice(0, 1000) : rows,
+        summary: { added: 0, removed: 0, modified: failure === 'wrong-text' ? 1 : 0 } } }
+  })
+  try {
+    await flushPromises(); await choose(0); await click('设为左侧')
+    await wrapper.get('[data-testid="config-snapshot-type"]').setValue('saved')
+    await click('设为右侧'); await click('比较左右快照'); await flushPromises()
+    expect(wrapper.text()).toContain('两个快照的范围或完整性未确认，未显示差异')
+    expect(wrapper.findComponent({ name: 'ConfigDiffViewer' }).exists()).toBe(false)
+    expect(wrapper.findAll('button').some(button => button.text() === '导出 JSON')).toBe(false)
+  } finally { wrapper.unmount() }
+})
+
+it.each(['truncated', 'wrong-line', 'missing-body'])('rejects %s snapshot replay before showing its saved/running difference', async failure => {
+  const { wrapper, click, choose } = open()
+  const original = m.api.getMockImplementation()!
+  m.api.mockImplementation((path: string, options?: { signal: AbortSignal }) => {
+    if (!path.includes('/config-snapshot/21?')) return original(path, options)
+    const value = { site_id: site, launch_id: launch, device_id: '9007199254740993', address_id: '11',
+      task_id: '21', observed_at_ns: '1000000000000', saved: 'first\nold tail', running: 'first\nnew tail',
+      comparison: { rows: [{ left_line: 1, right_line: 1, left_text: 'first', right_text: 'first', status: '=' },
+        { left_line: failure === 'wrong-line' ? 3 : 2, right_line: 2, left_text: 'old tail', right_text: 'new tail', status: '~' }],
+        summary: { added: 0, removed: 0, modified: 1 } } }
+    if (failure === 'truncated') { value.comparison.rows.pop(); value.comparison.summary.modified = 0 }
+    if (failure === 'missing-body') return { ...value, saved: undefined }
+    return value
+  })
+  try {
+    await flushPromises(); await choose(0); await click('查看'); await flushPromises()
+    expect(wrapper.text()).toContain('快照完整性未确认，正文未显示')
+    expect(wrapper.find('[data-testid="config-result-source"]').exists()).toBe(false)
+    expect(wrapper.findComponent({ name: 'ConfigDiffViewer' }).exists()).toBe(false)
+  } finally { wrapper.unmount() }
+})
+
+it('retains complete backend replacement blocks, added/removed lines and line endings', async () => {
+  const target = { siteId: site, launchId: launch, deviceId: '10', addressId: '11' }
+  const value = { site_id: site, launch_id: launch, device_id: '10', address_id: '11', task_id: '21',
+    observed_at_ns: '1000000000000', saved: 'old A\r\nold B\r\nstable\r\n', running: 'new A\r\nstable\r\nextra\r\n',
+    comparison: { rows: [
+      { left_line: 1, right_line: 1, left_text: 'old A', right_text: 'new A', status: '~' },
+      { left_line: 2, right_line: null, left_text: 'old B', right_text: '', status: '-' },
+      { left_line: 3, right_line: 2, left_text: 'stable', right_text: 'stable', status: '=' },
+      { left_line: null, right_line: 3, left_text: '', right_text: 'extra', status: '+' },
+    ], summary: { added: 1, removed: 1, modified: 1 } } }
+  m.api.mockResolvedValueOnce(value)
+  await expect(readNativeConfigContent(target, '21')).resolves.toEqual(value)
+})
+
+it('retains verified large snapshot bodies when the backend declines to calculate a diff', async () => {
+  const target = { siteId: site, launchId: launch, deviceId: '10', addressId: '11' }
+  const value = { site_id: site, launch_id: launch, device_id: '10', address_id: '11', task_id: '21',
+    observed_at_ns: '1000000000000', saved: 'saved\n'.repeat(4000), running: 'running\n'.repeat(4000), comparison: null }
+  m.api.mockResolvedValueOnce(value)
+  await expect(readNativeConfigContent(target, '21')).resolves.toEqual(value)
+})
+
+it('distinguishes explicitly empty complete documents from missing snapshot bodies', async () => {
+  const target = { siteId: site, launchId: launch, deviceId: '10', addressId: '11' }
+  const value = { site_id: site, launch_id: launch, device_id: '10', address_id: '11', task_id: '21',
+    observed_at_ns: '1000000000000', saved: '', running: '',
+    comparison: { rows: [], summary: { added: 0, removed: 0, modified: 0 } } }
+  m.api.mockResolvedValueOnce(value)
+  await expect(readNativeConfigContent(target, '21')).resolves.toEqual(value)
 })
 
 it.each(['detail', 'history'])('ignores a late %s response from the previous same-name device', async delayed => {
