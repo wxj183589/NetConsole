@@ -128,13 +128,15 @@ def install_persistent_switch_ports_route(
                         encode_id(device),encode_id(address),item.role,encode_id(item.observed_at_ns),item.raw_receipt_sha256):
                     raise ValueError("switch optical History evidence scope differs")
                 matching=[row for row in exact["items"] if normalize_interface_name(row["interface_name"]).casefold()==normalize_interface_name(interface).casefold()]
-                value=matching[0].get("rx_power") if len(matching)==1 else None
-                rx=None
-                if value is not None and re.fullmatch(r"[-+]?\d+(?:\.\d+)?",str(value)):
+                def power(field: str) -> float | None:
+                    value=matching[0].get(field) if len(matching)==1 else None
+                    if value is None or re.fullmatch(r"[-+]?\d+(?:\.\d+)?",str(value)) is None:
+                        return None
                     candidate=float(value)
-                    if isfinite(candidate): rx=candidate
+                    return candidate if isfinite(candidate) else None
+                rx,tx=power("rx_power"),power("tx_power")
                 rows.append({"task_id":exact["task_id"],"observed_at_ns":exact["observed_at_ns"],"captured_address":exact["captured_address"],
-                    "role":exact["role"],"vendor":exact["vendor"],"rx_dbm":rx,
+                    "role":exact["role"],"vendor":exact["vendor"],"rx_dbm":rx,"tx_dbm":tx,
                     "state":"OBSERVED" if rx is not None else "MISSING_PORT" if not matching else "AMBIGUOUS_PORT" if len(matching)>1 else "MISSING_RX",
                     "receipt_sha256":exact["receipt_sha256"]})
             if not site.active():

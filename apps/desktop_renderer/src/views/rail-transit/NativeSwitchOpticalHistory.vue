@@ -6,7 +6,7 @@ import { integerQuickPingIdText, type IntegerWireId } from '../../api/v2IntegerC
 const props=defineProps<{siteId:IntegerWireId;launchId:string;deviceId:IntegerWireId;addressId:IntegerWireId;interfaceName:string}>()
 interface Cursor {observed_at_ns:IntegerWireId;task_id:IntegerWireId}
 interface Point extends Cursor {
-  captured_address:string;role:'PRIMARY'|'BACKUP';vendor:'H3C'|'ZTE';rx_dbm:number|null
+  captured_address:string;role:'PRIMARY'|'BACKUP';vendor:'H3C'|'ZTE';rx_dbm:number|null;tx_dbm:number|null
   state:'OBSERVED'|'MISSING_PORT'|'AMBIGUOUS_PORT'|'MISSING_RX';receipt_sha256:string
 }
 interface Page {
@@ -54,7 +54,9 @@ async function load(next=false){
       if(!validCursor(row)||(last&&!later(row,last))||!/^[a-f0-9]{64}$/.test(row.receipt_sha256)||
         typeof row.captured_address!=='string'||!row.captured_address||!['PRIMARY','BACKUP'].includes(row.role)||!['H3C','ZTE'].includes(row.vendor)||
         !['OBSERVED','MISSING_PORT','AMBIGUOUS_PORT','MISSING_RX'].includes(row.state)||
-        (row.state==='OBSERVED'?(typeof row.rx_dbm!=='number'||!Number.isFinite(row.rx_dbm)):row.rx_dbm!==null))
+        (row.rx_dbm!==null&&(typeof row.rx_dbm!=='number'||!Number.isFinite(row.rx_dbm)))||
+        (row.tx_dbm!==null&&(typeof row.tx_dbm!=='number'||!Number.isFinite(row.tx_dbm)))||
+        (row.state==='OBSERVED'?row.rx_dbm===null:row.rx_dbm!==null))
         throw Error('交换机收光历史观测无效。')
       last=row
     }
@@ -88,10 +90,11 @@ const plot=computed(()=>{
       <svg v-if="plot.length" role="img" aria-label="本页实际收光数值散点（不插值）" viewBox="0 0 300 120" width="300" height="120">
         <circle v-for="point in plot" :key="point.row.task_id" :cx="point.x" :cy="point.y" r="4" fill="currentColor"><title>{{ displayTime(point.row.observed_at_ns) }} · {{ point.row.rx_dbm }} dBm</title></circle>
       </svg>
-      <table v-if="page.items.length"><thead><tr><th>观测时间</th><th>原管理地址</th><th>收光(dBm)</th><th>依据</th></tr></thead>
+      <table v-if="page.items.length"><thead><tr><th>观测时间</th><th>原管理地址</th><th>收光(dBm)</th><th>发光(dBm)</th><th>依据</th></tr></thead>
         <tbody><tr v-for="point in page.items" :key="point.task_id"><td>{{ displayTime(point.observed_at_ns) }}</td>
           <td>{{ point.captured_address }} · {{ point.role==='PRIMARY'?'主用':'备用' }} · {{ point.vendor }}</td>
-          <td>{{ point.rx_dbm===null?'未知':point.rx_dbm }}</td><td>{{ labels[point.state] }}</td></tr></tbody></table>
+          <td>{{ point.rx_dbm===null?'未知':point.rx_dbm }}</td><td>{{ point.tx_dbm===null?'未知':point.tx_dbm }}</td>
+          <td>{{ labels[point.state] }}</td></tr></tbody></table>
       <p v-else>本页没有本机完整端口观测。</p>
       <button :disabled="!page.next_cursor||busy" @click="load(true)">下一页</button>
     </template>
