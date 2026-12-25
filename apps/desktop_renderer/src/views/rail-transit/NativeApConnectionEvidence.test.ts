@@ -1,0 +1,103 @@
+// @vitest-environment happy-dom
+import {shallowMount,flushPromises} from '@vue/test-utils'
+import {afterEach,expect,it,vi} from 'vitest'
+import NativeApConnectionEvidence from './NativeApConnectionEvidence.vue'
+import type {ApConnectionEvent} from '../../api/v2ApConnectionEvidence'
+import type {MrHistoryTarget} from '../../api/v2NativeMrHistory'
+const m=vi.hoisted(()=>({api:vi.fn(),clipboard:vi.fn()}))
+vi.mock('../../api/client',async original=>({...await original<typeof import('../../api/client')>(),apiRequest:m.api}))
+vi.mock('../../platform/runtime',async original=>({...await original<typeof import('../../platform/runtime')>(),
+  getRuntimeConfig:()=>({hostType:'electron',apiToken:'local-session'}),resolveApiUrl:(path:string)=>'http://127.0.0.1'+path,
+  getPlatformAdapter:()=>({writeClipboardText:m.clipboard})}))
+afterEach(()=>{vi.resetAllMocks();vi.unstubAllGlobals()})
+const target:MrHistoryTarget={siteId:'8',launchId:'a'.repeat(32),deviceId:'11',addressId:'22',role:'BACKUP',
+  from:'2026-12-24T00:00:00.000Z',before:'2026-12-24T01:00:00.000Z'}
+const from=String(BigInt(Date.parse(target.from))*1000000n),before=String(BigInt(Date.parse(target.before))*1000000n)
+const received=String(BigInt(from)+987654321n)
+const rawBytes=new TextEncoder().encode('<189>Dec 24 08:00:00 MR WMESH/5/MESH_ACTIVELINK_SWITCH: original')
+const hex=(digest:ArrayBuffer)=>Array.from(new Uint8Array(digest),x=>x.toString(16).padStart(2,'0')).join('')
+function row(sha:string,second=false):ApConnectionEvent{
+  return {site_id:8,device_id:11,address_id:22,current_catalog_role:'BACKUP',historical_role:null,source_id:1,generation_id:2,
+    task_id:31,task_session_id:32,raw_session_id:3,raw_stream_id:4,run_id:5,segment_id:6,sequence:second?35:34,received_ns:received,
+    reported_time_text:'Dec 24 08:00:00',device_time_with_offset:null,raw_locator:'syslog/run-5-session-3-stream-4/6.raw',
+    raw_sha256:sha,segment_receipt_sha256:'b'.repeat(64),raw_bytes:rawBytes.length,origin:'NATIVE_CAPTURE',
+    reported_event_type:'MESH_ACTIVELINK_SWITCH',event_kind:second?null:'ACTIVE_LINK_SWITCH',evidence_state:second?'PARTIAL':'PARSED',
+    peer_mac:'0200-0000-0002',previous_peer_mac:second?null:'0200-0000-0001',peer_radio_mac:'0200-0000-00b1',previous_peer_radio_mac:'0200-0000-00a1',
+    old_active_link_missing:false,ap_device_id:null,previous_ap_device_id:null,ap_identity_state:'UNKNOWN',previous_ap_identity_state:'UNKNOWN',
+    transport:'TCP',source_ip:'192.0.2.22',source_port:514,reported_rssi:-41,previous_reported_rssi:-52,interface_name:'WLAN-MeshLink1',reason_code:null,
+    reason_raw:'Better RSSI',switch_reason_code:3,source_catalog_name:'本地采集机',source_catalog_name_state:'CURRENT_STATIC_REGISTRATION'}
+}
+const header={model:'netconsole-v2-ap-connection-events',schema_version:1,site_id:8,launch_id:target.launchId,device_id:11,address_id:22,current_catalog_role:'BACKUP',source_id:null,generation_id:null,
+  received_from_ns:from,received_before_ns:before,time_basis:'ORIGINAL_RECEIVED_NS_BEFORE_EXCLUSIVE',evidence:'MAPPED_COMMITTED_TASKS_RAW_FACTS_RECONCILED',
+  coverage:'COMMITTED_MAPPED_CLOSED_SYSLOG_ROWS_ONLY_RAW_ONLY_UNMAPPED_OR_MISSING_NOT_ENUMERATED',projection:'REPORTED_WMESH_EVENTS_ONLY_NOT_CONNECTION_STATE',
+  cursor_scope:'SCANNED_MAPPED_SYSLOG_ROWS_NOT_RETURNED_EVENTS',scan_limit:32}
+const stubs={ElButton:{props:['disabled'],template:'<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>'}}
+it('shows exact reported event/partial evidence after empty scan page, then verifies one actual raw packet and copies lossless bytes',async()=>{
+  const sha=hex(await crypto.subtle.digest('SHA-256',rawBytes))
+  const cursor={received_ns:received,session_id:3,raw_stream_id:4,sequence:33}
+  const rows=[row(sha),row(sha,true)]
+  let tampered=false,late=false,finish!:()=>void,oldSignal:AbortSignal|undefined
+  m.api.mockImplementation(async (path:string,options:RequestInit)=>{
+    const q=new URL(path,'http://localhost').searchParams
+    expect(q.get('received_from_ns')).toBe(from);expect(q.get('received_before_ns')).toBe(before)
+    expect(q.get('role')).toBe('BACKUP');expect(q.get('address_id')).toBe('22')
+    if(late){oldSignal=options.signal??undefined;await new Promise<void>(r=>{finish=r})}
+    if(q.has('after_sequence')){
+      expect(q.get('after_sequence')).toBe('33');expect(q.get('after_received_ns')).toBe(received)
+      expect(q.get('after_session_id')).toBe('3');expect(q.get('after_raw_stream_id')).toBe('4')
+      return {...header,items:rows,has_more:false,next_cursor:null,scanned_count:2}
+    }
+    return {...header,items:[],has_more:true,next_cursor:cursor,scanned_count:32}
+  })
+  vi.stubGlobal('fetch',vi.fn(async(input:RequestInfo|URL)=>{
+    const q=new URL(String(input)).searchParams
+    expect(q.get('after_sequence')).toBe('33')
+    expect(q.get('raw_task_id')).toBe('31');expect(q.get('raw_task_session_id')).toBe('32');expect(q.get('raw_session_id')).toBe('3')
+    expect(q.get('raw_stream_id')).toBe('4');expect(q.get('raw_sequence')).toBe('34');expect(q.get('source_id')).toBe('1');expect(q.get('generation_id')).toBe('2')
+    expect(q.get('raw_sha256')).toBe(sha);expect(q.get('segment_receipt_sha256')).toBe('b'.repeat(64))
+    const data=rawBytes.slice();if(tampered)data[0]^=1
+    return new Response(data,{headers:{'cache-control':'no-store','content-type':'application/octet-stream','x-netconsole-raw-payload-sha256':sha,
+      'x-netconsole-raw-receipt-sha256':'b'.repeat(64)}})
+  }))
+  m.clipboard.mockResolvedValue({success:true})
+  const wrapper=shallowMount(NativeApConnectionEvidence,{props:{target},global:{stubs}})
+  try{
+    await wrapper.get('[data-testid="ap-connection-read"]').trigger('click');await flushPromises()
+    expect(wrapper.get('[data-testid="ap-connection-coverage"]').text()).toContain('本页 0 条')
+    expect(wrapper.get('[data-testid="ap-connection-next"]').attributes('disabled')).toBeUndefined()
+    await wrapper.get('[data-testid="ap-connection-next"]').trigger('click');await flushPromises()
+    expect(wrapper.findAll('[data-testid="ap-connection-row"]')).toHaveLength(2)
+    expect(wrapper.text()).toContain('设备报告主链路切换')
+    expect(wrapper.text()).toContain('证据不足，不确认事件')
+    expect(wrapper.text()).toContain('AP 身份未确认')
+    expect(wrapper.text()).toContain('采集时地址角色未核证')
+    expect(wrapper.text()).toContain('Dec 24 08:00:00')
+    await wrapper.findAll('[data-testid="ap-connection-raw-read"]')[0].trigger('click');await flushPromises()
+    await vi.waitFor(()=>expect(wrapper.text()).toContain('原始字节'))
+    expect(wrapper.text()).toContain('MR WMESH/5/MESH_ACTIVELINK_SWITCH: original')
+    await wrapper.get('[data-testid="ap-connection-raw-copy"]').trigger('click');await flushPromises()
+    expect(m.clipboard).toHaveBeenCalledWith(btoa(String.fromCharCode(...rawBytes)))
+    tampered=true
+    await wrapper.findAll('[data-testid="ap-connection-raw-read"]')[0].trigger('click');await flushPromises()
+    await vi.waitFor(()=>expect(wrapper.text()).toContain('原始报文 SHA-256 校验不符'))
+    expect(wrapper.find('[data-testid="ap-connection-raw-copy"]').exists()).toBe(false)
+    late=true
+    await wrapper.get('[data-testid="ap-connection-prev"]').trigger('click');await flushPromises()
+    await wrapper.setProps({target:{...target,addressId:'23'}});await flushPromises()
+    expect(oldSignal?.aborted).toBe(true)
+    finish();await flushPromises()
+    expect(wrapper.find('[data-testid="ap-connection-coverage"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="ap-connection-row"]').exists()).toBe(false)
+  }finally{wrapper.unmount()}
+})
+it('rejects an unverified inferred AP or forged event while retaining no misleading result',async()=>{
+  const sha=hex(await crypto.subtle.digest('SHA-256',rawBytes))
+  m.api.mockResolvedValue({...header,items:[{...row(sha),ap_device_id:123}],has_more:false,next_cursor:null,scanned_count:1})
+  const wrapper=shallowMount(NativeApConnectionEvidence,{props:{target},global:{stubs}})
+  try{
+    await wrapper.get('[data-testid="ap-connection-read"]').trigger('click');await flushPromises()
+    expect(wrapper.text()).toContain('证据范围或语义无效')
+    expect(wrapper.find('[data-testid="ap-connection-row"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="ap-connection-raw-read"]').exists()).toBe(false)
+  }finally{wrapper.unmount()}
+})
