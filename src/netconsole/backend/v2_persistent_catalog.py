@@ -776,6 +776,7 @@ def open_v2_persistent_catalog(
             request: Request, response: Response, site_id: str, requested_launch_id: str,
             operation: str, from_at: str, before_at: str, device_id: str | None = None,
             address_id: str | None = None, format: str = "json", targets: str | None = None,
+            collection_id: str | None = None,
         ) -> Response:
             response.headers.update(_NO_STORE)
             if getattr(request.state, "desktop_session_authenticated", False) is not True:
@@ -785,7 +786,7 @@ def open_v2_persistent_catalog(
             keys = [key for key, _ in request.query_params.multi_items()]
             if len(keys) != len(set(keys)) or set(keys) - {
                 "site_id", "requested_launch_id", "operation", "from_at", "before_at",
-                "device_id", "address_id", "format", "targets",
+                "device_id", "address_id", "format", "targets", "collection_id",
             }:
                 raise HTTPException(400, "invalid V2 unattended export query", headers=_NO_STORE)
             if format != "json":
