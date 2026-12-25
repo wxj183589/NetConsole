@@ -2062,7 +2062,8 @@ def test_native_syslog_recovery_does_not_starve_older_verified_run(monkeypatch,t
             config=SyslogListenerConfig("127.0.0.1",_port(),True,True)
             parent=leaf/"raw"/"syslog"
             before=set(parent.glob("run-*"))
-            with pytest.raises(RuntimeError,match="Syslog owner drain remains unconfirmed"),catalog.open_v2_persistent_catalog(
+            with monkeypatch.context() as interruption, pytest.raises(
+                    RuntimeError,match="Syslog owner drain remains unconfirmed"),catalog.open_v2_persistent_catalog(
                     runtime.enrollment,session_token=token,launch_id=runtime.launch_id,runtime_admission=runtime,
                     live_static_enrollment=runtime.live_static_enrollment) as app,TestClient(app) as client:
                 status=lambda:client.get(url+"/status",params=scope,headers=headers).json()
@@ -2074,11 +2075,15 @@ def test_native_syslog_recovery_does_not_starve_older_verified_run(monkeypatch,t
                 with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
                     udp.sendto(f"<34>Dec 22 12:00:00 host evidence-{index}".encode(),("127.0.0.1",config.port))
                 _wait(lambda:status()["storage"]["sealed_records"]==1)
-                with monkeypatch.context() as interruption:
-                    interception="_promote_collection_task" if index==0 else "history"
-                    interruption.setattr(desktop._NativeRunHandoff,interception,fail)
-                    assert client.post(url+"/stop",params=scope,headers=headers).status_code==503
-                    assert runtime.collector_guard_drained
+                # Keep the interruption active through catalog shutdown so
+                # same-owner retry cannot consume the cold recovery fixture.
+                if index==0:
+                    interruption.setattr(desktop._NativeRunHandoff,"_promote_collection_task",fail)
+                    interruption.setattr(desktop._NativeRunHandoff,"_promote_collection_group",fail)
+                else:
+                    interruption.setattr(desktop._NativeRunHandoff,"history",fail)
+                assert client.post(url+"/stop",params=scope,headers=headers).status_code==503
+                assert runtime.collector_guard_drained
             run,=set(parent.glob("run-*"))-before
             assert (run/"run.closed").exists()
             runs.append(run)
