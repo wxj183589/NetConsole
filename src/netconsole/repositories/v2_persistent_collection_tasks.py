@@ -25,6 +25,7 @@ _OPERATIONS = frozenset({
 _ROLES = frozenset({"PRIMARY", "BACKUP"})
 _HEX32 = re.compile(r"[0-9a-f]{32}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
+_HOST_CLOSE_CONFIRMED_PREFIX = "HOST_CLOSE_UNCONFIRMED;CONFIRMED_"
 _COLLECTION_RAW_MAX_BYTES = 4 * 1024 * 1024
 _COLLECTION_RECEIPT_MAX_BYTES = 4096
 # Syslog segments carry metadata for up to 64 records per receipt.
@@ -641,7 +642,7 @@ def confirm_collection_drain(site: _ReadOnlySite, admission: CollectionAdmission
     """
     _require_admission_identity(site, admission)
     confirmed_at_ns = _positive(confirmed_at_ns, "confirmed_at_ns")
-    prefix = "HOST_CLOSE_UNCONFIRMED;CONFIRMED_"
+    prefix = _HOST_CLOSE_CONFIRMED_PREFIX
     with _tasks_history_transaction(site) as db:
         _require_committed_admission(db, admission)
         current = db.execute(
@@ -1051,11 +1052,23 @@ def read_failed_optical_raw_binding(site, *, admission:CollectionAdmission, loca
     return item
 
 
-def _read_completed_raw_binding(site, *, operation, locator, source_id, generation_id, device_id, address_id, role, fact_count, receipt_sha256, allow_raw_only=False, allow_failed_optical=False, allow_cancelled=False):
-    if allow_cancelled and (operation=="SYSLOG" or fact_count is not None or allow_raw_only or allow_failed_optical):
+def _is_confirmed_failed_config_raw(session_id, locator, fact_count, observed_at_ns, error_code):
+    if (fact_count is not None or locator != f"config_snapshot/session-{session_id}/1.raw"
+            or type(observed_at_ns) is not int or type(error_code) is not str
+            or not error_code.startswith(_HOST_CLOSE_CONFIRMED_PREFIX)):
+        return False
+    confirmed_at = error_code[len(_HOST_CLOSE_CONFIRMED_PREFIX):]
+    return bool(re.fullmatch(r"[1-9][0-9]{0,18}", confirmed_at)) and observed_at_ns <= int(confirmed_at) <= SQLITE_MAX_ID
+
+
+def _read_completed_raw_binding(site, *, operation, locator, source_id, generation_id, device_id, address_id, role, fact_count, receipt_sha256, allow_raw_only=False, allow_failed_optical=False, allow_cancelled=False, allow_failed_config=False):
+    allow_failed = allow_failed_optical or allow_failed_config
+    if allow_cancelled and (operation=="SYSLOG" or fact_count is not None or allow_raw_only or allow_failed):
         raise ValueError("cancelled Raw binding requires independently completed cancellation without Facts")
     if allow_failed_optical and (operation!="FIT_AP_OPTICAL" or fact_count is not None or allow_raw_only):
         raise ValueError("failed Raw binding is restricted to native optical without Facts")
+    if allow_failed_config and (operation != "CONFIG_SNAPSHOT" or fact_count is not None or allow_raw_only):
+        raise ValueError("failed configuration Raw binding requires native capture without Facts")
     with site.transaction_guard(), closing(site._open("history")) as db:
         db.execute("BEGIN")
         _verify_collection_schema(db, "history")
@@ -1102,7 +1115,7 @@ def _read_completed_raw_binding(site, *, operation, locator, source_id, generati
         (item.site_id, item.operation, item.source_id, item.generation_id, item.device_id, item.address_id,
          item.role, item.fact_count, item.raw_receipt_sha256)
         != (site.site_id, operation, source_id, generation_id, device_id, address_id, role, fact_count, receipt_sha256)
-        or item.outcome not in ({"CANCELLED"} if allow_cancelled else {"FAILED"} if allow_failed_optical else {"OBSERVED","RAW_ONLY"} if allow_raw_only else {"OBSERVED"})
+        or item.outcome not in ({"CANCELLED"} if allow_cancelled else {"FAILED"} if allow_failed else {"OBSERVED","RAW_ONLY"} if allow_raw_only else {"OBSERVED"})
         or any(type(value) is not str or not _HEX32.fullmatch(value) for value in (item.raw_file_id, item.receipt_file_id))
         or item.raw_file_id == item.receipt_file_id
     ):
@@ -1113,19 +1126,23 @@ def _read_completed_raw_binding(site, *, operation, locator, source_id, generati
         task = db.execute(
             "SELECT ca.session_id,ca.operation,ca.source_id,ca.generation_id,ca.device_id,ca.address_id,ca.role,"
             "t.state,ca.completed_at_ns,ca.outcome,ca.fact_count,ca.raw_receipt_sha256,ca.raw_file_id,ca.receipt_file_id,ca.raw_locator,"
-            "s.task_id,s.source_id,s.generation_id FROM collection_admissions ca "
+            "s.task_id,s.source_id,s.generation_id,ca.error_code FROM collection_admissions ca "
             "JOIN tasks t ON t.task_id=ca.task_id JOIN sessions s ON s.session_id=ca.session_id "
             "WHERE ca.task_id=? LIMIT 2",
             (item.task_id,),
         ).fetchall()
-    if task != [(
+    if len(task) != 1 or task[0][:-1] != (
         item.session_id,item.operation,item.source_id,item.generation_id,item.device_id,item.address_id,item.role,
-        "CANCELLED" if allow_cancelled else "FAILED" if allow_failed_optical else "RAW_ONLY" if item.outcome=="RAW_ONLY" else "COMPLETED",
+        "CANCELLED" if allow_cancelled else "FAILED" if allow_failed else "RAW_ONLY" if item.outcome=="RAW_ONLY" else "COMPLETED",
         item.observed_at_ns,item.outcome,item.fact_count,
         item.raw_receipt_sha256,item.raw_file_id,item.receipt_file_id,item.raw_locator,
         item.task_id,item.source_id,item.generation_id,
-    )] or not site.active():
+    ) or not site.active():
         raise PermissionError("committed Tasks and History binding differs")
+    if allow_failed_config and not _is_confirmed_failed_config_raw(
+        item.session_id, item.raw_locator, item.fact_count, item.observed_at_ns, task[0][-1],
+    ):
+        raise PermissionError("failed configuration Raw requires the committed native close confirmation")
     return item
 
 
@@ -1193,7 +1210,7 @@ def read_collection_raw(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHi
 
 def read_exact_persisted_task_raw(site, task_id:int, session_id:int, receipt_sha256:str) -> tuple[CollectionHistoryItem,bytes]:
     """Selected cold task, exact receipt and original stable ownership."""
-    item,payload=read_collection_raw(site,task_id)
+    item,payload,receipt=read_collection_raw_evidence(site,task_id)
     if (item.site_id,item.task_id,item.session_id,item.raw_receipt_sha256)!=(site.site_id,task_id,session_id,receipt_sha256):
         raise PermissionError("persisted Raw task/receipt scope changed")
     if item.operation=="SYSLOG":
@@ -1203,9 +1220,17 @@ def read_exact_persisted_task_raw(site, task_id:int, session_id:int, receipt_sha
             admission=CollectionAdmission(item.site_id,item.task_id,item.session_id,item.operation,item.source_id,item.generation_id,item.device_id,item.address_id,item.role),
             locator=item.raw_locator,receipt_sha256=receipt_sha256,raw_file_id=item.raw_file_id,receipt_file_id=item.receipt_file_id)
     else:
+        failed_config = (item.operation, item.outcome) == ("CONFIG_SNAPSHOT", "FAILED")
+        if failed_config and receipt != json.dumps({
+            "kind": "config-snapshot", "raw_sha256": sha256(payload).hexdigest(),
+            "observed_at_ns": item.observed_at_ns, "task_id": task_id, "session_id": session_id,
+        }, sort_keys=True, separators=(",", ":")).encode("ascii"):
+            raise PermissionError("failed configuration Raw receipt scope differs")
         verified=_read_completed_raw_binding(site,operation=item.operation,locator=item.raw_locator,
             source_id=item.source_id,generation_id=item.generation_id,device_id=item.device_id,address_id=item.address_id,
-            role=item.role,fact_count=item.fact_count,receipt_sha256=receipt_sha256,allow_raw_only=item.outcome!="CANCELLED",allow_cancelled=item.outcome=="CANCELLED")
+              role=item.role,fact_count=item.fact_count,receipt_sha256=receipt_sha256,
+              allow_raw_only=item.outcome!="CANCELLED" and not failed_config,allow_cancelled=item.outcome=="CANCELLED",
+              allow_failed_config=failed_config)
     if verified!=item:
         raise PermissionError("persisted Raw original binding changed")
     return item,payload
@@ -1280,13 +1305,13 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
             + where + " ORDER BY session_id DESC LIMIT ?) "
             "SELECT p.session_id,p.task_id,p.source_id,p.generation_id,t.state,"
             "c.task_id,c.operation,c.source_id,c.generation_id,c.device_id,c.address_id,c.role,"
-            "c.admitted_at_ns,c.completed_at_ns,c.outcome,c.fact_count,c.raw_receipt_sha256,c.raw_file_id,c.receipt_file_id,c.raw_locator," + qp_columns +
+            "c.admitted_at_ns,c.completed_at_ns,c.outcome,c.fact_count,c.raw_receipt_sha256,c.raw_file_id,c.receipt_file_id,c.raw_locator,c.error_code," + qp_columns +
             " FROM picked p LEFT JOIN tasks t ON t.task_id=p.task_id "
             "LEFT JOIN collection_admissions c USING(session_id) " + qp_join +
             " ORDER BY p.session_id DESC", (*args, limit + 1),
         ).fetchall()
         for row in rows[:limit]:
-            sid, tid, source, generation, persisted, ct, op, cs, cg, device, address, role, admitted, completed, outcome, facts, receipt, raw_file, receipt_file, locator, qi, qd, qa, qr = row
+            sid, tid, source, generation, persisted, ct, op, cs, cg, device, address, role, admitted, completed, outcome, facts, receipt, raw_file, receipt_file, locator, error_code, qi, qd, qa, qr = row
             if ct is None and qi is None:
                 continue
             if persisted not in states or (ct is not None and qi is not None):
@@ -1304,7 +1329,11 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
             items.append(dict(session_id=sid, task_id=tid, operation=op, state=persisted, device_id=device,
                               address_id=address, role=role, admitted_at_ns=admitted, completed_at_ns=completed,
                               outcome=outcome, fact_count=facts, raw_receipt_sha256=None))
-            if (ct is not None and ((persisted,outcome) in {("COMPLETED","OBSERVED"),("RAW_ONLY","RAW_ONLY")} or (op=="FIT_AP_OPTICAL" and (persisted,outcome)==("FAILED","FAILED")) or (op!="SYSLOG" and facts is None and (persisted,outcome)==("CANCELLED","CANCELLED")))
+            failed_raw = (persisted, outcome) == ("FAILED", "FAILED") and (
+                op == "FIT_AP_OPTICAL" or op == "CONFIG_SNAPSHOT" and raw_file != receipt_file
+                and _is_confirmed_failed_config_raw(sid, locator, facts, completed, error_code)
+            )
+            if (ct is not None and ((persisted,outcome) in {("COMPLETED","OBSERVED"),("RAW_ONLY","RAW_ONLY")} or failed_raw or (op!="SYSLOG" and facts is None and (persisted,outcome)==("CANCELLED","CANCELLED")))
                     and completed is not None and _HEX64.fullmatch(receipt or "") and _HEX32.fullmatch(raw_file or "")
                     and _HEX32.fullmatch(receipt_file or "") and bool(locator)):
                 raw_candidates[tid]=(sid,site.site_id,op,source,generation,device,address,role,completed,outcome,facts,receipt,raw_file,receipt_file,locator)
