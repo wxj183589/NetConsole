@@ -217,8 +217,9 @@ def _persist_held_heartbeat_slot(
         try:
             rows = publish_native_heartbeat_fact(site, history, slot.scope()[:2], expected)
         except sqlite3.OperationalError as error:
+            code = getattr(error, "sqlite_errorcode", None)
             if (retain is not None and on_history_busy is not None
-                    and getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_BUSY):
+                    and type(code) is int and (code & 0xff) == sqlite3.SQLITE_BUSY):
                 on_history_busy(seal, expected)
             raise
     return seal, rows
