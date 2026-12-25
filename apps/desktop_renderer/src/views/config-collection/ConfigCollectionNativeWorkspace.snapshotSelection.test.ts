@@ -4,11 +4,11 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { clearSiteContext, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
 import type { ConfigHistoryItem } from '../../api/v2ConfigSnapshot'
 
-const m=vi.hoisted(()=>({list:vi.fn(),detail:vi.fn(),history:vi.fn(),compare:vi.fn(),exportFile:vi.fn(),clearSelection:vi.fn()}))
+const m=vi.hoisted(()=>({list:vi.fn(),detail:vi.fn(),history:vi.fn(),compare:vi.fn(),content:vi.fn(),exportFile:vi.fn(),clearSelection:vi.fn()}))
 const site='8',launch='a'.repeat(32)
 vi.mock('../../platform/runtime',()=>({getRuntimeConfig:()=>({hostType:'electron',integerPersistentReadOnly:{siteId:'8',launchId:'a'.repeat(32)},v2RuntimeCollectionOperations:['config-snapshot']}),onPlatformRuntimeStatusChanged:()=>()=>undefined,getPlatformAdapter:()=>({})}))
 vi.mock('../../api/v2DeviceInventory',()=>({listIntegerInventory:m.list,getIntegerInventoryDetail:m.detail}))
-vi.mock('../../api/v2ConfigSnapshot',()=>({listNativeConfigHistory:m.history,readNativeConfigContent:vi.fn(),compareNativeConfigs:m.compare,exportNativeConfig:m.exportFile,readConfigBatch:vi.fn(),previewConfigBatch:vi.fn()}))
+vi.mock('../../api/v2ConfigSnapshot',()=>({listNativeConfigHistory:m.history,readNativeConfigContent:m.content,compareNativeConfigs:m.compare,exportNativeConfig:m.exportFile,readConfigBatch:vi.fn(),previewConfigBatch:vi.fn()}))
 vi.mock('../../components/config-diff/ConfigDiffViewer.vue',()=>({default:{name:'ConfigDiffViewer',props:['model'],template:'<div data-testid="selection-diff" />'}}))
 import ConfigCollectionNativeWorkspace from './ConfigCollectionNativeWorkspace.vue'
 
@@ -101,5 +101,62 @@ it.each(['stale','duplicate','incomplete'] as const)('rejects a %s checked pair 
     expect(wrapper.findAll<HTMLButtonElement>('button').find(button=>button.text()==='比较左右快照')!.element.disabled).toBe(true)
     expect(m.compare).not.toHaveBeenCalled()
     expect(wrapper.find('[data-testid="selection-diff"]').exists()).toBe(false)
+  }finally{wrapper.unmount()}
+})
+it.each(['running','saved'] as const)('downloads complete history %s TXT without opening the body',async configType=>{
+  const {wrapper,click,choose}=open()
+  try{
+    await flushPromises();await choose()
+    await wrapper.get('[data-testid="config-snapshot-type"]').setValue(configType)
+    if(configType==='saved'){await choose('2');await wrapper.get('[data-testid="config-address"]').setValue('12');await flushPromises()}
+    await wrapper.findAll('button').filter(button=>button.text()==='下载 TXT')[configType==='saved'?1:0]!.trigger('click');await flushPromises()
+    expect(m.exportFile).toHaveBeenCalledExactlyOnceWith(site,launch,{kind:'snapshot',format:'txt',snapshot:{deviceId:configType==='saved'?'2':'1',addressId:configType==='saved'?'12':'11',taskId:configType==='saved'?'102':'101',configType}})
+    expect(wrapper.find('.result-card').exists()).toBe(false);expect(m.content).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('配置证据已保存到选择的本机文件')
+    await choose(configType==='saved'?'1':'2');expect(wrapper.text()).not.toContain('配置证据已保存到选择的本机文件')
+  }finally{wrapper.unmount()}
+})
+it.each(['cancelled','failed','exists','rejected'] as const)('reports history save %s truthfully',async status=>{
+  const {wrapper,click,choose}=open()
+  try{
+    await flushPromises();await choose()
+    if(status==='rejected')m.exportFile.mockRejectedValueOnce(new Error('unavailable'))
+    else m.exportFile.mockResolvedValueOnce(status)
+    await click('下载 TXT');await flushPromises()
+    expect(wrapper.text()).not.toContain('配置证据已保存到选择的本机文件')
+    if(status==='cancelled')expect(wrapper.text()).not.toContain('配置导出未确认')
+    if(status==='failed')expect(wrapper.text()).toContain('配置导出完整性未确认')
+    if(status==='exists')expect(wrapper.text()).toContain('本机目标文件已存在')
+    if(status==='rejected')expect(wrapper.text()).toContain('配置导出未确认')
+  }finally{wrapper.unmount()}
+})
+it.each(['device','address','type','refresh','scope','row'] as const)('discards history save completion after %s changes and blocks duplicate clicks',async change=>{
+  const {wrapper,rows,click,choose}=open()
+  let finish!:(value:string)=>void
+  m.exportFile.mockReturnValueOnce(new Promise(resolve=>{finish=resolve}))
+  try{
+    await flushPromises();await choose();await click('下载 TXT');await click('下载 TXT')
+    expect(m.exportFile).toHaveBeenCalledTimes(1)
+    if(change==='device')await choose('2')
+    if(change==='address')await wrapper.get('[data-testid="config-address"]').setValue('12')
+    if(change==='type')await wrapper.get('[data-testid="config-snapshot-type"]').setValue('saved')
+    if(change==='refresh')await click('刷新历史')
+    if(change==='scope')setActiveSiteContext({site_id:'9',display_name:'Other',revision:launch})
+    if(change==='row')rows()[0]!.session_id='999'
+    await flushPromises();finish('saved');await flushPromises()
+    expect(wrapper.text()).not.toContain('配置证据已保存到选择的本机文件')
+  }finally{wrapper.unmount()}
+})
+it.each(['RAW_ONLY','incomplete','task','session'] as const)('refuses history download with %s evidence',async invalid=>{
+  const {wrapper,rows,click,choose}=open()
+  try{
+    await flushPromises();await choose()
+    const row=rows()[0]!
+    if(invalid==='RAW_ONLY')row.outcome='RAW_ONLY'
+    if(invalid==='incomplete')row.fact_count=1
+    if(invalid==='task')row.task_id='9223372036854775808'
+    if(invalid==='session')row.session_id='01'
+    await flushPromises();await click('下载 TXT');await flushPromises()
+    expect(m.exportFile).not.toHaveBeenCalled()
   }finally{wrapper.unmount()}
 })

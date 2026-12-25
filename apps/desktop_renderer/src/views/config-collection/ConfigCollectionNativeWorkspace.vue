@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // Native body of the existing configuration center. Retains its device/snapshot
 // two-pane workspace, established table and Monaco diff components.
-import { computed, ref, watch, onBeforeUnmount, onMounted } from 'vue'
+import { computed, ref, shallowRef, watch, onBeforeUnmount, onMounted } from 'vue'
 import { Refresh, Search, View } from '@element-plus/icons-vue'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
@@ -186,7 +186,7 @@ const historyColumns:NcTableColumn<ConfigHistoryItem>[]=[
   {key:'selection',label:'',type:'selection',valueType:'selection',hideable:false},
   {key:'observed_at_ns',label:'采集时间',valueType:'text',displayValue:row=>new Date(Number(BigInt(row.observed_at_ns)/1000000n)).toLocaleString()},
   {key:'outcome',label:'状态',valueType:'text',displayValue:row=>({OBSERVED:'运行配置 + 保存配置',RAW_ONLY:'仅原始结果已保存',FAILED:'失败',CANCELLED:'取消',DRAIN_UNCONFIRMED:'未确认结束'})[row.outcome]},
-  {key:'actions',label:'操作',valueType:'actions',cellKind:'actions',actionLabels:['查看','设为左侧','设为右侧'],minWidth:180},
+  {key:'actions',label:'操作',valueType:'actions',cellKind:'actions',actionLabels:['查看','设为左侧','设为右侧','下载 TXT'],minWidth:250},
 ]
 const model=computed(()=> content.value?.comparison ? configCollectionDiffModel({comparisonId:content.value.task_id,
   originalLabel:'保存配置 (saved)',modifiedLabel:'运行配置 (running)',originalText:content.value.saved,modifiedText:content.value.running,
@@ -337,10 +337,40 @@ async function compareSelected(){
   }catch{if(scopeSame(scope)&&!call.signal.aborted)error.value='两个快照的范围或完整性未确认，未显示差异'}
   finally{if(comparisonRequest===call)comparing.value=false}
 }
+const historyExportGuard=shallowRef<()=>boolean>()
+function downloadableHistory(row:ConfigHistoryItem){
+  const validId=(value:string)=>/^[1-9][0-9]{0,18}$/.test(value)&&BigInt(value)<=9223372036854775807n
+  return histories.value.includes(row)&&row.outcome==='OBSERVED'&&row.fact_count===2
+    &&validId(row.task_id)&&validId(row.session_id)&&!!snapshotChoice(row)
+}
+watch(()=>historyExportGuard.value?.(),valid=>{
+  if(valid===false){historyExportGuard.value=undefined;error.value='';message.value=''}
+},{flush:'sync'})
+async function exportHistory(row:ConfigHistoryItem){
+  if(exporting.value||historyLoading.value||!downloadableHistory(row))return
+  const choice=snapshotChoice(row)!
+  const frozenTarget=target()!
+  const fingerprint=JSON.stringify(row)
+  const current=()=>scopeSame(choice)&&same(frozenTarget)&&snapshotType.value===choice.configType
+    &&downloadableHistory(row)&&JSON.stringify(row)===fingerprint
+  historyExportGuard.value=current
+  const stillCurrent=()=>historyExportGuard.value===current&&current()
+  exporting.value=true;error.value='';message.value=''
+  try{
+    const result=await exportNativeConfig(choice.siteId,choice.launchId,{kind:'snapshot',format:'txt',
+      snapshot:{deviceId:choice.deviceId,addressId:choice.addressId,taskId:choice.taskId,configType:choice.configType}})
+    if(!stillCurrent())return
+    if(result==='saved')message.value='配置证据已保存到选择的本机文件'
+    else if(result==='exists')error.value='本机目标文件已存在，请选择不同文件名；未覆盖原件'
+    else if(result==='failed')error.value='配置导出完整性未确认，未覆盖原件'
+  }catch{if(stillCurrent())error.value='配置导出未确认'}
+  finally{exporting.value=false}
+}
 async function exportDisplayed(format:'txt'|'json'){
   const scope=context(),shownContent=content.value,shownComparison=crossModel.value,shownKind=resultKind.value
   if(!scope||exporting.value||(!shownContent&&!shownComparison))return
   const stillDisplayed=()=>scopeSame(scope)&&content.value===shownContent&&crossModel.value===shownComparison&&resultKind.value===shownKind
+  historyExportGuard.value=undefined
   const selection=(choice:ConfigSnapshotChoice)=>({deviceId:choice.deviceId,addressId:choice.addressId,taskId:choice.taskId,configType:choice.configType})
   let request:import('../../../../desktop_electron/src/shared/bridge').V2ConfigExportRequest
   const shownLeft=effectiveLeft.value,shownRight=effectiveRight.value
@@ -414,7 +444,7 @@ onBeforeUnmount(()=>{disposed=true;unsubscribeRuntime?.();resetGroup();generatio
       </div>
       <p v-if="checkedSnapshots.length" role="status" data-testid="config-checked-snapshots">{{checkedPair?t('config.history.checked_pair','已选择两条快照用于比较'):t('config.history.choose_two','请选择当前历史中的两条完整快照')}}<el-button link @click="clearHistorySelection">{{t('config.history.clear_selection','清空勾选')}}</el-button></p>
       <NcDataTable ref="historyTable" :data="histories" :columns="historyColumns" table-id="config-snapshots" route-key="/config-collection" row-key="task_id" height="100%" @selection-change="selectSnapshots">
-        <template #cell-actions="{row}"><el-button link :disabled="row.outcome!=='OBSERVED'" @click="chooseSnapshot(row,'left')">设为左侧</el-button><el-button link :disabled="row.outcome!=='OBSERVED'" @click="chooseSnapshot(row,'right')">设为右侧</el-button><el-button link type="primary" :icon="View" :disabled="row.outcome!=='OBSERVED'" @click="view(row)">查看</el-button></template>
+        <template #cell-actions="{row}"><el-button link :disabled="row.outcome!=='OBSERVED'" @click="chooseSnapshot(row,'left')">设为左侧</el-button><el-button link :disabled="row.outcome!=='OBSERVED'" @click="chooseSnapshot(row,'right')">设为右侧</el-button><el-button link type="primary" :icon="View" :disabled="row.outcome!=='OBSERVED'" @click="view(row)">查看</el-button><el-button link :disabled="exporting||historyLoading||!downloadableHistory(row)" @click="exportHistory(row)">{{t('config.history.download_txt','下载 TXT')}}</el-button></template>
       </NcDataTable>
       <el-button v-if="historyMore" data-testid="config-history-more" :disabled="busy||historyLoading" :loading="historyLoading" @click="loadHistory(true)">{{t('config.history.load_more','加载更早历史')}}</el-button>
     </div>
