@@ -6,6 +6,7 @@ legacy database, name guessing, planning dependency, or synthetic defaults.
 """
 from collections import defaultdict
 from contextlib import closing
+from ipaddress import ip_address
 import json
 import math
 import re
@@ -49,6 +50,15 @@ def matches_trackside_ap_evidence(row, optical_state, association_state, plannin
 
 def _placeholders(values) -> str:
     return ",".join("?" for _ in values)
+
+
+def _canonical_ip(value):
+    if type(value) is not str or not value or "%" in value:
+        return None
+    try:
+        return str(ip_address(value))
+    except ValueError:
+        return None
 
 
 def _bounded(cursor, limit):
@@ -274,10 +284,11 @@ def _read_current(static, dynamic, site_id, page, *, page_addresses=None, matchi
         ), _MAX_EVIDENCE):
             owners[ip].add(device)
         if matching is None:
+            dynamic.create_function("canonical_ip", 1, _canonical_ip, deterministic=True)
             matching = _bounded(dynamic.execute(
                 f"""SELECT l.device_id,l.address_id,l.source_id,l.generation_id,l.observed_at_ns,l.evidence,j.value
                     FROM switch_lldp_current l, json_each(l.neighbors_json) j
-                    WHERE json_extract(j.value,'$.neighbor_ip') IN ({_placeholders(ips)}) LIMIT ?""",
+                    WHERE canonical_ip(json_extract(j.value,'$.neighbor_ip')) IN ({_placeholders(ips)}) LIMIT ?""",
                 (*ips, _MAX_EVIDENCE + 1),
             ), _MAX_EVIDENCE)
     elif matching is None:
@@ -318,7 +329,7 @@ def _read_current(static, dynamic, site_id, page, *, page_addresses=None, matchi
             or not peer.get("local_interface")
         ):
             raise ValueError("invalid stored LLDP neighbor evidence")
-        ip = peer.get("neighbor_ip")
+        ip = _canonical_ip(peer.get("neighbor_ip"))
         matched = owners.get(ip, set())
         if len(matched) != 1:
             ambiguous.update(matched.intersection(ids))
