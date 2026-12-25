@@ -284,8 +284,10 @@ watch(() => [props.siteId, props.launchId, props.deviceId], () => {
   reset()
 }, { flush: 'sync' })
 
-watch(() => props.addresses, () => {
-  if (!props.addresses.some(address => String(address.address_id) === addressId.value)) {
+watch(() => props.addresses.map(address => [String(address.address_id), address.role, address.address]), (addresses, previous) => {
+  const selected = addresses.find(address => address[0] === addressId.value)
+  const before = previous.find(address => address[0] === addressId.value)
+  if (!selected || !before || selected[1] !== before[1] || selected[2] !== before[2]) {
     addressId.value = ''
     reset()
   }

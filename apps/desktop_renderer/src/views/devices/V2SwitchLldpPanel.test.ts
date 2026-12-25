@@ -136,6 +136,33 @@ it('isolates same-site management-address changes from late LLDP and port pages'
   wrapper.unmount()
 })
 
+it.each([
+  { role: 'BACKUP', address: '192.0.2.12' },
+  { role: 'PRIMARY', address: '192.0.2.99' },
+])('invalidates the selected address when its registered content changes to $role $address', async (changed) => {
+  let finishLldp!: (page: SwitchLldpPage) => void
+  let finishPorts!: (page: unknown) => void
+  mocks.getSwitchLldpPage.mockReturnValue(new Promise(resolve => { finishLldp = resolve }))
+  mocks.getSwitchPortInventory.mockReturnValue(new Promise(resolve => { finishPorts = resolve }))
+  const wrapper = mount(Panel, { props })
+  await wrapper.get('select').setValue('12')
+  const lldpSignal = mocks.getSwitchLldpPage.mock.calls[0][1].signal
+  const portSignal = mocks.getSwitchPortInventory.mock.calls[0][1]
+  await wrapper.setProps({ addresses: props.addresses.map(address => ({ ...address })) })
+  expect((wrapper.get('select').element as HTMLSelectElement).value).toBe('12')
+  expect(lldpSignal.aborted).toBe(false)
+  await wrapper.setProps({ addresses: [{ address_id: 12, ...changed }] })
+  expect((wrapper.get('select').element as HTMLSelectElement).value).toBe('')
+  expect(lldpSignal.aborted).toBe(true)
+  expect(portSignal.aborted).toBe(true)
+  finishLldp({ ...observed, items: [{ local_interface: 'Previous-LLDP' }] })
+  finishPorts({ ...observed, items: [{ interface_name: 'Previous-Port' }] })
+  await flushPromises()
+  expect(wrapper.text()).not.toContain('Previous-')
+  expect(wrapper.find('[aria-label="SWITCH_PORT_INVENTORY 当前端口"]').exists()).toBe(false)
+  wrapper.unmount()
+})
+
 it('clears a removed selected address and rejects its late Current responses', async () => {
   let finishLldp!: (page: SwitchLldpPage) => void
   let finishPorts!: (page: unknown) => void
