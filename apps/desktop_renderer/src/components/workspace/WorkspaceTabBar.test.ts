@@ -48,6 +48,41 @@ describe('WorkspaceTabBar', () => {
     wrapper.unmount()
   })
 
+  it('opens the V2 MR log preview from the New Page menu', async () => {
+    const previewPath = '/rail-transit/mr-log-preview'
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', name: 'dashboard', component: {} },
+        { path: previewPath, name: 'v2-mr-log-preview', component: {} },
+      ],
+    })
+    await router.push('/')
+    const store = useWorkspaceStore()
+    await store.initialize(router)
+    const wrapper = mount(WorkspaceTabBar, {
+      props: { v2Product: true },
+      global: { plugins: [ElementPlus, router] },
+      attachTo: document.body,
+    })
+
+    try {
+      await wrapper.get('[aria-label="新建页面"]').trigger('click')
+      const preview = await vi.waitFor(() => {
+        const entries = document.body.querySelectorAll<HTMLElement>('.workspace-new-page-menu [role="menuitem"]')
+        const item = Array.from(entries).find(entry => entry.textContent?.trim() === 'MR 原始 MESH 日志预览')
+        expect(item).toBeDefined()
+        return item!
+      })
+      preview.click()
+      await flushPromises()
+      expect(router.currentRoute.value.fullPath).toBe(previewPath)
+      expect(store.activeTab?.routeName).toBe('v2-mr-log-preview')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('disables duplicate for routes that do not explicitly allow it', async () => {
     const router = createRouter({
       history: createMemoryHistory(),

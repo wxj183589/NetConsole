@@ -6,7 +6,7 @@ import { scopedDeviceArchiveIdentity } from '../views/devices/deviceInventoryIde
 // These original business routes now have concrete integer-native product branches.
 const V2_PRODUCT_ROUTES = new Set([
   'device-management', 'device-archives', 'device-console', 'config-collection', 'ac-controllers', 'rail-transit-infrastructure', 'rail-trackside-ap-business', 'rail-transit-ap-design', 'rail-transit-base-data',
-  'ground-unattended-replay', 'rail-history-v2', 'site-storage', 'tasks', 'system-settings',
+  'ground-unattended-replay', 'rail-history-v2', 'v2-mr-log-preview', 'site-storage', 'tasks', 'system-settings',
   'v2-product-unavailable', 'tools-connectivity', 'tools-traffic', 'tools-wireless-scan', 'runtime-self-check',
 ])
 

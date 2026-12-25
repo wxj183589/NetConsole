@@ -1,0 +1,31 @@
+// @vitest-environment happy-dom
+
+import { expect, it, vi } from 'vitest'
+
+const mocks = vi.hoisted(() => ({ apiRequest: vi.fn() }))
+vi.mock('./client', () => ({ apiRequest: mocks.apiRequest }))
+
+import { inspectLocalMeshLog } from './v2LocalMeshLog'
+
+it('sends exactly the selected File bytes and validates the bound result and digest', async () => {
+  const scope = { siteId: '41', launchId: 'a'.repeat(32) }
+  const signal = new AbortController().signal
+  const file = new File(['raw'], 'selected.log.gz')
+  const expected = 'a'.repeat(64)
+  const result = {
+    site_id: scope.siteId, launch_id: scope.launchId, scope: 'LOCAL_FILE_PREVIEW_ONLY',
+    verification: 'MATCHED_EXPECTED_RAW_SHA256', raw_size: file.size,
+    raw_sha256: expected, content_sha256: 'b'.repeat(64), preview_bytes: 0, preview: '', observations: [],
+  }
+  mocks.apiRequest.mockResolvedValueOnce(result)
+  await expect(inspectLocalMeshLog(scope, file, expected.toUpperCase(), signal)).resolves.toEqual(result)
+  const [path, options] = mocks.apiRequest.mock.calls[0]
+  const url = new URL(path, 'http://localhost')
+  expect(url.pathname).toBe('/api/v2/integer/local-mesh-log/inspect')
+  expect(Object.fromEntries(url.searchParams)).toEqual({
+    site_id: scope.siteId, requested_launch_id: scope.launchId, format: 'gzip', expected_sha256: expected,
+  })
+  expect(options).toMatchObject({ method: 'POST', body: file, signal })
+  mocks.apiRequest.mockResolvedValueOnce({ ...result, site_id: '42' })
+  await expect(inspectLocalMeshLog(scope, file, expected, signal)).rejects.toThrow('返回的文件范围或摘要无效')
+})

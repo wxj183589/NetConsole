@@ -1,0 +1,65 @@
+import { apiRequest } from './client'
+import { t } from '../i18n/runtime'
+
+export const MAX_LOCAL_MESH_BYTES = 100 * 1024 * 1024
+const sha256 = /^[a-f0-9]{64}$/
+const previewLimit = 64 * 1024
+
+export interface LocalMeshInspection {
+  site_id: string
+  launch_id: string
+  scope: 'LOCAL_FILE_PREVIEW_ONLY'
+  verification: 'MATCHED_EXPECTED_RAW_SHA256' | 'COMPUTED_RAW_SHA256'
+  raw_size: number
+  expanded_size: number
+  raw_sha256: string
+  content_sha256: string
+  preview: string
+  preview_bytes: number
+  preview_truncated: boolean
+  preview_first_log_time: string | null
+  preview_last_log_time: string | null
+  preview_observation_count: number
+  preview_issue_count: number
+  observations: Array<{
+    line: number
+    radio: number
+    sample_time: string
+    reported_link_state: string
+    peer_mac: string
+    local_rssi: number | null
+    peer_rssi: number | null
+  }>
+}
+
+export async function inspectLocalMeshLog(
+  scope: { siteId: string; launchId: string }, file: File, expected: string, signal: AbortSignal,
+): Promise<LocalMeshInspection> {
+  const name = file.name.toLowerCase()
+  if (!/\.(log|txt|gz)$/.test(name) || file.size < 1 || file.size > MAX_LOCAL_MESH_BYTES) {
+    throw Error(t('mesh_local.file_limit', '请选择不超过 100 MiB 的 LOG、TXT 或 GZIP 文件。'))
+  }
+  const expectedSha = expected.trim().toLowerCase()
+  if (expectedSha && !sha256.test(expectedSha)) {
+    throw Error(t('mesh_local.invalid_digest', '原始文件 SHA-256 必须为 64 位十六进制。'))
+  }
+  const query = new URLSearchParams({
+    site_id: scope.siteId, requested_launch_id: scope.launchId, format: name.endsWith('.gz') ? 'gzip' : 'text',
+  })
+  if (expectedSha) query.set('expected_sha256', expectedSha)
+  const result = await apiRequest<LocalMeshInspection>('/api/v2/integer/local-mesh-log/inspect?' + query, {
+    method: 'POST', body: file, signal, redirect: 'error', headers: { 'Content-Type': 'application/octet-stream' },
+  })
+  signal.throwIfAborted()
+  if (!result || result.site_id !== scope.siteId || result.launch_id !== scope.launchId
+    || result.scope !== 'LOCAL_FILE_PREVIEW_ONLY' || result.raw_size !== file.size
+    || !sha256.test(result.raw_sha256) || !sha256.test(result.content_sha256)
+    || result.verification !== (expectedSha ? 'MATCHED_EXPECTED_RAW_SHA256' : 'COMPUTED_RAW_SHA256')
+    || (expectedSha && result.raw_sha256 !== expectedSha)
+    || typeof result.preview !== 'string' || result.preview.length > previewLimit
+    || !Number.isSafeInteger(result.preview_bytes) || result.preview_bytes < 0 || result.preview_bytes > previewLimit
+    || !Array.isArray(result.observations) || result.observations.length > 100) {
+    throw Error(t('mesh_local.invalid_result', '返回的文件范围或摘要无效。'))
+  }
+  return result
+}
