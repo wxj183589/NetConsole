@@ -241,6 +241,31 @@ it('exports verified Syslog messages for one selected address in the current zoo
   }finally{wrapper.unmount()}
 })
 
+it('keeps the current Syslog read and save result when the navigator repeats the same time window', async () => {
+  const syslog = { ...targets[0]!, kind:'SYSLOG' as const }
+  const emptyPage={ items:[], has_more:false, next_cursor:null }
+  let finishRead!:(page:typeof emptyPage)=>void
+  let finishSave!:(result:{status:'saved'})=>void
+  logs.mockReset().mockImplementationOnce(()=>new Promise(resolve=>{finishRead=resolve}))
+  download.mockReset().mockImplementationOnce(()=>new Promise(resolve=>{finishSave=resolve}))
+  const wrapper=mount(GroundNativeMultiAddressHistory,{props:{targets:[syslog]},global:{stubs:{ElButton:button}}})
+  try {
+    await flushPromises()
+    const readSignal=logs.mock.calls[0]![1].signal as AbortSignal
+    await wrapper.get('[data-testid="history-export-source"]').setValue('0')
+    await wrapper.findAll('button').find(item=>item.text()==='导出此来源的时间窗口')!.trigger('click')
+    await flushPromises()
+    expect(download).toHaveBeenCalledTimes(1)
+    wrapper.getComponent({name:'HistoryV2TimeNavigator'}).vm.$emit('update:viewport',{start_time:binding.from,end_time:binding.before})
+    await flushPromises()
+    expect(logs).toHaveBeenCalledTimes(1)
+    expect(readSignal.aborted).toBe(false)
+    finishRead(emptyPage);finishSave({status:'saved'});await flushPromises()
+    expect(wrapper.text()).toContain('第 1 页')
+    expect(wrapper.get('[data-testid="multi-history-export-status"]').text()).toContain('已保存所选地址')
+  } finally {wrapper.unmount()}
+})
+
 it('exports complete Quick Ping evidence for one selected address and the zoom window independently of the page', async () => {
   const quick = { ...targets[1]!, kind:'QUICK_PING' as const }
   request.mockResolvedValue({ items:[], has_more:false, next_cursor:null })
