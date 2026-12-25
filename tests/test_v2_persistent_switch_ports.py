@@ -27,6 +27,9 @@ GigabitEthernet1/0/2 current state: DOWN
 Line protocol current state: DOWN
 """
 _LLDP = "GigabitEthernet1/0/1 0011.2233.4455 GigabitEthernet1/0/2 NEIGHBOR\n"
+_FRAMED_LLDP = ("<SW>display lldp neighbor-information list\n"
+    "Local Interface    Neighbor Sysname    Neighbor Interface    Management Address\n"
+    "GE1/0/1            NEIGHBOR            GE1/0/2               192.0.2.20\n<SW>\n")
 _OPTICAL = """GigabitEthernet1/0/1 transceiver diagnostic information
 Current diagnostic parameters
 25 3.30 5.00 -2.10 -1.80
@@ -324,6 +327,32 @@ def test_switch_port_projection_keeps_explicit_empty_table_and_no_optical_rows()
     rows = ports.parse_switch_port_outputs(outputs)
     assert len(rows) == 2
     assert all(not key.startswith("neighbor_") and key != "rx_power" for row in rows for key in row)
+
+
+@pytest.mark.parametrize("reply", [
+    _FRAMED_LLDP.rsplit("<SW>",1)[0],
+    _FRAMED_LLDP.rsplit("<SW>",1)[0]+"<OTHER>\n",
+    _FRAMED_LLDP.replace("192.0.2.20\n","192.0.2.20\nGE1/0/2 SECOND-NEIGHBOR\n"),
+    _FRAMED_LLDP.replace("GE1/0/2               192.0.2.20","not-an-interface   192.0.2.20"),
+    _FRAMED_LLDP.replace("<SW>display lldp neighbor-information list\n",""),
+    _FRAMED_LLDP.replace("192.0.2.20\n","192.0.2.20\n\x00"),
+])
+def test_switch_port_capture_refuses_incomplete_framed_lldp_and_keeps_raw(switch_site,monkeypatch,reply):
+    monkeypatch.setattr(ports,"runtime_mode",lambda:RuntimeMode.DESKTOP)
+    outputs=dict(zip(ports._COMMANDS,(_INTERFACE,reply,_OPTICAL),strict=True))
+    retained=[]
+    with pytest.raises(ValueError,match="LLDP reply"):
+        ports.capture_h3c_switch_ports(_target(switch_site),session=Session(outputs),budget=ResourceBudget(),
+            sample=_sample,stop=Event(),persist_raw=lambda payload,stamp:retained.append((payload,stamp)))
+    assert len(retained)==1
+    assert json.loads(retained[0][0])["commands"][1]["output"]==reply
+    assert read_switch_port_current(switch_site[0],device_id=switch_site[1],address_id=switch_site[2])["items"]==[]
+
+
+def test_switch_port_projection_keeps_complete_framed_neighbor():
+    outputs=dict(zip(ports._COMMANDS,(_INTERFACE,_FRAMED_LLDP,_OPTICAL),strict=True))
+    rows=ports.parse_switch_port_outputs(outputs)
+    assert rows[0]["neighbor_sysname"]=="NEIGHBOR" and rows[0]["neighbor_ip"]=="192.0.2.20"
 
 
 def test_switch_port_capture_retains_incomplete_raw_without_publishing_projection(switch_site, monkeypatch):

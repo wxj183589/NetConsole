@@ -21,7 +21,7 @@ from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 from test_v2_product_runtime_optical import ordinary  # noqa: F401
-from test_v2_persistent_switch_ports import _INTERFACE, _LLDP, _OPTICAL, _zte_outputs
+from test_v2_persistent_switch_ports import _INTERFACE, _LLDP, _OPTICAL, _FRAMED_LLDP, _zte_outputs
 
 
 @pytest.mark.parametrize("profile_state", ["missing", "replaced"])
@@ -201,6 +201,7 @@ def test_native_switch_current_verifies_original_target_after_profile_loss(ordin
     (False,"H3C","cli_error"),(True,"H3C","cli_error"),(True,"ZTE","cli_error"),
     (True,"H3C","empty_lldp"),(True,"H3C","empty_optical"),
     (True,"H3C","paged_lldp"),
+    (True,"H3C","truncated_lldp"),(True,"H3C","mismatched_lldp"),(True,"H3C","partial_lldp_row"),
 ])
 def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(ordinary, monkeypatch, use_saved, vendor, failure_kind):
     f = ordinary
@@ -343,6 +344,13 @@ def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(o
             elif failure_kind == "paged_lldp":
                 outputs[ports._COMMANDS[1]] += "---- More ----"
                 failed_outputs=list(outputs.values())
+            elif failure_kind in {"truncated_lldp","mismatched_lldp","partial_lldp_row"}:
+                outputs[ports._COMMANDS[1]]={
+                    "truncated_lldp":_FRAMED_LLDP.rsplit("<SW>",1)[0],
+                    "mismatched_lldp":_FRAMED_LLDP.rsplit("<SW>",1)[0]+"<OTHER>\n",
+                    "partial_lldp_row":_FRAMED_LLDP.replace("192.0.2.20\n","192.0.2.20\nGE1/0/2 SECOND-NEIGHBOR\n"),
+                }[failure_kind]
+                failed_outputs=list(outputs.values())
             else:
                 outputs[ports._COMMANDS[1 if failure_kind == "empty_lldp" else 2]]=" \r\n\t"
                 failed_outputs=list(outputs.values())
@@ -355,6 +363,7 @@ def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(o
             assert [item["output"] for item in json.loads(evidence.payload)["commands"]]==failed_outputs and evidence.task.state=="RAW_ONLY"
             expected_reason = ("SWITCH_PORT_COMMAND_FAILED" if failure_kind == "cli_error"
                 else "SWITCH_PORT_INCOMPLETE_PAGING" if failure_kind == "paged_lldp"
+                else None if failure_kind in {"truncated_lldp","mismatched_lldp","partial_lldp_row"}
                 else "SWITCH_PORT_MISSING_COMMAND_EVIDENCE")
             failed_task_id = str(failed.json()["task_id"])
             exact_failed = client.get(f"/api/v2/integer/collection-tasks/{failed_task_id}", params=query, headers=headers)
@@ -381,7 +390,7 @@ def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(o
                 assert legacy_history.status_code == 200 and legacy_code not in legacy_history.text
                 assert next(row for row in legacy_history.json()["items"] if str(row["task_id"]) == failed_task_id)["unpublished_reason"] is None
             with closing(site._open("tasks", writable=True)) as db, db:
-                db.execute("UPDATE collection_admissions SET error_code=? WHERE task_id=?", (expected_reason, int(failed_task_id)))
+                db.execute("UPDATE collection_admissions SET error_code=? WHERE task_id=?", (expected_reason or "SwitchPortRawOnly", int(failed_task_id)))
             assert client.get(path,params=params,headers=headers).json()==current
             assert next(row for row in client.get(path,params=params,headers=headers).json()["items"] if row["interface_name"]==optical_port)["rx_power"]==expected_rx
             # The retained Raw/index alone cannot certify corrupted business Facts.
@@ -402,7 +411,7 @@ def test_ordinary_switch_port_selected_address_raw_current_readback_and_cancel(o
     try:
         item,preserved=read_exact_persisted_task_raw(cold,evidence.item.task_id,evidence.item.session_id,evidence.item.raw_receipt_sha256)
         assert item.outcome=="RAW_ONLY" and preserved==evidence.payload
-        assert read_switch_port_unpublished_reasons(cold, ((item.task_id, item.session_id),)) == {item.task_id: expected_reason}
+        assert read_switch_port_unpublished_reasons(cold, ((item.task_id, item.session_id),)) == ({item.task_id: expected_reason} if expected_reason else {})
     finally:
         cold.closed.set()
 

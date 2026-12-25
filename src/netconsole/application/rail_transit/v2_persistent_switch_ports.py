@@ -141,6 +141,14 @@ def parse_switch_port_outputs(outputs: Mapping[str, str], *, vendor: str = "H3C"
     # LLDP peer. Raw is retained by capture before this projection is attempted.
     if any(_INCOMPLETE_PAGING_RE.search(value) for value in values.values()):
         raise SwitchPortEvidenceError("SWITCH_PORT_INCOMPLETE_PAGING")
+    lldp_output=values[_COMMANDS[1]]
+    neighbors=parse_lldp_neighbors(lldp_output)
+    if (_COMMANDS[1] in lldp_output
+            or re.search(r"(?m)^\s*(?:Local Interface|System Name\s+Local Interface)\b",lldp_output)):
+        # A framed live reply must account for every neighbor and its terminal
+        # prompt. Keep the existing bare-row parser for historical inputs.
+        from netconsole.application.rail_transit.v2_integer_trackside_switch import _verified_lldp_list_reply
+        neighbors=_verified_lldp_list_reply(lldp_output)
     interfaces = parse_interfaces(values[_COMMANDS[0]])
     if not interfaces:
         raise ValueError("H3C switch port inventory has no interface rows")
@@ -163,7 +171,7 @@ def parse_switch_port_outputs(outputs: Mapping[str, str], *, vendor: str = "H3C"
     # silently overwrite or combine incompatible peers into one derived port.
     peer_fields = {"neighbor_ip", "neighbor_mac", "neighbor_interface", "neighbor_sysname"}
     peers: dict[str, set[tuple[tuple[str, str], ...]]] = {}
-    for raw in parse_lldp_neighbors(values[_COMMANDS[1]]):
+    for raw in neighbors:
         name = str(raw.get("local_interface") or "").strip()
         if not name:
             continue
