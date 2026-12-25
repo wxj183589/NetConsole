@@ -34,7 +34,9 @@ from netconsole.application.rail_transit.v2_static_catalog_publish import (
 from netconsole.application.rail_transit.v2_trackside_ap_export import publish_trackside_ap_workbook
 from netconsole.backend.v2_persistent_catalog import open_v2_persistent_catalog
 from netconsole.backend.v2_product_closed_site_copy import copy_closed_product_site, preview_stopped_product_copy
-from netconsole.backend.v2_product_site_create import hold_other_site_labels, import_new_product_site
+from netconsole.backend.v2_product_site_create import (
+    ProductSiteImportUnconfirmed, hold_other_site_labels, import_new_product_site,
+)
 from netconsole.backend.v2_persistent_copy_catalog import serve_stopped_copy_from_parent
 from netconsole.backend.v2_product_copy_reader import copy_origin_binding, copy_reader_binding, hold_approved_product_copy_reader
 from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider
@@ -184,6 +186,10 @@ class _SelectedStaticActions:
         self.runtime = runtime
         self.preview = None
 
+    @property
+    def can_import(self) -> bool:
+        return self.runtime is not None and self.receipt.primary_site_id is None
+
     def upgrade_command(self,message,*,site_id,launch_id,output):
         from netconsole.application.rail_transit.v2_static_catalog_selected import (
             apply_selected_upgrade,export_selected_upgrade,preview_selected_upgrade,StaticUpgradeAlreadyCurrent,
@@ -267,6 +273,8 @@ class _SelectedStaticActions:
                 or not self.verify_owner()
             ):
                 raise PermissionError("Static selected owner scope declined")
+            if command != "export-selected-static" and not self.can_import:
+                raise PermissionError("Static import requires the enrolled primary runtime")
             if command == "import-selected-static":
                 if saved is None or message["preview_id"] != saved[0] or saved[2] != self.receipt:
                     raise PermissionError("Static import confirmation is missing or stale")
@@ -291,6 +299,8 @@ class _SelectedStaticActions:
             result = "unconfirmed"
         except FileExistsError:
             result = "exists"
+        except ProductSiteImportUnconfirmed:
+            result = "unconfirmed"
         except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
             result = "failed"
         _event(output, commands[command], request_id=request_id, status=result, **fields)
@@ -1929,7 +1939,7 @@ def serve_from_parent(
                 {"import_site_id": str(import_approval.target_site_id), "import_preview": import_preview}
                 if import_approval is not None and import_preview is not None else {}
             ), **({"selected_static_export": True,
-                    **({"selected_static_import": True} if receipt.primary_site_id is None and runtime_admission is not None else {}),
+                    **({"selected_static_import": True} if selected_static.can_import else {}),
                     **({"selected_static_upgrade":True} if runtime_admission is not None else {})}
                    if selected_static is not None else {}),
                 **({"copy_reader_scope": copy_reader_scope} if copy_reader_scope is not None else {}),

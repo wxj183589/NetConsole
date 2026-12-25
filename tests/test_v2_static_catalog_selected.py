@@ -85,8 +85,20 @@ def session(tmp_path, monkeypatch):
     monkeypatch.setattr(bootstrap,"runtime_mode",lambda:RuntimeMode.SERVER)
     monkeypatch.setattr(bootstrap,"_write_marker_handle",lambda *_a:None)
     ready={"active":True}
+    runtime = SimpleNamespace(
+        static_receipt=receipt, _selection=SimpleNamespace(location=SimpleNamespace(directory=operator / "control")),
+    )
+    # Exercise the selected-file checks with an enrolled action. Use the
+    # isolated stopped-site constructor as the fixture's publish callback.
+    def publish_fixture(site_runtime, *, raw, site_id):
+        assert site_runtime is runtime and site_id == candidate_id and raw == incoming
+        candidate = bootstrap.IntegerPersistentBootstrapPin(volume_id, root_file_id, str(site_id), sha256(raw).hexdigest())
+        plan = bootstrap.IntegerPersistentAddSitePin(primary, candidate, receipt.ready_marker_sha256)
+        return bootstrap.IntegerPersistentAddSiteOperator(root, plan, raw).construct()
+
+    monkeypatch.setattr("netconsole.backend.v2_persistent_catalog_child.import_new_product_site", publish_fixture)
     actions=_SelectedStaticActions(operator=operator,receipt=receipt,capture=lambda:original,
-                                   verify_owner=lambda:ready["active"])
+                                   verify_owner=lambda:ready["active"],runtime=runtime)
     def command(kind,**args):
         output=StringIO()
         req={"command":kind,"request_id":"1"*32,"site_id":str(primary_id),"launch_id":"2"*32}|args
@@ -129,11 +141,33 @@ def test_selected_import_rejects_changed_file_identity_or_unenrolled_session(ses
     os.replace(replacement,incoming)  # Same bytes, different native file ID.
     assert session.command("import-selected-static",preview_id=review["preview_id"])["status"]=="failed"
     review=session.command("preview-selected-static",path=str(incoming))
+    assert session.command("import-selected-static",preview_id=review["preview_id"],launch_id="3"*32)["status"]=="failed"
+    review=session.command("preview-selected-static",path=str(incoming))
     session.ready["active"]=False
     assert session.command("import-selected-static",preview_id=review["preview_id"])["status"]=="failed"
     assert session.command("export-selected-static",path=str(session.folder/"No.json"))["status"]=="failed"
     assert not (session.root/str(session.candidate)).exists()
     assert not list(session.operator.iterdir())
+
+
+@pytest.mark.parametrize("revoke", ["runtime_missing", "secondary_site"])
+def test_selected_static_import_needs_primary_runtime_even_with_prior_preview(session, revoke):
+    from dataclasses import replace
+
+    incoming = session.folder / "Selected.json"
+    incoming.write_bytes(session.incoming)
+    review = session.command("preview-selected-static", path=str(incoming))
+    assert review["status"] == "preview"
+    if revoke == "runtime_missing":
+        session.actions.runtime = None
+    else:
+        session.actions.receipt = replace(session.receipt, primary_site_id=1)
+    assert session.actions.can_import is False
+    assert session.command("import-selected-static", preview_id=review["preview_id"])["status"] == "failed"
+    assert session.command("preview-selected-static", path=str(incoming))["status"] == "failed"
+    assert not (session.root / str(session.candidate)).exists()
+    assert incoming.read_bytes() == session.incoming
+    assert session.command("export-selected-static", path=str(session.folder / "Export.json"))["status"] == "saved"
 
 
 @pytest.mark.parametrize("drift",["same-site-unenrolled","owner-stopped","revision-changed"])

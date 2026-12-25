@@ -8,6 +8,7 @@ from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 import json
 import re
+import sqlite3
 
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import (
     IntegerPersistentAddSiteOperator, IntegerPersistentAddSitePin,
@@ -25,6 +26,18 @@ from netconsole.storage.v2_catalog_operator_receipt import (
 from netconsole.storage.v2_operator_evidence_profile import _create_native_directory
 
 _LIMIT=16*1024
+
+
+class ProductSiteImportUnconfirmed(RuntimeError):
+    """The selected import may have changed protected site data or evidence."""
+
+
+@contextmanager
+def _confirm_site_import_publication():
+    try:
+        yield
+    except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError) as exc:
+        raise ProductSiteImportUnconfirmed("selected Static import publication not confirmed") from exc
 
 
 def _canonical(value):
@@ -331,7 +344,8 @@ def _create_product_site(runtime,name,*,incoming=None):
         raise PermissionError("fixed protected operator required")
     with runtime.hold_site(exclusive=True) as (_recovery_site,_root,_held), _protected_profile(operator) as authority:
         _recover_pending_site_creations(authority, primary, operator)
-    with runtime.hold_site(exclusive=True) as (_site,_root,_held), _protected_profile(operator) as authority, hold_other_site_labels(runtime,name):
+    with (ExitStack() as publication, runtime.hold_site(exclusive=True) as (_site,_root,_held),
+          _protected_profile(operator) as authority, hold_other_site_labels(runtime,name)):
         from contextlib import closing
         with closing(_site._open("static")) as db:
             if db.execute("SELECT display_name FROM site_profile").fetchone()==(name,):
@@ -394,6 +408,10 @@ def _create_product_site(runtime,name,*,incoming=None):
         forbidden={authority.file_id,primary.root_file_id,selection.location.file_id}
         # Persist monotonic allocation before DATA or CONTROL creation, then
         # keep a per-site intent until the exact roster and receipt read back.
+        # Treat failure from the first protected write through owner release as
+        # uncertain for imports. Keep preflight conflicts and the create API unchanged.
+        if incoming is not None:
+            publication.enter_context(_confirm_site_import_publication())
         _write_verified(authority,high_path,_canonical({"kind":"netconsole-v2-site-create-highwater",
             "schema":1,**scope,"last_site_id":encode_id(site_id)}),forbidden,existing=prior_high)
         pending=operator/f"site-create-pending-{site_id}.json"

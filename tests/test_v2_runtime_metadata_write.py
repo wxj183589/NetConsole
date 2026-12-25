@@ -225,6 +225,8 @@ def test_exact_organization_rename_uses_enrolled_native_guard_and_successor(admi
 
 def test_primary_metadata_successor_chain_preserves_additive_original_anchor(admitted, monkeypatch):
     """Primary actual mutation + independently anchored secondary data; no rebase writes."""
+    from contextlib import closing
+
     owner = admitted.owner
     old = owner.static_receipt
     # Build an independently initialized secondary in staging; its original
@@ -269,8 +271,11 @@ def test_primary_metadata_successor_chain_preserves_additive_original_anchor(adm
     assert proof.current_marker_sha256==current.ready_marker_sha256
     enrollment=primary_anchor.enrollment_for_receipt(secondary,verified_primary_anchor=proof)
     with repo_catalog.open_pinned_catalog_scope(enrollment) as site:
-        with site._open("static") as db:
+        # sqlite3.Connection's context manager leaves the file open on Windows.
+        # Release this test-owned handle before simulating a directory replacement.
+        with closing(site._open("static")) as db:
             assert db.execute("SELECT device_id,name FROM devices").fetchall()==[(second_device,"second")]
+    assert not any(admitted.locks.values())
     assert {p.relative_to(destination):p.read_bytes() for p in destination.rglob("*") if p.is_file()}==before
     edge=admitted.control/f"primary-static-successor-{old.ready_marker_sha256}.json"
     original=edge.read_bytes()
@@ -331,6 +336,7 @@ def test_primary_metadata_successor_chain_preserves_additive_original_anchor(adm
         with primary_anchor.hold_primary_dependents(admitted.selection,current):
             destination.rename(detached)
             shutil.copytree(detached,destination)
+    assert not any(admitted.locks.values())
     shutil.rmtree(destination)
     detached.rename(destination)
     destination.rename(detached)
@@ -1244,7 +1250,8 @@ def test_organization_retirement_rejects_existing_engineering_and_unverified_his
     assert list(admitted.control.glob("organization-retirement-before-*.sqlite3"))
 
 
-def test_enrolled_primary_product_new_sites_allocate_persisted_ids_and_cold_read(admitted,monkeypatch):
+@pytest.mark.parametrize("receipt_error", [OSError, FileExistsError])
+def test_enrolled_primary_product_new_sites_allocate_persisted_ids_and_cold_read(admitted,monkeypatch,receipt_error):
     from netconsole.backend import v2_product_site_create as creation
     from netconsole.application.rail_transit import v2_integer_persistent_bootstrap as bootstrap
     from netconsole.storage import v2_persistent_bootstrap as storage_bootstrap
@@ -1373,9 +1380,33 @@ def test_enrolled_primary_product_new_sites_allocate_persisted_ids_and_cold_read
         assert (admitted.root/"22").exists() and (operator/"catalog-control-22").exists()
         assert (operator/"catalog-site-roster.json").read_bytes()!=old_roster
         assert not (operator/"site-create-roster-22.part").exists()
+        roster_before_import=(operator/"catalog-site-roster.json").read_bytes()
+        interrupted_path=download/"interrupted.json"
+        interrupted_bytes=creation._snapshot(24,"Imported with lost readback")
+        interrupted_path.write_bytes(interrupted_bytes)
+        preview=action("preview-selected-static",path=str(interrupted_path))
+        assert preview["status"]=="preview"
+        original=creation._replace_roster_file
+        def lose_roster_readback(staging,target):
+            original(staging,target)
+            raise receipt_error("injected loss after atomic roster replacement")
+        with monkeypatch.context() as fault:
+            fault.setattr(creation,"_replace_roster_file",lose_roster_readback)
+            result=action("import-selected-static",preview_id=preview["preview_id"])
+        assert json.loads((operator/"site-create-pending-24.json").read_bytes())["state"]=="PENDING"
+        assert writer._static_snapshot(foundation.PersistentIntegerSite(admitted.root,24))==interrupted_bytes
+        assert (operator/"catalog-site-roster.json").read_bytes()!=roster_before_import
+        assert result["status"]=="unconfirmed"
+        assert action("import-selected-static",preview_id=preview["preview_id"])["status"]=="failed"
+        assert action("preview-selected-static",path=str(interrupted_path))["status"]=="exists"
+        assert interrupted_path.read_bytes()==interrupted_bytes
+        resumed=client.post(path,params=params,headers=headers,json={"display_name":"Next after import","confirmed":True})
+        assert resumed.status_code==200 and resumed.json()["created_site_id"]==25
+        assert json.loads((operator/"site-create-pending-24.json").read_bytes())["state"]=="COMMITTED"
+        assert writer._static_snapshot(foundation.PersistentIntegerSite(admitted.root,24))==interrupted_bytes
     assert all(p.read_bytes()==raw for p,raw in before.items())
-    assert json.loads((operator/"site-create-highwater.json").read_bytes())["last_site_id"]==23
-    assert set(controls.read_fixed_catalog_roster(operator,8))=={9,10,20,21,22,23}
+    assert json.loads((operator/"site-create-highwater.json").read_bytes())["last_site_id"]==25
+    assert set(controls.read_fixed_catalog_roster(operator,8))=={9,10,20,21,22,23,24,25}
     from netconsole.backend import v2_product_native_launch as native, v2_product_launch_rotation as rotation
     for module in (native,rotation):
         monkeypatch.setattr(module,"_protected_profile",profile)

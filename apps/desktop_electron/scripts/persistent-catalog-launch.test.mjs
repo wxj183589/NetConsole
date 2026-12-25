@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { mkdtemp, writeFile, unlink, rmdir } from 'node:fs/promises'
 import { createServer } from 'node:http'
-import { spawn } from 'node:child_process'
+import childProcess, { spawn } from 'node:child_process'
+import { syncBuiltinESMExports } from 'node:module'
+import { PassThrough } from 'node:stream'
 import { EventEmitter, once } from 'node:events'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -76,6 +78,58 @@ test('readiness requires existing session header, no-store, exact persistent sco
     await assert.rejects(confirmCatalogReadiness({ ...config, port }), /scope mismatch/)
   } finally { await new Promise(resolve => server.close(resolve)) }
 })
+
+test('selected Static import accepts an uncertain receipt and reports child exit without a receipt', async context => {
+  const child = new EventEmitter()
+  child.stdin = new EventEmitter()
+  child.stdout = new PassThrough()
+  const commands = []
+  const emit = message => child.stdout.write(JSON.stringify(message) + '\n')
+  const server = createServer((req, res) => {
+    const first = commands[0]
+    assert.equal(req.headers['x-netconsole-session'], first.session_token)
+    res.setHeader('Cache-Control', 'no-store')
+    res.end(JSON.stringify({ model: 'netconsole-v2-integer', schema_version: 1, status: 'ready',
+      profile: 'persistent-readonly', site_id: '8', launch_id: first.launch_id }))
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  child.stdin.write = line => {
+    const command = JSON.parse(line)
+    commands.push(command)
+    if (commands.length === 1) emit({ event: 'listening', port: server.address().port, site_id: '8',
+      site_choices: ['8'], requested_launch_id: command.launch_id, launch_id: command.launch_id,
+      selected_static_export: true, selected_static_import: true })
+  }
+  child.stdin.end = () => child.emit('close', 1, null)
+
+  const mockedSpawn = context.mock.method(childProcess, 'spawn', () => child)
+  syncBuiltinESMExports()
+  try {
+    const owned = await launchApprovedCatalog({ operatorDirectory: resolve('NetConsole-V2-Operator'),
+      pythonExecutable: process.execPath, backendSourceRoot: resolve('.') }, { surface: 'product' })
+    for (const status of ['imported', 'exists', 'failed', 'unconfirmed']) {
+      const receipt = owned.importSelectedStatic('b'.repeat(32))
+      const command = commands.at(-1)
+      assert.equal(command.command, 'import-selected-static')
+      assert.equal(command.preview_id, 'b'.repeat(32))
+      emit({ event: 'static-selected-import', request_id: command.request_id, status })
+      assert.equal(await Promise.race([receipt, owned.getBackendStatus()]), status)
+    }
+    assert.equal((await owned.getBackendStatus()).state, 'ready')
+    const lost = owned.importSelectedStatic('c'.repeat(32))
+    assert.equal(commands.at(-1).preview_id, 'c'.repeat(32))
+    child.emit('exit', 1, null)
+    child.emit('close', 1, null)
+    assert.equal(await lost, 'unconfirmed')
+    assert.equal((await owned.getBackendStatus()).state, 'failed')
+  } finally {
+    mockedSpawn.mock.restore()
+    syncBuiltinESMExports()
+    child.stdout.end()
+    await new Promise(resolve => server.close(resolve))
+  }
+})
+
 
 test('Catalog host handoff rejects uncontracted collection capabilities without echoing paths or credentials', () => {
   const operatorDirectory = 'C:\\private\\NetConsole-V2-Operator'
