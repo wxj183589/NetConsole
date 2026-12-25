@@ -1141,9 +1141,10 @@ async function loadNativeOptical(after?: string): Promise<void> {
 async function recoverNativeFitApOptical() {
   const recovery=getPlatformAdapter().recoverV2NativeCollection
   const row=nativeDetailRow.value, addressId=nativeOpticalAddress.value, key=nativeScopeKey.value
+  const revision = nativeRevision
   if(!recovery||!row||!addressId||!key||nativeCollectionBusy.value||nativeBatchBusy.value||nativeBatchUnconfirmed.value) return
   const deviceId=tracksideApId(row.fit_ap_id)
-  const current=()=>pageActive.value&&nativeDetailVisible.value&&key===nativeScopeKey.value
+  const current=()=>revision===nativeRevision&&pageActive.value&&nativeDetailVisible.value&&key===nativeScopeKey.value
     &&String(nativeDetailRow.value?.fit_ap_id)===deviceId&&nativeOpticalAddress.value===addressId
   nativeCollectionBusy.value=true
   try {
@@ -1156,16 +1157,17 @@ async function recoverNativeFitApOptical() {
       await loadNativeOptical()
     }else nativeCollectionError.value='没有可核实的待排空原任务，或原资源关闭仍未确认。'
   }catch{if(current()) nativeCollectionError.value='原任务排空未能确认，请勿重复采集。'}
-  finally{nativeCollectionBusy.value=false}
+  finally{if(revision===nativeRevision) nativeCollectionBusy.value=false}
 }
 async function collectNativeFitApOptical(): Promise<void> {
   const row = nativeDetailRow.value
   const key = nativeScopeKey.value
+  const revision = nativeRevision
   const addressId = nativeOpticalAddress.value
   if (nativeCollectionBusy.value || nativeOpticalReviewBusy.value || !key || !row || !addressId || !nativeDetail.value
     || !nativeOpticalAddresses.value.some(address => String(address.address_id) === addressId)
     || nativeDetail.value.controller_id === null || String(nativeDetail.value.controller_id) !== String(row.ac_id)) return
-  const isCurrent = () => key === nativeScopeKey.value && pageActive.value && nativeDetailVisible.value
+  const isCurrent = () => revision === nativeRevision && key === nativeScopeKey.value && pageActive.value && nativeDetailVisible.value
     && String(nativeDetailRow.value?.fit_ap_id) === String(row.fit_ap_id) && nativeOpticalAddress.value === addressId
   const deviceId = String(row.fit_ap_id)
   if (!canRequestV2NativeCollection('fit-ap', deviceId, addressId)) {
@@ -1198,16 +1200,17 @@ async function collectNativeFitApOptical(): Promise<void> {
       nativeCollectionError.value = cause instanceof Error ? cause.message : 'AP 光衰采集失败。'
     }
   } finally {
-    nativeCollectionBusy.value = false
+    if (revision === nativeRevision) nativeCollectionBusy.value = false
   }
 }
 async function collectNativeSwitchLldp(): Promise<void> {
   const row = nativeDetailRow.value
   const key = nativeScopeKey.value
+  const revision = nativeRevision
   if (nativeCollectionBusy.value || nativeOpticalReviewBusy.value || !key || !row || row.switch_device_id == null || row.switch_address_id == null) return
   const deviceId = String(row.switch_device_id)
   const addressId = String(row.switch_address_id)
-  const isCurrent = () => key === nativeScopeKey.value && pageActive.value && nativeDetailVisible.value
+  const isCurrent = () => revision === nativeRevision && key === nativeScopeKey.value && pageActive.value && nativeDetailVisible.value
     && String(nativeDetailRow.value?.switch_device_id) === deviceId && String(nativeDetailRow.value?.switch_address_id) === addressId
   if (!canRequestV2NativeCollection('switch-lldp', deviceId, addressId)) {
     nativeCollectionError.value = '当前交换机/地址不在已批准的一次采集范围内。'
@@ -1227,18 +1230,19 @@ async function collectNativeSwitchLldp(): Promise<void> {
   } catch (cause) {
     if (isCurrent()) nativeCollectionError.value = cause instanceof Error ? cause.message : '交换机 LLDP 采集失败。'
   } finally {
-    nativeCollectionBusy.value = false
+    if (revision === nativeRevision) nativeCollectionBusy.value = false
   }
 }
 async function collectNativeSwitchPort(): Promise<void> {
   const row = nativeDetailRow.value
   const key = nativeScopeKey.value
+  const revision = nativeRevision
   const detailGeneration = nativeDetailGeneration
   if (nativeCollectionBusy.value || nativeOpticalReviewBusy.value || !key || !pageActive.value || !nativeDetailVisible.value
     || row?.switch_device_id == null || row.switch_address_id == null) return
   const deviceId = tracksideApId(row.switch_device_id)
   const addressId = tracksideApId(row.switch_address_id)
-  const isCurrent = () => key === nativeScopeKey.value && pageActive.value && nativeDetailVisible.value
+  const isCurrent = () => revision === nativeRevision && key === nativeScopeKey.value && pageActive.value && nativeDetailVisible.value
     && detailGeneration === nativeDetailGeneration
     && String(nativeDetailRow.value?.switch_device_id) === deviceId
     && String(nativeDetailRow.value?.switch_address_id) === addressId
@@ -1259,7 +1263,7 @@ async function collectNativeSwitchPort(): Promise<void> {
   } catch (cause) {
     if (isCurrent()) nativeCollectionError.value = cause instanceof Error ? cause.message : '交换机端口采集失败。'
   } finally {
-    nativeCollectionBusy.value = false
+    if (revision === nativeRevision) nativeCollectionBusy.value = false
   }
 }
 async function readNativeDetail(preferredAddress = ''): Promise<void> {
