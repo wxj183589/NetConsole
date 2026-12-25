@@ -245,8 +245,12 @@ it('reads reconciled peer MR history in the selected visible window and verifies
     await flushPromises()
     const vm=wrapper.vm as unknown as {nativeDevice:string;nativeAddress:string}
     vm.nativeDevice='21';await flushPromises();vm.nativeAddress='23';await flushPromises()
-    await wrapper.get('[data-testid="imported-mr-mesh-history"]').trigger('click');await flushPromises()
+    const returnedTasks = wrapper.get('[data-testid="imported-mr-mesh-history"]')
+    expect(returnedTasks.text()).toContain('按源端任务终结时间')
+    await returnedTasks.trigger('click');await flushPromises()
     expect(wrapper.text()).toContain('其他电脑回传 MR 事实与原始证据已核对')
+    expect(wrapper.text()).toContain('此列表按源端任务终结时间筛选。按原始接收时间回放请使用“回传选定接收时间窗观测”。')
+    expect(wrapper.text()).toContain(`源端任务终结时间（Unix 纳秒） ${row.observed_at_ns}`)
     expect(wrapper.get('[data-testid="native-mr-mesh-history-source"]').text()).toContain('其他电脑回传（MACHINE_RETURN_RECONCILED）')
     expect(wrapper.text()).toContain('Task ID：9007199254740993')
     expect(wrapper.get('[data-testid="native-mr-mesh-history-evidence"]').text()).toContain('Session ID：4')
