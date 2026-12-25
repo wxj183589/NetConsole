@@ -202,6 +202,75 @@ it('reads both exact original reports for a reconnect across scan pages and acqu
   }finally{wrapper.unmount()}
 })
 
+it('continues a reconnect at the adjacent receive-window boundary and opens each Raw in its original window',async()=>{
+  const sha=hex(await crypto.subtle.digest('SHA-256',rawBytes))
+  const following={...target,from:target.before,before:'2026-12-24T02:00:00.000Z'}
+  const followingBefore=String(BigInt(Date.parse(following.before))*1_000_000n)
+  const down={...row(sha),received_ns:String(BigInt(before)-1n),reported_event_type:'MESH_LINKDOWN',event_kind:'LINK_DOWN'} as const
+  const up={...row(sha),received_ns:before,task_id:41,task_session_id:42,sequence:36,reported_event_type:'MESH_LINKUP',event_kind:'LINK_UP'} as const
+  m.api.mockResolvedValueOnce({...header,items:[],scanned_count:32,has_more:true,
+    next_cursor:{received_ns:received,session_id:3,raw_stream_id:4,sequence:33}})
+    .mockResolvedValueOnce({...header,items:[down],scanned_count:1,has_more:false,next_cursor:null})
+    .mockRejectedValueOnce(new Error('新窗口暂不可读'))
+    .mockResolvedValueOnce({...header,received_from_ns:before,received_before_ns:followingBefore,
+      items:[{...up,source_id:99,sequence:35},up],scanned_count:2,has_more:false,next_cursor:null})
+  const fetchRaw=vi.fn(async(input:RequestInfo|URL)=>{
+    const q=new URL(String(input)).searchParams,isDown=q.get('raw_task_id')==='31'
+    expect(q.get('received_from_ns')).toBe(isDown?from:before)
+    expect(q.get('received_before_ns')).toBe(isDown?before:followingBefore)
+    expect(q.get('after_sequence')).toBe(isDown?'33':null)
+    expect(q.get('raw_task_session_id')).toBe(isDown?'32':'42')
+    expect(q.get('raw_sequence')).toBe(isDown?'34':'36')
+    return new Response(rawBytes,{headers:{'cache-control':'no-store','content-type':'application/octet-stream',
+      'x-netconsole-raw-payload-sha256':sha,'x-netconsole-raw-receipt-sha256':'b'.repeat(64)}})
+  })
+  vi.stubGlobal('fetch',fetchRaw)
+  const wrapper=shallowMount(NativeApConnectionEvidence,{props:{target},global:{stubs}})
+  const evidence=()=>wrapper.get('[data-testid="ap-reconnect-evidence"]')
+  const read=()=>wrapper.get('[data-testid="ap-connection-read"]').trigger('click')
+  try{
+    await read();await flushPromises()
+    await wrapper.get('[data-testid="ap-connection-next"]').trigger('click');await flushPromises()
+    await wrapper.get('[data-testid="ap-reconnect-find"]').trigger('click')
+    await wrapper.setProps({target:following})
+    expect(evidence().text()).toContain('设备报告链路断开')
+    expect(wrapper.find('[data-testid="ap-connection-row"]').exists()).toBe(false)
+    await read();await flushPromises()
+    expect(wrapper.text()).toContain('新窗口暂不可读')
+    expect(evidence().text()).not.toContain('两条报告的接收时间差')
+    await read();await flushPromises()
+    expect(evidence().text()).toContain('0.000000001 s')
+    const endpoints=evidence().findAll('[data-testid="ap-reconnect-raw"]')
+    expect(endpoints).toHaveLength(2)
+    for(let i=0;i<endpoints.length;i++){
+      await endpoints[i]!.trigger('click')
+      await vi.waitFor(()=>expect(evidence().get('pre').text()).toContain('original'))
+      expect(fetchRaw).toHaveBeenCalledTimes(i+1)
+    }
+  }finally{wrapper.unmount()}
+})
+
+it.each([
+  ['gap',{from:'2026-12-24T01:01:00.000Z'},false],
+  ['overlap',{from:'2026-12-24T00:59:00.000Z'},false],
+  ['different address',{addressId:'23'},false],
+  ['different MR',{deviceId:'12'},false],
+  ['different catalog role',{role:'PRIMARY'},false],
+  ['incomplete old window',{},true],
+] as const)('clears reconnect evidence before starting a %s query',async(_label,change,more)=>{
+  const down={...row('a'.repeat(64)),reported_event_type:'MESH_LINKDOWN',event_kind:'LINK_DOWN'} as const
+  m.api.mockResolvedValue({...header,items:[down],scanned_count:more?32:1,has_more:more,
+    next_cursor:more?{received_ns:received,session_id:3,raw_stream_id:4,sequence:34}:null})
+  const wrapper=shallowMount(NativeApConnectionEvidence,{props:{target},global:{stubs}})
+  try{
+    await wrapper.get('[data-testid="ap-connection-read"]').trigger('click');await flushPromises()
+    await wrapper.get('[data-testid="ap-reconnect-find"]').trigger('click')
+    expect(wrapper.find('[data-testid="ap-reconnect-evidence"]').exists()).toBe(true)
+    await wrapper.setProps({target:{...target,from:target.before,before:'2026-12-24T02:00:00.000Z',...change}})
+    expect(wrapper.find('[data-testid="ap-reconnect-evidence"]').exists()).toBe(false)
+  }finally{wrapper.unmount()}
+})
+
 it.each(['equal receive time','partial endpoint','second disconnect'] as const)('withholds a reconnect interval after %s',async(kind)=>{
   const sha='a'.repeat(64)
   const down={...row(sha),reported_event_type:'MESH_LINKDOWN',event_kind:'LINK_DOWN'} as const

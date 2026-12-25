@@ -21,7 +21,7 @@ const visibleRows=computed(()=>{
   return current.filter(row=>(macField.value==='PEER'?[row.peer_mac,row.previous_peer_mac]:
     [row.peer_radio_mac,row.previous_peer_radio_mac]).some(value=>nativeWmeshMac(value)===mac))
 })
-interface LocatedEvent {row:ApConnectionEvent;after?:ApConnectionCursor}
+interface LocatedEvent {row:ApConnectionEvent;target:MrHistoryTarget;after?:ApConnectionCursor}
 const reconnect=shallowRef<{start:LocatedEvent;end?:LocatedEvent;ambiguous?:true}|null>(null)
 const reconnectEndpoints=computed(()=>{
   const pair=reconnect.value
@@ -38,19 +38,20 @@ const reconnectSeconds=computed(()=>{
 const raw=shallowRef<{key:string;text:string;base64:string;length:number;evidence?:LocatedEvent}|null>(null)
 let request:AbortController|undefined,rawRequest:AbortController|undefined,epoch=0
 let starts:Array<ApConnectionCursor|undefined>=[undefined]
-const scopeKey=()=>JSON.stringify(props.target)
+const identityKey=(target:MrHistoryTarget)=>JSON.stringify([target.siteId,target.launchId,target.deviceId,target.addressId,target.role])
+const scopeKey=(target=props.target)=>JSON.stringify([identityKey(target),target.from,target.before])
 const rowKey=(row:ApConnectionEvent)=>[row.raw_session_id,row.raw_stream_id,row.sequence].join('/')
 const labels={LINK_UP:'设备报告链路建立',LINK_DOWN:'设备报告链路断开',ACTIVE_LINK_SWITCH:'设备报告主链路切换'}
 const reported={MESH_LINKUP:'链路建立原文',MESH_LINKDOWN:'链路断开原文',MESH_ACTIVELINK_SWITCH:'主链路切换原文'}
 function clearRaw(){
   rawRequest?.abort();rawRequest=undefined;raw.value=null;rawLoading.value=false;rawError.value='';copyStatus.value=''
 }
-function reset(){
+function reset(keepReconnect=false){
   ++epoch;request?.abort();request=undefined;clearRaw()
-  reconnect.value=null
+  if(!keepReconnect)reconnect.value=null
   rows.value=null;page.value=1;scanned.value=0;next.value=null;starts=[undefined];loading.value=false;error.value=''
 }
-function scanReconnect(items:readonly ApConnectionEvent[],after?:ApConnectionCursor){
+function scanReconnect(items:readonly ApConnectionEvent[],target:MrHistoryTarget,after?:ApConnectionCursor){
   const search=reconnect.value
   if(!search||search.end||search.ambiguous)return
   const start=search.start.row,peer=nativeWmeshMac(start.peer_mac)
@@ -62,30 +63,31 @@ function scanReconnect(items:readonly ApConnectionEvent[],after?:ApConnectionCur
   })
   if(!match)return
   reconnect.value=match.event_kind==='LINK_UP'&&nativeWmeshMac(match.peer_mac)===peer&&BigInt(match.received_ns)>BigInt(start.received_ns)
-    ?{...search,end:{row:match,after}}:{...search,ambiguous:true}
+    ?{...search,end:{row:match,target,after}}:{...search,ambiguous:true}
 }
 function findReconnect(row:ApConnectionEvent){
   const current=rows.value
   if(loading.value||!current||!visibleRows.value.includes(row)||row.event_kind!=='LINK_DOWN'||!nativeWmeshMac(row.peer_mac))return
   clearRaw()
-  const after=starts[page.value-1]
-  reconnect.value={start:{row,after}}
-  scanReconnect(current.slice(current.indexOf(row)+1),after)
+  const after=starts[page.value-1],target={...props.target}
+  reconnect.value={start:{row,target,after}}
+  scanReconnect(current.slice(current.indexOf(row)+1),target,after)
 }
 async function load(direction:'first'|'next'|'previous'='first'){
   if(loading.value||direction==='next'&&!next.value||direction==='previous'&&page.value===1)return
   const index=direction==='first'?0:direction==='next'?page.value:page.value-2
   const cursor=direction==='next'?next.value!:direction==='previous'?starts[index]:undefined
-  if(direction==='first')reset()
+  const continuing=direction==='first'&&rows.value===null&&reconnect.value!==null
+  if(direction==='first')reset(continuing)
   else clearRaw()
-  const k=scopeKey(),current=epoch,controller=request=new AbortController()
+  const target={...props.target},k=scopeKey(target),current=epoch,controller=request=new AbortController()
   loading.value=true;error.value=''
   try{
-    const result=await readApConnectionEvents(props.target,{after:cursor,signal:controller.signal})
+    const result=await readApConnectionEvents(target,{after:cursor,signal:controller.signal})
     if(current!==epoch||scopeKey()!==k||request!==controller||controller.signal.aborted)return
     rows.value=result.items;page.value=index+1;scanned.value=result.scanned_count;next.value=result.next_cursor
     starts[index]=cursor;starts.splice(index+1)
-    if(direction==='next')scanReconnect(result.items,cursor)
+    if(direction==='next'||continuing)scanReconnect(result.items,target,cursor)
     if(direction==='previous')reconnect.value=null
   }catch(cause){
     if(current===epoch&&scopeKey()===k&&request===controller&&!controller.signal.aborted)
@@ -99,7 +101,7 @@ async function readRaw(row:ApConnectionEvent,evidence?:LocatedEvent){
   const controller=rawRequest=new AbortController()
   rawLoading.value=true
   try{
-    const bytes=await readApConnectionRaw(props.target,row,{after:evidence?evidence.after:starts[page.value-1],signal:controller.signal})
+    const bytes=await readApConnectionRaw(evidence?.target??props.target,row,{after:evidence?evidence.after:starts[page.value-1],signal:controller.signal})
     if(current!==epoch||scopeKey()!==k||rawRequest!==controller||controller.signal.aborted||rows.value!==selectedRows)return
     let binary=''
     for(let offset=0;offset<bytes.length;offset+=8192)binary+=String.fromCharCode(...bytes.subarray(offset,offset+8192))
@@ -118,7 +120,14 @@ async function copyRaw(row:ApConnectionEvent){
     if(raw.value===value&&scopeKey()===k)copyStatus.value=result.success?'已复制完整已核证原始报文 Base64。':'复制失败'
   }catch{if(raw.value===value&&scopeKey()===k)copyStatus.value='复制失败'}
 }
-watch(scopeKey,reset,{flush:'sync'})
+watch(()=>({...props.target}),(current,previous)=>{
+  if(scopeKey(current)===scopeKey(previous))return
+  const search=reconnect.value
+  // Continue only when every indexed row in the preceding receive window was scanned.
+  const adjacent=!!search&&!search.end&&!search.ambiguous&&rows.value!==null&&next.value===null&&!loading.value
+    &&identityKey(current)===identityKey(previous)&&current.from===previous.before
+  reset(adjacent)
+},{flush:'sync'})
 watch([()=>props.target.siteId,()=>props.target.launchId,()=>props.target.deviceId,()=>props.target.addressId,()=>props.target.role],()=>{
   macInput.value='';macField.value='PEER'
 },{flush:'sync'})
@@ -144,50 +153,49 @@ onBeforeUnmount(reset)
     <p v-if="invalidMac" role="alert">{{ t('ground.ap_connection.mac_invalid', '请输入完整 MAC，例如 02:00:00:00:00:B1。') }}</p>
     <p v-if="loading" role="status">正在核证本页已提交日志…</p>
     <p v-if="error" role="alert">{{error}}</p>
-    <template v-if="rows">
-      <p data-testid="ap-connection-coverage" role="status">第 {{page}} 页，已扫描 {{scanned}} 条已提交且已关联日志；本页 {{rows.length}} 条 AP 连接报告。<span v-if="hasMacFilter">{{ t('ground.ap_connection.mac_matches', '本批筛选显示 {count} 条，匹配所选字段的当前或此前端点。').replace('{count}', String(visibleRows.length)) }}</span>{{next?'仍有下一批日志。':'已到所选索引窗口末页。'}}空页不代表未发生事件，或其他原始数据不存在。</p>
-      <article v-if="reconnect" data-testid="ap-reconnect-evidence">
-        <h5>{{ t('ground.ap_connection.reconnect', '断开与重连报告') }} · {{ reconnect.start.row.peer_mac }}</h5>
-        <p v-if="reconnect.ambiguous" role="status">{{ t('ground.ap_connection.reconnect_ambiguous', '后续报告存在重复断开、端点不明或接收时间相同的情况，无法配对。') }}</p>
-        <p v-else-if="!reconnect.end" role="status">{{ next?t('ground.ap_connection.reconnect_next', '已扫描批次未找到匹配的建立报告。请继续读取下一批日志。'):t('ground.ap_connection.reconnect_missing', '已扫描批次未找到匹配的建立报告。') }}</p>
-        <p v-else>{{ t('ground.ap_connection.reconnect_elapsed', '两条报告的接收时间差') }} {{ reconnectSeconds }} s。{{ t('ground.ap_connection.reconnect_coverage', '日志可能缺段，无法据此确认实际断开时长或期间的链路状态。') }}</p>
-        <div v-for="evidence in reconnectEndpoints" :key="rowKey(evidence.row)">
-          <p>{{ labels[evidence.row.event_kind!] }} · {{ wmeshReceivedUtc(evidence.row.received_ns) }} · {{ evidence.row.interface_name || '接口未记载' }}</p>
-          <p>任务 {{ evidence.row.task_id }} / 任务会话 {{ evidence.row.task_session_id }} · Raw 会话 {{ evidence.row.raw_session_id }} / 流 {{ evidence.row.raw_stream_id }} / 序号 {{ evidence.row.sequence }}</p>
-          <el-button data-testid="ap-reconnect-raw" :disabled="loading||rawLoading" @click="readRaw(evidence.row,evidence)">{{ t('ground.ap_connection.reconnect_raw', '读取这条报告的原始报文') }}</el-button>
-          <template v-if="raw?.evidence===evidence">
-            <p role="status">完整原始字节 {{raw.length}} · SHA-256 及收据已核证。以下为 UTF-8 解码预览。</p>
-            <pre class="ap-event-raw">{{raw.text}}</pre>
-            <el-button @click="copyRaw(evidence.row)">复制完整原始字节（Base64）</el-button>
-            <p v-if="copyStatus" role="status">{{ copyStatus }}</p>
-          </template>
-        </div>
-      </article>
-      <article v-for="row in visibleRows" :key="rowKey(row)" data-testid="ap-connection-row">
-        <h5>{{row.event_kind?labels[row.event_kind]:reported[row.reported_event_type]+'（证据不足，不确认事件）'}}</h5>
-        <p>接收时间：{{wmeshReceivedUtc(row.received_ns)}} · 设备原时钟：{{row.reported_time_text||'未记载'}} <span v-if="row.device_time_with_offset">· {{row.device_time_with_offset}}</span></p>
-        <p>当前目录{{row.current_catalog_role==='PRIMARY'?'主用':'备用'}}地址；采集时地址角色未核证。实际来源 {{row.source_ip}}:{{row.source_port}} · {{row.transport}} · {{row.evidence_state}}</p>
-        <p>报告 Peer MAC：{{row.peer_mac||'未记录'}}；此前 Peer MAC：{{row.previous_peer_mac||'未记录'}}<span v-if="row.old_active_link_missing">（设备报告无旧活动链路）</span>。报告 Radio MAC：{{row.peer_radio_mac||'未记录'}}；此前 Radio MAC：{{row.previous_peer_radio_mac||'未记录'}}。AP 身份未确认。</p>
-        <p>报告 RSSI：{{row.reported_rssi??'未记录'}}；此前 RSSI：{{row.previous_reported_rssi??'未记录'}}；原因：{{row.reason_raw||row.reason_code||'未记录'}}</p>
-        <el-button v-if="row.event_kind==='LINK_DOWN'&&nativeWmeshMac(row.peer_mac)" data-testid="ap-reconnect-find" :disabled="loading" @click="findReconnect(row)">{{ t('ground.ap_connection.reconnect_find', '查找重连报告') }}</el-button>
-        <details>
-          <summary>采集来源与原始证据定位</summary>
-          <p>{{row.origin==='NATIVE_CAPTURE'?'本机原生采集':'已有回传记录'}} · {{row.source_catalog_name||'来源名称未登记'}} · 来源 {{row.source_id}} / 代次 {{row.generation_id}}</p>
-          <p>任务 {{row.task_id}} / 任务会话 {{row.task_session_id}} · Raw 会话 {{row.raw_session_id}} / 流 {{row.raw_stream_id}} / 序号 {{row.sequence}}</p>
-          <p>原始位置 {{row.raw_locator}}；报文字节数 {{row.raw_bytes}}</p>
-          <p>报文 SHA-256：{{row.raw_sha256}}；分段收据：{{row.segment_receipt_sha256}}</p>
-          <el-button data-testid="ap-connection-raw-read" :disabled="loading||rawLoading" @click="readRaw(row)">读取此条核证原始报文</el-button>
-          <template v-if="raw?.key===rowKey(row)&&!raw.evidence">
-            <p role="status">完整原始字节 {{raw.length}} · SHA-256 及收据已核证。以下为 UTF-8 解码预览，不替代原始字节。</p>
-            <pre class="ap-event-raw">{{raw.text}}</pre>
-            <el-button data-testid="ap-connection-raw-copy" @click="copyRaw(row)">复制完整原始字节（Base64）</el-button>
-            <p v-if="copyStatus" role="status">{{copyStatus}}</p>
-          </template>
-        </details>
-      </article>
-      <p v-if="rawLoading" role="status">正在重新核证所选原始报文…</p>
-      <p v-if="rawError" role="alert">{{rawError}}</p>
-    </template>
+    <p v-if="rows" data-testid="ap-connection-coverage" role="status">第 {{page}} 页，已扫描 {{scanned}} 条已提交且已关联日志；本页 {{rows.length}} 条 AP 连接报告。<span v-if="hasMacFilter">{{ t('ground.ap_connection.mac_matches', '本批筛选显示 {count} 条，匹配所选字段的当前或此前端点。').replace('{count}', String(visibleRows.length)) }}</span>{{next?'仍有下一批日志。':'已到所选索引窗口末页。'}}空页不代表未发生事件，或其他原始数据不存在。</p>
+    <article v-if="reconnect" data-testid="ap-reconnect-evidence">
+      <h5>{{ t('ground.ap_connection.reconnect', '断开与重连报告') }} · {{ reconnect.start.row.peer_mac }}</h5>
+      <p v-if="reconnect.ambiguous" role="status">{{ t('ground.ap_connection.reconnect_ambiguous', '后续报告存在重复断开、端点不明或接收时间相同的情况，无法配对。') }}</p>
+      <p v-else-if="!rows" role="status">{{ t('ground.ap_connection.reconnect_adjacent', '已保留前一时间窗的断开报告。请查询当前时间窗以继续查找重连。') }}</p>
+      <p v-else-if="!reconnect.end" role="status">{{ next?t('ground.ap_connection.reconnect_next', '已扫描批次未找到匹配的建立报告。请继续读取下一批日志。'):t('ground.ap_connection.reconnect_missing', '已扫描批次未找到匹配的建立报告。') }}</p>
+      <p v-else>{{ t('ground.ap_connection.reconnect_elapsed', '两条报告的接收时间差') }} {{ reconnectSeconds }} s。{{ t('ground.ap_connection.reconnect_coverage', '日志可能缺段，无法据此确认实际断开时长或期间的链路状态。') }}</p>
+      <div v-for="evidence in reconnectEndpoints" :key="rowKey(evidence.row)">
+        <p>{{ labels[evidence.row.event_kind!] }} · {{ wmeshReceivedUtc(evidence.row.received_ns) }} · {{ evidence.row.interface_name || '接口未记载' }}</p>
+        <p>任务 {{ evidence.row.task_id }} / 任务会话 {{ evidence.row.task_session_id }} · Raw 会话 {{ evidence.row.raw_session_id }} / 流 {{ evidence.row.raw_stream_id }} / 序号 {{ evidence.row.sequence }}</p>
+        <el-button data-testid="ap-reconnect-raw" :disabled="loading||rawLoading" @click="readRaw(evidence.row,evidence)">{{ t('ground.ap_connection.reconnect_raw', '读取这条报告的原始报文') }}</el-button>
+        <template v-if="raw?.evidence===evidence">
+          <p role="status">完整原始字节 {{raw.length}} · SHA-256 及收据已核证。以下为 UTF-8 解码预览。</p>
+          <pre class="ap-event-raw">{{raw.text}}</pre>
+          <el-button @click="copyRaw(evidence.row)">复制完整原始字节（Base64）</el-button>
+          <p v-if="copyStatus" role="status">{{ copyStatus }}</p>
+        </template>
+      </div>
+    </article>
+    <article v-for="row in visibleRows" :key="rowKey(row)" data-testid="ap-connection-row">
+      <h5>{{row.event_kind?labels[row.event_kind]:reported[row.reported_event_type]+'（证据不足，不确认事件）'}}</h5>
+      <p>接收时间：{{wmeshReceivedUtc(row.received_ns)}} · 设备原时钟：{{row.reported_time_text||'未记载'}} <span v-if="row.device_time_with_offset">· {{row.device_time_with_offset}}</span></p>
+      <p>当前目录{{row.current_catalog_role==='PRIMARY'?'主用':'备用'}}地址；采集时地址角色未核证。实际来源 {{row.source_ip}}:{{row.source_port}} · {{row.transport}} · {{row.evidence_state}}</p>
+      <p>报告 Peer MAC：{{row.peer_mac||'未记录'}}；此前 Peer MAC：{{row.previous_peer_mac||'未记录'}}<span v-if="row.old_active_link_missing">（设备报告无旧活动链路）</span>。报告 Radio MAC：{{row.peer_radio_mac||'未记录'}}；此前 Radio MAC：{{row.previous_peer_radio_mac||'未记录'}}。AP 身份未确认。</p>
+      <p>报告 RSSI：{{row.reported_rssi??'未记录'}}；此前 RSSI：{{row.previous_reported_rssi??'未记录'}}；原因：{{row.reason_raw||row.reason_code||'未记录'}}</p>
+      <el-button v-if="row.event_kind==='LINK_DOWN'&&nativeWmeshMac(row.peer_mac)" data-testid="ap-reconnect-find" :disabled="loading" @click="findReconnect(row)">{{ t('ground.ap_connection.reconnect_find', '查找重连报告') }}</el-button>
+      <details>
+        <summary>采集来源与原始证据定位</summary>
+        <p>{{row.origin==='NATIVE_CAPTURE'?'本机原生采集':'已有回传记录'}} · {{row.source_catalog_name||'来源名称未登记'}} · 来源 {{row.source_id}} / 代次 {{row.generation_id}}</p>
+        <p>任务 {{row.task_id}} / 任务会话 {{row.task_session_id}} · Raw 会话 {{row.raw_session_id}} / 流 {{row.raw_stream_id}} / 序号 {{row.sequence}}</p>
+        <p>原始位置 {{row.raw_locator}}；报文字节数 {{row.raw_bytes}}</p>
+        <p>报文 SHA-256：{{row.raw_sha256}}；分段收据：{{row.segment_receipt_sha256}}</p>
+        <el-button data-testid="ap-connection-raw-read" :disabled="loading||rawLoading" @click="readRaw(row)">读取此条核证原始报文</el-button>
+        <template v-if="raw?.key===rowKey(row)&&!raw.evidence">
+          <p role="status">完整原始字节 {{raw.length}} · SHA-256 及收据已核证。以下为 UTF-8 解码预览，不替代原始字节。</p>
+          <pre class="ap-event-raw">{{raw.text}}</pre>
+          <el-button data-testid="ap-connection-raw-copy" @click="copyRaw(row)">复制完整原始字节（Base64）</el-button>
+          <p v-if="copyStatus" role="status">{{copyStatus}}</p>
+        </template>
+      </details>
+    </article>
+    <p v-if="rawLoading" role="status">正在重新核证所选原始报文…</p>
+    <p v-if="rawError" role="alert">{{rawError}}</p>
   </section>
 </template>
 <style scoped>
