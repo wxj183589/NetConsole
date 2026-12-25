@@ -538,13 +538,20 @@ def test_formal_collection_history_http_composite_cursor_is_exact_and_closed_sco
         assert client.get(endpoint, params=scope).status_code == 401
         response = client.get(endpoint, params=scope, headers=headers)
         assert response.status_code == 200
-        first = response.json()["items"]
+        payload = response.json()
+        first = payload["items"]
         assert [str(item["task_id"]) for item in first] == tasks[:2]
+        assert payload["next_cursor"] == {
+            "observed_at_ns": first[-1]["observed_at_ns"],
+            "task_id": first[-1]["task_id"],
+        }
         cursor = {**scope, "after_observed_at_ns":first[-1]["observed_at_ns"], "after_task_id":first[-1]["task_id"]}
         response = client.get(endpoint, params=cursor, headers=headers)
         assert response.status_code == 200
-        second = response.json()["items"]
+        payload = response.json()
+        second = payload["items"]
         assert [str(item["task_id"]) for item in second] == [tasks[3], tasks[2]]
+        assert payload["next_cursor"] is None
         cursor = {**scope, "after_observed_at_ns":second[-1]["observed_at_ns"], "after_task_id":second[-1]["task_id"]}
         assert client.get(endpoint, params=cursor, headers=headers).json()["items"] == []
         for changes in ({"after_task_id":tasks[4]}, {"after_task_id":tasks[0],"after_observed_at_ns":"22"},
