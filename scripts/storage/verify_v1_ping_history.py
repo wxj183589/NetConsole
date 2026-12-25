@@ -165,6 +165,110 @@ def read_replay_page(segment: VerifiedSegment, selection: ReplaySelection, *,
     return ReplayPage(items, next_cursor)
 
 
+@dataclass(frozen=True, slots=True)
+class UnboundReplaySelection:
+    """One verified segment and optional half-open ordinal and UTC ranges."""
+
+    source: SegmentSelection
+    target_site: int
+    from_ordinal: int = 1
+    before_ordinal: int | None = None
+    received_from: str | None = None
+    received_before: str | None = None
+    clock: Literal["ALL", "KNOWN", "UNKNOWN"] = "ALL"
+
+    def __post_init__(self):
+        require_id(self.target_site)
+        if type(self.source) is not SegmentSelection or self.clock not in ("ALL", "KNOWN", "UNKNOWN"):
+            raise ValueError("exact historical segment and clock selection required")
+        before = self.source.row_count + 1 if self.before_ordinal is None else self.before_ordinal
+        if (type(self.from_ordinal) is not int or type(before) is not int
+                or not 1 <= self.from_ordinal < before <= self.source.row_count + 1):
+            raise ValueError("nonempty ordinal range inside the pinned segment required")
+        if ((self.received_from is not None or self.received_before is not None)
+                and (type(self.received_from) is not str or type(self.received_before) is not str
+                     or self.clock == "UNKNOWN"
+                     or history_utc_millis(self.received_from) != self.received_from
+                     or history_utc_millis(self.received_before) != self.received_before
+                     or self.received_from >= self.received_before)):
+            raise ValueError("canonical UTC millisecond bounds require a known clock")
+
+
+@dataclass(frozen=True, slots=True)
+class UnboundHistoricalLine:
+    ordinal: int
+    offset: int
+    original_line: bytes = field(repr=False)
+    sequence: int | None
+    recorded_at: str
+    utc: str | None
+    binding_mismatch: str
+
+
+@dataclass(frozen=True, slots=True)
+class UnboundReplayCursor:
+    selection: UnboundReplaySelection
+    static_sha256: str
+    inventory_sha256: str
+    ordinal: int
+
+
+@dataclass(frozen=True, slots=True)
+class UnboundReplayPage:
+    items: tuple[UnboundHistoricalLine, ...] = field(repr=False)
+    next_cursor: UnboundReplayCursor | None
+
+
+def read_unbound_replay_page(segment: VerifiedSegment, selection: UnboundReplaySelection, *,
+                             after: UnboundReplayCursor | None = None, limit: int = 100) -> UnboundReplayPage:
+    """Return original unbound lines offline, in original segment order.
+
+    An unresolved binding and an unknown clock are separate. UTC bounds
+    exclude unknown clocks. An ordinal-only query can retrieve them without
+    assigning any time, address, role or task. No files or databases are opened.
+    """
+    if (type(segment) is not VerifiedSegment or type(selection) is not UnboundReplaySelection
+            or selection.source != segment.selection or selection.target_site != segment.target_site):
+        raise ValueError("unbound replay differs from the verified segment or target site")
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("unbound replay page limit must be between 1 and 100")
+    if after is not None and (type(after) is not UnboundReplayCursor or after.selection != selection
+            or after.static_sha256 != segment.static_sha256 or after.inventory_sha256 != segment.inventory_sha256
+            or type(after.ordinal) is not int):
+        raise ValueError("unbound replay cursor differs from the verified selection")
+
+    before = selection.before_ordinal or len(segment.rows) + 1
+    first = selection.from_ordinal if after is None else after.ordinal
+    if not selection.from_ordinal <= first < before:
+        raise ValueError("unbound replay cursor does not identify a row in the verified selection")
+    rows: list[UnboundHistoricalLine] = []
+    found_cursor = after is None
+    for index in range(first - 1, before - 1):
+        row = segment.rows[index]
+        mismatch = row.mismatch
+        if mismatch is None:
+            continue
+        if ((selection.clock == "KNOWN" and row.utc is None)
+                or (selection.clock == "UNKNOWN" and row.utc is not None)):
+            continue
+        if selection.received_from is not None and selection.received_before is not None and (
+                row.utc is None or not selection.received_from <= row.utc < selection.received_before):
+            continue
+        if not found_cursor:
+            if row.ordinal != first:
+                break
+            found_cursor = True
+            continue
+        if len(rows) == limit:
+            cursor = UnboundReplayCursor(selection, segment.static_sha256, segment.inventory_sha256, rows[-1].ordinal)
+            return UnboundReplayPage(tuple(rows), cursor)
+        rows.append(UnboundHistoricalLine(row.ordinal, row.offset, row.original_line, row.sequence,
+                                          row.recorded_at, row.utc, mismatch))
+    if not found_cursor:
+        raise ValueError("unbound replay cursor does not identify a row in the verified selection")
+    return UnboundReplayPage(tuple(rows), None)
+
+
 def _unique_fields(pairs):
     values = {}
     for key, value in pairs:
