@@ -1,13 +1,21 @@
 // @vitest-environment happy-dom
 import { mount,flushPromises } from '@vue/test-utils'
-import { it,expect,vi } from 'vitest'
+import { afterEach,beforeEach,it,expect,vi } from 'vitest'
+import { clearSiteContext,markSiteContextRollback,markSiteContextSwitching,setActiveSiteContext } from '../../stores/siteContext'
 import FitApControllerRegistration from './FitApControllerRegistration.vue'
 const m=vi.hoisted(()=>({request:vi.fn(),confirm:vi.fn(),scope:{siteId:'8',launchId:'a'.repeat(32)}}))
 vi.mock('../../api/client',()=>({apiRequest:m.request,apiErrorDetail:()=>({status:409,originalMessage:'already has a registered controller'})}))
 vi.mock('../../platform/runtime',()=>({getRuntimeConfig:()=>({hostType:'electron',integerPersistentReadOnly:m.scope})}))
 vi.mock('../../components/feedback/useConfirm',()=>({useConfirm:()=>({confirm:m.confirm})}))
 vi.mock('element-plus',async original=>({...await original<typeof import('element-plus')>(),ElMessage:{success:vi.fn()}}))
-it('selects an explicit actual controller from native AC catalog and commits exact snapshot once',async()=>{
+beforeEach(()=>{
+  m.request.mockReset()
+  m.confirm.mockReset()
+  setActiveSiteContext({siteId:m.scope.siteId,revision:m.scope.launchId,displayName:'旧局点'})
+})
+afterEach(()=>clearSiteContext())
+
+function mountRegistration(){
   const binding={site_id:8,launch_id:m.scope.launchId}
   const detail={...binding,device:{device_id:9,name:'AP',kind:'fit_ap',org_id:2,retired:false},addresses:{items:[],has_more:false,next_cursor:null},ports:{items:[],has_more:false,next_cursor:null},controller_id:null,controller_name:null,fit_aps:{items:[],has_more:false,next_cursor:null}}
   m.confirm.mockResolvedValue(true)
@@ -16,6 +24,11 @@ it('selects an explicit actual controller from native AC catalog and commits exa
     ElButton:{props:['disabled'],template:'<button :disabled="disabled"><slot/></button>'},
     ElSelect:{props:['modelValue'],emits:['update:modelValue'],template:'<select :value="modelValue" @change="$emit(\'update:modelValue\',$event.target.value)"><slot/></select>'},
     ElOption:{props:['label','value','disabled'],template:'<option :value="value" :disabled="disabled">{{label}}</option>'}}}})
+  return w
+}
+
+it('selects an explicit actual controller from native AC catalog and commits exact snapshot once',async()=>{
+  const w=mountRegistration()
   expect(m.request).not.toHaveBeenCalled()
   await w.get('[data-testid="fit-ap-controller-open"]').trigger('click');await flushPromises()
   expect(w.text()).toContain('AC A · Station · 192.0.2.10')
@@ -24,5 +37,47 @@ it('selects an explicit actual controller from native AC catalog and commits exa
   expect(m.request).toHaveBeenCalledWith(expect.stringContaining('/devices/9/fit-ap-controller?'),expect.objectContaining({method:'POST',body:'{"ap_name":"AP","ap_org_id":"2","ac_id":"10","ac_name":"AC A","ac_org_id":"2","ac_primary_address":"192.0.2.10","ac_backup_address":null}'}))
   expect(w.text()).toContain('已登记并独立读回 AC AC A')
   expect(w.emitted('created')).toEqual([['AC A']])
+  w.unmount()
+})
+
+it.each(['switching','rollback'] as const)('invalidates old FIT-AP confirmation with the previous runtime still bound (%s)',async state=>{
+  const w=mountRegistration()
+  await w.get('[data-testid="fit-ap-controller-open"]').trigger('click');await flushPromises()
+  await w.get('[data-testid="fit-ap-controller-select"]').setValue('10')
+  let finishConfirmation!: (confirmed:boolean) => void
+  m.confirm.mockReturnValueOnce(new Promise<boolean>(resolve=>{finishConfirmation=resolve}))
+  await w.get('[data-testid="fit-ap-controller-confirm"]').trigger('click')
+  expect(m.confirm).toHaveBeenCalledOnce()
+
+  markSiteContextSwitching()
+  if(state==='rollback')markSiteContextRollback()
+  finishConfirmation(true)
+  await flushPromises()
+
+  expect(m.request).toHaveBeenCalledTimes(1)
+  expect(w.emitted('created')).toBeUndefined()
+  expect(w.find('[data-testid="fit-ap-controller-select"]').exists()).toBe(false)
+  expect(w.get('[data-testid="fit-ap-controller-open"]').attributes('disabled')!==undefined).toBe(state==='switching')
+  w.unmount()
+})
+
+it('does not dispatch the association when the ready reply arrives after a site switch',async()=>{
+  const w=mountRegistration()
+  await w.get('[data-testid="fit-ap-controller-open"]').trigger('click');await flushPromises()
+  await w.get('[data-testid="fit-ap-controller-select"]').setValue('10')
+  let finishReady!: (value:unknown) => void
+  m.request.mockReturnValueOnce(new Promise(resolve=>{finishReady=resolve}))
+  await w.get('[data-testid="fit-ap-controller-confirm"]').trigger('click');await flushPromises()
+  expect(m.request).toHaveBeenLastCalledWith(expect.stringContaining('/ready'),expect.any(Object))
+
+  markSiteContextSwitching()
+  setActiveSiteContext({siteId:'18',revision:'b'.repeat(32),displayName:'新局点'})
+  finishReady({site_id:8,launch_id:m.scope.launchId,model:'netconsole-v2-integer',schema_version:1,
+    status:'ready',profile:'persistent-readonly',fit_ap_controller_create_enabled:true})
+  await flushPromises()
+
+  expect(m.request).toHaveBeenCalledTimes(2)
+  expect(w.emitted('created')).toBeUndefined()
+  expect(w.get('[data-testid="fit-ap-controller-open"]').attributes('disabled')).toBeDefined()
   w.unmount()
 })
