@@ -60,7 +60,10 @@ def _hold_native_trackside_port_verifier(runtime, site, root):
     with ExitStack() as held:
         try:
             _, _, local, file_id = held.enter_context(hold_profile(runtime))
-            if (local is None or local.state != "COMMITTED" or file_id != runtime._local_profile_id
+            if local is None:
+                if runtime._local_profile_id is not None:
+                    raise ValueError("trackside port source profile disappeared")
+            elif (local.state != "COMMITTED" or file_id != runtime._local_profile_id
                   or not read_local_source_identity(site, local.source_id, local.generation_id, local.name)):
                 raise ValueError("trackside port source profile unavailable")
         except _STATUS_PROOF_ERRORS:
@@ -70,14 +73,13 @@ def _hold_native_trackside_port_verifier(runtime, site, root):
 
         def verify(row):
             device, address, source, generation, stamp, evidence, raw = row
-            if source != local.source_id:
-                return True  # Imported sources retain their own reader contract.
+            native_required = local is not None and source == local.source_id
             identity = row[:6]
             if identity in checked:
                 return checked[identity]
             valid = False
             try:
-                if generation != local.generation_id:
+                if native_required and generation != local.generation_id:
                     return False
                 target = preview_runtime_target(site, device, address)
                 if target.kind != "switch":
@@ -85,7 +87,8 @@ def _hold_native_trackside_port_verifier(runtime, site, root):
                 current = {"status": "observed", "observed_at_ns": str(stamp),
                     "evidence": evidence, "items": list(_read_ports(raw))}
                 _verified_native_port_current(site, root, current, device_id=device, address_id=address,
-                    role=target.role, address=target.address, source=source, generation=generation)
+                    role=target.role, address=target.address, source=source, generation=generation,
+                    native_required=native_required)
                 valid = True
             except _STATUS_PROOF_ERRORS:
                 pass
