@@ -4,7 +4,7 @@ from contextlib import ExitStack, closing
 from dataclasses import replace
 import os
 import sqlite3
-from threading import Event
+from threading import Event, Thread
 import time
 
 import pytest
@@ -187,6 +187,42 @@ def test_unknown_exit_fences_lease_and_tool_pins(monkeypatch, tmp_path, error_ty
     child.status = 1
     assert app.release_after_confirmed_exit()
     assert budget.snapshot().active == 0 and closed_tools == ["released"]
+
+
+def test_native_stop_retry_waits_for_exact_child_and_stop_watcher(monkeypatch, tmp_path):
+    approval, _, _, _, closed_tools = _run_fixture(monkeypatch, tmp_path)
+    child = _Child()
+    child.status = None
+    watcher_done = Event()
+    watcher = Thread(target=watcher_done.wait, daemon=True)
+    unregistered = []
+
+    def fping(**kwargs):
+        kwargs["process_observer"](child)
+        kwargs["persist_timed_output"](_REPLY, _STAMP, 100)
+        raise FpingProcessExitUnconfirmed("simulated watcher delay", stop_watcher=watcher)
+        yield
+
+    monkeypatch.setattr(adapter, "run_fping_v5_json", fping)
+    monkeypatch.setattr(adapter.shutdown_manager, "unregister_process", unregistered.append)
+    budget = ProcessBudget(1)
+    app = IntegerHeartbeatDesktopApplication.from_native_run(approval, process_budget=budget)
+    watcher.start()
+    try:
+        app.start()
+        _wait(lambda: app.state == "FAILED")
+        assert not app.stop()
+        child.status = 1
+        assert not app.stop()
+        assert budget.snapshot().active == 1 and closed_tools == [] and unregistered == []
+    finally:
+        watcher_done.set()
+        watcher.join(2)
+
+    assert app.stop() and app.stop()
+    assert app.state == "FAILED" and app.drained
+    assert budget.snapshot().active == 0 and closed_tools == ["released"] and unregistered == [child]
+    assert [task["outcome"] for task in app.collection_tasks()] == ["OBSERVED", "CANCELLED"]
 
 
 def test_cancelled_or_unknown_before_spawn_is_not_false_release(monkeypatch, tmp_path):
