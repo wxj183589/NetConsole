@@ -16,6 +16,7 @@ from netconsole.application.rail_transit import (
 )
 from netconsole.backend import v2_product_runtime_admission as runtime, v2_product_runtime_heartbeat as runtime_hb
 from netconsole.backend import v2_persistent_catalog as catalog
+from netconsole.backend.v2_product_runtime_heartbeat_batch import ProductHeartbeatBatch
 from netconsole.backend.electron_integer_heartbeat import IntegerHeartbeatDesktopApplication
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.repositories.v2_integer_foundation import _build_integer_site
@@ -24,6 +25,25 @@ from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceip
 from test_v2_persistent_collector_lease import enrolled
 from test_v2_product_heartbeat_approval import _Child
 from test_v2_persistent_heartbeat import _STAMP, seed_runtime_heartbeat_catalog, assert_runtime_heartbeat_counts
+
+
+def test_heartbeat_parked_release_waits_for_task_readback():
+    released = []
+    batch = ProductHeartbeatBatch.__new__(ProductHeartbeatBatch)
+    batch._runtime = SimpleNamespace(enrollment=SimpleNamespace(site_id=9))
+    batch._scheduler = SimpleNamespace(
+        owns_parked_device=lambda key, owner: True,
+        release_parked_device=lambda key, owner: released.append((key, owner)) or True,
+    )
+    batch._owners = {}
+    batch._drained_runs = set()
+    batch._lock = __import__("threading").Lock()
+    batch._record = lambda row, owner: False
+    batch._update = lambda row, **values: row.update(values)
+    row = {"run_id": 17, "reason": "NATIVE_EXIT_UNCONFIRMED"}
+    assert batch._finish_parked((4, 5), object(), row) is False
+    assert released == []
+    assert row == {"run_id": 17, "reason": "TASK_READBACK_UNCONFIRMED", "state": "UNCONFIRMED"}
 
 
 def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False, writable_receipt=False, extra_devices=False, reuse=False):

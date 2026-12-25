@@ -60,7 +60,11 @@ class ProductHeartbeatBatch:
     def _finish_parked(self,key,owner,row):
         device_key=f"{self._runtime.enrollment.site_id}:{key[0]}"
         if not self._scheduler.owns_parked_device(device_key,owner):return False
-        self._read_drained_window(row, owner)
+        if not self._record(row, owner):
+            self._update(row, state="UNCONFIRMED", reason="TASK_READBACK_UNCONFIRMED")
+            return False
+        if row["reason"] == "NATIVE_EXIT_UNCONFIRMED":
+            self._update(row, reason=None)
         if not self._scheduler.release_parked_device(device_key,owner):return False
         with self._lock:
             if self._owners.get(key)==(owner,row):self._owners.pop(key,None)
