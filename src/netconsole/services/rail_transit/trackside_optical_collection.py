@@ -743,7 +743,12 @@ def collect_trackside_optical(
     switch_persistence_errors: list[dict[str, object]] = []
     fit_ap_persistence_errors: list[dict[str, object]] = []
 
+    organization_sync_pending = False
+
     def persist_switch_result(result: TracksideDeviceCollectionResult) -> None:
+        nonlocal organization_sync_pending
+        if result.lldp_rows:
+            organization_sync_pending = True
         try:
             with persistence_lock:
                 _persist_result(repository, ac_repository, result, site_name=site_name)
@@ -1069,6 +1074,17 @@ def collect_trackside_optical(
         session_dir / "session_meta.json",
         session_meta,
     )
+    if site_name and organization_sync_pending:
+        try:
+            AutomaticApOrganizationService(repository.database).sync(
+                site_id=site_name,
+                reason="switch_lldp_refresh",
+            )
+        except Exception as exc:  # collection data remains durable if projection fails
+            app_logger.log_error(
+                "AUTO_AP_ORGANIZATION_SYNC_FAILED",
+                f"site_id={site_name}; error={exc}",
+            )
     progress_tracker.mark_completed()
     return TracksideOpticalSessionResult(
         session_id=session_id,
@@ -2067,18 +2083,10 @@ def _persist_result(
             fact_repository.replace_optical_modules(device_uuid, modules)
         if result.lldp_rows:
             fact_repository.replace_lldp_neighbors(device_uuid, [{**row, **metadata} for row in result.lldp_rows])
-            if site_name:
-                try:
-                    AutomaticApOrganizationService(repository.database).sync(
-                        site_id=site_name,
-                        device_uuid=device_uuid,
-                        reason="switch_lldp_refresh",
-                    )
-                except Exception as exc:  # collection data remains durable if projection fails
-                    app_logger.log_error(
-                        "AUTO_AP_ORGANIZATION_SYNC_FAILED",
-                        f"device_uuid={device_uuid}; error={exc}",
-                    )
+            # The AP organization projection is synced once at the end of the
+            # collection task (see collect_trackside_optical), not per switch:
+            # each sync scans the whole site, so per-switch calls made the
+            # cost grow with switches x APs.
         return
 
 

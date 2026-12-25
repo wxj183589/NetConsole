@@ -3803,3 +3803,107 @@ def test_saved_threshold_invalidates_trackside_snapshot_without_rewriting_histor
         revisions.add(page.business_revision)
     assert len(revisions) == 3
     assert ac.list_fit_ap_optical_history(ap_name="AP-OPTICAL-FIXTURE") == history_before
+
+
+def _run_two_switch_trackside_collection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    lldp_rows_per_switch: list[dict[str, object | None]],
+    sync_error: Exception | None = None,
+) -> tuple[object, list[dict[str, object]]]:
+    paths = PathResolver(app_root=tmp_path, data_root=tmp_path)
+    paths.ensure_site_dirs("demo")
+    database = Database(paths.site_db_path("demo"))
+    database.initialize()
+    repository = DeviceRepository(database)
+    targets = [
+        trackside_optical_collection.TracksideOpticalTarget(
+            key=f"switch-{index}", name=f"switch-{index}", host=f"fixture-{index}", port=22,
+            protocol="ssh", target_type="SWITCH", group_name="fixture", device=Device(),
+        )
+        for index in range(2)
+    ]
+    sync_calls: list[dict[str, object]] = []
+
+    def fake_sync(self, site_id, *, device_uuid=None, complete_snapshot=False, reason=""):
+        sync_calls.append(
+            {
+                "site_id": site_id,
+                "device_uuid": device_uuid,
+                "complete_snapshot": complete_snapshot,
+                "reason": reason,
+            }
+        )
+        if sync_error is not None:
+            raise sync_error
+        return SimpleNamespace(site_id=site_id)
+
+    def collect_switch(target, artifact_dir, _cancel, _repository, _paths, _site, _permit):
+        return trackside_optical_collection.TracksideDeviceCollectionResult(
+            target=target,
+            success=True,
+            raw_log_path=str(artifact_dir),
+            lldp_rows=list(lldp_rows_per_switch),
+        )
+
+    def collect_fit_ap(*_args, **_kwargs):
+        return [], 0, [], []
+
+    def persist(_repository, _ac_repository, _result, *, site_name):
+        assert site_name == "demo"
+
+    monkeypatch.setattr(
+        trackside_optical_collection.AutomaticApOrganizationService, "sync", fake_sync
+    )
+    monkeypatch.setattr(
+        trackside_optical_collection,
+        "build_station_switch_targets",
+        lambda *_args, **_kwargs: (targets, []),
+    )
+    monkeypatch.setattr(trackside_optical_collection, "_collect_one_target", collect_switch)
+    monkeypatch.setattr(trackside_optical_collection, "_collect_fit_ap_optical_subtasks", collect_fit_ap)
+    monkeypatch.setattr(trackside_optical_collection, "_persist_result", persist)
+    session_result = trackside_optical_collection.collect_trackside_optical(
+        repository, "demo", paths, [], concurrency=1,
+    )
+    return session_result, sync_calls
+
+
+def test_trackside_optical_syncs_ap_organization_once_per_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_result, sync_calls = _run_two_switch_trackside_collection(
+        tmp_path,
+        monkeypatch,
+        lldp_rows_per_switch=[{"local_interface": "Gi1/0/1"}],
+    )
+    assert session_result.success_count == 2
+    assert len(sync_calls) == 1
+    assert sync_calls[0]["site_id"] == "demo"
+    assert sync_calls[0]["device_uuid"] is None
+    assert sync_calls[0]["reason"] == "switch_lldp_refresh"
+
+
+def test_trackside_optical_skips_ap_organization_sync_without_lldp_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _session_result, sync_calls = _run_two_switch_trackside_collection(
+        tmp_path,
+        monkeypatch,
+        lldp_rows_per_switch=[],
+    )
+    assert sync_calls == []
+
+
+def test_trackside_optical_organization_sync_failure_does_not_fail_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_result, sync_calls = _run_two_switch_trackside_collection(
+        tmp_path,
+        monkeypatch,
+        lldp_rows_per_switch=[{"local_interface": "Gi1/0/1"}],
+        sync_error=RuntimeError("projection unavailable"),
+    )
+    assert session_result.success_count == 2
+    assert len(sync_calls) == 1

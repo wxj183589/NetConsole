@@ -15,7 +15,7 @@
 | N08 | P2 | 已复现 · 本分支已修复 | Raw 归档每次保存都在全局锁内解析全部历史清单 | F01/F03 |
 | N05 | P2 | 已复现 · 本分支已修复 | 每 AP 约 3 个事件，每个事件一次读 + 一次写事务 | F05 |
 | N06 | P2 | 已复现 | `/ws/tasks` 重复推送事件 | F06/F07 |
-| N11 | P2 | 源码确认 | 每台交换机/AC 完成后在写事务内加载全站数据做组织同步 | 新 |
+| N11 | P2 | 源码确认 | 每台交换机/AC 完成后在写事务内加载全站数据做组织同步 | 已修复 ✓ |
 | N14 | P2 | 源码确认 · 本分支已修复 | 磁盘低于阈值时 Raw 归档静默跳过 | 新 |
 | N17 | P2 | 源码检索确认 | 单 AP 原始日志目录没有保留期/清理 | 已修复 ✓ |
 | N03 | P2 | 源码确认 | AP 连接许可持有到落盘、DB 匹配结束 | 新 |
@@ -259,9 +259,11 @@ AOCI 索引中 `ap_identity_repository.py` 条目仍写“漂移即整体失败�
 
 `backend/api/task_router.py:107` 起：实时订阅送出的事件不推进 `last_sequence`，下一轮 DB 轮询会再发一次（`sent_ids` 每轮清空）。实测重复帧从 53（500 AP 慢设备）到 2,120（5000 AP）。Renderer 不按事件 ID 去重，只用事件触发限流刷新，影响主要是带宽与解析开销。
 
-## N11 · P2 · 源码确认：组织同步按设备重复加载全站数据
+## N11 · P2 · 源码确认：组织同步按设备重复加载全站数据（已修复 ✓）
 
 `trackside_optical_collection.py:2072` 每台交换机落库后调用 `AutomaticApOrganizationService.sync`。`auto_ap_organization.py:87` 起，每次都加载全站身份行与车站归属，并在 `BEGIN IMMEDIATE` 内读取整张 `ac_fit_ap_resources`。交换机越多、AP 越多，代价按乘积增长；本次合成数据没有组织主数据，**耗时未量化**。建议任务末尾合并执行一次。
+
+**正式修复（本分支）**：`_persist_result` 不再逐台交换机调用 sync（只落 LLDP 数据）；`collect_trackside_optical` 在任务收尾（写完 session_meta）时若通讯过任一有 LLDP 行的交换机，执行一次全站 `sync(reason="switch_lldp_refresh")`，失败仍只记日志、不影响采集结果（`AUTO_AP_ORGANIZATION_SYNC_FAILED`）。同步每次全站扫描的代价从「交换机数 × 全站」降为「全站 × 1」。新增 3 个编排测试：两台交换机带 LLDP 时只同步一次且为全站范围、无 LLDP 时不触发、同步失败不让任务失败；`test_trackside_ap_web.py` + `test_auto_ap_organization.py` 104 全过、`test_ac_management.py` 252 全过、Ruff 与基线一致。另注：`h3c_collect_service` 的两处单设备 sync（任务外单台调用）不在乘积路径，未改动；`h3c_ac_collect_service` 两处为全站单次调用，亦未改动。
 
 ## N14 · P2 · 源码确认 · 本分支已修复：低磁盘时 Raw 归档静默跳过
 
