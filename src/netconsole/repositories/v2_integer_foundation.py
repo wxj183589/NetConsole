@@ -217,6 +217,72 @@ _COLLECTION_SESSIONS_DDL = """CREATE TABLE sessions (
     CHECK((source_id IS NULL AND generation_id IS NULL) OR (source_id IS NOT NULL AND generation_id IS NOT NULL))
 ) STRICT"""
 
+# Parent/child collection journals are additive Tasks-only persistence.  They
+# are provisioned on first parent admission for existing sites and included in
+# newly created sites.  Legacy task rows are never backfilled into these tables.
+_PARENT_TASK_JOURNAL_DDL = """CREATE TABLE parent_task_journals (
+    parent_task_id INTEGER PRIMARY KEY REFERENCES tasks(task_id),
+    site_id INTEGER NOT NULL CHECK(site_id > 0),
+    operation TEXT NOT NULL CHECK(length(operation) BETWEEN 1 AND 80),
+    idempotency_key TEXT NOT NULL CHECK(length(idempotency_key) = 32),
+    request_sha256 TEXT NOT NULL CHECK(length(request_sha256) = 64),
+    scope_json TEXT NOT NULL CHECK(length(scope_json) BETWEEN 2 AND 1048576),
+    scope_snapshot_id TEXT NOT NULL CHECK(length(scope_snapshot_id) = 64),
+    static_revision TEXT NOT NULL CHECK(length(static_revision) = 64),
+    address_role TEXT NOT NULL CHECK(address_role IN ('PRIMARY','BACKUP')),
+    revision INTEGER NOT NULL CHECK(revision >= 0),
+    cancel_intent INTEGER NOT NULL CHECK(cancel_intent IN (0,1)),
+    aggregate_state TEXT NOT NULL CHECK(aggregate_state IN
+        ('PENDING','RUNNING','SUCCEEDED','PARTIAL','FAILED','CANCELLED')),
+    created_at_ns INTEGER NOT NULL CHECK(created_at_ns > 0),
+    UNIQUE(site_id,idempotency_key)
+) STRICT"""
+_PARENT_CHILD_JOURNAL_DDL = """CREATE TABLE parent_child_journals (
+    parent_task_id INTEGER NOT NULL REFERENCES parent_task_journals(parent_task_id),
+    child_ref TEXT NOT NULL CHECK(length(child_ref) = 64),
+    scope_snapshot_id TEXT NOT NULL CHECK(length(scope_snapshot_id) = 64),
+    child_kind TEXT NOT NULL CHECK(length(child_kind) BETWEEN 1 AND 80),
+    scope_target_id INTEGER NOT NULL CHECK(scope_target_id > 0),
+    target_id INTEGER NOT NULL CHECK(target_id > 0),
+    resource_id INTEGER CHECK(resource_id IS NULL OR resource_id > 0),
+    address_id INTEGER NOT NULL CHECK(address_id > 0),
+    address_role TEXT NOT NULL CHECK(address_role IN ('PRIMARY','BACKUP')),
+    state TEXT NOT NULL CHECK(state IN
+        ('PENDING','RUNNING','OBSERVED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED')),
+    latest_attempt INTEGER NOT NULL DEFAULT 0 CHECK(latest_attempt >= 0),
+    outcome TEXT CHECK(outcome IS NULL OR outcome IN
+        ('OBSERVED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED')),
+    fact_count INTEGER CHECK(fact_count IS NULL OR fact_count >= 0),
+    raw_receipt_sha256 TEXT CHECK(raw_receipt_sha256 IS NULL OR length(raw_receipt_sha256) = 64),
+    receipt_refs_json TEXT CHECK(receipt_refs_json IS NULL OR length(receipt_refs_json) BETWEEN 2 AND 65536),
+    PRIMARY KEY(parent_task_id,child_ref)
+) STRICT, WITHOUT ROWID"""
+_PARENT_CHILD_ATTEMPT_DDL = """CREATE TABLE parent_child_attempts (
+    parent_task_id INTEGER NOT NULL,
+    child_ref TEXT NOT NULL,
+    attempt_number INTEGER NOT NULL CHECK(attempt_number > 0),
+    owner_task_id INTEGER NOT NULL REFERENCES tasks(task_id),
+    owner_session_id INTEGER NOT NULL REFERENCES sessions(session_id),
+    source_id INTEGER NOT NULL CHECK(source_id > 0),
+    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
+    state TEXT NOT NULL CHECK(state IN
+        ('RUNNING','OBSERVED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED')),
+    outcome TEXT CHECK(outcome IS NULL OR outcome IN
+        ('OBSERVED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED')),
+    fact_count INTEGER CHECK(fact_count IS NULL OR fact_count >= 0),
+    raw_receipt_sha256 TEXT CHECK(raw_receipt_sha256 IS NULL OR length(raw_receipt_sha256) = 64),
+    receipt_refs_json TEXT CHECK(receipt_refs_json IS NULL OR length(receipt_refs_json) BETWEEN 2 AND 65536),
+    started_at_ns INTEGER NOT NULL CHECK(started_at_ns > 0),
+    completed_at_ns INTEGER CHECK(completed_at_ns IS NULL OR completed_at_ns > 0),
+    PRIMARY KEY(parent_task_id,child_ref,attempt_number),
+    UNIQUE(owner_task_id),
+    UNIQUE(owner_session_id),
+    FOREIGN KEY(parent_task_id,child_ref)
+        REFERENCES parent_child_journals(parent_task_id,child_ref),
+    CHECK((state='RUNNING' AND outcome IS NULL AND completed_at_ns IS NULL)
+       OR (state<>'RUNNING' AND outcome=state AND completed_at_ns IS NOT NULL))
+) STRICT, WITHOUT ROWID"""
+
 
 def _verify_exact_table(
     connection: sqlite3.Connection, table: str, ddl: str, label: str, *, schema: str = "main",
@@ -624,8 +690,9 @@ _STORES = {
             parent_task_id INTEGER REFERENCES tasks(task_id),
             state TEXT NOT NULL
         ) STRICT;
-        """ + _COLLECTION_SESSIONS_DDL + ";" + """
-        """ + _COLLECTION_ADMISSION_DDL + """
+    """ + _COLLECTION_SESSIONS_DDL + ";" + """
+        """ + _COLLECTION_ADMISSION_DDL + ";" + _PARENT_TASK_JOURNAL_DDL + ";"
+        + _PARENT_CHILD_JOURNAL_DDL + ";" + _PARENT_CHILD_ATTEMPT_DDL + """
     """,
     "history": """
         CREATE TABLE device_events (
@@ -706,6 +773,12 @@ _ADDRESS_CORRECTION_TABLES = {
         "sessions": "SELECT 1 FROM sessions LIMIT 1",
         "collection_admissions": "SELECT 1 FROM collection_admissions LIMIT 1",
         "quick_ping_admissions": "SELECT 1 FROM quick_ping_admissions LIMIT 1",
+        # Additive V2 parent/child journals are permitted only while empty.
+        # Older Tasks stores may not have these tables, so they are proof
+        # entries rather than required schema objects.
+        "parent_task_journals": "SELECT 1 FROM parent_task_journals LIMIT 1",
+        "parent_child_journals": "SELECT 1 FROM parent_child_journals LIMIT 1",
+        "parent_child_attempts": "SELECT 1 FROM parent_child_attempts LIMIT 1",
         "sqlite_sequence": "SELECT 1 FROM sqlite_sequence LIMIT 1",
     },
     "history": {
