@@ -10,12 +10,12 @@
 
 | V1 成熟操作 | V2 正式入口与后端 | 存储与证据 | 状态 | 下一项验收 |
 | --- | --- | --- | --- | --- |
-| 组织、设备、地址、端口、配置 | `DeviceManagementRouteView`、`DeviceArchiveListView`、`ConfigCollectionEntry` → catalog_writer、config_snapshot | Static 整数身份、配置原件 | PARTIAL | 批量修改和 Excel 往返，重复导入与冲突保护 |
+| 组织、设备、地址、端口、配置 | `DeviceManagementRouteView`、`DeviceArchiveListView`、`ConfigCollectionEntry` → catalog_writer、config_snapshot | Static 整数身份、配置原件 | PARTIAL | 隔离桌面 TEST 空模板保存、批量新增及重开已通过。人工 Excel/WPS、重复导入与冲突保护待验 |
 | AC、FIT-AP、光衰 | `WirelessWorkbenchView` → `AcManagementView` → ac_resources、fit_ap_resources、fit_ap_optical | Dynamic 资源事实、History 光衰 | PARTIAL | 批量采集后按 AC 回读原始证据及历史 |
 | 交换机、LLDP、轨旁 AP | `TracksideApBusinessView` 的 V2 模式 → trackside_ap、switch_ports、switch_lldp | Static 关联、Dynamic 观察、端口证据 | PARTIAL | 无布点查询与导出，缺测和身份冲突保持未知 |
 | MESH、MR、AP 连接 | 地面无人值守中的 `AcMeshLinkPage`，车载 MR 归档和无线通信历史中的 `NativeMrArchiveWorkspace` → ac_mesh_link、mr_mesh_link、history_index | 原始日志、观测索引 | PARTIAL | 翻页、断链和离线回放，快照不得充当连接事件 |
 | Quick Ping、Heartbeat、无人值守 | `GroundUnattendedEntry` → `GroundNativeEntry` → unattended、quick_ping_control、heartbeat | Tasks 终态、采样及归档 | PARTIAL | 新运行取得受信授权后，按本机来源和代次分页检查待确认的 Quick Ping 任务，核验已提交的 History 与原 Raw 后补写 Tasks 终态。缺证或坏证的任务保持原状态，后续页继续检查。没有旧运行关闭证明时，仍由启动器拒绝轮换。其余异常恢复、停止、回放和导出继续验收 |
-| Syslog 收取与历史 | `GroundUnattendedEntry` 的 Syslog 页和 `GroundUnattendedReplayView` 的 `GroundNativeHistoryPlayback` → syslog_control、history_index | 原始封段、按地址过滤的事实 | PARTIAL | 已在 Windows Electron TEST 核对端口冲突、保存和手动重开；待验普通租约固定封段、跨启动查询及导出 |
+| Syslog 收取与历史 | `GroundUnattendedEntry` 的 Syslog 页和 `GroundUnattendedReplayView` 的 `GroundNativeHistoryPlayback` → syslog_control、history_index | 原始封段、按地址过滤的事实 | PARTIAL | 已在 Windows Electron TEST 核对端口冲突、保存和手动重开；本次封存预览已通过，普通租约固定封段、跨启动查询及导出待验 |
 | 任务中心只读副本历史 | `JobCenterView` → `PersistentTaskHistory` | 允许历史读，限制原件操作 | INTEGRATED | Windows 桌面实测副本与正式局点切换 |
 | 车辆通信质量与历史 | `GroundUnattendedReplayView` → `GroundNativeHistoryPlayback` → `GroundNativeCombinedHistory`、`nativeHistoryQuality` | 采样时间、区间与分母 | PARTIAL | 对账站间区间、丢包和缺采，不推算在线率 |
 | 真实历史逐站导入并在正式页面回读 | 一次性工具与产品查询分开验收 | 四站 Static 转换、设备与 AC 分页核对、探测原文对账、WMESH 隔离导入 | PARTIAL | 完成正式启动及 History 回读，验证中断恢复与局点切换。隔离证据见下节 |
@@ -42,6 +42,10 @@
 - **V2 桌面 MR 原始日志预览**。主控用干净的 `66c3562bc` 以 V2 产品模式构建 Renderer（`1.6.0-dev.0`），配合同源 Main 与实际 Preload，在 Electron TEST 隐藏窗口从“新建页面”打开“MR 原始 MESH 日志预览”。三站分别核查 5、18、7 份日志，30 份原文和解压内容的双摘要均逐份匹配，27 份从首段显示观测表格，其余 3 份点击查找后首次命中原始行 52307、53623、3510，与此前的独立全文解析逐份一致。60 次 API 请求均成功，三站各自的四库摘要不变。此轮使用注入的 TEST 临时只读租约与自动文件选择。正式启动、手工选文件、History 导入、AP 区间与现场采集仍待验证，整项保持 `PARTIAL`。
 
 - **V2 桌面 Syslog 配置与双协议重开**。主控用 `5f9f0aceb6a08f64d4d9986ebc468365a39cbf35` 的产品模式 Renderer 配合 `5bbfdb1b6f6c35252126ec80799427feac162ec8` 的后端，在 Windows Electron TEST 隐藏窗口注入测试租约与 pin。实际回环 TCP、UDP 端口同时被占用时，启动返回 503，状态确认侦听资源已释放。经正式地面无人值守的 Syslog 页修改并保存配置，保存后未自动启动。手动重开后，TCP、UDP 各一条原始消息可见，停止后历史 API 成功读回两条。普通租约下固定封段的查询范围仍为空，需另行复验。尚未覆盖完整正式启动、冷重开固定封段、安装态或现场验收。
+
+- **V2 桌面设备空白模板及批量导入**。主控使用 Renderer `c810db096079c6b0f72fcdd88cc47c9bb63f9df5`、后端 `01f4a209baa22253e6b361862efb9e7cc956bf67`，通过两次真实 Windows Electron TEST 隐藏窗口和正式 Main IPC 完成闭环。先取消保存，再成功保存空白模板，只有一次模板 GET。空模板预览禁止提交。使用 openpyxl 填写设备名称 0007 与主备地址，选择未分组后预览、确认，只写入一次，回执、重新打开后的页面和数据库一致。仅 Static 产生预期变化，原有设备及其他库未变。使用隔离四库、模拟入驻租约和 ACL，另存对话框选择与导入文件选择均自动化，未用人工 Excel/WPS 界面验收。证据 `excel-reopen-01f4a209b.json` 的 SHA-256 为 `6ec15a582b3b9d1a7ade018cfcdb4ec24d6a583e5d817a5662be6081b4721fcd`。
+
+- **V2 桌面 Syslog 本次封存预览**。主控用同一干净提交 `f29ca28a035159a33e310b30c75634fb4eed4052` 的 V2 产品模式 Renderer 和后端进行 Windows Electron TEST 隐藏窗口验证。TCP 与 UDP 回环端口实际占用时返回 503，状态为 UNAVAILABLE 并确认已释放。经正式地面无人值守的 Syslog 页保存新端口后未自动启动。手动启动后通过两种协议实发原文，停止后本次封存预览显示 2 / 2。独立 API 核对双协议原文与已关闭存储一致。运行使用模拟 ACL、入驻租约和桌面模式，尚未验证跨启动的完整 History、正常正式启动、安装态或现场。证据 `syslog-preview-f29ca28a0.json` 的 SHA-256 为 `43591f8531ce17040953729a47e6bbbba6f90093d5529dad7a3de5cbf831bef4`。
 
 一次性工具及适用边界见[存储维护说明](../../../scripts/storage/README.md)。上述结果保留逐站隔离和来源限制，尚未覆盖完整正式启动、全部历史页面或现场验收。
 
