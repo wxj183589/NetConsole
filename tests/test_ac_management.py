@@ -8384,3 +8384,67 @@ def test_state_engine_three_pages_same_input_same_output():
         interface_name="GigabitEthernet2/0/10",
     )
     assert device_color == STATUS_COLORS["alarm"]
+
+def test_fit_ap_optical_releases_permit_before_post_processing(monkeypatch, tmp_path):
+    from threading import Semaphore
+    from types import SimpleNamespace
+
+    import netmiko
+
+    from netconsole.services import site_ssh_relay
+
+    paths = PathResolver(tmp_path)
+    database = Database(paths.site_db_path("demo"))
+    database.initialize()
+    ac_device = make_ac_device()
+
+    def missing_site(_self, _site_id: str):
+        raise site_ssh_relay.SiteSSHRelayError("SITE_NOT_FOUND", "test site missing")
+
+    monkeypatch.setattr(site_ssh_relay.SiteSSHRelayService, "load", missing_site)
+    FakeOpticalConnection.instances = []
+    monkeypatch.setattr(netmiko, "ConnectHandler", FakeOpticalConnection)
+
+    permit = Semaphore(1)
+    permit_values_at_raw_write: list[int] = []
+    permit_values_at_neighbor_match: list[int] = []
+
+    def recording_write_raw_files(*_args, **_kwargs):
+        permit_values_at_raw_write.append(permit._value)
+
+    def no_match(*_args, **_kwargs):
+        permit_values_at_neighbor_match.append(permit._value)
+        return SimpleNamespace(
+            device_uuid="",
+            matched_by="none",
+            match_status="unmatched",
+            local_interface="",
+            ap_interface="",
+            device_name="",
+        )
+
+    monkeypatch.setattr(h3c_ac_collect_service, "_write_raw_files", recording_write_raw_files)
+    monkeypatch.setattr(h3c_ac_collect_service, "match_neighbor_device", no_match)
+    monkeypatch.setattr(h3c_ac_collect_service, "match_ap_from_device_lldp", no_match)
+    monkeypatch.setattr(
+        h3c_ac_collect_service,
+        "find_neighbor_optical_module",
+        lambda *_args, **_kwargs: None,
+    )
+
+    row = h3c_ac_collect_service._collect_single_fit_ap_optical(
+        ac_device,
+        {"ap_uuid": "fit-ap-permit", "ap_name": "FIT-AP-PERMIT", "ap_ip": "10.0.0.77"},
+        "demo",
+        "fit-run-permit",
+        tmp_path / "fit-ap",
+        paths,
+        connection_semaphore=permit,
+    )
+
+    assert row["status"] == "success"
+    # Commands ran under the permit (it was acquired), but raw-log writing and
+    # database neighbor matching happen after disconnect + release.
+    assert permit_values_at_raw_write == [1]
+    assert permit_values_at_neighbor_match == [1, 1]
+    assert permit._value == 1

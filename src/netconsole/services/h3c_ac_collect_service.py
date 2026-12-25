@@ -3047,6 +3047,16 @@ def _collect_single_fit_ap_optical(
     command_results: list[CommandResult] = []
     connection = None
     permit_acquired = False
+
+    def _release_connection_and_permit() -> None:
+        nonlocal connection, permit_acquired
+        if connection is not None:
+            _disconnect(connection)
+            connection = None
+        if permit_acquired and connection_semaphore is not None:
+            connection_semaphore.release()
+            permit_acquired = False
+
     try:
         _safe_log_info("FIT_AP_OPTICAL_AP_STARTED", _detail(ac_device, collect_run_uuid, ap=ap_name))
         target = choose_connection_target(temp_device)
@@ -3064,6 +3074,9 @@ def _collect_single_fit_ap_optical(
         ):
             connection = netmiko_connection.ConnectHandler(**build_netmiko_params(target))
         outputs = _run_fit_ap_optical_commands(connection, temp_device, collect_run_uuid, command_results)
+        # The device session is done; free the concurrency permit before the
+        # local-only post-processing (raw log write, parse, DB neighbor match).
+        _release_connection_and_permit()
         _write_raw_files(raw_log_file, commands_file, temp_device, collect_run_uuid, command_results)
         parsed = parse_fit_ap_optical(
             outputs.get("display lldp neighbor-information list", ""),
@@ -3132,10 +3145,19 @@ def _collect_single_fit_ap_optical(
             "duration_ms": max(0, int((time.monotonic() - started_at) * 1000)),
             "_diagnostic_command_results": command_results,
         }
+    except CollectionCancelled:
+        _release_connection_and_permit()
+        try:
+            _write_raw_files(raw_log_file, commands_file, temp_device, collect_run_uuid, command_results)
+        except Exception as raw_exc:
+            raw_message = sanitize_sensitive_text(str(raw_exc), temp_device)
+            _safe_log_warning("FIT_AP_OPTICAL_RAW_LOG_WRITE_FAILED", _detail(ac_device, collect_run_uuid, ap=ap_name, error=raw_message))
+        raise
     except Exception as exc:
         message = sanitize_sensitive_text(str(exc), temp_device)
         category = _fit_ap_optical_error_category(message)
         trace = _sanitized_traceback(exc, temp_device)
+        _release_connection_and_permit()
         try:
             _write_raw_files(raw_log_file, commands_file, temp_device, collect_run_uuid, command_results, fatal_error=message)
         except Exception as raw_exc:
@@ -3156,10 +3178,7 @@ def _collect_single_fit_ap_optical(
             "_diagnostic_command_results": command_results,
         }
     finally:
-        if connection is not None:
-            _disconnect(connection)
-        if permit_acquired and connection_semaphore is not None:
-            connection_semaphore.release()
+        _release_connection_and_permit()
 
 
 def _run_fit_ap_optical_commands(
