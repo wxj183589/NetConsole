@@ -298,7 +298,7 @@ function viewBatchSnapshot(item:ConfigBatchItem) {
 function snapshotChoice(row:ConfigHistoryItem):SnapshotChoice|undefined{
   const scope=target(),device=selected.value?.device
   const management=addresses.value.find(item=>String(item.address_id)===address.value)
-  if(!scope||!device||!management||row.outcome!=='OBSERVED')return
+  if(!scope||!device||!management||!completeHistoryRow(row))return
   return {...scope,taskId:row.task_id,configType:snapshotType.value,
     name:device.name,addressLabel:`${management.role==='PRIMARY'?'主':'备'} ${management.address}`,stamp:row.observed_at_ns}
 }
@@ -338,10 +338,12 @@ async function compareSelected(){
   finally{if(comparisonRequest===call)comparing.value=false}
 }
 const historyExportGuard=shallowRef<()=>boolean>()
-function downloadableHistory(row:ConfigHistoryItem){
+function completeHistoryRow(row:ConfigHistoryItem){
   const validId=(value:string)=>/^[1-9][0-9]{0,18}$/.test(value)&&BigInt(value)<=9223372036854775807n
-  return histories.value.includes(row)&&row.outcome==='OBSERVED'&&row.fact_count===2
-    &&validId(row.task_id)&&validId(row.session_id)&&!!snapshotChoice(row)
+  return row.outcome==='OBSERVED'&&row.fact_count===2&&validId(row.task_id)&&validId(row.session_id)
+}
+function downloadableHistory(row:ConfigHistoryItem){
+  return histories.value.includes(row)&&completeHistoryRow(row)&&!!snapshotChoice(row)
 }
 watch(()=>historyExportGuard.value?.(),valid=>{
   if(valid===false){historyExportGuard.value=undefined;error.value='';message.value=''}
@@ -445,7 +447,7 @@ onBeforeUnmount(()=>{disposed=true;unsubscribeRuntime?.();resetGroup();generatio
       </div>
       <p v-if="checkedSnapshots.length" role="status" data-testid="config-checked-snapshots">{{checkedPair?t('config.history.checked_pair','已选择两条快照用于比较'):t('config.history.choose_two','请选择当前历史中的两条完整快照')}}<el-button link @click="clearHistorySelection">{{t('config.history.clear_selection','清空勾选')}}</el-button></p>
       <NcDataTable ref="historyTable" :data="histories" :columns="historyColumns" table-id="config-snapshots" route-key="/config-collection" row-key="task_id" height="100%" @selection-change="selectSnapshots">
-        <template #cell-actions="{row}"><el-button link :disabled="row.outcome!=='OBSERVED'" @click="chooseSnapshot(row,'left')">设为左侧</el-button><el-button link :disabled="row.outcome!=='OBSERVED'" @click="chooseSnapshot(row,'right')">设为右侧</el-button><el-button link type="primary" :icon="View" :disabled="!downloadableHistory(row)" @click="view(row)">查看</el-button><el-button link :disabled="exporting||historyLoading||!downloadableHistory(row)" @click="exportHistory(row)">{{t('config.history.download_txt','下载 TXT')}}</el-button></template>
+        <template #cell-actions="{row}"><el-button link :disabled="!completeHistoryRow(row)" @click="chooseSnapshot(row,'left')">设为左侧</el-button><el-button link :disabled="!completeHistoryRow(row)" @click="chooseSnapshot(row,'right')">设为右侧</el-button><el-button link type="primary" :icon="View" :disabled="!downloadableHistory(row)" @click="view(row)">查看</el-button><el-button link :disabled="exporting||historyLoading||!downloadableHistory(row)" @click="exportHistory(row)">{{t('config.history.download_txt','下载 TXT')}}</el-button></template>
       </NcDataTable>
       <el-button v-if="historyMore" data-testid="config-history-more" :disabled="busy||historyLoading" :loading="historyLoading" @click="loadHistory(true)">{{t('config.history.load_more','加载更早历史')}}</el-button>
     </div>
