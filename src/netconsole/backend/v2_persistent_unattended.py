@@ -190,8 +190,10 @@ class UnattendedCycleOwner:
         def stopping():
             return self._stop.is_set() or self._local_stop is not None and self._local_stop.is_set()
         try:
-            while not stopping():
+            while True:
                 with self._lock:
+                    if stopping():
+                        return
                     self._state = "RUNNING"
                     self._started += 1
                 results, fault = execute_round()

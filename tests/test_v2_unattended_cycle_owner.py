@@ -1,0 +1,51 @@
+from threading import Event, Lock, current_thread
+
+import pytest
+
+from netconsole.backend.v2_persistent_unattended import UnattendedCycleOwner
+
+
+@pytest.mark.parametrize("stop_plan", [True, False], ids=["local-stop", "launch-stop"])
+def test_stop_before_round_admission_does_not_start_round(stop_plan: bool) -> None:
+    launch_stop = Event()
+    plan_stop = Event()
+    worker_entering = Event()
+    release_worker = Event()
+    owner = UnattendedCycleOwner(launch_stop)
+    test_thread = current_thread()
+    lock = Lock()
+    executed = Event()
+
+    class PauseBeforeFirstWorkerLock:
+        def __enter__(self):
+            if current_thread() is not test_thread and not worker_entering.is_set():
+                worker_entering.set()
+                release_worker.wait(timeout=5)
+            lock.acquire()
+
+        def __exit__(self, *_exc):
+            lock.release()
+
+    def execute_round():
+        executed.set()
+        return [], None
+
+    owner._lock = PauseBeforeFirstWorkerLock()
+    owner.start(60, execute_round, local_stop=plan_stop)
+    try:
+        assert worker_entering.wait(timeout=5)
+        if stop_plan:
+            owner.request_local_stop(owner.snapshot()["generation"])
+        else:
+            launch_stop.set()
+    finally:
+        release_worker.set()
+        owner._thread.join(timeout=5)
+
+    assert not owner.active
+    if stop_plan:
+        assert owner.confirm_local_stop()
+    stopped = owner.snapshot()
+    assert not executed.is_set()
+    assert stopped["state"] == "STOPPED"
+    assert stopped["rounds_started"] == stopped["rounds_completed"] == 0
