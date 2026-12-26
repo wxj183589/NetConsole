@@ -4,6 +4,7 @@ import { ArrowDown, ArrowUp, Refresh, Plus } from '@element-plus/icons-vue'
 import HistoryV2TimeNavigator from '../../components/charts/HistoryV2TimeNavigator.vue'
 import ArchiveMeshApEvidence from './ArchiveMeshApEvidence.vue'
 import GroundArchiveWmeshSwitches from './GroundArchiveWmeshSwitches.vue'
+import GroundNativeHistoryPlayback from '../../components/ground-unattended/GroundNativeHistoryPlayback.vue'
 import GroundLossEventContext from './GroundLossEventContext.vue'
 import HistoryV2TrackCard from '../../components/charts/HistoryV2Track.vue'
 import V2PageHeader from '../../components/workspace/V2PageHeader.vue'
@@ -93,6 +94,7 @@ function nativeTime(index: 0 | 1): string {
 }
 let removeNativeStatusListener: (() => void) | undefined
 const activeTab = ref<TabKey>('ground')
+const nativeHistoryTab = ref<TabKey>('ground')
 const overlaySyslog = ref(false)
 const result = ref<HistoryV2Result | null>(null)
 const pageIndex = ref(0)
@@ -837,8 +839,8 @@ function formatTime(value: string): string {
       <template #actions><el-button v-if="!nativeProduct" size="small" :icon="Refresh" :loading="loading" @click="load">刷新</el-button></template>
     </V2PageHeader>
     <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
-    <el-tabs v-if="nativeProduct" model-value="ground" class="history-v2-tabs">
-      <el-tab-pane v-for="item in tabs" :key="item.key" :name="item.key" :label="item.label" :disabled="item.key !== 'ground'" lazy>
+    <el-tabs v-if="nativeProduct" v-model="nativeHistoryTab" class="history-v2-tabs">
+      <el-tab-pane v-for="item in tabs" :key="item.key" :name="item.key" :label="item.label" :disabled="item.key !== 'ground' && item.key !== 'syslog'" lazy>
         <template v-if="item.key === 'ground'">
           <V2QueryToolbar label="历史查询工具栏">
             <strong class="module-context">MR 日志与 WMESH 链路事件</strong>
@@ -848,6 +850,7 @@ function formatTime(value: string): string {
           <GroundArchiveWmeshSwitches native-mode :native-scope="nativeScope" :site-id="nativeScope?.siteId || ''" mr-id="" :start-time="nativeTime(0)" :end-time="nativeTime(1)" />
           <p class="muted">当前只读原生 MR 日志内容与 WMESH 链路事件证据；车载 MR 实时会话、MESH 原始指标及跨源轨迹尚未接入此工作区，未显示推断值。</p>
         </template>
+        <GroundNativeHistoryPlayback v-else-if="item.key === 'syslog' && nativeHistoryTab === 'syslog'" syslog-only />
       </el-tab-pane>
     </el-tabs>
     <el-tabs v-else v-model="activeTab" class="history-v2-tabs">
