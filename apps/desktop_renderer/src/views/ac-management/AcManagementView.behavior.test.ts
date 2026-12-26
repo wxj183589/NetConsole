@@ -757,6 +757,15 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
 
     const acAddressSelect = wrapper.find('select[data-native-select="选择 AC 资源管理地址"]')
     expect((acAddressSelect.element as HTMLSelectElement).value).toBe('99')
+    const historyReadsBeforeFailedResult = mocks.getCollectionHistory.mock.calls.length
+    mocks.requestNativeCollection.mockResolvedValueOnce({ status: 'failed' })
+    await findButton('采集 AC/FIT-AP 资源').trigger('click')
+    await flushPromises()
+    expect(mocks.getCollectionHistory.mock.calls.length).toBeGreaterThan(historyReadsBeforeFailedResult)
+    expect(mocks.getCollectionHistory).toHaveBeenLastCalledWith(expect.objectContaining({
+      siteId: scope.siteId, launchId: scope.launchId, operation: 'AC_FIT_AP_RESOURCES', deviceId: ac.device_id, addressId: '99',
+    }), expect.objectContaining({ limit: 20 }))
+
     mocks.requestNativeCollection.mockResolvedValueOnce({status:'unconfirmed'})
     mocks.recoverNativeCollection.mockReset().mockResolvedValueOnce({status:'unconfirmed'}).mockResolvedValueOnce({status:'drained'})
     await findButton('采集 AC/FIT-AP 资源').trigger('click')
