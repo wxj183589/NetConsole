@@ -297,6 +297,32 @@ def test_switch_port_capture_keeps_all_raw_multi_neighbor_reports_without_last_w
     assert duplicate["neighbor_mac"] == "0011.2233.4455"
 
 
+def test_switch_port_projection_rejects_conflicting_duplicate_interface_facts():
+    outputs = dict(zip(ports._COMMANDS, (_INTERFACE, _LLDP, _OPTICAL), strict=True))
+    conflicting = _INTERFACE + "GigabitEthernet1/0/1 current state: DOWN\nLine protocol current state: DOWN\n"
+    outputs[ports._COMMANDS[0]] = conflicting
+
+    with pytest.raises(ValueError, match="conflicting link_status"):
+        ports.parse_switch_port_outputs(outputs)
+
+    identical = _INTERFACE + "GigabitEthernet1/0/1 current state: UP\nLine protocol current state: UP\n"
+    outputs[ports._COMMANDS[0]] = identical
+    projected = ports.parse_switch_port_outputs(outputs)
+    assert next(row for row in projected if row["interface_name"] == "GigabitEthernet1/0/1")["link_status"] == "UP"
+
+
+def test_switch_port_projection_rejects_conflicting_duplicate_optical_facts():
+    outputs = dict(zip(ports._COMMANDS, (_INTERFACE, _LLDP, _OPTICAL), strict=True))
+    outputs[ports._COMMANDS[2]] = _OPTICAL + _OPTICAL.replace("-2.10", "-3.10")
+
+    with pytest.raises(ValueError, match="conflicting rx_power"):
+        ports.parse_switch_port_outputs(outputs)
+
+    outputs[ports._COMMANDS[2]] = _OPTICAL + _OPTICAL
+    projected = ports.parse_switch_port_outputs(outputs)
+    assert next(row for row in projected if row["interface_name"] == "GigabitEthernet1/0/1")["rx_power"] == "-2.10"
+
+
 @pytest.mark.parametrize("command", ports._COMMANDS)
 @pytest.mark.parametrize("marker", ("---- More ----", "--more--", "-- More --\x08\x08"))
 def test_switch_port_projection_rejects_incomplete_paging_in_any_command(command, marker):

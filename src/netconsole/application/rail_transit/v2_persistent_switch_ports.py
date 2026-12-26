@@ -124,6 +124,29 @@ def _canonical_ports(rows: object) -> tuple[dict[str, object | None], ...]:
     return canonicalize_switch_ports(rows)
 
 
+def _reject_conflicting_port_rows(rows: object, *, source: str) -> None:
+    """Do not turn contradictory facts from one capture source into Last-write-wins Current."""
+    if not isinstance(rows, (list, tuple)):
+        return
+    core_fields = ("link_status", "protocol_status", "rx_power", "tx_power")
+    observed: dict[str, dict[str, str]] = {}
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        name = str(row.get("interface_name") or "").strip().casefold()
+        if not name:
+            continue
+        previous = observed.setdefault(name, {})
+        for field in core_fields:
+            value = row.get(field)
+            if value is None:
+                continue
+            text = str(value).strip()
+            if field in previous and previous[field] != text:
+                raise ValueError(f"{source} reports conflicting {field} for one switch port")
+            previous[field] = text
+
+
 def parse_switch_port_outputs(outputs: Mapping[str, str], *, vendor: str = "H3C") -> tuple[dict[str, object | None], ...]:
     """Merge H3C interface, LLDP and optical evidence by normalized interface name."""
     if not isinstance(outputs, Mapping):
@@ -152,8 +175,11 @@ def parse_switch_port_outputs(outputs: Mapping[str, str], *, vendor: str = "H3C"
     interfaces = parse_interfaces(values[_COMMANDS[0]])
     if not interfaces:
         raise ValueError("H3C switch port inventory has no interface rows")
+    optical = parse_transceiver_diagnosis(values[_COMMANDS[2]])
+    _reject_conflicting_port_rows(interfaces, source="H3C interface output")
+    _reject_conflicting_port_rows(optical, source="H3C optical output")
     merged: dict[str, dict[str, object | None]] = {}
-    for source in (interfaces, parse_transceiver_diagnosis(values[_COMMANDS[2]])):
+    for source in (interfaces, optical):
         for raw in source:
             if not isinstance(raw, Mapping):
                 continue
@@ -204,6 +230,8 @@ def _parse_zte_switch_port_outputs(outputs: Mapping[str, str]):
         raise ValueError("ZTE interface inventory is incomplete")
     if optical.status not in ("OK", "EMPTY") or optical.warnings:
         raise ValueError("ZTE optical inventory is incomplete")
+    _reject_conflicting_port_rows(interfaces.value, source="ZTE interface output")
+    _reject_conflicting_port_rows(optical.value, source="ZTE optical output")
     for evidence, value in ((brief, values[3]), (entry, values[4])):
         if evidence.warnings or evidence.status not in ("OK", "NO_NEIGHBOR"):
             raise ValueError("ZTE LLDP inventory is incomplete")
