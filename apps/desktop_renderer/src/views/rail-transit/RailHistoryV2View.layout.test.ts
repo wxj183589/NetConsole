@@ -70,6 +70,12 @@ describe('history V2 compact workspace layout contract', () => {
     expect(source).not.toContain('hzl10')
   })
 
+  it('exposes the mature native Syslog history only in the verified V2 History workspace', () => {
+    expect(source).toContain('v-model="nativeHistoryTab"')
+    expect(source).toContain(`:disabled="item.key !== 'ground' && item.key !== 'syslog'"`)
+    expect(source).toContain(`<GroundNativeHistoryPlayback v-else-if="item.key === 'syslog' && nativeHistoryTab === 'syslog'" syslog-only />`)
+  })
+
   it('uses compact tab and page spacing without reducing track height', () => {
     expect(source).toMatch(/\.history-v2-page\{[^}]*gap:8px/)
     expect(source).toMatch(/\.history-v2-tabs :deep\(\.el-tabs__item\)\{[^}]*height:32px/)

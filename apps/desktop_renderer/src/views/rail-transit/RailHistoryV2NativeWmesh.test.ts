@@ -10,6 +10,7 @@ import NativeApConnectionEvidence from './NativeApConnectionEvidence.vue'
 import MrReportedSwitchHistory from './MrReportedSwitchHistory.vue'
 import GroundNativeMrHistory from '../../components/ground-unattended/GroundNativeMrHistory.vue'
 import GroundNativeMrRssi from '../../components/ground-unattended/GroundNativeMrRssi.vue'
+import GroundNativeHistoryPlayback from '../../components/ground-unattended/GroundNativeHistoryPlayback.vue'
 
 const binding = { siteId: '41', launchId: 'a'.repeat(32) }
 const runtime = vi.hoisted(() => ({ binding: undefined as { siteId: string; launchId: string } | undefined, download:vi.fn(async (_request:unknown)=>({status:'saved' as const})), clipboard: vi.fn(async (_text: string) => ({ success: true })), collect: vi.fn(async (_request: unknown) => ({ status: 'observed' as const })), mrApproved: false }))
@@ -112,6 +113,22 @@ it('analyzes only the selected local observed MR task and discards superseded or
     expect(analyze()).toHaveLength(0)
     expect(runtime.download).not.toHaveBeenCalled()
     expect(runtime.collect).not.toHaveBeenCalled()
+  } finally { wrapper.unmount() }
+})
+
+it('connects mature Syslog replay and export to the V2 History tab under the verified site binding', async () => {
+  runtime.binding = binding
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({ site_id: '41', revision: binding.launchId, display_name: 'isolated' })
+  api.mockResolvedValue({ site_id: 41, launch_id: binding.launchId, items: [], next_cursor: null, has_more: false })
+  const wrapper = shallowMount(RailHistoryV2View, { global: { stubs: { ElTabs: slots, ElTabPane: slots, V2QueryToolbar: false, GroundArchiveWmeshSwitches: false } } })
+  try {
+    await flushPromises()
+    ;(wrapper.vm as unknown as { nativeHistoryTab: string }).nativeHistoryTab = 'syslog'
+    await flushPromises()
+    const playback = wrapper.findComponent(GroundNativeHistoryPlayback)
+    expect(playback.exists()).toBe(true)
+    expect(wrapper.html()).toContain('syslog-only')
   } finally { wrapper.unmount() }
 })
 
