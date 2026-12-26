@@ -334,4 +334,3 @@ def test_legacy_recovery_is_read_only_and_first_creation_is_atomic(parent_site):
     with closing(sqlite3.connect(path)) as db:
         assert db.execute("SELECT state FROM tasks WHERE task_id=1").fetchone() == ("RUNNING",)
     assert [journal.parent_task_id for journal in read_unfinished_parent_journals_page(view)] == [created.parent_task_id]
-
