@@ -128,8 +128,8 @@ def install_persistent_switch_ports_route(
                         encode_id(device),encode_id(address),item.role,encode_id(item.observed_at_ns),item.raw_receipt_sha256):
                     raise ValueError("switch optical History evidence scope differs")
                 matching=[row for row in exact["items"] if normalize_interface_name(row["interface_name"]).casefold()==normalize_interface_name(interface).casefold()]
-                def power(field: str) -> float | None:
-                    value=matching[0].get(field) if len(matching)==1 else None
+                def power(field: str, matched_port: list[dict[str, object]] = matching) -> float | None:
+                    value=matched_port[0].get(field) if len(matched_port)==1 else None
                     if value is None or re.fullmatch(r"[-+]?\d+(?:\.\d+)?",str(value)) is None:
                         return None
                     candidate=float(value)
