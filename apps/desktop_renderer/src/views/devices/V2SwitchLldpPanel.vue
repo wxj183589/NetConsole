@@ -587,7 +587,8 @@ onUnmounted(reset)
           <li v-for="row in portPage.items" :key="row.interface_name">
             {{ row.interface_name }} · {{ row.link_status ?? row.status ?? '状态未记录' }}
             <span v-if="row.neighbor_sysname"> · LLDP {{ row.neighbor_sysname }}</span>
-            <span v-if="row.rx_power"> · Rx {{ row.rx_power }}</span>
+            <span v-if="row.rx_power != null && row.rx_power !== ''"> · Rx {{ row.rx_power }}</span>
+            <span v-if="row.tx_power != null && row.tx_power !== ''"> · Tx {{ row.tx_power }}</span>
           </li>
         </ul>
         <p v-else role="status">已验证：0 个端口。</p>
