@@ -145,7 +145,7 @@ class ProductSyslogFactory:
     def __call__(self) -> IntegerSyslogDesktopRuntime:
         try:
             current = _read_product_syslog_revision(self.selection, self.receipt)
-        except (OSError, ValueError, RuntimeError):
+        except (OSError, ValueError, RuntimeError, DatabaseError):
             raise PermissionError("native Syslog revision approval no longer valid") from None
         if current != self.grant.raw.settings_revision:
             raise PermissionError("native Syslog grant revision changed")
@@ -170,5 +170,5 @@ def bind_product_syslog_factory(
         # claim inferred from the data directory or revision-only grant.
         ProtectedSyslogSegmentEvidence(grant.raw, grant.proof, launch).verify_binding(grant.raw, launch)
         return factory
-    except (OSError, ValueError, TypeError, RuntimeError):
+    except (OSError, ValueError, TypeError, RuntimeError, DatabaseError):
         return None
