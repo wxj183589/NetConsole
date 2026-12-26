@@ -252,7 +252,7 @@ def test_real_http_start_current_status_stop_and_idempotent_replay(route_runtime
 
 
 def test_start_returns_before_slow_child_dispatch(route_runtime, monkeypatch):
-    from threading import Event
+    from threading import Event, Thread
 
     site, runtime, _device_id, _address_id = route_runtime
     module, _parents, _children = _install_fake_journal(monkeypatch)
@@ -275,7 +275,10 @@ def test_start_returns_before_slow_child_dispatch(route_runtime, monkeypatch):
 
     monkeypatch.setattr(route.TracksideOpticalParentService, "start_pending", slow_dispatch)
     route.install_persistent_trackside_optical_parent_route(app, site, "a" * 32, runtime=runtime, adapters={})
-    client = TestClient(app)
+    context = TestClient(app)
+    client = context.__enter__()
+    shutdown_done = Event()
+    shutdown_thread = None
     started = client.post(
         f"/api/v2/integer/catalog/fit-ap-optical/parent/start?site_id={site.site_id}&requested_launch_id={'a' * 32}",
         headers={"Idempotency-Key": "123456789abc123456789abc12345678"},
@@ -285,8 +288,64 @@ def test_start_returns_before_slow_child_dispatch(route_runtime, monkeypatch):
         assert started.status_code == 202
         assert started.json()["parent_task_id"] == 101
         assert entered.wait(timeout=2)
+        shutdown_thread = Thread(
+            target=lambda: (context.__exit__(None, None, None), shutdown_done.set()),
+        )
+        shutdown_thread.start()
+        assert not shutdown_done.wait(timeout=0.05)
     finally:
         release.set()
+        if shutdown_thread is not None:
+            shutdown_thread.join(timeout=2)
+        if not shutdown_done.is_set():
+            context.__exit__(None, None, None)
+        assert shutdown_done.is_set()
+
+
+def test_startup_recovery_terminalizes_cancelled_parent_without_dispatch(route_runtime, monkeypatch):
+    from threading import Event
+
+    site, runtime, device_id, address_id = route_runtime
+    module, parents, children_by_parent = _install_fake_journal(monkeypatch)
+    _install_fake_scope(monkeypatch, site, device_id, address_id)
+    from netconsole.application.rail_transit.v2_frozen_static_scope import capture_frozen_static_scope
+    from netconsole.backend import v2_product_trackside_optical_parent_route as route
+
+    scope = capture_frozen_static_scope(site)
+    parent = Parent(101, site.site_id, "FIT_AP_OPTICAL_PARENT", "1" * 32, scope, scope.static_revision, "PRIMARY", revision=1, cancel_intent=True, aggregate_state="CANCEL_REQUESTED")
+    child = Child(ParentChildIdentity("SWITCH_PORT_INVENTORY", device_id, device_id, None, address_id, "PRIMARY"))
+    parents[parent.parent_task_id] = parent
+    children_by_parent[parent.parent_task_id] = [child]
+
+    recovery_finished = Event()
+    original_recover = route.TracksideOpticalParentService.recover
+
+    def observe_recovery(self, journal_site, parent_task_id):
+        result = original_recover(self, journal_site, parent_task_id)
+        recovery_finished.set()
+        return result
+
+    def reject_dispatch(self, *args, **kwargs):
+        raise AssertionError("startup recovery must not dispatch or replay a parent")
+
+    monkeypatch.setattr(route.TracksideOpticalParentService, "recover", observe_recovery)
+    monkeypatch.setattr(route.TracksideOpticalParentService, "start_pending", reject_dispatch)
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def desktop_auth(request, call_next):
+        request.state.desktop_session_authenticated = True
+        return await call_next(request)
+
+    route.install_persistent_trackside_optical_parent_route(app, site, "a" * 32, runtime=runtime, adapters={})
+    with TestClient(app) as client:
+        assert recovery_finished.wait(timeout=2)
+        assert parents[parent.parent_task_id].aggregate_state == "CANCELLED"
+        assert children_by_parent[parent.parent_task_id][0].state == "CANCELLED"
+        current = client.get(
+            f"/api/v2/integer/catalog/fit-ap-optical/parent/current?site_id={site.site_id}&requested_launch_id={'a' * 32}"
+        )
+        assert current.status_code == 200 and current.json()["status"] == "idle"
 
 
 def test_route_rejects_changed_idempotency_scope_and_invalid_role(route_runtime, monkeypatch):
