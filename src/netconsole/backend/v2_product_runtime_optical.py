@@ -2,10 +2,11 @@
 
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from hashlib import sha256
 from sqlite3 import DatabaseError
 
 from netconsole.application.rail_transit.v2_persistent_fit_ap import FitApOpticalCapture, TrustedFitApTargetApproval
-from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import ApprovedFitApOpticalSlot
+from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import ApprovedFitApOpticalSlot, NativeFitApOpticalDeferred
 from netconsole.backend.v2_product_fit_ap_credentials import PendingFitApCredential
 from netconsole.backend.v2_product_fit_ap_optical_approval import ProductFitApOpticalOwner
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
@@ -16,6 +17,29 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
 )
 from netconsole.repositories.v2_persistent_fit_ap_target import IntegerFitApRequest, _read_current_fit_ap_address
 from netconsole.repositories.v2_persistent_fit_ap_optical import read_fit_ap_optical_current
+
+
+def _require_parent_child_admission_metadata(parent_admission, child_ref):
+    if (getattr(parent_admission, "child_ref", None) != child_ref
+            or type(getattr(parent_admission, "attempt_number", None)) is not int
+            or parent_admission.attempt_number <= 0
+            or type(getattr(parent_admission, "parent_revision", None)) is not int
+            or parent_admission.parent_revision <= 0):
+        raise PermissionError("FIT-AP parent child admission metadata differs")
+
+
+def _resolve_parent_optical_frozen_target(scope, *, scope_target_id, device_id, address_id, address_role):
+    frozen_targets = [target for target in scope.targets if target.device_id == str(scope_target_id)]
+    if len(frozen_targets) != 1 or frozen_targets[0].kind != "fit_ap" or scope_target_id != device_id:
+        raise PermissionError("FIT-AP target is absent or ambiguous in frozen scope")
+    frozen = frozen_targets[0]
+    frozen_addresses = [item for item in frozen.addresses if (
+        item.address_id == str(address_id) and item.role == address_role
+    )]
+    if len(frozen_addresses) != 1:
+        raise PermissionError("FIT-AP address is absent or ambiguous in frozen scope")
+    from netconsole.core.v2_integer_identity import require_id
+    return frozen_addresses[0].role, frozen_addresses[0].address, require_id(int(frozen.ac_id))
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +56,30 @@ class RuntimeOpticalBinding:
             slot.target.reservation.guard_file_id, slot.static_file_id, slot.dynamic_file_id,
             slot.raw_directory_id, slot.raw_file_id, slot.receipt_file_id,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class ParentChildEvidence:
+    task_id: int
+    session_id: int
+    operation: str
+    source_id: int
+    generation_id: int
+    device_id: int
+    address_id: int
+    role: str
+    outcome: str
+    fact_count: int | None
+    raw_receipt_sha256: str | None
+    receipt_refs: tuple[dict[str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ParentChildUnresolved:
+    task_id: int
+    session_id: int
+    state: str
+    reason: str
 
 
 class RuntimeFitApOpticalOwner(ProductFitApOpticalOwner):
@@ -368,7 +416,7 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                 raise PermissionError("runtime optical controller local binding cannot be safely allocated")
             return controller_id, None, addresses[0][0]
 
-    def _make_owner(self, device_id: int, address_id: int):
+    def _make_owner(self, device_id: int, address_id: int, *, parent_child=None):
         from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
 
         runtime = self._admission
@@ -399,10 +447,23 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
             if _read_current_fit_ap_address(site, target) != ap.address:
                 raise PermissionError("runtime optical Static relation changed")
             approved = TrustedFitApTargetApproval(p.reservation, target, ap.address)
-            admitted = admit_collection_task(
-                site, operation=self.operation, session_id=None, source_id=ap.source_id,
-                generation_id=ap.generation_id, device_id=ap.device_id, address_id=ap.address_id, role=ap.role,
-            )
+            if parent_child is None:
+                admitted = admit_collection_task(
+                    site, operation=self.operation, session_id=None, source_id=ap.source_id,
+                    generation_id=ap.generation_id, device_id=ap.device_id, address_id=ap.address_id, role=ap.role,
+                )
+            else:
+                child_ref, admit, expected_role, expected_address, expected_ac_id = parent_child
+                if (ap.role, ap.address, controller_id) != (expected_role, expected_address, expected_ac_id):
+                    raise PermissionError("runtime optical target differs from frozen parent child")
+                parent_admission = admit(ap.source_id, ap.generation_id)
+                _require_parent_child_admission_metadata(parent_admission, child_ref)
+                admitted = getattr(parent_admission, "admission", None)
+                if type(admitted) is not CollectionAdmission or (
+                    admitted.site_id, admitted.operation, admitted.source_id, admitted.generation_id,
+                    admitted.device_id, admitted.address_id, admitted.role
+                ) != (site.site_id, self.operation, ap.source_id, ap.generation_id, ap.device_id, ap.address_id, ap.role):
+                    raise PermissionError("runtime optical parent admission differs from exact FIT-AP target")
             try:
                 directory_id, raw_id, receipt_id = provision_finite_raw(
                     root, site, held, operation_directory="fit_ap_optical", session_id=admitted.session_id,
@@ -421,6 +482,204 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
             with runtime.hold_site() as (site, _, __):
                 finish_collection_task(site, admitted, outcome="FAILED", error_code=type(exc).__name__)
             raise
+
+    def prepare_parent_child_target(self, *, parent_task_id, child_ref, scope, identity, request_id, admit):
+        """Prepare one exact parent-owned FIT-AP optical child without dispatching it."""
+        from netconsole.application.rail_transit.v2_frozen_static_scope import FrozenStaticScopeSnapshot
+        from netconsole.backend.v2_product_runtime_mesh import _MAX_RETAINED, _Prepared, _TERMINAL
+        from netconsole.core.v2_integer_identity import require_id
+        from netconsole.repositories.v2_parent_child_journal import ParentChildIdentity
+        from netconsole.storage.v2_catalog_operator_receipt import _hex
+        require_id(parent_task_id)
+        if type(scope) is not FrozenStaticScopeSnapshot or type(identity) is not ParentChildIdentity:
+            raise TypeError("frozen parent scope and exact child identity required")
+        device_id, address_id = require_id(identity.target_id), require_id(identity.address_id)
+        scope_target_id = require_id(identity.scope_target_id)
+        if identity.child_kind != "FIT_AP_OPTICAL":
+            raise PermissionError("parent child is not an exact FIT-AP optical identity")
+        if scope.site_id != str(self._admission.enrollment.site_id) or scope.address_role != identity.address_role:
+            raise PermissionError("optical parent scope differs")
+        if not _hex(child_ref, 64) or not _hex(request_id, 32) or not callable(admit):
+            raise ValueError("parent child reference, request id, or admission callback is invalid")
+        expected_role, expected_address, expected_ac_id = _resolve_parent_optical_frozen_target(
+            scope, scope_target_id=scope_target_id, device_id=device_id, address_id=address_id,
+            address_role=identity.address_role,
+        )
+        with self._lock:
+            if self._stopping or request_id in self._seen_requests:
+                raise PermissionError("optical parent child unavailable or duplicate")
+            for item in self._prepared.values():
+                owner = item.owner
+                if owner.unattended_state in {"BUSY", "NOT_STARTED", "DRAIN_UNCONFIRMED"} and (
+                    item.device_id == device_id or owner._runtime_binding.slot.capture.target.ac_id == expected_ac_id
+                ):
+                    raise RuntimeError("same optical AC or target already owns a native task")
+            if len(self._prepared) >= _MAX_RETAINED:
+                stale_id = next((key for key, item in self._prepared.items()
+                    if item.owner.unattended_state not in {"BUSY", "NOT_STARTED", "DRAIN_UNCONFIRMED"}
+                    and (snapshot := item.owner.task_snapshot())["status"] == "READ"
+                    and len(snapshot["tasks"]) == 1 and snapshot["tasks"][0]["state"] in _TERMINAL), None)
+                if stale_id is None:
+                    raise RuntimeError("optical owner retention full")
+                del self._prepared[stale_id]
+            owner = self._make_owner(
+                device_id, address_id, parent_child=(child_ref, admit, expected_role, expected_address, expected_ac_id),
+            )
+            prepared = _Prepared(request_id, owner, device_id, address_id)
+            self._seen_requests.add(request_id)
+            self._prepared[request_id] = prepared
+            return prepared
+
+    def dispatch_parent_child(self, prepared):
+        """Dispatch only the exact FIT-AP owner mounted by parent-child prepare."""
+        from netconsole.backend.v2_product_optical_batch import OpticalGroupTarget
+        from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
+        from netconsole.backend.v2_persistent_collection_admission import _QUEUE_START_SECONDS, _RAW_LIMIT, catalog_collection_job_id
+        from netconsole.core.v2_collection_scheduler import ScheduleAdmission
+        from time import monotonic
+        if self.batch is None:
+            raise RuntimeError("optical parent child requires the shared collection scheduler")
+        with self._lock:
+            item = self._prepared.get(getattr(prepared, "request_id", None))
+            if item is None or item is not prepared:
+                raise PermissionError("exact prepared FIT-AP parent child required")
+        request_id, device_id, address_id, owner = item.request_id, item.device_id, item.address_id, item.owner
+        target_binding=owner._runtime_binding.slot.capture.target
+        target=OpticalGroupTarget(str(device_id),str(address_id),str(target_binding.ac_id),target_binding.role,owner._runtime_binding.slot.target.approved_address)
+        store=ProductSshCredentialStore(self._admission)
+        key,_=self.batch._credential_key(store,target)
+        config=store.resolve(device_id,address_id,expected_scope=key)
+        if config is None or not self.batch.lease_active():
+            raise PermissionError("optical parent child credential or lease unavailable")
+        deadline=monotonic()+_QUEUE_START_SECONDS
+        def run(stop):
+            if stop.is_set() or monotonic()>=deadline or not self.batch.lease_active():
+                return False
+            self.provide(request_id,owner.pending.scope,config.port,config.username,config.password)
+            try:
+                return self.run(device_id,address_id,dispatch_id=request_id)
+            except NativeFitApOpticalDeferred:
+                return True
+        admission,future=self.batch.scheduler.submit(catalog_collection_job_id(self.operation,self._admission.enrollment.site_id,device_id),
+            f"{self._admission.enrollment.site_id}:{device_id}",run,estimated_raw_bytes=_RAW_LIMIT,
+            dependency_keys=(f"{self._admission.enrollment.site_id}:{target_binding.ac_id}",),owner_token=owner)
+        if admission!=ScheduleAdmission.ACCEPTED or future is None:
+            raise RuntimeError("optical parent child scheduler admission rejected")
+        future.result(timeout=_QUEUE_START_SECONDS+120)
+        evidence = self._parent_child_evidence(owner)
+        admission = owner._runtime_binding.admission
+        if (evidence.task_id, evidence.session_id, evidence.device_id, evidence.address_id, evidence.role) != (
+            admission.task_id, admission.session_id, device_id, address_id, owner._runtime_binding.slot.capture.target.role
+        ):
+            raise PermissionError("optical parent child terminal evidence changed")
+        return evidence
+
+    def cancel_parent_child(self, task_id, session_id):
+        item = self._parent_child_owner(task_id, session_id)
+        owner = item.owner
+        owner.request_shutdown()
+        if self.batch is not None:
+            from netconsole.backend.v2_persistent_collection_admission import catalog_collection_job_id
+            key = catalog_collection_job_id(self.operation, owner._runtime_binding.admission.site_id, item.device_id)
+            self.batch.scheduler.cancel_owned(key, owner)
+            if owner.unattended_state == "DRAIN_UNCONFIRMED":
+                self.recover_parked_owner(owner, self.batch.scheduler, item.device_id)
+            return owner.shutdown_drained and not self.batch.scheduler.owns_job(key, owner)
+        return owner.shutdown_drained
+
+    def read_parent_child(self, task_id, session_id):
+        try:
+            item = self._parent_child_owner(task_id, session_id)
+        except PermissionError:
+            return self._read_persisted_parent_child(task_id, session_id)
+        owner = item.owner
+        if owner._runtime_binding.admission.session_id != session_id:
+            raise PermissionError("exact FIT-AP parent child session required")
+        return self._parent_child_evidence(owner)
+
+    def cancel_unstarted_parent_child(self, task_id, session_id):
+        try:
+            item = self._parent_child_owner(task_id, session_id)
+        except PermissionError:
+            # With no current native owner, a persisted ADMITTED row alone
+            # does not prove that the owner can be safely terminalized.
+            with self._admission.hold_site() as (site, _, __):
+                task = read_collection_task(site, task_id)
+                if task is None or (task.session_id, task.operation) != (session_id, self.operation):
+                    raise PermissionError("exact persisted FIT-AP parent child required")
+            return ParentChildUnresolved(task_id, session_id, task.state, "owner absent; cancellation drain unconfirmed")
+        owner = item.owner
+        with self._admission.hold_site() as (site, _, __):
+            task = read_collection_task(site, task_id)
+            if task is None or (task.session_id, task.operation, task.state) != (session_id, self.operation, "ADMITTED"):
+                raise PermissionError("optical parent child is no longer an exact unstarted admission")
+        owner.request_shutdown()
+        return self.read_parent_child(task_id, session_id)
+
+    def _parent_child_evidence(self, owner):
+        admission = owner._runtime_binding.admission
+        if owner.unattended_state == "DRAIN_UNCONFIRMED":
+            with self._admission.hold_site() as (site, _, __):
+                task = read_collection_task(site, admission.task_id)
+            if task is None or (task.session_id, task.operation, task.state, task.outcome) != (
+                admission.session_id, admission.operation, "DRAIN_UNCONFIRMED", "DRAIN_UNCONFIRMED",
+            ):
+                raise PermissionError("exact FIT-AP optical drain task unavailable")
+            return ParentChildEvidence(
+                task.task_id, task.session_id, task.operation, admission.source_id, admission.generation_id,
+                admission.device_id, admission.address_id, admission.role, "DRAIN_UNCONFIRMED", None, None, (),
+            )
+        proof = owner.read_collection_evidence(owner.last_task_id)
+        row = proof.item
+        refs = ()
+        if row.raw_receipt_sha256 is not None:
+            with self._admission.hold_site() as (site, _, __):
+                from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+                _, payload, receipt = read_collection_raw_evidence(site, row.task_id)
+            slot = owner._runtime_binding.slot
+            refs = (
+                {"kind": "raw_payload", "id": str(slot.raw_file_id), "sha256": sha256(payload).hexdigest()},
+                {"kind": "raw_receipt", "id": str(slot.receipt_file_id), "sha256": sha256(receipt).hexdigest()},
+            )
+        return ParentChildEvidence(
+            row.task_id, row.session_id, row.operation, admission.source_id, admission.generation_id,
+            row.device_id, row.address_id, row.role, row.outcome or "FAILED", row.fact_count,
+            row.raw_receipt_sha256, refs,
+        )
+
+    def _read_persisted_parent_child(self, task_id, session_id):
+        from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
+        with self._admission.hold_site() as (site, _, __):
+            task = read_collection_task(site, task_id)
+            row = read_collection_history_task(site, task_id)
+            if task is None or (task.session_id, task.operation) != (session_id, self.operation):
+                raise PermissionError("exact persisted FIT-AP parent child required")
+            if row is None:
+                return ParentChildUnresolved(task_id, session_id, task.state, "terminal History evidence unavailable")
+            if (row.session_id, row.operation) != (session_id, self.operation):
+                raise PermissionError("exact FIT-AP parent child History identity differs")
+            refs = ()
+            if row.raw_receipt_sha256 is not None:
+                from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+                _, payload, receipt = read_collection_raw_evidence(site, task_id)
+                refs = (
+                    {"kind": "raw_payload", "id": str(row.raw_file_id), "sha256": sha256(payload).hexdigest()},
+                    {"kind": "raw_receipt", "id": str(row.receipt_file_id), "sha256": sha256(receipt).hexdigest()},
+                )
+        return ParentChildEvidence(
+            row.task_id, row.session_id, row.operation, row.source_id, row.generation_id,
+            row.device_id, row.address_id, row.role, row.outcome, row.fact_count,
+            row.raw_receipt_sha256, refs,
+        )
+
+    def _parent_child_owner(self, task_id, session_id):
+        with self._lock:
+            matches = [item for item in self._prepared.values() if (
+                item.owner._runtime_binding.admission.task_id, item.owner._runtime_binding.admission.session_id
+            ) == (task_id, session_id)]
+        if len(matches) != 1:
+            raise PermissionError("exact current-launch optical parent child required")
+        return matches[0]
 
     def read_current(self, *, fit_ap_id, address_id, after, limit):
         from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target

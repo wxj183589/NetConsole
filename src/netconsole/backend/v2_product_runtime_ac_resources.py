@@ -1,6 +1,7 @@
 """Ordinary AC/FIT-AP resource task using the existing finite native owner."""
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from hashlib import sha256
 from sqlite3 import DatabaseError
 
 from netconsole.application.rail_transit.v2_persistent_ac_resources import ApprovedAcResourceSlot, _read_current_address
@@ -10,14 +11,23 @@ from netconsole.backend.v2_product_fit_ap_credentials import PendingAcResourceCr
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
 from netconsole.backend.v2_persistent_collection_admission import catalog_collection_job_id
 from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator
-from netconsole.core.v2_integer_identity import encode_id
+from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task,
+    CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_history_task, read_collection_task,
 )
 from netconsole.repositories.v2_persistent_fit_ap_resources import (
     _qualify, _ac_transaction_guard, read_fit_ap_resource_current, _FIT_AP_RESOURCE_CURRENT_DDL, _FIT_AP_RESOURCE_FACTS_DDL,
 )
 from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
+
+
+def _require_parent_child_admission_metadata(parent_admission, child_ref):
+    if (getattr(parent_admission, "child_ref", None) != child_ref
+            or type(getattr(parent_admission, "attempt_number", None)) is not int
+            or parent_admission.attempt_number <= 0
+            or type(getattr(parent_admission, "parent_revision", None)) is not int
+            or parent_admission.parent_revision <= 0):
+        raise PermissionError("AC resource parent child admission metadata differs")
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +43,30 @@ class RuntimeAcResourceBinding:
         return (slot.reservation.enrollment.approved_root_file_id, slot.reservation.guard_file_id,
                 slot.static_file_id, slot.dynamic_file_id, slot.raw_directory_id, slot.raw_file_id,
                 slot.receipt_file_id)
+
+
+@dataclass(frozen=True, slots=True)
+class ParentChildEvidence:
+    task_id: int
+    session_id: int
+    operation: str
+    source_id: int
+    generation_id: int
+    device_id: int
+    address_id: int
+    role: str
+    outcome: str
+    fact_count: int | None
+    raw_receipt_sha256: str | None
+    receipt_refs: tuple[dict[str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ParentChildUnresolved:
+    task_id: int
+    session_id: int
+    state: str
+    reason: str
 
 
 class RuntimeAcResourceOwner(RuntimeFiniteSshDrainOwner, ProductAcResourceOwner):
@@ -220,6 +254,27 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
         drained = owner.shutdown_drained and after["state"] in {"COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"}
         return {**after, "drain": "DRAINED" if drained else "DRAIN_PENDING"}
 
+    def _control_status(self, item, scheduler):
+        owner = item.owner
+        admission = owner._drain_admission()
+        with self._admission.hold_site() as (site, _, __):
+            task = read_collection_task(site, admission.task_id)
+            history = read_collection_history_task(site, admission.task_id)
+        if task is None or (task.session_id, task.operation) != (admission.session_id, admission.operation):
+            raise PermissionError("exact persisted AC resource task unavailable")
+        if history is not None and (history.session_id, history.operation) != (admission.session_id, admission.operation):
+            raise PermissionError("exact AC resource History differs from Tasks owner")
+        key = catalog_collection_job_id(self.operation, admission.site_id, item.device_id)
+        active = scheduler.owns_job(key, owner)
+        cancelable = active or task.state in {"ADMITTED", "DISPATCH_CLAIMED", "RUNNING", "DRAIN_UNCONFIRMED"}
+        return {
+            "task_id": encode_id(task.task_id), "session_id": encode_id(task.session_id),
+            "operation": task.operation, "state": task.state, "outcome": task.outcome,
+            "fact_count": task.fact_count,
+            "raw_receipt_sha256": history.raw_receipt_sha256 if history is not None else None,
+            "individual_cancel_available": cancelable,
+        }
+
     def read_batch_evidence(self, dispatch):
         with self._lock:
             owner = self._get(dispatch).owner
@@ -269,7 +324,7 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
             self.batch.recover()
         return (self.batch is None or not self.batch.busy) and super().shutdown_drained
 
-    def _make_owner(self,device_id,address_id):
+    def _make_owner(self,device_id,address_id,*,parent_child=None):
         from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
         runtime=self._admission
         p=runtime.pins
@@ -284,8 +339,22 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
             qualify_runtime_ac_resource(site)
             capture=IntegerAcResourceCapture(site.site_id,target.source_id,target.generation_id,
                 target.device_id,target.address_id,target.role,target.address)
-            admitted=admit_collection_task(site,operation=self.operation,session_id=None,source_id=target.source_id,
-                generation_id=target.generation_id,device_id=target.device_id,address_id=target.address_id,role=target.role)
+            if parent_child is None:
+                admitted=admit_collection_task(site,operation=self.operation,session_id=None,source_id=target.source_id,
+                    generation_id=target.generation_id,device_id=target.device_id,address_id=target.address_id,role=target.role)
+            else:
+                child_ref, admit, expected_role, expected_address = parent_child
+                if (target.role, target.address) != (expected_role, expected_address):
+                    raise PermissionError("AC resource target differs from frozen parent child")
+                parent_admission=admit(target.source_id,target.generation_id)
+                _require_parent_child_admission_metadata(parent_admission, child_ref)
+                admitted=getattr(parent_admission,"admission",None)
+                if type(admitted) is not CollectionAdmission or (
+                    admitted.site_id,admitted.operation,admitted.source_id,admitted.generation_id,
+                    admitted.device_id,admitted.address_id,admitted.role
+                )!=(site.site_id,self.operation,target.source_id,target.generation_id,
+                    target.device_id,target.address_id,target.role):
+                    raise PermissionError("AC resource parent admission differs from exact runtime target")
             try:
                 directory,raw,receipt=provision_finite_raw(root,site,held,operation_directory="ac_fit_ap_resources",
                     session_id=admitted.session_id)
@@ -302,6 +371,205 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
                 finish_collection_task(site,admitted,outcome="FAILED",error_code=type(exc).__name__)
             raise
 
+    def prepare_parent_child_target(self, *, parent_task_id, child_ref, scope, identity, request_id, admit):
+        """Prepare one exact parent-owned AC resource child without dispatching it."""
+        from netconsole.backend.v2_product_runtime_mesh import _MAX_RETAINED, _Prepared
+        from netconsole.storage.v2_catalog_operator_receipt import _hex
+        from netconsole.application.rail_transit.v2_frozen_static_scope import FrozenStaticScopeSnapshot
+        from netconsole.core.v2_integer_identity import require_id
+        from netconsole.repositories.v2_parent_child_journal import ParentChildIdentity
+        require_id(parent_task_id)
+        if type(scope) is not FrozenStaticScopeSnapshot or type(identity) is not ParentChildIdentity:
+            raise TypeError("frozen parent scope and exact child identity required")
+        device_id, address_id = require_id(identity.target_id), require_id(identity.address_id)
+        scope_target_id = require_id(identity.scope_target_id)
+        if identity.child_kind != "AC_RESOURCES":
+            raise PermissionError("parent child is not an exact AC resource identity")
+        if scope.site_id != str(self._admission.enrollment.site_id) or scope.address_role != identity.address_role:
+            raise PermissionError("AC resource parent scope differs")
+        if not _hex(child_ref, 64) or not _hex(request_id, 32) or not callable(admit):
+            raise ValueError("parent child reference, request id, or admission callback is invalid")
+        frozen_targets = [target for target in scope.targets if target.device_id == str(scope_target_id)]
+        if len(frozen_targets) != 1:
+            raise PermissionError("AC resource scope target is absent or ambiguous in frozen scope")
+        frozen = frozen_targets[0]
+        if scope_target_id == device_id:
+            if frozen.kind != "ac":
+                raise PermissionError("AC resource target kind differs from frozen scope")
+            frozen_addresses = [item for item in frozen.addresses if (
+                item.address_id == str(address_id) and item.role == identity.address_role
+            )]
+            if len(frozen_addresses) != 1:
+                raise PermissionError("AC resource address is absent or ambiguous in frozen scope")
+            expected_role, expected_address = frozen_addresses[0].role, frozen_addresses[0].address
+        else:
+            # The journal's frozen member can be the FIT-AP while the native
+            # AC resource owner targets that member's associated AC. The AC
+            # address itself is revalidated by _make_owner against the live
+            # approved integer-address record before admission.
+            if frozen.kind != "fit_ap" or frozen.ac_id != str(device_id):
+                raise PermissionError("AC resource target is not the frozen FIT-AP associated AC")
+            target = self._admission.preview_target(device_id, address_id)
+            if target.kind != "ac" or target.role != identity.address_role:
+                raise PermissionError("AC resource address differs from the current approved AC target")
+            expected_role, expected_address = target.role, target.address
+        with self._lock:
+            if self._stopping or not _hex(request_id,32) or request_id in self._seen_requests:
+                raise PermissionError("AC resource parent child unavailable or duplicate")
+            for item in self._prepared.values():
+                if item.device_id==device_id and item.owner.unattended_state in {"BUSY","NOT_STARTED","DRAIN_UNCONFIRMED"}:
+                    raise RuntimeError("same AC already owns a native task")
+            if len(self._prepared)>=_MAX_RETAINED:
+                raise RuntimeError("AC resource owner retention full")
+            owner=self._make_owner(device_id,address_id,parent_child=(child_ref,admit,expected_role,expected_address))
+            capture=owner._runtime_binding.slot.capture
+            if (capture.role,capture.approved_address)!=(expected_role,expected_address):
+                owner.request_shutdown()
+                with self._admission.hold_site() as (site,_,__):
+                    finish_collection_task(site,owner._runtime_binding.admission,outcome="FAILED",error_code="TARGET_CHANGED_BEFORE_DISPATCH")
+                raise PermissionError("AC management address changed before parent dispatch")
+            prepared = _Prepared(request_id,owner,device_id,address_id)
+            self._seen_requests.add(request_id)
+            self._prepared[request_id]=prepared
+            return prepared
+
+    def dispatch_parent_child(self,prepared):
+        """Dispatch only the exact owner mounted by parent-child prepare."""
+        from netconsole.backend.v2_product_ac_resource_batch import AcResourceBatchTarget
+        from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
+        from netconsole.backend.v2_persistent_collection_admission import _QUEUE_START_SECONDS, _RAW_LIMIT
+        from netconsole.core.v2_collection_scheduler import ScheduleAdmission
+        from time import monotonic
+        if self.batch is None:
+            raise RuntimeError("AC parent child requires the shared collection scheduler")
+        with self._lock:
+            item = self._prepared.get(getattr(prepared, "request_id", None))
+            if item is None or item is not prepared:
+                raise PermissionError("exact prepared AC parent child required")
+        request_id, device_id, address_id, owner = item.request_id, item.device_id, item.address_id, item.owner
+        capture=owner._runtime_binding.slot.capture
+        target=AcResourceBatchTarget(str(device_id),str(address_id),capture.role,capture.approved_address)
+        store=ProductSshCredentialStore(self._admission)
+        key,_=self.batch._credential_key(store,target)
+        config=store.resolve(device_id,address_id,expected_scope=key)
+        if config is None or not self.batch.lease_active():
+            raise PermissionError("AC parent child credential or lease unavailable")
+        deadline=monotonic()+_QUEUE_START_SECONDS
+        def run(stop):
+            if stop.is_set() or monotonic()>=deadline or not self.batch.lease_active():
+                return False
+            self.provide(request_id,owner.pending.scope,config.port,config.username,config.password)
+            return self.run(device_id,address_id,dispatch_id=request_id)
+        from netconsole.backend.v2_persistent_collection_admission import catalog_collection_job_id
+        admission,future=self.batch.scheduler.submit(catalog_collection_job_id(self.operation,self._admission.enrollment.site_id,device_id),
+            f"{self._admission.enrollment.site_id}:{device_id}",run,estimated_raw_bytes=_RAW_LIMIT,owner_token=owner)
+        if admission!=ScheduleAdmission.ACCEPTED or future is None:
+            raise RuntimeError("AC parent child scheduler admission rejected")
+        future.result(timeout=_QUEUE_START_SECONDS+120)
+        evidence = self._parent_child_evidence(owner)
+        if (evidence.task_id,evidence.session_id,evidence.device_id,evidence.address_id,evidence.role)!=(
+            owner._runtime_binding.admission.task_id,owner._runtime_binding.admission.session_id,device_id,address_id,
+            owner._runtime_binding.slot.capture.role):
+            raise PermissionError("AC parent child terminal evidence changed")
+        return evidence
+
+    def cancel_parent_child(self,task_id,session_id):
+        item=self._task_owner(task_id,session_id)
+        owner = item.owner
+        owner.request_shutdown()
+        if self.batch is not None:
+            from netconsole.backend.v2_persistent_collection_admission import catalog_collection_job_id
+            key = catalog_collection_job_id(self.operation, owner._runtime_binding.admission.site_id, item.device_id)
+            self.batch.scheduler.cancel_owned(key, owner)
+            if owner.unattended_state == "DRAIN_UNCONFIRMED":
+                self.recover_parked_owner(owner, self.batch.scheduler, item.device_id)
+            return owner.shutdown_drained and not self.batch.scheduler.owns_job(key, owner)
+        return owner.shutdown_drained
+
+    def read_parent_child(self,task_id,session_id):
+        try:
+            item=self._task_owner(task_id,session_id)
+        except PermissionError:
+            return self._read_persisted_parent_child(task_id, session_id)
+        owner=item.owner
+        if owner._runtime_binding.admission.session_id != session_id:
+            raise PermissionError("exact AC parent child session required")
+        return self._parent_child_evidence(owner)
+
+    def cancel_unstarted_parent_child(self,task_id,session_id):
+        try:
+            item = self._task_owner(task_id, session_id)
+        except PermissionError:
+            # No native owner remains to prove that an ADMITTED row was never
+            # dispatched. Preserve uncertainty for the parent journal.
+            with self._admission.hold_site() as (site, _, __):
+                task = read_collection_task(site, task_id)
+                if task is None or (task.session_id, task.operation) != (session_id, self.operation):
+                    raise PermissionError("exact persisted AC parent child required")
+            return ParentChildUnresolved(task_id, session_id, task.state, "owner absent; no safe terminal proof")
+        owner = item.owner
+        with self._admission.hold_site() as (site, _, __):
+            task=read_collection_task(site,task_id)
+            if task is None or (task.session_id,task.operation,task.state)!=(session_id,self.operation,"ADMITTED"):
+                raise PermissionError("AC parent child is no longer an exact unstarted admission")
+        owner.request_shutdown()
+        return self.read_parent_child(task_id, session_id)
+
+    def _parent_child_evidence(self, owner):
+        admission = owner._runtime_binding.admission
+        if owner.unattended_state == "DRAIN_UNCONFIRMED":
+            with self._admission.hold_site() as (site, _, __):
+                task = read_collection_task(site, admission.task_id)
+            if task is None or (task.session_id, task.operation, task.state, task.outcome) != (
+                admission.session_id, admission.operation, "DRAIN_UNCONFIRMED", "DRAIN_UNCONFIRMED",
+            ):
+                raise PermissionError("exact AC resource drain task unavailable")
+            return ParentChildEvidence(
+                task.task_id, task.session_id, task.operation, admission.source_id, admission.generation_id,
+                admission.device_id, admission.address_id, admission.role, "DRAIN_UNCONFIRMED", None, None, (),
+            )
+        proof = owner.read_collection_evidence(owner.last_task_id)
+        row = proof.item
+        refs = ()
+        if row.raw_receipt_sha256 is not None:
+            with self._admission.hold_site() as (site, _, __):
+                from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+                _, payload, receipt = read_collection_raw_evidence(site, row.task_id)
+            slot = owner._runtime_binding.slot
+            refs = (
+                {"kind": "raw_payload", "id": str(slot.raw_file_id), "sha256": sha256(payload).hexdigest()},
+                {"kind": "raw_receipt", "id": str(slot.receipt_file_id), "sha256": sha256(receipt).hexdigest()},
+            )
+        return ParentChildEvidence(
+            row.task_id, row.session_id, row.operation, admission.source_id, admission.generation_id,
+            row.device_id, row.address_id, row.role, row.outcome or "FAILED", row.fact_count,
+            row.raw_receipt_sha256, refs,
+        )
+
+    def _read_persisted_parent_child(self, task_id, session_id):
+        from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
+        with self._admission.hold_site() as (site, _, __):
+            task = read_collection_task(site, task_id)
+            row = read_collection_history_task(site, task_id)
+            if task is None or (task.session_id, task.operation) != (session_id, self.operation):
+                raise PermissionError("exact persisted AC parent child required")
+            if row is None:
+                return ParentChildUnresolved(task_id, session_id, task.state, "terminal History evidence unavailable")
+            if (row.session_id, row.operation) != (session_id, self.operation):
+                raise PermissionError("exact AC parent child History identity differs")
+            refs = ()
+            if row.raw_receipt_sha256 is not None:
+                from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+                _, payload, receipt = read_collection_raw_evidence(site, task_id)
+                refs = (
+                    {"kind": "raw_payload", "id": str(row.raw_file_id), "sha256": sha256(payload).hexdigest()},
+                    {"kind": "raw_receipt", "id": str(row.receipt_file_id), "sha256": sha256(receipt).hexdigest()},
+                )
+        return ParentChildEvidence(
+            row.task_id, row.session_id, row.operation, row.source_id, row.generation_id,
+            row.device_id, row.address_id, row.role, row.outcome, row.fact_count,
+            row.raw_receipt_sha256, refs,
+        )
     def read_current(self,*,ac_id,address_id):
         with self._admission.hold_site() as (site,_,__):
             from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target

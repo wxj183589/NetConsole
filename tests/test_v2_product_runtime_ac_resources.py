@@ -12,7 +12,9 @@ from netconsole.application.rail_transit import v2_persistent_fit_ap_resources a
 from netconsole.backend import v2_product_ac_resources_approval as fixed
 from netconsole.backend import v2_product_runtime_admission as admission_module
 from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER
-from netconsole.backend.v2_product_runtime_ac_resources import ProductRuntimeAcResourceCoordinator, qualify_runtime_ac_resource
+from netconsole.backend.v2_product_runtime_ac_resources import (
+    ProductRuntimeAcResourceCoordinator, qualify_runtime_ac_resource, _require_parent_child_admission_metadata,
+)
 from netconsole.backend import v2_persistent_catalog as product
 from netconsole.backend.v2_product_runtime_mesh import runtime_finite_private_command
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
@@ -20,6 +22,31 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 from test_v2_product_runtime_optical import ordinary  # noqa: F401
+
+
+@pytest.mark.parametrize("attempt,revision", [(1, 1), (3, 7)])
+def test_ac_resource_parent_admission_requires_exact_attempt_metadata(attempt, revision):
+    from types import SimpleNamespace
+    _require_parent_child_admission_metadata(
+        SimpleNamespace(child_ref="c" * 64, attempt_number=attempt, parent_revision=revision), "c" * 64,
+    )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"child_ref": "d" * 64},
+        {"attempt_number": 0},
+        {"attempt_number": True},
+        {"parent_revision": 0},
+        {"parent_revision": True},
+    ],
+)
+def test_ac_resource_parent_admission_rejects_invalid_attempt_metadata(changes):
+    from types import SimpleNamespace
+    values = {"child_ref": "c" * 64, "attempt_number": 1, "parent_revision": 1} | changes
+    with pytest.raises(PermissionError):
+        _require_parent_child_admission_metadata(SimpleNamespace(**values), "c" * 64)
 
 _OUTPUTS={
     "display wlan ap all":"AP name APID State Model Serial ID Group name Online time\nAP-01 1 R/M WA6624X SN-01 default 1:00:00\n",
@@ -107,6 +134,18 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
             proof=owner.read_collection_evidence(int(result.json()["task_id"]))
             assert json.loads(proof.payload)==_OUTPUTS and proof.task.state=="COMPLETED"
             task_id=str(result.json()["task_id"])
+            child_evidence = owner.read_parent_child(int(task_id), proof.task.session_id)
+            assert (child_evidence.task_id, child_evidence.session_id, child_evidence.operation,
+                    child_evidence.device_id, child_evidence.address_id, child_evidence.outcome) == (
+                proof.task.task_id, proof.task.session_id, "AC_FIT_AP_RESOURCES", ac, backup, "OBSERVED",
+            )
+            assert {item["kind"] for item in child_evidence.receipt_refs} == {"raw_payload", "raw_receipt"}
+            retained = owner._prepared.copy()
+            owner._prepared.clear()
+            try:
+                assert owner.read_parent_child(int(task_id), proof.task.session_id) == child_evidence
+            finally:
+                owner._prepared.update(retained)
             snapshot=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()
             run=snapshot["other_runs"][0]
             assert run["owner"]=="ac_fit_ap_resources" and run["identity_origin"]=="HOST_BOUND_SESSION"
@@ -171,3 +210,27 @@ def test_runtime_ac_resource_capability_requires_both_actual_schemas(ordinary,do
         db.execute(f"DROP TABLE {table}")
     with pytest.raises((ValueError,RuntimeError)):
         qualify_runtime_ac_resource(site)
+
+
+def test_ac_parent_child_cold_unstarted_cancel_remains_unresolved(ordinary, enrolled_fit_ap):  # noqa: F811
+    from netconsole.backend.v2_product_runtime_ac_resources import ParentChildUnresolved
+    from netconsole.repositories.v2_persistent_collection_tasks import admit_collection_task, read_collection_task
+
+    f = ordinary
+    _, old, *_ = enrolled_fit_ap
+    coordinator = ProductRuntimeAcResourceCoordinator(
+        f.runtime, "AC_FIT_AP_RESOURCES", budget=ResourceBudget(), sample=lambda: ResourceSample(0),
+    )
+    with f.runtime.hold_site() as (active_site, _, __):
+        with f.runtime.hold_local_source(active_site) as source:
+            admission = admit_collection_task(
+                active_site, operation="AC_FIT_AP_RESOURCES", session_id=None,
+                source_id=source.source_id, generation_id=source.generation_id,
+                device_id=old.request.ac_id, address_id=old.request.address_id, role=old.request.role,
+            )
+        unresolved = coordinator.cancel_unstarted_parent_child(admission.task_id, admission.session_id)
+        assert type(unresolved) is ParentChildUnresolved
+        assert (unresolved.task_id, unresolved.session_id, unresolved.state) == (
+            admission.task_id, admission.session_id, "ADMITTED",
+        )
+        assert read_collection_task(active_site, admission.task_id).state == "ADMITTED"

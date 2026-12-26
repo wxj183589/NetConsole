@@ -18,12 +18,50 @@ from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSe
 from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
 from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_fit_ap_optical_route
 from netconsole.backend.v2_product_runtime_mesh import runtime_finite_private_command
-from netconsole.backend.v2_product_runtime_optical import ProductRuntimeOpticalCoordinator
+from netconsole.backend.v2_product_runtime_optical import (
+    ProductRuntimeOpticalCoordinator, _require_parent_child_admission_metadata,
+    _resolve_parent_optical_frozen_target,
+)
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
+
+
+@pytest.mark.parametrize("attempt,revision", [(1, 1), (2, 9)])
+def test_optical_parent_admission_requires_exact_attempt_metadata(attempt, revision):
+    value = SimpleNamespace(child_ref="a" * 64, attempt_number=attempt, parent_revision=revision)
+    _require_parent_child_admission_metadata(value, "a" * 64)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"child_ref": "b" * 64},
+        {"attempt_number": 0},
+        {"attempt_number": True},
+        {"parent_revision": 0},
+        {"parent_revision": True},
+    ],
+)
+def test_optical_parent_admission_rejects_invalid_attempt_metadata(changes):
+    values = {"child_ref": "a" * 64, "attempt_number": 1, "parent_revision": 1} | changes
+    with pytest.raises(PermissionError):
+        _require_parent_child_admission_metadata(SimpleNamespace(**values), "a" * 64)
+
+
+def test_optical_parent_identity_uses_frozen_fit_ap_and_its_associated_ac():
+    address = SimpleNamespace(address_id="22", role="BACKUP", address="192.0.2.21")
+    target = SimpleNamespace(device_id="21", kind="fit_ap", ac_id="11", addresses=(address,))
+    scope = SimpleNamespace(targets=(target,))
+    assert _resolve_parent_optical_frozen_target(
+        scope, scope_target_id=21, device_id=21, address_id=22, address_role="BACKUP",
+    ) == ("BACKUP", "192.0.2.21", 11)
+    with pytest.raises(PermissionError):
+        _resolve_parent_optical_frozen_target(
+            scope, scope_target_id=11, device_id=21, address_id=22, address_role="BACKUP",
+        )
 
 
 @pytest.fixture
@@ -307,6 +345,19 @@ def test_runtime_optical_mounted_catalog_shared_scheduler_and_exact_task_evidenc
             headers={**headers,"x-netconsole-optical-request":dispatch})
         assert result.status_code==200 and result.json()["status"]=="observed"
         task_id=str(result.json()["task_id"])
+        proof = f.coordinator.read_collection_evidence(int(task_id))
+        child_evidence = f.coordinator.read_parent_child(int(task_id), proof.task.session_id)
+        assert (child_evidence.task_id, child_evidence.session_id, child_evidence.operation,
+                child_evidence.device_id, child_evidence.address_id, child_evidence.outcome) == (
+            proof.task.task_id, proof.task.session_id, "FIT_AP_OPTICAL", f.ap, f.backup, "OBSERVED",
+        )
+        assert {item["kind"] for item in child_evidence.receipt_refs} == {"raw_payload", "raw_receipt"}
+        retained = f.coordinator._prepared.copy()
+        f.coordinator._prepared.clear()
+        try:
+            assert f.coordinator.read_parent_child(int(task_id), proof.task.session_id) == child_evidence
+        finally:
+            f.coordinator._prepared.update(retained)
         snapshot=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()
         assert snapshot["other_runs"][0]["owner"]=="fit_ap_optical"
         assert snapshot["other_runs"][0]["tasks"][0]["operation"]=="FIT_AP_OPTICAL"
