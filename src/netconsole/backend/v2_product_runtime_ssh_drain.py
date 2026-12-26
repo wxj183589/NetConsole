@@ -1,5 +1,6 @@
 """Shared exact native finite SSH drain lifecycle, not a second scheduler."""
 from contextlib import ExitStack
+import re
 from sqlite3 import DatabaseError
 from netconsole.core.v2_integer_identity import encode_id
 from threading import Lock
@@ -9,6 +10,7 @@ from netconsole.backend.v2_product_finite_collection_readback import read_exact_
 from netconsole.backend.v2_persistent_collection_admission import run_catalog_collection, CatalogCollectionNotStarted, catalog_collection_job_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
     confirm_collection_drain, finish_collection_task, read_collection_task, read_collection_history_task,
+    _read_completed_raw_binding,
 )
 
 
@@ -162,12 +164,43 @@ class RuntimeFiniteSshDrainCoordinator:
                 task=read_collection_task(site,admission.task_id)
         if task is None or (task.session_id,task.operation)!=(admission.session_id,admission.operation):
             raise PermissionError("exact persisted finite task unavailable")
+        # The Tasks row is authoritative for state. A receipt digest is only
+        # exposed when its matching History row and durable Raw binding agree.
+        receipt = None
+        if (task.state, task.outcome) in {("COMPLETED","OBSERVED"),("RAW_ONLY","RAW_ONLY")}:
+            try:
+                with self._admission.hold_site() as (site,_,__):
+                    history = read_collection_history_task(site,task.task_id)
+                    expected = (
+                        admission.task_id,admission.session_id,admission.site_id,admission.operation,
+                        admission.source_id,admission.generation_id,admission.device_id,admission.address_id,
+                        admission.role,task.outcome,task.completed_at_ns,task.fact_count,
+                    )
+                    actual = None if history is None else (
+                        history.task_id,history.session_id,history.site_id,history.operation,
+                        history.source_id,history.generation_id,history.device_id,history.address_id,
+                        history.role,history.outcome,history.observed_at_ns,history.fact_count,
+                    )
+                    if actual == expected and type(history.raw_locator) is str and history.raw_locator and (
+                        type(history.raw_receipt_sha256) is str
+                        and re.fullmatch(r"[0-9a-f]{64}",history.raw_receipt_sha256)
+                    ):
+                        exact = _read_completed_raw_binding(
+                            site,operation=history.operation,locator=history.raw_locator,source_id=history.source_id,
+                            generation_id=history.generation_id,device_id=history.device_id,address_id=history.address_id,
+                            role=history.role,fact_count=history.fact_count,receipt_sha256=history.raw_receipt_sha256,
+                            allow_raw_only=task.outcome=="RAW_ONLY",
+                        )
+                        if exact == history:
+                            receipt = history.raw_receipt_sha256
+            except (OSError,RuntimeError,ValueError,DatabaseError):
+                pass
         key=catalog_collection_job_id(self.operation,admission.site_id,item.device_id)
         active=scheduler.owns_job(key,owner)
         cancelable=active or task.state in {"ADMITTED","DISPATCH_CLAIMED","RUNNING","DRAIN_UNCONFIRMED"}
         return {"task_id":encode_id(task.task_id),"session_id":encode_id(task.session_id),"operation":task.operation,
                 "state":task.state,"outcome":task.outcome,"fact_count":task.fact_count,
-                "raw_receipt_sha256":task.raw_receipt_sha256,"individual_cancel_available":cancelable}
+                "raw_receipt_sha256":receipt,"individual_cancel_available":cancelable}
 
     def control_snapshot(self,scheduler):
         # The actual persisted row remains visible while a running owner holds
