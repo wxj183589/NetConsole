@@ -42,7 +42,9 @@ class GroundTaskScheduler:
         self.capacities = {name: int((capacities or {}).get(name, 128)) for name in TASK_TYPES}
         self._queues: dict[str, list[ScheduledTask]] = {name: [] for name in TASK_TYPES}
         self._tasks: dict[str, ScheduledTask] = {}
-        self._cancelled: set[str] = set()
+        self._completed_tasks = 0
+        self._failed_tasks = 0
+        self._cancelled_tasks = 0
         self._lock = threading.RLock()
 
     def submit(
@@ -84,9 +86,17 @@ class GroundTaskScheduler:
             task = self._tasks.get(str(task_id))
             if task is None or task.status not in {"QUEUED", "RUNNING"}:
                 return False
+            queued = task.status == "QUEUED"
             task.status = "CANCELLED"
             task.cancel_requested = True
-            self._cancelled.add(task.task_id)
+            self._cancelled_tasks += 1
+            self._tasks.pop(task.task_id, None)
+            if queued:
+                self._queues[task.task_type] = [
+                    item for item in self._queues[task.task_type]
+                    if item.task_id != task.task_id
+                ]
+                heapq.heapify(self._queues[task.task_type])
             return True
 
     def run_once(self, task_type: str) -> str | None:
@@ -97,7 +107,7 @@ class GroundTaskScheduler:
                 raise ValueError(f"unknown task type: {task_type}")
             while queue:
                 task = heapq.heappop(queue)
-                if task.status == "CANCELLED" or task.task_id in self._cancelled:
+                if task.status == "CANCELLED":
                     continue
                 task.status = "RUNNING"
                 break
@@ -107,14 +117,19 @@ class GroundTaskScheduler:
             task.callback()
         except Exception as exc:
             with self._lock:
-                if task.status != "CANCELLED":
+                if task.status == "RUNNING":
                     task.status = "FAILED"
                     task.error_code = "TASK_FAILED"
                     task.error_message = f"{type(exc).__name__}: {exc}"
+                    self._failed_tasks += 1
         else:
             with self._lock:
-                if task.status != "CANCELLED":
+                if task.status == "RUNNING":
                     task.status = "COMPLETED"
+                    self._completed_tasks += 1
+        finally:
+            with self._lock:
+                self._tasks.pop(task.task_id, None)
         return task.task_id
 
     def snapshot(self) -> dict[str, Any]:
@@ -125,8 +140,8 @@ class GroundTaskScheduler:
                     for name, queue in self._queues.items()
                 },
                 "active_tasks": sum(task.status == "RUNNING" for task in self._tasks.values()),
-                "completed_tasks": sum(task.status == "COMPLETED" for task in self._tasks.values()),
-                "failed_tasks": sum(task.status == "FAILED" for task in self._tasks.values()),
-                "cancelled_tasks": sum(task.status == "CANCELLED" for task in self._tasks.values()),
+                "completed_tasks": self._completed_tasks,
+                "failed_tasks": self._failed_tasks,
+                "cancelled_tasks": self._cancelled_tasks,
                 "worker_count": 0,
             }
