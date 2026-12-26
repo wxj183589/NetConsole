@@ -116,10 +116,15 @@ class TrustedQuickPingPriorRunReader:
 
     enrollment: TrustedV2CatalogEnrollment
     current_launch_id: str
+    prior_launch_id: str
     read_proof: Callable[[str, int, int], VerifiedQuickPingPriorHistory] = field(repr=False)
+    read_raw: Callable[[int, int, int, str], bytes] = field(repr=False)
 
     def __post_init__(self) -> None:
-        if type(self.enrollment) is not TrustedV2CatalogEnrollment or not callable(self.read_proof):
+        if (type(self.enrollment) is not TrustedV2CatalogEnrollment
+                or type(self.prior_launch_id) is not str or re.fullmatch(r"[a-f0-9]{32}", self.prior_launch_id) is None
+                or self.prior_launch_id == self.current_launch_id or not callable(self.read_proof)
+                or not callable(self.read_raw)):
             raise TypeError("Quick Ping prior-run reader requires independently bound Host intent")
 
     def matches(self, enrollment: TrustedV2CatalogEnrollment, launch_id: str) -> bool:

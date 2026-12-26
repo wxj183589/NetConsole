@@ -245,6 +245,7 @@ export interface IntegerQuickPingFact {
   received_at: string
   outcome: 'REPLY' | 'NO_REPLY'
   rtt_ms: number | null
+  raw_receipt_sha256?: string
 }
 
 export interface IntegerQuickPingHistoryTarget {

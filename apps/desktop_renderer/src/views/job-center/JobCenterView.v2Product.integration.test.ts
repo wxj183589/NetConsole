@@ -290,7 +290,7 @@ describe('JobCenterView V2 product integration', () => {
     const lldp=live.other_runs.find(run=>run.owner==='switch_lldp')!.tasks[0]!
     Object.assign(lldp,{state:'RUNNING',outcome:null,fact_count:null,raw_receipt_sha256:null})
     mocks.getIntegerUnattendedTasks.mockResolvedValue(live)
-    mocks.downloadBackendResource.mockResolvedValueOnce({status:'started'}).mockResolvedValueOnce({status:'cancelled'}).mockResolvedValueOnce({status:'saved'})
+    mocks.downloadBackendResource.mockResolvedValueOnce({status:'started'}).mockResolvedValueOnce({status:'cancelled'}).mockResolvedValueOnce({status:'saved'}).mockResolvedValueOnce({status:'failed',errorCode:'FILE_INTEGRITY_MISMATCH'})
     const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
     try{
       await flushPromises()
@@ -307,6 +307,8 @@ describe('JobCenterView V2 product integration', () => {
       expect(wrapper.get('[data-testid="v2-current-raw-notice"]').text()).toContain('已取消')
       await button.trigger('click');await flushPromises()
       expect(wrapper.get('[data-testid="v2-current-raw-notice"]').text()).toContain('已校验并保存')
+      await button.trigger('click');await flushPromises()
+      expect(wrapper.get('[data-testid="v2-current-raw-notice"]').text()).toContain('保存未确认')
     }finally{wrapper.unmount()}
   })
 
@@ -1051,6 +1053,39 @@ it('saves after-restart task Raw with exact historical session and receipt rathe
       query:{site_id:scope.siteId,requested_launch_id:scope.launchId,session_id:'29',receipt_sha256:'b'.repeat(64)},suggestedName:'NetConsole-V2-HEARTBEAT-28.raw'})
     expect(history.text()).toContain('已校验并保存所选历史 Raw')
     expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+  }finally{wrapper.unmount()}
+})
+
+it('loads committed Quick Ping probe receipts on click and uses the existing Main Save As flow per probe',async()=>{
+  const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+  try{
+    await flushPromises()
+    const row={session_id:29,task_id:28,operation:'QUICK_PING',state:'COMPLETED',device_id:11,address_id:22,role:'PRIMARY',
+      device_name:'历史设备',current_address:'192.0.2.9',admitted_at_ns:100,completed_at_ns:200,outcome:'COMPLETED',fact_count:3,
+      raw_receipt_sha256:null,quick_ping_fact_evidence:'COMMITTED_HISTORY',first_probe_received_at:'2026-12-21T00:00:00Z',
+      last_probe_received_at:'2026-12-21T00:00:02Z'}
+    const receipts=['a','b','c'].map(value=>value.repeat(64))
+    mocks.apiRequest.mockResolvedValueOnce({site_id:scope.siteId,launch_id:scope.launchId,items:[row],next_cursor:null,unknown_time_count:0})
+      .mockResolvedValueOnce({model:'netconsole-v2-integer',schema_version:1,site_id:scope.siteId,launch_id:scope.launchId,
+        task_id:28,session_id:29,facts:receipts.map((raw_receipt_sha256,probe_sequence)=>({probe_sequence,
+          received_at:'2026-12-21T00:00:0'+probe_sequence+'Z',outcome:'NO_REPLY',rtt_ms:null,raw_receipt_sha256}))})
+    const history=wrapper.get('[data-testid="v2-task-history"]')
+    await history.get('[data-testid="v2-task-history-query"]').trigger('click');await flushPromises()
+    expect(mocks.downloadBackendResource).not.toHaveBeenCalled()
+    await history.get('[data-testid="v2-quick-ping-raw-receipts"]').trigger('click');await flushPromises()
+    expect(mocks.apiRequest).toHaveBeenCalledTimes(2)
+    expect(String(mocks.apiRequest.mock.calls[1]?.[0])).toBe('/api/v2/integer/quick-ping/history?site_id='+scope.siteId+'&launch_id='+scope.launchId+'&task_id=28&session_id=29')
+    expect(history.findAll('[data-testid^="v2-quick-ping-raw-"]')).toHaveLength(3)
+    mocks.downloadBackendResource.mockResolvedValueOnce({status:'cancelled'}).mockResolvedValueOnce({status:'failed',errorCode:'FILE_INTEGRITY_MISMATCH'}).mockResolvedValueOnce({status:'saved'})
+    await history.get('[data-testid="v2-quick-ping-raw-0"]').trigger('click');await flushPromises()
+    expect(history.text()).toContain('已取消保存探测 Raw')
+    await history.get('[data-testid="v2-quick-ping-raw-0"]').trigger('click');await flushPromises()
+    expect(mocks.downloadBackendResource).toHaveBeenLastCalledWith({apiPath:'/api/v2/integer/quick-ping/history/28/raw',
+      query:{site_id:scope.siteId,launch_id:scope.launchId,session_id:'29',probe_sequence:'0',receipt_sha256:'a'.repeat(64)},
+      suggestedName:'NetConsole-V2-Quick-Ping-28-probe-1.raw'})
+    expect(history.text()).toContain('探测 Raw 保存未确认')
+    await history.get('[data-testid="v2-quick-ping-raw-0"]').trigger('click');await flushPromises()
+    expect(history.text()).toContain('已校验并保存所选探测 Raw')
   }finally{wrapper.unmount()}
 })
 

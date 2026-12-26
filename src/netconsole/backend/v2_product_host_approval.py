@@ -11,7 +11,8 @@ from netconsole.backend.v2_persistent_quick_ping_history import (
     TrustedQuickPingHistoryReader, TrustedQuickPingPriorRunReader,
 )
 from netconsole.backend.v2_product_quick_ping_approval import (
-    _hold_product_quick_ping_history_approval, read_product_prior_quick_ping_history, read_product_quick_ping_approval,
+    _hold_product_quick_ping_history_approval, read_product_prior_quick_ping_history,
+    read_product_prior_quick_ping_raw, read_product_quick_ping_approval,
 )
 from netconsole.backend.v2_product_quick_ping_completion import persist_product_quick_ping_completion
 from netconsole.backend.v2_product_fit_ap_optical_approval import ProductFitApOpticalOwner
@@ -328,14 +329,19 @@ class ProductCollectorApprovalProvider:
         try:
             with _hold_product_quick_ping_history_approval(selection, receipt, launch_id) as approved_history:
                 enrollment = approved_history.completed.reservation.enrollment
+                prior_launch_id = approved_history.completed.prior_launch_id
         except (OSError, ValueError, TypeError, RuntimeError):
             # An unavailable historical intent never affects collection or Catalog.
             pass
         else:
             prior_history = TrustedQuickPingPriorRunReader(
-                enrollment, launch_id, lambda prior, task, session: read_product_prior_quick_ping_history(
+                enrollment, launch_id, prior_launch_id, lambda prior, task, session: read_product_prior_quick_ping_history(
                     selection, receipt, enrollment, current_launch_id=launch_id, prior_launch_id=prior,
                     task_id=task, session_id=session, include_target=True,
+                ),
+                lambda task, session, sequence, digest: read_product_prior_quick_ping_raw(
+                    selection, receipt, enrollment, current_launch_id=launch_id,
+                    task_id=task, session_id=session, probe_sequence=sequence, receipt_sha256=digest,
                 ),
             )
         try:

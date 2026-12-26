@@ -21,6 +21,8 @@ export function validateQuickPingHistoryFacts(facts: unknown, after = -1): facts
     const sequence = Number(seq)
     if (!Number.isInteger(sequence) || sequence <= prior || sequence < 0 || sequence > 2
       || typeof fact.received_at !== 'string' || !OFFSET_TIME.test(fact.received_at)
+      || fact.raw_receipt_sha256 !== undefined && (typeof fact.raw_receipt_sha256 !== 'string'
+        || !/^[a-f0-9]{64}$/.test(fact.raw_receipt_sha256))
       || !Number.isFinite(Date.parse(fact.received_at))
       || !(fact.outcome === 'REPLY' && typeof fact.rtt_ms === 'number' && Number.isFinite(fact.rtt_ms)
         && fact.rtt_ms >= 0 && fact.rtt_ms <= 60_000

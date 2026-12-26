@@ -18,7 +18,9 @@ from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 from netconsole.application.rail_transit.v2_integer_syslog_desktop import IntegerSyslogDesktopRuntime
-from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (PublishedQuickPingCompletion, read_enrolled_quick_ping_completion)
+from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
+    PublishedQuickPingCompletion, read_approved_quick_ping_raw, read_enrolled_quick_ping_completion,
+)
 from netconsole.application.rail_transit.v2_persistent_quick_ping_native import quick_ping_configuration
 from netconsole.application.rail_transit.v2_integer_syslog_desktop import (
     SyslogListenerConfig, syslog_listener_revision,
@@ -2143,11 +2145,20 @@ def open_v2_persistent_catalog(
                 raise HTTPException(409, "persistent V2 launch scope changed", headers=_NO_STORE)
             reader = runtime_quick_ping_history if runtime_admission is not None else quick_ping_history
             enrolled_read = runtime_admission is not None and quick_ping_prior_history is None
+            requested_task, requested_session = _optional_id(task_id), _optional_id(session_id)
+            live_reader_matches = (reader is not None and (requested_task, requested_session) == (
+                reader.approval.start.approved_admission.task_id, reader.approval.start.approved_admission.session_id,
+            ))
+            if (prior_launch_id is None and not enrolled_read and not live_reader_matches
+                    and quick_ping_prior_history is not None
+                    and (requested_task, requested_session) != (None, None)):
+                # The fixed prior-run Host approval supplies the capture launch.
+                # Renderer task/session values only select within that approval.
+                prior_launch_id = quick_ping_prior_history.prior_launch_id
             if prior_launch_id is None and reader is None and not enrolled_read:
                 raise HTTPException(403, "operator Quick Ping History approval required", headers=_NO_STORE)
             ranged = received_from is not None or received_before is not None
             paged = after_probe_sequence is not None or limit is not None or ranged
-            requested_task, requested_session = _optional_id(task_id), _optional_id(session_id)
             if prior_launch_id is None and not enrolled_read:
                 admitted = reader.approval.start.approved_admission
                 if (requested_task, requested_session) != (admitted.task_id, admitted.session_id):
@@ -2215,10 +2226,76 @@ def open_v2_persistent_catalog(
                            "role": target.role, "approved_address": approved_address},
                 "facts": [
                     {"probe_sequence": p.probe_sequence, "received_at": p.received_at,
-                     "outcome": p.outcome, "rtt_ms": p.rtt_ms}
+                     "outcome": p.outcome, "rtt_ms": p.rtt_ms, "raw_receipt_sha256": p.receipt_sha256}
                     for p in probes
                 ],
             }
+
+        @app.get("/api/v2/integer/quick-ping/history/{task_id}/raw")
+        def quick_ping_history_raw(
+            request: Request, response: Response, task_id: str, site_id: str, launch_id: str,
+            session_id: str, probe_sequence: int, receipt_sha256: str, prior_launch_id: str | None = None,
+        ) -> Response:
+            scope(site_id, response)
+            if launch_id != binding["launch_id"]:
+                raise HTTPException(409, "persistent V2 launch scope changed", headers=_NO_STORE)
+            if getattr(request.state, "desktop_session_authenticated", False) is not True:
+                raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+            keys = [key for key, _ in request.query_params.multi_items()]
+            if len(keys) != len(set(keys)) or set(keys) - {
+                "site_id", "launch_id", "session_id", "probe_sequence", "receipt_sha256", "prior_launch_id",
+            }:
+                raise HTTPException(400, "invalid Quick Ping Raw query", headers=_NO_STORE)
+            try:
+                task, session = _optional_id(task_id), _optional_id(session_id)
+                if (task is None or session is None or type(probe_sequence) is not int
+                        or not 0 <= probe_sequence <= 2
+                        or re.fullmatch(r"[a-f0-9]{64}", receipt_sha256) is None):
+                    raise ValueError
+                if prior_launch_id is not None and (
+                    re.fullmatch(r"[a-f0-9]{32}", prior_launch_id) is None or prior_launch_id == launch_id
+                ):
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise HTTPException(400, "invalid exact Quick Ping Raw identity", headers=_NO_STORE) from None
+            reader = runtime_quick_ping_history if runtime_admission is not None else quick_ping_history
+            try:
+                if (reader is not None and prior_launch_id is None
+                        and (task, session) == (reader.approval.start.approved_admission.task_id,
+                                               reader.approval.start.approved_admission.session_id)):
+                    payload = read_approved_quick_ping_raw(reader.approval, probe_sequence, receipt_sha256)
+                elif quick_ping_prior_history is not None:
+                    if prior_launch_id is not None and prior_launch_id != quick_ping_prior_history.prior_launch_id:
+                        raise PermissionError("Quick Ping prior-run approval changed")
+                    payload = quick_ping_prior_history.read_raw(task, session, probe_sequence, receipt_sha256)
+                elif runtime_admission is not None:
+                    capture_launch = prior_launch_id or launch_id
+                    with runtime_admission.hold_site() as (read_site, root, held):
+                        verified, origin = read_enrolled_quick_ping_completion(
+                            read_site, root, held, task_id=task, session_id=session,
+                            capture_launch_id=capture_launch, include_raw=True, include_origin=True,
+                        )
+                        completed, probes, _address, _rows, _proof, raw_pairs = verified
+                        matching_fact = next((fact for fact in probes if fact.probe_sequence == probe_sequence), None)
+                        if origin != "NATIVE_CAPTURE" or matching_fact is None or matching_fact.receipt_sha256 != receipt_sha256:
+                            raise PermissionError("Quick Ping Raw differs from enrolled completion Facts")
+                        matches = [raw for sequence, _stamp, raw, receipt in raw_pairs
+                                   if sequence == probe_sequence + 1 and sha256(receipt).hexdigest() == receipt_sha256]
+                        if len(matches) != 1:
+                            raise ValueError("Quick Ping Raw receipt was not uniquely verified")
+                        payload = matches[0]
+                else:
+                    raise PermissionError("Quick Ping Raw approval required")
+            except PermissionError:
+                raise HTTPException(403, "operator Quick Ping Raw approval required", headers=_NO_STORE) from None
+            except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
+                raise HTTPException(503, "Quick Ping Raw unavailable or unverifiable", headers=_NO_STORE) from None
+            if not site.active():
+                raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+            return Response(payload, media_type="application/octet-stream", headers={
+                **_NO_STORE, "X-NetConsole-Raw-Receipt-SHA256": receipt_sha256,
+                "X-NetConsole-Raw-Payload-SHA256": sha256(payload).hexdigest(),
+            })
 
         @app.get("/api/v2/integer/quick-ping/imported-history")
         def imported_quick_ping_history_read(

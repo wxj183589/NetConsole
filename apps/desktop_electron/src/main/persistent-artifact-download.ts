@@ -18,14 +18,28 @@ export function validatePersistentArtifactRequest(value:unknown,scope:{siteId:st
   if(!value||typeof value!=='object'||Object.keys(value).some(k=>!['apiPath','query','suggestedName','filters'].includes(k)))
     throw new TypeError('Native V2 export requires an independent Save dialog')
   const request=validateBackendDownloadRequest(value)
+  const quickPingRaw=/^\/api\/v2\/integer\/quick-ping\/history\/[1-9][0-9]{0,18}\/raw$/.test(request.apiPath)
   if(!paths.has(request.apiPath)&&!/^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/.test(request.apiPath)
     &&!/^\/api\/v2\/integer\/tasks\/history\/[1-9][0-9]{0,18}\/raw$/.test(request.apiPath)
+    &&!quickPingRaw
     &&!/^\/api\/v2\/integer\/history-index\/(?:mr|ac)-mesh\/[1-9][0-9]{0,18}\/result\/raw$/.test(request.apiPath))
     throw new TypeError('Unapproved native V2 export route')
   const heartbeatRaw = request.apiPath === '/api/v2/integer/heartbeat/history'
   if(request.query?.site_id!==scope.siteId
-    ||(heartbeatRaw ? request.query?.launch_id!==scope.launchId : request.query?.requested_launch_id!==scope.launchId))
+    ||(heartbeatRaw||quickPingRaw ? request.query?.launch_id!==scope.launchId : request.query?.requested_launch_id!==scope.launchId))
     throw new TypeError('Native V2 export scope changed')
   if (heartbeatRaw && !request.suggestedName.toLowerCase().endsWith('.raw')) throw new TypeError('Heartbeat Raw requires .raw file')
+  if(quickPingRaw){
+    const query=request.query??{}
+    const keys=Object.keys(query).sort()
+    const required=['launch_id','probe_sequence','receipt_sha256','session_id','site_id']
+    const expectedKeys=query.prior_launch_id===undefined?required:[...required,'prior_launch_id'].sort()
+    if(keys.length!==expectedKeys.length||expectedKeys.some((key,index)=>keys[index]!==key)
+      ||!/^\d+$/.test(query.session_id??'')||BigInt(query.session_id??'0')<=0n||BigInt(query.session_id??'0')>9223372036854775807n
+      ||!['0','1','2'].includes(query.probe_sequence??'')||! /^[a-f0-9]{64}$/.test(query.receipt_sha256??'')
+      ||query.prior_launch_id!==undefined&&(!/^[a-f0-9]{32}$/.test(query.prior_launch_id)||query.prior_launch_id===query.launch_id)
+      ||!request.suggestedName.toLowerCase().endsWith('.raw'))
+      throw new TypeError('Quick Ping Raw requires exact approved probe identity and receipt')
+  }
   return request
 }

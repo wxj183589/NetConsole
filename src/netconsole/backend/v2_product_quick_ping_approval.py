@@ -6,7 +6,7 @@ from netconsole.application.rail_transit.v2_integer_persistent_collector_lease i
     ApprovedV2CollectorReservation, TrustedQuickPingApproval, TrustedQuickPingDispatchApproval,
 )
 from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
-    TrustedQuickPingCompletedReadApproval, TrustedQuickPingFactsApproval,
+    TrustedQuickPingCompletedReadApproval, TrustedQuickPingFactsApproval, read_approved_quick_ping_raw,
 )
 from netconsole.application.rail_transit.v2_persistent_quick_ping_raw import TrustedQuickPingRawSlot
 from netconsole.backend.v2_persistent_quick_ping_history import (
@@ -145,3 +145,20 @@ def read_product_prior_quick_ping_history(
             enrollment, current_launch_id=current_launch_id, prior_launch_id=prior_launch_id,
             task_id=task_id, session_id=session_id, read_host_approval=lambda: approval, include_target=include_target,
         )
+
+
+def read_product_prior_quick_ping_raw(
+    selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, enrollment: TrustedV2CatalogEnrollment,
+    *, current_launch_id: str, prior_launch_id: str | None = None, task_id: int, session_id: int,
+    probe_sequence: int, receipt_sha256: str,
+) -> bytes:
+    """Read one probe under the same independently approved prior-run intent."""
+    with _hold_product_quick_ping_history_approval(selection, receipt, current_launch_id) as approval:
+        selected_prior_launch = approval.completed.prior_launch_id
+        if prior_launch_id is not None and prior_launch_id != selected_prior_launch:
+            raise PermissionError("Quick Ping prior-run approval changed")
+        read_prior_quick_ping_history(
+            enrollment, current_launch_id=current_launch_id, prior_launch_id=selected_prior_launch,
+            task_id=task_id, session_id=session_id, read_host_approval=lambda: approval,
+        )
+        return read_approved_quick_ping_raw(approval.completed, probe_sequence, receipt_sha256)

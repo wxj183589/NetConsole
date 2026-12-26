@@ -552,3 +552,55 @@ def read_completed_quick_ping_history(
         )
         _require_completed_facts_scope(site, approval.request, approval.admitted)
         return result
+
+
+def read_approved_quick_ping_raw(approval, probe_sequence: int, receipt_sha256: str) -> bytes:
+    """Read one Raw probe only after its exact approved completion is cold-verified."""
+    if type(probe_sequence) is not int or probe_sequence not in (0, 1, 2):
+        raise PermissionError("Quick Ping Raw sequence is outside the completed probe set")
+    if type(receipt_sha256) is not str or re.fullmatch("[a-f0-9]{64}", receipt_sha256) is None:
+        raise PermissionError("Quick Ping Raw receipt identity is invalid")
+    if type(approval) is TrustedQuickPingFactsApproval:
+        reservation = approval.start.scope.reservation
+        tasks_file_id = approval.start.scope.tasks_file_id
+        static_file_id = None
+        history_file_id = approval.history_file_id
+        admitted = approval.start.approved_admission
+        target = approval.start.scope.approved_request
+        capture_launch_id = approval.launch_id
+        expected_facts_sha256 = None
+    elif type(approval) is TrustedQuickPingCompletedReadApproval:
+        reservation = approval.reservation
+        tasks_file_id = approval.tasks_file_id
+        static_file_id = approval.static_file_id
+        history_file_id = approval.history_file_id
+        admitted = approval.admitted
+        target = approval.request
+        capture_launch_id = approval.prior_launch_id
+        expected_facts_sha256 = approval.expected_facts_sha256
+    else:
+        raise PermissionError("independent Quick Ping Raw approval is required")
+    with _held_quick_ping_history(
+        reservation, tasks_file_id, history_file_id, writer=False, static_file_id=static_file_id,
+    ) as (site, root, held, _history):
+        _require_completed_facts_scope(site, target, admitted)
+        facts = _read_published_facts(
+            site, admitted, target, capture_launch_id, expected_facts_sha256=expected_facts_sha256,
+        )
+        fact = facts[probe_sequence]
+        if fact.receipt_sha256 != receipt_sha256:
+            raise PermissionError("Quick Ping Raw receipt differs from approved Facts")
+        verified, origin = read_enrolled_quick_ping_completion(
+            site, root, held, task_id=admitted.task_id, session_id=admitted.session_id,
+            capture_launch_id=capture_launch_id, include_raw=True, include_origin=True,
+        )
+        if origin != "NATIVE_CAPTURE":
+            raise PermissionError("Quick Ping Raw origin is not a native capture")
+        completed_target, completed_facts, _address, _rows, _proof, raw_pairs = verified
+        if completed_target != target or completed_facts != facts:
+            raise ValueError("Quick Ping Raw completion differs from independently approved History")
+        matches = [raw for sequence, _stamp, raw, receipt in raw_pairs
+                   if sequence == probe_sequence + 1 and sha256(receipt).hexdigest() == receipt_sha256]
+        if len(matches) != 1:
+            raise ValueError("Quick Ping Raw receipt was not uniquely cold-verified")
+        return matches[0]

@@ -240,7 +240,7 @@ export class BackendDownloadManager {
         if(route==='v2_collection_raw'||route==='v2_persisted_task_raw'){
           const receipt=response.headers.get('x-netconsole-raw-receipt-sha256')
           nativePayloadSha=response.headers.get('x-netconsole-raw-payload-sha256')??undefined
-          if(exactSize===undefined||exactSize>4*1024*1024||!receipt||!nativePayloadSha||!(/^[a-f0-9]{64}$/).test(receipt)||!(/^[a-f0-9]{64}$/).test(nativePayloadSha)
+          if(exactSize===undefined||exactSize>4*1024*1024||(route==='v2_persisted_task_raw'&&exactSize<1)||!receipt||!nativePayloadSha||!(/^[a-f0-9]{64}$/).test(receipt)||!(/^[a-f0-9]{64}$/).test(nativePayloadSha)
               ||(route==='v2_persisted_task_raw'&&(receipt!==request.query?.receipt_sha256||response.headers.get('cache-control')!=='no-store'))
               ||response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!==(route==='v2_persisted_task_raw'?'application/octet-stream':'text/plain'))
             throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','Raw 原始证据摘要、长度或格式未确认。')
@@ -575,6 +575,7 @@ function downloadRouteCategory(apiPath: string): string {
   if (apiPath.startsWith('/api/config-collection/')) return 'config_collection'
   if (apiPath.startsWith('/api/rail-transit/mesh-analysis/')) return 'mesh_analysis'
   if (/^\/api\/v2\/integer\/tasks\/history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)) return 'v2_persisted_task_raw'
+  if (/^\/api\/v2\/integer\/quick-ping\/history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)) return 'v2_persisted_task_raw'
   if (/^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)) return 'v2_collection_raw'
   if (apiPath === '/api/v2/integer/heartbeat/history') return 'v2_heartbeat_history_raw'
   if (/^\/api\/v2\/integer\/history-index\/(?:mr|ac)-mesh\/[1-9][0-9]{0,18}\/result\/raw$/.test(apiPath)) return 'v2_mesh_result_raw'

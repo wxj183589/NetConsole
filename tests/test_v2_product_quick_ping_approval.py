@@ -17,6 +17,7 @@ from netconsole.backend import v2_persistent_product_child as product
 from netconsole.backend import v2_persistent_quick_ping_history as history
 from netconsole.backend import v2_product_quick_ping_history_approve as issuer
 from netconsole.backend import v2_product_host_approval as owner
+from netconsole.backend import v2_product_quick_ping_approval as product_approval
 from netconsole.backend import v2_product_quick_ping_completion as witness
 from netconsole.backend.v2_product_quick_ping_approval import (
     read_product_prior_quick_ping_history, read_product_quick_ping_approval,
@@ -228,9 +229,10 @@ def test_product_history_requires_exact_approved_launch_and_never_starts_collect
             params["task_id"], params["session_id"], params["site_id"], _LAUNCH,
         )
         assert body["facts"][1] == {
-            "probe_sequence": 1, "received_at": "2026-12-22T02:00:01Z", "outcome": "NO_REPLY", "rtt_ms": None,
+            "probe_sequence": 1, "received_at": "2026-12-22T02:00:01Z", "outcome": "NO_REPLY",
+            "rtt_ms": None, "raw_receipt_sha256": "b" * 64,
         }
-        assert "receipt_sha256" not in result.text
+        assert "raw_receipt_sha256" in result.text
         assert reads == [approval]
         active = False
         assert client.get(url, params=params, headers=headers).status_code == 503
@@ -240,6 +242,117 @@ def test_product_history_requires_exact_approved_launch_and_never_starts_collect
         assert rejected.status_code == 403
         assert rejected.headers["cache-control"] == "no-store"
         assert reads == [approval]
+
+
+def test_live_quick_ping_raw_route_binds_task_session_sequence_and_receipt(enrolled, monkeypatch):
+    f = enrolled
+    f.fields.update(task_id=str(_SITE + 2), session_id=str(_SITE + 3))
+    products, live = owner.ProductCollectorApprovalProvider().bind(f.selection, f.receipt, _LAUNCH)
+    approval = products.quick_ping_history.approval
+    observed = []
+
+    @contextmanager
+    def pinned(_catalog):
+        yield SimpleNamespace(site_id=_SITE, active=lambda: True)
+
+    def read_raw(current, sequence, digest):
+        observed.append((current, sequence, digest))
+        return b"verified-probe-raw"
+
+    monkeypatch.setattr(catalog, "open_pinned_live_static_catalog_scope", pinned)
+    monkeypatch.setattr(catalog, "read_approved_quick_ping_raw", read_raw)
+    token = "s" * 32
+    params = {
+        "site_id": str(_SITE), "launch_id": _LAUNCH, "session_id": str(approval.start.approved_admission.session_id),
+        "probe_sequence": "2", "receipt_sha256": "c" * 64,
+    }
+    with catalog.open_v2_persistent_catalog(
+        live.catalog, launch_id=_LAUNCH, session_token=token, live_static_enrollment=live,
+        quick_ping_application_factory=products.quick_ping_application_factory,
+        quick_ping_history=products.quick_ping_history,
+    ) as app, TestClient(app) as client:
+        path = f"/api/v2/integer/quick-ping/history/{approval.start.approved_admission.task_id}/raw"
+        denied = client.get(path, params=params)
+        assert denied.status_code == 401
+        response = client.get(path, params=params, headers={"x-netconsole-session": token})
+        assert response.status_code == 200
+        assert response.content == b"verified-probe-raw"
+        assert response.headers["x-netconsole-raw-receipt-sha256"] == "c" * 64
+        assert observed == [(approval, 2, "c" * 64)]
+        assert client.get(path, params=params | {"probe_sequence": "3"},
+                          headers={"x-netconsole-session": token}).status_code == 400
+        mismatch = client.get(path.replace(str(approval.start.approved_admission.task_id), "1"), params=params,
+                              headers={"x-netconsole-session": token})
+        assert mismatch.status_code == 403
+        assert len(observed) == 1
+
+
+def test_prior_quick_ping_raw_route_uses_host_bound_launch_and_rejects_mismatch(enrolled, monkeypatch):
+    f = enrolled
+    approval, live = read_product_quick_ping_approval(f.selection, f.receipt, _LAUNCH)
+    new_launch = "a" * 32
+    admitted = approval.start.approved_admission
+    observed = []
+    host_approval = SimpleNamespace(completed=SimpleNamespace(prior_launch_id=_LAUNCH))
+
+    @contextmanager
+    def pinned(_catalog):
+        yield SimpleNamespace(site_id=_SITE, active=lambda: True)
+
+    @contextmanager
+    def held_host_approval(selection, receipt, current_launch):
+        assert (selection, receipt, current_launch) == (f.selection, f.receipt, new_launch)
+        yield host_approval
+
+    def read_prior(enrollment, **kwargs):
+        observed.append((enrollment, kwargs))
+        return object()
+
+    def read_raw(completed, sequence, digest):
+        assert completed is host_approval.completed
+        assert (sequence, digest) == (1, "d" * 64)
+        return b"verified-prior-probe-raw"
+
+    monkeypatch.setattr(product_approval, "_hold_product_quick_ping_history_approval", held_host_approval)
+    monkeypatch.setattr(product_approval, "read_prior_quick_ping_history", read_prior)
+    monkeypatch.setattr(product_approval, "read_approved_quick_ping_raw", read_raw)
+
+    def read_fixed_raw(task, session, sequence, digest):
+        return product_approval.read_product_prior_quick_ping_raw(
+            f.selection, f.receipt, approval.start.scope.reservation.enrollment,
+            current_launch_id=new_launch, task_id=task, session_id=session,
+            probe_sequence=sequence, receipt_sha256=digest,
+        )
+
+    prior = history.TrustedQuickPingPriorRunReader(
+        approval.start.scope.reservation.enrollment, new_launch, _LAUNCH, lambda *_: None, read_fixed_raw,
+    )
+    monkeypatch.setattr(catalog, "open_pinned_catalog_scope", pinned)
+    token = "s" * 32
+    path = f"/api/v2/integer/quick-ping/history/{admitted.task_id}/raw"
+    params = {
+        "site_id": str(_SITE), "launch_id": new_launch, "session_id": str(admitted.session_id),
+        "probe_sequence": "1", "receipt_sha256": "d" * 64,
+    }
+    with catalog.open_v2_persistent_catalog(
+        live.catalog, launch_id=new_launch, session_token=token, quick_ping_prior_history=prior,
+    ) as app, TestClient(app) as client:
+        headers = {"x-netconsole-session": token}
+        mismatch = client.get(path, params=params | {"prior_launch_id": "9" * 32}, headers=headers)
+        assert mismatch.status_code == 403
+        assert mismatch.headers["cache-control"] == "no-store"
+        assert observed == []
+        response = client.get(path, params=params, headers=headers)
+        assert response.status_code == 200
+        assert response.content == b"verified-prior-probe-raw"
+        assert response.headers["x-netconsole-raw-receipt-sha256"] == "d" * 64
+        [(enrollment, kwargs)] = observed
+        assert enrollment == approval.start.scope.reservation.enrollment
+        assert callable(kwargs["read_host_approval"])
+        assert {key: value for key, value in kwargs.items() if key != "read_host_approval"} == {
+            "current_launch_id": new_launch, "prior_launch_id": _LAUNCH,
+            "task_id": admitted.task_id, "session_id": admitted.session_id,
+        }
 
 
 def test_no_history_approval_is_fail_closed(enrolled, monkeypatch):

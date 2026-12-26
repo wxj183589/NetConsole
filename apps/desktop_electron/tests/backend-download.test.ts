@@ -58,6 +58,32 @@ describe('backend download manager', () => {
     expect(await readdir(directory)).toEqual(['history.raw'])
     await manager.shutdown()
   })
+  it('validates and exclusively saves one approved Quick Ping probe Raw through Main Save As',async()=>{
+    const scope={siteId:'8',launchId:'a'.repeat(32)}
+    const request={apiPath:'/api/v2/integer/quick-ping/history/71/raw',query:{site_id:'8',launch_id:scope.launchId,
+      session_id:'72',probe_sequence:'1',receipt_sha256:'b'.repeat(64)},suggestedName:'NetConsole-V2-Quick-Ping-71-probe-2.raw'}
+    expect(validatePersistentArtifactRequest(request,scope)).toEqual(request)
+    for(const change of [{site_id:'9'},{launch_id:'c'.repeat(32)},{session_id:'0'},{probe_sequence:'3'},
+      {receipt_sha256:'wrong'},{unexpected:'yes'},{prior_launch_id:scope.launchId}])
+      expect(()=>validatePersistentArtifactRequest({...request,query:{...request.query,...change}},scope)).toThrow()
+    expect(()=>validatePersistentArtifactRequest({...request,destinationPath:'C:/unsafe.raw'},scope)).toThrow()
+    const directory=await tempDirectory(),bytes=Buffer.from([0,1,255,3]),target=resolve(directory,request.suggestedName)
+    const server=await loopbackServer(async(req,res)=>{
+      expect(req.headers[DESKTOP_SESSION_HEADER.toLowerCase()]).toBe('f'.repeat(48))
+      expect(Object.fromEntries(new URL(req.url??'',server.origin).searchParams)).toEqual(request.query)
+      res.writeHead(200,{'Cache-Control':'no-store','Content-Length':bytes.length,'Content-Type':'application/octet-stream',
+        'x-netconsole-raw-receipt-sha256':request.query.receipt_sha256,
+        'x-netconsole-raw-payload-sha256':createHash('sha256').update(bytes).digest('hex')})
+      res.end(bytes)
+    })
+    const showSaveDialog=vi.fn(async()=>({canceled:false,filePath:target}))
+    const manager=new BackendDownloadManager({backend:{getRuntimeInfo:()=>({baseUrl:server.origin,apiToken:'f'.repeat(48)})},
+      dialog:{showSaveDialog},window:{},pathRegistry:new GrantedPathRegistry()})
+    expect((await manager.download(validatePersistentArtifactRequest(request,scope))).status).toBe('saved')
+    expect(showSaveDialog).toHaveBeenCalledOnce()
+    expect(await readFile(target)).toEqual(bytes)
+    await manager.shutdown()
+  })
   it('saves only explicitly selected current wireless observation without overwrite, validates scope, MIME and actual hash',async()=>{
     const scope={siteId:'8',launchId:'a'.repeat(32)}
     const request={apiPath:'/api/v2/integer/local-diagnostic/wireless-export',query:{site_id:scope.siteId,
