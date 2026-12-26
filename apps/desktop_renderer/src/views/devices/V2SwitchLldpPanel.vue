@@ -12,6 +12,7 @@ import type { V2SwitchBatchResult } from '../../api/v2SwitchBatch'
 import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
 import { getRuntimeConfig, getPlatformAdapter } from '../../platform/runtime'
 import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
+import { displayInterfaceName } from '../../utils/interfaceName'
 
 const props = defineProps<{
   siteId: IntegerWireId
@@ -131,12 +132,16 @@ function portNeighbor(item: SwitchPortInventoryItem): string {
   return reported.length ? reported.join(' · ') : '未记录'
 }
 
+function portInterfaceKey(value: string): string {
+  return displayInterfaceName(value).trim().toLocaleLowerCase()
+}
+
 function comparePortSnapshots(previous: SwitchPortInventoryPage, current: SwitchPortInventoryPage) {
-  const previousByInterface = new Map(previous.items.map(item => [item.interface_name, item]))
-  const currentByInterface = new Map(current.items.map(item => [item.interface_name, item]))
+  const previousByInterface = new Map(previous.items.map(item => [portInterfaceKey(item.interface_name), item]))
+  const currentByInterface = new Map(current.items.map(item => [portInterfaceKey(item.interface_name), item]))
   const changes: typeof portChanges.value = []
   for (const before of previous.items) {
-    const item = currentByInterface.get(before.interface_name)
+    const item = currentByInterface.get(portInterfaceKey(before.interface_name))
     if (!item) {
       changes.push({ interfaceName: before.interface_name, field: '端口记录', previous: portStatus(before), current: '未出现在当前快照' })
       continue
@@ -153,7 +158,7 @@ function comparePortSnapshots(previous: SwitchPortInventoryPage, current: Switch
     }
   }
   for (const item of current.items) {
-    if (!previousByInterface.has(item.interface_name)) {
+    if (!previousByInterface.has(portInterfaceKey(item.interface_name))) {
       changes.push({ interfaceName: item.interface_name, field: '端口记录', previous: '上次快照未记录', current: portStatus(item) })
     }
   }
