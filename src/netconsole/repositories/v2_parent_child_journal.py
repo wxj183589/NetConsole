@@ -36,6 +36,7 @@ _HEX64 = re.compile(r"[0-9a-f]{64}")
 _ROLES = frozenset({"PRIMARY", "BACKUP"})
 _CHILD_TERMINAL = frozenset({"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED"})
 _PARENT_TERMINAL = frozenset({"SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED"})
+_CHILD_OWNER_OPERATION_ALIASES = {"AC_RESOURCES": "AC_FIT_AP_RESOURCES"}
 _HASH_DOMAIN = b"netconsole-v2-parent-child-ref-v1:"
 _SCOPE_HASH_DOMAIN = b"netconsole-v2-frozen-static-scope-v1:"
 _JOURNAL_TABLES = (
@@ -167,6 +168,13 @@ def _identity(value: ParentChildIdentity) -> dict[str, object]:
         "scope_target_id": require_id(value.scope_target_id),
         "target_id": require_id(value.target_id),
     }
+
+
+def _owner_operation(child_kind: str) -> str:
+    operation = _CHILD_OWNER_OPERATION_ALIASES.get(child_kind, child_kind)
+    if operation not in _OPERATIONS:
+        raise ValueError("child kind has no supported collection owner operation")
+    return operation
 
 
 def _child_ref(scope_snapshot_id: str, identity: Mapping[str, object]) -> str:
@@ -342,6 +350,113 @@ def request_parent_cancel(site: _ReadOnlySite, parent_task_id: int, *, expected_
     return _row(row)
 
 
+def read_parent_journal(site: _ReadOnlySite, parent_task_id: int) -> ParentJournal:
+    """Read the current parent revision for a fresh caller-side CAS."""
+    parent_task_id = require_id(parent_task_id)
+    with _read_transaction(site) as db:
+        if not _journal_schema(db):
+            raise KeyError(parent_task_id)
+        row = db.execute(
+            "SELECT parent_task_id,site_id,operation,idempotency_key,request_sha256,scope_json,scope_snapshot_id,static_revision,address_role,revision,cancel_intent,aggregate_state,created_at_ns "
+            "FROM parent_task_journals WHERE parent_task_id=? AND site_id=?",
+            (parent_task_id, site.site_id),
+        ).fetchone()
+        if row is None:
+            raise KeyError(parent_task_id)
+    return _row(row)
+
+
+def finish_pending_child(
+    site: _ReadOnlySite,
+    parent_task_id: int,
+    child_ref: str,
+    *,
+    expected_revision: int,
+    outcome: str,
+) -> ParentJournal:
+    """Terminalize an expected child that never acquired a collection owner.
+
+    Only preflight/dispatch failures and explicit parent cancellation are
+    representable here. No owner, Raw receipt, or collection fact is invented.
+    """
+    parent_task_id = require_id(parent_task_id)
+    if type(child_ref) is not str or not _HEX64.fullmatch(child_ref):
+        raise ValueError("child reference must be lowercase sha256")
+    if type(expected_revision) is not int or expected_revision < 0:
+        raise ValueError("expected revision must be a nonnegative integer")
+    if outcome not in {"FAILED", "CANCELLED"}:
+        raise ValueError("ownerless child may only be failed or cancelled")
+    with _transaction(site) as db:
+        parent = db.execute(
+            "SELECT p.revision,p.aggregate_state,p.cancel_intent,t.state "
+            "FROM parent_task_journals p JOIN tasks t ON t.task_id=p.parent_task_id "
+            "WHERE p.parent_task_id=? AND p.site_id=?",
+            (parent_task_id, site.site_id),
+        ).fetchone()
+        if parent is None:
+            raise KeyError(parent_task_id)
+        if parent[0] != expected_revision:
+            raise RuntimeError("parent journal revision conflict")
+        if parent[1] in _PARENT_TERMINAL:
+            raise RuntimeError("terminal parent cannot accept an ownerless child result")
+        if parent[3] not in {"ADMITTED", "RUNNING"}:
+            raise RuntimeError("parent Tasks row is not active")
+        if outcome == "CANCELLED" and not parent[2]:
+            raise RuntimeError("ownerless cancellation requires parent cancel intent")
+        child = db.execute(
+            "SELECT state,latest_attempt,outcome,fact_count,raw_receipt_sha256,receipt_refs_json "
+            "FROM parent_child_journals WHERE parent_task_id=? AND child_ref=?",
+            (parent_task_id, child_ref),
+        ).fetchone()
+        if child is None:
+            raise KeyError(child_ref)
+        if child != ("PENDING", 0, None, None, None, None):
+            raise RuntimeError("only an unattempted pending child can be terminalized without an owner")
+        if db.execute(
+            "SELECT 1 FROM parent_child_attempts WHERE parent_task_id=? AND child_ref=? LIMIT 1",
+            (parent_task_id, child_ref),
+        ).fetchone() is not None:
+            raise ValueError("pending child unexpectedly has an owner attempt")
+        changed = db.execute(
+            "UPDATE parent_child_journals SET state=?,outcome=? WHERE parent_task_id=? AND child_ref=? AND state='PENDING' AND latest_attempt=0",
+            (outcome, outcome, parent_task_id, child_ref),
+        ).rowcount
+        if changed != 1:
+            raise RuntimeError("child journal changed during ownerless terminalization")
+        states = db.execute(
+            "SELECT state FROM parent_child_journals WHERE parent_task_id=? ORDER BY child_ref", (parent_task_id,),
+        ).fetchall()
+        if states and all(item[0] in {"OBSERVED", "FAILED", "CANCELLED"} for item in states):
+            values = {item[0] for item in states}
+            aggregate = (
+                "SUCCEEDED" if values == {"OBSERVED"}
+                else "CANCELLED" if values == {"CANCELLED"}
+                else "FAILED" if values == {"FAILED"}
+                else "PARTIAL"
+            )
+            task_state = {"SUCCEEDED": "COMPLETED", "PARTIAL": "FAILED", "FAILED": "FAILED", "CANCELLED": "CANCELLED"}[aggregate]
+            changed = db.execute(
+                "UPDATE parent_task_journals SET revision=revision+1,aggregate_state=? WHERE parent_task_id=? AND revision=?",
+                (aggregate, parent_task_id, expected_revision),
+            ).rowcount
+            if changed != 1:
+                raise RuntimeError("parent journal revision conflict")
+            db.execute("UPDATE tasks SET state=? WHERE task_id=? AND state IN ('ADMITTED','RUNNING')", (task_state, parent_task_id))
+        else:
+            changed = db.execute(
+                "UPDATE parent_task_journals SET revision=revision+1,aggregate_state='RUNNING' WHERE parent_task_id=? AND revision=?",
+                (parent_task_id, expected_revision),
+            ).rowcount
+            if changed != 1:
+                raise RuntimeError("parent journal revision conflict")
+            db.execute("UPDATE tasks SET state='RUNNING' WHERE task_id=? AND state='ADMITTED'", (parent_task_id,))
+        row = db.execute(
+            "SELECT parent_task_id,site_id,operation,idempotency_key,request_sha256,scope_json,scope_snapshot_id,static_revision,address_role,revision,cancel_intent,aggregate_state,created_at_ns "
+            "FROM parent_task_journals WHERE parent_task_id=?", (parent_task_id,),
+        ).fetchone()
+    return _row(row)
+
+
 def bind_child_attempt(
     site: _ReadOnlySite,
     parent_task_id: int,
@@ -384,7 +499,7 @@ def bind_child_attempt(
         ).fetchone()
         if child is None:
             raise KeyError(child_ref)
-        if child[2:] != owner[7:]:
+        if (_owner_operation(child[2]), *child[3:]) != owner[7:]:
             raise ValueError("owner operation or address differs from frozen child identity")
         last_owner = db.execute(
             "SELECT owner_task_id,owner_session_id,source_id,generation_id "
@@ -469,14 +584,13 @@ def admit_parent_child_attempt(
         ).fetchone()
         if child is None:
             raise KeyError(child_ref)
-        state, latest_attempt, scope_id, operation, scope_target_id, target_id, resource_id, address_id, role = child
+        state, latest_attempt, scope_id, child_kind, scope_target_id, target_id, resource_id, address_id, role = child
         if scope_id != parent[3] or _child_ref(scope_id, {
-            "address_id": address_id, "address_role": role, "child_kind": operation,
+            "address_id": address_id, "address_role": role, "child_kind": child_kind,
             "resource_id": resource_id, "scope_target_id": scope_target_id, "target_id": target_id,
         }) != child_ref:
             raise ValueError("persisted child identity differs from its frozen reference")
-        if operation not in _OPERATIONS:
-            raise ValueError("child kind is not an admitted collection operation")
+        operation = _owner_operation(child_kind)
         if state not in {"PENDING", "FAILED", "CANCELLED"}:
             raise RuntimeError("child is not eligible for a new exact attempt")
         if latest_attempt:
@@ -767,7 +881,10 @@ def read_parent_children(site: _ReadOnlySite, parent_task_id: int) -> tuple[Chil
                     raise ValueError("child typed receipt references are malformed")
                 latest_attempt = ChildAttempt(*attempt[:9], tuple(refs))
             else:
-                if state != "PENDING" or any(item is not None for item in (outcome, fact_count, raw_sha, refs_json)):
+                expected_outcome = state if state in {"FAILED", "CANCELLED"} else None
+                if (state not in {"PENDING", "FAILED", "CANCELLED"}
+                        or outcome != expected_outcome
+                        or any(item is not None for item in (fact_count, raw_sha, refs_json))):
                     raise ValueError("child without an owner attempt has unexpected outcome evidence")
                 latest_attempt = None
             if latest and state != attempt[5]:
@@ -781,4 +898,4 @@ def read_parent_children(site: _ReadOnlySite, parent_task_id: int) -> tuple[Chil
     return tuple(result)
 
 
-__all__ = ["ChildAttempt", "ChildJournal", "ParentChildAdmission", "ParentChildIdentity", "ParentJournal", "admit_parent_child_attempt", "bind_child_attempt", "create_parent_journal", "finish_child_attempt", "read_parent_children", "read_unfinished_parent_journals_page", "request_parent_cancel", "resolve_child_drain"]
+__all__ = ["ChildAttempt", "ChildJournal", "ParentChildAdmission", "ParentChildIdentity", "ParentJournal", "admit_parent_child_attempt", "bind_child_attempt", "create_parent_journal", "finish_child_attempt", "finish_pending_child", "read_parent_children", "read_parent_journal", "read_unfinished_parent_journals_page", "request_parent_cancel", "resolve_child_drain"]
