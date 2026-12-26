@@ -671,7 +671,9 @@ def finish_child_attempt(
         raise ValueError("successful collection outcome requires raw and typed receipt evidence")
     stamp = require_id(time_ns() if completed_at_ns is None else completed_at_ns)
     refs_json = _canonical(refs)
-    with _transaction(site) as db:
+    from netconsole.repositories.v2_persistent_collection_tasks import _tasks_history_transaction
+
+    with _tasks_history_transaction(site) as db:
         prior_attempt = db.execute(
             "SELECT state,outcome,fact_count,raw_receipt_sha256,receipt_refs_json FROM parent_child_attempts "
             "WHERE parent_task_id=? AND child_ref=? AND attempt_number=?",
@@ -706,14 +708,35 @@ def finish_child_attempt(
         if attempt[0] != "RUNNING":
             raise RuntimeError("child attempt is already terminal")
         owner = db.execute(
-            "SELECT t.state,c.outcome,c.fact_count,c.raw_receipt_sha256,c.receipt_file_id,c.raw_file_id,c.raw_locator FROM tasks t "
+            "SELECT t.state,c.outcome,c.fact_count,c.raw_receipt_sha256,c.receipt_file_id,c.raw_file_id,c.raw_locator,"
+            "c.session_id,c.source_id,c.generation_id,c.operation,c.device_id,c.address_id,c.role,c.completed_at_ns FROM tasks t "
             "JOIN collection_admissions c ON c.task_id=t.task_id WHERE t.task_id=? AND c.session_id=? "
             "AND c.source_id=? AND c.generation_id=?",
             attempt[1:5],
         ).fetchone()
+        child = db.execute(
+            "SELECT child_kind,target_id,address_id,address_role FROM parent_child_journals "
+            "WHERE parent_task_id=? AND child_ref=? AND latest_attempt=? AND state='RUNNING'",
+            (parent_task_id, child_ref, attempt_number),
+        ).fetchone()
+        if child is None:
+            raise ValueError("running parent child attempt has no exact child identity")
+        owner_operation = _owner_operation(child[0])
         task_outcome = "COMPLETED" if outcome == "OBSERVED" else outcome
-        if owner is None or owner[:4] != (task_outcome, outcome, fact_count, raw_receipt_sha256):
+        if (owner is None or owner[:4] != (task_outcome, outcome, fact_count, raw_receipt_sha256)
+                or owner[7:14] != (attempt[2], attempt[3], attempt[4], owner_operation, child[1], child[2], child[3])):
             raise ValueError("terminal receipt differs from exact owner Tasks evidence")
+        history = db.execute(
+            "SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,"
+            "outcome,observed_at_ns,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator "
+            "FROM history_db.collection_history_index WHERE task_id=?", (attempt[1],),
+        ).fetchone()
+        expected_history = (
+            attempt[1], attempt[2], site.site_id, owner[10], attempt[3], attempt[4], owner[11], owner[12], owner[13],
+            outcome, owner[14], fact_count, raw_receipt_sha256, owner[5], owner[4], owner[6],
+        )
+        if history != expected_history:
+            raise ValueError("terminal child receipt differs from committed owner History/Raw binding")
         if outcome in {"OBSERVED", "RAW_ONLY"} and not any(
             item == {"kind": "raw_receipt", "id": owner[4], "sha256": raw_receipt_sha256} for item in refs
         ):
@@ -849,6 +872,7 @@ def read_unfinished_parent_journals_page(site: _ReadOnlySite, *, after_parent_ta
 def read_parent_children(site: _ReadOnlySite, parent_task_id: int) -> tuple[ChildJournal, ...]:
     """Restore exact expected children and latest owner receipts for one parent."""
     parent_task_id = require_id(parent_task_id)
+    terminal_owners = []
     with _read_transaction(site) as db:
         if not _journal_schema(db):
             raise KeyError(parent_task_id)
@@ -881,6 +905,30 @@ def read_parent_children(site: _ReadOnlySite, parent_task_id: int) -> tuple[Chil
                 refs = json.loads(attempt[9] or "[]")
                 if type(refs) is not list or any(type(item) is not dict for item in refs):
                     raise ValueError("child typed receipt references are malformed")
+                owner_operation = _owner_operation(child_kind)
+                owner = db.execute(
+                    "SELECT c.task_id,c.session_id,c.operation,c.source_id,c.generation_id,c.device_id,c.address_id,c.role,"
+                    "t.state,c.outcome,c.fact_count,c.raw_receipt_sha256,s.task_id,s.source_id,s.generation_id "
+                    "FROM collection_admissions c JOIN tasks t USING(task_id) JOIN sessions s USING(session_id) "
+                    "WHERE c.task_id=? AND c.session_id=? AND c.source_id=? AND c.generation_id=?",
+                    (attempt[1], attempt[2], attempt[3], attempt[4]),
+                ).fetchone()
+                if (owner is None
+                        or owner[:8] != (attempt[1], attempt[2], owner_operation, attempt[3], attempt[4],
+                                         target_id, address_id, address_role)
+                        or owner[12:] != (attempt[1], attempt[3], attempt[4])):
+                    raise ValueError("parent child latest attempt differs from its exact Tasks owner")
+                if attempt[5] in _CHILD_TERMINAL:
+                    expected_task_state = {
+                        "OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY", "FAILED": "FAILED",
+                        "CANCELLED": "CANCELLED", "DRAIN_UNCONFIRMED": "DRAIN_UNCONFIRMED",
+                    }[attempt[5]]
+                    if owner[8:12] != (expected_task_state, attempt[6], attempt[7], attempt[8]):
+                        raise ValueError("terminal parent child attempt differs from its exact Tasks owner")
+                if owner[8] in {
+                    "COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED",
+                }:
+                    terminal_owners.append((owner, attempt[5], refs))
                 latest_attempt = ChildAttempt(*attempt[:9], tuple(refs))
             else:
                 expected_outcome = state if state in {"FAILED", "CANCELLED"} else None
@@ -897,6 +945,28 @@ def read_parent_children(site: _ReadOnlySite, parent_task_id: int) -> tuple[Chil
                 state,
                 latest_attempt,
             ))
+    if terminal_owners:
+        from netconsole.repositories.v2_persistent_collection_tasks import (
+            read_closed_collection_task, read_collection_history_task,
+        )
+
+        for owner, parent_attempt_state, refs in terminal_owners:
+            status = read_closed_collection_task(site, owner[0])
+            if status is None or (
+                status.task_id, status.session_id, status.operation, status.state, status.outcome,
+                status.fact_count, status.raw_receipt_sha256,
+            ) != (owner[0], owner[1], owner[2], owner[8], owner[9], owner[10], owner[11]):
+                raise ValueError("parent child terminal owner differs from committed Tasks/History")
+            if parent_attempt_state in {"OBSERVED", "RAW_ONLY"}:
+                history_item = read_collection_history_task(site, owner[0])
+                if history_item is None or not any(
+                    item == {
+                        "kind": "raw_receipt", "id": history_item.receipt_file_id,
+                        "sha256": history_item.raw_receipt_sha256,
+                    }
+                    for item in refs
+                ):
+                    raise ValueError("parent child Raw receipt reference differs from committed History")
     return tuple(result)
 
 
