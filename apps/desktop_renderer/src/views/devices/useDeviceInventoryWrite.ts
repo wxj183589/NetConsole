@@ -303,9 +303,10 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
         || comparableAddress(actual.addresses.items.find(item => item.role === 'BACKUP')?.address ?? null) !== comparableAddress(backup)
       )) throw new Error('新增设备管理地址读回不一致')
       visible.value = false
-      await reload()
+      const reloaded = await reload().catch(() => false)
       if (active(site, launch, stamp)) {
-        ElMessage.success(action === 'create' ? '设备已创建' : '设备已保存')
+        if (reloaded) ElMessage.success(action === 'create' ? '设备已创建' : '设备已保存')
+        else ElMessage.warning(t('devices.editor.refresh_failed', '设备写入已回读确认，但列表刷新失败，请手动刷新核对。'))
         // Caller may present this exact, already verified product readback.
         // Never return a submission receipt or an unconfirmed/stale response.
         return actual
@@ -379,8 +380,11 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
       if (!active(site, launch, stamp) || request.signal.aborted) return
       verifyBinding(actual, site, launch)
       if (identity(actual.device.device_id) !== id || !actual.device.retired) throw new Error('设备退役后的真实读回未确认')
-      await reload()
-      if (active(site, launch, stamp)) ElMessage.success('设备已退役，历史身份保留')
+      const reloaded = await reload().catch(() => false)
+      if (active(site, launch, stamp)) {
+        if (reloaded) ElMessage.success('设备已退役，历史身份保留')
+        else ElMessage.warning(t('devices.editor.retire_refresh_failed', '设备退役已回读确认，历史身份保留，但列表刷新失败，请手动刷新核对。'))
+      }
     } catch (cause) {
       if (!active(site, launch, stamp)) return
       const uncertain = wrote || (dispatched && ![400, 401, 403, 404, 422].includes(apiErrorDetail(cause).status ?? 0))

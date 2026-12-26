@@ -937,6 +937,44 @@ describe('mature inventory write authorization', () => {
     wrapper.unmount()
   })
 
+  it('preserves the verified created device when the post-write inventory refresh fails', async () => {
+    m.ready.mockResolvedValue({ ...ready, write_enabled:false, metadata_edit_enabled:true, device_create_enabled:true })
+    const wrapper = open(); await flushPromises()
+    await wrapper.get('[data-testid="station"]').trigger('click'); await flushPromises()
+    await wrapper.get('[data-testid="inventory-create"]').trigger('click')
+    await wrapper.get('[data-testid="inventory-device-name"]').setValue('Created switch')
+    await wrapper.get('[data-testid="inventory-primary-address"]').setValue('192.0.2.55')
+    m.create.mockResolvedValueOnce({ site_id:8, launch_id:launch, device_id:'9007199254741000' })
+    m.detail.mockResolvedValueOnce({ site_id:8, launch_id:launch, device:{ ...device, device_id:'9007199254741000', name:'Created switch', kind:'other', primary_address:'192.0.2.55' },
+      addresses:{ items:[{ address_id:'101', role:'PRIMARY', address:'192.0.2.55' }], has_more:false, next_cursor:null },
+      ports:{ items:[], has_more:false, next_cursor:null }, fit_aps:{ items:[], has_more:false, next_cursor:null } })
+    m.list.mockRejectedValueOnce(new Error('inventory refresh failed'))
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
+    expect(m.warning).toHaveBeenCalledWith('设备写入已回读确认，但列表刷新失败，请手动刷新核对。')
+    expect(m.success).not.toHaveBeenCalled()
+    expect(wrapper.find('.device-detail-summary').exists()).toBe(true)
+    expect(wrapper.find('.device-detail-summary').text()).toContain('Created switch')
+    expect(wrapper.text()).not.toContain('写入结果或真实读回未确认')
+    wrapper.unmount()
+  })
+
+  it('preserves the verified edited device when the post-write inventory refresh fails', async () => {
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '编辑'); await flushPromises()
+    await wrapper.get('[data-testid="inventory-device-name"]').setValue('Renamed switch')
+    const previous = await m.detail.mock.results[0].value
+    m.update.mockResolvedValueOnce({ site_id:8, launch_id:launch, device_id:highId })
+    m.detail.mockResolvedValueOnce({ ...previous, device:{ ...device, name:'Renamed switch' } })
+    m.list.mockRejectedValueOnce(new Error('inventory refresh failed'))
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
+    expect(m.warning).toHaveBeenCalledWith('设备写入已回读确认，但列表刷新失败，请手动刷新核对。')
+    expect(m.success).not.toHaveBeenCalled()
+    expect(wrapper.find('.device-detail-summary').exists()).toBe(true)
+    expect(wrapper.find('.device-detail-summary').text()).toContain('Renamed switch')
+    expect(wrapper.text()).not.toContain('写入结果或真实读回未确认')
+    wrapper.unmount()
+  })
+
   it.each([['switch', false], ['switch', true], ['ac', false], ['ac', true]] as const)('requires historical config access confirmation before changing %s type, accepted %s', async (kind, accepted) => {
     const detail = await m.detail('8', highId, {})
     m.detail.mockResolvedValue({ ...detail, device:{ ...device, kind } })
@@ -1457,6 +1495,26 @@ describe('mature inventory write authorization', () => {
     expect(m.retire).toHaveBeenCalledWith('8',highId)
     expect(m.detail.mock.lastCall?.[1]).toBe(highId)
     expect(m.success).toHaveBeenCalledWith('设备已退役，历史身份保留')
+    wrapper.unmount()
+  })
+
+  it('preserves the verified retired device outcome when the post-write inventory refresh fails', async () => {
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '详情'); await flushPromises()
+    m.retire.mockResolvedValueOnce({ site_id:8, launch_id:launch, device_id:highId, retired:true })
+    const previous = { site_id:8, launch_id:launch, device, controller_id:null, controller_name:null,
+      addresses:{ items:[{ address_id:3, role:'PRIMARY', address:device.primary_address },
+        { address_id:4, role:'BACKUP', address:device.backup_address }], has_more:false, next_cursor:null },
+      ports:{ items:[], has_more:false, next_cursor:null }, fit_aps:{ items:[], has_more:false, next_cursor:null } }
+    let detailReads = 0
+    m.detail.mockReset().mockImplementation(async () => ({ ...previous,
+      device:{ ...device, retired:++detailReads >= 2 } }))
+    m.list.mockRejectedValueOnce(new Error('inventory refresh failed'))
+    await clickText(wrapper, '退役'); await flushPromises()
+    expect(m.retire).toHaveBeenCalledExactlyOnceWith('8', highId)
+    expect(m.warning).toHaveBeenCalledWith('设备退役已回读确认，历史身份保留，但列表刷新失败，请手动刷新核对。')
+    expect(m.success).not.toHaveBeenCalled()
+    expect(wrapper.text()).not.toContain('退役结果或真实读回未确认')
     wrapper.unmount()
   })
 

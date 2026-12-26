@@ -10,6 +10,8 @@ import type { SystemLanguage } from '../types/systemSettings'
 
 const locale = ref<SystemLanguage>('zh_CN')
 const en: Record<string, string> = {
+  'devices.editor.refresh_failed': 'The device write was independently verified, but the list refresh failed. Refresh manually to check.',
+  'devices.editor.retire_refresh_failed': 'Device retirement was independently verified and historical identity is preserved, but the list refresh failed. Refresh manually to check.',
   'ac.web.open': 'Open AC Web',
   'ac.web.https_port': 'Open the selected management address on HTTPS port 443 in the browser',
   'ac.web.open_failed': 'Could not open the AC Web management address',
