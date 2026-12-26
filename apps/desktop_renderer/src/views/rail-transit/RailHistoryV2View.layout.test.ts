@@ -62,6 +62,13 @@ describe('history V2 compact workspace layout contract', () => {
     expect(source).toContain('<HistoryV2TimeNavigator v-if="result"')
   })
 
+  it('exposes V1 imported Quick Ping summaries as a separate read-only source', () => {
+    expect(source).toContain('value="imported-v1"')
+    expect(source).toContain('result?.imported_quick_ping_facts?.length')
+    expect(source).toContain('aria-label="V1 Quick Ping 运行汇总"')
+    expect(source).toContain('aria-label="V1 Quick Ping 目标摘要"')
+  })
+
   it('keeps archive identity bound to the active site instead of HZL10', () => {
     expect(source).toContain('activeSiteContext.value?.siteId')
     expect(source).toContain('watch([() => activeSiteContext.value?.siteId, () => activeSiteContext.value?.revision, siteContextState]')

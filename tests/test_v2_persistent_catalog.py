@@ -18,6 +18,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from netconsole.backend.v2_persistent_catalog import _heartbeat_batch_status, open_v2_persistent_catalog
+from netconsole.application.rail_transit.v2_imported_quick_ping_history import (
+    ImportedQuickPingEvent, ImportedQuickPingFact, ImportedQuickPingRunTotal, create_import_tables,
+    write_imported_quick_ping_history,
+)
 from netconsole.application.rail_transit.v2_integer_syslog_desktop import syslog_listener_revision
 from netconsole.repositories import v2_persistent_catalog as catalog
 from netconsole.core.runtime_environment import test_data_root_base as isolated_base
@@ -162,6 +166,46 @@ def test_product_catalog_real_authenticated_query_no_writes_or_fallback(enrolled
     assert site.device(1) == (1, "SYNTHETIC ENROLLED CATALOG", False)
     with TestClient(app) as client:
         assert client.get(_PATH, params=q, headers=_HEADERS).status_code == 503
+
+
+def test_imported_v1_quick_ping_history_has_an_authenticated_separate_read_route(enrolled):
+    site, issue = enrolled
+    enrollment = issue()
+    fact = ImportedQuickPingFact(
+        "synthetic-v1", "run-1", 67, _SITE, 1, 96, "PRIMARY", "198.51.100.10",
+        "2026-12-17T18:39:21.827+08:00", "2026-12-17T18:40:00.000+08:00", "INTERRUPTED",
+        12, 12, 10, 2, 141.5, 10.0, 14.15, 20.0, "2026-12-17T18:39:59.000+08:00",
+    )
+    event = ImportedQuickPingEvent(
+        "synthetic-v1", "run-1", 1, "STARTED", "RUNNING", "2026-12-17T18:39:13.948+08:00",
+    )
+    run_total = ImportedQuickPingRunTotal(
+        "synthetic-v1", "run-1", "2026-12-17T18:39:13.948+08:00", "2026-12-17T20:00:00.000+08:00",
+        "INTERRUPTED", 44_543, 44_543, 34_178, 10_365, 1_186_294.66, 1.93, 930.0,
+        "2026-12-17T19:53:36.486+08:00",
+    )
+    with closing(site._open("history", writable=True)) as db, db:
+        create_import_tables(db)
+        write_imported_quick_ping_history(
+            db, import_id="synthetic-import", source_index_sha256="a" * 64,
+            source_devices_sha256="b" * 64, facts=(fact,), run_totals=(run_total,), events=(event,),
+            imported_at="2026-12-26T00:00:00+00:00",
+        )
+    query = {
+        "site_id": str(_SITE), "start_time": "2026-12-17T00:00:00Z",
+        "end_time": "2026-12-18T00:00:00Z",
+    }
+    with _open(enrollment) as app, TestClient(app) as client:
+        path = "/api/v2/integer/quick-ping/imported-history"
+        assert client.get(path, params=query).status_code == 401
+        response = client.get(path, params=query, headers=_HEADERS)
+    assert response.status_code == 200
+    assert response.json()["origin"] == "IMPORTED_V1"
+    assert response.json()["complete"] is True
+    assert response.json()["truncated_sources"] == []
+    assert response.json()["facts"][0]["mapping_status"] == "CONFLICT"
+    assert response.json()["run_totals"][0]["raw_samples"] == 44_543
+    assert response.json()["events"][0]["event_type"] == "STARTED"
 
 
 def test_product_catalog_kind_filter_supports_native_mr_selection_before_paging(enrolled):

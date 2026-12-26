@@ -1,7 +1,7 @@
 import type { MeshLinkDetail } from './meshAnalysis'
 
 export type HistoryV2Domain = 'ground' | 'mesh' | 'online-mr' | 'mr-archive' | 'syslog'
-export type HistoryV2SourceSelection = 'business' | 'fleet' | 'synthetic' | 'archive'
+export type HistoryV2SourceSelection = 'business' | 'fleet' | 'synthetic' | 'archive' | 'imported-v1'
 
 export type HistoryV2Resolution = 'raw' | '1m' | '5m' | '1h'
 
@@ -152,6 +152,44 @@ export interface HistoryV2Result {
   page_info?: { count: number; total?: number | null }
   mesh_links?: MeshLinkDetail[]
   identity?: { id: string; label: string; role: 'AC' | 'AP'; relation_status: 'known' | 'unknown' }
+  imported_quick_ping_facts?: Array<{
+    fact_id: string
+    source_run_id: string
+    source_device_id: number
+    device_id: number
+    address_id: number
+    role: 'PRIMARY' | 'BACKUP'
+    run_started_at: string
+    run_ended_at: string | null
+    run_state: string
+    raw_samples: number
+    sent: number
+    received: number
+    lost: number
+    rtt_sum_ms: number
+    min_rtt_ms: number | null
+    avg_rtt_ms: number | null
+    max_rtt_ms: number | null
+    last_sample_at: string | null
+    source_index_sha256: string
+    mapping_status: 'MATCH' | 'CONFLICT'
+  }>
+  imported_quick_ping_run_totals?: Array<{
+    source_run_id: string
+    run_started_at: string
+    run_ended_at: string | null
+    run_state: string
+    raw_samples: number
+    sent: number
+    received: number
+    lost: number
+    rtt_sum_ms: number
+    min_rtt_ms: number | null
+    avg_rtt_ms: number | null
+    max_rtt_ms: number | null
+    last_sample_at: string | null
+    source_index_sha256: string
+  }>
 }
 
 export interface HistoryV2BusinessContext {

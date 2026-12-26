@@ -4,6 +4,7 @@ import { formatMeshViewportTimestamp, meshTimestampMillis } from '../components/
 import type { MeshLinkDetail } from '../types/meshAnalysis'
 import type { HistoryV2Adapter, HistoryV2Domain, HistoryV2Event, HistoryV2Point, HistoryV2Query, HistoryV2Result } from '../types/historyV2'
 import { parseUtcDateTime } from '../utils/dateTime'
+import { getImportedQuickPingHistory } from '../api/v2ImportedQuickPingHistory'
 
 function resultFor(domain: HistoryV2Domain, query: HistoryV2Query): HistoryV2Result {
   return {
@@ -80,6 +81,34 @@ export const quickPingHistoryAdapter: HistoryV2Adapter = {
     result.truncated = page.has_more
     result.page_info = { count: page.items.length, total: page.total }
     result.source_status = page.scan_budget_exhausted ? '已达到 Raw 扫描预算，可继续读取' : run.error || run.state
+    return result
+  },
+}
+
+export const importedV1QuickPingHistoryAdapter: HistoryV2Adapter = {
+  domain: 'ground',
+  async query(query, signal) {
+    const site = selectedSite(query)
+    const result = resultFor('ground', query)
+    const imported = await getImportedQuickPingHistory(site, query.start_time, query.end_time, signal)
+    signal?.throwIfAborted()
+    if (imported.origin !== 'IMPORTED_V1') throw new Error('导入历史来源标识无效')
+    result.imported_quick_ping_facts = imported.facts
+    result.imported_quick_ping_run_totals = imported.run_totals
+    result.business_context = { site_id: site, source_id: 'ground.quick_ping.imported_v1', context_source: 'historical' }
+    result.events = imported.events.map((event) => ({
+      event_id: event.event_id, timestamp: event.occurred_at, event_type: event.event_type,
+      label: 'V1 ' + event.event_type, severity: event.state === 'FAILED' ? 'warning' : 'info',
+      source_id: 'ground.quick_ping.imported_v1', time_semantic: 'event_time',
+      details: { source_run_id: event.source_run_id, state: event.state },
+    }))
+    const conflicts = imported.facts.filter((fact) => fact.mapping_status !== 'MATCH').length
+    result.source_status = [
+      'V1 导入聚合摘要，时间按来源记录原时区比较后展示为 ISO 时间；没有逐包样本，不绘制 native 三探针轨道。',
+      conflicts ? conflicts + ' 条映射与当前 Static 地址快照冲突，已从可信结果中隔离。' : undefined,
+      imported.complete ? undefined : '结果已截断，当前只显示部分记录。缩小时间范围后重新查询。',
+    ].filter(Boolean).join(' ')
+    result.page_info = { count: imported.facts.length, total: imported.complete ? imported.facts.length : null }
     return result
   },
 }

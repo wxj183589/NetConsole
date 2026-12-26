@@ -10,7 +10,7 @@ import type {
   HistoryV2Result,
   HistoryV2SourceSelection,
 } from '../types/historyV2'
-import { fleetPingHistoryAdapter, meshSessionHistoryAdapter, quickPingHistoryAdapter, syslogHistoryAdapter } from './historyV2Business'
+import { fleetPingHistoryAdapter, importedV1QuickPingHistoryAdapter, meshSessionHistoryAdapter, quickPingHistoryAdapter, syslogHistoryAdapter } from './historyV2Business'
 import { apiRequest } from '../api/client'
 import {
   getCurrentOnlineMrSession,
@@ -452,6 +452,7 @@ export function createHistoryV2Adapter(domain: HistoryV2Domain, sourceMode: Hist
   if (domain === 'syslog') return syslogHistoryAdapter
   if (domain === 'ground' && sourceMode === 'fleet') return fleetPingHistoryAdapter
   if (domain === 'ground' && sourceMode === 'business') return quickPingHistoryAdapter
+  if (domain === 'ground' && sourceMode === 'imported-v1') return importedV1QuickPingHistoryAdapter
   if (domain === 'mesh' && sourceMode === 'business') return meshSessionHistoryAdapter
   if (domain === 'ground' && sourceMode === 'archive') return new ArchiveGroundDataAdapter()
   if (domain === 'mesh' && sourceMode === 'archive') return new ArchiveMeshDataAdapter()

@@ -1,6 +1,6 @@
 """Authenticated, optional persistent V2 Catalog capability; no legacy fallback."""
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -2219,6 +2219,39 @@ def open_v2_persistent_catalog(
                     for p in probes
                 ],
             }
+
+        @app.get("/api/v2/integer/quick-ping/imported-history")
+        def imported_quick_ping_history_read(
+            response: Response, site_id: str, start_time: datetime, end_time: datetime,
+        ) -> dict:
+            # Imported V1 summaries have no native three-probe completion proof.
+            # Keep this route independent from the native Quick Ping contract.
+            scope(site_id, response)
+            if start_time.utcoffset() is None or end_time.utcoffset() is None or end_time < start_time:
+                raise HTTPException(400, "invalid imported Quick Ping History time range", headers=_NO_STORE)
+            enrolled = site
+            try:
+                from netconsole.application.rail_transit.v2_imported_quick_ping_history import (
+                    read_imported_quick_ping_history,
+                )
+                with enrolled.transaction_guard():
+                    with closing(enrolled._open("static")) as static_db:
+                        current_addresses = {
+                            row[0]: (row[1], row[2], row[3])
+                            for row in static_db.execute(
+                                "SELECT address_id,device_id,role,address FROM management_addresses"
+                            )
+                        }
+                    with closing(enrolled._open("history")) as history_db:
+                        result = read_imported_quick_ping_history(
+                            history_db, site_id=enrolled.site_id, start_time=start_time.isoformat(),
+                            end_time=end_time.isoformat(), current_addresses=current_addresses,
+                        )
+            except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
+                raise HTTPException(503, "imported Quick Ping History unavailable", headers=_NO_STORE) from None
+            if not enrolled.active():
+                raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+            return {**binding, **result}
 
         @app.get("/api/v2/integer/static-snapshot")
         def static_snapshot(response: Response, site_id: str) -> Response:
