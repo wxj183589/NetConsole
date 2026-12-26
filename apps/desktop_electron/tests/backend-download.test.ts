@@ -89,6 +89,12 @@ describe('backend download manager', () => {
     const directory=await tempDirectory(),target=resolve(directory,'report.xlsx')
     const server=await loopbackServer(async(req,res)=>{
       expect(req.headers[DESKTOP_SESSION_HEADER.toLowerCase()]).toBe('f'.repeat(48))
+      if(req.url?.startsWith('/api/v2/integer/heartbeat/history?')){
+        const payload=Buffer.from('raw heartbeat output\r\n')
+        res.writeHead(200,{'Cache-Control':'no-store','Content-Length':payload.length,'Content-Type':'application/octet-stream',
+          'x-netconsole-raw-receipt-sha256':'b'.repeat(64),'x-netconsole-raw-payload-sha256':createHash('sha256').update(payload).digest('hex')})
+        res.end(payload);return
+      }
       if(req.url?.includes('/raw')){
         const payload=Buffer.from('raw evidence')
         res.writeHead(200,{'Cache-Control':'no-store','Content-Length':payload.length,'Content-Type':'text/plain',
@@ -126,7 +132,57 @@ describe('backend download manager', () => {
        dialog:{showSaveDialog:async()=>({canceled:false,filePath:rawTarget})},window:{},pathRegistry:new GrantedPathRegistry(),exclusivePublication:true})
     expect((await raw.download(validatePersistentArtifactRequest({apiPath:'/api/v2/integer/collection-history/12/raw',query,suggestedName:'task.raw'},scope))).status).toBe('saved')
     expect(await readFile(rawTarget,'utf8')).toBe('raw evidence')
+    const heartbeatTarget=resolve(directory,'heartbeat-8-1.raw')
+    const heartbeatRequest={apiPath:'/api/v2/integer/heartbeat/history',suggestedName:'heartbeat-8-1.raw',query:{site_id:'19',launch_id:'a'.repeat(32),prior_launch_id:'b'.repeat(32),run_id:'8',sequence:'1'}}
+    expect(()=>validatePersistentArtifactRequest({...heartbeatRequest,query:{...heartbeatRequest.query,launch_id:'c'.repeat(32)}},scope)).toThrow()
+    expect(()=>validatePersistentArtifactRequest({...heartbeatRequest,suggestedName:'heartbeat.txt'},scope)).toThrow()
+    const heartbeat= new BackendDownloadManager({backend:{getRuntimeInfo:()=>({baseUrl:server.origin,apiToken:'f'.repeat(48)})},
+      dialog:{showSaveDialog:async()=>({canceled:false,filePath:heartbeatTarget})},window:{},pathRegistry:new GrantedPathRegistry(),exclusivePublication:true})
+    expect((await heartbeat.download(validatePersistentArtifactRequest(heartbeatRequest,scope))).status).toBe('saved')
+    expect(await readFile(heartbeatTarget,'utf8')).toBe('raw heartbeat output\r\n')
+    await heartbeat.shutdown()
     await raw.shutdown()
+  })
+
+  it('rejects Heartbeat Raw with absent receipt metadata or a mismatched payload digest, and preserves Save As cancellation', async () => {
+    const payload = Buffer.from('heartbeat evidence bytes\r\n')
+    const payloadSha = createHash('sha256').update(payload).digest('hex')
+    const server = await loopbackServer((request, response) => {
+      const sequence = new URL(request.url ?? '/', 'http://localhost').searchParams.get('sequence')
+      const headers: Record<string, string | number> = {
+        'Cache-Control': 'no-store', 'Content-Length': payload.length, 'Content-Type': 'application/octet-stream',
+        'x-netconsole-raw-receipt-sha256': 'c'.repeat(64),
+        'x-netconsole-raw-payload-sha256': sequence === '2' ? 'd'.repeat(64) : payloadSha,
+      }
+      if (sequence === '3') delete headers['x-netconsole-raw-receipt-sha256']
+      if (sequence === '4') delete headers['x-netconsole-raw-payload-sha256']
+      response.writeHead(200, headers)
+      response.end(payload)
+    })
+    const directory = await tempDirectory()
+    let cancelled = false
+    const fetchImpl = vi.fn<typeof fetch>((input, init) => fetch(input, init))
+    const manager = new BackendDownloadManager({
+      backend: { getRuntimeInfo: () => ({ baseUrl: server.origin, apiToken: 'f'.repeat(48) }) },
+      dialog: { showSaveDialog: async () => cancelled ? { canceled: true, filePath: '' } : { canceled: false, filePath: resolve(directory, 'heartbeat.raw') } },
+      window: {}, pathRegistry: new GrantedPathRegistry(), exclusivePublication: true, fetchImpl,
+    })
+    const scope = { siteId: '19', launchId: 'a'.repeat(32) }
+    const request = (sequence: string) => validatePersistentArtifactRequest({
+      apiPath: '/api/v2/integer/heartbeat/history', suggestedName: `heartbeat-${sequence}.raw`,
+      query: { site_id: scope.siteId, launch_id: scope.launchId, prior_launch_id: 'b'.repeat(32), run_id: '8', sequence },
+    }, scope)
+
+    for (const sequence of ['2', '3', '4']) {
+      expect((await manager.download(request(sequence))).status).toBe('failed')
+    }
+    expect(await readdir(directory)).toEqual([])
+    cancelled = true
+    const fetchCallsBeforeCancel = fetchImpl.mock.calls.length
+    expect((await manager.download(request('1'))).status).toBe('cancelled')
+    expect(fetchImpl).toHaveBeenCalledTimes(fetchCallsBeforeCancel)
+    expect(await readdir(directory)).toEqual([])
+    await manager.shutdown()
   })
 
   it('streams from the managed non-8000 backend with the header token', async () => {
