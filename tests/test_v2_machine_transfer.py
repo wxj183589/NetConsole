@@ -1642,8 +1642,12 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
             from pathlib import Path
             data=(Path(__file__).parent/"fixtures"/"ground_unattended"/"h3c_mr_syslog_3cd.txt").read_bytes().splitlines()[4]
             tcp.sendall(str(len(data)).encode()+b" "+data)
-        _wait(lambda: len(next(row for row in client.get("/api/v2/integer/unattended/tasks",params=params,headers=headers).json()["other_runs"] if row["owner"]=="syslog")["tasks"])==2)
+        # A sealed segment may contain both messages. Task fact counts are set on stop.
+        _wait(lambda: client.get(url+"/status",params=params,headers=headers).json()["storage"]["sealed_records"]==2)
         assert client.post(url+"/stop",params=params,headers=headers).status_code==200
+        runs=client.get("/api/v2/integer/unattended/tasks",params=params,headers=headers).json()["other_runs"]
+        tasks=next(row for row in runs if row["owner"]=="syslog")["tasks"]
+        assert 1<=len(tasks)<=2 and sum(task["fact_count"] for task in tasks)==2
     with sender.hold_site(exclusive=True) as (site,root,held):
         facts,raws,ids=transfer.capture_machine_return_syslog(sender,site,root,source_id=target.source_id,
                    generation_id=target.generation_id,exported_task_ids=[],runtime_run_evidence=replay._runtime_run_evidence,
@@ -1651,7 +1655,7 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
         assert transfer.capture_machine_return_syslog(sender,site,root,source_id=target.source_id,
                    generation_id=target.generation_id,exported_task_ids=ids,runtime_run_evidence=replay._runtime_run_evidence,
                    read_segment=replay.read_enrolled_syslog_segment)==([],{},set())
-    assert len(facts)==len(raws)==2
+    assert 1<=len(facts)==len(raws)<=2 and sum(len(fact["items"]) for fact in facts)==2
     assert {row["mapping_state"] for fact in facts for row in fact["items"]}=={"MAPPED","UNMAPPED"}
     root=tmp_path/"host";root.mkdir()
     host=foundation.PersistentIntegerSite(root,enrollment.site_id);host.directory.mkdir()
@@ -1715,18 +1719,20 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
             receiver_pin=SimpleNamespace(api=source_root.api,acl=source_root.acl,volume_id=source_root.volume_id,file_id="e"*32)
             verified,full,container,wrapper=transfer.read_imported_syslog_segment(view,receiver_pin,imported_pins,
                 run_id=bound.session_id,session_id=bound.session_id,stream_id=bound.session_id,segment_id=1)
-            assert verified==bound and container==raw_bytes and wrapper==receipt and full[0][-3:]==tuple(saved[0])
-        original=fact["items"][0]
-        if original["mapping_state"]=="UNMAPPED":
-            assert saved==[[None,None,"UNMAPPED"]]
-            rows,_=read_stopped_copy_unassociated_syslog_facts(view,source_ip="127.0.0.2",mapping_state="UNMAPPED",
-                received_from_ns=original["received_ns"],received_before_ns=original["received_ns"]+1,limit=10)
-            assert len(rows)==1 and rows[0][-3:]==(None,None,"UNMAPPED")
-        else:
-            assert saved[0][0]==mapped
-            rows,_=read_stopped_copy_syslog_facts(view,device_id=mapped,address_id=saved[0][1],
+            assert verified==bound and container==raw_bytes and wrapper==receipt
+            assert [row[-3:] for row in full]==[tuple(item) for item in saved]
+        assert len(saved)==len(fact["items"])
+        for original,mapping in zip(fact["items"],saved,strict=True):
+            if original["mapping_state"]=="UNMAPPED":
+                assert mapping==[None,None,"UNMAPPED"]
+                rows,_=read_stopped_copy_unassociated_syslog_facts(view,source_ip="127.0.0.2",mapping_state="UNMAPPED",
                     received_from_ns=original["received_ns"],received_before_ns=original["received_ns"]+1,limit=10)
-            assert len(rows)==1 and rows[0][-1]=="MAPPED"
+                assert len(rows)==1 and rows[0][-3:]==(None,None,"UNMAPPED")
+            else:
+                assert mapping[0]==mapped
+                rows,_=read_stopped_copy_syslog_facts(view,device_id=mapped,address_id=mapping[1],
+                        received_from_ns=original["received_ns"],received_before_ns=original["received_ns"]+1,limit=10)
+                assert len(rows)==1 and rows[0][-1]=="MAPPED"
     duplicate=transfer.import_machine_return(host,package,source_id=peer,generation_id=generation,allowed_operations=scope)
     assert not duplicate.imported and duplicate.task_bindings==result.task_bindings
     # The private product transport must choose the source from protected
@@ -1823,8 +1829,8 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
              before_at=(epoch+timedelta(milliseconds=high//1_000_000+1)).isoformat(timespec="milliseconds"),
              device_id=None,address_id=None) as exported:
         document=json.load(exported)
-    assert document["summary"]=={"items":2,"facts":2,"complete_committed_range":True}
-    assert {item["facts"][0]["mapping_state"] for item in document["items"]}=={"MAPPED","UNMAPPED"}
+    assert document["summary"]=={"items":len(facts),"facts":2,"complete_committed_range":True}
+    assert {fact["mapping_state"] for item in document["items"] for fact in item["facts"]}=={"MAPPED","UNMAPPED"}
     assert all(item["origin"]=="MACHINE_RETURN" and item["raw"]["encoding"]=="MACHINE_RETURN_CONTAINER" for item in document["items"])
 
 
