@@ -341,7 +341,7 @@ class _HeartbeatProductOwner:
                     for row in tasks
                 ],
             }
-        except (OSError, RuntimeError, TypeError, ValueError, KeyError):
+        except (OSError, RuntimeError, TypeError, ValueError, KeyError, sqlite3.DatabaseError):
             return {"status": "UNAVAILABLE", "tasks": []}
 
 
