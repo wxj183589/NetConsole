@@ -3,6 +3,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import DeviceManagementInventory from './DeviceManagementInventory.vue'
 import DeviceInventoryFacts from './DeviceInventoryFacts.vue'
+import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
 import { organizationTree } from './useDeviceInventory'
 import { routerKey } from 'vue-router'
 import { ApiRequestError } from '../../api/client'
@@ -339,6 +340,21 @@ describe('mature persistent inventory', () => {
     expect(m.nativeCollect).toHaveBeenCalledWith({ operation: 'fit-ap', deviceId: highId, addressId: '3' })
     expect(wrapper.text()).toContain('本次光衰已发布')
     wrapper.unmount()
+  })
+
+  it('passes the selected FIT-AP address role to the optical history consumer', async () => {
+    const fixture = await m.detail('8', highId, {})
+    m.detail.mockClear().mockResolvedValue({ ...fixture, device: { ...device, kind: 'fit_ap' }, controller_id: 7, controller_name: 'Verified AC' })
+    m.list.mockResolvedValue(page([{ ...device, kind: 'fit_ap' }], null))
+    m.optical.mockImplementation(({ addressId }: { addressId: string }) => Promise.resolve({
+      site_id: '8', launch_id: launch, fit_ap_id: highId, address_id: addressId, next_cursor: null, items: [],
+    }))
+    const wrapper = open(); await flushPromises()
+    try {
+      await clickText(wrapper, '详情'); await flushPromises()
+      await clickText(wrapper, '备 · 198.51.100.8'); await flushPromises()
+      expect(wrapper.findComponent(V2CollectionHistoryPanel).props('addressRole')).toBe('BACKUP')
+    } finally { wrapper.unmount() }
   })
 
   it('keeps the new address collection busy when the previous address response arrives late', async () => {

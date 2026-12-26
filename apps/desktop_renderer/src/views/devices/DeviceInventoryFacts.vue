@@ -25,6 +25,7 @@ const collectionUnconfirmed = ref(false)
 const opticalCollecting = ref(false)
 const opticalCollectionResult = ref<'observed' | 'raw_only' | 'failed' | 'unconfirmed'>()
 const addresses = computed(() => props.detail.addresses.items.filter(row => row.role === 'PRIMARY' || row.role === 'BACKUP'))
+const selectedAddressRole = computed(() => addresses.value.find(row => identity(row.address_id) === selectedAddress.value)?.role)
 const kind = computed(() => props.detail.device.kind)
 const next = computed(() => lldp.value?.next_cursor ?? optical.value?.next_cursor ?? null)
 let request: AbortController | undefined
@@ -276,7 +277,7 @@ function selectAddress(id: string) {
     <V2CollectionHistoryPanel
       v-if="selectedAddress && kind === 'fit_ap'"
       :site-id="props.siteId" :launch-id="props.launchId" operation="FIT_AP_OPTICAL"
-      :device-id="props.detail.device.device_id" :address-id="selectedAddress" />
+      :device-id="props.detail.device.device_id" :address-id="selectedAddress" :address-role="selectedAddressRole" />
   </section>
 </template>
 
