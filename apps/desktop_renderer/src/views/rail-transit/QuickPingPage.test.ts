@@ -308,6 +308,42 @@ describe('QuickPingPage', () => {
     }finally{wrapper.unmount()}
   })
 
+  it('does not let a status poll started before stop overwrite the confirmed terminal batch',async()=>{
+    vi.useFakeTimers()
+    enableNative()
+    nativeApi.ready.mockResolvedValue({...nativeTarget,status:'ready',quick_ping_runtime_admission:true,quick_ping_batch_supported:true,quick_ping_batch_admission:true})
+    const base={model:'netconsole-v2-integer',schema_version:1,site_id:nativeScope.siteId,launch_id:nativeScope.launchId,drain_unconfirmed:false}
+    const ready={...base,status:'ready',batch_sequence:0,items:[]}
+    nativeApi.batchStatus.mockResolvedValueOnce(ready)
+    let finishStart!:(status:unknown)=>void
+    nativeApi.batchStart.mockImplementation(()=>new Promise(resolve=>{finishStart=resolve}))
+    let finishStalePoll!:(status:unknown)=>void
+    nativeApi.batchStatus.mockImplementationOnce(()=>new Promise(resolve=>{finishStalePoll=resolve}))
+    nativeApi.batchStop.mockResolvedValue({...base,status:'cancelled',batch_sequence:1,items:[{device_id:11,address_id:22,role:'PRIMARY',address:'127.0.0.1',
+      state:'CANCELLED',admission:'DURABLY_ADMITTED',task_id:101,session_id:202,persisted_state:'PREPARATION_ABANDONED',
+      facts:0,raw_records:0,raw_receipt_sha256:null,reason:'OWNER_STOPPED'}]})
+    const wrapper=shallowMount(QuickPingPage,{props:{trains:[],active:true}})
+    try{
+      await flushPromises()
+      const vm=wrapper.vm as unknown as {nativeAddressId:string;loadNativeDevice:(id:string)=>Promise<void>;
+        addNativeBatchTarget:()=>void;startNativeBatch:()=>Promise<void>;stopNativeBatch:()=>Promise<void>;
+        batchResult:{status:string}}
+      await vm.loadNativeDevice('11');vm.nativeAddressId='22';await flushPromises();vm.addNativeBatchTarget()
+      const starting=vm.startNativeBatch();await flushPromises()
+      await vi.advanceTimersByTimeAsync(300)
+      expect(finishStalePoll).toBeTypeOf('function')
+      await vm.stopNativeBatch()
+      expect(vm.batchResult.status).toBe('cancelled')
+      finishStalePoll({...base,status:'running',batch_sequence:1,items:[{device_id:11,address_id:22,role:'PRIMARY',address:'127.0.0.1',
+        state:'RUNNING',admission:'DURABLY_ADMITTED',task_id:101,session_id:202,persisted_state:'DISPATCH_CLAIMED',
+        facts:null,raw_records:null,raw_receipt_sha256:null,reason:null}]})
+      await flushPromises()
+      expect(vm.batchResult.status).toBe('cancelled')
+      finishStart({...base,status:'cancelled',batch_sequence:1,items:[]})
+      await starting
+    }finally{wrapper.unmount()}
+  })
+
   it.each([
     ['CANCELLED','DISPATCH_CLAIMED','OWNER_STOPPED','已停止，取消结果未确认'],
     ['FAILED_UNCONFIRMED','DISPATCH_CLAIMED','CANCELLATION_TASK_READBACK_UNCONFIRMED','已停止，取消结果未确认'],

@@ -79,6 +79,7 @@ let batchController:AbortController|undefined
 let batchPollController:AbortController|undefined
 let batchHistoryController:AbortController|undefined
 let batchPollTimer:ReturnType<typeof setTimeout>|undefined
+let batchPollGeneration=0
 const batchBusy = computed(() => batchSubmitting.value || batchUnknown.value || ['running','drain_unconfirmed'].includes(batchResult.value?.status || ''))
 const batchCanStop = computed(() => !batchStopPending.value && (
   ((batchSubmitting.value || batchUnknown.value) && !!batchRequestToken.value) ||
@@ -119,11 +120,17 @@ function resetBatchHistory(): void {
   batchHistoryController=undefined
   batchHistory.value=undefined;batchHistoryLoading.value=false;batchHistoryFailure.value=''
 }
+function invalidateBatchPoll():void {
+  batchPollGeneration+=1
+  if(batchPollTimer) clearTimeout(batchPollTimer)
+  batchPollTimer=undefined
+  batchPollController?.abort()
+  batchPollController=undefined
+}
 function resetBatch(): void {
   resetBatchHistory()
-  batchController?.abort();batchPollController?.abort()
-  if(batchPollTimer) clearTimeout(batchPollTimer)
-  batchController=undefined;batchPollController=undefined;batchPollTimer=undefined
+  batchController?.abort();invalidateBatchPoll()
+  batchController=undefined
   batchSupported.value=false;batchAdmission.value=false;batchSelections.value=[];batchResult.value=undefined
   batchSubmitting.value=false;batchUnknown.value=false;batchMinimumSequence.value=0
   batchRequestToken.value=undefined;batchStopPending.value=false
@@ -625,19 +632,24 @@ function batchStateLabel({state,admission,reason,persisted_state}:IntegerQuickPi
 }
 function scheduleBatchPoll(scope:{siteId:string;launchId:string},generation:number):void {
   if(batchPollTimer) clearTimeout(batchPollTimer)
+  const pollGeneration=batchPollGeneration
   batchPollTimer=setTimeout(async()=>{
-    if(generation!==nativeGeneration||!exactNativeScope(scope)) return
+    batchPollTimer=undefined
+    if(pollGeneration!==batchPollGeneration||batchStopPending.value||generation!==nativeGeneration||!exactNativeScope(scope)) return
     batchPollController?.abort()
     const controller=batchPollController=new AbortController()
     try {
       const status=await getIntegerQuickPingBatchStatus(scope.siteId,scope.launchId,controller.signal)
-      if(generation!==nativeGeneration||batchPollController!==controller||controller.signal.aborted||!exactNativeScope(scope)) return
+      if(pollGeneration!==batchPollGeneration||batchStopPending.value||generation!==nativeGeneration
+        ||batchPollController!==controller||controller.signal.aborted||!exactNativeScope(scope)) return
       assertBatch(status,scope)
       if(status.batch_sequence>=batchMinimumSequence.value) {
         batchResult.value=status;batchUnknown.value=false
         if(!['running','drain_unconfirmed'].includes(status.status)&&!batchAdmission.value) {
           const ready=await getIntegerRuntimeReady(controller.signal)
-          if(generation===nativeGeneration&&exactNativeScope(scope)&&String(ready.site_id)===scope.siteId&&ready.launch_id===scope.launchId) {
+          if(pollGeneration===batchPollGeneration&&!batchStopPending.value&&generation===nativeGeneration
+            &&batchPollController===controller&&!controller.signal.aborted&&exactNativeScope(scope)
+            &&String(ready.site_id)===scope.siteId&&ready.launch_id===scope.launchId) {
             batchAdmission.value=ready.quick_ping_batch_admission===true
             nativeRuntimeAdmission.value=ready.quick_ping_runtime_admission===true
             nativeStartReady.value=nativeRuntimeAdmission.value
@@ -645,10 +657,10 @@ function scheduleBatchPoll(scope:{siteId:string;launchId:string},generation:numb
         }
       }
     } catch {
-      if(generation===nativeGeneration&&exactNativeScope(scope)) nativeError.value='批量检测状态暂未确认，请勿重复启动。'
+      if(pollGeneration===batchPollGeneration&&!batchStopPending.value&&generation===nativeGeneration&&exactNativeScope(scope)) nativeError.value='批量检测状态暂未确认，请勿重复启动。'
     } finally {
       if(batchPollController===controller) batchPollController=undefined
-      if(generation===nativeGeneration&&exactNativeScope(scope)&&batchBusy.value) scheduleBatchPoll(scope,generation)
+      if(pollGeneration===batchPollGeneration&&!batchStopPending.value&&generation===nativeGeneration&&exactNativeScope(scope)&&batchBusy.value) scheduleBatchPoll(scope,generation)
     }
   },300)
 }
@@ -696,6 +708,7 @@ async function stopNativeBatch():Promise<void> {
   const requestToken=(batchSubmitting.value || batchUnknown.value) ? batchRequestToken.value : undefined
   const expected=requestToken ? {requestToken} : {batchSequence:batchResult.value!.batch_sequence}
   batchStopPending.value=true
+  invalidateBatchPoll()
   try {
     const status=await stopIntegerQuickPingBatch(scope.siteId,scope.launchId,undefined,expected)
     if(generation!==nativeGeneration||!exactNativeScope(scope)) return
@@ -708,7 +721,10 @@ async function stopNativeBatch():Promise<void> {
   }catch {
     if(generation===nativeGeneration&&exactNativeScope(scope)) nativeError.value='批量停止尚未确认，请继续核对实际状态。'
   }finally {
-    if(generation===nativeGeneration&&exactNativeScope(scope)) batchStopPending.value=false
+    if(generation===nativeGeneration&&exactNativeScope(scope)) {
+      batchStopPending.value=false
+      if(batchBusy.value) scheduleBatchPoll(scope,generation)
+    }
   }
 }
 function batchHistoryReadable(item:IntegerQuickPingBatchItem):boolean {
