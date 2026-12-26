@@ -267,6 +267,102 @@ def test_ordinary_optical_parent_selection_raw_current_history_and_cancel(ordina
     assert f.coordinator.shutdown_drained
 
 
+@pytest.mark.parametrize("mutation", ["address", "role"])
+def test_single_optical_target_change_before_dispatch_finishes_admission_without_capture(ordinary, mutation):
+    f = ordinary
+    dispatch = "e" * 32
+    prepared = f.private({
+        "command": "prepare-runtime-collection", "operation": "fit-ap", "request_id": dispatch,
+        "site_id": str(f.site.site_id), "launch_id": f.launch,
+        "device_id": str(f.ap), "address_id": str(f.backup),
+    })
+    assert prepared["status"] == "prepared"
+    assert f.private({
+        "command": "provide-fit-ap-credential", "request_id": dispatch,
+        "scope": prepared["scope"], "port": 22, "username": "fixture", "password": "test-only-secret",
+    })["status"] == "accepted"
+    with closing(f.site._open("static", writable=True)) as db, db:
+        if mutation == "address":
+            db.execute("UPDATE management_addresses SET address='192.0.2.99' WHERE address_id=?", (f.backup,))
+        else:
+            db.execute("UPDATE management_addresses SET address='192.0.2.99' WHERE device_id=? AND role='PRIMARY'",
+                       (f.ap,))
+            db.execute("UPDATE management_addresses SET role='PRIMARY' WHERE address_id=?", (f.backup,))
+
+    with open_catalog_collection_scheduler() as scheduler:
+        app = FastAPI()
+        app.add_middleware(DesktopSessionMiddleware, token="b"*32)
+        view = _ReadOnlySite(f.site.directory, f.site.site_id, Event(), domains=("static",))
+        install_persistent_fit_ap_optical_route(app, view, f.launch, runtime_owner=f.coordinator, scheduler=scheduler)
+        params = {"site_id": str(f.site.site_id), "requested_launch_id": f.launch,
+                  "fit_ap_id": str(f.ap), "address_id": str(f.backup)}
+        headers = {DESKTOP_SESSION_HEADER: "b"*32, "x-netconsole-optical-request": dispatch}
+        with TestClient(app) as client:
+            response = client.post("/api/v2/integer/catalog/fit-ap-optical/collect", params=params, headers=headers)
+            assert response.status_code == 403
+
+    task = f.coordinator.task_snapshot()["tasks"][0]
+    assert task["state"] == "FAILED" and task["outcome"] == "FAILED"
+    assert not f.calls
+    with closing(f.site._open("history")) as db:
+        assert db.execute("SELECT outcome,raw_receipt_sha256,raw_locator FROM collection_history_index WHERE task_id=?",
+                          (int(task["task_id"]),)).fetchone() == ("FAILED", None, None)
+    assert not f.coordinator._prepared[dispatch].owner.pending.ready
+    assert f.private({
+        "command": "prepare-runtime-collection", "operation": "fit-ap", "request_id": "d" * 32,
+        "site_id": str(f.site.site_id), "launch_id": f.launch,
+        "device_id": str(f.ap), "address_id": str(f.backup),
+    })["status"] == "prepared"
+
+
+@pytest.mark.parametrize("cancelled", [False, True], ids=["connection_failure", "cancelled"])
+def test_single_optical_native_setup_finishes_without_raw_or_facts(ordinary, monkeypatch, cancelled):
+    f = ordinary
+    dispatch = "f" * 32
+    prepared = f.private({
+        "command": "prepare-runtime-collection", "operation": "fit-ap", "request_id": dispatch,
+        "site_id": str(f.site.site_id), "launch_id": f.launch,
+        "device_id": str(f.ap), "address_id": str(f.backup),
+    })
+    assert prepared["status"] == "prepared"
+    assert f.private({
+        "command": "provide-fit-ap-credential", "request_id": dispatch,
+        "scope": prepared["scope"], "port": 22, "username": "fixture", "password": "test-only-secret",
+    })["status"] == "accepted"
+
+    @contextmanager
+    def failed_setup(_slot, **kwargs):
+        if cancelled:
+            kwargs["stop"].set()
+            raise InterruptedError("synthetic optical cancellation during SSH setup")
+        raise ConnectionError("synthetic optical connection failure")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(fixed, "open_native_fit_ap_ssh_session", failed_setup)
+    with open_catalog_collection_scheduler() as scheduler:
+        app = FastAPI()
+        app.add_middleware(DesktopSessionMiddleware, token="b"*32)
+        view = _ReadOnlySite(f.site.directory, f.site.site_id, Event(), domains=("static",))
+        install_persistent_fit_ap_optical_route(app, view, f.launch, runtime_owner=f.coordinator, scheduler=scheduler)
+        params = {"site_id": str(f.site.site_id), "requested_launch_id": f.launch,
+                  "fit_ap_id": str(f.ap), "address_id": str(f.backup)}
+        headers = {DESKTOP_SESSION_HEADER: "b"*32, "x-netconsole-optical-request": dispatch}
+        with TestClient(app) as client:
+            response = client.post("/api/v2/integer/catalog/fit-ap-optical/collect", params=params, headers=headers)
+            assert response.status_code == 503
+
+    task = f.coordinator.task_snapshot()["tasks"][0]
+    expected = "CANCELLED" if cancelled else "FAILED"
+    assert task["state"] == task["outcome"] == expected
+    assert task["fact_count"] is None
+    assert not f.calls
+    with closing(f.site._open("history")) as db:
+        assert db.execute("SELECT outcome,raw_receipt_sha256,raw_locator FROM collection_history_index WHERE task_id=?",
+                          (int(task["task_id"]),)).fetchone() == (expected, None, None)
+    with closing(f.site._open("dynamic")) as db:
+        assert db.execute("SELECT count(*) FROM fit_ap_optical_current").fetchone() == (0,)
+
+
 def test_ordinary_optical_failed_parse_retains_raw_without_masquerading_as_observed(ordinary):
     f = ordinary
     token = "c" * 32
