@@ -512,10 +512,13 @@ ${r.name}（${r.primary_address??r.backup_address??"无管理地址"}）`).join(
         summary.value=`已独立读回 ${ids.length} 台，其中 ${receipt.changed_ids.length} 台归属已调整。`
       }
       const reloaded = await reload().catch(() => false)
+      if (!active(site,launch,stamp)) return false
       if (!reloaded) {
         summary.value = '批量写入已回读确认，但列表刷新失败，请手动刷新核对。'
         ElMessage.warning(summary.value)
-        return false
+        // The mutation and independent readback succeeded. Release the frozen
+        // selection so stale rows cannot be submitted again after refresh failure.
+        return true
       }
       ElMessage.success(summary.value)
       return active(site,launch,stamp)

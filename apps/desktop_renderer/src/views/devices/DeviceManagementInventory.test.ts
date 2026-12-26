@@ -1683,6 +1683,7 @@ describe('mature inventory write authorization', () => {
     expect(m.moveBatch).toHaveBeenCalledTimes(1)
     expect(wrapper.text()).toContain('批量写入已回读确认，但列表刷新失败，请手动刷新核对。')
     expect(m.warning).toHaveBeenCalledWith('批量写入已回读确认，但列表刷新失败，请手动刷新核对。')
+    expect(wrapper.find('[aria-label="已选设备操作"]').exists()).toBe(false)
     expect(m.success).not.toHaveBeenCalled()
     wrapper.unmount()
   })
