@@ -18,17 +18,22 @@ _SEPARATOR = re.compile(r"-{2,}(?:[ \t]+-{2,})*")
 
 def parse_native_mr_mesh_rows(payload: bytes) -> tuple[tuple, ...]:
     """Return only explicit positive observations; no inferred zero or current state."""
+    return tuple(record for _, record in locate_native_mr_mesh_rows(payload))
+
+
+def locate_native_mr_mesh_rows(payload: bytes) -> tuple[tuple[int, tuple], ...]:
+    """Bind each verified table row to its one-based original response line."""
     if type(payload) is not bytes or not 1 <= len(payload) <= MAX_MR_MESH_RAW:
         raise ValueError("MR Mesh-Link bounded command response required")
     text = payload.decode("utf-8", errors="strict")
     if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x85\u2028\u2029]|--\s*more\s*--", text, re.IGNORECASE):
         raise ValueError("MR Mesh-Link response has terminal control or incomplete paging")
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    opening = _OPEN.fullmatch(lines[0]) if len(lines) >= 3 else None
-    if opening is None or not _HEADER.fullmatch(lines[1]) or lines[-1] != opening[1]:
+    lines = [(number, line.strip()) for number, line in enumerate(text.splitlines(), 1) if line.strip()]
+    opening = _OPEN.fullmatch(lines[0][1]) if len(lines) >= 3 else None
+    if opening is None or not _HEADER.fullmatch(lines[1][1]) or lines[-1][1] != opening[1]:
         raise ValueError("MR Mesh-Link lacks complete verified table and matching command prompt")
     records = []
-    for line in lines[2:-1]:
+    for number, line in lines[2:-1]:
         if _SEPARATOR.fullmatch(line):
             continue
         row = parse_mesh_link_row(line)
@@ -41,7 +46,7 @@ def parse_native_mr_mesh_rows(payload: bytes) -> tuple[tuple, ...]:
         if (len(peer) > 256 or not 1 <= len(interface) <= 80 or not 1 <= len(state) <= 80
             or len(mode) > 32 or len(online) > 80 or type(rssi) is not int or not -256 <= rssi <= 256):
             raise ValueError("MR Mesh-Link explicit observation outside supported bounds")
-        records.append((peer, mac, bssid, interface, state, rssi, mode, online))
+        records.append((number, (peer, mac, bssid, interface, state, rssi, mode, online)))
         if len(records) > 256:
             raise ValueError("MR Mesh-Link bounded observation count exceeded")
     if not records:
