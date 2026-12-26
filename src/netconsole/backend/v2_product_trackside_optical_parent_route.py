@@ -4,9 +4,10 @@ This module owns only the product route adapter. Static scope capture, durable
 journal writes and native child owners remain injected dependencies."""
 from __future__ import annotations
 
-from dataclasses import asdict
+from contextlib import contextmanager
 from hashlib import sha256
-import json
+import re
+from threading import Event
 from typing import Any, Mapping
 
 from fastapi import APIRouter, Body, Header, HTTPException, Query, Request, Response, status
@@ -18,6 +19,7 @@ from netconsole.application.rail_transit.v2_frozen_static_scope import (
 from netconsole.backend.v2_product_trackside_optical_parent import (
     TracksideOpticalChildKind, TracksideOpticalParentService,
 )
+from netconsole.core.v2_integer_identity import encode_id, require_id
 
 _PATH = "/api/v2/integer/catalog/fit-ap-optical/parent"
 _OPERATION = "FIT_AP_OPTICAL_PARENT"
@@ -38,11 +40,13 @@ def _id(value: object) -> str:
     return str(value)
 
 
-def _scope_json(scope: FrozenStaticScopeSnapshot) -> dict[str, object]:
-    return asdict(scope)
+def _query_id(value: str) -> int:
+    if type(value) is not str or not value.isascii() or not value.isdecimal() or value.startswith("0"):
+        raise ValueError("parent_task_id must be a canonical decimal integer")
+    return require_id(int(value))
 
 
-def _descendant_orgs(site, root: str | None, include_descendants: bool) -> set[int] | None:
+def _descendant_orgs(site, root: str | None, include_descendants: bool, static_revision: str) -> set[int] | None:
     if root is None:
         return None
     root_id = int(root)
@@ -52,6 +56,8 @@ def _descendant_orgs(site, root: str | None, include_descendants: bool) -> set[i
     raw = site.export_static_snapshot()
     if isinstance(raw, str):
         raw = raw.encode("utf-8")
+    if sha256(raw).hexdigest() != static_revision:
+        raise HTTPException(409, detail={"code": "STATIC_SCOPE_DRIFT", "message": "基础资料在冻结范围后发生变化，请重新启动"})
     preflight = preflight_static_snapshot(raw, expected_site_id=site.site_id)
     rows = preflight.records.get("organizations", ())
     parents = {int(row["org_id"]): row.get("parent_org_id") for row in rows}
@@ -69,7 +75,7 @@ def _descendant_orgs(site, root: str | None, include_descendants: bool) -> set[i
 def _children(scope: FrozenStaticScopeSnapshot, *, organization_id: str | None, include_descendants: bool, ap_name: str | None, allowed_organizations: set[int] | None = None, ac_addresses: Mapping[int, tuple[str, str]] | None = None):
     allowed = allowed_organizations if organization_id is not None else None
     fit_targets = [target for target in scope.targets if target.kind == "fit_ap"]
-    switches = [target for target in scope.targets if target.kind == "switch"]
+    switches = [] if ap_name else [target for target in scope.targets if target.kind == "switch"]
     if allowed is not None:
         fit_targets = [t for t in fit_targets if t.organization_id is not None and int(t.organization_id) in allowed]
         switches = [t for t in switches if t.organization_id is not None and int(t.organization_id) in allowed]
@@ -87,7 +93,11 @@ def _children(scope: FrozenStaticScopeSnapshot, *, organization_id: str | None, 
         if len(target.addresses) != 1 or target.ac_id is None or target.ac_state != "ready":
             continue
         address = target.addresses[0]
-        ac_address_id, ac_address = (ac_addresses or {}).get(int(target.ac_id), (address.address_id, address.address))
+        ac_address_pair = (ac_addresses or {}).get(int(target.ac_id))
+        if ac_address_pair is None:
+            # An AP management address is never valid evidence for its AC.
+            continue
+        ac_address_id, _ac_address = ac_address_pair
         key = (int(target.ac_id), int(ac_address_id), address.role)
         if key not in ac_seen:
             ac_seen.add(key)
@@ -107,30 +117,88 @@ def _ac_addresses(site, role: str, static_revision: str) -> dict[int, tuple[str,
     if sha256(raw).hexdigest() != static_revision:
         raise HTTPException(409, detail={"code": "STATIC_SCOPE_DRIFT", "message": "基础资料在冻结范围后发生变化，请重新启动"})
     preflight = preflight_static_snapshot(raw, expected_site_id=site.site_id)
-    result: dict[int, tuple[str, str]] = {}
+    candidates: dict[int, list[tuple[str, str]]] = {}
     for row in preflight.records.get("management_addresses", ()):
         if row["role"] == role:
-            result.setdefault(int(row["device_id"]), (str(row["address_id"]), str(row["address"])))
-    return result
+            candidates.setdefault(int(row["device_id"]), []).append((str(row["address_id"]), str(row["address"])))
+    return {device_id: values[0] for device_id, values in candidates.items() if len(values) == 1}
 
 
 class _Journal:
     pass
 
-def _wire(parent: Any) -> dict[str, object]:
+def _wire(parent: Any, children: tuple[object, ...], launch_id: str, site) -> dict[str, object]:
+    states = {"OBSERVED": "observed", "RAW_ONLY": "raw_only", "FAILED": "failed",
+              "CANCELLED": "cancelled", "DRAIN_UNCONFIRMED": "drain_unconfirmed",
+              "PENDING": "queued", "RUNNING": "running", "PREPARING": "preparing"}
+    kinds = {"FIT_AP_OPTICAL": "FIT_AP_OPTICAL", "AC_RESOURCES": "AC_RESOURCES",
+             "SWITCH_PORT_INVENTORY": "SWITCH_PORT_INVENTORY", "SWITCH_LLDP": "SWITCH_PORT_INVENTORY"}
+    by_kind = {key: {"total": 0, "completed": 0, "failed": 0, "cancelled": 0, "active": 0}
+               for key in ("FIT_AP_OPTICAL", "AC_RESOURCES", "SWITCH_PORT_INVENTORY")}
+    frozen_scope = parent.restore_scope()
+    frozen_targets = {int(target.device_id): target for target in frozen_scope.targets}
+    current_addresses: dict[int, str] = {}
+    try:
+        raw = site.export_static_snapshot()
+        if isinstance(raw, str):
+            raw = raw.encode("utf-8")
+        if sha256(raw).hexdigest() == parent.static_revision:
+            from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
+            preflight = preflight_static_snapshot(raw, expected_site_id=site.site_id)
+            current_addresses = {int(row["address_id"]): str(row["address"])
+                                 for row in preflight.records.get("management_addresses", ())}
+    except (OSError, ValueError, RuntimeError):
+        current_addresses = {}
+    items = []
+    for child in children:
+        identity = child.identity
+        kind = kinds.get(identity.child_kind)
+        if kind is None:
+            continue
+        state = states.get(child.state, "failed")
+        row = by_kind[kind]
+        row["total"] += 1
+        if state in {"observed", "raw_only"}:
+            row["completed"] += 1
+        elif state == "failed":
+            row["failed"] += 1
+        elif state == "cancelled":
+            row["cancelled"] += 1
+        else:
+            row["active"] += 1
+        attempt = child.latest_attempt
+        address = current_addresses.get(identity.address_id, "")
+        target = frozen_targets.get(identity.scope_target_id)
+        if identity.target_id == identity.scope_target_id and target is not None:
+            address = next((item.address for item in target.addresses if int(item.address_id) == identity.address_id), "")
+        reason = "ADDRESS_UNAVAILABLE" if not address else ("DRAIN_UNCONFIRMED" if state == "drain_unconfirmed" else None)
+        items.append({
+            "kind": kind, "scope_target_id": encode_id(identity.scope_target_id),
+            "target_id": encode_id(identity.target_id),
+            "resource_id": None if identity.resource_id is None else encode_id(identity.resource_id),
+            "address_id": encode_id(identity.address_id), "role": identity.address_role,
+            "address": address, "state": state,
+            "reason_code": reason,
+            "task_id": None if attempt is None else encode_id(attempt.owner_task_id),
+            "session_id": None if attempt is None else encode_id(attempt.owner_session_id),
+            "fact_count": None if attempt is None else attempt.fact_count,
+            "raw_receipt_sha256": None if attempt is None else attempt.raw_receipt_sha256,
+            "fit_ap_id": encode_id(identity.scope_target_id) if kind == "FIT_AP_OPTICAL" else None,
+            "ac_id": (encode_id(identity.resource_id) if kind == "FIT_AP_OPTICAL" else
+                        encode_id(identity.target_id) if kind == "AC_RESOURCES" else None),
+        })
+    aggregate = {"SUCCEEDED": "completed", "PARTIAL": "partial", "FAILED": "failed",
+                 "CANCELLED": "cancelled", "PENDING": "preparing", "RUNNING": "running",
+                 "CANCEL_REQUESTED": "cancel_requested", "DRAIN_UNCONFIRMED": "drain_unconfirmed"}.get(parent.aggregate_state, "preparing")
+    summary = {key: sum(row[key] for row in by_kind.values()) for key in ("total", "completed", "failed", "cancelled", "active")}
+    summary["by_kind"] = by_kind
     return {
-        "parent_task_id": str(parent.parent_task_id),
-        "site_id": str(parent.site_id),
-        "state": str(parent.aggregate_state).lower(),
-        "revision": parent.revision,
-        "cancel_requested": bool(parent.cancel_intent),
-        "idempotency_key": parent.idempotency_key,
-        "scope_snapshot_id": parent.scope_snapshot_id,
-        "static_revision": parent.static_revision,
-        "role": parent.address_role,
+        "parent_task_id": encode_id(parent.parent_task_id),
+        "site_id": encode_id(parent.site_id),
+        "launch_id": launch_id, "status": aggregate, "summary": summary, "items": items,
     }
 
-def install_persistent_trackside_optical_parent_route(app, site, launch_id: str, *, adapters: Mapping[TracksideOpticalChildKind, object]) -> None:
+def install_persistent_trackside_optical_parent_route(app, site, launch_id: str, *, runtime, adapters: Mapping[TracksideOpticalChildKind, object]) -> None:
     from netconsole.repositories.v2_parent_child_journal import (
         create_parent_journal, finish_child_attempt, finish_pending_child,
         read_parent_children, read_parent_journal,
@@ -148,9 +216,38 @@ def install_persistent_trackside_optical_parent_route(app, site, launch_id: str,
     router = APIRouter(prefix=_PATH, tags=["v2-persistent-trackside-optical-parent"])
     service = TracksideOpticalParentService(_Journal(), adapters)
 
+    @contextmanager
+    def held_site():
+        with runtime.hold_site() as (native_site, _root, _held):
+            from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+
+            if isinstance(native_site, _ReadOnlySite):
+                yield native_site
+                return
+            # Test and embedded runtimes may yield the integer site directly.
+            # Wrap it for the JournalPort without letting the facade outlive the
+            # runtime lease. Production hold_site already yields this facade.
+            closed = Event()
+            gate = getattr(native_site, "_transaction_gate", None)
+            journal_site = _ReadOnlySite(
+                native_site.directory, native_site.site_id, closed,
+                _transaction_gate=gate,
+            )
+            try:
+                yield journal_site
+            finally:
+                closed.set()
+
+    def static_site_in(journal_site):
+        if int(site.site_id) != int(journal_site.site_id) or site.directory != journal_site.directory:
+            raise HTTPException(409, detail="persistent V2 site changed")
+        return site
+
     def guard(request: Request, response: Response, requested_site: str, requested_launch_id: str) -> None:
         response.headers["Cache-Control"] = "no-store"
-        if requested_site != str(site.site_id) or requested_launch_id != launch_id:
+        if not getattr(request.state, "desktop_session_authenticated", False):
+            raise HTTPException(401, detail="desktop session required")
+        if requested_site != str(runtime.enrollment.site_id) or requested_launch_id != launch_id:
             raise HTTPException(409, detail="persistent V2 scope changed")
 
     @router.post("/start", status_code=status.HTTP_202_ACCEPTED)
@@ -158,15 +255,30 @@ def install_persistent_trackside_optical_parent_route(app, site, launch_id: str,
         guard(request, response, site_id, requested_launch_id)
         if selector.role not in _ROLES:
             raise HTTPException(422, detail={"code": "INVALID_ADDRESS_ROLE", "message": "role must be PRIMARY or BACKUP"})
-        if len(idempotency_key) != 32 or any(c not in "0123456789abcdef" for c in idempotency_key):
+        if not re.fullmatch(r"[0-9a-f]{32}", idempotency_key):
             raise HTTPException(422, detail="Idempotency-Key must be lowercase hex32")
         try:
-            scope = capture_frozen_static_scope(site, address_role=selector.role)
-            allowed_orgs = _descendant_orgs(site, selector.organization_id, selector.include_descendants)
-            children = _children(scope, organization_id=selector.organization_id, include_descendants=selector.include_descendants, ap_name=selector.ap_name, allowed_organizations=allowed_orgs, ac_addresses=_ac_addresses(site, selector.role, scope.static_revision))
-            parent = service.create(site, operation=_OPERATION, idempotency_key=idempotency_key, scope=scope, children=children)
-            parent, _ = service.start_pending(site, parent, scope, request_id_factory=lambda: sha256(f"{parent.parent_task_id}:{parent.revision}".encode()).hexdigest()[:32])
-            return _wire(parent)
+            with held_site() as journal_site:
+                static_site = static_site_in(journal_site)
+                scope = capture_frozen_static_scope(static_site, address_role=selector.role)
+                allowed_orgs = _descendant_orgs(static_site, selector.organization_id, selector.include_descendants, scope.static_revision)
+                children = _children(scope, organization_id=selector.organization_id, include_descendants=selector.include_descendants, ap_name=selector.ap_name, allowed_organizations=allowed_orgs, ac_addresses=_ac_addresses(static_site, selector.role, scope.static_revision))
+                parent = service.create(journal_site, operation=_OPERATION, idempotency_key=idempotency_key, scope=scope, children=children)
+                start_revision = parent.revision
+                request_sequence = 0
+
+                def next_request_id() -> str:
+                    nonlocal request_sequence
+                    value = sha256(
+                        f"{parent.parent_task_id}:{start_revision}:{request_sequence}".encode()
+                    ).hexdigest()[:32]
+                    request_sequence += 1
+                    return value
+
+                parent, _ = service.start_pending(
+                    journal_site, parent, scope, request_id_factory=next_request_id,
+                )
+                return _wire(parent, read_parent_children(journal_site, parent.parent_task_id), launch_id, static_site)
         except HTTPException:
             raise
         except (KeyError, ValueError, RuntimeError) as exc:
@@ -175,16 +287,25 @@ def install_persistent_trackside_optical_parent_route(app, site, launch_id: str,
     @router.get("/current")
     def current(request: Request, response: Response, site_id: str = Query(...), requested_launch_id: str = Query(...)):
         guard(request, response, site_id, requested_launch_id)
-        parents = read_unfinished_parent_journals_page(site, limit=64)
-        if len(parents) > 1:
-            raise HTTPException(409, detail={"code": "MULTIPLE_ACTIVE_PARENTS", "parent_task_ids": [str(item.parent_task_id) for item in parents]})
-        return _wire(parents[0]) if parents else {"state": "idle", "site_id": str(site.site_id), "launch_id": launch_id}
+        with held_site() as journal_site:
+            static_site = static_site_in(journal_site)
+            parents = read_unfinished_parent_journals_page(journal_site, limit=64)
+            if len(parents) > 1:
+                raise HTTPException(409, detail={"code": "MULTIPLE_ACTIVE_PARENTS", "parent_task_ids": [encode_id(item.parent_task_id) for item in parents]})
+            if not parents:
+                return {"site_id": encode_id(journal_site.site_id), "launch_id": launch_id, "parent_task_id": None, "status": "idle", "summary": {"total": 0, "completed": 0, "failed": 0, "cancelled": 0, "active": 0, "by_kind": {key: {"total": 0, "completed": 0, "failed": 0, "cancelled": 0, "active": 0} for key in ("FIT_AP_OPTICAL", "AC_RESOURCES", "SWITCH_PORT_INVENTORY")}}, "items": []}
+            return _wire(parents[0], read_parent_children(journal_site, parents[0].parent_task_id), launch_id, static_site)
 
     @router.get("/status")
     def status_route(request: Request, response: Response, parent_task_id: str = Query(...), site_id: str = Query(...), requested_launch_id: str = Query(...)):
         guard(request, response, site_id, requested_launch_id)
         try:
-            return _wire(read_parent_journal(site, int(parent_task_id)))
+            with held_site() as journal_site:
+                static_site = static_site_in(journal_site)
+                parent = read_parent_journal(journal_site, _query_id(parent_task_id))
+                if parent.site_id != journal_site.site_id:
+                    raise HTTPException(404, detail="parent task not found")
+                return _wire(parent, read_parent_children(journal_site, parent.parent_task_id), launch_id, static_site)
         except (KeyError, ValueError) as exc:
             raise HTTPException(404, detail="parent task not found") from exc
 
@@ -192,9 +313,13 @@ def install_persistent_trackside_optical_parent_route(app, site, launch_id: str,
     def stop(request: Request, response: Response, parent_task_id: str = Query(...), site_id: str = Query(...), requested_launch_id: str = Query(...)):
         guard(request, response, site_id, requested_launch_id)
         try:
-            parent = read_parent_journal(site, int(parent_task_id))
-            parent = service.cancel(site, parent.parent_task_id)
-            return _wire(parent)
+            with held_site() as journal_site:
+                static_site = static_site_in(journal_site)
+                parent = read_parent_journal(journal_site, _query_id(parent_task_id))
+                if parent.site_id != journal_site.site_id:
+                    raise HTTPException(404, detail="parent task not found")
+                parent = service.cancel(journal_site, parent.parent_task_id)
+                return _wire(parent, read_parent_children(journal_site, parent.parent_task_id), launch_id, static_site)
         except (KeyError, ValueError, RuntimeError) as exc:
             raise HTTPException(409, detail=str(exc)) from exc
 
