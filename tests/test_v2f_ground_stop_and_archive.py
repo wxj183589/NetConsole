@@ -236,8 +236,16 @@ def legacy(tmp_path, monkeypatch):
         _close(supervisor, app)
 
 
-def test_formal_ground_start_and_stop_run_through_supervisor_scheduler_worker(legacy):
+def test_formal_ground_start_and_stop_run_through_supervisor_scheduler_worker(legacy, monkeypatch):
     _, _, repository, supervisor, client = legacy
+    submitted: list[str] = []
+    original_submit = supervisor.task_scheduler.submit
+
+    def record_submit(task_type, callback, **kwargs):
+        submitted.append(str(task_type))
+        return original_submit(task_type, callback, **kwargs)
+
+    monkeypatch.setattr(supervisor.task_scheduler, "submit", record_submit)
     supervisor.start()
     try:
         started = client.post(
@@ -263,6 +271,7 @@ def test_formal_ground_start_and_stop_run_through_supervisor_scheduler_worker(le
         snapshot = supervisor.task_scheduler.snapshot()
         assert snapshot["queue_lengths"]["GROUND_ORCHESTRATION"] == 0
         assert snapshot["completed_tasks"] >= 1
+        assert submitted.count("GROUND_ORCHESTRATION") >= 2
     finally:
         if supervisor.running:
             supervisor.close(timeout_seconds=5, record_run_checkpoint=False)
