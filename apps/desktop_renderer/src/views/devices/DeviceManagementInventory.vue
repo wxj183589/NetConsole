@@ -23,7 +23,7 @@ import { t } from '../../i18n/runtime'
 import { identity } from './deviceInventoryIdentity'
 import { downloadBackendResource, getRuntimeConfig, getPlatformAdapter } from '../../platform/runtime'
 import { exportDefinition } from '../../platform/exportActionRegistry'
-import { renameIntegerCatalogOrganization } from '../../api/v2IntegerCatalog'
+import { renameIntegerCatalogOrganization } from '../../api/v2OrganizationInventory'
 
 const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; organizationRenameEnabled?: boolean }>()
 const inventory = useDeviceInventory(props)
@@ -116,7 +116,9 @@ async function saveOrganizationRename() {
   organizationRenameBusy.value = true
   organizationRenameError.value = ''
   try {
-    const result = await renameIntegerCatalogOrganization(site, target, name)
+    const result = await renameIntegerCatalogOrganization(site, id, {
+      name, expected_name: target.name, expected_kind: target.kind, expected_parent_id: target.parent_org_id,
+    })
     if (props.expectedSiteId !== site || props.expectedLaunchId !== launchId) return
     if (identity(result.site_id) !== site || result.launch_id !== launchId || identity(result.org_id) !== id) {
       throw new Error(t('devices.inventory.organization_receipt_mismatch', '组织改名回执与当前局点或组织不匹配'))

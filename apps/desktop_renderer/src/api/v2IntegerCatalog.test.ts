@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   checkIntegerSiteDatabaseHealth, createIntegerCatalogDevice, getIntegerCatalogDevice, getIntegerCatalogSiteProfile, getIntegerQuickPingApprovedTarget, getIntegerQuickPingHistory, getIntegerQuickPingStatus, getIntegerRuntimeReady, listIntegerCatalogDevices,
-  renameIntegerCatalogOrganization, retireIntegerCatalogDevice, updateIntegerCatalogDevice,
+  retireIntegerCatalogDevice, updateIntegerCatalogDevice,
   formatQuickPingCorrelation, integerQuickPingIdText, parseQuickPingCorrelation, registerIntegerQuickPingLocalSource, startIntegerQuickPing, stopIntegerQuickPing,
 } from './v2IntegerCatalog'
 
@@ -75,23 +75,6 @@ describe('V2 integer catalog API', () => {
     expect(fetchMock).toHaveBeenCalledWith(
       '/api/v2/integer/catalog/site-profile?site_id=41',
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
-    )
-  })
-
-  it('renames an organization using its exact integer identity and metadata snapshot', async () => {
-    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
-      site_id: '41', launch_id: 'a'.repeat(32), org_id: '9007199254740993',
-    }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
-    vi.stubGlobal('fetch', fetchMock)
-    const organization = { org_id: '9007199254740993', parent_org_id: '7', kind: 'station', name: 'Old station' }
-
-    await renameIntegerCatalogOrganization('41', organization, 'New station')
-
-    expect(fetchMock).toHaveBeenCalledWith(
-      '/api/v2/integer/catalog/organizations/9007199254740993/rename?site_id=41',
-      expect.objectContaining({ method: 'PUT', body: JSON.stringify({
-        name: 'New station', expected_name: 'Old station', expected_kind: 'station', expected_parent_id: '7',
-      }) }),
     )
   })
 
