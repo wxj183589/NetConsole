@@ -171,6 +171,7 @@ def _identity(value: ParentChildIdentity) -> dict[str, object]:
 
 
 def _owner_operation(child_kind: str) -> str:
+    """Return the admitted Tasks operation for an explicit child kind."""
     operation = _CHILD_OWNER_OPERATION_ALIASES.get(child_kind, child_kind)
     if operation not in _OPERATIONS:
         raise ValueError("child kind has no supported collection owner operation")
@@ -590,7 +591,7 @@ def admit_parent_child_attempt(
             "resource_id": resource_id, "scope_target_id": scope_target_id, "target_id": target_id,
         }) != child_ref:
             raise ValueError("persisted child identity differs from its frozen reference")
-        operation = _owner_operation(child_kind)
+        owner_operation = _owner_operation(child_kind)
         if state not in {"PENDING", "FAILED", "CANCELLED"}:
             raise RuntimeError("child is not eligible for a new exact attempt")
         if latest_attempt:
@@ -601,8 +602,8 @@ def admit_parent_child_attempt(
             if prior is None or prior[0] not in _CHILD_TERMINAL:
                 raise ValueError("latest child attempt is missing or nonterminal")
 
-        values = _validate_scope(site, operation, None, source_id, generation_id, target_id, address_id, role)
-        admission = _insert_collection_admission(db, values, operation, role, admitted_stamp)
+        values = _validate_scope(site, owner_operation, None, source_id, generation_id, target_id, address_id, role)
+        admission = _insert_collection_admission(db, values, owner_operation, role, admitted_stamp)
         attempt_number = latest_attempt + 1
         db.execute(
             "INSERT INTO parent_child_attempts(parent_task_id,child_ref,attempt_number,owner_task_id,owner_session_id,source_id,generation_id,state,started_at_ns) "
