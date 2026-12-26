@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import threading
 from types import SimpleNamespace
 
 from netconsole.parsers.h3c.arp_parser import ArpParseResult, ArpRecord, parse_h3c_arp
@@ -11,6 +13,7 @@ from netconsole.core.paths import PathResolver
 from netconsole.services.ground_unattended.arp_collection import GroundArpCollector
 from netconsole.services.ground_unattended.arp_identity import GroundMrIdentityService
 from netconsole.services.ground_unattended.supervisor import GroundUnattendedSupervisor
+from netconsole.services.ground_unattended.task_scheduler import GroundTaskScheduler
 
 
 def _mr(number: int, ip: str, mac: str = "") -> dict[str, str]:
@@ -275,6 +278,42 @@ def test_startup_arp_is_scoped_to_running_session() -> None:
     supervisor._run_session_id = "session-2"
     supervisor._schedule_arp_poll(profile, {"run_id": "run-1", "state": "RUNNING"})
     assert calls == ["startup", "startup"]
+
+
+def test_arp_refresh_uses_bounded_scheduler_admission_and_keeps_executor_async() -> None:
+    supervisor = object.__new__(GroundUnattendedSupervisor)
+    supervisor.site_id = "site-a"
+    supervisor._lock = threading.RLock()
+    supervisor._arp_executor = ThreadPoolExecutor(max_workers=1)
+    supervisor._arp_future = None
+    supervisor._arp_last_error = ""
+    supervisor._wake_event = threading.Event()
+    supervisor.task_scheduler = GroundTaskScheduler(capacities={"ARP_REFRESH": 1})
+    supervisor.repository = SimpleNamespace(
+        get_profile=lambda: SimpleNamespace(
+            arp_collection_device_uuid="switch-1", arp_management_vlans=[100]
+        )
+    )
+    started = threading.Event()
+    release = threading.Event()
+
+    def refresh(source_uuid: str, vlans: list[int], reason: str) -> dict[str, object]:
+        assert (source_uuid, vlans, reason) == ("switch-1", [100], "manual")
+        started.set()
+        release.wait(timeout=2)
+        return {"status": "SUCCESS"}
+
+    supervisor._refresh_arp = refresh
+    try:
+        assert supervisor.request_arp_refresh(reason="manual") is True
+        assert started.wait(timeout=2)
+        snapshot = supervisor.task_scheduler.snapshot()
+        assert snapshot["queue_lengths"]["ARP_REFRESH"] == 0
+        assert snapshot["completed_tasks"] == 1
+        assert supervisor.request_arp_refresh(reason="manual") is False
+    finally:
+        release.set()
+        supervisor._arp_executor.shutdown(wait=True, cancel_futures=True)
 
 
 def test_collector_uses_full_table_for_blank_vlan_and_one_command_per_vlan(tmp_path: Path) -> None:

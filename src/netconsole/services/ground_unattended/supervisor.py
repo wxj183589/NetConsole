@@ -370,9 +370,26 @@ class GroundUnattendedSupervisor:
         with self._lock:
             if self._arp_future is not None and not self._arp_future.done():
                 return False
-            self._arp_future = self._arp_executor.submit(
-                self._refresh_arp, source_uuid, list(profile.arp_management_vlans), reason
-            )
+
+            def dispatch() -> None:
+                self._arp_future = self._arp_executor.submit(
+                    self._refresh_arp, source_uuid, list(profile.arp_management_vlans), reason
+                )
+
+            try:
+                self.task_scheduler.submit(
+                    "ARP_REFRESH",
+                    dispatch,
+                    dedupe_key=f"{self.site_id}:{source_uuid}",
+                    owner=f"ground:{self.site_id}",
+                )
+                self.task_scheduler.run_once("ARP_REFRESH")
+            except RuntimeError as exc:
+                if str(exc) == "ARP_REFRESH_QUEUE_FULL":
+                    return False
+                raise
+            if self._arp_future is None:
+                return False
         self._wake_event.set()
         return True
 
