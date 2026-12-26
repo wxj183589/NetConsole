@@ -36,6 +36,7 @@ _HEX64 = re.compile(r"[0-9a-f]{64}")
 _ROLES = frozenset({"PRIMARY", "BACKUP"})
 _CHILD_TERMINAL = frozenset({"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED"})
 _PARENT_TERMINAL = frozenset({"SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED"})
+_CHILD_OWNER_OPERATION_ALIASES = {"AC_RESOURCES": "AC_FIT_AP_RESOURCES"}
 _HASH_DOMAIN = b"netconsole-v2-parent-child-ref-v1:"
 _SCOPE_HASH_DOMAIN = b"netconsole-v2-frozen-static-scope-v1:"
 _JOURNAL_TABLES = (
@@ -170,8 +171,11 @@ def _identity(value: ParentChildIdentity) -> dict[str, object]:
 
 
 def _owner_operation(child_kind: str) -> str:
-    """Return the Tasks operation that owns a journal child kind."""
-    return {"AC_RESOURCES": "AC_FIT_AP_RESOURCES"}.get(child_kind, child_kind)
+    """Return the admitted Tasks operation for an explicit child kind."""
+    operation = _CHILD_OWNER_OPERATION_ALIASES.get(child_kind, child_kind)
+    if operation not in _OPERATIONS:
+        raise ValueError("child kind has no supported collection owner operation")
+    return operation
 
 
 def _child_ref(scope_snapshot_id: str, identity: Mapping[str, object]) -> str:
@@ -508,7 +512,7 @@ def bind_child_attempt(
         ).fetchone()
         if child is None:
             raise KeyError(child_ref)
-        if child[2:] != owner[7:]:
+        if (_owner_operation(child[2]), *child[3:]) != owner[7:]:
             raise ValueError("owner operation or address differs from frozen child identity")
         last_owner = db.execute(
             "SELECT owner_task_id,owner_session_id,source_id,generation_id "

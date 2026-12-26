@@ -22,7 +22,8 @@ from netconsole.repositories.v2_parent_child_journal import (
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    admit_collection_task, confirm_collection_drain, finish_collection_task, transition_collection_task,
+    admit_collection_task, confirm_collection_drain, finish_collection_task, read_collection_task,
+    transition_collection_task,
 )
 
 
@@ -319,6 +320,39 @@ def test_atomic_parent_child_admission_advances_revision_for_each_child(parent_s
     assert {item.latest_attempt.owner_task_id for item in read_parent_children(view, parent.parent_task_id)} == {
         first.admission.task_id, second.admission.task_id,
     }
+
+
+def test_ac_resource_parent_admission_restores_exact_owner_after_restart(parent_site):
+    integer_site, _, _ = parent_site
+    ac_id = integer_site.register_device("AC-1", kind="ac")
+    ac_address = integer_site.register_management_address(ac_id, "PRIMARY", "192.0.2.35")
+    fit_ap_id = integer_site.register_device("AP-1", kind="fit_ap")
+    integer_site.enroll_fit_ap(fit_ap_id, ac_id)
+    integer_site.register_management_address(fit_ap_id, "PRIMARY", "192.0.2.34")
+    scope = capture_frozen_static_scope(integer_site)
+    view = _ReadOnlySite(integer_site.directory, integer_site.site_id, Event())
+    parent = create_parent_journal(
+        view, operation="TRACKSIDE_AP_UPDATE_ALL", idempotency_key="9" * 32, scope=scope,
+        children=[ParentChildIdentity("AC_RESOURCES", fit_ap_id, ac_id, None, ac_address, "PRIMARY")],
+    )
+    child, = read_parent_children(view, parent.parent_task_id)
+    admitted = admit_parent_child_attempt(
+        view, parent.parent_task_id, child.child_ref, expected_revision=0, source_id=2, generation_id=3,
+    )
+
+    restarted = _ReadOnlySite(integer_site.directory, integer_site.site_id, Event())
+    recovered_parent = read_parent_journal(restarted, parent.parent_task_id)
+    recovered_child, = read_parent_children(restarted, recovered_parent.parent_task_id)
+    owner = read_collection_task(restarted, recovered_child.latest_attempt.owner_task_id)
+
+    assert recovered_parent.parent_task_id == parent.parent_task_id
+    assert recovered_child.identity.child_kind == "AC_RESOURCES"
+    assert recovered_child.latest_attempt.owner_task_id == admitted.admission.task_id
+    assert owner is not None and owner.operation == "AC_FIT_AP_RESOURCES"
+    assert (owner.task_id, owner.session_id) == (
+        recovered_child.latest_attempt.owner_task_id, recovered_child.latest_attempt.owner_session_id,
+    )
+    assert recovered_parent.revision == admitted.parent_revision == 1
 
 
 def test_parent_read_and_ownerless_failure_terminalize_pending_child(parent_site):
