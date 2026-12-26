@@ -694,12 +694,19 @@ def read_collection_task(site: _ReadOnlySite, task_id: int) -> CollectionTaskSta
         db.execute("BEGIN")
         _verify_collection_schema(db, "tasks")
         row = db.execute(
-            _COLLECTION_TASK_STATUS_SELECT + " WHERE ca.task_id=?",
+            """SELECT ca.task_id,ca.session_id,ca.operation,t.state,ca.outcome,ca.fact_count,ca.completed_at_ns,
+                      ca.raw_receipt_sha256,ca.source_id,ca.generation_id,t.task_id,s.task_id,s.source_id,s.generation_id
+               FROM collection_admissions AS ca LEFT JOIN tasks AS t ON t.task_id=ca.task_id
+               LEFT JOIN sessions AS s ON s.session_id=ca.session_id WHERE ca.task_id=?""",
             (task_id,),
         ).fetchone()
     if not site.active():
         raise ValueError("persistent collection Tasks lease ended during query")
-    return None if row is None else CollectionTaskStatus(*row)
+    if row is None:
+        return None
+    if row[10:] != (row[0], row[0], row[8], row[9]):
+        raise ValueError("persisted task session ownership differs")
+    return CollectionTaskStatus(*row[:8])
 
 
 def read_collection_tasks(site: _ReadOnlySite, task_ids: tuple[int,...] | list[int]) -> dict[int,CollectionTaskStatus]:
