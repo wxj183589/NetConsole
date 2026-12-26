@@ -315,7 +315,12 @@ class ProductQuickPingBatch:
                 elif self._stop.is_set() and all(
                     row.state in {"COMPLETED", "CANCELLED", "NOT_STARTED"} for row in self._rows
                 ):
-                    self._state = "CANCELLED"
+                    has_evidence = any(
+                        (type(row.facts) is int and row.facts > 0)
+                        or (type(row.raw_records) is int and row.raw_records > 0)
+                        for row in self._rows
+                    )
+                    self._state = "PARTIAL" if has_evidence else "CANCELLED"
                 else:
                     # Releasing native resources is independent of confirming
                     # every admitted task's result after cancellation.
