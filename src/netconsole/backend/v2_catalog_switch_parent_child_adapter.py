@@ -8,6 +8,9 @@ from threading import RLock
 
 from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
 
+_MAX_RETAINED_BINDINGS = 128
+_TERMINAL_TASK_STATES = frozenset({"COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"})
+
 
 @dataclass(frozen=True, slots=True)
 class ParentChildEvidence:
@@ -53,25 +56,55 @@ class CatalogSwitchParentChildAdapter:
         self._prepared: dict[tuple[int, int], PreparedSwitchChild] = {}
         self._lock = RLock()
 
+    def _prune_terminal_bindings(self):
+        with self._lock:
+            candidates = tuple(self._prepared.items())
+        terminal = []
+        for key, binding in candidates:
+            try:
+                admission = binding.owner._drain_admission()
+                snapshot = binding.owner.task_snapshot()
+                tasks = snapshot.get("tasks")
+                if (binding.owner.unattended_state not in {"BUSY", "NOT_STARTED", "DRAIN_UNCONFIRMED"}
+                        and snapshot.get("status") == "READ" and isinstance(tasks, list) and len(tasks) == 1
+                        and (tasks[0].get("task_id"), tasks[0].get("session_id")) ==
+                            (str(admission.task_id), str(admission.session_id))
+                        and tasks[0].get("state") in _TERMINAL_TASK_STATES):
+                    terminal.append((key, binding))
+            except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+                continue
+        if terminal:
+            with self._lock:
+                for key, binding in terminal:
+                    if self._prepared.get(key) is binding:
+                        del self._prepared[key]
+
     def prepare_parent_child_target(self, *, parent_task_id, child_ref, scope, identity, request_id, admit):
         operation = getattr(identity, "child_kind", None)
         if operation not in {"SWITCH_PORT_INVENTORY", "SWITCH_LLDP"}:
             raise PermissionError("exact switch child kind required")
-        coordinator = self._service._owner(operation)
-        prepared = coordinator.prepare_parent_child_target(
-            parent_task_id=parent_task_id, child_ref=child_ref, scope=scope, identity=identity,
-            request_id=request_id, admit=admit,
-        )
-        owner = prepared.owner
-        admission = owner._drain_admission()
-        if (admission.device_id, admission.address_id, admission.operation) != (
-            prepared.device_id, prepared.address_id, operation,
-        ):
-            raise PermissionError("prepared native switch task differs from parent child")
-        binding = PreparedSwitchChild(
-            parent_task_id, child_ref, operation, request_id, prepared.device_id, prepared.address_id, coordinator, owner,
-        )
         with self._lock:
+            at_capacity = len(self._prepared) >= _MAX_RETAINED_BINDINGS
+        if at_capacity:
+            self._prune_terminal_bindings()
+        with self._lock:
+            if len(self._prepared) >= _MAX_RETAINED_BINDINGS:
+                raise RuntimeError("parent switch evidence bindings are full")
+            coordinator = self._service._owner(operation)
+            prepared = coordinator.prepare_parent_child_target(
+                parent_task_id=parent_task_id, child_ref=child_ref, scope=scope, identity=identity,
+                request_id=request_id, admit=admit,
+            )
+            owner = prepared.owner
+            admission = owner._drain_admission()
+            if (admission.device_id, admission.address_id, admission.operation) != (
+                prepared.device_id, prepared.address_id, operation,
+            ):
+                raise PermissionError("prepared native switch task differs from parent child")
+            binding = PreparedSwitchChild(
+                parent_task_id, child_ref, operation, request_id, prepared.device_id, prepared.address_id,
+                coordinator, owner,
+            )
             key = (admission.task_id, admission.session_id)
             if key in self._prepared:
                 raise PermissionError("native switch task already belongs to another parent child")
