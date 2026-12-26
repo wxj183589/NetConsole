@@ -48,6 +48,7 @@ import NativeSwitchOpticalHistory from './NativeSwitchOpticalHistory.vue'
 import V2SwitchBatchPanel from '../devices/V2SwitchBatchPanel.vue'
 import { getV2CollectionHistoryRawEvidence } from '../../api/v2CollectionHistory'
 import { getOpticalBatch, startOpticalBatch, stopOpticalBatch, type OpticalBatchStatus } from '../../api/v2OpticalBatch'
+import { getOpticalParentCurrent, getOpticalParentStatus, newOpticalParentIdempotencyKey, startOpticalParent, stopOpticalParent, type OpticalParentSelector, type OpticalParentStatus } from '../../api/v2OpticalParent'
 import { getTracksideApBusinessPage, getTracksideApInventorySummary, getTracksideApPlacement, getTracksideApSelection } from '../../api/v2TracksideAp'
 import { TRACKSIDE_AP_COLUMNS, TRACKSIDE_OPTICAL_EVIDENCE_LABELS, TRACKSIDE_ASSOCIATION_EVIDENCE_LABELS, countTracksidePageEvidence, tracksideApDisplayValue, tracksideApId, tracksideApPageTsv, tracksideApOpticalFactTsv,tracksideApWorkbookQuery } from '../../api/v2TracksideApScope'
 import type { TracksideApBusinessPage as NativeTracksidePage, TracksideApBusinessRow as NativeTracksideRow, TracksideApFilters, TracksideApInventorySummary, TracksideApOpticalFactExportRow, TracksideApPlacement, TracksideApOrganization, TracksideApSelection, TracksideApSelectionRole } from '../../api/v2TracksideApScope'
@@ -307,6 +308,9 @@ const nativeSelectionChecked = ref(false)
 const nativeBatchBusy = ref(false)
 const nativeBatchUnconfirmed=ref(false)
 const nativeBatchStop = ref(false)
+const currentNativeParentId = ref<number | string>()
+let nativeBatchSource: 'parent' | 'ipc' | undefined
+let parentPollController: AbortController | undefined
 type NativeBatchState = 'waiting' | 'running' | 'observed' | 'readback_unconfirmed' | 'raw_only' | 'unconfirmed' | 'failed' | 'not_submitted'
 type NativeBatchResult = {
   target: NativeApSelectionTarget
@@ -614,6 +618,11 @@ const nativeOpticalBatchAvailable = computed(() => {
   nativeRuntimeRevision.value
   return Boolean(nativeScope.value && getRuntimeConfig().v2OpticalBatch && getPlatformAdapter().startV2OpticalBatch)
 })
+const nativeOpticalParentAvailable = computed(() => {
+  nativeRuntimeRevision.value
+  return Boolean(nativeScope.value && getRuntimeConfig().v2OpticalBatch
+    && getRuntimeConfig().v2RuntimeCollectionOperations?.includes('fit-ap'))
+})
 const currentNativeBatchId = ref<string>()
 let batchAttempt: { batchId?:string; targets:NativeApSelectionTarget[] } | undefined
 let batchPollController: AbortController | undefined
@@ -687,11 +696,73 @@ async function pollNativeOpticalBatch(scope: NonNullable<typeof nativeScope.valu
     }
   } finally { if (batchPollController === controller) batchPollController = undefined }
 }
+function applyOpticalParentStatus(result: OpticalParentStatus) {
+  currentNativeParentId.value = result.parent_task_id ?? undefined
+  const known = nativeGroupPreview.value?.items ?? []
+  nativeBatchResults.value = result.items.filter(item => item.kind === 'FIT_AP_OPTICAL').map(item => {
+    const state: NativeBatchState = item.state === 'observed' ? 'observed' : item.state === 'raw_only' ? 'raw_only'
+      : item.state === 'failed' ? 'failed' : item.state === 'drain_unconfirmed' ? 'unconfirmed'
+        : item.state === 'cancelled' ? 'not_submitted' : ['queued', 'preparing', 'running'].includes(item.state) ? 'running' : 'not_submitted'
+    const target: NativeApSelectionTarget = {
+      deviceId: tracksideApId(item.fit_ap_id!), addressId: tracksideApId(item.address_id), acId: tracksideApId(item.ac_id!), role: item.role, address: item.address,
+      name: known.find(row => String(row.device_id) === tracksideApId(item.fit_ap_id!))?.name ?? item.address,
+    }
+    const status = item.reason_code ? `${item.state} · ${item.reason_code}`
+      : item.state === 'observed' ? `实际事实及原始数据已经核证 · ${item.fact_count} 条`
+        : item.state === 'raw_only' ? '原始数据已保存，事实未发布' : item.state === 'drain_unconfirmed' ? '停止排空未确认'
+          : item.state === 'cancelled' ? '已停止' : item.state === 'failed' ? '采集失败'
+            : item.state === 'queued' ? '已排队' : item.state === 'preparing' ? '正在准备原生采集' : '正在采集'
+    return { target, state, status, reason: item.reason_code, fact_count: item.fact_count,
+      task_id: item.task_id === null ? null : tracksideApId(item.task_id),
+      session_id: item.session_id === null ? null : tracksideApId(item.session_id), raw_receipt_sha256: item.raw_receipt_sha256 }
+  })
+  nativeBatchBusy.value = ['preparing', 'running', 'cancel_requested'].includes(result.status)
+  nativeBatchUnconfirmed.value = result.status === 'drain_unconfirmed'
+  nativeCollectionBusy.value = nativeBatchBusy.value || nativeBatchUnconfirmed.value
+  nativeBatchNotice.value = result.status === 'idle' ? '' : result.status === 'preparing' ? '正在核对服务端冻结范围与本机凭据，尚未开始采集。'
+    : result.status === 'running' ? 'Scheduler 正在执行冻结的 AP 光衰及其依赖任务；逐项证据以服务端任务记录为准。'
+      : result.status === 'cancel_requested' ? '已请求停止，正在等待子任务排空。'
+        : result.status === 'drain_unconfirmed' ? '停止排空未确认，请勿重新发起采集。'
+          : result.status === 'completed' ? '父任务已完成；AP 光衰子项和依赖项分别显示。'
+            : result.status === 'cancelled' ? '父任务已停止；已保存事实和原始数据仍可核对。'
+              : result.status === 'partial' || result.status === 'failed' ? '父任务未全部完成，请逐项核对 AP 光衰结果与依赖项摘要。' : ''
+}
+async function pollNativeOpticalParent(scope: NonNullable<typeof nativeScope.value>, key: string, revision: number, expected?: number | string, initial?: OpticalParentStatus) {
+  parentPollController?.abort()
+  const controller = parentPollController = new AbortController()
+  const current = () => parentPollController === controller && !controller.signal.aborted && revision === nativeBatchRevision
+    && key === nativeScopeKey.value && pageActive.value
+  try {
+    let result = initial
+    while (current()) {
+      if (!result) result = expected ? await getOpticalParentStatus(scope, expected, controller.signal) : await getOpticalParentCurrent(scope, controller.signal)
+      if (!current()) return
+      if (expected && result.parent_task_id !== expected) throw new Error('父任务标识与本次提交不同')
+      applyOpticalParentStatus(result)
+      if (result.status === 'idle' || !nativeBatchBusy.value) {
+        if (result.status !== 'idle') await refreshNativeBusinessAfterCollection()
+        return
+      }
+      expected = result.parent_task_id ?? undefined
+      if (!expected) throw new Error('活动父任务缺少整数身份')
+      result = undefined
+      await new Promise(resolve => setTimeout(resolve, 500))
+    }
+  } catch {
+    if (current()) {
+      nativeBatchNotice.value = '父任务状态未能核实；请刷新状态或停止，不要重复启动。'
+      nativeBatchBusy.value = true
+      nativeCollectionBusy.value = true
+    }
+  } finally { if (parentPollController === controller) parentPollController = undefined }
+}
 async function runNativeOpticalBatch(targets: NativeApSelectionTarget[]) {
   const scope = nativeScope.value
   if (!scope || !nativeOpticalBatchAvailable.value || nativeBatchBusy.value || nativeCollectionBusy.value
     || nativeOpticalReviewBusy.value || !targets.length || targets.length > 1000) return
   const key=nativeScopeKey.value,revision=++nativeBatchRevision
+  parentPollController?.abort()
+  nativeBatchSource = 'ipc'
   invalidateNativeOpticalReview()
   // A completed batch may still have an id in the view. Clear it before a
   // new admission so an unconfirmed start cannot expose the previous batch
@@ -731,27 +802,102 @@ async function runNativeSelectedAp() {
 }
 async function runNativeWholeGroup() {
   const preview = nativeGroupPreview.value
-  if (!preview || preview.ready_count !== preview.target_count || !preview.items.length || preview.items.length > 1000) return
-  await runNativeOpticalBatch(preview.items.map(row => ({
-    deviceId:tracksideApId(row.device_id),addressId:tracksideApId(row.address_id),acId:tracksideApId(row.ac_id),
-    role:preview.role,name:row.name,address:row.address!,
-  })))
+  const scope = nativeScope.value
+  if (!scope || !nativeOpticalParentAvailable.value || !preview || preview.ready_count !== preview.target_count
+    || !preview.items.length || preview.items.length > 1000 || nativeBatchBusy.value || nativeCollectionBusy.value) return
+  const key = nativeScopeKey.value, revision = ++nativeBatchRevision
+  const selector: OpticalParentSelector = {
+    organization_id: nativeApplied.value.organizationId !== undefined ? tracksideApId(nativeApplied.value.organizationId)
+      : nativeApplied.value.stationId !== undefined ? tracksideApId(nativeApplied.value.stationId) : null,
+    include_descendants: nativeApplied.value.organizationId !== undefined ? nativeApplied.value.includeDescendants === true : true,
+    ap_name: nativeApplied.value.apName?.trim() || null, role: preview.role,
+  }
+  parentPollController?.abort()
+  batchPollController?.abort()
+  nativeBatchSource = 'parent'
+  currentNativeParentId.value = undefined
+  currentNativeBatchId.value = undefined
+  nativeBatchBusy.value = nativeCollectionBusy.value = true
+  nativeBatchUnconfirmed.value = false
+  nativeBatchStop.value = false
+  nativeBatchHistoryTarget.value = undefined
+  nativeBatchResults.value = []
+  nativeBatchNotice.value = '已提交正式组织范围父任务，目标由 V2 Static enrollment 冻结；页面不发送设备清单。'
+  invalidateNativeOpticalReview()
+  try {
+    const result = await startOpticalParent(scope, selector, newOpticalParentIdempotencyKey())
+    if (revision !== nativeBatchRevision || key !== nativeScopeKey.value || !pageActive.value) return
+    currentNativeParentId.value = result.parent_task_id ?? undefined
+    await pollNativeOpticalParent(scope, key, revision, result.parent_task_id ?? undefined, result)
+  } catch {
+    if (key === nativeScopeKey.value && revision === nativeBatchRevision) {
+      nativeBatchNotice.value = '启动结果未确认；请刷新父任务状态，不要再次提交。'
+      nativeBatchBusy.value = nativeCollectionBusy.value = true
+    }
+  }
 }
 function refreshNativeOpticalBatch() {
   const scope = nativeScope.value
-  if (!scope || !nativeOpticalBatchAvailable.value || !pageActive.value) return
+  if (!scope || (!nativeOpticalBatchAvailable.value && !nativeOpticalParentAvailable.value) || !pageActive.value) return
+  if (nativeBatchSource === 'parent' || currentNativeParentId.value) {
+    void pollNativeOpticalParent(scope, nativeScopeKey.value, ++nativeBatchRevision, currentNativeParentId.value)
+    return
+  }
   if (batchAttempt && !batchAttempt.batchId) {
     nativeBatchNotice.value = '本次启动标识未能核实，无法认领任何批次；请关闭并重新打开本局点确认。'
     return
   }
+  const key = nativeScopeKey.value, revision = ++nativeBatchRevision
+  if (nativeOpticalParentAvailable.value) {
+    getOpticalParentCurrent(scope).then(result => {
+      if (revision !== nativeBatchRevision || key !== nativeScopeKey.value || !pageActive.value) return
+      if (result.status !== 'idle') {
+        nativeBatchSource = 'parent'
+        void pollNativeOpticalParent(scope, key, revision, result.parent_task_id ?? undefined, result)
+        return
+      }
+      nativeBatchSource = 'ipc'
+      const expected = batchAttempt?.batchId ?? currentNativeBatchId.value
+      const known = batchAttempt?.targets ?? (expected ? nativeBatchResults.value.map(row => row.target) : [])
+      void pollNativeOpticalBatch(scope, key, revision, expected, known)
+    }).catch(reason => {
+      if (revision !== nativeBatchRevision || key !== nativeScopeKey.value || !pageActive.value) return
+      if (reason instanceof ApiRequestError && reason.status === 404 && nativeOpticalBatchAvailable.value) {
+        nativeBatchSource = 'ipc'
+        const expected = batchAttempt?.batchId ?? currentNativeBatchId.value
+        const known = batchAttempt?.targets ?? (expected ? nativeBatchResults.value.map(row => row.target) : [])
+        void pollNativeOpticalBatch(scope, key, revision, expected, known)
+      } else {
+        nativeBatchNotice.value = '当前任务状态未能核实；请检查连接后刷新，不要重复启动。'
+        nativeBatchBusy.value = nativeCollectionBusy.value = true
+      }
+    })
+    return
+  }
+  nativeBatchSource = 'ipc'
   const expected=batchAttempt?.batchId ?? currentNativeBatchId.value
   const known=batchAttempt?.targets ?? (expected ? nativeBatchResults.value.map(row=>row.target) : [])
-  void pollNativeOpticalBatch(scope,nativeScopeKey.value,++nativeBatchRevision,expected,known)
+  void pollNativeOpticalBatch(scope,key,revision,expected,known)
 }
 async function stopNativeSelectedAp() {
   const scope = nativeScope.value
-  if (!scope || (!nativeBatchBusy.value && !nativeBatchUnconfirmed.value) || !currentNativeBatchId.value) return
+  if (!scope || (!nativeBatchBusy.value && !nativeBatchUnconfirmed.value) || (!currentNativeBatchId.value && !currentNativeParentId.value)) return
+  if (nativeBatchSource === 'parent' && currentNativeParentId.value) {
+    const parentId = currentNativeParentId.value, key = nativeScopeKey.value
+    nativeBatchStop.value = true
+    nativeBatchNotice.value = '已向固定父任务请求停止，等待所有子任务排空与证据回读。'
+    try {
+      const result = await stopOpticalParent(scope, parentId)
+      if (nativeScopeKey.value !== key || currentNativeParentId.value !== parentId) return
+      applyOpticalParentStatus(result)
+      if (nativeBatchBusy.value) refreshNativeOpticalBatch()
+    } catch {
+      if (nativeScopeKey.value === key && currentNativeParentId.value === parentId) nativeBatchNotice.value = '停止未确认，请刷新固定父任务状态。'
+    } finally { if (nativeScopeKey.value === key) nativeBatchStop.value = false }
+    return
+  }
   const batchId = currentNativeBatchId.value, key=nativeScopeKey.value
+  if (!batchId) return
   const wasUnconfirmed=nativeBatchUnconfirmed.value
   nativeBatchStop.value = true
   nativeBatchNotice.value = '已请求停止，等待当前原生任务排空与持久证据确认。'
@@ -812,7 +958,7 @@ const nativeGroupError = ref('')
 const nativeGroupPage = ref(1)
 const nativeExactGroup = computed(() => nativeApplied.value.organizationId !== undefined || nativeApplied.value.stationId !== undefined)
 const nativeGroupPanel = ref<HTMLElement>()
-const nativeWholeGroupCanPreview = computed(() => Boolean(nativeScope.value && nativeOpticalBatchAvailable.value
+const nativeWholeGroupCanPreview = computed(() => Boolean(nativeScope.value && nativeOpticalParentAvailable.value
   && nativeExactGroup.value && pageActive.value && !nativeLoading.value && !nativeGroupBusy.value
   && !nativeBatchBusy.value && !nativeCollectionBusy.value && !nativeOpticalReviewBusy.value))
 const nativeGroupPageRows = computed(() => nativeGroupPreview.value?.items.slice((nativeGroupPage.value - 1) * 40, nativeGroupPage.value * 40) || [])
@@ -1471,7 +1617,13 @@ async function refreshNativeBusinessAfterCollection(batch?: OpticalBatchStatus):
 
 function invalidateNative(clearFilters = false): void {
   batchPollController?.abort()
+  parentPollController?.abort()
   currentNativeBatchId.value = undefined
+  currentNativeParentId.value = undefined
+  nativeBatchSource = undefined
+  nativeBatchResults.value = []
+  nativeBatchNotice.value = ''
+  batchAttempt = undefined
   nativeBatchBusy.value = nativeBatchUnconfirmed.value = nativeCollectionBusy.value = false
   nativeSwitchBatchBusy.value = false
   nativeSwitchBatchSnapshot.value = undefined
@@ -2930,7 +3082,7 @@ onBeforeUnmount(() => {
       <div class="actions">
         <el-button :loading="nativeLoading" :disabled="!nativeScope" @click="refreshNativeAfterMenu">刷新</el-button>
         <el-button type="primary" :loading="nativeGroupBusy" :disabled="!nativeWholeGroupCanPreview"
-          :title="!nativeOpticalBatchAvailable ? '当前运行时未开放原生批采' : !nativeExactGroup ? '请先选择并查询已登记组织或车站' : '核对已应用组织及管理地址角色，确认后才开始采集'"
+          :title="!nativeOpticalParentAvailable ? '当前运行时未开放 V2 统一采集' : !nativeExactGroup ? '请先选择并查询已登记组织或车站' : '核对已应用组织及管理地址角色，确认后才开始采集'"
           @click="openNativeWholeGroupPreview">更新全部光衰</el-button>
         <el-button v-if="nativeApprovedOpticalTargets.length === 1" type="primary"
           :disabled="nativeLoading || nativeCollectionBusy" @click="openApprovedOpticalTarget">定位本页已批准光衰目标</el-button>
@@ -3034,7 +3186,7 @@ onBeforeUnmount(() => {
           <div v-for="item in nativeGroupPageRows" :key="String(item.device_id)">
             {{ item.name }} · {{ item.organization_name }} · {{ item.address || '—' }} · {{ nativeGroupStateNames[item.state] }}
           </div>
-          <el-button v-if="nativeOpticalBatchAvailable" type="primary"
+          <el-button v-if="nativeOpticalParentAvailable" type="primary"
             :disabled="nativeBatchBusy || nativeCollectionBusy || !nativeGroupPreview.target_count || nativeGroupPreview.target_count !== nativeGroupPreview.ready_count || nativeGroupPreview.target_count > 1000"
             @click="runNativeWholeGroup">采集当前组织全部 AP 光衰</el-button>
           <small v-if="nativeGroupPreview.target_count > 1000">本次最多采集1000台，请缩小组织范围；不会静默截断。</small>
@@ -3101,8 +3253,8 @@ onBeforeUnmount(() => {
           :blocked="nativeCollectionBusy || nativeOpticalReviewBusy"
           @busy-changed="nativeSwitchBatchBusy=$event" @finished="refreshNativeBusinessAfterCollection()" />
       </section>
-      <section v-if="nativeOpticalBatchAvailable && (nativeBatchBusy || nativeBatchNotice || nativeBatchResults.length)" class="content-card" aria-label="AP 原生批量任务">
-        <el-button :disabled="(!nativeBatchBusy && !nativeBatchUnconfirmed) || nativeBatchStop || !currentNativeBatchId" @click="stopNativeSelectedAp">{{ nativeBatchUnconfirmed ? '重新确认原任务排空' : '停止批量采集并排空' }}</el-button>
+      <section v-if="(nativeOpticalBatchAvailable || nativeOpticalParentAvailable) && (nativeBatchBusy || nativeBatchNotice || nativeBatchResults.length)" class="content-card" aria-label="AP 原生批量任务">
+        <el-button :disabled="(!nativeBatchBusy && !nativeBatchUnconfirmed) || nativeBatchStop || !(currentNativeBatchId || currentNativeParentId)" @click="stopNativeSelectedAp">{{ nativeBatchUnconfirmed ? '重新确认原任务排空' : '停止批量采集并排空' }}</el-button>
         <el-button @click="refreshNativeOpticalBatch">刷新批次状态</el-button>
         <p v-if="nativeBatchNotice" role="status">{{ nativeBatchNotice }}</p>
         <p v-if="nativeBatchResults.length" role="status" data-testid="native-ap-batch-counts">
