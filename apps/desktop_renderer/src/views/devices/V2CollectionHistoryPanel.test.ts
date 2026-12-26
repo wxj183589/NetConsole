@@ -6,6 +6,8 @@ import { afterEach, expect, it, vi } from 'vitest'
 const mocks = vi.hoisted(() => ({ getV2CollectionHistory: vi.fn(), getV2CollectionHistoryRaw: vi.fn(), getV2CollectionHistoryRawEvidence:vi.fn(), getV2CollectionTaskStatus: vi.fn(), getV2ImportedMrMeshHistory:vi.fn(),getV2ImportedResourceHistory:vi.fn(), downloadBackendResource: vi.fn() }))
 vi.mock('../../api/v2CollectionHistory', () => mocks)
 vi.mock('../../platform/runtime', () => ({ downloadBackendResource: mocks.downloadBackendResource }))
+const exactSwitchHistoryMock=vi.hoisted(()=>vi.fn())
+vi.mock('../../api/v2PersistentTaskHistory',()=>({readExactSwitchHistory:exactSwitchHistoryMock}))
 const opticalMocks=vi.hoisted(()=>({getLocalOpticalHistory:vi.fn()}))
 vi.mock('../../api/v2FitApOptical',()=>opticalMocks)
 import Panel from './V2CollectionHistoryPanel.vue'
@@ -16,7 +18,7 @@ const props = {
   deviceId: '9007199254740994', addressId: '9007199254740995',
 }
 
-afterEach(() => {Object.values(mocks).forEach(mock => mock.mockReset());opticalMocks.getLocalOpticalHistory.mockReset()})
+afterEach(() => {Object.values(mocks).forEach(mock => mock.mockReset());exactSwitchHistoryMock.mockReset();opticalMocks.getLocalOpticalHistory.mockReset()})
 
 it('exports FIT-AP optical History JSON through the native Save As path', async () => {
   mocks.downloadBackendResource.mockResolvedValue({ status: 'saved' })
@@ -122,6 +124,76 @@ it('disables formal Raw replay when History has no committed receipt digest', as
   await flushPromises()
   expect(wrapper.findAll('button').find(button => button.text() === '回放 Raw')?.attributes('disabled')).toBeDefined()
   expect(mocks.getV2CollectionHistoryRawEvidence).not.toHaveBeenCalled()
+  wrapper.unmount()
+})
+
+it('renders receipt-bound LLDP neighbor Facts from the formal History page', async () => {
+  const switchProps={...props,operation:'SWITCH_LLDP' as const}
+  const item={task_id:'12',session_id:'13',site_id:props.siteId,operation:'SWITCH_LLDP',source_id:'2',generation_id:'3',device_id:props.deviceId,
+    address_id:props.addressId,role:'BACKUP',observed_at_ns:'101',outcome:'OBSERVED',fact_count:1,raw_receipt_sha256:'a'.repeat(64),
+    raw_file_id:'b'.repeat(32),receipt_file_id:'c'.repeat(32),raw_locator:'switch_lldp/session-13/1.raw'}
+  mocks.getV2CollectionHistory.mockResolvedValueOnce({site_id:props.siteId,launch_id:props.launchId,operation:'SWITCH_LLDP',device_id:props.deviceId,
+    address_id:props.addressId,evidence:'COMMITTED_RAW_AND_CURRENT_INDEX',items:[item]})
+  exactSwitchHistoryMock.mockResolvedValueOnce({task_id:'12',session_id:'13',device_id:props.deviceId,address_id:props.addressId,site_id:props.siteId,
+    launch_id:props.launchId,role:'BACKUP',observed_at_ns:'101',receipt_sha256:'a'.repeat(64),captured_address:'192.0.2.10',vendor:'H3C',
+    evidence:'NATIVE_RAW_REPARSED_TERMINAL_NEIGHBORS',items:[{local_interface:'GE1/0/1',neighbor_sysname:'switch-02',neighbor_interface:'GE1/0/24',neighbor_mac:'00:11:22:33:44:55',neighbor_ip:'192.0.2.20'}]})
+  const wrapper=mount(Panel,{props:switchProps});await wrapper.get('button').trigger('click');await flushPromises()
+  await wrapper.get('[data-testid="collection-history-switch-lldp"]').trigger('click');await flushPromises()
+  expect(exactSwitchHistoryMock).toHaveBeenCalledWith({siteId:props.siteId,launchId:props.launchId},expect.objectContaining({task_id:'12',session_id:'13',
+    operation:'SWITCH_LLDP',state:'COMPLETED',device_id:props.deviceId,address_id:props.addressId,role:'BACKUP',completed_at_ns:'101',outcome:'OBSERVED',
+    fact_count:1,raw_receipt_sha256:'a'.repeat(64)}),expect.any(AbortSignal))
+  expect(wrapper.get('[data-testid="collection-history-switch-lldp-facts"]').text()).toContain('switch-02')
+  expect(wrapper.text()).toContain('GE1/0/24')
+  wrapper.unmount()
+})
+
+it('shows a verified zero-neighbor LLDP result without inferring offline state',async()=>{
+  const switchProps={...props,operation:'SWITCH_LLDP' as const}
+  mocks.getV2CollectionHistory.mockResolvedValueOnce({site_id:props.siteId,launch_id:props.launchId,operation:'SWITCH_LLDP',device_id:props.deviceId,
+    address_id:props.addressId,evidence:'COMMITTED_RAW_AND_CURRENT_INDEX',items:[{task_id:'12',session_id:'13',site_id:props.siteId,operation:'SWITCH_LLDP',
+      source_id:null,generation_id:null,device_id:props.deviceId,address_id:props.addressId,role:'PRIMARY',observed_at_ns:'101',outcome:'OBSERVED',fact_count:0,
+      raw_receipt_sha256:'a'.repeat(64),raw_file_id:null,receipt_file_id:null,raw_locator:'switch_lldp/session-13/1.raw'}]})
+  exactSwitchHistoryMock.mockResolvedValueOnce({task_id:'12',session_id:'13',device_id:props.deviceId,address_id:props.addressId,site_id:props.siteId,
+    launch_id:props.launchId,role:'PRIMARY',observed_at_ns:'101',receipt_sha256:'a'.repeat(64),captured_address:'192.0.2.10',vendor:'H3C',
+    evidence:'NATIVE_RAW_REPARSED_TERMINAL_NEIGHBORS',items:[]})
+  const wrapper=mount(Panel,{props:switchProps});await wrapper.get('button').trigger('click');await flushPromises()
+  await wrapper.get('[data-testid="collection-history-switch-lldp"]').trigger('click');await flushPromises()
+  expect(wrapper.get('[data-testid="collection-history-switch-lldp-facts"]').text()).toContain('原始回显核实为零条 LLDP 邻居')
+  wrapper.unmount()
+})
+
+it('rejects unreadable LLDP Facts without rendering a business result',async()=>{
+  const switchProps={...props,operation:'SWITCH_LLDP' as const}
+  mocks.getV2CollectionHistory.mockResolvedValueOnce({site_id:props.siteId,launch_id:props.launchId,operation:'SWITCH_LLDP',device_id:props.deviceId,
+    address_id:props.addressId,evidence:'COMMITTED_RAW_AND_CURRENT_INDEX',items:[{task_id:'12',session_id:'13',site_id:props.siteId,operation:'SWITCH_LLDP',
+      source_id:null,generation_id:null,device_id:props.deviceId,address_id:props.addressId,role:'PRIMARY',observed_at_ns:'101',outcome:'OBSERVED',fact_count:1,
+      raw_receipt_sha256:'a'.repeat(64),raw_file_id:null,receipt_file_id:null,raw_locator:'switch_lldp/session-13/1.raw'}]})
+  exactSwitchHistoryMock.mockRejectedValueOnce(new Error('交换机历史 Facts 与所选任务不一致'))
+  const wrapper=mount(Panel,{props:switchProps});await wrapper.get('button').trigger('click');await flushPromises()
+  await wrapper.get('[data-testid="collection-history-switch-lldp"]').trigger('click');await flushPromises()
+  expect(wrapper.get('[role="alert"]').text()).toContain('交换机历史 Facts 与所选任务不一致')
+  expect(wrapper.find('[data-testid="collection-history-switch-lldp-facts"]').exists()).toBe(false)
+  wrapper.unmount()
+})
+
+it('aborts LLDP Facts reads and ignores late results after address scope changes',async()=>{
+  const switchProps={...props,operation:'SWITCH_LLDP' as const}
+  mocks.getV2CollectionHistory.mockResolvedValueOnce({site_id:props.siteId,launch_id:props.launchId,operation:'SWITCH_LLDP',device_id:props.deviceId,
+    address_id:props.addressId,evidence:'COMMITTED_RAW_AND_CURRENT_INDEX',items:[{task_id:'12',session_id:'13',site_id:props.siteId,operation:'SWITCH_LLDP',
+      source_id:null,generation_id:null,device_id:props.deviceId,address_id:props.addressId,role:'PRIMARY',observed_at_ns:'101',outcome:'OBSERVED',fact_count:1,
+      raw_receipt_sha256:'a'.repeat(64),raw_file_id:null,receipt_file_id:null,raw_locator:'switch_lldp/session-13/1.raw'}]})
+  let resolveResult!: (value:unknown)=>void
+  exactSwitchHistoryMock.mockImplementationOnce(()=>new Promise(resolve=>{resolveResult=resolve}))
+  const wrapper=mount(Panel,{props:switchProps});await wrapper.get('button').trigger('click');await flushPromises()
+  await wrapper.get('[data-testid="collection-history-switch-lldp"]').trigger('click')
+  const signal=exactSwitchHistoryMock.mock.calls[0]![2] as AbortSignal
+  await wrapper.setProps({addressId:'9007199254740996'})
+  expect(signal.aborted).toBe(true)
+  resolveResult({task_id:'12',session_id:'13',device_id:props.deviceId,address_id:props.addressId,site_id:props.siteId,launch_id:props.launchId,
+    role:'PRIMARY',observed_at_ns:'101',receipt_sha256:'a'.repeat(64),captured_address:'192.0.2.10',vendor:'H3C',
+    evidence:'NATIVE_RAW_REPARSED_TERMINAL_NEIGHBORS',items:[{local_interface:'GE1/0/1'}]})
+  await flushPromises()
+  expect(wrapper.find('[data-testid="collection-history-switch-lldp-facts"]').exists()).toBe(false)
   wrapper.unmount()
 })
 
