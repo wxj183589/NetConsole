@@ -1090,7 +1090,26 @@ def read_collection_raw_evidence(site: _ReadOnlySite, task_id: int) -> tuple[Col
     }[item.operation]
     if not isinstance(metadata, dict) or metadata.get("kind") != expected_kind or metadata.get("raw_sha256") != sha256(payload).hexdigest():
         raise ValueError("collection History Raw payload differs from its receipt")
+    if item.operation == "SWITCH_PORT_INVENTORY" and not item.raw_locator.startswith("machine-transfer/"):
+        _require_native_switch_port_receipt_binding(item, metadata, len(payload))
     return item, payload, receipt
+
+
+def _require_native_switch_port_receipt_binding(item: CollectionHistoryItem, metadata: dict, size: int) -> None:
+    """The native writer records the admitted capture scope in each receipt."""
+    capture = metadata.get("capture")
+    scope = {
+        "site_id": item.site_id, "source_id": item.source_id, "generation_id": item.generation_id,
+        "device_id": item.device_id, "address_id": item.address_id,
+    }
+    fields = {"session_id": item.session_id, "observed_at_ns": item.observed_at_ns, "size": size}
+    if (
+        item.raw_locator != f"switch_port_inventory/session-{item.session_id}/1.raw"
+        or type(capture) is not dict
+        or any(type(capture.get(key)) is not int or capture[key] != value for key, value in scope.items())
+        or any(type(metadata.get(key)) is not int or metadata[key] != value for key, value in fields.items())
+    ):
+        raise PermissionError("native switch port Raw receipt binding differs from indexed capture")
 
 
 def read_collection_raw(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHistoryItem, bytes]:

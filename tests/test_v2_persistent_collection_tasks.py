@@ -1104,3 +1104,41 @@ def test_pending_heartbeat_recovery_rejects_session_identity_mismatch(collection
 
     with pytest.raises(PermissionError, match="partial terminal or mismatched identity"):
         read_pending_heartbeat_recovery_page(view, source_id=2, generation_id=3, before_session_id=None)
+
+
+@pytest.mark.parametrize("receipt_change", [None, "session", "address", "source", "observed_at"])
+def test_closed_switch_port_raw_requires_original_capture_binding(collection_site, receipt_change):
+    from netconsole.application.rail_transit.v2_persistent_switch_port_capture import _receipt
+    from netconsole.application.rail_transit.v2_persistent_switch_ports import IntegerSwitchPortCapture
+    from netconsole.repositories.v2_persistent_collection_tasks import read_closed_collection_raw
+
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    admission = admit_collection_task(
+        view, operation="SWITCH_PORT_INVENTORY", session_id=51, source_id=2, generation_id=3,
+        device_id=4, address_id=5, role="BACKUP", admitted_at_ns=20,
+    )
+    transition_collection_task(view, admission, expected="ADMITTED", state="RUNNING")
+    target = IntegerSwitchPortCapture(view.site_id, 21 if receipt_change == "source" else 2,
+                                      3, 4, 52 if receipt_change == "address" else 5, "192.0.2.2")
+    session = 53 if receipt_change == "session" else admission.session_id
+    stamp = 54 if receipt_change == "observed_at" else 22
+    payload = b"switch port command response retained after partial collection"
+    receipt = _receipt(target, session, payload, stamp)
+    locator = f"switch_port_inventory/session-{admission.session_id}/1.raw"
+    raw = view.directory / "raw" / locator
+    raw.parent.mkdir(parents=True)
+    raw.write_bytes(payload)
+    raw.with_suffix(".receipt").write_bytes(receipt)
+    finish_collection_task(
+        view, admission, outcome="RAW_ONLY", fact_count=0,
+        raw_receipt_sha256=hashlib.sha256(receipt).hexdigest(), raw_file_id="b" * 32,
+        receipt_file_id="c" * 32, raw_locator=locator, observed_at_ns=22,
+    )
+
+    reopened = _ReadOnlySite(view.directory, view.site_id, Event())
+    if receipt_change is None:
+        item, actual = read_closed_collection_raw(reopened, admission.task_id)
+        assert (item.session_id, item.outcome, actual) == (admission.session_id, "RAW_ONLY", payload)
+    else:
+        with pytest.raises(PermissionError, match="switch port Raw receipt binding"):
+            read_closed_collection_raw(reopened, admission.task_id)
