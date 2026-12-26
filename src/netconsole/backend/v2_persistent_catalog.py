@@ -1216,6 +1216,8 @@ def open_v2_persistent_catalog(
             read_rail_placements,
             add_rail_placement,
             register_rail_placement_segment,
+            RailSegmentConflict,
+            update_rail_placement_segment,
             replace_rail_placement,
             remove_rail_placement,
         )
@@ -1316,6 +1318,32 @@ def open_v2_persistent_catalog(
                     data=read_rail_placements(current)
                 if {"segment_id":encode_id(identity),"from_org_id":encode_id(start),"to_org_id":encode_id(end),"direction":payload["direction"]} not in data["segments"]:
                     raise ValueError("rail segment readback mismatch")
+            except (ValueError,LookupError) as exc:
+                raise HTTPException(400,str(exc),headers=_NO_STORE) from None
+            return {**binding,"segment_id":encode_id(identity),**data}
+
+        @app.put("/api/v2/integer/catalog/rail-placement/segments/{segment_id}")
+        def update_rail_placement_segment_route(request: Request,response: Response,site_id: str,requested_launch_id: str,segment_id: str,payload: object=Body(...)):
+            rail_placement_scope(request,response,site_id,requested_launch_id)
+            writer=write_scope(site_id,response,metadata=True)
+            if writer is not runtime_metadata:
+                raise HTTPException(403,"ordinary engineering writer unavailable",headers=_NO_STORE)
+            if type(payload) is not dict or set(payload)!={"expected_direction","direction"} or any(type(value) is not str for value in payload.values()):
+                raise HTTPException(422,"exact current and replacement segment direction required",headers=_NO_STORE)
+            try:
+                identity=_optional_id(segment_id)
+                if identity is None:
+                    raise ValueError("persistent rail segment identity required")
+                mutate(writer,lambda current:update_rail_placement_segment(
+                    current,identity,payload["expected_direction"],payload["direction"],
+                ))
+                with runtime_metadata.hold_site() as (current,_,__):
+                    data=read_rail_placements(current)
+                segment=next((row for row in data["segments"] if row["segment_id"]==encode_id(identity)),None)
+                if segment is None or segment["direction"]!=payload["direction"]:
+                    raise ValueError("rail segment direction readback mismatch")
+            except RailSegmentConflict as exc:
+                raise HTTPException(409,str(exc),headers=_NO_STORE) from None
             except (ValueError,LookupError) as exc:
                 raise HTTPException(400,str(exc),headers=_NO_STORE) from None
             return {**binding,"segment_id":encode_id(identity),**data}

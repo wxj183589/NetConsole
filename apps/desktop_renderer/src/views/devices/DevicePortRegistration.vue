@@ -22,6 +22,10 @@ function active(site:string,launch:string,device:string,stamp:number){
   return stamp===generation&&runtime.hostType==='electron'&&runtime.integerPersistentReadOnly?.siteId===site&&runtime.integerPersistentReadOnly.launchId===launch
     &&props.siteId===site&&props.launchId===launch&&identity(props.detail.site_id)===site&&props.detail.launch_id===launch&&identity(props.detail.device.device_id)===device&&!props.detail.device.retired
 }
+function matchesConfirmedDevice(row:InventoryDetail['device']){
+  const current=props.detail.device
+  return !props.disabled&&current.name===row.name&&current.kind===row.kind&&identity(current.org_id)===identity(row.org_id)
+}
 function reset(){
   generation++;controller?.abort();allowed.value=false;batchAllowed.value=false;open.value=false;batchOpen.value=false;busy.value=false;name.value='';batchText.value='';notice.value=''
 }
@@ -39,15 +43,18 @@ watch(()=>[props.siteId,props.launchId,props.detail.device.device_id,props.detai
 onBeforeUnmount(reset)
 async function save(){
   const port=name.value.trim(),site=props.siteId,launch=props.launchId,stamp=generation
-  const row=props.detail.device,device=identity(row.device_id)
+  const row={...props.detail.device},device=identity(row.device_id)
   if(!allowed.value||busy.value||props.disabled||!port||port.length>255||/[\x00-\x1f\x7f]/.test(port)||!active(site,launch,device,stamp))return
   busy.value=true;notice.value=''
   let dispatched=false
   try{
     if(!await confirm({type:'WARNING',title:'登记设备端口',message:`在「${row.name}」登记已确认端口「${port}」？仅保存基础资料，不连接设备、不创建现场配置，也不修改已有端口及历史。`,confirmText:'确认登记'}))return
     if(!active(site,launch,device,stamp))return
-    const ready=await getIntegerRuntimeReady()
-    if(!active(site,launch,device,stamp)||!inventoryPortCreateReady(ready,site,launch))throw Error('端口登记能力失效')
+    if(!matchesConfirmedDevice(row))throw Error('设备资料或操作状态已变化')
+    const request=controller=new AbortController()
+    const ready=await getIntegerRuntimeReady(request.signal)
+    if(request.signal.aborted||!active(site,launch,device,stamp))return
+    if(!matchesConfirmedDevice(row)||!inventoryPortCreateReady(ready,site,launch))throw Error('端口登记能力失效')
     dispatched=true
     const result=await addRegisteredDevicePort(site,launch,device,row.name,row.kind,identity(row.org_id)||null,port)
     if(!active(site,launch,device,stamp))return
@@ -59,14 +66,17 @@ async function save(){
   }}finally{if(active(site,launch,device,stamp))busy.value=false}
 }
 async function saveBatch(){
-  const ports=[...batchNames.value],site=props.siteId,launch=props.launchId,stamp=generation,row=props.detail.device,device=identity(row.device_id)
+  const ports=[...batchNames.value],site=props.siteId,launch=props.launchId,stamp=generation,row={...props.detail.device},device=identity(row.device_id)
   if(!batchAllowed.value||!batchValid.value||busy.value||props.disabled||!active(site,launch,device,stamp))return
   busy.value=true;notice.value='';let dispatched=false
   try{
     if(!await confirm({type:'WARNING',title:'批量登记端口',message:`在「${row.name}」一次登记以上 ${ports.length} 个已核实端口？`,detail:'仅写入新基础资料；已有端口、历史和现场配置不修改。任一名称或别名冲突时整批拒绝。',confirmText:'确认整批登记'}))return
     if(!active(site,launch,device,stamp))return
-    const ready=await getIntegerRuntimeReady()
-    if(!active(site,launch,device,stamp)||!inventoryPortBatchCreateReady(ready,site,launch))throw Error('批量登记能力失效')
+    if(!matchesConfirmedDevice(row))throw Error('设备资料或操作状态已变化')
+    const request=controller=new AbortController()
+    const ready=await getIntegerRuntimeReady(request.signal)
+    if(request.signal.aborted||!active(site,launch,device,stamp))return
+    if(!matchesConfirmedDevice(row)||!inventoryPortBatchCreateReady(ready,site,launch))throw Error('批量登记能力失效')
     dispatched=true
     const result=await addRegisteredDevicePorts(site,launch,device,row.name,row.kind,identity(row.org_id)||null,ports)
     if(!active(site,launch,device,stamp))return

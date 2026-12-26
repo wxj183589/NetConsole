@@ -308,6 +308,25 @@ def test_config_collection_reads_redacted_devices_and_controlled_snapshot_artifa
     assert invalid.status_code in {404, 405}
 
 
+def test_config_snapshot_artifact_rejects_path_outside_current_site(tmp_path: Path) -> None:
+    app, paths, _device, running, _saved, _adapter = _fixture(tmp_path)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("private content", encoding="utf-8")
+    database = Database(paths.site_db_path("demo"))
+    with database.connect() as connection:
+        connection.execute(
+            "UPDATE config_snapshots SET file_path = ? WHERE id = ?",
+            ("../../outside.txt", running.id),
+        )
+        connection.commit()
+
+    with TestClient(app) as client:
+        response = client.get(f"/api/config-collection/artifacts/snapshot-{running.id}")
+
+    assert response.status_code == 404
+    assert "private content" not in response.text
+
+
 def test_config_collection_device_group_multiselect_keeps_ungrouped_devices(tmp_path: Path) -> None:
     app, _paths, device, _running, _saved, _adapter = _fixture(tmp_path)
 
