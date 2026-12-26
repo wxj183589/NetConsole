@@ -696,3 +696,27 @@ it('includes current minute in default exclusive historical window',async()=>{
     expect(BigInt(range.beforeNs)-BigInt(range.fromNs)).toBe(23n*3600000n*1000000n)
   }finally{wrapper.unmount();vi.useRealTimers()}
 })
+
+it('renders GB18030 H3C Raw evidence as Chinese text', async () => {
+  mocks.getV2CollectionHistory.mockResolvedValueOnce({
+    site_id: props.siteId, launch_id: props.launchId, operation: props.operation,
+    device_id: props.deviceId, address_id: props.addressId, evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX',
+    items: [{
+      task_id: '12', session_id: '13', site_id: props.siteId, operation: props.operation,
+      source_id: null, generation_id: null, device_id: props.deviceId, address_id: props.addressId,
+      role: 'PRIMARY', observed_at_ns: '101', outcome: 'OBSERVED', fact_count: 1,
+      raw_receipt_sha256: 'a'.repeat(64), raw_file_id: null, receipt_file_id: null, raw_locator: 'fit_ap_optical/session-13/1.raw',
+    }],
+    next_cursor: null,
+  })
+  mockOpticalTaskStatus()
+  mocks.getV2CollectionHistoryRawEvidence.mockResolvedValueOnce(new Uint8Array([0xd6, 0xd0, 0xce, 0xc4]))
+  const wrapper = mount(Panel, { props })
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text() === '回放 Raw')!.trigger('click')
+  await flushPromises()
+  expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('中文')
+  expect(wrapper.get('[data-testid="collection-history-raw"]').text()).not.toContain('�')
+  wrapper.unmount()
+})

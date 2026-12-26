@@ -5,6 +5,7 @@ import {
   getV2CollectionHistory, getV2CollectionHistoryRawEvidence, getV2CollectionTaskStatus, getV2ImportedMrMeshHistory, getV2ImportedResourceHistory,
   type V2CollectionHistoryItem, type V2CollectionHistoryOperation, type V2ImportedResourceHistoryItem,
 } from '../../api/v2CollectionHistory'
+import { decodeV2HistoryRawText } from '../../api/v2HistoryRawText'
 import { validIntegerId, type IntegerWireId } from '../../api/v2IntegerCatalog'
 import { readExactSwitchHistory, type ExactPortHistory, type PersistedTaskRow } from '../../api/v2PersistentTaskHistory'
 import { fitApOpticalHistoryLabel } from '../../i18n/fitApOpticalHistory'
@@ -309,10 +310,10 @@ async function replay(item: V2CollectionHistoryItem) {
         peer ? { deviceId: String(props.deviceId), addressId: String(props.addressId), operation: props.operation } : undefined)
     }
     if(!stillCurrent())return
-    const previewBytes = payload.slice(0, 8192)
+    const previewText = decodeV2HistoryRawText(payload)
     rawPreview.value = {
       taskId: item.task_id, sessionId: binding?.sessionId, bytes: payload.byteLength,
-      text: new TextDecoder().decode(previewBytes), truncated: payload.byteLength > previewBytes.byteLength,
+      text: previewText.slice(0, 8192), truncated: previewText.length > 8192,
     }
   } catch (cause) {
     if(!stillCurrent())return
