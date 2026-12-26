@@ -228,6 +228,23 @@ def test_closed_observed_task_rejects_missing_tasks_history_raw_binding(collecti
         read_closed_collection_task(view, admission.task_id)
 
 
+def test_history_page_rejects_observed_task_with_missing_raw_binding(collection_raw_pair):
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        read_collection_history, validate_collection_history_tasks_binding,
+    )
+
+    view, admission, _raw, _receipt = collection_raw_pair
+    fields = "raw_receipt_sha256=NULL,raw_file_id=NULL,receipt_file_id=NULL,raw_locator=NULL"
+    for name in ("tasks.sqlite3", "history.sqlite3"):
+        with closing(sqlite3.connect(view.directory / name)) as db, db:
+            table = "collection_admissions" if name.startswith("tasks") else "collection_history_index"
+            db.execute(f"UPDATE {table} SET {fields} WHERE task_id=?", (admission.task_id,))
+
+    items = read_collection_history(view, operation="SWITCH_LLDP", device_id=4, address_id=5)
+    with pytest.raises(PermissionError, match="terminal Raw binding is incomplete"):
+        validate_collection_history_tasks_binding(view, items)
+
+
 @pytest.mark.parametrize("claimed_state", ["ADMITTED", "DISPATCH_CLAIMED"])
 def test_collection_failure_before_running_reaches_terminal_history(collection_site, claimed_state):
     view = _ReadOnlySite(collection_site.directory, 1, Event())

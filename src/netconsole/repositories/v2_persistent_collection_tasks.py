@@ -1032,6 +1032,27 @@ def validate_collection_history_tasks_binding(site: _ReadOnlySite, items: tuple[
         "CANCELLED": "CANCELLED", "DRAIN_UNCONFIRMED": "DRAIN_UNCONFIRMED",
     }
     for item in items:
+        raw_binding = (item.raw_receipt_sha256, item.raw_file_id, item.receipt_file_id, item.raw_locator)
+        if item.outcome in {"OBSERVED", "RAW_ONLY"}:
+            if (type(item.raw_receipt_sha256) is not str or _HEX64.fullmatch(item.raw_receipt_sha256) is None
+                    or any(type(value) is not str or _HEX32.fullmatch(value) is None
+                           for value in (item.raw_file_id, item.receipt_file_id))
+                    or item.raw_file_id == item.receipt_file_id
+                    or type(item.raw_locator) is not str or not item.raw_locator
+                    or len(item.raw_locator) > 255 or Path(item.raw_locator).is_absolute()
+                    or ".." in Path(item.raw_locator).parts):
+                raise PermissionError("collection History page terminal Raw binding is incomplete or invalid")
+        elif any(value is not None for value in raw_binding):
+            if (any(value is None for value in raw_binding)
+                    or type(item.raw_receipt_sha256) is not str
+                    or _HEX64.fullmatch(item.raw_receipt_sha256) is None
+                    or any(type(value) is not str or _HEX32.fullmatch(value) is None
+                           for value in (item.raw_file_id, item.receipt_file_id))
+                    or item.raw_file_id == item.receipt_file_id
+                    or type(item.raw_locator) is not str or not item.raw_locator
+                    or len(item.raw_locator) > 255 or Path(item.raw_locator).is_absolute()
+                    or ".." in Path(item.raw_locator).parts):
+                raise PermissionError("collection History page terminal Raw binding is incomplete or invalid")
         if by_task.get(item.task_id) != (
             item.session_id, item.operation, item.source_id, item.generation_id, item.device_id, item.address_id,
             item.role, expected_states.get(item.outcome), item.observed_at_ns, item.outcome, item.fact_count,

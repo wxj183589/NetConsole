@@ -7,7 +7,7 @@ import { ApiRequestError } from '../../api/client'
 
 const m = vi.hoisted(() => ({
   runtime: vi.fn(), ready: vi.fn(), profile: vi.fn(), organizations: vi.fn(), list: vi.fn(), detail: vi.fn(),
-  legacyRefresh: vi.fn(), legacyObserver: vi.fn(), observe: vi.fn(), create: vi.fn(), update: vi.fn(), updateOrg: vi.fn(), renameOrg: vi.fn(), moveOrg: vi.fn(), removeOrg: vi.fn(), engineeringBatch: vi.fn(), confirm: vi.fn(),
+  legacyRefresh: vi.fn(), legacyObserver: vi.fn(), observe: vi.fn(), create: vi.fn(), update: vi.fn(), updateOrg: vi.fn(), renameOrg: vi.fn(), moveOrg: vi.fn(), removeOrg: vi.fn(), engineeringBatch: vi.fn(), railPlacement: vi.fn(), confirm: vi.fn(),
 }))
 vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: m.runtime, onPlatformRuntimeStatusChanged: m.observe }))
 vi.mock('../../api/v2IntegerCatalog', () => ({
@@ -17,6 +17,7 @@ vi.mock('../../api/v2IntegerCatalog', () => ({
 vi.mock('../../api/v2OrganizationInventory', () => ({ createIntegerCatalogOrganization: m.create, updateIntegerCatalogOrganization: m.updateOrg, renameIntegerCatalogOrganization: m.renameOrg, moveIntegerCatalogOrganization: m.moveOrg, retireUnusedIntegerCatalogOrganization: m.removeOrg }))
 vi.mock('../../components/feedback/useConfirm', () => ({ useConfirm: () => ({ confirm: m.confirm }) }))
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail, updateDeviceEngineeringAttributesBatch: m.engineeringBatch }))
+vi.mock('../../api/v2RailPlacement', () => ({ getRailPlacement: m.railPlacement }))
 vi.mock('../../stores/siteContext', async () => {
   const { ref } = await import('vue')
   return { activeSiteContext: ref(null), siteContextMode: ref('v2-product'), refreshSiteContext: m.legacyRefresh }
@@ -54,6 +55,7 @@ beforeEach(() => {
     ports: { items: [{ port_id: 4, name: 'GE1/0/1' }], next_cursor: null, has_more: false },
     fit_aps: { items: [], next_cursor: null, has_more: false },
   })
+  m.railPlacement.mockResolvedValue({ ...scope, stations: [{ org_id: highId, name: 'Demo Station' }], segments: [{ segment_id: '11', from_org_id: highId, to_org_id: highId, direction: 'UP' }], aps: [{ device_id: row.device_id, name: row.name }], placements: [{ device_id: row.device_id, segment_id: '11' }] })
 })
 
 type TreeStubNode = { id: string; label: string; children: TreeStubNode[] }
@@ -95,6 +97,17 @@ describe('mature native organization workspace', () => {
     expect(wrapper.text()).not.toContain(highId)
     const link = wrapper.findAll('a').find(a => a.text().includes('查看本组织及已登记子组织的轨旁 AP'))
     expect(link?.attributes('href')).toContain(`org_id=${highId}&org_site=${site}&org_launch=${launch}&org_children=1`)
+    wrapper.unmount()
+  })
+  it('loads the formal Static engineering relationships from the exact site and launch scope', async () => {
+    const wrapper = await open()
+    await flushPromises()
+    await button(wrapper, '关联关系').trigger('click')
+    await flushPromises()
+    expect(m.railPlacement).toHaveBeenCalledWith({ siteId: site, launchId: launch }, expect.any(AbortSignal))
+    expect(wrapper.text()).toContain('Demo Station → Demo Station · UP')
+    expect(wrapper.text()).toContain('Station Switch · Demo Station → Demo Station · UP')
+    expect(wrapper.text()).not.toContain('工程关系的编辑与变更暂未接入 V2')
     wrapper.unmount()
   })
   it('rejects another launch and nonexistent organization rather than silently selecting a numeric collision', async () => {

@@ -9,6 +9,7 @@ import { useDeviceInventoryWrite } from '../../../views/devices/useDeviceInvento
 import { getRuntimeConfig } from '../../../platform/runtime'
 import { identity } from '../../../views/devices/deviceInventoryIdentity'
 import { getIntegerInventoryDetail, updateDeviceEngineeringAttributesBatch, type DeviceEngineeringAttributesBatchResultItem, type EngineeringProjectPhase, type EngineeringParticipation, type EngineeringWorkScope, type InventoryDevice } from '../../../api/v2DeviceInventory'
+import { getRailPlacement, type RailPlacement } from '../../../api/v2RailPlacement'
 import { organizationCreateKinds, useOrganizationInventoryCreate } from './useOrganizationInventoryCreate'
 
 const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; siteName: string; requestedOrgId?: string; requestedSiteId?: string; requestedLaunchId?: string }>()
@@ -51,6 +52,49 @@ const gapText = computed(() => ({
   history: '组织变更历史暂未接入 V2。',
 }[activeTab.value as 'engineering' | 'relations' | 'history'] ?? ''))
 const locationError = ref('')
+const relationState = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
+const relationError = ref('')
+const railPlacement = ref<RailPlacement>()
+let relationRequest: AbortController | undefined
+const relationScopeKey = computed(() => [props.expectedSiteId, props.expectedLaunchId].join(':'))
+const relationStations = computed(() => new Map((railPlacement.value?.stations ?? []).map(item => [item.org_id, item.name])))
+const relationSegments = computed(() => (railPlacement.value?.segments ?? []).map(segment => ({
+  ...segment,
+  from_name: relationStations.value.get(segment.from_org_id) ?? segment.from_org_id,
+  to_name: relationStations.value.get(segment.to_org_id) ?? segment.to_org_id,
+})))
+const relationPlacements = computed(() => {
+  const segments = new Map(relationSegments.value.map(segment => [segment.segment_id, segment]))
+  const aps = new Map((railPlacement.value?.aps ?? []).map(item => [item.device_id, item]))
+  return (railPlacement.value?.placements ?? []).map(item => ({
+    ...item,
+    ap_name: aps.get(item.device_id)?.name ?? item.device_id,
+    segment_name: segments.get(item.segment_id)
+      ? segments.get(item.segment_id)!.from_name + ' → ' + segments.get(item.segment_id)!.to_name + ' · ' + segments.get(item.segment_id)!.direction
+      : item.segment_id,
+  }))
+})
+function resetRelations() {
+  relationRequest?.abort(); relationRequest = undefined
+  relationState.value = 'idle'; relationError.value = ''; railPlacement.value = undefined
+}
+async function loadRelations() {
+  const key = relationScopeKey.value
+  relationRequest?.abort()
+  const request = relationRequest = new AbortController()
+  relationState.value = 'loading'; relationError.value = ''
+  try {
+    const result = await getRailPlacement({ siteId: props.expectedSiteId, launchId: props.expectedLaunchId }, request.signal)
+    if (request.signal.aborted || relationRequest !== request || key !== relationScopeKey.value) return
+    railPlacement.value = result; relationState.value = 'ready'
+  } catch {
+    if (!request.signal.aborted && relationRequest === request && key === relationScopeKey.value) {
+      relationState.value = 'error'; relationError.value = '当前局点工程关系不可读取，请重试。'
+    }
+  } finally {
+    if (relationRequest === request) relationRequest = undefined
+  }
+}
 let appliedLink = ''
 function choose(selection: string[]) { locationError.value = ''; activeTab.value = 'devices'; selectGroup(selection) }
 watch(() => [props.requestedOrgId, props.requestedSiteId, props.requestedLaunchId,
@@ -279,9 +323,12 @@ function resetMove() {
   moveRequest?.abort(); moveRequest = undefined; moveChecking.value = false
   moveFrom.value = undefined; moveTarget.value = ''; moveError.value = ''
 }
-watch(() => [props.expectedSiteId, props.expectedLaunchId], () => { resetMove(); resetEngineering() }, { flush: 'sync' })
+watch(() => [props.expectedSiteId, props.expectedLaunchId], () => { resetMove(); resetEngineering(); resetRelations() }, { flush: 'sync' })
+watch([activeTab, relationScopeKey], ([tab]) => {
+  if (tab === 'relations' && relationState.value !== 'ready' && relationState.value !== 'loading') void loadRelations()
+}, { flush: 'sync' })
 watch(() => [group.value, searchInput.value, size.value], resetEngineering)
-onBeforeUnmount(() => { resetMove(); resetEngineering() })
+onBeforeUnmount(() => { resetMove(); resetEngineering(); resetRelations() })
 function refresh() { resetEngineering(); void loadOrganizations(); void load(true); void writer.refreshCapability(); void moveWriter.refreshCapability() }
 function more(part: 'addresses' | 'ports' | 'fit_aps') {
   if (currentRow.value && !detailLoading.value) void showDetail(currentRow.value, part)
@@ -379,6 +426,24 @@ watch(() => [props.expectedSiteId, props.expectedLaunchId], () => { activeTab.va
           </div>
           <p>列表当前页 {{ rows.length }} 台，可跨页累计选择，最多 500 台。每台设备独立校验版本，冲突项不会覆盖新资料。</p>
         </section>
+        <section v-else-if="activeTab === 'relations'" class="tab-workspace detail-workspace relation-workspace" aria-label="工程关联关系">
+          <header class="tab-heading"><div><h3>工程关联关系</h3><p>当前局点已登记的车站区间与 FIT-AP 布点。关系读取绑定当前 site 与 launch。</p></div>
+            <el-button :loading="relationState === 'loading'" @click="loadRelations">刷新关系</el-button></header>
+          <el-alert v-if="relationError" :title="relationError" type="warning" :closable="false" />
+          <el-skeleton v-if="relationState === 'loading' && !railPlacement" :rows="4" />
+          <template v-else-if="relationState === 'ready'">
+            <section class="relation-section">
+              <h4>已登记区间（{{ relationSegments.length }}）</h4>
+              <el-empty v-if="!relationSegments.length" description="当前局点暂无已登记区间" />
+              <ul v-else><li v-for="segment in relationSegments" :key="segment.segment_id">{{ segment.from_name }} → {{ segment.to_name }} · {{ segment.direction }}</li></ul>
+            </section>
+            <section class="relation-section">
+              <h4>FIT-AP 布点（{{ relationPlacements.length }}）</h4>
+              <el-empty v-if="!relationPlacements.length" description="当前局点暂无 FIT-AP 布点" />
+              <ul v-else><li v-for="placement in relationPlacements" :key="placement.device_id + ':' + placement.segment_id">{{ placement.ap_name }} · {{ placement.segment_name }}</li></ul>
+            </section>
+          </template>
+        </section>
         <section v-else-if="gapText" class="tab-workspace detail-workspace"><el-alert :title="gapText" type="info" :closable="false" /></section>
       </main>
     </div>
@@ -458,6 +523,10 @@ watch(() => [props.expectedSiteId, props.expectedLaunchId], () => { activeTab.va
 .organization { min-height: 0; overflow: auto; }
 .engineering-fields { display: grid; grid-template-columns: repeat(3, minmax(150px, 1fr)); gap: 12px; }
 .engineering-fields label { display: grid; gap: 6px; color: var(--nc-text-secondary); }
+.relation-workspace { overflow: auto; }
+.relation-section { border-top: 1px solid var(--nc-border-color, #dcdfe6); padding-top: 12px; }
+.relation-section h4 { margin: 0 0 8px; }
+.relation-section ul { margin: 0; padding-left: 20px; }
 @container (max-width: 740px) {
   .workbench-columns { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(100px, .33fr) minmax(0, 1fr); }
   .workbench-columns.navigation-collapsed { grid-template-rows: auto minmax(0, 1fr); }
