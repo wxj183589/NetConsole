@@ -5,6 +5,7 @@ import {
   getV2CollectionHistory, getV2CollectionHistoryRawEvidence, getV2ImportedMrMeshHistory, getV2ImportedResourceHistory,
   type V2CollectionHistoryItem, type V2CollectionHistoryOperation, type V2ImportedResourceHistoryItem,
 } from '../../api/v2CollectionHistory'
+import { decodeV2HistoryRawText } from '../../api/v2HistoryRawText'
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 import GroundNativeMrHistory from '../../components/ground-unattended/GroundNativeMrHistory.vue'
 import type { MrHistoryTarget } from '../../api/v2NativeMrHistory'
@@ -191,10 +192,10 @@ async function replay(item: V2CollectionHistoryItem) {
     const payload = await getV2CollectionHistoryRawEvidence({siteId:String(props.siteId),launchId:props.launchId},item.task_id,item.raw_receipt_sha256,undefined,
       peer ? {deviceId:String(props.deviceId),addressId:String(props.addressId),operation:props.operation} : undefined)
     if(current!==epoch||!items.value.includes(item))return
-    const previewBytes = payload.slice(0, 8192)
+    const previewText = decodeV2HistoryRawText(payload)
     rawPreview.value = {
       taskId: item.task_id, bytes: payload.byteLength,
-      text: new TextDecoder().decode(previewBytes), truncated: payload.byteLength > previewBytes.byteLength,
+      text: previewText.slice(0, 8192), truncated: previewText.length > 8192,
     }
   } catch (cause) {
     if(current!==epoch)return
@@ -247,7 +248,7 @@ async function replay(item: V2CollectionHistoryItem) {
         <template v-for="(value,field) in observation" :key="field"><dt>{{ displayField(field) }}</dt><dd>{{ value === true ? '是' : value === false ? '否' : value ?? '未报告' }}</dd></template>
       </dl>
     </details>
-    <pre v-if="rawPreview" data-testid="collection-history-raw">Task {{ rawPreview.taskId }} · {{ rawPreview.bytes }} bytes{{ rawPreview.truncated ? ' · 仅显示前 8192 bytes' : '' }}
+    <pre v-if="rawPreview" data-testid="collection-history-raw">Task {{ rawPreview.taskId }} · {{ rawPreview.bytes }} bytes{{ rawPreview.truncated ? ' · 仅显示前 8192 个字符' : '' }}
 {{ rawPreview.text }}</pre>
   </section>
 </template>

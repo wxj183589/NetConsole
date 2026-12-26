@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { getV2CollectionHistory, getV2CollectionTaskStatus } from './v2CollectionHistory'
+import { decodeV2HistoryRawText } from './v2HistoryRawText'
 
 const mocks = vi.hoisted(() => ({ apiRequest: vi.fn() }))
 vi.mock('./client', () => mocks)
@@ -82,5 +83,10 @@ describe('native collection History paging', () => {
 
     await expect(getV2CollectionTaskStatus({ siteId: '8', launchId: 'a'.repeat(32) }, '9223372036854775807'))
       .resolves.toMatchObject({ site_id: '8', task_id: '9223372036854775807', session_id: '9' })
+  })
+
+  it('decodes UTF-8 and H3C GB18030 Raw previews without replacement characters', () => {
+    expect(decodeV2HistoryRawText(new TextEncoder().encode('交换机端口历史'))).toBe('交换机端口历史')
+    expect(decodeV2HistoryRawText(new Uint8Array([0xd6, 0xd0, 0xce, 0xc4]))).toBe('中文')
   })
 })
