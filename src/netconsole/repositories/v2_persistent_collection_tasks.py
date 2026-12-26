@@ -494,11 +494,13 @@ def read_collection_task(site: _ReadOnlySite, task_id: int) -> CollectionTaskSta
 def read_collection_history(
     site: _ReadOnlySite, *, operation: str, device_id: int | None, address_id: int | None,
     after_observed_at_ns: int = 0, before_observed_at_ns: int | None = None, limit: int = 100,
-    after_task_id: int | None = None, collection_id: int | None = None,
+    after_task_id: int | None = None, collection_id: int | None = None, role: str | None = None,
 ) -> tuple[CollectionHistoryItem, ...]:
     _require_collection_read_domains(site, "history")
     if operation not in _OPERATIONS:
         raise ValueError("invalid collection History scope")
+    if role is not None and role not in _ROLES:
+        raise ValueError("invalid collection History role")
     if operation == "SYSLOG":
         if device_id is not None or address_id is not None:
             raise ValueError("site-level Syslog History cannot carry a device target")
@@ -533,6 +535,9 @@ def read_collection_history(
             args[1:1] = [device_id, address_id]
         else:
             clauses[1:1] = ["device_id IS NULL", "address_id IS NULL"]
+        if role is not None:
+            clauses.append("role=?")
+            args.append(role)
         if before is not None:
             clauses.append("observed_at_ns<?")
             args.append(before)

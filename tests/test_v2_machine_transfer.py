@@ -2071,10 +2071,16 @@ def test_mr_mesh_return_verifies_original_command_and_host_positive_observations
                 "device_id":str(bound.device_id),"address_id":str(bound.address_id)}
         headers={"x-netconsole-session":token}
         assert client.get(url,params=params|{"after_observed_at_ns":str(bound.observed_at_ns-1),"before_observed_at_ns":str(bound.observed_at_ns+1)}).status_code==401
-        result=client.get(url,params=params|{"after_observed_at_ns":str(bound.observed_at_ns-1),"before_observed_at_ns":str(bound.observed_at_ns+1)},headers=headers)
+        unscoped=client.get(url,params=params|{"after_observed_at_ns":str(bound.observed_at_ns-1),"before_observed_at_ns":str(bound.observed_at_ns+1)},headers=headers)
+        assert unscoped.status_code==400
+        result=client.get(url,params=params|{"role":"BACKUP","after_observed_at_ns":str(bound.observed_at_ns-1),"before_observed_at_ns":str(bound.observed_at_ns+1)},headers=headers)
         assert result.status_code==200,result.text
         assert result.json()["evidence"]=="MACHINE_RETURN_RECONCILED"
+        assert result.json()["role"]=="BACKUP"
         assert len(result.json()["items"])==1 and result.json()["items"][0]["task_id"]==str(bound.task_id)
+        primary=client.get(url,params=params|{"role":"PRIMARY","after_observed_at_ns":str(bound.observed_at_ns-1),"before_observed_at_ns":str(bound.observed_at_ns+1)},headers=headers)
+        assert primary.status_code==200,primary.text
+        assert primary.json()["role"]=="PRIMARY" and primary.json()["items"]==[]
         received=facts[0]["observed_at_ns"]
         selection=params|{"role":"BACKUP","from_ns":str(received-1),"before_ns":str(received+1)}
         observed=client.get(url+"/observations",params=selection,headers=headers)
