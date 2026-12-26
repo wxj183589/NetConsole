@@ -206,6 +206,15 @@ class AcResourceService:
         )
         if self._cancelled(should_cancel) or result.error_message == "用户已取消更新":
             raise AcResourceRefreshCancelled("用户已取消更新")
+        partial = result.success and (result.detail_failed_count > 0 or bool(result.error_message))
+        failed_components = (
+            ["AP_DETAIL"]
+            if result.detail_failed_count > 0 or result.error_message or not result.success
+            else []
+        )
+        status = "PARTIAL" if partial else str(getattr(result, "status", "") or "")
+        if status not in {"SUCCESS", "PARTIAL", "FAILED"}:
+            status = "SUCCESS" if result.success else "FAILED"
         return AcResourceRefreshResult(
             success=result.success,
             source="cli",
@@ -217,11 +226,11 @@ class AcResourceService:
             detail_failed_count=result.detail_failed_count,
             detail_mode=result.detail_mode,
             error_message=str(result.error_message or ""),
-            persisted_components=["AP_DETAIL"] if result.success and result.detail_rows_updated > 0 else [],
-            failed_components=["AP_DETAIL"] if not result.success else [],
+            persisted_components=["AP_DETAIL"] if result.detail_rows_updated > 0 else [],
+            failed_components=failed_components,
             warnings=tuple(getattr(result, "warnings", ())),
             skipped_components=["WLAN_OPTIONAL"] if getattr(result, "warnings", ()) else [],
-            status=str(getattr(result, "status", "") or ""),
+            status=status,
         )
 
     def _refresh_cli(

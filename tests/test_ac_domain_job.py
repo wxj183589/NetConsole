@@ -166,6 +166,39 @@ def test_ac_resource_service_runs_info_and_single_ap_collectors(tmp_path: Path) 
     assert calls == [("info", ""), ("detail", "ap-1")]
 
 
+def test_ac_fit_ap_verbose_partial_batch_keeps_partial_terminal_outcome(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from netconsole.services.ac import ac_resource_service
+
+    def verbose_collector(_device, _site_name, **_kwargs):
+        return SimpleNamespace(
+            success=True, collect_run_uuid="verbose-partial-1", raw_log_path="",
+            command_results=[], detail_rows_updated=2, detail_failed_count=1,
+            detail_mode="all", error_message=None, warnings=(),
+        )
+
+    monkeypatch.setattr(ac_resource_service, "collect_h3c_fit_ap_verbose", verbose_collector)
+    service = AcResourceService(
+        _FakeDeviceRepository(_ac_device()),  # type: ignore[arg-type]
+        _FakeAcRepository(),  # type: ignore[arg-type]
+        PathResolver(tmp_path),
+    )
+    result = service.refresh_fit_ap_verbose(
+        AcResourceRefreshRequest(device_uuid="ac-001", site_name="demo"),
+    )
+
+    terminal = result.to_terminal_payload()
+    assert terminal["success"] is True
+    assert terminal["detail_rows_updated"] == 2
+    assert terminal["detail_failed_count"] == 1
+    assert terminal["collection"]["status"] == "PARTIAL"
+    assert terminal["business_outcome"] == "PARTIAL_SUCCESS"
+    assert terminal["partial_success"] is True
+    assert terminal["persisted_components"] == ["AP_DETAIL"]
+    assert terminal["failed_components"] == ["AP_DETAIL"]
+
+
 def test_ac_fit_ap_resource_job_finished_failed_and_cancelled(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     snapshot = AcResourceSnapshot("ac-001", {"total_aps": 1}, [{"ap_name": "AP-01"}])
     state = {"mode": "success"}

@@ -1216,8 +1216,13 @@ def collect_h3c_fit_ap_verbose(
             )
             updated += 1
         success = updated > 0 and (not resources or failed < len(resources))
-        error_message = message or (_command_error_summary(command_results) if not success else "")
-        fact_repository.update_collect_run_status(collect_run_uuid, "success" if success else "failed", error_message=error_message or None)
+        partial = success and (failed > 0 or bool(message))
+        error_message = message or (
+            f"部分 FIT-AP 详细信息未能采集（成功 {updated}，失败 {failed}）" if partial
+            else _command_error_summary(command_results) if not success else ""
+        )
+        collect_status = "partial_success" if partial else "success" if success else "failed"
+        fact_repository.update_collect_run_status(collect_run_uuid, collect_status, error_message=error_message or None)
         progress(f"FIT-AP 详细信息完成：成功 {updated}，失败 {failed}")
         return AcResourceCollectResult(
             success,
@@ -1235,6 +1240,7 @@ def collect_h3c_fit_ap_verbose(
             detail_rows_updated=updated,
             detail_failed_count=failed,
             detail_mode=mode,
+            status="PARTIAL" if partial else "SUCCESS" if success else "FAILED",
         )
     except CollectionCancelled:
         fact_repository.update_collect_run_status(collect_run_uuid, "cancelled", error_message="用户已取消更新")
