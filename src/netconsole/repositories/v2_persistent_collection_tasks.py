@@ -367,6 +367,9 @@ def _prepare_collection_finish(
     ):
         if value is not None and (type(value) is not str or pattern.fullmatch(value) is None):
             raise ValueError(f"invalid {label}")
+    raw_binding = (raw_receipt_sha256, raw_file_id, receipt_file_id, raw_locator)
+    if any(value is not None for value in raw_binding) and any(value is None for value in raw_binding):
+        raise ValueError("collection Raw binding must include its receipt, file identities, and locator together")
     if raw_locator is not None and (
         type(raw_locator) is not str or not raw_locator or len(raw_locator) > 255
         or Path(raw_locator).is_absolute() or ".." in Path(raw_locator).parts
