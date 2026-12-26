@@ -223,6 +223,31 @@ def test_exact_organization_rename_uses_enrolled_native_guard_and_successor(admi
             assert db.execute("SELECT line_org_id FROM site_profile").fetchall()==[(admitted.line,)]
 
 
+def test_device_engineering_batch_uses_metadata_edit_gate_and_per_item_cas(admitted):
+    owner=admitted.owner
+    headers={"x-netconsole-session":"a"*32}
+    base="/api/v2/integer/catalog/device-engineering-attributes/batch"
+    params={"site_id":"8","requested_launch_id":owner.launch_id}
+    payload={"items":[{"device_id":str(admitted.device),"expected_updated_at_ns":None,
+                         "fields":{"project_phase":"phase_2","work_scope_status":"excluded"}}]}
+    with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,
+        runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app, TestClient(app) as client:
+        assert client.get("/api/v2/integer/ready",headers=headers).json()["metadata_edit_enabled"]
+        assert client.post(base,params=params,json=payload).status_code==401
+        saved=client.post(base,params=params,headers=headers,json=payload)
+        assert saved.status_code==200,saved.text
+        item=saved.json()["items"][0]
+        assert item["status"]=="SAVED"
+        assert item["engineering_attributes"]["project_phase"]=="phase_2"
+        assert item["engineering_attributes"]["work_scope_status"]=="excluded"
+        assert type(item["engineering_attributes"]["updated_at_ns"]) is str
+        stale=client.post(base,params=params,headers=headers,json=payload).json()["items"][0]
+        assert stale=={"device_id":admitted.device,"status":"CONFLICT"}
+        inventory=client.get("/api/v2/integer/catalog/devices",params={"site_id":"8","inventory":"true"},headers=headers).json()
+        projected=next(row for row in inventory["items"] if str(row["device_id"])==str(admitted.device))
+        assert projected["engineering_attributes"]==item["engineering_attributes"]
+
+
 def test_primary_metadata_successor_chain_preserves_additive_original_anchor(admitted, monkeypatch):
     """Primary actual mutation + independently anchored secondary data; no rebase writes."""
     from contextlib import closing

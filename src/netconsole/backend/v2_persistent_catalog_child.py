@@ -367,7 +367,7 @@ def _machine_filename(value: object) -> str:
 
 def _machine_resources(site: PersistentIntegerSite) -> list[dict[str, object]]:
     from netconsole.repositories.v2_static_resource_pack import UnsupportedStaticMetadataTransfer
-    from netconsole.repositories.v2_integer_foundation import _DEVICE_METADATA_DDL, _verify_exact_table
+    from netconsole.repositories.v2_integer_foundation import _DEVICE_METADATA_DDL, _DEVICE_ENGINEERING_DDL, _verify_exact_table
     from netconsole.application.rail_transit.v2_machine_transfer import _normalize_resource_metadata
     metadata = {}
     with closing(site._open("static")) as db:
@@ -381,6 +381,9 @@ def _machine_resources(site: PersistentIntegerSite) -> list[dict[str, object]]:
                     raise UnsupportedStaticMetadataTransfer("retired device metadata requires full Static snapshot; no source field omitted")
                 metadata[row[0]] = _normalize_resource_metadata(dict(zip(
                     ("vendor","model","serial","source","updated_at_ns"),row[1:-1],strict=True)))
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_engineering_attributes'").fetchone():
+            _verify_exact_table(db,"device_engineering_attributes",_DEVICE_ENGINEERING_DDL,"Static device engineering attributes")
+            raise UnsupportedStaticMetadataTransfer("machine resource delta cannot represent device engineering attributes; use full Static snapshot")
         devices = db.execute(
             "SELECT device_id,name,kind,org_id,retired FROM devices WHERE retired=0 ORDER BY device_id",
         ).fetchall()

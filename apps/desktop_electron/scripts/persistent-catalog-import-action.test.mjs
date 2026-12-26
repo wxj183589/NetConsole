@@ -113,3 +113,12 @@ test('schema-7 exact native plan preview retains optional prior extensions and s
     assert.throws(()=>validateStaticImportPreview(bad,summary.site_id),/Invalid/)
   }
 })
+
+test('schema-8 full Static preview requires bounded device engineering attributes',()=>{
+  const complete={...summary,snapshot_schema:8,device_metadata:2,organization_retirements:1,device_engineering_attributes:2}
+  assert.equal(validateStaticImportPreview(complete,summary.site_id).device_engineering_attributes,2)
+  assert.throws(()=>validateStaticImportPreview({...complete,device_engineering_attributes:summary.devices+1},summary.site_id))
+  const {device_engineering_attributes,...missing}=complete
+  assert.throws(()=>validateStaticImportPreview(missing,summary.site_id))
+  assert.throws(()=>validateStaticImportPreview({...complete,snapshot_schema:7},summary.site_id))
+})

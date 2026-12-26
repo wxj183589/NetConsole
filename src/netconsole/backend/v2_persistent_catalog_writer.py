@@ -338,9 +338,9 @@ class PersistentCatalogWriteSession:
                 self._failed = True
                 return False
 
-    def mutate(self, operation, *, device_metadata=False, managed_transfer=False, organization_retirement=False, unattended_plan=False):
+    def mutate(self, operation, *, device_metadata=False, managed_transfer=False, organization_retirement=False, unattended_plan=False, device_engineering=False):
         """Run one DB transaction and publish its generation under one native gate."""
-        if not callable(operation) or type(device_metadata) is not bool or type(managed_transfer) is not bool or type(organization_retirement) is not bool or type(unattended_plan) is not bool:
+        if not callable(operation) or any(type(flag) is not bool for flag in (device_metadata, managed_transfer, organization_retirement, unattended_plan, device_engineering)):
             raise TypeError("persistent Catalog mutation requires a callable and exact metadata intent")
         with self._lock:
             self._ensure_open()
@@ -368,9 +368,17 @@ class PersistentCatalogWriteSession:
                 metadata_before = self._metadata_extension_present()
                 retire_before = self._organization_retirement_present()
                 plan_before = self._unattended_plan_state()
-                if unattended_plan and not plan_before[0]:
-                    self._backup_before_device_metadata(marker_raw,receipt_raw,extension="unattended-plan")
-                if organization_retirement and not retire_before:
+                engineering_before = self._engineering_extension_present()
+                new_extensions = [
+                    name for requested, present, name in (
+                        (unattended_plan, plan_before[0], "unattended-plan"),
+                        (device_engineering, engineering_before, "device-engineering"),
+                        (organization_retirement, retire_before, "organization-retirement"),
+                        (device_metadata, metadata_before, "device-metadata"),
+                    ) if requested and not present
+                ]
+                if new_extensions:
+                    self._backup_before_device_metadata(marker_raw, receipt_raw, extension="+".join(new_extensions))
                     self._backup_before_device_metadata(marker_raw,receipt_raw,extension="organization-retirement")
                 elif device_metadata and not metadata_before:
                     self._backup_before_device_metadata(marker_raw,receipt_raw)
@@ -385,12 +393,14 @@ class PersistentCatalogWriteSession:
                     plan_after=self._unattended_plan_state()
                     if plan_before[0] and not plan_after[0] or not unattended_plan and plan_before!=plan_after:
                         raise PermissionError("unapproved saved unattended plan publication or removal")
+                    if not engineering_before and self._engineering_extension_present() and not device_engineering:
+                        raise PermissionError("unapproved Static device engineering extension publication")
                     self._verify_dependent_namespace()
                     self._publish_generation(marker_handle, receipt_handle, grant_handle)
                     self._verify_dependent_namespace()
                     return result
                 except BaseException as exc:
-                    if (device_metadata or managed_transfer or organization_retirement or unattended_plan) and not committed:
+                    if (device_metadata or managed_transfer or organization_retirement or unattended_plan or device_engineering) and not committed:
                         # A SQLite commit may finish before an operation raises.
                         # Only independently unchanged Static may remain READY.
                         try:
@@ -426,6 +436,13 @@ class PersistentCatalogWriteSession:
             db.execute("BEGIN")
             present=_unattended_schema_present(db)
             return present,_read_plan(db,self.site.site_id,present=present)
+    def _engineering_extension_present(self):
+        from netconsole.repositories.v2_integer_foundation import _DEVICE_ENGINEERING_DDL,_verify_exact_table
+        with closing(self.site._open("static")) as db:
+            present=db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_engineering_attributes'").fetchone() is not None
+            if present:
+                _verify_exact_table(db,"device_engineering_attributes",_DEVICE_ENGINEERING_DDL,"Static device engineering attributes")
+            return present
 
     def _backup_before_device_metadata(self, marker_raw, receipt_raw, *, extension="device-metadata"):
         """First extension upgrade only: preserve exact closed Static and authority bytes.
@@ -529,6 +546,7 @@ class PersistentCatalogWriteSession:
             include_device_metadata="device_metadata" in names,
             include_organization_retirement="organization_retirements" in names,
             include_unattended_plan="unattended_plan_options" in names,
+            include_device_engineering="device_engineering_attributes" in names,
         )
         digest = hashlib.sha256(snapshot).hexdigest()
         if digest == self.receipt.static_snapshot_sha256:
