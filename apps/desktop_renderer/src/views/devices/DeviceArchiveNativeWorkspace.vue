@@ -222,7 +222,7 @@ async function loadHistory(nextPage = false) {
       previous = [stamp, task]
     }
     historyItems.value = result.items
-    historyMore.value = result.items.length === 20
+    historyMore.value = result.next_cursor !== null && result.next_cursor !== undefined
     historyState.value = 'ready'
   } catch {
     if (!request.signal.aborted && historyRequest === request && key === historyKey.value) {
