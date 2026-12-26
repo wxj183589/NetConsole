@@ -133,7 +133,15 @@ export const fleetPingHistoryAdapter: HistoryV2Adapter = {
 const meshMetric: Record<string, [keyof MeshLinkDetail, string]> = {
   rssi: ['rssi', 'dBm'], cpu: ['local_cpu_percent', '%'], memory: ['local_mem_percent', '%'],
   tx_busy: ['local_tx_busy', '%'], rx_busy: ['local_rx_busy', '%'], noise: ['local_noise_dbm', 'dBm'],
+  rate: ['local_rate_raw', 'Mbps'],
   tx_des_free_cnt: ['local_tx_des_free_cnt', 'count'],
+}
+
+function numericMetricValue(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null
+  if (typeof value !== 'string' || !value.trim()) return null
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : null
 }
 
 export const meshSessionHistoryAdapter: HistoryV2Adapter = {
@@ -183,7 +191,7 @@ export const meshSessionHistoryAdapter: HistoryV2Adapter = {
           const gap = previousMillis === null ? millis - 1 : Math.max(previousMillis, millis - 1)
           result.points.push(point(new Date(gap).toISOString(), metric, null, definition[1], source))
         }
-        result.points.push(point(timestamp, metric, typeof value === 'number' && Number.isFinite(value) ? value : null, definition[1], source, rawRef))
+        result.points.push(point(timestamp, metric, numericMetricValue(value), definition[1], source, rawRef))
       }
       previousMillis = millis
       if (row.event_type || row.monitor_gap_before) result.events.push({
