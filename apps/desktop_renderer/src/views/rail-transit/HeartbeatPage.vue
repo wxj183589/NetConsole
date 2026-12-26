@@ -7,7 +7,8 @@ import { isFeatureEnabled, isFeatureVisible } from '../../features'
 import { applyGroundHeartbeatInventory, getGroundHeartbeat, previewGroundHeartbeatInventory, requestGroundSyslogControl } from '../../api/groundUnattended'
 import { useExternalTerminalLauncher } from '../../composables/useExternalTerminalLauncher'
 import { useDeviceConsoleTab } from '../../composables/useDeviceConsoleTab'
-import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { downloadBackendResource, getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { exportDefinition } from '../../platform/exportActionRegistry'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import {
   getIntegerHeartbeatHistory, getIntegerHeartbeatHistoryRaw, getIntegerHeartbeatHistoryScope, getIntegerHeartbeatReadback, getIntegerHeartbeatStatus,
@@ -76,6 +77,7 @@ const nativeHistoryError = ref('')
 const nativeRawHistory = ref<{ sequence: string; text: string } | null>(null)
 const nativeRawHistorySequence = ref<string | null>(null)
 const nativeRawHistoryError = ref('')
+const nativeRawHistorySaveSequence = ref<string | null>(null)
 const nativeHistoryRange = ref<Date[] | null>([])
 const nativeHistoryHasMore = ref(false)
 const nativeHistoryCursor = ref<IntegerWireId | null>(null)
@@ -229,6 +231,35 @@ async function loadNativeHistoryRaw(item: IntegerHeartbeatHistoryItem): Promise<
   } finally {
     if (nativeRawHistoryRequest === request) nativeRawHistoryRequest = undefined
     if (nativeRawHistorySequence.value === sequence) nativeRawHistorySequence.value = null
+  }
+}
+async function saveNativeHistoryRaw(item: IntegerHeartbeatHistoryItem): Promise<void> {
+  const scope = nativeScope.value, historyScope = nativeHistoryScope.value
+  const sequence = String(item.sequence)
+  const selected = nativeHistory.value.find(row => String(row.sequence) === sequence && row.projection === 'RAW_ONLY')
+  if (!scope || !historyScope || !selected || nativeRawHistory.value?.sequence !== sequence
+    || !isCurrentNativeScope(scope) || nativeRawHistorySaveSequence.value !== null) return
+  nativeRawHistorySaveSequence.value = sequence
+  nativeRawHistoryError.value = ''
+  try {
+    const definition = exportDefinition('rail.heartbeat_history_raw')
+    const result = await downloadBackendResource({
+      apiPath: '/api/v2/integer/heartbeat/history',
+      query: {
+        site_id: String(scope.siteId), launch_id: scope.launchId,
+        prior_launch_id: historyScope.priorLaunchId, run_id: String(historyScope.runId), sequence,
+      },
+      suggestedName: 'heartbeat-' + historyScope.runId + '-' + sequence + '.raw', filters: definition.filters,
+    })
+    if (!isCurrentNativeScope(scope)) return
+    nativeRawHistoryError.value = result.status === 'saved' ? 'Heartbeat 历史 Raw 已保存。'
+      : result.status === 'cancelled' ? '已取消 Heartbeat Raw 保存。'
+        : result.status === 'started' ? '已发起 Heartbeat Raw 保存，尚未确认完成。'
+          : result.error || 'Heartbeat Raw 保存未完成。'
+  } catch {
+    if (isCurrentNativeScope(scope)) nativeRawHistoryError.value = 'Heartbeat Raw 保存失败，可重试。'
+  } finally {
+    if (nativeRawHistorySaveSequence.value === sequence) nativeRawHistorySaveSequence.value = null
   }
 }
 async function readNativeFacts(scope: IntegerHeartbeatScope, request: AbortController): Promise<void> {
@@ -623,6 +654,7 @@ const metrics = computed(() => {
             <template v-else><td colspan="5">
               <span>已保留原始证据，暂无可显示事实</span>
               <el-button size="small" :loading="nativeRawHistorySequence === String(item.sequence)" :disabled="nativeRawHistorySequence !== null" @click="loadNativeHistoryRaw(item)">查看 Raw</el-button>
+                <el-button v-if="nativeRawHistory?.sequence === String(item.sequence)" size="small" :loading="nativeRawHistorySaveSequence === String(item.sequence)" :disabled="nativeRawHistorySaveSequence !== null" @click="saveNativeHistoryRaw(item)">保存 Raw</el-button>
               <pre v-if="nativeRawHistory?.sequence === String(item.sequence)" class="native-heartbeat-raw" :data-testid="`heartbeat-raw-${item.sequence}`">{{ nativeRawHistory.text }}</pre>
             </td></template>
           </tr></tbody>

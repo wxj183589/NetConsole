@@ -75,6 +75,14 @@ const CUSTOM_PRESELECTED_EXPORTS = [
   },
 ] as const
 
+const IMMEDIATE_EXISTING_FILE_DOWNLOADS = [
+  {
+    file: 'views/rail-transit/HeartbeatPage.vue',
+    action: 'rail.heartbeat_history_raw' as UserSelectedExportAction,
+    reason: '用户先显式查看已存在的 RAW_ONLY 证据，再通过 Main Save As 保存精确历史 Raw，不创建导出任务。',
+  },
+] as const
+
 const IMPORT_ENTRIES = [
   ['views/file-management/FileWorkspacePanel.vue', 'upload'],
   ['views/devices/DeviceManagementView.vue', 'onImportFileChange'],
@@ -164,6 +172,14 @@ describe('visible import/export entry audit', () => {
     // Retain the registered action for existing PDF tasks and artifacts.
     auditedActions.add('devices.template_xlsx') // Existing in-memory template response, no export task.
     expect(registeredActions.delete('rail.ap_design_pdf')).toBe(true)
+    for (const item of IMMEDIATE_EXISTING_FILE_DOWNLOADS) {
+      expect(item.reason.length).toBeGreaterThan(20)
+      expect(registeredActions.delete(item.action)).toBe(true)
+      const source = readSource(item.file)
+      expect(source).toContain(`exportDefinition('${item.action}')`)
+      expect(source).toContain('downloadBackendResource({')
+      expect(source).not.toContain('submitExportAfterDestinationSelected')
+    }
     expect(auditedActions).toEqual(registeredActions)
     expect(readSource('views/rail-transit/RailApDesignView.vue')).not.toContain('startRailDesignPdfExport')
     expect(auditedApiCalls.size).toBeGreaterThan(20)

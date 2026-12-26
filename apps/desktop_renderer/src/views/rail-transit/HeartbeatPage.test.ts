@@ -12,6 +12,7 @@ import OverviewPage from './OverviewPage.vue'
 const api = vi.hoisted(() => ({ heartbeat: vi.fn(), timeline: vi.fn(), syslog: vi.fn() }))
 const nativeApi = vi.hoisted(() => ({ devices: vi.fn(), device: vi.fn(), status: vi.fn(), start: vi.fn(), stop: vi.fn(), readback: vi.fn(), historyScope: vi.fn(), history: vi.fn(), historyRaw: vi.fn() }))
 const runtime = vi.hoisted(() => ({ config: {} as { integerPersistentReadOnly?: { siteId: string; launchId: string } }, listener: undefined as (() => void) | undefined }))
+const fileDownload = vi.hoisted(() => ({ download: vi.fn() }))
 const injected = vi.hoisted(() => ({ current: {} as Record<string, unknown> }))
 vi.mock('../../api/groundUnattended', () => ({ getGroundHeartbeat: api.heartbeat, listGroundTimeline: api.timeline, requestGroundSyslogControl: api.syslog }))
 vi.mock('../../api/v2IntegerHeartbeat', () => ({
@@ -30,6 +31,7 @@ vi.mock('../../api/v2IntegerCatalog', async original => ({
 }))
 vi.mock('../../platform/runtime', () => ({
   getRuntimeConfig: () => runtime.config,
+  downloadBackendResource: fileDownload.download,
   onPlatformRuntimeStatusChanged: (listener: () => void) => { runtime.listener = listener; return () => { if (runtime.listener === listener) runtime.listener = undefined } },
 }))
 vi.mock('./useGroundUnattended', () => ({ useGroundContext: () => injected.current }))
@@ -252,6 +254,15 @@ describe('persisted heartbeat UI', () => {
       await replay.trigger('click'); await flushPromises()
       expect(nativeApi.historyRaw).toHaveBeenCalledWith(scope, historyScope.prior_launch_id, historyScope.run_id, item, expect.any(AbortSignal))
       expect(wrapper.get('[data-testid="heartbeat-raw-1"]').text()).toContain('raw output')
+      fileDownload.download.mockResolvedValue({ status: 'saved', filePath: 'heartbeat-8-1.raw' })
+      const save = wrapper.findAll('button').find(button => button.text() === '保存 Raw')!
+      await save.trigger('click'); await flushPromises()
+      expect(fileDownload.download).toHaveBeenCalledWith(expect.objectContaining({
+        apiPath: '/api/v2/integer/heartbeat/history',
+        query: { site_id: '41', launch_id: scope.launchId, prior_launch_id: historyScope.prior_launch_id, run_id: '8', sequence: '1' },
+        suggestedName: 'heartbeat-8-1.raw',
+      }))
+      expect(wrapper.get('el-alert-stub').attributes('title')).toBe('Heartbeat 历史 Raw 已保存。')
     } finally { wrapper.unmount() }
   })
 

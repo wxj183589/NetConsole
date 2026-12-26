@@ -245,6 +245,14 @@ export class BackendDownloadManager {
               ||response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!==(route==='v2_persisted_task_raw'?'application/octet-stream':'text/plain'))
             throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','Raw 原始证据摘要、长度或格式未确认。')
         }
+        if(route==='v2_heartbeat_history_raw'){
+          const receipt=response.headers.get('x-netconsole-raw-receipt-sha256')
+          nativePayloadSha=response.headers.get('x-netconsole-raw-payload-sha256')??undefined
+          if(response.headers.get('cache-control')!=='no-store'||exactSize===undefined||exactSize<1||exactSize>4*1024*1024
+              ||!receipt||!(/^[a-f0-9]{64}$/).test(receipt)||!nativePayloadSha||!(/^[a-f0-9]{64}$/).test(nativePayloadSha)
+              ||response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!=='application/octet-stream')
+            throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','Heartbeat Raw 收据、摘要、长度或格式未确认。')
+        }
         if(route==='v2_device_import_template'&&(!response.headers.has('content-length')||exactSize===undefined||exactSize>65536
           ||response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!=='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'))
           throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','设备模板长度或格式未核实。')
@@ -568,6 +576,7 @@ function downloadRouteCategory(apiPath: string): string {
   if (apiPath.startsWith('/api/rail-transit/mesh-analysis/')) return 'mesh_analysis'
   if (/^\/api\/v2\/integer\/tasks\/history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)) return 'v2_persisted_task_raw'
   if (/^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)) return 'v2_collection_raw'
+  if (apiPath === '/api/v2/integer/heartbeat/history') return 'v2_heartbeat_history_raw'
   if (/^\/api\/v2\/integer\/history-index\/(?:mr|ac)-mesh\/[1-9][0-9]{0,18}\/result\/raw$/.test(apiPath)) return 'v2_mesh_result_raw'
   if (apiPath === '/api/v2/integer/catalog/trackside-ap/export') return 'v2_trackside_ap'
   if (apiPath === '/api/v2/integer/catalog/fit-ap-inventory/export' || apiPath === '/api/v2/integer/catalog/ac-fit-ap-resources/export') return 'v2_fit_ap_inventory'

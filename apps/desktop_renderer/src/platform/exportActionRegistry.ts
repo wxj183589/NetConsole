@@ -54,6 +54,11 @@ export const userSelectedExportDefinitions = {
     artifactExtensions: ['json'], artifactMediaTypes: ['application/json'],
   },
   'rail.ground_archive_syslog': zipDefinition('rail', '原始 Syslog'),
+  'rail.heartbeat_history_raw': {
+    module: 'rail', label: 'Heartbeat 历史 Raw',
+    filters: [{ name: 'Raw 文件', extensions: ['raw'] }],
+    artifactExtensions: ['raw'], artifactMediaTypes: ['application/octet-stream'],
+  },
   'rail.ground_history_json': {
     module: 'rail', label: '地面无人值守历史',
     filters: [{ name: 'JSON 文件', extensions: ['json'] }],
