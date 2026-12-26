@@ -156,6 +156,51 @@ def test_recovery_matches_owner_address_and_terminal_receipt(parent_site):
     assert read_parent_children(restarted, parent.parent_task_id)[0].latest_attempt.fact_count == 1
 
 
+def test_raw_only_child_closes_parent_as_partial_after_restart(parent_site):
+    integer_site, device_id, address_id = parent_site
+    scope = capture_frozen_static_scope(integer_site)
+    view = _ReadOnlySite(integer_site.directory, integer_site.site_id, Event())
+    parent = create_parent_journal(
+        view, operation="TRACKSIDE_AP_UPDATE_ALL", idempotency_key="b" * 32, scope=scope,
+        children=[ParentChildIdentity("SWITCH_LLDP", device_id, device_id, None, address_id, "PRIMARY")],
+    )
+    child, = read_parent_children(view, parent.parent_task_id)
+    admitted = admit_parent_child_attempt(
+        view, parent.parent_task_id, child.child_ref, expected_revision=0, source_id=2, generation_id=3,
+        admitted_at_ns=10, started_at_ns=11,
+    )
+    owner = admitted.admission
+    transition_collection_task(view, owner, expected="ADMITTED", state="DISPATCH_CLAIMED")
+    transition_collection_task(view, owner, expected="DISPATCH_CLAIMED", state="RUNNING")
+    digest = "a" * 64
+    finish_collection_task(
+        view, owner, outcome="RAW_ONLY", raw_receipt_sha256=digest,
+        raw_file_id="b" * 32, receipt_file_id="c" * 32,
+        raw_locator="switch_lldp/session-1/1.raw", observed_at_ns=12,
+    )
+
+    restarted = _ReadOnlySite(integer_site.directory, integer_site.site_id, Event())
+    recovered_parent = read_parent_journal(restarted, parent.parent_task_id)
+    recovered_child, = read_parent_children(restarted, parent.parent_task_id)
+    assert recovered_parent.aggregate_state == "RUNNING"
+    assert recovered_child.latest_attempt.state == "RUNNING"
+    finished = finish_child_attempt(
+        restarted, parent.parent_task_id, child.child_ref, admitted.attempt_number,
+        expected_revision=recovered_parent.revision, outcome="RAW_ONLY", fact_count=None,
+        raw_receipt_sha256=digest,
+        receipt_refs=({"kind": "raw_receipt", "id": "c" * 32, "sha256": digest},),
+        completed_at_ns=13,
+    )
+
+    assert finished.aggregate_state == "PARTIAL"
+    assert finished.revision == recovered_parent.revision + 1
+    assert read_parent_children(restarted, parent.parent_task_id)[0].latest_attempt.state == "RAW_ONLY"
+    assert read_unfinished_parent_journals_page(restarted) == ()
+    with closing(sqlite3.connect(integer_site.directory / "tasks.sqlite3")) as db:
+        assert db.execute("SELECT state FROM tasks WHERE task_id=?", (parent.parent_task_id,)).fetchone() == ("FAILED",)
+        assert db.execute("SELECT state FROM tasks WHERE task_id=?", (owner.task_id,)).fetchone() == ("RAW_ONLY",)
+
+
 def test_atomic_parent_child_admission_persists_exact_owner_and_revision(parent_site):
     integer_site, device_id, address_id = parent_site
     scope = capture_frozen_static_scope(integer_site)

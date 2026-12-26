@@ -425,7 +425,7 @@ def finish_pending_child(
             "SELECT state FROM parent_child_journals WHERE parent_task_id=? ORDER BY child_ref",
             (parent_task_id,),
         ).fetchall()
-        if states and all(item[0] in {"OBSERVED", "FAILED", "CANCELLED"} for item in states):
+        if states and all(item[0] in {"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED"} for item in states):
             values = {item[0] for item in states}
             aggregate = (
                 "SUCCEEDED" if values == {"OBSERVED"}
@@ -741,7 +741,7 @@ def finish_child_attempt(
         states = db.execute(
             "SELECT state FROM parent_child_journals WHERE parent_task_id=? ORDER BY child_ref", (parent_task_id,),
         ).fetchall()
-        if states and all(item[0] in {"OBSERVED", "FAILED", "CANCELLED"} for item in states):
+        if states and all(item[0] in {"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED"} for item in states):
             values = {item[0] for item in states}
             aggregate = "SUCCEEDED" if values == {"OBSERVED"} else "CANCELLED" if values == {"CANCELLED"} else "FAILED" if values == {"FAILED"} else "PARTIAL"
             task_state = {"SUCCEEDED": "COMPLETED", "PARTIAL": "FAILED", "FAILED": "FAILED", "CANCELLED": "CANCELLED"}[aggregate]
@@ -825,7 +825,7 @@ def resolve_child_drain(
             (parent_task_id, child_ref, attempt_number),
         )
         states = db.execute("SELECT state FROM parent_child_journals WHERE parent_task_id=?", (parent_task_id,)).fetchall()
-        if states and all(item[0] in {"OBSERVED", "FAILED", "CANCELLED"} for item in states):
+        if states and all(item[0] in {"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED"} for item in states):
             values = {item[0] for item in states}
             aggregate = "SUCCEEDED" if values == {"OBSERVED"} else "CANCELLED" if values == {"CANCELLED"} else "FAILED" if values == {"FAILED"} else "PARTIAL"
             task_state = {"SUCCEEDED": "COMPLETED", "PARTIAL": "FAILED", "FAILED": "FAILED", "CANCELLED": "CANCELLED"}[aggregate]
