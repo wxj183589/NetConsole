@@ -1,0 +1,303 @@
+from types import SimpleNamespace
+
+import pytest
+
+from netconsole.backend.v2_catalog_switch_parent_child_adapter import (
+    CatalogSwitchParentChildAdapter, ParentChildEvidence, PreparedSwitchChild,
+)
+from netconsole.backend.v2_product_runtime_switch_lldp import ProductRuntimeSwitchLldpCoordinator
+from netconsole.backend.v2_product_runtime_switch_ports import ProductRuntimeSwitchPortCoordinator
+from netconsole.backend.v2_catalog_switch_collection_service import CatalogSwitchCollectionService
+from netconsole.backend import v2_product_runtime_admission as runtime_admission
+from netconsole.backend import v2_product_switch_lldp_approval as switch_lldp_owner
+from netconsole.backend import v2_product_switch_ports_approval as switch_port_owner
+from netconsole.application.rail_transit import v2_persistent_switch_lldp as switch_lldp_raw
+from netconsole.application.rail_transit import v2_persistent_switch_port_capture as switch_port_raw
+from netconsole.application.rail_transit import v2_persistent_switch_ports as switch_port_protocol
+from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
+from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
+from test_v2_product_runtime_optical import ordinary  # noqa: F401
+
+
+class _Owner:
+    def __init__(self, operation, device_id=21, address_id=31):
+        self._admission = SimpleNamespace(
+            task_id=101, session_id=102, operation=operation, source_id=3, generation_id=4,
+            device_id=device_id, address_id=address_id, role="PRIMARY",
+        )
+        self.pending = SimpleNamespace(scope={"switch_id": str(device_id)})
+
+    def _drain_admission(self):
+        return self._admission
+
+
+class _Coordinator:
+    def __init__(self, operation):
+        self.operation = operation
+        self._admission = object()
+        self.owner = _Owner(operation)
+        self.prepared = None
+        self.provided = None
+        self.cancelled = None
+
+    def prepare_parent_child_target(self, **kwargs):
+        admission = kwargs["admit"](3, 4)
+        assert admission.child_ref == kwargs["child_ref"]
+        self.prepared = SimpleNamespace(
+            request_id=kwargs["request_id"], owner=self.owner, device_id=21, address_id=31,
+        )
+        return self.prepared
+
+    def provide(self, *args):
+        self.provided = args
+
+    def cancel_exact_task(self, scheduler, task_id, session_id):
+        self.cancelled = (scheduler, task_id, session_id)
+        return {"drain": "DRAINED"}
+
+
+class _Service:
+    def __init__(self):
+        self.scheduler = object()
+        self.owners = {name: _Coordinator(name) for name in ("SWITCH_LLDP", "SWITCH_PORT_INVENTORY")}
+        self.runs = []
+
+    def _owner(self, operation):
+        return self.owners[operation]
+
+    def run(self, *args):
+        self.runs.append(args)
+
+
+class _Admission:
+    child_ref = "c" * 64
+    admission = SimpleNamespace(
+        task_id=101, session_id=102, operation="SWITCH_LLDP", source_id=3, generation_id=4,
+        device_id=21, address_id=31, role="PRIMARY",
+    )
+
+
+def test_prepare_keeps_atomic_admission_and_exact_owner_identity():
+    service = _Service()
+    adapter = CatalogSwitchParentChildAdapter(service)
+    calls = []
+    prepared = adapter.prepare_parent_child_target(
+        parent_task_id=9, child_ref="c" * 64, scope=object(),
+        identity=SimpleNamespace(child_kind="SWITCH_LLDP"), request_id="a" * 32,
+        admit=lambda source, generation: calls.append((source, generation)) or _Admission(),
+    )
+    assert calls == [(3, 4)]
+    assert type(prepared) is PreparedSwitchChild
+    assert (prepared.parent_task_id, prepared.child_ref, prepared.operation) == (9, "c" * 64, "SWITCH_LLDP")
+
+
+def test_dispatch_uses_exact_saved_credential_and_original_switch_owner(monkeypatch):
+    service = _Service()
+    adapter = CatalogSwitchParentChildAdapter(service)
+    prepared = adapter.prepare_parent_child_target(
+        parent_task_id=9, child_ref="c" * 64, scope=object(),
+        identity=SimpleNamespace(child_kind="SWITCH_LLDP"), request_id="a" * 32,
+        admit=lambda source, generation: _Admission(),
+    )
+
+    class _Credentials:
+        def __init__(self, runtime):
+            assert runtime is service.owners["SWITCH_LLDP"]._admission
+
+        def status(self, device, address):
+            assert (device, address) == (21, 31)
+            return {"configured": True, "unreadable": False, "role": "PRIMARY", "scope_key": "scope"}
+
+        def resolve(self, device, address, *, expected_scope):
+            assert expected_scope == "scope"
+            return SimpleNamespace(port=22, username="u", password="p")
+
+    monkeypatch.setattr(
+        "netconsole.backend.v2_catalog_switch_parent_child_adapter.ProductSshCredentialStore", _Credentials,
+    )
+    evidence = ParentChildEvidence(101, 102, "SWITCH_LLDP", 3, 4, 21, 31, "PRIMARY", "OBSERVED", 1, "d" * 64, ())
+    monkeypatch.setattr(adapter, "read_parent_child", lambda task, session: evidence)
+    assert adapter.dispatch_parent_child(prepared) == evidence
+    assert service.owners["SWITCH_LLDP"].provided[1:] == ({"switch_id": "21"}, 22, "u", "p")
+    assert service.runs == [("SWITCH_LLDP", 21, 31, "a" * 32)]
+    with pytest.raises(PermissionError, match="identity changed"):
+        adapter.dispatch_parent_child(PreparedSwitchChild(
+            9, "c" * 64, "SWITCH_LLDP", "b" * 32, 21, 31, prepared.coordinator, prepared.owner,
+        ))
+
+
+def test_cancel_requires_exact_prepared_task_and_confirms_native_drain():
+    service = _Service()
+    adapter = CatalogSwitchParentChildAdapter(service)
+    adapter.prepare_parent_child_target(
+        parent_task_id=9, child_ref="c" * 64, scope=object(),
+        identity=SimpleNamespace(child_kind="SWITCH_LLDP"), request_id="a" * 32,
+        admit=lambda source, generation: _Admission(),
+    )
+    assert adapter.cancel_parent_child(101, 102) is True
+    assert service.owners["SWITCH_LLDP"].cancelled == (service.scheduler, 101, 102)
+    assert adapter.cancel_parent_child(999, 1000) is False
+
+
+@pytest.mark.parametrize(
+    ("operation", "coordinator_type"),
+    [("SWITCH_LLDP", ProductRuntimeSwitchLldpCoordinator),
+     ("SWITCH_PORT_INVENTORY", ProductRuntimeSwitchPortCoordinator)],
+)
+def test_runtime_switch_coordinator_preparation_binds_parent_admission(ordinary, operation, coordinator_type):  # noqa: F811
+    f = ordinary
+    device = f.site.register_device(f"parent {operation}", kind="switch")
+    address = f.site.register_management_address(device, "BACKUP", "192.0.2.199")
+    write_device_metadata(f.site, device, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
+    budget = ResourceBudget()
+    coordinator = coordinator_type(f.runtime, operation, budget=budget, sample=lambda: ResourceSample(0))
+    scope = SimpleNamespace(
+        site_id=str(f.site.site_id), address_role="BACKUP",
+        targets=(SimpleNamespace(
+            device_id=str(device), kind="switch",
+            ready=True,
+            addresses=(SimpleNamespace(address_id=str(address), role="BACKUP", address="192.0.2.199"),),
+        ),),
+    )
+    identity = SimpleNamespace(
+        child_kind=operation, scope_target_id=device, target_id=device, address_id=address, address_role="BACKUP",
+    )
+
+    def admit(source_id, generation_id):
+        from netconsole.repositories.v2_persistent_collection_tasks import admit_collection_task
+        with f.runtime.hold_site() as (site, _, __):
+            native = admit_collection_task(
+                site, operation=operation, session_id=None, source_id=source_id, generation_id=generation_id,
+                device_id=device, address_id=address, role="BACKUP",
+            )
+        return SimpleNamespace(child_ref="e" * 64, admission=native)
+
+    service = _Service()
+    service.owners[operation] = coordinator
+    adapter = CatalogSwitchParentChildAdapter(service)
+    prepared = adapter.prepare_parent_child_target(
+        parent_task_id=5, child_ref="e" * 64, scope=scope, identity=identity, request_id="f" * 32, admit=admit,
+    )
+    assert prepared.owner._drain_admission().operation == operation
+    evidence = adapter.cancel_unstarted_parent_child(
+        prepared.owner._drain_admission().task_id, prepared.owner._drain_admission().session_id,
+    )
+    assert evidence.outcome == "CANCELLED"
+    assert (evidence.operation, evidence.device_id, evidence.address_id, evidence.role) == (operation, device, address, "BACKUP")
+
+
+@pytest.mark.parametrize(
+    ("operation", "coordinator_type"),
+    [("SWITCH_LLDP", ProductRuntimeSwitchLldpCoordinator),
+     ("SWITCH_PORT_INVENTORY", ProductRuntimeSwitchPortCoordinator)],
+)
+def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(ordinary, monkeypatch, operation, coordinator_type):  # noqa: F811
+    from contextlib import contextmanager
+    from threading import Event
+
+    from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+
+    f = ordinary
+    device = f.site.register_device(f"parent dispatch {operation}", kind="switch")
+    address = f.site.register_management_address(device, "PRIMARY", "192.0.2.198")
+    write_device_metadata(f.site, device, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
+    for module in (switch_lldp_raw, switch_lldp_owner, switch_port_raw, switch_port_owner):
+        if hasattr(module, "pin_persistent_windows_root"):
+            monkeypatch.setattr(module, "pin_persistent_windows_root", runtime_admission.pin_persistent_windows_root)
+        if hasattr(module, "_reserve_persistent_v2_collector"):
+            monkeypatch.setattr(module, "_reserve_persistent_v2_collector", runtime_admission._reserve_persistent_v2_collector)
+    monkeypatch.setattr(switch_lldp_raw, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.setattr(switch_port_raw, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.setattr(switch_port_protocol, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    for module in (switch_lldp_raw, switch_port_raw):
+        original = module._publish_approved_empty_pair
+        monkeypatch.setattr(
+            module, "_publish_approved_empty_pair",
+            lambda *args, _original=original, **kwargs: _original(
+                *args, **kwargs, write_and_flush=lambda path, data: path.write_bytes(data),
+            ),
+        )
+
+    from test_v2_persistent_switch_lldp import _END, _HEADER, _ROW
+    from test_v2_persistent_switch_ports import _INTERFACE, _LLDP, _OPTICAL
+    if operation == "SWITCH_LLDP":
+        payload = _HEADER + _ROW + _END
+        commands = None
+        owner_module = switch_lldp_owner
+    else:
+        payload = None
+        commands = dict(zip(switch_port_protocol._COMMANDS, (_INTERFACE, _LLDP, _OPTICAL), strict=True))
+        owner_module = switch_port_owner
+
+    class _Host:
+        host = "192.0.2.198"
+
+        def send_command_timing(self, command, **kwargs):
+            return payload.decode() if commands is None else commands[command]
+
+    @contextmanager
+    def session(slot, *, credential_provider, **kwargs):
+        assert slot.approved_address == _Host.host
+        yield _Host()
+
+    monkeypatch.setattr(owner_module, "open_native_switch_ssh_session", session)
+
+    class _Credentials:
+        def __init__(self, runtime):
+            assert runtime is f.runtime
+
+        def status(self, selected_device, selected_address):
+            assert (selected_device, selected_address) == (device, address)
+            return {"configured": True, "unreadable": False, "role": "PRIMARY", "scope_key": "verified"}
+
+        def resolve(self, selected_device, selected_address, *, expected_scope):
+            assert expected_scope == "verified"
+            return SimpleNamespace(port=22, username="fixture", password="synthetic")
+
+    monkeypatch.setattr(
+        "netconsole.backend.v2_catalog_switch_parent_child_adapter.ProductSshCredentialStore", _Credentials,
+    )
+    budget = ResourceBudget()
+    coordinator = coordinator_type(f.runtime, operation, budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
+    scope = SimpleNamespace(
+        site_id=str(f.site.site_id), address_role="PRIMARY",
+        targets=(SimpleNamespace(
+            device_id=str(device), kind="switch",
+            ready=True,
+            addresses=(SimpleNamespace(address_id=str(address), role="PRIMARY", address=_Host.host),),
+        ),),
+    )
+    identity = SimpleNamespace(
+        child_kind=operation, scope_target_id=device, target_id=device, address_id=address, address_role="PRIMARY",
+    )
+    token = "9" * 32
+    child_ref = "8" * 64
+
+    def admit(source_id, generation_id):
+        from netconsole.repositories.v2_persistent_collection_tasks import admit_collection_task
+        with f.runtime.hold_site() as (site, _, __):
+            native = admit_collection_task(
+                site, operation=operation, session_id=None, source_id=source_id, generation_id=generation_id,
+                device_id=device, address_id=address, role="PRIMARY",
+            )
+        return SimpleNamespace(child_ref=child_ref, admission=native)
+
+    with open_catalog_collection_scheduler() as scheduler:
+        view = _ReadOnlySite(f.site.directory, f.site.site_id, Event(), domains=("static",))
+        service = CatalogSwitchCollectionService(
+            view, scheduler,
+            lldp_owner=coordinator if operation == "SWITCH_LLDP" else None,
+            port_owner=coordinator if operation == "SWITCH_PORT_INVENTORY" else None,
+        )
+        adapter = CatalogSwitchParentChildAdapter(service)
+        prepared = adapter.prepare_parent_child_target(
+            parent_task_id=7, child_ref=child_ref, scope=scope, identity=identity, request_id=token, admit=admit,
+        )
+        evidence = adapter.dispatch_parent_child(prepared)
+        assert (evidence.operation, evidence.device_id, evidence.address_id, evidence.role, evidence.outcome) == (
+            operation, device, address, "PRIMARY", "OBSERVED",
+        )
+        assert evidence.raw_receipt_sha256 and {item["kind"] for item in evidence.receipt_refs} == {"raw_payload", "raw_receipt"}
