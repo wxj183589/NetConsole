@@ -387,7 +387,7 @@ def test_enrolled_heartbeat_export_checks_other_role_within_selected_run(
     bound = CollectionHistoryItem(101, 202, 19, "HEARTBEAT", 3, 4, 17, 13, "PRIMARY", _OBSERVED,
                                   "OBSERVED", 1, sha256(receipt).hexdigest(), "b"*32, "c"*32,
                                   "heartbeat/run-111/222.raw")
-    terminal = CollectionTaskStatus(101, 202, "HEARTBEAT", "COMPLETED", "OBSERVED", 1, _OBSERVED)
+    terminal = CollectionTaskStatus(101, 202, "HEARTBEAT", "COMPLETED", "OBSERVED", 1, _OBSERVED, bound.raw_receipt_sha256)
 
     @contextmanager
     def held(_runtime, *, exclusive=False):
