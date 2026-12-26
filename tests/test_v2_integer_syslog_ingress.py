@@ -174,6 +174,46 @@ def test_dual_listener_routes_udp_octet_counted_tcp_and_lf_tcp_through_one_hando
     assert ingress.udp_address is None
 
 
+def test_dual_listener_same_port_rebinds_after_repeated_start_stop() -> None:
+    ingress = IntegerSyslogIngress(
+        site_id=SITE_ID, run_id=RUN_ID, durable=MemoryIntegerRaw(), publish=lambda *_: None,
+    )
+    for _ in range(32):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_probe, socket.socket(
+                socket.AF_INET, socket.SOCK_STREAM,
+            ) as tcp_probe:
+                udp_probe.bind(("127.0.0.1", 0))
+                port = int(udp_probe.getsockname()[1])
+                tcp_probe.bind(("127.0.0.1", port))
+                break
+        except OSError:
+            continue
+    else:
+        raise OSError("unable to reserve a dual-protocol loopback port")
+
+    first = ingress.start(port=port)
+    assert ingress.tcp_address == ingress.udp_address == first == ("127.0.0.1", port)
+    with pytest.raises(RuntimeError, match="already running"):
+        ingress.start(port=port)
+    assert ingress.stop()
+
+    # Prove both protocol sockets were actually released before asking the same
+    # owner to bind that exact port again. This catches leaked native handles on
+    # Windows without relying on process exit or an ephemeral replacement port.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp, socket.socket(
+        socket.AF_INET, socket.SOCK_DGRAM,
+    ) as udp:
+        tcp.bind(("127.0.0.1", port))
+        udp.bind(("127.0.0.1", port))
+
+    second = ingress.start(port=port)
+    assert ingress.tcp_address == ingress.udp_address == second == ("127.0.0.1", port)
+    assert ingress.stop()
+    assert ingress.stop()
+    assert ingress.tcp_address is None and ingress.udp_address is None
+
+
 @pytest.mark.parametrize("partial_at_stop", [b"", b"unfinished line"])
 def test_stop_closes_an_owned_tcp_handler_within_the_bound(partial_at_stop) -> None:
     durable = MemoryIntegerRaw()
