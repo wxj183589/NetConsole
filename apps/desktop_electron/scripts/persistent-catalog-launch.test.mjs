@@ -960,6 +960,7 @@ import {createInterface} from 'node:readline'
 const input=createInterface({input:process.stdin})
 const emit=value=>process.stdout.write(JSON.stringify(value)+'\\n')
 let initial,server,pending,terminal,opticalGroup,uncertainUpgrade=false,count=0
+let acBatchStarts=0
 input.on('line',line=>{
  const msg=JSON.parse(line)
  if(!initial){
@@ -1058,10 +1059,12 @@ input.on('line',line=>{
    if(!valid||msg.targets[0].address!=='192.0.2.199')emit({event:msg.command,request_id:msg.request_id,status:valid?'accepted':'failed'})
  }else if(msg.command==='start-ac-resource-batch'){
    const valid=msg.site_id==='8'&&msg.launch_id===initial.launch_id&&msg.targets.length===1
-     &&msg.targets[0].ac_id==='3'&&msg.targets[0].address_id==='6'&&msg.targets[0].role==='PRIMARY'
+     &&/^[1-9][0-9]*$/.test(msg.targets[0].ac_id)&&/^[1-9][0-9]*$/.test(msg.targets[0].address_id)
+     &&msg.targets.every(t=>Object.keys(t).sort().join(',')==='ac_id,address,address_id,role')
      &&Object.keys(msg.targets[0]).sort().join(',')==='ac_id,address,address_id,role'
      &&Object.keys(msg).sort().join(',')==='command,launch_id,request_id,site_id,targets'
-   emit({event:'ac-resource-batch-start',request_id:msg.request_id,status:valid?'accepted':'failed'})
+   acBatchStarts++
+   emit({event:'ac-resource-batch-start',request_id:msg.request_id,status:valid?(acBatchStarts===2?'unconfirmed':'accepted'):'failed'})
  }else if(msg.command==='start-mesh-cycle'){
    const targetList=msg.targets??[msg.target]
    const valid=['command,launch_id,operation,period_seconds,request_id,site_id,target','command,launch_id,operation,period_seconds,request_id,site_id,targets'].includes(Object.keys(msg).sort().join(','))
@@ -1178,6 +1181,8 @@ input.on('line',line=>{
 
     const acResourceBatch=await owned.startAcResourceBatch([{ac_id:'3',address_id:'6',role:'PRIMARY',address:'192.0.2.1'}])
     assert.equal(acResourceBatch.status,'accepted');assert.match(acResourceBatch.batchId,/^[0-9a-f]{32}$/)
+    const uncertainAcResourceBatch=await owned.startAcResourceBatch([{ac_id:'4',address_id:'7',role:'PRIMARY',address:'192.0.2.2'}])
+    assert.equal(uncertainAcResourceBatch.status,'unconfirmed');assert.match(uncertainAcResourceBatch.batchId,/^[0-9a-f]{32}$/)
 
     assert.equal(await owned.prepareRuntimeCollection('fit-ap','999','6'),'failed')
     const optical=await owned.prepareRuntimeCollection('fit-ap','9','6')
