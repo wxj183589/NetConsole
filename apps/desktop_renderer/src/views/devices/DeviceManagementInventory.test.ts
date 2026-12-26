@@ -40,8 +40,8 @@ const page = (items = [device], cursor: string | null = highId) => ({
 const orgPage = { site_id: 8, launch_id: launch, has_more: false, next_cursor: null,
   items: [{ org_id: 1, parent_org_id: null, kind: 'line', name: 'Line' }, { org_id: 2, parent_org_id: 1, kind: 'station', name: 'Station' }] }
 
-function open(copyMenu = false) {
-  return mount(DeviceManagementInventory, { props: params, global: {
+function open(copyMenu = false, organizationRenameEnabled = false) {
+  return mount(DeviceManagementInventory, { props: { ...params, organizationRenameEnabled }, global: {
     provide: { [routerKey]: { push: m.routePush } },
     directives: { loading: () => undefined },
     stubs: {
