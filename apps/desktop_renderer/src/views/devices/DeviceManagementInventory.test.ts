@@ -341,6 +341,46 @@ describe('mature persistent inventory', () => {
     wrapper.unmount()
   })
 
+  it('keeps the new address collection busy when the previous address response arrives late', async () => {
+    m.runtime.mockReturnValue({ hostType:'electron', integerPersistentReadOnly:{ siteId:'8', launchId:launch },
+      v2NativeCollectionScopes: [
+        { operation: 'fit-ap', deviceId: highId, addressId: '3' },
+        { operation: 'fit-ap', deviceId: highId, addressId: '4' },
+      ] })
+    m.nativeCollect.mockReset()
+    m.optical.mockResolvedValue({ site_id: '8', launch_id: launch, fit_ap_id: highId, address_id: '3', next_cursor: null, items: [] })
+    let finishPrimary!: (value: { status: 'observed' }) => void
+    let finishBackup!: (value: { status: 'observed' }) => void
+    m.nativeCollect.mockImplementation(({ addressId }: { addressId: string }) => new Promise(resolve => {
+      if (addressId === '3') finishPrimary = resolve
+      else finishBackup = resolve
+    }))
+    const fixture = await m.detail('8', highId, {})
+    m.detail.mockClear().mockResolvedValue({ ...fixture, device: { ...device, kind: 'fit_ap' }, controller_id: 7, controller_name: 'Verified AC' })
+    m.list.mockResolvedValue(page([{ ...device, kind: 'fit_ap' }], null))
+    const wrapper = open(); await flushPromises()
+    try {
+      await clickText(wrapper, '详情'); await flushPromises()
+      await clickText(wrapper, '主 · 192.0.2.1'); await flushPromises()
+      await clickText(wrapper, '采集一次光衰'); await flushPromises()
+      expect(m.nativeCollect).toHaveBeenCalledExactlyOnceWith({ operation: 'fit-ap', deviceId: highId, addressId: '3' })
+
+      await clickText(wrapper, '备 · 198.51.100.8'); await flushPromises()
+      await clickText(wrapper, '采集一次光衰'); await flushPromises()
+      expect(m.nativeCollect).toHaveBeenCalledTimes(2)
+      expect(m.nativeCollect.mock.lastCall?.[0]).toEqual({ operation: 'fit-ap', deviceId: highId, addressId: '4' })
+
+      finishPrimary({ status: 'observed' }); await flushPromises()
+      expect(wrapper.get('[aria-label="当前 AP 光功率"]').text()).toContain('正在执行已批准的光衰采集')
+      expect(wrapper.findAll('button').some(button => button.text() === '采集一次光衰')).toBe(false)
+
+      finishBackup({ status: 'observed' }); await flushPromises()
+      expect(wrapper.get('[aria-label="当前 AP 光功率"]').text()).toContain('本次光衰已发布')
+    } finally {
+      finishPrimary?.({ status: 'observed' }); finishBackup?.({ status: 'observed' }); wrapper.unmount()
+    }
+  })
+
   it('opens exact linked FIT-AP and AC details outside the current inventory page, then returns without guessing identities', async () => {
     const ac = { ...device, name: 'Controller', kind: 'ac' }
     const apId = '9007199254740995'

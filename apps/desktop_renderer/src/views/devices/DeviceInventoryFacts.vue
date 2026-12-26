@@ -29,9 +29,10 @@ const kind = computed(() => props.detail.device.kind)
 const next = computed(() => lldp.value?.next_cursor ?? optical.value?.next_cursor ?? null)
 let request: AbortController | undefined
 let collectionRequest: AbortController | undefined
+let opticalCollectionGeneration = 0
 function isActiveRead(controller: AbortController) { return request === controller && !controller.signal.aborted }
 
-function resetFacts() {
+function resetFacts(resetOpticalCollection = false) {
   request?.abort()
   request = undefined
   collectionRequest?.abort()
@@ -43,18 +44,21 @@ function resetFacts() {
   collecting.value = false
   collectionResult.value = undefined
   collectionUnconfirmed.value = false
-  opticalCollecting.value = false
-  opticalCollectionResult.value = undefined
+  if (resetOpticalCollection) {
+    opticalCollectionGeneration++
+    opticalCollecting.value = false
+    opticalCollectionResult.value = undefined
+  }
   state.value = 'idle'
 }
-function resetScope() { selectedAddress.value = ''; resetFacts() }
+function resetScope() { selectedAddress.value = ''; resetFacts(true) }
 watch(() => [props.siteId, props.launchId, props.detail.device.device_id, kind.value], resetScope, { flush: 'sync' })
 watch(() => addresses.value.map(row => [identity(row.address_id), row.role, row.address]), (rows, previous) => {
   const selected = rows.find(row => row[0] === selectedAddress.value)
   const before = previous.find(row => row[0] === selectedAddress.value)
   if (!selected || !before || selected[1] !== before[1] || selected[2] !== before[2]) resetScope()
 }, { flush: 'sync' })
-onBeforeUnmount(resetFacts)
+onBeforeUnmount(() => resetFacts(true))
 
 function formatTime(value: string | null) {
   if (typeof value !== 'string' || !/^[1-9][0-9]{0,18}$/.test(value)) return '未记录'
@@ -99,22 +103,26 @@ const opticalCollectionApproved = computed(() => {
 
 async function collectOptical(): Promise<void> {
   if (!opticalCollectionApproved.value || opticalCollecting.value) return
+  const generation = opticalCollectionGeneration
   const deviceId = identity(props.detail.device.device_id)
   const addressId = selectedAddress.value
   opticalCollecting.value = true
   opticalCollectionResult.value = undefined
   try {
     const result = await requestV2NativeCollection({ operation: 'fit-ap', deviceId, addressId })
+    if (generation !== opticalCollectionGeneration || !current(props.siteId, props.launchId, deviceId, addressId)) return
     const status = result.status
     await read()
-    if (selectedAddress.value === addressId && identity(props.detail.device.device_id) === deviceId) {
+    if (generation === opticalCollectionGeneration && current(props.siteId, props.launchId, deviceId, addressId)) {
       opticalCollectionResult.value = status
     }
   } catch {
-    if (selectedAddress.value === addressId && identity(props.detail.device.device_id) === deviceId) {
+    if (generation === opticalCollectionGeneration && current(props.siteId, props.launchId, deviceId, addressId)) {
       opticalCollectionResult.value = 'unconfirmed'
     }
-  } finally { opticalCollecting.value = false }
+  } finally {
+    if (generation === opticalCollectionGeneration) opticalCollecting.value = false
+  }
 }
 
 async function readCollectionAvailability(scope: SwitchLldpScope, controller: AbortController): Promise<void> {
@@ -157,6 +165,7 @@ async function collectSwitch(): Promise<void> {
 }
 
 async function read(cursor?: string) {
+  if (!opticalCollecting.value) opticalCollectionResult.value = undefined
   resetFacts()
   const site = props.siteId, launch = props.launchId, device = identity(props.detail.device.device_id)
   const address = selectedAddress.value
