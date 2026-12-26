@@ -25,6 +25,7 @@ it('plots only real physical-port readings, explains no historical AP associatio
   expect(wrapper.text()).toContain('不代表该 AP 当时连接此端口')
   expect(wrapper.text()).toContain('-2.1')
   expect(wrapper.text()).toContain('-1.8')
+  expect(wrapper.text()).toContain('未知')
   expect(wrapper.text()).toContain('原观测未报告收光')
   expect(wrapper.findAll('circle')).toHaveLength(1)
   await wrapper.findAll('button')[1]!.trigger('click');await flushPromises()
