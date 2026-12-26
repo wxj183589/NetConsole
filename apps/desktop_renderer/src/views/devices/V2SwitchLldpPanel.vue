@@ -54,6 +54,7 @@ const portCollectionAvailable = ref(false)
 const portCollectionAvailabilityState = ref<'idle' | 'ready'>('idle')
 const portCollecting = ref(false)
 const portCollectionResult = ref<{ status: 'observed' | 'raw_only' | 'failed' | 'unconfirmed' }>()
+const portReadback = ref<{ state: 'pending' | 'confirmed' | 'unavailable'; previous: string | null }>()
 const portCollectionUnconfirmed = ref(false)
 const portUncertainAddress = ref('')
 const portPendingAddress = ref('')
@@ -110,6 +111,7 @@ function reset() {
   portCollectionAvailabilityState.value = 'idle'
   portCollecting.value = false
   portCollectionResult.value = undefined
+  portReadback.value = undefined
   portCollectionUnconfirmed.value = !!addressId.value && portUncertainAddress.value === addressId.value
   portRecoveryGeneration += 1; portRecoveryBusy.value = false; portRecoveryMessage.value = ''
   lastPortPage.value = undefined
@@ -179,9 +181,15 @@ async function readPortInventory() {
     lastPortPage.value = result.status === 'observed' ? result : undefined
     portPage.value = result
     portState.value = 'ready'
+    if (portReadback.value) {
+      const previous = portReadback.value.previous
+      portReadback.value.state = result.status === 'observed' && result.observed_at_ns !== null
+        && (previous === null || BigInt(result.observed_at_ns) > BigInt(previous)) ? 'confirmed' : 'unavailable'
+    }
   } catch (cause) {
     if (portRequest !== current || current.signal.aborted) return
     portState.value = 'error'
+    if (portReadback.value) portReadback.value.state = 'unavailable'
     portError.value = cause instanceof Error ? cause.message : '交换机端口 Current 读取失败'
   } finally {
     if (portRequest === current) portRequest = undefined
@@ -214,12 +222,14 @@ async function collectPortInventory() {
     || uncertainAddress.value || ordinaryPendingAddress.value || portRecoveryBusy.value) return
   const generation = ++portCollectionGeneration
   const scope=currentScope()
+  const previous = portPage.value?.observed_at_ns ?? null
   const ordinary=ordinaryPortEnabled()
   const sameDevice=()=>String(props.siteId)===String(scope.siteId)&&props.launchId===scope.launchId&&String(props.deviceId)===String(scope.deviceId)
   if(ordinary)portPendingAddress.value=String(scope.addressId)
   portCollecting.value = true
   portCollectionAvailable.value = false
   portCollectionResult.value = undefined
+  portReadback.value = undefined
   portCollectionUnconfirmed.value = false
   portRecoveryMessage.value=''
   try {
@@ -231,6 +241,7 @@ async function collectPortInventory() {
     if (generation !== portCollectionGeneration) return
     portCollectionResult.value = result
     portCollectionUnconfirmed.value = result.status === 'unconfirmed'
+    if (result.status === 'observed') portReadback.value = { state: 'pending', previous }
     portHistoryRevision.value += 1
     await readPortInventory()
   } catch (cause) {
@@ -548,7 +559,11 @@ onUnmounted(reset)
         采集一次交换机端口
       </button>
       <p v-if="portCollecting" role="status">正在执行已批准的交换机端口采集并保存原始数据…</p>
-      <p v-else-if="portCollectionResult?.status === 'observed'" role="status">
+      <p v-else-if="portReadback?.state === 'pending'" role="status">端口采集任务已完成，正在核对 Current…</p>
+      <p v-else-if="portReadback?.state === 'unavailable'" role="alert">
+        端口采集任务已完成，但当前端口读回未确认。下方记录不代表本次采集结果，请核对 History。
+      </p>
+      <p v-else-if="portCollectionResult?.status === 'observed' && portReadback?.state === 'confirmed'" role="status">
         本次交换机端口采集已发布到 V2 Current；原始数据已保存。
       </p>
       <p v-else-if="portCollectionResult?.status === 'raw_only'" role="alert">

@@ -74,6 +74,7 @@ describe('formal inventory switch port operations', () => {
     expect(wrapper.text()).toContain('GE1/0/3')
     expect(wrapper.findAll('select')).toHaveLength(0)
     expect(m.lldp).toHaveBeenCalledTimes(1)
+    m.ports.mockResolvedValueOnce({ ...page(), observed_at_ns: '1797916500000000001' })
     await click(wrapper, '采集一次交换机端口'); await flushPromises()
     expect(m.collectPorts).toHaveBeenCalledWith(deviceId, '3')
     expect(m.ports).toHaveBeenCalledTimes(2)

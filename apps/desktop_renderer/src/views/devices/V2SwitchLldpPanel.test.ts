@@ -451,7 +451,7 @@ it('uses only the approved switch-port native scope, then refreshes Current and 
   mocks.getSwitchLldpPage.mockResolvedValue(absent)
   mocks.canRequestSwitchPortInventory.mockReturnValue(true)
   mocks.requestSwitchPortInventoryCollection.mockResolvedValue({ status: 'observed' })
-  mocks.getSwitchPortInventory.mockResolvedValue({
+  mocks.getSwitchPortInventory.mockResolvedValueOnce({ ...absent, evidence: null }).mockResolvedValue({
     site_id: props.siteId, launch_id: props.launchId, device_id: 9, address_id: 12,
     status: 'observed', observed_at_ns: '9007199254740998', evidence: 'c'.repeat(64), items: [],
   })
@@ -469,6 +469,33 @@ it('uses only the approved switch-port native scope, then refreshes Current and 
   expect(wrapper.text()).toContain('已验证：0 个端口')
   wrapper.unmount()
 })
+
+it.each(['failed', 'absent', 'old', 'fresh'])(
+  'confirms port Current after native completion with %s readback', async mode => {
+    const previous = { ...absent, status: 'observed', observed_at_ns: '9007199254740998', evidence: 'd'.repeat(64), items: [] }
+    const fresh = { ...previous, observed_at_ns: '9007199254740999' }
+    mocks.getSwitchLldpPage.mockResolvedValue(absent)
+    mocks.canRequestSwitchPortInventory.mockReturnValue(true)
+    mocks.requestSwitchPortInventoryCollection.mockResolvedValue({ status: 'observed' })
+    mocks.getSwitchPortInventory.mockResolvedValueOnce(previous)
+    if (mode === 'failed') mocks.getSwitchPortInventory.mockRejectedValueOnce(new Error('unavailable'))
+    else mocks.getSwitchPortInventory.mockResolvedValueOnce(mode === 'fresh' ? fresh : mode === 'old' ? previous : { ...absent, evidence: null })
+    const wrapper = mount(Panel, { props })
+    await wrapper.get('select').setValue('12')
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === '采集一次交换机端口')!.trigger('click')
+    await flushPromises()
+    if (mode === 'fresh') {
+      expect(wrapper.text()).toContain('本次交换机端口采集已发布')
+      expect(wrapper.text()).toContain('已验证：0 个端口')
+    } else {
+      expect(wrapper.text()).toContain('当前端口读回未确认')
+      expect(wrapper.text()).not.toContain('本次交换机端口采集已发布')
+    }
+    expect(mocks.requestSwitchPortInventoryCollection).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  },
+)
 
 it('does not expose a switch-port collection action outside the approved scope', async () => {
   mocks.getSwitchLldpPage.mockResolvedValue(absent)
