@@ -283,7 +283,9 @@ def test_single_optical_target_change_before_dispatch_finishes_admission_without
         if mutation == "address":
             db.execute("UPDATE management_addresses SET address='192.0.2.99' WHERE address_id=?", (f.backup,))
         else:
-            db.execute("UPDATE management_addresses SET role='PRIMARY',address='192.0.2.99' WHERE address_id=?", (f.backup,))
+            db.execute("UPDATE management_addresses SET address='192.0.2.99' WHERE device_id=? AND role='PRIMARY'",
+                       (f.ap,))
+            db.execute("UPDATE management_addresses SET role='PRIMARY' WHERE address_id=?", (f.backup,))
 
     with open_catalog_collection_scheduler() as scheduler:
         app = FastAPI()
@@ -303,9 +305,16 @@ def test_single_optical_target_change_before_dispatch_finishes_admission_without
     with closing(f.site._open("history")) as db:
         assert db.execute("SELECT outcome,raw_receipt_sha256,raw_locator FROM collection_history_index WHERE task_id=?",
                           (int(task["task_id"]),)).fetchone() == ("FAILED", None, None)
+    assert not f.coordinator._prepared[dispatch].owner.pending.ready
+    assert f.private({
+        "command": "prepare-runtime-collection", "operation": "fit-ap", "request_id": "d" * 32,
+        "site_id": str(f.site.site_id), "launch_id": f.launch,
+        "device_id": str(f.ap), "address_id": str(f.backup),
+    })["status"] == "prepared"
 
 
-def test_single_optical_cancel_during_native_setup_finishes_cancelled_without_raw_or_facts(ordinary, monkeypatch):
+@pytest.mark.parametrize("cancelled", [False, True], ids=["connection_failure", "cancelled"])
+def test_single_optical_native_setup_finishes_without_raw_or_facts(ordinary, monkeypatch, cancelled):
     f = ordinary
     dispatch = "f" * 32
     prepared = f.private({
@@ -320,12 +329,14 @@ def test_single_optical_cancel_during_native_setup_finishes_cancelled_without_ra
     })["status"] == "accepted"
 
     @contextmanager
-    def stop_during_setup(_slot, **kwargs):
-        kwargs["stop"].set()
-        raise InterruptedError("synthetic optical cancellation during SSH setup")
+    def failed_setup(_slot, **kwargs):
+        if cancelled:
+            kwargs["stop"].set()
+            raise InterruptedError("synthetic optical cancellation during SSH setup")
+        raise ConnectionError("synthetic optical connection failure")
         yield  # pragma: no cover
 
-    monkeypatch.setattr(fixed, "open_native_fit_ap_ssh_session", stop_during_setup)
+    monkeypatch.setattr(fixed, "open_native_fit_ap_ssh_session", failed_setup)
     with open_catalog_collection_scheduler() as scheduler:
         app = FastAPI()
         app.add_middleware(DesktopSessionMiddleware, token="b"*32)
@@ -339,11 +350,15 @@ def test_single_optical_cancel_during_native_setup_finishes_cancelled_without_ra
             assert response.status_code == 503
 
     task = f.coordinator.task_snapshot()["tasks"][0]
-    assert task["state"] == "CANCELLED" and task["outcome"] == "CANCELLED"
+    expected = "CANCELLED" if cancelled else "FAILED"
+    assert task["state"] == task["outcome"] == expected
+    assert task["fact_count"] is None
     assert not f.calls
     with closing(f.site._open("history")) as db:
         assert db.execute("SELECT outcome,raw_receipt_sha256,raw_locator FROM collection_history_index WHERE task_id=?",
-                          (int(task["task_id"]),)).fetchone() == ("CANCELLED", None, None)
+                          (int(task["task_id"]),)).fetchone() == (expected, None, None)
+    with closing(f.site._open("dynamic")) as db:
+        assert db.execute("SELECT count(*) FROM fit_ap_optical_current").fetchone() == (0,)
 
 
 def test_ordinary_optical_failed_parse_retains_raw_without_masquerading_as_observed(ordinary):

@@ -409,11 +409,12 @@ class ProductFitApOpticalOwner:
                         raise
                     raise
                 except BaseException as exc:
+                    cancelled = isinstance(exc, InterruptedError) and self._stop.is_set()
                     with _reserve_persistent_v2_collector(
                         grant.slot.target.reservation, approved_static_file_id=grant.slot.static_file_id,
                     ) as task_site:
                         finish_collection_task(
-                            task_site, admission, outcome="CANCELLED" if self._stop.is_set() else "FAILED",
+                            task_site, admission, outcome="CANCELLED" if cancelled else "FAILED",
                             error_code=type(exc).__name__,
                             observed_at_ns=time_ns(),
                         )

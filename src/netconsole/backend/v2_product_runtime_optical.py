@@ -137,6 +137,8 @@ class RuntimeFitApOpticalOwner(ProductFitApOpticalOwner):
             finish_collection_task(
                 site, grant.admission, outcome="FAILED", error_code="target_changed_before_dispatch",
             )
+            self._used = True
+            self.pending.discard()
             raise PermissionError("runtime optical target differs from current Static relation")
         return grant.admission
 
