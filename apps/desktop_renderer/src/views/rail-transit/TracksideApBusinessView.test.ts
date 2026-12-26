@@ -737,7 +737,12 @@ describe('TracksideApBusinessView mounted behavior', () => {
     platformMocks.v2OpticalBatch = true
     platformMocks.v2RuntimeCollectionOperations = ['fit-ap']
     platformMocks.getOpticalBatch.mockResolvedValue({site_id:scope.siteId,launch_id:scope.launchId,batch_id:null,status:'idle',items:[]})
-    parentApi.start.mockResolvedValue({site_id:scope.siteId,launch_id:scope.launchId,parent_task_id:71,status:'cancelled',items:[]})
+    parentApi.start.mockResolvedValue({site_id:scope.siteId,launch_id:scope.launchId,parent_task_id:71,status:'partial',items:[
+      {kind:'FIT_AP_OPTICAL',scope_target_id:'101',target_id:'101',resource_id:null,address_id:'201',role:'BACKUP',address:'192.0.2.21',state:'observed',reason_code:null,task_id:'301',session_id:'401',fact_count:2,raw_receipt_sha256:'a'.repeat(64),fit_ap_id:'101',ac_id:'82'},
+      {kind:'AC_RESOURCES',scope_target_id:'101',target_id:'82',resource_id:null,address_id:'202',role:'PRIMARY',address:'192.0.2.82',state:'failed',reason_code:'credential_unavailable',task_id:null,session_id:null,fact_count:null,raw_receipt_sha256:null,fit_ap_id:null,ac_id:null},
+      {kind:'SWITCH_PORT_INVENTORY',scope_target_id:'101',target_id:'83',resource_id:null,address_id:'203',role:'PRIMARY',address:'192.0.2.83',state:'observed',reason_code:null,task_id:'303',session_id:'403',fact_count:4,raw_receipt_sha256:'b'.repeat(64),fit_ap_id:null,ac_id:null},
+      {kind:'SWITCH_LLDP',scope_target_id:'101',target_id:'83',resource_id:null,address_id:'203',role:'PRIMARY',address:'192.0.2.83',state:'raw_only',reason_code:null,task_id:'304',session_id:'404',fact_count:null,raw_receipt_sha256:'c'.repeat(64),fit_ap_id:null,ac_id:null},
+    ]})
     setSiteContextMode('v2-product')
     setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId })
     const router = createRouter({ history: createMemoryHistory(), routes: [
@@ -802,6 +807,11 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(parentApi.start).toHaveBeenCalledExactlyOnceWith(scope, {
       organization_id:orgId, include_descendants:true, ap_name:null, role:'BACKUP',
     }, '12345678-1234-4123-8123-123456789abc')
+    expect(wrapper.text()).toContain('AC 资源采集 · 设备 82 · 192.0.2.82（主地址）')
+    expect(wrapper.text()).toContain('交换机端口采集 · 设备 83 · 192.0.2.83')
+    expect(wrapper.text()).toContain('交换机 LLDP 采集 · 设备 83 · 192.0.2.83')
+    expect(wrapper.text()).toContain('Task 303 · Session 403 · Facts 4')
+    expect(wrapper.text()).toContain('Raw ' + 'b'.repeat(64))
     expect(platformMocks.startOpticalBatch).not.toHaveBeenCalled()
     // Selecting the same-named unrelated organization by exact identity
     // neither includes the prior station nor infers a shared plan.
