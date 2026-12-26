@@ -9,6 +9,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from threading import Condition, Event, Semaphore, get_ident, local
 from time import monotonic
 
@@ -426,3 +427,57 @@ def test_registered_failure_reports_typed_ap_status_without_command_or_secret_pa
     assert all(x["message"] == "AP 侧光衰采集失败" and x.get("reason_code") for x in failures)
     assert "private-cli-tripwire" not in str(audit) and "private-password-tripwire" not in str(audit)
     assert "diagnostic tripwire" not in str(audit)
+
+
+def test_concurrent_target_ap_updates_refresh_only_the_owning_ac(tmp_path, monkeypatch):
+    paths, db, _ = _setup(tmp_path, monkeypatch, count=1)
+    devices = DeviceRepository(db)
+    second_ac_uuid = "00000000-0000-4000-8000-000000000099"
+    devices.create(Device(
+        name="F22-AC-2", device_type="AC", device_vendor="H3C",
+        device_uuid=second_ac_uuid, work_scope_status="included",
+        project_phase="phase_1", primary_address="192.0.2.249",
+        ssh_enabled=1, ssh_port=22, ssh_username="synthetic", ssh_password="synthetic",
+    ))
+    second_ap = dict(
+        _rows(1)[0], ap_uuid="f22-ap-owned-by-second-ac", ap_name="F22AP002",
+        ap_mac="0200-0000-0099", serial_number="F22SECONDAC0001",
+    )
+    AcRepository(db).replace_fit_ap_resources(second_ac_uuid, [second_ap])
+    resources_before = AcRepository(db).list_all_fit_ap_resources_with_metadata()
+
+    entered = Condition()
+    refreshed = []
+
+    def record_resource_refresh(device, *_args, **_kwargs):
+        with entered:
+            refreshed.append(str(device.device_uuid))
+            entered.notify_all()
+            assert entered.wait_for(lambda: len(refreshed) == 2, timeout=5)
+        return SimpleNamespace(success=False, error_message="synthetic resource refresh stopped")
+
+    monkeypatch.setattr(collector, "collect_h3c_ac_resources", record_resource_refresh)
+    first_ap_uuid = _rows(1)[0]["ap_uuid"]
+    scopes = (("f22-ap-task-first", first_ap_uuid), ("f22-ap-task-second", second_ap["ap_uuid"]))
+
+    def run_scope(task_id, ap_uuid):
+        return collector.collect_trackside_optical(
+            devices, SITE, paths, [], target_ap_uuid=ap_uuid, scope_restricted=True,
+            task_id=task_id, runtime_concurrency_limit=1,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(run_scope, task_id, ap_uuid) for task_id, ap_uuid in scopes]
+        for future in futures:
+            future.result(timeout=10)
+
+    assert Counter(refreshed) == Counter((AC_ID, second_ac_uuid))
+    assert AcRepository(db).list_all_fit_ap_resources_with_metadata() == resources_before
+    with db.connect_readonly() as conn:
+        admitted_ac_resources = {
+            (str(row["device_uuid"]), str(row["task_id"]))
+            for row in conn.execute(
+                "SELECT device_uuid, task_id FROM trackside_ac_resource_publications"
+            )
+        }
+    assert admitted_ac_resources == {(AC_ID, scopes[0][0]), (second_ac_uuid, scopes[1][0])}

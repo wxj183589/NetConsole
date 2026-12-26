@@ -722,19 +722,26 @@ def collect_trackside_optical(
     repeated_switch_task = bool(switch_attempts) and all(
         attempt.session_id != session_id for attempt in switch_attempts.values()
     )
-    # Resource refresh already addresses every included H3C AC in this task.
-    # Reserve each of those ACs before either branch can issue device I/O.
+    # Reserve each in-scope AC before either branch can issue device I/O.
     ac_devices = _trackside_fit_ap_controllers(repository, ac_repository)
+    resource_refresh_devices = _scope_fit_ap_controllers(
+        ac_devices,
+        ac_repository,
+        target_station=effective_station if scope_restricted else None,
+        target_ap_uuid=target_ap_uuid if target_ap_update else None,
+        target_ap_mac=target_ap_mac if target_ap_update else None,
+        target_ap_name=target_ap_name if target_ap_update else None,
+    )
     fit_publications = TracksideSwitchPublicationRepository(repository.database, stream="fit_ap_optical")
     fit_attempts = fit_publications.admit(
-        site_name, [str(device.device_uuid or "") for device in ac_devices],
+        site_name, [str(device.device_uuid or "") for device in resource_refresh_devices],
         task_id or session_id, session_id,
     )
     fit_receipts: list[dict[str, object]] = []
     fit_finished: set[str] = set()
     ac_publications = TracksideSwitchPublicationRepository(repository.database, stream="ac_resources")
     ac_attempts = ac_publications.admit(
-        site_name, [str(device.device_uuid or "") for device in ac_devices],
+        site_name, [str(device.device_uuid or "") for device in resource_refresh_devices],
         task_id or session_id, session_id,
     )
     ac_receipts: list[dict[str, object]] = []
@@ -1009,7 +1016,7 @@ def collect_trackside_optical(
             session_id=session_id,
             connection_semaphore=connection_semaphore,
             result_callback=persist_fit_ap_result,
-            controllers=[device for device in ac_devices
+            controllers=[device for device in resource_refresh_devices
                          if fit_attempts[str(device.device_uuid or "")].session_id == session_id
                          and ac_attempts[str(device.device_uuid or "")].session_id == session_id],
             resource_publish_callback=persist_ac_resources,
@@ -1601,6 +1608,36 @@ def _trackside_fit_ap_controllers(repository: DeviceRepository, ac_repository: A
         ],
         key=lambda item: rank_ac_device_for_trackside(item, summaries.get(str(item.device_uuid or ""))),
     )
+
+
+def _scope_fit_ap_controllers(
+    controllers: list[Device],
+    ac_repository: AcRepository,
+    *,
+    target_station: str | None = None,
+    target_ap_uuid: str | None = None,
+    target_ap_mac: str | None = None,
+    target_ap_name: str | None = None,
+) -> list[Device]:
+    if not any((target_station, target_ap_uuid, target_ap_mac, target_ap_name)):
+        return controllers
+    scoped_resources = _filter_scoped_fit_ap_resources(
+        ac_repository.list_all_fit_ap_resources_with_metadata(),
+        target_station=target_station,
+        target_ap_uuid=target_ap_uuid,
+        target_ap_mac=target_ap_mac,
+        target_ap_name=target_ap_name,
+    )
+    scoped_controller_ids = {
+        str(row.get("ac_device_uuid") or "").strip()
+        for row in scoped_resources
+        if str(row.get("ac_device_uuid") or "").strip()
+    }
+    return [
+        controller
+        for controller in controllers
+        if str(controller.device_uuid or "").strip() in scoped_controller_ids
+    ]
 
 
 def _collect_fit_ap_optical_subtasks(
