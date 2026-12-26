@@ -1006,6 +1006,29 @@ it('uses enrolled Syslog History across pages without copy or per-segment approv
   wrapper.unmount()
 })
 
+it('applies enrolled Syslog run and raw-session filters to every page and disables site-wide export', async () => {
+  mocks.ready.mockResolvedValue({ ...wire, status:'ready', profile:'persistent-readonly', model:'netconsole-v2-integer', schema_version:1, enrolled_history_read:true })
+  const cursor = { received_ns:'1797811200000000000', session_id:8, raw_stream_id:1, sequence:1 }
+  mocks.enrolledSyslog.mockResolvedValueOnce({ items:[], has_more:true, next_cursor:cursor, evidence:'ENROLLED_TASKS_RAW_FACTS_RECONCILED' })
+    .mockResolvedValueOnce({ items:[], has_more:false, next_cursor:null, evidence:'ENROLLED_TASKS_RAW_FACTS_RECONCILED' })
+  const wrapper = open(); await flushPromises()
+  wrapper.findAllComponents({ name:'ElSelect' })[0]!.vm.$emit('update:modelValue','SYSLOG')
+  wrapper.findAllComponents({ name:'ElSelect' })[1]!.vm.$emit('update:modelValue','17'); await flushPromises()
+  wrapper.findAllComponents({ name:'ElSelect' })[2]!.vm.$emit('update:modelValue','13')
+  const runInput = wrapper.findAllComponents({ name:'ElInput' }).find(item => item.attributes('aria-label') === 'Syslog 运行 ID')!
+  const sessionInput = wrapper.findAllComponents({ name:'ElInput' }).find(item => item.attributes('aria-label') === 'Syslog 原始会话 ID')!
+  runInput.vm.$emit('update:modelValue','41')
+  sessionInput.vm.$emit('update:modelValue','9007199254740993')
+  wrapper.findComponent({ name:'ElDatePicker' }).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '查询回放')!.trigger('click'); await flushPromises()
+  const expected = { ...binding, kind:'SYSLOG', deviceId:'17', addressId:'13', from:'2026-12-21T00:00:00.000Z', before:'2026-12-22T00:00:00.000Z', runId:'41', sessionId:'9007199254740993' }
+  expect(mocks.enrolledSyslog).toHaveBeenCalledWith(expected, expect.objectContaining({ signal:expect.anything() }))
+  expect(wrapper.findAll('button').some(item => item.text() === '导出整站 Syslog Raw/Facts')).toBe(false)
+  await wrapper.findAll('button').find(item => item.text() === '下一页')!.trigger('click'); await flushPromises()
+  expect(mocks.enrolledSyslog).toHaveBeenLastCalledWith(expected, expect.objectContaining({ after:cursor, signal:expect.anything() }))
+  wrapper.unmount()
+})
+
 it.each(['QUICK_PING', 'HEARTBEAT'] as const)('does not reuse a %s collection ID across the combined history sources', async (kind) => {
   mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,enrolled_history_read:true})
   mocks.index.mockResolvedValue({items:[],has_more:false,next_cursor:null})
