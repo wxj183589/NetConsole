@@ -20,9 +20,9 @@ vi.mock('../../api/v2CollectionHistory', async importOriginal => ({
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail,moveDeviceOrganizations:m.moveBatch,retireDeviceSelection:m.retireSelection }))
 vi.mock('../../api/v2IntegerCatalog', () => ({
   listIntegerCatalogOrganizations: m.organizations, getIntegerRuntimeReady: m.ready,
-  renameIntegerCatalogOrganization: m.renameOrganization,
   createIntegerCatalogDevice: m.create, updateIntegerCatalogDevice: m.update, retireIntegerCatalogDevice: m.retire,
 }))
+vi.mock('../../api/v2OrganizationInventory', () => ({ renameIntegerCatalogOrganization: m.renameOrganization }))
 vi.mock('../../platform/runtime', () => ({ downloadBackendResource: m.download, getRuntimeConfig: m.runtime, getPlatformAdapter: () => ({ requestV2NativeCollection: m.nativeCollect, configureV2Ssh: m.configureSsh }) }))
 vi.mock('../../components/feedback/useConfirm', () => ({ useConfirm: () => ({ confirm: m.confirm }) }))
 vi.mock('element-plus', async importOriginal => ({
@@ -144,7 +144,9 @@ describe('mature persistent inventory', () => {
     await wrapper.get('[data-testid="organization-rename-name"]').setValue('Line North')
     await wrapper.get('[data-testid="organization-rename-save"]').trigger('click')
     await flushPromises()
-    expect(m.renameOrganization).toHaveBeenCalledExactlyOnceWith('8', orgPage.items[0], 'Line North')
+    expect(m.renameOrganization).toHaveBeenCalledExactlyOnceWith('8', '1', {
+      name: 'Line North', expected_name: 'Line', expected_kind: 'line', expected_parent_id: null,
+    })
     expect(m.organizations).toHaveBeenCalledTimes(2)
     expect(wrapper.find('[data-testid="organization-rename-save"]').exists()).toBe(false)
     wrapper.unmount()

@@ -140,24 +140,6 @@ export function listIntegerCatalogOrganizations(
   )
 }
 
-export interface IntegerCatalogOrganizationRenameResult {
-  launch_id: string
-  site_id: IntegerWireId
-  org_id: IntegerWireId
-}
-
-export function renameIntegerCatalogOrganization(
-  siteId: string, organization: IntegerCatalogOrganization, name: string,
-): Promise<IntegerCatalogOrganizationRenameResult> {
-  return apiRequest<IntegerCatalogOrganizationRenameResult>(
-    '/api/v2/integer/catalog/organizations/' + encodeURIComponent(String(organization.org_id)) + '/rename?site_id=' + encodeURIComponent(siteId),
-    { method: 'PUT', body: JSON.stringify({
-      name, expected_name: organization.name, expected_kind: organization.kind,
-      expected_parent_id: organization.parent_org_id,
-    }), coalesce: false },
-  )
-}
-
 interface IntegerCatalogRelatedPage<T> {
   items: T[]
   next_cursor: IntegerWireId | null
