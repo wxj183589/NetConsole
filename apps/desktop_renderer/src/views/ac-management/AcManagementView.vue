@@ -282,6 +282,7 @@ let nativeAcResourceRequest: AbortController | undefined
 const nativeApDetail = ref<InventoryDetail>()
 const nativeOpticalPage = ref<FitApOpticalPage>()
 const nativeOpticalAddress = ref<IntegerWireId>()
+const nativeOpticalHistoryRevision = ref(0)
 const nativeOpticalBusy = ref(false)
 const nativeOpticalError = ref('')
 const nativeCollectionOwner = computed(() => {
@@ -454,6 +455,7 @@ async function collectNativeFitApOptical(addressId: IntegerWireId): Promise<void
   try {
     const result = await requestV2NativeCollection({ operation: 'fit-ap', deviceId, addressId: targetAddressId })
     if (!isCurrent()) return
+    if (result.status !== 'unconfirmed') nativeOpticalHistoryRevision.value += 1
     if (result.status === 'observed') ElMessage.success('AP 光衰已采集并发布到 V2 当前事实；原始数据已保存。')
     else if (result.status === 'raw_only') ElMessage.warning('AP 光衰原始数据已保存，但当前事实尚未发布。')
     else throw new Error(result.status === 'unconfirmed' ? '采集结果尚未确认，请勿重复操作。' : 'AP 光衰采集失败，未发布当前事实。')
@@ -2115,8 +2117,10 @@ function formatBytes(value: number): string {
           </template>
           <V2CollectionHistoryPanel
             v-if="nativeHistorySiteId && nativeOpticalAddress != null"
+            :key="`fit-ap-optical-history-${nativeOpticalHistoryRevision}`"
             :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="FIT_AP_OPTICAL"
-            :device-id="nativeApDetail.device.device_id" :address-id="nativeOpticalAddress" />
+            :device-id="nativeApDetail.device.device_id" :address-id="nativeOpticalAddress"
+            :auto-load="nativeOpticalHistoryRevision > 0" />
           <V2CollectionHistoryPanel
             v-if="nativeHistorySiteId && nativeSwitchAssociation?.switch_device_id != null && nativeSwitchAssociation.switch_address_id != null"
             :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="SWITCH_LLDP"
