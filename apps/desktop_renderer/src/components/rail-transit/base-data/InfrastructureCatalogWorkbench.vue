@@ -8,7 +8,7 @@ import { useDeviceInventory } from '../../../views/devices/useDeviceInventory'
 import { useDeviceInventoryWrite } from '../../../views/devices/useDeviceInventoryWrite'
 import { getRuntimeConfig } from '../../../platform/runtime'
 import { identity } from '../../../views/devices/deviceInventoryIdentity'
-import { getIntegerInventoryDetail, type InventoryDevice } from '../../../api/v2DeviceInventory'
+import { getIntegerInventoryDetail, updateDeviceEngineeringAttributesBatch, type DeviceEngineeringAttributesBatchResultItem, type EngineeringProjectPhase, type EngineeringParticipation, type EngineeringWorkScope, type InventoryDevice } from '../../../api/v2DeviceInventory'
 import { organizationCreateKinds, useOrganizationInventoryCreate } from './useOrganizationInventoryCreate'
 
 const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; siteName: string; requestedOrgId?: string; requestedSiteId?: string; requestedLaunchId?: string }>()
@@ -104,6 +104,104 @@ const moveFrom = ref<{ device: string; name: string; kind: string; organization:
 const moveTarget = ref('')
 const moveChecking = ref(false)
 const moveError = ref('')
+const engineeringSelection = ref(new Map<string, InventoryDevice>())
+const engineeringFields = ref<{ project_phase: EngineeringProjectPhase | null; debugging_status: EngineeringParticipation | null; work_scope_status: EngineeringWorkScope | null }>({
+  project_phase: null, debugging_status: null, work_scope_status: null,
+})
+const engineeringConfirmVisible = ref(false)
+const engineeringBusy = ref(false)
+const engineeringTableRevision = ref(0)
+const engineeringError = ref('')
+const engineeringNotice = ref('')
+let engineeringRequest: AbortController | undefined
+let engineeringGeneration = 0
+const engineeringRows = computed(() => [...engineeringSelection.value.values()])
+const engineeringReady = computed(() => engineeringRows.value.length > 0 && engineeringRows.value.length <= 500
+  && engineeringRows.value.every(row => row.engineering_attributes
+    && ['phase_1', 'phase_2', 'phase_3', 'other', 'unspecified'].includes(row.engineering_attributes.project_phase)
+    && ['included', 'excluded', 'unspecified'].includes(row.engineering_attributes.debugging_status)
+    && ['included', 'excluded'].includes(row.engineering_attributes.work_scope_status)
+    && (row.engineering_attributes.updated_at_ns === null || /^\d+$/.test(row.engineering_attributes.updated_at_ns))))
+const engineeringLabels: Record<string, string> = {
+  phase_1: '一期', phase_2: '二期', phase_3: '三期', other: '其他', unspecified: '未指定', included: '参与', excluded: '不参与',
+}
+const engineeringLabel = (value?: string) => value ? engineeringLabels[value] ?? '资料异常' : '待读取'
+const engineeringColumns: NcTableColumn<InventoryDevice>[] = [
+  { key: 'selection', label: '', type: 'selection', valueType: 'selection', hideable: false, stretch: 'none', columnAttrs: { selectable: (row: InventoryDevice) => !row.retired } },
+  { key: 'name', label: '设备名称', valueType: 'name', stretch: 'priority' },
+  { key: 'project_phase', label: '建设阶段', valueType: 'text', displayValue: row => engineeringLabel(row.engineering_attributes?.project_phase) },
+  { key: 'debugging_status', label: '参与调试', valueType: 'text', displayValue: row => engineeringLabel(row.engineering_attributes?.debugging_status) },
+  { key: 'work_scope_status', label: '参与收集', valueType: 'text', displayValue: row => engineeringLabel(row.engineering_attributes?.work_scope_status) },
+]
+function selectEngineeringRows(selection: InventoryDevice[]) {
+  const next = new Map(engineeringSelection.value)
+  for (const row of rows.value) next.delete(identity(row.device_id))
+  for (const row of selection) next.set(identity(row.device_id), row)
+  engineeringSelection.value = next
+  engineeringError.value = ''
+}
+function openEngineeringConfirm() {
+  engineeringError.value = ''; engineeringNotice.value = ''
+  if (!moveCapability.value.update || !engineeringReady.value || engineeringBusy.value || moveVisible.value || moveChecking.value) return
+  if (![engineeringFields.value.project_phase, engineeringFields.value.debugging_status, engineeringFields.value.work_scope_status].some(value => value !== null)) {
+    engineeringError.value = '请选择至少一个需要修改的工程属性。'; return
+  }
+  engineeringConfirmVisible.value = true
+}
+async function applyEngineeringAttributes() {
+  if (!engineeringConfirmVisible.value || engineeringBusy.value || !engineeringReady.value || !moveCapability.value.update) return
+  const site = props.expectedSiteId, launch = props.expectedLaunchId, stamp = engineeringGeneration
+  if (!sameMoveScope(site, launch)) { engineeringError.value = '当前局点运行范围已变化，请刷新后重试。'; return }
+  const selected = engineeringRows.value.slice()
+  const fields = Object.fromEntries(Object.entries(engineeringFields.value).filter(([, value]) => value !== null)) as Record<string, string>
+  const items = selected.map(row => ({
+    device_id: identity(row.device_id),
+    expected_updated_at_ns: row.engineering_attributes!.updated_at_ns,
+    fields,
+  }))
+  const request = engineeringRequest = new AbortController()
+  engineeringBusy.value = true; engineeringError.value = ''; engineeringNotice.value = ''
+  let dispatched = false
+  try {
+    dispatched = true
+    const result = await updateDeviceEngineeringAttributesBatch(site, launch, items)
+    if (request.signal.aborted || request !== engineeringRequest || stamp !== engineeringGeneration || !sameMoveScope(site, launch)) return
+    if (identity(result.site_id) !== site || result.launch_id !== launch || result.items.length !== items.length) throw new Error('工程属性回执范围或数量不匹配')
+    const expected = new Set(items.map(item => item.device_id))
+    const returned = new Set<string>()
+    for (const item of result.items as DeviceEngineeringAttributesBatchResultItem[]) {
+      const id = identity(item.device_id)
+      if (!expected.has(id) || returned.has(id) || !['SAVED', 'UNCHANGED', 'CONFLICT', 'NOT_FOUND', 'FORBIDDEN', 'INVALID'].includes(item.status)) throw new Error('工程属性逐项回执无法核验')
+      returned.add(id)
+    }
+    if (returned.size !== expected.size) throw new Error('工程属性回执缺少设备结果')
+    const saved = result.items.filter(item => item.status === 'SAVED').length
+    const unchanged = result.items.filter(item => item.status === 'UNCHANGED').length
+    const failures = result.items.filter(item => item.status !== 'SAVED' && item.status !== 'UNCHANGED').map(item => {
+      const name = selected.find(row => identity(row.device_id) === identity(item.device_id))?.name ?? identity(item.device_id)
+      const status = item.status === 'CONFLICT' ? '版本冲突' : item.status === 'NOT_FOUND' ? '设备不存在' : item.status === 'FORBIDDEN' ? '未授权' : '字段无效'
+      return name + '（' + status + '）'
+    })
+    const failed = failures.length
+    engineeringNotice.value = failed ? '已写入 ' + saved + ' 台，另有 ' + unchanged + ' 台未发生变化，' + failed + ' 台未写入：' + failures.slice(0, 5).join('、') + (failed > 5 ? '等' : '') : '已确认 ' + (saved + unchanged) + ' 台设备的工程属性，其中 ' + saved + ' 台发生了修改。'
+    engineeringConfirmVisible.value = false
+    engineeringSelection.value = new Map()
+    engineeringTableRevision.value++
+    await load(true)
+  } catch (cause) {
+    if (!request.signal.aborted && request === engineeringRequest && stamp === engineeringGeneration && sameMoveScope(site, launch)) {
+      engineeringError.value = dispatched ? '写入结果未确认，请刷新核对后再操作。' + (cause instanceof Error ? ' ' + cause.message : '') : (cause instanceof Error ? cause.message : '工程属性保存失败')
+      if (dispatched) await load(true).catch(() => false)
+    }
+  } finally {
+    if (request === engineeringRequest) { engineeringRequest = undefined; engineeringBusy.value = false }
+  }
+}
+function resetEngineering() {
+  engineeringGeneration++; engineeringRequest?.abort(); engineeringRequest = undefined
+  engineeringBusy.value = false; engineeringConfirmVisible.value = false; engineeringSelection.value = new Map(); engineeringTableRevision.value++
+  engineeringError.value = ''; engineeringNotice.value = ''; engineeringFields.value = { project_phase: null, debugging_status: null, work_scope_status: null }
+}
 let moveRequest: AbortController | undefined
 function knownOrganization(value: string) {
   return value === '' || names.value.has(value)
@@ -181,9 +279,10 @@ function resetMove() {
   moveRequest?.abort(); moveRequest = undefined; moveChecking.value = false
   moveFrom.value = undefined; moveTarget.value = ''; moveError.value = ''
 }
-watch(() => [props.expectedSiteId, props.expectedLaunchId], resetMove, { flush: 'sync' })
-onBeforeUnmount(resetMove)
-function refresh() { void loadOrganizations(); void load(true); void writer.refreshCapability(); void moveWriter.refreshCapability() }
+watch(() => [props.expectedSiteId, props.expectedLaunchId], () => { resetMove(); resetEngineering() }, { flush: 'sync' })
+watch(() => [group.value, searchInput.value, size.value], resetEngineering)
+onBeforeUnmount(() => { resetMove(); resetEngineering() })
+function refresh() { resetEngineering(); void loadOrganizations(); void load(true); void writer.refreshCapability(); void moveWriter.refreshCapability() }
 function more(part: 'addresses' | 'ports' | 'fit_aps') {
   if (currentRow.value && !detailLoading.value) void showDetail(currentRow.value, part)
 }
@@ -194,7 +293,7 @@ watch(() => [props.expectedSiteId, props.expectedLaunchId], () => { activeTab.va
   <section class="infrastructure-workbench" aria-label="组织结构工作台">
     <header class="workbench-header" :aria-busy="loading">
       <div class="site-title"><strong>{{ siteName || '当前局点' }}</strong><span>组织结构</span></div>
-      <el-button :loading="loading" :disabled="moveVisible || moveChecking" @click="refresh">刷新</el-button>
+      <el-button :loading="loading" :disabled="moveVisible || moveChecking || engineeringBusy" @click="refresh">刷新</el-button>
       <el-button type="primary" :disabled="!canCreate || createBusy || moveVisible || moveChecking" @click="openCreate(group)">新增节点</el-button>
       <el-button disabled title="组织批量操作尚未接入">批量操作</el-button>
     </header>
@@ -256,7 +355,31 @@ watch(() => [props.expectedSiteId, props.expectedLaunchId], () => { activeTab.va
           <el-empty v-else description="请选择一个组织节点查看资料" />
           <ul v-if="node && children.length"><li v-for="child in children" :key="identity(child.org_id)"><el-button link @click="choose([identity(child.org_id)])">{{ child.name }}</el-button></li></ul>
         </section>
-        <section v-if="gapText" class="tab-workspace detail-workspace"><el-alert :title="gapText" type="info" :closable="false" /></section>
+        <section v-if="activeTab === 'engineering'" class="tab-workspace detail-workspace engineering-workspace" aria-label="工程属性">
+          <header class="tab-heading"><div><h3>工程属性</h3><p>对已选设备设置建设阶段、参与调试或参与收集；未选择的字段保持不变。</p></div>
+            <el-button type="primary" :disabled="!moveCapability.update || !engineeringReady || engineeringBusy" @click="openEngineeringConfirm">修改所选 {{ engineeringRows.length }} 台</el-button></header>
+          <el-alert v-if="engineeringNotice" :title="engineeringNotice" type="success" :closable="false" />
+          <el-alert v-if="engineeringError" :title="engineeringError" type="warning" :closable="false" />
+          <div class="engineering-fields" :aria-disabled="!moveCapability.update || engineeringBusy">
+            <label>建设阶段<el-select v-model="engineeringFields.project_phase" :disabled="!moveCapability.update || engineeringBusy" aria-label="建设阶段"><el-option :value="null" label="不修改" /><el-option value="phase_1" label="一期" /><el-option value="phase_2" label="二期" /><el-option value="phase_3" label="三期" /><el-option value="other" label="其他" /><el-option value="unspecified" label="未指定" /></el-select></label>
+            <label>参与调试<el-select v-model="engineeringFields.debugging_status" :disabled="!moveCapability.update || engineeringBusy" aria-label="参与调试"><el-option :value="null" label="不修改" /><el-option value="included" label="参与" /><el-option value="excluded" label="不参与" /><el-option value="unspecified" label="未指定" /></el-select></label>
+            <label>参与收集<el-select v-model="engineeringFields.work_scope_status" :disabled="!moveCapability.update || engineeringBusy" aria-label="参与收集"><el-option :value="null" label="不修改" /><el-option value="included" label="参与" /><el-option value="excluded" label="不参与" /></el-select></label>
+          </div>
+          <el-alert v-if="!moveCapability.update" title="当前运行会话没有设备资料修改权限。" type="info" :closable="false" />
+          <el-alert v-else-if="engineeringRows.length > 500" title="最多可同时修改 500 台，请取消部分选择。" type="warning" :closable="false" />
+          <el-alert v-else-if="rows.some(row => !row.engineering_attributes)" title="后端尚未返回工程属性及并发版本，当前无法安全编辑。" type="warning" :closable="false" />
+          <div v-loading="loading && loaded" class="organization-table" :aria-busy="loading || engineeringBusy">
+            <el-empty v-if="!rows.length" description="没有符合条件的设备" />
+            <NcDataTable v-else :key="engineeringTableRevision" table-id="organization-engineering-attributes-v2" route-key="/rail-transit/infrastructure"
+              :data="rows" :columns="engineeringColumns" :compact="density === 'compact'" row-key="device_id" height="100%" @selection-change="selectEngineeringRows">
+              <template #cell-project_phase="{ row }">{{ engineeringLabel(row.engineering_attributes?.project_phase) }}</template>
+              <template #cell-debugging_status="{ row }">{{ engineeringLabel(row.engineering_attributes?.debugging_status) }}</template>
+              <template #cell-work_scope_status="{ row }">{{ engineeringLabel(row.engineering_attributes?.work_scope_status) }}</template>
+            </NcDataTable>
+          </div>
+          <p>列表当前页 {{ rows.length }} 台，可跨页累计选择，最多 500 台。每台设备独立校验版本，冲突项不会覆盖新资料。</p>
+        </section>
+        <section v-else-if="gapText" class="tab-workspace detail-workspace"><el-alert :title="gapText" type="info" :closable="false" /></section>
       </main>
     </div>
     <el-dialog :model-value="createVisible" :title="organizationMode === 'edit' ? '编辑组织节点' : '新增组织'" width="min(470px, 95vw)"
@@ -284,6 +407,11 @@ watch(() => [props.expectedSiteId, props.expectedLaunchId], () => { activeTab.va
         <el-button :disabled="createBusy" @click="closeCreate">取消</el-button>
         <el-button type="primary" :disabled="!(organizationMode === 'edit' ? canEdit : canCreate) || !createValid || createBusy" :loading="createBusy" @click="saveCreate">保存</el-button>
       </template>
+    </el-dialog>
+    <el-dialog :model-value="engineeringConfirmVisible" title="确认修改工程属性" width="min(520px, 95vw)" :close-on-click-modal="false" :show-close="!engineeringBusy" :close-on-press-escape="!engineeringBusy" @close="!engineeringBusy && (engineeringConfirmVisible = false)">
+      <p>将所选 {{ engineeringRows.length }} 台设备的已选择字段分别写入 V2 Static。每台设备按读取到的版本独立核验，冲突项保留现值。</p>
+      <el-alert v-if="engineeringError" :title="engineeringError" type="warning" :closable="false" />
+      <template #footer><el-button :disabled="engineeringBusy" @click="engineeringConfirmVisible = false">取消</el-button><el-button type="primary" :loading="engineeringBusy" :disabled="!engineeringReady || !moveCapability.update || engineeringBusy" @click="applyEngineeringAttributes">确认写入</el-button></template>
     </el-dialog>
     <el-dialog :model-value="moveVisible" title="调整设备组织归属" width="min(550px, 95vw)"
       :close-on-click-modal="false" :show-close="!moveBusy && !moveChecking" :close-on-press-escape="!moveBusy && !moveChecking" @close="closeMove">
@@ -328,10 +456,13 @@ watch(() => [props.expectedSiteId, props.expectedLaunchId], () => { activeTab.va
 <style scoped src="./infrastructureWorkspace.css"></style>
 <style scoped>
 .organization { min-height: 0; overflow: auto; }
+.engineering-fields { display: grid; grid-template-columns: repeat(3, minmax(150px, 1fr)); gap: 12px; }
+.engineering-fields label { display: grid; gap: 6px; color: var(--nc-text-secondary); }
 @container (max-width: 740px) {
   .workbench-columns { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(100px, .33fr) minmax(0, 1fr); }
   .workbench-columns.navigation-collapsed { grid-template-rows: auto minmax(0, 1fr); }
   .node-info-grid { grid-template-columns: 1fr; }
   .node-tabs { gap: 12px; overflow-x: auto; }
+  .engineering-fields { grid-template-columns: minmax(0, 1fr); }
 }
 </style>
