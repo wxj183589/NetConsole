@@ -200,9 +200,50 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
         assert events["MESH_ACTIVELINK_SWITCH"]["peer_radio_mac"]=="0200-0000-00a1"
         assert events[None]["state"]=="UNSUPPORTED"
         assert all(item["origin"]=="NATIVE_CAPTURE" for item in items)
+        from hashlib import sha256
+        ap_path="/api/v2/integer/history-index/ap-connection-events"
+        ap_scope={"site_id":params["site_id"],"requested_launch_id":params["requested_launch_id"],
+                  "device_id":"11","address_id":"22","role":"BACKUP",
+                  "received_from_ns":str(low),"received_before_ns":str(high+1)}
+        assert client.get(ap_path,params=ap_scope).status_code==401
+        assert client.get(ap_path,params=ap_scope|{"site_id":"999"},headers=headers).status_code==409
+        assert client.get(ap_path,params=ap_scope|{"address_id":"23"},headers=headers).status_code==403
+        assert client.get(ap_path,params=ap_scope|{"device_id":"99","address_id":"99","role":"PRIMARY"},headers=headers).status_code==403
+        assert client.get(ap_path,params=ap_scope|{"device_id":"011"},headers=headers).status_code==400
+        ap_response=client.get(ap_path,params=ap_scope,headers=headers)
+        assert ap_response.status_code==200,ap_response.text
+        ap_page=ap_response.json()
+        assert ap_page["evidence"]=="MAPPED_COMMITTED_TASKS_RAW_FACTS_RECONCILED"
+        assert ap_page["projection"]=="REPORTED_WMESH_AND_APMGR_EVENTS_ONLY_NOT_CONNECTION_STATE"
+        assert ap_page["device_id"]==11 and ap_page["address_id"]==22
+        assert ap_page["current_catalog_role"]=="BACKUP" and not ap_page["has_more"]
+        assert {item["reported_event_type"] for item in ap_page["items"]}=={
+            "MESH_LINKUP","MESH_LINKDOWN","MESH_ACTIVELINK_SWITCH",
+        }
+        selected=ap_page["items"][0]
+        assert all(selected[field] for field in (
+            "task_id","task_session_id","raw_session_id","raw_stream_id","sequence",
+            "raw_sha256","segment_receipt_sha256",
+        ))
+        raw_selection={**ap_scope,"source_id":str(selected["source_id"]),
+                       "generation_id":str(selected["generation_id"]),
+                       "raw_task_id":selected["task_id"],
+                       "raw_task_session_id":selected["task_session_id"],
+                       "raw_session_id":selected["raw_session_id"],
+                       "raw_stream_id":selected["raw_stream_id"],"raw_sequence":selected["sequence"],
+                       "raw_sha256":selected["raw_sha256"],
+                       "segment_receipt_sha256":selected["segment_receipt_sha256"],
+                       "raw_origin":selected["origin"]}
+        raw_response=client.get(ap_path,params=raw_selection,headers=headers)
+        assert raw_response.status_code==200,raw_response.text
+        expected_payload=next(payload for payload in (*datagrams,*streams)
+                              if sha256(payload).hexdigest()==selected["raw_sha256"])
+        assert raw_response.content==expected_payload
+        assert sha256(raw_response.content).hexdigest()==selected["raw_sha256"]
+        assert raw_response.headers["x-netconsole-raw-payload-sha256"]==selected["raw_sha256"]
+        assert raw_response.headers["x-netconsole-raw-receipt-sha256"]==selected["segment_receipt_sha256"]
         from datetime import UTC, datetime
         import base64
-        from hashlib import sha256
         export_scope={"site_id":params["site_id"],"requested_launch_id":params["requested_launch_id"],
                       "device_id":"11","address_id":"22","role":"BACKUP",
                       "from_at":datetime.fromtimestamp(low//1_000_000 / 1000,UTC).isoformat(timespec="milliseconds").replace("+00:00","Z"),
