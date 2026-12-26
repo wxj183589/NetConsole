@@ -47,6 +47,11 @@ const api = vi.hoisted(() => ({
 }))
 const nativeApi = vi.hoisted(() => ({ getTracksideApBusinessPage: vi.fn(), getTracksideApInventorySummary: vi.fn(), getTracksideApPlacement: vi.fn(), getTracksideApSelection: vi.fn(), listIntegerCatalogOrganizations: vi.fn(), getIntegerCatalogDevice: vi.fn(), getFitApOpticalPage: vi.fn(), getSwitchLldpPage: vi.fn() }))
 const opticalRaw = vi.hoisted(() => vi.fn())
+const parentApi = vi.hoisted(() => ({ current: vi.fn(), status: vi.fn(), start: vi.fn(), stop: vi.fn(), key: vi.fn() }))
+vi.mock('../../api/v2OpticalParent', () => ({
+  getOpticalParentCurrent: parentApi.current, getOpticalParentStatus: parentApi.status,
+  startOpticalParent: parentApi.start, stopOpticalParent: parentApi.stop, newOpticalParentIdempotencyKey: parentApi.key,
+}))
 vi.mock('../../api/v2CollectionHistory', async importOriginal => ({
   ...await importOriginal<typeof import('../../api/v2CollectionHistory')>(),
   getV2CollectionHistoryRawEvidence: opticalRaw,
@@ -646,6 +651,13 @@ describe('TracksideApBusinessView mounted behavior', () => {
     platformMocks.startOpticalBatch.mockReset()
     platformMocks.getOpticalBatch.mockReset()
     platformMocks.stopOpticalBatch.mockReset()
+    parentApi.current.mockReset()
+    parentApi.current.mockImplementation(async (scope: { siteId: string; launchId: string }) => ({ site_id: scope.siteId, launch_id: scope.launchId, parent_task_id: null, status: 'idle', items: [] }))
+    parentApi.status.mockReset()
+    parentApi.start.mockReset()
+    parentApi.stop.mockReset()
+    parentApi.key.mockReset()
+    parentApi.key.mockReturnValue('12345678-1234-4123-8123-123456789abc')
     platformMocks.requestV2NativeCollection.mockReset()
     ;(platformMocks as { recoverV2NativeCollection: unknown }).recoverV2NativeCollection = undefined
     nativeApi.getTracksideApBusinessPage.mockReset()
@@ -725,7 +737,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     platformMocks.v2OpticalBatch = true
     platformMocks.v2RuntimeCollectionOperations = ['fit-ap']
     platformMocks.getOpticalBatch.mockResolvedValue({site_id:scope.siteId,launch_id:scope.launchId,batch_id:null,status:'idle',items:[]})
-    platformMocks.startOpticalBatch.mockResolvedValue({status:'cancelled'})
+    parentApi.start.mockResolvedValue({site_id:scope.siteId,launch_id:scope.launchId,parent_task_id:71,status:'cancelled',items:[]})
     setSiteContextMode('v2-product')
     setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId })
     const router = createRouter({ history: createMemoryHistory(), routes: [
@@ -787,8 +799,10 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(buttons(wrapper, '采集当前组织全部 AP 光衰')[0].attributes('disabled')).toBeUndefined()
     await buttons(wrapper, '采集当前组织全部 AP 光衰')[0].trigger('click')
     await flushPromises()
-    expect(platformMocks.startOpticalBatch).toHaveBeenCalledExactlyOnceWith(readyItems.map(row=>({
-      device_id:row.device_id,address_id:row.address_id,ac_id:row.ac_id,role:'BACKUP',address:row.address})))
+    expect(parentApi.start).toHaveBeenCalledExactlyOnceWith(scope, {
+      organization_id:orgId, include_descendants:true, ap_name:null, role:'BACKUP',
+    }, '12345678-1234-4123-8123-123456789abc')
+    expect(platformMocks.startOpticalBatch).not.toHaveBeenCalled()
     // Selecting the same-named unrelated organization by exact identity
     // neither includes the prior station nor infers a shared plan.
     await wrapper.findAll('select')[0].setValue('org:5')
