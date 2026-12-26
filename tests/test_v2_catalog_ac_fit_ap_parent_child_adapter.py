@@ -78,6 +78,7 @@ def test_adapter_dispatch_preserves_exact_integer_task_and_raw_receipt(child_kin
     assert (result.task_id, result.session_id, result.operation) == (101, 102, operation)
     assert result.raw_receipt_sha256 == "c" * 64
     assert {item["kind"] for item in result.receipt_refs} == {"raw_payload", "raw_receipt"}
+    assert adapter._prepared == {}
     assert adapter.read_parent_child(101, 102) is result
 
 
@@ -114,3 +115,23 @@ def test_adapter_rejects_cross_kind_binding_and_forged_prepared_object():
             parent_task_id=99, child_ref="d" * 64, scope=object(),
             identity=SimpleNamespace(child_kind="FIT_AP_OPTICAL"), request_id="f" * 32, admit=lambda *_: None,
         )
+
+
+def test_adapter_releases_retained_owner_after_later_terminal_read():
+    coordinator = _Coordinator("AC_FIT_AP_RESOURCES", _evidence("AC_FIT_AP_RESOURCES"))
+    adapter = CatalogAcFitApParentChildAdapter(coordinator, "AC_RESOURCES")
+    prepared = _prepare(adapter, "AC_FIT_AP_RESOURCES")
+
+    def interrupted_dispatch(_prepared):
+        raise RuntimeError("dispatch interrupted")
+
+    coordinator.dispatch_parent_child = interrupted_dispatch
+
+    with pytest.raises(RuntimeError, match="dispatch interrupted"):
+        adapter.dispatch_parent_child(prepared)
+    assert adapter._prepared == {(101, 102): prepared}
+
+    result = adapter.read_parent_child(101, 102)
+
+    assert result.outcome == "OBSERVED"
+    assert adapter._prepared == {}

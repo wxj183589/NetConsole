@@ -75,6 +75,7 @@ class CatalogAcFitApParentChildAdapter:
                 raise PermissionError("prepared AC/FIT-AP child identity changed")
         evidence = self._coordinator.dispatch_parent_child(prepared.native_prepared)
         self._verify_evidence(evidence, prepared.task_id, prepared.session_id, prepared.operation, require_terminal=True)
+        self._forget_terminal(prepared.task_id, prepared.session_id)
         return evidence
 
     def read_parent_child(self, task_id: int, session_id: int):
@@ -85,7 +86,14 @@ class CatalogAcFitApParentChildAdapter:
             raise PermissionError("native AC/FIT-AP persisted result identity differs")
         if hasattr(result, "operation"):
             self._verify_evidence(result, task_id, session_id, self._operation, require_terminal=False)
+            if getattr(result, "outcome", None) in _TERMINAL_OUTCOMES:
+                self._forget_terminal(task_id, session_id)
         return result
+
+    def _forget_terminal(self, task_id: int, session_id: int) -> None:
+        """Release strong owner references after exact terminal evidence is verified."""
+        with self._lock:
+            self._prepared.pop((task_id, session_id), None)
 
     @staticmethod
     def _verify_evidence(evidence, task_id, session_id, operation, *, require_terminal):
