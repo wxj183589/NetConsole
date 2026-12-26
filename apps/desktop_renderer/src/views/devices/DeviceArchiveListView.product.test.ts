@@ -154,6 +154,23 @@ it('rejects mis-scoped history and clears old evidence after target change or ru
   wrapper.unmount()
 })
 
+it('uses the backend history cursor instead of treating a full terminal page as another page', async () => {
+  const terminalItems = Array.from({ length: 20 }, (_, index) => ({
+    ...item, task_id: String(BigInt(task) + BigInt(index)), observed_at_ns: String(BigInt(item.observed_at_ns) + BigInt(index)),
+    raw_receipt_sha256: null,
+  }))
+  m.history.mockResolvedValueOnce({ ...scope, operation: 'SWITCH_LLDP', device_id: device, address_id: backup,
+    evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: terminalItems, next_cursor: null })
+  const wrapper = await render()
+  await button(wrapper, '查看').trigger('click'); await flushPromises()
+  await wrapper.get('select[aria-label="档案管理地址"]').setValue(backup)
+  await wrapper.get('select[aria-label="档案观测类型"]').setValue('SWITCH_LLDP')
+  await button(wrapper, '读取采集档案').trigger('click'); await flushPromises()
+  expect(m.history).toHaveBeenCalledOnce()
+  expect(button(wrapper, '下一页历史').attributes('disabled')).toBeDefined()
+  wrapper.unmount()
+})
+
 
 it('exports only the visible applied native organization scope via a user-selected backend download', async () => {
   const wrapper = await render()
