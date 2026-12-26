@@ -284,7 +284,11 @@ class TracksideOpticalParentService:
             raise ValueError("parent scope or site differs from its durable journal")
         current = self._repository.read_parent_journal(site, parent.parent_task_id)
         results = []
-        for child in self._repository.read_parent_children(site, parent.parent_task_id):
+        # Journal order is based on content hashes. Move AC refreshes ahead
+        # of their dependent FIT-AP work while keeping the remaining order.
+        children = self._repository.read_parent_children(site, parent.parent_task_id)
+        children = sorted(children, key=lambda item: item.identity.child_kind != TracksideOpticalChildKind.AC_RESOURCES)
+        for child in children:
             current = self._repository.read_parent_journal(site, parent.parent_task_id)
             if current.cancel_intent and child.state == "PENDING":
                 current = self._repository.finish_pending_child(
@@ -295,6 +299,18 @@ class TracksideOpticalParentService:
             if child.state != "PENDING":
                 continue
             kind = TracksideOpticalChildKind(child.identity.child_kind)
+            if kind is TracksideOpticalChildKind.FIT_AP_OPTICAL and not self._fit_ap_ac_current_is_usable(
+                site, parent.parent_task_id, scope, child,
+            ):
+                # No FIT-AP Tasks owner is admitted without current AC resource
+                # evidence from the exact successful AC child attempt.  The
+                # durable child remains an explicit failed dependency outcome.
+                current = self._repository.read_parent_journal(site, parent.parent_task_id)
+                current = self._repository.finish_pending_child(
+                    site, parent.parent_task_id, child.child_ref,
+                    expected_revision=current.revision, outcome="CANCELLED" if current.cancel_intent else "FAILED",
+                )
+                continue
             adapter = self._adapters[kind]
             admitted: list[ParentChildAdmission] = []
 
@@ -344,6 +360,29 @@ class TracksideOpticalParentService:
             )
             results.append(evidence)
         return current, tuple(results)
+
+    def _fit_ap_ac_current_is_usable(self, site, parent_task_id, scope, child) -> bool:
+        """Require exact AC Current published by its preceding parent child."""
+        identity = child.identity
+        frozen_targets = [target for target in scope.targets if target.device_id == str(identity.scope_target_id)]
+        if len(frozen_targets) != 1 or frozen_targets[0].kind != "fit_ap":
+            return False
+        frozen = frozen_targets[0]
+        if frozen.ac_state != "ready" or frozen.ac_id is None:
+            return False
+        current_children = self._repository.read_parent_children(site, parent_task_id)
+        ac_children = [
+            item for item in current_children
+            if item.identity.child_kind == TracksideOpticalChildKind.AC_RESOURCES.value
+            and item.identity.target_id == int(frozen.ac_id)
+        ]
+        if len(ac_children) != 1:
+            return False
+        ac_child = ac_children[0]
+        attempt = ac_child.latest_attempt
+        if ac_child.state != "OBSERVED" or attempt is None or attempt.outcome != "OBSERVED":
+            return False
+        return _ac_current_matches_attempt(site, ac_child.identity, attempt)
 
     def cancel(self, site, parent_task_id: int, *, request_cancel: bool = True):
         """Stop exact active owners and terminalize only children with no owner."""
@@ -483,6 +522,31 @@ def _journal_with_revision(parent, revision: int):
     if type(revision) is not int or revision != parent.revision + 1:
         raise ValueError("parent journal revision must advance exactly once")
     return replace(parent, revision=revision, aggregate_state="RUNNING")
+
+
+def _ac_current_matches_attempt(site, identity, attempt) -> bool:
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
+    from netconsole.repositories.v2_persistent_fit_ap_resources import read_fit_ap_resource_current
+
+    payload_digests = [ref.get("sha256") for ref in attempt.receipt_refs if ref.get("kind") == "raw_payload"]
+    if len(payload_digests) != 1 or type(payload_digests[0]) is not str or attempt.raw_receipt_sha256 is None:
+        return False
+    with site.transaction_guard():
+        current = read_fit_ap_resource_current(site, ac_id=identity.target_id, address_id=identity.address_id)
+        if (current.get("status"), current.get("source_id"), current.get("generation_id"), current.get("evidence")) != (
+            "observed", attempt.source_id, attempt.generation_id, payload_digests[0],
+        ) or not current.get("items"):
+            return False
+        history = read_collection_history_task(site, attempt.owner_task_id)
+        return history is not None and (
+            history.session_id, history.operation, history.source_id, history.generation_id,
+            history.device_id, history.address_id, history.role, history.outcome, history.observed_at_ns,
+            history.fact_count, history.raw_receipt_sha256,
+        ) == (
+            attempt.owner_session_id, "AC_FIT_AP_RESOURCES", attempt.source_id, attempt.generation_id,
+            identity.target_id, identity.address_id, identity.address_role, "OBSERVED", current["observed_at_ns"],
+            len(current["items"]), attempt.raw_receipt_sha256,
+        )
 
 
 def _is_evidence(value: object) -> bool:
