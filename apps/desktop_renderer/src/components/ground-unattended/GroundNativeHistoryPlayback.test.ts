@@ -41,7 +41,7 @@ const picker = defineComponent({ name: 'ElDatePicker', props: ['modelValue'], em
 const button = defineComponent({ props: { disabled: Boolean }, emits: ['click'], setup(props, { emit, slots }) { return () => h('button', { disabled: props.disabled, onClick: (event: MouseEvent) => emit('click', event) }, slots.default?.()) } })
 const alert = defineComponent({ name:'ElAlert', props:['title'], setup(props) { return () => h('div', {role:'alert'}, props.title) } })
 function open() {
-  return mount(GroundNativeHistoryPlayback, { global: { stubs: { ElSelect: select, ElOption: true, ElDatePicker: picker, ElInput: input, ElButton: button, ElAlert: alert, ElTable: true, ElTableColumn: true } } })
+  return mount(GroundNativeHistoryPlayback, { props: { visible: true }, global: { stubs: { ElSelect: select, ElOption: true, ElDatePicker: picker, ElInput: input, ElButton: button, ElAlert: alert, ElTable: true, ElTableColumn: true } } })
 }
 beforeEach(() => {
   activeSiteContext.value = { siteId: binding.siteId, displayName: '站点', revision: binding.launchId }
@@ -117,6 +117,7 @@ it('exports only the supported Heartbeat V2 range through the native download ca
   wrapper.findAllComponents({ name: 'ElSelect' })[0]!.vm.$emit('update:modelValue', 'HEARTBEAT')
   wrapper.findAllComponents({ name: 'ElSelect' })[1]!.vm.$emit('update:modelValue', '17'); await flushPromises()
   wrapper.findAllComponents({ name: 'ElSelect' })[2]!.vm.$emit('update:modelValue', '13')
+  await flushPromises()
   wrapper.findComponent({ name: 'ElDatePicker' }).vm.$emit('update:modelValue', [new Date('2026-12-21T00:00:00Z'), new Date('2026-12-22T00:00:00Z')]); await flushPromises()
   await wrapper.findAll('button').find(item => item.text() === '导出 V2 Raw/Facts')!.trigger('click'); await flushPromises()
   expect(mocks.download).toHaveBeenCalledWith(expect.objectContaining({
@@ -1141,8 +1142,10 @@ it('retains two explicitly selected addresses for one exact multi-address save, 
   wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]);await flushPromises()
   await button('导出所选多地址 Raw/Facts').trigger('click');await flushPromises()
   expect(mocks.download).toHaveBeenCalledOnce()
-  expect(mocks.download.mock.calls[0]?.[0].query).toEqual({site_id:'19',requested_launch_id:binding.launchId,operation:'QUICK_PING',
-    from_at:'2026-12-21T00:00:00.000Z',before_at:'2026-12-22T00:00:00.000Z',format:'json',targets:'[["17","13"],["17","14"]]'})
+  const request = mocks.download.mock.calls[0]![0]
+  expect(request.query).toEqual({site_id:'19',requested_launch_id:binding.launchId,operation:'QUICK_PING',
+    from_at:'2026-12-21T00:00:00.000Z',before_at:'2026-12-22T00:00:00.000Z',format:'json',targets:'[["17","13","BACKUP"],["17","14","PRIMARY"]]'})
+  expect(validatePersistentArtifactRequest(request, binding).query).toEqual(request.query)
   expect(wrapper.text()).toContain('多地址 V2 Raw/Facts 对账文件已保存')
   siteContextState.value='switching';await flushPromises()
   expect(wrapper.find('[aria-label="多地址连续时间范围导出"]').exists()).toBe(false)
@@ -1242,7 +1245,7 @@ it('exports both verified probe sources together only after an explicit combined
   wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]);await flushPromises()
   await button('联合导出快速 Ping + Heartbeat').trigger('click');await flushPromises()
   expect(mocks.download).toHaveBeenCalledOnce()
-  expect(mocks.download.mock.calls[0]?.[0].query).toMatchObject({operation:'PROBE_COMBINED',targets:'[["17","13"]]'})
+  expect(mocks.download.mock.calls[0]?.[0].query).toMatchObject({operation:'PROBE_COMBINED',targets:'[["17","13","BACKUP"]]'})
   expect(wrapper.text()).toContain('Quick Ping + Heartbeat 联合 Raw/Facts 对账文件已保存')
   wrapper.unmount()
 })
@@ -1300,7 +1303,7 @@ it('selects explicitly checked management addresses from the actual station cand
   expect(wrapper.text()).toContain('已选 2 / 16')
   wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]);await flushPromises()
   await button('联合导出快速 Ping + Heartbeat').trigger('click');await flushPromises()
-  expect(mocks.download.mock.calls[0]?.[0].query).toMatchObject({operation:'PROBE_COMBINED',targets:'[["17","13"],["18","14"]]'})
+  expect(mocks.download.mock.calls[0]?.[0].query).toMatchObject({operation:'PROBE_COMBINED',targets:'[["17","13","PRIMARY"],["18","14","BACKUP"]]'})
   loc.vm.$emit('update:modelValue','');loc.vm.$emit('change','');await flushPromises()
   expect(wrapper.find('[aria-label="工程范围管理地址"]').exists()).toBe(false)
   expect(wrapper.text()).toContain('已选 0 / 16')

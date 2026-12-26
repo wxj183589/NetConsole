@@ -799,9 +799,13 @@ def open_v2_persistent_catalog(
                 import json
                 try:
                     values=json.loads(targets)
-                    if (type(values) is not list or not 1<=len(values)<=16 or any(type(pair) is not list or len(pair)!=2 or any(type(value) is not str for value in pair) for pair in values)):
+                    if (type(values) is not list or not 1 <= len(values) <= 16
+                            or any(type(target) is not list or len(target) != 3
+                                   or any(type(value) is not str for value in target)
+                                   or target[2] not in {"PRIMARY", "BACKUP"} for target in values)):
                         raise ValueError
-                    selected_targets=tuple(tuple(_optional_id(value) for value in pair) for pair in values)
+                    selected_targets = tuple((_optional_id(device), _optional_id(address), selected_role)
+                                             for device, address, selected_role in values)
                 except (ValueError,TypeError,RecursionError):
                     raise HTTPException(400,"invalid enrolled V2 multi-target export selection",headers=_NO_STORE) from None
             if runtime_admission is not None:

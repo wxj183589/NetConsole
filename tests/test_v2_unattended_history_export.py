@@ -281,6 +281,42 @@ def test_enrolled_syslog_export_refuses_cut_original_segment_without_attachment(
         export.build_enrolled_unattended_history_export(runtime,**(selection|{"before_at":end}))
 
 
+def test_enrolled_multi_address_export_refuses_a_changed_role(monkeypatch):
+    from contextlib import contextmanager
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.repositories import v2_integer_catalog, v2_persistent_history_index
+
+    site = SimpleNamespace(site_id=19, active=lambda: True)
+    roles = {13: "BACKUP"}
+
+    @contextmanager
+    def held(_runtime, *, exclusive=False):
+        assert exclusive
+        yield site, None, None
+
+    def get_device(_catalog, device_id, *, after_address_id, limit):
+        assert device_id == 17 and limit == 1
+        address_id = after_address_id + 1
+        return SimpleNamespace(addresses=SimpleNamespace(items=[
+            SimpleNamespace(address_id=address_id, role=roles[address_id]),
+        ]))
+
+    def read_index(*_args, **_kwargs):
+        pytest.fail("role drift must be rejected before reading history")
+
+    monkeypatch.setattr(ProductRuntimeAdmission, "hold_site", held)
+    monkeypatch.setattr(ProductRuntimeAdmission, "collector_guard_drained", property(lambda _: True))
+    monkeypatch.setattr(v2_integer_catalog, "IntegerCatalog", lambda _site: SimpleNamespace(
+        get_device=lambda *args, **kwargs: get_device(None, *args, **kwargs),
+    ))
+    monkeypatch.setattr(v2_persistent_history_index, "read_history_index", read_index)
+    runtime = object.__new__(ProductRuntimeAdmission)
+    request = dict(operation="HEARTBEAT", from_at="2027-01-15T00:00:00Z", before_at="2027-01-16T00:00:00Z",
+                   targets=((17, 13, "PRIMARY"),))
+    with pytest.raises(ValueError, match="所选管理地址角色已变化"):
+        enrolled_export.build_enrolled_unattended_history_export(runtime, **request)
+
+
 def test_enrolled_mesh_export_reconciles_history_tasks_facts_and_raw(monkeypatch):
     from contextlib import contextmanager
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission

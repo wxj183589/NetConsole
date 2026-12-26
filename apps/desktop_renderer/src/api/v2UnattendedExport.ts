@@ -1,4 +1,5 @@
 import type { BackendDownloadRequest } from '../../../desktop_electron/src/shared/bridge'
+import type { HistoryRole } from './v2IntegerHistoryIndex'
 
 export type V2UnattendedExportOperation = 'QUICK_PING' | 'HEARTBEAT' | 'SYSLOG' | 'PROBE_COMBINED'
 
@@ -11,7 +12,7 @@ export interface V2UnattendedExportSelection {
   deviceId?: string
   addressId?: string
   collectionId?: string
-  targets?: readonly { deviceId: string; addressId: string }[]
+  targets?: readonly { deviceId: string; addressId: string; role: HistoryRole }[]
 }
 
 export function v2UnattendedHistoryDownloadRequest(selection: V2UnattendedExportSelection): BackendDownloadRequest {
@@ -20,7 +21,7 @@ export function v2UnattendedHistoryDownloadRequest(selection: V2UnattendedExport
   if (targets !== undefined) {
     const validId = (id: string) => /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n
     if (selection.operation === 'SYSLOG' || selection.deviceId !== undefined || selection.addressId !== undefined || selection.collectionId !== undefined
-      || targets.length < 1 || targets.length > 16 || targets.some(t => !validId(t.deviceId) || !validId(t.addressId))
+      || targets.length < 1 || targets.length > 16 || targets.some(t => !validId(t.deviceId) || !validId(t.addressId) || !['PRIMARY','BACKUP'].includes(t.role))
       || new Set(targets.map(t => t.deviceId + ':' + t.addressId)).size !== targets.length) throw new Error('V2 多地址导出范围无效')
   }
   if (targets === undefined && selection.operation === 'PROBE_COMBINED') throw new Error('联合探测导出必须明确选择管理地址')
@@ -36,7 +37,7 @@ export function v2UnattendedHistoryDownloadRequest(selection: V2UnattendedExport
     format: 'json',
   }
   if (targets !== undefined) {
-    query.targets = JSON.stringify(targets.map(t => [t.deviceId,t.addressId]))
+    query.targets = JSON.stringify(targets.map(t => [t.deviceId,t.addressId,t.role]))
   } else if (selection.operation !== 'SYSLOG') {
     query.device_id = selection.deviceId!
     query.address_id = selection.addressId!

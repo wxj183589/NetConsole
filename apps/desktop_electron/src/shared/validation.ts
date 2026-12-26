@@ -1215,8 +1215,10 @@ function validateNativeUnattendedExportScope(query: Record<string, string>, allo
     try {
       const targets: unknown = JSON.parse(query.targets)
       validTargets = Array.isArray(targets) && targets.length >= 1 && targets.length <= 16
-        && targets.every(t => Array.isArray(t) && t.length === 2 && t.every(id => typeof id === 'string' && validId(id)))
-        && new Set(targets.map(t => t.join(':'))).size === targets.length
+        && targets.every(t => Array.isArray(t) && t.length === 3
+          && typeof t[0] === 'string' && validId(t[0]) && typeof t[1] === 'string' && validId(t[1])
+          && (t[2] === 'PRIMARY' || t[2] === 'BACKUP'))
+        && new Set(targets.map(t => t[0] + ':' + t[1])).size === targets.length
     } catch { validTargets = false }
   }
   if (!validId(query.site_id) || !/^[a-f0-9]{32}$/.test(query.requested_launch_id)

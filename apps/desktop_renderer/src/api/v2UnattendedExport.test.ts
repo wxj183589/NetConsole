@@ -33,9 +33,9 @@ describe('v2UnattendedHistoryDownloadRequest', () => {
 })
 
 it('encodes only explicit distinct multi-address QP/HB targets and never widens Syslog', () => {
-  const targets=[{deviceId:'17',addressId:'13'},{deviceId:'17',addressId:'14'}]
+  const targets=[{deviceId:'17',addressId:'13',role:'BACKUP' as const},{deviceId:'17',addressId:'14',role:'PRIMARY' as const}]
   const request=v2UnattendedHistoryDownloadRequest({...base,operation:'HEARTBEAT',targets})
-  expect(JSON.parse(request.query!.targets!)).toEqual([['17','13'],['17','14']])
+  expect(JSON.parse(request.query!.targets!)).toEqual([['17','13','BACKUP'],['17','14','PRIMARY']])
   expect(request.query).not.toHaveProperty('device_id')
   expect(request.query).not.toHaveProperty('address_id')
   expect(()=>v2UnattendedHistoryDownloadRequest({...base,operation:'SYSLOG',targets})).toThrow('多地址')
@@ -44,10 +44,10 @@ it('encodes only explicit distinct multi-address QP/HB targets and never widens 
 })
 
 it('makes a single combined probe request requiring explicit address pairs, without site-wide Syslog',()=>{
-  const targets=[{deviceId:'17',addressId:'13'},{deviceId:'17',addressId:'14'}]
+  const targets=[{deviceId:'17',addressId:'13',role:'BACKUP' as const},{deviceId:'17',addressId:'14',role:'PRIMARY' as const}]
   expect(v2UnattendedHistoryDownloadRequest({...base,operation:'PROBE_COMBINED',targets}).query).toEqual({
     site_id:base.siteId,requested_launch_id:base.launchId,operation:'PROBE_COMBINED',format:'json',from_at:base.from,before_at:base.before,
-    targets:'[["17","13"],["17","14"]]'})
+    targets:'[["17","13","BACKUP"],["17","14","PRIMARY"]]'})
   expect(()=>v2UnattendedHistoryDownloadRequest({...base,operation:'PROBE_COMBINED',deviceId:'17',addressId:'13'})).toThrow('明确选择')
 })
 

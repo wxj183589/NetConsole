@@ -122,7 +122,7 @@ const multiExportSelection = computed(() => {
     ||!Number.isFinite(start.getTime())||!Number.isFinite(end.getTime())||end<=start||end.getTime()-start.getTime()>31*86_400_000
     ||kind.value==='SYSLOG')return undefined
   return {...binding,operation:kind.value,from:start.toISOString(),before:end.toISOString(),
-    targets:multiTargets.value.map(({deviceId,addressId})=>({deviceId,addressId}))}
+    targets:multiTargets.value.map(({deviceId,addressId,role})=>({deviceId,addressId,role}))}
 })
 const multiQueryOpen=ref(false),singleReplayOpen=ref(false)
 const multiOtherProbe=ref(false),multiSyslog=ref(false),multiMeshLocal=ref(false),multiMeshPeer=ref(false)
