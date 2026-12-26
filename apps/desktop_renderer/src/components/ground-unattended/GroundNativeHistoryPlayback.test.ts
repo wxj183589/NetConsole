@@ -1405,7 +1405,7 @@ it('queries independently approved Syslog before and after a verified loss strea
     capture_launch_id:null,received_utc:at(seconds),received_at:at(seconds)}))
   mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,enrolled_history_read:true})
   mocks.index.mockImplementation(async selection=>({items:selection.kind==='HEARTBEAT'?probes:[],has_more:false,next_cursor:null}))
-  mocks.enrolledHeartbeat.mockImplementation(async (_selection,item)=>({received_at:item.received_at,outcome:'NO_REPLY',rtt_ms:null,observed_target:'10.0.0.3'}))
+  mocks.enrolledHeartbeat.mockImplementation(async (_selection,item)=>({received_at:item.received_at,probe_sequence:item.sequence,outcome:'NO_REPLY',rtt_ms:null,timeout_ms:1000,observed_target:'10.0.0.3'}))
   let finish!:(value:unknown)=>void
   const empty={items:[],has_more:false,next_cursor:null,evidence:'ENROLLED_TASKS_RAW_FACTS_RECONCILED'}
   mocks.enrolledSyslog.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve})).mockResolvedValue(empty)
