@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 import json
 import re
+from types import SimpleNamespace
 
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
     ApprovedV2CollectorReservation, _reserve_persistent_v2_collector,
@@ -234,6 +235,32 @@ def _decode(
     if offset != len(raw):
         raise ValueError("unconfirmed Syslog Raw tail; preserve evidence")
     return tuple(result)
+
+
+def verify_indexed_native_syslog_segment(
+    *, site_id: int, locator: str, fact_count: int | None, receipt_sha256: str, raw: bytes, receipt: bytes,
+) -> None:
+    """Validate a native segment against its persisted History slot and record count."""
+    match = re.fullmatch(
+        r"syslog/run-([1-9][0-9]{0,18})-session-([1-9][0-9]{0,18})-stream-([1-9][0-9]{0,18})"
+        r"/([1-9][0-9]{0,18})\.raw", locator,
+    )
+    body = json.loads(receipt)
+    first = body.get("first") if type(body) is dict else None
+    revision = body.get("revision") if type(body) is dict else None
+    if (match is None or type(first) is not str or not re.fullmatch(r"[1-9][0-9]{0,18}", first)
+            or type(revision) is not str or not re.fullmatch(r"[0-9a-f]{64}", revision)):
+        raise ValueError("invalid indexed native Syslog receipt scope")
+    run_id, session_id, stream_id, segment_id = (require_id(int(value)) for value in match.groups())
+    # The listener session is separate from the Tasks session allocated for each segment.
+    slot = SimpleNamespace(
+        scope=IntegerSyslogRawAdmission(site_id, run_id, session_id, stream_id),
+        settings_revision=revision, segment_id=segment_id, first_sequence=require_id(int(first)),
+    )
+    if fact_count is None:
+        raise ValueError("indexed Syslog receipt lacks a committed record count")
+    witness = PersistentSyslogSeal(fact_count, sha256(raw).hexdigest(), receipt_sha256)
+    _decode(slot, witness, raw, receipt)
 
 
 def read_closed_persistent_syslog_segment(

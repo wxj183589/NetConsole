@@ -1067,6 +1067,14 @@ def read_collection_raw_evidence(site: _ReadOnlySite, task_id: int) -> tuple[Col
     payload = _read_bounded(raw_path, _COLLECTION_RAW_MAX_BYTES)
     if not site.active():
         raise ValueError("persistent collection History lease ended during Raw read")
+    if item.operation == "SYSLOG" and not item.raw_locator.startswith("machine-transfer/"):
+        from netconsole.application.rail_transit.v2_persistent_syslog_segment import verify_indexed_native_syslog_segment
+
+        verify_indexed_native_syslog_segment(
+            site_id=item.site_id, locator=item.raw_locator, fact_count=item.fact_count,
+            receipt_sha256=item.raw_receipt_sha256, raw=payload, receipt=receipt,
+        )
+        return item, payload, receipt
     metadata = json.loads(receipt)
     if item.operation == "SYSLOG":
         if not isinstance(metadata, dict) or metadata.get("raw_sha256") != sha256(payload).hexdigest():

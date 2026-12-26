@@ -60,6 +60,54 @@ def test_one_shared_admission_lifecycle_and_history_raw_binding(collection_site)
         assert db.execute("SELECT session_id FROM collection_admissions").fetchone() == (9001,)
 
 
+def _publish_indexed_syslog(view, admission, *, damage=None, outcome="OBSERVED"):
+    from netconsole.application.rail_transit.v2_persistent_syslog_segment import _canonical, _encode_records
+    from netconsole.services.ground_unattended.integer_syslog_ingress import (
+        IntegerSyslogEnvelope, IntegerSyslogRawAdmission, IntegerSyslogTransport,
+    )
+
+    scope = IntegerSyslogRawAdmission(view.site_id, 7, 8, 9)
+    envelope = IntegerSyslogEnvelope(
+        view.site_id, 7, 8, 9, 1, b"<13>syslog segment", "127.0.0.1", 514, IntegerSyslogTransport.UDP, 21,
+    )
+    payload, receipt = _encode_records(scope, "a" * 64, 1, 1, (envelope,))
+    if damage is not None:
+        metadata = json.loads(receipt)
+        if damage == "missing_fields":
+            metadata = {"raw_sha256": metadata["raw_sha256"]}
+        elif damage == "wrong_scope":
+            metadata["scope"][2] = "10"
+        elif damage == "wrong_size":
+            metadata["records"][0][0] -= 1
+        receipt = _canonical(metadata)
+    locator = "syslog/run-7-session-8-stream-9/1.raw"
+    raw = view.directory / "raw" / locator
+    raw.parent.mkdir(parents=True)
+    raw.write_bytes(payload)
+    raw.with_suffix(".receipt").write_bytes(receipt)
+    finish_collection_task(
+        view, admission, outcome=outcome, fact_count=1,
+        raw_receipt_sha256=hashlib.sha256(receipt).hexdigest(), raw_file_id="b" * 32,
+        receipt_file_id="c" * 32, raw_locator=locator, observed_at_ns=22,
+    )
+    return payload, receipt
+
+
+@pytest.mark.parametrize("damage", ["missing_fields", "wrong_scope", "wrong_size"])
+def test_closed_syslog_raw_rejects_malformed_indexed_receipt(collection_site, damage):
+    from netconsole.repositories.v2_persistent_collection_tasks import read_closed_collection_raw
+
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    admission = admit_collection_task(
+        view, operation="SYSLOG", session_id=7, source_id=None, generation_id=None,
+        device_id=None, address_id=None, role=None, admitted_at_ns=20,
+    )
+    transition_collection_task(view, admission, expected="ADMITTED", state="RUNNING")
+    _publish_indexed_syslog(view, admission, damage=damage)
+    with pytest.raises(ValueError, match="Syslog"):
+        read_closed_collection_raw(view, admission.task_id)
+
+
 def test_collection_session_cannot_be_reused(collection_site):
     view = _ReadOnlySite(collection_site.directory, 1, Event())
     kwargs = dict(operation="SWITCH_LLDP", session_id=9001, source_id=2, generation_id=3,
@@ -356,18 +404,7 @@ def test_site_level_syslog_admission_keeps_device_scope_empty_and_replays_raw(co
     )
     transition_collection_task(view, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
     transition_collection_task(view, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
-    raw_dir = collection_site.directory / "raw" / "syslog" / "run-11-session-12-stream-13"
-    raw_dir.mkdir(parents=True)
-    payload = b"<13>syslog segment"
-    receipt = json.dumps({"raw_sha256": hashlib.sha256(payload).hexdigest()}, separators=(",", ":")).encode()
-    (raw_dir / "1.raw").write_bytes(payload)
-    (raw_dir / "1.receipt").write_bytes(receipt)
-    finish_collection_task(
-        view, admission, outcome="RAW_ONLY", fact_count=1,
-        raw_receipt_sha256=hashlib.sha256(receipt).hexdigest(),
-        raw_file_id="d" * 32, receipt_file_id="e" * 32,
-        raw_locator="syslog/run-11-session-12-stream-13/1.raw", observed_at_ns=21,
-    )
+    payload, _ = _publish_indexed_syslog(view, admission, outcome="RAW_ONLY")
     page = read_collection_history(view, operation="SYSLOG", device_id=None, address_id=None)
     assert page[0].device_id is None and page[0].address_id is None and page[0].outcome == "RAW_ONLY"
     from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw
