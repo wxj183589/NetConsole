@@ -78,7 +78,7 @@ function current(site: string, launch: string, device: string, address: string) 
     && addresses.value.some(row => identity(row.address_id) === address)
 }
 
-const portAddressId = computed(() => {
+const selectedAddressId = computed(() => {
   try {
     return current(props.siteId, props.launchId, identity(props.detail.device.device_id), selectedAddress.value)
       ? selectedAddress.value : ''
@@ -219,32 +219,9 @@ function selectAddress(id: string) {
         {{ address.role === 'PRIMARY' ? '主' : '备' }} · {{ address.address }}
       </button>
     </div>
-    <p v-if="state === 'idle' && addresses.length">选择管理地址读取已保存观测；交换机 LLDP 可在独立批准时从此处采集一次。</p>
+    <p v-if="state === 'idle' && addresses.length && kind !== 'switch'">选择管理地址读取已保存观测。</p>
     <p v-else-if="state === 'loading'" role="status">正在读取已保存的观测记录…</p>
     <p v-else-if="state === 'error'" role="alert">当前观测资料无法核验，请重新读取。</p>
-    <template v-else-if="lldp">
-      <div v-if="collectionAvailable && !collecting && !collectionResult" class="fact-actions">
-        <el-button link type="primary" @click="collectSwitch">采集一次 LLDP</el-button>
-      </div>
-      <p v-else-if="collecting" role="status">正在执行已批准的 LLDP 采集并保存原始数据…</p>
-      <p v-else-if="collectionResult?.status === 'observed'" role="status">本次 LLDP 已发布：{{ collectionResult.count }} 个邻居。</p>
-      <p v-else-if="collectionResult?.status === 'raw_only'" role="alert">原始数据已保存，但本次未发布当前 LLDP。</p>
-      <p v-else-if="collectionUnconfirmed" role="alert">本次 LLDP 结果未确认，不会自动重试，请刷新核对。</p>
-      <p v-else-if="collectionState === 'checking'" role="status">正在核对独立采集批准…</p>
-      <p v-else-if="collectionState === 'unavailable'" role="status">独立采集批准状态不可用。</p>
-      <p v-if="lldp.status === 'absent'" role="status">该地址没有当前 LLDP 观测记录。</p>
-      <template v-else>
-        <p>观测时间：{{ formatTime(lldp.observed_at_ns) }}</p>
-        <p v-if="!lldp.items.length" role="status">已验证：0 个邻居。</p>
-        <dl v-for="(row, index) in lldp.items" :key="index" class="fact-row">
-          <dt>本地接口</dt><dd>{{ row.local_interface }}</dd>
-          <dt>邻居名称</dt><dd>{{ row.neighbor_sysname ?? '未记录' }}</dd>
-          <dt>邻居接口</dt><dd>{{ row.neighbor_interface ?? '未记录' }}</dd>
-          <dt>邻居 MAC</dt><dd>{{ row.neighbor_mac ?? '未记录' }}</dd>
-          <dt>邻居 IP</dt><dd>{{ row.neighbor_ip ?? '未记录' }}</dd>
-        </dl>
-      </template>
-    </template>
     <template v-else-if="optical">
       <div v-if="opticalCollectionApproved && !opticalCollecting && !opticalCollectionResult" class="fact-actions">
         <el-button link type="primary" @click="collectOptical">采集一次光衰</el-button>
@@ -262,17 +239,13 @@ function selectAddress(id: string) {
         <dt>观测时间</dt><dd>{{ formatTime(row.observed_at_ns) }}</dd>
       </dl>
     </template>
-    <div v-if="selectedAddress && state !== 'loading'" class="fact-actions">
+    <div v-if="selectedAddress && kind !== 'switch' && state !== 'loading'" class="fact-actions">
       <el-button link @click="read()">重新读取</el-button>
       <el-button v-if="next !== null" link @click="read(next)">下一页</el-button>
     </div>
-    <V2CollectionHistoryPanel
-      v-if="selectedAddress && kind === 'switch'"
-      :site-id="props.siteId" :launch-id="props.launchId" operation="SWITCH_LLDP"
-      :device-id="props.detail.device.device_id" :address-id="selectedAddress" />
-    <V2SwitchLldpPanel v-if="kind === 'switch'" ports-only
+    <V2SwitchLldpPanel v-if="kind === 'switch'"
       :site-id="props.siteId" :launch-id="props.launchId" :device-id="props.detail.device.device_id"
-      :addresses="addresses" :selected-address-id="portAddressId" />
+      :addresses="addresses" :selected-address-id="selectedAddressId" />
     <V2CollectionHistoryPanel
       v-if="selectedAddress && kind === 'fit_ap'"
       :site-id="props.siteId" :launch-id="props.launchId" operation="FIT_AP_OPTICAL"

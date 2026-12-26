@@ -73,7 +73,14 @@ describe('formal inventory switch port operations', () => {
     expect(m.ports).toHaveBeenCalledWith({ siteId: '8', launchId: launch, deviceId, addressId: '3' }, expect.any(AbortSignal))
     expect(wrapper.text()).toContain('GE1/0/3')
     expect(wrapper.findAll('select')).toHaveLength(0)
-    expect(m.lldp).toHaveBeenCalledTimes(1)
+    expect(m.lldp).toHaveBeenCalledExactlyOnceWith({
+      siteId: '8', launchId: launch, deviceId, addressId: '3',
+    }, { cursor: undefined, signal: expect.any(AbortSignal) })
+    expect(wrapper.text()).toContain('无当前 LLDP 观测记录')
+    expect(wrapper.findAll('.history').filter(row => row.text().includes('SWITCH_LLDP'))).toHaveLength(1)
+    expect(wrapper.findAll('button').some(button => button.text() === '重新读取')).toBe(false)
+    await click(wrapper, '刷新'); await flushPromises()
+    expect(m.lldp).toHaveBeenCalledTimes(2)
     m.ports.mockResolvedValueOnce({ ...page(), observed_at_ns: '1797916500000000001' })
     await click(wrapper, '采集一次交换机端口'); await flushPromises()
     expect(m.collectPorts).toHaveBeenCalledWith(deviceId, '3')
