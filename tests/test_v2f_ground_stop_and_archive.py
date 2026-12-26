@@ -236,6 +236,38 @@ def legacy(tmp_path, monkeypatch):
         _close(supervisor, app)
 
 
+def test_formal_ground_start_and_stop_run_through_supervisor_scheduler_worker(legacy):
+    _, _, repository, supervisor, client = legacy
+    supervisor.start()
+    try:
+        started = client.post(
+            _ROOT + "/start",
+            json={"mode": "STANDARD", "expected_site_id": _SITE},
+        )
+        assert started.status_code == 202, started.text
+        run = _wait(lambda: (
+            active if (active := repository.get_active_run()) and active["state"] == "RUNNING" else None
+        ))
+        assert run is not None
+
+        stopped = client.post(_ROOT + "/stop-and-archive")
+        assert stopped.status_code == 202, stopped.text
+        operation_id = stopped.json()["operation_id"]
+        operation = _wait(lambda: (
+            current.json() if (current := client.get(_ROOT + "/operations/" + operation_id)).status_code == 200
+            and current.json()["operation_state"] in {"COMPLETED", "FAILED"} else None
+        ))
+        assert operation["operation_state"] == "COMPLETED"
+        assert operation["archive_outcome"] == {"kind": "READY"}
+
+        snapshot = supervisor.task_scheduler.snapshot()
+        assert snapshot["queue_lengths"]["GROUND_ORCHESTRATION"] == 0
+        assert snapshot["completed_tasks"] >= 1
+    finally:
+        if supervisor.running:
+            supervisor.close(timeout_seconds=5, record_run_checkpoint=False)
+
+
 def _start(client, supervisor):
     answer = client.post(_ROOT + "/start", json={"mode": "STANDARD", "expected_site_id": _SITE})
     assert answer.status_code == 202, answer.text

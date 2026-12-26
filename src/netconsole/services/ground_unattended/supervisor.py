@@ -343,10 +343,18 @@ class GroundUnattendedSupervisor:
     ) -> None:
         if action not in {"start", "pause", "resume", "stop"}:
             raise ValueError("unsupported ground unattended action")
-        with self._lock:
-            self._commands.append(
-                SupervisorCommand(action, archive, operation_id)
-            )
+        command = SupervisorCommand(action, archive, operation_id)
+
+        def enqueue() -> None:
+            with self._lock:
+                self._commands.append(command)
+
+        self.task_scheduler.submit(
+            "GROUND_ORCHESTRATION",
+            enqueue,
+            dedupe_key=(f"{action}:{operation_id}" if operation_id else ""),
+            owner=f"ground:{self.site_id}",
+        )
         self._wake_event.set()
 
     def profile_updated(self) -> None:
@@ -1448,6 +1456,8 @@ class GroundUnattendedSupervisor:
     def _tick(self) -> None:
         self._collect_config_checks()
         self._handle_archive_deletes()
+        while self.task_scheduler.run_once("GROUND_ORCHESTRATION") is not None:
+            pass
         self._handle_commands()
         profile = self.repository.get_profile()
         now = self._now()
