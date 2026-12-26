@@ -6,6 +6,8 @@
 
 ## V1 → V2 单机业务接管矩阵
 
+轨旁 AP 光衰父任务沿用正式预览的组织、下级范围和管理地址角色。AP 名称按 SQLite 预览的子串规则筛选，派发身份由 Static 的整数 ID 确定。预览后的 AP、关联 AC 或 AP 管理地址发生变化时，启动拒绝并要求重新预览。无名称筛选时仍按原范围包含交换机端口和 LLDP 子任务。自动化验证独立于现场采集和 Windows GUI 验收。
+
 按最小可操作业务判定。`NOT_IMPLEMENTED` 未实现，`UI_ONLY` 仅页面，`BACKEND_ONLY` 仅后端，`TEST_ONLY` 仅测试路径，`PARTIAL` 已接管部分流程，`INTEGRATED` 正式路径已连通，`VERIFIED` 已用真实数据完成业务验收。表内状态不替代下方历史阶段证据。
 
 以 AC MESH 为例，正式采集经 `requestV2NativeCollection` 和 Electron 白名单桥提交，适用操作受运行范围约束。常规查询由 Renderer 的 `apiRequest` 携带桌面会话调用 FastAPI，须分别验证桥接操作和页面回读。表中后端简称对应 `src/netconsole/backend/v2_persistent_*.py`。每条采集链还要按同一局点、整数设备和任务核对 Raw、Facts、Tasks、History，缺一项就保留验收缺口。

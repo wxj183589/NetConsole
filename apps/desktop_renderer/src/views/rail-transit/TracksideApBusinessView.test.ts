@@ -783,7 +783,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(placement.get('a').attributes('href')).toContain(`org_launch=${scope.launchId}`)
     expect(nativeApi.getTracksideApPlacement).toHaveBeenCalledWith(scope, row.fit_ap_id, expect.objectContaining({ signal: expect.anything() }))
     nativeApi.getTracksideApSelection.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId, organization_id: orgId,
-      organization_name: station.name, include_descendants: true, role: 'PRIMARY', target_count: 41, ready_count: 40,
+      organization_name: station.name, include_descendants: true, role: 'PRIMARY', target_count: 41, ready_count: 40, preview_fingerprint: 'a'.repeat(64),
       items: Array.from({length:41}, (_, index) => ({device_id: String(index+1), name: '全站 AP '+(index+1),
         organization_name: child.name, ac_id: index===40 ? null : '82', address_id:'83', address:'192.0.2.8',
         state: index===40 ? 'missing_ac' : 'ready'})) })
@@ -809,16 +809,24 @@ describe('TracksideApBusinessView mounted behavior', () => {
     const readyItems = ['101','102'].map((device_id,index)=>({device_id,name:'Backup AP '+device_id,
       organization_name:child.name,ac_id:'82',address_id:String(201+index),address:`192.0.2.${21+index}`,state:'ready'}))
     nativeApi.getTracksideApSelection.mockResolvedValue({site_id:scope.siteId,launch_id:scope.launchId,organization_id:orgId,
-      organization_name:station.name,include_descendants:true,role:'BACKUP',target_count:2,ready_count:2,items:readyItems})
+      organization_name:station.name,include_descendants:true,role:'BACKUP',target_count:2,ready_count:2,items:readyItems,preview_fingerprint:'b'.repeat(64)})
     await top.trigger('click')
     await flushPromises()
     expect(nativeApi.getTracksideApSelection.mock.lastCall?.[1]).toMatchObject({organizationId:orgId,includeDescendants:true,role:'BACKUP'})
     expect(platformMocks.startOpticalBatch).not.toHaveBeenCalled()
     expect(buttons(wrapper, '采集当前组织全部 AP 光衰')[0].attributes('disabled')).toBeUndefined()
+    parentApi.start.mockRejectedValueOnce(new ApiRequestError('范围已变化', 409, 'OPTICAL_AP_SCOPE_CHANGED'))
+    await buttons(wrapper, '采集当前组织全部 AP 光衰')[0].trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('请重新预览采集范围')
+    expect(buttons(wrapper, '采集当前组织全部 AP 光衰')).toHaveLength(0)
+    parentApi.start.mockClear()
+    await top.trigger('click')
+    await flushPromises()
     await buttons(wrapper, '采集当前组织全部 AP 光衰')[0].trigger('click')
     await flushPromises()
     expect(parentApi.start).toHaveBeenCalledExactlyOnceWith(scope, {
-      organization_id:orgId, include_descendants:true, ap_name:null, role:'BACKUP',
+      organization_id:orgId, include_descendants:true, ap_name:null, role:'BACKUP', preview_fingerprint:'b'.repeat(64),
     }, '12345678-1234-4123-8123-123456789abc')
     expect(wrapper.text()).toContain('AC 资源采集 · 设备 82 · 192.0.2.82（主地址）')
     expect(wrapper.text()).toContain('交换机端口采集 · 设备 83 · 192.0.2.83')

@@ -22,10 +22,12 @@ from netconsole.application.rail_transit.v2_frozen_static_scope import (
 from netconsole.backend.v2_product_trackside_optical_parent import (
     TracksideOpticalChildKind, TracksideOpticalParentService,
 )
+from netconsole.repositories.v2_persistent_trackside_ap import trackside_ap_selection_fingerprint
 
 _PATH = "/api/v2/integer/catalog/fit-ap-optical/parent"
 _OPERATION = "FIT_AP_OPTICAL_PARENT"
 _ROLES = {"PRIMARY", "BACKUP"}
+_SQLITE_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _LOG = logging.getLogger(__name__)
 
 
@@ -33,8 +35,9 @@ class OpticalParentSelector(BaseModel):
     model_config = ConfigDict(extra="forbid")
     organization_id: str | None = None
     include_descendants: bool = False
-    ap_name: str | None = Field(default=None, max_length=255)
+    ap_name: str | None = Field(default=None, min_length=1, max_length=200)
     role: str
+    preview_fingerprint: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 def _id(value: object) -> str:
@@ -69,15 +72,17 @@ def _descendant_orgs(site, root: str | None, include_descendants: bool, static_r
     return selected
 
 
-def _children(scope: FrozenStaticScopeSnapshot, *, organization_id: str | None, include_descendants: bool, ap_name: str | None, allowed_organizations: set[int] | None = None, ac_addresses: Mapping[int, tuple[str, str]] | None = None):
-    allowed = allowed_organizations if organization_id is not None else None
+def _children(scope: FrozenStaticScopeSnapshot, *, ap_name: str | None, allowed: set[int] | None,
+              ac_addresses: Mapping[int, tuple[str, str]], preview_fingerprint: str | None):
     fit_targets = [target for target in scope.targets if target.kind == "fit_ap"]
     switches = [] if ap_name else [target for target in scope.targets if target.kind == "switch"]
     if allowed is not None:
         fit_targets = [t for t in fit_targets if t.organization_id is not None and int(t.organization_id) in allowed]
         switches = [t for t in switches if t.organization_id is not None and int(t.organization_id) in allowed]
     if ap_name:
-        fit_targets = [t for t in fit_targets if t.name == ap_name]
+        # SQLite lower() folds ASCII only, including in the preview query.
+        needle = ap_name.translate(_SQLITE_LOWER)
+        fit_targets = [t for t in fit_targets if needle in t.name.translate(_SQLITE_LOWER)]
     result: list[dict[str, object]] = []
     for target in switches:
         if len(target.addresses) != 1:
@@ -86,20 +91,27 @@ def _children(scope: FrozenStaticScopeSnapshot, *, organization_id: str | None, 
         result.append({"child_kind": TracksideOpticalChildKind.SWITCH_PORT_INVENTORY.value, "scope_target_id": int(target.device_id), "target_id": int(target.device_id), "resource_id": None, "address_id": int(address.address_id), "address_role": address.role})
         result.append({"child_kind": TracksideOpticalChildKind.SWITCH_LLDP.value, "scope_target_id": int(target.device_id), "target_id": int(target.device_id), "resource_id": None, "address_id": int(address.address_id), "address_role": address.role})
     ac_seen: set[tuple[int, int, str]] = set()
+    dispatched_aps: list[tuple[int, int, int, str]] = []
     for target in fit_targets:
         if len(target.addresses) != 1 or target.ac_id is None or target.ac_state != "ready":
             continue
         address = target.addresses[0]
-        ac_address_pair = (ac_addresses or {}).get(int(target.ac_id))
+        ac_address_pair = ac_addresses.get(int(target.ac_id))
         if ac_address_pair is None:
             # An AP management address is never valid evidence for its AC.
             continue
+        dispatched_aps.append((int(target.device_id), int(target.ac_id), int(address.address_id), address.address))
         ac_address_id, _ac_address = ac_address_pair
         key = (int(target.ac_id), int(ac_address_id), address.role)
         if key not in ac_seen:
             ac_seen.add(key)
             result.append({"child_kind": TracksideOpticalChildKind.AC_RESOURCES.value, "scope_target_id": int(target.device_id), "target_id": int(target.ac_id), "resource_id": None, "address_id": int(ac_address_id), "address_role": address.role})
         result.append({"child_kind": TracksideOpticalChildKind.FIT_AP_OPTICAL.value, "scope_target_id": int(target.device_id), "target_id": int(target.device_id), "resource_id": int(target.ac_id), "address_id": int(address.address_id), "address_role": address.role})
+    if preview_fingerprint is not None and (
+        not 1 <= len(dispatched_aps) <= 1000
+        or trackside_ap_selection_fingerprint(dispatched_aps) != preview_fingerprint
+    ):
+        raise HTTPException(409, detail={"code": "OPTICAL_AP_SCOPE_CHANGED", "message": "AP 目标或管理地址已变化或不可用，请重新预览"})
     if not result:
         raise HTTPException(422, detail={"code": "FIT_AP_OPTICAL_EMPTY_SCOPE", "message": "选择范围没有可执行的光衰目标"})
     from netconsole.repositories.v2_parent_child_journal import ParentChildIdentity
@@ -323,7 +335,11 @@ def install_persistent_trackside_optical_parent_route(app, site, launch_id: str,
                 static_site = static_site_in(journal_site)
                 scope = capture_frozen_static_scope(static_site, address_role=selector.role)
                 allowed_orgs = _descendant_orgs(static_site, selector.organization_id, selector.include_descendants, scope.static_revision)
-                children = _children(scope, organization_id=selector.organization_id, include_descendants=selector.include_descendants, ap_name=selector.ap_name, allowed_organizations=allowed_orgs, ac_addresses=_ac_addresses(static_site, selector.role, scope.static_revision))
+                children = _children(
+                    scope, ap_name=selector.ap_name, allowed=allowed_orgs,
+                    ac_addresses=_ac_addresses(static_site, selector.role, scope.static_revision),
+                    preview_fingerprint=selector.preview_fingerprint,
+                )
                 parent = service.create(journal_site, operation=_OPERATION, idempotency_key=idempotency_key, scope=scope, children=children)
                 start_revision = parent.revision
                 # Persist the complete frozen parent first, then let Starlette send

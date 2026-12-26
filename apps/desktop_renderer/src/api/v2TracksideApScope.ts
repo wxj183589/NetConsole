@@ -399,6 +399,7 @@ export interface TracksideApSelection {
   role: TracksideApSelectionRole
   target_count: number
   ready_count: number
+  preview_fingerprint: string
   items: {
     device_id: IntegerWireId; name: string; organization_name: string
     ac_id: IntegerWireId | null; address_id: IntegerWireId | null; address: string | null
@@ -418,6 +419,7 @@ export function assertTracksideApSelection(scope: TracksideApBusinessScope, filt
   if (expected === undefined || !value || tracksideApId(value.site_id) !== tracksideApId(scope.siteId)
     || value.launch_id !== scope.launchId || tracksideApId(value.organization_id) !== tracksideApId(expected)
     || value.include_descendants !== Boolean(filters.includeDescendants) || value.role !== role
+    || typeof value.preview_fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(value.preview_fingerprint)
     || typeof value.organization_name !== 'string' || !value.organization_name || !Array.isArray(value.items)
     || value.items.length > 5000 || value.target_count !== value.items.length) throw new Error('全站 AP 范围无效')
   let last = 0n

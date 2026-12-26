@@ -6,6 +6,7 @@ legacy database, name guessing, planning dependency, or synthetic defaults.
 """
 from collections import defaultdict
 from contextlib import closing
+from hashlib import sha256
 from ipaddress import ip_address
 import json
 import math
@@ -959,6 +960,11 @@ def read_trackside_ap_placement(site, *, fit_ap_id: int, after_id: int | None = 
     }
 
 
+def trackside_ap_selection_fingerprint(rows) -> str:
+    payload = json.dumps(sorted(rows), separators=(",", ":")).encode("utf-8")
+    return sha256(payload).hexdigest()
+
+
 def read_trackside_ap_selection(site, *, role: str, station_id: int | None = None,
                                 organization_id: int | None = None, include_descendants: bool = False,
                                 ap_name: str | None = None) -> dict:
@@ -1011,4 +1017,8 @@ def read_trackside_ap_selection(site, *, role: str, station_id: int | None = Non
                       "address": address if count == 1 else None, "state": state})
     return {"organization_id": encode_id(selected), "organization_name": org[1],
             "include_descendants": include_descendants, "role": role,
-            "items": items, "target_count": len(items), "ready_count": sum(item["state"] == "ready" for item in items)}
+            "items": items, "target_count": len(items), "ready_count": sum(item["state"] == "ready" for item in items),
+            "preview_fingerprint": trackside_ap_selection_fingerprint(
+                (device, ac, address_id if count == 1 else None, address if count == 1 else None)
+                for device, _name, _group, ac, count, address_id, address in rows
+            )}

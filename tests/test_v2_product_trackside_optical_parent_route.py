@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from threading import Event
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from netconsole.repositories import v2_integer_foundation as foundation
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.backend.v2_product_trackside_optical_parent_route import (
     install_persistent_trackside_optical_parent_route,
 )
+from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_selection
 
 
 @pytest.fixture
@@ -94,8 +97,6 @@ def test_real_http_start_current_status_stop_and_idempotent_replay(route_runtime
 
 
 def test_start_returns_before_slow_child_dispatch(route_runtime, monkeypatch):
-    from threading import Event
-
     site, runtime = route_runtime
     client = _client(site, runtime, monkeypatch)
     from netconsole.backend import v2_product_trackside_optical_parent_route as route
@@ -137,3 +138,77 @@ def test_route_rejects_changed_idempotency_scope_and_invalid_role(route_runtime,
     assert client.post(f"{base}?{scope}", headers=headers, json=backup).status_code == 409
     assert client.post(f"{base}?{scope}", headers={"Idempotency-Key": "bad"}, json=primary).status_code == 422
     assert client.post(f"{base}?{scope}", headers={"Idempotency-Key": "223456789abc123456789abc12345678"}, json={**primary, "role": "BOTH"}).status_code == 422
+
+
+def test_start_matches_case_insensitive_ap_name_preview_and_exact_descendant_scope(route_runtime, monkeypatch):
+    site, runtime = route_runtime
+    organization_id = site.register_organization("Station", "station")
+    subgroup_id = site.register_organization("Subgroup", "other", organization_id)
+    ac_id = site.register_device("AC", kind="ac", org_id=organization_id)
+    site.register_management_address(ac_id, "PRIMARY", "192.0.2.80")
+    ap_ids = []
+    for name, org_id, address in (
+        ("AP A", organization_id, "192.0.2.81"),
+        ("AP B", subgroup_id, "192.0.2.82"),
+        ("Not selected", subgroup_id, "192.0.2.83"),
+    ):
+        ap_id = site.register_device(name, kind="fit_ap", org_id=org_id)
+        site.enroll_fit_ap(ap_id, ac_id)
+        site.register_management_address(ap_id, "PRIMARY", address)
+        ap_ids.append(ap_id)
+
+    preview = read_trackside_ap_selection(
+        _ReadOnlySite(site.directory, site.site_id, Event()), role="PRIMARY", organization_id=organization_id,
+        include_descendants=True, ap_name="ap",
+    )
+    assert [int(row["device_id"]) for row in preview["items"]] == ap_ids[:2]
+    client = _client(site, runtime, monkeypatch)
+    base = "/api/v2/integer/catalog/fit-ap-optical/parent/start"
+    scope = f"site_id={site.site_id}&requested_launch_id={'a' * 32}"
+    response = client.post(
+        f"{base}?{scope}",
+        headers={"Idempotency-Key": "323456789abc123456789abc12345678"},
+        json={
+            "organization_id": str(organization_id),
+            "include_descendants": True,
+            "ap_name": "ap",
+            "role": "PRIMARY",
+            "preview_fingerprint": preview["preview_fingerprint"],
+        },
+    )
+    assert response.status_code == 202, response.text
+    items = response.json()["items"]
+    fit_ap_ids = {int(row["scope_target_id"]) for row in items if row["kind"] == "FIT_AP_OPTICAL"}
+    assert fit_ap_ids == set(ap_ids[:2])
+    assert not any(row["kind"] == "SWITCH_LLDP" for row in items)
+
+
+def test_start_rejects_optical_scope_changed_after_preview(route_runtime, monkeypatch):
+    site, runtime = route_runtime
+    organization_id = site.register_organization("Station", "station")
+    ac_id = site.register_device("AC", kind="ac", org_id=organization_id)
+    site.register_management_address(ac_id, "PRIMARY", "192.0.2.80")
+    ap_id = site.register_device("AP A", kind="fit_ap", org_id=organization_id)
+    site.enroll_fit_ap(ap_id, ac_id)
+    site.register_management_address(ap_id, "PRIMARY", "192.0.2.81")
+    preview = read_trackside_ap_selection(
+        _ReadOnlySite(site.directory, site.site_id, Event()),
+        role="PRIMARY", organization_id=organization_id, ap_name="AP",
+    )
+    changed_id = site.register_device("AP B", kind="fit_ap", org_id=organization_id)
+    site.enroll_fit_ap(changed_id, ac_id)
+    site.register_management_address(changed_id, "PRIMARY", "192.0.2.82")
+
+    client = _client(site, runtime, monkeypatch)
+    base = "/api/v2/integer/catalog/fit-ap-optical/parent/start"
+    scope = f"site_id={site.site_id}&requested_launch_id={'a' * 32}"
+    response = client.post(
+        f"{base}?{scope}",
+        headers={"Idempotency-Key": "423456789abc123456789abc12345678"},
+        json={"organization_id": str(organization_id), "include_descendants": False,
+              "ap_name": "AP", "role": "PRIMARY", "preview_fingerprint": preview["preview_fingerprint"]},
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "OPTICAL_AP_SCOPE_CHANGED"
+    current = "/api/v2/integer/catalog/fit-ap-optical/parent/current"
+    assert client.get(f"{current}?{scope}").json()["status"] == "idle"

@@ -39,6 +39,7 @@ export interface OpticalParentSelector {
   include_descendants: boolean
   ap_name: string | null
   role: 'PRIMARY' | 'BACKUP'
+  preview_fingerprint?: string
 }
 
 const parentStatuses = new Set<OpticalParentStatusName>(['idle', 'preparing', 'running', 'cancel_requested', 'drain_unconfirmed', 'completed', 'partial', 'failed', 'cancelled'])

@@ -887,10 +887,10 @@ async function runNativeWholeGroup() {
     || !preview.items.length || preview.items.length > 1000 || nativeBatchBusy.value || nativeCollectionBusy.value) return
   const key = nativeScopeKey.value, revision = ++nativeBatchRevision
   const selector: OpticalParentSelector = {
-    organization_id: nativeApplied.value.organizationId !== undefined ? tracksideApId(nativeApplied.value.organizationId)
-      : nativeApplied.value.stationId !== undefined ? tracksideApId(nativeApplied.value.stationId) : null,
-    include_descendants: nativeApplied.value.organizationId !== undefined ? nativeApplied.value.includeDescendants === true : true,
+    organization_id: tracksideApId(preview.organization_id),
+    include_descendants: preview.include_descendants,
     ap_name: nativeApplied.value.apName?.trim() || null, role: preview.role,
+    preview_fingerprint: preview.preview_fingerprint,
   }
   parentPollController?.abort()
   batchPollController?.abort()
@@ -911,8 +911,14 @@ async function runNativeWholeGroup() {
     if (revision !== nativeBatchRevision || key !== nativeScopeKey.value || !pageActive.value) return
     currentNativeParentId.value = result.parent_task_id ?? undefined
     await pollNativeOpticalParent(scope, key, revision, result.parent_task_id ?? undefined, result)
-  } catch {
+  } catch (error) {
     if (key === nativeScopeKey.value && revision === nativeBatchRevision) {
+      if (error instanceof ApiRequestError && ['OPTICAL_AP_SCOPE_CHANGED', 'STATIC_SCOPE_DRIFT'].includes(error.code)) {
+        clearNativeGroupPreview()
+        nativeBatchNotice.value = 'AP 目标或管理地址已变化或不可用，请重新预览采集范围。'
+        nativeBatchBusy.value = nativeCollectionBusy.value = false
+        return
+      }
       nativeBatchNotice.value = '启动结果未确认；请刷新父任务状态，不要再次提交。'
       nativeBatchBusy.value = nativeCollectionBusy.value = true
     }

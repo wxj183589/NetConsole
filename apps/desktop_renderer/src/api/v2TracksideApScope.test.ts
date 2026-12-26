@@ -133,13 +133,13 @@ it('validates whole organization scope, role, stable targets and exact ready cou
   const binding = {siteId:'9007199254740993',launchId:'a'.repeat(32)}
   const filter = {organizationId:'9007199254740995',includeDescendants:true}
   const value: TracksideApSelection = {site_id:binding.siteId,launch_id:binding.launchId,organization_id:filter.organizationId,
-    organization_name:'Station',include_descendants:true,role:'BACKUP',target_count:1,ready_count:1,
+    organization_name:'Station',include_descendants:true,role:'BACKUP',target_count:1,ready_count:1,preview_fingerprint:'a'.repeat(64),
     items:[{device_id:'9007199254740996',name:'AP',organization_name:'Subgroup',ac_id:'5',address_id:'6',address:'192.0.2.1',state:'ready'}]}
   expect(tracksideApSelectionPath(binding, filter, 'BACKUP')).toContain('include_descendants=1&role=BACKUP')
   expect(() => tracksideApSelectionPath(binding, {}, 'PRIMARY')).toThrow()
   expect(() => assertTracksideApSelection(binding,filter,'BACKUP',value)).not.toThrow()
   for (const bad of [{...value,launch_id:'b'.repeat(32)}, {...value,role:'PRIMARY' as const}, {...value,target_count:2},
-    {...value,ready_count:0}, {...value,items:[{...value.items[0],address_id:null}]},
+    {...value,ready_count:0}, {...value,preview_fingerprint:'invalid'}, {...value,items:[{...value.items[0],address_id:null}]},
     {...value,target_count:2,ready_count:2,items:[value.items[0],value.items[0]]}]) {
     expect(() => assertTracksideApSelection(binding,filter,'BACKUP',bad)).toThrow()
   }
