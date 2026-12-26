@@ -35,6 +35,7 @@ import type { FitApAcWebSelection, FitApResourceCurrent, FitApUnauthenticatedPag
 import { getAcResourceBatch, stopAcResourceBatch } from '../../api/v2AcResourceBatch'
 import type { AcResourceBatchStatus } from '../../api/v2AcResourceBatch'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
+import NativeApConnectionEvidence from '../rail-transit/NativeApConnectionEvidence.vue'
 import AcResourceBatchEvidence from './AcResourceBatchEvidence.vue'
 import { acResourceBatchEvidenceLabel } from '../../i18n/acResourceBatchEvidence'
 import { getTracksideApBusinessPage } from '../../api/v2TracksideAp'
@@ -45,6 +46,7 @@ import { listIntegerInventory, getIntegerInventoryDetail } from '../../api/v2Dev
 import type { InventoryDevice, InventoryDetail, InventoryPage } from '../../api/v2DeviceInventory'
 import { validIntegerId, listIntegerCatalogOrganizations } from '../../api/v2IntegerCatalog'
 import type { IntegerCatalogDevice, IntegerCatalogOrganization, IntegerWireId } from '../../api/v2IntegerCatalog'
+import type { MrHistoryTarget } from '../../api/v2NativeMrHistory'
 import { useAcManagementStore } from '../../stores/acManagement'
 import { useConfirm } from '../../components/feedback/useConfirm'
 import { useTaskStore } from '../../stores/tasks'
@@ -205,6 +207,19 @@ const nativeController = ref<InventoryDevice>()
 const nativeControllerDetail = ref<InventoryDetail>()
 const nativeAcResourceAddressId = ref('')
 const nativeAcResourceAddress = computed(() => nativeControllerDetail.value?.addresses.items.find(address => String(address.address_id) === nativeAcResourceAddressId.value))
+const nativeApConnectionEvidenceTarget = ref<MrHistoryTarget>()
+function openNativeApConnectionEvidence(): void {
+  const scope = nativeScope.value
+  const detail = nativeControllerDetail.value
+  const address = nativeAcResourceAddress.value
+  if (!scope || !detail || !address || (address.role !== 'PRIMARY' && address.role !== 'BACKUP')) return
+  const before = Date.now() + 1
+  nativeApConnectionEvidenceTarget.value = {
+    siteId: scope.siteId, launchId: scope.launchId, deviceId: String(detail.device.device_id),
+    addressId: String(address.address_id), role: address.role,
+    from: new Date(before - 24 * 60 * 60 * 1000).toISOString(), before: new Date(before).toISOString(),
+  }
+}
 const nativeAcResourceCursors = ref<(string | undefined)[]>([undefined])
 const nativeAcResourceHistoryRevision = ref(0)
 const nativeAcResourceCurrent = ref<FitApResourceCurrent>()
@@ -868,6 +883,7 @@ function resetNativeAp(): void {
   nativeAcResourceError.value = ''
   nativeAcResourceCollectionBusy.value = false
   nativeAcResourceCollectionError.value = ''
+  nativeApConnectionEvidenceTarget.value = undefined
   nativeApRequest?.abort()
   nativeApRequest = undefined
   nativeController.value = undefined
@@ -1215,6 +1231,7 @@ function selectNativeAcResourceAddress(addressId: string): void {
   const detail = nativeControllerDetail.value
   if (!detail || nativeAcBatchActive.value || nativeAcResourceCollectionBusy.value || !detail.addresses.items.some(item => String(item.address_id) === addressId)) return
   nativeAcResourceAddressId.value = addressId
+  nativeApConnectionEvidenceTarget.value = undefined
   nativeAcResourceCursors.value = [undefined]
   nativeAcResourceCollectionError.value = ''
   void readNativeAcResource(detail)
@@ -2112,6 +2129,10 @@ function formatBytes(value: number): string {
               v-if="nativeHistorySiteId && nativeAcResourceAddress"
               :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="AC_MESH_LINK"
               :device-id="nativeControllerDetail.device.device_id" :address-id="nativeAcResourceAddress.address_id" :address-role="nativeAcResourceAddress.role" />
+            <el-button v-if="nativeHistorySiteId && nativeAcResourceAddress" data-testid="native-ac-ap-connection-open"
+              @click="openNativeApConnectionEvidence">查询近 24 小时 AP 连接事件</el-button>
+            <NativeApConnectionEvidence v-if="nativeApConnectionEvidenceTarget"
+              :target="nativeApConnectionEvidenceTarget" />
           </div>
         </NcFloatingWindow>
       </div>
