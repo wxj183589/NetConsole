@@ -82,25 +82,42 @@ class DeepMrCollectionScheduler:
         self._stop_futures: dict[str, Future] = {}
         self._force_stop_futures: dict[str, Future] = {}
         self._superseded_stop_operation_ids: set[str] = set()
+        self._mapping_recovery_pending = False
+        self._mapping_recovery_failure = ""
         self._last_batch_at = 0.0
 
     def recover(self, run_id: str) -> None:
+        if not self._recover_mappings(run_id):
+            return
+        self._synchronize_operations(run_id, self.repository.get_profile())
+
+    def _recover_mappings(self, run_id: str) -> bool:
         try:
             self.application_service.recover_mappings(site_id=self.site_id)
-        except OnlineMrApplicationError as exc:
-            self.repository.add_event(
-                run_id=run_id,
-                event_type="deep_recovery_failed",
-                severity="warning",
-                title="Online MR 任务映射恢复失败",
-                message=exc.message,
-            )
-        self._synchronize_operations(run_id, self.repository.get_profile())
+        except Exception as exc:
+            message = str(getattr(exc, "message", str(exc)))
+            self._mapping_recovery_pending = True
+            if self._mapping_recovery_failure != message:
+                self.repository.add_event(
+                    run_id=run_id,
+                    event_type="deep_recovery_failed",
+                    severity="warning",
+                    title="Online MR 任务映射恢复失败",
+                    message=message,
+                )
+                self._mapping_recovery_failure = message
+            return False
+        self._mapping_recovery_pending = False
+        self._mapping_recovery_failure = ""
+        return True
 
     def tick(
         self, run_id: str, profile, trains: list[dict[str, Any]], *, paused: bool
     ) -> None:
         with self._lock:
+            recovery_pending = getattr(self, "_mapping_recovery_pending", False)
+            if recovery_pending and not self._recover_mappings(run_id):
+                return
             self._synchronize_operations(run_id, profile)
             operations = self._active_operations()
             self._request_required_stops(run_id, profile, trains, operations)

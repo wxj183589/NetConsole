@@ -18,6 +18,10 @@ from netconsole.services.ground_unattended.deep_scheduler import (
 from netconsole.services.ground_unattended.supervisor import (
     GroundUnattendedSupervisor,
 )
+from netconsole.services.online_mr.errors import (
+    OnlineMrApplicationError,
+    OnlineMrApplicationErrorCode,
+)
 
 
 def test_daily_coverage_prioritizes_pinned_then_unseen_then_partial() -> None:
@@ -112,6 +116,43 @@ def test_supervisor_closes_scheduler_resources_when_syslog_stop_raises() -> None
     assert closed == [
         "deep_scheduler", "config_executor", "ac_basic_executor", "arp_executor",
     ]
+
+
+def test_deep_recovery_does_not_mark_missing_mapping_partial_when_restore_failed() -> None:
+    events: list[dict] = []
+    row = {"operation_id": "deep-op", "state": "RUNNING"}
+    saved: list[dict] = []
+
+    def recover_mappings(*, site_id: str) -> None:
+        assert site_id == "site-a"
+        raise OnlineMrApplicationError(
+            OnlineMrApplicationErrorCode.STALE_OPERATION,
+            "mapping database unavailable",
+        )
+
+    scheduler = object.__new__(DeepMrCollectionScheduler)
+    scheduler.site_id = "site-a"
+    scheduler.repository = SimpleNamespace(
+        list_deep_operations=lambda _run_id: [row],
+        save_deep_operation=lambda value: saved.append(value),
+        add_event=lambda **values: events.append(values),
+        get_profile=lambda: SimpleNamespace(),
+    )
+    scheduler.application_service = SimpleNamespace(
+        recover_mappings=recover_mappings,
+        list_operations=lambda **_kwargs: [],
+    )
+    scheduler._lock = threading.RLock()
+    scheduler._mapping_recovery_pending = False
+    scheduler._mapping_recovery_failure = ""
+    scheduler._update_train_coverage = lambda *_args: None
+
+    scheduler.recover("run-a")
+    scheduler.tick("run-a", None, [], paused=True)
+
+    assert saved == []
+    assert row["state"] == "RUNNING"
+    assert len(events) == 1
 
 
 def test_supervisor_retries_failed_archive_without_backend_restart(tmp_path) -> None:
