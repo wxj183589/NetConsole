@@ -501,6 +501,66 @@ def test_cancel_records_only_unconfirmed_drain_without_terminal_receipt():
     assert parent.aggregate_state == "DRAIN_UNCONFIRMED"
 
 
+def test_stop_continues_independent_children_after_one_owner_cancel_failure():
+    first_attempt = SimpleNamespace(
+        number=1, owner_task_id=20, owner_session_id=21, source_id=2, generation_id=3,
+    )
+    second_attempt = SimpleNamespace(
+        number=1, owner_task_id=30, owner_session_id=31, source_id=4, generation_id=5,
+    )
+
+    class _TwoChildRepository(_FakeRepository):
+        def __init__(self):
+            super().__init__("RUNNING", first_attempt)
+            self.second = _Child(
+                "b" * 64,
+                SimpleNamespace(
+                    child_kind="SWITCH_PORT_INVENTORY", scope_target_id=12, target_id=12,
+                    resource_id=None, address_id=13, address_role="BACKUP",
+                ),
+                "RUNNING", second_attempt,
+            )
+            self.finished_children = []
+
+        def read_parent_children(self, site, parent_task_id):
+            return self.child, self.second
+
+        def finish_child_attempt(self, site, parent_task_id, child_ref, attempt_number, *, expected_revision,
+                                 outcome, fact_count, raw_receipt_sha256, receipt_refs):
+            self.finished_children.append((child_ref, outcome, raw_receipt_sha256, receipt_refs))
+            self.second = replace(self.second, state=outcome)
+            self.parent = replace(self.parent, revision=expected_revision + 1, aggregate_state="RUNNING")
+            return self.parent
+
+    class _CancelFailureAdapter(_FakeAdapter):
+        def cancel_parent_child(self, task_id, session_id):
+            raise OSError("native owner cancellation temporarily unavailable")
+
+    repository = _TwoChildRepository()
+    failed_adapter = _CancelFailureAdapter()
+    healthy_adapter = _FakeAdapter(evidence=_Evidence(
+        task_id=30, session_id=31, operation="SWITCH_PORT_INVENTORY", source_id=4, generation_id=5,
+        device_id=12, address_id=13, role="BACKUP",
+    ))
+    service = TracksideOpticalParentService(repository, {
+        TracksideOpticalChildKind.SWITCH_LLDP: failed_adapter,
+        TracksideOpticalChildKind.SWITCH_PORT_INVENTORY: healthy_adapter,
+    })
+
+    with pytest.raises(RuntimeError, match="stop incomplete"):
+        service.cancel(SimpleNamespace(site_id=1), 5)
+
+    assert failed_adapter.reads == 0
+    assert healthy_adapter.reads == 1
+    assert repository.child.state == "RUNNING"
+    assert repository.second.state == "OBSERVED"
+    assert repository.finished_children == [(
+        "b" * 64, "OBSERVED", "b" * 64,
+        ({"kind": "raw", "id": "raw-1", "sha256": "c" * 64},),
+    )]
+    assert repository.parent.cancel_intent is True
+
+
 @pytest.mark.parametrize("outcome,expected_calls", [
     ("FAILED", ["resolve-drain"]),
     ("OBSERVED", []),
