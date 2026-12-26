@@ -114,6 +114,45 @@ def test_exact_task_status_rejects_session_owner_identity_drift(collection_site,
     with pytest.raises(ValueError, match="session ownership differs"):
         read_collection_task(restarted, admission.task_id)
 
+@pytest.mark.parametrize(("table", "column", "changed"), [
+    ("tasks", "state", "RUNNING"),
+    ("collection_admissions", "outcome", "CANCELLED"),
+    ("collection_admissions", "completed_at_ns", None),
+])
+def test_task_status_fails_closed_when_terminal_state_and_receipt_disagree(collection_site, table, column, changed):
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    admission = admit_collection_task(
+        view, operation="SWITCH_LLDP", session_id=None, source_id=2, generation_id=3,
+        device_id=4, address_id=5, role="PRIMARY", admitted_at_ns=20,
+    )
+    transition_collection_task(view, admission, expected="ADMITTED", state="RUNNING")
+    finish_collection_task(view, admission, outcome="FAILED", error_code="fixture", observed_at_ns=21)
+    with closing(sqlite3.connect(collection_site.directory / "tasks.sqlite3")) as db, db:
+        db.execute(f"UPDATE {table} SET {column}=? WHERE task_id=?", (changed, admission.task_id))
+
+    restarted = _ReadOnlySite(collection_site.directory, 1, Event())
+    with pytest.raises(ValueError, match="terminal state differs|terminal evidence"):
+        read_collection_task(restarted, admission.task_id)
+
+def test_task_status_rejects_partial_raw_receipt_binding(collection_site):
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    admission = admit_collection_task(
+        view, operation="SWITCH_LLDP", session_id=None, source_id=2, generation_id=3,
+        device_id=4, address_id=5, role="PRIMARY", admitted_at_ns=20,
+    )
+    transition_collection_task(view, admission, expected="ADMITTED", state="RUNNING")
+    finish_collection_task(
+        view, admission, outcome="OBSERVED", fact_count=1, observed_at_ns=21,
+        raw_receipt_sha256="a" * 64, raw_file_id="b" * 32, receipt_file_id="c" * 32,
+        raw_locator="switch_lldp/session-1/1.raw",
+    )
+    with closing(sqlite3.connect(collection_site.directory / "tasks.sqlite3")) as db, db:
+        db.execute("UPDATE collection_admissions SET receipt_file_id=NULL WHERE task_id=?", (admission.task_id,))
+
+    restarted = _ReadOnlySite(collection_site.directory, 1, Event())
+    with pytest.raises(ValueError, match="Raw receipt binding is incomplete"):
+        read_collection_task(restarted, admission.task_id)
+
 
 @pytest.mark.parametrize("claimed_state", ["ADMITTED", "DISPATCH_CLAIMED"])
 def test_collection_failure_before_running_reaches_terminal_history(collection_site, claimed_state):

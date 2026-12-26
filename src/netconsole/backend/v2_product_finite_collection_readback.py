@@ -79,7 +79,10 @@ def read_exact_finite_collection(
     closed = Event()
     held.callback(closed.set)
     view = _ReadOnlySite(site.directory, site.site_id, closed, domains=("tasks", "history"), _transaction_gate=site._transaction_gate)
-    task = read_collection_task(view, admission.task_id)
+    try:
+        task = read_collection_task(view, admission.task_id)
+    except ValueError:
+        raise PermissionError("finite collection terminal Tasks and History evidence differs") from None
     item = read_collection_history_task(view, admission.task_id)
     if task is None or item is None or (
         task.task_id, task.session_id, task.operation, task.state, task.outcome, task.fact_count,
