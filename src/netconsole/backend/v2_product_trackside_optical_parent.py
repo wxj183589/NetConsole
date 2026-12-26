@@ -431,58 +431,71 @@ class TracksideOpticalParentService:
 
     def recover(self, site, parent_task_id: int):
         """Reconcile persisted attempts. Never dispatch an owner after restart."""
-        current = self._repository.read_parent_journal(site, parent_task_id)
+        failures: list[tuple[str, Exception]] = []
         for child in self._repository.read_parent_children(site, parent_task_id):
-            current = self._repository.read_parent_journal(site, parent_task_id)
-            if child.latest_attempt is None:
-                if current.cancel_intent and child.state == "PENDING":
-                    current = self._repository.finish_pending_child(
-                        site, parent_task_id, child.child_ref,
-                        expected_revision=current.revision, outcome="CANCELLED",
-                    )
-                elif child.state == "PENDING":
-                    current = self._repository.finish_pending_child(
-                        site, parent_task_id, child.child_ref,
-                        expected_revision=current.revision, outcome="FAILED",
-                    )
-                continue
-            adapter = self._adapters[TracksideOpticalChildKind(child.identity.child_kind)]
-            attempt = child.latest_attempt
             try:
-                evidence = adapter.read_parent_child(attempt.owner_task_id, attempt.owner_session_id)
-            except LookupError:
-                # The exact owner can still be durably ADMITTED after a cold
-                # restart, with no terminal History row yet. Keep this child
-                # unresolved and continue reconciling other children. Only the
-                # native owner may establish its terminal evidence.
-                continue
-            if getattr(attempt, "state", None) == "DRAIN_UNCONFIRMED":
-                if _is_evidence(evidence):
-                    self._verify_attempt_evidence(child, evidence)
-                    if evidence.outcome == "FAILED":
-                        current = self._repository.read_parent_journal(site, parent_task_id)
-                        current = self._repository.resolve_child_drain(
-                            site, parent_task_id, child.child_ref, attempt.number,
-                            expected_revision=current.revision,
-                        )
-                continue
-            if not _is_evidence(evidence):
-                adapter.cancel_unstarted_parent_child(attempt.owner_task_id, attempt.owner_session_id)
-                evidence = adapter.read_parent_child(attempt.owner_task_id, attempt.owner_session_id)
-            if not _is_evidence(evidence):
-                continue
-            self._verify_attempt_evidence(child, evidence)
-            if evidence.outcome not in {"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED"}:
-                continue
-            current = self._repository.read_parent_journal(site, parent_task_id)
-            current = self._repository.finish_child_attempt(
-                site, parent_task_id, child.child_ref, attempt.number,
-                expected_revision=current.revision, outcome=evidence.outcome,
-                fact_count=None if evidence.outcome == "DRAIN_UNCONFIRMED" else evidence.fact_count,
-                raw_receipt_sha256=None if evidence.outcome == "DRAIN_UNCONFIRMED" else evidence.raw_receipt_sha256,
-                receipt_refs=() if evidence.outcome == "DRAIN_UNCONFIRMED" else evidence.receipt_refs,
-            )
+                self._recover_child(site, parent_task_id, child)
+            except Exception as exc:
+                # A failed owner lookup must remain unresolved, but one broken
+                # native adapter cannot prevent independent children from
+                # reconciling their exact durable attempts.
+                failures.append((child.child_ref, exc))
+        if failures:
+            child_ref, error = failures[0]
+            raise RuntimeError(
+                f"parent recovery incomplete for {len(failures)} child(s), first child {child_ref}"
+            ) from error
         return self._repository.read_parent_journal(site, parent_task_id)
+
+    def _recover_child(self, site, parent_task_id: int, child):
+        """Reconcile one child without dispatching or inventing owner evidence."""
+        current = self._repository.read_parent_journal(site, parent_task_id)
+        if child.latest_attempt is None:
+            if current.cancel_intent and child.state == "PENDING":
+                return self._repository.finish_pending_child(
+                    site, parent_task_id, child.child_ref,
+                    expected_revision=current.revision, outcome="CANCELLED",
+                )
+            if child.state == "PENDING":
+                return self._repository.finish_pending_child(
+                    site, parent_task_id, child.child_ref,
+                    expected_revision=current.revision, outcome="FAILED",
+                )
+            return current
+        adapter = self._adapters[TracksideOpticalChildKind(child.identity.child_kind)]
+        attempt = child.latest_attempt
+        try:
+            evidence = adapter.read_parent_child(attempt.owner_task_id, attempt.owner_session_id)
+        except LookupError:
+            # The exact owner can still be durably ADMITTED after a cold
+            # restart, with no terminal History row yet. Keep it unresolved.
+            return current
+        if getattr(attempt, "state", None) == "DRAIN_UNCONFIRMED":
+            if _is_evidence(evidence):
+                self._verify_attempt_evidence(child, evidence)
+                if evidence.outcome == "FAILED":
+                    current = self._repository.read_parent_journal(site, parent_task_id)
+                    return self._repository.resolve_child_drain(
+                        site, parent_task_id, child.child_ref, attempt.number,
+                        expected_revision=current.revision,
+                    )
+            return current
+        if not _is_evidence(evidence):
+            adapter.cancel_unstarted_parent_child(attempt.owner_task_id, attempt.owner_session_id)
+            evidence = adapter.read_parent_child(attempt.owner_task_id, attempt.owner_session_id)
+        if not _is_evidence(evidence):
+            return current
+        self._verify_attempt_evidence(child, evidence)
+        if evidence.outcome not in {"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED"}:
+            return current
+        current = self._repository.read_parent_journal(site, parent_task_id)
+        return self._repository.finish_child_attempt(
+            site, parent_task_id, child.child_ref, attempt.number,
+            expected_revision=current.revision, outcome=evidence.outcome,
+            fact_count=None if evidence.outcome == "DRAIN_UNCONFIRMED" else evidence.fact_count,
+            raw_receipt_sha256=None if evidence.outcome == "DRAIN_UNCONFIRMED" else evidence.raw_receipt_sha256,
+            receipt_refs=() if evidence.outcome == "DRAIN_UNCONFIRMED" else evidence.receipt_refs,
+        )
 
     def _verify_attempt_evidence(self, child, evidence: ParentChildEvidence) -> None:
         attempt = child.latest_attempt
