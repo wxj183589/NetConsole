@@ -22,7 +22,7 @@ vi.mock('../../api/v2IntegerCatalog', () => ({
   createIntegerCatalogDevice: m.create, updateIntegerCatalogDevice: m.update, retireIntegerCatalogDevice: m.retire,
 }))
 vi.mock('../../api/v2OrganizationInventory', () => ({ renameIntegerCatalogOrganization: m.renameOrganization }))
-vi.mock('../../platform/runtime', () => ({ downloadBackendResource: m.download, getRuntimeConfig: m.runtime, getPlatformAdapter: () => ({ requestV2NativeCollection: m.nativeCollect, configureV2Ssh: m.configureSsh }) }))
+vi.mock('../../platform/runtime', () => ({ downloadBackendResource: m.download, getRuntimeConfig: m.runtime, resolveApiUrl: (path: string) => path, getPlatformAdapter: () => ({ requestV2NativeCollection: m.nativeCollect, configureV2Ssh: m.configureSsh }) }))
 vi.mock('../../components/feedback/useConfirm', () => ({ useConfirm: () => ({ confirm: m.confirm }) }))
 vi.mock('element-plus', async importOriginal => ({
   ...(await importOriginal<typeof import('element-plus')>()),
@@ -74,6 +74,8 @@ describe('mature persistent inventory', () => {
     m.lldpStatus.mockReset().mockResolvedValue({ site_id: 8, launch_id: launch, device_id: highId, address_id: 3, collection_available: false })
     m.lldpCollect.mockReset()
     m.history.mockReset()
+    m.history.mockResolvedValue({ site_id: '8', launch_id: launch, operation: 'SWITCH_LLDP',
+      device_id: highId, address_id: '3', evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', next_cursor: null, items: [] })
     m.rawEvidence.mockReset()
     m.ready.mockReset().mockResolvedValue({ model:'netconsole-v2-integer', schema_version:1, site_id:8, launch_id:launch,
       status:'ready', profile:'persistent-readonly', write_enabled:false })
@@ -186,13 +188,13 @@ describe('mature persistent inventory', () => {
     await clickText(wrapper, '备 · 198.51.100.8'); await flushPromises()
     expect(stale.aborted).toBe(true)
     expect(m.lldp.mock.lastCall?.[0]).toEqual({ siteId: '8', launchId: launch, deviceId: highId, addressId: '4' })
-    expect(wrapper.text()).toContain('没有当前 LLDP 观测记录')
+    expect(wrapper.text()).toContain('无当前 LLDP 观测记录')
     resolvePrimary(primary); await flushPromises()
     expect(wrapper.text()).not.toContain('已验证：0 个邻居')
     m.lldp.mockResolvedValueOnce(primary)
     await clickText(wrapper, '主 · 192.0.2.1'); await flushPromises()
     expect(wrapper.text()).toContain('已验证：0 个邻居')
-    expect(wrapper.text()).not.toContain(primary.observed_at_ns)
+    expect(wrapper.text()).toContain('观测时间 (Unix ns)：' + primary.observed_at_ns)
     m.runtime.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: { siteId: '9', launchId: 'b'.repeat(32) } })
     await clickText(wrapper, '备 · 198.51.100.8'); await flushPromises()
     expect(m.lldp).toHaveBeenCalledTimes(3)
@@ -265,7 +267,7 @@ describe('mature persistent inventory', () => {
     await history!.get('button').trigger('click'); await flushPromises()
     expect(m.history).toHaveBeenCalledWith({ siteId: '8', launchId: launch, operation: 'SWITCH_PORT_INVENTORY',
       deviceId: highId, addressId: '3' }, { limit: 20 })
-    expect(wrapper.text()).toContain('未发布当前端口事实')
+    expect(wrapper.text()).toContain('RAW_ONLY')
     expect(wrapper.text()).toContain('Previous-LLDP')
     expect(wrapper.text()).not.toContain('本次 LLDP 已发布')
     await history!.findAll('button').find(button => button.text() === '回放 Raw')!.trigger('click')
@@ -282,9 +284,10 @@ describe('mature persistent inventory', () => {
   })
 
   it('offers approved LLDP collection from the mature device detail and refreshes the saved fact', async () => {
-    const observed = { site_id: 8, launch_id: launch, device_id: highId, address_id: 3,
+    const previous = { site_id: 8, launch_id: launch, device_id: highId, address_id: 3,
       status: 'observed', observed_at_ns: '1797916500000000000', next_cursor: null, items: [] }
-    m.lldp.mockResolvedValue(observed)
+    const observed = { ...previous, observed_at_ns: '1797916500000000001' }
+    m.lldp.mockReset().mockResolvedValueOnce(previous).mockResolvedValue(observed)
     m.lldpStatus.mockResolvedValue({ ...observed, collection_available: true })
     m.lldpCollect.mockResolvedValue({ ...observed, status: 'observed', count: 0 })
     const wrapper = open(); await flushPromises()
@@ -296,7 +299,7 @@ describe('mature persistent inventory', () => {
       expect.any(AbortSignal),
     )
     expect(m.lldp.mock.calls.length).toBeGreaterThanOrEqual(2)
-    expect(wrapper.text()).toContain('本次 LLDP 已发布：0 个邻居')
+    expect(wrapper.text()).toContain('本次采集已发布：0 个邻居。')
     wrapper.unmount()
   })
 
