@@ -33,6 +33,46 @@ from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 from test_v2_product_runtime_optical import ordinary  # noqa: F401
 
 
+def test_ac_parent_adapter_prunes_only_exact_terminal_owner_bindings(ordinary):
+    coordinator = ProductRuntimeAcResourceCoordinator(
+        ordinary.runtime, "AC_FIT_AP_RESOURCES", budget=ResourceBudget(), sample=lambda: ResourceSample(0),
+    )
+
+    def owner(task_id, session_id, state, *, runtime_state="STOPPED"):
+        admission = SimpleNamespace(task_id=task_id, session_id=session_id)
+        snapshot = {
+            "status": "READ",
+            "tasks": [{
+                "task_id": str(task_id), "session_id": str(session_id),
+                "operation": "AC_FIT_AP_RESOURCES", "state": state,
+            }],
+        }
+        return SimpleNamespace(
+            _runtime_binding=SimpleNamespace(admission=admission), unattended_state=runtime_state,
+            task_snapshot=lambda: snapshot,
+        )
+
+    terminal = owner(11, 21, "COMPLETED")
+    active = owner(12, 22, "RUNNING", runtime_state="BUSY")
+    mismatched = owner(13, 23, "COMPLETED")
+    mismatched.task_snapshot = lambda: {
+        "status": "READ",
+        "tasks": [{
+            "task_id": "999", "session_id": "23",
+            "operation": "AC_FIT_AP_RESOURCES", "state": "COMPLETED",
+        }],
+    }
+    coordinator._prepared.update({
+        "terminal": SimpleNamespace(owner=terminal),
+        "active": SimpleNamespace(owner=active),
+        "mismatched": SimpleNamespace(owner=mismatched),
+    })
+
+    coordinator._prune_terminal_parent_owners()
+
+    assert set(coordinator._prepared) == {"active", "mismatched"}
+
+
 @pytest.mark.parametrize("attempt,revision", [(1, 1), (3, 7)])
 def test_ac_resource_parent_admission_requires_exact_attempt_metadata(attempt, revision):
     from types import SimpleNamespace

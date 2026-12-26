@@ -172,6 +172,7 @@ def qualify_runtime_ac_resource(site):
 
 class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, ProductRuntimeFiniteCoordinator):
     operations=frozenset({"AC_FIT_AP_RESOURCES"})
+    _PARENT_TERMINAL_STATES = frozenset({"COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"})
 
     batch = None
 
@@ -400,6 +401,10 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
             raise PermissionError("AC resource parent scope differs")
         if not _hex(child_ref, 64) or not _hex(request_id, 32) or not callable(admit):
             raise ValueError("parent child reference, request id, or admission callback is invalid")
+        with self._lock:
+            at_capacity = len(self._prepared) >= _MAX_RETAINED
+        if at_capacity:
+            self._prune_terminal_parent_owners()
         frozen_targets = [target for target in scope.targets if target.device_id == str(scope_target_id)]
         if len(frozen_targets) != 1:
             raise PermissionError("AC resource scope target is absent or ambiguous in frozen scope")
@@ -443,6 +448,31 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
             self._seen_requests.add(request_id)
             self._prepared[request_id]=prepared
             return prepared
+
+    def _prune_terminal_parent_owners(self):
+        """Release bindings only when their exact native Tasks row is terminal."""
+        with self._lock:
+            candidates = tuple(self._prepared.items())
+        terminal = []
+        for request_id, item in candidates:
+            owner = item.owner
+            try:
+                admission = owner._runtime_binding.admission
+                snapshot = owner.task_snapshot()
+                tasks = snapshot.get("tasks")
+                if (owner.unattended_state not in {"BUSY", "NOT_STARTED", "DRAIN_UNCONFIRMED"}
+                        and snapshot.get("status") == "READ" and isinstance(tasks, list) and len(tasks) == 1
+                        and (tasks[0].get("task_id"), tasks[0].get("session_id"), tasks[0].get("operation"))
+                            == (str(admission.task_id), str(admission.session_id), self.operation)
+                        and tasks[0].get("state") in self._PARENT_TERMINAL_STATES):
+                    terminal.append((request_id, item))
+            except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError, DatabaseError):
+                continue
+        if terminal:
+            with self._lock:
+                for request_id, item in terminal:
+                    if self._prepared.get(request_id) is item:
+                        del self._prepared[request_id]
 
     def dispatch_parent_child(self,prepared):
         """Dispatch only the exact owner mounted by parent-child prepare."""
