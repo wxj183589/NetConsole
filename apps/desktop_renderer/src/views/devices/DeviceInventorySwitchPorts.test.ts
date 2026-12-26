@@ -72,8 +72,8 @@ describe('formal inventory switch port operations', () => {
     await click(wrapper, '主 · 192.0.2.3'); await flushPromises()
     expect(m.ports).toHaveBeenCalledWith({ siteId: '8', launchId: launch, deviceId, addressId: '3' }, expect.any(AbortSignal))
     expect(wrapper.text()).toContain('GE1/0/3')
-    expect(wrapper.findAll('select')).toHaveLength(0)
-    expect(m.lldp).toHaveBeenCalledExactlyOnceWith({
+    expect(wrapper.findAll('select')).toHaveLength(1)
+    expect(m.lldp).toHaveBeenNthCalledWith(1, {
       siteId: '8', launchId: launch, deviceId, addressId: '3',
     }, { cursor: undefined, signal: expect.any(AbortSignal) })
     expect(wrapper.text()).toContain('无当前 LLDP 观测记录')

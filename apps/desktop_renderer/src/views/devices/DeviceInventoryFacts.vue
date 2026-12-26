@@ -165,7 +165,6 @@ async function collectSwitch(): Promise<void> {
 }
 
 async function readOptical(cursor?: string) {
-  if (kind.value !== 'fit_ap') return
   resetFacts()
   const site = props.siteId, launch = props.launchId, device = identity(props.detail.device.device_id)
   const address = selectedAddress.value
@@ -175,31 +174,18 @@ async function readOptical(cursor?: string) {
   } catch { state.value = 'error'; return }
   const controller = request = new AbortController()
   state.value = 'loading'
-  if (kind.value === 'switch') {
-    collectionState.value = 'checking'
-    void readCollectionAvailability(switchScope(), controller)
-  }
   try {
-    if (kind.value === 'switch') {
-      const response = await getSwitchLldpPage({ siteId: site, launchId: launch, deviceId: device, addressId: address },
-        { cursor, signal: controller.signal })
-      if (request !== controller || controller.signal.aborted) return
-      if (!current(site, launch, device, address)) { state.value = 'error'; return }
-      lldp.value = response
-    } else if (kind.value === 'fit_ap') {
-      const response = await getFitApOpticalPage({ siteId: site, launchId: launch, fitApId: device, addressId: address },
-        { after: cursor, signal: controller.signal })
-      if (request !== controller || controller.signal.aborted) return
-      if (!current(site, launch, device, address)) { state.value = 'error'; return }
-      optical.value = response
-    } else return
+    const response = await getFitApOpticalPage({ siteId: site, launchId: launch, fitApId: device, addressId: address },
+      { after: cursor, signal: controller.signal })
+    if (request !== controller || controller.signal.aborted) return
+    if (!current(site, launch, device, address)) { state.value = 'error'; return }
+    optical.value = response
     state.value = 'ready'
     return controller
   } catch {
     if (request === controller && !controller.signal.aborted) state.value = 'error'
   }
-}
-function selectAddress(id: string) {
+}function selectAddress(id: string) {
   opticalCollectionGeneration++
   opticalCollecting.value = false
   opticalCollectionResult.value = undefined
