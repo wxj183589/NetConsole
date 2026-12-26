@@ -596,17 +596,32 @@ def read_pending_heartbeat_recovery_page(site, *, source_id, generation_id, befo
         db.execute("PRAGMA trusted_schema=OFF")
         _verify_collection_schema(db, "tasks")
         rows = db.execute(
-            """SELECT s.session_id, s.task_id, ca.device_id, ca.address_id, ca.role FROM sessions AS s
+            """SELECT s.session_id,s.task_id,s.source_id,s.generation_id,ca.source_id,ca.generation_id,
+                      ca.device_id,ca.address_id,ca.role,t.state,ca.outcome,ca.fact_count,ca.completed_at_ns,
+                      ca.raw_receipt_sha256,ca.raw_file_id,ca.receipt_file_id,ca.raw_locator,ca.error_code
+               FROM sessions AS s
                JOIN collection_admissions AS ca ON ca.session_id=s.session_id AND ca.task_id=s.task_id
                JOIN tasks AS t ON t.task_id=s.task_id
-               WHERE s.source_id=? AND s.generation_id=? AND ca.source_id=s.source_id
-                 AND ca.generation_id=s.generation_id AND ca.operation='HEARTBEAT' AND t.state='RUNNING'
-                 AND ca.outcome IS NULL AND ca.completed_at_ns IS NULL AND ca.fact_count IS NULL"""
+               WHERE s.source_id=? AND s.generation_id=? AND ca.operation='HEARTBEAT' AND t.state='RUNNING'"""
             + cursor + " ORDER BY s.session_id DESC LIMIT 33", scope,
         ).fetchall()
     if not site.active():
         raise PermissionError("Heartbeat recovery Tasks lease ended")
-    return rows[:32], rows[31][0] if len(rows) > 32 else None
+    page = rows[:32]
+    for row in page:
+        (session_id, task_id, session_source, session_generation, admission_source, admission_generation,
+         device_id, address_id, role, state, outcome, fact_count, completed_at_ns, receipt_sha256,
+         raw_file_id, receipt_file_id, raw_locator, error_code) = row
+        if (state != "RUNNING" or (session_source, session_generation) != scope
+                or (admission_source, admission_generation) != scope
+                or any(value is not None for value in
+                       (outcome, fact_count, completed_at_ns, receipt_sha256, raw_file_id,
+                        receipt_file_id, raw_locator, error_code))
+                or type(device_id) is not int or device_id <= 0
+                or type(address_id) is not int or address_id <= 0
+                or role not in _ROLES):
+            raise PermissionError("Heartbeat recovery admission has partial terminal or mismatched identity evidence")
+    return tuple(row[:2] + row[6:9] for row in page), rows[31][0] if len(rows) > 32 else None
 
 
 def _require_raw_tasks_history_binding(site: _ReadOnlySite, item: CollectionHistoryItem) -> None:
