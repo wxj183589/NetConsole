@@ -93,6 +93,38 @@ def test_real_http_start_current_status_stop_and_idempotent_replay(route_runtime
     assert client.get(f"{base}/current?{scope}").json()["status"] == "idle"
 
 
+def test_start_returns_before_slow_child_dispatch(route_runtime, monkeypatch):
+    from threading import Event
+
+    site, runtime = route_runtime
+    client = _client(site, runtime, monkeypatch)
+    from netconsole.backend import v2_product_trackside_optical_parent_route as route
+
+    entered = Event()
+    release = Event()
+
+    def slow_dispatch(self, journal_site, parent, scope, *, request_id_factory):
+        entered.set()
+        assert release.wait(timeout=5)
+        return parent, ()
+
+    monkeypatch.setattr(route.TracksideOpticalParentService, "start_pending", slow_dispatch)
+    base = "/api/v2/integer/catalog/fit-ap-optical/parent/start"
+    scope = f"site_id={site.site_id}&requested_launch_id={'a' * 32}"
+    try:
+        with client:
+            response = client.post(
+                f"{base}?{scope}",
+                headers={"Idempotency-Key": "123456789abc123456789abc12345678"},
+                json={"organization_id": None, "include_descendants": True, "ap_name": None, "role": "PRIMARY"},
+            )
+            assert response.status_code == 202
+            assert entered.wait(timeout=2)
+    finally:
+        release.set()
+        client.close()
+
+
 def test_route_rejects_changed_idempotency_scope_and_invalid_role(route_runtime, monkeypatch):
     site, runtime = route_runtime
     client = _client(site, runtime, monkeypatch)

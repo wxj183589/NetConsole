@@ -6,6 +6,8 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from hashlib import sha256
+import asyncio
+import logging
 import re
 from threading import Event
 from typing import Any, Mapping
@@ -24,6 +26,7 @@ from netconsole.backend.v2_product_trackside_optical_parent import (
 _PATH = "/api/v2/integer/catalog/fit-ap-optical/parent"
 _OPERATION = "FIT_AP_OPTICAL_PARENT"
 _ROLES = {"PRIMARY", "BACKUP"}
+_LOG = logging.getLogger(__name__)
 
 
 class OpticalParentSelector(BaseModel):
@@ -208,6 +211,8 @@ def install_persistent_trackside_optical_parent_route(app, site, launch_id: str,
     _Journal.resolve_child_drain = staticmethod(resolve_child_drain)
     router = APIRouter(prefix=_PATH, tags=["v2-persistent-trackside-optical-parent"])
     service = TracksideOpticalParentService(_Journal(), adapters)
+    dispatch_tasks: set[asyncio.Task] = set()
+    recovery_task: asyncio.Task | None = None
 
     @contextmanager
     def held_site():
@@ -240,8 +245,74 @@ def install_persistent_trackside_optical_parent_route(app, site, launch_id: str,
         if requested_site != str(runtime.enrollment.site_id) or requested_launch_id != launch_id:
             raise HTTPException(409, detail="persistent V2 scope changed")
 
+    def dispatch_parent(parent_task_id: int, start_revision: int) -> None:
+        """Run dispatch against a fresh runtime lease after the HTTP response."""
+        try:
+            with held_site() as journal_site:
+                parent = read_parent_journal(journal_site, parent_task_id)
+                if parent.site_id != journal_site.site_id:
+                    return
+                scope = parent.restore_scope()
+                request_sequence = 0
+
+                def next_request_id() -> str:
+                    nonlocal request_sequence
+                    value = sha256(
+                        f"{parent_task_id}:{start_revision}:{request_sequence}".encode()
+                    ).hexdigest()[:32]
+                    request_sequence += 1
+                    return value
+
+                service.start_pending(
+                    journal_site, parent, scope, request_id_factory=next_request_id,
+                )
+        except Exception:
+            # The durable parent and owner attempt remain the source of truth.
+            # Startup recovery reconciles exact admitted owners without replay.
+            _LOG.exception("Persistent optical parent dispatch failed for task %s", parent_task_id)
+
+    def recover_unfinished_parents() -> None:
+        try:
+            with held_site() as journal_site:
+                after_parent_task_id = 0
+                while True:
+                    parents = read_unfinished_parent_journals_page(
+                        journal_site, after_parent_task_id=after_parent_task_id, limit=64,
+                    )
+                    for parent in parents:
+                        after_parent_task_id = parent.parent_task_id
+                        try:
+                            # Recovery only reads/reconciles exact persisted owner attempts.
+                            # The service intentionally never dispatches an owner here.
+                            service.recover(journal_site, parent.parent_task_id)
+                        except Exception:
+                            _LOG.exception(
+                                "Persistent optical parent recovery failed for task %s",
+                                parent.parent_task_id,
+                            )
+                    if len(parents) < 64:
+                        break
+        except Exception:
+            _LOG.exception("Unable to open persistent optical parent journal for recovery")
+
+    async def schedule_startup_recovery() -> None:
+        nonlocal recovery_task
+        # Do not delay application readiness on potentially slow native-owner reads.
+        recovery_task = asyncio.create_task(asyncio.to_thread(recover_unfinished_parents))
+
+    async def drain_dispatch_tasks() -> None:
+        if recovery_task is not None:
+            await asyncio.gather(recovery_task, return_exceptions=True)
+        if dispatch_tasks:
+            await asyncio.gather(*tuple(dispatch_tasks), return_exceptions=True)
+
+    app.router.add_event_handler("startup", schedule_startup_recovery)
+    app.router.add_event_handler("shutdown", drain_dispatch_tasks)
+
     @router.post("/start", status_code=status.HTTP_202_ACCEPTED)
-    def start(request: Request, response: Response, selector: OpticalParentSelector = Body(...), site_id: str = Query(...), requested_launch_id: str = Query(...), idempotency_key: str = Header(..., alias="Idempotency-Key")):
+    async def start(request: Request, response: Response, selector: OpticalParentSelector = Body(...), site_id: str = Query(...), requested_launch_id: str = Query(...), idempotency_key: str = Header(..., alias="Idempotency-Key")):
+        if recovery_task is not None:
+            await recovery_task
         guard(request, response, site_id, requested_launch_id)
         if selector.role not in _ROLES:
             raise HTTPException(422, detail={"code": "INVALID_ADDRESS_ROLE", "message": "role must be PRIMARY or BACKUP"})
@@ -255,19 +326,13 @@ def install_persistent_trackside_optical_parent_route(app, site, launch_id: str,
                 children = _children(scope, organization_id=selector.organization_id, include_descendants=selector.include_descendants, ap_name=selector.ap_name, allowed_organizations=allowed_orgs, ac_addresses=_ac_addresses(static_site, selector.role, scope.static_revision))
                 parent = service.create(journal_site, operation=_OPERATION, idempotency_key=idempotency_key, scope=scope, children=children)
                 start_revision = parent.revision
-                request_sequence = 0
-
-                def next_request_id() -> str:
-                    nonlocal request_sequence
-                    value = sha256(
-                        f"{parent.parent_task_id}:{start_revision}:{request_sequence}".encode()
-                    ).hexdigest()[:32]
-                    request_sequence += 1
-                    return value
-
-                parent, _ = service.start_pending(
-                    journal_site, parent, scope, request_id_factory=next_request_id,
-                )
+                # Persist the complete frozen parent first, then let Starlette send
+                # the 202 response before dispatching any child owner.
+                task = asyncio.create_task(asyncio.to_thread(
+                    dispatch_parent, parent.parent_task_id, start_revision,
+                ))
+                dispatch_tasks.add(task)
+                task.add_done_callback(dispatch_tasks.discard)
                 return _wire(parent, read_parent_children(journal_site, parent.parent_task_id), launch_id, static_site)
         except HTTPException:
             raise
