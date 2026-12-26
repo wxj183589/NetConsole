@@ -112,8 +112,8 @@ async function collectOptical(): Promise<void> {
     const result = await requestV2NativeCollection({ operation: 'fit-ap', deviceId, addressId })
     if (generation !== opticalCollectionGeneration || !current(props.siteId, props.launchId, deviceId, addressId)) return
     const status = result.status
-    await read()
-    if (generation === opticalCollectionGeneration && current(props.siteId, props.launchId, deviceId, addressId)) {
+    await readOptical()
+    if (selectedAddress.value === addressId && identity(props.detail.device.device_id) === deviceId) {
       opticalCollectionResult.value = status
     }
   } catch {
@@ -152,7 +152,7 @@ async function collectSwitch(): Promise<void> {
   try {
     const result = await collectSwitchLldp(scope, controller.signal)
     if (collectionRequest !== controller || controller.signal.aborted) return
-    const refreshed = await read()
+    const refreshed = await readOptical()
     if (refreshed && isActiveRead(refreshed)) collectionResult.value = result
   } catch {
     if (collectionRequest === controller && !controller.signal.aborted) collectionUnconfirmed.value = true
@@ -164,8 +164,8 @@ async function collectSwitch(): Promise<void> {
   }
 }
 
-async function read(cursor?: string) {
-  if (!opticalCollecting.value) opticalCollectionResult.value = undefined
+async function readOptical(cursor?: string) {
+  if (kind.value !== 'fit_ap') return
   resetFacts()
   const site = props.siteId, launch = props.launchId, device = identity(props.detail.device.device_id)
   const address = selectedAddress.value
@@ -204,7 +204,7 @@ function selectAddress(id: string) {
   opticalCollecting.value = false
   opticalCollectionResult.value = undefined
   selectedAddress.value = id
-  void read()
+  if (kind.value === 'fit_ap') void readOptical()
 }
 </script>
 
@@ -240,8 +240,8 @@ function selectAddress(id: string) {
       </dl>
     </template>
     <div v-if="selectedAddress && kind !== 'switch' && state !== 'loading'" class="fact-actions">
-      <el-button link @click="read()">重新读取</el-button>
-      <el-button v-if="next !== null" link @click="read(next)">下一页</el-button>
+      <el-button link @click="readOptical()">重新读取</el-button>
+      <el-button v-if="next !== null" link @click="readOptical(next)">下一页</el-button>
     </div>
     <V2SwitchLldpPanel v-if="kind === 'switch'"
       :site-id="props.siteId" :launch-id="props.launchId" :device-id="props.detail.device.device_id"
