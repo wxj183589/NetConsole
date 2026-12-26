@@ -130,11 +130,14 @@ describe('visible import/export entry audit', () => {
     expect(source).toContain('@click="downloadTemplate"')
     expect(source).not.toContain('anchor.download')
   })
-  it('uses the existing bounded archive response for explicit device inventory CSV saves', () => {
+  it('uses the existing bounded archive response for explicit device inventory CSV/XLSX saves', () => {
     const source = readSource('views/devices/DeviceManagementInventory.vue')
     const body = functionBody(source, 'exportInventory')
     expect(body).toContain("downloadBackendResource({ apiPath: '/api/v2/integer/catalog/device-archive/export'")
     expect(body).toContain("exportDefinition('devices.csv').filters")
+    expect(body).toContain("exportDefinition('devices.archive_xlsx').filters")
+    expect(source).toContain('@click="exportInventory(false, \'xlsx\')"')
+    expect(source).toContain('@click="exportInventory(true, \'xlsx\')"')
     expect(body).not.toContain('destinationPath')
     expect(source).toContain('@click="exportInventory()"')
     expect(source).toContain('@click="exportInventory(true)"')
@@ -171,6 +174,7 @@ describe('visible import/export entry audit', () => {
 
     // Retain the registered action for existing PDF tasks and artifacts.
     auditedActions.add('devices.template_xlsx') // Existing in-memory template response, no export task.
+    auditedActions.add('devices.archive_xlsx') // Existing bounded archive response, no export task.
     expect(registeredActions.delete('rail.ap_design_pdf')).toBe(true)
     for (const item of IMMEDIATE_EXISTING_FILE_DOWNLOADS) {
       expect(item.reason.length).toBeGreaterThan(20)

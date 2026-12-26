@@ -369,11 +369,14 @@ function currentInventoryScope() {
   const runtime = getRuntimeConfig().integerPersistentReadOnly
   return runtime?.siteId === props.expectedSiteId && runtime.launchId === props.expectedLaunchId
 }
-async function exportInventory(selectedOnly = false) {
+async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'csv') {
   if (exportBusy.value || busy.value || loading.value || !loaded.value || error.value || (!selectedOnly && !rows.value.length)) return
   if (!currentInventoryScope()) return
   const revision = exportRevision
+  const csvFilters = exportDefinition('devices.csv').filters
+  const xlsxFilters = exportDefinition('devices.archive_xlsx').filters
   const query: Record<string, string> = { site_id: props.expectedSiteId, requested_launch_id: props.expectedLaunchId }
+  if (format === 'xlsx') query.format = format
   if (selectedOnly) {
     const ids = selection.value.map(row => identity(row.device_id))
     if (!ids.length || ids.length > 100 || new Set(ids).size !== ids.length) return
@@ -387,13 +390,19 @@ async function exportInventory(selectedOnly = false) {
   exportBusy.value = true; exportMessage.value = ''
   try {
     const result = await downloadBackendResource({ apiPath: '/api/v2/integer/catalog/device-archive/export', query,
-      suggestedName: 'NetConsole-V2-设备档案.csv', filters: exportDefinition('devices.csv').filters })
+      suggestedName: 'NetConsole-V2-设备档案.' + format, filters: format === 'xlsx' ? xlsxFilters : csvFilters })
     if (revision !== exportRevision || !currentInventoryScope()) return
-    if (result.status === 'saved') exportMessage.value = selectedOnly ? t('devices.inventory.csv_selected_saved', '已保存勾选设备的档案 CSV。') : t('devices.inventory.csv_saved', '已保存当前筛选范围的设备档案 CSV。')
+    if (result.status === 'saved') exportMessage.value = format === 'xlsx'
+      ? t(selectedOnly ? 'devices.inventory.xlsx_selected_saved' : 'devices.inventory.xlsx_saved', selectedOnly ? '已保存勾选设备的档案 XLSX。' : '已保存当前筛选范围的设备档案 XLSX。')
+      : selectedOnly ? t('devices.inventory.csv_selected_saved', '已保存勾选设备的档案 CSV。') : t('devices.inventory.csv_saved', '已保存当前筛选范围的设备档案 CSV。')
     else if (result.status === 'started') exportMessage.value = t('devices.inventory.csv_started', '浏览器已开始下载，尚未确认本地保存。')
-    else if (result.status === 'failed') exportMessage.value = t('devices.inventory.csv_failed', 'CSV 导出未确认。请检查保存位置。范围超过 5000 台或 16 MiB 时请缩小筛选。')
+    else if (result.status === 'failed') exportMessage.value = format === 'xlsx'
+      ? t('devices.inventory.xlsx_failed', 'XLSX 导出未确认。请检查保存位置。范围超过 5000 台或 16 MiB 时请缩小筛选。')
+      : t('devices.inventory.csv_failed', 'CSV 导出未确认。请检查保存位置。范围超过 5000 台或 16 MiB 时请缩小筛选。')
   } catch {
-    if (revision === exportRevision && currentInventoryScope()) exportMessage.value = t('devices.inventory.csv_failed', 'CSV 导出未确认。请检查保存位置。范围超过 5000 台或 16 MiB 时请缩小筛选。')
+    if (revision === exportRevision && currentInventoryScope()) exportMessage.value = format === 'xlsx'
+      ? t('devices.inventory.xlsx_failed', 'XLSX 导出未确认。请检查保存位置。范围超过 5000 台或 16 MiB 时请缩小筛选。')
+      : t('devices.inventory.csv_failed', 'CSV 导出未确认。请检查保存位置。范围超过 5000 台或 16 MiB 时请缩小筛选。')
   } finally { exportBusy.value = false }
 }
 </script>
@@ -423,6 +432,9 @@ async function exportInventory(selectedOnly = false) {
             <el-button :loading="exportBusy" :disabled="exportBusy || busy || loading || !loaded || !!error || !rows.length"
               :title="t('devices.inventory.csv_help', '导出当前筛选范围的只读档案，包含全部管理地址。不是四列 Excel 导入模板，也不是完整备份。')"
               @click="exportInventory()">{{ t('devices.inventory.csv_export', '导出 CSV') }}</el-button>
+            <el-button :loading="exportBusy" :disabled="exportBusy || busy || loading || !loaded || !!error || !rows.length"
+              :title="t('devices.inventory.xlsx_help', '导出当前筛选范围的只读设备档案 XLSX，包含全部管理地址。')"
+              @click="exportInventory(false, 'xlsx')">{{ t('devices.inventory.xlsx_export', '导出 XLSX') }}</el-button>
             <el-dropdown trigger="click">
               <el-button :icon="MoreFilled">更多操作</el-button>
               <template #dropdown><el-dropdown-menu>
@@ -440,6 +452,7 @@ async function exportInventory(selectedOnly = false) {
         <div v-if="selection.length" class="content-card device-batch-bar" role="group" aria-label="已选设备操作">
           <span>已选 {{ selection.length }} 台 · 本页 {{ selectedOnPage }} 台</span>
           <el-button :loading="exportBusy" :disabled="exportBusy || busy || loading || !loaded || !!error || selection.length > 100" @click="exportInventory(true)">{{t('devices.inventory.csv_selected_export','导出勾选 CSV')}}</el-button>
+          <el-button :loading="exportBusy" :disabled="exportBusy || busy || loading || !loaded || !!error || selection.length > 100" @click="exportInventory(true, 'xlsx')">{{ t('devices.inventory.xlsx_selected_export', '导出勾选 XLSX') }}</el-button>
           <el-button link :disabled="busy" @click="clearSelection">清空选择</el-button>
           <el-button :icon="Edit" :disabled="selection.length !== 1 || selectedOnPage !== 1 || selection[0].retired || !capability.update || busy || loading" @click="openEdit(selection[0])">编辑</el-button>
           <el-button type="danger" plain :disabled="selection.length > 100 || (selection.length === 1 && selectedOnPage !== 1) || selection.some(row => row.retired) || !capability.retire || busy || loading" @click="retireSelected">{{ selection.length === 1 ? '退役' : batchRetireAtomicAllowed ? '批量退役' : '逐项退役' }}</el-button>

@@ -2193,6 +2193,40 @@ def test_native_device_archive_csv_exports_exact_filtered_scope_without_credenti
     assert _snapshot(site.root) == before
 
 
+def test_native_device_archive_xlsx_exports_exact_filtered_scope_as_literal_cells(enrolled):
+    from io import BytesIO
+    from openpyxl import load_workbook
+
+    site, issue = enrolled
+    line = site.register_organization("Archive line", "line")
+    site.register_site_profile("真实局点", line)
+    station = site.register_organization("Station", "station", line)
+    first = site.register_device("=unsafe", kind="switch", org_id=station)
+    site.register_management_address(first, "BACKUP", "198.51.100.8")
+    site.register_device("Outside", kind="switch")
+    enrollment = issue()
+    before = _snapshot(site.root)
+    query = {"site_id": str(_SITE), "requested_launch_id": _LAUNCH, "search": "198.51.100", "format": "xlsx"}
+    with _open(enrollment) as app, TestClient(app) as client:
+        response = client.get("/api/v2/integer/catalog/device-archive/export", params=query, headers=_HEADERS)
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        assert response.headers["content-disposition"].endswith('device-archive.xlsx"')
+        assert response.headers["content-length"] == str(len(response.content))
+        book = load_workbook(BytesIO(response.content), read_only=True, data_only=False)
+        sheet = book["设备档案"]
+        rows = list(sheet.iter_rows(values_only=False))
+        assert [cell.value for cell in rows[0]] == ["局点", "设备名称", "设备类型", "组织归属", "管理 IP", "备用地址", "资源状态", "厂商", "型号", "序列号", "资料来源", "确认时间 UTC"]
+        assert [cell.value for cell in rows[1]][:6] == ["真实局点", "=unsafe", "交换机", "Station", None, "198.51.100.8"]
+        assert rows[1][1].data_type == "s"
+        assert len(rows) == 2
+        assert client.get("/api/v2/integer/catalog/device-archive/export", params=query | {"format": "ods"}, headers=_HEADERS).status_code == 400
+        selected = {"site_id": str(_SITE), "requested_launch_id": _LAUNCH, "mode": "selected", "selected_ids": str(first), "format": "xlsx"}
+        selected_book = load_workbook(BytesIO(client.get("/api/v2/integer/catalog/device-archive/export", params=selected, headers=_HEADERS).content), read_only=True)
+        assert list(selected_book["设备档案"].values)[1][1] == "=unsafe"
+    assert _snapshot(site.root) == before
+
+
 def test_metadata_edit_preserves_repeated_role_addresses_and_rejects_scalar_correction(enrolled):
     from netconsole.repositories.v2_integer_catalog import IntegerCatalog
     from netconsole.repositories.v2_integer_foundation import DeviceEditConflict, PersistentIntegerSite

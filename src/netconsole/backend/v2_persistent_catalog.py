@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import os
 import csv
-from io import StringIO
+from io import BytesIO, StringIO
 import re
 import sqlite3
 from threading import Event, Lock, Thread
@@ -213,13 +213,15 @@ def _install_catalog_device_reads(app, scope, binding):
                               search: str | None = Query(None, max_length=100),
                               org_id: str | None = None, unassigned: bool = False,
                               kind: str | None = None, mode: str | None = None,
+                              format: str = Query("csv"),
                               selected_ids: str | None = Query(None, max_length=2000)) -> Response:
         catalog = scope(site_id, response)
         if requested_launch_id != binding["launch_id"]:
             raise HTTPException(409, "persistent V2 archive scope changed", headers=_NO_STORE)
         keys = [key for key, _ in request.query_params.multi_items()]
-        allowed = {"site_id", "requested_launch_id", "search", "org_id", "unassigned", "kind", "mode", "selected_ids"}
+        allowed = {"site_id", "requested_launch_id", "search", "org_id", "unassigned", "kind", "mode", "format", "selected_ids"}
         if (len(keys) != len(set(keys)) or set(keys) - allowed or mode not in (None, "selected")
+                or format not in {"csv", "xlsx"}
                 or (mode == "selected") != (selected_ids is not None)
                 or (mode == "selected" and set(keys) & {"search", "org_id", "unassigned", "kind"})):
             raise HTTPException(400, "invalid persistent V2 archive selection", headers=_NO_STORE)
@@ -239,27 +241,53 @@ def _install_catalog_device_reads(app, scope, binding):
             raise HTTPException(413, "archive export exceeds 5000 devices; narrow the filter", headers=_NO_STORE)
         if not catalog.site.active():
             raise HTTPException(503, "persistent V2 archive lease ended", headers=_NO_STORE)
-        target = StringIO(newline="")
-        writer = csv.writer(target, quoting=csv.QUOTE_ALL)
         # No internal IDs, credentials or unverified vendor/model/status fields.
-        writer.writerow(("局点", "设备名称", "设备类型", "组织归属", "管理 IP", "备用地址", "资源状态", "厂商", "型号", "序列号", "资料来源", "确认时间 UTC"))
-        def cell(value):
-            value = "" if value is None else str(value)
-            # Spreadsheet formula injection: include tabs/CR/LF and leading whitespace.
-            return "'" + value if value.startswith(("\t", "\r", "\n")) or value.lstrip().startswith(("=", "+", "-", "@")) else value
+        headers = ("局点", "设备名称", "设备类型", "组织归属", "管理 IP", "备用地址", "资源状态", "厂商", "型号", "序列号", "资料来源", "确认时间 UTC")
         kinds = {"switch": "交换机", "ac": "无线控制器 AC", "fit_ap": "FIT-AP", "mr": "MR", "other": "其他设备"}
+        export_rows = []
         for row in rows:
-            writer.writerow(tuple(cell(value) for value in (
+            export_rows.append((
                 row[8], row[1], kinds[row[2]], row[7] if row[3] is not None else "未分组",
                 row[5], row[6], "已退役" if row[4] else "在库", row[9], row[10], row[11],
                 "用户确认" if row[12] else None,
                 None if row[13] is None else datetime.fromtimestamp(row[13]//1_000_000_000,timezone.utc).strftime("%Y-%m-%dT%H:%M:%S") + f".{row[13]%1_000_000_000:09d}Z",
-            )))
-        payload = target.getvalue().encode("utf-8-sig")
+            ))
+        if format == "xlsx":
+            from openpyxl import Workbook
+            from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+            from openpyxl.cell import WriteOnlyCell
+
+            workbook = Workbook(write_only=True)
+            sheet = workbook.create_sheet("设备档案")
+            for values in (headers, *export_rows):
+                output = []
+                for value in values:
+                    text = ILLEGAL_CHARACTERS_RE.sub(lambda match: f"\\u{ord(match.group()):04x}", str(value)) if value is not None else ""
+                    cell = WriteOnlyCell(sheet, value=text)
+                    cell.data_type = "s"
+                    output.append(cell)
+                sheet.append(output)
+            target = BytesIO()
+            workbook.save(target)
+            payload = target.getvalue()
+            media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            filename = "netconsole-v2-device-archive.xlsx"
+        else:
+            target = StringIO(newline="")
+            writer = csv.writer(target, quoting=csv.QUOTE_ALL)
+            writer.writerow(headers)
+            def cell(value):
+                value = "" if value is None else str(value)
+                # Spreadsheet formula injection: include tabs/CR/LF and leading whitespace.
+                return "'" + value if value.startswith(("\t", "\r", "\n")) or value.lstrip().startswith(("=", "+", "-", "@")) else value
+            writer.writerows(tuple(cell(value) for value in values) for values in export_rows)
+            payload = target.getvalue().encode("utf-8-sig")
+            media_type = "text/csv"
+            filename = "netconsole-v2-device-archive.csv"
         if len(payload) > 16 * 1024 * 1024:
             raise HTTPException(413, "archive export exceeds 16 MiB; narrow the filter", headers=_NO_STORE)
-        return Response(payload, media_type="text/csv", headers={**_NO_STORE,
-            "Content-Disposition": 'attachment; filename="netconsole-v2-device-archive.csv"',
+        return Response(payload, media_type=media_type, headers={**_NO_STORE,
+            "Content-Disposition": f'attachment; filename="{filename}"',
             "Content-Length": str(len(payload))})
 
     @app.get("/api/v2/integer/catalog/fit-ap-inventory/export")

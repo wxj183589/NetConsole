@@ -268,7 +268,7 @@ describe('Electron security policy', () => {
   })
 })
 
-it('only admits the bounded native archive CSV endpoint and exact site/launch/filter', () => {
+it('only admits bounded native device archive CSV/XLSX formats and exact site/launch/filter', () => {
   const valid = { apiPath: '/api/v2/integer/catalog/device-archive/export',
     suggestedName: '设备档案.csv', query: { site_id: '19', requested_launch_id: 'a'.repeat(32), org_id: '2', kind: 'switch' } }
   expect(validateBackendDownloadRequest(valid)).toMatchObject(valid)
@@ -279,8 +279,11 @@ it('only admits the bounded native archive CSV endpoint and exact site/launch/fi
   expect(() => validateBackendDownloadRequest({...valid,suggestedName:'archive.json'})).toThrow()
   const selected={...valid,query:{site_id:'19',requested_launch_id:'a'.repeat(32),mode:'selected',selected_ids:'9007199254740993,2'}}
   expect(validateBackendDownloadRequest(selected)).toMatchObject(selected)
+  const workbook = {...valid, query:{...valid.query,format:'xlsx'}, suggestedName:'设备档案.xlsx'}
+  expect(validateBackendDownloadRequest(workbook)).toMatchObject(workbook)
+  expect(() => validateBackendDownloadRequest({...workbook,suggestedName:'设备档案.csv'})).toThrow()
   for(const extra of [{selected_ids:''},{selected_ids:'01'},{selected_ids:'1,1'},{selected_ids:'1,9223372036854775808'},
-    {selected_ids:Array.from({length:101},(_,i)=>String(i+1)).join(',')},{mode:'all'},{org_id:'2'},{search:'x'},{unassigned:'false'},{kind:'switch'}])
+    {selected_ids:Array.from({length:101},(_,i)=>String(i+1)).join(',')},{mode:'all'},{org_id:'2'},{search:'x'},{unassigned:'false'},{kind:'switch'},{format:'ods'}])
     expect(()=>validateBackendDownloadRequest({...selected,query:{...selected.query,...extra}})).toThrow()
   expect(()=>validateBackendDownloadRequest({...valid,query:{...valid.query,selected_ids:'1'}})).toThrow()
 })
