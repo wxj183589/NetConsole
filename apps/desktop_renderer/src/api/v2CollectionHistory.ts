@@ -1,5 +1,6 @@
 import { apiRequest } from './client'
 import { getRuntimeConfig, resolveApiUrl } from '../platform/runtime'
+import { integerQuickPingIdText, validIntegerId, type IntegerWireId } from './v2IntegerCatalog'
 
 const DESKTOP_SESSION_HEADER = 'X-NetConsole-Session'
 
@@ -47,7 +48,129 @@ export interface V2CollectionTaskStatus {
   completed_at_ns: string | null
 }
 
-export function getV2CollectionHistory(
+type V2CollectionHistoryIdentityFields =
+  'task_id' | 'session_id' | 'site_id' | 'source_id' | 'generation_id' | 'device_id' | 'address_id'
+
+type V2CollectionHistoryWireItem = Omit<V2CollectionHistoryItem, V2CollectionHistoryIdentityFields> & {
+  task_id: IntegerWireId
+  session_id: IntegerWireId
+  site_id: IntegerWireId
+  source_id: IntegerWireId | null
+  generation_id: IntegerWireId | null
+  device_id: IntegerWireId | null
+  address_id: IntegerWireId | null
+}
+
+type V2CollectionHistoryWirePage = Omit<V2CollectionHistoryPage,
+  'site_id' | 'device_id' | 'address_id' | 'items' | 'next_cursor'> & {
+  site_id: IntegerWireId
+  device_id: IntegerWireId | null
+  address_id: IntegerWireId | null
+  items: V2CollectionHistoryWireItem[]
+  next_cursor?: { observed_at_ns: string; task_id: IntegerWireId } | null
+}
+
+type V2CollectionTaskStatusWire = Omit<V2CollectionTaskStatus, 'site_id' | 'task_id' | 'session_id'> & {
+  site_id: IntegerWireId
+  task_id: IntegerWireId
+  session_id: IntegerWireId
+}
+
+type V2ImportedMrMeshWirePage = Omit<V2ImportedMrMeshPage,
+  'site_id' | 'device_id' | 'address_id' | 'items' | 'next_cursor'> & {
+  site_id: IntegerWireId
+  device_id: IntegerWireId | null
+  address_id: IntegerWireId | null
+  items: V2CollectionHistoryWireItem[]
+  next_cursor: { observed_at_ns: string; task_id: IntegerWireId } | null
+}
+
+type V2ImportedResourceWirePage = Omit<V2ImportedResourceHistoryPage,
+  'site_id' | 'device_id' | 'address_id' | 'items' | 'next_cursor'> & {
+  site_id: IntegerWireId
+  device_id: IntegerWireId | null
+  address_id: IntegerWireId | null
+  items: Array<Omit<V2ImportedResourceHistoryItem, V2CollectionHistoryIdentityFields> & {
+    task_id: IntegerWireId
+    session_id: IntegerWireId
+    site_id: IntegerWireId
+    source_id: IntegerWireId | null
+    generation_id: IntegerWireId | null
+    device_id: IntegerWireId | null
+    address_id: IntegerWireId | null
+  }>
+  next_cursor: { observed_at_ns: string; task_id: IntegerWireId } | null
+}
+
+/** Preserve exact IDs while accepting compact numbers and decimal-string history replies. */
+function decodeWireId(value: unknown, field: string): string {
+  const decoded = typeof value === 'string'
+    ? (validIntegerId(value) ? value : null)
+    : integerQuickPingIdText(value)
+  if (decoded === null) throw new Error(`Host 返回的 ${field} 无效`)
+  return decoded
+}
+
+function decodeNullableWireId(value: unknown, field: string): string | null {
+  return value === null ? null : decodeWireId(value, field)
+}
+
+function decodeHistoryItem(item: V2CollectionHistoryWireItem): V2CollectionHistoryItem {
+  return {
+    ...item,
+    task_id: decodeWireId(item.task_id, 'History task_id'),
+    session_id: decodeWireId(item.session_id, 'History session_id'),
+    site_id: decodeWireId(item.site_id, 'History site_id'),
+    source_id: decodeNullableWireId(item.source_id, 'History source_id'),
+    generation_id: decodeNullableWireId(item.generation_id, 'History generation_id'),
+    device_id: decodeNullableWireId(item.device_id, 'History device_id'),
+    address_id: decodeNullableWireId(item.address_id, 'History address_id'),
+  }
+}
+
+function decodeHistoryPage(page: V2CollectionHistoryWirePage): V2CollectionHistoryPage {
+  return {
+    ...page,
+    site_id: decodeWireId(page.site_id, 'History page site_id'),
+    device_id: decodeNullableWireId(page.device_id, 'History page device_id'),
+    address_id: decodeNullableWireId(page.address_id, 'History page address_id'),
+    items: page.items.map(decodeHistoryItem),
+    next_cursor: page.next_cursor == null ? page.next_cursor : {
+      observed_at_ns: page.next_cursor.observed_at_ns,
+      task_id: decodeWireId(page.next_cursor.task_id, 'History cursor task_id'),
+    },
+  }
+}
+
+function decodeImportedMrMeshPage(page: V2ImportedMrMeshWirePage): V2ImportedMrMeshPage {
+  return {
+    ...page,
+    site_id: decodeWireId(page.site_id, '回传 History site_id'),
+    device_id: decodeNullableWireId(page.device_id, '回传 History device_id'),
+    address_id: decodeNullableWireId(page.address_id, '回传 History address_id'),
+    items: page.items.map(decodeHistoryItem),
+    next_cursor: page.next_cursor === null ? null : {
+      observed_at_ns: page.next_cursor.observed_at_ns,
+      task_id: decodeWireId(page.next_cursor.task_id, '回传 History cursor task_id'),
+    },
+  }
+}
+
+function decodeImportedResourcePage(page: V2ImportedResourceWirePage): V2ImportedResourceHistoryPage {
+  return {
+    ...page,
+    site_id: decodeWireId(page.site_id, '回传资源 History site_id'),
+    device_id: decodeNullableWireId(page.device_id, '回传资源 History device_id'),
+    address_id: decodeNullableWireId(page.address_id, '回传资源 History address_id'),
+    items: page.items.map(item => ({ ...item, ...decodeHistoryItem(item) })),
+    next_cursor: page.next_cursor === null ? null : {
+      observed_at_ns: page.next_cursor.observed_at_ns,
+      task_id: decodeWireId(page.next_cursor.task_id, '回传资源 History cursor task_id'),
+    },
+  }
+}
+
+export async function getV2CollectionHistory(
   scope: { siteId: string; launchId: string; operation: V2CollectionHistoryOperation; deviceId?: string; addressId?: string },
   options: { afterObservedAtNs?: string; afterTaskId?: string; beforeObservedAtNs?: string; limit?: number; signal?: AbortSignal } = {},
 ): Promise<V2CollectionHistoryPage> {
@@ -59,20 +182,27 @@ export function getV2CollectionHistory(
   if (scope.deviceId !== undefined) params.set('device_id', scope.deviceId)
   if (scope.addressId !== undefined) params.set('address_id', scope.addressId)
   if (options.beforeObservedAtNs !== undefined) params.set('before_observed_at_ns', options.beforeObservedAtNs)
-  return apiRequest<V2CollectionHistoryPage>(
+  const page = await apiRequest<V2CollectionHistoryWirePage>(
     `/api/v2/integer/collection-history?${params}`,
     options.signal ? { signal: options.signal, coalesce: false } : { coalesce: false },
   )
+  return decodeHistoryPage(page)
 }
 
-export function getV2CollectionTaskStatus(
+export async function getV2CollectionTaskStatus(
   scope: { siteId: string; launchId: string }, taskId: string, signal?: AbortSignal,
 ): Promise<V2CollectionTaskStatus> {
   const params = new URLSearchParams({ site_id: scope.siteId, requested_launch_id: scope.launchId })
-  return apiRequest<V2CollectionTaskStatus>(
+  const status = await apiRequest<V2CollectionTaskStatusWire>(
     `/api/v2/integer/collection-tasks/${encodeURIComponent(taskId)}?${params}`,
     signal ? { signal, coalesce: false } : { coalesce: false },
   )
+  return {
+    ...status,
+    site_id: decodeWireId(status.site_id, 'Collection task site_id'),
+    task_id: decodeWireId(status.task_id, 'Collection task task_id'),
+    session_id: decodeWireId(status.session_id, 'Collection task session_id'),
+  }
 }
 
 export async function getV2CollectionHistoryRaw(
@@ -130,7 +260,7 @@ export interface V2ImportedMrMeshPage extends Omit<V2CollectionHistoryPage, 'evi
   next_cursor: { observed_at_ns: string; task_id: string } | null
 }
 
-export function getV2ImportedMrMeshHistory(
+export async function getV2ImportedMrMeshHistory(
   scope: { siteId: string; launchId: string; deviceId: string; addressId: string; role?: 'PRIMARY' | 'BACKUP'; operation?: "AC_MESH_LINK" | "MR_MESH_LINK" },
   range: { afterObservedAtNs: string; beforeObservedAtNs: string; afterTaskId?: string; signal?: AbortSignal },
 ): Promise<V2ImportedMrMeshPage> {
@@ -138,7 +268,8 @@ export function getV2ImportedMrMeshHistory(
     device_id:scope.deviceId,address_id:scope.addressId,after_observed_at_ns:range.afterObservedAtNs,before_observed_at_ns:range.beforeObservedAtNs})
   if (scope.role) params.set('role',scope.role)
   if (range.afterTaskId) params.set('after_task_id',range.afterTaskId)
-  return apiRequest<V2ImportedMrMeshPage>(`/api/v2/integer/history-index/${scope.operation === "AC_MESH_LINK" ? "ac" : "mr"}-mesh-return?${params}`,{signal:range.signal,coalesce:false})
+  const page = await apiRequest<V2ImportedMrMeshWirePage>(`/api/v2/integer/history-index/${scope.operation === "AC_MESH_LINK" ? "ac" : "mr"}-mesh-return?${params}`,{signal:range.signal,coalesce:false})
+  return decodeImportedMrMeshPage(page)
 }
 
 export interface V2ImportedResourceHistoryItem extends V2CollectionHistoryItem {
@@ -153,7 +284,7 @@ export interface V2ImportedResourceHistoryPage extends Omit<V2CollectionHistoryP
   sources: Array<{source_id:string;name:string}>
   next_cursor: {observed_at_ns:string;task_id:string}|null
 }
-export function getV2ImportedResourceHistory(
+export async function getV2ImportedResourceHistory(
   scope:{siteId:string;launchId:string;deviceId:string;addressId:string;operation:V2CollectionHistoryOperation},
   range:{afterObservedAtNs:string;beforeObservedAtNs:string;afterTaskId?:string;sourceId?:string;signal?:AbortSignal},
 ):Promise<V2ImportedResourceHistoryPage> {
@@ -161,5 +292,6 @@ export function getV2ImportedResourceHistory(
     address_id:scope.addressId,operation:scope.operation,after_observed_at_ns:range.afterObservedAtNs,before_observed_at_ns:range.beforeObservedAtNs})
   if(range.afterTaskId)params.set('after_task_id',range.afterTaskId)
   if(range.sourceId)params.set('source_id',range.sourceId)
-  return apiRequest<V2ImportedResourceHistoryPage>(`/api/v2/integer/history-index/resource-return?${params}`,{signal:range.signal,coalesce:false})
+  const page = await apiRequest<V2ImportedResourceWirePage>(`/api/v2/integer/history-index/resource-return?${params}`,{signal:range.signal,coalesce:false})
+  return decodeImportedResourcePage(page)
 }
