@@ -14,7 +14,7 @@
 | --- | --- | --- | --- | --- |
 | 组织、设备、地址、端口、配置 | `DeviceManagementRouteView`、`DeviceArchiveListView`、`ConfigCollectionEntry` → catalog_writer、config_snapshot | Static 整数身份、配置原件 | PARTIAL | 隔离桌面 TEST 空模板保存、批量新增及重开已通过。人工 Excel/WPS、重复导入与冲突保护待验 |
 | AC、FIT-AP、光衰 | `WirelessWorkbenchView` → `AcManagementView` → ac_resources、fit_ap_resources、fit_ap_optical | Dynamic 资源事实、History 光衰 | PARTIAL | 批量采集后按 AC 回读原始证据及历史 |
-| 交换机、LLDP、轨旁 AP | `TracksideApBusinessView` 的 V2 模式 → trackside_ap、switch_ports、switch_lldp | Static 关联、Dynamic 观察、端口证据 | PARTIAL | 无布点查询与导出，缺测和身份冲突保持未知 |
+| 交换机、LLDP、轨旁 AP | `TracksideApBusinessView` 的 V2 模式 → trackside_ap、switch_ports、switch_lldp | Static 关联、Dynamic 观察、端口证据 | PARTIAL | `68a10b663` 增加复合父任务子项按准确整数设备/地址/角色读取 History 和已绑定 Raw 的页面入口；页面定向测试 192 项通过。仍待 Electron GUI、真实 History/Raw 数据及布点查询/导出验证；缺测和身份冲突保持未知 |
 | MESH、MR、AP 连接 | 地面无人值守中的 `AcMeshLinkPage`，车载 MR 归档和无线通信历史中的 `NativeMrArchiveWorkspace` → ac_mesh_link、mr_mesh_link、history_index | 原始日志、观测索引 | PARTIAL | 翻页、断链和离线回放，快照不得充当连接事件 |
 | Quick Ping、Heartbeat、无人值守 | `GroundUnattendedEntry` → `GroundNativeEntry` → unattended、quick_ping_control、heartbeat | Tasks 终态、采样及归档 | PARTIAL | 新运行取得受信授权后，按本机来源和代次分页检查待确认的 Quick Ping 任务，核验已提交的 History 与原 Raw 后补写 Tasks 终态。缺证或坏证的任务保持原状态，后续页继续检查。没有旧运行关闭证明时，仍由启动器拒绝轮换。其余异常恢复、停止、回放和导出继续验收 |
 | Syslog 收取与历史 | `GroundUnattendedEntry` 的 Syslog 页和 `GroundUnattendedReplayView` 的 `GroundNativeHistoryPlayback` → syslog_control、history_index | 原始封段、按地址过滤的事实 | PARTIAL | 隔离 Windows Electron TEST 已验证双协议端口冲突、手动重开、本次封存预览及 UDP 冷重启后分页与原文导出。正常正式启动、TCP 冷重启及现场验收待完成 |
