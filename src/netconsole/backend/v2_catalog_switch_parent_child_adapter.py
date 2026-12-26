@@ -11,6 +11,13 @@ from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialSt
 _MAX_RETAINED_BINDINGS = 128
 _TERMINAL_TASK_STATES = frozenset({"COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"})
 _TERMINAL_OUTCOMES = frozenset({"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED"})
+_TASK_STATE_BY_OUTCOME = {
+    "OBSERVED": "COMPLETED",
+    "RAW_ONLY": "RAW_ONLY",
+    "FAILED": "FAILED",
+    "CANCELLED": "CANCELLED",
+    "DRAIN_UNCONFIRMED": "DRAIN_UNCONFIRMED",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,6 +171,10 @@ class CatalogSwitchParentChildAdapter:
                 "SWITCH_LLDP", "SWITCH_PORT_INVENTORY",
             }:
                 raise PermissionError("switch child History identity differs from exact Tasks row")
+            if (task.state, task.outcome, task.fact_count) != (
+                _TASK_STATE_BY_OUTCOME.get(history.outcome), history.outcome, history.fact_count,
+            ):
+                raise PermissionError("switch child Tasks terminal facts differ from native History")
             if prepared is not None:
                 admission = prepared.owner._drain_admission()
                 if (history.task_id, history.session_id, history.operation, history.source_id, history.generation_id,
@@ -173,13 +184,21 @@ class CatalogSwitchParentChildAdapter:
                 ):
                     raise PermissionError("switch child History differs from exact native admission")
             refs = ()
-            if history.raw_receipt_sha256 is not None:
+            raw_fields = (
+                history.raw_receipt_sha256, history.raw_file_id, history.receipt_file_id, history.raw_locator,
+            )
+            if history.outcome in {"OBSERVED", "RAW_ONLY"} and any(value is None for value in raw_fields):
+                raise PermissionError("switch child terminal outcome lacks exact Raw receipt evidence")
+            if any(value is not None for value in raw_fields):
+                if any(value is None for value in raw_fields):
+                    raise PermissionError("switch child Raw receipt identity is incomplete")
                 indexed, payload, receipt = read_collection_raw_evidence(site, task_id)
-                if indexed != history:
+                receipt_sha256 = sha256(receipt).hexdigest()
+                if indexed != history or receipt_sha256 != history.raw_receipt_sha256:
                     raise PermissionError("switch child Raw receipt differs from native History")
                 refs = (
                     {"kind": "raw_payload", "id": str(history.raw_file_id), "sha256": sha256(payload).hexdigest()},
-                    {"kind": "raw_receipt", "id": str(history.receipt_file_id), "sha256": sha256(receipt).hexdigest()},
+                    {"kind": "raw_receipt", "id": str(history.receipt_file_id), "sha256": receipt_sha256},
                 )
             return ParentChildEvidence(
                 history.task_id, history.session_id, history.operation, history.source_id, history.generation_id,

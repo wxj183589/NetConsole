@@ -369,3 +369,117 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
         assert (persisted.outcome, persisted.raw_receipt_sha256, persisted.receipt_refs) == (
             evidence.outcome, evidence.raw_receipt_sha256, evidence.receipt_refs,
         )
+
+
+@pytest.mark.parametrize(
+    ("outcome", "task_state", "fact_count", "with_raw", "raw_required"),
+    [
+        ("OBSERVED", "COMPLETED", 0, True, False),
+        ("RAW_ONLY", "RAW_ONLY", None, True, False),
+        ("FAILED", "FAILED", None, False, False),
+        ("CANCELLED", "CANCELLED", None, False, False),
+        ("DRAIN_UNCONFIRMED", "DRAIN_UNCONFIRMED", None, False, False),
+        ("OBSERVED", "COMPLETED", 0, False, True),
+    ],
+)
+def test_parent_switch_adapter_maps_exact_terminal_facts_and_raw_refs(
+    monkeypatch, outcome, task_state, fact_count, with_raw, raw_required,
+):
+    from contextlib import contextmanager
+    from hashlib import sha256
+
+    from netconsole.repositories import v2_persistent_collection_tasks as collection_tasks
+
+    site = SimpleNamespace(site_id=7)
+
+    @contextmanager
+    def hold_site():
+        yield site, None, None
+
+    runtime = SimpleNamespace(hold_site=hold_site)
+    admission = SimpleNamespace(
+        task_id=101, session_id=102, operation="SWITCH_PORT_INVENTORY", source_id=3, generation_id=4,
+        device_id=21, address_id=31, role="PRIMARY",
+    )
+    owner = SimpleNamespace(_drain_admission=lambda: admission)
+    coordinator = SimpleNamespace(_admission=runtime)
+    prepared = PreparedSwitchChild(9, "c" * 64, admission.operation, "a" * 32, 21, 31, coordinator, owner)
+    adapter = CatalogSwitchParentChildAdapter(_Service())
+    adapter._prepared[(admission.task_id, admission.session_id)] = prepared
+    task = SimpleNamespace(
+        task_id=101, session_id=102, operation=admission.operation, state=task_state,
+        outcome=outcome, fact_count=fact_count,
+    )
+    payload, receipt = b"switch payload", b"switch receipt"
+    history = SimpleNamespace(
+        task_id=101, session_id=102, site_id=7, operation=admission.operation, source_id=3, generation_id=4,
+        device_id=21, address_id=31, role="PRIMARY", outcome=outcome, fact_count=fact_count,
+        raw_receipt_sha256=sha256(receipt).hexdigest() if with_raw else None,
+        raw_file_id="b" * 32 if with_raw else None, receipt_file_id="d" * 32 if with_raw else None,
+        raw_locator="switch/101.raw" if with_raw else None,
+    )
+    monkeypatch.setattr(collection_tasks, "read_collection_task", lambda _site, _task_id: task)
+    monkeypatch.setattr(collection_tasks, "read_collection_history_task", lambda _site, _task_id: history)
+    monkeypatch.setattr(
+        collection_tasks, "read_collection_raw_evidence",
+        lambda _site, _task_id: (history, payload, receipt),
+    )
+
+    if raw_required:
+        with pytest.raises(PermissionError, match="lacks exact Raw receipt"):
+            adapter.read_parent_child(admission.task_id, admission.session_id)
+        return
+    evidence = adapter.read_parent_child(admission.task_id, admission.session_id)
+
+    assert (evidence.outcome, evidence.fact_count) == (outcome, fact_count)
+    if with_raw:
+        assert evidence.raw_receipt_sha256 == sha256(receipt).hexdigest()
+        assert evidence.receipt_refs == (
+            {"kind": "raw_payload", "id": "b" * 32, "sha256": sha256(payload).hexdigest()},
+            {"kind": "raw_receipt", "id": "d" * 32, "sha256": sha256(receipt).hexdigest()},
+        )
+    else:
+        assert evidence.receipt_refs == ()
+
+
+@pytest.mark.parametrize(
+    ("task_state", "task_outcome", "task_fact_count"),
+    [("RUNNING", "OBSERVED", 1), ("COMPLETED", "RAW_ONLY", 1), ("COMPLETED", "OBSERVED", 2)],
+)
+def test_parent_switch_adapter_rejects_history_without_matching_terminal_tasks(
+    monkeypatch, task_state, task_outcome, task_fact_count,
+):
+    from contextlib import contextmanager
+
+    from netconsole.repositories import v2_persistent_collection_tasks as collection_tasks
+
+    site = SimpleNamespace(site_id=7)
+
+    @contextmanager
+    def hold_site():
+        yield site, None, None
+
+    runtime = SimpleNamespace(hold_site=hold_site)
+    admission = SimpleNamespace(
+        task_id=101, session_id=102, operation="SWITCH_LLDP", source_id=3, generation_id=4,
+        device_id=21, address_id=31, role="PRIMARY",
+    )
+    owner = SimpleNamespace(_drain_admission=lambda: admission)
+    coordinator = SimpleNamespace(_admission=runtime)
+    prepared = PreparedSwitchChild(9, "c" * 64, admission.operation, "a" * 32, 21, 31, coordinator, owner)
+    adapter = CatalogSwitchParentChildAdapter(_Service())
+    adapter._prepared[(admission.task_id, admission.session_id)] = prepared
+    task = SimpleNamespace(
+        task_id=101, session_id=102, operation=admission.operation, state=task_state,
+        outcome=task_outcome, fact_count=task_fact_count,
+    )
+    history = SimpleNamespace(
+        task_id=101, session_id=102, site_id=7, operation=admission.operation, source_id=3, generation_id=4,
+        device_id=21, address_id=31, role="PRIMARY", outcome="OBSERVED", fact_count=1,
+        raw_receipt_sha256=None, raw_file_id=None, receipt_file_id=None, raw_locator=None,
+    )
+    monkeypatch.setattr(collection_tasks, "read_collection_task", lambda _site, _task_id: task)
+    monkeypatch.setattr(collection_tasks, "read_collection_history_task", lambda _site, _task_id: history)
+
+    with pytest.raises(PermissionError, match="terminal facts differ"):
+        adapter.read_parent_child(admission.task_id, admission.session_id)
