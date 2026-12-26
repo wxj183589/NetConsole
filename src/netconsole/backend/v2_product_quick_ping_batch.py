@@ -221,7 +221,12 @@ class ProductQuickPingBatch:
                 except Exception:
                     continue
                 self._record_persisted(application, row)
-                self._scheduler.release_parked_device(f"{self._runtime.enrollment.site_id}:{row.device_id}", application)
+                device_key = f"{self._runtime.enrollment.site_id}:{row.device_id}"
+                if not self._scheduler.release_parked_device(device_key, application):
+                    # Keep the exact owner retained when the scheduler did not
+                    # confirm release. Reporting drained here would hide a
+                    # still-reserved native slot from the next lifecycle pass.
+                    continue
                 with self._lock:
                     self._active.pop(key, None)
                     row.state, row.reason = "FAILED_UNCONFIRMED", "DRAIN_CONFIRMED_AFTER_FAILURE"

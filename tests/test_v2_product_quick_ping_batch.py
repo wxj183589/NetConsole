@@ -213,3 +213,27 @@ def test_batch_continues_after_one_scheduler_admission_rejection(monkeypatch):
     assert result["status"] == "partial"
     assert result["items"][0]["reason"] == "ADMISSION_REJECTED"
     assert result["items"][1]["state"] == "NOT_STARTED"
+
+
+def test_shutdown_drained_keeps_owner_when_scheduler_release_is_not_confirmed():
+    batch = object.__new__(ProductQuickPingBatch)
+    batch._runtime = type("Runtime", (), {"enrollment": type("Enrollment", (), {"site_id": 733})()})()
+    batch._lock = Lock()
+    batch._drain_lock = Lock()
+    batch._active = {}
+    batch._running = False
+    batch._state = "DRAIN_UNCONFIRMED"
+    application = type("Application", (), {"release_after_confirmed_exit": lambda self: True})()
+    row = type("Row", (), {"device_id": 11, "state": "DRAIN_UNCONFIRMED", "reason": None, "persisted_state": None})()
+    key = (row.device_id, 22)
+    batch._active[key] = (application, row)
+    batch._record_persisted = lambda app, target: setattr(target, "persisted_state", "DISPATCH_CLAIMED")
+
+    class Scheduler:
+        def release_parked_device(self, device_key, owner):
+            return False
+
+    batch._scheduler = Scheduler()
+    assert batch.shutdown_drained() is False
+    assert batch._active[key] == (application, row)
+    assert row.state == "DRAIN_UNCONFIRMED"
