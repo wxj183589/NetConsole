@@ -67,6 +67,7 @@ def test_real_http_start_current_status_stop_and_idempotent_replay(route_runtime
     idle = client.get(f"{base}/current?{scope}").json()
     assert idle["status"] == "idle" and idle["parent_task_id"] is None
     assert idle["summary"]["total"] == 0 and idle["items"] == []
+    assert set(idle["summary"]["by_kind"]) == {"FIT_AP_OPTICAL", "AC_RESOURCES", "SWITCH_PORT_INVENTORY", "SWITCH_LLDP"}
 
     headers = {"Idempotency-Key": "123456789abc123456789abc12345678"}
     body = {"organization_id": None, "include_descendants": True, "ap_name": None, "role": "PRIMARY"}
@@ -75,6 +76,9 @@ def test_real_http_start_current_status_stop_and_idempotent_replay(route_runtime
     payload = started.json()
     assert payload["status"] == "preparing"
     assert payload["items"][0]["address"] == "192.0.2.33"
+    assert {item["kind"] for item in payload["items"]} == {"SWITCH_PORT_INVENTORY", "SWITCH_LLDP"}
+    assert payload["summary"]["by_kind"]["SWITCH_PORT_INVENTORY"]["total"] == 1
+    assert payload["summary"]["by_kind"]["SWITCH_LLDP"]["total"] == 1
     parent_id = payload["parent_task_id"]
 
     replay = client.post(f"{base}/start?{scope}", headers=headers, json=body)

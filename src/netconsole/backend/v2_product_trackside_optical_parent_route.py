@@ -125,10 +125,9 @@ def _wire(parent: Any, children: tuple[object, ...], launch_id: str, site) -> di
     states = {"OBSERVED": "observed", "RAW_ONLY": "raw_only", "FAILED": "failed",
               "CANCELLED": "cancelled", "DRAIN_UNCONFIRMED": "drain_unconfirmed",
               "PENDING": "queued", "RUNNING": "running", "PREPARING": "preparing"}
-    kinds = {"FIT_AP_OPTICAL": "FIT_AP_OPTICAL", "AC_RESOURCES": "AC_RESOURCES",
-             "SWITCH_PORT_INVENTORY": "SWITCH_PORT_INVENTORY", "SWITCH_LLDP": "SWITCH_PORT_INVENTORY"}
+    kinds = {kind: kind for kind in ("FIT_AP_OPTICAL", "AC_RESOURCES", "SWITCH_PORT_INVENTORY", "SWITCH_LLDP")}
     by_kind = {key: {"total": 0, "completed": 0, "failed": 0, "cancelled": 0, "active": 0}
-               for key in ("FIT_AP_OPTICAL", "AC_RESOURCES", "SWITCH_PORT_INVENTORY")}
+               for key in kinds.values()}
     frozen_scope = parent.restore_scope()
     frozen_targets = {int(target.device_id): target for target in frozen_scope.targets}
     current_addresses: dict[int, str] = {}
@@ -284,7 +283,7 @@ def install_persistent_trackside_optical_parent_route(app, site, launch_id: str,
             if len(parents) > 1:
                 raise HTTPException(409, detail={"code": "MULTIPLE_ACTIVE_PARENTS", "parent_task_ids": [str(item.parent_task_id) for item in parents]})
             if not parents:
-                return {"site_id": str(native_site.site_id), "launch_id": launch_id, "parent_task_id": None, "status": "idle", "summary": {"total": 0, "completed": 0, "failed": 0, "cancelled": 0, "active": 0, "by_kind": {key: {"total": 0, "completed": 0, "failed": 0, "cancelled": 0, "active": 0} for key in ("FIT_AP_OPTICAL", "AC_RESOURCES", "SWITCH_PORT_INVENTORY")}}, "items": []}
+                return {"site_id": str(native_site.site_id), "launch_id": launch_id, "parent_task_id": None, "status": "idle", "summary": {"total": 0, "completed": 0, "failed": 0, "cancelled": 0, "active": 0, "by_kind": {key: {"total": 0, "completed": 0, "failed": 0, "cancelled": 0, "active": 0} for key in ("FIT_AP_OPTICAL", "AC_RESOURCES", "SWITCH_PORT_INVENTORY", "SWITCH_LLDP")}}, "items": []}
             return _wire(parents[0], read_parent_children(native_site, parents[0].parent_task_id), launch_id, static_site)
 
     @router.get("/status")
