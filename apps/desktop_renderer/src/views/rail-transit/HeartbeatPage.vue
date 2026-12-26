@@ -382,6 +382,8 @@ async function initializeNative(): Promise<void> {
   if (!scope) { resetNative(siteContextState.value === 'switching' ? '正在切换局点，请稍候。' : '当前局点暂时无法进行 Heartbeat。'); return }
   const generation = ++nativeGeneration
   nativeRequest?.abort(); nativeHistoryRequest?.abort(); resetNativeTarget()
+  nativeRawHistoryRequest?.abort(); nativeRawHistoryRequest = undefined
+  nativeRawHistory.value = null; nativeRawHistorySequence.value = null; nativeRawHistoryError.value = ''
   if (nativeStatusTimer) clearTimeout(nativeStatusTimer)
   nativeStatusTimer = undefined
   const request = nativeRequest = new AbortController()

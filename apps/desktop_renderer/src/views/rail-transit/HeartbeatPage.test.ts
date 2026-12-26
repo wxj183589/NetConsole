@@ -266,6 +266,33 @@ describe('persisted heartbeat UI', () => {
     } finally { wrapper.unmount() }
   })
 
+  it('aborts and clears a prior Raw replay when native history is reinitialized', async () => {
+    const scope = { siteId: '41', launchId: 'a'.repeat(32) }
+    const historyScope = { site_id: scope.siteId, launch_id: scope.launchId, prior_launch_id: 'b'.repeat(32), run_id: '8' }
+    runtime.config = { integerPersistentReadOnly: scope }
+    setActiveSiteContext({ site_id: scope.siteId, display_name: 'Synthetic site', revision: 'r1' })
+    nativeApi.status.mockResolvedValue({ ...historyScope, state: 'READY', drained: true, drain_unconfirmed: false })
+    nativeApi.historyScope.mockResolvedValue(historyScope)
+    const item = { sequence: '1', projection: 'RAW_ONLY' as const, fact: null }
+    nativeApi.history.mockResolvedValue({ items: [item], has_more: false, next_cursor: null })
+    let resolveRaw!: (bytes: Uint8Array) => void
+    nativeApi.historyRaw.mockImplementationOnce(() => new Promise(resolve => { resolveRaw = resolve }))
+    const wrapper = shallowMount(HeartbeatPage, { props: props as never, global })
+    try {
+      await flushPromises()
+      await wrapper.findAll('button').find(button => button.text() === '读取历史记录')!.trigger('click')
+      await flushPromises()
+      await wrapper.findAll('button').find(button => button.text() === '查看 Raw')!.trigger('click')
+      const rawSignal = nativeApi.historyRaw.mock.calls[0]![4] as AbortSignal
+      const vm = wrapper.vm as unknown as { initializeNative: () => Promise<void> }
+      await vm.initializeNative()
+      expect(rawSignal.aborted).toBe(true)
+      resolveRaw(new TextEncoder().encode('stale raw output'))
+      await flushPromises()
+      expect(wrapper.find('[data-testid="heartbeat-raw-1"]').exists()).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
   it('includes a Heartbeat history boundary record only in the window that starts there', async () => {
     const scope = { siteId: '41', launchId: 'a'.repeat(32) }
     const binding = { site_id: scope.siteId, launch_id: scope.launchId, prior_launch_id: 'b'.repeat(32), run_id: '8' }
