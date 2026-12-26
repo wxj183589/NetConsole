@@ -3,6 +3,8 @@
 ## 项目概况
 
 - NetConsole 是 Windows 本地网络设备采集与分析工具。正式桌面产品为 Electron Main + Preload + Vue，FastAPI/Python Core 是永久业务层；Qt/PySide6 源码、运行时和回退入口已退出活动架构，不得重新引入。
+- NetConsole V2（分支 nc-v2）是唯一正式研发主线和唯一目标产品。V1 停止日常使用、正式现场业务、独立功能研发和并行业务维护，只作为成熟业务迁移参考与历史归档；不得删除 V1 仓库、历史提交或原始数据，也不得修改 V1 的 main 业务代码。V1 历史数据正式导入暂缓，不阻塞 V2 接管。
+- 所有新业务研发、验证和产品集成均以最新 nc-v2 为准，成果最终进入该分支。V2 正式运行不得依赖 V1 旧数据库、旧采集引擎或旧运行时；不得把单独代码、孤立 API 或测试桩当作 V1 业务已接管。V2 尚未具备的成熟业务按真实缺口补齐，已具备的能力优先复用。
 - 真实版本从 `src/netconsole/core/version.py` 读取，用户可见功能从 `src/netconsole/core/feature_registry.py` 读取，数据路径从 `src/netconsole/core/paths.py` 读取。
 - 独立 Windows Go Agent、Agent 管理、远程执行链和 Agent 发布流程已退役；Online MR 与 Traffic 只保留本机能力，历史数据库中的 Agent 字段仅作兼容读取，不得恢复新的 Agent 入口。
 - 开发前先读当前代码、测试和 `docs/README.md`，不依赖旧会话或旧项目假设。
