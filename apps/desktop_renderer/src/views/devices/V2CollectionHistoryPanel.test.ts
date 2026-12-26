@@ -247,6 +247,53 @@ it('binds returned MR history to the selected management role before displaying 
   wrapper.unmount()
 })
 
+it.each(['retry', 'scope-change'] as const)('handles a returned MR History page failure with %s', async scenario => {
+  const target = { ...props, operation: 'MR_MESH_LINK' as const, addressRole: 'BACKUP' as const }
+  const from = Date.parse('2026-12-22T00:00')
+  const at = (seconds: number) => String(BigInt(from + seconds * 1000) * 1000000n)
+  const item = { task_id: '12', session_id: '13', site_id: target.siteId, operation: target.operation,
+    source_id: '2', generation_id: '3', device_id: target.deviceId, address_id: target.addressId,
+    role: target.addressRole, observed_at_ns: at(10), outcome: 'OBSERVED', fact_count: 1,
+    raw_receipt_sha256: 'a'.repeat(64), raw_locator: 'machine-transfer/abcdef0123456789-9.raw' }
+  const cursor = { observed_at_ns: item.observed_at_ns, task_id: item.task_id }
+  const first = { site_id: target.siteId, launch_id: target.launchId, operation: target.operation,
+    device_id: target.deviceId, address_id: target.addressId, role: target.addressRole,
+    evidence: 'MACHINE_RETURN_RECONCILED', items: [item], next_cursor: cursor }
+  const last = { ...first, items: [{ ...item, task_id: '14', observed_at_ns: at(20) }], next_cursor: null }
+  let failRead!: (reason: Error) => void
+  mocks.getV2ImportedMrMeshHistory.mockResolvedValueOnce(first)
+    .mockImplementationOnce(() => new Promise((_resolve, reject) => { failRead = reject }))
+    .mockResolvedValueOnce(last)
+  const wrapper = mount(Panel, { props: target })
+  try {
+    await wrapper.get('input[aria-label="回传历史开始"]').setValue('2026-12-22T00:00')
+    await wrapper.get('input[aria-label="回传历史结束"]').setValue('2026-12-22T00:01')
+    await wrapper.get('[data-testid="imported-mr-mesh-history"]').trigger('click'); await flushPromises()
+    const next = '[data-testid="collection-history-imported-next"]'
+    await wrapper.get(next).trigger('click')
+    if (scenario === 'scope-change') await wrapper.setProps({ addressId: '24' })
+    failRead(new Error('回传历史暂不可读取')); await flushPromises()
+    if (scenario === 'scope-change') {
+      const signal = mocks.getV2ImportedMrMeshHistory.mock.calls[1]![1].signal
+      expect(signal.aborted).toBe(true)
+      expect(wrapper.find('tbody tr').exists()).toBe(false)
+      expect(wrapper.find(next).exists()).toBe(false)
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+      return
+    }
+    expect(wrapper.get('[role="alert"]').text()).toContain('回传历史暂不可读取')
+    expect(wrapper.get('tbody tr').findAll('td')[1]!.text()).toBe('12')
+    await wrapper.get(next).trigger('click'); await flushPromises()
+    expect(mocks.getV2ImportedMrMeshHistory).toHaveBeenNthCalledWith(2, expect.objectContaining({ role: 'BACKUP' }),
+      expect.objectContaining({ afterObservedAtNs: cursor.observed_at_ns, afterTaskId: cursor.task_id }))
+    expect(mocks.getV2ImportedMrMeshHistory).toHaveBeenNthCalledWith(3, expect.objectContaining({ role: 'BACKUP' }),
+      expect.objectContaining({ afterObservedAtNs: cursor.observed_at_ns, afterTaskId: cursor.task_id }))
+    expect(wrapper.get('tbody tr').findAll('td')[1]!.text()).toBe('14')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.find(next).exists()).toBe(false)
+  } finally { wrapper.unmount() }
+})
+
 it('shows exact resource returned source and Raw-derived optical evidence without treating it as immutable Facts',async()=>{
   const row={task_id:'12',session_id:'13',site_id:props.siteId,operation:'FIT_AP_OPTICAL',source_id:'2',generation_id:'1',
     device_id:props.deviceId,address_id:props.addressId,role:'BACKUP',observed_at_ns:String(BigInt(Date.parse('2026-12-22T00:00'))*1000000n),capture_at_ns:'1797897600000000000',

@@ -135,6 +135,7 @@ async function loadImported(next=false) {
   if(!Number.isFinite(start)||!Number.isFinite(end)||start>=end||end-start>86400000) {
     state.value='error';error.value='请选择有效的 24 小时以内时间范围。';return
   }
+  const previousPage=cursor ? { items:items.value, peerRows:peerRows.value } : null
   reset(true); imported.value=true; state.value='loading'
   const current=epoch,key=scope(),signal=(controller=new AbortController()).signal
   const lower=BigInt(start)*1000000n,upper=BigInt(end)*1000000n
@@ -166,10 +167,11 @@ async function loadImported(next=false) {
     if('sources' in page) {
       if(!Array.isArray(page.sources)||page.sources.length>16||page.sources.some(source=>typeof source.name!=='string'||!source.name||source.name.length>255||!/^[1-9][0-9]{0,18}$/.test(source.source_id)))
         throw new Error('回传来源无效。')
+      const sources=[...returnedSources.value]
       for(const source of page.sources) {
-        const existing=returnedSources.value.find(row=>row.source_id===source.source_id)
+        const existing=sources.find(row=>row.source_id===source.source_id)
         if(existing&&existing.name!==source.name)throw new Error('回传来源变化，请重新打开。')
-        if(!existing)returnedSources.value.push(source)
+        if(!existing)sources.push(source)
       }
       if(page.items.some(row=>!Array.isArray(row.observations)||row.observations.length!==row.fact_count||
         !page.sources.some(source=>source.source_id===row.source_id&&source.name===row.source_name)||
@@ -177,12 +179,17 @@ async function loadImported(next=false) {
         (sourceChoice.value&&row.source_id!==sourceChoice.value)||
         !['COMMITTED_FACTS_NATIVE_RAW_REPARSED','COMMITTED_FACTS_RAW_UNREPARSED','ORIGINAL_RECEIPT_REPARSED_AND_TASK_INDEX'].includes(row.resource_evidence)))
         throw new Error('回传事实证据不一致。')
+      returnedSources.value=sources
       peerRows.value=page.items
     }
     items.value=page.items;importedCursor.value=mark;state.value='ready'
   } catch(cause) {
     if(current!==epoch||signal.aborted)return
-    error.value=cause instanceof Error?cause.message:'AC 回传历史不可读。';state.value='error'
+    error.value=cause instanceof Error?cause.message:'AC 回传历史不可读。'
+    if(previousPage){
+      items.value=previousPage.items;peerRows.value=previousPage.peerRows;importedCursor.value=cursor
+    }
+    state.value='error'
   }
 }
 
