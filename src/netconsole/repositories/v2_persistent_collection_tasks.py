@@ -763,6 +763,45 @@ def read_collection_history(
     return items
 
 
+def validate_collection_history_tasks_binding(site: _ReadOnlySite, items: tuple[CollectionHistoryItem, ...]) -> None:
+    """Fail closed when a public History page disagrees with its Tasks owner."""
+    _require_collection_read_domains(site, "history", "tasks")
+    if not items:
+        return
+    if any(type(item) is not CollectionHistoryItem or item.site_id != site.site_id for item in items):
+        raise PermissionError("collection History page contains an item outside its site")
+    task_ids = tuple(item.task_id for item in items)
+    if len(set(task_ids)) != len(task_ids):
+        raise PermissionError("collection History page contains duplicate task identities")
+    placeholders = ",".join("?" for _ in task_ids)
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
+        db.execute("BEGIN")
+        _verify_collection_schema(db, "tasks")
+        rows = db.execute(
+            "SELECT ca.task_id,ca.session_id,ca.operation,ca.source_id,ca.generation_id,ca.device_id,ca.address_id,"
+            "ca.role,t.state,ca.completed_at_ns,ca.outcome,ca.fact_count,ca.raw_receipt_sha256,ca.raw_file_id,"
+            "ca.receipt_file_id,ca.raw_locator,s.task_id,s.source_id,s.generation_id "
+            "FROM collection_admissions AS ca JOIN tasks AS t USING(task_id) "
+            "JOIN sessions AS s ON s.session_id=ca.session_id WHERE ca.task_id IN (" + placeholders + ")",
+            task_ids,
+        ).fetchall()
+    if not site.active() or len(rows) != len(items):
+        raise PermissionError("collection History page Tasks rows are incomplete")
+    by_task = {row[0]: row[1:] for row in rows}
+    expected_states = {
+        "OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY", "FAILED": "FAILED",
+        "CANCELLED": "CANCELLED", "DRAIN_UNCONFIRMED": "DRAIN_UNCONFIRMED",
+    }
+    for item in items:
+        if by_task.get(item.task_id) != (
+            item.session_id, item.operation, item.source_id, item.generation_id, item.device_id, item.address_id,
+            item.role, expected_states.get(item.outcome), item.observed_at_ns, item.outcome, item.fact_count,
+            item.raw_receipt_sha256, item.raw_file_id, item.receipt_file_id, item.raw_locator,
+            item.task_id, item.source_id, item.generation_id,
+        ):
+            raise PermissionError("collection History page Tasks binding differs")
+
+
 def _read_bounded(path: Path, limit: int) -> bytes:
     # Checking length only after read_bytes() allows damaged or replaced
     # files to allocate arbitrarily large memory before rejection. Read at

@@ -78,6 +78,7 @@ from netconsole.repositories.v2_persistent_catalog import (
 )
 from netconsole.repositories.v2_persistent_collection_tasks import (
     read_closed_collection_raw, read_collection_history, read_collection_raw_evidence, read_collection_task,
+    validate_collection_history_tasks_binding,
 )
 from netconsole.backend.v2_unattended_history_export import (
     build_enrolled_unattended_history_export, build_v2_unattended_history_export, iter_enrolled_export,
@@ -681,6 +682,7 @@ def open_v2_persistent_catalog(
                         include_lookahead=True,
                         after_task_id=cursor_task, collection_id=collection,
                     )
+                    validate_collection_history_tasks_binding(site, items)
                 elif operation == "SYSLOG":
                     if runtime_admission is not None or type(syslog_application_factory) is not ProductSyslogFactory:
                         raise PermissionError("live Syslog collection History requires exact current fixed owner")

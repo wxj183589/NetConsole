@@ -859,6 +859,35 @@ def test_formal_collection_history_http_composite_cursor_is_exact_and_closed_sco
         assert client.get(endpoint, params=cursor, headers=headers).status_code == 403
 
 
+def test_formal_collection_history_http_rejects_tasks_history_terminal_mismatch(collection_site, monkeypatch):
+    from contextlib import contextmanager
+    from fastapi.testclient import TestClient
+    from netconsole.backend import v2_persistent_catalog as backend
+
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    admission = admit_collection_task(
+        view, operation="SWITCH_LLDP", session_id=None, source_id=2, generation_id=3,
+        device_id=4, address_id=5, role="PRIMARY", admitted_at_ns=20,
+    )
+    finish_collection_task(view, admission, outcome="FAILED", error_code="isolated-fixture", observed_at_ns=21)
+    with closing(sqlite3.connect(collection_site.directory / "tasks.sqlite3")) as db, db:
+        db.execute("UPDATE tasks SET state='RUNNING' WHERE task_id=?", (admission.task_id,))
+
+    @contextmanager
+    def held(_enrollment):
+        yield view
+
+    monkeypatch.setattr(backend, "open_pinned_catalog_scope", held)
+    token, launch = "synthetic-desktop-session-mismatch-12345", "d" * 32
+    enrollment = backend.TrustedV2CatalogEnrollment(view.directory.parent, 1, "e" * 64)
+    endpoint = "/api/v2/integer/collection-history"
+    params = {"site_id": "1", "requested_launch_id": launch, "operation": "SWITCH_LLDP",
+              "device_id": "4", "address_id": "5"}
+    with backend.open_v2_persistent_catalog(enrollment, session_token=token, launch_id=launch) as app, TestClient(app) as client:
+        response = client.get(endpoint, params=params, headers={"x-netconsole-session": token})
+    assert response.status_code == 403
+
+
 def test_completed_heartbeat_exact_locator_index_and_bounded_old_root_fallback(collection_site):
     from netconsole.repositories.v2_integer_foundation import _COLLECTION_HISTORY_RAW_LOCATOR_DDL
     from netconsole.repositories.v2_persistent_collection_tasks import read_completed_heartbeat_raw_binding
