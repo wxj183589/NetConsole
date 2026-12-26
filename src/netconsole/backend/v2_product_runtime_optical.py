@@ -126,13 +126,18 @@ class RuntimeFitApOpticalOwner(ProductFitApOpticalOwner):
         yield None
 
     def _admit_task(self, site, grant):
-        if grant != self._runtime_binding or _read_current_fit_ap_address(site, grant.slot.capture.target) != grant.slot.target.approved_address:
-            raise PermissionError("runtime optical target differs from current Static relation")
+        if grant != self._runtime_binding:
+            raise PermissionError("runtime optical binding changed")
         current = read_collection_task(site, grant.admission.task_id)
         if current is None or (current.session_id, current.operation, current.state) != (
             grant.admission.session_id, "FIT_AP_OPTICAL", "ADMITTED",
         ):
             raise PermissionError("runtime optical task is not the exact prepared admission")
+        if _read_current_fit_ap_address(site, grant.slot.capture.target) != grant.slot.target.approved_address:
+            finish_collection_task(
+                site, grant.admission, outcome="FAILED", error_code="target_changed_before_dispatch",
+            )
+            raise PermissionError("runtime optical target differs from current Static relation")
         return grant.admission
 
     def _claim(self, grant, profile):
