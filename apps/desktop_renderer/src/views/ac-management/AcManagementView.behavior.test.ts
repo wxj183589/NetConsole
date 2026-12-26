@@ -861,6 +861,9 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     await findButton('采集当前光衰').trigger('click')
     await flushPromises()
     expect(mocks.requestNativeCollection).toHaveBeenCalledWith({ operation: 'fit-ap', deviceId: ap.device_id, addressId: '2' })
+    expect(mocks.getCollectionHistory).toHaveBeenLastCalledWith(expect.objectContaining({
+      siteId: scope.siteId, launchId: scope.launchId, operation: 'FIT_AP_OPTICAL', deviceId: ap.device_id, addressId: '2',
+    }), expect.objectContaining({ limit: 20 }))
     expect(mocks.getNativeOptical).toHaveBeenCalledWith(
       expect.objectContaining({ ...scope, fitApId: ap.device_id, addressId: 2 }),
       expect.objectContaining({ signal: expect.anything() }),
