@@ -283,6 +283,59 @@ def test_cold_recovery_reads_exact_admission_and_never_dispatches_it_again():
     assert parent.aggregate_state == "OBSERVED"
 
 
+def test_cold_recovery_continues_independent_children_after_one_owner_read_failure():
+    first_attempt = SimpleNamespace(
+        number=1, owner_task_id=20, owner_session_id=21, source_id=2, generation_id=3,
+    )
+    second_attempt = SimpleNamespace(
+        number=1, owner_task_id=30, owner_session_id=31, source_id=4, generation_id=5,
+    )
+
+    class _TwoChildRepository(_FakeRepository):
+        def __init__(self):
+            super().__init__("RUNNING", first_attempt)
+            self.second = _Child(
+                "b" * 64,
+                SimpleNamespace(
+                    child_kind="SWITCH_PORT_INVENTORY", scope_target_id=12, target_id=12,
+                    resource_id=None, address_id=13, address_role="BACKUP",
+                ),
+                "RUNNING", second_attempt,
+            )
+            self.finished_children = []
+
+        def read_parent_children(self, site, parent_task_id):
+            return self.child, self.second
+
+        def finish_child_attempt(self, site, parent_task_id, child_ref, attempt_number, *, expected_revision,
+                                 outcome, fact_count, raw_receipt_sha256, receipt_refs):
+            self.finished_children.append((child_ref, outcome))
+            self.second = replace(self.second, state=outcome)
+            self.parent = replace(self.parent, revision=expected_revision + 1, aggregate_state="RUNNING")
+            return self.parent
+
+    repository = _TwoChildRepository()
+    failed_adapter = _FakeAdapter(read_error=OSError("native owner history temporarily unavailable"))
+    healthy_adapter = _FakeAdapter(evidence=_Evidence(
+        task_id=30, session_id=31, operation="SWITCH_PORT_INVENTORY", source_id=4, generation_id=5,
+        device_id=12, address_id=13, role="BACKUP",
+    ))
+    service = TracksideOpticalParentService(repository, {
+        TracksideOpticalChildKind.SWITCH_LLDP: failed_adapter,
+        TracksideOpticalChildKind.SWITCH_PORT_INVENTORY: healthy_adapter,
+    })
+
+    with pytest.raises(RuntimeError, match="recovery incomplete"):
+        service.recover(SimpleNamespace(site_id=1), 5)
+
+    assert failed_adapter.reads == 1
+    assert healthy_adapter.reads == 1
+    assert repository.finished_children == [("b" * 64, "OBSERVED")]
+    assert repository.child.state == "RUNNING"
+    assert repository.second.state == "OBSERVED"
+    assert repository.parent.aggregate_state == "RUNNING"
+
+
 class _DependencyRepository:
     def __init__(self, scope):
         self.parent = _DependencyParent(71, 1, 0, False, scope)
