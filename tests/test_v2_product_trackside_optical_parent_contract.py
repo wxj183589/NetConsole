@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
@@ -280,6 +281,140 @@ def test_cold_recovery_reads_exact_admission_and_never_dispatches_it_again():
     assert adapter.dispatched == 0
     assert repository.calls == [("finish", "OBSERVED", 1, 1)]
     assert parent.aggregate_state == "OBSERVED"
+
+
+class _DependencyRepository:
+    def __init__(self, scope):
+        self.parent = _DependencyParent(71, 1, 0, False, scope)
+        self.children = [
+            _Child(
+                "0" * 64,
+                SimpleNamespace(child_kind="FIT_AP_OPTICAL", scope_target_id=21, target_id=21,
+                                resource_id=None, address_id=22, address_role="PRIMARY"),
+                "PENDING",
+            ),
+            _Child(
+                "f" * 64,
+                SimpleNamespace(child_kind="AC_RESOURCES", scope_target_id=21, target_id=30,
+                                resource_id=None, address_id=31, address_role="PRIMARY"),
+                "PENDING",
+            ),
+        ]
+        self.calls = []
+
+    def read_parent_journal(self, site, parent_task_id):
+        return self.parent
+
+    def read_parent_children(self, site, parent_task_id):
+        return tuple(self.children)
+
+    def admit_parent_child_attempt(self, site, parent_task_id, child_ref, *, expected_revision, source_id, generation_id):
+        child = next(item for item in self.children if item.child_ref == child_ref)
+        operation = "AC_FIT_AP_RESOURCES" if child.identity.child_kind == "AC_RESOURCES" else "FIT_AP_OPTICAL"
+        admission = replace(
+            _Admission(operation=operation, device_id=child.identity.target_id,
+                       address_id=child.identity.address_id, role=child.identity.address_role),
+            source_id=source_id, generation_id=generation_id,
+        )
+        self.parent = replace(self.parent, revision=expected_revision + 1, aggregate_state="RUNNING")
+        return _AttemptAdmission(admission=admission, child_ref=child_ref, parent_revision=self.parent.revision)
+
+    def finish_child_attempt(self, site, parent_task_id, child_ref, attempt_number, *, expected_revision, outcome,
+                             fact_count, raw_receipt_sha256, receipt_refs):
+        self.calls.append(("finish", child_ref, outcome))
+        old = next(item for item in self.children if item.child_ref == child_ref)
+        attempt = SimpleNamespace(
+            number=attempt_number, owner_task_id=20, owner_session_id=21,
+            source_id=2, generation_id=3, state=outcome, outcome=outcome,
+            raw_receipt_sha256=raw_receipt_sha256, receipt_refs=receipt_refs,
+        )
+        self.children[self.children.index(old)] = replace(old, state=outcome, latest_attempt=attempt)
+        self.parent = replace(self.parent, revision=expected_revision + 1, aggregate_state=outcome)
+        return self.parent
+
+    def finish_pending_child(self, site, parent_task_id, child_ref, *, expected_revision, outcome):
+        self.calls.append(("finish-pending", child_ref, outcome))
+        old = next(item for item in self.children if item.child_ref == child_ref)
+        self.children[self.children.index(old)] = replace(old, state=outcome)
+        self.parent = replace(self.parent, revision=expected_revision + 1, aggregate_state=outcome)
+        return self.parent
+
+
+class _OperationAdapter(_FakeAdapter):
+    def __init__(self, operation, device_id, address_id, *, outcome="OBSERVED"):
+        super().__init__()
+        self.evidence = replace(
+            self.evidence, operation=operation, device_id=device_id, address_id=address_id,
+            role="PRIMARY", outcome=outcome,
+            fact_count=1 if outcome == "OBSERVED" else None,
+            raw_receipt_sha256=("b" * 64) if outcome == "OBSERVED" else None,
+            receipt_refs=({"kind": "raw_payload", "id": "raw-1", "sha256": "c" * 64},) if outcome == "OBSERVED" else (),
+        )
+
+
+@dataclass(frozen=True)
+class _DependencyParent:
+    parent_task_id: int
+    site_id: int
+    revision: int
+    cancel_intent: bool
+    scope: object
+    aggregate_state: str = "PENDING"
+
+    def restore_scope(self):
+        return self.scope
+
+
+@pytest.mark.parametrize("current_changes,ac_outcome,expected_fit_dispatch", [
+    ({}, "OBSERVED", 1),
+    ({"status": "absent"}, "OBSERVED", 0),
+    ({"evidence": "b" * 64}, "OBSERVED", 0),
+    ({"observed_at_ns": 102}, "OBSERVED", 0),
+    ({"generation_id": 5}, "OBSERVED", 0),
+    ({"items": []}, "OBSERVED", 0),
+    ({}, "FAILED", 0),
+])
+def test_parent_starts_ac_before_fit_ap_and_requires_exact_ac_current(
+    monkeypatch, current_changes, ac_outcome, expected_fit_dispatch,
+):
+    from netconsole.repositories import v2_persistent_collection_tasks, v2_persistent_fit_ap_resources
+
+    scope = SimpleNamespace(
+        targets=(SimpleNamespace(device_id="21", kind="fit_ap", ac_id="30", ac_state="ready"),),
+    )
+    repository = _DependencyRepository(scope)
+    ac_adapter = _OperationAdapter("AC_FIT_AP_RESOURCES", 30, 31, outcome=ac_outcome)
+    fit_adapter = _OperationAdapter("FIT_AP_OPTICAL", 21, 22)
+    monkeypatch.setattr(
+        v2_persistent_fit_ap_resources, "read_fit_ap_resource_current",
+        lambda site, *, ac_id, address_id: {
+            "status": "observed", "source_id": 2, "generation_id": 3, "evidence": "c" * 64,
+            "observed_at_ns": 101, "items": [{}], **current_changes,
+        },
+    )
+    monkeypatch.setattr(
+        v2_persistent_collection_tasks, "read_collection_history_task",
+        lambda site, task_id: SimpleNamespace(
+            session_id=21, operation="AC_FIT_AP_RESOURCES", source_id=2, generation_id=3,
+            device_id=30, address_id=31, role="PRIMARY", outcome="OBSERVED", observed_at_ns=101,
+            fact_count=1, raw_receipt_sha256="b" * 64,
+        ),
+    )
+    service = TracksideOpticalParentService(repository, {
+        TracksideOpticalChildKind.AC_RESOURCES: ac_adapter,
+        TracksideOpticalChildKind.FIT_AP_OPTICAL: fit_adapter,
+    })
+
+    site = SimpleNamespace(site_id=1, transaction_guard=nullcontext)
+    service.start_pending(site, repository.parent, scope, request_id_factory=lambda: "d" * 32)
+
+    assert ac_adapter.dispatched == 1
+    assert fit_adapter.dispatched == expected_fit_dispatch
+    assert repository.calls[0][1:] == ("f" * 64, "OBSERVED" if ac_outcome == "OBSERVED" else "FAILED")
+    fit_child = next(item for item in repository.children if item.identity.child_kind == "FIT_AP_OPTICAL")
+    assert fit_child.state == ("OBSERVED" if expected_fit_dispatch else "FAILED")
+    if not expected_fit_dispatch:
+        assert fit_child.latest_attempt is None
 
 
 def test_parent_evidence_must_match_exact_admission_identity():
