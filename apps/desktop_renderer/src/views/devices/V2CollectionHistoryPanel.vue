@@ -121,6 +121,10 @@ onMounted(() => { if (props.autoLoad) void load() })
 async function loadImported(next=false) {
   const mesh=props.operation==='AC_MESH_LINK'||props.operation==='MR_MESH_LINK'
   const meshOperation=props.operation==='AC_MESH_LINK'?'AC_MESH_LINK':'MR_MESH_LINK'
+  const mrRole=props.operation==='MR_MESH_LINK' ? props.addressRole : undefined
+  if (props.operation==='MR_MESH_LINK' && mrRole!=='PRIMARY' && mrRole!=='BACKUP') {
+    reset(); state.value='error'; error.value='无法确认管理地址角色，未读取回传历史。'; return
+  }
   const cursor=next ? importedCursor.value : null
   if(next&&!cursor)return
   const start=Date.parse(rangeStart.value),end=Date.parse(rangeEnd.value)
@@ -132,12 +136,12 @@ async function loadImported(next=false) {
   const lower=BigInt(start)*1000000n,upper=BigInt(end)*1000000n
   try {
     const range={afterObservedAtNs:cursor?.observed_at_ns??String(lower),beforeObservedAtNs:String(upper),afterTaskId:cursor?.task_id,signal}
-    const page=mesh ? await getV2ImportedMrMeshHistory({...key,operation:meshOperation},range) : await getV2ImportedResourceHistory(key,{...range,sourceId:sourceChoice.value||undefined})
+    const page=mesh ? await getV2ImportedMrMeshHistory({...key,operation:meshOperation,...(mrRole==='PRIMARY'||mrRole==='BACKUP'?{role:mrRole}:{})},range) : await getV2ImportedResourceHistory(key,{...range,sourceId:sourceChoice.value||undefined})
     if(current!==epoch||signal.aborted)return
     if(page.evidence!==(mesh?'MACHINE_RETURN_RECONCILED':'MACHINE_RESOURCE_RETURN_RECONCILED')||page.operation!==key.operation||String(page.site_id)!==key.siteId||page.launch_id!==key.launchId
-        ||String(page.device_id)!==key.deviceId||String(page.address_id)!==key.addressId||!Array.isArray(page.items)||page.items.length>16
+        ||String(page.device_id)!==key.deviceId||String(page.address_id)!==key.addressId||mrRole&&(!('role' in page)||page.role!==mrRole)||!Array.isArray(page.items)||page.items.length>16
         ||page.items.some(row=>row.operation!==key.operation||String(row.site_id)!==key.siteId||String(row.device_id)!==key.deviceId||String(row.address_id)!==key.addressId
-          ||row.outcome!=='OBSERVED'||!row.raw_locator?.startsWith('machine-transfer/')||!row.raw_receipt_sha256||!/^[0-9a-f]{64}$/.test(row.raw_receipt_sha256)))
+          ||mrRole&&row.role!==mrRole||row.outcome!=='OBSERVED'||!row.raw_locator?.startsWith('machine-transfer/')||!row.raw_receipt_sha256||!/^[0-9a-f]{64}$/.test(row.raw_receipt_sha256)))
       throw new Error('回传记录范围或证据不一致。')
     let previousObserved=cursor?BigInt(cursor.observed_at_ns):lower
     let previousTask=cursor?BigInt(cursor.task_id):undefined

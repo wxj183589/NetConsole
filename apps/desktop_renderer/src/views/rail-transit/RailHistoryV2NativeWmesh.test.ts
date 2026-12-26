@@ -230,6 +230,7 @@ it('reads reconciled peer MR history in the selected visible window and verifies
     const query = new URL(path,'http://localhost').searchParams
     expect(query.get('device_id')).toBe('21')
     expect(query.get('address_id')).toBe('23')
+    expect(query.get('role')).toBe('BACKUP')
     expect(query.get('before_observed_at_ns')).toBe(String(BigInt(Date.parse('2026-12-22T00:01:00Z'))*1000000n))
     const more=query.has('after_task_id')
     if(more){
@@ -238,7 +239,7 @@ it('reads reconciled peer MR history in the selected visible window and verifies
       expect(query.get('after_observed_at_ns')).toBe(cursor.observed_at_ns)
       if(continuations.length===1) throw new Error('transient archive error')
     }
-    return {...token,operation:'MR_MESH_LINK',device_id:'21',address_id:'23',evidence:'MACHINE_RETURN_RECONCILED',items:more?[nextRow]:[firstPageOther,row],next_cursor:more?null:cursor}
+    return {...token,operation:'MR_MESH_LINK',device_id:'21',address_id:'23',role:'BACKUP',evidence:'MACHINE_RETURN_RECONCILED',items:more?[nextRow]:[firstPageOther,row],next_cursor:more?null:cursor}
   })
   const wrapper=shallowMount(GroundArchiveWmeshSwitches,{props:{nativeMode:true,nativeScope:binding,siteId:'41',mrId:'',startTime:'2026-12-22T00:00:00Z',endTime:'2026-12-22T00:01:00Z'}})
   try {

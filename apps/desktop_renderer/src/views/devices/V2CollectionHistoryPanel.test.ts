@@ -190,6 +190,28 @@ it('reads only reconciled imported AC in the selected time range and clears evid
   wrapper.unmount()
 })
 
+it('binds returned MR history to the selected management role before displaying evidence', async () => {
+  const meshProps={...props,operation:'MR_MESH_LINK' as const,addressRole:'BACKUP'}
+  const item={task_id:'12',session_id:'13',site_id:props.siteId,operation:'MR_MESH_LINK',
+    source_id:'2',generation_id:'3',device_id:props.deviceId,address_id:props.addressId,
+    role:'PRIMARY',observed_at_ns:String(BigInt(Date.parse('2026-12-22T00:00:30'))*1000000n),outcome:'OBSERVED',fact_count:1,
+    raw_receipt_sha256:'a'.repeat(64),raw_locator:'machine-transfer/abcdef0123456789-9.raw'}
+  const page={site_id:props.siteId,launch_id:props.launchId,operation:'MR_MESH_LINK',role:'BACKUP',
+    device_id:props.deviceId,address_id:props.addressId,evidence:'MACHINE_RETURN_RECONCILED',items:[item],next_cursor:null}
+  mocks.getV2ImportedMrMeshHistory.mockResolvedValueOnce(page).mockResolvedValueOnce({...page,items:[{...item,role:'BACKUP'}]})
+  const wrapper=mount(Panel,{props:meshProps})
+  await wrapper.get('input[aria-label="回传历史开始"]').setValue('2026-12-22T00:00')
+  await wrapper.get('input[aria-label="回传历史结束"]').setValue('2026-12-22T00:01')
+  const read=()=>wrapper.get('[data-testid="imported-mr-mesh-history"]').trigger('click')
+  await read(); await flushPromises()
+  expect(mocks.getV2ImportedMrMeshHistory).toHaveBeenLastCalledWith(expect.objectContaining({role:'BACKUP'}),expect.any(Object))
+  expect(wrapper.text()).toContain('回传记录范围或证据不一致。')
+  expect(wrapper.text()).not.toContain('回放 Raw')
+  await read(); await flushPromises()
+  expect(wrapper.text()).toContain('回放 Raw')
+  wrapper.unmount()
+})
+
 it('shows exact resource returned source and Raw-derived optical evidence without treating it as immutable Facts',async()=>{
   const row={task_id:'12',session_id:'13',site_id:props.siteId,operation:'FIT_AP_OPTICAL',source_id:'2',generation_id:'1',
     device_id:props.deviceId,address_id:props.addressId,role:'BACKUP',observed_at_ns:String(BigInt(Date.parse('2026-12-22T00:00'))*1000000n),capture_at_ns:'1797897600000000000',
