@@ -356,6 +356,17 @@ def test_runtime_optical_mounted_catalog_shared_scheduler_and_exact_task_evidenc
         f.coordinator._prepared.clear()
         try:
             assert f.coordinator.read_parent_child(int(task_id), proof.task.session_id) == child_evidence
+            with closing(f.site._open("tasks", writable=True)) as db, db:
+                db.execute("UPDATE collection_admissions SET fact_count=fact_count+1 WHERE task_id=?", (int(task_id),))
+            with pytest.raises(PermissionError, match="Tasks and History"):
+                f.coordinator.read_parent_child(int(task_id), proof.task.session_id)
+            with closing(f.site._open("tasks", writable=True)) as db, db:
+                db.execute("UPDATE collection_admissions SET fact_count=fact_count-1 WHERE task_id=?", (int(task_id),))
+                db.execute("UPDATE tasks SET state='FAILED' WHERE task_id=?", (int(task_id),))
+            with pytest.raises(PermissionError, match="Tasks and History"):
+                f.coordinator.read_parent_child(int(task_id), proof.task.session_id)
+            with closing(f.site._open("tasks", writable=True)) as db, db:
+                db.execute("UPDATE tasks SET state='COMPLETED' WHERE task_id=?", (int(task_id),))
         finally:
             f.coordinator._prepared.update(retained)
         snapshot=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()

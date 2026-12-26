@@ -656,11 +656,32 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                 raise PermissionError("exact persisted FIT-AP parent child required")
             if row is None:
                 return ParentChildUnresolved(task_id, session_id, task.state, "terminal History evidence unavailable")
-            if (row.session_id, row.operation) != (session_id, self.operation):
-                raise PermissionError("exact FIT-AP parent child History identity differs")
+            terminal_state = {
+                "OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY",
+                "CANCELLED": "CANCELLED", "FAILED": "FAILED",
+            }.get(row.outcome)
+            if (
+                terminal_state is None
+                or (task.task_id, task.session_id, task.operation, task.state, task.outcome, task.fact_count,
+                    task.completed_at_ns)
+                != (row.task_id, row.session_id, row.operation, terminal_state, row.outcome, row.fact_count,
+                    row.observed_at_ns)
+                or row.operation != self.operation
+            ):
+                raise PermissionError("persisted FIT-AP parent child Tasks and History evidence differs")
             refs = ()
             if row.raw_receipt_sha256 is not None:
-                from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+                from netconsole.repositories.v2_persistent_collection_tasks import (
+                    _read_completed_raw_binding, read_collection_raw_evidence,
+                )
+                exact = _read_completed_raw_binding(
+                    site, operation=self.operation, locator=row.raw_locator, source_id=row.source_id,
+                    generation_id=row.generation_id, device_id=row.device_id, address_id=row.address_id,
+                    role=row.role, fact_count=row.fact_count, receipt_sha256=row.raw_receipt_sha256,
+                    allow_raw_only=row.outcome == "RAW_ONLY",
+                )
+                if exact != row:
+                    raise PermissionError("persisted FIT-AP parent child Raw binding differs")
                 _, payload, receipt = read_collection_raw_evidence(site, task_id)
                 refs = (
                     {"kind": "raw_payload", "id": str(row.raw_file_id), "sha256": sha256(payload).hexdigest()},
