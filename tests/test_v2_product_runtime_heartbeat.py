@@ -1611,10 +1611,14 @@ def _heartbeat_exit_after_fact(tmp_path, reservation, leaf, guard):
         raise RuntimeError("Heartbeat hard-exit injection was not reached")
 
 
-@pytest.mark.parametrize("case", ["verified", "missing_task_binding", "damaged_raw", "wrong_source", "missing_fact", "beyond_first_page"])
+@pytest.mark.parametrize("case", ["verified", "missing_task_binding", "damaged_raw", "wrong_source", "missing_fact", "beyond_first_page",
+                                  "busy_released", "busy_held", "busy_fact_changed"])
 def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch, tmp_path, enrolled, case, caplog):
     import multiprocessing
     import sqlite3
+    from contextlib import closing
+
+    from netconsole.backend import v2_product_runtime_heartbeat_recovery as recovery
 
     owned, leaf, control, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
     owned.register_local_source(11, 22)
@@ -1682,12 +1686,45 @@ def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch,
         (control / f"heartbeat-runtime-site-{owned.enrollment.site_id}-task-{newer}-session-{session}.proof").write_bytes(b"{")
     preserved = {path.name: path.read_bytes() for path in run.iterdir()}
     proofs = {path.name: path.read_bytes() for path in control.iterdir()}
-    for launch in ("b" * 32, "c" * 32):
-        restarted = runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, launch)
-        assert restarted.local_source_state() == "READY"
-        assert restarted.collector_guard_drained
+    if case.startswith("busy_"):
+        attempts = []
+        pauses = []
+        finish = recovery.finish_collection_task
+        with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as reader:
+            def record_attempt(*args, **kwargs):
+                try:
+                    finish(*args, **kwargs)
+                except sqlite3.OperationalError as error:
+                    assert error.sqlite_errorcode == sqlite3.SQLITE_BUSY
+                    attempts.append("busy")
+                    raise
+                attempts.append("committed")
 
-    should_recover = case in {"verified", "beyond_first_page"}
+            def pause_for_reader(seconds):
+                pauses.append(seconds)
+                assert attempts == ["busy"]
+                if case != "busy_held":
+                    reader.rollback()
+                if case == "busy_fact_changed":
+                    with sqlite3.connect(history) as db:
+                        db.execute("DELETE FROM heartbeat_facts")
+                    expected_facts.clear()
+
+            reader.execute("BEGIN")
+            assert reader.execute("SELECT state FROM tasks WHERE task_id=?", (task_id,)).fetchone() == ("RUNNING",)
+            monkeypatch.setattr(recovery, "finish_collection_task", record_attempt)
+            monkeypatch.setattr(recovery, "sleep", pause_for_reader, raising=False)
+            restarted = runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, "b" * 32)
+        assert pauses == [0.05]
+        assert attempts == {"busy_released": ["busy", "committed"], "busy_held": ["busy", "busy"],
+                            "busy_fact_changed": ["busy"]}[case]
+    else:
+        for launch in ("b" * 32, "c" * 32):
+            restarted = runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, launch)
+    assert restarted.local_source_state() == "READY"
+    assert restarted.collector_guard_drained
+
+    should_recover = case in {"verified", "beyond_first_page", "busy_released"}
     with sqlite3.connect(history) as db:
         assert db.execute("SELECT * FROM heartbeat_facts ORDER BY run_id, sequence").fetchall() == expected_facts
         recovered = db.execute("SELECT task_id,outcome,fact_count,raw_receipt_sha256 FROM collection_history_index").fetchall()
