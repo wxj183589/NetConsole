@@ -180,7 +180,8 @@ def build_v2_unattended_history_export(
         task = read_task(site, history.task_id)
         if (task is None or (task.task_id, task.session_id, task.operation, task.completed_at_ns)
                 != (history.task_id, history.session_id, history.operation, history.observed_at_ns)
-                or task.state != "COMPLETED" or task.outcome != "OBSERVED" or task.fact_count != history.fact_count):
+                or task.state != "COMPLETED" or task.outcome != "OBSERVED" or task.fact_count != history.fact_count
+                or task.raw_receipt_sha256 != history.raw_receipt_sha256):
             raise ValueError(f"任务 {history.task_id} 的 Tasks/Facts 状态不一致，拒绝导出")
         raw_history, payload, receipt = read_raw(site, history.task_id)
         if raw_history != history or not payload:
@@ -313,6 +314,7 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
         task = read_collection_task(site, bound.task_id)
         if (bound.outcome != "OBSERVED" or task is None or task.state != "COMPLETED" or task.outcome != "OBSERVED"
                 or task.completed_at_ns != bound.observed_at_ns or task.fact_count != len(rows)
+                or task.raw_receipt_sha256 != bound.raw_receipt_sha256
                 or bound.fact_count != len(rows) or hashlib.sha256(receipt).hexdigest() != bound.raw_receipt_sha256
                 or not site.active()):
             raise ValueError("导出任务、回执与已提交 Facts 不一致")
@@ -332,9 +334,9 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
         task = read_collection_task(site, bound.task_id)
         if (bound.outcome != "OBSERVED" or bound.fact_count < 1 or task is None
                 or (task.task_id, task.session_id, task.operation, task.state, task.outcome,
-                    task.completed_at_ns, task.fact_count)
+                    task.completed_at_ns, task.fact_count, task.raw_receipt_sha256)
                 != (bound.task_id, bound.session_id, operation, "COMPLETED", "OBSERVED",
-                    bound.observed_at_ns, bound.fact_count)
+                    bound.observed_at_ns, bound.fact_count, bound.raw_receipt_sha256)
                 or not site.active()):
             raise ValueError("Mesh-Link 导出任务、Facts 与 History 不一致")
         indexed, payload, receipt = read_collection_raw_evidence(site, bound.task_id)
