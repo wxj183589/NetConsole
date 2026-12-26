@@ -139,6 +139,11 @@ const nativeVisibleHistory = computed(() => {
     return Number.isFinite(timestamp) && timestamp >= lower && timestamp < upper
   })
 })
+const nativeHistoryUnfilterableRawCount = computed(() => {
+  const [start, end] = nativeHistoryRange.value ?? []
+  if (!start || !end) return 0
+  return nativeHistory.value.filter(item => item.projection === 'RAW_ONLY').length
+})
 function nativeErrorText(cause: unknown, operation: 'status' | 'start' | 'stop' | 'readback'): string {
   const detail = apiErrorDetail(cause)
   if (detail.status === 401) return '当前会话未认证，未取得 Heartbeat 数据。'
@@ -661,6 +666,7 @@ const metrics = computed(() => {
             </td></template>
           </tr></tbody>
         </table>
+        <p v-if="nativeHistoryUnfilterableRawCount" class="muted" data-testid="heartbeat-raw-time-filter-note">{{ nativeHistoryUnfilterableRawCount }} 条已加载的 Raw-only 记录没有可核证接收时间，未纳入当前时间筛选。</p>
         <el-alert v-if="nativeRawHistoryError" :title="nativeRawHistoryError" type="error" :closable="false" />
         <p v-else-if="nativeHistoryState === 'ready' && !nativeVisibleHistory.length" class="empty">{{ nativeHistoryHasMore
           ? t('ground.heartbeat.history_no_match_yet', '当前已读取的记录中没有匹配项，可继续加载。')

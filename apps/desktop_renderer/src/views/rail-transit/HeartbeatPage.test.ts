@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { flushPromises, shallowMount } from '@vue/test-utils'
-import { ref } from 'vue'
+import { nextTick, ref } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { setRendererFeaturesForTest } from '../../features'
@@ -321,6 +321,35 @@ describe('persisted heartbeat UI', () => {
       expect(vm.nativeVisibleHistory.map(row => row.sequence)).toEqual(['1', '2'])
       vm.nativeHistoryRange = [boundary, end]
       expect(vm.nativeVisibleHistory.map(row => row.sequence)).toEqual(['3'])
+    } finally { wrapper.unmount() }
+  })
+
+  it('explains RAW_ONLY records omitted by a Heartbeat history time filter', async () => {
+    const scope = { siteId: '41', launchId: 'a'.repeat(32) }
+    const binding = { site_id: scope.siteId, launch_id: scope.launchId, prior_launch_id: 'b'.repeat(32), run_id: '8' }
+    runtime.config = { integerPersistentReadOnly: scope }
+    setActiveSiteContext({ site_id: scope.siteId, display_name: 'Synthetic site', revision: 'r1' })
+    nativeApi.status.mockResolvedValue({ ...binding, state: 'READY', drained: true, drain_unconfirmed: false })
+    nativeApi.historyScope.mockResolvedValue(binding)
+    const fact = { ...binding, sequence: '1', source_id: '2', generation_id: '3', device_id: '4', address_id: '5',
+      role: 'PRIMARY' as const, received_at: '2026-12-22T12:30:00.000Z', probe_sequence: 0, outcome: 'REPLY' as const, rtt_ms: 4, timeout_ms: 100 }
+    nativeApi.history.mockResolvedValue({ items: [
+      { sequence: '1', projection: 'FACT' as const, fact },
+      { sequence: '2', projection: 'RAW_ONLY' as const, fact: null },
+    ], has_more: false, next_cursor: null })
+    const wrapper = shallowMount(HeartbeatPage, { props: props as never, global })
+    const vm = wrapper.vm as unknown as { nativeHistoryRange: Date[]; loadNativeHistory: () => Promise<void>; nativeVisibleHistory: Array<{ sequence: string }> }
+    try {
+      await flushPromises()
+      await vm.loadNativeHistory()
+      vm.nativeHistoryRange = [new Date('2026-12-22T12:00:00.000Z'), new Date('2026-12-22T13:00:00.000Z')]
+      await nextTick()
+      expect(vm.nativeVisibleHistory.map(item => item.sequence)).toEqual(['1'])
+      expect(wrapper.get('[data-testid="heartbeat-raw-time-filter-note"]').text()).toContain('1 条已加载的 Raw-only 记录没有可核证接收时间')
+      vm.nativeHistoryRange = []
+      await nextTick()
+      expect(vm.nativeVisibleHistory.map(item => item.sequence)).toEqual(['1', '2'])
+      expect(wrapper.find('[data-testid="heartbeat-raw-time-filter-note"]').exists()).toBe(false)
     } finally { wrapper.unmount() }
   })
 
