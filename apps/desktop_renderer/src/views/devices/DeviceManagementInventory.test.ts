@@ -250,7 +250,10 @@ describe('mature persistent inventory', () => {
     expect(wrapper.text()).not.toContain('本次 LLDP 已发布')
     await history!.findAll('button').find(button => button.text() === '回放 Raw')!.trigger('click')
     await flushPromises()
-    expect(m.rawEvidence).toHaveBeenCalledWith({ siteId: '8', launchId: launch }, taskId, 'a'.repeat(64), expect.any(AbortSignal))
+    expect(m.rawEvidence).toHaveBeenCalledOnce()
+    const rawCall = m.rawEvidence.mock.calls[0]!
+    expect(rawCall.slice(0, 4)).toEqual([{ siteId: '8', launchId: launch }, taskId, 'a'.repeat(64), expect.any(AbortSignal)])
+    expect(rawCall[4]).toBeUndefined()
     expect(history!.get('[data-testid="collection-history-raw"]').text()).toContain(`Task ${taskId}`)
     expect(history!.text()).toContain('this-task-port-raw ---- More ----')
     await clickText(wrapper, '备 · 198.51.100.8'); await flushPromises()
