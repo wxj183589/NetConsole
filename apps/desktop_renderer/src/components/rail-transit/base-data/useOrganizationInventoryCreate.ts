@@ -241,7 +241,13 @@ export function useOrganizationInventoryCreate(
         confirmText: '确认退役' })) return
       if (!active(site, launch, stamp)) return
       await reload()
-      if (!active(site, launch, stamp) || !await refreshCapability() || !removeAuthorized.value) return
+      if (!active(site, launch, stamp)) return
+      const refreshed = await refreshCapability()
+      if (!active(site, launch, stamp)) return
+      if (!refreshed || !removeAuthorized.value) {
+        notice.value = { type: 'warning', text: '未执行退役：当前局点的组织退役授权已失效或无法确认。' }
+        return
+      }
       const current = organizations().find(item => identity(item.org_id) === id)
       if (!current || current.name !== previous.name || current.kind !== previous.kind ||
         identity(current.parent_org_id) !== parent) throw new Error('所选组织已变化，请重新核对。')
