@@ -4,6 +4,34 @@ import type { IntegerCatalogDevice, IntegerCatalogDevicePage, IntegerWireId } fr
 export interface InventoryDevice extends IntegerCatalogDevice {
   primary_address: string | null
   backup_address: string | null
+  engineering_attributes?: DeviceEngineeringAttributes
+}
+
+export type EngineeringProjectPhase = 'phase_1' | 'phase_2' | 'phase_3' | 'other' | 'unspecified'
+export type EngineeringParticipation = 'included' | 'excluded' | 'unspecified'
+export type EngineeringWorkScope = 'included' | 'excluded'
+export interface DeviceEngineeringAttributes {
+  project_phase: EngineeringProjectPhase
+  debugging_status: EngineeringParticipation
+  work_scope_status: EngineeringWorkScope
+  updated_at_ns: string | null
+}
+export interface DeviceEngineeringAttributesBatchItem {
+  device_id: string
+  expected_updated_at_ns: string | null
+  fields: Partial<Pick<DeviceEngineeringAttributes, 'project_phase' | 'debugging_status' | 'work_scope_status'>>
+}
+export interface DeviceEngineeringAttributesBatchResultItem {
+  device_id: IntegerWireId
+  status: 'SAVED' | 'UNCHANGED' | 'CONFLICT' | 'NOT_FOUND' | 'FORBIDDEN' | 'INVALID'
+  engineering_attributes?: DeviceEngineeringAttributes
+}
+export function updateDeviceEngineeringAttributesBatch(siteId: string, launchId: string, items: DeviceEngineeringAttributesBatchItem[]) {
+  const params = new URLSearchParams({ site_id: siteId, requested_launch_id: launchId })
+  return apiRequest<{ site_id: IntegerWireId; launch_id: string; items: DeviceEngineeringAttributesBatchResultItem[] }>(
+    `/api/v2/integer/catalog/device-engineering-attributes/batch?${params}`,
+    { method: 'POST', body: JSON.stringify({ items }), coalesce: false },
+  )
 }
 export interface InventoryPage extends Omit<IntegerCatalogDevicePage, 'items'> {
   items: InventoryDevice[]

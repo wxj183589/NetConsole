@@ -7,7 +7,7 @@ import { ApiRequestError } from '../../api/client'
 
 const m = vi.hoisted(() => ({
   runtime: vi.fn(), ready: vi.fn(), profile: vi.fn(), organizations: vi.fn(), list: vi.fn(), detail: vi.fn(),
-  legacyRefresh: vi.fn(), legacyObserver: vi.fn(), observe: vi.fn(), create: vi.fn(), update: vi.fn(), updateOrg: vi.fn(), renameOrg: vi.fn(), moveOrg: vi.fn(), removeOrg: vi.fn(), confirm: vi.fn(),
+  legacyRefresh: vi.fn(), legacyObserver: vi.fn(), observe: vi.fn(), create: vi.fn(), update: vi.fn(), updateOrg: vi.fn(), renameOrg: vi.fn(), moveOrg: vi.fn(), removeOrg: vi.fn(), engineeringBatch: vi.fn(), confirm: vi.fn(),
 }))
 vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: m.runtime, onPlatformRuntimeStatusChanged: m.observe }))
 vi.mock('../../api/v2IntegerCatalog', () => ({
@@ -16,7 +16,7 @@ vi.mock('../../api/v2IntegerCatalog', () => ({
 }))
 vi.mock('../../api/v2OrganizationInventory', () => ({ createIntegerCatalogOrganization: m.create, updateIntegerCatalogOrganization: m.updateOrg, renameIntegerCatalogOrganization: m.renameOrg, moveIntegerCatalogOrganization: m.moveOrg, retireUnusedIntegerCatalogOrganization: m.removeOrg }))
 vi.mock('../../components/feedback/useConfirm', () => ({ useConfirm: () => ({ confirm: m.confirm }) }))
-vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail }))
+vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail, updateDeviceEngineeringAttributesBatch: m.engineeringBatch }))
 vi.mock('../../stores/siteContext', async () => {
   const { ref } = await import('vue')
   return { activeSiteContext: ref(null), siteContextMode: ref('v2-product'), refreshSiteContext: m.legacyRefresh }
@@ -35,7 +35,9 @@ const orgRows = [
   { org_id: highId, parent_org_id: 1, kind: 'station', name: 'Demo Station' },
 ]
 const row = { device_id: '9007199254740994', name: 'Station Switch', kind: 'switch', org_id: highId, retired: false,
-  primary_address: '192.0.2.1', backup_address: '198.51.100.8' }
+  primary_address: '192.0.2.1', backup_address: '198.51.100.8', engineering_attributes: {
+    project_phase: 'unspecified', debugging_status: 'unspecified', work_scope_status: 'included', updated_at_ns: null,
+  } }
 const scope = { site_id: 8, launch_id: launch }
 const ready = { ...scope, model: 'netconsole-v2-integer', schema_version: 1, status: 'ready', profile: 'persistent-readonly' }
 const profile = { ...scope, site_profile: { site_id: 8, display_name: 'Demo Site', line_org_id: 1 } }
@@ -63,10 +65,10 @@ async function open(query = "") {
   await router.push('/rail-transit/infrastructure' + query); await router.isReady()
   return mount(View, { global: { plugins: [router], directives: { loading: () => undefined }, stubs: {
     DeviceGroupPanel: { props: ['organizationTree'], emits: ['select'], template: '<aside><button data-testid="station" @click="$emit(\'select\',[organizationTree[0].children[0].id])">{{organizationTree[0]?.children[0]?.label}}</button></aside>' },
-    NcDataTable: { props: ['data'], template: '<div v-for="row in data" :key="row.device_id">{{row.name}} · {{row.primary_address}}<slot name="cell-actions" :row="row"/></div>' },
+    NcDataTable: { props: ['data', 'tableId'], emits: ['selection-change'], template: '<div><button v-if="tableId === \'organization-engineering-attributes-v2\'" data-testid="select-engineering-rows" @click="$emit(\'selection-change\', data)">选择工程设备</button><div v-for="row in data" :key="row.device_id">{{row.name}} · {{row.primary_address}}<slot name="cell-actions" :row="row"/></div></div>' },
     ContextPanel: { template: '<aside><slot/></aside>' },
     'el-button': { props: ['disabled'], emits: ['click'], template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>' },
-    'el-select': true, 'el-option': true, 'el-alert': { props: ['title'], template: '<div>{{title}}</div>' }, 'el-empty': true, 'el-skeleton': true, 'el-tag': true,
+    'el-select': { props: ['ariaLabel'], emits: ['update:modelValue'], template: '<button type="button" @click="$emit(\'update:modelValue\', \'phase_2\')">set phase</button>' }, 'el-option': true, 'el-alert': { props: ['title'], template: '<div>{{title}}</div>' }, 'el-empty': true, 'el-skeleton': true, 'el-tag': true,
     'el-dialog': { props: ['modelValue'], template: '<section v-if="modelValue"><slot/><slot name="footer"/></section>' },
     'el-form': { template: '<form><slot/></form>' }, 'el-form-item': { template: '<div><slot/></div>' },
     'el-tree-select': { props: ['modelValue','data'], emits:['update:modelValue'], methods: { flattenTree }, template: '<select :value="modelValue" @change="$emit(\'update:modelValue\',$event.target.value)"><option value="">无上级</option><option v-for="item in flattenTree(data || [])" :value="item.id">{{item.label}}</option></select>' },
@@ -432,6 +434,37 @@ describe('mature native organization workspace', () => {
     const wrapper = await open(); await flushPromises()
     expect(button(wrapper, '调整归属').attributes('disabled')).toBeDefined()
     expect(m.update).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('writes selected engineering fields through the scoped integer batch route and keeps untouched fields', async () => {
+    m.ready.mockResolvedValue({ ...ready, metadata_edit_enabled: true })
+    m.engineeringBatch.mockResolvedValue({ ...scope, items: [{ device_id: row.device_id, status: 'SAVED', engineering_attributes: { ...row.engineering_attributes, project_phase: 'phase_2', updated_at_ns: '9' } }] })
+    const wrapper = await open(); await flushPromises()
+    await wrapper.findAll('button').find(item => item.text() === '工程属性')!.trigger('click')
+    await wrapper.get('[data-testid="select-engineering-rows"]').trigger('click')
+    await wrapper.findAll('label').find(item => item.text().includes('建设阶段'))!.find('button').trigger('click')
+    await button(wrapper, '修改所选 1 台').trigger('click')
+    expect(wrapper.text()).toContain('将所选 1 台设备的已选择字段分别写入 V2 Static')
+    await button(wrapper, '确认写入').trigger('click'); await flushPromises()
+    expect(m.engineeringBatch).toHaveBeenCalledTimes(1)
+    expect(m.engineeringBatch.mock.calls[0]).toEqual([site, launch, [{
+      device_id: row.device_id, expected_updated_at_ns: null, fields: { project_phase: 'phase_2' },
+    }]])
+    expect(wrapper.text()).toContain('已确认 1 台设备的工程属性，其中 1 台发生了修改')
+    wrapper.unmount()
+  })
+  it('reports per-device engineering conflicts without claiming the failed item was saved', async () => {
+    m.ready.mockResolvedValue({ ...ready, metadata_edit_enabled: true })
+    m.engineeringBatch.mockResolvedValue({ ...scope, items: [{ device_id: row.device_id, status: 'CONFLICT' }] })
+    const wrapper = await open(); await flushPromises()
+    await wrapper.findAll('button').find(item => item.text() === '工程属性')!.trigger('click')
+    await wrapper.get('[data-testid="select-engineering-rows"]').trigger('click')
+    await wrapper.findAll('label').find(item => item.text().includes('建设阶段'))!.find('button').trigger('click')
+    await button(wrapper, '修改所选 1 台').trigger('click')
+    await button(wrapper, '确认写入').trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('已写入 0 台')
+    expect(wrapper.text()).toContain('Station Switch（版本冲突）')
     wrapper.unmount()
   })
 
