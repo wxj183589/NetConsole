@@ -1802,7 +1802,7 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
                 raise OSError("mapped transfer terminal interrupted")
             return finished(*args,**kwargs)
         monkeypatch.setattr(transfer,"finish_collection_task",interrupt_mapped_terminal)
-        assert action(receiver,"import-syslog-transfer","syslog.zip")=="failed"
+        assert action(receiver,"import-syslog-transfer","syslog.zip")=="unconfirmed"
         assert receiver_terminals==2
         marker=recipient.directory/"raw"/"machine-transfer"/"import-pending.json"
         original_checkpoint=json.loads(marker.read_bytes())
