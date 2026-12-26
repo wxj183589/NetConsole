@@ -277,6 +277,35 @@ async function collect() {
   }catch{if(!disposed&&same(scope)&&current===generation)error.value='配置采集未确认完成'}
   finally{if(current===generation)busy.value=false}
 }
+async function compareLatest() {
+  const scope=target()
+  if(!scope||busy.value||historyLoading.value)return
+  clearEvidence()
+  const call=historyRequest=contentRequest=new AbortController()
+  historyLoading.value=true
+  const current=()=>scopeSame(scope)&&same(scope)&&!call.signal.aborted&&contentRequest===call
+  try{
+    let before:ConfigHistoryItem|undefined
+    while(current()){
+      const rows=await listNativeConfigHistory(scope,call.signal,before)
+      if(!current())return
+      const latest=rows.filter(completeHistoryRow).reduce<ConfigHistoryItem|undefined>((best,row)=>
+        !best||BigInt(row.observed_at_ns)>BigInt(best.observed_at_ns)
+          ||row.observed_at_ns===best.observed_at_ns&&BigInt(row.task_id)>BigInt(best.task_id)?row:best,undefined)
+      if(latest){
+        const value=await readNativeConfigContent(scope,latest.task_id,call.signal)
+        if(!current())return
+        content.value=value
+        resultKind.value=value.comparison?'compare':'running'
+        if(!value.comparison)message.value=t('config.history.latest_large','最新完整快照已核验，但配置规模超出差异计算上限。可分别查看正文。')
+        return
+      }
+      if(rows.length<100){message.value=t('config.history.latest_empty','此设备地址暂无完整配置快照。');return}
+      before=rows.at(-1)
+    }
+  }catch{if(current())error.value=t('config.history.latest_failed','最新配置差异未能核实，请重试。')}
+  finally{if(historyRequest===call)historyLoading.value=false}
+}
 async function openPersistedSnapshot(scope:ConfigTarget,taskId:string,stillSelected:()=>boolean) {
   const chosenType=snapshotType.value
   contentRequest?.abort();const call=contentRequest=new AbortController()
@@ -447,7 +476,7 @@ onBeforeUnmount(()=>{disposed=true;unsubscribeRuntime?.();resetGroup();generatio
       </div>
     </div>
     <div class="content-card snapshot-card">
-      <div class="card-heading"><div><h2>快照历史</h2><p>{{selected?.device.name||'请选择设备'}} · {{histories.length}} 次采集</p></div><div class="heading-actions"><el-select v-model="snapshotType" aria-label="配置快照类型" data-testid="config-snapshot-type"><el-option label="运行配置" value="running"/><el-option label="保存配置" value="saved"/></el-select><el-button :disabled="!selected||busy||historyLoading" @click="loadHistory()">刷新历史</el-button></div></div>
+      <div class="card-heading"><div><h2>快照历史</h2><p>{{selected?.device.name||'请选择设备'}} · {{histories.length}} 次采集</p></div><div class="heading-actions"><el-select v-model="snapshotType" aria-label="配置快照类型" data-testid="config-snapshot-type"><el-option label="运行配置" value="running"/><el-option label="保存配置" value="saved"/></el-select><el-button data-testid="config-latest-diff" :disabled="!target()||busy||historyLoading" @click="compareLatest">{{t('config.history.latest_diff','最新差异')}}</el-button><el-button :disabled="!selected||busy||historyLoading" @click="loadHistory()">刷新历史</el-button></div></div>
       <div class="comparison-basket" aria-label="配置快照左右选择篮">
         <div class="snapshot-choice" data-testid="left-snapshot-choice"><span>左侧快照</span><strong>{{label(effectiveLeft)}}</strong><el-button v-if="!checkedSnapshots.length" link :disabled="!leftChoice" @click="leftChoice=undefined">清除</el-button></div>
         <div class="snapshot-choice" data-testid="right-snapshot-choice"><span>右侧快照</span><strong>{{label(effectiveRight)}}</strong><el-button v-if="!checkedSnapshots.length" link :disabled="!rightChoice" @click="rightChoice=undefined">清除</el-button></div>
