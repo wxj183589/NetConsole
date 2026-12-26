@@ -424,6 +424,36 @@ def test_unconfirmed_drain_stays_recoverable_until_exact_owner_resolves(parent_s
     assert read_unfinished_parent_journals_page(view) == ()
 
 
+def test_ac_resource_unconfirmed_drain_resolves_normalized_owner_operation(parent_site):
+    integer_site, _, _ = parent_site
+    ac_id = integer_site.register_device("AC-2", kind="ac")
+    ac_address = integer_site.register_management_address(ac_id, "PRIMARY", "192.0.2.45")
+    fit_ap_id = integer_site.register_device("AP-2", kind="fit_ap")
+    integer_site.enroll_fit_ap(fit_ap_id, ac_id)
+    integer_site.register_management_address(fit_ap_id, "PRIMARY", "192.0.2.44")
+    scope = capture_frozen_static_scope(integer_site)
+    view = _ReadOnlySite(integer_site.directory, integer_site.site_id, Event())
+    parent = create_parent_journal(
+        view, operation="TRACKSIDE_AP_UPDATE_ALL", idempotency_key="a" * 32, scope=scope,
+        children=[ParentChildIdentity("AC_RESOURCES", fit_ap_id, ac_id, None, ac_address, "PRIMARY")],
+    )
+    child, = read_parent_children(view, parent.parent_task_id)
+    bound = admit_parent_child_attempt(
+        view, parent.parent_task_id, child.child_ref, expected_revision=0, source_id=2, generation_id=3,
+    )
+    assert bound.admission.operation == "AC_FIT_AP_RESOURCES"
+    transition_collection_task(view, bound.admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+    transition_collection_task(view, bound.admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+    finish_collection_task(view, bound.admission, outcome="DRAIN_UNCONFIRMED", error_code="HOST_CLOSE_UNCONFIRMED", observed_at_ns=20)
+    unconfirmed = finish_child_attempt(
+        view, parent.parent_task_id, child.child_ref, 1, expected_revision=1,
+        outcome="DRAIN_UNCONFIRMED", fact_count=None, raw_receipt_sha256=None, receipt_refs=[], completed_at_ns=21,
+    )
+    confirm_collection_drain(view, bound.admission, confirmed_at_ns=25)
+    resolved = resolve_child_drain(view, parent.parent_task_id, child.child_ref, 1, expected_revision=unconfirmed.revision, completed_at_ns=26)
+    assert resolved.aggregate_state == "FAILED" and resolved.revision == 3
+
+
 def test_legacy_recovery_is_read_only_and_first_creation_is_atomic(parent_site):
     integer_site, device_id, address_id = parent_site
     scope = capture_frozen_static_scope(integer_site)

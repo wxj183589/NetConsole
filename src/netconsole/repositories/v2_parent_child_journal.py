@@ -795,9 +795,10 @@ def resolve_child_drain(
         ).fetchone()
         if child is None:
             raise ValueError("unresolved drain has no expected child")
-        expected_identity = (attempt[0], attempt[1], site.site_id, child[0], attempt[2], attempt[3], child[1], child[2], child[3])
+        owner_operation = _owner_operation(child[0])
+        expected_identity = (attempt[0], attempt[1], site.site_id, owner_operation, attempt[2], attempt[3], child[1], child[2], child[3])
         if (owner is None or owner[:7] != ("FAILED", "FAILED", None, None, attempt[1], attempt[2], attempt[3])
-                or owner[7:11] != (child[0], child[1], child[2], child[3]) or history is None
+                or owner[7:11] != (owner_operation, child[1], child[2], child[3]) or history is None
                 or type(owner[15]) is not str or not re.fullmatch(r"HOST_CLOSE_UNCONFIRMED;CONFIRMED_[1-9][0-9]{0,18}", owner[15])
                 or history[:9] != expected_identity or history[9:11] != ("FAILED", owner[14])
                 or history[11:] != (owner[2], owner[3], owner[11], owner[12], owner[13])):
