@@ -159,9 +159,9 @@ def _install_fake_journal(monkeypatch, *, parent_id=101):
         read_parent_journal(site, task_id)
         return tuple(children_by_parent[task_id])
 
-    def read_unfinished_parent_journals_page(site, *, limit):
+    def read_unfinished_parent_journals_page(site, *, after_parent_task_id=0, limit):
         assert limit == 64
-        return tuple(parent for parent in parents.values() if parent.site_id == site.site_id and parent.aggregate_state not in {"SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED"})
+        return tuple(parent for parent in parents.values() if parent.parent_task_id > after_parent_task_id and parent.site_id == site.site_id and parent.aggregate_state not in {"SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED"})
 
     def request_parent_cancel(site, task_id, *, expected_revision):
         parent = read_parent_journal(site, task_id)
@@ -249,6 +249,44 @@ def test_real_http_start_current_status_stop_and_idempotent_replay(route_runtime
     assert stopped.status_code == 200 and stopped.json()["status"] == "cancelled"
     assert stopped.json()["items"][0]["state"] == "cancelled"
     assert client.get(f"{base}/current?{scope}").json()["status"] == "idle"
+
+
+def test_start_returns_before_slow_child_dispatch(route_runtime, monkeypatch):
+    from threading import Event
+
+    site, runtime, _device_id, _address_id = route_runtime
+    module, _parents, _children = _install_fake_journal(monkeypatch)
+    app = FastAPI()
+    _install_fake_scope(monkeypatch, site, runtime.device_id, runtime.address_id)
+    from netconsole.backend import v2_product_trackside_optical_parent_route as route
+
+    @app.middleware("http")
+    async def desktop_auth(request, call_next):
+        request.state.desktop_session_authenticated = True
+        return await call_next(request)
+
+    entered = Event()
+    release = Event()
+
+    def slow_dispatch(self, journal_site, parent, scope, *, request_id_factory):
+        entered.set()
+        assert release.wait(timeout=5)
+        return parent, ()
+
+    monkeypatch.setattr(route.TracksideOpticalParentService, "start_pending", slow_dispatch)
+    route.install_persistent_trackside_optical_parent_route(app, site, "a" * 32, runtime=runtime, adapters={})
+    client = TestClient(app)
+    started = client.post(
+        f"/api/v2/integer/catalog/fit-ap-optical/parent/start?site_id={site.site_id}&requested_launch_id={'a' * 32}",
+        headers={"Idempotency-Key": "123456789abc123456789abc12345678"},
+        json={"organization_id": None, "include_descendants": True, "ap_name": None, "role": "PRIMARY"},
+    )
+    try:
+        assert started.status_code == 202
+        assert started.json()["parent_task_id"] == 101
+        assert entered.wait(timeout=2)
+    finally:
+        release.set()
 
 
 def test_route_rejects_changed_idempotency_scope_and_invalid_role(route_runtime, monkeypatch):
