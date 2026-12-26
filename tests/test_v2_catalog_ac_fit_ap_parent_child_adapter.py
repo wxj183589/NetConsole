@@ -1,0 +1,116 @@
+from types import SimpleNamespace
+
+import pytest
+
+from netconsole.backend.v2_catalog_ac_fit_ap_parent_child_adapter import (
+    CatalogAcFitApParentChildAdapter,
+)
+
+
+class _Coordinator:
+    def __init__(self, operation, evidence):
+        self.operations = frozenset({operation})
+        self.evidence = evidence
+        self.native_prepared = None
+        self.dispatched = None
+
+    def prepare_parent_child_target(self, **kwargs):
+        admission = kwargs["admit"](7, 8)
+        owner = SimpleNamespace(_runtime_binding=SimpleNamespace(admission=admission))
+        self.native_prepared = SimpleNamespace(request_id=kwargs["request_id"], owner=owner)
+        return self.native_prepared
+
+    def dispatch_parent_child(self, prepared):
+        self.dispatched = prepared
+        return self.evidence
+
+    def read_parent_child(self, task_id, session_id):
+        return self.evidence
+
+    def cancel_parent_child(self, task_id, session_id):
+        return True
+
+    def cancel_unstarted_parent_child(self, task_id, session_id):
+        return self.evidence
+
+
+def _evidence(operation, *, task_id=101, session_id=102, outcome="OBSERVED", refs=None, digest=None):
+    if refs is None and outcome in {"OBSERVED", "RAW_ONLY"}:
+        refs = (
+            {"kind": "raw_payload", "id": "raw-id", "sha256": "a" * 64},
+            {"kind": "raw_receipt", "id": "receipt-id", "sha256": "b" * 64},
+        )
+    return SimpleNamespace(
+        task_id=task_id, session_id=session_id, operation=operation, source_id=7, generation_id=8,
+        device_id=21, address_id=31, role="PRIMARY", outcome=outcome, fact_count=1,
+        raw_receipt_sha256=digest or ("c" * 64 if outcome in {"OBSERVED", "RAW_ONLY"} else None),
+        receipt_refs=() if refs is None else refs,
+    )
+
+
+def _prepare(adapter, operation):
+    kind = "AC_RESOURCES" if operation == "AC_FIT_AP_RESOURCES" else "FIT_AP_OPTICAL"
+    identity = SimpleNamespace(
+        child_kind=kind, target_id=21, address_id=31, address_role="PRIMARY", scope_target_id=21,
+    )
+    admission = SimpleNamespace(
+        task_id=101, session_id=102, operation=operation, source_id=7, generation_id=8,
+        device_id=21, address_id=31, role="PRIMARY", child_ref="d" * 64, attempt_number=1, parent_revision=2,
+    )
+    return adapter.prepare_parent_child_target(
+        parent_task_id=99, child_ref="d" * 64, scope=object(), identity=identity, request_id="e" * 32,
+        admit=lambda source_id, generation_id: admission,
+    )
+
+
+@pytest.mark.parametrize(
+    "child_kind,operation",
+    [("AC_RESOURCES", "AC_FIT_AP_RESOURCES"), ("FIT_AP_OPTICAL", "FIT_AP_OPTICAL")],
+)
+def test_adapter_dispatch_preserves_exact_integer_task_and_raw_receipt(child_kind, operation):
+    coordinator = _Coordinator(operation, _evidence(operation))
+    adapter = CatalogAcFitApParentChildAdapter(coordinator, child_kind)
+    prepared = _prepare(adapter, operation)
+
+    result = adapter.dispatch_parent_child(prepared)
+
+    assert coordinator.dispatched is prepared.native_prepared
+    assert (result.task_id, result.session_id, result.operation) == (101, 102, operation)
+    assert result.raw_receipt_sha256 == "c" * 64
+    assert {item["kind"] for item in result.receipt_refs} == {"raw_payload", "raw_receipt"}
+    assert adapter.read_parent_child(101, 102) is result
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        _evidence("FIT_AP_OPTICAL", task_id=999),
+        _evidence("FIT_AP_OPTICAL", session_id=999),
+        _evidence("FIT_AP_OPTICAL", outcome="DRAIN_UNCONFIRMED"),
+        _evidence("FIT_AP_OPTICAL", refs=()),
+        _evidence("FIT_AP_OPTICAL", digest="bad"),
+    ],
+)
+def test_adapter_rejects_nonterminal_or_incomplete_fit_ap_evidence(evidence):
+    coordinator = _Coordinator("FIT_AP_OPTICAL", evidence)
+    adapter = CatalogAcFitApParentChildAdapter(coordinator, "FIT_AP_OPTICAL")
+    prepared = _prepare(adapter, "FIT_AP_OPTICAL")
+
+    with pytest.raises(PermissionError):
+        adapter.dispatch_parent_child(prepared)
+
+
+def test_adapter_rejects_cross_kind_binding_and_forged_prepared_object():
+    coordinator = _Coordinator("AC_FIT_AP_RESOURCES", _evidence("AC_FIT_AP_RESOURCES"))
+    adapter = CatalogAcFitApParentChildAdapter(coordinator, "AC_RESOURCES")
+    prepared = _prepare(adapter, "AC_FIT_AP_RESOURCES")
+
+    with pytest.raises(PermissionError, match="exact prepared"):
+        adapter.dispatch_parent_child(SimpleNamespace(**{
+            name: getattr(prepared, name) for name in prepared.__dataclass_fields__
+        }))
+    with pytest.raises(PermissionError, match="child kind"):
+        adapter.prepare_parent_child_target(
+            parent_task_id=99, child_ref="d" * 64, scope=object(),
+            identity=SimpleNamespace(child_kind="FIT_AP_OPTICAL"), request_id="f" * 32, admit=lambda *_: None,
+        )
