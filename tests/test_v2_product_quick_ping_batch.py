@@ -215,6 +215,37 @@ def test_batch_continues_after_one_scheduler_admission_rejection(monkeypatch):
     assert result["items"][1]["state"] == "NOT_STARTED"
 
 
+@pytest.mark.parametrize(("raw_records", "expected"), [(0, "cancelled"), (1, "partial")])
+def test_cancelled_batch_aggregate_reflects_retained_raw_evidence(monkeypatch, raw_records, expected):
+    batch = object.__new__(ProductQuickPingBatch)
+    batch._runtime = object()
+    batch._scheduler = type("Scheduler", (), {"max_active": 1})()
+    batch._lease_active = lambda: True
+    batch._lock = Lock()
+    batch._drain_lock = Lock()
+    batch._stop = Event()
+    batch._closed = False
+    batch._running = False
+    batch._sequence = 0
+    batch._state = "READY"
+    batch._rows = []
+    batch._pending = {}
+    batch._active = {}
+
+    def stop_after_native_evidence(row):
+        batch._stop.set()
+        row.state = "CANCELLED"
+        row.raw_records = raw_records
+        return None
+
+    monkeypatch.setattr(batch, "_submit_one", stop_after_native_evidence)
+    result = batch.start({"targets": [{"device_id": "11", "address_id": "22"}]})
+
+    assert result["status"] == expected
+    assert result["items"][0]["state"] == "CANCELLED"
+    assert result["items"][0]["raw_records"] == raw_records
+
+
 def test_shutdown_drained_keeps_owner_when_scheduler_release_is_not_confirmed():
     batch = object.__new__(ProductQuickPingBatch)
     batch._runtime = type("Runtime", (), {"enrollment": type("Enrollment", (), {"site_id": 733})()})()

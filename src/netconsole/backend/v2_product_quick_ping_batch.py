@@ -293,7 +293,16 @@ class ProductQuickPingBatch:
                 elif all(row.state == "COMPLETED" for row in self._rows):
                     self._state = "COMPLETED"
                 elif self._stop.is_set():
-                    self._state = "CANCELLED"
+                    # Cancellation describes why collection ended. Preserve a
+                    # partial aggregate when any child already produced Raw or
+                    # Facts so callers do not hide retained evidence. Individual
+                    # rows keep their exact CANCELLED/COMPLETED state.
+                    has_evidence = any(
+                        (type(row.facts) is int and row.facts > 0)
+                        or (type(row.raw_records) is int and row.raw_records > 0)
+                        for row in self._rows
+                    )
+                    self._state = "PARTIAL" if has_evidence else "CANCELLED"
                 else:
                     self._state = "PARTIAL"
                 self._pending.clear()
