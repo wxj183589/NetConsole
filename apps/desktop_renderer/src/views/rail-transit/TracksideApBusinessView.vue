@@ -47,6 +47,7 @@ import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
 import NativeSwitchOpticalHistory from './NativeSwitchOpticalHistory.vue'
 import V2SwitchBatchPanel from '../devices/V2SwitchBatchPanel.vue'
 import { getV2CollectionHistoryRawEvidence } from '../../api/v2CollectionHistory'
+import { decodeV2HistoryRawText } from '../../api/v2HistoryRawText'
 import { getOpticalBatch, startOpticalBatch, stopOpticalBatch, type OpticalBatchStatus } from '../../api/v2OpticalBatch'
 import { getOpticalParentCurrent, getOpticalParentStatus, newOpticalParentIdempotencyKey, startOpticalParent, stopOpticalParent, type OpticalParentItem, type OpticalParentSelector, type OpticalParentStatus } from '../../api/v2OpticalParent'
 import { getTracksideApBusinessPage, getTracksideApInventorySummary, getTracksideApPlacement, getTracksideApSelection } from '../../api/v2TracksideAp'
@@ -339,6 +340,44 @@ type NativeParentDependencyResult = {
 }
 const nativeBatchResults = ref<NativeBatchResult[]>([])
 const nativeParentDependencyResults = ref<NativeParentDependencyResult[]>([])
+const nativeParentHistoryTarget = ref<NativeParentDependencyResult>()
+const nativeParentRawPreview = ref<{ text: string; bytes: number; truncated: boolean }>()
+const nativeParentRawLoading = ref(false)
+const nativeParentRawError = ref(false)
+let nativeParentRawRequest: AbortController | undefined
+function clearNativeParentRaw() {
+  nativeParentRawRequest?.abort()
+  nativeParentRawRequest = undefined
+  nativeParentRawPreview.value = undefined
+  nativeParentRawLoading.value = false
+  nativeParentRawError.value = false
+}
+watch([nativeParentHistoryTarget, nativeScopeKey, pageActive], clearNativeParentRaw, { flush: 'sync' })
+onBeforeUnmount(clearNativeParentRaw)
+const nativeParentHistoryOperation = computed<'AC_FIT_AP_RESOURCES' | 'SWITCH_PORT_INVENTORY' | 'SWITCH_LLDP' | undefined>(() => nativeParentHistoryTarget.value?.kind === 'AC_RESOURCES'
+  ? 'AC_FIT_AP_RESOURCES' : nativeParentHistoryTarget.value?.kind)
+async function readNativeParentRaw() {
+  const scope = nativeScope.value, selected = nativeParentHistoryTarget.value
+  if (!scope || !selected?.taskId || !selected.rawReceipt || !pageActive.value || nativeParentRawLoading.value) return
+  clearNativeParentRaw()
+  const request = nativeParentRawRequest = new AbortController()
+  nativeParentRawLoading.value = true
+  try {
+    const payload = await getV2CollectionHistoryRawEvidence(scope, selected.taskId, selected.rawReceipt, request.signal)
+    if (nativeParentRawRequest !== request || request.signal.aborted) return
+    const preview = payload.subarray(0, 8192)
+    nativeParentRawPreview.value = {
+      text: decodeV2HistoryRawText(preview), bytes: payload.byteLength, truncated: preview.length !== payload.length,
+    }
+  } catch {
+    if (nativeParentRawRequest === request && !request.signal.aborted) nativeParentRawError.value = true
+  } finally {
+    if (nativeParentRawRequest === request) {
+      nativeParentRawRequest = undefined
+      nativeParentRawLoading.value = false
+    }
+  }
+}
 const nativeBatchHistoryTarget = ref<NativeApSelectionTarget>()
 const nativeBatchHistoryEvidence = computed(() => {
   const target = nativeBatchHistoryTarget.value
@@ -639,7 +678,7 @@ const nativeOpticalBatchAvailable = computed(() => {
 const nativeOpticalParentAvailable = computed(() => {
   nativeRuntimeRevision.value
   return Boolean(nativeScope.value && getRuntimeConfig().v2OpticalBatch
-    && ['fit-ap', 'ac-fit-ap-resources', 'switch-lldp', 'switch-port-inventory'].every(operation =>
+    && (['fit-ap', 'ac-fit-ap-resources', 'switch-lldp', 'switch-port-inventory'] as const).every(operation =>
       getRuntimeConfig().v2RuntimeCollectionOperations?.includes(operation)))
 })
 const currentNativeBatchId = ref<string>()
@@ -862,6 +901,7 @@ async function runNativeWholeGroup() {
   nativeBatchUnconfirmed.value = false
   nativeBatchStop.value = false
   nativeBatchHistoryTarget.value = undefined
+  nativeParentHistoryTarget.value = undefined
   nativeBatchResults.value = []
   nativeParentDependencyResults.value = []
   nativeBatchNotice.value = '已提交正式组织范围父任务，目标由 V2 Static enrollment 冻结；页面不发送设备清单。'
@@ -3314,7 +3354,25 @@ onBeforeUnmount(() => {
         </p>
         <div v-for="entry in nativeParentDependencyResults" :key="entry.key" data-testid="native-parent-dependency-result">
           <span>{{ entry.label }} · 设备 {{ entry.targetId }} · {{ entry.address }}（{{ entry.role === 'PRIMARY' ? '主地址' : '备用地址' }}）：{{ entry.status }} · Task {{ entry.taskId || '—' }} · Session {{ entry.sessionId || '—' }} · Facts {{ entry.factCount ?? '—' }} · Raw {{ entry.rawReceipt || '—' }}</span>
+          <el-button v-if="entry.taskId" link data-testid="native-parent-dependency-history" :disabled="nativeBatchBusy"
+            @click="nativeParentHistoryTarget = entry">查看该地址采集历史</el-button>
+          <el-button v-if="entry.taskId && entry.sessionId && entry.rawReceipt" link data-testid="native-parent-dependency-raw-read"
+            :disabled="nativeParentRawLoading || nativeBatchBusy" @click="nativeParentHistoryTarget = entry; readNativeParentRaw()">读取本次原始回显</el-button>
         </div>
+        <section v-if="nativeParentHistoryTarget && nativeScope && nativeParentHistoryOperation" aria-label="所选 AC 或交换机依赖项采集历史">
+          <p>{{ nativeParentHistoryTarget.label }} · 设备 {{ nativeParentHistoryTarget.targetId }} · {{ nativeParentHistoryTarget.address }} · Task {{ nativeParentHistoryTarget.taskId || '—' }}</p>
+          <el-button link @click="nativeParentHistoryTarget = undefined">关闭历史</el-button>
+          <p v-if="nativeParentRawLoading" role="status">正在核对本次采集的原始回显…</p>
+          <p v-if="nativeParentRawError" role="alert">本次采集的原始回显不可用或校验失败，可重试。</p>
+          <div v-if="nativeParentRawPreview" data-testid="native-parent-dependency-raw-preview">
+            <p>Task {{ nativeParentHistoryTarget.taskId }} · Session {{ nativeParentHistoryTarget.sessionId }} · 原始数据 {{ nativeParentRawPreview.bytes }} 字节 · 回显预览<span v-if="nativeParentRawPreview.truncated">（前 8192 字节）</span></p>
+            <pre class="native-optical-batch-raw">{{ nativeParentRawPreview.text }}</pre>
+          </div>
+          <V2CollectionHistoryPanel :key="'parent-history-' + nativeParentHistoryTarget.kind + '-' + nativeParentHistoryTarget.targetId + '-' + nativeParentHistoryTarget.addressId"
+            :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" :operation="nativeParentHistoryOperation"
+            :device-id="nativeParentHistoryTarget.targetId" :address-id="nativeParentHistoryTarget.addressId"
+            :address-role="nativeParentHistoryTarget.role" :auto-load="true" />
+        </section>
         <section v-if="nativeBatchHistoryTarget && nativeScope" aria-label="所选 AP 地址采集历史">
           <p>{{ nativeBatchHistoryTarget.name }} · {{ nativeBatchHistoryTarget.address }}（此地址已有历史，包含此前采集；按实际任务证据核对）</p>
           <el-button link @click="nativeBatchHistoryTarget = undefined">关闭历史</el-button>

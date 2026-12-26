@@ -75,7 +75,7 @@ const platformMocks = vi.hoisted(() => ({
   hostType: 'browser' as 'browser' | 'electron',
   runtimeBinding: undefined as { siteId: string; launchId: string } | undefined,
   v2NativeCollectionScopes: [] as { operation: 'fit-ap' | 'switch-lldp' | 'switch-port-inventory' | 'ac-fit-ap-resources'; deviceId: string; addressId: string }[],
-  v2RuntimeCollectionOperations: [] as Array<'fit-ap'>,
+  v2RuntimeCollectionOperations: [] as Array<'fit-ap' | 'ac-fit-ap-resources' | 'switch-lldp' | 'switch-port-inventory'>,
   v2LocalSshConfiguration:false,
   requestV2NativeCollection: vi.fn(),
   recoverV2NativeCollection: vi.fn(),
@@ -759,8 +759,13 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(button(wrapper, '更新全部光衰').attributes('disabled')).toBeDefined()
     wrapper.unmount()
     platformMocks.v2RuntimeCollectionOperations = ['fit-ap', 'ac-fit-ap-resources', 'switch-lldp', 'switch-port-inventory']
+    const ParentHistoryStub = defineComponent({
+      props: { operation: String, deviceId: String, addressId: String, addressRole: String, autoLoad: Boolean },
+      template: '<section data-testid="parent-history-stub">{{ operation }} {{ deviceId }} {{ addressId }} {{ addressRole }} {{ autoLoad }}</section>',
+    })
     wrapper = mount(TracksideApBusinessView, { global: { plugins: [router], directives: { loading: () => undefined }, stubs: {
       ...ElementStubs, NcDataTable: NcDataTableStub, NcMultiValueFilter: NcMultiValueFilterStub,
+      V2CollectionHistoryPanel: ParentHistoryStub,
       NcFloatingWindow: defineComponent({ props: { modelValue: Boolean, title: String }, template: '<div v-if="modelValue"><h2>{{ title }}</h2><slot /></div>' }),
     } } })
     await flushPromises()
@@ -820,6 +825,18 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(wrapper.text()).toContain('交换机 LLDP 采集 · 设备 83 · 192.0.2.83')
     expect(wrapper.text()).toContain('Task 303 · Session 403 · Facts 4')
     expect(wrapper.text()).toContain('Raw ' + 'b'.repeat(64))
+    const parentHistoryButtons = wrapper.findAll('[data-testid="native-parent-dependency-history"]')
+    expect(parentHistoryButtons).toHaveLength(2)
+    await parentHistoryButtons[0]!.trigger('click')
+    await flushPromises()
+    expect(wrapper.findComponent(ParentHistoryStub).props()).toMatchObject({
+      operation: 'SWITCH_PORT_INVENTORY', deviceId: '83', addressId: '203', addressRole: 'PRIMARY', autoLoad: true,
+    })
+    opticalRaw.mockResolvedValueOnce(new TextEncoder().encode('verified parent switch Raw'))
+    await wrapper.findAll('[data-testid="native-parent-dependency-raw-read"]')[0]!.trigger('click')
+    await flushPromises()
+    expect(opticalRaw).toHaveBeenCalledWith(scope, '303', 'b'.repeat(64), expect.any(AbortSignal))
+    expect(wrapper.get('[data-testid="native-parent-dependency-raw-preview"]').text()).toContain('verified parent switch Raw')
     expect(platformMocks.startOpticalBatch).not.toHaveBeenCalled()
     // Selecting the same-named unrelated organization by exact identity
     // neither includes the prior station nor infers a shared plan.
