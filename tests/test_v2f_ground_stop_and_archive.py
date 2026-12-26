@@ -246,13 +246,13 @@ def test_formal_ground_start_and_stop_run_through_supervisor_scheduler_worker(le
         return original_submit(task_type, callback, **kwargs)
 
     monkeypatch.setattr(supervisor.task_scheduler, "submit", record_submit)
+    started = client.post(
+        _ROOT + "/start",
+        json={"mode": "STANDARD", "expected_site_id": _SITE},
+    )
+    assert started.status_code == 202, started.text
     supervisor.start()
     try:
-        started = client.post(
-            _ROOT + "/start",
-            json={"mode": "STANDARD", "expected_site_id": _SITE},
-        )
-        assert started.status_code == 202, started.text
         run = _wait(lambda: (
             active if (active := repository.get_active_run()) and active["state"] == "RUNNING" else None
         ))
