@@ -76,9 +76,13 @@ async function configureSsh(addressId: string) {
     if (active()) sshConfigStatus.value=result.status==='accepted' ? '本机凭据配置已确认'
       : result.status==='cancelled' ? '' : '凭据配置未确认；请重新打开配置核对。'
   } catch { if (active()) sshConfigStatus.value='设备连接配置不可用。' }
-  finally { sshConfigBusy.value=false }
+  finally { if (revision === sshConfigRevision) sshConfigBusy.value=false }
 }
-watch([()=>props.expectedSiteId,()=>props.expectedLaunchId,()=>detail.value?.device.device_id],()=>{sshConfigRevision++;sshConfigStatus.value=''}, {flush:'sync'})
+watch([()=>props.expectedSiteId,()=>props.expectedLaunchId,()=>detail.value?.device.device_id],()=>{
+  sshConfigRevision++
+  sshConfigBusy.value=false
+  sshConfigStatus.value=''
+}, {flush:'sync'})
 onBeforeUnmount(()=>sshConfigRevision++)
 const labels: Record<string, string> = { switch: '交换机', ac: '无线控制器 AC', fit_ap: 'FIT-AP', mr: 'MR', other: '其他' }
 const organizationName = (row: InventoryDevice) => row.org_id === null ? '未分组' : names.value.get(String(row.org_id)) ?? '组织待核实'

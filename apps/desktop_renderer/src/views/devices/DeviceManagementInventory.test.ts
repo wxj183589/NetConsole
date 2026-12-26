@@ -829,6 +829,38 @@ describe('mature inventory write authorization', () => {
     expect(wrapper.text()).toContain('本机凭据配置已确认')
     wrapper.unmount()
   })
+  it('keeps the current device SSH action available while a previous device IPC result is pending', async () => {
+    m.runtime.mockReturnValue({hostType:'electron',integerPersistentReadOnly:{siteId:'8',launchId:launch},v2LocalSshConfiguration:true})
+    const second = { ...device, device_id: '9007199254740994', name: 'Second switch' }
+    m.list.mockResolvedValue(page([device, second], null))
+    const original = await m.detail('8', highId)
+    m.detail.mockImplementation(async (_site: string, id: string) => ({ ...original, device: id === highId ? device : second }))
+    const finishes: Array<(value: {status:'accepted'}) => void> = []
+    m.configureSsh.mockReset().mockImplementation(() => new Promise(resolve => { finishes.push(resolve) }))
+    const wrapper = open(); await flushPromises()
+    try {
+      await clickText(wrapper, '详情'); await flushPromises()
+      await clickText(wrapper, 'SSH 配置'); await flushPromises()
+      expect(m.configureSsh).toHaveBeenCalledTimes(1)
+
+      await wrapper.findAll('button').filter(item => item.text() === '详情')[1]!.trigger('click'); await flushPromises()
+      const currentAction = wrapper.findAll('button').find(item => item.text() === 'SSH 配置')!
+      expect(currentAction.attributes('disabled')).toBeUndefined()
+      await currentAction.trigger('click'); await flushPromises()
+      expect(m.configureSsh).toHaveBeenCalledTimes(2)
+      expect(m.configureSsh.mock.lastCall?.[0]).toEqual({deviceId:second.device_id,addressId:'3'})
+
+      finishes[0]!({status:'accepted'}); await flushPromises()
+      expect(wrapper.text()).not.toContain('本机凭据配置已确认')
+      expect(wrapper.findAll('button').find(item => item.text() === 'SSH 配置')?.attributes('disabled')).toBeDefined()
+
+      finishes[1]!({status:'accepted'}); await flushPromises()
+      expect(wrapper.text()).toContain('本机凭据配置已确认')
+    } finally {
+      finishes.forEach(finish => finish({status:'accepted'}))
+      wrapper.unmount()
+    }
+  })
   it.each(['accepted', 'failed', 'rejected'].flatMap(outcome => ['device', 'scope'].map(change => ({outcome, change}))))('ignores a late SSH $outcome result after a $change change and return', async ({outcome, change}) => {
     m.runtime.mockReturnValue({hostType:'electron',integerPersistentReadOnly:{siteId:'8',launchId:launch},v2LocalSshConfiguration:true})
     const second = { ...device, device_id: '9007199254740994' }
