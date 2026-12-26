@@ -169,6 +169,11 @@ def _identity(value: ParentChildIdentity) -> dict[str, object]:
     }
 
 
+def _owner_operation(child_kind: str) -> str:
+    """Return the Tasks operation that owns a journal child kind."""
+    return {"AC_RESOURCES": "AC_FIT_AP_RESOURCES"}.get(child_kind, child_kind)
+
+
 def _child_ref(scope_snapshot_id: str, identity: Mapping[str, object]) -> str:
     return sha256(_HASH_DOMAIN + scope_snapshot_id.encode("ascii") + b":" + _canonical(identity).encode("utf-8")).hexdigest()
 
@@ -475,7 +480,8 @@ def admit_parent_child_attempt(
             "resource_id": resource_id, "scope_target_id": scope_target_id, "target_id": target_id,
         }) != child_ref:
             raise ValueError("persisted child identity differs from its frozen reference")
-        if operation not in _OPERATIONS:
+        owner_operation = _owner_operation(operation)
+        if owner_operation not in _OPERATIONS:
             raise ValueError("child kind is not an admitted collection operation")
         if state not in {"PENDING", "FAILED", "CANCELLED"}:
             raise RuntimeError("child is not eligible for a new exact attempt")
@@ -487,8 +493,8 @@ def admit_parent_child_attempt(
             if prior is None or prior[0] not in _CHILD_TERMINAL:
                 raise ValueError("latest child attempt is missing or nonterminal")
 
-        values = _validate_scope(site, operation, None, source_id, generation_id, target_id, address_id, role)
-        admission = _insert_collection_admission(db, values, operation, role, admitted_stamp)
+        values = _validate_scope(site, owner_operation, None, source_id, generation_id, target_id, address_id, role)
+        admission = _insert_collection_admission(db, values, owner_operation, role, admitted_stamp)
         attempt_number = latest_attempt + 1
         db.execute(
             "INSERT INTO parent_child_attempts(parent_task_id,child_ref,attempt_number,owner_task_id,owner_session_id,source_id,generation_id,state,started_at_ns) "
@@ -681,9 +687,10 @@ def resolve_child_drain(
         ).fetchone()
         if child is None:
             raise ValueError("unresolved drain has no expected child")
-        expected_identity = (attempt[0], attempt[1], site.site_id, child[0], attempt[2], attempt[3], child[1], child[2], child[3])
+        owner_operation = _owner_operation(child[0])
+        expected_identity = (attempt[0], attempt[1], site.site_id, owner_operation, attempt[2], attempt[3], child[1], child[2], child[3])
         if (owner is None or owner[:7] != ("FAILED", "FAILED", None, None, attempt[1], attempt[2], attempt[3])
-                or owner[7:11] != (child[0], child[1], child[2], child[3]) or history is None
+                or owner[7:11] != (owner_operation, child[1], child[2], child[3]) or history is None
                 or type(owner[15]) is not str or not re.fullmatch(r"HOST_CLOSE_UNCONFIRMED;CONFIRMED_[1-9][0-9]{0,18}", owner[15])
                 or history[:9] != expected_identity or history[9:11] != ("FAILED", owner[14])
                 or history[11:] != (owner[2], owner[3], owner[11], owner[12], owner[13])):

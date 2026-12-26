@@ -223,26 +223,31 @@ def admit_collection_task(
     values = _validate_scope(site, operation, session_id, source_id, generation_id, device_id, address_id, role)
     stamp = _positive(time_ns() if admitted_at_ns is None else admitted_at_ns, "admitted_at_ns")
     with _tasks_transaction(site) as db:
-        if values[1] is not None and db.execute("SELECT 1 FROM sessions WHERE session_id=?", (values[1],)).fetchone() is not None:
-            raise ValueError("collection session_id is already bound")
-        task_id = _positive(db.execute("INSERT INTO tasks(state) VALUES ('ADMITTED')").lastrowid, "task_id")
-        if values[1] is None:
-            session_id = _positive(db.execute(
-                "INSERT INTO sessions(task_id,source_id,generation_id) VALUES (?,?,?)",
-                (task_id, values[2], values[3]),
-            ).lastrowid, "session_id")
-        else:
-            session_id = values[1]
-            db.execute(
-                "INSERT INTO sessions(session_id,task_id,source_id,generation_id) VALUES (?,?,?,?)",
-                (session_id, task_id, values[2], values[3]),
-            )
+        admission = _insert_collection_admission(db, values, operation, role, stamp)
+    return admission
+
+
+def _insert_collection_admission(db, values, operation, role, stamp) -> CollectionAdmission:
+    if values[1] is not None and db.execute("SELECT 1 FROM sessions WHERE session_id=?", (values[1],)).fetchone() is not None:
+        raise ValueError("collection session_id is already bound")
+    task_id = _positive(db.execute("INSERT INTO tasks(state) VALUES ('ADMITTED')").lastrowid, "task_id")
+    if values[1] is None:
+        session_id = _positive(db.execute(
+            "INSERT INTO sessions(task_id,source_id,generation_id) VALUES (?,?,?)",
+            (task_id, values[2], values[3]),
+        ).lastrowid, "session_id")
+    else:
+        session_id = values[1]
         db.execute(
-            """INSERT INTO collection_admissions(
-                task_id,session_id,operation,source_id,generation_id,device_id,address_id,role,admitted_at_ns
-            ) VALUES (?,?,?,?,?,?,?,?,?)""",
-            (task_id, session_id, operation, values[2], values[3], values[4], values[5], role, stamp),
+            "INSERT INTO sessions(session_id,task_id,source_id,generation_id) VALUES (?,?,?,?)",
+            (session_id, task_id, values[2], values[3]),
         )
+    db.execute(
+        """INSERT INTO collection_admissions(
+            task_id,session_id,operation,source_id,generation_id,device_id,address_id,role,admitted_at_ns
+        ) VALUES (?,?,?,?,?,?,?,?,?)""",
+        (task_id, session_id, operation, values[2], values[3], values[4], values[5], role, stamp),
+    )
     return CollectionAdmission(values[0], task_id, session_id, operation, values[2], values[3], values[4], values[5], role)
 
 
