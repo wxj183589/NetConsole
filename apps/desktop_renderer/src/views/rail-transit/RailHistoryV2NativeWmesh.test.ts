@@ -132,6 +132,41 @@ it('connects mature Syslog replay and export to the V2 History tab under the ver
   } finally { wrapper.unmount() }
 })
 
+it.each(['outside-window', 'out-of-order'] as const)('refuses imported MR history rows that are %s', async invalidPage => {
+  runtime.binding = binding; setSiteContextMode('v2-product')
+  setActiveSiteContext({ site_id: '41', revision: binding.launchId })
+  const token = { site_id: 41, launch_id: binding.launchId }
+  const device = { device_id: 21, name: 'MR-A', kind: 'mr', org_id: null, retired: false }
+  const address = { address_id: 23, role: 'BACKUP', address: '192.0.2.2' }
+  const from = BigInt(Date.parse('2026-12-22T00:00:00Z')) * 1000000n
+  const to = BigInt(Date.parse('2026-12-22T00:01:00Z')) * 1000000n
+  const makeRow = (taskId: string, observedAt: bigint) => ({ task_id: taskId, session_id: '4', site_id: '41',
+    operation: 'MR_MESH_LINK', source_id: '2', generation_id: '1', device_id: '21', address_id: '23', role: 'BACKUP',
+    observed_at_ns: String(observedAt), outcome: 'OBSERVED', fact_count: 1, raw_receipt_sha256: 'a'.repeat(64),
+    raw_locator: 'machine-transfer/abcdef0123456789-1.raw' })
+  const first = makeRow('101', from + 10n)
+  const second = invalidPage === 'outside-window' ? makeRow('102', to) : makeRow('99', from + 5n)
+  api.mockImplementation(async path => {
+    if (path.startsWith('/api/v2/integer/catalog/devices?')) return { ...token, items: [device], has_more: false, next_cursor: null }
+    if (path.startsWith('/api/v2/integer/catalog/devices/21?')) return { ...token, device, controller_id: null,
+      addresses: { items: [address], has_more: false, next_cursor: null }, ports: { items: [], has_more: false, next_cursor: null } }
+    expect(path).toContain('/api/v2/integer/history-index/mr-mesh-return?')
+    return { ...token, operation: 'MR_MESH_LINK', device_id: '21', address_id: '23', role: 'BACKUP',
+      evidence: 'MACHINE_RETURN_RECONCILED', items: [first, second], next_cursor: null }
+  })
+  const wrapper = shallowMount(GroundArchiveWmeshSwitches, { props: { nativeMode: true, nativeScope: binding, siteId: '41',
+    mrId: '', startTime: '2026-12-22T00:00:00Z', endTime: '2026-12-22T00:01:00Z' } })
+  try {
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { nativeDevice: string; nativeAddress: string }
+    vm.nativeDevice = '21'; await flushPromises(); vm.nativeAddress = '23'; await flushPromises()
+    await wrapper.get('[data-testid="imported-mr-mesh-history"]').trigger('click'); await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('当前局点历史不可读')
+    expect(wrapper.find('[data-testid="native-mr-mesh-history-evidence"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="native-mr-mesh-raw"]').exists()).toBe(false)
+  } finally { wrapper.unmount() }
+})
+
 it('connects existing mature archive evidence inside the original product workspace with no legacy API calls', async () => {
   runtime.binding = binding
   setSiteContextMode('v2-product')

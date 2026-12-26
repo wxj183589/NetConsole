@@ -275,6 +275,24 @@ function validImportedMrMeshHistory(page: unknown, key: NativeWmeshBinding, sele
     return row as unknown as MrArchiveRow
   })
 }
+function validateImportedMrMeshHistoryRows(
+  rows: MrArchiveRow[], from: bigint, to: bigint, cursor: { observed_at_ns: string; task_id: string } | null,
+): void {
+  let previousObserved = cursor ? BigInt(cursor.observed_at_ns) : from
+  let previousTask = cursor ? BigInt(cursor.task_id) : undefined
+  for (const row of rows) {
+    if (!validIntegerId(row.task_id) || !validIntegerId(row.observed_at_ns))
+      throw new Error('回传记录时间或任务身份无效。')
+    const observed = BigInt(row.observed_at_ns)
+    const task = BigInt(row.task_id)
+    if (observed < from || observed >= to
+      || (previousTask !== undefined && (observed < previousObserved || (observed === previousObserved && task <= previousTask)))) {
+      throw new Error('回传记录超出所选时间窗或分页顺序不一致。')
+    }
+    previousObserved = observed
+    previousTask = task
+  }
+}
 function nativeMrMeshCanCollect() {
   const key = props.nativeScope; const selection = meshSelection.value
   return !props.historyOnly && !!key && !!selection && currentBinding(key) && canRequestV2NativeCollection('mr-mesh-link', selection.deviceId, selection.addressId)
@@ -337,6 +355,7 @@ async function readImportedMrMeshHistory(next = false) {
       {afterObservedAtNs:cursor?.observed_at_ns ?? String(from),beforeObservedAtNs:String(to),afterTaskId:cursor?.task_id,signal})
     if (signal.aborted || !currentBinding(key) || meshSelection.value!==selection) return
     const rows=validImportedMrMeshHistory(page,key,selection)
+    validateImportedMrMeshHistoryRows(rows,from,to,cursor)
     if (rows.some(row=>row.outcome!=='OBSERVED' || !row.raw_locator?.startsWith('machine-transfer/') || !row.raw_receipt_sha256)) throw new Error('回传证据不一致。')
     const mark=page.next_cursor
     if (mark!==null && (!/^[1-9][0-9]{0,18}$/.test(mark.task_id) || !/^[1-9][0-9]{0,18}$/.test(mark.observed_at_ns)
