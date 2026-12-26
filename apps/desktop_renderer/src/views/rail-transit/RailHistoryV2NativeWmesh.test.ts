@@ -128,7 +128,7 @@ it('connects mature Syslog replay and export to the V2 History tab under the ver
     await flushPromises()
     const playback = wrapper.findComponent(GroundNativeHistoryPlayback)
     expect(playback.exists()).toBe(true)
-    expect(wrapper.html()).toContain('syslog-only')
+    expect(wrapper.html()).toContain('syslogonly="true"')
   } finally { wrapper.unmount() }
 })
 
@@ -162,7 +162,8 @@ it('opens the mature MR archive History tab through the same read-only native wo
   try{
     await flushPromises()
     expect(wrapper.get('[data-history-tab="mr-archive"]').attributes('data-tab-disabled')).toBe('false')
-    for(const tab of ['mesh','online-mr','syslog'])expect(wrapper.get(`[data-history-tab="${tab}"]`).attributes('data-tab-disabled')).toBe('true')
+    for(const tab of ['mesh','online-mr'])expect(wrapper.get(`[data-history-tab="${tab}"]`).attributes('data-tab-disabled')).toBe('true')
+    expect(wrapper.get('[data-history-tab="syslog"]').attributes('data-tab-disabled')).toBe('false')
     expect(wrapper.findComponent(NativeMrArchiveWorkspace).exists()).toBe(false)
     expect(wrapper.findAllComponents(GroundArchiveWmeshSwitches)).toHaveLength(1)
     await wrapper.get('[data-testid="native-archive-tab"]').trigger('click');await flushPromises()

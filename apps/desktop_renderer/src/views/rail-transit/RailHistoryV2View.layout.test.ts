@@ -72,7 +72,7 @@ describe('history V2 compact workspace layout contract', () => {
 
   it('exposes the mature native Syslog history only in the verified V2 History workspace', () => {
     expect(source).toContain('v-model="nativeHistoryTab"')
-    expect(source).toContain(`:disabled="item.key !== 'ground' && item.key !== 'syslog'"`)
+    expect(source).toContain(`:disabled="item.key !== 'ground' && item.key !== 'mr-archive' && item.key !== 'syslog'"`)
     expect(source).toContain(`<GroundNativeHistoryPlayback v-else-if="item.key === 'syslog' && nativeHistoryTab === 'syslog'" syslog-only />`)
   })
 
