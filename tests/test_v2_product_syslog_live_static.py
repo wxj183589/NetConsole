@@ -78,6 +78,26 @@ def _wait_file(path):
     pytest.fail(f"expected retained proof {path.name} unavailable")
 
 
+def test_native_syslog_binding_fails_closed_when_control_database_read_fails(monkeypatch):
+    def unavailable(*_args):
+        raise sqlite3.DatabaseError("synthetic control database failure")
+
+    monkeypatch.setattr(product, "_read_product_syslog_revision", unavailable)
+
+    assert product.bind_product_syslog_factory(object(), object(), _LAUNCH) is None
+
+
+def test_native_syslog_start_maps_control_database_read_failure_to_unavailable(monkeypatch):
+    def unavailable(*_args):
+        raise sqlite3.DatabaseError("synthetic control database failure")
+
+    monkeypatch.setattr(product, "_read_product_syslog_revision", unavailable)
+    factory = product.ProductSyslogFactory(object(), object(), object())
+
+    with pytest.raises(PermissionError, match="native Syslog revision approval no longer valid"):
+        factory()
+
+
 def _exercise(selection, receipt, config, ids, proof_volume, proof_id):
     run_grant = _stage(selection, receipt, syslog_listener_revision(receipt.site_id, config), ids, proof_volume, proof_id)
     approved, live = host.ProductCollectorApprovalProvider().bind(selection, receipt, _LAUNCH)
