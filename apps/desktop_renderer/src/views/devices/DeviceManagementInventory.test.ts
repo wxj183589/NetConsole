@@ -9,6 +9,7 @@ import { routerKey } from 'vue-router'
 import { ApiRequestError } from '../../api/client'
 
 const m = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), organizations: vi.fn(),
+  renameOrganization: vi.fn(),
   download: vi.fn(), lldp: vi.fn(), lldpStatus: vi.fn(), lldpCollect: vi.fn(), optical: vi.fn(), history: vi.fn(), raw: vi.fn(), nativeCollect: vi.fn(), configureSsh: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(),moveBatch:vi.fn(),retireSelection:vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: m.lldp, getSwitchLldpCollectionStatus: m.lldpStatus, collectSwitchLldp: m.lldpCollect }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: m.optical }))
@@ -19,6 +20,7 @@ vi.mock('../../api/v2CollectionHistory', async importOriginal => ({
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail,moveDeviceOrganizations:m.moveBatch,retireDeviceSelection:m.retireSelection }))
 vi.mock('../../api/v2IntegerCatalog', () => ({
   listIntegerCatalogOrganizations: m.organizations, getIntegerRuntimeReady: m.ready,
+  renameIntegerCatalogOrganization: m.renameOrganization,
   createIntegerCatalogDevice: m.create, updateIntegerCatalogDevice: m.update, retireIntegerCatalogDevice: m.retire,
 }))
 vi.mock('../../platform/runtime', () => ({ downloadBackendResource: m.download, getRuntimeConfig: m.runtime, getPlatformAdapter: () => ({ requestV2NativeCollection: m.nativeCollect, configureV2Ssh: m.configureSsh }) }))
@@ -39,8 +41,8 @@ const page = (items = [device], cursor: string | null = highId) => ({
 const orgPage = { site_id: 8, launch_id: launch, has_more: false, next_cursor: null,
   items: [{ org_id: 1, parent_org_id: null, kind: 'line', name: 'Line' }, { org_id: 2, parent_org_id: 1, kind: 'station', name: 'Station' }] }
 
-function open(copyMenu = false) {
-  return mount(DeviceManagementInventory, { props: params, global: {
+function open(copyMenu = false, organizationRenameEnabled = false) {
+  return mount(DeviceManagementInventory, { props: { ...params, organizationRenameEnabled }, global: {
     provide: { [routerKey]: { push: m.routePush } },
     directives: { loading: () => undefined },
     stubs: {
@@ -76,7 +78,7 @@ describe('mature persistent inventory', () => {
     m.raw.mockReset()
     m.ready.mockReset().mockResolvedValue({ model:'netconsole-v2-integer', schema_version:1, site_id:8, launch_id:launch,
       status:'ready', profile:'persistent-readonly', write_enabled:false })
-    m.create.mockReset(); m.update.mockReset(); m.retire.mockReset(); m.routePush.mockReset().mockResolvedValue(undefined)
+    m.create.mockReset(); m.update.mockReset(); m.retire.mockReset(); m.renameOrganization.mockReset(); m.routePush.mockReset().mockResolvedValue(undefined)
     m.confirm.mockReset().mockResolvedValue(true); m.success.mockReset(); m.warning.mockReset()
     m.list.mockReset().mockResolvedValue(page())
     m.download.mockReset().mockResolvedValue({ status: 'saved' })
@@ -128,6 +130,23 @@ describe('mature persistent inventory', () => {
     m.runtime.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: { siteId: '9', launchId: 'b'.repeat(32) } })
     await clickText(wrapper, '查看所属组织')
     expect(m.routePush).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('renames an organization only with the runtime capability and verifies exact persistent readback', async () => {
+    const renamed = { ...orgPage, items: orgPage.items.map(row => row.org_id === 1 ? { ...row, name: 'Line North' } : row) }
+    m.renameOrganization.mockResolvedValue({ site_id: 8, launch_id: launch, org_id: 1 })
+    m.organizations.mockResolvedValueOnce(orgPage).mockResolvedValueOnce(renamed)
+    const wrapper = open(false, true)
+    await flushPromises()
+    await clickText(wrapper, '管理组织名称')
+    await flushPromises()
+    await wrapper.get('[data-testid="organization-rename-name"]').setValue('Line North')
+    await wrapper.get('[data-testid="organization-rename-save"]').trigger('click')
+    await flushPromises()
+    expect(m.renameOrganization).toHaveBeenCalledExactlyOnceWith('8', orgPage.items[0], 'Line North')
+    expect(m.organizations).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[data-testid="organization-rename-save"]').exists()).toBe(false)
     wrapper.unmount()
   })
 

@@ -23,8 +23,9 @@ import { t } from '../../i18n/runtime'
 import { identity } from './deviceInventoryIdentity'
 import { downloadBackendResource, getRuntimeConfig, getPlatformAdapter } from '../../platform/runtime'
 import { exportDefinition } from '../../platform/exportActionRegistry'
+import { renameIntegerCatalogOrganization } from '../../api/v2IntegerCatalog'
 
-const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string }>()
+const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; organizationRenameEnabled?: boolean }>()
 const inventory = useDeviceInventory(props)
 const consoleError = ref('')
 const consoleMenu: NcDataTableContextMenuItem<InventoryDevice>[] = [{
@@ -89,6 +90,53 @@ const organizationName = (row: InventoryDevice) => row.org_id === null ? '未分
 const writer = useDeviceInventoryWrite(props, () => load(true))
 const { capability, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchCreateAllowed,portCreateAllowed,fitApControllerCreateAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary } = writer
 const { addressListRequired, addressListNotice, editorAddresses } = writer
+const organizationRenameOpen = ref(false)
+const organizationRenameId = ref('')
+const organizationRenameName = ref('')
+const organizationRenameError = ref('')
+const organizationRenameBusy = ref(false)
+const organizationRenameTarget = computed(() => organizations.value.find(row => identity(row.org_id) === organizationRenameId.value))
+watch(organizationRenameId, id => {
+  const target = organizations.value.find(row => identity(row.org_id) === id)
+  organizationRenameName.value = target?.name ?? ''
+  organizationRenameError.value = ''
+})
+function openOrganizationRename() {
+  if (props.organizationRenameEnabled !== true || busy.value || !organizations.value.length) return
+  organizationRenameId.value = organizations.value.find(row => !row.retired)?.org_id.toString() ?? ''
+  organizationRenameError.value = ''
+  organizationRenameOpen.value = true
+}
+async function saveOrganizationRename() {
+  const target = organizationRenameTarget.value
+  const name = organizationRenameName.value.trim()
+  if (props.organizationRenameEnabled !== true || organizationRenameBusy.value || busy.value
+      || !target || target.retired || !name || !currentInventoryScope()) return
+  const site = props.expectedSiteId, launchId = props.expectedLaunchId, id = identity(target.org_id)
+  organizationRenameBusy.value = true
+  organizationRenameError.value = ''
+  try {
+    const result = await renameIntegerCatalogOrganization(site, target, name)
+    if (props.expectedSiteId !== site || props.expectedLaunchId !== launchId) return
+    if (identity(result.site_id) !== site || result.launch_id !== launchId || identity(result.org_id) !== id) {
+      throw new Error(t('devices.inventory.organization_receipt_mismatch', '组织改名回执与当前局点或组织不匹配'))
+    }
+    await loadOrganizations()
+    if (props.expectedSiteId !== site || props.expectedLaunchId !== launchId) return
+    const readback = organizations.value.find(row => identity(row.org_id) === id)
+    if (!readback || readback.name !== name || readback.kind !== target.kind
+        || identity(readback.parent_org_id) !== identity(target.parent_org_id)) {
+      throw new Error(t('devices.inventory.organization_readback_mismatch', '组织名称读回与目标不一致，请刷新后核对'))
+    }
+    organizationRenameOpen.value = false
+    organizationRenameId.value = ''
+    await load(true)
+  } catch (cause) {
+    if (props.expectedSiteId === site && props.expectedLaunchId === launchId) {
+      organizationRenameError.value = cause instanceof Error ? cause.message : t('devices.inventory.organization_rename_failed', '组织改名未确认')
+    }
+  } finally { organizationRenameBusy.value = false }
+}
 // Keep user-selected immutable identity snapshots across ordinary keyset pages
 // and filters, never across an owner/launch switch. Only current-page events
 // may add or remove current-page rows.
@@ -433,6 +481,7 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
             <el-button data-testid="inventory-create" type="primary" :icon="Plus" :disabled="!capability.create || busy" @click="openCreate(group)">新建设备</el-button>
             <el-button :icon="Refresh" :loading="loading" @click="refresh">刷新</el-button>
             <el-button data-testid="inventory-batch-import" :disabled="!batchCreateAllowed||busy" @click="importOpen=true">导入</el-button>
+            <el-button v-if="organizationRenameEnabled" data-testid="inventory-organization-manage" :disabled="busy||loading||!organizations.length" @click="openOrganizationRename">{{ t('devices.inventory.organization_manage', '管理组织名称') }}</el-button>
             <el-button :loading="exportBusy" :disabled="exportBusy || busy || loading || !loaded || !!error || !rows.length"
               :title="t('devices.inventory.csv_help', '导出当前筛选范围的只读档案，包含全部管理地址。不是四列 Excel 导入模板，也不是完整备份。')"
               @click="exportInventory()">{{ t('devices.inventory.csv_export', '导出 CSV') }}</el-button>
@@ -571,6 +620,20 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
         </ContextPanel>
       </div>
     </div>
+    <el-dialog v-model="organizationRenameOpen" :title="t('devices.inventory.organization_manage', '管理组织名称')" width="min(560px, 92vw)" :close-on-click-modal="!organizationRenameBusy" :close-on-press-escape="!organizationRenameBusy">
+      <el-form label-width="90px" :disabled="organizationRenameBusy">
+        <el-form-item :label="t('devices.inventory.organization_select', '组织')"><el-select v-model="organizationRenameId" data-testid="organization-rename-id" :placeholder="t('devices.inventory.organization_select', '选择组织')">
+          <el-option v-for="organization in organizations" :key="identity(organization.org_id)" :value="identity(organization.org_id)"
+            :label="organization.name + ' · ' + organization.kind + ' · ' + identity(organization.org_id)" :disabled="organization.retired" />
+        </el-select></el-form-item>
+        <el-form-item :label="t('devices.inventory.organization_name', '名称')"><el-input v-model="organizationRenameName" data-testid="organization-rename-name" maxlength="255" /></el-form-item>
+      </el-form>
+      <el-alert v-if="organizationRenameError" :title="organizationRenameError" type="error" :closable="false" />
+      <template #footer>
+        <el-button :disabled="organizationRenameBusy" @click="organizationRenameOpen=false">取消</el-button>
+        <el-button data-testid="organization-rename-save" type="primary" :loading="organizationRenameBusy" :disabled="organizationRenameBusy||!organizationRenameName.trim()||!organizationRenameId" @click="saveOrganizationRename">{{ t('devices.inventory.organization_save_name', '保存名称') }}</el-button>
+      </template>
+    </el-dialog>
     <el-dialog v-model="visible" :title="mode === 'create' ? '新建设备' : '编辑设备'"
       width="min(1120px, 96vw)" top="4vh" :close-on-click-modal="!busy" :close-on-press-escape="!busy" :show-close="!busy">
       <el-alert v-if="state" :title="state" type="warning" show-icon :closable="false" />

@@ -18,7 +18,7 @@ vi.mock('../../api/v2IntegerCatalog', () => ({ getIntegerRuntimeReady: mocks.get
 vi.mock('./DeviceManagementView.vue', () => ({ __esModule: true, default: { __isTeleport: false, template: '<div data-testid="legacy-devices" />' } }))
 vi.mock('./V2IntegerDeviceManagementView.vue', () => ({ default: { template: '<div data-testid="integer-devices" />' } }))
 
-vi.mock('./DeviceManagementInventory.vue', () => ({ default: { template: '<div data-testid="mature-inventory" />' } }))
+vi.mock('./DeviceManagementInventory.vue', () => ({ default: { props: ['organizationRenameEnabled'], template: '<div data-testid="mature-inventory" :data-organization-rename-enabled="organizationRenameEnabled" />' } }))
 
 import RouteView from './DeviceManagementRouteView.vue'
 
@@ -68,6 +68,21 @@ describe('Device Management TEST routing', () => {
     expect(wrapper.find('[data-testid="legacy-devices"]').exists()).toBe(false)
     wrapper.unmount()
     window.history.replaceState({}, '', '/network/devices')
+  })
+
+  it('passes the backend organization rename capability to the formal product inventory', async () => {
+    mocks.getRuntimeConfig.mockReturnValue({
+      hostType: 'electron', apiBaseUrl: 'http://127.0.0.1:8001',
+      integerPersistentReadOnly: { siteId: '41', launchId: 'b'.repeat(32) },
+    })
+    mocks.getIntegerRuntimeReady.mockResolvedValue({
+      model: 'netconsole-v2-integer', schema_version: 1, status: 'ready', site_id: '41', launch_id: 'b'.repeat(32),
+      write_enabled: true, organization_rename_enabled: true,
+    })
+    const wrapper = mount(RouteView, { global: { stubs: { 'el-alert': true, 'el-skeleton': true } } })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="mature-inventory"]').attributes('data-organization-rename-enabled')).toBe('true')
+    wrapper.unmount()
   })
 
   it('does not let a URL marker grant V2 Product mode', async () => {
