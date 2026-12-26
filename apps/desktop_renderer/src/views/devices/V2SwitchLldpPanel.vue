@@ -10,6 +10,7 @@ import { collectSwitchLldp, getSwitchLldpCollectionStatus, getSwitchLldpPage } f
 import type { SwitchLldpCollectionResult, SwitchLldpPage, SwitchLldpScope } from '../../api/v2SwitchLldpScope'
 import type { V2SwitchBatchResult } from '../../api/v2SwitchBatch'
 import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
+import NativeSwitchOpticalHistory from '../rail-transit/NativeSwitchOpticalHistory.vue'
 import { getRuntimeConfig, getPlatformAdapter } from '../../platform/runtime'
 import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 
@@ -40,6 +41,7 @@ const ordinaryFailed = ref(false)
 let recoveryGeneration = 0
 
 const portPage = ref<SwitchPortInventoryPage>()
+const opticalHistoryInterface = ref('')
 const lastPortPage = ref<SwitchPortInventoryPage>()
 const portCompared = ref(false)
 const portChanges = ref<{
@@ -104,6 +106,7 @@ function reset() {
   recoveryMessage.value = ''
   ordinaryFailed.value = false
   portPage.value = undefined
+  opticalHistoryInterface.value = ''
   portState.value = 'idle'
   portError.value = ''
   portCollectionGeneration += 1
@@ -180,6 +183,7 @@ async function readPortInventory() {
     portChanges.value = portCompared.value && previous ? comparePortSnapshots(previous, result) : []
     lastPortPage.value = result.status === 'observed' ? result : undefined
     portPage.value = result
+    if (!result.items.some(item => item.interface_name === opticalHistoryInterface.value)) opticalHistoryInterface.value = ''
     portState.value = 'ready'
     if (portReadback.value) {
       const previous = portReadback.value.previous
@@ -605,9 +609,15 @@ onUnmounted(reset)
             <span v-if="row.neighbor_sysname"> · LLDP {{ row.neighbor_sysname }}</span>
             <span v-if="row.rx_power != null && row.rx_power !== ''"> · Rx {{ row.rx_power }}</span>
             <span v-if="row.tx_power != null && row.tx_power !== ''"> · Tx {{ row.tx_power }}</span>
+            <button type="button" :aria-label="`${row.interface_name} 收光历史`"
+              :aria-pressed="opticalHistoryInterface === row.interface_name"
+              @click="opticalHistoryInterface = opticalHistoryInterface === row.interface_name ? '' : row.interface_name">收光历史</button>
           </li>
         </ul>
         <p v-else role="status">已验证：0 个端口。</p>
+        <NativeSwitchOpticalHistory v-if="opticalHistoryInterface"
+          :site-id="props.siteId" :launch-id="props.launchId" :device-id="props.deviceId"
+          :address-id="addressId" :interface-name="opticalHistoryInterface" />
       </template>
       <p v-else role="status">尚未读取交换机端口 Current。</p>
     </section>

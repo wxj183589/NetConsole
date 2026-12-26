@@ -373,6 +373,39 @@ it('reads the formal SWITCH_PORT_INVENTORY Current snapshot and exposes its unif
   wrapper.unmount()
 })
 
+it('opens exact port optical History and clears its selection when the management address or device changes', async () => {
+  mocks.getSwitchLldpPage.mockResolvedValue(absent)
+  mocks.getSwitchPortInventory.mockImplementation(async scope => ({
+    site_id: scope.siteId, launch_id: scope.launchId, device_id: scope.deviceId, address_id: scope.addressId,
+    status: 'observed', observed_at_ns: '9007199254740997', evidence: 'b'.repeat(64),
+    items: [{ interface_name: 'GigabitEthernet1/0/1', link_status: 'UP' }],
+  }))
+  const wrapper = mount(Panel, { props: { ...props, addresses: [...props.addresses,
+    { address_id: 13, role: 'BACKUP', address: '192.0.2.13' }] }, global: { stubs: {
+    NativeSwitchOpticalHistory: {
+      name: 'NativeSwitchOpticalHistory',
+      props: ['siteId', 'launchId', 'deviceId', 'addressId', 'interfaceName'],
+      template: '<div data-testid="port-optical-history" />',
+    },
+  } } })
+  await wrapper.get('select').setValue('12')
+  await flushPromises()
+  expect(wrapper.find('[data-testid="port-optical-history"]').exists()).toBe(false)
+  await wrapper.get('[aria-label="GigabitEthernet1/0/1 收光历史"]').trigger('click')
+  expect(wrapper.findComponent({ name: 'NativeSwitchOpticalHistory' }).props()).toEqual({
+    siteId: props.siteId, launchId: props.launchId, deviceId: 9, addressId: '12', interfaceName: 'GigabitEthernet1/0/1',
+  })
+  await wrapper.get('select').setValue('13')
+  await flushPromises()
+  expect(wrapper.find('[data-testid="port-optical-history"]').exists()).toBe(false)
+  await wrapper.get('[aria-label="GigabitEthernet1/0/1 收光历史"]').trigger('click')
+  expect(wrapper.findComponent({ name: 'NativeSwitchOpticalHistory' }).props('addressId')).toBe('13')
+  await wrapper.setProps({ deviceId: 15 })
+  await flushPromises()
+  expect(wrapper.find('[data-testid="port-optical-history"]').exists()).toBe(false)
+  wrapper.unmount()
+})
+
 it('refreshes Current and mounts auto-loading History after a successful batch target', async () => {
   mocks.getSwitchLldpPage.mockResolvedValue(absent)
   mocks.getSwitchPortInventory.mockResolvedValue({
