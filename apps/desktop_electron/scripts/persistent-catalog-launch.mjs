@@ -866,7 +866,8 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     const line = JSON.stringify({ command:'start-ac-resource-batch', request_id:requestId, site_id:siteId, launch_id:launchId, targets }) + '\n'
     if (line.length > 256 * 1024) return 'failed'
     return runtimePrivateAction(line,'ac-resource-batch-start',requestId,15000,msg => {
-      return msg.status === 'accepted' ? Object.freeze({status:'accepted',batchId:requestId}) : msg.status
+      return msg.status === 'accepted' || msg.status === 'unconfirmed'
+        ? Object.freeze({status:msg.status,batchId:requestId}) : msg.status
     })
   }
   async function prepareRuntimeSftpDirectory(handle,directory,name) {

@@ -71,7 +71,7 @@ type ProductOwnedPersistentCatalog = OwnedPersistentCatalog & {
   readonly switchPortInventoryCredentialScope?: NonNullable<OwnedPersistentCatalog['switchCredentialScope']>
   readonly provideSwitchPortInventoryCredential?: NonNullable<OwnedPersistentCatalog['provideSwitchCredential']>
   readonly collectSwitchPortInventory?: NonNullable<OwnedPersistentCatalog['collectSwitchLldp']>
-  readonly startAcResourceBatch?: (targets: readonly V2AcResourceBatchTarget[]) => Promise<{status:'accepted';batchId:string} | 'failed' | 'cancelled' | 'unconfirmed'>
+  readonly startAcResourceBatch?: (targets: readonly V2AcResourceBatchTarget[]) => Promise<{status:'accepted' | 'unconfirmed';batchId:string} | 'failed' | 'cancelled'>
 }
 
 function validateNativeCollectionRequest(value: unknown): ProductNativeCollectionRequest {
@@ -1136,7 +1136,7 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
       if (typeof result !== 'string') {
         acResourceBatchFenced=true
         void monitorAcResourceBatchFence(result.batchId)
-      } else if (result==='unconfirmed') acResourceBatchFenced=true
+      }
       return typeof result === 'string' ? {status:result} : result
     })()
     collectionBatchPending.add('ac-resource')
