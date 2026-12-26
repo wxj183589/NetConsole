@@ -358,7 +358,7 @@ it('reads the formal SWITCH_PORT_INVENTORY Current snapshot and exposes its unif
   mocks.getSwitchPortInventory.mockResolvedValue({
     site_id: props.siteId, launch_id: props.launchId, device_id: 9, address_id: 12,
     status: 'observed', observed_at_ns: '9007199254740997', evidence: 'b'.repeat(64),
-    items: [{ interface_name: 'GigabitEthernet1/0/1', link_status: 'UP', neighbor_sysname: 'Trackside-A', rx_power: '-2.10' }],
+    items: [{ interface_name: 'GigabitEthernet1/0/1', link_status: 'UP', neighbor_sysname: 'Trackside-A', rx_power: '-2.10', tx_power: '-1.80' }],
   })
   const wrapper = mount(Panel, { props })
   await wrapper.get('select').setValue('12')
@@ -368,6 +368,7 @@ it('reads the formal SWITCH_PORT_INVENTORY Current snapshot and exposes its unif
   }, expect.any(AbortSignal))
   expect(wrapper.get('[aria-label="SWITCH_PORT_INVENTORY 当前端口"]').text()).toContain('GigabitEthernet1/0/1')
   expect(wrapper.text()).toContain('Trackside-A')
+  expect(wrapper.get('[aria-label="SWITCH_PORT_INVENTORY 当前端口"]').text()).toContain('Tx -1.80')
   expect(wrapper.findAll('[aria-label="SWITCH_PORT_INVENTORY 统一采集历史"]').length).toBe(1)
   wrapper.unmount()
 })
