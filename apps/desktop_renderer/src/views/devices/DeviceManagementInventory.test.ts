@@ -8,7 +8,7 @@ import { organizationTree } from './useDeviceInventory'
 import { routerKey } from 'vue-router'
 import { ApiRequestError } from '../../api/client'
 
-const m = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), organizations: vi.fn(),
+const m = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), organizations: vi.fn(), renameOrganization: vi.fn(),
   download: vi.fn(), lldp: vi.fn(), lldpStatus: vi.fn(), lldpCollect: vi.fn(), optical: vi.fn(), history: vi.fn(), rawEvidence: vi.fn(), nativeCollect: vi.fn(), configureSsh: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(),moveBatch:vi.fn(),retireSelection:vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: m.lldp, getSwitchLldpCollectionStatus: m.lldpStatus, collectSwitchLldp: m.lldpCollect }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: m.optical }))
@@ -76,7 +76,7 @@ describe('mature persistent inventory', () => {
     m.rawEvidence.mockReset()
     m.ready.mockReset().mockResolvedValue({ model:'netconsole-v2-integer', schema_version:1, site_id:8, launch_id:launch,
       status:'ready', profile:'persistent-readonly', write_enabled:false })
-    m.create.mockReset(); m.update.mockReset(); m.retire.mockReset(); m.routePush.mockReset().mockResolvedValue(undefined)
+    m.create.mockReset(); m.update.mockReset(); m.retire.mockReset(); m.renameOrganization.mockReset(); m.routePush.mockReset().mockResolvedValue(undefined)
     m.confirm.mockReset().mockResolvedValue(true); m.success.mockReset(); m.warning.mockReset()
     m.list.mockReset().mockResolvedValue(page())
     m.download.mockReset().mockResolvedValue({ status: 'saved' })
@@ -131,6 +131,24 @@ describe('mature persistent inventory', () => {
     wrapper.unmount()
   })
 
+  it('renames an organization only with the runtime capability and verifies exact persistent readback', async () => {
+    const renamed = { ...orgPage, items: orgPage.items.map(row => row.org_id === 1 ? { ...row, name: 'Line North' } : row) }
+    m.renameOrganization.mockResolvedValue({ site_id: 8, launch_id: launch, org_id: 1 })
+    m.organizations.mockResolvedValueOnce(orgPage).mockResolvedValueOnce(renamed)
+    const wrapper = open(false, true)
+    await flushPromises()
+    await clickText(wrapper, '管理组织名称')
+    await flushPromises()
+    await wrapper.get('[data-testid="organization-rename-name"]').setValue('Line North')
+    await wrapper.get('[data-testid="organization-rename-save"]').trigger('click')
+    await flushPromises()
+    expect(m.renameOrganization).toHaveBeenCalledExactlyOnceWith('8', '1', {
+      name: 'Line North', expected_name: 'Line', expected_kind: 'line', expected_parent_id: null,
+    })
+    expect(m.organizations).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[data-testid="organization-rename-save"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
   it('ignores stale A response after scope changes to B and back', async () => {
     let resolveA: (value: ReturnType<typeof page>) => void = () => undefined
     m.list.mockImplementationOnce(() => new Promise(resolve => { resolveA = resolve }))
@@ -754,7 +772,7 @@ describe('mature inventory write authorization', () => {
     m.ready.mockReset().mockResolvedValue(ready)
     m.list.mockReset().mockResolvedValue(page())
     m.organizations.mockReset().mockResolvedValue(orgPage)
-    m.create.mockReset(); m.update.mockReset(); m.retire.mockReset(); m.routePush.mockReset().mockResolvedValue(undefined)
+    m.create.mockReset(); m.update.mockReset(); m.retire.mockReset(); m.renameOrganization.mockReset(); m.routePush.mockReset().mockResolvedValue(undefined)
     m.confirm.mockReset().mockResolvedValue(true); m.success.mockReset(); m.warning.mockReset()
     m.detail.mockReset().mockResolvedValue({ site_id:8, launch_id:launch, device,
       controller_id:null, controller_name:null,
