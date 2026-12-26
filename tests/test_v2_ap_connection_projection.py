@@ -48,6 +48,25 @@ def test_projects_verified_reported_link_event_without_ap_identity_inference():
             original=(payload + b"tampered", (41, 42)), bound=bound, current_role="BACKUP",
         )
 
+@pytest.mark.parametrize(("event_type", "peer_mac", "previous_peer_mac", "old_missing"), [
+    ("MESH_LINKUP", "0000-0000-0000", None, None),
+    ("MESH_LINKDOWN", "00:00:00:00:00:00", None, None),
+    ("MESH_ACTIVELINK_SWITCH", "0200-0000-0003", "0000.0000.0000", False),
+])
+def test_zero_mac_endpoint_keeps_report_evidence_without_confirming_transition(event_type, peer_mac, previous_peer_mac, old_missing):
+    payload, row, bound, _event, _digest, _receipt = _evidence()
+    event = SyslogRadioEvent(
+        "PARSED", "WMESH", event_type, peer_mac=peer_mac,
+        previous_peer_mac=previous_peer_mac, old_active_link_missing=old_missing,
+    )
+    item = project_verified_syslog_ap_connection(
+        site_id=8, row=row, event=event, origin="NATIVE_CAPTURE",
+        original=(payload, (41, 42)), bound=bound, current_role="BACKUP",
+    )
+    assert item is not None
+    assert item["reported_event_type"] == event_type
+    assert item["event_kind"] is None
+    assert item["evidence_state"] == "PARTIAL"
 
 @pytest.mark.parametrize(("payload", "event_type", "kind", "state"), [
     (b"APMGR/6/APMGR_AP_ONLINE: AP platform-ap-01 went online. State changed to Run.",
