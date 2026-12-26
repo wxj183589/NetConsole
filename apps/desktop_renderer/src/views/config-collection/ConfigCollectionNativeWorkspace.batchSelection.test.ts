@@ -175,3 +175,33 @@ it.each(['initial status missing', 'start result missing'])('requires a verified
     expect(m.start).toHaveBeenCalledTimes(submitted + 1)
   } finally { wrapper.unmount() }
 })
+
+it('does not let a late start result from a returned site clear the newer batch submission state', async () => {
+  const { wrapper, button } = open()
+  let finishOld!: (value: {status:'cancelled'}) => void
+  let finishCurrent!: (value: {status:'cancelled'}) => void
+  m.start.mockReset()
+    .mockReturnValueOnce(new Promise(resolve => { finishOld = resolve }))
+    .mockReturnValueOnce(new Promise(resolve => { finishCurrent = resolve }))
+  try {
+    await flushPromises()
+    await button('Synthetic switch 1').trigger('click'); await flushPromises()
+    await button('将当前设备地址加入批次').trigger('click'); await flushPromises()
+    await button('批量只读采集（1）').trigger('click'); await flushPromises()
+    expect(m.start).toHaveBeenCalledTimes(1)
+
+    setActiveSiteContext({site_id:'9',display_name:'另一个局点',revision:launch}); await flushPromises()
+    setActiveSiteContext({site_id:site,display_name:'批量测试局点',revision:launch}); await flushPromises()
+    await button('Synthetic switch 1').trigger('click'); await flushPromises()
+    await button('将当前设备地址加入批次').trigger('click'); await flushPromises()
+    await button('批量只读采集（1）').trigger('click'); await flushPromises()
+    expect(m.start).toHaveBeenCalledTimes(2)
+    expect(button('批量只读采集（1）').attributes('disabled')).toBeDefined()
+
+    finishOld({status:'cancelled'}); await flushPromises()
+    expect(button('批量只读采集（1）').attributes('disabled')).toBeDefined()
+    expect(m.start).toHaveBeenCalledTimes(2)
+  } finally {
+    finishOld?.({status:'cancelled'}); finishCurrent?.({status:'cancelled'}); wrapper.unmount()
+  }
+})

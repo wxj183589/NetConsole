@@ -86,6 +86,7 @@ const groupStatusVerified=ref(false)
 const groupStatusError=ref('')
 const groupBusy=computed(()=>groupPending.value||['preflight','running','drain_unconfirmed'].includes(group.value?.status??''))
 let groupRequest:AbortController|undefined,groupTimer:ReturnType<typeof setTimeout>|undefined
+let groupSubmissionGeneration=0
 function addGroupTarget(){
   const t=target(),row=addresses.value.find(a=>String(a.address_id)===t?.addressId)
   if(!t||!row||groupBusy.value||groupTargets.value.length>=64||groupTargets.value.some(a=>a.device_id===t.deviceId&&a.address_id===t.addressId))return
@@ -121,6 +122,7 @@ function removeGroupTarget(index:number){
   cancelGroupPreview();groupTargets.value.splice(index,1)
 }
 function resetGroup(){
+  groupSubmissionGeneration++
   clearBatchTask()
   groupRequest?.abort();batchTaskRequest?.abort();cancelGroupPreview();clearTimeout(groupTimer);groupSelection.value=[];groupTargets.value=[];group.value=undefined;groupPending.value=false;groupStatusVerified.value=false;groupStatusError.value='';batchTaskEvidence.value=undefined;batchTaskError.value=''
 }
@@ -161,16 +163,18 @@ async function viewBatchTask(item:ConfigBatchItem){
 async function startGroup(){
   const scope=context(),start=getPlatformAdapter().startV2ConfigBatch
   if(!scope||!batchAvailable.value||!start||!groupTargets.value.length||busy.value||groupBusy.value||previewBusy.value||!groupStatusVerified.value)return
+  const submission=++groupSubmissionGeneration
+  const current=()=>submission===groupSubmissionGeneration&&scopeSame(scope)
   const selected=groupTargets.value.map(({name,...t})=>t)
   clearBatchTask()
   groupPending.value=true
   try{
     const result=await start(selected)
-    if(!scopeSame(scope))return
+    if(!current())return
     if(result.status==='accepted')await refreshGroup(result.batchId)
     else if(result.status!=='cancelled'){error.value='批量采集未确认启动，请刷新状态';await refreshGroup()}
-  }catch{if(scopeSame(scope)){error.value='配置批次未确认启动';await refreshGroup()}}
-  finally{if(scopeSame(scope))groupPending.value=false}
+  }catch{if(current()){error.value='配置批次未确认启动';await refreshGroup()}}
+  finally{if(current())groupPending.value=false}
 }
 const batchStateLabel:Record<string,string>={waiting:'待预检',ready:'预检通过',queued:'排队',preparing:'准备',running:'采集中',observed:'运行与保存配置已保存',raw_only:'仅原始响应',failed:'失败',cancelled:'已取消',not_submitted:'未提交',blocked:'地址或凭据缺失',prepare_unconfirmed:'准备未确认',drain_unconfirmed:'排空未确认'}
 const ready=computed(()=>{const v=target();return !!v&&!groupBusy.value&&canRequestV2NativeCollection('config-snapshot',v.deviceId,v.addressId)})
