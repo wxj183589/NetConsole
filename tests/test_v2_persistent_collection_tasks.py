@@ -71,6 +71,31 @@ def test_collection_session_cannot_be_reused(collection_site):
         admit_collection_task(view, **kwargs)
 
 
+@pytest.mark.parametrize("missing", [
+    "raw_receipt_sha256", "raw_file_id", "receipt_file_id", "raw_locator",
+])
+def test_collection_terminal_rejects_partial_raw_binding_without_changing_tasks_or_history(collection_site, missing):
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    admission = admit_collection_task(
+        view, operation="SWITCH_LLDP", session_id=None, source_id=2, generation_id=3,
+        device_id=4, address_id=5, role="PRIMARY", admitted_at_ns=20,
+    )
+    transition_collection_task(view, admission, expected="ADMITTED", state="RUNNING")
+    raw_binding = {
+        "raw_receipt_sha256": "a" * 64, "raw_file_id": "b" * 32,
+        "receipt_file_id": "c" * 32, "raw_locator": "switch_lldp/session-1/1.raw",
+    }
+    raw_binding[missing] = None
+    with pytest.raises(ValueError, match="Raw binding must include"):
+        finish_collection_task(
+            view, admission, outcome="OBSERVED", fact_count=1, observed_at_ns=21, **raw_binding,
+        )
+
+    restarted = _ReadOnlySite(collection_site.directory, 1, Event())
+    assert read_collection_task(restarted, admission.task_id).state == "RUNNING"
+    assert read_collection_history(restarted, operation="SWITCH_LLDP", device_id=4, address_id=5) == ()
+
+
 @pytest.mark.parametrize(("column", "changed"), [("source_id", 8), ("generation_id", 9)])
 def test_exact_task_status_rejects_session_owner_identity_drift(collection_site, column, changed):
     view = _ReadOnlySite(collection_site.directory, 1, Event())
