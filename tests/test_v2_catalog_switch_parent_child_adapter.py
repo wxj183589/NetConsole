@@ -157,13 +157,21 @@ def test_cancel_after_reaping_requires_exact_terminal_persisted_evidence(monkeyp
     )
     assert adapter.cancel_parent_child(101, 102) is False
 
-    terminal = ParentChildEvidence(101, 102, "SWITCH_LLDP", 3, 4, 21, 31, "PRIMARY", "OBSERVED", 1, "d" * 64, ())
-    monkeypatch.setattr(adapter, "read_parent_child", lambda task, session: terminal)
-    assert adapter.cancel_parent_child(101, 102) is True
+    def terminal_evidence(outcome):
+        return ParentChildEvidence(
+            101, 102, "SWITCH_LLDP", 3, 4, 21, 31, "PRIMARY", outcome,
+            0 if outcome == "OBSERVED" else None,
+            "d" * 64 if outcome in {"OBSERVED", "RAW_ONLY"} else None, (),
+        )
+
+    for outcome in ("OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED"):
+        terminal = terminal_evidence(outcome)
+        monkeypatch.setattr(
+            adapter, "read_parent_child", lambda task, session, terminal=terminal: terminal,
+        )
+        assert adapter.cancel_parent_child(101, 102) is True
     monkeypatch.setattr(adapter, "read_parent_child", lambda task, session: (_ for _ in ()).throw(PermissionError("scope unavailable")))
     assert adapter.cancel_parent_child(101, 102) is False
-
-
 def test_parent_adapter_prunes_only_terminal_bindings_at_bounded_capacity():
     from netconsole.backend.v2_catalog_switch_parent_child_adapter import _MAX_RETAINED_BINDINGS
 
