@@ -1109,6 +1109,31 @@ def open_v2_persistent_catalog(
         install_persistent_switch_ports_route(app, site, launch_id, owner=switch_port_owner, scheduler=collection_scheduler,
                                               runtime_owner=runtime_switch_ports, runtime=runtime_admission,
                                               child_service=switch_collection_service if runtime_switch_ports is not None else None)
+        if (runtime_admission is not None and switch_collection_service is not None
+                and all(owner is not None for owner in (
+                    runtime_optical, runtime_ac_resources, runtime_switch_lldp, runtime_switch_ports,
+                ))):
+            from netconsole.backend.v2_catalog_ac_fit_ap_parent_child_adapter import CatalogAcFitApParentChildAdapter
+            from netconsole.backend.v2_catalog_switch_parent_child_adapter import CatalogSwitchParentChildAdapter
+            from netconsole.backend.v2_product_trackside_optical_parent import TracksideOpticalChildKind
+            from netconsole.backend.v2_product_trackside_optical_parent_route import install_persistent_trackside_optical_parent_route
+
+            install_persistent_trackside_optical_parent_route(
+                app, site, launch_id, runtime=runtime_admission, adapters={
+                    TracksideOpticalChildKind.AC_RESOURCES: CatalogAcFitApParentChildAdapter(
+                        runtime_ac_resources, "AC_RESOURCES",
+                    ),
+                    TracksideOpticalChildKind.FIT_AP_OPTICAL: CatalogAcFitApParentChildAdapter(
+                        runtime_optical, "FIT_AP_OPTICAL",
+                    ),
+                    TracksideOpticalChildKind.SWITCH_PORT_INVENTORY: CatalogSwitchParentChildAdapter(
+                        switch_collection_service,
+                    ),
+                    TracksideOpticalChildKind.SWITCH_LLDP: CatalogSwitchParentChildAdapter(
+                        switch_collection_service,
+                    ),
+                },
+            )
         install_persistent_mr_mesh_collect_route(app, site, launch_id, owner=mr_mesh_owner, scheduler=collection_scheduler, runtime_owner=runtime_mr)
         install_persistent_mr_switch_history_collect_route(app, site, launch_id, scheduler=collection_scheduler, runtime_owner=runtime_mr_switch)
         install_persistent_ac_mesh_collect_route(app, site, launch_id, owner=ac_mesh_owner, scheduler=collection_scheduler, runtime_owner=runtime_ac)
