@@ -96,6 +96,7 @@ vi.mock('../../stores/tasks', () => ({ useTaskStore: () => mocks.taskStore }))
 import AcManagementView from './AcManagementView.vue'
 import WirelessWorkbenchView from './WirelessWorkbenchView.vue'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
+import NativeApConnectionEvidence from '../rail-transit/NativeApConnectionEvidence.vue'
 import { clearSiteContext, setActiveSiteContext, setSiteContextMode, markSiteContextSwitching } from '../../stores/siteContext'
 import { resetRendererFeaturesForTest, setRendererFeaturesForTest } from '../../features'
 
@@ -1423,6 +1424,10 @@ it.each(['unchanged', 'address', 'return', 'new observation'] as const)('keeps A
     await vi.dynamicImportSettled(); await flushPromises()
     await button(ac.name).trigger('click'); await flushPromises()
     await button('AC 详情').trigger('click'); await flushPromises()
+    await button('查询近 24 小时 AP 连接事件').trigger('click'); await flushPromises()
+    expect(wrapper.findComponent(NativeApConnectionEvidence).props('target')).toMatchObject({
+      siteId: scope.siteId, launchId: scope.launchId, deviceId: '21', addressId: '31', role: 'PRIMARY',
+    })
     const exportButton = () => button('导出本次完整采集快照 Excel')
     await exportButton().trigger('click'); await flushPromises()
     expect(mocks.download).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
@@ -1434,6 +1439,7 @@ it.each(['unchanged', 'address', 'return', 'new observation'] as const)('keeps A
     if (transition === 'address' || transition === 'return') {
       const address = wrapper.get('select[data-native-select="选择 AC 资源管理地址"]')
       await address.setValue('32'); await flushPromises()
+      expect(wrapper.findComponent(NativeApConnectionEvidence).exists()).toBe(false)
       if (transition === 'return') { await address.setValue('31'); await flushPromises() }
       expect(mocks.getNativeAcResourceCurrent).toHaveBeenLastCalledWith(
         expect.objectContaining({ addressId: transition === 'return' ? 31 : 32 }), expect.any(AbortSignal),
