@@ -172,6 +172,14 @@ def test_export_rejects_inconsistent_task(site, change):
         _build(site, read_task=lambda *args: replace(read_collection_task(*args), **change))
 
 
+def test_export_rejects_task_raw_receipt_digest_mismatch(site):
+    _seed(site, "HEARTBEAT")
+    with closing(sqlite3.connect(site.directory / "tasks.sqlite3")) as db, db:
+        db.execute("UPDATE collection_admissions SET raw_receipt_sha256=?", ("d" * 64,))
+    with pytest.raises(ValueError, match="Tasks/Facts 状态不一致"):
+        _build(site)
+
+
 def test_export_rejects_raw_only_even_if_facts_are_present(site):
     _seed(site, "HEARTBEAT")
     with closing(sqlite3.connect(site.directory / "history.sqlite3")) as db, db:
@@ -227,6 +235,11 @@ def test_formal_catalog_export_route_requires_committed_facts(site, monkeypatch)
         scoped = client.get(endpoint, params={**request, "collection_id": str(first.session_id)}, headers=headers)
         assert scoped.status_code == 409 and "content-disposition" not in scoped.headers
         assert "运行筛选" in scoped.json()["detail"]
+        with closing(sqlite3.connect(site.directory / "tasks.sqlite3")) as db, db:
+            db.execute("UPDATE collection_admissions SET raw_receipt_sha256=?", ("d" * 64,))
+        mismatch = client.get(endpoint, params=request, headers=headers)
+        assert mismatch.status_code == 409
+        assert "content-disposition" not in mismatch.headers
         with closing(sqlite3.connect(site.directory / "history.sqlite3")) as db, db:
             db.execute("DELETE FROM heartbeat_facts")
         rejected = client.get(endpoint, params=request, headers=headers)
@@ -303,7 +316,7 @@ def test_enrolled_mesh_export_reconciles_history_tasks_facts_and_raw(monkeypatch
         1, bound.fact_count, bound.raw_receipt_sha256, bound.raw_file_id, bound.receipt_file_id,
         bound.raw_locator,
     )
-    task = CollectionTaskStatus(101, 202, "MR_MESH_LINK", "COMPLETED", "OBSERVED", 1, received)
+    task = CollectionTaskStatus(101, 202, "MR_MESH_LINK", "COMPLETED", "OBSERVED", 1, received, bound.raw_receipt_sha256)
     site = SimpleNamespace(site_id=19, active=lambda: True)
     root = object()
     runtime = object.__new__(ProductRuntimeAdmission)
