@@ -78,9 +78,11 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
     transaction. Caller must hold native writer exclusion and recheck it before
     commit. A cold verification failure is not resolved by automatic restore.
     """
-    if capability not in {"CONFIG_SNAPSHOT_SCHEMA_V1", "MR_SWITCH_HISTORY_SCHEMA_V1"}:
+    if capability not in {"CONFIG_SNAPSHOT_SCHEMA_V1", "MR_SWITCH_HISTORY_SCHEMA_V1",
+                          "QUICK_PING_HISTORY_SCHEMA_V1"}:
         raise ValueError("unknown stopped collection capability")
     switch = capability == "MR_SWITCH_HISTORY_SCHEMA_V1"
+    quick_ping = capability == "QUICK_PING_HISTORY_SCHEMA_V1"
     if (type(site) is not _ReadOnlySite or not site.active() or site.runtime_shared
             or not {"tasks", "history"} <= set(site.domains) or not callable(recheck_stopped)):
         raise PermissionError("stopped configuration schema maintenance required")
@@ -115,14 +117,22 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
                 _integrity(db, schema)
             # The switch-history capability extends the verified configuration
             # collector contract or the immediately preceding native contract.
-            preconfig = db.execute("SELECT sql FROM main.sqlite_schema WHERE name='collection_admissions'").fetchone()
-            preconfig = preconfig is not None and _norm(preconfig[0]) == _norm(f._PRE_CONFIG_ADMISSION_DDL)
-            if not switch and not preconfig:
+            prior_admission_row = db.execute("SELECT sql FROM main.sqlite_schema WHERE name='collection_admissions'").fetchone()
+            prior_admission_sql = None if prior_admission_row is None else _norm(prior_admission_row[0])
+            preconfig = prior_admission_sql == _norm(f._PRE_CONFIG_ADMISSION_DDL)
+            prior_mr_switch = prior_admission_sql == _norm(f._MR_SWITCH_HISTORY_ADMISSION_DDL)
+            if not switch and not quick_ping and not preconfig:
                 raise ValueError("configuration schema already present or not eligible")
-            prior_admission = f._PRE_CONFIG_ADMISSION_DDL if preconfig else f._COLLECTION_ADMISSION_DDL
-            prior_history = f._PRE_CONFIG_HISTORY_DDL if preconfig else f._COLLECTION_HISTORY_INDEX_DDL
-            new_admission = f._MR_SWITCH_HISTORY_ADMISSION_DDL if switch else f._COLLECTION_ADMISSION_DDL
-            new_history = f._MR_SWITCH_HISTORY_INDEX_DDL if switch else f._COLLECTION_HISTORY_INDEX_DDL
+            prior_admission = (f._PRE_CONFIG_ADMISSION_DDL if preconfig else
+                               f._MR_SWITCH_HISTORY_ADMISSION_DDL if prior_mr_switch else f._COLLECTION_ADMISSION_DDL)
+            prior_history = (f._PRE_CONFIG_HISTORY_DDL if preconfig else
+                             f._MR_SWITCH_HISTORY_INDEX_DDL if prior_mr_switch else f._COLLECTION_HISTORY_INDEX_DDL)
+            new_admission = (f._MR_SWITCH_HISTORY_ADMISSION_DDL if switch else
+                             f._MR_SWITCH_QUICK_PING_ADMISSION_DDL if quick_ping and prior_mr_switch else
+                             f._QUICK_PING_ADMISSION_DDL if quick_ping else f._COLLECTION_ADMISSION_DDL)
+            new_history = (f._MR_SWITCH_HISTORY_INDEX_DDL if switch else
+                           f._MR_SWITCH_QUICK_PING_HISTORY_INDEX_DDL if quick_ping and prior_mr_switch else
+                           f._QUICK_PING_HISTORY_INDEX_DDL if quick_ping else f._COLLECTION_HISTORY_INDEX_DDL)
             if not preconfig:
                 f._verify_exact_table(db,"config_snapshot_facts",f._CONFIG_SNAPSHOT_FACTS_DDL,
                                       "existing configuration Facts",schema="history_db")
@@ -156,6 +166,8 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
                 f._verify_exact_table(db, "config_snapshot_facts", f._CONFIG_SNAPSHOT_FACTS_DDL, "configuration Facts")
     if switch:
         require_mr_switch_history_schema(site)
+    if quick_ping:
+        require_quick_ping_history_schema(site)
 
 
 def require_config_snapshot_schema(site):
@@ -169,7 +181,10 @@ def require_config_snapshot_schema(site):
         ):
             with closing(site._open(domain)) as db:
                 extended = (f._MR_SWITCH_HISTORY_ADMISSION_DDL if domain == "tasks" else f._MR_SWITCH_HISTORY_INDEX_DDL)
-                selected = f._collection_contract(db, "main", table, ddl, ddl, extended)
+                quick_ping = (f._QUICK_PING_ADMISSION_DDL if domain == "tasks" else f._QUICK_PING_HISTORY_INDEX_DDL)
+                mr_quick_ping = (f._MR_SWITCH_QUICK_PING_ADMISSION_DDL if domain == "tasks"
+                                 else f._MR_SWITCH_QUICK_PING_HISTORY_INDEX_DDL)
+                selected = f._collection_contract(db, "main", table, ddl, ddl, extended, quick_ping, mr_quick_ping)
                 f._verify_exact_table(db, table, selected, "configuration collection requires stopped schema upgrade")
                 if domain == "history":
                     f._verify_exact_table(db, "config_snapshot_facts", f._CONFIG_SNAPSHOT_FACTS_DDL,
@@ -185,9 +200,27 @@ def require_mr_switch_history_schema(site):
             ("history","collection_history_index",f._MR_SWITCH_HISTORY_INDEX_DDL),
         ):
             with closing(site._open(domain)) as db:
-                f._verify_exact_table(db,table,ddl,"MR switch-history requires stopped schema upgrade")
+                extended = f._MR_SWITCH_QUICK_PING_ADMISSION_DDL if domain == "tasks" else f._MR_SWITCH_QUICK_PING_HISTORY_INDEX_DDL
+                selected = f._collection_contract(db,"main",table,ddl,ddl,extended)
+                f._verify_exact_table(db,table,selected,"MR switch-history requires stopped schema upgrade")
                 if domain=="history":
                     f._verify_exact_table(db,"mr_mesh_switch_history_facts",f._MR_SWITCH_HISTORY_FACTS_DDL,"MR switch-history Facts")
                     row=db.execute("SELECT sql FROM sqlite_schema WHERE type='index' AND name='mr_mesh_switch_history_range'").fetchone()
                     if not row or _norm(row[0])!=_norm(f._MR_SWITCH_HISTORY_RANGE_DDL):
                         raise ValueError("MR switch-history range index absent")
+
+
+def require_quick_ping_history_schema(site):
+    """Require the separately approved shared Quick Ping Tasks/History contract."""
+    require_config_snapshot_schema(site)
+    with site.transaction_guard():
+        for domain, table, standard, extended in (
+            ("tasks","collection_admissions",f._QUICK_PING_ADMISSION_DDL,
+             f._MR_SWITCH_QUICK_PING_ADMISSION_DDL),
+            ("history","collection_history_index",f._QUICK_PING_HISTORY_INDEX_DDL,
+             f._MR_SWITCH_QUICK_PING_HISTORY_INDEX_DDL),
+        ):
+            with closing(site._open(domain)) as db:
+                row=db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?",(table,)).fetchone()
+                if row is None or _norm(row[0]) not in {_norm(standard),_norm(extended)}:
+                    raise ValueError("Quick Ping History requires stopped schema upgrade")

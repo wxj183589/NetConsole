@@ -65,6 +65,24 @@ can optionally supply `limit` (1–3) or `after_probe_sequence` (0–2, exclusiv
 the response then includes `has_more` and the numeric `next_cursor` (or null).
 Each page verifies all committed Facts for the exact run before slicing, so
 paging never hides tampering in a row outside the requested page.
+
+Completed Quick Ping tasks also appear in the shared persistent Tasks page. The
+page joins the dedicated Quick Ping admission to the common task/session
+identity and projects only a bounded committed Facts summary. It reports the
+probe count and first/last receive times when all three probe Facts and their
+completion evidence agree. Missing or inconsistent Facts are reported as
+unavailable. The shared History index records task outcome and Facts count,
+while Raw receipt and locator fields remain empty because one Quick Ping run
+owns multiple probe receipts. The existing exact-run Quick Ping reader remains
+responsible for its three probe results and completion witness.
+
+Existing enrolled sites expose the shared Tasks/History capability only when
+their closed schema can be verified as a supported prior contract. A local
+operator selects the explicit “启用Quick Ping 统一历史（一次性数据库升级）”
+Main action and chooses a separate backup parent. The child must close cleanly
+before the external site backup and atomic schema upgrade are accepted. New
+sites start with the current shared schema. This upgrade does not admit a task,
+start Quick Ping, or copy the complete data root.
 A local Windows operator can preview the exact completed scope with
 `python -m netconsole.backend.v2_product_quick_ping_history_approve --preview-history`,
 then run `--stage-history` and type `STAGE HISTORY`. This cold-verifies the

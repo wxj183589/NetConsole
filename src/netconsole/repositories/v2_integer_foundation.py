@@ -204,6 +204,22 @@ _MR_SWITCH_HISTORY_ADMISSION_DDL = _COLLECTION_ADMISSION_DDL.replace(
 _MR_SWITCH_HISTORY_INDEX_DDL = _COLLECTION_HISTORY_INDEX_DDL.replace(
     "'CONFIG_SNAPSHOT'))", "'CONFIG_SNAPSHOT','MR_MESH_SWITCH_HISTORY'))",
 )
+# Quick Ping keeps its dedicated admission, Facts, and completion-proof tables.
+# The shared task/index rows provide one cross-collector history identity while
+# their Raw fields remain NULL because each run has three independently bound
+# receipts rather than one collection Raw file.
+_QUICK_PING_ADMISSION_DDL = _COLLECTION_ADMISSION_DDL.replace(
+    "'CONFIG_SNAPSHOT'))", "'CONFIG_SNAPSHOT','QUICK_PING'))",
+)
+_QUICK_PING_HISTORY_INDEX_DDL = _COLLECTION_HISTORY_INDEX_DDL.replace(
+    "'CONFIG_SNAPSHOT'))", "'CONFIG_SNAPSHOT','QUICK_PING'))",
+)
+_MR_SWITCH_QUICK_PING_ADMISSION_DDL = _MR_SWITCH_HISTORY_ADMISSION_DDL.replace(
+    "'MR_MESH_SWITCH_HISTORY'))", "'MR_MESH_SWITCH_HISTORY','QUICK_PING'))",
+)
+_MR_SWITCH_QUICK_PING_HISTORY_INDEX_DDL = _MR_SWITCH_HISTORY_INDEX_DDL.replace(
+    "'MR_MESH_SWITCH_HISTORY'))", "'MR_MESH_SWITCH_HISTORY','QUICK_PING'))",
+)
 _MR_SWITCH_HISTORY_FACTS_DDL = """CREATE TABLE mr_mesh_switch_history_facts (
     session_id INTEGER NOT NULL CHECK(session_id > 0),
     sequence INTEGER NOT NULL CHECK(sequence > 0),
@@ -345,11 +361,12 @@ def _verify_exact_table(
         raise ValueError(f"{label} schema cannot contain triggers")
 
 
-def _collection_contract(connection, schema, table, previous, current, extended):
+def _collection_contract(connection, schema, table, previous, current, *extended):
     row = connection.execute(
         f"SELECT sql FROM {schema}.sqlite_schema WHERE type='table' AND name=?", (table,),
     ).fetchone()
-    return next((ddl for ddl in (previous, current, extended) if row and " ".join(row[0].split()) == " ".join(ddl.split())), current)
+    return next((ddl for ddl in (previous, current, *extended)
+                 if row and " ".join(row[0].split()) == " ".join(ddl.split())), current)
 
 
 def _verify_collection_schema(connection: sqlite3.Connection, domain: str, *, schema: str = "main") -> None:
@@ -357,12 +374,12 @@ def _verify_collection_schema(connection: sqlite3.Connection, domain: str, *, sc
         raise ValueError("unsupported SQLite schema name")
     if domain == "tasks":
         _verify_exact_table(
-            connection, "collection_admissions", _collection_contract(connection, schema, "collection_admissions", _PRE_CONFIG_ADMISSION_DDL, _COLLECTION_ADMISSION_DDL, _MR_SWITCH_HISTORY_ADMISSION_DDL),
+            connection, "collection_admissions", _collection_contract(connection, schema, "collection_admissions", _PRE_CONFIG_ADMISSION_DDL, _COLLECTION_ADMISSION_DDL, _MR_SWITCH_HISTORY_ADMISSION_DDL, _QUICK_PING_ADMISSION_DDL, _MR_SWITCH_QUICK_PING_ADMISSION_DDL),
             "Tasks collection admission", schema=schema,
         )
     elif domain == "history":
         _verify_exact_table(
-            connection, "collection_history_index", _collection_contract(connection, schema, "collection_history_index", _PRE_CONFIG_HISTORY_DDL, _COLLECTION_HISTORY_INDEX_DDL, _MR_SWITCH_HISTORY_INDEX_DDL),
+            connection, "collection_history_index", _collection_contract(connection, schema, "collection_history_index", _PRE_CONFIG_HISTORY_DDL, _COLLECTION_HISTORY_INDEX_DDL, _MR_SWITCH_HISTORY_INDEX_DDL, _QUICK_PING_HISTORY_INDEX_DDL, _MR_SWITCH_QUICK_PING_HISTORY_INDEX_DDL),
             "History collection index", schema=schema,
         )
         row = connection.execute(
@@ -741,7 +758,7 @@ _STORES = {
             state TEXT NOT NULL
         ) STRICT;
     """ + _COLLECTION_SESSIONS_DDL + ";" + """
-        """ + _COLLECTION_ADMISSION_DDL + ";" + _PARENT_TASK_JOURNAL_DDL + ";"
+        """ + _QUICK_PING_ADMISSION_DDL + ";" + _PARENT_TASK_JOURNAL_DDL + ";"
         + _PARENT_CHILD_JOURNAL_DDL + ";" + _PARENT_CHILD_ATTEMPT_DDL + """
     """,
     "history": """
@@ -771,7 +788,7 @@ _STORES = {
             PRIMARY KEY(session_id, receipt_sequence),
             UNIQUE(session_id, probe_sequence)
         ) STRICT;
-        """ + _COLLECTION_HISTORY_INDEX_DDL + ";" + _COLLECTION_HISTORY_LOOKUP_DDL + ";" + _COLLECTION_HISTORY_RAW_LOCATOR_DDL + ";" + _CONFIG_SNAPSHOT_FACTS_DDL + """
+        """ + _QUICK_PING_HISTORY_INDEX_DDL + ";" + _COLLECTION_HISTORY_LOOKUP_DDL + ";" + _COLLECTION_HISTORY_RAW_LOCATOR_DDL + ";" + _CONFIG_SNAPSHOT_FACTS_DDL + """
     """,
 }
 # Provisioned by the isolated TEST initializer only, never the persistent
@@ -1915,7 +1932,9 @@ def _build_integer_site(
             raise ValueError("Heartbeat TEST History requires the canonical isolated integer site")
     for domain, schema in _STORES.items():
         if include_formal_mr_switch_history:
-            schema = schema.replace(_COLLECTION_ADMISSION_DDL, _MR_SWITCH_HISTORY_ADMISSION_DDL).replace(_COLLECTION_HISTORY_INDEX_DDL, _MR_SWITCH_HISTORY_INDEX_DDL)
+            schema = schema.replace(_QUICK_PING_ADMISSION_DDL, _MR_SWITCH_QUICK_PING_ADMISSION_DDL).replace(
+                _QUICK_PING_HISTORY_INDEX_DDL, _MR_SWITCH_QUICK_PING_HISTORY_INDEX_DDL,
+            )
         location = folder / f"{domain}.sqlite3"
         with closing(sqlite3.connect(location)) as connection, connection:
             connection.execute("PRAGMA foreign_keys=ON")

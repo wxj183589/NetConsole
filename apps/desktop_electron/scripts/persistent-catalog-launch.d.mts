@@ -160,6 +160,7 @@ export interface OwnedPersistentCatalog {
     target:string;run():Promise<'upgraded'|'rolled_back'|'failed'|'unconfirmed'>
   }>>
   readonly prepareMrSwitchHistorySchemaUpgrade?: OwnedPersistentCatalog["prepareConfigSchemaUpgrade"]
+  readonly prepareQuickPingHistorySchemaUpgrade?: OwnedPersistentCatalog["prepareConfigSchemaUpgrade"]
   readonly configSchemaUpgradeConfirmed?: boolean
   readonly fitApCredentialScope?: FitApCredentialScope
   readonly provideFitApCredential?: (credentials: FitApCredentials) => Promise<'accepted' | 'failed' | 'unconfirmed'>

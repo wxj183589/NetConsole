@@ -1,4 +1,3 @@
-from pathlib import Path
 from threading import Event
 import shutil
 import sqlite3
@@ -8,7 +7,9 @@ import pytest
 from netconsole.repositories import v2_integer_foundation as f
 from netconsole.repositories.v2_config_snapshot_schema import upgrade_stopped_config_schema, require_config_snapshot_schema
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
-from netconsole.repositories.v2_persistent_collection_tasks import admit_collection_task, finish_collection_task
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    admit_collection_task, finish_collection_task, transition_collection_task,
+)
 
 
 @pytest.fixture
@@ -31,7 +32,8 @@ def prior(tmp_path):
     finish_collection_task(view, a, outcome="FAILED", error_code="synthetic", observed_at_ns=21)
     backup = tmp_path / "backup"
     backup.mkdir()
-    for p in site.iterdir(): shutil.copyfile(p, backup / p.name)
+    for p in site.iterdir():
+        shutil.copyfile(p, backup / p.name)
     return view, backup, a
 
 
@@ -79,13 +81,66 @@ def test_switch_upgrade_from_already_configured_native_preserves_exact_prior(pri
     upgrade_stopped_config_schema(view,backup_root=backup,recheck_stopped=lambda: True)
     second=tmp_path/"config-backup"
     second.mkdir()
-    for p in view.directory.iterdir():shutil.copyfile(p,second/p.name)
+    for p in view.directory.iterdir():
+        shutil.copyfile(p,second/p.name)
     upgrade_stopped_config_schema(view,backup_root=second,recheck_stopped=lambda: True,capability="MR_SWITCH_HISTORY_SCHEMA_V1")
     require_mr_switch_history_schema(view)
     require_config_snapshot_schema(view)
     with sqlite3.connect(view.directory/"history.sqlite3") as db,sqlite3.connect(second/"history.sqlite3") as saved:
         for table in ("config_snapshot_facts","collection_history_index"):
             assert db.execute(f"SELECT * FROM {table}").fetchall()==saved.execute(f"SELECT * FROM {table}").fetchall()
+
+
+def test_quick_ping_upgrade_adds_shared_contract_without_raw_identity(prior, tmp_path):
+    from netconsole.repositories.v2_config_snapshot_schema import require_quick_ping_history_schema
+
+    view, backup, _ = prior
+    upgrade_stopped_config_schema(view, backup_root=backup, recheck_stopped=lambda: True)
+    second = tmp_path / "config-backup"
+    second.mkdir()
+    for path in view.directory.iterdir():
+        shutil.copyfile(path, second / path.name)
+    upgrade_stopped_config_schema(
+        view, backup_root=second, recheck_stopped=lambda: True,
+        capability="QUICK_PING_HISTORY_SCHEMA_V1",
+    )
+    require_quick_ping_history_schema(view)
+    admission = admit_collection_task(
+        view, operation="QUICK_PING", session_id=None, source_id=1, generation_id=1,
+        device_id=1, address_id=1, role="PRIMARY", admitted_at_ns=30,
+    )
+    transition_collection_task(view, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+    finish_collection_task(view, admission, outcome="OBSERVED", fact_count=3, observed_at_ns=31)
+    with sqlite3.connect(view.directory / "history.sqlite3") as db:
+        assert db.execute(
+            "SELECT operation,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator"
+            " FROM collection_history_index WHERE task_id=?", (admission.task_id,),
+        ).fetchone() == ("QUICK_PING", "OBSERVED", 3, None, None, None, None)
+
+
+def test_quick_ping_upgrade_preserves_existing_mr_switch_extension(prior, tmp_path):
+    from netconsole.repositories.v2_config_snapshot_schema import require_quick_ping_history_schema
+
+    view, backup, _ = prior
+    upgrade_stopped_config_schema(view, backup_root=backup, recheck_stopped=lambda: True)
+    second = tmp_path / "config-backup"
+    second.mkdir()
+    for path in view.directory.iterdir():
+        shutil.copyfile(path, second / path.name)
+    upgrade_stopped_config_schema(
+        view, backup_root=second, recheck_stopped=lambda: True, capability="MR_SWITCH_HISTORY_SCHEMA_V1",
+    )
+    third = tmp_path / "switch-backup"
+    third.mkdir()
+    for path in view.directory.iterdir():
+        shutil.copyfile(path, third / path.name)
+    upgrade_stopped_config_schema(
+        view, backup_root=third, recheck_stopped=lambda: True,
+        capability="QUICK_PING_HISTORY_SCHEMA_V1",
+    )
+    require_quick_ping_history_schema(view)
+    from netconsole.repositories.v2_config_snapshot_schema import require_mr_switch_history_schema
+    require_mr_switch_history_schema(view)
 
 
 def test_config_history_reaches_older_pages_with_tied_timestamps_and_exact_target(prior):

@@ -410,6 +410,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let selectedStoppedCopy=false
   let configSchemaUpgrade = false
   let mrSwitchHistorySchemaUpgrade = false
+  let quickPingHistorySchemaUpgrade = false
   let configUpgradeRequest
   let importSiteId
   let importPreview
@@ -579,12 +580,14 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     }})
   }
   async function prepareConfigSchemaUpgrade(backupParent, capability='CONFIG_SNAPSHOT_SCHEMA_V1') {
-    if (!(capability==='MR_SWITCH_HISTORY_SCHEMA_V1'?mrSwitchHistorySchemaUpgrade:capability==='CONFIG_SNAPSHOT_SCHEMA_V1'&&configSchemaUpgrade) || copyReadonly || !isAbsolute(backupParent) || backupParent.includes('\0')
+    if (!(capability==='MR_SWITCH_HISTORY_SCHEMA_V1'?mrSwitchHistorySchemaUpgrade:
+          capability==='QUICK_PING_HISTORY_SCHEMA_V1'?quickPingHistorySchemaUpgrade:
+          capability==='CONFIG_SNAPSHOT_SCHEMA_V1'&&configSchemaUpgrade) || copyReadonly || !isAbsolute(backupParent) || backupParent.includes('\0')
         || backupParent.length > 2048) return 'failed'
     const prepareId = randomBytes(16).toString('hex')
     const prepared = await runtimePrivateAction(JSON.stringify({
       command:'prepare-config-schema-upgrade',request_id:prepareId,site_id:siteId,launch_id:launchId,backup_parent:backupParent,
-      ...(capability==='MR_SWITCH_HISTORY_SCHEMA_V1'?{capability}:{}),
+      ...(capability==='CONFIG_SNAPSHOT_SCHEMA_V1'?{}:{capability}),
     })+'\n','config-schema-prepare',prepareId,15000,msg=>{
       if (msg.status!=='prepared') return 'failed'
       if (typeof msg.target!=='string'||!isAbsolute(msg.target)||msg.target.includes('\0')||msg.target.length>2048)
@@ -1101,7 +1104,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
           if (copyReadonly) {
             if (msg.stopped_copy_readonly !== true || msg.launch_id !== requestedLaunchId
                 || msg.copy_reader_scope !== undefined || msg.export_directory !== undefined
-                || msg.trackside_ap_export !== undefined || msg.stopped_site_copy_target !== undefined || msg.selected_stopped_copy !== undefined || msg.config_schema_upgrade !== undefined || msg.mr_switch_history_schema_upgrade !== undefined
+                || msg.trackside_ap_export !== undefined || msg.stopped_site_copy_target !== undefined || msg.selected_stopped_copy !== undefined || msg.config_schema_upgrade !== undefined || msg.mr_switch_history_schema_upgrade !== undefined || msg.quick_ping_history_schema_upgrade !== undefined
                  || msg.import_site_id !== undefined || msg.import_preview !== undefined || msg.fit_ap_credential_scope !== undefined
                  || msg.switch_lldp_credential_scope !== undefined
                  || msg.switch_port_inventory_credential_scope !== undefined
@@ -1181,6 +1184,10 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             if (msg.mr_switch_history_schema_upgrade !== undefined) {
               if(surface!=='product'||msg.mr_switch_history_schema_upgrade!==true||copyReadonly) throw new Error('Invalid MR switch history upgrade capability')
               mrSwitchHistorySchemaUpgrade=true
+            }
+            if (msg.quick_ping_history_schema_upgrade !== undefined) {
+              if(surface!=='product'||msg.quick_ping_history_schema_upgrade!==true||copyReadonly) throw new Error('Invalid Quick Ping history upgrade capability')
+              quickPingHistorySchemaUpgrade=true
             }
             if (msg.fit_ap_credential_scope !== undefined) {
               if (surface !== 'product') throw new Error('Unexpected optical credential scope')
@@ -1467,7 +1474,8 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             ...(selectedStoppedCopy ? {prepareSelectedStoppedCopy,previewSelectedCopyReader,prepareCopyRecovery} : {}),
             ...(configSchemaUpgrade ? {prepareConfigSchemaUpgrade} : {}),
             ...(mrSwitchHistorySchemaUpgrade ? {prepareMrSwitchHistorySchemaUpgrade:parent=>prepareConfigSchemaUpgrade(parent,'MR_SWITCH_HISTORY_SCHEMA_V1')} : {}),
-            get configSchemaUpgradeConfirmed() {return (configSchemaUpgrade||mrSwitchHistorySchemaUpgrade)&&configUpgradeRequest?.status==='upgraded'&&childExited&&childExitClean&&closedEvent&&!protocolFailure},
+            ...(quickPingHistorySchemaUpgrade ? {prepareQuickPingHistorySchemaUpgrade:parent=>prepareConfigSchemaUpgrade(parent,'QUICK_PING_HISTORY_SCHEMA_V1')} : {}),
+            get configSchemaUpgradeConfirmed() {return (configSchemaUpgrade||mrSwitchHistorySchemaUpgrade||quickPingHistorySchemaUpgrade)&&configUpgradeRequest?.status==='upgraded'&&childExited&&childExitClean&&closedEvent&&!protocolFailure},
 
 
             ...(importSiteId && importPreview ? { importSiteId, importPreview, importStaticSnapshot } : {}),

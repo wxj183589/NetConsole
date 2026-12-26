@@ -5,6 +5,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from ipaddress import ip_address
 import sqlite3
+from time import time_ns
 
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import _verify_formal_quick_ping_schema
@@ -144,6 +145,22 @@ def _admit_many_under_held_pins(
                 "INSERT INTO quick_ping_admissions VALUES (?,?,?,?,?)",
                 (request.admission_id, session_id, request.device_id, request.address_id, request.role),
             )
+            # Older V2 sites retain their dedicated Quick Ping lifecycle until
+            # the explicit stopped-site History capability is approved. New or
+            # upgraded sites also bind this same task into shared collection
+            # Tasks atomically with its dedicated admission.
+            from netconsole.repositories.v2_integer_foundation import _QUICK_PING_ADMISSION_DDL
+            row = db.execute(
+                "SELECT sql FROM sqlite_schema WHERE type='table' AND name='collection_admissions'",
+            ).fetchone()
+            if row is not None and " ".join(row[0].split()) == " ".join(_QUICK_PING_ADMISSION_DDL.split()):
+                db.execute(
+                    """INSERT INTO collection_admissions(
+                        task_id,session_id,operation,source_id,generation_id,device_id,address_id,role,admitted_at_ns
+                    ) VALUES (?,?,'QUICK_PING',?,?,?,?,?,?)""",
+                    (task_id,session_id,request.source_id,request.generation_id,request.device_id,
+                     request.address_id,request.role,require_id(time_ns())),
+                )
             admitted.append(AdmittedQuickPing(site.site_id, request.admission_id, task_id, session_id))
     return tuple(admitted)
 

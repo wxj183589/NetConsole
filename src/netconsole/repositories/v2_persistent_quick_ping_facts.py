@@ -7,13 +7,14 @@ from hashlib import sha256
 import json
 import re
 import sqlite3
+from time import time_ns
 
 from netconsole.repositories.v2_integer_foundation import (
     _verify_formal_quick_ping_schema, _verify_exact_table, _QUICK_PING_COMPLETION_EVIDENCE_DDL,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 from netconsole.repositories.v2_persistent_quick_ping_admission import (
-    AdmittedQuickPing, ClaimedQuickPingDispatch, QuickPingAdmission, _admission_transaction, _exact_task_state, _require_task_site,
+    AdmittedQuickPing, ClaimedQuickPingDispatch, QuickPingAdmission, _exact_task_state, _require_task_site,
 )
 
 
@@ -267,14 +268,51 @@ def _mark_quick_ping_complete(site, claim: ClaimedQuickPingDispatch) -> None:
 
 
 def _mark_exact_quick_ping_complete(site, admitted: AdmittedQuickPing, request: QuickPingAdmission) -> None:
-    # Last commit only. Recheck the complete durable scope in the same write
-    # transaction; the earlier Raw check cannot authorize a changed task.
+    # Last commit only. Recheck dedicated admission, proof, and the optional
+    # shared task/index binding in one Tasks+History transaction. The shared
+    # row deliberately carries no single-Raw locator for this three-receipt run.
     _require_task_site(site, request, admitted)
-    with _admission_transaction(site) as db:
-        if _exact_task_state(db, request, admitted) != "DISPATCH_CLAIMED" or db.execute(
-            "UPDATE tasks SET state='COMPLETED' WHERE task_id=? AND state='DISPATCH_CLAIMED'", (admitted.task_id,),
-        ).rowcount != 1:
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        CollectionAdmission, _commit_collection_finish, _tasks_history_transaction,
+    )
+    with _tasks_history_transaction(site) as db:
+        if _exact_task_state(db, request, admitted) != "DISPATCH_CLAIMED":
             raise ValueError("Quick Ping terminal state or scope changed")
+        shared = db.execute(
+            "SELECT task_id,session_id,operation,source_id,generation_id,device_id,address_id,role"
+            " FROM collection_admissions WHERE task_id=?", (admitted.task_id,),
+        ).fetchone()
+        if shared is None:
+            if db.execute(
+                "UPDATE tasks SET state='COMPLETED' WHERE task_id=? AND state='DISPATCH_CLAIMED'",
+                (admitted.task_id,),
+            ).rowcount != 1:
+                raise ValueError("Quick Ping terminal task state changed")
+            return
+        expected = (admitted.task_id, admitted.session_id, "QUICK_PING", request.source_id,
+                    request.generation_id, request.device_id, request.address_id, request.role)
+        if shared != expected:
+            raise ValueError("Quick Ping shared collection admission differs")
+        proof = db.execute(
+            "SELECT task_id,launch_id,facts_sha256,proof_sha256,proof FROM history_db.quick_ping_completion_evidence"
+            " WHERE session_id=?", (admitted.session_id,),
+        ).fetchone()
+        facts = db.execute(
+            "SELECT count(*) FROM history_db.quick_ping_facts WHERE session_id=? AND task_id=?",
+            (admitted.session_id, admitted.task_id),
+        ).fetchone()
+        if proof is None or proof[0] != admitted.task_id or facts != (3,):
+            raise ValueError("Quick Ping completion proof or Facts are unavailable")
+        collection = CollectionAdmission(
+            site.site_id, admitted.task_id, admitted.session_id, "QUICK_PING", request.source_id,
+            request.generation_id, request.device_id, request.address_id, request.role,
+        )
+        _commit_collection_finish(
+            db, site, collection, outcome="OBSERVED", fact_count=3, raw_receipt_sha256=None,
+            raw_file_id=None, receipt_file_id=None, raw_locator=None, error_code=None,
+            completed=time_ns(), state="COMPLETED", facts=(), config_raw_sha256=None,
+            advance_task_state=True,
+        )
 
 
 def _quick_ping_recovery_candidates(site, *, source_id, generation_id, current_launch_id, before_session_id, limit):

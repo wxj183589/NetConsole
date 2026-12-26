@@ -1413,9 +1413,9 @@ input.on('line',line=>{
    res.setHeader('Cache-Control','no-store')
    res.end(JSON.stringify({model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',site_id:'8',launch_id:initial.launch_id}))
   })
-  server.listen(0,'127.0.0.1',()=>emit({event:'listening',port:server.address().port,site_id:'8',site_choices:['8'],requested_launch_id:initial.launch_id,launch_id:initial.launch_id,mr_switch_history_schema_upgrade:true}))
+  server.listen(0,'127.0.0.1',()=>emit({event:'listening',port:server.address().port,site_id:'8',site_choices:['8'],requested_launch_id:initial.launch_id,launch_id:initial.launch_id,mr_switch_history_schema_upgrade:true,quick_ping_history_schema_upgrade:true}))
  }else if(msg.command==='prepare-config-schema-upgrade'){
-   if(msg.site_id==='8'&&msg.launch_id===initial.launch_id&&msg.backup_parent===process.cwd()&&msg.capability==='MR_SWITCH_HISTORY_SCHEMA_V1'){
+   if(msg.site_id==='8'&&msg.launch_id===initial.launch_id&&msg.backup_parent===process.cwd()&&['MR_SWITCH_HISTORY_SCHEMA_V1','QUICK_PING_HISTORY_SCHEMA_V1'].includes(msg.capability)){
       prepare=msg.request_id
       emit({event:'config-schema-prepare',request_id:msg.request_id,status:'prepared',target:msg.backup_parent+'/new-backup'})
    }else emit({event:'config-schema-prepare',request_id:msg.request_id,status:'failed'})
@@ -1431,6 +1431,9 @@ input.on('line',line=>{
   try{
     owned=await launchApprovedCatalog({operatorDirectory:join(root,'NetConsole-V2-Operator'),pythonExecutable:executable,backendSourceRoot:root},{surface:'product',timeoutMs:5000})
     assert.equal(owned.configSchemaUpgradeConfirmed,false)
+    assert.equal(await owned.prepareQuickPingHistorySchemaUpgrade('relative'),'failed')
+    const quickPingPrepared=await owned.prepareQuickPingHistorySchemaUpgrade(root)
+    assert.equal(quickPingPrepared.target,join(root,'new-backup'))
     assert.equal(await owned.prepareMrSwitchHistorySchemaUpgrade('relative'),'failed')
     assert.equal(await owned.prepareMrSwitchHistorySchemaUpgrade(join(root,'wrong')),'failed')
     const prepared=await owned.prepareMrSwitchHistorySchemaUpgrade(root)
