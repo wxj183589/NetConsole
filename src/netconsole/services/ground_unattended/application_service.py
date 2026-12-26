@@ -1984,9 +1984,27 @@ class GroundUnattendedApplicationService:
                 existing_stop_mode=existing_mode if mode_conflict else None,
                 message=message,
             )
-        self.supervisor.request(
-            "stop", archive=archive, operation_id=operation_id
-        )
+        try:
+            self.supervisor.request(
+                "stop", archive=archive, operation_id=operation_id
+            )
+        except RuntimeError as exc:
+            if str(exc) != "GROUND_ORCHESTRATION_QUEUE_FULL":
+                raise
+            rejected = self.repository.reject_stop_operation(
+                operation_id, reason="调度队列已满，停止请求未受理，请稍后重试"
+            )
+            if rejected:
+                raise GroundUnattendedError(
+                    "GROUND_ORCHESTRATION_QUEUE_FULL",
+                    "调度队列已满，停止请求未受理，请稍后重试。",
+                    status_code=503,
+                ) from exc
+            raise GroundUnattendedError(
+                "GROUND_STOP_ADMISSION_CHANGED",
+                "停止请求状态已变化，请刷新后重试。",
+                status_code=409,
+            ) from exc
         return GroundStopActionResponseDTO(
             state="STOPPING",
             run_id=run_id,

@@ -330,6 +330,27 @@ def test_stop_rejects_a_stale_site_or_run_target_without_dispatching(legacy, rou
     assert answer.status_code == 202 and answer.json()["run_id"] == run_id
 
 
+@pytest.mark.parametrize("route", ["stop", "stop-and-archive"])
+def test_stop_queue_rejection_closes_operation_and_restores_run(legacy, monkeypatch, route):
+    _, _, repo, supervisor, client = legacy
+    run_id = _start(client, supervisor)["run_id"]
+
+    def reject_request(*_args, **_kwargs):
+        raise RuntimeError("GROUND_ORCHESTRATION_QUEUE_FULL")
+
+    monkeypatch.setattr(supervisor, "request", reject_request)
+    response = client.post(_ROOT + f"/{route}")
+
+    assert response.status_code == 503, response.text
+    assert response.json()["detail"]["code"] == "GROUND_ORCHESTRATION_QUEUE_FULL"
+    assert repo.get_run(run_id)["state"] == "RUNNING"
+    [operation] = repo.list_operations(run_id=run_id)
+    assert operation["operation_state"] == "FAILED"
+    assert operation["operation_stage"] == "QUEUE_REJECTED"
+    assert operation["failure_code"] == "GROUND_ORCHESTRATION_QUEUE_FULL"
+    assert operation["completed_at"]
+
+
 @pytest.mark.parametrize("archive_first", [False, True], ids=["normal-first", "archive-first"])
 def test_overlapping_stop_modes_report_the_durable_existing_mode(legacy, archive_first):
     paths, _, repo, supervisor, client = legacy

@@ -3918,6 +3918,33 @@ class GroundUnattendedRepository:
             ).fetchone()
         return _decode_row(row) if row else None
 
+    def reject_stop_operation(self, operation_id: str, *, reason: str) -> bool:
+        """Close a stop operation rejected before supervisor queue admission."""
+        now = _now()
+        with self._transaction() as conn:
+            operation = conn.execute(
+                "SELECT run_id, previous_state FROM ground_unattended_operations "
+                "WHERE site_id=? AND operation_id=? AND UPPER(operation_state)='PENDING'",
+                (self.site_id, operation_id),
+            ).fetchone()
+            if operation is None:
+                return False
+            cursor = conn.execute(
+                "UPDATE ground_unattended_operations SET operation_state='FAILED', "
+                "operation_stage='QUEUE_REJECTED', failure_code='GROUND_ORCHESTRATION_QUEUE_FULL', "
+                "failure_reason=?, message=?, completed_at=?, updated_at=? "
+                "WHERE site_id=? AND operation_id=? AND UPPER(operation_state)='PENDING'",
+                (reason, reason, now, now, self.site_id, operation_id),
+            )
+            if not cursor.rowcount:
+                return False
+            conn.execute(
+                "UPDATE ground_unattended_runs SET state=?, requested_action='', updated_at=? "
+                "WHERE site_id=? AND run_id=? AND UPPER(state)='STOPPING'",
+                (str(operation["previous_state"] or "RUNNING"), now, self.site_id, str(operation["run_id"])),
+            )
+            return True
+
     def latest_operation(
         self, *, run_id: str = "", active_only: bool = False
     ) -> dict[str, Any] | None:
