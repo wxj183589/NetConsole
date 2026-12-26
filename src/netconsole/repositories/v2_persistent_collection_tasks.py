@@ -560,7 +560,8 @@ def read_collection_task(site: _ReadOnlySite, task_id: int) -> CollectionTaskSta
         _verify_collection_schema(db, "tasks")
         row = db.execute(
             """SELECT ca.task_id,ca.session_id,ca.operation,t.state,ca.outcome,ca.fact_count,ca.completed_at_ns,
-                      ca.raw_receipt_sha256,ca.source_id,ca.generation_id,t.task_id,s.task_id,s.source_id,s.generation_id
+                      ca.raw_receipt_sha256,ca.raw_file_id,ca.receipt_file_id,ca.raw_locator,ca.source_id,ca.generation_id,
+                      t.task_id,s.task_id,s.source_id,s.generation_id
                FROM collection_admissions AS ca LEFT JOIN tasks AS t ON t.task_id=ca.task_id
                LEFT JOIN sessions AS s ON s.session_id=ca.session_id WHERE ca.task_id=?""",
             (task_id,),
@@ -569,8 +570,29 @@ def read_collection_task(site: _ReadOnlySite, task_id: int) -> CollectionTaskSta
         raise ValueError("persistent collection Tasks lease ended during query")
     if row is None:
         return None
-    if row[10:] != (row[0], row[0], row[8], row[9]):
+    if row[13:] != (row[0], row[0], row[11], row[12]):
         raise ValueError("persisted task session ownership differs")
+    state, outcome, completed = row[3], row[4], row[6]
+    raw_digest, raw_file_id, receipt_file_id, raw_locator = row[7:11]
+    expected_outcome = {
+        "COMPLETED": "OBSERVED", "RAW_ONLY": "RAW_ONLY", "FAILED": "FAILED",
+        "CANCELLED": "CANCELLED", "DRAIN_UNCONFIRMED": "DRAIN_UNCONFIRMED",
+    }.get(state)
+    raw_binding = (raw_digest, raw_file_id, receipt_file_id, raw_locator)
+    if expected_outcome is None:
+        if outcome is not None or completed is not None or any(value is not None for value in raw_binding):
+            raise ValueError("nonterminal collection Tasks row contains terminal evidence")
+    elif outcome != expected_outcome or type(completed) is not int or completed <= 0:
+        raise ValueError("collection Tasks terminal state differs from its persisted outcome")
+    if any(value is not None for value in raw_binding) and (
+        any(value is None for value in raw_binding)
+        or type(raw_digest) is not str or _HEX64.fullmatch(raw_digest) is None
+        or any(type(value) is not str or _HEX32.fullmatch(value) is None for value in (raw_file_id, receipt_file_id))
+        or raw_file_id == receipt_file_id
+        or type(raw_locator) is not str or not raw_locator or len(raw_locator) > 255
+        or Path(raw_locator).is_absolute() or ".." in Path(raw_locator).parts
+    ):
+        raise ValueError("collection Tasks Raw receipt binding is incomplete or invalid")
     return CollectionTaskStatus(*row[:8])
 
 
