@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({ getV2CollectionHistory: vi.fn(), getV2CollectionHistoryRaw: vi.fn(), getV2CollectionHistoryRawEvidence:vi.fn(), getV2ImportedMrMeshHistory:vi.fn(),getV2ImportedResourceHistory:vi.fn() }))
 vi.mock('../../api/v2CollectionHistory', () => mocks)
+vi.mock('../../platform/runtime', () => ({downloadBackendResource:mocks.getV2CollectionHistoryRaw}))
 import Panel from './V2CollectionHistoryPanel.vue'
 import GroundNativeMrHistory from '../../components/ground-unattended/GroundNativeMrHistory.vue'
 
@@ -41,6 +42,15 @@ it('queries the formal History index and replays the linked Raw evidence', async
     { siteId: props.siteId, launchId: props.launchId }, '12', 'a'.repeat(64), undefined, undefined,
   )
   expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('optical raw')
+  mocks.getV2CollectionHistoryRaw.mockResolvedValueOnce({status:'saved'})
+  await wrapper.findAll('button').find(button => button.text() === '保存 Raw')!.trigger('click')
+  await flushPromises()
+  expect(mocks.getV2CollectionHistoryRaw).toHaveBeenLastCalledWith({
+    apiPath:'/api/v2/integer/collection-history/12/raw',
+    query:{site_id:props.siteId,requested_launch_id:props.launchId},
+    suggestedName:'netconsole-v2-task-12.raw',filters:[{name:'V2 Raw 文件',extensions:['raw']}],
+  })
+  expect(wrapper.get('[role="status"]').text()).toBe('Raw 已保存。')
   wrapper.unmount()
 })
 
@@ -83,6 +93,7 @@ it('disables formal Raw replay when History has no committed receipt digest', as
   await flushPromises()
   expect(wrapper.findAll('button').find(button => button.text() === '回放 Raw')?.attributes('disabled')).toBeDefined()
   expect(mocks.getV2CollectionHistoryRawEvidence).not.toHaveBeenCalled()
+  expect(wrapper.findAll('button').find(button => button.text() === '保存 Raw')?.attributes('disabled')).toBeDefined()
   wrapper.unmount()
 })
 
@@ -203,6 +214,7 @@ it('reads only reconciled imported AC in the selected time range and clears evid
   await wrapper.get('[data-testid="imported-ac-mesh-history"]').trigger('click');await flushPromises()
   expect(mocks.getV2ImportedMrMeshHistory).toHaveBeenCalledWith({...meshProps},expect.objectContaining({beforeObservedAtNs:String(BigInt(Date.parse('2026-12-22T00:01'))*1000000n)}))
   expect(wrapper.text()).toContain('已核对回传原始命令回显及事实')
+  expect(wrapper.findAll('button').some(button=>button.text()==='保存 Raw')).toBe(false)
   await wrapper.findAll('button').find(button=>button.text()==='回放 Raw')!.trigger('click');await flushPromises()
   expect(mocks.getV2CollectionHistoryRawEvidence).toHaveBeenCalledWith({siteId:props.siteId,launchId:props.launchId},'12',item.raw_receipt_sha256,undefined,
     {deviceId:props.deviceId,addressId:props.addressId,operation:'AC_MESH_LINK'})

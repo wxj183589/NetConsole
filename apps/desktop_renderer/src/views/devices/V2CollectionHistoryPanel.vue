@@ -9,6 +9,7 @@ import { decodeV2HistoryRawText } from '../../api/v2HistoryRawText'
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 import GroundNativeMrHistory from '../../components/ground-unattended/GroundNativeMrHistory.vue'
 import type { MrHistoryTarget } from '../../api/v2NativeMrHistory'
+import { downloadBackendResource } from '../../platform/runtime'
 
 const props = withDefaults(defineProps<{
   siteId: IntegerWireId
@@ -24,6 +25,8 @@ const items = ref<V2CollectionHistoryItem[]>([])
 const state = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
 const error = ref('')
 const replaying = ref<string>()
+const rawSaving = ref<string>()
+const rawSaveNotice = ref('')
 const rawPreview = ref<{ taskId: string; bytes: number; text: string; truncated: boolean }>()
 const imported = ref(false)
 const sourceChoice=ref("")
@@ -66,7 +69,7 @@ function reset(keepSources=false) {
   if(!keepSources){sourceChoice.value='';returnedSources.value=[]}
   peerRows.value=[]
   ++epoch; controller?.abort(); imported.value=false; importedCursor.value=null; formalCursor.value=null; items.value=[]; rawPreview.value=undefined
-  state.value='idle'; error.value=''; replaying.value=undefined
+  state.value='idle'; error.value=''; replaying.value=undefined; rawSaving.value=undefined; rawSaveNotice.value=''
 }
 watch(()=>[props.siteId,props.launchId,props.operation,props.deviceId,props.addressId,props.addressRole],()=>reset(),{flush:'sync'})
 watch([rangeStart,rangeEnd],()=>{if(imported.value||meshMode.value)reset()},{flush:'sync'})
@@ -204,6 +207,28 @@ async function replay(item: V2CollectionHistoryItem) {
     if(current===epoch)replaying.value = undefined
   }
 }
+
+async function saveRaw(item: V2CollectionHistoryItem) {
+  const current=epoch
+  if(imported.value||!items.value.includes(item)||!item.raw_receipt_sha256||rawSaving.value)return
+  rawSaving.value=item.task_id; rawSaveNotice.value=''; error.value=''
+  try {
+    const result=await downloadBackendResource({
+      apiPath:'/api/v2/integer/collection-history/'+encodeURIComponent(item.task_id)+'/raw',
+      query:{site_id:String(props.siteId),requested_launch_id:props.launchId},
+      suggestedName:'netconsole-v2-task-'+item.task_id+'.raw',
+      filters:[{name:'V2 Raw 文件',extensions:['raw']}],
+    })
+    if(current!==epoch)return
+    if(result.status==='saved')rawSaveNotice.value='Raw 已保存。'
+    else if(result.status==='started')rawSaveNotice.value='浏览器已开始下载。'
+    else if(result.status==='failed')error.value=result.error||'Raw 保存失败，可重试。'
+  } catch(cause) {
+    if(current===epoch)error.value=cause instanceof Error?cause.message:'Raw 保存失败，可重试。'
+  } finally {
+    if(current===epoch)rawSaving.value=undefined
+  }
+}
 </script>
 
 <template>
@@ -230,14 +255,17 @@ async function replay(item: V2CollectionHistoryItem) {
       <button v-if="!imported && formalCursor" type="button" data-testid="collection-history-next" :disabled="state === 'loading'" @click="load(true)">下一页</button>
     </div>
     <GroundNativeMrHistory v-if="meshMode && meshTarget" :key="meshMode" :target="meshTarget" :focused="null" :ac="operation === 'AC_MESH_LINK'" :peer="meshMode==='peer'" />
-    <p v-if="state === 'error'" role="alert">{{ error }}</p>
+    <p v-if="error" role="alert">{{ error }}</p>
+    <p v-if="rawSaveNotice" role="status">{{ rawSaveNotice }}</p>
     <p v-else-if="state === 'ready' && !items.length" role="status">{{ imported ? '本页暂无匹配来源的已核对回传任务。' : '暂无已索引的历史任务。' }}</p>
     <table v-else-if="items.length">
       <thead><tr><th>语义</th><th>Task</th><th>Session</th><th>结果</th><th>Facts</th><th>Raw receipt SHA-256</th><th>观测时间</th><th>证据</th></tr></thead>
       <tbody>
         <tr v-for="item in items" :key="item.task_id">
           <td>{{ operationLabel }}</td><td>{{ item.task_id }}</td><td>{{ item.session_id }}</td><td>{{ item.outcome }}</td><td>{{ item.fact_count ?? '—' }}</td><td>{{ item.raw_receipt_sha256 ?? '—' }}</td><td>{{ item.observed_at_ns }}</td>
-          <td><button type="button" :disabled="replaying === item.task_id || !item.raw_receipt_sha256" @click="replay(item)">{{ replaying === item.task_id ? '读取中…' : '回放 Raw' }}</button></td>
+          <td><button type="button" :disabled="replaying === item.task_id || !item.raw_receipt_sha256" @click="replay(item)">{{ replaying === item.task_id ? '读取中…' : '回放 Raw' }}</button>
+            <button v-if="!imported" type="button" :disabled="rawSaving !== undefined || !item.raw_receipt_sha256" @click="saveRaw(item)">{{ rawSaving === item.task_id ? '保存中…' : '保存 Raw' }}</button>
+          </td>
         </tr>
       </tbody>
     </table>
