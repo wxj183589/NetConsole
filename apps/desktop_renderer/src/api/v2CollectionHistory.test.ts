@@ -11,7 +11,9 @@ const emptyPage = () => ({
 
 describe('native collection History paging', () => {
   it('forwards the selected exact role into imported Mesh History scope', async () => {
-    mocks.apiRequest.mockResolvedValue({ items: [] })
+    mocks.apiRequest.mockResolvedValue({
+      ...emptyPage(), evidence: 'MACHINE_RETURN_RECONCILED', next_cursor: null,
+    })
     await getV2ImportedMrMeshHistory({ siteId: '1', launchId: 'a'.repeat(32), deviceId: '4', addressId: '5', operation: 'MR_MESH_LINK', role: 'PRIMARY' },
       { afterObservedAtNs: '10', beforeObservedAtNs: '20' })
     const query = new URL(mocks.apiRequest.mock.calls.at(-1)![0], 'http://localhost').searchParams
