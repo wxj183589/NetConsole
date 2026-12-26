@@ -33,6 +33,14 @@ class DeviceInventoryEntry(DeviceCatalogEntry):
 
 
 @dataclass(frozen=True, slots=True)
+class EngineeringInventoryEntry(DeviceInventoryEntry):
+    project_phase: str
+    debugging_status: str
+    work_scope_status: str
+    engineering_updated_at_ns: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class OrganizationCatalogEntry:
     org_id: int
     parent_org_id: int | None
@@ -161,6 +169,19 @@ def _inventory_device(row: tuple[object, ...]) -> DeviceInventoryEntry:
     return DeviceInventoryEntry(
         device.device_id, device.name, device.kind, device.org_id, device.retired,
         None if row[5] is None else str(row[5]), None if row[6] is None else str(row[6]),
+    )
+
+
+def _engineering_inventory_device(row: tuple[object, ...]) -> EngineeringInventoryEntry:
+    device = _inventory_device(row)
+    from netconsole.repositories.v2_persistent_device_engineering import validate_device_engineering_fields
+    values = {"project_phase": row[7], "debugging_status": row[8], "work_scope_status": row[9]}
+    if len(validate_device_engineering_fields(values)) != len(values):
+        raise ValueError("invalid persisted device engineering attributes")
+    return EngineeringInventoryEntry(
+        device.device_id, device.name, device.kind, device.org_id, device.retired,
+        device.primary_address, device.backup_address, str(row[7]), str(row[8]), str(row[9]),
+        None if row[10] is None else require_id(row[10]),
     )
 
 
@@ -338,7 +359,7 @@ class IntegerCatalog:
     def list_inventory_devices(
         self, *, search: str | None = None, organization_id: int | None = None,
         unassigned: bool = False, kind: str | None = None, after_id: int | None = None, limit: int = 100,
-    ) -> IntegerCatalogPage[DeviceInventoryEntry]:
+    ) -> IntegerCatalogPage[EngineeringInventoryEntry]:
         """Mature inventory page: filter before paging, never fetch all device details."""
         after_id, limit = _cursor(after_id), _limit(limit)
         cte, where, params = _inventory_filter(search=search, organization_id=organization_id,
@@ -347,13 +368,24 @@ class IntegerCatalog:
 
         with closing(self.site._open("static")) as connection:
             connection.execute("PRAGMA query_only = ON").close()
+            connection.execute("BEGIN").close()
+            from netconsole.repositories.v2_persistent_device_engineering import _table
+            if _table(connection):
+                engineering_columns = (
+                    "COALESCE(e.project_phase,'unspecified'),COALESCE(e.debugging_status,'unspecified'),"
+                    "COALESCE(e.work_scope_status,'included'),e.updated_at_ns"
+                )
+                engineering_join = " LEFT JOIN device_engineering_attributes e ON e.device_id=d.device_id "
+            else:
+                engineering_columns = "'unspecified','unspecified','included',NULL"
+                engineering_join = " "
             with closing(connection.execute(
-                cte + "SELECT " + _INVENTORY_DEVICE_COLUMNS + " FROM devices d WHERE "
+                cte + "SELECT " + _INVENTORY_DEVICE_COLUMNS + "," + engineering_columns + " FROM devices d" + engineering_join + " WHERE "
                 + where + " ORDER BY d.device_id LIMIT ?",
                 params,
             )) as cursor:
                 rows = cursor.fetchall()
-        return _page(rows, limit, _inventory_device)
+        return _page(rows, limit, _engineering_inventory_device)
 
     def export_archive_inventory(self, *, search: str | None = None, organization_id: int | None = None,
                                  unassigned: bool = False, kind: str | None = None) -> list[tuple]:

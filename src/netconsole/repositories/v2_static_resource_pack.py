@@ -65,6 +65,8 @@ def _resource_rows(snapshot: bytes, *, site_id: int) -> dict[tuple[str, int], di
         raise UnsupportedStaticMetadataTransfer("machine resource delta must not omit organization retirement; use full Static snapshot")
     if "device_metadata" in parsed.records:
         raise UnsupportedStaticMetadataTransfer("machine resource delta does not contain the V2 device metadata extension; use full Static snapshot")
+    if "device_engineering_attributes" in parsed.records:
+        raise UnsupportedStaticMetadataTransfer("machine resource delta does not contain V2 device engineering attributes; use full Static snapshot")
     devices = {row["device_id"]: row for row in parsed.records.get("devices", ())}
     associations = {row["fit_ap_id"]: row["ac_id"] for row in parsed.records.get("fit_ap_ac", ())}
     resources: dict[tuple[str, int], dict[str, object]] = {}

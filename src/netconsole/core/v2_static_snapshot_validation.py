@@ -22,6 +22,7 @@ _SITE_PROFILE_SCHEMA = 3
 _COLLECTION_SCHEMA = 4
 _DEVICE_METADATA_SCHEMA = 5
 _ORGANIZATION_RETIREMENT_SCHEMA = 6
+_DEVICE_ENGINEERING_SCHEMA = 7
 _TABLE_FIELDS = {
     "organizations": ("org_id", "parent_org_id", "kind", "name"),
     "devices": ("device_id", "name", "kind", "org_id", "retired"),
@@ -44,9 +45,11 @@ _DEVICE_METADATA_TABLE_FIELDS = {
     "device_metadata": ("device_id","vendor","model","serial","source","updated_at_ns"),
 }
 _ORG_RETIREMENT_TABLE_FIELDS = {"organization_retirements": ("org_id","retired_at_ns")}
+_DEVICE_ENGINEERING_TABLE_FIELDS = {"device_engineering_attributes": ("device_id","project_phase","debugging_status","work_scope_status","updated_at_ns")}
 _TABLE_ID_FIELD = {
     "organization_retirements": "org_id",
     "device_metadata": "device_id",
+    "device_engineering_attributes": "device_id",
     "organizations": "org_id",
     "devices": "device_id",
     "management_addresses": "address_id",
@@ -175,6 +178,14 @@ def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
                     raise ValueError("device metadata text must be explicit and canonical")
             result[field]=value
         return result
+    if table == "device_engineering_attributes":
+        return {
+            "device_id": _id(row["device_id"],"device_engineering_attributes.device_id"),
+            "project_phase": _enum(row["project_phase"],{"phase_1","phase_2","phase_3","other","unspecified"},"device_engineering_attributes.project_phase"),
+            "debugging_status": _enum(row["debugging_status"],{"included","excluded","unspecified"},"device_engineering_attributes.debugging_status"),
+            "work_scope_status": _enum(row["work_scope_status"],{"included","excluded"},"device_engineering_attributes.work_scope_status"),
+            "updated_at_ns": _id(row["updated_at_ns"],"device_engineering_attributes.updated_at_ns"),
+        }
     if table == "management_addresses":
         address = _text(row["address"], "management_addresses.address", 45)
         # Match the registrar's storage form without rewriting an incoming canonical snapshot.
@@ -229,16 +240,30 @@ def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
 
 
 def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[dict[str, object], ...]]:
+    engineering_schema = schema == _DEVICE_ENGINEERING_SCHEMA
     tables = dict(_TABLE_FIELDS)
-    if schema >= _RAIL_SCHEMA:
+    if engineering_schema:
+        if not set(_DEVICE_ENGINEERING_TABLE_FIELDS).issubset(records):
+            raise ValueError("schema-7 Static snapshot lacks device engineering attributes")
+        extensions = (
+            _RAIL_TABLE_FIELDS, _SITE_PROFILE_TABLE_FIELDS, _COLLECTION_TABLE_FIELDS,
+            _DEVICE_METADATA_TABLE_FIELDS, _ORG_RETIREMENT_TABLE_FIELDS, _DEVICE_ENGINEERING_TABLE_FIELDS,
+        )
+        for extension in extensions:
+            present = set(extension) & set(records)
+            if present and present != set(extension):
+                raise ValueError("Static snapshot contains an incomplete schema-7 extension")
+            if present:
+                tables.update(extension)
+    elif schema >= _RAIL_SCHEMA:
         tables.update(_RAIL_TABLE_FIELDS)
-    if schema >= _SITE_PROFILE_SCHEMA:
+    if not engineering_schema and schema >= _SITE_PROFILE_SCHEMA:
         tables.update(_SITE_PROFILE_TABLE_FIELDS)
-    if schema >= _COLLECTION_SCHEMA:
+    if not engineering_schema and schema >= _COLLECTION_SCHEMA:
         tables.update(_COLLECTION_TABLE_FIELDS)
-    if schema >= _DEVICE_METADATA_SCHEMA:
+    if not engineering_schema and schema >= _DEVICE_METADATA_SCHEMA:
         tables.update(_DEVICE_METADATA_TABLE_FIELDS)
-    if schema >= _ORGANIZATION_RETIREMENT_SCHEMA:
+    if not engineering_schema and schema >= _ORGANIZATION_RETIREMENT_SCHEMA:
         tables.update(_ORG_RETIREMENT_TABLE_FIELDS)
     if set(records) != set(tables):
         raise ValueError("Static snapshot must contain exactly the tables approved for its version")
@@ -311,6 +336,8 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], s
 
     if any(row["device_id"] not in devices for row in records.get("device_metadata",())):
         raise ValueError("device metadata requires exact existing V2 device identity")
+    if any(row["device_id"] not in devices for row in records.get("device_engineering_attributes",())):
+        raise ValueError("device engineering attributes require exact existing V2 device identity")
 
     address_keys: set[tuple[object, object, object]] = set()
     for row in records["management_addresses"]:
@@ -413,7 +440,7 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
     root = _keys(body, {"kind", "schema", "site_id", "records"}, "Static snapshot")
     if (
         root["kind"] != _KIND or type(root["schema"]) is not int
-        or root["schema"] not in (_SCHEMA, _RAIL_SCHEMA, _SITE_PROFILE_SCHEMA, _COLLECTION_SCHEMA, _DEVICE_METADATA_SCHEMA, _ORGANIZATION_RETIREMENT_SCHEMA)
+        or root["schema"] not in (_SCHEMA, _RAIL_SCHEMA, _SITE_PROFILE_SCHEMA, _COLLECTION_SCHEMA, _DEVICE_METADATA_SCHEMA, _ORGANIZATION_RETIREMENT_SCHEMA, _DEVICE_ENGINEERING_SCHEMA)
     ):
         raise ValueError("unrecognized Static snapshot contract")
     site_id = _id(root["site_id"], "site_id")

@@ -1951,7 +1951,9 @@ def test_mature_inventory_organization_address_and_type_filter_before_paging(enr
         page = client.get(_PATH, params=query, headers=_HEADERS).json()
         assert page["items"] == [{"device_id": str(first), "name": "Switch A", "kind": "switch",
                                   "org_id": station, "retired": False,
-                                  "primary_address": "192.0.2.1", "backup_address": "198.51.100.8"}]
+                                      "primary_address": "192.0.2.1", "backup_address": "198.51.100.8",
+                                      "engineering_attributes": {"project_phase": "unspecified", "debugging_status": "unspecified",
+                                          "work_scope_status": "included", "updated_at_ns": None}}]
         assert page["has_more"] and page["next_cursor"] == str(first)
         page = client.get(_PATH, params=query | {"after_id": str(first)}, headers=_HEADERS).json()
         assert page["items"][0]["device_id"] == str(second) and not page["has_more"]

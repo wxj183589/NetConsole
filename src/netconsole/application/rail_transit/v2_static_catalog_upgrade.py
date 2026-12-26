@@ -225,6 +225,7 @@ def _static_snapshot(site):
         include_collection_config="syslog_settings" in names,
         include_device_metadata="device_metadata" in names,
         include_organization_retirement="organization_retirements" in names,
+        include_device_engineering="device_engineering_attributes" in names,
     )
 
 

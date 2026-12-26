@@ -11,7 +11,8 @@ from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
 from netconsole.repositories.v2_integer_catalog import CatalogReadScope
 from netconsole.repositories.v2_integer_foundation import (
-    _STATIC_COLLECTION_PROJECTIONS, _STATIC_METADATA_PROJECTIONS, _DEVICE_METADATA_DDL, _STATIC_ORG_RETIREMENT_PROJECTIONS, _verify_org_retirement_schema, _verify_exact_table,
+    _STATIC_COLLECTION_PROJECTIONS, _STATIC_METADATA_PROJECTIONS, _DEVICE_METADATA_DDL, _STATIC_ORG_RETIREMENT_PROJECTIONS,
+    _STATIC_ENGINEERING_PROJECTIONS, _verify_org_retirement_schema, _verify_exact_table,
     _STATIC_EXPORT_BYTES,
     _STATIC_EXPORT_LIMIT,
     _STATIC_EXPORT_PROJECTIONS,
@@ -88,11 +89,18 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
                 if not include_device_metadata:
                     raise ValueError("organization retirement requires schema-6 complete Static export")
                 _verify_org_retirement_schema(connection)
+            include_device_engineering = connection.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_engineering_attributes'"
+            ).fetchone() is not None
+            if include_device_engineering:
+                from netconsole.repositories.v2_integer_foundation import _DEVICE_ENGINEERING_DDL
+                _verify_exact_table(connection,"device_engineering_attributes",_DEVICE_ENGINEERING_DDL,"Static device engineering attributes")
             projections = (
                 _STATIC_EXPORT_PROJECTIONS + _STATIC_RAIL_PROJECTIONS + _STATIC_SITE_PROJECTIONS
                 + (_STATIC_COLLECTION_PROJECTIONS if include_collection_config else ())
                 + (_STATIC_METADATA_PROJECTIONS if include_device_metadata else ())
                 + (_STATIC_ORG_RETIREMENT_PROJECTIONS if include_organization_retirement else ())
+                + (_STATIC_ENGINEERING_PROJECTIONS if include_device_engineering else ())
             )
             for table_index, (table, columns, integer_ids) in enumerate(sorted(projections)):
                 if table_index:
@@ -126,7 +134,7 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
             raise ValueError("Static snapshot exceeds its byte limit") from exc
         raise
     append(b'},"schema":')
-    append(str(6 if include_organization_retirement else 5 if include_device_metadata else (4 if include_collection_config else 3)).encode("ascii"))
+    append(str(7 if include_device_engineering else 6 if include_organization_retirement else 5 if include_device_metadata else (4 if include_collection_config else 3)).encode("ascii"))
     append(b',"site_id":')
     append(canonical(encode_id(requested_site_id)))
     append(b"}")

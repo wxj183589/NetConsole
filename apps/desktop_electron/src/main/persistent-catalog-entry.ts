@@ -358,7 +358,8 @@ async function presentPersistentCatalog(
                 + `组织 ${preview.organizations} · 设备 ${preview.devices} · 管理地址 ${preview.management_addresses} · 端口 ${preview.ports}\n`
                 + `AC/FIT-AP 关联 ${preview.fit_ap_ac} · 区间 ${preview.rail_segments} · AP 区间关联 ${preview.fit_ap_segments} · 车辆 ${preview.vehicles}\n`
                 + (preview.snapshot_schema >= 5 ? `已确认设备档案属性 ${preview.device_metadata} 条\n` : '未包含设备档案扩展属性\n')
-                + (preview.snapshot_schema === 6 ? `已退役组织 ${preview.organization_retirements} 条\n` : '')
+                + (preview.snapshot_schema >= 6 ? `已退役组织 ${preview.organization_retirements} 条\n` : '')
+                + (preview.snapshot_schema >= 7 ? `设备工程属性 ${preview.device_engineering_attributes} 条\n` : '')
                 + `Syslog 配置：${preview.has_syslog_settings ? '包含' : enrolledSelectionImport ? '不包含，将初始化 V2 默认监听配置（不启动采集）' : '不包含'}\nSHA-256：${preview.snapshot_sha256}\n`
                 + (enrolledSelectionImport ? '使用包内核验的整数局点/资源身份，独立登记新局点；目标重复、高水位冲突或未结束意图时拒绝，不覆盖已有局点。重启后可切换，不导入 Raw、Tasks 或 History。'
                   : '使用包内核验的整数局点/资源身份；目标重复或冲突时拒绝，不覆盖现有局点。该切片不携带 Raw、Tasks 或 History，不会自动启用或切换到新局点。'),

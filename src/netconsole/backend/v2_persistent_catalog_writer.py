@@ -338,9 +338,9 @@ class PersistentCatalogWriteSession:
                 self._failed = True
                 return False
 
-    def mutate(self, operation, *, device_metadata=False, managed_transfer=False, organization_retirement=False):
+    def mutate(self, operation, *, device_metadata=False, managed_transfer=False, organization_retirement=False, device_engineering=False):
         """Run one DB transaction and publish its generation under one native gate."""
-        if not callable(operation) or type(device_metadata) is not bool or type(managed_transfer) is not bool or type(organization_retirement) is not bool:
+        if not callable(operation) or any(type(flag) is not bool for flag in (device_metadata,managed_transfer,organization_retirement,device_engineering)):
             raise TypeError("persistent Catalog mutation requires a callable and exact metadata intent")
         with self._lock:
             self._ensure_open()
@@ -367,7 +367,10 @@ class PersistentCatalogWriteSession:
                 require_id(self.marker_value.get("catalog_generation", 0) + 1)
                 metadata_before = self._metadata_extension_present()
                 retire_before = self._organization_retirement_present()
-                if organization_retirement and not retire_before:
+                engineering_before = self._engineering_extension_present()
+                if device_engineering and not engineering_before:
+                    self._backup_before_device_metadata(marker_raw,receipt_raw,extension="device-engineering")
+                elif organization_retirement and not retire_before:
                     self._backup_before_device_metadata(marker_raw,receipt_raw,extension="organization-retirement")
                 elif device_metadata and not metadata_before:
                     self._backup_before_device_metadata(marker_raw,receipt_raw)
@@ -379,12 +382,14 @@ class PersistentCatalogWriteSession:
                         raise PermissionError("unapproved Static device metadata extension publication")
                     if not retire_before and self._organization_retirement_present() and not organization_retirement:
                         raise PermissionError("unapproved Static organization retirement extension publication")
+                    if not engineering_before and self._engineering_extension_present() and not device_engineering:
+                        raise PermissionError("unapproved Static device engineering extension publication")
                     self._verify_dependent_namespace()
                     self._publish_generation(marker_handle, receipt_handle, grant_handle)
                     self._verify_dependent_namespace()
                     return result
                 except BaseException as exc:
-                    if (device_metadata or managed_transfer or organization_retirement) and not committed:
+                    if (device_metadata or managed_transfer or organization_retirement or device_engineering) and not committed:
                         # A SQLite commit may finish before an operation raises.
                         # Only independently unchanged Static may remain READY.
                         try:
@@ -412,6 +417,14 @@ class PersistentCatalogWriteSession:
             present=db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='organization_retirements'").fetchone() is not None
             if present:
                 _verify_org_retirement_schema(db)
+            return present
+
+    def _engineering_extension_present(self):
+        from netconsole.repositories.v2_integer_foundation import _DEVICE_ENGINEERING_DDL,_verify_exact_table
+        with closing(self.site._open("static")) as db:
+            present=db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_engineering_attributes'").fetchone() is not None
+            if present:
+                _verify_exact_table(db,"device_engineering_attributes",_DEVICE_ENGINEERING_DDL,"Static device engineering attributes")
             return present
 
     def _backup_before_device_metadata(self, marker_raw, receipt_raw, *, extension="device-metadata"):
@@ -514,7 +527,8 @@ class PersistentCatalogWriteSession:
             include_site_profile={"site_profile", "vehicles"} <= names,
             include_collection_config="syslog_settings" in names,
             include_device_metadata="device_metadata" in names,
-        include_organization_retirement="organization_retirements" in names,
+            include_organization_retirement="organization_retirements" in names,
+            include_device_engineering="device_engineering_attributes" in names,
         )
         digest = hashlib.sha256(snapshot).hexdigest()
         if digest == self.receipt.static_snapshot_sha256:

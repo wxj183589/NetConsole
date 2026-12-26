@@ -69,6 +69,9 @@ from netconsole.backend.v2_persistent_syslog_history import (
 from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
 from netconsole.repositories.v2_persistent_device_metadata import read_device_metadata, write_device_metadata, DeviceMetadataConflict, validate_device_metadata_values
+from netconsole.repositories.v2_persistent_device_engineering import (
+    write_device_engineering, DeviceEngineeringConflict, validate_device_engineering_fields,
+)
 from netconsole.repositories.v2_persistent_catalog import (
     TrustedLiveStaticCatalogEnrollment, TrustedV2CatalogEnrollment, open_pinned_catalog_scope,
     open_pinned_live_static_catalog_scope,
@@ -100,10 +103,19 @@ def _optional_id(value: str | None) -> int | None:
 
 
 def _wire_item(row) -> dict:
-    return {
+    payload = {
         key: encode_id(value) if value is not None and key.endswith("_id") else value
         for key, value in asdict(row).items() if not (key == "retired" and value is None)
     }
+    if "engineering_updated_at_ns" in payload:
+        payload["engineering_attributes"] = {
+            "project_phase": payload.pop("project_phase"),
+            "debugging_status": payload.pop("debugging_status"),
+            "work_scope_status": payload.pop("work_scope_status"),
+            "updated_at_ns": None if payload["engineering_updated_at_ns"] is None else str(payload["engineering_updated_at_ns"]),
+        }
+        payload.pop("engineering_updated_at_ns")
+    return payload
 
 
 def _wire_page(page) -> dict:
@@ -1030,14 +1042,15 @@ def open_v2_persistent_catalog(
                 raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
             return write_session
 
-        def mutate(write_session, operation, *, device_metadata=False, organization_retirement=False):
-            if (device_metadata or organization_retirement) and write_session is not runtime_metadata:
+        def mutate(write_session, operation, *, device_metadata=False, organization_retirement=False, device_engineering=False):
+            if (device_metadata or organization_retirement or device_engineering) and write_session is not runtime_metadata:
                 raise HTTPException(403,"device metadata requires ordinary native runtime writer",headers=_NO_STORE)
             try:
                 if write_session is runtime_metadata:
                     owner = runtime_metadata.metadata_writer()
                     with owner.open(runtime=runtime_metadata) as session:
-                        return session.mutate(operation,device_metadata=device_metadata,organization_retirement=organization_retirement)
+                        return session.mutate(operation,device_metadata=device_metadata,organization_retirement=organization_retirement,
+                                              device_engineering=device_engineering)
                 return write_session.mutate(operation)
             except (PersistentCatalogWriteBlocked, OSError, sqlite3.DatabaseError) as exc:
                 raise HTTPException(
@@ -2105,6 +2118,48 @@ def open_v2_persistent_catalog(
             return {**binding,"device_id":encode_id(identity),"metadata":{
                 "vendor":value.vendor,"model":value.model,"serial":value.serial,"source":value.source,"updated_at_ns":str(value.updated_at_ns)}}
 
+        @app.post("/api/v2/integer/catalog/device-engineering-attributes/batch")
+        def update_device_engineering_batch(request: Request,response: Response,site_id: str,requested_launch_id: str,
+                                            payload: object=Body(...)) -> dict:
+            writer=write_scope(site_id,response,metadata=True)
+            if writer is not runtime_metadata:
+                raise HTTPException(403,"device engineering attributes require ordinary native runtime writer",headers=_NO_STORE)
+            if requested_launch_id != binding["launch_id"] or sorted(key for key,_ in request.query_params.multi_items()) != ["requested_launch_id","site_id"]:
+                raise HTTPException(409,"device engineering scope changed",headers=_NO_STORE)
+            if type(payload) is not dict or set(payload)!={"items"} or type(payload["items"]) is not list or not 1 <= len(payload["items"]) <= 500:
+                raise HTTPException(422,"device engineering batch requires 1 to 500 items",headers=_NO_STORE)
+            identities=[]
+            for item in payload["items"]:
+                if type(item) is not dict or set(item)!={"device_id","expected_updated_at_ns","fields"}:
+                    raise HTTPException(422,"device engineering item shape is invalid",headers=_NO_STORE)
+                identity=_optional_id(item["device_id"])
+                revision=item["expected_updated_at_ns"]
+                if revision is not None and type(revision) is not str:
+                    raise HTTPException(422,"device engineering revision must be a decimal string or null",headers=_NO_STORE)
+                identities.append(identity)
+            if len(set(identities)) != len(identities):
+                raise HTTPException(422,"device engineering batch contains duplicate device IDs",headers=_NO_STORE)
+            results=[]
+            for identity,item in zip(identities,payload["items"],strict=True):
+                try:
+                    fields=validate_device_engineering_fields(item["fields"])
+                    revision=_optional_id(item["expected_updated_at_ns"])
+                    value=mutate(writer,lambda selected:write_device_engineering(selected,identity,fields=fields,
+                        expected_updated_at_ns=revision),device_engineering=True)
+                    results.append({"device_id":encode_id(identity),"status":"SAVED" if value.updated_at_ns != revision else "UNCHANGED",
+                        "engineering_attributes":{"project_phase":value.project_phase,"debugging_status":value.debugging_status,
+                            "work_scope_status":value.work_scope_status,
+                            "updated_at_ns":None if value.updated_at_ns is None else str(value.updated_at_ns)}})
+                except DeviceEngineeringConflict:
+                    results.append({"device_id":encode_id(identity),"status":"CONFLICT"})
+                except LookupError:
+                    results.append({"device_id":encode_id(identity),"status":"NOT_FOUND"})
+                except PermissionError:
+                    results.append({"device_id":encode_id(identity),"status":"FORBIDDEN"})
+                except (ValueError,TypeError):
+                    results.append({"device_id":encode_id(identity),"status":"INVALID"})
+            return {**binding,"items":results}
+
         @app.delete("/api/v2/integer/catalog/devices/{device_id}")
         def retire_device(response: Response, site_id: str, device_id: str) -> dict:
             writer = write_scope(site_id, response, metadata=True)
@@ -2290,6 +2345,7 @@ def open_v2_persistent_catalog(
                 "/api/v2/integer/catalog/devices",
                 "/api/v2/integer/catalog/devices/{device_id}",
                 "/api/v2/integer/catalog/devices/{device_id}/archive-metadata",
+                "/api/v2/integer/catalog/device-engineering-attributes/batch",
                 "/api/v2/integer/catalog/sites",
                 "/api/v2/integer/catalog/site-profile/rename",
                 "/api/v2/integer/catalog/organizations",
@@ -2313,6 +2369,8 @@ def open_v2_persistent_catalog(
                 "/api/v2/integer/catalog/organizations/{org_id}/move",
                 }
                     and "PUT" in route.methods)
+                or (runtime_metadata is not None and route.path == "/api/v2/integer/catalog/device-engineering-attributes/batch"
+                    and "POST" in route.methods)
             ]
 
         _install_catalog_device_reads(app, scope, binding)

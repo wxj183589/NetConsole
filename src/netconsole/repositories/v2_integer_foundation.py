@@ -38,6 +38,13 @@ _DEVICE_METADATA_DDL = """CREATE TABLE device_metadata (
     source TEXT NOT NULL CHECK(source='USER_CONFIRMED'),
     updated_at_ns INTEGER NOT NULL CHECK(updated_at_ns>0)
 ) STRICT"""
+_DEVICE_ENGINEERING_DDL = """CREATE TABLE device_engineering_attributes (
+    device_id INTEGER PRIMARY KEY REFERENCES devices(device_id),
+    project_phase TEXT NOT NULL CHECK(project_phase IN ('phase_1','phase_2','phase_3','other','unspecified')),
+    debugging_status TEXT NOT NULL CHECK(debugging_status IN ('included','excluded','unspecified')),
+    work_scope_status TEXT NOT NULL CHECK(work_scope_status IN ('included','excluded')),
+    updated_at_ns INTEGER NOT NULL CHECK(updated_at_ns>0)
+) STRICT"""
 _ORGANIZATION_RETIREMENT_DDL = """CREATE TABLE organization_retirements (
     org_id INTEGER PRIMARY KEY REFERENCES organizations(org_id),
     retired_at_ns INTEGER NOT NULL CHECK(retired_at_ns>0)
@@ -79,6 +86,9 @@ def _create_org_retirement_schema(db):
 
 _STATIC_METADATA_PROJECTIONS = (
     ("device_metadata",("device_id","vendor","model","serial","source","updated_at_ns"),(0,5)),
+)
+_STATIC_ENGINEERING_PROJECTIONS = (
+    ("device_engineering_attributes",("device_id","project_phase","debugging_status","work_scope_status","updated_at_ns"),(0,4)),
 )
 
 _QUICK_PING_FACTS_DDL = """CREATE TABLE quick_ping_facts (
@@ -915,6 +925,7 @@ class IntegerSite:
     def export_static_snapshot(
         self, *, include_rail: bool = False, include_site_profile: bool = False, include_collection_config: bool = False,
         include_device_metadata: bool = False, include_organization_retirement: bool = False,
+        include_device_engineering: bool | None = None,
     ) -> bytes:
         """Export a single Static transaction; include_rail selects the versioned rail extension.
 
@@ -924,11 +935,16 @@ class IntegerSite:
         """
         if any(type(flag) is not bool for flag in (include_rail, include_site_profile, include_collection_config, include_device_metadata, include_organization_retirement)):
             raise ValueError("snapshot feature flags must be booleans")
+        if include_device_engineering is None:
+            with closing(self._open("static")) as db:
+                include_device_engineering = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_engineering_attributes'").fetchone() is not None
+        elif type(include_device_engineering) is not bool:
+            raise ValueError("snapshot engineering flag must be a boolean or omitted")
         include_device_metadata = include_device_metadata or include_organization_retirement
         include_collection_config = include_collection_config or include_device_metadata
         include_site_profile = include_site_profile or include_collection_config
         include_rail = include_rail or include_site_profile
-        schema = 6 if include_organization_retirement else 5 if include_device_metadata else (4 if include_collection_config else (3 if include_site_profile else (2 if include_rail else 1)))
+        schema = 7 if include_device_engineering else 6 if include_organization_retirement else 5 if include_device_metadata else (4 if include_collection_config else (3 if include_site_profile else (2 if include_rail else 1)))
         projections = _STATIC_EXPORT_PROJECTIONS + (_STATIC_RAIL_PROJECTIONS if include_rail else ())
         if include_site_profile:
             projections += _STATIC_SITE_PROJECTIONS
@@ -938,6 +954,8 @@ class IntegerSite:
             projections += _STATIC_METADATA_PROJECTIONS
         if include_organization_retirement:
             projections += _STATIC_ORG_RETIREMENT_PROJECTIONS
+        if include_device_engineering:
+            projections += _STATIC_ENGINEERING_PROJECTIONS
         # Writer approval digests bind canonical bytes, not an in-memory
         # record graph.  Emit exact sorted-key JSON in bounded row chunks,
         # retaining the one Static read transaction and all size/ID checks.
@@ -983,6 +1001,11 @@ class IntegerSite:
                 raise ValueError("Static organization retirement requires exact schema-6 export scope")
             if retire_present:
                 _verify_org_retirement_schema(db)
+            engineering_present=db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_engineering_attributes'").fetchone() is not None
+            if engineering_present != include_device_engineering:
+                raise ValueError("Static engineering attributes require exact schema-7 export scope")
+            if engineering_present:
+                _verify_exact_table(db,"device_engineering_attributes",_DEVICE_ENGINEERING_DDL,"Static device engineering attributes")
             for table_index, (table, columns, integer_ids) in enumerate(sorted(projections)):
                 if table_index:
                     append(b",")
@@ -1821,11 +1844,13 @@ def _build_integer_site(
                 connection.execute("PRAGMA defer_foreign_keys=ON")
                 if "device_metadata" in snapshot.records:
                     connection.execute(_DEVICE_METADATA_DDL)
+                if "device_engineering_attributes" in snapshot.records:
+                    connection.execute(_DEVICE_ENGINEERING_DDL)
                 if "organization_retirements" in snapshot.records:
                     _create_org_retirement_schema(connection)
                 projections = (
                     _STATIC_EXPORT_PROJECTIONS + _STATIC_RAIL_PROJECTIONS
-                    + _STATIC_SITE_PROJECTIONS + _STATIC_COLLECTION_PROJECTIONS + _STATIC_METADATA_PROJECTIONS + _STATIC_ORG_RETIREMENT_PROJECTIONS
+                    + _STATIC_SITE_PROJECTIONS + _STATIC_COLLECTION_PROJECTIONS + _STATIC_METADATA_PROJECTIONS + _STATIC_ORG_RETIREMENT_PROJECTIONS + _STATIC_ENGINEERING_PROJECTIONS
                 )
                 for table, columns, _integer_ids in projections:
                     if table not in snapshot.records:
