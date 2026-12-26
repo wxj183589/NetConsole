@@ -905,6 +905,31 @@ def _require_raw_tasks_history_binding(site: _ReadOnlySite, item: CollectionHist
         raise PermissionError("collection Raw Tasks/History terminal binding differs")
 
 
+def read_closed_collection_task(site: _ReadOnlySite, task_id: int) -> CollectionTaskStatus | None:
+    """Read terminal Tasks only when its committed History row agrees exactly."""
+    _require_collection_read_domains(site, "tasks", "history")
+    task_id = _positive(task_id, "task_id")
+    with site.transaction_guard():
+        status = read_collection_task(site, task_id)
+        if status is None or status.state not in {
+            "COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED",
+        }:
+            return status
+        item = read_collection_history_task(site, task_id)
+        if item is None:
+            raise ValueError("terminal collection Tasks row has no committed History row")
+        _require_raw_tasks_history_binding(site, item)
+        if (status.task_id, status.session_id, status.operation, status.state, status.outcome, status.fact_count,
+                status.completed_at_ns, status.raw_receipt_sha256) != (
+                item.task_id, item.session_id, item.operation,
+                {"OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY", "FAILED": "FAILED",
+                 "CANCELLED": "CANCELLED", "DRAIN_UNCONFIRMED": "DRAIN_UNCONFIRMED"}.get(item.outcome),
+                item.outcome, item.fact_count, item.observed_at_ns, item.raw_receipt_sha256,
+        ):
+            raise ValueError("terminal collection Tasks status differs from committed History")
+        return status
+
+
 def read_collection_history(
     site: _ReadOnlySite, *, operation: str, device_id: int | None, address_id: int | None,
     after_observed_at_ns: int = 0, before_observed_at_ns: int | None = None, limit: int = 100,

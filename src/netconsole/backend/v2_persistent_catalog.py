@@ -79,7 +79,8 @@ from netconsole.repositories.v2_persistent_catalog import (
     open_pinned_live_static_catalog_scope,
 )
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    read_closed_collection_raw, read_collection_history, read_collection_raw_evidence, read_collection_task,
+    read_closed_collection_raw, read_closed_collection_task, read_collection_history, read_collection_raw_evidence,
+    read_collection_task,
     validate_collection_history_tasks_binding,
 )
 from netconsole.backend.v2_unattended_history_export import (
@@ -877,7 +878,7 @@ def open_v2_persistent_catalog(
             if task is None:
                 raise HTTPException(400, "invalid collection task identity", headers=_NO_STORE)
             try:
-                status = (read_collection_task(site, task) if "tasks" in site.domains
+                status = (read_closed_collection_task(site, task) if {"tasks", "history"}.issubset(site.domains)
                           else live_finite_task_evidence(task).task)
             except PermissionError:
                 raise HTTPException(403, "finite collection Tasks readback not approved", headers=_NO_STORE) from None
