@@ -147,7 +147,22 @@ def test_verified_raw_first_history_idempotence_and_exact_read(native_mr):
     assert events == ["1.raw","1.receipt"] and raw.read_bytes() == _RESPONSE
     with pytest.raises(ValueError, match="committed observations differ"):
         mesh.read_mr_mesh(approval)
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        bind_existing_collection_task, finish_collection_task, transition_collection_task,
+    )
+    with mesh._reserve_persistent_v2_collector(slot.reservation,
+            approved_static_file_id=slot.static_file_id,approved_tasks_file_id=slot.tasks_file_id) as owned:
+        admission=bind_existing_collection_task(owned,task_id=slot.task_id,session_id=slot.session_id,
+            operation="MR_MESH_LINK",source_id=slot.target.source.source_id,generation_id=slot.target.source.generation_id,
+            device_id=slot.target.device_id,address_id=slot.target.address_id,role=slot.target.role)
+        transition_collection_task(owned,admission,expected="DISPATCH_CLAIMED",state="RUNNING")
     assert mesh.project_mr_mesh(approval) == 2
+    with mesh._reserve_persistent_v2_collector(slot.reservation,
+            approved_static_file_id=slot.static_file_id,approved_tasks_file_id=slot.tasks_file_id) as owned:
+        finish_collection_task(owned,admission,outcome="OBSERVED",fact_count=2,
+            raw_receipt_sha256=approval.receipt_sha256,raw_file_id=slot.raw_file_id,
+            receipt_file_id=slot.receipt_file_id,raw_locator="mr_mesh_link/session-12/1.raw",
+            observed_at_ns=approval.received_ns)
     assert mesh.project_mr_mesh(approval) == 2
     with closing(site._open("tasks")) as db:
         assert db.execute(
@@ -192,15 +207,9 @@ def test_failed_or_zero_command_preserves_raw_and_does_not_invent_observation(na
         assert db.execute("SELECT count(*) FROM mr_mesh_link_observations").fetchone()==(0,)
 
 
-def test_stale_generation_and_completed_task_never_backfill(native_mr):
+def test_stale_generation_never_projects_captured_mr_raw(native_mr):
     site,slot,raw,_,_,confirm=native_mr
     approval=confirm()
-    with closing(site._open("tasks",writable=True)) as db,db:
-        db.execute("UPDATE tasks SET state='COMPLETED' WHERE task_id=11")
-    with pytest.raises(ValueError,match="committed observations differ"):
-        mesh.project_mr_mesh(approval)
-    with closing(site._open("tasks",writable=True)) as db,db:
-        db.execute("UPDATE tasks SET state='DISPATCH_CLAIMED' WHERE task_id=11")
     site.enroll_source_generation(slot.target.source.source_id)
     with pytest.raises(PermissionError,match="scope changed"):
         mesh.project_mr_mesh(approval)
@@ -265,57 +274,73 @@ def test_optional_history_capability_does_not_rebuild_existing_sites(tmp_path):
         assert db.execute("SELECT 1 FROM sqlite_schema WHERE name='mr_mesh_link_observations'").fetchone() is None
 
 
-def test_private_mr_dispatch_captures_raw_and_projects_history(native_mr, monkeypatch):
-    from netconsole.backend import v2_product_mr_mesh_dispatch as dispatch_module
-    from netconsole.backend.v2_product_mr_mesh_dispatch import HostMrMeshDispatch, MrMeshDispatchBinding
-    from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
-
-    site, slot, raw, receipt, events, _ = native_mr
-    monkeypatch.setattr(dispatch_module, "pin_persistent_windows_root", mesh.pin_persistent_windows_root)
-    monkeypatch.setattr(dispatch_module, "_reserve_persistent_v2_collector", mesh._reserve_persistent_v2_collector)
-
-    def flush(path, payload):
-        events.append(path.name)
-        with path.open("rb+") as stream:
-            stream.write(payload)
-            stream.flush()
-            os.fsync(stream.fileno())
-
-    monkeypatch.setattr(
-        dispatch_module,
-        "_publish_approved_empty_pair",
-        lambda root, folder, **kwargs: _publish_approved_empty_pair(
-            root, folder, write_and_flush=flush, **kwargs,
-        ),
+def test_completed_mr_task_with_missing_facts_never_backfills(native_mr):
+    site,slot,raw,_,_,confirm=native_mr
+    approval=confirm()
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        bind_existing_collection_task, finish_collection_task, transition_collection_task,
     )
+    with mesh._reserve_persistent_v2_collector(slot.reservation,
+            approved_static_file_id=slot.static_file_id,approved_tasks_file_id=slot.tasks_file_id) as owned:
+        admission=bind_existing_collection_task(owned,task_id=slot.task_id,session_id=slot.session_id,
+            operation="MR_MESH_LINK",source_id=slot.target.source.source_id,generation_id=slot.target.source.generation_id,
+            device_id=slot.target.device_id,address_id=slot.target.address_id,role=slot.target.role)
+        transition_collection_task(owned,admission,expected="DISPATCH_CLAIMED",state="RUNNING")
+        finish_collection_task(owned,admission,outcome="OBSERVED",fact_count=2,
+            raw_receipt_sha256=approval.receipt_sha256,raw_file_id=slot.raw_file_id,
+            receipt_file_id=slot.receipt_file_id,raw_locator="mr_mesh_link/session-12/1.raw",
+            observed_at_ns=approval.received_ns)
+    with pytest.raises(ValueError,match="committed observations differ"):
+        mesh.project_mr_mesh(approval)
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT count(*) FROM mr_mesh_link_observations").fetchone()==(0,)
+    assert raw.read_bytes()==_RESPONSE
 
-    class Host:
-        host = "192.0.2.12"
 
-        def __init__(self):
-            self.calls = []
+def test_private_mr_dispatch_captures_raw_and_projects_history(formal_mr_owner, monkeypatch):
+    from contextlib import contextmanager
+    from netconsole.backend import v2_product_mr_mesh_approval as owner_module
+    from netconsole.core.v2_collection_resources import ResourceSample
+    site,slot,raw,receipt,events,_record,host,bind=formal_mr_owner
+    events.clear()
 
-        def send_command_timing(self, command_string, **kwargs):
-            self.calls.append((command_string, kwargs))
-            return _RESPONSE.decode()
+    @contextmanager
+    def open_session(actual, *, credential_provider, budget, sample, stop):
+        assert actual==slot
+        assert credential_provider(actual)=="authorized-fixture"
+        events.append("session-open")
+        try:
+            yield host
+        finally:
+            events.append("session-closed")
 
-    host = Host()
-    binding = MrMeshDispatchBinding(slot, "a" * 32)
-    budget = ResourceBudget()
-    dispatch = HostMrMeshDispatch(
-        binding, session=host, revalidate=lambda: binding, budget=budget,
-        sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
-    )
-    outcome = dispatch.run()
-    assert outcome.observations == 2
-    assert len(host.calls) == 1 and events == ["1.raw", "1.receipt"]
+    monkeypatch.setattr(owner_module,"open_native_mr_mesh_ssh_session",open_session)
+    owner=owner_module.bind_product_mr_mesh_owner(bind.selection,bind.receipt,"a"*32,
+        credential_provider=lambda _slot:"authorized-fixture",budget=bind.budget,
+        sample=lambda:ResourceSample(bind.budget.disk_soft_bytes+1))
+    assert owner is not None
+    result=owner.run()
+    assert result["status"]=="observed" and result["count"]==2
+    assert events==["session-open","1.raw","1.receipt","session-closed"]
     assert raw.read_bytes() == _RESPONSE
-    assert sha256(receipt.read_bytes()).hexdigest() == outcome.projection.receipt_sha256
+    receipt_sha=sha256(receipt.read_bytes()).hexdigest()
+    assert receipt_sha==result["raw_receipt_sha256"]
     with closing(site._open("tasks")) as db:
-        assert db.execute(
-            "SELECT operation,outcome,fact_count FROM collection_admissions WHERE task_id=11",
-        ).fetchone() == ("MR_MESH_LINK", "OBSERVED", 2)
-    assert dispatch.verify_owner_completed(outcome) == 2
+        assert db.execute("SELECT state FROM tasks WHERE task_id=11").fetchone()==("COMPLETED",)
+        assert db.execute("SELECT operation,outcome,fact_count FROM collection_admissions WHERE task_id=11").fetchone()==("MR_MESH_LINK","OBSERVED",2)
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT operation,outcome,fact_count,raw_locator FROM collection_history_index WHERE task_id=11").fetchone()==(
+            "MR_MESH_LINK","OBSERVED",2,"mr_mesh_link/session-12/1.raw")
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
+    from netconsole.backend.v2_product_runtime_mr_history import _verified_command
+    with mesh._reserve_persistent_v2_collector(slot.reservation,
+            approved_static_file_id=slot.static_file_id,approved_tasks_file_id=slot.tasks_file_id) as owned, \
+         mesh.pin_persistent_windows_root(slot.reservation.enrollment.root) as root:
+        item=read_collection_history_task(owned,slot.task_id)
+        assert item is not None
+        command,payload,body=_verified_command(owned,root,item,include_raw=True)
+    assert payload==_RESPONSE and sha256(body).hexdigest()==receipt_sha
+    assert len(command["observations"])==2
 
 
 def test_private_mr_dispatch_retains_raw_when_task_changes(native_mr, monkeypatch):
