@@ -79,6 +79,17 @@ def test_heartbeat_dispatch_does_not_park_native_drained_owner():
     assert owner._scheduled is None
 
 
+def test_heartbeat_task_snapshot_reports_database_failure_as_unavailable():
+    owner = _HeartbeatProductOwner.__new__(_HeartbeatProductOwner)
+
+    def unavailable():
+        raise sqlite3.DatabaseError("synthetic Tasks read failure")
+
+    owner._application = SimpleNamespace(collection_tasks=unavailable)
+
+    assert owner.task_snapshot() == {"status": "UNAVAILABLE", "tasks": []}
+
+
 def _fixture(monkeypatch, tmp_path, *, enabled=True, native=False):
     root_path = tmp_path / "fixture"
     directory = root_path / "12"
