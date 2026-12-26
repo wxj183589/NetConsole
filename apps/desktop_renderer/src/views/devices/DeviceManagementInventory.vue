@@ -234,6 +234,12 @@ function clearSelection() {
   selectionNotice.value = ''
   void restorePageSelection()
 }
+function invertPageSelection() {
+  if (busy.value || loading.value || !canSelect.value || !currentInventoryScope()) return
+  const selectedIds = new Set(selection.value.map(row => identity(row.device_id)))
+  updateSelection(rows.value.filter(row => !row.retired && !selectedIds.has(identity(row.device_id))))
+  void restorePageSelection()
+}
 function updateSelection(currentRows: InventoryDevice[]) {
   if (restoringSelection || loading.value || busy.value || !canSelect.value) return
   const byId = new Map(rows.value.map(row => [identity(row.device_id), row]))
@@ -482,6 +488,7 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
           <div class="action-bar">
             <el-button data-testid="inventory-create" type="primary" :icon="Plus" :disabled="!capability.create || busy" @click="openCreate(group)">新建设备</el-button>
             <el-button :icon="Refresh" :loading="loading" @click="refresh">刷新</el-button>
+            <el-button data-testid="inventory-invert-page" :disabled="busy || loading || !canSelect || !rows.some(row => !row.retired)" @click="invertPageSelection">{{ t('devices.inventory.invert_page', '反选本页') }}</el-button>
             <el-button data-testid="inventory-batch-import" :disabled="!batchCreateAllowed||busy" @click="importOpen=true">导入</el-button>
             <el-button v-if="organizationRenameEnabled" data-testid="inventory-organization-manage" :disabled="busy||loading||!organizations.length" @click="openOrganizationRename">{{ t('devices.inventory.organization_manage', '管理组织名称') }}</el-button>
             <el-button :loading="exportBusy" :disabled="exportBusy || busy || loading || !loaded || !!error || !rows.length"

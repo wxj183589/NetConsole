@@ -120,6 +120,56 @@ describe('mature persistent inventory', () => {
     wrapper.unmount()
   })
 
+  it('inverts current-page devices while retaining other pages and excluding retired devices', async () => {
+    const other = { ...device, device_id: '9007199254740994', name: 'Other page switch' }
+    const retired = { ...device, device_id: '9007199254740995', name: 'Retired switch', retired: true }
+    m.list.mockResolvedValueOnce(page([device])).mockResolvedValueOnce(page([other, retired], null))
+    const wrapper = open()
+    try {
+      await flushPromises()
+      await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+      expect(wrapper.text()).toContain('已选 1 台 · 本页 1 台')
+      await clickText(wrapper, '下一页'); await flushPromises()
+      await wrapper.get('[data-testid="inventory-invert-page"]').trigger('click'); await flushPromises()
+      expect(wrapper.text()).toContain('已选 2 台 · 本页 1 台')
+      await wrapper.get('[data-testid="inventory-invert-page"]').trigger('click'); await flushPromises()
+      expect(wrapper.text()).toContain('已选 1 台 · 本页 0 台')
+      expect(m.update).not.toHaveBeenCalled()
+      expect(m.retire).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
+  it('preserves an existing 100-device selection when page inversion would exceed the limit', async () => {
+    const devices = Array.from({ length: 100 }, (_, index) => ({ ...device,
+      device_id: String(BigInt(highId) + BigInt(index)), name: 'Switch ' + index }))
+    const other = { ...device, device_id: '9007199254741199' }
+    m.list.mockResolvedValueOnce(page(devices.slice(0,50), devices[49]!.device_id))
+      .mockResolvedValueOnce(page(devices.slice(50), devices[99]!.device_id)).mockResolvedValueOnce(page([other], null))
+    const wrapper = open()
+    try {
+      await flushPromises()
+      await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+      await clickText(wrapper, '下一页'); await flushPromises()
+      await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+      await clickText(wrapper, '下一页'); await flushPromises()
+      await wrapper.get('[data-testid="inventory-invert-page"]').trigger('click'); await flushPromises()
+      expect(wrapper.text()).toContain('已选 100 台 · 本页 0 台')
+      expect(wrapper.text()).toContain('最多选择 100 台设备，本次超限选择未保存。')
+    } finally { wrapper.unmount() }
+  })
+
+  it('rejects page inversion if the Electron runtime has changed its site binding', async () => {
+    const wrapper = open()
+    try {
+      await flushPromises()
+      m.runtime.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: { siteId: '9', launchId: launch } })
+      await wrapper.get('[data-testid="inventory-invert-page"]').trigger('click'); await flushPromises()
+      expect(wrapper.find('[aria-label="已选设备操作"]').exists()).toBe(false)
+      expect(m.update).not.toHaveBeenCalled()
+      expect(m.retire).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
   it('opens the original organization workspace from a trusted device readback, never an editable identifier', async () => {
     const wrapper = open(); await flushPromises()
     await clickText(wrapper, '详情'); await flushPromises()

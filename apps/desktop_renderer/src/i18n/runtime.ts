@@ -10,6 +10,7 @@ import type { SystemLanguage } from '../types/systemSettings'
 
 const locale = ref<SystemLanguage>('zh_CN')
 const en: Record<string, string> = {
+  'devices.inventory.invert_page': 'Invert page selection',
   'ac.web.open': 'Open AC Web',
   'ac.web.https_port': 'Open the selected management address on HTTPS port 443 in the browser',
   'ac.web.open_failed': 'Could not open the AC Web management address',
