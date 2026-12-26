@@ -191,6 +191,9 @@ async function read(cursor?: string) {
   }
 }
 function selectAddress(id: string) {
+  opticalCollectionGeneration++
+  opticalCollecting.value = false
+  opticalCollectionResult.value = undefined
   selectedAddress.value = id
   void read()
 }
