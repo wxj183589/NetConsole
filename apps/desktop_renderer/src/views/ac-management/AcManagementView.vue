@@ -903,8 +903,10 @@ function refreshNativeAcCurrentAfterBatch(result: AcResourceBatchStatus): void {
   const readbackKey = `${result.batch_id || 'terminal'}:${result.status}:${successful.map(item => `${item.ac_id}:${item.address_id}:${item.state}`).join(',')}`
   if (readbackKey === nativeAcBatchReadbackKey) return
   nativeAcBatchReadbackKey = readbackKey
-  nativeAcBatchHistoryTarget.value = successful[0] || null
-  nativeAcBatchHistoryRevision.value += 1
+  if (!nativeAcBatchHistoryTarget.value) {
+    nativeAcBatchHistoryTarget.value = successful[0] || null
+    if (nativeAcBatchHistoryTarget.value) nativeAcBatchHistoryRevision.value += 1
+  }
   const detail = nativeControllerDetail.value
   const addressId = nativeAcResourceAddressId.value
   const current = detail && addressId ? successful.find(item => item.state === 'observed'

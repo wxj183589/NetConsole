@@ -1048,7 +1048,9 @@ it('submits multiple AC resource targets once and stops the owned batch through 
     { ac_id: ac1.device_id, address_id: '11', role: 'PRIMARY', address: ac1.primary_address, name: ac1.name, state: 'observed', reason: null, task_id: '51', session_id: '61', fact_count: 4, raw_receipt_sha256: 'c'.repeat(64) },
     { ac_id: ac2.device_id, address_id: '12', role: 'PRIMARY', address: ac2.primary_address, name: ac2.name, state: 'readback_unconfirmed', reason: 'capture_or_verified_readback_failed', task_id: '52', session_id: '62', fact_count: null, raw_receipt_sha256: null },
   ] }
-  const cancelled = { ...running, status: 'cancelled', items: running.items.map(item => ({ ...item, state: 'cancelled' })) }
+  const cancelled = { ...running, status: 'cancelled', items: [
+    running.items[0]!, { ...running.items[1]!, state: 'cancelled' as const },
+  ] }
   mocks.nativeBinding = scope
   mocks.acResourceBatchSupported = true
   mocks.runtimeCollectionOperations = ['ac-fit-ap-resources']
@@ -1108,7 +1110,11 @@ it('submits multiple AC resource targets once and stops the owned batch through 
     expect(stoppedResults).toContain('61')
     expect(stoppedResults).toContain('4')
     expect(stoppedResults).toContain('c'.repeat(64))
-    expect(mocks.getNativeAcResourceCurrent.mock.calls.length).toBe(currentReadsBeforeBatch)
+    const selectedHistory = wrapper.findAllComponents(V2CollectionHistoryPanel).find(panel =>
+      panel.props('operation') === 'AC_FIT_AP_RESOURCES',
+    )
+    expect(selectedHistory?.props()).toMatchObject({ deviceId: ac2.device_id, addressId: '12', addressRole: 'PRIMARY' })
+    expect(mocks.getNativeAcResourceCurrent.mock.calls.length).toBeGreaterThan(currentReadsBeforeBatch)
   } finally {
     wrapper.unmount()
     setSiteContextMode('legacy')
