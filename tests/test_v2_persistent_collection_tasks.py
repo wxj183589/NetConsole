@@ -868,3 +868,28 @@ def test_bounded_exact_tasks_snapshot_matches_individual_reads_without_filling_m
     view.closed.set()
     with pytest.raises((ValueError,PermissionError)):
         read_collection_tasks(view,requested)
+
+
+@pytest.mark.parametrize("column,value", [
+    ("raw_receipt_sha256", "a" * 64),
+    ("raw_file_id", "b" * 32),
+    ("receipt_file_id", "c" * 32),
+    ("raw_locator", "heartbeat/run-9/1.raw"),
+    ("error_code", "partial-terminal-write"),
+    ("source_id", 8),
+    ("generation_id", 9),
+])
+def test_pending_heartbeat_recovery_rejects_partial_or_mismatched_tasks_evidence(collection_site, column, value):
+    from netconsole.repositories.v2_persistent_collection_tasks import read_pending_heartbeat_recovery_page
+
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    admission = admit_collection_task(
+        view, operation="HEARTBEAT", session_id=None, source_id=2, generation_id=3,
+        device_id=4, address_id=5, role="PRIMARY", admitted_at_ns=100,
+    )
+    transition_collection_task(view, admission, expected="ADMITTED", state="RUNNING")
+    with closing(sqlite3.connect(collection_site.directory / "tasks.sqlite3")) as db, db:
+        db.execute(f"UPDATE collection_admissions SET {column}=? WHERE task_id=?", (value, admission.task_id))
+
+    with pytest.raises(PermissionError, match="partial terminal or mismatched identity"):
+        read_pending_heartbeat_recovery_page(view, source_id=2, generation_id=3, before_session_id=None)
