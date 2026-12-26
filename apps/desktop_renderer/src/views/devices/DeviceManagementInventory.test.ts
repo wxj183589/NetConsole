@@ -1800,6 +1800,24 @@ describe('mature inventory write authorization', () => {
     wrapper.unmount()
   })
 
+  it.each(['destination organization changed', 'destination organization retired'])(
+    'reports a definitive organization-target rejection for %s', async reason => {
+      m.ready.mockResolvedValue({ ...ready, metadata_edit_enabled: true, device_batch_organization_enabled: true })
+      m.moveBatch.mockReset().mockRejectedValue(new ApiRequestError(reason, 409))
+      const wrapper = open(); await flushPromises()
+      await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+      const destination = wrapper.findComponent('[data-testid="inventory-batch-destination"]')
+      if (!("vm" in destination)) throw new Error("expected selected organization Vue component")
+      ;(destination as VueWrapper).vm.$emit('update:modelValue', '1'); await flushPromises()
+      await wrapper.get('[data-testid="inventory-batch-organization"]').trigger('click'); await flushPromises()
+      expect(m.moveBatch).toHaveBeenCalledTimes(1)
+      expect(wrapper.text()).toContain('目标组织已变化或退役，整批未写入。请刷新组织结构后重新选择目标。')
+      expect(wrapper.text()).not.toContain('批量结果未确认')
+      expect(m.success).not.toHaveBeenCalled()
+      wrapper.unmount()
+    },
+  )
+
   it('keeps explicit batch selection across pages, rejects over-budget additions, and clears selections on a scope change', async () => {
     const makeRows = (start: number, end: number) => Array.from({ length: end - start }, (_, index) => ({
       ...device, device_id: (BigInt(highId) + BigInt(start + index)).toString(), name: 'Switch ' + (start + index),
