@@ -639,7 +639,8 @@ const nativeOpticalBatchAvailable = computed(() => {
 const nativeOpticalParentAvailable = computed(() => {
   nativeRuntimeRevision.value
   return Boolean(nativeScope.value && getRuntimeConfig().v2OpticalBatch
-    && getRuntimeConfig().v2RuntimeCollectionOperations?.includes('fit-ap'))
+    && ['fit-ap', 'ac-fit-ap-resources', 'switch-lldp', 'switch-port-inventory'].every(operation =>
+      getRuntimeConfig().v2RuntimeCollectionOperations?.includes(operation)))
 })
 const currentNativeBatchId = ref<string>()
 let batchAttempt: { batchId?:string; targets:NativeApSelectionTarget[] } | undefined

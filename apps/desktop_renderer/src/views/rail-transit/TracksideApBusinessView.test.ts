@@ -751,7 +751,15 @@ describe('TracksideApBusinessView mounted behavior', () => {
     ] })
     await router.push({ name: 'rail-trackside-ap-business', query: { org_id: orgId, org_site: scope.siteId, org_launch: scope.launchId, org_children: '1' } })
     await router.isReady()
-    const wrapper = mount(TracksideApBusinessView, { global: { plugins: [router], directives: { loading: () => undefined }, stubs: {
+    let wrapper = mount(TracksideApBusinessView, { global: { plugins: [router], directives: { loading: () => undefined }, stubs: {
+      ...ElementStubs, NcDataTable: NcDataTableStub, NcMultiValueFilter: NcMultiValueFilterStub,
+      NcFloatingWindow: defineComponent({ props: { modelValue: Boolean, title: String }, template: '<div v-if="modelValue"><h2>{{ title }}</h2><slot /></div>' }),
+    } } })
+    await flushPromises()
+    expect(button(wrapper, '更新全部光衰').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+    platformMocks.v2RuntimeCollectionOperations = ['fit-ap', 'ac-fit-ap-resources', 'switch-lldp', 'switch-port-inventory']
+    wrapper = mount(TracksideApBusinessView, { global: { plugins: [router], directives: { loading: () => undefined }, stubs: {
       ...ElementStubs, NcDataTable: NcDataTableStub, NcMultiValueFilter: NcMultiValueFilterStub,
       NcFloatingWindow: defineComponent({ props: { modelValue: Boolean, title: String }, template: '<div v-if="modelValue"><h2>{{ title }}</h2><slot /></div>' }),
     } } })
