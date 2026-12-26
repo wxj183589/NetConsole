@@ -6,6 +6,7 @@ import ArchiveMeshApEvidence from './ArchiveMeshApEvidence.vue'
 import GroundArchiveWmeshSwitches from './GroundArchiveWmeshSwitches.vue'
 import NativeMrArchiveWorkspace from './NativeMrArchiveWorkspace.vue'
 import GroundNativeHistoryPlayback from '../../components/ground-unattended/GroundNativeHistoryPlayback.vue'
+import VehicleQualityHistoryReport from './VehicleQualityHistoryReport.vue'
 import GroundLossEventContext from './GroundLossEventContext.vue'
 import HistoryV2TrackCard from '../../components/charts/HistoryV2Track.vue'
 import V2PageHeader from '../../components/workspace/V2PageHeader.vue'
@@ -95,7 +96,7 @@ function nativeTime(index: 0 | 1): string {
 }
 let removeNativeStatusListener: (() => void) | undefined
 // Native navigation stays independent of legacy session IDs and queries.
-const nativeHistoryTab = ref<'ground' | 'mr-archive' | 'syslog'>('ground')
+const nativeHistoryTab = ref<'ground' | 'mr-archive' | 'syslog' | 'vehicle-quality'>('ground')
 const activeTab = ref<TabKey>('ground')
 const overlaySyslog = ref(false)
 const result = ref<HistoryV2Result | null>(null)
@@ -855,6 +856,10 @@ function formatTime(value: string): string {
         </template>
         <NativeMrArchiveWorkspace v-else-if="item.key === 'mr-archive' && nativeHistoryTab === 'mr-archive'" />
         <GroundNativeHistoryPlayback v-else-if="item.key === 'syslog' && nativeHistoryTab === 'syslog'" syslog-only />
+      </el-tab-pane>
+      <el-tab-pane name="vehicle-quality" label="车辆质量历史" lazy>
+        <VehicleQualityHistoryReport v-if="nativeHistoryTab === 'vehicle-quality' && nativeScope" :site-id="nativeScope.siteId" />
+        <p v-else-if="nativeHistoryTab === 'vehicle-quality'" role="status">等待当前局点只读绑定</p>
       </el-tab-pane>
     </el-tabs>
     <el-tabs v-else v-model="activeTab" class="history-v2-tabs">
