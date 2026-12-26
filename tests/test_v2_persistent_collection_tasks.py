@@ -888,6 +888,45 @@ def test_formal_collection_history_http_rejects_tasks_history_terminal_mismatch(
     assert response.status_code == 403
 
 
+def test_formal_collection_task_status_rejects_tasks_history_terminal_mismatch(collection_site, monkeypatch):
+    from contextlib import contextmanager
+    from fastapi.testclient import TestClient
+    from netconsole.backend import v2_persistent_catalog as backend
+
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    admission = admit_collection_task(
+        view, operation="SWITCH_LLDP", session_id=None, source_id=2, generation_id=3,
+        device_id=4, address_id=5, role="PRIMARY", admitted_at_ns=20,
+    )
+    transition_collection_task(view, admission, expected="ADMITTED", state="RUNNING")
+    raw_path = collection_site.directory / "raw" / "switch_lldp" / f"session-{admission.session_id}" / "1.raw"
+    raw_path.parent.mkdir(parents=True)
+    raw_path.write_bytes(b"committed switch evidence")
+    receipt = json.dumps({"kind": "switch-lldp", "raw_sha256": hashlib.sha256(raw_path.read_bytes()).hexdigest()},
+                         separators=(",", ":")).encode()
+    raw_path.with_suffix(".receipt").write_bytes(receipt)
+    finish_collection_task(
+        view, admission, outcome="OBSERVED", fact_count=1, raw_receipt_sha256=hashlib.sha256(receipt).hexdigest(),
+        raw_file_id="b" * 32, receipt_file_id="c" * 32,
+        raw_locator=f"switch_lldp/session-{admission.session_id}/1.raw", observed_at_ns=21,
+    )
+    with closing(sqlite3.connect(collection_site.directory / "history.sqlite3")) as db, db:
+        db.execute("UPDATE collection_history_index SET outcome='FAILED' WHERE task_id=?", (admission.task_id,))
+
+    @contextmanager
+    def held(_enrollment):
+        yield view
+
+    monkeypatch.setattr(backend, "open_pinned_catalog_scope", held)
+    token, launch = "synthetic-desktop-session-task-mismatch-12345", "f" * 32
+    enrollment = backend.TrustedV2CatalogEnrollment(view.directory.parent, 1, "e" * 64)
+    endpoint = f"/api/v2/integer/collection-tasks/{admission.task_id}"
+    params = {"site_id": "1", "requested_launch_id": launch}
+    with backend.open_v2_persistent_catalog(enrollment, session_token=token, launch_id=launch) as app, TestClient(app) as client:
+        response = client.get(endpoint, params=params, headers={"x-netconsole-session": token})
+    assert response.status_code == 403
+
+
 def test_completed_heartbeat_exact_locator_index_and_bounded_old_root_fallback(collection_site):
     from netconsole.repositories.v2_integer_foundation import _COLLECTION_HISTORY_RAW_LOCATOR_DDL
     from netconsole.repositories.v2_persistent_collection_tasks import read_completed_heartbeat_raw_binding
