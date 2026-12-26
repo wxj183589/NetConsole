@@ -209,12 +209,12 @@ async function loadHistory(nextPage = false) {
     })
     if (request.signal.aborted || historyRequest !== request || key !== historyKey.value) return
     if (identity(result.site_id) !== target.siteId || result.launch_id !== target.launchId || result.operation !== target.operation
-      || result.device_id !== target.deviceId || result.address_id !== target.addressId
+      || identity(result.device_id) !== target.deviceId || identity(result.address_id) !== target.addressId
       || result.evidence !== 'COMMITTED_RAW_AND_CURRENT_INDEX' || !Array.isArray(result.items) || result.items.length > 20) throw new Error('档案历史范围已变化')
     let previous = last ? [BigInt(identity(last.observed_at_ns)), BigInt(identity(last.task_id))] : [0n, 0n]
     for (const item of result.items) {
       const stamp = BigInt(identity(item.observed_at_ns)), task = BigInt(identity(item.task_id))
-      if (identity(item.site_id) !== target.siteId || item.device_id !== target.deviceId || item.address_id !== target.addressId
+      if (identity(item.site_id) !== target.siteId || identity(item.device_id) !== target.deviceId || identity(item.address_id) !== target.addressId
         || item.role !== target.role || item.operation !== target.operation || !outcomeLabels[item.outcome]
         || (item.fact_count !== null && (!Number.isSafeInteger(item.fact_count) || item.fact_count < 0))
         || (item.raw_receipt_sha256 !== null && !/^[0-9a-f]{64}$/.test(item.raw_receipt_sha256))
@@ -240,7 +240,7 @@ async function readRaw(item: V2CollectionHistoryItem) {
   rawPreview.value = undefined
   historyError.value = ''
   try {
-    const payload = await getV2CollectionHistoryRawEvidence(target, item.task_id, item.raw_receipt_sha256, request.signal)
+    const payload = await getV2CollectionHistoryRawEvidence(target, identity(item.task_id), item.raw_receipt_sha256, request.signal)
     if (request.signal.aborted || rawRequest !== request || key !== historyKey.value) return
     rawPreview.value = { bytes: payload.byteLength, text: new TextDecoder().decode(payload.slice(0, 8192)), truncated: payload.byteLength > 8192 }
   } catch {
