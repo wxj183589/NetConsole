@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -604,26 +604,9 @@ def read_collection_task(site: _ReadOnlySite, task_id: int) -> CollectionTaskSta
 
 
 def read_collection_task_summary(site: _ReadOnlySite, task_id: int) -> CollectionTaskStatus | None:
-    """Read a task summary only when the durable session ownership agrees."""
-    _require_collection_read_domains(site, "tasks")
-    task_id = _positive(task_id, "task_id")
-    with site.transaction_guard(), closing(site._open("tasks")) as db:
-        db.execute("BEGIN")
-        _verify_collection_schema(db, "tasks")
-        row = db.execute(
-            """SELECT ca.task_id,ca.session_id,ca.operation,t.state,ca.outcome,ca.fact_count,ca.completed_at_ns,
-                      ca.source_id,ca.generation_id,t.task_id,s.task_id,s.source_id,s.generation_id
-               FROM collection_admissions AS ca LEFT JOIN tasks AS t ON t.task_id=ca.task_id
-               LEFT JOIN sessions AS s ON s.session_id=ca.session_id WHERE ca.task_id=?""",
-            (task_id,),
-        ).fetchone()
-    if not site.active():
-        raise ValueError("persistent collection Tasks lease ended during query")
-    if row is None:
-        return None
-    if row[9:] != (task_id, task_id, row[7], row[8]):
-        raise ValueError("persisted task session ownership differs")
-    return CollectionTaskStatus(*row[:7])
+    """Use the Tasks-only exact status checks without exposing Raw metadata."""
+    status = read_collection_task(site, task_id)
+    return None if status is None else replace(status, raw_receipt_sha256=None)
 
 
 def read_pending_heartbeat_recovery_page(site, *, source_id, generation_id, before_session_id):

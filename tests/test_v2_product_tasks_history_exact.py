@@ -148,3 +148,34 @@ def test_exact_tasks_summary_rejects_non_tasks_lease(collection_raw_pair, monkey
             headers={"x-netconsole-session": token},
         )
         assert response.status_code == 409
+
+
+@pytest.mark.parametrize("damage", ["state", "outcome", "receipt_identity"])
+def test_exact_tasks_summary_rejects_conflicting_persisted_status(collection_raw_pair, monkeypatch, damage):
+    view, admission, raw, receipt = collection_raw_pair
+    tasks = view.directory / "tasks.sqlite3"
+    with closing(sqlite3.connect(tasks)) as db, db:
+        if damage == "state":
+            db.execute("UPDATE tasks SET state='RUNNING' WHERE task_id=?", (admission.task_id,))
+        elif damage == "outcome":
+            db.execute("UPDATE collection_admissions SET outcome='FAILED' WHERE task_id=?", (admission.task_id,))
+        else:
+            db.execute(
+                "UPDATE collection_admissions SET receipt_file_id=raw_file_id WHERE task_id=?",
+                (admission.task_id,),
+            )
+
+    paths = tuple(view.directory / f"{domain}.sqlite3" for domain in ("static", "dynamic", "tasks", "history"))
+    paths += (raw, receipt)
+    before = tuple(path.read_bytes() for path in paths)
+    tasks_only = _ReadOnlySite(view.directory, view.site_id, Event(), domains=("tasks",))
+    app, token, launch = _open_closed_app(tasks_only, monkeypatch)
+    with app as opened, TestClient(opened) as client:
+        response = client.get(
+            f"/api/v2/integer/tasks/{admission.task_id}",
+            params={"site_id": str(view.site_id), "requested_launch_id": launch},
+            headers={"x-netconsole-session": token},
+        )
+    assert response.status_code == 409, response.text
+    assert response.headers["cache-control"] == "no-store"
+    assert tuple(path.read_bytes() for path in paths) == before
