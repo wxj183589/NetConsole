@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 import json
 import sqlite3
+from time import sleep
 
 from netconsole.application.rail_transit.v2_persistent_heartbeat import (
     HeartbeatNativeSeal, TrustedHeartbeatNativeRead, TrustedHeartbeatNativeSlot, _cold_project,
@@ -107,10 +108,21 @@ def _recover_slot(runtime, site, root, control, identity, candidate):
         if _cold_project(root, folder, held, proof.slot, proof.seal) != row:
             raise ValueError("Heartbeat recovery requires the existing exact Raw-derived Fact")
         admission = CollectionAdmission(site_id, task_id, session_id, "HEARTBEAT", source, generation, device, address, role)
-        finish_collection_task(
-            site, admission, outcome="OBSERVED", fact_count=1, raw_receipt_sha256=proof.seal.receipt_sha256,
+        evidence = dict(
+            outcome="OBSERVED", fact_count=1, raw_receipt_sha256=proof.seal.receipt_sha256,
             raw_file_id=slot.raw_file_id, receipt_file_id=slot.receipt_file_id, raw_locator=f"heartbeat/run-{run}/{sequence}.raw",
         )
+        try:
+            finish_collection_task(site, admission, **evidence)
+        except sqlite3.OperationalError as exc:
+            if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) != sqlite3.SQLITE_BUSY:
+                raise
+            # Keep the original proof and Raw handles pinned through the retry.
+            # A busy commit rolled back, so recheck the Fact before trying once.
+            sleep(0.05)
+            if read_heartbeat_recovery_fact(site, run, sequence) != row or _cold_project(root, folder, held, proof.slot, proof.seal) != row:
+                raise ValueError("Heartbeat committed evidence changed before recovery retry") from exc
+            finish_collection_task(site, admission, **evidence)
         return True
 
 
