@@ -1,5 +1,7 @@
 # NetConsole V2 实施路线图（implementation-roadmap）
 
+> 历史评估。NetConsole V2 是唯一正式产品，研发、集成和交付以 `nc-v2` 为准。V1 仓库、提交与原始数据只读保留，批量历史导入暂缓。
+
 ## 用途与边界
 
 本目录保存 NetConsole V2 第三轮实施路线图（00~08）及第四轮独立复核

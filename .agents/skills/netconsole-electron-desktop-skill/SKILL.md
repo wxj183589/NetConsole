@@ -5,6 +5,8 @@ description: "NetConsole Electron Main、Preload、IPC、Native Bridge、受管 
 
 # 目标
 
+在 `apps/desktop_electron` 使用 `pnpm dev:v2-product` 和 `pnpm build:v2-product`。V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator`。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。
+
 维护 Electron 唯一桌面宿主及其安全边界，使 Main、Preload、唯一 Vue Renderer 和受管 FastAPI Backend 共享一套明确、可回收、可验证的运行时契约。
 
 # 触发与反例
@@ -18,7 +20,7 @@ description: "NetConsole Electron Main、Preload、IPC、Native Bridge、受管 
 不应触发：
 
 - “只修改某个 Vue 业务页面或 FastAPI 领域逻辑。”
-- “构建 NSIS、调整 Full/Customer 包或发布制品。”
+- “构建 NSIS、调整 V2 Portable/NSIS 包或发布制品。”
 
 # 输入与输出
 
@@ -64,7 +66,7 @@ description: "NetConsole Electron Main、Preload、IPC、Native Bridge、受管 
 
 # 验证与失败报告
 
-- 在 `apps/desktop_electron` 运行受影响 Vitest、`pnpm run typecheck` 和 `pnpm run build:main`；生命周期改动按需运行 `pnpm smoke:dev` 或对应 workspace/tray smoke。
+- 在 `apps/desktop_electron` 运行受影响 Vitest、`pnpm run typecheck` 和 `pnpm run build:main`；区分共享 shell smoke 与产品路径，单独验证 V2 启动、退出和异常关闭。
 - 在 `apps/desktop_renderer` 运行受影响 Platform Adapter/调用方 Vitest 和 `pnpm build`；Python adapter 改动运行对应 pytest。
 - 覆盖非法 sender、未知字段、路径/URL/命令注入、Backend 未就绪、重启 generation、重复停止、下载中退出和资源清理。
 - 报告 IPC 双方、Runtime/安全不变量、Main/Renderer 阻塞风险、兼容性、实际命令和未执行的 Windows 人工验收。

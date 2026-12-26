@@ -5,6 +5,8 @@ description: "NetConsole 轨旁 AP 业务、逐站规划关联、FIT-AP/LLDP/交
 
 # 目标
 
+新业务关系遵循 `src/netconsole/core/v2_integer_identity.py` 的正整数契约。旧 UUID 仅用于理解既有接口或历史证据，不得作为新主键或永久映射。
+
 维护轨旁 AP 从稳定基础资料、规划、交换机与 FIT-AP 运行事实到页面、更新任务和导出的只读业务投影，禁止用模糊关联掩盖身份和 revision 缺口。
 
 # 触发与反例
@@ -38,7 +40,7 @@ description: "NetConsole 轨旁 AP 业务、逐站规划关联、FIT-AP/LLDP/交
 # 当前架构事实
 
 - 正式站点、区间、轨旁 AP 基础资料和规划由基础资料 Application Service 拥有；轨旁 AP 业务没有第二套主表，是多来源稳定快照的只读组合。
-- 关系使用 `device_uuid/station_id/section_id/AP UUID/Identity entity ID/完整 MAC`；站名、VLAN、AP 名称、邻居 IP 和相似度不能直接识别 AP。
+- 关系使用 设备、站点、区间和 AP 的整数 ID，完整 MAC 仅作证据；站名、VLAN、AP 名称、邻居 IP 和相似度不能直接识别 AP。
 - FIT-AP `R/M`、`R/B` 表示在线；AP Rx 严格小于系统光衰告警阈值（默认 `-13.99 dBm`） 才是业务光衰异常，等于门限正常；规范化型号 `WA6522` 为不适用。
 - 页面和导出共用稳定业务投影；导出 Worker 必须按 expected revision 重建、冻结并验证 staging 快照，不能消费页面当前页或可变对象。
 - WPS 云文档是独立、显式启用的在线能力；普通轨旁导出默认只走本地 Export Process，不得顺手引入 WPS API/KDocs 同步。
@@ -54,7 +56,7 @@ description: "NetConsole 轨旁 AP 业务、逐站规划关联、FIT-AP/LLDP/交
 5. 轨旁更新按目标类型调用现有 H3C/ZTE Profile/Job，保留命令、接口规范化、最近有效 VLAN 和部分来源失败语义。
 6. 页面携带 expected revision 分页；revision 变化时清空旧选择并从第一页重载，不拼接不同 revision 的结果。
 7. 导出范围只接受 station/query/稳定 row IDs，先由 Worker 冻结 snapshot，再由既有 formatter 生成 Artifact；页面“仅光衰异常”不改变正式导出范围。
-8. 外部终端只提交业务投影中已确定的交换机 UUID 或 `ac_device_uuid + ap_uuid`，复用设备/AC 受控预检，不从名称或 MAC 再查询。
+8. 外部终端只提交业务投影中已确定的交换机标识或 AC 与 AP 标识组合（类型按现有接口），复用设备/AC 受控预检，不从名称或 MAC 再查询。
 9. 仅在明确 WPS 任务中维护 Binding、部署身份、异步恢复和同一冻结 Workbook；Token 不进入任务、日志或 API，远端结果未知时不得重复 POST。
 
 # 禁止模式与不变量

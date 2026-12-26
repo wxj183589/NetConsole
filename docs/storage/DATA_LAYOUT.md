@@ -1,5 +1,11 @@
 # 数据与路径布局
 
+V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator`。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。
+
+[正式四库契约](../architecture/netconsole-v2/V2-INTEGER-FOUNDATION.md)中，`static.sqlite3` 管理资源，`dynamic.sqlite3` 保存动态状态，`tasks.sqlite3` 记录任务，`history.sqlite3` 保存历史事实与索引。`raw/` 保存原始证据。核对 `src/netconsole/backend/v2_product_closed_site_copy.py` 的文件清单。
+
+## 既有存储组件参考（旧 HKLM 指针和迁移流程不适用于 V2）
+
 ## 路径原则
 
 `src/netconsole/core/paths.py` 的 `PathResolver` 是所有运行路径的唯一事实源。程序安装目录与业务数据根是两个不同概念：安装目录只保存只读发布物，开发、Electron、Python Backend、打包验证和正式安装包则共同使用安装器选择的机器级数据根。当前机器为 `D:\NetConsoleData`；不得根据运行方式切换到 LocalAppData、用户目录、当前目录、仓库或安装目录。

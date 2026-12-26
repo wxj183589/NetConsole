@@ -1,5 +1,7 @@
 # Electron Desktop 基础架构
 
+V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator`。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。 以下通用窗口、API 和 IPC 约束按实际挂载的入口适用。共享壳层的能力不代表 V2 已完成业务验收。
+
 ## 全局任务中心
 
 Electron 复用同一 Vue Renderer、FastAPI 会话和 `TaskApplicationService -> TaskRepository -> tasks.db`。全局任务入口、右侧任务列表抽屉、完整任务详情抽屉和合并进度浮层均位于 Vue 根布局，完整历史/筛选页面位于主工作区 `/tasks`；不再创建任务专用 `BrowserWindow`。严格的 `taskId/module/status` DTO 仅用于恢复主窗口：有 `taskId` 时直接在当前页面打开可复用详情抽屉，无 `taskId` 时打开任务列表抽屉，不创建工作区标签或切换路由；关闭抽屉或业务标签不取消后台任务。
@@ -71,81 +73,9 @@ flowchart TD
 | FastAPI | 鉴权、DTO、Router、静态 Vue、Application Service 组合根 | 复制业务规则或建立 Electron 专属业务 Core |
 | Application Service | 原有业务用例、Task/Session/Artifact、采集、报告和存储 | 依赖 Electron、Vue 或 Qt 控件 |
 
-## 开发模式
+## V2 开发与生产资源
 
-先准备两个独立前端工作目录的依赖：
-
-```powershell
-cd apps/desktop_renderer
-pnpm install --frozen-lockfile
-cd ../desktop_electron
-pnpm install --frozen-lockfile
-```
-
-项目根存在 `.venv` 时直接启动：
-
-```powershell
-cd <仓库根目录>
-.\.venv\Scripts\python.exe main.py
-
-# 或从 Electron 子项目启动同一开发链
-cd apps/desktop_electron
-pnpm dev
-```
-
-无参数 `main.py` 与 `pnpm dev` 最终进入同一 `scripts/dev.mjs`。Python 入口优先使用项目锁定的本地 Electron 作为 Node 运行时，因此 PyCharm 不依赖全局 `pnpm`；Electron Main 仍是受管 Python Backend 的唯一生命周期所有者。开发脚本先检查并打包 Electron main/preload，再确认固定回环端口 `5173` 未被占用、启动 Vite dev server，最后启动 Electron；端口冲突时直接失败，不能误连其他 worktree 的 Vite。Electron 自己选择 Python 动态端口，因此 Vite 的 `5173` 与 FastAPI 端口没有绑定关系。Vite 中固定的 `/api`、`/ws` 代理只服务普通 Browser 开发；Electron 的 REST、WebSocket 和下载全部从 Runtime Config 读取受管动态 Origin，不经过固定 `127.0.0.1:8000`。独立 Git worktree 可通过开发机环境变量 `NETCONSOLE_PYTHON` 指向同一项目虚拟环境；该路径不会进入 Renderer、日志或版本化配置。
-
-需要让 Codex、浏览器自动化和 API 诊断访问同一受管运行时时，使用专用入口：
-
-```powershell
-cd apps/desktop_electron
-pnpm dev:codex
-```
-
-该入口为本次进程生成随机开发 Session，在 `<repository-parent>\test-data\NetConsole\<run-id>` 创建隔离数据根，并固定使用 `127.0.0.1:5173` 与 `127.0.0.1:8000`。Vue 仅在 Vite 开发编译中取得内存令牌，先通过受保护的 `/api/dev/session` 建立 HttpOnly、SameSite Strict Cookie，再复用正式 REST、WebSocket 和下载契约；令牌不写仓库、URL、日志、SQLite 或持久浏览器存储。只读 `/api/dev/runtime-status` 仅在显式开发模式、回环请求和有效 Session 下注册，并对数据根脱敏。退出时编排器回收 Electron、Vite、Python、两个端口和严格校验过的本次测试目录。
-
-普通 `pnpm dev` 继续使用动态 Backend 端口并只服务 Electron；`dev:codex` 的固定端口只用于本机自动化。两者都拒绝 `0.0.0.0` 和非回环 Origin。生产打包不接受 `--dev-mode`，不注册开发状态接口和 OpenAPI，也不读取开发固定端口或开发 Session 环境变量。
-
-`pnpm dev` 是持久开发模式：它先读取显式 `NETCONSOLE_DATA_ROOT`，否则读取安装器写入的 `HKLM\Software\NetConsole\DataRoot`（当前机器为 `D:\NetConsoleData`），然后在该根下保存正式 `userData` 与 bootstrap。没有这两种配置时 Electron 在创建业务数据前停止启动，不会猜测 AppData。`dev:codex`、`smoke:dev`、`smoke:task-center` 与 package smoke 是隔离测试模式：每次只在 `<repository-parent>\test-data\NetConsole\<run-id>` 创建统一根布局，Electron 在申请单实例锁和 `app.whenReady()` 前切换 `userData`，退出时仅删除经过边界校验的本次 run-id。`smoke:task-window` 仅作为旧命令别名保留，也执行主窗口任务中心 smoke。隔离模式不读取机器级指针或正式 bootstrap，局点/数据根写 API 返回 403，设置页只显示脱敏的临时数据根和只读提示。
-
-正常启动会拒绝 bootstrap 中位于 Temp、测试根、不存在或缺少 `sites/` 的数据根，先保存 `bootstrap.json.invalid-<timestamp>`，再回退到正常持久化根。Python 缺失或不可执行只会让启动明确失败，不创建 demo、不改数据根和 bootstrap。可用以下命令只读诊断；只有显式 `--repair` 才会备份并原子修复配置引用，不移动或删除任何局点数据：
-
-```powershell
-.\.venv\Scripts\python.exe -m scripts.maintenance.check_desktop_bootstrap
-.\.venv\Scripts\python.exe -m scripts.maintenance.check_desktop_bootstrap --repair
-```
-
-Electron/Vue 的产品标题统一为 `NetConsole v1.5.15 by wxj`，侧栏使用品牌图片与“本地网络运维控制台”；源码开发态顶栏额外显示 Git 短提交号，正式产品标题不附加开发标识，内部迁移阶段文案不进入正式界面。
-
-自动开发冒烟：
-
-```powershell
-cd apps/desktop_electron
-pnpm smoke:dev
-pnpm smoke:workspace-tray
-```
-
-冒烟只有在 Electron、Python、Vue runtime adapter 和真实 `/api/health` 全部成功后才以 0 退出，并检查退出链能够回收 Vite、Electron 和 Python。
-
-普通与打包 smoke 会验证主窗口位于当前主显示器、处于最大化且非全屏状态。`smoke:workspace-tray` 使用隔离临时数据根，额外验证受管附加窗口创建/关闭、主窗口还原并调整尺寸、隐藏到托盘后 Backend 仍为 ready、恢复时不重新最大化或改写尺寸，以及明确退出后的回收。它不替代 Windows 通知区域右键菜单、真实缩放图标、主显示器切换、任务栏/标题栏控件和安装包的人工点击验收。
-
-Codex 开发链可用 `pnpm exec node scripts/dev.mjs --codex --smoke` 做同口径冒烟；它还验证受保护的 `/api/dev/runtime-status` 已就绪，并检查固定端口退出后可重新绑定。浏览器与 Electron 专项 E2E 将在独立 Playwright 阶段接入；在脚本真实存在前，不把 Vitest 或 smoke 冒充 E2E。
-
-启动日志使用单调时钟记录 `electron.app_ready -> window_created -> loading_view_shown -> backend.spawn_started -> handshake_received -> health_ready -> renderer.navigation_started -> dom_ready -> mounted -> desktop.interactive`。受管 Backend 另以结构化 INFO 记录 `spawn -> first stdout` 及 `paths_resolved / instance_lock_acquired / storage_manifest_ready / listener_bound / active_site_database_ready / ap_identity_index_ready / routers_registered / application_built / listener_ready`，用于区分冻结 EXE/DLL 加载、数据根、数据库与应用组合耗时；不记录令牌或凭据。启动页单次加载后按这些真实阶段更新中文状态，并持续显示无虚假百分比的动画、已用时间和慢启动提示。Vue `mounted` 与可交互状态严格分开：页面先挂载基础壳，加载设置并通过真实 health 后才上报 `interactive`。Desktop 下历史 Task/Agent/Traffic/File 恢复延后到首屏之后执行；普通 Server 模式仍保持同步启动和失败回滚。当前 schema 且无需迁移/修复的 `devices.db` 启动使用只读 fast path，不执行 schema 脚本、`BEGIN IMMEDIATE`、schema version 写入或 `wal_checkpoint(TRUNCATE)`；只有新库、schema upgrade 或明确兼容/数据修复才进入 maintenance 并 checkpoint。运行服务的 `runtime_services_ready` 与 Backend core health 分层；degraded 状态会在 health 暴露并拒绝 Agent/Traffic/File 等写操作。当前 active site 必须通过 SiteRegistry 与 `PathResolver.site_db_path()` 解析，禁止硬编码显示名、legacy 目录或现场 hostname。当前实测基线与优化证据见 [E5 启动性能归档](../archive/migrations/electron-only/E5-2026-07-18.md)。
-
-## 生产资源模式
-
-源码环境可验证生产资源加载逻辑：
-
-```powershell
-cd apps/desktop_electron
-pnpm build
-pnpm start
-```
-
-`pnpm build` 构建单文件 main/preload、Windows x64 管理员启动 helper 和 `apps/desktop_renderer/dist`；构建机必须提供 Go，helper 使用 `CGO_ENABLED=0` 和 Windows GUI 子系统生成。`pnpm start` 启动 Electron 与本机 Python，由 FastAPI 在同一动态回环 Origin 提供已构建的 Vue 静态资源。正式运行只使用已打包的 `resources/native/netconsole-elevated-launcher.exe`，客户机不需要 Go。Electron 不使用第二套 Renderer，也不把临时令牌放入页面 URL。
-
-Electron Builder 目录包/NSIS 与 PyInstaller 受管 Backend 的构建链已经建立。NSIS 保持现有安装器，只新增程序目录之后的数据根选择页；它以管理员权限写入 HKLM 指针，普通卸载不会删除业务根。升级时保持原根；选择新根时由受管 Backend 迁移成功后才更新指针。依赖批准清单、NOTICE、SBOM 和 package smoke 仍是构建门，完整 Windows 安装/升级/卸载人工验收仍待最终组合执行。代码签名和自动升级尚未建立，不得把源码 `.venv` 当作交付依赖。
+在 `apps/desktop_electron` 执行 `pnpm dev:v2-product`，通过 `--v2-product` 选择产品入口。`pnpm build:v2-product` 执行类型检查、V2 Renderer 构建与产品生成。安装态使用包内 Backend。详见 [V2 构建与验收](../release/BUILD_AND_RELEASE.md)。
 
 ## Python 后端生命周期
 

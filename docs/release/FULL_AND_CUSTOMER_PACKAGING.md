@@ -1,5 +1,7 @@
 # Full Installer 与 Full Portable 交付
 
+> 归档。以下为旧版交付记录，当前构建见 [V2 指南](BUILD_AND_RELEASE.md)。
+
 NetConsole v1.5.22 的当前正式产品只有：
 
 - Full Installer：Windows NSIS 安装版。

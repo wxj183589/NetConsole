@@ -1,19 +1,23 @@
 # NetConsole 当前架构
 
+NetConsole V2 是唯一正式产品，研发、集成和交付以 `nc-v2` 为准。V1 仓库、提交与原始数据只读保留，批量历史导入暂缓。
+
+从 `apps/desktop_electron` 运行 `pnpm dev:v2-product`。`src/main/entry.ts` 选择 product 后经 `v2-product-entry.ts` 调用 `startSelectedPersistentCatalog`。V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator`。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。 `legacy` 分派和 `/api/v1` 仍有源码消费者，不能由协议版本推断产品代际。
+
 ## 产品边界
 
 NetConsole 当前正式桌面产品只有 Electron。Electron Main/Preload 承载窗口、受管 Backend 生命周期和白名单本机能力；Vue 3 是唯一 Renderer；FastAPI/Python Core 是永久业务层。本机 Browser 与无 Shell Server 只用于源码开发、诊断和 API 联调，不构成独立产品或失败回退。
 
 Qt/PySide6/QFluentWidgets 源码、入口、运行依赖和发布链已经删除。历史行为只通过 Git 与[冻结迁移矩阵](./archive/migrations/qt-to-electron/MIGRATION_MATRIX.md)追踪，不能恢复 Qt 入口规避未完成业务。
 
-局点与数据存储遵循 `Vue -> /api/v1 -> Site/DataRoot Application Service -> PathResolver/Repository`。复制、SQLite、压缩和完整性校验只在 Python Worker 中执行；Electron Main 只维护 `bootstrap.json`、原生选择器和 Backend 生命周期。详见 [局点与数据存储](./storage/README.md)。
+旧接口的局点与数据存储遵循 `Vue -> /api/v1 -> Site/DataRoot Application Service -> PathResolver/Repository`。复制、SQLite、压缩和完整性校验只在 Python Worker 中执行；Electron Main 只维护 `bootstrap.json`、原生选择器和 Backend 生命周期。详见 [局点与数据存储](./storage/README.md)。
 
 所有 SQLite、raw/Artifact、derived、cache、staging 与 backup owner 还必须登记到机器可读
 Storage Registry，并遵循 [全局存储架构](./storage/STORAGE_ARCHITECTURE.md)：authority 不能按文件名
 猜测，`UNKNOWN = PROTECT`，任何瘦身都必须保持功能、查询、恢复和原始测量精度，并通过
 No-Reinflation replay。该契约不授权生产 DELETE/DROP/VACUUM、数据库替换或数据根迁移。
 
-## 启动链
+## 其他源码启动链与诊断
 
 ```mermaid
 flowchart LR
@@ -81,9 +85,9 @@ flowchart LR
 
 - 版本唯一来源：`src/netconsole/core/version.py`。
 - Feature 唯一来源：`src/netconsole/core/feature_registry.py`。
-- 路径唯一来源：`src/netconsole/core/paths.py`。
-- 源码开发、打包验证和正式安装包均使用唯一数据根 `D:\NetConsoleData`；自动测试只使用显式的 `<repository-parent>\test-data\NetConsole\<run-id>`，运行数据不得写回源码或系统应用数据目录。
-- 主应用、Task、Agent、Traffic、Online MR 与 MESH 数据各有独立 Repository/领域路径，不跨线程或进程共享 SQLite connection。
+- 共享路径服务见 `src/netconsole/core/paths.py`。产品目录由 `apps/desktop_electron/src/main/persistent-catalog-entry.ts` 选择。
+- 自动化测试使用独立测试根，禁止读写实际 operator 目录和原始数据。
+- 主应用、Task、Traffic、Online MR 与 MESH 数据各有独立 Repository/领域路径，不跨线程或进程共享 SQLite connection。
 - 随包 fping/iPerf 唯一来源为 `resources/tools/`，构建不得联网下载业务工具。
 
 ## 当前完成边界

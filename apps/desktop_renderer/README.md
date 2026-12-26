@@ -1,5 +1,7 @@
 # NetConsole Desktop Renderer
 
+从仓库根目录使用 `pnpm --dir apps/desktop_electron run build:v2-product` 构建，`pnpm --dir apps/desktop_electron run dev:v2-product` 启动。V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator`。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。 其他构建模式只说明对应组件，不代表 V2 验收。
+
 本目录是 NetConsole Electron Desktop 唯一的 Vue 3 + TypeScript + Vite Renderer，负责布局、输入、轻量校验、状态绑定和可视化。设备、数据库、采集和后台状态机必须通过 FastAPI/Application Service 使用。
 
 源码开发阶段允许使用 Vite dev server 和 Browser 调试；Browser 仅是开发调试环境，不属于正式产品交付入口。生产环境只由 Electron Main 加载构建后的 Desktop Renderer。

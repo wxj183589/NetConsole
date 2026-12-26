@@ -78,7 +78,7 @@ L3/L4 未列清消费者、兼容风险、测试矩阵、并行修改和合并�
 | AP Identity/normalization/resolver | MESH、Ground、Online/Vehicle MR、Wireless、Trackside、FIT-AP、AC Mesh-Link、Report | `netconsole-ap-identity-skill` + 对应消费者 Skill |
 | Task/Job/Worker | Devices、AC、Config、File、MESH、Online MR、Ground、Trackside、Network、Export | `netconsole-job-center-skill` + 对应领域 Skill |
 | Export/Artifact/file contract | Devices、FIT-AP、Trackside、MESH、Online MR、Config、Network、Task Center | `netconsole-export-report-skill` + `netconsole-user-file-interaction-skill` |
-| Feature Registry/snapshot | 全部导航、FeatureGate、Full/Customer、Settings、Electron production、Packaging | `netconsole-release-packaging-skill` + 受影响领域 Skill |
+| Feature Registry/snapshot | 全部导航、FeatureGate、V2 Portable/NSIS、Settings、Electron production、Packaging | `netconsole-release-packaging-skill` + 受影响领域 Skill |
 | DataRoot/SQLite/migration | Site、devices/tasks DB、MESH/Online MR/Ground 派生数据、Installer | `netconsole-data-safety-skill`; 安装器再加 `netconsole-release-packaging-skill` |
 | Electron Main/Preload/IPC/lifecycle | 所有受管窗口、Renderer runtime、Backend、Bridge、download/save、tray | `netconsole-electron-desktop-skill` |
 

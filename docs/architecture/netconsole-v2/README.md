@@ -1,5 +1,9 @@
 # NetConsole V2 产品与架构证据
 
+NetConsole V2 是唯一正式产品，研发、集成和交付以 `nc-v2` 为准。V1 仓库、提交与原始数据只读保留，批量历史导入暂缓。 [身份与四库](V2-INTEGER-FOUNDATION.md) · [Windows 交付](../../release/BUILD_AND_RELEASE.md)
+
+阶段报告及 implementation-roadmap 中的双轨选项仅作历史依据。
+
 - [全项目研发与验收台账](V2-PRODUCT-EXECUTION-MATRIX.md)：产品 R0–R3、任务依赖、34 项状态与独立验收。
 - [原始架构符合性矩阵](V2-ARCHITECTURE-COMPLIANCE-MATRIX.md)：逐条原架构要求及源码、定向验证的证据范围；保留原 R0–R9 编号。
 - [C15 34 项模块迁移清单](C15-module-migration.md)：旧能力、原映射、留存入口与验收口径；不是默认切换或退役授权。

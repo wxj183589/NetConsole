@@ -52,7 +52,7 @@ L3 必须先运行 Change Impact：
 
 ### FULL
 
-L4、release 和新 main baseline 执行完整受支持组合：
+L4、release 和新 nc-v2 baseline 执行完整受支持组合：
 
 1. 完整 pytest。
 2. 完整 Renderer test/typecheck/build。
@@ -151,7 +151,7 @@ Desktop startup -> Site/DataRoot -> Devices -> AC/FIT-AP
 ## PR 与合并后验证
 
 - Pull Request 和主线合并前后以 Change Impact Audit、本地主机/副机定向测试和主机集成验证为准；必要时补充真实 `D:\NetConsoleData-dev` 验收和 Release Gate。
-- L3/L4 的分支结果在合并后失效；最终 `main` commit 必须重新运行 Registry 指定 consumer suites。
+- L3/L4 的分支结果在合并后失效；最终 `nc-v2` commit 必须重新运行 Registry 指定 consumer suites。
 - L4 还必须执行完整支持基线和适用 platform/package gate，并记录 GUI/设备/安装包缺口。
 - 自动化检查只能提供检查结果，不能把未启动或未执行的 GUI、设备、安装包或长时运行验收写成通过。
 
@@ -172,7 +172,7 @@ Desktop startup -> Site/DataRoot -> Devices -> AC/FIT-AP
 - 真实 H3C/Comware SSH、SFTP、SNMP、AC/FIT-AP、MR 和长时 fping/iPerf；
 - Electron 多窗口、托盘、缩放、主题、通知、任务栏和标题栏交互；
 - NSIS 安装/卸载、升级/修复、签名、数据根选择和跨电脑迁移；
-- 正式 Full/Customer 制品与现场局点数据；
+- 正式 V2 Portable/NSIS 制品与现场局点数据；
 - 长时间运行、进程残留、网络中断和设备异常恢复。
 
 自动测试通过不能提升 `REAL_DEVICE_PENDING`、`IMPLEMENTED_UNVERIFIED` 或正式包人工状态。

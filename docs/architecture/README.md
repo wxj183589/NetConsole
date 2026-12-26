@@ -1,5 +1,7 @@
 # 架构专题
 
+[V2 正式架构与证据](netconsole-v2/README.md) · [产品构建](../release/BUILD_AND_RELEASE.md)
+
 ## 用途与边界
 
 本目录维护当前 Electron Desktop + Vue Renderer + FastAPI/Python Core 架构的专题规则。总体分层以 [当前架构](../ARCHITECTURE.md) 为入口；历史迁移映射只在 [归档](../archive/README.md) 中保存。

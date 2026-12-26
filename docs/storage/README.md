@@ -1,5 +1,11 @@
 # 局点与数据存储
 
+V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator`。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。
+
+[正式四库契约](../architecture/netconsole-v2/V2-INTEGER-FOUNDATION.md)中，`static.sqlite3` 管理资源，`dynamic.sqlite3` 保存动态状态，`tasks.sqlite3` 记录任务，`history.sqlite3` 保存历史事实与索引。`raw/` 保存原始证据。核对 `src/netconsole/backend/v2_product_closed_site_copy.py` 的文件清单。
+
+## 既有存储组件参考（旧 HKLM 指针和迁移流程不适用于 V2）
+
 NetConsole 的正式桌面产品是 Electron Main + Vue + FastAPI/Python Core。局点、数据根、迁移以及 `.ncsite` / `.ncresult` / `.zip` 数据包由 Python Application Service 管理，Electron Main 只提供原生选择器、受控目录打开和 Backend 重启。
 
 NSIS 安装器把程序安装位置和数据存放位置分开选择。正式业务数据根写入 `HKLM\Software\NetConsole\DataRoot`，当前机器为 `D:\NetConsoleData`，其顶层固定为 `config/`、`sites/`、`runtime/`、`agents/`、`migrations/` 和 `staging/`；普通局点安全删除时按需创建 `.trash/`。程序升级、修复和普通卸载均保留业务数据。源码/Electron 的真实开发验收使用长期开发 Authority `D:\NetConsoleData-dev`；自动测试仅可使用显式的 `<repository-parent>\test-data\NetConsole\<run-id>`。三者不可混用，不得使用 LocalAppData、用户目录、仓库、安装目录或系统 Temp 作为运行根。根锁、schema manifest、备份、冲突保留和迁移报告的约束见[数据根](./DATA_ROOT.md)。

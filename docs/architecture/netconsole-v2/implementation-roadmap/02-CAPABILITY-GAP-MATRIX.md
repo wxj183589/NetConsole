@@ -1,5 +1,7 @@
 # 02 能力差距矩阵（代码级）
 
+> 历史评估。NetConsole V2 是唯一正式产品，研发、集成和交付以 `nc-v2` 为准。V1 仓库、提交与原始数据只读保留，批量历史导入暂缓。
+
 状态定义：`DONE` 正式产品路径完整且有证据；`PARTIAL` 部分实现有缺口；
 `TEST_ONLY` 仅隔离测试实现；`SHADOW_ONLY` 影子/只读对账；`NOT_IMPLEMENTED` 无实现；
 `NOT_VERIFIED` 代码在但验收缺失；`DESIGN_PENDING` 只有规范要求。

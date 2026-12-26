@@ -36,14 +36,16 @@ description: "SQLite schema、Repository、数据库 locked/WAL、PathResolver�
 
 # 工作流程与规则
 
+新业务关系遵循 `src/netconsole/core/v2_integer_identity.py` 的正整数契约。旧 UUID 仅用于理解既有接口或历史证据，不得作为新主键或永久映射。 V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator`。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。 核对 Static、Dynamic、Tasks、History 与 Raw 的所有者和生命周期。
+
 1. 先分类：设备管理、FIT-AP 等主应用数据库默认保持稳定；解析会话/分析 SQLite 仅在对应领域文档与兼容要求允许时重构。
 2. 识别旧 schema 和真实数据量；高风险升级先备份，迁移尽量幂等、事务化并可重复执行。
 3. 数据访问进入 Repository；UI 不写复杂 SQL。每线程/进程独立创建和关闭 connection，不跨线程共享。
 4. 根据现有 helper 配置 WAL、busy timeout 和事务；不要用吞异常掩盖 locked。
-5. 所有路径由 `PathResolver`/领域路径服务解析，不硬编码局点或用户路径。
+5. 共享路径由 `PathResolver`/领域路径服务解析，不硬编码局点或用户路径。
 6. 本地质量门和数据库测试统一覆盖 `RuntimeMode.TEST` 与唯一 `D:/study/NetConsole-Workspace/test-data/NetConsole/<run-id>`；不得继承正式 `D:/NetConsoleData`，也不得让报告、缓存或临时数据库回写仓库。
-6. 临时文件与正式文件分离；原子替换成功后再清理，失败保留原数据库/raw/正式报告。
-7. 自动清理使用白名单和已验证项目数据根；递归删除前解析绝对目标并确认位于允许目录，禁止处理不可信路径。
+7. 临时文件与正式文件分离；原子替换成功后再清理，失败保留原数据库/raw/正式报告。
+8. 自动清理使用白名单和已验证项目数据根；递归删除前解析绝对目标并确认位于允许目录，禁止处理不可信路径。
 
 # 必须保护
 

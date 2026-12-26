@@ -5,6 +5,8 @@ description: "NetConsole Job Center、后台 Job、JobSpec、BackgroundJob、Job
 
 # 目标
 
+新业务关系遵循 `src/netconsole/core/v2_integer_identity.py` 的正整数契约。旧 UUID 仅用于理解既有接口或历史证据，不得作为新主键或永久映射。
+
 新增、迁移或修复普通后台任务，使 UI 只提交可序列化 Job 并处理标准事件，Worker Process 承载网络、磁盘、解析、批量和重计算。
 
 # 触发与反例

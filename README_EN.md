@@ -1,5 +1,7 @@
 # NetConsole
 
+V2 is the sole product. Use `nc-v2` for development and delivery. Preserve V1 sources and data as read-only references. Bulk history import is deferred. [V2](docs/architecture/netconsole-v2/README.md)
+
 [简体中文](./README.md) | English
 
 [![Python 3.13](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)](https://www.python.org/) [![Windows desktop](https://img.shields.io/badge/desktop-Windows-0078D6?logo=windows&logoColor=white)](https://github.com/wxj183589/NetConsole)
@@ -125,7 +127,7 @@ The repository does not currently publish a stable installer. Historical Git tag
 
 ## Development
 
-The current development and build target is Windows 11 with CPython 3.13, Node.js 24, and pnpm 11. The quick-start path below uses an isolated test root and does not read or modify persistent application data. A normal `pnpm dev` run uses the configured persistent data root described in [Data root](./docs/storage/DATA_ROOT.md). Do not place credentials, runtime data, or real field logs in the repository.
+Windows 11, CPython 3.13, Node.js 24 and pnpm 11.16.0 are the development targets.
 
 ```powershell
 # 1. Create a virtual environment and install locked Python dependencies
@@ -139,14 +141,12 @@ pnpm install --frozen-lockfile
 cd ..\desktop_electron
 pnpm install --frozen-lockfile
 
-# 3. Start Electron with isolated test data
-pnpm dev:codex
 ```
 
-`pnpm dev:codex` and `pnpm smoke:dev` use a temporary `<repository-parent>\test-data\NetConsole\<run-id>` root and do not read the persistent application root. Use `pnpm dev` only when the machine has a configured persistent data root and you intend to retain development data. Example targeted tests:
+Source and packaged V2 use the same persistent `NetConsole-V2-Operator` under Electron appData. Launch only under a dedicated test account. From `apps/desktop_electron` run `pnpm dev:v2-product`. Return to the repository root for targeted tests.
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests\test_web_architecture.py tests\test_mesh_analysis_web_api.py -q
+.\.venv\Scripts\python.exe -m pytest tests\test_v2_integer_foundation.py tests\test_v2_product_tasks_history_exact.py -q
 ```
 
 See the [development rules](./docs/DEVELOPMENT_RULES.md), [test baseline](./docs/testing/BASELINE.md), and [build and release guide](./docs/release/BUILD_AND_RELEASE.md) for the complete workflow.

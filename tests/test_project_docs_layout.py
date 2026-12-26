@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 from pathlib import Path
@@ -422,3 +423,18 @@ def test_active_readmes_do_not_describe_qt_as_current_architecture() -> None:
     assert not violations, "stale active Qt architecture claims:\n" + "\n".join(
         violations
     )
+
+
+def test_v2_documented_entrypoints_match_electron_scripts() -> None:
+    electron = ROOT / "apps/desktop_electron"
+    scripts = json.loads((electron / "package.json").read_text(encoding="utf-8"))["scripts"]
+    for filename in ("README.md", "README_EN.md"):
+        guide = (ROOT / filename).read_text(encoding="utf-8")
+        assert "pnpm dev:v2-product" in guide, filename
+        assert "NetConsole-V2-Operator" in guide, filename
+    assert "--v2-product" in scripts["dev:v2-product"]
+    release = (ROOT / "docs/release/BUILD_AND_RELEASE.md").read_text(encoding="utf-8")
+    for suffix, target in (("dual", "both"), ("portable", "portable"), ("nsis", "nsis")):
+        command = f"package:v2-product:{suffix}"
+        assert command in release
+        assert f"--target {target}" in scripts[command]

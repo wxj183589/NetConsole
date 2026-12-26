@@ -1,5 +1,7 @@
 # Electron Desktop
 
+从仓库根目录使用 `pnpm --dir apps/desktop_electron run build:v2-product` 构建，`pnpm --dir apps/desktop_electron run dev:v2-product` 启动。V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator`。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。 其他构建模式只说明对应组件，不代表 V2 验收。
+
 本目录是唯一正式桌面外壳，负责 Electron Main、Preload、共享 Bridge 和打包脚本；业务状态、设备访问、数据库和导出仍属于 Python Core/FastAPI，不在这里复制实现。
 
 主要入口由 `package.json` 和 `scripts/` 编排，Renderer 使用 `apps/desktop_renderer`。使用 `pnpm test`、类型检查和项目规定的构建/smoke 命令验证；构建产物不得留在源码目录。
