@@ -202,6 +202,84 @@ def test_raw_only_child_closes_parent_as_partial_after_restart(parent_site):
         assert db.execute("SELECT state FROM tasks WHERE task_id=?", (owner.task_id,)).fetchone() == ("RAW_ONLY",)
 
 
+@pytest.mark.parametrize("history_damage", ["missing", "receipt"])
+def test_parent_child_cold_read_rejects_owner_history_raw_mismatch(parent_site, history_damage):
+    integer_site, device_id, address_id = parent_site
+    scope = capture_frozen_static_scope(integer_site)
+    view = _ReadOnlySite(integer_site.directory, integer_site.site_id, Event())
+    parent = create_parent_journal(
+        view, operation="TRACKSIDE_AP_UPDATE_ALL", idempotency_key="d" * 32, scope=scope,
+        children=[ParentChildIdentity("SWITCH_LLDP", device_id, device_id, None, address_id, "PRIMARY")],
+    )
+    child, = read_parent_children(view, parent.parent_task_id)
+    admitted = admit_parent_child_attempt(
+        view, parent.parent_task_id, child.child_ref, expected_revision=0, source_id=2, generation_id=3,
+    )
+    owner = admitted.admission
+    transition_collection_task(view, owner, expected="ADMITTED", state="RUNNING")
+    digest = "a" * 64
+    finish_collection_task(
+        view, owner, outcome="OBSERVED", fact_count=1, raw_receipt_sha256=digest,
+        raw_file_id="b" * 32, receipt_file_id="c" * 32,
+        raw_locator="switch_lldp/session-1/1.raw", observed_at_ns=12,
+    )
+    finish_child_attempt(
+        view, parent.parent_task_id, child.child_ref, admitted.attempt_number, expected_revision=1,
+        outcome="OBSERVED", fact_count=1, raw_receipt_sha256=digest,
+        receipt_refs=({"kind": "raw_receipt", "id": "c" * 32, "sha256": digest},),
+    )
+
+    with closing(sqlite3.connect(integer_site.directory / "history.sqlite3")) as history, history:
+        if history_damage == "missing":
+            history.execute("DELETE FROM collection_history_index WHERE task_id=?", (owner.task_id,))
+        else:
+            history.execute(
+                "UPDATE collection_history_index SET raw_receipt_sha256=? WHERE task_id=?",
+                ("f" * 64, owner.task_id),
+            )
+
+    restarted = _ReadOnlySite(integer_site.directory, integer_site.site_id, Event())
+    with pytest.raises((PermissionError, ValueError), match="History|Tasks|receipt"):
+        read_parent_children(restarted, parent.parent_task_id)
+
+
+def test_parent_child_finish_rejects_owner_without_matching_history(parent_site):
+    integer_site, device_id, address_id = parent_site
+    scope = capture_frozen_static_scope(integer_site)
+    view = _ReadOnlySite(integer_site.directory, integer_site.site_id, Event())
+    parent = create_parent_journal(
+        view, operation="TRACKSIDE_AP_UPDATE_ALL", idempotency_key="e" * 32, scope=scope,
+        children=[ParentChildIdentity("SWITCH_LLDP", device_id, device_id, None, address_id, "PRIMARY")],
+    )
+    child, = read_parent_children(view, parent.parent_task_id)
+    admitted = admit_parent_child_attempt(
+        view, parent.parent_task_id, child.child_ref, expected_revision=0, source_id=2, generation_id=3,
+    )
+    owner = admitted.admission
+    transition_collection_task(view, owner, expected="ADMITTED", state="RUNNING")
+    digest = "a" * 64
+    finish_collection_task(
+        view, owner, outcome="OBSERVED", fact_count=1, raw_receipt_sha256=digest,
+        raw_file_id="b" * 32, receipt_file_id="c" * 32,
+        raw_locator="switch_lldp/session-1/1.raw", observed_at_ns=12,
+    )
+    with closing(sqlite3.connect(integer_site.directory / "history.sqlite3")) as history, history:
+        history.execute("DELETE FROM collection_history_index WHERE task_id=?", (owner.task_id,))
+
+    with pytest.raises(ValueError, match="committed owner History/Raw binding"):
+        finish_child_attempt(
+            view, parent.parent_task_id, child.child_ref, admitted.attempt_number, expected_revision=1,
+            outcome="OBSERVED", fact_count=1, raw_receipt_sha256=digest,
+            receipt_refs=({"kind": "raw_receipt", "id": "c" * 32, "sha256": digest},),
+        )
+    assert read_parent_journal(view, parent.parent_task_id).aggregate_state == "RUNNING"
+    with closing(sqlite3.connect(integer_site.directory / "tasks.sqlite3")) as tasks:
+        assert tasks.execute(
+            "SELECT state FROM parent_child_journals WHERE parent_task_id=? AND child_ref=?",
+            (parent.parent_task_id, child.child_ref),
+        ).fetchone() == ("RUNNING",)
+
+
 def test_atomic_parent_child_admission_persists_exact_owner_and_revision(parent_site):
     integer_site, device_id, address_id = parent_site
     scope = capture_frozen_static_scope(integer_site)
