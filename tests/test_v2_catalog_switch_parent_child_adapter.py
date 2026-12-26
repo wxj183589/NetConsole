@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import pytest
 
 from netconsole.backend.v2_catalog_switch_parent_child_adapter import (
-    CatalogSwitchParentChildAdapter, ParentChildEvidence, PreparedSwitchChild,
+    CatalogSwitchParentChildAdapter, ParentChildEvidence, ParentChildUnresolved, PreparedSwitchChild,
 )
 from netconsole.backend.v2_product_runtime_switch_lldp import ProductRuntimeSwitchLldpCoordinator
 from netconsole.backend.v2_product_runtime_switch_ports import ProductRuntimeSwitchPortCoordinator
@@ -147,6 +147,21 @@ def test_cancel_requires_exact_prepared_task_and_confirms_native_drain():
     assert adapter.cancel_parent_child(101, 102) is True
     assert service.owners["SWITCH_LLDP"].cancelled == (service.scheduler, 101, 102)
     assert adapter.cancel_parent_child(999, 1000) is False
+
+
+def test_cancel_after_reaping_requires_exact_terminal_persisted_evidence(monkeypatch):
+    adapter = CatalogSwitchParentChildAdapter(_Service())
+    monkeypatch.setattr(
+        adapter, "read_parent_child",
+        lambda task, session: ParentChildUnresolved(task, session, "RUNNING", "History evidence unavailable"),
+    )
+    assert adapter.cancel_parent_child(101, 102) is False
+
+    terminal = ParentChildEvidence(101, 102, "SWITCH_LLDP", 3, 4, 21, 31, "PRIMARY", "OBSERVED", 1, "d" * 64, ())
+    monkeypatch.setattr(adapter, "read_parent_child", lambda task, session: terminal)
+    assert adapter.cancel_parent_child(101, 102) is True
+    monkeypatch.setattr(adapter, "read_parent_child", lambda task, session: (_ for _ in ()).throw(PermissionError("scope unavailable")))
+    assert adapter.cancel_parent_child(101, 102) is False
 
 
 def test_parent_adapter_prunes_only_terminal_bindings_at_bounded_capacity():
@@ -338,3 +353,11 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
             operation, device, address, "PRIMARY", "OBSERVED",
         )
         assert evidence.raw_receipt_sha256 and {item["kind"] for item in evidence.receipt_refs} == {"raw_payload", "raw_receipt"}
+        with adapter._lock:
+            del adapter._prepared[(evidence.task_id, evidence.session_id)]
+        assert adapter.cancel_parent_child(evidence.task_id, evidence.session_id) is True
+        persisted = adapter.read_parent_child(evidence.task_id, evidence.session_id)
+        assert isinstance(persisted, ParentChildEvidence)
+        assert (persisted.outcome, persisted.raw_receipt_sha256, persisted.receipt_refs) == (
+            evidence.outcome, evidence.raw_receipt_sha256, evidence.receipt_refs,
+        )

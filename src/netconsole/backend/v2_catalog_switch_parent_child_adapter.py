@@ -10,6 +10,7 @@ from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialSt
 
 _MAX_RETAINED_BINDINGS = 128
 _TERMINAL_TASK_STATES = frozenset({"COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"})
+_TERMINAL_OUTCOMES = frozenset({"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,7 +191,14 @@ class CatalogSwitchParentChildAdapter:
         with self._lock:
             prepared = self._prepared.get((task_id, session_id))
         if prepared is None:
-            return False
+            # A pruned binding can only have had a verified terminal native
+            # Tasks row. Re-read persisted identity and History before
+            # acknowledging drain to the parent journal.
+            try:
+                evidence = self.read_parent_child(task_id, session_id)
+            except (AttributeError, LookupError, OSError, PermissionError, RuntimeError, TypeError, ValueError):
+                return False
+            return isinstance(evidence, ParentChildEvidence) and evidence.outcome in _TERMINAL_OUTCOMES
         result = prepared.coordinator.cancel_exact_task(self._service.scheduler, task_id, session_id)
         return result.get("drain") == "DRAINED"
 
