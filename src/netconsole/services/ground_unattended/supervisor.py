@@ -291,14 +291,31 @@ class GroundUnattendedSupervisor:
                 raise RuntimeError("Ground supervisor did not stop before its shutdown deadline")
         self._thread = None
         before = self.syslog_receiver.health_snapshot()
-        drain = self.syslog_receiver.stop(
-            timeout_seconds=max(0.1, float(timeout_seconds) - (time.monotonic() - started))
-        )
+        cleanup_errors: list[Exception] = []
+        cleanup = [
+            ("config executor", lambda: self._config_executor.shutdown(wait=True, cancel_futures=True)),
+            ("AC executor", lambda: self._ac_basic_executor.shutdown(wait=True, cancel_futures=True)),
+            ("ARP executor", lambda: self._arp_executor.shutdown(wait=True, cancel_futures=True)),
+        ]
         if self.deep_scheduler is not None:
-            self.deep_scheduler.close()
-        self._config_executor.shutdown(wait=True, cancel_futures=True)
-        self._ac_basic_executor.shutdown(wait=True, cancel_futures=True)
-        self._arp_executor.shutdown(wait=True, cancel_futures=True)
+            cleanup.insert(0, ("deep scheduler", self.deep_scheduler.close))
+        try:
+            drain = self.syslog_receiver.stop(
+                timeout_seconds=max(0.1, float(timeout_seconds) - (time.monotonic() - started))
+            )
+        finally:
+            # A failing Syslog owner must not strand the independent scheduler
+            # and executor resources after the supervisor thread has stopped.
+            for resource_name, close_resource in cleanup:
+                try:
+                    close_resource()
+                except Exception as exc:
+                    cleanup_errors.append(exc)
+                    LOGGER.exception(
+                        "关闭 Ground %s 时出错：site=%s", resource_name, self.site_id
+                    )
+        if cleanup_errors:
+            raise RuntimeError("Ground scheduler resources did not close cleanly") from cleanup_errors[0]
 
         dropped_before = int(before.get("dropped", 0))
         dropped_during_drain = max(0, int(drain.get("dropped_count", 0)) - dropped_before)

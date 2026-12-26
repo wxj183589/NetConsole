@@ -5,6 +5,8 @@ from concurrent.futures import Future
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
+import pytest
+
 from netconsole.models.api.ground_unattended import GroundUnattendedTrainDTO
 from netconsole.models.api.ground_unattended import GroundUnattendedProfileDTO
 from netconsole.repositories.ground_unattended_repository import (
@@ -68,6 +70,48 @@ def test_supervisor_keeps_scheduler_alive_when_startup_recovery_fails() -> None:
         "title": "无人值守启动恢复失败",
         "message": "RuntimeError: corrupt archive",
     }]
+
+
+def test_supervisor_closes_scheduler_resources_when_syslog_stop_raises() -> None:
+    closed: list[str] = []
+
+    class _Receiver:
+        def health_snapshot(self):
+            return {"dropped": 0}
+
+        def stop(self, *, timeout_seconds):
+            raise OSError("synthetic Syslog owner stop failure")
+
+    class _Scheduler:
+        def close(self):
+            closed.append("deep_scheduler")
+
+    class _Executor:
+        def __init__(self, name):
+            self.name = name
+
+        def shutdown(self, *, wait, cancel_futures):
+            assert wait is True
+            assert cancel_futures is True
+            closed.append(self.name)
+
+    supervisor = object.__new__(GroundUnattendedSupervisor)
+    supervisor._now = lambda: datetime(2026, 12, 26, tzinfo=timezone.utc)
+    supervisor._stop_event = threading.Event()
+    supervisor._wake_event = threading.Event()
+    supervisor._thread = None
+    supervisor.syslog_receiver = _Receiver()
+    supervisor.deep_scheduler = _Scheduler()
+    supervisor._config_executor = _Executor("config_executor")
+    supervisor._ac_basic_executor = _Executor("ac_basic_executor")
+    supervisor._arp_executor = _Executor("arp_executor")
+
+    with pytest.raises(OSError, match="synthetic Syslog owner stop failure"):
+        supervisor.close(record_run_checkpoint=False)
+
+    assert closed == [
+        "deep_scheduler", "config_executor", "ac_basic_executor", "arp_executor",
+    ]
 
 
 def test_supervisor_retries_failed_archive_without_backend_restart(tmp_path) -> None:
