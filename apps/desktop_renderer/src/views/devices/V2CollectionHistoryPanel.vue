@@ -323,10 +323,10 @@ async function replay(item: V2CollectionHistoryItem) {
 }
 
 function persistedSwitchRow(item: V2CollectionHistoryItem): PersistedTaskRow {
-  if (item.operation !== 'SWITCH_LLDP' || item.role === null || item.device_id === null || item.address_id === null
+  if ((item.operation !== 'SWITCH_LLDP' && item.operation !== 'SWITCH_PORT_INVENTORY') || item.role === null || item.device_id === null || item.address_id === null
       || item.outcome !== 'OBSERVED' || !item.raw_receipt_sha256) throw new Error('交换机历史任务未核实')
   return {
-    task_id: item.task_id, session_id: item.session_id, operation: 'SWITCH_LLDP', state: 'COMPLETED',
+    task_id: item.task_id, session_id: item.session_id, operation: item.operation, state: 'COMPLETED',
     device_id: item.device_id, address_id: item.address_id, role: item.role, device_name: null, current_address: null,
     admitted_at_ns: null, completed_at_ns: item.observed_at_ns, outcome: 'OBSERVED', fact_count: item.fact_count,
     raw_receipt_sha256: item.raw_receipt_sha256, quick_ping_fact_evidence: null, first_probe_received_at: null, last_probe_received_at: null,
@@ -334,7 +334,7 @@ function persistedSwitchRow(item: V2CollectionHistoryItem): PersistedTaskRow {
 }
 
 async function openSwitchHistory(item: V2CollectionHistoryItem) {
-  if (props.operation !== 'SWITCH_LLDP' || state.value === 'loading' || !items.value.includes(item)) return
+  if ((props.operation !== 'SWITCH_LLDP' && props.operation !== 'SWITCH_PORT_INVENTORY') || state.value === 'loading' || !items.value.includes(item)) return
   const current = epoch
   const request = controller = new AbortController()
   switchHistory.value = undefined
@@ -389,17 +389,23 @@ async function openSwitchHistory(item: V2CollectionHistoryItem) {
           <td>
             <span v-if="nativeOpticalHistory && !nativeOpticalRawBinding(item)">{{ fitApOpticalHistoryLabel('noRaw') }}</span>
             <button v-else type="button" :disabled="replaying === item.task_id || !item.raw_receipt_sha256" @click="replay(item)">{{ replaying === item.task_id ? '读取中…' : '回放 Raw' }}</button>
-            <button v-if="operation==='SWITCH_LLDP' && item.outcome==='OBSERVED' && item.raw_receipt_sha256 && item.role && item.device_id && item.address_id" type="button" data-testid="collection-history-switch-lldp" :disabled="!!switchHistoryLoading" @click="openSwitchHistory(item)">{{ switchHistoryLoading===item.task_id?'读取中…':'查看 LLDP 邻居' }}</button>
+            <button v-if="(operation==='SWITCH_LLDP' || operation==='SWITCH_PORT_INVENTORY') && item.outcome==='OBSERVED' && item.raw_receipt_sha256 && item.role && item.device_id && item.address_id" type="button" :data-testid="operation==='SWITCH_LLDP' ? 'collection-history-switch-lldp' : 'collection-history-switch-port-facts'" :disabled="!!switchHistoryLoading" @click="openSwitchHistory(item)">{{ switchHistoryLoading===item.task_id?'读取中…':operation==='SWITCH_LLDP'?'查看 LLDP 邻居':'查看端口 Facts' }}</button>
           </td>
         </tr>
       </tbody>
     </table>
     <p v-if="switchHistoryError" role="alert">{{ switchHistoryError }}</p>
-    <section v-if="switchHistory" aria-label="交换机 LLDP 邻居事实" data-testid="collection-history-switch-lldp-facts">
+    <section v-if="switchHistory && operation==='SWITCH_LLDP'" aria-label="交换机 LLDP 邻居事实" data-testid="collection-history-switch-lldp-facts">
       <h5>LLDP 邻居 · {{ switchHistory.captured_address }} · {{ switchHistory.vendor }} · {{ switchHistory.observed_at_ns }}</h5>
       <p v-if="!switchHistory.items.length" role="status">原始回显核实为零条 LLDP 邻居。</p>
       <table v-else><thead><tr><th>本端接口</th><th>邻居设备</th><th>邻居接口</th><th>邻居 MAC</th><th>邻居 IP</th></tr></thead>
         <tbody><tr v-for="(neighbor,index) in switchHistory.items" :key="index"><td>{{ neighbor.local_interface }}</td><td>{{ neighbor.neighbor_sysname ?? '未报告' }}</td><td>{{ neighbor.neighbor_interface ?? '未报告' }}</td><td>{{ neighbor.neighbor_mac ?? '未报告' }}</td><td>{{ neighbor.neighbor_ip ?? '未报告' }}</td></tr></tbody></table>
+    </section>
+    <section v-if="switchHistory && operation==='SWITCH_PORT_INVENTORY'" aria-label="交换机端口事实" data-testid="collection-history-switch-port-facts-panel">
+      <h5>交换机端口 Facts · {{ switchHistory.captured_address }} · {{ switchHistory.vendor }} · {{ switchHistory.observed_at_ns }}</h5>
+      <p v-if="!switchHistory.items.length" role="status">原始回显核实为零条交换机端口记录。</p>
+      <table v-else><thead><tr><th>接口</th><th>状态</th><th>速率</th><th>双工</th><th>邻居设备</th><th>邻居接口</th></tr></thead>
+        <tbody><tr v-for="(port,index) in switchHistory.items" :key="index"><td>{{ port.interface_name }}</td><td>{{ port.status ?? '未报告' }}</td><td>{{ port.speed ?? '未报告' }}</td><td>{{ port.duplex ?? '未报告' }}</td><td>{{ port.neighbor_sysname ?? '未报告' }}</td><td>{{ port.neighbor_interface ?? '未报告' }}</td></tr></tbody></table>
     </section>
     <section v-if="localOptical&&localOpticalPage" aria-label="本机光衰历史数值">
       <p>本次核查 {{ localOpticalPage.scanned_count }} 个完成时间范围内的任务索引，返回 {{ localOpticalPage.items.length }} 条原始回显已核实的本机光衰报告，未观测和回传记录不计为本机数值。</p>

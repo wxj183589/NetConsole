@@ -197,6 +197,27 @@ it('aborts LLDP Facts reads and ignores late results after address scope changes
   wrapper.unmount()
 })
 
+it('renders receipt-bound switch port Facts from the formal History page', async () => {
+  const switchProps={...props,operation:'SWITCH_PORT_INVENTORY' as const}
+  const item={task_id:'12',session_id:'13',site_id:props.siteId,operation:'SWITCH_PORT_INVENTORY',source_id:'2',generation_id:'3',device_id:props.deviceId,
+    address_id:props.addressId,role:'PRIMARY',observed_at_ns:'101',outcome:'OBSERVED',fact_count:1,raw_receipt_sha256:'a'.repeat(64),
+    raw_file_id:'b'.repeat(32),receipt_file_id:'c'.repeat(32),raw_locator:'switch_port_inventory/session-13/1.raw'}
+  mocks.getV2CollectionHistory.mockResolvedValueOnce({site_id:props.siteId,launch_id:props.launchId,operation:'SWITCH_PORT_INVENTORY',device_id:props.deviceId,
+    address_id:props.addressId,evidence:'COMMITTED_RAW_AND_CURRENT_INDEX',items:[item]})
+  exactSwitchHistoryMock.mockResolvedValueOnce({task_id:'12',session_id:'13',device_id:props.deviceId,address_id:props.addressId,site_id:props.siteId,
+    launch_id:props.launchId,role:'PRIMARY',observed_at_ns:'101',receipt_sha256:'a'.repeat(64),captured_address:'192.0.2.10',vendor:'H3C',
+    evidence:'NATIVE_RAW_REPARSED_COMMITTED_FACTS',items:[{interface_name:'GE1/0/1',status:'UP',speed:'1000',duplex:'FULL',neighbor_sysname:'switch-02',neighbor_interface:'GE1/0/24'}]})
+  const wrapper=mount(Panel,{props:switchProps});await wrapper.get('button').trigger('click');await flushPromises()
+  await wrapper.get('[data-testid="collection-history-switch-port-facts"]').trigger('click');await flushPromises()
+  expect(exactSwitchHistoryMock).toHaveBeenCalledWith({siteId:props.siteId,launchId:props.launchId},expect.objectContaining({task_id:'12',session_id:'13',
+    operation:'SWITCH_PORT_INVENTORY',state:'COMPLETED',device_id:props.deviceId,address_id:props.addressId,role:'PRIMARY',completed_at_ns:'101',
+    outcome:'OBSERVED',fact_count:1,raw_receipt_sha256:'a'.repeat(64)}),expect.any(AbortSignal))
+  expect(wrapper.get('[data-testid="collection-history-switch-port-facts-panel"]').text()).toContain('GE1/0/1')
+  expect(wrapper.text()).toContain('switch-02')
+  expect(wrapper.find('[data-testid="collection-history-switch-lldp-facts"]').exists()).toBe(false)
+  wrapper.unmount()
+})
+
 it('fails closed when formal resource History returns a mismatched scope or cursor', async () => {
   mocks.getV2CollectionHistory.mockResolvedValue({
     site_id: props.siteId, launch_id: props.launchId, operation: props.operation,
