@@ -452,11 +452,12 @@ it.each(['observed', 'raw_only', 'failed', 'unconfirmed'])(
       siteId: props.siteId, launchId: props.launchId, operation: 'SWITCH_LLDP', deviceId: '9', addressId: '13',
     }
     const historyPage = (task: string, next = false) => ({
-      site_id: historyScope.siteId, launch_id: historyScope.launchId, operation: historyScope.operation,
+      site_id: String(historyScope.siteId), launch_id: historyScope.launchId, operation: historyScope.operation,
       device_id: historyScope.deviceId, address_id: historyScope.addressId, evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX',
-      items: [{ task_id: task, session_id: task, outcome: 'OBSERVED', observed_at_ns: '100', fact_count: 0,
-        site_id: historyScope.siteId, operation: historyScope.operation, device_id: historyScope.deviceId,
-        address_id: historyScope.addressId, role: 'BACKUP' }],
+      items: [{ task_id: task, session_id: task, site_id: String(historyScope.siteId), operation: historyScope.operation,
+        source_id: '8', generation_id: '1', device_id: historyScope.deviceId, address_id: historyScope.addressId,
+        role: 'BACKUP', outcome: 'OBSERVED', observed_at_ns: '100', fact_count: 0, raw_receipt_sha256: 'a'.repeat(64),
+        raw_file_id: '31', receipt_file_id: '32', raw_locator: 'switch_lldp/fixture' }],
       next_cursor: next ? { observed_at_ns: '100', task_id: task } : null,
     })
     mocks.getV2CollectionHistory.mockResolvedValueOnce(historyPage('20', true))
