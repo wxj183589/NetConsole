@@ -48,7 +48,7 @@ import NativeSwitchOpticalHistory from './NativeSwitchOpticalHistory.vue'
 import V2SwitchBatchPanel from '../devices/V2SwitchBatchPanel.vue'
 import { getV2CollectionHistoryRawEvidence } from '../../api/v2CollectionHistory'
 import { getOpticalBatch, startOpticalBatch, stopOpticalBatch, type OpticalBatchStatus } from '../../api/v2OpticalBatch'
-import { getOpticalParentCurrent, getOpticalParentStatus, newOpticalParentIdempotencyKey, startOpticalParent, stopOpticalParent, type OpticalParentSelector, type OpticalParentStatus } from '../../api/v2OpticalParent'
+import { getOpticalParentCurrent, getOpticalParentStatus, newOpticalParentIdempotencyKey, startOpticalParent, stopOpticalParent, type OpticalParentItem, type OpticalParentSelector, type OpticalParentStatus } from '../../api/v2OpticalParent'
 import { getTracksideApBusinessPage, getTracksideApInventorySummary, getTracksideApPlacement, getTracksideApSelection } from '../../api/v2TracksideAp'
 import { TRACKSIDE_AP_COLUMNS, TRACKSIDE_OPTICAL_EVIDENCE_LABELS, TRACKSIDE_ASSOCIATION_EVIDENCE_LABELS, countTracksidePageEvidence, tracksideApDisplayValue, tracksideApId, tracksideApPageTsv, tracksideApOpticalFactTsv,tracksideApWorkbookQuery } from '../../api/v2TracksideApScope'
 import type { TracksideApBusinessPage as NativeTracksidePage, TracksideApBusinessRow as NativeTracksideRow, TracksideApFilters, TracksideApInventorySummary, TracksideApOpticalFactExportRow, TracksideApPlacement, TracksideApOrganization, TracksideApSelection, TracksideApSelectionRole } from '../../api/v2TracksideApScope'
@@ -322,7 +322,23 @@ type NativeBatchResult = {
   session_id: string | null
   raw_receipt_sha256: string | null
 }
+type NativeParentDependencyResult = {
+  key: string
+  kind: 'AC_RESOURCES' | 'SWITCH_PORT_INVENTORY' | 'SWITCH_LLDP'
+  label: string
+  targetId: string
+  addressId: string
+  address: string
+  role: 'PRIMARY' | 'BACKUP'
+  state: NativeBatchState
+  status: string
+  taskId: string | null
+  sessionId: string | null
+  factCount: number | null
+  rawReceipt: string | null
+}
 const nativeBatchResults = ref<NativeBatchResult[]>([])
+const nativeParentDependencyResults = ref<NativeParentDependencyResult[]>([])
 const nativeBatchHistoryTarget = ref<NativeApSelectionTarget>()
 const nativeBatchHistoryEvidence = computed(() => {
   const target = nativeBatchHistoryTarget.value
@@ -520,6 +536,7 @@ function invalidateNativeSelectionCheck(): void {
   nativeSelectionFailures.value = []
   if (!nativeCollectionBusy.value && !nativeBatchBusy.value && !nativeBatchUnconfirmed.value) {
     nativeBatchResults.value = []
+    nativeParentDependencyResults.value = []
     nativeBatchHistoryTarget.value = undefined
     nativeBatchNotice.value = ''
   }
@@ -553,6 +570,7 @@ function clearNativeSelectedAp(): void {
   nativeBatchRevision += 1
   nativeBatchStop.value = false
   nativeBatchResults.value = []
+  nativeParentDependencyResults.value = []
   nativeBatchHistoryTarget.value = undefined
   nativeBatchNotice.value = ''
   invalidateNativeSelectionCheck()
@@ -634,6 +652,7 @@ const batchStatusLabels: Record<OpticalBatchStatus['items'][number]['state'], [N
   readback_unconfirmed:['readback_unconfirmed','原生任务读回未确认'], drain_unconfirmed:['unconfirmed','停止排空未确认'],
 }
 function applyOpticalBatchStatus(result: OpticalBatchStatus, known: NativeApSelectionTarget[] = []) {
+  nativeParentDependencyResults.value = []
   currentNativeBatchId.value = result.batch_id || undefined
   nativeBatchResults.value = result.items.map(row => {
     const [state,status] = batchStatusLabels[row.state]
@@ -716,6 +735,26 @@ function applyOpticalParentStatus(result: OpticalParentStatus) {
       task_id: item.task_id === null ? null : tracksideApId(item.task_id),
       session_id: item.session_id === null ? null : tracksideApId(item.session_id), raw_receipt_sha256: item.raw_receipt_sha256 }
   })
+  const childLabels = { AC_RESOURCES: 'AC 资源采集', SWITCH_PORT_INVENTORY: '交换机端口采集', SWITCH_LLDP: '交换机 LLDP 采集' } as const
+  const childItems = result.items.filter((item): item is OpticalParentItem & { kind: NativeParentDependencyResult['kind'] } => item.kind !== 'FIT_AP_OPTICAL')
+  nativeParentDependencyResults.value = childItems.map(item => {
+    const state: NativeBatchState = item.state === 'observed' ? 'observed' : item.state === 'raw_only' ? 'raw_only'
+      : item.state === 'failed' ? 'failed' : item.state === 'drain_unconfirmed' ? 'unconfirmed'
+        : item.state === 'cancelled' ? 'not_submitted' : ['queued', 'preparing', 'running'].includes(item.state) ? 'running' : 'not_submitted'
+    const status = item.reason_code ? item.state + ' · ' + item.reason_code
+      : item.state === 'observed' ? '实际事实及原始数据已经核证 · ' + item.fact_count + ' 条'
+        : item.state === 'raw_only' ? '原始数据已保存，事实未发布' : item.state === 'drain_unconfirmed' ? '停止排空未确认'
+          : item.state === 'cancelled' ? '已停止' : item.state === 'failed' ? '采集失败'
+            : item.state === 'queued' ? '已排队' : item.state === 'preparing' ? '正在准备原生采集' : '正在采集'
+    return {
+      key: item.kind + ':' + tracksideApId(item.scope_target_id) + ':' + tracksideApId(item.address_id),
+      kind: item.kind, label: childLabels[item.kind], targetId: tracksideApId(item.target_id),
+      addressId: tracksideApId(item.address_id), address: item.address, role: item.role, state, status,
+      taskId: item.task_id === null ? null : tracksideApId(item.task_id),
+      sessionId: item.session_id === null ? null : tracksideApId(item.session_id),
+      factCount: item.fact_count, rawReceipt: item.raw_receipt_sha256,
+    }
+  })
   nativeBatchBusy.value = ['preparing', 'running', 'cancel_requested'].includes(result.status)
   nativeBatchUnconfirmed.value = result.status === 'drain_unconfirmed'
   nativeCollectionBusy.value = nativeBatchBusy.value || nativeBatchUnconfirmed.value
@@ -773,6 +812,7 @@ async function runNativeOpticalBatch(targets: NativeApSelectionTarget[]) {
   nativeBatchStop.value = false
   nativeBatchHistoryTarget.value = undefined
   nativeBatchResults.value = targets.map(target => ({target,state:'waiting',status:'等待批量确认',fact_count:null,task_id:null,session_id:null,raw_receipt_sha256:null}))
+  nativeParentDependencyResults.value = []
   nativeBatchNotice.value = '请确认所选管理地址及使用本机保存凭据，不再逐台输入。'
   try {
     const result = await startOpticalBatch(targets.map(t => ({device_id:t.deviceId,address_id:t.addressId,ac_id:t.acId,role:t.role,address:t.address})))
@@ -822,6 +862,7 @@ async function runNativeWholeGroup() {
   nativeBatchStop.value = false
   nativeBatchHistoryTarget.value = undefined
   nativeBatchResults.value = []
+  nativeParentDependencyResults.value = []
   nativeBatchNotice.value = '已提交正式组织范围父任务，目标由 V2 Static enrollment 冻结；页面不发送设备清单。'
   invalidateNativeOpticalReview()
   try {
@@ -1622,6 +1663,7 @@ function invalidateNative(clearFilters = false): void {
   currentNativeParentId.value = undefined
   nativeBatchSource = undefined
   nativeBatchResults.value = []
+  nativeParentDependencyResults.value = []
   nativeBatchNotice.value = ''
   batchAttempt = undefined
   nativeBatchBusy.value = nativeBatchUnconfirmed.value = nativeCollectionBusy.value = false
@@ -3258,13 +3300,19 @@ onBeforeUnmount(() => {
         <el-button @click="refreshNativeOpticalBatch">刷新批次状态</el-button>
         <p v-if="nativeBatchNotice" role="status">{{ nativeBatchNotice }}</p>
         <p v-if="nativeBatchResults.length" role="status" data-testid="native-ap-batch-counts">
-          共 {{ nativeBatchCounts.total }} 个 · 已完成读回 {{ nativeBatchCounts.observed }} · 待核对结果 {{ nativeBatchCounts.unconfirmed }}
+          AP 光衰共 {{ nativeBatchCounts.total }} 个 · 已完成读回 {{ nativeBatchCounts.observed }} · 待核对结果 {{ nativeBatchCounts.unconfirmed }}
           · 未完成或未授权 {{ nativeBatchCounts.failed }} · 待处理或未提交 {{ nativeBatchCounts.pending }}
         </p>
         <div v-for="entry in nativeBatchResults" :key="entry.target.deviceId">
           <span>{{ entry.target.name }} · {{ entry.target.address }}：{{ entry.status }} · Task {{ entry.task_id || '—' }} · Session {{ entry.session_id || '—' }} · Facts {{ entry.fact_count ?? '—' }} · Raw {{ entry.raw_receipt_sha256 || '—' }}</span>
           <el-button v-if="canOpenNativeBatchHistory(entry)"
             link :disabled="nativeBatchBusy" @click="openNativeBatchHistory(entry.target)">查看该地址采集历史</el-button>
+        </div>
+        <p v-if="nativeParentDependencyResults.length" role="status" data-testid="native-parent-dependency-counts">
+          AC 与交换机依赖项 {{ nativeParentDependencyResults.length }} 个，逐项显示任务状态及证据。
+        </p>
+        <div v-for="entry in nativeParentDependencyResults" :key="entry.key" data-testid="native-parent-dependency-result">
+          <span>{{ entry.label }} · 设备 {{ entry.targetId }} · {{ entry.address }}（{{ entry.role === 'PRIMARY' ? '主地址' : '备用地址' }}）：{{ entry.status }} · Task {{ entry.taskId || '—' }} · Session {{ entry.sessionId || '—' }} · Facts {{ entry.factCount ?? '—' }} · Raw {{ entry.rawReceipt || '—' }}</span>
         </div>
         <section v-if="nativeBatchHistoryTarget && nativeScope" aria-label="所选 AP 地址采集历史">
           <p>{{ nativeBatchHistoryTarget.name }} · {{ nativeBatchHistoryTarget.address }}（此地址已有历史，包含此前采集；按实际任务证据核对）</p>
