@@ -87,6 +87,29 @@ describe('History V2 business sources', () => {
     expect(listMeshSwitchEvents).toHaveBeenCalledWith('mesh-a', expect.objectContaining(window), signal)
   })
 
+  it('returns the selected MESH local negotiated rate as a numeric history point', async () => {
+    const localStart = new Date(2026, 11, 10, 8).toISOString()
+    const localEnd = new Date(2026, 11, 10, 8, 1).toISOString()
+    vi.mocked(getMeshAnalysisSession).mockResolvedValue({
+      session: { site_id: 'site-a', session_id: 'mesh-a', mr_name: 'MR-B', mr_role: 'CW', train_name: '102', parsed_status: 'ready' },
+    } as Awaited<ReturnType<typeof getMeshAnalysisSession>>)
+    vi.mocked(listMeshLinks).mockResolvedValue({ items: [
+      { record_id: 43, timestamp: '2026-12-10 08:00:30.000', local_rate_raw: '120', source_file_id: 3 },
+      { record_id: 44, timestamp: '2026-12-10 08:00:45.000', local_rate_raw: 'unknown', source_file_id: 3 },
+    ], page: 1, total: 2, page_size: 200 } as Awaited<ReturnType<typeof listMeshLinks>>)
+    vi.mocked(listMeshSwitchEvents).mockResolvedValue({ items: [], total: 0, page: 1, page_size: 200 })
+
+    const result = await meshSessionHistoryAdapter.query({
+      ...query, start_time: localStart, end_time: localEnd, session_id: 'mesh-a',
+      peer_ap_mac: '00:01:02:03:04:05', metric: ['rate'],
+    })
+
+    expect(result.points.map(({ metric, value, unit }) => [metric, value, unit])).toEqual([
+      ['rate', 120, 'Mbps'], ['rate', null, 'Mbps'],
+    ])
+    expect(result.points[0]?.raw_ref).toContain('["mesh-a",3,43,')
+  })
+
   it('distinguishes missing Syslog Raw from cancellation and passes the expected site to the service', async () => {
     const controller = new AbortController()
     const page = { items: [], page: 1, page_size: 200, total: 0, diagnostics: { no_data_reason: 'RAW_FILE_MISSING' } } as unknown as Awaited<ReturnType<typeof listGroundSyslogRecords>>
