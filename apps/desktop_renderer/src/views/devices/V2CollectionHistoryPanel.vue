@@ -35,6 +35,8 @@ const rawPreview = ref<{ taskId: string; sessionId?: string; bytes: number; text
 const switchHistory = ref<ExactPortHistory>()
 const switchHistoryLoading = ref<string>()
 const switchHistoryError = ref('')
+const rawSaving = ref<string>()
+const rawSaveNotice = ref('')
 const imported = ref(false)
 const localOptical=ref(false)
 const localOpticalPage=ref<LocalOpticalHistoryPage>()
@@ -89,7 +91,7 @@ function reset(keepSources=false) {
   if(!keepSources){sourceChoice.value='';returnedSources.value=[]}
   peerRows.value=[]
   ++epoch; controller?.abort(); switchHistory.value=undefined; switchHistoryLoading.value=undefined; switchHistoryError.value=''; imported.value=false; importedCursor.value=null; formalCursor.value=null; items.value=[]; rawPreview.value=undefined
-  state.value='idle'; error.value=''; exportNotice.value=''; replaying.value=undefined
+  state.value='idle'; error.value=''; exportNotice.value=''; replaying.value=undefined; rawSaving.value=undefined; rawSaveNotice.value=''
 }
 function opticalExportRange() {
   const from = Date.parse(rangeStart.value), before = Date.parse(rangeEnd.value)
@@ -323,6 +325,28 @@ async function replay(item: V2CollectionHistoryItem) {
   }
 }
 
+async function saveRaw(item: V2CollectionHistoryItem) {
+  const current=epoch
+  if(imported.value||!items.value.includes(item)||!item.raw_receipt_sha256||rawSaving.value)return
+  rawSaving.value=item.task_id; rawSaveNotice.value=''; error.value=''
+  try {
+    const result=await downloadBackendResource({
+      apiPath:'/api/v2/integer/collection-history/'+encodeURIComponent(item.task_id)+'/raw',
+      query:{site_id:String(props.siteId),requested_launch_id:props.launchId},
+      suggestedName:'netconsole-v2-task-'+item.task_id+'.raw',
+      filters:[{name:'V2 Raw 文件',extensions:['raw']}],
+    })
+    if(current!==epoch)return
+    if(result.status==='saved')rawSaveNotice.value='Raw 已保存。'
+    else if(result.status==='started')rawSaveNotice.value='浏览器已开始下载。'
+    else if(result.status==='failed')error.value=result.error||'Raw 保存失败，可重试。'
+  } catch(cause) {
+    if(current===epoch)error.value=cause instanceof Error?cause.message:'Raw 保存失败，可重试。'
+  } finally {
+    if(current===epoch)rawSaving.value=undefined
+  }
+}
+
 function persistedSwitchRow(item: V2CollectionHistoryItem): PersistedTaskRow {
   if ((item.operation !== 'SWITCH_LLDP' && item.operation !== 'SWITCH_PORT_INVENTORY') || item.role === null || item.device_id === null || item.address_id === null
       || item.outcome !== 'OBSERVED' || !item.raw_receipt_sha256) throw new Error('交换机历史任务未核实')
@@ -380,9 +404,10 @@ async function openSwitchHistory(item: V2CollectionHistoryItem) {
       <p v-if="exportNotice" role="status">{{ exportNotice }}</p>
     </div>
     <GroundNativeMrHistory v-if="meshMode && meshTarget" :key="meshMode" :target="meshTarget" :focused="null" :ac="operation === 'AC_MESH_LINK'" :peer="meshMode==='peer'" />
-    <p v-if="state === 'error'" role="alert">{{ error }}</p>
-    <p v-else-if="state === 'ready' && !localOptical && !items.length" role="status">{{ imported ? '本页暂无匹配来源的已核对回传任务。' : '暂无已索引的历史任务。' }}</p>
-    <table v-else-if="items.length">
+    <p v-if="state === 'error' || error" role="alert">{{ error }}</p>
+    <p v-if="rawSaveNotice" role="status">{{ rawSaveNotice }}</p>
+    <p v-if="state === 'ready' && !localOptical && !items.length" role="status">{{ imported ? '本页暂无匹配来源的已核对回传任务。' : '暂无已索引的历史任务。' }}</p>
+    <table v-if="items.length">
       <thead><tr><th>语义</th><th>Task</th><th>Session</th><th>结果</th><th>Facts</th><th>Raw receipt SHA-256</th><th>观测时间</th><th>证据</th></tr></thead>
       <tbody>
         <tr v-for="item in items" :key="item.task_id">
@@ -390,6 +415,7 @@ async function openSwitchHistory(item: V2CollectionHistoryItem) {
           <td>
             <span v-if="nativeOpticalHistory && !nativeOpticalRawBinding(item)">{{ fitApOpticalHistoryLabel('noRaw') }}</span>
             <button v-else type="button" :disabled="replaying === item.task_id || !item.raw_receipt_sha256" @click="replay(item)">{{ replaying === item.task_id ? '读取中…' : '回放 Raw' }}</button>
+            <button v-if="!imported && item.raw_receipt_sha256 && (!nativeOpticalHistory || nativeOpticalRawBinding(item))" type="button" :disabled="rawSaving !== undefined" @click="saveRaw(item)">{{ rawSaving === item.task_id ? '保存中…' : '保存 Raw' }}</button>
             <button v-if="(operation==='SWITCH_LLDP' || operation==='SWITCH_PORT_INVENTORY') && item.outcome==='OBSERVED' && item.raw_receipt_sha256 && item.role && item.device_id && item.address_id" type="button" :data-testid="operation==='SWITCH_LLDP' ? 'collection-history-switch-lldp' : 'collection-history-switch-port-facts'" :disabled="!!switchHistoryLoading" @click="openSwitchHistory(item)">{{ switchHistoryLoading===item.task_id?'读取中…':operation==='SWITCH_LLDP'?'查看 LLDP 邻居':'查看端口 Facts' }}</button>
           </td>
         </tr>

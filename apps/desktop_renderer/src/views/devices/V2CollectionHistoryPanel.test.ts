@@ -78,6 +78,15 @@ it('queries the formal History index and replays the linked Raw evidence', async
   )
   expect(mocks.getV2CollectionHistoryRaw).not.toHaveBeenCalled()
   expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('optical raw')
+  mocks.downloadBackendResource.mockResolvedValueOnce({status:'saved'})
+  await wrapper.findAll('button').find(button => button.text() === '保存 Raw')!.trigger('click')
+  await flushPromises()
+  expect(mocks.downloadBackendResource).toHaveBeenLastCalledWith({
+    apiPath:'/api/v2/integer/collection-history/12/raw',
+    query:{site_id:props.siteId,requested_launch_id:props.launchId},
+    suggestedName:'netconsole-v2-task-12.raw',filters:[{name:'V2 Raw 文件',extensions:['raw']}],
+  })
+  expect(wrapper.get('[role="status"]').text()).toBe('Raw 已保存。')
   wrapper.unmount()
 })
 
@@ -500,6 +509,7 @@ it('reads only reconciled imported AC in the selected time range and clears evid
   await wrapper.get('[data-testid="imported-ac-mesh-history"]').trigger('click');await flushPromises()
   expect(mocks.getV2ImportedMrMeshHistory).toHaveBeenCalledWith({siteId:props.siteId,launchId:props.launchId,deviceId:props.deviceId,addressId:props.addressId,operation:'AC_MESH_LINK',role:'BACKUP'},expect.objectContaining({beforeObservedAtNs:String(BigInt(Date.parse('2026-12-22T00:01'))*1000000n)}))
   expect(wrapper.text()).toContain('已核对回传原始命令回显及事实')
+  expect(wrapper.findAll('button').some(button=>button.text()==='保存 Raw')).toBe(false)
   await wrapper.findAll('button').find(button=>button.text()==='回放 Raw')!.trigger('click');await flushPromises()
   expect(mocks.getV2CollectionHistoryRawEvidence).toHaveBeenCalledWith({siteId:props.siteId,launchId:props.launchId},'12',item.raw_receipt_sha256,expect.any(AbortSignal),
     {deviceId:props.deviceId,addressId:props.addressId,operation:'AC_MESH_LINK'})
