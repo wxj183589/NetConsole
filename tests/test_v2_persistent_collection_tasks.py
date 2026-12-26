@@ -69,6 +69,25 @@ def test_collection_session_cannot_be_reused(collection_site):
         admit_collection_task(view, **kwargs)
 
 
+@pytest.mark.parametrize(("column", "changed"), [("source_id", 8), ("generation_id", 9)])
+def test_exact_task_status_rejects_session_owner_identity_drift(collection_site, column, changed):
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    admission = admit_collection_task(
+        view, operation="SWITCH_LLDP", session_id=None, source_id=2, generation_id=3,
+        device_id=4, address_id=5, role="PRIMARY", admitted_at_ns=20,
+    )
+    transition_collection_task(view, admission, expected="ADMITTED", state="RUNNING")
+    finish_collection_task(view, admission, outcome="FAILED", error_code="fixture", observed_at_ns=21)
+    with closing(sqlite3.connect(collection_site.directory / "tasks.sqlite3")) as db, db:
+        db.execute(
+            f"UPDATE sessions SET {column}=? WHERE session_id=?", (changed, admission.session_id),
+        )
+
+    restarted = _ReadOnlySite(collection_site.directory, 1, Event())
+    with pytest.raises(ValueError, match="session ownership differs"):
+        read_collection_task(restarted, admission.task_id)
+
+
 @pytest.mark.parametrize("claimed_state", ["ADMITTED", "DISPATCH_CLAIMED"])
 def test_collection_failure_before_running_reaches_terminal_history(collection_site, claimed_state):
     view = _ReadOnlySite(collection_site.directory, 1, Event())
