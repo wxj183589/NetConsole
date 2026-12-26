@@ -1,0 +1,190 @@
+"""Parent-owned adapter for exact native switch port and LLDP collection."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from hashlib import sha256
+from threading import RLock
+
+from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
+
+
+@dataclass(frozen=True, slots=True)
+class ParentChildEvidence:
+    task_id: int
+    session_id: int
+    operation: str
+    source_id: int
+    generation_id: int
+    device_id: int
+    address_id: int
+    role: str
+    outcome: str
+    fact_count: int | None
+    raw_receipt_sha256: str | None
+    receipt_refs: tuple[dict[str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ParentChildUnresolved:
+    task_id: int
+    session_id: int
+    state: str
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedSwitchChild:
+    parent_task_id: int
+    child_ref: str
+    operation: str
+    request_id: str
+    device_id: int
+    address_id: int
+    coordinator: object
+    owner: object
+
+
+class CatalogSwitchParentChildAdapter:
+    """Bind parent admissions to the existing Catalog switch owners."""
+
+    def __init__(self, service):
+        self._service = service
+        self._prepared: dict[tuple[int, int], PreparedSwitchChild] = {}
+        self._lock = RLock()
+
+    def prepare_parent_child_target(self, *, parent_task_id, child_ref, scope, identity, request_id, admit):
+        operation = getattr(identity, "child_kind", None)
+        if operation not in {"SWITCH_PORT_INVENTORY", "SWITCH_LLDP"}:
+            raise PermissionError("exact switch child kind required")
+        coordinator = self._service._owner(operation)
+        prepared = coordinator.prepare_parent_child_target(
+            parent_task_id=parent_task_id, child_ref=child_ref, scope=scope, identity=identity,
+            request_id=request_id, admit=admit,
+        )
+        owner = prepared.owner
+        admission = owner._drain_admission()
+        if (admission.device_id, admission.address_id, admission.operation) != (
+            prepared.device_id, prepared.address_id, operation,
+        ):
+            raise PermissionError("prepared native switch task differs from parent child")
+        binding = PreparedSwitchChild(
+            parent_task_id, child_ref, operation, request_id, prepared.device_id, prepared.address_id, coordinator, owner,
+        )
+        with self._lock:
+            key = (admission.task_id, admission.session_id)
+            if key in self._prepared:
+                raise PermissionError("native switch task already belongs to another parent child")
+            self._prepared[key] = binding
+        return binding
+
+    def dispatch_parent_child(self, prepared):
+        if type(prepared) is not PreparedSwitchChild:
+            raise PermissionError("exact prepared switch parent child required")
+        with self._lock:
+            if self._prepared.get((prepared.owner._drain_admission().task_id, prepared.owner._drain_admission().session_id)) is not prepared:
+                raise PermissionError("prepared switch child identity changed")
+        admission = prepared.owner._drain_admission()
+        store = ProductSshCredentialStore(prepared.coordinator._admission)
+        status = store.status(prepared.device_id, prepared.address_id)
+        if (status["configured"], status["unreadable"], status["role"]) != (True, False, admission.role):
+            raise PermissionError("saved exact switch SSH credential unavailable")
+        config = store.resolve(prepared.device_id, prepared.address_id, expected_scope=status["scope_key"])
+        if config is None:
+            raise PermissionError("saved exact switch SSH credential unavailable")
+        prepared.coordinator.provide(
+            prepared.request_id, prepared.owner.pending.scope, config.port, config.username, config.password,
+        )
+        del config
+        self._service.run(prepared.operation, prepared.device_id, prepared.address_id, prepared.request_id)
+        evidence = self.read_parent_child(admission.task_id, admission.session_id)
+        if not isinstance(evidence, ParentChildEvidence):
+            raise PermissionError("native switch child did not produce terminal History evidence")
+        return evidence
+
+    def read_parent_child(self, task_id, session_id):
+        with self._lock:
+            prepared = self._prepared.get((task_id, session_id))
+        if prepared is not None:
+            runtime = prepared.coordinator._admission
+        else:
+            runtime = self._runtime_for_task(task_id, session_id)
+        with runtime.hold_site() as (site, _, __):
+            from netconsole.repositories.v2_persistent_collection_tasks import (
+                read_collection_history_task, read_collection_raw_evidence, read_collection_task,
+            )
+            task = read_collection_task(site, task_id)
+            if task is None or task.session_id != session_id:
+                raise PermissionError("exact persisted switch child task unavailable")
+            history = read_collection_history_task(site, task_id)
+            if history is None:
+                if prepared is not None and task.state == "DRAIN_UNCONFIRMED":
+                    admission = prepared.owner._drain_admission()
+                    return ParentChildEvidence(
+                        admission.task_id, admission.session_id, admission.operation, admission.source_id,
+                        admission.generation_id, admission.device_id, admission.address_id, admission.role,
+                        "DRAIN_UNCONFIRMED", None, None, (),
+                    )
+                return ParentChildUnresolved(task_id, session_id, task.state, "terminal History evidence unavailable")
+            if (history.site_id, history.session_id, history.operation) != (site.site_id, session_id, task.operation) or task.operation not in {
+                "SWITCH_LLDP", "SWITCH_PORT_INVENTORY",
+            }:
+                raise PermissionError("switch child History identity differs from exact Tasks row")
+            if prepared is not None:
+                admission = prepared.owner._drain_admission()
+                if (history.task_id, history.session_id, history.operation, history.source_id, history.generation_id,
+                    history.device_id, history.address_id, history.role) != (
+                    admission.task_id, admission.session_id, admission.operation, admission.source_id,
+                    admission.generation_id, admission.device_id, admission.address_id, admission.role,
+                ):
+                    raise PermissionError("switch child History differs from exact native admission")
+            refs = ()
+            if history.raw_receipt_sha256 is not None:
+                indexed, payload, receipt = read_collection_raw_evidence(site, task_id)
+                if indexed != history:
+                    raise PermissionError("switch child Raw receipt differs from native History")
+                refs = (
+                    {"kind": "raw_payload", "id": str(history.raw_file_id), "sha256": sha256(payload).hexdigest()},
+                    {"kind": "raw_receipt", "id": str(history.receipt_file_id), "sha256": sha256(receipt).hexdigest()},
+                )
+            return ParentChildEvidence(
+                history.task_id, history.session_id, history.operation, history.source_id, history.generation_id,
+                history.device_id, history.address_id, history.role, history.outcome, history.fact_count,
+                history.raw_receipt_sha256, refs,
+            )
+
+    def cancel_parent_child(self, task_id, session_id):
+        with self._lock:
+            prepared = self._prepared.get((task_id, session_id))
+        if prepared is None:
+            return False
+        result = prepared.coordinator.cancel_exact_task(self._service.scheduler, task_id, session_id)
+        return result.get("drain") == "DRAINED"
+
+    def cancel_unstarted_parent_child(self, task_id, session_id):
+        with self._lock:
+            prepared = self._prepared.get((task_id, session_id))
+        if prepared is None:
+            result = self.read_parent_child(task_id, session_id)
+            if isinstance(result, ParentChildUnresolved):
+                return result
+            raise PermissionError("unmounted switch admission cannot be cancelled by numeric identity alone")
+        runtime = prepared.coordinator._admission
+        with runtime.hold_site() as (site, _, __):
+            from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task
+            task = read_collection_task(site, task_id)
+            if task is None or (task.session_id, task.operation, task.state) != (session_id, prepared.operation, "ADMITTED"):
+                raise PermissionError("switch child is no longer the exact unstarted admission")
+        prepared.owner.request_shutdown()
+        return self.read_parent_child(task_id, session_id)
+
+    def _runtime_for_task(self, task_id, session_id):
+        for operation in ("SWITCH_PORT_INVENTORY", "SWITCH_LLDP"):
+            try:
+                return self._service._owner(operation)._admission
+            except PermissionError:
+                continue
+        raise PermissionError("switch runtime is unavailable for exact persisted child read")
+
+
+__all__ = ["CatalogSwitchParentChildAdapter", "ParentChildEvidence", "ParentChildUnresolved"]

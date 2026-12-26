@@ -216,7 +216,7 @@ class ProductRuntimeSwitchLldpCoordinator(BoundedSwitchPreparations, RuntimeFini
         return {"session_id":encode_id(current[-1].owner._drain_admission().session_id),
                 "status":"READ" if rows else "UNAVAILABLE","tasks":rows}
 
-    def _make_owner(self, device_id, address_id):
+    def _make_owner(self, device_id, address_id, *, parent_child=None):
         from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
         runtime = self._admission
         p = runtime.pins
@@ -238,10 +238,23 @@ class ProductRuntimeSwitchLldpCoordinator(BoundedSwitchPreparations, RuntimeFini
                 site.site_id, target.source_id, target.generation_id, target.local_device_id,
                 target.device_id, target.address_id, target.role,
             )
-            admitted = admit_collection_task(
-                site, operation=self.operation, session_id=None, source_id=target.source_id,
-                generation_id=target.generation_id, device_id=target.device_id, address_id=target.address_id, role=target.role,
-            )
+            if parent_child is None:
+                admitted = admit_collection_task(
+                    site, operation=self.operation, session_id=None, source_id=target.source_id,
+                    generation_id=target.generation_id, device_id=target.device_id, address_id=target.address_id, role=target.role,
+                )
+            else:
+                child_ref, admit, expected_role, expected_address = parent_child
+                parent_admission = admit(target.source_id, target.generation_id)
+                admitted = getattr(parent_admission, "admission", None)
+                if (getattr(parent_admission, "child_ref", None) != child_ref
+                        or not isinstance(admitted, CollectionAdmission)
+                        or (admitted.site_id, admitted.operation, admitted.source_id, admitted.generation_id,
+                            admitted.device_id, admitted.address_id, admitted.role)
+                        != (site.site_id, self.operation, target.source_id, target.generation_id,
+                            target.device_id, target.address_id, target.role)
+                        or (target.role, target.address) != (expected_role, expected_address)):
+                    raise PermissionError("runtime LLDP parent admission differs from frozen child target")
             try:
                 directory, raw, receipt = provision_finite_raw(
                     root, site, held, operation_directory="switch_lldp", session_id=admitted.session_id,
@@ -260,6 +273,48 @@ class ProductRuntimeSwitchLldpCoordinator(BoundedSwitchPreparations, RuntimeFini
             with runtime.hold_site() as (site, _, __):
                 finish_collection_task(site, admitted, outcome="FAILED", error_code=type(exc).__name__)
             raise
+
+    def prepare_parent_child_target(self, *, parent_task_id, child_ref, scope, identity, request_id, admit):
+        from netconsole.backend.v2_product_runtime_mesh import _MAX_RETAINED, _Prepared, _TERMINAL
+        from netconsole.core.v2_integer_identity import require_id
+        from netconsole.storage.v2_catalog_operator_receipt import _hex
+        require_id(parent_task_id)
+        device_id, address_id = require_id(identity.target_id), require_id(identity.address_id)
+        if (identity.child_kind != "SWITCH_LLDP" or identity.scope_target_id != device_id
+                or identity.address_role not in {"PRIMARY", "BACKUP"}
+                or scope.site_id != str(self._admission.enrollment.site_id)
+                or scope.address_role != identity.address_role
+                or not _hex(child_ref, 64) or not _hex(request_id, 32) or not callable(admit)):
+            raise PermissionError("exact frozen LLDP parent child identity required")
+        targets = [target for target in scope.targets if target.device_id == str(device_id) and target.kind == "switch"]
+        addresses = [address for target in targets for address in target.addresses
+                     if address.address_id == str(address_id) and address.role == identity.address_role]
+        if len(targets) != 1 or len(addresses) != 1:
+            raise PermissionError("LLDP target is absent or ambiguous in frozen Static scope")
+        target = targets[0]
+        if getattr(target, "ready", False) is not True:
+            raise PermissionError("LLDP target is not ready in frozen Static scope")
+        with self._lock:
+            if self._stopping or request_id in self._seen_requests:
+                raise PermissionError("LLDP parent child unavailable or duplicate")
+            for item in self._prepared.values():
+                if item.device_id == device_id and item.owner.unattended_state in {"BUSY", "NOT_STARTED", "DRAIN_UNCONFIRMED"}:
+                    raise RuntimeError("switch already owns an unresolved native task")
+            if len(self._prepared) >= _MAX_RETAINED:
+                stale_id = next((key for key, item in self._prepared.items()
+                    if item.owner.unattended_state not in {"BUSY", "NOT_STARTED", "DRAIN_UNCONFIRMED"}
+                    and (snapshot := item.owner.task_snapshot())["status"] == "READ"
+                    and len(snapshot["tasks"]) == 1 and snapshot["tasks"][0]["state"] in _TERMINAL), None)
+                if stale_id is None:
+                    raise RuntimeError("LLDP owner retention full")
+                del self._prepared[stale_id]
+            self._seen_requests.add(request_id)
+            owner = self._make_owner(
+                device_id, address_id, parent_child=(child_ref, admit, addresses[0].role, addresses[0].address),
+            )
+            prepared = _Prepared(request_id, owner, device_id, address_id)
+            self._prepared[request_id] = prepared
+            return prepared
 
     def read_current(self, *, device_id, address_id, limit, cursor):
         with self._lock:
