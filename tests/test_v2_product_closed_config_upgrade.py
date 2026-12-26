@@ -1,5 +1,5 @@
 """Actual stopped copy/SQLite DDL with synthetic native paths and exact close proof."""
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from dataclasses import replace
 from hashlib import sha256
 import sqlite3
@@ -16,13 +16,13 @@ from netconsole.repositories.v2_config_snapshot_schema import require_config_sna
 from netconsole.storage import v2_catalog_operator_receipt as controls
 from netconsole.storage import v2_host_operator_approval as grants
 from netconsole.repositories import v2_integer_site_copy_read as copy_read
-from test_v2_product_closed_site_copy import approved_closed_copy,_LAUNCH  # noqa: F401
+from test_v2_product_closed_site_copy import approved_closed_copy as approved_closed_copy_fixture,_LAUNCH  # noqa: F401
 from test_v2_integer_site_copy_read import copy_destination,stopped_source,copied_site,_wire  # noqa: F401
 
 
 @pytest.fixture(params=[False,True],ids=["primary","additive"])
-def prior_closed(approved_closed_copy,monkeypatch,request):
-    env=approved_closed_copy
+def prior_closed(monkeypatch,request):
+    env=request.getfixturevalue("approved_closed_copy_fixture")
     source=env.source
     for domain,table,ddl in (("tasks","collection_admissions",f._PRE_CONFIG_ADMISSION_DDL),
                              ("history","collection_history_index",f._PRE_CONFIG_HISTORY_DDL)):
@@ -72,17 +72,22 @@ def prior_closed(approved_closed_copy,monkeypatch,request):
     monkeypatch.setattr(env.driver,"open_checked",pin)
     scope=TrustedV2CatalogEnrollment(receipt.root,receipt.site_id,receipt.ready_marker_sha256,
         receipt.root_volume_id,receipt.root_file_id,receipt.static_snapshot_sha256,receipt.primary_site_id,receipt.primary_ready_marker_sha256)
-    identity=lambda name:(source.directory/name).stat().st_ino.to_bytes(16,"little").hex()
+    def identity(name):
+        return (source.directory/name).stat().st_ino.to_bytes(16,"little").hex()
     @contextmanager
     def held_site():
         active=Event()
-        try:yield _ReadOnlySite(source.directory,receipt.site_id,active),None,None
-        finally:active.set()
+        try:
+            yield _ReadOnlySite(source.directory,receipt.site_id,active),None,None
+        finally:
+            active.set()
     runtime=SimpleNamespace(_receipt=receipt,_selection=env.selection,enrollment=scope,launch_id=_LAUNCH,
         require_current=lambda:None,hold_site=held_site,pins=SimpleNamespace(
             reservation=SimpleNamespace(guard_file_id=source.approved_guard_file_id),
             static_file_id=identity("static.sqlite3"),tasks_file_id=identity("tasks.sqlite3"),history_file_id=identity("history.sqlite3")))
-    capability="MR_SWITCH_HISTORY_SCHEMA_V1" if request.param=="switch" else "CONFIG_SNAPSHOT_SCHEMA_V1"
+    capability=("MR_SWITCH_HISTORY_SCHEMA_V1" if request.param=="switch" else
+                "QUICK_PING_HISTORY_SCHEMA_V1" if request.param=="quick-ping" else
+                "CONFIG_SNAPSHOT_SCHEMA_V1")
     action=upgrade.prepare_selected_config_upgrade(runtime,str(env.destination.parent),capability=capability)
     assert not (action.destination.parent/action.destination.name).exists()
     return env,receipt,action
@@ -177,3 +182,18 @@ def test_explicit_switch_capability_uses_same_verified_closed_backup(prior_close
         assert db.execute("SELECT * FROM collection_history_index").fetchall()==prior.execute("SELECT * FROM collection_history_index").fetchall()
     assert (target/"raw/capture.sealed").read_bytes()==(env.source.directory/"raw/capture.sealed").read_bytes()
     upgrade.ensure_no_unconfirmed_config_upgrade(env.selection,receipt)
+
+
+@pytest.mark.parametrize("prior_closed",["quick-ping"],indirect=True)
+def test_explicit_quick_ping_capability_uses_same_verified_closed_backup(prior_closed):
+    from netconsole.repositories.v2_config_snapshot_schema import require_quick_ping_history_schema
+
+    env,receipt,action=prior_closed
+    assert action.capability=="QUICK_PING_HISTORY_SCHEMA_V1"
+    assert launch.consume_product_native_launch(env.selection,receipt)==_LAUNCH
+    launch.persist_product_native_launch_closed(env.selection,receipt,_LAUNCH)
+    assert upgrade.upgrade_closed_product_config_schema(env.selection,receipt,_LAUNCH,action)=="upgraded"
+    reopened=_ReadOnlySite(env.source.directory,receipt.site_id,Event())
+    require_quick_ping_history_schema(reopened)
+    with sqlite3.connect(env.source.directory/"tasks.sqlite3") as db:
+        assert db.execute("SELECT sql FROM sqlite_schema WHERE name='collection_admissions'").fetchone()[0] == f._QUICK_PING_ADMISSION_DDL

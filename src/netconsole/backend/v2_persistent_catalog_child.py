@@ -200,7 +200,8 @@ class _SelectedStaticActions:
             "preview-selected-static-upgrade":"static-upgrade-preview","apply-selected-static-upgrade":"static-upgrade-apply"}
         if type(message) is not dict or message.get("command") not in events:
             return False
-        command=message["command"]; request_id=message.get("request_id")
+        command = message["command"]
+        request_id = message.get("request_id")
         result,fields="failed",{}
         previous=getattr(self,"upgrade_preview",None)
         self.upgrade_preview=None
@@ -1043,6 +1044,7 @@ def serve_from_parent(
     config_upgrade_prepare_id = None
     config_upgrade_available = False
     mr_switch_upgrade_available = False
+    quick_ping_history_upgrade_available = False
     copy_reader_scope = None
     try:
         request = _read_control(control)
@@ -1402,6 +1404,12 @@ def serve_from_parent(
                     mr_switch_upgrade_available=config_upgrade_needed(runtime_admission,"MR_SWITCH_HISTORY_SCHEMA_V1")
                 except (OSError,ValueError,RuntimeError,TypeError,sqlite3.DatabaseError):
                     pass
+            try:
+                quick_ping_history_upgrade_available=config_upgrade_needed(
+                    runtime_admission,"QUICK_PING_HISTORY_SCHEMA_V1",
+                )
+            except (OSError,ValueError,RuntimeError,TypeError,sqlite3.DatabaseError):
+                pass
 
         if runtime_admission is not None and "CONFIG_SNAPSHOT" not in runtime_finite_owners:
             from netconsole.backend.v2_product_closed_config_upgrade import config_upgrade_needed
@@ -1685,7 +1693,8 @@ def serve_from_parent(
                             req=command.get("request_id")
                             previous=recovery_preview
                             recovery_preview=None
-                            status="failed";fields={}
+                            status = "failed"
+                            fields = {}
                             if _hex(req,32):
                                 try:
                                     common={"command","request_id","site_id","launch_id"}
@@ -1706,7 +1715,8 @@ def serve_from_parent(
                                         recover_verified_copy(runtime_admission,operator,previous[1])
                                         status="saved"
                                 except FileExistsError:
-                                    if status!="unconfirmed":status="exists"
+                                    if status != "unconfirmed":
+                                        status = "exists"
                                 except (OSError,ValueError,RuntimeError,TypeError,KeyError,sqlite3.DatabaseError):
                                     pass
                                 _event(output,event,request_id=req,status=status,**fields)
@@ -1720,7 +1730,8 @@ def serve_from_parent(
                                 try:
                                     capability=command.get("capability","CONFIG_SNAPSHOT_SCHEMA_V1")
                                     available={"CONFIG_SNAPSHOT_SCHEMA_V1":config_upgrade_available,
-                                               "MR_SWITCH_HISTORY_SCHEMA_V1":mr_switch_upgrade_available}.get(capability,False)
+                                               "MR_SWITCH_HISTORY_SCHEMA_V1":mr_switch_upgrade_available,
+                                               "QUICK_PING_HISTORY_SCHEMA_V1":quick_ping_history_upgrade_available}.get(capability,False)
                                     fields={"command","request_id","site_id","launch_id","backup_parent"}
                                     if (not available or not server.started or server.should_exit
                                             or command.keys() not in (fields, fields|{"capability"})
@@ -1959,6 +1970,7 @@ def serve_from_parent(
                 **({"selected_stopped_copy":True} if runtime_admission is not None else {}),
                 **({"config_schema_upgrade":True} if config_upgrade_available else {}),
                 **({"mr_switch_history_schema_upgrade":True} if mr_switch_upgrade_available else {}),
+                **({"quick_ping_history_schema_upgrade":True} if quick_ping_history_upgrade_available else {}),
                 **({"fit_ap_credential_scope": prompt_credential.scope} if prompt_credential is not None else {}),
                 **({"switch_lldp_credential_scope": switch_prompt.scope} if switch_prompt is not None else {}),
                 **({"switch_port_inventory_credential_scope": switch_port_prompt.scope} if switch_port_prompt is not None else {}),

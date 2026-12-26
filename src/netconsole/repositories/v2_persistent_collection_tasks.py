@@ -20,7 +20,7 @@ from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_liv
 
 _OPERATIONS = frozenset({
     "FIT_AP_OPTICAL", "SWITCH_LLDP", "AC_MESH_LINK", "MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "HEARTBEAT", "SYSLOG",
-    "AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY", "CONFIG_SNAPSHOT",
+    "AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY", "CONFIG_SNAPSHOT", "QUICK_PING",
 })
 _ROLES = frozenset({"PRIMARY", "BACKUP"})
 _HEX32 = re.compile(r"[0-9a-f]{32}")
@@ -390,6 +390,8 @@ def _prepare_collection_finish(
         if value is not None and (type(value) is not str or pattern.fullmatch(value) is None):
             raise ValueError(f"invalid {label}")
     raw_binding = (raw_receipt_sha256, raw_file_id, receipt_file_id, raw_locator)
+    if admission.operation == "QUICK_PING" and any(value is not None for value in raw_binding):
+        raise ValueError("Quick Ping receipts belong to its dedicated completion proof")
     if any(value is not None for value in raw_binding) and any(value is None for value in raw_binding):
         raise ValueError("collection Raw binding must include its receipt, file identities, and locator together")
     if raw_locator is not None and (
@@ -423,7 +425,7 @@ def _commit_collection_finish(db, site, admission, *, outcome, fact_count, raw_r
                               raw_file_id, receipt_file_id, raw_locator, error_code, completed,
                               state, facts, config_raw_sha256, advance_task_state):
     _require_committed_admission(db, admission)
-    if outcome in {"OBSERVED", "RAW_ONLY"} and any(
+    if admission.operation != "QUICK_PING" and outcome in {"OBSERVED", "RAW_ONLY"} and any(
         value is None
         for value in (raw_receipt_sha256, raw_file_id, receipt_file_id, raw_locator)
     ):
@@ -516,6 +518,13 @@ def _commit_collection_finish(db, site, admission, *, outcome, fact_count, raw_r
     if current == ("RAW_ONLY",) and state == "COMPLETED":
         if db.execute("UPDATE tasks SET state='COMPLETED' WHERE task_id=? AND state='RAW_ONLY'", (admission.task_id,)).rowcount != 1:
             raise ValueError("collection task RAW_ONLY promotion changed")
+        return
+    if admission.operation == "QUICK_PING" and current == ("DISPATCH_CLAIMED",) and state == "COMPLETED":
+        if db.execute(
+            "UPDATE tasks SET state='COMPLETED' WHERE task_id=? AND state='DISPATCH_CLAIMED'",
+            (admission.task_id,),
+        ).rowcount != 1:
+            raise ValueError("Quick Ping task dispatch state changed")
         return
     if current in {("ADMITTED",), ("DISPATCH_CLAIMED",)} and state in {
         "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED",
@@ -905,7 +914,7 @@ def read_closed_collection_task(site: _ReadOnlySite, task_id: int) -> Collection
             "COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED",
         }:
             return status
-        if status.state in {"COMPLETED", "RAW_ONLY"} and (
+        if status.operation != "QUICK_PING" and status.state in {"COMPLETED", "RAW_ONLY"} and (
                 status.outcome != ("OBSERVED" if status.state == "COMPLETED" else "RAW_ONLY")
                 or status.raw_receipt_sha256 is None):
             raise ValueError("successful collection Tasks status lacks its committed Raw receipt")
@@ -1033,7 +1042,10 @@ def validate_collection_history_tasks_binding(site: _ReadOnlySite, items: tuple[
     }
     for item in items:
         raw_binding = (item.raw_receipt_sha256, item.raw_file_id, item.receipt_file_id, item.raw_locator)
-        if item.outcome in {"OBSERVED", "RAW_ONLY"}:
+        if item.operation == "QUICK_PING":
+            if item.outcome != "OBSERVED" or item.fact_count != 3 or any(value is not None for value in raw_binding):
+                raise PermissionError("Quick Ping History must use its dedicated multi-receipt proof")
+        elif item.outcome in {"OBSERVED", "RAW_ONLY"}:
             if (type(item.raw_receipt_sha256) is not str or _HEX64.fullmatch(item.raw_receipt_sha256) is None
                     or any(type(value) is not str or _HEX32.fullmatch(value) is None
                            for value in (item.raw_file_id, item.receipt_file_id))

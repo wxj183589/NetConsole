@@ -2,6 +2,8 @@
 
 from contextlib import ExitStack, contextmanager
 import json
+import sqlite3
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -10,6 +12,10 @@ from netconsole.backend import v2_product_quick_ping_completion as completion_ow
 from netconsole.backend import v2_product_quick_ping_history_approve as issuer
 from netconsole.backend import v2_product_quick_ping_approval as product
 from netconsole.core.v2_integer_identity import encode_id
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    read_closed_collection_task, read_collection_history, validate_collection_history_tasks_binding,
+)
 from netconsole.storage import v2_catalog_operator_receipt as controls, v2_host_operator_approval as grants
 from netconsole.storage.v2_catalog_operator_receipt import (
     ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation,
@@ -116,6 +122,20 @@ def scene(facts_trial, tmp_path, monkeypatch):
 
 def _exercise(f):
     before = _snapshot(f.data)
+    history_path = f.data / str(f.approval.admitted.site_id) / "history.sqlite3"
+    with sqlite3.connect(history_path) as history:
+        assert history.execute(
+            "SELECT operation,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator"
+            " FROM collection_history_index WHERE task_id=?", (f.approval.admitted.task_id,),
+        ).fetchone() == ("QUICK_PING", "OBSERVED", 3, None, None, None, None)
+    site = _ReadOnlySite(f.data / str(f.approval.admitted.site_id), f.approval.admitted.site_id, Event())
+    items = read_collection_history(
+        site, operation="QUICK_PING", device_id=f.approval.request.device_id,
+        address_id=f.approval.request.address_id, limit=10,
+    )
+    assert len(items) == 1 and items[0].fact_count == 3 and items[0].raw_locator is None
+    validate_collection_history_tasks_binding(site, items)
+    assert read_closed_collection_task(site, f.approval.admitted.task_id).state == "COMPLETED"
     control = _snapshot(f.op)
     text = issuer.preview_fixed_product_quick_ping_history(f.op)
     req = f.approval.request

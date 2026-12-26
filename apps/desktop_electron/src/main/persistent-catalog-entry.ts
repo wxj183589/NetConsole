@@ -592,7 +592,11 @@ async function presentPersistentCatalog(
       },
     })
   }
-  for (const [prepare, label] of [[owned.prepareConfigSchemaUpgrade, '配置采集中心'], [owned.prepareMrSwitchHistorySchemaUpgrade, 'MR 主链路切换记录']] as const) {
+  for (const [prepare, label] of [
+    [owned.prepareConfigSchemaUpgrade, '配置采集中心'],
+    [owned.prepareMrSwitchHistorySchemaUpgrade, 'MR 主链路切换记录'],
+    [owned.prepareQuickPingHistorySchemaUpgrade, 'Quick Ping 统一历史'],
+  ] as const) {
     if (surface !== 'product' || !prepare || owned.copyReadonly) continue
     fileMenu.push({
       label: `启用${label}（一次性数据库升级）…`,
