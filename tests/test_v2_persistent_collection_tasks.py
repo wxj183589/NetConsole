@@ -152,6 +152,32 @@ def test_task_status_rejects_partial_raw_receipt_binding(collection_site):
         read_collection_task(restarted, admission.task_id)
 
 
+def test_observed_collection_finish_requires_raw_receipt_before_terminal_commit(collection_site):
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    admission = admit_collection_task(
+        view, operation="SWITCH_LLDP", session_id=None, source_id=2, generation_id=3,
+        device_id=4, address_id=5, role="PRIMARY", admitted_at_ns=20,
+    )
+    transition_collection_task(view, admission, expected="ADMITTED", state="RUNNING")
+    with pytest.raises(ValueError, match="successful collection completion requires a committed Raw binding"):
+        finish_collection_task(view, admission, outcome="OBSERVED", fact_count=1, observed_at_ns=21)
+    assert read_collection_task(view, admission.task_id).state == "RUNNING"
+    assert read_collection_history(view, operation="SWITCH_LLDP", device_id=4, address_id=5) == ()
+
+
+def test_closed_observed_task_rejects_missing_tasks_history_raw_binding(collection_raw_pair):
+    from netconsole.repositories.v2_persistent_collection_tasks import read_closed_collection_task
+
+    view, admission, _raw, _receipt = collection_raw_pair
+    fields = "raw_receipt_sha256=NULL,raw_file_id=NULL,receipt_file_id=NULL,raw_locator=NULL"
+    with closing(sqlite3.connect(view.directory / "tasks.sqlite3")) as db, db:
+        db.execute(f"UPDATE collection_admissions SET {fields} WHERE task_id=?", (admission.task_id,))
+    with closing(sqlite3.connect(view.directory / "history.sqlite3")) as db, db:
+        db.execute(f"UPDATE collection_history_index SET {fields} WHERE task_id=?", (admission.task_id,))
+    with pytest.raises(ValueError, match="lacks its committed Raw receipt"):
+        read_closed_collection_task(view, admission.task_id)
+
+
 @pytest.mark.parametrize("claimed_state", ["ADMITTED", "DISPATCH_CLAIMED"])
 def test_collection_failure_before_running_reaches_terminal_history(collection_site, claimed_state):
     view = _ReadOnlySite(collection_site.directory, 1, Event())
@@ -207,7 +233,12 @@ def test_terminal_commit_uses_attached_history_and_keeps_both_domains_consistent
     transition_collection_task(view, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
     transition_collection_task(view, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
 
-    finish_collection_task(view, admission, outcome="RAW_ONLY", fact_count=4, observed_at_ns=31)
+    finish_collection_task(
+        view, admission, outcome="RAW_ONLY", fact_count=4,
+        raw_receipt_sha256="a" * 64, raw_file_id="b" * 32,
+        receipt_file_id="c" * 32, raw_locator="syslog/session-1/1.raw",
+        observed_at_ns=31,
+    )
 
     with closing(sqlite3.connect(collection_site.directory / "tasks.sqlite3")) as tasks:
         assert tasks.execute(
@@ -369,7 +400,7 @@ def test_collection_finish_rejects_mismatched_scope_without_publishing(collectio
         assert db.execute("SELECT state,outcome,completed_at_ns FROM tasks JOIN collection_admissions USING(task_id)").fetchone() == ("RUNNING", None, None)
 
     # A valid completion remains possible after the failed attempt.
-    finish_collection_task(view, admission, outcome="OBSERVED", fact_count=1, observed_at_ns=22)
+    finish_collection_task(view, admission, outcome="FAILED", error_code="fixture", observed_at_ns=22)
     page = read_collection_history(view, operation="SWITCH_LLDP", device_id=4, address_id=5)
     assert len(page) == 1 and page[0].task_id == admission.task_id
 
@@ -656,7 +687,7 @@ def test_collection_history_cursor_preserves_equal_timestamp_tasks_without_dupli
             device_id=device, address_id=5, role="PRIMARY", admitted_at_ns=20,
         )
         transition_collection_task(view, admission, expected="ADMITTED", state="RUNNING")
-        finish_collection_task(view, admission, outcome="OBSERVED", fact_count=1, observed_at_ns=stamp)
+        finish_collection_task(view, admission, outcome="FAILED", error_code="fixture", observed_at_ns=stamp)
         tasks.append(admission)
     scope = dict(operation="SWITCH_LLDP", device_id=4, address_id=5, before_observed_at_ns=23, limit=2)
     first = read_collection_history(view, **scope, after_observed_at_ns=21)
@@ -683,7 +714,7 @@ def test_collection_history_lookahead_is_internal_and_keeps_public_limit_bounded
             device_id=4, address_id=5, role="PRIMARY", admitted_at_ns=20,
         )
         transition_collection_task(view, admission, expected="ADMITTED", state="RUNNING")
-        finish_collection_task(view, admission, outcome="OBSERVED", fact_count=1, observed_at_ns=21 + index)
+        finish_collection_task(view, admission, outcome="FAILED", error_code="fixture", observed_at_ns=21 + index)
 
     scope = dict(operation="SWITCH_LLDP", device_id=4, address_id=5, limit=100)
     assert len(read_collection_history(view, **scope)) == 100
@@ -701,7 +732,7 @@ def test_collection_history_can_filter_one_exact_session(collection_site):
             device_id=4, address_id=5, role="PRIMARY", admitted_at_ns=20,
         )
         transition_collection_task(view, admission, expected="ADMITTED", state="RUNNING")
-        finish_collection_task(view, admission, outcome="OBSERVED", fact_count=1, observed_at_ns=21)
+        finish_collection_task(view, admission, outcome="FAILED", error_code="fixture", observed_at_ns=21)
         sessions.append(admission)
 
     rows = read_collection_history(view, operation="SWITCH_LLDP", device_id=4, address_id=5, collection_id=7002)
@@ -727,7 +758,7 @@ def test_collection_transaction_rolls_back_if_lease_ends_after_admission_check(c
     monkeypatch.setattr(collection, "_require_committed_admission", end_lease_after_scope_check)
     with pytest.raises(ValueError, match="lease ended before commit"):
         if terminal:
-            finish_collection_task(view, admission, outcome="OBSERVED", fact_count=1, observed_at_ns=21)
+            finish_collection_task(view, admission, outcome="FAILED", error_code="fixture", observed_at_ns=21)
         else:
             transition_collection_task(view, admission, expected="RUNNING", state="CANCELLED")
     # Both writable domains must retain the same pre-attempt state. No lower

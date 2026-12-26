@@ -401,6 +401,13 @@ def _commit_collection_finish(db, site, admission, *, outcome, fact_count, raw_r
                               raw_file_id, receipt_file_id, raw_locator, error_code, completed,
                               state, facts, config_raw_sha256, advance_task_state):
     _require_committed_admission(db, admission)
+    if outcome in {"OBSERVED", "RAW_ONLY"} and any(
+        value is None
+        for value in (raw_receipt_sha256, raw_file_id, receipt_file_id, raw_locator)
+    ):
+        raise ValueError("successful collection completion requires a committed Raw binding")
+    if outcome == "OBSERVED" and fact_count is None:
+        raise ValueError("OBSERVED collection completion requires a Facts count")
     existing = db.execute(
         """SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,
            observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator
@@ -700,6 +707,10 @@ def read_closed_collection_task(site: _ReadOnlySite, task_id: int) -> Collection
             "COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED",
         }:
             return status
+        if status.state in {"COMPLETED", "RAW_ONLY"} and (
+                status.outcome != ("OBSERVED" if status.state == "COMPLETED" else "RAW_ONLY")
+                or status.raw_receipt_sha256 is None):
+            raise ValueError("successful collection Tasks status lacks its committed Raw receipt")
         item = read_collection_history_task(site, task_id)
         if item is None:
             raise ValueError("terminal collection Tasks row has no committed History row")
