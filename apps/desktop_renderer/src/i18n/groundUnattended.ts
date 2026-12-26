@@ -3,6 +3,7 @@ export const groundUnattendedEn: Record<string, string> = {
   'ground.heartbeat.history_continue_failed': 'Could not load more history. Previously loaded records are unchanged.',
   'ground.heartbeat.history_continue_retry': 'Retry loading more',
   'ground.heartbeat.history_no_match_yet': 'No matches in the records loaded so far. You can load more.',
+  'ground.quality.open_probe_evidence': 'View probe evidence',
   'ground.heartbeat.history_no_match': 'No matching verified facts in the loaded records.',
   'ground.quality.title': 'Communication quality on this page',
   'ground.history.history_export_source': 'Export source',

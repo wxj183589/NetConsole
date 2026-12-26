@@ -685,6 +685,16 @@ it('locates the exact verified Heartbeat loss from the quality list in the repla
     expect(wrapper.get('ol li.focused').text()).toContain('08:00:00.456')
     expect(wrapper.findComponent({name:'HistoryV2TimeNavigator'}).props('selectedTime')).toBe(second)
     expect(wrapper.get('[data-testid="native-replay-clock"]').text()).toContain('已暂停')
+    expect(wrapper.emitted('detail')).toBeUndefined()
+    const evidence = quality.findAll('button').filter(item=>item.text()==='查看采样证据')
+    expect(evidence).toHaveLength(2)
+    await evidence[0]!.trigger('click')
+    expect(wrapper.emitted('detail')).toEqual([[
+      expect.objectContaining({ sequence: 1, received_utc: first, run_id: 1, source_id: 4, generation_id: 5 }),
+      expect.objectContaining({ kind: 'HEARTBEAT', deviceId: '17', addressId: '13', role: 'BACKUP' }),
+    ]])
+    expect(wrapper.findComponent({name:'HistoryV2TimeNavigator'}).props('selectedTime')).toBe(first)
+    expect(wrapper.get('ol li.focused').text()).toContain('08:00:00.123')
     const clearCount = wrapper.emitted('clearDetail')!.length
     await quality.findAll('button').find(item => item.text() === '段前 Syslog')!.trigger('click')
     expect(wrapper.emitted('clearDetail')).toHaveLength(clearCount + 1)

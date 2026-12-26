@@ -302,7 +302,7 @@ function showLossContext(probe:VerifiedPageProbe, side:SyslogContextSide){
   emit('clearDetail')
   emit('lossContext',probe,side)
 }
-function locateQualityProbe(probe:VerifiedPageProbe){
+function locateQualityProbe(probe:VerifiedPageProbe, openEvidence=false){
   if(loading.value||chartLoading.value||!chartRows.value.some(row=>row.proof===probe))return
   const row=rows.value.find((candidate):candidate is Extract<Row,{kind:'PROBE'}>=>candidate.kind==='PROBE'
     && candidate.target===probe.target&&candidate.item.received_utc===probe.receivedAt
@@ -311,6 +311,7 @@ function locateQualityProbe(probe:VerifiedPageProbe){
     && BigInt(candidate.item.sequence)===probe.sequence
     && (candidate.target.kind!=='QUICK_PING'||String(candidate.item.task_id)===probe.task))
   if(!row)return
+  if(openEvidence){show(row);return}
   pause();focused.value=rowKey(row);playhead.value=order(row)[0]!;emit('clearDetail')
 }
 function show(row:Row,nearby=false){
