@@ -587,11 +587,12 @@ def read_collection_task_summary(site: _ReadOnlySite, task_id: int) -> Collectio
 def read_pending_heartbeat_recovery_page(site, *, source_id, generation_id, before_session_id):
     """Walk exact pending local Tasks by session ID, without relying on History coverage."""
     _require_collection_domains(site, "tasks")
-    scope = (require_id(source_id), require_id(generation_id))
+    identity_scope = (require_id(source_id), require_id(generation_id))
+    query_params = (*identity_scope, *identity_scope)
     cursor = ""
     if before_session_id is not None:
         cursor = " AND s.session_id < ?"
-        scope = (*scope, require_id(before_session_id))
+        query_params = (*query_params, require_id(before_session_id))
     with site.transaction_guard(), closing(site._open("tasks")) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         _verify_collection_schema(db, "tasks")
@@ -602,8 +603,9 @@ def read_pending_heartbeat_recovery_page(site, *, source_id, generation_id, befo
                FROM sessions AS s
                JOIN collection_admissions AS ca ON ca.session_id=s.session_id AND ca.task_id=s.task_id
                JOIN tasks AS t ON t.task_id=s.task_id
-               WHERE s.source_id=? AND s.generation_id=? AND ca.operation='HEARTBEAT' AND t.state='RUNNING'"""
-            + cursor + " ORDER BY s.session_id DESC LIMIT 33", scope,
+               WHERE ((ca.source_id=? AND ca.generation_id=?) OR (s.source_id=? AND s.generation_id=?))
+                 AND ca.operation='HEARTBEAT' AND t.state='RUNNING'"""
+            + cursor + " ORDER BY s.session_id DESC LIMIT 33", query_params,
         ).fetchall()
     if not site.active():
         raise PermissionError("Heartbeat recovery Tasks lease ended")
@@ -612,8 +614,8 @@ def read_pending_heartbeat_recovery_page(site, *, source_id, generation_id, befo
         (session_id, task_id, session_source, session_generation, admission_source, admission_generation,
          device_id, address_id, role, state, outcome, fact_count, completed_at_ns, receipt_sha256,
          raw_file_id, receipt_file_id, raw_locator, error_code) = row
-        if (state != "RUNNING" or (session_source, session_generation) != scope
-                or (admission_source, admission_generation) != scope
+        if (state != "RUNNING" or (session_source, session_generation) != identity_scope
+                or (admission_source, admission_generation) != identity_scope
                 or any(value is not None for value in
                        (outcome, fact_count, completed_at_ns, receipt_sha256, raw_file_id,
                         receipt_file_id, raw_locator, error_code))

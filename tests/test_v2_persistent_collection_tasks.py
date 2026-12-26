@@ -868,3 +868,20 @@ def test_pending_heartbeat_recovery_rejects_partial_or_mismatched_tasks_evidence
 
     with pytest.raises(PermissionError, match="partial terminal or mismatched identity"):
         read_pending_heartbeat_recovery_page(view, source_id=2, generation_id=3, before_session_id=None)
+
+
+@pytest.mark.parametrize("column,value", [("source_id", 8), ("generation_id", 9)])
+def test_pending_heartbeat_recovery_rejects_session_identity_mismatch(collection_site, column, value):
+    from netconsole.repositories.v2_persistent_collection_tasks import read_pending_heartbeat_recovery_page
+
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    admission = admit_collection_task(
+        view, operation="HEARTBEAT", session_id=None, source_id=2, generation_id=3,
+        device_id=4, address_id=5, role="PRIMARY", admitted_at_ns=100,
+    )
+    transition_collection_task(view, admission, expected="ADMITTED", state="RUNNING")
+    with closing(sqlite3.connect(collection_site.directory / "tasks.sqlite3")) as db, db:
+        db.execute(f"UPDATE sessions SET {column}=? WHERE session_id=?", (value, admission.session_id))
+
+    with pytest.raises(PermissionError, match="partial terminal or mismatched identity"):
+        read_pending_heartbeat_recovery_page(view, source_id=2, generation_id=3, before_session_id=None)
