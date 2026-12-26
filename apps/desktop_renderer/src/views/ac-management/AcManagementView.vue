@@ -1263,10 +1263,10 @@ async function collectNativeAcFitApResources(addressId: IntegerWireId): Promise<
     })
     if(ordinary&&result.status==='unconfirmed')nativeAcUncertain.value[ownerKey]=targetAddressId
     if (!stillCurrent()) return
+    if (ordinary && result.status !== 'unconfirmed') nativeAcResourceHistoryRevision.value += 1
     if (result.status === 'observed') ElMessage.success('AC/FIT-AP 资源已采集并发布到 V2 当前事实；原始数据已保存。')
     else if (result.status === 'raw_only') ElMessage.warning('AC/FIT-AP 资源原始数据已保存，但当前事实尚未发布。')
     else throw new Error(result.status === 'unconfirmed' ? '采集结果尚未确认，请勿重复操作。' : 'AC/FIT-AP 资源采集失败，未发布当前事实。')
-    nativeAcResourceHistoryRevision.value += 1
     await readNativeAcResource(detail)
   } catch (cause) {
     if (stillCurrent()) nativeAcResourceCollectionError.value = cause instanceof Error ? cause.message : 'AC/FIT-AP 资源采集失败。'
