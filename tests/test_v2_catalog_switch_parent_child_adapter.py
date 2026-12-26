@@ -22,15 +22,23 @@ from test_v2_product_runtime_optical import ordinary  # noqa: F401
 
 
 class _Owner:
-    def __init__(self, operation, device_id=21, address_id=31):
+    def __init__(self, operation, device_id=21, address_id=31, task_id=101, session_id=102,
+                 task_state="COMPLETED", unattended_state="ATTEMPTED"):
         self._admission = SimpleNamespace(
-            task_id=101, session_id=102, operation=operation, source_id=3, generation_id=4,
+            task_id=task_id, session_id=session_id, operation=operation, source_id=3, generation_id=4,
             device_id=device_id, address_id=address_id, role="PRIMARY",
         )
         self.pending = SimpleNamespace(scope={"switch_id": str(device_id)})
+        self._task_state = task_state
+        self.unattended_state = unattended_state
 
     def _drain_admission(self):
         return self._admission
+
+    def task_snapshot(self):
+        task = self._admission
+        return {"status": "READ", "tasks": [{"task_id": str(task.task_id), "session_id": str(task.session_id),
+                                                "state": self._task_state}]}
 
 
 class _Coordinator:
@@ -139,6 +147,35 @@ def test_cancel_requires_exact_prepared_task_and_confirms_native_drain():
     assert adapter.cancel_parent_child(101, 102) is True
     assert service.owners["SWITCH_LLDP"].cancelled == (service.scheduler, 101, 102)
     assert adapter.cancel_parent_child(999, 1000) is False
+
+
+def test_parent_adapter_prunes_only_terminal_bindings_at_bounded_capacity():
+    from netconsole.backend.v2_catalog_switch_parent_child_adapter import _MAX_RETAINED_BINDINGS
+
+    service = _Service()
+    adapter = CatalogSwitchParentChildAdapter(service)
+    terminal_key = (500, 501)
+    active_key = (502, 503)
+    for index in range(_MAX_RETAINED_BINDINGS):
+        key = terminal_key if index == 0 else (1000 + index, 2000 + index)
+        state = "COMPLETED" if index == 0 else "RUNNING"
+        owner = _Owner("SWITCH_LLDP", task_id=key[0], session_id=key[1], task_state=state,
+                       unattended_state="ATTEMPTED" if index == 0 else "BUSY")
+        adapter._prepared[key] = PreparedSwitchChild(
+            9, "c" * 64, "SWITCH_LLDP", f"{index:032x}", 21, 31, service.owners["SWITCH_LLDP"], owner,
+        )
+        if index == 1:
+            active_key = key
+
+    prepared = adapter.prepare_parent_child_target(
+        parent_task_id=9, child_ref="c" * 64, scope=object(),
+        identity=SimpleNamespace(child_kind="SWITCH_LLDP"), request_id="e" * 32,
+        admit=lambda source, generation: _Admission(),
+    )
+    assert prepared.child_ref == "c" * 64
+    assert terminal_key not in adapter._prepared
+    assert active_key in adapter._prepared
+    assert len(adapter._prepared) == _MAX_RETAINED_BINDINGS
 
 
 @pytest.mark.parametrize(
