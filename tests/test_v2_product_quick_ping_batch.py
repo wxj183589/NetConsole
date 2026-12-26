@@ -227,7 +227,8 @@ def test_cancelled_batch_aggregate_reflects_retained_raw_evidence(monkeypatch, r
     batch._pending = {}
     batch._active = {}
 
-    def stop_after_native_evidence(row):
+    def stop_after_native_evidence(row, *, immediate_slot=False):
+        assert immediate_slot is False
         batch._stop.set()
         row.state = "CANCELLED"
         row.raw_records = raw_records
