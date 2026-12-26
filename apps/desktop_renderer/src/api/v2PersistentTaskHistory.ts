@@ -114,6 +114,13 @@ export interface ExactPortHistory {
   receipt_sha256:string;captured_address:string;vendor:'H3C'|'ZTE'
   evidence:'NATIVE_RAW_REPARSED_COMMITTED_FACTS'|'NATIVE_RAW_REPARSED_TERMINAL_NEIGHBORS';items:Record<string,string|null>[]
 }
+const EXACT_SWITCH_PORT_FIELDS = new Set([
+  'interface_name','link_status','protocol_status','description','speed','duplex','interface_type','port_status',
+  'pvid','vlan','ip_address','mac_address','status','module_model','module_serial_number','module_vendor',
+  'wavelength','transmission_distance','connector_type','temperature','voltage','bias_current','rx_power','tx_power',
+  'rx_low_alarm','rx_high_alarm','rx_low_warning','rx_high_warning','tx_low_alarm','tx_high_alarm',
+  'tx_low_warning','tx_high_warning','neighbor_sysname','neighbor_interface','neighbor_mac','neighbor_ip',
+])
 export async function readExactSwitchHistory(scope:{siteId:string;launchId:string;copyReadonly?:boolean},row:PersistedTaskRow,signal:AbortSignal):Promise<ExactPortHistory>{
   const lldp=row.operation==='SWITCH_LLDP'
   if(scope.copyReadonly||!validIntegerId(scope.siteId)||! /^[a-f0-9]{32}$/.test(scope.launchId)||
@@ -131,6 +138,6 @@ export async function readExactSwitchHistory(scope:{siteId:string;launchId:strin
      typeof result.captured_address!=='string'||!result.captured_address||!Array.isArray(result.items)||
      result.items.length!==row.fact_count||result.items.length>1000||result.items.some(item=>!item||(lldp?
        typeof item.local_interface!=='string'||!item.local_interface||Object.entries(item).some(([key,value])=>!['local_interface','neighbor_interface','neighbor_mac','neighbor_ip','neighbor_sysname'].includes(key)||value!==null&&(typeof value!=='string'||value.length>1024)):
-       typeof item.interface_name!=='string'||!item.interface_name||Object.values(item).some(value=>typeof value!=='string'||value.length>1024))))throw Error('交换机历史 Facts 与所选任务不一致')
+       typeof item.interface_name!=='string'||!item.interface_name||Object.entries(item).some(([key,value])=>!EXACT_SWITCH_PORT_FIELDS.has(key)||value!==null&&(typeof value!=='string'||value.length>1024)))))throw Error('交换机历史 Facts 与所选任务不一致')
   return result
 }
