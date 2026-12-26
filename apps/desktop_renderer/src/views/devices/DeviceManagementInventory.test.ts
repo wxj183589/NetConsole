@@ -592,6 +592,24 @@ describe('mature persistent inventory', () => {
     wrapper.unmount()
   })
 
+  it('exports current and selected device scopes as native XLSX through the approved file-save bridge', async () => {
+    const wrapper = open(); await flushPromises()
+    await wrapper.get('[data-testid=station]').trigger('click'); await flushPromises()
+    await wrapper.get('input').setValue('applied search')
+    await clickText(wrapper, '搜索'); await flushPromises()
+    await clickText(wrapper, '导出 XLSX'); await flushPromises()
+    expect(m.download.mock.lastCall?.[0]).toEqual({ apiPath: '/api/v2/integer/catalog/device-archive/export',
+      query: { site_id: '8', requested_launch_id: launch, format: 'xlsx', org_id: '2', search: 'applied search' },
+      suggestedName: 'NetConsole-V2-设备档案.xlsx', filters: [{ name: 'Excel 工作簿', extensions: ['xlsx'] }] })
+    expect(wrapper.text()).toContain('已保存当前筛选范围的设备档案 XLSX')
+    await wrapper.get('[data-testid=select-current-page]').trigger('click'); await flushPromises()
+    await clickText(wrapper, '导出勾选 XLSX'); await flushPromises()
+    expect(m.download.mock.lastCall?.[0].query).toEqual({ site_id: '8', requested_launch_id: launch,
+      format: 'xlsx', mode: 'selected', selected_ids: highId })
+    expect(wrapper.text()).toContain('已保存勾选设备的档案 XLSX')
+    wrapper.unmount()
+  })
+
   it.each(['cancelled', 'started', 'failed'])('reports native CSV %s without claiming a saved file', async status => {
     m.download.mockResolvedValue({ status })
     const wrapper = open(); await flushPromises()

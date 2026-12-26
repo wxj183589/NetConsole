@@ -123,7 +123,7 @@ const DOWNLOAD_ENDPOINTS = [
   { pattern: new RegExp(`^/api/ac-management/fit-aps/artifacts/${DOWNLOAD_SEGMENT}/download$`), query: new Set<string>(), required: new Set<string>() },
   { pattern: new RegExp(`^/api/rail-transit/mesh-analysis/sessions/${DOWNLOAD_SEGMENT}/artifacts/${DOWNLOAD_SEGMENT}/download$`), query: new Set<string>(), required: new Set<string>() },
   { pattern: new RegExp(`^/api/rail-transit/trackside-ap-business/artifacts/${DOWNLOAD_SEGMENT}/download$`), query: new Set<string>(), required: new Set<string>() },
-  { pattern: /^\/api\/v2\/integer\/catalog\/device-archive\/export$/, query: new Set(['site_id', 'requested_launch_id', 'search', 'org_id', 'unassigned', 'kind', 'mode', 'selected_ids']), required: new Set(['site_id', 'requested_launch_id']) },
+  { pattern: /^\/api\/v2\/integer\/catalog\/device-archive\/export$/, query: new Set(['site_id', 'requested_launch_id', 'search', 'org_id', 'unassigned', 'kind', 'mode', 'format', 'selected_ids']), required: new Set(['site_id', 'requested_launch_id']) },
   { pattern: /^\/api\/v2\/integer\/history-index\/mesh-observation-export$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','operation','origin','format']), required: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','operation','origin','format']) },
   { pattern: /^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/, query: new Set(['site_id','requested_launch_id']), required: new Set(['site_id','requested_launch_id']) },
   { pattern: /^\/api\/v2\/integer\/tasks\/history\/[1-9][0-9]{0,18}\/raw$/, query:new Set(['site_id','requested_launch_id','session_id','receipt_sha256']),required:new Set(['site_id','requested_launch_id','session_id','receipt_sha256']) },
@@ -804,9 +804,10 @@ export function validateBackendDownloadRequest(value: unknown): BackendDownloadR
   if(apiPath==='/api/v2/integer/catalog/trackside-ap/export'&&artifactSuffix!=='.xlsx')throw new TypeError('轨旁 AP 工作簿必须为 XLSX')
   if ((apiPath === '/api/v2/integer/catalog/fit-ap-inventory/export'||apiPath === '/api/v2/integer/catalog/ac-fit-ap-resources/export') && artifactSuffix !== '.xlsx') throw new TypeError('V2 FIT-AP resource workbook requires XLSX')
   if(apiPath==='/api/v2/integer/local-diagnostic/wireless-export'&&artifactSuffix!=='.'+query?.format)throw new TypeError('无线观测导出文件格式不匹配')
-  if (['/api/v2/integer/catalog/device-archive/export','/api/v2/integer/catalog/rail-base-data/export'].includes(apiPath) && artifactSuffix !== '.csv') {
-    throw new TypeError('V2 device archive export must use a CSV Artifact')
-  }
+  if (apiPath === '/api/v2/integer/catalog/device-archive/export'
+    && artifactSuffix !== (query?.format === 'xlsx' ? '.xlsx' : '.csv')) throw new TypeError('V2 device archive export format mismatch')
+  if (apiPath === '/api/v2/integer/catalog/rail-base-data/export' && artifactSuffix !== '.csv')
+    throw new TypeError('V2 rail base-data export must use a CSV Artifact')
   if ((apiPath === '/api/v2/integer/unattended/history/export' || apiPath === '/api/v2/integer/history-index/wmesh-event-export' || apiPath === '/api/v2/integer/history-index/mesh-observation-export' || apiPath === '/api/v2/integer/history-index/syslog-unassociated-export') && artifactSuffix !== '.json') {
     throw new TypeError('V2 unattended export must use a JSON Artifact')
   }
@@ -1190,6 +1191,7 @@ function validateArtifactEndpoint(apiPath: string, query: Record<string, string>
     const selected = query.selected_ids?.split(',') ?? []
     if (!validId(query.site_id) || !/^[a-f0-9]{32}$/.test(query.requested_launch_id)
       || ('mode' in query && query.mode !== 'selected')
+      || ('format' in query && !['csv','xlsx'].includes(query.format))
       || (query.mode === 'selected') !== ('selected_ids' in query)
       || ('selected_ids' in query && (!selected.length || selected.length > 100 || new Set(selected).size !== selected.length || !selected.every(validId)
         || ['org_id','unassigned','kind','search'].some(key => key in query)))

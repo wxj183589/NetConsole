@@ -13,6 +13,7 @@ const TEXT_MEDIA_TYPES = ['text/plain', 'text/markdown']
 
 export const userSelectedExportDefinitions = {
   'devices.csv': csvDefinition('devices', '设备清单'),
+  'devices.archive_xlsx': xlsxDefinition('devices', '设备档案'),
   'devices.task_results': xlsxDefinition('devices', '设备任务结果'),
   'devices.task_results_csv': csvDefinition('devices', '设备任务结果'),
   'devices.task_results_json': {
