@@ -1,0 +1,503 @@
+"""Parent lifecycle orchestration for exact all-site optical child owners.
+
+The service injects the durable B journal and native C/F owner adapters. It
+never implements device collection and cannot dispatch until B confirms the
+atomic owner admission.
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Protocol
+
+
+class TracksideOpticalChildKind(StrEnum):
+    SWITCH_PORT_INVENTORY = "SWITCH_PORT_INVENTORY"
+    SWITCH_LLDP = "SWITCH_LLDP"
+    AC_RESOURCES = "AC_RESOURCES"
+    FIT_AP_OPTICAL = "FIT_AP_OPTICAL"
+
+
+class TracksideOpticalParentState(StrEnum):
+    PREPARING = "PREPARING"
+    RUNNING = "RUNNING"
+    CANCEL_REQUESTED = "CANCEL_REQUESTED"
+    DRAIN_UNCONFIRMED = "DRAIN_UNCONFIRMED"
+    COMPLETED = "COMPLETED"
+    PARTIAL = "PARTIAL"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+
+
+def _canonical_id(value: object, field_name: str) -> str:
+    if (
+        type(value) is not str
+        or not value.isascii()
+        or not value.isdecimal()
+        or value.startswith("0")
+    ):
+        raise ValueError(f"{field_name} must be a canonical decimal string")
+    return value
+
+
+def _copy_mapping(value: Mapping[str, object] | None) -> dict[str, object]:
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise TypeError("evidence must be a mapping")
+    return dict(value)
+
+
+@dataclass(frozen=True, slots=True)
+class TracksideOpticalChildStart:
+    parent_id: str
+    child_group_id: str
+    kind: TracksideOpticalChildKind
+    scope_snapshot_id: str
+    site_id: str
+    launch_id: str
+    targets: tuple[Mapping[str, str], ...]
+
+    def __post_init__(self) -> None:
+        for name in ("parent_id", "child_group_id", "site_id", "launch_id"):
+            if type(getattr(self, name)) is not str or not getattr(self, name).strip():
+                raise ValueError(f"{name} is required")
+        if not isinstance(self.kind, TracksideOpticalChildKind):
+            raise ValueError("unsupported trackside optical child kind")
+        if type(self.scope_snapshot_id) is not str or not self.scope_snapshot_id.strip():
+            raise ValueError("scope_snapshot_id is required")
+        if type(self.targets) is not tuple or not self.targets:
+            raise ValueError("child targets must be a non-empty frozen tuple")
+        target_fields = {
+            TracksideOpticalChildKind.SWITCH_PORT_INVENTORY: {"device_id", "address_id", "role", "address"},
+            TracksideOpticalChildKind.SWITCH_LLDP: {"device_id", "address_id", "role", "address"},
+            TracksideOpticalChildKind.AC_RESOURCES: {"ac_id", "address_id", "role", "address"},
+            TracksideOpticalChildKind.FIT_AP_OPTICAL: {"device_id", "address_id", "ac_id", "role", "address"},
+        }[self.kind]
+        identity_field = "ac_id" if self.kind is TracksideOpticalChildKind.AC_RESOURCES else "device_id"
+        seen: set[tuple[str, ...]] = set()
+        for target in self.targets:
+            if not isinstance(target, Mapping) or set(target) != target_fields:
+                raise ValueError(f"invalid target shape for {self.kind.value}")
+            _canonical_id(target[identity_field], identity_field)
+            _canonical_id(target["address_id"], "address_id")
+            if self.kind is TracksideOpticalChildKind.FIT_AP_OPTICAL:
+                _canonical_id(target["ac_id"], "ac_id")
+            if target["role"] not in {"PRIMARY", "BACKUP"} or type(target["address"]) is not str:
+                raise ValueError("invalid target role or address")
+            identity = tuple(str(target[key]) for key in sorted(target_fields))
+            if identity in seen:
+                raise ValueError("duplicate child target")
+            seen.add(identity)
+
+
+@dataclass(frozen=True, slots=True)
+class TracksideOpticalChildItem:
+    target_key: str
+    state: str
+    task_id: str | None = None
+    session_id: str | None = None
+    reason_code: str | None = None
+    receipt: Mapping[str, object] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if type(self.target_key) is not str or not self.target_key.strip():
+            raise ValueError("target_key is required")
+        if type(self.state) is not str or not self.state.strip():
+            raise ValueError("child item state is required")
+        object.__setattr__(self, "receipt", _copy_mapping(self.receipt))
+
+
+@dataclass(frozen=True, slots=True)
+class TracksideOpticalChildRef:
+    parent_id: str
+    child_group_id: str
+    kind: TracksideOpticalChildKind
+    scope_snapshot_id: str
+    site_id: str
+    launch_id: str
+    targets: tuple[Mapping[str, str], ...]
+    state: str
+    items: tuple[TracksideOpticalChildItem, ...] = ()
+    drain_confirmed: bool = False
+    receipt: Mapping[str, object] = field(default_factory=dict)
+
+    @classmethod
+    def pending(cls, request: TracksideOpticalChildStart) -> TracksideOpticalChildRef:
+        return cls(
+            request.parent_id, request.child_group_id, request.kind, request.scope_snapshot_id,
+            request.site_id, request.launch_id, request.targets, "PREPARING",
+        )
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "receipt", _copy_mapping(self.receipt))
+
+    def assert_matches(self, request: TracksideOpticalChildStart) -> None:
+        actual = (
+            self.parent_id, self.child_group_id, self.kind, self.scope_snapshot_id,
+            self.site_id, self.launch_id, self.targets,
+        )
+        expected = (
+            request.parent_id, request.child_group_id, request.kind, request.scope_snapshot_id,
+            request.site_id, request.launch_id, request.targets,
+        )
+        if actual != expected:
+            raise ValueError("child adapter returned a mismatched parent handoff reference")
+
+    def to_record(self) -> dict[str, object]:
+        return {
+            "parent_id": self.parent_id,
+            "child_group_id": self.child_group_id,
+            "kind": self.kind.value,
+            "scope_snapshot_id": self.scope_snapshot_id,
+            "site_id": self.site_id,
+            "launch_id": self.launch_id,
+            "targets": [dict(target) for target in self.targets],
+            "state": self.state,
+            "items": [
+                {
+                    "target_key": item.target_key,
+                    "state": item.state,
+                    "task_id": item.task_id,
+                    "session_id": item.session_id,
+                    "reason_code": item.reason_code,
+                    "receipt": dict(item.receipt),
+                }
+                for item in self.items
+            ],
+            "drain_confirmed": self.drain_confirmed,
+            "receipt": dict(self.receipt),
+        }
+
+    @classmethod
+    def from_record(cls, record: Mapping[str, object]) -> TracksideOpticalChildRef:
+        return cls(
+            parent_id=str(record["parent_id"]),
+            child_group_id=str(record["child_group_id"]),
+            kind=TracksideOpticalChildKind(str(record["kind"])),
+            scope_snapshot_id=str(record["scope_snapshot_id"]),
+            site_id=str(record["site_id"]),
+            launch_id=str(record["launch_id"]),
+            targets=tuple(dict(target) for target in record["targets"]),
+            state=str(record["state"]),
+            items=tuple(TracksideOpticalChildItem(**dict(item)) for item in record.get("items", [])),
+            drain_confirmed=bool(record.get("drain_confirmed", False)),
+            receipt=dict(record.get("receipt", {})),
+        )
+
+
+class TracksideOpticalChildAdapter(Protocol):
+    """Required backend-owner surface. This module does not implement it."""
+
+    def start(self, request: TracksideOpticalChildStart) -> TracksideOpticalChildRef: ...
+    def read(self, ref: TracksideOpticalChildRef) -> TracksideOpticalChildRef: ...
+    def cancel(self, ref: TracksideOpticalChildRef) -> None: ...
+    def recover(self, ref: TracksideOpticalChildRef) -> TracksideOpticalChildRef: ...
+
+
+class ParentChildAdmission(Protocol):
+    """Structural view of B's committed atomic admission result."""
+
+    admission: object
+    child_ref: str
+    attempt_number: int
+    parent_revision: int
+
+
+class ParentChildEvidence(Protocol):
+    """Exact native-owner evidence returned by a C/F adapter."""
+
+    task_id: int
+    session_id: int
+    operation: str
+    source_id: int
+    generation_id: int
+    device_id: int
+    address_id: int
+    role: str
+    outcome: str
+    fact_count: int | None
+    raw_receipt_sha256: str | None
+    receipt_refs: tuple[Mapping[str, str], ...]
+
+
+class DurableParentJournalPort(Protocol):
+    """B repository calls used by the parent orchestration."""
+
+    def create_parent_journal(self, site, *, operation: str, idempotency_key: str, scope: object, children: tuple[object, ...]): ...
+    def read_parent_children(self, site, parent_task_id: int) -> tuple[object, ...]: ...
+    def admit_parent_child_attempt(self, site, parent_task_id: int, child_ref: str, *, expected_revision: int, source_id: int, generation_id: int) -> ParentChildAdmission: ...
+    def finish_child_attempt(self, site, parent_task_id: int, child_ref: str, attempt_number: int, *, expected_revision: int, outcome: str, fact_count: int | None, raw_receipt_sha256: str | None, receipt_refs: tuple[Mapping[str, str], ...]): ...
+    def read_parent_journal(self, site, parent_task_id: int): ...
+    def finish_pending_child(self, site, parent_task_id: int, child_ref: str, *, expected_revision: int, outcome: str): ...
+    def request_parent_cancel(self, site, parent_task_id: int, *, expected_revision: int): ...
+    def resolve_child_drain(
+        self, site, parent_task_id: int, child_ref: str, attempt_number: int, *, expected_revision: int,
+    ): ...
+
+
+class ParentOwnedChildAdapter(Protocol):
+    """C/F adapter contract. Preparation persists and binds, but never dispatches."""
+
+    def prepare_parent_child_target(
+        self, *, parent_task_id: int, child_ref: str, scope: object, identity: object,
+        request_id: str, admit: object,
+    ) -> object: ...
+    def dispatch_parent_child(self, prepared: object) -> ParentChildEvidence: ...
+    def read_parent_child(self, task_id: int, session_id: int) -> ParentChildEvidence | object: ...
+    def cancel_parent_child(self, task_id: int, session_id: int) -> bool: ...
+    def cancel_unstarted_parent_child(self, task_id: int, session_id: int) -> ParentChildEvidence | object: ...
+
+
+class TracksideOpticalParentService:
+    """Persist parent attempts before native dispatch and record only exact receipts.
+
+    The repository and adapters are injected so this service can use B's durable
+    journal and C/F's real owner paths without reimplementing either contract.
+    Each child admission is serialized through the parent's current revision.
+    Native dispatch starts only after the atomic admission callback returns.
+    """
+
+    _OWNER_OPERATIONS = {
+        TracksideOpticalChildKind.SWITCH_PORT_INVENTORY: "SWITCH_PORT_INVENTORY",
+        TracksideOpticalChildKind.SWITCH_LLDP: "SWITCH_LLDP",
+        TracksideOpticalChildKind.AC_RESOURCES: "AC_FIT_AP_RESOURCES",
+        TracksideOpticalChildKind.FIT_AP_OPTICAL: "FIT_AP_OPTICAL",
+    }
+
+    def __init__(self, repository: DurableParentJournalPort, adapters: Mapping[TracksideOpticalChildKind, ParentOwnedChildAdapter]):
+        self._repository = repository
+        self._adapters = dict(adapters)
+
+    def create(self, site, *, operation: str, idempotency_key: str, scope: object, children: tuple[object, ...]):
+        """Persist the frozen scope and entire expected-child set before any owner work."""
+        if not children:
+            raise ValueError("a parent task requires a complete non-empty child set")
+        return self._repository.create_parent_journal(
+            site, operation=operation, idempotency_key=idempotency_key, scope=scope, children=children,
+        )
+
+    def start_pending(self, site, parent, scope: object, *, request_id_factory):
+        """Admit then dispatch each still-pending exact child of a persisted parent."""
+        if parent.site_id != site.site_id or parent.restore_scope() != scope:
+            raise ValueError("parent scope or site differs from its durable journal")
+        current = self._repository.read_parent_journal(site, parent.parent_task_id)
+        results = []
+        for child in self._repository.read_parent_children(site, parent.parent_task_id):
+            current = self._repository.read_parent_journal(site, parent.parent_task_id)
+            if current.cancel_intent and child.state == "PENDING":
+                current = self._repository.finish_pending_child(
+                    site, current.parent_task_id, child.child_ref,
+                    expected_revision=current.revision, outcome="CANCELLED",
+                )
+                continue
+            if child.state != "PENDING":
+                continue
+            kind = TracksideOpticalChildKind(child.identity.child_kind)
+            adapter = self._adapters[kind]
+            admitted: list[ParentChildAdmission] = []
+
+            def admit(source_id: int, generation_id: int, *, exact_child=child) -> ParentChildAdmission:
+                nonlocal current
+                expected_revision = current.revision
+                result = self._repository.admit_parent_child_attempt(
+                    site, current.parent_task_id, exact_child.child_ref,
+                    expected_revision=expected_revision, source_id=source_id, generation_id=generation_id,
+                )
+                admitted.append(result)
+                if result.child_ref != exact_child.child_ref or result.parent_revision != expected_revision + 1:
+                    raise ValueError("atomic child admission returned a different identity or revision")
+                current = _journal_with_revision(current, result.parent_revision)
+                if result.admission.operation != self._OWNER_OPERATIONS[kind]:
+                    raise ValueError("atomic owner operation differs from the parent child kind")
+                if (result.admission.device_id, result.admission.address_id, result.admission.role) != (
+                    exact_child.identity.target_id, exact_child.identity.address_id, exact_child.identity.address_role,
+                ):
+                    raise ValueError("atomic owner target differs from the frozen parent child")
+                return result
+
+            try:
+                prepared = adapter.prepare_parent_child_target(
+                    parent_task_id=current.parent_task_id, child_ref=child.child_ref, scope=scope,
+                    identity=child.identity, request_id=request_id_factory(), admit=admit,
+                )
+            except Exception:
+                if admitted:
+                    raise
+                fresh = self._repository.read_parent_journal(site, parent.parent_task_id)
+                current = self._repository.finish_pending_child(
+                    site, parent.parent_task_id, child.child_ref,
+                    expected_revision=fresh.revision, outcome="FAILED",
+                )
+                continue
+            if len(admitted) != 1:
+                raise ValueError("owner preparation did not perform exactly one atomic admission")
+            evidence = adapter.dispatch_parent_child(prepared)
+            self._verify_evidence(child.identity, admitted[0], evidence)
+            current = self._repository.read_parent_journal(site, parent.parent_task_id)
+            current = self._repository.finish_child_attempt(
+                site, current.parent_task_id, child.child_ref, admitted[0].attempt_number,
+                expected_revision=current.revision, outcome=evidence.outcome,
+                fact_count=evidence.fact_count, raw_receipt_sha256=evidence.raw_receipt_sha256,
+                receipt_refs=evidence.receipt_refs,
+            )
+            results.append(evidence)
+        return current, tuple(results)
+
+    def cancel(self, site, parent_task_id: int, *, request_cancel: bool = True):
+        """Stop exact active owners and terminalize only children with no owner."""
+        current = self._repository.read_parent_journal(site, parent_task_id)
+        if request_cancel and not current.cancel_intent:
+            current = self._repository.request_parent_cancel(
+                site, parent_task_id, expected_revision=current.revision,
+            )
+        children = self._repository.read_parent_children(site, parent_task_id)
+        for child in children:
+            current = self._repository.read_parent_journal(site, parent_task_id)
+            if child.latest_attempt is None:
+                if child.state == "PENDING":
+                    current = self._repository.finish_pending_child(
+                        site, parent_task_id, child.child_ref,
+                        expected_revision=current.revision, outcome="CANCELLED",
+                    )
+                continue
+            adapter = self._adapters[TracksideOpticalChildKind(child.identity.child_kind)]
+            drained = adapter.cancel_parent_child(
+                child.latest_attempt.owner_task_id, child.latest_attempt.owner_session_id,
+            )
+            result = adapter.read_parent_child(
+                child.latest_attempt.owner_task_id, child.latest_attempt.owner_session_id,
+            )
+            if _is_evidence(result):
+                self._verify_attempt_evidence(child, result)
+            else:
+                continue
+            if result.outcome == "DRAIN_UNCONFIRMED":
+                current = self._repository.read_parent_journal(site, parent_task_id)
+                current = self._repository.finish_child_attempt(
+                    site, parent_task_id, child.child_ref, child.latest_attempt.number,
+                    expected_revision=current.revision, outcome="DRAIN_UNCONFIRMED",
+                    fact_count=None, raw_receipt_sha256=None, receipt_refs=(),
+                )
+            elif drained and result.outcome in {"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED"}:
+                current = self._repository.read_parent_journal(site, parent_task_id)
+                current = self._repository.finish_child_attempt(
+                    site, parent_task_id, child.child_ref, child.latest_attempt.number,
+                    expected_revision=current.revision, outcome=result.outcome,
+                    fact_count=result.fact_count, raw_receipt_sha256=result.raw_receipt_sha256,
+                    receipt_refs=result.receipt_refs,
+                )
+        return self._repository.read_parent_journal(site, parent_task_id)
+
+    def recover(self, site, parent_task_id: int):
+        """Reconcile persisted attempts. Never dispatch an owner after restart."""
+        current = self._repository.read_parent_journal(site, parent_task_id)
+        for child in self._repository.read_parent_children(site, parent_task_id):
+            current = self._repository.read_parent_journal(site, parent_task_id)
+            if child.latest_attempt is None:
+                if current.cancel_intent and child.state == "PENDING":
+                    current = self._repository.finish_pending_child(
+                        site, parent_task_id, child.child_ref,
+                        expected_revision=current.revision, outcome="CANCELLED",
+                    )
+                elif child.state == "PENDING":
+                    current = self._repository.finish_pending_child(
+                        site, parent_task_id, child.child_ref,
+                        expected_revision=current.revision, outcome="FAILED",
+                    )
+                continue
+            adapter = self._adapters[TracksideOpticalChildKind(child.identity.child_kind)]
+            attempt = child.latest_attempt
+            try:
+                evidence = adapter.read_parent_child(attempt.owner_task_id, attempt.owner_session_id)
+            except LookupError:
+                # The exact owner can still be durably ADMITTED after a cold
+                # restart, with no terminal History row yet. Keep this child
+                # unresolved and continue reconciling other children. Only the
+                # native owner may establish its terminal evidence.
+                continue
+            if getattr(attempt, "state", None) == "DRAIN_UNCONFIRMED":
+                if _is_evidence(evidence):
+                    self._verify_attempt_evidence(child, evidence)
+                    if evidence.outcome == "FAILED":
+                        current = self._repository.read_parent_journal(site, parent_task_id)
+                        current = self._repository.resolve_child_drain(
+                            site, parent_task_id, child.child_ref, attempt.number,
+                            expected_revision=current.revision,
+                        )
+                continue
+            if not _is_evidence(evidence):
+                adapter.cancel_unstarted_parent_child(attempt.owner_task_id, attempt.owner_session_id)
+                evidence = adapter.read_parent_child(attempt.owner_task_id, attempt.owner_session_id)
+            if not _is_evidence(evidence):
+                continue
+            self._verify_attempt_evidence(child, evidence)
+            if evidence.outcome not in {"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED"}:
+                continue
+            current = self._repository.read_parent_journal(site, parent_task_id)
+            current = self._repository.finish_child_attempt(
+                site, parent_task_id, child.child_ref, attempt.number,
+                expected_revision=current.revision, outcome=evidence.outcome,
+                fact_count=None if evidence.outcome == "DRAIN_UNCONFIRMED" else evidence.fact_count,
+                raw_receipt_sha256=None if evidence.outcome == "DRAIN_UNCONFIRMED" else evidence.raw_receipt_sha256,
+                receipt_refs=() if evidence.outcome == "DRAIN_UNCONFIRMED" else evidence.receipt_refs,
+            )
+        return self._repository.read_parent_journal(site, parent_task_id)
+
+    def _verify_attempt_evidence(self, child, evidence: ParentChildEvidence) -> None:
+        attempt = child.latest_attempt
+        identity = child.identity
+        if (evidence.task_id, evidence.session_id, evidence.source_id, evidence.generation_id) != (
+            attempt.owner_task_id, attempt.owner_session_id, attempt.source_id, attempt.generation_id,
+        ):
+            raise ValueError("recovered evidence differs from the exact persisted owner attempt")
+        if (evidence.operation, evidence.device_id, evidence.address_id, evidence.role) != (
+            self._OWNER_OPERATIONS[TracksideOpticalChildKind(identity.child_kind)],
+            identity.target_id, identity.address_id, identity.address_role,
+        ):
+            raise ValueError("recovered evidence differs from the frozen parent child identity")
+
+    @staticmethod
+    def _verify_evidence(identity: object, admitted: ParentChildAdmission, evidence: ParentChildEvidence) -> None:
+        owner = admitted.admission
+        if (
+            type(evidence.task_id) is not int or type(evidence.session_id) is not int
+            or (evidence.task_id, evidence.session_id, evidence.operation, evidence.source_id,
+                evidence.generation_id, evidence.device_id, evidence.address_id, evidence.role)
+            != (owner.task_id, owner.session_id, owner.operation, owner.source_id, owner.generation_id,
+                owner.device_id, owner.address_id, owner.role)
+            or (evidence.device_id, evidence.address_id, evidence.role)
+            != (identity.target_id, identity.address_id, identity.address_role)
+        ):
+            raise ValueError("native evidence is not bound to the exact admitted parent child")
+        if evidence.outcome in {"OBSERVED", "RAW_ONLY"}:
+            if (type(evidence.raw_receipt_sha256) is not str or len(evidence.raw_receipt_sha256) != 64
+                    or not evidence.receipt_refs):
+                raise ValueError("successful parent child lacks typed Raw receipt evidence")
+
+
+def _journal_with_revision(parent, revision: int):
+    from dataclasses import replace
+
+    if type(revision) is not int or revision != parent.revision + 1:
+        raise ValueError("parent journal revision must advance exactly once")
+    return replace(parent, revision=revision, aggregate_state="RUNNING")
+
+
+def _is_evidence(value: object) -> bool:
+    return all(hasattr(value, name) for name in (
+        "task_id", "session_id", "operation", "source_id", "generation_id", "device_id",
+        "address_id", "role", "outcome", "fact_count", "raw_receipt_sha256", "receipt_refs",
+    ))
+
+
+__all__ = [
+    "TracksideOpticalChildAdapter",
+    "TracksideOpticalChildItem",
+    "TracksideOpticalChildKind",
+    "TracksideOpticalChildRef",
+    "TracksideOpticalChildStart",
+    "TracksideOpticalParentState",
+    "TracksideOpticalParentService",
+]

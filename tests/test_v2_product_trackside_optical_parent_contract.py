@@ -1,0 +1,342 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from types import SimpleNamespace
+
+import pytest
+
+from netconsole.backend.v2_product_trackside_optical_parent import (
+    TracksideOpticalChildItem,
+    TracksideOpticalChildKind,
+    TracksideOpticalChildRef,
+    TracksideOpticalChildStart,
+    TracksideOpticalParentService,
+)
+
+
+def _request(kind=TracksideOpticalChildKind.SWITCH_LLDP):
+    if kind is TracksideOpticalChildKind.AC_RESOURCES:
+        target = {"ac_id": "11", "address_id": "12", "role": "PRIMARY", "address": "192.0.2.11"}
+    elif kind is TracksideOpticalChildKind.FIT_AP_OPTICAL:
+        target = {"device_id": "21", "address_id": "22", "ac_id": "11", "role": "BACKUP", "address": "192.0.2.21"}
+    else:
+        target = {"device_id": "21", "address_id": "22", "role": "PRIMARY", "address": "192.0.2.21"}
+    return TracksideOpticalChildStart(
+        parent_id="parent-1",
+        child_group_id="child-1",
+        kind=kind,
+        scope_snapshot_id="opaque-snapshot-from-D",
+        site_id="site-1",
+        launch_id="launch-1",
+        targets=(target,),
+    )
+
+
+@pytest.mark.parametrize("kind", list(TracksideOpticalChildKind))
+def test_child_start_accepts_each_exact_owner_target_shape(kind):
+    request = _request(kind)
+    assert request.kind is kind
+    assert request.scope_snapshot_id == "opaque-snapshot-from-D"
+    assert len(request.targets) == 1
+
+
+def test_child_start_rejects_noncanonical_numeric_identity():
+    request = _request(TracksideOpticalChildKind.AC_RESOURCES)
+    target = dict(request.targets[0], ac_id="011")
+    with pytest.raises(ValueError, match="canonical decimal"):
+        TracksideOpticalChildStart(
+            request.parent_id, request.child_group_id, request.kind, request.scope_snapshot_id,
+            request.site_id, request.launch_id, (target,),
+        )
+
+
+def test_child_start_rejects_ambiguous_shape_or_duplicate_target():
+    request = _request()
+    with pytest.raises(ValueError, match="target shape"):
+        TracksideOpticalChildStart(
+            request.parent_id, request.child_group_id, request.kind, request.scope_snapshot_id,
+            request.site_id, request.launch_id, ({**request.targets[0], "ap_name": "ambiguous"},),
+        )
+    with pytest.raises(ValueError, match="duplicate child target"):
+        TracksideOpticalChildStart(
+            request.parent_id, request.child_group_id, request.kind, request.scope_snapshot_id,
+            request.site_id, request.launch_id, (request.targets[0], request.targets[0]),
+        )
+
+
+def test_ref_record_round_trip_preserves_exact_scope_target_and_receipts():
+    request = _request(TracksideOpticalChildKind.FIT_AP_OPTICAL)
+    ref = TracksideOpticalChildRef(
+        request.parent_id, request.child_group_id, request.kind, request.scope_snapshot_id,
+        request.site_id, request.launch_id, request.targets, "PARTIAL",
+        items=(TracksideOpticalChildItem(
+            target_key="21|22|BACKUP", state="FAILED", task_id="task-9",
+            session_id="session-4", reason_code="capture_failed",
+            receipt={"raw_receipt_sha256": "abc123"},
+        ),),
+        drain_confirmed=True,
+        receipt={"terminal_receipt": "group-1"},
+    )
+
+    restored = TracksideOpticalChildRef.from_record(ref.to_record())
+    restored.assert_matches(request)
+    assert restored.items[0].task_id == "task-9"
+    assert restored.items[0].receipt["raw_receipt_sha256"] == "abc123"
+    assert restored.receipt["terminal_receipt"] == "group-1"
+    assert restored.drain_confirmed is True
+
+
+def test_ref_rejects_mismatched_parent_child_or_snapshot_scope():
+    request = _request()
+    ref = TracksideOpticalChildRef.pending(request)
+    for changed in (
+        {"parent_id": "other-parent"},
+        {"child_group_id": "other-child"},
+        {"scope_snapshot_id": "other-snapshot"},
+    ):
+        values = {
+            "parent_id": ref.parent_id,
+            "child_group_id": ref.child_group_id,
+            "kind": ref.kind,
+            "scope_snapshot_id": ref.scope_snapshot_id,
+            "site_id": ref.site_id,
+            "launch_id": ref.launch_id,
+            "targets": ref.targets,
+            "state": ref.state,
+        }
+        values.update(changed)
+        with pytest.raises(ValueError, match="mismatched"):
+            TracksideOpticalChildRef(**values).assert_matches(request)
+
+
+@dataclass(frozen=True)
+class _Parent:
+    parent_task_id: int = 5
+    site_id: int = 1
+    revision: int = 0
+    cancel_intent: bool = False
+    aggregate_state: str = "PENDING"
+
+    def restore_scope(self):
+        return "frozen-scope"
+
+
+@dataclass(frozen=True)
+class _Admission:
+    site_id: int = 1
+    task_id: int = 20
+    session_id: int = 21
+    operation: str = "SWITCH_LLDP"
+    source_id: int = 2
+    generation_id: int = 3
+    device_id: int = 10
+    address_id: int = 11
+    role: str = "PRIMARY"
+
+
+@dataclass(frozen=True)
+class _AttemptAdmission:
+    admission: _Admission = _Admission()
+    child_ref: str = "a" * 64
+    attempt_number: int = 1
+    parent_revision: int = 1
+
+
+@dataclass(frozen=True)
+class _Evidence:
+    task_id: int = 20
+    session_id: int = 21
+    operation: str = "SWITCH_LLDP"
+    source_id: int = 2
+    generation_id: int = 3
+    device_id: int = 10
+    address_id: int = 11
+    role: str = "PRIMARY"
+    outcome: str = "OBSERVED"
+    fact_count: int | None = 1
+    raw_receipt_sha256: str | None = "b" * 64
+    receipt_refs: tuple = ({"kind": "raw", "id": "raw-1", "sha256": "c" * 64},)
+
+
+@dataclass(frozen=True)
+class _Child:
+    child_ref: str
+    identity: object
+    state: str
+    latest_attempt: object | None = None
+
+
+class _FakeRepository:
+    def __init__(self, child_state="PENDING", latest_attempt=None):
+        identity = SimpleNamespace(
+            child_kind="SWITCH_LLDP", scope_target_id=10, target_id=10,
+            resource_id=None, address_id=11, address_role="PRIMARY",
+        )
+        self.child = _Child(
+            child_ref="a" * 64, identity=identity, state=child_state, latest_attempt=latest_attempt,
+        )
+        self.parent = _Parent(revision=1 if latest_attempt is not None else 0,
+                              aggregate_state="RUNNING" if latest_attempt is not None else "PENDING")
+        self.calls = []
+
+    def read_parent_children(self, site, parent_task_id):
+        return (self.child,)
+
+    def read_parent_journal(self, site, parent_task_id):
+        return self.parent
+
+    def admit_parent_child_attempt(self, site, parent_task_id, child_ref, *, expected_revision, source_id, generation_id):
+        self.calls.append(("admit", child_ref, expected_revision, source_id, generation_id))
+        self.parent = replace(self.parent, revision=expected_revision + 1, aggregate_state="RUNNING")
+        return _AttemptAdmission(parent_revision=self.parent.revision)
+
+    def finish_child_attempt(self, site, parent_task_id, child_ref, attempt_number, *, expected_revision, outcome, fact_count, raw_receipt_sha256, receipt_refs):
+        self.calls.append(("finish", outcome, attempt_number, expected_revision))
+        self.parent = replace(self.parent, revision=expected_revision + 1, aggregate_state=outcome)
+        self.child = replace(self.child, state=outcome)
+        return self.parent
+
+    def finish_pending_child(self, site, parent_task_id, child_ref, *, expected_revision, outcome):
+        self.calls.append(("finish-pending", outcome, expected_revision))
+        self.parent = replace(self.parent, revision=expected_revision + 1, aggregate_state=outcome)
+        self.child = replace(self.child, state=outcome)
+        return self.parent
+
+    def request_parent_cancel(self, site, parent_task_id, *, expected_revision):
+        self.parent = replace(self.parent, revision=expected_revision + 1, cancel_intent=True)
+        return self.parent
+
+    def resolve_child_drain(self, site, parent_task_id, child_ref, attempt_number, *, expected_revision):
+        self.calls.append(("resolve-drain", child_ref, attempt_number, expected_revision))
+        self.parent = replace(self.parent, revision=expected_revision + 1, aggregate_state="FAILED")
+        self.child = replace(self.child, state="FAILED")
+        return self.parent
+
+
+class _FakeAdapter:
+    def __init__(self, *, fail_before_admit=False, evidence=None, drained=True, read_error=None):
+        self.fail_before_admit = fail_before_admit
+        self.evidence = evidence or _Evidence()
+        self.drained = drained
+        self.read_error = read_error
+        self.dispatched = 0
+        self.reads = 0
+
+    def prepare_parent_child_target(self, *, parent_task_id, child_ref, scope, identity, request_id, admit):
+        if self.fail_before_admit:
+            raise ValueError("target preflight failed")
+        admit(2, 3)
+        return object()
+
+    def dispatch_parent_child(self, prepared):
+        self.dispatched += 1
+        return self.evidence
+
+    def read_parent_child(self, task_id, session_id):
+        self.reads += 1
+        if self.read_error is not None:
+            raise self.read_error
+        return self.evidence
+
+    def cancel_parent_child(self, task_id, session_id):
+        return self.drained
+
+    def cancel_unstarted_parent_child(self, task_id, session_id):
+        return True
+
+
+def _parent_service(repository, adapter):
+    return TracksideOpticalParentService(repository, {TracksideOpticalChildKind.SWITCH_LLDP: adapter})
+
+
+def test_parent_start_uses_one_atomic_admission_and_records_exact_terminal_receipt():
+    repository, adapter = _FakeRepository(), _FakeAdapter()
+    parent, results = _parent_service(repository, adapter).start_pending(
+        SimpleNamespace(site_id=1), repository.parent, "frozen-scope", request_id_factory=lambda: "d" * 32,
+    )
+    assert adapter.dispatched == 1
+    assert [call[0] for call in repository.calls] == ["admit", "finish"]
+    assert parent.aggregate_state == "OBSERVED"
+    assert results[0].raw_receipt_sha256 == "b" * 64
+
+
+def test_parent_pre_admission_failure_terminalizes_without_inventing_owner():
+    repository, adapter = _FakeRepository(), _FakeAdapter(fail_before_admit=True)
+    parent, results = _parent_service(repository, adapter).start_pending(
+        SimpleNamespace(site_id=1), repository.parent, "frozen-scope", request_id_factory=lambda: "d" * 32,
+    )
+    assert not results
+    assert adapter.dispatched == 0
+    assert repository.calls == [("finish-pending", "FAILED", 0)]
+    assert parent.aggregate_state == "FAILED"
+
+
+def test_cold_recovery_reads_exact_admission_and_never_dispatches_it_again():
+    attempt = SimpleNamespace(number=1, owner_task_id=20, owner_session_id=21, source_id=2, generation_id=3)
+    repository, adapter = _FakeRepository("RUNNING", attempt), _FakeAdapter()
+    service = _parent_service(repository, adapter)
+    parent = service.recover(SimpleNamespace(site_id=1), 5)
+    assert adapter.reads == 1
+    assert adapter.dispatched == 0
+    assert repository.calls == [("finish", "OBSERVED", 1, 1)]
+    assert parent.aggregate_state == "OBSERVED"
+
+
+def test_parent_evidence_must_match_exact_admission_identity():
+    repository = _FakeRepository()
+    adapter = _FakeAdapter(evidence=_Evidence(device_id=999))
+    with pytest.raises(ValueError, match="exact admitted"):
+        _parent_service(repository, adapter).start_pending(
+            SimpleNamespace(site_id=1), repository.parent, "frozen-scope", request_id_factory=lambda: "d" * 32,
+        )
+    assert adapter.dispatched == 1
+    assert [call[0] for call in repository.calls] == ["admit"]
+
+
+def test_cancel_pending_parent_child_without_owner_or_receipt():
+    repository, adapter = _FakeRepository(), _FakeAdapter()
+    service = _parent_service(repository, adapter)
+    parent = service.cancel(SimpleNamespace(site_id=1), 5)
+    assert adapter.dispatched == 0
+    assert repository.calls == [("finish-pending", "CANCELLED", 1)]
+    assert parent.aggregate_state == "CANCELLED"
+
+
+def test_cancel_records_only_unconfirmed_drain_without_terminal_receipt():
+    attempt = SimpleNamespace(number=1, owner_task_id=20, owner_session_id=21, source_id=2, generation_id=3)
+    repository = _FakeRepository("RUNNING", attempt)
+    adapter = _FakeAdapter(evidence=_Evidence(outcome="DRAIN_UNCONFIRMED", fact_count=None,
+                                              raw_receipt_sha256=None, receipt_refs=()), drained=False)
+    parent = _parent_service(repository, adapter).cancel(SimpleNamespace(site_id=1), 5)
+    assert [call[0] for call in repository.calls] == ["finish"]
+    assert repository.calls[0][1] == "DRAIN_UNCONFIRMED"
+    assert parent.aggregate_state == "DRAIN_UNCONFIRMED"
+
+
+@pytest.mark.parametrize("outcome,expected_calls", [
+    ("FAILED", ["resolve-drain"]),
+    ("OBSERVED", []),
+])
+def test_recovery_resolves_only_drain_with_durable_failed_owner(outcome, expected_calls):
+    attempt = SimpleNamespace(number=1, owner_task_id=20, owner_session_id=21, source_id=2, generation_id=3,
+                              state="DRAIN_UNCONFIRMED")
+    repository = _FakeRepository("DRAIN_UNCONFIRMED", attempt)
+    adapter = _FakeAdapter(evidence=_Evidence(outcome=outcome))
+    parent = _parent_service(repository, adapter).recover(SimpleNamespace(site_id=1), 5)
+    assert [call[0] for call in repository.calls] == expected_calls
+    if outcome == "OBSERVED":
+        assert parent.aggregate_state == "RUNNING"
+    else:
+        assert parent.aggregate_state == "FAILED"
+
+
+def test_cold_recovery_keeps_owner_without_terminal_history_unresolved():
+    attempt = SimpleNamespace(number=1, owner_task_id=20, owner_session_id=21, source_id=2, generation_id=3,
+                              state="RUNNING")
+    repository = _FakeRepository("RUNNING", attempt)
+    adapter = _FakeAdapter(read_error=LookupError("owner has no terminal History evidence"))
+    parent = _parent_service(repository, adapter).recover(SimpleNamespace(site_id=1), 5)
+    assert adapter.reads == 1
+    assert repository.calls == []
+    assert repository.child.state == "RUNNING"
+    assert parent.aggregate_state == "RUNNING"
