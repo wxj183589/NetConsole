@@ -18,7 +18,7 @@ function open(){
   const devices=[1,2].map(index=>({device_id:String(index),name:'Same name',kind:'switch',org_id:null,retired:false,primary_address:'192.0.2.1',backup_address:'192.0.2.2'}))
   m.list.mockResolvedValue({site_id:site,launch_id:launch,items:devices,has_more:false,next_cursor:null})
   m.detail.mockImplementation(async(_:string,id:string)=>({site_id:site,launch_id:launch,device:devices.find(row=>row.device_id===id),addresses:{items:[{address_id:'11',role:'PRIMARY',address:'192.0.2.1'},{address_id:'12',role:'BACKUP',address:'192.0.2.2'}]}}))
-  m.history.mockImplementation(async()=>[101,102,103].map(id=>({task_id:String(id),session_id:String(id+100),observed_at_ns:String(BigInt(id)*1000000000n),outcome:'OBSERVED',fact_count:2})))
+  m.history.mockImplementation(async()=>({items:[101,102,103].map(id=>({task_id:String(id),session_id:String(id+100),observed_at_ns:String(BigInt(id)*1000000000n),outcome:'OBSERVED',fact_count:2})),has_more:false}))
   m.compare.mockResolvedValue({left:{content:'old'},right:{content:'new'},comparison:{rows:[{left_line:1,left_text:'old',right_line:1,right_text:'new',status:'~'}],summary:{added:0,removed:0,modified:1}}})
   m.exportFile.mockResolvedValue('saved')
   const wrapper=mount(ConfigCollectionNativeWorkspace,{global:{directives:{loading:()=>undefined},stubs:{
@@ -95,7 +95,7 @@ it.each(['stale','duplicate','incomplete'] as const)('rejects a %s checked pair 
   try{
     await flushPromises();await choose();await click('设为左侧')
     const oldRows=rows()
-    if(failure==='incomplete')m.history.mockResolvedValueOnce([{...oldRows[0],outcome:'RAW_ONLY',fact_count:null},oldRows[1]])
+    if(failure==='incomplete')m.history.mockResolvedValueOnce({items:[{...oldRows[0],outcome:'RAW_ONLY',fact_count:null},oldRows[1]],has_more:false})
     await choose('2');await click('设为右侧')
     await check(failure==='stale'?oldRows.slice(0,2):failure==='duplicate'?[rows()[0]!,rows()[0]!]:rows())
     expect(wrapper.findAll<HTMLButtonElement>('button').find(button=>button.text()==='比较左右快照')!.element.disabled).toBe(true)

@@ -9,7 +9,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
 )
 
 
-def list_config_snapshot_tasks(site, device_id, address_id, *, before=None):
+def list_config_snapshot_page(site, device_id, address_id, *, before=None):
     from netconsole.core.v2_integer_identity import require_id
     require_id(device_id)
     require_id(address_id)
@@ -25,11 +25,17 @@ def list_config_snapshot_tasks(site, device_id, address_id, *, before=None):
         rows=db.execute(
             """SELECT task_id,session_id,observed_at_ns,outcome,fact_count
                FROM collection_history_index WHERE site_id=? AND operation='CONFIG_SNAPSHOT'
-               AND device_id=? AND address_id=?""" + cursor + " ORDER BY observed_at_ns DESC,task_id DESC LIMIT 100",
+               AND device_id=? AND address_id=?""" + cursor + " ORDER BY observed_at_ns DESC,task_id DESC LIMIT 101",
             (site.site_id,device_id,address_id,*params),
         ).fetchall()
-    return [{"task_id":str(row[0]),"session_id":str(row[1]), "observed_at_ns":str(row[2]),
-             "outcome":row[3],"fact_count":row[4]} for row in rows]
+    has_more = len(rows) > 100
+    items = rows[:100]
+    return {"items":[{"task_id":str(row[0]),"session_id":str(row[1]), "observed_at_ns":str(row[2]),
+             "outcome":row[3],"fact_count":row[4]} for row in items], "has_more":has_more}
+
+
+def list_config_snapshot_tasks(site, device_id, address_id, *, before=None):
+    return list_config_snapshot_page(site, device_id, address_id, before=before)["items"]
 
 
 def read_config_snapshot_raw(site,task_id,device_id,address_id):

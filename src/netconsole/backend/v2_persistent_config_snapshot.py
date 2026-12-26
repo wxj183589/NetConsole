@@ -162,10 +162,17 @@ def install_persistent_config_snapshot_routes(app,site,launch_id,*,owner,schedul
         except (ValueError,TypeError):
             raise HTTPException(400,"invalid configuration history cursor",headers=_NO_STORE) from None
         try:
-            items=owner.snapshot_history(device,address,before=before)
+            page_reader=getattr(owner,"snapshot_history_page",None)
+            if page_reader is None:
+                items=owner.snapshot_history(device,address,before=before)
+                has_more=len(items)==100
+            else:
+                page=page_reader(device,address,before=before)
+                items=page["items"]
+                has_more=page["has_more"]
         except (PermissionError,ValueError,RuntimeError,OSError,sqlite3.DatabaseError):
             raise HTTPException(503,"configuration history unavailable",headers=_NO_STORE) from None
-        return {"site_id":site_id,"launch_id":launch_id,"device_id":device_id,"address_id":address_id,"items":items}
+        return {"site_id":site_id,"launch_id":launch_id,"device_id":device_id,"address_id":address_id,"items":items,"has_more":has_more}
 
     def compare_verified(request:Request,response:Response,site_id:str,requested_launch_id:str,device_id:str,address_id:str,
                 task_id:str,config_type:str,right_device_id:str,right_address_id:str,right_task_id:str,right_config_type:str,extra=()):

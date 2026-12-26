@@ -89,7 +89,7 @@ def test_switch_upgrade_from_already_configured_native_preserves_exact_prior(pri
 
 
 def test_config_history_reaches_older_pages_with_tied_timestamps_and_exact_target(prior):
-    from netconsole.repositories.v2_persistent_config_snapshots import list_config_snapshot_tasks
+    from netconsole.repositories.v2_persistent_config_snapshots import list_config_snapshot_page, list_config_snapshot_tasks
 
     view, backup, _ = prior
     upgrade_stopped_config_schema(view, backup_root=backup, recheck_stopped=lambda: True)
@@ -100,11 +100,33 @@ def test_config_history_reaches_older_pages_with_tied_timestamps_and_exact_targe
         finish_collection_task(view, admission, outcome="FAILED", error_code="synthetic", observed_at_ns=40)
         if index < 102:
             ids.append(str(admission.task_id))
-    first = list_config_snapshot_tasks(view, 1, 1)
+    first_page = list_config_snapshot_page(view, 1, 1)
+    first = first_page["items"]
     assert len(first) == 100
+    assert first_page["has_more"] is True
+    assert list_config_snapshot_tasks(view, 1, 1) == first
     tail = first[-1]
-    second = list_config_snapshot_tasks(view, 1, 1, before=(int(tail["observed_at_ns"]), int(tail["task_id"])))
+    second_page = list_config_snapshot_page(view, 1, 1, before=(int(tail["observed_at_ns"]), int(tail["task_id"])))
+    second = second_page["items"]
+    assert len(second) == 2
+    assert second_page["has_more"] is False
+    assert list_config_snapshot_tasks(view, 1, 1, before=(int(tail["observed_at_ns"]), int(tail["task_id"]))) == second
     assert [row["task_id"] for row in first + second] == list(reversed(ids))
     assert list_config_snapshot_tasks(view, 1, 2) == []
     with pytest.raises(ValueError):
         list_config_snapshot_tasks(view, 1, 1, before=(40, 0))
+
+
+def test_config_history_exactly_one_page_has_no_older_page(prior):
+    from netconsole.repositories.v2_persistent_config_snapshots import list_config_snapshot_page
+
+    view, backup, _ = prior
+    upgrade_stopped_config_schema(view, backup_root=backup, recheck_stopped=lambda: True)
+    for _ in range(100):
+        admission = admit_collection_task(view, operation="CONFIG_SNAPSHOT", session_id=None, source_id=1,
+            generation_id=1, device_id=1, address_id=1, role="PRIMARY", admitted_at_ns=30)
+        finish_collection_task(view, admission, outcome="FAILED", error_code="synthetic", observed_at_ns=40)
+
+    page = list_config_snapshot_page(view, 1, 1)
+    assert len(page["items"]) == 100
+    assert page["has_more"] is False

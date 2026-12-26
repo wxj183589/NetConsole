@@ -37,6 +37,9 @@ def test_config_history_route_passes_exact_paging_cursor_and_rejects_partial_sco
         def snapshot_history(self,device,address,*,before=None):
             calls.append((device,address,before))
             return []
+        def snapshot_history_page(self,device,address,*,before=None):
+            calls.append((device,address,before))
+            return {"items":[],"has_more":True}
 
     monkeypatch.setattr(routes,"ProductRuntimeConfigSnapshotCoordinator",Owner)
     monkeypatch.setattr(routes,"CollectionScheduler",Scheduler)
@@ -51,7 +54,8 @@ def test_config_history_route_passes_exact_paging_cursor_and_rejects_partial_sco
     params={"site_id":"1","requested_launch_id":"a"*32,"device_id":"9007199254740993","address_id":"2"}
     path="/api/v2/integer/catalog/config-snapshot"
     with TestClient(app) as client:
-        assert client.get(path,params=params).status_code==200
+        first=client.get(path,params=params)
+        assert first.status_code==200 and first.json()['has_more'] is True
         assert client.get(path,params=params|{"before_observed_at_ns":"40","before_task_id":"9007199254740994"}).status_code==200
         assert calls==[(9007199254740993,2,None),(9007199254740993,2,(40,9007199254740994))]
         for extra in ({"before_task_id":"1"},{"before_observed_at_ns":"40"},

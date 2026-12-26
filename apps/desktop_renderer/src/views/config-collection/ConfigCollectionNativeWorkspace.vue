@@ -251,7 +251,8 @@ async function loadHistory(append=false) {
   try{
     const rows=await listNativeConfigHistory(scope,call.signal,before)
     if(!disposed&&same(scope)&&!call.signal.aborted&&historyRequest===call){
-      histories.value=append?[...histories.value,...rows]:rows;historyMore.value=rows.length===100
+      histories.value=append?[...histories.value,...rows.items]:rows.items
+      historyMore.value=rows.has_more??rows.items.length===100
     }
   }catch{if(!disposed&&same(scope)&&!call.signal.aborted)error.value='配置快照历史读取失败'}
   finally{if(historyRequest===call)historyLoading.value=false}
@@ -287,8 +288,9 @@ async function compareLatest() {
   try{
     let before:ConfigHistoryItem|undefined
     while(current()){
-      const rows=await listNativeConfigHistory(scope,call.signal,before)
+      const page=await listNativeConfigHistory(scope,call.signal,before)
       if(!current())return
+      const rows=page.items
       const latest=rows.filter(completeHistoryRow).reduce<ConfigHistoryItem|undefined>((best,row)=>
         !best||BigInt(row.observed_at_ns)>BigInt(best.observed_at_ns)
           ||row.observed_at_ns===best.observed_at_ns&&BigInt(row.task_id)>BigInt(best.task_id)?row:best,undefined)
@@ -300,7 +302,10 @@ async function compareLatest() {
         if(!value.comparison)message.value=t('config.history.latest_large','最新完整快照已核验，但配置规模超出差异计算上限。可分别查看正文。')
         return
       }
-      if(rows.length<100){message.value=t('config.history.latest_empty','此设备地址暂无完整配置快照。');return}
+      if(page.has_more===false||(page.has_more===undefined&&rows.length<100)){
+        message.value=t('config.history.latest_empty','此设备地址暂无完整配置快照。');return
+      }
+      if(!rows.length){message.value=t('config.history.latest_empty','此设备地址暂无完整配置快照。');return}
       before=rows.at(-1)
     }
   }catch{if(current())error.value=t('config.history.latest_failed','最新配置差异未能核实，请重试。')}

@@ -53,9 +53,9 @@ export async function listNativeConfigHistory(target:ConfigTarget,signal?:AbortS
     if(!id(before.observed_at_ns)||!id(before.task_id))throw new Error('配置历史游标无效')
     params.set('before_observed_at_ns',before.observed_at_ns);params.set('before_task_id',before.task_id)
   }
-  const value=await apiRequest<ConfigBinding&{items:ConfigHistoryItem[]}>(path+'?'+params,{signal,coalesce:false})
+  const value=await apiRequest<ConfigBinding&{items:ConfigHistoryItem[];has_more?:boolean}>(path+'?'+params,{signal,coalesce:false})
   requireScope(target,value)
-  if (!Array.isArray(value.items)||value.items.length>100||value.items.some(row=>!id(row.task_id)||!id(row.session_id)||!id(row.observed_at_ns)||!['OBSERVED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(row.outcome)
+  if (!Array.isArray(value.items)||value.items.length>100||(value.has_more!==undefined&&typeof value.has_more!=='boolean')||value.items.some(row=>!id(row.task_id)||!id(row.session_id)||!id(row.observed_at_ns)||!['OBSERVED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED'].includes(row.outcome)
       || (row.outcome==='OBSERVED'?row.fact_count!==2:row.fact_count!==null))) throw new Error('配置快照索引无效')
   let previous=before
   for(const row of value.items){
@@ -63,7 +63,7 @@ export async function listNativeConfigHistory(target:ConfigTarget,signal?:AbortS
       ||(row.observed_at_ns===previous.observed_at_ns&&BigInt(row.task_id)>=BigInt(previous.task_id))))throw new Error('配置历史顺序无效')
     previous=row
   }
-  return value.items
+  return {items:value.items,has_more:value.has_more}
 }
 export async function readNativeConfigContent(target:ConfigTarget,taskId:string,signal?:AbortSignal) {
   if (!id(taskId)) throw new Error('配置快照标识无效')

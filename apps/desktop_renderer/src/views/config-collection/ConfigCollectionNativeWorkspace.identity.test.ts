@@ -14,9 +14,23 @@ vi.mock('../../platform/runtime', () => ({
 vi.mock('../../api/client', () => ({ apiRequest: m.api }))
 vi.mock('../../components/config-diff/ConfigDiffViewer.vue', () => ({ default: { name: 'ConfigDiffViewer', props: ['model'], template: '<div />' } }))
 import ConfigCollectionNativeWorkspace from './ConfigCollectionNativeWorkspace.vue'
-import { readNativeConfigContent } from '../../api/v2ConfigSnapshot'
+import { listNativeConfigHistory, readNativeConfigContent } from '../../api/v2ConfigSnapshot'
 
 afterEach(() => { setSiteContextMode('legacy'); clearSiteContext(); vi.clearAllMocks() })
+
+it('returns validated page metadata and accepts older responses without has_more', async () => {
+  const { wrapper } = open()
+  try {
+    await flushPromises()
+    const target = { siteId: site, launchId: launch, deviceId: '9007199254740993', addressId: '11' }
+    m.api.mockResolvedValueOnce({ site_id: site, launch_id: launch, device_id: target.deviceId, address_id: target.addressId, items: [], has_more: true })
+    await expect(listNativeConfigHistory(target)).resolves.toEqual({ items: [], has_more: true })
+    m.api.mockResolvedValueOnce({ site_id: site, launch_id: launch, device_id: target.deviceId, address_id: target.addressId, items: [] })
+    await expect(listNativeConfigHistory(target)).resolves.toEqual({ items: [], has_more: undefined })
+    m.api.mockResolvedValueOnce({ site_id: site, launch_id: launch, device_id: target.deviceId, address_id: target.addressId, items: [], has_more: 'false' })
+    await expect(listNativeConfigHistory(target)).rejects.toThrow('配置快照索引无效')
+  } finally { wrapper.unmount() }
+})
 
 function open() {
   setSiteContextMode('v2-product')
@@ -27,7 +41,7 @@ function open() {
   const empty = { items: [], has_more: false, next_cursor: null }
   const snapshot = (index: number) => ({ ...scope, device_id: devices[index]!.device_id, address_id: String(11 + index),
     task_id: String(21 + index), observed_at_ns: '1000000000000', running: 'running TEST ' + index, saved: 'saved TEST ' + index, comparison: null })
-  let delay = false, mismatch = false, historyPages = false, repeatedHistory = false, signal: AbortSignal | undefined, resolve: ((value: unknown) => void) | undefined
+  let delay = false, mismatch = false, historyPages = false, repeatedHistory = false, firstHistoryHasMore = true, signal: AbortSignal | undefined, resolve: ((value: unknown) => void) | undefined
   m.collect.mockReset().mockResolvedValue({ status: 'observed' })
   m.start.mockReset().mockResolvedValue({ status: 'cancelled' })
   m.exportFile.mockReset().mockResolvedValue({ status: 'saved' })
@@ -46,10 +60,10 @@ function open() {
       if (before) {
         expect(before).toBe('101'); expect(query.get('before_observed_at_ns')).toBe('1000000000000')
         return { ...snapshot(index), items: [{ task_id: repeatedHistory ? '101' : '21', session_id: '31',
-          observed_at_ns: '1000000000000', outcome: 'OBSERVED', fact_count: 2 }] }
+          observed_at_ns: '1000000000000', outcome: 'OBSERVED', fact_count: 2 }], has_more: false }
       }
       return { ...snapshot(index), items: Array.from({ length: 100 }, (_, row) => ({ task_id: String(200 - row),
-        session_id: String(400 - row), observed_at_ns: '1000000000000', outcome: 'OBSERVED', fact_count: 2 })) }
+        session_id: String(400 - row), observed_at_ns: '1000000000000', outcome: 'OBSERVED', fact_count: 2 })), has_more: firstHistoryHasMore }
     }
     if (url.pathname.endsWith('/config-snapshot')) return { ...snapshot(index), items: [{
       task_id: String(21 + index), session_id: String(31 + index), observed_at_ns: '1000000000000', outcome: 'OBSERVED', fact_count: 2 }] }
@@ -71,7 +85,7 @@ function open() {
   return { wrapper, devices, click, choose,
     setDelay: () => { delay = true },
     setMismatch: () => { mismatch = true },
-    setHistoryPages: (repeat = false) => { historyPages = true; repeatedHistory = repeat },
+    setHistoryPages: (repeat = false, hasMore = true) => { historyPages = true; repeatedHistory = repeat; firstHistoryHasMore = hasMore },
     finishOld: () => { delay = false; resolve!(snapshot(0)) },
     signal: () => signal,
   }
@@ -99,6 +113,15 @@ it('rejects a repeated history cursor without appending duplicate rows', async (
     expect(wrapper.text()).toContain('配置快照历史读取失败')
     expect(wrapper.text()).toContain('100 次采集')
     expect(wrapper.text()).not.toContain('101 次采集')
+  } finally { wrapper.unmount() }
+})
+
+it('does not offer another history page when the complete history contains exactly 100 rows', async () => {
+  const { wrapper, choose, setHistoryPages } = open()
+  try {
+    await flushPromises(); setHistoryPages(false, false); await choose(0)
+    expect(wrapper.text()).toContain('100 次采集')
+    expect(wrapper.find('[data-testid="config-history-more"]').exists()).toBe(false)
   } finally { wrapper.unmount() }
 })
 
