@@ -258,6 +258,25 @@ async function loadLocalOptical(next=false){
     error.value=cause instanceof Error?cause.message:'本机光衰历史证据不可读取。';state.value='error'
   }
 }
+async function replayLocalOptical(item:LocalOpticalHistoryPage['items'][number]){
+  if(!localOptical.value||!localOpticalPage.value?.items.includes(item)||props.operation!=='FIT_AP_OPTICAL'||
+    !validIntegerId(String(item.task_id))||!item.raw_receipt_sha256||!/^[a-f0-9]{64}$/.test(item.raw_receipt_sha256)||
+    !['PRIMARY','BACKUP'].includes(item.role))return
+  rawRequest?.abort()
+  const request=rawRequest=new AbortController(),current=epoch
+  const stillCurrent=()=>current===epoch&&rawRequest===request&&!request.signal.aborted&&localOpticalPage.value?.items.includes(item)
+  replaying.value=String(item.task_id);rawPreview.value=undefined;error.value=''
+  try{
+    const payload=await getV2CollectionHistoryRawEvidence({siteId:String(props.siteId),launchId:props.launchId},String(item.task_id),item.raw_receipt_sha256,request.signal)
+    if(!stillCurrent())return
+    const previewText=decodeV2HistoryRawText(payload)
+    rawPreview.value={taskId:String(item.task_id),bytes:payload.byteLength,text:previewText.slice(0,8192),truncated:previewText.length>8192}
+  }catch(cause){
+    if(stillCurrent())error.value=cause instanceof Error?cause.message:'FIT-AP Raw 历史证据读取失败'
+  }finally{
+    if(rawRequest===request){rawRequest=undefined;replaying.value=undefined}
+  }
+}
 function formatOpticalHistoryTime(stamp:string){
   return new Date(Number(BigInt(stamp)/1000000n)).toLocaleString()+' · '+stamp+' ns'
 }
@@ -531,12 +550,13 @@ async function openSwitchHistory(item: V2CollectionHistoryItem) {
       <p>本次核查 {{ localOpticalPage.scanned_count }} 个完成时间范围内的任务索引，返回 {{ localOpticalPage.items.length }} 条原始回显已核实的本机光衰报告，未观测和回传记录不计为本机数值。</p>
       <p v-if="!localOpticalPage.items.length">本页没有已核证的本机光衰数值；不表示设备无光或离线。</p>
       <table v-else>
-        <thead><tr><th>管理地址</th><th>观测时间（原始回显）</th><th>接口</th><th>收光 dBm</th><th>发光 dBm</th></tr></thead>
+        <thead><tr><th>管理地址</th><th>观测时间（原始回显）</th><th>接口</th><th>收光 dBm</th><th>发光 dBm</th><th>证据</th></tr></thead>
         <tbody v-for="item in localOpticalPage.items" :key="item.task_id">
           <tr v-for="row in item.observations" :key="row.interface">
             <td>{{ item.address }} · {{ item.role==='PRIMARY'?'主用':'备用' }}</td>
             <td :title="'任务完成：'+formatOpticalHistoryTime(item.completed_at_ns)">{{ formatOpticalHistoryTime(item.captured_at_ns) }}</td>
             <td>{{ row.interface }}</td><td>{{ row.rx_dbm??'未报告' }}</td><td>{{ row.tx_dbm??'未报告' }}</td>
+            <td><button v-if="row===item.observations[0]" type="button" :data-testid="'local-optical-raw-'+item.task_id" :disabled="replaying===String(item.task_id)" @click="replayLocalOptical(item)">{{ replaying===String(item.task_id)?'读取中…':'回放 Raw' }}</button></td>
           </tr>
         </tbody>
       </table>
