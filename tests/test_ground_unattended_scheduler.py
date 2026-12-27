@@ -171,6 +171,69 @@ def test_supervisor_keeps_scheduler_alive_when_startup_recovery_fails() -> None:
     }]
 
 
+def test_syslog_batch_recovery_retries_event_read_without_duplicate_queueing(
+    monkeypatch,
+) -> None:
+    from netconsole.services.ground_unattended import supervisor as supervisor_module
+
+    clock = [0.0]
+    event_reads = 0
+    task = SimpleNamespace(
+        task_id="syslog-task-a",
+        task_type="ground_unattended_syslog_control",
+        total=1,
+        created_time="2026-12-27T08:00:00",
+    )
+
+    class _TaskService:
+        @staticmethod
+        def list_tasks(**_values):
+            return [task]
+
+        @staticmethod
+        def list_events(_task_id, **_values):
+            nonlocal event_reads
+            event_reads += 1
+            if event_reads == 1:
+                raise OSError("task event store temporarily unavailable")
+            return [{
+                "payload": {
+                    "event": "BATCH_DEVICES",
+                    "operation": "JOIN",
+                    "device_uuids": ["device-a"],
+                },
+            }]
+
+    monkeypatch.setattr(supervisor_module.time, "monotonic", lambda: clock[0])
+    supervisor = object.__new__(GroundUnattendedSupervisor)
+    supervisor.task_service = _TaskService()
+    supervisor.repository = SimpleNamespace(
+        get_active_run=lambda: {"state": "RUNNING"},
+    )
+    supervisor.site_id = "site-a"
+    supervisor._syslog_task_progress = {}
+    supervisor._syslog_task_devices = {}
+    supervisor._manual_syslog_queue = []
+    supervisor._syslog_batch_recovery_pending = False
+    supervisor._next_syslog_batch_recovery_monotonic = 0.0
+    supervisor.tick_seconds = 1.0
+
+    supervisor._recover_syslog_batch_tasks()
+    assert supervisor._syslog_batch_recovery_pending is True
+    assert not supervisor._manual_syslog_queue
+
+    supervisor._retry_syslog_batch_recovery_if_due()
+    assert event_reads == 2
+    assert supervisor._syslog_batch_recovery_pending is False
+    assert len(supervisor._manual_syslog_queue) == 1
+    assert supervisor._manual_syslog_queue[0]["device_uuid"] == "device-a"
+
+    clock[0] = 30.0
+    supervisor._retry_syslog_batch_recovery_if_due()
+    assert event_reads == 2
+    assert len(supervisor._manual_syslog_queue) == 1
+
+
 def test_supervisor_retries_fatal_tick_state_persistence_without_exiting() -> None:
     event_attempts = 0
     ticks = 0
@@ -252,6 +315,7 @@ def test_idle_supervisor_retries_pending_archives_after_storage_recovers(
     supervisor._manual_start = False
     supervisor.tick_seconds = 1.0
     supervisor._next_archive_retry_monotonic = 0.0
+    supervisor._syslog_batch_recovery_pending = False
     supervisor._retry_pending_archives = retry_archives
 
     with pytest.raises(OSError, match="archive index temporarily unavailable"):

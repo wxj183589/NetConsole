@@ -236,6 +236,8 @@ class GroundUnattendedSupervisor:
         self._manual_syslog_queue: list[dict[str, Any]] = []
         self._syslog_task_progress: dict[str, dict[str, Any]] = {}
         self._syslog_task_devices: dict[str, set[str]] = {}
+        self._syslog_batch_recovery_pending = False
+        self._next_syslog_batch_recovery_monotonic = 0.0
         self._cancelled_syslog_tasks: set[str] = set()
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
@@ -1240,7 +1242,9 @@ class GroundUnattendedSupervisor:
 
     def _recover_syslog_batch_tasks(self) -> None:
         if self.task_service is None:
+            self._syslog_batch_recovery_pending = False
             return
+        recovery_pending = False
         try:
             tasks = self.task_service.list_tasks(
                 statuses={
@@ -1251,8 +1255,9 @@ class GroundUnattendedSupervisor:
                 limit=1000,
                 site_name=self.site_id,
             )
-        except (AttributeError, TypeError, RuntimeError):
+        except Exception:
             LOGGER.warning("无法读取 Syslog 批次任务以恢复待处理设备", exc_info=True)
+            self._syslog_batch_recovery_pending = True
             return
         active_run = self.repository.get_active_run()
         run_schedulable = str((active_run or {}).get("state") or "").upper() in {
@@ -1264,12 +1269,15 @@ class GroundUnattendedSupervisor:
             task_id = str(getattr(task, "task_id", "") or "")
             if not task_id:
                 continue
+            if task_id in self._syslog_task_progress:
+                continue
             try:
                 events = self.task_service.list_events(
                     task_id, limit=2000, site_name=self.site_id
                 )
-            except (AttributeError, TypeError, RuntimeError, KeyError):
+            except Exception:
                 LOGGER.warning("无法读取 Syslog 批次事件 task_id=%s", task_id, exc_info=True)
+                recovery_pending = True
                 continue
             queued: dict[str, dict[str, str]] = {}
             completed: dict[str, dict[str, str]] = {}
@@ -1345,6 +1353,18 @@ class GroundUnattendedSupervisor:
                 self._finish_syslog_task(task_id)
                 self._syslog_task_progress.pop(task_id, None)
                 self._syslog_task_devices.pop(task_id, None)
+        self._syslog_batch_recovery_pending = recovery_pending
+
+    def _retry_syslog_batch_recovery_if_due(self) -> None:
+        if not self._syslog_batch_recovery_pending:
+            return
+        now = time.monotonic()
+        if now < self._next_syslog_batch_recovery_monotonic:
+            return
+        self._next_syslog_batch_recovery_monotonic = now + max(
+            30.0, self.tick_seconds
+        )
+        self._recover_syslog_batch_tasks()
 
     @staticmethod
     def _main_link_recovery_state(event: dict[str, Any]) -> str:
@@ -1506,6 +1526,7 @@ class GroundUnattendedSupervisor:
         now = self._now()
         run = self.repository.get_active_run()
         self._schedule_arp_poll(profile, run)
+        self._retry_syslog_batch_recovery_if_due()
         if run is None:
             self._retry_pending_archives_if_due()
 
