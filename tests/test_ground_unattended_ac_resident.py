@@ -983,6 +983,78 @@ def test_pause_and_resume_only_allow_exact_state_transitions(control_state_only)
     assert repository.get_run("run-1")["state"] == "RUNNING"
 
 
+def test_pause_success_is_persisted_before_a_restart_can_recover_the_run(
+    tmp_path: Path,
+) -> None:
+    supervisor, repository, _mesh = _supervisor(tmp_path)
+    service = GroundUnattendedApplicationService(
+        supervisor.paths,
+        site_id="site-a",
+        repository=repository,
+        supervisor=supervisor,
+        base_query=_BaseQuery(),  # type: ignore[arg-type]
+        quick_ping_service=SimpleNamespace(close=lambda: None),  # type: ignore[arg-type]
+    )
+
+    response = service.pause("site-a")
+    assert response.state == "PAUSED"
+    assert repository.get_run("run-1")["state"] == "PAUSED"
+    assert repository.get_run("run-1")["paused"] is True
+    repository.save_profile(
+        repository.get_profile().model_copy(update={"enabled": True})
+    )
+
+    # A new process has no access to the previous supervisor's in-memory queue.
+    recovered = GroundUnattendedSupervisor(
+        supervisor.paths,
+        site_id="site-a",
+        repository=repository,
+        base_query=_BaseQuery(),  # type: ignore[arg-type]
+        mesh_query=_MeshQuery(),  # type: ignore[arg-type]
+        vehicle_query=_VehicleQuery(),  # type: ignore[arg-type]
+    )
+    recovered.now_provider = lambda: datetime.fromisoformat("2026-07-29T08:00:00+08:00")
+    recovered._recover_syslog_batch_tasks = lambda: None
+    recovered._network_profile_error = lambda _profile: None
+    recovered._restore_processed_snapshot_ids = lambda _run: None
+    recovered.inventory_sync.synchronize = lambda: None
+    recovered._restore_fleet_ping_targets = lambda *_args: 0
+    recovered._start_syslog = lambda *_args: None
+    recovered._ensure_ac_resident_pollers = lambda *_args: None
+
+    recovered._recover_on_start()
+
+    assert repository.get_run("run-1")["state"] == "PAUSED"
+    assert repository.get_run("run-1")["paused"] is True
+
+
+def test_pending_stop_operation_blocks_api_and_queued_pause(control_state_only) -> None:
+    service, supervisor, repository = control_state_only
+    repository.save_operation(
+        {
+            "operation_id": "stop-pending",
+            "run_id": "run-1",
+            "operation_type": "STOP",
+            "operation_state": "PENDING",
+        }
+    )
+
+    with pytest.raises(GroundUnattendedError) as pause_error:
+        service.pause("site-a")
+    assert pause_error.value.code == "RUN_NOT_PAUSABLE"
+
+    # The supervisor may already have dequeued an older command when the stop
+    # operation is persisted, so its consumer must repeat the transactional CAS.
+    supervisor.request("pause")
+    _dispatch_ground_orchestration(supervisor)
+    supervisor._handle_commands()
+
+    run = repository.get_run("run-1")
+    assert run is not None and run["state"] == "RUNNING"
+    assert run["paused"] is False
+    assert repository.list_events("run-1", event_type="scheduling_paused") == []
+
+
 def test_ac_poller_stop_timeout_keeps_controller_diagnostics(
     tmp_path: Path,
 ) -> None:
