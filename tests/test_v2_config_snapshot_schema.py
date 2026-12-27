@@ -134,6 +134,44 @@ def test_device_diagnostic_upgrade_recognizes_exact_schema(prior):
     assert config_upgrade_needed(runtime, "DEVICE_DIAGNOSTIC_SCHEMA_V1") is False
 
 
+def test_installed_device_diagnostic_site_can_upgrade_missing_heartbeat_and_optical_current(prior):
+    from contextlib import contextmanager
+
+    from netconsole.backend.v2_product_closed_config_upgrade import (
+        config_upgrade_needed,
+    )
+
+    view, backup, _ = prior
+    upgrade_stopped_config_schema(
+        view, backup_root=backup, recheck_stopped=lambda: True, capability="DEVICE_DIAGNOSTIC_SCHEMA_V1",
+    )
+    dynamic_path = view.directory / "dynamic.sqlite3"
+    with sqlite3.connect(dynamic_path) as db:
+        db.execute("DROP TABLE heartbeat_current")
+        db.execute("DROP TABLE fit_ap_optical_current")
+    for domain in ("dynamic", "tasks", "history"):
+        path = view.directory / f"{domain}.sqlite3"
+        shutil.copyfile(path, backup / path.name)
+
+    @contextmanager
+    def hold_site():
+        yield view, None, None
+
+    runtime = type("Runtime", (), {"hold_site": staticmethod(hold_site)})()
+    assert config_upgrade_needed(runtime, "DEVICE_DIAGNOSTIC_SCHEMA_V1") is True
+
+    upgrade_stopped_config_schema(
+        view, backup_root=backup, recheck_stopped=lambda: True, capability="DEVICE_DIAGNOSTIC_SCHEMA_V1",
+    )
+    require_device_diagnostic_schema(view)
+    with sqlite3.connect(dynamic_path) as db:
+        f._verify_exact_table(db, "fit_ap_optical_current", f._FIT_AP_OPTICAL_DDL, "FIT-AP optical Current")
+        assert db.execute("SELECT * FROM fit_ap_optical_current").fetchall() == []
+        assert db.execute("SELECT device_id,address_id,role,run_id,outcome FROM heartbeat_current").fetchall() == [
+            (11, 21, "PRIMARY", 21, "REPLY"),
+        ]
+
+
 def test_device_software_version_current_and_history_are_bound_to_integer_target_and_generation(prior):
     from netconsole.repositories.v2_persistent_device_software_version import (
         read_device_software_version_current, read_device_software_version_fact, read_device_software_version_history,

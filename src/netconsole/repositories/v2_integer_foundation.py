@@ -719,7 +719,8 @@ def upgrade_dynamic_heartbeat_optical_schema(connection: sqlite3.Connection, *, 
         f"SELECT sql FROM {schema}.sqlite_schema WHERE type='table' AND name='fit_ap_optical_current'",
     ).fetchone()
     if optical is None:
-        raise ValueError("FIT-AP optical Current is absent from Dynamic")
+        connection.execute(_FIT_AP_OPTICAL_DDL.replace("CREATE TABLE ", f"CREATE TABLE {schema}.", 1))
+        return
     normalized = " ".join(optical[0].split())
     if normalized == " ".join(_FIT_AP_OPTICAL_DDL.split()):
         return
