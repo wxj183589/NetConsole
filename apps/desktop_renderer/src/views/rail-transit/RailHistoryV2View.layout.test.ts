@@ -83,9 +83,11 @@ describe('history V2 compact workspace layout contract', () => {
     expect(source).toContain(`<GroundNativeHistoryPlayback v-else-if="item.key === 'syslog' && nativeHistoryTab === 'syslog'" syslog-only />`)
   })
 
-  it('keeps imported Quick Ping summaries reachable from the native V2 History source selector', () => {
+  it('keeps native probe and imported Quick Ping consumers reachable from the V2 History source selector', () => {
     const nativeTemplate = source.match(/<el-tabs v-if="nativeProduct"[\s\S]*?<\/el-tabs>/)?.[0] || ''
     expect(nativeTemplate).toContain('v-model="nativeGroundSource"')
+    expect(nativeTemplate).toContain('value="native-probes"')
+    expect(nativeTemplate).toContain("<GroundNativeHistoryPlayback v-else-if=\"nativeGroundSource === 'native-probes'\" />")
     expect(nativeTemplate).toContain('value="imported-v1"')
     expect(nativeTemplate).toContain('aria-label="Imported Quick Ping run summaries"')
     expect(nativeTemplate).toContain('aria-label="Imported Quick Ping target summaries"')

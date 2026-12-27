@@ -136,7 +136,7 @@ async function loadNativeImportedQuickPing(): Promise<void> {
 let removeNativeStatusListener: (() => void) | undefined
 // Native navigation stays independent of legacy session IDs and queries.
 const nativeHistoryTab = ref<'ground' | 'mr-archive' | 'syslog' | 'vehicle-quality'>('ground')
-const nativeGroundSource = ref<'native' | 'imported-v1'>('native')
+const nativeGroundSource = ref<'native' | 'native-probes' | 'imported-v1'>('native')
 const nativeImportedQuickPing = ref<HistoryV2Result | null>(null)
 const nativeImportedQuickPingLoading = ref(false)
 const nativeImportedQuickPingError = ref('')
@@ -950,10 +950,12 @@ function formatTime(value: string): string {
           <V2QueryToolbar label="数据来源" :busy="nativeImportedQuickPingLoading">
             <el-select v-model="nativeGroundSource" aria-label="数据来源">
               <el-option label="原生 MR / WMESH" value="native" />
+              <el-option label="Quick Ping / Heartbeat" value="native-probes" />
               <el-option label="Quick Ping 导入汇总" value="imported-v1" />
             </el-select>
           </V2QueryToolbar>
           <GroundArchiveWmeshSwitches v-if="nativeGroundSource === 'native'" native-mode :native-scope="nativeScope" :site-id="nativeScope?.siteId || ''" mr-id="" :start-time="nativeTime(0)" :end-time="nativeTime(1)" />
+          <GroundNativeHistoryPlayback v-else-if="nativeGroundSource === 'native-probes'" />
           <div v-else class="native-imported-history">
             <el-alert v-if="nativeImportedQuickPingError" :title="nativeImportedQuickPingError" type="error" :closable="false" show-icon />
             <el-alert v-else-if="nativeImportedQuickPing?.source_status" :title="nativeImportedQuickPing.source_status" :type="nativeImportedQuickPing.page_info?.total == null ? 'warning' : 'info'" :closable="false" show-icon />
