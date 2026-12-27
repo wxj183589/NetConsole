@@ -30,7 +30,7 @@ description: "NetConsole 轨道交通基础资料、线路、站点、区间、�
 
 # 开始前读取
 
-- `docs/RAIL_TRANSIT_BASE_DATA.md`、`docs/rail-transit/TRACKSIDE_AP_DOMAIN_MODEL.md`、`docs/AP_MANAGEMENT_VLAN_GROUPS.md`。
+- `docs/rail-transit/base-data/README.md`、`docs/rail-transit/TRACKSIDE_AP_DOMAIN_MODEL.md`、`docs/rail-transit/base-data/TRACKSIDE_AP_PLANNING.md`。
 - `src/netconsole/application/rail_transit/base_data_application_service.py`、`src/netconsole/services/rail_transit/base_data_query_service.py`。
 - `src/netconsole/services/rail_transit/base_data_import_service.py`、`src/netconsole/services/rail_transit/base_data_write_guard.py`。
 - `src/netconsole/repositories/rail_transit_base_data_repository.py`、`src/netconsole/backend/api/rail_transit_base_data_router.py`。

@@ -30,7 +30,7 @@ description: "NetConsole 设备管理、Device CRUD、主地址唯一性、分�
 
 # 开始前读取
 
-- `apps/desktop_renderer/src/views/devices/README.md`、`docs/DEVICE_VENDOR_IMPORT_AND_COLLECTION.md`、`docs/external-terminal/README.md`。
+- `apps/desktop_renderer/src/views/devices/README.md`、`docs/device-management/VENDOR_IMPORT_AND_COLLECTION.md`、`docs/external-terminal/README.md`。
 - `src/netconsole/backend/api/device_management_router.py`、`src/netconsole/models/api/device_management.py`。
 - `src/netconsole/services/device_management_web_service.py`、`src/netconsole/services/device_operation_service.py`、`src/netconsole/services/device_detail_query_service.py`。
 - `src/netconsole/repositories/device_repository.py`、`src/netconsole/repositories/device_detail_repository.py`、`resources/device_command_profiles.json`。

@@ -30,12 +30,12 @@ description: "NetConsole 轨旁 AP 业务、逐站规划关联、FIT-AP/LLDP/交
 
 # 开始前读取
 
-- `docs/rail-transit/TRACKSIDE_AP_DOMAIN_MODEL.md`、`docs/AP_MANAGEMENT_VLAN_GROUPS.md`、`docs/TRACKSIDE_AP_BUSINESS_SNAPSHOT.md`。
-- `docs/RAIL_TRANSIT_BASE_DATA.md`、`docs/AC_MANAGEMENT.md`、`docs/AP_IDENTITY.md` 和当前消费者审计。
+- `docs/rail-transit/TRACKSIDE_AP_DOMAIN_MODEL.md`、`docs/rail-transit/base-data/TRACKSIDE_AP_PLANNING.md`、`docs/rail-transit/trackside-ap/BUSINESS_SNAPSHOT.md`。
+- `docs/rail-transit/base-data/README.md`、`docs/rail-transit/AC_MANAGEMENT.md`、`docs/AP_IDENTITY.md` 和当前消费者审计。
 - `src/netconsole/services/trackside_ap_business.py`、`src/netconsole/services/rail_transit/trackside_ap_business_query_service.py`。
 - `src/netconsole/services/rail_transit/trackside_ap_business_snapshot.py`、`src/netconsole/services/rail_transit/trackside_ap_update_job.py`。
 - `src/netconsole/backend/api/trackside_ap_business_router.py`、目标 DTO、Repository、Vue/API 和相关测试。
-- 仅在用户明确要求 WPS 云同步时读取 `docs/WPS_TRACKSIDE_AP_SYNC.md` 和 `src/netconsole/services/wps_trackside_ap_sync.py`。
+- 仅在用户明确要求 WPS 云同步时读取 `docs/rail-transit/trackside-ap/WPS_SYNC.md` 和 `src/netconsole/services/wps_trackside_ap_sync.py`。
 
 # 当前架构事实
 

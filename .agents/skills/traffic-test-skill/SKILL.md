@@ -56,4 +56,4 @@ description: "iperf3、iPerf、TCP/UDP 打流、fping v5 高频 Ping、CBTC/PIS 
 
 - 在线 MR 生命周期：`netconsole-online-mr-skill`。
 - 后台任务：`netconsole-job-center-skill`。
-- UI 遮挡：按 `docs/UI_DESIGN_SYSTEM.md` 和 Vue/Element Plus 组件测试处理。
+- UI 遮挡：按 `docs/ui/DESIGN_SYSTEM.md` 和 Vue/Element Plus 组件测试处理。

@@ -9,7 +9,7 @@ description: "NetConsole AC 管理、FIT-AP 资源、受控固化新 AP、开启
 
 # 输入与路径
 
-确认目标局点、AC ID、动作语义、AP 勾选范围、预期 Artifact 和复现步骤。先读 `docs/AC_MANAGEMENT.md`、`apps/desktop_renderer/src/views/ac-management/README.md`、`src/netconsole/application/ac/`、`src/netconsole/services/ac/`、AC Router/DTO/Vue、`tests/test_ac_management_web_api.py` 与相关 OmniPeek/动作测试。
+确认目标局点、AC ID、动作语义、AP 勾选范围、预期 Artifact 和复现步骤。先读 `docs/rail-transit/AC_MANAGEMENT.md`、`apps/desktop_renderer/src/views/ac-management/README.md`、`src/netconsole/application/ac/`、`src/netconsole/services/ac/`、AC Router/DTO/Vue、`tests/test_ac_management_web_api.py` 与相关 OmniPeek/动作测试。
 
 # 工作流
 
@@ -30,4 +30,4 @@ description: "NetConsole AC 管理、FIT-AP 资源、受控固化新 AP、开启
 
 # 常见失败与报告
 
-常见失败：Token 暴露、动作与刷新共用 loading、同 AC 并发写、扩展行混入其他 AC、车载 MR 进入名称表、前端生成 XML/命令。报告修改文件、动作/导出范围、安全边界、命令是否变化、资源 key、数据/导出影响、测试命令和现场限制；同步 `docs/AC_MANAGEMENT.md`、README、Feature/CHANGELOG。
+常见失败：Token 暴露、动作与刷新共用 loading、同 AC 并发写、扩展行混入其他 AC、车载 MR 进入名称表、前端生成 XML/命令。报告修改文件、动作/导出范围、安全边界、命令是否变化、资源 key、数据/导出影响、测试命令和现场限制；同步 `docs/rail-transit/AC_MANAGEMENT.md`、README、Feature/CHANGELOG。

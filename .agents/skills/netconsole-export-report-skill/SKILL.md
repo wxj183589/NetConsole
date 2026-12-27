@@ -30,7 +30,7 @@ description: "NetConsole Export Center、ExportJob、XLSX/CSV/PDF/ZIP/Markdown �
 
 - `docs/export/PROCESS_POLICY.md`、`docs/export/USER_FILE_INTERACTION.md`、`docs/job-center/README.md`、`docs/DEVELOPMENT_RULES.md`。
 - `apps/desktop_renderer/src/platform/exportActionRegistry.ts`、`apps/desktop_renderer/src/composables/useUserSelectedExport.ts`。
-- `src/netconsole/export_worker.py`、`src/netconsole/services/export/`、`src/netconsole/services/export_task_models.py`。
+- `src/netconsole/export_worker.py`、`src/netconsole/services/export/`、`src/netconsole/services/export/export_job.py`。
 - `src/netconsole/services/excel_autosize.py`、`src/netconsole/services/excel_report_utils.py`、`src/netconsole/services/excel_stream_exporter.py`。
 - 目标报告 Service、对应 FastAPI Router/Vue 下载入口、`src/netconsole/utils/excel_workbook.py`。
 - `tests/test_export_process_framework.py` 和目标报告测试。

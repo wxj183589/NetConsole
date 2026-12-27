@@ -13,6 +13,12 @@
 | **C · V1 MR/MESH 源日志、交换机历史与探测对账** | [旧 MESH Router](../../src/netconsole/backend/api/mesh_analysis_router.py)接 [只读应用服务](../../src/netconsole/services/rail_transit/legacy_mesh_v1_application_service.py)及[只读仓库](../../src/netconsole/repositories/legacy_mesh_v1_reader.py)。离线 [MR 对账](../../scripts/storage/reconcile_v1_mr_raw.py)、[交换机观察查询](../../scripts/storage/query_v1_switch_observations.py)、[探测对账](../../scripts/storage/verify_v1_ping_history.py)有独立入口与测试。 | 保留原件及来源范围、只读与隔离拒绝证据。只读能力可随接口整理重新挂载，产品导入和会写入的工具另行审定。保留[旧 MESH Reader 测试](../../tests/test_legacy_mesh_v1_reader.py)及[交换机历史查询测试](../../tests/test_v1_switch_observation_query.py)。 |
 | **D · 旧库维护和迁移脚本、旧字段映射、独立开发脚本** | [存储工具说明](../../scripts/storage/README.md)列出盘点、转换、导入、验证等不同动作。[旧 Schema 证据工具](../../scripts/maintenance/legacy_schema_evidence.py)和[旧任务演练](../../scripts/maintenance/rehearse_legacy_site_tasks.py)有独立调用入口或测试。 | 逐项区分可永久只读的能力与迁移/演练写入；需核对 CI、构建、动态入口和现场手工调用。AOCI 只用于定位。当前仍保留这些候选。 |
 | **A · 活动目录规范里把 HKLM 当作正式 V2 入口的说明** | [仓库目录规范](../development/repository-layout.md#6-运行数据规则)改用 V2 持久运行和隔离 TEST 的事实源。旧规约可在[历史数据根段落](../storage/DATA_ROOT.md)和提交历史查询。 | 纯文档 L1。删除活动操作指令及重复的旧目录说明，保留数据与历史来源的保护要求。 |
+| **A · Skills 的旧文档路径与退役执行端指引** | [Job Center Skill](../../.agents/skills/netconsole-job-center-skill/SKILL.md)与 [Online MR Skill](../../.agents/skills/netconsole-online-mr-skill/SKILL.md)已按现有本机 Worker 和历史只读边界修正。其他失效引用改为现行主题索引、生产模型或构建入口。 | 27 个项目 Skill 均有现行职责。修正引用与执行端边界按 L1 验证。 |
+
+## 脚本保留证据
+
+- [旧 Git 发布命令](../../scripts/build/release.py)进入停用分支，但其 PE 版本资源渲染仍由 [Backend 构建脚本](../../scripts/build/clean_build_spec.py)导入。整个模块属于 B，未来拆除命令分派需单独评估构建消费者。
+- [冻结 Bundle 诊断](../../scripts/dev/check_v2_frozen_bundle_profiles.py)引用的两个内部模块在当前 HEAD 中已消失。[C14 可复现说明](../architecture/netconsole-v2/C14-frozen-bundle-compatibility.md)要求在冻结提交 `b8ae8de9` 的包上执行，脚本属于 C。保留固定版本及合成输入。当前解释器导入失败无法证明这一历史诊断失效。
 
 ## ROG 交接范围
 
