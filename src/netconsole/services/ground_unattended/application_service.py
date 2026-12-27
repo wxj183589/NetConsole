@@ -1884,8 +1884,29 @@ class GroundUnattendedApplicationService:
                 run_id=str(active["run_id"]),
                 message="当前无人值守运行已存在，无需重复启动",
             )
-        self._request_control_action("start")
-        return GroundActionResponseDTO(state="STARTING", message="立即开始请求已提交")
+        now = datetime.now().astimezone()
+        window = schedule_window(
+            now, profile.schedule_start_time, profile.schedule_end_time, profile.timezone
+        )
+        run_id = f"ground_{window.run_date.replace('-', '')}_{uuid.uuid4().hex[:12]}"
+        run, created = self.repository.create_manual_start_intent(
+            run_id=run_id,
+            run_date=window.run_date,
+            scheduled_start_at=now.isoformat(timespec="seconds"),
+            scheduled_end_at=(window.current_end or window.next_end).isoformat(
+                timespec="seconds"
+            ),
+        )
+        if not created:
+            return GroundActionResponseDTO(
+                state=str(run["state"]),
+                run_id=str(run["run_id"]),
+                message="当前无人值守运行已存在，无需重复启动",
+            )
+        self.supervisor.profile_updated()
+        return GroundActionResponseDTO(
+            state="STARTING", run_id=str(run["run_id"]), message="立即开始请求已提交"
+        )
 
     def pause(self, site_id: str) -> GroundActionResponseDTO:
         run = self._active(site_id)
