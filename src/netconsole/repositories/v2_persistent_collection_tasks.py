@@ -1596,9 +1596,11 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
             item["fact_count"] = None
             item["quick_ping_fact_evidence"] = "UNAVAILABLE"
             if evidence is not None:
-                count, first, last, _probe_times = evidence
+                count, first, last, _probe_times, capture_launch, source_id, generation_id = evidence
                 item.update(fact_count=count, first_probe_received_at=first, last_probe_received_at=last,
-                            quick_ping_fact_evidence="COMMITTED_HISTORY")
+                            quick_ping_fact_evidence="COMMITTED_HISTORY",
+                            quick_ping_capture_launch_id=capture_launch,
+                            quick_ping_source_id=source_id, quick_ping_generation_id=generation_id)
         if window is not None:
             if time_kind == "QUICK_PING_PROBE":
                 # Match actual probe timestamps (not a first/last interval

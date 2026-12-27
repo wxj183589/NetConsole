@@ -719,6 +719,8 @@ def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_pat
 
         assert all(r["state"]=="COMPLETED" and r["fact_count"]==3 and
                    r["quick_ping_fact_evidence"]=="COMMITTED_HISTORY" and r["first_probe_received_at"]==_RAW_TIME
+                   and r["quick_ping_capture_launch_id"]==launch and r["quick_ping_source_id"]>0
+                   and r["quick_ping_generation_id"]>0
                    and r["last_probe_received_at"]==qp_times[-1] and r["admitted_at_ns"] is None
                    and r["completed_at_ns"] is None for r in qp),qp
         filtered=client.get(path,params=query|{"operation":"QUICK_PING","state":"COMPLETED"},headers=headers).json()
