@@ -79,6 +79,12 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
                 # independently confirmed differences must never be won by
                 # comparing timestamps. Revision is monotonic within source.
                 delta.setdefault("device_metadata_updates",[]).append(after)
+            elif (allow_existing and table=="device_engineering_attributes"
+                  and after["device_id"]==row["device_id"]
+                  and after["updated_at_ns"]>row["updated_at_ns"]):
+                # Engineering attributes are user-confirmed Static facts with
+                # the same monotonic revision contract as device metadata.
+                delta.setdefault("device_engineering_updates",[]).append(after)
             elif allow_existing and table=="organizations" and {**row,"name":after["name"]}==after:
                 if row["org_id"] in retired_previous_orgs:
                     raise ValueError("retired organization cannot be renamed")
@@ -158,6 +164,10 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
            or existing_devices[row["device_id"]]["retired"] or final_devices[row["device_id"]]["retired"]
            for row in [*confirmations,*delta.get("device_metadata_updates",())]):
         raise ValueError("only active exact existing devices permit confirmed archive updates")
+    if any(row["device_id"] not in existing_devices
+           or existing_devices[row["device_id"]]["retired"] or final_devices[row["device_id"]]["retired"]
+           for row in delta.get("device_engineering_updates",())):
+        raise ValueError("only active exact existing devices permit engineering updates")
     roles=set()
     for row in following.records["management_addresses"]:
         key=(row["device_id"],row["role"])
@@ -197,7 +207,7 @@ def create_static_upgrade(base:bytes,target:bytes,*,site_id:int)->bytes:
     # ordinary new table rows. Avoid parsing both snapshots again merely
     # because an existing confirmed resource or retirement changed.
     previous,_,delta=compare_static_upgrade(base,target,site_id=site_id,allow_existing=True)
-    schema=2 if any(rows and (key not in previous.records or key=="organization_retirements")
+    schema=2 if any(rows and (key not in previous.records or key in {"organization_retirements", "device_engineering_updates"})
                     for key,rows in delta.items()) else 1
     raw=_canonical({"kind":_KIND,"schema":schema,"site_id":encode_id(site_id),
         "base_snapshot_sha256":sha256(base).hexdigest(),"target_snapshot_sha256":sha256(target).hexdigest(),
@@ -285,6 +295,11 @@ def apply_static_upgrade(site,raw:bytes,*,expected_base:str,site_label_guard=Non
         for row in delta.get("device_metadata_updates",()):
             db.execute("UPDATE device_metadata SET vendor=?,model=?,serial=?,source=?,updated_at_ns=? WHERE device_id=?",
                        tuple(row[key] for key in ("vendor","model","serial","source","updated_at_ns","device_id")))
+        for row in delta.get("device_engineering_updates",()):
+            db.execute("""UPDATE device_engineering_attributes
+                       SET project_phase=?,debugging_status=?,work_scope_status=?,updated_at_ns=?
+                       WHERE device_id=?""",
+                       tuple(row[key] for key in ("project_phase","debugging_status","work_scope_status","updated_at_ns","device_id")))
         highwater=dict(db.execute("SELECT name,seq FROM sqlite_sequence"))
         for table,columns,_ in _projections():
             if table in _PLAN_TABLES:

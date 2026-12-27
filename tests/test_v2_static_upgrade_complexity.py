@@ -106,3 +106,52 @@ def test_schema8_upgrade_carries_new_device_engineering_attributes():
     assert delta["device_engineering_attributes"] == [after_value["records"]["device_engineering_attributes"][-1]]
     package=upgrade.create_static_upgrade(before,after,site_id=1)
     assert json.loads(package)["schema"] == 1
+
+
+def test_schema8_upgrade_carries_existing_device_engineering_revision():
+    before_value=json.loads(synthetic_static_snapshot(2))
+    before_value["schema"]=8
+    before_value["records"]["device_engineering_attributes"]=[
+        {"device_id":device_id,"project_phase":"unspecified","debugging_status":"unspecified",
+         "work_scope_status":"included","updated_at_ns":updated_at}
+        for device_id,updated_at in ((1,11),(2,22))
+    ]
+    after_value=json.loads(json.dumps(before_value))
+    after_value["records"]["device_engineering_attributes"][0].update(
+        project_phase="phase_2", work_scope_status="excluded", updated_at_ns=33
+    )
+    before=upgrade._canonical(before_value)
+    after=upgrade._canonical(after_value)
+    with pytest.raises(ValueError,match="cannot modify"):
+        upgrade.compare_additive_static(before,after,site_id=1)
+    _previous,_target,delta=upgrade.compare_static_upgrade(before,after,site_id=1,allow_existing=True)
+    assert delta["device_engineering_updates"] == [after_value["records"]["device_engineering_attributes"][0]]
+    package=upgrade.create_static_upgrade(before,after,site_id=1)
+    assert json.loads(package)["schema"] == 2
+
+
+def test_schema8_upgrade_applies_existing_device_engineering_revision(tmp_path):
+    from netconsole.repositories.v2_integer_foundation import initialize_integer_site_from_snapshot
+
+    before_value=json.loads(synthetic_static_snapshot(2))
+    before_value["schema"]=8
+    before_value["records"]["device_engineering_attributes"]=[
+        {"device_id":device_id,"project_phase":"unspecified","debugging_status":"unspecified",
+         "work_scope_status":"included","updated_at_ns":updated_at}
+        for device_id,updated_at in ((1,11),(2,22))
+    ]
+    after_value=json.loads(json.dumps(before_value))
+    after_value["records"]["device_engineering_attributes"][0].update(
+        project_phase="phase_2", work_scope_status="excluded", updated_at_ns=33
+    )
+    before=upgrade._canonical(before_value)
+    after=upgrade._canonical(after_value)
+    root=tmp_path / "site"
+    root.mkdir()
+    site=initialize_integer_site_from_snapshot(root, 1, before)
+    package=upgrade.create_static_upgrade(before,after,site_id=1)
+    result=upgrade.apply_static_upgrade(site,package,expected_base=sha256(before).hexdigest())
+    assert result["device_engineering_updates"] == 1
+    exported=json.loads(site.export_static_snapshot())
+    assert exported["schema"] == 8
+    assert exported["records"]["device_engineering_attributes"] == after_value["records"]["device_engineering_attributes"]
