@@ -151,7 +151,7 @@ def test_connection_record_envelopes_keep_legacy_raw_compatible_and_classify_opt
     old_payload = capture._raw_payload(required)
     assert capture.complete_ac_resource_envelope(json.loads(old_payload))
     old_rows = capture._resource_rows(required, 4, stamp)
-    assert old_rows[0]["connection_record_status"] == "not_captured"
+    assert "connection_record_status" not in old_rows[0]
     assert capture.derive_unauthenticated_ap_report(old_payload)["reason"] == "not_captured"
 
     command = capture.CONNECTION_RECORD_COMMAND

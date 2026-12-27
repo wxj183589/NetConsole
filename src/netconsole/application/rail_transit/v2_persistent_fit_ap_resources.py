@@ -173,7 +173,8 @@ def _resource_rows(outputs: dict[str, str], ac_id: int, observed_at_ns: int) -> 
             if key not in {"ac_device_uuid", "collect_run_uuid", "raw_log_path"} and value is not None
         }
         item["updated_at"]=observed_utc
-        item["connection_record_status"] = connection_record_status
+        if CONNECTION_RECORD_COMMAND in outputs:
+            item["connection_record_status"] = connection_record_status
         try:
             json.dumps(item, ensure_ascii=False, allow_nan=False)
         except (TypeError, ValueError):
