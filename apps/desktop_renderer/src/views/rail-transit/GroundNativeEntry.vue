@@ -312,7 +312,29 @@ const unattendedHistoryTasks = computed(() => (unattendedTasks.value?.other_runs
   outcome: unattendedTaskOutcomeLabel(task.outcome),
   factCount: task.fact_count,
   rawOnly:run.owner==='syslog'&&(task.outcome==='RAW_ONLY'||task.outcome==='DRAIN_UNCONFIRMED'),
-}))))
+}))).concat(
+  unattendedTasks.value?.quick_ping_task.task ? [{
+    owner: '快速 Ping',
+    taskId: String(unattendedTasks.value.quick_ping_task.task.task_id),
+    sessionId: String(unattendedTasks.value.quick_ping_task.task.session_id),
+    state: unattendedTaskStateLabel(unattendedTasks.value.quick_ping_task.task.persisted_state),
+    outcome: unattendedTasks.value.quick_ping_task.task.fact_evidence === 'VERIFIED' ? '事实已观测'
+      : unattendedTasks.value.quick_ping_task.task.fact_evidence === 'UNCONFIRMED' ? '未确认' : '未结束',
+    factCount: unattendedTasks.value.quick_ping_task.task.verified_facts,
+    rawOnly: false,
+  }] : [],
+  (unattendedTasks.value?.quick_ping_batch_tasks || []).map(task => ({
+    owner: '快速 Ping',
+    taskId: String(task.task_id),
+    sessionId: String(task.session_id),
+    state: task.state === 'PREPARATION_ABANDONED' ? '准备失败' : unattendedTaskStateLabel(task.state),
+    outcome: task.native_outcome === 'COMPLETED' ? '事实已观测'
+      : task.native_outcome === 'CANCELLED' ? '已取消'
+        : task.native_outcome === 'FAILED_UNCONFIRMED' ? '未确认' : task.native_outcome,
+    factCount: task.fact_count ?? null,
+    rawOnly: false,
+  })),
+))
 watch([siteContextState, () => activeSiteContext.value?.siteId, () => activeSiteContext.value?.revision], () => {
   resetUnattended()
   if (active.value) void refreshUnattended()
