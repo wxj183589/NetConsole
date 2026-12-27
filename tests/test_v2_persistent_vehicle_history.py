@@ -4,11 +4,14 @@ from types import SimpleNamespace
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from netconsole.backend.desktop_session import DesktopSessionMiddleware
 from netconsole.backend.v2_persistent_vehicle_history import (
-    _assignment_status, _assignment_status_ns, _read_fact, _read_vehicle_history_page,
+    _assignment_status,
+    _assignment_status_ns,
+    _read_fact,
+    _read_vehicle_history_page,
     install_persistent_vehicle_history_route,
 )
-from netconsole.backend.desktop_session import DesktopSessionMiddleware
 
 
 def assignment(assignment_id=11, vehicle_id=7, start="2026-12-01T00:00:00.000Z", finish=None):

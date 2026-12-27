@@ -1,25 +1,35 @@
 """Read a bounded Native vehicle History slice under the active Catalog lease."""
 
-from contextlib import closing
-from datetime import datetime, timezone
 import re
 import sqlite3
+from contextlib import closing
+from datetime import UTC, datetime
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 
 from netconsole.application.rail_transit.v2_persistent_history_index import (
-    read_enrolled_heartbeat_fact, read_enrolled_history_index,
+    read_enrolled_heartbeat_fact,
+    read_enrolled_history_index,
 )
 from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
     read_enrolled_quick_ping_completion,
 )
 from netconsole.core.v2_history_index_scope import (
-    HistoryIndexCursor, HistoryIndexSelection, history_epoch_millis, history_utc_millis,
+    HistoryIndexCursor,
+    HistoryIndexSelection,
+    history_epoch_millis,
+    history_utc_millis,
 )
 from netconsole.core.v2_integer_identity import encode_id, require_id
-from netconsole.repositories.v2_integer_foundation import _verify_vehicle_assignment_schema
-from netconsole.repositories.v2_persistent_collection_tasks import read_completed_heartbeat_raw_binding
-from netconsole.repositories.v2_persistent_mr_mesh_link import read_native_mesh_history_page
+from netconsole.repositories.v2_integer_foundation import (
+    _verify_vehicle_assignment_schema,
+)
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    read_completed_heartbeat_raw_binding,
+)
+from netconsole.repositories.v2_persistent_mr_mesh_link import (
+    read_native_mesh_history_page,
+)
 
 _PATH = "/api/v2/integer/history-index/vehicle-assignment"
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -161,7 +171,7 @@ def _assignment_status_ns(assignments, *, vehicle_id: int, device_id: int, addre
 
 def _history_utc_from_ns(received_ns: int) -> str:
     seconds, nanos = divmod(received_ns, 1_000_000_000)
-    value = datetime.fromtimestamp(seconds, tz=timezone.utc)
+    value = datetime.fromtimestamp(seconds, tz=UTC)
     return f"{value.strftime('%Y-%m-%dT%H:%M:%S')}.{nanos:09d}Z"
 
 
