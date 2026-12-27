@@ -97,6 +97,47 @@ it('restores the prior port snapshot from verified History Facts after panel rem
   wrapper.unmount()
 })
 
+it('compares switch port facts and ignores sub-tolerance optical power jitter', async () => {
+  const current = {
+    ...absent, status: 'observed' as const, observed_at_ns: '200', evidence: 'b'.repeat(64),
+    items: [{
+      interface_name: 'GE1/0/1', link_status: 'UP', description: '备用上联', speed: '10G', vlan: '20',
+      module_serial_number: 'SN-2', rx_power: '-9.85 dBm', tx_power: '-4.75 dBm', rx_low_alarm: '-18 dBm',
+    }],
+  }
+  const prior = {
+    ...current, observed_at_ns: '100', evidence: 'a'.repeat(64),
+    items: [{
+      interface_name: 'GE1/0/1', link_status: 'UP', description: '临时上联', speed: '1G', vlan: '10',
+      module_serial_number: 'SN-1', rx_power: '-10.00 dBm', tx_power: '-5.00 dBm', rx_low_alarm: '-20 dBm',
+    }],
+  }
+  mocks.getSwitchPortInventory.mockResolvedValue(current)
+  mocks.getV2CollectionHistory.mockResolvedValue({ items: [
+    { task_id: '22', session_id: '32', operation: 'SWITCH_PORT_INVENTORY', outcome: 'OBSERVED',
+      observed_at_ns: '200', role: 'PRIMARY', device_id: '9', address_id: '12', fact_count: 1,
+      raw_receipt_sha256: 'c'.repeat(64) },
+    { task_id: '21', session_id: '31', operation: 'SWITCH_PORT_INVENTORY', outcome: 'OBSERVED',
+      observed_at_ns: '100', role: 'PRIMARY', device_id: '9', address_id: '12', fact_count: 1,
+      raw_receipt_sha256: 'a'.repeat(64) },
+  ], next_cursor: null })
+  mocks.readExactSwitchHistory.mockResolvedValue(prior)
+
+  const wrapper = mount(Panel, { props })
+  await wrapper.get('select').setValue('12')
+  await flushPromises()
+
+  const changes = wrapper.get('[aria-label="端口与 LLDP 变化"]').text()
+  expect(changes).toContain('描述 临时上联 → 备用上联')
+  expect(changes).toContain('速率 1G → 10G')
+  expect(changes).toContain('VLAN 10 → 20')
+  expect(changes).toContain('模块序列号 SN-1 → SN-2')
+  expect(changes).toContain('Tx 光功率 -5.00 dBm → -4.75 dBm')
+  expect(changes).toContain('Rx 低告警 -20 dBm → -18 dBm')
+  expect(changes).not.toContain('Rx 光功率')
+  wrapper.unmount()
+})
+
 it('keeps a verified Current snapshot when optional History comparison is unavailable', async () => {
   const current = {
     ...absent, status: 'observed' as const, observed_at_ns: '200', evidence: 'b'.repeat(64),
