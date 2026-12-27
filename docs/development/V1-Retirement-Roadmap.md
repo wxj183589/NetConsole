@@ -4,7 +4,7 @@
 
 ## 当前结论
 
-R0 基线和保全准备、R1 P0 原生接管均在推进中，尚未完成。当前本地 nc-v2 检查点为 71a65eda344953cbe4c47e3fd0ac36539c734668，GitHub nc-v2 为 aa9ebb23220f5bcf1e8e396992ab5b9dffe575ae，本地 ahead 7。A079 MR/MESH recovery、Heartbeat Current consumer、E081 Vehicle History 和 D078 CSV 续导均可在本地候选主线检查点找到，但不代表这 7 个未推送提交已远端集成或通过本轮测试。P0-11 Current 回读与单任务终态修复已有调用链，resident plan/scheduler lease 冷启动恢复调用链未找到。C072 FIT-AP Current 变更有 patch-equivalent 在本地候选主线；F087 threshold/version snapshot 未集成且不实现 P0-17 predicate。V1 历史批量导入暂缓。开发数据根仅做一级元数据观察，生产根未访问，原始资产未形成清单。V1 未达到停止正式使用门槛，未进入 R4。
+R0 基线和保全准备、R1 P0 原生接管均在推进中，尚未完成。当前 nc-v2 检查点为 ac47e5fe57a94f4c2f52e6dc02f02f62aa7e7626，GitHub 远端已独立回读到相同 SHA，本地与远端同步。Heartbeat Current consumer、E081 Vehicle History、D078 CSV 续导、C072 resume 与 F087 snapshot 修复已进入已推送主线；A079 MR/MESH recovery 的提交去向单独核对，不以测试通过代替集成证据。P0-11 Current 回读与单任务终态修复已有调用链，resident plan/scheduler lease 冷启动恢复调用链未找到。C072 12-column resume fix、F087 threshold/version snapshot 与 PathResolver authority 修复已进入并推送至 nc-v2@ac47e5fe；F087 仍未实现 P0-17 predicate。V1 历史批量导入暂缓。开发数据根仅做一级元数据观察，生产根未访问，原始资产未形成清单。候选基线 11-file suite 记录为 393 passed / 11 failed，11 项失败在固定干净 aa9 基线的相同节点复现。F087 focused 167 passed / 1 skipped，Renderer 4 files 10 passed，vue-tsc PASS。V1 未达到停止正式使用门槛，未进入 R4。
 
 ## 阶段路线
 
@@ -21,7 +21,7 @@ R0 基线和保全准备、R1 P0 原生接管均在推进中，尚未完成。�
 - 完成四库、整数身份和统一采集引擎的正式调用链。
 - 完成 AC/FIT-AP、交换机/LLDP、轨旁 AP、Syslog、Quick Ping、Heartbeat、MESH、MR、History/Raw、设备管理和导出。
 - 完成无人值守的启动、停止、排空、归档、恢复和父子任务生命周期。
-- 本地 71a65eda 检查点包含 B075 Heartbeat Current consumer、E081 Native Vehicle History（含 MR Channel Busy History）、D078 CSV 续导和 A079 MR/MESH 重启恢复相关改动；当前 nc-v2 本地相对 GitHub ahead 7，未推送。测试文件存在不代表通过，本轮相关专项测试 NOT RUN。resident Heartbeat plan/scheduler lease 恢复、P0-17 predicate、P0-18 MR Current 来源、现场 CSV 分布/权限、V1 历史批量导入（暂缓）仍待处理或确认。C072 patch-equivalent 在本地候选主线，F087 独有 threshold/version snapshot 尚未集成。
+- ac47e5fe 检查点包含 B075 Heartbeat Current consumer、E081 Native Vehicle History（含 MR Channel Busy History）、D078 CSV 续导、C072 12-column resume fix 与 F087 threshold/version snapshot、PathResolver authority 修复。上述主线已推送并独立回读。A079 MR/MESH recovery 的任务分支定向测试证据为 48 passed，是否进入该检查点应按提交图单独核验。resident Heartbeat plan/scheduler lease 恢复、P0-17 predicate、P0-19 org_id 目标组织回读校验和工程字段清除语义、P0-18 MR Current 来源、现场 CSV 分布/权限、V1 历史批量导入（暂缓）仍待处理或确认。
 - 退出条件：每项成熟业务达到源码闭环、定向测试和正式入口，并记录仍待环境验收的边界。
 
 ### R2：产品和环境替代
@@ -70,7 +70,7 @@ R0 基线和保全准备、R1 P0 原生接管均在推进中，尚未完成。�
 - Windows 实机、真实设备、安装升级和长稳尚未完成正式验收。
 - V1 历史数据导入尚未执行，未来导入接口和来源身份能力保留。
 - V1 代码的独立仓库与维护分支未在 Workspace 内发现；稳定发布版本和现场部署版本仍未核实。
-- MR、Syslog、MESH、Heartbeat、Timeline、数据库和现场工具资产仍没有实物清单、校验和及恢复演练记录。
+- MR、Syslog、MESH、Heartbeat、Timeline、数据库和现场工具资产仍没有实物清单、校验和及恢复演练记录。V1 数据根保持只读，不递归扫描、复制或迁移。
 
 ## 回退与证据
 
