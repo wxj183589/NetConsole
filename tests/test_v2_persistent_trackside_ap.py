@@ -788,7 +788,7 @@ def test_native_page_and_export_use_same_port_proof_callback(inventory, monkeypa
     from openpyxl import load_workbook
     from netconsole.backend import v2_persistent_trackside_ap as routes
 
-    site, scope, *_ = inventory
+    site, scope, ap, *_ = inventory
     publish_trackside_switch_port(inventory, ports=[{"interface_name": "GE1/0/1", "link_status": "UP", "rx_power": "-3"}])
     live = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
     calls = []
@@ -843,7 +843,7 @@ def test_native_page_and_export_use_same_port_proof_callback(inventory, monkeypa
         assert page.json()["items"][0]["ap_rx_power"] == -7.5
         searched = client.get(_PATH, params=params | {"query": "ge1/0/1"}, headers=headers)
         assert searched.status_code == 200
-        assert [row["fit_ap_id"] for row in searched.json()["items"]] == [str(ap)]
+        assert [row["fit_ap_id"] for row in searched.json()["items"]] == [ap]
         workbook = client.get(_PATH + "/export", params=params | {"mode": "filtered", "ap_name": "unplanned"}, headers=headers)
         assert workbook.status_code == 200
         loaded = load_workbook(BytesIO(workbook.content))
@@ -854,8 +854,8 @@ def test_native_page_and_export_use_same_port_proof_callback(inventory, monkeypa
             loaded.close()
         searched_workbook = client.get(_PATH + "/export", params=params | {"mode": "filtered", "query": "ge1/0/1"}, headers=headers)
         assert searched_workbook.status_code == 200
-    assert len(calls) == 2 and calls[0] == calls[1]
-    assert len(optical_calls) == 2 and optical_calls[0] == optical_calls[1]
+    assert len(calls) == 4 and all(call == calls[0] for call in calls)
+    assert len(optical_calls) == 4 and all(call == optical_calls[0] for call in optical_calls)
     assert not active_verifiers
 
 
