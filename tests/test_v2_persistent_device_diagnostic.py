@@ -29,7 +29,7 @@ def test_device_diagnostic_keeps_registered_profile_output_as_raw_only(monkeypat
             commands.append((command, kwargs))
             return f"<fixture>{command}\r\nsynthetic diagnostic output\r\n<fixture>"
 
-    stamp, payload = owner_module.capture_device_diagnostic(
+    stamp, payload, version_facts = owner_module.capture_device_diagnostic(
         target, device_kind="switch", session=Session(), budget=budget,
         sample=lambda: ResourceSample(budget.disk_soft_bytes + 1), stop=Event(),
         persist_raw=lambda body, observed_at_ns: raw.append((body, observed_at_ns)),
@@ -40,9 +40,10 @@ def test_device_diagnostic_keeps_registered_profile_output_as_raw_only(monkeypat
     assert document["kind"] == "device-diagnostic"
     assert document["scope"]["device_id"] == 5
     assert [entry["command"] for entry in document["commands"]] == [
-        "screen-length disable", "display diagnostic-information", "n",
+        "display version", "screen-length disable", "display diagnostic-information", "n",
     ]
-    assert len(commands) == 3
+    assert version_facts is None
+    assert len(commands) == 4
     assert all(call[1]["strip_prompt"] is False and call[1]["strip_command"] is False for call in commands)
 
     with pytest.raises(PermissionError):
@@ -125,3 +126,45 @@ def test_device_diagnostic_route_requires_exact_private_native_dispatch(monkeypa
             result = client.post(endpoint, params=changed, headers=headers)
             assert result.status_code in {400, 409}
         assert len(calls) == 1
+
+
+def test_software_version_current_route_returns_exact_integer_scope_as_strings(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        "netconsole.repositories.v2_config_snapshot_schema.require_device_diagnostic_schema",
+        lambda site: None,
+    )
+    monkeypatch.setattr(
+        "netconsole.repositories.v2_persistent_device_software_version.read_device_software_version_current",
+        lambda site, **scope: {
+            "status": "observed", "device_id": scope["device_id"], "address_id": scope["address_id"],
+            "source_id": 9007199254740995, "generation_id": 9007199254740997, "role": "BACKUP",
+            "observed_at_ns": "123", "evidence": "a" * 64, "software_version": "Comware 7.1.070",
+            "software_major": "7", "software_release": "7.1.070",
+        },
+    )
+    site = SimpleNamespace(site_id=7, directory=tmp_path / "7", active=lambda: True)
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def authenticate(request, call_next):
+        request.state.desktop_session_authenticated = request.headers.get(DESKTOP_SESSION_HEADER) == "d" * 32
+        return await call_next(request)
+
+    routes.install_persistent_device_diagnostic_routes(app, site, "a" * 32, owner=None, scheduler=None)
+    endpoint = "/api/v2/integer/catalog/device-diagnostic/software-version/current"
+    params = {
+        "site_id": "7", "requested_launch_id": "a" * 32,
+        "device_id": "9007199254740993", "address_id": "9007199254740994",
+    }
+    with TestClient(app) as client:
+        denied = client.get(endpoint, params=params)
+        assert denied.status_code == 401
+        result = client.get(endpoint, params=params, headers={DESKTOP_SESSION_HEADER: "d" * 32})
+        assert result.status_code == 200, result.text
+        assert result.json()["source_id"] == "9007199254740995"
+        assert result.json()["generation_id"] == "9007199254740997"
+        assert result.json()["device_id"] == params["device_id"]
+        assert result.json()["address_id"] == params["address_id"]
+        assert result.headers["cache-control"] == "no-store"
+        assert client.get(endpoint, params={**params, "extra": "1"},
+                          headers={DESKTOP_SESSION_HEADER: "d" * 32}).status_code == 400

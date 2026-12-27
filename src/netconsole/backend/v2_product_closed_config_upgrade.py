@@ -107,6 +107,8 @@ def config_upgrade_needed(runtime, capability="CONFIG_SNAPSHOT_SCHEMA_V1") -> bo
                     else:
                         contracts={f"variant-{index}":(admission, f._COLLECTION_HISTORY_VARIANTS[index])
                                    for index,admission in enumerate(f._COLLECTION_ADMISSION_VARIANTS)}
+                        contracts.update({f"diagnostic-{index}":(admission,f._DEVICE_DIAGNOSTIC_HISTORY_VARIANTS[index])
+                                          for index,admission in enumerate(f._DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS)})
                     prior_kind=next((kind for kind,pair in contracts.items()
                                      if prior_sql==" ".join(pair[0].split())),None)
                     if prior_kind is None:
@@ -119,12 +121,27 @@ def config_upgrade_needed(runtime, capability="CONFIG_SNAPSHOT_SCHEMA_V1") -> bo
                     if not preconfig:
                         with closing(site._open("history")) as db:
                             f._verify_exact_table(db,"config_snapshot_facts",f._CONFIG_SNAPSHOT_FACTS_DDL,"configuration Facts")
-                            index=next(index for index,ddl in enumerate(f._COLLECTION_ADMISSION_VARIANTS)
-                                       if " ".join(ddl.split())==prior_sql)
+                            index=next((index for index,ddl in enumerate(f._COLLECTION_ADMISSION_VARIANTS)
+                                       if " ".join(ddl.split())==prior_sql),None)
+                            if index is None:
+                                index=next(index for index,ddl in enumerate(f._DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS)
+                                           if " ".join(ddl.split())==prior_sql)
                             if index in {2,3,5,7}:
                                 f._verify_exact_table(db,"mr_mesh_switch_history_facts",f._MR_SWITCH_HISTORY_FACTS_DDL,"MR switch-history Facts")
                             if index in {1,3,6,7}:
                                 f._verify_exact_table(db,"mr_channel_busy_facts",f._MR_CHANNEL_BUSY_FACTS_DDL,"Channel Busy Facts")
+                    if not preconfig and prior_sql in {" ".join(ddl.split()) for ddl in f._DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS}:
+                        from contextlib import closing
+                        projection_objects=[]
+                        for domain,table,ddl in (("history","device_software_version_facts",f._DEVICE_SOFTWARE_VERSION_FACTS_DDL),
+                                                 ("dynamic","device_software_version_current",f._DEVICE_SOFTWARE_VERSION_CURRENT_DDL)):
+                            with closing(site._open(domain)) as db:
+                                row=db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?",(table,)).fetchone()
+                            projection_objects.append(row)
+                            if row is not None and row!=(ddl,):
+                                raise ValueError("partial device software version projection schema")
+                        if all(row is not None for row in projection_objects):
+                            raise ValueError("Device Diagnostic projection schema mismatch")
                     return True
                 if not preconfig and not switch and not quick_ping:
                     raise ValueError("prior configuration schema unavailable")

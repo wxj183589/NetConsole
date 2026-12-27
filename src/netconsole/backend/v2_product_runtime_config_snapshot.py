@@ -65,7 +65,7 @@ def _scope(target, launch):
 
 
 def capture_device_diagnostic(target, *, device_kind, session, budget, sample, stop, persist_raw):
-    """Persist the registered H3C diagnostic profile output as one Raw envelope."""
+    """Persist diagnostic and version command evidence and project verified version Facts."""
     from netconsole.models.device import Device
     from netconsole.services.device_command_profile_service import resolve_device_capability_commands
 
@@ -78,10 +78,13 @@ def capture_device_diagnostic(target, *, device_kind, session, budget, sample, s
     role = {"ac": "AC", "switch": "SW"}.get(device_kind)
     if role is None:
         raise PermissionError("device diagnostic requires a registered H3C switch or AC")
+    version_commands = resolve_device_capability_commands(
+        Device(device_vendor="H3C", device_type=role), "version",
+    )
     commands = resolve_device_capability_commands(
         Device(device_vendor="H3C", device_type=role), "diagnostic_bundle",
     )
-    if commands != ("screen-length disable", "display diagnostic-information", "n"):
+    if version_commands != ("display version",) or commands != ("screen-length disable", "display diagnostic-information", "n"):
         raise PermissionError("registered diagnostic command profile differs from the V2 contract")
     outputs = []
     payload = b""
@@ -99,11 +102,12 @@ def capture_device_diagnostic(target, *, device_kind, session, budget, sample, s
         return encoded
 
     try:
-        for index, command in enumerate(commands):
+        selected_commands = (*version_commands, *commands)
+        for index, command in enumerate(selected_commands):
             if stop.is_set() or not decide_pressure(sample(), budget).may_start_capture:
                 raise InterruptedError("device diagnostic cancelled or resource limited")
             output = session.send_command_timing(
-                command, read_timeout=(60, 120, 600)[index], last_read=2,
+                command, read_timeout=(15, 60, 120, 600)[index], last_read=2,
                 strip_prompt=False, strip_command=False,
             )
             if type(output) is not str or not 0 < len(output.encode("utf-8", errors="strict")) <= 1024 * 1024:
@@ -116,7 +120,17 @@ def capture_device_diagnostic(target, *, device_kind, session, budget, sample, s
             persist_raw(payload, stamp)
         raise
     persist_raw(payload, stamp)
-    return stamp, payload
+    from netconsole.parsers.h3c.device_parser import parse_device
+    parsed = parse_device(outputs[0][1])
+    version = parsed.get("software_version")
+    if type(version) is not str or not version.strip():
+        return stamp, payload, None
+    major = parsed.get("software_major_version")
+    return stamp, payload, {
+        "software_version": version.strip(),
+        "software_major": str(major) if type(major) is int else major,
+        "software_release": parsed.get("software_release"),
+    }
 
 
 class RuntimeConfigSnapshotOwner:
@@ -296,14 +310,15 @@ class RuntimeConfigSnapshotOwner:
                 transition_collection_task(site,a,expected="ADMITTED",state="DISPATCH_CLAIMED")
                 transition_collection_task(site,a,expected="DISPATCH_CLAIMED",state="RUNNING")
                 outcome, facts, payload = "FAILED", (), None
+                software_facts = None
                 from netmiko import ConnectHandler
                 session = owned = None
                 try:
                     session,owned = _open_direct(target.address,credential,self._stop,connector=ConnectHandler)
                     if a.operation == "DEVICE_DIAGNOSTIC":
-                        _,payload = capture_device_diagnostic(target,device_kind=b.device_kind,session=session,
+                        _,payload,software_facts = capture_device_diagnostic(target,device_kind=b.device_kind,session=session,
                             budget=self._budget,sample=self._sample,stop=self._stop,persist_raw=publish)
-                        outcome = "RAW_ONLY"
+                        outcome = "OBSERVED" if software_facts else "RAW_ONLY"
                     else:
                         _,payload,facts,_ = capture_config_snapshots(target,session=session,budget=self._budget,
                             sample=self._sample,stop=self._stop,persist_raw=publish)
@@ -324,7 +339,31 @@ class RuntimeConfigSnapshotOwner:
                             outcome = "DRAIN_UNCONFIRMED"
                 if outcome == "OBSERVED" and self._stop.is_set():
                     outcome = "RAW_ONLY"
-                count = 2 if outcome == "OBSERVED" else None
+                count = (1 if a.operation == "DEVICE_DIAGNOSTIC" else 2) if outcome == "OBSERVED" else None
+                if a.operation == "DEVICE_DIAGNOSTIC" and outcome == "OBSERVED":
+                    if proof is None or software_facts is None:
+                        raise ValueError("device software version Facts require committed Raw evidence")
+                    from netconsole.repositories.v2_persistent_device_software_version import (
+                        commit_device_software_version_snapshot,
+                    )
+                    commit_device_software_version_snapshot(
+                        site, a, observed_at_ns=proof[1], evidence=sha256(payload).hexdigest(),
+                        software_version=software_facts["software_version"],
+                        software_major=software_facts["software_major"],
+                        software_release=software_facts["software_release"],
+                        raw_receipt_sha256=proof[0], raw_file_id=b.raw_file_id,
+                        receipt_file_id=b.receipt_file_id, stop=self._stop,
+                    )
+                    if proof:
+                        self._proof = ExactFiniteCollectionReadback(
+                            a, ids, "OBSERVED", count, proof[0], b.raw_directory_id,
+                            b.raw_file_id, b.receipt_file_id, b.locator,
+                        )
+                    self._drained = not self._unconfirmed
+                    if self._unconfirmed:
+                        raise RuntimeError("device diagnostic native drain unconfirmed")
+                    return {"task_id":str(a.task_id),"session_id":str(a.session_id),
+                            "outcome":outcome,"fact_count":count,"raw_receipt_sha256":proof[0]}
                 kwargs = dict(outcome=outcome,fact_count=count)
                 if proof:
                     kwargs.update(raw_receipt_sha256=proof[0],raw_file_id=b.raw_file_id,
@@ -365,7 +404,24 @@ class RuntimeConfigSnapshotOwner:
             with self._runtime.hold_site() as (site,root,held):
                 evidence = read_exact_finite_collection(root,site,held,proof=proof,
                     forbidden_ids={b.raw_directory_id,b.raw_file_id,b.receipt_file_id})
-                if proof.outcome == "OBSERVED":
+                if proof.admission.operation == "DEVICE_DIAGNOSTIC" and proof.outcome == "OBSERVED":
+                    from netconsole.repositories.v2_persistent_device_software_version import (
+                        read_device_software_version_fact,
+                    )
+                    item=read_device_software_version_fact(site,task_id=task_id)
+                    try:
+                        raw=json.loads(evidence.payload)
+                    except (TypeError,ValueError) as exc:
+                        raise PermissionError("device diagnostic Raw envelope is invalid") from exc
+                    from netconsole.parsers.h3c.device_parser import parse_device
+                    version_output=next((row.get("output") for row in raw.get("commands",[])
+                                         if type(row) is dict and row.get("command")=="display version"),"")
+                    parsed=parse_device(version_output) if type(version_output) is str else {}
+                    if (raw.get("kind")!="device-diagnostic"
+                            or parsed.get("software_version")!=item["software_version"]
+                            or item["evidence"]!=sha256(evidence.payload).hexdigest()):
+                        raise PermissionError("device software version Fact differs from exact Raw evidence")
+                elif proof.outcome == "OBSERVED":
                     facts,_ = project_config_snapshots(b.target,evidence.item.observed_at_ns,evidence.payload)
                     from netconsole.repositories.v2_persistent_config_snapshots import read_config_snapshot_facts
                     rows=read_config_snapshot_facts(site,task_id)
