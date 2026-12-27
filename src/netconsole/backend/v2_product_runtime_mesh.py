@@ -226,7 +226,10 @@ class ProductRuntimeFiniteCoordinator:
             # never becomes an internal business identity. Reserve its use
             # before any allocation that might fail after consuming IDs.
             self._seen_requests.add(request_id)
-            owner = self._make_owner(device_id, address_id, radio=radio)
+            owner = (
+                self._make_owner(device_id, address_id, radio=radio)
+                if radio is not None else self._make_owner(device_id, address_id)
+            )
             self._retain_prepared()
             self._prepared[request_id] = _Prepared(request_id, owner, device_id, address_id)
             return owner.pending.scope
@@ -558,8 +561,10 @@ def runtime_finite_private_command(message, *, coordinators, site_id: int, launc
                 radio = message.get("radio")
                 if operation == "mr-channel-busy" and (type(radio) is not int or radio not in (1, 2, 3)):
                     raise PermissionError("runtime MR Channel Busy radio selector differs")
-                result["scope"] = coordinator.prepare(
-                    *(require_id(int(value)) for value in ids), request_id, radio=radio,
+                target_ids = tuple(require_id(int(value)) for value in ids)
+                result["scope"] = (
+                    coordinator.prepare(*target_ids, request_id, radio=radio)
+                    if operation == "mr-channel-busy" else coordinator.prepare(*target_ids, request_id)
                 )
                 result["status"] = "prepared"
             else:
