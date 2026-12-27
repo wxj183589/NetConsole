@@ -530,7 +530,7 @@ for (const reuseToken of [false,true]) test('confirmed stopped native site '+(re
   const children=new Set()
   const notices=[]
   const events=[]
-  const ownerNames=['quick_ping','heartbeat','syslog','fit_ap_optical','switch_lldp','switch_port_inventory','ac_fit_ap_resources','mr_mesh_link','ac_mesh_link','config_snapshot']
+  const ownerNames=['quick_ping','heartbeat','syslog','fit_ap_optical','switch_lldp','switch_port_inventory','ac_fit_ap_resources','mr_mesh_link','ac_mesh_link','config_snapshot','device_diagnostic']
   try {
     const run=runCatalogSiteWindows({
       isStopping:()=>false,
