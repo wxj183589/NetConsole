@@ -10,7 +10,10 @@ const exactSwitchHistoryMock=vi.hoisted(()=>vi.fn())
 vi.mock('../../api/v2PersistentTaskHistory',()=>({readExactSwitchHistory:exactSwitchHistoryMock}))
 const opticalMocks=vi.hoisted(()=>({getLocalOpticalHistory:vi.fn()}))
 vi.mock('../../api/v2FitApOptical',()=>opticalMocks)
-const nativeMrMocks=vi.hoisted(()=>({getNativeMrArchive:vi.fn()}))
+const nativeMrMocks=vi.hoisted(()=>({getNativeMrArchive:vi.fn(),nativeMrArchiveDownloadRequest:vi.fn(()=>({
+  apiPath:'/api/v2/integer/history-index/mesh-observation-export',query:{origin:'NATIVE_CAPTURE',format:'json'},
+  suggestedName:'netconsole-v2-mr-history.json',filters:[{name:'V2 MR 归档事实及原始回显 JSON',extensions:['json']}],
+}))}))
 vi.mock('../../api/v2NativeMrHistory',()=>nativeMrMocks)
 import Panel from './V2CollectionHistoryPanel.vue'
 import GroundNativeMrHistory from '../../components/ground-unattended/GroundNativeMrHistory.vue'
@@ -20,7 +23,7 @@ const props = {
   deviceId: '9007199254740994', addressId: '9007199254740995',
 }
 
-afterEach(() => {Object.values(mocks).forEach(mock => mock.mockReset());exactSwitchHistoryMock.mockReset();opticalMocks.getLocalOpticalHistory.mockReset();nativeMrMocks.getNativeMrArchive.mockReset()})
+afterEach(() => {Object.values(mocks).forEach(mock => mock.mockReset());exactSwitchHistoryMock.mockReset();opticalMocks.getLocalOpticalHistory.mockReset();nativeMrMocks.getNativeMrArchive.mockReset();nativeMrMocks.nativeMrArchiveDownloadRequest.mockClear()})
 
 it('exports FIT-AP optical History JSON through the native Save As path', async () => {
   mocks.downloadBackendResource.mockResolvedValue({ status: 'saved' })
@@ -46,6 +49,22 @@ it('reports Save As cancellation without creating another request', async () => 
   await flushPromises()
   expect(mocks.downloadBackendResource).toHaveBeenCalledOnce()
   expect(wrapper.get('[role="status"]').text()).toContain('取消保存')
+  wrapper.unmount()
+})
+
+it.each(['MR_CHANNEL_BUSY','MR_MESH_SWITCH_HISTORY'] as const)('exports the selected exact %s time range and reports Save As cancellation',async operation=>{
+  mocks.downloadBackendResource.mockResolvedValue({status:'cancelled'})
+  const wrapper=mount(Panel,{props:{...props,operation,addressRole:'BACKUP'}})
+  await wrapper.get('input[aria-label="回传历史开始"]').setValue('2026-12-23T12:00')
+  await wrapper.get('input[aria-label="回传历史结束"]').setValue('2026-12-23T13:00')
+  await wrapper.get('[data-testid="native-mr-archive-export"]').trigger('click')
+  await flushPromises()
+  expect(nativeMrMocks.nativeMrArchiveDownloadRequest).toHaveBeenCalledWith(expect.objectContaining({
+    siteId:props.siteId,launchId:props.launchId,deviceId:props.deviceId,addressId:props.addressId,role:'BACKUP',
+    from:new Date('2026-12-23T12:00').toISOString(),before:new Date('2026-12-23T13:00').toISOString(),
+  }),operation)
+  expect(mocks.downloadBackendResource).toHaveBeenCalledOnce()
+  expect(wrapper.get('[data-testid="native-mr-archive-export-status"]').text()).toContain('取消保存')
   wrapper.unmount()
 })
 

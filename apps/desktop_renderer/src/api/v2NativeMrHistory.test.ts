@@ -1,5 +1,5 @@
 import { afterEach,expect,it,vi } from 'vitest'
-import { getNativeMrArchive,getNativeMrHistory,getNativeMeshExactResult,type ExactMeshResultTarget,type MrHistoryTarget } from './v2NativeMrHistory'
+import { getNativeMrArchive,getNativeMrHistory,getNativeMeshExactResult,nativeMrArchiveDownloadRequest,type ExactMeshResultTarget,type MrHistoryTarget } from './v2NativeMrHistory'
 const target:MrHistoryTarget={siteId:'8',launchId:'a'.repeat(32),deviceId:'11',addressId:'22',role:'BACKUP',from:'2026-12-21T00:00:00.000Z',before:'2026-12-22T00:00:00.000Z'}
 const from=BigInt(Date.parse(target.from))*1_000_000n, before=BigInt(Date.parse(target.before))*1_000_000n
 const item={task_id:17,session_id:18,source_id:19,generation_id:20,received_ns:String(from+1n),terminal_at_ns:String(from+2n),observed_address:'192.0.2.1',
@@ -8,6 +8,13 @@ const page={site_id:8,launch_id:target.launchId,device_id:11,address_id:22,role:
  evidence:'MACHINE_RETURN_TASKS_RAW_FACTS_RECONCILED',items:[item],has_more:false,next_cursor:null}
 const response=(value:unknown)=>new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}})
 afterEach(()=>vi.unstubAllGlobals())
+it.each(['MR_CHANNEL_BUSY','MR_MESH_SWITCH_HISTORY'] as const)('exports exact selected %s archive scope through the existing file response',operation=>{
+ const request=nativeMrArchiveDownloadRequest(target,operation)
+ expect(request.apiPath).toBe('/api/v2/integer/history-index/mesh-observation-export')
+ expect(request.query).toEqual({site_id:target.siteId,requested_launch_id:target.launchId,device_id:target.deviceId,address_id:target.addressId,
+   role:target.role,from_at:target.from,before_at:target.before,operation,origin:'NATIVE_CAPTURE',format:'json'})
+ expect(request.suggestedName).toContain(operation==='MR_CHANNEL_BUSY'?'mr-channel-busy':'mr-switch-history')
+})
 it('peer command original receipt and terminal remain independent, exact route and selected role',async()=>{
  const fetchMock=vi.fn(async(_input:RequestInfo|URL)=>response(page));vi.stubGlobal('fetch',fetchMock)
  expect((await getNativeMrHistory(target,{peer:true,signal:new AbortController().signal})).items).toEqual([item])

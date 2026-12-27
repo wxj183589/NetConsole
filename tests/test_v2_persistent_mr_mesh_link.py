@@ -1467,6 +1467,18 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             assert TestClient(app).get(raw_url,params=raw_params|{"role":"PRIMARY"}).status_code==403
             assert TestClient(app).get(raw_url,params=raw_params|{"device_id":"999"}).status_code==403
             assert TestClient(app).get(history_url,params=history_params|{"role":"PRIMARY"}).status_code==403
+            from datetime import datetime, UTC, timedelta
+            import base64
+            stamp=datetime.fromtimestamp(observed/1_000_000_000,UTC)
+            export_params=params|{"role":"BACKUP","operation":"MR_MESH_SWITCH_HISTORY","origin":"NATIVE_CAPTURE",
+                "from_at":(stamp-timedelta(seconds=1)).isoformat(timespec="milliseconds"),
+                "before_at":(stamp+timedelta(seconds=1)).isoformat(timespec="milliseconds"),"format":"json"}
+            exported=TestClient(app).get("/api/v2/integer/history-index/mesh-observation-export",params=export_params)
+            assert exported.status_code==200,exported.text
+            exported_command,=exported.json()["items"]
+            assert exported_command["operation"]=="MR_MESH_SWITCH_HISTORY" and exported_command["fact_count"]==2
+            assert exported_command["raw_receipt_sha256"]==item["raw_receipt_sha256"]
+            assert base64.b64decode(exported_command["raw_payload_base64"])==payload
             assert TestClient(app).post(f"/api/v2/integer/catalog/{route}/collect",params=params,headers={header:dispatch_id}).status_code in (403,503)
             # Two independent verified commands with identical receipt time
             # and identical reported device rows remain distinct by task/ordinal.
@@ -2159,7 +2171,7 @@ def test_channel_busy_history_index_and_exact_raw_http_routes(native_mr, monkeyp
     assert committed is not None
 
     @contextmanager
-    def hold_site():
+    def hold_site(*, exclusive=False):
         with mesh.pin_persistent_windows_root(slot.reservation.enrollment.root) as root:
             yield read_site, root, None
 
@@ -2232,5 +2244,29 @@ def test_channel_busy_history_index_and_exact_raw_http_routes(native_mr, monkeyp
         assert client.get("/api/v2/integer/history-index/mr-channel-busy/archive", params=params | {
             "from_ns": "1", "before_ns": str(committed.observed_at_ns + 1),
         }).status_code == 400
+
+        from base64 import b64decode
+        from datetime import UTC, datetime, timedelta
+        received = datetime.fromtimestamp(committed.observed_at_ns / 1_000_000_000, UTC)
+        export_scope = {
+            "site_id": str(site.site_id), "requested_launch_id": launch,
+            "device_id": str(slot.target.device_id), "address_id": str(slot.target.address_id),
+            "role": slot.target.role, "operation": "MR_CHANNEL_BUSY", "origin": "NATIVE_CAPTURE",
+            "from_at": (received - timedelta(minutes=1)).isoformat(timespec="milliseconds"),
+            "before_at": (received + timedelta(minutes=1)).isoformat(timespec="milliseconds"), "format": "json",
+        }
+        exported = client.get("/api/v2/integer/history-index/mesh-observation-export", params=export_scope)
+        assert exported.status_code == 200, exported.text
+        body = exported.json()
+        exported_command, = body["items"]
+        assert exported_command["operation"] == "MR_CHANNEL_BUSY"
+        assert exported_command["outcome"] == "OBSERVED" and exported_command["fact_count"] == 2
+        assert exported_command["raw_receipt_sha256"] == item["raw_receipt_sha256"]
+        assert b64decode(exported_command["raw_payload_base64"]) == payload
+        assert b64decode(exported_command["raw_receipt_base64"]) == b64decode(exported_command["original_receipt_base64"])
+        assert body["summary"] == {"commands": 1, "observations": 2, "complete_selected_committed_range": True}
+        assert client.get("/api/v2/integer/history-index/mesh-observation-export", params=export_scope | {
+            "origin": "MACHINE_RETURN",
+        }).status_code == 409
 
     read_site.closed.set()

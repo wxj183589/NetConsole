@@ -30,9 +30,12 @@ _PAGE=4
 def build_mesh_observation_export(runtime,*,operation,origin,device_id,address_id,role,from_at,before_at):
     require_id(device_id);require_id(address_id)
     start,end=history_epoch_millis(from_at)*1_000_000,history_epoch_millis(before_at)*1_000_000
-    if (operation not in {"MR_MESH_LINK","AC_MESH_LINK"} or origin not in {"NATIVE_CAPTURE","MACHINE_RETURN"} or
+    archive_command = operation in {"MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"}
+    supported_operations = {"MR_MESH_LINK", "AC_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"}
+    if (operation not in supported_operations or origin not in {"NATIVE_CAPTURE","MACHINE_RETURN"} or
+        archive_command and origin != "NATIVE_CAPTURE" or
         role not in {"PRIMARY","BACKUP"} or not 0<start<end<=9223372036854775807 or end-start>31*86400*10**9):
-        raise ValueError("invalid exact Mesh-Link export scope")
+        raise ValueError("invalid exact MR history export scope")
     peer=origin=="MACHINE_RETURN"
     spool=TemporaryFile(mode="w+b")
     def encode(value):
@@ -56,25 +59,40 @@ def build_mesh_observation_export(runtime,*,operation,origin,device_id,address_i
             while True:
                 scope=dict(operation=operation,device_id=device_id,address_id=address_id,role=role,
                            start=start,before=end,after=cursor,limit=_PAGE)
-                if peer:
+                if archive_command:
+                    page,more=read_native_mesh_history_page(
+                        site,operation=operation,device_id=device_id,address_id=address_id,role=role,
+                        source_id=identity.source_id,generation_id=identity.generation_id,
+                        start=start,before=end,after=cursor,limit=_PAGE,outcome=None,
+                    )
+                    commands=[]
+                    for item in page:
+                        command,payload,wrapper=_verified_command(site,root,item,include_raw=True,allow_raw_only=True)
+                        commands.append((item,command,payload,wrapper,wrapper))
+                elif peer:
                     page,more=read_imported_mesh_timeline(site,**scope)
+                    commands=[]
+                    for item,received in page:
+                        command,payload,wrapper=verified_peer_command(site,root,item,received,operation=operation,include_raw=True)
+                        original=json.loads(wrapper)["source_receipt"].encode("ascii")
+                        commands.append((item,command,payload,wrapper,original))
                 else:
                     native,more=read_native_mesh_history_page(site,source_id=identity.source_id,generation_id=identity.generation_id,**scope)
                     page=tuple((item,item.observed_at_ns) for item in native)
-                for item,received in page:
-                    if count>=_MAX_COMMANDS or observations+item.fact_count>_MAX_OBSERVATIONS:
-                        raise ValueError("Mesh-Link 导出超过256个命令或16384条观测上限，请缩小时间范围")
-                    if peer:
-                        command,payload,wrapper=verified_peer_command(site,root,item,received,operation=operation,include_raw=True)
-                        original=json.loads(wrapper)["source_receipt"].encode("ascii")
-                    else:
+                    commands=[]
+                    for item,_received in page:
                         command,payload,original=_verified_command(site,root,item,include_raw=True)
-                        wrapper=original
+                        commands.append((item,command,payload,original,original))
+                for item,command,payload,wrapper,original in commands:
+                    fact_count=item.fact_count or 0
+                    if count>=_MAX_COMMANDS or observations+fact_count>_MAX_OBSERVATIONS:
+                        raise ValueError("Mesh-Link 导出超过256个命令或16384条观测上限，请缩小时间范围")
                     if not start<=int(command["received_ns"])<end or sha256(wrapper).hexdigest()!=item.raw_receipt_sha256:
-                        raise ValueError("Mesh-Link exact exported receipt differs")
+                        raise ValueError("MR exact exported receipt differs")
                     raw_payload_sha256 = sha256(payload).hexdigest()
                     raw_receipt_sha256 = sha256(wrapper).hexdigest()
-                    command.update(operation=operation, fact_count=len(command["observations"]),
+                    command.update(operation=operation, outcome=item.outcome,
+                                   fact_count=item.fact_count if item.outcome == "RAW_ONLY" else len(command["observations"]),
                                    origin=origin, terminal_at_ns=str(item.observed_at_ns),
                                    raw_sha256=raw_payload_sha256, raw_payload_sha256=raw_payload_sha256,
                                    raw_payload_base64=b64encode(payload).decode("ascii"),
@@ -88,7 +106,10 @@ def build_mesh_observation_export(runtime,*,operation,origin,device_id,address_i
                 if not more:break
                 if count>=_MAX_COMMANDS or not page:
                     raise ValueError("Mesh-Link 导出超过256个命令上限，请缩小时间范围")
-                last,stamp=page[-1];cursor=(stamp,last.task_id)
+                if archive_command:
+                    last=page[-1];cursor=(last.observed_at_ns,last.task_id)
+                else:
+                    last,stamp=page[-1];cursor=(stamp,last.task_id)
             if not site.active():
                 raise PermissionError("Mesh-Link export lease ended")
             write(b'],"summary":'+encode({"commands":count,"observations":observations,"complete_selected_committed_range":True})+b"}")

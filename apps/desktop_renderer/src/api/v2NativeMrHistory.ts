@@ -198,3 +198,14 @@ export function meshObservationDownloadRequest(target:MrHistoryTarget,options:{a
     suggestedName:`netconsole-v2-${options.ac?'ac':'mr'}-mesh-${options.peer?'returned':'local'}.json`,
     filters:[{name:'V2 Mesh-Link 已核证观测及原始回显 JSON',extensions:['json']}]}
 }
+
+export function nativeMrArchiveDownloadRequest(
+  target:MrHistoryTarget,operation:Extract<NativeMrArchiveOperation,'MR_MESH_SWITCH_HISTORY'|'MR_CHANNEL_BUSY'>,
+):BackendDownloadRequest {
+  const name=operation==='MR_CHANNEL_BUSY'?'mr-channel-busy':'mr-switch-history'
+  return {apiPath:'/api/v2/integer/history-index/mesh-observation-export',
+    query:{site_id:target.siteId,requested_launch_id:target.launchId,device_id:target.deviceId,address_id:target.addressId,
+      role:target.role,from_at:target.from,before_at:target.before,operation,origin:'NATIVE_CAPTURE',format:'json'},
+    suggestedName:'netconsole-v2-'+name+'-'+target.deviceId+'-'+target.addressId+'.json',
+    filters:[{name:'V2 MR 归档事实及原始回显 JSON',extensions:['json']}]}
+}
