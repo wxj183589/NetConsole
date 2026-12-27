@@ -55,6 +55,7 @@ class StaticCatalogImportPreview:
     unattended_plan_options: int | None = None
     unattended_plan_targets: int | None = None
     device_engineering_attributes: int | None = None
+    vehicle_device_address_assignments: int | None = None
 
 
 def _read_approved_snapshot(
@@ -93,7 +94,7 @@ def _read_approved_snapshot(
         raw = source.api.read_snapshot(handle, source.api.snapshot_length(handle, MAX_SNAPSHOT_BYTES))
     snapshot = preflight_static_snapshot(raw, expected_site_id=candidate.site_id_int)
     if not snapshot.records.get("site_profile"):
-        raise ValueError("initial import requires a schema 3 through 8 Static Snapshot")
+        raise ValueError("initial import requires a schema 3 through 9 Static Snapshot")
     if sha256(raw).hexdigest() != candidate.static_snapshot_sha256:
         raise ValueError("Static snapshot differs from the independently approved digest")
     return raw, snapshot
@@ -123,7 +124,7 @@ def _snapshot_preview(raw: bytes, snapshot: StaticSnapshotPreflight, filename: s
     name = str(records["site_profile"][0]["display_name"])
     safe_name = "".join("�" if unicodedata.category(char).startswith("C") else char for char in name)
     return StaticCatalogImportPreview(
-        snapshot.site_id, safe_name, filename, 8 if "device_engineering_attributes" in records else 7 if "unattended_plan_options" in records else 6 if "organization_retirements" in records else 5 if "device_metadata" in records else (4 if "syslog_settings" in records else 3),
+        snapshot.site_id, safe_name, filename, 9 if "vehicle_device_address_assignments" in records else 8 if "device_engineering_attributes" in records else 7 if "unattended_plan_options" in records else 6 if "organization_retirements" in records else 5 if "device_metadata" in records else (4 if "syslog_settings" in records else 3),
         *(len(records[key]) for key in ("organizations", "devices", "management_addresses", "ports",
                                        "fit_ap_ac", "rail_segments", "fit_ap_segments", "vehicles")),
         bool(records.get("syslog_settings")), sha256(raw).hexdigest(),
@@ -132,6 +133,7 @@ def _snapshot_preview(raw: bytes, snapshot: StaticSnapshotPreflight, filename: s
         len(records["unattended_plan_options"]) if "unattended_plan_options" in records else None,
         len(records["unattended_plan_targets"]) if "unattended_plan_targets" in records else None,
         len(records["device_engineering_attributes"]) if "device_engineering_attributes" in records else None,
+        len(records["vehicle_device_address_assignments"]) if "vehicle_device_address_assignments" in records else None,
     )
 
 

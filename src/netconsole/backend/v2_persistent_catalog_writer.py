@@ -547,6 +547,7 @@ class PersistentCatalogWriteSession:
             include_organization_retirement="organization_retirements" in names,
             include_unattended_plan="unattended_plan_options" in names,
             include_device_engineering="device_engineering_attributes" in names,
+            include_vehicle_assignments="vehicle_device_address_assignments" in names,
         )
         digest = hashlib.sha256(snapshot).hexdigest()
         if digest == self.receipt.static_snapshot_sha256:

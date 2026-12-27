@@ -139,6 +139,9 @@ def _initialize(root, source, segments):
         include_rail="rail_segments" in records, include_site_profile="site_profile" in records,
         include_collection_config="syslog_settings" in records, include_device_metadata="device_metadata" in records,
         include_organization_retirement="organization_retirements" in records,
+        include_unattended_plan="unattended_plan_options" in records,
+        include_device_engineering="device_engineering_attributes" in records,
+        include_vehicle_assignments="vehicle_device_address_assignments" in records,
     )
     if snapshot != source.static_snapshot:
         raise ValueError("new TEST Static differs from the approved source snapshot")

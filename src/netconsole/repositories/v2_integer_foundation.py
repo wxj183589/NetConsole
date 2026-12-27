@@ -48,6 +48,20 @@ _DEVICE_ENGINEERING_DDL = """CREATE TABLE device_engineering_attributes (
     work_scope_status TEXT NOT NULL CHECK(work_scope_status IN ('included','excluded')),
     updated_at_ns INTEGER NOT NULL CHECK(updated_at_ns>0)
 ) STRICT"""
+_VEHICLE_DEVICE_ADDRESS_ASSIGNMENTS_DDL = """CREATE TABLE vehicle_device_address_assignments (
+    assignment_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(assignment_id > 0),
+    vehicle_id INTEGER NOT NULL REFERENCES vehicles(vehicle_id),
+    device_id INTEGER NOT NULL REFERENCES devices(device_id),
+    address_id INTEGER NOT NULL REFERENCES management_addresses(address_id),
+    role TEXT NOT NULL CHECK(role IN ('PRIMARY','BACKUP')),
+    effective_from TEXT NOT NULL CHECK(length(effective_from) = 24 AND substr(effective_from,24,1) = 'Z'),
+    effective_until TEXT CHECK(effective_until IS NULL OR (length(effective_until) = 24 AND substr(effective_until,24,1) = 'Z' AND effective_until > effective_from)),
+    CHECK(effective_until IS NULL OR effective_from < effective_until)
+) STRICT"""
+_VEHICLE_ASSIGNMENT_RANGE_DDL = (
+    "CREATE INDEX vehicle_assignment_range ON vehicle_device_address_assignments("
+    "device_id,address_id,role,effective_from,effective_until,vehicle_id)"
+)
 _ORGANIZATION_RETIREMENT_DDL = """CREATE TABLE organization_retirements (
     org_id INTEGER PRIMARY KEY REFERENCES organizations(org_id),
     retired_at_ns INTEGER NOT NULL CHECK(retired_at_ns>0)
@@ -93,6 +107,21 @@ _STATIC_METADATA_PROJECTIONS = (
 _STATIC_ENGINEERING_PROJECTIONS = (
     ("device_engineering_attributes",("device_id","project_phase","debugging_status","work_scope_status","updated_at_ns"),(0,4)),
 )
+_STATIC_VEHICLE_ASSIGNMENT_PROJECTIONS = (
+    ("vehicle_device_address_assignments", ("assignment_id","vehicle_id","device_id","address_id","role","effective_from","effective_until"), (0,1,2,3)),
+)
+
+def _create_vehicle_assignment_schema(db):
+    db.execute(_VEHICLE_DEVICE_ADDRESS_ASSIGNMENTS_DDL)
+    db.execute(_VEHICLE_ASSIGNMENT_RANGE_DDL)
+
+def _verify_vehicle_assignment_schema(db):
+    _verify_exact_table(db, "vehicle_device_address_assignments", _VEHICLE_DEVICE_ADDRESS_ASSIGNMENTS_DDL, "vehicle address assignments")
+    for name, ddl in (("vehicle_assignment_range", _VEHICLE_ASSIGNMENT_RANGE_DDL),):
+        kind = "index"
+        row = db.execute("SELECT type,tbl_name,sql FROM sqlite_schema WHERE name=?", (name,)).fetchone()
+        if row is None or row[:2] != (kind, "vehicle_device_address_assignments") or re.sub(r"\s+", " ", row[2] or "") != re.sub(r"\s+", " ", ddl):
+            raise ValueError("vehicle address assignment schema differs")
 
 _QUICK_PING_FACTS_DDL = """CREATE TABLE quick_ping_facts (
     session_id INTEGER NOT NULL CHECK(session_id > 0),
@@ -1100,6 +1129,7 @@ class IntegerSite:
         include_device_metadata: bool = False, include_organization_retirement: bool = False,
         include_unattended_plan: bool | None = None,
         include_device_engineering: bool | None = None,
+        include_vehicle_assignments: bool | None = None,
     ) -> bytes:
         """Export a single Static transaction; include_rail selects the versioned rail extension.
 
@@ -1110,19 +1140,22 @@ class IntegerSite:
         if any(type(flag) is not bool for flag in (include_rail, include_site_profile, include_collection_config, include_device_metadata, include_organization_retirement)):
             raise ValueError("snapshot feature flags must be booleans")
         if (include_device_engineering is not None and type(include_device_engineering) is not bool
+                or include_vehicle_assignments is not None and type(include_vehicle_assignments) is not bool
                 or include_unattended_plan is not None and type(include_unattended_plan) is not bool):
             raise ValueError("snapshot extension flags must be booleans or omitted")
-        if include_device_engineering is None or include_unattended_plan is None:
+        if include_device_engineering is None or include_vehicle_assignments is None or include_unattended_plan is None:
             with closing(self._open("static")) as db:
                 if include_device_engineering is None:
                     include_device_engineering = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_engineering_attributes'").fetchone() is not None
+                if include_vehicle_assignments is None:
+                    include_vehicle_assignments = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='vehicle_device_address_assignments'").fetchone() is not None
                 if include_unattended_plan is None:
                     include_unattended_plan = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='unattended_plan_options'").fetchone() is not None
         include_device_metadata = include_device_metadata or include_organization_retirement
         include_collection_config = include_collection_config or include_device_metadata or include_unattended_plan
         include_site_profile = include_site_profile or include_collection_config
         include_rail = include_rail or include_site_profile
-        schema = 8 if include_device_engineering else 7 if include_unattended_plan else 6 if include_organization_retirement else 5 if include_device_metadata else (4 if include_collection_config else (3 if include_site_profile else (2 if include_rail else 1)))
+        schema = 9 if include_vehicle_assignments else 8 if include_device_engineering else 7 if include_unattended_plan else 6 if include_organization_retirement else 5 if include_device_metadata else (4 if include_collection_config else (3 if include_site_profile else (2 if include_rail else 1)))
         projections = _STATIC_EXPORT_PROJECTIONS + (_STATIC_RAIL_PROJECTIONS if include_rail else ())
         if include_site_profile:
             projections += _STATIC_SITE_PROJECTIONS
@@ -1136,6 +1169,8 @@ class IntegerSite:
             projections += _STATIC_UNATTENDED_PLAN_PROJECTIONS
         if include_device_engineering:
             projections += _STATIC_ENGINEERING_PROJECTIONS
+        if include_vehicle_assignments:
+            projections += _STATIC_VEHICLE_ASSIGNMENT_PROJECTIONS
         # Writer approval digests bind canonical bytes, not an in-memory
         # record graph.  Emit exact sorted-key JSON in bounded row chunks,
         # retaining the one Static read transaction and all size/ID checks.
@@ -1191,6 +1226,11 @@ class IntegerSite:
                 raise ValueError("Static engineering attributes require exact schema-8 export scope")
             if engineering_present:
                 _verify_exact_table(db,"device_engineering_attributes",_DEVICE_ENGINEERING_DDL,"Static device engineering attributes")
+            assignments_present=db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='vehicle_device_address_assignments'").fetchone() is not None
+            if assignments_present != include_vehicle_assignments:
+                raise ValueError("Static vehicle assignments require exact schema-9 export scope")
+            if assignments_present:
+                _verify_vehicle_assignment_schema(db)
             for table_index, (table, columns, integer_ids) in enumerate(sorted(projections)):
                 if table_index:
                     append(b",")
@@ -2104,6 +2144,8 @@ def _build_integer_site(
                     connection.execute(_DEVICE_METADATA_DDL)
                 if "device_engineering_attributes" in snapshot.records:
                     connection.execute(_DEVICE_ENGINEERING_DDL)
+                if "vehicle_device_address_assignments" in snapshot.records:
+                    _create_vehicle_assignment_schema(connection)
                 if "organization_retirements" in snapshot.records:
                     _create_org_retirement_schema(connection)
                 if "unattended_plan_options" in snapshot.records:
@@ -2113,6 +2155,7 @@ def _build_integer_site(
                     + _STATIC_SITE_PROJECTIONS + _STATIC_COLLECTION_PROJECTIONS + _STATIC_METADATA_PROJECTIONS + _STATIC_ORG_RETIREMENT_PROJECTIONS
                     + _STATIC_UNATTENDED_PLAN_PROJECTIONS
                     + _STATIC_ENGINEERING_PROJECTIONS
+                    + _STATIC_VEHICLE_ASSIGNMENT_PROJECTIONS
                 )
                 for table, columns, _integer_ids in projections:
                     if table not in snapshot.records:

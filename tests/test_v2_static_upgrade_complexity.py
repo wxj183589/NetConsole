@@ -155,3 +155,61 @@ def test_schema8_upgrade_applies_existing_device_engineering_revision(tmp_path):
     exported=json.loads(site.export_static_snapshot())
     assert exported["schema"] == 8
     assert exported["records"]["device_engineering_attributes"] == after_value["records"]["device_engineering_attributes"]
+
+
+def test_schema9_adds_vehicle_assignment_table_without_inventing_old_bindings(tmp_path):
+    from netconsole.repositories.v2_integer_foundation import initialize_integer_site_from_snapshot
+
+    before_value=json.loads(synthetic_static_snapshot(2))
+    before=upgrade._canonical(before_value)
+    after_value=json.loads(before)
+    after_value["schema"]=9
+    after_value["records"]["devices"].append(
+        {"device_id":3,"name":"synthetic-mr","kind":"mr","org_id":1,"retired":False}
+    )
+    after_value["records"]["management_addresses"].append(
+        {"address_id":1,"device_id":3,"role":"PRIMARY","address":"192.0.2.3"}
+    )
+    after_value["records"]["vehicles"].append(
+        {"vehicle_id":1,"fleet_code":"Train-001","home_org_id":None}
+    )
+    after_value["records"]["vehicle_device_address_assignments"]=[
+        {"assignment_id":1,"vehicle_id":1,"device_id":3,"address_id":1,"role":"PRIMARY",
+         "effective_from":"2026-12-24T00:00:00.000Z","effective_until":None}
+    ]
+    after=upgrade._canonical(after_value)
+    package=upgrade.create_static_upgrade(before,after,site_id=1)
+    assert json.loads(package)["schema"]==9
+    root=tmp_path/"site"
+    root.mkdir()
+    site=initialize_integer_site_from_snapshot(root,1,before)
+    assert b"vehicle_device_address_assignments" not in site.export_static_snapshot()
+    result=upgrade.apply_static_upgrade(site,package,expected_base=sha256(before).hexdigest())
+    assert result["vehicle_device_address_assignments"]==1
+    exported=json.loads(site.export_static_snapshot())
+    assert exported["schema"]==9
+    assert exported["records"]["vehicle_device_address_assignments"]==after_value["records"]["vehicle_device_address_assignments"]
+
+
+def test_schema9_rejects_overlapping_vehicle_assignment_ranges():
+    from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
+
+    value=json.loads(synthetic_static_snapshot(2))
+    value["schema"]=9
+    value["records"]["devices"].append(
+        {"device_id":3,"name":"synthetic-mr","kind":"mr","org_id":1,"retired":False}
+    )
+    value["records"]["management_addresses"].append(
+        {"address_id":1,"device_id":3,"role":"PRIMARY","address":"192.0.2.3"}
+    )
+    value["records"]["vehicles"].append(
+        {"vehicle_id":1,"fleet_code":"Train-001","home_org_id":None}
+    )
+    value["records"]["vehicle_device_address_assignments"]=[
+        {"assignment_id":1,"vehicle_id":1,"device_id":3,"address_id":1,"role":"PRIMARY",
+         "effective_from":"2026-12-24T00:00:00.000Z","effective_until":"2026-12-25T00:00:00.000Z"},
+        {"assignment_id":2,"vehicle_id":1,"device_id":3,"address_id":1,"role":"PRIMARY",
+         "effective_from":"2026-12-24T12:00:00.000Z","effective_until":None},
+    ]
+    with pytest.raises(ValueError,match="effective intervals overlap"):
+        preflight_static_snapshot(upgrade._canonical(value),expected_site_id=1)

@@ -25,6 +25,7 @@ _DEVICE_METADATA_SCHEMA = 5
 _ORGANIZATION_RETIREMENT_SCHEMA = 6
 _UNATTENDED_PLAN_SCHEMA = 7
 _DEVICE_ENGINEERING_SCHEMA = 8
+_VEHICLE_ASSIGNMENT_SCHEMA = 9
 _TABLE_FIELDS = {
     "organizations": ("org_id", "parent_org_id", "kind", "name"),
     "devices": ("device_id", "name", "kind", "org_id", "retired"),
@@ -52,11 +53,13 @@ _UNATTENDED_PLAN_TABLE_FIELDS = {
     "unattended_plan_targets": ("operation","position","device_id","address_id"),
 }
 _DEVICE_ENGINEERING_TABLE_FIELDS = {"device_engineering_attributes": ("device_id","project_phase","debugging_status","work_scope_status","updated_at_ns")}
+_VEHICLE_ASSIGNMENT_TABLE_FIELDS = {"vehicle_device_address_assignments": ("assignment_id","vehicle_id","device_id","address_id","role","effective_from","effective_until")}
 _TABLE_ID_FIELD = {
     "organization_retirements": "org_id",
     "unattended_plan_options": "site_id",
     "device_metadata": "device_id",
     "device_engineering_attributes": "device_id",
+    "vehicle_device_address_assignments": "assignment_id",
     "organizations": "org_id",
     "devices": "device_id",
     "management_addresses": "address_id",
@@ -205,6 +208,32 @@ def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
             "work_scope_status": _enum(row["work_scope_status"],{"included","excluded"},"device_engineering_attributes.work_scope_status"),
             "updated_at_ns": _id(row["updated_at_ns"],"device_engineering_attributes.updated_at_ns"),
         }
+    if table == "vehicle_device_address_assignments":
+        from datetime import datetime
+        def timestamp(value, label):
+            if type(value) is not str or len(value) != 24 or not value.endswith("Z"):
+                raise ValueError(f"invalid {label}")
+            try:
+                parsed = datetime.fromisoformat(value[:-1] + "+00:00")
+            except ValueError as exc:
+                raise ValueError(f"invalid {label}") from exc
+            if parsed.isoformat(timespec="milliseconds") != value[:-1] + "+00:00":
+                raise ValueError(f"invalid {label}")
+            return value
+        start = timestamp(row["effective_from"], "vehicle assignment start")
+        end = None if row["effective_until"] is None else timestamp(row["effective_until"], "vehicle assignment end")
+        if end is not None and end <= start:
+            raise ValueError("vehicle assignment interval must be non-empty")
+        role = row["role"]
+        if role not in _ADDRESS_ROLES:
+            raise ValueError("invalid vehicle assignment address role")
+        return {
+            "assignment_id": _id(row["assignment_id"], "vehicle assignment id"),
+            "vehicle_id": _id(row["vehicle_id"], "vehicle assignment vehicle id"),
+            "device_id": _id(row["device_id"], "vehicle assignment device id"),
+            "address_id": _id(row["address_id"], "vehicle assignment address id"),
+            "role": role, "effective_from": start, "effective_until": end,
+        }
     if table == "management_addresses":
         address = _text(row["address"], "management_addresses.address", 45)
         # Match the registrar's storage form without rewriting an incoming canonical snapshot.
@@ -259,7 +288,8 @@ def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
 
 
 def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[dict[str, object], ...]]:
-    engineering_schema = schema == _DEVICE_ENGINEERING_SCHEMA
+    engineering_schema = schema == _DEVICE_ENGINEERING_SCHEMA or schema == _VEHICLE_ASSIGNMENT_SCHEMA and "device_engineering_attributes" in records
+    assignment_schema = schema == _VEHICLE_ASSIGNMENT_SCHEMA
     tables = dict(_TABLE_FIELDS)
     if engineering_schema:
         if not set(_DEVICE_ENGINEERING_TABLE_FIELDS).issubset(records):
@@ -284,16 +314,18 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
     # Schema 7 adds an independent optional extension to complete schema 4.
     # Older schema 5/6 feature sets stay exact; a schema-7 producer preserves
     # previously installed metadata/retirement tables without inventing them.
-    if schema in (_DEVICE_METADATA_SCHEMA,_ORGANIZATION_RETIREMENT_SCHEMA) or schema==_UNATTENDED_PLAN_SCHEMA and "device_metadata" in records:
+    if schema in (_DEVICE_METADATA_SCHEMA,_ORGANIZATION_RETIREMENT_SCHEMA) or schema in (_UNATTENDED_PLAN_SCHEMA,_VEHICLE_ASSIGNMENT_SCHEMA) and "device_metadata" in records:
         tables.update(_DEVICE_METADATA_TABLE_FIELDS)
-    if schema==_ORGANIZATION_RETIREMENT_SCHEMA or schema==_UNATTENDED_PLAN_SCHEMA and "organization_retirements" in records:
+    if schema==_ORGANIZATION_RETIREMENT_SCHEMA or schema in (_UNATTENDED_PLAN_SCHEMA,_VEHICLE_ASSIGNMENT_SCHEMA) and "organization_retirements" in records:
         if "device_metadata" not in tables:
             raise ValueError("organization retirement requires device metadata schema")
         tables.update(_ORG_RETIREMENT_TABLE_FIELDS)
-    if schema==_UNATTENDED_PLAN_SCHEMA:
+    if schema==_UNATTENDED_PLAN_SCHEMA or assignment_schema and "unattended_plan_options" in records:
         tables.update(_UNATTENDED_PLAN_TABLE_FIELDS)
     if engineering_schema:
         tables.update(_DEVICE_ENGINEERING_TABLE_FIELDS)
+    if assignment_schema:
+        tables.update(_VEHICLE_ASSIGNMENT_TABLE_FIELDS)
     if set(records) != set(tables):
         raise ValueError("Static snapshot must contain exactly the tables approved for its version")
     parsed: dict[str, tuple[dict[str, object], ...]] = {}
@@ -471,6 +503,32 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], s
             # an implicit reassignment or a reason to discard a saved target.
             validate_unattended_plan(plan)
 
+    if "vehicle_device_address_assignments" in records:
+        vehicles = {row["vehicle_id"] for row in records.get("vehicles", ())}
+        addresses = {row["address_id"]: row for row in records["management_addresses"]}
+        assignments = records["vehicle_device_address_assignments"]
+        previous_by_id = 0
+        for assignment in assignments:
+            address = addresses.get(assignment["address_id"])
+            if (assignment["assignment_id"] <= previous_by_id or assignment["vehicle_id"] not in vehicles
+                    or address is None or address["device_id"] != assignment["device_id"]
+                    or address["role"] != assignment["role"] or devices[assignment["device_id"]]["kind"] != "mr"):
+                raise ValueError("vehicle assignment must reference an exact V2 MR address and vehicle")
+            previous_by_id = assignment["assignment_id"]
+        ranges = sorted(assignments, key=lambda row: (row["device_id"], row["address_id"], row["role"], row["effective_from"]))
+        active_key = None
+        latest_end = None
+        for assignment in ranges:
+            key = (assignment["device_id"],assignment["address_id"],assignment["role"])
+            start = assignment["effective_from"]
+            end = assignment["effective_until"] or "9999-12-31T23:59:59.999Z"
+            if key == active_key and start < latest_end:
+                raise ValueError("vehicle assignment effective intervals overlap")
+            if key != active_key:
+                active_key, latest_end = key, end
+            elif end > latest_end:
+                latest_end = end
+
 
 def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSnapshotPreflight:
     """Parse and validate one canonical producer payload without side effects."""
@@ -492,7 +550,7 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
     root = _keys(body, {"kind", "schema", "site_id", "records"}, "Static snapshot")
     if (
         root["kind"] != _KIND or type(root["schema"]) is not int
-        or root["schema"] not in (_SCHEMA, _RAIL_SCHEMA, _SITE_PROFILE_SCHEMA, _COLLECTION_SCHEMA, _DEVICE_METADATA_SCHEMA, _ORGANIZATION_RETIREMENT_SCHEMA, _UNATTENDED_PLAN_SCHEMA, _DEVICE_ENGINEERING_SCHEMA)
+        or root["schema"] not in (_SCHEMA, _RAIL_SCHEMA, _SITE_PROFILE_SCHEMA, _COLLECTION_SCHEMA, _DEVICE_METADATA_SCHEMA, _ORGANIZATION_RETIREMENT_SCHEMA, _UNATTENDED_PLAN_SCHEMA, _DEVICE_ENGINEERING_SCHEMA, _VEHICLE_ASSIGNMENT_SCHEMA)
     ):
         raise ValueError("unrecognized Static snapshot contract")
     site_id = _id(root["site_id"], "site_id")

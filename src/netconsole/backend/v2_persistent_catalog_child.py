@@ -384,6 +384,9 @@ def _machine_resources(site: PersistentIntegerSite) -> list[dict[str, object]]:
                     ("vendor","model","serial","source","updated_at_ns"),row[1:-1],strict=True)))
         if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_engineering_attributes'").fetchone():
             _verify_exact_table(db,"device_engineering_attributes",_DEVICE_ENGINEERING_DDL,"Static device engineering attributes")
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='vehicle_device_address_assignments'").fetchone():
+            from netconsole.repositories.v2_integer_foundation import _verify_vehicle_assignment_schema
+            _verify_vehicle_assignment_schema(db)
             raise UnsupportedStaticMetadataTransfer("machine resource delta cannot represent device engineering attributes; use full Static snapshot")
         devices = db.execute(
             "SELECT device_id,name,kind,org_id,retired FROM devices WHERE retired=0 ORDER BY device_id",

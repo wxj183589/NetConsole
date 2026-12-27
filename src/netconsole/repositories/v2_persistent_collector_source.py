@@ -72,6 +72,8 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
     elif domain=="static":
         optional={"device_metadata":_DEVICE_METADATA_DDL,"organization_retirements":_ORGANIZATION_RETIREMENT_DDL,
                   "device_engineering_attributes":_DEVICE_ENGINEERING_DDL}
+        from netconsole.repositories.v2_integer_foundation import _VEHICLE_DEVICE_ADDRESS_ASSIGNMENTS_DDL
+        optional["vehicle_device_address_assignments"]=_VEHICLE_DEVICE_ADDRESS_ASSIGNMENTS_DDL
     expected = _expected_tables(domain)
     if domain == "static":
         # Schema 7 operator plan is a paired, exact and independently
