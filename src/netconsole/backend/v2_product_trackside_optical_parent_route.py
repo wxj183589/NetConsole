@@ -84,9 +84,29 @@ def _children(scope: FrozenStaticScopeSnapshot, *, ap_name: str | None, allowed:
         needle = ap_name.translate(_SQLITE_LOWER)
         fit_targets = [t for t in fit_targets if needle in t.name.translate(_SQLITE_LOWER)]
     result: list[dict[str, object]] = []
+    rejected_switches = [
+        {
+            "device_id": int(target.device_id),
+            "name": target.name,
+            "address_state": (
+                "missing_address"
+                if target.address_state == "missing"
+                else "ambiguous_address"
+            ),
+        }
+        for target in switches
+        if target.address_state != "ready" or len(target.addresses) != 1
+    ]
+    if rejected_switches:
+        raise HTTPException(
+            422,
+            detail={
+                "code": "SWITCH_OPTICAL_SCOPE_INCOMPLETE",
+                "message": "整站范围内有交换机缺少唯一的所选管理地址，未创建采集任务",
+                "details": {"switches": rejected_switches},
+            },
+        )
     for target in switches:
-        if len(target.addresses) != 1:
-            continue
         address = target.addresses[0]
         result.append({"child_kind": TracksideOpticalChildKind.SWITCH_PORT_INVENTORY.value, "scope_target_id": int(target.device_id), "target_id": int(target.device_id), "resource_id": None, "address_id": int(address.address_id), "address_role": address.role})
         result.append({"child_kind": TracksideOpticalChildKind.SWITCH_LLDP.value, "scope_target_id": int(target.device_id), "target_id": int(target.device_id), "resource_id": None, "address_id": int(address.address_id), "address_role": address.role})

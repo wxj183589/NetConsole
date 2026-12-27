@@ -68,6 +68,7 @@ def test_optical_parent_scope_over_journal_bound_returns_client_error():
         SimpleNamespace(
             kind="switch", device_id=device_id, organization_id=None,
             addresses=(SimpleNamespace(address_id=device_id, role="PRIMARY", address=f"10.0.{device_id // 250}.{device_id % 250 + 1}"),),
+            address_state="ready", name=f"SW-{device_id}",
         )
         for device_id in range(1, 5002)
     )
@@ -80,6 +81,56 @@ def test_optical_parent_scope_over_journal_bound_returns_client_error():
 
     assert failure.value.status_code == 422
     assert failure.value.detail["code"] == "FIT_AP_OPTICAL_SCOPE_TOO_LARGE"
+
+
+@pytest.mark.parametrize(
+    ("address_state", "addresses", "expected_state"),
+    [("missing", (), "missing_address"), ("ambiguous", ("a", "b"), "ambiguous_address")],
+)
+def test_whole_site_scope_rejects_switches_without_one_selected_address(
+    address_state, addresses, expected_state,
+):
+    target = SimpleNamespace(
+        kind="switch", device_id="42", name="SW-42", organization_id=None,
+        addresses=tuple(
+            SimpleNamespace(address_id=str(index + 1), role="PRIMARY", address=f"192.0.2.{index + 10}")
+            for index, _address in enumerate(addresses)
+        ),
+        address_state=address_state,
+    )
+
+    with pytest.raises(HTTPException) as failure:
+        _children(
+            SimpleNamespace(targets=(target,)), ap_name=None, allowed=None,
+            ac_addresses={}, preview_fingerprint=None,
+        )
+
+    assert failure.value.status_code == 422
+    assert failure.value.detail["code"] == "SWITCH_OPTICAL_SCOPE_INCOMPLETE"
+    assert failure.value.detail["details"]["switches"] == [
+        {"device_id": 42, "name": "SW-42", "address_state": expected_state}
+    ]
+
+
+def test_start_rejects_missing_switch_address_without_creating_parent(route_runtime, monkeypatch):
+    site, runtime = route_runtime
+    switch_id = site.register_device("SW-2", kind="switch")
+    client = _client(site, runtime, monkeypatch)
+    base = "/api/v2/integer/catalog/fit-ap-optical/parent"
+    scope = f"site_id={site.site_id}&requested_launch_id={'a' * 32}"
+    response = client.post(
+        f"{base}/start?{scope}",
+        headers={"Idempotency-Key": "523456789abc123456789abc12345678"},
+        json={"organization_id": None, "include_descendants": True, "ap_name": None, "role": "PRIMARY"},
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "SWITCH_OPTICAL_SCOPE_INCOMPLETE"
+    assert response.json()["detail"]["details"]["switches"] == [
+        {"device_id": switch_id, "name": "SW-2", "address_state": "missing_address"}
+    ]
+    current = client.get(f"{base}/current?{scope}").json()
+    assert current["status"] == "idle" and current["items"] == []
 
 
 def test_real_http_start_current_status_stop_and_idempotent_replay(route_runtime, monkeypatch):
