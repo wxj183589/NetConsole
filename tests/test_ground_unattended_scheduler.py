@@ -171,6 +171,36 @@ def test_supervisor_keeps_scheduler_alive_when_startup_recovery_fails() -> None:
     }]
 
 
+def test_supervisor_recovers_starting_run_before_regular_tick_work() -> None:
+    calls: list[str] = []
+    supervisor = object.__new__(GroundUnattendedSupervisor)
+    supervisor._collect_config_checks = lambda: calls.append("config")
+    supervisor._handle_archive_deletes = lambda: calls.append("archive_deletes")
+    supervisor.task_scheduler = SimpleNamespace(
+        run_once=lambda _queue: None,
+    )
+    supervisor._handle_commands = lambda: calls.append("commands")
+    supervisor.repository = SimpleNamespace(
+        get_profile=lambda: object(),
+        get_active_run=lambda: {"run_id": "run-a", "state": "STARTING"},
+    )
+    supervisor._now = lambda: object()
+    supervisor._schedule_arp_poll = lambda *_args: calls.append("arp_poll")
+    supervisor._retry_syslog_batch_recovery_if_due = lambda: calls.append("syslog_recovery")
+    supervisor._recover_on_start = lambda: calls.append("startup_recovery")
+
+    supervisor._tick()
+
+    assert calls == [
+        "config",
+        "archive_deletes",
+        "commands",
+        "arp_poll",
+        "syslog_recovery",
+        "startup_recovery",
+    ]
+
+
 def test_incomplete_operation_recovery_retries_after_transient_storage_errors(
     monkeypatch,
 ) -> None:
