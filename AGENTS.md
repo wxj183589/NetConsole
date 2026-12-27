@@ -24,7 +24,7 @@
 
 - 遵循 [Workspace 布局](docs/development/workspace-layout.md)与[仓库布局](docs/development/repository-layout.md)。创建任务目录或安排测试与构建输出时，按适用范围使用 `python -m scripts.check_workspace_layout`，优先复用现有目录与工具。临时报告、缓存和测试数据存放于对应 Workspace 目录，勿放在仓库根。
 - 明确区分 Production、长期真实开发数据与 Test/Fixture。真实数据根独立于程序安装目录，发布制品存入 Workspace 的 `release/<version>` 并保留已有制品。未经明确授权，禁止覆盖、重建、复制或清理 Production 和长期真实开发数据，也不得将它们用于自动化测试。自动化使用 `RuntimeMode.TEST` 与隔离 fixture。
-- 新源码和资源放入现有规范目录，不新增未经授权的顶层目录。源码及资源定位不得依赖 `Path.cwd()`。按任务范围提交相关源码、必要测试或文档。`.gitignore` 覆盖的生成物继续按对应目录管理。凭据、密钥、真实数据、运行数据库、日志、抓包和临时导出禁止提交。
+- 新源码和资源放入现有规范目录，不新增未经授权的顶层目录。源码及资源定位不得依赖 `Path.cwd()`。按任务范围提交相关源码、必要测试或文档。保持 `.gitignore` 与项目生成物布局一致，不忽略源码、fixture 或必要验收证据。凭据、密钥、真实数据、运行数据库、日志、抓包和临时导出禁止提交。
 
 ## 验证与文档
 
