@@ -530,7 +530,7 @@ def test_runtime_optical_mounted_catalog_shared_scheduler_and_exact_task_evidenc
         assert report.status_code==200,report.text[:100]
         workbook=load_workbook(BytesIO(report.content),read_only=True)
         rows=list(workbook["轨旁AP业务"].values)
-        assert len(rows)==2 and rows[1][9]==-7.55
+        assert len(rows)==2 and rows[1][10]==-7.55
         evidence=list(workbook["观测证据"].values)
         assert evidence[1][1]==str(f.ap) and evidence[1][7]==selected["ap_optical_observed_at_ns"]
         workbook.close()
@@ -1696,7 +1696,7 @@ def test_native_optical_cold_current_refuses_unconfirmed_projection(ordinary,mon
         assert trackside(client,launch_id,fit_ap_id=peer_ap)["ap_optical_state"]=="unavailable"
         assert trackside(client,launch_id,fit_ap_id=peer_ap,optical_state="observed") is None
         rows,evidence=workbook_rows(client,launch_id,mode="selected",selected_ids=str(f.ap))
-        assert len(rows)==len(evidence)==1 and rows[0][7]==switch_rx and rows[0][9] is None
+        assert len(rows)==len(evidence)==1 and rows[0][7]==switch_rx and rows[0][10] is None
         assert evidence[0][4:9]==("reported_ip_match","unavailable","100",None,port_time)
         assert workbook_rows(client,launch_id,mode="filtered",ap_name=row["ap_name"],optical_state="observed")==([],[])
 
@@ -1736,7 +1736,7 @@ def test_native_optical_cold_current_refuses_unconfirmed_projection(ordinary,mon
             with TestClient(app_for(unconfigured,new_owner(unconfigured),scheduler)) as cold_client:
                 assert trackside(cold_client,unconfigured.launch_id)["ap_rx_power"]==-7.55
                 rows,evidence=workbook_rows(cold_client,unconfigured.launch_id,mode="selected",selected_ids=str(f.ap))
-                assert rows[0][9]==-7.55 and evidence[0][5]=="observed"
+                assert rows[0][10]==-7.55 and evidence[0][5]=="observed"
                 with closing(site._open("dynamic",writable=True)) as db,db:
                     db.execute("UPDATE fit_ap_optical_current SET rx_dbm=-2 WHERE fit_ap_id=?",(f.ap,))
                 try:
