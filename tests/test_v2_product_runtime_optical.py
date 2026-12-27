@@ -906,6 +906,13 @@ def test_optical_unconfirmed_transport_fences_exact_ap_and_parent_ac_in_shared_s
             else:
                 recovered_proof=f.coordinator.read_collection_evidence(task_id)
                 assert recovered_proof.task.state=="FAILED" and recovered_proof.payload==original_raw
+                retained = f.coordinator._prepared.copy()
+                f.coordinator._prepared.clear()
+                child = f.coordinator.read_parent_child(task_id, indexed.session_id)
+                f.coordinator._prepared.update(retained)
+                assert child.outcome == "FAILED" and child.fact_count is None
+                assert child.raw_receipt_sha256 == indexed.raw_receipt_sha256
+                assert {item["kind"] for item in child.receipt_refs} == {"raw_payload", "raw_receipt"}
             with f.runtime.hold_site() as (native,_,__):
                 if recover=="no-raw":
                     item=read_collection_history_task(native,task_id)
