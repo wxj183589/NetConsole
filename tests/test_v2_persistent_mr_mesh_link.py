@@ -644,6 +644,55 @@ def formal_mr_owner(native_mr, monkeypatch, tmp_path):
     return site, slot, raw, receipt_file, events, record, host, bind
 
 
+@pytest.mark.parametrize("native_mr", ["MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"], indirect=True)
+@pytest.mark.parametrize("initial_state", ["ADMITTED", "DISPATCH_CLAIMED", "RUNNING"])
+def test_new_runtime_cancels_only_exact_mr_mesh_admissions_before_dispatch(native_mr, initial_state):
+    from netconsole.backend.v2_product_runtime_mr_mesh_recovery import recover_prior_mr_mesh_pre_dispatch_tasks
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task, read_collection_task
+
+    site, slot, raw, receipt_file, _events, _record, *_rest = native_mr
+    with closing(site._open("tasks", writable=True)) as db, db:
+        db.execute("UPDATE tasks SET state=? WHERE task_id=?", (initial_state, slot.task_id))
+
+    identity = SimpleNamespace(
+        source_id=slot.target.source.source_id, generation_id=slot.target.source.generation_id,
+    )
+
+    class Runtime:
+        @contextmanager
+        def hold_site(self, *, exclusive=False):
+            assert exclusive
+            view = _ReadOnlySite(site.directory, site.site_id, Event())
+            try:
+                yield view, None, None
+            finally:
+                view.closed.set()
+
+        @contextmanager
+        def hold_local_source(self, _site):
+            yield identity
+
+    recovered, unconfirmed = recover_prior_mr_mesh_pre_dispatch_tasks(Runtime())
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    try:
+        task = read_collection_task(view, slot.task_id)
+        history = read_collection_history_task(view, slot.task_id)
+    finally:
+        view.closed.set()
+
+    if initial_state == "ADMITTED":
+        assert (recovered, unconfirmed) == (1, 0)
+        assert task is not None and task.state == task.outcome == "CANCELLED"
+        assert history is not None and history.outcome == "CANCELLED"
+        assert history.raw_receipt_sha256 is history.raw_file_id is history.receipt_file_id is history.raw_locator is None
+    else:
+        assert (recovered, unconfirmed) == (0, 0)
+        assert task is not None and task.state == initial_state
+        assert history is None
+    assert raw.exists() and receipt_file.exists()
+    assert raw.read_bytes() == receipt_file.read_bytes() == b""
+
+
 def test_formal_mr_owner_route_exact_scope_durable_completion_and_no_replay(formal_mr_owner, finite_catalog_scheduler):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
