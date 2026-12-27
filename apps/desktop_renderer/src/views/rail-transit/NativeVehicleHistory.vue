@@ -99,6 +99,8 @@ onBeforeUnmount(() => { generation++; abort() })
       <el-select v-model="kind" aria-label="History Facts 类型">
         <el-option label="Quick Ping" value="QUICK_PING" />
         <el-option label="Heartbeat" value="HEARTBEAT" />
+        <el-option label="MR Mesh-Link" value="MR_MESH_LINK" />
+        <el-option label="MR 主链路切换记录" value="MR_MESH_SWITCH_HISTORY" />
       </el-select>
       <el-date-picker v-model="range" type="datetimerange"
         range-separator="至" start-placeholder="接收时间起点" end-placeholder="接收时间终点" />
@@ -112,7 +114,8 @@ onBeforeUnmount(() => { generation++; abort() })
       <el-table-column prop="received_at" label="接收时间" min-width="190" />
       <el-table-column label="车辆归属" min-width="130"><template #default="{ row }">{{ locationLabel(row) }}</template></el-table-column>
       <el-table-column prop="fact.outcome" label="结果" width="110" />
-      <el-table-column prop="fact.rtt_ms" label="RTT ms" width="100" />
+      <el-table-column v-if="kind === 'QUICK_PING' || kind === 'HEARTBEAT'" prop="fact.rtt_ms" label="RTT ms" width="100" />
+      <el-table-column v-else label="MR 观测" min-width="300"><template #default="{ row }">{{ JSON.stringify(row.fact.observations) }}</template></el-table-column>
       <el-table-column prop="fact.task_id" label="Source Task" width="145" />
       <el-table-column prop="raw_ref.receipt_sha256" label="Raw receipt SHA-256" min-width="300" />
     </el-table>

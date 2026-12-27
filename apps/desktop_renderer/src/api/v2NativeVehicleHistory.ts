@@ -1,8 +1,22 @@
 import { apiRequest } from './client'
 import type { IntegerWireId } from './v2IntegerCatalog'
 
-export type NativeVehicleHistoryKind = 'QUICK_PING' | 'HEARTBEAT'
-export interface NativeVehicleHistoryCursor { received_utc: string; collection_id: IntegerWireId; sequence: IntegerWireId | 0 }
+export type NativeVehicleHistoryKind = 'QUICK_PING' | 'HEARTBEAT' | 'MR_MESH_LINK' | 'MR_MESH_SWITCH_HISTORY'
+export type NativeVehicleHistoryCursor =
+  | { received_utc: string; collection_id: IntegerWireId; sequence: IntegerWireId | 0 }
+  | { received_ns: string; task_id: IntegerWireId }
+export type NativeVehicleHistoryFact =
+  | {
+      kind: 'QUICK_PING' | 'HEARTBEAT'; outcome: 'REPLY' | 'NO_REPLY'; rtt_ms: number | null
+      receipt_sha256: string; origin: string; task_id: IntegerWireId; capture_launch_id?: string
+      session_id?: IntegerWireId; run_id?: IntegerWireId; sequence: IntegerWireId | 0
+    }
+  | {
+      kind: 'MR_MESH_LINK' | 'MR_MESH_SWITCH_HISTORY'; outcome: 'OBSERVED' | 'RAW_ONLY'
+      receipt_sha256: string; origin: string; observation_semantics: string; task_id: IntegerWireId
+      session_id: IntegerWireId; source_id: IntegerWireId; generation_id: IntegerWireId
+      observations: Record<string, unknown>[]
+    }
 export interface NativeVehicleHistoryItem {
   received_at: string
   received_utc: string
@@ -17,25 +31,15 @@ export interface NativeVehicleHistoryItem {
     fleet_code: string | null
     assignment_ids: IntegerWireId[]
   }
-  fact: {
-    kind: NativeVehicleHistoryKind
-    outcome: 'REPLY' | 'NO_REPLY'
-    rtt_ms: number | null
-    receipt_sha256: string
-    origin: string
-    task_id: IntegerWireId
-    capture_launch_id?: string
-    session_id?: IntegerWireId
-    run_id?: IntegerWireId
-    sequence: IntegerWireId | 0
-  }
+  fact: NativeVehicleHistoryFact
   raw_ref: {
     kind: NativeVehicleHistoryKind
     task_id: IntegerWireId
     collection_id: IntegerWireId
-    sequence: IntegerWireId | 0
+    sequence?: IntegerWireId | 0
     receipt_sha256: string
     capture_launch_id?: string
+    raw_locator?: string
   }
 }
 export interface NativeVehicleHistoryPage {
@@ -74,19 +78,27 @@ function isSequence(kind: NativeVehicleHistoryKind, value: unknown): value is In
 function isItem(value: unknown, kind: NativeVehicleHistoryKind): value is NativeVehicleHistoryItem {
   if (!value || typeof value !== 'object') return false
   const item = value as NativeVehicleHistoryItem
-  return typeof item.received_at === 'string' && typeof item.received_utc === 'string'
+  const common = typeof item.received_at === 'string' && typeof item.received_utc === 'string'
     && isId(item.source_id) && isId(item.generation_id) && isId(item.device_id) && isId(item.address_id)
     && (item.role === 'PRIMARY' || item.role === 'BACKUP')
     && !!item.vehicle_location && ['MATCHED', 'UNASSIGNED', 'AMBIGUOUS'].includes(item.vehicle_location.status)
     && (item.vehicle_location.vehicle_id === null || isId(item.vehicle_location.vehicle_id))
     && Array.isArray(item.vehicle_location.assignment_ids) && item.vehicle_location.assignment_ids.every(isId)
-    && !!item.fact && item.fact.kind === kind && (item.fact.outcome === 'REPLY' || item.fact.outcome === 'NO_REPLY')
+    && !!item.fact && item.fact.kind === kind && !!item.raw_ref && item.raw_ref.kind === kind
+    && isId(item.raw_ref.task_id) && isId(item.raw_ref.collection_id)
+    && /^[a-f0-9]{64}$/.test(item.fact.receipt_sha256) && item.raw_ref.receipt_sha256 === item.fact.receipt_sha256
+  if (!common) return false
+  if (kind === 'MR_MESH_LINK' || kind === 'MR_MESH_SWITCH_HISTORY') {
+    return (item.fact.outcome === 'OBSERVED' || item.fact.outcome === 'RAW_ONLY')
+      && typeof item.fact.origin === 'string' && typeof item.fact.observation_semantics === 'string'
+      && isId(item.fact.task_id) && isId(item.fact.session_id) && isId(item.fact.source_id)
+      && isId(item.fact.generation_id) && Array.isArray(item.fact.observations)
+      && typeof item.raw_ref.raw_locator === 'string'
+  }
+  return (item.fact.outcome === 'REPLY' || item.fact.outcome === 'NO_REPLY')
     && (item.fact.rtt_ms === null || typeof item.fact.rtt_ms === 'number' && Number.isFinite(item.fact.rtt_ms))
-    && /^[a-f0-9]{64}$/.test(item.fact.receipt_sha256) && typeof item.fact.origin === 'string'
-    && isId(item.fact.task_id) && isSequence(kind, item.fact.sequence)
-    && !!item.raw_ref && item.raw_ref.kind === kind && isId(item.raw_ref.task_id)
-    && isId(item.raw_ref.collection_id) && isSequence(kind, item.raw_ref.sequence)
-    && item.raw_ref.receipt_sha256 === item.fact.receipt_sha256
+    && typeof item.fact.origin === 'string' && isId(item.fact.task_id) && isSequence(kind, item.fact.sequence)
+    && isSequence(kind, item.raw_ref.sequence)
     && (kind !== 'QUICK_PING' || item.fact.capture_launch_id === item.raw_ref.capture_launch_id)
 }
 
@@ -97,9 +109,14 @@ export async function getNativeVehicleHistory(query: NativeVehicleHistoryQuery, 
     received_before: query.receivedBefore, limit: String(query.limit ?? 32),
   })
   if (query.cursor) {
-    params.set('after_received_utc', query.cursor.received_utc)
-    params.set('after_collection_id', String(query.cursor.collection_id))
-    params.set('after_sequence', String(query.cursor.sequence))
+    if ('received_ns' in query.cursor) {
+      params.set('after_received_ns', query.cursor.received_ns)
+      params.set('after_task_id', String(query.cursor.task_id))
+    } else {
+      params.set('after_received_utc', query.cursor.received_utc)
+      params.set('after_collection_id', String(query.cursor.collection_id))
+      params.set('after_sequence', String(query.cursor.sequence))
+    }
   }
   const page = await apiRequest<NativeVehicleHistoryPage>(
     '/api/v2/integer/history-index/vehicle-assignment?' + params,
@@ -111,8 +128,12 @@ export async function getNativeVehicleHistory(query: NativeVehicleHistoryQuery, 
     || typeof page.has_more !== 'boolean' || (page.has_more !== !!page.next_cursor)
     || page.items.some((item) => !isItem(item, query.kind)
       || item.vehicle_location.status === 'AMBIGUOUS' && item.vehicle_location.vehicle_id !== null)
-    || page.next_cursor !== null && (!page.next_cursor || typeof page.next_cursor.received_utc !== 'string'
-      || !isId(page.next_cursor.collection_id) || !isSequence(query.kind, page.next_cursor.sequence))) {
+    || page.next_cursor !== null && (('received_ns' in page.next_cursor)
+      ? (query.kind !== 'MR_MESH_LINK' && query.kind !== 'MR_MESH_SWITCH_HISTORY')
+        || !/^[1-9][0-9]{0,19}$/.test(page.next_cursor.received_ns) || !isId(page.next_cursor.task_id)
+      : (query.kind === 'MR_MESH_LINK' || query.kind === 'MR_MESH_SWITCH_HISTORY')
+        || typeof page.next_cursor.received_utc !== 'string'
+        || !isId(page.next_cursor.collection_id) || !isSequence(query.kind, page.next_cursor.sequence))) {
     throw new Error('Native vehicle History response identity or shape is invalid')
   }
   return page
