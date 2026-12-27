@@ -308,8 +308,8 @@ def read_native_fit_ap_optical_history(site, root, *, fit_ap_id, address_id, rol
     for item in scanned[:limit]:
         if item.outcome!="OBSERVED" or item.raw_locator is None or not item.raw_locator.startswith("fit_ap_optical/"):
             continue
-        if item.role!=role or type(item.fact_count) is not int or not 1<=item.fact_count<=128:
-            raise PermissionError("native optical History role/count differs")
+        if item.role not in ("PRIMARY", "BACKUP") or type(item.fact_count) is not int or not 1<=item.fact_count<=128:
+            raise PermissionError("native optical History captured role/count differs")
         locator=item.raw_locator
         found=re.fullmatch(r"fit_ap_optical/session-([1-9][0-9]{0,18})/([1-9][0-9]{0,18})\.raw",locator)
         if found is None or int(found.group(1))!=item.session_id:
@@ -348,7 +348,7 @@ def read_native_fit_ap_optical_history(site, root, *, fit_ap_id, address_id, rol
                 raise ValueError("native optical History receipt invalid") from exc
             if ((request.site_id,request.fit_ap_id,request.address_id,request.role,
                  request.target.source_id,request.target.generation_id,capture.session_id,capture.sequence)
-                !=(site.site_id,fit_ap_id,address_id,role,item.source_id,item.generation_id,item.session_id,int(found.group(2)))
+                !=(site.site_id,fit_ap_id,address_id,item.role,item.source_id,item.generation_id,item.session_id,int(found.group(2)))
                 or receipt!=_fit_ap_optical_receipt(capture,address,payload,stamp)):
                 raise PermissionError("native optical History original receipt scope differs")
             # History checks original stable source bindings, never today's AC parent.
@@ -363,7 +363,7 @@ def read_native_fit_ap_optical_history(site, root, *, fit_ap_id, address_id, rol
                 raise ValueError("native optical History observed count differs")
             results.append({"task_id":encode_id(item.task_id),"source_id":encode_id(item.source_id),
                 "generation_id":encode_id(item.generation_id),"captured_at_ns":str(stamp),
-                "completed_at_ns":str(item.observed_at_ns),"role":role,"address":address,
+                "completed_at_ns":str(item.observed_at_ns),"role":item.role,"address":address,
                 "raw_receipt_sha256":item.raw_receipt_sha256,
                 "observations":[{"interface":row["optical_interface_normalized"],"rx_dbm":_power(row["rx_power"]),
                                  "tx_dbm":_power(row["tx_power"])} for row in rows]})

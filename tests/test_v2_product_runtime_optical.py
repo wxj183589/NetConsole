@@ -1426,6 +1426,9 @@ def test_local_optical_history_reopens_original_values_and_exact_receipt_without
             current=client.get(target,params=base,headers=headers).json()
             assert current["items"][0]["rx_dbm"]==-11.11
             with closing(f.site._open("static", writable=True)) as db, db:
+                db.execute("UPDATE management_addresses SET address='192.0.2.99' WHERE device_id=? AND role='PRIMARY'",
+                           (f.ap,))
+                db.execute("UPDATE management_addresses SET role='PRIMARY' WHERE address_id=?", (f.backup,))
                 db.execute("UPDATE devices SET retired=1 WHERE device_id=?", (f.ap,))
     calls=list(f.calls)
     launch="c"*32
@@ -1442,7 +1445,6 @@ def test_local_optical_history_reopens_original_values_and_exact_receipt_without
         with TestClient(app) as client:
             path=target+"/local-history"
             assert client.get(path,params=params).status_code==401
-            before_db={p.name:p.read_bytes() for p in f.site.directory.glob("*.sqlite3")}
             first=client.get(path,params=params,headers=headers)
             assert first.status_code==200,first.text
             a=first.json()
@@ -1454,6 +1456,14 @@ def test_local_optical_history_reopens_original_values_and_exact_receipt_without
             mark=a["next_cursor"]
             b=client.get(path,params=params|{"cursor_ns":mark["observed_at_ns"],"cursor_task":str(mark["task_id"])},headers=headers).json()
             assert b["items"][0]["observations"][0]["rx_dbm"]==-11.11 and b["next_cursor"] is None
+            with closing(f.site._open("history",writable=True)) as db,db:
+                db.execute("UPDATE collection_history_index SET role='PRIMARY' WHERE task_id=?",(tasks[0],))
+            try:
+                assert client.get(path,params=params,headers=headers).status_code==503
+            finally:
+                with closing(f.site._open("history",writable=True)) as db,db:
+                    db.execute("UPDATE collection_history_index SET role='BACKUP' WHERE task_id=?",(tasks[0],))
+            before_db={p.name:p.read_bytes() for p in f.site.directory.glob("*.sqlite3")}
             assert client.get(path,params=params|{"address_id":str(f.other_address)},headers=headers).status_code==503
             assert before_db=={p.name:p.read_bytes() for p in f.site.directory.glob("*.sqlite3")}
             from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
