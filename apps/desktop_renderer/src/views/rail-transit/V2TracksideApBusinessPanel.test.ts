@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
-import type { TracksideApBusinessPage, TracksideApBusinessRow } from '../../api/v2TracksideApScope'
+import { TRACKSIDE_AP_COLUMNS, type TracksideApBusinessPage, type TracksideApBusinessRow } from '../../api/v2TracksideApScope'
 
 const mocks = vi.hoisted(() => ({ getTracksideApBusinessPage: vi.fn() }))
 vi.mock('../../api/v2TracksideAp', () => mocks)
@@ -24,24 +24,21 @@ const page: TracksideApBusinessPage = {
 
 afterEach(() => mocks.getTracksideApBusinessPage.mockReset())
 
-it('shows exact mature 12 columns and an unplanned AP, distinguishes zero from unknown', async () => {
+it('shows exact mature 13 columns and an unplanned AP, distinguishes zero from unknown', async () => {
   mocks.getTracksideApBusinessPage.mockResolvedValueOnce(page)
   const wrapper = mount(Panel, { props })
   await flushPromises()
-  expect(wrapper.findAll('th').map(th => th.text())).toEqual([
-    '站点', '车站交换机', '交换机厂商', '接口', '链路', 'AP MAC', 'AP名称',
-    '交换机侧收光光衰', '交换机侧光衰状态', 'AP侧收光光衰', 'AP侧光衰状态', '业务更新时间',
-  ])
+  expect(wrapper.findAll('th').map(th => th.text())).toEqual(TRACKSIDE_AP_COLUMNS.map(([, label]) => label))
   expect(wrapper.findAll('tbody tr')).toHaveLength(1)
-  expect(wrapper.findAll('td')).toHaveLength(12)
+  expect(wrapper.findAll('td')).toHaveLength(13)
   expect(wrapper.text()).toContain('TEST unplanned AP')
   expect(wrapper.text()).toContain('未登记区间资料')
   expect(wrapper.text()).toContain('LLDP 报告 IP 唯一匹配')
   const cells = wrapper.findAll('td')
   expect(cells[8].text()).toBe('未知')
-  expect(cells[9].text()).toBe('0')
-  expect(cells[10].text()).toBe('未知')
-  expect(cells[11].text()).toContain('1797916500000000000 ns')
+  expect(cells[10].text()).toBe('0')
+  expect(cells[11].text()).toBe('未知')
+  expect(cells[12].text()).toContain('1797916500000000000 ns')
   expect(wrapper.text()).toContain('该数量不是 AP 离线数量')
   wrapper.unmount()
 })
