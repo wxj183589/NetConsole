@@ -32,6 +32,50 @@ def test_invalid_existing_settings_are_preserved_and_refuse_writes(
     assert paths.settings_path.read_bytes() == payload
 
 
+def test_optical_threshold_snapshot_pins_value_to_settings_version(
+    tmp_path: Path,
+) -> None:
+    paths = _paths(tmp_path)
+    paths.settings_path.parent.mkdir(parents=True)
+    payload = json.dumps(
+        {settings_module.OPTICAL_RX_THRESHOLD_KEY: -12.5},
+    ).encode("utf-8")
+    paths.settings_path.write_bytes(payload)
+
+    threshold, version = settings_module.read_optical_rx_threshold_snapshot(paths)
+
+    assert threshold == -12.5
+    assert version == settings_module._version(payload)
+    assert paths.settings_path.read_bytes() == payload
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        b"{broken",
+        json.dumps({}).encode("utf-8"),
+        json.dumps({settings_module.OPTICAL_RX_THRESHOLD_KEY: "-13.99"}).encode("utf-8"),
+        json.dumps({settings_module.OPTICAL_RX_THRESHOLD_KEY: float("nan")}).encode("utf-8"),
+    ],
+)
+def test_optical_threshold_snapshot_keeps_missing_or_invalid_settings_unknown(
+    tmp_path: Path, payload: bytes | None,
+) -> None:
+    paths = _paths(tmp_path)
+    if payload is not None:
+        paths.settings_path.parent.mkdir(parents=True)
+        paths.settings_path.write_bytes(payload)
+
+    threshold, version = settings_module.read_optical_rx_threshold_snapshot(paths)
+
+    assert threshold is None
+    if payload is None or payload == b"{broken":
+        assert version is None
+    else:
+        assert version is not None
+
+
 def test_atomic_replace_failure_rolls_back_memory_and_disk(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
