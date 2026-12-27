@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
+from netconsole.core.ap_identity.normalizers import normalize_mac_key
+
 AC_DELTA_ADDED = "ADDED"
 AC_DELTA_UPDATED = "UPDATED"
 AC_DELTA_REMOVED = "REMOVED"
@@ -66,23 +68,11 @@ def _parse_time(value: object) -> datetime | None:
     return parsed
 
 
-def _identity(value: object) -> str:
-    """Return a stable AP identity without fuzzy matching."""
-
-    text = _text(value).casefold()
-    if not text:
-        return ""
-    return text.replace(":", "").replace("-", "").replace(".", "")
-
-
 def _ap_identity(row: Mapping[str, Any]) -> str:
-    return _identity(
-        row.get("peer_ap_id")
-        or row.get("peer_ap_mac")
-        or row.get("current_ap_id")
-        or row.get("current_ap_mac")
-        or row.get("peer_ap_name")
-        or row.get("current_ap_name")
+    return next(
+        (identity for field in ("peer_ap_id", "peer_ap_mac", "current_ap_id", "current_ap_mac")
+         if (identity := normalize_mac_key(row.get(field)))),
+        "",
     )
 
 
