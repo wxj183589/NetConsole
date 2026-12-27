@@ -2,6 +2,8 @@
 
 本目录收纳轨道交通业务的当前专题说明。车内通信检测已退役，旧资料见 [RETIRED](./train-communication/README.md)。
 
+轨道交通各领域的 V2 四库、整数身份、统一采集、历史/Raw 语义和状态边界以[当前生产运行模型](../architecture/netconsole-v2/V2-CURRENT-PRODUCTION.md)为总规范。下方 Phase 4/5 文件是实现证据或阶段记录，不能把旧 UUID、旧单库、旧 `/api/v1` 或旧 Agent 流程重新定义为当前入口。
+
 - [基础设施架构](./INFRASTRUCTURE_ARCHITECTURE.md)
 - [数据模型](./INFRASTRUCTURE_DATA_MODEL.md)
 - [UI 规范](./INFRASTRUCTURE_UI_SPEC.md)

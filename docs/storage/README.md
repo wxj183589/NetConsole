@@ -4,11 +4,13 @@ V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetCons
 
 [正式四库契约](../architecture/netconsole-v2/V2-INTEGER-FOUNDATION.md)中，`static.sqlite3` 管理资源，`dynamic.sqlite3` 保存动态状态，`tasks.sqlite3` 记录任务，`history.sqlite3` 保存历史事实与索引。`raw/` 保存原始证据。核对 `src/netconsole/backend/v2_product_closed_site_copy.py` 的文件清单。
 
-## 既有存储组件参考（旧 HKLM 指针和迁移流程不适用于 V2）
+## 历史存储组件（仅供审计，不是 V2 操作流程）
 
 NetConsole 的正式桌面产品是 Electron Main + Vue + FastAPI/Python Core。局点、数据根、迁移以及 `.ncsite` / `.ncresult` / `.zip` 数据包由 Python Application Service 管理，Electron Main 只提供原生选择器、受控目录打开和 Backend 重启。
 
-NSIS 安装器把程序安装位置和数据存放位置分开选择。正式业务数据根写入 `HKLM\Software\NetConsole\DataRoot`，当前机器为 `D:\NetConsoleData`，其顶层固定为 `config/`、`sites/`、`runtime/`、`agents/`、`migrations/` 和 `staging/`；普通局点安全删除时按需创建 `.trash/`。程序升级、修复和普通卸载均保留业务数据。源码/Electron 的真实开发验收使用长期开发 Authority `D:\NetConsoleData-dev`；自动测试仅可使用显式的 `<repository-parent>\test-data\NetConsole\<run-id>`。三者不可混用，不得使用 LocalAppData、用户目录、仓库、安装目录或系统 Temp 作为运行根。根锁、schema manifest、备份、冲突保留和迁移报告的约束见[数据根](./DATA_ROOT.md)。
+以下 `HKLM\Software\NetConsole\DataRoot`、`D:\NetConsoleData`、`D:\NetConsoleData-dev`、`sites/`、`agents/` 和旧单库布局是 V1/迁移证据。它们不能作为 V2 的启动命令、默认路径、测试路径或新功能设计依据；需要追溯旧数据时只读使用，并保留 manifest、哈希和完整性结果。
+
+V2 的当前路径和四库规则见[当前生产运行模型](../architecture/netconsole-v2/V2-CURRENT-PRODUCTION.md)。产品 operator authority 是 Electron `appData/NetConsole-V2-Operator`；首次运行由用户选择父目录并创建 `netconsoledata-v2`；自动化使用隔离测试根。当前实现不以 HKLM 指针、旧 LocalAppData 目录或仓库目录作为 V2 默认数据根。
 
 Canonical 目录定义见[仓库目录规范](../development/repository-layout.md)，数据根事实和边界见[全局数据根](./DATA_ROOT.md)。
 
@@ -26,7 +28,7 @@ Canonical 目录定义见[仓库目录规范](../development/repository-layout.m
 - [局点数据保留与清理](./SITE_RETENTION.md)：扫描令牌、数据库分类、Online MR 原始数据、任务事件和保护边界。
 - [真实数据根验证](./DATA_ROOT_VALIDATION.md)：2026-08-21 Production/Development 历史验证记录；当前 Authority 以[数据根](./DATA_ROOT.md)为准。
 - [History Storage V2](./HISTORY_STORAGE_V2.md)：月分片 V2 格式、V1/mixed 兼容、物理基线和真实 snapshot/query 结果。
-- [数据布局](./DATA_LAYOUT.md)：Legacy external HistoryStore 已退役；Current/Recent10 与 Task Center operational task rows 的当前边界。
+- [数据布局](./DATA_LAYOUT.md)：V1 历史单库/数据根布局取证；V2 当前边界以本文和生产运行模型为准。
 - [安全边界](./SECURITY.md)：路径、ZIP、API 和 Electron IPC 约束。
 - [现场诊断包能力](./FIELD_DIAGNOSTIC_CAPABILITY.md)：现有健康指标复用与新增只读采集。
 - [现场诊断包设计](./FIELD_DIAGNOSTIC_DESIGN.md)：Worker、脱敏、限额和完整性契约。
@@ -39,4 +41,4 @@ Canonical 目录定义见[仓库目录规范](../development/repository-layout.m
 统一按 `UNKNOWN_PROTECT` 处理。对应架构决策见
 [Storage Authority And Lifecycle ADR](../architecture/ADR-storage-authority-and-lifecycle.md)。
 
-当前功能已接入 `/api/v1/sites` 和 `/api/v1/storage/data-root`。`PATCH /api/v1/sites/{site_id}` 只更新显示名称、线路名称和项目类型，不修改稳定 ID 或物理目录；普通非当前局点通过 `POST /api/v1/sites/{site_id}/trash` 原子移动到 `.trash/` 后再注销 Registry。空壳局点的二阶段 cleanup、Demo 重建和局点数据保留清理都复用现有 Task Center，不建立第二套任务模型。保留清理先通过 `/retention/scan` 生成服务端令牌和相对路径候选，再由 `/retention/apply` 复验后执行；当前数据库、未知数据库、活动任务和证据不足的原始数据固定受保护。审计结果不等于清理授权，`.trash/` 和 cleanup 回收区也不会由自动缓存清理处理。
+V2 原生 catalog 使用 `/api/v2/integer/...` 路由和四库 Repository。文档中的 `/api/v1/sites`、`/api/v1/storage/data-root`、旧 `tasks.db` 和旧 retention handler 只表示源码中的兼容/迁移消费者，不得作为 V2 API 示例。V2 的删除、导入、保留和清理操作仍必须由受控 Application Service、令牌、审计和事务完成，未知数据按 `UNKNOWN = PROTECT` 处理。

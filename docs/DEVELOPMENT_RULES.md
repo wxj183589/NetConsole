@@ -1,6 +1,6 @@
 # NetConsole 开发规则
 
-NetConsole V2 是唯一正式产品，研发、集成和交付以 `nc-v2` 为准。V1 仓库、提交与原始数据只读保留，批量历史导入暂缓。 新业务关系遵循 `src/netconsole/core/v2_integer_identity.py` 的正整数契约。旧 UUID 仅用于理解既有接口或历史证据，不得作为新主键或永久映射。 下文旧字段与 Job 接口仅约束仍使用这些接口的模块。
+NetConsole V2 是唯一正式产品，研发、集成和交付以 `nc-v2` 为准。V1 仓库、提交与原始数据只读保留，批量历史导入暂缓。新业务关系遵循 `src/netconsole/core/v2_integer_identity.py` 的正整数契约。旧 UUID 仅用于理解既有接口或历史证据，不得作为新主键或永久映射。四库、Owner/Scheduler、Raw/Facts/Current/History 和 V2 Electron 运行边界以[当前生产运行模型](./architecture/netconsole-v2/V2-CURRENT-PRODUCTION.md)为准；本文中的旧字段与 Job 接口只约束尚未完成收口的兼容模块。
 
 本文是新增功能和维护存量代码的强制检查表。
 
@@ -46,9 +46,11 @@ Electron-only 架构收口后的下一至两个开发周期是共享基础设施
 - Electron 安全基础已进入实现期；只允许 `apps/desktop_electron` 中的窗口、Python 生命周期和白名单 Bridge，不得新增第二套 Renderer/业务 Core。路径只能使用当前原生对话框授予的临时能力，禁止任意命令、程序或未授权路径。
 - SNMP Center、通用 MIB/OID 平台与无线勘测已删除，不得恢复代码、资源、依赖或入口；网络工具无线扫描是独立保留能力。
 
-总体分层与不可回退边界见[当前架构](./ARCHITECTURE.md)。仓库布局、数据安全、测试和提交规则以根 `AGENTS.md`、本文及机器可读 Change Impact Matrix 为准。
+总体分层与不可回退边界见[当前架构](./ARCHITECTURE.md)。仓库布局、数据安全、测试和提交规则以根 `AGENTS.md`、[当前生产运行模型](./architecture/netconsole-v2/V2-CURRENT-PRODUCTION.md)、本文及机器可读 Change Impact Matrix 为准。
 
 ## Job 必备字段和能力
+
+V2 原生采集优先使用 `Task/Session -> CollectionScheduler -> Owner -> Raw/Facts/Current/History` 契约。下面的 `Job` 字段是旧 Job Center/兼容 Worker 仍需维护的传输约束，不得据此新建第二套 V2 任务模型。
 
 所有普通任务和导出任务必须具备：
 
@@ -143,7 +145,7 @@ SNMP 仅作为设备管理的只读连接测试与基础识别适配器存在，
 
 ## AC Domain 边界
 
-- FIT-AP 资源采集统一通过 `ac_fit_ap_resources_refresh`；页面只传 device_uuid、site_name、source 和路径，不传 Device、连接或 repository 对象。
+- FIT-AP 资源采集统一通过 V2 owner/scheduler 入口；仍处于兼容路径的 `ac_fit_ap_resources_refresh` 页面只传受控目标标识、局点、来源和路径，不传 Device、连接或 repository 对象。新接口不得继续扩大旧 `device_uuid` 契约。
 - AC Domain 决定 CLI/SNMP 来源。H3C CLI 信息更完整时保留 CLI；只有明确 OID 与已验证 mapper 同时存在时才允许 SNMP 结果写入 AC repository。
 - `display wlan ap all`、address、radio、LLDP 等命令及其 parser 合并规则保持在现有 Adapter/Service/Parser，不复制到页面或通用 SNMP 层。
 - Domain/Worker 内创建 DeviceRepository、AcRepository 和采集 Client；页面不得创建 AC 资源采集线程或进程。

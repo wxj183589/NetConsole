@@ -1,4 +1,6 @@
-# AC 管理
+# AC 管理（当前兼容领域实现）
+
+> 本文件记录现有 AC/FIT-AP 业务服务、采集命令和现场证据，仍有 `device_uuid`、旧任务和旧数据库兼容字段。V2 新功能必须遵循整数身份、Owner/Scheduler、四库以及 Raw/Facts/Current/History 总规范，见[当前生产运行模型](../architecture/netconsole-v2/V2-CURRENT-PRODUCTION.md)；本文的 `PARTIAL / IMPLEMENTED_UNVERIFIED` 不能升级为 V2 COMPLETE。
 
 轨旁端口 PVID 候选发现只使用当前逐站规划的 VLAN 集合；最终核验在 AP 身份解析后，将实际端口 PVID 与该 AP 归属站点的规划 VLAN 比较，不通过交换机所属站点或 VLAN 反推 AP 身份。相同 VLAN 跨站点是合法情况。旧 VLAN 分组数据不参与当前候选或核验。规划和核验细节见 [轨旁 AP 逐站规划](./base-data/TRACKSIDE_AP_PLANNING.md)。
 

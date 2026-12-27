@@ -1,5 +1,7 @@
 # NetConsole V2-F20：轻量包历史版本证据
 
+> 本文件是历史版本/轻量包证据，不是当前 V2 轻量包规范。当前 Static/Raw/Facts/History receipt、校验和、导入边界以[当前生产运行模型](../architecture/netconsole-v2/V2-CURRENT-PRODUCTION.md)为准；文中的 V1/V4/T10 只用于审计当时的兼容事实。
+
 **基线：** `3e997f57198bc6325854af0f18f32aca2cb7455f`。**T10：UNVERIFIED。** 本次闭合真实旧导出器的拒绝/兼容证据，不把它计为“轻量包 V1 直接升级至 V5”。没有新增或改变生产格式、解析策略、导入行为或默认值。
 
 ## 先对齐版本层级

@@ -1,6 +1,6 @@
 # 测试基线
 
-NetConsole 测试按风险等级、共享契约和消费者选择，不按历史 Bug 数量增长。详细风险与 Consumer Matrix 见 [Change Impact Framework](../development/CHANGE_IMPACT_FRAMEWORK.md)。测试资产只有在生产入口、消费者、共享 fixture 与独有断言均确认被替代后才能删除。
+NetConsole 测试按风险等级、共享契约和消费者选择，不按历史 Bug 数量增长。详细风险与 Consumer Matrix 见 [Change Impact Framework](../development/CHANGE_IMPACT_FRAMEWORK.md)。V2 的生产数据、任务和采集语义以[当前生产运行模型](../architecture/netconsole-v2/V2-CURRENT-PRODUCTION.md)为准。测试资产只有在生产入口、消费者、共享 fixture 与独有断言均确认被替代后才能删除。
 
 ## 永久原则
 
@@ -9,7 +9,7 @@ NetConsole 测试按风险等级、共享契约和消费者选择，不按历史
 - 开发分支先跑定向测试，L3/L4 在最终合并 commit 上重新验证。
 - 自动化证据、Electron GUI、真实设备、正式安装包和长时运行分别报告，不能互相替代。
 - 默认 PR 离线运行，不连接真实设备、不要求 Windows GUI、不读取正式数据根。
-- 本地 `scripts.quality.local_gate` 是主要开发验证入口；主机/副机本地定向测试、主机集成验证、必要的真实 `D:\NetConsoleData-dev` 验收和 Release Gate 构成后续验证权威链路。
+- 本地 `scripts.quality.local_gate` 是主要开发验证入口；主机/副机本地定向测试、主机集成验证、必要的真实设备/局点验收和 Release Gate 构成后续验证权威链路。真实局点路径由受控 Windows 环境提供，不在文档中固定为 V1 盘符。
 
 ## 测试层级
 
@@ -71,7 +71,7 @@ L4、release 和新 nc-v2 baseline 执行完整受支持组合：
 
 - 自动测试必须显式使用 `RuntimeMode.TEST` 和唯一 `<repository-parent>/test-data/NetConsole/<run-id>`；本地与 GitHub Actions 均从当前源码检出目录推导该根。
 - pytest 在收集测试模块前建立隔离根；缺少显式测试根必须失败关闭。
-- 禁止读取或写入 `D:/NetConsoleData`、机器级 DataRoot 指针、正式局点数据库、真实会话和报告。
+- 禁止读取或写入旧 `D:/NetConsoleData`、机器级 DataRoot 指针、正式局点数据库、真实会话和报告；测试不能接触 Electron operator authority。
 - PyInstaller Backend、release contract 和 Electron Package Smoke 必须自行建立并清理唯一测试根，不复用系统 Temp 或构建机业务数据。
 - 特定布局使用 `tmp_path`、fixture 或 Fake 服务；不依赖本机 Task、Session、设备数量或已安装工具。
 - 独立 worktree 启动 Python 子进程时，若 `.venv` 未 editable install，显式设置 `PYTHONPATH=src`；不能把包路径错误误判为 Worker 业务失败。
@@ -132,7 +132,7 @@ pnpm run build:main
 
 触及 Main/Preload/IPC/Backend lifecycle 时必须验证 Electron 与 Renderer 两端；触及启动链时按现有脚本运行 `smoke:dev`，触及工作区/托盘时运行 `smoke:workspace-tray`，触及正式制品时运行 `smoke:package`。这些 smoke 不能替代真实安装、签名、升级和 Windows 交互验收。
 
-## Agent
+## 已退役 Agent 兼容边界
 
 独立 Agent 已退役；当前 fping/iPerf、Online MR 和 Traffic 修改按本机 Backend/Renderer 测试选择定向验证。真实设备、长时流量和现场采集不进入默认 PR，需单独标记现场验收状态。
 
@@ -150,7 +150,7 @@ Desktop startup -> Site/DataRoot -> Devices -> AC/FIT-AP
 
 ## PR 与合并后验证
 
-- Pull Request 和主线合并前后以 Change Impact Audit、本地主机/副机定向测试和主机集成验证为准；必要时补充真实 `D:\NetConsoleData-dev` 验收和 Release Gate。
+- Pull Request 和主线合并前后以 Change Impact Audit、本地主机/副机定向测试和主机集成验证为准；必要时补充真实设备/局点验收和 Release Gate，真实路径由受控环境提供。
 - L3/L4 的分支结果在合并后失效；最终 `nc-v2` commit 必须重新运行 Registry 指定 consumer suites。
 - L4 还必须执行完整支持基线和适用 platform/package gate，并记录 GUI/设备/安装包缺口。
 - 自动化检查只能提供检查结果，不能把未启动或未执行的 GUI、设备、安装包或长时运行验收写成通过。

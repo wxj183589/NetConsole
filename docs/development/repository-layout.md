@@ -10,17 +10,19 @@ Workspace 顶层目录、Codex Worktree、测试数据、构建/报告输出和�
 
 ## 1.1 项目 Workspace 与 Authority
 
+下面的名称是逻辑角色，不绑定某一台开发机的绝对盘符。当前 V2 产品数据根由 Electron operator authority 选择；本文件不再规定旧 Windows 机器上的固定 `D:\` 路径。
+
 | 名称 | Canonical 路径 | 用途 |
 | --- | --- | --- |
-| WORKSPACE | D:\study\NetConsole-Workspace | NetConsole 项目级源码、发布和按需诊断 Workspace |
-| REPO | D:\study\NetConsole-Workspace\NetConsole | 当前 Git 仓库 |
-| DEVSTATUS | D:\study\NetConsole-Workspace\NetConsole-DevStatus | 开发状态/交接记录，不存源码或业务数据 |
-| RELEASE | D:\study\NetConsole-Workspace\release | 稳定正式发布制品 |
-| DIAGNOSTIC | D:\study\NetConsole-Workspace\diagnostic | 按需诊断证据，任务完成后退役 |
-| PRODUCTION_DATA | D:\NetConsoleData | 正式运行数据 Authority |
-| DEV_REAL_DATA | D:\NetConsoleData-dev | 长期真实开发数据 Authority，不是 fixture、备份或临时副本 |
+| WORKSPACE | `<workspace-root>` | NetConsole 项目级源码、发布和按需诊断 Workspace |
+| REPO | `<workspace-root>/NetConsole` | 当前 Git 仓库 |
+| DEVSTATUS | `<workspace-root>/NetConsole-DevStatus` | 开发状态/交接记录，不存源码或业务数据 |
+| RELEASE | `<workspace-root>/release` | 稳定正式发布制品 |
+| DIAGNOSTIC | `<workspace-root>/diagnostic` | 按需诊断证据，任务完成后退役 |
+| OPERATOR_DATA | Electron `appData/NetConsole-V2-Operator` | V2 产品 operator authority |
+| TEST_DATA | `<workspace-root>/test-data/NetConsole/<run-id>` | 隔离自动化测试数据根 |
 
-D:\study\fping 是独立上游项目 checkout，不属于 NetConsole，不迁入本 Workspace。不得把 D:\NetConsoleData-dev 全量复制到仓库 .local、diagnostic、acceptance、validation、test-data、worktree 或 tmp；自动化测试必须使用独立测试根。
+旧版本的固定生产/开发盘符只在历史迁移证据中保留，不能复制到仓库 `.local`、diagnostic、acceptance、validation、test-data、worktree 或 tmp。自动化测试必须使用独立测试根。
 
 ## 2. 标准目录树
 
@@ -120,11 +122,11 @@ AOCI 资产仅属于开发基础设施，不是 NetConsole 产品运行依赖。
 
 ## 6. 运行数据规则
 
-V2 源码与安装包通过 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator` 进入持久运行。局点和四库目录以[整数身份与四库契约](../architecture/netconsole-v2/V2-INTEGER-FOUNDATION.md)为准。程序安装目录保存程序及随包资源，业务数据位于独立数据根。隔离自动化使用 `RuntimeMode.TEST` 与 [Workspace 测试目录](workspace-layout.md#3-测试数据构建和报告)。
+V2 源码与安装包通过 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator` 进入持久运行。局点和四库目录以[当前生产运行模型](../architecture/netconsole-v2/V2-CURRENT-PRODUCTION.md)为准。程序安装目录保存程序及随包资源，业务数据位于独立数据根。隔离自动化使用 `RuntimeMode.TEST` 与 [Workspace 测试目录](workspace-layout.md#3-测试数据构建和报告)。
 
-旧版安装器的 HKLM 指针和原局点目录见[历史数据根说明](../storage/DATA_ROOT.md#既有存储组件参考旧-hklm-指针和迁移流程不适用于-v2)。旧业务数据、原始日志和迁移证据依各自保留规则保护。
+旧版安装器的 HKLM 指针和原局点目录只见[历史数据根说明](../storage/DATA_ROOT.md)，不得作为当前运行步骤。旧业务数据、原始日志和迁移证据依各自保留规则保护。
 
-正式报告写入用户选择的导出路径或业务 `outputs` 目录。原始日志、数据库、会话、备份和正式报告不得静默删除。仓库 `.local` 和根 `data` 若存在，只能作为历史迁移源或受控短期工具状态；不得承载 `D:\NetConsoleData-dev` 的完整副本。活动进程不得把业务数据写入这些目录，迁移核验后应移出仓库归档或删除。迁移和测试残留清理必须使用 `scripts/maintenance/` 的 dry-run/manifest/白名单工具，不得直接递归删除未知内容。
+正式报告写入用户选择的导出路径或业务 `outputs` 目录。原始日志、数据库、会话、备份和正式报告不得静默删除。仓库 `.local` 和根 `data` 若存在，只能作为历史迁移源或受控短期工具状态；不得承载任何 operator 数据副本。活动进程不得把业务数据写入这些目录，迁移核验后应移出仓库归档或删除。迁移和测试残留清理必须使用 `scripts/maintenance/` 的 dry-run/manifest/白名单工具，不得直接递归删除未知内容。
 
 ### 历史运行目录隔离
 

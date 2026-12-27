@@ -1,4 +1,6 @@
-# Job Center 使用说明
+# Job Center 兼容任务中心说明
+
+> 当前 V2 新功能不以本文件的旧 `tasks.db`、设备 UUID、legacy handler 或 Agent 任务模型为规范。V2 Task/Session、Owner、CollectionScheduler 和四库归属以[当前生产运行模型](../architecture/netconsole-v2/V2-CURRENT-PRODUCTION.md)为准。本文件保留旧 Job Center 消费者、兼容 DTO 和迁移证据，供仍未完成收口的模块维护。
 
 `/tasks` 的设备任务列表和统计按当前 Site 查询，按 owner 与任务类型的组合在 SQLite 分页前筛选。设备采集与诊断、配置采集和比较、设备下载与终端 SFTP 传输进入此列表。MESH 导入、数据库维护、软件内部作业和通用导出仍由通用任务入口跟踪。设备任务页面切换 Site 时清空列表与详情并丢弃旧请求响应。
 

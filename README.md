@@ -1,6 +1,6 @@
 # NetConsole
 
-NetConsole V2 是唯一正式产品，研发、集成和交付以 `nc-v2` 为准。V1 仓库、提交与原始数据只读保留，批量历史导入暂缓。 [V2](docs/architecture/netconsole-v2/README.md)
+NetConsole V2 是唯一正式产品，研发、集成和交付以 `nc-v2` 为准。V1 仓库、提交与原始数据只读保留，批量历史导入暂缓。 [V2 当前生产运行模型](docs/architecture/netconsole-v2/V2-CURRENT-PRODUCTION.md) · [V2 架构与证据](docs/architecture/netconsole-v2/README.md)
 
 简体中文 | [English](README_EN.md)
 
@@ -35,7 +35,7 @@ IP、VLAN、拓扑与配置         AP 规划、车载资料、业务关系     
                          Network optimization
 ```
 
-设备发现告诉 NetConsole 一个对象在技术上是什么；工程基础资料补充它在线路业务中代表什么。只有把两者与运行数据放在同一上下文中，才能回答“这是哪个 AP、位于哪个区间、连接哪台交换机、切换是否合理、历史上是否重复发生”等现场问题。
+设备发现告诉 NetConsole 一个对象在技术上是什么；工程基础资料补充它在线路业务中代表什么。只有把两者与运行数据放在同一上下文中，才能回答“这是哪个 AP、位于哪个区间、连接哪台交换机、切换是否合理、历史上是否重复发生”等现场问题。当前实现以 V2 整数身份和明确来源绑定为准，不能用名称、地址或旧 UUID 猜测资产。
 
 ## 主要能力
 
@@ -93,7 +93,7 @@ flowchart TB
 - FastAPI/Python runtime 中的 Router 只做 DTO、鉴权和 Service 调用；Application Services 编排用例。
 - Domain Services / Parsers 负责设备与业务规则，Repositories 负责 SQLite、受控文件和事务。
 - 网络、磁盘、解析和导出等长任务进入后台 Job 或独立 Export Process；Infrastructure 通过受控适配器访问设备和工具。
-- 独立 Windows Go Agent 已在 v1.5.13 从产品体系退役；v1.5.15 的 Online MR 与 Traffic 继续只保留本机能力，历史 Agent 字段仅用于兼容读取。
+- 独立 Windows Go Agent 已退役；Online MR 与 Traffic 当前只保留本机能力，历史 Agent 字段仅用于兼容读取。详细 V2 运行边界见[当前生产运行模型](docs/architecture/netconsole-v2/V2-CURRENT-PRODUCTION.md)。
 
 详细说明见 [当前架构](docs/ARCHITECTURE.md)、[Electron Desktop](docs/architecture/DESKTOP.md) 和 [仓库目录规范](docs/development/repository-layout.md)。
 
@@ -155,7 +155,7 @@ V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetCons
 .\.venv\Scripts\python.exe -m scripts.quality.local_gate --mode full
 ```
 
-本地 Gate 使用唯一 `<repository-parent>\test-data\NetConsole\<run-id>`，不会读取正式业务根；GitHub Actions 使用相同的路径推导规则。后续 Gate 以主机/副机本地定向测试、主机集成验证、必要的真实 `D:\NetConsoleData-dev` 验收和 Release Gate 为准。
+本地 Gate 使用唯一 `<repository-parent>\test-data\NetConsole\<run-id>`，不会读取正式业务根；GitHub Actions 使用相同的路径推导规则。后续 Gate 以主机/副机本地定向测试、主机集成验证、必要的真实设备/局点验收和 Release Gate 为准；真实数据根由受控环境提供，不在项目规范中固定 V1 盘符。
 
 完整开发、测试和打包要求分别见 [开发规则](docs/DEVELOPMENT_RULES.md)、[测试基线](docs/testing/BASELINE.md) 和 [构建与发布](docs/release/BUILD_AND_RELEASE.md)。
 
@@ -164,7 +164,7 @@ V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetCons
 - [项目文档索引](docs/README.md)
 - [轨道交通无线业务模型](docs/rail-transit/WIRELESS.md)
 - [轨道交通基础资料](docs/rail-transit/base-data/README.md)
-- [Online MR 实时采集](docs/rail-transit/online-mr/README.md)
+- [Online MR 本机采集与兼容证据](docs/rail-transit/online-mr/README.md)
 - [MESH/MR 日志分析](docs/rail-transit/mesh/README.md)
 - [地面无人值守](docs/rail-transit/ground-unattended/README.md)
 - [AC/FIT-AP 管理](docs/rail-transit/AC_MANAGEMENT.md)
