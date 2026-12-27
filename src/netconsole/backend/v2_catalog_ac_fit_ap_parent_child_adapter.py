@@ -10,6 +10,8 @@ _OPERATION_BY_KIND = {
 }
 _TERMINAL_OUTCOMES = frozenset({"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED"})
 _ALLOWED_OUTCOMES = _TERMINAL_OUTCOMES | {"DRAIN_UNCONFIRMED"}
+_MAX_RETAINED_BINDINGS = 64
+_ACTIVE_OWNER_STATES = frozenset({"BUSY", "NOT_STARTED", "DRAIN_UNCONFIRMED"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,36 +51,64 @@ class CatalogAcFitApParentChildAdapter:
     def prepare_parent_child_target(self, *, parent_task_id, child_ref, scope, identity, request_id, admit):
         if getattr(identity, "child_kind", None) != self._child_kind:
             raise PermissionError("AC/FIT-AP child kind differs from this adapter")
-        native_prepared = self._coordinator.prepare_parent_child_target(
-            parent_task_id=parent_task_id, child_ref=child_ref, scope=scope, identity=identity,
-            request_id=request_id, admit=admit,
-        )
-        owner = getattr(native_prepared, "owner", None)
-        binding = getattr(owner, "_runtime_binding", None)
-        admission = getattr(binding, "admission", None)
-        if (type(getattr(admission, "task_id", None)) is not int
-                or type(getattr(admission, "session_id", None)) is not int
-                or type(getattr(admission, "source_id", None)) is not int
-                or type(getattr(admission, "generation_id", None)) is not int
-                or type(getattr(admission, "device_id", None)) is not int
-                or type(getattr(admission, "address_id", None)) is not int
-                or type(getattr(admission, "role", None)) is not str
-                or admission.operation != self._operation
-                or (admission.device_id, admission.address_id, admission.role)
-                    != (identity.target_id, identity.address_id, identity.address_role)):
-            raise PermissionError("native AC/FIT-AP admission differs from exact parent child")
-        prepared = PreparedAcFitApChild(
-            parent_task_id, child_ref, self._child_kind, self._operation, request_id,
-            admission.task_id, admission.session_id, admission.source_id, admission.generation_id,
-            admission.device_id, admission.address_id, admission.role, self._coordinator, native_prepared,
-        )
-        key = (prepared.task_id, prepared.session_id)
         with self._lock:
+            if len(self._prepared) >= _MAX_RETAINED_BINDINGS:
+                self._prune_terminal_bindings()
+            if len(self._prepared) >= _MAX_RETAINED_BINDINGS:
+                raise RuntimeError("AC/FIT-AP parent Owner retention is full")
+            native_prepared = self._coordinator.prepare_parent_child_target(
+                parent_task_id=parent_task_id, child_ref=child_ref, scope=scope, identity=identity,
+                request_id=request_id, admit=admit,
+            )
+            owner = getattr(native_prepared, "owner", None)
+            binding = getattr(owner, "_runtime_binding", None)
+            admission = getattr(binding, "admission", None)
+            if (type(getattr(admission, "task_id", None)) is not int
+                    or type(getattr(admission, "session_id", None)) is not int
+                    or type(getattr(admission, "source_id", None)) is not int
+                    or type(getattr(admission, "generation_id", None)) is not int
+                    or type(getattr(admission, "device_id", None)) is not int
+                    or type(getattr(admission, "address_id", None)) is not int
+                    or type(getattr(admission, "role", None)) is not str
+                    or admission.operation != self._operation
+                    or (admission.device_id, admission.address_id, admission.role)
+                        != (identity.target_id, identity.address_id, identity.address_role)):
+                raise PermissionError("native AC/FIT-AP admission differs from exact parent child")
+            prepared = PreparedAcFitApChild(
+                parent_task_id, child_ref, self._child_kind, self._operation, request_id,
+                admission.task_id, admission.session_id, admission.source_id, admission.generation_id,
+                admission.device_id, admission.address_id, admission.role, self._coordinator, native_prepared,
+            )
+            key = (prepared.task_id, prepared.session_id)
             if key in self._identities:
                 raise PermissionError("native AC/FIT-AP task already belongs to a parent child")
             self._prepared[key] = prepared
             self._identities[key] = self._identity(prepared)
         return prepared
+
+    def _prune_terminal_bindings(self) -> None:
+        """Release only bindings whose exact native Tasks row is terminal."""
+        with self._lock:
+            candidates = tuple(self._prepared.items())
+        terminal = []
+        for key, prepared in candidates:
+            owner = getattr(prepared.native_prepared, "owner", None)
+            try:
+                snapshot = owner.task_snapshot()
+                tasks = snapshot.get("tasks")
+                if (owner.unattended_state not in _ACTIVE_OWNER_STATES
+                        and snapshot.get("status") == "READ" and isinstance(tasks, list) and len(tasks) == 1
+                        and (tasks[0].get("task_id"), tasks[0].get("session_id"), tasks[0].get("operation"))
+                            == (str(prepared.task_id), str(prepared.session_id), prepared.operation)
+                        and tasks[0].get("state") in {"COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"}):
+                    terminal.append((key, prepared))
+            except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+                continue
+        with self._lock:
+            for key, prepared in terminal:
+                if self._prepared.get(key) is prepared:
+                    self._prepared.pop(key, None)
+                    self._identities.pop(key, None)
 
     def dispatch_parent_child(self, prepared):
         if type(prepared) is not PreparedAcFitApChild or prepared.coordinator is not self._coordinator:

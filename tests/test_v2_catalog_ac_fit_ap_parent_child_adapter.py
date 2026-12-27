@@ -195,3 +195,38 @@ def test_adapter_preserves_unconfirmed_drain_for_parent_recovery():
     assert adapter._prepared[(101, 102)] is prepared
     assert adapter.read_parent_child(101, 102) == result
     assert adapter._prepared[(101, 102)] is prepared
+
+
+def test_adapter_prunes_only_exact_terminal_native_owner_bindings():
+    coordinator = _Coordinator("AC_FIT_AP_RESOURCES", _evidence("AC_FIT_AP_RESOURCES"))
+    adapter = CatalogAcFitApParentChildAdapter(coordinator, "AC_RESOURCES")
+    prepared = _prepare(adapter, "AC_FIT_AP_RESOURCES")
+    owner = prepared.native_prepared.owner
+    owner.unattended_state = "IDLE"
+    owner.task_snapshot = lambda: {
+        "status": "READ",
+        "tasks": [{
+            "task_id": "101", "session_id": "102",
+            "operation": "AC_FIT_AP_RESOURCES", "state": "COMPLETED",
+        }],
+    }
+
+    adapter._prune_terminal_bindings()
+
+    assert adapter._prepared == {}
+    assert adapter._identities == {}
+
+
+def test_adapter_retains_unconfirmed_owner_when_binding_capacity_is_full(monkeypatch):
+    from netconsole.backend import v2_catalog_ac_fit_ap_parent_child_adapter as adapter_module
+
+    monkeypatch.setattr(adapter_module, "_MAX_RETAINED_BINDINGS", 1)
+    coordinator = _Coordinator("FIT_AP_OPTICAL", _evidence("FIT_AP_OPTICAL", outcome="DRAIN_UNCONFIRMED"))
+    adapter = CatalogAcFitApParentChildAdapter(coordinator, "FIT_AP_OPTICAL")
+    prepared = _prepare(adapter, "FIT_AP_OPTICAL")
+    coordinator.evidence.fact_count = None
+
+    with pytest.raises(RuntimeError, match="Owner retention is full"):
+        _prepare(adapter, "FIT_AP_OPTICAL")
+
+    assert adapter._prepared[(prepared.task_id, prepared.session_id)] is prepared
