@@ -13,7 +13,7 @@ from threading import Event
 from typing import Any, Mapping
 
 from fastapi import APIRouter, Body, Header, HTTPException, Query, Request, Response, status
-from netconsole.core.v2_integer_identity import encode_id
+from netconsole.core.v2_integer_identity import encode_id, require_id
 from pydantic import BaseModel, ConfigDict, Field
 
 from netconsole.application.rail_transit.v2_frozen_static_scope import (
@@ -44,6 +44,15 @@ def _id(value: object) -> str:
     if type(value) is not int or value <= 0:
         raise ValueError("invalid integer identity")
     return str(value)
+
+
+def _parent_task_id(value: str) -> int:
+    if type(value) is not str or re.fullmatch(r"[1-9][0-9]{0,18}", value) is None:
+        raise HTTPException(400, detail="invalid parent task identity")
+    try:
+        return require_id(int(value))
+    except ValueError:
+        raise HTTPException(400, detail="invalid parent task identity") from None
 
 
 def _descendant_orgs(site, root: str | None, include_descendants: bool, static_revision: str) -> set[int] | None:
@@ -401,7 +410,7 @@ def install_persistent_trackside_optical_parent_route(app, site, launch_id: str,
         try:
             with held_site() as native_site:
                 static_site = static_site_in(native_site)
-                parent = read_parent_journal(native_site, int(parent_task_id))
+                parent = read_parent_journal(native_site, _parent_task_id(parent_task_id))
                 if parent.site_id != native_site.site_id:
                     raise HTTPException(404, detail="parent task not found")
                 return _wire(parent, read_parent_children(native_site, parent.parent_task_id), launch_id, static_site)
@@ -414,7 +423,7 @@ def install_persistent_trackside_optical_parent_route(app, site, launch_id: str,
         try:
             with held_site() as native_site:
                 static_site = static_site_in(native_site)
-                parent = read_parent_journal(native_site, int(parent_task_id))
+                parent = read_parent_journal(native_site, _parent_task_id(parent_task_id))
                 if parent.site_id != native_site.site_id:
                     raise HTTPException(404, detail="parent task not found")
                 parent = service.cancel(native_site, parent.parent_task_id)
