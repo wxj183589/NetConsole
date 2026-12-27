@@ -38,7 +38,7 @@ def _evidence(operation, *, task_id=101, session_id=102, outcome="OBSERVED", ref
     if refs is None and outcome in {"OBSERVED", "RAW_ONLY"}:
         refs = (
             {"kind": "raw_payload", "id": "raw-id", "sha256": "a" * 64},
-            {"kind": "raw_receipt", "id": "receipt-id", "sha256": "b" * 64},
+            {"kind": "raw_receipt", "id": "receipt-id", "sha256": "c" * 64},
         )
     return SimpleNamespace(
         task_id=task_id, session_id=session_id, operation=operation, source_id=7, generation_id=8,
@@ -117,6 +117,26 @@ def test_adapter_rejects_evidence_identity_drift(field, value, read_result):
     prepared = _prepare(adapter, "FIT_AP_OPTICAL")
 
     with pytest.raises(PermissionError, match="result identity differs"):
+        if read_result:
+            adapter.read_parent_child(101, 102)
+        else:
+            adapter.dispatch_parent_child(prepared)
+
+
+@pytest.mark.parametrize("read_result", [False, True], ids=["dispatch", "read"])
+def test_adapter_rejects_raw_receipt_reference_digest_drift(read_result):
+    evidence = _evidence(
+        "FIT_AP_OPTICAL",
+        refs=(
+            {"kind": "raw_payload", "id": "raw-id", "sha256": "a" * 64},
+            {"kind": "raw_receipt", "id": "receipt-id", "sha256": "b" * 64},
+        ),
+    )
+    coordinator = _Coordinator("FIT_AP_OPTICAL", evidence)
+    adapter = CatalogAcFitApParentChildAdapter(coordinator, "FIT_AP_OPTICAL")
+    prepared = _prepare(adapter, "FIT_AP_OPTICAL")
+
+    with pytest.raises(PermissionError, match="receipt digest differs"):
         if read_result:
             adapter.read_parent_child(101, 102)
         else:
