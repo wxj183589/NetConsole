@@ -253,6 +253,30 @@ def verify_ac_resource_readback(site, item, payload: bytes):
         raise ValueError("AC resource exact indexed Fact count differs")
 
 
+def verify_ac_resource_history_snapshot(site, snapshot: dict) -> None:
+    """Reconcile one History event snapshot with its committed Raw and Fact."""
+    from netconsole.repositories.v2_persistent_collection_tasks import read_exact_persisted_task_raw
+
+    item, payload = read_exact_persisted_task_raw(
+        site, snapshot["task_id"], snapshot["session_id"], snapshot["raw_receipt_sha256"],
+    )
+    indexed_identity = (
+        item.site_id, item.task_id, item.session_id, item.operation, item.device_id, item.address_id,
+        item.source_id, item.generation_id, item.observed_at_ns, item.outcome, item.fact_count,
+        item.raw_receipt_sha256, item.raw_file_id, item.receipt_file_id, item.raw_locator,
+    )
+    snapshot_identity = (
+        snapshot["site_id"], snapshot["task_id"], snapshot["session_id"], "AC_FIT_AP_RESOURCES",
+        snapshot["ac_id"], snapshot["address_id"], snapshot["source_id"], snapshot["generation_id"],
+        snapshot["observed_at_ns"], "OBSERVED", len(snapshot["resources"]),
+        snapshot["raw_receipt_sha256"], snapshot["raw_file_id"], snapshot["receipt_file_id"],
+        snapshot["raw_locator"],
+    )
+    if (indexed_identity != snapshot_identity or sha256(payload).hexdigest() != snapshot["evidence"]):
+        raise ValueError("AC resource History snapshot differs from its exact Raw binding")
+    verify_ac_resource_readback(site, item, payload)
+
+
 def _current_ac_history_item(site,current,*,role):
     from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history
     ac_id,address_id=current["ac_id"],current["address_id"]
