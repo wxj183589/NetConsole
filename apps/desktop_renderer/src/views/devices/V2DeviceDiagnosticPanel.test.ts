@@ -1,0 +1,59 @@
+// @vitest-environment happy-dom
+import { flushPromises, mount } from '@vue/test-utils'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import V2DeviceDiagnosticPanel from './V2DeviceDiagnosticPanel.vue'
+import type { InventoryDetail } from '../../api/v2DeviceInventory'
+
+const m = vi.hoisted(() => ({ canCollect: vi.fn(), collect: vi.fn() }))
+vi.mock('../../platform/runtime', () => ({
+  getRuntimeConfig: () => ({ hostType: 'electron', integerPersistentReadOnly: { siteId: '8', launchId: 'a'.repeat(32) } }),
+}))
+vi.mock('../../platform/v2NativeCollection', () => ({
+  canRequestV2NativeCollection: m.canCollect, requestV2NativeCollection: m.collect,
+}))
+const launch = 'a'.repeat(32)
+const deviceId = '9007199254740993'
+const detail = {
+  site_id: 8, launch_id: launch, device: { device_id: deviceId, kind: 'switch', name: 'Switch', retired: false, org_id: null },
+  controller_id: null, controller_name: null,
+  addresses: { items: [{ address_id: 41, role: 'PRIMARY', address: '192.0.2.41' },
+    { address_id: 42, role: 'BACKUP', address: '192.0.2.42' }], has_more: false, next_cursor: null },
+  ports: { items: [], has_more: false, next_cursor: null },
+  fit_aps: { items: [], has_more: false, next_cursor: null },
+} satisfies InventoryDetail
+const wrappers: ReturnType<typeof mount>[] = []
+function open() {
+  const wrapper = mount(V2DeviceDiagnosticPanel, { props: { siteId: '8', launchId: launch, detail }, global: { stubs: {
+    V2CollectionHistoryPanel: { props: ['operation', 'deviceId', 'addressId', 'autoLoad'],
+      template: '<div data-testid="diagnostic-history">{{ operation }} {{ deviceId }} {{ addressId }} {{ autoLoad }}</div>' },
+    'el-button': { props: ['disabled', 'loading'], emits: ['click'],
+      template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>' },
+  } } })
+  wrappers.push(wrapper)
+  return wrapper
+}
+async function click(wrapper: ReturnType<typeof open>, label: string) {
+  const button = wrapper.findAll('button').find(row => row.text() === label)
+  expect(button, label).toBeDefined()
+  await button!.trigger('click')
+  await flushPromises()
+}
+beforeEach(() => {
+  vi.resetAllMocks()
+  m.canCollect.mockReturnValue(true)
+  m.collect.mockResolvedValue({ status: 'raw_only', task_id: '61', session_id: '62', raw_receipt_sha256: 'b'.repeat(64) })
+})
+afterEach(() => { wrappers.splice(0).forEach(wrapper => wrapper.unmount()) })
+
+describe('V2 device diagnostic entry', () => {
+  it('uses the exact selected management address and exposes Task History Raw saving', async () => {
+    const wrapper = open()
+    await click(wrapper, '备 · 192.0.2.42')
+    expect(m.canCollect).toHaveBeenLastCalledWith('device-diagnostic', deviceId, '42')
+    await click(wrapper, '采集诊断信息')
+    expect(m.collect).toHaveBeenCalledExactlyOnceWith({ operation: 'device-diagnostic', deviceId, addressId: '42' })
+    expect(wrapper.text()).toContain('诊断输出已写入 V2 Raw')
+    expect(wrapper.get('[data-testid="diagnostic-history"]').text()).toContain('DEVICE_DIAGNOSTIC')
+    expect(wrapper.get('[data-testid="diagnostic-history"]').text()).toContain('42 true')
+  })
+})

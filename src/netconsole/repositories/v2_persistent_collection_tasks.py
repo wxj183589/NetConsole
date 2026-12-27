@@ -20,7 +20,7 @@ from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_liv
 
 _OPERATIONS = frozenset({
     "FIT_AP_OPTICAL", "SWITCH_LLDP", "AC_MESH_LINK", "MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY", "HEARTBEAT", "SYSLOG",
-    "AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY", "CONFIG_SNAPSHOT", "QUICK_PING",
+    "AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY", "CONFIG_SNAPSHOT", "DEVICE_DIAGNOSTIC", "QUICK_PING",
 })
 _ROLES = frozenset({"PRIMARY", "BACKUP"})
 _HEX32 = re.compile(r"[0-9a-f]{32}")
@@ -1412,6 +1412,7 @@ def read_collection_raw_evidence(site: _ReadOnlySite, task_id: int) -> tuple[Col
         "AC_FIT_AP_RESOURCES": "ac-fit-ap-resources",
         "SWITCH_PORT_INVENTORY": "switch-port-inventory",
         "CONFIG_SNAPSHOT": "config-snapshot",
+        "DEVICE_DIAGNOSTIC": "device-diagnostic",
     }[item.operation]
     if not isinstance(metadata, dict) or metadata.get("kind") != expected_kind or metadata.get("raw_sha256") != sha256(payload).hexdigest():
         raise ValueError("collection History Raw payload differs from its receipt")

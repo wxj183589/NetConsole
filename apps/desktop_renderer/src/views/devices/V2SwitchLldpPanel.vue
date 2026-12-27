@@ -57,7 +57,7 @@ const portHistoryError = ref('')
 const portCollectionAvailable = ref(false)
 const portCollectionAvailabilityState = ref<'idle' | 'ready'>('idle')
 const portCollecting = ref(false)
-const portCollectionResult = ref<{ status: 'observed' | 'raw_only' | 'failed' | 'unconfirmed' }>()
+const portCollectionResult = ref<{ status: 'observed' | 'raw_only' | 'failed' | 'cancelled' | 'unconfirmed' }>()
 const portReadback = ref<{ state: 'pending' | 'confirmed' | 'unavailable'; previous: string | null }>()
 const portCollectionUnconfirmed = ref(false)
 const portUncertainAddress = ref('')
@@ -695,6 +695,7 @@ onUnmounted(reset)
       <p v-else-if="portCollectionResult?.status === 'raw_only'" role="alert">
         交换机端口原始数据已保存，但未更新 Current；下方记录不代表本次采集结果。
       </p>
+      <p v-else-if="portCollectionResult?.status === 'cancelled'" role="status">Collection cancelled.</p>
       <p v-else-if="portCollectionResult?.status === 'failed'" role="alert">
         交换机端口采集失败，未发布 Current。
       </p>

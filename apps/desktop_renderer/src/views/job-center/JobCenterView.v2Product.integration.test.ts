@@ -81,6 +81,7 @@ function snapshot(): IntegerUnattendedTasks {
       mr_mesh_link: { configured: true, state: 'ATTEMPTED', drain: 'NOT_PROBED' },
       ac_mesh_link: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
       config_snapshot: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
+      device_diagnostic: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
     },
     coverage: 'CURRENT_HOST_BOUND_ONLY',
     quick_ping_task: {

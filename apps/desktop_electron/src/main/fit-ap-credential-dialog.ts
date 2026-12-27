@@ -8,7 +8,7 @@ import {
 import { secureWebPreferences } from './security'
 
 const channel = 'netconsole:v2-fit-ap:credential'
-type NativeCredentialOperation = 'fit-ap' | 'switch-lldp' | 'switch-port-inventory' | 'ac-fit-ap-resources' | 'mr-mesh-link' | 'mr-mesh-switch-history' | 'mr-channel-busy' | 'ac-mesh-link' | 'config-snapshot'
+type NativeCredentialOperation = 'fit-ap' | 'switch-lldp' | 'switch-port-inventory' | 'ac-fit-ap-resources' | 'mr-mesh-link' | 'mr-mesh-switch-history' | 'mr-channel-busy' | 'ac-mesh-link' | 'config-snapshot' | 'device-diagnostic'
 
 export async function promptFitApCredential(
   parent: BrowserWindow, scope: FitApCredentialScope | SwitchCredentialScope | AcResourceCredentialScope | NativeTerminalCredentialScope | LocalSshCredentialScope, isCurrent: () => boolean,
@@ -28,11 +28,12 @@ export async function promptFitApCredential(
   const isMrMesh = operation === 'mr-mesh-link' || isMrSwitchHistory || operation === 'mr-channel-busy'
   const isAcMesh = operation === 'ac-mesh-link'
   const config = operation === 'config-snapshot'
-  const name = config ? '配置采集' : local ? '设备连接设置' : terminal ? '设备控制台' : isAcMesh ? 'AC Mesh-Link' : isMrSwitchHistory ? 'MR 主链路切换记录' : operation === 'mr-channel-busy' ? 'MR Channel Busy' : isMrMesh ? 'MR Mesh-Link' : isSwitchPortInventory ? '交换机端口' : isSwitch ? '交换机 LLDP' : isAcResource ? 'AC/FIT-AP 资源' : 'FIT-AP 光衰'
+  const diagnostic = operation === 'device-diagnostic'
+  const name = diagnostic ? '设备诊断' : config ? '配置采集' : local ? '设备连接设置' : terminal ? '设备控制台' : isAcMesh ? 'AC Mesh-Link' : isMrSwitchHistory ? 'MR 主链路切换记录' : operation === 'mr-channel-busy' ? 'MR Channel Busy' : isMrMesh ? 'MR Mesh-Link' : isSwitchPortInventory ? '交换机端口' : isSwitch ? '交换机 LLDP' : isAcResource ? 'AC/FIT-AP 资源' : 'FIT-AP 光衰'
   const identity = local ? '' : terminal ? ('主备地址：'+(scope.role==='PRIMARY'?'主用':'备用')) : isSwitch ? `${isAcMesh ? 'AC' : isMrMesh ? 'MR' : '交换机'} ${scope.device_id}`
     : isAcResource ? `AC ${scope.ac_id}`
       : `AC ${scope.ac_id} · AP ${'fit_ap_id' in scope ? scope.fit_ap_id : '未知'}`
-  const detail = config ? `<p>目标 ${scope.address} · ${scope.role === "PRIMARY" ? "主管理地址" : "备用管理地址"}</p><p>仅获取当前配置与已保存配置，不写设备。凭据仅用于本次采集。</p>` : local ? `<p>目标 ${scope.address} · ${scope.role === "PRIMARY" ? "主管理地址" : "备用管理地址"}</p>
+  const detail = diagnostic ? `<p>目标 ${scope.address} · ${scope.role === "PRIMARY" ? "主管理地址" : "备用管理地址"}</p><p>使用已注册的只读诊断命令；诊断输出保存在 V2 Raw。凭据仅用于本次采集。</p>` : config ? `<p>目标 ${scope.address} · ${scope.role === "PRIMARY" ? "主管理地址" : "备用管理地址"}</p><p>仅获取当前配置与已保存配置，不写设备。凭据仅用于本次采集。</p>` : local ? `<p>目标 ${scope.address} · ${scope.role === "PRIMARY" ? "主管理地址" : "备用管理地址"}</p>
 <p>凭据由 Windows 本机账户加密保存，不随轻量包传输。此操作不会启动采集。</p>` : terminal ? `<p>目标 ${scope.address} · ${identity}</p><p>凭据仅在本次连接中使用，不保存。取消请关闭窗口。</p>`
     : `<p>局点 ${scope.site_id} · ${identity} · 地址 ${scope.address_id} (${scope.role})</p>
 <p>目标 ${scope.address} · 来源 ${scope.source_id} · 代次 ${scope.generation_id}</p>
@@ -40,7 +41,7 @@ export async function promptFitApCredential(
   const html = `<!doctype html><html lang="zh"><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; form-action 'none'; base-uri 'none'">
 <title>${name} ${protocol} 凭据</title>
-<h3>${local ? '配置此管理地址的 SSH 凭据' : terminal ? "连接当前选定设备" : config ? "读取设备配置" : `仅为已批准的 ${name} 任务提供一次凭据`}</h3>
+<h3>${local ? '配置此管理地址的 SSH 凭据' : terminal ? "连接当前选定设备" : config ? "读取设备配置" : diagnostic ? "采集设备诊断信息" : `仅为已批准的 ${name} 任务提供一次凭据`}</h3>
 ${detail}
 <form id="credential" autocomplete="off">
 <label>${protocol} 端口 <input id="port" type="number" min="1" max="65535" value="${protocol==='TELNET'?23:22}" required></label><br>

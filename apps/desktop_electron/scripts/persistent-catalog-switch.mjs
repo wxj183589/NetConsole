@@ -213,7 +213,7 @@ export async function requestReopenStoppedCatalog({owned,isCurrent,confirm}) {
     })
     if(!response.ok)return false
     const status=await response.json()
-    const owners=['quick_ping','heartbeat','syslog','fit_ap_optical','switch_lldp','switch_port_inventory','ac_fit_ap_resources','mr_mesh_link','ac_mesh_link','config_snapshot']
+    const owners=['quick_ping','heartbeat','syslog','fit_ap_optical','switch_lldp','switch_port_inventory','ac_fit_ap_resources','mr_mesh_link','ac_mesh_link','config_snapshot','device_diagnostic']
     return eligible() && status?.model==='netconsole-v2-integer' && status.schema_version===1
       && String(status.site_id)===owned.siteId && status.launch_id===owned.launchId
       && status.state==='DRAINED' && status.terminal_for_launch===true && status.aggregate_start_available===false

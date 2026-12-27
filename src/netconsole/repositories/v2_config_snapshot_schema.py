@@ -79,11 +79,13 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
     commit. A cold verification failure is not resolved by automatic restore.
     """
     if capability not in {"CONFIG_SNAPSHOT_SCHEMA_V1", "MR_SWITCH_HISTORY_SCHEMA_V1",
-                          "QUICK_PING_HISTORY_SCHEMA_V1", "MR_CHANNEL_BUSY_SCHEMA_V1"}:
+                          "QUICK_PING_HISTORY_SCHEMA_V1", "MR_CHANNEL_BUSY_SCHEMA_V1",
+                          "DEVICE_DIAGNOSTIC_SCHEMA_V1"}:
         raise ValueError("unknown stopped collection capability")
     switch = capability == "MR_SWITCH_HISTORY_SCHEMA_V1"
     quick_ping = capability == "QUICK_PING_HISTORY_SCHEMA_V1"
     channel_busy = capability == "MR_CHANNEL_BUSY_SCHEMA_V1"
+    device_diagnostic = capability == "DEVICE_DIAGNOSTIC_SCHEMA_V1"
     if (type(site) is not _ReadOnlySite or not site.active() or site.runtime_shared
             or not {"tasks", "history"} <= set(site.domains) or not callable(recheck_stopped)):
         raise PermissionError("stopped configuration schema maintenance required")
@@ -135,9 +137,22 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
                 _norm(f._MR_SWITCH_QUICK_PING_ADMISSION_DDL)}
             if channel_busy and channel_busy_prior is None:
                 raise ValueError("Channel Busy requires an exact supported stopped collection schema")
-            if not channel_busy and not switch and not quick_ping and not preconfig:
+            if not channel_busy and not switch and not quick_ping and not device_diagnostic and not preconfig:
                 raise ValueError("configuration schema already present or not eligible")
-            if channel_busy:
+            if device_diagnostic:
+                if preconfig:
+                    prior_admission, prior_history = f._PRE_CONFIG_ADMISSION_DDL, f._PRE_CONFIG_HISTORY_DDL
+                    new_admission, new_history = f._DEVICE_DIAGNOSTIC_ADMISSION_DDL, f._DEVICE_DIAGNOSTIC_HISTORY_INDEX_DDL
+                else:
+                    variant = next((index for index, ddl in enumerate(f._COLLECTION_ADMISSION_VARIANTS)
+                                    if _norm(ddl) == prior_admission_sql), None)
+                    if variant is None:
+                        raise ValueError("device diagnostic requires an exact supported stopped collection schema")
+                    prior_admission = f._COLLECTION_ADMISSION_VARIANTS[variant]
+                    prior_history = f._COLLECTION_HISTORY_VARIANTS[variant]
+                    new_admission = f._DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS[variant]
+                    new_history = f._DEVICE_DIAGNOSTIC_HISTORY_VARIANTS[variant]
+            elif channel_busy:
                 prior_admission, prior_history, new_admission, new_history = channel_busy_prior
             else:
                 prior_admission = (f._PRE_CONFIG_ADMISSION_DDL if preconfig else
@@ -153,6 +168,18 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
             if not preconfig:
                 f._verify_exact_table(db,"config_snapshot_facts",f._CONFIG_SNAPSHOT_FACTS_DDL,
                                       "existing configuration Facts",schema="history_db")
+            if device_diagnostic and not preconfig:
+                variant = next(index for index, ddl in enumerate(f._COLLECTION_ADMISSION_VARIANTS)
+                               if _norm(ddl) == prior_admission_sql)
+                if variant in {2, 3, 5, 7}:
+                    f._verify_exact_table(db, "mr_mesh_switch_history_facts", f._MR_SWITCH_HISTORY_FACTS_DDL,
+                                          "existing MR switch-history Facts", schema="history_db")
+                if variant in {1, 3, 6, 7}:
+                    f._verify_exact_table(db, "mr_channel_busy_facts", f._MR_CHANNEL_BUSY_FACTS_DDL,
+                                          "existing Channel Busy Facts", schema="history_db")
+                    busy_index = db.execute("SELECT sql FROM history_db.sqlite_schema WHERE type='index' AND name='mr_channel_busy_history_range'").fetchone()
+                    if busy_index is None or _norm(busy_index[0]) != _norm(f._MR_CHANNEL_BUSY_RANGE_DDL):
+                        raise ValueError("existing Channel Busy History range index differs")
             _rebuild(db, "main", "collection_admissions", prior_admission, new_admission, {})
             _rebuild(db, "history_db", "collection_history_index", prior_history, new_history, {
                          "collection_history_target_time": f._COLLECTION_HISTORY_LOOKUP_DDL,
@@ -190,6 +217,8 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
         require_quick_ping_history_schema(site)
     if channel_busy:
         require_channel_busy_schema(site)
+    if device_diagnostic:
+        require_device_diagnostic_schema(site)
 
 
 def require_config_snapshot_schema(site):
@@ -217,6 +246,8 @@ def require_config_snapshot_schema(site):
                 selected = f._collection_contract(
                     db, "main", table, ddl, ddl, extended, quick_ping, mr_quick_ping, channel_busy,
                     switch_channel_busy, quick_ping_channel_busy, mr_quick_ping_channel_busy,
+                    *(f._DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS if domain == "tasks"
+                      else f._DEVICE_DIAGNOSTIC_HISTORY_VARIANTS),
                 )
                 f._verify_exact_table(db, table, selected, "configuration collection requires stopped schema upgrade")
                 if domain == "history":
@@ -236,7 +267,9 @@ def require_mr_switch_history_schema(site):
                 extended = f._MR_SWITCH_QUICK_PING_ADMISSION_DDL if domain == "tasks" else f._MR_SWITCH_QUICK_PING_HISTORY_INDEX_DDL
                 channel_busy = f._MR_SWITCH_CHANNEL_BUSY_ADMISSION_DDL if domain == "tasks" else f._MR_SWITCH_CHANNEL_BUSY_HISTORY_INDEX_DDL
                 mr_quick_ping_channel_busy = f._MR_SWITCH_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL if domain == "tasks" else f._MR_SWITCH_QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL
-                selected = f._collection_contract(db,"main",table,ddl,ddl,extended,channel_busy,mr_quick_ping_channel_busy)
+                selected = f._collection_contract(db,"main",table,ddl,ddl,extended,channel_busy,mr_quick_ping_channel_busy,
+                    *(f._DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS[index] if domain == "tasks"
+                      else f._DEVICE_DIAGNOSTIC_HISTORY_VARIANTS[index] for index in (2,3,5,7)))
                 f._verify_exact_table(db,table,selected,"MR switch-history requires stopped schema upgrade")
                 if domain=="history":
                     f._verify_exact_table(db,"mr_mesh_switch_history_facts",f._MR_SWITCH_HISTORY_FACTS_DDL,"MR switch-history Facts")
@@ -259,7 +292,11 @@ def require_quick_ping_history_schema(site):
                 row=db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?",(table,)).fetchone()
                 channel_busy = f._QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL if domain == "tasks" else f._QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL
                 mr_quick_ping_channel_busy = f._MR_SWITCH_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL if domain == "tasks" else f._MR_SWITCH_QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL
-                if row is None or _norm(row[0]) not in {_norm(standard),_norm(extended),_norm(channel_busy),_norm(mr_quick_ping_channel_busy)}:
+                allowed={_norm(standard),_norm(extended),_norm(channel_busy),_norm(mr_quick_ping_channel_busy)}
+                allowed.update(_norm(variants) for variants in (
+                    f._DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS[index] if domain == "tasks"
+                    else f._DEVICE_DIAGNOSTIC_HISTORY_VARIANTS[index] for index in (4,5,6,7)))
+                if row is None or _norm(row[0]) not in allowed:
                     raise ValueError("Quick Ping History requires stopped schema upgrade")
 
 
@@ -271,10 +308,14 @@ def require_channel_busy_schema(site):
         for domain, table, variants in (
             ("tasks", "collection_admissions", (f._COLLECTION_CHANNEL_BUSY_ADMISSION_DDL,
                 f._MR_SWITCH_CHANNEL_BUSY_ADMISSION_DDL, f._QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL,
-                f._MR_SWITCH_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL)),
+                f._MR_SWITCH_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL,
+                f._DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS[1], f._DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS[3],
+                f._DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS[6], f._DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS[7])),
             ("history", "collection_history_index", (f._COLLECTION_CHANNEL_BUSY_HISTORY_INDEX_DDL,
                 f._MR_SWITCH_CHANNEL_BUSY_HISTORY_INDEX_DDL, f._QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL,
-                f._MR_SWITCH_QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL)),
+                f._MR_SWITCH_QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL,
+                f._DEVICE_DIAGNOSTIC_HISTORY_VARIANTS[1], f._DEVICE_DIAGNOSTIC_HISTORY_VARIANTS[3],
+                f._DEVICE_DIAGNOSTIC_HISTORY_VARIANTS[6], f._DEVICE_DIAGNOSTIC_HISTORY_VARIANTS[7])),
         ):
             with closing(site._open(domain)) as db:
                 row = db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone()
@@ -286,3 +327,17 @@ def require_channel_busy_schema(site):
                     index = db.execute("SELECT sql FROM sqlite_schema WHERE type='index' AND name='mr_channel_busy_history_range'").fetchone()
                     if index is None or _norm(index[0]) != _norm(f._MR_CHANNEL_BUSY_RANGE_DDL):
                         raise ValueError("Channel Busy History range index absent")
+
+
+def require_device_diagnostic_schema(site):
+    """Require an exact native Tasks/History contract containing diagnostics."""
+    require_config_snapshot_schema(site)
+    with site.transaction_guard():
+        for domain, table, variants in (
+            ("tasks", "collection_admissions", f._DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS),
+            ("history", "collection_history_index", f._DEVICE_DIAGNOSTIC_HISTORY_VARIANTS),
+        ):
+            with closing(site._open(domain)) as db:
+                row = db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone()
+                if row is None or _norm(row[0]) not in {_norm(ddl) for ddl in variants}:
+                    raise ValueError("Device Diagnostic requires stopped schema upgrade")

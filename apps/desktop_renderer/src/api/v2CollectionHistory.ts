@@ -4,7 +4,7 @@ import { integerQuickPingIdText, validIntegerId, type IntegerWireId } from './v2
 
 const DESKTOP_SESSION_HEADER = 'X-NetConsole-Session'
 
-export type V2CollectionHistoryOperation = 'FIT_AP_OPTICAL' | 'SWITCH_LLDP' | 'AC_MESH_LINK' | 'MR_MESH_LINK' | 'MR_MESH_SWITCH_HISTORY' | 'MR_CHANNEL_BUSY' | 'HEARTBEAT' | 'SYSLOG' | 'AC_FIT_AP_RESOURCES' | 'SWITCH_PORT_INVENTORY' | 'CONFIG_SNAPSHOT'
+export type V2CollectionHistoryOperation = 'FIT_AP_OPTICAL' | 'SWITCH_LLDP' | 'AC_MESH_LINK' | 'MR_MESH_LINK' | 'MR_MESH_SWITCH_HISTORY' | 'MR_CHANNEL_BUSY' | 'HEARTBEAT' | 'SYSLOG' | 'AC_FIT_AP_RESOURCES' | 'SWITCH_PORT_INVENTORY' | 'CONFIG_SNAPSHOT' | 'DEVICE_DIAGNOSTIC'
 
 export interface V2CollectionHistoryItem {
   task_id: string

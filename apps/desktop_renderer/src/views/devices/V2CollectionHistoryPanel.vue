@@ -20,7 +20,7 @@ import { exportDefinition } from '../../platform/exportActionRegistry'
 const props = withDefaults(defineProps<{
   siteId: IntegerWireId
   launchId: string
-  operation: Extract<V2CollectionHistoryOperation, 'FIT_AP_OPTICAL' | 'SWITCH_LLDP' | 'MR_MESH_LINK' | 'MR_MESH_SWITCH_HISTORY' | 'MR_CHANNEL_BUSY' | 'AC_MESH_LINK' | 'AC_FIT_AP_RESOURCES' | 'SWITCH_PORT_INVENTORY'>
+  operation: Extract<V2CollectionHistoryOperation, 'FIT_AP_OPTICAL' | 'SWITCH_LLDP' | 'MR_MESH_LINK' | 'MR_MESH_SWITCH_HISTORY' | 'MR_CHANNEL_BUSY' | 'AC_MESH_LINK' | 'AC_FIT_AP_RESOURCES' | 'SWITCH_PORT_INVENTORY' | 'DEVICE_DIAGNOSTIC'>
   deviceId: IntegerWireId
   addressId: IntegerWireId
   addressRole?: string
@@ -67,6 +67,7 @@ function displayField(field:string|number) { return labels[String(field)]??Strin
 const operationLabels:Record<string,string>={
   MR_MESH_LINK:'MR Mesh-Link',MR_MESH_SWITCH_HISTORY:'MR 主链路切换记录',MR_CHANNEL_BUSY:'MR Channel Busy',AC_MESH_LINK:'AC Mesh-Link',FIT_AP_OPTICAL:'FIT-AP 光衰',
   SWITCH_LLDP:'交换机 LLDP',SWITCH_PORT_INVENTORY:'交换机端口',AC_FIT_AP_RESOURCES:'AC/FIT-AP 资源',
+  DEVICE_DIAGNOSTIC:'设备诊断',
 }
 const operationLabel=computed(()=>operationLabels[props.operation]??props.operation)
 function localTime(ms:number) {

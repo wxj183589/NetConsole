@@ -103,7 +103,7 @@ const switchPortScopeIds = switchScopeIds
 const acResourceScopeIds = ['site_id', 'ac_id', 'address_id', 'source_id', 'generation_id']
 const credentialScopeIds = operation => operation === 'fit-ap' ? opticalScopeIds
   : operation === 'switch-lldp' ? switchScopeIds
-    : ['mr-mesh-link', 'mr-mesh-switch-history', 'mr-channel-busy', 'ac-mesh-link', 'config-snapshot'].includes(operation) ? switchScopeIds
+    : ['mr-mesh-link', 'mr-mesh-switch-history', 'mr-channel-busy', 'ac-mesh-link', 'config-snapshot', 'device-diagnostic'].includes(operation) ? switchScopeIds
     : operation === 'switch-port-inventory' ? switchPortScopeIds
     : operation === 'ac-fit-ap-resources' ? acResourceScopeIds
       : (() => { throw new Error('Invalid collector operation') })()
@@ -171,21 +171,22 @@ async function confirmCollectionPersistence(baseUrl, token, scope, result, opera
     throw new Error('Collection Tasks persistence was not authenticated')
   }
   const task = await readBoundBody(taskResponse)
-  const operationName = operation === 'switch-lldp' ? 'SWITCH_LLDP'
+  const operationName = operation === 'device-diagnostic' ? 'DEVICE_DIAGNOSTIC'
+    : operation === 'switch-lldp' ? 'SWITCH_LLDP'
     : operation === 'switch-port-inventory' ? 'SWITCH_PORT_INVENTORY'
       : operation === 'ac-fit-ap-resources' ? 'AC_FIT_AP_RESOURCES' : operation === 'mr-mesh-link' ? 'MR_MESH_LINK' : operation === 'mr-mesh-switch-history' ? 'MR_MESH_SWITCH_HISTORY' : operation === 'mr-channel-busy' ? 'MR_CHANNEL_BUSY' : operation === 'ac-mesh-link' ? 'AC_MESH_LINK' : operation === 'config-snapshot' ? 'CONFIG_SNAPSHOT' : 'FIT_AP_OPTICAL'
   // LLDP can stop after durable reception but before Facts publication.
   // Its historical terminal state is CANCELLED, not RAW_ONLY. Accept only a
   // caller-declared cancelled raw result with exact session and sealed proof.
   const cancelledLldp = operation === 'switch-lldp' && result.status === 'raw_only' && result.reason === 'cancelled'
-  const expectedState = result.status === 'observed' ? 'COMPLETED' : cancelledLldp ? 'CANCELLED' : 'RAW_ONLY'
-  const expectedOutcome = cancelledLldp ? 'CANCELLED' : result.status.toUpperCase()
+  const expectedState = result.status === 'observed' ? 'COMPLETED' : cancelledLldp ? 'CANCELLED' : result.status === 'failed' ? 'FAILED' : result.status === 'cancelled' ? 'CANCELLED' : 'RAW_ONLY'
+  const expectedOutcome = cancelledLldp ? 'CANCELLED' : result.status === 'cancelled' ? 'CANCELLED' : result.status.toUpperCase()
   if (cancelledLldp && (!canonicalSite(String(result.session_id)) || !/^[a-f0-9]{64}$/.test(result.raw_receipt_sha256))) {
     throw new Error('Stopped LLDP omitted exact sealed Raw evidence')
   }
   if (String(task.site_id) !== scope.site_id || task.launch_id !== scope.launch_id
       || String(task.task_id) !== taskId || task.operation !== operationName
-      || (['mr-mesh-link', 'mr-mesh-switch-history', 'mr-channel-busy', 'ac-mesh-link', 'config-snapshot'].includes(operation) && String(task.session_id) !== String(result.session_id))
+      || (['mr-mesh-link', 'mr-mesh-switch-history', 'mr-channel-busy', 'ac-mesh-link', 'config-snapshot', 'device-diagnostic'].includes(operation) && String(task.session_id) !== String(result.session_id))
       || (cancelledLldp && String(task.session_id) !== String(result.session_id))
       || task.state !== expectedState || task.outcome !== expectedOutcome
       || (result.status === 'observed'
@@ -195,7 +196,7 @@ async function confirmCollectionPersistence(baseUrl, token, scope, result, opera
   }
   const history = new URLSearchParams({
     site_id: scope.site_id, requested_launch_id: scope.launch_id, operation: operationName,
-    device_id: operation === 'switch-lldp' || operation === 'switch-port-inventory' || operation === 'mr-mesh-link' || operation === 'mr-mesh-switch-history' || operation === 'mr-channel-busy' || operation === 'ac-mesh-link' || operation === 'config-snapshot'
+    device_id: operation === 'switch-lldp' || operation === 'switch-port-inventory' || operation === 'mr-mesh-link' || operation === 'mr-mesh-switch-history' || operation === 'mr-channel-busy' || operation === 'ac-mesh-link' || operation === 'config-snapshot' || operation === 'device-diagnostic'
       ? scope.device_id : operation === 'ac-fit-ap-resources' ? scope.ac_id : scope.fit_ap_id,
     address_id: scope.address_id,
   })
@@ -213,6 +214,10 @@ async function confirmCollectionPersistence(baseUrl, token, scope, result, opera
         String(item.session_id) !== String(result.session_id)
         || !/^[a-f0-9]{64}$/.test(result.raw_receipt_sha256)
         || item.raw_receipt_sha256 !== result.raw_receipt_sha256))
+      || (operation === 'device-diagnostic' && (String(item.session_id) !== String(result.session_id)
+        || (result.raw_receipt_sha256
+          ? (!/^[a-f0-9]{64}$/.test(result.raw_receipt_sha256) || item.raw_receipt_sha256 !== result.raw_receipt_sha256)
+          : item.raw_receipt_sha256 !== null)))
       || (cancelledLldp && (
         String(item.session_id) !== String(result.session_id) || String(item.site_id) !== scope.site_id
         || item.operation !== operationName || String(item.device_id) !== scope.device_id
@@ -226,18 +231,22 @@ async function confirmCollectionPersistence(baseUrl, token, scope, result, opera
         : item.fact_count !== null)) {
     throw new Error('Collection History index differs from the completed caller result')
   }
-  const rawResponse = await fetchImpl(baseUrl + `/api/v2/integer/collection-history/${taskId}/raw?` + scoped, {
-    method: 'GET', redirect: 'error', headers,
-  })
-  if (!rawResponse.ok || rawResponse.headers.get('cache-control') !== 'no-store'
-      || (['mr-mesh-link', 'mr-mesh-switch-history', 'mr-channel-busy', 'ac-mesh-link', 'config-snapshot'].includes(operation) && rawResponse.headers.get('x-netconsole-raw-receipt-sha256') !== result.raw_receipt_sha256)
-      || (cancelledLldp && rawResponse.headers.get('x-netconsole-raw-receipt-sha256') !== result.raw_receipt_sha256)) {
-    throw new Error('Collection Raw replay was not authenticated')
-  }
-  const raw = await rawResponse.arrayBuffer()
-  if (raw.byteLength < 1 || (cancelledLldp
-    && rawResponse.headers.get('x-netconsole-raw-payload-sha256') !== createHash('sha256').update(Buffer.from(raw)).digest('hex'))) {
-    throw new Error('Collection Raw replay was not authenticated')
+  if (result.raw_receipt_sha256) {
+    const rawResponse = await fetchImpl(baseUrl + `/api/v2/integer/collection-history/${taskId}/raw?` + scoped, {
+      method: 'GET', redirect: 'error', headers,
+    })
+    if (!rawResponse.ok || rawResponse.headers.get('cache-control') !== 'no-store'
+        || (['mr-mesh-link', 'mr-mesh-switch-history', 'mr-channel-busy', 'ac-mesh-link', 'config-snapshot', 'device-diagnostic'].includes(operation) && rawResponse.headers.get('x-netconsole-raw-receipt-sha256') !== result.raw_receipt_sha256)
+        || (cancelledLldp && rawResponse.headers.get('x-netconsole-raw-receipt-sha256') !== result.raw_receipt_sha256)) {
+      throw new Error('Collection Raw replay was not authenticated')
+    }
+    const raw = await rawResponse.arrayBuffer()
+    if (raw.byteLength < 1 || (cancelledLldp
+      && rawResponse.headers.get('x-netconsole-raw-payload-sha256') !== createHash('sha256').update(Buffer.from(raw)).digest('hex'))) {
+      throw new Error('Collection Raw replay was not authenticated')
+    }
+  } else if (operation === 'device-diagnostic' && result.status === 'raw_only') {
+    throw new Error('Device diagnostic Raw receipt was not committed')
   }
 }
 
@@ -251,31 +260,32 @@ export async function collectApprovedFitApOptical(baseUrl, token, scope, dispatc
   const isMrMesh = operation === 'mr-mesh-link' || isMrSwitchHistory || operation === 'mr-channel-busy'
   const isAcMesh = operation === 'ac-mesh-link'
   const isConfig = operation === 'config-snapshot'
+  const isDiagnostic = operation === 'device-diagnostic'
   const isMesh = isMrMesh || isAcMesh
-  const endpoint = isConfig ? 'config-snapshot' : isSwitch ? 'switch-lldp' : isSwitchPortInventory ? 'switch-port-inventory'
+  const endpoint = isDiagnostic ? 'device-diagnostic' : isConfig ? 'config-snapshot' : isSwitch ? 'switch-lldp' : isSwitchPortInventory ? 'switch-port-inventory'
     : isAcMesh ? 'ac-mesh-link' : isMrMesh ? operation : isAcResource ? 'ac-fit-ap-resources' : 'fit-ap-optical'
-  const requestHeader = isConfig ? 'X-NetConsole-Config-Snapshot-Request' : isSwitch ? 'X-NetConsole-Switch-Request'
+  const requestHeader = isDiagnostic ? 'X-NetConsole-Device-Diagnostic-Request' : isConfig ? 'X-NetConsole-Config-Snapshot-Request' : isSwitch ? 'X-NetConsole-Switch-Request'
     : isSwitchPortInventory ? 'X-NetConsole-Switch-Port-Request'
     : isAcMesh ? 'X-NetConsole-AC-Mesh-Request' : isMrSwitchHistory ? 'X-NetConsole-MR-Switch-History-Request' : operation === 'mr-channel-busy' ? 'X-NetConsole-MR-Channel-Busy-Request' : isMrMesh ? 'X-NetConsole-MR-Mesh-Request' : isAcResource ? 'X-NetConsole-AC-Resource-Request' : 'X-NetConsole-Optical-Request'
   const query = new URLSearchParams({
     site_id: checked.site_id, requested_launch_id: checked.launch_id,
-    ...(isSwitch || isSwitchPortInventory || isMesh || isConfig ? { device_id: checked.device_id }
+    ...(isSwitch || isSwitchPortInventory || isMesh || isConfig || isDiagnostic ? { device_id: checked.device_id }
       : isAcResource ? { ac_id: checked.ac_id } : { fit_ap_id: checked.fit_ap_id }),
     address_id: checked.address_id,
     ...(operation === 'mr-channel-busy' && radio !== undefined ? { radio: String(radio) } : {}),
   })
   const response = await fetchImpl(baseUrl + `/api/v2/integer/catalog/${endpoint}/collect?` + query, {
     method: 'POST', redirect: 'error', headers: { 'X-NetConsole-Session': token, [requestHeader]: dispatchId },
-    signal: AbortSignal.timeout(isConfig ? 150000 : 75000),
+    signal: AbortSignal.timeout(isConfig || isDiagnostic ? 660000 : 75000),
   })
   if (!response.ok || response.headers.get('cache-control') !== 'no-store') return { status: 'failed' }
   const result = await readBoundBody(response)
   if (String(result?.site_id) !== scope.site_id || result?.launch_id !== scope.launch_id
-      || ((isSwitch || isSwitchPortInventory || isAcResource || isMesh || isConfig) && (
-        String(result?.[isSwitch || isSwitchPortInventory || isMesh || isConfig ? 'device_id' : 'ac_id'])
-          !== (isSwitch || isSwitchPortInventory || isMesh || isConfig ? scope.device_id : scope.ac_id)
+      || ((isSwitch || isSwitchPortInventory || isAcResource || isMesh || isConfig || isDiagnostic) && (
+        String(result?.[isSwitch || isSwitchPortInventory || isMesh || isConfig || isDiagnostic ? 'device_id' : 'ac_id'])
+          !== (isSwitch || isSwitchPortInventory || isMesh || isConfig || isDiagnostic ? scope.device_id : scope.ac_id)
         || String(result?.address_id) !== scope.address_id))
-      || !['observed', 'raw_only'].includes(result?.status)
+      || !(isDiagnostic ? ['observed','raw_only','failed','cancelled'].includes(result?.status) : ['observed', 'raw_only'].includes(result?.status))
       || (isConfig && result.status === 'observed' && result.count !== 2)
       || (result.status === 'observed' ? !Number.isSafeInteger(result.count) || result.count < 0 : result.count !== null)) {
     throw new Error('Unconfirmed owned collection')
@@ -1231,8 +1241,8 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             if (msg.runtime_collection_operations !== undefined) {
               const operations = msg.runtime_collection_operations
               if (surface !== 'product' || copyReadonly || !Array.isArray(operations)
-                || operations.length > 8 || new Set(operations).size !== operations.length
-                || operations.some(operation => !['fit-ap','switch-lldp','switch-port-inventory','ac-fit-ap-resources','mr-mesh-link','mr-mesh-switch-history','mr-channel-busy','ac-mesh-link','config-snapshot'].includes(operation))) {
+                || operations.length > 10 || new Set(operations).size !== operations.length
+                || operations.some(operation => !['fit-ap','switch-lldp','switch-port-inventory','ac-fit-ap-resources','mr-mesh-link','mr-mesh-switch-history','mr-channel-busy','ac-mesh-link','config-snapshot','device-diagnostic'].includes(operation))) {
                 throw new Error('Invalid trusted runtime finite operations')
               }
               runtimeCollectionOperations = Object.freeze([...operations])

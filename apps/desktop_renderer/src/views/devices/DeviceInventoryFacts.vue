@@ -23,7 +23,7 @@ const collecting = ref(false)
 const collectionResult = ref<SwitchLldpCollectionResult>()
 const collectionUnconfirmed = ref(false)
 const opticalCollecting = ref(false)
-const opticalCollectionResult = ref<'observed' | 'raw_only' | 'failed' | 'unconfirmed'>()
+const opticalCollectionResult = ref<'observed' | 'raw_only' | 'failed' | 'cancelled' | 'unconfirmed'>()
 const addresses = computed(() => props.detail.addresses.items.filter(row => row.role === 'PRIMARY' || row.role === 'BACKUP'))
 const kind = computed(() => props.detail.device.kind)
 const next = computed(() => lldp.value?.next_cursor ?? optical.value?.next_cursor ?? null)
@@ -216,6 +216,7 @@ async function readOptical(cursor?: string) {
       <p v-else-if="opticalCollectionResult === 'observed'" role="status">本次光衰已发布。</p>
       <p v-else-if="opticalCollectionResult === 'raw_only'" role="alert">原始光衰数据已保存，但本次未发布当前事实。</p>
       <p v-else-if="opticalCollectionResult === 'failed'" role="alert">本次光衰采集失败，未更新当前事实。</p>
+      <p v-else-if="opticalCollectionResult === 'cancelled'" role="status">本次光衰采集已取消。</p>
       <p v-else-if="opticalCollectionResult === 'unconfirmed'" role="alert">本次光衰结果未确认，不会自动重试，请刷新核对。</p>
       <p v-if="!optical.items.length" role="status">该地址没有已验证的当前光功率记录。</p>
       <dl v-for="(row, index) in optical.items" :key="index" class="fact-row">

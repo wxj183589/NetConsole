@@ -1,0 +1,127 @@
+from types import SimpleNamespace
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from netconsole.application.rail_transit import v2_config_snapshot_capture as capture
+from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER
+from netconsole.backend import v2_persistent_device_diagnostic as routes
+from netconsole.backend import v2_product_runtime_config_snapshot as owner_module
+from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+from threading import Event
+import json
+import pytest
+
+
+def test_device_diagnostic_keeps_registered_profile_output_as_raw_only(monkeypatch):
+    monkeypatch.setattr(capture, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.setattr(owner_module, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    target = capture.IntegerConfigSnapshotTarget(1, 2, 3, 4, 5, 6, "BACKUP", "192.0.2.1")
+    budget = ResourceBudget()
+    commands = []
+    raw = []
+
+    class Session:
+        host = target.address
+
+        def send_command_timing(self, command, **kwargs):
+            commands.append((command, kwargs))
+            return f"<fixture>{command}\r\nsynthetic diagnostic output\r\n<fixture>"
+
+    stamp, payload = owner_module.capture_device_diagnostic(
+        target, device_kind="switch", session=Session(), budget=budget,
+        sample=lambda: ResourceSample(budget.disk_soft_bytes + 1), stop=Event(),
+        persist_raw=lambda body, observed_at_ns: raw.append((body, observed_at_ns)),
+    )
+
+    assert raw == [(payload, stamp)]
+    document = json.loads(payload)
+    assert document["kind"] == "device-diagnostic"
+    assert document["scope"]["device_id"] == 5
+    assert [entry["command"] for entry in document["commands"]] == [
+        "screen-length disable", "display diagnostic-information", "n",
+    ]
+    assert len(commands) == 3
+    assert all(call[1]["strip_prompt"] is False and call[1]["strip_command"] is False for call in commands)
+
+    with pytest.raises(PermissionError):
+        owner_module.capture_device_diagnostic(
+            target, device_kind="fit_ap", session=Session(), budget=budget,
+            sample=lambda: ResourceSample(budget.disk_soft_bytes + 1), stop=Event(),
+            persist_raw=lambda body, observed_at_ns: None,
+        )
+
+
+def test_device_diagnostic_route_requires_exact_private_native_dispatch(monkeypatch, tmp_path):
+    calls = []
+
+    class Scheduler:
+        pass
+
+    class Owner:
+        operation = "DEVICE_DIAGNOSTIC"
+        live_static_enrollment = SimpleNamespace(catalog=SimpleNamespace(root=tmp_path))
+
+        def matches(self, catalog, launch_id):
+            return catalog.root == tmp_path and launch_id == "a" * 32
+
+        def has_request(self, request_id):
+            return request_id == "b" * 32
+
+        def run_scheduled(self, scheduler, device_id, address_id, request_id, active):
+            calls.append((scheduler, device_id, address_id, request_id, active()))
+            return {
+                "task_id": "91", "session_id": "92", "outcome": "RAW_ONLY",
+                "raw_receipt_sha256": "c" * 64,
+            }
+
+    monkeypatch.setattr(routes, "ProductRuntimeConfigSnapshotCoordinator", Owner)
+    monkeypatch.setattr(routes, "CollectionScheduler", Scheduler)
+    scheduler = Scheduler()
+    active = lambda: True
+    site = SimpleNamespace(site_id=7, directory=tmp_path / "7", active=active)
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def authenticate(request, call_next):
+        request.state.desktop_session_authenticated = request.headers.get(DESKTOP_SESSION_HEADER) == "d" * 32
+        return await call_next(request)
+
+    routes.install_persistent_device_diagnostic_routes(app, site, "a" * 32, owner=Owner(), scheduler=scheduler)
+    endpoint = "/api/v2/integer/catalog/device-diagnostic/collect"
+    params = {
+        "site_id": "7", "requested_launch_id": "a" * 32,
+        "device_id": "9007199254740993", "address_id": "9007199254740994",
+    }
+    headers = {DESKTOP_SESSION_HEADER: "d" * 32, "x-netconsole-device-diagnostic-request": "b" * 32}
+
+    with TestClient(app) as client:
+        denied = client.post(endpoint, params=params, headers={DESKTOP_SESSION_HEADER: "x" * 32})
+        assert denied.status_code == 401
+        assert denied.headers["cache-control"] == "no-store"
+
+        wrong_request = client.post(endpoint, params=params, headers={
+            DESKTOP_SESSION_HEADER: "d" * 32,
+            "x-netconsole-device-diagnostic-request": "e" * 32,
+        })
+        assert wrong_request.status_code == 403
+
+        response = client.post(endpoint, params=params, headers=headers)
+        assert response.status_code == 200, response.text
+        assert response.json() == {
+            "site_id": "7", "launch_id": "a" * 32,
+            "device_id": "9007199254740993", "address_id": "9007199254740994",
+            "task_id": "91", "session_id": "92", "status": "raw_only",
+            "count": None, "raw_receipt_sha256": "c" * 64,
+        }
+        assert calls == [(scheduler, 9007199254740993, 9007199254740994, "b" * 32, True)]
+
+        for changed in (
+            params | {"device_id": "01"},
+            params | {"address_id": "1", "extra": "unexpected"},
+            params | {"site_id": "8"},
+        ):
+            result = client.post(endpoint, params=changed, headers=headers)
+            assert result.status_code in {400, 409}
+        assert len(calls) == 1
