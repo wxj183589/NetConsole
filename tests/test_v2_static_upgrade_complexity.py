@@ -83,3 +83,26 @@ def test_export_single_preflight_preserves_refusal_of_protected_existing_identit
     after=upgrade._canonical(value)
     with pytest.raises(ValueError,match="cannot modify"):
         upgrade.create_static_upgrade(before,after,site_id=1)
+
+
+def test_schema8_upgrade_carries_new_device_engineering_attributes():
+    before_value=json.loads(synthetic_static_snapshot(2))
+    before_value["schema"]=8
+    before_value["records"]["device_engineering_attributes"]=[
+        {"device_id":device_id,"project_phase":"unspecified","debugging_status":"unspecified",
+         "work_scope_status":"included","updated_at_ns":updated_at}
+        for device_id,updated_at in ((1,11),(2,22))
+    ]
+    after_value=json.loads(json.dumps(before_value))
+    after_value["records"]["devices"].append({"device_id":3,"name":"synthetic-switch-3","kind":"switch",
+                                                   "org_id":1,"retired":False})
+    after_value["records"]["device_engineering_attributes"].append(
+        {"device_id":3,"project_phase":"phase_1","debugging_status":"included",
+         "work_scope_status":"included","updated_at_ns":33}
+    )
+    before=upgrade._canonical(before_value)
+    after=upgrade._canonical(after_value)
+    _previous,_target,delta=upgrade.compare_additive_static(before,after,site_id=1)
+    assert delta["device_engineering_attributes"] == [after_value["records"]["device_engineering_attributes"][-1]]
+    package=upgrade.create_static_upgrade(before,after,site_id=1)
+    assert json.loads(package)["schema"] == 1
