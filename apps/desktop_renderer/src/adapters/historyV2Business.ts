@@ -292,6 +292,9 @@ export const syslogHistoryAdapter: HistoryV2Adapter = {
     result.page_info = { count: logs.items.length, total: logs.total }
     result.truncated = more || Boolean(diagnostic?.truncated)
     result.next_cursor = more && page < 200 ? String(page + 1) : null
+    if (more && page >= 200) {
+      result.source_status = [result.source_status, '已达到 Syslog 分页读取上限，当前结果仍有未读取记录'].filter(Boolean).join(' · ')
+    }
     return result
   },
 }

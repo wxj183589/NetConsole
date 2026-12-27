@@ -135,4 +135,19 @@ describe('History V2 business sources', () => {
     expect(result.next_cursor).toBe('2')
     expect(result.events[0]?.raw_ref).toContain('raw-1')
   })
+
+  it('reports unread Syslog records when the final supported page is reached', async () => {
+    vi.mocked(listGroundSyslogRecords).mockResolvedValue({
+      items: Array.from({ length: 200 }, (_, index) => ({
+        receive_time: end, severity: 'info', raw_text: `page-200-${index}`, event_type: 'message',
+      })),
+      page: 200, page_size: 200, total: 40_001, total_exact: true,
+    } as unknown as Awaited<ReturnType<typeof listGroundSyslogRecords>>)
+
+    const result = await syslogHistoryAdapter.query({ ...query, cursor: '200' })
+
+    expect(result.truncated).toBe(true)
+    expect(result.next_cursor).toBeNull()
+    expect(result.source_status).toContain('已达到 Syslog 分页读取上限')
+  })
 })
