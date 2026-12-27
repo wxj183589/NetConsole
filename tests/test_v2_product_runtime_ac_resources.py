@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import sqlite3
-from threading import Event
+from threading import Event, RLock
 from types import SimpleNamespace
 
 import pytest
@@ -97,6 +97,72 @@ def test_ac_resource_parent_admission_rejects_invalid_attempt_metadata(changes):
     values = {"child_ref": "c" * 64, "attempt_number": 1, "parent_revision": 1} | changes
     with pytest.raises(PermissionError):
         _require_parent_child_admission_metadata(SimpleNamespace(**values), "c" * 64)
+
+
+def test_ac_parent_child_dispatch_revalidates_saved_credential_after_queue(monkeypatch):
+    from netconsole.backend import v2_product_runtime_ac_resources as module
+    from netconsole.backend import v2_product_ssh_credentials
+    from netconsole.core.v2_collection_scheduler import ScheduleAdmission
+
+    credential_available = {"value": True}
+
+    class Store:
+        def __init__(self, _runtime):
+            self.runtime = _runtime
+
+        def resolve(self, *_args, **_kwargs):
+            if credential_available["value"]:
+                return SimpleNamespace(port=22, username="fixture", password="synthetic")
+            return None
+
+    class Scheduler:
+        def submit(self, _job, _scope, run, **_kwargs):
+            credential_available["value"] = False
+
+            class Queued:
+                def result(self, timeout=None):
+                    return run(Event())
+
+            return ScheduleAdmission.ACCEPTED, Queued()
+
+    class Batch:
+        scheduler = Scheduler()
+        lease_active = staticmethod(lambda: True)
+
+        def __init__(self):
+            self.credential_reads = 0
+
+        def _credential_key(self, _store, _target):
+            self.credential_reads += 1
+            return ("exact-address-scope", "AC-01")
+
+    monkeypatch.setattr(v2_product_ssh_credentials, "ProductSshCredentialStore", Store)
+    coordinator = object.__new__(module.ProductRuntimeAcResourceCoordinator)
+    coordinator._admission = SimpleNamespace(enrollment=SimpleNamespace(site_id=41))
+    coordinator.operation = "AC_FIT_AP_RESOURCES"
+    coordinator.batch = Batch()
+    coordinator._lock = RLock()
+    coordinator._prepared = {}
+    provided = []
+    coordinator.provide = lambda *args: provided.append(args)
+    coordinator.run = lambda *_args, **_kwargs: True
+    coordinator._parent_child_evidence = lambda _owner: SimpleNamespace(
+        task_id=7, session_id=8, device_id=9, address_id=10, role="PRIMARY",
+    )
+    admission = SimpleNamespace(task_id=7, session_id=8)
+    capture = SimpleNamespace(role="PRIMARY", approved_address="192.0.2.9")
+    owner = SimpleNamespace(
+        _runtime_binding=SimpleNamespace(admission=admission, slot=SimpleNamespace(capture=capture)),
+        pending=SimpleNamespace(scope={"scope": "exact"}),
+    )
+    prepared = SimpleNamespace(request_id="a" * 32, device_id=9, address_id=10, owner=owner)
+    coordinator._prepared[prepared.request_id] = prepared
+
+    with pytest.raises(PermissionError, match="credential unavailable before dispatch"):
+        coordinator.dispatch_parent_child(prepared)
+
+    assert coordinator.batch.credential_reads == 2
+    assert provided == []
 
 _OUTPUTS={
     "display wlan ap all":"AP name APID State Model Serial ID Group name Online time\nAP-01 1 R/M WA6624X SN-01 default 1:00:00\n",

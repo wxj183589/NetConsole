@@ -496,14 +496,21 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
         target=AcResourceBatchTarget(str(device_id),str(address_id),capture.role,capture.approved_address)
         store=ProductSshCredentialStore(self._admission)
         key,_=self.batch._credential_key(store,target)
-        config=store.resolve(device_id,address_id,expected_scope=key)
-        if config is None or not self.batch.lease_active():
+        if not self.batch.lease_active():
             raise PermissionError("AC parent child credential or lease unavailable")
         deadline=monotonic()+_QUEUE_START_SECONDS
         def run(stop):
             if stop.is_set() or monotonic()>=deadline or not self.batch.lease_active():
                 return False
-            self.provide(request_id,owner.pending.scope,config.port,config.username,config.password)
+            if self.batch._credential_key(store,target)[0]!=key:
+                raise PermissionError("AC parent child credential changed before dispatch")
+            config=store.resolve(device_id,address_id,expected_scope=key)
+            if config is None:
+                raise PermissionError("AC parent child credential unavailable before dispatch")
+            try:
+                self.provide(request_id,owner.pending.scope,config.port,config.username,config.password)
+            finally:
+                del config
             return self.run(device_id,address_id,dispatch_id=request_id)
         from netconsole.backend.v2_persistent_collection_admission import catalog_collection_job_id
         admission,future=self.batch.scheduler.submit(catalog_collection_job_id(self.operation,self._admission.enrollment.site_id,device_id),
