@@ -2,10 +2,11 @@
 import { computed,ref,shallowRef,watch,onBeforeUnmount } from 'vue'
 import { ElMessage,type InputInstance } from 'element-plus'
 import { ApiRequestError } from '../../api/client'
-import { createDeviceBatchImport,previewDeviceBatchImport,readDeviceImportWorkbook,type DeviceBatchDestination,type DeviceImportError,type DeviceImportPreview,type DeviceImportRow } from '../../api/v2DeviceInventory'
+import { createDeviceBatchImport,previewDeviceBatchImport,readDeviceImportWorkbook,startDeviceBatchImportReceiptExport,type DeviceBatchDestination,type DeviceImportError,type DeviceImportPreview,type DeviceImportRow } from '../../api/v2DeviceInventory'
 import { getIntegerRuntimeReady,type IntegerCatalogOrganization } from '../../api/v2IntegerCatalog'
 import { getRuntimeConfig,downloadBackendResource } from '../../platform/runtime'
 import { exportDefinition } from '../../platform/exportActionRegistry'
+import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
 import { identity,inventoryDeviceBatchCreateReady } from './deviceInventoryIdentity'
 import { useConfirm } from '../../components/feedback/useConfirm'
 import { t } from '../../i18n/runtime'
@@ -14,6 +15,7 @@ import type { NcTableColumn } from '../../components/table/NcTableColumn'
 const props=defineProps<{modelValue:boolean;expectedSiteId:string;expectedLaunchId:string;destinations:{row:IntegerCatalogOrganization;label:string;valid:boolean}[]}>()
 const emit=defineEmits<{'update:modelValue':[boolean];created:[number]}>()
 const {confirm}=useConfirm()
+const {submitExportAfterDestinationSelected,hasActiveExportAction}=useUserSelectedExport()
 const emptyTable='名称\t类型\t主地址\t备用地址\n'
 const text=ref(emptyTable),destination=ref(''),sourceFile=ref('')
 const workbookFile=shallowRef<File>(),sheets=ref<string[]>([]),selectedSheet=ref('')
@@ -181,6 +183,20 @@ async function submit(){
     if(dispatched)snapshot.value=undefined
   }}finally{if(active(saved.site,saved.launch,stamp))busy.value=false}
 }
+async function exportReceipt(){
+  const saved=confirmed.value,site=props.expectedSiteId,launch=props.expectedLaunchId,stamp=generation
+  if(!saved||busy.value||!active(site,launch,stamp)||hasActiveExportAction('devices.batch_import_receipt'))return
+  busy.value=true
+  try{
+    await submitExportAfterDestinationSelected({
+      action:'devices.batch_import_receipt',
+      suggestedName:'设备批量导入回执.csv',
+      context:{site_id:site,launch_id:launch},
+      submit:()=>startDeviceBatchImportReceiptExport(site,launch,saved.label,saved.rows),
+      taskId:task=>task.id,
+    })
+  }finally{if(generation===stamp)busy.value=false}
+}
 </script>
 <template>
   <el-dialog :model-value="modelValue" title="设备基础资料表格导入" width="min(960px,95vw)" :close-on-click-modal="false" :close-on-press-escape="false" :show-close="!busy" @update:model-value="(v:boolean)=>!busy&&emit('update:modelValue',v)">
@@ -200,6 +216,7 @@ async function submit(){
     <section v-if="confirmed" data-testid="batch-import-receipt">
       <h3>{{t('devices.batch.receipt_title','最近一次已核实的导入回执')}}</h3>
       <p>{{t('devices.batch.receipt_destination','目标组织：')}} {{confirmed.label}}</p>
+      <el-button data-testid="batch-import-export-receipt" :disabled="busy||hasActiveExportAction('devices.batch_import_receipt')" @click="exportReceipt">{{t('devices.batch.receipt_export','导出回执')}}</el-button>
       <NcDataTable table-id="v2-device-import-receipt" route-key="/devices/batch-import-receipt" :data="confirmed.rows" :columns="receiptColumns" row-key="device_id" :max-height="240" />
     </section>
     <template #footer><el-button :disabled="busy" @click="emit('update:modelValue',false)">关闭</el-button><el-button data-testid="batch-import-preview" :disabled="busy||inputKey===null" @click="preview">预览校验</el-button><el-button data-testid="batch-import-confirm" :disabled="!canConfirm" type="primary" @click="submit">确认新建</el-button></template>

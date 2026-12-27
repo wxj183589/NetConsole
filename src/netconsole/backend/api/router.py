@@ -8,6 +8,7 @@ from netconsole.backend.api.config_collection_router import router as config_col
 from netconsole.backend.api.command_reference_router import router as command_reference_router
 from netconsole.backend.api.device_compatibility_router import router as device_compatibility_router
 from netconsole.backend.api.device_management_router import router as device_management_router
+from netconsole.backend.api.device_batch_import_export_router import router as device_batch_import_export_router
 from netconsole.backend.api.device_operations_router import router as device_operations_router
 from netconsole.backend.api.database_upgrade_router import router as database_upgrade_router
 from netconsole.backend.api.file_management_router import router as file_management_router
@@ -63,6 +64,10 @@ api_router.include_router(
     dependencies=[Depends(require_feature("module.command_reference"))],
 )
 api_router.include_router(device_compatibility_router)
+api_router.include_router(
+    device_batch_import_export_router,
+    dependencies=[Depends(require_feature("module.devices"))],
+)
 api_router.include_router(
     ac_management_router,
     dependencies=[Depends(require_feature("module.ac"))],
