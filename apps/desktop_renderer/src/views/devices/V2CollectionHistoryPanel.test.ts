@@ -52,7 +52,7 @@ it('reports Save As cancellation without creating another request', async () => 
   wrapper.unmount()
 })
 
-it.each(['MR_CHANNEL_BUSY','MR_MESH_SWITCH_HISTORY'] as const)('exports the selected exact %s time range and reports Save As cancellation',async operation=>{
+it.each(['MR_MESH_LINK','MR_CHANNEL_BUSY','MR_MESH_SWITCH_HISTORY'] as const)('exports the selected exact %s time range and reports Save As cancellation',async operation=>{
   mocks.downloadBackendResource.mockResolvedValue({status:'cancelled'})
   const wrapper=mount(Panel,{props:{...props,operation,addressRole:'BACKUP'}})
   await wrapper.get('input[aria-label="回传历史开始"]').setValue('2026-12-23T12:00')

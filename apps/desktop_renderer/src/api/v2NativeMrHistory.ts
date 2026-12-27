@@ -200,9 +200,9 @@ export function meshObservationDownloadRequest(target:MrHistoryTarget,options:{a
 }
 
 export function nativeMrArchiveDownloadRequest(
-  target:MrHistoryTarget,operation:Extract<NativeMrArchiveOperation,'MR_MESH_SWITCH_HISTORY'|'MR_CHANNEL_BUSY'>,
+  target:MrHistoryTarget,operation:NativeMrArchiveOperation,
 ):BackendDownloadRequest {
-  const name=operation==='MR_CHANNEL_BUSY'?'mr-channel-busy':'mr-switch-history'
+  const name=operation==='MR_CHANNEL_BUSY'?'mr-channel-busy':operation==='MR_MESH_SWITCH_HISTORY'?'mr-switch-history':'mr-mesh-link'
   return {apiPath:'/api/v2/integer/history-index/mesh-observation-export',
     query:{site_id:target.siteId,requested_launch_id:target.launchId,device_id:target.deviceId,address_id:target.addressId,
       role:target.role,from_at:target.from,before_at:target.before,operation,origin:'NATIVE_CAPTURE',format:'json'},

@@ -215,7 +215,7 @@ async function loadNativeMrArchive(next=false) {
 
 async function exportNativeMrArchive() {
   const operation=nativeMrArchiveOperation.value,role=props.addressRole
-  if(!operation||operation==='MR_MESH_LINK'||!role||!['PRIMARY','BACKUP'].includes(role)||nativeMrArchiveExporting.value)return
+  if(!operation||!role||!['PRIMARY','BACKUP'].includes(role)||nativeMrArchiveExporting.value)return
   const start=Date.parse(rangeStart.value),end=Date.parse(rangeEnd.value)
   if(!Number.isFinite(start)||!Number.isFinite(end)||start>=end||end-start>31*86400000){
     nativeMrArchiveExportNotice.value='请选择有效的 31 天以内 MR 历史时间范围。';return
@@ -469,7 +469,7 @@ async function openSwitchHistory(item: V2CollectionHistoryItem) {
       <button v-if="operation==='FIT_AP_OPTICAL'" type="button" :disabled="state==='loading'" data-testid="local-optical-history" @click="loadLocalOptical()">查看本机光衰历史数值</button>
       <button v-if="operation==='FIT_AP_OPTICAL'" type="button" :disabled="state==='loading' || exporting || !addressRole" data-testid="export-optical-history" @click="exportOpticalHistory()">{{ exporting ? '导出中…' : '导出光衰历史 JSON' }}</button>
       <button v-if="nativeMrArchiveOperation && addressRole" type="button" data-testid="native-mr-archive-history" :disabled="state==='loading'" @click="loadNativeMrArchive()">读取 31 天 MR 历史</button>
-      <button v-if="nativeMrArchiveOperation && nativeMrArchiveOperation!=='MR_MESH_LINK' && addressRole" type="button" data-testid="native-mr-archive-export" :disabled="nativeMrArchiveExporting" @click="exportNativeMrArchive()">{{nativeMrArchiveExporting?'导出中…':'导出 MR 历史 JSON'}}</button>
+      <button v-if="nativeMrArchiveOperation && addressRole" type="button" data-testid="native-mr-archive-export" :disabled="nativeMrArchiveExporting" @click="exportNativeMrArchive()">{{nativeMrArchiveExporting?'导出中…':'导出 MR 历史 JSON'}}</button>
       <button v-if="nativeMrArchiveMode && nativeMrArchiveCursor" type="button" data-testid="native-mr-archive-next" :disabled="state==='loading'" @click="loadNativeMrArchive(true)">下一页 MR 历史</button>
       <button v-if="localOptical&&localOpticalCursor" type="button" :disabled="state==='loading'" data-testid="local-optical-next" @click="loadLocalOptical(true)">下一页本机光衰</button>
       <button type="button" :data-testid="operation === 'AC_MESH_LINK' ? 'imported-ac-mesh-history' : operation === 'MR_MESH_LINK' ? 'imported-mr-mesh-history' : 'imported-resource-history'" :disabled="state === 'loading' || !importedMeshRoleReady" @click="loadImported()">读取其他电脑回传历史</button>
