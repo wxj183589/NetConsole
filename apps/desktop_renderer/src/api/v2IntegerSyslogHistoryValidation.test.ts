@@ -19,6 +19,13 @@ it('rejects a malformed formal Syslog History page', async () => {
   await expect(getIntegerSyslogHistory('41', 'b'.repeat(32), scope)).rejects.toThrow('Syslog History')
 })
 
+it.each(['00', '01766275199999999999', '9223372036854775808'])('rejects a Syslog receipt outside the canonical int64 nanosecond contract (%s)', async received_ns => {
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+    ...base, items: [{ ...item, received_ns }], has_more: false, next_cursor: null,
+  }), { status: 200 })))
+  await expect(getIntegerSyslogHistory('41', 'b'.repeat(32), scope)).rejects.toThrow('Syslog History')
+})
+
 it.each([
   { format: 'unknown' },
   { format: null },
