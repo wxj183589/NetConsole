@@ -54,7 +54,7 @@ it('selects a registered device backup address, runs ordinary native collection 
       if(contentFails)return {...batchContent,address_id:'12'}
       return deferredContent??batchContent
     }
-    if(path.includes('/config-snapshot?'))return {...scope,address_id:new URL(path,'http://localhost').searchParams.get('address_id'),items:captured&&!historyMissing?[{task_id:'13',session_id:'14',observed_at_ns:'1000000000000',outcome:'OBSERVED',fact_count:2},{task_id:'15',session_id:'16',observed_at_ns:'2000000000000',outcome:'OBSERVED',fact_count:2}]:[]}
+    if(path.includes('/config-snapshot?'))return {...scope,address_id:new URL(path,'http://localhost').searchParams.get('address_id'),items:captured&&!historyMissing?[{task_id:'13',session_id:'14',observed_at_ns:'2000000000000',outcome:'OBSERVED',fact_count:2},{task_id:'15',session_id:'16',observed_at_ns:'1000000000000',outcome:'OBSERVED',fact_count:2}]:[]}
     if(path.includes('/config-snapshot/compare?')){
       const query=new URL(path,'http://localhost').searchParams
       expect(query.get('task_id')).toBe('13');expect(query.get('config_type')).toBe('running')

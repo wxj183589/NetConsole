@@ -32,6 +32,7 @@ const rebindNotice=computed(()=>currentAppLocale()==='en_US'
 const available=ref(false),loading=ref(false),busy=ref(false),exporting=ref(false),error=ref(''),message=ref('')
 const devicePanelCollapsed=ref(false)
 const search=ref(''),kind=ref('switch')
+const retiredHistoryMode=ref(false)
 let appliedDeviceFilters={search:'',kind:'switch'}
 const devices=ref<InventoryDevice[]>([]),cursor=ref<string|number|null>(null),selected=ref<InventoryDetail>(),address=ref('')
 const histories=ref<ConfigHistoryItem[]>([]),content=ref<NativeConfigContent>(),resultKind=ref<'running'|'saved'|'compare'>('running')
@@ -62,10 +63,14 @@ let generation=0,disposed=false
 let observedScope:{siteId:string;launchId:string}|undefined
 let listRequest:AbortController|undefined,detailRequest:AbortController|undefined,historyRequest:AbortController|undefined,contentRequest:AbortController|undefined
 const addresses=computed(()=>selected.value?.addresses.items.filter(a=>a.role==='PRIMARY'||a.role==='BACKUP')??[])
-function target():ConfigTarget|undefined {
+function historyTarget():ConfigTarget|undefined {
   const scope=context(),device=selected.value?.device
-  if (!scope||!device||device.retired||!addresses.value.some(a=>String(a.address_id)===address.value)) return
+  if (!scope||!device||!addresses.value.some(a=>String(a.address_id)===address.value)) return
   return {siteId:scope.siteId,launchId:scope.launchId,deviceId:String(device.device_id),addressId:address.value}
+}
+function target():ConfigTarget|undefined {
+  const scope=historyTarget()
+  return selected.value?.device.retired?undefined:scope
 }
 type BatchTarget={device_id:string;address_id:string;role:'PRIMARY'|'BACKUP';address:string;name:string}
 const batchAvailable=computed(()=>getRuntimeConfig().v2ConfigBatch===true&&!!context())
@@ -183,6 +188,7 @@ async function startGroup(){
 const batchStateLabel:Record<string,string>={waiting:'待预检',ready:'预检通过',queued:'排队',preparing:'准备',running:'采集中',observed:'运行与保存配置已保存',raw_only:'仅原始响应',failed:'失败',cancelled:'已取消',not_submitted:'未提交',blocked:'地址或凭据缺失',prepare_unconfirmed:'准备未确认',drain_unconfirmed:'排空未确认'}
 const ready=computed(()=>{const v=target();return !!v&&!groupBusy.value&&canRequestV2NativeCollection('config-snapshot',v.deviceId,v.addressId)})
 const same=(a:ConfigTarget)=> JSON.stringify(target())===JSON.stringify(a)
+const sameHistory=(a:ConfigTarget)=> JSON.stringify(historyTarget())===JSON.stringify(a)
 const tableColumns:NcTableColumn<InventoryDevice>[]=[
   {key:"selection",label:"",type:"selection",valueType:"selection",hideable:false},
   {key:'name',label:'设备名称',valueType:'name',minWidth:170},
@@ -190,6 +196,7 @@ const tableColumns:NcTableColumn<InventoryDevice>[]=[
   {key:'backup_address',label:'备用管理地址',valueType:'ip'},
   {key:'kind',label:'设备类型',valueType:'text',displayValue:row=>row.kind==='ac'?'无线控制器':'交换机'},
 ]
+const historyDeviceColumns=tableColumns.filter(column=>column.key!=="selection")
 const historyColumns:NcTableColumn<ConfigHistoryItem>[]=[
   {key:'selection',label:'',type:'selection',valueType:'selection',hideable:false},
   {key:'observed_at_ns',label:'采集时间',valueType:'text',displayValue:row=>new Date(Number(BigInt(row.observed_at_ns)/1000000n)).toLocaleString()},
@@ -223,7 +230,7 @@ async function load(append=false) {
       {limit:100,...(append&&cursor.value!==null?{afterId:cursor.value}:{}),signal:call.signal})
     if (!scopeSame(scope)||call.signal.aborted||listRequest!==call) return
     if (String(page.site_id)!==scope.siteId||page.launch_id!==scope.launchId)throw new Error('设备目录范围变化')
-    const eligible=page.items.filter(d=>!d.retired&&['switch','ac'].includes(d.kind))
+    const eligible=page.items.filter(d=>d.retired===retiredHistoryMode.value&&['switch','ac'].includes(d.kind))
     devices.value=append?[...devices.value,...eligible]:eligible
     cursor.value=page.has_more?page.next_cursor:null
   } catch {if(scopeSame(scope)&&!call.signal.aborted)error.value='设备列表读取失败'}
@@ -231,20 +238,20 @@ async function load(append=false) {
 }
 async function chooseDevice(row:InventoryDevice) {
   const scope=context()
-  if (!scope||busy.value||row.retired)return
+  if (!scope||busy.value||row.retired!==retiredHistoryMode.value)return
   clearTarget()
   const call=detailRequest=new AbortController()
   try {
     const detail=await getIntegerInventoryDetail(scope.siteId,String(row.device_id),{signal:call.signal})
     if (!scopeSame(scope)||call.signal.aborted||detailRequest!==call)return
-    if (String(detail.site_id)!==scope.siteId||detail.launch_id!==scope.launchId||String(detail.device.device_id)!==String(row.device_id)||detail.device.retired)throw new Error()
+    if (String(detail.site_id)!==scope.siteId||detail.launch_id!==scope.launchId||String(detail.device.device_id)!==String(row.device_id)||detail.device.retired!==retiredHistoryMode.value)throw new Error()
     selected.value=detail
     const first=addresses.value.find(a=>a.role==='PRIMARY')??addresses.value[0]
     address.value=first?String(first.address_id):''
   }catch{if(scopeSame(scope)&&!call.signal.aborted)error.value='管理地址读取失败'}
 }
 async function loadHistory(append=false) {
-  const scope=target()
+  const scope=historyTarget()
   if(append&&(!historyMore.value||historyLoading.value))return
   const before=append?histories.value.at(-1):undefined
   if(!append)clearEvidence()
@@ -253,11 +260,11 @@ async function loadHistory(append=false) {
   historyLoading.value=true
   try{
     const rows=await listNativeConfigHistory(scope,call.signal,before)
-    if(!disposed&&same(scope)&&!call.signal.aborted&&historyRequest===call){
+    if(!disposed&&sameHistory(scope)&&!call.signal.aborted&&historyRequest===call){
       histories.value=append?[...histories.value,...rows.items]:rows.items
       historyMore.value=rows.has_more??rows.items.length===100
     }
-  }catch{if(!disposed&&same(scope)&&!call.signal.aborted)error.value='配置快照历史读取失败'}
+  }catch{if(!disposed&&sameHistory(scope)&&!call.signal.aborted)error.value='配置快照历史读取失败'}
   finally{if(historyRequest===call)historyLoading.value=false}
 }
 async function collect() {
@@ -282,12 +289,12 @@ async function collect() {
   finally{if(current===generation)busy.value=false}
 }
 async function compareLatest() {
-  const scope=target()
+  const scope=historyTarget()
   if(!scope||busy.value||historyLoading.value)return
   clearEvidence()
   const call=historyRequest=contentRequest=new AbortController()
   historyLoading.value=true
-  const current=()=>scopeSame(scope)&&same(scope)&&!call.signal.aborted&&contentRequest===call
+  const current=()=>scopeSame(scope)&&sameHistory(scope)&&!call.signal.aborted&&contentRequest===call
   try{
     let before:ConfigHistoryItem|undefined
     while(current()){
@@ -326,8 +333,8 @@ async function openPersistedSnapshot(scope:ConfigTarget,taskId:string,stillSelec
   }catch{if(current())error.value='快照完整性未确认，正文未显示'}
 }
 function view(row:ConfigHistoryItem) {
-  const scope=target()
-  if(scope&&downloadableHistory(row))return openPersistedSnapshot(scope,row.task_id,()=>same(scope))
+  const scope=historyTarget()
+  if(scope&&downloadableHistory(row))return openPersistedSnapshot(scope,row.task_id,()=>sameHistory(scope))
 }
 function viewBatchSnapshot(item:ConfigBatchItem) {
   const scope=context(),batchId=group.value?.batch_id,taskId=item.task_id
@@ -338,7 +345,7 @@ function viewBatchSnapshot(item:ConfigBatchItem) {
   if(stillPresent())return openPersistedSnapshot({...scope,deviceId:item.device_id,addressId:item.address_id},taskId,stillPresent)
 }
 function snapshotChoice(row:ConfigHistoryItem):SnapshotChoice|undefined{
-  const scope=target(),device=selected.value?.device
+  const scope=historyTarget(),device=selected.value?.device
   const management=addresses.value.find(item=>String(item.address_id)===address.value)
   if(!scope||!device||!management||!completeHistoryRow(row))return
   return {...scope,taskId:row.task_id,configType:snapshotType.value,
@@ -393,9 +400,9 @@ watch(()=>historyExportGuard.value?.(),valid=>{
 async function exportHistory(row:ConfigHistoryItem){
   if(exporting.value||historyLoading.value||!downloadableHistory(row))return
   const choice=snapshotChoice(row)!
-  const frozenTarget=target()!
+  const frozenTarget=historyTarget()!
   const fingerprint=JSON.stringify(row)
-  const current=()=>scopeSame(choice)&&same(frozenTarget)&&snapshotType.value===choice.configType
+  const current=()=>scopeSame(choice)&&sameHistory(frozenTarget)&&snapshotType.value===choice.configType
     &&downloadableHistory(row)&&JSON.stringify(row)===fingerprint
   historyExportGuard.value=current
   const stillCurrent=()=>historyExportGuard.value===current&&current()
@@ -467,27 +474,27 @@ onBeforeUnmount(()=>{disposed=true;unsubscribeRuntime?.();resetGroup();generatio
 <template>
 <section class="config-collection">
   <div class="page-header"><div><h1>配置采集中心</h1><p>采集并比较 H3C 运行配置和保存配置</p></div>
-    <div class="heading-actions"><el-input v-model="search" placeholder="设备名称或管理地址" @keyup.enter="load()"/><el-select v-model="kind" @change="load()"><el-option label="交换机" value="switch"/><el-option label="无线控制器" value="ac"/></el-select><el-button :icon="Search" :disabled="busy" @click="load()">筛选</el-button><el-button :icon="Refresh" :disabled="busy" @click="load()">刷新</el-button><router-link :to="{name:'tasks'}">任务中心</router-link></div>
+    <div class="heading-actions"><el-input v-model="search" placeholder="设备名称或管理地址" @keyup.enter="load()"/><el-select v-model="kind" @change="load()"><el-option label="交换机" value="switch"/><el-option label="无线控制器" value="ac"/></el-select><el-button :icon="Search" :disabled="busy" @click="load()">筛选</el-button><el-button :icon="Refresh" :disabled="busy" @click="load()">刷新</el-button><el-button data-testid="config-retired-history-toggle" :disabled="busy" @click="retiredHistoryMode=!retiredHistoryMode;load()">{{retiredHistoryMode?'在用设备':'退役设备历史'}}</el-button><router-link :to="{name:'tasks'}">任务中心</router-link></div>
   </div>
   <el-alert v-if="awaitingSite" :title="rebindNotice" type="info" :closable="false"/>
   <el-alert v-else-if="!available" title="当前局点尚未启用原生配置采集。请从“文件 → 启用配置采集中心”执行受控备份升级后重新打开局点。" type="info" :closable="false"/>
   <el-alert v-if="error" :title="error" type="error" :closable="false"/><el-alert v-if="message" :title="message" type="info" :closable="false"/>
   <div v-if="available" class="main-grid" :class="{ 'is-device-collapsed':devicePanelCollapsed }">
     <div class="content-card device-card" :class="{ 'is-collapsed':devicePanelCollapsed }">
-      <div class="card-heading"><div><h2>设备选择</h2><p>选择已登记的 H3C 设备及其管理地址</p></div>
+      <div class="card-heading"><div><h2>{{retiredHistoryMode?'退役设备历史':'设备选择'}}</h2><p>{{retiredHistoryMode?'仅查看已有快照，可回放、比较和导出':'选择已登记的 H3C 设备及其管理地址'}}</p></div>
         <el-button link :aria-expanded="!devicePanelCollapsed" aria-controls="config-device-selection" @click="devicePanelCollapsed=!devicePanelCollapsed">{{devicePanelCollapsed?'展开设备选择':'收起设备选择'}}</el-button>
       </div>
       <div id="config-device-selection" v-show="!devicePanelCollapsed" class="device-selection-body">
       <div class="heading-actions">
         <el-select v-model="address" :disabled="busy || !selected" placeholder="管理地址" data-testid="config-address"><el-option v-for="a in addresses" :key="a.address_id" :value="String(a.address_id)" :label="`${a.role==='PRIMARY'?'主':'备'} ${a.address}`"/></el-select>
-        <el-button data-testid="config-collect" type="primary" :loading="busy" :disabled="!ready" @click="collect">采集 running / saved</el-button>
+        <el-button v-if="!retiredHistoryMode" data-testid="config-collect" type="primary" :loading="busy" :disabled="!ready" @click="collect">采集 running / saved</el-button>
       </div>
-      <NcDataTable v-loading="loading" :data="devices" :columns="tableColumns" table-id="config-devices" route-key="/config-collection" row-key="device_id" height="100%" @row-click="chooseDevice" @selection-change="groupSelection=$event"/>
+      <NcDataTable v-loading="loading" :data="devices" :columns="retiredHistoryMode?historyDeviceColumns:tableColumns" table-id="config-devices" route-key="/config-collection" row-key="device_id" height="100%" @row-click="chooseDevice" @selection-change="groupSelection=retiredHistoryMode?[]:$event"/>
       <el-button v-if="cursor!==null" :disabled="loading||busy" @click="load(true)">加载更多设备</el-button>
       </div>
     </div>
     <div class="content-card snapshot-card">
-      <div class="card-heading"><div><h2>快照历史</h2><p>{{selected?.device.name||'请选择设备'}} · {{histories.length}} 次采集</p></div><div class="heading-actions"><el-select v-model="snapshotType" aria-label="配置快照类型" data-testid="config-snapshot-type"><el-option label="运行配置" value="running"/><el-option label="保存配置" value="saved"/></el-select><el-button data-testid="config-latest-diff" :disabled="!target()||busy||historyLoading" @click="compareLatest">{{t('config.history.latest_diff','最新差异')}}</el-button><el-button :disabled="!selected||busy||historyLoading" @click="loadHistory()">刷新历史</el-button></div></div>
+      <div class="card-heading"><div><h2>快照历史</h2><p>{{selected?.device.name||'请选择设备'}} · {{histories.length}} 次采集</p></div><div class="heading-actions"><el-select v-model="snapshotType" aria-label="配置快照类型" data-testid="config-snapshot-type"><el-option label="运行配置" value="running"/><el-option label="保存配置" value="saved"/></el-select><el-button data-testid="config-latest-diff" :disabled="!historyTarget()||busy||historyLoading" @click="compareLatest">{{t('config.history.latest_diff','最新差异')}}</el-button><el-button :disabled="!historyTarget()||busy||historyLoading" @click="loadHistory()">刷新历史</el-button></div></div>
       <div class="comparison-basket" aria-label="配置快照左右选择篮">
         <div class="snapshot-choice" data-testid="left-snapshot-choice"><span>左侧快照</span><strong>{{label(effectiveLeft)}}</strong><el-button v-if="!checkedSnapshots.length" link :disabled="!leftChoice" @click="leftChoice=undefined">清除</el-button></div>
         <div class="snapshot-choice" data-testid="right-snapshot-choice"><span>右侧快照</span><strong>{{label(effectiveRight)}}</strong><el-button v-if="!checkedSnapshots.length" link :disabled="!rightChoice" @click="rightChoice=undefined">清除</el-button></div>
@@ -500,7 +507,7 @@ onBeforeUnmount(()=>{disposed=true;unsubscribeRuntime?.();resetGroup();generatio
       <el-button v-if="historyMore" data-testid="config-history-more" :disabled="busy||historyLoading" :loading="historyLoading" @click="loadHistory(true)">{{t('config.history.load_more','加载更早历史')}}</el-button>
     </div>
   </div>
-  <div v-if="available&&batchAvailable" class="content-card" data-testid="config-batch">
+  <div v-if="available&&batchAvailable&&!retiredHistoryMode" class="content-card" data-testid="config-batch">
     <div class="card-heading"><div><h2>批量只读配置采集</h2><p>逐项选择已登记设备地址，使用各地址本机已保存的凭据；全部预检通过才采集。</p></div>
       <div class="heading-actions"><el-select v-model="groupRole" aria-label="勾选设备管理地址角色"><el-option label="主管理地址" value="PRIMARY"/><el-option label="备用管理地址" value="BACKUP"/></el-select><el-button :disabled="!groupSelection.length||groupSelection.length>64||groupBusy" :loading="previewBusy" @click="addCheckedGroup">加入勾选设备（{{groupSelection.length}}）</el-button><el-button :disabled="!target()||groupBusy||groupTargets.length>=64" @click="addGroupTarget">将当前设备地址加入批次</el-button>
       <el-button type="primary" :disabled="!groupTargets.length||busy||groupBusy||previewBusy||!groupStatusVerified" :loading="groupPending" @click="startGroup">批量只读采集（{{groupTargets.length}}）</el-button>

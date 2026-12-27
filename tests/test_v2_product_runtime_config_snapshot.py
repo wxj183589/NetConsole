@@ -261,6 +261,27 @@ def test_runtime_config_exact_private_prepare_raw_facts_and_rejected_capture(ord
         assert comparison_txt.status_code==200 and "SYNTHETIC" in comparison_txt.text and "LATER_VERSION" in comparison_txt.text
         assert client.get(path+"/"+second["task_id"]+"/export",params=reopened_params|{"config_type":"running","format":"txt"},headers=reopened_headers).status_code==503
         assert client.get(path+"/compare/export",params=comparison|{"requested_launch_id":cold_launch,"format":"txt","right_task_id":second["task_id"]},headers=reopened_headers).status_code==503
+        # Retirement closes collection admission but preserves exact historical readback.
+        with sqlite3.connect(site.directory/"static.sqlite3") as db:
+            db.execute("UPDATE devices SET retired=1 WHERE device_id=?",(device,))
+        retired_history=client.get(path,params=reopened_params,headers=reopened_headers)
+        assert retired_history.status_code==200 and first["task_id"] in {row["task_id"] for row in retired_history.json()["items"]}
+        retired_body=client.get(path+"/"+first["task_id"],params=reopened_params,headers=reopened_headers)
+        assert retired_body.status_code==200 and retired_body.json()["running"]==body["running"]
+        retired_export=client.get(path+"/"+first["task_id"]+"/export",
+            params=reopened_params|{"config_type":"saved","format":"txt"},headers=reopened_headers)
+        assert retired_export.status_code==200 and retired_export.content==body["saved"].encode()
+        from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
+        with cold_runtime.hold_site() as (retired_site,_,__):
+            with pytest.raises(PermissionError):preview_runtime_target(retired_site,device,backup)
+        empty_device=site.register_device("Retired config without history",kind="switch")
+        empty_address=site.register_management_address(empty_device,"PRIMARY","192.0.2.83")
+        with sqlite3.connect(site.directory/"static.sqlite3") as db:
+            db.execute("UPDATE devices SET retired=1 WHERE device_id=?",(empty_device,))
+        empty_scope=reopened_params|{"device_id":str(empty_device),"address_id":str(empty_address)}
+        empty_history=client.get(path,params=empty_scope,headers=reopened_headers)
+        assert empty_history.status_code==200 and empty_history.json()["items"]==[]
+        assert client.get(path+"/"+first["task_id"],params=empty_scope,headers=reopened_headers).status_code==503
 
 
 

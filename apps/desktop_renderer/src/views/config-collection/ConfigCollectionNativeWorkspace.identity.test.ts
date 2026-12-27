@@ -50,6 +50,36 @@ it('rejects configuration history rows that are not strictly newest-first on the
   } finally { wrapper.unmount() }
 })
 
+it('opens retired devices only in a read-only history mode', async () => {
+  const { wrapper, devices, choose } = open()
+  try {
+    await flushPromises()
+    const retired={...devices[0]!,retired:true,name:'Retired switch'}
+    m.api.mockImplementation(async(path:string)=>{
+      const url=new URL(path,'http://localhost'),query=url.searchParams
+      if(url.pathname.endsWith('/catalog/devices'))return {site_id:site,launch_id:launch,items:[retired],next_cursor:null,has_more:false}
+      if(url.pathname.endsWith('/catalog/devices/'+retired.device_id))return {site_id:site,launch_id:launch,device:retired,controller_id:null,controller_name:null,
+        addresses:{items:[{address_id:'11',role:'PRIMARY',address:'192.0.2.1'}],next_cursor:null,has_more:false},
+        ports:{items:[],next_cursor:null,has_more:false},fit_aps:{items:[],next_cursor:null,has_more:false}}
+      if(url.pathname.endsWith('/config-snapshot'))return {site_id:site,launch_id:launch,device_id:retired.device_id,address_id:query.get('address_id'),
+        items:[{task_id:'31',session_id:'32',observed_at_ns:'1000000000000',outcome:'OBSERVED',fact_count:2}],has_more:false}
+      if(url.pathname.endsWith('/config-snapshot/31'))return {site_id:site,launch_id:launch,device_id:retired.device_id,address_id:'11',task_id:'31',
+        observed_at_ns:'1000000000000',running:'archived running',saved:'archived saved',comparison:null}
+      throw new Error('unexpected '+path)
+    })
+    await wrapper.get('[data-testid="config-retired-history-toggle"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Retired switch')
+    await choose(0)
+    expect(wrapper.find('[data-testid="config-collect"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="config-batch"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('1 次采集')
+    await wrapper.findAll('button').find(button=>button.text()==='查看')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('archived running')
+  } finally { wrapper.unmount() }
+})
+
 function open() {
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: site, display_name: '身份隔离 TEST', revision: launch })

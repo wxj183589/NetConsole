@@ -532,20 +532,23 @@ class ProductRuntimeConfigSnapshotCoordinator(RuntimeFiniteSshDrainCoordinator, 
         return self.snapshot_history_page(device_id,address_id,before=before)["items"]
 
     def snapshot_history_page(self,device_id,address_id,*,before=None):
-        from netconsole.repositories.v2_persistent_config_snapshots import list_config_snapshot_page
-        from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
+        from netconsole.repositories.v2_persistent_config_snapshots import (
+            list_config_snapshot_page, preview_config_history_target,
+        )
         with self._admission.hold_site() as (site,_,__):
-            if preview_runtime_target(site,device_id,address_id).kind not in {"switch","ac"}:
+            current=preview_config_history_target(site,device_id,address_id)
+            if current["kind"] not in {"switch","ac"}:
                 raise PermissionError("configuration history requires registered H3C selected target")
             return list_config_snapshot_page(site,device_id,address_id,before=before)
 
     def snapshot_content(self,device_id,address_id,task_id):
-        from netconsole.repositories.v2_persistent_config_snapshots import read_config_snapshot_raw
-        from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
+        from netconsole.repositories.v2_persistent_config_snapshots import (
+            preview_config_history_target, read_config_snapshot_raw,
+        )
         runtime=self._admission
         with runtime.hold_site() as (site,root,held):
-            current=preview_runtime_target(site,device_id,address_id)
-            if current.kind not in {"switch","ac"}:
+            current=preview_config_history_target(site,device_id,address_id)
+            if current["kind"] not in {"switch","ac"}:
                 raise PermissionError("configuration readback requires registered H3C target")
             # Keep both database identities and immutable Raw file handles
             # across exact historical body projection, including cold launch.
@@ -562,7 +565,7 @@ class ProductRuntimeConfigSnapshotCoordinator(RuntimeFiniteSshDrainCoordinator, 
                 raise PermissionError("configuration historical native Raw pin differs")
             target=IntegerConfigSnapshotTarget(**json.loads(payload)["scope"])
             if (target.site_id,target.source_id,target.generation_id,target.device_id,target.address_id,target.role,target.address)!=(
-                    site.site_id,item.source_id,item.generation_id,device_id,address_id,item.role,current.address):
+                    site.site_id,item.source_id,item.generation_id,device_id,address_id,item.role,current["address"]):
                 raise PermissionError("configuration historical Raw target differs")
             facts,texts=project_config_snapshots(target,item.observed_at_ns,payload)
             if rows != tuple((task_id,item.session_id,site.site_id,item.source_id,item.generation_id,device_id,address_id,
