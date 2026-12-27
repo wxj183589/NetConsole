@@ -12,6 +12,7 @@ import GroundNativeMrHistory from '../../components/ground-unattended/GroundNati
 import GroundNativeMrRssi from '../../components/ground-unattended/GroundNativeMrRssi.vue'
 import GroundNativeHistoryPlayback from '../../components/ground-unattended/GroundNativeHistoryPlayback.vue'
 import VehicleQualityHistoryReport from './VehicleQualityHistoryReport.vue'
+import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
 
 const binding = { siteId: '41', launchId: 'a'.repeat(32) }
 const runtime = vi.hoisted(() => ({ binding: undefined as { siteId: string; launchId: string } | undefined, download:vi.fn(async (_request:unknown)=>({status:'saved' as const})), clipboard: vi.fn(async (_text: string) => ({ success: true })), collect: vi.fn(async (_request: unknown) => ({ status: 'observed' as const })), mrApproved: false }))
@@ -25,6 +26,35 @@ vi.mock('../../api/client', async original => ({ ...await original<typeof import
 const api = vi.mocked(apiRequest)
 const slots = { template: '<div><slot/></div>' }
 afterEach(() => { runtime.binding = undefined; runtime.mrApproved = false; vi.unstubAllGlobals(); setSiteContextMode('legacy'); clearSiteContext(); vi.resetAllMocks() })
+
+it('mounts native MR Channel Busy History only for the exact selected V2 site, launch, device, address, and role', async () => {
+  runtime.binding = binding
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({ site_id: '41', revision: binding.launchId })
+  const token = { site_id: 41, launch_id: binding.launchId }
+  const device = { device_id: 21, name: 'MR-A', kind: 'mr', retired: false, org_id: null }
+  const address = { address_id: 23, role: 'BACKUP', address: '192.0.2.2' }
+  api.mockImplementation(async path => {
+    if (path.startsWith('/api/v2/integer/catalog/devices?')) return { ...token, items: [device], has_more: false, next_cursor: null }
+    if (path.startsWith('/api/v2/integer/catalog/devices/21?')) return { ...token, device,
+      addresses: { items: [address], has_more: false, next_cursor: null }, ports: { items: [], has_more: false, next_cursor: null } }
+    throw new Error('Unexpected V2 History request ' + path)
+  })
+  const wrapper = shallowMount(GroundArchiveWmeshSwitches, { props: { nativeMode: true, nativeScope: binding, siteId: '41', mrId: '',
+    startTime: '2026-12-22T00:00:00Z', endTime: '2026-12-22T00:01:00Z', historyOnly: true } })
+  try {
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { nativeDevice: string; nativeAddress: string }
+    vm.nativeDevice = '21'; await flushPromises()
+    vm.nativeAddress = '23'; await flushPromises()
+    const history = wrapper.findComponent(V2CollectionHistoryPanel)
+    expect(history.exists()).toBe(true)
+    expect(history.props()).toMatchObject({ siteId: '41', launchId: binding.launchId, operation: 'MR_CHANNEL_BUSY',
+      deviceId: '21', addressId: '23', addressRole: 'BACKUP' })
+    await wrapper.setProps({ historyOnly: false })
+    expect(wrapper.findComponent(V2CollectionHistoryPanel).exists()).toBe(false)
+  } finally { wrapper.unmount() }
+})
 
 it('analyzes only the selected local observed MR task and discards superseded or invalid evidence', async () => {
   runtime.binding = binding
