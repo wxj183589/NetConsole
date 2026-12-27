@@ -18,6 +18,7 @@ from netconsole.repositories.ground_unattended_repository import (
 from netconsole.services.ground_unattended.deep_scheduler import (
     DeepMrCollectionScheduler,
 )
+from netconsole.services.online_mr.errors import OnlineMrApplicationError
 from netconsole.services.ground_unattended.supervisor import (
     GroundUnattendedSupervisor,
 )
@@ -37,6 +38,32 @@ def test_daily_coverage_prioritizes_pinned_then_unseen_then_partial() -> None:
     )
     assert [item.train_id for item in ordered] == ["pinned", "unseen", "partial"]
     assert "covered" not in {item.train_id for item in ordered}
+
+
+def test_deep_scheduler_recovery_logs_mapping_sync_failure_and_returns() -> None:
+    events: list[dict] = []
+    scheduler = object.__new__(DeepMrCollectionScheduler)
+    scheduler.site_id = "site-a"
+    scheduler.application_service = SimpleNamespace(
+        recover_mappings=lambda **_kwargs: [],
+        list_operations=lambda **_kwargs: (_ for _ in ()).throw(
+            OnlineMrApplicationError("OPERATION_QUERY_FAILED", "mapping store unavailable")
+        ),
+    )
+    scheduler.repository = SimpleNamespace(
+        get_profile=lambda: object(),
+        add_event=lambda **values: events.append(values),
+    )
+
+    scheduler.recover("run-a")
+
+    assert events == [{
+        "run_id": "run-a",
+        "event_type": "deep_recovery_failed",
+        "severity": "warning",
+        "title": "Online MR 深采任务同步恢复失败",
+        "message": "mapping store unavailable",
+    }]
 
 
 def test_supervisor_keeps_scheduler_alive_when_startup_recovery_fails() -> None:

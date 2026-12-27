@@ -96,7 +96,16 @@ class DeepMrCollectionScheduler:
                 title="Online MR 任务映射恢复失败",
                 message=exc.message,
             )
-        self._synchronize_operations(run_id, self.repository.get_profile())
+        try:
+            self._synchronize_operations(run_id, self.repository.get_profile())
+        except OnlineMrApplicationError as exc:
+            self.repository.add_event(
+                run_id=run_id,
+                event_type="deep_recovery_failed",
+                severity="warning",
+                title="Online MR 深采任务同步恢复失败",
+                message=exc.message,
+            )
 
     def tick(
         self, run_id: str, profile, trains: list[dict[str, Any]], *, paused: bool
