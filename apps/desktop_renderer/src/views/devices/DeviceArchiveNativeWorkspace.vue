@@ -7,6 +7,7 @@ import DevicePortRegistration from './DevicePortRegistration.vue'
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { Download, Refresh, Search, View, Edit } from '@element-plus/icons-vue'
 import { downloadBackendResource } from '../../platform/runtime'
+import { exportDefinition } from '../../platform/exportActionRegistry'
 import { getArchiveMetadata, putArchiveMetadata, type DeviceArchiveMetadata } from '../../api/v2DeviceArchiveMetadata'
 import ContextPanel from '../../components/workspace/ContextPanel.vue'
 import NcDataTable from '../../components/table/NcDataTable.vue'
@@ -172,10 +173,11 @@ const exportBusy = ref(false)
 const exportMessage = ref('')
 const exportFilter = computed(() => [props.expectedSiteId, props.expectedLaunchId, group.value, kind.value, search.value].join(':'))
 watch(exportFilter, () => { exportMessage.value = '' }, { flush: 'sync' })
-async function exportArchive() {
+async function exportArchive(format: 'csv' | 'xlsx' = 'csv') {
   if (exportBusy.value || loading.value || !loaded.value || error.value || !rows.value.length) return
   const scope = exportFilter.value
   const query: Record<string, string> = { site_id: props.expectedSiteId, requested_launch_id: props.expectedLaunchId }
+  if (format === 'xlsx') query.format = format
   if (group.value === '__ungrouped__') query.unassigned = 'true'
   else if (group.value) query.org_id = group.value
   if (kind.value) query.kind = kind.value
@@ -183,13 +185,14 @@ async function exportArchive() {
   exportBusy.value = true
   exportMessage.value = ''
   try {
+    const definition = exportDefinition(format === 'xlsx' ? 'devices.archive_xlsx' : 'devices.csv')
     const result = await downloadBackendResource({ apiPath: '/api/v2/integer/catalog/device-archive/export', query,
-      suggestedName: 'NetConsole-V2-设备档案.csv', filters: [{ name: 'CSV 文件', extensions: ['csv'] }] })
+      suggestedName: `NetConsole-V2-设备档案.${format}`, filters: definition.filters })
     if (scope !== exportFilter.value) return
-    if (result.status === 'saved') exportMessage.value = '已保存当前筛选范围的基础档案。'
+    if (result.status === 'saved') exportMessage.value = `已保存当前筛选范围的基础档案 ${format.toUpperCase()}。`
     else if (result.status === 'started') exportMessage.value = '已开始下载当前筛选范围。'
-    else if (result.status === 'failed') exportMessage.value = '导出失败；如范围超过 5000 台，请缩小筛选。'
-  } catch { if (scope === exportFilter.value) exportMessage.value = '档案导出失败，未确认保存。' }
+    else if (result.status === 'failed') exportMessage.value = `档案 ${format.toUpperCase()} 导出失败；如范围超过 5000 台，请缩小筛选。`
+  } catch { if (scope === exportFilter.value) exportMessage.value = `档案 ${format.toUpperCase()} 导出失败，未确认保存。` }
   finally { exportBusy.value = false }
 }
 
@@ -262,6 +265,8 @@ async function readRaw(item: V2CollectionHistoryItem) {
         <div><h1>设备档案</h1><small>{{ siteName }} · 已登记基础资料与真实采集档案</small></div>
         <div><el-button :icon="Download" :loading="exportBusy" :disabled="loading || !loaded || !!error || !rows.length"
           @click="exportArchive">导出筛选范围 CSV</el-button>
+        <el-button :icon="Download" :loading="exportBusy" :disabled="loading || !loaded || !!error || !rows.length"
+          @click="exportArchive('xlsx')">导出筛选范围 XLSX</el-button>
         <el-button :icon="Refresh" :loading="loading" @click="refresh">刷新</el-button></div>
       </header>
       <div class="content-card archive-filters">
@@ -274,7 +279,7 @@ async function readRaw(item: V2CollectionHistoryItem) {
           <el-button native-type="submit">搜索</el-button>
           <RouterLink :to="{ name: 'device-management' }">管理设备基础资料</RouterLink>
         </form>
-        <small>CSV 导出已登记基础资料（当前全部筛选范围，最多 5000 台，不含凭据及采集历史）。</small>
+        <small>CSV 和 XLSX 导出已登记基础资料（当前全部筛选范围，最多 5000 台，不含凭据及采集历史）。</small>
         <p v-if="exportMessage" role="status">{{ exportMessage }}</p>
         <small>档案不推断在线状态；厂商、型号及序列号仅显示 V2 已确认资料，未登记保持缺失。</small>
       </div>

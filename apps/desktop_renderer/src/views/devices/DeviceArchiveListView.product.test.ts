@@ -216,6 +216,11 @@ it('exports only the visible applied native organization scope via a user-select
     query:{ site_id:site, requested_launch_id:launch, org_id:'2', kind:'switch' },
     suggestedName:'NetConsole-V2-设备档案.csv',filters:[{name:'CSV 文件',extensions:['csv']}] })
   expect(wrapper.text()).toContain('已保存当前筛选范围的基础档案')
+  await button(wrapper, '导出筛选范围 XLSX').trigger('click')
+  await flushPromises()
+  expect(m.download).toHaveBeenLastCalledWith({ apiPath:'/api/v2/integer/catalog/device-archive/export',
+    query:{ site_id:site, requested_launch_id:launch, org_id:'2', kind:'switch', format:'xlsx' },
+    suggestedName:'NetConsole-V2-设备档案.xlsx',filters:[{name:'Excel 工作簿',extensions:['xlsx']}] })
   assertNoLegacy()
   wrapper.unmount()
 })
