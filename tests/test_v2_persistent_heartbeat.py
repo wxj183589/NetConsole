@@ -175,10 +175,13 @@ def seed_runtime_heartbeat_catalog(directory, *, first_kind="switch", first_prim
 
 
 def assert_runtime_heartbeat_counts(directory):
-    """Direct independent cold SQLite assertions for two committed test windows."""
+    """Cold-read both Heartbeat windows and Quick Ping sessions in the mixed fixture."""
     with closing(sqlite3.connect(directory / "history.sqlite3")) as db:
         assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (2,)
-        assert db.execute("SELECT count(*) FROM collection_history_index WHERE outcome='OBSERVED'").fetchone() == (2,)
+        assert db.execute(
+            "SELECT operation,count(*) FROM collection_history_index "
+            "WHERE outcome='OBSERVED' GROUP BY operation ORDER BY operation"
+        ).fetchall() == [("HEARTBEAT", 2), ("QUICK_PING", 2)]
 
 
 @pytest.mark.parametrize("payload,outcome", [(_REPLY, "REPLY"), (_TIMEOUT, "NO_REPLY")])
