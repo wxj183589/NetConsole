@@ -122,7 +122,7 @@ def test_device_diagnostic_upgrade_recognizes_exact_schema(prior):
 
 def test_device_software_version_current_and_history_are_bound_to_integer_target_and_generation(prior):
     from netconsole.repositories.v2_persistent_device_software_version import (
-        read_device_software_version_current, read_device_software_version_fact,
+        read_device_software_version_current, read_device_software_version_fact, read_device_software_version_history,
     )
 
     view, backup, _ = prior
@@ -135,6 +135,14 @@ def test_device_software_version_current_and_history_are_bound_to_integer_target
         db.execute("INSERT INTO device_software_version_current VALUES(?,?,?,?,?,?,?,?,?,?)", current)
     with sqlite3.connect(view.directory / "history.sqlite3") as db:
         db.execute("INSERT INTO device_software_version_facts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", fact)
+        db.execute("INSERT INTO device_software_version_facts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (63, 64, 1, 11, 21, 31, 41, "PRIMARY", 55, "b" * 64, "Comware 7.2.000", "7", "7.2.000"))
+        db.executemany(
+            """INSERT INTO collection_history_index(task_id,session_id,site_id,operation,source_id,generation_id,
+                   device_id,address_id,role,observed_at_ns,outcome,fact_count,raw_receipt_sha256)
+               VALUES(?,?,1,'DEVICE_DIAGNOSTIC',31,41,11,21,'PRIMARY',?,'OBSERVED',1,?)""",
+            ((61, 62, 50, "c" * 64), (63, 64, 55, "d" * 64)),
+        )
     assert read_device_software_version_current(view, device_id=11, address_id=21) == {
         "status": "observed", "device_id": 11, "address_id": 21, "source_id": 31,
         "generation_id": 41, "role": "PRIMARY", "observed_at_ns": "50",
@@ -142,11 +150,102 @@ def test_device_software_version_current_and_history_are_bound_to_integer_target
         "software_major": "7", "software_release": "7.1.070",
     }
     assert read_device_software_version_fact(view, task_id=61)["software_version"] == "Comware 7.1.070"
+    first, cursor = read_device_software_version_history(view, device_id=11, address_id=21, limit=1)
+    assert [item["software_version"] for item in first] == ["Comware 7.2.000"]
+    assert first[0]["raw_receipt_sha256"] == "d" * 64
+    assert first[0]["evidence"] == "b" * 64
+    assert cursor == (55, 63)
+    second, cursor = read_device_software_version_history(view, device_id=11, address_id=21, after=cursor, limit=1)
+    assert [item["software_version"] for item in second] == ["Comware 7.1.070"]
+    assert cursor is None
     with sqlite3.connect(view.directory / "static.sqlite3") as db:
         db.execute("INSERT INTO source_generations VALUES(31,42)")
     assert read_device_software_version_current(view, device_id=11, address_id=21)["status"] == "absent"
     with pytest.raises(LookupError):
         read_device_software_version_current(view, device_id=11, address_id=22)
+    with sqlite3.connect(view.directory / "history.sqlite3") as db:
+        db.execute("UPDATE device_software_version_facts SET generation_id=42 WHERE task_id=63")
+    with pytest.raises(ValueError, match="differs from committed History"):
+        read_device_software_version_history(view, device_id=11, address_id=21)
+
+
+def test_device_software_version_consumer_replays_prior_task_with_live_static_catalog(prior, monkeypatch):
+    from contextlib import contextmanager
+    from hashlib import sha256
+    import json
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from netconsole.backend import v2_product_tasks_history
+    from netconsole.backend.v2_persistent_device_diagnostic import install_persistent_device_diagnostic_routes
+    from netconsole.repositories.v2_persistent_device_software_version import commit_device_software_version_snapshot
+
+    view, backup, _ = prior
+    upgrade_stopped_config_schema(view, backup_root=backup, recheck_stopped=lambda: True,
+                                  capability="DEVICE_DIAGNOSTIC_SCHEMA_V1")
+    admission = admit_collection_task(view, operation="DEVICE_DIAGNOSTIC", session_id=None, source_id=31,
+                                      generation_id=41, device_id=11, address_id=21, role="PRIMARY", admitted_at_ns=70)
+    transition_collection_task(view, admission, expected="ADMITTED", state="RUNNING")
+    payload = b"Comware 7.1.070"
+    evidence = sha256(payload).hexdigest()
+    receipt = json.dumps({"kind": "device-diagnostic", "raw_sha256": evidence}).encode()
+    receipt_digest = sha256(receipt).hexdigest()
+    raw = view.directory / "raw" / "device_diagnostic" / f"session-{admission.session_id}" / "1.raw"
+    raw.parent.mkdir(parents=True)
+    raw.write_bytes(payload)
+    raw.with_suffix(".receipt").write_bytes(receipt)
+    commit_device_software_version_snapshot(
+        view, admission, observed_at_ns=75, evidence=evidence, software_version="Comware 7.1.070",
+        software_major="7", software_release="7.1.070", raw_receipt_sha256=receipt_digest,
+        raw_file_id="a" * 32, receipt_file_id="b" * 32,
+    )
+    view.closed.set()
+    catalog = _ReadOnlySite(view.directory, view.site_id, Event(), domains=("static",))
+    root = SimpleNamespace(api=SimpleNamespace(snapshot_length=lambda path, limit: min(path.stat().st_size, limit),
+                                              read_snapshot=lambda path, length: path.read_bytes()[:length]))
+
+    @contextmanager
+    def hold_site():
+        yield _ReadOnlySite(view.directory, view.site_id, Event()), root, None
+
+    def pin(_root, path, _held, *, directory=False):
+        assert _root is root
+        assert path.is_dir() if directory else path.is_file()
+        return path, "a" * 32 if path == raw else "b" * 32
+
+    monkeypatch.setattr(v2_product_tasks_history, "_pin_raw_object", pin)
+    app = FastAPI()
+    launch = "c" * 32
+    runtime = SimpleNamespace(hold_site=hold_site)
+
+    @app.middleware("http")
+    async def authenticate(request, call_next):
+        request.state.desktop_session_authenticated = True
+        return await call_next(request)
+
+    install_persistent_device_diagnostic_routes(app, catalog, launch, owner=None, scheduler=None, runtime=runtime)
+    v2_product_tasks_history.install_persisted_task_history(app, catalog, launch, runtime)
+    scope = {"site_id": str(view.site_id), "requested_launch_id": launch}
+    target = scope | {"device_id": "11", "address_id": "21"}
+    software_version = "/api/v2/integer/catalog/device-diagnostic/software-version/"
+    with TestClient(app) as client:
+        current = client.get(software_version + "current", params=target)
+        assert current.status_code == 200, current.text
+        assert current.json()["evidence"] == evidence
+        history = client.get(software_version + "history", params=target)
+        assert history.status_code == 200, history.text
+        row, = history.json()["items"]
+        assert row["raw_receipt_sha256"] == receipt_digest != row["evidence"]
+        raw_endpoint = f"/api/v2/integer/tasks/history/{row['task_id']}/raw"
+        query = scope | {"session_id": row["session_id"], "receipt_sha256": row["raw_receipt_sha256"]}
+        replay = client.get(raw_endpoint, params=query)
+        assert replay.status_code == 200, replay.text
+        assert replay.content == payload
+        assert replay.headers["x-netconsole-raw-payload-sha256"] == row["evidence"]
+        assert replay.headers["x-netconsole-raw-receipt-sha256"] == receipt_digest
+        assert client.get(raw_endpoint, params=query | {"receipt_sha256": evidence}).status_code == 409
 
 
 def test_stopped_upgrade_rolls_back_both_files_if_reservation_lost(prior):

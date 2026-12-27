@@ -196,7 +196,56 @@ def read_device_software_version_fact(site, *, task_id: int) -> dict[str, object
             "software_version": row[10], "software_major": row[11], "software_release": row[12]}
 
 
+def read_device_software_version_history(
+    site, *, device_id: int, address_id: int, after: tuple[int, int] | None = None, limit: int = 20,
+) -> tuple[tuple[dict[str, object], ...], tuple[int, int] | None]:
+    """Read a bounded, stable page of immutable software-version Facts."""
+    if not site.active():
+        raise ValueError("device software version History lease ended")
+    device_id, address_id = require_id(device_id), require_id(address_id)
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("device software version History page limit is invalid")
+    if after is not None and (type(after) is not tuple or len(after) != 2):
+        raise ValueError("device software version History cursor is invalid")
+    with site.transaction_guard(), closing(site._open("history")) as history:
+        _qualify(history, site.site_id, "device_software_version_facts", "main")
+        parameters: tuple[int, ...] = (device_id, address_id)
+        cursor_clause = ""
+        if after is not None:
+            cursor_clause = " AND (h.observed_at_ns, h.task_id) < (?, ?)"
+            parameters += (require_id(after[0]), require_id(after[1]))
+        rows = history.execute(
+            """SELECT h.task_id,h.session_id,h.site_id,h.device_id,h.address_id,h.source_id,h.generation_id,
+                      h.role,h.observed_at_ns,f.evidence,f.software_version,f.software_major,f.software_release,
+                      h.raw_receipt_sha256,h.fact_count
+               FROM collection_history_index AS h INDEXED BY collection_history_target_time
+               LEFT JOIN device_software_version_facts AS f
+                 ON (f.task_id,f.session_id,f.site_id,f.device_id,f.address_id,f.source_id,f.generation_id,
+                     f.role,f.observed_at_ns) =
+                    (h.task_id,h.session_id,h.site_id,h.device_id,h.address_id,h.source_id,h.generation_id,
+                     h.role,h.observed_at_ns)
+               WHERE h.operation='DEVICE_DIAGNOSTIC' AND h.device_id=? AND h.address_id=? AND h.outcome='OBSERVED'"""
+            + cursor_clause + " ORDER BY h.observed_at_ns DESC,h.task_id DESC LIMIT ?",
+            (*parameters, limit + 1),
+        ).fetchall()
+    more = len(rows) > limit
+    rows = rows[:limit]
+    for row in rows:
+        if (row[2] != site.site_id or row[14] != 1 or not row[10]
+                or not _HEX64.fullmatch(row[9] or "") or not _HEX64.fullmatch(row[13] or "")):
+            raise ValueError("device software version Fact differs from committed History evidence")
+    items = tuple({
+        "task_id": row[0], "session_id": row[1], "site_id": row[2], "device_id": row[3],
+        "address_id": row[4], "source_id": row[5], "generation_id": row[6], "role": row[7],
+        "observed_at_ns": str(require_id(row[8])), "evidence": row[9],
+        "software_version": row[10], "software_major": row[11], "software_release": row[12],
+        "raw_receipt_sha256": row[13],
+    } for row in rows)
+    next_cursor = (rows[-1][8], rows[-1][0]) if more and rows else None
+    return items, next_cursor
+
+
 __all__ = [
     "commit_device_software_version_snapshot", "read_device_software_version_current",
-    "read_device_software_version_fact",
+    "read_device_software_version_fact", "read_device_software_version_history",
 ]
