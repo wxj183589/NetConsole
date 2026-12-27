@@ -1,4 +1,5 @@
 import { apiRequest } from './client'
+import type { RailTransitTask } from '../types/railTransitWeb'
 
 export type VehicleQualityGrain = 'total' | 'minute' | 'hour' | 'day' | 'week' | 'month'
 export type VehicleQualityHistoryFilters = Partial<Record<'source' | 'line_id' | 'direction' | 'station_id' | 'train_id' | 'mr_id' | 'mr_role' | 'section_id', string>>
@@ -44,4 +45,16 @@ export async function getVehicleQualityHistoryReport(query: {
     throw new Error('车辆质量 History 响应范围或格式无效')
   }
   return report
+}
+
+export function startVehicleQualityHistoryExport(query: {
+  siteId: string; start: string; end: string; grain: VehicleQualityGrain; timeZone?: string
+  filters?: VehicleQualityHistoryFilters
+}): Promise<RailTransitTask> {
+  const body: Record<string, string> = {
+    start: query.start, end: query.end, grain: query.grain, time_zone: query.timeZone ?? 'UTC',
+  }
+  for (const [key, value] of Object.entries(query.filters ?? {})) if (value) body[key] = value
+  return apiRequest<RailTransitTask>('/api/rail-transit/ground-unattended/history/vehicle-quality/export?expected_site=' +
+    encodeURIComponent(query.siteId), { method: 'POST', body: JSON.stringify(body) })
 }

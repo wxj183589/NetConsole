@@ -3089,6 +3089,35 @@ class RailTransitWebApplicationService:
         ).to_job(task_id)
         return self._start_export(site_id, job, "ground_history_export", reservation)
 
+    def start_vehicle_quality_history_export(
+        self, site_id: str, *, query: dict[str, object],
+    ) -> RailTransitTaskDTO:
+        from netconsole.repositories.ground_probe_facts import GroundProbeFactsRepository
+
+        site_id = self._site(site_id)
+        db_path = self.paths.ground_unattended_db_path(site_id)
+        try:
+            GroundProbeFactsRepository.alongside(db_path, site_id).vehicle_quality_report(
+                **query, page=1, page_size=1,
+            )
+        except (ValueError, OSError) as exc:
+            raise RailTransitWebError("INVALID_VEHICLE_QUALITY_HISTORY", str(exc)) from exc
+        task_id = f"rail-export-{uuid4().hex}"
+        reservation = self.artifact_store.reserve(
+            site_id=site_id, owner=self._OWNER, source="ground_history",
+            artifact_type="csv", task_id=task_id,
+            task_type=self._ARTIFACT_TASK_TYPES["ground_history"],
+            output_root=self.paths.ground_unattended_root(site_id) / "exports",
+            preferred_name="车辆质量历史事实.csv",
+        )
+        job = ExportTaskSpec(
+            task_type="ground_history_csv", output_path=str(reservation.output_path),
+            site_name=site_id, title="导出车辆质量历史事实",
+            payload={"db_path": str(db_path), "site_id": site_id,
+                     "vehicle_quality_report": True, "query": query},
+        ).to_job(task_id)
+        return self._start_export(site_id, job, "ground_history_export", reservation)
+
     def start_vehicle_mr_history_export(
         self,
         site_id: str,

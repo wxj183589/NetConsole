@@ -50,6 +50,7 @@ export const userSelectedExportDefinitions = {
   'rail.online_mr_report': xlsxDefinition('rail', 'Online MR 分析报告'),
   'rail.ground_history': csvDefinition('rail', '地面无人值守历史'),
   'rail.history_v2_facts': csvDefinition('rail', '历史事实明细'),
+  'rail.vehicle_quality_history': csvDefinition('rail', '车辆质量历史事实'),
   'rail.history_v2_facts_json': {
     module: 'rail', label: '历史事实明细',
     filters: [{ name: 'JSON 文件', extensions: ['json'] }],

@@ -20,6 +20,7 @@ from netconsole.services.ground_unattended.quick_ping import open_quick_ping_seg
 from netconsole.services.ground_unattended.archive_reader import GroundArchiveReader, GroundArchiveReadError
 from netconsole.services.ground_unattended.heartbeat_supervisor import HEARTBEAT_STREAM_ID
 from netconsole.repositories.ground_unattended_repository import GroundUnattendedRepository
+from netconsole.repositories.ground_probe_facts import GroundProbeFactsRepository, VEHICLE_QUALITY_GROUP_BY
 
 
 def _export_rows(payload, should_cancel):
@@ -234,6 +235,40 @@ def export_ground_history_csv(
 def _csv_text(value: object) -> str:
     text = str(value)
     return "'" + text if text.lstrip().startswith(("=", "+", "-", "@")) else text
+
+
+def export_vehicle_quality_history_csv(
+    path: Path,
+    payload: Mapping[str, Any],
+    progress: Callable[[str, int, int, str], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+) -> int:
+    """Export every row from the site-scoped vehicle-quality facts report."""
+    query = dict(payload["query"])
+    repository = GroundProbeFactsRepository.alongside(
+        Path(str(payload["db_path"])), str(payload["site_id"]),
+    )
+    report = repository.report(**query, group_by=VEHICLE_QUALITY_GROUP_BY)
+    fields = (
+        "bucket", *VEHICLE_QUALITY_GROUP_BY, "success", "loss", "timeout",
+        "collector_error", "warmup", "not_run", "probe_total", "loss_rate",
+        "rtt_count", "rtt_avg_ms", "rtt_p95_ms", "rtt_min_ms", "rtt_max_ms",
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    count = 0
+    with path.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(fields)
+        for row in report["rows"]:
+            if should_cancel and should_cancel():
+                raise ExportCancelled("车辆质量 History 导出已取消")
+            writer.writerow([_csv_text(row.get(field, "")) for field in fields])
+            count += 1
+            if count % 500 == 0 and progress:
+                progress("write_history", count, len(report["rows"]), f"已导出 {count} 条车辆质量事实")
+    if progress:
+        progress("write_history", count, count, f"已导出 {count} 条车辆质量事实")
+    return count
 
 
 def export_ground_history_json(

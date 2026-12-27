@@ -30,6 +30,7 @@ from netconsole.models.api.ground_unattended import (
     GROUND_V2_RUN_ID_PATTERN,
     GroundStartModeDTO,
     GroundHistoryExportRequestDTO,
+    GroundVehicleQualityExportRequestDTO,
     GroundArchiveDTO,
     GroundArchiveDetailDTO,
     GroundArchiveDeleteRequestDTO,
@@ -235,6 +236,31 @@ def get_vehicle_quality_report(
         _site_id(request), start=start, end=end, grain=grain, time_zone=time_zone,
         filters=filters, page=page, page_size=page_size,
     ))
+
+
+@router.post(
+    "/history/vehicle-quality/export", response_model=RailTransitTaskDTO,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_feature("capability.ground_unattended.history_export"))],
+)
+def export_vehicle_quality_history(
+    request: Request, payload: GroundVehicleQualityExportRequestDTO,
+    expected_site: str | None = None,
+) -> RailTransitTaskDTO:
+    site = _site_id(request)
+    if expected_site is not None and not same_site_reference(request.app.state.paths, expected_site, site):
+        raise HTTPException(status_code=409, detail="局点已切换，请重新查询后再导出")
+    values = payload.model_dump()
+    filter_keys = ("source", "line_id", "direction", "station_id", "train_id", "mr_id", "mr_role", "section_id")
+    filters = {key: values[key] for key in filter_keys if values[key]}
+    query = {key: values[key] for key in ("start", "end", "grain", "time_zone")}
+    query["filters"] = filters
+    try:
+        return request.app.state.rail_transit_web_application_service.start_vehicle_quality_history_export(
+            site, query=query,
+        )
+    except RailTransitWebError as exc:
+        raise HTTPException(status_code=422, detail={"code": exc.code, "message": exc.message}) from exc
 
 
 @router.post(

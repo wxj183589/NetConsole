@@ -133,11 +133,14 @@ def run_generic_export_handler(job: ExportJob, progress_callback: ProgressCallba
     elif job.job_type == "command_reference_markdown":
         row_count = export_command_reference_markdown(tmp_path, payload, progress_callback, should_cancel)
     elif job.job_type == "ground_history_csv":
-        from netconsole.services.ground_unattended.history_export import export_ground_archive_syslog, export_ground_history_csv, export_ground_history_json
-
-        exporter = {"json": export_ground_history_json, "syslog_zip": export_ground_archive_syslog}.get(
-            payload.get("output_format"), export_ground_history_csv,
+        from netconsole.services.ground_unattended.history_export import (
+            export_ground_archive_syslog, export_ground_history_csv,
+            export_ground_history_json, export_vehicle_quality_history_csv,
         )
+
+        exporter = export_vehicle_quality_history_csv if payload.get("vehicle_quality_report") else {
+            "json": export_ground_history_json, "syslog_zip": export_ground_archive_syslog,
+        }.get(payload.get("output_format"), export_ground_history_csv)
         row_count = exporter(tmp_path, payload, progress_callback, should_cancel)
     elif job.job_type == "vehicle_mr_history_xlsx":
         row_count = export_vehicle_mr_history_xlsx(tmp_path, payload, progress_callback, should_cancel)

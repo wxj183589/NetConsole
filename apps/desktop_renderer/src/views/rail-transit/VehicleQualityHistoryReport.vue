@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref, watch } from 'vue'
-import { getVehicleQualityHistoryReport, type VehicleQualityGrain, type VehicleQualityHistoryReport } from '../../api/vehicleQualityHistory'
+import { ElMessage } from 'element-plus'
+import { getVehicleQualityHistoryReport, startVehicleQualityHistoryExport, type VehicleQualityGrain, type VehicleQualityHistoryReport } from '../../api/vehicleQualityHistory'
+import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
+import { isFeatureEnabled, isFeatureVisible } from '../../features'
 
 const props = defineProps<{ siteId: string }>()
 const end = new Date()
@@ -13,6 +16,8 @@ const sectionId = ref('')
 const loading = ref(false)
 const error = ref('')
 const report = ref<VehicleQualityHistoryReport | null>(null)
+const exporting = ref(false)
+const { submitExportAfterDestinationSelected, hasActiveExportAction } = useUserSelectedExport()
 let generation = 0
 let controller: AbortController | null = null
 
@@ -21,6 +26,29 @@ function rate(value: number | null): string {
 }
 function milliseconds(value: number | null): string {
   return value === null || !Number.isFinite(value) ? '—' : value.toFixed(1) + ' ms'
+}
+function queryFilters() {
+  return { train_id: trainId.value.trim(), mr_id: mrId.value.trim(), mr_role: mrRole.value, section_id: sectionId.value.trim() }
+}
+async function exportHistory(): Promise<void> {
+  if (!props.siteId || !isFeatureEnabled('capability.ground_unattended.history_export')) return
+  const [start, finish] = range.value
+  const query = { siteId: props.siteId, start: start.toISOString(), end: finish.toISOString(), grain: grain.value,
+    timeZone: 'UTC', filters: queryFilters() }
+  exporting.value = true
+  try {
+    await submitExportAfterDestinationSelected({
+      action: 'rail.vehicle_quality_history',
+      suggestedName: 'vehicle_quality_history.csv',
+      context: { siteId: props.siteId, start: query.start, end: query.end, grain: query.grain },
+      submit: () => startVehicleQualityHistoryExport(query),
+      taskId: task => task.task_id,
+    })
+  } catch (cause) {
+    ElMessage.error(cause instanceof Error ? cause.message : String(cause))
+  } finally {
+    exporting.value = false
+  }
 }
 async function load(page = 1): Promise<void> {
   if (!props.siteId) return
@@ -33,8 +61,7 @@ async function load(page = 1): Promise<void> {
   const [start, finish] = range.value
   try {
     const result = await getVehicleQualityHistoryReport({ siteId: props.siteId, start: start.toISOString(), end: finish.toISOString(),
-      grain: grain.value, timeZone: 'UTC', page, pageSize: 100, filters: { train_id: trainId.value.trim(), mr_id: mrId.value.trim(),
-        mr_role: mrRole.value, section_id: sectionId.value.trim() } }, active.signal)
+      grain: grain.value, timeZone: 'UTC', page, pageSize: 100, filters: queryFilters() }, active.signal)
     if (requestGeneration === generation && props.siteId === result.site_id) report.value = result
   } catch (cause) {
     if (requestGeneration === generation && !active.signal.aborted) {
@@ -66,6 +93,9 @@ onBeforeUnmount(() => { generation++; controller?.abort() })
       <el-select v-model="mrRole" clearable placeholder="全部端别"><el-option label="CT" value="CT" /><el-option label="CW" value="CW" /></el-select>
       <el-input v-model="sectionId" clearable placeholder="区间" />
       <el-button type="primary" native-type="submit" :loading="loading">查询</el-button>
+      <el-button v-if="isFeatureVisible('capability.ground_unattended.history_export')" :loading="exporting"
+        :disabled="!isFeatureEnabled('capability.ground_unattended.history_export') || hasActiveExportAction('rail.vehicle_quality_history')"
+        data-testid="vehicle-quality-history-export" @click="exportHistory">导出全部事实</el-button>
     </form>
     <p v-if="error" role="alert">{{ error }}</p>
     <p v-else-if="loading" role="status">正在查询车辆通信观测</p>

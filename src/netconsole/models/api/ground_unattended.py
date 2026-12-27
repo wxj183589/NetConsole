@@ -2288,3 +2288,18 @@ class GroundHistoryExportRequestDTO(ApiModel):
     event_type: str = Field(default="", max_length=200)
     start_at: str = Field(default="", max_length=64)
     end_at: str = Field(default="", max_length=64)
+
+
+class GroundVehicleQualityExportRequestDTO(ApiModel):
+    start: str = Field(min_length=1, max_length=64)
+    end: str = Field(min_length=1, max_length=64)
+    grain: Literal["total", "minute", "hour", "day", "week", "month"] = "hour"
+    time_zone: str = Field(default="UTC", max_length=64)
+    source: str = Field(default="", max_length=200)
+    line_id: str = Field(default="", max_length=200)
+    direction: str = Field(default="", max_length=200)
+    station_id: str = Field(default="", max_length=200)
+    train_id: str = Field(default="", max_length=200)
+    mr_id: str = Field(default="", max_length=200)
+    mr_role: Literal["", "CT", "CW"] = ""
+    section_id: str = Field(default="", max_length=200)
