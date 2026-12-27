@@ -10,7 +10,7 @@ import { validIntegerId, type IntegerWireId } from '../../api/v2IntegerCatalog'
 import { readExactSwitchHistory, type ExactPortHistory, type PersistedTaskRow } from '../../api/v2PersistentTaskHistory'
 import { fitApOpticalHistoryLabel } from '../../i18n/fitApOpticalHistory'
 import GroundNativeMrHistory from '../../components/ground-unattended/GroundNativeMrHistory.vue'
-import { getNativeMrArchive, getNativeMrArchiveRawEvidence, nativeMrArchiveDownloadRequest, nativeMrArchiveRawDownloadRequest, type MrArchiveCursor, type MrHistoryTarget, type NativeMrArchiveOperation, type NativeMrArchiveRawTarget } from '../../api/v2NativeMrHistory'
+import { getNativeMrArchive, getNativeMrArchiveRawEvidence, getNativeMrChannelBusyResult, nativeMrArchiveDownloadRequest, nativeMrArchiveRawDownloadRequest, type MrArchiveCursor, type MrHistoryTarget, type NativeMrArchiveOperation, type NativeMrArchiveRawTarget, type NativeMrChannelBusyObservation } from '../../api/v2NativeMrHistory'
 import { getLocalOpticalHistory } from '../../api/v2FitApOptical'
 import type { LocalOpticalHistoryPage, LocalOpticalHistoryCursor } from '../../api/v2FitApOpticalScope'
 import { v2UnattendedHistoryDownloadRequest } from '../../api/v2UnattendedExport'
@@ -53,6 +53,10 @@ const nativeMrArchiveCursor = ref<MrArchiveCursor|null>(null)
 const nativeMrArchiveMode = ref(false)
 const nativeMrArchiveExporting=ref(false)
 const nativeMrArchiveExportNotice=ref('')
+const channelBusyFacts=ref<{taskId:string;observations:NativeMrChannelBusyObservation[]}>()
+const channelBusyLoading=ref<string>()
+const channelBusyError=ref('')
+let channelBusyRequest:AbortController|undefined
 const labels:Record<string,string>={
   interface:'接口',interface_name:'接口',status:'状态',rx_dbm:'接收光功率(dBm)',tx_dbm:'发送光功率(dBm)',
   name:'名称',ap_name:'AP 名称',mac:'MAC',mac_address:'MAC',ip:'IP 地址',ip_address:'IP 地址',online:'在线',
@@ -89,6 +93,7 @@ let epoch=0
 let controller:AbortController|null=null
 let rawRequest:AbortController|undefined
 function reset(keepSources=false) {
+  channelBusyRequest?.abort();channelBusyRequest=undefined;channelBusyFacts.value=undefined;channelBusyLoading.value=undefined;channelBusyError.value=''
   rawRequest?.abort(); rawRequest=undefined
   meshMode.value=null
   localOptical.value=false;localOpticalPage.value=undefined;localOpticalCursor.value=null
@@ -96,6 +101,22 @@ function reset(keepSources=false) {
   peerRows.value=[]
   ++epoch; controller?.abort(); switchHistory.value=undefined; switchHistoryLoading.value=undefined; switchHistoryError.value=''; imported.value=false; importedCursor.value=null; formalCursor.value=null; nativeMrArchiveCursor.value=null; nativeMrArchiveMode.value=false; items.value=[]; rawPreview.value=undefined
   state.value='idle'; error.value=''; exportNotice.value=''; nativeMrArchiveExportNotice.value=''; replaying.value=undefined; rawSaving.value=undefined; rawSaveNotice.value=''
+}
+async function openChannelBusyFacts(item:V2CollectionHistoryItem){
+  const binding=nativeMrArchiveRawBinding(item)
+  if(!binding||binding.operation!=='MR_CHANNEL_BUSY'||item.outcome!=='OBSERVED'||!Number.isSafeInteger(item.fact_count)||item.fact_count===null)return
+  channelBusyRequest?.abort()
+  const request=channelBusyRequest=new AbortController(),current=epoch
+  channelBusyLoading.value=item.task_id;channelBusyError.value='';channelBusyFacts.value=undefined
+  try{
+    const result=await getNativeMrChannelBusyResult({...binding,outcome:'OBSERVED',factCount:item.fact_count},request.signal)
+    if(current!==epoch||channelBusyRequest!==request||request.signal.aborted)return
+    channelBusyFacts.value={taskId:item.task_id,observations:result.command.observations}
+  }catch(cause){
+    if(current===epoch&&channelBusyRequest===request&&!request.signal.aborted)channelBusyError.value=cause instanceof Error?cause.message:'MR Channel Busy Facts 读取失败'
+  }finally{
+    if(channelBusyRequest===request){channelBusyRequest=undefined;channelBusyLoading.value=undefined}
+  }
 }
 function opticalExportRange() {
   const from = Date.parse(rangeStart.value), before = Date.parse(rangeEnd.value)
@@ -529,11 +550,18 @@ async function openSwitchHistory(item: V2CollectionHistoryItem) {
             <button v-else type="button" :disabled="replaying === item.task_id || !item.raw_receipt_sha256" @click="replay(item)">{{ replaying === item.task_id ? '读取中…' : '回放 Raw' }}</button>
             <button v-if="!imported && item.raw_receipt_sha256 && (!nativeOpticalHistory || nativeOpticalRawBinding(item))" type="button" :disabled="rawSaving !== undefined" @click="saveRaw(item)">{{ rawSaving === item.task_id ? '保存中…' : '保存 Raw' }}</button>
             <button v-if="(operation==='SWITCH_LLDP' || operation==='SWITCH_PORT_INVENTORY') && item.outcome==='OBSERVED' && item.raw_receipt_sha256 && item.role && item.device_id && item.address_id" type="button" :data-testid="operation==='SWITCH_LLDP' ? 'collection-history-switch-lldp' : 'collection-history-switch-port-facts'" :disabled="!!switchHistoryLoading" @click="openSwitchHistory(item)">{{ switchHistoryLoading===item.task_id?'读取中…':operation==='SWITCH_LLDP'?'查看 LLDP 邻居':'查看端口 Facts' }}</button>
+            <button v-if="nativeMrArchiveMode && operation==='MR_CHANNEL_BUSY' && item.outcome==='OBSERVED' && item.fact_count" type="button" :data-testid="'native-mr-channel-busy-facts-'+item.task_id" :disabled="!!channelBusyLoading" @click="openChannelBusyFacts(item)">{{channelBusyLoading===item.task_id?'读取中…':'查看 Channel Busy Facts'}}</button>
           </td>
         </tr>
       </tbody>
     </table>
     <p v-if="switchHistoryError" role="alert">{{ switchHistoryError }}</p>
+    <p v-if="channelBusyError" role="alert">{{ channelBusyError }}</p>
+    <section v-if="channelBusyFacts" aria-label="MR Channel Busy 历史事实" data-testid="native-mr-channel-busy-facts">
+      <h5>MR Channel Busy Facts · Task {{channelBusyFacts.taskId}}</h5>
+      <table><thead><tr><th>Radio</th><th>设备时间</th><th>控制忙度</th><th>发送忙度</th><th>接收忙度</th><th>扩展忙度</th><th>控制信道</th><th>频段</th><th>带宽 MHz</th><th>采样间隔 s</th></tr></thead>
+        <tbody><tr v-for="row in channelBusyFacts.observations" :key="row.ordinal"><td>{{row.radio}}</td><td>{{row.device_time}}</td><td>{{row.ctl_busy ?? '未报告'}}</td><td>{{row.tx_busy ?? '未报告'}}</td><td>{{row.rx_busy ?? '未报告'}}</td><td>{{row.ext_busy ?? '未报告'}}</td><td>{{row.ctl_channel}}</td><td>{{row.channel_band}}</td><td>{{row.bandwidth_mhz}}</td><td>{{row.record_interval_seconds}}</td></tr></tbody></table>
+    </section>
     <section v-if="switchHistory && operation==='SWITCH_LLDP'" aria-label="交换机 LLDP 邻居事实" data-testid="collection-history-switch-lldp-facts">
       <h5>LLDP 邻居 · {{ switchHistory.captured_address }} · {{ switchHistory.vendor }} · {{ switchHistory.observed_at_ns }}</h5>
       <p v-if="!switchHistory.items.length" role="status">原始回显核实为零条 LLDP 邻居。</p>

@@ -1,5 +1,5 @@
 import { afterEach,expect,it,vi } from 'vitest'
-import { getNativeMrArchive,getNativeMrArchiveRawEvidence,getNativeMrHistory,getNativeMeshExactResult,nativeMrArchiveDownloadRequest,nativeMrArchiveRawDownloadRequest,type ExactMeshResultTarget,type MrHistoryTarget,type NativeMrArchiveRawTarget } from './v2NativeMrHistory'
+import { getNativeMrArchive,getNativeMrArchiveRawEvidence,getNativeMrChannelBusyResult,getNativeMrHistory,getNativeMeshExactResult,nativeMrArchiveDownloadRequest,nativeMrArchiveRawDownloadRequest,type ExactMeshResultTarget,type MrHistoryTarget,type NativeMrArchiveRawTarget } from './v2NativeMrHistory'
 const target:MrHistoryTarget={siteId:'8',launchId:'a'.repeat(32),deviceId:'11',addressId:'22',role:'BACKUP',from:'2026-12-21T00:00:00.000Z',before:'2026-12-22T00:00:00.000Z'}
 const from=BigInt(Date.parse(target.from))*1_000_000n, before=BigInt(Date.parse(target.before))*1_000_000n
 const item={task_id:17,session_id:18,source_id:19,generation_id:20,received_ns:String(from+1n),terminal_at_ns:String(from+2n),observed_address:'192.0.2.1',
@@ -39,6 +39,22 @@ it.each(['MR_CHANNEL_BUSY','MR_MESH_SWITCH_HISTORY'] as const)('requests and val
 })
 const rawTarget:NativeMrArchiveRawTarget={siteId:'8',launchId:'a'.repeat(32),deviceId:'11',addressId:'22',role:'BACKUP',
  operation:'MR_CHANNEL_BUSY',taskId:'17',sessionId:'18',receiptSha256:'b'.repeat(64)}
+it('reads Channel Busy Facts only for the exact indexed task, session, role and Raw receipt',async()=>{
+ const target={...rawTarget,outcome:'OBSERVED' as const,factCount:1}
+ const observation={ordinal:1,radio:2,row_index:1,device_time:'12:01:02',ctl_busy:4,tx_busy:5,rx_busy:6,ext_busy:null,
+   ctl_channel:36,channel_band:'5GHz',bandwidth_mhz:80,record_interval_seconds:60}
+ const command={site_id:8,device_id:11,address_id:22,historical_role:'BACKUP',task_id:17,session_id:18,source_id:19,generation_id:20,
+   received_ns:String(from+1n),terminal_at_ns:String(from+1n),origin:'NATIVE_CAPTURE',raw_sha256:'e'.repeat(64),
+   observation_semantics:'OBSERVATION_ONLY',raw_receipt_sha256:target.receiptSha256,original_receipt_sha256:target.receiptSha256,
+   observations:[observation]}
+ const exact={site_id:8,launch_id:target.launchId,device_id:11,address_id:22,role:'BACKUP',operation:'MR_CHANNEL_BUSY',
+   outcome:'OBSERVED',fact_count:1,evidence:'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED',command}
+ const fetchMock=vi.fn(async(_input:RequestInfo|URL)=>response(exact));vi.stubGlobal('fetch',fetchMock)
+ expect((await getNativeMrChannelBusyResult(target,new AbortController().signal)).command.observations).toEqual([observation])
+ expect(new URL(String(fetchMock.mock.calls[0]?.[0]),'http://localhost').pathname).toBe('/api/v2/integer/history-index/mr-channel-busy/17/result')
+ vi.stubGlobal('fetch',vi.fn(async()=>response({...exact,command:{...command,raw_receipt_sha256:'c'.repeat(64)}})))
+ await expect(getNativeMrChannelBusyResult(target,new AbortController().signal)).rejects.toThrow('事实证据不一致')
+})
 it('binds MR archive Raw replay and save to the full selected record identity',async()=>{
  const request=nativeMrArchiveRawDownloadRequest(rawTarget)
  expect(request.apiPath).toBe('/api/v2/integer/history-index/mr-channel-busy/17/result/raw')
