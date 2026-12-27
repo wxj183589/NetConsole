@@ -64,7 +64,7 @@ def test_config_history_route_passes_exact_paging_cursor_and_rejects_partial_sco
         assert len(calls)==2
 
 
-def test_config_snapshot_batch_export_requires_exact_same_address_and_returns_manifest(tmp_path):
+def test_config_snapshot_batch_export_requires_exact_same_address_and_returns_manifest(tmp_path,monkeypatch):
     from fastapi import FastAPI
     from types import SimpleNamespace
     from netconsole.backend import v2_persistent_config_snapshot as routes
@@ -78,6 +78,8 @@ def test_config_snapshot_batch_export_requires_exact_same_address_and_returns_ma
                     "role":"PRIMARY","address":"192.0.2.1"}
 
     class Scheduler: pass
+    monkeypatch.setattr(routes,"ProductRuntimeConfigSnapshotCoordinator",Owner)
+    monkeypatch.setattr(routes,"CollectionScheduler",Scheduler)
     app=FastAPI()
     @app.middleware("http")
     async def authenticated(request,call_next):
