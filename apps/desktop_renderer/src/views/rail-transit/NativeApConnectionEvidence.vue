@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import {computed,onBeforeUnmount,ref,shallowRef,watch} from 'vue'
-import {readApConnectionEvents,readApConnectionRaw,type ApConnectionCursor,type ApConnectionEvent} from '../../api/v2ApConnectionEvidence'
+import {apConnectionEventDownloadRequest,readApConnectionEvents,readApConnectionRaw,type ApConnectionCursor,type ApConnectionEvent} from '../../api/v2ApConnectionEvidence'
 import type {MrHistoryTarget} from '../../api/v2NativeMrHistory'
-import {getPlatformAdapter} from '../../platform/runtime'
+import {downloadBackendResource,getPlatformAdapter} from '../../platform/runtime'
 import {t} from '../../i18n/runtime'
 import {nativeWmeshMac,wmeshReceivedUtc} from './nativeWmeshHistory'
 
 const props=defineProps<{target:MrHistoryTarget}>()
 const rows=ref<ApConnectionEvent[]|null>(null),page=ref(1),scanned=ref(0),next=ref<ApConnectionCursor|null>(null)
-const loading=ref(false),error=ref(''),rawLoading=ref(false),rawError=ref(''),copyStatus=ref('')
+const loading=ref(false),error=ref(''),rawLoading=ref(false),rawError=ref(''),copyStatus=ref(''),exporting=ref(false),exportNotice=ref('')
 const macInput=ref(''),macField=ref<'PEER'|'RADIO'>('PEER')
 const hasMacFilter=computed(()=>macInput.value.trim()!=='')
 const macFilter=computed(()=>nativeWmeshMac(macInput.value))
@@ -51,7 +51,19 @@ function clearRaw(){
 function reset(keepReconnect=false){
   ++epoch;request?.abort();request=undefined;clearRaw()
   if(!keepReconnect)reconnect.value=null
-  rows.value=null;page.value=1;scanned.value=0;next.value=null;starts=[undefined];loading.value=false;error.value=''
+  rows.value=null;page.value=1;scanned.value=0;next.value=null;starts=[undefined];loading.value=false;error.value='';exportNotice.value=''
+}
+async function exportEvents(){
+  if(exporting.value)return
+  const selected={...props.target},key=scopeKey(selected)
+  exporting.value=true;exportNotice.value=''
+  try{
+    const result=await downloadBackendResource(apConnectionEventDownloadRequest(selected))
+    if(scopeKey()!==key)return
+    exportNotice.value=result.status==='saved'?'已保存所选范围内已核证的 AP 上下线事件及原始报文。':
+      result.status==='cancelled'?'已取消导出。':result.status==='started'?'已发起保存，尚未确认完成。':'导出未完成，可重试。'
+  }catch{if(scopeKey()===key)exportNotice.value='导出未完成，可重试。'}
+  finally{exporting.value=false}
 }
 function reconnectPeer(value:string|null){
   const mac=nativeWmeshMac(value)
@@ -158,12 +170,14 @@ onBeforeUnmount(reset)
       </label>
       <label>{{ t('ground.ap_connection.mac_value', '完整 MAC') }} <input v-model="macInput" data-testid="ap-connection-mac" :aria-invalid="invalidMac" maxlength="64" /></label>
       <el-button data-testid="ap-connection-read" :disabled="loading" @click="load()">查询 AP 连接事件</el-button>
+      <el-button data-testid="ap-connection-export" :disabled="loading||exporting" @click="exportEvents">导出时间范围内 AP 接入事件</el-button>
       <el-button v-if="rows" data-testid="ap-connection-prev" :disabled="loading||page===1" @click="load('previous')">上一页</el-button>
       <el-button v-if="rows" data-testid="ap-connection-next" :disabled="loading||!next" @click="load('next')">下一批已提交日志</el-button>
     </div>
     <p v-if="invalidMac" role="alert">{{ t('ground.ap_connection.mac_invalid', '请输入完整 MAC，例如 02:00:00:00:00:B1。') }}</p>
     <p v-if="loading" role="status">正在核证本页已提交日志…</p>
     <p v-if="error" role="alert">{{error}}</p>
+    <p v-if="exporting||exportNotice" data-testid="ap-connection-export-status" role="status">{{exporting?'正在准备 AP 接入事件 Artifact。':exportNotice}}</p>
     <p v-if="rows" data-testid="ap-connection-coverage" role="status">第 {{page}} 页，已扫描 {{scanned}} 条已提交且已关联日志；本页 {{rows.length}} 条 AP 连接报告。<span v-if="hasMacFilter">{{ t('ground.ap_connection.mac_matches', '本批筛选显示 {count} 条，匹配所选字段的当前或此前端点。').replace('{count}', String(visibleRows.length)) }}</span>{{next?'仍有下一批日志。':'已到所选索引窗口末页。'}}空页不代表未发生事件，或其他原始数据不存在。</p>
     <article v-if="reconnect" data-testid="ap-reconnect-evidence">
       <h5>{{ reconnect.start.row.event_kind==='AP_ONLINE'?'AP 上下线报告区间':'断开与重连报告' }} · {{ reconnect.start.row.ap_name||reconnect.start.row.peer_mac }}</h5>

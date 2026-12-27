@@ -25,7 +25,7 @@ _NO_STORE={"Cache-Control":"no-store"}
 _MAX_SCAN=4096
 _MAX_BYTES=32*1024*1024
 _PAGE=32
-_TYPES={"WMESH_ALL","MESH_LINKUP","MESH_LINKDOWN","MESH_ACTIVELINK_SWITCH","IFNET_PHY_UPDOWN","MR_LOG","SYSLOG_ALL"}
+_TYPES={"WMESH_ALL","MESH_LINKUP","MESH_LINKDOWN","MESH_ACTIVELINK_SWITCH","IFNET_PHY_UPDOWN","MR_LOG","APMGR_ALL","SYSLOG_ALL"}
 _MAC=re.compile(r"(?:[a-f0-9]{12}|(?:[a-f0-9]{2}:){5}[a-f0-9]{2}|(?:[a-f0-9]{2}-){5}[a-f0-9]{2}|(?:[a-f0-9]{4}-){2}[a-f0-9]{4}|(?:[a-f0-9]{4}\.){2}[a-f0-9]{4})",re.I)
 
 
@@ -36,6 +36,8 @@ def _mac(value):
 def _matches(event,message,kind,mac,field,keyword):
     if kind in {"MR_LOG","SYSLOG_ALL","SYSLOG_UNASSOCIATED"}:
         type_match=True
+    elif kind=="APMGR_ALL":
+        type_match=event.family=="APMGR" and event.event_type in {"APMGR_AP_ONLINE","APMGR_AP_OFFLINE"}
     elif kind=="WMESH_ALL":
         type_match=event.family=="WMESH" and event.event_type in {"MESH_LINKUP","MESH_LINKDOWN","MESH_ACTIVELINK_SWITCH"}
     else:
@@ -61,7 +63,7 @@ def build_wmesh_event_export(runtime,*,device_id=None,address_id=None,role=None,
     start,end=history_epoch_millis(from_at)*1_000_000,history_epoch_millis(before_at)*1_000_000
     unassociated=event_type=="SYSLOG_UNASSOCIATED"
     all_syslog=event_type=="SYSLOG_ALL" or unassociated
-    max_days=31 if all_syslog else 1
+    max_days=31 if all_syslog or event_type=="APMGR_ALL" else 1
     if not (0<=start<end<=9223372036854775807 and end-start<=max_days*86400*10**9):
         raise ValueError("invalid event export window")
     if unassociated:
@@ -77,8 +79,8 @@ def build_wmesh_event_export(runtime,*,device_id=None,address_id=None,role=None,
 
     if type(keyword) is not str or len(keyword)>256 or any(ord(c)<32 for c in keyword):
         raise ValueError("invalid event export keyword")
-    if all_syslog and (mac or keyword or mac_field!="PEER"):
-        raise ValueError("exact selected Syslog export cannot include additional filters")
+    if (all_syslog or event_type=="APMGR_ALL") and (mac or keyword or mac_field!="PEER"):
+        raise ValueError("exact selected event export cannot include additional filters")
     normalized=_mac(mac)
     if mac_field not in {"PEER","RADIO"} or mac and (normalized is None or event_type in {"IFNET_PHY_UPDOWN","MR_LOG"}):
         raise ValueError("invalid exact event MAC filter")
@@ -95,7 +97,7 @@ def build_wmesh_event_export(runtime,*,device_id=None,address_id=None,role=None,
         with runtime.hold_site(exclusive=True) as (site,root,_held):
             if not unassociated:
                 _require_enrolled_history_target(site,device_id,address_id,role)
-            header={"model":"netconsole-v2-syslog-unassociated-history" if unassociated else "netconsole-v2-syslog-message-history" if all_syslog else "netconsole-v2-structured-wmesh-history","schema_version":1,"site_id":encode_id(site.site_id),
+            header={"model":"netconsole-v2-syslog-unassociated-history" if unassociated else "netconsole-v2-syslog-message-history" if all_syslog else "netconsole-v2-ap-connection-history" if event_type=="APMGR_ALL" else "netconsole-v2-structured-wmesh-history","schema_version":1,"site_id":encode_id(site.site_id),
                     **(selection if unassociated else {"device_id":encode_id(device_id),"address_id":encode_id(address_id),"current_catalog_role":role}),
                     "interval":{"from_ns":str(start),"before_ns":str(end),"time_basis":"ORIGINAL_RECEIVED_NS","before_exclusive":True},
                     "filter":({"event_type":event_type} if all_syslog else {"event_type":event_type,"mac":normalized,"mac_field":mac_field,"keyword":keyword}),
@@ -178,7 +180,7 @@ def install_wmesh_event_export(app,runtime,*,lease_active):
             device,address=integer(device_id),integer(address_id)
         except ValueError:
             raise HTTPException(400,"invalid event export scope",headers=_NO_STORE) from None
-        filename="netconsole-v2-syslog-messages.json" if event_type=="SYSLOG_ALL" else "netconsole-v2-wmesh-events.json"
+        filename="netconsole-v2-syslog-messages.json" if event_type=="SYSLOG_ALL" else "netconsole-v2-ap-connection-events.json" if event_type=="APMGR_ALL" else "netconsole-v2-wmesh-events.json"
         return respond(filename,device_id=device,address_id=address,role=role,from_at=from_at,before_at=before_at,
                        event_type=event_type,mac=mac,mac_field=mac_field,keyword=keyword)
 

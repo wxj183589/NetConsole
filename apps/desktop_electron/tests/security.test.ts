@@ -309,6 +309,17 @@ it('allows exact selected Syslog message export through 31 days without any wide
   expect(()=>validateBackendDownloadRequest({...request,suggestedName:'messages.csv'})).toThrow()
 })
 
+it('allows exact selected AP connection event export through 31 days on the enrolled address',()=>{
+  const query={site_id:'19',requested_launch_id:'a'.repeat(32),device_id:'17',address_id:'14',role:'BACKUP',
+    from_at:'2026-12-01T00:00:00.000Z',before_at:'2027-01-01T00:00:00.000Z',event_type:'APMGR_ALL',format:'json'}
+  const request={apiPath:'/api/v2/integer/history-index/wmesh-event-export',query,suggestedName:'netconsole-v2-ap-connection-events.json'}
+  expect(validateBackendDownloadRequest(request)).toMatchObject({query})
+  for(const invalid of [{...query,before_at:'2027-01-01T00:00:00.001Z'},{...query,device_id:''},{...query,address_id:'0'},
+    {...query,role:'ALL'},{...query,targets:'[["17","14"]]'},{...query,event_type:'WMESH_ALL'}])
+    expect(()=>validateBackendDownloadRequest({...request,query:invalid})).toThrow()
+  expect(()=>validateBackendDownloadRequest({...request,suggestedName:'events.csv'})).toThrow()
+})
+
 it('accepts exact local or peer Mesh-Link observation downloads, never mixed scope',()=>{
   const query={site_id:'19',requested_launch_id:'a'.repeat(32),device_id:'17',address_id:'14',role:'BACKUP',from_at:'2026-12-21T00:00:00.000Z',before_at:'2026-12-22T00:00:00.000Z',operation:'MR_MESH_LINK',origin:'MACHINE_RETURN',format:'json'}
   const request={apiPath:'/api/v2/integer/history-index/mesh-observation-export',query,suggestedName:'mesh.json'}

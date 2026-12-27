@@ -1252,9 +1252,10 @@ function validateArtifactEndpoint(apiPath: string, query: Record<string, string>
     validateNativeUnattendedExportScope({...query,operation:'QUICK_PING'})
     const validMac= /^(?:[a-f0-9]{12}|(?:[a-f0-9]{2}:){5}[a-f0-9]{2}|(?:[a-f0-9]{2}-){5}[a-f0-9]{2}|(?:[a-f0-9]{4}-){2}[a-f0-9]{4}|(?:[a-f0-9]{4}\.){2}[a-f0-9]{4})$/i
     const allSyslog=query.event_type==='SYSLOG_ALL'
-    if (!['PRIMARY','BACKUP'].includes(query.role) || (!allSyslog && Date.parse(query.before_at)-Date.parse(query.from_at)>86_400_000)
-       || !['WMESH_ALL','MESH_LINKUP','MESH_LINKDOWN','MESH_ACTIVELINK_SWITCH','IFNET_PHY_UPDOWN','MR_LOG','SYSLOG_ALL'].includes(query.event_type)
-       || (allSyslog && ('mac' in query || 'mac_field' in query || 'keyword' in query))
+    const wideRange=allSyslog||query.event_type==='APMGR_ALL'
+    if (!['PRIMARY','BACKUP'].includes(query.role) || (!wideRange && Date.parse(query.before_at)-Date.parse(query.from_at)>86_400_000)
+       || !['WMESH_ALL','MESH_LINKUP','MESH_LINKDOWN','MESH_ACTIVELINK_SWITCH','IFNET_PHY_UPDOWN','MR_LOG','APMGR_ALL','SYSLOG_ALL'].includes(query.event_type)
+       || ((allSyslog||query.event_type==='APMGR_ALL') && ('mac' in query || 'mac_field' in query || 'keyword' in query))
        || ('mac_field' in query && !['PEER','RADIO'].includes(query.mac_field))
        || ('mac' in query && (!validMac.test(query.mac) || ['IFNET_PHY_UPDOWN','MR_LOG'].includes(query.event_type)))
        || ('keyword' in query && query.keyword.length>256)) {
