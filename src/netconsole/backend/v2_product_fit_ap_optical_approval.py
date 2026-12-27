@@ -327,11 +327,14 @@ class ProductFitApOpticalOwner:
                     )
                     admission = self._admit_task(task_site, grant)
                     self._last_task_id = admission.task_id
-                    transition_collection_task(task_site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
-                    transition_collection_task(task_site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
                 self._used = True
                 drain_witness = None
                 try:
+                    with _reserve_persistent_v2_collector(
+                        grant.slot.target.reservation, approved_static_file_id=grant.slot.static_file_id,
+                    ) as task_site:
+                        transition_collection_task(task_site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+                        transition_collection_task(task_site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
                     self._claim(grant, evidence)
                     if self._collector is not None:
                         drain_witness = capture_native_fit_ap_optical(
