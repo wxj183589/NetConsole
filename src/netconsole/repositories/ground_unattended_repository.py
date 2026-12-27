@@ -2233,6 +2233,50 @@ class GroundUnattendedRepository:
             raise RuntimeError("ground unattended run was not created")
         return _decode_row(row)
 
+    def create_manual_start_intent(
+        self,
+        *,
+        run_id: str,
+        run_date: str,
+        scheduled_start_at: str,
+        scheduled_end_at: str,
+    ) -> tuple[dict[str, Any], bool]:
+        """Persist an accepted manual start before waking the supervisor."""
+        now = _now()
+        with self._transaction() as conn:
+            placeholders = ",".join("?" for _ in _RUN_STATES_ACTIVE)
+            existing = conn.execute(
+                f"SELECT * FROM ground_unattended_runs WHERE site_id=? "
+                f"AND UPPER(state) IN ({placeholders}) ORDER BY updated_at DESC LIMIT 1",
+                (self.site_id, *sorted(_RUN_STATES_ACTIVE)),
+            ).fetchone()
+            if existing is not None:
+                return _decode_row(existing), False
+            conn.execute(
+                "INSERT INTO ground_unattended_runs("
+                "run_id, site_id, run_date, state, paused, requested_action, "
+                "scheduled_start_at, scheduled_end_at, actual_started_at, "
+                "created_at, updated_at) "
+                "VALUES(?, ?, ?, 'STARTING', 0, 'manual_start', ?, ?, ?, ?, ?)",
+                (
+                    str(run_id),
+                    self.site_id,
+                    str(run_date),
+                    str(scheduled_start_at),
+                    str(scheduled_end_at),
+                    now,
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM ground_unattended_runs WHERE site_id=? AND run_id=?",
+                (self.site_id, str(run_id)),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("ground unattended manual start intent was not created")
+        return _decode_row(row), True
+
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         with self._connection() as conn:
             row = conn.execute(

@@ -25,10 +25,23 @@ def _service(
     supervisor = _FullOrchestrationQueue()
     supervisor.profile_updated = lambda: None
     run_state = {"start": None, "pause": "RUNNING", "resume": "PAUSED"}[action]
+    profile = SimpleNamespace(
+        enabled=True,
+        schedule_start_time="07:00",
+        schedule_end_time="23:00",
+        timezone="Asia/Shanghai",
+    )
     repository = SimpleNamespace(
-        get_profile=lambda: SimpleNamespace(enabled=True),
+        get_profile=lambda: profile,
         get_active_run=lambda: (
             None if run_state is None else {"run_id": "run-1", "state": run_state}
+        ),
+        create_manual_start_intent=lambda **_kwargs: (
+            {
+                "run_id": "run-start",
+                "state": "STARTING",
+            },
+            True,
         ),
         set_run_scheduling_paused=lambda *_args, **_kwargs: cas_result,
     )
@@ -41,15 +54,14 @@ def _service(
     return service, supervisor
 
 
-def test_full_ground_command_queue_returns_retryable_start_admission_error() -> None:
+def test_manual_start_persists_intent_without_command_queue() -> None:
     service, supervisor = _service("start")
 
-    with pytest.raises(GroundUnattendedError) as failure:
-        service.start_now("site-1")
+    response = service.start_now("site-1")
 
-    assert failure.value.code == "GROUND_ORCHESTRATION_QUEUE_FULL"
-    assert failure.value.status_code == 503
-    assert supervisor.actions == ["start"]
+    assert response.state == "STARTING"
+    assert response.run_id == "run-start"
+    assert supervisor.actions == []
 
 
 @pytest.mark.parametrize(
