@@ -55,6 +55,38 @@ def test_device_diagnostic_keeps_registered_profile_output_as_raw_only(monkeypat
         )
 
 
+def test_device_diagnostic_accepts_registered_h3c_mobile_router_profile(monkeypatch):
+    monkeypatch.setattr(capture, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.setattr(owner_module, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    target = capture.IntegerConfigSnapshotTarget(1, 2, 3, 4, 5, 6, "PRIMARY", "192.0.2.1")
+    budget = ResourceBudget()
+    commands = []
+    raw = []
+
+    class Session:
+        host = target.address
+
+        def send_command_timing(self, command, **_kwargs):
+            commands.append(command)
+            if command == "display version":
+                return "H3C Comware Software, Version 7.1.070, Release 6607P20\r\nMR01 uptime is 1 day"
+            return f"{command} completed"
+
+    stamp, payload, version_facts = owner_module.capture_device_diagnostic(
+        target, device_kind="mr", session=Session(), budget=budget,
+        sample=lambda: ResourceSample(budget.disk_soft_bytes + 1), stop=Event(),
+        persist_raw=lambda body, observed_at_ns: raw.append((body, observed_at_ns)),
+    )
+
+    assert commands == ["display version", "screen-length disable", "display diagnostic-information", "n"]
+    assert raw == [(payload, stamp)]
+    assert version_facts == {
+        "software_version": "Version 7.1.070 Release 6607P20",
+        "software_major": "7",
+        "software_release": "6607P20",
+    }
+
+
 def test_device_diagnostic_route_requires_exact_private_native_dispatch(monkeypatch, tmp_path):
     calls = []
 

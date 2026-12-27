@@ -662,7 +662,7 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
               </section>
               <DeviceInventoryFacts v-if="detail.device.kind === 'switch' || detail.device.kind === 'fit_ap'"
                 :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" />
-              <V2DeviceDiagnosticPanel v-if="detail.device.kind === 'switch' || detail.device.kind === 'ac'"
+              <V2DeviceDiagnosticPanel v-if="detail.device.kind === 'switch' || detail.device.kind === 'ac' || detail.device.kind === 'mr'"
                 :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" />
               <div class="device-detail-actions">
                 <el-button :disabled="!capability.update || detail.device.retired || busy || !actionRow"

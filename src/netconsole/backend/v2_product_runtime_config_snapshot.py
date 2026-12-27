@@ -75,9 +75,9 @@ def capture_device_diagnostic(target, *, device_kind, session, budget, sample, s
         raise PermissionError("device diagnostic requires exact Desktop Host scope")
     if type(budget) is not ResourceBudget or type(stop) is not Event or not callable(sample) or not callable(persist_raw):
         raise ValueError("device diagnostic requires resource and durable Raw evidence")
-    role = {"ac": "AC", "switch": "SW"}.get(device_kind)
+    role = {"ac": "AC", "mr": "MR", "switch": "SW"}.get(device_kind)
     if role is None:
-        raise PermissionError("device diagnostic requires a registered H3C switch or AC")
+        raise PermissionError("device diagnostic requires a registered H3C switch, AC, or MR")
     version_commands = resolve_device_capability_commands(
         Device(device_vendor="H3C", device_type=role), "version",
     )
@@ -496,8 +496,9 @@ class ProductRuntimeConfigSnapshotCoordinator(RuntimeFiniteSshDrainCoordinator, 
         runtime = self._admission
         preview = runtime.preview_target(device_id,address_id)
         diagnostic = self.operation == "DEVICE_DIAGNOSTIC"
-        if preview.kind not in {"switch","ac"}:
-            raise PermissionError("configuration collection supports registered H3C switch or AC")
+        supported_kinds = {"switch", "ac", "mr"} if diagnostic else {"switch", "ac"}
+        if preview.kind not in supported_kinds:
+            raise PermissionError("configuration or device diagnostic target kind is unsupported")
         with runtime.hold_site() as (site,_,__):
             if diagnostic:
                 from netconsole.repositories.v2_config_snapshot_schema import require_device_diagnostic_schema

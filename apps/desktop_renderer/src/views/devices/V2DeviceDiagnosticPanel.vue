@@ -24,7 +24,7 @@ const historyGeneration = ref(0)
 const addresses = computed(() => props.detail.addresses.items.filter(row => row.role === 'PRIMARY' || row.role === 'BACKUP'))
 const deviceId = computed(() => identity(props.detail.device.device_id))
 const selectedAddress = computed(() => addresses.value.find(row => identity(row.address_id) === selectedAddressId.value))
-const supportedDevice = computed(() => props.detail.device.kind === 'switch' || props.detail.device.kind === 'ac')
+const supportedDevice = computed(() => ['switch', 'ac', 'mr'].includes(props.detail.device.kind))
 const approved = computed(() => {
   const runtime = getRuntimeConfig()
   if (!supportedDevice.value || !selectedAddress.value || runtime.hostType !== 'electron'
