@@ -12,6 +12,7 @@ import GroundNativeMrHistory from '../../components/ground-unattended/GroundNati
 import GroundNativeMrRssi from '../../components/ground-unattended/GroundNativeMrRssi.vue'
 import GroundNativeHistoryPlayback from '../../components/ground-unattended/GroundNativeHistoryPlayback.vue'
 import NativeVehicleHistory from './NativeVehicleHistory.vue'
+import VehicleQualityHistoryReport from './VehicleQualityHistoryReport.vue'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
 
 const binding = { siteId: '41', launchId: 'a'.repeat(32) }
@@ -163,7 +164,23 @@ it('connects mature Syslog replay and export to the V2 History tab under the ver
   } finally { wrapper.unmount() }
 })
 
-it('mounts Native Vehicle History only under the verified V2 site and launch binding', async () => {
+it('mounts the vehicle-quality History consumer only under the verified V2 site binding', async () => {
+  runtime.binding = binding
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({ site_id: '41', revision: binding.launchId })
+  api.mockResolvedValue({ site_id: 41, launch_id: binding.launchId, items: [], next_cursor: null, has_more: false })
+  const wrapper = shallowMount(RailHistoryV2View, {
+    global: { stubs: { ElTabs: slots, ElTabPane: slots, V2QueryToolbar: false, GroundArchiveWmeshSwitches: false } },
+  })
+  try {
+    await flushPromises()
+    ;(wrapper.vm as unknown as { nativeHistoryTab: string }).nativeHistoryTab = 'vehicle-quality'
+    await flushPromises()
+    expect(wrapper.findComponent(VehicleQualityHistoryReport).props('siteId')).toBe('41')
+  } finally { wrapper.unmount() }
+})
+
+it('mounts Native Vehicle History under the verified V2 site and launch binding', async () => {
   runtime.binding = binding
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: '41', revision: binding.launchId })
