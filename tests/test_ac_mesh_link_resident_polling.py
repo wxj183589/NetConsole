@@ -635,3 +635,84 @@ def test_recovery_creates_new_task_with_same_logical_poll_session(
     assert recovered.task.task_id != first.task.task_id
     assert recovered.poll_session_id == first.poll_session_id
     assert len(second_adapter.jobs) == 1
+
+
+def test_recovery_adopts_a_still_running_task_without_starting_a_duplicate(
+    tmp_path: Path,
+) -> None:
+    paths = _paths(tmp_path)
+    tasks = TaskApplicationService(paths=paths, site_name="site-a")
+    first_adapter = _PreparedAdapter(tasks)
+    first_service = AcMeshLinkResidentPollingApplicationService(
+        paths, tasks, process_adapter=first_adapter  # type: ignore[arg-type]
+    )
+    first = first_service.ensure_poller(
+        site_name="site-a",
+        run_id="run-1",
+        controller_id="ac-1",
+        controller_name="测试 AC 1",
+        poll_interval_seconds=10,
+    )
+    recovered_adapter = _PreparedAdapter(tasks)
+    recovered_adapter.running.add(first.task.task_id)
+    recovered_service = AcMeshLinkResidentPollingApplicationService(
+        paths, tasks, process_adapter=recovered_adapter  # type: ignore[arg-type]
+    )
+
+    recovered = recovered_service.ensure_poller(
+        site_name="site-a",
+        run_id="run-1",
+        controller_id="ac-1",
+        controller_name="测试 AC 1",
+        poll_interval_seconds=5,
+    )
+
+    control = _read_status(
+        resident_poller_directory(paths, "site-a", "run-1", "ac-1")
+        / "control.json"
+    )
+    assert recovered.task.task_id == first.task.task_id
+    assert recovered.recovered is True and recovered.already_running is True
+    assert recovered_adapter.jobs == []
+    assert control["poll_interval_seconds"] == 5
+
+
+def test_stop_run_recovers_persisted_running_task_before_requesting_stop(
+    tmp_path: Path,
+) -> None:
+    paths = _paths(tmp_path)
+    tasks = TaskApplicationService(paths=paths, site_name="site-a")
+    first_adapter = _PreparedAdapter(tasks)
+    first_service = AcMeshLinkResidentPollingApplicationService(
+        paths, tasks, process_adapter=first_adapter  # type: ignore[arg-type]
+    )
+    first = first_service.ensure_poller(
+        site_name="site-a",
+        run_id="run-1",
+        controller_id="ac-1",
+        controller_name="测试 AC 1",
+        poll_interval_seconds=10,
+    )
+
+    class _StopAwareAdapter(_PreparedAdapter):
+        def wait(self, _task_id: str, *, timeout: float) -> bool:
+            assert timeout == 0
+            return True
+
+    recovered_adapter = _StopAwareAdapter(tasks)
+    recovered_adapter.running.add(first.task.task_id)
+    recovered_service = AcMeshLinkResidentPollingApplicationService(
+        paths, tasks, process_adapter=recovered_adapter  # type: ignore[arg-type]
+    )
+
+    result = recovered_service.request_stop_run(
+        site_name="site-a", run_id="run-1", timeout_seconds=0
+    )
+    control = _read_status(
+        resident_poller_directory(paths, "site-a", "run-1", "ac-1")
+        / "control.json"
+    )
+
+    assert result.success is True
+    assert result.pollers[0]["task_id"] == first.task.task_id
+    assert control["stop_requested"] is True

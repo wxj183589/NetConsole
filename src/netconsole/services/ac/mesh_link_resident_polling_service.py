@@ -165,6 +165,21 @@ class AcMeshLinkResidentPollingApplicationService:
                 previous_status.get("task_id")
                 or previous_control.get("task_id")
             )
+            previous_task_id = str(
+                previous_control.get("task_id")
+                or previous_status.get("task_id")
+                or ""
+            )
+            previous_task = self._adopt_active_task(key, previous_task_id)
+            if previous_task is not None:
+                self._update_control(
+                    key,
+                    poll_interval_seconds=self._interval(poll_interval_seconds),
+                    stop_requested=False,
+                )
+                return AcMeshLinkResidentPollerStart(
+                    previous_task, poll_session_id, already_running=True, recovered=True
+                )
             task_id = f"ac-mesh-resident-{uuid.uuid4().hex}"
             task_name = f"AC Mesh-Link 常驻轮询 · {display_name}"
             self._write_json_atomic(
@@ -299,7 +314,15 @@ class AcMeshLinkResidentPollingApplicationService:
         timeout_seconds: float = 25.0,
     ) -> AcMeshLinkResidentStopResult:
         site = SiteManager(self.paths).validate_site_name(site_name)
+        persisted_statuses = self.list_statuses(site_name=site, run_id=run_id)
         with self._lock:
+            for status in persisted_statuses:
+                controller_id = str(status.get("controller_id") or "")
+                task_id = str(status.get("task_id") or "")
+                if controller_id and task_id:
+                    self._adopt_active_task(
+                        (site, str(run_id), controller_id), task_id
+                    )
             keys = [
                 key
                 for key in self._active
@@ -406,6 +429,20 @@ class AcMeshLinkResidentPollingApplicationService:
         if callable(checker) and not checker(task_id):
             self._active.pop(key, None)
             return None
+        return snapshot
+
+    def _adopt_active_task(
+        self, key: tuple[str, str, str], task_id: str
+    ) -> TaskSnapshot | None:
+        if not task_id:
+            return None
+        snapshot = self.task_service.repository(key[0]).get(task_id)
+        if snapshot is None or snapshot.status in TERMINAL_TASK_STATES:
+            return None
+        checker = getattr(self.process_adapter, "is_running", None)
+        if callable(checker) and not checker(task_id):
+            return None
+        self._active[key] = task_id
         return snapshot
 
     def _update_control(
