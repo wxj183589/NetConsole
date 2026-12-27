@@ -40,6 +40,28 @@ it('selects an explicit actual controller from native AC catalog and commits exa
   w.unmount()
 })
 
+it('keeps identically labeled ACs selectable by their exact integer identities',async()=>{
+  const w=mountRegistration()
+  m.request.mockImplementation(async(path:string,opts?:{method?:string})=>path.includes('/ready')?{site_id:8,launch_id:m.scope.launchId,
+    model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',fit_ap_controller_create_enabled:true}
+    :opts?.method==='POST'?{site_id:8,launch_id:m.scope.launchId,device_id:9,ac_id:11,controller_name:'AC A'}
+    :{site_id:8,launch_id:m.scope.launchId,items:[
+      {device_id:10,name:'AC A',kind:'ac',org_id:2,primary_address:'192.0.2.10',backup_address:null,retired:false},
+      {device_id:11,name:'AC A',kind:'ac',org_id:2,primary_address:'192.0.2.10',backup_address:null,retired:false},
+    ],has_more:false,next_cursor:null})
+  await w.get('[data-testid="fit-ap-controller-open"]').trigger('click');await flushPromises()
+  const options=w.findAll('[data-testid="fit-ap-controller-select"] option')
+  expect(options.map(option=>option.text())).toContain('AC A · Station · 192.0.2.10 · ID 10')
+  expect(options.map(option=>option.text())).toContain('AC A · Station · 192.0.2.10 · ID 11')
+  expect(options.filter(option=>option.attributes('disabled')===undefined)).toHaveLength(2)
+  await w.get('[data-testid="fit-ap-controller-select"]').setValue('11')
+  await w.get('[data-testid="fit-ap-controller-confirm"]').trigger('click');await flushPromises()
+  expect(m.request).toHaveBeenCalledWith(expect.stringContaining('/devices/9/fit-ap-controller?'),expect.objectContaining({
+    method:'POST',body:expect.stringContaining('"ac_id":"11"'),
+  }))
+  w.unmount()
+})
+
 it.each(['switching','rollback'] as const)('invalidates old FIT-AP confirmation with the previous runtime still bound (%s)',async state=>{
   const w=mountRegistration()
   await w.get('[data-testid="fit-ap-controller-open"]').trigger('click');await flushPromises()

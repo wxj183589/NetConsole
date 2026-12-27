@@ -38,7 +38,7 @@ it('analyzes only the selected local observed MR task and discards superseded or
   const row = { site_id: 41, device_id: 21, address_id: 23, role: 'BACKUP', operation: 'MR_MESH_LINK',
     task_id: 30, session_id: 45, observed_at_ns: toNs('2026-12-22T00:00:20Z'), outcome: 'OBSERVED', fact_count: 1,
     raw_receipt_sha256: 'a'.repeat(64), raw_locator: 'mr_mesh_link/session-45/1.raw' }
-  const other = { ...row, task_id: 31, session_id: 46, raw_receipt_sha256: 'b'.repeat(64) }
+  const other = { ...row, task_id: 31, session_id: 46, raw_receipt_sha256: 'b'.repeat(64), raw_locator: 'mr_mesh_link/session-46/1.raw' }
   const raw = { ...row, task_id: 32, outcome: 'RAW_ONLY', fact_count: null }
   const result = (selected: typeof row, receipt = selected.raw_receipt_sha256) => ({
     ...token, device_id: 21, address_id: 23, role: 'BACKUP', operation: 'MR_MESH_LINK', outcome: 'OBSERVED', fact_count: 1,
@@ -334,7 +334,7 @@ it('reads the approved local MR index and exact Raw route without changing WMESH
     task_id: '9007199254740993', session_id: '9007199254740994', site_id: 41, operation: 'MR_MESH_LINK',
     source_id: '9007199254740995', generation_id: '9007199254740996', device_id: 21, address_id: 23, role: 'BACKUP',
     observed_at_ns: String(BigInt(Date.parse('2026-12-22T00:00:30Z'))*1000000n), outcome: 'OBSERVED', fact_count: 2,
-    raw_receipt_sha256: 'a'.repeat(64), raw_file_id: '9007199254740997', receipt_file_id: '9007199254740998', raw_locator: 'mr_mesh_link/session-2/1.raw',
+    raw_receipt_sha256: 'a'.repeat(64), raw_file_id: '9007199254740997', receipt_file_id: '9007199254740998', raw_locator: 'mr_mesh_link/session-9007199254740994/1.raw',
   }
   api.mockImplementation(async path => {
     if (path.startsWith('/api/v2/integer/catalog/devices?')) return { ...token, items: [device], has_more: false, next_cursor: null }
@@ -411,7 +411,7 @@ it('refuses to display MR Mesh-Link Raw when authenticated payload digest does n
       task_id: '9007199254740993', session_id: '9007199254740994', site_id: 41, operation: 'MR_MESH_LINK',
       source_id: '9007199254740995', generation_id: '9007199254740996', device_id: 21, address_id: 23, role: 'PRIMARY',
       observed_at_ns: String(BigInt(Date.parse('2026-12-22T00:00:30Z'))*1000000n), outcome: 'OBSERVED', fact_count: 1,
-      raw_receipt_sha256: 'a'.repeat(64), raw_file_id: '9007199254740997', receipt_file_id: '9007199254740998', raw_locator: 'mr_mesh_link/session-2/1.raw',
+      raw_receipt_sha256: 'a'.repeat(64), raw_file_id: '9007199254740997', receipt_file_id: '9007199254740998', raw_locator: 'mr_mesh_link/session-9007199254740994/1.raw',
     }] }
   })
   const wrapper = shallowMount(GroundArchiveWmeshSwitches, { props: { nativeMode: true, nativeScope: binding, siteId: '41', mrId: '', startTime: '2026-12-22T00:00:00Z', endTime: '2026-12-22T00:01:00Z' } })
@@ -442,7 +442,7 @@ it('pages local MR Raw task history within the selected receive window without d
   const ns=String(BigInt(from)+1n),first=9007199254740993n
   const rows=Array.from({length:52},(_,i)=>({task_id:String(first+BigInt(i)),session_id:String(first+101n+BigInt(i)),site_id:41,operation:'MR_MESH_LINK',
     source_id:'2',generation_id:'1',device_id:21,address_id:23,role:'BACKUP',observed_at_ns:ns,outcome:i===50?'RAW_ONLY':'OBSERVED',
-    fact_count:i===50?null:2,raw_receipt_sha256:'a'.repeat(64),raw_file_id:'c'.repeat(32),receipt_file_id:'d'.repeat(32),raw_locator:'mr_mesh_link/session-2/1.raw'}))
+    fact_count:i===50?null:2,raw_receipt_sha256:'a'.repeat(64),raw_file_id:'c'.repeat(32),receipt_file_id:'d'.repeat(32),raw_locator:`mr_mesh_link/session-${first+101n+BigInt(i)}/1.raw`}))
   let pending=false,finish!:()=>void,oldSignal:AbortSignal|undefined
   api.mockImplementation(async (path,options) => {
     if(path.startsWith('/api/v2/integer/catalog/devices?'))return {...token,items:[device],has_more:false,next_cursor:null}
