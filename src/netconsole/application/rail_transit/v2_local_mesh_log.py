@@ -6,6 +6,7 @@ import re
 import zlib
 
 from netconsole.parsers.mesh_log_parser import TIMESTAMP_RE, parse_log_timestamp_line, parse_mesh_link_table
+from netconsole.services.mesh_log_analysis_service import analyze_active_events
 from netconsole.utils.text_encoding import decode_bytes_with_fallback
 
 MAX_MESH_LOG_BYTES = 100 * 1024 * 1024
@@ -50,6 +51,7 @@ def _preview_fields(raw: bytes, lines: list[str], *, parsed_line_count: int | No
                 scan["complete_clock_blocks"] += 1
         previous = key
     records, issues = parse_mesh_link_table("".join(lines[:parsed_line_count]), source_label="local-mesh-log")
+    events = analyze_active_events(records)
     # The mature parser replaces zero-slot notes in a rejected Active snapshot with one group note.
     scan["invalid_active_snapshots"] = sum(issue.issue_type == "无效主链快照" for issue in issues)
     scan["zero_count_rows"] = sum(issue.issue_type == "无效 LinkCnt 槽位" for issue in issues)
@@ -58,6 +60,14 @@ def _preview_fields(raw: bytes, lines: list[str], *, parsed_line_count: int | No
         "preview_first_log_time": clocks[0].isoformat() if clocks else None,
         "preview_last_log_time": clocks[-1].isoformat() if clocks else None,
         "preview_observation_count": len(records), "preview_issue_count": len(issues),
+        "preview_events": [
+            {"event_type": event.event_type, "radio": event.radio,
+             "previous_sample_time": event.previous_sample_time.isoformat() if event.previous_sample_time else None,
+             "current_sample_time": event.current_sample_time.isoformat() if event.current_sample_time else None,
+             "observed_window_ms": event.observed_window_ms, "from_peer_mac": event.from_peer_mac,
+             "to_peer_mac": event.to_peer_mac, "source_line_number": event.source_line_number}
+            for event in events
+        ],
         "scan": scan,
         "observations": [
             {"line": line_offset + row.source_line_number, "radio": row.radio,

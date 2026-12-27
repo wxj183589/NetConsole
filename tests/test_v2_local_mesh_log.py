@@ -242,6 +242,22 @@ def test_readable_log_without_observations_is_separate_from_corrupt_input(app):
     assert _post(app, gzip.compress(_CLOCK)[:-2], format="gzip").status_code == 422
 
 
+def test_preview_reports_active_switch_only_inside_checked_samples(app):
+    next_clock = _CLOCK.replace(b"33.579 (3)", b"34.579 (4)")
+    next_active = _ACTIVE.replace(b"30f5-277a-5a2f", b"30f5-277a-5a30")
+
+    response = _post(app, _CLOCK + _ACTIVE + next_clock + next_active)
+
+    assert response.status_code == 200
+    assert response.json()["preview_events"] == [{
+        "event_type": "ACTIVE_SWITCH", "radio": 1,
+        "previous_sample_time": "2025-12-03T10:12:33.579000",
+        "current_sample_time": "2025-12-03T10:12:34.579000",
+        "observed_window_ms": 1000, "from_peer_mac": "30:f5:27:7a:5a:2f",
+        "to_peer_mac": "30:f5:27:7a:5a:30", "source_line_number": 4,
+    }]
+
+
 def test_auth_scope_digest_lease_and_expansion_limits(app, site, monkeypatch):
     assert _post(app, _CLOCK, headers={}).status_code == 401
     assert _post(app, _CLOCK, site_id="42").status_code == 409

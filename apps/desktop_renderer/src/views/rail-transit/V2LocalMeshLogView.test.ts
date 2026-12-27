@@ -16,7 +16,7 @@ import V2LocalMeshLogView from './V2LocalMeshLogView.vue'
 const readable = {
   preview: '日志内容', verification: 'COMPUTED_RAW_SHA256', preview_truncated: false,
   preview_search: 'INITIAL', next_preview_offset: null, raw_sha256: 'a'.repeat(64), content_sha256: 'b'.repeat(64),
-  preview_observation_count: 0, preview_issue_count: 0, observations: [],
+  preview_observation_count: 0, preview_issue_count: 0, preview_events: [], observations: [],
   scan: { complete_clock_blocks: 0, invalid_active_snapshots: 0, zero_count_rows: 0, oversize_clock_blocks: 0 },
 }
 
@@ -67,6 +67,22 @@ describe('V2 local MR log preview', () => {
     expect(wrapper.text()).toContain('主链 LinkCnt=0，排除 1 个快照')
     expect(wrapper.text()).toContain('另有 1 条 LinkCnt=0 槽位未计入观测')
     expect(wrapper.find('tbody').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('shows only source-bound events returned for the checked preview blocks', async () => {
+    const wrapper = mount(V2LocalMeshLogView)
+    await choose(wrapper, new File(['test'], 'mr.log'))
+    mocks.inspect.mockResolvedValueOnce({
+      ...readable, preview_observation_count: 2,
+      preview_events: [{ event_type: 'ACTIVE_SWITCH', radio: 1, previous_sample_time: '2025-12-03T10:12:33',
+        current_sample_time: '2025-12-03T10:12:34', observed_window_ms: 1000, from_peer_mac: '30f5-277a-5a2f',
+        to_peer_mac: '30f5-277a-5a30', source_line_number: 9 }],
+    })
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="mesh-preview-events"]').text()).toContain('主链切换')
+    expect(wrapper.get('[data-testid="mesh-preview-events"]').text()).toContain('30f5-277a-5a30')
     wrapper.unmount()
   })
 

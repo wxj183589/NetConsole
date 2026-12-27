@@ -85,6 +85,13 @@ function scanSummary(scan: LocalMeshInspection['scan']) {
   return counts.join(' · ')
 }
 
+function eventLabel(eventType: string): string {
+  if (eventType === 'ACTIVE_SWITCH') return '主链切换'
+  if (eventType === 'NO_ACTIVE') return '无主链'
+  if (eventType === 'MULTI_ACTIVE') return '多主链'
+  return eventType
+}
+
 watch(scope, () => {
   resetInspection()
   file.value = undefined
@@ -142,6 +149,20 @@ onBeforeUnmount(resetInspection)
         {{ t('mesh_local.observation_count', '观测') }} {{ result.preview_observation_count }} ·
         {{ t('mesh_local.issue_count', '解析提示') }} {{ result.preview_issue_count }}
       </p>
+      <section v-if="result.preview_events.length" aria-label="预览范围内的主链事件" data-testid="mesh-preview-events">
+        <h2>预览范围内的主链事件</h2>
+        <p>仅依据当前已检查的完整采样块。截断文件的后续内容不会计入。</p>
+        <div class="mesh-table">
+          <table>
+            <thead><tr><th>Radio</th><th>事件</th><th>原采样时间</th><th>新采样时间</th><th>原 Peer</th><th>新 Peer</th><th>原文行</th></tr></thead>
+            <tbody><tr v-for="(event, index) in result.preview_events" :key="index">
+              <td>{{ event.radio }}</td><td>{{ eventLabel(event.event_type) }}</td><td>{{ event.previous_sample_time || '—' }}</td>
+              <td>{{ event.current_sample_time || '—' }}</td><td>{{ event.from_peer_mac || '—' }}</td>
+              <td>{{ event.to_peer_mac || '—' }}</td><td>{{ event.source_line_number }}</td>
+            </tr></tbody>
+          </table>
+        </div>
+      </section>
       <p v-if="!result.observations.length">{{ result.scan.complete_clock_blocks === 0
         ? t('mesh_local.no_complete_block', '本次未能检查完整采样时间块，无法判断是否有有效链路。')
         : t('mesh_local.no_observations', '已检查的采样块中没有可用的链路记录。') }}</p>
