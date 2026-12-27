@@ -111,6 +111,21 @@ def test_exact_business_columns_and_unplanned_first_discovery_from_current_facts
     assert before == {p.name: p.read_bytes() for p in site.directory.glob("*.sqlite3")}
 
 
+def test_global_query_searches_projected_switch_interface_mac_and_ap_across_inventory(inventory):
+    _, scope, ap, missing, *_ = inventory
+
+    for query in ("test switch", "ge1/0/1", "AA:BB:CC:DD:EE:FF", "unplanned ap"):
+        page = read_trackside_ap_business(scope, query=query)
+        assert [row["fit_ap_id"] for row in page["items"]] == [ap]
+        assert page["next_cursor"] is None
+
+    page = read_trackside_ap_business(scope, query="planned missing")
+    assert [row["fit_ap_id"] for row in page["items"]] == [missing]
+
+    with pytest.raises(ValueError):
+        read_trackside_ap_business(scope, query="x" * 201)
+
+
 @pytest.mark.parametrize("kind", ["station", "depot", "parking_yard", "line", "other", None])
 def test_conflicting_formal_stations_never_authorize_switch_location(inventory, kind):
     site, scope, ap, _, _, _, _, _, _, _ = inventory
@@ -826,6 +841,9 @@ def test_native_page_and_export_use_same_port_proof_callback(inventory, monkeypa
         page = client.get(_PATH, params=params, headers=headers)
         assert page.status_code == 200 and page.json()["items"][0]["switch_rx_power"] is None
         assert page.json()["items"][0]["ap_rx_power"] == -7.5
+        searched = client.get(_PATH, params=params | {"query": "ge1/0/1"}, headers=headers)
+        assert searched.status_code == 200
+        assert [row["fit_ap_id"] for row in searched.json()["items"]] == [str(ap)]
         workbook = client.get(_PATH + "/export", params=params | {"mode": "filtered", "ap_name": "unplanned"}, headers=headers)
         assert workbook.status_code == 200
         loaded = load_workbook(BytesIO(workbook.content))
@@ -834,6 +852,8 @@ def test_native_page_and_export_use_same_port_proof_callback(inventory, monkeypa
             assert loaded["轨旁AP业务"].cell(2, 10).value == -7.5
         finally:
             loaded.close()
+        searched_workbook = client.get(_PATH + "/export", params=params | {"mode": "filtered", "query": "ge1/0/1"}, headers=headers)
+        assert searched_workbook.status_code == 200
     assert len(calls) == 2 and calls[0] == calls[1]
     assert len(optical_calls) == 2 and optical_calls[0] == optical_calls[1]
     assert not active_verifiers

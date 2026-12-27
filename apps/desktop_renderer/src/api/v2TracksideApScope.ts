@@ -116,6 +116,10 @@ function tracksideFilterParams(scope: TracksideApBusinessScope, filters: Tracksi
   if (filters.stationId !== undefined) params.set('station_id', tracksideApId(filters.stationId))
   return params
 }
+function applyTracksideQuery(params:URLSearchParams,query?:string):void {
+  if(query!==undefined&&query.length>200)throw new Error('全局检索长度无效')
+  if(query?.trim())params.set('query',query.trim())
+}
 function applyEvidenceFilters(params:URLSearchParams, filters:TracksideApEvidenceFilters) {
   if (filters.planningState !== undefined) {
     if (!['segment_recorded', 'not_recorded'].includes(filters.planningState)) throw new Error('区间资料筛选无效')
@@ -130,20 +134,22 @@ function applyEvidenceFilters(params:URLSearchParams, filters:TracksideApEvidenc
     params.set('association_state',filters.associationState)
   }
 }
-export function tracksideApWorkbookQuery(scope:TracksideApBusinessScope,selection:{ids:IntegerWireId[]}|({filters:TracksideApFilters}&TracksideApEvidenceFilters)):Record<string,string>{
+export function tracksideApWorkbookQuery(scope:TracksideApBusinessScope,selection:{ids:IntegerWireId[]}|({filters:TracksideApFilters}&TracksideApEvidenceFilters&{query?:string})):Record<string,string>{
   if('ids' in selection){
     const ids=selection.ids.map(tracksideApId)
     if(!ids.length||ids.length>64||new Set(ids).size!==ids.length)throw new Error('每份勾选报告最多64个明确 AP')
     return Object.fromEntries([...tracksideFilterParams(scope,{}),['mode','selected'],['selected_ids',ids.join(',')]])
   }
   const params=tracksideFilterParams(scope,selection.filters)
+  applyTracksideQuery(params,selection.query)
   applyEvidenceFilters(params,selection)
-  if(!['ap_name','station','station_id','organization_id','planning_state'].some(k=>params.has(k)))throw new Error('请先应用明确筛选范围')
+  if(!['ap_name','station','station_id','organization_id','planning_state','query'].some(k=>params.has(k)))throw new Error('请先应用明确筛选范围')
   params.set('mode','filtered')
   return Object.fromEntries(params)
 }
-export function tracksideApPath(scope: TracksideApBusinessScope, after?: IntegerWireId, filters: TracksideApFilters & TracksideApEvidenceFilters = {}): string {
+export function tracksideApPath(scope: TracksideApBusinessScope, after?: IntegerWireId, filters: TracksideApFilters & TracksideApEvidenceFilters & {query?:string} = {}): string {
   const params = tracksideFilterParams(scope, filters)
+  applyTracksideQuery(params,filters.query)
   applyEvidenceFilters(params,filters)
   params.set('limit', String(PAGE_LIMIT))
   if (after !== undefined) params.set('after_id', tracksideApId(after))
@@ -228,9 +234,9 @@ const nullablePower = (value: unknown): boolean => value === null || (typeof val
 
 export function assertTracksideApPage(
   scope: TracksideApBusinessScope, page: TracksideApBusinessPage, after?: IntegerWireId,
-  filters: TracksideApEvidenceFilters = {},
+  filters: TracksideApEvidenceFilters & {query?:string} = {},
 ): void {
-  const filtered = filters.opticalState !== undefined || filters.associationState !== undefined || filters.planningState !== undefined
+  const filtered = filters.opticalState !== undefined || filters.associationState !== undefined || filters.planningState !== undefined || Boolean(filters.query?.trim())
   const available = page?.facts_status === 'available'
   if (
     !page || tracksideApId(page.site_id) !== tracksideApId(scope.siteId) || page.launch_id !== scope.launchId

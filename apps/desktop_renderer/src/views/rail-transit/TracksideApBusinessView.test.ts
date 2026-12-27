@@ -980,24 +980,25 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(wrapper.text()).toContain('基础资料统计，不代表在线率')
     expect(wrapper.text()).not.toContain(String(row.fit_ap_id))
     await wrapper.get('input[placeholder="AP 名称（全局）"]').setValue('unplanned')
+    await wrapper.get('input[placeholder="交换机、接口、MAC、AP 全局检索"]').setValue('GE1/0/1')
     expect(wrapper.get('select').text()).toContain('TEST station · 车站')
     expect(wrapper.get('select').text()).toContain('TEST station · 车辆段')
     await wrapper.get('select').setValue('org:1')
     await buttons(wrapper, '查询')[0].trigger('click')
     await flushPromises()
-    expect(nativeApi.getTracksideApBusinessPage.mock.calls[1][1]).toMatchObject({ apName: 'unplanned', station: '', stationId: '1' })
+    expect(nativeApi.getTracksideApBusinessPage.mock.calls[1][1]).toMatchObject({ apName: 'unplanned', station: '', stationId: '1', query: 'GE1/0/1' })
     expect(nativeApi.getTracksideApInventorySummary.mock.calls[1][1]).toMatchObject({ apName: 'unplanned', station: '', stationId: '1' })
     await wrapper.findAll('select')[1].setValue('observed')
     await flushPromises()
     await wrapper.findAll('select')[2].setValue('not_observed')
     await flushPromises()
-    expect(nativeApi.getTracksideApBusinessPage.mock.lastCall?.[1]).toMatchObject({apName:'unplanned',stationId:'1',
+    expect(nativeApi.getTracksideApBusinessPage.mock.lastCall?.[1]).toMatchObject({apName:'unplanned',stationId:'1',query:'GE1/0/1',
       opticalState:'observed',associationState:'not_observed',after:undefined})
     await buttons(wrapper, '导出当前范围与观测筛选 Excel（跨页）')[0].trigger('click')
     await flushPromises()
     expect(platformMocks.downloadBackendResource).toHaveBeenLastCalledWith(expect.objectContaining({
       apiPath:'/api/v2/integer/catalog/trackside-ap/export',
-      query:{site_id:a.siteId,requested_launch_id:a.launchId,mode:'filtered',ap_name:'unplanned',station_id:'1',
+      query:{site_id:a.siteId,requested_launch_id:a.launchId,mode:'filtered',ap_name:'unplanned',station_id:'1',query:'GE1/0/1',
         optical_state:'observed',association_state:'not_observed'}}))
     await wrapper.findAll('select')[1].setValue('')
     await flushPromises()

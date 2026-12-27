@@ -57,6 +57,22 @@ def test_workbook_marks_formal_station_conflict_without_discarding_independent_o
     assert before=={p.name:p.read_bytes() for p in site.directory.glob("*.sqlite3")}
 
 
+def test_workbook_global_query_exports_only_matching_business_rows(inventory):  # noqa: F811
+    _, scope, ap, *_ = inventory
+    result = export.build_trackside_ap_workbook(scope, launch_id=_LAUNCH, query="ge1/0/1")
+    workbook = load_workbook(BytesIO(result.data), data_only=True)
+    try:
+        rows = list(workbook["轨旁AP业务"].values)
+        assert len(rows) == 2
+        assert rows[1][3] == "GE1/0/1" and rows[1][6] == "TEST unplanned AP"
+        notes = list(workbook["证据范围"].values)
+        assert ("全局检索", "ge1/0/1") in notes
+        evidence = list(workbook["观测证据"].values)
+        assert evidence[1][1] == str(ap)
+    finally:
+        workbook.close()
+
+
 def test_actual_workbook_all_pages_unplanned_station_depot_parking_and_exact_values(inventory):  # noqa: F811
     site, scope, ap, missing, *_ = inventory
     optics = inventory[-1]

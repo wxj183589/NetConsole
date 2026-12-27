@@ -155,6 +155,15 @@ it('binds observed-state workbook filters to a nonempty explicit inventory scope
   expect(()=>tracksideApWorkbookQuery(scope,{filters:{station:'A'},opticalState:'offline' as never})).toThrow()
 })
 
+it('carries global trackside search into paging and workbook scopes',()=>{
+  const pageQuery=new URL(tracksideApPath(scope,undefined,{query:'  GE1/0/1  '}),'http://localhost').searchParams
+  expect(pageQuery.get('query')).toBe('GE1/0/1')
+  expect(tracksideApWorkbookQuery(scope,{filters:{},query:'aa:bb:cc:dd:ee:ff'})).toMatchObject({
+    site_id:scope.siteId,requested_launch_id:scope.launchId,query:'aa:bb:cc:dd:ee:ff',mode:'filtered',
+  })
+  expect(()=>tracksideApPath(scope,undefined,{query:'x'.repeat(201)})).toThrow()
+})
+
 it('uses the same evidence filters for native page queries and validates scanned coverage and exact matching rows',()=>{
   const row:TracksideApBusinessPage['items'][number]={
     fit_ap_id:3,ac_id:null,planning_state:'not_recorded',association_state:'not_observed',ap_optical_state:'not_observed',
