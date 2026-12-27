@@ -1,8 +1,14 @@
+from contextlib import contextmanager
 from types import SimpleNamespace
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from netconsole.backend.v2_persistent_vehicle_history import (
     _assignment_status, _read_fact, _read_vehicle_history_page,
+    install_persistent_vehicle_history_route,
 )
+from netconsole.backend.desktop_session import DesktopSessionMiddleware
 
 
 def assignment(assignment_id=11, vehicle_id=7, start="2026-12-01T00:00:00.000Z", finish=None):
@@ -161,3 +167,55 @@ class _Guard:
 
     def __exit__(self, *_args):
         return False
+
+
+def test_vehicle_history_route_requires_desktop_auth_exact_scope_and_reaches_native_reader(monkeypatch):
+    import netconsole.backend.v2_persistent_vehicle_history as history
+
+    enrollment = SimpleNamespace(site_id=41)
+    site = SimpleNamespace()
+    admission = SimpleNamespace()
+    @contextmanager
+    def hold_site():
+        yield site, object(), object()
+    admission.hold_site = hold_site
+    selected = {}
+
+    def read_page(actual_site, root, held, **kwargs):
+        assert actual_site is site
+        selected.update(kwargs)
+        return {
+            "site_id": 41, "launch_id": "b" * 32, "vehicle_id": kwargs["vehicle_id"],
+            "assignment_id": kwargs["assignment_id"], "kind": kwargs["kind"],
+            "received_from": kwargs["received_from"], "received_before": kwargs["received_before"],
+            "items": [], "has_more": False, "next_cursor": None,
+        }
+    monkeypatch.setattr(history, "_read_vehicle_history_page", read_page)
+    server = FastAPI()
+    server.add_middleware(DesktopSessionMiddleware, token="s" * 32)
+    install_persistent_vehicle_history_route(
+        server, enrollment, "b" * 32, lease_active=lambda: True, runtime_admission=admission,
+    )
+    path = "/api/v2/integer/history-index/vehicle-assignment"
+    params = {
+        "site_id": "41", "requested_launch_id": "b" * 32, "vehicle_id": "7",
+        "assignment_id": "11", "kind": "QUICK_PING",
+        "received_from": "2026-12-01T00:00:00.000Z",
+        "received_before": "2026-12-02T00:00:00.000Z",
+    }
+
+    with TestClient(server) as client:
+        assert client.get(path, params=params).status_code == 401
+        assert client.get(path, params=params | {"site_id": "42"},
+                          headers={"x-netconsole-session": "s" * 32}).status_code == 409
+        assert client.get(path, params=params | {"requested_launch_id": "c" * 32},
+                          headers={"x-netconsole-session": "s" * 32}).status_code == 409
+        response = client.get(path, params=params, headers={"x-netconsole-session": "s" * 32})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["assignment_id"] == 11
+    assert selected == {
+        "site_id": 41, "launch_id": "b" * 32, "vehicle_id": 7, "assignment_id": 11,
+        "kind": "QUICK_PING", "received_from": params["received_from"],
+        "received_before": params["received_before"], "cursor": None, "limit": 32,
+    }
