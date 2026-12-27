@@ -5,7 +5,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from netconsole.backend.v2_persistent_vehicle_history import (
-    _assignment_status, _read_fact, _read_vehicle_history_page,
+    _assignment_status, _assignment_status_ns, _read_fact, _read_vehicle_history_page,
     install_persistent_vehicle_history_route,
 )
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
@@ -52,6 +52,86 @@ def test_vehicle_history_assignment_join_exposes_overlapping_identity_as_ambiguo
         "status": "AMBIGUOUS", "vehicle_id": None, "fleet_code": None,
         "assignment_ids": [11, 12],
     }
+
+
+def test_vehicle_mr_history_assignment_join_uses_nanosecond_half_open_intervals():
+    from netconsole.core.v2_history_index_scope import history_epoch_millis
+
+    start = assignment(11, 7, "2026-12-01T00:00:00.000Z", "2026-12-02T00:00:00.000Z")
+    inside_ns = history_epoch_millis("2026-12-01T12:00:00.000Z") * 1_000_000
+    boundary_ns = history_epoch_millis("2026-12-02T00:00:00.000Z") * 1_000_000
+    matched = _assignment_status_ns(
+        (start,), vehicle_id=7, device_id=21, address_id=23, role="PRIMARY",
+        received_ns=inside_ns,
+    )
+    boundary = _assignment_status_ns(
+        (start,), vehicle_id=7, device_id=21, address_id=23, role="PRIMARY",
+        received_ns=boundary_ns,
+    )
+
+    assert matched["status"] == "MATCHED"
+    assert boundary["status"] == "UNASSIGNED"
+
+
+def test_vehicle_mr_history_assignment_join_preserves_overlapping_assignment_ambiguity():
+    from netconsole.core.v2_history_index_scope import history_epoch_millis
+
+    rows = (assignment(11, 7), assignment(12, 8))
+
+    result = _assignment_status_ns(
+        rows, vehicle_id=7, device_id=21, address_id=23, role="PRIMARY",
+        received_ns=history_epoch_millis("2026-12-01T12:00:00.000Z") * 1_000_000,
+    )
+
+    assert result == {
+        "status": "AMBIGUOUS", "vehicle_id": None, "fleet_code": None,
+        "assignment_ids": [11, 12],
+    }
+
+
+def test_vehicle_mr_history_page_uses_exact_native_mesh_identity_and_receipt(monkeypatch):
+    import netconsole.backend.v2_persistent_vehicle_history as history
+    from netconsole.core.v2_history_index_scope import history_epoch_millis
+
+    selected = assignment(81, 7)
+    item = SimpleNamespace(
+        task_id=51, session_id=61, site_id=41, operation="MR_MESH_LINK", source_id=31,
+        generation_id=41, device_id=21, address_id=23, role="PRIMARY",
+        observed_at_ns=history_epoch_millis("2026-12-01T12:00:00.000Z") * 1_000_000 + 123_456_789,
+        outcome="OBSERVED", fact_count=1,
+        raw_receipt_sha256="a" * 64, raw_locator="mr_mesh_link/session-61/1.raw",
+    )
+    calls = {}
+    monkeypatch.setattr(history, "_read_assignment", lambda *args, **kwargs: selected)
+    monkeypatch.setattr(history, "_read_overlapping_assignments", lambda *args, **kwargs: (selected,))
+    def read_page(site, **kwargs):
+        calls.update(kwargs)
+        return (item,), False
+    monkeypatch.setattr(history, "read_native_mesh_history_page", read_page)
+    monkeypatch.setattr(
+        "netconsole.backend.v2_product_runtime_mr_history._verified_command",
+        lambda site, root, selected_item, **kwargs: {
+            "origin": "NATIVE_CAPTURE", "observation_semantics": "OBSERVATION_ONLY",
+            "observations": [{"reported_rssi": -54}],
+        },
+    )
+    site = SimpleNamespace(transaction_guard=lambda: _Guard())
+
+    page = history._read_vehicle_mr_history_page(
+        site, object(), source_id=31, generation_id=41, site_id=41, launch_id="b" * 32,
+        vehicle_id=7, assignment_id=81, kind="MR_MESH_LINK",
+        received_from="2026-12-01T00:00:00.000Z", received_before="2026-12-03T00:00:00.000Z",
+        cursor=(history_epoch_millis("2026-12-01T11:59:00.000Z") * 1_000_000, 50), limit=32,
+    )
+
+    assert calls["operation"] == "MR_MESH_LINK"
+    assert calls["device_id"] == selected["device_id"]
+    assert calls["address_id"] == selected["address_id"]
+    assert calls["role"] == selected["role"]
+    assert calls["source_id"] == 31 and calls["generation_id"] == 41
+    assert calls["after"] == (history_epoch_millis("2026-12-01T11:59:00.000Z") * 1_000_000, 50)
+    assert page["items"][0]["fact"]["observation_semantics"] == "OBSERVATION_ONLY"
+    assert page["items"][0]["raw_ref"]["receipt_sha256"] == "a" * 64
 
 
 def test_quick_ping_history_fact_keeps_exact_source_and_raw_receipt_reference(monkeypatch):
@@ -219,3 +299,60 @@ def test_vehicle_history_route_requires_desktop_auth_exact_scope_and_reaches_nat
         "kind": "QUICK_PING", "received_from": params["received_from"],
         "received_before": params["received_before"], "cursor": None, "limit": 32,
     }
+
+
+def test_vehicle_mr_history_route_uses_local_source_and_nanosecond_task_cursor(monkeypatch):
+    import netconsole.backend.v2_persistent_vehicle_history as history
+
+    enrollment = SimpleNamespace(site_id=41)
+    site = SimpleNamespace()
+    admission = SimpleNamespace()
+
+    @contextmanager
+    def hold_site():
+        yield site, object(), object()
+
+    @contextmanager
+    def hold_local_source(actual_site):
+        assert actual_site is site
+        yield SimpleNamespace(source_id=31, generation_id=41)
+
+    admission.hold_site = hold_site
+    admission.hold_local_source = hold_local_source
+    selected = {}
+
+    def read_page(actual_site, root, **kwargs):
+        selected.update(kwargs)
+        return {
+            "site_id": 41, "launch_id": "b" * 32, "vehicle_id": kwargs["vehicle_id"],
+            "assignment_id": kwargs["assignment_id"], "kind": kwargs["kind"],
+            "received_from": kwargs["received_from"], "received_before": kwargs["received_before"],
+            "items": [], "has_more": False, "next_cursor": None,
+        }
+
+    monkeypatch.setattr(history, "_read_vehicle_mr_history_page", read_page)
+    server = FastAPI()
+    server.add_middleware(DesktopSessionMiddleware, token="s" * 32)
+    install_persistent_vehicle_history_route(
+        server, enrollment, "b" * 32, lease_active=lambda: True, runtime_admission=admission,
+    )
+    path = "/api/v2/integer/history-index/vehicle-assignment"
+    params = {
+        "site_id": "41", "requested_launch_id": "b" * 32, "vehicle_id": "7",
+        "assignment_id": "11", "kind": "MR_MESH_LINK",
+        "received_from": "2026-12-01T00:00:00.000Z",
+        "received_before": "2026-12-02T00:00:00.000Z",
+        "after_received_ns": "1796126400123456789", "after_task_id": "51",
+    }
+
+    with TestClient(server) as client:
+        response = client.get(path, params=params, headers={"x-netconsole-session": "s" * 32})
+        invalid = client.get(
+            path, params=params | {"after_received_utc": "2026-12-01T12:00:00.000Z"},
+            headers={"x-netconsole-session": "s" * 32},
+        )
+
+    assert response.status_code == 200, response.text
+    assert invalid.status_code == 400
+    assert selected["source_id"] == 31 and selected["generation_id"] == 41
+    assert selected["cursor"] == (1_796_126_400_123_456_789, 51)

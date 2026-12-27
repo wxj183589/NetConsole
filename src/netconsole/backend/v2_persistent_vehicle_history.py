@@ -1,6 +1,7 @@
 """Read a bounded Native vehicle History slice under the active Catalog lease."""
 
 from contextlib import closing
+from datetime import datetime, timezone
 import re
 import sqlite3
 
@@ -12,10 +13,13 @@ from netconsole.application.rail_transit.v2_persistent_history_index import (
 from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
     read_enrolled_quick_ping_completion,
 )
-from netconsole.core.v2_history_index_scope import HistoryIndexCursor, HistoryIndexSelection, history_utc_millis
+from netconsole.core.v2_history_index_scope import (
+    HistoryIndexCursor, HistoryIndexSelection, history_epoch_millis, history_utc_millis,
+)
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_integer_foundation import _verify_vehicle_assignment_schema
 from netconsole.repositories.v2_persistent_collection_tasks import read_completed_heartbeat_raw_binding
+from netconsole.repositories.v2_persistent_mr_mesh_link import read_native_mesh_history_page
 
 _PATH = "/api/v2/integer/history-index/vehicle-assignment"
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -127,6 +131,40 @@ def _assignment_status(
     }
 
 
+def _assignment_status_ns(assignments, *, vehicle_id: int, device_id: int, address_id: int, role: str,
+                          received_ns: int) -> dict:
+    matches = tuple(
+        row for row in assignments
+        if (row["device_id"], row["address_id"], row["role"]) == (device_id, address_id, role)
+        and history_epoch_millis(row["effective_from"]) * 1_000_000 <= received_ns
+        and (row["effective_until"] is None
+             or received_ns < history_epoch_millis(row["effective_until"]) * 1_000_000)
+    )
+    if len(matches) > 1:
+        return {
+            "status": "AMBIGUOUS", "vehicle_id": None, "fleet_code": None,
+            "assignment_ids": [encode_id(row["assignment_id"]) for row in matches],
+        }
+    if not matches:
+        return {"status": "UNASSIGNED", "vehicle_id": None, "fleet_code": None, "assignment_ids": []}
+    match = matches[0]
+    if match["vehicle_id"] != vehicle_id:
+        return {
+            "status": "AMBIGUOUS", "vehicle_id": None, "fleet_code": None,
+            "assignment_ids": [encode_id(match["assignment_id"])],
+        }
+    return {
+        "status": "MATCHED", "vehicle_id": encode_id(vehicle_id),
+        "fleet_code": match["fleet_code"], "assignment_ids": [encode_id(match["assignment_id"])],
+    }
+
+
+def _history_utc_from_ns(received_ns: int) -> str:
+    seconds, nanos = divmod(received_ns, 1_000_000_000)
+    value = datetime.fromtimestamp(seconds, tz=timezone.utc)
+    return f"{value.strftime('%Y-%m-%dT%H:%M:%S')}.{nanos:09d}Z"
+
+
 def _read_fact(site, root, held, item, *, kind: str) -> dict:
     if kind == "QUICK_PING":
         if item.task_id is None or item.capture_launch_id is None:
@@ -236,6 +274,77 @@ def _read_vehicle_history_page(
         }
 
 
+def _read_vehicle_mr_history_page(
+    site, root, *, source_id: int, generation_id: int, site_id: int, launch_id: str,
+    vehicle_id: int, assignment_id: int, kind: str, received_from: str, received_before: str,
+    cursor: tuple[int, int] | None, limit: int,
+) -> dict:
+    with site.transaction_guard():
+        assignment = _read_assignment(site, vehicle_id=vehicle_id, assignment_id=assignment_id)
+        if assignment is None:
+            raise HTTPException(404, "exact vehicle address assignment is unavailable", headers=_NO_STORE)
+        lower = max(received_from, assignment["effective_from"])
+        upper = min(received_before, assignment["effective_until"] or received_before)
+        if lower >= upper:
+            return {
+                "site_id": encode_id(site_id), "launch_id": launch_id,
+                "vehicle_id": encode_id(vehicle_id), "assignment_id": encode_id(assignment_id),
+                "kind": kind, "received_from": received_from, "received_before": received_before,
+                "items": [], "has_more": False, "next_cursor": None,
+            }
+        start_ns = history_epoch_millis(lower) * 1_000_000
+        before_ns = history_epoch_millis(upper) * 1_000_000
+        if before_ns - start_ns > 31 * 86_400 * 1_000_000_000:
+            raise HTTPException(400, "Native vehicle MR History range must be at most 31 days", headers=_NO_STORE)
+        assignments = _read_overlapping_assignments(
+            site, device_id=assignment["device_id"], address_id=assignment["address_id"],
+            role=assignment["role"], received_from=lower, received_before=upper,
+        )
+        items, more = read_native_mesh_history_page(
+            site, operation=kind, device_id=assignment["device_id"], address_id=assignment["address_id"],
+            role=assignment["role"], source_id=source_id, generation_id=generation_id,
+            start=start_ns, before=before_ns, after=cursor, limit=limit, outcome=None,
+        )
+        from netconsole.backend.v2_product_runtime_mr_history import _verified_command
+        rows = []
+        for item in items:
+            command = _verified_command(site, root, item, allow_raw_only=True)
+            received_utc = _history_utc_from_ns(item.observed_at_ns)
+            rows.append({
+                "received_at": received_utc, "received_utc": received_utc,
+                "source_id": encode_id(item.source_id), "generation_id": encode_id(item.generation_id),
+                "device_id": encode_id(item.device_id), "address_id": encode_id(item.address_id),
+                "role": item.role,
+                "vehicle_location": _assignment_status_ns(
+                    assignments, vehicle_id=vehicle_id, device_id=item.device_id,
+                    address_id=item.address_id, role=item.role, received_ns=item.observed_at_ns,
+                ),
+                "fact": {
+                    "kind": kind, "outcome": item.outcome, "origin": command["origin"],
+                    "observation_semantics": command["observation_semantics"],
+                    "task_id": encode_id(item.task_id), "session_id": encode_id(item.session_id),
+                    "source_id": encode_id(item.source_id), "generation_id": encode_id(item.generation_id),
+                    "receipt_sha256": item.raw_receipt_sha256,
+                    "observations": command["observations"],
+                },
+                "raw_ref": {
+                    "kind": kind, "task_id": encode_id(item.task_id),
+                    "collection_id": encode_id(item.session_id),
+                    "receipt_sha256": item.raw_receipt_sha256, "raw_locator": item.raw_locator,
+                },
+            })
+        next_cursor = None if not more or not items else {
+            "kind": kind, "received_ns": str(items[-1].observed_at_ns),
+            "task_id": encode_id(items[-1].task_id),
+        }
+        return {
+            "site_id": encode_id(site_id), "launch_id": launch_id,
+            "vehicle_id": encode_id(vehicle_id), "assignment_id": encode_id(assignment_id),
+            "kind": kind, "received_from": lower, "received_before": upper,
+            "items": rows, "has_more": more, "next_cursor": next_cursor,
+        }
+
+
 def install_persistent_vehicle_history_route(
     app: FastAPI, enrollment, launch_id: str, *, lease_active, runtime_admission,
 ) -> None:
@@ -248,7 +357,8 @@ def install_persistent_vehicle_history_route(
         request: Request, response: Response, site_id: str, requested_launch_id: str,
         vehicle_id: str, assignment_id: str, kind: str, received_from: str, received_before: str,
         after_received_utc: str | None = None, after_collection_id: str | None = None,
-        after_sequence: str | None = None, limit: int = Query(default=32, ge=1, le=_MAX_PAGE),
+        after_sequence: str | None = None, after_received_ns: str | None = None,
+        after_task_id: str | None = None, limit: int = Query(default=32, ge=1, le=_MAX_PAGE),
     ) -> dict:
         if getattr(request.state, "desktop_session_authenticated", False) is not True:
             raise HTTPException(401, "desktop session required", headers=_NO_STORE)
@@ -258,7 +368,7 @@ def install_persistent_vehicle_history_route(
         if len(keys) != len(set(keys)) or set(keys) - {
             "site_id", "requested_launch_id", "vehicle_id", "assignment_id", "kind",
             "received_from", "received_before", "after_received_utc", "after_collection_id",
-            "after_sequence", "limit",
+            "after_sequence", "after_received_ns", "after_task_id", "limit",
         }:
             raise HTTPException(400, "invalid Native vehicle History query", headers=_NO_STORE)
         try:
@@ -267,28 +377,48 @@ def install_persistent_vehicle_history_route(
             if (start, before) != (received_from, received_before):
                 raise ValueError("canonical UTC range required")
             cursor = None
-            values = (after_received_utc, after_collection_id, after_sequence)
-            if any(value is not None for value in values):
-                if any(value is None for value in values):
-                    raise ValueError("complete History cursor required")
-                normalized_cursor_time = history_utc_millis(after_received_utc)
-                if normalized_cursor_time != after_received_utc:
-                    raise ValueError("canonical UTC cursor required")
-                cursor_sequence = 0 if kind == "QUICK_PING" and after_sequence == "0" else _id(after_sequence)
-                cursor = HistoryIndexCursor(normalized_cursor_time, _id(after_collection_id), cursor_sequence)
+            if kind in {"MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY"}:
+                if any(value is not None for value in (after_received_utc, after_collection_id, after_sequence)):
+                    raise ValueError("MR History cursor fields required")
+                values = (after_received_ns, after_task_id)
+                if any(value is not None for value in values):
+                    if any(value is None for value in values) or re.fullmatch(r"[1-9][0-9]{0,19}", after_received_ns) is None:
+                        raise ValueError("complete MR History cursor required")
+                    cursor = (int(after_received_ns), _id(after_task_id))
+            else:
+                if after_received_ns is not None or after_task_id is not None:
+                    raise ValueError("non-MR History cursor fields are invalid")
+                values = (after_received_utc, after_collection_id, after_sequence)
+                if any(value is not None for value in values):
+                    if any(value is None for value in values):
+                        raise ValueError("complete History cursor required")
+                    normalized_cursor_time = history_utc_millis(after_received_utc)
+                    if normalized_cursor_time != after_received_utc:
+                        raise ValueError("canonical UTC cursor required")
+                    cursor_sequence = 0 if kind == "QUICK_PING" and after_sequence == "0" else _id(after_sequence)
+                    cursor = HistoryIndexCursor(normalized_cursor_time, _id(after_collection_id), cursor_sequence)
         except (TypeError, ValueError):
             raise HTTPException(400, "invalid Native vehicle History identity, range, or cursor", headers=_NO_STORE) from None
-        if kind not in {"QUICK_PING", "HEARTBEAT"}:
+        if kind not in {"QUICK_PING", "HEARTBEAT", "MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY"}:
             raise HTTPException(400, "unsupported Native vehicle History Fact kind", headers=_NO_STORE)
         if not lease_active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         try:
             with runtime_admission.hold_site() as (site, root, held):
-                page = _read_vehicle_history_page(
-                    site, root, held, site_id=enrollment.site_id, launch_id=launch_id,
-                    vehicle_id=selected_vehicle, assignment_id=selected_assignment, kind=kind,
-                    received_from=start, received_before=before, cursor=cursor, limit=limit,
-                )
+                if kind in {"MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY"}:
+                    with runtime_admission.hold_local_source(site) as identity:
+                        page = _read_vehicle_mr_history_page(
+                            site, root, source_id=identity.source_id, generation_id=identity.generation_id,
+                            site_id=enrollment.site_id, launch_id=launch_id, vehicle_id=selected_vehicle,
+                            assignment_id=selected_assignment, kind=kind, received_from=start,
+                            received_before=before, cursor=cursor, limit=limit,
+                        )
+                else:
+                    page = _read_vehicle_history_page(
+                        site, root, held, site_id=enrollment.site_id, launch_id=launch_id,
+                        vehicle_id=selected_vehicle, assignment_id=selected_assignment, kind=kind,
+                        received_from=start, received_before=before, cursor=cursor, limit=limit,
+                    )
         except HTTPException:
             raise
         except PermissionError:
