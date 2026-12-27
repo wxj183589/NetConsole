@@ -143,6 +143,8 @@ export function useDeviceInventory(scope: InventoryScope) {
       if (request.signal.aborted || request !== detailRequest || selected.value !== id) return
       if (!sameScope(result, site, launch) || identity(result.device.device_id) !== id) throw new Error('设备详情身份已变更')
       if (part === 'fit_aps' && result.device.kind !== 'ac') throw new Error('设备详情身份已变更')
+      if (!part || part === 'addresses') validateIntegerPage(result.addresses, item => item.address_id, part ? cursor : undefined)
+      if (!part || part === 'ports') validateIntegerPage(result.ports, item => item.port_id, part ? cursor : undefined)
       if (result.device.kind === 'ac' && (!part || part === 'fit_aps')) {
         validateFitApPage(result, part === 'fit_aps' ? cursor : undefined)
         // Re-read previously viewed pages from Static instead of restoring stale facts.
@@ -174,6 +176,22 @@ export function useDeviceInventory(scope: InventoryScope) {
     if (ids.some((id, index) => index ? BigInt(id) <= BigInt(ids[index - 1]) : after != null && BigInt(id) <= BigInt(after))
       || (result.fit_aps.has_more && (!ids.length || result.fit_aps.next_cursor === null
         || identity(result.fit_aps.next_cursor) !== ids.at(-1)))) throw new Error('关联 FIT-AP 分页状态无效')
+  }
+  function validateIntegerPage<T>(
+    page: { items: T[]; has_more: boolean; next_cursor: IntegerWireId | null },
+    getId: (item: T) => IntegerWireId,
+    after?: IntegerWireId | null,
+  ) {
+    const ids = page.items.map(item => identity(getId(item)))
+    if (ids.length > 100
+      || ids.some((id, index) => index
+        ? BigInt(id) <= BigInt(ids[index - 1]!)
+        : after != null && BigInt(id) <= BigInt(after))
+      || (page.has_more
+        ? !ids.length || page.next_cursor === null || identity(page.next_cursor) !== ids.at(-1)
+        : page.next_cursor !== null)) {
+      throw new Error('设备详情分页状态无效')
+    }
   }
   function searchFitAps() {
     if (!detailLoading.value && detail.value?.device.kind === 'ac') {

@@ -1085,6 +1085,25 @@ describe('mature inventory write authorization', () => {
     wrapper.unmount()
   })
 
+  it('rejects a non-advancing integer detail page without appending duplicate addresses', async () => {
+    const base = await m.detail('8', highId, {})
+    m.detail.mockReset()
+      .mockResolvedValueOnce({ ...base, addresses: { items: [
+        { address_id: '3', role: 'PRIMARY', address: '192.0.2.1' },
+      ], has_more: true, next_cursor: '3' } })
+      .mockResolvedValueOnce({ ...base, addresses: { items: [
+        { address_id: '3', role: 'BACKUP', address: '198.51.100.8' },
+      ], has_more: false, next_cursor: null } })
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '详情'); await flushPromises()
+    expect(wrapper.text()).toContain('192.0.2.1')
+    await clickText(wrapper, '加载更多地址'); await flushPromises()
+    expect(m.detail.mock.lastCall?.[2].afterAddressId).toBe('3')
+    expect(wrapper.text()).toContain('设备详情分页状态无效')
+    expect(wrapper.findAll('.device-context-body dd').map(item => item.text())).not.toContain('198.51.100.8')
+    wrapper.unmount()
+  })
+
   it('ordinary enrolled metadata edit allows rename without create, retire or address correction', async () => {
     m.ready.mockResolvedValue({ ...ready, write_enabled: false, metadata_edit_enabled: true })
     const wrapper = open(); await flushPromises()
