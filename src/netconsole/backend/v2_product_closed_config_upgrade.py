@@ -43,6 +43,7 @@ class SelectedConfigUpgrade:
     destination:TrustedNewSiteCopyDestination
     guard_file_id:str
     static_file_id:str
+    dynamic_file_id:str
     tasks_file_id:str
     history_file_id:str
     capability:str="CONFIG_SNAPSHOT_SCHEMA_V1"
@@ -140,8 +141,18 @@ def config_upgrade_needed(runtime, capability="CONFIG_SNAPSHOT_SCHEMA_V1") -> bo
                             projection_objects.append(row)
                             if row is not None and row!=(ddl,):
                                 raise ValueError("partial device software version projection schema")
-                        if all(row is not None for row in projection_objects):
+                        if (projection_objects[0] is None) != (projection_objects[1] is None):
                             raise ValueError("Device Diagnostic projection schema mismatch")
+                        with closing(site._open("dynamic")) as db:
+                            heartbeat=db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name='heartbeat_current'").fetchone()
+                            optical=db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name='fit_ap_optical_current'").fetchone()
+                        if heartbeat is not None and " ".join(heartbeat[0].split()) != " ".join(f._HEARTBEAT_CURRENT_DDL.split()):
+                            raise ValueError("Heartbeat Current projection schema mismatch")
+                        if optical is None or " ".join(optical[0].split()) not in {
+                            " ".join(f._FIT_AP_OPTICAL_DDL.split()),
+                            " ".join(f._FIT_AP_OPTICAL_CURRENT_V1_DDL.split()),
+                        }:
+                            raise ValueError("FIT-AP optical Current projection schema mismatch")
                     return True
                 if not preconfig and not switch and not quick_ping:
                     raise ValueError("prior configuration schema unavailable")
@@ -209,7 +220,7 @@ def prepare_selected_config_upgrade(runtime, parent_path:str, *, capability="CON
         _require_absent(destination.parent/destination.name)
     p=runtime.pins
     return SelectedConfigUpgrade(receipt.site_id,runtime.launch_id,receipt,runtime.enrollment,destination,p.reservation.guard_file_id,
-                                 p.static_file_id,p.tasks_file_id,p.history_file_id,capability)
+                                 p.static_file_id,p.dynamic_file_id,p.tasks_file_id,p.history_file_id,capability)
 
 
 def _persist(control,path,data,forbidden,limit):
@@ -337,7 +348,8 @@ def upgrade_closed_product_config_schema(selection, original, launch_id, action,
                 _verify_copied_payload(copied,entries,current.site_id)
                 # Pinned verified backup is not the mutable source. The
                 # native source guard has never been released since copying.
-                for domain,file_id in (("tasks",action.tasks_file_id),("history",action.history_file_id)):
+                for domain,file_id in (("dynamic",action.dynamic_file_id),("tasks",action.tasks_file_id),
+                                       ("history",action.history_file_id)):
                     path=source.directory/(domain+".sqlite3")
                     handle,identity=root.api.open_checked(path,writes,directory=False,read_control=True,pinned_index=True)
                     root.acl.check(handle,protected=False)

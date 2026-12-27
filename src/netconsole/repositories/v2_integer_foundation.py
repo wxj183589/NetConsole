@@ -489,7 +489,7 @@ _PARENT_CHILD_ATTEMPT_DDL = """CREATE TABLE parent_child_attempts (
 def _verify_exact_table(
     connection: sqlite3.Connection, table: str, ddl: str, label: str, *, schema: str = "main",
 ) -> None:
-    if schema not in {"main", "history_db"}:
+    if schema not in {"main", "history_db", "dynamic_db"}:
         raise ValueError("unsupported SQLite schema name")
     row = connection.execute(
         f"SELECT sql FROM {schema}.sqlite_schema WHERE type='table' AND name=?", (table,),
@@ -631,6 +631,27 @@ _HEARTBEAT_FACTS_DDL = """CREATE TABLE heartbeat_facts (
 ) STRICT, WITHOUT ROWID"""
 
 
+_HEARTBEAT_CURRENT_DDL = """CREATE TABLE heartbeat_current (
+    device_id INTEGER NOT NULL CHECK(device_id > 0),
+    address_id INTEGER NOT NULL CHECK(address_id > 0),
+    role TEXT NOT NULL CHECK(role IN ('PRIMARY','BACKUP')),
+    source_id INTEGER NOT NULL CHECK(source_id > 0),
+    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
+    run_id INTEGER NOT NULL CHECK(run_id > 0),
+    sequence INTEGER NOT NULL CHECK(sequence > 0),
+    target TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    probe_sequence INTEGER NOT NULL CHECK(probe_sequence >= 0),
+    outcome TEXT NOT NULL CHECK(outcome IN ('REPLY','NO_REPLY')),
+    rtt_ms REAL,
+    timeout_ms INTEGER NOT NULL CHECK(timeout_ms BETWEEN 1 AND 60000),
+    receipt_sha256 TEXT NOT NULL CHECK(length(receipt_sha256)=64),
+    CHECK((outcome='REPLY' AND rtt_ms IS NOT NULL AND rtt_ms BETWEEN 0 AND 60000)
+       OR (outcome='NO_REPLY' AND rtt_ms IS NULL)),
+    PRIMARY KEY(device_id,address_id,role)
+) STRICT, WITHOUT ROWID"""
+
+
 def _verify_formal_heartbeat_schema(connection: sqlite3.Connection) -> None:
     row = connection.execute(
         "SELECT sql FROM sqlite_schema WHERE type='table' AND name='heartbeat_facts'",
@@ -654,10 +675,71 @@ _FIT_AP_OPTICAL_DDL = """CREATE TABLE fit_ap_optical_current (
     observed_at_ns INTEGER NOT NULL CHECK(observed_at_ns > 0),
     rx_dbm REAL,
     tx_dbm REAL,
+    module_status TEXT CHECK(module_status IS NULL OR length(module_status) <= 80),
+    optical_status TEXT CHECK(optical_status IS NULL OR length(optical_status) <= 80),
+    evidence TEXT NOT NULL CHECK(length(evidence) = 64),
+    CHECK(rx_dbm IS NOT NULL OR tx_dbm IS NOT NULL OR module_status IS NOT NULL OR optical_status IS NOT NULL),
+    UNIQUE(fit_ap_id,address_id,interface)
+) STRICT"""
+
+
+_FIT_AP_OPTICAL_CURRENT_V1_DDL = """CREATE TABLE fit_ap_optical_current (
+    observation_id INTEGER PRIMARY KEY CHECK(observation_id > 0),
+    fit_ap_id INTEGER NOT NULL CHECK(fit_ap_id > 0),
+    address_id INTEGER NOT NULL CHECK(address_id > 0),
+    interface TEXT NOT NULL CHECK(length(interface) BETWEEN 1 AND 80),
+    ac_id INTEGER NOT NULL CHECK(ac_id > 0),
+    source_id INTEGER NOT NULL CHECK(source_id > 0),
+    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
+    observed_at_ns INTEGER NOT NULL CHECK(observed_at_ns > 0),
+    rx_dbm REAL,
+    tx_dbm REAL,
     evidence TEXT NOT NULL CHECK(length(evidence) = 64),
     CHECK(rx_dbm IS NOT NULL OR tx_dbm IS NOT NULL),
     UNIQUE(fit_ap_id,address_id,interface)
 ) STRICT"""
+
+
+def upgrade_dynamic_heartbeat_optical_schema(connection: sqlite3.Connection, *, schema: str = "main") -> None:
+    """Idempotently upgrade only the reviewed Dynamic projection tables.
+
+    This helper is called by new-site provisioning and by the explicit stopped
+    site maintenance path. It never runs from ordinary runtime admission.
+    """
+    if schema not in {"main", "dynamic_db"}:
+        raise ValueError("unsupported Dynamic schema attachment")
+    heartbeat = connection.execute(
+        f"SELECT sql FROM {schema}.sqlite_schema WHERE type='table' AND name='heartbeat_current'",
+    ).fetchone()
+    if heartbeat is None:
+        connection.execute(_HEARTBEAT_CURRENT_DDL.replace("CREATE TABLE ", f"CREATE TABLE {schema}.", 1))
+    elif " ".join(heartbeat[0].split()) != " ".join(_HEARTBEAT_CURRENT_DDL.split()):
+        raise ValueError("Heartbeat Current Dynamic schema is not an exact supported version")
+    optical = connection.execute(
+        f"SELECT sql FROM {schema}.sqlite_schema WHERE type='table' AND name='fit_ap_optical_current'",
+    ).fetchone()
+    if optical is None:
+        raise ValueError("FIT-AP optical Current is absent from Dynamic")
+    normalized = " ".join(optical[0].split())
+    if normalized == " ".join(_FIT_AP_OPTICAL_DDL.split()):
+        return
+    if normalized != " ".join(_FIT_AP_OPTICAL_CURRENT_V1_DDL.split()):
+        raise ValueError("FIT-AP optical Current Dynamic schema is not an exact supported version")
+    if connection.execute(
+        f"SELECT 1 FROM {schema}.sqlite_schema WHERE type='trigger' AND tbl_name='fit_ap_optical_current'",
+    ).fetchone():
+        raise ValueError("FIT-AP optical Current has an unsupported trigger")
+    connection.execute(f"ALTER TABLE {schema}.fit_ap_optical_current RENAME TO fit_ap_optical_current__before_status")
+    connection.execute(_FIT_AP_OPTICAL_DDL.replace("CREATE TABLE ", f"CREATE TABLE {schema}.", 1))
+    connection.execute(
+        f"""INSERT INTO {schema}.fit_ap_optical_current(
+               observation_id,fit_ap_id,address_id,interface,ac_id,source_id,generation_id,
+               observed_at_ns,rx_dbm,tx_dbm,module_status,optical_status,evidence)
+           SELECT observation_id,fit_ap_id,address_id,interface,ac_id,source_id,generation_id,
+                  observed_at_ns,rx_dbm,tx_dbm,'unknown','unknown',evidence
+           FROM {schema}.fit_ap_optical_current__before_status""",
+    )
+    connection.execute(f"DROP TABLE {schema}.fit_ap_optical_current__before_status")
 
 
 _FIT_AP_RESOURCE_CURRENT_DDL = """CREATE TABLE fit_ap_resource_current (
@@ -2116,6 +2198,7 @@ def _build_integer_site(
                 connection.execute(_FIT_AP_RESOURCE_CURRENT_DDL)
                 connection.execute(_SWITCH_LLDP_CURRENT_DDL)
                 connection.execute(_SWITCH_PORT_CURRENT_DDL)
+                connection.execute(_HEARTBEAT_CURRENT_DDL)
             if include_formal_quick_ping and domain in _FORMAL_QUICK_PING_SCHEMA:
                 connection.execute(_FORMAL_QUICK_PING_SCHEMA[domain][1])
                 if domain == "history":

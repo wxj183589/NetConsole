@@ -255,6 +255,49 @@ def test_native_windows_raw_and_history(monkeypatch, tmp_path):
     assert hb.read_heartbeat_native_slot(hb.TrustedHeartbeatNativeRead(slot, seal)) == records
 
 
+def test_heartbeat_current_is_exact_persistent_and_rejects_stale_generation(tmp_path):
+    from netconsole.repositories.v2_persistent_heartbeat_facts import (
+        publish_native_heartbeat_fact,
+        read_native_heartbeat_current,
+    )
+
+    directory = tmp_path / "12"
+    directory.mkdir()
+    _build_integer_site(directory, 12, include_formal_heartbeat=True)
+    with closing(sqlite3.connect(directory / "static.sqlite3")) as db, db:
+        db.execute("INSERT INTO devices(device_id,name,kind,retired) VALUES(1,'synthetic','switch',0)")
+        db.execute("INSERT INTO management_addresses(address_id,device_id,role,address) VALUES(2,1,'PRIMARY','192.0.2.9')")
+        db.execute("INSERT INTO sources(source_id,name) VALUES(3,'synthetic')")
+        db.execute("INSERT INTO source_generations VALUES(3,4)")
+        db.execute("INSERT INTO source_device_bindings VALUES(3,4,1,1)")
+    site = _ReadOnlySite(directory, 12, Event())
+    target = ((1, 2, "PRIMARY", 3, 4),)
+    assert read_native_heartbeat_current(site, target) == ({
+        "device_id": 1, "address_id": 2, "role": "PRIMARY", "source_id": 3,
+        "generation_id": 4, "status": "UNKNOWN",
+    },)
+
+    reply = (21, 1, 12, 3, 4, 1, 2, "PRIMARY", "192.0.2.9", _STAMP,
+             1, "REPLY", 12.25, 500, "1" * 64)
+    no_reply = (22, 1, 12, 3, 4, 1, 2, "PRIMARY", "192.0.2.9", _STAMP,
+                1, "NO_REPLY", None, 500, "2" * 64)
+    history = directory / "history.sqlite3"
+    assert publish_native_heartbeat_fact(site, history, (21, 1), reply) == (reply,)
+    assert read_native_heartbeat_current(site, target)[0]["status"] == "REPLY"
+    assert publish_native_heartbeat_fact(site, history, (22, 1), no_reply) == (no_reply,)
+    assert read_native_heartbeat_current(site, target)[0]["status"] == "NO_REPLY"
+    # A delayed older completion cannot roll Current back over a newer run.
+    older = (reply[0], 2, *reply[2:10], 2, "REPLY", 8.0, *reply[13:])
+    assert publish_native_heartbeat_fact(site, history, (21, 2), older) == (older,)
+    current = read_native_heartbeat_current(site, target)[0]
+    assert (current["run_id"], current["status"], current["rtt_ms"]) == (22, "NO_REPLY", None)
+
+    with closing(sqlite3.connect(directory / "static.sqlite3")) as db, db:
+        db.execute("INSERT INTO source_generations VALUES(3,5)")
+        db.execute("INSERT INTO source_device_bindings VALUES(3,5,1,1)")
+    assert read_native_heartbeat_current(site, ((1, 2, "PRIMARY", 3, 5),))[0]["status"] == "UNKNOWN"
+
+
 @pytest.mark.parametrize("fault", [None, "missing", "changed", "raw-only"])
 def test_closed_heartbeat_history_uses_one_exact_bounded_query(monkeypatch, tmp_path, fault):
     from netconsole.repositories.v2_persistent_heartbeat_facts import read_native_heartbeat_facts

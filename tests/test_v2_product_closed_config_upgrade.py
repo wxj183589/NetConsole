@@ -84,7 +84,8 @@ def prior_closed(monkeypatch,request):
     runtime=SimpleNamespace(_receipt=receipt,_selection=env.selection,enrollment=scope,launch_id=_LAUNCH,
         require_current=lambda:None,hold_site=held_site,pins=SimpleNamespace(
             reservation=SimpleNamespace(guard_file_id=source.approved_guard_file_id),
-            static_file_id=identity("static.sqlite3"),tasks_file_id=identity("tasks.sqlite3"),history_file_id=identity("history.sqlite3")))
+            static_file_id=identity("static.sqlite3"),dynamic_file_id=identity("dynamic.sqlite3"),
+            tasks_file_id=identity("tasks.sqlite3"),history_file_id=identity("history.sqlite3")))
     capability=("MR_SWITCH_HISTORY_SCHEMA_V1" if request.param=="switch" else
                 "QUICK_PING_HISTORY_SCHEMA_V1" if request.param=="quick-ping" else
                 "CONFIG_SNAPSHOT_SCHEMA_V1")
