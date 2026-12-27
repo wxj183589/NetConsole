@@ -11,6 +11,7 @@ describe('v2 persistent task history operations', () => {
   it('accepts persisted MR switch history tasks', async () => {
     const mr = {
       task_id: 17, session_id: 18, operation: 'MR_MESH_SWITCH_HISTORY', state: 'COMPLETED',
+      source_id: 31, generation_id: 32,
       device_id: 11, address_id: 22, role: 'BACKUP', device_name: 'MR', current_address: '192.0.2.1',
       admitted_at_ns: '10000000000000100', completed_at_ns: '10000000000000200', outcome: 'OBSERVED', fact_count: 1,
       quick_ping_fact_evidence: null, first_probe_received_at: null, last_probe_received_at: null,
@@ -34,6 +35,7 @@ describe('v2 persistent task history operations', () => {
 const scope = { siteId: '11', launchId: 'a'.repeat(32) }
 const row: PersistedTaskRow = {
   task_id: '9007199254741031', session_id: '9007199254741032', operation: 'SWITCH_PORT_INVENTORY', state: 'COMPLETED',
+  source_id: '9007199254741033', generation_id: '9007199254741034',
   device_id: '9007199254741021', address_id: '9007199254741022', role: 'PRIMARY', device_name: 'SW-1', current_address: '192.0.2.1',
   admitted_at_ns: '100', completed_at_ns: '101', outcome: 'OBSERVED', fact_count: 1, raw_receipt_sha256: 'b'.repeat(64),
   quick_ping_fact_evidence: null, first_probe_received_at: null, last_probe_received_at: null,
@@ -56,4 +58,43 @@ it('rejects unrecognized or non-text switch port evidence fields', async () => {
   await expect(readExactSwitchHistory(scope, row, new AbortController().signal)).rejects.toThrow('交换机历史 Facts 与所选任务不一致')
   mocks.apiRequest.mockResolvedValueOnce(response([{ interface_name: 'GE1/0/1', rx_power: 2 as unknown as string }]))
   await expect(readExactSwitchHistory(scope, row, new AbortController().signal)).rejects.toThrow('交换机历史 Facts 与所选任务不一致')
+})
+
+it('accepts the site-level Syslog source identity as null', async () => {
+  mocks.apiRequest.mockResolvedValueOnce({
+    site_id: scope.siteId, launch_id: scope.launchId, next_cursor: null, unknown_time_count: 0,
+    items: [{
+      task_id: 30, session_id: 31, operation: 'SYSLOG', state: 'RUNNING',
+      source_id: null, generation_id: null, device_id: null, address_id: null, role: null,
+      device_name: null, current_address: null, admitted_at_ns: 100, completed_at_ns: null,
+      outcome: null, fact_count: null, raw_receipt_sha256: null, quick_ping_fact_evidence: null,
+      first_probe_received_at: null, last_probe_received_at: null,
+    }],
+  })
+  const result = await readPersistedTaskHistory(scope, {
+    operation: '', state: '', cursor: null, signal: new AbortController().signal,
+  })
+  expect(result.items[0]?.source_id).toBeNull()
+  expect(result.items[0]?.generation_id).toBeNull()
+})
+
+it.each([
+  { operation: 'HEARTBEAT', source_id: null, generation_id: null },
+  { operation: 'HEARTBEAT', source_id: 'not-an-id', generation_id: '32' },
+  { operation: 'SYSLOG', source_id: '31', generation_id: '32' },
+ ] as const)('rejects invalid persisted source identity $operation', async invalidIdentity => {
+  const task = {
+    ...invalidIdentity,
+    task_id: '30', session_id: '31', operation: invalidIdentity.operation, state: 'COMPLETED',
+    device_id: null, address_id: null, role: null,
+    device_name: null, current_address: null, admitted_at_ns: '100', completed_at_ns: '200',
+    outcome: 'OBSERVED', fact_count: 1, raw_receipt_sha256: null,
+    quick_ping_fact_evidence: null, first_probe_received_at: null, last_probe_received_at: null,
+  }
+  mocks.apiRequest.mockResolvedValueOnce({
+    site_id: scope.siteId, launch_id: scope.launchId, items: [task], next_cursor: null, unknown_time_count: 0,
+  })
+  await expect(readPersistedTaskHistory(scope, {
+    operation: '', state: '', cursor: null, signal: new AbortController().signal,
+  })).rejects.toThrow('历史任务证据无效')
 })

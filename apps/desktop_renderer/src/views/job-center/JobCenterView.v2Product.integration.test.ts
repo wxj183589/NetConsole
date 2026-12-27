@@ -39,7 +39,15 @@ vi.mock('../../api/v2IntegerUnattended', async original => ({
 vi.mock('../../api/v2OpticalBatch',()=>({stopOpticalBatch:mocks.stopOpticalBatch}))
 vi.mock('../../api/v2IntegerCatalog', async original => ({ ...await original<typeof import('../../api/v2IntegerCatalog')>(), getIntegerRuntimeReady: mocks.getIntegerRuntimeReady }))
 vi.mock('../../api/client', () => ({
-  apiRequest: mocks.apiRequest,
+  apiRequest: (...args: unknown[]) => Promise.resolve(mocks.apiRequest(...args)).then((value: {items?: Record<string, unknown>[]}) => {
+    if (!String(args[0]).includes('/api/v2/integer/tasks/history?') || !Array.isArray(value?.items)) return value
+    const mapped = { ...value, items: value.items.map(row => ({
+      ...row,
+      source_id: row.source_id ?? (row.operation === 'SYSLOG' ? null : 901),
+      generation_id: row.generation_id ?? (row.operation === 'SYSLOG' ? null : 902),
+    })) }
+    return mapped
+  }),
   apiErrorDetail: () => ({ message: '' }),
 }))
 vi.mock('../../components/feedback/useConfirm', () => ({ useConfirm: () => ({ confirm: mocks.confirm }) }))
@@ -580,12 +588,14 @@ describe('JobCenterView V2 product integration', () => {
     const page={site_id:scope.siteId,launch_id:scope.launchId,items:[],next_cursor:30,unknown_time_count:0}
     mocks.apiRequest.mockResolvedValueOnce(page).mockResolvedValueOnce({...page,next_cursor:null,items:[{
       session_id:29,task_id:28,operation:'QUICK_PING',state:'COMPLETED',device_id:11,address_id:22,role:'BACKUP',
+      source_id:31,generation_id:32,
       device_name:'测试设备',current_address:'127.0.0.1',admitted_at_ns:null,completed_at_ns:null,outcome:null,fact_count:3,
       quick_ping_fact_evidence:'COMMITTED_HISTORY',quick_ping_capture_launch_id:scope.launchId,
       quick_ping_source_id:31,quick_ping_generation_id:32,first_probe_received_at:'2026-12-21T00:01:00.123+08:00',
       last_probe_received_at:'2026-12-21T00:01:00.123+08:00',
     },{
       session_id:27,task_id:26,operation:'QUICK_PING',state:'COMPLETED',device_id:11,address_id:22,role:'BACKUP',
+      source_id:33,generation_id:34,
       device_name:'证据缺失设备',current_address:'127.0.0.1',admitted_at_ns:null,completed_at_ns:null,outcome:null,fact_count:null,
       quick_ping_fact_evidence:'UNAVAILABLE',first_probe_received_at:null,last_probe_received_at:null,
     }]})
@@ -600,6 +610,7 @@ describe('JobCenterView V2 product integration', () => {
     expect(history.text()).toContain('测试设备')
     expect(history.text()).toContain('127.0.0.1')
     expect(history.text()).toContain('Facts 3')
+    expect(history.text()).toContain('Source 31 · Generation 32')
     expect(history.text()).toContain('首条探测：2026-12-21T00:01:00.123+08:00')
     expect(history.text()).toContain('Facts 证据缺失或不一致')
     expect(history.text()).not.toContain('Facts 0')
