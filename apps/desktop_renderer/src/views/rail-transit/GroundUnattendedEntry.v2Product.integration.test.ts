@@ -115,7 +115,7 @@ function aggregateSnapshot() {
     owners: {
       quick_ping: {...activeOwner,state:runtime.ownerStates.quick_ping||activeOwner.state}, heartbeat: {...activeOwner,state:runtime.ownerStates.heartbeat||activeOwner.state},
       syslog: failed ? { ...activeOwner, drain: 'FINALIZATION_FAILED' } : {...activeOwner,state:runtime.ownerStates.syslog||activeOwner.state},
-      fit_ap_optical: readyOwner, switch_lldp: readyOwner, switch_port_inventory: readyOwner, ac_fit_ap_resources: readyOwner, mr_mesh_link: readyOwner, ac_mesh_link: readyOwner, config_snapshot: readyOwner,
+      fit_ap_optical: readyOwner, switch_lldp: readyOwner, switch_port_inventory: readyOwner, ac_fit_ap_resources: readyOwner, mr_mesh_link: readyOwner, ac_mesh_link: readyOwner, config_snapshot: readyOwner, device_diagnostic: readyOwner,
     } }
 }
 function installTransport() {
