@@ -16,7 +16,8 @@ from netconsole.backend.v2_persistent_collection_admission import catalog_collec
 from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_history_task, read_collection_task,
+    CollectionAdmission, admit_collection_task, finish_collection_task, read_closed_collection_task,
+    read_collection_history_task, read_collection_task,
 )
 from netconsole.repositories.v2_persistent_fit_ap_resources import (
     _qualify, _ac_transaction_guard, read_fit_ap_resource_current, _FIT_AP_RESOURCE_CURRENT_DDL, _FIT_AP_RESOURCE_FACTS_DDL,
@@ -599,9 +600,13 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
         )
 
     def _read_persisted_parent_child(self, task_id, session_id):
-        from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
         with self._admission.hold_site() as (site, _, __):
-            task = read_collection_task(site, task_id)
+            try:
+                task = read_closed_collection_task(site, task_id)
+            except (PermissionError, ValueError) as exc:
+                if "lacks its committed Raw receipt" in str(exc):
+                    raise PermissionError("persisted observed AC child has no committed Raw receipt") from exc
+                raise PermissionError("persisted AC parent child Tasks and History evidence differs") from exc
             row = read_collection_history_task(site, task_id)
             if task is None or (task.session_id, task.operation) != (session_id, self.operation):
                 raise PermissionError("exact persisted AC parent child required")

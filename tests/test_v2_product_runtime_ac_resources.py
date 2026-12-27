@@ -1072,7 +1072,7 @@ def test_ac_parent_child_cold_unstarted_cancel_remains_unresolved(ordinary, enro
         assert read_collection_task(active_site, admission.task_id).state == "ADMITTED"
 
 
-def test_ac_parent_child_cold_read_rejects_tasks_history_terminal_mismatch(ordinary, enrolled_fit_ap, monkeypatch):  # noqa: F811
+def test_ac_parent_child_cold_read_rejects_tasks_history_terminal_mismatch(ordinary, enrolled_fit_ap):  # noqa: F811
     f = ordinary
     _, old, *_ = enrolled_fit_ap
     coordinator = ProductRuntimeAcResourceCoordinator(
@@ -1089,14 +1089,11 @@ def test_ac_parent_child_cold_read_rejects_tasks_history_terminal_mismatch(ordin
             active_site, admission, outcome="FAILED", error_code="fixture_failure",
         )
         task = collection_tasks.read_collection_task(active_site, admission.task_id)
-    monkeypatch.setattr(
-        ac_resources_module, "read_collection_task",
-        lambda _site, _task_id: SimpleNamespace(
-            task_id=task.task_id, session_id=task.session_id, operation=task.operation,
-            state="CANCELLED", outcome="CANCELLED", fact_count=task.fact_count,
-            completed_at_ns=task.completed_at_ns, raw_receipt_sha256=task.raw_receipt_sha256,
-        ),
-    )
+    with closing(sqlite3.connect(active_site.directory / "history.sqlite3")) as db, db:
+        db.execute(
+            "UPDATE collection_history_index SET generation_id=? WHERE task_id=?",
+            (task.task_id + 1000, admission.task_id),
+        )
 
     with pytest.raises(PermissionError, match="Tasks and History evidence differs"):
         coordinator.read_parent_child(admission.task_id, admission.session_id)
