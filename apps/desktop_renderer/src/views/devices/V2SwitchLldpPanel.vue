@@ -47,7 +47,7 @@ const lastPortPage = ref<SwitchPortInventoryPage>()
 const portCompared = ref(false)
 const portChanges = ref<{
   interfaceName: string
-  field: '端口记录' | '链路状态' | 'LLDP 邻居'
+  field: string
   previous: string
   current: string
 }[]>([])
@@ -148,6 +148,15 @@ const portFactLabels: Record<string, string> = {
   neighbor_sysname: 'LLDP 邻居名称', neighbor_interface: 'LLDP 邻居端口', neighbor_mac: 'LLDP 邻居 MAC', neighbor_ip: 'LLDP 邻居 IP',
 }
 
+const portHistoryFields = [
+  'protocol_status', 'description', 'speed', 'duplex', 'interface_type', 'port_status', 'pvid', 'vlan',
+  'ip_address', 'mac_address', 'status', 'module_model', 'module_serial_number', 'module_vendor',
+  'wavelength', 'transmission_distance', 'connector_type', 'temperature', 'voltage', 'bias_current',
+  'rx_power', 'tx_power', 'rx_low_alarm', 'rx_high_alarm', 'rx_low_warning', 'rx_high_warning',
+  'tx_low_alarm', 'tx_high_alarm', 'tx_low_warning', 'tx_high_warning',
+] as const satisfies readonly (keyof SwitchPortInventoryItem)[]
+const portOpticalHistoryDeltaDb = 0.2
+
 function portFactEntries(item: SwitchPortInventoryItem): { label: string; value: string }[] {
   return Object.entries(item).flatMap(([key, value]) => (
     value == null || value === '' || !portFactLabels[key]
@@ -171,6 +180,35 @@ function portInterfaceKey(value: string): string {
   return displayInterfaceName(value).trim().toLocaleLowerCase()
 }
 
+function normalizedPortFact(value: string | null | undefined): string {
+  return value?.trim() ?? ''
+}
+
+function opticalPowerValue(value: string): number | undefined {
+  const match = value.match(/[-+]?(?:\d+(?:\.\d*)?|\.\d+)/)
+  if (!match) return undefined
+  const parsed = Number(match[0])
+  return Number.isFinite(parsed) ? parsed : undefined
+}
+
+function portFactChanged(field: keyof SwitchPortInventoryItem, previous: string | null | undefined, current: string | null | undefined) {
+  const previousValue = normalizedPortFact(previous)
+  const currentValue = normalizedPortFact(current)
+  if (previousValue === currentValue) return false
+  if (field === 'rx_power' || field === 'tx_power') {
+    const previousPower = opticalPowerValue(previousValue)
+    const currentPower = opticalPowerValue(currentValue)
+    if (previousPower !== undefined && currentPower !== undefined) {
+      return Math.abs(currentPower - previousPower) >= portOpticalHistoryDeltaDb
+    }
+  }
+  return true
+}
+
+function displayedPortFact(value: string | null | undefined): string {
+  return normalizedPortFact(value) || '未记录'
+}
+
 function comparePortSnapshots(previous: SwitchPortInventoryPage, current: SwitchPortInventoryPage) {
   const previousByInterface = new Map(previous.items.map(item => [portInterfaceKey(item.interface_name), item]))
   const currentByInterface = new Map(current.items.map(item => [portInterfaceKey(item.interface_name), item]))
@@ -185,6 +223,14 @@ function comparePortSnapshots(previous: SwitchPortInventoryPage, current: Switch
     const currentStatus = portStatus(item)
     if (previousStatus !== currentStatus) {
       changes.push({ interfaceName: item.interface_name, field: '链路状态', previous: previousStatus, current: currentStatus })
+    }
+    for (const field of portHistoryFields) {
+      if (portFactChanged(field, before[field], item[field])) {
+        changes.push({
+          interfaceName: item.interface_name, field: portFactLabels[field],
+          previous: displayedPortFact(before[field]), current: displayedPortFact(item[field]),
+        })
+      }
     }
     const previousNeighbor = portNeighbor(before)
     const currentNeighbor = portNeighbor(item)
@@ -670,7 +716,7 @@ onUnmounted(reset)
         <p role="status">已读取 {{ portPage.items.length }} 个端口；观测时间 {{ portPage.observed_at_ns }}；原始证据摘要 {{ portPage.evidence }}。</p>
         <section v-if="portCompared" aria-label="端口与 LLDP 变化" role="status">
           <p v-if="portChanges.length">与上次 Current 相比</p>
-          <p v-else>端口记录、链路状态和 LLDP 邻居未变化。</p>
+          <p v-else>端口事实、链路状态和 LLDP 邻居未变化。</p>
           <ul v-if="portChanges.length">
             <li v-for="change in portChanges" :key="`${change.interfaceName}:${change.field}`">
               {{ change.interfaceName }} · {{ change.field }} {{ change.previous }} → {{ change.current }}
