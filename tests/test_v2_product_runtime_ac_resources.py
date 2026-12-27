@@ -198,6 +198,43 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
                 assert owner.read_parent_child(int(task_id), proof.task.session_id) == child_evidence
             finally:
                 owner._prepared.update(retained)
+            with closing(site._open("history",writable=True)) as db,db:
+                original_fact=db.execute("SELECT resources_json FROM fit_ap_resource_facts WHERE task_id=?",
+                    (int(task_id),)).fetchone()[0]
+                db.execute("UPDATE fit_ap_resource_facts SET resources_json='[]' WHERE task_id=?",(int(task_id),))
+            owner._prepared.clear()
+            try:
+                with pytest.raises(ValueError,match="committed Fact differs from exact Raw projection"):
+                    owner.read_parent_child(int(task_id),proof.task.session_id)
+            finally:
+                with closing(site._open("history",writable=True)) as db,db:
+                    db.execute("UPDATE fit_ap_resource_facts SET resources_json=? WHERE task_id=?",
+                        (original_fact,int(task_id)))
+                owner._prepared.update(retained)
+            with closing(site._open("tasks",writable=True)) as db,db:
+                db.execute("UPDATE collection_admissions SET raw_receipt_sha256=NULL,raw_file_id=NULL,"
+                    "receipt_file_id=NULL,raw_locator=NULL WHERE task_id=?",
+                    (int(task_id),))
+            with closing(site._open("history",writable=True)) as db,db:
+                db.execute("UPDATE collection_history_index SET raw_receipt_sha256=NULL,raw_file_id=NULL,"
+                    "receipt_file_id=NULL,raw_locator=NULL WHERE task_id=?",
+                    (int(task_id),))
+            owner._prepared.clear()
+            try:
+                with pytest.raises(PermissionError,match="no committed Raw receipt"):
+                    owner.read_parent_child(int(task_id),proof.task.session_id)
+            finally:
+                with closing(site._open("tasks",writable=True)) as db,db:
+                    db.execute("UPDATE collection_admissions SET raw_receipt_sha256=?,raw_file_id=?,"
+                        "receipt_file_id=?,raw_locator=? WHERE task_id=?",
+                        (proof.item.raw_receipt_sha256,proof.item.raw_file_id,proof.item.receipt_file_id,
+                         proof.item.raw_locator,int(task_id)))
+                with closing(site._open("history",writable=True)) as db,db:
+                    db.execute("UPDATE collection_history_index SET raw_receipt_sha256=?,raw_file_id=?,"
+                        "receipt_file_id=?,raw_locator=? WHERE task_id=?",
+                        (proof.item.raw_receipt_sha256,proof.item.raw_file_id,proof.item.receipt_file_id,
+                         proof.item.raw_locator,int(task_id)))
+                owner._prepared.update(retained)
             snapshot=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()
             run=snapshot["other_runs"][0]
             assert run["owner"]=="ac_fit_ap_resources" and run["identity_origin"]=="HOST_BOUND_SESSION"

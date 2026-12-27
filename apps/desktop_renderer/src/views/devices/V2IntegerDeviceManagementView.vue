@@ -576,6 +576,7 @@ async function queryPriorQuickPingHistory(afterProbeSequence?: number, requested
   const requestedLaunchId = props.expectedLaunchId
   priorHistoryState.value = 'loading'
   priorHistoryError.value = ''
+  let responseReceived = false
   try {
     const history = await getIntegerQuickPingHistory(
       requestedSiteId, requestedLaunchId, scope.taskId, scope.sessionId, {
@@ -588,6 +589,7 @@ async function queryPriorQuickPingHistory(afterProbeSequence?: number, requested
         signal: request.signal,
       },
     )
+    responseReceived = true
     if (
       request.signal.aborted || generation !== priorHistoryGeneration || priorHistoryRequest !== request
       || props.expectedSiteId !== requestedSiteId || props.expectedLaunchId !== requestedLaunchId
@@ -620,13 +622,18 @@ async function queryPriorQuickPingHistory(afterProbeSequence?: number, requested
   } catch (cause) {
     if (request.signal.aborted || generation !== priorHistoryGeneration || priorHistoryRequest !== request) return
     const detail = apiErrorDetail(cause)
-    priorHistoryState.value = detail.status === 403 ? 'unauthorized' : 'failed'
-    // Revocation or a mismatched page cannot leave stale statistics visible.
-    priorHistoryFacts.value = []
-    priorHistoryTarget.value = undefined
-    priorHistoryHasMore.value = false
-    priorHistoryNextCursor.value = null
-    priorHistoryPageCount.value = 0
+    const rejectedScope = detail.status >= 400 && detail.status < 500 && detail.status !== 429
+    // A returned but invalid page invalidates the sequence. Transport failures keep the last verified page retryable.
+    const discardHistory = responseReceived || rejectedScope || afterProbeSequence === undefined
+    priorHistoryState.value = detail.status === 403 ? 'unauthorized'
+      : !discardHistory && priorHistoryFacts.value.length > 0 ? 'loaded' : 'failed'
+    if (discardHistory) {
+      priorHistoryFacts.value = []
+      priorHistoryTarget.value = undefined
+      priorHistoryHasMore.value = false
+      priorHistoryNextCursor.value = null
+      priorHistoryPageCount.value = 0
+    }
     priorHistoryError.value = detail.status === 403
       ? 'Host 未批准或已撤销 prior-run Quick Ping History，未读取持久历史'
       : detail.message

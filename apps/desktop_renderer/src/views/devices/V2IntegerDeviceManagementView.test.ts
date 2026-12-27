@@ -494,6 +494,55 @@ it('pastes correlation IDs after relaunch without submitting or changing the ran
   wrapper.unmount()
 })
 
+it('keeps loaded Quick Ping History and its cursor when a later page request fails', async () => {
+  const siteId = '41'
+  const launchId = 'b'.repeat(32)
+  const priorLaunchId = 'a'.repeat(32)
+  const taskId = '7'
+  const sessionId = '8'
+  mocks.listIntegerCatalogDevices.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
+  mocks.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
+  const response = {
+    model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId,
+    prior_launch_id: priorLaunchId, task_id: 7, session_id: 8,
+    target: { device_id: 11, address_id: 22, role: 'BACKUP', approved_address: null },
+  }
+  mocks.getIntegerQuickPingHistory
+    .mockResolvedValueOnce({ ...response, has_more: true, next_cursor: 0,
+      facts: [{ probe_sequence: 0, received_at: '2026-12-22T00:00:00Z', outcome: 'REPLY', rtt_ms: 11, raw_receipt_sha256: 'a'.repeat(64) }] })
+    .mockRejectedValueOnce(new ApiRequestError('temporary History read failure', 503))
+    .mockResolvedValueOnce({ ...response, has_more: false, next_cursor: null,
+      facts: [{ probe_sequence: 1, received_at: '2026-12-22T00:00:01Z', outcome: 'NO_REPLY', rtt_ms: null, raw_receipt_sha256: 'b'.repeat(64) }] })
+
+  const wrapper = mount(V2IntegerDeviceManagementView, {
+    props: { expectedSiteId: siteId, expectedLaunchId: launchId, persistentReadOnly: true, productSurface: true },
+    global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
+  })
+  await flushPromises()
+  await wrapper.get('[aria-label="prior launch ID"]').setValue(priorLaunchId)
+  await wrapper.get('[aria-label="prior task ID"]').setValue(taskId)
+  await wrapper.get('[aria-label="prior session ID"]').setValue(sessionId)
+  await wrapper.get('form.quick-ping-history-query').trigger('submit')
+  await flushPromises()
+  const nextPage = () => wrapper.get('form.quick-ping-history-query').findAll('button')
+    .at(1)!
+  expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-table"]').text()).toContain('11 ms')
+
+  await nextPage().trigger('click')
+  await flushPromises()
+  expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-error"]').text()).toContain('temporary History read failure')
+  expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-table"]').text()).toContain('11 ms')
+  expect(nextPage().exists()).toBe(true)
+
+  await nextPage().trigger('click')
+  await flushPromises()
+  expect(mocks.getIntegerQuickPingHistory).toHaveBeenLastCalledWith(siteId, launchId, taskId, sessionId, {
+    priorLaunchId, afterProbeSequence: 0, limit: 1, signal: expect.any(AbortSignal),
+  })
+  expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-table"]').text()).toContain('NO_REPLY')
+  wrapper.unmount()
+})
+
 it('requires paired receive bounds and keeps the applied range pinned across prior-run pages', async () => {
   const siteId = '41'
   const launchId = 'b'.repeat(32)

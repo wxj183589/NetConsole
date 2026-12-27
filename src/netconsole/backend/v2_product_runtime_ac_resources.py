@@ -614,10 +614,17 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
                 or row.operation != self.operation
             ):
                 raise PermissionError("persisted AC parent child Tasks and History evidence differs")
+            if row.outcome == "OBSERVED" and row.raw_receipt_sha256 is None:
+                raise PermissionError("persisted observed AC child has no committed Raw receipt")
             refs = ()
             if row.raw_receipt_sha256 is not None:
                 from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
                 _, payload, receipt = read_collection_raw_evidence(site, task_id)
+                if row.outcome == "OBSERVED":
+                    from netconsole.application.rail_transit.v2_persistent_ac_resources import (
+                        verify_ac_resource_readback,
+                    )
+                    verify_ac_resource_readback(site, row, payload)
                 refs = (
                     {"kind": "raw_payload", "id": str(row.raw_file_id), "sha256": sha256(payload).hexdigest()},
                     {"kind": "raw_receipt", "id": str(row.receipt_file_id), "sha256": sha256(receipt).hexdigest()},
