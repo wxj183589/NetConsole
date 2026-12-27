@@ -878,6 +878,7 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
             terminal_state = {
                 "OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY",
                 "CANCELLED": "CANCELLED", "FAILED": "FAILED",
+                "DRAIN_UNCONFIRMED": "DRAIN_UNCONFIRMED",
             }.get(row.outcome)
             if (
                 terminal_state is None

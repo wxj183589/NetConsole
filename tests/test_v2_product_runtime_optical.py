@@ -1478,6 +1478,38 @@ def test_native_optical_cold_missing_profile_rechecks_current(ordinary):
     assert len(f.calls) == 2
 
 
+def test_optical_parent_child_cold_read_preserves_unconfirmed_drain(ordinary, enrolled_fit_ap):  # noqa: F811
+    from netconsole.backend.v2_product_runtime_optical import ParentChildEvidence
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        admit_collection_task, finish_collection_task, read_collection_task,
+    )
+
+    f = ordinary
+    _, old, *_ = enrolled_fit_ap
+    coordinator = ProductRuntimeOpticalCoordinator(
+        f.runtime, "FIT_AP_OPTICAL", budget=ResourceBudget(), sample=lambda: ResourceSample(0),
+    )
+    with f.runtime.hold_site() as (site, _, __):
+        with f.runtime.hold_local_source(site) as source:
+            admission = admit_collection_task(
+                site, operation="FIT_AP_OPTICAL", session_id=None,
+                source_id=source.source_id, generation_id=source.generation_id,
+                device_id=old.request.fit_ap_id, address_id=old.request.address_id, role=old.request.role,
+            )
+        finish_collection_task(
+            site, admission, outcome="DRAIN_UNCONFIRMED", error_code="HOST_CLOSE_UNCONFIRMED",
+        )
+        result = coordinator.read_parent_child(admission.task_id, admission.session_id)
+        task = read_collection_task(site, admission.task_id)
+
+    assert isinstance(result, ParentChildEvidence)
+    assert (result.task_id, result.session_id, result.operation, result.outcome) == (
+        admission.task_id, admission.session_id, "FIT_AP_OPTICAL", "DRAIN_UNCONFIRMED",
+    )
+    assert result.fact_count is None and result.raw_receipt_sha256 is None and result.receipt_refs == ()
+    assert (task.state, task.outcome) == ("DRAIN_UNCONFIRMED", "DRAIN_UNCONFIRMED")
+
+
 def test_optical_atomic_failure_keeps_prior_observation_across_restart(ordinary, monkeypatch):
     from netconsole.repositories import v2_persistent_fit_ap_optical as repository
     from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence, read_collection_task
