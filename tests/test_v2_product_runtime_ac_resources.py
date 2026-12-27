@@ -1003,6 +1003,27 @@ def test_ac_recovery_cannot_finalize_task_while_owner_guard_is_held(ordinary, en
     assert runtime.collector_guard_drained
 
 
+def test_ac_owner_terminalizes_task_when_running_transition_fails(ordinary, enrolled_fit_ap, monkeypatch):  # noqa: F811
+    owner, dispatch = _prepare_recovery_test_owner(ordinary, enrolled_fit_ap, monkeypatch)
+    original_transition = collection_tasks.transition_collection_task
+
+    def fail_running_transition(site, admission, *, expected, state):
+        if expected == "DISPATCH_CLAIMED" and state == "RUNNING":
+            raise RuntimeError("injected RUNNING transition failure")
+        return original_transition(site, admission, expected=expected, state=state)
+
+    monkeypatch.setattr(fixed, "transition_collection_task", fail_running_transition)
+    with pytest.raises(RuntimeError, match="injected RUNNING transition failure"):
+        owner.run(dispatch_id=dispatch)
+
+    with ordinary.runtime.hold_site() as (site, _, __):
+        task = collection_tasks.read_collection_task(site, owner.last_task_id)
+        history = collection_tasks.read_collection_history_task(site, owner.last_task_id)
+    assert task is not None and (task.state, task.outcome) == ("FAILED", "FAILED")
+    assert history is not None and (history.task_id, history.outcome) == (task.task_id, "FAILED")
+    assert owner.unattended_state == "ATTEMPTED"
+
+
 def _prepare_recovery_test_owner(ordinary_fixture, enrolled_fixture, monkeypatch):
     site, old, *_ = enrolled_fixture
     ac = old.request.ac_id
