@@ -16,6 +16,7 @@ from netconsole.core.v2_history_index_scope import HistoryIndexCursor, HistoryIn
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
 from netconsole.repositories.v2_persistent_history_index import HistoryIndexCursorInvalid, HistoryIndexUnavailable
+from netconsole.repositories.v2_persistent_rail_base_data import read_vehicle_device_address_assignments
 
 _PATH = "/api/v2/integer/history-index"
 _SCOPE_PATH = f"{_PATH}/scope"
@@ -171,10 +172,14 @@ def install_persistent_history_index_route(
             if runtime_admission is not None:
                 with runtime_admission.hold_site() as (site, _root, _held):
                     items, more = read_enrolled_history_index(site, selection, after=cursor, limit=limit)
-                    from netconsole.repositories.v2_persistent_rail_base_data import read_vehicle_device_address_assignments
-                    vehicle_assignments = read_vehicle_device_address_assignments(site)
+                    if items:
+                        vehicle_assignments = read_vehicle_device_address_assignments(
+                            site, device_id=selection.device_id, address_id=selection.address_id, role=selection.role,
+                            first_received_utc=items[0].received_utc, last_received_utc=items[-1].received_utc,
+                        )
             else:
                 items, more = reader.read(selection, after=cursor, limit=limit)
+            wire_items = [_wire_item(item, kind, vehicle_assignments) for item in items]
         except PermissionError:
             message = ("enrolled History target or native lease not authorized" if runtime_admission is not None
                        else "operator History metadata approval required")
@@ -194,7 +199,7 @@ def install_persistent_history_index_route(
             "received_from": selection.received_from, "received_before": selection.received_before,
             "collection_id": None if selection.collection_id is None else encode_id(selection.collection_id),
             "evidence": "COMMITTED_FACT_METADATA_ONLY", "coverage": "RAW_ONLY_OR_MISSING_NOT_ENUMERATED",
-            "items": [_wire_item(item, kind, vehicle_assignments) for item in items], "has_more": more,
+            "items": wire_items, "has_more": more,
             "next_cursor": _wire_cursor(items[-1].cursor()) if more else None,
         }
 
