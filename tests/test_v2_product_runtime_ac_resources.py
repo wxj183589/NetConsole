@@ -101,6 +101,7 @@ def test_ac_resource_parent_admission_rejects_invalid_attempt_metadata(changes):
 
 def test_ac_parent_child_dispatch_revalidates_saved_credential_after_queue(monkeypatch):
     from netconsole.backend import v2_product_runtime_ac_resources as module
+    from netconsole.backend import v2_product_ac_resource_batch
     from netconsole.backend import v2_product_ssh_credentials
     from netconsole.core.v2_collection_scheduler import ScheduleAdmission
 
@@ -137,6 +138,7 @@ def test_ac_parent_child_dispatch_revalidates_saved_credential_after_queue(monke
             return ("exact-address-scope", "AC-01")
 
     monkeypatch.setattr(v2_product_ssh_credentials, "ProductSshCredentialStore", Store)
+    monkeypatch.setattr(v2_product_ac_resource_batch, "ProductSshCredentialStore", Store)
     coordinator = object.__new__(module.ProductRuntimeAcResourceCoordinator)
     coordinator._admission = SimpleNamespace(enrollment=SimpleNamespace(site_id=41))
     coordinator.operation = "AC_FIT_AP_RESOURCES"
