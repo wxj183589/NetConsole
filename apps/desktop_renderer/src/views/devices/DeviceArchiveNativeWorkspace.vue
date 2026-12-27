@@ -128,8 +128,11 @@ const historyError = ref('')
 const historyMore = ref(false)
 const rawPreview = ref<{ bytes: number; text: string; truncated: boolean }>()
 const rawBusy = ref(false)
+const savingRaw = ref('')
+const rawSaveNotice = ref('')
 let historyRequest: AbortController | undefined
 let rawRequest: AbortController | undefined
+let rawSaveRevision = 0
 const historyKey = computed(() => [props.expectedSiteId, props.expectedLaunchId, selected.value, historyAddress.value, historyOperation.value].join(':'))
 const outcomeLabels: Record<V2CollectionHistoryItem['outcome'], string> = {
   OBSERVED: '已发布', RAW_ONLY: '原始数据已保存', FAILED: '失败', CANCELLED: '取消', DRAIN_UNCONFIRMED: '结束未确认',
@@ -140,6 +143,8 @@ function time(value: string): string {
   return instant.toLocaleString()
 }
 function resetEvidence(preserveHistory = false) {
+  rawSaveRevision++
+  savingRaw.value = ''
   historyRequest?.abort()
   rawRequest?.abort()
   historyRequest = rawRequest = undefined
@@ -149,6 +154,7 @@ function resetEvidence(preserveHistory = false) {
   historyMore.value = false
   rawPreview.value = undefined
   rawBusy.value = false
+  rawSaveNotice.value = ''
 }
 watch(() => [props.expectedSiteId, props.expectedLaunchId, selected.value], () => {
   historyAddress.value = ''
@@ -253,6 +259,31 @@ async function readRaw(item: V2CollectionHistoryItem) {
   } catch {
     if (!request.signal.aborted && rawRequest === request && key === historyKey.value) historyError.value = '原始证据未能核实，未显示。'
   } finally { if (rawRequest === request) { rawRequest = undefined; rawBusy.value = false } }
+}
+async function saveRaw(item: V2CollectionHistoryItem) {
+  const target = currentTarget()
+  const receipt = item.raw_receipt_sha256
+  if (!target || savingRaw.value || historyState.value === 'loading' || !historyItems.value.includes(item) || !receipt) return
+  const task = identity(item.task_id)
+  const key = historyKey.value
+  const revision = ++rawSaveRevision
+  const current = () => key === historyKey.value && historyItems.value.includes(item)
+  savingRaw.value = task
+  rawSaveNotice.value = ''
+  historyError.value = ''
+  try {
+    const result = await downloadBackendResource({
+      apiPath: `/api/v2/integer/tasks/history/${task}/raw`,
+      query: { site_id: target.siteId, requested_launch_id: target.launchId, session_id: identity(item.session_id), receipt_sha256: receipt },
+      suggestedName: `NetConsole-V2-${target.operation}-${task}.raw`,
+    })
+    if (!current()) return
+    if (result.status === 'saved') rawSaveNotice.value = '已核验并保存完整原始证据。'
+    else if (result.status === 'started') rawSaveNotice.value = '浏览器已开始下载原始证据。'
+    else if (result.status === 'failed') historyError.value = '原始证据保存未确认，请重试。'
+  } catch {
+    if (current()) historyError.value = '原始证据保存未确认，请重试。'
+  } finally { if (revision === rawSaveRevision) savingRaw.value = '' }
 }
 </script>
 
@@ -379,8 +410,11 @@ async function readRaw(item: V2CollectionHistoryItem) {
                 <li v-for="item in historyItems" :key="item.task_id">
                   {{ time(item.observed_at_ns) }} · {{ outcomeLabels[item.outcome] }} · 事实 {{ item.fact_count ?? '未确认' }} 条
                   <el-button v-if="item.raw_receipt_sha256" link :disabled="rawBusy" @click="readRaw(item)">查看原始证据</el-button>
+                  <el-button v-if="item.raw_receipt_sha256" link :loading="savingRaw === identity(item.task_id)"
+                    :disabled="!!savingRaw || historyState === 'loading'" @click="saveRaw(item)">保存完整 Raw</el-button>
                 </li>
               </ul>
+              <p v-if="rawSaveNotice" role="status">{{ rawSaveNotice }}</p>
               <el-button v-if="historyState === 'ready'" link @click="loadHistory()">返回历史首页</el-button>
               <el-button v-if="historyState === 'ready'" link :disabled="!historyMore" @click="loadHistory(true)">下一页历史</el-button>
               <template v-if="rawPreview">
