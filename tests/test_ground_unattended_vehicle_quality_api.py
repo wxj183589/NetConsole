@@ -77,7 +77,9 @@ def test_vehicle_quality_export_runs_through_export_process_and_includes_all_rep
         snapshot = {}
         while time.monotonic() < deadline:
             snapshot = client.get(f"/api/job-center/tasks/{task_id}").json()
-            if snapshot.get("status") in {"COMPLETED", "FAILED", "CANCELLED"}:
+            if snapshot.get("status") in {"FAILED", "CANCELLED"}:
+                break
+            if snapshot.get("status") == "COMPLETED" and (snapshot.get("artifact_download") or {}).get("sha256"):
                 break
             time.sleep(0.05)
         assert snapshot["status"] == "COMPLETED", snapshot
