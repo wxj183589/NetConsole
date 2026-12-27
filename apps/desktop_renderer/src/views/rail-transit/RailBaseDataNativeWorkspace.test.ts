@@ -8,7 +8,7 @@ vi.mock('../../platform/runtime',()=>({getRuntimeConfig:()=>({integerPersistentR
 vi.mock('../../components/feedback/useConfirm',()=>({useConfirm:()=>({confirm:m.confirm})}))
 beforeEach(()=>{vi.resetAllMocks();m.scope={siteId:'8',launchId:'a'.repeat(32)};m.listeners.clear();m.confirm.mockResolvedValue(true)})
 it('maintains native rail resources and verifies the registered station pair on readback',async()=>{
-  const data={site_id:8,launch_id:m.scope.launchId,stations:[{org_id:1,name:'A',parent_org_id:10,parent_name:'Line 1'},{org_id:2,name:'A',parent_org_id:20,parent_name:'Line 2'}],segments:[] as {segment_id:number;from_org_id:number;to_org_id:number;from_station:string;to_station:string;direction:string}[],homes:[{org_id:4,name:'Depot',kind:'depot',parent_org_id:10,parent_name:'Line 1'},{org_id:5,name:'Depot',kind:'depot',parent_org_id:20,parent_name:'Line 2'}],vehicles:[] as {vehicle_id:number;fleet_code:string;home_org_id:number|null;home_name:string|null}[]}
+  const data={site_id:8,launch_id:m.scope.launchId,stations:[{org_id:1,name:'A',parent_org_id:10,parent_name:'Line 1'},{org_id:2,name:'A',parent_org_id:20,parent_name:'Line 2'}],segments:[] as {segment_id:number;from_org_id:number;to_org_id:number;from_station:string;to_station:string;direction:string}[],homes:[{org_id:4,name:'Depot',kind:'depot',parent_org_id:10,parent_name:'Line 1'},{org_id:5,name:'Depot',kind:'depot',parent_org_id:20,parent_name:'Line 2'}],vehicles:[] as {vehicle_id:number;fleet_code:string;home_org_id:number|null;home_name:string|null}[],vehicle_assignments:[] as {assignment_id:number;vehicle_id:number;fleet_code:string;device_id:number;device_name:string;address_id:number;address:string;role:'PRIMARY'|'BACKUP';effective_from:string;effective_until:string|null}[],mr_addresses:[] as {device_id:number;device_name:string;address_id:number;address:string;role:'PRIMARY'|'BACKUP'}[],vehicle_assignment_schema_enabled:false}
   m.confirm.mockResolvedValue(true)
   let current={...data}
   let mismatchedReadback=true
@@ -98,8 +98,36 @@ it('maintains native rail resources and verifies the registered station pair on 
 
 function organizationData(name='Depot A') {
   return {site_id:m.scope.siteId,launch_id:m.scope.launchId,stations:[],segments:[],
-    homes:[{org_id:4,name,kind:'depot',parent_org_id:10,parent_name:'Line'}],vehicles:[]}
+    homes:[{org_id:4,name,kind:'depot',parent_org_id:10,parent_name:'Line'}],vehicles:[],vehicle_assignments:[],mr_addresses:[],vehicle_assignment_schema_enabled:false}
 }
+
+it('records a confirmed native vehicle to MR address assignment and verifies the Static readback',async()=>{
+  const initial={...organizationData(),vehicle_assignment_schema_enabled:true,vehicles:[{vehicle_id:6,fleet_code:'Train-A',home_org_id:4,home_name:'Depot A'}],
+    mr_addresses:[{device_id:9,device_name:'MR-9',address_id:12,address:'192.0.2.9',role:'PRIMARY' as const}]}
+  const assignment={assignment_id:20,vehicle_id:6,fleet_code:'Train-A',device_id:9,device_name:'MR-9',address_id:12,address:'192.0.2.9',role:'PRIMARY' as const,effective_from:'2026-12-21T00:00:00.000Z',effective_until:null as string|null}
+  let current={...initial,vehicle_assignments:[] as typeof assignment[]}
+  m.request.mockImplementation(async(path:string,options?:{method?:string})=>{
+    if(path.includes('/ready'))return {site_id:m.scope.siteId,launch_id:m.scope.launchId,status:'ready',rail_vehicle_assignment_write_enabled:true}
+    if(options?.method==='POST'&&path.includes('/vehicle-assignments')){current={...current,vehicle_assignments:[assignment]};return {...current,assignment_id:20}}
+    if(options?.method==='PUT'&&path.includes('/vehicle-assignments/20')){current={...current,vehicle_assignments:[{...assignment,effective_until:'2026-12-22T00:00:00.000Z'}]};return current}
+    return current
+  })
+  const wrapper=mountOrganizations();await flushPromises()
+  await wrapper.get('[data-testid="assignment-vehicle"]').setValue('6')
+  await wrapper.get('[data-testid="assignment-address"]').setValue('12')
+  await wrapper.get('[data-testid="assignment-from"]').setValue(assignment.effective_from)
+  await wrapper.get('[data-testid="assignment-save"]').trigger('click');await flushPromises()
+  expect(m.request).toHaveBeenCalledWith(expect.stringContaining('/rail-base-data/vehicle-assignments?site_id=8'),expect.objectContaining({method:'POST',body:JSON.stringify({vehicle_id:'6',device_id:'9',address_id:'12',role:'PRIMARY',effective_from:assignment.effective_from})}))
+  expect(wrapper.get('[table-id="rail-base-native-vehicle-assignments"]').text()).toContain('192.0.2.9')
+  expect(wrapper.text()).toContain('车辆 MR 地址关联已保存并重新读取')
+  await wrapper.findAll('button').find(button=>button.text()==='修订失效时间')!.trigger('click')
+  await wrapper.get('[data-testid="assignment-until"]').setValue('2026-12-22T00:00:00.000Z')
+  await wrapper.get('[data-testid="assignment-end-save"]').trigger('click');await flushPromises()
+  expect(m.request).toHaveBeenCalledWith(expect.stringContaining('/vehicle-assignments/20?site_id=8'),expect.objectContaining({method:'PUT',body:JSON.stringify({expected_effective_until:null,effective_until:'2026-12-22T00:00:00.000Z'})}))
+  expect(wrapper.text()).toContain('车辆 MR 地址关联失效时间已保存并重新读取')
+  wrapper.unmount()
+})
+
 function mountOrganizations(){
   return mount(Workspace,{global:{stubs:{
     ElButton:{props:['disabled'],template:'<button :disabled="disabled"><slot/></button>'},

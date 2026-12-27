@@ -1239,6 +1239,7 @@ def open_v2_persistent_catalog(
                 "rail_placement_edit_enabled": ordinary_static_write,
                 "rail_vehicle_create_enabled": ordinary_static_write,
                 "rail_vehicle_edit_enabled": ordinary_static_write,
+                "rail_vehicle_assignment_write_enabled": ordinary_static_write,
                 "device_create_enabled": ordinary_static_write,
                 "device_retire_enabled": ordinary_static_write,
                 "device_batch_organization_enabled": ordinary_static_write,
@@ -1548,6 +1549,54 @@ def open_v2_persistent_catalog(
             except ValueError as exc:
                 raise HTTPException(400,str(exc),headers=_NO_STORE) from None
             return {**binding,"vehicle_id":encode_id(identity),**data}
+
+        @app.post("/api/v2/integer/catalog/rail-base-data/vehicle-assignments")
+        def add_rail_vehicle_assignment(request:Request,response:Response,site_id:str,requested_launch_id:str,payload:object=Body(...)):
+            rail_placement_scope(request,response,site_id,requested_launch_id)
+            writer=write_scope(site_id,response,metadata=True)
+            if writer is not runtime_metadata:
+                raise HTTPException(403,"ordinary vehicle assignment writer unavailable",headers=_NO_STORE)
+            required={"vehicle_id","device_id","address_id","role","effective_from"}
+            if type(payload) is not dict or set(payload)!=required or type(payload["role"]) is not str or type(payload["effective_from"]) is not str:
+                raise HTTPException(422,"exact vehicle, MR address, role and effective time required",headers=_NO_STORE)
+            from netconsole.repositories.v2_persistent_rail_base_data import read_rail_base_data,add_vehicle_device_address_assignment
+            from netconsole.repositories.v2_persistent_device_batch import _id,BatchScopeChanged
+            try:
+                vehicle_id,device_id,address_id=(_id(payload[key]) for key in ("vehicle_id","device_id","address_id"))
+                assignment_id=mutate(writer,lambda current:add_vehicle_device_address_assignment(
+                    current,vehicle_id=vehicle_id,device_id=device_id,address_id=address_id,
+                    role=payload["role"],effective_from=payload["effective_from"]))
+                with runtime_metadata.hold_site() as (current,_,__):data=read_rail_base_data(current)
+                if not any(row["assignment_id"]==encode_id(assignment_id) for row in data["vehicle_assignments"]):
+                    raise BatchScopeChanged("vehicle assignment readback mismatch")
+            except BatchScopeChanged as exc:
+                raise HTTPException(409,str(exc),headers=_NO_STORE) from None
+            except ValueError as exc:
+                raise HTTPException(400,str(exc),headers=_NO_STORE) from None
+            return {**binding,**data,"assignment_id":encode_id(assignment_id)}
+
+        @app.put("/api/v2/integer/catalog/rail-base-data/vehicle-assignments/{assignment_id}")
+        def close_rail_vehicle_assignment(request:Request,response:Response,site_id:str,requested_launch_id:str,assignment_id:str,payload:object=Body(...)):
+            rail_placement_scope(request,response,site_id,requested_launch_id)
+            writer=write_scope(site_id,response,metadata=True)
+            if writer is not runtime_metadata:
+                raise HTTPException(403,"ordinary vehicle assignment writer unavailable",headers=_NO_STORE)
+            if type(payload) is not dict or set(payload)!={"expected_effective_until","effective_until"} or (payload["expected_effective_until"] is not None and type(payload["expected_effective_until"]) is not str) or type(payload["effective_until"]) is not str:
+                raise HTTPException(422,"exact assignment preimage and requested end time required",headers=_NO_STORE)
+            from netconsole.repositories.v2_persistent_rail_base_data import read_rail_base_data,close_vehicle_device_address_assignment
+            from netconsole.repositories.v2_persistent_device_batch import _id,BatchScopeChanged
+            try:
+                identity=_id(assignment_id)
+                mutate(writer,lambda current:close_vehicle_device_address_assignment(
+                    current,assignment_id=identity,expected_effective_until=payload["expected_effective_until"],effective_until=payload["effective_until"]))
+                with runtime_metadata.hold_site() as (current,_,__):data=read_rail_base_data(current)
+                if not any(row["assignment_id"]==encode_id(identity) and row["effective_until"]==payload["effective_until"] for row in data["vehicle_assignments"]):
+                    raise BatchScopeChanged("vehicle assignment close readback mismatch")
+            except BatchScopeChanged as exc:
+                raise HTTPException(409,str(exc),headers=_NO_STORE) from None
+            except ValueError as exc:
+                raise HTTPException(400,str(exc),headers=_NO_STORE) from None
+            return {**binding,**data}
 
         # Shared with the private owned Desktop save action, never bound to a
         # renderer-supplied path or separate storage scope.

@@ -19,6 +19,7 @@ export interface IntegerRuntimeReady {
   rail_placement_edit_enabled?: boolean
   rail_vehicle_create_enabled?: boolean
   rail_vehicle_edit_enabled?: boolean
+  rail_vehicle_assignment_write_enabled?: boolean
   /** Ordinary product may allocate a new device with a primary address. */
   device_create_enabled?: boolean
   /** Ordinary protected retirement preserves historical identity. */
