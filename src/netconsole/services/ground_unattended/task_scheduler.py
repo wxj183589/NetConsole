@@ -84,19 +84,17 @@ class GroundTaskScheduler:
     def cancel(self, task_id: str) -> bool:
         with self._lock:
             task = self._tasks.get(str(task_id))
-            if task is None or task.status not in {"QUEUED", "RUNNING"}:
+            if task is None or task.status != "QUEUED":
                 return False
-            queued = task.status == "QUEUED"
             task.status = "CANCELLED"
             task.cancel_requested = True
             self._cancelled_tasks += 1
             self._tasks.pop(task.task_id, None)
-            if queued:
-                self._queues[task.task_type] = [
-                    item for item in self._queues[task.task_type]
-                    if item.task_id != task.task_id
-                ]
-                heapq.heapify(self._queues[task.task_type])
+            self._queues[task.task_type] = [
+                item for item in self._queues[task.task_type]
+                if item.task_id != task.task_id
+            ]
+            heapq.heapify(self._queues[task.task_type])
             return True
 
     def run_once(self, task_type: str) -> str | None:
