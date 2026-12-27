@@ -15,6 +15,7 @@ import { apiRequest } from '../../api/client'
 import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import { listIntegerInventory,getIntegerInventoryDetail,type InventoryDevice,type InventoryDetail } from '../../api/v2DeviceInventory'
 import { listNativeConfigHistory,readNativeConfigContent,compareNativeConfigs,exportNativeConfig,type ConfigTarget,type ConfigHistoryItem,type NativeConfigContent,type ConfigSnapshotChoice,readConfigBatch,previewConfigBatch,type ConfigBatchStatus,type ConfigBatchItem } from '../../api/v2ConfigSnapshot'
+import { integerQuickPingIdText } from '../../api/v2IntegerCatalog'
 
 function configuredScope() {
   const cfg=getRuntimeConfig()
@@ -157,8 +158,10 @@ async function viewBatchTask(item:ConfigBatchItem){
     const value=await apiRequest<{site_id:string;launch_id:string;task:BatchTaskEvidence}>('/api/v2/integer/tasks/'+taskId+'?'+params,{signal:call.signal,coalesce:false})
     if(!scopeSame(scope)||call.signal.aborted||batchTaskRequest!==call||!exactBatchTaskRow(frozen,batchId))return
     const task=value?.task
-    if(value.site_id!==scope.siteId||value.launch_id!==scope.launchId||!task||task.task_id!==taskId||task.session_id!==sessionId||task.operation!=='CONFIG_SNAPSHOT'||!/^\d+$/.test(task.task_id)||!/^\d+$/.test(task.session_id))throw new Error('任务证据范围未确认')
-    batchTaskEvidence.value=task
+    const exactTaskId=integerQuickPingIdText(task?.task_id),exactSessionId=integerQuickPingIdText(task?.session_id)
+    if(integerQuickPingIdText(value?.site_id)!==scope.siteId||value.launch_id!==scope.launchId||!task
+      ||exactTaskId!==taskId||exactSessionId!==sessionId||task.operation!=='CONFIG_SNAPSHOT')throw new Error('任务证据范围未确认')
+    batchTaskEvidence.value={...task,task_id:exactTaskId,session_id:exactSessionId}
   }catch{if(scopeSame(scope)&&!call.signal.aborted&&batchTaskRequest===call&&exactBatchTaskRow(frozen,batchId))batchTaskError.value='任务证据未确认，请刷新批次状态后重试'}
 }
 async function startGroup(){
