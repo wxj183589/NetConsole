@@ -24,8 +24,16 @@ const endOfCurrentMinute=Math.floor(Date.now()/60000)*60000+60000
 const from=ref(localTime(endOfCurrentMinute-24*3600000)),before=ref(localTime(endOfCurrentMinute))
 const page=ref<Page>(),busy=ref(false),exporting=ref(false),error=ref(''),exportNotice=ref('')
 let epoch=0,controller:AbortController|undefined
-function clear(){++epoch;controller?.abort();page.value=undefined;busy.value=false;exporting.value=false;error.value='';exportNotice.value=''}
-watch(()=>[props.siteId,props.launchId,props.deviceId,props.addressId,props.interfaceName,from.value,before.value],clear,{flush:'sync'})
+function clear(keepPage = false) {
+  ++epoch
+  controller?.abort()
+  if (!keepPage) page.value = undefined
+  busy.value = false
+  exporting.value = false
+  error.value = ''
+  exportNotice.value = ''
+}
+watch(()=>[props.siteId,props.launchId,props.deviceId,props.addressId,props.interfaceName,from.value,before.value],()=>clear(),{flush:'sync'})
 onBeforeUnmount(clear)
 const validId=(value:unknown)=>integerQuickPingIdText(value)!==null
 const later=(a:Cursor,b:Cursor)=> BigInt(a.observed_at_ns)>BigInt(b.observed_at_ns)||(BigInt(a.observed_at_ns)===BigInt(b.observed_at_ns)&&BigInt(a.task_id)>BigInt(b.task_id))
@@ -33,7 +41,7 @@ async function load(next=false){
   const cursor=next?page.value?.next_cursor:null
   if(next&&!cursor)return
   const start=Date.parse(from.value),end=Date.parse(before.value)
-  clear()
+  clear(next)
   if(!Number.isFinite(start)||!Number.isFinite(end)||start>=end||end-start>31*86400000){error.value='请选择有效的 31 天以内时间窗口。';return}
   const lower=BigInt(start)*1000000n,upper=BigInt(end)*1000000n
   const params=new URLSearchParams({site_id:String(props.siteId),requested_launch_id:props.launchId,device_id:String(props.deviceId),
