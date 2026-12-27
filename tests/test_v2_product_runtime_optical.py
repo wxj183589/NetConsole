@@ -1385,6 +1385,8 @@ def test_local_optical_history_reopens_original_values_and_exact_receipt_without
                 tasks.append(int(response.json()["task_id"]))
             current=client.get(target,params=base,headers=headers).json()
             assert current["items"][0]["rx_dbm"]==-11.11
+            with closing(f.site._open("static", writable=True)) as db, db:
+                db.execute("UPDATE devices SET retired=1 WHERE device_id=?", (f.ap,))
     calls=list(f.calls)
     launch="c"*32
     reboot=ProductRuntimeAdmission(f.runtime._selection,f.runtime._receipt,launch)
