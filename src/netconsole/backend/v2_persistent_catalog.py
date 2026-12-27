@@ -3536,6 +3536,10 @@ def open_v2_persistent_catalog(
                 runs.append({"owner":"mr_mesh_switch_history","identity_origin":"HOST_BOUND_SESSION","run_id":None,
                     "session_id":switch_history_tasks["session_id"],"tasks_binding":switch_history_tasks["status"],"tasks":switch_history_tasks["tasks"],
                     "selected_target": {"device_id":encode_id(switch_history_target[0]),"address_id":encode_id(switch_history_target[1])}})
+            channel_busy_tasks = runtime_mr_channel_busy.control_snapshot(collection_scheduler) if runtime_mr_channel_busy is not None else None
+            if channel_busy_tasks is not None:
+                runs.append({"owner":"mr_channel_busy","identity_origin":"HOST_BOUND_SESSION","run_id":None,
+                    "session_id":channel_busy_tasks["session_id"],"tasks_binding":channel_busy_tasks["status"],"tasks":channel_busy_tasks["tasks"]})
             ac_tasks = runtime_ac.control_snapshot(collection_scheduler) if runtime_ac is not None else (ac_mesh_owner.task_snapshot() if ac_mesh_owner is not None else None)
             if ac_tasks is not None:
                 runs.append({

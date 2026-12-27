@@ -1034,6 +1034,26 @@ describe('JobCenterView V2 product integration', () => {
     wrapper.unmount()
   })
 
+  it('shows and cancels the exact MR Channel Busy task in Product JobCenter',async()=>{
+    const snap=snapshot()
+    mocks.getIntegerUnattendedTasks.mockResolvedValue({...snap,other_runs:[...snap.other_runs,{
+      owner:'mr_channel_busy',identity_origin:'HOST_BOUND_SESSION',run_id:null,session_id:'9007199254740999',tasks_binding:'READ',
+      tasks:[{task_id:'9007199254740998',session_id:'9007199254740999',operation:'MR_CHANNEL_BUSY',state:'RUNNING',
+        outcome:null,fact_count:null,individual_cancel_available:true}],
+    }]})
+    mocks.cancelIntegerFiniteTask.mockResolvedValue({drain:'DRAIN_PENDING',state:'RUNNING'})
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    await flushPromises()
+    const row=wrapper.findAll('tr').find(item=>item.text().includes('MR 信道忙闲'))
+    expect(row).toBeDefined()
+    await row!.get('[data-testid="v2-finite-task-stop"]').trigger('click')
+    await flushPromises()
+    expect(mocks.cancelIntegerFiniteTask).toHaveBeenCalledExactlyOnceWith(scope,{
+      taskId:'9007199254740998',sessionId:'9007199254740999',operation:'MR_CHANNEL_BUSY',
+    })
+    wrapper.unmount()
+  })
+
   it('can stop safely while the first persisted task and resource reads are still pending',async()=>{
     let release!:(value:ReturnType<typeof snapshot>)=>void
     mocks.getIntegerUnattendedTasks.mockReturnValueOnce(new Promise(resolve=>release=resolve))
