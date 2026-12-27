@@ -123,7 +123,7 @@ function openOrganizationCreate() {
   if (props.organizationCreateEnabled !== true || busy.value || !organizations.value.length) return
   organizationCreateName.value = ''
   organizationCreateKind.value = 'station'
-  organizationCreateParent.value = identity(organizations.value.find(row => !row.retired)?.org_id) || ''
+  organizationCreateParent.value = identity(organizations.value.find(row => !row.retired)?.org_id ?? null)
   organizationCreateError.value = ''
   organizationCreateOpen.value = true
 }
