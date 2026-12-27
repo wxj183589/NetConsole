@@ -5,10 +5,14 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
   inspect: vi.fn(),
+  analyze: vi.fn(),
+  saveDestination: vi.fn(),
+  download: vi.fn(),
   runtime: { hostType: 'electron', integerPersistentReadOnly: { siteId: '41', launchId: 'a'.repeat(32) } },
 }))
-vi.mock('../../api/v2LocalMeshLog', () => ({ inspectLocalMeshLog: mocks.inspect }))
-vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: () => mocks.runtime }))
+vi.mock('../../api/v2LocalMeshLog', () => ({ inspectLocalMeshLog: mocks.inspect, analyzeLocalMeshLog: mocks.analyze }))
+vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: () => mocks.runtime, downloadBackendResource: mocks.download }))
+vi.mock('../../composables/useUserSelectedExport', () => ({ prepareLocalSaveDestination: mocks.saveDestination }))
 
 import { setActiveSiteContext } from '../../stores/siteContext'
 import V2LocalMeshLogView from './V2LocalMeshLogView.vue'
@@ -20,6 +24,14 @@ const readable = {
   scan: { complete_clock_blocks: 0, invalid_active_snapshots: 0, zero_count_rows: 0, oversize_clock_blocks: 0 },
 }
 
+const report = {
+  report_id: 'c'.repeat(32), report_sha256: 'd'.repeat(64), report_size: 123,
+  record_count: 5, event_count: 1, issue_count: 0,
+  source: { name: 'mr.log', raw_size: 4, expanded_size: 4, raw_sha256: 'a'.repeat(64), content_sha256: 'b'.repeat(64) },
+  summary: { record_count: 5 },
+}
+const saveDestination = { mode: 'electron', path: 'capability-path', fileName: 'report.json', directoryLabel: 'test' }
+
 async function choose(wrapper: VueWrapper, file?: File) {
   const field = wrapper.get('input[type="file"]')
   Object.defineProperty(field.element, 'files', { value: file ? [file] : [], configurable: true })
@@ -29,6 +41,10 @@ async function choose(wrapper: VueWrapper, file?: File) {
 describe('V2 local MR log preview', () => {
   beforeEach(() => {
     mocks.inspect.mockReset()
+    mocks.analyze.mockReset()
+    mocks.saveDestination.mockReset()
+    mocks.download.mockReset()
+    mocks.runtime.integerPersistentReadOnly = { siteId: '41', launchId: 'a'.repeat(32) }
     setActiveSiteContext({ site_id: '41' })
   })
 
@@ -93,7 +109,7 @@ describe('V2 local MR log preview', () => {
     await choose(wrapper, new File(['old'], 'mr.log'))
     await wrapper.get('form').trigger('submit')
     const signal: AbortSignal = mocks.inspect.mock.calls[0][3]
-    await wrapper.get('button[type="button"]').trigger('click')
+    await wrapper.findAll('button[type="button"]').find(button => !button.attributes('data-testid'))!.trigger('click')
     expect(signal.aborted).toBe(true)
     await choose(wrapper, new File(['new'], 'mr.log'))
     finish(readable)
@@ -106,6 +122,58 @@ describe('V2 local MR log preview', () => {
     expect(wrapper.find('pre').exists()).toBe(false)
     wrapper.unmount()
   })
+
+  it('runs full-file analysis and saves only after the Save As destination is selected', async () => {
+    const wrapper = mount(V2LocalMeshLogView)
+    const file = new File(['test'], 'mr.log')
+    await choose(wrapper, file)
+    mocks.analyze.mockResolvedValue(report)
+    await wrapper.get('[data-testid="mesh-full-analysis-button"]').trigger('click')
+    await flushPromises()
+    expect(mocks.analyze).toHaveBeenCalledWith(mocks.runtime.integerPersistentReadOnly, file, '', expect.any(AbortSignal))
+    expect(wrapper.get('[data-testid="mesh-full-analysis"]').text()).toContain('记录 5')
+    mocks.saveDestination.mockResolvedValueOnce(null)
+    await wrapper.get('[data-testid="mesh-full-analysis"] button').trigger('click')
+    await flushPromises()
+    expect(mocks.download).not.toHaveBeenCalled()
+    mocks.saveDestination.mockResolvedValueOnce(saveDestination)
+    mocks.download.mockResolvedValueOnce({ status: 'saved' })
+    await wrapper.get('[data-testid="mesh-full-analysis"] button').trigger('click')
+    await flushPromises()
+    expect(mocks.download).toHaveBeenCalledWith(expect.objectContaining({
+      apiPath: '/api/v2/integer/local-mesh-log/inspect/reports/' + report.report_id,
+      expectedSizeBytes: report.report_size, expectedSha256: report.report_sha256,
+    }))
+    wrapper.unmount()
+  })
+
+  it.each(['site switch', 'runtime rebind', 'new analysis'])(
+    'discards the pending save destination after %s', async (change) => {
+      const wrapper = mount(V2LocalMeshLogView)
+      await choose(wrapper, new File(['test'], 'mr.log'))
+      const analyzeButton = wrapper.get('[data-testid="mesh-full-analysis-button"]')
+      mocks.analyze.mockResolvedValueOnce(report)
+      await analyzeButton.trigger('click')
+      await flushPromises()
+      let selectDestination!: (value: typeof saveDestination) => void
+      mocks.saveDestination.mockImplementationOnce(() => new Promise(resolve => { selectDestination = resolve }))
+      await wrapper.get('[data-testid="mesh-full-analysis"] button').trigger('click')
+
+      if (change === 'site switch') {
+        setActiveSiteContext({ site_id: '42' })
+      } else if (change === 'runtime rebind') {
+        mocks.runtime.integerPersistentReadOnly = { siteId: '41', launchId: 'b'.repeat(32) }
+      } else {
+        mocks.analyze.mockResolvedValueOnce({ ...report, report_id: 'e'.repeat(32) })
+        await analyzeButton.trigger('click')
+        await flushPromises()
+      }
+      selectDestination(saveDestination)
+      await flushPromises()
+      expect(mocks.download).not.toHaveBeenCalled()
+      wrapper.unmount()
+    },
+  )
 
   it('searches only on demand using the selected File and keeps its previous preview at EOF', async () => {
     const wrapper = mount(V2LocalMeshLogView)
@@ -124,7 +192,7 @@ describe('V2 local MR log preview', () => {
       scan: { ...readable.scan, complete_clock_blocks: 2, invalid_active_snapshots: 1 },
       observations: [{ line: 5, sample_time: '2025-12-03T10:12:34', radio: 1, peer_mac: '30f5-277a-5a2f' }],
     })
-    await wrapper.get('button[type="button"]').trigger('click')
+    await wrapper.findAll('button[type="button"]').find(button => !button.attributes('data-testid'))!.trigger('click')
     await flushPromises()
     expect(mocks.inspect).toHaveBeenNthCalledWith(2, mocks.runtime.integerPersistentReadOnly, file,
       first.raw_sha256, expect.any(AbortSignal), 0)
@@ -134,7 +202,7 @@ describe('V2 local MR log preview', () => {
 
     mocks.inspect.mockResolvedValueOnce({ ...readable, preview: '', preview_search: 'EOF_WITHOUT_OBSERVATIONS',
       scan: { ...readable.scan, complete_clock_blocks: 1, zero_count_rows: 1, oversize_clock_blocks: 2 } })
-    await wrapper.get('button[type="button"]').trigger('click')
+    await wrapper.findAll('button[type="button"]').find(button => !button.attributes('data-testid'))!.trigger('click')
     await flushPromises()
     expect(mocks.inspect).toHaveBeenNthCalledWith(3, mocks.runtime.integerPersistentReadOnly, file,
       first.raw_sha256, expect.any(AbortSignal), 200)
@@ -142,7 +210,7 @@ describe('V2 local MR log preview', () => {
     expect(wrapper.get('[role="status"]').text()).toContain('另有 1 条 LinkCnt=0 槽位未计入观测')
     expect(wrapper.get('[role="status"]').text()).toContain('跳过 2 个超过预览上限的采样块')
     expect(wrapper.get('pre').text()).toBe('后续采样块')
-    expect(wrapper.find('button[type="button"]').exists()).toBe(false)
+    expect(wrapper.findAll('button[type="button"]').some(button => !button.attributes('data-testid'))).toBe(false)
     wrapper.unmount()
   })
 })
