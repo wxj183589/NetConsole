@@ -69,8 +69,10 @@ async function query(cursor:IntegerWireId | null, direction:'first'|'next'|'prev
     else cursors.value.pop()
   } catch (cause) {
     if (active === controller && !controller.signal.aborted) {
-      rows.value = []; next.value = null; loaded.value = false
-      unknownTimeCount.value = 0
+      if (direction === 'first') {
+        rows.value = []; next.value = null; loaded.value = false
+        unknownTimeCount.value = 0
+      }
       error.value = apiErrorDetail(cause).message || (cause instanceof Error ? cause.message : '历史任务读取失败，请重新查询。')
     }
   } finally {
