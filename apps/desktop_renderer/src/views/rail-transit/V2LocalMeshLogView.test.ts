@@ -24,6 +24,14 @@ const readable = {
   scan: { complete_clock_blocks: 0, invalid_active_snapshots: 0, zero_count_rows: 0, oversize_clock_blocks: 0 },
 }
 
+const report = {
+  report_id: 'c'.repeat(32), report_sha256: 'd'.repeat(64), report_size: 123,
+  record_count: 5, event_count: 1, issue_count: 0,
+  source: { name: 'mr.log', raw_size: 4, expanded_size: 4, raw_sha256: 'a'.repeat(64), content_sha256: 'b'.repeat(64) },
+  summary: { record_count: 5 },
+}
+const saveDestination = { mode: 'electron', path: 'capability-path', fileName: 'report.json', directoryLabel: 'test' }
+
 async function choose(wrapper: VueWrapper, file?: File) {
   const field = wrapper.get('input[type="file"]')
   Object.defineProperty(field.element, 'files', { value: file ? [file] : [], configurable: true })
@@ -36,6 +44,7 @@ describe('V2 local MR log preview', () => {
     mocks.analyze.mockReset()
     mocks.saveDestination.mockReset()
     mocks.download.mockReset()
+    mocks.runtime.integerPersistentReadOnly = { siteId: '41', launchId: 'a'.repeat(32) }
     setActiveSiteContext({ site_id: '41' })
   })
 
@@ -117,10 +126,6 @@ describe('V2 local MR log preview', () => {
   it('runs full-file analysis and saves only after the Save As destination is selected', async () => {
     const wrapper = mount(V2LocalMeshLogView)
     const file = new File(['test'], 'mr.log')
-    const report = { report_id: 'c'.repeat(32), report_sha256: 'd'.repeat(64), report_size: 123,
-      record_count: 5, event_count: 1, issue_count: 0,
-      source: { name: 'mr.log', raw_size: 4, expanded_size: 4, raw_sha256: 'a'.repeat(64), content_sha256: 'b'.repeat(64) },
-      summary: { record_count: 5 } }
     await choose(wrapper, file)
     mocks.analyze.mockResolvedValue(report)
     await wrapper.get('[data-testid="mesh-full-analysis-button"]').trigger('click')
@@ -131,7 +136,7 @@ describe('V2 local MR log preview', () => {
     await wrapper.get('[data-testid="mesh-full-analysis"] button').trigger('click')
     await flushPromises()
     expect(mocks.download).not.toHaveBeenCalled()
-    mocks.saveDestination.mockResolvedValueOnce({ mode: 'electron', path: 'capability-path', fileName: 'report.json', directoryLabel: 'test' })
+    mocks.saveDestination.mockResolvedValueOnce(saveDestination)
     mocks.download.mockResolvedValueOnce({ status: 'saved' })
     await wrapper.get('[data-testid="mesh-full-analysis"] button').trigger('click')
     await flushPromises()
@@ -141,6 +146,34 @@ describe('V2 local MR log preview', () => {
     }))
     wrapper.unmount()
   })
+
+  it.each(['site switch', 'runtime rebind', 'new analysis'])(
+    'discards the pending save destination after %s', async (change) => {
+      const wrapper = mount(V2LocalMeshLogView)
+      await choose(wrapper, new File(['test'], 'mr.log'))
+      const analyzeButton = wrapper.get('[data-testid="mesh-full-analysis-button"]')
+      mocks.analyze.mockResolvedValueOnce(report)
+      await analyzeButton.trigger('click')
+      await flushPromises()
+      let selectDestination!: (value: typeof saveDestination) => void
+      mocks.saveDestination.mockImplementationOnce(() => new Promise(resolve => { selectDestination = resolve }))
+      await wrapper.get('[data-testid="mesh-full-analysis"] button').trigger('click')
+
+      if (change === 'site switch') {
+        setActiveSiteContext({ site_id: '42' })
+      } else if (change === 'runtime rebind') {
+        mocks.runtime.integerPersistentReadOnly = { siteId: '41', launchId: 'b'.repeat(32) }
+      } else {
+        mocks.analyze.mockResolvedValueOnce({ ...report, report_id: 'e'.repeat(32) })
+        await analyzeButton.trigger('click')
+        await flushPromises()
+      }
+      selectDestination(saveDestination)
+      await flushPromises()
+      expect(mocks.download).not.toHaveBeenCalled()
+      wrapper.unmount()
+    },
+  )
 
   it('searches only on demand using the selected File and keeps its previous preview at EOF', async () => {
     const wrapper = mount(V2LocalMeshLogView)

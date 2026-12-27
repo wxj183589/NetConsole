@@ -16,12 +16,14 @@ const searchEnd = shallowRef<LocalMeshInspection['scan']>()
 const analysis = shallowRef<LocalMeshAnalysisResult>()
 let request: AbortController | undefined
 
-const scope = computed(() => {
+const scope = computed(readScope)
+
+function readScope() {
   const runtime = getRuntimeConfig()
   const binding = runtime.integerPersistentReadOnly
   return runtime.hostType === 'electron' && binding && siteContextState.value === 'ready'
     && activeSiteContext.value?.siteId === binding.siteId ? binding : undefined
-})
+}
 
 function cancelRead() {
   request?.abort()
@@ -99,12 +101,13 @@ async function analyze() {
 async function saveAnalysis() {
   const binding = scope.value
   const value = analysis.value
-  if (!binding || !value) return
+  if (!binding || !value || readScope() !== binding) return
+  const current = () => readScope() === binding && analysis.value === value
   const destination = await prepareLocalSaveDestination({
     suggestedName: 'mesh-analysis-' + value.report_id + '.json', extensions: ['json'],
     filters: [{ name: 'JSON 文件', extensions: ['json'] }], addActiveSitePrefix: true,
   })
-  if (!destination) return
+  if (!destination || !current()) return
   const saved = await downloadBackendResource({
     apiPath: '/api/v2/integer/local-mesh-log/inspect/reports/' + value.report_id,
     query: { site_id: binding.siteId, requested_launch_id: binding.launchId },
@@ -112,7 +115,7 @@ async function saveAnalysis() {
     ...(destination.mode === 'electron' ? { destinationPath: destination.path } : {}),
     expectedSizeBytes: value.report_size, expectedSha256: value.report_sha256,
   })
-  if (saved.status === 'failed') error.value = saved.error || '报告保存失败。'
+  if (saved.status === 'failed' && current()) error.value = saved.error || '报告保存失败。'
 }
 
 function scanSummary(scan: LocalMeshInspection['scan']) {

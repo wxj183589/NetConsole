@@ -345,6 +345,10 @@ it('permits source-bound local MESH analysis JSON reports through the integrity-
     query:{site_id:'19',requested_launch_id:'b'.repeat(32)},suggestedName:'mesh-analysis.json',
     expectedSizeBytes:128,expectedSha256:'c'.repeat(64)}
   expect(validateBackendDownloadRequest(request)).toMatchObject(request)
+  expect(() => validateBackendDownloadRequest({ ...request, expectedSizeBytes: undefined, expectedSha256: undefined }))
+    .toThrow('download integrity metadata must include size and SHA-256')
+  expect(() => validateBackendDownloadRequest({ ...request, expectedSizeBytes: undefined })).toThrow()
+  expect(() => validateBackendDownloadRequest({ ...request, expectedSha256: undefined })).toThrow()
   expect(()=>validateBackendDownloadRequest({...request,suggestedName:'mesh-analysis.csv'})).toThrow()
   expect(()=>validateBackendDownloadRequest({...request,query:{...request.query,site_id:'0'}})).toThrow()
   expect(()=>validateBackendDownloadRequest({...request,query:{...request.query,extra:'x'}})).toThrow()
