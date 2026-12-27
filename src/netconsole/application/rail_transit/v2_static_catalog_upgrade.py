@@ -32,7 +32,7 @@ def _projections():
     return (foundation._STATIC_EXPORT_PROJECTIONS+foundation._STATIC_RAIL_PROJECTIONS
             +foundation._STATIC_SITE_PROJECTIONS+foundation._STATIC_COLLECTION_PROJECTIONS
             +foundation._STATIC_METADATA_PROJECTIONS+foundation._STATIC_ORG_RETIREMENT_PROJECTIONS
-            +_STATIC_UNATTENDED_PLAN_PROJECTIONS)
+            +_STATIC_UNATTENDED_PLAN_PROJECTIONS+foundation._STATIC_ENGINEERING_PROJECTIONS)
 
 
 def _row_key(table,row,columns):
