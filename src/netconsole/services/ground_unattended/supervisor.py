@@ -678,53 +678,66 @@ class GroundUnattendedSupervisor:
             except Exception:
                 LOGGER.exception("记录地面无人值守启动恢复失败事件时出错：site=%s", self.site_id)
             LOGGER.exception("地面无人值守启动恢复失败：site=%s", self.site_id)
+        fatal_tick_error: Exception | None = None
         while not self._stop_event.is_set():
+            if fatal_tick_error is not None:
+                try:
+                    self._persist_fatal_tick_failure(fatal_tick_error)
+                except Exception:
+                    LOGGER.exception(
+                        "持久化无人值守调度失败收口状态时出错：site=%s",
+                        self.site_id,
+                    )
+                    self._wake_event.wait(self.tick_seconds)
+                    self._wake_event.clear()
+                    continue
+                fatal_tick_error = None
             try:
                 self._tick()
                 self._record_tick_recovery()
             except Exception as exc:
-                if not self._record_tick_failure(exc):
-                    self._wake_event.wait(self.tick_seconds)
-                    self._wake_event.clear()
-                    continue
-                run = self.repository.get_active_run()
-                self.repository.add_event(
-                    run_id=str((run or {}).get("run_id") or ""),
-                    event_type="supervisor_error",
-                    severity="error",
-                    title="无人值守调度周期失败",
-                    message=f"{exc.__class__.__name__}: {exc}",
-                )
-                if run:
-                    operation = self._ensure_stop_operation(
-                        run,
-                        archive=False,
-                        stop_trigger="FATAL_ERROR",
-                        stop_reason=(
-                            "Supervisor 调度周期失败："
-                            f"{exc.__class__.__name__}"
-                        ),
-                        requested_by="supervisor",
-                        previous_state=str(run.get("state") or ""),
-                        next_state="ERROR",
-                        run_state="ERROR",
-                        requested_action="fatal_error",
-                    )
-                    if self._operation_is_user_stop(operation):
-                        self.repository.update_run(
-                            str(run["run_id"]),
-                            state="STOPPING",
-                            error_code="GROUND_UNATTENDED_TICK_FAILED",
-                            error_message=str(exc),
-                        )
-                    else:
-                        self.repository.update_run(
-                            str(run["run_id"]),
-                            error_code="GROUND_UNATTENDED_TICK_FAILED",
-                            error_message=str(exc),
-                        )
+                if self._record_tick_failure(exc):
+                    fatal_tick_error = exc
             self._wake_event.wait(self.tick_seconds)
             self._wake_event.clear()
+
+    def _persist_fatal_tick_failure(self, exc: Exception) -> None:
+        run = self.repository.get_active_run()
+        if run:
+            operation = self._ensure_stop_operation(
+                run,
+                archive=False,
+                stop_trigger="FATAL_ERROR",
+                stop_reason=(
+                    "Supervisor 调度周期失败："
+                    f"{exc.__class__.__name__}"
+                ),
+                requested_by="supervisor",
+                previous_state=str(run.get("state") or ""),
+                next_state="ERROR",
+                run_state="ERROR",
+                requested_action="fatal_error",
+            )
+            if self._operation_is_user_stop(operation):
+                self.repository.update_run(
+                    str(run["run_id"]),
+                    state="STOPPING",
+                    error_code="GROUND_UNATTENDED_TICK_FAILED",
+                    error_message=str(exc),
+                )
+            else:
+                self.repository.update_run(
+                    str(run["run_id"]),
+                    error_code="GROUND_UNATTENDED_TICK_FAILED",
+                    error_message=str(exc),
+                )
+        self.repository.add_event(
+            run_id=str((run or {}).get("run_id") or ""),
+            event_type="supervisor_error",
+            severity="error",
+            title="无人值守调度周期失败",
+            message=f"{exc.__class__.__name__}: {exc}",
+        )
 
     def _record_tick_failure(self, exc: Exception) -> bool:
         now = time.monotonic()
