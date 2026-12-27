@@ -2,6 +2,9 @@
 
 import re
 import sqlite3
+import json
+from hashlib import sha256
+from math import isfinite
 
 from fastapi import FastAPI, HTTPException, Request, Response
 
@@ -9,6 +12,7 @@ from netconsole.backend.v2_product_runtime_ssh_drain import install_exact_switch
 from netconsole.core.v2_collection_scheduler import CollectionScheduler
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.backend.v2_product_switch_ports_approval import ProductSwitchPortOwner
+from netconsole.backend.v2_product_switch_port_history import read_exact_switch_port_history
 from netconsole.repositories.v2_persistent_switch_ports import read_switch_port_current
 
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -136,6 +140,7 @@ def install_persistent_switch_ports_route(
                     return candidate if isfinite(candidate) else None
                 rx,tx=power("rx_power"),power("tx_power")
                 rows.append({"task_id":exact["task_id"],"observed_at_ns":exact["observed_at_ns"],"captured_address":exact["captured_address"],
+                    "session_id":encode_id(item.session_id),
                     "role":exact["role"],"vendor":exact["vendor"],"rx_dbm":rx,"tx_dbm":tx,
                     "state":"OBSERVED" if rx is not None else "MISSING_PORT" if not matching else "AMBIGUOUS_PORT" if len(matching)>1 else "MISSING_RX",
                     "receipt_sha256":exact["receipt_sha256"]})
@@ -149,6 +154,92 @@ def install_persistent_switch_ports_route(
         return {"site_id":site_id,"launch_id":launch_id,"device_id":device_id,"address_id":address_id,"interface":interface,
                 "items":rows,"scanned_count":min(len(page),8),"evidence":"NATIVE_RAW_REPARSED_COMMITTED_FACTS",
                 "next_cursor":{"observed_at_ns":encode_id(last.observed_at_ns),"task_id":encode_id(last.task_id)} if last else None}
+
+    @app.get("/api/v2/integer/catalog/switch-port-inventory/optical-history/export")
+    def export_switch_optical_history_page(
+        request: Request, response: Response, site_id: str, requested_launch_id: str,
+        device_id: str, address_id: str, interface: str, from_ns: str, before_ns: str,
+        task_ids: str, session_ids: str, receipt_sha256s: str,
+    ) -> Response:
+        response.headers.update(_NO_STORE)
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        expected_keys = {
+            "site_id", "requested_launch_id", "device_id", "address_id", "interface",
+            "from_ns", "before_ns", "task_ids", "session_ids", "receipt_sha256s",
+        }
+        if (len(request.query_params.multi_items()) != len(expected_keys)
+                or {key for key, _ in request.query_params.multi_items()} != expected_keys
+                or request.headers.get("content-length") not in (None, "0") or "transfer-encoding" in request.headers):
+            raise HTTPException(400, "exact switch optical History export scope required", headers=_NO_STORE)
+        if site_id != str(site.site_id) or requested_launch_id != launch_id:
+            raise HTTPException(409, "persistent V2 switch optical History scope changed", headers=_NO_STORE)
+        if runtime is None or not site.active():
+            raise HTTPException(503, "native switch optical History unavailable", headers=_NO_STORE)
+        device, address, start, end = map(_id, (device_id, address_id, from_ns, before_ns))
+        task_values = task_ids.split(",")
+        session_values = session_ids.split(",")
+        receipt_values = receipt_sha256s.split(",")
+        from netconsole.utils.interface_normalize import normalize_interface_name
+        if (not 1 <= len(interface) <= 80 or not interface.strip()
+                or any(ord(char) < 32 or ord(char) == 127 for char in interface)
+                or not start < end or end - start > 31 * 86400 * 10**9
+                or not 1 <= len(task_values) <= 8 or len(session_values) != len(task_values)
+                or len(receipt_values) != len(task_values) or len(set(task_values)) != len(task_values)
+                or any(re.fullmatch(r"[a-f0-9]{64}", digest) is None for digest in receipt_values)):
+            raise HTTPException(400, "invalid switch optical History export selection", headers=_NO_STORE)
+        task_values_int = list(map(_id, task_values))
+        session_values_int = list(map(_id, session_values))
+        try:
+            rows = []
+            for task, session, receipt in zip(task_values_int, session_values_int, receipt_values, strict=True):
+                exact = read_exact_switch_port_history(runtime, task, session, receipt)
+                observed = int(exact["observed_at_ns"])
+                if ((exact["task_id"], exact["session_id"]) != (encode_id(task), encode_id(session))
+                        or (exact["device_id"], exact["address_id"]) != (encode_id(device), encode_id(address))
+                        or not start <= observed < end or exact["receipt_sha256"] != receipt):
+                    raise ValueError("switch optical History export evidence scope differs")
+                matching = [
+                    item for item in exact["items"]
+                    if normalize_interface_name(item["interface_name"]).casefold()
+                    == normalize_interface_name(interface).casefold()
+                ]
+                port = matching[0] if len(matching) == 1 else {}
+                def power(field: str) -> float | None:
+                    value = port.get(field)
+                    if value is None or re.fullmatch(r"[-+]?\d+(?:\.\d+)?", str(value)) is None:
+                        return None
+                    candidate = float(value)
+                    return candidate if isfinite(candidate) else None
+                rx, tx = power("rx_power"), power("tx_power")
+                state = ("OBSERVED" if rx is not None else "MISSING_PORT" if not matching
+                         else "AMBIGUOUS_PORT" if len(matching) > 1 else "MISSING_RX")
+                rows.append({
+                    "task_id": exact["task_id"], "session_id": encode_id(session),
+                    "observed_at_ns": exact["observed_at_ns"], "captured_address": exact["captured_address"],
+                    "role": exact["role"], "vendor": exact["vendor"], "interface": interface,
+                    "rx_dbm": rx, "tx_dbm": tx, "state": state,
+                    "receipt_sha256": receipt,
+                })
+            if not site.active():
+                raise ValueError("History lease ended")
+        except PermissionError:
+            raise HTTPException(403, "switch optical History export scope unavailable", headers=_NO_STORE) from None
+        except (OSError, ValueError, TypeError, RuntimeError, LookupError, sqlite3.DatabaseError):
+            raise HTTPException(503, "switch optical History Raw/Facts evidence unavailable", headers=_NO_STORE) from None
+        payload = json.dumps({
+            "model": "netconsole-v2-integer", "schema_version": 1,
+            "site_id": site_id, "launch_id": launch_id, "device_id": device_id, "address_id": address_id,
+            "interface": interface, "from_ns": from_ns, "before_ns": before_ns,
+            "evidence": "NATIVE_RAW_REPARSED_COMMITTED_FACTS", "items": rows,
+        }, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(payload) > 256 * 1024:
+            raise HTTPException(413, "switch optical History export exceeds the bounded page size", headers=_NO_STORE)
+        response.headers.update({
+            "Cache-Control": "no-store", "Content-Type": "application/json",
+            "Content-Length": str(len(payload)), "X-NetConsole-Switch-Optical-Page-SHA256": sha256(payload).hexdigest(),
+        })
+        return Response(content=payload, headers=response.headers)
 
     @app.post("/api/v2/integer/catalog/switch-port-inventory/collect/recover")
     def recover_switch_ports(

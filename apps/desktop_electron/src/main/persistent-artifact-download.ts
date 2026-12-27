@@ -6,6 +6,7 @@ const paths=new Set([
   '/api/v2/integer/catalog/rail-base-data/export',
   '/api/v2/integer/catalog/fit-ap-inventory/export',
   '/api/v2/integer/catalog/trackside-ap/export',
+  '/api/v2/integer/catalog/switch-port-inventory/optical-history/export',
   '/api/v2/integer/catalog/ac-fit-ap-resources/export',
   '/api/v2/integer/unattended/history/export',
   '/api/v2/integer/history-index/wmesh-event-export',

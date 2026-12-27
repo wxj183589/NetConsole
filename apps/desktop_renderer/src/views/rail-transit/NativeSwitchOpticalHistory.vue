@@ -2,10 +2,12 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { apiRequest } from '../../api/client'
 import { integerQuickPingIdText, type IntegerWireId } from '../../api/v2IntegerCatalog'
+import { downloadBackendResource } from '../../platform/runtime'
 
 const props=defineProps<{siteId:IntegerWireId;launchId:string;deviceId:IntegerWireId;addressId:IntegerWireId;interfaceName:string}>()
 interface Cursor {observed_at_ns:IntegerWireId;task_id:IntegerWireId}
 interface Point extends Cursor {
+  session_id:IntegerWireId
   captured_address:string;role:'PRIMARY'|'BACKUP';vendor:'H3C'|'ZTE';rx_dbm:number|null;tx_dbm:number|null
   state:'OBSERVED'|'MISSING_PORT'|'AMBIGUOUS_PORT'|'MISSING_RX';receipt_sha256:string
 }
@@ -20,9 +22,9 @@ function localTime(ms:number) {
 // datetime-local has minute precision; the backend uses an exclusive end.
 const endOfCurrentMinute=Math.floor(Date.now()/60000)*60000+60000
 const from=ref(localTime(endOfCurrentMinute-24*3600000)),before=ref(localTime(endOfCurrentMinute))
-const page=ref<Page>(),busy=ref(false),error=ref('')
+const page=ref<Page>(),busy=ref(false),exporting=ref(false),error=ref(''),exportNotice=ref('')
 let epoch=0,controller:AbortController|undefined
-function clear(){++epoch;controller?.abort();page.value=undefined;busy.value=false;error.value=''}
+function clear(){++epoch;controller?.abort();page.value=undefined;busy.value=false;exporting.value=false;error.value='';exportNotice.value=''}
 watch(()=>[props.siteId,props.launchId,props.deviceId,props.addressId,props.interfaceName,from.value,before.value],clear,{flush:'sync'})
 onBeforeUnmount(clear)
 const validId=(value:unknown)=>integerQuickPingIdText(value)!==null
@@ -51,7 +53,7 @@ async function load(next=false){
       return row&&validId(row.task_id)&&validId(row.observed_at_ns)&&BigInt(row.observed_at_ns)>=lower&&BigInt(row.observed_at_ns)<upper
     }
     for(const row of result.items){
-      if(!validCursor(row)||(last&&!later(row,last))||!/^[a-f0-9]{64}$/.test(row.receipt_sha256)||
+      if(!validCursor(row)||!validId(row.session_id)||(last&&!later(row,last))||!/^[a-f0-9]{64}$/.test(row.receipt_sha256)||
         typeof row.captured_address!=='string'||!row.captured_address||!['PRIMARY','BACKUP'].includes(row.role)||!['H3C','ZTE'].includes(row.vendor)||
         !['OBSERVED','MISSING_PORT','AMBIGUOUS_PORT','MISSING_RX'].includes(row.state)||
         (row.rx_dbm!==null&&(typeof row.rx_dbm!=='number'||!Number.isFinite(row.rx_dbm)))||
@@ -65,6 +67,31 @@ async function load(next=false){
     page.value=result
   }catch(cause){if(current===epoch&&!signal.aborted)error.value=cause instanceof Error?cause.message:'收光历史读取失败。'}
   finally{if(current===epoch)busy.value=false}
+}
+async function exportCurrentPage(){
+  const currentPage=page.value
+  if(!currentPage?.items.length||busy.value||exporting.value)return
+  const start=Date.parse(from.value),end=Date.parse(before.value)
+  if(!Number.isFinite(start)||!Number.isFinite(end)||start>=end)return
+  const current=epoch
+  exporting.value=true;exportNotice.value='';error.value=''
+  try{
+    const result=await downloadBackendResource({
+      apiPath:'/api/v2/integer/catalog/switch-port-inventory/optical-history/export',
+      query:{site_id:String(props.siteId),requested_launch_id:props.launchId,device_id:String(props.deviceId),address_id:String(props.addressId),
+        interface:props.interfaceName,from_ns:String(BigInt(start)*1000000n),before_ns:String(BigInt(end)*1000000n),
+        task_ids:currentPage.items.map(row=>String(row.task_id)).join(','),
+        session_ids:currentPage.items.map(row=>String(row.session_id)).join(','),
+        receipt_sha256s:currentPage.items.map(row=>row.receipt_sha256).join(',')},
+      suggestedName:'netconsole-v2-switch-optical-history-page.json',
+      filters:[{name:'JSON 文件',extensions:['json']}],
+    })
+    if(current!==epoch)return
+    if(result.status==='saved')exportNotice.value='当前页交换机光功率历史已保存。'
+    else if(result.status==='started')exportNotice.value='已请求下载当前页交换机光功率历史。'
+    else if(result.status==='failed')error.value=result.error||'当前页历史导出失败。'
+  }catch(cause){if(current===epoch)error.value=cause instanceof Error?cause.message:'当前页历史导出失败。'}
+  finally{if(current===epoch)exporting.value=false}
 }
 const labels={OBSERVED:'已核实',MISSING_PORT:'原观测无该接口',AMBIGUOUS_PORT:'原接口匹配不唯一',MISSING_RX:'原观测未报告收光'}
 function displayTime(ns:IntegerWireId){return new Date(Number(BigInt(ns)/1000000n)).toLocaleString()}
@@ -84,7 +111,9 @@ const plot=computed(()=>{
     <label>时间开始 <input v-model="from" aria-label="收光历史开始" type="datetime-local" /></label>
     <label>时间结束 <input v-model="before" aria-label="收光历史结束" type="datetime-local" /></label>
     <button :disabled="busy" @click="load()">{{ busy?'读取中…':'查询收光趋势' }}</button>
+      <button v-if="page?.items.length" :disabled="busy||exporting" data-testid="switch-optical-history-export" @click="exportCurrentPage">{{exporting?'导出中…':'导出当前页 JSON'}}</button>
     <p v-if="error" role="alert">{{ error }}</p>
+      <p v-if="exportNotice" role="status">{{ exportNotice }}</p>
     <template v-if="page">
       <p>本页核对 {{ page.scanned_count }} 项历史任务，显示 {{ page.items.length }} 项本机完整观测。失败、回传及未采到的数据不补零。</p>
       <svg v-if="plot.length" role="img" aria-label="本页实际收光数值散点（不插值）" viewBox="0 0 300 120" width="300" height="120">
@@ -96,7 +125,7 @@ const plot=computed(()=>{
           <td>{{ point.rx_dbm===null?'未知':point.rx_dbm }}</td><td>{{ point.tx_dbm===null?'未知':point.tx_dbm }}</td>
           <td>{{ labels[point.state] }}</td></tr></tbody></table>
       <p v-else>本页没有本机完整端口观测。</p>
-      <button :disabled="!page.next_cursor||busy" @click="load(true)">下一页</button>
+      <button :disabled="!page.next_cursor||busy" data-testid="switch-optical-history-next" @click="load(true)">下一页</button>
     </template>
   </section>
 </template>

@@ -201,7 +201,7 @@ export class BackendDownloadManager {
     )
     try {
       await assertSaveTargetUnchanged(finalPath, expectedTarget)
-      const exclusive=this.options.exclusivePublication||(route==='v2_fit_ap_inventory'||route==='v2_rail_base_data'||route==='v2_wireless_observations'||route==='v2_mesh_result_raw'||route==='v2_persisted_task_raw')
+      const exclusive=this.options.exclusivePublication||(route==='v2_fit_ap_inventory'||route==='v2_rail_base_data'||route==='v2_wireless_observations'||route==='v2_mesh_result_raw'||route==='v2_persisted_task_raw'||route==='v2_switch_optical_history_export')
       if(exclusive&&expectedTarget.kind!=='missing')
         throw new DownloadFailure('SAVE_TARGET_CHANGED','证据导出不覆盖已有文件，请选择新文件名。')
       const runtime = this.options.backend.getRuntimeInfo()
@@ -265,6 +265,13 @@ export class BackendDownloadManager {
         if(route==='v2_fit_ap_inventory' &&(!response.headers.has('content-length')||exactSize===undefined||exactSize>8*1024*1024
           ||response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!=='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'))
           throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','FIT-AP 工作簿长度或格式未核实。')
+        if(route==='v2_switch_optical_history_export'){
+          nativePayloadSha=response.headers.get('x-netconsole-switch-optical-page-sha256')??undefined
+          if(response.headers.get('cache-control')!=='no-store'||!response.headers.has('content-length')||exactSize===undefined||exactSize<1||exactSize>256*1024
+            ||!nativePayloadSha||!/^[a-f0-9]{64}$/.test(nativePayloadSha)
+            ||response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!=='application/json')
+            throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','交换机光功率历史导出长度、摘要或格式未核实。')
+        }
         if(route==='v2_wireless_observations'){
           nativePayloadSha=response.headers.get('x-netconsole-wireless-sha256')??undefined
           if(!response.headers.has('content-length')||exactSize===undefined||exactSize>2*1024*1024
@@ -293,7 +300,7 @@ export class BackendDownloadManager {
       this.logger('ARTIFACT_DOWNLOAD_STARTED', `route=${route} file=${basename(finalPath)}`)
       const downloaded = await streamResponseToFile(response.body, tempPath, exactSize, () => { tempCreated = true })
       validateDownloadedFile(downloaded, request)
-      if(nativePayloadSha&&downloaded.sha256!==nativePayloadSha)throw new DownloadFailure("FILE_INTEGRITY_MISMATCH",route==='v2_wireless_observations'?"无线观测文件摘要不符。":"Raw 原始数据摘要不符。")
+      if(nativePayloadSha&&downloaded.sha256!==nativePayloadSha)throw new DownloadFailure("FILE_INTEGRITY_MISMATCH",route==='v2_wireless_observations'?"无线观测文件摘要不符。":route==='v2_switch_optical_history_export'?"交换机光功率历史摘要不符。":"Raw 原始数据摘要不符。")
       this.logger('ARTIFACT_DOWNLOAD_VERIFIED', `route=${route} file=${basename(finalPath)} size=${downloaded.sizeBytes}`)
       await assertSaveTargetUnchanged(finalPath, expectedTarget)
       // A completed stream is no longer listening to the fetch abort signal.
@@ -580,6 +587,7 @@ function downloadRouteCategory(apiPath: string): string {
   if (apiPath === '/api/v2/integer/heartbeat/history') return 'v2_heartbeat_history_raw'
   if (/^\/api\/v2\/integer\/history-index\/(?:mr|ac)-mesh\/[1-9][0-9]{0,18}\/result\/raw$/.test(apiPath)) return 'v2_mesh_result_raw'
   if (apiPath === '/api/v2/integer/catalog/trackside-ap/export') return 'v2_trackside_ap'
+  if (apiPath === '/api/v2/integer/catalog/switch-port-inventory/optical-history/export') return 'v2_switch_optical_history_export'
   if (apiPath === '/api/v2/integer/catalog/fit-ap-inventory/export' || apiPath === '/api/v2/integer/catalog/ac-fit-ap-resources/export') return 'v2_fit_ap_inventory'
   if (apiPath === '/api/v2/integer/catalog/device-archive/export') return 'v2_device_archive'
   if (apiPath === '/api/v2/integer/local-diagnostic/wireless-export') return 'v2_wireless_observations'
