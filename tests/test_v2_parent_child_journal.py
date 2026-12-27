@@ -66,6 +66,33 @@ def test_parent_and_complete_children_are_persisted_idempotently(parent_site):
     assert [item.parent_task_id for item in read_unfinished_parent_journals_page(view)] == [parent.parent_task_id]
 
 
+def test_parent_journal_accepts_product_sized_complete_child_sets(parent_site):
+    integer_site, first_device_id, first_address_id = parent_site
+    targets = [(first_device_id, first_address_id)]
+    for index in range(256):
+        device_id = integer_site.register_device(f"SW-{index + 2}", kind="switch")
+        address_id = integer_site.register_management_address(
+            device_id, "PRIMARY", f"10.0.{index // 250}.{index % 250 + 1}",
+        )
+        targets.append((device_id, address_id))
+
+    scope = capture_frozen_static_scope(integer_site)
+    view = _ReadOnlySite(integer_site.directory, integer_site.site_id, Event())
+    children = [
+        ParentChildIdentity(kind, device_id, device_id, None, address_id, "PRIMARY")
+        for device_id, address_id in targets
+        for kind in ("SWITCH_PORT_INVENTORY", "SWITCH_LLDP")
+    ]
+    assert len(children) == 514
+
+    parent = create_parent_journal(
+        view, operation="FIT_AP_OPTICAL_PARENT", idempotency_key="f" * 32,
+        scope=scope, children=children, created_at_ns=300,
+    )
+
+    assert len(read_parent_children(view, parent.parent_task_id)) == 514
+
+
 def test_parent_idempotency_rejects_changed_child_set_and_cancel_is_cas(parent_site):
     integer_site, device_id, address_id = parent_site
     scope = capture_frozen_static_scope(integer_site)

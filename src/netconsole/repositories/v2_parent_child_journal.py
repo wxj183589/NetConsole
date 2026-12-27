@@ -37,6 +37,7 @@ _ROLES = frozenset({"PRIMARY", "BACKUP"})
 _CHILD_TERMINAL = frozenset({"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED"})
 _PARENT_TERMINAL = frozenset({"SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED"})
 _CHILD_OWNER_OPERATION_ALIASES = {"AC_RESOURCES": "AC_FIT_AP_RESOURCES"}
+MAX_PARENT_CHILDREN = 10_000
 _HASH_DOMAIN = b"netconsole-v2-parent-child-ref-v1:"
 _SCOPE_HASH_DOMAIN = b"netconsole-v2-frozen-static-scope-v1:"
 _JOURNAL_TABLES = (
@@ -269,7 +270,7 @@ def create_parent_journal(
         raise ValueError("parent operation or frozen scope site differs")
     if type(idempotency_key) is not str or not _HEX32.fullmatch(idempotency_key):
         raise ValueError("parent idempotency key must be lowercase hex32")
-    if type(children) not in (tuple, list) or not children or len(children) > 512:
+    if type(children) not in (tuple, list) or not children or len(children) > MAX_PARENT_CHILDREN:
         raise ValueError("complete bounded expected-child set required")
     identities = tuple(_identity(item) for item in children)
     frozen_targets = {int(target["device_id"]): target for target in json.loads(scope_json)["targets"]}
@@ -970,4 +971,4 @@ def read_parent_children(site: _ReadOnlySite, parent_task_id: int) -> tuple[Chil
     return tuple(result)
 
 
-__all__ = ["ChildAttempt", "ChildJournal", "ParentChildAdmission", "ParentChildIdentity", "ParentJournal", "admit_parent_child_attempt", "bind_child_attempt", "create_parent_journal", "finish_child_attempt", "finish_pending_child", "read_parent_children", "read_parent_journal", "read_unfinished_parent_journals_page", "request_parent_cancel", "resolve_child_drain"]
+__all__ = ["ChildAttempt", "ChildJournal", "MAX_PARENT_CHILDREN", "ParentChildAdmission", "ParentChildIdentity", "ParentJournal", "admit_parent_child_attempt", "bind_child_attempt", "create_parent_journal", "finish_child_attempt", "finish_pending_child", "read_parent_children", "read_parent_journal", "read_unfinished_parent_journals_page", "request_parent_cancel", "resolve_child_drain"]
