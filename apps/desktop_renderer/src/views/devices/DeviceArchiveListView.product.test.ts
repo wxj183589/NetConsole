@@ -225,6 +225,17 @@ it('exports only the visible applied native organization scope via a user-select
   wrapper.unmount()
 })
 
+it.each(['cancelled', 'started', 'failed'] as const)('does not report the standalone archive %s response as saved', async status => {
+  const wrapper = await render()
+  m.download.mockResolvedValue({ status })
+  await button(wrapper, '导出筛选范围 XLSX').trigger('click')
+  await flushPromises()
+  expect(wrapper.text()).not.toContain('已保存当前筛选范围的基础档案 XLSX')
+  if (status === 'failed') expect(wrapper.text()).toContain('档案 XLSX 导出失败')
+  else expect(wrapper.text()).not.toContain('档案 XLSX 导出失败')
+  wrapper.unmount()
+})
+
 it('shows only confirmed archive fields, updates exact current revision and independently rereads values', async () => {
   m.ready.mockResolvedValue({ ...scope, model:'netconsole-v2-integer', schema_version:1, profile:'persistent-readonly', status:'ready',device_archive_metadata_edit_enabled:true })
   const old={vendor:'H3C',model:null,serial:null,source:'USER_CONFIRMED',updated_at_ns:'1797990123456789012'}
