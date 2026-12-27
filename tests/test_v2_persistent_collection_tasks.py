@@ -1106,6 +1106,28 @@ def test_bounded_exact_tasks_snapshot_matches_individual_reads_without_filling_m
         read_collection_tasks(view,requested)
 
 
+@pytest.mark.parametrize("damage", ["terminal_state", "session_source", "partial_raw"])
+def test_bounded_tasks_snapshot_rejects_corrupt_terminal_and_session_evidence(collection_site, damage):
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    admission = admit_collection_task(
+        view, operation="SWITCH_LLDP", session_id=None, source_id=2, generation_id=3,
+        device_id=4, address_id=5, role="PRIMARY", admitted_at_ns=20,
+    )
+    transition_collection_task(view, admission, expected="ADMITTED", state="RUNNING")
+    finish_collection_task(view, admission, outcome="FAILED", error_code="fixture", observed_at_ns=21)
+
+    with closing(sqlite3.connect(collection_site.directory / "tasks.sqlite3")) as db, db:
+        if damage == "terminal_state":
+            db.execute("UPDATE tasks SET state='COMPLETED' WHERE task_id=?", (admission.task_id,))
+        elif damage == "session_source":
+            db.execute("UPDATE sessions SET source_id=99 WHERE session_id=?", (admission.session_id,))
+        else:
+            db.execute("UPDATE collection_admissions SET raw_file_id=? WHERE task_id=?", ("a" * 32, admission.task_id))
+
+    with pytest.raises(ValueError):
+        read_collection_tasks(view, (admission.task_id,))
+
+
 @pytest.mark.parametrize("column,value", [
     ("raw_receipt_sha256", "a" * 64),
     ("raw_file_id", "b" * 32),
