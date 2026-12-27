@@ -363,6 +363,39 @@ def test_single_optical_native_setup_finishes_without_raw_or_facts(ordinary, mon
         assert db.execute("SELECT count(*) FROM fit_ap_optical_current").fetchone() == (0,)
 
 
+def test_optical_owner_terminalizes_task_when_running_transition_fails(ordinary, monkeypatch):
+    f = ordinary
+    dispatch = "a" * 32
+    prepared = f.private({
+        "command": "prepare-runtime-collection", "operation": "fit-ap", "request_id": dispatch,
+        "site_id": str(f.site.site_id), "launch_id": f.launch,
+        "device_id": str(f.ap), "address_id": str(f.backup),
+    })
+    assert prepared["status"] == "prepared"
+    assert f.private({
+        "command": "provide-fit-ap-credential", "request_id": dispatch,
+        "scope": prepared["scope"], "port": 22, "username": "fixture", "password": "test-only-secret",
+    })["status"] == "accepted"
+    owner = f.coordinator._prepared[dispatch].owner
+    original_transition = fixed.transition_collection_task
+
+    def fail_running_transition(site, admission, *, expected, state):
+        if expected == "DISPATCH_CLAIMED" and state == "RUNNING":
+            raise RuntimeError("injected optical RUNNING transition failure")
+        return original_transition(site, admission, expected=expected, state=state)
+
+    monkeypatch.setattr(fixed, "transition_collection_task", fail_running_transition)
+    with pytest.raises(RuntimeError, match="injected optical RUNNING transition failure"):
+        owner.run(dispatch_id=dispatch)
+
+    task = f.coordinator.task_snapshot()["tasks"][0]
+    assert task["state"] == task["outcome"] == "FAILED"
+    with closing(f.site._open("history")) as db:
+        assert db.execute("SELECT outcome,raw_receipt_sha256,raw_locator FROM collection_history_index WHERE task_id=?",
+                          (int(task["task_id"]),)).fetchone() == ("FAILED", None, None)
+    assert owner.unattended_state == "ATTEMPTED"
+
+
 def test_ordinary_optical_failed_parse_retains_raw_without_masquerading_as_observed(ordinary):
     f = ordinary
     token = "c" * 32
