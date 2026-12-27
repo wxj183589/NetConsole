@@ -399,6 +399,40 @@ def test_independently_approved_get_is_exact_and_has_no_inferred_device_clock(na
     assert client.get(path,params=params,headers=headers).status_code==403
 
 
+def test_native_mr_session_metrics_require_verified_observed_raw_lineage(native_mr):
+    from netconsole.backend.v2_native_mr_session_metrics import read_native_mr_session_metric_facts
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
+    from netconsole.services.online_mr.v2_native_session_metrics import project_native_mr_session_metric_facts
+
+    site, slot, raw, _receipt, _events, confirm = native_mr
+    approval = confirm()
+    assert mesh.project_mr_mesh(approval) == 2
+
+    with mesh._reserve_persistent_v2_collector(
+        slot.reservation, approved_static_file_id=slot.static_file_id, approved_tasks_file_id=slot.tasks_file_id,
+    ) as reopened, mesh.pin_persistent_windows_root(slot.reservation.enrollment.root) as root:
+        item = read_collection_history_task(reopened, slot.task_id)
+        facts = read_native_mr_session_metric_facts(reopened, root, (item,))
+
+    assert [fact.metric_value for fact in facts] == [51, 30]
+    assert all(fact.metric_name == "reported_rssi" and fact.unit == "device-reported" for fact in facts)
+    assert [(fact.task_id, fact.session_id, fact.ordinal) for fact in facts] == [(11, 12, 1), (11, 12, 2)]
+    assert all(fact.raw_receipt_sha256 == approval.receipt_sha256 for fact in facts)
+    assert facts[0].interface == "WLAN-MeshLink694" and facts[1].link_state == "Standby(a)"
+
+    with pytest.raises(ValueError, match="verified observed"):
+        project_native_mr_session_metric_facts(replace(item, outcome="RAW_ONLY"), {})
+    with pytest.raises(ValueError, match="verified MR command lineage"):
+        project_native_mr_session_metric_facts(item, {"raw_receipt_sha256": "0" * 64})
+
+    raw.write_bytes(_RESPONSE + b"changed")
+    with mesh._reserve_persistent_v2_collector(
+        slot.reservation, approved_static_file_id=slot.static_file_id, approved_tasks_file_id=slot.tasks_file_id,
+    ) as reopened, mesh.pin_persistent_windows_root(slot.reservation.enrollment.root) as root:
+        with pytest.raises(ValueError, match="Raw payload differs from its receipt"):
+            read_native_mr_session_metric_facts(reopened, root, (item,))
+
+
 def test_optional_history_capability_does_not_rebuild_existing_sites(tmp_path):
     import sqlite3
     existing=tmp_path/"10"
