@@ -30,6 +30,9 @@ class TracksideOpticalParentState(StrEnum):
     CANCELLED = "CANCELLED"
 
 
+_SETTLED_CHILD_OUTCOMES = frozenset({"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED"})
+
+
 def _canonical_id(value: object, field_name: str) -> str:
     if (
         type(value) is not str
@@ -417,6 +420,8 @@ class TracksideOpticalParentService:
                     expected_revision=current.revision, outcome="CANCELLED",
                 )
             return
+        if child.state in _SETTLED_CHILD_OUTCOMES:
+            return
         adapter = self._adapters[TracksideOpticalChildKind(child.identity.child_kind)]
         attempt = child.latest_attempt
         drained = adapter.cancel_parent_child(attempt.owner_task_id, attempt.owner_session_id)
@@ -472,6 +477,8 @@ class TracksideOpticalParentService:
                     site, parent_task_id, child.child_ref,
                     expected_revision=current.revision, outcome="FAILED",
                 )
+            return current
+        if child.state in _SETTLED_CHILD_OUTCOMES:
             return current
         adapter = self._adapters[TracksideOpticalChildKind(child.identity.child_kind)]
         attempt = child.latest_attempt
