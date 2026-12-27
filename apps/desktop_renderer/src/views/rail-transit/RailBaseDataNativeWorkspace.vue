@@ -2,7 +2,7 @@
 import { ref,shallowRef,onMounted,onBeforeUnmount,computed } from 'vue'
 import { getRuntimeConfig,onPlatformRuntimeStatusChanged,downloadBackendResource } from '../../platform/runtime'
 import { getIntegerRuntimeReady,type IntegerRuntimeReady } from '../../api/v2IntegerCatalog'
-import { getRailBaseData,addRailVehicle,editRailVehicle,type RailBaseData } from '../../api/v2RailBaseData'
+import { getRailBaseData,addRailVehicle,editRailVehicle,addVehicleMrAssignment,closeVehicleMrAssignment,type RailBaseData } from '../../api/v2RailBaseData'
 import { renameIntegerCatalogOrganization,retireUnusedIntegerCatalogOrganization } from '../../api/v2OrganizationInventory'
 import { registerRailSegment,updateRailSegmentDirection } from '../../api/v2RailPlacement'
 import type { RailPlacementScope } from '../../api/v2RailPlacement'
@@ -14,6 +14,8 @@ const {confirm}=useConfirm()
 const scope=shallowRef<RailPlacementScope>(),data=shallowRef<RailBaseData>()
 const error=ref(''),notice=ref(''),busy=ref(false),editable=ref(false),editAllowed=ref(false),fleetCode=ref(''),home=ref('')
 const segmentAllowed=ref(false)
+const assignmentAllowed=ref(false),assignmentVehicle=ref(''),assignmentAddress=ref(''),assignmentFrom=ref('')
+const endingAssignment=shallowRef<RailBaseData['vehicle_assignments'][number]>(),assignmentUntil=ref('')
 const organizationRenameAllowed=ref(false),organizationRetireAllowed=ref(false)
 const editing=shallowRef<RailBaseData['vehicles'][number]>()
 const editingOrg=shallowRef<RailBaseData['stations'][number]|RailBaseData['homes'][number]>()
@@ -25,15 +27,16 @@ const exportBusy=ref(false);const exportStatus=ref('')
 let request:AbortController|undefined
 let authorizationRequest:AbortController|undefined
 let unsubscribe:(()=>void)|undefined
-function clear(){request?.abort();authorizationRequest?.abort();scope.value=undefined;data.value=undefined;applyCapabilities();editing.value=undefined;editingOrg.value=undefined;editingSegment.value=undefined;busy.value=false;notice.value='';exportStatus.value='';exportBusy.value=false;fleetCode.value='';home.value='';organizationName.value='';segmentFrom.value='';segmentTo.value='';segmentDirection.value='UP';replacementDirection.value='UP'}
+function clear(){request?.abort();authorizationRequest?.abort();scope.value=undefined;data.value=undefined;applyCapabilities();editing.value=undefined;editingOrg.value=undefined;editingSegment.value=undefined;endingAssignment.value=undefined;assignmentUntil.value='';busy.value=false;notice.value='';exportStatus.value='';exportBusy.value=false;fleetCode.value='';home.value='';organizationName.value='';segmentFrom.value='';segmentTo.value='';segmentDirection.value='UP';replacementDirection.value='UP';assignmentVehicle.value='';assignmentAddress.value='';assignmentFrom.value=''}
 function matches(s:RailPlacementScope){const r=getRuntimeConfig().integerPersistentReadOnly;return r?.siteId===s.siteId&&r.launchId===s.launchId}
 function applyCapabilities(ready?:IntegerRuntimeReady){
   editable.value=ready?.rail_vehicle_create_enabled===true;editAllowed.value=ready?.rail_vehicle_edit_enabled===true
   segmentAllowed.value=ready?.rail_placement_edit_enabled===true
+  assignmentAllowed.value=ready?.rail_vehicle_assignment_write_enabled===true
   organizationRenameAllowed.value=ready?.organization_rename_enabled===true
   organizationRetireAllowed.value=ready?.organization_retire_unused_enabled===true
 }
-type ConfirmedAction='organization_rename_enabled'|'organization_retire_unused_enabled'|'rail_vehicle_create_enabled'|'rail_vehicle_edit_enabled'|'rail_placement_edit_enabled'
+type ConfirmedAction='organization_rename_enabled'|'organization_retire_unused_enabled'|'rail_vehicle_create_enabled'|'rail_vehicle_edit_enabled'|'rail_placement_edit_enabled'|'rail_vehicle_assignment_write_enabled'
 async function recheckAuthorization(current:RailPlacementScope,action:ConfirmedAction){
   const controller=authorizationRequest=new AbortController()
   const active=()=>!controller.signal.aborted&&scope.value===current&&matches(current)
@@ -51,7 +54,7 @@ async function recheckAuthorization(current:RailPlacementScope,action:ConfirmedA
   }finally{if(authorizationRequest===controller)authorizationRequest=undefined}
 }
 function verify(s:RailPlacementScope,d:RailBaseData){
-  if(identity(d.site_id)!==s.siteId||d.launch_id!==s.launchId||![d.stations,d.segments,d.homes,d.vehicles].every(Array.isArray))throw Error('基础资料范围未核实')
+  if(identity(d.site_id)!==s.siteId||d.launch_id!==s.launchId||![d.stations,d.segments,d.homes,d.vehicles,d.vehicle_assignments,d.mr_addresses].every(Array.isArray)||typeof d.vehicle_assignment_schema_enabled!=='boolean')throw Error('基础资料范围未核实')
 }
 async function load(){
   clear();error.value=''
@@ -82,6 +85,7 @@ const selectedStations=computed(()=>{
   return from&&to&&from.id!==to.id?{from,to}:undefined
 })
 const vehicleColumns:NcTableColumn<RailBaseData['vehicles'][number]>[]=[{key:'fleet_code',label:'列车/车辆编号',valueType:'text'},{key:'home_name',label:'所属车辆段/停车场',valueType:'text',displayValue:r=>homesById.value.get(identity(r.home_org_id))?.label??r.home_name??'未确认'},{key:'actions',label:'操作',valueType:'actions'}]
+const vehicleAssignmentColumns:NcTableColumn<RailBaseData['vehicle_assignments'][number]>[]=[{key:'fleet_code',label:'车辆编号',valueType:'text'},{key:'device_name',label:'MR',valueType:'text'},{key:'address',label:'管理地址',valueType:'text'},{key:'role',label:'地址角色',valueType:'text'},{key:'effective_from',label:'生效时间',valueType:'text'},{key:'effective_until',label:'失效时间',valueType:'text',displayValue:row=>row.effective_until??'当前有效'},{key:'actions',label:'操作',valueType:'actions'}]
 const stationColumns:NcTableColumn<RailBaseData['stations'][number]>[]=[{key:'name',label:'已登记车站',valueType:'text'},{key:'actions',label:'操作',valueType:'actions'}]
 const homeColumns:NcTableColumn<RailBaseData['homes'][number]>[]=[{key:'name',label:'名称',valueType:'text'},{key:'kind',label:'类型',valueType:'text'},{key:'actions',label:'操作',valueType:'actions'}]
 const segmentColumns:NcTableColumn<RailBaseData['segments'][number]>[]=[{key:'from_station',label:'起点站',valueType:'text'},{key:'to_station',label:'终点站',valueType:'text'},{key:'direction',label:'登记方向',valueType:'text'},{key:'actions',label:'操作',valueType:'actions'}]
@@ -144,6 +148,39 @@ async function addSegment(){
       throw Error('区间登记未核实，请刷新后确认')
     }
     data.value=refreshed;segmentFrom.value='';segmentTo.value='';notice.value=`区间 ${segment.segment_id} 已登记并重新读取`
+  }catch(cause){if(scope.value===current&&matches(current))error.value=String(cause)}
+  finally{if(scope.value===current)busy.value=false}
+}
+async function addVehicleAssignment(){
+  const current=scope.value,vehicleId=assignmentVehicle.value,addressId=assignmentAddress.value,effectiveFrom=assignmentFrom.value
+  const target=data.value?.mr_addresses.find(row=>identity(row.address_id)===addressId)
+  if(!current||!matches(current)||!assignmentAllowed.value||busy.value||!vehicleId||!target||!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(effectiveFrom))return
+  busy.value=true;error.value='';notice.value=''
+  try{
+    if(!await confirm({type:'WARNING',title:'确认车辆 MR 地址关联',message:`将车辆 ${data.value?.vehicles.find(row=>identity(row.vehicle_id)===vehicleId)?.fleet_code??vehicleId} 与 MR ${target.device_name} ${target.address} (${target.role}) 从 ${effectiveFrom} 起建立有效关联。`,confirmText:'确认关联'}))return
+    if(scope.value!==current||!matches(current)||!await recheckAuthorization(current,'rail_vehicle_assignment_write_enabled'))return
+    const refreshed=await addVehicleMrAssignment(current,{vehicle_id:vehicleId,device_id:identity(target.device_id),address_id:addressId,role:target.role,effective_from:effectiveFrom})
+    if(scope.value!==current||!matches(current))return
+    verify(current,refreshed)
+    if(!refreshed.vehicle_assignments.some(row=>identity(row.assignment_id)===identity(refreshed.assignment_id)))throw Error('车辆 MR 地址关联写入结果未核实，请刷新确认。')
+    data.value=refreshed;notice.value='车辆 MR 地址关联已保存并重新读取';assignmentVehicle.value='';assignmentAddress.value='';assignmentFrom.value=''
+  }catch(cause){if(scope.value===current&&matches(current))error.value=String(cause)}
+  finally{if(scope.value===current)busy.value=false}
+}
+function beginEndVehicleAssignment(row:RailBaseData['vehicle_assignments'][number]){if(!assignmentAllowed.value||busy.value)return;endingAssignment.value=row;assignmentUntil.value=row.effective_until??''}
+async function endVehicleAssignment(){
+  const current=scope.value,row=endingAssignment.value,effectiveUntil=assignmentUntil.value
+  if(!current||!matches(current)||!assignmentAllowed.value||busy.value||!row||!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(effectiveUntil))return
+  busy.value=true;error.value='';notice.value=''
+  try{
+    if(!await confirm({type:'WARNING',title:'确认修订车辆 MR 地址关联',message:`将车辆 ${row.fleet_code} 与 MR ${row.device_name} 的关联失效时间设为 ${effectiveUntil}，保留既有历史记录。`,confirmText:'确认保存'}))return
+    if(scope.value!==current||!matches(current)||endingAssignment.value!==row||!await recheckAuthorization(current,'rail_vehicle_assignment_write_enabled'))return
+    const refreshed=await closeVehicleMrAssignment(current,identity(row.assignment_id),row.effective_until,effectiveUntil)
+    if(scope.value!==current||!matches(current))return
+    verify(current,refreshed)
+    const closed=refreshed.vehicle_assignments.find(item=>identity(item.assignment_id)===identity(row.assignment_id))
+    if(closed?.effective_until!==effectiveUntil)throw Error('车辆 MR 地址关联失效时间未核实，请刷新确认。')
+    data.value=refreshed;endingAssignment.value=undefined;assignmentUntil.value='';notice.value='车辆 MR 地址关联失效时间已保存并重新读取'
   }catch(cause){if(scope.value===current&&matches(current))error.value=String(cause)}
   finally{if(scope.value===current)busy.value=false}
 }
@@ -246,6 +283,16 @@ onBeforeUnmount(()=>{unsubscribe?.();clear()})
           <NcDataTable table-id="rail-base-native-stations" route-key="/rail-transit/base-data" :data="data.stations" :columns="stationColumns"><template #cell-actions="{row}"><el-button v-if="organizationRenameAllowed" :disabled="busy" link @click="beginOrganizationEdit(row)">修改名称</el-button><el-button v-if="organizationRetireAllowed" :disabled="busy" link type="danger" @click="retireOrganization(row)">安全退役</el-button></template></NcDataTable>
           <NcDataTable table-id="rail-base-native-segments" route-key="/rail-transit/base-data" :data="data.segments" :columns="segmentColumns"><template #cell-actions="{row}"><el-button v-if="segmentAllowed" :disabled="busy" link @click="beginSegmentEdit(row)">修改方向</el-button></template></NcDataTable>
           <RouterLink :to="{name:'rail-transit-ap-design'}">维护方向区间与AP工程关联</RouterLink>
+        </el-tab-pane>
+        <el-tab-pane label="车辆 MR 地址关联">
+          <div v-if="assignmentAllowed && data.vehicle_assignment_schema_enabled && data.vehicles.length && data.mr_addresses.length" class="vehicle-editor">
+            <el-select v-model="assignmentVehicle" data-testid="assignment-vehicle" :disabled="busy" placeholder="选择车辆"><el-option v-for="row in data.vehicles" :key="row.vehicle_id" :label="row.fleet_code" :value="identity(row.vehicle_id)" /></el-select>
+            <el-select v-model="assignmentAddress" data-testid="assignment-address" :disabled="busy" placeholder="选择 MR 地址"><el-option v-for="row in data.mr_addresses" :key="row.address_id" :label="`${row.device_name} / ${row.address} / ${row.role}`" :value="identity(row.address_id)" /></el-select>
+            <label>生效时间 (UTC)<el-input v-model="assignmentFrom" data-testid="assignment-from" placeholder="2026-12-21T00:00:00.000Z" :disabled="busy" /></label>
+            <el-button type="primary" data-testid="assignment-save" :disabled="busy||!assignmentVehicle||!assignmentAddress||!assignmentFrom" @click="addVehicleAssignment">登记关联</el-button>
+          </div>
+          <NcDataTable table-id="rail-base-native-vehicle-assignments" route-key="/rail-transit/base-data" :data="data.vehicle_assignments" :columns="vehicleAssignmentColumns"><template #cell-actions="{row}"><el-button v-if="assignmentAllowed" :disabled="busy" @click="beginEndVehicleAssignment(row)">修订失效时间</el-button></template></NcDataTable>
+          <el-dialog :model-value="Boolean(endingAssignment)" title="设定关联失效时间" width="min(420px, 92vw)" :close-on-click-modal="!busy" :close-on-press-escape="!busy" :show-close="!busy" @close="endingAssignment=undefined"><label>失效时间 (UTC)<el-input v-model="assignmentUntil" data-testid="assignment-until" placeholder="2026-12-22T00:00:00.000Z" :disabled="busy" /></label><template #footer><el-button :disabled="busy" @click="endingAssignment=undefined">取消</el-button><el-button type="primary" data-testid="assignment-end-save" :disabled="busy||!assignmentUntil" @click="endVehicleAssignment">保存失效时间</el-button></template></el-dialog>
         </el-tab-pane>
       </el-tabs>
     </template>

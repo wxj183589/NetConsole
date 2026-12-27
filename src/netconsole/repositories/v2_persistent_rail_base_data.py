@@ -38,6 +38,74 @@ def read_vehicle_device_address_assignments(
         "role": row[4], "effective_from": row[5], "effective_until": row[6],
     } for row in rows)
 
+def add_vehicle_device_address_assignment(site, *, vehicle_id: int, device_id: int, address_id: int, role: str, effective_from: str) -> int:
+    from netconsole.core.v2_integer_identity import require_id
+    from netconsole.repositories.v2_integer_foundation import _verify_vehicle_assignment_schema
+    vehicle_id, device_id, address_id = require_id(vehicle_id), require_id(device_id), require_id(address_id)
+    if type(role) is not str or role not in ("PRIMARY", "BACKUP"):
+        raise ValueError("exact MR address role required")
+    from datetime import datetime
+    if type(effective_from) is not str or len(effective_from) != 24 or not effective_from.endswith("Z"):
+        raise ValueError("vehicle assignment start must be canonical UTC milliseconds")
+    try:
+        if datetime.fromisoformat(effective_from[:-1] + "+00:00").isoformat(timespec="milliseconds") != effective_from[:-1] + "+00:00":
+            raise ValueError
+    except ValueError as exc:
+        raise ValueError("vehicle assignment start must be canonical UTC milliseconds") from exc
+    with closing(site._open("static", writable=True)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        present = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='vehicle_device_address_assignments'").fetchone()
+        if present is None:
+            raise ValueError("vehicle MR assignments are unavailable in this Static schema")
+        _verify_vehicle_assignment_schema(db)
+        target = db.execute("""SELECT d.kind,m.device_id,m.role FROM devices d
+            JOIN management_addresses m ON m.device_id=d.device_id WHERE d.device_id=? AND m.address_id=?""", (device_id, address_id)).fetchone()
+        if target != ("mr", device_id, role) or db.execute("SELECT 1 FROM vehicles WHERE vehicle_id=?", (vehicle_id,)).fetchone() is None:
+            raise ValueError("vehicle assignment requires exact registered vehicle and MR address identity")
+        if db.execute("""SELECT 1 FROM vehicle_device_address_assignments
+            WHERE device_id=? AND address_id=? AND role=?
+              AND (effective_until IS NULL OR effective_until>?) LIMIT 1""",
+            (device_id, address_id, role, effective_from)).fetchone():
+            raise BatchScopeChanged("MR address already has an assignment at this effective time")
+        cursor = db.execute("""INSERT INTO vehicle_device_address_assignments
+            (vehicle_id,device_id,address_id,role,effective_from,effective_until) VALUES (?,?,?,?,?,NULL)""",
+            (vehicle_id, device_id, address_id, role, effective_from))
+        return cursor.lastrowid
+
+def close_vehicle_device_address_assignment(site, *, assignment_id: int, expected_effective_until: str | None, effective_until: str) -> None:
+    from datetime import datetime
+    from netconsole.core.v2_integer_identity import require_id
+    from netconsole.repositories.v2_integer_foundation import _verify_vehicle_assignment_schema
+    assignment_id = require_id(assignment_id)
+    def timestamp(value):
+        if type(value) is not str or len(value) != 24 or not value.endswith("Z"):
+            raise ValueError("vehicle assignment end must be canonical UTC milliseconds")
+        try:
+            if datetime.fromisoformat(value[:-1] + "+00:00").isoformat(timespec="milliseconds") != value[:-1] + "+00:00":
+                raise ValueError
+        except ValueError as exc:
+            raise ValueError("vehicle assignment end must be canonical UTC milliseconds") from exc
+        return value
+    effective_until = timestamp(effective_until)
+    if expected_effective_until is not None:
+        expected_effective_until = timestamp(expected_effective_until)
+    with closing(site._open("static", writable=True)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        _verify_vehicle_assignment_schema(db)
+        current = db.execute("SELECT device_id,address_id,role,effective_from,effective_until FROM vehicle_device_address_assignments WHERE assignment_id=?", (assignment_id,)).fetchone()
+        if current is None or current[4] != expected_effective_until:
+            raise BatchScopeChanged("vehicle assignment changed; refresh")
+        device_id,address_id,role,effective_from,_ = current
+        if effective_until <= effective_from:
+            raise ValueError("vehicle assignment interval must be non-empty")
+        if db.execute("""SELECT 1 FROM vehicle_device_address_assignments
+            WHERE assignment_id<>? AND device_id=? AND address_id=? AND role=?
+              AND effective_from < ? AND (effective_until IS NULL OR effective_until > ?) LIMIT 1""",
+            (assignment_id,device_id,address_id,role,effective_until,effective_from)).fetchone():
+            raise BatchScopeChanged("MR address assignment interval conflicts with another vehicle")
+        if db.execute("UPDATE vehicle_device_address_assignments SET effective_until=? WHERE assignment_id=? AND effective_until IS ?", (effective_until,assignment_id,expected_effective_until)).rowcount != 1:
+            raise BatchScopeChanged("vehicle assignment changed before update")
+
 def read_rail_base_data(site):
     with closing(site._open("static")) as db:
         db.execute("PRAGMA query_only=ON");db.execute("BEGIN")
@@ -48,7 +116,19 @@ def read_rail_base_data(site):
         profile=db.execute("SELECT display_name FROM site_profile WHERE site_id=?",(site.site_id,)).fetchone()
         segments=db.execute("SELECT segment_id,from_org_id,to_org_id,direction FROM rail_segments ORDER BY segment_id LIMIT ?",(_MAX+1,)).fetchall()
         vehicles=db.execute("SELECT vehicle_id,fleet_code,home_org_id FROM vehicles ORDER BY vehicle_id LIMIT ?",(_MAX+1,)).fetchall()
-        if max(map(len,(homes,stations,segments,vehicles)))>_MAX:raise ValueError("rail base-data workspace limit exceeded")
+        mr_addresses=db.execute("SELECT d.device_id,d.name,a.address_id,a.address,a.role FROM devices d JOIN management_addresses a ON a.device_id=d.device_id WHERE d.kind='mr' AND d.retired=0 ORDER BY d.device_id,a.address_id LIMIT ?",(_MAX+1,)).fetchall()
+        assignment_table=db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='vehicle_device_address_assignments'").fetchone() is not None
+        assignments=[]
+        if assignment_table:
+            from netconsole.repositories.v2_integer_foundation import _verify_vehicle_assignment_schema
+            _verify_vehicle_assignment_schema(db)
+            assignments=db.execute("""SELECT a.assignment_id,a.vehicle_id,v.fleet_code,a.device_id,d.name,a.address_id,m.address,a.role,a.effective_from,a.effective_until
+                FROM vehicle_device_address_assignments a
+                JOIN vehicles v ON v.vehicle_id=a.vehicle_id
+                JOIN devices d ON d.device_id=a.device_id AND d.kind='mr'
+                JOIN management_addresses m ON m.address_id=a.address_id AND m.device_id=a.device_id AND m.role=a.role
+                ORDER BY a.assignment_id LIMIT ?""",(_MAX+1,)).fetchall()
+        if max(map(len,(homes,stations,segments,vehicles,assignments,mr_addresses)))>_MAX:raise ValueError("rail base-data workspace limit exceeded")
         ids=_active_station_ids(db,tuple(r[0] for r in homes+stations))
         homes=[r for r in homes if r[0] in ids];stations=[r for r in stations if r[0] in ids]
         names={r[0]:r[1] for r in stations};home_names={r[0]:r[1] for r in homes}
@@ -57,7 +137,10 @@ def read_rail_base_data(site):
     return {"site_name":None if profile is None else profile[0],"stations":[{"org_id":encode_id(i),"name":n,"parent_org_id":None if p is None else encode_id(p),"parent_name":pname} for i,n,p,pname in stations],
         "segments":[{"segment_id":encode_id(i),"from_org_id":encode_id(a),"to_org_id":encode_id(b),"from_station":names[a],"from_parent":parent_names[a],"to_station":names[b],"to_parent":parent_names[b],"direction":d} for i,a,b,d in segments],
         "homes":[{"org_id":encode_id(i),"name":n,"kind":k,"parent_org_id":None if p is None else encode_id(p),"parent_name":pname} for i,n,k,p,pname in homes],
-        "vehicles":[{"vehicle_id":encode_id(i),"fleet_code":code,"home_org_id":None if h is None else encode_id(h),"home_name":home_names.get(h)} for i,code,h in vehicles]}
+        "vehicles":[{"vehicle_id":encode_id(i),"fleet_code":code,"home_org_id":None if h is None else encode_id(h),"home_name":home_names.get(h)} for i,code,h in vehicles],
+        "vehicle_assignment_schema_enabled":assignment_table,
+        "vehicle_assignments":[{"assignment_id":encode_id(i),"vehicle_id":encode_id(vehicle_id),"fleet_code":fleet_code,"device_id":encode_id(device_id),"device_name":device_name,"address_id":encode_id(address_id),"address":address,"role":role,"effective_from":effective_from,"effective_until":effective_until} for i,vehicle_id,fleet_code,device_id,device_name,address_id,address,role,effective_from,effective_until in assignments],
+        "mr_addresses":[{"device_id":encode_id(device_id),"device_name":device_name,"address_id":encode_id(address_id),"address":address,"role":role} for device_id,device_name,address_id,address,role in mr_addresses]}
 
 def add_registered_vehicle(site,fleet_code,home):
     code=_name(fleet_code)

@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 from test_v2_runtime_metadata_write import admitted  # noqa: F401
 
 from netconsole.backend import v2_persistent_catalog as catalog
+from netconsole.repositories.v2_integer_foundation import _create_vehicle_assignment_schema
 
 
 def test_vehicle_base_data_explicit_home_and_cold_read(admitted):  # noqa: F811
@@ -70,6 +71,44 @@ def test_vehicle_base_data_explicit_home_and_cold_read(admitted):  # noqa: F811
     with restarted.hold_site() as (s,_,__), closing(s._open("static")) as db:
         assert db.execute("SELECT vehicle_id,fleet_code,home_org_id FROM vehicles ORDER BY vehicle_id").fetchall()[0]==(identity,"Train-A-corrected",None)
     assert all(p.read_bytes()==raw for p,raw in other.items())
+
+def test_vehicle_mr_assignment_has_native_authorized_write_and_readback(admitted):  # noqa: F811
+    owner=admitted.owner
+    def prepare(site):
+        vehicle=site.register_vehicle("Train-MR")
+        device=site.register_device("MR-Train",kind="mr")
+        with closing(site._open("static",writable=True)) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            _create_vehicle_assignment_schema(db)
+            address=db.execute("INSERT INTO management_addresses(device_id,role,address) VALUES (?,?,?)",(device,"PRIMARY","192.0.2.77")).lastrowid
+        return vehicle,device,address
+    with owner.metadata_writer().open(runtime=owner) as writer:
+        vehicle,device,address=writer.mutate(prepare)
+    path="/api/v2/integer/catalog/rail-base-data/vehicle-assignments"
+    scope={"site_id":"8","requested_launch_id":owner.launch_id};headers={"x-netconsole-session":"a"*32}
+    payload={"vehicle_id":str(vehicle),"device_id":str(device),"address_id":str(address),"role":"PRIMARY","effective_from":"2026-12-21T00:00:00.000Z"}
+    with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app,TestClient(app) as client:
+        initial=client.get("/api/v2/integer/catalog/rail-base-data",params=scope,headers=headers)
+        assert initial.status_code==200,initial.text
+        assert initial.json()["mr_addresses"]==[{"device_id":device,"device_name":"MR-Train","address_id":address,"address":"192.0.2.77","role":"PRIMARY"}]
+        saved=client.post(path,params=scope,headers=headers,json=payload)
+        assert saved.status_code==200,saved.text
+        assignment=saved.json()["vehicle_assignments"][0]
+        assert assignment=={"assignment_id":saved.json()["assignment_id"],"vehicle_id":vehicle,"fleet_code":"Train-MR",
+            "device_id":device,"device_name":"MR-Train","address_id":address,"address":"192.0.2.77","role":"PRIMARY",
+            "effective_from":payload["effective_from"],"effective_until":None}
+        overlapping=client.post(path,params=scope,headers=headers,json=payload|{"effective_from":"2026-12-22T00:00:00.000Z"})
+        assert overlapping.status_code==409
+        closed=client.put(path+"/"+str(saved.json()["assignment_id"]),params=scope,headers=headers,
+                          json={"expected_effective_until":None,"effective_until":"2026-12-21T12:00:00.000Z"})
+        assert closed.status_code==200,closed.text
+        assert closed.json()["vehicle_assignments"][0]["effective_until"]=="2026-12-21T12:00:00.000Z"
+        revised=client.put(path+"/"+str(saved.json()["assignment_id"]),params=scope,headers=headers,
+                           json={"expected_effective_until":"2026-12-21T12:00:00.000Z","effective_until":"2026-12-21T10:00:00.000Z"})
+        assert revised.status_code==200,revised.text
+        assert revised.json()["vehicle_assignments"][0]["effective_until"]=="2026-12-21T10:00:00.000Z"
+        next_period=client.post(path,params=scope,headers=headers,json=payload|{"effective_from":"2026-12-21T12:00:00.000Z"})
+        assert next_period.status_code==200,next_period.text
 
 
 def test_vehicle_can_switch_between_same_named_homes_by_integer_identity(admitted):  # noqa: F811
