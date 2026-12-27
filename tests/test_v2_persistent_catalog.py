@@ -2188,6 +2188,11 @@ def test_native_device_archive_csv_exports_exact_filtered_scope_without_credenti
     station = site.register_organization("Station", "station", line)
     depot = site.register_organization("Outside", "depot")
     first = site.register_device("=unsafe", kind="switch", org_id=station)
+    from netconsole.repositories.v2_persistent_device_engineering import (
+        write_device_engineering,
+    )
+    write_device_engineering(site, first, fields={"project_phase": "phase_2", "debugging_status": "included",
+        "work_scope_status": "excluded"}, expected_updated_at_ns=None)
     wrong = site.register_device("Switch outside", kind="switch", org_id=depot)
     second = site.register_device("Switch B", kind="switch", org_id=line)
     site.register_management_address(first, "BACKUP", "198.51.100.8")
@@ -2206,9 +2211,9 @@ def test_native_device_archive_csv_exports_exact_filtered_scope_without_credenti
         assert response.headers["cache-control"] == "no-store"
         assert response.headers["content-disposition"].endswith('device-archive.csv"')
         assert list(csv.reader(StringIO(response.content.decode("utf-8-sig")))) == [
-            ["局点", "设备名称", "设备类型", "组织归属", "管理 IP", "备用地址", "资源状态", "厂商", "型号", "序列号", "资料来源", "确认时间 UTC"],
-            ["真实局点", "'=unsafe", "交换机", "Station", "", "198.51.100.8", "在库", "", "", "", "", ""],
-            ["真实局点", "Switch B", "交换机", "Archive line", "198.51.100.9", "", "在库", "", "", "", "", ""],
+            ["局点", "设备名称", "设备类型", "组织归属", "管理 IP", "备用地址", "资源状态", "厂商", "型号", "序列号", "资料来源", "确认时间 UTC", "建设阶段", "参与调试", "参与收集"],
+            ["真实局点", "'=unsafe", "交换机", "Station", "", "198.51.100.8", "在库", "", "", "", "", "", "二期", "是", "否"],
+            ["真实局点", "Switch B", "交换机", "Archive line", "198.51.100.9", "", "在库", "", "", "", "", "", "未设置", "未设置", "是"],
         ]
         for invalid, status in (({"site_id": "2"}, 409), ({"requested_launch_id": "b"*32}, 409),
                                 ({"unassigned": "true"}, 400), ({"org_id": "01"}, 400),
@@ -2248,6 +2253,11 @@ def test_native_device_archive_xlsx_exports_exact_filtered_scope_as_literal_cell
     site.register_site_profile("真实局点", line)
     station = site.register_organization("Station", "station", line)
     first = site.register_device("=unsafe", kind="switch", org_id=station)
+    from netconsole.repositories.v2_persistent_device_engineering import (
+        write_device_engineering,
+    )
+    write_device_engineering(site, first, fields={"project_phase": "phase_3", "debugging_status": "excluded",
+        "work_scope_status": "included"}, expected_updated_at_ns=None)
     site.register_management_address(first, "BACKUP", "198.51.100.8")
     site.register_device("Outside", kind="switch")
     enrollment = issue()
@@ -2262,9 +2272,10 @@ def test_native_device_archive_xlsx_exports_exact_filtered_scope_as_literal_cell
         book = load_workbook(BytesIO(response.content), read_only=True, data_only=False)
         sheet = book["设备档案"]
         rows = list(sheet.iter_rows(values_only=False))
-        assert [cell.value for cell in rows[0]] == ["局点", "设备名称", "设备类型", "组织归属", "管理 IP", "备用地址", "资源状态", "厂商", "型号", "序列号", "资料来源", "确认时间 UTC"]
+        assert [cell.value for cell in rows[0]] == ["局点", "设备名称", "设备类型", "组织归属", "管理 IP", "备用地址", "资源状态", "厂商", "型号", "序列号", "资料来源", "确认时间 UTC", "建设阶段", "参与调试", "参与收集"]
         assert [cell.value for cell in rows[1]][:6] == ["真实局点", "=unsafe", "交换机", "Station", None, "198.51.100.8"]
         assert rows[1][1].data_type == "s"
+        assert [cell.value for cell in rows[1]][12:] == ["三期", "否", "是"]
         assert len(rows) == 2
         assert client.get("/api/v2/integer/catalog/device-archive/export", params=query | {"format": "ods"}, headers=_HEADERS).status_code == 400
         selected = {"site_id": str(_SITE), "requested_launch_id": _LAUNCH, "mode": "selected", "selected_ids": str(first), "format": "xlsx"}
@@ -2328,7 +2339,7 @@ def test_native_archive_csv_preserves_every_management_address_in_role_order(enr
                               params={'site_id': str(_SITE), 'requested_launch_id': _LAUNCH, 'search': '2001:db8::1'})
         assert response.status_code == 200, response.text
         rows = list(csv.reader(StringIO(response.content.decode('utf-8-sig'))))
-        assert len(rows) == 2 and all(len(row) == 12 for row in rows)
+        assert len(rows) == 2 and all(len(row) == 15 for row in rows)
         assert rows[1][1] == "'=unsafe"
         assert rows[1][4].splitlines() == expected['PRIMARY']
         assert rows[1][5].splitlines() == expected['BACKUP']
@@ -2342,7 +2353,7 @@ def test_native_archive_csv_preserves_size_limit_without_partial_download(enroll
     _, issue = enrolled
     # Check the response cap without allocating hundreds of thousands of database rows.
     row = (1, 'Large address list', 'ac', None, False, '192.0.2.1\n' * (2 * 1024 * 1024),
-           None, None, None, None, None, None, None, None)
+           None, None, None, None, None, None, None, None, 'unspecified', 'unspecified', 'included')
     monkeypatch.setattr(IntegerCatalog, 'export_archive_inventory', lambda self, **filters: [row])
     with _open(issue()) as app, TestClient(app) as client:
         response = client.get('/api/v2/integer/catalog/device-archive/export', headers=_HEADERS,
