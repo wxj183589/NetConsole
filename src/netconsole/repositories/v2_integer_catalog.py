@@ -417,16 +417,29 @@ class IntegerCatalog:
         if selected:
             where += " AND d.device_id IN (" + ",".join("?" for _ in selected) + ")"
             params = (*params, *selected)
-        from netconsole.repositories.v2_persistent_device_metadata import _table, _text
+        from netconsole.repositories.v2_persistent_device_engineering import (
+            _table as engineering_table,
+        )
+        from netconsole.repositories.v2_persistent_device_metadata import (
+            _table as metadata_table,
+        )
+        from netconsole.repositories.v2_persistent_device_metadata import _text
         with closing(self.site._open("static")) as connection:
             connection.execute("PRAGMA query_only = ON").close()
             connection.execute("BEGIN").close()
-            metadata = _table(connection)
+            metadata = metadata_table(connection)
             fields = ", m.vendor, m.model, m.serial, m.source, m.updated_at_ns" if metadata else ", NULL,NULL,NULL,NULL,NULL"
             join = " LEFT JOIN device_metadata m ON m.device_id=d.device_id " if metadata else " "
+            engineering = engineering_table(connection)
+            engineering_fields = (
+                ", COALESCE(e.project_phase,'unspecified'),COALESCE(e.debugging_status,'unspecified'),"
+                "COALESCE(e.work_scope_status,'included')"
+                if engineering else ", 'unspecified','unspecified','included'"
+            )
+            engineering_join = " LEFT JOIN device_engineering_attributes e ON e.device_id=d.device_id " if engineering else " "
             with closing(connection.execute(
-                cte + "SELECT " + export_columns + ", o.name, (SELECT display_name FROM site_profile WHERE site_id = ?)" + fields + " FROM devices d "
-                "LEFT JOIN organizations o ON o.org_id=d.org_id" + join + "WHERE " + where
+                cte + "SELECT " + export_columns + ", o.name, (SELECT display_name FROM site_profile WHERE site_id = ?)" + fields + engineering_fields + " FROM devices d "
+                "LEFT JOIN organizations o ON o.org_id=d.org_id" + join + engineering_join + "WHERE " + where
                 + " ORDER BY d.device_id LIMIT ?", (*params[:1], self.site.site_id, *params[1:], 5001) if cte else (self.site.site_id, *params, 5001),
             )) as cursor:
                 rows=cursor.fetchall()

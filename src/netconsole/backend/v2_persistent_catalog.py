@@ -258,8 +258,13 @@ def _install_catalog_device_reads(app, scope, binding):
         if not catalog.site.active():
             raise HTTPException(503, "persistent V2 archive lease ended", headers=_NO_STORE)
         # No internal IDs, credentials or unverified vendor/model/status fields.
-        headers = ("局点", "设备名称", "设备类型", "组织归属", "管理 IP", "备用地址", "资源状态", "厂商", "型号", "序列号", "资料来源", "确认时间 UTC")
+        headers = (
+            "局点", "设备名称", "设备类型", "组织归属", "管理 IP", "备用地址", "资源状态",
+            "厂商", "型号", "序列号", "资料来源", "确认时间 UTC", "建设阶段", "参与调试", "参与收集",
+        )
         kinds = {"switch": "交换机", "ac": "无线控制器 AC", "fit_ap": "FIT-AP", "mr": "MR", "other": "其他设备"}
+        phases = {"phase_1": "一期", "phase_2": "二期", "phase_3": "三期", "other": "其他", "unspecified": "未设置"}
+        participation = {"included": "是", "excluded": "否", "unspecified": "未设置"}
         export_rows = []
         for row in rows:
             export_rows.append((
@@ -267,6 +272,7 @@ def _install_catalog_device_reads(app, scope, binding):
                 row[5], row[6], "已退役" if row[4] else "在库", row[9], row[10], row[11],
                 "用户确认" if row[12] else None,
                 None if row[13] is None else datetime.fromtimestamp(row[13]//1_000_000_000,timezone.utc).strftime("%Y-%m-%dT%H:%M:%S") + f".{row[13]%1_000_000_000:09d}Z",
+                phases[row[14]], participation[row[15]], "是" if row[16] == "included" else "否",
             ))
         if format == "xlsx":
             from openpyxl import Workbook
