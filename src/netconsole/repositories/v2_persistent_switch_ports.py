@@ -40,6 +40,15 @@ def _qualify(
         (site_id, domain, _SCHEMA_VERSION),
     ]:
         raise ValueError(f"switch port {domain} identity mismatch")
+    expected_ddl = {
+        "switch_port_current": _SWITCH_PORT_CURRENT_DDL,
+        "switch_port_facts": _SWITCH_PORT_FACTS_DDL,
+    }.get(table)
+    actual_ddl = db.execute(
+        f"SELECT sql FROM {schema}.sqlite_schema WHERE type='table' AND name=?", (table,),
+    ).fetchone()
+    if expected_ddl is None or actual_ddl != (expected_ddl,):
+        raise ValueError(f"switch port {table} requires pre-provisioned V2 schema")
     actual = {str(row[1]) for row in db.execute(f"PRAGMA {schema}.table_info({table})")}
     if not columns <= actual:
         raise ValueError(f"switch port {table} requires pre-provisioned V2 schema")
