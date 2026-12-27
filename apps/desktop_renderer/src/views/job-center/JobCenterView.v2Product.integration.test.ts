@@ -547,6 +547,27 @@ describe('JobCenterView V2 product integration', () => {
     wrapper.unmount()
   })
 
+  it('replays exactly sealed failed configuration Raw from the live Tasks consumer',async()=>{
+    const live=snapshot()
+    const sealed={task_id:'55',session_id:'56',operation:'CONFIG_SNAPSHOT',state:'FAILED',outcome:'FAILED',fact_count:null,raw_receipt_sha256:'b'.repeat(64),individual_cancel_available:false}
+    const absent={...sealed,task_id:'57',session_id:'58',raw_receipt_sha256:null}
+    live.other_runs.push({owner:'config_snapshot',identity_origin:'HOST_BOUND_SESSION',run_id:null,session_id:'56',tasks_binding:'READ',tasks:[sealed,absent]} as any)
+    mocks.getIntegerUnattendedTasks.mockResolvedValue(live)
+    mocks.downloadBackendResource.mockResolvedValue({status:'saved'})
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    await flushPromises()
+    const first=wrapper.findAll('tbody tr').find(row=>row.text().includes('Task 55'))!
+    const second=wrapper.findAll('tbody tr').find(row=>row.text().includes('Task 57'))!
+    expect(first.text()).toContain('FAILED')
+    expect(first.text()).toContain('回放 Raw')
+    expect(second.text()).toContain('FAILED')
+    expect(second.text()).not.toContain('回放 Raw')
+    await first.findAll('button').find(button=>button.text()==='回放 Raw')!.trigger('click')
+    await flushPromises()
+    expect(mocks.downloadBackendResource).toHaveBeenCalledExactlyOnceWith({apiPath:'/api/v2/integer/tasks/history/55/raw',query:{site_id:scope.siteId,requested_launch_id:scope.launchId,session_id:'56',receipt_sha256:'b'.repeat(64)},suggestedName:'NetConsole-V2-CONFIG_SNAPSHOT-55.raw'})
+    wrapper.unmount()
+  })
+
   it('shows exact optical preparation tasks read-only and only recovers the original unresolved group',async()=>{
     const live=snapshot(),batchId='d'.repeat(32)
     const preparation={batch_id:batchId,address:'192.0.2.81',role:'BACKUP',terminal_unconfirmed:true,recovery_available:true}
