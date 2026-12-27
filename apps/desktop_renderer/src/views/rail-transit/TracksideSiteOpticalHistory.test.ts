@@ -92,7 +92,7 @@ it('rejects a catalog page whose site scope changed', async () => {
   wrapper.unmount()
 })
 
-it('preserves archived FIT-AP History access and rejects addresses without an AC association', async () => {
+it('preserves archived FIT-AP History access without requiring a current AC association', async () => {
   catalog.listIntegerCatalogDevices.mockResolvedValue({
     site_id: siteId, launch_id: launchId,
     items: [{ ...device('101', 'Retired'), retired: true }, device('102', 'AP 102')],
@@ -100,7 +100,7 @@ it('preserves archived FIT-AP History access and rejects addresses without an AC
   })
   catalog.getIntegerCatalogDevice.mockImplementation(async (_siteId: string, deviceId: string) => deviceId === '101'
     ? detail('101', [{ address_id: '201', role: 'PRIMARY', address: '192.0.2.1' }])
-    : { ...detail('102', []), controller_id: null })
+    : { ...detail('102', [{ address_id: '202', role: 'PRIMARY', address: '192.0.2.2' }]), controller_id: null })
   const wrapper = mountSubject()
   await wrapper.get('[data-testid="trackside-site-optical-history-open"]').trigger('click')
   await flushPromises()
@@ -110,7 +110,7 @@ it('preserves archived FIT-AP History access and rejects addresses without an AC
   expect(wrapper.find('[data-testid="history-panel"]').text()).toBe('101 201 PRIMARY')
   await wrapper.findAll('select')[0].setValue('102')
   await flushPromises()
-  expect(wrapper.get('[role="alert"]').text()).toContain('尚未关联 AC')
-  expect(wrapper.find('[data-testid="history-panel"]').exists()).toBe(false)
+  expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+  expect(wrapper.find('[data-testid="history-panel"]').text()).toBe('102 202 PRIMARY')
   wrapper.unmount()
 })
