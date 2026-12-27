@@ -20,7 +20,7 @@ import { exportDefinition } from '../../platform/exportActionRegistry'
 const props = withDefaults(defineProps<{
   siteId: IntegerWireId
   launchId: string
-  operation: Extract<V2CollectionHistoryOperation, 'FIT_AP_OPTICAL' | 'SWITCH_LLDP' | 'MR_MESH_LINK' | 'AC_MESH_LINK' | 'AC_FIT_AP_RESOURCES' | 'SWITCH_PORT_INVENTORY'>
+  operation: Extract<V2CollectionHistoryOperation, 'FIT_AP_OPTICAL' | 'SWITCH_LLDP' | 'MR_MESH_LINK' | 'MR_CHANNEL_BUSY' | 'AC_MESH_LINK' | 'AC_FIT_AP_RESOURCES' | 'SWITCH_PORT_INVENTORY'>
   deviceId: IntegerWireId
   addressId: IntegerWireId
   addressRole?: string
@@ -57,7 +57,7 @@ const labels:Record<string,string>={
 }
 function displayField(field:string|number) { return labels[String(field)]??String(field) }
 const operationLabels:Record<string,string>={
-  MR_MESH_LINK:'MR Mesh-Link',AC_MESH_LINK:'AC Mesh-Link',FIT_AP_OPTICAL:'FIT-AP 光衰',
+  MR_MESH_LINK:'MR Mesh-Link',MR_CHANNEL_BUSY:'MR Channel Busy',AC_MESH_LINK:'AC Mesh-Link',FIT_AP_OPTICAL:'FIT-AP 光衰',
   SWITCH_LLDP:'交换机 LLDP',SWITCH_PORT_INVENTORY:'交换机端口',AC_FIT_AP_RESOURCES:'AC/FIT-AP 资源',
 }
 const operationLabel=computed(()=>operationLabels[props.operation]??props.operation)

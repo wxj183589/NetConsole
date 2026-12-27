@@ -146,6 +146,12 @@ class RuntimeMrSwitchHistoryOwner(RuntimeMrMeshOwner):
         return current_mr_mesh_scope(*args,operation="MR_MESH_SWITCH_HISTORY",**kwargs)
 
 
+class RuntimeMrChannelBusyOwner(RuntimeMrMeshOwner):
+    """One exact radio-scoped MR Channel Busy command under the native MR owner."""
+    _operation = "MR_CHANNEL_BUSY"
+    _raw_domain = "mr_channel_busy"
+
+
 class RuntimeAcMeshOwner(_RuntimeMeshAuthority, ProductAcMeshOwner):
     """AC-specific transport and Facts with ordinary Host-owned admission."""
 
@@ -207,7 +213,7 @@ class ProductRuntimeFiniteCoordinator:
         if len(self._prepared) >= _MAX_RETAINED:
             self._prepared.popitem(last=False)
 
-    def prepare(self, device_id: int, address_id: int, request_id: str) -> dict:
+    def prepare(self, device_id: int, address_id: int, request_id: str, *, radio=None) -> dict:
         """Private parent-only prepare. No device connection or credential yet."""
         require_id(device_id); require_id(address_id)
         if not _hex(request_id, 32):
@@ -220,7 +226,7 @@ class ProductRuntimeFiniteCoordinator:
             # never becomes an internal business identity. Reserve its use
             # before any allocation that might fail after consuming IDs.
             self._seen_requests.add(request_id)
-            owner = self._make_owner(device_id, address_id)
+            owner = self._make_owner(device_id, address_id, radio=radio)
             self._retain_prepared()
             self._prepared[request_id] = _Prepared(request_id, owner, device_id, address_id)
             return owner.pending.scope
@@ -308,7 +314,7 @@ class ProductRuntimeFiniteCoordinator:
 class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshDrainCoordinator, ProductRuntimeFiniteCoordinator):
     """Concrete AC/MR intake; all other finite collectors use separate native policies."""
 
-    operations = frozenset({"AC_MESH_LINK", "MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY"})
+    operations = frozenset({"AC_MESH_LINK", "MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"})
 
     def __init__(self,*args,**kwargs):
         super().__init__(*args,**kwargs)
@@ -338,10 +344,17 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                 raise PermissionError("runtime Mesh-Link cycle ownership differs")
             del self._cycle_reservations[token]
 
-    def prepare(self, device_id, address_id, request_id):
+    def prepare(self, device_id, address_id, request_id, *, radio=None):
         with self._lock:
             if self.operation == "MR_MESH_SWITCH_HISTORY":
+                if radio is not None:
+                    raise ValueError("MR switch-history does not accept a radio selector")
                 return RuntimeFiniteSshDrainCoordinator.prepare(self,device_id,address_id,request_id)
+            if self.operation == "MR_CHANNEL_BUSY":
+                if type(radio) is not int or radio not in (1, 2, 3):
+                    raise ValueError("MR Channel Busy requires an exact radio selector")
+            elif radio is not None:
+                raise ValueError("radio selector is reserved for MR Channel Busy")
             reserved=set(self._cycle_reservations.values())
             if device_id in reserved:
                 raise PermissionError("runtime Mesh-Link cycle owns this device")
@@ -349,6 +362,8 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                 live={self._prepared[key].device_id for key in self._unresolved_preparations if self._is_live(self._prepared[key])}
                 if len(reserved|live|{device_id})>2:
                     raise RuntimeError("runtime Mesh-Link unrelated preparation budget occupied")
+            if self.operation == "MR_CHANNEL_BUSY":
+                return ProductRuntimeFiniteCoordinator.prepare(self,device_id,address_id,request_id,radio=radio)
             return super().prepare(device_id,address_id,request_id)
 
     def prepare_cycle(self,token,device_id,address_id,request_id):
@@ -401,17 +416,22 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                 continue
         return rows
 
-    def _make_owner(self, device_id: int, address_id: int):
+    def _make_owner(self, device_id: int, address_id: int, *, radio=None):
         from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
         from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
 
         ac = self.operation == "AC_MESH_LINK"
-        raw_domain = "ac_mesh_link" if ac else mr_command_contract(self.operation)[0]
+        raw_domain = "ac_mesh_link" if ac else mr_command_contract(self.operation, radio)[0]
         switch = self.operation == "MR_MESH_SWITCH_HISTORY"
+        channel_busy = self.operation == "MR_CHANNEL_BUSY"
         if switch:
             from netconsole.repositories.v2_config_snapshot_schema import require_mr_switch_history_schema
             with self._admission.hold_site() as (site,_,__):
                 require_mr_switch_history_schema(site)
+        if channel_busy:
+            from netconsole.repositories.v2_config_snapshot_schema import require_channel_busy_schema
+            with self._admission.hold_site() as (site,_,__):
+                require_channel_busy_schema(site)
         p = self._admission.pins
         preview = self._admission.preview_target(device_id,address_id)
         if preview.kind != ("ac" if ac else "mr"):
@@ -440,7 +460,7 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                 slot = (AcMeshSlot if ac else ApprovedMrMeshRawSlot)(
                     p.reservation, target, selected.address, admitted.task_id, admitted.session_id, 1,
                     p.static_file_id, p.tasks_file_id, p.history_file_id, directory_id, raw_file_id, receipt_file_id,
-                    **({} if ac else {"operation":self.operation}),
+                    **({} if ac else {"operation":self.operation, "radio":radio}),
                 )
                 binding = (AcMeshDispatchBinding if ac else MrMeshDispatchBinding)(slot, self._admission.launch_id)
             except BaseException as exc:
@@ -448,7 +468,9 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                 finish_collection_task(site, admitted, outcome="FAILED", error_code=type(exc).__name__)
                 raise
         try:
-            return (RuntimeAcMeshOwner if ac else RuntimeMrSwitchHistoryOwner if switch else RuntimeMrMeshOwner)(
+            owner_type = (RuntimeAcMeshOwner if ac else RuntimeMrChannelBusyOwner if channel_busy
+                          else RuntimeMrSwitchHistoryOwner if switch else RuntimeMrMeshOwner)
+            return owner_type(
                 self._admission, binding, budget=self._budget, sample=self._sample,
             )
         except BaseException as exc:
@@ -480,6 +502,7 @@ def runtime_finite_private_command(message, *, coordinators, site_id: int, launc
     from sqlite3 import DatabaseError
 
     names = {"ac-mesh-link": "AC_MESH_LINK", "mr-mesh-link": "MR_MESH_LINK", "mr-mesh-switch-history": "MR_MESH_SWITCH_HISTORY",
+             "mr-channel-busy": "MR_CHANNEL_BUSY",
              "fit-ap": "FIT_AP_OPTICAL", "switch-lldp": "SWITCH_LLDP",
              "switch-port-inventory": "SWITCH_PORT_INVENTORY", "ac-fit-ap-resources": "AC_FIT_AP_RESOURCES",
              "config-snapshot": "CONFIG_SNAPSHOT"}
@@ -524,13 +547,20 @@ def runtime_finite_private_command(message, *, coordinators, site_id: int, launc
         else:
             common = {"command", "request_id", "operation", "site_id", "launch_id"}
             expected = common | {"device_id", "address_id"} if mode == "prepare" else common
+            if mode == "prepare" and operation == "mr-channel-busy":
+                expected.add("radio")
             if message.keys() != expected or (message["site_id"],message["launch_id"]) != (str(site_id),launch_id):
                 raise PermissionError("runtime Mesh-Link private selection scope differs")
             if mode == "prepare":
                 ids = (message["device_id"], message["address_id"])
                 if any(type(value) is not str or re.fullmatch(r"[1-9][0-9]{0,18}", value) is None for value in ids):
                     raise PermissionError("runtime Mesh-Link requires canonical integer selectors")
-                result["scope"] = coordinator.prepare(*(require_id(int(value)) for value in ids),request_id)
+                radio = message.get("radio")
+                if operation == "mr-channel-busy" and (type(radio) is not int or radio not in (1, 2, 3)):
+                    raise PermissionError("runtime MR Channel Busy radio selector differs")
+                result["scope"] = coordinator.prepare(
+                    *(require_id(int(value)) for value in ids), request_id, radio=radio,
+                )
                 result["status"] = "prepared"
             else:
                 result["status"] = "cancelled" if coordinator.cancel(request_id) else "unconfirmed"

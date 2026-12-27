@@ -90,8 +90,10 @@ type ProductOwnedPersistentCatalog = OwnedPersistentCatalog & {
 function validateNativeCollectionRequest(value: unknown): ProductNativeCollectionRequest {
   if (!value || typeof value !== 'object') throw new Error('Invalid V2 native collection request')
   const request = value as Record<string, unknown>
-  if (!['fit-ap', 'switch-lldp', 'switch-port-inventory', 'ac-fit-ap-resources', 'mr-mesh-link', 'mr-mesh-switch-history', 'ac-mesh-link', 'config-snapshot'].includes(request.operation as string)
-    || Object.keys(request).length !== 3
+  const channelBusy = request.operation === 'mr-channel-busy'
+  if (!['fit-ap', 'switch-lldp', 'switch-port-inventory', 'ac-fit-ap-resources', 'mr-mesh-link', 'mr-mesh-switch-history', 'mr-channel-busy', 'ac-mesh-link', 'config-snapshot'].includes(request.operation as string)
+    || Object.keys(request).length !== (channelBusy ? 4 : 3)
+    || (channelBusy ? ![1, 2, 3].includes(request.radio as number) : request.radio !== undefined)
     || typeof request.deviceId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(request.deviceId)
     || typeof request.addressId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(request.addressId)
     || BigInt(request.deviceId) > 9223372036854775807n || BigInt(request.addressId) > 9223372036854775807n) {
@@ -101,6 +103,7 @@ function validateNativeCollectionRequest(value: unknown): ProductNativeCollectio
     operation: request.operation as ProductNativeCollectionOperation,
     deviceId: request.deviceId,
     addressId: request.addressId,
+    ...(channelBusy ? { radio: request.radio as 1 | 2 | 3 } : {}),
   }
 }
 
@@ -1010,7 +1013,7 @@ async function presentPersistentCatalog(
       return runConfirmedSwitchTarget(request.operation, confirmedSwitchTarget, owned, isCurrent, captureStarted, bindPreparedRecovery)
     }
     if (owned.runtimeCollectionOperations?.includes(request.operation) && owned.prepareRuntimeCollection) {
-      const prepared = await owned.prepareRuntimeCollection(request.operation, request.deviceId, request.addressId)
+      const prepared = await owned.prepareRuntimeCollection(request.operation, request.deviceId, request.addressId, request.radio)
       if (typeof prepared === 'string') return { status: prepared }
       const mesh=['mr-mesh-link','mr-mesh-switch-history','ac-mesh-link'].includes(request.operation)
       const recover=prepared.recover?()=>prepared.recover!(mesh):undefined
@@ -1149,8 +1152,9 @@ async function presentPersistentCatalog(
     if(surface!=='product'||owned.copyReadonly||fileActionPending|| !value || typeof value!=='object') return {status:'unconfirmed'}
     const request=value as Record<string,unknown>
     const valid=(v:unknown):v is string=>typeof v==='string'&&/^[1-9][0-9]{0,18}$/.test(v)&&BigInt(v)<=9223372036854775807n
-    if(Object.keys(request).sort().join(',')!=='addressId,deviceId,operation'||!valid(request.deviceId)||!valid(request.addressId)
-      || (request.operation!=='fit-ap'&&request.operation!=='switch-lldp'&&request.operation!=='switch-port-inventory'&&request.operation!=='ac-fit-ap-resources'&&request.operation!=='mr-mesh-link'&&request.operation!=='mr-mesh-switch-history'&&request.operation!=='ac-mesh-link')||!owned.runtimeCollectionOperations?.includes(request.operation)) return {status:'unconfirmed'}
+    if(Object.keys(request).sort().join(',')!==(request.operation==='mr-channel-busy'?'addressId,deviceId,operation,radio':'addressId,deviceId,operation')||!valid(request.deviceId)||!valid(request.addressId)
+      || (request.operation==='mr-channel-busy'&&![1,2,3].includes(request.radio as number))
+      || (request.operation!=='fit-ap'&&request.operation!=='switch-lldp'&&request.operation!=='switch-port-inventory'&&request.operation!=='ac-fit-ap-resources'&&request.operation!=='mr-mesh-link'&&request.operation!=='mr-mesh-switch-history'&&request.operation!=='mr-channel-busy'&&request.operation!=='ac-mesh-link')||!owned.runtimeCollectionOperations?.includes(request.operation)) return {status:'unconfirmed'}
     const deviceId=request.deviceId,addressId=request.addressId
     const confirmed=await nativeCollectionScope.recover(deviceId,{operation:request.operation,addressId})
     return {status:confirmed?'drained':'unconfirmed'}

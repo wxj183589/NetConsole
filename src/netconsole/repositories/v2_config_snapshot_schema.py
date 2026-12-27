@@ -79,10 +79,11 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
     commit. A cold verification failure is not resolved by automatic restore.
     """
     if capability not in {"CONFIG_SNAPSHOT_SCHEMA_V1", "MR_SWITCH_HISTORY_SCHEMA_V1",
-                          "QUICK_PING_HISTORY_SCHEMA_V1"}:
+                          "QUICK_PING_HISTORY_SCHEMA_V1", "MR_CHANNEL_BUSY_SCHEMA_V1"}:
         raise ValueError("unknown stopped collection capability")
     switch = capability == "MR_SWITCH_HISTORY_SCHEMA_V1"
     quick_ping = capability == "QUICK_PING_HISTORY_SCHEMA_V1"
+    channel_busy = capability == "MR_CHANNEL_BUSY_SCHEMA_V1"
     if (type(site) is not _ReadOnlySite or not site.active() or site.runtime_shared
             or not {"tasks", "history"} <= set(site.domains) or not callable(recheck_stopped)):
         raise PermissionError("stopped configuration schema maintenance required")
@@ -120,19 +121,35 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
             prior_admission_row = db.execute("SELECT sql FROM main.sqlite_schema WHERE name='collection_admissions'").fetchone()
             prior_admission_sql = None if prior_admission_row is None else _norm(prior_admission_row[0])
             preconfig = prior_admission_sql == _norm(f._PRE_CONFIG_ADMISSION_DDL)
-            prior_mr_switch = prior_admission_sql == _norm(f._MR_SWITCH_HISTORY_ADMISSION_DDL)
-            if not switch and not quick_ping and not preconfig:
+            channel_busy_prior = {
+                _norm(f._COLLECTION_ADMISSION_DDL): (f._COLLECTION_ADMISSION_DDL, f._COLLECTION_HISTORY_INDEX_DDL,
+                    f._COLLECTION_CHANNEL_BUSY_ADMISSION_DDL, f._COLLECTION_CHANNEL_BUSY_HISTORY_INDEX_DDL),
+                _norm(f._MR_SWITCH_HISTORY_ADMISSION_DDL): (f._MR_SWITCH_HISTORY_ADMISSION_DDL, f._MR_SWITCH_HISTORY_INDEX_DDL,
+                    f._MR_SWITCH_CHANNEL_BUSY_ADMISSION_DDL, f._MR_SWITCH_CHANNEL_BUSY_HISTORY_INDEX_DDL),
+                _norm(f._QUICK_PING_ADMISSION_DDL): (f._QUICK_PING_ADMISSION_DDL, f._QUICK_PING_HISTORY_INDEX_DDL,
+                    f._QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL, f._QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL),
+                _norm(f._MR_SWITCH_QUICK_PING_ADMISSION_DDL): (f._MR_SWITCH_QUICK_PING_ADMISSION_DDL, f._MR_SWITCH_QUICK_PING_HISTORY_INDEX_DDL,
+                    f._MR_SWITCH_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL, f._MR_SWITCH_QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL),
+            }.get(prior_admission_sql)
+            prior_mr_switch = prior_admission_sql in {_norm(f._MR_SWITCH_HISTORY_ADMISSION_DDL),
+                _norm(f._MR_SWITCH_QUICK_PING_ADMISSION_DDL)}
+            if channel_busy and channel_busy_prior is None:
+                raise ValueError("Channel Busy requires an exact supported stopped collection schema")
+            if not channel_busy and not switch and not quick_ping and not preconfig:
                 raise ValueError("configuration schema already present or not eligible")
-            prior_admission = (f._PRE_CONFIG_ADMISSION_DDL if preconfig else
-                               f._MR_SWITCH_HISTORY_ADMISSION_DDL if prior_mr_switch else f._COLLECTION_ADMISSION_DDL)
-            prior_history = (f._PRE_CONFIG_HISTORY_DDL if preconfig else
-                             f._MR_SWITCH_HISTORY_INDEX_DDL if prior_mr_switch else f._COLLECTION_HISTORY_INDEX_DDL)
-            new_admission = (f._MR_SWITCH_HISTORY_ADMISSION_DDL if switch else
-                             f._MR_SWITCH_QUICK_PING_ADMISSION_DDL if quick_ping and prior_mr_switch else
-                             f._QUICK_PING_ADMISSION_DDL if quick_ping else f._COLLECTION_ADMISSION_DDL)
-            new_history = (f._MR_SWITCH_HISTORY_INDEX_DDL if switch else
-                           f._MR_SWITCH_QUICK_PING_HISTORY_INDEX_DDL if quick_ping and prior_mr_switch else
-                           f._QUICK_PING_HISTORY_INDEX_DDL if quick_ping else f._COLLECTION_HISTORY_INDEX_DDL)
+            if channel_busy:
+                prior_admission, prior_history, new_admission, new_history = channel_busy_prior
+            else:
+                prior_admission = (f._PRE_CONFIG_ADMISSION_DDL if preconfig else
+                                   f._MR_SWITCH_HISTORY_ADMISSION_DDL if prior_mr_switch else f._COLLECTION_ADMISSION_DDL)
+                prior_history = (f._PRE_CONFIG_HISTORY_DDL if preconfig else
+                                 f._MR_SWITCH_HISTORY_INDEX_DDL if prior_mr_switch else f._COLLECTION_HISTORY_INDEX_DDL)
+                new_admission = (f._MR_SWITCH_HISTORY_ADMISSION_DDL if switch else
+                                 f._MR_SWITCH_QUICK_PING_ADMISSION_DDL if quick_ping and prior_mr_switch else
+                                 f._QUICK_PING_ADMISSION_DDL if quick_ping else f._COLLECTION_ADMISSION_DDL)
+                new_history = (f._MR_SWITCH_HISTORY_INDEX_DDL if switch else
+                               f._MR_SWITCH_QUICK_PING_HISTORY_INDEX_DDL if quick_ping and prior_mr_switch else
+                               f._QUICK_PING_HISTORY_INDEX_DDL if quick_ping else f._COLLECTION_HISTORY_INDEX_DDL)
             if not preconfig:
                 f._verify_exact_table(db,"config_snapshot_facts",f._CONFIG_SNAPSHOT_FACTS_DDL,
                                       "existing configuration Facts",schema="history_db")
@@ -146,6 +163,9 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
             if switch:
                 db.execute(f._MR_SWITCH_HISTORY_FACTS_DDL.replace("CREATE TABLE ", "CREATE TABLE history_db.", 1))
                 db.execute(f._MR_SWITCH_HISTORY_RANGE_DDL.replace("CREATE INDEX ", "CREATE INDEX history_db.", 1))
+            if channel_busy:
+                db.execute(f._MR_CHANNEL_BUSY_FACTS_DDL.replace("CREATE TABLE ", "CREATE TABLE history_db.", 1))
+                db.execute(f._MR_CHANNEL_BUSY_RANGE_DDL.replace("CREATE INDEX ", "CREATE INDEX history_db.", 1))
             for schema in ("main", "history_db"):
                 _integrity(db, schema)
             if not site.active() or recheck_stopped() is not True:
@@ -168,6 +188,8 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
         require_mr_switch_history_schema(site)
     if quick_ping:
         require_quick_ping_history_schema(site)
+    if channel_busy:
+        require_channel_busy_schema(site)
 
 
 def require_config_snapshot_schema(site):
@@ -184,7 +206,18 @@ def require_config_snapshot_schema(site):
                 quick_ping = (f._QUICK_PING_ADMISSION_DDL if domain == "tasks" else f._QUICK_PING_HISTORY_INDEX_DDL)
                 mr_quick_ping = (f._MR_SWITCH_QUICK_PING_ADMISSION_DDL if domain == "tasks"
                                  else f._MR_SWITCH_QUICK_PING_HISTORY_INDEX_DDL)
-                selected = f._collection_contract(db, "main", table, ddl, ddl, extended, quick_ping, mr_quick_ping)
+                channel_busy = (f._COLLECTION_CHANNEL_BUSY_ADMISSION_DDL if domain == "tasks"
+                                else f._COLLECTION_CHANNEL_BUSY_HISTORY_INDEX_DDL)
+                switch_channel_busy = (f._MR_SWITCH_CHANNEL_BUSY_ADMISSION_DDL if domain == "tasks"
+                                       else f._MR_SWITCH_CHANNEL_BUSY_HISTORY_INDEX_DDL)
+                quick_ping_channel_busy = (f._QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL if domain == "tasks"
+                                           else f._QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL)
+                mr_quick_ping_channel_busy = (f._MR_SWITCH_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL if domain == "tasks"
+                                              else f._MR_SWITCH_QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL)
+                selected = f._collection_contract(
+                    db, "main", table, ddl, ddl, extended, quick_ping, mr_quick_ping, channel_busy,
+                    switch_channel_busy, quick_ping_channel_busy, mr_quick_ping_channel_busy,
+                )
                 f._verify_exact_table(db, table, selected, "configuration collection requires stopped schema upgrade")
                 if domain == "history":
                     f._verify_exact_table(db, "config_snapshot_facts", f._CONFIG_SNAPSHOT_FACTS_DDL,
@@ -201,7 +234,9 @@ def require_mr_switch_history_schema(site):
         ):
             with closing(site._open(domain)) as db:
                 extended = f._MR_SWITCH_QUICK_PING_ADMISSION_DDL if domain == "tasks" else f._MR_SWITCH_QUICK_PING_HISTORY_INDEX_DDL
-                selected = f._collection_contract(db,"main",table,ddl,ddl,extended)
+                channel_busy = f._MR_SWITCH_CHANNEL_BUSY_ADMISSION_DDL if domain == "tasks" else f._MR_SWITCH_CHANNEL_BUSY_HISTORY_INDEX_DDL
+                mr_quick_ping_channel_busy = f._MR_SWITCH_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL if domain == "tasks" else f._MR_SWITCH_QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL
+                selected = f._collection_contract(db,"main",table,ddl,ddl,extended,channel_busy,mr_quick_ping_channel_busy)
                 f._verify_exact_table(db,table,selected,"MR switch-history requires stopped schema upgrade")
                 if domain=="history":
                     f._verify_exact_table(db,"mr_mesh_switch_history_facts",f._MR_SWITCH_HISTORY_FACTS_DDL,"MR switch-history Facts")
@@ -222,5 +257,32 @@ def require_quick_ping_history_schema(site):
         ):
             with closing(site._open(domain)) as db:
                 row=db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?",(table,)).fetchone()
-                if row is None or _norm(row[0]) not in {_norm(standard),_norm(extended)}:
+                channel_busy = f._QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL if domain == "tasks" else f._QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL
+                mr_quick_ping_channel_busy = f._MR_SWITCH_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL if domain == "tasks" else f._MR_SWITCH_QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL
+                if row is None or _norm(row[0]) not in {_norm(standard),_norm(extended),_norm(channel_busy),_norm(mr_quick_ping_channel_busy)}:
                     raise ValueError("Quick Ping History requires stopped schema upgrade")
+
+
+def require_channel_busy_schema(site):
+    """Require the exact stopped-upgraded Tasks/History Channel Busy capability."""
+    if type(site) is not _ReadOnlySite or not site.active():
+        raise PermissionError("Channel Busy collection site not active")
+    with site.transaction_guard():
+        for domain, table, variants in (
+            ("tasks", "collection_admissions", (f._COLLECTION_CHANNEL_BUSY_ADMISSION_DDL,
+                f._MR_SWITCH_CHANNEL_BUSY_ADMISSION_DDL, f._QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL,
+                f._MR_SWITCH_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL)),
+            ("history", "collection_history_index", (f._COLLECTION_CHANNEL_BUSY_HISTORY_INDEX_DDL,
+                f._MR_SWITCH_CHANNEL_BUSY_HISTORY_INDEX_DDL, f._QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL,
+                f._MR_SWITCH_QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL)),
+        ):
+            with closing(site._open(domain)) as db:
+                row = db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone()
+                if row is None or _norm(row[0]) not in {_norm(ddl) for ddl in variants}:
+                    raise ValueError("Channel Busy requires stopped schema upgrade")
+                if domain == "history":
+                    f._verify_exact_table(db, "mr_channel_busy_facts", f._MR_CHANNEL_BUSY_FACTS_DDL,
+                                          "Channel Busy Facts")
+                    index = db.execute("SELECT sql FROM sqlite_schema WHERE type='index' AND name='mr_channel_busy_history_range'").fetchone()
+                    if index is None or _norm(index[0]) != _norm(f._MR_CHANNEL_BUSY_RANGE_DDL):
+                        raise ValueError("Channel Busy History range index absent")

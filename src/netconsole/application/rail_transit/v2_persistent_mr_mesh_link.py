@@ -20,12 +20,13 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    bind_existing_collection_task, finish_collection_task, read_collection_history_task,
+    bind_existing_collection_task, finish_collection_task, read_collection_history_task, transition_collection_task,
 )
 from netconsole.repositories.v2_persistent_mr_mesh_link import (
     IntegerMrMeshTarget, commit_terminal_mr_mesh_observations, current_mr_mesh_scope, index_closed_mr_mesh_raw_only,
     publish_mr_mesh_observations, read_mr_mesh_observations,
 )
+from netconsole.repositories.v2_persistent_mr_channel_busy import commit_channel_busy_observations
 from netconsole.services.online_mr.v2_native_mesh_projection import MR_MESH_COMMAND, MAX_MR_MESH_RAW, parse_native_mr_mesh_rows
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 
@@ -34,11 +35,16 @@ from netconsole.services.online_mr.v2_native_switch_history_projection import MR
 _RECEIPT_LIMIT = 4096
 
 
-def mr_command_contract(operation):
+def mr_command_contract(operation, radio=None):
     if operation == "MR_MESH_LINK":
         return "mr_mesh_link", "mr-mesh-link-command", MR_MESH_COMMAND, parse_native_mr_mesh_rows
     if operation == "MR_MESH_SWITCH_HISTORY":
         return "mr_mesh_switch_history", "mr-mesh-switch-history-command", MR_SWITCH_HISTORY_COMMAND, parse_native_mr_switch_history
+    if operation == "MR_CHANNEL_BUSY":
+        from netconsole.services.online_mr.v2_native_channel_busy_projection import parse_native_channel_busy_rows
+        if type(radio) is not int or radio not in (1, 2, 3):
+            raise ValueError("native Channel Busy requires exact radio scope")
+        return "mr_channel_busy", "mr-channel-busy-command", f"display ar5drv {radio} channelbusy", parse_native_channel_busy_rows
     raise ValueError("unsupported native MR command")
 
 
@@ -57,9 +63,12 @@ class ApprovedMrMeshRawSlot:
     raw_file_id: str
     receipt_file_id: str
     operation: str = "MR_MESH_LINK"
+    radio: int | None = None
 
     def __post_init__(self):
-        mr_command_contract(self.operation)
+        mr_command_contract(self.operation, self.radio)
+        if self.operation != "MR_CHANNEL_BUSY" and self.radio is not None:
+            raise ValueError("radio scope is only accepted by native Channel Busy")
         identities = (self.static_file_id, self.tasks_file_id, self.history_file_id, self.directory_id,
                       self.raw_file_id, self.receipt_file_id)
         if (type(self.reservation) is not ApprovedV2CollectorReservation or type(self.target) is not IntegerMrMeshTarget
@@ -93,7 +102,7 @@ def canonical_mr_mesh_receipt(slot: ApprovedMrMeshRawSlot, payload: bytes, recei
     """Exact wire contract for a future approved producer, not a receipt issuer."""
     if type(slot) is not ApprovedMrMeshRawSlot or type(payload) is not bytes or not 1 <= len(payload) <= MAX_MR_MESH_RAW:
         raise ValueError("MR Mesh-Link bounded command output required")
-    _, kind, command, _ = mr_command_contract(slot.operation)
+    _, kind, command, _ = mr_command_contract(slot.operation, slot.radio)
     return json.dumps({
         "kind": kind, "schema": 1, "target": asdict(slot.target),
         "address": slot.address, "task_id": slot.task_id, "session_id": slot.session_id, "sequence": slot.sequence,
@@ -107,7 +116,7 @@ def _held_verified_mr_observations(approval, *, publish, allow_raw_only=False):
     if runtime_mode() is not RuntimeMode.DESKTOP or type(approval) is not ApprovedMrMeshProjection:
         raise PermissionError("MR Mesh-Link requires an independently approved exact Desktop Raw receipt")
     slot = approval.slot
-    domain_name, _, _, parse = mr_command_contract(slot.operation)
+    domain_name, _, _, parse = mr_command_contract(slot.operation, slot.radio)
     enrollment = slot.reservation.enrollment
     with (
         _reserve_persistent_v2_collector(slot.reservation, approved_static_file_id=slot.static_file_id,
@@ -154,11 +163,24 @@ def _held_verified_mr_observations(approval, *, publish, allow_raw_only=False):
         # Only complete one-command table observations are accepted. The
         # captured command has no device clock field; no calendar or time zone
         # is inferred from received_ns and the parser never produces radio=1.
-        rows = tuple((
-            slot.session_id, slot.sequence, ordinal, slot.target.device_id, slot.target.address_id,
-            slot.target.source.source_id, slot.target.source.generation_id, received,
-            *record, approval.receipt_sha256,
-        ) for ordinal, record in enumerate(parse(payload), 1))
+        try:
+            if slot.operation == "MR_CHANNEL_BUSY":
+                rows = tuple((
+                    slot.session_id, slot.sequence, ordinal, slot.target.device_id, slot.target.address_id,
+                    slot.target.source.source_id, slot.target.source.generation_id, received, row.radio, row.row_index,
+                    row.device_time, row.ctl_busy, row.tx_busy, row.rx_busy, row.ext_busy, row.ctl_channel,
+                    row.channel_band, row.bandwidth_mhz, row.record_interval_seconds, approval.receipt_sha256,
+                ) for ordinal, row in enumerate(parse(payload, radio=slot.radio), 1))
+            else:
+                rows = tuple((
+                    slot.session_id, slot.sequence, ordinal, slot.target.device_id, slot.target.address_id,
+                    slot.target.source.source_id, slot.target.source.generation_id, received,
+                    *record, approval.receipt_sha256,
+                ) for ordinal, record in enumerate(parse(payload), 1))
+        except ValueError:
+            if slot.operation != "MR_CHANNEL_BUSY":
+                raise
+            rows = ()
         yield site, rows, task_state
 
 
@@ -171,6 +193,19 @@ def project_mr_mesh(approval: ApprovedMrMeshProjection, *, finalize_closed_task:
             source_id=slot.target.source.source_id, generation_id=slot.target.source.generation_id,
             device_id=slot.target.device_id, address_id=slot.target.address_id, role=slot.target.role,
         )
+        raw_locator = f"{mr_command_contract(slot.operation, slot.radio)[0]}/session-{slot.session_id}/{slot.sequence}.raw"
+        if slot.operation == "MR_CHANNEL_BUSY" and not rows:
+            index_closed_mr_mesh_raw_only(
+                site, admission, sequence=slot.sequence, observed_at_ns=require_id(approval.received_ns),
+                raw_receipt_sha256=approval.receipt_sha256, raw_file_id=slot.raw_file_id,
+                receipt_file_id=slot.receipt_file_id, error_code="CHANNEL_BUSY_RESPONSE_UNRECOGNIZED",
+            )
+            return 0
+        if slot.operation == "MR_CHANNEL_BUSY":
+            return commit_channel_busy_observations(
+                site, admission, rows, raw_receipt_sha256=approval.receipt_sha256,
+                raw_file_id=slot.raw_file_id, receipt_file_id=slot.receipt_file_id, sequence=slot.sequence,
+            )
         if finalize_closed_task:
             if state == "COMPLETED":
                 _require_indexed_mr_recovery(site, approval, rows, state)
@@ -180,22 +215,17 @@ def project_mr_mesh(approval: ApprovedMrMeshProjection, *, finalize_closed_task:
                 raw_file_id=slot.raw_file_id, receipt_file_id=slot.receipt_file_id,
             )
         if state == "COMPLETED":
-            count = len(read_mr_mesh_observations(site, rows, operation=approval.slot.operation))
-            finish_collection_task(
-                site, admission, outcome="OBSERVED", fact_count=count,
-                raw_receipt_sha256=approval.receipt_sha256, raw_file_id=slot.raw_file_id,
-                receipt_file_id=slot.receipt_file_id,
-                raw_locator=f"{mr_command_contract(slot.operation)[0]}/session-{slot.session_id}/{slot.sequence}.raw",
-                observed_at_ns=rows[0][7], advance_task_state=False,
-            )
-            return count
+            _require_indexed_mr_recovery(site, approval, rows, state)
+            read_mr_mesh_observations(site, rows, operation=slot.operation)
+            return len(rows)
+        if state == "DISPATCH_CLAIMED":
+            transition_collection_task(site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
         count = publish_mr_mesh_observations(site, rows, operation=approval.slot.operation)
         finish_collection_task(
             site, admission, outcome="OBSERVED", fact_count=count,
             raw_receipt_sha256=approval.receipt_sha256, raw_file_id=slot.raw_file_id,
-            receipt_file_id=slot.receipt_file_id,
-            raw_locator=f"{mr_command_contract(slot.operation)[0]}/session-{slot.session_id}/{slot.sequence}.raw",
-            observed_at_ns=rows[0][7], advance_task_state=False,
+            receipt_file_id=slot.receipt_file_id, raw_locator=raw_locator,
+            observed_at_ns=rows[0][7],
         )
         return count
 
@@ -203,6 +233,9 @@ def project_mr_mesh(approval: ApprovedMrMeshProjection, *, finalize_closed_task:
 def read_mr_mesh(approval: ApprovedMrMeshProjection):
     """Read exact verified, committed command observations without scanning other runs."""
     with _held_verified_mr_observations(approval, publish=False) as (site, rows, _state):
+        if approval.slot.operation == "MR_CHANNEL_BUSY":
+            from netconsole.repositories.v2_persistent_mr_channel_busy import read_channel_busy_observations
+            return read_channel_busy_observations(site, rows)
         return read_mr_mesh_observations(site, rows, operation=approval.slot.operation)
 
 
@@ -233,7 +266,7 @@ def _require_indexed_mr_recovery(site, approval, rows, state):
     expected = (
         slot.task_id, slot.session_id, target.site_id, slot.operation, key.source_id, key.generation_id,
         target.device_id, target.address_id, target.role, rows[0][7], approval.receipt_sha256,
-        slot.raw_file_id, slot.receipt_file_id, f"{mr_command_contract(slot.operation)[0]}/session-{slot.session_id}/{slot.sequence}.raw",
+        slot.raw_file_id, slot.receipt_file_id, f"{mr_command_contract(slot.operation, slot.radio)[0]}/session-{slot.session_id}/{slot.sequence}.raw",
     )
     if item is None or (
         item.task_id, item.session_id, item.site_id, item.operation, item.source_id, item.generation_id,

@@ -94,7 +94,8 @@ def install_mr_mesh_history_route(
 
 
 def _install_mesh_collect_route(app: FastAPI, site, launch_id: str, *, owner, scheduler,
-                               owner_type, operation, route_name, request_header, target_id, runtime_owner=None) -> None:
+                               owner_type, operation, route_name, request_header, target_id, runtime_owner=None,
+                               radio_selector=False) -> None:
     """Install the product-only finite command without accepting user-supplied task or grant parameters."""
     from netconsole.core.v2_integer_identity import require_id
     from netconsole.core.v2_collection_scheduler import CollectionScheduler
@@ -118,7 +119,7 @@ def _install_mesh_collect_route(app: FastAPI, site, launch_id: str, *, owner, sc
 
     @app.post(f"/api/v2/integer/catalog/{route_name}/collect")
     def collect_mesh(request: Request, response: Response, site_id: str, requested_launch_id: str,
-                        device_id: str, address_id: str) -> dict:
+                        device_id: str, address_id: str, radio: str | None = None) -> dict:
         response.headers.update(_NO_STORE)
         if getattr(request.state, "desktop_session_authenticated", False) is not True:
             raise HTTPException(401, "desktop session required", headers=_NO_STORE)
@@ -126,7 +127,8 @@ def _install_mesh_collect_route(app: FastAPI, site, launch_id: str, *, owner, sc
             raise HTTPException(409, "persistent V2 Mesh-Link scope changed", headers=_NO_STORE)
         if (
             sorted(key for key, _ in request.query_params.multi_items())
-            != ["address_id", "device_id", "requested_launch_id", "site_id"]
+            != (["address_id", "device_id", "radio", "requested_launch_id", "site_id"] if radio_selector
+                else ["address_id", "device_id", "requested_launch_id", "site_id"])
             or request.headers.get("content-length") not in (None, "0")
             or "transfer-encoding" in request.headers
         ):
@@ -135,6 +137,9 @@ def _install_mesh_collect_route(app: FastAPI, site, launch_id: str, *, owner, sc
             if any(re.fullmatch(r"[1-9][0-9]{0,18}", value) is None for value in (device_id, address_id)):
                 raise ValueError("invalid identity")
             device, address = require_id(int(device_id)), require_id(int(address_id))
+            selected_radio = int(radio) if radio_selector and radio is not None else None
+            if radio_selector and (radio is None or radio not in {"1", "2", "3"}):
+                raise ValueError("invalid radio")
         except ValueError:
             raise HTTPException(400, "invalid integer Mesh-Link identity", headers=_NO_STORE) from None
         if runtime_owner is None and (owner is None or (device, address) != (target_id(owner.request), owner.request.address_id)):
@@ -145,6 +150,7 @@ def _install_mesh_collect_route(app: FastAPI, site, launch_id: str, *, owner, sc
             return {
                 "site_id": encode_id(site.site_id), "launch_id": launch_id,
                 "device_id": encode_id(device), "address_id": encode_id(address),
+                **({"radio": selected_radio} if radio_selector else {}),
                 **run_native_finite_ssh_collection(scheduler,site=site,operation=operation,
                     device_id=device,address_id=address,dispatch_id=request.headers.get(request_header),
                     runtime_owner=runtime_owner,fixed_owner=owner if runtime_owner is None else None),
@@ -156,19 +162,24 @@ def _install_mesh_collect_route(app: FastAPI, site, launch_id: str, *, owner, sc
 
     @app.post(f"/api/v2/integer/catalog/{route_name}/collect/recover")
     def recover_mesh(request: Request,response: Response,site_id: str,requested_launch_id: str,
-                     device_id: str,address_id: str) -> dict:
+                     device_id: str,address_id: str,radio: str | None = None) -> dict:
         response.headers.update(_NO_STORE)
         if getattr(request.state,"desktop_session_authenticated",False) is not True:
             raise HTTPException(401,"desktop session required",headers=_NO_STORE)
         if (site_id,requested_launch_id)!=(str(site.site_id),launch_id):
             raise HTTPException(409,"persistent V2 Mesh-Link scope changed",headers=_NO_STORE)
-        if (sorted(k for k,_ in request.query_params.multi_items())!=["address_id","device_id","requested_launch_id","site_id"]
+        expected_keys = (["address_id","device_id","radio","requested_launch_id","site_id"] if radio_selector
+                         else ["address_id","device_id","requested_launch_id","site_id"])
+        if (sorted(k for k,_ in request.query_params.multi_items())!=expected_keys
                 or request.headers.get("content-length") not in (None,"0") or "transfer-encoding" in request.headers):
             raise HTTPException(400,"exact Mesh-Link recovery scope required",headers=_NO_STORE)
         try:
             if any(re.fullmatch(r"[1-9][0-9]{0,18}",value) is None for value in (device_id,address_id)):
                 raise ValueError("invalid identity")
             device,address=require_id(int(device_id)),require_id(int(address_id))
+            selected_radio = int(radio) if radio_selector and radio is not None else None
+            if radio_selector and (radio is None or radio not in {"1", "2", "3"}):
+                raise ValueError("invalid radio")
         except ValueError:
             raise HTTPException(400,"invalid integer Mesh-Link identity",headers=_NO_STORE) from None
         ticket=request.headers.get(request_header)
@@ -183,7 +194,8 @@ def _install_mesh_collect_route(app: FastAPI, site, launch_id: str, *, owner, sc
         except (OSError,RuntimeError,ValueError,DatabaseError):
             confirmed=False
         return {"site_id":encode_id(site.site_id),"launch_id":launch_id,"device_id":encode_id(device),
-                "address_id":encode_id(address),"status":"drained" if confirmed else "unconfirmed"}
+                "address_id":encode_id(address),**({"radio":selected_radio} if radio_selector else {}),
+                "status":"drained" if confirmed else "unconfirmed"}
 
 
 def install_persistent_mr_mesh_collect_route(app: FastAPI, site, launch_id: str, *, owner=None, scheduler=None, runtime_owner=None) -> None:
@@ -201,4 +213,14 @@ def install_persistent_mr_switch_history_collect_route(app: FastAPI, site, launc
         operation="MR_MESH_SWITCH_HISTORY", route_name="mr-mesh-switch-history",
         request_header="x-netconsole-mr-switch-history-request",
         target_id=lambda target: target.device_id, runtime_owner=runtime_owner,
+    )
+
+
+def install_persistent_mr_channel_busy_collect_route(app: FastAPI, site, launch_id: str, *, scheduler=None, runtime_owner=None) -> None:
+    from netconsole.backend.v2_product_runtime_mesh import RuntimeMrChannelBusyOwner
+    _install_mesh_collect_route(
+        app, site, launch_id, owner=None, scheduler=scheduler, owner_type=RuntimeMrChannelBusyOwner,
+        operation="MR_CHANNEL_BUSY", route_name="mr-channel-busy",
+        request_header="x-netconsole-mr-channel-busy-request",
+        target_id=lambda target: target.device_id, runtime_owner=runtime_owner, radio_selector=True,
     )

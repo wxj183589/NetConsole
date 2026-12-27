@@ -91,6 +91,46 @@ def test_switch_upgrade_from_already_configured_native_preserves_exact_prior(pri
             assert db.execute(f"SELECT * FROM {table}").fetchall()==saved.execute(f"SELECT * FROM {table}").fetchall()
 
 
+def test_channel_busy_upgrade_preserves_tasks_history_and_adds_its_own_facts(prior, tmp_path):
+    from netconsole.repositories.v2_config_snapshot_schema import (
+        require_channel_busy_schema, require_config_snapshot_schema, require_mr_switch_history_schema,
+    )
+
+    view, backup, old = prior
+    upgrade_stopped_config_schema(view, backup_root=backup, recheck_stopped=lambda: True)
+    switch_backup = tmp_path / "switch-history-backup"
+    switch_backup.mkdir()
+    for path in view.directory.iterdir():
+        shutil.copyfile(path, switch_backup / path.name)
+    upgrade_stopped_config_schema(
+        view, backup_root=switch_backup, recheck_stopped=lambda: True,
+        capability="MR_SWITCH_HISTORY_SCHEMA_V1",
+    )
+    channel_backup = tmp_path / "channel-busy-backup"
+    channel_backup.mkdir()
+    for path in view.directory.iterdir():
+        shutil.copyfile(path, channel_backup / path.name)
+    upgrade_stopped_config_schema(
+        view, backup_root=channel_backup, recheck_stopped=lambda: True,
+        capability="MR_CHANNEL_BUSY_SCHEMA_V1",
+    )
+    require_channel_busy_schema(view)
+    require_mr_switch_history_schema(view)
+    require_config_snapshot_schema(view)
+    admission = admit_collection_task(
+        view, operation="MR_CHANNEL_BUSY", session_id=None, source_id=1, generation_id=1,
+        device_id=1, address_id=1, role="PRIMARY", admitted_at_ns=30,
+    )
+    finish_collection_task(
+        view, admission, outcome="FAILED", error_code="synthetic", observed_at_ns=31,
+    )
+    with sqlite3.connect(view.directory / "history.sqlite3") as db:
+        assert db.execute("SELECT operation,outcome FROM collection_history_index ORDER BY task_id").fetchall() == [
+            ("HEARTBEAT", "FAILED"), ("MR_CHANNEL_BUSY", "FAILED"),
+        ]
+        assert db.execute("SELECT count(*) FROM mr_channel_busy_facts").fetchone() == (0,)
+
+
 def test_quick_ping_upgrade_adds_shared_contract_without_raw_identity(prior, tmp_path):
     from netconsole.repositories.v2_config_snapshot_schema import require_quick_ping_history_schema
 
