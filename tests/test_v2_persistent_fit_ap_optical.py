@@ -393,7 +393,7 @@ def test_native_optical_run_raw_first_and_no_late_current(native_optics, monkeyp
     )
     assert cursor is None
     if case == "valid":
-        assert len(rows) == 1 and rows[0][4:] == (101, -7.55, -6.09)
+        assert len(rows) == 1 and rows[0][4:] == (101, -7.55, -6.09, "unknown", "unknown")
     else:
         assert rows == []
         with closing(site._open("dynamic")) as db:
