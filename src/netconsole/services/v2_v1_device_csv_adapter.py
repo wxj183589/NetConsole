@@ -1,4 +1,4 @@
-"""Adapt confirmed V1 CSV device rows to the existing V2 create-only table."""
+"""Adapt confirmed V1 CSV rows to the native V2 device import contract."""
 
 import csv
 from io import StringIO
@@ -10,7 +10,14 @@ _NAME = "设备名称"
 _PRIMARY = "主用地址"
 _BACKUP = "备用地址"
 _KIND = "设备类型"
-_OUTPUT_HEADERS = ("名称", "类型", "主地址", "备用地址")
+_OUTPUT_HEADERS = (
+    "名称", "类型", "主地址", "备用地址", "设备ID", "原主用地址",
+    "建设阶段", "当前工作状态", "投运状态",
+)
+_SUPPORTED = {
+    _NAME, _PRIMARY, _BACKUP, _KIND, "设备ID", "原主用地址",
+    "建设阶段", "当前工作状态", "投运状态",
+}
 _V1_KIND = {
     "SW": "switch",
     "AC": "ac",
@@ -56,13 +63,21 @@ def read_v1_device_csv(filename: str, content: bytes) -> tuple[list[str], str, N
             if len(cells) != len(header):
                 raise ValueError(f"第 {line} 行字段数与表头不一致")
             for index, value in enumerate(cells):
-                if header[index] not in required and value.strip():
+                if header[index] not in _SUPPORTED and value.strip():
                     raise ValueError(f"第 {line} 行包含导入范围外的非空字段，请清空后重试")
             raw_kind = cells[indexes[_KIND]].strip()
             kind = _V1_KIND.get(raw_kind)
             if kind is None:
                 raise ValueError(f"第 {line} 行设备类型不受支持")
-            writer.writerow((cells[indexes[_NAME]], kind, cells[indexes[_PRIMARY]], cells[indexes[_BACKUP]]))
+            def value(column: str) -> str:
+                index = indexes.get(column)
+                return "" if index is None else cells[index]
+
+            writer.writerow((
+                value(_NAME), kind, value(_PRIMARY), value(_BACKUP),
+                value("设备ID"), value("原主用地址"), value("建设阶段"),
+                value("当前工作状态"), value("投运状态"),
+            ))
         normalized = output.getvalue()
         if count == 0:
             raise ValueError("V1 CSV 没有设备记录")

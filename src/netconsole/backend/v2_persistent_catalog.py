@@ -2524,11 +2524,11 @@ def open_v2_persistent_catalog(
                 readback_device_import,DeviceImportRejected,BatchScopeChanged)
             preview=request.url.path.endswith("/preview")
             try:
-                text,destination,digest=parse_import_scope(payload,commit=not preview)
+                text,destination,digest,match_strategy,write_mode=parse_import_scope(payload,commit=not preview)
                 if preview:
-                    with runtime_metadata.hold_site() as (current,_,__):result=preview_device_import(current,text,destination)
+                    with runtime_metadata.hold_site() as (current,_,__):result=preview_device_import(current,text,destination,match_strategy,write_mode)
                 else:
-                    rows=mutate(writer,lambda current:create_device_import(current,text,destination,digest))
+                    rows=mutate(writer,lambda current:create_device_import(current,text,destination,digest,match_strategy,write_mode))
                     with runtime_metadata.hold_site() as (current,_,__):result={"rows":readback_device_import(current,destination,rows)}
             except DeviceImportRejected as exc:
                 raise HTTPException(409,detail={"code":"DEVICE_IMPORT_REJECTED","message":"设备导入未写入，请重新预览","details":{"errors":exc.errors}},headers=_NO_STORE) from None
