@@ -344,6 +344,14 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
                         (proof.item.raw_receipt_sha256,int(task_id)))
             current=client.get(path,params=params,headers=headers).json()
             assert current["reported_states"]=={"running":1,"offline":0,"other_known":0,"unknown":0}
+            assert current["group_names"]==["default"] and current["filtered_total_count"]==current["total_count"]==1
+            grouped=client.get(path,params=params|{"group_name":"default"},headers=headers)
+            assert grouped.status_code==200 and grouped.json()["items"]==current["items"]
+            assert grouped.json()["total_count"]==1 and grouped.json()["filtered_total_count"]==1
+            missing_group=client.get(path,params=params|{"group_name":"not-reported"},headers=headers)
+            assert missing_group.status_code==200 and missing_group.json()["items"]==[]
+            assert missing_group.json()["total_count"]==1 and missing_group.json()["filtered_total_count"]==0
+            assert client.get(path,params=params|{"group_name":"default","ungrouped":"true"},headers=headers).status_code==400
             unauth_params=params|{"role":"BACKUP","address":"192.0.2.45",
                 **{key:str(current[key]) for key in ("source_id","generation_id","observed_at_ns","evidence")}}
             unauth_path=path+"/unauthenticated"
