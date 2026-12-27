@@ -1,5 +1,5 @@
 """Persisted task summaries for the enrolled product and its closed read-only fallback."""
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import asdict
 from hashlib import sha256
 import re
@@ -7,6 +7,7 @@ from sqlite3 import DatabaseError
 
 from fastapi import FastAPI, HTTPException, Request, Response
 
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
     read_collection_history_task,
@@ -17,6 +18,33 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
 )
 
 _NO_STORE = {"Cache-Control": "no-store"}
+_TASK_RAW_MAX_BYTES = 4 * 1024 * 1024
+_TASK_RECEIPT_MAX_BYTES = 4096
+
+
+def _verify_task_raw_file_identity(root, site, item, payload):
+    """Re-read the exact indexed Raw pair under native file-identity pins."""
+    raw_root = site.directory / "raw"
+    raw_path = raw_root / item.raw_locator
+    receipt_path = raw_path.with_suffix(".receipt")
+    with ExitStack() as held:
+        folders = []
+        folder = raw_path.parent
+        while folder != raw_root:
+            folders.append(folder)
+            folder = folder.parent
+        for folder in reversed(folders):
+            _pin_raw_object(root, folder, held, directory=True)
+        raw_handle, raw_file_id = _pin_raw_object(root, raw_path, held)
+        receipt_handle, receipt_file_id = _pin_raw_object(root, receipt_path, held)
+        if (raw_file_id, receipt_file_id) != (item.raw_file_id, item.receipt_file_id):
+            raise PermissionError("persisted task Raw file identity changed")
+        raw_length = root.api.snapshot_length(raw_handle, _TASK_RAW_MAX_BYTES)
+        receipt_length = root.api.snapshot_length(receipt_handle, _TASK_RECEIPT_MAX_BYTES)
+        pinned_payload = root.api.read_snapshot(raw_handle, raw_length)
+        receipt = root.api.read_snapshot(receipt_handle, receipt_length)
+    if pinned_payload != payload or sha256(receipt).hexdigest() != item.raw_receipt_sha256:
+        raise PermissionError("persisted task Raw pair differs from its committed receipt")
 
 
 def install_closed_task_summaries(app: FastAPI, site, launch_id: str):
@@ -165,7 +193,7 @@ def install_persisted_task_history(app: FastAPI, site, launch_id: str, runtime):
         except ValueError:
             raise HTTPException(400,"invalid exact task Raw identity",headers=_NO_STORE) from None
         try:
-            with runtime.hold_site() as (owned, _, __):
+            with runtime.hold_site() as (owned, root, __):
                 selected=read_collection_history_task(owned,task)
                 if selected is None:
                     raise LookupError("persisted task not indexed")
@@ -174,6 +202,7 @@ def install_persisted_task_history(app: FastAPI, site, launch_id: str, runtime):
                 status=read_collection_task(owned,task)
                 if selected.operation!="SYSLOG":
                     evidence,payload=read_exact_persisted_task_raw(owned,task,session,receipt_sha256)
+                    _verify_task_raw_file_identity(root, owned, evidence, payload)
             if selected.operation=="SYSLOG":
                 # Syslog helper owns its independent allocation, close and
                 # segment proof leases. No generic read fallback.

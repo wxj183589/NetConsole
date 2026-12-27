@@ -1,4 +1,6 @@
 from contextlib import closing, contextmanager
+from hashlib import sha256
+from types import SimpleNamespace
 import sqlite3
 from threading import Event
 
@@ -179,3 +181,71 @@ def test_exact_tasks_summary_rejects_conflicting_persisted_status(collection_raw
     assert response.status_code == 409, response.text
     assert response.headers["cache-control"] == "no-store"
     assert tuple(path.read_bytes() for path in paths) == before
+
+
+@pytest.mark.parametrize("wrong_identity", [False, True])
+def test_exact_task_raw_route_rechecks_native_file_identities(collection_raw_pair, monkeypatch, wrong_identity):
+    from contextlib import ExitStack
+    from fastapi import FastAPI
+
+    view, admission, raw, receipt = collection_raw_pair
+    token, launch = "synthetic-desktop-session-task-raw-identity-12345", "a" * 32
+
+    class RootApi:
+        @staticmethod
+        def snapshot_length(path, limit):
+            length = path.stat().st_size
+            if length > limit:
+                raise ValueError("pinned task Raw exceeds its byte limit")
+            return length
+
+        @staticmethod
+        def read_snapshot(path, length):
+            with path.open("rb") as stream:
+                data = stream.read(length)
+            if len(data) != length:
+                raise ValueError("pinned task Raw changed during read")
+            return data
+
+    root = SimpleNamespace(api=RootApi())
+
+    @contextmanager
+    def hold_site():
+        with ExitStack() as held:
+            yield view, root, held
+
+    runtime = SimpleNamespace(hold_site=hold_site)
+
+    def pin_raw_object(_root, path, _held, *, directory=False, write=False):
+        if directory:
+            return path, "d" * 32
+        if path == raw:
+            identity = "f" * 32 if wrong_identity else "b" * 32
+        elif path == receipt:
+            identity = "c" * 32
+        else:
+            raise AssertionError(f"unexpected pinned path {path}")
+        return path, identity
+
+    monkeypatch.setattr(tasks_history, "_pin_raw_object", pin_raw_object)
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def authenticate_test_session(request, call_next):
+        request.state.desktop_session_authenticated = True
+        return await call_next(request)
+
+    tasks_history.install_persisted_task_history(app, view, launch, runtime)
+    endpoint = f"/api/v2/integer/tasks/history/{admission.task_id}/raw"
+    params = {
+        "site_id": str(view.site_id),
+        "requested_launch_id": launch,
+        "session_id": str(admission.session_id),
+        "receipt_sha256": sha256(receipt.read_bytes()).hexdigest(),
+    }
+    with TestClient(app) as client:
+        response = client.get(endpoint, params=params, headers={"x-netconsole-session": token})
+
+    assert response.status_code == (409 if wrong_identity else 200), response.text
+    if not wrong_identity:
+        assert response.content == raw.read_bytes()
