@@ -65,6 +65,10 @@ const ButtonStub = defineComponent({
   emits: ['click'],
   template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot /></button>',
 })
+const AlertStub = defineComponent({
+  props: { title: String },
+  template: '<div role="alert">{{ title }}</div>',
+})
 
 function snapshot(): IntegerUnattendedTasks {
   return {
@@ -776,6 +780,49 @@ describe('JobCenterView V2 product integration', () => {
       }
       expect(mocks.apiRequest).toHaveBeenCalledTimes(1)
       expect(mocks.downloadBackendResource).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('preserves the current task history page and cursor when loading the next page fails', async () => {
+    const row = {
+      session_id: 29, task_id: 28, operation: 'HEARTBEAT', state: 'COMPLETED',
+      device_id: 11, address_id: 22, role: 'BACKUP', device_name: '历史设备', current_address: '192.0.2.82',
+      admitted_at_ns: 100, completed_at_ns: 200, outcome: 'OBSERVED', fact_count: 1,
+      raw_receipt_sha256: 'a'.repeat(64), quick_ping_fact_evidence: null,
+      first_probe_received_at: null, last_probe_received_at: null,
+    }
+    mocks.apiRequest
+      .mockResolvedValueOnce({ site_id: scope.siteId, launch_id: scope.launchId, next_cursor: 10, unknown_time_count: 0, items: [row] })
+      .mockRejectedValueOnce(new Error('下一页暂时不可用'))
+      .mockResolvedValueOnce({ site_id: scope.siteId, launch_id: scope.launchId, next_cursor: null, unknown_time_count: 0, items: [{ ...row, session_id: 9, task_id: 8 }] })
+    const wrapper = mount(PersistentTaskHistory, {
+      props: scope,
+      global: { stubs: { 'el-button': ButtonStub, 'el-alert': AlertStub, RouterLink: true } },
+    })
+    try {
+      await wrapper.get('[data-testid="v2-task-history-query"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+      expect(wrapper.text()).toContain('Task 28')
+
+      const nextPage = wrapper.get('[data-testid="v2-task-history-next"]')
+      await nextPage.trigger('click')
+      await flushPromises()
+
+      expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+      expect(wrapper.text()).toContain('Task 28')
+      expect(wrapper.get('[role="alert"]').text()).toContain('下一页暂时不可用')
+      expect((nextPage.element as HTMLButtonElement).disabled).toBe(false)
+      expect(new URL(mocks.apiRequest.mock.calls[1][0], 'http://localhost').searchParams.get('before_session_id')).toBe('10')
+
+      await nextPage.trigger('click')
+      await flushPromises()
+
+      expect(new URL(mocks.apiRequest.mock.calls[2][0], 'http://localhost').searchParams.get('before_session_id')).toBe('10')
+      expect(wrapper.text()).toContain('Task 8')
+      expect(wrapper.text()).not.toContain('Task 28')
     } finally {
       wrapper.unmount()
     }
