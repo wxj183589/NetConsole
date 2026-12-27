@@ -206,7 +206,7 @@ def install_persistent_fit_ap_resources_route(
     @app.get("/api/v2/integer/catalog/ac-fit-ap-resources/history-events")
     def ac_fit_ap_resource_history_events(
         request: Request, response: Response, site_id: str, requested_launch_id: str,
-        ac_id: str, address_id: str, source_id: str, generation_id: str,
+        ac_id: str, address_id: str,
         from_ns: str, before_ns: str, after_ns: str | None = None, after_task_id: str | None = None,
         limit: int = Query(100, ge=1, le=100),
     ) -> dict:
@@ -216,8 +216,8 @@ def install_persistent_fit_ap_resources_route(
         if (site_id, requested_launch_id) != (str(site.site_id), launch_id):
             raise HTTPException(409, "AC resource History scope changed", headers=_NO_STORE)
         keys = [key for key, _ in request.query_params.multi_items()]
-        allowed = {"site_id", "requested_launch_id", "ac_id", "address_id", "source_id",
-                   "generation_id", "from_ns", "before_ns", "after_ns", "after_task_id", "limit"}
+        allowed = {"site_id", "requested_launch_id", "ac_id", "address_id",
+                   "from_ns", "before_ns", "after_ns", "after_task_id", "limit"}
         if len(keys) != len(set(keys)) or set(keys) - allowed:
             raise HTTPException(400, "invalid AC resource History event scope", headers=_NO_STORE)
         if (after_ns is None) != (after_task_id is None):
@@ -233,11 +233,11 @@ def install_persistent_fit_ap_resources_route(
             return parsed
 
         try:
-            ac, address, source, generation = map(_id, (ac_id, address_id, source_id, generation_id))
+            ac, address = map(_id, (ac_id, address_id))
             start, before = timestamp(from_ns, allow_zero=True), timestamp(before_ns, allow_zero=True)
             after = None if after_ns is None else (timestamp(after_ns, allow_zero=True), _id(after_task_id))
             predecessor, snapshots, more = read_fit_ap_resource_snapshot_event_page(
-                site, ac_id=ac, address_id=address, source_id=source, generation_id=generation,
+                site, ac_id=ac, address_id=address,
                 from_ns=start, before_ns=before, after=after, limit=limit,
             )
             from netconsole.application.rail_transit.v2_fit_ap_snapshot_events import project_fit_ap_snapshot_events
@@ -254,7 +254,6 @@ def install_persistent_fit_ap_resources_route(
             "model": "netconsole-v2-ac-fit-ap-history-events", "schema_version": 1,
             "site_id": encode_id(site.site_id), "launch_id": launch_id,
             "ac_id": encode_id(ac), "address_id": encode_id(address),
-            "source_id": encode_id(source), "generation_id": encode_id(generation),
             "from_ns": str(start), "before_ns": str(before),
             "coverage": "COMMITTED_COMPLETE_AC_RESOURCE_FACTS_WITH_RAW_RECEIPTS",
             "projection": "EXPLICIT_APID_STATE_CHANGES_ONLY_ABSENCE_IS_NOT_OFFLINE",

@@ -97,13 +97,13 @@ def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(enroll
     app.add_middleware(DesktopSessionMiddleware, token=token)
     install_persistent_fit_ap_resources_route(app, view, launch_id)
     direct_page = resource_repository.read_fit_ap_resource_snapshot_event_page(
-        view, ac_id=ac_id, address_id=address, source_id=source, generation_id=generation,
+        view, ac_id=ac_id, address_id=address,
         from_ns=0, before_ns=100_000,
     )
     assert len(direct_page[1]) == 2
     params = {
         "site_id": str(site.site_id), "requested_launch_id": launch_id, "ac_id": str(ac_id),
-        "address_id": str(address), "source_id": str(source), "generation_id": str(generation),
+        "address_id": str(address),
         "from_ns": "0", "before_ns": "100000", "limit": "1",
     }
     with TestClient(app) as client:

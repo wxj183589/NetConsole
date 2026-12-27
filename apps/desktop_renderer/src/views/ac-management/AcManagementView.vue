@@ -32,6 +32,7 @@ import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
 import { getFitApAcWebTarget, getFitApResourceCurrent, getFitApUnauthenticatedCurrent } from '../../api/v2FitApResources'
 import type { FitApAcWebSelection, FitApResourceCurrent, FitApUnauthenticatedPage } from '../../api/v2FitApResources'
+import AcFitApHistoryEvents from './AcFitApHistoryEvents.vue'
 import { getAcResourceBatch, stopAcResourceBatch } from '../../api/v2AcResourceBatch'
 import type { AcResourceBatchStatus } from '../../api/v2AcResourceBatch'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
@@ -2135,6 +2136,10 @@ function formatBytes(value: number): string {
               :device-id="nativeControllerDetail.device.device_id" :address-id="nativeAcResourceAddress.address_id" :address-role="nativeAcResourceAddress.role" />
             <el-button v-if="nativeHistorySiteId && nativeAcResourceAddress" data-testid="native-ac-ap-connection-open"
               @click="openNativeApConnectionEvidence">查询近 24 小时 AP 连接事件</el-button>
+            <AcFitApHistoryEvents
+              v-if="nativeHistorySiteId && nativeAcResourceAddress"
+              :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId"
+              :ac-id="nativeControllerDetail.device.device_id" :address-id="nativeAcResourceAddress.address_id" />
             <NativeApConnectionEvidence v-if="nativeApConnectionEvidenceTarget"
               :target="nativeApConnectionEvidenceTarget" />
           </div>

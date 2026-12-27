@@ -7,7 +7,7 @@ and only a unique AC-scoped integer APID can carry state across observations.
 from __future__ import annotations
 
 import re
-from typing import Iterable
+from collections.abc import Iterable
 
 from netconsole.core.ap_identity.normalizers import normalize_mac_key
 from netconsole.core.v2_integer_identity import encode_id, require_id

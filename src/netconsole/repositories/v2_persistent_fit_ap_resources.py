@@ -319,7 +319,7 @@ def fit_ap_resource_fact_exists(site: _ReadOnlySite, *, task_id: int) -> bool:
 
 
 def read_fit_ap_resource_snapshot_event_page(
-    site: _ReadOnlySite, *, ac_id: int, address_id: int, source_id: int, generation_id: int,
+    site: _ReadOnlySite, *, ac_id: int, address_id: int,
     from_ns: int, before_ns: int, after: tuple[int, int] | None = None, limit: int = 100,
 ) -> tuple[dict | None, list[dict], bool]:
     """Read complete AC resource Facts and their exact committed Raw receipts.
@@ -332,7 +332,7 @@ def read_fit_ap_resource_snapshot_event_page(
             or type(from_ns) is not int or type(before_ns) is not int or not 0 <= from_ns < before_ns
             or before_ns - from_ns > 31 * 86400 * 10**9):
         raise ValueError("invalid AC resource History page scope")
-    ac_id, address_id, source_id, generation_id = map(require_id, (ac_id, address_id, source_id, generation_id))
+    ac_id, address_id = map(require_id, (ac_id, address_id))
     if after is not None and (type(after) is not tuple or len(after) != 2 or any(type(value) is not int or value < 0 for value in after)):
         raise ValueError("invalid AC resource History cursor")
     with _ac_transaction_guard(site), closing(site._open("static")) as static:
@@ -345,7 +345,7 @@ def read_fit_ap_resource_snapshot_event_page(
             db.execute("PRAGMA query_only=ON")
             _qualify(db, site.site_id, "history", "fit_ap_resource_facts", _FIT_AP_RESOURCE_FACTS_DDL)
             _verify_collection_schema(db, "history")
-            scope = (site.site_id, ac_id, address_id, source_id, generation_id, from_ns, before_ns)
+            scope = (site.site_id, ac_id, address_id, from_ns, before_ns)
             cursor_clause = "" if after is None else "AND (f.observed_at_ns>? OR (f.observed_at_ns=? AND f.task_id>?)) "
             cursor_values = () if after is None else (after[0], after[0], after[1])
             raw_rows = db.execute(
@@ -354,7 +354,7 @@ def read_fit_ap_resource_snapshot_event_page(
                           c.receipt_file_id,c.raw_locator,c.fact_count,c.outcome,c.operation,c.device_id,
                           c.address_id,c.source_id,c.generation_id,c.observed_at_ns
                    FROM fit_ap_resource_facts AS f JOIN collection_history_index AS c ON c.task_id=f.task_id
-                   WHERE f.site_id=? AND f.ac_id=? AND f.address_id=? AND f.source_id=? AND f.generation_id=?
+                   WHERE f.site_id=? AND f.ac_id=? AND f.address_id=?
                      AND f.observed_at_ns>=? AND f.observed_at_ns<? """ + cursor_clause +
                 """ AND c.operation='AC_FIT_AP_RESOURCES' AND c.outcome='OBSERVED'
                     AND c.device_id=f.ac_id AND c.address_id=f.address_id AND c.source_id=f.source_id
@@ -374,7 +374,7 @@ def read_fit_ap_resource_snapshot_event_page(
                               c.receipt_file_id,c.raw_locator,c.fact_count,c.outcome,c.operation,c.device_id,
                               c.address_id,c.source_id,c.generation_id,c.observed_at_ns
                        FROM fit_ap_resource_facts AS f JOIN collection_history_index AS c ON c.task_id=f.task_id
-                       WHERE f.site_id=? AND f.ac_id=? AND f.address_id=? AND f.source_id=? AND f.generation_id=?
+                       WHERE f.site_id=? AND f.ac_id=? AND f.address_id=?
                          AND (f.observed_at_ns<? OR (f.observed_at_ns=? AND f.task_id<?))
                          AND c.operation='AC_FIT_AP_RESOURCES' AND c.outcome='OBSERVED'
                          AND c.device_id=f.ac_id AND c.address_id=f.address_id AND c.source_id=f.source_id
@@ -382,7 +382,7 @@ def read_fit_ap_resource_snapshot_event_page(
                          AND c.raw_receipt_sha256 IS NOT NULL AND c.raw_file_id IS NOT NULL
                          AND c.receipt_file_id IS NOT NULL AND c.raw_locator IS NOT NULL
                        ORDER BY f.observed_at_ns DESC,f.task_id DESC LIMIT 1""",
-                    (site.site_id, ac_id, address_id, source_id, generation_id, first[7], first[7], first[0]),
+                    (site.site_id, ac_id, address_id, first[7], first[7], first[0]),
                 ).fetchone()
                 if prior is not None:
                     predecessor = _event_snapshot(prior)
