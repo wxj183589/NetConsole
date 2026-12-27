@@ -152,8 +152,8 @@ def test_v1_csv_adapter_maps_confirmed_core_columns_and_utf8_bom():
 
     assert sheets == ["CSV"] and columns is None
     assert table == (
-        "\u540d\u79f0\t\u7c7b\u578b\t\u4e3b\u5730\u5740\t\u5907\u7528\u5730\u5740\n"
-        "\nSwitch A\tswitch\t192.0.2.1\t192.0.2.2\nAC A\tac\t192.0.2.3\t\n"
+        "\u540d\u79f0\t\u7c7b\u578b\t\u4e3b\u5730\u5740\t\u5907\u7528\u5730\u5740\t\u8bbe\u5907ID\t\u539f\u4e3b\u7528\u5730\u5740\t\u5efa\u8bbe\u9636\u6bb5\t\u5f53\u524d\u5de5\u4f5c\u72b6\u6001\t\u6295\u8fd0\u72b6\u6001\n"
+        "\nSwitch A\tswitch\t192.0.2.1\t192.0.2.2\t\t\t\t\t\nAC A\tac\t192.0.2.3\t\t\t\t\t\t\n"
     )
 
 
@@ -167,7 +167,7 @@ def test_v1_csv_adapter_accepts_supported_text_encodings(encoding):
     )
     _, table, _ = read_v1_device_csv("devices.csv", source.encode(encoding))
 
-    assert "\u4ea4\u6362\u673aA\tswitch\t192.0.2.1\t\n" in table
+    assert "\u4ea4\u6362\u673aA\tswitch\t192.0.2.1\t\t\t\t\t\t\n" in table
 
 
 @pytest.mark.parametrize("field", ["password", "unknown"])
@@ -213,6 +213,19 @@ def test_v1_csv_adapter_maps_each_declared_v1_device_type(source_kind, expected)
     _, table, _ = read_v1_device_csv("devices.csv", source.encode("utf-8"))
 
     assert table.splitlines()[1].split("\t")[1] == expected
+
+
+@pytest.mark.parametrize(("status", "expected"), [
+    ("in_service", "included"), ("在用", "included"),
+    ("not_integrated", "excluded"), ("未并网", "excluded"),
+    ("commissioning", "excluded"), ("调试中", "excluded"),
+    ("suspended", "excluded"), ("暂停使用", "excluded"),
+    ("retired", "excluded"), ("已退役", "excluded"),
+])
+def test_v1_operation_status_uses_the_v1_model_mapping(status, expected):
+    from netconsole.repositories.v2_persistent_device_import import _normalize_operation_status
+
+    assert _normalize_operation_status(status) == expected
 
 
 def test_rejects_oversized_workbook_without_materializing_archive():

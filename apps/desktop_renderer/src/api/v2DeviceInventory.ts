@@ -98,7 +98,8 @@ export function retireDeviceSelection(siteId:string,launchId:string,targets:Devi
 
 export interface DeviceImportRow {line:number;name:string;kind:string;primary_address:string;backup_address:string|null}
 export interface DeviceImportError {line:number;message:string;field?:'name'|'kind'|'primary_address'|'backup_address'}
-export interface DeviceImportPreview {site_id:IntegerWireId;launch_id:string;rows:DeviceImportRow[];errors:DeviceImportError[];preview_digest:string|null}
+export interface DeviceImportPreviewRow extends DeviceImportRow { action:'CREATE'|'UPDATE'|'UNCHANGED'; match_strategy:string; match_basis:string; device_id:string|null }
+export interface DeviceImportPreview {site_id:IntegerWireId;launch_id:string;rows:DeviceImportPreviewRow[];errors:DeviceImportError[];preview_digest:string|null}
 export function readDeviceImportWorkbook(siteId:string,launchId:string,file:File,sheetName?:string) {
   const params=new URLSearchParams({site_id:siteId,requested_launch_id:launchId,filename:file.name})
   if(sheetName!==undefined)params.set('sheet_name',sheetName)
@@ -107,13 +108,13 @@ export function readDeviceImportWorkbook(siteId:string,launchId:string,file:File
     method:'POST',headers:{'Content-Type':contentType},body:file,coalesce:false,
   })
 }
-export function previewDeviceBatchImport(siteId:string,launchId:string,text:string,destination:DeviceBatchDestination|null) {
+export function previewDeviceBatchImport(siteId:string,launchId:string,text:string,destination:DeviceBatchDestination|null,matchStrategy='SITE_PRIMARY_IP',writeMode='CREATE_ONLY') {
   const params=new URLSearchParams({site_id:siteId,requested_launch_id:launchId})
-  return apiRequest<DeviceImportPreview>(`/api/v2/integer/catalog/devices/batch-create/preview?${params}`,{method:'POST',body:JSON.stringify({text,destination}),coalesce:false})
+  return apiRequest<DeviceImportPreview>(`/api/v2/integer/catalog/devices/batch-create/preview?${params}`,{method:'POST',body:JSON.stringify({text,destination,match_strategy:matchStrategy,write_mode:writeMode}),coalesce:false})
 }
-export function createDeviceBatchImport(siteId:string,launchId:string,text:string,destination:DeviceBatchDestination|null,previewDigest:string) {
+export function createDeviceBatchImport(siteId:string,launchId:string,text:string,destination:DeviceBatchDestination|null,previewDigest:string,matchStrategy='SITE_PRIMARY_IP',writeMode='CREATE_ONLY') {
   const params=new URLSearchParams({site_id:siteId,requested_launch_id:launchId})
-  return apiRequest<{site_id:IntegerWireId;launch_id:string;rows:(DeviceImportRow&{device_id:IntegerWireId})[]}>(`/api/v2/integer/catalog/devices/batch-create?${params}`,{method:'POST',body:JSON.stringify({text,destination,preview_digest:previewDigest}),coalesce:false})
+  return apiRequest<{site_id:IntegerWireId;launch_id:string;rows:(DeviceImportPreviewRow&{device_id:IntegerWireId})[]}>(`/api/v2/integer/catalog/devices/batch-create?${params}`,{method:'POST',body:JSON.stringify({text,destination,preview_digest:previewDigest,match_strategy:matchStrategy,write_mode:writeMode}),coalesce:false})
 }
 export function startDeviceBatchImportReceiptExport(siteId:string,launchId:string,destinationLabel:string,rows:(DeviceImportRow&{device_id:string})[]) {
   return apiRequest<{id:string}>(
