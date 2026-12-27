@@ -1,5 +1,6 @@
 import asyncio
 import gzip
+import time
 from datetime import datetime
 from hashlib import sha256
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from netconsole.application.rail_transit import v2_local_mesh_log as mesh
+from netconsole.backend import v2_local_mesh_log as backend_mesh
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
 from netconsole.backend.v2_local_mesh_log import (
     LOCAL_MESH_INSPECT_PATH,
@@ -36,7 +38,8 @@ def app(site):
     app = FastAPI()
     app.add_middleware(DesktopSessionMiddleware, token="synthetic")
     install_local_mesh_log_inspection(app, site, "a" * 32)
-    return app
+    yield app
+    app.state.clear_local_mesh_reports()
 
 
 def _post(app, body, *, headers=None, **params):
@@ -90,6 +93,67 @@ def test_full_local_analysis_returns_source_bound_json_report_without_database_s
         assert client.get(LOCAL_MESH_INSPECT_PATH + "/reports/" + result["report_id"], params={
             "site_id": "42", "requested_launch_id": "a" * 32,
         }, headers={"X-NetConsole-Session": "synthetic"}).status_code == 409
+        report_id = result["report_id"]
+    app.state.clear_local_mesh_reports()
+    with TestClient(app) as client:
+        assert client.get(LOCAL_MESH_INSPECT_PATH + "/reports/" + report_id, params={
+            "site_id": "41", "requested_launch_id": "a" * 32,
+        }, headers={"X-NetConsole-Session": "synthetic"}).status_code == 404
+
+
+def test_full_local_analysis_rejects_report_size_during_bounded_encoding(app, monkeypatch):
+    monkeypatch.setattr(backend_mesh, "_REPORT_TTL_SECONDS", 0.01)
+    monkeypatch.setattr(mesh, "MESH_REPORT_MAX_BYTES", 256)
+    with TestClient(app) as client:
+        response = client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params={
+            **_SCOPE, "source_name": "mr.log",
+        }, headers=_HEADERS, content=_CLOCK + _ACTIVE)
+    assert response.status_code == 413
+
+
+def test_full_local_analysis_bounds_record_and_issue_materialization(app, monkeypatch):
+    monkeypatch.setattr(mesh, "_MAX_ANALYSIS_ENTRIES", 1)
+    raw = _CLOCK + _ACTIVE + _CLOCK.replace(b"33.579 (3)", b"34.579 (4)") + _STANDBY
+    with TestClient(app) as client:
+        response = client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params={
+            **_SCOPE, "source_name": "mr.log",
+        }, headers=_HEADERS, content=raw)
+    assert response.status_code == 413
+
+
+def test_expired_report_payload_is_released_by_its_timer(app, monkeypatch):
+    monkeypatch.setattr(backend_mesh, "_REPORT_TTL_SECONDS", 0.02)
+    raw = _CLOCK + _ACTIVE
+    with TestClient(app) as client:
+        response = client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params={
+            **_SCOPE, "source_name": "mr.log",
+        }, headers=_HEADERS, content=raw)
+    assert response.status_code == 200
+    report_id = response.json()["report_id"]
+    deadline = time.monotonic() + 1
+    while time.monotonic() < deadline:
+        with TestClient(app) as client:
+            expired = client.get(LOCAL_MESH_INSPECT_PATH + "/reports/" + report_id, params={
+                "site_id": "41", "requested_launch_id": "a" * 32,
+            }, headers={"X-NetConsole-Session": "synthetic"})
+        if expired.status_code == 404:
+            break
+        time.sleep(0.005)
+    assert expired.status_code == 404
+
+
+def test_ended_catalog_lease_releases_report_payload(app, site):
+    raw = _CLOCK + _ACTIVE
+    with TestClient(app) as client:
+        response = client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params={
+            **_SCOPE, "source_name": "mr.log",
+        }, headers=_HEADERS, content=raw)
+        report_id = response.json()["report_id"]
+        site.active = lambda: False
+        download = client.get(LOCAL_MESH_INSPECT_PATH + "/reports/" + report_id, params={
+            "site_id": "41", "requested_launch_id": "a" * 32,
+        }, headers={"X-NetConsole-Session": "synthetic"})
+    assert download.status_code == 404
 
 
 def test_stream_accepts_split_bom_and_concatenated_gzip_members():

@@ -1127,7 +1127,10 @@ def open_v2_persistent_catalog(
             return signal_shutdowns(actions)
 
         def signal_local_product_shutdowns():
-            actions = [("local_diagnostic", local_host_diagnostic.request_shutdown)]
+            actions = [
+                ("local_diagnostic", local_host_diagnostic.request_shutdown),
+                ("local_mesh_reports", app.state.clear_local_mesh_reports),
+            ]
             if runtime_terminal is not None:
                 actions.append(("terminal", runtime_terminal.request_shutdown))
             return signal_shutdowns(actions)

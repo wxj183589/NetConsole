@@ -3,14 +3,17 @@
 import json
 import re
 import zlib
+from collections.abc import Callable, Iterator
 from datetime import datetime
 from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
 
 from netconsole.models.mesh_log_models import ImportedLogFile, dataclass_to_json_dict
 from netconsole.parsers.mesh_log_parser import (
     TIMESTAMP_RE,
+    MeshLinkTableLimit,
     parse_log_timestamp_line,
     parse_mesh_link_table,
 )
@@ -22,8 +25,13 @@ from netconsole.services.mesh_log_analysis_service import (
 from netconsole.utils.text_encoding import decode_bytes_with_fallback
 
 MAX_MESH_LOG_BYTES = 100 * 1024 * 1024
+MESH_REPORT_MAX_BYTES = 100 * 1024 * 1024
 MESH_PREVIEW_BYTES = 64 * 1024
 _MAX_ROWS = 100
+_MAX_ANALYSIS_ENTRIES = 20_000
+_MAX_ANALYSIS_LINE_CHARS = 64 * 1024
+_TEXT_LINE_END = re.compile(r"\r\n|[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
+_ANALYSIS_ROW = re.compile(r"\s*\[")
 _LINE_END = re.compile(rb"\r\n|[\r\n]")
 _ClockKey = tuple[str, datetime | None, str | None]
 
@@ -37,6 +45,51 @@ def _safe_source_name(value: str) -> str:
 
 class MeshInspectionLimit(ValueError):
     pass
+
+
+def _analysis_lines(text: str, check_active: Callable[[], None]) -> Iterator[str]:
+    start = 0
+    for boundary in _TEXT_LINE_END.finditer(text):
+        check_active()
+        if boundary.start() - start > _MAX_ANALYSIS_LINE_CHARS:
+            if _ANALYSIS_ROW.match(text, start):
+                raise MeshInspectionLimit("MESH analysis row exceeds the supported line limit")
+            yield ""
+        else:
+            yield text[start:boundary.start()]
+        start = boundary.end()
+    if start < len(text):
+        check_active()
+        if len(text) - start > _MAX_ANALYSIS_LINE_CHARS:
+            if _ANALYSIS_ROW.match(text, start):
+                raise MeshInspectionLimit("MESH analysis row exceeds the supported line limit")
+            yield ""
+        else:
+            yield text[start:]
+
+
+def _encode_analysis_report(header: dict, sections: dict, check_active: Callable[[], None]) -> bytes:
+    payload = BytesIO()
+
+    def append(chunk: bytes) -> None:
+        if payload.tell() + len(chunk) > MESH_REPORT_MAX_BYTES:
+            raise MeshInspectionLimit("MESH analysis report exceeds the supported byte limit")
+        payload.write(chunk)
+
+    def encode(value) -> bytes:
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    append(encode(header)[:-1])
+    for key, rows in sections.items():
+        append(b"," + encode(key) + b":[")
+        for index, row in enumerate(rows):
+            check_active()
+            if index:
+                append(b",")
+            append(encode(dataclass_to_json_dict(row)))
+        append(b"]")
+    append(b"}")
+    return payload.getvalue()
 
 
 def _decode(raw: bytes) -> str:
@@ -268,13 +321,36 @@ class LocalMeshLogInspection:
             **fields,
         }
 
-    def analyze_report(self, *, expected_sha256: str | None, source_name: str) -> tuple[dict, bytes]:
+    def analyze_report(
+        self, *, expected_sha256: str | None, source_name: str, check_active: Callable[[], None],
+    ) -> tuple[dict, bytes]:
         inspection = self.result(expected_sha256=expected_sha256)
         if self._content is None:
             raise ValueError("complete MESH analysis content was not retained")
         source_label = _safe_source_name(source_name)
-        text = _decode(bytes(self._content))
-        records, issues = parse_mesh_link_table(text, source_label=source_label, source_file=source_label)
+        content = self._content
+        self._content = None
+        text = None
+        for encoding in ("utf-8-sig", "utf-8", "gb18030", "cp936"):
+            try:
+                text = content.decode(encoding)
+                break
+            except UnicodeDecodeError:
+                continue
+        if text is None:
+            raise ValueError("MESH log text encoding is unsupported")
+        del content
+        if "\ufeff" in text:
+            text = text.replace("\ufeff", "")
+        try:
+            records, issues = parse_mesh_link_table(
+                _analysis_lines(text, check_active), source_label=source_label, source_file=source_label,
+                max_entries=_MAX_ANALYSIS_ENTRIES,
+            )
+        except MeshLinkTableLimit as exc:
+            raise MeshInspectionLimit(str(exc)) from exc
+        del text
+        check_active()
         records, duplicate_counts = merge_and_deduplicate(records)
         imported = ImportedLogFile(
             path=Path(source_label),
@@ -288,6 +364,7 @@ class LocalMeshLogInspection:
             error_count=sum(issue.severity == "ERROR" for issue in issues),
         )
         events = analyze_active_events(records)
+        check_active()
         summary = build_summary([imported], records, events, issues, len(records) + imported.duplicate_count)
         report = {
             "schema": "netconsole.v2.local-mesh-analysis.v1",
@@ -297,13 +374,10 @@ class LocalMeshLogInspection:
                        "expanded_size": self.content_size, "raw_sha256": inspection["raw_sha256"],
                        "content_sha256": inspection["content_sha256"]},
             "summary": dataclass_to_json_dict(summary),
-            "records": [dataclass_to_json_dict(record) for record in records],
-            "events": [dataclass_to_json_dict(event) for event in events],
-            "issues": [dataclass_to_json_dict(issue) for issue in issues],
         }
-        payload = json.dumps(report, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        if len(payload) > MAX_MESH_LOG_BYTES:
-            raise MeshInspectionLimit("MESH analysis report exceeds the supported byte limit")
+        payload = _encode_analysis_report(
+            report, {"records": records, "events": events, "issues": issues}, check_active,
+        )
         return {"source": report["source"], "summary": report["summary"],
                 "report_id": report["analysis_id"], "report_sha256": sha256(payload).hexdigest(),
                 "report_size": len(payload), "record_count": len(records), "event_count": len(events),
