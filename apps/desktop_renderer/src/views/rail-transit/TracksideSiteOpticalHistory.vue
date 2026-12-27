@@ -77,7 +77,7 @@ async function open() {
         || (page.has_more && !cursorAdvances(afterId, page.next_cursor))) {
         throw new Error('FIT-AP 登记范围已变化')
       }
-      found.push(...page.items.filter(item => !item.retired))
+      found.push(...page.items)
       afterId = page.has_more ? page.next_cursor ?? undefined : undefined
       if (!page.has_more) break
     } while (true)
@@ -109,7 +109,7 @@ async function loadAddresses(deviceId: string) {
       })
       if (request.signal.aborted || current !== generation) return
       if (String(detail.site_id) !== String(props.siteId) || detail.launch_id !== props.launchId
-        || String(detail.device.device_id) !== deviceId || detail.device.kind !== 'fit_ap' || detail.device.retired
+        || String(detail.device.device_id) !== deviceId || detail.device.kind !== 'fit_ap'
         || !Array.isArray(detail.addresses.items)
         || (detail.addresses.has_more && !cursorAdvances(afterAddressId, detail.addresses.next_cursor))) {
         throw new Error('FIT-AP 登记地址已变化')
@@ -164,7 +164,7 @@ watch(selectedDeviceId, value => {
   <el-dialog v-model="visible" title="轨旁 AP 光衰历史" width="min(960px, 92vw)" destroy-on-close>
     <div class="site-optical-history-selectors">
       <el-select v-model="selectedDeviceId" filterable clearable :loading="loadingDevices" placeholder="选择 FIT-AP">
-        <el-option v-for="device in devices" :key="String(device.device_id)" :label="device.name + ' · ' + device.device_id" :value="String(device.device_id)" />
+        <el-option v-for="device in devices" :key="String(device.device_id)" :label="device.name + (device.retired ? ' · 已归档' : '') + ' · ' + device.device_id" :value="String(device.device_id)" />
       </el-select>
       <el-select v-model="selectedAddressId" clearable :disabled="loadingAddresses || !addresses.length" placeholder="选择管理地址">
         <el-option v-for="address in addresses" :key="String(address.address_id)" :label="address.role === 'PRIMARY' ? '主管理 · ' + address.address : '备用 · ' + address.address" :value="String(address.address_id)" />
