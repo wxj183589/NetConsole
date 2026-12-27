@@ -1,5 +1,5 @@
 import { afterEach,expect,it,vi } from 'vitest'
-import { getNativeMrHistory,getNativeMeshExactResult,type ExactMeshResultTarget,type MrHistoryTarget } from './v2NativeMrHistory'
+import { getNativeMrArchive,getNativeMrHistory,getNativeMeshExactResult,type ExactMeshResultTarget,type MrHistoryTarget } from './v2NativeMrHistory'
 const target:MrHistoryTarget={siteId:'8',launchId:'a'.repeat(32),deviceId:'11',addressId:'22',role:'BACKUP',from:'2026-12-21T00:00:00.000Z',before:'2026-12-22T00:00:00.000Z'}
 const from=BigInt(Date.parse(target.from))*1_000_000n, before=BigInt(Date.parse(target.before))*1_000_000n
 const item={task_id:17,session_id:18,source_id:19,generation_id:20,received_ns:String(from+1n),terminal_at_ns:String(from+2n),observed_address:'192.0.2.1',
@@ -15,6 +15,20 @@ it('peer command original receipt and terminal remain independent, exact route a
  expect(url.pathname).toContain('/mr-mesh-return/observations')
  expect(url.searchParams.get('role')).toBe('BACKUP')
  expect(url.searchParams.has('limit')).toBe(false)
+})
+
+it.each(['MR_CHANNEL_BUSY','MR_MESH_SWITCH_HISTORY'] as const)('requests and validates bounded %s archive pages',async operation=>{
+ const row={site_id:8,operation,device_id:11,address_id:22,role:'BACKUP',task_id:17,session_id:18,observed_at_ns:String(from+1n),
+   outcome:'RAW_ONLY',fact_count:null,raw_receipt_sha256:'b'.repeat(64),raw_locator:(operation==='MR_CHANNEL_BUSY'?'mr_channel_busy':'mr_mesh_switch_history')+'/session-18/1.raw'}
+ const archive={site_id:8,launch_id:target.launchId,device_id:11,address_id:22,role:'BACKUP',from_ns:String(from),before_ns:String(before),operation,
+   evidence:'NATIVE_LOCAL_SOURCE_TASKS_INDEXED',items:[row],next_cursor:null}
+ const fetchMock=vi.fn(async(_input:RequestInfo|URL)=>response(archive));vi.stubGlobal('fetch',fetchMock)
+ expect((await getNativeMrArchive(target,{signal:new AbortController().signal,operation})).items).toEqual([{...row,site_id:'8',device_id:'11',address_id:'22',task_id:'17',session_id:'18'}])
+ const url=new URL(String(fetchMock.mock.calls[0]?.[0]),'http://localhost')
+ expect(url.pathname).toContain(operation==='MR_CHANNEL_BUSY'?'/mr-channel-busy/archive':'/mr-mesh-switch-history/archive')
+ expect(url.searchParams.get('from_ns')).toBe(String(from))
+ vi.stubGlobal('fetch',vi.fn(async()=>response({...archive,items:[{...row,raw_locator:'mr_mesh_link/session-18/1.raw'}]})))
+ await expect(getNativeMrArchive(target,{signal:new AbortController().signal,operation})).rejects.toThrow('MR 归档记录')
 })
 it.each([{...page,evidence:'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED'},{...page,role:'PRIMARY'},
  {...page,items:[{...item,terminal_at_ns:String(from)}]},{...page,items:[{...item,received_ns:String(before)}]}])('rejects false peer scope or invalid original clock',async(value)=>{

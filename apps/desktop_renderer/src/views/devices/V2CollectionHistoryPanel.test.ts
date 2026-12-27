@@ -10,6 +10,8 @@ const exactSwitchHistoryMock=vi.hoisted(()=>vi.fn())
 vi.mock('../../api/v2PersistentTaskHistory',()=>({readExactSwitchHistory:exactSwitchHistoryMock}))
 const opticalMocks=vi.hoisted(()=>({getLocalOpticalHistory:vi.fn()}))
 vi.mock('../../api/v2FitApOptical',()=>opticalMocks)
+const nativeMrMocks=vi.hoisted(()=>({getNativeMrArchive:vi.fn()}))
+vi.mock('../../api/v2NativeMrHistory',()=>nativeMrMocks)
 import Panel from './V2CollectionHistoryPanel.vue'
 import GroundNativeMrHistory from '../../components/ground-unattended/GroundNativeMrHistory.vue'
 
@@ -18,7 +20,7 @@ const props = {
   deviceId: '9007199254740994', addressId: '9007199254740995',
 }
 
-afterEach(() => {Object.values(mocks).forEach(mock => mock.mockReset());exactSwitchHistoryMock.mockReset();opticalMocks.getLocalOpticalHistory.mockReset()})
+afterEach(() => {Object.values(mocks).forEach(mock => mock.mockReset());exactSwitchHistoryMock.mockReset();opticalMocks.getLocalOpticalHistory.mockReset();nativeMrMocks.getNativeMrArchive.mockReset()})
 
 it('exports FIT-AP optical History JSON through the native Save As path', async () => {
   mocks.downloadBackendResource.mockResolvedValue({ status: 'saved' })
@@ -144,6 +146,31 @@ it('opens MR Channel Busy History and replays its radio-bound Raw evidence', asy
     { siteId: props.siteId, launchId: props.launchId }, '12', 'a'.repeat(64), expect.any(AbortSignal), undefined,
   )
   expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('display ar5drv 2 channelbusy')
+  wrapper.unmount()
+})
+
+it('reads Channel Busy archive pages through the bounded MR time cursor and replays selected Raw',async()=>{
+  const archiveProps={...props,operation:'MR_CHANNEL_BUSY' as const,addressRole:'PRIMARY' as const}
+  const row={task_id:'32',session_id:'33',site_id:props.siteId,operation:'MR_CHANNEL_BUSY',device_id:props.deviceId,address_id:props.addressId,
+    role:'PRIMARY',observed_at_ns:'2026',outcome:'OBSERVED',fact_count:2,raw_receipt_sha256:'d'.repeat(64),raw_locator:'mr_channel_busy/session-33/1.raw'}
+  const cursor={observed_at_ns:'2026',task_id:'32'}
+  nativeMrMocks.getNativeMrArchive.mockResolvedValueOnce({items:[row],next_cursor:cursor})
+    .mockResolvedValueOnce({items:[],next_cursor:null})
+  const wrapper=mount(Panel,{props:archiveProps})
+  await wrapper.get('input[aria-label="回传历史开始"]').setValue('2026-12-20T00:00')
+  await wrapper.get('input[aria-label="回传历史结束"]').setValue('2026-12-21T00:00')
+  await wrapper.get('[data-testid="native-mr-archive-history"]').trigger('click')
+  await flushPromises()
+  expect(nativeMrMocks.getNativeMrArchive).toHaveBeenCalledWith(expect.objectContaining({siteId:props.siteId,deviceId:props.deviceId,role:'PRIMARY'}),
+    expect.objectContaining({operation:'MR_CHANNEL_BUSY',signal:expect.any(AbortSignal)}))
+  expect(wrapper.text()).toContain('32')
+  mocks.getV2CollectionHistoryRawEvidence.mockResolvedValueOnce(new TextEncoder().encode('channel busy raw'))
+  await wrapper.findAll('button').find(button=>button.text()==='回放 Raw')!.trigger('click')
+  await flushPromises()
+  expect(mocks.getV2CollectionHistoryRawEvidence).toHaveBeenCalledWith({siteId:props.siteId,launchId:props.launchId},'32','d'.repeat(64),expect.any(AbortSignal),undefined)
+  await wrapper.get('[data-testid="native-mr-archive-next"]').trigger('click')
+  await flushPromises()
+  expect(nativeMrMocks.getNativeMrArchive).toHaveBeenLastCalledWith(expect.any(Object),expect.objectContaining({after:cursor,operation:'MR_CHANNEL_BUSY'}))
   wrapper.unmount()
 })
 

@@ -254,7 +254,7 @@ def read_native_mesh_history_page(site, *, operation, device_id, address_id, rol
                                 start, before, after=None, limit=8, outcome="OBSERVED"):
     """Bounded terminal native command index, ordered by actual Raw receipt."""
     from netconsole.repositories.v2_persistent_collection_tasks import CollectionHistoryItem, _verify_collection_schema
-    archive = operation == "MR_MESH_LINK" and outcome is None
+    archive = operation in {"MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"} and outcome is None
     if (operation not in {"MR_MESH_LINK", "AC_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"} or not site.active()
             or not 1 <= limit <= (50 if archive else 8) or not 0 < start < before):
         raise ValueError("invalid native Mesh-Link history range")

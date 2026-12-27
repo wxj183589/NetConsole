@@ -36,13 +36,16 @@ def _archive_items(site, page):
     for item in page:
         task = tasks.get(item.task_id)
         raw_only = item.outcome == "RAW_ONLY"
-        if (task is None or (task.session_id, task.operation, task.state, task.outcome, task.fact_count,
+        raw_domain = {"MR_MESH_LINK": "mr_mesh_link",
+                      "MR_MESH_SWITCH_HISTORY": "mr_mesh_switch_history",
+                      "MR_CHANNEL_BUSY": "mr_channel_busy"}.get(item.operation)
+        if (raw_domain is None or task is None or (task.session_id, task.operation, task.state, task.outcome, task.fact_count,
                             task.completed_at_ns, task.raw_receipt_sha256) != (
                 item.session_id, item.operation, "RAW_ONLY" if raw_only else "COMPLETED", item.outcome,
                 item.fact_count, item.observed_at_ns, item.raw_receipt_sha256)
                 or (item.fact_count is not None if raw_only else not 1 <= (item.fact_count or 0) <= 256)
                 or re.fullmatch(r"[0-9a-f]{64}", item.raw_receipt_sha256 or "") is None
-                or re.fullmatch(rf"mr_mesh_link/session-{item.session_id}/[1-9][0-9]*\.raw", item.raw_locator or "") is None
+                or re.fullmatch(rf"{raw_domain}/session-{item.session_id}/[1-9][0-9]*\.raw", item.raw_locator or "") is None
                 or not item.raw_file_id or not item.receipt_file_id):
             raise ValueError("MR archive terminal evidence does not match its index")
         items.append({"site_id": encode_id(item.site_id), "operation": item.operation,
@@ -231,12 +234,16 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
     install_mesh_observation_export(app,runtime,lease_active=lease_active)
 
     @app.get(_PATH + "/archive")
+    @app.get(_SWITCH_PATH + "/archive")
+    @app.get(_CHANNEL_BUSY_PATH + "/archive")
     def archive(request: Request, response: Response, site_id: str, requested_launch_id: str, device_id: str,
                 address_id: str, role: str, from_ns: str, before_ns: str, after_ns: str | None = None,
                 after_task_id: str | None = None, limit: int = Query(50, ge=1, le=50)):
         response.headers.update(_NO_STORE)
         if getattr(request.state, "desktop_session_authenticated", False) is not True:
             raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        operation = {_SWITCH_PATH + "/archive": "MR_MESH_SWITCH_HISTORY",
+                     _CHANNEL_BUSY_PATH + "/archive": "MR_CHANNEL_BUSY"}.get(request.url.path, "MR_MESH_LINK")
         if (site_id, requested_launch_id) != (str(runtime.enrollment.site_id), runtime.launch_id):
             raise HTTPException(409, "MR archive scope changed", headers=_NO_STORE)
         try:
@@ -259,7 +266,7 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
             with runtime.hold_site() as (site, _root, _held), runtime.hold_local_source(site) as identity:
                 _require_enrolled_history_target(site, device, address, role)
                 page, more = read_native_mesh_history_page(
-                    site, operation="MR_MESH_LINK", device_id=device, address_id=address, role=role,
+                    site, operation=operation, device_id=device, address_id=address, role=role,
                     source_id=identity.source_id, generation_id=identity.generation_id, start=start, before=end,
                     after=after, limit=limit, outcome=None,
                 )
@@ -272,7 +279,7 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         cursor = None if not more else {key: items[-1][key] for key in ("observed_at_ns", "task_id")}
         return {"site_id": site_id, "launch_id": requested_launch_id, "device_id": device_id, "address_id": address_id,
-                "role": role, "from_ns": from_ns, "before_ns": before_ns, "operation": "MR_MESH_LINK",
+                "role": role, "from_ns": from_ns, "before_ns": before_ns, "operation": operation,
                 "evidence": "NATIVE_LOCAL_SOURCE_TASKS_INDEXED", "items": items, "next_cursor": cursor}
 
     @app.get(_PATH)

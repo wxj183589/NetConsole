@@ -221,6 +221,44 @@ def test_native_switch_history_exact_raw_to_cold_facts(native_mr, monkeypatch):
         assert actual["historical_role"]=="BACKUP" and actual["raw_sha256"]==sha256(payload).hexdigest()
         assert [row["reported_switched_at"] for row in actual["observations"]]==[row[14] for row in rows]
         assert all(row["event_at_ns"] is None and row["ap_device_id"] is None for row in actual["observations"])
+
+    from contextlib import contextmanager
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from types import SimpleNamespace
+    from netconsole.backend.v2_product_runtime_mr_history import install_runtime_mr_history
+
+    @contextmanager
+    def hold_site():
+        with mesh._reserve_persistent_v2_collector(slot.reservation, approved_static_file_id=slot.static_file_id,
+                approved_tasks_file_id=slot.tasks_file_id) as owned, mesh.pin_persistent_windows_root(slot.reservation.enrollment.root) as root:
+            yield owned, root, None
+
+    @contextmanager
+    def hold_local_source(_site):
+        yield SimpleNamespace(source_id=slot.target.source.source_id, generation_id=slot.target.source.generation_id)
+
+    runtime = SimpleNamespace(enrollment=SimpleNamespace(site_id=site.site_id), launch_id="a" * 32,
+                              hold_site=hold_site, hold_local_source=hold_local_source)
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def desktop(request, call_next):
+        request.state.desktop_session_authenticated = True
+        return await call_next(request)
+
+    install_runtime_mr_history(app, runtime, lease_active=lambda: True)
+    archive_params = {"site_id": str(site.site_id), "requested_launch_id": runtime.launch_id,
+        "device_id": str(slot.target.device_id), "address_id": str(slot.target.address_id), "role": slot.target.role,
+        "from_ns": str(approval.received_ns - 1), "before_ns": str(approval.received_ns + 1), "limit": 1}
+    with TestClient(app) as client:
+        response = client.get("/api/v2/integer/history-index/mr-mesh-switch-history/archive", params=archive_params)
+        assert response.status_code == 200, response.text
+        archive = response.json()
+        assert archive["operation"] == "MR_MESH_SWITCH_HISTORY"
+        assert len(archive["items"]) == 1 and archive["items"][0]["task_id"] == slot.task_id
+        assert archive["items"][0]["raw_locator"] == "mr_mesh_switch_history/session-12/1.raw"
+        assert archive["next_cursor"] is None
     with pytest.raises(PermissionError):
         mesh.read_mr_mesh(replace(approval,slot=replace(slot,operation="MR_MESH_LINK")))
     raw.write_bytes(payload+b"changed")
@@ -2143,5 +2181,22 @@ def test_channel_busy_history_index_and_exact_raw_http_routes(native_mr, monkeyp
         assert raw_response.headers["x-netconsole-raw-receipt-sha256"] == item["raw_receipt_sha256"]
         assert raw_response.headers["x-netconsole-raw-payload-sha256"] == sha256(payload).hexdigest()
         assert client.get(result_path + "/raw", params=exact | {"receipt_sha256": "f" * 64}).status_code == 403
+
+        archive = client.get("/api/v2/integer/history-index/mr-channel-busy/archive", params=params | {"limit": 1})
+        assert archive.status_code == 200, archive.text
+        archived = archive.json()
+        assert archived["operation"] == "MR_CHANNEL_BUSY"
+        assert archived["evidence"] == "NATIVE_LOCAL_SOURCE_TASKS_INDEXED"
+        assert archived["items"] == [{
+            "site_id": site.site_id, "operation": "MR_CHANNEL_BUSY", "device_id": slot.target.device_id,
+            "address_id": slot.target.address_id, "role": slot.target.role, "task_id": slot.task_id,
+            "session_id": slot.session_id, "observed_at_ns": str(committed.observed_at_ns),
+            "outcome": "OBSERVED", "fact_count": 2, "raw_receipt_sha256": item["raw_receipt_sha256"],
+            "raw_locator": committed.raw_locator,
+        }]
+        assert archived["next_cursor"] is None
+        assert client.get("/api/v2/integer/history-index/mr-channel-busy/archive", params=params | {
+            "from_ns": "1", "before_ns": str(committed.observed_at_ns + 1),
+        }).status_code == 400
 
     read_site.closed.set()
