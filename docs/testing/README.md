@@ -4,4 +4,4 @@
 
 测试命令和验收步骤应与当前代码、测试文件及项目测试基线保持一致。
 
-- [Tray Site Sync Windows 真实验收](./TRAY_SITE_SYNC_E2E.md)：Electron 启动、双向局点同步和真实应用重启记录。
+V2 的自动化、Windows 与集成验证入口见[测试基线](./BASELINE.md)。旧版 Tray 双向局点同步与跨进程重启见 [V1 历史验收](../archive/TRAY_SITE_SYNC_E2E.md)。

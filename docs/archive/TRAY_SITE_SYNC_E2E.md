@@ -1,8 +1,10 @@
-# Tray Site Sync 真实验收记录
+# V1 Tray Site Sync 真实验收记录
 
-本文档用于 Windows 上的人工验收。它验证的是同一个 Backend current site 在 Electron Renderer、系统设置和 Windows Tray 中的真实收敛，不是只检查菜单显示文字。
+本页归档 2026-09-04 的 Windows 人工验收。下列旧启动命令、局点 API 和真实进程重启步骤用于追溯当时的 V1 行为。V2 的启动和验收入口见[测试基线](../testing/BASELINE.md)。
 
-## 环境
+本次验收验证了同一个 Backend current site 在 Electron Renderer、系统设置和 Windows Tray 中的收敛。
+
+## 当时的环境与步骤
 
 验收前填写以下信息：
 
