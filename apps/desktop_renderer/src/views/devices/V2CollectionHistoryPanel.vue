@@ -10,7 +10,7 @@ import { validIntegerId, type IntegerWireId } from '../../api/v2IntegerCatalog'
 import { readExactSwitchHistory, type ExactPortHistory, type PersistedTaskRow } from '../../api/v2PersistentTaskHistory'
 import { fitApOpticalHistoryLabel } from '../../i18n/fitApOpticalHistory'
 import GroundNativeMrHistory from '../../components/ground-unattended/GroundNativeMrHistory.vue'
-import { getNativeMrArchive, nativeMrArchiveDownloadRequest, type MrArchiveCursor, type MrHistoryTarget, type NativeMrArchiveOperation } from '../../api/v2NativeMrHistory'
+import { getNativeMrArchive, getNativeMrArchiveRawEvidence, nativeMrArchiveDownloadRequest, nativeMrArchiveRawDownloadRequest, type MrArchiveCursor, type MrHistoryTarget, type NativeMrArchiveOperation, type NativeMrArchiveRawTarget } from '../../api/v2NativeMrHistory'
 import { getLocalOpticalHistory } from '../../api/v2FitApOptical'
 import type { LocalOpticalHistoryPage, LocalOpticalHistoryCursor } from '../../api/v2FitApOpticalScope'
 import { v2UnattendedHistoryDownloadRequest } from '../../api/v2UnattendedExport'
@@ -354,12 +354,25 @@ function nativeOpticalRawBinding(item: V2CollectionHistoryItem) {
   return { taskId, sessionId, expectedState, receipt }
 }
 
+function nativeMrArchiveRawBinding(item:V2CollectionHistoryItem):NativeMrArchiveRawTarget|undefined {
+  const role=props.addressRole
+  if(!nativeMrArchiveMode.value||!nativeMrArchiveOperation.value||!role||!['PRIMARY','BACKUP'].includes(role)||
+    item.operation!==nativeMrArchiveOperation.value||String(item.site_id)!==String(props.siteId)||
+    String(item.device_id)!==String(props.deviceId)||String(item.address_id)!==String(props.addressId)||item.role!==role||
+    !validIntegerId(item.task_id)||!validIntegerId(item.session_id)||!item.raw_receipt_sha256||!/^[a-f0-9]{64}$/.test(item.raw_receipt_sha256))return undefined
+  return {siteId:String(props.siteId),launchId:props.launchId,deviceId:String(props.deviceId),addressId:String(props.addressId),
+    role:role as 'PRIMARY'|'BACKUP',operation:nativeMrArchiveOperation.value,taskId:item.task_id,sessionId:item.session_id,
+    receiptSha256:item.raw_receipt_sha256}
+}
+
 async function replay(item: V2CollectionHistoryItem) {
   if(!items.value.includes(item))return
   const current=epoch; const peer=imported.value
   const optical = nativeOpticalHistory.value
   const binding = optical ? nativeOpticalRawBinding(item) : undefined
   if (optical && !binding) return
+  const nativeMrBinding=nativeMrArchiveRawBinding(item)
+  if(nativeMrArchiveMode.value&&!nativeMrBinding)return
   rawRequest?.abort()
   const request=rawRequest=new AbortController()
   const stillCurrent=()=>current===epoch&&rawRequest===request&&!request.signal.aborted&&items.value.includes(item)
@@ -369,7 +382,9 @@ async function replay(item: V2CollectionHistoryItem) {
   try {
     const key = { siteId: String(props.siteId), launchId: props.launchId }
     let payload: Uint8Array
-    if (binding) {
+    if(nativeMrBinding) {
+      payload=await getNativeMrArchiveRawEvidence(nativeMrBinding,request.signal)
+    } else if (binding) {
       const status = await getV2CollectionTaskStatus(key, binding.taskId, request.signal)
       if (!stillCurrent()) return
       if (!status || status.site_id !== key.siteId || status.launch_id !== key.launchId || status.operation !== 'FIT_AP_OPTICAL'
@@ -386,7 +401,7 @@ async function replay(item: V2CollectionHistoryItem) {
     if(!stillCurrent())return
     const previewText = decodeV2HistoryRawText(payload)
     rawPreview.value = {
-      taskId: item.task_id, sessionId: binding?.sessionId, bytes: payload.byteLength,
+      taskId: item.task_id, sessionId: binding?.sessionId??nativeMrBinding?.sessionId, bytes: payload.byteLength,
       text: previewText.slice(0, 8192), truncated: previewText.length > 8192,
     }
   } catch (cause) {
@@ -400,9 +415,11 @@ async function replay(item: V2CollectionHistoryItem) {
 async function saveRaw(item: V2CollectionHistoryItem) {
   const current=epoch
   if(imported.value||!items.value.includes(item)||!item.raw_receipt_sha256||rawSaving.value)return
+  const nativeMrBinding=nativeMrArchiveRawBinding(item)
+  if(nativeMrArchiveMode.value&&!nativeMrBinding)return
   rawSaving.value=item.task_id; rawSaveNotice.value=''; error.value=''
   try {
-    const result=await downloadBackendResource({
+    const result=await downloadBackendResource(nativeMrBinding?nativeMrArchiveRawDownloadRequest(nativeMrBinding):{
       apiPath:'/api/v2/integer/collection-history/'+encodeURIComponent(item.task_id)+'/raw',
       query:{site_id:String(props.siteId),requested_launch_id:props.launchId},
       suggestedName:'netconsole-v2-task-'+item.task_id+'.raw',
