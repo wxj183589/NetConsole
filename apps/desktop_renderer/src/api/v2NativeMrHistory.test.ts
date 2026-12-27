@@ -68,6 +68,12 @@ it('binds MR archive Raw replay and save to the full selected record identity',a
  expect(url.pathname).toBe(request.apiPath)
  expect(Object.fromEntries(url.searchParams)).toEqual(request.query)
 })
+it('routes exact MR switch-history Raw replay through its receipt-bound result endpoint',()=>{
+ const target={...rawTarget,operation:'MR_MESH_SWITCH_HISTORY' as const}
+ const request=nativeMrArchiveRawDownloadRequest(target)
+ expect(request.apiPath).toBe('/api/v2/integer/history-index/mr-mesh-switch-history/17/result/raw')
+ expect(request.query).toEqual({site_id:'8',requested_launch_id:target.launchId,device_id:'11',address_id:'22',role:'BACKUP',session_id:'18',receipt_sha256:'b'.repeat(64)})
+})
 it.each([
  {...rawTarget,taskId:'0'}, {...rawTarget,sessionId:'invalid'}, {...rawTarget,role:'UNKNOWN' as NativeMrArchiveRawTarget['role']},
  {...rawTarget,operation:'UNKNOWN' as NativeMrArchiveRawTarget['operation']},

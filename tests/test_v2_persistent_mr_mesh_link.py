@@ -1464,6 +1464,12 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             assert raw_response.status_code==200 and raw_response.content==payload
             assert raw_response.headers["x-netconsole-raw-payload-sha256"]==sha256(payload).hexdigest()
             assert raw_response.headers["x-netconsole-raw-receipt-sha256"]==item["raw_receipt_sha256"]
+            exact_raw_url=f"{history_url}/{item['task_id']}/result/raw"
+            exact_raw_params=raw_params|{"session_id":str(item["session_id"]),"receipt_sha256":item["raw_receipt_sha256"]}
+            exact_raw=TestClient(app).get(exact_raw_url,params=exact_raw_params)
+            assert exact_raw.status_code==200 and exact_raw.content==payload, exact_raw.text
+            assert exact_raw.headers["x-netconsole-raw-receipt-sha256"]==item["raw_receipt_sha256"]
+            assert TestClient(app).get(exact_raw_url,params=exact_raw_params|{"receipt_sha256":"f"*64}).status_code==403
             assert TestClient(app).get(raw_url,params=raw_params|{"role":"PRIMARY"}).status_code==403
             assert TestClient(app).get(raw_url,params=raw_params|{"device_id":"999"}).status_code==403
             assert TestClient(app).get(history_url,params=history_params|{"role":"PRIMARY"}).status_code==403
