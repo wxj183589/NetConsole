@@ -17,6 +17,10 @@ from netconsole.backend.v2_product_finite_collection_readback import (
     ExactFiniteCollectionReadback, read_exact_finite_collection, pin_collection_indexes,
 )
 from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
+from netconsole.core.runtime_environment import runtime_mode
+from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.core.v2_collection_resources import ResourceBudget, decide_pressure
+from netconsole.core.v2_integer_identity import require_id
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
 from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainCoordinator, run_native_finite_ssh_collection
 from netconsole.repositories.v2_config_snapshot_schema import require_config_snapshot_schema
@@ -34,10 +38,12 @@ class _Binding:
     raw_directory_id: str
     raw_file_id: str
     receipt_file_id: str
+    operation_directory: str = "config_snapshot"
+    device_kind: str = "switch"
 
     @property
     def locator(self):
-        return f"config_snapshot/session-{self.admission.session_id}/1.raw"
+        return f"{self.operation_directory}/session-{self.admission.session_id}/1.raw"
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +62,61 @@ class _Credential:
 
 def _scope(target, launch):
     return {**{field: str(value) if type(value) is int else value for field,value in asdict(target).items()}, "launch_id": launch}
+
+
+def capture_device_diagnostic(target, *, device_kind, session, budget, sample, stop, persist_raw):
+    """Persist the registered H3C diagnostic profile output as one Raw envelope."""
+    from netconsole.models.device import Device
+    from netconsole.services.device_command_profile_service import resolve_device_capability_commands
+
+    if (runtime_mode() is not RuntimeMode.DESKTOP or type(target) is not IntegerConfigSnapshotTarget
+            or getattr(session, "host", None) != target.address
+            or not callable(getattr(session, "send_command_timing", None))):
+        raise PermissionError("device diagnostic requires exact Desktop Host scope")
+    if type(budget) is not ResourceBudget or type(stop) is not Event or not callable(sample) or not callable(persist_raw):
+        raise ValueError("device diagnostic requires resource and durable Raw evidence")
+    role = {"ac": "AC", "switch": "SW"}.get(device_kind)
+    if role is None:
+        raise PermissionError("device diagnostic requires a registered H3C switch or AC")
+    commands = resolve_device_capability_commands(
+        Device(device_vendor="H3C", device_type=role), "diagnostic_bundle",
+    )
+    if commands != ("screen-length disable", "display diagnostic-information", "n"):
+        raise PermissionError("registered diagnostic command profile differs from the V2 contract")
+    outputs = []
+    payload = b""
+    stamp = 0
+
+    def envelope(observed_at_ns):
+        document = {
+            "kind": "device-diagnostic", "schema": 1, "scope": asdict(target),
+            "observed_at_ns": observed_at_ns,
+            "commands": [{"command": command, "output": output} for command, output in outputs],
+        }
+        encoded = json.dumps(document, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")
+        if len(encoded) > 4 * 1024 * 1024:
+            raise ValueError("device diagnostic Raw envelope exceeds bounded size")
+        return encoded
+
+    try:
+        for index, command in enumerate(commands):
+            if stop.is_set() or not decide_pressure(sample(), budget).may_start_capture:
+                raise InterruptedError("device diagnostic cancelled or resource limited")
+            output = session.send_command_timing(
+                command, read_timeout=(60, 120, 600)[index], last_read=2,
+                strip_prompt=False, strip_command=False,
+            )
+            if type(output) is not str or not 0 < len(output.encode("utf-8", errors="strict")) <= 1024 * 1024:
+                raise ValueError("device diagnostic response outside bound")
+            outputs.append((command, output))
+            stamp = require_id(time_ns())
+            payload = envelope(stamp)
+    except BaseException:
+        if payload:
+            persist_raw(payload, stamp)
+        raise
+    persist_raw(payload, stamp)
+    return stamp, payload
 
 
 class RuntimeConfigSnapshotOwner:
@@ -178,7 +239,7 @@ class RuntimeConfigSnapshotOwner:
         target = self._runtime_binding.target
         current = resolve_runtime_target(site, target.device_id, target.address_id,
                                          source_id=identity.source_id, generation_id=identity.generation_id)
-        if (current.kind not in {"switch", "ac"} or
+        if (current.kind != self._runtime_binding.device_kind or
             (current.device_id,current.address_id,current.source_id,current.generation_id,current.local_device_id,current.role,current.address) !=
             (target.device_id,target.address_id,target.source_id,target.generation_id,target.local_device_id,target.role,target.address)):
             raise PermissionError("configuration selected H3C target changed")
@@ -199,11 +260,15 @@ class RuntimeConfigSnapshotOwner:
             with self._site_lock:self._active_site=(site,root,held)
             with self._runtime.hold_local_source(site) as identity:
                 self._validate_target(site, identity)
-                require_config_snapshot_schema(site)
+                if a.operation == "DEVICE_DIAGNOSTIC":
+                    from netconsole.repositories.v2_config_snapshot_schema import require_device_diagnostic_schema
+                    require_device_diagnostic_schema(site)
+                else:
+                    require_config_snapshot_schema(site)
                 current = read_collection_task(site, a.task_id)
                 if current is None or (current.state, current.session_id, current.operation) != ("ADMITTED",a.session_id,a.operation):
                     raise PermissionError("configuration prepared Tasks changed")
-                folder = site.directory / "raw" / "config_snapshot" / f"session-{a.session_id}"
+                folder = site.directory / "raw" / b.operation_directory / f"session-{a.session_id}"
                 _, folder_id = _pin_raw_object(root, folder, held, directory=True)
                 if folder_id != b.raw_directory_id:
                     raise PermissionError("configuration Raw directory changed")
@@ -213,8 +278,9 @@ class RuntimeConfigSnapshotOwner:
                     expected=(self._runtime.pins.tasks_file_id,self._runtime.pins.history_file_id))
                 def publish(payload=None, stamp=None):
                     nonlocal proof
+                    raw_kind = "device-diagnostic" if a.operation == "DEVICE_DIAGNOSTIC" else "config-snapshot"
                     receipt = None if payload is None else json.dumps({
-                        "kind":"config-snapshot","raw_sha256":sha256(payload).hexdigest(),"observed_at_ns":stamp,
+                        "kind":raw_kind,"raw_sha256":sha256(payload).hexdigest(),"observed_at_ns":stamp,
                         "task_id":a.task_id,"session_id":a.session_id,
                     },sort_keys=True,separators=(",",":")).encode("ascii")
                     try:
@@ -234,9 +300,14 @@ class RuntimeConfigSnapshotOwner:
                 session = owned = None
                 try:
                     session,owned = _open_direct(target.address,credential,self._stop,connector=ConnectHandler)
-                    _,payload,facts,_ = capture_config_snapshots(target,session=session,budget=self._budget,
-                        sample=self._sample,stop=self._stop,persist_raw=publish)
-                    outcome = "OBSERVED"
+                    if a.operation == "DEVICE_DIAGNOSTIC":
+                        _,payload = capture_device_diagnostic(target,device_kind=b.device_kind,session=session,
+                            budget=self._budget,sample=self._sample,stop=self._stop,persist_raw=publish)
+                        outcome = "RAW_ONLY"
+                    else:
+                        _,payload,facts,_ = capture_config_snapshots(target,session=session,budget=self._budget,
+                            sample=self._sample,stop=self._stop,persist_raw=publish)
+                        outcome = "OBSERVED"
                 except Exception as exc:
                     outcome = "RAW_ONLY" if proof else ("CANCELLED" if self._stop.is_set() else "FAILED")
                     if isinstance(exc,HostFitApSshCloseUnconfirmed):self._exit_probe=exc.take_exit_probe()
@@ -261,7 +332,7 @@ class RuntimeConfigSnapshotOwner:
                 if outcome == "OBSERVED":
                     kwargs.update(config_facts=tuple((f.kind,f.body_sha256,f.body_bytes,f.body_lines) for f in facts),
                                   config_raw_sha256=sha256(payload).hexdigest())
-                else:
+                elif outcome != "RAW_ONLY" or not proof:
                     kwargs["error_code"]="HOST_CLOSE_UNCONFIRMED" if outcome=="DRAIN_UNCONFIRMED" and self._exit_probe is not None else "configuration_capture_incomplete"
                 finish_collection_task(site,a,**kwargs)
                 if proof and outcome in {"OBSERVED","RAW_ONLY","DRAIN_UNCONFIRMED"}:
@@ -363,28 +434,39 @@ class ProductRuntimeConfigSnapshotCoordinator(RuntimeFiniteSshDrainCoordinator, 
         if batch is not None and batch.busy:return "BUSY"
         return super().unattended_state
 
-    operations = frozenset({"CONFIG_SNAPSHOT"})
+    operations = frozenset({"CONFIG_SNAPSHOT", "DEVICE_DIAGNOSTIC"})
 
     def _make_owner(self, device_id, address_id):
         runtime = self._admission
         preview = runtime.preview_target(device_id,address_id)
+        diagnostic = self.operation == "DEVICE_DIAGNOSTIC"
         if preview.kind not in {"switch","ac"}:
             raise PermissionError("configuration collection supports registered H3C switch or AC")
         with runtime.hold_site() as (site,_,__):
-            require_config_snapshot_schema(site)
+            if diagnostic:
+                from netconsole.repositories.v2_config_snapshot_schema import require_device_diagnostic_schema
+                require_device_diagnostic_schema(site)
+            else:
+                require_config_snapshot_schema(site)
         allocated=runtime.allocate_target(device_id,address_id,self.operation)
         with runtime.hold_site() as (site,root,held), runtime.hold_local_source(site) as identity:
             current=resolve_runtime_target(site,device_id,address_id,source_id=identity.source_id,generation_id=identity.generation_id)
             if current != allocated or (current.kind,current.role,current.address) != (preview.kind,preview.role,preview.address):
                 raise PermissionError("configuration target changed during allocation")
-            require_config_snapshot_schema(site)
+            if diagnostic:
+                from netconsole.repositories.v2_config_snapshot_schema import require_device_diagnostic_schema
+                require_device_diagnostic_schema(site)
+            else:
+                require_config_snapshot_schema(site)
             target=IntegerConfigSnapshotTarget(site.site_id,current.source_id,current.generation_id,current.local_device_id,
                 current.device_id,current.address_id,current.role,current.address)
             admission=admit_collection_task(site,operation=self.operation,session_id=None,source_id=target.source_id,
                 generation_id=target.generation_id,device_id=target.device_id,address_id=target.address_id,role=target.role)
             try:
-                ids=provision_finite_raw(root,site,held,operation_directory="config_snapshot",session_id=admission.session_id)
-                return RuntimeConfigSnapshotOwner(runtime,_Binding(target,admission,*ids),budget=self._budget,sample=self._sample)
+                operation_directory = "device_diagnostic" if diagnostic else "config_snapshot"
+                ids=provision_finite_raw(root,site,held,operation_directory=operation_directory,session_id=admission.session_id)
+                binding = _Binding(target,admission,*ids,operation_directory=operation_directory,device_kind=current.kind)
+                return RuntimeConfigSnapshotOwner(runtime,binding,budget=self._budget,sample=self._sample)
             except BaseException as exc:
                 finish_collection_task(site,admission,outcome="FAILED",error_code=type(exc).__name__)
                 raise

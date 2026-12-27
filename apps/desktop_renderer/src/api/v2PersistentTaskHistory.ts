@@ -5,6 +5,7 @@ export const taskHistoryOperations = {
   QUICK_PING: 'Quick Ping', HEARTBEAT: 'Heartbeat', SYSLOG: 'Syslog', FIT_AP_OPTICAL: '轨旁 AP 光衰',
   SWITCH_LLDP: '交换机 LLDP', SWITCH_PORT_INVENTORY: '交换机端口', AC_FIT_AP_RESOURCES: 'AC / FIT-AP',
   AC_MESH_LINK: 'AC MESH', MR_MESH_LINK: 'MR MESH', MR_MESH_SWITCH_HISTORY: 'MR 主链路切换记录', CONFIG_SNAPSHOT: '配置采集',
+  DEVICE_DIAGNOSTIC: '设备诊断',
 }
 export const taskHistoryStates = {
   ADMITTED: '已接纳', DISPATCH_CLAIMED: '已取得执行权', PREPARATION_ABANDONED: '准备已放弃',

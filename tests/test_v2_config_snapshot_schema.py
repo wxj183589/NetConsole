@@ -5,7 +5,9 @@ import sqlite3
 import pytest
 
 from netconsole.repositories import v2_integer_foundation as f
-from netconsole.repositories.v2_config_snapshot_schema import upgrade_stopped_config_schema, require_config_snapshot_schema
+from netconsole.repositories.v2_config_snapshot_schema import (
+    upgrade_stopped_config_schema, require_config_snapshot_schema, require_device_diagnostic_schema,
+)
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import (
     admit_collection_task, finish_collection_task, transition_collection_task,
@@ -52,6 +54,28 @@ def test_stopped_upgrade_preserves_existing_rows_and_allows_actual_new_operation
     finish_collection_task(view,a,outcome="FAILED",error_code="synthetic",observed_at_ns=31)
     with sqlite3.connect(view.directory / "history.sqlite3") as db:
         assert db.execute("SELECT operation FROM collection_history_index ORDER BY task_id").fetchall() == [("HEARTBEAT",), ("CONFIG_SNAPSHOT",)]
+
+
+def test_device_diagnostic_upgrade_is_additive_and_preserves_prior_rows(prior):
+    view, backup, old = prior
+    upgrade_stopped_config_schema(
+        view, backup_root=backup, recheck_stopped=lambda: True,
+        capability="DEVICE_DIAGNOSTIC_SCHEMA_V1",
+    )
+    require_config_snapshot_schema(view)
+    require_device_diagnostic_schema(view)
+    for domain, table in (("tasks", "collection_admissions"), ("history", "collection_history_index")):
+        with sqlite3.connect(view.directory / (domain + ".sqlite3")) as db, sqlite3.connect(backup / (domain + ".sqlite3")) as olddb:
+            assert db.execute(f"SELECT * FROM {table}").fetchall() == olddb.execute(f"SELECT * FROM {table}").fetchall()
+    admission = admit_collection_task(
+        view, operation="DEVICE_DIAGNOSTIC", session_id=None, source_id=1,
+        generation_id=1, device_id=1, address_id=1, role="PRIMARY", admitted_at_ns=30,
+    )
+    finish_collection_task(view, admission, outcome="FAILED", error_code="synthetic", observed_at_ns=31)
+    with sqlite3.connect(view.directory / "history.sqlite3") as db:
+        assert db.execute("SELECT operation,outcome FROM collection_history_index ORDER BY task_id").fetchall() == [
+            ("HEARTBEAT", "FAILED"), ("DEVICE_DIAGNOSTIC", "FAILED"),
+        ]
 
 
 def test_stopped_upgrade_rolls_back_both_files_if_reservation_lost(prior):

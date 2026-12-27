@@ -508,7 +508,7 @@ def runtime_finite_private_command(message, *, coordinators, site_id: int, launc
              "mr-channel-busy": "MR_CHANNEL_BUSY",
              "fit-ap": "FIT_AP_OPTICAL", "switch-lldp": "SWITCH_LLDP",
              "switch-port-inventory": "SWITCH_PORT_INVENTORY", "ac-fit-ap-resources": "AC_FIT_AP_RESOURCES",
-             "config-snapshot": "CONFIG_SNAPSHOT"}
+             "config-snapshot": "CONFIG_SNAPSHOT", "device-diagnostic": "DEVICE_DIAGNOSTIC"}
     if type(message) is not dict:
         return False
     command = message.get("command")

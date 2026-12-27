@@ -28,7 +28,7 @@ export interface DesktopRuntimeConfig {
   integerTest?: { siteId: string; launchId: string }
 }
 
-export type V2NativeCollectionOperation = 'fit-ap' | 'switch-lldp' | 'switch-port-inventory' | 'ac-fit-ap-resources' | 'mr-mesh-link' | 'mr-mesh-switch-history' | 'mr-channel-busy' | 'ac-mesh-link' | 'config-snapshot'
+export type V2NativeCollectionOperation = 'fit-ap' | 'switch-lldp' | 'switch-port-inventory' | 'ac-fit-ap-resources' | 'mr-mesh-link' | 'mr-mesh-switch-history' | 'mr-channel-busy' | 'ac-mesh-link' | 'config-snapshot' | 'device-diagnostic'
 
 export interface V2NativeCollectionScope {
   readonly operation: V2NativeCollectionOperation
@@ -52,7 +52,7 @@ export interface V2NativeCollectionRequest {
 }
 
 export interface V2NativeCollectionResult {
-  readonly status: 'observed' | 'raw_only' | 'failed' | 'unconfirmed'
+  readonly status: 'observed' | 'raw_only' | 'failed' | 'cancelled' | 'unconfirmed'
   readonly task_id?: string | number
   readonly session_id?: string | number
   readonly fact_count?: number | null

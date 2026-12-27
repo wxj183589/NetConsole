@@ -1046,6 +1046,7 @@ def serve_from_parent(
     mr_switch_upgrade_available = False
     mr_channel_busy_upgrade_available = False
     quick_ping_history_upgrade_available = False
+    device_diagnostic_schema_upgrade_available = False
     copy_reader_scope = None
     try:
         request = _read_control(control)
@@ -1391,6 +1392,19 @@ def serve_from_parent(
                 pass
 
         if runtime_admission is not None:
+            from netconsole.backend.v2_product_runtime_config_snapshot import ProductRuntimeConfigSnapshotCoordinator
+            from netconsole.repositories.v2_config_snapshot_schema import require_device_diagnostic_schema
+            try:
+                with runtime_admission.hold_site() as (native_site, _, __):
+                    require_device_diagnostic_schema(native_site)
+                runtime_finite_owners["DEVICE_DIAGNOSTIC"] = ProductRuntimeConfigSnapshotCoordinator(
+                    runtime_admission, "DEVICE_DIAGNOSTIC", budget=ResourceBudget(),
+                    sample=lambda: ResourceSample(disk_usage(receipt.root).free),
+                )
+            except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
+                pass
+
+        if runtime_admission is not None:
             from netconsole.repositories.v2_config_snapshot_schema import require_mr_switch_history_schema
             from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
             from netconsole.backend.v2_product_closed_config_upgrade import config_upgrade_needed
@@ -1422,6 +1436,12 @@ def serve_from_parent(
             try:
                 quick_ping_history_upgrade_available=config_upgrade_needed(
                     runtime_admission,"QUICK_PING_HISTORY_SCHEMA_V1",
+                )
+            except (OSError,ValueError,RuntimeError,TypeError,sqlite3.DatabaseError):
+                pass
+            try:
+                device_diagnostic_schema_upgrade_available=config_upgrade_needed(
+                    runtime_admission,"DEVICE_DIAGNOSTIC_SCHEMA_V1",
                 )
             except (OSError,ValueError,RuntimeError,TypeError,sqlite3.DatabaseError):
                 pass
@@ -1747,7 +1767,8 @@ def serve_from_parent(
                                     available={"CONFIG_SNAPSHOT_SCHEMA_V1":config_upgrade_available,
                                                "MR_SWITCH_HISTORY_SCHEMA_V1":mr_switch_upgrade_available,
                                                "QUICK_PING_HISTORY_SCHEMA_V1":quick_ping_history_upgrade_available,
-                                               "MR_CHANNEL_BUSY_SCHEMA_V1":mr_channel_busy_upgrade_available}.get(capability,False)
+                                               "MR_CHANNEL_BUSY_SCHEMA_V1":mr_channel_busy_upgrade_available,
+                                               "DEVICE_DIAGNOSTIC_SCHEMA_V1":device_diagnostic_schema_upgrade_available}.get(capability,False)
                                     fields={"command","request_id","site_id","launch_id","backup_parent"}
                                     if (not available or not server.started or server.should_exit
                                             or command.keys() not in (fields, fields|{"capability"})
@@ -1988,6 +2009,7 @@ def serve_from_parent(
                 **({"mr_switch_history_schema_upgrade":True} if mr_switch_upgrade_available else {}),
                 **({"mr_channel_busy_schema_upgrade":True} if mr_channel_busy_upgrade_available else {}),
                 **({"quick_ping_history_schema_upgrade":True} if quick_ping_history_upgrade_available else {}),
+                **({"device_diagnostic_schema_upgrade":True} if device_diagnostic_schema_upgrade_available else {}),
                 **({"fit_ap_credential_scope": prompt_credential.scope} if prompt_credential is not None else {}),
                 **({"switch_lldp_credential_scope": switch_prompt.scope} if switch_prompt is not None else {}),
                 **({"switch_port_inventory_credential_scope": switch_port_prompt.scope} if switch_port_prompt is not None else {}),
@@ -2001,7 +2023,7 @@ def serve_from_parent(
                     for operation in ("MR_MESH_LINK","AC_MESH_LINK")
                 ) else {}),
                 **({"runtime_collection_operations": [
-                    name for operation, name in (("AC_MESH_LINK", "ac-mesh-link"), ("MR_MESH_LINK", "mr-mesh-link"), ("MR_MESH_SWITCH_HISTORY", "mr-mesh-switch-history"), ("MR_CHANNEL_BUSY", "mr-channel-busy"), ("FIT_AP_OPTICAL", "fit-ap"), ("AC_FIT_AP_RESOURCES", "ac-fit-ap-resources"), ("SWITCH_LLDP", "switch-lldp"), ("SWITCH_PORT_INVENTORY", "switch-port-inventory"), ("CONFIG_SNAPSHOT", "config-snapshot"))
+                    name for operation, name in (("AC_MESH_LINK", "ac-mesh-link"), ("MR_MESH_LINK", "mr-mesh-link"), ("MR_MESH_SWITCH_HISTORY", "mr-mesh-switch-history"), ("MR_CHANNEL_BUSY", "mr-channel-busy"), ("FIT_AP_OPTICAL", "fit-ap"), ("AC_FIT_AP_RESOURCES", "ac-fit-ap-resources"), ("SWITCH_LLDP", "switch-lldp"), ("SWITCH_PORT_INVENTORY", "switch-port-inventory"), ("CONFIG_SNAPSHOT", "config-snapshot"), ("DEVICE_DIAGNOSTIC", "device-diagnostic"))
                     if operation in runtime_finite_owners
                 ]} if runtime_finite_owners else {}))
             Thread(target=stop, name="v2-catalog-owned-control", daemon=True).start()

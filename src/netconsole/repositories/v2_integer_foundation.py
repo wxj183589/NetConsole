@@ -246,6 +246,37 @@ _MR_SWITCH_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL = _MR_SWITCH_QUICK_PING_ADMISSI
 _MR_SWITCH_QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL = _MR_SWITCH_QUICK_PING_HISTORY_INDEX_DDL.replace(
     "'QUICK_PING'))", "'QUICK_PING','MR_CHANNEL_BUSY'))",
 )
+
+def _with_device_diagnostic(ddl: str) -> str:
+    marker = "operation TEXT NOT NULL CHECK(operation IN ("
+    start = ddl.index(marker) + len(marker)
+    end = ddl.index("))", start)
+    return ddl[:end] + ", 'DEVICE_DIAGNOSTIC'" + ddl[end:]
+
+_COLLECTION_ADMISSION_VARIANTS = (
+    _COLLECTION_ADMISSION_DDL, _COLLECTION_CHANNEL_BUSY_ADMISSION_DDL,
+    _MR_SWITCH_HISTORY_ADMISSION_DDL, _MR_SWITCH_CHANNEL_BUSY_ADMISSION_DDL,
+    _QUICK_PING_ADMISSION_DDL, _MR_SWITCH_QUICK_PING_ADMISSION_DDL,
+    _QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL, _MR_SWITCH_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL,
+)
+_COLLECTION_HISTORY_VARIANTS = (
+    _COLLECTION_HISTORY_INDEX_DDL, _COLLECTION_CHANNEL_BUSY_HISTORY_INDEX_DDL,
+    _MR_SWITCH_HISTORY_INDEX_DDL, _MR_SWITCH_CHANNEL_BUSY_HISTORY_INDEX_DDL,
+    _QUICK_PING_HISTORY_INDEX_DDL, _MR_SWITCH_QUICK_PING_HISTORY_INDEX_DDL,
+    _QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL, _MR_SWITCH_QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL,
+)
+_DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS = tuple(_with_device_diagnostic(ddl) for ddl in _COLLECTION_ADMISSION_VARIANTS)
+_DEVICE_DIAGNOSTIC_HISTORY_VARIANTS = tuple(_with_device_diagnostic(ddl) for ddl in _COLLECTION_HISTORY_VARIANTS)
+_DEVICE_DIAGNOSTIC_ADMISSION_DDL = _DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS[0]
+_DEVICE_DIAGNOSTIC_HISTORY_INDEX_DDL = _DEVICE_DIAGNOSTIC_HISTORY_VARIANTS[0]
+_DEVICE_DIAGNOSTIC_QUICK_PING_ADMISSION_DDL = _DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS[4]
+_DEVICE_DIAGNOSTIC_QUICK_PING_HISTORY_INDEX_DDL = _DEVICE_DIAGNOSTIC_HISTORY_VARIANTS[4]
+_DEVICE_DIAGNOSTIC_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL = _DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS[6]
+_DEVICE_DIAGNOSTIC_QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL = _DEVICE_DIAGNOSTIC_HISTORY_VARIANTS[6]
+_DEVICE_DIAGNOSTIC_MR_SWITCH_QUICK_PING_ADMISSION_DDL = _DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS[5]
+_DEVICE_DIAGNOSTIC_MR_SWITCH_QUICK_PING_HISTORY_INDEX_DDL = _DEVICE_DIAGNOSTIC_HISTORY_VARIANTS[5]
+_DEVICE_DIAGNOSTIC_MR_SWITCH_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL = _DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS[7]
+_DEVICE_DIAGNOSTIC_MR_SWITCH_QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL = _DEVICE_DIAGNOSTIC_HISTORY_VARIANTS[7]
 _MR_CHANNEL_BUSY_FACTS_DDL = """CREATE TABLE mr_channel_busy_facts (
     session_id INTEGER NOT NULL CHECK(session_id > 0),
     sequence INTEGER NOT NULL CHECK(sequence > 0),
@@ -427,12 +458,12 @@ def _verify_collection_schema(connection: sqlite3.Connection, domain: str, *, sc
         raise ValueError("unsupported SQLite schema name")
     if domain == "tasks":
         _verify_exact_table(
-            connection, "collection_admissions", _collection_contract(connection, schema, "collection_admissions", _PRE_CONFIG_ADMISSION_DDL, _COLLECTION_ADMISSION_DDL, _COLLECTION_CHANNEL_BUSY_ADMISSION_DDL, _MR_SWITCH_HISTORY_ADMISSION_DDL, _MR_SWITCH_CHANNEL_BUSY_ADMISSION_DDL, _QUICK_PING_ADMISSION_DDL, _MR_SWITCH_QUICK_PING_ADMISSION_DDL, _QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL, _MR_SWITCH_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL),
+            connection, "collection_admissions", _collection_contract(connection, schema, "collection_admissions", _PRE_CONFIG_ADMISSION_DDL, *_COLLECTION_ADMISSION_VARIANTS, *_DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS),
             "Tasks collection admission", schema=schema,
         )
     elif domain == "history":
         _verify_exact_table(
-            connection, "collection_history_index", _collection_contract(connection, schema, "collection_history_index", _PRE_CONFIG_HISTORY_DDL, _COLLECTION_HISTORY_INDEX_DDL, _COLLECTION_CHANNEL_BUSY_HISTORY_INDEX_DDL, _MR_SWITCH_HISTORY_INDEX_DDL, _MR_SWITCH_CHANNEL_BUSY_HISTORY_INDEX_DDL, _QUICK_PING_HISTORY_INDEX_DDL, _MR_SWITCH_QUICK_PING_HISTORY_INDEX_DDL, _QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL, _MR_SWITCH_QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL),
+            connection, "collection_history_index", _collection_contract(connection, schema, "collection_history_index", _PRE_CONFIG_HISTORY_DDL, *_COLLECTION_HISTORY_VARIANTS, *_DEVICE_DIAGNOSTIC_HISTORY_VARIANTS),
             "History collection index", schema=schema,
         )
         row = connection.execute(
@@ -811,7 +842,7 @@ _STORES = {
             state TEXT NOT NULL
         ) STRICT;
     """ + _COLLECTION_SESSIONS_DDL + ";" + """
-        """ + _QUICK_PING_ADMISSION_DDL + ";" + _PARENT_TASK_JOURNAL_DDL + ";"
+        """ + _DEVICE_DIAGNOSTIC_QUICK_PING_ADMISSION_DDL + ";" + _PARENT_TASK_JOURNAL_DDL + ";"
         + _PARENT_CHILD_JOURNAL_DDL + ";" + _PARENT_CHILD_ATTEMPT_DDL + """
     """,
     "history": """
@@ -841,7 +872,7 @@ _STORES = {
             PRIMARY KEY(session_id, receipt_sequence),
             UNIQUE(session_id, probe_sequence)
         ) STRICT;
-        """ + _QUICK_PING_HISTORY_INDEX_DDL + ";" + _COLLECTION_HISTORY_LOOKUP_DDL + ";" + _COLLECTION_HISTORY_RAW_LOCATOR_DDL + ";" + _CONFIG_SNAPSHOT_FACTS_DDL + """
+        """ + _DEVICE_DIAGNOSTIC_QUICK_PING_HISTORY_INDEX_DDL + ";" + _COLLECTION_HISTORY_LOOKUP_DDL + ";" + _COLLECTION_HISTORY_RAW_LOCATOR_DDL + ";" + _CONFIG_SNAPSHOT_FACTS_DDL + """
     """,
 }
 # Provisioned by the isolated TEST initializer only, never the persistent
@@ -1985,14 +2016,14 @@ def _build_integer_site(
             raise ValueError("Heartbeat TEST History requires the canonical isolated integer site")
     for domain, schema in _STORES.items():
         if include_formal_mr_channel_busy:
-            schema = schema.replace(_QUICK_PING_ADMISSION_DDL, _QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL).replace(
-                _QUICK_PING_HISTORY_INDEX_DDL, _QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL,
+            schema = schema.replace(_DEVICE_DIAGNOSTIC_QUICK_PING_ADMISSION_DDL, _DEVICE_DIAGNOSTIC_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL).replace(
+                _DEVICE_DIAGNOSTIC_QUICK_PING_HISTORY_INDEX_DDL, _DEVICE_DIAGNOSTIC_QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL,
             )
         if include_formal_mr_switch_history:
-            prior_admission = _QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL if include_formal_mr_channel_busy else _QUICK_PING_ADMISSION_DDL
-            prior_history = _QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL if include_formal_mr_channel_busy else _QUICK_PING_HISTORY_INDEX_DDL
-            next_admission = _MR_SWITCH_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL if include_formal_mr_channel_busy else _MR_SWITCH_QUICK_PING_ADMISSION_DDL
-            next_history = _MR_SWITCH_QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL if include_formal_mr_channel_busy else _MR_SWITCH_QUICK_PING_HISTORY_INDEX_DDL
+            prior_admission = _DEVICE_DIAGNOSTIC_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL if include_formal_mr_channel_busy else _DEVICE_DIAGNOSTIC_QUICK_PING_ADMISSION_DDL
+            prior_history = _DEVICE_DIAGNOSTIC_QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL if include_formal_mr_channel_busy else _DEVICE_DIAGNOSTIC_QUICK_PING_HISTORY_INDEX_DDL
+            next_admission = _DEVICE_DIAGNOSTIC_MR_SWITCH_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL if include_formal_mr_channel_busy else _DEVICE_DIAGNOSTIC_MR_SWITCH_QUICK_PING_ADMISSION_DDL
+            next_history = _DEVICE_DIAGNOSTIC_MR_SWITCH_QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL if include_formal_mr_channel_busy else _DEVICE_DIAGNOSTIC_MR_SWITCH_QUICK_PING_HISTORY_INDEX_DDL
             schema = schema.replace(prior_admission, next_admission).replace(prior_history, next_history)
         location = folder / f"{domain}.sqlite3"
         with closing(sqlite3.connect(location)) as connection, connection:

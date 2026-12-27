@@ -161,7 +161,7 @@ describe('confirmed mature MESH private admission',()=>{
           ticket.captureStarted(recover);admitted?.()
         })
         ticket.attach(pending)
-        let status:'observed'|'raw_only'|'failed'|'unconfirmed'='unconfirmed'
+        let status:'observed'|'raw_only'|'failed'|'cancelled'|'unconfirmed'='unconfirmed'
         try{const result=await pending;status=result.status;return result}
         finally{ticket.finish(status)}
       },()=>false,true)

@@ -91,7 +91,7 @@ function validateNativeCollectionRequest(value: unknown): ProductNativeCollectio
   if (!value || typeof value !== 'object') throw new Error('Invalid V2 native collection request')
   const request = value as Record<string, unknown>
   const channelBusy = request.operation === 'mr-channel-busy'
-  if (!['fit-ap', 'switch-lldp', 'switch-port-inventory', 'ac-fit-ap-resources', 'mr-mesh-link', 'mr-mesh-switch-history', 'mr-channel-busy', 'ac-mesh-link', 'config-snapshot'].includes(request.operation as string)
+  if (!['fit-ap', 'switch-lldp', 'switch-port-inventory', 'ac-fit-ap-resources', 'mr-mesh-link', 'mr-mesh-switch-history', 'mr-channel-busy', 'ac-mesh-link', 'config-snapshot', 'device-diagnostic'].includes(request.operation as string)
     || Object.keys(request).length !== (channelBusy ? 4 : 3)
     || (channelBusy ? ![1, 2, 3].includes(request.radio as number) : request.radio !== undefined)
     || typeof request.deviceId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(request.deviceId)
@@ -899,7 +899,8 @@ async function presentPersistentCatalog(
           await dialog.showMessageBox(window, {
             type: result.status === 'observed' ? 'info' : 'warning',
             message: { observed: `本次 ${task} 结果已持久化并发布。`, raw_only: '已保留原始数据，但未发布当前结果。',
-              failed: '采集失败，未发布有效当前结果。', unconfirmed: '采集结果尚未确认，请勿自动重试。' }[result.status],
+              failed: '采集失败，未发布有效当前结果。', cancelled: '采集已取消，未发布当前结果。',
+              unconfirmed: '采集结果尚未确认，请勿自动重试。' }[result.status],
           })
         })().catch(() => undefined).finally(() => { fileActionPending = undefined })
       },
@@ -1043,7 +1044,7 @@ async function presentPersistentCatalog(
       const result = await capture
       // A non-success HTTP after dispatch does not prove that the native
       // owner never admitted a task or has already drained its resources.
-      return result.status === 'failed' ? { ...result, status: 'unconfirmed' } : result
+      return result.status === 'failed' && request.operation !== 'device-diagnostic' ? { ...result, status: 'unconfirmed' } : result
     }
     const collector = nativeCollectors.find(item => item.operation === request.operation)
     if (!collector?.scope || !collector.provide || !collector.collect) throw new Error('V2 原生采集未获批准')
@@ -1154,7 +1155,7 @@ async function presentPersistentCatalog(
     const valid=(v:unknown):v is string=>typeof v==='string'&&/^[1-9][0-9]{0,18}$/.test(v)&&BigInt(v)<=9223372036854775807n
     if(Object.keys(request).sort().join(',')!==(request.operation==='mr-channel-busy'?'addressId,deviceId,operation,radio':'addressId,deviceId,operation')||!valid(request.deviceId)||!valid(request.addressId)
       || (request.operation==='mr-channel-busy'&&![1,2,3].includes(request.radio as number))
-      || (request.operation!=='fit-ap'&&request.operation!=='switch-lldp'&&request.operation!=='switch-port-inventory'&&request.operation!=='ac-fit-ap-resources'&&request.operation!=='mr-mesh-link'&&request.operation!=='mr-mesh-switch-history'&&request.operation!=='mr-channel-busy'&&request.operation!=='ac-mesh-link')||!owned.runtimeCollectionOperations?.includes(request.operation)) return {status:'unconfirmed'}
+      || (request.operation!=='fit-ap'&&request.operation!=='switch-lldp'&&request.operation!=='switch-port-inventory'&&request.operation!=='ac-fit-ap-resources'&&request.operation!=='mr-mesh-link'&&request.operation!=='mr-mesh-switch-history'&&request.operation!=='mr-channel-busy'&&request.operation!=='ac-mesh-link'&&request.operation!=='config-snapshot'&&request.operation!=='device-diagnostic')||!owned.runtimeCollectionOperations?.includes(request.operation)) return {status:'unconfirmed'}
     const deviceId=request.deviceId,addressId=request.addressId
     const confirmed=await nativeCollectionScope.recover(deviceId,{operation:request.operation,addressId})
     return {status:confirmed?'drained':'unconfirmed'}

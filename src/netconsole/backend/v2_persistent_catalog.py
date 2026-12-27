@@ -463,7 +463,7 @@ def open_v2_persistent_catalog(
             raise PermissionError("native terminal requires the exact product runtime admission")
     runtime_finite = dict(runtime_finite_owners or {})
     if runtime_finite and (runtime_admission is None or any(
-        operation not in {"MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY", "AC_MESH_LINK", "FIT_AP_OPTICAL", "AC_FIT_AP_RESOURCES", "SWITCH_LLDP", "SWITCH_PORT_INVENTORY", "CONFIG_SNAPSHOT"} or not isinstance(owner, ProductRuntimeFiniteCoordinator)
+        operation not in {"MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY", "AC_MESH_LINK", "FIT_AP_OPTICAL", "AC_FIT_AP_RESOURCES", "SWITCH_LLDP", "SWITCH_PORT_INVENTORY", "CONFIG_SNAPSHOT", "DEVICE_DIAGNOSTIC"} or not isinstance(owner, ProductRuntimeFiniteCoordinator)
         or owner.operation != operation or not owner.matches(enrollment, launch_id)
         or owner.live_static_enrollment != live_static_enrollment
         for operation, owner in runtime_finite.items()
@@ -478,6 +478,7 @@ def open_v2_persistent_catalog(
     runtime_switch_lldp = runtime_finite.get("SWITCH_LLDP")
     runtime_switch_ports = runtime_finite.get("SWITCH_PORT_INVENTORY")
     runtime_config_snapshot = runtime_finite.get("CONFIG_SNAPSHOT")
+    runtime_device_diagnostic = runtime_finite.get("DEVICE_DIAGNOSTIC")
     if quick_ping_history is not None and (
         type(quick_ping_history) is not TrustedQuickPingHistoryReader
         or not quick_ping_history.matches(enrollment, launch_id)
@@ -1189,6 +1190,8 @@ def open_v2_persistent_catalog(
             install_runtime_mesh_cycles(app,site,launch_id,scheduler=collection_scheduler,mr=runtime_mr,ac=runtime_ac)
         from netconsole.backend.v2_persistent_config_snapshot import install_persistent_config_snapshot_routes
         install_persistent_config_snapshot_routes(app, site, launch_id, owner=runtime_config_snapshot, scheduler=collection_scheduler)
+        from netconsole.backend.v2_persistent_device_diagnostic import install_persistent_device_diagnostic_routes
+        install_persistent_device_diagnostic_routes(app, site, launch_id, owner=runtime_device_diagnostic, scheduler=collection_scheduler)
         install_persistent_trackside_ap_route(app, site, launch_id,runtime=runtime_admission)
         install_persistent_syslog_history_route(
             app, enrollment, launch_id, lease_active=site.active, reader=syslog_history_reader,
@@ -3183,6 +3186,7 @@ def open_v2_persistent_catalog(
                 "ac_mesh_link": runtime_mesh_state(runtime_ac, ac_mesh_owner, "AC_MESH_LINK",
                     ac_mesh_owner.request.ac_id if ac_mesh_owner is not None else None),
                 "config_snapshot": runtime_mesh_state(runtime_config_snapshot, None, "CONFIG_SNAPSHOT", None),
+                "device_diagnostic": runtime_mesh_state(runtime_device_diagnostic, None, "DEVICE_DIAGNOSTIC", None),
             }
             if runtime_mr_switch is not None:
                 switch_state=runtime_mesh_state(runtime_mr_switch,None,"MR_MESH_SWITCH_HISTORY",None)
@@ -3505,6 +3509,12 @@ def open_v2_persistent_catalog(
                 runs.append({
                     "owner": "config_snapshot", "identity_origin": "HOST_BOUND_SESSION", "run_id": None,
                     "session_id": config_tasks["session_id"], "tasks_binding": config_tasks["status"], "tasks": config_tasks["tasks"],
+                })
+            diagnostic_tasks = runtime_device_diagnostic.control_snapshot(collection_scheduler) if runtime_device_diagnostic is not None else None
+            if diagnostic_tasks is not None:
+                runs.append({
+                    "owner": "device_diagnostic", "identity_origin": "HOST_BOUND_SESSION", "run_id": None,
+                    "session_id": diagnostic_tasks["session_id"], "tasks_binding": diagnostic_tasks["status"], "tasks": diagnostic_tasks["tasks"],
                 })
             mr_tasks = runtime_mr.control_snapshot(collection_scheduler) if runtime_mr is not None else (mr_mesh_owner.task_snapshot() if mr_mesh_owner is not None else None)
             if mr_tasks is not None:

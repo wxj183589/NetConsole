@@ -14,6 +14,7 @@ import DeviceBatchImportDialog from './DeviceBatchImportDialog.vue'
 import FitApControllerRegistration from './FitApControllerRegistration.vue'
 import DevicePortRegistration from './DevicePortRegistration.vue'
 import DeviceInventoryFacts from './DeviceInventoryFacts.vue'
+import V2DeviceDiagnosticPanel from './V2DeviceDiagnosticPanel.vue'
 import { deviceDensityOptions, deviceLayoutKey, devicePaneLimits, readDeviceLayout } from './deviceLayout'
 import { loadUiPreference, readUiPreference, saveUiPreference } from '../../platform/uiPreferences'
 import type { InventoryDevice } from '../../api/v2DeviceInventory'
@@ -610,6 +611,8 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
                 <el-button v-if="detail.fit_aps.has_more" link :disabled="detailLoading" @click="moreDetail('fit_aps')">加载更多 FIT-AP</el-button>
               </section>
               <DeviceInventoryFacts v-if="detail.device.kind === 'switch' || detail.device.kind === 'fit_ap'"
+                :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" />
+              <V2DeviceDiagnosticPanel v-if="detail.device.kind === 'switch' || detail.device.kind === 'ac'"
                 :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" />
               <div class="device-detail-actions">
                 <el-button :disabled="!capability.update || detail.device.retired || busy || !actionRow"
