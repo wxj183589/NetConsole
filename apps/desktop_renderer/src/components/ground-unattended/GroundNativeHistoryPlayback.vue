@@ -717,6 +717,7 @@ function rowKey(row: HistoryIndexItem) { return historyObservationKey(row, query
 const columns: NcTableColumn<HistoryIndexItem>[] = [
   { key: 'received_at', label: '接收时间 (UTC+8)', valueType: 'datetime', displayValue: row => format(row.received_at) },
   { key: 'kind', label: '来源', displayValue: () => kind.value === 'QUICK_PING' ? '快速 Ping' : 'Heartbeat' },
+  { key: 'vehicle_location', label: '采样时关联车辆', displayValue: row => row.vehicle_location.status === 'MATCHED' ? row.vehicle_location.fleet_code : '未定位车辆' },
   { key: 'role', label: '地址角色', displayValue: row => addressLabel(row.role) },
   { key: 'evidence', label: '证据', displayValue: () => '已提交事实索引' },
   { key: 'actions', label: '操作', valueType: 'actions', cellKind: 'actions', actionLabels: ['定位时间', '查看采样', '前后采样', '附近日志'] },

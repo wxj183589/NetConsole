@@ -11,10 +11,12 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from netconsole.application.rail_transit.v2_persistent_history_index import (
     TrustedHistoryIndexApproval, read_closed_history_index, read_enrolled_history_index, read_enrolled_heartbeat_fact,
 )
+from netconsole.application.rail_transit.v2_vehicle_history_location import resolve_vehicle_history_location
 from netconsole.core.v2_history_index_scope import HistoryIndexCursor, HistoryIndexSelection, history_utc_millis
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
 from netconsole.repositories.v2_persistent_history_index import HistoryIndexCursorInvalid, HistoryIndexUnavailable
+from netconsole.repositories.v2_persistent_rail_base_data import read_vehicle_device_address_assignments
 
 _PATH = "/api/v2/integer/history-index"
 _SCOPE_PATH = f"{_PATH}/scope"
@@ -57,7 +59,7 @@ def _wire_cursor(cursor):
             "sequence": encode_id(cursor.sequence) if cursor.sequence else 0}
 
 
-def _wire_item(item, kind):
+def _wire_item(item, kind, vehicle_assignments=()):
     return {
         "session_id": encode_id(item.collection_id) if kind == "QUICK_PING" else None,
         "run_id": encode_id(item.collection_id) if kind == "HEARTBEAT" else None,
@@ -66,6 +68,10 @@ def _wire_item(item, kind):
         "capture_launch_id": item.capture_launch_id,
         **{key: encode_id(getattr(item, key)) for key in ("source_id", "generation_id", "device_id", "address_id")},
         "role": item.role, "received_at": item.received_at, "received_utc": item.received_utc,
+        "vehicle_location": resolve_vehicle_history_location(
+            vehicle_assignments, device_id=item.device_id, address_id=item.address_id,
+            role=item.role, received_at=item.received_utc,
+        ),
     }
 
 
@@ -162,11 +168,18 @@ def install_persistent_history_index_route(
         if not lease_active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         try:
+            vehicle_assignments = ()
             if runtime_admission is not None:
                 with runtime_admission.hold_site() as (site, _root, _held):
                     items, more = read_enrolled_history_index(site, selection, after=cursor, limit=limit)
+                    if items:
+                        vehicle_assignments = read_vehicle_device_address_assignments(
+                            site, device_id=selection.device_id, address_id=selection.address_id, role=selection.role,
+                            first_received_utc=items[0].received_utc, last_received_utc=items[-1].received_utc,
+                        )
             else:
                 items, more = reader.read(selection, after=cursor, limit=limit)
+            wire_items = [_wire_item(item, kind, vehicle_assignments) for item in items]
         except PermissionError:
             message = ("enrolled History target or native lease not authorized" if runtime_admission is not None
                        else "operator History metadata approval required")
@@ -186,7 +199,7 @@ def install_persistent_history_index_route(
             "received_from": selection.received_from, "received_before": selection.received_before,
             "collection_id": None if selection.collection_id is None else encode_id(selection.collection_id),
             "evidence": "COMMITTED_FACT_METADATA_ONLY", "coverage": "RAW_ONLY_OR_MISSING_NOT_ENUMERATED",
-            "items": [_wire_item(item, kind) for item in items], "has_more": more,
+            "items": wire_items, "has_more": more,
             "next_cursor": _wire_cursor(items[-1].cursor()) if more else None,
         }
 

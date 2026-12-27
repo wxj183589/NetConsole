@@ -3,7 +3,7 @@ import { historyObservationKey, observationPageMarkers, observationMarkerDomain,
 import type { MappedSyslogFact } from '../../api/v2CopySyslogHistory'
 import type { HistoryIndexItem } from '../../api/v2IntegerHistoryIndex'
 
-const row:HistoryIndexItem={session_id:'9007199254740993',run_id:null,sequence:0,task_id:6,capture_launch_id:'b'.repeat(32),source_id:4,generation_id:5,device_id:17,address_id:13,role:'BACKUP',received_at:'2026-12-21T08:00:01.123+08:00',received_utc:'2026-12-21T00:00:01.123Z'}
+const row:HistoryIndexItem={session_id:'9007199254740993',run_id:null,sequence:0,task_id:6,capture_launch_id:'b'.repeat(32),source_id:4,generation_id:5,device_id:17,address_id:13,role:'BACKUP',received_at:'2026-12-21T08:00:01.123+08:00',received_utc:'2026-12-21T00:00:01.123Z',vehicle_location:{status:'UNLOCATED',vehicle_id:null,fleet_code:null}}
 it('keeps same-time 64-bit distinct observations and real receive semantics, no inferred loss or severity',()=>{
   const other={...row,session_id:'9007199254740994'}
   const events=observationPageMarkers('QUICK_PING',[row,other],[])

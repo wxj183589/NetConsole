@@ -12,6 +12,32 @@ from netconsole.repositories.v2_persistent_rail_placement import _active_station
 
 _MAX=5000
 
+def read_vehicle_device_address_assignments(
+    site, *, device_id: int, address_id: int, role: str, first_received_utc: str, last_received_utc: str,
+):
+    """Read assignments overlapping the observation times on one exact History page."""
+    with closing(site._open("static")) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        present = db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='vehicle_device_address_assignments'"
+        ).fetchone()
+        if present is None:
+            return ()
+        rows = db.execute(
+            """SELECT a.vehicle_id, v.fleet_code, a.device_id, a.address_id, a.role,
+                      a.effective_from, a.effective_until
+               FROM vehicle_device_address_assignments a INDEXED BY vehicle_assignment_range
+               LEFT JOIN vehicles v ON v.vehicle_id = a.vehicle_id
+               WHERE a.device_id = ? AND a.address_id = ? AND a.role = ?
+                 AND a.effective_from <= ? AND (a.effective_until IS NULL OR a.effective_until > ?)""",
+            (device_id, address_id, role, last_received_utc, first_received_utc),
+        ).fetchall()
+    return tuple({
+        "vehicle_id": row[0], "fleet_code": row[1], "device_id": row[2], "address_id": row[3],
+        "role": row[4], "effective_from": row[5], "effective_until": row[6],
+    } for row in rows)
+
 def read_rail_base_data(site):
     with closing(site._open("static")) as db:
         db.execute("PRAGMA query_only=ON");db.execute("BEGIN")
