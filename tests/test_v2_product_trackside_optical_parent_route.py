@@ -161,6 +161,9 @@ def test_real_http_start_current_status_stop_and_idempotent_replay(route_runtime
     assert client.get(f"{base}/current?{scope}").json()["parent_task_id"] == parent_id
     status_response = client.get(f"{base}/status?{scope}&parent_task_id={parent_id}")
     assert status_response.status_code == 200 and status_response.json()["parent_task_id"] == parent_id
+    for invalid in (f"0{parent_id}", f"%2B{parent_id}", "0", "-1"):
+        assert client.get(f"{base}/status?{scope}&parent_task_id={invalid}").status_code == 400
+        assert client.post(f"{base}/stop?{scope}&parent_task_id={invalid}").status_code == 400
 
     stopped = client.post(f"{base}/stop?{scope}&parent_task_id={parent_id}")
     assert stopped.status_code == 200 and stopped.json()["status"] == "cancelled"
