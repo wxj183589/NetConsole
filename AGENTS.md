@@ -1,33 +1,49 @@
-# NetConsole 项目规范
+# NetConsole 项目开发规范
 
-## 产品与研发阶段
+## 1. 产品目标与阶段
 
-- NetConsole V2 是唯一正式产品和研发目标，主线为 `nc-v2`。`main` 保持冻结。V1 仓库、提交和原始数据只读保留，供成熟业务、协议及历史语义参考。V1 历史数据批量导入暂缓。
-- 依次推进 P0 单机主体、四库及成熟业务接管，P1 性能与稳定性优化、代码精简、重复实现清理和旧代码退役，P2 现有轻量包所需的有限多机协作，P3 Windows 实机、Electron GUI、真实数据和设备、性能及长稳验收。P2 限于既有轻量包需求。
-- 以最新 `nc-v2` 的源码和实际产品调用链识别真实缺口，优先复用已有 V2 原生能力。产品架构见 [产品模型](config/architecture/product_architecture.json)，版本、功能注册和数据路径分别以 `src/netconsole/core/version.py`、`src/netconsole/core/feature_registry.py` 和 `src/netconsole/core/paths.py` 为准。旧实现退役前核实 V2 正式入口、调用者、数据依赖和回归证据。
+- NetConsole V2 是唯一正式产品和研发目标，正式研发与集成主线为 `nc-v2`。`main` 保持冻结。
+- V1 仅作为成熟业务、协议、现场经验和历史语义的只读参考。不得恢复 V1 的正式运行流程、旧 UUID、旧数据库、旧运行时或永久兼容层，不得修改、删除或破坏 V1 仓库、历史提交和原始数据。V1 历史数据批量导入暂缓。
+- 按以下顺序推进。P0 完成单机主体、四库和成熟业务接管。P1 进行性能、稳定性、代码精简和旧实现退役。P2 只完善原有轻量包所需的有限多机协作。P3 进行 Windows、Electron、真实数据、真实设备和长稳验收。
+- 当前以 P0 为最高优先级。不得因为多机扩展、分支治理、文档整理或重复审计而阻塞真实生产缺口。
 
-## 原生架构与业务正确性
+## 2. 原生架构和业务边界
 
-- 正式桌面产品采用 Electron Main/Preload、Vue Renderer 和 FastAPI/Python Core。按功能适用范围验证 UI、IPC、Service、Owner、统一采集引擎、四库及查询、回放、导出消费者的实际调用链。共享逻辑留在既有层，退役入口与运行时保持退役。
-- Static 管理基础资料与整数身份，Dynamic 保存 Current，Tasks 管理任务和采集会话的生命周期，History 保存历史事实及索引。Raw 保存可追溯的原始证据，Facts 保存从 Raw 解析并核验的结构化事实。新增业务使用 V2 正整数身份和既有 Owner、Scheduler 契约，禁止引入 V1 UUID、旧数据库、旧运行时或永久兼容层。详见[整数身份与四库契约](docs/architecture/netconsole-v2/V2-INTEGER-FOUNDATION.md)。
-- 保护有效 Current 和可追溯 Raw。失败或过期结果禁止覆盖有效 Current，解析失败仍须保留原始证据。按调用链验证并发、幂等、失败、取消、重试、恢复及终态资源释放。设备、主备地址、角色、任务/会话、来源与 generation 使用精确身份。禁止按名称或 IP 模糊合并，未知目标或身份冲突时拒绝操作。
-- Renderer 负责呈现、输入和轻量校验，Router 负责 DTO、权限、Service 调用与响应映射。网络、磁盘、解析和批处理须保持 UI 可响应。导入导出遵循[用户文件交互](docs/export/USER_FILE_INTERACTION.md)与现有 Export Process，复用动作注册、文件选择和 Artifact 保存，取消选择时不得创建任务或报告成功。界面保持简洁、键盘可用，重要状态须有颜色和动画之外的表达。
+- 正式桌面产品由 Electron Main/Preload、Vue Renderer 和 FastAPI/Python Core 组成。产品架构以 `config/architecture/product_architecture.json` 为准，版本、功能注册和数据根分别以 `src/netconsole/core/version.py`、`src/netconsole/core/feature_registry.py` 和 `src/netconsole/core/paths.py` 为准。
+- 新业务必须使用 V2 原生架构、正整数身份和现有 Owner、Scheduler、Task、Raw、Facts、Current、History 契约。不得引入 V1 UUID、旧数据库或第二套运行时。
+- Static 管理基础资料和稳定身份。Dynamic 保存当前状态和最近有效观测。Tasks 管理任务、采集会话、父子关系、取消、停止、恢复和归档。History 保存已确认的历史事实及索引。Raw 保存可追溯的原始证据。Facts 保存从 Raw 解析并核验的结构化事实。
+- 每项生产功能都要核对实际调用链，按适用范围覆盖 UI、IPC、Router、Service、Owner、统一采集引擎、数据库、查询、回放和导出消费者。不能仅凭页面、接口或测试覆盖认定功能完成。
+- 失败、过期、取消或未知结果不得覆盖仍然有效的 Current。解析失败仍须保留 Raw。任务、设备、地址、会话、批次、来源和 generation 必须使用精确身份，禁止按名称或 IP 模糊合并。并发、幂等、重试、恢复和资源释放必须有明确行为。
 
-## 并行研发与 Git 集成
+## 3. 并行研发与集成
 
-- A–F 使用固定工作树和独立任务分支，明确任务边界、文件所有权与交付范围。总控协调共享文件、API/DTO 和数据契约的修改顺序。新任务从最新 `github/nc-v2` 创建 `codex-A/A001-task-name` 至 `codex-F/F001-task-name` 格式的分支，按对应线路历史递增编号。并发最多 10 路，包含一名总控、六路研发和最多三路按需辅助。当前任务完成或确认功能已具备时，从活动研发阶段选择下一个有源码证据的独立缺口。
-- 各线定向验证后按任务范围暂存、提交、推送并核对本地与远端 SHA。总控基于最新 `nc-v2` 逐项选择性集成，运行消费者回归，提交、推送并独立回读主线 SHA。主线只由总控串行写入。禁止强推、重写公共历史及整段合入无关分叉。
-- 保护现有修改、未跟踪文件与活动任务。分支、Worktree、临时文件及文档治理作为后台工作并行推进，不得成为生产研发、验证或安全提交的前置门禁；未提交内容由所属线路保护，不因其回收延期其他线路。CI 结果用于验证和诊断，遵守实际仓库保护规则。
-- Git 写操作前核对仓库、分支、远端、HEAD、工作状态和关联 Worktree。仅处理授权且归属明确的资源。禁止 `git reset --hard`、`git clean`、`git stash`、`git push --force` 和强制移除 Worktree。回收前核对本地与远端独有成果、未提交/未跟踪/忽略文件和活动使用。有效成果先迁移并验证，满足条件的分支随即完成双端回收。仍有价值的历史资料、交付证据和归属不明的资源应保留。
+- A-F 可以并行研发，每条线路使用独立 Worktree、任务分支、文件范围和测试范围。新任务分支从最新远端 `github/nc-v2` 创建，并使用对应的 `codex-A/` 至 `codex-F/` 命名和递增编号。
+- 总控统一协调共享文件、DTO、数据库结构和公共契约，并串行写入 `nc-v2`。不得无协调地并行修改同一生产文件或核心契约。
+- 未提交、未跟踪和活动任务必须保护。分支、Worktree、临时文件、文档和辅助审查属于后台工作，不是生产研发前置门禁。不能因为治理或 CI 等待而停止其他独立任务。
+- 每个独立切片完成后，先检查修改归属并运行定向验证，再本地提交、推送任务分支、回读本地与远端 SHA。总控基于最新 `nc-v2` 选择性集成，执行合并后消费者回归，提交、推送并回读主线 SHA。禁止强推、重写公共历史或整段合并无关分叉。
+- 已完成且确认无独有成果的任务分支和 Worktree 才能回收。先核对独有提交、dirty 文件、未跟踪文件、活动使用和成果去向。禁止使用 `git reset --hard`、`git checkout -- .`、`git clean`、`git stash`、`git push --force` 或强制移除 Worktree。
 
-## 数据与文件管理
+## 4. 数据、文件与资源
 
-- 遵循 [Workspace 布局](docs/development/workspace-layout.md)与[仓库布局](docs/development/repository-layout.md)。创建任务目录或安排测试与构建输出时，按适用范围使用 `python -m scripts.check_workspace_layout`，优先复用现有目录与工具。临时报告、缓存和测试数据存放于对应 Workspace 目录，勿放在仓库根。
-- 明确区分 Production、长期真实开发数据与 Test/Fixture。真实数据根独立于程序安装目录，发布制品存入 Workspace 的 `release/<version>` 并保留已有制品。未经明确授权，禁止覆盖、重建、复制或清理 Production 和长期真实开发数据，也不得将它们用于自动化测试。自动化使用 `RuntimeMode.TEST` 与隔离 fixture。
-- 新源码和资源放入现有规范目录，不新增未经授权的顶层目录。源码及资源定位不得依赖 `Path.cwd()`。按任务范围提交相关源码、必要测试或文档。保持 `.gitignore` 与项目生成物布局一致，不忽略源码、fixture 或必要验收证据。凭据、密钥、真实数据、运行数据库、日志、抓包和临时导出禁止提交。
+- 源码放在现有 `src/netconsole`、`apps/desktop_electron`、`apps/desktop_renderer`、`tests`、`docs`、`scripts` 或相应规范目录。不得为普通业务创建新的顶层目录，不得依赖 `Path.cwd()` 定位源码或运行数据。
+- Production、开发真实数据、Test、Fixture、Candidate、Backup 和 Release 必须分开。遵循 `docs/development/workspace-layout.md`、`docs/development/repository-layout.md` 和项目路径实现。未经授权不得覆盖、重建、复制、迁移或清理真实数据，不得执行真实历史批量导入。
+- 测试使用隔离 Fixture、`RuntimeMode.TEST` 和项目规定的任务运行目录。数据库、日志、抓包、凭据、密钥、临时导出和构建制品不得提交。创建临时资源时明确任务归属，完成后只清理能够确认归属且不再需要的内容。
+- 新增根目录文件或目录前，先检查仓库布局和 `.gitignore`。适用时运行 `python -m scripts.check_workspace_layout` 或项目质量检查。不要把短期 SHA、临时报告、测试输出和任务计划写入本文件。
 
-## 验证与文档
+## 5. 测试与验收
 
-- 依据 [Change Impact](docs/development/CHANGE_IMPACT_FRAMEWORK.md)和 `python -m scripts.quality.check_change_impact --paths ...` 检查共享契约及消费者。优先运行与业务行为相关的定向测试，重大改动扩大相关回归范围，共享契约合入主线后复验。失败时对比基线与新增问题。
-- 分别记录源码调用链、自动化测试、Windows/Electron 实机、真实数据与设备及长稳的证据和状态。接口、页面或测试覆盖单独不足以证明业务正式接管，未执行的验收不得标记为通过。
-- 架构变化维护对应专题文档，开发进展写入既有任务账本。AGENTS.md 只记录长期项目约束。按 [Codex Skills 索引](docs/development/CODEX_SKILLS.md)加载 `.agents/skills/` 下适用的领域规范，用户文件交互和导出分别遵循 `netconsole-user-file-interaction-skill` 与 `netconsole-export-report-skill`。AOCI 仅辅助源码定位。
+- 先执行与修改直接相关的定向测试、类型检查、静态检查和构建检查。重大公共契约、数据库、任务、身份、导出或 Electron 改动按影响范围扩大消费者回归。
+- 测试结果必须区分 PASS、FAIL、PARTIAL、BLOCKED、NOT RUN 和 NOT VERIFIED，并说明范围、命令、环境、失败项和未验证范围。不得把历史结果、CI-only 结果、模拟数据或局部测试冒充当前产品验收。
+- 必须区分源码实现、自动化测试、真实数据、Electron/Windows、真实设备和长时间稳定性验收。RC1 只有在必要的实际环境和现场验收完成后才能宣称通过。
+- 导入、导出和用户文件操作复用既有动作注册、文件选择、Artifact 和保存协调器。取消选择不得创建任务或成功提示。Renderer 负责呈现、输入和轻量校验，网络、磁盘、解析、批处理和导出不能阻塞 UI。
+
+## 6. 变更、退役与交付
+
+- 修改共享契约前检查 `docs/development/CHANGE_IMPACT_FRAMEWORK.md`，识别调用者、消费者、数据影响和回归范围。优先复用已有 Service、Repository、Parser、Owner、组件和测试，保持最小修改，避免无关重构和重复实现。
+- 退役旧代码前必须确认 V2 已具备对应正式能力、产品入口已接管、实际调用者已迁移、数据依赖已解除、原始与历史数据受保护且回归验证完成。不能仅凭文件名或 `V1`、`Legacy` 关键词删除代码。
+- 重要架构和状态变化同步到对应专题文档或任务账本。交付记录应包含实际分支、提交、文件范围、测试、推送和集成状态、数据影响及未验收范围。
+- Git 写操作前确认仓库根目录、分支、远端、HEAD、工作树和关联 Worktree。只暂存本任务明确文件，不覆盖其他线路成果，不在冻结的 `main` 上开发。
+
+## 7. 领域 Skills
+
+按任务加载 `.agents/skills/` 中适用的项目 Skill。用户文件和导出遵循 `netconsole-user-file-interaction-skill` 与 `netconsole-export-report-skill`。AC/FIT-AP、设备管理、Electron、轨旁 AP、无人值守、MR/MESH、数据安全、身份和变更审查使用对应 Skill。AOCI 只辅助源码定位，不能替代研发、验证、提交或发布门禁。
