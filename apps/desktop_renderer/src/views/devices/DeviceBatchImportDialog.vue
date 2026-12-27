@@ -103,8 +103,8 @@ async function loadWorkbook(event:Event){
   const input=event.currentTarget as HTMLInputElement,file=input.files?.item(0)
   if(!file||busy.value)return
   input.value=''
-  if(file.size>1024*1024){error.value='工作簿超过 1 MiB，请精简后再试。';return}
-  if(!file.name.toLowerCase().endsWith('.xlsx')){error.value='请选择 .xlsx 工作簿。';return}
+  if(file.size>1024*1024){error.value='导入文件超过 1 MiB，请精简后再试。';return}
+  if(!/\.(xlsx|csv)$/i.test(file.name)){error.value='请选择 .xlsx 或 V1 .csv 文件。';return}
   clearWorkbook()
   workbookFile.value=file
   await readWorkbook()
@@ -120,20 +120,20 @@ async function readWorkbook(sheetName?:string){
   try{
     const loaded=await readDeviceImportWorkbook(site,launch,file,sheetName)
     if(!active(site,launch,stamp))return
-    if(identity(loaded.site_id)!==site||loaded.launch_id!==launch||!Array.isArray(loaded.sheets)||!loaded.sheets.length||loaded.sheets.some(s=>typeof s!=='string'||!s)||new Set(loaded.sheets).size!==loaded.sheets.length)throw Error('工作簿导入范围未核实')
+    if(identity(loaded.site_id)!==site||loaded.launch_id!==launch||!Array.isArray(loaded.sheets)||!loaded.sheets.length||loaded.sheets.some(s=>typeof s!=='string'||!s)||new Set(loaded.sheets).size!==loaded.sheets.length)throw Error('导入文件范围未核实')
     if(loaded.text===null&&loaded.sheet_name===null&&sheetName===undefined&&loaded.sheets.length>1){
       sheets.value=loaded.sheets
       return
     }
     if(typeof loaded.text!=='string'||new TextEncoder().encode(loaded.text).length>65536||loaded.sheet_name===null||
        !loaded.sheets.includes(loaded.sheet_name)||loaded.sheet_name!==(sheetName??loaded.sheets[0])||
-       (sheetName===undefined&&loaded.sheets.length!==1))throw Error('工作簿导入范围未核实')
+       (sheetName===undefined&&loaded.sheets.length!==1))throw Error('导入文件范围未核实')
     result.value=undefined;snapshot.value=undefined;source.value=undefined
     const columns=loaded.source_columns
     if(Array.isArray(columns)&&columns.length===4&&new Set(columns).size===4&&columns.every(c=>typeof c==='string'&&/^[A-D]$/.test(c)))
       source.value={text:loaded.text,columns}
     sheets.value=loaded.sheets;selectedSheet.value=loaded.sheet_name;text.value=loaded.text;sourceFile.value=file.name
-    notice.value=t('devices.batch.sheet_loaded','已读取 {file}，工作表：{sheet}。请确认目标组织并预览校验。').replace(/\{(file|sheet)\}/g,(_,key)=>key==='file'?file.name:loaded.sheet_name!)
+    notice.value=t('devices.batch.sheet_loaded','已读取 {file}。请确认目标组织并预览校验。').replace('{file}',file.name)
   }catch(cause){if(active(site,launch,stamp))error.value=String(cause)}
   finally{if(active(site,launch,stamp))busy.value=false}
 }
@@ -200,8 +200,8 @@ async function exportReceipt(){
 </script>
 <template>
   <el-dialog :model-value="modelValue" title="设备基础资料表格导入" width="min(960px,95vw)" :close-on-click-modal="false" :close-on-press-escape="false" :show-close="!busy" @update:model-value="(v:boolean)=>!busy&&emit('update:modelValue',v)">
-    <p>{{t('devices.batch.sheet_help','Excel：选择一张可见工作表，首行填写名称、类型、主地址、备用地址，四列顺序不限。粘贴 TSV 时按上述顺序并保留表头。支持交换机、AC、FIT-AP、MR、其他；主地址必填，备用可空。每批最多 100 条，只新增。')}} {{t('devices.batch.import_scope','每台设备仅支持一主一备，不覆盖既有设备。档案 CSV 不能直接导入，也不能作为完整备份。')}}</p>
-    <label>Excel 文件 <input ref="fileInput" data-testid="batch-import-file" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" :disabled="busy" @change="loadWorkbook"/></label>
+    <p>{{t('devices.batch.sheet_help','Excel：选择一张可见工作表，首行填写名称、类型、主地址、备用地址，四列顺序不限。粘贴 TSV 时按上述顺序并保留表头。支持交换机、AC、FIT-AP、MR、其他；主地址必填，备用可空。每批最多 100 条，只新增。')}} {{t('devices.batch.import_scope','可导入 V1 设备 CSV，凭据、隧道、SNMP 和其他非核心列必须留空。每台设备仅支持一主一备，不覆盖既有设备。档案导出 CSV 不能作为完整备份。')}}</p>
+    <label>导入文件 <input ref="fileInput" data-testid="batch-import-file" type="file" accept=".xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv" :disabled="busy" @change="loadWorkbook"/></label>
     <el-button data-testid="batch-import-template" :disabled="busy||templateBusy" @click="downloadTemplate">{{t('devices.batch.template_download','下载空白 Excel 模板')}}</el-button>
     <label v-if="sheets.length>1">{{t('devices.batch.sheet','工作表')}} <el-select :model-value="selectedSheet" data-testid="batch-import-sheet" :disabled="busy" :placeholder="t('devices.batch.choose_sheet','请选择工作表')" @update:model-value="readWorkbook"><el-option v-for="sheet in sheets" :key="sheet" :label="sheet" :value="sheet"/></el-select></label>
     <el-button v-if="workbookFile" :disabled="busy" data-testid="batch-import-clear-workbook" @click="clearWorkbook">{{t('devices.batch.clear_workbook','清除工作簿')}}</el-button>

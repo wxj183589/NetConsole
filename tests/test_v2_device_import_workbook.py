@@ -143,6 +143,78 @@ def test_rejects_files_and_cells_outside_the_device_template(filename, content, 
         read_device_workbook(filename, content)
 
 
+def test_v1_csv_adapter_maps_confirmed_core_columns_and_utf8_bom():
+    from netconsole.services.v2_v1_device_csv_adapter import read_v1_device_csv
+
+    header = "\u8bbe\u5907\u540d\u79f0,\u4e3b\u7528\u5730\u5740,\u5907\u7528\u5730\u5740,\u8bbe\u5907\u7c7b\u578b,\u5bc6\u7801\n"
+    source = "#NETCONSOLE_META,type=device_template_csv,app_version=v1.4.3\n" + header + "Switch A,192.0.2.1,192.0.2.2,SW,\nAC A,192.0.2.3,,AC,\n"
+    sheets, table, columns = read_v1_device_csv("devices.csv", b"\xef\xbb\xbf" + source.encode("utf-8"))
+
+    assert sheets == ["CSV"] and columns is None
+    assert table == (
+        "\u540d\u79f0\t\u7c7b\u578b\t\u4e3b\u5730\u5740\t\u5907\u7528\u5730\u5740\n"
+        "\nSwitch A\tswitch\t192.0.2.1\t192.0.2.2\nAC A\tac\t192.0.2.3\t\n"
+    )
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "gb18030"])
+def test_v1_csv_adapter_accepts_supported_text_encodings(encoding):
+    from netconsole.services.v2_v1_device_csv_adapter import read_v1_device_csv
+
+    source = (
+        "\u8bbe\u5907\u540d\u79f0,\u4e3b\u7528\u5730\u5740,\u5907\u7528\u5730\u5740,\u8bbe\u5907\u7c7b\u578b\n"
+        "\u4ea4\u6362\u673aA,192.0.2.1,,SW\n"
+    )
+    _, table, _ = read_v1_device_csv("devices.csv", source.encode(encoding))
+
+    assert "\u4ea4\u6362\u673aA\tswitch\t192.0.2.1\t\n" in table
+
+
+@pytest.mark.parametrize("field", ["password", "unknown"])
+def test_v1_csv_adapter_rejects_nonempty_noncore_cells_without_echoing_values(field):
+    from netconsole.services.v2_v1_device_csv_adapter import read_v1_device_csv
+
+    column = "\u5bc6\u7801" if field == "password" else "unrecognized"
+    secret = "sensitive-cell-value"
+    source = (
+        "\u8bbe\u5907\u540d\u79f0,\u4e3b\u7528\u5730\u5740,\u5907\u7528\u5730\u5740,\u8bbe\u5907\u7c7b\u578b," + column + "\n"
+        "Switch A,192.0.2.1,,SW," + secret + "\n"
+    )
+    with pytest.raises(ValueError) as rejected:
+        read_v1_device_csv("devices.csv", source.encode("utf-8"))
+
+    assert "第 2 行" in str(rejected.value)
+    assert secret not in str(rejected.value)
+
+
+def test_v1_csv_adapter_rejects_unknown_category_and_more_than_100_rows():
+    from netconsole.services.v2_v1_device_csv_adapter import read_v1_device_csv
+
+    header = "\u8bbe\u5907\u540d\u79f0,\u4e3b\u7528\u5730\u5740,\u5907\u7528\u5730\u5740,\u8bbe\u5907\u7c7b\u578b\n"
+    with pytest.raises(ValueError, match="第 2 行"):
+        read_v1_device_csv("devices.csv", (header + "Unknown,192.0.2.1,,unmapped\n").encode())
+    many = header + "".join(f"Switch {index},192.0.2.{index + 1},,SW\n" for index in range(101))
+    with pytest.raises(ValueError, match="100 条限制"):
+        read_v1_device_csv("devices.csv", many.encode())
+
+
+@pytest.mark.parametrize(("source_kind", "expected"), [
+    ("AC", "ac"), ("SW", "switch"), ("FW", "other"), ("Route", "other"),
+    ("Cloud-AP", "fit_ap"), ("FIT-AP", "fit_ap"), ("FAT-AP", "fit_ap"),
+    ("MR", "mr"), ("Other", "other"),
+])
+def test_v1_csv_adapter_maps_each_declared_v1_device_type(source_kind, expected):
+    from netconsole.services.v2_v1_device_csv_adapter import read_v1_device_csv
+
+    source = (
+        "\u8bbe\u5907\u540d\u79f0,\u4e3b\u7528\u5730\u5740,\u5907\u7528\u5730\u5740,\u8bbe\u5907\u7c7b\u578b\n"
+        f"Device,192.0.2.1,,{source_kind}\n"
+    )
+    _, table, _ = read_v1_device_csv("devices.csv", source.encode("utf-8"))
+
+    assert table.splitlines()[1].split("\t")[1] == expected
+
+
 def test_rejects_oversized_workbook_without_materializing_archive():
     content = bytes.fromhex("504b0304") + b"x" * (1024 * 1024 - 3)
 
