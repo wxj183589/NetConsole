@@ -174,6 +174,8 @@ def parse_fit_ap_transceiver_diagnosis_snapshots(output: str) -> list[dict[str, 
         row = dict(item)
         row["module_status"] = _status_value(row.get("module_status") or row.get("status"))
         row["optical_status"] = _status_value(row.get("optical_status"))
+        row.setdefault("rx_power", None)
+        row.setdefault("tx_power", None)
         row["optical_interface"] = row.get("interface_name")
         row["optical_interface_normalized"] = normalize_interface_key(row.get("interface_name"))
         _normalize_numeric_fields(row)
