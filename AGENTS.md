@@ -30,4 +30,4 @@
 
 - 依据 [Change Impact](docs/development/CHANGE_IMPACT_FRAMEWORK.md)和 `python -m scripts.quality.check_change_impact --paths ...` 检查共享契约及消费者。优先运行与业务行为相关的定向测试，重大改动扩大相关回归范围，共享契约合入主线后复验。失败时对比基线与新增问题。
 - 分别记录源码调用链、自动化测试、Windows/Electron 实机、真实数据与设备及长稳的证据和状态。接口、页面或测试覆盖单独不足以证明业务正式接管，未执行的验收不得标记为通过。
-- 架构变化维护对应专题文档，开发进展写入既有任务账本。AGENTS.md 只记录长期项目约束。按 [Codex Skills 索引](docs/development/CODEX_SKILLS.md)加载 `.agents/skills/` 下适用的领域规范。AOCI 仅辅助源码定位。
+- 架构变化维护对应专题文档，开发进展写入既有任务账本。AGENTS.md 只记录长期项目约束。按 [Codex Skills 索引](docs/development/CODEX_SKILLS.md)加载 `.agents/skills/` 下适用的领域规范，用户文件交互和导出分别遵循 `netconsole-user-file-interaction-skill` 与 `netconsole-export-report-skill`。AOCI 仅辅助源码定位。
