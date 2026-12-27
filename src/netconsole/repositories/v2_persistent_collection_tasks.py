@@ -1521,12 +1521,19 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
             sid, tid, source, generation, persisted, ct, op, cs, cg, device, address, role, admitted, completed, outcome, facts, receipt, raw_file, receipt_file, locator, error_code, qi, qd, qa, qr = row
             if ct is None and qi is None:
                 continue
-            if persisted not in states or (ct is not None and qi is not None):
+            if persisted not in states:
                 raise ValueError("invalid persisted task ownership")
             if qi is not None:
+                if ct is not None and (
+                    tid != ct or op != "QUICK_PING" or (source, generation) != (cs, cg)
+                    or (device, address, role) != (qd, qa, qr)
+                ):
+                    raise ValueError("Quick Ping/shared collection task identity mismatch")
                 op, device, address, role = "QUICK_PING", qd, qa, qr
                 if source is None or generation is None:
                     raise ValueError("missing Quick Ping source identity")
+            elif ct is None:
+                continue
             elif tid != ct or (source, generation) != (cs, cg) or op not in _OPERATIONS:
                 raise ValueError("persisted task/session identity mismatch")
             if (operation is not None and op != operation) or (state is not None and persisted != state):
@@ -1534,7 +1541,9 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
             if device_id is not None and device != device_id or address_id is not None and (address, role) != (address_id, target_role):
                 continue
             items.append(dict(session_id=sid, task_id=tid, operation=op, state=persisted, device_id=device,
-                              address_id=address, role=role, admitted_at_ns=admitted, completed_at_ns=completed,
+                              address_id=address, role=role,
+                              admitted_at_ns=None if op == "QUICK_PING" else admitted,
+                              completed_at_ns=None if op == "QUICK_PING" else completed,
                               outcome=outcome, fact_count=facts, raw_receipt_sha256=None))
             failed_raw = (persisted, outcome) == ("FAILED", "FAILED") and (
                 op == "FIT_AP_OPTICAL" or op == "CONFIG_SNAPSHOT" and raw_file != receipt_file
@@ -1586,6 +1595,7 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
         evidence = qp_evidence.get(item["session_id"]) if item["operation"] == "QUICK_PING" else None
         item.update(first_probe_received_at=None, last_probe_received_at=None, quick_ping_fact_evidence=None)
         if item["operation"] == "QUICK_PING" and item["state"] == "COMPLETED":
+            item["fact_count"] = None
             item["quick_ping_fact_evidence"] = "UNAVAILABLE"
             if evidence is not None:
                 count, first, last, _probe_times = evidence

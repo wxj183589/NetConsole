@@ -178,7 +178,7 @@ def assert_runtime_heartbeat_counts(directory):
     """Direct independent cold SQLite assertions for two committed test windows."""
     with closing(sqlite3.connect(directory / "history.sqlite3")) as db:
         assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (2,)
-        assert db.execute("SELECT count(*) FROM collection_history_index WHERE outcome='OBSERVED'").fetchone() == (2,)
+        assert db.execute("SELECT count(*) FROM collection_history_index WHERE operation='HEARTBEAT' AND outcome='OBSERVED'").fetchone() == (2,)
 
 
 @pytest.mark.parametrize("payload,outcome", [(_REPLY, "REPLY"), (_TIMEOUT, "NO_REPLY")])
