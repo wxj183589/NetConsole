@@ -144,6 +144,21 @@ def test_repository_rejects_cross_scope_and_missing_preprovisioned_schema(switch
         read_switch_port_current(site, device_id=device_id, address_id=address_id)
 
 
+def test_repository_rejects_same_columns_with_unprovisioned_current_schema(switch_site):
+    site, device_id, address_id, _, _ = switch_site
+    with closing(sqlite3.connect(site.directory / "dynamic.sqlite3")) as db:
+        db.execute("DROP TABLE switch_port_current")
+        db.execute(
+            """CREATE TABLE switch_port_current (
+               device_id INTEGER, address_id INTEGER, source_id INTEGER, generation_id INTEGER,
+               observed_at_ns INTEGER, evidence TEXT, ports_json TEXT
+            )"""
+        )
+        db.commit()
+    with pytest.raises(ValueError, match="pre-provisioned V2 schema"):
+        read_switch_port_current(site, device_id=device_id, address_id=address_id)
+
+
 def test_history_failure_rolls_back_current_switch_port_snapshot(switch_site):
     site, device_id, address_id, source_id, generation_id = switch_site
     publish_switch_port_snapshot(
