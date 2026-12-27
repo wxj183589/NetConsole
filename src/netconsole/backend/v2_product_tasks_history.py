@@ -10,6 +10,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
+    read_closed_collection_raw,
     read_collection_history_task,
     read_collection_task,
     read_collection_task_summary,
@@ -50,6 +51,7 @@ def _verify_task_raw_file_identity(root, site, item, payload):
 def install_closed_task_summaries(app: FastAPI, site, launch_id: str):
     """Register summary reads for the existing closed lease."""
     _install_task_summary_page(app, site, launch_id, runtime=None)
+    _install_task_raw(app, site, launch_id, runtime=None)
 
 
 def _install_task_summary_page(app: FastAPI, site, launch_id: str, runtime):
@@ -178,6 +180,10 @@ def install_persisted_task_history(app: FastAPI, site, launch_id: str, runtime):
             raise HTTPException(409,"selected site/runtime changed",headers=_NO_STORE)
         return {"site_id":site_id,"launch_id":launch_id,**result}
 
+    _install_task_raw(app, site, launch_id, runtime)
+
+
+def _install_task_raw(app: FastAPI, site, launch_id: str, runtime):
     @app.get("/api/v2/integer/tasks/history/{task_id}/raw")
     def task_raw(request: Request, task_id: str, site_id: str, requested_launch_id: str,
                  session_id: str, receipt_sha256: str):
@@ -194,17 +200,27 @@ def install_persisted_task_history(app: FastAPI, site, launch_id: str, runtime):
         except ValueError:
             raise HTTPException(400,"invalid exact task Raw identity",headers=_NO_STORE) from None
         try:
-            with runtime.hold_site() as (owned, root, __):
-                selected=read_collection_history_task(owned,task)
-                if selected is None:
-                    raise LookupError("persisted task not indexed")
-                if (selected.site_id,selected.task_id,selected.session_id,selected.raw_receipt_sha256)!=(site.site_id,task,session,receipt_sha256):
-                    raise ValueError("exact persisted task identity differs")
-                status=read_collection_task(owned,task)
-                if selected.operation!="SYSLOG":
-                    evidence,payload=read_exact_persisted_task_raw(owned,task,session,receipt_sha256)
-                    _verify_task_raw_file_identity(root, owned, evidence, payload)
-            if selected.operation=="SYSLOG":
+            scope = runtime.hold_site() if runtime is not None else nullcontext((site, None, None))
+            with scope as (owned, root, __):
+                if runtime is None:
+                    selected, payload = read_closed_collection_raw(owned, task)
+                    evidence = selected
+                    status = read_collection_task(owned, task)
+                    if (selected.site_id, selected.task_id, selected.session_id, selected.raw_receipt_sha256) != (
+                        site.site_id, task, session, receipt_sha256,
+                    ):
+                        raise ValueError("closed exact task identity differs")
+                else:
+                    selected=read_collection_history_task(owned,task)
+                    if selected is None:
+                        raise LookupError("persisted task not indexed")
+                    if (selected.site_id,selected.task_id,selected.session_id,selected.raw_receipt_sha256)!=(site.site_id,task,session,receipt_sha256):
+                        raise ValueError("exact persisted task identity differs")
+                    status=read_collection_task(owned,task)
+                    if selected.operation!="SYSLOG":
+                        evidence,payload=read_exact_persisted_task_raw(owned,task,session,receipt_sha256)
+                        _verify_task_raw_file_identity(root, owned, evidence, payload)
+            if selected.operation=="SYSLOG" and runtime is not None:
                 # Syslog helper owns its independent allocation, close and
                 # segment proof leases. No generic read fallback.
                 from netconsole.backend.v2_product_runtime_syslog_history import read_enrolled_syslog_task_raw
