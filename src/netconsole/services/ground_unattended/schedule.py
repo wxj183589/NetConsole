@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta, tzinfo
+from datetime import datetime, time, timedelta, timezone as datetime_timezone, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
@@ -40,7 +40,7 @@ def schedule_window(
 
     today = local_now.date()
     start_today = datetime.combine(today, start_clock, zone)
-    end_today = datetime.combine(today, end_clock, zone)
+    end_today = datetime.combine(today, end_clock, zone).replace(fold=1)
     crosses_midnight = start_clock > end_clock
 
     if not crosses_midnight:
@@ -79,6 +79,14 @@ def schedule_window(
             run_date = today.isoformat()
             next_start = start_today
             next_end = end_today + timedelta(days=1)
+
+    if (
+        active
+        and current_start is not None
+        and current_start.astimezone(datetime_timezone.utc)
+        > local_now.astimezone(datetime_timezone.utc)
+    ):
+        current_start = local_now
 
     return ScheduleWindow(
         active=active,
