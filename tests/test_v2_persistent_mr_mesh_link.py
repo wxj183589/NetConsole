@@ -307,7 +307,7 @@ def test_stale_generation_and_completed_task_never_backfill(native_mr):
     approval=confirm()
     with closing(site._open("tasks",writable=True)) as db,db:
         db.execute("UPDATE tasks SET state='COMPLETED' WHERE task_id=11")
-    with pytest.raises(ValueError,match="committed observations differ"):
+    with pytest.raises(ValueError,match="terminal state differs"):
         mesh.project_mr_mesh(approval)
     with closing(site._open("tasks",writable=True)) as db,db:
         db.execute("UPDATE tasks SET state='DISPATCH_CLAIMED' WHERE task_id=11")
