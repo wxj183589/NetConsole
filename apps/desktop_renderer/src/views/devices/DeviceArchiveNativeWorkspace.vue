@@ -139,11 +139,11 @@ function time(value: string): string {
   const instant = new Date(Number(BigInt(text) / 1000000n))
   return instant.toLocaleString()
 }
-function resetEvidence() {
+function resetEvidence(preserveHistory = false) {
   historyRequest?.abort()
   rawRequest?.abort()
   historyRequest = rawRequest = undefined
-  historyItems.value = []
+  if (!preserveHistory) historyItems.value = []
   historyState.value = 'idle'
   historyError.value = ''
   historyMore.value = false
@@ -155,7 +155,7 @@ watch(() => [props.expectedSiteId, props.expectedLaunchId, selected.value], () =
   historyOperation.value = 'HEARTBEAT'
   resetEvidence()
 }, { flush: 'sync' })
-watch(historyKey, resetEvidence, { flush: 'sync' })
+watch(historyKey, () => resetEvidence(), { flush: 'sync' })
 watch(addressChoices, choices => {
   if (choices.length === 1 && !historyAddress.value) historyAddress.value = identity(choices[0].address_id)
 })
@@ -205,8 +205,9 @@ async function loadHistory(nextPage = false) {
   if (!target || historyState.value === 'loading') return
   const last = nextPage ? historyItems.value.at(-1) : undefined
   if (nextPage && (!last || !historyMore.value)) return
+  const previousItems = nextPage ? [...historyItems.value] : []
   const key = historyKey.value
-  resetEvidence()
+  resetEvidence(nextPage)
   const request = historyRequest = new AbortController()
   historyState.value = 'loading'
   try {
@@ -227,7 +228,7 @@ async function loadHistory(nextPage = false) {
         || stamp < previous[0] || stamp === previous[0] && task <= previous[1]) throw new Error('档案历史记录身份或时间无效')
       previous = [stamp, task]
     }
-    historyItems.value = result.items
+    historyItems.value = nextPage ? [...previousItems, ...result.items] : result.items
     historyMore.value = result.next_cursor !== null && result.next_cursor !== undefined
     historyState.value = 'ready'
   } catch {
@@ -374,7 +375,7 @@ async function readRaw(item: V2CollectionHistoryItem) {
               <el-button :loading="historyState === 'loading'" :disabled="!historyAddress" @click="loadHistory()">读取采集档案</el-button>
               <el-alert v-if="historyError" type="warning" :title="historyError" :closable="false" />
               <p v-if="historyState === 'ready' && !historyItems.length">此范围暂无已索引采集档案。</p>
-              <ul v-if="historyItems.length">
+              <ul v-if="historyItems.length" data-testid="archive-history-records">
                 <li v-for="item in historyItems" :key="item.task_id">
                   {{ time(item.observed_at_ns) }} · {{ outcomeLabels[item.outcome] }} · 事实 {{ item.fact_count ?? '未确认' }} 条
                   <el-button v-if="item.raw_receipt_sha256" link :disabled="rawBusy" @click="readRaw(item)">查看原始证据</el-button>
