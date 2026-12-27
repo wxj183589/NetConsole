@@ -29,5 +29,6 @@ def test_vehicle_quality_route_is_a_formal_probe_facts_caller(tmp_path: Path, mo
     assert response.json() == {
         "site_id": "demo", "schema": "ground_vehicle_quality_v2", "start": "2026-12-23T00:00:00Z",
         "end": "2026-12-23T01:00:00Z", "grain": "total", "time_zone": "UTC",
+        "page": 1, "page_size": 100,
         "filters": {"train_id": "train-1", "mr_role": "CT"},
     }
