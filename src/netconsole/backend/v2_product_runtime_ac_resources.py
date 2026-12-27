@@ -570,6 +570,8 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
 
     def _parent_child_evidence(self, owner):
         admission = owner._runtime_binding.admission
+        if owner.unattended_state == "STOPPED":
+            return self._read_persisted_parent_child(admission.task_id, admission.session_id)
         if owner.unattended_state == "DRAIN_UNCONFIRMED":
             with self._admission.hold_site() as (site, _, __):
                 task = read_collection_task(site, admission.task_id)
