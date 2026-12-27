@@ -2205,7 +2205,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     }
     const other = { ...row, fit_ap_id: 6, ap_name: 'Other AP' }
     const lldp: SwitchLldpPage = { site_id: scope.siteId, launch_id: scope.launchId, device_id: 7, address_id: 9,
-      status: 'observed', observed_at_ns: '101', next_cursor: null,
+      status: 'observed', observed_at_ns: '101', evidence: 'a'.repeat(64), next_cursor: null,
       items: scenario === 'zero' ? [] : [{ local_interface: 'GE1/0/1', neighbor_ip: '192.0.2.1' }],
       association_basis: 'CURRENT_STATIC_MANAGEMENT_ADDRESS', neighbor_associations: [] }
     nativeApi.getTracksideApBusinessPage.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,

@@ -37,9 +37,9 @@ const props = {
 }
 const absent: SwitchLldpPage = {
   site_id: props.siteId, launch_id: props.launchId, device_id: 9, address_id: 12,
-  status: 'absent', observed_at_ns: null, next_cursor: null, items: [],
+  status: 'absent', observed_at_ns: null, evidence: null, next_cursor: null, items: [],
 }
-const observed: SwitchLldpPage = { ...absent, status: 'observed', observed_at_ns: '900719925474099301' }
+const observed: SwitchLldpPage = { ...absent, status: 'observed', observed_at_ns: '900719925474099301', evidence: 'a'.repeat(64) }
 
 const availability = (collection_available: boolean) => ({
   site_id: props.siteId, launch_id: props.launchId, device_id: 9, address_id: 12, collection_available,

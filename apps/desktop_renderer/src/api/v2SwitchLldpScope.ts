@@ -26,6 +26,7 @@ export interface SwitchLldpPage {
   address_id: IntegerWireId
   status: 'absent' | 'observed'
   observed_at_ns: string | null
+  evidence: string | null
   next_cursor: string | null
   association_basis?: 'CURRENT_STATIC_MANAGEMENT_ADDRESS'
   neighbor_associations?: SwitchLldpAssociation[]
@@ -116,8 +117,9 @@ export function assertSwitchLldpPage(scope: SwitchLldpScope, page: SwitchLldpPag
       typeof page.next_cursor !== 'string' || !CURSOR.test(page.next_cursor) || page.next_cursor === cursor
     ))
     || (page.status === 'absent'
-      ? page.observed_at_ns !== null || page.next_cursor !== null || page.items.length !== 0 || cursor !== undefined
-      : page.status !== 'observed' || typeof page.observed_at_ns !== 'string' || !/^[1-9][0-9]{0,18}$/.test(page.observed_at_ns))
+      ? page.observed_at_ns !== null || page.evidence !== null || page.next_cursor !== null || page.items.length !== 0 || cursor !== undefined
+      : page.status !== 'observed' || typeof page.observed_at_ns !== 'string' || !/^[1-9][0-9]{0,18}$/.test(page.observed_at_ns)
+        || typeof page.evidence !== 'string' || !/^[a-f0-9]{64}$/.test(page.evidence))
   ) throw new Error('交换机 LLDP 读取范围已变化或响应无效')
   // Older/test-only read results may omit the independent projection. Never
   // manufacture associations from the raw report; reject partially formed data.
