@@ -53,6 +53,31 @@ export interface IntegerHeartbeatFacts extends IntegerHeartbeatBinding {
   count: number
 }
 
+export interface IntegerHeartbeatCurrentTarget {
+  device_id: IntegerWireId
+  address_id: IntegerWireId
+  role: 'PRIMARY' | 'BACKUP'
+  source_id: IntegerWireId
+  generation_id: IntegerWireId
+}
+
+export interface IntegerHeartbeatCurrent extends IntegerHeartbeatCurrentTarget {
+  status: 'UNKNOWN' | 'REPLY' | 'NO_REPLY'
+  run_id?: IntegerWireId
+  sequence?: IntegerWireId
+  target?: string
+  received_at?: string
+  probe_sequence?: IntegerWireId
+  rtt_ms?: number | null
+  timeout_ms?: number
+  receipt_sha256?: string
+}
+
+export interface IntegerHeartbeatCurrentReadback extends Omit<IntegerHeartbeatBinding, 'run_id'> {
+  current: IntegerHeartbeatCurrent[]
+  count: number
+}
+
 export type IntegerHeartbeatHistoryItem = {
   sequence: IntegerWireId
   projection: 'FACT' | 'RAW_ONLY'
@@ -134,7 +159,7 @@ export function integerHeartbeatIdText(value: unknown): string | null {
 
 function heartbeatPath(
   scope: IntegerHeartbeatScope,
-  endpoint: 'status' | 'start' | 'stop' | 'readback' | 'facts' | 'history' | 'history-scope',
+  endpoint: 'status' | 'start' | 'stop' | 'readback' | 'facts' | 'current' | 'history' | 'history-scope',
 ): string {
   const siteId = String(scope.siteId)
   if (
@@ -226,6 +251,55 @@ export async function getIntegerHeartbeatFacts(
   const response = await apiRequest<IntegerHeartbeatFacts>(heartbeatPath(scope, 'facts'), { signal, coalesce: false })
   assertBinding(scope, response)
   assertFactRows(response, response.facts, response.count)
+  return response
+}
+
+export async function getIntegerHeartbeatCurrent(
+  scope: IntegerHeartbeatScope, targets: IntegerHeartbeatCurrentTarget[], signal?: AbortSignal,
+): Promise<IntegerHeartbeatCurrentReadback> {
+  if (!Array.isArray(targets) || targets.length < 1 || targets.length > 256 || targets.some(target =>
+    !target || [target.device_id, target.address_id, target.source_id, target.generation_id]
+      .some(id => integerHeartbeatIdText(id) === null)
+    || (target.role !== 'PRIMARY' && target.role !== 'BACKUP')
+  )) throw new Error('Heartbeat Current target selection is invalid')
+  const response = await apiRequest<IntegerHeartbeatCurrentReadback>(heartbeatPath(scope, 'current'), {
+    method: 'POST', body: JSON.stringify({ targets }), signal, coalesce: false,
+  })
+  assertBinding(scope, { ...response, run_id: null }, true)
+  if (!Array.isArray(response.current) || response.current.length !== targets.length || response.count !== targets.length) {
+    throw new Error('Host returned an invalid Heartbeat Current selection')
+  }
+  const keyFor = (target: IntegerHeartbeatCurrentTarget) =>
+    [target.device_id, target.address_id, target.role, target.source_id, target.generation_id]
+      .map(value => value === 'PRIMARY' || value === 'BACKUP' ? value : integerHeartbeatIdText(value))
+      .join(':')
+  const expected = new Set(targets.map(keyFor))
+  const seen = new Set<string>()
+  const currentFields = new Set([
+    'device_id', 'address_id', 'role', 'source_id', 'generation_id', 'status', 'run_id', 'sequence',
+    'target', 'received_at', 'probe_sequence', 'rtt_ms', 'timeout_ms', 'receipt_sha256',
+  ])
+  for (const row of response.current) {
+    if (!row || typeof row !== 'object') throw new Error('Host returned an invalid Heartbeat Current row')
+    const key = keyFor(row)
+    if (Object.keys(row).some(field => !currentFields.has(field))
+      || !expected.has(key) || seen.has(key) || !['UNKNOWN', 'REPLY', 'NO_REPLY'].includes(row.status)) {
+      throw new Error('Host returned a Heartbeat Current target outside the exact selection')
+    }
+    seen.add(key)
+    if (row.status === 'UNKNOWN') {
+      if (Object.keys(row).length !== 6) throw new Error('Host returned an invalid unknown Heartbeat Current row')
+    } else if (!integerHeartbeatIdText(row.run_id) || !integerHeartbeatIdText(row.sequence)
+      || typeof row.target !== 'string' || !row.target || typeof row.received_at !== 'string'
+      || integerHeartbeatIdText(row.probe_sequence) === null && row.probe_sequence !== 0
+      || !Number.isInteger(row.timeout_ms) || row.timeout_ms! < 1 || row.timeout_ms! > 60_000
+      || (row.status === 'REPLY'
+        ? typeof row.rtt_ms !== 'number' || !Number.isFinite(row.rtt_ms) || row.rtt_ms < 0
+        : row.rtt_ms !== null)
+      || typeof row.receipt_sha256 !== 'string' || !RAW_SHA256.test(row.receipt_sha256)) {
+      throw new Error('Host returned an invalid Heartbeat Current fact')
+    }
+  }
   return response
 }
 

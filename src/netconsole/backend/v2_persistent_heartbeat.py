@@ -428,6 +428,38 @@ def install_persistent_heartbeat_routes(
         run_id, rows = owner.readback_snapshot()
         return {**binding, "run_id": run_id, "facts": rows, "count": len(rows)}
 
+    @app.post(f"{_PATH}/current")
+    def current(request: Request, response: Response, site_id: str, launch_id: str, payload: object = Body(...)) -> dict:
+        require_scope(request, response, site_id, launch_id)
+        owner.require_current_read()
+        if runtime_admission is None or type(payload) is not dict or set(payload) != {"targets"}:
+            raise HTTPException(403, "Heartbeat Current requires its enrolled runtime reader", headers=_NO_STORE)
+        rows = payload["targets"]
+        if type(rows) is not list or not 1 <= len(rows) <= 256:
+            raise HTTPException(400, "invalid Heartbeat Current target selection", headers=_NO_STORE)
+        targets = []
+        for row in rows:
+            if type(row) is not dict or set(row) != {"device_id", "address_id", "role", "source_id", "generation_id"}:
+                raise HTTPException(400, "invalid Heartbeat Current target", headers=_NO_STORE)
+            ids = tuple(row[key] for key in ("device_id", "address_id", "source_id", "generation_id"))
+            if any(type(value) is not str or not value.isascii() or not value.isdecimal()
+                   or value.startswith("0") or len(value) > 19 for value in ids) or row["role"] not in ("PRIMARY", "BACKUP"):
+                raise HTTPException(400, "invalid Heartbeat Current target", headers=_NO_STORE)
+            try:
+                targets.append((*(require_id(int(value)) for value in ids[:2]), row["role"],
+                                *(require_id(int(value)) for value in ids[2:])))
+            except (ValueError, TypeError):
+                raise HTTPException(400, "invalid Heartbeat Current target", headers=_NO_STORE) from None
+        try:
+            with runtime_admission.hold_site() as (site, _root, _held):
+                from netconsole.repositories.v2_persistent_heartbeat_facts import read_native_heartbeat_current
+                current_rows = read_native_heartbeat_current(site, tuple(targets))
+        except PermissionError:
+            raise HTTPException(403, "Heartbeat Current target is outside the enrolled runtime", headers=_NO_STORE) from None
+        except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
+            raise HTTPException(503, "Heartbeat Current is temporarily unavailable", headers=_NO_STORE) from None
+        return {**binding, "current": current_rows, "count": len(current_rows)}
+
     @app.post(f"{_PATH}/stop")
     def stop(request: Request, response: Response, site_id: str, launch_id: str) -> dict:
         require_scope(request, response, site_id, launch_id)

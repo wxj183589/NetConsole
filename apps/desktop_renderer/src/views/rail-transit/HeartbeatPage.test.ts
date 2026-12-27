@@ -10,7 +10,7 @@ import HeartbeatPage from './HeartbeatPage.vue'
 import OverviewPage from './OverviewPage.vue'
 
 const api = vi.hoisted(() => ({ heartbeat: vi.fn(), timeline: vi.fn(), syslog: vi.fn() }))
-const nativeApi = vi.hoisted(() => ({ devices: vi.fn(), device: vi.fn(), status: vi.fn(), start: vi.fn(), stop: vi.fn(), readback: vi.fn(), historyScope: vi.fn(), history: vi.fn(), historyRaw: vi.fn() }))
+const nativeApi = vi.hoisted(() => ({ devices: vi.fn(), device: vi.fn(), status: vi.fn(), start: vi.fn(), stop: vi.fn(), readback: vi.fn(), current: vi.fn(), historyScope: vi.fn(), history: vi.fn(), historyRaw: vi.fn() }))
 const runtime = vi.hoisted(() => ({ config: {} as { integerPersistentReadOnly?: { siteId: string; launchId: string } }, listener: undefined as (() => void) | undefined }))
 const fileDownload = vi.hoisted(() => ({ download: vi.fn() }))
 const injected = vi.hoisted(() => ({ current: {} as Record<string, unknown> }))
@@ -20,6 +20,7 @@ vi.mock('../../api/v2IntegerHeartbeat', () => ({
   startIntegerHeartbeat: nativeApi.start,
   stopIntegerHeartbeat: nativeApi.stop,
   getIntegerHeartbeatReadback: nativeApi.readback,
+  getIntegerHeartbeatCurrent: nativeApi.current,
   getIntegerHeartbeatHistoryScope: nativeApi.historyScope,
   getIntegerHeartbeatHistory: nativeApi.history,
   getIntegerHeartbeatHistoryRaw: nativeApi.historyRaw,
@@ -91,6 +92,7 @@ describe('persisted heartbeat UI', () => {
     nativeApi.device.mockResolvedValue({...binding,device,addresses:{items:[{address_id:'5',role:'BACKUP',address:'127.0.0.2'}]}})
     nativeApi.start.mockResolvedValue(completed)
     nativeApi.readback.mockResolvedValue({...binding,run_id:'7',count:1,readback:[{...binding,run_id:'7',device_id:'4',address_id:'5',role:'BACKUP',sequence:'1',source_id:'2',generation_id:'3',received_at:'2026-12-22T05:00:00Z',probe_sequence:0,outcome:'REPLY',rtt_ms:4,timeout_ms:1000}]})
+    nativeApi.current.mockResolvedValue({...binding,count:1,current:[{device_id:'4',address_id:'5',role:'BACKUP',source_id:'2',generation_id:'3',status:'REPLY',run_id:'7',sequence:'1',target:'127.0.0.2',received_at:'2026-12-22T05:00:00Z',probe_sequence:0,rtt_ms:4,timeout_ms:1000,receipt_sha256:'a'.repeat(64)}]})
     const wrapper = shallowMount(HeartbeatPage, {props:props as never,global})
     try {
       await flushPromises()
@@ -104,6 +106,8 @@ describe('persisted heartbeat UI', () => {
       await vm.performNative('start')
       expect(nativeApi.start).toHaveBeenCalledExactlyOnceWith(scope,expect.any(AbortSignal),{deviceId:'4',addressId:'5'})
       expect(vm.nativeFacts).toHaveLength(1)
+      expect(nativeApi.current).toHaveBeenCalledOnce()
+      expect(wrapper.find('[data-testid="heartbeat-current"]').text()).toContain('最新收到回复')
       expect(wrapper.text()).toContain('当前已接纳目标：备用 · 127.0.0.2')
       expect(api.heartbeat).not.toHaveBeenCalled()
     } finally { wrapper.unmount() }
