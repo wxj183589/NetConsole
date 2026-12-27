@@ -4,6 +4,7 @@ from io import StringIO
 import json
 from concurrent.futures import Future
 from time import monotonic
+from types import SimpleNamespace
 
 import pytest
 
@@ -81,3 +82,56 @@ def test_ac_resource_batch_wave_limit_follows_scheduler_capacity(monkeypatch):
     )
 
     assert max(observed) == 3
+
+
+def test_ac_resource_batch_reads_terminal_task_after_confirmed_cancel():
+    target = AcResourceBatchTarget("11", "12", "PRIMARY", "192.0.2.11")
+    state = {"cancelled": False}
+    owner = object()
+
+    class Coordinator:
+        _admission = SimpleNamespace(enrollment=SimpleNamespace(site_id=7))
+
+        def prepare_batch_target(self, *_args):
+            return {"ac_id": "11", "address_id": "12",
+                    "role": "PRIMARY", "address": "192.0.2.11"}
+
+        def batch_owner_token(self, _dispatch):
+            return owner
+
+        def provide(self, *_args):
+            pass
+
+        def run(self, *_args, **_kwargs):
+            raise RuntimeError("native operation stopped")
+
+        def cancel(self, _dispatch):
+            state["cancelled"] = True
+            return True
+
+        def batch_task_snapshot(self, _dispatch):
+            assert state["cancelled"] is True
+            task_state = "CANCELLED" if state["cancelled"] else "RUNNING"
+            return {"status": "READ", "tasks": [{
+                "task_id": "21", "session_id": "22",
+                "state": task_state, "outcome": task_state,
+            }]}
+
+    class Scheduler:
+        def park_device(self, *_args):
+            pytest.fail("confirmed cancellation must not park the device")
+
+    class Store:
+        def resolve(self, *_args, **_kwargs):
+            return SimpleNamespace(port=22, username="fixture", password="synthetic")
+
+    batch = ProductAcResourceBatch(Coordinator(), Scheduler(), lambda: True)
+    batch._rows = [{"state": "running"}]
+    batch._individual_cancelled.add(0)
+    batch._credential_key = lambda *_args, **_kwargs: ("scope", "AC-11")
+    result = batch._capture(0, target, "scope", Store())
+
+    assert result is True
+    assert batch._rows[0]["state"] == "cancelled"
+    assert batch._rows[0]["task_id"] == "21"
+    assert batch._rows[0]["session_id"] == "22"

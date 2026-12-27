@@ -354,14 +354,14 @@ class ProductAcResourceBatch:
             state, task = "failed", None
             if prepared:
                 try:
+                    drained = self.coordinator.cancel(dispatch)
+                except (OSError, RuntimeError, ValueError, PermissionError, DatabaseError):
+                    drained = False
+                try:
                     snapshot = self.coordinator.batch_task_snapshot(dispatch)
                     task = snapshot["tasks"][0] if snapshot and snapshot["status"] == "READ" and len(snapshot["tasks"]) == 1 else None
                 except (OSError, RuntimeError, ValueError, PermissionError, DatabaseError):
                     pass
-                try:
-                    drained = self.coordinator.cancel(dispatch)
-                except (OSError, RuntimeError, ValueError, PermissionError, DatabaseError):
-                    drained = False
                 if not drained or task is None:
                     state = "drain_unconfirmed"
                     self.scheduler.park_device(f"{self.runtime.enrollment.site_id}:{device}", owner_token)
