@@ -10,7 +10,7 @@ import { validIntegerId, type IntegerWireId } from '../../api/v2IntegerCatalog'
 import { readExactSwitchHistory, type ExactPortHistory, type PersistedTaskRow } from '../../api/v2PersistentTaskHistory'
 import { fitApOpticalHistoryLabel } from '../../i18n/fitApOpticalHistory'
 import GroundNativeMrHistory from '../../components/ground-unattended/GroundNativeMrHistory.vue'
-import { getNativeMrArchive, type MrArchiveCursor, type MrHistoryTarget, type NativeMrArchiveOperation } from '../../api/v2NativeMrHistory'
+import { getNativeMrArchive, nativeMrArchiveDownloadRequest, type MrArchiveCursor, type MrHistoryTarget, type NativeMrArchiveOperation } from '../../api/v2NativeMrHistory'
 import { getLocalOpticalHistory } from '../../api/v2FitApOptical'
 import type { LocalOpticalHistoryPage, LocalOpticalHistoryCursor } from '../../api/v2FitApOpticalScope'
 import { v2UnattendedHistoryDownloadRequest } from '../../api/v2UnattendedExport'
@@ -20,7 +20,7 @@ import { exportDefinition } from '../../platform/exportActionRegistry'
 const props = withDefaults(defineProps<{
   siteId: IntegerWireId
   launchId: string
-  operation: Extract<V2CollectionHistoryOperation, 'FIT_AP_OPTICAL' | 'SWITCH_LLDP' | 'MR_MESH_LINK' | 'MR_CHANNEL_BUSY' | 'AC_MESH_LINK' | 'AC_FIT_AP_RESOURCES' | 'SWITCH_PORT_INVENTORY'>
+  operation: Extract<V2CollectionHistoryOperation, 'FIT_AP_OPTICAL' | 'SWITCH_LLDP' | 'MR_MESH_LINK' | 'MR_MESH_SWITCH_HISTORY' | 'MR_CHANNEL_BUSY' | 'AC_MESH_LINK' | 'AC_FIT_AP_RESOURCES' | 'SWITCH_PORT_INVENTORY'>
   deviceId: IntegerWireId
   addressId: IntegerWireId
   addressRole?: string
@@ -51,6 +51,8 @@ const importedCursor = ref<{observed_at_ns:string;task_id:string}|null>(null)
 const formalCursor = ref<{observed_at_ns:string;task_id:string}|null>(null)
 const nativeMrArchiveCursor = ref<MrArchiveCursor|null>(null)
 const nativeMrArchiveMode = ref(false)
+const nativeMrArchiveExporting=ref(false)
+const nativeMrArchiveExportNotice=ref('')
 const labels:Record<string,string>={
   interface:'接口',interface_name:'接口',status:'状态',rx_dbm:'接收光功率(dBm)',tx_dbm:'发送光功率(dBm)',
   name:'名称',ap_name:'AP 名称',mac:'MAC',mac_address:'MAC',ip:'IP 地址',ip_address:'IP 地址',online:'在线',
@@ -59,7 +61,7 @@ const labels:Record<string,string>={
 }
 function displayField(field:string|number) { return labels[String(field)]??String(field) }
 const operationLabels:Record<string,string>={
-  MR_MESH_LINK:'MR Mesh-Link',MR_CHANNEL_BUSY:'MR Channel Busy',AC_MESH_LINK:'AC Mesh-Link',FIT_AP_OPTICAL:'FIT-AP 光衰',
+  MR_MESH_LINK:'MR Mesh-Link',MR_MESH_SWITCH_HISTORY:'MR 主链路切换记录',MR_CHANNEL_BUSY:'MR Channel Busy',AC_MESH_LINK:'AC Mesh-Link',FIT_AP_OPTICAL:'FIT-AP 光衰',
   SWITCH_LLDP:'交换机 LLDP',SWITCH_PORT_INVENTORY:'交换机端口',AC_FIT_AP_RESOURCES:'AC/FIT-AP 资源',
 }
 const operationLabel=computed(()=>operationLabels[props.operation]??props.operation)
@@ -93,7 +95,7 @@ function reset(keepSources=false) {
   if(!keepSources){sourceChoice.value='';returnedSources.value=[]}
   peerRows.value=[]
   ++epoch; controller?.abort(); switchHistory.value=undefined; switchHistoryLoading.value=undefined; switchHistoryError.value=''; imported.value=false; importedCursor.value=null; formalCursor.value=null; nativeMrArchiveCursor.value=null; nativeMrArchiveMode.value=false; items.value=[]; rawPreview.value=undefined
-  state.value='idle'; error.value=''; exportNotice.value=''; replaying.value=undefined; rawSaving.value=undefined; rawSaveNotice.value=''
+  state.value='idle'; error.value=''; exportNotice.value=''; nativeMrArchiveExportNotice.value=''; replaying.value=undefined; rawSaving.value=undefined; rawSaveNotice.value=''
 }
 function opticalExportRange() {
   const from = Date.parse(rangeStart.value), before = Date.parse(rangeEnd.value)
@@ -205,6 +207,29 @@ async function loadNativeMrArchive(next=false) {
   }catch(cause){
     if(current!==epoch||signal.aborted)return
     state.value='error';error.value=cause instanceof Error?cause.message:'V2 MR 归档历史读取失败。'
+  }
+}
+
+async function exportNativeMrArchive() {
+  const operation=nativeMrArchiveOperation.value,role=props.addressRole
+  if(!operation||operation==='MR_MESH_LINK'||!role||!['PRIMARY','BACKUP'].includes(role)||nativeMrArchiveExporting.value)return
+  const start=Date.parse(rangeStart.value),end=Date.parse(rangeEnd.value)
+  if(!Number.isFinite(start)||!Number.isFinite(end)||start>=end||end-start>31*86400000){
+    nativeMrArchiveExportNotice.value='请选择有效的 31 天以内 MR 历史时间范围。';return
+  }
+  const current=epoch
+  const target:MrHistoryTarget={siteId:String(props.siteId),launchId:props.launchId,deviceId:String(props.deviceId),
+    addressId:String(props.addressId),role:role as 'PRIMARY'|'BACKUP',from:new Date(start).toISOString(),before:new Date(end).toISOString()}
+  nativeMrArchiveExporting.value=true;nativeMrArchiveExportNotice.value=''
+  try{
+    const result=await downloadBackendResource(nativeMrArchiveDownloadRequest(target,operation))
+    if(current!==epoch)return
+    nativeMrArchiveExportNotice.value=result.status==='saved'?'MR 历史 JSON 已保存。':result.status==='cancelled'?'已取消保存 MR 历史 JSON。':
+      result.status==='started'?'浏览器已开始下载 MR 历史 JSON。':'MR 历史 JSON 保存未确认。'
+  }catch(cause){
+    if(current===epoch)nativeMrArchiveExportNotice.value=cause instanceof Error?cause.message:'MR 历史 JSON 导出失败。'
+  }finally{
+    nativeMrArchiveExporting.value=false
   }
 }
 
@@ -441,6 +466,7 @@ async function openSwitchHistory(item: V2CollectionHistoryItem) {
       <button v-if="operation==='FIT_AP_OPTICAL'" type="button" :disabled="state==='loading'" data-testid="local-optical-history" @click="loadLocalOptical()">查看本机光衰历史数值</button>
       <button v-if="operation==='FIT_AP_OPTICAL'" type="button" :disabled="state==='loading' || exporting || !addressRole" data-testid="export-optical-history" @click="exportOpticalHistory()">{{ exporting ? '导出中…' : '导出光衰历史 JSON' }}</button>
       <button v-if="nativeMrArchiveOperation && addressRole" type="button" data-testid="native-mr-archive-history" :disabled="state==='loading'" @click="loadNativeMrArchive()">读取 31 天 MR 历史</button>
+      <button v-if="nativeMrArchiveOperation && nativeMrArchiveOperation!=='MR_MESH_LINK' && addressRole" type="button" data-testid="native-mr-archive-export" :disabled="nativeMrArchiveExporting" @click="exportNativeMrArchive()">{{nativeMrArchiveExporting?'导出中…':'导出 MR 历史 JSON'}}</button>
       <button v-if="nativeMrArchiveMode && nativeMrArchiveCursor" type="button" data-testid="native-mr-archive-next" :disabled="state==='loading'" @click="loadNativeMrArchive(true)">下一页 MR 历史</button>
       <button v-if="localOptical&&localOpticalCursor" type="button" :disabled="state==='loading'" data-testid="local-optical-next" @click="loadLocalOptical(true)">下一页本机光衰</button>
       <button type="button" :data-testid="operation === 'AC_MESH_LINK' ? 'imported-ac-mesh-history' : operation === 'MR_MESH_LINK' ? 'imported-mr-mesh-history' : 'imported-resource-history'" :disabled="state === 'loading' || !importedMeshRoleReady" @click="loadImported()">读取其他电脑回传历史</button>
@@ -448,6 +474,7 @@ async function openSwitchHistory(item: V2CollectionHistoryItem) {
       <button v-if="imported && importedCursor" type="button" data-testid="collection-history-imported-next" @click="loadImported(true)">下一页</button>
       <button v-if="!imported && formalCursor" type="button" data-testid="collection-history-next" :disabled="state === 'loading'" @click="load(true)">下一页</button>
       <p v-if="exportNotice" role="status">{{ exportNotice }}</p>
+      <p v-if="nativeMrArchiveExportNotice" data-testid="native-mr-archive-export-status" role="status">{{ nativeMrArchiveExportNotice }}</p>
     </div>
     <GroundNativeMrHistory v-if="meshMode && meshTarget" :key="meshMode" :target="meshTarget" :focused="null" :ac="operation === 'AC_MESH_LINK'" :peer="meshMode==='peer'" />
     <p v-if="state === 'error' || error" role="alert">{{ error }}</p>
