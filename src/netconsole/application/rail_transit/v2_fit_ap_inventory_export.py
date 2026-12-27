@@ -47,6 +47,8 @@ _OBSERVATION_COLUMNS=(
     ("ap_name","AP 名称"),("ap_mac","AP MAC"),("ap_ip","报告 AP IP"),
     ("model","报告 AP 型号"),("serial_number","报告序列号"),("group_name","报告 AP 分组"),
     ("state_raw","报告 AP 状态"),("state_display","报告 AP 状态说明"),("online_time","报告在线时长"),
+    ("connection_record_status","连接记录证据状态"),("connection_state","连接记录状态"),
+    ("connection_ip","连接记录 IP"),("connection_time","设备建链时间"),("resolved_time","解析建链时间"),
     *((f"rid{rid}_{field}",f"Radio {rid} {label}") for rid in (1,2,3) for field,label in (
         ("status","状态"),("channel","信道"),("bandwidth","带宽"),("usage","利用率"),
         ("tx_power","发送功率"),("clients","客户端数"),

@@ -170,6 +170,7 @@ _OUTPUTS={
     "display wlan ap all":"AP name APID State Model Serial ID Group name Online time\nAP-01 1 R/M WA6624X SN-01 default 1:00:00\n",
     "display wlan ap all address":"AP name IP address MAC address\nAP-01 192.0.2.41 0011-2233-4455\n",
     "display wlan ap all radio":"AP name RID State Channel BW Usage TxPower Clients\nAP-01 1 Up 149 40 27 17 0\nAP-01 2 Down 36 20 0 12 0\nAP-01 3 Up 52 80 11 18 4\n",
+    "display wlan ap all connection-record":"AP name IP address State Time\nAP-01 192.0.2.41 Run 12-24 10:00:00\n",
     "display wlan ap unauthenticated":"Total number of connected auto APs: 2\nAP information\nAP name APID State Model Serial ID Dev-type Work-mode\n0011-2233-4466 7 J WA6624X SN-07 Common Normal\n0011-2233-4477 8 I WA6624X SN-08 Common Normal\n",
 }
 
@@ -450,6 +451,11 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
             assert report_row["报告序列号"]=="SN-01"
             assert report_row["报告 AP 分组"]=="default"
             assert report_row["报告 AP 状态"]=="R/M"
+            assert report_row["连接记录证据状态"]=="observed"
+            assert report_row["连接记录状态"]=="Run"
+            assert report_row["连接记录 IP"]=="192.0.2.41"
+            assert report_row["设备建链时间"]=="12-24 10:00:00"
+            assert report_row["解析建链时间"]
             for rid,fields in ((1,("Up","149","40","27","17","0")),(2,("Down","36","20","0","12","0")),(3,("Up","52","80","11","18","4"))):
                 assert tuple(report_row[f"Radio {rid} {label}"] for label in ("状态","信道","带宽","利用率","发送功率","客户端数"))==fields
             note=dict(workbook["导出说明"].values)
@@ -574,6 +580,7 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
                 "display wlan ap all":"Total number of APs: 0\nAP name APID State Model Serial ID Group name Online time\n",
                 "display wlan ap all address":"AP name IP address MAC address\n",
                 "display wlan ap all radio":"AP name RID State Channel BW Usage TxPower Clients\n",
+                "display wlan ap all connection-record":"AP name IP address State Time\n",
                 "display wlan ap unauthenticated":"Total number of connected auto APs: 0\n",
             }
             candidate=prepare("8"*32)

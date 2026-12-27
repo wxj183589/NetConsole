@@ -463,6 +463,7 @@ def test_ac_resource_capture_persists_raw_before_facts_and_reopens(enrolled_fit_
         "display wlan ap all": "AP name APID State Model Serial ID Group name Online time\nAP-01 1 R/M WA6624X SN-01 default 1:00:00\n",
         "display wlan ap all address": "AP name IP address MAC address\nAP-01 192.0.2.41 0011-2233-4455\n",
         "display wlan ap all radio": "AP name RID State Channel BW Usage TxPower Clients\nAP-01 1 Up 149 40 27 17 0\n",
+        "display wlan ap all connection-record": "AP name IP address State Time\nAP-01 192.0.2.41 Run 12-24 10:00:00\n",
         "display wlan ap unauthenticated":"% Unrecognized command",
     }
 
