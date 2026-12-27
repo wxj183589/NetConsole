@@ -38,6 +38,14 @@ def canonicalize_switch_ports(rows: object) -> tuple[dict[str, object | None], .
             if value is not None:
                 row[key] = value
         previous = normalized.setdefault(name, {"interface_name": name})
+        conflicts = {
+            key for key, value in row.items()
+            if key != "interface_name" and value is not None
+            and previous.get(key) is not None and previous[key] != value
+        }
+        if conflicts:
+            fields = ", ".join(sorted(conflicts))
+            raise ValueError(f"switch port snapshot has conflicting duplicate {name} facts: {fields}")
         previous.update({key: value for key, value in row.items() if value is not None})
     ordered = tuple(normalized[name] for name in sorted(normalized, key=str.casefold))
     encoded = json.dumps(ordered, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")
