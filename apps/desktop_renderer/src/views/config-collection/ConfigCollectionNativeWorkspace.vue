@@ -452,6 +452,28 @@ async function exportHistory(row:ConfigHistoryItem){
   }catch{if(stillCurrent())error.value='配置导出未确认'}
   finally{exporting.value=false}
 }
+async function exportSelectedSnapshots(){
+  const scope=historyTarget(),rows=[...checkedSnapshots.value]
+  if(!scope||exporting.value||historyLoading.value||rows.length<2||rows.length>64
+      ||rows.some(row=>!downloadableHistory(row)))return
+  const selections=rows.map(row=>snapshotChoice(row)!)
+  if(selections.some(choice=>choice.deviceId!==scope.deviceId||choice.addressId!==scope.addressId
+      ||choice.siteId!==scope.siteId||choice.launchId!==scope.launchId))return
+  const fingerprint=JSON.stringify(rows)
+  const stillSelected=()=>scopeSame(scope)&&sameHistory(scope)&&snapshotType.value===selections[0]!.configType
+    &&JSON.stringify(checkedSnapshots.value)===fingerprint&&rows.every(row=>histories.value.includes(row)&&downloadableHistory(row))
+  historyExportGuard.value=stillSelected
+  exporting.value=true;error.value='';message.value=''
+  try{
+    const result=await exportNativeConfig(scope.siteId,scope.launchId,{kind:'batch',format:'zip',
+      selections:selections.map(choice=>({deviceId:choice.deviceId,addressId:choice.addressId,taskId:choice.taskId,configType:choice.configType}))})
+    if(!stillSelected())return
+    if(result==='saved')message.value='已将所选配置快照保存为 ZIP'
+    else if(result==='exists')error.value='本机目标文件已存在，请选择不同文件名；未覆盖原件'
+    else if(result==='failed')error.value='配置批量导出完整性未确认，未覆盖原件'
+  }catch{if(stillSelected())error.value='配置批量导出未确认'}
+  finally{exporting.value=false}
+}
 async function exportDisplayed(format:'txt'|'json'){
   const scope=context(),shownContent=content.value,shownComparison=crossModel.value,shownKind=resultKind.value
   if(!scope||exporting.value||(!shownContent&&!shownComparison))return
@@ -529,7 +551,7 @@ onBeforeUnmount(()=>{disposed=true;unsubscribeRuntime?.();resetGroup();generatio
       </div>
     </div>
     <div class="content-card snapshot-card">
-      <div class="card-heading"><div><h2>快照历史</h2><p>{{selected?.device.name||'请选择设备'}} · {{histories.length}} 次采集</p></div><div class="heading-actions"><el-select v-model="snapshotType" aria-label="配置快照类型" data-testid="config-snapshot-type"><el-option label="运行配置" value="running"/><el-option label="保存配置" value="saved"/></el-select><el-button data-testid="config-latest-diff" :disabled="!historyTarget()||busy||historyLoading" @click="compareLatest">{{t('config.history.latest_diff','最新差异')}}</el-button><el-button :disabled="!historyTarget()||busy||historyLoading" @click="loadHistory()">刷新历史</el-button></div></div>
+      <div class="card-heading"><div><h2>快照历史</h2><p>{{selected?.device.name||'请选择设备'}} · {{histories.length}} 次采集</p></div><div class="heading-actions"><el-select v-model="snapshotType" aria-label="配置快照类型" data-testid="config-snapshot-type"><el-option label="运行配置" value="running"/><el-option label="保存配置" value="saved"/></el-select><el-button data-testid="config-latest-diff" :disabled="!historyTarget()||busy||historyLoading" @click="compareLatest">{{t('config.history.latest_diff','最新差异')}}</el-button><el-button data-testid="config-export-selected-zip" :disabled="checkedSnapshots.length<2||checkedSnapshots.length>64||exporting||historyLoading" @click="exportSelectedSnapshots">导出所选 ZIP</el-button><el-button :disabled="!historyTarget()||busy||historyLoading" @click="loadHistory()">刷新历史</el-button></div></div>
       <div class="comparison-basket" aria-label="配置快照左右选择篮">
         <div class="snapshot-choice" data-testid="left-snapshot-choice"><span>左侧快照</span><strong>{{label(effectiveLeft)}}</strong><el-button v-if="!checkedSnapshots.length" link :disabled="!leftChoice" @click="leftChoice=undefined">清除</el-button></div>
         <div class="snapshot-choice" data-testid="right-snapshot-choice"><span>右侧快照</span><strong>{{label(effectiveRight)}}</strong><el-button v-if="!checkedSnapshots.length" link :disabled="!rightChoice" @click="rightChoice=undefined">清除</el-button></div>
