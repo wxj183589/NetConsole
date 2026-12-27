@@ -23,6 +23,16 @@ export interface LocalMeshInspection {
   preview_last_log_time: string | null
   preview_observation_count: number
   preview_issue_count: number
+  preview_events: Array<{
+    event_type: string
+    radio: number
+    previous_sample_time: string | null
+    current_sample_time: string | null
+    observed_window_ms: number | null
+    from_peer_mac: string | null
+    to_peer_mac: string | null
+    source_line_number: number
+  }>
   scan: {
     complete_clock_blocks: number
     invalid_active_snapshots: number
@@ -76,6 +86,15 @@ export async function inspectLocalMeshLog(
     || typeof result.preview !== 'string' || result.preview.length > previewLimit
     || !Number.isSafeInteger(result.preview_bytes) || result.preview_bytes < 0 || result.preview_bytes > previewLimit
     || !Array.isArray(result.observations) || result.observations.length > 100
+    || !Array.isArray(result.preview_events) || result.preview_events.length > result.preview_observation_count
+    || result.preview_events.some(event => !event || !['ACTIVE_SWITCH', 'NO_ACTIVE', 'MULTI_ACTIVE'].includes(event.event_type)
+      || !Number.isSafeInteger(event.radio) || event.radio < 1
+      || !Number.isSafeInteger(event.source_line_number) || event.source_line_number < 1
+      || event.previous_sample_time !== null && typeof event.previous_sample_time !== 'string'
+      || event.current_sample_time !== null && typeof event.current_sample_time !== 'string'
+      || event.observed_window_ms !== null && (!Number.isSafeInteger(event.observed_window_ms) || event.observed_window_ms < 0)
+      || event.from_peer_mac !== null && typeof event.from_peer_mac !== 'string'
+      || event.to_peer_mac !== null && typeof event.to_peer_mac !== 'string')
     || !scan || [scan.complete_clock_blocks, scan.invalid_active_snapshots, scan.zero_count_rows,
       scan.oversize_clock_blocks, result.preview_observation_count, result.preview_issue_count]
       .some(count => !Number.isSafeInteger(count) || count < 0 || count > result.expanded_size)
