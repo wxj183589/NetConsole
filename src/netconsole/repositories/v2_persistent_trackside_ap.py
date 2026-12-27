@@ -309,7 +309,8 @@ def _read_current(static, dynamic, site_id, page, *, page_addresses=None, matchi
         matching=[]
     if zero is None:zero=_zero_switch_rows(dynamic)
     optical = _bounded(dynamic.execute(
-        f"""SELECT fit_ap_id,address_id,interface,ac_id,source_id,generation_id,observed_at_ns,rx_dbm,tx_dbm,evidence
+        f"""SELECT fit_ap_id,address_id,interface,ac_id,source_id,generation_id,observed_at_ns,rx_dbm,tx_dbm,
+                     module_status,optical_status,evidence
             FROM fit_ap_optical_current WHERE fit_ap_id IN ({_placeholders(ids)}) LIMIT ?""",
         (*ids, _MAX_EVIDENCE + 1),
     ), _MAX_EVIDENCE) if ids and include_optical else []
@@ -379,7 +380,7 @@ def _read_current(static, dynamic, site_id, page, *, page_addresses=None, matchi
 
     reported_optical = defaultdict(list)
     optical_groups = defaultdict(list)
-    for ap, address, interface, ac, source, generation, stamp, rx, tx, proof in optical:
+    for ap, address, interface, ac, source, generation, stamp, rx, tx, module_status, optical_status, proof in optical:
         qualified_candidate = (
             page_ac[ap] == ac and devices.get(ac, (None, None))[1] == "ac"
             and (ap, address) in addresses and (ap, source, generation) in bindings and (ac, source, generation) in bindings
@@ -396,7 +397,9 @@ def _read_current(static, dynamic, site_id, page, *, page_addresses=None, matchi
             reported_optical[ap] = None
             continue
         if _verify_optical is not None:
-            optical_groups[ap, address].append((interface, ac, source, generation, stamp, rx, tx))
+            optical_groups[ap, address].append(
+                (interface, ac, source, generation, stamp, rx, tx, module_status, optical_status)
+            )
         elif qualified_candidate:
             reported_optical[ap].append((stamp, rx))
     for (ap, address), observations in optical_groups.items():

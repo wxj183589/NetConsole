@@ -508,7 +508,9 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                 stamp=json.loads(receipt)["observed_at_ns"]
                 rows=tuple((request.fit_ap_id,request.address_id,row["optical_interface_normalized"],
                             request.ac_id,request.target.source_id,request.target.generation_id,stamp,
-                            _power(row["rx_power"]),_power(row["tx_power"]),item.raw_receipt_sha256)
+                            _power(row["rx_power"]),_power(row["tx_power"]),
+                            row.get("module_status") or "unknown",row.get("optical_status") or "unknown",
+                            item.raw_receipt_sha256)
                            for row in _fit_ap_optical_rows(payload))
                 if len(rows) != item.fact_count:
                     raise PermissionError("optical batch Current count differs")

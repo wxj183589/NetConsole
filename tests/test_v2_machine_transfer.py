@@ -3652,7 +3652,7 @@ def test_peer_incremental_new_fitap_and_added_backup_preserve_old_history(monkey
     def cold_current():
         return reader.read_current(fit_ap_id=first_ap, address_id=address_before, after="", limit=8)
     rows,cursor = cold_current()
-    assert rows == [("ge1/0/2",first_ac,source,generation,100,-7.55,-6.09)] and cursor is None
+    assert rows == [("ge1/0/2",first_ac,source,generation,100,-7.55,-6.09,"unknown","unknown")] and cursor is None
     receipt_path = (recipient.directory / "raw" / item.raw_locator).with_suffix(".receipt")
     for path in (ledger_path, receipt_path):
         original = path.read_bytes()
