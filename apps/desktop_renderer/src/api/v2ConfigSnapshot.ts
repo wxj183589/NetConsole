@@ -59,7 +59,7 @@ export async function listNativeConfigHistory(target:ConfigTarget,signal?:AbortS
       || (row.outcome==='OBSERVED'?row.fact_count!==2:row.fact_count!==null))) throw new Error('配置快照索引无效')
   let previous=before
   for(const row of value.items){
-    if(before&&previous&&(BigInt(row.observed_at_ns)>BigInt(previous.observed_at_ns)
+    if(previous&&(BigInt(row.observed_at_ns)>BigInt(previous.observed_at_ns)
       ||(row.observed_at_ns===previous.observed_at_ns&&BigInt(row.task_id)>=BigInt(previous.task_id))))throw new Error('配置历史顺序无效')
     previous=row
   }
