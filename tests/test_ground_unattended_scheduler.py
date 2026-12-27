@@ -482,7 +482,7 @@ def test_failed_deep_operation_persistence_requests_collection_stop() -> None:
     assert "journal unavailable" in train_updates[0]["failure_reason"]
 
 
-def test_failed_collection_start_observes_start_jitter(monkeypatch) -> None:
+def test_failed_collection_start_is_counted_and_observes_start_jitter(monkeypatch) -> None:
     starts: list[str] = []
     updates: list[dict] = []
     train = _train("train-a")
@@ -534,7 +534,16 @@ def test_failed_collection_start_observes_start_jitter(monkeypatch) -> None:
     scheduler._fill_slots("run-a", profile, [train], [])
 
     assert starts == ["attempt"]
+    assert updates[0]["attempt_count"] == 1
     assert updates[0]["failure_reason"] == "device is busy"
+    candidates = DeepMrCollectionScheduler.ordered_candidates(
+        [
+            _train("train-a", attempts=updates[0]["attempt_count"]),
+            _train("train-b"),
+        ],
+        queue_order=["train-a", "train-b"],
+    )
+    assert [item.train_id for item in candidates] == ["train-b", "train-a"]
 
 
 def test_deep_fping_is_forced_and_ct_cw_keep_independent_targets() -> None:
