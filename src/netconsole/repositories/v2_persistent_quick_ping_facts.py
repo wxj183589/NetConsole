@@ -185,7 +185,10 @@ def read_task_page_quick_ping_facts(site, targets):
             times = [datetime.fromisoformat(probe.received_at) for probe in probes]
             first = probes[min(range(len(times)), key=times.__getitem__)].received_at
             last = probes[max(range(len(times)), key=times.__getitem__)].received_at
-            results[session] = (len(probes), first, last, tuple(probe.received_at for probe in probes))
+            results[session] = (
+                len(probes), first, last, tuple(probe.received_at for probe in probes),
+                launch, target.source_id, target.generation_id,
+            )
         except (ValueError, TypeError):
             # A damaged or incomplete individual History row cannot invent
             # a count or timestamp, or suppress other valid task records.

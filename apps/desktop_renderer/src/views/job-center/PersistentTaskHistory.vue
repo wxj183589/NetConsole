@@ -3,7 +3,7 @@ import { onBeforeUnmount, onDeactivated, ref } from 'vue'
 import { getRuntimeConfig,downloadBackendResource } from '../../platform/runtime'
 import { apiErrorDetail } from '../../api/client'
 import { readPersistedTaskHistory, readExactSwitchHistory, taskHistoryOperations, taskHistoryStates, taskHistoryTimeKinds, type TaskHistoryTimeKind, type PersistedTaskRow, type TaskHistoryTarget, type ExactPortHistory } from '../../api/v2PersistentTaskHistory'
-import { getIntegerQuickPingHistory, integerQuickPingIdText, quickPingScopeMatches, type IntegerWireId } from '../../api/v2IntegerCatalog'
+import { getIntegerQuickPingHistory, integerQuickPingIdText, quickPingHistoryTarget, quickPingScopeMatches, type IntegerWireId } from '../../api/v2IntegerCatalog'
 import { validateQuickPingHistoryFacts } from '../devices/v2QuickPingHistoryChart'
 import { scopedDeviceArchiveRoute } from '../devices/deviceInventoryIdentity'
 import { readNativeConfigContent, type NativeConfigContent } from '../../api/v2ConfigSnapshot'
@@ -134,18 +134,24 @@ async function saveRaw(row:PersistedTaskRow){
 }
 async function loadQuickPingRawReceipts(row:PersistedTaskRow){
   const scope=getRuntimeConfig().integerPersistentReadOnly,task=integerQuickPingIdText(row.task_id),session=integerQuickPingIdText(row.session_id)
+  const captureLaunch=row.quick_ping_capture_launch_id
   if(props.copyReadonly||loading.value||loadingQuickPingRaw.value||!rows.value.includes(row)||row.operation!=='QUICK_PING'
-    ||row.quick_ping_fact_evidence!=='COMMITTED_HISTORY'||!task||!session||scope?.siteId!==props.siteId||scope.launchId!==props.launchId)return
+    ||row.quick_ping_fact_evidence!=='COMMITTED_HISTORY'||!captureLaunch||!task||!session||scope?.siteId!==props.siteId||scope.launchId!==props.launchId)return
   const version=generation;loadingQuickPingRaw.value=session;rawNotice.value=''
   try{
-    const result=await getIntegerQuickPingHistory(props.siteId,props.launchId,task,session)
+    const priorLaunchId=captureLaunch===props.launchId?undefined:captureLaunch
+    const result=await getIntegerQuickPingHistory(props.siteId,props.launchId,task,session,{priorLaunchId})
     const facts=result.facts
+    const historyTarget=quickPingHistoryTarget(result.target)
     if(generation!==version||!quickPingScopeMatches(result,props.siteId,props.launchId)
       ||integerQuickPingIdText(result.task_id)!==task||integerQuickPingIdText(result.session_id)!==session
+      ||result.prior_launch_id!==priorLaunchId||result.source_id!==row.quick_ping_source_id
+      ||result.generation_id!==row.quick_ping_generation_id||!historyTarget
+      ||historyTarget.deviceId!==String(row.device_id)||historyTarget.addressId!==String(row.address_id)||historyTarget.role!==row.role
       ||!validateQuickPingHistoryFacts(facts)||facts.length!==3
       ||facts.some(fact=>typeof fact.raw_receipt_sha256!=='string'))throw new Error('Quick Ping Raw 收据范围无效')
     quickPingRawReceipts.value={...quickPingRawReceipts.value,[session]:facts.map(fact=>({
-      sequence:Number(fact.probe_sequence),digest:fact.raw_receipt_sha256!,...(result.prior_launch_id?{priorLaunchId:result.prior_launch_id}:{})
+      sequence:Number(fact.probe_sequence),digest:fact.raw_receipt_sha256!,...(priorLaunchId?{priorLaunchId}:{})
     }))}
   }catch(cause){
     if(generation===version)rawNotice.value=apiErrorDetail(cause).message||'Quick Ping 探测 Raw 收据无法核实。'

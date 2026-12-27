@@ -2199,8 +2199,7 @@ def open_v2_persistent_catalog(
                         target, probes, approved_address = verified
                         _require_enrolled_history_target(read_site, target.device_id, target.address_id, target.role)
                     evidence_meta = {"evidence": "ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED"
-                                     if origin == "MACHINE_RETURN" else "ENROLLED_TASKS_RAW_FACTS_RECONCILED",
-                                     "source_id": encode_id(target.source_id), "generation_id": encode_id(target.generation_id)}
+                                     if origin == "MACHINE_RETURN" else "ENROLLED_TASKS_RAW_FACTS_RECONCILED"}
                 elif prior_launch_id is None:
                     probes = reader.read()
                     target = reader.approval.start.scope.approved_request
@@ -2228,6 +2227,7 @@ def open_v2_persistent_catalog(
                 raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
             return {
                 **binding, **page_meta, **evidence_meta, "task_id": encode_id(requested_task), "session_id": encode_id(requested_session),
+                "source_id": encode_id(target.source_id), "generation_id": encode_id(target.generation_id),
                 **({"prior_launch_id": prior_launch_id} if prior_launch_id is not None else {}),
                 "target": {"device_id": encode_id(target.device_id), "address_id": encode_id(target.address_id),
                            "role": target.role, "approved_address": approved_address},

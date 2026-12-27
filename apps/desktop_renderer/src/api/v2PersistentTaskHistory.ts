@@ -25,6 +25,9 @@ export interface PersistedTaskRow {
   outcome: string | null; fact_count: number | null
   raw_receipt_sha256?:string|null
   quick_ping_fact_evidence: 'COMMITTED_HISTORY' | 'UNAVAILABLE' | null
+  quick_ping_capture_launch_id?: string | null
+  quick_ping_source_id?: IntegerWireId | null
+  quick_ping_generation_id?: IntegerWireId | null
   first_probe_received_at: string | null; last_probe_received_at: string | null
 }
 export type TaskHistoryTarget = {deviceId:IntegerWireId; addressId?:IntegerWireId; role?:'PRIMARY'|'BACKUP'}
@@ -79,11 +82,18 @@ export async function readPersistedTaskHistory(scope: {siteId: string; launchId:
     if (row.operation === 'QUICK_PING' && row.state === 'COMPLETED') {
       if (row.quick_ping_fact_evidence === 'COMMITTED_HISTORY') {
         if (row.fact_count !== 3 || !row.first_probe_received_at || !row.last_probe_received_at ||
+          !integerQuickPingIdText(row.device_id) || !integerQuickPingIdText(row.address_id) ||
+          row.role !== 'PRIMARY' && row.role !== 'BACKUP' ||
+          !row.quick_ping_capture_launch_id || !/^[a-f0-9]{32}$/.test(row.quick_ping_capture_launch_id) ||
+          !integerQuickPingIdText(row.quick_ping_source_id) || !integerQuickPingIdText(row.quick_ping_generation_id) ||
           !Number.isFinite(Date.parse(row.first_probe_received_at)) || !Number.isFinite(Date.parse(row.last_probe_received_at)) ||
           Date.parse(row.first_probe_received_at) > Date.parse(row.last_probe_received_at)) throw Error('Quick Ping 持久证据无效')
       } else if (row.quick_ping_fact_evidence !== 'UNAVAILABLE' || row.fact_count !== null ||
-        row.first_probe_received_at !== null || row.last_probe_received_at !== null) throw Error('Quick Ping 未知证据被错误填充')
-    } else if (row.quick_ping_fact_evidence !== null || row.first_probe_received_at !== null || row.last_probe_received_at !== null)
+        row.first_probe_received_at !== null || row.last_probe_received_at !== null ||
+        row.quick_ping_capture_launch_id != null || row.quick_ping_source_id != null || row.quick_ping_generation_id != null)
+        throw Error('Quick Ping 未知证据被错误填充')
+    } else if (row.quick_ping_fact_evidence !== null || row.first_probe_received_at !== null || row.last_probe_received_at !== null ||
+      row.quick_ping_capture_launch_id != null || row.quick_ping_source_id != null || row.quick_ping_generation_id != null)
       throw Error('任务证据类型不匹配')
     if (options.time) {
       const lower=BigInt(Date.parse(options.time.from))*1000000n, upper=BigInt(Date.parse(options.time.before))*1000000n
