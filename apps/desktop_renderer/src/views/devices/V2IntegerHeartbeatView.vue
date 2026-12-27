@@ -160,10 +160,18 @@ async function loadHistory(afterSequence?: IntegerWireId): Promise<void> {
     historyState.value = 'ready'
   } catch (cause) {
     if (current.signal.aborted) return
-    history.value = []
-    historyHasMore.value = false
-    historyCursor.value = null
-    historyState.value = 'failed'
+    const detail = apiErrorDetail(cause)
+    if (detail.status === 403) {
+      history.value = []
+      historyHasMore.value = false
+      historyCursor.value = null
+    } else if (afterSequence === undefined) {
+      history.value = []
+      historyHasMore.value = false
+      historyCursor.value = null
+    }
+    historyState.value = detail.status !== 403 && afterSequence !== undefined && history.length > 0
+      ? 'ready' : 'failed'
     historyError.value = cause instanceof Error ? cause.message : '历史记录暂时不可用，请稍后重试。'
   } finally {
     if (historyRequest === current) historyRequest = undefined

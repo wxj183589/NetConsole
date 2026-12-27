@@ -183,3 +183,45 @@ it('discovers approved history and renders only user-facing facts', async () => 
   expect(wrapper.get('[data-testid="heartbeat-history"]').text()).not.toContain(String(reply.device_id))
   wrapper.unmount()
 })
+
+it('keeps loaded Heartbeat history and its cursor when a later page request fails', async () => {
+  mocks.getIntegerHeartbeatStatus.mockResolvedValue(stopped)
+  mocks.getIntegerHeartbeatHistoryScope.mockResolvedValue({
+    site_id: props.siteId, launch_id: props.launchId, prior_launch_id: 'b'.repeat(32), run_id: binding.run_id,
+  })
+  const firstPage = Array.from({ length: 16 }, (_, index) => ({
+    sequence: index + 1, projection: 'RAW_ONLY', fact: null,
+  }))
+  mocks.getIntegerHeartbeatHistory
+    .mockResolvedValueOnce({
+      ...binding, prior_launch_id: 'b'.repeat(32), items: firstPage, count: firstPage.length,
+      has_more: true, next_cursor: 16,
+    })
+    .mockRejectedValueOnce(new Error('temporary history read failure'))
+    .mockResolvedValueOnce({
+      ...binding, prior_launch_id: 'b'.repeat(32),
+      items: [{ sequence: 17, projection: 'RAW_ONLY', fact: null }], count: 1,
+      has_more: false, next_cursor: null,
+    })
+
+  const wrapper = mount(View, { props })
+  await flushPromises()
+  await wrapper.get('[data-testid="heartbeat-history-load"]').trigger('click')
+  await flushPromises()
+  expect(wrapper.get('[data-testid="heartbeat-history"]').findAll('tbody tr')).toHaveLength(16)
+
+  await wrapper.get('[data-testid="heartbeat-history-next"]').trigger('click')
+  await flushPromises()
+  expect(wrapper.get('[role="alert"]').text()).toContain('temporary history read failure')
+  expect(wrapper.get('[data-testid="heartbeat-history"]').findAll('tbody tr')).toHaveLength(16)
+  expect(wrapper.find('[data-testid="heartbeat-history-next"]').exists()).toBe(true)
+
+  await wrapper.get('[data-testid="heartbeat-history-next"]').trigger('click')
+  await flushPromises()
+  expect(mocks.getIntegerHeartbeatHistory).toHaveBeenLastCalledWith(
+    props, 'b'.repeat(32), binding.run_id, expect.objectContaining({ afterSequence: 16 }),
+  )
+  expect(wrapper.get('[data-testid="heartbeat-history"]').findAll('tbody tr')).toHaveLength(17)
+  expect(wrapper.find('[data-testid="heartbeat-history-next"]').exists()).toBe(false)
+  wrapper.unmount()
+})
