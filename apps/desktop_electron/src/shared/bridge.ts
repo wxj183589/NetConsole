@@ -59,6 +59,22 @@ export interface V2NativeCollectionResult {
   readonly raw_receipt_sha256?: string
 }
 
+export interface V2DeviceDiagnosticBatchTarget {
+  readonly device_id: string
+  readonly address_id: string
+}
+export interface V2DeviceDiagnosticBatchItem extends V2DeviceDiagnosticBatchTarget {
+  readonly status: V2NativeCollectionResult['status'] | 'not_submitted'
+  readonly task_id?: V2NativeCollectionResult['task_id']
+  readonly session_id?: V2NativeCollectionResult['session_id']
+  readonly fact_count?: V2NativeCollectionResult['fact_count']
+  readonly raw_receipt_sha256?: V2NativeCollectionResult['raw_receipt_sha256']
+}
+export interface V2DeviceDiagnosticBatchResult {
+  readonly status: 'completed' | 'partial' | 'failed' | 'cancelled' | 'unconfirmed'
+  readonly items: readonly V2DeviceDiagnosticBatchItem[]
+}
+
 export type V2SwitchBatchOperation = 'switch-lldp' | 'switch-port-inventory'
 export interface V2SwitchBatchTarget {
   readonly device_id: string
@@ -602,6 +618,7 @@ export interface NetConsoleDesktopBridge {
   getBackendStatus(): Promise<BackendStatus>
   getRuntimeConfig(): Promise<DesktopRuntimeConfig>
   requestV2NativeCollection?(request: V2NativeCollectionRequest): Promise<V2NativeCollectionResult>
+  startV2DeviceDiagnosticBatch?(request: {readonly targets: readonly V2DeviceDiagnosticBatchTarget[]}): Promise<V2DeviceDiagnosticBatchResult>
   startV2MeshCycle?(request:V2MeshCycleRequest):Promise<V2MeshCycleResult>
   startV2ConfigBatch?(targets: readonly V2ConfigBatchTarget[]): Promise<V2OpticalBatchResult>
   startV2OpticalBatch?(targets: readonly V2OpticalBatchTarget[]): Promise<V2OpticalBatchResult>

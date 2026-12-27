@@ -2,12 +2,18 @@
 import { computed, ref, watch } from 'vue'
 import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
 import type { InventoryDetail } from '../../api/v2DeviceInventory'
-import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
+import { canRequestV2NativeCollection, requestV2DeviceDiagnosticBatch, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import { getRuntimeConfig } from '../../platform/runtime'
 import { identity } from './deviceInventoryIdentity'
+import type { V2DeviceDiagnosticBatchItem } from '../../../../desktop_electron/src/shared/bridge'
 
 const props = defineProps<{ siteId: string; launchId: string; detail: InventoryDetail }>()
 const selectedAddressId = ref('')
+const selectedBatchAddressIds = ref<string[]>([])
+const batchRunning = ref(false)
+const batchItems = ref<readonly V2DeviceDiagnosticBatchItem[]>([])
+const batchStatus = ref<'completed' | 'partial' | 'failed' | 'cancelled' | 'unconfirmed' | ''>('')
+const batchGeneration = ref(0)
 const state = ref<'idle' | 'running' | 'raw_only' | 'failed' | 'cancelled' | 'unconfirmed'>('idle')
 const historyGeneration = ref(0)
 const addresses = computed(() => props.detail.addresses.items.filter(row => row.role === 'PRIMARY' || row.role === 'BACKUP'))
@@ -23,13 +29,32 @@ const approved = computed(() => {
   try { return canRequestV2NativeCollection('device-diagnostic', deviceId.value, selectedAddressId.value) }
   catch { return false }
 })
+const batchTargets = computed(() => addresses.value
+  .filter(row => selectedBatchAddressIds.value.includes(identity(row.address_id)))
+  .map(row => ({ device_id: deviceId.value, address_id: identity(row.address_id) })))
+const batchApproved = computed(() => {
+  const runtime = getRuntimeConfig()
+  return supportedDevice.value && state.value !== 'running' && runtime.hostType === 'electron'
+    && runtime.integerPersistentReadOnly?.siteId === props.siteId
+    && runtime.integerPersistentReadOnly.launchId === props.launchId
+    && identity(props.detail.site_id) === props.siteId && props.detail.launch_id === props.launchId
+    && batchTargets.value.length > 0 && batchTargets.value.every(target => {
+      try { return canRequestV2NativeCollection('device-diagnostic', target.device_id, target.address_id) }
+      catch { return false }
+    })
+})
 
 watch(() => [props.siteId, props.launchId, deviceId.value, props.detail.device.kind], () => {
   selectedAddressId.value = ''
+  selectedBatchAddressIds.value = []
+  batchItems.value = []
+  batchStatus.value = ''
+  batchGeneration.value++
   state.value = 'idle'
   historyGeneration.value++
 }, { flush: 'sync' })
 watch(() => addresses.value.map(row => [identity(row.address_id), row.role, row.address]), (current, previous) => {
+  batchGeneration.value++
   const selected = current.find(row => row[0] === selectedAddressId.value)
   const before = previous.find(row => row[0] === selectedAddressId.value)
   if (!selected || !before || selected[1] !== before[1] || selected[2] !== before[2]) {
@@ -37,10 +62,21 @@ watch(() => addresses.value.map(row => [identity(row.address_id), row.role, row.
     state.value = 'idle'
     historyGeneration.value++
   }
+  selectedBatchAddressIds.value = selectedBatchAddressIds.value.filter(id => current.some(row => row[0] === id))
+  batchItems.value = batchItems.value.filter(item => current.some(row => row[0] === item.address_id))
 }, { flush: 'sync' })
 
+function toggleBatchAddress(addressId: string, checked: boolean): void {
+  if (batchRunning.value) return
+  selectedBatchAddressIds.value = checked
+    ? [...new Set([...selectedBatchAddressIds.value, addressId])]
+    : selectedBatchAddressIds.value.filter(id => id !== addressId)
+  batchItems.value = []
+  batchStatus.value = ''
+}
+
 async function collect(): Promise<void> {
-  if (!approved.value || !selectedAddress.value || state.value === 'running') return
+  if (!approved.value || !selectedAddress.value || state.value === 'running' || batchRunning.value) return
   const selected = selectedAddressId.value
   state.value = 'running'
   try {
@@ -50,6 +86,26 @@ async function collect(): Promise<void> {
     historyGeneration.value++
   } catch {
     if (selectedAddressId.value === selected) state.value = 'unconfirmed'
+  }
+}
+
+async function collectBatch(): Promise<void> {
+  if (!batchApproved.value || batchRunning.value || state.value === 'running') return
+  const targets = [...batchTargets.value]
+  const generation = batchGeneration.value
+  batchRunning.value = true
+  batchItems.value = []
+  batchStatus.value = ''
+  try {
+    const result = await requestV2DeviceDiagnosticBatch(targets)
+    if (generation !== batchGeneration.value) return
+    batchItems.value = result.items
+    batchStatus.value = result.status
+    historyGeneration.value++
+  } catch {
+    if (generation === batchGeneration.value) batchStatus.value = 'unconfirmed'
+  } finally {
+    batchRunning.value = false
   }
 }
 </script>
@@ -64,8 +120,22 @@ async function collect(): Promise<void> {
         {{ address.role === 'PRIMARY' ? '主' : '备' }} · {{ address.address }}
       </button>
     </div>
+    <fieldset v-if="addresses.length" class="device-diagnostic-batch" :disabled="batchRunning || state === 'running'">
+      <legend>批量诊断目标</legend>
+      <label v-for="address in addresses" :key="identity(address.address_id)">
+        <input type="checkbox" :checked="selectedBatchAddressIds.includes(identity(address.address_id))"
+          @change="toggleBatchAddress(identity(address.address_id), ($event.target as HTMLInputElement).checked)">
+        {{ address.role === 'PRIMARY' ? '主' : '备' }} · {{ address.address }}
+      </label>
+      <el-button data-testid="device-diagnostic-batch-collect" :loading="batchRunning"
+        :disabled="!batchApproved || batchRunning" @click="collectBatch">采集所选地址</el-button>
+    </fieldset>
+    <p v-if="batchStatus" role="status">
+      批量诊断{{ batchStatus === 'completed' ? '完成' : batchStatus === 'partial' ? '部分完成' : batchStatus === 'cancelled' ? '已取消' : batchStatus === 'failed' ? '失败' : '结果待确认' }}，
+      {{ batchItems.filter(item => item.status === 'observed' || item.status === 'raw_only').length }} / {{ batchItems.length }} 个目标已返回可核验结果。
+    </p>
     <el-button v-if="approved" data-testid="device-diagnostic-collect" :loading="state === 'running'"
-      :disabled="state === 'running'" @click="collect">采集诊断信息</el-button>
+      :disabled="state === 'running' || batchRunning" @click="collect">采集诊断信息</el-button>
     <p v-if="state === 'raw_only'" role="status">诊断输出已写入 V2 Raw，可在下方核验并保存。</p>
     <p v-else-if="state === 'failed'" role="alert">诊断采集失败，未发布 Current 或 Facts。</p>
     <p v-else-if="state === 'cancelled'" role="status">诊断采集已取消，未发布 Current 或 Facts。</p>
@@ -74,6 +144,10 @@ async function collect(): Promise<void> {
       :site-id="siteId" :launch-id="launchId" operation="DEVICE_DIAGNOSTIC"
       :device-id="detail.device.device_id" :address-id="selectedAddress.address_id"
       :address-role="selectedAddress.role" :auto-load="true" />
+    <V2CollectionHistoryPanel v-for="item in batchItems.filter(row => row.status !== 'not_submitted')"
+      :key="`${historyGeneration}-${item.device_id}-${item.address_id}`" :site-id="siteId" :launch-id="launchId"
+      operation="DEVICE_DIAGNOSTIC" :device-id="item.device_id" :address-id="item.address_id"
+      :address-role="addresses.find(row => identity(row.address_id) === item.address_id)?.role" :auto-load="true" />
   </section>
 </template>
 
@@ -83,5 +157,7 @@ async function collect(): Promise<void> {
 .device-diagnostic-addresses { display: flex; flex-wrap: wrap; gap: 6px; margin-block-end: var(--nc-space-2); }
 .device-diagnostic-addresses button { font: inherit; padding: 4px 9px; border: 1px solid var(--el-border-color); border-radius: 5px; background: var(--el-bg-color); color: var(--el-text-color-primary); cursor: pointer; }
 .device-diagnostic-addresses button[aria-pressed="true"] { color: var(--el-color-primary); border-color: var(--el-color-primary); }
+.device-diagnostic-batch { display: flex; flex-wrap: wrap; align-items: center; gap: var(--nc-space-2); margin: var(--nc-space-3) 0; border: 1px solid var(--nc-divider); border-radius: 6px; }
+.device-diagnostic-batch label { display: inline-flex; align-items: center; gap: 6px; }
 .device-diagnostic p { color: var(--nc-text-secondary); font-size: var(--nc-font-size-sm); }
 </style>

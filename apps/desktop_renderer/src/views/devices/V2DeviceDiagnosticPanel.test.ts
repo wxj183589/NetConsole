@@ -4,12 +4,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import V2DeviceDiagnosticPanel from './V2DeviceDiagnosticPanel.vue'
 import type { InventoryDetail } from '../../api/v2DeviceInventory'
 
-const m = vi.hoisted(() => ({ canCollect: vi.fn(), collect: vi.fn() }))
+const m = vi.hoisted(() => ({ canCollect: vi.fn(), collect: vi.fn(), batch: vi.fn() }))
 vi.mock('../../platform/runtime', () => ({
   getRuntimeConfig: () => ({ hostType: 'electron', integerPersistentReadOnly: { siteId: '8', launchId: 'a'.repeat(32) } }),
 }))
 vi.mock('../../platform/v2NativeCollection', () => ({
-  canRequestV2NativeCollection: m.canCollect, requestV2NativeCollection: m.collect,
+  canRequestV2NativeCollection: m.canCollect, requestV2NativeCollection: m.collect, requestV2DeviceDiagnosticBatch: m.batch,
 }))
 const launch = 'a'.repeat(32)
 const deviceId = '9007199254740993'
@@ -42,6 +42,9 @@ beforeEach(() => {
   vi.resetAllMocks()
   m.canCollect.mockReturnValue(true)
   m.collect.mockResolvedValue({ status: 'raw_only', task_id: '61', session_id: '62', raw_receipt_sha256: 'b'.repeat(64) })
+  m.batch.mockResolvedValue({ status: 'completed', items: [
+    { device_id: deviceId, address_id: '42', status: 'raw_only', task_id: '73', session_id: '74', raw_receipt_sha256: 'd'.repeat(64) },
+  ] })
 })
 afterEach(() => { wrappers.splice(0).forEach(wrapper => wrapper.unmount()) })
 
@@ -55,5 +58,20 @@ describe('V2 device diagnostic entry', () => {
     expect(wrapper.text()).toContain('诊断输出已写入 V2 Raw')
     expect(wrapper.get('[data-testid="diagnostic-history"]').text()).toContain('DEVICE_DIAGNOSTIC')
     expect(wrapper.get('[data-testid="diagnostic-history"]').text()).toContain('42 true')
+  })
+
+  it('submits only the explicitly checked exact integer management addresses to the Host batch caller', async () => {
+    const wrapper = open()
+    const checkboxes = wrapper.findAll('input[type=checkbox]')
+    expect(checkboxes).toHaveLength(2)
+    await checkboxes[1]!.setValue(true)
+    await click(wrapper, '采集所选地址')
+
+    expect(m.batch).toHaveBeenCalledExactlyOnceWith([{ device_id: deviceId, address_id: '42' }])
+    expect(m.collect).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('批量诊断完成')
+    expect(wrapper.text()).toContain('1 / 1 个目标已返回可核验结果')
+    expect(wrapper.findAll('[data-testid=diagnostic-history]')).toHaveLength(1)
+    expect(wrapper.get('[data-testid=diagnostic-history]').text()).toContain('42 true')
   })
 })

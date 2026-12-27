@@ -46,6 +46,7 @@ import { GrantedPathRegistry } from './path-access'
 import { validatePersistentArtifactRequest } from './persistent-artifact-download'
 import { installWindowSecurity, isTrustedRendererSender, secureWebPreferences } from './security'
 import { runConfirmedSwitchTarget, runSwitchBatchInWaves } from './switch-batch'
+import { requestDeviceDiagnosticBatch } from './device-diagnostic-batch'
 import { runMeshBatchAfterConfirmation } from './mesh-batch'
 
 /** Both source and packaged launchers use the fixed per-user operator authority.
@@ -293,7 +294,7 @@ async function presentPersistentCatalog(
   let configBatchFenced = false
   let opticalBatchFenced = false
   let acResourceBatchFenced = false
-  type CollectionBatchKind = 'optical' | 'ac-resource' | 'config' | 'switch' | 'mesh' | 'mesh-cycle'
+  type CollectionBatchKind = 'optical' | 'ac-resource' | 'config' | 'switch' | 'mesh' | 'mesh-cycle' | 'device-diagnostic'
   const collectionBatchPending = new Set<CollectionBatchKind>()
   let cancelMeshBatch: (() => void) | undefined
   let activeSwitchBatch:{id:string;controller:AbortController}|undefined
@@ -1096,6 +1097,31 @@ async function presentPersistentCatalog(
       return result
     }finally{ticket.finish(status,confirmed)}
   }
+  ipcMain.handle('netconsole:v2-catalog:device-diagnostic-batch', async (event, value: unknown) => {
+    requireShell(event)
+    if (surface !== 'product' || owned.copyReadonly || fileActionPending || collectionBatchPending.has('device-diagnostic')
+      || !isCurrent() || owned.runtimeCollectionOperations?.includes('device-diagnostic') !== true) return { status: 'failed', items: [] }
+    collectionBatchPending.add('device-diagnostic')
+    const authorized = () => surface === 'product' && !owned.copyReadonly && !fileActionPending
+      && collectionBatchPending.has('device-diagnostic') && isCurrent()
+      && owned.runtimeCollectionOperations?.includes('device-diagnostic') === true
+    try {
+      return await requestDeviceDiagnosticBatch(value, authorized, async targets => {
+        const choice = await dialog.showMessageBox(window, {
+          type: 'question',
+          title: 'V2 设备诊断批量采集',
+          message: `即将按顺序采集 ${targets.length} 个明确选择的设备管理地址`,
+          detail: `${targets.map(target => `设备 ${target.device_id} / 地址 ${target.address_id}`).join('\n')}\n每个地址由现有 DEVICE_DIAGNOSTIC Owner 单独创建任务并保存 Raw 回执。`,
+          buttons: ['确认采集', '取消'], defaultId: 1, cancelId: 1,
+        })
+        return isCurrent() && choice.response === 0
+      }, target => runOrdinaryNativeCollection({
+        operation: 'device-diagnostic', deviceId: target.device_id, addressId: target.address_id,
+      }))
+    } finally {
+      collectionBatchPending.delete('device-diagnostic')
+    }
+  })
   async function monitorOpticalBatchFence(batchId:string) {
     // A private accepted group outlives its start IPC. Keep file/copy/site
     // actions fenced until the exact native group reports terminal drain.
@@ -1696,6 +1722,7 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     ipcMain.removeHandler(nativeCollectionChannel)
     ipcMain.removeHandler(opticalBatchChannel)
     activeSwitchBatch?.controller.abort()
+    ipcMain.removeHandler('netconsole:v2-catalog:device-diagnostic-batch')
     ipcMain.removeHandler(switchBatchChannel)
     ipcMain.removeHandler(switchBatchCancelChannel)
     ipcMain.removeHandler(meshBatchChannel)

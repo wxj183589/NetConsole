@@ -3,6 +3,8 @@ import type {
   V2NativeCollectionRequest,
   V2NativeCollectionResult,
   V2NativeCollectionScope,
+  V2DeviceDiagnosticBatchTarget,
+  V2DeviceDiagnosticBatchResult,
 } from '../../../desktop_electron/src/shared/bridge'
 import { getPlatformAdapter, getRuntimeConfig } from './runtime'
 
@@ -29,4 +31,12 @@ export async function requestV2NativeCollection(
   const action = getPlatformAdapter().requestV2NativeCollection
   if (!action) throw new Error('当前产品未提供 V2 原生采集入口')
   return action(request)
+}
+
+export async function requestV2DeviceDiagnosticBatch(
+  targets: readonly V2DeviceDiagnosticBatchTarget[],
+): Promise<V2DeviceDiagnosticBatchResult> {
+  const action = getPlatformAdapter().startV2DeviceDiagnosticBatch
+  if (!action) throw new Error('V2 设备诊断批量入口未加载')
+  return action({ targets })
 }
