@@ -381,6 +381,21 @@ it.each([[[]],[['syslog']],[['quick_ping','quick_ping']],[['heartbeat']]])(
   },
 )
 
+it('accepts a running MR Mesh unattended reservation and returns its cycle evidence status', async () => {
+  const value: IntegerUnattendedStatus = {
+    ...ready,
+    owners: { ...ready.owners, mr_mesh_link: { configured: true, state: 'RUNNING', drain: 'UNCONFIRMED' } },
+    cycle: { active: true, state: 'WAITING', period_seconds: 30, rounds_started: 1, rounds_completed: 0,
+      last_results: [], fault: null },
+    aggregate_reserved_owners: ['mr_mesh_link'],
+    mr_mesh_cycle: { cycle_id: 'b'.repeat(32), state: 'running', active: true,
+      target: { device_id: '9007199254740993', address_id: '9007199254740994', role: 'PRIMARY', address: '192.0.2.1' },
+      period_seconds: 30, rounds_started: 1, rounds_completed: 0, failure_reason: null, last: null },
+  }
+  vi.stubGlobal('fetch', vi.fn(async () => json(value)))
+  expect(await getIntegerUnattendedStatus(scope)).toEqual(value)
+})
+
 it('validates the bounded Syslog task preview without mistaking it for complete History', async () => {
   const tasks=Array.from({length:128},(_,i)=>({task_id:i+10,session_id:i+200,operation:'SYSLOG',state:'RUNNING',outcome:null,fact_count:null}))
   const run={owner:'syslog',identity_origin:'HOST_BOUND_RUN',run_id:1,session_id:2,tasks_binding:'READ',tasks,tasks_total_count:160,tasks_has_more:true}

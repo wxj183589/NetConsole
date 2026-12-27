@@ -23,6 +23,19 @@ export interface IntegerUnattendedOwnerStatus {
   state: typeof OWNER_STATES[number]
   drain: typeof DRAIN_STATES[number]
 }
+export type IntegerUnattendedReservedOwner = 'quick_ping' | 'heartbeat' | 'mr_mesh_link'
+export interface IntegerMrMeshCycleStatus {
+  cycle_id: string | null
+  state: 'idle' | 'starting' | 'preparing' | 'running' | 'waiting' | 'stopping' | 'stopped' | 'partial' | 'failed' | 'round_limit' | 'drain_unconfirmed'
+  active: boolean
+  target: {device_id:IntegerWireId;address_id:IntegerWireId;role:'PRIMARY'|'BACKUP';address:string} | null
+  period_seconds: number | null
+  rounds_started: number
+  rounds_completed: number
+  failure_reason: string | null
+  last: {task_id:IntegerWireId;session_id:IntegerWireId;outcome:'OBSERVED'|'RAW_ONLY'|'FAILED'|'CANCELLED';fact_count:number|null;raw_receipt_sha256:string|null;observed_at_ns:string|null} | null
+  members?: IntegerMrMeshCycleStatus[]
+}
 export interface IntegerUnattendedStatus {
   model: 'netconsole-v2-integer'
   schema_version: 1
@@ -38,7 +51,8 @@ export interface IntegerUnattendedStatus {
     run_id: IntegerWireId; session_id: IntegerWireId
     state: 'RETRY_AVAILABLE' | 'RECOVERED'; previous_drain: 'FINALIZATION_FAILED'
   }
-  aggregate_reserved_owners?: Array<'quick_ping'|'heartbeat'>
+  aggregate_reserved_owners?: IntegerUnattendedReservedOwner[]
+  mr_mesh_cycle?: IntegerMrMeshCycleStatus | null
   live_targets?: IntegerUnattendedLiveTarget[]
   heartbeat_batch?: {
     active: boolean
@@ -112,12 +126,14 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
     || result.live_targets.some(item=>!validLiveTarget(item))
     || new Set(result.live_targets.map(liveTargetKey)).size!==result.live_targets.length)) throw new Error('实时采集选择范围未确认')
   const reserved = result.aggregate_reserved_owners
-  if (reserved !== undefined && (!Array.isArray(reserved) || reserved.length>2
-    || reserved.some(owner=>owner!=='quick_ping' && owner!=='heartbeat')
+  if (result.mr_mesh_cycle !== undefined && result.mr_mesh_cycle !== null && !validMrMeshCycle(result.mr_mesh_cycle))
+    throw new Error('MR Mesh cycle status is invalid')
+  if (reserved !== undefined && (!Array.isArray(reserved) || reserved.length>3
+    || reserved.some(owner=>owner!=='quick_ping' && owner!=='heartbeat' && owner!=='mr_mesh_link')
     || new Set(reserved).size!==reserved.length
     || reserved.some(owner=>!result.owners[owner].configured)
-    || ((result.cycle?.active || result.cycle?.local_stop_pending) && reserved.length===0)
-    || (reserved.length>0 && !result.aggregate_request_pending && !result.cycle?.active && !result.cycle?.local_stop_pending))) throw new Error('无人值守预约所有者范围未确认')
+    || ((result.cycle?.active || result.cycle?.local_stop_pending || result.mr_mesh_cycle?.active) && reserved.length===0)
+    || (reserved.length>0 && !result.aggregate_request_pending && !result.cycle?.active && !result.cycle?.local_stop_pending && !result.mr_mesh_cycle?.active))) throw new Error('无人值守预约所有者范围未确认')
   const groundSyslog=result.ground_syslog_run
   if(groundSyslog!==undefined && (!groundSyslog || !integerQuickPingIdText(groundSyslog.run_id) || !integerQuickPingIdText(groundSyslog.session_id)
     || !['STOP_AVAILABLE','UNCONFIRMED','ARCHIVED'].includes(groundSyslog.state)
@@ -178,6 +194,33 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
     || (cycle.local_stop_pending && (cycle.state!=='STOPPING'||result.aggregate_start_available))
     || (result.state === 'DRAINED' && (cycle.active||cycle.local_stop_pending)))) throw new Error('无人值守续轮状态未确认')
   return result
+}
+
+function validMrMeshCycle(cycle: IntegerMrMeshCycleStatus): boolean {
+  if (!cycle || typeof cycle !== 'object') return false
+  const targetValid = cycle.target === null || (!!cycle.target
+    && integerQuickPingIdText(cycle.target.device_id) !== null
+    && integerQuickPingIdText(cycle.target.address_id) !== null
+    && ['PRIMARY', 'BACKUP'].includes(cycle.target.role)
+    && typeof cycle.target.address === 'string')
+  const lastValid = cycle.last === null || (!!cycle.last
+    && integerQuickPingIdText(cycle.last.task_id) !== null
+    && integerQuickPingIdText(cycle.last.session_id) !== null
+    && ['OBSERVED', 'RAW_ONLY', 'FAILED', 'CANCELLED'].includes(cycle.last.outcome)
+    && (cycle.last.fact_count === null || Number.isSafeInteger(cycle.last.fact_count) && cycle.last.fact_count >= 0)
+    && (cycle.last.raw_receipt_sha256 === null || /^[a-f0-9]{64}$/.test(cycle.last.raw_receipt_sha256))
+    && (cycle.last.observed_at_ns === null || /^\d+$/.test(cycle.last.observed_at_ns)))
+  const valid = typeof cycle.active === 'boolean'
+    && ['idle', 'starting', 'preparing', 'running', 'waiting', 'stopping', 'stopped', 'partial', 'failed', 'round_limit', 'drain_unconfirmed'].includes(cycle.state)
+    && (cycle.cycle_id === null || /^[a-f0-9]{32}$/.test(cycle.cycle_id))
+    && (cycle.period_seconds === null || Number.isSafeInteger(cycle.period_seconds) && cycle.period_seconds >= 5 && cycle.period_seconds <= 3600)
+    && Number.isSafeInteger(cycle.rounds_started) && cycle.rounds_started >= 0
+    && Number.isSafeInteger(cycle.rounds_completed) && cycle.rounds_completed >= 0 && cycle.rounds_completed <= cycle.rounds_started
+    && (cycle.failure_reason === null || typeof cycle.failure_reason === 'string')
+    && targetValid && lastValid
+    && (cycle.members === undefined || Array.isArray(cycle.members) && cycle.members.length === 2
+      && cycle.members.every(member => member.members === undefined && validMrMeshCycle(member)))
+  return valid
 }
 
 async function requestStatus(
