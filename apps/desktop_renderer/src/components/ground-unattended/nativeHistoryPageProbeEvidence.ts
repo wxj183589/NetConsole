@@ -19,6 +19,9 @@ function validOutcome(fact:{outcome:string;rtt_ms:number|null}){
   return fact.outcome==='REPLY'?typeof fact.rtt_ms==='number'&&Number.isFinite(fact.rtt_ms)&&fact.rtt_ms>=0&&fact.rtt_ms<=60_000:
     fact.outcome==='NO_REPLY'&&fact.rtt_ms===null
 }
+function validRawReceipt(value:unknown){
+  return typeof value==='string'&&/^[a-f0-9]{64}$/.test(value)
+}
 /** Only the exact already-loaded metadata page is eligible for plotting.
  * Reconcile every selected observation independently; do not use the other
  * probes returned in a complete QP run to extend the page or time scope. */
@@ -57,7 +60,7 @@ export async function verifyPageProbeChart(rows:PageProbe[],signal:AbortSignal):
           !bound||bound.deviceId!==device||bound.addressId!==address||bound.role!==selection.role||
           result.evidence!==native&&result.evidence!==peer||result.has_more!==false||result.next_cursor!==null||
           !Array.isArray(result.facts)||result.facts.length>3||new Set(result.facts.map(f=>f.probe_sequence)).size!==result.facts.length||
-          result.facts.some(f=>typeof f.probe_sequence!=='number'||![0,1,2].includes(f.probe_sequence)||!validOutcome(f)||
+          result.facts.some(f=>typeof f.probe_sequence!=='number'||![0,1,2].includes(f.probe_sequence)||!validOutcome(f)||!validRawReceipt(f.raw_receipt_sha256)||
             !historyReceiptUtc(f.received_at)||historyReceiptUtc(f.received_at)!<selection.from||historyReceiptUtc(f.received_at)!>=selection.before))throw Error('本页快速 Ping 原始完成证明不匹配')
         qp.set(key,result)
       }
