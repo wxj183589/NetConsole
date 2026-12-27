@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { flushPromises, shallowMount } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
+import { defineComponent, h } from 'vue'
 import RailHistoryV2View from './RailHistoryV2View.vue'
 import { clearSiteContext, setActiveSiteContext } from '../../stores/siteContext'
 import { apiRequest } from '../../api/client'
@@ -62,5 +63,37 @@ it('uses the real Ground archive adapter only for a selected address; rejects an
     expect(queries.every(q => !q.has('target_ip'))).toBe(true)
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('无匹配不代表离线')
+  } finally { wrapper.unmount() }
+})
+
+it('converts custom History V2 wall-clock selections through the local timezone before querying', async () => {
+  const localStart = '2026-12-28T09:15:00.000'
+  const localEnd = '2026-12-28T10:45:00.000'
+  const datePickerStub = defineComponent({
+    props: { modelValue: { type: Array, default: null }, valueFormat: { type: String, default: '' } },
+    emits: ['update:modelValue'],
+    setup(_props, { emit }) {
+      return () => h('button', { 'data-testid': 'choose-custom-range', onClick: () => emit('update:modelValue', [localStart, localEnd]) }, 'choose')
+    },
+  })
+  const wrapper = shallowMount(RailHistoryV2View, { global: { stubs: {
+    ElTabs: defineComponent({ setup(_props, { slots }) { return () => h('div', slots.default?.()) } }),
+    ElTabPane: defineComponent({ props: ['name'], setup(props, { slots }) { return () => props.name === 'ground' ? h('div', slots.default?.()) : null } }),
+    ElPopover: { template: '<div><slot name="reference"/><slot/></div>' },
+    V2QueryToolbar: false,
+    ElDatePicker: datePickerStub,
+  } } })
+  try {
+    await flushPromises()
+    ;(wrapper.vm as unknown as { timeRangeOpen: boolean }).timeRangeOpen = true
+    await flushPromises()
+    const picker = wrapper.findComponent(datePickerStub)
+    expect(picker.exists()).toBe(true)
+    expect(picker.props('valueFormat')).not.toContain('[Z]')
+    await wrapper.get('[data-testid="choose-custom-range"]').trigger('click')
+    await flushPromises()
+    const query = (wrapper.vm as unknown as { result: { query: { start_time: string; end_time: string } } }).result.query
+    expect(query.start_time).toBe(new Date(localStart).toISOString())
+    expect(query.end_time).toBe(new Date(localEnd).toISOString())
   } finally { wrapper.unmount() }
 })
