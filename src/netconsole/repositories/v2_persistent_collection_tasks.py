@@ -1539,7 +1539,9 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
             if device_id is not None and device != device_id or address_id is not None and (address, role) != (address_id, target_role):
                 continue
             items.append(dict(session_id=sid, task_id=tid, operation=op, state=persisted, device_id=device,
-                              address_id=address, role=role, admitted_at_ns=admitted, completed_at_ns=completed,
+                              address_id=address, role=role,
+                              admitted_at_ns=None if op == "QUICK_PING" else admitted,
+                              completed_at_ns=None if op == "QUICK_PING" else completed,
                               outcome=outcome, fact_count=facts, raw_receipt_sha256=None))
             failed_raw = (persisted, outcome) == ("FAILED", "FAILED") and (
                 op == "FIT_AP_OPTICAL" or op == "CONFIG_SNAPSHOT" and raw_file != receipt_file
@@ -1591,6 +1593,7 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
         evidence = qp_evidence.get(item["session_id"]) if item["operation"] == "QUICK_PING" else None
         item.update(first_probe_received_at=None, last_probe_received_at=None, quick_ping_fact_evidence=None)
         if item["operation"] == "QUICK_PING" and item["state"] == "COMPLETED":
+            item["fact_count"] = None
             item["quick_ping_fact_evidence"] = "UNAVAILABLE"
             if evidence is not None:
                 count, first, last, _probe_times = evidence
