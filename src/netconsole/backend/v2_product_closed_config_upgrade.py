@@ -148,7 +148,7 @@ def config_upgrade_needed(runtime, capability="CONFIG_SNAPSHOT_SCHEMA_V1") -> bo
                             optical=db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name='fit_ap_optical_current'").fetchone()
                         if heartbeat is not None and " ".join(heartbeat[0].split()) != " ".join(f._HEARTBEAT_CURRENT_DDL.split()):
                             raise ValueError("Heartbeat Current projection schema mismatch")
-                        if optical is None or " ".join(optical[0].split()) not in {
+                        if optical is not None and " ".join(optical[0].split()) not in {
                             " ".join(f._FIT_AP_OPTICAL_DDL.split()),
                             " ".join(f._FIT_AP_OPTICAL_CURRENT_V1_DDL.split()),
                         }:
