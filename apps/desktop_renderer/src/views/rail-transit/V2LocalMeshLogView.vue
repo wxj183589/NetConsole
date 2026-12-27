@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
-import { inspectLocalMeshLog, type LocalMeshInspection } from '../../api/v2LocalMeshLog'
+import { analyzeLocalMeshLog, inspectLocalMeshLog, type LocalMeshAnalysisResult, type LocalMeshInspection } from '../../api/v2LocalMeshLog'
+import { prepareLocalSaveDestination } from '../../composables/useUserSelectedExport'
+import { downloadBackendResource } from '../../platform/runtime'
 import { t } from '../../i18n/runtime'
 import { getRuntimeConfig } from '../../platform/runtime'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
@@ -11,14 +13,17 @@ const result = shallowRef<LocalMeshInspection>()
 const error = ref('')
 const busy = ref(false)
 const searchEnd = shallowRef<LocalMeshInspection['scan']>()
+const analysis = shallowRef<LocalMeshAnalysisResult>()
 let request: AbortController | undefined
 
-const scope = computed(() => {
+const scope = computed(readScope)
+
+function readScope() {
   const runtime = getRuntimeConfig()
   const binding = runtime.integerPersistentReadOnly
   return runtime.hostType === 'electron' && binding && siteContextState.value === 'ready'
     && activeSiteContext.value?.siteId === binding.siteId ? binding : undefined
-})
+}
 
 function cancelRead() {
   request?.abort()
@@ -31,6 +36,7 @@ function resetInspection() {
   result.value = undefined
   error.value = ''
   searchEnd.value = undefined
+  analysis.value = undefined
 }
 
 function selectFile(event: Event) {
@@ -72,6 +78,44 @@ async function inspect(previous?: LocalMeshInspection) {
       busy.value = false
     }
   }
+}
+
+async function analyze() {
+  const binding = scope.value
+  const selected = file.value
+  if (!binding || !selected || busy.value) return
+  resetInspection()
+  const own = request = new AbortController()
+  busy.value = true
+  error.value = ''
+  try {
+    const value = await analyzeLocalMeshLog(binding, selected, expected.value, own.signal)
+    if (request === own && !own.signal.aborted && scope.value === binding && file.value === selected) analysis.value = value
+  } catch (cause) {
+    if (request === own && !own.signal.aborted) error.value = cause instanceof Error ? cause.message : 'MESH 分析失败。'
+  } finally {
+    if (request === own) { request = undefined; busy.value = false }
+  }
+}
+
+async function saveAnalysis() {
+  const binding = scope.value
+  const value = analysis.value
+  if (!binding || !value || readScope() !== binding) return
+  const current = () => readScope() === binding && analysis.value === value
+  const destination = await prepareLocalSaveDestination({
+    suggestedName: 'mesh-analysis-' + value.report_id + '.json', extensions: ['json'],
+    filters: [{ name: 'JSON 文件', extensions: ['json'] }], addActiveSitePrefix: true,
+  })
+  if (!destination || !current()) return
+  const saved = await downloadBackendResource({
+    apiPath: '/api/v2/integer/local-mesh-log/inspect/reports/' + value.report_id,
+    query: { site_id: binding.siteId, requested_launch_id: binding.launchId },
+    suggestedName: destination.fileName,
+    ...(destination.mode === 'electron' ? { destinationPath: destination.path } : {}),
+    expectedSizeBytes: value.report_size, expectedSha256: value.report_sha256,
+  })
+  if (saved.status === 'failed' && current()) error.value = saved.error || '报告保存失败。'
 }
 
 function scanSummary(scan: LocalMeshInspection['scan']) {
@@ -121,6 +165,14 @@ onBeforeUnmount(resetInspection)
     </form>
     <p v-if="busy" role="status">{{ t('mesh_local.reading', '正在读取日志并计算摘要…') }}</p>
     <p v-if="error" role="alert">{{ error }}</p>
+    <button type="button" data-testid="mesh-full-analysis-button" :disabled="busy || !file || !scope" @click="analyze">完整分析</button>
+    <section v-if="analysis" aria-label="完整 MESH 分析" data-testid="mesh-full-analysis">
+      <h2>完整分析</h2>
+      <p>记录 {{ analysis.record_count }} · 事件 {{ analysis.event_count }} · 解析问题 {{ analysis.issue_count }}</p>
+      <p>原始 SHA-256 {{ analysis.source.raw_sha256 }}</p>
+      <pre>{{ JSON.stringify(analysis.summary, null, 2) }}</pre>
+      <button type="button" @click="saveAnalysis">保存 JSON 报告</button>
+    </section>
     <template v-if="result">
       <details>
         <summary>{{ result.preview_search === 'FOUND'

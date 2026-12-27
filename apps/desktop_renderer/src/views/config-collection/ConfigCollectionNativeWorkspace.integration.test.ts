@@ -2,11 +2,11 @@
 import { mount,flushPromises } from '@vue/test-utils'
 import { afterEach,expect,it,vi } from 'vitest'
 import { setActiveSiteContext,clearSiteContext,setSiteContextMode } from '../../stores/siteContext'
-const m=vi.hoisted(()=>({site:'8',launch:'a'.repeat(32),api:vi.fn(),request:vi.fn(),batch:vi.fn(),exportFile:vi.fn(),listeners:new Set<(status:{state:string})=>void>()}))
+const m=vi.hoisted(()=>({site:'8',launch:'a'.repeat(32),api:vi.fn(),request:vi.fn(),batch:vi.fn(),exportFile:vi.fn(),download:vi.fn(),listeners:new Set<(status:{state:string})=>void>()}))
 vi.mock('../../platform/runtime',()=>({
   getRuntimeConfig:()=>({hostType:'electron',integerPersistentReadOnly:{siteId:m.site,launchId:m.launch},v2RuntimeCollectionOperations:['config-snapshot'],v2ConfigBatch:true}),
   onPlatformRuntimeStatusChanged:(listener:(status:{state:string})=>void)=>{m.listeners.add(listener);return ()=>m.listeners.delete(listener)},
-  getPlatformAdapter:()=>({requestV2NativeCollection:m.request,startV2ConfigBatch:m.batch,exportV2ConfigSnapshot:m.exportFile}),
+  getPlatformAdapter:()=>({requestV2NativeCollection:m.request,startV2ConfigBatch:m.batch,exportV2ConfigSnapshot:m.exportFile,downloadBackendResource:m.download}),
 }))
 vi.mock('../../api/client',()=>({apiRequest:m.api}))
 vi.mock('./ConfigCollectionView.vue',()=>({default:{template:'<div data-testid="legacy-config">legacy</div>'}}))
@@ -189,10 +189,29 @@ it('selects a registered device backup address, runs ordinary native collection 
     await wrapper.findAll('button').find(b=>b.text()==='查看任务证据')!.trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="config-batch-task-evidence"]').exists()).toBe(true)
+    expect(m.download).not.toHaveBeenCalled()
+    m.download.mockResolvedValueOnce({status:'saved'})
+    await wrapper.findAll('button').filter(b=>b.text()==='保存 Raw')[1]!.trigger('click')
+    await flushPromises()
+    expect(m.download).toHaveBeenCalledExactlyOnceWith({
+      apiPath:'/api/v2/integer/tasks/history/17/raw',
+      query:{site_id:m.site,requested_launch_id:m.launch,session_id:'18',receipt_sha256:'c'.repeat(64)},
+      suggestedName:'NetConsole-V2-CONFIG_SNAPSHOT-17.raw',
+    })
+    expect(wrapper.text()).toContain('已核验并保存所选配置采集 Raw。')
+    let finishRaw!: (result: {status:string})=>void
+    m.download.mockImplementationOnce(()=>new Promise(resolve=>{finishRaw=resolve}))
+    await wrapper.findAll('button').filter(b=>b.text()==='保存 Raw')[1]!.trigger('click')
+    await flushPromises()
+    expect(m.download).toHaveBeenCalledTimes(2)
     displayedBatchId='e'.repeat(32)
     await wrapper.findAll('button').find(b=>b.text()==='刷新批次状态')!.trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="config-batch-task-evidence"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('已核验并保存所选配置采集 Raw。')
+    finishRaw({status:'saved'})
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('已核验并保存所选配置采集 Raw。')
     displayedBatchId=batchId
     terminalBatchState='raw_only'
     await wrapper.findAll('button').find(b=>b.text()==='刷新批次状态')!.trigger('click')

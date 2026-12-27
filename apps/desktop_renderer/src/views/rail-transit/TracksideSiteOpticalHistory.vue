@@ -101,7 +101,6 @@ async function loadAddresses(deviceId: string) {
   try {
     const found: Address[] = []
     let afterAddressId: IntegerWireId | undefined
-    let controllerId: string | null | undefined
     do {
       const detail = await getIntegerCatalogDevice(String(props.siteId), deviceId, {
         afterAddressId,
@@ -114,12 +113,6 @@ async function loadAddresses(deviceId: string) {
         || (detail.addresses.has_more && !cursorAdvances(afterAddressId, detail.addresses.next_cursor))) {
         throw new Error('FIT-AP 登记地址已变化')
       }
-      const nextControllerId = detail.controller_id === null ? null : tracksideDeviceId(detail.controller_id)
-      if ((detail.controller_id !== null && nextControllerId === null)
-        || (controllerId !== undefined && nextControllerId !== controllerId)) {
-        throw new Error('FIT-AP AC 关联已变化')
-      }
-      controllerId = nextControllerId
       found.push(...detail.addresses.items.filter((item): item is Address =>
         (item.role === 'PRIMARY' || item.role === 'BACKUP') && tracksideDeviceId(item.address_id) !== null
         && typeof item.address === 'string' && item.address.length > 0,
@@ -134,10 +127,6 @@ async function loadAddresses(deviceId: string) {
       if (!detail.addresses.has_more) break
     } while (true)
     if (request.signal.aborted || current !== generation) return
-    if (controllerId === null) {
-      error.value = '该 FIT-AP 尚未关联 AC。'
-      return
-    }
     addresses.value = found
     selectedAddressId.value = String(found.find(item => item.role === 'PRIMARY')?.address_id ?? found[0]?.address_id ?? '')
     if (!found.length) error.value = '该 FIT-AP 没有已登记的主管理或备用地址。'

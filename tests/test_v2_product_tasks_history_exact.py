@@ -115,6 +115,26 @@ def test_tasks_history_page_preserves_source_generation_identity(collection_raw_
     assert item["raw_receipt_sha256"] is None
 
 
+def test_closed_tasks_history_raw_replays_exact_committed_observation(collection_raw_pair, monkeypatch):
+    view, admission, raw, receipt = collection_raw_pair
+    app, token, launch = _open_closed_app(view, monkeypatch)
+    endpoint = f"/api/v2/integer/tasks/history/{admission.task_id}/raw"
+    scope = {"site_id": str(view.site_id), "requested_launch_id": launch,
+             "session_id": str(admission.session_id), "receipt_sha256": sha256(receipt.read_bytes()).hexdigest()}
+    headers = {"x-netconsole-session": token}
+    with app as opened, TestClient(opened) as client:
+        response = client.get(endpoint, params=scope, headers=headers)
+        assert response.status_code == 200, response.text
+        assert response.content == raw.read_bytes()
+        assert response.headers["cache-control"] == "no-store"
+        assert response.headers["x-netconsole-raw-receipt-sha256"] == scope["receipt_sha256"]
+        assert response.headers["x-netconsole-raw-payload-sha256"] == sha256(raw.read_bytes()).hexdigest()
+        assert client.get(endpoint, params=scope | {"session_id": str(admission.session_id + 1)}, headers=headers).status_code == 409
+        assert client.get(endpoint, params=scope | {"receipt_sha256": sha256(raw.read_bytes()).hexdigest()}, headers=headers).status_code == 409
+        assert client.get(endpoint, params=scope).status_code == 401
+    assert sha256(receipt.read_bytes()).hexdigest() == scope["receipt_sha256"]
+
+
 @pytest.mark.parametrize("damage", ["missing", "owner", "source", "generation"])
 def test_exact_tasks_summary_rejects_session_mismatch_without_writing(collection_raw_pair, monkeypatch, damage):
     view, admission, raw, receipt = collection_raw_pair
