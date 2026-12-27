@@ -135,6 +135,7 @@ function scope() {
   return {
     siteId: String(props.siteId), launchId: props.launchId,
     operation: props.operation, deviceId: String(props.deviceId), addressId: String(props.addressId),
+    ...(props.addressRole === 'PRIMARY' || props.addressRole === 'BACKUP' ? { role: props.addressRole } : {}),
   } as const
 }
 
@@ -156,6 +157,7 @@ async function load(next=false) {
       ||String(page.address_id??'')!==String(scope().addressId??'')||!Array.isArray(page.items)||page.items.length>20
       ||page.items.some(row=>row.operation!==scope().operation||String(row.site_id)!==scope().siteId
         ||String(row.device_id??'')!==String(scope().deviceId??'')||String(row.address_id??'')!==String(scope().addressId??'')
+        ||(scope().role!==undefined&&row.role!==scope().role)
         ||!idText(row.task_id)||!idText(row.observed_at_ns))) throw new Error('统一采集历史范围或证据不一致。')
     let previous=cursor?BigInt(cursor.observed_at_ns):0n
     let previousTask=cursor?BigInt(cursor.task_id):0n

@@ -786,7 +786,7 @@ def open_v2_persistent_catalog(
             request: Request, response: Response, site_id: str, requested_launch_id: str, operation: str,
             device_id: str | None = None, address_id: str | None = None, after_observed_at_ns: str = "0",
             before_observed_at_ns: str | None = None, limit: int = Query(default=100, ge=1, le=100),
-            collection_id: str | None = None,
+            collection_id: str | None = None, role: str | None = None,
             after_task_id: str | None = None,
         ) -> dict:
             response.headers.update(_NO_STORE)
@@ -797,7 +797,7 @@ def open_v2_persistent_catalog(
             keys = [key for key, _ in request.query_params.multi_items()]
             allowed = {
                 "site_id", "requested_launch_id", "operation", "device_id", "address_id",
-                "collection_id", "after_observed_at_ns", "before_observed_at_ns", "limit", "after_task_id",
+                "collection_id", "role", "after_observed_at_ns", "before_observed_at_ns", "limit", "after_task_id",
             }
             if len(keys) != len(set(keys)) or set(keys) - allowed:
                 raise HTTPException(400, "invalid collection History query", headers=_NO_STORE)
@@ -814,6 +814,8 @@ def open_v2_persistent_catalog(
                         raise ValueError
                     before = int(before_observed_at_ns)
                 device, address, collection = _optional_id(device_id), _optional_id(address_id), _optional_id(collection_id)
+                if role is not None and role not in {"PRIMARY", "BACKUP"}:
+                    raise ValueError
                 if operation == "SYSLOG" and (device is not None or address is not None):
                     raise ValueError
                 if operation != "SYSLOG" and (device is None or address is None):
@@ -826,7 +828,7 @@ def open_v2_persistent_catalog(
                     items = read_collection_history(
                         site, operation=operation, device_id=device, address_id=address,
                         after_observed_at_ns=after, before_observed_at_ns=before, limit=limit,
-                        include_lookahead=True,
+                        role=role, include_lookahead=True,
                         after_task_id=cursor_task, collection_id=collection,
                     )
                     validate_collection_history_tasks_binding(site, items)
@@ -842,6 +844,7 @@ def open_v2_persistent_catalog(
                     items = tuple(
                         item for item in live_finite_history(operation, device, address)
                         if item.observed_at_ns >= after and (before is None or item.observed_at_ns < before)
+                        and (role is None or item.role == role)
                     )
                 next_cursor = None
                 if len(items) > limit:

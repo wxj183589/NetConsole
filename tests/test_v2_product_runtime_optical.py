@@ -476,6 +476,12 @@ def test_runtime_optical_mounted_catalog_shared_scheduler_and_exact_task_evidenc
         history=client.get("/api/v2/integer/collection-history",params={**query,"operation":"FIT_AP_OPTICAL",
             "device_id":str(f.ap),"address_id":str(f.backup)},headers=headers)
         assert history.status_code==200 and str(history.json()["items"][0]["task_id"])==task_id
+        exact_role=client.get("/api/v2/integer/collection-history",params={**query,"operation":"FIT_AP_OPTICAL",
+            "device_id":str(f.ap),"address_id":str(f.backup),"role":"BACKUP"},headers=headers)
+        other_role=client.get("/api/v2/integer/collection-history",params={**query,"operation":"FIT_AP_OPTICAL",
+            "device_id":str(f.ap),"address_id":str(f.backup),"role":"PRIMARY"},headers=headers)
+        assert exact_role.status_code==200 and str(exact_role.json()["items"][0]["task_id"])==task_id
+        assert other_role.status_code==200 and other_role.json()["items"]==[]
         raw=client.get(f"/api/v2/integer/collection-history/{task_id}/raw",params=query,headers=headers)
         assert raw.status_code==200 and raw.content==f.payload
         from openpyxl import load_workbook

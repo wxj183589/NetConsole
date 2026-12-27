@@ -75,19 +75,19 @@ it('queries the formal History index and replays the linked Raw evidence', async
     items: [{
       task_id: '12', session_id: '13', site_id: props.siteId, operation: props.operation,
       source_id: '2', generation_id: '3', device_id: props.deviceId, address_id: props.addressId,
-      role: 'PRIMARY', observed_at_ns: '101', outcome: 'OBSERVED', fact_count: 1,
+      role: 'BACKUP', observed_at_ns: '101', outcome: 'OBSERVED', fact_count: 1,
       raw_receipt_sha256: 'a'.repeat(64), raw_file_id: 'b'.repeat(32), receipt_file_id: 'c'.repeat(32),
       raw_locator: 'fit_ap_optical/session-13/1.raw',
     }],
   })
   mockOpticalTaskStatus()
   mocks.getV2CollectionHistoryRawEvidence.mockResolvedValueOnce(new TextEncoder().encode('optical raw'))
-  const wrapper = mount(Panel, { props })
+  const wrapper = mount(Panel, { props: { ...props, addressRole: 'BACKUP' } })
   await wrapper.get('button').trigger('click')
   await flushPromises()
   expect(mocks.getV2CollectionHistory).toHaveBeenCalledWith({
     siteId: props.siteId, launchId: props.launchId, operation: props.operation,
-    deviceId: props.deviceId, addressId: props.addressId,
+    deviceId: props.deviceId, addressId: props.addressId, role: 'BACKUP',
   }, { limit: 20 })
   await wrapper.findAll('button').find(button => button.text() === '回放 Raw')!.trigger('click')
   await flushPromises()
@@ -156,7 +156,7 @@ it('opens MR Channel Busy History and replays its radio-bound Raw evidence', asy
   await flushPromises()
   expect(mocks.getV2CollectionHistory).toHaveBeenCalledWith({
     siteId: props.siteId, launchId: props.launchId, operation: 'MR_CHANNEL_BUSY',
-    deviceId: props.deviceId, addressId: props.addressId,
+    deviceId: props.deviceId, addressId: props.addressId, role: 'BACKUP',
   }, { limit: 20 })
   expect(wrapper.text()).toContain('MR Channel Busy')
   await wrapper.findAll('button').find(button => button.text() === '回放 Raw')!.trigger('click')
@@ -462,18 +462,18 @@ it('keeps non-replayable optical rows visible without reading another task', asy
     { ...base, task_id: '13', outcome: 'DRAIN_UNCONFIRMED', fact_count: null },
     { ...base, task_id: '14', outcome: 'FAILED', fact_count: null, raw_receipt_sha256: null, raw_locator: null },
     { ...base, task_id: '15', raw_locator: 'fit_ap_optical/session-14/1.raw' },
-    { ...base, task_id: '16', role: 'BACKUP' },
   ].map((row, index) => ({ ...row, observed_at_ns: String(101 + index) }))
   mocks.getV2CollectionHistory.mockResolvedValue({ ...page, items: rows })
   const wrapper = mount(Panel, { props: { ...props, addressRole: 'PRIMARY', autoLoad: true } })
   try {
     await flushPromises()
-    expect(wrapper.findAll('tbody tr')).toHaveLength(5)
+    expect(wrapper.findAll('tbody tr')).toHaveLength(4)
     expect(wrapper.findAll('tbody tr button')).toHaveLength(0)
     expect(wrapper.text()).toContain('CANCELLED')
     expect(wrapper.text()).toContain('DRAIN_UNCONFIRMED')
     expect(wrapper.text()).toContain('FAILED')
     expect(wrapper.text()).toContain('没有可核证的本机原始回显')
+    expect(mocks.getV2CollectionHistory).toHaveBeenCalledWith(expect.objectContaining({ role: 'PRIMARY' }), expect.anything())
     expect(mocks.getV2CollectionTaskStatus).not.toHaveBeenCalled()
     expect(mocks.getV2CollectionHistoryRawEvidence).not.toHaveBeenCalled()
     expect(mocks.getV2CollectionHistoryRaw).not.toHaveBeenCalled()

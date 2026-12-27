@@ -171,7 +171,7 @@ function decodeImportedResourcePage(page: V2ImportedResourceWirePage): V2Importe
 }
 
 export async function getV2CollectionHistory(
-  scope: { siteId: string; launchId: string; operation: V2CollectionHistoryOperation; deviceId?: string; addressId?: string },
+  scope: { siteId: string; launchId: string; operation: V2CollectionHistoryOperation; deviceId?: string; addressId?: string; role?: 'PRIMARY' | 'BACKUP' },
   options: { afterObservedAtNs?: string; afterTaskId?: string; beforeObservedAtNs?: string; limit?: number; signal?: AbortSignal } = {},
 ): Promise<V2CollectionHistoryPage> {
   const params = new URLSearchParams({
@@ -181,6 +181,7 @@ export async function getV2CollectionHistory(
   if (options.afterTaskId !== undefined) params.set('after_task_id', options.afterTaskId)
   if (scope.deviceId !== undefined) params.set('device_id', scope.deviceId)
   if (scope.addressId !== undefined) params.set('address_id', scope.addressId)
+  if (scope.role !== undefined) params.set('role', scope.role)
   if (options.beforeObservedAtNs !== undefined) params.set('before_observed_at_ns', options.beforeObservedAtNs)
   const page = await apiRequest<V2CollectionHistoryWirePage>(
     `/api/v2/integer/collection-history?${params}`,

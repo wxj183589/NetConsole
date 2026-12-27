@@ -11,6 +11,18 @@ const emptyPage = () => ({
 })
 
 describe('native collection History paging', () => {
+  it('forwards the exact AC/FIT-AP address role into collection History scope', async () => {
+    mocks.apiRequest.mockResolvedValue(emptyPage())
+    await getV2CollectionHistory({
+      siteId: '1', launchId: 'a'.repeat(32), operation: 'FIT_AP_OPTICAL',
+      deviceId: '4', addressId: '5', role: 'BACKUP',
+    })
+    const query = new URL(mocks.apiRequest.mock.calls.at(-1)![0], 'http://localhost').searchParams
+    expect(query.get('device_id')).toBe('4')
+    expect(query.get('address_id')).toBe('5')
+    expect(query.get('role')).toBe('BACKUP')
+  })
+
   it('forwards the selected exact role into imported Mesh History scope', async () => {
     mocks.apiRequest.mockResolvedValue({
       ...emptyPage(), evidence: 'MACHINE_RETURN_RECONCILED', next_cursor: null,
