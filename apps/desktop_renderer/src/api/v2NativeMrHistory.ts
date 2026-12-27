@@ -126,6 +126,26 @@ export interface NativeMrArchiveRawTarget {
   siteId:string;launchId:string;deviceId:string;addressId:string;role:'PRIMARY'|'BACKUP'
   operation:NativeMrArchiveOperation;taskId:string;sessionId:string;receiptSha256:string
 }
+export interface NativeMrChannelBusyResultTarget extends NativeMrArchiveRawTarget {
+  outcome:'OBSERVED'|'RAW_ONLY';factCount:number|null
+}
+export interface NativeMrChannelBusyObservation {
+  ordinal:number;radio:number;row_index:number;device_time:string;ctl_busy:number|null;tx_busy:number|null;rx_busy:number|null;ext_busy:number|null
+  ctl_channel:number;channel_band:string;bandwidth_mhz:number;record_interval_seconds:number
+}
+export interface NativeMrChannelBusyResult {
+  outcome:'OBSERVED'|'RAW_ONLY';fact_count:number|null;command:{observations:NativeMrChannelBusyObservation[]}
+}
+function validNativeMrChannelBusyObservation(row:NativeMrChannelBusyObservation,index:number):boolean {
+  return !!row&&row.ordinal===index+1&&Number.isSafeInteger(row.radio)&&row.radio>=1&&row.radio<=3&&
+    Number.isSafeInteger(row.row_index)&&row.row_index>=1&&row.row_index<=999&&
+    /^(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]$/.test(row.device_time)&&
+    [row.ctl_busy,row.tx_busy,row.rx_busy,row.ext_busy].every(value=>value===null||Number.isSafeInteger(value)&&value>=0&&value<=100)&&
+    Number.isSafeInteger(row.ctl_channel)&&row.ctl_channel>=1&&row.ctl_channel<=233&&
+    typeof row.channel_band==='string'&&row.channel_band.length>=1&&row.channel_band.length<=16&&
+    Number.isFinite(row.bandwidth_mhz)&&row.bandwidth_mhz>0&&row.bandwidth_mhz<=1000&&
+    Number.isSafeInteger(row.record_interval_seconds)&&row.record_interval_seconds>=1&&row.record_interval_seconds<=3600
+}
 function nativeMrArchiveRawPath(target:NativeMrArchiveRawTarget):string {
   if([target.siteId,target.deviceId,target.addressId,target.taskId,target.sessionId].some(value=>!validIntegerId(value))||
     !['PRIMARY','BACKUP'].includes(target.role)||!['MR_MESH_LINK','MR_MESH_SWITCH_HISTORY','MR_CHANNEL_BUSY'].includes(target.operation)||
@@ -135,6 +155,32 @@ function nativeMrArchiveRawPath(target:NativeMrArchiveRawTarget):string {
     address_id:target.addressId,role:target.role,session_id:target.sessionId,receipt_sha256:target.receiptSha256})
   const route=target.operation==='MR_MESH_LINK'?'mr-mesh':target.operation==='MR_CHANNEL_BUSY'?'mr-channel-busy':'mr-mesh-switch-history'
   return `/api/v2/integer/history-index/${route}/${target.taskId}/result/raw?${query}`
+}
+export async function getNativeMrChannelBusyResult(target:NativeMrChannelBusyResultTarget,signal:AbortSignal):Promise<NativeMrChannelBusyResult>{
+  if(target.operation!=='MR_CHANNEL_BUSY'||(target.outcome==='RAW_ONLY'?target.factCount!==null:
+    !Number.isSafeInteger(target.factCount)||target.factCount!<1||target.factCount!>256))
+    throw Error('MR Channel Busy 历史事实范围无效')
+  const rawPath=nativeMrArchiveRawPath(target)
+  const path=rawPath.replace('/result/raw?','/result?')
+  const result=await apiRequest<NativeMrChannelBusyResult & {site_id:string|number;launch_id:string;device_id:string|number;address_id:string|number;role:string;operation:string;evidence:string;command:{site_id:string|number;device_id:string|number;address_id:string|number;historical_role:string;task_id:string|number;session_id:string|number;source_id:string|number;generation_id:string|number;received_ns:string;terminal_at_ns:string;origin:string;observation_semantics:string;raw_sha256:string;raw_receipt_sha256:string;original_receipt_sha256:string;observations:NativeMrChannelBusyObservation[]}}>(path,{signal,coalesce:false})
+  signal.throwIfAborted()
+  const rawOnly=target.outcome==='RAW_ONLY',command=result?.command
+  if(!command||integerQuickPingIdText(result.site_id)!==target.siteId||result.launch_id!==target.launchId||
+    integerQuickPingIdText(result.device_id)!==target.deviceId||integerQuickPingIdText(result.address_id)!==target.addressId||
+    result.role!==target.role||result.operation!=='MR_CHANNEL_BUSY'||result.outcome!==target.outcome||result.fact_count!==target.factCount||
+    result.evidence!==(rawOnly?'NATIVE_LOCAL_SOURCE_TASKS_RAW_ONLY_RECONCILED':'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED')||
+    integerQuickPingIdText(command.site_id)!==target.siteId||integerQuickPingIdText(command.device_id)!==target.deviceId||
+    integerQuickPingIdText(command.address_id)!==target.addressId||command.historical_role!==target.role||
+    integerQuickPingIdText(command.task_id)!==target.taskId||integerQuickPingIdText(command.session_id)!==target.sessionId||
+    !integerQuickPingIdText(command.source_id)||!integerQuickPingIdText(command.generation_id)||syslogHistoryNs(command.received_ns)===null||
+    command.terminal_at_ns!==command.received_ns||
+    command.origin!=='NATIVE_CAPTURE'||command.observation_semantics!==(rawOnly?'RAW_ONLY_UNPARSED':'OBSERVATION_ONLY')||
+    !/^[a-f0-9]{64}$/.test(command.raw_sha256)||command.raw_receipt_sha256!==target.receiptSha256||command.original_receipt_sha256!==target.receiptSha256||
+    !Array.isArray(command.observations)||(rawOnly?command.observations.length!==0:
+      command.observations.length!==target.factCount||command.observations.some((row,index)=>!validNativeMrChannelBusyObservation(row,index))||
+      new Set(command.observations.map(row=>row.row_index)).size!==command.observations.length))
+    throw Error('MR Channel Busy 原始回显或事实证据不一致')
+  return result
 }
 export function nativeMrArchiveRawDownloadRequest(target:NativeMrArchiveRawTarget):BackendDownloadRequest {
   const url=new URL(nativeMrArchiveRawPath(target),'http://localhost')
