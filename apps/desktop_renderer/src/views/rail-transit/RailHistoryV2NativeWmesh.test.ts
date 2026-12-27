@@ -11,7 +11,7 @@ import MrReportedSwitchHistory from './MrReportedSwitchHistory.vue'
 import GroundNativeMrHistory from '../../components/ground-unattended/GroundNativeMrHistory.vue'
 import GroundNativeMrRssi from '../../components/ground-unattended/GroundNativeMrRssi.vue'
 import GroundNativeHistoryPlayback from '../../components/ground-unattended/GroundNativeHistoryPlayback.vue'
-import VehicleQualityHistoryReport from './VehicleQualityHistoryReport.vue'
+import NativeVehicleHistory from './NativeVehicleHistory.vue'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
 
 const binding = { siteId: '41', launchId: 'a'.repeat(32) }
@@ -163,19 +163,31 @@ it('connects mature Syslog replay and export to the V2 History tab under the ver
   } finally { wrapper.unmount() }
 })
 
-it('mounts the vehicle-quality History consumer only under the verified V2 site binding', async () => {
+it('mounts Native Vehicle History only under the verified V2 site and launch binding', async () => {
   runtime.binding = binding
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: '41', revision: binding.launchId })
-  api.mockResolvedValue({ site_id: 41, launch_id: binding.launchId, items: [], next_cursor: null, has_more: false })
+  api.mockImplementation(async path => {
+    if (path.startsWith('/api/v2/integer/catalog/rail-base-data?')) return {
+      site_id: '41', launch_id: binding.launchId, stations: [], segments: [], homes: [],
+      vehicles: [{ vehicle_id: '71', fleet_code: 'T-071', home_org_id: null, home_name: null }],
+      vehicle_assignments: [{ assignment_id: '81', vehicle_id: '71', fleet_code: 'T-071', device_id: '21',
+        device_name: 'MR-21', address_id: '23', address: '192.0.2.2', role: 'PRIMARY',
+        effective_from: '2026-12-22T00:00:00.000Z', effective_until: null }],
+      vehicle_assignment_schema_enabled: true, mr_addresses: [],
+    }
+    return { site_id: '41', launch_id: binding.launchId, vehicle_id: '71', assignment_id: '81', kind: 'QUICK_PING',
+      received_from: '2026-12-22T00:00:00.000Z', received_before: '2026-12-23T00:00:00.000Z',
+      items: [], has_more: false, next_cursor: null }
+  })
   const wrapper = shallowMount(RailHistoryV2View, {
     global: { stubs: { ElTabs: slots, ElTabPane: slots, V2QueryToolbar: false, GroundArchiveWmeshSwitches: false } },
   })
   try {
     await flushPromises()
-    ;(wrapper.vm as unknown as { nativeHistoryTab: string }).nativeHistoryTab = 'vehicle-quality'
+    ;(wrapper.vm as unknown as { nativeHistoryTab: string }).nativeHistoryTab = 'vehicle-history'
     await flushPromises()
-    expect(wrapper.findComponent(VehicleQualityHistoryReport).props('siteId')).toBe('41')
+    expect(wrapper.findComponent(NativeVehicleHistory).props()).toMatchObject({ siteId: '41', launchId: binding.launchId })
   } finally { wrapper.unmount() }
 })
 

@@ -94,6 +94,10 @@ def install_persistent_history_index_route(
         raise ValueError("History metadata reader does not match active Catalog scope")
 
     if runtime_admission is not None:
+        from netconsole.backend.v2_persistent_vehicle_history import install_persistent_vehicle_history_route
+        install_persistent_vehicle_history_route(
+            app, enrollment, launch_id, lease_active=lease_active, runtime_admission=runtime_admission,
+        )
         from netconsole.backend.v2_wmesh_event_export import install_wmesh_event_export
         install_wmesh_event_export(app,runtime_admission,lease_active=lease_active)
         from netconsole.backend.v2_ap_connection_history import install_ap_connection_history
