@@ -19,10 +19,14 @@ export interface FitApResourceCurrent {
   observed_at_ns: string | null
   evidence: string | null
   items: Record<string, unknown>[]
+  group_names: string[]
   total_count: number
+  filtered_total_count: number
   reported_states: { running:number; offline:number; other_known:number; unknown:number } | null
   next_cursor: string | null
 }
+
+export interface FitApResourceGroupFilter { groupName?: string; ungrouped?: boolean }
 
 function exactId(value: unknown): string {
   if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return String(value)
@@ -30,7 +34,7 @@ function exactId(value: unknown): string {
   throw new Error('AC FIT-AP 资源整数身份无效')
 }
 
-function scopeParams(scope: FitApResourceScope, cursor?: string): URLSearchParams {
+function scopeParams(scope: FitApResourceScope, cursor?: string, groupFilter?: FitApResourceGroupFilter): URLSearchParams {
   if (!/^[a-f0-9]{32}$/.test(scope.launchId)) throw new Error('AC FIT-AP 资源启动范围无效')
   const params = new URLSearchParams({
     site_id: exactId(scope.siteId), requested_launch_id: scope.launchId,
@@ -39,6 +43,12 @@ function scopeParams(scope: FitApResourceScope, cursor?: string): URLSearchParam
   if (cursor !== undefined) {
     parseCursor(cursor)
     params.set('cursor', cursor)
+  }
+  if (groupFilter?.groupName !== undefined) {
+    if (!groupFilter.groupName.trim() || groupFilter.ungrouped) throw new Error('AC FIT-AP 资源分组筛选无效')
+    params.set('group_name', groupFilter.groupName)
+  } else if (groupFilter?.ungrouped) {
+    params.set('ungrouped', 'true')
   }
   return params
 }
@@ -49,8 +59,8 @@ function parseCursor(cursor: string): { proof: string; offset: number } {
   return { proof: parsed[1], offset: Number(parsed[2]) }
 }
 
-export function fitApResourceCurrentPath(scope: FitApResourceScope, cursor?: string): string {
-  return `/api/v2/integer/catalog/ac-fit-ap-resources?${scopeParams(scope, cursor)}`
+export function fitApResourceCurrentPath(scope: FitApResourceScope, cursor?: string, groupFilter?: FitApResourceGroupFilter): string {
+  return `/api/v2/integer/catalog/ac-fit-ap-resources?${scopeParams(scope, cursor, groupFilter)}`
 }
 
 function validReportedStates(value: FitApResourceCurrent['reported_states'], total:number): boolean {
@@ -66,12 +76,16 @@ export function assertFitApResourceCurrent(scope: FitApResourceScope, value: Fit
     exactId(value?.site_id) !== exactId(scope.siteId) || value.launch_id !== scope.launchId
     || exactId(value.ac_id) !== exactId(scope.acId) || exactId(value.address_id) !== exactId(scope.addressId)
     || !['absent', 'observed'].includes(value.status) || !Array.isArray(value.items) || value.items.length > 1000
-    || !Number.isSafeInteger(value.total_count) || value.total_count < offset + value.items.length
-    || (value.next_cursor === null ? offset + value.items.length !== value.total_count
-      : typeof value.next_cursor !== 'string' || !value.items.length || offset + value.items.length >= value.total_count)
+    || !Array.isArray(value.group_names) || value.group_names.some(name => typeof name !== 'string' || !name.trim())
+    || new Set(value.group_names).size !== value.group_names.length
+    || !Number.isSafeInteger(value.total_count) || value.total_count < 0
+    || !Number.isSafeInteger(value.filtered_total_count) || value.filtered_total_count < offset + value.items.length
+    || value.filtered_total_count > value.total_count
+    || (value.next_cursor === null ? offset + value.items.length !== value.filtered_total_count
+      : typeof value.next_cursor !== 'string' || !value.items.length || offset + value.items.length >= value.filtered_total_count)
     || (value.status === 'observed' ? !validReportedStates(value.reported_states,value.total_count) : value.reported_states !== null)
     || (value.status === 'absent'
-      ? value.source_id !== null || value.generation_id !== null || value.observed_at_ns !== null || value.evidence !== null || value.items.length !== 0 || value.total_count !== 0 || value.next_cursor !== null || prior !== undefined
+      ? value.source_id !== null || value.generation_id !== null || value.observed_at_ns !== null || value.evidence !== null || value.items.length !== 0 || value.total_count !== 0 || value.filtered_total_count !== 0 || value.group_names.length !== 0 || value.next_cursor !== null || prior !== undefined
       : !exactId(value.source_id) || !exactId(value.generation_id)
         || typeof value.observed_at_ns !== 'string' || !/^[1-9][0-9]{0,18}$/.test(value.observed_at_ns) || BigInt(value.observed_at_ns) > 9223372036854775807n
         || typeof value.evidence !== 'string' || !/^[a-f0-9]{64}$/.test(value.evidence)
@@ -85,8 +99,8 @@ export function assertFitApResourceCurrent(scope: FitApResourceScope, value: Fit
   }
 }
 
-export async function getFitApResourceCurrent(scope: FitApResourceScope, signal?: AbortSignal, cursor?: string): Promise<FitApResourceCurrent> {
-  const value = await apiRequest<FitApResourceCurrent>(fitApResourceCurrentPath(scope, cursor), { signal, coalesce: false })
+export async function getFitApResourceCurrent(scope: FitApResourceScope, signal?: AbortSignal, cursor?: string, groupFilter?: FitApResourceGroupFilter): Promise<FitApResourceCurrent> {
+  const value = await apiRequest<FitApResourceCurrent>(fitApResourceCurrentPath(scope, cursor, groupFilter), { signal, coalesce: false })
   assertFitApResourceCurrent(scope, value, cursor)
   return value
 }

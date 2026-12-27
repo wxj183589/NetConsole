@@ -161,7 +161,8 @@ def install_persistent_fit_ap_resources_route(
     def ac_fit_ap_resources(
         request: Request, response: Response, site_id: str, requested_launch_id: str,
         ac_id: str, address_id: str, limit: int = Query(100, ge=1, le=1000),
-        cursor: str | None = Query(None, max_length=74),
+        cursor: str | None = Query(None, max_length=74), group_name: str | None = Query(None, max_length=200),
+        ungrouped: bool = False,
     ) -> dict:
         response.headers.update(_NO_STORE)
         if getattr(request.state, "desktop_session_authenticated", False) is not True:
@@ -169,8 +170,10 @@ def install_persistent_fit_ap_resources_route(
         if (site_id, requested_launch_id) != (str(site.site_id), launch_id):
             raise HTTPException(409, "persistent V2 AC resource scope changed", headers=_NO_STORE)
         keys = [key for key, _ in request.query_params.multi_items()]
-        if len(set(keys)) != len(keys) or set(keys) - {"site_id", "requested_launch_id", "ac_id", "address_id", "limit", "cursor"}:
+        if len(set(keys)) != len(keys) or set(keys) - {"site_id", "requested_launch_id", "ac_id", "address_id", "limit", "cursor", "group_name", "ungrouped"}:
             raise HTTPException(400, "invalid AC resource page scope", headers=_NO_STORE)
+        if (group_name is not None and (not group_name.strip() or ungrouped)):
+            raise HTTPException(400, "invalid AC resource group filter", headers=_NO_STORE)
         requested = None if cursor is None else re.fullmatch(r"([a-f0-9]{64}):([1-9][0-9]{0,8})", cursor)
         if cursor is not None and requested is None:
             raise HTTPException(400, "invalid AC resource cursor", headers=_NO_STORE)
@@ -178,7 +181,22 @@ def install_persistent_fit_ap_resources_route(
         # checks remain explicit because this route is also exposed in copies.
         ac, address = _id(ac_id), _id(address_id)
         current=exact_current(ac,address)
-        total = len(current["items"])
+        snapshot_items = current["items"]
+        group_names = sorted({
+            item["group_name"] for item in snapshot_items
+            if type(item.get("group_name")) is str and item["group_name"].strip()
+        })
+        if group_name is not None:
+            filtered_items = [item for item in snapshot_items if item.get("group_name") == group_name]
+        elif ungrouped:
+            filtered_items = [
+                item for item in snapshot_items
+                if type(item.get("group_name")) is not str or not item["group_name"].strip()
+            ]
+        else:
+            filtered_items = snapshot_items
+        total = len(snapshot_items)
+        filtered_total = len(filtered_items)
         offset = 0 if requested is None else int(requested[2])
         observation = None
         if current["status"] == "observed":
@@ -186,11 +204,12 @@ def install_persistent_fit_ap_resources_route(
             # array index in whatever replacement happened during pagination.
             observation = sha256(
                 f"{site.site_id}:{launch_id}:{ac}:{address}:{current['source_id']}:"
-                f"{current['generation_id']}:{current['observed_at_ns']}:{current['evidence']}".encode("ascii")
+                f"{current['generation_id']}:{current['observed_at_ns']}:{current['evidence']}:"
+                f"{group_name or ''}:{int(ungrouped)}".encode("utf-8")
             ).hexdigest()
-        if requested is not None and (requested[1] != observation or offset >= total):
+        if requested is not None and (requested[1] != observation or offset >= filtered_total):
             raise HTTPException(409, "AC resource observation changed", headers=_NO_STORE)
-        end = min(offset + limit, total)
+        end = min(offset + limit, filtered_total)
         return {
             "site_id": encode_id(site.site_id), "launch_id": launch_id,
             "ac_id": encode_id(ac), "address_id": encode_id(address),
@@ -198,9 +217,10 @@ def install_persistent_fit_ap_resources_route(
             "source_id": None if current.get("source_id") is None else encode_id(current["source_id"]),
             "generation_id": None if current.get("generation_id") is None else encode_id(current["generation_id"]),
             "observed_at_ns": None if current.get("observed_at_ns") is None else str(current["observed_at_ns"]),
-            "evidence": current.get("evidence"), "items": current["items"][offset:end],
-            "reported_states": _reported_states(current["items"]) if observation is not None else None,
-            "total_count": total, "next_cursor": f"{observation}:{end}" if end < total else None,
+            "evidence": current.get("evidence"), "items": filtered_items[offset:end],
+            "reported_states": _reported_states(snapshot_items) if observation is not None else None,
+            "group_names": group_names, "total_count": total, "filtered_total_count": filtered_total,
+            "next_cursor": f"{observation}:{end}" if end < filtered_total else None,
         }
 
     @app.get("/api/v2/integer/catalog/ac-fit-ap-resources/history-events")

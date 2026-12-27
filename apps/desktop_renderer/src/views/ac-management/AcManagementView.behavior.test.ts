@@ -473,7 +473,7 @@ describe('AC Management optical detail behavior', () => {
     mocks.stopAcResourceBatch.mockReset()
     mocks.getNativeAcResourceCurrent.mockReset().mockResolvedValue({
       site_id: '9007199254740993', launch_id: 'a'.repeat(32), ac_id: '9007199254740994', address_id: '1',
-      status: 'absent', source_id: null, generation_id: null, observed_at_ns: null, evidence: null, items: [], total_count: 0, reported_states:null, next_cursor: null,
+      status: 'absent', source_id: null, generation_id: null, observed_at_ns: null, evidence: null, items: [], group_names: [], total_count: 0, filtered_total_count: 0, reported_states:null, next_cursor: null,
     })
     mocks.getCollectionHistory.mockReset().mockResolvedValue({ items: [], next_cursor: null })
     mocks.getCollectionHistoryRaw.mockReset().mockResolvedValue(new Uint8Array())
@@ -665,7 +665,7 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
   mocks.getNativeAcResourceCurrent.mockReset().mockResolvedValue({
     ...wired, ac_id: ac.device_id, address_id: '99', status: 'absent',
     source_id: null, generation_id: null, observed_at_ns: null, evidence: null, items: [],
-    total_count: 0, reported_states:null, next_cursor: null,
+    group_names: [], total_count: 0, filtered_total_count: 0, reported_states:null, next_cursor: null,
   })
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId, display_name: 'TEST 局点' })
@@ -738,7 +738,7 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
         state_raw:'R/M',state_display:'运行(主)',online_time:'1:00:00',
         rid1_status:'Up',rid1_channel:'149',rid1_bandwidth:'40',rid1_usage:'27',rid1_tx_power:'17',rid1_clients:'0',
         rid2_status:'Down',rid2_channel:'36',rid2_bandwidth:'20',rid2_usage:'0',rid2_tx_power:'12',rid2_clients:'0',
-        rid3_status:'Up',rid3_channel:'52',rid3_bandwidth:'80',rid3_usage:'11',rid3_tx_power:'18',rid3_clients:'4' }], total_count: 1, reported_states:{running:1,offline:0,other_known:0,unknown:0}, next_cursor: null,
+        rid3_status:'Up',rid3_channel:'52',rid3_bandwidth:'80',rid3_usage:'11',rid3_tx_power:'18',rid3_clients:'4' }], group_names:['default'], total_count: 1, filtered_total_count: 1, reported_states:{running:1,offline:0,other_known:0,unknown:0}, next_cursor: null,
     }
     const resourceReadsBeforeCollect = mocks.getNativeAcResourceCurrent.mock.calls.length
     mocks.getNativeAcResourceCurrent.mockResolvedValueOnce(refreshedResourceCurrent)
@@ -753,6 +753,16 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
       expect.any(AbortSignal),
     )
     expect(wrapper.get('[data-testid="native-ac-resource-current"]').text()).toContain('最近完整 AC/FIT-AP 资源快照：1 条')
+    mocks.getNativeAcResourceCurrent.mockResolvedValueOnce(refreshedResourceCurrent)
+    await wrapper.get('select[aria-label="筛选 AC 报告 AP 分组"]').setValue('group:default')
+    await flushPromises()
+    expect(mocks.getNativeAcResourceCurrent).toHaveBeenLastCalledWith(
+      expect.objectContaining({ ...scope, acId: ac.device_id, addressId: 99 }), expect.any(AbortSignal), undefined, { groupName: 'default' },
+    )
+    expect(wrapper.get('[data-testid="native-ac-resource-current"]').text()).toContain('当前分组匹配 1 / 1 条')
+    mocks.getNativeAcResourceCurrent.mockResolvedValueOnce(refreshedResourceCurrent)
+    await wrapper.get('select[aria-label="筛选 AC 报告 AP 分组"]').setValue('')
+    await flushPromises()
     expect(wrapper.get('[data-testid="native-ac-resource-snapshot"]').text()).toContain('TEST AP')
     expect(wrapper.get('[data-testid="native-ac-resource-snapshot"]').text()).toContain('00:11:22:33:44:55')
     const observation=wrapper.get('[data-testid="native-ac-resource-snapshot"]')
@@ -1612,7 +1622,7 @@ it.each(['unchanged', 'address', 'return', 'new observation'] as const)('keeps A
   mocks.getNativeAcResourceCurrent.mockReset().mockImplementation(async (target: { addressId: number }) => ({
     ...wire, ac_id: ac.device_id, address_id: target.addressId, status: 'observed', source_id: 1,
     generation_id: 2, observed_at_ns: observedAt, evidence: observedAt === '100' ? 'a'.repeat(64) : 'b'.repeat(64),
-    items: [{ ap_name: 'Sample AP' }], total_count: 1, next_cursor: null,
+    items: [{ ap_name: 'Sample AP' }], group_names: ['default'], total_count: 1, filtered_total_count: 1, next_cursor: null,
   }))
   let finishDownload!: (value: { status: 'saved' }) => void
   mocks.download.mockReset().mockImplementationOnce(() => new Promise(resolve => { finishDownload = resolve }))

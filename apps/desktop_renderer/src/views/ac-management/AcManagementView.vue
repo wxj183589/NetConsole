@@ -31,7 +31,7 @@ import { activeSiteContext, siteContextMode, siteContextState } from '../../stor
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
 import { getFitApAcWebTarget, getFitApResourceCurrent, getFitApUnauthenticatedCurrent } from '../../api/v2FitApResources'
-import type { FitApAcWebSelection, FitApResourceCurrent, FitApUnauthenticatedPage } from '../../api/v2FitApResources'
+import type { FitApAcWebSelection, FitApResourceCurrent, FitApResourceGroupFilter, FitApUnauthenticatedPage } from '../../api/v2FitApResources'
 import AcFitApHistoryEvents from './AcFitApHistoryEvents.vue'
 import { getAcResourceBatch, stopAcResourceBatch } from '../../api/v2AcResourceBatch'
 import type { AcResourceBatchStatus } from '../../api/v2AcResourceBatch'
@@ -222,6 +222,12 @@ function openNativeApConnectionEvidence(): void {
   }
 }
 const nativeAcResourceCursors = ref<(string | undefined)[]>([undefined])
+const nativeAcResourceGroupSelection = ref('')
+const nativeAcResourceGroupFilter = computed<FitApResourceGroupFilter | undefined>(() => {
+  if (nativeAcResourceGroupSelection.value === 'ungrouped') return { ungrouped: true }
+  if (nativeAcResourceGroupSelection.value.startsWith('group:')) return { groupName: nativeAcResourceGroupSelection.value.slice(6) }
+  return undefined
+})
 const nativeAcResourceHistoryRevision = ref(0)
 const nativeAcResourceCurrent = ref<FitApResourceCurrent>()
 const nativeUnauthenticated=ref<FitApUnauthenticatedPage>()
@@ -1216,9 +1222,10 @@ async function readNativeAcResource(detail: InventoryDetail, cursors: (string | 
   try {
     const target = { ...scope, acId: detail.device.device_id, addressId: address.address_id }
     const cursor = cursors[cursors.length - 1]
+    const groupFilter = nativeAcResourceGroupFilter.value
     const result = cursor === undefined
-      ? await getFitApResourceCurrent(target, request.signal)
-      : await getFitApResourceCurrent(target, request.signal, cursor)
+      ? groupFilter ? await getFitApResourceCurrent(target, request.signal, undefined, groupFilter) : await getFitApResourceCurrent(target, request.signal)
+      : groupFilter ? await getFitApResourceCurrent(target, request.signal, cursor, groupFilter) : await getFitApResourceCurrent(target, request.signal, cursor)
     if (request !== nativeAcResourceRequest || request.signal.aborted || key !== nativeKey.value
       || nativeAcResourceAddressId.value !== String(address.address_id)) return
     nativeAcResourceCurrent.value = result
@@ -1232,10 +1239,18 @@ async function readNativeAcResource(detail: InventoryDetail, cursors: (string | 
     if (request === nativeAcResourceRequest) { nativeAcResourceRequest = undefined; nativeAcResourceBusy.value = false }
   }
 }
+function selectNativeAcResourceGroup(value: string): void {
+  if (nativeAcResourceGroupSelection.value === value) return
+  nativeAcResourceGroupSelection.value = value
+  nativeAcResourceCursors.value = [undefined]
+  const detail = nativeControllerDetail.value
+  if (detail) void readNativeAcResource(detail)
+}
 function selectNativeAcResourceAddress(addressId: string): void {
   const detail = nativeControllerDetail.value
   if (!detail || nativeAcBatchActive.value || nativeAcResourceCollectionBusy.value || !detail.addresses.items.some(item => String(item.address_id) === addressId)) return
   nativeAcResourceAddressId.value = addressId
+  nativeAcResourceGroupSelection.value = ''
   nativeApConnectionEvidenceTarget.value = undefined
   nativeAcResourceCursors.value = [undefined]
   nativeAcResourceCollectionError.value = ''
@@ -2149,12 +2164,22 @@ function formatBytes(value: number): string {
       <div v-if="nativeAcResourceCurrent || nativeAcResourceBusy" class="ac-info-details" data-testid="native-ac-resource-current">
         <span v-if="nativeAcResourceBusy">正在读取 AC 资源快照…</span>
         <template v-else-if="nativeAcResourceCurrent?.status === 'observed'">
-          <span v-if="nativeAcResourceCurrent.items.length === nativeAcResourceCurrent.total_count">
+          <span v-if="!nativeAcResourceGroupSelection && nativeAcResourceCurrent.items.length === nativeAcResourceCurrent.total_count">
             最近完整 AC/FIT-AP 资源快照：{{ nativeAcResourceCurrent.total_count }} 条 ·
           </span>
+          <span v-else-if="nativeAcResourceGroupSelection">当前分组匹配 {{ nativeAcResourceCurrent.filtered_total_count }} / {{ nativeAcResourceCurrent.total_count }} 条 · 本页 {{ nativeAcResourceCurrent.items.length }} 条 · 第 {{ nativeAcResourceCursors.length }} 页 · </span>
           <span v-else>当前 AC/FIT-AP 资源快照：本页 {{ nativeAcResourceCurrent.items.length }} / {{ nativeAcResourceCurrent.total_count }} 条 · 第 {{ nativeAcResourceCursors.length }} 页 · </span>
           {{ nativeObservationTime(nativeAcResourceCurrent.observed_at_ns || '') }}
           <span v-if="nativeAcResourceAddress"> · {{ nativeAcResourceAddress.role === 'PRIMARY' ? '主管理' : '备用' }} {{ nativeAcResourceAddress.address }}</span>
+          <label class="native-ac-group-filter">
+            AP 分组
+            <select :value="nativeAcResourceGroupSelection" :disabled="nativeAcResourceBusy || nativeAcResourceCollectionBusy"
+              aria-label="筛选 AC 报告 AP 分组" @change="selectNativeAcResourceGroup(($event.target as HTMLSelectElement).value)">
+              <option value="">全部分组</option>
+              <option value="ungrouped">未分组</option>
+              <option v-for="group in nativeAcResourceCurrent.group_names" :key="group" :value="'group:' + group">{{ group }}</option>
+            </select>
+          </label>
           <p v-if="nativeAcResourceCurrent.reported_states" data-testid="native-ac-reported-states">
             本次资源快照的 AC 报告状态（全部已保存记录，非本页）：运行 {{ nativeAcResourceCurrent.reported_states.running }} ·
             明确离线 {{ nativeAcResourceCurrent.reported_states.offline }} ·

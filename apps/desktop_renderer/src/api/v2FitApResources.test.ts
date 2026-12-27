@@ -27,17 +27,21 @@ describe('v2 AC FIT-AP resources', () => {
     expect(fitApResourceCurrentPath(scope)).toBe(
       '/api/v2/integer/catalog/ac-fit-ap-resources?site_id=41&requested_launch_id=' + 'a'.repeat(32) + '&ac_id=43&address_id=44&limit=1000',
     )
+    expect(fitApResourceCurrentPath(scope, undefined, { groupName: 'Line A / East' })).toContain('&group_name=Line+A+%2F+East')
+    expect(fitApResourceCurrentPath(scope, undefined, { ungrouped: true })).toContain('&ungrouped=true')
+    expect(() => fitApResourceCurrentPath(scope, undefined, { groupName: ' ', ungrouped: true })).toThrow()
   })
 
   it('accepts an observed snapshot and rejects invented absent metadata', () => {
     expect(() => assertFitApResourceCurrent(scope, {
       site_id: 41, launch_id: scope.launchId, ac_id: 43, address_id: 44,
       status: 'observed', source_id: '45', generation_id: '46', observed_at_ns: '47', evidence: 'b'.repeat(64),
-      items: [{ ap_name: 'AP-01' }], total_count: 1, reported_states:{running:0,offline:0,other_known:0,unknown:1}, next_cursor: null,
+      items: [{ ap_name: 'AP-01' }], group_names: ['default'], total_count: 1, filtered_total_count: 1,
+      reported_states:{running:0,offline:0,other_known:0,unknown:1}, next_cursor: null,
     })).not.toThrow()
     expect(() => assertFitApResourceCurrent(scope, {
       site_id: 41, launch_id: scope.launchId, ac_id: 43, address_id: 44,
-      status: 'absent', source_id: '45', generation_id: null, observed_at_ns: null, evidence: null, items: [], total_count: 0, reported_states:null, next_cursor: null,
+      status: 'absent', source_id: '45', generation_id: null, observed_at_ns: null, evidence: null, items: [], group_names: [], total_count: 0, filtered_total_count: 0, reported_states:null, next_cursor: null,
     })).toThrow()
   })
 })
@@ -47,7 +51,8 @@ it('enforces honest totals, exact cursor continuity and refuses silent truncatio
   const first = {
     site_id: 41, launch_id: scope.launchId, ac_id: 43, address_id: 44,
     status: 'observed' as const, source_id: '45', generation_id: '46', observed_at_ns: '47', evidence: 'b'.repeat(64),
-    items: [{ ap_name: 'AP-01' }], total_count: 3, reported_states:{running:1,offline:1,other_known:0,unknown:1}, next_cursor: `${proof}:1`,
+    items: [{ ap_name: 'AP-01' }], group_names: ['default'], total_count: 3, filtered_total_count: 3,
+    reported_states:{running:1,offline:1,other_known:0,unknown:1}, next_cursor: `${proof}:1`,
   }
   expect(() => assertFitApResourceCurrent(scope, first)).not.toThrow()
   expect(() => assertFitApResourceCurrent(scope, {...first,reported_states:null})).toThrow()
