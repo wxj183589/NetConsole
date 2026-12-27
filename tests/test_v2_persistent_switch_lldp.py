@@ -240,6 +240,7 @@ def test_native_switch_capture_then_current_projection(native_switch, monkeypatc
         assert switch.publish_native_switch_lldp(witness) == published
         observed = read_switch_lldp_current(view, **query)
         assert observed["status"] == "observed" and observed["observed_at_ns"] == "101"
+        assert observed["evidence"] == witness.receipt_sha256
         assert len(observed["items"]) == published
     with pytest.raises(ValueError):
         capture()

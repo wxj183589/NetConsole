@@ -191,7 +191,7 @@ def read_switch_lldp_current(
                 raise ValueError("Switch LLDP current lease ended")
             if cursor is not None:
                 raise SwitchLldpPageChanged
-            return {"status": "absent", "observed_at_ns": None, "next_cursor": None, "items": [],
+            return {"status": "absent", "observed_at_ns": None, "evidence": None, "next_cursor": None, "items": [],
                         "association_basis": _ASSOCIATION_BASIS, "neighbor_associations": []}
         digest, raw_json = row[5:]
         if re.fullmatch("[a-f0-9]{64}", digest) is None or len(raw_json.encode()) > 1024 * 1024:
@@ -215,7 +215,7 @@ def read_switch_lldp_current(
         if not site.active():
             raise ValueError("Switch LLDP current lease ended")
         return {
-            "status": "observed", "observed_at_ns": str(require_id(row[4])),
+            "status": "observed", "observed_at_ns": str(require_id(row[4])), "evidence": digest,
             "next_cursor": f"{digest}:{end}" if end < len(rows) else None, "items": page,
             "association_basis": _ASSOCIATION_BASIS, "neighbor_associations": association,
         }

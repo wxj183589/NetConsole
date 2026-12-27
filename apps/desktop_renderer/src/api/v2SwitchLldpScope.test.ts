@@ -47,7 +47,7 @@ describe('switch LLDP exact collection wire contract', () => {
 
 it('validates independent current Static association projection beside unchanged reported LLDP rows', () => {
   const page: SwitchLldpPage = {
-    ...identity, status: 'observed', observed_at_ns: '100', next_cursor: null,
+    ...identity, status: 'observed', observed_at_ns: '100', evidence: 'a'.repeat(64), next_cursor: null,
     items: [{ local_interface: 'GE1', neighbor_ip: '192.0.2.10', neighbor_sysname: 'reported name' }, { local_interface: 'GE2' }],
     association_basis: 'CURRENT_STATIC_MANAGEMENT_ADDRESS',
     neighbor_associations: [
@@ -57,11 +57,13 @@ it('validates independent current Static association projection beside unchanged
   }
   expect(() => assertSwitchLldpPage(scope, page)).not.toThrow()
   expect(page.items[0].neighbor_sysname).toBe('reported name')
-  const absent: SwitchLldpPage = { ...identity, status: 'absent', observed_at_ns: null, next_cursor: null, items: [],
+  const absent: SwitchLldpPage = { ...identity, status: 'absent', observed_at_ns: null, evidence: null, next_cursor: null, items: [],
     association_basis: 'CURRENT_STATIC_MANAGEMENT_ADDRESS', neighbor_associations: [] }
   expect(() => assertSwitchLldpPage(scope, absent)).not.toThrow()
   expect(() => assertSwitchLldpPage(scope, { ...page, neighbor_associations: [] })).toThrow()
   expect(() => assertSwitchLldpPage(scope, { ...page, association_basis: undefined })).toThrow()
+  expect(() => assertSwitchLldpPage(scope, { ...page, evidence: null })).toThrow()
+  expect(() => assertSwitchLldpPage(scope, { ...page, evidence: 'invalid' })).toThrow()
   for (const association of [
     { state: 'MAPPED', device_id: 9007199254740999, address_id: 2, role: 'PRIMARY' },
     { state: 'AMBIGUOUS', device_id: 1, address_id: null, role: null },
