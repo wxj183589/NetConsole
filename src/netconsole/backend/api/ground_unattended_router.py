@@ -221,6 +221,8 @@ def get_vehicle_quality_report(
     mr_id: str = "",
     mr_role: str = "",
     section_id: str = "",
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=100, ge=1, le=200),
 ) -> dict:
     filters = {
         key: value for key, value in {
@@ -231,7 +233,7 @@ def get_vehicle_quality_report(
     }
     return _call(lambda: _service(request).vehicle_quality_report(
         _site_id(request), start=start, end=end, grain=grain, time_zone=time_zone,
-        filters=filters,
+        filters=filters, page=page, page_size=page_size,
     ))
 
 

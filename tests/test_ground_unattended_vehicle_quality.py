@@ -3,6 +3,8 @@ import io
 import json
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from netconsole.repositories.ground_probe_facts import (
     VEHICLE_QUALITY_GROUP_BY,
     GroundProbeFactsRepository,
@@ -69,6 +71,7 @@ def test_vehicle_quality_keeps_mr_identity_and_location_evidence(tmp_path):
         "unlocated_probes": 1,
         "has_unlocated": True,
     }
+    assert (report["page"], report["page_size"], report["total_rows"], report["has_more"]) == (1, 100, 3, False)
     assert {(row["target_ip"], row["mr_role"]) for row in report["rows"]} == {
         ("192.0.2.1", "CT"), ("192.0.2.2", "CW"),
     }
@@ -80,3 +83,16 @@ def test_vehicle_quality_keeps_mr_identity_and_location_evidence(tmp_path):
     assert unknown["section_id"] == ""
     assert unknown["probe_total"] == 1
     assert unknown["loss"] == 0
+    next_page = store.vehicle_quality_report(
+        start=START.isoformat(), end=(START + timedelta(minutes=1)).isoformat(), page=2, page_size=1,
+    )
+    assert (next_page["page"], next_page["page_size"], next_page["total_rows"], next_page["has_more"]) == (2, 1, 3, True)
+    assert len(next_page["rows"]) == 1
+
+
+def test_vehicle_quality_rejects_invalid_page_bounds(tmp_path):
+    store = GroundProbeFactsRepository(tmp_path / "facts.sqlite", site_id="test")
+    with pytest.raises(ValueError, match="vehicle quality page"):
+        store.vehicle_quality_report(
+            start=START.isoformat(), end=(START + timedelta(minutes=1)).isoformat(), page=0,
+        )

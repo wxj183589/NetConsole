@@ -498,12 +498,14 @@ class GroundUnattendedApplicationService:
         except ValueError as exc:
             raise GroundUnattendedError("GROUND_PROBE_REPORT_INVALID", str(exc), status_code=422) from exc
 
-    def vehicle_quality_report(self, site_id: str, **query) -> dict:
+    def vehicle_quality_report(
+        self, site_id: str, *, page: int = 1, page_size: int = 100, **query,
+    ) -> dict:
         self._require_site(site_id)
         try:
             return GroundProbeFactsRepository.alongside(
                 self.repository.db_path, site_id,
-            ).vehicle_quality_report(**query)
+            ).vehicle_quality_report(page=page, page_size=page_size, **query)
         except ValueError as exc:
             raise GroundUnattendedError("GROUND_VEHICLE_QUALITY_INVALID", str(exc), status_code=422) from exc
 

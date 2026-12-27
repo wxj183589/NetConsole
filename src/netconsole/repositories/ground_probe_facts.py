@@ -305,7 +305,7 @@ class GroundProbeFactsRepository:
 
     def vehicle_quality_report(
         self, *, start: str, end: str, filters: dict[str, str] | None = None,
-        grain: str = "total", time_zone: str = "UTC",
+        grain: str = "total", time_zone: str = "UTC", page: int = 1, page_size: int = 100,
     ) -> dict:
         """Return traceable vehicle/MR probe facts without inventing a verdict.
 
@@ -314,6 +314,8 @@ class GroundProbeFactsRepository:
         at the probe timestamp.  The underlying ``report`` remains the single
         aggregation path and its metrics are evidence, not a health conclusion.
         """
+        if page < 1 or not 1 <= page_size <= 200:
+            raise ValueError("vehicle quality page must be positive and page size must be between 1 and 200")
         result = self.report(
             start=start,
             end=end,
@@ -322,6 +324,13 @@ class GroundProbeFactsRepository:
             grain=grain,
             time_zone=time_zone,
         )
+        rows = result["rows"]
+        offset = (page - 1) * page_size
+        result["rows"] = rows[offset:offset + page_size]
+        result["page"] = page
+        result["page_size"] = page_size
+        result["total_rows"] = len(rows)
+        result["has_more"] = offset + len(result["rows"]) < len(rows)
         total = result["totals"]["probe_total"]
         unlocated = result["unlocated_probes"]
         result["schema"] = "ground_vehicle_quality_v2"
