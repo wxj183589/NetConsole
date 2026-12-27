@@ -17,7 +17,7 @@ import {
   startIntegerQuickPingBatch, getIntegerQuickPingBatchStatus, stopIntegerQuickPingBatch, getIntegerQuickPingBatchHistory,
   type IntegerQuickPingBatch, type IntegerQuickPingBatchItem,
 } from '../../api/v2IntegerCatalog'
-import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { downloadBackendResource, getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 
 const props = defineProps<{ trains: GroundTrain[]; active: boolean; mrId?: string; nativeOnly?: boolean; nativeStartBlocked?: boolean }>()
@@ -40,6 +40,8 @@ const nativeDevice = ref<IntegerCatalogDeviceDetail>()
 const nativeDeviceId = ref('')
 const nativeAddressId = ref('')
 const nativeFacts = ref<IntegerQuickPingFact[]>([])
+const nativeRawSaving = ref<number | null>(null)
+const nativeRawNotice = ref('')
 const nativeState = ref('未开始')
 const nativeError = ref('')
 const nativeLoading = ref(false)
@@ -157,6 +159,7 @@ function resetNative(message = ''): void {
   nativeDeviceId.value = ''
   nativeAddressId.value = ''
   nativeFacts.value = []; nativeHistoryState.value = 'idle'; nativeCompletionWitness.value = undefined
+  nativeRawNotice.value = ''; nativeRawSaving.value = null
   nativeTaskId.value = ''
   nativeSessionId.value = ''
   nativeHistoryRange.value = []
@@ -484,6 +487,44 @@ async function readNativeHistory(taskId: string, sessionId: string, parentSignal
   }
 }
 
+async function saveNativeRaw(fact: IntegerQuickPingFact): Promise<void> {
+  const scope = nativeScope.value
+  const taskId = nativeTaskId.value
+  const sessionId = nativeSessionId.value
+  const sequence = Number(fact?.probe_sequence)
+  const digest = fact?.raw_receipt_sha256
+  const selected = nativeFacts.value.find(item => Number(item.probe_sequence) === sequence
+    && item.raw_receipt_sha256 === digest)
+  if (!scope || !exactNativeScope(scope) || nativeHistoryState.value !== 'verified'
+    || nativeLoading.value || nativeRawSaving.value !== null
+    || !/^[1-9][0-9]{0,18}$/.test(taskId) || BigInt(taskId) > 9223372036854775807n
+    || !/^[1-9][0-9]{0,18}$/.test(sessionId) || BigInt(sessionId) > 9223372036854775807n
+    || !Number.isInteger(sequence) || sequence < 0 || sequence > 2
+    || typeof digest !== 'string' || !/^[a-f0-9]{64}$/i.test(digest) || !selected) return
+  const generation = nativeGeneration
+  const current = () => generation === nativeGeneration
+    && getRuntimeConfig().integerPersistentReadOnly?.siteId === scope.siteId
+    && getRuntimeConfig().integerPersistentReadOnly?.launchId === scope.launchId
+    && nativeTaskId.value === taskId && nativeSessionId.value === sessionId
+    && nativeFacts.value.some(item => Number(item.probe_sequence) === sequence
+      && item.raw_receipt_sha256 === digest)
+  nativeRawSaving.value = sequence; nativeRawNotice.value = ''
+  try {
+    const result = await downloadBackendResource({
+      apiPath: `/api/v2/integer/quick-ping/history/${taskId}/raw`,
+      query: { site_id: scope.siteId, launch_id: scope.launchId, session_id: sessionId,
+        probe_sequence: String(sequence), receipt_sha256: digest },
+      suggestedName: `NetConsole-V2-Quick-Ping-${taskId}-probe-${sequence + 1}.raw`,
+    })
+    if (current()) nativeRawNotice.value = result.status === 'saved' ? '已校验并保存所选探测 Raw'
+      : result.status === 'cancelled' ? '已取消保存探测 Raw'
+        : result.status === 'started' ? '已开始保存探测 Raw' : result.error || '探测 Raw 保存未确认'
+  } catch {
+    if (current()) nativeRawNotice.value = '探测 Raw 保存未确认，可重新选择该记录重试'
+  } finally {
+    if (current() && nativeRawSaving.value === sequence) nativeRawSaving.value = null
+  }
+}
 async function readRuntimeAdmittedTarget(scope: { siteId: string; launchId: string }, signal: AbortSignal,
   expected?: IntegerQuickPingApprovedTarget): Promise<IntegerQuickPingApprovedTarget> {
   const target = await getIntegerQuickPingApprovedTarget(scope.siteId, scope.launchId, signal)
@@ -1319,14 +1360,16 @@ onBeforeUnmount(() => {
       <QuickPingChart v-if="nativeProbeChart" :rows="nativeProbeChart.rows" :interval-ms="0" :active="active" :start="nativeProbeChart.start" :end="nativeProbeChart.end" discrete-samples />
       <p v-else-if="nativeHistoryState === 'verified' && nativeFacts.length" class="muted">仅显示本范围已确认事实；未构成完整可区分的三点，不绘制推测曲线。</p>
       <table v-if="nativeFacts.length" data-testid="native-quick-ping-facts">
-        <thead><tr><th>探测次数</th><th>接收时间</th><th>结果</th><th>RTT (ms)</th></tr></thead>
+        <thead><tr><th>探测次数</th><th>接收时间</th><th>结果</th><th>RTT (ms)</th><th>Raw</th></tr></thead>
         <tbody><tr v-for="fact in nativeFacts" :key="String(fact.probe_sequence)">
           <td>第 {{ Number(fact.probe_sequence) + 1 }} 次</td><td>{{ fact.received_at }}</td>
           <td>{{ nativeOutcomeLabel(fact.outcome) }}</td><td>{{ fact.rtt_ms ?? '—' }}</td>
+          <td><el-button v-if="fact.raw_receipt_sha256" text :disabled="nativeLoading || nativeRawSaving !== null" :loading="nativeRawSaving === fact.probe_sequence" :data-testid="`native-quick-ping-raw-${fact.probe_sequence}`" @click="saveNativeRaw(fact)">保存</el-button><span v-else>无可核证 Raw</span></td>
         </tr></tbody>
       </table>
-      <p v-else-if="nativeHistoryState === 'verified'" class="empty">当前时间范围没有已保存探测事实。</p>
-      <p v-else class="empty">当前历史事实尚未确认；不据此判定丢包或空记录。</p>
+      <p v-if="nativeRawNotice" role="status" data-testid="native-quick-ping-raw-status">{{ nativeRawNotice }}</p>
+      <p v-if="!nativeFacts.length && nativeHistoryState === 'verified'" class="empty">当前时间范围没有已保存探测事实。</p>
+      <p v-else-if="!nativeFacts.length" class="empty">当前历史事实尚未确认；不据此判定丢包或空记录。</p>
     </div>
     <p v-else class="empty">开始后显示检测曲线；当前局点不可用时不会启动检测。</p>
   </section>
