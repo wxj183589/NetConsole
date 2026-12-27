@@ -701,29 +701,15 @@ def confirm_collection_drain(site: _ReadOnlySite, admission: CollectionAdmission
 
 
 _COLLECTION_TASK_STATUS_SELECT = (
-    "SELECT ca.task_id,ca.session_id,ca.operation,t.state,ca.outcome,ca.fact_count,ca.completed_at_ns,ca.raw_receipt_sha256 "
-    "FROM collection_admissions AS ca JOIN tasks AS t USING(task_id)"
+    "SELECT ca.task_id,ca.session_id,ca.operation,t.state,ca.outcome,ca.fact_count,ca.completed_at_ns,"
+    "ca.raw_receipt_sha256,ca.raw_file_id,ca.receipt_file_id,ca.raw_locator,ca.source_id,ca.generation_id,"
+    "t.task_id,s.task_id,s.source_id,s.generation_id "
+    "FROM collection_admissions AS ca LEFT JOIN tasks AS t ON t.task_id=ca.task_id "
+    "LEFT JOIN sessions AS s ON s.session_id=ca.session_id"
 )
 
 
-def read_collection_task(site: _ReadOnlySite, task_id: int) -> CollectionTaskStatus | None:
-    _require_collection_read_domains(site, "tasks")
-    task_id = _positive(task_id, "task_id")
-    with site.transaction_guard(), closing(site._open("tasks")) as db:
-        db.execute("BEGIN")
-        _verify_collection_schema(db, "tasks")
-        row = db.execute(
-            """SELECT ca.task_id,ca.session_id,ca.operation,t.state,ca.outcome,ca.fact_count,ca.completed_at_ns,
-                      ca.raw_receipt_sha256,ca.raw_file_id,ca.receipt_file_id,ca.raw_locator,ca.source_id,ca.generation_id,
-                      t.task_id,s.task_id,s.source_id,s.generation_id
-               FROM collection_admissions AS ca LEFT JOIN tasks AS t ON t.task_id=ca.task_id
-               LEFT JOIN sessions AS s ON s.session_id=ca.session_id WHERE ca.task_id=?""",
-            (task_id,),
-        ).fetchone()
-    if not site.active():
-        raise ValueError("persistent collection Tasks lease ended during query")
-    if row is None:
-        return None
+def _collection_task_status(row) -> CollectionTaskStatus:
     if row[13:] != (row[0], row[0], row[11], row[12]):
         raise ValueError("persisted task session ownership differs")
     state, outcome, completed = row[3], row[4], row[6]
@@ -750,6 +736,23 @@ def read_collection_task(site: _ReadOnlySite, task_id: int) -> CollectionTaskSta
     return CollectionTaskStatus(*row[:8])
 
 
+def read_collection_task(site: _ReadOnlySite, task_id: int) -> CollectionTaskStatus | None:
+    _require_collection_read_domains(site, "tasks")
+    task_id = _positive(task_id, "task_id")
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
+        db.execute("BEGIN")
+        _verify_collection_schema(db, "tasks")
+        row = db.execute(
+            _COLLECTION_TASK_STATUS_SELECT + " WHERE ca.task_id=?",
+            (task_id,),
+        ).fetchone()
+    if not site.active():
+        raise ValueError("persistent collection Tasks lease ended during query")
+    if row is None:
+        return None
+    return _collection_task_status(row)
+
+
 def read_collection_tasks(site: _ReadOnlySite, task_ids: tuple[int,...] | list[int]) -> dict[int,CollectionTaskStatus]:
     """One bounded, exact-ID Tasks snapshot; no implicit history scan/cache.
 
@@ -772,7 +775,7 @@ def read_collection_tasks(site: _ReadOnlySite, task_ids: tuple[int,...] | list[i
         rows=db.execute(_COLLECTION_TASK_STATUS_SELECT+f" WHERE ca.task_id IN ({placeholders})",ids).fetchall()
     if not site.active():
         raise ValueError("persistent collection Tasks lease ended during query")
-    result={row[0]:CollectionTaskStatus(*row) for row in rows}
+    result = {row[0]: _collection_task_status(row) for row in rows}
     if len(result)!=len(rows) or not set(result)<=set(ids):
         raise ValueError("collection Tasks snapshot differs from exact identity set")
     return result
