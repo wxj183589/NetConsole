@@ -88,6 +88,12 @@ function clearBatchTask(){
 watch(group,()=>{
   const bound=batchTaskBinding
   if(bound&&(!scopeSame(bound.scope)||!exactBatchTaskRow(bound.item,bound.batchId)))clearBatchTask()
+  if(batchRawSaving.value){
+    const row=group.value?.items.find(item=>item.task_id===batchRawSaving.value)
+    if(!group.value?.batch_id||!row||!row.raw_receipt_sha256||!context()||!exactBatchTaskRow(row,group.value.batch_id)){
+      batchRawRevision++;batchRawSaving.value='';batchRawNotice.value=''
+    }
+  }
 },{flush:'sync',deep:true})
 const groupStatusVerified=ref(false)
 const groupStatusError=ref('')
@@ -130,6 +136,7 @@ function removeGroupTarget(index:number){
 }
 function resetGroup(){
   groupSubmissionGeneration++
+  batchRawRevision++;batchRawSaving.value='';batchRawNotice.value=''
   clearBatchTask()
   groupRequest?.abort();batchTaskRequest?.abort();cancelGroupPreview();clearTimeout(groupTimer);groupSelection.value=[];groupTargets.value=[];group.value=undefined;groupPending.value=false;groupStatusVerified.value=false;groupStatusError.value='';batchTaskEvidence.value=undefined;batchTaskError.value=''
 }
@@ -150,7 +157,32 @@ async function refreshGroup(expected?:string,stop=false){
   }catch{if(scopeSame(scope)&&!call.signal.aborted)groupStatusError.value='配置批次状态未确认；请刷新核验，不重复提交'}
 }
 function exactBatchTaskRow(item:ConfigBatchItem,batchId:string){
-  return group.value?.batch_id===batchId&&group.value.items.some(row=>row.device_id===item.device_id&&row.address_id===item.address_id&&row.role===item.role&&row.task_id===item.task_id&&row.session_id===item.session_id&&row.state===item.state)
+  return group.value?.batch_id===batchId&&group.value.items.some(row=>row.device_id===item.device_id&&row.address_id===item.address_id&&row.role===item.role&&row.task_id===item.task_id&&row.session_id===item.session_id&&row.state===item.state&&row.raw_receipt_sha256===item.raw_receipt_sha256)
+}
+const batchRawSaving=ref('')
+const batchRawNotice=ref('')
+let batchRawRevision=0
+async function saveBatchRaw(item:ConfigBatchItem){
+  const scope=context(),batchId=group.value?.batch_id,taskId=item.task_id,sessionId=item.session_id,receipt=item.raw_receipt_sha256
+  if(!scope||!batchId||!taskId||!sessionId||!receipt||!exactBatchTaskRow(item,batchId)||batchRawSaving.value)return
+  const validId=(value:string)=>/^[1-9][0-9]{0,18}$/.test(value)&&BigInt(value)<=9223372036854775807n
+  if(!validId(taskId)||!validId(sessionId)||!/^[a-f0-9]{64}$/.test(receipt))return
+  const revision=++batchRawRevision
+  const frozen={...item}
+  const current=()=>revision===batchRawRevision&&scopeSame(scope)&&exactBatchTaskRow(frozen,batchId)
+  batchRawSaving.value=taskId;batchRawNotice.value=''
+  try{
+    const result=await getPlatformAdapter().downloadBackendResource({
+      apiPath:'/api/v2/integer/tasks/history/'+taskId+'/raw',
+      query:{site_id:scope.siteId,requested_launch_id:scope.launchId,session_id:sessionId,receipt_sha256:receipt},
+      suggestedName:'NetConsole-V2-CONFIG_SNAPSHOT-'+taskId+'.raw',
+    })
+    if(!current())return
+    if(result.status==='saved')batchRawNotice.value='已核验并保存所选配置采集 Raw。'
+    else if(result.status==='started')batchRawNotice.value='浏览器已开始下载所选配置采集 Raw。'
+    else if(result.status==='failed')batchRawNotice.value='配置采集 Raw 保存未确认，请重试。'
+  }catch{if(current())batchRawNotice.value='配置采集 Raw 保存未确认，请重试。'}
+  finally{if(revision===batchRawRevision)batchRawSaving.value=''}
 }
 async function viewBatchTask(item:ConfigBatchItem){
   const scope=context(),batchId=group.value?.batch_id,taskId=item.task_id,sessionId=item.session_id
@@ -523,7 +555,10 @@ onBeforeUnmount(()=>{disposed=true;unsubscribeRuntime?.();resetGroup();generatio
     <div v-for="item in group?.items??[]" :key="item.device_id+':'+item.address_id">{{item.role==='PRIMARY'?'主':'备'}} {{item.address}} · {{batchStateLabel[item.state]}} · Task {{item.task_id||'—'}} · Session {{item.session_id||'—'}} · Facts {{item.fact_count??'—'}} · Raw receipt {{item.raw_receipt_sha256||'—'}}
       <el-button v-if="item.state==='observed'&&item.task_id" link type="primary" :icon="View" @click="viewBatchSnapshot(item)">{{t('config.batch.view_snapshot','查看本次快照')}}</el-button>
       <el-button v-else-if="item.task_id&&item.session_id" link type="primary" @click="viewBatchTask(item)">查看任务证据</el-button>
+      <el-button v-if="item.task_id&&item.session_id&&item.raw_receipt_sha256" link :loading="batchRawSaving===item.task_id"
+        :disabled="!!batchRawSaving" @click="saveBatchRaw(item)">保存 Raw</el-button>
     </div>
+    <p v-if="batchRawNotice" role="status">{{batchRawNotice}}</p>
     <el-alert v-if="batchTaskError" :title="batchTaskError" type="warning" :closable="false"/>
     <div v-if="batchTaskEvidence" data-testid="config-batch-task-evidence">任务 {{batchTaskEvidence.task_id}} · Session {{batchTaskEvidence.session_id}} · {{batchTaskEvidence.state}} · {{batchTaskEvidence.outcome||'—'}} · Facts {{batchTaskEvidence.fact_count??'—'}}</div>
   </div>
