@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 import threading
 from concurrent.futures import Future
 from datetime import datetime, timezone
@@ -7,8 +8,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from netconsole.models.api.ground_unattended import GroundUnattendedTrainDTO
-from netconsole.models.api.ground_unattended import GroundUnattendedProfileDTO
+from netconsole.models.api.ground_unattended import (
+    GroundUnattendedProfileDTO,
+    GroundUnattendedTrainDTO,
+)
 from netconsole.repositories.ground_unattended_repository import (
     GroundUnattendedRepository,
 )
@@ -376,6 +379,80 @@ def test_collecting_train_starts_only_the_missing_endpoint() -> None:
     selected = DeepMrCollectionScheduler._startable_endpoints(train, {"1"})
 
     assert [row["endpoint"] for row in selected] == ["CW"]
+
+
+def test_failed_deep_operation_persistence_requests_collection_stop() -> None:
+    started = SimpleNamespace(
+        controller_task_id="operation-a", session_id="session-a", started_at=""
+    )
+    stopped: list[tuple[str, str]] = []
+    events: list[dict] = []
+    train_updates: list[dict] = []
+
+    class _Repository:
+        def list_deep_operations(self, _run_id, *, active_only=False):
+            return []
+
+        def list_ping_summaries(self, _run_id):
+            return []
+
+        def add_event(self, **values):
+            events.append(values)
+
+        def save_deep_operation(self, _values):
+            raise sqlite3.OperationalError("journal unavailable")
+
+        def update_train_run(self, *_args, **_kwargs):
+            train_updates.append(_kwargs)
+
+    train = _train("train-a")
+    train["endpoints"] = [
+        {
+            "endpoint": "CT",
+            "device_id": 1,
+            "management_ip": "10.0.0.1",
+            "mr_id": "mr-a",
+        }
+    ]
+    scheduler = object.__new__(DeepMrCollectionScheduler)
+    scheduler.site_id = "site-a"
+    scheduler._last_batch_at = 0
+    scheduler.repository = _Repository()
+    scheduler.policy = SimpleNamespace(
+        allocations=lambda *_args: [],
+        can_start=lambda **_kwargs: SimpleNamespace(allowed=True, message=""),
+    )
+    scheduler.application_service = SimpleNamespace(
+        start_local_collection=lambda _request: started,
+        list_operations=lambda **_kwargs: [],
+        stop_operation=lambda operation_id, **_kwargs: stopped.append(
+            (operation_id, _kwargs["stop_reason"])
+        ),
+    )
+    scheduler._ensure_queue = lambda _run_id, _trains: ["train-a"]
+    scheduler._build_start_request = lambda *_args: SimpleNamespace(
+        config=SimpleNamespace(fping=SimpleNamespace(target="10.0.0.1"))
+    )
+    scheduler._stop_executor = _ImmediateExecutor()
+    scheduler._stop_futures = {}
+    scheduler._force_stop_futures = {}
+    profile = SimpleNamespace(
+        start_jitter_seconds=0,
+        max_active_trains=1,
+        max_active_mrs=1,
+        max_starting_mrs=1,
+        max_finalizing_mrs=1,
+        start_batch_size=1,
+    )
+
+    scheduler._fill_slots("run-a", profile, [train], [])
+
+    assert stopped == [("operation-a", "ground_unattended:deep_operation_persistence_failed")]
+    assert events[0]["event_type"] == "unattended_deep_fping_starting"
+    assert events[1]["event_type"] == "deep_collection_stop_requested"
+    assert len(train_updates) == 1
+    assert "operations_json" not in train_updates[0]
+    assert "journal unavailable" in train_updates[0]["failure_reason"]
 
 
 def test_deep_fping_is_forced_and_ct_cw_keep_independent_targets() -> None:

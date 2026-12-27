@@ -4,6 +4,7 @@ import hashlib
 import ipaddress
 import random
 import re
+import sqlite3
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -386,32 +387,44 @@ class DeepMrCollectionScheduler:
                     )
                     operation = self.application_service.start_local_collection(request)
                     endpoint_code = str(endpoint.get("endpoint") or "")
+                    try:
+                        self.repository.save_deep_operation(
+                            {
+                                "operation_id": operation.controller_task_id,
+                                "site_id": self.site_id,
+                                "run_id": run_id,
+                                "train_id": candidate.train_id,
+                                "mr_id": str(endpoint.get("mr_id") or ""),
+                                "mr_position_code": endpoint_code,
+                                "session_id": operation.session_id or "",
+                                "state": "STARTING",
+                                "started_at": operation.started_at
+                                or datetime.now()
+                                .astimezone()
+                                .isoformat(timespec="milliseconds"),
+                                "ended_at": "",
+                                "stop_reason": "",
+                                "error_summary": "",
+                                "finalization_complete": 0,
+                                "package_verified": 0,
+                                "updated_at": datetime.now()
+                                .astimezone()
+                                .isoformat(timespec="milliseconds"),
+                            }
+                        )
+                    except sqlite3.Error as exc:
+                        failures.append(
+                            f"无法登记已启动的深采任务 {operation.controller_task_id}："
+                            f"{exc.__class__.__name__}: {exc}"
+                        )
+                        self._submit_stop(
+                            run_id,
+                            operation.controller_task_id,
+                            "deep_operation_persistence_failed",
+                        )
+                        continue
                     operations_by_end[endpoint_code] = operation.controller_task_id
                     active_devices.add(str(endpoint["device_id"]))
-                    self.repository.save_deep_operation(
-                        {
-                            "operation_id": operation.controller_task_id,
-                            "site_id": self.site_id,
-                            "run_id": run_id,
-                            "train_id": candidate.train_id,
-                            "mr_id": str(endpoint.get("mr_id") or ""),
-                            "mr_position_code": endpoint_code,
-                            "session_id": operation.session_id or "",
-                            "state": "STARTING",
-                            "started_at": operation.started_at
-                            or datetime.now()
-                            .astimezone()
-                            .isoformat(timespec="milliseconds"),
-                            "ended_at": "",
-                            "stop_reason": "",
-                            "error_summary": "",
-                            "finalization_complete": 0,
-                            "package_verified": 0,
-                            "updated_at": datetime.now()
-                            .astimezone()
-                            .isoformat(timespec="milliseconds"),
-                        }
-                    )
                     started_in_batch += 1
                     mr_slots -= 1
                     starting_slots -= 1
