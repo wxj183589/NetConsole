@@ -4209,6 +4209,7 @@ def open_v2_persistent_catalog(
         finite_plan_stop_lock=Lock()
         def stop_finite_unattended_plan(generation):
             nonlocal cycle_syslog_scope,cycle_syslog_external
+            nonlocal aggregate_mesh_selected
             nonlocal ground_syslog_archive_confirmed
             if not finite_plan_stop_lock.acquire(blocking=False):
                 raise HTTPException(409,"finite plan stop already being checked",headers=_NO_STORE)
