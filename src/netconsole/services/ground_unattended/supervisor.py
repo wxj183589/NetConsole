@@ -1181,9 +1181,14 @@ class GroundUnattendedSupervisor:
                     "ap_identity_revision": ap_identity_revision,
                 }
             )
+            scheduling_paused = (
+                str(run.get("state") or "").upper() == "PAUSED"
+                or bool(run.get("paused"))
+            )
             self.repository.update_run(
                 str(run["run_id"]),
-                state="RUNNING",
+                state="PAUSED" if scheduling_paused else "RUNNING",
+                paused=scheduling_paused,
                 error_code="",
                 error_message="",
                 summary_json=run_summary,
