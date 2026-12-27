@@ -143,6 +143,33 @@ def test_legacy_mesh_v1_is_bounded_and_read_only(tmp_path: Path) -> None:
     assert hashlib.sha256(path.read_bytes()).hexdigest() == before
 
 
+def test_session_events_are_bound_to_the_selected_raw_source(tmp_path: Path) -> None:
+    path = tmp_path / "mesh.sqlite"
+    _create_v1_database(path)
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            "INSERT INTO mesh_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                2,
+                "UNRELATED_SOURCE_SWITCH",
+                "2026-12-01T00:00:01",
+                1,
+                "2026-12-01T00:00:00",
+                "2026-12-01T00:00:01",
+                1000,
+                "other-before",
+                "other-after",
+                "{}",
+                99,
+                2,
+            ),
+        )
+
+    events = LegacyMeshV1Reader(path).query_session_events("session-1")
+
+    assert [item["id"] for item in events.items] == [1]
+
+
 def test_legacy_mesh_v1_replay_can_be_cancelled_between_chunks(tmp_path: Path) -> None:
     path = tmp_path / "mesh.sqlite"
     _create_v1_database(path)
