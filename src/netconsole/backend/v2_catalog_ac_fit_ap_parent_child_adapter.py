@@ -153,6 +153,9 @@ class CatalogAcFitApParentChildAdapter:
                            or any(character not in "0123456789abcdef" for character in item["sha256"])
                            for item in refs)):
                 raise PermissionError("native AC/FIT-AP success lacks exact Raw receipt references")
+            raw_receipt_refs = tuple(item for item in refs if item["kind"] == "raw_receipt")
+            if len(raw_receipt_refs) != 1 or raw_receipt_refs[0]["sha256"] != digest:
+                raise PermissionError("native AC/FIT-AP Raw receipt digest differs from its reference")
 
     def cancel_parent_child(self, task_id: int, session_id: int) -> bool:
         try:
