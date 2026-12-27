@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from types import SimpleNamespace
 from threading import Event
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from netconsole.repositories import v2_integer_foundation as foundation
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.backend.v2_product_trackside_optical_parent_route import (
+    _children,
     install_persistent_trackside_optical_parent_route,
 )
 from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_selection
@@ -59,6 +61,25 @@ def _client(site, runtime, monkeypatch):
     monkeypatch.setattr(route.TracksideOpticalParentService, "start_pending", no_dispatch)
     install_persistent_trackside_optical_parent_route(app, site, "a" * 32, runtime=runtime, adapters={})
     return TestClient(app)
+
+
+def test_optical_parent_scope_over_journal_bound_returns_client_error():
+    targets = tuple(
+        SimpleNamespace(
+            kind="switch", device_id=device_id, organization_id=None,
+            addresses=(SimpleNamespace(address_id=device_id, role="PRIMARY", address=f"10.0.{device_id // 250}.{device_id % 250 + 1}"),),
+        )
+        for device_id in range(1, 5002)
+    )
+    scope = SimpleNamespace(targets=targets)
+
+    with pytest.raises(HTTPException) as failure:
+        _children(
+            scope, ap_name=None, allowed=None, ac_addresses={}, preview_fingerprint=None,
+        )
+
+    assert failure.value.status_code == 422
+    assert failure.value.detail["code"] == "FIT_AP_OPTICAL_SCOPE_TOO_LARGE"
 
 
 def test_real_http_start_current_status_stop_and_idempotent_replay(route_runtime, monkeypatch):

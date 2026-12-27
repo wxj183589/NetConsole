@@ -114,7 +114,15 @@ def _children(scope: FrozenStaticScopeSnapshot, *, ap_name: str | None, allowed:
         raise HTTPException(409, detail={"code": "OPTICAL_AP_SCOPE_CHANGED", "message": "AP 目标或管理地址已变化或不可用，请重新预览"})
     if not result:
         raise HTTPException(422, detail={"code": "FIT_AP_OPTICAL_EMPTY_SCOPE", "message": "选择范围没有可执行的光衰目标"})
-    from netconsole.repositories.v2_parent_child_journal import ParentChildIdentity
+    from netconsole.repositories.v2_parent_child_journal import MAX_PARENT_CHILDREN, ParentChildIdentity
+    if len(result) > MAX_PARENT_CHILDREN:
+        raise HTTPException(
+            422,
+            detail={
+                "code": "FIT_AP_OPTICAL_SCOPE_TOO_LARGE",
+                "message": "冻结采集范围包含的设备任务超过上限，请缩小组织范围后重试",
+            },
+        )
     return tuple(ParentChildIdentity(**item) for item in result)
 
 def _ac_addresses(site, role: str, static_revision: str) -> dict[int, tuple[str, str]]:
