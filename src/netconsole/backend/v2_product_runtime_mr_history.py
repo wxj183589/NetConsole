@@ -329,8 +329,10 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
 
     @app.get(_PATH+"/{task_id}/result")
     @app.get(_AC_PATH+"/{task_id}/result")
+    @app.get(_SWITCH_PATH+"/{task_id}/result")
     @app.get(_PATH+"/{task_id}/result/raw")
     @app.get(_AC_PATH+"/{task_id}/result/raw")
+    @app.get(_SWITCH_PATH+"/{task_id}/result/raw")
     @app.get(_CHANNEL_BUSY_PATH+"/{task_id}/result")
     @app.get(_CHANNEL_BUSY_PATH+"/{task_id}/result/raw")
     def exact_mesh_result(request:Request,response:Response,task_id:str,site_id:str,requested_launch_id:str,
@@ -342,6 +344,7 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
         if (site_id,requested_launch_id)!=(str(runtime.enrollment.site_id),runtime.launch_id):
             raise HTTPException(409,"Mesh-Link result scope changed",headers=_NO_STORE)
         operation=("AC_MESH_LINK" if request.url.path.startswith(_AC_PATH+"/") else
+                   "MR_MESH_SWITCH_HISTORY" if request.url.path.startswith(_SWITCH_PATH+"/") else
                    "MR_CHANNEL_BUSY" if request.url.path.startswith(_CHANNEL_BUSY_PATH+"/") else "MR_MESH_LINK")
         try:
             if(sorted(k for k,_ in request.query_params.multi_items())!=
