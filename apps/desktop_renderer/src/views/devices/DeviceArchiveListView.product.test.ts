@@ -191,14 +191,22 @@ it('uses the backend history cursor instead of treating a full terminal page as 
     raw_receipt_sha256: null,
   }))
   m.history.mockResolvedValueOnce({ ...scope, operation: 'SWITCH_LLDP', device_id: device, address_id: backup,
-    evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: terminalItems, next_cursor: null })
+    evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: terminalItems, next_cursor: terminalItems.at(-1)!.task_id })
+    .mockResolvedValueOnce({ ...scope, operation: 'SWITCH_LLDP', device_id: device, address_id: backup,
+      evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [{ ...item, task_id: String(BigInt(task) + 20n), observed_at_ns: String(BigInt(item.observed_at_ns) + 20n), raw_receipt_sha256: null }], next_cursor: null })
   const wrapper = await render()
   await button(wrapper, '查看').trigger('click'); await flushPromises()
   await wrapper.get('select[aria-label="档案管理地址"]').setValue(backup)
   await wrapper.get('select[aria-label="档案观测类型"]').setValue('SWITCH_LLDP')
   await button(wrapper, '读取采集档案').trigger('click'); await flushPromises()
   expect(m.history).toHaveBeenCalledOnce()
-  expect(button(wrapper, '下一页历史').attributes('disabled')).toBeDefined()
+  expect(wrapper.get('[data-testid="archive-history-records"]').findAll('li')).toHaveLength(20)
+  const nextPage = wrapper.findAll('button').at(-1)!
+  expect(nextPage.attributes('disabled')).toBeUndefined()
+  await nextPage.trigger('click'); await flushPromises()
+  expect(m.history).toHaveBeenCalledTimes(2)
+  expect(wrapper.get('[data-testid="archive-history-records"]').findAll('li')).toHaveLength(21)
+  expect(wrapper.findAll('button').at(-1)!.attributes('disabled')).toBeDefined()
   wrapper.unmount()
 })
 
