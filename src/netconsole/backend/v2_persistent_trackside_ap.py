@@ -12,6 +12,8 @@ from netconsole.backend.v2_product_runtime_optical import _verify_native_optical
 from netconsole.backend.v2_product_runtime_switch_lldp import _verify_native_lldp_current
 from netconsole.backend.v2_product_runtime_switch_ports import _verified_native_port_current
 from netconsole.core.v2_integer_identity import encode_id, require_id
+from netconsole.core.paths import PathResolver
+from netconsole.core.settings import read_optical_rx_threshold_snapshot
 from netconsole.repositories.v2_persistent_collector_source import read_local_source_identity
 from netconsole.repositories.v2_persistent_switch_ports import _read_ports
 from netconsole.repositories.v2_persistent_trackside_ap import (read_trackside_ap_business, read_trackside_ap_inventory_summary,
@@ -267,6 +269,10 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
         except ValueError:
             raise HTTPException(400,"invalid AP evidence filter",headers=_NO_STORE) from None
         query = query.strip() if query and query.strip() else None
+        optical_threshold_dbm, optical_settings_version = (
+            read_optical_rx_threshold_snapshot(PathResolver(data_root=runtime.enrollment.root))
+            if runtime is not None else (None, None)
+        )
         station_key = require_filters(ap_name, station, station_id)
         organization, descendants = require_organization(station, station_id, organization_id, include_descendants)
         try:
@@ -278,6 +284,8 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
         try:
             options=dict(after_id=cursor,limit=limit,ap_name=ap_name,station=station,station_id=station_key,
                 organization_id=organization,include_descendants=descendants,optical_state=optical_state,association_state=association_state,planning_state=planning_state,query=query)
+            options["optical_threshold_dbm"] = optical_threshold_dbm
+            options["optical_settings_version"] = optical_settings_version
             if runtime is not None and "dynamic" not in site.domains:
                 try:
                     with runtime.hold_site() as (native,root,_),native.transaction_guard():
@@ -339,6 +347,10 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
                 # Acquire exclusive native scope; never stop another owner.
                 if not runtime.collector_guard_drained:raise PermissionError("active native capture prevents consistent export")
                 with runtime.hold_site(exclusive=True) as (native,root,_),native.transaction_guard():
+                    settings_root = root if root is not None else runtime.enrollment.root
+                    optical_threshold_dbm, optical_settings_version = read_optical_rx_threshold_snapshot(
+                        PathResolver(data_root=settings_root),
+                    )
                     with ExitStack() as held:
                         verify_optical = verify_ports = verify_lldp = None
                         if "dynamic" not in site.domains:
@@ -348,6 +360,7 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
                         workbook=build_trackside_ap_workbook(native,launch_id=launch_id,ap_name=ap_name,station=station,
                             station_id=station_key,organization_id=organization,include_descendants=descendants,selected_ids=selected,
                             optical_state=optical_state,association_state=association_state,planning_state=planning_state,query=query,
+                            optical_threshold_dbm=optical_threshold_dbm,optical_settings_version=optical_settings_version,
                             _verify_optical=verify_optical,_verify_ports=verify_ports,_verify_lldp=verify_lldp)
                     if not native.active():
                         raise PermissionError("trackside AP native lease ended")

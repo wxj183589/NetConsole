@@ -146,6 +146,21 @@ def test_conflicting_formal_stations_never_authorize_switch_location(inventory, 
     assert before=={p.name:p.read_bytes() for p in site.directory.glob("*.sqlite3")}
 
 
+def test_business_page_carries_one_pinned_optical_settings_snapshot(inventory):
+    _, scope, *_ = inventory
+
+    page = read_trackside_ap_business(
+        scope, optical_threshold_dbm=-12.5, optical_settings_version="a" * 64,
+    )
+
+    assert page["optical_threshold_dbm"] == -12.5
+    assert page["optical_settings_version"] == "a" * 64
+
+    unknown = read_trackside_ap_business(scope)
+    assert unknown["optical_threshold_dbm"] is None
+    assert unknown["optical_settings_version"] is None
+
+
 def test_conflicting_station_candidate_does_not_fall_back_to_another_switch(inventory):
     site, scope, ap, _, _, _, source, peer, _, _ = inventory
     with closing(site._open("static")) as db:

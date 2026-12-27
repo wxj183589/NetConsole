@@ -149,6 +149,34 @@ def read_optical_rx_threshold(paths: PathResolver) -> float:
     return _read_optical_rx_threshold(paths.settings_path)
 
 
+def read_optical_rx_threshold_snapshot(
+    paths: PathResolver,
+) -> tuple[float | None, str | None]:
+    """Read one strict threshold/version pair without changing Settings.
+
+    The ordinary SettingsStore intentionally supplies defaults for normal UI
+    settings. A business classification snapshot needs stronger provenance,
+    so a missing file, missing threshold, unreadable file, or invalid value
+    returns no threshold and cannot support an abnormal conclusion.
+    """
+    try:
+        values, raw, version = _read_settings_file(paths.settings_path)
+    except (SettingsFileInvalidError, OSError):
+        return None, None
+    if raw is None:
+        return None, None
+    value = values.get(OPTICAL_RX_THRESHOLD_KEY)
+    if type(value) not in (int, float):
+        return None, version
+    try:
+        threshold = float(value)
+    except (OverflowError, ValueError):
+        return None, version
+    if not math.isfinite(threshold):
+        return None, version
+    return threshold, version
+
+
 def site_database_optical_rx_threshold(path: Path) -> float:
     # Standalone databases have no system settings authority.
     db_dir = path.parent
