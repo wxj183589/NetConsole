@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue'
 import { getIntegerHistoryIndex, type HistoryCursor, type HistoryIndexItem, type HistoryKind, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
 import { getCopySyslogHistory, getEnrolledSyslogHistory, type CopySyslogCursor, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
+import { readApConnectionEvents, type ApConnectionCursor, type ApConnectionEvent } from '../../api/v2ApConnectionEvidence'
 import { observationPageMarkers, historyObservationKey, syslogObservationKey } from './nativeHistoryPageNavigation'
 import HistoryV2TimeNavigator from '../charts/HistoryV2TimeNavigator.vue'
 import GroundNativeMrHistory from './GroundNativeMrHistory.vue'
@@ -20,14 +21,26 @@ const labels = { QUICK_PING: '快速 Ping', HEARTBEAT: 'Heartbeat', SYSLOG: 'Sys
 const empty = (): Lane => ({ rows: [], logs: [], next: null, loading: false, error: false, cancelled: false, loaded: false, page: 0, cursors: [undefined] })
 const lanes = reactive<Record<Kind, Lane>>({ QUICK_PING: empty(), HEARTBEAT: empty(), SYSLOG: empty() })
 const controllers = new Map<Kind, AbortController>()
+const apController = shallowRef<AbortController | null>(null)
+const apRows = ref<ApConnectionEvent[]>([])
+const apNext = ref<ApConnectionCursor | null>(null)
+const apCursors = ref<(ApConnectionCursor | undefined)[]>([undefined])
+const apPage = ref(0)
+const apLoading = ref(false)
+const apError = ref(false)
+const apLoaded = ref(false)
 const focused = ref<string | null>(null)
 const mrMarkers=ref<HistoryV2Event[]>([])
 const mrLane=ref<InstanceType<typeof GroundNativeMrHistory>>()
 const peerLane=ref<InstanceType<typeof GroundNativeMrHistory>>()
 const peerMarkers=ref<HistoryV2Event[]>([])
 const peerOpen=ref(false)
+const apMarkers = computed(() => apRows.value.map(row => ({event_id:'AP_CONNECTION:'+row.raw_session_id+':'+row.raw_stream_id+':'+row.sequence,
+  timestamp:new Date(Number(BigInt(row.received_ns)/1_000_000n)).toISOString(),event_type:row.event_kind ?? row.reported_event_type,
+  label:(row.event_kind ?? row.reported_event_type)+' · '+(row.ap_name ?? row.peer_mac ?? row.source_ip),severity:row.evidence_state==='PARSED'?'info' as const:'warning' as const,
+  source_id:String(row.source_id),time_semantic:'receive_time' as const})))
 const markers = computed(() => [...kinds.flatMap(kind => lanes[kind].loading ? [] : observationPageMarkers(kind, lanes[kind].rows, lanes[kind].logs)
-  .map(event => ({ ...event, event_id: kind + ':' + event.event_id }))),...mrMarkers.value,...peerMarkers.value].sort((a,b) => a.timestamp.localeCompare(b.timestamp) || a.event_id.localeCompare(b.event_id)))
+  .map(event => ({ ...event, event_id: kind + ':' + event.event_id }))),...apMarkers.value,...mrMarkers.value,...peerMarkers.value].sort((a,b) => a.timestamp.localeCompare(b.timestamp) || a.event_id.localeCompare(b.event_id)))
 const focusedTime = computed(() => markers.value.find(event => event.event_id === focused.value)?.timestamp)
 function selectEvent(key: string) {
   if (markers.value.some(event => event.event_id === key)) focused.value = key
@@ -40,6 +53,7 @@ function showProbe(kind: HistoryKind, row: HistoryIndexItem) {
 }
 function stop() {
   mrLane.value?.stop(); peerLane.value?.stop()
+  apController.value?.abort(); apController.value=null; apLoading.value=false
   for (const [kind, controller] of controllers) {
     controller.abort(); lanes[kind].loading = false; lanes[kind].cancelled = true
   }
@@ -47,8 +61,22 @@ function stop() {
 }
 function clear() {
   stop(); peerOpen.value=false; peerMarkers.value=[]
+  apRows.value=[]; apNext.value=null; apCursors.value=[undefined]; apPage.value=0; apError.value=false; apLoaded.value=false
   for (const kind of kinds) lanes[kind] = empty()
   focused.value = null
+}
+async function loadAp(page=0, after?:ApConnectionCursor) {
+  apController.value?.abort()
+  const controller=new AbortController(); apController.value=controller; apLoading.value=true; apError.value=false
+  try {
+    const result=await readApConnectionEvents(props.target,{after,signal:controller.signal})
+    if(apController.value!==controller||controller.signal.aborted)return
+    apRows.value=result.items; apNext.value=result.next_cursor; apPage.value=page; apCursors.value[page]=after; apCursors.value.splice(page+1); apLoaded.value=true
+  } catch {
+    if(apController.value===controller&&!controller.signal.aborted)apError.value=true
+  } finally {
+    if(apController.value===controller){apController.value=null;apLoading.value=false}
+  }
 }
 async function load(kind: Kind, page = 0, after?: Cursor) {
   controllers.get(kind)?.abort()
@@ -77,20 +105,36 @@ async function load(kind: Kind, page = 0, after?: Cursor) {
     if (controllers.get(kind) === controller) { lane.loading = false; controllers.delete(kind) }
   }
 }
-function start() { clear(); mrLane.value?.restart(); for (const kind of kinds) void load(kind) }
+function start() { clear(); mrLane.value?.restart(); for (const kind of kinds) void load(kind); if((props.mrEligible||props.acEligible)&&!props.copied)void loadAp() }
 watch(() => [props.target.siteId, props.target.launchId, props.target.deviceId, props.target.addressId, props.target.role, props.target.from, props.target.before, props.copied], start, { immediate: true, flush: 'sync' })
 onBeforeUnmount(stop)
-const loading = computed(() => kinds.some(kind => lanes[kind].loading) || !!mrLane.value?.loading || !!peerLane.value?.loading)
+const loading = computed(() => kinds.some(kind => lanes[kind].loading) || apLoading.value || !!mrLane.value?.loading || !!peerLane.value?.loading)
 const time = (stamp: string) => formatBusinessDateTime(stamp) + '.' + String(new Date(stamp).getUTCMilliseconds()).padStart(3,'0')
+function apTime(ns:string) { const received=BigInt(ns); return time(new Date(Number(received/1_000_000n)).toISOString())+String(received%1_000_000n).padStart(6,'0') }
 function logTime(ns: string) { const n=BigInt(ns); return time(new Date(Number(n/1_000_000n)).toISOString()) + String(n%1_000_000n).padStart(6,'0') }
 </script>
 <template>
   <section class="combined" aria-label="多来源历史回放">
     <h3>同地址多来源接收时间轴</h3>
     <p>当前选择的管理地址角色：{{target.role === 'PRIMARY' ? '主' : '备'}}。各来源独立分页，当前每页最多 32 条；时间轴只显示各来源当前页，不代表完整区间。缺少观测不表示丢包或离线，不推断事件因果。</p>
-    <p>快速 Ping / Heartbeat 为已提交索引，点击查看采样可独立核对原始证据。Syslog 为已保存映射日志，无线事件只依据已核证原始报文，不推断历史角色或连续状态。{{copied ? '副本依据已验证清单。' : '回传日志按原始源站与本机映射核验。'}} <template v-if="(!mrEligible && !acEligible) || copied">MR/MESH 独立结构化事件历史暂未接入此视图。</template><template v-else>当前设备可查看本机及已验证回传的原始 Mesh-Link 命令观测；不推断结构化切换事件。</template></p>
+    <p>快速 Ping / Heartbeat 为已提交索引，点击查看采样可独立核对原始证据。Syslog 为已保存映射日志，无线事件只依据已核证原始报文，不推断历史角色或连续状态。{{copied ? '副本依据已验证清单。' : '回传日志按原始源站与本机映射核验。'}} <template v-if="(!mrEligible && !acEligible) || copied">MR/MESH 独立结构化事件历史暂未接入此视图。</template><template v-else>AP 接入事件和 Mesh-Link 原始命令观测分别列出，不推断 AP 历史身份、连接状态或事件因果。</template></p>
     <el-button v-if="loading" @click="stop">停止多来源查询</el-button><el-button @click="start">重新查询全部来源</el-button>
     <HistoryV2TimeNavigator :full-start="target.from" :full-end="target.before" :viewport="null" :events="markers" :selected-time="focusedTime" markers-only @select-event="selectEvent"/>
+    <section v-if="(mrEligible || acEligible) && !copied" class="lane ap-lane" aria-label="AP 接入事件">
+      <h4>AP 接入事件</h4>
+      <p v-if="apLoading" role="status">正在读取</p>
+      <p v-if="apError" role="alert">AP 接入事件读取失败，此来源未载入</p>
+      <p v-if="apLoaded && !apRows.length">该页没有已提交并核验的 AP 接入事件。</p>
+      <p v-if="!apLoaded && !apLoading && !apError">尚未读取或已停止。</p>
+      <ul>
+        <li v-for="row in apRows" :key="row.raw_session_id+':'+row.raw_stream_id+':'+row.sequence" :class="{focused:focused==='AP_CONNECTION:'+row.raw_session_id+':'+row.raw_stream_id+':'+row.sequence}">
+          {{apTime(row.received_ns)}} · {{row.event_kind ?? row.reported_event_type}} · {{row.ap_name ?? row.peer_mac ?? row.source_ip}} · {{row.evidence_state}}
+          <span>Raw {{row.raw_session_id}} / {{row.raw_stream_id}} / {{row.sequence}}</span>
+        </li>
+      </ul>
+      <el-button :disabled="apLoading || apPage===0" @click="loadAp(apPage-1,apCursors[apPage-1])">上一页</el-button>
+      <el-button data-testid="ap-events-next" :disabled="apLoading || !apNext" @click="loadAp(apPage+1,apNext ?? undefined)">下一页</el-button>
+    </section>
     <GroundNativeMrHistory ref="mrLane" v-if="(mrEligible || acEligible) && !copied" :ac="acEligible" :target="target" :focused="focused" @markers="mrMarkers=$event" />
     <el-button v-if="(mrEligible || acEligible) && !copied && !peerOpen" :disabled="loading" @click="peerOpen=true">读取其他电脑回传 Mesh-Link 观测</el-button>
     <GroundNativeMrHistory v-if="peerOpen && (mrEligible || acEligible) && !copied" ref="peerLane" :ac="acEligible" peer :target="target" :focused="focused" @markers="peerMarkers=$event" />
