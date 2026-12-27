@@ -3,8 +3,6 @@ import type { V2NativeCollectionResult } from '../shared/bridge'
 export interface DeviceDiagnosticBatchTarget {
   readonly device_id: string
   readonly address_id: string
-  readonly role: 'PRIMARY' | 'BACKUP'
-  readonly address: string
 }
 
 export interface DeviceDiagnosticBatchItem extends DeviceDiagnosticBatchTarget {
@@ -16,7 +14,7 @@ export interface DeviceDiagnosticBatchItem extends DeviceDiagnosticBatchTarget {
 }
 
 export interface DeviceDiagnosticBatchResult {
-  readonly status: 'completed' | 'partial' | 'failed' | 'unconfirmed'
+  readonly status: 'completed' | 'partial' | 'failed' | 'cancelled' | 'unconfirmed'
   readonly items: readonly DeviceDiagnosticBatchItem[]
 }
 
@@ -26,7 +24,33 @@ function batchStatus(items: readonly DeviceDiagnosticBatchItem[], total: number)
   if (items.some(item => item.status === 'unconfirmed')) return 'unconfirmed'
   if (items.length === total && items.every(item => item.status === 'observed' || item.status === 'raw_only')) return 'completed'
   if (items.some(item => item.status === 'observed' || item.status === 'raw_only')) return 'partial'
+  if (items.length > 0 && items.every(item => item.status === 'cancelled' || item.status === 'not_submitted')) return 'cancelled'
   return 'failed'
+}
+
+const validIntegerId = (value: unknown): value is string => typeof value === 'string'
+  && /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9_223_372_036_854_775_807n
+
+export function validateDeviceDiagnosticBatchTargets(value: unknown): readonly DeviceDiagnosticBatchTarget[] | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)
+    || Object.keys(value).sort().join(',') !== 'targets') return undefined
+  const targets = (value as { targets?: unknown }).targets
+  if (!Array.isArray(targets) || targets.length < 1 || targets.length > 64) return undefined
+
+  const seen = new Set<string>()
+  const validated: DeviceDiagnosticBatchTarget[] = []
+  for (const candidate of targets) {
+    if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)
+      || Object.keys(candidate).sort().join(',') !== 'address_id,device_id'
+      || !validIntegerId((candidate as DeviceDiagnosticBatchTarget).device_id)
+      || !validIntegerId((candidate as DeviceDiagnosticBatchTarget).address_id)) return undefined
+    const target = candidate as DeviceDiagnosticBatchTarget
+    const key = `${target.device_id}:${target.address_id}`
+    if (seen.has(key)) return undefined
+    seen.add(key)
+    validated.push({ device_id: target.device_id, address_id: target.address_id })
+  }
+  return validated
 }
 
 /**
@@ -57,4 +81,21 @@ export async function runDeviceDiagnosticBatch(
   }
 
   return { status: batchStatus(items, targets.length), items }
+}
+
+export async function requestDeviceDiagnosticBatch(
+  value: unknown,
+  isAuthorized: () => boolean,
+  confirmTargets: (targets: readonly DeviceDiagnosticBatchTarget[]) => Promise<boolean>,
+  runTarget: RunDeviceDiagnosticTarget,
+): Promise<DeviceDiagnosticBatchResult> {
+  const targets = validateDeviceDiagnosticBatchTargets(value)
+  if (!targets || !isAuthorized()) return { status: 'failed', items: [] }
+  if (!await confirmTargets(targets)) {
+    return { status: 'cancelled', items: targets.map(target => ({ ...target, status: 'cancelled' })) }
+  }
+  return runDeviceDiagnosticBatch(targets, async target => {
+    if (!isAuthorized()) return { status: 'unconfirmed' }
+    return runTarget(target)
+  })
 }

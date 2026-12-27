@@ -9,12 +9,16 @@ it('actual persistent product preload exposes bounded clipboard write and report
   expect(name).toBe('netconsoleDesktop')
   expect(bridge.readClipboardText).toBeUndefined()
   expect(bridge.ipcRenderer).toBeUndefined()
+  await bridge.startV2DeviceDiagnosticBatch({ targets: [{ device_id: '31', address_id: '41' }] })
+  expect(ipc.invoke).toHaveBeenLastCalledWith('netconsole:v2-catalog:device-diagnostic-batch', {
+    targets: [{ device_id: '31', address_id: '41' }],
+  })
   await bridge.writeClipboardText('AP 名称\t主地址')
   expect(ipc.invoke).toHaveBeenLastCalledWith(DESKTOP_IPC.writeClipboardText,'AP 名称\t主地址')
   expect(()=>bridge.writeClipboardText('')).toThrow()
   expect(()=>bridge.writeClipboardText('x'.repeat(1_000_001))).toThrow()
   expect(()=>bridge.writeClipboardText('x\0y')).toThrow()
-  expect(ipc.invoke).toHaveBeenCalledTimes(1)
+  expect(ipc.invoke).toHaveBeenCalledTimes(2)
   const requested={apiPath:'/api/v2/integer/catalog/device-archive/export',query:{site_id:'8',requested_launch_id:'a'.repeat(32)},suggestedName:'report.csv'}
   await bridge.downloadBackendResource(requested)
   expect(ipc.invoke).toHaveBeenLastCalledWith(DESKTOP_IPC.downloadBackendResource,requested)

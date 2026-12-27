@@ -54,6 +54,10 @@ export function createElectronAdapter(bridge: NetConsoleDesktopBridge): Platform
       if (!bridge.requestV2NativeCollection) throw new Error('V2 原生采集入口未加载，请完全退出 NetConsole 后重启')
       return bridge.requestV2NativeCollection(request)
     },
+    startV2DeviceDiagnosticBatch: async request => {
+      if (!bridge.startV2DeviceDiagnosticBatch) throw new Error('V2 璁惧璇婃柇鎵归噺鍏ュ彛鏈姞杞?')
+      return bridge.startV2DeviceDiagnosticBatch(request)
+    },
     configureV2Ssh: async request => {
       if (!bridge.configureV2Ssh) throw new Error('设备连接配置入口不可用')
       return bridge.configureV2Ssh(request)

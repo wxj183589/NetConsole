@@ -1,11 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import { runDeviceDiagnosticBatch } from '../src/main/device-diagnostic-batch'
+import { requestDeviceDiagnosticBatch, runDeviceDiagnosticBatch, validateDeviceDiagnosticBatchTargets } from '../src/main/device-diagnostic-batch'
 
 const targets = [
-  { device_id: '31', address_id: '41', role: 'PRIMARY' as const, address: '192.0.2.31' },
-  { device_id: '32', address_id: '42', role: 'BACKUP' as const, address: '192.0.2.32' },
-  { device_id: '33', address_id: '43', role: 'PRIMARY' as const, address: '192.0.2.33' },
+  { device_id: '31', address_id: '41' },
+  { device_id: '32', address_id: '42' },
+  { device_id: '33', address_id: '43' },
 ]
 
 describe('V2 device diagnostic batch', () => {
@@ -63,5 +63,35 @@ describe('V2 device diagnostic batch', () => {
         { ...targets[2], status: 'not_submitted' },
       ],
     })
+  })
+
+  it('requires an authorized Host request and validates the exact bounded integer target set before confirmation', async () => {
+    const authorized = vi.fn(() => true)
+    const confirm = vi.fn(async () => true)
+    const runTarget = vi.fn(async () => ({ status: 'raw_only' as const, raw_receipt_sha256: 'c'.repeat(64) }))
+    const request = { targets: targets.slice(0, 2) }
+
+    await expect(requestDeviceDiagnosticBatch(request, authorized, confirm, runTarget)).resolves.toMatchObject({ status: 'completed' })
+    expect(authorized).toHaveBeenCalledTimes(3)
+    expect(confirm).toHaveBeenCalledExactlyOnceWith(targets.slice(0, 2))
+    expect(runTarget).toHaveBeenCalledTimes(2)
+
+    expect(validateDeviceDiagnosticBatchTargets({ targets: [{ device_id: '0', address_id: '41' }] })).toBeUndefined()
+    expect(validateDeviceDiagnosticBatchTargets({ targets: [{ device_id: '31', address_id: '41' }, { device_id: '31', address_id: '41' }] })).toBeUndefined()
+    expect(validateDeviceDiagnosticBatchTargets({ targets: [{ device_id: '9223372036854775808', address_id: '41' }] })).toBeUndefined()
+    const denied = vi.fn(() => false)
+    await expect(requestDeviceDiagnosticBatch(request, denied, confirm, runTarget)).resolves.toEqual({ status: 'failed', items: [] })
+    expect(confirm).toHaveBeenCalledOnce()
+  })
+
+  it('does not admit any target when the Host confirmation is cancelled', async () => {
+    const runTarget = vi.fn()
+    const result = await requestDeviceDiagnosticBatch({ targets: targets.slice(0, 2) }, () => true, async () => false, runTarget)
+
+    expect(result).toEqual({ status: 'cancelled', items: [
+      { ...targets[0], status: 'cancelled' },
+      { ...targets[1], status: 'cancelled' },
+    ] })
+    expect(runTarget).not.toHaveBeenCalled()
   })
 })
