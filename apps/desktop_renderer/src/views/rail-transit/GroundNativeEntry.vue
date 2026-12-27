@@ -305,7 +305,7 @@ const ownerRows = computed(() => unattendedStatus.value
     .map(([key, owner]) => ({ key, label: unattendedOwnerLabel(key), state: ownerStateLabel(owner.state, key), drain: ownerDrainLabel(owner.drain) }))
   : [])
 const unattendedHistoryTasks = computed(() => (unattendedTasks.value?.other_runs || []).flatMap(run => run.tasks.map(task => ({
-  owner: run.owner==='mr_mesh_switch_history'?'MR 主链路切换记录':unattendedOwnerLabel(run.owner),
+  owner: run.owner==='mr_mesh_switch_history'?'MR 主链路切换记录':run.owner==='mr_channel_busy'?'MR Channel Busy':unattendedOwnerLabel(run.owner as UnattendedOwner),
   taskId: String(task.task_id),
   sessionId: String(task.session_id),
   state: unattendedTaskStateLabel(task.state),

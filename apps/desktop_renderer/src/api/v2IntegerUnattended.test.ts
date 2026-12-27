@@ -237,6 +237,25 @@ it('validates ordinary switch inventory host session and rejects cross-operation
   vi.stubGlobal('fetch',vi.fn(async()=>json(wrong)))
   await expect(getIntegerUnattendedTasks(scope)).rejects.toThrow('Host')
 })
+it('reads and cancels exact MR Channel Busy Tasks from the JobCenter snapshot', async () => {
+  const task={task_id:'9007199254740998',session_id:'9007199254740999',operation:'MR_CHANNEL_BUSY',state:'RUNNING',
+    outcome:null,fact_count:null,individual_cancel_available:true}
+  const snapshot={...ready,coverage:'CURRENT_HOST_BOUND_ONLY',
+    owners:{...ready.owners,mr_mesh_link:{configured:true,state:'BUSY',drain:'NOT_PROBED'}},
+    quick_ping_task:{status:'NOT_BOUND',task:null},
+    other_runs:[{owner:'mr_channel_busy',identity_origin:'HOST_BOUND_SESSION',run_id:null,
+      session_id:task.session_id,tasks_binding:'READ',tasks:[task]}]}
+  vi.stubGlobal('fetch',vi.fn(async()=>json(snapshot)))
+  const tasks=await getIntegerUnattendedTasks(scope)
+  expect(tasks.other_runs[0]?.tasks[0]?.operation).toBe('MR_CHANNEL_BUSY')
+  const cancelResponse={site_id:scope.siteId,launch_id:scope.launchId,task_id:task.task_id,
+    session_id:task.session_id,operation:task.operation,state:'CANCELLED',drain:'DRAINED'}
+  const cancelFetch=vi.fn(async(_input:RequestInfo|URL)=>json(cancelResponse))
+  vi.stubGlobal('fetch',cancelFetch)
+  await expect(cancelIntegerFiniteTask(scope,{taskId:task.task_id,sessionId:task.session_id,operation:task.operation}))
+    .resolves.toMatchObject({state:'CANCELLED',drain:'DRAINED'})
+  expect(String(cancelFetch.mock.calls[0]![0])).toContain('operation=MR_CHANNEL_BUSY')
+})
 
 
 it('cancels exact current finite task and rejects a mismatched or optimistic drain response',async()=>{
