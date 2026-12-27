@@ -4,6 +4,57 @@ import { expect, it, vi } from 'vitest'
 import RailHistoryV2View from './RailHistoryV2View.vue'
 import { clearSiteContext, setActiveSiteContext } from '../../stores/siteContext'
 import { apiRequest } from '../../api/client'
+
+it('loads earlier MESH sessions from the next backend page', async () => {
+  const requests: URL[] = []
+  const firstPage = Array.from({ length: 100 }, (_, index) => ({
+    session_id: 'mesh-' + (index + 1),
+    site_id: 'sim',
+    mr_name: 'MR-' + (index + 1),
+    train_name: 'Train',
+    mr_role: 'CT',
+    original_filename: 'mesh-' + (index + 1) + '.log',
+  }))
+  vi.mocked(apiRequest).mockImplementation(async (path) => {
+    const url = new URL(String(path), 'http://localhost')
+    if (url.pathname.endsWith('/rail-transit/mesh-analysis/sessions')) {
+      requests.push(url)
+      const page = Number(url.searchParams.get('page'))
+      return page === 1
+        ? { items: firstPage, total: 101, page, page_size: 100 }
+        : { items: [{ ...firstPage[0], session_id: 'mesh-101', mr_name: 'MR-101', original_filename: 'mesh-101.log' }], total: 101, page, page_size: 100 }
+    }
+    return { items: [], total: 0 }
+  })
+  setActiveSiteContext({ site_id: 'sim', revision: 'r1' })
+  const wrapper = shallowMount(RailHistoryV2View, { global: { stubs: {
+    ElTabs: { emits: ['update:modelValue'], template: '<div><button id="mesh-tab" @click="$emit(\'update:modelValue\', \'mesh\')">MESH</button><slot/></div>' },
+    ElTabPane: { props: ['name'], template: '<div v-if="name === \'mesh\'"><slot/></div>' },
+    ElSelect: { props: ['modelValue'], emits: ['update:modelValue'], template: '<select :aria-label="$attrs[\'aria-label\']" :value="modelValue"><slot/></select>' },
+    ElOption: { props: ['label', 'value'], template: '<option :value="value">{{ label }}</option>' },
+    ElButton: { template: '<button><slot/></button>' },
+    V2QueryToolbar: false,
+    ArchiveMeshApEvidence: false,
+  } } })
+  try {
+    await flushPromises()
+    await wrapper.get('#mesh-tab').trigger('click')
+    await flushPromises()
+    expect(requests.map((url) => url.searchParams.get('page'))).toEqual(['1'])
+    expect(wrapper.get('select[aria-label="MESH 会话"]').findAll('option')).toHaveLength(100)
+    const loadEarlier = wrapper.findAll('button').find((button) => button.text() === '加载更早会话')
+    expect(loadEarlier).toBeDefined()
+    await loadEarlier!.trigger('click')
+    await flushPromises()
+    expect(requests.map((url) => url.searchParams.get('page'))).toEqual(['1', '2'])
+    expect(requests[1]?.searchParams.get('page_size')).toBe('100')
+    expect(wrapper.get('select[aria-label="MESH 会话"]').findAll('option')).toHaveLength(101)
+    expect(wrapper.findAll('button').some((button) => button.text() === '加载更早会话')).toBe(false)
+  } finally {
+    wrapper.unmount()
+    clearSiteContext()
+  }
+})
 vi.mock('../../api/client', async orig => ({
   ...await orig<typeof import('../../api/client')>(), apiRequest: vi.fn(), getHealth: vi.fn(async () => ({data_root:'isolated'})),
 }))
