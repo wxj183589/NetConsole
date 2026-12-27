@@ -6,6 +6,7 @@ import {
   coordinateSiteSwitch,
   CURRENT_SITE_CHANGED_EVENT,
   notifyBeforeSiteSwitch,
+  notifySiteContextChanged,
   observeDesktopSiteCommits,
   SITE_CONTEXT_CHANGED_EVENT,
   SITE_SWITCH_METADATA_EVENT,
@@ -221,6 +222,31 @@ describe('site switch coordination', () => {
     await expect(firstSwitch).resolves.toBe('completed')
     await expect(secondSwitch).resolves.toBe('completed')
     expect(second.confirm).toHaveBeenCalledOnce()
+    expect(getSiteContextSnapshot()).toEqual({ siteId: 'line-c', displayName: '线路 C', revision: 'rev-c' })
+  })
+
+  it('rejects a late switch response after another desktop window commits a newer site', async () => {
+    setActiveSiteContext({ site_id: 'line-a', display_name: '线路 A', revision: 'rev-a' })
+    let finishActivation: ((value: unknown) => void) | undefined
+    const coordinator = {
+      isBlocked: () => false,
+      confirm: vi.fn(async () => true),
+      preflight: vi.fn(async () => undefined),
+      prepareWorkspace: vi.fn(async () => ({ previous: true })),
+      activate: vi.fn(() => new Promise((resolve) => { finishActivation = resolve })),
+      restart: vi.fn(async () => undefined),
+      restoreWorkspace: vi.fn(async () => undefined),
+    }
+
+    const switching = coordinateSiteSwitch(
+      { siteId: 'line-b', displayName: '线路 B' },
+      coordinator,
+    )
+    await vi.waitFor(() => expect(coordinator.activate).toHaveBeenCalledOnce())
+    notifySiteContextChanged({ site_id: 'line-c', display_name: '线路 C', revision: 'rev-c' })
+    finishActivation?.({ site_id: 'line-b', display_name: '线路 B', revision: 'rev-b', restart_required: false })
+
+    await expect(switching).resolves.toBe('cancelled')
     expect(getSiteContextSnapshot()).toEqual({ siteId: 'line-c', displayName: '线路 C', revision: 'rev-c' })
   })
 
