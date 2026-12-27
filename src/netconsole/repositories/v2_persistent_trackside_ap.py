@@ -259,8 +259,9 @@ def _switch_port_evidence(dynamic, site_id, candidates, ambiguous, is_current_sw
             ) else None
             if rx is not None and not math.isfinite(rx):
                 rx = None
-            if link is not None or rx is not None:
-                result[ap] = row[4], link, rx
+            status = status.strip() if isinstance(status, str) and status.strip() else None
+            if link is not None or rx is not None or status is not None:
+                result[ap] = row[4], link, rx, status
     return result
 
 
@@ -670,7 +671,9 @@ def _project_page(rows,limit,evidence=None,*,static=None):
         vendor, vendor_updated = vendors.get(switch_id, (None, None))
         if optical_state in {"observed", "rx_unavailable"}:
             optical_time, rx = optics[0]
-        port_time, link, switch_rx = switch_ports.get(ap, (None, None, None)) if facts_available else (None, None, None)
+        port_time, link, switch_rx, switch_port_status = (
+            switch_ports.get(ap, (None, None, None, None)) if facts_available else (None, None, None, None)
+        )
         times = [stamp for stamp in (lldp_time, optical_time, port_time) if stamp is not None]
         # Keep independent observation timestamps: physical port status
         # does not prove AP reachability or threshold alarm state.
@@ -691,6 +694,7 @@ def _project_page(rows,limit,evidence=None,*,static=None):
             "switch_vendor_source": "USER_CONFIRMED" if vendor is not None else None,
             "switch_vendor_updated_at_ns": vendor_updated, "interface_name": interface,
             "link_status": link, "ap_mac": mac, "ap_name": name, "switch_rx_power": switch_rx,
+            "switch_port_status": switch_port_status,
             "switch_optical_status": None, "ap_rx_power": rx, "ap_optical_status": None,
             "updated_at": str(max(times)) if times else None,
         })

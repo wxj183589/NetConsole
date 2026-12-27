@@ -3,7 +3,8 @@ type IntegerWireId = number | string
 export const TRACKSIDE_AP_COLUMNS = [
   ['site', '站点'], ['device_name', '车站交换机'], ['switch_vendor', '交换机厂商'],
   ['interface_name', '接口'], ['link_status', '链路'], ['ap_mac', 'AP MAC'], ['ap_name', 'AP名称'],
-  ['switch_rx_power', '交换机侧收光光衰'], ['switch_optical_status', '交换机侧光衰状态'],
+  ['switch_rx_power', '交换机侧收光光衰'], ['switch_port_status', '交换机端口报告状态'],
+  ['switch_optical_status', '交换机侧光衰状态'],
   ['ap_rx_power', 'AP侧收光光衰'], ['ap_optical_status', 'AP侧光衰状态'], ['updated_at', '业务更新时间'],
 ] as const
 export type TracksideApColumn = typeof TRACKSIDE_AP_COLUMNS[number][0]
@@ -57,6 +58,7 @@ export interface TracksideApBusinessRow {
   ap_mac: string | null
   ap_name: string
   switch_rx_power: number | null
+  switch_port_status?: string | null
   switch_optical_status: string | null
   ap_rx_power: number | null
   ap_optical_status: string | null
@@ -260,7 +262,7 @@ export function assertTracksideApPage(
     if (row.planning_count !== undefined && (!Number.isSafeInteger(row.planning_count) || row.planning_count < 0
       || (row.planning_count > 0) !== (row.planning_state === 'segment_recorded'))) throw new Error('AP 规划数量无效')
     const portTime = row.switch_port_observed_at_ns ?? null
-    const observedPort = row.link_status !== null || row.switch_rx_power !== null
+    const observedPort = row.link_status !== null || row.switch_rx_power !== null || row.switch_port_status != null
     if (row.ac_id !== null) tracksideApId(row.ac_id)
     if (row.switch_device_id != null) tracksideApId(row.switch_device_id)
     if (row.switch_address_id != null) tracksideApId(row.switch_address_id)
@@ -274,7 +276,7 @@ export function assertTracksideApPage(
       || !['reported_ip_match', 'ambiguous', 'not_observed', 'unavailable'].includes(row.association_state)
       || !['observed', 'rx_unavailable', 'ambiguous', 'not_observed', 'unavailable'].includes(row.ap_optical_state)
       || ![row.site, row.device_name, row.switch_vendor, row.interface_name, row.link_status, row.ap_mac,
-        row.switch_optical_status, row.ap_optical_status].every(nullableText)
+        row.switch_port_status ?? null, row.switch_optical_status, row.ap_optical_status].every(nullableText)
       || ![row.switch_rx_power, row.ap_rx_power].every(nullablePower)
       || (row.switch_vendor !== null ? (
         row.association_state !== 'reported_ip_match' || row.switch_device_id == null
@@ -320,7 +322,7 @@ export function assertTracksideApPage(
 
 export function tracksideApDisplayValue(row: TracksideApBusinessRow, key: TracksideApColumn): string {
   const value = row[key]
-  if (value === null) return '未知'
+  if (value == null) return '未知'
   if (key !== 'updated_at') return String(value)
   // Keep the exact witnessed ns timestamp; readable local time is only a
   // presentation of the same timestamp, not a current collection claim.
