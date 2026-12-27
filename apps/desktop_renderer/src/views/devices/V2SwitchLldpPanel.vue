@@ -53,6 +53,7 @@ const portChanges = ref<{
 }[]>([])
 const portState = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
 const portError = ref('')
+const portHistoryError = ref('')
 const portCollectionAvailable = ref(false)
 const portCollectionAvailabilityState = ref<'idle' | 'ready'>('idle')
 const portCollecting = ref(false)
@@ -109,6 +110,7 @@ function reset() {
   portPage.value = undefined
   portState.value = 'idle'
   portError.value = ''
+  portHistoryError.value = ''
   portCollectionGeneration += 1
   portCollectionAvailable.value = false
   portCollectionAvailabilityState.value = 'idle'
@@ -230,13 +232,22 @@ async function readPortInventory() {
   portRequest = current
   portState.value = 'loading'
   portError.value = ''
+  portHistoryError.value = ''
   portPage.value = undefined
   try {
     const result = await getSwitchPortInventory({
       siteId: props.siteId, launchId: props.launchId, deviceId: props.deviceId, addressId: addressId.value,
     }, current.signal)
     if (portRequest !== current || current.signal.aborted) return
-    const previous = lastPortPage.value ?? await readPreviousPortInventory(result, current.signal)
+    let previous = lastPortPage.value
+    if (!previous) {
+      try {
+        previous = await readPreviousPortInventory(result, current.signal)
+      } catch (cause) {
+        if (current.signal.aborted || portRequest !== current) return
+        portHistoryError.value = cause instanceof Error ? cause.message : '上次端口 History 无法核对'
+      }
+    }
     if (portRequest !== current || current.signal.aborted) return
     portCompared.value = previous?.status === 'observed' && result.status === 'observed'
       && previous.evidence !== result.evidence
@@ -653,8 +664,9 @@ onUnmounted(reset)
         {{ portState === 'loading' ? '读取中…' : '读取 SWITCH_PORT_INVENTORY' }}
       </button>
       <p v-if="portState === 'error'" role="alert">{{ portError }}</p>
-      <p v-else-if="portState === 'ready' && portPage?.status === 'absent'" role="status">暂无已验证的交换机端口 Current 快照。</p>
-      <template v-else-if="portState === 'ready' && portPage?.status === 'observed'">
+      <p v-if="portHistoryError && portState === 'ready'" role="status">当前端口 Current 已读取。上次 History 无法核对，未生成变化对比。{{ portHistoryError }}</p>
+      <p v-if="portState === 'ready' && portPage?.status === 'absent'" role="status">暂无已验证的交换机端口 Current 快照。</p>
+      <template v-if="portState === 'ready' && portPage?.status === 'observed'">
         <p role="status">已读取 {{ portPage.items.length }} 个端口；观测时间 {{ portPage.observed_at_ns }}；原始证据摘要 {{ portPage.evidence }}。</p>
         <section v-if="portCompared" aria-label="端口与 LLDP 变化" role="status">
           <p v-if="portChanges.length">与上次 Current 相比</p>
