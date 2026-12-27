@@ -178,3 +178,20 @@ def test_adapter_releases_retained_owner_after_later_terminal_read():
 
     assert result.outcome == "OBSERVED"
     assert adapter._prepared == {}
+
+
+def test_adapter_preserves_unconfirmed_drain_for_parent_recovery():
+    evidence = _evidence(
+        "FIT_AP_OPTICAL", outcome="DRAIN_UNCONFIRMED", refs=(), digest=None,
+    )
+    evidence.fact_count = None
+    coordinator = _Coordinator("FIT_AP_OPTICAL", evidence)
+    adapter = CatalogAcFitApParentChildAdapter(coordinator, "FIT_AP_OPTICAL")
+    prepared = _prepare(adapter, "FIT_AP_OPTICAL")
+
+    result = adapter.dispatch_parent_child(prepared)
+
+    assert result.outcome == "DRAIN_UNCONFIRMED"
+    assert adapter._prepared[(101, 102)] is prepared
+    assert adapter.read_parent_child(101, 102) == result
+    assert adapter._prepared[(101, 102)] is prepared
