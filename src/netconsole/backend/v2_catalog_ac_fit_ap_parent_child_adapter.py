@@ -21,6 +21,11 @@ class PreparedAcFitApChild:
     request_id: str
     task_id: int
     session_id: int
+    source_id: int
+    generation_id: int
+    device_id: int
+    address_id: int
+    role: str
     coordinator: object
     native_prepared: object
 
@@ -38,6 +43,7 @@ class CatalogAcFitApParentChildAdapter:
         self._child_kind = child_kind
         self._operation = expected_operation
         self._prepared: dict[tuple[int, int], PreparedAcFitApChild] = {}
+        self._identities: dict[tuple[int, int], tuple[int, int, int, int, str]] = {}
         self._lock = RLock()
 
     def prepare_parent_child_target(self, *, parent_task_id, child_ref, scope, identity, request_id, admit):
@@ -52,19 +58,26 @@ class CatalogAcFitApParentChildAdapter:
         admission = getattr(binding, "admission", None)
         if (type(getattr(admission, "task_id", None)) is not int
                 or type(getattr(admission, "session_id", None)) is not int
+                or type(getattr(admission, "source_id", None)) is not int
+                or type(getattr(admission, "generation_id", None)) is not int
+                or type(getattr(admission, "device_id", None)) is not int
+                or type(getattr(admission, "address_id", None)) is not int
+                or type(getattr(admission, "role", None)) is not str
                 or admission.operation != self._operation
                 or (admission.device_id, admission.address_id, admission.role)
                     != (identity.target_id, identity.address_id, identity.address_role)):
             raise PermissionError("native AC/FIT-AP admission differs from exact parent child")
         prepared = PreparedAcFitApChild(
             parent_task_id, child_ref, self._child_kind, self._operation, request_id,
-            admission.task_id, admission.session_id, self._coordinator, native_prepared,
+            admission.task_id, admission.session_id, admission.source_id, admission.generation_id,
+            admission.device_id, admission.address_id, admission.role, self._coordinator, native_prepared,
         )
         key = (prepared.task_id, prepared.session_id)
         with self._lock:
-            if key in self._prepared:
+            if key in self._identities:
                 raise PermissionError("native AC/FIT-AP task already belongs to a parent child")
             self._prepared[key] = prepared
+            self._identities[key] = self._identity(prepared)
         return prepared
 
     def dispatch_parent_child(self, prepared):
@@ -74,7 +87,10 @@ class CatalogAcFitApParentChildAdapter:
             if self._prepared.get((prepared.task_id, prepared.session_id)) is not prepared:
                 raise PermissionError("prepared AC/FIT-AP child identity changed")
         evidence = self._coordinator.dispatch_parent_child(prepared.native_prepared)
-        self._verify_evidence(evidence, prepared.task_id, prepared.session_id, prepared.operation, require_terminal=True)
+        self._verify_evidence(
+            evidence, prepared.task_id, prepared.session_id, prepared.operation,
+            expected_identity=self._identity(prepared), require_terminal=True,
+        )
         self._forget_terminal(prepared.task_id, prepared.session_id)
         return evidence
 
@@ -85,23 +101,42 @@ class CatalogAcFitApParentChildAdapter:
         if (getattr(result, "task_id", None), getattr(result, "session_id", None)) != (task_id, session_id):
             raise PermissionError("native AC/FIT-AP persisted result identity differs")
         if hasattr(result, "operation"):
-            self._verify_evidence(result, task_id, session_id, self._operation, require_terminal=False)
+            with self._lock:
+                expected_identity = self._identities.get((task_id, session_id))
+            self._verify_evidence(
+                result, task_id, session_id, self._operation,
+                expected_identity=expected_identity, require_terminal=False,
+            )
             if getattr(result, "outcome", None) in _TERMINAL_OUTCOMES:
-                self._forget_terminal(task_id, session_id)
+                self._forget_terminal(task_id, session_id, preserve_identity=False)
         return result
 
-    def _forget_terminal(self, task_id: int, session_id: int) -> None:
+    @staticmethod
+    def _identity(prepared: PreparedAcFitApChild) -> tuple[int, int, int, int, str]:
+        return (prepared.source_id, prepared.generation_id, prepared.device_id, prepared.address_id, prepared.role)
+
+    def _forget_terminal(self, task_id: int, session_id: int, *, preserve_identity=True) -> None:
         """Release strong owner references after exact terminal evidence is verified."""
         with self._lock:
             self._prepared.pop((task_id, session_id), None)
+            if not preserve_identity:
+                self._identities.pop((task_id, session_id), None)
 
     @staticmethod
-    def _verify_evidence(evidence, task_id, session_id, operation, *, require_terminal):
+    def _verify_evidence(evidence, task_id, session_id, operation, *, expected_identity, require_terminal):
         if (type(getattr(evidence, "task_id", None)) is not int
                 or type(getattr(evidence, "session_id", None)) is not int
                 or (evidence.task_id, evidence.session_id, getattr(evidence, "operation", None))
                     != (task_id, session_id, operation)):
             raise PermissionError("native AC/FIT-AP result differs from exact integer Task")
+        if expected_identity is not None:
+            evidence_identity = tuple(getattr(evidence, name, None) for name in (
+                "source_id", "generation_id", "device_id", "address_id", "role",
+            ))
+            if (any(type(value) is not expected_type for value, expected_type in zip(
+                    evidence_identity, (int, int, int, int, str), strict=True))
+                    or evidence_identity != expected_identity):
+                raise PermissionError("native AC/FIT-AP result identity differs from prepared child")
         outcome = getattr(evidence, "outcome", None)
         if outcome not in _ALLOWED_OUTCOMES or require_terminal and outcome not in _TERMINAL_OUTCOMES:
             raise PermissionError("native AC/FIT-AP result is not a confirmed terminal outcome")
