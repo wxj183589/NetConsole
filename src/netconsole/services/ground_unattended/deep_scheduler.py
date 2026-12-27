@@ -363,6 +363,7 @@ class DeepMrCollectionScheduler:
                 break
             operations_by_end: dict[str, str] = {}
             failures = []
+            candidate_start_attempted = False
             for endpoint in selected:
                 decision = self.policy.can_start(
                     site_id=self.site_id,
@@ -381,6 +382,7 @@ class DeepMrCollectionScheduler:
                 try:
                     request = self._build_start_request(endpoint, profile)
                     start_attempted = True
+                    candidate_start_attempted = True
                     self.repository.add_event(
                         run_id=run_id,
                         event_type="unattended_deep_fping_starting",
@@ -479,6 +481,10 @@ class DeepMrCollectionScheduler:
                 self.repository.update_train_run(
                     run_id,
                     candidate.train_id,
+                    attempt_count=(
+                        int(train.get("attempt_count") or 0)
+                        + int(candidate_start_attempted)
+                    ),
                     failure_reason="；".join(failures),
                 )
             if started_in_batch >= profile.start_batch_size:
