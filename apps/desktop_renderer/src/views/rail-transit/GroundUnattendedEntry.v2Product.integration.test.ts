@@ -16,6 +16,8 @@ const runtime = vi.hoisted(() => ({
   listeners: new Set<(status: BackendStatus) => void>(),
   requests: [] as { path: string; query: URLSearchParams; method: string; signal?: AbortSignal | null }[],
   taskRuns: [] as unknown[],
+  quickPingTask: undefined as unknown,
+  quickPingBatchTasks: undefined as unknown[] | undefined,
   drainState: 'OPEN' as 'OPEN' | 'DRAIN_PENDING' | 'DRAINED' | 'DRAIN_FAILED',
   stopResults: [] as Array<'DRAIN_PENDING' | 'DRAINED' | 'DRAIN_FAILED'>,
   stopGate: undefined as Promise<void> | undefined,
@@ -201,7 +203,10 @@ function installTransport() {
           ]}]})
       }
       case 'unattended/tasks': await runtime.taskGate;return runtime.failTasks ? response({ detail: 'Task evidence unavailable' }, 403) : response({
-        ...aggregateSnapshot(), coverage: 'CURRENT_HOST_BOUND_ONLY', quick_ping_task: { status: 'NOT_BOUND', task: null }, other_runs: runtime.taskRuns,
+        ...aggregateSnapshot(), coverage: 'CURRENT_HOST_BOUND_ONLY',
+        quick_ping_task: runtime.quickPingTask ? { status: 'READ', task: runtime.quickPingTask } : { status: 'NOT_BOUND', task: null },
+        ...(runtime.quickPingBatchTasks ? { quick_ping_batch_tasks: runtime.quickPingBatchTasks } : {}),
+        other_runs: runtime.taskRuns,
       })
       case 'unattended/start': {
         runtime.planBody = JSON.parse(String(options.body))
@@ -326,6 +331,8 @@ beforeEach(() => {
   runtime.config.integerPersistentReadOnly = scope
   runtime.requests.length = 0
   runtime.taskRuns = []
+  runtime.quickPingTask = undefined
+  runtime.quickPingBatchTasks = undefined
   runtime.statusError = 0; runtime.wrongStatusLaunch = false
   runtime.groundSyslogTerminalRecovery = false
   runtime.drainState = 'OPEN'; runtime.stopResults = []; runtime.stopGate = undefined; runtime.failTasks = false;runtime.taskGate=undefined;runtime.failStatus=false;runtime.loseStopResponse=false; runtime.failCatalog=false;runtime.failListener=false;runtime.catalogGate=undefined;runtime.batchMode=false
@@ -507,6 +514,18 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       expect(wrapper.text()).toContain('尚不支持全部业务一次启动')
       expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).not.toContain('Task ')
 
+    } finally { wrapper.unmount() }
+  })
+
+  it('shows direct and batch Quick Ping task evidence in the formal Ground entry', async () => {
+    runtime.quickPingTask = { task_id: 21, session_id: 22, persisted_state: 'COMPLETED', fact_evidence: 'VERIFIED', verified_facts: 3 }
+    runtime.quickPingBatchTasks = [{ task_id: 23, session_id: 24, operation: 'QUICK_PING', state: 'COMPLETED', native_outcome: 'COMPLETED', fact_count: 3, individual_cancel_available: false }]
+    const wrapper = await openPage('quick-ping')
+    try {
+      const feedback = '[data-testid=\"v2-unattended-history-feedback\"]'
+      await vi.waitFor(() => expect(wrapper.find(feedback).exists()).toBe(true))
+      const text = wrapper.get(feedback).text()
+      expect(text.match(/快速 Ping · 已完成 · 事实已观测 · 事实 3/g)).toHaveLength(2)
     } finally { wrapper.unmount() }
   })
 
