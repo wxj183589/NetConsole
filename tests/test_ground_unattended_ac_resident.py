@@ -126,6 +126,11 @@ def _supervisor(
     return supervisor, repository, mesh
 
 
+def _dispatch_ground_orchestration(supervisor: GroundUnattendedSupervisor) -> None:
+    while supervisor.task_scheduler.run_once("GROUND_ORCHESTRATION") is not None:
+        pass
+
+
 def _heartbeat_fixture(tmp_path: Path):
     supervisor, repository, mesh = _supervisor(tmp_path)
     repository.save_heartbeat_config(
@@ -894,7 +899,9 @@ def test_concurrent_stop_requests_share_one_durable_operation(tmp_path: Path) ->
     active = repository.list_operations(run_id="run-1", active_only=True)
     assert len(active) == 1
     assert {response.operation_id for response in responses} == {active[0]["operation_id"]}
-    assert len(supervisor._commands) == 1
+    _dispatch_ground_orchestration(supervisor)
+    supervisor._handle_commands()
+    assert repository.get_operation(active[0]["operation_id"])["operation_state"] == "RUNNING"
 
 
 @pytest.fixture
@@ -944,6 +951,7 @@ def test_stop_intent_is_not_overwritten_by_pause_or_resume(control_state_only) -
     # 模拟在 stop 已持久化后仍滞留于队列中的旧命令，消费端必须再次校验状态。
     supervisor.request("pause")
     supervisor.request("resume")
+    _dispatch_ground_orchestration(supervisor)
     supervisor._handle_commands()
 
     run = repository.get_run("run-1")
@@ -961,6 +969,7 @@ def test_pause_and_resume_only_allow_exact_state_transitions(control_state_only)
     assert resume_error.value.code == "RUN_NOT_RESUMABLE"
 
     service.pause("site-a")
+    _dispatch_ground_orchestration(supervisor)
     supervisor._handle_commands()
     assert repository.get_run("run-1")["state"] == "PAUSED"
 
@@ -969,6 +978,7 @@ def test_pause_and_resume_only_allow_exact_state_transitions(control_state_only)
     assert pause_error.value.code == "RUN_NOT_PAUSABLE"
 
     service.resume("site-a")
+    _dispatch_ground_orchestration(supervisor)
     supervisor._handle_commands()
     assert repository.get_run("run-1")["state"] == "RUNNING"
 
