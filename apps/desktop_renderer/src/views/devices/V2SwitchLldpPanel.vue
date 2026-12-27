@@ -603,6 +603,7 @@ onUnmounted(reset)
     </template>
     <template v-else-if="page?.status === 'observed'">
       <p>观测时间 (Unix ns)：{{ page.observed_at_ns }}</p>
+      <p>原始证据摘要：{{ page.evidence }}</p>
       <p v-if="!page.items.length" role="status">已验证：0 个邻居。</p>
       <ul v-else>
         <li v-for="(row, index) in page.items" :key="index">
@@ -654,7 +655,7 @@ onUnmounted(reset)
       <p v-if="portState === 'error'" role="alert">{{ portError }}</p>
       <p v-else-if="portState === 'ready' && portPage?.status === 'absent'" role="status">暂无已验证的交换机端口 Current 快照。</p>
       <template v-else-if="portState === 'ready' && portPage?.status === 'observed'">
-        <p role="status">已读取 {{ portPage.items.length }} 个端口；观测时间 {{ portPage.observed_at_ns }}。</p>
+        <p role="status">已读取 {{ portPage.items.length }} 个端口；观测时间 {{ portPage.observed_at_ns }}；原始证据摘要 {{ portPage.evidence }}。</p>
         <section v-if="portCompared" aria-label="端口与 LLDP 变化" role="status">
           <p v-if="portChanges.length">与上次 Current 相比</p>
           <p v-else>端口记录、链路状态和 LLDP 邻居未变化。</p>
