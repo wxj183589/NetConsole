@@ -1258,6 +1258,19 @@ it.each(['partial', 'cancelled'] as const)('binds %s AC batch evidence to the ex
     if (id === fourth.task_id) return task(fourth, 'RAW_ONLY', 'RAW_ONLY')
     throw new Error('HTTP 403')
   })
+  mocks.getCollectionHistory.mockReset().mockImplementation(async (historyScope) => {
+    const item = [first, fourth].find(target => target.ac_id === historyScope.deviceId)
+    if (!item) return { items: [], next_cursor: null }
+    return {
+      site_id: scope.siteId, launch_id: scope.launchId, operation: 'AC_FIT_AP_RESOURCES',
+      device_id: item.ac_id, address_id: item.address_id, evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX',
+      items: [{ task_id: item.task_id, session_id: item.session_id, site_id: scope.siteId, operation: 'AC_FIT_AP_RESOURCES',
+        source_id: '2', generation_id: '3', device_id: item.ac_id, address_id: item.address_id, role: item.role,
+        observed_at_ns: '55', outcome: item.state === 'observed' ? 'OBSERVED' : 'RAW_ONLY', fact_count: item.fact_count,
+        raw_receipt_sha256: item.raw_receipt_sha256, raw_file_id: 'e'.repeat(32), receipt_file_id: 'f'.repeat(32),
+        raw_locator: 'ac_fit_ap_resources/session/1.raw' }],
+    }
+  })
   mocks.getCollectionHistoryRaw.mockClear()
   mocks.getCollectionHistoryRawEvidence.mockReset().mockResolvedValueOnce(bytes({
     'display wlan ap all': 'Backup actual output\n<raw text>',
@@ -1275,6 +1288,10 @@ it.each(['partial', 'cancelled'] as const)('binds %s AC batch evidence to the ex
     await rows[0]!.trigger('click')
     await flushPromises()
     expect(wrapper.get(view).text()).toContain('192.0.2.9 · 备用管理地址')
+    expect(mocks.getCollectionHistory).toHaveBeenCalledWith(expect.objectContaining({
+      operation: 'AC_FIT_AP_RESOURCES', deviceId: first.ac_id, addressId: first.address_id,
+      collectionId: first.session_id, role: first.role,
+    }), expect.anything())
     expect(wrapper.get(output).text()).toContain('Backup actual output\n<raw text>')
     await wrapper.get('[data-testid="native-ac-batch-evidence-command"]').setValue('display wlan ap all address')
     expect(wrapper.get(output).text()).toBe('Backup address output')
@@ -1311,7 +1328,7 @@ it.each(['partial', 'cancelled'] as const)('binds %s AC batch evidence to the ex
     await flushPromises()
     expect(wrapper.get(view).text()).toContain('与本次批次记录不一致')
     expect(mocks.getCollectionHistoryRawEvidence).toHaveBeenCalledTimes(2)
-    expect(mocks.getCollectionHistory).toHaveBeenCalledTimes(historyReads)
+    expect(mocks.getCollectionHistory).toHaveBeenCalledTimes(historyReads + 2)
     expect(mocks.getCollectionHistoryRaw).not.toHaveBeenCalled()
 
     const rawOnly = '部分采集回显'.repeat(1400)
