@@ -138,12 +138,24 @@ it('preserves only exact approved V2 native collection scopes', async () => {
       { operation: 'fit-ap' as const, deviceId: '41', addressId: '43' },
       { operation: 'switch-port-inventory' as const, deviceId: '51', addressId: '53' },
       { operation: 'ac-fit-ap-resources' as const, deviceId: '61', addressId: '63' },
+      { operation: 'device-diagnostic' as const, deviceId: '71', addressId: '73' },
     ],
   }
   await expect(createElectronAdapter(bridge(runtime)).getRuntimeConfig()).resolves.toEqual(runtime)
   await expect(createElectronAdapter(bridge({ ...runtime, v2NativeCollectionScopes: [{
     operation: 'fit-ap' as const, deviceId: '0', addressId: '43',
   }] })).getRuntimeConfig()).rejects.toThrow()
+})
+
+it('accepts the V2 device diagnostic runtime capability', async () => {
+  const runtime = {
+    apiBaseUrl: 'http://127.0.0.1:43123',
+    apiToken: 'electron-test-token-abcdefghijklmnopqrstuvwxyz',
+    integerPersistentReadOnly: { siteId: '8', launchId: 'a'.repeat(32) },
+    v2LocalSshConfiguration: true as const,
+    v2RuntimeCollectionOperations: ['device-diagnostic' as const],
+  }
+  await expect(createElectronAdapter(bridge(runtime)).getRuntimeConfig()).resolves.toEqual(runtime)
 })
 
 it('accepts Mesh-Link cycle capability only alongside trusted integer runtime owner and local SSH configuration',async()=>{

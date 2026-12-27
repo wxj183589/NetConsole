@@ -160,7 +160,7 @@ export function validateRuntimeConfig(value: DesktopRuntimeConfig): DesktopRunti
     if (value.v2SwitchBatch !== undefined && (value.v2SwitchBatch !== true || !value.v2LocalSshConfiguration
       || !runtimeOperations?.includes('switch-lldp') || !runtimeOperations?.includes('switch-port-inventory'))) throw new Error('无效的 V2 交换机批量能力')
     if (runtimeOperations !== undefined && (!Array.isArray(runtimeOperations) || new Set(runtimeOperations).size !== runtimeOperations.length
-      || runtimeOperations.some(operation => !['fit-ap','switch-lldp','switch-port-inventory','ac-fit-ap-resources','mr-mesh-link','mr-mesh-switch-history','mr-channel-busy','ac-mesh-link','config-snapshot'].includes(operation)))) {
+      || runtimeOperations.some(operation => !['fit-ap','switch-lldp','switch-port-inventory','ac-fit-ap-resources','mr-mesh-link','mr-mesh-switch-history','mr-channel-busy','ac-mesh-link','config-snapshot','device-diagnostic'].includes(operation)))) {
       throw new Error('Electron 返回了无效的 V2 普通采集能力')
     }
     if (value.integerTest !== undefined || !persistent || typeof persistent.siteId !== 'string'
@@ -193,7 +193,7 @@ function validateNativeCollectionScopes(
     throw new Error('Electron 返回了无效的 V2 原生采集范围')
   }
   return value.map(item => {
-    if (!item || !['fit-ap', 'switch-lldp', 'switch-port-inventory', 'ac-fit-ap-resources', 'mr-mesh-link', 'ac-mesh-link', 'config-snapshot'].includes(item.operation)
+    if (!item || !['fit-ap', 'switch-lldp', 'switch-port-inventory', 'ac-fit-ap-resources', 'mr-mesh-link', 'ac-mesh-link', 'config-snapshot', 'device-diagnostic'].includes(item.operation)
       || !/^[1-9][0-9]{0,18}$/.test(item.deviceId) || !/^[1-9][0-9]{0,18}$/.test(item.addressId)) {
       throw new Error('Electron 返回了无效的 V2 原生采集范围')
     }
