@@ -120,19 +120,15 @@ AOCI 资产仅属于开发基础设施，不是 NetConsole 产品运行依赖。
 
 ## 6. 运行数据规则
 
-正式包和安装态通过 `HKLM\Software\NetConsole\DataRoot` 使用 `D:\NetConsoleData`；源码/Electron 的真实开发验收显式使用 `D:\NetConsoleData-dev` 这一长期开发 Authority。两者都通过 `PathResolver` 生成实际子目录，程序安装目录不能保存运行数据：
+V2 源码与安装包通过 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator` 进入持久运行。局点和四库目录以[整数身份与四库契约](../architecture/netconsole-v2/V2-INTEGER-FOUNDATION.md)为准。程序安装目录保存程序及随包资源，业务数据位于独立数据根。隔离自动化使用 `RuntimeMode.TEST` 与 [Workspace 测试目录](workspace-layout.md#3-测试数据构建和报告)。
 
-- `<data_root>/sites`：SQLite、局点数据、原始采集、解析库和正式业务文件；
-- `<data_root>/runtime/logs`：应用日志；
-- `<data_root>/runtime/cache`：Job、Export 和查询缓存；
-- `<data_root>/runtime/temp`：受控临时样本和一次性导出；
-- 自动测试只能使用显式 `<repository-parent>\test-data\NetConsole\<run-id>`，不依赖安装目录或当前工作目录。
+旧版安装器的 HKLM 指针和原局点目录见[历史数据根说明](../storage/DATA_ROOT.md#既有存储组件参考旧-hklm-指针和迁移流程不适用于-v2)。旧业务数据、原始日志和迁移证据依各自保留规则保护。
 
 正式报告写入用户选择的导出路径或业务 `outputs` 目录。原始日志、数据库、会话、备份和正式报告不得静默删除。仓库 `.local` 和根 `data` 若存在，只能作为历史迁移源或受控短期工具状态；不得承载 `D:\NetConsoleData-dev` 的完整副本。活动进程不得把业务数据写入这些目录，迁移核验后应移出仓库归档或删除。迁移和测试残留清理必须使用 `scripts/maintenance/` 的 dry-run/manifest/白名单工具，不得直接递归删除未知内容。
 
 ### 历史运行目录隔离
 
-`LocalAppData\NetConsole` 和 `LocalAppData\NetConsole\Development` 不是当前运行目录。它们只能在进程全部退出后作为只读迁移来源；若迁移报告已完成但这些目录仍出现新日志、数据库或 `-wal/-shm`，说明旧启动入口仍在写入，必须先停止并执行增量迁移。增量迁移只允许“缺失项复制 + 冲突保留”，禁止覆盖 `D:\NetConsoleData` 中已有文件或直接删除历史来源。
+`LocalAppData\NetConsole` 和 `LocalAppData\NetConsole\Development` 仅保留为历史来源。只读核验须先确认旧进程已经退出。发现新日志、数据库或 `-wal/-shm` 时保留原件并记录写入来源，交由历史数据维护流程处理。V1 批量历史导入暂缓。
 
 所有迁移操作都必须留下 manifest，包含来源、目标、文件哈希、SQLite 完整性结果、冲突路径和删除数量；没有 manifest、哈希复核或 SQLite 校验的复制不得视为完成。
 
@@ -141,7 +137,7 @@ AOCI 资产仅属于开发基础设施，不是 NetConsole 产品运行依赖。
 - 单元测试和集成测试放在 `tests/`，测试样本放在 `tests/fixtures/`；不得把测试样本放入生产 `resources`。
 - 大体积日志样本必须脱敏，不能包含真实密码、Token、community、私钥或生产敏感地址。
 - 测试不得依赖开发者机器绝对路径；使用 `tmp_path`、显式 `PathResolver` 或项目根定位。
-- 测试生成的数据库、日志、报告、缓存和临时文件必须位于 `<repository-parent>\test-data\NetConsole\<run-id>`，不能写回源码树或真实数据根。
+- 测试生成的数据库、日志、报告、缓存和临时文件必须位于 Workspace 的 `test-data/NetConsole/_runs/<task-id>/<run-id>`，避免写入源码树或真实数据根。
 
 ## 8. 脚本目录规则
 

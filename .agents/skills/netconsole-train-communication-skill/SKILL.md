@@ -9,7 +9,7 @@ description: "NetConsole 车内通信检测、TC1/TC2 固定拓扑、列车点�
 
 # 输入与路径
 
-确认局点、列车身份、点表 revision、在线/离线场景和期望 TC1/TC2 结果。先读 `docs/TRAIN_COMMUNICATION_MONITORING.md`、`docs/rail-transit/train-communication/`、相关 Vue/DTO/Router、`train_communication_query_service.py`、`car_network_diagnostic*.py` 和对应测试。
+确认局点、列车身份、点表 revision、在线/离线场景和期望 TC1/TC2 结果。先读 `docs/rail-transit/train-communication/OVERVIEW.md`、`docs/rail-transit/train-communication/`、相关 Vue/DTO/Router、`train_communication_query_service.py`、`car_network_diagnostic*.py` 和对应测试。
 
 # 工作流
 

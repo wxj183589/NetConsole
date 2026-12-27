@@ -5,7 +5,7 @@ description: "NetConsole V2 Windows Portable、NSIS、PyInstaller Backend、Elec
 
 # 目标
 
-仅从已核实的 `nc-v2` 提交生成 V2 交付候选。先读 `docs/release/BUILD_AND_RELEASE.md`、`apps/desktop_electron/package.json` 和 `scripts/package-v2-product.mjs`（相对 Electron 工作区）。
+仅从已核实的 `nc-v2` 提交生成 V2 交付候选。先读 `docs/release/BUILD_AND_RELEASE.md`、`apps/desktop_electron/package.json` 和 `apps/desktop_electron/scripts/package-v2-product.mjs`。
 
 # 工作流程
 

@@ -30,7 +30,7 @@ description: "SQLite schema、Repository、数据库 locked/WAL、PathResolver�
 
 - `docs/storage/DATA_LAYOUT.md`、`docs/ARCHITECTURE.md`、`docs/storage/DATABASE.md`。
 - `src/netconsole/core/database.py`、`src/netconsole/core/sqlite_utils.py`、`src/netconsole/core/paths.py`、`src/netconsole/core/sites.py`。
-- `src/netconsole/services/data_disk_manager.py`、`src/netconsole/services/app_auto_cleanup.py`、`src/netconsole/services/path_preference_service.py`。
+- `src/netconsole/services/app_auto_cleanup.py`。
 - 目标 `src/netconsole/repositories/`、`src/netconsole/storage/`。
 - 在线 MR 时读取 `src/netconsole/services/online_mr/collection_paths.py`、`src/netconsole/services/online_mr/collection_packager.py`。
 
