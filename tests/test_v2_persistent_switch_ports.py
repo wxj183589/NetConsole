@@ -11,6 +11,7 @@ from netconsole.application.rail_transit import v2_persistent_switch_ports as po
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.core.v2_integer_identity import SourceDeviceKey
+from netconsole.core.v2_switch_port_snapshot import canonicalize_switch_ports
 from netconsole.repositories import v2_integer_foundation as foundation
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_switch_ports import (
@@ -336,6 +337,22 @@ def test_switch_port_projection_rejects_conflicting_duplicate_optical_facts():
     outputs[ports._COMMANDS[2]] = _OPTICAL + _OPTICAL
     projected = ports.parse_switch_port_outputs(outputs)
     assert next(row for row in projected if row["interface_name"] == "GigabitEthernet1/0/1")["rx_power"] == "-2.10"
+
+
+def test_switch_port_snapshot_merges_complementary_rows_and_rejects_conflicts():
+    complementary = canonicalize_switch_ports((
+        {"interface_name": "GE1/0/1", "link_status": "UP"},
+        {"interface_name": "GE1/0/1", "rx_power": "-2.10", "link_status": "UP"},
+    ))
+    assert complementary == ({
+        "interface_name": "GE1/0/1", "link_status": "UP", "rx_power": "-2.10",
+    },)
+
+    with pytest.raises(ValueError, match="conflicting duplicate GE1/0/1 facts: link_status"):
+        canonicalize_switch_ports((
+            {"interface_name": "GE1/0/1", "link_status": "UP"},
+            {"interface_name": "GE1/0/1", "link_status": "DOWN"},
+        ))
 
 
 @pytest.mark.parametrize("command", ports._COMMANDS)
