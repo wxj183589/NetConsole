@@ -3695,7 +3695,9 @@ def _resume_unfinished_exact_return(site,host,publication,package_id,fact,payloa
         with closing(publication._open("dynamic")) as db:
             _qualify(db,site.site_id)
             for item in fact["items"]:
-                expected=(target,address_id,item["interface"],controller,source_id,generation_id,fact["observed_at_ns"],item["rx_dbm"],item["tx_dbm"],receipt_sha)
+                expected=(target,address_id,item["interface"],controller,source_id,generation_id,
+                          fact["observed_at_ns"],item["rx_dbm"],item["tx_dbm"],
+                          item["module_status"],item["optical_status"],receipt_sha)
                 prior=db.execute(_READ,expected[:3]).fetchone()
                 if prior is not None and prior[6]==fact["observed_at_ns"] and prior!=expected:
                     raise ValueError("unfinished optical same-time Current evidence conflicts")
