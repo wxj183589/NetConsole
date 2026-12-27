@@ -26,6 +26,8 @@
 
 ## 4. 数据、文件与资源
 
+- 正式仓库是 D:/study/NetConsole-Workspace/NetConsole，任务交接仓库是 D:/study/NetConsole-Workspace/NetConsole-DevStatus。固定 A-F Worktree 位于 D:/study/NetConsole-Workspace/worktrees/A 至 /F，禁止跨线路修改工作树。
+- V2 开发数据根是 D:/NetConsoleData-dev-v2。V1 开发数据仅作只读参考，未经授权不得覆盖、重建、复制、迁移或清理。
 - 源码放在现有 `src/netconsole`、`apps/desktop_electron`、`apps/desktop_renderer`、`tests`、`docs`、`scripts` 或相应规范目录。不得为普通业务创建新的顶层目录，不得依赖 `Path.cwd()` 定位源码或运行数据。
 - Production、开发真实数据、Test、Fixture、Candidate、Backup 和 Release 必须分开。遵循 `docs/development/workspace-layout.md`、`docs/development/repository-layout.md` 和项目路径实现。未经授权不得覆盖、重建、复制、迁移或清理真实数据，不得执行真实历史批量导入。
 - 测试使用隔离 Fixture、`RuntimeMode.TEST` 和项目规定的任务运行目录。数据库、日志、抓包、凭据、密钥、临时导出和构建制品不得提交。创建临时资源时明确任务归属，完成后只清理能够确认归属且不再需要的内容。
@@ -33,6 +35,7 @@
 
 ## 5. 测试与验收
 
+- 新增根目录文件或目录前检查仓库布局和 .gitignore。适用时运行 python -m scripts.check_workspace_layout，共享契约变更运行 python -m scripts.quality.check_change_impact --paths ...。
 - 先执行与修改直接相关的定向测试、类型检查、静态检查和构建检查。重大公共契约、数据库、任务、身份、导出或 Electron 改动按影响范围扩大消费者回归。
 - 测试结果必须区分 PASS、FAIL、PARTIAL、BLOCKED、NOT RUN 和 NOT VERIFIED，并说明范围、命令、环境、失败项和未验证范围。不得把历史结果、CI-only 结果、模拟数据或局部测试冒充当前产品验收。
 - 必须区分源码实现、自动化测试、真实数据、Electron/Windows、真实设备和长时间稳定性验收。RC1 只有在必要的实际环境和现场验收完成后才能宣称通过。
