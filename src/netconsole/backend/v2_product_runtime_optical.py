@@ -437,7 +437,9 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                 raise PermissionError("optical batch unavailable or prior owner not drained")
             self.batch.start(request_id,targets)
 
-    def prepare(self, device_id, address_id, request_id):
+    def prepare(self, device_id, address_id, request_id, *, radio=None):
+        if radio is not None:
+            raise ValueError("FIT-AP optical does not accept a radio selector")
         with self._lock:
             if self.batch is not None and (self.batch.busy or self.batch.snapshot()["status"] == "drain_unconfirmed"):
                 raise RuntimeError("optical batch owns finite dispatch")
@@ -587,8 +589,10 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                 raise PermissionError("runtime optical controller local binding cannot be safely allocated")
             return controller_id, None, addresses[0][0]
 
-    def _make_owner(self, device_id: int, address_id: int, *, expected_scope:tuple[int,str,str]|None=None, parent_child=None):
+    def _make_owner(self, device_id: int, address_id: int, *, radio=None, expected_scope:tuple[int,str,str]|None=None, parent_child=None):
         from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
+        if radio is not None:
+            raise ValueError("FIT-AP optical does not accept a radio selector")
 
         runtime = self._admission
         p = runtime.pins
