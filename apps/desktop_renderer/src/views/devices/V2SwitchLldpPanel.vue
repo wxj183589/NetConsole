@@ -291,6 +291,8 @@ async function readPortInventory() {
         previous = await readPreviousPortInventory(result, current.signal)
       } catch (cause) {
         if (current.signal.aborted || portRequest !== current) return
+        // A valid Current snapshot remains usable when the optional comparison
+        // History is unavailable or its evidence cannot be re-verified.
         portHistoryError.value = cause instanceof Error ? cause.message : '上次端口 History 无法核对'
       }
     }
