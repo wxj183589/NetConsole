@@ -44,6 +44,31 @@ it('rejects nonnumeric transmit power from the exact history response',async()=>
   expect(wrapper.find('table').exists()).toBe(false)
   wrapper.unmount()
 })
+it('retains the verified page and retries its exact cursor after a continuation failure', async () => {
+  mocks.apiRequest.mockReset()
+    .mockResolvedValueOnce(page)
+    .mockRejectedValueOnce(new Error('历史证据暂时不可读取'))
+    .mockResolvedValueOnce({ ...page, items: [], scanned_count: 0, next_cursor: null })
+  const wrapper = mount(Panel, { props })
+  await wrapper.get('[aria-label="收光历史开始"]').setValue('2026-12-20T09:00')
+  await wrapper.get('[aria-label="收光历史结束"]').setValue('2026-12-20T11:00')
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+
+  const nextButton = '[data-testid="switch-optical-history-next"]'
+  await wrapper.get(nextButton).trigger('click')
+  await flushPromises()
+  expect(wrapper.get('[role="alert"]').text()).toContain('历史证据暂时不可读取')
+  expect(wrapper.findAll('tbody tr')).toHaveLength(page.items.length)
+  expect(wrapper.get('[data-testid="switch-optical-history-export"]').attributes('disabled')).toBeUndefined()
+  await wrapper.get(nextButton).trigger('click')
+  await flushPromises()
+
+  expect(mocks.apiRequest.mock.calls[2]?.[0]).toBe(mocks.apiRequest.mock.calls[1]?.[0])
+  expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+  expect(wrapper.text()).toContain('本页没有本机完整端口观测')
+  wrapper.unmount()
+})
 it('exports the current exact switch optical History page through the managed Artifact channel',async()=>{
   mocks.apiRequest.mockReset().mockResolvedValueOnce({...page,scanned_count:2,items:page.items.slice(0,2),next_cursor:null})
   mocks.downloadBackendResource.mockReset().mockResolvedValueOnce({status:'saved'})
