@@ -171,6 +171,46 @@ def test_supervisor_keeps_scheduler_alive_when_startup_recovery_fails() -> None:
     }]
 
 
+def test_incomplete_operation_recovery_retries_after_transient_storage_errors(
+    monkeypatch,
+) -> None:
+    from netconsole.services.ground_unattended import supervisor as supervisor_module
+
+    clock = [0.0]
+    attempts = 0
+
+    def reconcile_once() -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise OSError("operation store temporarily unavailable")
+
+    monkeypatch.setattr(supervisor_module.time, "monotonic", lambda: clock[0])
+    supervisor = object.__new__(GroundUnattendedSupervisor)
+    supervisor._operation_recovery_pending = False
+    supervisor._next_operation_recovery_monotonic = 0.0
+    supervisor.tick_seconds = 1.0
+    supervisor._reconcile_incomplete_operations_without_active_run_once = reconcile_once
+
+    with pytest.raises(OSError, match="operation store temporarily unavailable"):
+        supervisor._reconcile_incomplete_operations_without_active_run()
+    assert supervisor._operation_recovery_pending is True
+
+    with pytest.raises(OSError, match="operation store temporarily unavailable"):
+        supervisor._retry_incomplete_operation_recovery_if_due()
+    assert attempts == 2
+    assert supervisor._operation_recovery_pending is True
+
+    clock[0] = 10.0
+    supervisor._retry_incomplete_operation_recovery_if_due()
+    assert attempts == 2
+
+    clock[0] = 30.0
+    supervisor._retry_incomplete_operation_recovery_if_due()
+    assert attempts == 3
+    assert supervisor._operation_recovery_pending is False
+
+
 def test_syslog_batch_recovery_retries_event_read_without_duplicate_queueing(
     monkeypatch,
 ) -> None:

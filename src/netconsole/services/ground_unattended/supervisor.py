@@ -248,6 +248,8 @@ class GroundUnattendedSupervisor:
         self._last_ac_poll_monotonic = 0.0
         self._last_disk_check_monotonic = 0.0
         self._next_archive_retry_monotonic = 0.0
+        self._operation_recovery_pending = False
+        self._next_operation_recovery_monotonic = 0.0
         self._manual_start = False
         self._last_valid_ping_targets: dict[str, tuple[FleetPingTarget, datetime]] = {}
         self._archive_delete_requests: list[str] = []
@@ -1382,6 +1384,25 @@ class GroundUnattendedSupervisor:
         return f"{event_type}:{endpoint}" if endpoint else event_type
 
     def _reconcile_incomplete_operations_without_active_run(self) -> None:
+        self._operation_recovery_pending = False
+        try:
+            self._reconcile_incomplete_operations_without_active_run_once()
+        except Exception:
+            self._operation_recovery_pending = True
+            raise
+
+    def _retry_incomplete_operation_recovery_if_due(self) -> None:
+        if not getattr(self, "_operation_recovery_pending", False):
+            return
+        now = time.monotonic()
+        if now < getattr(self, "_next_operation_recovery_monotonic", 0.0):
+            return
+        self._next_operation_recovery_monotonic = now + max(
+            30.0, self.tick_seconds
+        )
+        self._reconcile_incomplete_operations_without_active_run()
+
+    def _reconcile_incomplete_operations_without_active_run_once(self) -> None:
         completed_at = self._now().isoformat(timespec="milliseconds")
         for operation in self.repository.list_operations(active_only=True):
             operation_id = str(operation["operation_id"])
@@ -1529,6 +1550,7 @@ class GroundUnattendedSupervisor:
         self._retry_syslog_batch_recovery_if_due()
         if run is None:
             self._retry_pending_archives_if_due()
+            self._retry_incomplete_operation_recovery_if_due()
 
         # An explicit per-AC start is allowed to run without a ground run;
         # ordinary default AC collectors are materialized only when a run is
