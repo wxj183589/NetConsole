@@ -1,9 +1,11 @@
 """Actual authenticated selected-device configuration collection and history."""
 from dataclasses import asdict
 from hashlib import sha256
+from io import BytesIO
 import json
 import re
 import sqlite3
+from zipfile import ZIP_DEFLATED,ZipFile
 
 from fastapi import HTTPException,Request,Response
 
@@ -34,6 +36,7 @@ def _bounded_diff(original,modified):
 
 
 _MAX_CONFIG_EXPORT=16*1024*1024
+_MAX_CONFIG_EXPORT_SELECTIONS=64
 
 
 def _export_key(scope:dict):
@@ -221,6 +224,66 @@ def install_persistent_config_snapshot_routes(app,site,launch_id,*,owner,schedul
             "task_id":task_id,"config_type":config_type,"right_device_id":right_device_id,"right_address_id":right_address_id,
             "right_task_id":right_task_id,"right_config_type":right_config_type,"format":format}
         return _comparison_document(left,right,verified["comparison"],format,export_scope)
+
+    @app.post(_BASE+"/batch/export")
+    async def export_snapshot_batch(request:Request,response:Response,site_id:str,requested_launch_id:str,format:str):
+        batch_scope(request,response,site_id,requested_launch_id,("format",),body=True)
+        if format!="zip":
+            raise HTTPException(400,"unsupported configuration batch export format",headers=_NO_STORE)
+        try:
+            if int(request.headers.get("content-length","0"))>16_384:
+                raise ValueError("configuration batch selection too large")
+            document=await request.json()
+            if (not isinstance(document,dict) or set(document)!={"selections"}
+                    or not isinstance(document["selections"],list)
+                    or not 2<=len(document["selections"])<=_MAX_CONFIG_EXPORT_SELECTIONS):
+                raise ValueError("invalid configuration batch selection")
+            selections=[]
+            for item in document["selections"]:
+                if (not isinstance(item,dict) or set(item)!={"device_id","address_id","task_id","config_type"}
+                        or item["config_type"] not in {"running","saved"}):
+                    raise ValueError("invalid configuration batch item")
+                selections.append((_integer(item["device_id"]),_integer(item["address_id"]),
+                                   _integer(item["task_id"]),item["config_type"]))
+            if (len(set(selections))!=len(selections)
+                    or any((row[0],row[1])!=(selections[0][0],selections[0][1]) for row in selections)):
+                raise ValueError("configuration batch scope differs")
+        except (ValueError,TypeError,KeyError,json.JSONDecodeError):
+            raise HTTPException(400,"invalid configuration batch selection",headers=_NO_STORE) from None
+
+        entries=[]
+        total_bytes=0
+        try:
+            for index,(device,address,task,config_type) in enumerate(selections,1):
+                result=owner.snapshot_content(device,address,task)
+                content=result[config_type]
+                encoded=content.encode("utf-8")
+                total_bytes+=len(encoded)
+                if len(encoded)>1_048_576 or total_bytes>_MAX_CONFIG_EXPORT:
+                    raise HTTPException(413,"configuration batch export exceeds size budget",headers=_NO_STORE)
+                entries.append({"name":f"{index:02d}-{config_type}.txt","device_id":str(device),
+                    "address_id":str(address),"task_id":str(task),"config_type":config_type,
+                    "observed_at_ns":str(result["observed_at_ns"]),"role":result["role"],
+                    "address":result["address"],"content":encoded})
+            if not site.active():
+                raise PermissionError("configuration read lease ended")
+        except HTTPException:
+            raise
+        except (PermissionError,ValueError,RuntimeError,OSError,sqlite3.DatabaseError,KeyError,TypeError):
+            raise HTTPException(503,"configuration batch snapshots not verified",headers=_NO_STORE) from None
+
+        manifest={"format":"netconsole-v2-config-snapshot-batch","schema":1,"site_id":site_id,
+            "launch_id":launch_id,"items":[{key:value for key,value in entry.items() if key!="content"}
+                |{"body_sha256":sha256(entry["content"]).hexdigest()} for entry in entries]}
+        archive=BytesIO()
+        with ZipFile(archive,"w",compression=ZIP_DEFLATED,compresslevel=6) as output:
+            output.writestr("manifest.json",json.dumps(manifest,ensure_ascii=False,sort_keys=True,separators=(",",":")))
+            for entry in entries:
+                output.writestr(entry["name"],entry["content"])
+        export_scope={"kind":"batch","site_id":site_id,"launch_id":launch_id,
+            "selections":[{"device_id":str(device),"address_id":str(address),"task_id":str(task),
+                "config_type":config_type} for device,address,task,config_type in selections],"format":format}
+        return _download(archive.getvalue(),"application/zip",export_scope)
 
     @app.get(_BASE+"/{task_id}/export")
     def export_snapshot(task_id:str,request:Request,response:Response,site_id:str,requested_launch_id:str,

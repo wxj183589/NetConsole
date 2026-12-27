@@ -42,6 +42,7 @@ export interface V2ConfigExportSelection {
 export type V2ConfigExportRequest =
   | {readonly kind:'snapshot';readonly format:'txt'|'json';readonly snapshot:V2ConfigExportSelection}
   | {readonly kind:'comparison';readonly format:'txt'|'json';readonly left:V2ConfigExportSelection;readonly right:V2ConfigExportSelection}
+  | {readonly kind:'batch';readonly format:'zip';readonly selections:readonly V2ConfigExportSelection[]}
 export type V2ConfigExportResult = {status:'saved'|'cancelled'|'exists'|'failed'}
 
 export interface V2NativeCollectionRequest {

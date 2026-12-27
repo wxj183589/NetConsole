@@ -64,6 +64,47 @@ def test_config_history_route_passes_exact_paging_cursor_and_rejects_partial_sco
         assert len(calls)==2
 
 
+def test_config_snapshot_batch_export_requires_exact_same_address_and_returns_manifest(tmp_path):
+    from fastapi import FastAPI
+    from types import SimpleNamespace
+    from netconsole.backend import v2_persistent_config_snapshot as routes
+
+    class Owner:
+        live_static_enrollment=SimpleNamespace(catalog=SimpleNamespace(root=tmp_path))
+        def matches(self,*args): return True
+        def attach_batch(self,*args): pass
+        def snapshot_content(self,device,address,task):
+            return {"running":f"running-{task}","saved":f"saved-{task}","observed_at_ns":str(task+100),
+                    "role":"PRIMARY","address":"192.0.2.1"}
+
+    class Scheduler: pass
+    app=FastAPI()
+    @app.middleware("http")
+    async def authenticated(request,call_next):
+        request.state.desktop_session_authenticated=True
+        return await call_next(request)
+    routes.install_persistent_config_snapshot_routes(app,SimpleNamespace(site_id=1,directory=tmp_path/"1",active=lambda:True),
+        "a"*32,owner=Owner(),scheduler=Scheduler())
+    params={"site_id":"1","requested_launch_id":"a"*32,"format":"zip"}
+    selections={"selections":[{"device_id":"9","address_id":"6","task_id":"13","config_type":"running"},
+                              {"device_id":"9","address_id":"6","task_id":"14","config_type":"saved"}]}
+    with TestClient(app) as client:
+        response=client.post("/api/v2/integer/catalog/config-snapshot/batch/export",params=params,json=selections,
+                             headers={DESKTOP_SESSION_HEADER:"b"*32})
+        assert response.status_code==200
+        assert response.headers["content-type"].startswith("application/zip")
+        from io import BytesIO
+        from zipfile import ZipFile
+        with ZipFile(BytesIO(response.content)) as archive:
+            assert archive.namelist()==["manifest.json","01-running.txt","02-saved.txt"]
+            manifest=json.loads(archive.read("manifest.json"))
+            assert manifest["items"][0]["task_id"]=="13"
+        invalid=client.post("/api/v2/integer/catalog/config-snapshot/batch/export",params=params,json={
+            "selections":selections["selections"]+[{"device_id":"10","address_id":"6","task_id":"15","config_type":"running"}]},
+            headers={DESKTOP_SESSION_HEADER:"b"*32})
+        assert invalid.status_code==400
+
+
 def test_runtime_config_exact_private_prepare_raw_facts_and_rejected_capture(ordinary,monkeypatch,tmp_path):
     f=ordinary;site=f.site
     # Model a real existing native site before the new capability. Preserve

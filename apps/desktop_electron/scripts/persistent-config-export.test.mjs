@@ -5,7 +5,18 @@ import {createHash} from 'node:crypto'
 import {mkdtemp,writeFile,readFile,readdir,rm} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {saveNativeConfigExport} from './persistent-config-export.mjs'
+import {saveNativeConfigExport,validateNativeConfigExport} from './persistent-config-export.mjs'
+
+test('batch config export accepts only same-address distinct integer snapshots',()=>{
+  const request={kind:'batch',format:'zip',selections:[
+    {deviceId:'9',addressId:'6',taskId:'13',configType:'running'},
+    {deviceId:'9',addressId:'6',taskId:'14',configType:'saved'},
+  ]}
+  assert.deepEqual(validateNativeConfigExport(request),request)
+  assert.throws(()=>validateNativeConfigExport({...request,selections:[...request.selections,
+    {deviceId:'10',addressId:'6',taskId:'15',configType:'running'}]}))
+  assert.throws(()=>validateNativeConfigExport({...request,selections:[request.selections[0],request.selections[0]]}))
+})
 
 test('exact local config snapshot and comparison exports refuse existing file and wrong response proof',async()=>{
   const root=await mkdtemp(join(tmpdir(),'netconsole-config-export-'))

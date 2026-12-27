@@ -1666,7 +1666,8 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     const request=validateNativeConfigExport(value)
     const pending=saveNativeConfigExport({owned,request,isCurrent,
       choose:(suggested,format)=>dialog.showSaveDialog(window,{title:'保存本机配置证据',defaultPath:suggested,
-        filters:format==='txt'?[{name:'TXT 文本',extensions:['txt']}]:[{name:'JSON 配置证据',extensions:['json']}]})})
+        filters:format==='txt'?[{name:'TXT 文本',extensions:['txt']}]:format==='zip'
+          ?[{name:'ZIP 配置快照',extensions:['zip']}]:[{name:'JSON 配置证据',extensions:['json']}]})})
     fileActionPending=pending
     try{return {status:await pending}}
     finally{if(fileActionPending===pending)fileActionPending=undefined}
