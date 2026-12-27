@@ -101,7 +101,8 @@ it('confirms an unconfirmed target drain without retrying it', async () => {
   mocks.getDetail.mockResolvedValue(detail('11', '21', 'PRIMARY', '192.0.2.11'))
   mocks.start.mockResolvedValue({
     status: 'unconfirmed',
-    items: [{ device_id: '11', address_id: '21', role: 'PRIMARY', address: '192.0.2.11', status: 'unconfirmed' }],
+    items: [{ device_id: '11', address_id: '21', role: 'PRIMARY', address: '192.0.2.11', status: 'unconfirmed',
+      task_id: '101', session_id: '201', raw_receipt_sha256: 'a'.repeat(64) }],
   })
   mocks.recover.mockResolvedValue({ status: 'drained' })
   const wrapper = mount(Panel, { props, global: { stubs: { V2CollectionHistoryPanel: HistoryStub } } })
@@ -117,6 +118,10 @@ it('confirms an unconfirmed target drain without retrying it', async () => {
   expect(mocks.start).toHaveBeenCalledOnce()
   expect(wrapper.text()).toContain('已确认上次采集排空')
   expect(wrapper.text()).toContain('失败')
+  expect(wrapper.findAll('[data-testid="native-switch-batch-history"]')).toHaveLength(1)
+  await wrapper.get('[data-testid="native-switch-batch-history"]').trigger('click')
+  expect(wrapper.get('[data-testid="history-stub"]').text())
+    .toContain('9 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa SWITCH_PORT_INVENTORY 11 21 PRIMARY')
 })
 
 it('shows operator cancellation separately from a failed batch', async () => {

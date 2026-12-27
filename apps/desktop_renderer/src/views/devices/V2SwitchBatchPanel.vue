@@ -236,7 +236,7 @@ async function recover(item: V2SwitchBatchItemResult): Promise<void> {
 }
 
 function canOpenHistory(item:V2SwitchBatchItemResult):boolean {
-  return item.status==='observed'||item.status==='raw_only'||item.status==='cancelled'&&typeof item.raw_receipt_sha256==='string'
+  return item.status !== 'not_submitted' && item.task_id !== undefined && item.session_id !== undefined
 }
 function openHistory(item: V2SwitchBatchItemResult): void {
   if (canOpenHistory(item)) historyTarget.value = item
@@ -285,7 +285,7 @@ function openHistory(item: V2SwitchBatchItemResult): void {
       <li v-for="item in result.items" :key="`${item.device_id}:${item.address_id}`">
         <span>{{ item.address }}：{{ item.status === 'observed' ? '已发布' : item.status === 'raw_only' ? '已保存原始数据' : item.status === 'unconfirmed' ? '未确认' : item.status === 'not_submitted' ? '未提交' : item.status === 'cancelled' ? '已取消' : '失败' }} · 记录数 {{ item.fact_count ?? '—' }} · {{ item.raw_receipt_sha256 ? '原始数据已确认' : '原始数据未确认' }}<template v-if="item.reason === 'target_changed'"> · 目标已变化，请重新选择管理地址</template><template v-else-if="item.reason === 'saved_credential_unavailable'"> · 已保存凭据不可用，请配置后重试</template><template v-else-if="item.reason === 'cancelled'"> · 原任务已结束，请按实际历史核对 Raw</template><template v-else-if="item.reason === 'parse_failed' || item.reason === 'not_published'"> · 事实未发布</template></span>
         <button v-if="canOpenHistory(item)" type="button" data-testid="native-switch-batch-history" @click="openHistory(item)">读取该目标 History / Raw</button>
-        <button v-else-if="item.status === 'unconfirmed'" type="button" data-testid="native-switch-batch-recover" :disabled="recoveryKey !== ''" @click="recover(item)">确认该目标排空</button>
+        <button v-if="item.status === 'unconfirmed'" type="button" data-testid="native-switch-batch-recover" :disabled="recoveryKey !== ''" @click="recover(item)">确认该目标排空</button>
       </li>
     </ul>
     <section v-if="historyTarget" data-testid="native-switch-batch-history-panel">
