@@ -148,8 +148,8 @@ async function loadQuickPingRawReceipts(row:PersistedTaskRow){
       ||result.prior_launch_id!==priorLaunchId||result.source_id!==row.quick_ping_source_id
       ||result.generation_id!==row.quick_ping_generation_id||!historyTarget
       ||historyTarget.deviceId!==String(row.device_id)||historyTarget.addressId!==String(row.address_id)||historyTarget.role!==row.role
-      ||!validateQuickPingHistoryFacts(facts)||facts.length!==3
-      ||facts.some(fact=>typeof fact.raw_receipt_sha256!=='string'))throw new Error('Quick Ping Raw 收据范围无效')
+       ||!validateQuickPingHistoryFacts(facts)||facts.length!==3
+       ||facts.some(fact=>typeof fact.raw_receipt_sha256!=='string'||!/^[a-f0-9]{64}$/.test(fact.raw_receipt_sha256)))throw new Error('Quick Ping Raw 收据范围无效')
     quickPingRawReceipts.value={...quickPingRawReceipts.value,[session]:facts.map(fact=>({
       sequence:Number(fact.probe_sequence),digest:fact.raw_receipt_sha256!,...(priorLaunchId?{priorLaunchId}:{})
     }))}

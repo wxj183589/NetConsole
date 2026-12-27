@@ -1157,6 +1157,27 @@ it('loads committed Quick Ping probe receipts on click and uses the existing Mai
   }finally{wrapper.unmount()}
 })
 
+it('rejects malformed Quick Ping Raw receipts before exposing probe downloads',async()=>{
+  const wrapper=mount(PersistentTaskHistory,{props:scope})
+  const row={session_id:29,task_id:28,operation:'QUICK_PING',state:'COMPLETED',device_id:11,address_id:22,role:'PRIMARY',
+    device_name:'历史设备',current_address:'192.0.2.9',admitted_at_ns:100,completed_at_ns:200,outcome:'COMPLETED',fact_count:3,
+    raw_receipt_sha256:null,quick_ping_fact_evidence:'COMMITTED_HISTORY',quick_ping_capture_launch_id:'c'.repeat(32),
+    quick_ping_source_id:31,quick_ping_generation_id:32,first_probe_received_at:'2026-12-21T00:00:00Z',
+    last_probe_received_at:'2026-12-21T00:00:02Z'}
+  const result={model:'netconsole-v2-integer',schema_version:1,site_id:scope.siteId,launch_id:scope.launchId,
+    task_id:28,session_id:29,prior_launch_id:'c'.repeat(32),source_id:31,generation_id:32,
+    target:{device_id:11,address_id:22,role:'PRIMARY',approved_address:'192.0.2.9'},
+    facts:[0,1,2].map(probe_sequence=>({probe_sequence,received_at:'2026-12-21T00:00:0'+probe_sequence+'Z',outcome:'NO_REPLY',rtt_ms:null,raw_receipt_sha256:probe_sequence===0?'invalid':'a'.repeat(64)}))}
+  mocks.apiRequest.mockResolvedValueOnce({site_id:scope.siteId,launch_id:scope.launchId,items:[row],next_cursor:null,unknown_time_count:0})
+    .mockResolvedValueOnce(result)
+  try{
+    await wrapper.get('[data-testid="v2-task-history-query"]').trigger('click');await flushPromises()
+    await wrapper.get('[data-testid="v2-quick-ping-raw-receipts"]').trigger('click');await flushPromises()
+    expect(wrapper.find('[data-testid="v2-quick-ping-raw-0"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('Quick Ping 探测 Raw 收据无法核实')
+  }finally{wrapper.unmount()}
+})
+
 it('re-enables Quick Ping Raw receipts after a new history query supersedes a pending request',async()=>{
   const wrapper=mount(PersistentTaskHistory,{props:scope})
   let resolveReceipts!:(value:unknown)=>void
