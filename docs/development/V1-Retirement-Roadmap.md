@@ -1,8 +1,10 @@
 # V1 退役路线图
 
+资料绝对路径：D:/study/NetConsole-Workspace/NetConsole/docs/development/V1-Retirement-Roadmap.md。
+
 ## 当前结论
 
-当前已启动 R0 基线/保全准备和 R1 P0 接管推进。V2 当前集成线为 `nc-v2`，V1 参考为冻结 `github/main@3c4c23fd2681a2058f00d69318fce51364ea2234` / 源码版本标记 `v1.5.30`；现场部署稳定版本待核实。本路线图随当前主线集成更新，不以静态 SHA 代替代码核验。V1 仍在生产使用退役门槛之外，尚未进入 R4 停止正式使用；不得据此停止现场 V1、删除代码、数据库或原始日志。
+R0 基线和保全准备、R1 P0 原生接管均在推进中，尚未完成。当前本地 nc-v2 检查点为 71a65eda344953cbe4c47e3fd0ac36539c734668，GitHub nc-v2 为 aa9ebb23220f5bcf1e8e396992ab5b9dffe575ae，本地 ahead 7。A079 MR/MESH recovery、Heartbeat Current consumer、E081 Vehicle History 和 D078 CSV 续导均可在本地候选主线检查点找到，但不代表这 7 个未推送提交已远端集成或通过本轮测试。P0-11 Current 回读与单任务终态修复已有调用链，resident plan/scheduler lease 冷启动恢复调用链未找到。C072 FIT-AP Current 变更有 patch-equivalent 在本地候选主线；F087 threshold/version snapshot 未集成且不实现 P0-17 predicate。V1 历史批量导入暂缓。开发数据根仅做一级元数据观察，生产根未访问，原始资产未形成清单。V1 未达到停止正式使用门槛，未进入 R4。
 
 ## 阶段路线
 
@@ -11,6 +13,7 @@
 - 固定 V2 基线、V1 冻结源码版本标记、待核实的现场部署版本及三个数据根用途。
 - 建立功能矩阵、缺口清单和数据保全计划。
 - 记录 V1 原始日志、数据库、工具和版本证据。
+- 当前仅有 V1 冻结源码与版本标记、开发根一级元数据观察；没有数据库/原始日志/工具实物清单或恢复演练证据，生产根未访问。
 - 退出条件：保全清单可复核，V1 数据未被修改。
 
 ### R1：P0 原生接管（进行中）
@@ -18,6 +21,7 @@
 - 完成四库、整数身份和统一采集引擎的正式调用链。
 - 完成 AC/FIT-AP、交换机/LLDP、轨旁 AP、Syslog、Quick Ping、Heartbeat、MESH、MR、History/Raw、设备管理和导出。
 - 完成无人值守的启动、停止、排空、归档、恢复和父子任务生命周期。
+- 本地 71a65eda 检查点包含 B075 Heartbeat Current consumer、E081 Native Vehicle History（含 MR Channel Busy History）、D078 CSV 续导和 A079 MR/MESH 重启恢复相关改动；当前 nc-v2 本地相对 GitHub ahead 7，未推送。测试文件存在不代表通过，本轮相关专项测试 NOT RUN。resident Heartbeat plan/scheduler lease 恢复、P0-17 predicate、P0-18 MR Current 来源、现场 CSV 分布/权限、V1 历史批量导入（暂缓）仍待处理或确认。C072 patch-equivalent 在本地候选主线，F087 独有 threshold/version snapshot 尚未集成。
 - 退出条件：每项成熟业务达到源码闭环、定向测试和正式入口，并记录仍待环境验收的边界。
 
 ### R2：产品和环境替代
@@ -65,6 +69,8 @@
 - 多源历史统一回放和全业务 Raw/History 消费者仍需继续核验。
 - Windows 实机、真实设备、安装升级和长稳尚未完成正式验收。
 - V1 历史数据导入尚未执行，未来导入接口和来源身份能力保留。
+- V1 代码的独立仓库与维护分支未在 Workspace 内发现；稳定发布版本和现场部署版本仍未核实。
+- MR、Syslog、MESH、Heartbeat、Timeline、数据库和现场工具资产仍没有实物清单、校验和及恢复演练记录。
 
 ## 回退与证据
 
