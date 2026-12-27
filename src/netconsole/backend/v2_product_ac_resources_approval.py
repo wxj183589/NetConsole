@@ -282,11 +282,14 @@ class ProductAcResourceOwner:
                     self._last_task_id = admission.task_id
                     self._used = True
                     self._close_unconfirmed = True
-                    transition_collection_task(task_site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
-                    transition_collection_task(task_site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
                 projection = None
                 retained = None
                 try:
+                    with _reserve_persistent_v2_collector(
+                        grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id,
+                    ) as task_site:
+                        transition_collection_task(task_site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+                        transition_collection_task(task_site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
                     self._claim(grant, evidence)
                     if self._session is not None:
                         projection = capture_approved_ac_resources(
