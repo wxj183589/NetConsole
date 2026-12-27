@@ -1,11 +1,16 @@
 """Bounded native configuration snapshot facts metadata and exact body proof."""
+import json
 from contextlib import closing
 from hashlib import sha256
-import json
+from ipaddress import ip_address
 
-from netconsole.repositories.v2_config_snapshot_schema import require_config_snapshot_schema
+from netconsole.repositories.v2_config_snapshot_schema import (
+    require_config_snapshot_schema,
+)
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    read_collection_history_task, read_collection_raw_evidence, read_collection_task,
+    read_collection_history_task,
+    read_collection_raw_evidence,
+    read_collection_task,
 )
 
 
@@ -32,6 +37,25 @@ def list_config_snapshot_page(site, device_id, address_id, *, before=None):
     items = rows[:100]
     return {"items":[{"task_id":str(row[0]),"session_id":str(row[1]), "observed_at_ns":str(row[2]),
              "outcome":row[3],"fact_count":row[4]} for row in items], "has_more":has_more}
+
+
+def preview_config_history_target(site, device_id, address_id):
+    """Resolve an exact registered address for historical reads, including retired devices."""
+    from netconsole.core.v2_integer_identity import require_id
+    device_id, address_id = require_id(device_id), require_id(address_id)
+    with site.transaction_guard(),closing(site._open("static")) as db:
+        row=db.execute(
+            """SELECT d.device_id,a.address_id,a.role,a.address,d.kind,d.retired
+               FROM management_addresses a JOIN devices d USING(device_id)
+               WHERE d.device_id=? AND a.address_id=?""", (device_id,address_id),
+        ).fetchone()
+    if row is None:
+        raise PermissionError("configuration history requires exact registered selected target")
+    address=ip_address(row[3])
+    if str(address)!=row[3] or address.is_unspecified or address.is_multicast:
+        raise PermissionError("configuration history target is not a usable canonical management address")
+    return {"device_id":row[0],"address_id":row[1],"role":row[2],"address":row[3],
+            "kind":row[4],"retired":bool(row[5])}
 
 
 def list_config_snapshot_tasks(site, device_id, address_id, *, before=None):
