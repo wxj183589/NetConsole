@@ -1,5 +1,6 @@
 """Native physical-port trend uses old immutable Facts, not today's AP/Current."""
 from contextlib import closing, contextmanager
+from hashlib import sha256
 from io import StringIO
 import json
 from threading import Event
@@ -108,6 +109,29 @@ def test_port_optical_history_exact_cold_original_and_missing(ordinary,monkeypat
         assert [row["rx_dbm"] for row in data["items"]]==[-(i+2.1) for i in range(8)]
         assert [row["tx_dbm"] for row in data["items"]]==[None,*[-(i+1.8) for i in range(1,8)]]
         assert all(row["role"]=="BACKUP" and row["captured_address"]=="192.0.2.82" for row in data["items"])
+        export_route=route+"/export"
+        selected=data["items"]
+        export_query=query|{
+            "task_ids":",".join(str(row["task_id"]) for row in selected),
+            "session_ids":",".join(str(row["session_id"]) for row in selected),
+            "receipt_sha256s":",".join(row["receipt_sha256"] for row in selected),
+        }
+        exported=client.get(export_route,params=export_query,headers=headers)
+        assert exported.status_code==200,exported.text
+        assert exported.headers["cache-control"]=="no-store"
+        assert exported.headers["x-netconsole-switch-optical-page-sha256"]==sha256(exported.content).hexdigest()
+        exported_items=exported.json()["items"]
+        assert [row["rx_dbm"] for row in exported_items]==[row["rx_dbm"] for row in selected]
+        assert [str(row["task_id"]) for row in exported_items]==[str(row["task_id"]) for row in selected]
+        assert [str(row["session_id"]) for row in exported_items]==[str(row["session_id"]) for row in selected]
+        bad_session=str(int(selected[0]["session_id"])+1)
+        assert client.get(export_route,params=export_query|{
+            "session_ids":",".join([bad_session,*[str(row["session_id"]) for row in selected[1:]]])
+        },headers=headers).status_code==403
+        bad_receipts=["a"*64,*[row["receipt_sha256"] for row in selected[1:]]]
+        assert client.get(export_route,params=export_query|{"receipt_sha256s":",".join(bad_receipts)},headers=headers).status_code==403
+        assert client.get(export_route,params=export_query|{"before_ns":str(start)},headers=headers).status_code==400
+        assert client.get(export_route,params=export_query|{"address_id":str(primary)},headers=headers).status_code==503
         cursor=data["next_cursor"]
         assert type(data["items"][0]["task_id"]) is int
         assert cursor["task_id"]=="9007199254740994"

@@ -1,13 +1,14 @@
 // @vitest-environment happy-dom
 import { flushPromises, mount } from '@vue/test-utils'
 import { expect, it, vi } from 'vitest'
-const mocks=vi.hoisted(()=>({apiRequest:vi.fn()}))
+const mocks=vi.hoisted(()=>({apiRequest:vi.fn(),downloadBackendResource:vi.fn()}))
 vi.mock('../../api/client',()=>mocks)
+vi.mock('../../platform/runtime',()=>({downloadBackendResource:mocks.downloadBackendResource}))
 import Panel from './NativeSwitchOpticalHistory.vue'
 const props={siteId:'901',launchId:'a'.repeat(32),deviceId:'902',addressId:'903',interfaceName:'GE1/0/1'}
 const stamp=String(BigInt(Date.parse('2026-12-20T10:10:00'))*1000000n)
 const later=String(BigInt(Date.parse('2026-12-20T10:20:00'))*1000000n)
-const item={task_id:12,observed_at_ns:stamp,captured_address:'192.0.2.82',role:'BACKUP',vendor:'H3C',rx_dbm:-2.1,tx_dbm:-1.8,
+const item={task_id:12,session_id:13,observed_at_ns:stamp,captured_address:'192.0.2.82',role:'BACKUP',vendor:'H3C',rx_dbm:-2.1,tx_dbm:-1.8,
   state:'OBSERVED',receipt_sha256:'b'.repeat(64)}
 const page={site_id:'901',launch_id:props.launchId,device_id:'902',address_id:'903',interface:'GE1/0/1',
  evidence:'NATIVE_RAW_REPARSED_COMMITTED_FACTS',scanned_count:8,items:[item,{...item,task_id:"9007199254740994",observed_at_ns:later,rx_dbm:null,tx_dbm:null,state:'MISSING_RX'}],
@@ -28,7 +29,7 @@ it('plots only real physical-port readings, explains no historical AP associatio
   expect(wrapper.text()).toContain('未知')
   expect(wrapper.text()).toContain('原观测未报告收光')
   expect(wrapper.findAll('circle')).toHaveLength(1)
-  await wrapper.findAll('button')[1]!.trigger('click');await flushPromises()
+  await wrapper.get('[data-testid="switch-optical-history-next"]').trigger('click');await flushPromises()
   expect(new URL(mocks.apiRequest.mock.calls[1]![0],'http://localhost').searchParams.get('cursor_task')).toBe('9007199254740995')
   expect(wrapper.text()).toContain('本页没有本机完整端口观测')
   wrapper.unmount()
@@ -41,6 +42,23 @@ it('rejects nonnumeric transmit power from the exact history response',async()=>
   await wrapper.get('button').trigger('click');await flushPromises()
   expect(wrapper.get('[role="alert"]').text()).toContain('观测无效')
   expect(wrapper.find('table').exists()).toBe(false)
+  wrapper.unmount()
+})
+it('exports the current exact switch optical History page through the managed Artifact channel',async()=>{
+  mocks.apiRequest.mockReset().mockResolvedValueOnce({...page,scanned_count:2,items:page.items.slice(0,2),next_cursor:null})
+  mocks.downloadBackendResource.mockReset().mockResolvedValueOnce({status:'saved'})
+  const wrapper=mount(Panel,{props})
+  await wrapper.findAll('input')[0]!.setValue('2026-12-20T09:00')
+  await wrapper.findAll('input')[1]!.setValue('2026-12-20T11:00')
+  await wrapper.get('button').trigger('click');await flushPromises()
+  await wrapper.get('[data-testid="switch-optical-history-export"]').trigger('click');await flushPromises()
+  expect(mocks.downloadBackendResource).toHaveBeenCalledWith(expect.objectContaining({
+    apiPath:'/api/v2/integer/catalog/switch-port-inventory/optical-history/export',
+    query:expect.objectContaining({site_id:'901',requested_launch_id:props.launchId,device_id:'902',address_id:'903',
+      interface:'GE1/0/1',task_ids:'12,9007199254740994',session_ids:'13,13',receipt_sha256s:'b'.repeat(64)+','+'b'.repeat(64)}),
+    suggestedName:'netconsole-v2-switch-optical-history-page.json',
+  }))
+  expect(wrapper.get('[role="status"]').text()).toContain('已保存')
   wrapper.unmount()
 })
 it('rejects wrong scope and hides obsolete in-flight result on changed port',async()=>{

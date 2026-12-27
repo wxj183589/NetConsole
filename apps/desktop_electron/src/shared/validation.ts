@@ -132,6 +132,7 @@ const DOWNLOAD_ENDPOINTS = [
   { pattern: /^\/api\/v2\/integer\/history-index\/(?:mr|ac)-mesh\/[1-9][0-9]{0,18}\/result\/raw$/, query:new Set(['site_id','requested_launch_id','device_id','address_id','role','session_id','receipt_sha256']),required:new Set(['site_id','requested_launch_id','device_id','address_id','role','session_id','receipt_sha256']) },
   { pattern: /^\/api\/v2\/integer\/catalog\/ac-fit-ap-resources\/export$/, query: new Set(['site_id','requested_launch_id','ac_id','address_id','role','address','source_id','generation_id','observed_at_ns','evidence']), required: new Set(['site_id','requested_launch_id','ac_id','address_id','role','address','source_id','generation_id','observed_at_ns','evidence']) },
   { pattern: /^\/api\/v2\/integer\/catalog\/trackside-ap\/export$/,query:new Set(['site_id','requested_launch_id','mode','selected_ids','ap_name','station','station_id','organization_id','include_descendants','optical_state','association_state']),required:new Set(['site_id','requested_launch_id','mode']) },
+  { pattern: /^\/api\/v2\/integer\/catalog\/switch-port-inventory\/optical-history\/export$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','interface','from_ns','before_ns','task_ids','session_ids','receipt_sha256s']), required: new Set(['site_id','requested_launch_id','device_id','address_id','interface','from_ns','before_ns','task_ids','session_ids','receipt_sha256s']) },
   { pattern: /^\/api\/v2\/integer\/local-diagnostic\/wireless-export$/, query: new Set(['site_id','requested_launch_id','scan_ref','rows','format']), required: new Set(['site_id','requested_launch_id','scan_ref','rows','format']) },
   { pattern: /^\/api\/v2\/integer\/catalog\/rail-base-data\/export$/, query: new Set(['site_id','requested_launch_id','category']), required: new Set(['site_id','requested_launch_id','category']) },
   { pattern: /^\/api\/v2\/integer\/catalog\/fit-ap-inventory\/export$/, query: new Set(['site_id','requested_launch_id','ac_id','mode','search','org_id','unassigned','selected_ids']), required: new Set(['site_id','requested_launch_id','ac_id','mode']) },
@@ -804,6 +805,8 @@ export function validateBackendDownloadRequest(value: unknown): BackendDownloadR
   if(apiPath==='/api/v2/integer/catalog/devices/batch-create/template'&&artifactSuffix!=='.xlsx')
     throw new TypeError('V2 device import template requires XLSX')
   if(apiPath==='/api/v2/integer/catalog/trackside-ap/export'&&artifactSuffix!=='.xlsx')throw new TypeError('轨旁 AP 工作簿必须为 XLSX')
+  if(apiPath==='/api/v2/integer/catalog/switch-port-inventory/optical-history/export'&&artifactSuffix!=='.json')
+    throw new TypeError('交换机光功率历史导出必须为 JSON')
   if ((apiPath === '/api/v2/integer/catalog/fit-ap-inventory/export'||apiPath === '/api/v2/integer/catalog/ac-fit-ap-resources/export') && artifactSuffix !== '.xlsx') throw new TypeError('V2 FIT-AP resource workbook requires XLSX')
   if(apiPath==='/api/v2/integer/local-diagnostic/wireless-export'&&artifactSuffix!=='.'+query?.format)throw new TypeError('无线观测导出文件格式不匹配')
   if (apiPath === '/api/v2/integer/catalog/device-archive/export'
@@ -1169,6 +1172,17 @@ function validateArtifactEndpoint(apiPath: string, query: Record<string, string>
         ||('include_descendants' in query&&(!['0','1'].includes(query.include_descendants)||!('organization_id' in query)))
         ||['ap_name','station'].some(k=>k in query&&(!query[k]||query[k].trim()!==query[k]||query[k].length>200||/[\x00-\x1f]/.test(query[k]))))
       throw new TypeError('invalid exact trackside AP export scope')
+  }
+  if(apiPath==='/api/v2/integer/catalog/switch-port-inventory/optical-history/export') {
+    const validId=(value:string|undefined)=>Boolean(value&&/^[1-9][0-9]{0,18}$/.test(value)&&BigInt(value)<=9223372036854775807n)
+    const tasks=query.task_ids?.split(',')??[],sessions=query.session_ids?.split(',')??[],receipts=query.receipt_sha256s?.split(',')??[]
+    if(!['site_id','device_id','address_id','from_ns','before_ns'].every(key=>validId(query[key]))
+      ||BigInt(query.before_ns)<=BigInt(query.from_ns)||BigInt(query.before_ns)-BigInt(query.from_ns)>31n*86400n*1000000000n
+      ||!/^[a-f0-9]{32}$/.test(query.requested_launch_id)||!query.interface||query.interface.trim()!==query.interface
+      ||query.interface.length>80||/[\x00-\x1f\x7f]/.test(query.interface)
+      ||!tasks.length||tasks.length>8||sessions.length!==tasks.length||receipts.length!==tasks.length
+      ||new Set(tasks).size!==tasks.length||!tasks.every(validId)||!sessions.every(validId)||!receipts.every(value=>/^[a-f0-9]{64}$/.test(value)))
+      throw new TypeError('invalid exact switch optical History export scope')
   }
   if(apiPath==='/api/v2/integer/catalog/ac-fit-ap-resources/export'){
     const validId=(value:string|undefined)=>Boolean(value&&/^[1-9][0-9]{0,18}$/.test(value)&&BigInt(value)<=9223372036854775807n)

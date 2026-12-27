@@ -292,6 +292,37 @@ describe('backend download manager', () => {
     expect(await readFile(target)).toEqual(bytes)
   })
 
+  it('exports only bounded exact native switch optical History pages with verified JSON and exclusive save',async()=>{
+    const scope={siteId:'8',launchId:'a'.repeat(32)}
+    const query={site_id:scope.siteId,requested_launch_id:scope.launchId,device_id:'17',address_id:'21',interface:'GE1/0/1',
+      from_ns:'1000000000',before_ns:'2000000000',task_ids:'31,32',session_ids:'41,42',receipt_sha256s:'b'.repeat(64)+','+'c'.repeat(64)}
+    const request={apiPath:'/api/v2/integer/catalog/switch-port-inventory/optical-history/export',query,suggestedName:'switch-optical-page.json'}
+    for(const change of [{site_id:'9'},{interface:'  GE1/0/1'},{before_ns:'1000000000'},
+      {task_ids:'31,31'},{session_ids:'41'},{receipt_sha256s:'wrong'},{device_id:'9223372036854775808'},{unexpected:'yes'}])
+      expect(()=>validatePersistentArtifactRequest({...request,query:{...query,...change}},scope)).toThrow()
+    expect(()=>validatePersistentArtifactRequest({...request,suggestedName:'switch-optical-page.csv'},scope)).toThrow()
+    const bytes=Buffer.from('{"model":"netconsole-v2-integer","items":[]}', 'utf8')
+    const digest=createHash('sha256').update(bytes).digest('hex')
+    const directory=await tempDirectory(),target=resolve(directory,request.suggestedName)
+    let mode:'valid'|'digest'|'mime'|'cache'='valid'
+    const server=await loopbackServer((_req,res)=>{
+      res.writeHead(200,{'Cache-Control':mode==='cache'?'public':'no-store','Content-Length':bytes.length,
+        'Content-Type':mode==='mime'?'text/plain':'application/json',
+        'x-netconsole-switch-optical-page-sha256':mode==='digest'?'0'.repeat(64):digest})
+      res.end(bytes)
+    })
+    const manager=new BackendDownloadManager({backend:{getRuntimeInfo:()=>({baseUrl:server.origin,apiToken:'f'.repeat(48)})},
+      dialog:{showSaveDialog:async()=>({canceled:false,filePath:target})},window:{},pathRegistry:new GrantedPathRegistry()})
+    expect((await manager.download(validatePersistentArtifactRequest(request,scope))).status).toBe('saved')
+    expect(await readFile(target)).toEqual(bytes)
+    for(const failure of ['digest','mime','cache'] as const){
+      mode=failure
+      expect((await manager.download(validatePersistentArtifactRequest(request,scope))).status).toBe('failed')
+      expect(await readFile(target)).toEqual(bytes)
+    }
+    await manager.shutdown()
+  })
+
   it('uses exact native persistent product scope, verifies Raw and never replaces selected workbook or raced path',async()=>{
     const scope={siteId:'19',launchId:'a'.repeat(32)}
     const query={site_id:scope.siteId,requested_launch_id:scope.launchId}
