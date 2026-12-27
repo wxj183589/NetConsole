@@ -41,7 +41,7 @@ describe('history V2 compact workspace layout contract', () => {
   })
 
   it('invalidates in-flight work and clears page timers when the History view is disposed', () => {
-    expect(source).toMatch(/onBeforeUnmount\(\(\) => \{\s+pageDisposed = true\s+queryRequest\.cancel\(\)\s+mrSessionRequest\?\.abort\(\)\s+fleetTargetsRequest\?\.abort\(\)\s+stopLivePolling\(\)\s+stopReplay\(\)\s+\}\)/)
+    expect(source).toMatch(/onBeforeUnmount\(\(\) => \{\s+pageDisposed = true\s+nativeImportedQuickPingRequest\?\.abort\(\)\s+queryRequest\.cancel\(\)\s+mrSessionRequest\?\.abort\(\)\s+fleetTargetsRequest\?\.abort\(\)\s+stopLivePolling\(\)\s+stopReplay\(\)\s+\}\)/)
     expect(source).toContain('function stopLivePolling(): void')
     expect(source).toContain('function stopReplay(): void')
     expect(source).toContain('if (currentRequest.isCurrent()) loading.value = false')
@@ -81,6 +81,19 @@ describe('history V2 compact workspace layout contract', () => {
     expect(source).toContain('v-model="nativeHistoryTab"')
     expect(source).toContain(`:disabled="item.key !== 'ground' && item.key !== 'mr-archive' && item.key !== 'syslog'"`)
     expect(source).toContain(`<GroundNativeHistoryPlayback v-else-if="item.key === 'syslog' && nativeHistoryTab === 'syslog'" syslog-only />`)
+  })
+
+  it('keeps imported Quick Ping summaries reachable from the native V2 History source selector', () => {
+    const nativeTemplate = source.match(/<el-tabs v-if="nativeProduct"[\s\S]*?<\/el-tabs>/)?.[0] || ''
+    expect(nativeTemplate).toContain('v-model="nativeGroundSource"')
+    expect(nativeTemplate).toContain('value="imported-v1"')
+    expect(nativeTemplate).toContain('aria-label="Imported Quick Ping run summaries"')
+    expect(nativeTemplate).toContain('aria-label="Imported Quick Ping target summaries"')
+    expect(nativeTemplate).toContain('aria-label="Imported Quick Ping events"')
+    expect(source).toContain("createHistoryV2Adapter('ground', 'imported-v1').query(query, controller.signal)")
+    expect(source).toContain('site_id: scope.siteId')
+    expect(source).toContain('start_time: startTime')
+    expect(source).toContain('end_time: endTime')
   })
 
   it('uses compact tab and page spacing without reducing track height', () => {

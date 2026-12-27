@@ -94,9 +94,53 @@ function nativeTime(index: 0 | 1): string {
   const date = nativeWindow.value?.[index]
   return date instanceof Date && Number.isFinite(date.getTime()) ? date.toISOString() : ''
 }
+async function loadNativeImportedQuickPing(): Promise<void> {
+  const scope = nativeScope.value
+  const startTime = nativeTime(0)
+  const endTime = nativeTime(1)
+  nativeImportedQuickPingRequest?.abort()
+  nativeImportedQuickPing.value = null
+  nativeImportedQuickPingError.value = ''
+  if (!scope || !startTime || !endTime) {
+    nativeImportedQuickPingError.value = '等待当前 V2 局点只读绑定和有效时间范围'
+    return
+  }
+
+  const controller = new AbortController()
+  nativeImportedQuickPingRequest = controller
+  nativeImportedQuickPingLoading.value = true
+  const query: HistoryV2Query = {
+    ...defaultHistoryV2Query('ground'),
+    site_id: scope.siteId,
+    source_revision: scope.launchId,
+    query_scope: 'ground:imported-v1',
+    metric: ['quick_ping_rtt', 'quick_ping_loss'],
+    start_time: startTime,
+    end_time: endTime,
+    resolution: 'raw',
+    limit: 1_000,
+  }
+  try {
+    const imported = await createHistoryV2Adapter('ground', 'imported-v1').query(query, controller.signal)
+    if (controller.signal.aborted || nativeScope.value !== scope) return
+    nativeImportedQuickPing.value = imported
+  } catch (cause) {
+    if (!controller.signal.aborted) nativeImportedQuickPingError.value = cause instanceof Error ? cause.message : String(cause)
+  } finally {
+    if (nativeImportedQuickPingRequest === controller) {
+      nativeImportedQuickPingRequest = null
+      nativeImportedQuickPingLoading.value = false
+    }
+  }
+}
 let removeNativeStatusListener: (() => void) | undefined
 // Native navigation stays independent of legacy session IDs and queries.
 const nativeHistoryTab = ref<'ground' | 'mr-archive' | 'syslog' | 'vehicle-quality'>('ground')
+const nativeGroundSource = ref<'native' | 'imported-v1'>('native')
+const nativeImportedQuickPing = ref<HistoryV2Result | null>(null)
+const nativeImportedQuickPingLoading = ref(false)
+const nativeImportedQuickPingError = ref('')
+let nativeImportedQuickPingRequest: AbortController | null = null
 const activeTab = ref<TabKey>('ground')
 const overlaySyslog = ref(false)
 const result = ref<HistoryV2Result | null>(null)
@@ -220,8 +264,16 @@ onMounted(() => {
   void initializeQueryContext()
 })
 onBeforeUnmount(() => removeNativeStatusListener?.())
+watch([nativeGroundSource, nativeWindow, nativeScope], ([source]) => {
+  if (source === 'imported-v1') void loadNativeImportedQuickPing()
+  else {
+    nativeImportedQuickPingRequest?.abort()
+    nativeImportedQuickPingLoading.value = false
+  }
+}, { deep: true })
 onBeforeUnmount(() => {
   pageDisposed = true
+  nativeImportedQuickPingRequest?.abort()
   queryRequest.cancel()
   mrSessionRequest?.abort()
   fleetTargetsRequest?.abort()
@@ -895,7 +947,47 @@ function formatTime(value: string): string {
             <el-button v-for="quick in quickRanges.filter(row => row.key !== '7d' && row.key !== '30d')" :key="quick.key" size="small" @click="setNativeRange(quick.key)">{{ quick.label }}</el-button>
             <el-date-picker :model-value="nativeWindow" type="datetimerange" :editable="false" range-separator="至" start-placeholder="接收时间起点" end-placeholder="接收时间终点" size="small" @update:model-value="setNativeWindow" />
           </V2QueryToolbar>
-          <GroundArchiveWmeshSwitches native-mode :native-scope="nativeScope" :site-id="nativeScope?.siteId || ''" mr-id="" :start-time="nativeTime(0)" :end-time="nativeTime(1)" />
+          <V2QueryToolbar label="数据来源" :busy="nativeImportedQuickPingLoading">
+            <el-select v-model="nativeGroundSource" aria-label="数据来源">
+              <el-option label="原生 MR / WMESH" value="native" />
+              <el-option label="Quick Ping 导入汇总" value="imported-v1" />
+            </el-select>
+          </V2QueryToolbar>
+          <GroundArchiveWmeshSwitches v-if="nativeGroundSource === 'native'" native-mode :native-scope="nativeScope" :site-id="nativeScope?.siteId || ''" mr-id="" :start-time="nativeTime(0)" :end-time="nativeTime(1)" />
+          <div v-else class="native-imported-history">
+            <el-alert v-if="nativeImportedQuickPingError" :title="nativeImportedQuickPingError" type="error" :closable="false" show-icon />
+            <el-alert v-else-if="nativeImportedQuickPing?.source_status" :title="nativeImportedQuickPing.source_status" :type="nativeImportedQuickPing.page_info?.total == null ? 'warning' : 'info'" :closable="false" show-icon />
+            <p v-else-if="nativeImportedQuickPingLoading" role="status">正在读取导入汇总…</p>
+            <p v-else role="status">当前时间范围没有 Quick Ping 导入汇总</p>
+            <section v-if="nativeImportedQuickPing?.imported_quick_ping_run_totals?.length" aria-label="Imported Quick Ping run summaries">
+              <el-table :data="nativeImportedQuickPing.imported_quick_ping_run_totals" size="small" max-height="220">
+                <el-table-column prop="source_run_id" label="来源任务" min-width="220" />
+                <el-table-column prop="run_started_at" label="开始时间" min-width="190" />
+                <el-table-column prop="last_sample_at" label="最后采样" min-width="190" />
+                <el-table-column prop="run_state" label="任务状态" width="120" />
+                <el-table-column label="收发 / 丢失" min-width="180"><template #default="{ row }">{{ row.received }} / {{ row.sent }} / {{ row.lost }}</template></el-table-column>
+              </el-table>
+            </section>
+            <section v-if="nativeImportedQuickPing?.imported_quick_ping_facts?.length" aria-label="Imported Quick Ping target summaries">
+              <el-table :data="nativeImportedQuickPing.imported_quick_ping_facts" size="small" max-height="280">
+                <el-table-column prop="source_run_id" label="来源任务" min-width="220" />
+                <el-table-column prop="source_device_id" label="来源设备 ID" width="120" />
+                <el-table-column prop="last_sample_at" label="最后采样" min-width="190" />
+                <el-table-column prop="role" label="地址角色" width="120" />
+                <el-table-column prop="run_state" label="任务状态" width="120" />
+                <el-table-column label="收发 / 丢失" min-width="180"><template #default="{ row }">{{ row.received }} / {{ row.sent }} / {{ row.lost }}</template></el-table-column>
+                <el-table-column label="RTT min / avg / max ms" min-width="190"><template #default="{ row }">{{ row.min_rtt_ms ?? '—' }} / {{ row.avg_rtt_ms ?? '—' }} / {{ row.max_rtt_ms ?? '—' }}</template></el-table-column>
+                <el-table-column prop="mapping_status" label="身份复核" width="130" />
+              </el-table>
+            </section>
+            <section v-if="nativeImportedQuickPing?.events.length" aria-label="Imported Quick Ping events">
+              <el-table :data="nativeImportedQuickPing.events" size="small" max-height="220">
+                <el-table-column prop="timestamp" label="时间" min-width="190" />
+                <el-table-column prop="label" label="事件" min-width="180" />
+                <el-table-column prop="source_id" label="来源" min-width="220" />
+              </el-table>
+            </section>
+          </div>
           <p class="muted">当前只读原生 MR 日志内容与 WMESH 链路事件证据；车载 MR 实时会话、MESH 原始指标及跨源轨迹尚未接入此工作区，未显示推断值。</p>
         </template>
         <NativeMrArchiveWorkspace v-else-if="item.key === 'mr-archive' && nativeHistoryTab === 'mr-archive'" />
