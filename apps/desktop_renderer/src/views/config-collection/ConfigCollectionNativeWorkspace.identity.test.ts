@@ -32,6 +32,24 @@ it('returns validated page metadata and accepts older responses without has_more
   } finally { wrapper.unmount() }
 })
 
+it('rejects configuration history rows that are not strictly newest-first on the initial page', async () => {
+  const { wrapper } = open()
+  try {
+    await flushPromises()
+    const target = { siteId: site, launchId: launch, deviceId: '9007199254740993', addressId: '11' }
+    const binding = { site_id: site, launch_id: launch, device_id: target.deviceId, address_id: target.addressId }
+    const row = (task_id: string, observed_at_ns: string) => ({
+      task_id, session_id: '31', observed_at_ns, outcome: 'OBSERVED', fact_count: 2,
+    })
+    m.api.mockResolvedValueOnce({ ...binding, items: [row('22', '2000'), row('21', '1000')], has_more: false })
+    await expect(listNativeConfigHistory(target)).resolves.toMatchObject({ items: expect.any(Array) })
+    m.api.mockResolvedValueOnce({ ...binding, items: [row('21', '1000'), row('22', '2000')], has_more: false })
+    await expect(listNativeConfigHistory(target)).rejects.toThrow('配置历史顺序无效')
+    m.api.mockResolvedValueOnce({ ...binding, items: [row('22', '2000'), row('22', '2000')], has_more: false })
+    await expect(listNativeConfigHistory(target)).rejects.toThrow('配置历史顺序无效')
+  } finally { wrapper.unmount() }
+})
+
 function open() {
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: site, display_name: '身份隔离 TEST', revision: launch })
