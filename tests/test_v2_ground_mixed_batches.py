@@ -375,6 +375,58 @@ def test_batched_ground_selection_rejects_over_limit_duplicates_and_other_scope_
         assert not tasks["quick_ping_batch_tasks"] and not tasks["heartbeat_batch_windows"] and not tasks["other_runs"]
 
 
+@pytest.mark.parametrize("invalid_second_target",[False,True])
+def test_saved_unattended_mr_mesh_plan_routes_two_exact_static_targets_without_partial_start(monkeypatch,tmp_path,enrolled,invalid_second_target):
+    import sqlite3
+    from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
+    from netconsole.core.v2_collection_resources import ResourceBudget,ResourceSample
+    from netconsole.backend import v2_product_mesh_cycle as mesh_cycles
+    owned,_,__,___,____=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    # The fixture has two independently addressable devices. Make both MR
+    # identities in Static so route preflight exercises the production kind gate.
+    with sqlite3.connect(owned.enrollment.root/str(owned.enrollment.site_id)/"static.sqlite3") as db:
+        db.execute("UPDATE devices SET kind='mr' WHERE device_id IN (11,33)")
+    scope={"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
+    headers={"x-netconsole-session":"a"*32}
+    starts=[]
+    budget=ResourceBudget()
+    owner=ProductRuntimeMeshCoordinator(owned,"MR_MESH_LINK",budget=budget,
+        sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
+    def capture_start(_self,cycle,targets,period):
+        starts.append((cycle,targets,period))
+    monkeypatch.setattr(mesh_cycles.ProductMeshCycleGroup,"start",capture_start)
+    monkeypatch.setattr(mesh_cycles.ProductMeshCycleGroup,"active",property(lambda _self:False))
+    monkeypatch.setattr(mesh_cycles.ProductMeshCycleGroup,"shutdown_drained",property(lambda _self:True))
+    with catalog.open_v2_persistent_catalog(owned.enrollment,session_token="a"*32,launch_id=owned.launch_id,
+        runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment,
+        runtime_finite_owners={"MR_MESH_LINK":owner}) as app,TestClient(app) as client:
+        assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,
+            json={"device_id":"11","address_id":"21"}).status_code==200
+        plan={"quick_ping_targets":[],"heartbeat_targets":[],
+              "mr_mesh_targets":[{"device_id":"11","address_id":"21"},
+                                   {"device_id":"33","address_id":"23"}],
+              "syslog":False,"syslog_revision":None,"period_seconds":3600}
+        submitted=plan if not invalid_second_target else plan|{"mr_mesh_targets":[
+            plan["mr_mesh_targets"][0],{"device_id":"44","address_id":"24"}]}
+        result=client.post("/api/v2/integer/unattended/start",params=scope,headers=headers,json=submitted)
+        if invalid_second_target:
+            assert result.status_code==403
+            assert starts==[]
+            status=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()
+            assert status["mr_mesh_cycle"] is None or status["mr_mesh_cycle"]["rounds_started"]==0
+            return
+        assert result.status_code==202,result.text
+        assert len(starts)==1
+        cycle_id,targets,period=starts[0]
+        assert len(cycle_id)==32 and period==3600
+        assert [(target.device_id,target.address_id,target.role,target.address) for target in targets]==[
+            ("11","21","PRIMARY","192.0.2.1"),("33","23","PRIMARY","192.0.2.3")]
+        assert result.json()["start_results"]==[{"owner":"mr_mesh_link","status":"QUEUED","cycle_id":cycle_id}]
+        stopped=client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers)
+        assert stopped.status_code in (200,202),stopped.text
+        _wait(lambda:not client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["cycle"]["active"])
+
+
 def test_ground_real_disk_pressure_readback_refuses_new_batch_without_losing_stop(monkeypatch,tmp_path,enrolled):
     from types import SimpleNamespace
     from netconsole.backend import v2_persistent_collection_admission as budgets
