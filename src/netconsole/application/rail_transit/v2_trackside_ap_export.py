@@ -1,6 +1,7 @@
 """Export a bounded, closed-scope V2 trackside AP workbook without legacy derivation."""
 from dataclasses import dataclass
 from io import BytesIO
+import math
 import re
 
 from openpyxl import Workbook
@@ -60,7 +61,9 @@ def _append_business(sheet, row):
 
 def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=None, station_id=None,
                                organization_id=None, include_descendants=False, selected_ids=(),
-                               optical_state=None, association_state=None, planning_state=None, query=None, _verify_optical=None, _verify_ports=None, _verify_lldp=None) -> TracksideApWorkbook:
+                               optical_state=None, association_state=None, planning_state=None, query=None,
+                               optical_threshold_dbm=None, optical_settings_version=None,
+                               _verify_optical=None, _verify_ports=None, _verify_lldp=None) -> TracksideApWorkbook:
     """Read all bounded pages only with a closed full native Catalog lease.
 
     The caller's read-only native share pins must remain held across all
@@ -69,6 +72,12 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
     workbook claiming completeness.
     """
     site_id = require_id(site.site_id)
+    if (optical_threshold_dbm is not None and (
+            type(optical_threshold_dbm) not in (int, float) or not math.isfinite(optical_threshold_dbm)
+        ) or (optical_settings_version is not None and (
+            type(optical_settings_version) is not str or re.fullmatch(r"[a-f0-9]{64}", optical_settings_version) is None
+        )) or (optical_threshold_dbm is not None and optical_settings_version is None)):
+        raise ValueError("invalid pinned optical Settings snapshot")
     if (
         not site.active() or "static" not in site.domains or "dynamic" not in site.domains
         or type(launch_id) is not str or re.fullmatch(r"[0-9a-f]{32}", launch_id) is None
@@ -100,6 +109,7 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
         actual=set()
         for page in iter_trackside_ap_snapshot_pages(site,ap_name=ap_name,station=station,station_id=station_id,
                 organization_id=organization_id,include_descendants=include_descendants,selected_ids=selected_ids,
+                optical_threshold_dbm=optical_threshold_dbm,optical_settings_version=optical_settings_version,
                 _verify_optical=_verify_optical, _verify_ports=_verify_ports, _verify_lldp=_verify_lldp):
             if not site.active():
                 raise PermissionError("trackside AP Catalog closed during export")
@@ -159,6 +169,8 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
             ("完整范围限制", "不含尚未实现的阈值判定或 AP 在线率；未知不等于失败。"),
         ):
             _append_literal(notes, [key, value])
+        _append_literal(notes, ["Optical threshold dBm", optical_threshold_dbm])
+        _append_literal(notes, ["Optical settings version", optical_settings_version])
         for sheet in workbook.worksheets:
             sheet.freeze_panes = "A2"
             for cell in sheet[1]:

@@ -38,6 +38,36 @@ def test_workbook_suppresses_unverified_switch_ports_without_losing_independent_
         workbook.close()
 
 
+def test_workbook_records_the_pinned_optical_settings_snapshot(inventory):  # noqa: F811
+    _, scope, *_ = inventory
+    version = "d" * 64
+
+    result = export.build_trackside_ap_workbook(
+        scope, launch_id=_LAUNCH, optical_threshold_dbm=-12.5,
+        optical_settings_version=version,
+    )
+    workbook = load_workbook(BytesIO(result.data), data_only=True)
+    try:
+        notes = list(workbook.worksheets[1].values)
+        assert ("Optical threshold dBm", -12.5) in notes
+        assert ("Optical settings version", version) in notes
+    finally:
+        workbook.close()
+
+
+def test_workbook_keeps_missing_optical_settings_unknown(inventory):  # noqa: F811
+    _, scope, *_ = inventory
+
+    result = export.build_trackside_ap_workbook(scope, launch_id=_LAUNCH)
+    workbook = load_workbook(BytesIO(result.data), data_only=True)
+    try:
+        notes = list(workbook.worksheets[1].values)
+        assert ("Optical threshold dBm", None) in notes
+        assert ("Optical settings version", None) in notes
+    finally:
+        workbook.close()
+
+
 def test_workbook_marks_formal_station_conflict_without_discarding_independent_optical(inventory):  # noqa: F811
     site, scope, ap, *_ = inventory
     parent=site.register_organization("TEST another line", "line")
@@ -332,6 +362,7 @@ def test_filtered_native_http_workbook_matches_evidence_across_pages_and_bounds_
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
+    from netconsole.backend import v2_persistent_trackside_ap as trackside_backend
 
     site, scope, ap, missing, *_ = inventory
     for index in range(43):
@@ -345,6 +376,11 @@ def test_filtered_native_http_workbook_matches_evidence_across_pages_and_bounds_
 
     runtime=SimpleNamespace(enrollment=SimpleNamespace(site_id=site.site_id,root=site.directory.parent),
         matches=lambda enrollment,launch:launch==_LAUNCH,collector_guard_drained=True,hold_site=hold_site)
+    settings_roots=[]
+    def pinned_threshold(paths):
+        settings_roots.append(paths.data_root)
+        return -12.5,"e"*64
+    monkeypatch.setattr(trackside_backend,"read_optical_rx_threshold_snapshot",pinned_threshold)
     app=FastAPI()
     token="c"*32
     app.add_middleware(DesktopSessionMiddleware,token=token)
@@ -363,6 +399,9 @@ def test_filtered_native_http_workbook_matches_evidence_across_pages_and_bounds_
             names=[row[6] for row in values[1:]]
             assert "TEST unplanned AP" not in names and "TEST no evidence AP 42" in names
             assert len(set(names))==44
+            note_rows=list(workbook.worksheets[1].values)
+            assert ("Optical threshold dBm",-12.5) in note_rows
+            assert ("Optical settings version","e"*64) in note_rows
             evidence=list(workbook["观测证据"].values)[1:]
             assert evidence[0][1]==str(missing)
             assert all(row[4:6]==("not_observed","not_observed") for row in evidence)
@@ -371,11 +410,14 @@ def test_filtered_native_http_workbook_matches_evidence_across_pages_and_bounds_
             assert notes["AP光衰观测状态筛选"]==notes["LLDP关联状态筛选"]=="not_observed"
         finally:
             workbook.close()
+        assert settings_roots==[site.directory.parent]
         list_query={k:v for k,v in query.items() if k!="mode"}
         first=client.get("/api/v2/integer/catalog/trackside-ap",params=list_query,headers=headers).json()
         second=client.get("/api/v2/integer/catalog/trackside-ap",
             params={**list_query,"after_id":str(first["next_cursor"])},headers=headers).json()
         assert len(first["items"])==40 and len(second["items"])==4 and second["next_cursor"] is None
+        assert (first["optical_threshold_dbm"],first["optical_settings_version"])==(-12.5,"e"*64)
+        assert (second["optical_threshold_dbm"],second["optical_settings_version"])==(-12.5,"e"*64)
         assert first["scanned_count"]==42 and second["scanned_count"]==4
         assert [row["ap_name"] for row in first["items"]+second["items"]]==names
         # Planning is a Static fact and supplies an explicit scope by itself.

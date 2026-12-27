@@ -731,9 +731,17 @@ def read_trackside_ap_business(
     site, *, after_id: int | None = None, limit: int = _MAX_PAGE,
     ap_name: str | None = None, station: str | None = None, station_id: int | None = None,
     organization_id: int | None = None, include_descendants: bool = False, selected_ids: tuple[int,...] = (),
-    optical_state=None, association_state=None, planning_state=None, query=None, _verify_optical=None, _verify_ports=None, _verify_lldp=None,
+    optical_state=None, association_state=None, planning_state=None, query=None,
+    optical_threshold_dbm=None, optical_settings_version=None,
+    _verify_optical=None, _verify_ports=None, _verify_lldp=None,
 ) -> dict:
     """One exact site page. Static rows remain visible even if Dynamic is unavailable."""
+    if (optical_threshold_dbm is not None and (
+            type(optical_threshold_dbm) not in (int, float) or not math.isfinite(optical_threshold_dbm)
+        ) or (optical_settings_version is not None and (
+            type(optical_settings_version) is not str or _PROOF.fullmatch(optical_settings_version) is None
+        )) or (optical_threshold_dbm is not None and optical_settings_version is None)):
+        raise ValueError("invalid pinned optical Settings snapshot")
     validate_trackside_ap_evidence_filters(optical_state, association_state, planning_state)
     if query is not None and (type(query) is not str or len(query) > 200):
         raise ValueError("invalid trackside AP search query")
@@ -741,10 +749,13 @@ def read_trackside_ap_business(
     if optical_state is not None or association_state is not None or planning_state is not None or query is not None:
         if selected_ids:
             raise ValueError("explicit selected APs cannot be combined with filters")
-        return _read_filtered_trackside_ap_business(site,after_id=after_id,limit=limit,
+        page = _read_filtered_trackside_ap_business(site,after_id=after_id,limit=limit,
             ap_name=ap_name,station=station,station_id=station_id,organization_id=organization_id,
             include_descendants=include_descendants,optical_state=optical_state,association_state=association_state,planning_state=planning_state,query=query,
             _verify_optical=_verify_optical, _verify_ports=_verify_ports, _verify_lldp=_verify_lldp)
+        page["optical_threshold_dbm"] = optical_threshold_dbm
+        page["optical_settings_version"] = optical_settings_version
+        return page
     options=_read_options(site,after_id=after_id,limit=limit,ap_name=ap_name,station=station,station_id=station_id,
         organization_id=organization_id,include_descendants=include_descendants,selected_ids=selected_ids)
     with closing(site._open("static")) as static:
@@ -758,7 +769,10 @@ def read_trackside_ap_business(
                     evidence=_read_current(static,dynamic,site.site_id,rows[:limit],_verify_optical=_verify_optical, _verify_ports=_verify_ports, _verify_lldp=_verify_lldp)
             except (OSError,ValueError,sqlite3.DatabaseError):
                 pass # Explicit Static-only; unavailable evidence is not zero.
-        return _project_page(rows,limit,evidence,static=static)
+        page = _project_page(rows,limit,evidence,static=static)
+        page["optical_threshold_dbm"] = optical_threshold_dbm
+        page["optical_settings_version"] = optical_settings_version
+        return page
 
 
 _EXPORT_WINDOW_PAGES=10
@@ -801,7 +815,9 @@ def _window_matches(dynamic,addresses):
 
 
 def iter_trackside_ap_snapshot_pages(site,*,ap_name=None,station=None,station_id=None,organization_id=None,
-                                     include_descendants=False,selected_ids=(),after_id=None,max_scan=None,_verify_optical=None, _verify_ports=None, _verify_lldp=None):
+                                     include_descendants=False,selected_ids=(),after_id=None,max_scan=None,
+                                     optical_threshold_dbm=None,optical_settings_version=None,
+                                     _verify_optical=None, _verify_ports=None, _verify_lldp=None):
     """Bounded projection iterator under the caller's held native site scope.
 
     Export requires an exclusive closed scope; live evidence filtering
@@ -847,7 +863,10 @@ def iter_trackside_ap_snapshot_pages(site,*,ap_name=None,station=None,station_id
                     evidence=_read_current(static,dynamic,site.site_id,rows[:limit],
                         page_addresses=page_addresses,matching=matching,zero=zero,qualified=True,port_index=port_index,
                         _verify_optical=_verify_optical, _verify_ports=_verify_ports, _verify_lldp=_verify_lldp)
-                    yield _project_page(rows,limit,evidence,static=static)
+                    page = _project_page(rows,limit,evidence,static=static)
+                    page["optical_threshold_dbm"] = optical_threshold_dbm
+                    page["optical_settings_version"] = optical_settings_version
+                    yield page
     except (OSError,ValueError,sqlite3.DatabaseError) as exc:
         if isinstance(exc,(PermissionError,TracksideEvidenceScopeLimit)):raise
         raise ValueError("trackside AP Dynamic facts unavailable; workbook not exported") from exc
