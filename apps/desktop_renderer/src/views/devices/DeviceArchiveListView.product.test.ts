@@ -151,7 +151,59 @@ it('opens and verifies History with numeric IDs from the product backend', async
   await button(wrapper, '读取采集档案').trigger('click'); await flushPromises()
   expect(wrapper.text()).toContain('采集档案不可读取或无法核实')
   expect(button(wrapper, '查看原始证据')).toBeUndefined()
+  expect(button(wrapper, '保存完整 Raw')).toBeUndefined()
   assertNoLegacy()
+  wrapper.unmount()
+})
+
+it.each([
+  ['saved', '已核验并保存完整原始证据。'],
+  ['started', '浏览器已开始下载原始证据。'],
+  ['failed', '原始证据保存未确认，请重试。'],
+  ['cancelled', ''],
+])('saves the selected archive Raw with the exact receipt and handles %s', async (status, message) => {
+  const wrapper = await render()
+  await button(wrapper, '查看').trigger('click')
+  await flushPromises()
+  await wrapper.get('select[aria-label="档案管理地址"]').setValue(backup)
+  await wrapper.get('select[aria-label="档案观测类型"]').setValue('SWITCH_LLDP')
+  await button(wrapper, '读取采集档案').trigger('click')
+  await flushPromises()
+  expect(m.download).not.toHaveBeenCalled()
+
+  m.download.mockResolvedValueOnce({ status })
+  await button(wrapper, '保存完整 Raw').trigger('click')
+  await flushPromises()
+  expect(m.download).toHaveBeenCalledExactlyOnceWith({
+    apiPath: '/api/v2/integer/tasks/history/' + task + '/raw',
+    query: { site_id: site, requested_launch_id: launch, session_id: item.session_id, receipt_sha256: digest },
+    suggestedName: 'NetConsole-V2-SWITCH_LLDP-' + task + '.raw',
+  })
+  expect(m.raw).not.toHaveBeenCalled()
+  if (message) expect(wrapper.text()).toContain(message)
+  if (status !== 'saved') expect(wrapper.text()).not.toContain('已核验并保存完整原始证据。')
+  assertNoLegacy()
+  wrapper.unmount()
+})
+
+it('suppresses an earlier Raw save result after selecting another management address', async () => {
+  const wrapper = await render()
+  await button(wrapper, '查看').trigger('click')
+  await flushPromises()
+  const address = wrapper.get('select[aria-label="档案管理地址"]')
+  await address.setValue(backup)
+  await wrapper.get('select[aria-label="档案观测类型"]').setValue('SWITCH_LLDP')
+  await button(wrapper, '读取采集档案').trigger('click')
+  await flushPromises()
+
+  let finish!: (result: { status: string }) => void
+  m.download.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  await button(wrapper, '保存完整 Raw').trigger('click')
+  await address.setValue(primary)
+  finish({ status: 'saved' })
+  await flushPromises()
+  expect(wrapper.text()).not.toContain('已核验并保存完整原始证据。')
+  expect(button(wrapper, '保存完整 Raw')).toBeUndefined()
   wrapper.unmount()
 })
 
