@@ -44,6 +44,7 @@ import type { SwitchLldpAssociation, SwitchLldpPage } from '../../api/v2SwitchLl
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
+import TracksideSiteOpticalHistory from './TracksideSiteOpticalHistory.vue'
 import NativeSwitchOpticalHistory from './NativeSwitchOpticalHistory.vue'
 import V2SwitchBatchPanel from '../devices/V2SwitchBatchPanel.vue'
 import { getV2CollectionHistoryRawEvidence } from '../../api/v2CollectionHistory'
@@ -3226,6 +3227,7 @@ onBeforeUnmount(() => {
         </el-select>
         <el-checkbox v-if="nativeChosenOrganization" v-model="nativeDraft.includeDescendants">包含已登记子组织</el-checkbox>
         <el-button type="primary" :loading="nativeLoading" :disabled="!nativeScope" @click="queryNative">查询</el-button>
+        <TracksideSiteOpticalHistory v-if="nativeScope" :site-id="nativeScope.siteId" :launch-id="nativeScope.launchId" />
         <el-alert v-if="nativeOrganizationNavigationError" :title="nativeOrganizationNavigationError" type="warning" :closable="false" />
         <span class="work-scope-filter-hint">按已登记直属组织筛选；包含子组织仅使用已登记父子关系，不按区间端点推断归属。</span>
         <span v-if="nativeStationsIncomplete" class="work-scope-filter-hint">组织列表可能未完整加载，也可输入站点完整名称（同名将全部匹配）。</span>
