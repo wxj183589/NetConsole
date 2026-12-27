@@ -293,15 +293,25 @@ def _mark_exact_quick_ping_complete(site, admitted: AdmittedQuickPing, request: 
                     request.generation_id, request.device_id, request.address_id, request.role)
         if shared != expected:
             raise ValueError("Quick Ping shared collection admission differs")
-        proof = db.execute(
-            "SELECT task_id,launch_id,facts_sha256,proof_sha256,proof FROM history_db.quick_ping_completion_evidence"
-            " WHERE session_id=?", (admitted.session_id,),
+        completion_table = db.execute(
+            "SELECT 1 FROM history_db.sqlite_schema WHERE type='table' AND name='quick_ping_completion_evidence'"
         ).fetchone()
+        proof = None
+        if completion_table is not None:
+            _verify_exact_table(
+                db, "quick_ping_completion_evidence", _QUICK_PING_COMPLETION_EVIDENCE_DDL,
+                "Quick Ping completion evidence", schema="history_db",
+            )
+            proof = db.execute(
+                "SELECT task_id,launch_id,facts_sha256,proof_sha256,proof FROM history_db.quick_ping_completion_evidence"
+                " WHERE session_id=?", (admitted.session_id,),
+            ).fetchone()
         facts = db.execute(
             "SELECT count(*) FROM history_db.quick_ping_facts WHERE session_id=? AND task_id=?",
             (admitted.session_id, admitted.task_id),
         ).fetchone()
-        if proof is None or proof[0] != admitted.task_id or facts != (3,):
+        if ((proof is not None and proof[0] != admitted.task_id)
+                or (completion_table is not None and proof is None) or facts != (3,)):
             raise ValueError("Quick Ping completion proof or Facts are unavailable")
         collection = CollectionAdmission(
             site.site_id, admitted.task_id, admitted.session_id, "QUICK_PING", request.source_id,
