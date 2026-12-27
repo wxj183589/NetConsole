@@ -171,6 +171,11 @@ class CatalogAcFitApParentChildAdapter:
         if outcome not in _ALLOWED_OUTCOMES:
             raise PermissionError("native AC/FIT-AP result has an unsupported parent outcome")
         if outcome in {"OBSERVED", "RAW_ONLY"}:
+            fact_count = getattr(evidence, "fact_count", None)
+            if (outcome == "OBSERVED" and (type(fact_count) is not int or fact_count < 0)
+                    or outcome == "RAW_ONLY" and fact_count is not None
+                    and (type(fact_count) is not int or fact_count < 0)):
+                raise PermissionError("native AC/FIT-AP success has an invalid fact count")
             digest = getattr(evidence, "raw_receipt_sha256", None)
             refs = getattr(evidence, "receipt_refs", None)
             if (type(digest) is not str or len(digest) != 64

@@ -102,6 +102,21 @@ def test_adapter_rejects_nonterminal_or_incomplete_fit_ap_evidence(evidence):
         adapter.dispatch_parent_child(prepared)
 
 
+@pytest.mark.parametrize(
+    "outcome,fact_count",
+    [("OBSERVED", None), ("OBSERVED", -1), ("RAW_ONLY", -1)],
+)
+def test_adapter_rejects_success_evidence_with_invalid_fact_count(outcome, fact_count):
+    evidence = _evidence("FIT_AP_OPTICAL", outcome=outcome)
+    evidence.fact_count = fact_count
+    coordinator = _Coordinator("FIT_AP_OPTICAL", evidence)
+    adapter = CatalogAcFitApParentChildAdapter(coordinator, "FIT_AP_OPTICAL")
+    prepared = _prepare(adapter, "FIT_AP_OPTICAL")
+
+    with pytest.raises(PermissionError, match="invalid fact count"):
+        adapter.dispatch_parent_child(prepared)
+
+
 @pytest.mark.parametrize("field,value", [
     ("source_id", 70),
     ("generation_id", 80),
