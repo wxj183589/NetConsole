@@ -121,18 +121,19 @@ interface MrArchivePage {
 type MrArchiveWireRow=Omit<MrArchiveRow,'site_id'|'device_id'|'address_id'|'task_id'|'session_id'> & {
   site_id:string|number; device_id:string|number; address_id:string|number; task_id:string|number; session_id:string|number
 }
-export async function getNativeMrArchive(target:MrHistoryTarget,{after,signal}:{after?:MrArchiveCursor;signal:AbortSignal}):Promise<MrArchivePage>{
+export type NativeMrArchiveOperation='MR_MESH_LINK'|'MR_MESH_SWITCH_HISTORY'|'MR_CHANNEL_BUSY'
+export async function getNativeMrArchive(target:MrHistoryTarget,{after,signal,operation='MR_MESH_LINK'}:{after?:MrArchiveCursor;signal:AbortSignal;operation?:NativeMrArchiveOperation}):Promise<MrArchivePage>{
   const from=syslogHistoryDateNs(target.from),before=syslogHistoryDateNs(target.before),limit=50
   const params=new URLSearchParams({site_id:target.siteId,requested_launch_id:target.launchId,device_id:target.deviceId,address_id:target.addressId,
     role:target.role,from_ns:String(from),before_ns:String(before),limit:String(limit)})
   if(after){params.set('after_ns',after.observed_at_ns);params.set('after_task_id',after.task_id)}
   const page=await apiRequest<Omit<MrArchivePage,'items'|'next_cursor'> & {
     items:MrArchiveWireRow[]; next_cursor:{observed_at_ns:string;task_id:string|number}|null
-  }>('/api/v2/integer/history-index/mr-mesh/archive?'+params,{signal,coalesce:false})
+  }>(`/api/v2/integer/history-index/${operation==='MR_CHANNEL_BUSY'?'mr-channel-busy':operation==='MR_MESH_SWITCH_HISTORY'?'mr-mesh-switch-history':'mr-mesh'}/archive?`+params,{signal,coalesce:false})
   signal.throwIfAborted()
   if(!page||integerQuickPingIdText(page.site_id)!==target.siteId||page.launch_id!==target.launchId||page.role!==target.role||
     integerQuickPingIdText(page.device_id)!==target.deviceId||integerQuickPingIdText(page.address_id)!==target.addressId||
-    page.from_ns!==String(from)||page.before_ns!==String(before)||page.operation!=='MR_MESH_LINK'||
+    page.from_ns!==String(from)||page.before_ns!==String(before)||page.operation!==operation||
     page.evidence!=='NATIVE_LOCAL_SOURCE_TASKS_INDEXED'||!Array.isArray(page.items)||page.items.length>limit)
     throw Error('MR 归档索引范围无效。')
   let previous=after
@@ -140,9 +141,10 @@ export async function getNativeMrArchive(target:MrHistoryTarget,{after,signal}:{
     const time=syslogHistoryNs(row?.observed_at_ns)
     const siteId=integerQuickPingIdText(row?.site_id),deviceId=integerQuickPingIdText(row?.device_id),addressId=integerQuickPingIdText(row?.address_id)
     const taskId=integerQuickPingIdText(row?.task_id),sessionId=integerQuickPingIdText(row?.session_id)
-    if(!row||siteId!==target.siteId||row.operation!=='MR_MESH_LINK'||deviceId!==target.deviceId||addressId!==target.addressId||
+    if(!row||siteId!==target.siteId||row.operation!==operation||deviceId!==target.deviceId||addressId!==target.addressId||
       row.role!==target.role||!taskId||!sessionId||time===null||time<from||time>=before||
-      !row.raw_receipt_sha256||!/^[a-f0-9]{64}$/.test(row.raw_receipt_sha256)||typeof row.raw_locator!=='string'||
+      !row.raw_receipt_sha256||!/^[a-f0-9]{64}$/.test(row.raw_receipt_sha256)||
+      typeof row.raw_locator!=='string'||!new RegExp(`^${operation==='MR_CHANNEL_BUSY'?'mr_channel_busy':operation==='MR_MESH_SWITCH_HISTORY'?'mr_mesh_switch_history':'mr_mesh_link'}/session-${sessionId}/[1-9][0-9]*\\.raw$`).test(row.raw_locator)||
       !['OBSERVED','RAW_ONLY'].includes(row.outcome)||
       (row.outcome==='OBSERVED'?typeof row.fact_count!=='number'||!Number.isSafeInteger(row.fact_count)||row.fact_count<1||row.fact_count>256:row.fact_count!==null)||
       (previous&&(time<BigInt(previous.observed_at_ns)||time===BigInt(previous.observed_at_ns)&&BigInt(taskId)<=BigInt(previous.task_id))))

@@ -10,7 +10,7 @@ import { validIntegerId, type IntegerWireId } from '../../api/v2IntegerCatalog'
 import { readExactSwitchHistory, type ExactPortHistory, type PersistedTaskRow } from '../../api/v2PersistentTaskHistory'
 import { fitApOpticalHistoryLabel } from '../../i18n/fitApOpticalHistory'
 import GroundNativeMrHistory from '../../components/ground-unattended/GroundNativeMrHistory.vue'
-import type { MrHistoryTarget } from '../../api/v2NativeMrHistory'
+import { getNativeMrArchive, type MrArchiveCursor, type MrHistoryTarget, type NativeMrArchiveOperation } from '../../api/v2NativeMrHistory'
 import { getLocalOpticalHistory } from '../../api/v2FitApOptical'
 import type { LocalOpticalHistoryPage, LocalOpticalHistoryCursor } from '../../api/v2FitApOpticalScope'
 import { v2UnattendedHistoryDownloadRequest } from '../../api/v2UnattendedExport'
@@ -49,6 +49,8 @@ const returnedSources=ref<Array<{source_id:string;name:string}>>([])
 const peerRows=ref<V2ImportedResourceHistoryItem[]>([])
 const importedCursor = ref<{observed_at_ns:string;task_id:string}|null>(null)
 const formalCursor = ref<{observed_at_ns:string;task_id:string}|null>(null)
+const nativeMrArchiveCursor = ref<MrArchiveCursor|null>(null)
+const nativeMrArchiveMode = ref(false)
 const labels:Record<string,string>={
   interface:'接口',interface_name:'接口',status:'状态',rx_dbm:'接收光功率(dBm)',tx_dbm:'发送光功率(dBm)',
   name:'名称',ap_name:'AP 名称',mac:'MAC',mac_address:'MAC',ip:'IP 地址',ip_address:'IP 地址',online:'在线',
@@ -90,7 +92,7 @@ function reset(keepSources=false) {
   localOptical.value=false;localOpticalPage.value=undefined;localOpticalCursor.value=null
   if(!keepSources){sourceChoice.value='';returnedSources.value=[]}
   peerRows.value=[]
-  ++epoch; controller?.abort(); switchHistory.value=undefined; switchHistoryLoading.value=undefined; switchHistoryError.value=''; imported.value=false; importedCursor.value=null; formalCursor.value=null; items.value=[]; rawPreview.value=undefined
+  ++epoch; controller?.abort(); switchHistory.value=undefined; switchHistoryLoading.value=undefined; switchHistoryError.value=''; imported.value=false; importedCursor.value=null; formalCursor.value=null; nativeMrArchiveCursor.value=null; nativeMrArchiveMode.value=false; items.value=[]; rawPreview.value=undefined
   state.value='idle'; error.value=''; exportNotice.value=''; replaying.value=undefined; rawSaving.value=undefined; rawSaveNotice.value=''
 }
 function opticalExportRange() {
@@ -123,7 +125,7 @@ async function exportOpticalHistory() {
   }
 }
 watch(()=>[props.siteId,props.launchId,props.operation,props.deviceId,props.addressId,props.addressRole],()=>reset(),{flush:'sync'})
-watch([rangeStart,rangeEnd],()=>{if(imported.value||meshMode.value||localOptical.value)reset()},{flush:'sync'})
+watch([rangeStart,rangeEnd],()=>{if(imported.value||meshMode.value||localOptical.value||nativeMrArchiveMode.value)reset()},{flush:'sync'})
 onBeforeUnmount(()=>reset())
 
 
@@ -168,6 +170,41 @@ async function load(next=false) {
     if(current!==epoch)return
     state.value = 'error'
     error.value = cause instanceof Error ? cause.message : '统一采集历史读取失败'
+  }
+}
+
+const nativeMrArchiveOperation = computed<NativeMrArchiveOperation|undefined>(() =>
+  ['MR_MESH_LINK','MR_MESH_SWITCH_HISTORY','MR_CHANNEL_BUSY'].includes(props.operation)
+    ? props.operation as NativeMrArchiveOperation : undefined)
+const timeRangeStartLabel=computed(()=>nativeMrArchiveOperation.value?'MR 历史开始':props.operation==='FIT_AP_OPTICAL'?'历史窗口开始':'回传历史开始')
+const timeRangeEndLabel=computed(()=>nativeMrArchiveOperation.value?'MR 历史结束':props.operation==='FIT_AP_OPTICAL'?'历史窗口结束':'回传历史结束')
+async function loadNativeMrArchive(next=false) {
+  const operation=nativeMrArchiveOperation.value, role=props.addressRole
+  if(!operation||!role||!['PRIMARY','BACKUP'].includes(role))return
+  const cursor=next?nativeMrArchiveCursor.value:null
+  if(next&&!cursor)return
+  const start=Date.parse(rangeStart.value),end=Date.parse(rangeEnd.value)
+  if(!Number.isFinite(start)||!Number.isFinite(end)||start>=end||end-start>31*86400000){
+    state.value='error';error.value='请选择有效的 31 天以内 MR 历史时间范围。';return
+  }
+  reset();nativeMrArchiveMode.value=true;state.value='loading'
+  const current=epoch,signal=(controller=new AbortController()).signal
+  const target:MrHistoryTarget={siteId:String(props.siteId),launchId:props.launchId,deviceId:String(props.deviceId),
+    addressId:String(props.addressId),role:role as 'PRIMARY'|'BACKUP',from:new Date(start).toISOString(),before:new Date(end).toISOString()}
+  try{
+    const page=await getNativeMrArchive(target,{after:cursor??undefined,signal,operation})
+    if(current!==epoch||signal.aborted)return
+    items.value=page.items.map(item=>({
+      task_id:String(item.task_id),session_id:String(item.session_id),site_id:String(item.site_id),operation:item.operation as V2CollectionHistoryOperation,
+      source_id:null,generation_id:null,device_id:String(item.device_id),address_id:String(item.address_id),role:item.role as 'PRIMARY'|'BACKUP',
+      observed_at_ns:item.observed_at_ns,outcome:item.outcome,fact_count:item.fact_count,raw_receipt_sha256:item.raw_receipt_sha256,
+      raw_file_id:null,receipt_file_id:null,raw_locator:item.raw_locator,
+    }))
+    nativeMrArchiveCursor.value=page.next_cursor
+    state.value='ready'
+  }catch(cause){
+    if(current!==epoch||signal.aborted)return
+    state.value='error';error.value=cause instanceof Error?cause.message:'V2 MR 归档历史读取失败。'
   }
 }
 
@@ -390,8 +427,8 @@ async function openSwitchHistory(item: V2CollectionHistoryItem) {
       {{ state === 'loading' ? '读取中…' : '读取 Tasks / History' }}
     </button>
     <div class="peer-history-controls">
-      <label>{{ operation === 'FIT_AP_OPTICAL' ? '历史窗口开始' : '回传历史开始' }} <input v-model="rangeStart" type="datetime-local" aria-label="回传历史开始" /></label>
-      <label>{{ operation === 'FIT_AP_OPTICAL' ? '历史窗口结束' : '回传历史结束' }} <input v-model="rangeEnd" type="datetime-local" aria-label="回传历史结束" /></label>
+      <label>{{ timeRangeStartLabel }} <input v-model="rangeStart" type="datetime-local" aria-label="回传历史开始" /></label>
+      <label>{{ timeRangeEndLabel }} <input v-model="rangeEnd" type="datetime-local" aria-label="回传历史结束" /></label>
       <label v-if="operation !== 'AC_MESH_LINK' && returnedSources.length">回传来源（本窗口已核对来源）
         <select v-model="sourceChoice" @change="loadImported()" :disabled="state === 'loading'"><option value="">全部来源</option>
           <option v-for="source in returnedSources" :key="source.source_id" :value="source.source_id">{{ source.name }}</option>
@@ -403,6 +440,8 @@ async function openSwitchHistory(item: V2CollectionHistoryItem) {
       </template>
       <button v-if="operation==='FIT_AP_OPTICAL'" type="button" :disabled="state==='loading'" data-testid="local-optical-history" @click="loadLocalOptical()">查看本机光衰历史数值</button>
       <button v-if="operation==='FIT_AP_OPTICAL'" type="button" :disabled="state==='loading' || exporting || !addressRole" data-testid="export-optical-history" @click="exportOpticalHistory()">{{ exporting ? '导出中…' : '导出光衰历史 JSON' }}</button>
+      <button v-if="nativeMrArchiveOperation && addressRole" type="button" data-testid="native-mr-archive-history" :disabled="state==='loading'" @click="loadNativeMrArchive()">读取 31 天 MR 历史</button>
+      <button v-if="nativeMrArchiveMode && nativeMrArchiveCursor" type="button" data-testid="native-mr-archive-next" :disabled="state==='loading'" @click="loadNativeMrArchive(true)">下一页 MR 历史</button>
       <button v-if="localOptical&&localOpticalCursor" type="button" :disabled="state==='loading'" data-testid="local-optical-next" @click="loadLocalOptical(true)">下一页本机光衰</button>
       <button type="button" :data-testid="operation === 'AC_MESH_LINK' ? 'imported-ac-mesh-history' : operation === 'MR_MESH_LINK' ? 'imported-mr-mesh-history' : 'imported-resource-history'" :disabled="state === 'loading' || !importedMeshRoleReady" @click="loadImported()">读取其他电脑回传历史</button>
       <p v-if="imported && state === 'ready'">已核对回传原始命令回显及事实；每页检查 16 个历史任务，未枚举后续页不得当作完整范围。</p>
