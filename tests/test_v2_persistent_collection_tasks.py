@@ -392,6 +392,44 @@ def test_terminal_retry_rebuilds_missing_history_only_from_matching_tasks(collec
     assert read_collection_task(restarted, admission.task_id).completed_at_ns == 21
 
 
+def test_closed_task_read_retries_across_atomic_raw_only_promotion(collection_site, monkeypatch):
+    from netconsole.repositories import v2_persistent_collection_tasks as collection_tasks
+
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    admission = admit_collection_task(
+        view, operation="SWITCH_LLDP", session_id=None, source_id=2, generation_id=3,
+        device_id=4, address_id=5, role="PRIMARY", admitted_at_ns=20,
+    )
+    transition_collection_task(view, admission, expected="ADMITTED", state="RUNNING")
+    proof = dict(
+        raw_receipt_sha256="a" * 64, raw_file_id="b" * 32,
+        receipt_file_id="c" * 32, raw_locator="switch_lldp/session-1/1.raw",
+    )
+    finish_collection_task(view, admission, outcome="RAW_ONLY", fact_count=4, observed_at_ns=21, **proof)
+
+    original_read = collection_tasks.read_collection_task
+    promoted = False
+
+    def read_then_promote(site, task_id):
+        nonlocal promoted
+        status = original_read(site, task_id)
+        if not promoted:
+            promoted = True
+            finish_collection_task(
+                view, admission, outcome="OBSERVED", fact_count=4, observed_at_ns=22, **proof,
+            )
+        return status
+
+    monkeypatch.setattr(collection_tasks, "read_collection_task", read_then_promote)
+
+    status = collection_tasks.read_closed_collection_task(view, admission.task_id)
+
+    assert promoted
+    assert status.state == "COMPLETED"
+    assert status.outcome == "OBSERVED"
+    assert status.completed_at_ns == 22
+
+
 def test_drain_retry_keeps_confirmation_evidence(collection_site):
     from netconsole.repositories.v2_persistent_collection_tasks import confirm_collection_drain, read_collection_task
 

@@ -912,28 +912,37 @@ def read_closed_collection_task(site: _ReadOnlySite, task_id: int) -> Collection
     _require_collection_read_domains(site, "tasks", "history")
     task_id = _positive(task_id, "task_id")
     with site.transaction_guard():
-        status = read_collection_task(site, task_id)
-        if status is None or status.state not in {
-            "COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED",
-        }:
+        for attempt in range(2):
+            status = read_collection_task(site, task_id)
+            if status is None or status.state not in {
+                "COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED",
+            }:
+                return status
+            if status.operation != "QUICK_PING" and status.state in {"COMPLETED", "RAW_ONLY"} and (
+                    status.outcome != ("OBSERVED" if status.state == "COMPLETED" else "RAW_ONLY")
+                    or status.raw_receipt_sha256 is None):
+                raise ValueError("successful collection Tasks status lacks its committed Raw receipt")
+            try:
+                item = read_collection_history_task(site, task_id)
+                if item is None:
+                    raise ValueError("terminal collection Tasks row has no committed History row")
+                _require_raw_tasks_history_binding(site, item)
+            except (ValueError, PermissionError):
+                if attempt == 0:
+                    continue
+                raise
+            if (status.task_id, status.session_id, status.operation, status.state, status.outcome, status.fact_count,
+                    status.completed_at_ns, status.raw_receipt_sha256) != (
+                    item.task_id, item.session_id, item.operation,
+                    {"OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY", "FAILED": "FAILED",
+                     "CANCELLED": "CANCELLED", "DRAIN_UNCONFIRMED": "DRAIN_UNCONFIRMED"}.get(item.outcome),
+                    item.outcome, item.fact_count, item.observed_at_ns, item.raw_receipt_sha256,
+            ):
+                if attempt == 0:
+                    continue
+                raise ValueError("terminal collection Tasks status differs from committed History")
             return status
-        if status.operation != "QUICK_PING" and status.state in {"COMPLETED", "RAW_ONLY"} and (
-                status.outcome != ("OBSERVED" if status.state == "COMPLETED" else "RAW_ONLY")
-                or status.raw_receipt_sha256 is None):
-            raise ValueError("successful collection Tasks status lacks its committed Raw receipt")
-        item = read_collection_history_task(site, task_id)
-        if item is None:
-            raise ValueError("terminal collection Tasks row has no committed History row")
-        _require_raw_tasks_history_binding(site, item)
-        if (status.task_id, status.session_id, status.operation, status.state, status.outcome, status.fact_count,
-                status.completed_at_ns, status.raw_receipt_sha256) != (
-                item.task_id, item.session_id, item.operation,
-                {"OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY", "FAILED": "FAILED",
-                 "CANCELLED": "CANCELLED", "DRAIN_UNCONFIRMED": "DRAIN_UNCONFIRMED"}.get(item.outcome),
-                item.outcome, item.fact_count, item.observed_at_ns, item.raw_receipt_sha256,
-        ):
-            raise ValueError("terminal collection Tasks status differs from committed History")
-        return status
+        raise ValueError("terminal collection Tasks and History changed during read")
 
 
 def read_collection_history(
