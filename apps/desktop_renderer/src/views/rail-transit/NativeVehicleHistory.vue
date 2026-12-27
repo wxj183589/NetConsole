@@ -101,6 +101,7 @@ onBeforeUnmount(() => { generation++; abort() })
         <el-option label="Heartbeat" value="HEARTBEAT" />
         <el-option label="MR Mesh-Link" value="MR_MESH_LINK" />
         <el-option label="MR 主链路切换记录" value="MR_MESH_SWITCH_HISTORY" />
+        <el-option label="MR Channel Busy" value="MR_CHANNEL_BUSY" />
       </el-select>
       <el-date-picker v-model="range" type="datetimerange"
         range-separator="至" start-placeholder="接收时间起点" end-placeholder="接收时间终点" />

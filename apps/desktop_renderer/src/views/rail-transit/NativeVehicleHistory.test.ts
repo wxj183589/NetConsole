@@ -11,7 +11,7 @@ const readHistory = vi.mocked(getNativeVehicleHistory)
 const readCatalog = vi.mocked(getRailBaseData)
 const stubs = {
   ElSelect: { template: '<select><slot /></select>' },
-  ElOption: { template: '<option><slot /></option>' },
+  ElOption: { props: ['label', 'value'], template: '<option :value="value">{{ label }}<slot /></option>' },
   ElDatePicker: { template: '<div />' },
   ElButton: { template: '<button><slot /></button>' },
   ElTable: { template: '<div><slot /></div>' },
@@ -49,5 +49,19 @@ it('loads only exact assigned vehicle facts and displays assignment conflicts wi
     const state = wrapper.vm as unknown as { rows: NativeVehicleHistoryItem[] }
     expect(state.rows[0]?.vehicle_location.status).toBe('AMBIGUOUS')
     expect(state.rows[0]?.raw_ref.receipt_sha256).toBe('b'.repeat(64))
+  } finally { wrapper.unmount() }
+})
+
+it('offers MR Channel Busy through the vehicle History product view', async () => {
+  readCatalog.mockResolvedValue({ site_id: '41', launch_id: 'a'.repeat(32), stations: [], segments: [], homes: [],
+    vehicles: [], vehicle_assignments: [], vehicle_assignment_schema_enabled: true, mr_addresses: [], })
+  readHistory.mockResolvedValue({ site_id: '41', launch_id: 'a'.repeat(32), vehicle_id: '71', assignment_id: '81',
+    kind: 'MR_CHANNEL_BUSY', received_from: '2026-12-22T00:00:00.000Z', received_before: '2026-12-23T00:00:00.000Z',
+    has_more: false, next_cursor: null, items: [] })
+
+  const wrapper = mount(NativeVehicleHistory, { props: { siteId: '41', launchId: 'a'.repeat(32) }, global: { stubs } })
+  try {
+    await flushPromises()
+    expect(wrapper.find('option[value=\"MR_CHANNEL_BUSY\"]').text()).toBe('MR Channel Busy')
   } finally { wrapper.unmount() }
 })
