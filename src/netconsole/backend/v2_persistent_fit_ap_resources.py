@@ -72,7 +72,7 @@ def install_persistent_fit_ap_resources_route(
         if not site.active():
             raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
         try:
-            if runtime_owner is not None and "dynamic" not in site.domains:
+            if runtime_owner is not None:
                 return runtime_owner.read_current(ac_id=ac,address_id=address)
             if owner is not None and "dynamic" not in site.domains:
                 return owner.read_current(ac_id=ac,address_id=address)
