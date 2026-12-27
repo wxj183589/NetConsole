@@ -445,6 +445,8 @@ let nativeResourceDetailRequest: AbortController | undefined
 const nativeFitApDetailFields = [
   ['ap_mac', 'AP MAC'], ['ap_ip', 'AP IP'], ['model', '型号'], ['serial_number', '序列号'],
   ['group_name', 'AC 分组'], ['state_raw', 'AC 报告状态'], ['state_display', '状态说明'], ['online_time', '在线时长'],
+  ['connection_record_status', '连接记录证据状态'], ['connection_state', '连接记录状态'],
+  ['connection_ip', '连接记录 IP'], ['connection_time', '设备建链时间'], ['resolved_time', '解析建链时间'],
   ['rid1_status', 'Radio 1 状态'], ['rid1_channel', 'Radio 1 信道'], ['rid1_bandwidth', 'Radio 1 带宽'],
   ['rid1_usage', 'Radio 1 占用率'], ['rid1_tx_power', 'Radio 1 发射功率'], ['rid1_clients', 'Radio 1 客户端'],
   ['rid2_status', 'Radio 2 状态'], ['rid2_channel', 'Radio 2 信道'], ['rid2_bandwidth', 'Radio 2 带宽'],

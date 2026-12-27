@@ -19,6 +19,9 @@ def test_native_ac_resource_capture_returns_bounded_raw_and_rows(monkeypatch):
             "AP name RID State Channel BW Usage TxPower Clients\n"
             "AP-01 1 Up 149 40 27 17 0\n"
         ),
+        "display wlan ap all connection-record": (
+            "AP name IP address State Time\nAP-01 192.0.2.41 Run 12-24 10:00:00\n"
+        ),
         "display wlan ap unauthenticated": "% Unrecognized command",
     }
     class Session:
@@ -41,6 +44,11 @@ def test_native_ac_resource_capture_returns_bounded_raw_and_rows(monkeypatch):
     assert result.resources[0]["ap_name"] == "AP-01"
     assert result.raw_payload.endswith(b'}')
     assert b'% Unrecognized command' in result.raw_payload
+    assert result.resources[0]["connection_record_status"] == "observed"
+    assert result.resources[0]["connection_state"] == "Run"
+    assert result.resources[0]["connection_ip"] == "192.0.2.41"
+    assert result.resources[0]["connection_time"] == "12-24 10:00:00"
+    assert result.resources[0]["resolved_time"].endswith("12-24 10:00:00")
     assert [command for command, _ in session.commands] == list(capture.AC_RESOURCE_CAPTURE_COMMANDS)
 
 
@@ -128,3 +136,30 @@ def test_native_unauthenticated_command_projection_keeps_three_command_history_a
     foreign=json.dumps({**required,"display unauthorized":"unexpected"},sort_keys=True,separators=(",",":")).encode()
     with pytest.raises(ValueError):
         _verify_native_base_return_projection(fact,foreign,**options)
+
+
+def test_connection_record_envelopes_keep_legacy_raw_compatible_and_classify_optional_output():
+    import json
+    from datetime import datetime, timezone
+
+    required = {
+        "display wlan ap all": "AP name APID State Model Serial ID Group name Online time\nAP-01 1 R/M WA6624X SN-01 default 1:00:00\n",
+        "display wlan ap all address": "AP name IP address MAC address\nAP-01 192.0.2.41 0011-2233-4455\n",
+        "display wlan ap all radio": "AP name RID State Channel BW Usage TxPower Clients\nAP-01 1 Up 149 40 27 17 0\n",
+    }
+    stamp = int(datetime(2026, 12, 24, 10, 5, tzinfo=timezone.utc).timestamp() * 1_000_000_000)
+    old_payload = capture._raw_payload(required)
+    assert capture.complete_ac_resource_envelope(json.loads(old_payload))
+    old_rows = capture._resource_rows(required, 4, stamp)
+    assert old_rows[0]["connection_record_status"] == "not_captured"
+    assert capture.derive_unauthenticated_ap_report(old_payload)["reason"] == "not_captured"
+
+    command = capture.CONNECTION_RECORD_COMMAND
+    observed = {**required, command: "AP name IP address State Time\nAP-01 192.0.2.41 Run 12-24 10:00:00\n"}
+    observed_rows = capture._resource_rows(observed, 4, stamp)
+    assert observed_rows[0]["connection_record_status"] == "observed"
+    assert observed_rows[0]["resolved_time"] == "2026-12-24 10:00:00"
+    for output, status in (("% Unrecognized command", "unsupported_or_rejected"), ("prompt only", "unparseable")):
+        rows = capture._resource_rows({**required, command: output}, 4, stamp)
+        assert rows[0]["connection_record_status"] == status
+        assert "connection_state" not in rows[0]

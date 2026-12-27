@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime, timezone
-from hashlib import sha256
 import json
 import re
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from hashlib import sha256
 from threading import Event
 from time import time_ns
 from typing import Protocol
@@ -15,17 +15,31 @@ from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, decide_pressure
 from netconsole.core.v2_integer_identity import require_id
+from netconsole.parsers.h3c.ac.wlan_ap_connection_record_parser import (
+    is_wlan_ap_connection_record_output_parseable,
+)
 from netconsole.parsers.h3c.ac.wlan_ap_parser import parse_wlan_ap_list
 from netconsole.parsers.h3c.ac.wlan_ap_unauthenticated_parser import (
-    classify_wlan_ap_unauthenticated_snapshot, parse_wlan_ap_unauthenticated_rows,
+    classify_wlan_ap_unauthenticated_snapshot,
+    parse_wlan_ap_unauthenticated_rows,
 )
 from netconsole.services.h3c_ac_collect_service import (
-    FIT_AP_RESOURCE_COMMANDS, parse_ac_resource_outputs,
+    FIT_AP_RESOURCE_COMMANDS,
+    parse_ac_resource_outputs,
 )
 
 _MAX_RAW_BYTES = 4 * 1024 * 1024
 UNAUTHENTICATED_AP_COMMAND = "display wlan ap unauthenticated"
-AC_RESOURCE_CAPTURE_COMMANDS = (*FIT_AP_RESOURCE_COMMANDS, UNAUTHENTICATED_AP_COMMAND)
+CONNECTION_RECORD_COMMAND = "display wlan ap all connection-record"
+AC_RESOURCE_CAPTURE_COMMANDS = (
+    *FIT_AP_RESOURCE_COMMANDS, CONNECTION_RECORD_COMMAND, UNAUTHENTICATED_AP_COMMAND,
+)
+_AC_RESOURCE_ENVELOPES = (
+    frozenset(FIT_AP_RESOURCE_COMMANDS),
+    frozenset((*FIT_AP_RESOURCE_COMMANDS, CONNECTION_RECORD_COMMAND)),
+    frozenset((*FIT_AP_RESOURCE_COMMANDS, UNAUTHENTICATED_AP_COMMAND)),
+    frozenset(AC_RESOURCE_CAPTURE_COMMANDS),
+)
 _REPORTED_TOTAL = re.compile(
     r"(?im)^[ \t]*total[ \t]+(?:number[ \t]+of[ \t]+)?(?:configured[ \t]+)?aps"
     r"(?:[ \t]+configured)?[ \t]*:[ \t]*(\d+)[ \t]*\r?$"
@@ -87,10 +101,9 @@ def _raw_payload(outputs: dict[str, str]) -> bytes:
 
 
 def complete_ac_resource_envelope(outputs: object) -> bool:
-    """Native V2 history permits only the original required command set and
-    its explicitly selected optional unauthenticated command."""
+    """Accept exact historical and current native AC resource envelopes."""
     return (type(outputs) is dict
-        and set(outputs) in (set(FIT_AP_RESOURCE_COMMANDS), set(AC_RESOURCE_CAPTURE_COMMANDS))
+        and frozenset(outputs) in _AC_RESOURCE_ENVELOPES
         and all(type(value) is str for value in outputs.values()))
 
 
@@ -131,9 +144,20 @@ def _resource_rows(outputs: dict[str, str], ac_id: int, observed_at_ns: int) -> 
     has_primary_rows = bool(parse_wlan_ap_list(inventory))
     if len(reported_totals) > 1 or (not has_primary_rows and reported_totals != {0}):
         raise ValueError("AC primary FIT-AP inventory is not confirmed")
+    observed_utc = datetime.fromtimestamp(
+        observed_at_ns // 1_000_000_000, UTC,
+    ).isoformat(timespec="seconds")
+    connection_output = outputs.get(CONNECTION_RECORD_COMMAND, "")
+    connection_record_status = (
+        "not_captured" if CONNECTION_RECORD_COMMAND not in outputs
+        else "unsupported_or_rejected" if _COMMAND_REJECTION.search(connection_output)
+        else "observed" if is_wlan_ap_connection_record_output_parseable(connection_output)
+        else "unparseable"
+    )
     _summary, rows = parse_ac_resource_outputs(
         outputs, str(ac_id), f"v2-{observed_at_ns}", "",
-        collected_at=str(observed_at_ns),
+        collected_at=observed_utc,
+        connection_record_success=connection_record_status == "observed",
     )
     if reported_totals == {0} and (has_primary_rows or rows):
         raise ValueError("AC reported empty inventory contradicts captured AP rows")
@@ -142,7 +166,6 @@ def _resource_rows(outputs: dict[str, str], ac_id: int, observed_at_ns: int) -> 
     # Legacy parser metadata uses its wall clock for updated_at. A V2
     # immutable Fact must reparse identically after restart or delayed
     # concurrent capture. Use the exact retained observation clock instead.
-    observed_utc=datetime.fromtimestamp(observed_at_ns//1_000_000_000,timezone.utc).isoformat(timespec="seconds")
     normalized: list[dict[str, object]] = []
     for row in rows:
         item = {
@@ -150,6 +173,7 @@ def _resource_rows(outputs: dict[str, str], ac_id: int, observed_at_ns: int) -> 
             if key not in {"ac_device_uuid", "collect_run_uuid", "raw_log_path"} and value is not None
         }
         item["updated_at"]=observed_utc
+        item["connection_record_status"] = connection_record_status
         try:
             json.dumps(item, ensure_ascii=False, allow_nan=False)
         except (TypeError, ValueError):
