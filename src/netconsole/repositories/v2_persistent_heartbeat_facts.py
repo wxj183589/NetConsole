@@ -7,7 +7,12 @@ import sqlite3
 
 from netconsole.core.v2_history_index_scope import history_utc_millis
 from netconsole.core.v2_integer_identity import require_id
-from netconsole.repositories.v2_integer_foundation import _verify_formal_heartbeat_schema
+from netconsole.repositories.v2_integer_foundation import (
+    _HEARTBEAT_CURRENT_DDL,
+    _SCHEMA_VERSION,
+    _verify_formal_heartbeat_schema,
+    _verify_exact_table,
+)
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 
 
@@ -149,30 +154,139 @@ def read_stopped_copy_heartbeat_fact(site, **selection) -> tuple:
 
 
 def publish_native_heartbeat_fact(site, history, key, expected):
-    """Publish an immutable fact once; an exact cold read verifies the commit."""
+    """Publish the immutable Fact and its latest exact-target Current atomically."""
     if not site.active() or history != site.directory / "history.sqlite3":
         raise ValueError("Heartbeat History is outside its held site")
     _no_live_journals(history)
+    dynamic = site.directory / "dynamic.sqlite3"
+    _no_live_journals(dynamic)
     with closing(sqlite3.connect(history.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA synchronous=FULL")
         if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
             raise ValueError("Heartbeat requires rollback-format History")
+        db.execute("ATTACH DATABASE ? AS dynamic_db", (dynamic.as_uri() + "?mode=rw",))
+        db.execute("PRAGMA dynamic_db.synchronous=FULL")
+        if db.execute("PRAGMA dynamic_db.journal_mode").fetchone() != ("delete",):
+            raise ValueError("Heartbeat Current requires rollback-format Dynamic")
         db.execute("BEGIN IMMEDIATE")
         try:
             if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
-                (site.site_id, "history", 3),
+                (site.site_id, "history", _SCHEMA_VERSION),
+            ] or db.execute("SELECT site_id,domain,version FROM dynamic_db.site_meta LIMIT 2").fetchall() != [
+                (site.site_id, "dynamic", _SCHEMA_VERSION),
             ]:
-                raise ValueError("Heartbeat History identity mismatch")
+                raise ValueError("Heartbeat projection site identity mismatch")
+            _verify_exact_table(db, "heartbeat_current", _HEARTBEAT_CURRENT_DDL,
+                                "Heartbeat Dynamic Current", schema="dynamic_db")
             rows = _read_exact(db, key, expected, required=False)
             if not rows and expected is not None:
                 db.execute("INSERT INTO heartbeat_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", expected)
+            if expected is not None:
+                _publish_heartbeat_current(db, expected)
             db.execute("COMMIT")
         except BaseException:
             if db.in_transaction:
                 db.execute("ROLLBACK")
             raise
     return read_native_heartbeat_fact(site, key, expected)
+
+
+def _publish_heartbeat_current(db, fact):
+    (run_id, sequence, _site_id, source_id, generation_id, device_id, address_id, role,
+     target, received_at, probe_sequence, outcome, rtt_ms, timeout_ms, receipt_sha256) = fact
+    identity = (device_id, address_id, role)
+    row = db.execute(
+        "SELECT run_id,sequence,source_id,generation_id,target,received_at,probe_sequence,outcome,"
+        "rtt_ms,timeout_ms,receipt_sha256 FROM dynamic_db.heartbeat_current "
+        "WHERE device_id=? AND address_id=? AND role=?", identity,
+    ).fetchone()
+    current = (run_id, sequence, source_id, generation_id, target, received_at, probe_sequence,
+               outcome, rtt_ms, timeout_ms, receipt_sha256)
+    if row is not None and row[:2] == current[:2] and row != current:
+        raise ValueError("Heartbeat Current conflicts with its immutable Fact")
+    if row is None or current[:2] > row[:2]:
+        db.execute(
+            """INSERT INTO dynamic_db.heartbeat_current(
+                   device_id,address_id,role,source_id,generation_id,run_id,sequence,target,
+                   received_at,probe_sequence,outcome,rtt_ms,timeout_ms,receipt_sha256)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(device_id,address_id,role) DO UPDATE SET
+                   source_id=excluded.source_id,generation_id=excluded.generation_id,
+                   run_id=excluded.run_id,sequence=excluded.sequence,target=excluded.target,
+                   received_at=excluded.received_at,probe_sequence=excluded.probe_sequence,
+                   outcome=excluded.outcome,rtt_ms=excluded.rtt_ms,timeout_ms=excluded.timeout_ms,
+                   receipt_sha256=excluded.receipt_sha256""",
+            (*identity, source_id, generation_id, run_id, sequence, target, received_at,
+             probe_sequence, outcome, rtt_ms, timeout_ms, receipt_sha256),
+        )
+
+
+def read_native_heartbeat_current(site, targets):
+    """Read exact target Current rows, returning UNKNOWN when no current Fact exists.
+
+    Each target is (device_id, address_id, role, source_id, generation_id).
+    The exact Static address and active source generation are checked in the
+    same read operation. No name or IP-only match is accepted.
+    """
+    if not site.active() or type(targets) is not tuple or not 1 <= len(targets) <= 256:
+        raise ValueError("Heartbeat Current requires a bounded exact target selection")
+    parsed = []
+    for target in targets:
+        if type(target) is not tuple or len(target) != 5 or target[2] not in {"PRIMARY", "BACKUP"}:
+            raise ValueError("invalid Heartbeat Current target")
+        device_id, address_id, source_id, generation_id = (
+            require_id(target[index]) for index in (0, 1, 3, 4)
+        )
+        parsed.append((device_id, address_id, target[2], source_id, generation_id))
+    if len(set(parsed)) != len(parsed):
+        raise ValueError("duplicate Heartbeat Current target")
+    with closing(site._open("static")) as static, closing(site._open("dynamic")) as dynamic, closing(site._open("history")) as history:
+        static.execute("PRAGMA trusted_schema=OFF")
+        dynamic.execute("PRAGMA trusted_schema=OFF")
+        history.execute("PRAGMA trusted_schema=OFF")
+        static.execute("BEGIN")
+        _verify_exact_table(dynamic, "heartbeat_current", _HEARTBEAT_CURRENT_DDL,
+                            "Heartbeat Dynamic Current")
+        _verify_formal_heartbeat_schema(history)
+        result = []
+        for device_id, address_id, role, source_id, generation_id in parsed:
+            enrolled = static.execute(
+                """SELECT a.address FROM devices d JOIN management_addresses a USING(device_id)
+                   WHERE d.device_id=? AND d.retired=0 AND a.address_id=? AND a.role=?
+                     AND EXISTS (SELECT 1 FROM source_device_bindings b
+                        WHERE b.source_id=? AND b.generation_id=? AND b.device_id=d.device_id
+                          AND b.generation_id=(SELECT MAX(g.generation_id) FROM source_generations g
+                                               WHERE g.source_id=b.source_id)) LIMIT 2""",
+                (device_id, address_id, role, source_id, generation_id),
+            ).fetchall()
+            if len(enrolled) != 1:
+                raise PermissionError("Heartbeat Current requires its exact current Static target")
+            current = dynamic.execute(
+                """SELECT source_id,generation_id,run_id,sequence,target,received_at,probe_sequence,
+                          outcome,rtt_ms,timeout_ms,receipt_sha256
+                   FROM heartbeat_current WHERE device_id=? AND address_id=? AND role=?""",
+                (device_id, address_id, role),
+            ).fetchone()
+            if current is None or current[:2] != (source_id, generation_id) or current[4] != enrolled[0][0]:
+                result.append({"device_id": device_id, "address_id": address_id, "role": role,
+                               "source_id": source_id, "generation_id": generation_id, "status": "UNKNOWN"})
+            else:
+                fact = (current[2], current[3], site.site_id, current[0], current[1], device_id,
+                        address_id, role, current[4], current[5], current[6], current[7], current[8],
+                        current[9], current[10])
+                if history.execute(
+                    "SELECT * FROM heartbeat_facts WHERE run_id=? AND sequence=?", current[2:4],
+                ).fetchone() != fact:
+                    raise ValueError("Heartbeat Current differs from its exact immutable History Fact")
+                result.append({"device_id": device_id, "address_id": address_id, "role": role,
+                               "source_id": source_id, "generation_id": generation_id, "status": current[7],
+                               "run_id": current[2], "sequence": current[3], "target": current[4],
+                               "received_at": current[5], "probe_sequence": current[6], "rtt_ms": current[8],
+                               "timeout_ms": current[9], "receipt_sha256": current[10]})
+    if not site.active():
+        raise PermissionError("Heartbeat Current lease ended")
+    return tuple(result)
 
 
 def read_native_heartbeat_high_water(site) -> int:

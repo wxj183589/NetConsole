@@ -31,8 +31,14 @@ def prior(tmp_path):
     with sqlite3.connect(site / "dynamic.sqlite3") as db:
         db.execute("CREATE TABLE site_meta(site_id INTEGER, domain TEXT, version INTEGER) STRICT")
         db.execute("INSERT INTO site_meta VALUES(1,'dynamic',?)", (f._SCHEMA_VERSION,))
+        db.execute(f._FIT_AP_OPTICAL_CURRENT_V1_DDL)
+        db.execute("INSERT INTO fit_ap_optical_current VALUES(51,11,21,'GE1',12,31,41,70,-18.5,-17.5,?)", ("b" * 64,))
         db.execute("CREATE TABLE retained_current(key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT")
         db.execute("INSERT INTO retained_current VALUES('keep','existing')")
+    with sqlite3.connect(site / "history.sqlite3") as db:
+        db.execute(f._HEARTBEAT_FACTS_DDL)
+        db.execute(f._HEARTBEAT_HISTORY_RANGE_DDL)
+        db.execute("INSERT INTO heartbeat_facts VALUES(21,1,1,31,41,11,21,'PRIMARY','192.0.2.11','2026-01-01T12:00:00.000+08:00',1,'REPLY',8.5,500,?)", ("a" * 64,))
     with sqlite3.connect(site / "static.sqlite3") as db:
         db.executescript("""
             CREATE TABLE site_meta(site_id INTEGER, domain TEXT, version INTEGER) STRICT;
@@ -87,6 +93,14 @@ def test_device_diagnostic_upgrade_is_additive_and_preserves_prior_rows(prior):
     with sqlite3.connect(view.directory / "dynamic.sqlite3") as db, sqlite3.connect(backup / "dynamic.sqlite3") as olddb:
         assert db.execute("SELECT * FROM retained_current").fetchall() == olddb.execute("SELECT * FROM retained_current").fetchall()
         f._verify_exact_table(db, "device_software_version_current", f._DEVICE_SOFTWARE_VERSION_CURRENT_DDL, "version Current")
+        f._verify_exact_table(db, "heartbeat_current", f._HEARTBEAT_CURRENT_DDL, "Heartbeat Current")
+        assert db.execute("SELECT observation_id,rx_dbm,tx_dbm,module_status,optical_status,evidence FROM fit_ap_optical_current").fetchall() == [
+            (51, -18.5, -17.5, "unknown", "unknown", "b" * 64),
+        ]
+        assert olddb.execute("SELECT count(*) FROM fit_ap_optical_current").fetchone() == (1,)
+        assert db.execute("SELECT device_id,address_id,role,run_id,outcome FROM heartbeat_current").fetchall() == [
+            (11, 21, "PRIMARY", 21, "REPLY"),
+        ]
     with sqlite3.connect(view.directory / "history.sqlite3") as db:
         f._verify_exact_table(db, "device_software_version_facts", f._DEVICE_SOFTWARE_VERSION_FACTS_DDL, "version Facts")
     for domain, table in (("tasks", "collection_admissions"), ("history", "collection_history_index")):
