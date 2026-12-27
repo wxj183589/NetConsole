@@ -25,6 +25,11 @@ data/
 runtime/
 logs/
 tmp/
+/.ai/
+/_runs/
+/diagnostic/
+/node_modules/
+/test-data/
 /release/
 
 # Build output
