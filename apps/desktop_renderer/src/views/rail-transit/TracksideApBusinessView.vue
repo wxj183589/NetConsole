@@ -1025,14 +1025,16 @@ const nativeLoading = ref(false)
 const nativeError = ref('')
 const nativeDraft = reactive({ apName: '', station: '', includeDescendants: false })
 const nativeApplied = ref<TracksideApFilters>({ apName: '', station: '' })
+const nativeQueryDraft = ref('')
+const nativeAppliedQuery = ref('')
 const nativeWorkbookBusy=ref(false)
 const nativeWorkbookAvailable=computed(()=>!!nativeScope.value&&getRuntimeConfig().v2LocalSshConfiguration===true)
-const nativeWorkbookFiltered=computed(()=>!!(nativePlanningFilter.value||nativeApplied.value.apName||nativeApplied.value.station||nativeApplied.value.stationId!==undefined||nativeApplied.value.organizationId!==undefined))
+const nativeWorkbookFiltered=computed(()=>!!(nativePlanningFilter.value||nativeAppliedQuery.value||nativeApplied.value.apName||nativeApplied.value.station||nativeApplied.value.stationId!==undefined||nativeApplied.value.organizationId!==undefined))
 async function exportNativeCurrentWorkbook(mode:'visible'|'selected'|'filtered'){
   const scope=nativeScope.value,key=nativeScopeKey.value
   if(!scope||!nativeWorkbookAvailable.value||nativeWorkbookBusy.value||nativeLoading.value)return
   try{
-    const query=tracksideApWorkbookQuery(scope,mode==='filtered'?{filters:{...nativeApplied.value},opticalState:nativeOpticalFilter.value||undefined,
+    const query=tracksideApWorkbookQuery(scope,mode==='filtered'?{filters:{...nativeApplied.value},query:nativeAppliedQuery.value, opticalState:nativeOpticalFilter.value||undefined,
       associationState:nativeAssociationFilter.value||undefined,planningState:nativePlanningFilter.value||undefined}:
       {ids:(mode==='visible'?nativeVisibleRows.value:nativeSelectedApRows.value).map(row=>row.fit_ap_id)})
     nativeWorkbookBusy.value=true
@@ -1740,6 +1742,7 @@ function invalidateNative(clearFilters = false): void {
   nativeCursors.value = [undefined]
   if (clearFilters) {
     nativeDraft.apName = nativeDraft.station = ''
+    nativeQueryDraft.value = nativeAppliedQuery.value = ''
     nativeDraft.includeDescendants = false
     nativeOrganizationNavigationError.value = ''
     nativePlanningFilter.value = nativeOpticalFilter.value = nativeAssociationFilter.value = ''
@@ -1787,6 +1790,7 @@ async function loadNativeRows(cursors: (number | string | undefined)[] = [undefi
   try {
     const result = await getTracksideApBusinessPage(scope, {
       after: cursors[cursors.length - 1], ...nativeApplied.value,
+      query: nativeAppliedQuery.value || undefined,
       opticalState:nativeOpticalFilter.value||undefined,associationState:nativeAssociationFilter.value||undefined,planningState:nativePlanningFilter.value||undefined,
       signal: current.signal,
     })
@@ -1896,6 +1900,7 @@ function queryNative(): void {
   const station = (nativeDraft.station || '').trim()
   const choice = nativeStationOptions.value.find((option) => option.value === station)
   const apName = (nativeDraft.apName || '').trim()
+  nativeAppliedQuery.value = nativeQueryDraft.value.trim()
   nativeApplied.value = choice
     ? (nativeDraft.includeDescendants || !['station', 'depot', 'parking_yard'].includes(choice.kind)
       ? { apName, organizationId: choice.id, includeDescendants: nativeDraft.includeDescendants }
@@ -3237,7 +3242,9 @@ onBeforeUnmount(() => {
         <el-alert v-if="nativeOrganizationNavigationError" :title="nativeOrganizationNavigationError" type="warning" :closable="false" />
         <span class="work-scope-filter-hint">按已登记直属组织筛选；包含子组织仅使用已登记父子关系，不按区间端点推断归属。</span>
         <span v-if="nativeStationsIncomplete" class="work-scope-filter-hint">组织列表可能未完整加载，也可输入站点完整名称（同名将全部匹配）。</span>
-        <span class="work-scope-filter-hint">交换机、接口、MAC 及光衰异常的全局检索尚未接管。</span>
+        <el-input v-model="nativeQueryDraft" maxlength="200" clearable placeholder="交换机、接口、MAC、AP 全局检索" :disabled="!nativeScope" @keyup.enter="queryNative" />
+        <span class="work-scope-filter-hint">全局检索覆盖当前 V2 可核实的交换机、接口、MAC、AP 和站点字段。</span>
+        <span class="work-scope-filter-hint">光衰异常筛选仍需 V2 阈值与适用性判定。</span>
         <el-select v-model="nativeOpticalFilter" clearable placeholder="AP 光衰观测（跨页）" :disabled="!nativeScope || nativeLoading" @change="queryNativeEvidence">
           <el-option v-for="(label, state) in TRACKSIDE_OPTICAL_EVIDENCE_LABELS" :key="state" :label="label" :value="state" />
         </el-select>

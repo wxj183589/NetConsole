@@ -3,7 +3,7 @@ import { assertTracksideApPage, assertTracksideApSummary, assertTracksideApPlace
 import type { TracksideApBusinessPage, TracksideApBusinessScope, TracksideApFilters, TracksideApEvidenceFilters, TracksideApInventorySummary, TracksideApPlacement, TracksideApSelection, TracksideApSelectionRole } from './v2TracksideApScope'
 
 export async function getTracksideApBusinessPage(
-  scope: TracksideApBusinessScope, options: TracksideApFilters & TracksideApEvidenceFilters & { after?: number | string; signal?: AbortSignal } = {},
+  scope: TracksideApBusinessScope, options: TracksideApFilters & TracksideApEvidenceFilters & { after?: number | string; query?:string; signal?: AbortSignal } = {},
 ): Promise<TracksideApBusinessPage> {
   const page = await apiRequest<TracksideApBusinessPage>(tracksideApPath(scope, options.after, options), {
     signal: options.signal, coalesce: false,

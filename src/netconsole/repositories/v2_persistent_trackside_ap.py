@@ -49,6 +49,15 @@ def matches_trackside_ap_evidence(row, optical_state, association_state, plannin
         and (association_state is None or row["association_state"] == association_state))
 
 
+def matches_trackside_ap_query(row, query):
+    if query is None or not query.strip():
+        return True
+    needle = query.strip().casefold()
+    return any(needle in str(row.get(field) or "").casefold() for field in (
+        "site", "device_name", "interface_name", "ap_mac", "ap_name",
+    ))
+
+
 def _placeholders(values) -> str:
     return ",".join("?" for _ in values)
 
@@ -715,16 +724,19 @@ def read_trackside_ap_business(
     site, *, after_id: int | None = None, limit: int = _MAX_PAGE,
     ap_name: str | None = None, station: str | None = None, station_id: int | None = None,
     organization_id: int | None = None, include_descendants: bool = False, selected_ids: tuple[int,...] = (),
-    optical_state=None, association_state=None, planning_state=None, _verify_optical=None, _verify_ports=None, _verify_lldp=None,
+    optical_state=None, association_state=None, planning_state=None, query=None, _verify_optical=None, _verify_ports=None, _verify_lldp=None,
 ) -> dict:
     """One exact site page. Static rows remain visible even if Dynamic is unavailable."""
     validate_trackside_ap_evidence_filters(optical_state, association_state, planning_state)
-    if optical_state is not None or association_state is not None or planning_state is not None:
+    if query is not None and (type(query) is not str or len(query) > 200):
+        raise ValueError("invalid trackside AP search query")
+    query = query.strip() if query and query.strip() else None
+    if optical_state is not None or association_state is not None or planning_state is not None or query is not None:
         if selected_ids:
-            raise ValueError("explicit selected APs cannot be combined with evidence filters")
+            raise ValueError("explicit selected APs cannot be combined with filters")
         return _read_filtered_trackside_ap_business(site,after_id=after_id,limit=limit,
             ap_name=ap_name,station=station,station_id=station_id,organization_id=organization_id,
-            include_descendants=include_descendants,optical_state=optical_state,association_state=association_state,planning_state=planning_state,
+            include_descendants=include_descendants,optical_state=optical_state,association_state=association_state,planning_state=planning_state,query=query,
             _verify_optical=_verify_optical, _verify_ports=_verify_ports, _verify_lldp=_verify_lldp)
     options=_read_options(site,after_id=after_id,limit=limit,ap_name=ap_name,station=station,station_id=station_id,
         organization_id=organization_id,include_descendants=include_descendants,selected_ids=selected_ids)
@@ -835,7 +847,7 @@ def iter_trackside_ap_snapshot_pages(site,*,ap_name=None,station=None,station_id
 
 
 
-def _read_filtered_trackside_ap_business(site, *, after_id, limit, optical_state, association_state, planning_state=None, _verify_optical=None, _verify_ports=None, _verify_lldp=None, **scope):
+def _read_filtered_trackside_ap_business(site, *, after_id, limit, optical_state, association_state, planning_state=None, query=None, _verify_optical=None, _verify_ports=None, _verify_lldp=None, **scope):
     """Keyset paging of the same native projection as scoped workbook export.
 
     Within one request, all examined observations come from one bounded read
@@ -859,7 +871,8 @@ def _read_filtered_trackside_ap_business(site, *, after_id, limit, optical_state
                     scanned+=1
                     if scanned>_MAX_FILTER_SCAN:
                         raise TracksideEvidenceScopeLimit("AP evidence filtering exceeds bounded scan; narrow inventory scope")
-                    if matches_trackside_ap_evidence(row,optical_state,association_state,planning_state):
+                    if (matches_trackside_ap_evidence(row,optical_state,association_state,planning_state)
+                        and matches_trackside_ap_query(row,query)):
                         items.append(row)
                         if len(items)>limit:
                             return {"items":items[:limit],"next_cursor":items[limit-1]["fit_ap_id"],

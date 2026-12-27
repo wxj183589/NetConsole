@@ -9,7 +9,7 @@ from openpyxl.styles import Font
 from netconsole.application.rail_transit.v2_static_catalog_publish import _publish_approved_export_bytes
 from netconsole.core.v2_integer_identity import decode_id, require_id
 from netconsole.repositories.v2_persistent_trackside_ap import (iter_trackside_ap_snapshot_pages,
-    matches_trackside_ap_evidence, validate_trackside_ap_evidence_filters)
+    matches_trackside_ap_evidence, matches_trackside_ap_query, validate_trackside_ap_evidence_filters)
 from netconsole.services.excel_autosize import apply_worksheet_autofit
 from netconsole.storage.v2_persistent_bootstrap import HeldPrivateWindowsDirectory
 
@@ -59,7 +59,7 @@ def _append_business(sheet, row):
 
 def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=None, station_id=None,
                                organization_id=None, include_descendants=False, selected_ids=(),
-                               optical_state=None, association_state=None, planning_state=None, _verify_optical=None, _verify_ports=None, _verify_lldp=None) -> TracksideApWorkbook:
+                               optical_state=None, association_state=None, planning_state=None, query=None, _verify_optical=None, _verify_ports=None, _verify_lldp=None) -> TracksideApWorkbook:
     """Read all bounded pages only with a closed full native Catalog lease.
 
     The caller's read-only native share pins must remain held across all
@@ -74,7 +74,10 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
     ):
         raise PermissionError("trackside AP workbook requires a closed exact site Catalog")
     validate_trackside_ap_evidence_filters(optical_state, association_state, planning_state)
-    bounded_scope = any(value is not None for value in (ap_name,station,station_id,organization_id,planning_state))
+    if query is not None and (type(query) is not str or len(query) > 200):
+        raise ValueError("invalid trackside AP search query")
+    query = query.strip() if query and query.strip() else None
+    bounded_scope = any(value is not None for value in (ap_name,station,station_id,organization_id,planning_state,query))
     evidence_filtered = optical_state is not None or association_state is not None or planning_state is not None
     if selected_ids and (bounded_scope or evidence_filtered):
         raise ValueError("explicit AP selection cannot be mixed with filters")
@@ -116,7 +119,8 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
                 if scanned > _MAX_ROWS:
                     raise ValueError("trackside AP full export exceeds bounded row limit")
                 actual.add(ap_id)
-                if not matches_trackside_ap_evidence(row,optical_state,association_state,planning_state):
+                if (not matches_trackside_ap_evidence(row,optical_state,association_state,planning_state)
+                    or not matches_trackside_ap_query(row,query)):
                     continue
                 total += 1
                 _append_business(business, row)
@@ -144,7 +148,7 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
             ("AP光衰观测状态筛选", optical_state or "全部"), ("LLDP关联状态筛选", association_state or "全部"),
             ("已验证零邻居交换机管理地址观测数", zero_count),
             ("导出范围", scope_description),
-            ("AP名称筛选",ap_name),("站点名称筛选",station),("站点/组织整数编号",str(station_id or organization_id) if station_id or organization_id else None),
+            ("AP名称筛选",ap_name),("全局检索",query),("站点名称筛选",station),("站点/组织整数编号",str(station_id or organization_id) if station_id or organization_id else None),
             ("未登记区间", "不代表已经确认轨旁归属，查阅观测证据表。"),
             ("未知", "未知文本标注为未知；未核实的光功率留空，不等于零、正常或离线。"),
             ("业务更新时间", "所显示已核实事实的 Unix ns 时间（精确文本），不是本次采集成功证明。"),
