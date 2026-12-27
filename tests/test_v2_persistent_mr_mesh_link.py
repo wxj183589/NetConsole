@@ -647,8 +647,13 @@ def formal_mr_owner(native_mr, monkeypatch, tmp_path):
 @pytest.mark.parametrize("native_mr", ["MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"], indirect=True)
 @pytest.mark.parametrize("initial_state", ["ADMITTED", "DISPATCH_CLAIMED", "RUNNING"])
 def test_new_runtime_cancels_only_exact_mr_mesh_admissions_before_dispatch(native_mr, initial_state):
-    from netconsole.backend.v2_product_runtime_mr_mesh_recovery import recover_prior_mr_mesh_pre_dispatch_tasks
-    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task, read_collection_task
+    from netconsole.backend.v2_product_runtime_mr_mesh_recovery import (
+        recover_prior_mr_mesh_pre_dispatch_tasks,
+    )
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        read_collection_history_task,
+        read_collection_task,
+    )
 
     site, slot, raw, receipt_file, _events, _record, *_rest = native_mr
     with closing(site._open("tasks", writable=True)) as db, db:
@@ -689,6 +694,76 @@ def test_new_runtime_cancels_only_exact_mr_mesh_admissions_before_dispatch(nativ
         assert (recovered, unconfirmed) == (0, 0)
         assert task is not None and task.state == initial_state
         assert history is None
+    assert raw.exists() and receipt_file.exists()
+    assert raw.read_bytes() == receipt_file.read_bytes() == b""
+
+
+def test_product_runtime_startup_runs_mr_mesh_pre_dispatch_recovery(native_mr, monkeypatch):
+    from netconsole.backend import v2_product_runtime_admission as runtime
+    from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        read_collection_history_task,
+        read_collection_task,
+    )
+    from netconsole.storage.v2_catalog_operator_receipt import (
+        ApprovedCatalogReceipt,
+        ApprovedCatalogSelection,
+        TrustedCatalogReceiptLocation,
+    )
+
+    site, slot, raw, receipt_file, *_ = native_mr
+    with closing(site._open("tasks", writable=True)) as db, db:
+        db.execute("UPDATE tasks SET state='ADMITTED' WHERE task_id=?", (slot.task_id,))
+    guard = site.directory / runtime._GUARD
+    guard.touch()
+    enrollment = slot.reservation.enrollment
+    receipt = ApprovedCatalogReceipt(
+        enrollment.root, enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
+        site.site_id, _SCHEMA_VERSION, enrollment.approved_snapshot_sha256, enrollment.approved_ready_marker_sha256,
+    )
+    selection = ApprovedCatalogSelection(
+        TrustedCatalogReceiptLocation(
+            Path.cwd() / "NetConsole-V2-Operator" / "mr-recovery-control-profile", "f" * 16, "a" * 32,
+        ), site.site_id,
+    )
+    identity = SimpleNamespace(
+        source_id=slot.target.source.source_id, generation_id=slot.target.source.generation_id,
+        name="collector", state="COMMITTED",
+    )
+
+    @contextmanager
+    def hold_profile(_runtime):
+        yield None, None, identity, "c" * 32
+
+    @contextmanager
+    def reserve(_reservation, *, approved_static_file_id, approved_tasks_file_id, native_static_write=False):
+        assert approved_static_file_id and approved_tasks_file_id
+        assert not native_static_write
+        view = _ReadOnlySite(site.directory, site.site_id, Event())
+        try:
+            yield view
+        finally:
+            view.closed.set()
+
+    monkeypatch.setattr(runtime, "read_approved_catalog_receipt", lambda *_args, **_kwargs: receipt)
+    monkeypatch.setattr(runtime, "pin_persistent_windows_root", mesh.pin_persistent_windows_root)
+    monkeypatch.setattr(runtime, "_reserve_persistent_v2_collector", reserve)
+    monkeypatch.setattr(runtime, "hold_profile", hold_profile)
+    monkeypatch.setattr(runtime, "read_local_source_identity", lambda *_args: True)
+    monkeypatch.setattr(runtime.ProductRuntimeAdmission, "_recover_heartbeat_completions", lambda _self: None)
+    monkeypatch.setattr(runtime.ProductRuntimeAdmission, "_recover_quick_ping_completions", lambda _self: None)
+    monkeypatch.setattr(runtime.ProductRuntimeAdmission, "_recover_ac_resource_tasks", lambda _self: None)
+
+    runtime.ProductRuntimeAdmission(selection, receipt, "d" * 32)
+
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    try:
+        task = read_collection_task(view, slot.task_id)
+        history = read_collection_history_task(view, slot.task_id)
+    finally:
+        view.closed.set()
+    assert task is not None and task.state == task.outcome == "CANCELLED"
+    assert history is not None and history.outcome == "CANCELLED"
     assert raw.exists() and receipt_file.exists()
     assert raw.read_bytes() == receipt_file.read_bytes() == b""
 
