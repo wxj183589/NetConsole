@@ -17,6 +17,7 @@ import GroundNativeMrHistory from '../../components/ground-unattended/GroundNati
 import GroundNativeMrRssi from '../../components/ground-unattended/GroundNativeMrRssi.vue'
 import NativeApConnectionEvidence from './NativeApConnectionEvidence.vue'
 import MrReportedSwitchHistory from './MrReportedSwitchHistory.vue'
+import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
 
 interface WmeshSwitch {
   id: number; event_type: 'MESH_ACTIVELINK_SWITCH'; device_uuid: string
@@ -569,6 +570,9 @@ async function readSwitches() {
       </template>
       <NativeApConnectionEvidence v-if="apEvidenceTarget" :target="apEvidenceTarget" />
       <MrReportedSwitchHistory v-if="archivedSwitchTarget&&apEvidenceTarget" :target="archivedSwitchTarget" history-only :fixed-window="{from:apEvidenceTarget.from,before:apEvidenceTarget.before}" />
+      <V2CollectionHistoryPanel v-if="historyOnly && meshTarget" :key="meshTarget.deviceId + '-' + meshTarget.addressId + '-' + meshTarget.role"
+        :site-id="meshTarget.siteId" :launch-id="meshTarget.launchId" operation="MR_CHANNEL_BUSY"
+        :device-id="meshTarget.deviceId" :address-id="meshTarget.addressId" :address-role="meshTarget.role" />
       <section class="mr-mesh-history" aria-label="V2 MR Mesh-Link 历史">
         <h4>V2 MR Mesh-Link 历史索引</h4>
         <p>命令与原始回显按所选设备、管理地址和接收时间读取。事件类型、MAC 和关键字只筛选上方日志。</p>
