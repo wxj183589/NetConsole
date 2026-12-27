@@ -898,7 +898,7 @@ function residentProgressLabel(task: TaskItem): string {
             </table>
           </template>
           <PersistentTaskHistory v-if="v2Scope && v2ScopeMatches()"
-            :key="String(v2Scope.siteId)+':'+v2Scope.launchId+':'+v2HistoryCopyReadonly" :site-id="String(v2Scope.siteId)" :launch-id="v2Scope.launchId" :copy-readonly="v2HistoryCopyReadonly" />
+            :key="String(v2Scope.siteId)+':'+v2Scope.launchId+':'+v2HistoryCopyReadonly+':'+v2PriorLaunchCloseProofMissing" :site-id="String(v2Scope.siteId)" :launch-id="v2Scope.launchId" :copy-readonly="v2HistoryCopyReadonly" :closed-raw-replay="v2PriorLaunchCloseProofMissing" />
         </div>
       </div>
     </template>

@@ -95,9 +95,6 @@ def _install_task_summary_page(app: FastAPI, site, launch_id: str, runtime):
         if not site.active():
             raise HTTPException(409, "selected site/runtime changed", headers=_NO_STORE)
         for row in rows:
-            if runtime is None:
-                # The closed lease authorizes summaries only. Do not advertise exact Raw lookup.
-                row["raw_receipt_sha256"] = None
             for name in ("task_id", "session_id", "source_id", "generation_id",
                          "device_id", "address_id", "admitted_at_ns",
                          "completed_at_ns", "quick_ping_source_id", "quick_ping_generation_id"):

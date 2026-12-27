@@ -99,7 +99,7 @@ def test_exact_tasks_summary_prefers_lease_loss_over_missing_task(collection_raw
 
 
 def test_tasks_history_page_preserves_source_generation_identity(collection_raw_pair, monkeypatch):
-    view, admission, _raw, _receipt = collection_raw_pair
+    view, admission, _raw, receipt = collection_raw_pair
     app, token, launch = _open_closed_app(view, monkeypatch)
     with app as opened, TestClient(opened) as client:
         response = client.get(
@@ -112,7 +112,7 @@ def test_tasks_history_page_preserves_source_generation_identity(collection_raw_
     item = next(row for row in response.json()["items"] if row["task_id"] == admission.task_id)
     assert item["source_id"] == admission.source_id
     assert item["generation_id"] == admission.generation_id
-    assert item["raw_receipt_sha256"] is None
+    assert item["raw_receipt_sha256"] == sha256(receipt.read_bytes()).hexdigest()
 
 
 def test_closed_tasks_history_raw_replays_exact_committed_observation(collection_raw_pair, monkeypatch):
