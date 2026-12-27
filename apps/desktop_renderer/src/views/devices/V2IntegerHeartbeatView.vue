@@ -170,7 +170,7 @@ async function loadHistory(afterSequence?: IntegerWireId): Promise<void> {
       historyHasMore.value = false
       historyCursor.value = null
     }
-    historyState.value = detail.status !== 403 && afterSequence !== undefined && history.length > 0
+    historyState.value = detail.status !== 403 && afterSequence !== undefined && history.value.length > 0
       ? 'ready' : 'failed'
     historyError.value = cause instanceof Error ? cause.message : '历史记录暂时不可用，请稍后重试。'
   } finally {
