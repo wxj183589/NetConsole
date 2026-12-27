@@ -206,11 +206,14 @@ const historyColumns:NcTableColumn<ConfigHistoryItem>[]=[
 const model=computed(()=> content.value?.comparison ? configCollectionDiffModel({comparisonId:content.value.task_id,
   originalLabel:'保存配置 (saved)',modifiedLabel:'运行配置 (running)',originalText:content.value.saved,modifiedText:content.value.running,
   summary:content.value.comparison.summary,rows:content.value.comparison.rows,rawDiff:''}) : undefined)
-function clearEvidence() {
+function clearDisplayedEvidence() {
   clearHistorySelection()
-  historyRequest?.abort();contentRequest?.abort();comparisonRequest?.abort();histories.value=[];content.value=undefined
-  historyLoading.value=false;historyMore.value=false
+  contentRequest?.abort();comparisonRequest?.abort();content.value=undefined
   crossModel.value=undefined;comparing.value=false;error.value='';message.value=''
+}
+function clearEvidence() {
+  clearDisplayedEvidence()
+  historyRequest?.abort();histories.value=[];historyLoading.value=false;historyMore.value=false
 }
 function clearTarget() {
   detailRequest?.abort();selected.value=undefined;address.value='';clearEvidence()
@@ -291,7 +294,7 @@ async function collect() {
 async function compareLatest() {
   const scope=historyTarget()
   if(!scope||busy.value||historyLoading.value)return
-  clearEvidence()
+  clearDisplayedEvidence()
   const call=historyRequest=contentRequest=new AbortController()
   historyLoading.value=true
   const current=()=>scopeSame(scope)&&sameHistory(scope)&&!call.signal.aborted&&contentRequest===call

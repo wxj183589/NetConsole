@@ -48,6 +48,29 @@ it('opens the latest complete saved-to-running comparison after newer raw-only p
     expect(m.api.mock.lastCall?.[0]).toContain('address_id=10')
   }finally{wrapper.unmount()}
 })
+it('keeps the loaded history and its pagination cursor after showing the latest diff',async()=>{
+  const {wrapper,click}=open()
+  try{
+    await flushPromises();await click('Switch');await flushPromises()
+    const older={...full,task_id:'11',observed_at_ns:'1000'}
+    m.api.mockResolvedValueOnce({...binding,items:[full],has_more:true})
+    await click('刷新历史');await flushPromises()
+    m.api.mockResolvedValueOnce({...binding,items:[older],has_more:true})
+    await click('加载更早历史');await flushPromises()
+    expect(wrapper.text()).toContain('2 次采集')
+
+    m.api.mockResolvedValueOnce({...binding,items:[full],has_more:true}).mockResolvedValueOnce(content)
+    await click('最新差异');await flushPromises()
+    expect(wrapper.get('[data-testid="diff"]').text()).toBe('old → new')
+    expect(wrapper.text()).toContain('2 次采集')
+
+    m.api.mockResolvedValueOnce({...binding,items:[],has_more:false})
+    await click('加载更早历史');await flushPromises()
+    expect(m.api.mock.lastCall?.[0]).toContain('before_task_id=11')
+    expect(wrapper.text()).toContain('2 次采集')
+    expect(wrapper.find('[data-testid="config-history-more"]').exists()).toBe(false)
+  }finally{wrapper.unmount()}
+})
 it('cancels a latest comparison when the selected site is left and ignores the late content',async()=>{
   const {wrapper,click}=open()
   try{
