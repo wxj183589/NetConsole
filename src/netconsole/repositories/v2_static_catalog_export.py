@@ -10,7 +10,7 @@ import sqlite3
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
 from netconsole.repositories.v2_integer_catalog import CatalogReadScope
-from netconsole.repositories.v2_persistent_unattended_plan import (_STATIC_UNATTENDED_PLAN_PROJECTIONS, _unattended_schema_present, _read_plan)
+from netconsole.repositories.v2_persistent_unattended_plan import (_STATIC_UNATTENDED_PLAN_PROJECTIONS, _STATIC_UNATTENDED_MESH_PROJECTION, _unattended_schema_present, _read_plan)
 from netconsole.repositories.v2_integer_foundation import (
     _STATIC_COLLECTION_PROJECTIONS, _STATIC_METADATA_PROJECTIONS, _DEVICE_METADATA_DDL, _STATIC_ORG_RETIREMENT_PROJECTIONS,
     _STATIC_ENGINEERING_PROJECTIONS, _verify_org_retirement_schema, _verify_exact_table,
@@ -92,6 +92,7 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
                     raise ValueError("organization retirement requires schema-6 complete Static export")
                 _verify_org_retirement_schema(connection)
             include_unattended_plan=_unattended_schema_present(connection)
+            include_unattended_mesh=include_unattended_plan and connection.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='unattended_plan_mesh_targets'").fetchone() is not None
             if include_unattended_plan:
                 if not include_collection_config:
                     raise ValueError("unattended plan requires initialized V2 collection configuration")
@@ -113,6 +114,7 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
                 + (_STATIC_METADATA_PROJECTIONS if include_device_metadata else ())
                 + (_STATIC_ORG_RETIREMENT_PROJECTIONS if include_organization_retirement else ())
                 + (_STATIC_UNATTENDED_PLAN_PROJECTIONS if include_unattended_plan else ())
+                + (_STATIC_UNATTENDED_MESH_PROJECTION if include_unattended_mesh else ())
                 + (_STATIC_ENGINEERING_PROJECTIONS if include_device_engineering else ())
                 + (_STATIC_VEHICLE_ASSIGNMENT_PROJECTIONS if include_vehicle_assignments else ())
             )
@@ -150,7 +152,7 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
             raise ValueError("Static snapshot exceeds its byte limit") from exc
         raise
     append(b'},"schema":')
-    append(str(9 if include_vehicle_assignments else 8 if include_device_engineering else 7 if include_unattended_plan else 6 if include_organization_retirement else 5 if include_device_metadata else (4 if include_collection_config else 3)).encode("ascii"))
+    append(str(10 if include_unattended_mesh else 9 if include_vehicle_assignments else 8 if include_device_engineering else 7 if include_unattended_plan else 6 if include_organization_retirement else 5 if include_device_metadata else (4 if include_collection_config else 3)).encode("ascii"))
     append(b',"site_id":')
     append(canonical(encode_id(requested_site_id)))
     append(b"}")

@@ -18,6 +18,7 @@ const open = ref(false), loading = ref(false), addressLoading = ref(false), list
 const search = ref(''), devices = ref<IntegerCatalogDevice[]>([]), next = ref<IntegerWireId | null>(null)
 const deviceId = ref(''), addresses = ref<Address[]>([]), addressId = ref('')
 const pingTargets = ref<Selected[]>([]), heartbeatTargets = ref<Selected[]>([])
+const meshTargets=ref<Selected[]>([])
 const useSyslog = ref(false), listener = ref<IntegerSyslogSavedListener>(), error = ref(''), message = ref('')
 const catalogError = ref(''), listenerError = ref('')
 const result = ref<IntegerUnattendedStartResult['start_results']>([])
@@ -25,8 +26,8 @@ const savedPlan=ref<IntegerSavedUnattendedPlanResponse>(),planEnabled=ref(false)
 const planNotice=ref(''),planError=ref('')
 const reviewRequired = ref(false)
 const repeat = ref(true), periodSeconds = ref(5)
-const finiteSelected = computed(() => pingTargets.value.length > 0 || heartbeatTargets.value.length > 0)
-const validPeriod = computed(() => Number.isInteger(periodSeconds.value) && periodSeconds.value>=1 && periodSeconds.value<=3600)
+const finiteSelected = computed(() => pingTargets.value.length > 0 || heartbeatTargets.value.length > 0 || meshTargets.value.length>0)
+const validPeriod = computed(() => Number.isInteger(periodSeconds.value) && periodSeconds.value>=(meshTargets.value.length?5:1) && periodSeconds.value<=3600)
 let catalogRequest: AbortController | undefined, listenerRequest: AbortController | undefined, addressRequest: AbortController | undefined, startRequest: AbortController | undefined, planRequest:AbortController|undefined
 const scopeKey = computed(() => props.scope ? String(props.scope.siteId)+'/'+props.scope.launchId : '')
 const selected = computed<Selected | undefined>(() => {
@@ -105,7 +106,7 @@ function reset() {
   catalogRequest=undefined;listenerRequest=undefined;addressRequest=undefined;startRequest=undefined;planRequest=undefined
   savedPlan.value=undefined;planEnabled.value=false;planLoading.value=false;planSaving.value=false;planNotice.value='';planError.value=''
   devices.value=[];next.value=null;deviceId.value='';addressId.value='';addresses.value=[]
-  pingTargets.value=[];heartbeatTargets.value=[];listener.value=undefined;useSyslog.value=false
+  pingTargets.value=[];heartbeatTargets.value=[];meshTargets.value=[];listener.value=undefined;useSyslog.value=false
   result.value=[];error.value='';catalogError.value='';listenerError.value='';message.value='';open.value=false;loading.value=false;listenerLoading.value=false;addressLoading.value=false;reviewRequired.value=false;repeat.value=true;periodSeconds.value=5
   starting.value=false;emit('pending',false)
 }
@@ -115,6 +116,7 @@ function addPing() {
   if (selected.value && !pingContains.value && pingTargets.value.length<64) pingTargets.value.push({...selected.value})
 }
 function addHeartbeat() { if(selected.value && !heartbeatContains.value && heartbeatTargets.value.length<64) heartbeatTargets.value.push({...selected.value}) }
+function addMesh(){if(selected.value&&!meshTargets.value.some(row=>row.device_id===selected.value!.device_id)&&meshTargets.value.length<2)meshTargets.value.push({...selected.value})}
 function addBatch(operation:'quick_ping'|'heartbeat'|'both',items:Selected[]){
   if(starting.value||!props.available)return
   const merge=(current:Selected[])=>{
@@ -134,7 +136,7 @@ async function start() {
   const request=startRequest=new AbortController()
   starting.value=true;reviewRequired.value=true;emit('pending',true);result.value=[];error.value='';message.value='正在提交所选采集业务，快速 Ping 批次运行期间仍可停止并排空。'
   try {
-    const response=await startIntegerUnattended(scope,{quick_ping_targets:pingTargets.value.map(wire),
+    const response=await startIntegerUnattended(scope,{quick_ping_targets:pingTargets.value.map(wire),mr_mesh_targets:meshTargets.value.map(wire),
       heartbeat_targets:heartbeatTargets.value.map(wire),syslog:useSyslog.value,
       syslog_revision:useSyslog.value ? listener.value!.revision:null,
       ...(finiteSelected.value && repeat.value ? {period_seconds:periodSeconds.value}: {})},request.signal)
@@ -185,6 +187,7 @@ async function loadSavedPlan(){
   if(!plan)return
   pingTargets.value=plan.quick_ping_targets.map(selectedFromReview)
   heartbeatTargets.value=plan.heartbeat_targets.map(selectedFromReview)
+  meshTargets.value=(plan.mr_mesh_targets??[]).map(selectedFromReview)
   useSyslog.value=plan.syslog;repeat.value=plan.period_seconds!==null
   periodSeconds.value=plan.period_seconds??5
   reviewRequired.value=false;result.value=[];message.value=''
@@ -206,7 +209,7 @@ async function savePlan(){
     finally{planSaving.value=false}
     if(!matches(scope,previous)||!canSavePlan.value)return
   }
-  const plan={quick_ping_targets:pingTargets.value.map(wire),heartbeat_targets:heartbeatTargets.value.map(wire),
+  const plan={quick_ping_targets:pingTargets.value.map(wire),heartbeat_targets:heartbeatTargets.value.map(wire),mr_mesh_targets:meshTargets.value.map(wire),
     syslog:useSyslog.value,period_seconds:finiteSelected.value&&repeat.value?periodSeconds.value:null}
   const syslogRevision=useSyslog.value?listener.value!.revision:null
   planRequest?.abort()
@@ -224,8 +227,8 @@ async function savePlan(){
 }
 function refreshSources(){void loadDevices();void loadListener();void readPlanInfo()}
 function showConfiguration() { open.value=!open.value;if(open.value) refreshSources() }
-function newSelection(){pingTargets.value=[];heartbeatTargets.value=[];useSyslog.value=false;result.value=[];message.value='';reviewRequired.value=false;refreshSources()}
-const sourceNames={quick_ping:'快速 Ping',heartbeat:'Heartbeat',syslog:'Syslog'}
+function newSelection(){pingTargets.value=[];heartbeatTargets.value=[];meshTargets.value=[];useSyslog.value=false;result.value=[];message.value='';reviewRequired.value=false;refreshSources()}
+const sourceNames={quick_ping:'快速 Ping',heartbeat:'Heartbeat',mr_mesh_link:'MR Mesh',syslog:'Syslog'}
 const resultNames={ACCEPTED:'已受理（以实际状态为准）',PARTIAL:'部分启动或完成',CANCELLED:'已取消',NOT_STARTED:'未启动',UNCONFIRMED:'未确认，请核对状态',QUEUED:'已提交续轮，等候实际采集',RETAINED:'保留正在运行的原采集任务（未重新监听）',RETAINED_PARTIAL:'保留部分可用的原采集任务（未重新监听）'}
 </script>
 
@@ -256,6 +259,11 @@ const resultNames={ACCEPTED:'已受理（以实际状态为准）',PARTIAL:'部�
         <span>Heartbeat 不同设备在共享预算内并行，同设备主备依次，快速 Ping 与多地址 Heartbeat 分批执行。</span>
       </div>
       <div class="ground-plan-row">
+        <el-button :disabled="starting || !selected || meshTargets.some(row=>row.device_id===selected?.device_id) || meshTargets.length>=2" @click="addMesh">加入 MR Mesh</el-button>
+        <el-tag v-for="(target,index) in meshTargets" :key="target.device_id+'/'+target.address_id" :closable="!starting" @close="meshTargets.splice(index,1)">{{target.label}}</el-tag>
+        <span v-if="meshTargets.length">MR Mesh 每轮串行采集，最短间隔 5 秒。</span>
+      </div>
+      <div class="ground-plan-row">
         <el-checkbox v-model="useSyslog" :disabled="starting || (!listener && !useSyslog)">同时启动 Syslog</el-checkbox>
         <span v-if="listener">{{listener.address}}:{{listener.port}} · {{[listener.tcp_enabled?'TCP':'',listener.udp_enabled?'UDP':''].filter(Boolean).join(' / ')}}</span>
         <span v-else>{{listenerLoading?'读取监听配置中':'尚未读取已保存的监听配置'}}</span>
@@ -263,7 +271,7 @@ const resultNames={ACCEPTED:'已受理（以实际状态为准）',PARTIAL:'部�
       </div>
       <p v-if="listenerError" role="alert">{{listenerError}}</p>
       <div v-if="finiteSelected" class="ground-plan-row">
-        <el-checkbox v-model="repeat" :disabled="starting">持续监测</el-checkbox>
+        <el-checkbox v-model="repeat" :disabled="starting || meshTargets.length>0">持续监测</el-checkbox>
         <label v-if="repeat">每轮结束后等待 <input v-model.number="periodSeconds" type="number" min="1" max="3600" step="1" :disabled="starting" data-testid="ground-plan-period"/> 秒</label>
         <span>每轮执行独立的真实任务，等待上轮排空后才继续，不积压补跑。</span>
       </div>

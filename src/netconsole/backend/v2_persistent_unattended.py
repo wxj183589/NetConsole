@@ -90,17 +90,17 @@ def install_persistent_unattended_routes(
         def start(request: Request, response: Response, site_id: str, launch_id: str, payload: object = Body(...)) -> dict:
             require_scope(request, response, site_id, launch_id, starting=True)
             try:
-                targets, heartbeat, heartbeat_targets, revision, period = parse_unattended_selection(payload)
+                targets, heartbeat, heartbeat_targets, mesh_targets, revision, period = parse_unattended_selection(payload)
             except (ValueError, TypeError):
                 raise HTTPException(400, "select valid unattended businesses and addresses", headers=_NO_STORE) from None
-            results = start_plan(response, site_id, launch_id, targets, heartbeat, heartbeat_targets, revision, period)
+            results = start_plan(response, site_id, launch_id, targets, heartbeat, heartbeat_targets, mesh_targets, revision, period)
             return {**binding, **snapshot(), "start_results": results}
 
 
 def parse_unattended_selection(payload):
     """Validate the entire operator selection before calling any collector."""
     required = {"quick_ping_targets", "syslog", "syslog_revision"}
-    if (type(payload) is not dict or set(payload) - {"heartbeat_target","heartbeat_targets","period_seconds"} != required
+    if (type(payload) is not dict or set(payload) - {"heartbeat_target","heartbeat_targets","mr_mesh_targets","period_seconds"} != required
         or ("heartbeat_target" in payload) == ("heartbeat_targets" in payload)):
         raise ValueError("exact source selection required")
     raw_targets = payload["quick_ping_targets"]
@@ -120,15 +120,26 @@ def parse_unattended_selection(payload):
         ):
             raise ValueError("select exact Heartbeat address")
         heartbeat = tuple(require_id(int(heartbeat[key])) for key in ("device_id", "address_id"))
+    mesh_targets=()
+    if "mr_mesh_targets" in payload:
+        raw_mesh=payload["mr_mesh_targets"]
+        if type(raw_mesh) is not list or len(raw_mesh)>2:raise ValueError("select at most two MR Mesh targets")
+        parsed=[]
+        for target in raw_mesh:
+            if type(target) is not dict or set(target)!={"device_id","address_id"}:raise ValueError("select exact MR Mesh device/address identities")
+            parsed.extend(parse_quick_ping_batch({"targets":[target]}))
+        mesh_targets=tuple(parsed)
+        if len(mesh_targets)!=len({target.device_id for target in mesh_targets}):raise ValueError("MR Mesh targets require distinct devices")
     syslog, revision = payload["syslog"], payload["syslog_revision"]
     if type(syslog) is not bool or (syslog and (type(revision) is not str or not re.fullmatch("[a-f0-9]{64}", revision))) or (not syslog and revision is not None):
         raise ValueError("explicit saved Syslog settings revision required")
-    if not targets and heartbeat is None and not heartbeat_targets and not syslog:
+    if not targets and heartbeat is None and not heartbeat_targets and not mesh_targets and not syslog:
         raise ValueError("at least one source must be selected")
     period = payload.get("period_seconds")
-    if period is not None and (type(period) is not int or not 1 <= period <= 3600 or not (targets or heartbeat is not None or heartbeat_targets)):
+    if period is not None and (type(period) is not int or not 1 <= period <= 3600 or not (targets or heartbeat is not None or heartbeat_targets or mesh_targets)):
         raise ValueError("continued finite rounds require a bounded interval")
-    return targets, heartbeat, heartbeat_targets, revision, period
+    if mesh_targets and (period is None or period<5):raise ValueError("MR Mesh unattended cycles require an interval of at least five seconds")
+    return targets, heartbeat, heartbeat_targets, mesh_targets, revision, period
 
 class UnattendedCycleOwner:
     """One launch-bound bounded continuation, not another collection scheduler.

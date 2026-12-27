@@ -382,6 +382,7 @@ export async function stopIntegerSyslogRun(scope:IntegerUnattendedScope,runId:st
 
 export interface IntegerUnattendedSelection {
   quick_ping_targets: Array<{ device_id: string; address_id: string }>
+  mr_mesh_targets?: Array<{device_id:string;address_id:string}>
   heartbeat_target?: { device_id: string; address_id: string } | null
   heartbeat_targets?: Array<{device_id:string;address_id:string}>
   syslog: boolean
@@ -390,26 +391,29 @@ export interface IntegerUnattendedSelection {
 }
 export interface IntegerUnattendedStartResult extends IntegerUnattendedStatus {
   start_results: Array<{
-    owner: 'quick_ping' | 'heartbeat' | 'syslog'
+    owner: 'quick_ping' | 'heartbeat' | 'syslog' | 'mr_mesh_link'
     status: 'ACCEPTED' | 'PARTIAL' | 'CANCELLED' | 'NOT_STARTED' | 'UNCONFIRMED' | 'QUEUED' | 'RETAINED' | 'RETAINED_PARTIAL'
   }>
 }
 export async function startIntegerUnattended(scope: IntegerUnattendedScope, selection: IntegerUnattendedSelection, signal?: AbortSignal) {
   const targetValid = (target: {device_id:string;address_id:string}) => validIntegerId(target.device_id) && validIntegerId(target.address_id)
   const targets = selection.quick_ping_targets
+  const meshTargets=selection.mr_mesh_targets??[]
   const heartbeatTargets = selection.heartbeat_targets ?? (selection.heartbeat_target ? [selection.heartbeat_target] : [])
   if (targets.length > 64 || targets.some(target => !targetValid(target))
     || new Set(targets.map(target => target.device_id+'/'+target.address_id)).size !== targets.length
     || (selection.heartbeat_target === undefined) === (selection.heartbeat_targets === undefined)
     || heartbeatTargets.length>64 || heartbeatTargets.some(target=>!targetValid(target))
     || new Set(heartbeatTargets.map(target=>target.device_id+'/'+target.address_id)).size!==heartbeatTargets.length
+    ||meshTargets.length>2||meshTargets.some(target=>!targetValid(target))||new Set(meshTargets.map(target=>target.device_id)).size!==meshTargets.length
     || (selection.syslog ? !selection.syslog_revision || !/^[a-f0-9]{64}$/.test(selection.syslog_revision) : selection.syslog_revision !== null)
-    || (selection.period_seconds !== undefined && (!Number.isInteger(selection.period_seconds) || selection.period_seconds < 1
-      || selection.period_seconds > 3600 || (!targets.length && !heartbeatTargets.length)))
-    || (!targets.length && !heartbeatTargets.length && !selection.syslog)) throw new Error('请选择有效的无人值守业务及管理地址')
+    || (selection.period_seconds !== undefined && (!Number.isInteger(selection.period_seconds) || selection.period_seconds < (meshTargets.length ? 5 : 1)
+      || selection.period_seconds > 3600 || (!targets.length && !heartbeatTargets.length && !meshTargets.length)))
+    || (meshTargets.length>0&&selection.period_seconds===undefined)
+    || (!targets.length && !heartbeatTargets.length && !meshTargets.length && !selection.syslog)) throw new Error('请选择有效的无人值守业务及管理地址')
   const result = await apiRequest<IntegerUnattendedStartResult>(scopePath(scope, 'start'), {method:'POST', body:JSON.stringify(selection), signal, coalesce:false})
   validate(scope, result)
-  const expected = new Set([...(targets.length ? ['quick_ping'] : []), ...(heartbeatTargets.length ? ['heartbeat'] : []), ...(selection.syslog ? ['syslog'] : [])])
+  const expected = new Set([...(targets.length ? ['quick_ping'] : []), ...(heartbeatTargets.length ? ['heartbeat'] : []),...(meshTargets.length?['mr_mesh_link']:[]), ...(selection.syslog ? ['syslog'] : [])])
   if (!Array.isArray(result.start_results) || result.start_results.length !== expected.size ||
       result.start_results.some(item => !expected.delete(item.owner) || (!['ACCEPTED','PARTIAL','CANCELLED','NOT_STARTED','UNCONFIRMED','QUEUED'].includes(item.status) && !(item.owner==='syslog'&&['RETAINED','RETAINED_PARTIAL'].includes(item.status)))) || expected.size)
     throw new Error('无人值守各业务启动结果未确认')
@@ -499,6 +503,7 @@ type SavedPlanTarget={device_id:string;address_id:string}
 export interface IntegerSavedUnattendedPlan {
   quick_ping_targets:SavedPlanTarget[]
   heartbeat_targets:SavedPlanTarget[]
+  mr_mesh_targets?:SavedPlanTarget[]
   syslog:boolean
   period_seconds:number|null
 }
@@ -518,15 +523,17 @@ export interface IntegerSavedUnattendedPlanResponse {
   plan:null|{
     quick_ping_targets:IntegerSavedPlanReviewedTarget[]
     heartbeat_targets:IntegerSavedPlanReviewedTarget[]
+    mr_mesh_targets?:IntegerSavedPlanReviewedTarget[]
     syslog:boolean
     period_seconds:number|null
   }
 }
 const validSavedId=(id:unknown):id is string=>typeof id==='string'&&id===id.trim()&&validIntegerId(id)
 const validPlanRevision=(revision:unknown):revision is string=>typeof revision==='string'&&/^[a-f0-9]{64}$/.test(revision)&&revision.length===64
-function validSavedOptions(quick:number,heartbeat:number,syslog:unknown,period:unknown):boolean {
-  return typeof syslog==='boolean'&&(quick+heartbeat>0||syslog)
-    &&(period===null||(typeof period==='number'&&Number.isInteger(period)&&period>=1&&period<=3600&&quick+heartbeat>0))
+function validSavedOptions(quick:number,heartbeat:number,mesh:number,syslog:unknown,period:unknown):boolean {
+  return typeof syslog==='boolean'&&(quick+heartbeat+mesh>0||syslog)
+    &&(period===null||(typeof period==='number'&&Number.isInteger(period)&&period>=1&&period<=3600&&quick+heartbeat+mesh>0))
+    &&(!mesh||typeof period==='number'&&period>=5)
 }
 function validateSavedUnattendedPlan(scope:IntegerUnattendedScope,value:IntegerSavedUnattendedPlanResponse) {
   if(!value||value.model!=='netconsole-v2-integer'||value.schema_version!==1
@@ -541,8 +548,10 @@ function validateSavedUnattendedPlan(scope:IntegerUnattendedScope,value:IntegerS
         :row.state==='UNAVAILABLE'&&row.address===null&&row.role===null&&typeof row.reason==='string'&&row.reason.length>0&&row.reason.length<=128))
     &&new Set(rows.map(row=>String(row.device_id)+'/'+String(row.address_id))).size===rows.length
   const plan=value.plan
-  if(!plan||!validReview(plan.quick_ping_targets)||!validReview(plan.heartbeat_targets)
-    ||!validSavedOptions(plan.quick_ping_targets.length,plan.heartbeat_targets.length,plan.syslog,plan.period_seconds))
+  const meshTargets=plan?.mr_mesh_targets??[]
+  if(!plan||!validReview(plan.quick_ping_targets)||!validReview(plan.heartbeat_targets)||!validReview(meshTargets)
+    ||meshTargets.length>2||new Set(meshTargets.map(row=>String(row.device_id))).size!==meshTargets.length
+    ||!validSavedOptions(plan.quick_ping_targets.length,plan.heartbeat_targets.length,meshTargets.length,plan.syslog,plan.period_seconds))
     throw new Error('已保存采集方案内容未确认')
   return value
 }
@@ -551,20 +560,23 @@ export async function getIntegerSavedUnattendedPlan(scope:IntegerUnattendedScope
 }
 export async function saveIntegerUnattendedPlan(scope:IntegerUnattendedScope,plan:IntegerSavedUnattendedPlan,
   expectedRevision:string|null,syslogRevision:string|null,signal?:AbortSignal){
+  const normalizedPlan={...plan,mr_mesh_targets:plan.mr_mesh_targets??[]}
+  const requestPlan=plan.mr_mesh_targets===undefined?plan:normalizedPlan
   const targetsValid=(rows:SavedPlanTarget[])=>Array.isArray(rows)&&rows.length<=64
     &&rows.every(row=>!!row&&Object.keys(row).length===2&&validSavedId(row.device_id)&&validSavedId(row.address_id))
     &&new Set(rows.map(row=>row.device_id+'/'+row.address_id)).size===rows.length
-  if(!targetsValid(plan.quick_ping_targets)||!targetsValid(plan.heartbeat_targets)
-    ||!validSavedOptions(plan.quick_ping_targets.length,plan.heartbeat_targets.length,plan.syslog,plan.period_seconds)
+  if(!targetsValid(normalizedPlan.quick_ping_targets)||!targetsValid(normalizedPlan.heartbeat_targets)||!targetsValid(normalizedPlan.mr_mesh_targets)
+    ||normalizedPlan.mr_mesh_targets.length>2||new Set(normalizedPlan.mr_mesh_targets.map(row=>row.device_id)).size!==normalizedPlan.mr_mesh_targets.length
+    ||!validSavedOptions(normalizedPlan.quick_ping_targets.length,normalizedPlan.heartbeat_targets.length,normalizedPlan.mr_mesh_targets.length,normalizedPlan.syslog,normalizedPlan.period_seconds)
     ||!(expectedRevision===null||validPlanRevision(expectedRevision))
     ||(plan.syslog?!validPlanRevision(syslogRevision):syslogRevision!==null))throw new Error('请选择有效的采集方案')
   const result=validateSavedUnattendedPlan(scope,await apiRequest<IntegerSavedUnattendedPlanResponse>(scopePath(scope,'plan'),{
-    method:'PUT',body:JSON.stringify({plan,expected_revision:expectedRevision,syslog_revision:syslogRevision}),signal,coalesce:false,
+    method:'PUT',body:JSON.stringify({plan:requestPlan,expected_revision:expectedRevision,syslog_revision:syslogRevision}),signal,coalesce:false,
   }))
   const saved=result.plan
   const idsMatch=(actual:IntegerSavedPlanReviewedTarget[],expected:SavedPlanTarget[])=>actual.length===expected.length
     &&actual.every((row,i)=>row.state==='READY'&&String(row.device_id)===expected[i]?.device_id&&String(row.address_id)===expected[i]?.address_id)
-  if(!result.schema_ready||!saved||!idsMatch(saved.quick_ping_targets,plan.quick_ping_targets)||!idsMatch(saved.heartbeat_targets,plan.heartbeat_targets)
-    ||saved.syslog!==plan.syslog||saved.period_seconds!==plan.period_seconds)throw new Error('采集方案保存回读未确认')
+  if(!result.schema_ready||!saved||!idsMatch(saved.quick_ping_targets,normalizedPlan.quick_ping_targets)||!idsMatch(saved.heartbeat_targets,normalizedPlan.heartbeat_targets)||!idsMatch(saved.mr_mesh_targets??[],normalizedPlan.mr_mesh_targets)
+    ||saved.syslog!==normalizedPlan.syslog||saved.period_seconds!==normalizedPlan.period_seconds)throw new Error('采集方案保存回读未确认')
   return result
 }

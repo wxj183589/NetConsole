@@ -6,7 +6,7 @@ from netconsole.backend.v2_unattended_plan import parse_saved_unattended_plan, p
 def sample():
     return {"quick_ping_targets":[{"device_id":"11","address_id":"21"},{"device_id":"11","address_id":"22"}],
             "heartbeat_targets":[{"device_id":"9007199254740993","address_id":"9223372036854775807"}],
-            "syslog":True,"period_seconds":7}
+            "mr_mesh_targets":[],"syslog":True,"period_seconds":7}
 
 
 def test_plan_exact_roundtrip_revisions_and_no_authority():
@@ -34,6 +34,15 @@ def test_plan_exact_roundtrip_revisions_and_no_authority():
 def test_rejects_invalid_saved_selection(mutation):
     with pytest.raises(ValueError):
         parse_saved_unattended_plan(sample()|mutation)
+
+
+def test_mr_mesh_saved_selection_has_bounded_distinct_mr_devices_and_five_second_period():
+    valid={"quick_ping_targets":[],"heartbeat_targets":[],"mr_mesh_targets":[{"device_id":"11","address_id":"21"}],
+        "syslog":False,"period_seconds":5}
+    assert parse_saved_unattended_plan(valid).payload()==valid
+    for mutation in ({"period_seconds":4},{"mr_mesh_targets":[{"device_id":"11","address_id":"21"}]*2},
+        {"mr_mesh_targets":[{"device_id":str(i+11),"address_id":str(i+21)} for i in range(3)]}):
+        with pytest.raises(ValueError):parse_saved_unattended_plan(valid|mutation)
 
 
 @pytest.mark.parametrize("expected,syslog",[("x", "b"*64),(None,None),(None,"b"*64+"\n")])
