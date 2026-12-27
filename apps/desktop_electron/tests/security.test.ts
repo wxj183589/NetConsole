@@ -339,3 +339,13 @@ it('permits only exact unassociated Syslog source and saved state in the local J
     expect(()=>validateBackendDownloadRequest({...request,query:invalid})).toThrow()
   expect(()=>validateBackendDownloadRequest({...request,suggestedName:'unassociated.csv'})).toThrow()
 })
+
+it('permits source-bound local MESH analysis JSON reports through the integrity-checked download route',()=>{
+  const request={apiPath:'/api/v2/integer/local-mesh-log/inspect/reports/'+'a'.repeat(32),
+    query:{site_id:'19',requested_launch_id:'b'.repeat(32)},suggestedName:'mesh-analysis.json',
+    expectedSizeBytes:128,expectedSha256:'c'.repeat(64)}
+  expect(validateBackendDownloadRequest(request)).toMatchObject(request)
+  expect(()=>validateBackendDownloadRequest({...request,suggestedName:'mesh-analysis.csv'})).toThrow()
+  expect(()=>validateBackendDownloadRequest({...request,query:{...request.query,site_id:'0'}})).toThrow()
+  expect(()=>validateBackendDownloadRequest({...request,query:{...request.query,extra:'x'}})).toThrow()
+})

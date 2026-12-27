@@ -4,13 +4,16 @@ from datetime import datetime
 from hashlib import sha256
 from types import SimpleNamespace
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-import pytest
 
 from netconsole.application.rail_transit import v2_local_mesh_log as mesh
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
-from netconsole.backend.v2_local_mesh_log import LOCAL_MESH_INSPECT_PATH, install_local_mesh_log_inspection
+from netconsole.backend.v2_local_mesh_log import (
+    LOCAL_MESH_INSPECT_PATH,
+    install_local_mesh_log_inspection,
+)
 from netconsole.core.mr_collect.parser.online_mr_parser import parse_mesh_link_text
 from netconsole.models.mesh_log_models import PAIRED_METRICS
 from netconsole.parsers.mesh_log_parser import MeshLogParser, inspect_mesh_log_bytes
@@ -60,6 +63,33 @@ def test_inspection_preserves_raw_clocks_and_observations_with_two_digest_layers
     assert [row["line"] for row in result["observations"]] == [2, 3]
     assert result["observations"][0]["local_rssi"] == 36
     assert not {"events", "tasks", "history", "facts"} & result.keys()
+
+
+def test_full_local_analysis_returns_source_bound_json_report_without_database_state(app):
+    raw = _CLOCK + _ACTIVE + _CLOCK.replace(b"33.579 (3)", b"34.579 (4)") + _ACTIVE.replace(
+        b"30f5-277a-5a2f", b"30f5-277a-5a30",
+    )
+    with TestClient(app) as client:
+        response = client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params={
+            **_SCOPE, "source_name": "mr.log", "expected_sha256": sha256(raw).hexdigest(),
+        }, headers=_HEADERS, content=raw)
+        assert response.status_code == 200
+        result = response.json()
+        assert result["record_count"] == 2 and result["event_count"] == 1
+        assert result["source"]["raw_sha256"] == sha256(raw).hexdigest()
+        report = client.get(LOCAL_MESH_INSPECT_PATH + "/reports/" + result["report_id"], params={
+            "site_id": "41", "requested_launch_id": "a" * 32,
+        }, headers={"X-NetConsole-Session": "synthetic"})
+        assert report.status_code == 200
+        assert len(report.content) == result["report_size"]
+        assert sha256(report.content).hexdigest() == result["report_sha256"]
+        body = report.json()
+        assert body["scope"] == "LOCAL_FILE_READ_ONLY"
+        assert len(body["records"]) == 2 and body["events"][0]["event_type"] == "ACTIVE_SWITCH"
+        assert body["source"]["name"] == "mr.log"
+        assert client.get(LOCAL_MESH_INSPECT_PATH + "/reports/" + result["report_id"], params={
+            "site_id": "42", "requested_launch_id": "a" * 32,
+        }, headers={"X-NetConsole-Session": "synthetic"}).status_code == 409
 
 
 def test_stream_accepts_split_bom_and_concatenated_gzip_members():

@@ -112,3 +112,39 @@ export async function inspectLocalMeshLog(
   }
   return result
 }
+
+export interface LocalMeshAnalysisResult {
+  report_id: string
+  report_sha256: string
+  report_size: number
+  record_count: number
+  event_count: number
+  issue_count: number
+  source: { name: string; raw_size: number; expanded_size: number; raw_sha256: string; content_sha256: string }
+  summary: Record<string, unknown>
+}
+
+export async function analyzeLocalMeshLog(
+  scope: { siteId: string; launchId: string }, file: File, expected: string, signal: AbortSignal,
+): Promise<LocalMeshAnalysisResult> {
+  if (file.size < 1 || file.size > MAX_LOCAL_MESH_BYTES) throw Error(t('mesh_local.file_limit', '文件超过 100 MiB 限制。'))
+  const query = new URLSearchParams({ site_id: scope.siteId, requested_launch_id: scope.launchId,
+    format: file.name.toLowerCase().endsWith('.gz') ? 'gzip' : 'text', source_name: file.name })
+  const expectedSha = expected.trim().toLowerCase()
+  if (expectedSha && !sha256.test(expectedSha)) throw Error(t('mesh_local.invalid_digest', '原始文件 SHA-256 必须为 64 位十六进制。'))
+  if (expectedSha) query.set('expected_sha256', expectedSha)
+  const result = await apiRequest<LocalMeshAnalysisResult>('/api/v2/integer/local-mesh-log/inspect/analyze?' + query, {
+    method: 'POST', body: file, signal, redirect: 'error', headers: { 'Content-Type': 'application/octet-stream' },
+  })
+  signal.throwIfAborted()
+  if (!result || !/^[a-f0-9]{32}$/.test(result.report_id) || !sha256.test(result.report_sha256)
+    || !Number.isSafeInteger(result.report_size) || result.report_size < 1 || result.report_size > MAX_LOCAL_MESH_BYTES
+    || !Number.isSafeInteger(result.record_count) || result.record_count < 0
+    || !Number.isSafeInteger(result.event_count) || result.event_count < 0
+    || !Number.isSafeInteger(result.issue_count) || result.issue_count < 0
+    || result.source?.raw_size !== file.size || !sha256.test(result.source.raw_sha256)
+    || !sha256.test(result.source.content_sha256) || !result.summary || typeof result.summary !== 'object') {
+    throw Error(t('mesh_local.invalid_result', '返回的文件范围或摘要无效。'))
+  }
+  return result
+}

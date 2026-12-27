@@ -2,8 +2,10 @@
 
 import asyncio
 import re
-from threading import Lock
 import zlib
+from hashlib import sha256
+from threading import Lock
+from time import monotonic
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from starlette.concurrency import run_in_threadpool
@@ -74,3 +76,78 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str) -> Non
             raise HTTPException(422, str(exc), headers=_HEADERS) from None
         finally:
             active.release()
+
+    reports: dict[str, tuple[bytes, str, float]] = {}
+    report_lock = Lock()
+
+    @app.post(LOCAL_MESH_INSPECT_PATH + "/analyze")
+    async def analyze(request: Request, response: Response, site_id: str, requested_launch_id: str,
+                      format: str, source_name: str, expected_sha256: str | None = None):
+        response.headers.update(_HEADERS)
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_HEADERS)
+        if (site_id, requested_launch_id) != (str(site.site_id), launch_id):
+            raise HTTPException(409, "MESH analysis scope changed", headers=_HEADERS)
+        keys = [key for key, _ in request.query_params.multi_items()]
+        if (len(keys) != len(set(keys))
+                or set(keys) - {"site_id", "requested_launch_id", "format", "source_name", "expected_sha256"}):
+            raise HTTPException(400, "invalid MESH analysis scope", headers=_HEADERS)
+        if (format not in {"text", "gzip"} or not source_name or len(source_name) > 240
+                or expected_sha256 is not None and not _SHA256.fullmatch(expected_sha256)):
+            raise HTTPException(400, "invalid MESH analysis scope", headers=_HEADERS)
+        if (request.headers.get("content-type") != "application/octet-stream"
+                or request.headers.get("content-encoding", "identity") != "identity"):
+            raise HTTPException(415, "expected original MESH file bytes", headers=_HEADERS)
+        length = request.headers.get("content-length")
+        if length is not None and (not re.fullmatch(r"[0-9]{1,10}", length) or int(length) > MAX_MESH_LOG_BYTES):
+            raise HTTPException(413, "MESH log exceeds the supported byte limit", headers=_HEADERS)
+        if not site.active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_HEADERS)
+        if not active.acquire(blocking=False):
+            raise HTTPException(409, "another MESH inspection is running", headers=_HEADERS)
+        try:
+            scanner = LocalMeshLogInspection(compressed=format == "gzip", retain_content=True)
+            async with asyncio.timeout(120):
+                async for chunk in request.stream():
+                    if not site.active():
+                        raise HTTPException(503, "persistent V2 lease ended", headers=_HEADERS)
+                    await run_in_threadpool(scanner.feed, chunk)
+                if length is not None and scanner.raw_size != int(length):
+                    raise ValueError("incomplete MESH file upload")
+                result, payload = await run_in_threadpool(
+                    scanner.analyze_report, expected_sha256=expected_sha256, source_name=source_name,
+                )
+            if not site.active():
+                raise HTTPException(503, "persistent V2 lease ended", headers=_HEADERS)
+            with report_lock:
+                reports.clear()
+                reports[result["report_id"]] = (payload, sha256(payload).hexdigest(), monotonic() + 300)
+            return result
+        except (ClientDisconnect, TimeoutError):
+            raise HTTPException(408, "MESH analysis interrupted", headers=_HEADERS) from None
+        except MeshInspectionLimit as exc:
+            raise HTTPException(413, str(exc), headers=_HEADERS) from None
+        except zlib.error:
+            raise HTTPException(422, "invalid gzip MESH log", headers=_HEADERS) from None
+        except ValueError as exc:
+            raise HTTPException(422, str(exc), headers=_HEADERS) from None
+        finally:
+            active.release()
+
+    @app.get(LOCAL_MESH_INSPECT_PATH + "/reports/{report_id}")
+    def download_report(request: Request, report_id: str, site_id: str, requested_launch_id: str):
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_HEADERS)
+        if (site_id, requested_launch_id) != (str(site.site_id), launch_id):
+            raise HTTPException(409, "MESH report scope changed", headers=_HEADERS)
+        if not re.fullmatch(r"[a-f0-9]{32}", report_id) or not site.active():
+            raise HTTPException(404, "MESH report is unavailable", headers=_HEADERS)
+        with report_lock:
+            report = reports.get(report_id)
+            if report is None or report[2] < monotonic():
+                reports.pop(report_id, None)
+                raise HTTPException(404, "MESH report is unavailable", headers=_HEADERS)
+        payload, digest, _expires_at = report
+        return Response(payload, media_type="application/json", headers={
+            **_HEADERS, "Content-Length": str(len(payload)), "X-Content-SHA256": digest,
+        })
