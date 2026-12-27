@@ -89,9 +89,10 @@ class CatalogAcFitApParentChildAdapter:
         evidence = self._coordinator.dispatch_parent_child(prepared.native_prepared)
         self._verify_evidence(
             evidence, prepared.task_id, prepared.session_id, prepared.operation,
-            expected_identity=self._identity(prepared), require_terminal=True,
+            expected_identity=self._identity(prepared),
         )
-        self._forget_terminal(prepared.task_id, prepared.session_id)
+        if getattr(evidence, "outcome", None) in _TERMINAL_OUTCOMES:
+            self._forget_terminal(prepared.task_id, prepared.session_id)
         return evidence
 
     def read_parent_child(self, task_id: int, session_id: int):
@@ -105,7 +106,7 @@ class CatalogAcFitApParentChildAdapter:
                 expected_identity = self._identities.get((task_id, session_id))
             self._verify_evidence(
                 result, task_id, session_id, self._operation,
-                expected_identity=expected_identity, require_terminal=False,
+                expected_identity=expected_identity,
             )
             if getattr(result, "outcome", None) in _TERMINAL_OUTCOMES:
                 self._forget_terminal(task_id, session_id)
@@ -122,7 +123,7 @@ class CatalogAcFitApParentChildAdapter:
             self._identities.pop((task_id, session_id), None)
 
     @staticmethod
-    def _verify_evidence(evidence, task_id, session_id, operation, *, expected_identity, require_terminal):
+    def _verify_evidence(evidence, task_id, session_id, operation, *, expected_identity):
         if (type(getattr(evidence, "task_id", None)) is not int
                 or type(getattr(evidence, "session_id", None)) is not int
                 or (evidence.task_id, evidence.session_id, getattr(evidence, "operation", None))
@@ -137,8 +138,8 @@ class CatalogAcFitApParentChildAdapter:
                     or evidence_identity != expected_identity):
                 raise PermissionError("native AC/FIT-AP result identity differs from prepared child")
         outcome = getattr(evidence, "outcome", None)
-        if outcome not in _ALLOWED_OUTCOMES or require_terminal and outcome not in _TERMINAL_OUTCOMES:
-            raise PermissionError("native AC/FIT-AP result is not a confirmed terminal outcome")
+        if outcome not in _ALLOWED_OUTCOMES:
+            raise PermissionError("native AC/FIT-AP result has an unsupported parent outcome")
         if outcome in {"OBSERVED", "RAW_ONLY"}:
             digest = getattr(evidence, "raw_receipt_sha256", None)
             refs = getattr(evidence, "receipt_refs", None)
@@ -155,6 +156,11 @@ class CatalogAcFitApParentChildAdapter:
             raw_receipt_refs = tuple(item for item in refs if item["kind"] == "raw_receipt")
             if len(raw_receipt_refs) != 1 or raw_receipt_refs[0]["sha256"] != digest:
                 raise PermissionError("native AC/FIT-AP Raw receipt digest differs from its reference")
+        elif outcome == "DRAIN_UNCONFIRMED":
+            if (getattr(evidence, "fact_count", None) is not None
+                    or getattr(evidence, "raw_receipt_sha256", None) is not None
+                    or getattr(evidence, "receipt_refs", None) != ()):
+                raise PermissionError("unconfirmed AC/FIT-AP drain cannot claim persisted evidence")
 
     def cancel_parent_child(self, task_id: int, session_id: int) -> bool:
         try:
