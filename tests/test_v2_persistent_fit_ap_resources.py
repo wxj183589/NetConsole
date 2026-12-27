@@ -59,6 +59,73 @@ def test_resource_snapshot_publishes_current_history_and_restarts(enrolled_fit_a
     assert read_fit_ap_resource_current(restarted, ac_id=approval.request.ac_id, address_id=ac_address)["items"] == items
 
 
+def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(enrolled_fit_ap):  # noqa: F811
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
+    from netconsole.backend.v2_persistent_fit_ap_resources import install_persistent_fit_ap_resources_route
+
+    site, approval, *_ = enrolled_fit_ap
+    address = site.register_management_address(approval.request.ac_id, "PRIMARY", "192.0.2.13")
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    source, generation, ac_id = (approval.request.target.source_id, approval.request.target.generation_id,
+                                 approval.request.ac_id)
+    for task_id, state in ((91, "R/M"), (92, "Idle")):
+        admission = admit_collection_task(
+            view, operation="AC_FIT_AP_RESOURCES", session_id=task_id + 100, source_id=source,
+            generation_id=generation, device_id=ac_id, address_id=address, role="PRIMARY",
+            admitted_at_ns=task_id * 100,
+        )
+        transition_collection_task(view, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+        transition_collection_task(view, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+        evidence = sha256(f"raw-{task_id}".encode()).hexdigest()
+        receipt = sha256(f"receipt-{task_id}".encode()).hexdigest()
+        observed_at_ns = task_id * 1_000
+        publish_fit_ap_resource_snapshot(
+            view, task_id=admission.task_id, session_id=admission.session_id, ac_id=ac_id, address_id=address,
+            source_id=source, generation_id=generation, observed_at_ns=observed_at_ns, evidence=evidence,
+            resources=[{"apid": "7", "state_raw": state, "ap_mac": "00:11:22:33:44:55"}],
+        )
+        finish_collection_task(
+            view, admission, outcome="OBSERVED", fact_count=1, raw_receipt_sha256=receipt,
+            raw_file_id=f"{task_id:032x}", receipt_file_id=f"{task_id + 1:032x}",
+            raw_locator=f"ac_fit_ap_resources/session-{admission.session_id}/1.raw", observed_at_ns=observed_at_ns,
+        )
+
+    app = FastAPI()
+    token, launch_id = "e" * 32, "f" * 32
+    app.add_middleware(DesktopSessionMiddleware, token=token)
+    install_persistent_fit_ap_resources_route(app, view, launch_id)
+    direct_page = resource_repository.read_fit_ap_resource_snapshot_event_page(
+        view, ac_id=ac_id, address_id=address,
+        from_ns=0, before_ns=100_000,
+    )
+    assert len(direct_page[1]) == 2
+    params = {
+        "site_id": str(site.site_id), "requested_launch_id": launch_id, "ac_id": str(ac_id),
+        "address_id": str(address),
+        "from_ns": "0", "before_ns": "100000", "limit": "1",
+    }
+    with TestClient(app) as client:
+        response = client.get("/api/v2/integer/catalog/ac-fit-ap-resources/history-events", params=params,
+                             headers={DESKTOP_SESSION_HEADER: token})
+        first_page = response.json()
+        assert response.status_code == 200
+        assert first_page["events"] == [] and first_page["has_more"] is True
+        cursor = first_page["next_cursor"]
+        response = client.get("/api/v2/integer/catalog/ac-fit-ap-resources/history-events",
+                             params=params | {"after_ns": cursor["observed_at_ns"],
+                                              "after_task_id": str(cursor["task_id"])},
+                             headers={DESKTOP_SESSION_HEADER: token})
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["projection"] == "EXPLICIT_APID_STATE_CHANGES_ONLY_ABSENCE_IS_NOT_OFFLINE"
+    assert len(payload["events"]) == 1
+    assert payload["events"][0]["event_kind"] == "AP_OFFLINE"
+    assert payload["events"][0]["raw_sha256"] == sha256(b"raw-92").hexdigest()
+    assert payload["events"][0]["raw_receipt_sha256"] == sha256(b"receipt-92").hexdigest()
+
+
 def test_resource_snapshot_rejects_stale_and_conflicting_task(enrolled_fit_ap):  # noqa: F811
     site, approval, *_ = enrolled_fit_ap
     ac_address = site.register_management_address(approval.request.ac_id, "PRIMARY", "192.0.2.13")

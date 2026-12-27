@@ -11,7 +11,9 @@ from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.parsers.h3c.ac.state_mapper import (
     FIT_AP_RUNNING_STATE_DISPLAYS, FIT_AP_RUNNING_STATE_TOKENS, STATE_DISPLAY, normalize_fit_ap_state_token,
 )
-from netconsole.repositories.v2_persistent_fit_ap_resources import read_fit_ap_resource_current
+from netconsole.repositories.v2_persistent_fit_ap_resources import (
+    read_fit_ap_resource_current, read_fit_ap_resource_snapshot_event_page,
+)
 
 _NO_STORE = {"Cache-Control": "no-store"}
 
@@ -199,4 +201,64 @@ def install_persistent_fit_ap_resources_route(
             "evidence": current.get("evidence"), "items": current["items"][offset:end],
             "reported_states": _reported_states(current["items"]) if observation is not None else None,
             "total_count": total, "next_cursor": f"{observation}:{end}" if end < total else None,
+        }
+
+    @app.get("/api/v2/integer/catalog/ac-fit-ap-resources/history-events")
+    def ac_fit_ap_resource_history_events(
+        request: Request, response: Response, site_id: str, requested_launch_id: str,
+        ac_id: str, address_id: str,
+        from_ns: str, before_ns: str, after_ns: str | None = None, after_task_id: str | None = None,
+        limit: int = Query(100, ge=1, le=100),
+    ) -> dict:
+        response.headers.update(_NO_STORE)
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        if (site_id, requested_launch_id) != (str(site.site_id), launch_id):
+            raise HTTPException(409, "AC resource History scope changed", headers=_NO_STORE)
+        keys = [key for key, _ in request.query_params.multi_items()]
+        allowed = {"site_id", "requested_launch_id", "ac_id", "address_id",
+                   "from_ns", "before_ns", "after_ns", "after_task_id", "limit"}
+        if len(keys) != len(set(keys)) or set(keys) - allowed:
+            raise HTTPException(400, "invalid AC resource History event scope", headers=_NO_STORE)
+        if (after_ns is None) != (after_task_id is None):
+            raise HTTPException(400, "complete AC resource History cursor required", headers=_NO_STORE)
+
+        def timestamp(value: str, *, allow_zero: bool = False) -> int:
+            pattern = r"0|[1-9][0-9]{0,18}" if allow_zero else r"[1-9][0-9]{0,18}"
+            if re.fullmatch(pattern, value) is None:
+                raise ValueError("noncanonical AC resource History timestamp")
+            parsed = int(value)
+            if parsed > (1 << 63) - 1:
+                raise ValueError("AC resource History timestamp is too large")
+            return parsed
+
+        try:
+            ac, address = map(_id, (ac_id, address_id))
+            start, before = timestamp(from_ns, allow_zero=True), timestamp(before_ns, allow_zero=True)
+            after = None if after_ns is None else (timestamp(after_ns, allow_zero=True), _id(after_task_id))
+            predecessor, snapshots, more = read_fit_ap_resource_snapshot_event_page(
+                site, ac_id=ac, address_id=address,
+                from_ns=start, before_ns=before, after=after, limit=limit,
+            )
+            from netconsole.application.rail_transit.v2_fit_ap_snapshot_events import project_fit_ap_snapshot_events
+            projected = project_fit_ap_snapshot_events(([predecessor] if predecessor is not None else []) + snapshots)
+        except HTTPException:
+            raise
+        except (PermissionError, LookupError):
+            raise HTTPException(404, "AC resource History target is unavailable", headers=_NO_STORE) from None
+        except (OSError, sqlite3.DatabaseError, TypeError, ValueError, RuntimeError):
+            raise HTTPException(503, "AC resource History evidence is unavailable", headers=_NO_STORE) from None
+        if not site.active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        return {
+            "model": "netconsole-v2-ac-fit-ap-history-events", "schema_version": 1,
+            "site_id": encode_id(site.site_id), "launch_id": launch_id,
+            "ac_id": encode_id(ac), "address_id": encode_id(address),
+            "from_ns": str(start), "before_ns": str(before),
+            "coverage": "COMMITTED_COMPLETE_AC_RESOURCE_FACTS_WITH_RAW_RECEIPTS",
+            "projection": "EXPLICIT_APID_STATE_CHANGES_ONLY_ABSENCE_IS_NOT_OFFLINE",
+            "scanned_snapshots": len(snapshots), "events": projected["events"],
+            "unresolved": projected["unresolved"], "has_more": more,
+            "next_cursor": ({"observed_at_ns": str(snapshots[-1]["observed_at_ns"]),
+                              "task_id": encode_id(snapshots[-1]["task_id"])} if more else None),
         }

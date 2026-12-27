@@ -11,7 +11,8 @@ from threading import Event
 
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import (
-    _FIT_AP_RESOURCE_CURRENT_DDL, _FIT_AP_RESOURCE_FACTS_DDL, _SCHEMA_VERSION, _verify_exact_table,
+    _FIT_AP_RESOURCE_CURRENT_DDL, _FIT_AP_RESOURCE_FACTS_DDL, _SCHEMA_VERSION, _verify_collection_schema,
+    _verify_exact_table,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _ReadOnlySite
 from netconsole.repositories import v2_persistent_collection_tasks as collection_tasks
@@ -315,3 +316,102 @@ def fit_ap_resource_fact_exists(site: _ReadOnlySite, *, task_id: int) -> bool:
     if not site.active():
         raise PermissionError("FIT-AP resource Fact read lease ended during query")
     return exists
+
+
+def read_fit_ap_resource_snapshot_event_page(
+    site: _ReadOnlySite, *, ac_id: int, address_id: int,
+    from_ns: int, before_ns: int, after: tuple[int, int] | None = None, limit: int = 100,
+) -> tuple[dict | None, list[dict], bool]:
+    """Read complete AC resource Facts and their exact committed Raw receipts.
+
+    The continuation cursor is over immutable snapshots. The immediately
+    preceding snapshot is returned separately so transitions at a page boundary
+    can be projected without rescanning an unbounded history window.
+    """
+    if (not site.active() or type(limit) is not int or not 1 <= limit <= 100
+            or type(from_ns) is not int or type(before_ns) is not int or not 0 <= from_ns < before_ns
+            or before_ns - from_ns > 31 * 86400 * 10**9):
+        raise ValueError("invalid AC resource History page scope")
+    ac_id, address_id = map(require_id, (ac_id, address_id))
+    if after is not None and (type(after) is not tuple or len(after) != 2 or any(type(value) is not int or value < 0 for value in after)):
+        raise ValueError("invalid AC resource History cursor")
+    with _ac_transaction_guard(site), closing(site._open("static")) as static:
+        static.execute("PRAGMA trusted_schema=OFF")
+        static.execute("PRAGMA query_only=ON")
+        static.execute("BEGIN")
+        _require_target(static, ac_id, address_id)
+        with closing(site._open("history")) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA query_only=ON")
+            _qualify(db, site.site_id, "history", "fit_ap_resource_facts", _FIT_AP_RESOURCE_FACTS_DDL)
+            _verify_collection_schema(db, "history")
+            scope = (site.site_id, ac_id, address_id, from_ns, before_ns)
+            cursor_clause = "" if after is None else "AND (f.observed_at_ns>? OR (f.observed_at_ns=? AND f.task_id>?)) "
+            cursor_values = () if after is None else (after[0], after[0], after[1])
+            raw_rows = db.execute(
+                """SELECT f.task_id,f.session_id,f.site_id,f.ac_id,f.address_id,f.source_id,f.generation_id,
+                          f.observed_at_ns,f.evidence,f.resources_json,c.raw_receipt_sha256,c.raw_file_id,
+                          c.receipt_file_id,c.raw_locator,c.fact_count,c.outcome,c.operation,c.device_id,
+                          c.address_id,c.source_id,c.generation_id,c.observed_at_ns
+                   FROM fit_ap_resource_facts AS f JOIN collection_history_index AS c ON c.task_id=f.task_id
+                   WHERE f.site_id=? AND f.ac_id=? AND f.address_id=?
+                     AND f.observed_at_ns>=? AND f.observed_at_ns<? """ + cursor_clause +
+                """ AND c.operation='AC_FIT_AP_RESOURCES' AND c.outcome='OBSERVED'
+                    AND c.device_id=f.ac_id AND c.address_id=f.address_id AND c.source_id=f.source_id
+                    AND c.generation_id=f.generation_id AND c.observed_at_ns=f.observed_at_ns
+                    AND c.raw_receipt_sha256 IS NOT NULL AND c.raw_file_id IS NOT NULL
+                    AND c.receipt_file_id IS NOT NULL AND c.raw_locator IS NOT NULL
+                   ORDER BY f.observed_at_ns,f.task_id LIMIT ?""", (*scope, *cursor_values, limit + 1),
+            ).fetchall()
+            has_more = len(raw_rows) > limit
+            selected = raw_rows[:limit]
+            predecessor = None
+            if selected:
+                first = selected[0]
+                prior = db.execute(
+                    """SELECT f.task_id,f.session_id,f.site_id,f.ac_id,f.address_id,f.source_id,f.generation_id,
+                              f.observed_at_ns,f.evidence,f.resources_json,c.raw_receipt_sha256,c.raw_file_id,
+                              c.receipt_file_id,c.raw_locator,c.fact_count,c.outcome,c.operation,c.device_id,
+                              c.address_id,c.source_id,c.generation_id,c.observed_at_ns
+                       FROM fit_ap_resource_facts AS f JOIN collection_history_index AS c ON c.task_id=f.task_id
+                       WHERE f.site_id=? AND f.ac_id=? AND f.address_id=?
+                         AND (f.observed_at_ns<? OR (f.observed_at_ns=? AND f.task_id<?))
+                         AND c.operation='AC_FIT_AP_RESOURCES' AND c.outcome='OBSERVED'
+                         AND c.device_id=f.ac_id AND c.address_id=f.address_id AND c.source_id=f.source_id
+                         AND c.generation_id=f.generation_id AND c.observed_at_ns=f.observed_at_ns
+                         AND c.raw_receipt_sha256 IS NOT NULL AND c.raw_file_id IS NOT NULL
+                         AND c.receipt_file_id IS NOT NULL AND c.raw_locator IS NOT NULL
+                       ORDER BY f.observed_at_ns DESC,f.task_id DESC LIMIT 1""",
+                    (site.site_id, ac_id, address_id, first[7], first[7], first[0]),
+                ).fetchone()
+                if prior is not None:
+                    predecessor = _event_snapshot(prior)
+            snapshots = [_event_snapshot(row) for row in selected]
+    if not site.active():
+        raise PermissionError("AC resource History lease ended during query")
+    return predecessor, snapshots, has_more
+
+
+def _event_snapshot(row: tuple) -> dict:
+    if (len(row) != 22 or row[14] is None or row[15:17] != ("OBSERVED", "AC_FIT_AP_RESOURCES")
+            or row[17:22] != (row[3], row[4], row[5], row[6], row[7])
+            or any(type(value) is not int or value <= 0 for value in row[:8])
+            or type(row[8]) is not str or _HEX64.fullmatch(row[8]) is None
+            or type(row[9]) is not str or type(row[10]) is not str or _HEX64.fullmatch(row[10]) is None
+            or type(row[11]) is not str or re.fullmatch(r"[a-f0-9]{32}", row[11]) is None
+            or type(row[12]) is not str or re.fullmatch(r"[a-f0-9]{32}", row[12]) is None
+            or type(row[13]) is not str or not row[13]):
+        raise ValueError("AC resource Fact and committed Raw receipt differ")
+    try:
+        resources = json.loads(row[9])
+    except json.JSONDecodeError:
+        raise ValueError("AC resource History JSON is invalid") from None
+    if type(resources) is not list or len(resources) != row[14] or any(type(item) is not dict for item in resources):
+        raise ValueError("AC resource History Fact is not a complete committed snapshot")
+    return {
+        "task_id": row[0], "session_id": row[1], "site_id": row[2], "ac_id": row[3],
+        "address_id": row[4], "source_id": row[5], "generation_id": row[6],
+        "observed_at_ns": row[7], "evidence": row[8], "resources": resources,
+        "raw_receipt_sha256": row[10], "raw_file_id": row[11],
+        "receipt_file_id": row[12], "raw_locator": row[13],
+    }

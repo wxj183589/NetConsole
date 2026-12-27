@@ -1,0 +1,132 @@
+"""Project explicitly reported AC FIT-AP states across committed snapshots.
+
+Snapshots are observations, not event logs. A missing AP never means offline,
+and only a unique AC-scoped integer APID can carry state across observations.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable
+
+from netconsole.core.ap_identity.normalizers import normalize_mac_key
+from netconsole.core.v2_integer_identity import encode_id, require_id
+from netconsole.parsers.h3c.ac.state_mapper import classify_fit_ap_state
+
+_APID = re.compile(r"[0-9]{1,18}")
+_SHA256 = re.compile(r"[a-f0-9]{64}")
+
+
+def _apid(value: object) -> int | None:
+    if type(value) is int:
+        return value if 1 <= value <= (1 << 63) - 1 else None
+    if type(value) is str and _APID.fullmatch(value.strip()):
+        parsed = int(value.strip())
+        return parsed if 1 <= parsed <= (1 << 63) - 1 else None
+    return None
+
+
+def _snapshot(row: object) -> dict:
+    if type(row) is not dict:
+        raise ValueError("AC resource snapshot must be an object")
+    required_ids = ("task_id", "session_id", "ac_id", "address_id", "source_id", "generation_id", "observed_at_ns")
+    result = {key: require_id(row[key]) for key in required_ids}
+    result["evidence"] = row.get("evidence")
+    result["raw_receipt_sha256"] = row.get("raw_receipt_sha256")
+    result["resources"] = row.get("resources")
+    if (_SHA256.fullmatch(result["evidence"] or "") is None
+            or _SHA256.fullmatch(result["raw_receipt_sha256"] or "") is None
+            or type(result["resources"]) is not list
+            or any(type(item) is not dict for item in result["resources"])):
+        raise ValueError("AC resource snapshot lacks complete Raw-bound Facts")
+    return result
+
+
+def _index_snapshot(snapshot: dict) -> tuple[dict[int, dict], list[dict]]:
+    by_apid: dict[int, dict] = {}
+    counts: dict[int, int] = {}
+    unresolved = []
+    for row_number, item in enumerate(snapshot["resources"]):
+        apid = _apid(item.get("apid", item.get("ap_id")))
+        if apid is None:
+            unresolved.append({"task_id": encode_id(snapshot["task_id"]),
+                               "row_number": row_number, "reason": "APID_MISSING_OR_INVALID"})
+            continue
+        counts[apid] = counts.get(apid, 0) + 1
+        by_apid[apid] = item
+    duplicates = {apid for apid, count in counts.items() if count != 1}
+    for apid in duplicates:
+        by_apid.pop(apid, None)
+        unresolved.append({"task_id": encode_id(snapshot["task_id"]),
+                           "apid": encode_id(apid), "reason": "APID_DUPLICATE_IN_SNAPSHOT"})
+    return by_apid, unresolved
+
+
+def _state(item: dict) -> str:
+    values = [item.get(key) for key in ("state_raw", "state") if type(item.get(key)) is str and item.get(key).strip()]
+    return classify_fit_ap_state(*values)
+
+
+def project_fit_ap_snapshot_events(snapshots: Iterable[dict]) -> dict:
+    """Return state changes only when two complete same-lineage snapshots agree.
+
+    Each input row must already be selected from the exact AC FIT-AP Facts and
+    its matching OBSERVED collection-history entry. Both the raw payload digest
+    and receipt digest are copied into each transition for later evidence lookup.
+    """
+    ordered = [_snapshot(row) for row in snapshots]
+    ordered.sort(key=lambda row: (row["observed_at_ns"], row["task_id"]))
+    events: list[dict] = []
+    unresolved: list[dict] = []
+    prior_by_apid: dict[int, tuple[dict, dict]] = {}
+    prior_lineage: tuple[int, int, int, int] | None = None
+    prior_snapshot: dict | None = None
+    for current in ordered:
+        lineage = (current["ac_id"], current["address_id"], current["source_id"], current["generation_id"])
+        current_by_apid, row_unresolved = _index_snapshot(current)
+        unresolved.extend(row_unresolved)
+        if prior_lineage is not None and lineage != prior_lineage:
+            unresolved.append({"task_id": encode_id(current["task_id"]),
+                               "reason": "SOURCE_GENERATION_OR_TARGET_CHANGED"})
+            prior_by_apid = {}
+        elif prior_snapshot is not None:
+            for apid, item in current_by_apid.items():
+                previous = prior_by_apid.get(apid)
+                if previous is None:
+                    continue
+                old_snapshot, old_item = previous
+                old_mac_value = old_item.get("ap_mac")
+                new_mac_value = item.get("ap_mac")
+                old_mac = normalize_mac_key(old_mac_value) if type(old_mac_value) is str and old_mac_value.strip() else None
+                new_mac = normalize_mac_key(new_mac_value) if type(new_mac_value) is str and new_mac_value.strip() else None
+                if ((old_mac_value and old_mac is None) or (new_mac_value and new_mac is None)
+                        or (old_mac is not None and new_mac is not None and old_mac != new_mac)):
+                    unresolved.append({"task_id": encode_id(current["task_id"]),
+                                       "apid": encode_id(apid), "reason": "AP_MAC_CONFLICT"})
+                    continue
+                before, after = _state(old_item), _state(item)
+                if before == "unknown" or after == "unknown" or before == after:
+                    continue
+                events.append({
+                    "event_kind": "AP_ONLINE" if after == "online" else "AP_OFFLINE",
+                    "ac_id": encode_id(current["ac_id"]),
+                    "address_id": encode_id(current["address_id"]),
+                    "source_id": encode_id(current["source_id"]),
+                    "generation_id": encode_id(current["generation_id"]),
+                    "apid": encode_id(apid),
+                    "ap_mac": new_mac or old_mac,
+                    "ap_name": item.get("ap_name"),
+                    "previous_state": before,
+                    "state": after,
+                    "observed_at_ns": str(current["observed_at_ns"]),
+                    "previous_task_id": encode_id(old_snapshot["task_id"]),
+                    "task_id": encode_id(current["task_id"]),
+                    "previous_raw_sha256": old_snapshot["evidence"],
+                    "raw_sha256": current["evidence"],
+                    "previous_raw_receipt_sha256": old_snapshot["raw_receipt_sha256"],
+                    "raw_receipt_sha256": current["raw_receipt_sha256"],
+                })
+        prior_by_apid = {apid: (current, item) for apid, item in current_by_apid.items()}
+        prior_lineage = lineage
+        prior_snapshot = current
+    return {"events": events, "unresolved": unresolved}
