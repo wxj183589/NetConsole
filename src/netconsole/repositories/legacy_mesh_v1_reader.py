@@ -401,21 +401,31 @@ class LegacyMeshV1Reader:
             ).fetchone()
             if session is None:
                 return LegacyMeshPage([], 0, page, page_size)
-            clauses = ["radio = ?", "event_time >= ?", "event_time <= ?"]
+            clauses = [
+                "event.radio = ?",
+                "event.event_time >= ?",
+                "event.event_time <= ?",
+                "event.source_file_id IS NOT NULL",
+                "EXISTS (SELECT 1 FROM mesh_links AS link "
+                "WHERE link.session_id = ? "
+                "AND link.source_file_id = event.source_file_id)",
+            ]
             params: list[object] = [
                 session[0],
                 start_time or str(session[1] or ""),
                 end_time or str(session[2] or "9999-12-31T23:59:59"),
+                str(session_id),
             ]
             where = " AND ".join(clauses)
             total = int(
                 connection.execute(
-                    f"SELECT COUNT(*) FROM mesh_events WHERE {where}", params
+                    f"SELECT COUNT(*) FROM mesh_events AS event WHERE {where}", params
                 ).fetchone()[0]
             )
             rows = connection.execute(
-                f"SELECT {', '.join(_EVENT_COLUMNS)} FROM mesh_events WHERE {where} "
-                "ORDER BY event_time ASC, id ASC LIMIT ? OFFSET ?",
+                f"SELECT {', '.join(f'event.{column}' for column in _EVENT_COLUMNS)} "
+                f"FROM mesh_events AS event WHERE {where} "
+                "ORDER BY event.event_time ASC, event.id ASC LIMIT ? OFFSET ?",
                 (*params, page_size, (page - 1) * page_size),
             ).fetchall()
         return LegacyMeshPage(
