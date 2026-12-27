@@ -1406,6 +1406,35 @@ def read_collection_raw_evidence(site: _ReadOnlySite, task_id: int) -> tuple[Col
     }[item.operation]
     if not isinstance(metadata, dict) or metadata.get("kind") != expected_kind or metadata.get("raw_sha256") != sha256(payload).hexdigest():
         raise ValueError("collection History Raw payload differs from its receipt")
+    if item.operation == "AC_FIT_AP_RESOURCES" and not item.raw_locator.startswith("machine-transfer/"):
+        capture = metadata.get("capture")
+        expected_capture = {
+            "site_id": item.site_id,
+            "source_id": item.source_id,
+            "generation_id": item.generation_id,
+            "ac_id": item.device_id,
+            "address_id": item.address_id,
+            "role": item.role,
+        }
+        if (
+            type(metadata.get("schema")) is not int
+            or metadata["schema"] != 1
+            or type(metadata.get("session_id")) is not int
+            or metadata["session_id"] != item.session_id
+            or type(metadata.get("observed_at_ns")) is not int
+            or metadata["observed_at_ns"] != item.observed_at_ns
+            or type(metadata.get("size")) is not int
+            or metadata["size"] != len(payload)
+            or item.raw_locator != f"ac_fit_ap_resources/session-{item.session_id}/1.raw"
+            or type(capture) is not dict
+            or any(
+                type(capture.get(field)) is not int or capture[field] != value
+                for field, value in expected_capture.items() if field != "role"
+            )
+            or type(capture.get("role")) is not str
+            or capture["role"] != item.role
+        ):
+            raise ValueError("native AC resource Raw receipt differs from its committed collection binding")
     return item, payload, receipt
 
 
