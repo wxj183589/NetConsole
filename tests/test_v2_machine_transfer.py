@@ -3207,6 +3207,30 @@ def test_opaque_v2_resource_raw_is_not_reprojection_evidence():
         _verify_native_base_return_projection(fact,b'{"kind":"switch-port-inventory"}',site_id=8,source_id=1,generation_id=1)
 
 
+def test_old_ac_resource_raw_keeps_exact_pre_connection_record_fact_shape():
+    from netconsole.application.rail_transit.v2_machine_transfer import _verify_native_base_return_projection
+    from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import _raw_payload, _resource_rows
+
+    outputs = {
+        "display wlan ap all": "Total number of APs: 1\nAP name APID State Model Serial ID Group name Online time\nAP-01 1 R/M WA6624X SN-01 default 1:00:00\n",
+        "display wlan ap all address": "AP name IP address MAC address\nAP-01 192.0.2.41 0011-2233-4455\n",
+        "display wlan ap all radio": "AP name RID State Channel BW Usage TxPower Clients\nAP-01 1 Up 149 40 27 17 0\n",
+    }
+    payload = _raw_payload(outputs)
+    items = list(_resource_rows(outputs, 4, 1_798_120_000_000_000_000))
+    assert "connection_record_status" not in items[0]
+    fact = {
+        "operation": "AC_FIT_AP_RESOURCES",
+        "device_local_id": 4,
+        "observed_at_ns": 1_798_120_000_000_000_000,
+        "items": items,
+    }
+
+    assert _verify_native_base_return_projection(
+        fact, payload, site_id=8, source_id=2, generation_id=3, required=True,
+    )
+
+
 @pytest.mark.parametrize("stage",["normal","before_raw","after_facts","shared_address","normal_zte",
     "tamper_current","tamper_facts","tamper_raw","tamper_receipt","tamper_ledger",
     "tamper_history_source","tamper_current_source","tamper_task_outcome"])
