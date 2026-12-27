@@ -108,19 +108,18 @@ class CatalogAcFitApParentChildAdapter:
                 expected_identity=expected_identity, require_terminal=False,
             )
             if getattr(result, "outcome", None) in _TERMINAL_OUTCOMES:
-                self._forget_terminal(task_id, session_id, preserve_identity=False)
+                self._forget_terminal(task_id, session_id)
         return result
 
     @staticmethod
     def _identity(prepared: PreparedAcFitApChild) -> tuple[int, int, int, int, str]:
         return (prepared.source_id, prepared.generation_id, prepared.device_id, prepared.address_id, prepared.role)
 
-    def _forget_terminal(self, task_id: int, session_id: int, *, preserve_identity=True) -> None:
-        """Release strong owner references after exact terminal evidence is verified."""
+    def _forget_terminal(self, task_id: int, session_id: int) -> None:
+        """Release owner and identity references after exact terminal evidence is verified."""
         with self._lock:
             self._prepared.pop((task_id, session_id), None)
-            if not preserve_identity:
-                self._identities.pop((task_id, session_id), None)
+            self._identities.pop((task_id, session_id), None)
 
     @staticmethod
     def _verify_evidence(evidence, task_id, session_id, operation, *, expected_identity, require_terminal):
