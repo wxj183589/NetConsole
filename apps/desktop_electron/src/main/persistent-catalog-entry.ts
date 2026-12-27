@@ -1721,6 +1721,7 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     ipcMain.removeHandler(channel)
     ipcMain.removeHandler(nativeCollectionChannel)
     ipcMain.removeHandler(opticalBatchChannel)
+    ipcMain.removeHandler(acResourceBatchChannel)
     activeSwitchBatch?.controller.abort()
     ipcMain.removeHandler('netconsole:v2-catalog:device-diagnostic-batch')
     ipcMain.removeHandler(switchBatchChannel)
