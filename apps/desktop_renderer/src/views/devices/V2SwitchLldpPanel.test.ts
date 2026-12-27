@@ -97,6 +97,25 @@ it('restores the prior port snapshot from verified History Facts after panel rem
   wrapper.unmount()
 })
 
+it('keeps a verified Current snapshot when optional History comparison is unavailable', async () => {
+  const current = {
+    ...absent, status: 'observed' as const, observed_at_ns: '200', evidence: 'b'.repeat(64),
+    items: [{ interface_name: 'GE1/0/1', link_status: 'UP' }],
+  }
+  mocks.getSwitchPortInventory.mockResolvedValue(current)
+  mocks.getV2CollectionHistory.mockRejectedValue(new Error('history unavailable'))
+
+  const wrapper = mount(Panel, { props })
+  await wrapper.get('select').setValue('12')
+  await flushPromises()
+
+  expect(wrapper.text()).toContain('当前端口 Current 已读取')
+  expect(wrapper.text()).toContain('GE1/0/1')
+  expect(wrapper.text()).toContain('history unavailable')
+  expect(wrapper.find('[aria-label="SWITCH_PORT_INVENTORY 当前端口"]').exists()).toBe(true)
+  wrapper.unmount()
+})
+
 it('distinguishes absent, observed zero with exact time, and unavailable', async () => {
   mocks.getSwitchLldpPage.mockResolvedValueOnce(absent)
     .mockResolvedValueOnce(observed).mockRejectedValueOnce(new Error('unavailable'))
