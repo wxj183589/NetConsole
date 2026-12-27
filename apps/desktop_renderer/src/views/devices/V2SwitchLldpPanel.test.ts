@@ -214,6 +214,31 @@ it('uses the exact cursor and aborts on device scope change', async () => {
   wrapper.unmount()
 })
 
+it('preserves the verified LLDP page when a continuation request fails', async () => {
+  const cursor = 'd'.repeat(64) + ':1'
+  mocks.getSwitchLldpPage.mockResolvedValueOnce({
+    ...observed, items: [{ local_interface: 'GE1/0/3', neighbor_sysname: 'verified first-page peer' }], next_cursor: cursor,
+  }).mockRejectedValueOnce(new Error('continuation unavailable')).mockResolvedValueOnce({
+    ...observed, items: [{ local_interface: 'GE1/0/4', neighbor_sysname: 'verified second-page peer' }], next_cursor: null,
+  })
+  const wrapper = mount(Panel, { props })
+  await wrapper.get('select').setValue('12')
+  await flushPromises()
+
+  await wrapper.get('[data-testid="switch-lldp-next-page"]').trigger('click')
+  await flushPromises()
+
+  expect(mocks.getSwitchLldpPage).toHaveBeenCalledTimes(2)
+  expect(wrapper.text()).toContain('verified first-page peer')
+  expect(wrapper.text()).toContain(observed.evidence)
+  expect(wrapper.find('[role=alert]').exists()).toBe(true)
+  await wrapper.get('[data-testid="switch-lldp-next-page"]').trigger('click')
+  await flushPromises()
+  expect(wrapper.text()).toContain('verified second-page peer')
+  expect(wrapper.text()).not.toContain('verified first-page peer')
+  wrapper.unmount()
+})
+
 it('isolates same-site management-address changes from late LLDP and port pages', async () => {
   let resolveLldp!: (page: SwitchLldpPage) => void
   let resolvePorts!: (page: unknown) => void

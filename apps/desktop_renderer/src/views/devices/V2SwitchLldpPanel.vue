@@ -29,6 +29,7 @@ const props = defineProps<{
 const addressId = ref('')
 const page = ref<SwitchLldpPage>()
 const state = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
+const continuationFailed = ref(false)
 const collectionAvailable = ref(false)
 const availabilityState = ref<'idle' | 'checking' | 'ready' | 'unavailable'>('idle')
 const collecting = ref(false)
@@ -123,6 +124,7 @@ function reset() {
   portCompared.value = false
   portChanges.value = []
   page.value = undefined
+  continuationFailed.value = false
   state.value = 'idle'
 }
 
@@ -445,7 +447,8 @@ async function load(cursor?: string) {
   const current = new AbortController()
   request = current
   state.value = 'loading'
-  page.value = undefined
+  continuationFailed.value = false
+  if (cursor === undefined) page.value = undefined
   collectionAvailable.value = false
   availabilityState.value = 'checking'
   const scope = currentScope()
@@ -480,7 +483,12 @@ async function load(cursor?: string) {
     }
   } catch {
     if (request === current && !current.signal.aborted) {
-      state.value = 'error'
+      if (cursor !== undefined && page.value?.status === 'observed') {
+        state.value = 'ready'
+        continuationFailed.value = true
+      } else {
+        state.value = 'error'
+      }
       if (lldpReadback.value) lldpReadback.value.state = 'unavailable'
     }
   }
@@ -662,6 +670,7 @@ onUnmounted(reset)
       <button type="button" :disabled="collecting" @click="load()">刷新</button>
     </template>
     <template v-else-if="page?.status === 'observed'">
+      <p v-if="continuationFailed" role="alert">下一页读取失败，已保留当前已验证页面。可重试下一页或返回首页。</p>
       <p>观测时间 (Unix ns)：{{ page.observed_at_ns }}</p>
       <p>原始证据摘要：{{ page.evidence }}</p>
       <p v-if="!page.items.length" role="status">已验证：0 个邻居。</p>
@@ -674,7 +683,7 @@ onUnmounted(reset)
         </li>
       </ul>
       <button type="button" :disabled="collecting" @click="load()">返回首页</button>
-      <button v-if="page.next_cursor !== null" type="button" :disabled="collecting" @click="load(page.next_cursor)">下一页</button>
+      <button v-if="page.next_cursor !== null" data-testid="switch-lldp-next-page" type="button" :disabled="collecting" @click="load(page.next_cursor)">下一页</button>
     </template>
     </template>
     <section v-if="addressId" aria-label="SWITCH_PORT_INVENTORY 当前端口">
