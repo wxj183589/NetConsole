@@ -5,6 +5,7 @@ import type { InventoryDetail } from '../../api/v2DeviceInventory'
 import { canRequestV2NativeCollection, requestV2DeviceDiagnosticBatch, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import { getRuntimeConfig } from '../../platform/runtime'
 import { identity } from './deviceInventoryIdentity'
+import { getDeviceSoftwareVersionCurrent, type DeviceSoftwareVersionCurrent } from '../../api/v2DeviceSoftwareVersion'
 import type { V2DeviceDiagnosticBatchItem } from '../../../../desktop_electron/src/shared/bridge'
 
 const props = defineProps<{ siteId: string; launchId: string; detail: InventoryDetail }>()
@@ -15,6 +16,9 @@ const batchItems = ref<readonly V2DeviceDiagnosticBatchItem[]>([])
 const batchStatus = ref<'completed' | 'partial' | 'failed' | 'cancelled' | 'unconfirmed' | ''>('')
 const batchGeneration = ref(0)
 const state = ref<'idle' | 'running' | 'raw_only' | 'failed' | 'cancelled' | 'unconfirmed'>('idle')
+const softwareVersion = ref<DeviceSoftwareVersionCurrent | null>(null)
+const softwareVersionError = ref(false)
+let softwareVersionGeneration = 0
 const historyGeneration = ref(0)
 const addresses = computed(() => props.detail.addresses.items.filter(row => row.role === 'PRIMARY' || row.role === 'BACKUP'))
 const deviceId = computed(() => identity(props.detail.device.device_id))
@@ -52,6 +56,9 @@ watch(() => [props.siteId, props.launchId, deviceId.value, props.detail.device.k
   batchGeneration.value++
   state.value = 'idle'
   historyGeneration.value++
+  softwareVersionGeneration++
+  softwareVersion.value = null
+  softwareVersionError.value = false
 }, { flush: 'sync' })
 watch(() => addresses.value.map(row => [identity(row.address_id), row.role, row.address]), (current, previous) => {
   batchGeneration.value++
@@ -61,10 +68,41 @@ watch(() => addresses.value.map(row => [identity(row.address_id), row.role, row.
     selectedAddressId.value = ''
     state.value = 'idle'
     historyGeneration.value++
+    softwareVersionGeneration++
+    softwareVersion.value = null
+    softwareVersionError.value = false
   }
   selectedBatchAddressIds.value = selectedBatchAddressIds.value.filter(id => current.some(row => row[0] === id))
   batchItems.value = batchItems.value.filter(item => current.some(row => row[0] === item.address_id))
 }, { flush: 'sync' })
+watch(selectedAddressId, () => { void loadSoftwareVersion() }, { flush: 'sync' })
+
+async function loadSoftwareVersion(): Promise<void> {
+  const selected = selectedAddressId.value
+  const generation = ++softwareVersionGeneration
+  softwareVersion.value = null
+  softwareVersionError.value = false
+  if (!selected || !supportedDevice.value || !approvedTargetScope()) return
+  try {
+    const current = await getDeviceSoftwareVersionCurrent(props.siteId, props.launchId, deviceId.value, selected)
+    if (generation === softwareVersionGeneration && selectedAddressId.value === selected) softwareVersion.value = current
+  } catch {
+    if (generation === softwareVersionGeneration && selectedAddressId.value === selected) softwareVersionError.value = true
+  }
+}
+
+function approvedTargetScope(): boolean {
+  const runtime = getRuntimeConfig()
+  return runtime.hostType === 'electron' && runtime.integerPersistentReadOnly?.siteId === props.siteId
+    && runtime.integerPersistentReadOnly.launchId === props.launchId
+    && identity(props.detail.site_id) === props.siteId && props.detail.launch_id === props.launchId
+}
+
+function formatObservedAt(value: string | null): string {
+  if (!value || !/^[1-9][0-9]{0,18}$/.test(value)) return '—'
+  const timestamp = Number(BigInt(value) / 1_000_000n)
+  return Number.isFinite(timestamp) ? new Date(timestamp).toLocaleString() : '—'
+}
 
 function toggleBatchAddress(addressId: string, checked: boolean): void {
   if (batchRunning.value) return
@@ -82,7 +120,9 @@ async function collect(): Promise<void> {
   try {
     const result = await requestV2NativeCollection({ operation: 'device-diagnostic', deviceId: deviceId.value, addressId: selected })
     if (selectedAddressId.value !== selected || identity(props.detail.device.device_id) !== deviceId.value) return
-    state.value = result.status === 'raw_only' ? 'raw_only' : result.status === 'failed' ? 'failed' : result.status === 'cancelled' ? 'cancelled' : 'unconfirmed'
+    state.value = result.status === 'raw_only' ? 'raw_only' : result.status === 'observed' ? 'idle'
+      : result.status === 'failed' ? 'failed' : result.status === 'cancelled' ? 'cancelled' : 'unconfirmed'
+    await loadSoftwareVersion()
     historyGeneration.value++
   } catch {
     if (selectedAddressId.value === selected) state.value = 'unconfirmed'
@@ -120,6 +160,10 @@ async function collectBatch(): Promise<void> {
         {{ address.role === 'PRIMARY' ? '主' : '备' }} · {{ address.address }}
       </button>
     </div>
+    <p v-if="selectedAddress" class="device-software-version" aria-live="polite">
+      软件版本 · {{ softwareVersion?.status === 'observed' ? softwareVersion.software_version : softwareVersionError ? '读取失败' : '尚无已核验版本' }}
+      <span v-if="softwareVersion?.status === 'observed'"> · {{ formatObservedAt(softwareVersion.observed_at_ns) }}</span>
+    </p>
     <fieldset v-if="addresses.length" class="device-diagnostic-batch" :disabled="batchRunning || state === 'running'">
       <legend>批量诊断目标</legend>
       <label v-for="address in addresses" :key="identity(address.address_id)">

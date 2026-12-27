@@ -346,6 +346,34 @@ _CONFIG_SNAPSHOT_FACTS_DDL = """CREATE TABLE config_snapshot_facts (
     body_lines INTEGER NOT NULL CHECK(body_lines > 0),
     PRIMARY KEY(task_id,config_type)
 ) STRICT, WITHOUT ROWID"""
+_DEVICE_SOFTWARE_VERSION_CURRENT_DDL = """CREATE TABLE device_software_version_current (
+    device_id INTEGER NOT NULL CHECK(device_id > 0),
+    address_id INTEGER NOT NULL CHECK(address_id > 0),
+    source_id INTEGER NOT NULL CHECK(source_id > 0),
+    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
+    role TEXT NOT NULL CHECK(role IN ('PRIMARY','BACKUP')),
+    observed_at_ns INTEGER NOT NULL CHECK(observed_at_ns > 0),
+    evidence TEXT NOT NULL CHECK(length(evidence) = 64),
+    software_version TEXT NOT NULL CHECK(length(software_version) BETWEEN 1 AND 512),
+    software_major TEXT CHECK(software_major IS NULL OR length(software_major) BETWEEN 1 AND 32),
+    software_release TEXT CHECK(software_release IS NULL OR length(software_release) BETWEEN 1 AND 64),
+    PRIMARY KEY(device_id,address_id)
+) STRICT, WITHOUT ROWID"""
+_DEVICE_SOFTWARE_VERSION_FACTS_DDL = """CREATE TABLE device_software_version_facts (
+    task_id INTEGER PRIMARY KEY CHECK(task_id > 0),
+    session_id INTEGER NOT NULL UNIQUE CHECK(session_id > 0),
+    site_id INTEGER NOT NULL CHECK(site_id > 0),
+    device_id INTEGER NOT NULL CHECK(device_id > 0),
+    address_id INTEGER NOT NULL CHECK(address_id > 0),
+    source_id INTEGER NOT NULL CHECK(source_id > 0),
+    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
+    role TEXT NOT NULL CHECK(role IN ('PRIMARY','BACKUP')),
+    observed_at_ns INTEGER NOT NULL CHECK(observed_at_ns > 0),
+    evidence TEXT NOT NULL CHECK(length(evidence) = 64),
+    software_version TEXT NOT NULL CHECK(length(software_version) BETWEEN 1 AND 512),
+    software_major TEXT CHECK(software_major IS NULL OR length(software_major) BETWEEN 1 AND 32),
+    software_release TEXT CHECK(software_release IS NULL OR length(software_release) BETWEEN 1 AND 64)
+) STRICT"""
 _COLLECTION_HISTORY_LOOKUP_DDL = (
     "CREATE INDEX collection_history_target_time ON collection_history_index("
     "operation,device_id,address_id,observed_at_ns,task_id)"

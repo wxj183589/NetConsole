@@ -89,7 +89,8 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
     if (type(site) is not _ReadOnlySite or not site.active() or site.runtime_shared
             or not {"tasks", "history"} <= set(site.domains) or not callable(recheck_stopped)):
         raise PermissionError("stopped configuration schema maintenance required")
-    paths = [site.directory / (domain + ".sqlite3") for domain in ("tasks", "history")]
+    domains = ("tasks", "history", "dynamic") if device_diagnostic else ("tasks", "history")
+    paths = [site.directory / (domain + ".sqlite3") for domain in domains]
     copies = [backup_root / path.name for path in paths]
     for path, copy in zip(paths, copies):
         _no_live_journals(path)
@@ -105,7 +106,12 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("ATTACH DATABASE ? AS history_db", (paths[1].as_uri() + "?mode=rw",))
-        for schema, domain in (("main", "tasks"), ("history_db", "history")):
+        if device_diagnostic:
+            db.execute("ATTACH DATABASE ? AS dynamic_db", (paths[2].as_uri() + "?mode=rw",))
+        schemas = (("main", "tasks"), ("history_db", "history"))
+        if device_diagnostic:
+            schemas += (("dynamic_db", "dynamic"),)
+        for schema, domain in schemas:
             db.execute(f"PRAGMA {schema}.synchronous=FULL")
             if (db.execute(f"PRAGMA {schema}.journal_mode").fetchone() != ("delete",)
                     or db.execute(f"SELECT site_id,domain,version FROM {schema}.site_meta LIMIT 2").fetchall()
@@ -116,7 +122,8 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
             for path, copy in zip(paths, copies):
                 if _digest(path) != _digest(copy):
                     raise ValueError("source changed after backup")
-            for schema in ("main", "history_db"):
+            integrity_schemas = ("main", "history_db", "dynamic_db") if device_diagnostic else ("main", "history_db")
+            for schema in integrity_schemas:
                 _integrity(db, schema)
             # The switch-history capability extends the verified configuration
             # collector contract or the immediately preceding native contract.
@@ -144,14 +151,21 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
                     prior_admission, prior_history = f._PRE_CONFIG_ADMISSION_DDL, f._PRE_CONFIG_HISTORY_DDL
                     new_admission, new_history = f._DEVICE_DIAGNOSTIC_ADMISSION_DDL, f._DEVICE_DIAGNOSTIC_HISTORY_INDEX_DDL
                 else:
+                    diagnostic_variant = next((index for index, ddl in enumerate(f._DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS)
+                                               if _norm(ddl) == prior_admission_sql), None)
                     variant = next((index for index, ddl in enumerate(f._COLLECTION_ADMISSION_VARIANTS)
                                     if _norm(ddl) == prior_admission_sql), None)
-                    if variant is None:
+                    if diagnostic_variant is not None:
+                        prior_admission = f._DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS[diagnostic_variant]
+                        prior_history = f._DEVICE_DIAGNOSTIC_HISTORY_VARIANTS[diagnostic_variant]
+                        new_admission, new_history = prior_admission, prior_history
+                    elif variant is None:
                         raise ValueError("device diagnostic requires an exact supported stopped collection schema")
-                    prior_admission = f._COLLECTION_ADMISSION_VARIANTS[variant]
-                    prior_history = f._COLLECTION_HISTORY_VARIANTS[variant]
-                    new_admission = f._DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS[variant]
-                    new_history = f._DEVICE_DIAGNOSTIC_HISTORY_VARIANTS[variant]
+                    else:
+                        prior_admission = f._COLLECTION_ADMISSION_VARIANTS[variant]
+                        prior_history = f._COLLECTION_HISTORY_VARIANTS[variant]
+                        new_admission = f._DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS[variant]
+                        new_history = f._DEVICE_DIAGNOSTIC_HISTORY_VARIANTS[variant]
             elif channel_busy:
                 prior_admission, prior_history, new_admission, new_history = channel_busy_prior
             else:
@@ -169,8 +183,11 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
                 f._verify_exact_table(db,"config_snapshot_facts",f._CONFIG_SNAPSHOT_FACTS_DDL,
                                       "existing configuration Facts",schema="history_db")
             if device_diagnostic and not preconfig:
-                variant = next(index for index, ddl in enumerate(f._COLLECTION_ADMISSION_VARIANTS)
-                               if _norm(ddl) == prior_admission_sql)
+                variant = next((index for index, ddl in enumerate(f._COLLECTION_ADMISSION_VARIANTS)
+                                if _norm(ddl) == prior_admission_sql), None)
+                if variant is None:
+                    variant = next(index for index, ddl in enumerate(f._DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS)
+                                   if _norm(ddl) == prior_admission_sql)
                 if variant in {2, 3, 5, 7}:
                     f._verify_exact_table(db, "mr_mesh_switch_history_facts", f._MR_SWITCH_HISTORY_FACTS_DDL,
                                           "existing MR switch-history Facts", schema="history_db")
@@ -193,7 +210,15 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
             if channel_busy:
                 db.execute(f._MR_CHANNEL_BUSY_FACTS_DDL.replace("CREATE TABLE ", "CREATE TABLE history_db.", 1))
                 db.execute(f._MR_CHANNEL_BUSY_RANGE_DDL.replace("CREATE INDEX ", "CREATE INDEX history_db.", 1))
-            for schema in ("main", "history_db"):
+            if device_diagnostic:
+                for schema, table, ddl in (("history_db", "device_software_version_facts", f._DEVICE_SOFTWARE_VERSION_FACTS_DDL),
+                                           ("dynamic_db", "device_software_version_current", f._DEVICE_SOFTWARE_VERSION_CURRENT_DDL)):
+                    existing = db.execute(f"SELECT sql FROM {schema}.sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone()
+                    if existing is None:
+                        db.execute(ddl.replace("CREATE TABLE ", f"CREATE TABLE {schema}.", 1))
+                    elif existing != (ddl,):
+                        raise ValueError("device software version schema is partially upgraded")
+            for schema in integrity_schemas:
                 _integrity(db, schema)
             if not site.active() or recheck_stopped() is not True:
                 raise PermissionError("stopped maintenance pin changed before commit")
@@ -202,15 +227,22 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
             if db.in_transaction:
                 db.execute("ROLLBACK")
             raise
-    for path, domain in zip(paths, ("tasks", "history")):
+    for path, domain in zip(paths, domains):
         _no_live_journals(path)
         with closing(site._open(domain)) as db:
             _integrity(db, "main")
-            table, ddl = (("collection_admissions", new_admission) if domain == "tasks"
-                          else ("collection_history_index", new_history))
-            f._verify_exact_table(db, table, ddl, "cold configuration collector")
+            if domain == "tasks":
+                f._verify_exact_table(db, "collection_admissions", new_admission, "cold configuration collector")
+            elif domain == "history":
+                f._verify_exact_table(db, "collection_history_index", new_history, "cold configuration collector")
             if domain == "history":
                 f._verify_exact_table(db, "config_snapshot_facts", f._CONFIG_SNAPSHOT_FACTS_DDL, "configuration Facts")
+                if device_diagnostic:
+                    f._verify_exact_table(db, "device_software_version_facts", f._DEVICE_SOFTWARE_VERSION_FACTS_DDL,
+                                          "device software version History Facts")
+            if domain == "dynamic":
+                f._verify_exact_table(db, "device_software_version_current", f._DEVICE_SOFTWARE_VERSION_CURRENT_DDL,
+                                      "device software version Dynamic Current")
     if switch:
         require_mr_switch_history_schema(site)
     if quick_ping:
@@ -341,3 +373,7 @@ def require_device_diagnostic_schema(site):
                 row = db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone()
                 if row is None or _norm(row[0]) not in {_norm(ddl) for ddl in variants}:
                     raise ValueError("Device Diagnostic requires stopped schema upgrade")
+        for domain, table, ddl in (("history", "device_software_version_facts", f._DEVICE_SOFTWARE_VERSION_FACTS_DDL),
+                                   ("dynamic", "device_software_version_current", f._DEVICE_SOFTWARE_VERSION_CURRENT_DDL)):
+            with closing(site._open(domain)) as db:
+                f._verify_exact_table(db, table, ddl, "Device Diagnostic software version projection")

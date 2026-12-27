@@ -28,6 +28,26 @@ def prior(tmp_path):
             if domain == "history":
                 db.execute(f._COLLECTION_HISTORY_LOOKUP_DDL)
                 db.execute(f._COLLECTION_HISTORY_RAW_LOCATOR_DDL)
+    with sqlite3.connect(site / "dynamic.sqlite3") as db:
+        db.execute("CREATE TABLE site_meta(site_id INTEGER, domain TEXT, version INTEGER) STRICT")
+        db.execute("INSERT INTO site_meta VALUES(1,'dynamic',?)", (f._SCHEMA_VERSION,))
+        db.execute("CREATE TABLE retained_current(key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT")
+        db.execute("INSERT INTO retained_current VALUES('keep','existing')")
+    with sqlite3.connect(site / "static.sqlite3") as db:
+        db.executescript("""
+            CREATE TABLE site_meta(site_id INTEGER, domain TEXT, version INTEGER) STRICT;
+            INSERT INTO site_meta VALUES(1,'static',3);
+            CREATE TABLE devices(device_id INTEGER PRIMARY KEY, kind TEXT NOT NULL, retired INTEGER NOT NULL) STRICT;
+            INSERT INTO devices VALUES(11,'switch',0);
+            CREATE TABLE management_addresses(address_id INTEGER PRIMARY KEY, device_id INTEGER NOT NULL, role TEXT NOT NULL, address TEXT NOT NULL) STRICT;
+            INSERT INTO management_addresses VALUES(21,11,'PRIMARY','192.0.2.11');
+            CREATE TABLE sources(source_id INTEGER PRIMARY KEY, name TEXT NOT NULL) STRICT;
+            INSERT INTO sources VALUES(31,'synthetic');
+            CREATE TABLE source_generations(source_id INTEGER NOT NULL, generation_id INTEGER NOT NULL) STRICT;
+            INSERT INTO source_generations VALUES(31,41);
+            CREATE TABLE source_device_bindings(source_id INTEGER NOT NULL, generation_id INTEGER NOT NULL, device_id INTEGER NOT NULL) STRICT;
+            INSERT INTO source_device_bindings VALUES(31,41,11);
+        """)
     view = _ReadOnlySite(site, 1, Event())
     a = admit_collection_task(view, operation="HEARTBEAT", session_id=None, source_id=1, generation_id=1,
                               device_id=1, address_id=1, role="PRIMARY", admitted_at_ns=20)
@@ -64,6 +84,11 @@ def test_device_diagnostic_upgrade_is_additive_and_preserves_prior_rows(prior):
     )
     require_config_snapshot_schema(view)
     require_device_diagnostic_schema(view)
+    with sqlite3.connect(view.directory / "dynamic.sqlite3") as db, sqlite3.connect(backup / "dynamic.sqlite3") as olddb:
+        assert db.execute("SELECT * FROM retained_current").fetchall() == olddb.execute("SELECT * FROM retained_current").fetchall()
+        f._verify_exact_table(db, "device_software_version_current", f._DEVICE_SOFTWARE_VERSION_CURRENT_DDL, "version Current")
+    with sqlite3.connect(view.directory / "history.sqlite3") as db:
+        f._verify_exact_table(db, "device_software_version_facts", f._DEVICE_SOFTWARE_VERSION_FACTS_DDL, "version Facts")
     for domain, table in (("tasks", "collection_admissions"), ("history", "collection_history_index")):
         with sqlite3.connect(view.directory / (domain + ".sqlite3")) as db, sqlite3.connect(backup / (domain + ".sqlite3")) as olddb:
             assert db.execute(f"SELECT * FROM {table}").fetchall() == olddb.execute(f"SELECT * FROM {table}").fetchall()
@@ -76,6 +101,52 @@ def test_device_diagnostic_upgrade_is_additive_and_preserves_prior_rows(prior):
         assert db.execute("SELECT operation,outcome FROM collection_history_index ORDER BY task_id").fetchall() == [
             ("HEARTBEAT", "FAILED"), ("DEVICE_DIAGNOSTIC", "FAILED"),
         ]
+
+
+def test_device_diagnostic_upgrade_recognizes_exact_schema(prior):
+    from contextlib import contextmanager
+    from netconsole.backend.v2_product_closed_config_upgrade import config_upgrade_needed
+
+    view, backup, _ = prior
+    upgrade_stopped_config_schema(
+        view, backup_root=backup, recheck_stopped=lambda: True, capability="DEVICE_DIAGNOSTIC_SCHEMA_V1",
+    )
+
+    @contextmanager
+    def hold_site():
+        yield view, None, None
+
+    runtime = type("Runtime", (), {"hold_site": staticmethod(hold_site)})()
+    assert config_upgrade_needed(runtime, "DEVICE_DIAGNOSTIC_SCHEMA_V1") is False
+
+
+def test_device_software_version_current_and_history_are_bound_to_integer_target_and_generation(prior):
+    from netconsole.repositories.v2_persistent_device_software_version import (
+        read_device_software_version_current, read_device_software_version_fact,
+    )
+
+    view, backup, _ = prior
+    upgrade_stopped_config_schema(
+        view, backup_root=backup, recheck_stopped=lambda: True, capability="DEVICE_DIAGNOSTIC_SCHEMA_V1",
+    )
+    current = (11, 21, 31, 41, "PRIMARY", 50, "a" * 64, "Comware 7.1.070", "7", "7.1.070")
+    fact = (61, 62, 1, *current)
+    with sqlite3.connect(view.directory / "dynamic.sqlite3") as db:
+        db.execute("INSERT INTO device_software_version_current VALUES(?,?,?,?,?,?,?,?,?,?)", current)
+    with sqlite3.connect(view.directory / "history.sqlite3") as db:
+        db.execute("INSERT INTO device_software_version_facts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", fact)
+    assert read_device_software_version_current(view, device_id=11, address_id=21) == {
+        "status": "observed", "device_id": 11, "address_id": 21, "source_id": 31,
+        "generation_id": 41, "role": "PRIMARY", "observed_at_ns": "50",
+        "evidence": "a" * 64, "software_version": "Comware 7.1.070",
+        "software_major": "7", "software_release": "7.1.070",
+    }
+    assert read_device_software_version_fact(view, task_id=61)["software_version"] == "Comware 7.1.070"
+    with sqlite3.connect(view.directory / "static.sqlite3") as db:
+        db.execute("INSERT INTO source_generations VALUES(31,42)")
+    assert read_device_software_version_current(view, device_id=11, address_id=21)["status"] == "absent"
+    with pytest.raises(LookupError):
+        read_device_software_version_current(view, device_id=11, address_id=22)
 
 
 def test_stopped_upgrade_rolls_back_both_files_if_reservation_lost(prior):

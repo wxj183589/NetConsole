@@ -3,6 +3,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import V2DeviceDiagnosticPanel from './V2DeviceDiagnosticPanel.vue'
 import type { InventoryDetail } from '../../api/v2DeviceInventory'
+import { getDeviceSoftwareVersionCurrent } from '../../api/v2DeviceSoftwareVersion'
 
 const m = vi.hoisted(() => ({ canCollect: vi.fn(), collect: vi.fn(), batch: vi.fn() }))
 vi.mock('../../platform/runtime', () => ({
@@ -11,6 +12,7 @@ vi.mock('../../platform/runtime', () => ({
 vi.mock('../../platform/v2NativeCollection', () => ({
   canRequestV2NativeCollection: m.canCollect, requestV2NativeCollection: m.collect, requestV2DeviceDiagnosticBatch: m.batch,
 }))
+vi.mock('../../api/v2DeviceSoftwareVersion', () => ({ getDeviceSoftwareVersionCurrent: vi.fn() }))
 const launch = 'a'.repeat(32)
 const deviceId = '9007199254740993'
 const detail = {
@@ -45,6 +47,11 @@ beforeEach(() => {
   m.batch.mockResolvedValue({ status: 'completed', items: [
     { device_id: deviceId, address_id: '42', status: 'raw_only', task_id: '73', session_id: '74', raw_receipt_sha256: 'd'.repeat(64) },
   ] })
+  vi.mocked(getDeviceSoftwareVersionCurrent).mockResolvedValue({
+    site_id: '8', launch_id: launch, device_id: deviceId, address_id: '42', status: 'observed',
+    source_id: '11', generation_id: '12', role: 'BACKUP', observed_at_ns: '1735689600000000000',
+    evidence: 'e'.repeat(64), software_version: 'Comware 7.1.070', software_major: '7', software_release: '7.1.070',
+  })
 })
 afterEach(() => { wrappers.splice(0).forEach(wrapper => wrapper.unmount()) })
 
@@ -52,12 +59,26 @@ describe('V2 device diagnostic entry', () => {
   it('uses the exact selected management address and exposes Task History Raw saving', async () => {
     const wrapper = open()
     await click(wrapper, '备 · 192.0.2.42')
+    expect(getDeviceSoftwareVersionCurrent).toHaveBeenLastCalledWith('8', launch, deviceId, '42')
+    expect(wrapper.text()).toContain('Comware 7.1.070')
     expect(m.canCollect).toHaveBeenLastCalledWith('device-diagnostic', deviceId, '42')
     await click(wrapper, '采集诊断信息')
     expect(m.collect).toHaveBeenCalledExactlyOnceWith({ operation: 'device-diagnostic', deviceId, addressId: '42' })
     expect(wrapper.text()).toContain('诊断输出已写入 V2 Raw')
     expect(wrapper.get('[data-testid="diagnostic-history"]').text()).toContain('DEVICE_DIAGNOSTIC')
     expect(wrapper.get('[data-testid="diagnostic-history"]').text()).toContain('42 true')
+  })
+
+  it('reports an uncollected version without borrowing another address current', async () => {
+    vi.mocked(getDeviceSoftwareVersionCurrent).mockResolvedValue({
+      site_id: '8', launch_id: launch, device_id: deviceId, address_id: '41', status: 'absent',
+      observed_at_ns: null, evidence: null, software_version: null, software_major: null, software_release: null,
+    })
+    const wrapper = open()
+    await click(wrapper, '主 · 192.0.2.41')
+    expect(getDeviceSoftwareVersionCurrent).toHaveBeenLastCalledWith('8', launch, deviceId, '41')
+    expect(wrapper.text()).toContain('尚无已核验版本')
+    expect(wrapper.text()).not.toContain('Comware 7.1.070')
   })
 
   it('submits only the explicitly checked exact integer management addresses to the Host batch caller', async () => {
