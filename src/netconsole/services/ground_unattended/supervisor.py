@@ -784,11 +784,13 @@ class GroundUnattendedSupervisor:
         self._tick_error_count = 0
         self._tick_consecutive_failure_count = 0
 
-    def _retry_pending_archives(self) -> None:
+    def _retry_pending_archives(self, *, exclude_run_id: str = "") -> None:
         for archive in self.repository.list_archives():
             if archive.get("archive_status") not in {"BUILDING", "FAILED"}:
                 continue
             run_id = str(archive.get("run_id") or "")
+            if run_id == exclude_run_id:
+                continue
             candidate = self.repository.get_run(run_id)
             if not candidate:
                 continue
@@ -805,6 +807,8 @@ class GroundUnattendedSupervisor:
                     == str(candidate.get("run_date") or "")
                     and str(row.get("updated_at") or "")
                     > str(candidate.get("updated_at") or "")
+                    and str(row.get("state") or "").upper()
+                    not in {"COMPLETED", "PARTIAL", "FAILED"}
                     for row in list_runs(limit=500)
                 )
                 if newer_same_day:
@@ -3442,6 +3446,7 @@ class GroundUnattendedSupervisor:
         self._last_valid_ping_targets = {}
         self._last_processed_snapshot_id_by_controller = {}
         self._syslog_recovery_pending = False
+        self._retry_pending_archives(exclude_run_id=run_id)
 
 
     def _operation_progress(

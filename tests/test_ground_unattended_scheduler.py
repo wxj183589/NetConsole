@@ -192,6 +192,74 @@ def test_supervisor_retries_failed_archive_without_backend_restart(tmp_path) -> 
     }]
 
 
+def test_archive_retry_resumes_after_newer_same_day_run_becomes_terminal(
+    tmp_path,
+) -> None:
+    active = tmp_path / "active"
+    active.mkdir()
+    calls: list[str] = []
+    runs = [
+        {
+            "run_id": "run-old",
+            "run_date": "2026-07-25",
+            "updated_at": "2026-07-25T08:00:00+08:00",
+            "state": "COMPLETED",
+        },
+        {
+            "run_id": "run-new",
+            "run_date": "2026-07-25",
+            "updated_at": "2026-07-25T09:00:00+08:00",
+            "state": "RUNNING",
+        },
+    ]
+    supervisor = object.__new__(GroundUnattendedSupervisor)
+    supervisor.site_id = "site-a"
+    supervisor.now_provider = lambda: datetime(2026, 7, 25, tzinfo=timezone.utc)
+    supervisor.paths = SimpleNamespace(
+        ground_unattended_active_dir=lambda _site, _date: active,
+    )
+    supervisor.repository = SimpleNamespace(
+        list_archives=lambda: [
+            {"archive_status": "FAILED", "run_id": run_id}
+            for run_id in ("run-old", "run-new")
+        ],
+        get_run=lambda run_id: next(
+            row for row in runs if row["run_id"] == run_id
+        ),
+        list_runs=lambda *, limit: runs[:limit],
+        get_profile=lambda: object(),
+        latest_operation=lambda **_kwargs: None,
+        get_archive=lambda _archive_id: {
+            "archive_status": "READY",
+            "relative_path": "archives/site-a/2026-07-25.zip",
+            "archive_size_bytes": 42,
+            "sha256": "abc123",
+        },
+        update_run=lambda *_args, **_kwargs: None,
+        update_operation=lambda *_args, **_kwargs: None,
+        add_event=lambda **_kwargs: None,
+    )
+    supervisor.archive_service = SimpleNamespace(
+        archive_run=lambda run_id, _profile: (
+            calls.append(run_id)
+            or SimpleNamespace(
+                success=True,
+                message="归档完成",
+                archive_id="archive-old",
+                active_cleanup_pending=False,
+            )
+        ),
+    )
+
+    supervisor._retry_pending_archives(exclude_run_id="run-new")
+    assert calls == []
+
+    runs[1] = {**runs[1], "state": "COMPLETED"}
+    supervisor._retry_pending_archives(exclude_run_id="run-new")
+
+    assert calls == ["run-old"]
+
+
 def test_monitor_only_and_deep_disabled_do_not_cancel_depot_ping() -> None:
     for policy in (
         {"monitor_only": True},
