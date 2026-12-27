@@ -29,10 +29,7 @@ watch(()=>[props.siteId,props.launchId,props.detail.device.device_id,props.detai
   siteContextState.value,activeSiteContext.value?.siteId,activeSiteContext.value?.revision],reset,{flush:'sync'})
 onBeforeUnmount(reset)
 const options=computed(()=>{
-  const list=acs.value.map(row=>({row,label:[row.name,row.org_id===null?'未分组':props.names.get(identity(row.org_id))??'组织待核实',row.primary_address??'无主地址',row.backup_address??''].filter(Boolean).join(' · ')}))
-  const counts=new Map<string,number>()
-  for(const o of list)counts.set(o.label,(counts.get(o.label)??0)+1)
-  return list.map(o=>({...o,valid:counts.get(o.label)===1}))
+  return acs.value.map(row=>({row,label:[row.name,row.org_id===null?'未分组':props.names.get(identity(row.org_id))??'组织待核实',row.primary_address??'无主地址',row.backup_address??'','ID '+identity(row.device_id)].filter(Boolean).join(' · ')}))
 })
 async function load(){
   const s=scope()
@@ -62,7 +59,7 @@ async function load(){
   finally{if(active(s))busy.value=false}
 }
 async function save(){
-  const s=scope(),choice=options.value.find(o=>o.valid&&identity(o.row.device_id)===selected.value),ap=props.detail.device
+  const s=scope(),choice=options.value.find(o=>identity(o.row.device_id)===selected.value),ap=props.detail.device
   if(!choice||busy.value||props.disabled||!active(s))return
   busy.value=true;notice.value=''
   let dispatched=false
@@ -87,7 +84,7 @@ async function save(){
     <el-button v-if="!open" link :disabled="busy||disabled||!siteReady" data-testid="fit-ap-controller-open" @click="load">登记所属 AC</el-button>
     <template v-else>
       <el-select v-model="selected" data-testid="fit-ap-controller-select" :disabled="busy" placeholder="选择已登记且在役的AC" filterable>
-        <el-option v-for="o in options" :key="identity(o.row.device_id)" :label="o.label" :value="identity(o.row.device_id)" :disabled="!o.valid"/>
+        <el-option v-for="o in options" :key="identity(o.row.device_id)" :label="o.label" :value="identity(o.row.device_id)"/>
       </el-select>
       <el-button data-testid="fit-ap-controller-confirm" :disabled="busy||disabled||!selected" type="primary" @click="save">确认归属</el-button>
       <el-button :disabled="busy" @click="reset">取消</el-button>
