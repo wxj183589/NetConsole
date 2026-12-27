@@ -20,15 +20,22 @@ export interface BeforeSiteSwitchDetail {
 export interface SiteContextChangedDetail extends SiteContext {}
 
 const SITE_COMMIT_STORAGE_KEY = 'netconsole.site-context.committed'
+let siteCommitGeneration = 0
 
-export function notifySiteContextChanged(context?: unknown): void {
+function commitSiteContext(context: unknown, persist: boolean): SiteContext | null {
+  siteCommitGeneration += 1
   const committed = context ? setActiveSiteContext(context) : null
   dispatchSiteContextChanged(committed)
-  if (committed && window.netconsoleDesktop) {
+  if (persist && committed && window.netconsoleDesktop) {
     try {
       localStorage.setItem(SITE_COMMIT_STORAGE_KEY, JSON.stringify(committed))
     } catch { /* The originating window has already been updated. */ }
   }
+  return committed
+}
+
+export function notifySiteContextChanged(context?: unknown): void {
+  commitSiteContext(context, true)
 }
 
 function dispatchSiteContextChanged(committed: SiteContext | null): void {
@@ -47,7 +54,7 @@ export function observeDesktopSiteCommits(): () => void {
     } catch {
       return
     }
-    if (context) dispatchSiteContextChanged(setActiveSiteContext(context))
+    if (context) commitSiteContext(context, false)
   }
   window.addEventListener('storage', listener)
   return () => window.removeEventListener('storage', listener)
@@ -137,6 +144,7 @@ async function coordinateSiteSwitchInOrder(
 ): Promise<SiteSwitchResult> {
   if (coordinator.isBlocked()) return 'blocked'
   if (!await coordinator.confirm(target)) return 'cancelled'
+  const startedCommitGeneration = siteCommitGeneration
 
   let checkpoint: unknown
   let metadataPublished = false
@@ -170,6 +178,7 @@ async function coordinateSiteSwitchInOrder(
     } else {
       siteSwitchStage('runtime_rebind', stageStartedAt, target.siteId)
     }
+    if (siteCommitGeneration !== startedCommitGeneration) throw new SiteSwitchCancelled()
     let committedContext: unknown
     try {
       committedContext = await coordinator.refreshCurrentContext?.()
