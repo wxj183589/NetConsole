@@ -103,7 +103,7 @@ def test_native_workbook_upload_is_preview_input_only_and_checks_runtime_scope(a
         assert created.status_code==200,created.text
         assert created.json()["rows"][0]["name"]=="Excel Switch"
         assert c.post(path,params=scope|{"filename":"devices.xlsx"},content=content[:100],headers={**headers,"content-type":"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}).status_code==400
-        assert c.post(path,params=scope|{"filename":"devices.csv"},content=content,headers={**headers,"content-type":"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}).status_code==400
+        assert c.post(path,params=scope|{"filename":"devices.csv"},content=content,headers={**headers,"content-type":"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}).status_code==415
         assert c.post(path,params=scope|{"filename":"devices.xlsx"},content=content,headers={**headers,"content-type":"application/json"}).status_code==415
     assert all(p.read_bytes()==raw for p,raw in before.items() if p.name!="static.sqlite3")
 
@@ -164,6 +164,50 @@ def test_native_import_selects_one_visible_sheet_and_commits_only_its_rows(admit
     restarted = admitted.admission()
     with restarted.hold_site() as (site, _, __), closing(site._open("static")) as db:
         assert db.execute("SELECT name FROM devices ORDER BY device_id").fetchall() == [("before",), ("Second Switch",)]
+    assert all(p.read_bytes() == raw for p, raw in before.items() if p.name != "static.sqlite3")
+
+
+def test_native_v1_csv_upload_reuses_preview_atomic_create_and_readback(admitted):
+    import csv
+    from io import StringIO
+
+    owner = admitted.owner
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    path = "/api/v2/integer/catalog/devices/batch-create"
+    destination = {"org_id": str(admitted.line), "name": "line", "kind": "line", "parent_org_id": None}
+    columns = ["设备名称", "主用地址", "备用地址", "协议", "端口", "用户名", "密码", "厂商", "设备类型",
+               "分组", "归属站点", "是否启用SSH隧道", "隧道主机1地址", "隧道主机1端口", "隧道主机1用户名",
+               "隧道主机1密码", "隧道主机2地址", "隧道主机2端口", "隧道主机2用户名", "隧道主机2密码",
+               "SNMP启用", "SNMPv1", "SNMPv2c", "SNMP端口", "SNMP只读团体字", "SNMP超时毫秒", "SNMP重试", "备注"]
+    row = [""] * len(columns)
+    row[0], row[1], row[2], row[8] = "V1 switch", "192.0.2.71", "192.0.2.72", "SW"
+    output = StringIO(newline="")
+    output.write("#NETCONSOLE_META,type=device_template_csv,app_version=v1.4.3\r\n")
+    writer = csv.writer(output, lineterminator="\r\n")
+    writer.writerow(columns)
+    writer.writerow(row)
+    v1_csv = output.getvalue().encode("gb18030")
+    before = {p: p.read_bytes() for p in admitted.site.directory.glob("*.sqlite3")}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        uploaded = client.post(
+            path + "/workbook", params=scope | {"filename": "v1-devices.csv"}, content=v1_csv,
+            headers=headers | {"content-type": "text/csv"},
+        )
+        assert uploaded.status_code == 200, uploaded.text
+        converted = uploaded.json()["text"]
+        assert converted.splitlines()[2].startswith("V1 switch\tswitch\t192.0.2.71")
+        assert all(p.read_bytes() == raw for p, raw in before.items())
+        payload = {"text": converted, "destination": destination}
+        preview = client.post(path + "/preview", params=scope, headers=headers, json=payload).json()
+        assert preview["errors"] == [] and preview["rows"][0]["name"] == "V1 switch"
+        created = client.post(path, params=scope, headers=headers, json=payload | {"preview_digest": preview["preview_digest"]})
+        assert created.status_code == 200, created.text
+        assert created.json()["rows"][0]["primary_address"] == "192.0.2.71"
+        assert created.json()["rows"][0]["backup_address"] == "192.0.2.72"
     assert all(p.read_bytes() == raw for p, raw in before.items() if p.name != "static.sqlite3")
 
 

@@ -2583,7 +2583,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await flushPromises()
     expect(platformMocks.writeClipboardText).toHaveBeenCalledTimes(1)
     const copied = platformMocks.writeClipboardText.mock.calls[0][0] as string
-    expect(copied.split('\r\n').map((line) => line.split('\t').length)).toEqual([12, 12])
+    expect(copied.split('\r\n').map((line) => line.split('\t').length)).toEqual([13, 13])
     expect(copied).toContain('TEST AP')
     expect(copied).not.toContain(row.fit_ap_id)
     nativeApi.getSwitchLldpPage.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,

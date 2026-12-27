@@ -19,6 +19,7 @@ _COLUMNS = (
     ("site", "站点"), ("device_name", "车站交换机"), ("switch_vendor", "交换机厂商"),
     ("interface_name", "接口"), ("link_status", "链路"), ("ap_mac", "AP MAC"),
     ("ap_name", "AP名称"), ("switch_rx_power", "交换机侧收光光衰"),
+    ("switch_port_status", "交换机端口报告状态"),
     ("switch_optical_status", "交换机侧光衰状态"), ("ap_rx_power", "AP侧收光光衰"),
     ("ap_optical_status", "AP侧光衰状态"), ("updated_at", "业务更新时间"),
 )

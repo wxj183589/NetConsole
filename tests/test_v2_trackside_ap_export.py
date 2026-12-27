@@ -17,7 +17,7 @@ from test_v2_product_quick_ping_native_control import _acl, control_temp  # noqa
 _LAUNCH = "a"*32
 _HEADERS = (
     "站点", "车站交换机", "交换机厂商", "接口", "链路", "AP MAC", "AP名称", "交换机侧收光光衰",
-    "交换机侧光衰状态", "AP侧收光光衰", "AP侧光衰状态", "业务更新时间",
+    "交换机端口报告状态", "交换机侧光衰状态", "AP侧收光光衰", "AP侧光衰状态", "业务更新时间",
 )
 
 
@@ -31,8 +31,8 @@ def test_workbook_suppresses_unverified_switch_ports_without_losing_independent_
     try:
         sheet = workbook["轨旁AP业务"]
         row = tuple(cell.value for cell in sheet[2])
-        assert sheet.max_column == 12 and row[1] == "TEST switch" and row[3] == "GE1/0/1"
-        assert row[4] == "未知" and row[7] is None and row[9] == -7.5 and row[11] == "101"
+        assert sheet.max_column == 13 and row[1] == "TEST switch" and row[3] == "GE1/0/1"
+        assert row[4] == "未知" and row[7] is None and row[8] == "未知" and row[10] == -7.5 and row[12] == "101"
         assert workbook["观测证据"].cell(2, 9).value is None
     finally:
         workbook.close()
@@ -49,7 +49,7 @@ def test_workbook_marks_formal_station_conflict_without_discarding_independent_o
     try:
         values=list(workbook["轨旁AP业务"].values)
         assert len(values)==2 and values[1][1]==values[1][3]=="未知"
-        assert values[1][9]==-7.5
+        assert values[1][10]==-7.5
         evidence=list(workbook["观测证据"].values)[1]
         assert evidence[1]==str(ap) and evidence[4]=="ambiguous" and evidence[5]=="observed"
     finally:
@@ -90,15 +90,15 @@ def test_actual_workbook_all_pages_unplanned_station_depot_parking_and_exact_val
     try:
         sheet = workbook["轨旁AP业务"]
         assert tuple(cell.value for cell in sheet[1]) == _HEADERS
-        assert sheet.max_column == 12 and sheet.max_row == result.row_count + 1
+        assert sheet.max_column == 13 and sheet.max_row == result.row_count + 1
         values = {row[6].value: row for row in list(sheet.rows)[1:]}
         unplanned = values["TEST unplanned AP"]
         assert tuple(cell.value for cell in unplanned) == (
             "TEST station", "TEST switch", "未知", "GE1/0/1", "未知", "aa:bb:cc:dd:ee:ff",
-            "TEST unplanned AP", None, "未知", 0, "未知", "104",
+            "TEST unplanned AP", None, "未知", "未知", 0, "未知", "104",
         )
-        assert unplanned[9].data_type == "n" and unplanned[11].data_type == "s"
-        assert values["TEST planned missing AP"][9].value is None
+        assert unplanned[10].data_type == "n" and unplanned[12].data_type == "s"
+        assert values["TEST planned missing AP"][10].value is None
         assert values["TEST depot AP"][0].value == "TEST depot"
         assert values["=unsafe_formula()"][0].value == "TEST parking"
         assert values["=unsafe_formula()"][6].data_type == "s"
@@ -179,7 +179,7 @@ def test_native_trackside_excel_create_new_preserves_original(inventory, control
         assert list(destination.iterdir()) == [target]
     workbook = load_workbook(target, data_only=True)
     try:
-        assert workbook["轨旁AP业务"].max_column == 12
+        assert workbook["轨旁AP业务"].max_column == 13
         assert workbook["轨旁AP业务"].max_row == result.row_count + 1
     finally:
         workbook.close()
@@ -190,13 +190,15 @@ def test_workbook_retains_native_switch_link_rx_and_independent_timestamp(invent
 
     _, scope, *_ = inventory
     publish_trackside_switch_port(inventory, ports=[{
-        "interface_name": "GE1/0/1", "link_status": "UP", "rx_power": "-2.10",
+        "interface_name": "GE1/0/1", "link_status": "UP", "rx_power": "-2.10", "status": "module_ready",
     }])
     result = export.build_trackside_ap_workbook(scope, launch_id=_LAUNCH)
     workbook = load_workbook(BytesIO(result.data), data_only=True)
     try:
         row = list(workbook["轨旁AP业务"].values)[1]
-        assert (row[4], row[7], row[8], row[9], row[10], row[11]) == ("UP", -2.1, "未知", -7.5, "未知", "103")
+        assert (row[4], row[7], row[8], row[9], row[10], row[11], row[12]) == (
+            "UP", -2.1, "module_ready", "未知", -7.5, "未知", "103",
+        )
         evidence = list(workbook["观测证据"].values)
         assert evidence[0][8] == "交换机端口观测时间（Unix ns）"
         assert evidence[1][6:9] == ("100", "101", "103")
@@ -209,7 +211,7 @@ def test_workbook_retains_native_switch_link_rx_and_independent_timestamp(invent
     try:
         row=list(workbook["轨旁AP业务"].values)[1]
         evidence=list(workbook["观测证据"].values)[1]
-        assert (row[7],row[9],row[11])==(-2.1,-9.5,"104")
+        assert (row[7],row[10],row[12])==(-2.1,-9.5,"104")
         assert evidence[6:9]==("100","104","103")
     finally:
         workbook.close()
@@ -314,7 +316,7 @@ def test_workbook_uses_confirmed_vendor_shared_snapshot_and_independent_static_t
     workbook=load_workbook(BytesIO(exported.data),data_only=False)
     try:
         rows=list(workbook["轨旁AP业务"].values)
-        assert rows[1][2]=="Confirmed vendor" and rows[1][11]==live["updated_at"]
+        assert rows[1][2]=="Confirmed vendor" and rows[1][12]==live["updated_at"]
         assert rows[2][2]=="未知"
         evidence=list(workbook["观测证据"].values)
         assert evidence[1][-2:]==("USER_CONFIRMED",str(proof.updated_at_ns))

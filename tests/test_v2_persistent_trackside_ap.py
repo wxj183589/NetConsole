@@ -1,4 +1,4 @@
-"""Read-only 12-column business projection from synthetic current integer facts."""
+"""Read-only business projection from synthetic current integer facts."""
 from contextlib import closing, contextmanager
 import json
 from threading import Event
@@ -22,7 +22,7 @@ _TOKEN, _LAUNCH = "b"*32, "a"*32
 _PATH = "/api/v2/integer/catalog/trackside-ap"
 _COLUMNS = {
     "site", "device_name", "switch_vendor", "interface_name", "link_status", "ap_mac", "ap_name", "switch_rx_power",
-    "switch_optical_status", "ap_rx_power", "ap_optical_status", "updated_at",
+    "switch_port_status", "switch_optical_status", "ap_rx_power", "ap_optical_status", "updated_at",
 }
 
 
@@ -99,7 +99,8 @@ def test_exact_business_columns_and_unplanned_first_discovery_from_current_facts
     assert {k: row[k] for k in _COLUMNS} == {
         "site": "TEST station", "device_name": "TEST switch", "switch_vendor": None,
         "interface_name": "GE1/0/1", "link_status": None, "ap_mac": "aa:bb:cc:dd:ee:ff",
-        "ap_name": "TEST unplanned AP", "switch_rx_power": None, "switch_optical_status": None,
+        "ap_name": "TEST unplanned AP", "switch_rx_power": None, "switch_port_status": None,
+        "switch_optical_status": None,
         "ap_rx_power": -7.5, "ap_optical_status": None, "updated_at": "101",
     }
     assert row["planning_state"] == "not_recorded" and row["association_state"] == "reported_ip_match"
@@ -849,7 +850,7 @@ def test_native_page_and_export_use_same_port_proof_callback(inventory, monkeypa
         loaded = load_workbook(BytesIO(workbook.content))
         try:
             assert loaded["轨旁AP业务"].cell(2, 8).value is None
-            assert loaded["轨旁AP业务"].cell(2, 10).value == -7.5
+            assert loaded["轨旁AP业务"].cell(2, 11).value == -7.5
         finally:
             loaded.close()
         searched_workbook = client.get(_PATH + "/export", params=params | {"mode": "filtered", "query": "ge1/0/1"}, headers=headers)
@@ -862,7 +863,7 @@ def test_native_page_and_export_use_same_port_proof_callback(inventory, monkeypa
 def test_current_native_port_fact_projects_only_exact_unique_verified_switch_address_and_interface(inventory):
     site, scope, ap, missing, *_ = inventory
     rows = [
-        {"interface_name": "GigabitEthernet1/0/1", "link_status": "UP", "rx_power": "0",
+        {"interface_name": "GigabitEthernet1/0/1", "link_status": "UP", "rx_power": "0", "status": "module_ready",
          "neighbor_ip": "192.0.2.21", "neighbor_mac": "aabb.ccdd.eeff"},
         {"interface_name": "GigabitEthernet1/0/2", "link_status": "DOWN", "rx_power": "-99"},
     ]
@@ -880,6 +881,7 @@ def test_current_native_port_fact_projects_only_exact_unique_verified_switch_add
         current, absent = result.json()["items"]
         assert current["fit_ap_id"] == ap and absent["fit_ap_id"] == missing
         assert (current["link_status"], current["switch_rx_power"], current["switch_port_observed_at_ns"]) == ("UP", 0, "103")
+        assert current["switch_port_status"] == "module_ready"
         assert (current["updated_at"], current["lldp_observed_at_ns"], current["ap_optical_observed_at_ns"]) == ("103", "100", "101")
         assert current["switch_optical_status"] is None
         assert absent["link_status"] is absent["switch_rx_power"] is absent["switch_port_observed_at_ns"] is None
@@ -909,6 +911,7 @@ def test_switch_port_invalid_power_generation_and_missing_snapshot_never_fake_cu
     }])
     row = read_trackside_ap_business(scope)["items"][0]
     assert (row["link_status"], row["switch_rx_power"], row["switch_port_observed_at_ns"]) == ("DOWN", None, "103")
+    assert row["switch_port_status"] == "no_module"
     # A malformed optional snapshot must not invalidate separate verified AP/LLDP data.
     with closing(site._open("dynamic", writable=True)) as db, db:
         db.execute("UPDATE switch_port_current SET ports_json='{}'")
@@ -918,6 +921,17 @@ def test_switch_port_invalid_power_generation_and_missing_snapshot_never_fake_cu
     site.enroll_source_generation(source)
     row = read_trackside_ap_business(scope)["items"][0]
     assert row["switch_port_observed_at_ns"] is None and row["association_state"] == "not_observed"
+
+
+def test_switch_port_status_alone_is_retained_as_exact_port_observation(inventory):
+    _, scope, *_ = inventory
+    publish_trackside_switch_port(inventory, ports=[{
+        "interface_name": "GE1/0/1", "status": "no_module",
+    }])
+    row = read_trackside_ap_business(scope)["items"][0]
+    assert row["switch_port_status"] == "no_module"
+    assert row["switch_port_observed_at_ns"] == "103"
+    assert row["link_status"] is row["switch_rx_power"] is None
 
 
 def test_organization_subtree_filter_and_exact_persisted_placement_on_live_static(inventory):

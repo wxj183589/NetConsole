@@ -102,8 +102,9 @@ export interface DeviceImportPreview {site_id:IntegerWireId;launch_id:string;row
 export function readDeviceImportWorkbook(siteId:string,launchId:string,file:File,sheetName?:string) {
   const params=new URLSearchParams({site_id:siteId,requested_launch_id:launchId,filename:file.name})
   if(sheetName!==undefined)params.set('sheet_name',sheetName)
+  const contentType=file.name.toLowerCase().endsWith('.csv')?'text/csv':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
   return apiRequest<{site_id:IntegerWireId;launch_id:string;sheets:string[];sheet_name:string|null;text:string|null;source_columns?:string[]|null}>(`/api/v2/integer/catalog/devices/batch-create/workbook?${params}`,{
-    method:'POST',headers:{'Content-Type':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'},body:file,coalesce:false,
+    method:'POST',headers:{'Content-Type':contentType},body:file,coalesce:false,
   })
 }
 export function previewDeviceBatchImport(siteId:string,launchId:string,text:string,destination:DeviceBatchDestination|null) {

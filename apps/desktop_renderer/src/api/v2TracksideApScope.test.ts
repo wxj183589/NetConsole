@@ -53,22 +53,22 @@ it('uses the exact integer organization identity for same-name stations', () => 
   expect(() => tracksideApPath(scope, undefined, { stationId: Number('9007199254740995') })).toThrow()
 })
 
-it('copies only 12 real business columns with numeric power, exact time and safe spreadsheet text', () => {
+it('copies real business columns with numeric power, port status, exact time and safe spreadsheet text', () => {
   const row = {
     fit_ap_id: '9007199254740995', ac_id: 3, planning_state: 'not_recorded', association_state: 'reported_ip_match', ap_optical_state: 'observed',
     lldp_observed_at_ns: '100', ap_optical_observed_at_ns: '101', updated_at: '101',
     site: '=1+1', device_name: '\t+TEST', switch_vendor: null, interface_name: 'GE1/0/1',
-    link_status: null, ap_mac: 'aa:bb:cc:dd:ee:ff', ap_name: 'TEST\nAP', switch_rx_power: null,
+    link_status: null, ap_mac: 'aa:bb:cc:dd:ee:ff', ap_name: 'TEST\nAP', switch_rx_power: null, switch_port_status: 'module_ready',
     switch_optical_status: null, ap_rx_power: 0, ap_optical_status: null,
   } satisfies TracksideApBusinessPage['items'][number]
   const tsv = tracksideApPageTsv([row, { ...row, ap_rx_power: -3.5, site: '"quoted' }])
   const lines = tsv.split('\r\n').map((line) => line.split('\t'))
-  expect(lines.map((cells) => cells.length)).toEqual([12, 12, 12])
-  expect(lines[0][11]).toBe('业务更新时间')
-  expect(lines[1].slice(0, 11)).toEqual(["'=1+1", "' +TEST", '未知', 'GE1/0/1', '未知', 'aa:bb:cc:dd:ee:ff', 'TEST AP', '未知', '未知', '0', '未知'])
-  expect(lines[1][11]).toContain('101 ns')
+  expect(lines.map((cells) => cells.length)).toEqual([13, 13, 13])
+  expect(lines[0][8]).toBe('交换机端口报告状态')
+  expect(lines[1].slice(0, 11)).toEqual(["'=1+1", "' +TEST", '未知', 'GE1/0/1', '未知', 'aa:bb:cc:dd:ee:ff', 'TEST AP', '未知', 'module_ready', '未知', '0'])
+  expect(lines[1][12]).toContain('101 ns')
   expect(lines[2][0]).toBe("'\"quoted")
-  expect(lines[2][9]).toBe('-3.5')
+  expect(lines[2][10]).toBe('-3.5')
   expect(tsv).not.toContain(row.fit_ap_id)
 })
 
@@ -83,6 +83,8 @@ it('requires exact LLDP switch/address scope and independent non-older timestamp
   }
   const current: TracksideApBusinessPage = { ...page, facts_status: 'available', verified_zero_switch_observations: 0, items: [row] }
   expect(() => assertTracksideApPage(scope, current)).not.toThrow()
+  const statusOnly = { ...row, link_status: null, switch_rx_power: null, switch_port_status: 'no_module', updated_at: '102' }
+  expect(() => assertTracksideApPage(scope, { ...current, items: [statusOnly] })).not.toThrow()
   // Business time is exactly the newest independently displayed observation,
   // never a later archive confirmation or unrelated collection time.
   for (const updated_at of ['100', '103', null]) {

@@ -218,6 +218,30 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
                         db.execute(ddl.replace("CREATE TABLE ", f"CREATE TABLE {schema}.", 1))
                     elif existing != (ddl,):
                         raise ValueError("device software version schema is partially upgraded")
+                heartbeat_before = db.execute(
+                    "SELECT sql FROM dynamic_db.sqlite_schema WHERE type='table' AND name='heartbeat_current'",
+                ).fetchone()
+                f.upgrade_dynamic_heartbeat_optical_schema(db, schema="dynamic_db")
+                heartbeat_facts = db.execute(
+                    "SELECT 1 FROM history_db.sqlite_schema WHERE type='table' AND name='heartbeat_facts'",
+                ).fetchone()
+                if heartbeat_before is None and heartbeat_facts is not None:
+                    db.execute(
+                        """INSERT INTO dynamic_db.heartbeat_current(
+                               device_id,address_id,role,source_id,generation_id,run_id,sequence,target,
+                               received_at,probe_sequence,outcome,rtt_ms,timeout_ms,receipt_sha256)
+                           SELECT device_id,address_id,role,source_id,generation_id,run_id,sequence,target,
+                                  received_at,probe_sequence,outcome,rtt_ms,timeout_ms,receipt_sha256
+                           FROM (
+                               SELECT device_id,address_id,role,source_id,generation_id,run_id,sequence,target,
+                                      received_at,probe_sequence,outcome,rtt_ms,timeout_ms,receipt_sha256,
+                                      ROW_NUMBER() OVER (
+                                          PARTITION BY device_id,address_id,role
+                                          ORDER BY run_id DESC,sequence DESC
+                                      ) AS current_rank
+                               FROM history_db.heartbeat_facts
+                           ) WHERE current_rank=1""",
+                    )
             for schema in integrity_schemas:
                 _integrity(db, schema)
             if not site.active() or recheck_stopped() is not True:
@@ -377,3 +401,8 @@ def require_device_diagnostic_schema(site):
                                    ("dynamic", "device_software_version_current", f._DEVICE_SOFTWARE_VERSION_CURRENT_DDL)):
             with closing(site._open(domain)) as db:
                 f._verify_exact_table(db, table, ddl, "Device Diagnostic software version projection")
+        with closing(site._open("dynamic")) as db:
+            f._verify_exact_table(db, "heartbeat_current", f._HEARTBEAT_CURRENT_DDL,
+                                  "Heartbeat resident Current projection")
+            f._verify_exact_table(db, "fit_ap_optical_current", f._FIT_AP_OPTICAL_DDL,
+                                  "FIT-AP optical status projection")
