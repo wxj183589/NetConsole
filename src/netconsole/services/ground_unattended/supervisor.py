@@ -261,6 +261,7 @@ class GroundUnattendedSupervisor:
         self._tick_error_summary_at = 0.0
         self._tick_error_count = 0
         self._tick_consecutive_failure_count = 0
+        self._startup_recovery_pending = False
         self._syslog_recovery_pending = False
         self._syslog_auto_start_state: bool | None = None
         self._mesh_link_auto_collection_state: bool | None = None
@@ -671,6 +672,7 @@ class GroundUnattendedSupervisor:
         try:
             self._recover_on_start()
         except Exception as exc:
+            self._startup_recovery_pending = True
             run = self.repository.get_active_run()
             try:
                 self.repository.add_event(
@@ -1543,6 +1545,9 @@ class GroundUnattendedSupervisor:
                 )
 
     def _tick(self) -> None:
+        if getattr(self, "_startup_recovery_pending", False):
+            self._recover_on_start()
+            self._startup_recovery_pending = False
         self._collect_config_checks()
         self._handle_archive_deletes()
         while self.task_scheduler.run_once("GROUND_ORCHESTRATION") is not None:

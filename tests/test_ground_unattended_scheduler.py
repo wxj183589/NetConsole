@@ -171,6 +171,47 @@ def test_supervisor_keeps_scheduler_alive_when_startup_recovery_fails() -> None:
     }]
 
 
+def test_tick_retries_failed_startup_recovery_before_regular_work() -> None:
+    recovery_attempts = 0
+    regular_work: list[str] = []
+
+    def recover() -> None:
+        nonlocal recovery_attempts
+        recovery_attempts += 1
+        if recovery_attempts == 1:
+            raise OSError("temporary recovery store failure")
+
+    supervisor = object.__new__(GroundUnattendedSupervisor)
+    supervisor._startup_recovery_pending = True
+    supervisor._recover_on_start = recover
+    supervisor._collect_config_checks = lambda: regular_work.append("tick")
+    supervisor._handle_archive_deletes = lambda: None
+    supervisor.task_scheduler = SimpleNamespace(run_once=lambda _queue: None)
+    supervisor._handle_commands = lambda: None
+    supervisor.repository = SimpleNamespace(
+        get_profile=lambda: GroundUnattendedProfileDTO(site_id="site-a"),
+        get_active_run=lambda: None,
+        list_ac_basic_controls=lambda: [],
+    )
+    supervisor._now = lambda: datetime.fromisoformat("2026-07-25T06:00:00+08:00")
+    supervisor._schedule_arp_poll = lambda *_args: None
+    supervisor._retry_syslog_batch_recovery_if_due = lambda: None
+    supervisor._retry_pending_archives_if_due = lambda: None
+    supervisor._retry_incomplete_operation_recovery_if_due = lambda: None
+    supervisor._manual_start = False
+
+    with pytest.raises(OSError, match="temporary recovery store failure"):
+        supervisor._tick()
+    assert supervisor._startup_recovery_pending is True
+    assert regular_work == []
+
+    supervisor._tick()
+
+    assert recovery_attempts == 2
+    assert supervisor._startup_recovery_pending is False
+    assert regular_work == ["tick"]
+
+
 def test_supervisor_recovers_starting_run_before_regular_tick_work() -> None:
     calls: list[str] = []
     supervisor = object.__new__(GroundUnattendedSupervisor)
