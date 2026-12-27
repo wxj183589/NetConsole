@@ -4,7 +4,8 @@ import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFa
 const selection: HistorySelection = { siteId: '9007199254740993', launchId: 'a'.repeat(32), kind: 'QUICK_PING',
   deviceId: '9007199254740995', addressId: '13', role: 'BACKUP', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
 const sample: HistoryIndexItem = { session_id: '9223372036854775807', run_id: null, sequence: 0, task_id: 6, capture_launch_id: 'b'.repeat(32), source_id: 4, generation_id: 5,
-  device_id: selection.deviceId, address_id: 13, role: 'BACKUP', received_at: '2026-12-21T08:00:00.123+08:00', received_utc: '2026-12-21T00:00:00.123Z' }
+  device_id: selection.deviceId, address_id: 13, role: 'BACKUP', received_at: '2026-12-21T08:00:00.123+08:00', received_utc: '2026-12-21T00:00:00.123Z',
+  vehicle_location: { status: 'MATCHED', vehicle_id: 18, fleet_code: '车组18' } }
 const cursor = { received_utc: sample.received_utc, collection_id: sample.session_id!, sequence: 0 }
 const page: HistoryIndexPage = { site_id: selection.siteId, launch_id: selection.launchId, kind: selection.kind, device_id: selection.deviceId, address_id: 13, role: 'BACKUP',
   received_from: selection.from, received_before: selection.before, collection_id: null, evidence: 'COMMITTED_FACT_METADATA_ONLY', coverage: 'RAW_ONLY_OR_MISSING_NOT_ENUMERATED', items: [sample], has_more: true, next_cursor: cursor }
@@ -41,6 +42,7 @@ it.each([
   { ...page, role: 'PRIMARY' },
   { ...page, items: [{ ...sample, received_utc: selection.before }] },
   { ...page, items: [{ ...sample, device_id: 101 }] },
+  { ...page, items: [{ ...sample, vehicle_location: { status: 'MATCHED', vehicle_id: null, fleet_code: '车组18' } }] },
   { ...page, next_cursor: { ...cursor, collection_id: 8 } },
   { ...page, coverage: 'COMPLETE' },
 ])('rejects mismatched history metadata rather than fabricating missing facts', async bad => {

@@ -12,6 +12,26 @@ from netconsole.repositories.v2_persistent_rail_placement import _active_station
 
 _MAX=5000
 
+def read_vehicle_device_address_assignments(site):
+    """Read the bounded native Static assignment facts used for History projection."""
+    with closing(site._open("static")) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        present = db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='vehicle_device_address_assignments'"
+        ).fetchone()
+        if present is None:
+            return ()
+        rows = db.execute("""SELECT a.vehicle_id,v.fleet_code,a.device_id,a.address_id,a.role,a.effective_from,a.effective_until
+            FROM vehicle_device_address_assignments a JOIN vehicles v ON v.vehicle_id=a.vehicle_id
+            ORDER BY a.assignment_id LIMIT ?""", (_MAX + 1,)).fetchall()
+        if len(rows) > _MAX:
+            raise ValueError("vehicle address assignment read exceeds workspace limit")
+    return tuple({
+        "vehicle_id": row[0], "fleet_code": row[1], "device_id": row[2], "address_id": row[3],
+        "role": row[4], "effective_from": row[5], "effective_until": row[6],
+    } for row in rows)
+
 def read_rail_base_data(site):
     with closing(site._open("static")) as db:
         db.execute("PRAGMA query_only=ON");db.execute("BEGIN")

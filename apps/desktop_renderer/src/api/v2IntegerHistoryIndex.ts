@@ -19,6 +19,11 @@ export interface HistoryCursor {
   collection_id: IntegerWireId
   sequence: IntegerWireId
 }
+export interface VehicleHistoryLocation {
+  status: 'MATCHED' | 'UNLOCATED'
+  vehicle_id: IntegerWireId | null
+  fleet_code: string | null
+}
 export interface HistoryIndexItem {
   session_id: IntegerWireId | null
   run_id: IntegerWireId | null
@@ -32,6 +37,7 @@ export interface HistoryIndexItem {
   role: HistoryRole
   received_at: string
   received_utc: string
+  vehicle_location: VehicleHistoryLocation
 }
 export interface HistoryIndexPage {
   site_id: IntegerWireId
@@ -150,6 +156,9 @@ export async function getIntegerHistoryIndex(selection: HistorySelection, option
   for (const item of page.items) {
     if (!item || integerQuickPingIdText(item.device_id) !== selection.deviceId || integerQuickPingIdText(item.address_id) !== selection.addressId
       || item.role !== selection.role || !integerQuickPingIdText(item.source_id) || !integerQuickPingIdText(item.generation_id)
+      || !item.vehicle_location || (item.vehicle_location.status === 'MATCHED'
+        ? !integerQuickPingIdText(item.vehicle_location.vehicle_id) || typeof item.vehicle_location.fleet_code !== 'string' || !item.vehicle_location.fleet_code.trim()
+        : item.vehicle_location.status !== 'UNLOCATED' || item.vehicle_location.vehicle_id !== null || item.vehicle_location.fleet_code !== null)
       || (selection.kind === 'QUICK_PING' ? item.run_id !== null || !integerQuickPingIdText(item.task_id) || typeof item.capture_launch_id !== 'string' || !launchPattern.test(item.capture_launch_id) : item.session_id !== null || item.task_id !== null || item.capture_launch_id !== null)
       || !exactHistoryReceiptTime(item.received_at, item.received_utc)) throw new Error('历史记录身份或时间无效')
     const current = checkedCursor(historyItemCursor(item, selection.kind), selection)

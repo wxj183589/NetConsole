@@ -10,7 +10,8 @@ const target={siteId:'19',launchId:'a'.repeat(32),deviceId:'17',addressId:'13',r
 const stamp='2026-12-21T00:00:00.123Z'
 const receipt='a'.repeat(64)
 const row={session_id:8,run_id:null,sequence:0,task_id:6,capture_launch_id:target.launchId,source_id:4,generation_id:5,
-  device_id:17,address_id:13,role:'BACKUP' as const,received_at:stamp,received_utc:stamp}
+  device_id:17,address_id:13,role:'BACKUP' as const,received_at:stamp,received_utc:stamp,
+  vehicle_location:{status:'UNLOCATED' as const,vehicle_id:null,fleet_code:null}}
 const proof={model:'netconsole-v2-integer',schema_version:1,site_id:19,launch_id:target.launchId,task_id:6,session_id:8,source_id:4,generation_id:5,
   evidence:'ENROLLED_TASKS_RAW_FACTS_RECONCILED',target:{device_id:17,address_id:13,role:'BACKUP',approved_address:'192.0.2.13'},has_more:false,next_cursor:null,
   facts:[{probe_sequence:0,received_at:stamp,outcome:'REPLY',rtt_ms:0,raw_receipt_sha256:receipt},{probe_sequence:1,received_at:stamp,outcome:'NO_REPLY',rtt_ms:null,raw_receipt_sha256:receipt},
