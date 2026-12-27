@@ -24,13 +24,14 @@ it('renders null without fabricating zero; pages with exact address and cursor',
     ...empty, next_cursor: 'GE1/0/2', items: [{
       interface: 'GE1/0/2', ac_id: 1, source_id: 2, generation_id: 3,
       observed_at_ns: '900719925474099300', rx_dbm: null, tx_dbm: 0,
+      module_status: 'failed', optical_status: 'alarm',
     }],
   }).mockResolvedValueOnce(empty)
   const wrapper = mount(V2FitApOpticalPanel, { props })
   await wrapper.get('select').setValue('12')
   await flushPromises()
   expect(wrapper.findAll('td').map(cell => cell.text())).toEqual([
-    'GE1/0/2', '未记录', '0', '900719925474099300',
+    'GE1/0/2', 'failed / alarm', '未记录', '0', '900719925474099300',
   ])
   await wrapper.findAll('button').find(button => button.text() === '下一页')!.trigger('click')
   await flushPromises()

@@ -256,7 +256,7 @@ def test_optical_terminal_write_failure_keeps_previous_current_and_exact_raw(pro
     request = f.slot.capture.target
     interface = optical._fit_ap_optical_rows(f.payload)[0]["optical_interface_normalized"]
     previous = (request.fit_ap_id, request.address_id, interface, request.ac_id,
-                request.target.source_id, request.target.generation_id, 100, -9.0, -5.0, "a" * 64)
+                request.target.source_id, request.target.generation_id, 100, -9.0, -5.0, "unknown", "unknown", "a" * 64)
     view = _ReadOnlySite(f.site.directory, f.site.site_id, Event())
     assert repository._publish_verified_fit_ap_optical(view, (previous,))
     commit = tasks._commit_collection_finish

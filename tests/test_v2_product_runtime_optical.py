@@ -1646,7 +1646,7 @@ def test_native_optical_cold_current_refuses_unconfirmed_projection(ordinary,mon
     site.bind_source_device(SourceDeviceKey(source,generation,2),peer_ac)
     site.bind_source_device(SourceDeviceKey(source,generation,3),peer_ap)
     assert _publish_verified_fit_ap_optical(switch_scope,((
-        peer_ap,peer_address,"GE1/0/1",peer_ac,source,generation,120,-9.5,-4.0,"c"*64,
+        peer_ap,peer_address,"GE1/0/1",peer_ac,source,generation,120,-9.5,-4.0,"unknown","unknown","c"*64,
     ),))
     budget=ResourceBudget()
     def new_owner(runtime):

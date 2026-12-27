@@ -21,6 +21,8 @@ export interface FitApOpticalPage {
     observed_at_ns: string
     rx_dbm: number | null
     tx_dbm: number | null
+    module_status: string | null
+    optical_status: string | null
   }[]
 }
 
@@ -48,6 +50,8 @@ export function assertFitApOpticalPage(scope: FitApOpticalScope, page: FitApOpti
       || typeof row.observed_at_ns !== 'string' || !/^\d+$/.test(row.observed_at_ns)
       || (row.rx_dbm !== null && !Number.isFinite(row.rx_dbm))
       || (row.tx_dbm !== null && !Number.isFinite(row.tx_dbm))
+      || (row.module_status !== null && (typeof row.module_status !== 'string' || row.module_status.length > 80))
+      || (row.optical_status !== null && (typeof row.optical_status !== 'string' || row.optical_status.length > 80))
     ))
     || (page.next_cursor !== null && (
       typeof page.next_cursor !== 'string' || !page.next_cursor || page.next_cursor.length > 80

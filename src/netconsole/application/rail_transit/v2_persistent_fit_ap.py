@@ -230,6 +230,8 @@ def _fit_ap_optical_rows(readback: bytes) -> tuple[dict[str, object | None], ...
         or any(
             not any(re.fullmatch(r"[-+]?\d+(?:\.\d+)?", str(row.get(field)))
                     for field in ("rx_power", "tx_power"))
+            and not any(str(row.get(field) or "").strip() not in {"", "unknown"}
+                        for field in ("module_status", "optical_status"))
             for row in rows
         )
     ):

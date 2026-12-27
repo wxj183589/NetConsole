@@ -57,7 +57,7 @@ def inventory(isolated):  # noqa: F811
 
     def optics(*, interface="GE1/0/2", stamp=101, rx=-7.5):
         assert _publish_verified_fit_ap_optical(scope, ((
-            ap, ap_addr, interface, ac, source, generation, stamp, rx, -4.0, "b"*64,
+            ap, ap_addr, interface, ac, source, generation, stamp, rx, -4.0, "unknown", "unknown", "b"*64,
         ),))
 
     peer = {"neighbor_ip": "192.0.2.21", "neighbor_mac": "aa:bb:cc:dd:ee:ff", "local_interface": "GE1/0/1"}
@@ -1066,7 +1066,7 @@ def test_native_filter_crosses_empty_pages_before_actual_matches_and_rejects_sca
     site.enroll_fit_ap(late,ac)
     address=site.register_management_address(late,"PRIMARY","192.0.2.200")
     site.bind_source_device(SourceDeviceKey(source,generation,50),late)
-    assert _publish_verified_fit_ap_optical(scope,((late,address,"GE1/0/1",ac,source,generation,105,-8.5,-4.0,"d"*64),))
+    assert _publish_verified_fit_ap_optical(scope,((late,address,"GE1/0/1",ac,source,generation,105,-8.5,-4.0,"unknown","unknown","d"*64),))
     app=FastAPI();app.add_middleware(DesktopSessionMiddleware,token=_TOKEN)
     install_persistent_trackside_ap_route(app,scope,_LAUNCH)
     headers={DESKTOP_SESSION_HEADER:_TOKEN}
