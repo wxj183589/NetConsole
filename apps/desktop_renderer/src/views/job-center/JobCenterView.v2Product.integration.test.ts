@@ -768,6 +768,68 @@ describe('JobCenterView V2 product integration', () => {
     }
   })
 
+  it('reads exact completed configuration Facts from the selected persisted task',async()=>{
+    const row={session_id:29,task_id:28,operation:'CONFIG_SNAPSHOT',state:'COMPLETED',device_id:11,address_id:22,role:'BACKUP',
+      device_name:'历史交换机',current_address:'127.0.0.1',admitted_at_ns:100,completed_at_ns:200,outcome:'OBSERVED',fact_count:2,
+      raw_receipt_sha256:'a'.repeat(64),quick_ping_fact_evidence:null,first_probe_received_at:null,last_probe_received_at:null}
+    const list={site_id:scope.siteId,launch_id:scope.launchId,items:[row],next_cursor:null,unknown_time_count:0}
+    const content={site_id:scope.siteId,launch_id:scope.launchId,device_id:'11',address_id:'22',task_id:'28',observed_at_ns:'200',
+      running:'system-view\ninterface X',saved:'system-view\nsave',comparison:null}
+    mocks.apiRequest.mockResolvedValueOnce(list).mockResolvedValueOnce(content)
+    const wrapper=mount(PersistentTaskHistory,{props:scope,global:{stubs:{'el-button':ButtonStub,RouterLink:true}}})
+    try{
+      await wrapper.get('[data-testid="v2-task-history-query"]').trigger('click');await flushPromises()
+      await wrapper.get('[data-testid="v2-task-config-facts"]').trigger('click');await flushPromises()
+      const request=new URL(mocks.apiRequest.mock.calls[1][0],'http://localhost')
+      expect(request.pathname).toBe('/api/v2/integer/catalog/config-snapshot/28')
+      expect(request.searchParams.get('device_id')).toBe('11')
+      expect(request.searchParams.get('address_id')).toBe('22')
+      expect(wrapper.get('[data-testid="v2-task-config-running"]').text()).toContain('interface X')
+      expect(wrapper.get('[data-testid="v2-task-config-saved"]').text()).toContain('save')
+    }finally{wrapper.unmount()}
+  })
+
+  it('hides configuration Facts without a complete receipt and reports exact-reader failures',async()=>{
+    const base={session_id:29,task_id:28,operation:'CONFIG_SNAPSHOT',state:'COMPLETED',device_id:11,address_id:22,role:'BACKUP',
+      device_name:'历史交换机',current_address:'127.0.0.1',admitted_at_ns:100,completed_at_ns:200,outcome:'OBSERVED',fact_count:2,
+      raw_receipt_sha256:'a'.repeat(64),quick_ping_fact_evidence:null,first_probe_received_at:null,last_probe_received_at:null}
+    mocks.apiRequest.mockResolvedValueOnce({site_id:scope.siteId,launch_id:scope.launchId,items:[{...base,fact_count:null,raw_receipt_sha256:null}],next_cursor:null,unknown_time_count:0})
+      .mockResolvedValueOnce({site_id:scope.siteId,launch_id:scope.launchId,items:[base],next_cursor:null,unknown_time_count:0})
+      .mockRejectedValueOnce(new Error('snapshot unavailable'))
+    const wrapper=mount(PersistentTaskHistory,{props:scope,global:{stubs:{'el-button':ButtonStub,RouterLink:true}}})
+    try{
+      const query=wrapper.get('[data-testid="v2-task-history-query"]')
+      await query.trigger('click');await flushPromises()
+      expect(wrapper.find('[data-testid="v2-task-config-facts"]').exists()).toBe(false)
+      await query.trigger('click');await flushPromises()
+      await wrapper.get('[data-testid="v2-task-config-facts"]').trigger('click');await flushPromises()
+      expect(wrapper.find('[data-testid="v2-task-config-detail"]').exists()).toBe(false)
+      expect(wrapper.get('[role="alert"]').text()).toContain('配置 Facts 无法核实')
+    }finally{wrapper.unmount()}
+  })
+
+  it('aborts and discards an outdated configuration Facts response after re-query',async()=>{
+    const row={session_id:29,task_id:28,operation:'CONFIG_SNAPSHOT',state:'COMPLETED',device_id:11,address_id:22,role:'BACKUP',
+      device_name:'历史交换机',current_address:'127.0.0.1',admitted_at_ns:100,completed_at_ns:200,outcome:'OBSERVED',fact_count:2,
+      raw_receipt_sha256:'a'.repeat(64),quick_ping_fact_evidence:null,first_probe_received_at:null,last_probe_received_at:null}
+    const list={site_id:scope.siteId,launch_id:scope.launchId,items:[row],next_cursor:null,unknown_time_count:0}
+    let release!:(value:unknown)=>void
+    mocks.apiRequest.mockResolvedValueOnce(list).mockImplementationOnce(()=>new Promise(resolve=>{release=resolve})).mockResolvedValueOnce(list)
+    const wrapper=mount(PersistentTaskHistory,{props:scope,global:{stubs:{'el-button':ButtonStub,RouterLink:true}}})
+    try{
+      const query=wrapper.get('[data-testid="v2-task-history-query"]')
+      await query.trigger('click');await flushPromises()
+      await wrapper.get('[data-testid="v2-task-config-facts"]').trigger('click');await flushPromises()
+      const signal=mocks.apiRequest.mock.calls[1][1].signal as AbortSignal
+      expect(signal.aborted).toBe(false)
+      await query.trigger('click');await flushPromises()
+      expect(signal.aborted).toBe(true)
+      release({site_id:scope.siteId,launch_id:scope.launchId,device_id:'11',address_id:'22',task_id:'28',observed_at_ns:'200',running:'old',saved:'old',comparison:null})
+      await flushPromises()
+      expect(wrapper.find('[data-testid="v2-task-config-detail"]').exists()).toBe(false)
+    }finally{release?.({});wrapper.unmount()}
+  })
+
   it('shows verified original LLDP neighbors with no historical Static association inference',async()=>{
     const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
     await flushPromises()
