@@ -478,6 +478,21 @@ def test_real_fit_ap_ten_gigabit_fixture_keeps_absent_port_separate():
     assert selected["tx_power"] == "-5.21"
 
 
+def test_fit_ap_diagnosis_preserves_module_and_optical_status_without_power():
+    output = (
+        "GigabitEthernet1/0/9 transceiver diagnostic information:\n"
+        "  Module status: failed\n"
+        "  Optical status: alarm\n"
+    )
+
+    [snapshot] = parse_fit_ap_transceiver_diagnosis_snapshots(output)
+
+    assert snapshot["module_status"] == "failed"
+    assert snapshot["optical_status"] == "alarm"
+    assert snapshot.get("rx_power") is None
+    assert snapshot.get("tx_power") is None
+
+
 def test_transceiver_parsers_mark_explicitly_absent_module():
     for parser, heading in (
         (parse_transceivers, "transceiver information"),

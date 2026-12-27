@@ -257,7 +257,8 @@ def publish_native_fit_ap_optical(
             values = tuple((
                 request.fit_ap_id, request.address_id, row["optical_interface_normalized"], request.ac_id,
                 request.target.source_id, request.target.generation_id, stamp, _power(row["rx_power"]),
-                _power(row["tx_power"]), approval.receipt_sha256,
+                _power(row["tx_power"]), row.get("module_status") or "unknown",
+                row.get("optical_status") or "unknown", approval.receipt_sha256,
             ) for row in rows)
             if admission is None:
                 if not _publish_verified_fit_ap_optical(site, values, stop=stop):
@@ -366,7 +367,9 @@ def read_native_fit_ap_optical_history(site, root, *, fit_ap_id, address_id, rol
                 "completed_at_ns":str(item.observed_at_ns),"role":item.role,"address":address,
                 "raw_receipt_sha256":item.raw_receipt_sha256,
                 "observations":[{"interface":row["optical_interface_normalized"],"rx_dbm":_power(row["rx_power"]),
-                                 "tx_dbm":_power(row["tx_power"])} for row in rows]})
+                                 "tx_dbm":_power(row["tx_power"]),
+                                 "module_status":row.get("module_status") or "unknown",
+                                 "optical_status":row.get("optical_status") or "unknown"} for row in rows]})
     if not site.active():
         raise PermissionError("native optical History lease ended")
     boundary=scanned[limit-1] if len(scanned)>limit else None

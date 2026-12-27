@@ -11,7 +11,8 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, _commit_collection_finish, _prepare_collection_finish, _tasks_history_transaction,
 )
 
-_READ = """SELECT fit_ap_id,address_id,interface,ac_id,source_id,generation_id,observed_at_ns,rx_dbm,tx_dbm,evidence
+_READ = """SELECT fit_ap_id,address_id,interface,ac_id,source_id,generation_id,observed_at_ns,rx_dbm,tx_dbm,
+                  module_status,optical_status,evidence
            FROM fit_ap_optical_current
            WHERE fit_ap_id=? AND address_id=? AND interface=?"""
 
@@ -41,12 +42,13 @@ def _write_fit_ap_optical_current(db, site, rows, *, schema="main"):
             raise ValueError("FIT-AP optical evidence is stale or conflicts at the same timestamp")
         db.execute(
             f"""INSERT INTO {table}
-               (fit_ap_id,address_id,interface,ac_id,source_id,generation_id,observed_at_ns,rx_dbm,tx_dbm,evidence)
-               VALUES (?,?,?,?,?,?,?,?,?,?)
+               (fit_ap_id,address_id,interface,ac_id,source_id,generation_id,observed_at_ns,rx_dbm,tx_dbm,
+                module_status,optical_status,evidence)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(fit_ap_id,address_id,interface) DO UPDATE SET
                  ac_id=excluded.ac_id,source_id=excluded.source_id,generation_id=excluded.generation_id,
                  observed_at_ns=excluded.observed_at_ns,rx_dbm=excluded.rx_dbm,tx_dbm=excluded.tx_dbm,
-                 evidence=excluded.evidence""", row,
+                 module_status=excluded.module_status,optical_status=excluded.optical_status,evidence=excluded.evidence""", row,
         )
     if any(db.execute(read, row[:3]).fetchone() != row for row in rows):
         raise ValueError("FIT-AP optical Dynamic rows differ from captured evidence")
@@ -148,7 +150,8 @@ def read_fit_ap_optical_current(site, *, fit_ap_id: int, address_id: int, after:
             _qualify(dynamic, site.site_id)
             while len(selected) <= limit:
                 candidates = dynamic.execute(
-                    """SELECT interface,ac_id,source_id,generation_id,observed_at_ns,rx_dbm,tx_dbm
+                    """SELECT interface,ac_id,source_id,generation_id,observed_at_ns,rx_dbm,tx_dbm,
+                              module_status,optical_status
                        FROM fit_ap_optical_current WHERE fit_ap_id=? AND address_id=? AND ac_id=? AND interface>?
                        ORDER BY interface LIMIT ?""",
                     (fit_ap_id, address_id, ac_id, physical_after, chunk_size),

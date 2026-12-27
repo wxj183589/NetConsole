@@ -68,7 +68,7 @@ def test_optical_return_proves_controller_before_any_import_publication(isolated
     receipt_sha=sha256(receipt).hexdigest()
     observations=transfer._optical_return_rows(payload)
     _publish_verified_fit_ap_optical(owner,tuple((ap,address,row["interface"],ac,source,generation,100,
-        row["rx_dbm"],row["tx_dbm"],receipt_sha) for row in observations))
+        row["rx_dbm"],row["tx_dbm"],row["module_status"],row["optical_status"],receipt_sha) for row in observations))
     finish_collection_task(owner,admission,outcome="OBSERVED",fact_count=len(observations),raw_receipt_sha256=receipt_sha,
         raw_file_id="1"*32,receipt_file_id="2"*32,raw_locator=locator,observed_at_ns=110)
 

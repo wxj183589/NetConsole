@@ -85,10 +85,11 @@ onUnmounted(reset)
     <template v-else-if="page">
       <p v-if="!page.items.length" role="status">本页无已验证的当前光衰记录。</p>
       <table v-else>
-        <thead><tr><th>接口</th><th>接收 (dBm)</th><th>发送 (dBm)</th><th>观测时间 (Unix ns)</th></tr></thead>
+        <thead><tr><th>接口</th><th>模块 / 光状态</th><th>接收 (dBm)</th><th>发送 (dBm)</th><th>观测时间 (Unix ns)</th></tr></thead>
         <tbody>
           <tr v-for="row in page.items" :key="row.interface">
             <td>{{ row.interface }}</td>
+            <td>{{ row.module_status ?? 'unknown' }} / {{ row.optical_status ?? 'unknown' }}</td>
             <td>{{ row.rx_dbm ?? '未记录' }}</td>
             <td>{{ row.tx_dbm ?? '未记录' }}</td>
             <td>{{ row.observed_at_ns }}</td>

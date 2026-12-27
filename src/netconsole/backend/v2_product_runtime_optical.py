@@ -268,7 +268,8 @@ def _verify_native_optical_page(site,root,rows,*,fit_ap_id,address_id,target,loc
     interfaces=[row[0] for row in proof_rows]
     with closing(site._open("dynamic")) as db:
         _qualify(db,site.site_id)
-        physical=db.execute("SELECT interface,ac_id,source_id,generation_id,observed_at_ns,rx_dbm,tx_dbm,evidence "
+        physical=db.execute("SELECT interface,ac_id,source_id,generation_id,observed_at_ns,rx_dbm,tx_dbm,"
+            "module_status,optical_status,evidence "
             "FROM fit_ap_optical_current WHERE fit_ap_id=? AND address_id=? AND interface IN ("
             + ",".join("?" for _ in interfaces)+")",(fit_ap_id,address_id,*interfaces)).fetchall()
     by_interface={row[0]:row for row in physical}
@@ -328,7 +329,9 @@ def _verify_native_optical_page(site,root,rows,*,fit_ap_id,address_id,target,loc
                 raise ValueError("optical Current native receipt/Raw scope differs")
             parsed=_fit_ap_optical_rows(payload)
             expected={row["optical_interface_normalized"]:(
-                row["optical_interface_normalized"],ac_id,source,generation,stamp,_power(row["rx_power"]),_power(row["tx_power"]))
+                row["optical_interface_normalized"],ac_id,source,generation,stamp,_power(row["rx_power"]),
+                _power(row["tx_power"]),row.get("module_status") or "unknown",
+                row.get("optical_status") or "unknown")
                 for row in parsed}
             if len(expected)!=len(parsed) or len(parsed)!=item.fact_count or any(expected.get(row[0])!=row for row in selected):
                 raise ValueError("optical Current differs from verified original interface Facts")
@@ -347,7 +350,9 @@ def _verify_peer_optical_group(site, root, item, *, ac_id, stamp, selected):
         except (AttributeError, KeyError, TypeError) as exc:
             raise ValueError("optical Current peer receipt is malformed") from exc
         expected = {row["interface"]: (row["interface"], ac_id, item.source_id, item.generation_id,
-                     captured_at, row["rx_dbm"], row["tx_dbm"]) for row in parsed}
+                     captured_at, row["rx_dbm"], row["tx_dbm"],
+                     row.get("module_status") or "unknown",row.get("optical_status") or "unknown")
+                    for row in parsed}
         if (evidence != "ORIGINAL_RECEIPT_REPARSED_AND_TASK_INDEX" or captured_at != stamp
                 or len(expected) != len(parsed) or any(expected.get(row[0]) != row for row in selected)):
             raise ValueError("optical Current differs from verified peer interface Facts")
