@@ -1259,7 +1259,8 @@ it.each(['partial', 'cancelled'] as const)('binds %s AC batch evidence to the ex
     throw new Error('HTTP 403')
   })
   mocks.getCollectionHistory.mockReset().mockImplementation(async (historyScope) => {
-    const item = [first, fourth].find(target => target.ac_id === historyScope.deviceId)
+    const item = [first, fourth].find(target => target.ac_id === historyScope.deviceId && target.address_id === historyScope.addressId
+      && target.session_id === historyScope.collectionId && target.task_id === historyScope.taskId && target.role === historyScope.role)
     if (!item) return { items: [], next_cursor: null }
     return {
       site_id: scope.siteId, launch_id: scope.launchId, operation: 'AC_FIT_AP_RESOURCES',
@@ -1290,7 +1291,7 @@ it.each(['partial', 'cancelled'] as const)('binds %s AC batch evidence to the ex
     expect(wrapper.get(view).text()).toContain('192.0.2.9 · 备用管理地址')
     expect(mocks.getCollectionHistory).toHaveBeenCalledWith(expect.objectContaining({
       operation: 'AC_FIT_AP_RESOURCES', deviceId: first.ac_id, addressId: first.address_id,
-      collectionId: first.session_id, role: first.role,
+      collectionId: first.session_id, taskId: first.task_id, role: first.role,
     }), expect.anything())
     expect(wrapper.get(output).text()).toContain('Backup actual output\n<raw text>')
     await wrapper.get('[data-testid="native-ac-batch-evidence-command"]').setValue('display wlan ap all address')

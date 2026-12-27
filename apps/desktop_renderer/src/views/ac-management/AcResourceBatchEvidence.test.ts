@@ -39,7 +39,7 @@ it('checks the exact AC, address, role, task, session and receipt in History bef
   expect(api.getV2CollectionTaskStatus).toHaveBeenCalledOnce()
   expect(api.getV2CollectionHistory).toHaveBeenCalledWith({
     ...scope, operation: 'AC_FIT_AP_RESOURCES', deviceId: item.ac_id, addressId: item.address_id,
-    collectionId: item.session_id, role: 'BACKUP',
+    collectionId: item.session_id, taskId: item.task_id, role: 'BACKUP',
   }, { limit: 20, signal: expect.any(AbortSignal) })
   expect(api.getV2CollectionHistoryRawEvidence).toHaveBeenCalledWith(
     scope, item.task_id, item.raw_receipt_sha256, expect.any(AbortSignal),

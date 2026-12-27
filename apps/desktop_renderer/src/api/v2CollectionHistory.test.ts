@@ -27,10 +27,11 @@ describe('native collection History paging', () => {
     mocks.apiRequest.mockResolvedValue(emptyPage())
     await getV2CollectionHistory({
       siteId: '1', launchId: 'a'.repeat(32), operation: 'AC_FIT_AP_RESOURCES',
-      deviceId: '4', addressId: '5', collectionId: '6', role: 'BACKUP',
+      deviceId: '4', addressId: '5', collectionId: '6', taskId: '7', role: 'BACKUP',
     })
     const query = new URL(mocks.apiRequest.mock.calls.at(-1)![0], 'http://localhost').searchParams
     expect(query.get('collection_id')).toBe('6')
+    expect(query.get('task_id')).toBe('7')
     expect(query.get('role')).toBe('BACKUP')
   })
 

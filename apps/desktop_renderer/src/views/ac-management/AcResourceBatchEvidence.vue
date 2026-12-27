@@ -52,12 +52,15 @@ watch(evidenceKey, async (key, _previous, onCleanup) => {
     const history = await getV2CollectionHistory({
       siteId: scope.siteId, launchId: scope.launchId, operation: 'AC_FIT_AP_RESOURCES',
       deviceId: String(item.ac_id), addressId: String(item.address_id), collectionId: String(item.session_id), role: item.role,
+      taskId: String(item.task_id),
     }, { limit: 20, signal: request.signal })
+    if (!stillCurrent()) return
     const exact = history.evidence === 'COMMITTED_RAW_AND_CURRENT_INDEX'
       && String(history.site_id) === scope.siteId && history.launch_id === scope.launchId
       && history.operation === 'AC_FIT_AP_RESOURCES' && String(history.device_id) === String(item.ac_id)
       && String(history.address_id) === String(item.address_id)
-      && history.items.some(row => String(row.task_id) === String(item.task_id)
+      && history.items.some(row => row.site_id === scope.siteId && row.operation === 'AC_FIT_AP_RESOURCES'
+        && String(row.task_id) === String(item.task_id)
         && String(row.session_id) === String(item.session_id) && row.device_id === String(item.ac_id)
         && row.address_id === String(item.address_id) && row.role === item.role
         && row.raw_receipt_sha256 === item.raw_receipt_sha256 && row.outcome === (item.state === 'observed' ? 'OBSERVED' : 'RAW_ONLY')
