@@ -1548,6 +1548,9 @@ class GroundUnattendedSupervisor:
         run = self.repository.get_active_run()
         self._schedule_arp_poll(profile, run)
         self._retry_syslog_batch_recovery_if_due()
+        if str((run or {}).get("state") or "").upper() == "STARTING":
+            self._recover_on_start()
+            return
         if run is None:
             self._retry_pending_archives_if_due()
             self._retry_incomplete_operation_recovery_if_due()
