@@ -171,6 +171,49 @@ def test_supervisor_keeps_scheduler_alive_when_startup_recovery_fails() -> None:
     }]
 
 
+def test_supervisor_retries_fatal_tick_state_persistence_without_exiting() -> None:
+    event_attempts = 0
+    ticks = 0
+
+    def add_event(**_values):
+        nonlocal event_attempts
+        event_attempts += 1
+        if event_attempts == 1:
+            raise OSError("database temporarily unavailable")
+
+    supervisor = object.__new__(GroundUnattendedSupervisor)
+    supervisor.site_id = "site-a"
+    supervisor.repository = SimpleNamespace(
+        get_active_run=lambda: None,
+        add_event=add_event,
+    )
+    supervisor._stop_event = threading.Event()
+    supervisor._wake_event = threading.Event()
+    supervisor.tick_seconds = 0
+    supervisor._tick_error_fingerprint = ""
+    supervisor._tick_error_started_at = 0.0
+    supervisor._tick_error_last_at = 0.0
+    supervisor._tick_error_summary_at = 0.0
+    supervisor._tick_error_count = 0
+    supervisor._tick_consecutive_failure_count = 0
+    supervisor._recover_on_start = lambda: None
+
+    def fail_until_retried() -> None:
+        nonlocal ticks
+        ticks += 1
+        if ticks == 5:
+            supervisor._stop_event.set()
+            return
+        raise RuntimeError("transient scheduler failure")
+
+    supervisor._tick = fail_until_retried
+
+    supervisor._run()
+
+    assert ticks == 5
+    assert event_attempts == 2
+
+
 def test_supervisor_closes_scheduler_resources_when_syslog_stop_raises() -> None:
     closed: list[str] = []
 
