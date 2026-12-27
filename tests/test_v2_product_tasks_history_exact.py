@@ -98,6 +98,23 @@ def test_exact_tasks_summary_prefers_lease_loss_over_missing_task(collection_raw
     assert response.headers["cache-control"] == "no-store"
 
 
+def test_tasks_history_page_preserves_source_generation_identity(collection_raw_pair, monkeypatch):
+    view, admission, _raw, _receipt = collection_raw_pair
+    app, token, launch = _open_closed_app(view, monkeypatch)
+    with app as opened, TestClient(opened) as client:
+        response = client.get(
+            "/api/v2/integer/tasks/history",
+            params={"site_id": str(view.site_id), "requested_launch_id": launch,
+                    "operation": admission.operation},
+            headers={"x-netconsole-session": token},
+        )
+    assert response.status_code == 200, response.text
+    item = next(row for row in response.json()["items"] if row["task_id"] == admission.task_id)
+    assert item["source_id"] == admission.source_id
+    assert item["generation_id"] == admission.generation_id
+    assert item["raw_receipt_sha256"] is None
+
+
 @pytest.mark.parametrize("damage", ["missing", "owner", "source", "generation"])
 def test_exact_tasks_summary_rejects_session_mismatch_without_writing(collection_raw_pair, monkeypatch, damage):
     view, admission, raw, receipt = collection_raw_pair

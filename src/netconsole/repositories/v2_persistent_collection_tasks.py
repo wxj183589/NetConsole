@@ -1576,7 +1576,8 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
                 continue
             if device_id is not None and device != device_id or address_id is not None and (address, role) != (address_id, target_role):
                 continue
-            items.append(dict(session_id=sid, task_id=tid, operation=op, state=persisted, device_id=device,
+            items.append(dict(session_id=sid, task_id=tid, operation=op, state=persisted,
+                              source_id=source, generation_id=generation, device_id=device,
                               address_id=address, role=role,
                               admitted_at_ns=None if op == "QUICK_PING" else admitted,
                               completed_at_ns=None if op == "QUICK_PING" else completed,
