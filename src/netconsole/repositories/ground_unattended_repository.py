@@ -2437,6 +2437,42 @@ class GroundUnattendedRepository:
                 (*params, self.site_id, run_id),
             )
 
+    def set_run_scheduling_paused(
+        self, run_id: str, *, expected_state: str, paused: bool
+    ) -> bool:
+        if (expected_state, paused) not in {("RUNNING", True), ("PAUSED", False)}:
+            raise ValueError("invalid ground scheduling state transition")
+        next_state = "PAUSED" if paused else "RUNNING"
+        event_type = "scheduling_paused" if paused else "scheduling_resumed"
+        title = "深度采集调度已暂停" if paused else "深度采集调度已继续"
+        message = "全车心跳检测与 AC 轮询继续运行。" if paused else ""
+        now = _now()
+        with self._transaction() as conn:
+            cursor = conn.execute(
+                "UPDATE ground_unattended_runs "
+                "SET state=?, paused=?, updated_at=? "
+                "WHERE site_id=? AND run_id=? AND UPPER(state)=? "
+                "AND NOT EXISTS ("
+                "SELECT 1 FROM ground_unattended_operations "
+                "WHERE site_id=? AND run_id=? "
+                "AND UPPER(operation_state) IN ('PENDING','RUNNING')"
+                ")",
+                (
+                    next_state, int(paused), now, self.site_id, run_id,
+                    expected_state, self.site_id, run_id,
+                ),
+            )
+            if cursor.rowcount != 1:
+                return False
+            conn.execute(
+                "INSERT INTO ground_unattended_events("
+                "site_id, run_id, ts, event_type, severity, train_id, mr_id, "
+                "title, message, details_json"
+                ") VALUES(?, ?, ?, ?, 'info', '', '', ?, ?, '{}')",
+                (self.site_id, run_id, now, event_type, title, message),
+            )
+        return True
+
     def upsert_train_state(
         self,
         run_id: str,

@@ -1742,27 +1742,16 @@ class GroundUnattendedSupervisor:
                 and run is not None
                 and str(run.get("state") or "").upper() == "RUNNING"
             ):
-                self.repository.update_run(
-                    str(run["run_id"]), state="PAUSED", paused=True
-                )
-                self.repository.add_event(
-                    run_id=str(run["run_id"]),
-                    event_type="scheduling_paused",
-                    title="深度采集调度已暂停",
-                    message="全车心跳检测与 AC 轮询继续运行。",
+                self.repository.set_run_scheduling_paused(
+                    str(run["run_id"]), expected_state="RUNNING", paused=True
                 )
             elif (
                 command.action == "resume"
                 and run is not None
                 and str(run.get("state") or "").upper() == "PAUSED"
             ):
-                self.repository.update_run(
-                    str(run["run_id"]), state="RUNNING", paused=False
-                )
-                self.repository.add_event(
-                    run_id=str(run["run_id"]),
-                    event_type="scheduling_resumed",
-                    title="深度采集调度已继续",
+                self.repository.set_run_scheduling_paused(
+                    str(run["run_id"]), expected_state="PAUSED", paused=False
                 )
             elif command.action == "stop" and run is not None:
                 self._manual_start = False

@@ -1895,7 +1895,15 @@ class GroundUnattendedApplicationService:
                 "仅运行中的无人值守任务可以暂停",
                 status_code=409,
             )
-        self._request_control_action("pause")
+        if not self.repository.set_run_scheduling_paused(
+            str(run["run_id"]), expected_state="RUNNING", paused=True
+        ):
+            raise GroundUnattendedError(
+                "RUN_NOT_PAUSABLE",
+                "当前运行状态已变化，未暂停调度",
+                status_code=409,
+            )
+        self.supervisor.profile_updated()
         return GroundActionResponseDTO(
             state="PAUSED",
             run_id=str(run["run_id"]),
@@ -1911,7 +1919,15 @@ class GroundUnattendedApplicationService:
                 "仅已暂停的无人值守任务可以继续",
                 status_code=409,
             )
-        self._request_control_action("resume")
+        if not self.repository.set_run_scheduling_paused(
+            str(run["run_id"]), expected_state="PAUSED", paused=False
+        ):
+            raise GroundUnattendedError(
+                "RUN_NOT_RESUMABLE",
+                "当前运行状态已变化，未继续调度",
+                status_code=409,
+            )
+        self.supervisor.profile_updated()
         return GroundActionResponseDTO(
             state="RUNNING", run_id=str(run["run_id"]), message="深度采集调度将继续"
         )
