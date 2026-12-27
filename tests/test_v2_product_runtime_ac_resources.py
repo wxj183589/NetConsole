@@ -320,6 +320,26 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
             assert raw_only.status_code==200 and raw_only.json()["status"]=="raw_only",raw_only.text
             evidence=owner.read_collection_evidence(int(raw_only.json()["task_id"]))
             assert evidence.task.state=="RAW_ONLY" and all(value=="% Unrecognized command" for value in json.loads(evidence.payload).values())
+            history_url = "/api/v2/integer/collection-history"
+            history_scope = query | {
+                "operation": "AC_FIT_AP_RESOURCES", "device_id": str(ac), "address_id": str(backup), "role": "BACKUP",
+            }
+            latest = client.get(history_url, params=history_scope, headers=headers)
+            assert latest.status_code == 200, latest.text
+            assert [int(row["task_id"]) for row in latest.json()["items"]] == [evidence.task.task_id]
+            exact_scope = history_scope | {"task_id": task_id, "collection_id": str(proof.task.session_id)}
+            first_history = client.get(history_url, params=exact_scope, headers=headers)
+            assert first_history.status_code == 200, first_history.text
+            assert first_history.json()["items"] == history.json()["items"]
+            assert first_history.json()["next_cursor"] is None
+            first_raw = client.get(f"{history_url}/{task_id}/raw", params=query, headers=headers)
+            assert first_raw.status_code == 200 and json.loads(first_raw.content) == _OUTPUTS
+            assert first_raw.headers["x-netconsole-raw-receipt-sha256"] == proof.item.raw_receipt_sha256
+            for mismatch in ({"collection_id": str(evidence.task.session_id)}, {"role": "PRIMARY"}):
+                wrong = client.get(history_url, params=exact_scope | mismatch, headers=headers)
+                assert wrong.status_code == 200 and wrong.json()["items"] == []
+            cursor = {"after_observed_at_ns": str(proof.item.observed_at_ns), "after_task_id": task_id}
+            assert client.get(history_url, params=exact_scope | cursor, headers=headers).status_code == 400
             assert client.get(path,params=params,headers=headers).json()["items"][0]["ap_name"]=="AP-01"
             with closing(site._open("history")) as db:
                 assert db.execute("SELECT count(*) FROM fit_ap_resource_facts").fetchone()==(1,)

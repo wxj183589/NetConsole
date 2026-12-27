@@ -82,7 +82,7 @@ from netconsole.repositories.v2_persistent_catalog import (
 )
 from netconsole.repositories.v2_persistent_collection_tasks import (
     read_closed_collection_raw, read_closed_collection_task, read_collection_history, read_collection_raw_evidence,
-    read_collection_task,
+    read_collection_history_task, read_collection_task,
     validate_collection_history_tasks_binding,
 )
 from netconsole.backend.v2_unattended_history_export import (
@@ -787,7 +787,7 @@ def open_v2_persistent_catalog(
             device_id: str | None = None, address_id: str | None = None, after_observed_at_ns: str = "0",
             before_observed_at_ns: str | None = None, limit: int = Query(default=100, ge=1, le=100),
             collection_id: str | None = None, role: str | None = None,
-            after_task_id: str | None = None,
+            after_task_id: str | None = None, task_id: str | None = None,
         ) -> dict:
             response.headers.update(_NO_STORE)
             if getattr(request.state, "desktop_session_authenticated", False) is not True:
@@ -797,7 +797,7 @@ def open_v2_persistent_catalog(
             keys = [key for key, _ in request.query_params.multi_items()]
             allowed = {
                 "site_id", "requested_launch_id", "operation", "device_id", "address_id",
-                "collection_id", "role", "after_observed_at_ns", "before_observed_at_ns", "limit", "after_task_id",
+                "collection_id", "role", "after_observed_at_ns", "before_observed_at_ns", "limit", "after_task_id", "task_id",
             }
             if len(keys) != len(set(keys)) or set(keys) - allowed:
                 raise HTTPException(400, "invalid collection History query", headers=_NO_STORE)
@@ -824,7 +824,24 @@ def open_v2_persistent_catalog(
                     require_id(after)
                 if before is not None and require_id(before) <= after:
                     raise ValueError
-                if "history" in site.domains:
+                exact_task = _optional_id(task_id)
+                if exact_task is not None:
+                    if operation != "AC_FIT_AP_RESOURCES" or collection is None or role is None or cursor_task is not None:
+                        raise ValueError
+                    if "history" in site.domains:
+                        item = read_collection_history_task(site, exact_task)
+                    else:
+                        if runtime_ac_resources is None or not runtime_ac_resources.owns_task(exact_task):
+                            raise PermissionError("exact AC resource History requires the current owner")
+                        item = live_finite_task_evidence(exact_task).item
+                    items = (item,) if item is not None and (
+                        item.operation, item.device_id, item.address_id, item.role, item.session_id
+                    ) == (operation, device, address, role, collection) and (
+                        item.observed_at_ns >= after and (before is None or item.observed_at_ns < before)
+                    ) else ()
+                    if "history" in site.domains:
+                        validate_collection_history_tasks_binding(site, items)
+                elif "history" in site.domains:
                     items = read_collection_history(
                         site, operation=operation, device_id=device, address_id=address,
                         after_observed_at_ns=after, before_observed_at_ns=before, limit=limit,
