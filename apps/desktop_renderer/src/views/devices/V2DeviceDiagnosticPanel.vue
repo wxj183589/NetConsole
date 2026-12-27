@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
+import V2DeviceSoftwareVersionHistory from './V2DeviceSoftwareVersionHistory.vue'
 import type { InventoryDetail } from '../../api/v2DeviceInventory'
 import { canRequestV2NativeCollection, requestV2DeviceDiagnosticBatch, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import { getRuntimeConfig } from '../../platform/runtime'
@@ -192,6 +193,9 @@ async function collectBatch(): Promise<void> {
       :key="`${historyGeneration}-${item.device_id}-${item.address_id}`" :site-id="siteId" :launch-id="launchId"
       operation="DEVICE_DIAGNOSTIC" :device-id="item.device_id" :address-id="item.address_id"
       :address-role="addresses.find(row => identity(row.address_id) === item.address_id)?.role" :auto-load="true" />
+    <V2DeviceSoftwareVersionHistory v-if="selectedAddress && supportedDevice && approvedTargetScope()"
+      :key="historyGeneration" :site-id="siteId" :launch-id="launchId"
+      :device-id="deviceId" :address-id="identity(selectedAddress.address_id)" />
   </section>
 </template>
 

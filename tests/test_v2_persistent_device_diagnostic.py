@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 from fastapi import FastAPI
@@ -80,7 +81,8 @@ def test_device_diagnostic_route_requires_exact_private_native_dispatch(monkeypa
     monkeypatch.setattr(routes, "ProductRuntimeConfigSnapshotCoordinator", Owner)
     monkeypatch.setattr(routes, "CollectionScheduler", Scheduler)
     scheduler = Scheduler()
-    active = lambda: True
+    def active():
+        return True
     site = SimpleNamespace(site_id=7, directory=tmp_path / "7", active=active)
     app = FastAPI()
 
@@ -168,3 +170,67 @@ def test_software_version_current_route_returns_exact_integer_scope_as_strings(m
         assert result.headers["cache-control"] == "no-store"
         assert client.get(endpoint, params={**params, "extra": "1"},
                           headers={DESKTOP_SESSION_HEADER: "d" * 32}).status_code == 400
+
+
+def test_software_version_history_route_pages_exact_integer_target(monkeypatch, tmp_path):
+    calls = []
+    owned = object()
+
+    def require_schema(site):
+        assert site is owned
+
+    @contextmanager
+    def hold_site():
+        yield owned, None, None
+
+    monkeypatch.setattr("netconsole.repositories.v2_config_snapshot_schema.require_device_diagnostic_schema", require_schema)
+
+    def read_history(site, **scope):
+        assert site is owned
+        calls.append(scope)
+        return (({
+            "task_id": 9007199254740997, "session_id": 9007199254740998, "site_id": 7,
+            "device_id": scope["device_id"], "address_id": scope["address_id"],
+            "source_id": 9007199254740999, "generation_id": 9007199254741001,
+            "role": "BACKUP", "observed_at_ns": "1735689600000000000", "evidence": "a" * 64,
+            "raw_receipt_sha256": "b" * 64,
+            "software_version": "Comware 7.1.070", "software_major": "7", "software_release": "7.1.070",
+        },), (1735689600000000000, 9007199254740997))
+
+    monkeypatch.setattr(
+        "netconsole.repositories.v2_persistent_device_software_version.read_device_software_version_history",
+        read_history,
+    )
+    site = SimpleNamespace(site_id=7, directory=tmp_path / "7", active=lambda: True)
+    runtime = SimpleNamespace(hold_site=hold_site)
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def authenticate(request, call_next):
+        request.state.desktop_session_authenticated = request.headers.get(DESKTOP_SESSION_HEADER) == "d" * 32
+        return await call_next(request)
+
+    routes.install_persistent_device_diagnostic_routes(app, site, "a" * 32, owner=None, scheduler=None, runtime=runtime)
+    endpoint = "/api/v2/integer/catalog/device-diagnostic/software-version/history"
+    params = {
+        "site_id": "7", "requested_launch_id": "a" * 32,
+        "device_id": "9007199254740993", "address_id": "9007199254740994", "limit": "1",
+    }
+    headers = {DESKTOP_SESSION_HEADER: "d" * 32}
+    with TestClient(app) as client:
+        denied = client.get(endpoint, params=params)
+        assert denied.status_code == 401
+        result = client.get(endpoint, params=params, headers=headers)
+        assert result.status_code == 200, result.text
+        body = result.json()
+        assert body["items"][0]["task_id"] == "9007199254740997"
+        assert body["items"][0]["generation_id"] == "9007199254741001"
+        assert body["items"][0]["raw_receipt_sha256"] == "b" * 64
+        assert body["next_cursor"] == {
+            "observed_at_ns": "1735689600000000000", "task_id": "9007199254740997",
+        }
+        cursor = params | {"after_observed_at_ns": "1735689600000000000", "after_task_id": "9007199254740997"}
+        assert client.get(endpoint, params=cursor, headers=headers).status_code == 200
+        assert calls[-1]["after"] == (1735689600000000000, 9007199254740997)
+        assert client.get(endpoint, params=params | {"after_task_id": "9"}, headers=headers).status_code == 400
+        assert client.get(endpoint, params=params | {"extra": "1"}, headers=headers).status_code == 400
