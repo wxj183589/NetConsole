@@ -146,7 +146,7 @@ def read_device_software_version_current(site, *, device_id: int, address_id: in
     with site.transaction_guard(), closing(site._open("static")) as static:
         target = static.execute(
             """SELECT 1 FROM devices AS d JOIN management_addresses AS a USING(device_id)
-               WHERE d.device_id=? AND d.kind IN ('switch','ac') AND d.retired=0 AND a.address_id=?""",
+               WHERE d.device_id=? AND d.kind IN ('switch','ac','mr') AND d.retired=0 AND a.address_id=?""",
             (device_id, address_id),
         ).fetchone()
         if target is None:

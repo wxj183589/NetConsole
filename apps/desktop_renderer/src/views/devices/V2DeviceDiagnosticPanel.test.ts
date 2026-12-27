@@ -86,6 +86,30 @@ describe('V2 device diagnostic entry', () => {
     expect(wrapper.text()).not.toContain('Comware 7.1.070')
   })
 
+  it('exposes the existing exact-address diagnostic and version history chain for an MR', async () => {
+    const mrDetail = { ...detail, device: { ...detail.device, kind: 'mr', name: 'MR' } } as InventoryDetail
+    const wrapper = mount(V2DeviceDiagnosticPanel, {
+      props: { siteId: '8', launchId: launch, detail: mrDetail },
+      global: { stubs: {
+        V2CollectionHistoryPanel: { props: ['operation', 'deviceId', 'addressId', 'autoLoad'],
+          template: '<div data-testid="diagnostic-history">{{ operation }} {{ deviceId }} {{ addressId }} {{ autoLoad }}</div>' },
+        V2DeviceSoftwareVersionHistory: { props: ['deviceId', 'addressId'],
+          template: '<div data-testid="device-software-version-history">{{ deviceId }} {{ addressId }}</div>' },
+        'el-button': { props: ['disabled', 'loading'], emits: ['click'],
+          template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>' },
+      } },
+    })
+    wrappers.push(wrapper)
+
+    await click(wrapper, '备 · 192.0.2.42')
+
+    expect(getDeviceSoftwareVersionCurrent).toHaveBeenLastCalledWith('8', launch, deviceId, '42')
+    expect(wrapper.find('[data-testid="device-software-version-history"]').exists()).toBe(true)
+    expect(m.canCollect).toHaveBeenLastCalledWith('device-diagnostic', deviceId, '42')
+    await click(wrapper, '采集诊断信息')
+    expect(m.collect).toHaveBeenCalledExactlyOnceWith({ operation: 'device-diagnostic', deviceId, addressId: '42' })
+  })
+
   it('submits only the explicitly checked exact integer management addresses to the Host batch caller', async () => {
     const wrapper = open()
     const checkboxes = wrapper.findAll('input[type=checkbox]')

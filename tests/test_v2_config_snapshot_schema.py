@@ -169,6 +169,26 @@ def test_device_software_version_current_and_history_are_bound_to_integer_target
         read_device_software_version_history(view, device_id=11, address_id=21)
 
 
+def test_device_software_version_current_accepts_registered_mobile_router(prior):
+    from netconsole.repositories.v2_persistent_device_software_version import read_device_software_version_current
+
+    view, backup, _ = prior
+    upgrade_stopped_config_schema(
+        view, backup_root=backup, recheck_stopped=lambda: True, capability="DEVICE_DIAGNOSTIC_SCHEMA_V1",
+    )
+    with sqlite3.connect(view.directory / "static.sqlite3") as db:
+        db.execute("INSERT INTO devices VALUES(12,'mr',0)")
+        db.execute("INSERT INTO management_addresses VALUES(22,12,'PRIMARY','192.0.2.12')")
+
+    result = read_device_software_version_current(view, device_id=12, address_id=22)
+
+    assert result == {
+        "status": "absent", "device_id": 12, "address_id": 22,
+        "observed_at_ns": None, "software_version": None, "software_major": None,
+        "software_release": None, "evidence": None,
+    }
+
+
 def test_device_software_version_consumer_replays_prior_task_with_live_static_catalog(prior, monkeypatch):
     from contextlib import contextmanager
     from hashlib import sha256
