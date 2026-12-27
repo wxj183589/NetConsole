@@ -1046,9 +1046,12 @@ def test_ready_archive_cold_receipt_retains_active_cleanup_state(legacy, monkeyp
 
 
 @pytest.mark.parametrize("same_operation_scope", [True, False], ids=["verified", "wrong-scope"])
-@pytest.mark.parametrize("ingress_pending", [False, True], ids=["raw-gap", "ingress-pending"])
+@pytest.mark.parametrize(
+    "syslog_failure",
+    ["raw-gap", "ingress-pending", "stop-timeout"],
+)
 def test_cold_recovery_keeps_stop_and_archive_raw_gap_reason_without_promoting_partial_raw(
-    legacy, monkeypatch, same_operation_scope, ingress_pending,
+    legacy, monkeypatch, same_operation_scope, syslog_failure,
 ):
     paths, _, repo, supervisor, client = legacy
     run_id = _start(client, supervisor)["run_id"]
@@ -1057,7 +1060,11 @@ def test_cold_recovery_keeps_stop_and_archive_raw_gap_reason_without_promoting_p
     original_write = runtime.RawStreamWriter.write
     update = repo.update_operation
     actual_stop = supervisor.syslog_receiver.stop
-    expected_failure = "SYSLOG_INGRESS_RECOVERY_REQUIRED" if ingress_pending else "SYSLOG_RAW_INCOMPLETE"
+    expected_failure = {
+        "raw-gap": "SYSLOG_RAW_INCOMPLETE",
+        "ingress-pending": "SYSLOG_INGRESS_RECOVERY_REQUIRED",
+        "stop-timeout": "SYSLOG_STOP_TIMEOUT",
+    }[syslog_failure]
 
     class LostTerminalPublication(RuntimeError):
         pass
@@ -1074,9 +1081,16 @@ def test_cold_recovery_keeps_stop_and_archive_raw_gap_reason_without_promoting_p
                 "alive_thread_names": [], "ingress_spool_bytes": 8,
                 "ingress_spool_state": "RECOVERY_REQUIRED"}
 
+    def stop_with_live_thread(**options):
+        return {**actual_stop(**options), "success": False, "data_complete": True,
+                "alive_thread_names": ["syslog-writer"], "ingress_spool_bytes": 0,
+                "ingress_spool_state": "EMPTY"}
+
     with monkeypatch.context() as hook:
-        if ingress_pending:
+        if syslog_failure == "ingress-pending":
             hook.setattr(supervisor.syslog_receiver, "stop", stop_with_pending_ingress)
+        elif syslog_failure == "stop-timeout":
+            hook.setattr(supervisor.syslog_receiver, "stop", stop_with_live_thread)
         else:
             hook.setattr(runtime.RawStreamWriter, "write", reject_second)
             _inject(supervisor.syslog_receiver, _SECOND)
@@ -1115,12 +1129,15 @@ def test_cold_recovery_keeps_stop_and_archive_raw_gap_reason_without_promoting_p
             if same_operation_scope:
                 assert receipt["failure_code"] == expected_failure
                 assert receipt["failure_reason"] == run["error_message"]
-                assert receipt["archive_outcome"] == {"kind": "RAW_INCOMPLETE"}
+                if syslog_failure == "stop-timeout":
+                    assert "archive_outcome" not in receipt
+                else:
+                    assert receipt["archive_outcome"] == {"kind": "RAW_INCOMPLETE"}
             else:
                 assert receipt["failure_code"] == "GROUND_OPERATION_RECOVERY_INCOMPLETE"
                 assert receipt["failure_reason"] != run["error_message"]
             assert receipt["result_summary"]["ping"] == {"success": True, "state": "RESIDENT"}
-            if ingress_pending:
+            if syslog_failure == "ingress-pending":
                 assert receipt["result_summary"]["syslog"]["ingress_spool_state"] == "RECOVERY_REQUIRED"
             assert cold_client.get(_ROOT + "/archives").json()["items"] == []
         assert cold_repo.get_run(run_id) == run and _active_raw(cold_repo, run_id) == before

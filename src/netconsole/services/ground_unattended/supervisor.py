@@ -1398,11 +1398,12 @@ class GroundUnattendedSupervisor:
                         "SYSLOG_RAW_INCOMPLETE",
                         "SYSLOG_PROJECTION_DEFERRED",
                         "SYSLOG_INGRESS_RECOVERY_REQUIRED",
+                        "SYSLOG_STOP_TIMEOUT",
                     }
                     and type(reason) is str and bool(reason.strip())
                     and any(
                         isinstance(item, dict) and item.get("component") == "syslog"
-                        and item.get("state") == "FAILED"
+                        and item.get("state") in {"FAILED", "TIMED_OUT"}
                         and item.get("code") == code and item.get("message") == reason
                         for item in stop_failures
                     )
