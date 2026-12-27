@@ -1884,7 +1884,7 @@ class GroundUnattendedApplicationService:
                 run_id=str(active["run_id"]),
                 message="当前无人值守运行已存在，无需重复启动",
             )
-        self.supervisor.request("start")
+        self._request_control_action("start")
         return GroundActionResponseDTO(state="STARTING", message="立即开始请求已提交")
 
     def pause(self, site_id: str) -> GroundActionResponseDTO:
@@ -1895,7 +1895,7 @@ class GroundUnattendedApplicationService:
                 "仅运行中的无人值守任务可以暂停",
                 status_code=409,
             )
-        self.supervisor.request("pause")
+        self._request_control_action("pause")
         return GroundActionResponseDTO(
             state="PAUSED",
             run_id=str(run["run_id"]),
@@ -1911,10 +1911,22 @@ class GroundUnattendedApplicationService:
                 "仅已暂停的无人值守任务可以继续",
                 status_code=409,
             )
-        self.supervisor.request("resume")
+        self._request_control_action("resume")
         return GroundActionResponseDTO(
             state="RUNNING", run_id=str(run["run_id"]), message="深度采集调度将继续"
         )
+
+    def _request_control_action(self, action: str) -> None:
+        try:
+            self.supervisor.request(action)
+        except RuntimeError as exc:
+            if str(exc) != "GROUND_ORCHESTRATION_QUEUE_FULL":
+                raise
+            raise GroundUnattendedError(
+                "GROUND_ORCHESTRATION_QUEUE_FULL",
+                "调度队列已满，操作未受理，请稍后重试。",
+                status_code=503,
+            ) from exc
 
     def stop(self, site_id: str, *, archive: bool, expected_run_id: str = "") -> GroundStopActionResponseDTO:
         run = self._active(site_id)
