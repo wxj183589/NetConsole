@@ -4,11 +4,11 @@ import {afterEach,expect,it,vi} from 'vitest'
 import NativeApConnectionEvidence from './NativeApConnectionEvidence.vue'
 import {readApConnectionEvents,type ApConnectionEvent} from '../../api/v2ApConnectionEvidence'
 import type {MrHistoryTarget} from '../../api/v2NativeMrHistory'
-const m=vi.hoisted(()=>({api:vi.fn(),clipboard:vi.fn()}))
+const m=vi.hoisted(()=>({api:vi.fn(),clipboard:vi.fn(),download:vi.fn()}))
 vi.mock('../../api/client',async original=>({...await original<typeof import('../../api/client')>(),apiRequest:m.api}))
 vi.mock('../../platform/runtime',async original=>({...await original<typeof import('../../platform/runtime')>(),
   getRuntimeConfig:()=>({hostType:'electron',apiToken:'local-session'}),resolveApiUrl:(path:string)=>'http://127.0.0.1'+path,
-  getPlatformAdapter:()=>({writeClipboardText:m.clipboard})}))
+  getPlatformAdapter:()=>({writeClipboardText:m.clipboard}),downloadBackendResource:m.download}))
 afterEach(()=>{vi.resetAllMocks();vi.unstubAllGlobals()})
 const target:MrHistoryTarget={siteId:'8',launchId:'a'.repeat(32),deviceId:'11',addressId:'22',role:'BACKUP',
   from:'2026-12-24T00:00:00.000Z',before:'2026-12-24T01:00:00.000Z'}
@@ -33,6 +33,18 @@ const header={model:'netconsole-v2-ap-connection-events',schema_version:1,site_i
   coverage:'COMMITTED_MAPPED_CLOSED_SYSLOG_ROWS_ONLY_RAW_ONLY_UNMAPPED_OR_MISSING_NOT_ENUMERATED',projection:'REPORTED_WMESH_AND_APMGR_EVENTS_ONLY_NOT_CONNECTION_STATE',
   cursor_scope:'SCANNED_MAPPED_SYSLOG_ROWS_NOT_RETURNED_EVENTS',scan_limit:32}
 const stubs={ElButton:{props:['disabled'],template:'<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>'}}
+it('exports the exact selected AP connection scope through the V2 Artifact save flow',async()=>{
+  m.download.mockResolvedValue({status:'saved'})
+  const wrapper=shallowMount(NativeApConnectionEvidence,{props:{target},global:{stubs}})
+  try{
+    await wrapper.get('[data-testid="ap-connection-export"]').trigger('click');await flushPromises()
+    expect(m.download).toHaveBeenCalledWith({apiPath:'/api/v2/integer/history-index/wmesh-event-export',
+      query:{site_id:'8',requested_launch_id:target.launchId,device_id:'11',address_id:'22',role:'BACKUP',
+        from_at:target.from,before_at:target.before,event_type:'APMGR_ALL',format:'json'},
+      suggestedName:'netconsole-v2-ap-connection-events.json',filters:[{name:'V2 已核证 AP 接入事件及原始报文 JSON',extensions:['json']}]})
+    expect(wrapper.get('[data-testid="ap-connection-export-status"]').text()).toContain('已保存')
+  }finally{wrapper.unmount()}
+})
 it.each([
   ['APMGR_AP_ONLINE','AP_ONLINE'],
   ['APMGR_AP_OFFLINE','AP_OFFLINE'],

@@ -3,6 +3,7 @@ import {integerQuickPingIdText,validIntegerId,type IntegerWireId} from './v2Inte
 import {syslogHistoryDateNs,syslogHistoryNs} from './v2CopySyslogHistory'
 import {getRuntimeConfig,resolveApiUrl} from '../platform/runtime'
 import type {MrHistoryTarget} from './v2NativeMrHistory'
+import type {BackendDownloadRequest} from '../../../desktop_electron/src/shared/bridge'
 
 export interface ApConnectionCursor {
   received_ns:string;session_id:IntegerWireId;raw_stream_id:IntegerWireId;sequence:IntegerWireId
@@ -30,6 +31,7 @@ interface ApConnectionPage {
   items:ApConnectionEvent[];has_more:boolean;next_cursor:ApConnectionCursor|null
 }
 const path='/api/v2/integer/history-index/ap-connection-events'
+const exportPath='/api/v2/integer/history-index/wmesh-event-export'
 const digest=(v:unknown)=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v)
 const id=(v:unknown)=>integerQuickPingIdText(v)!==null
 const textOrNull=(v:unknown)=>v===null||typeof v==='string'
@@ -124,4 +126,11 @@ export async function readApConnectionRaw(target:MrHistoryTarget,row:ApConnectio
   if(actual!==row.raw_sha256)throw Error('原始报文 SHA-256 校验不符')
   options.signal.throwIfAborted()
   return bytes
+}
+
+export function apConnectionEventDownloadRequest(target:MrHistoryTarget):BackendDownloadRequest{
+  return {apiPath:exportPath,query:{site_id:target.siteId,requested_launch_id:target.launchId,device_id:target.deviceId,
+    address_id:target.addressId,role:target.role,from_at:new Date(target.from).toISOString(),before_at:new Date(target.before).toISOString(),
+    event_type:'APMGR_ALL',format:'json'},suggestedName:'netconsole-v2-ap-connection-events.json',
+    filters:[{name:'V2 已核证 AP 接入事件及原始报文 JSON',extensions:['json']}] }
 }
