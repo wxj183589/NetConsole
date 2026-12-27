@@ -101,6 +101,28 @@ def test_adapter_rejects_nonterminal_or_incomplete_fit_ap_evidence(evidence):
         adapter.dispatch_parent_child(prepared)
 
 
+@pytest.mark.parametrize("field,value", [
+    ("source_id", 70),
+    ("generation_id", 80),
+    ("device_id", 210),
+    ("address_id", 310),
+    ("role", "BACKUP"),
+])
+@pytest.mark.parametrize("read_result", [False, True], ids=["dispatch", "read"])
+def test_adapter_rejects_evidence_identity_drift(field, value, read_result):
+    evidence = _evidence("FIT_AP_OPTICAL")
+    setattr(evidence, field, value)
+    coordinator = _Coordinator("FIT_AP_OPTICAL", evidence)
+    adapter = CatalogAcFitApParentChildAdapter(coordinator, "FIT_AP_OPTICAL")
+    prepared = _prepare(adapter, "FIT_AP_OPTICAL")
+
+    with pytest.raises(PermissionError, match="result identity differs"):
+        if read_result:
+            adapter.read_parent_child(101, 102)
+        else:
+            adapter.dispatch_parent_child(prepared)
+
+
 def test_adapter_rejects_cross_kind_binding_and_forged_prepared_object():
     coordinator = _Coordinator("AC_FIT_AP_RESOURCES", _evidence("AC_FIT_AP_RESOURCES"))
     adapter = CatalogAcFitApParentChildAdapter(coordinator, "AC_RESOURCES")
