@@ -290,6 +290,106 @@ def test_ac_resource_current_requires_authenticated_desktop_session(enrolled_fit
         assert response.json()["items"] == [{"ap_name": "AP-01"}]
 
 
+def test_native_fit_ap_detail_binds_integer_relation_and_exact_current_observation(enrolled_fit_ap):  # noqa: F811
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
+    from netconsole.backend.v2_persistent_fit_ap_resources import install_persistent_fit_ap_resources_route
+
+    site, approval, _, _, other_ac, *_ = enrolled_fit_ap
+    ac_address = site.register_management_address(approval.request.ac_id, "PRIMARY", "192.0.2.13")
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    evidence = "a" * 64
+    publish_fit_ap_resource_snapshot(
+        view, task_id=91, session_id=92, ac_id=approval.request.ac_id, address_id=ac_address,
+        source_id=approval.request.target.source_id, generation_id=approval.request.target.generation_id,
+        observed_at_ns=101, evidence=evidence, resources=[{"ap_name": "same name AP", "state_raw": "R/M"}],
+    )
+    app = FastAPI()
+    token, launch_id = "e" * 32, "f" * 32
+    app.add_middleware(DesktopSessionMiddleware, token=token)
+    install_persistent_fit_ap_resources_route(app, view, launch_id)
+    params = {
+        "site_id": str(site.site_id), "requested_launch_id": launch_id,
+        "ac_id": str(approval.request.ac_id), "address_id": str(ac_address),
+        "fit_ap_id": str(approval.request.fit_ap_id),
+        "source_id": str(approval.request.target.source_id),
+        "generation_id": str(approval.request.target.generation_id),
+        "observed_at_ns": "101", "evidence": evidence,
+    }
+    headers = {DESKTOP_SESSION_HEADER: token}
+    with TestClient(app) as client:
+        response = client.get("/api/v2/integer/catalog/ac-fit-ap-resources/detail", params=params, headers=headers)
+        assert response.status_code == 200
+        assert response.json()["status"] == "observed"
+        assert response.json()["resource"]["state_raw"] == "R/M"
+        stale = client.get("/api/v2/integer/catalog/ac-fit-ap-resources/detail",
+                           params=params | {"observed_at_ns": "102"}, headers=headers)
+        assert stale.status_code == 409
+        wrong_parent = client.get("/api/v2/integer/catalog/ac-fit-ap-resources/detail",
+                                  params=params | {"ac_id": str(other_ac)}, headers=headers)
+        assert wrong_parent.status_code == 404
+
+
+def test_native_fit_ap_detail_reports_ambiguous_observation_without_guessing(enrolled_fit_ap):  # noqa: F811
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
+    from netconsole.backend.v2_persistent_fit_ap_resources import install_persistent_fit_ap_resources_route
+
+    site, approval, *_ = enrolled_fit_ap
+    address = site.register_management_address(approval.request.ac_id, "PRIMARY", "192.0.2.13")
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    publish_fit_ap_resource_snapshot(
+        view, task_id=92, session_id=93, ac_id=approval.request.ac_id, address_id=address,
+        source_id=approval.request.target.source_id, generation_id=approval.request.target.generation_id,
+        observed_at_ns=101, evidence="b" * 64,
+        resources=[{"ap_name": "same name AP", "state_raw": "R/M"},
+                   {"ap_name": "same name AP", "state_raw": "Idle"}],
+    )
+    app = FastAPI()
+    token, launch_id = "e" * 32, "f" * 32
+    app.add_middleware(DesktopSessionMiddleware, token=token)
+    install_persistent_fit_ap_resources_route(app, view, launch_id)
+    params = {
+        "site_id": str(site.site_id), "requested_launch_id": launch_id,
+        "ac_id": str(approval.request.ac_id), "address_id": str(address),
+        "fit_ap_id": str(approval.request.fit_ap_id),
+    }
+    with TestClient(app) as client:
+        response = client.get("/api/v2/integer/catalog/ac-fit-ap-resources/detail", params=params,
+                             headers={DESKTOP_SESSION_HEADER: token})
+    assert response.status_code == 200
+    assert response.json()["status"] == "ambiguous"
+    assert response.json()["resource"] is None
+
+
+def test_native_fit_ap_detail_reports_absent_current_as_unknown(enrolled_fit_ap):  # noqa: F811
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
+    from netconsole.backend.v2_persistent_fit_ap_resources import install_persistent_fit_ap_resources_route
+
+    site, approval, *_ = enrolled_fit_ap
+    address = site.register_management_address(approval.request.ac_id, "PRIMARY", "192.0.2.13")
+    app = FastAPI()
+    token, launch_id = "e" * 32, "f" * 32
+    app.add_middleware(DesktopSessionMiddleware, token=token)
+    install_persistent_fit_ap_resources_route(app, _ReadOnlySite(site.directory, site.site_id, Event()), launch_id)
+    params = {
+        "site_id": str(site.site_id), "requested_launch_id": launch_id,
+        "ac_id": str(approval.request.ac_id), "address_id": str(address),
+        "fit_ap_id": str(approval.request.fit_ap_id),
+    }
+    with TestClient(app) as client:
+        response = client.get("/api/v2/integer/catalog/ac-fit-ap-resources/detail", params=params,
+                             headers={DESKTOP_SESSION_HEADER: token})
+    assert response.status_code == 200
+    assert response.json()["status"] == "unknown"
+    assert response.json()["reason"] == "current_absent"
+    assert response.json()["resource"] is None
+
+
 def test_ac_resource_capture_persists_raw_before_facts_and_reopens(enrolled_fit_ap, monkeypatch):  # noqa: F811
     from dataclasses import replace
     site, approval, *_ = enrolled_fit_ap

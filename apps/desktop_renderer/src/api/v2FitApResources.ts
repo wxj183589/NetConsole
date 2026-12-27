@@ -26,6 +26,23 @@ export interface FitApResourceCurrent {
   next_cursor: string | null
 }
 
+export interface FitApResourceDetail {
+  site_id: IntegerWireId
+  launch_id: string
+  ac_id: IntegerWireId
+  address_id: IntegerWireId
+  fit_ap_id: IntegerWireId
+  ac_name: string
+  ap_name: string
+  status: 'unknown' | 'ambiguous' | 'observed'
+  reason: string | null
+  source_id: IntegerWireId | null
+  generation_id: IntegerWireId | null
+  observed_at_ns: string | null
+  evidence: string | null
+  resource: Record<string, unknown> | null
+}
+
 export interface FitApResourceGroupFilter { groupName?: string; ungrouped?: boolean }
 
 function exactId(value: unknown): string {
@@ -102,6 +119,37 @@ export function assertFitApResourceCurrent(scope: FitApResourceScope, value: Fit
 export async function getFitApResourceCurrent(scope: FitApResourceScope, signal?: AbortSignal, cursor?: string, groupFilter?: FitApResourceGroupFilter): Promise<FitApResourceCurrent> {
   const value = await apiRequest<FitApResourceCurrent>(fitApResourceCurrentPath(scope, cursor, groupFilter), { signal, coalesce: false })
   assertFitApResourceCurrent(scope, value, cursor)
+  return value
+}
+
+export async function getFitApResourceDetail(
+  scope: FitApResourceScope & { fitApId: IntegerWireId }, current?: FitApResourceCurrent, signal?: AbortSignal,
+): Promise<FitApResourceDetail> {
+  const params = new URLSearchParams({
+    site_id: exactId(scope.siteId), requested_launch_id: scope.launchId, ac_id: exactId(scope.acId),
+    address_id: exactId(scope.addressId), fit_ap_id: exactId(scope.fitApId),
+  })
+  if (current?.status === 'observed') {
+    if (!current.source_id || !current.generation_id || !current.observed_at_ns || !current.evidence) {
+      throw new Error('AC 资源观测证据不完整')
+    }
+    params.set('source_id', exactId(current.source_id))
+    params.set('generation_id', exactId(current.generation_id))
+    params.set('observed_at_ns', current.observed_at_ns)
+    params.set('evidence', current.evidence)
+  }
+  const value = await apiRequest<FitApResourceDetail>(
+    `/api/v2/integer/catalog/ac-fit-ap-resources/detail?${params}`, { signal, coalesce: false },
+  )
+  if (exactId(value?.site_id) !== exactId(scope.siteId) || value.launch_id !== scope.launchId
+    || exactId(value.ac_id) !== exactId(scope.acId) || exactId(value.address_id) !== exactId(scope.addressId)
+    || exactId(value.fit_ap_id) !== exactId(scope.fitApId) || typeof value.ac_name !== 'string'
+    || typeof value.ap_name !== 'string' || !['unknown', 'ambiguous', 'observed'].includes(value.status)
+    || (value.status === 'observed' ? !value.resource || typeof value.resource !== 'object'
+      || !exactId(value.source_id) || !exactId(value.generation_id)
+      || typeof value.observed_at_ns !== 'string' || !/^[1-9][0-9]{0,18}$/.test(value.observed_at_ns)
+      || BigInt(value.observed_at_ns) > 9223372036854775807n || typeof value.evidence !== 'string' || !/^[a-f0-9]{64}$/.test(value.evidence)
+      : value.resource !== null)) throw new Error('V2 FIT-AP 详情范围无效')
   return value
 }
 

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { assertFitApResourceCurrent, fitApResourceCurrentPath, getFitApAcWebTarget, getFitApUnauthenticatedCurrent } from './v2FitApResources'
+import { assertFitApResourceCurrent, fitApResourceCurrentPath, getFitApAcWebTarget, getFitApResourceDetail, getFitApUnauthenticatedCurrent } from './v2FitApResources'
 
 const request=vi.hoisted(()=>vi.fn())
 vi.mock('./client',()=>({apiRequest:request}))
@@ -43,6 +43,27 @@ describe('v2 AC FIT-AP resources', () => {
       site_id: 41, launch_id: scope.launchId, ac_id: 43, address_id: 44,
       status: 'absent', source_id: '45', generation_id: null, observed_at_ns: null, evidence: null, items: [], group_names: [], total_count: 0, filtered_total_count: 0, reported_states:null, next_cursor: null,
     })).toThrow()
+  })
+
+  it('binds native FIT-AP detail to integer ownership and the exact AC observation', async () => {
+    const current = {
+      site_id: 41, launch_id: scope.launchId, ac_id: 43, address_id: 44, status: 'observed' as const,
+      source_id: '45', generation_id: '46', observed_at_ns: '47', evidence: 'b'.repeat(64),
+      items: [], group_names: [], total_count: 0, filtered_total_count: 0,
+      reported_states: { running: 0, offline: 0, other_known: 0, unknown: 0 }, next_cursor: null,
+    }
+    const detailScope = { ...scope, fitApId: '48' }
+    const detail = {
+      site_id: 41, launch_id: scope.launchId, ac_id: 43, address_id: 44, fit_ap_id: 48,
+      ac_name: 'AC-01', ap_name: 'AP-01', status: 'observed' as const, reason: null,
+      source_id: 45, generation_id: 46, observed_at_ns: '47', evidence: 'b'.repeat(64),
+      resource: { ap_name: 'AP-01', state_raw: 'R/M' },
+    }
+    request.mockReset().mockResolvedValueOnce(detail)
+    expect(await getFitApResourceDetail(detailScope, current)).toEqual(detail)
+    expect(request.mock.calls[0][0]).toContain('fit_ap_id=48&source_id=45&generation_id=46&observed_at_ns=47')
+    request.mockResolvedValueOnce({ ...detail, address_id: 49 })
+    await expect(getFitApResourceDetail(detailScope, current)).rejects.toThrow('V2 FIT-AP 详情范围无效')
   })
 })
 

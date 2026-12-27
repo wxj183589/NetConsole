@@ -1,6 +1,7 @@
 """Read the V2 AC FIT-AP resource snapshot through the authenticated Catalog."""
 
 from hashlib import sha256
+from contextlib import closing
 import re
 import sqlite3
 
@@ -85,6 +86,84 @@ def install_persistent_fit_ap_resources_route(
             raise HTTPException(404,"AC resource target is not enrolled",headers=_NO_STORE) from None
         except (OSError,sqlite3.DatabaseError,TypeError,ValueError,RuntimeError):
             raise HTTPException(503,"AC resource Current is unavailable",headers=_NO_STORE) from None
+
+    @app.get("/api/v2/integer/catalog/ac-fit-ap-resources/detail")
+    def ac_fit_ap_resource_detail(
+        request: Request, response: Response, site_id: str, requested_launch_id: str,
+        ac_id: str, address_id: str, fit_ap_id: str, source_id: str | None = None,
+        generation_id: str | None = None, observed_at_ns: str | None = None, evidence: str | None = None,
+    ) -> dict:
+        response.headers.update(_NO_STORE)
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        if (site_id, requested_launch_id) != (str(site.site_id), launch_id):
+            raise HTTPException(409, "FIT-AP detail scope changed", headers=_NO_STORE)
+        keys = [key for key, _ in request.query_params.multi_items()]
+        allowed = {"site_id", "requested_launch_id", "ac_id", "address_id", "fit_ap_id",
+                   "source_id", "generation_id", "observed_at_ns", "evidence"}
+        if len(keys) != len(set(keys)) or set(keys) - allowed:
+            raise HTTPException(400, "invalid FIT-AP detail scope", headers=_NO_STORE)
+        proof_values = (source_id, generation_id, observed_at_ns, evidence)
+        if any(value is not None for value in proof_values) and any(value is None for value in proof_values):
+            raise HTTPException(400, "complete AC observation binding required", headers=_NO_STORE)
+        ac, address, ap = map(_id, (ac_id, address_id, fit_ap_id))
+        try:
+            with closing(site._open("static")) as static:
+                static.execute("PRAGMA query_only=ON").close()
+                static.execute("BEGIN").close()
+                rows = static.execute(
+                    "SELECT ac.name,ap.name FROM fit_ap_ac r "
+                    "JOIN devices ac ON ac.device_id=r.ac_id "
+                    "JOIN devices ap ON ap.device_id=r.fit_ap_id "
+                    "JOIN management_addresses a ON a.device_id=ac.device_id "
+                    "WHERE r.ac_id=? AND r.fit_ap_id=? AND a.address_id=? "
+                    "AND ac.kind='ac' AND ac.retired=0 AND ap.kind='fit_ap' AND ap.retired=0",
+                    (ac, ap, address),
+                ).fetchall()
+            if len(rows) != 1:
+                raise HTTPException(404, "FIT-AP is not enrolled under this AC address", headers=_NO_STORE)
+            ac_name, ap_name = rows[0]
+            current = exact_current(ac, address)
+        except HTTPException:
+            raise
+        except (OSError, sqlite3.DatabaseError, TypeError, ValueError, RuntimeError):
+            raise HTTPException(503, "FIT-AP detail Catalog is unavailable", headers=_NO_STORE) from None
+        if current["status"] != "observed":
+            if any(value is not None for value in proof_values):
+                raise HTTPException(409, "AC resource observation is no longer available", headers=_NO_STORE)
+            if not site.active():
+                raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+            return {
+                "site_id": encode_id(site.site_id), "launch_id": launch_id,
+                "ac_id": encode_id(ac), "address_id": encode_id(address), "fit_ap_id": encode_id(ap),
+                "ac_name": ac_name, "ap_name": ap_name, "status": "unknown",
+                "reason": "current_absent", "source_id": None, "generation_id": None,
+                "observed_at_ns": None, "evidence": None, "resource": None,
+            }
+        actual = (current["source_id"], current["generation_id"], current["observed_at_ns"], current["evidence"])
+        if any(value is not None for value in proof_values):
+            expected = (_id(source_id), _id(generation_id), _id(observed_at_ns), evidence)
+            if re.fullmatch(r"[a-f0-9]{64}", evidence or "") is None or actual != expected:
+                raise HTTPException(409, "AC resource observation changed", headers=_NO_STORE)
+        matches = [item for item in current["items"] if item.get("ap_name") == ap_name]
+        names = [item.get("ap_name") for item in current["items"]]
+        if not matches:
+            status, reason, resource = "unknown", "not_in_observation", None
+        elif names.count(ap_name) != 1 or len(matches) != 1:
+            status, reason, resource = "ambiguous", "ap_name_not_unique", None
+        else:
+            status, reason, resource = "observed", None, matches[0]
+        if not site.active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        return {
+            "site_id": encode_id(site.site_id), "launch_id": launch_id,
+            "ac_id": encode_id(ac), "address_id": encode_id(address), "fit_ap_id": encode_id(ap),
+            "ac_name": ac_name, "ap_name": ap_name, "status": status, "reason": reason,
+            "source_id": encode_id(current["source_id"]),
+            "generation_id": encode_id(current["generation_id"]),
+            "observed_at_ns": str(current["observed_at_ns"]),
+            "evidence": current["evidence"], "resource": resource,
+        }
 
     @app.get("/api/v2/integer/catalog/ac-fit-ap-resources/export")
     def export_current(request:Request,site_id:str,requested_launch_id:str,ac_id:str,address_id:str,role:str,
