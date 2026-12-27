@@ -260,7 +260,14 @@ def test_unattended_cycle_local_stop_drains_exact_single_heartbeat(monkeypatch, 
             assert status["cycle"]["state"] == "STOPPED" and not status["cycle"]["local_stop_pending"]
             assert status["aggregate_reserved_owners"] == []
             assert client.get(base + "heartbeat/status", params=scope, headers=headers).json()["drained"]
-            assert client.get(base + "heartbeat/facts", params=scope, headers=headers).json()["count"] == 1
+            facts = client.get(base + "heartbeat/facts", params=scope, headers=headers).json()
+            assert facts["count"] == 1
+            fact = facts["facts"][0]
+            current = client.post(base + "heartbeat/current", params=scope, headers=headers, json={"targets": [{
+                key: str(fact[key]) for key in ("device_id", "address_id", "source_id", "generation_id")
+            } | {"role": fact["role"]}]})
+            assert current.status_code == 200, current.text
+            assert current.json()["current"][0]["status"] == "REPLY"
         finally:
             _wait(lambda: client.post(base + "unattended/stop", params=scope, headers=headers).status_code == 200)
 
