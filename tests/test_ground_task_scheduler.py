@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import threading
+
 from netconsole.services.ground_unattended.task_scheduler import GroundTaskScheduler
 
 
@@ -33,3 +35,29 @@ def test_failed_scheduler_task_releases_callback_reference() -> None:
 
     assert scheduler.snapshot()["failed_tasks"] == 1
     assert scheduler._tasks == {}
+
+
+def test_running_scheduler_task_cannot_be_reported_as_cancelled() -> None:
+    scheduler = GroundTaskScheduler()
+    callback_started = threading.Event()
+    allow_callback_to_finish = threading.Event()
+
+    def wait_for_release() -> None:
+        callback_started.set()
+        assert allow_callback_to_finish.wait(timeout=5)
+
+    task_id = scheduler.submit("ARP_REFRESH", wait_for_release)
+    worker = threading.Thread(target=scheduler.run_once, args=("ARP_REFRESH",))
+    worker.start()
+    try:
+        assert callback_started.wait(timeout=5)
+        assert scheduler.cancel(task_id) is False
+        snapshot = scheduler.snapshot()
+        assert snapshot["active_tasks"] == 1
+        assert snapshot["cancelled_tasks"] == 0
+    finally:
+        allow_callback_to_finish.set()
+        worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert scheduler.snapshot()["completed_tasks"] == 1
