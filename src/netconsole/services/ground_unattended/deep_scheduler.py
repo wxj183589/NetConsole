@@ -615,6 +615,22 @@ class DeepMrCollectionScheduler:
             )
         }
         deep_rows = self.repository.list_deep_operations(run_id)
+        # The Online MR listing API is capped at 1000 newest mappings. A long
+        # unattended run can retain an older still-active deep operation beyond
+        # that window, so resolve missing active run-owned IDs exactly before
+        # treating them as lost after restart.
+        active_states = {"STARTING", "RUNNING", "FINALIZING"}
+        for row in deep_rows:
+            operation_id = str(row.get("operation_id") or "")
+            if row.get("state") not in active_states or operation_id in operations:
+                continue
+            try:
+                operations[operation_id] = self.application_service.get_operation(
+                    operation_id, site_id=self.site_id
+                )
+            except OnlineMrApplicationError as exc:
+                if exc.code != "ONLINE_MR_OPERATION_NOT_FOUND":
+                    raise
         for row in deep_rows:
             operation = operations.get(row["operation_id"])
             if operation is None:

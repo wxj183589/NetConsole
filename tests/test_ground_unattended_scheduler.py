@@ -12,6 +12,7 @@ from netconsole.models.api.ground_unattended import (
     GroundUnattendedProfileDTO,
     GroundUnattendedTrainDTO,
 )
+from netconsole.models.online_mr_application import OnlineMrPhase
 from netconsole.repositories.ground_unattended_repository import (
     GroundUnattendedRepository,
 )
@@ -64,6 +65,74 @@ def test_deep_scheduler_recovery_logs_mapping_sync_failure_and_returns() -> None
         "title": "Online MR 深采任务同步恢复失败",
         "message": "mapping store unavailable",
     }]
+
+
+def test_deep_sync_resolves_active_mapping_outside_recent_list_window() -> None:
+    recovered = SimpleNamespace(
+        controller_task_id="older-active-op",
+        phase=OnlineMrPhase.COLLECTING,
+        session_id="session-a",
+        updated_at="2026-07-25T09:00:00+00:00",
+    )
+    saved: list[dict] = []
+    rows = [{
+        "operation_id": "older-active-op",
+        "train_id": "train-a",
+        "state": "RUNNING",
+        "session_id": "session-a",
+    }]
+    scheduler = object.__new__(DeepMrCollectionScheduler)
+    scheduler.site_id = "site-a"
+    scheduler.application_service = SimpleNamespace(
+        list_operations=lambda **_kwargs: [],
+        get_operation=lambda operation_id, **_kwargs: (
+            recovered if operation_id == "older-active-op" else None
+        ),
+    )
+    scheduler.repository = SimpleNamespace(
+        list_deep_operations=lambda *_args, **_kwargs: rows,
+        save_deep_operation=lambda values: saved.append(values),
+        get_train_run=lambda *_args: None,
+    )
+    scheduler._update_train_coverage = lambda *_args: None
+
+    scheduler._synchronize_operations("run-a", object())
+
+    assert len(saved) == 1
+    assert saved[0]["operation_id"] == "older-active-op"
+    assert saved[0]["state"] == "RUNNING"
+
+
+def test_deep_sync_marks_exactly_missing_active_mapping_partial() -> None:
+    saved: list[dict] = []
+    rows = [{
+        "operation_id": "missing-op",
+        "train_id": "train-a",
+        "state": "RUNNING",
+        "session_id": "session-a",
+    }]
+    scheduler = object.__new__(DeepMrCollectionScheduler)
+    scheduler.site_id = "site-a"
+    scheduler.application_service = SimpleNamespace(
+        list_operations=lambda **_kwargs: [],
+        get_operation=lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            OnlineMrApplicationError(
+                "ONLINE_MR_OPERATION_NOT_FOUND", "missing mapping"
+            )
+        ),
+    )
+    scheduler.repository = SimpleNamespace(
+        list_deep_operations=lambda *_args, **_kwargs: rows,
+        save_deep_operation=lambda values: saved.append(values),
+        get_train_run=lambda *_args: None,
+    )
+    scheduler._update_train_coverage = lambda *_args: None
+
+    scheduler._synchronize_operations("run-a", object())
+
+    assert len(saved) == 1
+    assert saved[0]["state"] == "PARTIAL"
+    assert "无法恢复对应 Online MR 任务映射" in saved[0]["error_summary"]
 
 
 def test_supervisor_keeps_scheduler_alive_when_startup_recovery_fails() -> None:
