@@ -268,6 +268,7 @@ const en: Record<string, string> = {
   'devices.batch.clear_workbook': 'Clear workbook',
   'devices.batch.sheet_loaded': 'Loaded {file}, worksheet: {sheet}. Check the destination and preview the rows.',
   'devices.batch.receipt_title': 'Latest verified import receipt',
+  'devices.batch.receipt_export': 'Export receipt',
   'devices.batch.receipt_destination': 'Destination:',
   'devices.batch.receipt_line': 'Source row',
   'devices.batch.receipt_id': 'Device ID',

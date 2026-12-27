@@ -24,6 +24,7 @@ export const userSelectedExportDefinitions = {
     artifactMediaTypes: ['application/json'],
   },
   'devices.maintenance_results': csvDefinition('devices', '设备档案维护结果'),
+  'devices.batch_import_receipt': csvDefinition('devices', '设备批量导入回执'),
   'devices.generated_config': textDefinition('devices', '待审阅配置', 'txt'),
   'devices.template': csvDefinition('devices', '设备导入模板'),
   'devices.template_xlsx': xlsxDefinition('devices', 'V2 设备导入模板'),

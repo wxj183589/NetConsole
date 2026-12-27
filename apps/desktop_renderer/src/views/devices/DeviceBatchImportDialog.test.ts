@@ -4,11 +4,12 @@ import { beforeEach,expect,it,vi } from 'vitest'
 import { ref } from 'vue'
 import DeviceBatchImportDialog from './DeviceBatchImportDialog.vue'
 import { ApiRequestError } from '../../api/client'
-const m=vi.hoisted(()=>({preview:vi.fn(),create:vi.fn(),workbook:vi.fn(),ready:vi.fn(),confirm:vi.fn(),download:vi.fn(),scope:{siteId:'8',launchId:'a'.repeat(32)}}))
-vi.mock('../../api/v2DeviceInventory',()=>({previewDeviceBatchImport:m.preview,createDeviceBatchImport:m.create,readDeviceImportWorkbook:m.workbook}))
+const m=vi.hoisted(()=>({preview:vi.fn(),create:vi.fn(),workbook:vi.fn(),receiptExport:vi.fn(),submitExport:vi.fn(),hasActiveExport:vi.fn(),ready:vi.fn(),confirm:vi.fn(),download:vi.fn(),scope:{siteId:'8',launchId:'a'.repeat(32)}}))
+vi.mock('../../api/v2DeviceInventory',()=>({previewDeviceBatchImport:m.preview,createDeviceBatchImport:m.create,readDeviceImportWorkbook:m.workbook,startDeviceBatchImportReceiptExport:m.receiptExport}))
 vi.mock('../../api/v2IntegerCatalog',()=>({getIntegerRuntimeReady:m.ready}))
 vi.mock('../../platform/runtime',()=>({getRuntimeConfig:()=>({integerPersistentReadOnly:m.scope}),downloadBackendResource:m.download}))
 vi.mock('../../components/feedback/useConfirm',()=>({useConfirm:()=>({confirm:m.confirm})}))
+vi.mock('../../composables/useUserSelectedExport',()=>({useUserSelectedExport:()=>({submitExportAfterDestinationSelected:m.submitExport,hasActiveExportAction:m.hasActiveExport})}))
 vi.mock('element-plus',async original=>({...await original<typeof import('element-plus')>(),ElMessage:{success:vi.fn()}}))
 const row={line:2,name:'Switch A',kind:'switch',primary_address:'192.0.2.1',backup_address:null}
 const binding={site_id:8,launch_id:m.scope.launchId}
@@ -42,6 +43,9 @@ beforeEach(()=>{
   m.preview.mockResolvedValue(validPreview)
   m.workbook.mockResolvedValue(singleSheet)
   m.create.mockResolvedValue({...binding,rows:[{...row,device_id:99}]})
+  m.receiptExport.mockResolvedValue({id:'export-task-1'})
+  m.submitExport.mockImplementation(async(options)=>({status:'submitted',task:await options.submit(),binding:{}}))
+  m.hasActiveExport.mockReturnValue(false)
   m.ready.mockResolvedValue(ready)
   m.confirm.mockResolvedValue(true)
 })
@@ -320,6 +324,20 @@ it('requires valid preview and explicit confirmation before native enrollment',a
   await w.setProps({expectedLaunchId:'b'.repeat(32)})
   expect(w.find('[data-testid="batch-import-receipt"]').exists()).toBe(false)
   w.unmount()
+})
+
+it('exports only the verified receipt through the shared user-selected export coordinator',async()=>{
+  const w=await open()
+  try{
+    await w.get('[data-testid="batch-import-preview"]').trigger('click');await flushPromises()
+    await w.get('[data-testid="batch-import-confirm"]').trigger('click');await flushPromises()
+    await w.get('[data-testid="batch-import-export-receipt"]').trigger('click');await flushPromises()
+    expect(m.submitExport).toHaveBeenCalledWith(expect.objectContaining({
+      action:'devices.batch_import_receipt',suggestedName:'设备批量导入回执.csv',
+      context:{site_id:'8',launch_id:m.scope.launchId},taskId:expect.any(Function),submit:expect.any(Function),
+    }))
+    expect(m.receiptExport).toHaveBeenCalledExactlyOnceWith('8',m.scope.launchId,'Line',[{...row,device_id:'99'}])
+  }finally{w.unmount()}
 })
 
 it('keeps large wire IDs exact and never presents an unverified receipt',async()=>{
