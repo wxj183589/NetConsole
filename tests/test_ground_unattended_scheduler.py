@@ -214,6 +214,59 @@ def test_supervisor_retries_fatal_tick_state_persistence_without_exiting() -> No
     assert event_attempts == 2
 
 
+def test_idle_supervisor_retries_pending_archives_after_storage_recovers(
+    monkeypatch,
+) -> None:
+    from netconsole.services.ground_unattended import supervisor as supervisor_module
+
+    clock = [0.0]
+    monkeypatch.setattr(supervisor_module.time, "monotonic", lambda: clock[0])
+    attempts = 0
+
+    def retry_archives() -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("archive index temporarily unavailable")
+
+    profile = SimpleNamespace(
+        enabled=False,
+        schedule_start_time="07:00",
+        schedule_end_time="23:00",
+        timezone="Asia/Shanghai",
+    )
+    supervisor = object.__new__(GroundUnattendedSupervisor)
+    supervisor._collect_config_checks = lambda: None
+    supervisor._handle_archive_deletes = lambda: None
+    supervisor.task_scheduler = SimpleNamespace(run_once=lambda _group: None)
+    supervisor._handle_commands = lambda: None
+    supervisor.repository = SimpleNamespace(
+        get_profile=lambda: profile,
+        get_active_run=lambda: None,
+        list_ac_basic_controls=lambda: [],
+    )
+    supervisor._now = lambda: datetime.fromisoformat(
+        "2026-07-29T02:00:00+08:00"
+    )
+    supervisor._schedule_arp_poll = lambda *_args: None
+    supervisor._manual_start = False
+    supervisor.tick_seconds = 1.0
+    supervisor._next_archive_retry_monotonic = 0.0
+    supervisor._retry_pending_archives = retry_archives
+
+    with pytest.raises(OSError, match="archive index temporarily unavailable"):
+        supervisor._tick()
+    assert attempts == 1
+
+    clock[0] = 10.0
+    supervisor._tick()
+    assert attempts == 1
+
+    clock[0] = 30.0
+    supervisor._tick()
+    assert attempts == 2
+
+
 def test_supervisor_closes_scheduler_resources_when_syslog_stop_raises() -> None:
     closed: list[str] = []
 

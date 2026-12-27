@@ -245,6 +245,7 @@ class GroundUnattendedSupervisor:
         self._active_profile: GroundUnattendedProfileDTO | None = None
         self._last_ac_poll_monotonic = 0.0
         self._last_disk_check_monotonic = 0.0
+        self._next_archive_retry_monotonic = 0.0
         self._manual_start = False
         self._last_valid_ping_targets: dict[str, tuple[FleetPingTarget, datetime]] = {}
         self._archive_delete_requests: list[str] = []
@@ -898,6 +899,13 @@ class GroundUnattendedSupervisor:
                     message=result.message,
                 )
 
+    def _retry_pending_archives_if_due(self) -> None:
+        now = time.monotonic()
+        if now < self._next_archive_retry_monotonic:
+            return
+        self._next_archive_retry_monotonic = now + max(30.0, self.tick_seconds)
+        self._retry_pending_archives()
+
     def _recover_on_start(self) -> None:
         self._recover_syslog_batch_tasks()
         run = self.repository.get_active_run()
@@ -1498,6 +1506,8 @@ class GroundUnattendedSupervisor:
         now = self._now()
         run = self.repository.get_active_run()
         self._schedule_arp_poll(profile, run)
+        if run is None:
+            self._retry_pending_archives_if_due()
 
         # An explicit per-AC start is allowed to run without a ground run;
         # ordinary default AC collectors are materialized only when a run is
