@@ -267,6 +267,37 @@ describe('Job Center polling store', () => {
     expect(vi.mocked(listTasks).mock.calls.length).toBe(calls)
   })
 
+  it('rejects an aborted terminal wait and releases its shared polling consumer', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('window', { setTimeout, clearTimeout, setInterval, clearInterval })
+    const store = useTaskStore()
+    const controller = new AbortController()
+
+    const waiting = store.waitForTaskTerminal(task.id, task.type, controller.signal)
+    controller.abort()
+
+    await expect(waiting).rejects.toThrow('任务等待已取消')
+    const calls = vi.mocked(listTasks).mock.calls.length
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(vi.mocked(listTasks)).toHaveBeenCalledTimes(calls)
+    vi.useRealTimers()
+  })
+
+  it('keeps a shared terminal wait active when one consumer aborts', async () => {
+    const store = useTaskStore()
+    const cancelled = new AbortController()
+    const remaining = new AbortController()
+    const cancelledWait = store.waitForTaskTerminal(task.id, task.type, cancelled.signal)
+    const remainingWait = store.waitForTaskTerminal(task.id, task.type, remaining.signal)
+
+    cancelled.abort()
+    await expect(cancelledWait).rejects.toThrow('任务等待已取消')
+    vi.mocked(listTasks).mockResolvedValue([{ ...task, status: 'COMPLETED', progress: 100 }])
+    await store.refresh()
+
+    await expect(remainingWait).resolves.toMatchObject({ id: task.id, status: 'COMPLETED' })
+  })
+
   it.each(['ABORTED', 'STOPPED'] as const)('resolves for the %s terminal status', async (status) => {
     vi.mocked(listTasks)
       .mockResolvedValueOnce([{ ...task }])

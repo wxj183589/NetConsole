@@ -58,6 +58,8 @@ export const useTaskStore = defineStore('tasks', () => {
     expectedType: string
     resolve: (task: TaskItem) => void
     reject: (reason: Error) => void
+    signal?: AbortSignal
+    abort?: () => void
   }
   const terminalWaiters = new Map<string, Set<TaskTerminalWaiter>>()
 
@@ -99,9 +101,10 @@ export const useTaskStore = defineStore('tasks', () => {
     }
   }
 
-  function waitForTaskTerminal(taskId: string, expectedType = ''): Promise<TaskItem> {
+  function waitForTaskTerminal(taskId: string, expectedType = '', signal?: AbortSignal): Promise<TaskItem> {
     const normalizedId = taskId.trim()
     if (!normalizedId) return Promise.reject(new Error('任务标识不能为空'))
+    if (signal?.aborted) return Promise.reject(new Error('任务等待已取消'))
     const current = tasks.value.find((task) => task.id === normalizedId)
     if (current && isTerminalSnapshot(current) && (!expectedType || current.type === expectedType)) {
       return Promise.resolve(current)
@@ -113,7 +116,17 @@ export const useTaskStore = defineStore('tasks', () => {
     acquirePolling(consumer)
     return new Promise((resolve, reject) => {
       const waiters = terminalWaiters.get(normalizedId) || new Set<TaskTerminalWaiter>()
-      waiters.add({ expectedType, resolve, reject })
+      const waiter: TaskTerminalWaiter = { expectedType, resolve, reject, signal }
+      waiter.abort = () => {
+        waiters.delete(waiter)
+        if (!waiters.size) {
+          terminalWaiters.delete(normalizedId)
+          releasePolling(consumer)
+        }
+        reject(new Error('任务等待已取消'))
+      }
+      signal?.addEventListener('abort', waiter.abort, { once: true })
+      waiters.add(waiter)
       terminalWaiters.set(normalizedId, waiters)
       settleTerminalWaiters()
     })
@@ -127,6 +140,7 @@ export const useTaskStore = defineStore('tasks', () => {
       terminalWaiters.delete(taskId)
       releasePolling(`task-terminal:${taskId}`)
       for (const waiter of pending) {
+        if (waiter.abort && waiter.signal) waiter.signal.removeEventListener('abort', waiter.abort)
         if (waiter.expectedType && waiter.expectedType !== task.type) {
           waiter.reject(new Error(`任务类型不匹配：期望 ${waiter.expectedType}，实际 ${task.type}`))
         } else {

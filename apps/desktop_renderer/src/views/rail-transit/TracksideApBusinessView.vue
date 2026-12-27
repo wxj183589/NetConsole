@@ -2819,6 +2819,7 @@ async function waitForTracksideTask(
   lookup: TracksideTaskLookup,
   expectedAction: string,
   phase: string,
+  signal: AbortSignal,
 ): Promise<TracksideApTask> {
   const validateTask = (task: TracksideApTask): TracksideApTask => {
     if (task.task_id !== started.task_id || (task.action && task.action !== expectedAction)) {
@@ -2828,7 +2829,7 @@ async function waitForTracksideTask(
   }
   if (isTerminalTaskStatus(started.status)) return validateTask(started)
   try {
-    await taskStore.waitForTaskTerminal(started.task_id, expectedAction)
+    await taskStore.waitForTaskTerminal(started.task_id, expectedAction, signal)
     return validateTask(await lookup(started.task_id))
   } catch (reason) {
     console.error('TRACKSIDE_TASK_LOOKUP_FAILED', {
@@ -2843,12 +2844,12 @@ async function waitForTracksideTask(
   }
 }
 
-function waitForOpticalTask(task: TracksideApTask): Promise<TracksideApTask> {
-  return waitForTracksideTask(task, getTracksideApTask, 'trackside_ap_optical_update', 'OPTICAL_UPDATE')
+function waitForOpticalTask(task: TracksideApTask, signal: AbortSignal): Promise<TracksideApTask> {
+  return waitForTracksideTask(task, getTracksideApTask, 'trackside_ap_optical_update', 'OPTICAL_UPDATE', signal)
 }
 
-function waitForWpsSyncTask(task: TracksideApTask): Promise<TracksideApTask> {
-  return waitForTracksideTask(task, getTracksideApWpsTask, 'trackside_ap_wps_sync', 'WPS_SYNC')
+function waitForWpsSyncTask(task: TracksideApTask, signal: AbortSignal): Promise<TracksideApTask> {
+  return waitForTracksideTask(task, getTracksideApWpsTask, 'trackside_ap_wps_sync', 'WPS_SYNC', signal)
 }
 
 async function syncWpsDocument(): Promise<void> {
@@ -2879,6 +2880,8 @@ async function updateAndSync(): Promise<void> {
   ) return
   const generation = siteGeneration.value
   const isCurrentSite = () => generation === siteGeneration.value
+  const waitController = new AbortController()
+  const stopWaitOnSiteChange = watch(siteGeneration, () => waitController.abort(), { flush: 'sync' })
   updatingAndSyncing.value = true
   actionError.value = ''
   try {
@@ -2894,7 +2897,7 @@ async function updateAndSync(): Promise<void> {
     terminalTaskRefreshes.delete(opticalTask.task_id)
     await taskStore.refresh()
     if (!isCurrentSite()) return
-    const updateDone = await waitForOpticalTask(opticalTask)
+    const updateDone = await waitForOpticalTask(opticalTask, waitController.signal)
     if (!isCurrentSite()) return
     await taskStore.refresh()
     if (!isCurrentSite()) return
@@ -2936,7 +2939,7 @@ async function updateAndSync(): Promise<void> {
       expected_revision: prepared.expectedRevision,
       status: wpsTask.status,
     })
-    const syncDone = await waitForWpsSyncTask(wpsTask)
+    const syncDone = await waitForWpsSyncTask(wpsTask, waitController.signal)
     if (!isCurrentSite()) return
     await taskStore.refresh()
     if (!isCurrentSite()) return
@@ -2954,6 +2957,7 @@ async function updateAndSync(): Promise<void> {
   } catch (reason) {
     if (isCurrentSite()) actionError.value = failure(reason, '更新光衰并同步失败')
   } finally {
+    stopWaitOnSiteChange()
     if (isCurrentSite()) {
       wpsSyncing.value = false
       updatingAndSyncing.value = false
