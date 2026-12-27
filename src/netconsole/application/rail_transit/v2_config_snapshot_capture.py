@@ -19,6 +19,9 @@ from netconsole.services.config_text import extract_h3c_configuration_body,has_c
 CONFIG_COMMANDS=(("running","display current-configuration"),("saved","display saved-configuration"))
 _RAW_LIMIT=4*1024*1024
 _COMMAND_LIMIT=1024*1024
+# Keep the original terminal reply in Raw while matching diagnostics against
+# plain text. ANSI styling can otherwise hide a line-leading rejection.
+_ANSI_CONTROL=re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|[@-_])")
 # Descriptions and other configuration values may contain diagnostic words.
 # Command rejections start a response line; pagination can interrupt any line.
 _INCOMPLETE=re.compile(
@@ -26,6 +29,11 @@ _INCOMPLETE=re.compile(
     r"(?:invalid input\b|unrecognized command\b|unknown command\b|command not found\b|error:))",
     re.IGNORECASE|re.MULTILINE,
 )
+
+
+def _has_incomplete_marker(output:str)->bool:
+    normalized=_ANSI_CONTROL.sub("",output).replace("\ufeff","")
+    return _INCOMPLETE.search(normalized) is not None
 
 
 @dataclass(frozen=True,slots=True)
@@ -86,7 +94,7 @@ def project_config_snapshots(target:IntegerConfigSnapshotTarget,stamp:int,payloa
     facts=[];texts={}
     for kind,command in CONFIG_COMMANDS:
         output=outputs[command]
-        if _INCOMPLETE.search(output):
+        if _has_incomplete_marker(output):
             raise ValueError("configuration command rejected or paginated")
         text=extract_h3c_configuration_body(output)
         if not has_confirmed_h3c_config_response(output,text):
@@ -117,7 +125,7 @@ def capture_config_snapshots(target:IntegerConfigSnapshotTarget,*,session,budget
             candidate={**outputs,command:output};current_stamp=require_id(time_ns())
             bounded=_wire(target,current_stamp,candidate)
             outputs,payload,stamp=candidate,bounded,current_stamp
-            if _INCOMPLETE.search(output):
+            if _has_incomplete_marker(output):
                 raise ValueError("configuration command rejected or paginated")
     except BaseException:
         if payload:persist_raw(payload,stamp)
