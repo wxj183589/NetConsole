@@ -1817,7 +1817,7 @@ def test_unattended_stop_waits_for_preflight_request_to_exit(monkeypatch, tmp_pa
         assert owned.collector_guard_drained
 
 
-def _heartbeat_exit_after_fact(tmp_path, reservation, leaf, guard):
+def _heartbeat_exit_after_capture_boundary(tmp_path, reservation, leaf, guard, raw_only=False):
     import os
 
     with pytest.MonkeyPatch.context() as patch:
@@ -1825,12 +1825,13 @@ def _heartbeat_exit_after_fact(tmp_path, reservation, leaf, guard):
 
         def fping(**kwargs):
             kwargs["process_observer"](_Child())
-            data = json.dumps({"resp": {"host": kwargs["target"], "seq": 1, "rtt": 2.25}}).encode()
+            data = (b"not a Heartbeat Fact" if raw_only else
+                    json.dumps({"resp": {"host": kwargs["target"], "seq": 1, "rtt": 2.25}}).encode())
             kwargs["persist_timed_output"](data, _STAMP, kwargs["timeout_ms"])
             return iter(())
 
         def hard_exit(_site, _admission, **kwargs):
-            if kwargs["outcome"] == "OBSERVED":
+            if kwargs["outcome"] == ("RAW_ONLY" if raw_only else "OBSERVED"):
                 os._exit(73)
             raise RuntimeError("test capture did not reach the verified Fact boundary")
 
@@ -1842,7 +1843,7 @@ def _heartbeat_exit_after_fact(tmp_path, reservation, leaf, guard):
         raise RuntimeError("Heartbeat hard-exit injection was not reached")
 
 
-@pytest.mark.parametrize("case", ["verified", "missing_task_binding", "damaged_raw", "wrong_source", "missing_fact", "beyond_first_page",
+@pytest.mark.parametrize("case", ["verified", "raw_only", "missing_task_binding", "damaged_raw", "wrong_source", "missing_fact", "beyond_first_page",
                                   "busy_released", "busy_held", "busy_fact_changed"])
 def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch, tmp_path, enrolled, case, caplog):
     import multiprocessing
@@ -1855,7 +1856,7 @@ def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch,
     owned.register_local_source(11, 22)
     reservation, _, guard, _, _ = enrolled
     child = multiprocessing.get_context("spawn").Process(
-        target=_heartbeat_exit_after_fact, args=(tmp_path, reservation, leaf, guard),
+        target=_heartbeat_exit_after_capture_boundary, args=(tmp_path, reservation, leaf, guard, case == "raw_only"),
     )
     child.start()
     try:
@@ -1873,14 +1874,19 @@ def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch,
         assert db.execute("SELECT state FROM tasks WHERE task_id=?", (task_id,)).fetchone() == ("RUNNING",)
     history = leaf / "history.sqlite3"
     with sqlite3.connect(history) as db:
-        original_fact, = db.execute("SELECT * FROM heartbeat_facts").fetchall()
+        original_facts = db.execute("SELECT * FROM heartbeat_facts").fetchall()
+        if case == "raw_only":
+            assert original_facts == []
+            original_fact = None
+        else:
+            original_fact, = original_facts
         assert db.execute("SELECT count(*) FROM collection_history_index").fetchone() == (0,)
     runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, owned.launch_id)
     with sqlite3.connect(history) as db:
         assert db.execute("SELECT count(*) FROM collection_history_index").fetchone() == (0,)
 
     run, = (leaf / "raw" / "heartbeat").glob("run-*")
-    expected_facts = [original_fact]
+    expected_facts = [] if original_fact is None else [original_fact]
     skipped_tasks = 0
     if case == "missing_task_binding":
         binding.unlink()
@@ -1955,14 +1961,15 @@ def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch,
     assert restarted.local_source_state() == "READY"
     assert restarted.collector_guard_drained
 
-    should_recover = case in {"verified", "beyond_first_page", "busy_released"}
+    should_recover = case in {"verified", "raw_only", "beyond_first_page", "busy_released"}
     with sqlite3.connect(history) as db:
         assert db.execute("SELECT * FROM heartbeat_facts ORDER BY run_id, sequence").fetchall() == expected_facts
         recovered = db.execute("SELECT task_id,outcome,fact_count,raw_receipt_sha256 FROM collection_history_index").fetchall()
-        assert recovered == ([(task_id, "OBSERVED", 1, original_fact[-1])] if should_recover else [])
+        outcome = ("RAW_ONLY", 0, json.loads(binding.read_bytes())["receipt_sha256"]) if case == "raw_only" else ("OBSERVED", 1, original_fact[-1])
+        assert recovered == ([(task_id, *outcome)] if should_recover else [])
     with sqlite3.connect(leaf / "tasks.sqlite3") as db:
         assert db.execute("SELECT state FROM tasks WHERE task_id=?", (task_id,)).fetchone() == (
-            "COMPLETED" if should_recover else "RUNNING",
+            ("RAW_ONLY" if case == "raw_only" else "COMPLETED") if should_recover else "RUNNING",
         )
         assert db.execute("SELECT count(*) FROM tasks WHERE state='RUNNING' AND task_id<>?", (task_id,)).fetchone() == (15 + skipped_tasks,)
     if case == "beyond_first_page":

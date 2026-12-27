@@ -1,21 +1,29 @@
 """Recover exact Heartbeat Tasks from a prior admitted runtime's committed Facts."""
 
-from contextlib import ExitStack
 import json
 import sqlite3
+from contextlib import ExitStack
 from time import sleep
 
 from netconsole.application.rail_transit.v2_persistent_heartbeat import (
-    HeartbeatNativeSeal, TrustedHeartbeatNativeRead, TrustedHeartbeatNativeSlot, _cold_project,
+    HeartbeatNativeSeal,
+    TrustedHeartbeatNativeRead,
+    TrustedHeartbeatNativeSlot,
+    _cold_project,
 )
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.backend.v2_product_local_source import hold_profile
 from netconsole.backend.v2_product_runtime_heartbeat import _SLOT_COUNT
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    CollectionAdmission, finish_collection_task, read_pending_heartbeat_recovery_page,
+    CollectionAdmission,
+    finish_collection_task,
+    read_pending_heartbeat_recovery_page,
 )
-from netconsole.repositories.v2_persistent_heartbeat_facts import read_heartbeat_recovery_fact
+from netconsole.repositories.v2_persistent_heartbeat_facts import (
+    read_heartbeat_recovery_fact,
+)
+from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
 from netconsole.storage.v2_catalog_operator_receipt import _hex
 
 _ERRORS = (OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError)
@@ -67,9 +75,11 @@ def _recover_slot(runtime, site, root, control, identity, candidate):
         if sequence > _SLOT_COUNT:
             raise ValueError("Heartbeat recovery sequence exceeds the original runtime window")
         prefix = f"heartbeat-runtime-site-{site_id}-run-{run}"
-        scope = dict(schema=1, site_id=str(site_id), launch_id=launch, run_id=str(run),
-                     sequence=str(sequence), source_id=str(source), generation_id=str(generation),
-                     device_id=str(device), address_id=str(address), role=role)
+        scope = {
+            "schema": 1, "site_id": str(site_id), "launch_id": launch, "run_id": str(run),
+            "sequence": str(sequence), "source_id": str(source), "generation_id": str(generation),
+            "device_id": str(device), "address_id": str(address), "role": role,
+        }
         if (type(task.get("schema")) is not int or not _hex(task.get("directory_id"), 32)
                 or task != {**scope, "kind": "netconsole-v2-runtime-heartbeat-task",
                             "task_id": str(task_id), "session_id": str(session_id),
@@ -79,18 +89,21 @@ def _recover_slot(runtime, site, root, control, identity, candidate):
                 or not _hex(task.get("receipt_sha256"), 64)):
             raise PermissionError("Heartbeat recovery task binding differs from the original slot")
         row = read_heartbeat_recovery_fact(site, run, sequence)
-        if row is None:
-            return False
-        if row[:8] != (run, sequence, site_id, source, generation, device, address, role) or row[-1] != task["receipt_sha256"]:
+        if row is not None and (row[:8] != (run, sequence, site_id, source, generation, device, address, role)
+                                or row[-1] != task["receipt_sha256"]):
             raise PermissionError("Heartbeat recovery Fact differs from the original task binding")
-        target = row[8]
 
         seal = _read_proof(control, control.canonical_root / f"{prefix}-slot-{sequence}.proof", held, forbidden)
         fields = ("raw_file_id", "receipt_file_id", "raw_sha256", "receipt_sha256")
         if (type(seal.get("schema")) is not int or not all(key in seal for key in fields)
                 or seal != {**scope, "kind": "netconsole-v2-runtime-heartbeat-seal",
-                            **{key: seal[key] for key in fields}} or seal["receipt_sha256"] != row[-1]):
-            raise PermissionError("Heartbeat recovery seal differs from the committed Fact")
+                            **{key: seal[key] for key in fields}}):
+            raise PermissionError("Heartbeat recovery seal differs from the original task binding")
+        if seal["receipt_sha256"] != task["receipt_sha256"]:
+            raise PermissionError("Heartbeat recovery seal differs from the original task binding")
+        target = row[8] if row is not None else resolve_runtime_target(
+            site, device, address, source_id=source, generation_id=generation,
+        ).address
         slot = TrustedHeartbeatNativeSlot(
             p.reservation, run, sequence, source, generation, device, address, role, target,
             p.static_file_id, p.history_file_id, p.raw_layer_id, task["directory_id"],
@@ -105,13 +118,16 @@ def _recover_slot(runtime, site, root, control, identity, candidate):
         _, directory_id = _pin_raw_object(root, folder, held, directory=True)
         if directory_id != slot.directory_id or container_id in forbidden | {directory_id, slot.raw_file_id, slot.receipt_file_id}:
             raise PermissionError("Heartbeat recovery Raw folder differs from original task binding")
-        if _cold_project(root, folder, held, proof.slot, proof.seal) != row:
-            raise ValueError("Heartbeat recovery requires the existing exact Raw-derived Fact")
+        projected = _cold_project(root, folder, held, proof.slot, proof.seal)
+        if projected != row:
+            raise ValueError("Heartbeat recovery requires the exact Raw-derived Fact or RAW_ONLY evidence")
+        outcome = "OBSERVED" if row is not None else "RAW_ONLY"
         admission = CollectionAdmission(site_id, task_id, session_id, "HEARTBEAT", source, generation, device, address, role)
-        evidence = dict(
-            outcome="OBSERVED", fact_count=1, raw_receipt_sha256=proof.seal.receipt_sha256,
-            raw_file_id=slot.raw_file_id, receipt_file_id=slot.receipt_file_id, raw_locator=f"heartbeat/run-{run}/{sequence}.raw",
-        )
+        evidence = {
+            "outcome": outcome, "fact_count": 1 if row is not None else 0,
+            "raw_receipt_sha256": proof.seal.receipt_sha256, "raw_file_id": slot.raw_file_id,
+            "receipt_file_id": slot.receipt_file_id, "raw_locator": f"heartbeat/run-{run}/{sequence}.raw",
+        }
         try:
             finish_collection_task(site, admission, **evidence)
         except sqlite3.OperationalError as exc:
