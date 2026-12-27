@@ -481,13 +481,18 @@ def compute_signal_dbm(metrics: dict[str, int | None]) -> tuple[int | None, int 
     return calculate_signal(metrics)
 
 
+class MeshLinkTableLimit(ValueError):
+    pass
+
+
 def parse_mesh_link_table(
-    text: str,
+    text: str | Iterable[str],
     *,
     source_label: str = "online",
     source_file: str = "",
     sample_time: datetime | None = None,
     radio: int | None = None,
+    max_entries: int | None = None,
 ) -> tuple[list[MeshLogRecord], list[ParseIssue]]:
     parser = MeshLogParser()
     records: list[MeshLogRecord] = []
@@ -496,7 +501,10 @@ def parse_mesh_link_table(
     current_sample_time = sample_time
     current_tag: str | None = None
     path = Path(source_file or "<online>")
-    for line_number, line in enumerate(text.splitlines(), start=1):
+    lines = text.splitlines() if isinstance(text, str) else text
+    for line_number, line in enumerate(lines, start=1):
+        if max_entries is not None and len(records) + len(issues) > max_entries:
+            raise MeshLinkTableLimit("MESH analysis exceeds the supported record and issue limit")
         raw_line = line.rstrip("\r\n")
         stripped = raw_line.strip()
         if not stripped:
@@ -528,6 +536,8 @@ def parse_mesh_link_table(
         issues.extend(row_issues)
         if parsed is not None:
             records.append(parsed)
+    if max_entries is not None and len(records) + len(issues) > max_entries:
+        raise MeshLinkTableLimit("MESH analysis exceeds the supported record and issue limit")
     records, snapshot_issues, _discarded, discarded_issue_lines = filter_invalid_link_count_snapshots(records)
     issues = [
         issue

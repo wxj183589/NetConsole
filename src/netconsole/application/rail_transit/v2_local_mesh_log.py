@@ -1,23 +1,95 @@
 """Bounded, disposable inspection of a single explicitly supplied MESH log."""
 
-from datetime import datetime
-from hashlib import sha256
+import json
 import re
 import zlib
+from collections.abc import Callable, Iterator
+from datetime import datetime
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
+from uuid import uuid4
 
-from netconsole.parsers.mesh_log_parser import TIMESTAMP_RE, parse_log_timestamp_line, parse_mesh_link_table
-from netconsole.services.mesh_log_analysis_service import analyze_active_events
+from netconsole.models.mesh_log_models import ImportedLogFile, dataclass_to_json_dict
+from netconsole.parsers.mesh_log_parser import (
+    TIMESTAMP_RE,
+    MeshLinkTableLimit,
+    parse_log_timestamp_line,
+    parse_mesh_link_table,
+)
+from netconsole.services.mesh_log_analysis_service import (
+    analyze_active_events,
+    build_summary,
+    merge_and_deduplicate,
+)
 from netconsole.utils.text_encoding import decode_bytes_with_fallback
 
 MAX_MESH_LOG_BYTES = 100 * 1024 * 1024
+MESH_REPORT_MAX_BYTES = 100 * 1024 * 1024
 MESH_PREVIEW_BYTES = 64 * 1024
 _MAX_ROWS = 100
+_MAX_ANALYSIS_ENTRIES = 20_000
+_MAX_ANALYSIS_LINE_CHARS = 64 * 1024
+_TEXT_LINE_END = re.compile(r"\r\n|[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
+_ANALYSIS_ROW = re.compile(r"\s*\[")
 _LINE_END = re.compile(rb"\r\n|[\r\n]")
 _ClockKey = tuple[str, datetime | None, str | None]
 
 
+def _safe_source_name(value: str) -> str:
+    name = str(value or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if not name or len(name) > 180 or name in {".", ".."} or any(ord(char) < 32 for char in name):
+        raise ValueError("invalid MESH source file name")
+    return name
+
+
 class MeshInspectionLimit(ValueError):
     pass
+
+
+def _analysis_lines(text: str, check_active: Callable[[], None]) -> Iterator[str]:
+    start = 0
+    for boundary in _TEXT_LINE_END.finditer(text):
+        check_active()
+        if boundary.start() - start > _MAX_ANALYSIS_LINE_CHARS:
+            if _ANALYSIS_ROW.match(text, start):
+                raise MeshInspectionLimit("MESH analysis row exceeds the supported line limit")
+            yield ""
+        else:
+            yield text[start:boundary.start()]
+        start = boundary.end()
+    if start < len(text):
+        check_active()
+        if len(text) - start > _MAX_ANALYSIS_LINE_CHARS:
+            if _ANALYSIS_ROW.match(text, start):
+                raise MeshInspectionLimit("MESH analysis row exceeds the supported line limit")
+            yield ""
+        else:
+            yield text[start:]
+
+
+def _encode_analysis_report(header: dict, sections: dict, check_active: Callable[[], None]) -> bytes:
+    payload = BytesIO()
+
+    def append(chunk: bytes) -> None:
+        if payload.tell() + len(chunk) > MESH_REPORT_MAX_BYTES:
+            raise MeshInspectionLimit("MESH analysis report exceeds the supported byte limit")
+        payload.write(chunk)
+
+    def encode(value) -> bytes:
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    append(encode(header)[:-1])
+    for key, rows in sections.items():
+        append(b"," + encode(key) + b":[")
+        for index, row in enumerate(rows):
+            check_active()
+            if index:
+                append(b",")
+            append(encode(dataclass_to_json_dict(row)))
+        append(b"]")
+    append(b"}")
+    return payload.getvalue()
 
 
 def _decode(raw: bytes) -> str:
@@ -171,7 +243,7 @@ class _ObservationSearch:
 class LocalMeshLogInspection:
     """Hash the whole input while retaining only a bounded text preview."""
 
-    def __init__(self, *, compressed: bool, search_from: int | None = None):
+    def __init__(self, *, compressed: bool, search_from: int | None = None, retain_content: bool = False):
         self.raw_size = 0
         self.content_size = 0
         self._raw_digest = sha256()
@@ -180,6 +252,7 @@ class LocalMeshLogInspection:
         self._preview = bytearray()
         self._search = _ObservationSearch(search_from) if search_from is not None else None
         self._search_from = search_from
+        self._content = bytearray() if retain_content else None
         self._gzip = zlib.decompressobj(wbits=31) if compressed else None
 
     def _accept(self, data: bytes) -> None:
@@ -188,6 +261,8 @@ class LocalMeshLogInspection:
             raise MeshInspectionLimit("expanded MESH log exceeds the supported byte limit")
         if b"\x00" in data:
             raise ValueError("MESH log is not supported text")
+        if self._content is not None:
+            self._content.extend(data)
         if self._search is not None:
             self._search.feed(data)
         else:
@@ -245,6 +320,68 @@ class LocalMeshLogInspection:
             "preview_truncated": fields["next_preview_offset"] is not None,
             **fields,
         }
+
+    def analyze_report(
+        self, *, expected_sha256: str | None, source_name: str, check_active: Callable[[], None],
+    ) -> tuple[dict, bytes]:
+        inspection = self.result(expected_sha256=expected_sha256)
+        if self._content is None:
+            raise ValueError("complete MESH analysis content was not retained")
+        source_label = _safe_source_name(source_name)
+        content = self._content
+        self._content = None
+        text = None
+        for encoding in ("utf-8-sig", "utf-8", "gb18030", "cp936"):
+            try:
+                text = content.decode(encoding)
+                break
+            except UnicodeDecodeError:
+                continue
+        if text is None:
+            raise ValueError("MESH log text encoding is unsupported")
+        del content
+        if "\ufeff" in text:
+            text = text.replace("\ufeff", "")
+        try:
+            records, issues = parse_mesh_link_table(
+                _analysis_lines(text, check_active), source_label=source_label, source_file=source_label,
+                max_entries=_MAX_ANALYSIS_ENTRIES,
+            )
+        except MeshLinkTableLimit as exc:
+            raise MeshInspectionLimit(str(exc)) from exc
+        del text
+        check_active()
+        records, duplicate_counts = merge_and_deduplicate(records)
+        imported = ImportedLogFile(
+            path=Path(source_label),
+            source_label=source_label,
+            size=self.raw_size,
+            file_hash=inspection["raw_sha256"],
+            status="completed",
+            record_count=len(records),
+            duplicate_count=duplicate_counts.get(source_label, 0),
+            warning_count=sum(issue.severity != "ERROR" for issue in issues),
+            error_count=sum(issue.severity == "ERROR" for issue in issues),
+        )
+        events = analyze_active_events(records)
+        check_active()
+        summary = build_summary([imported], records, events, issues, len(records) + imported.duplicate_count)
+        report = {
+            "schema": "netconsole.v2.local-mesh-analysis.v1",
+            "scope": "LOCAL_FILE_READ_ONLY",
+            "analysis_id": uuid4().hex,
+            "source": {"name": source_label, "raw_size": self.raw_size,
+                       "expanded_size": self.content_size, "raw_sha256": inspection["raw_sha256"],
+                       "content_sha256": inspection["content_sha256"]},
+            "summary": dataclass_to_json_dict(summary),
+        }
+        payload = _encode_analysis_report(
+            report, {"records": records, "events": events, "issues": issues}, check_active,
+        )
+        return {"source": report["source"], "summary": report["summary"],
+                "report_id": report["analysis_id"], "report_sha256": sha256(payload).hexdigest(),
+                "report_size": len(payload), "record_count": len(records), "event_count": len(events),
+                "issue_count": len(issues)}, payload
 
     def _initial_preview(self) -> dict:
         raw = bytes(self._preview[:MESH_PREVIEW_BYTES])
