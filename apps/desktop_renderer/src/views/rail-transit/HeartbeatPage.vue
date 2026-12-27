@@ -11,9 +11,9 @@ import { downloadBackendResource, getRuntimeConfig, onPlatformRuntimeStatusChang
 import { exportDefinition } from '../../platform/exportActionRegistry'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import {
-  getIntegerHeartbeatHistory, getIntegerHeartbeatHistoryRaw, getIntegerHeartbeatHistoryScope, getIntegerHeartbeatReadback, getIntegerHeartbeatStatus,
+  getIntegerHeartbeatCurrent, getIntegerHeartbeatHistory, getIntegerHeartbeatHistoryRaw, getIntegerHeartbeatHistoryScope, getIntegerHeartbeatReadback, getIntegerHeartbeatStatus,
   integerHeartbeatIdText, startIntegerHeartbeat, stopIntegerHeartbeat,
-  type IntegerHeartbeatFact, type IntegerHeartbeatHistoryItem, type IntegerHeartbeatHistoryScope,
+  type IntegerHeartbeatCurrent, type IntegerHeartbeatFact, type IntegerHeartbeatHistoryItem, type IntegerHeartbeatHistoryScope,
   type IntegerHeartbeatHistoryScopeDiscovery, type IntegerHeartbeatScope, type IntegerHeartbeatStatus,
 } from '../../api/v2IntegerHeartbeat'
 import { listIntegerCatalogDevices, getIntegerCatalogDevice, type IntegerWireId, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail } from '../../api/v2IntegerCatalog'
@@ -70,6 +70,7 @@ const nativeBusy = ref<'status' | 'start' | 'stop' | 'readback' | ''>('')
 const nativeMayNeedStop = ref(false)
 const nativeError = ref('')
 const nativeFacts = ref<IntegerHeartbeatFact[]>([])
+const nativeCurrent = ref<IntegerHeartbeatCurrent[]>([])
 const nativeHistoryScope = ref<IntegerHeartbeatHistoryScope>()
 const nativeHistory = ref<IntegerHeartbeatHistoryItem[]>([])
 const nativeHistoryState = ref<'idle' | 'loading' | 'ready' | 'unavailable' | 'failed'>('idle')
@@ -179,7 +180,7 @@ function resetNative(message = ''): void {
   nativeStatusTimer = undefined
   nativeRequest = undefined; nativeHistoryRequest = undefined
   nativeScope.value = undefined; nativeStatus.value = undefined; nativeStatusCurrent.value = false
-  nativeBusy.value = ''; nativeMayNeedStop.value = false; nativeError.value = message; nativeFacts.value = []
+  nativeBusy.value = ''; nativeMayNeedStop.value = false; nativeError.value = message; nativeFacts.value = []; nativeCurrent.value = []
   nativeHistoryScope.value = undefined; nativeHistory.value = []; nativeHistoryState.value = message ? 'failed' : 'idle'
   nativeHistoryError.value = ''; nativeHistoryRange.value = []; nativeHistoryHasMore.value = false; nativeHistoryCursor.value = null
   nativeRawHistory.value = null; nativeRawHistorySequence.value = null; nativeRawHistoryError.value = ''
@@ -275,6 +276,17 @@ async function readNativeFacts(scope: IntegerHeartbeatScope, request: AbortContr
   if (nativeRuntimeSelection.value && (!target || result.readback.some(row => String(row.device_id) !== String(target.device_id)
     || String(row.address_id) !== String(target.address_id) || row.role !== target.role))) throw new Error('Heartbeat 数据与实际接纳目标不匹配')
   nativeFacts.value = result.readback
+  nativeCurrent.value = []
+  if (nativeRuntimeSelection.value && result.readback.length) {
+    const targets = new Map(result.readback.map(row => {
+      const target = { device_id: row.device_id, address_id: row.address_id, role: row.role,
+        source_id: row.source_id, generation_id: row.generation_id }
+      return [[target.device_id, target.address_id, target.role, target.source_id, target.generation_id].join(':'), target]
+    }))
+    const current = await getIntegerHeartbeatCurrent(scope, [...targets.values()], request.signal)
+    if (request.signal.aborted || !isCurrentNativeScope(scope)) return
+    nativeCurrent.value = current.current
+  }
 }
 async function readNativeCompletionFacts(scope: IntegerHeartbeatScope, request: AbortController): Promise<void> {
   nativeFacts.value = []
@@ -350,7 +362,7 @@ async function performNative(operation: 'status' | 'start' | 'stop' | 'readback'
   const generation = nativeGeneration
   nativeBusy.value = operation; nativeError.value = ''
   if (operation === 'start' || operation === 'stop') nativeStatusCurrent.value = false
-  if (operation === 'start') { nativeMayNeedStop.value = true; nativeFacts.value = [] }
+  if (operation === 'start') { nativeMayNeedStop.value = true; nativeFacts.value = []; nativeCurrent.value = [] }
   try {
     if (operation === 'readback') {
       await readNativeCompletionFacts(scope, request)
@@ -636,6 +648,10 @@ const metrics = computed(() => {
       <div><span>未收到回复</span><b>{{ nativeFacts.filter((fact) => fact.outcome === 'NO_REPLY').length }}</b></div>
       <div><span>最新 RTT</span><b>{{ nativeFacts.at(-1)?.rtt_ms ?? '—' }}<small v-if="nativeFacts.length"> ms</small></b></div>
     </div>
+    <p v-if="nativeCurrent.length" class="native-current-summary" data-testid="heartbeat-current">
+      Current · {{ nativeCurrent[0].status === 'UNKNOWN' ? '未能确认当前状态' : nativeCurrent[0].status === 'REPLY' ? '最新收到回复' : '最新未收到回复' }}
+      <template v-if="nativeCurrent[0].status !== 'UNKNOWN'"> · {{ formatUserDateTime(nativeCurrent[0].received_at || '') }} · RTT {{ nativeCurrent[0].rtt_ms ?? '—' }} ms</template>
+    </p>
     <table v-if="nativeFacts.length" class="native-heartbeat-table" data-testid="mature-heartbeat-facts">
       <thead><tr><th>探测次数</th><th>管理角色</th><th>接收时间</th><th>结果</th><th>RTT (ms)</th><th>超时 (ms)</th></tr></thead>
       <tbody><tr v-for="fact in nativeFacts" :key="String(fact.sequence)">

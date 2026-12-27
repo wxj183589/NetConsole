@@ -18,6 +18,8 @@ const {confirm}=useConfirm()
 const {submitExportAfterDestinationSelected,hasActiveExportAction}=useUserSelectedExport()
 const emptyTable='名称\t类型\t主地址\t备用地址\n'
 const text=ref(emptyTable),destination=ref(''),sourceFile=ref('')
+const matchStrategy=ref<'SITE_PRIMARY_IP'|'DEVICE_NAME'>('SITE_PRIMARY_IP')
+const writeMode=ref<'CREATE_ONLY'|'UPDATE_ONLY'|'UPSERT'>('CREATE_ONLY')
 const workbookFile=shallowRef<File>(),sheets=ref<string[]>([]),selectedSheet=ref('')
 const fileInput=ref<HTMLInputElement>()
 const textInput=ref<InputInstance>()
@@ -53,7 +55,7 @@ function locateError(e:DeviceImportError){
 }
 const result=shallowRef<DeviceImportPreview>(),busy=ref(false),error=ref(''),notice=ref('')
 const templateBusy=ref(false)
-const snapshot=shallowRef<{site:string;launch:string;text:string;destination:DeviceBatchDestination|null;label:string;digest:string;inputKey:string}>()
+const snapshot=shallowRef<{site:string;launch:string;text:string;destination:DeviceBatchDestination|null;label:string;digest:string;inputKey:string;matchStrategy:string;writeMode:string}>()
 type ReceiptRow=DeviceImportRow&{device_id:string}
 const confirmed=shallowRef<{label:string;rows:ReceiptRow[]}>()
 const receiptColumns=computed<NcTableColumn<ReceiptRow>[]>(()=>[
@@ -94,7 +96,7 @@ function chosen(){
 }
 const inputKey=computed(()=>{
   const target=chosen()
-  return target&&(!workbookFile.value||selectedSheet.value)?JSON.stringify([text.value,target.row,target.label,sourceFile.value,selectedSheet.value]):null
+  return target&&(!workbookFile.value||selectedSheet.value)?JSON.stringify([text.value,target.row,target.label,sourceFile.value,selectedSheet.value,matchStrategy.value,writeMode.value]):null
 })
 let inputRevision=0
 watch(inputKey,()=>{inputRevision++;result.value=undefined;snapshot.value=undefined;error.value='';notice.value=''},{flush:'sync'})
@@ -143,13 +145,13 @@ async function preview(){
   if(new TextEncoder().encode(value).length>65536){error.value='表格超过64 KiB，请分批';return}
   busy.value=true;error.value='';notice.value='';result.value=undefined;snapshot.value=undefined
   try{
-    const data=await previewDeviceBatchImport(site,launch,value,d.row)
+    const data=await previewDeviceBatchImport(site,launch,value,d.row,matchStrategy.value,writeMode.value)
     if(!active(site,launch,stamp))return
     if(inputRevision!==revision||inputKey.value!==key){error.value='表格或目标组织已变化，请重新预览。';return}
     if(identity(data.site_id)!==site||data.launch_id!==launch||!Array.isArray(data.rows)||!Array.isArray(data.errors)||data.rows.length>100)throw Error('导入预览范围未核实')
     result.value=data
     if(!data.errors.length&&data.rows.length&&typeof data.preview_digest==='string'&&/^[0-9a-f]{64}$/.test(data.preview_digest))
-      snapshot.value={site,launch,text:value,destination:d.row,label:d.label,digest:data.preview_digest,inputKey:key}
+      snapshot.value={site,launch,text:value,destination:d.row,label:d.label,digest:data.preview_digest,inputKey:key,matchStrategy:matchStrategy.value,writeMode:writeMode.value}
   }catch(cause){if(active(site,launch,stamp))error.value=String(cause)}
   finally{if(active(site,launch,stamp))busy.value=false}
 }
@@ -167,13 +169,13 @@ async function submit(){
     if(!inventoryDeviceBatchCreateReady(ready,saved.site,saved.launch))throw Error('导入能力失效')
     dispatched=true
     confirmed.value=undefined
-    const receipt=await createDeviceBatchImport(saved.site,saved.launch,saved.text,saved.destination,saved.digest)
+    const receipt=await createDeviceBatchImport(saved.site,saved.launch,saved.text,saved.destination,saved.digest,saved.matchStrategy,saved.writeMode)
     if(!active(saved.site,saved.launch,stamp))return
     if(identity(receipt.site_id)!==saved.site||receipt.launch_id!==saved.launch||!Array.isArray(receipt.rows)||receipt.rows.length!==prior.rows.length)throw Error('新增设备回执未核实')
     const rows=receipt.rows.map(r=>({...r,device_id:identity(r.device_id)}))
     if(new Set(rows.map(r=>r.device_id)).size!==rows.length||rows.some((r,i)=>!r.device_id||r.line!==prior.rows[i].line||r.name!==prior.rows[i].name||r.kind!==prior.rows[i].kind||r.primary_address!==prior.rows[i].primary_address||r.backup_address!==prior.rows[i].backup_address))throw Error('新增设备回执未核实')
     confirmed.value={label:saved.label,rows}
-    notice.value=`已独立读回 ${receipt.rows.length} 台新建设备，未覆盖既有设备。`;snapshot.value=undefined;result.value=undefined;ElMessage.success(notice.value);emit('created',receipt.rows.length)
+    notice.value=`已独立读回 ${receipt.rows.length} 条设备导入结果。`;snapshot.value=undefined;result.value=undefined;ElMessage.success(notice.value);emit('created',receipt.rows.length)
   }catch(cause){if(active(saved.site,saved.launch,stamp)){
     if(cause instanceof ApiRequestError&&cause.code==='DEVICE_IMPORT_REJECTED'&&Array.isArray(cause.details.errors)){
       error.value='表格或局点资料变化，整批未写入，请重新预览。'
@@ -200,18 +202,20 @@ async function exportReceipt(){
 </script>
 <template>
   <el-dialog :model-value="modelValue" title="设备基础资料表格导入" width="min(960px,95vw)" :close-on-click-modal="false" :close-on-press-escape="false" :show-close="!busy" @update:model-value="(v:boolean)=>!busy&&emit('update:modelValue',v)">
-    <p>{{t('devices.batch.sheet_help','Excel：选择一张可见工作表，首行填写名称、类型、主地址、备用地址，四列顺序不限。粘贴 TSV 时按上述顺序并保留表头。支持交换机、AC、FIT-AP、MR、其他；主地址必填，备用可空。每批最多 100 条，只新增。')}} {{t('devices.batch.import_scope','可导入 V1 设备 CSV，凭据、隧道、SNMP 和其他非核心列必须留空。每台设备仅支持一主一备，不覆盖既有设备。档案导出 CSV 不能作为完整备份。')}}</p>
+    <p>{{t('devices.batch.sheet_help','Excel：选择一张可见工作表，首行填写名称、类型、主地址、备用地址，四列顺序不限。粘贴 TSV 时按上述顺序并保留表头。支持交换机、AC、FIT-AP、MR、其他；主地址必填，备用可空。每批最多 100 条。')}} {{t('devices.batch.import_scope','可导入 V1 设备 CSV。凭据、隧道、SNMP、站点说明和其他未支持字段必须留空。V1 设备ID不映射为 V2 整数ID，匹配仅使用当前主地址或局点内唯一设备名称。建设阶段、当前工作状态和投运状态按 V2 规则导入。档案导出 CSV 不能作为完整备份。')}}</p>
     <label>导入文件 <input ref="fileInput" data-testid="batch-import-file" type="file" accept=".xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv" :disabled="busy" @change="loadWorkbook"/></label>
     <el-button data-testid="batch-import-template" :disabled="busy||templateBusy" @click="downloadTemplate">{{t('devices.batch.template_download','下载空白 Excel 模板')}}</el-button>
     <label v-if="sheets.length>1">{{t('devices.batch.sheet','工作表')}} <el-select :model-value="selectedSheet" data-testid="batch-import-sheet" :disabled="busy" :placeholder="t('devices.batch.choose_sheet','请选择工作表')" @update:model-value="readWorkbook"><el-option v-for="sheet in sheets" :key="sheet" :label="sheet" :value="sheet"/></el-select></label>
     <el-button v-if="workbookFile" :disabled="busy" data-testid="batch-import-clear-workbook" @click="clearWorkbook">{{t('devices.batch.clear_workbook','清除工作簿')}}</el-button>
     <span v-if="selectedSheet">{{sourceFile}} / {{selectedSheet}}</span>
     <label>导入组织 <el-select v-model="destination" data-testid="batch-import-destination" :disabled="busy"><el-option label="未分组" value="__ungrouped__"/><el-option v-for="o in destinations" :key="identity(o.row.org_id)" :label="o.label" :disabled="!o.valid" :value="identity(o.row.org_id)"/></el-select></label>
+    <label>匹配设备 <el-select v-model="matchStrategy" data-testid="batch-import-match" :disabled="busy"><el-option label="当前主地址" value="SITE_PRIMARY_IP"/><el-option label="设备名称（必须唯一）" value="DEVICE_NAME"/></el-select></label>
+    <label>写入方式 <el-select v-model="writeMode" data-testid="batch-import-mode" :disabled="busy"><el-option label="只新增" value="CREATE_ONLY"/><el-option label="只更新" value="UPDATE_ONLY"/><el-option label="匹配则更新，否则新增" value="UPSERT"/></el-select></label>
     <el-input ref="textInput" v-model="text" data-testid="batch-import-text" type="textarea" :maxlength="65536" :rows="8" :disabled="busy||Boolean(workbookFile&&!selectedSheet)"/>
     <el-alert v-if="error" :title="error" type="error" :closable="false"/><el-alert v-if="notice" :title="notice" type="success" :closable="false"/>
     <template v-if="result"><p>可新增 {{result.rows.length}} 条；错误 {{result.errors.length}} 条。</p>
       <ul><li v-for="(e,i) in result.errors" :key="i"><el-button link data-testid="batch-import-error-location" :disabled="busy||!errorLineRange(e)" :title="t('devices.batch.locate_error_line','定位并选中当前表格中的错误文本行')" @click="locateError(e)">{{errorLocation(e)}}{{e.message}}</el-button></li></ul>
-      <el-table v-if="result.rows.length" :data="result.rows" max-height="320"><el-table-column prop="line" label="来源行"/><el-table-column prop="name" label="名称"/><el-table-column prop="kind" label="类型"/><el-table-column prop="primary_address" label="主地址"/><el-table-column prop="backup_address" label="备用地址"/></el-table>
+      <el-table v-if="result.rows.length" :data="result.rows" max-height="320"><el-table-column prop="line" label="来源行"/><el-table-column prop="action" label="操作"/><el-table-column prop="match_basis" label="匹配依据"/><el-table-column prop="name" label="名称"/><el-table-column prop="kind" label="类型"/><el-table-column prop="primary_address" label="主地址"/><el-table-column prop="backup_address" label="备用地址"/></el-table>
     </template>
     <section v-if="confirmed" data-testid="batch-import-receipt">
       <h3>{{t('devices.batch.receipt_title','最近一次已核实的导入回执')}}</h3>

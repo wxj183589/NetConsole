@@ -154,13 +154,17 @@ def test_native_import_selects_one_visible_sheet_and_commits_only_its_rows(admit
         assert all(p.read_bytes() == raw for p, raw in before.items())
         payload = {"text": loaded.json()["text"], "destination": None}
         preview = client.post(prefix + "/preview", params=scope, headers=headers, json=payload).json()
-        assert preview["rows"] == [{"line": 2, "name": "Second Switch", "kind": "switch",
-                                    "primary_address": "192.0.2.45", "backup_address": "192.0.2.46"}]
+        assert len(preview["rows"]) == 1
+        assert {key: preview["rows"][0][key] for key in ("line", "name", "kind", "primary_address", "backup_address")} == {
+            "line": 2, "name": "Second Switch", "kind": "switch",
+            "primary_address": "192.0.2.45", "backup_address": "192.0.2.46",
+        }
         assert all(p.read_bytes() == raw for p, raw in before.items())
         created = client.post(prefix, params=scope, headers=headers,
                               json=payload | {"preview_digest": preview["preview_digest"]})
         assert created.status_code == 200, created.text
-        assert created.json()["rows"] == [preview["rows"][0] | {"device_id": created.json()["rows"][0]["device_id"]}]
+        assert created.json()["rows"][0] | {"device_id": None} == preview["rows"][0] | {"device_id": None}
+        assert created.json()["rows"][0]["device_id"]
     restarted = admitted.admission()
     with restarted.hold_site() as (site, _, __), closing(site._open("static")) as db:
         assert db.execute("SELECT name FROM devices ORDER BY device_id").fetchall() == [("before",), ("Second Switch",)]
@@ -401,3 +405,77 @@ def test_excel_conflict_correction_repreviews_entire_batch_and_preserves_existin
             assert db.execute("SELECT role,address FROM management_addresses WHERE device_id=? ORDER BY address_id",
                               (row["device_id"],)).fetchall() == [("PRIMARY", row["primary_address"]), ("BACKUP", row["backup_address"])]
     assert all(p.read_bytes() == data for p, data in before.items() if p.name != "static.sqlite3")
+
+
+def test_v1_continuation_import_previews_and_atomically_updates_by_site_primary_ip(admitted):
+    owner = admitted.owner
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    destination = {"org_id": str(admitted.line), "name": "line", "kind": "line", "parent_org_id": None}
+    path = "/api/v2/integer/catalog/devices/batch-create"
+    base = "名称\t类型\t主地址\t备用地址\nExisting switch\tswitch\t192.0.2.51\t192.0.2.52\n"
+    v1 = ("名称\t类型\t主地址\t备用地址\t设备ID\t原主用地址\t建设阶段\t当前工作状态\t投运状态\n"
+          "Renamed switch\tswitch\t192.0.2.53\t192.0.2.54\t\t192.0.2.51\t\t\t\n")
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        create_preview = client.post(path + "/preview", params=scope, headers=headers,
+                                     json={"text": base, "destination": destination}).json()
+        created = client.post(path, params=scope, headers=headers,
+                              json={"text": base, "destination": destination,
+                                    "preview_digest": create_preview["preview_digest"]})
+        assert created.status_code == 200, created.text
+        identity = created.json()["rows"][0]["device_id"]
+        payload = {"text": v1, "destination": destination,
+                   "match_strategy": "SITE_PRIMARY_IP", "write_mode": "UPDATE_ONLY"}
+        preview = client.post(path + "/preview", params=scope, headers=headers, json=payload).json()
+        assert preview["errors"] == []
+        assert preview["rows"][0]["action"] == "UPDATE"
+        assert preview["rows"][0]["match_basis"] == "原主用地址 192.0.2.51"
+        changed = client.post(path, params=scope, headers=headers,
+                              json=payload | {"preview_digest": preview["preview_digest"]})
+        assert changed.status_code == 200, changed.text
+        receipt = changed.json()["rows"][0]
+        assert receipt["device_id"] == identity
+        assert receipt["name"] == "Renamed switch"
+        assert receipt["primary_address"] == "192.0.2.53"
+        assert receipt["backup_address"] == "192.0.2.54"
+        assert receipt["action"] == "UPDATE"
+        upsert_text = v1.replace("Renamed switch\tswitch\t192.0.2.53\t192.0.2.54",
+                                 "New switch\tswitch\t192.0.2.80\t")
+        upsert_payload = {"text": upsert_text, "destination": destination,
+                          "match_strategy": "SITE_PRIMARY_IP", "write_mode": "UPSERT"}
+        upsert_preview = client.post(path + "/preview", params=scope, headers=headers, json=upsert_payload).json()
+        assert upsert_preview["errors"] == []
+        assert upsert_preview["rows"][0]["action"] == "CREATE"
+        upserted = client.post(path, params=scope, headers=headers,
+                               json=upsert_payload | {"preview_digest": upsert_preview["preview_digest"]})
+        assert upserted.status_code == 200, upserted.text
+        assert upserted.json()["rows"][0]["device_id"] != identity
+        assert upserted.json()["rows"][0]["name"] == "New switch"
+        no_match_payload = {"text": v1.replace("192.0.2.51", "192.0.2.99"),
+                            "destination": destination, "match_strategy": "SITE_PRIMARY_IP",
+                            "write_mode": "UPDATE_ONLY"}
+        no_match = client.post(path + "/preview", params=scope, headers=headers, json=no_match_payload).json()
+        assert no_match["preview_digest"] is None
+        assert "未匹配到设备" in no_match["errors"][0]["message"]
+        clear_payload = {"text": v1.replace("192.0.2.51", "192.0.2.53").replace("192.0.2.54", "__CLEAR__"),
+                         "destination": destination, "match_strategy": "SITE_PRIMARY_IP",
+                         "write_mode": "UPDATE_ONLY"}
+        clear_preview = client.post(path + "/preview", params=scope, headers=headers, json=clear_payload).json()
+        create_mode_preview = client.post(path + "/preview", params=scope, headers=headers,
+                                          json=clear_payload | {"write_mode": "UPSERT"}).json()
+        assert clear_preview["errors"] == [] and create_mode_preview["errors"] == []
+        assert clear_preview["preview_digest"] != create_mode_preview["preview_digest"]
+        cleared = client.post(path, params=scope, headers=headers,
+                              json=clear_payload | {"preview_digest": clear_preview["preview_digest"]})
+        assert cleared.status_code == 200, cleared.text
+        assert cleared.json()["rows"][0]["device_id"] == identity
+        assert cleared.json()["rows"][0]["backup_address"] is None
+        unsafe_id = v1.replace("\t\t192.0.2.51", "\t42\t192.0.2.51")
+        rejected_id = client.post(path + "/preview", params=scope, headers=headers,
+                                  json={"text": unsafe_id, "destination": destination,
+                                        "match_strategy": "SITE_PRIMARY_IP", "write_mode": "UPDATE_ONLY"}).json()
+        assert rejected_id["preview_digest"] is None
+        assert "V1 CSV 设备ID不属于V2整数身份域" in rejected_id["errors"][0]["message"]
