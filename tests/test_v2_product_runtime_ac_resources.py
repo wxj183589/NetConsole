@@ -209,6 +209,33 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
             assert history.status_code==200 and str(history.json()["items"][0]["task_id"])==task_id
             response=client.get(f"/api/v2/integer/collection-history/{task_id}/raw",params=query,headers=headers)
             assert response.status_code==200 and json.loads(response.content)==_OUTPUTS
+            from hashlib import sha256
+            receipt_path=(site.directory/"raw"/proof.item.raw_locator).with_suffix(".receipt")
+            original_receipt=receipt_path.read_bytes()
+            changed_receipt=json.loads(original_receipt)
+            assert "capture" in changed_receipt, original_receipt
+            changed_receipt["capture"]["ac_id"]+=1
+            changed_receipt=json.dumps(changed_receipt,sort_keys=True,separators=(",",":")).encode("ascii")
+            changed_digest=sha256(changed_receipt).hexdigest()
+            receipt_path.write_bytes(changed_receipt)
+            with closing(site._open("tasks",writable=True)) as db,db:
+                db.execute("UPDATE collection_admissions SET raw_receipt_sha256=? WHERE task_id=?",
+                    (changed_digest,int(task_id)))
+            with closing(site._open("history",writable=True)) as db,db:
+                db.execute("UPDATE collection_history_index SET raw_receipt_sha256=? WHERE task_id=?",
+                    (changed_digest,int(task_id)))
+            try:
+                with f.runtime.hold_site() as (read_site,_,__):
+                    with pytest.raises(ValueError,match="native AC resource Raw receipt differs"):
+                        collection_tasks.read_collection_raw_evidence(read_site,int(task_id))
+            finally:
+                receipt_path.write_bytes(original_receipt)
+                with closing(site._open("tasks",writable=True)) as db,db:
+                    db.execute("UPDATE collection_admissions SET raw_receipt_sha256=? WHERE task_id=?",
+                        (proof.item.raw_receipt_sha256,int(task_id)))
+                with closing(site._open("history",writable=True)) as db,db:
+                    db.execute("UPDATE collection_history_index SET raw_receipt_sha256=? WHERE task_id=?",
+                        (proof.item.raw_receipt_sha256,int(task_id)))
             current=client.get(path,params=params,headers=headers).json()
             assert current["reported_states"]=={"running":1,"offline":0,"other_known":0,"unknown":0}
             unauth_params=params|{"role":"BACKUP","address":"192.0.2.45",
