@@ -899,6 +899,7 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                     generation_id=row.generation_id, device_id=row.device_id, address_id=row.address_id,
                     role=row.role, fact_count=row.fact_count, receipt_sha256=row.raw_receipt_sha256,
                     allow_raw_only=row.outcome == "RAW_ONLY",
+                    allow_failed_optical=row.outcome == "FAILED",
                 )
                 if exact != row:
                     raise PermissionError("persisted FIT-AP parent child Raw binding differs")
