@@ -160,6 +160,14 @@ export interface IntegerSyslogHistoryPage {
   next_cursor: IntegerWireId | null
 }
 
+const MAX_SYSLOG_RECEIVED_NS = 9223372036854775807n
+
+function validSyslogReceivedNs(value: unknown): value is string {
+  return typeof value === 'string'
+    && /^(0|[1-9][0-9]{0,18})$/.test(value)
+    && BigInt(value) <= MAX_SYSLOG_RECEIVED_NS
+}
+
 function scopedParams(siteId: string, launchId: string): URLSearchParams {
   return new URLSearchParams({ site_id: siteId, launch_id: launchId })
 }
@@ -293,7 +301,7 @@ export function getIntegerSyslogHistory(
       if (!item || !/^[0-9]+$/.test(String(item.sequence)) || BigInt(String(item.sequence)) <= last
         || typeof item.transport !== 'string'
         || typeof item.source_ip !== 'string' || !Number.isInteger(item.source_port)
-        || typeof item.received_ns !== 'string' || !/^\d+$/.test(item.received_ns)
+        || !validSyslogReceivedNs(item.received_ns)
         || (item.parse_state === 'UNINTERPRETED'
           ? item.format !== null || item.priority !== null || item.message !== null
           : item.parse_state !== 'PARSED' || (item.format !== 'rfc3164' && item.format !== 'rfc5424' && item.format !== 'unstructured')
