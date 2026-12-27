@@ -27,6 +27,9 @@ describe('imported V1 Quick Ping adapter', () => {
         mapping_status: 'CONFLICT' }],
     })
     const result = await importedV1QuickPingHistoryAdapter.query(query)
+    expect(getImportedQuickPingHistory).toHaveBeenCalledWith(
+      query.site_id, query.start_time, query.end_time, undefined,
+    )
     expect(result.points).toEqual([])
     expect(result.imported_quick_ping_facts?.[0]?.mapping_status).toBe('CONFLICT')
     expect(result.imported_quick_ping_run_totals?.[0]?.raw_samples).toBe(44_543)
