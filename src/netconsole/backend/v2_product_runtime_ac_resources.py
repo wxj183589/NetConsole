@@ -188,7 +188,9 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
                 raise PermissionError("AC resource batch unavailable or stopping")
             self.batch.start(request_id, targets)
 
-    def prepare(self, device_id, address_id, request_id):
+    def prepare(self, device_id, address_id, request_id, *, radio=None):
+        if radio is not None:
+            raise PermissionError("AC resource owner does not accept a radio target")
         with self._lock:
             if self.batch is not None and self.batch.busy:
                 raise RuntimeError("AC resource batch owns finite dispatch")
@@ -336,8 +338,10 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
             self.batch.recover()
         return (self.batch is None or not self.batch.busy) and super().shutdown_drained
 
-    def _make_owner(self,device_id,address_id,*,parent_child=None):
+    def _make_owner(self, device_id, address_id, *, radio=None, parent_child=None):
         from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
+        if radio is not None:
+            raise PermissionError("AC resource owner does not accept a radio target")
         runtime=self._admission
         p=runtime.pins
         preview=runtime.preview_target(device_id,address_id)
@@ -596,8 +600,20 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
                 raise PermissionError("exact persisted AC parent child required")
             if row is None:
                 return ParentChildUnresolved(task_id, session_id, task.state, "terminal History evidence unavailable")
-            if (row.session_id, row.operation) != (session_id, self.operation):
-                raise PermissionError("exact AC parent child History identity differs")
+            terminal_state = {
+                "OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY",
+                "FAILED": "FAILED", "CANCELLED": "CANCELLED",
+                "DRAIN_UNCONFIRMED": "DRAIN_UNCONFIRMED",
+            }.get(row.outcome)
+            if (
+                terminal_state is None
+                or (task.task_id, task.session_id, task.operation, task.state, task.outcome, task.fact_count,
+                    task.completed_at_ns, task.raw_receipt_sha256)
+                != (row.task_id, row.session_id, row.operation, terminal_state, row.outcome, row.fact_count,
+                    row.observed_at_ns, row.raw_receipt_sha256)
+                or row.operation != self.operation
+            ):
+                raise PermissionError("persisted AC parent child Tasks and History evidence differs")
             refs = ()
             if row.raw_receipt_sha256 is not None:
                 from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence

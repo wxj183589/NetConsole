@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from netconsole.application.rail_transit import v2_persistent_ac_resources as raw
 from netconsole.application.rail_transit import v2_persistent_fit_ap_resources as capture
 from netconsole.backend import v2_product_ac_resources_approval as fixed
+from netconsole.backend import v2_product_runtime_ac_resources as ac_resources_module
 from netconsole.backend import v2_product_runtime_admission as admission_module
 from netconsole.backend.v2_product_runtime_ac_resource_recovery import recover_prior_ac_resource_tasks
 from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER
@@ -150,7 +151,8 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
             "device_id":str(ac),"address_id":str(target)})
     assert prepare("a"*32,f.other_address)["status"]=="failed"
     state=prepare("b"*32)
-    assert state["status"]=="prepared" and state["scope"]["role"]=="BACKUP"
+    assert state["status"] == "prepared", state
+    assert state["scope"]["role"] == "BACKUP"
     scope=state["scope"]
     assert not calls
     assert private({"command":"provide-ac-fit-ap-resources-credential","request_id":"b"*32,
@@ -915,3 +917,33 @@ def test_ac_parent_child_cold_unstarted_cancel_remains_unresolved(ordinary, enro
             admission.task_id, admission.session_id, "ADMITTED",
         )
         assert read_collection_task(active_site, admission.task_id).state == "ADMITTED"
+
+
+def test_ac_parent_child_cold_read_rejects_tasks_history_terminal_mismatch(ordinary, enrolled_fit_ap, monkeypatch):  # noqa: F811
+    f = ordinary
+    _, old, *_ = enrolled_fit_ap
+    coordinator = ProductRuntimeAcResourceCoordinator(
+        f.runtime, "AC_FIT_AP_RESOURCES", budget=ResourceBudget(), sample=lambda: ResourceSample(0),
+    )
+    with f.runtime.hold_site() as (active_site, _, __):
+        with f.runtime.hold_local_source(active_site) as source:
+            admission = collection_tasks.admit_collection_task(
+                active_site, operation="AC_FIT_AP_RESOURCES", session_id=None,
+                source_id=source.source_id, generation_id=source.generation_id,
+                device_id=old.request.ac_id, address_id=old.request.address_id, role=old.request.role,
+            )
+        collection_tasks.finish_collection_task(
+            active_site, admission, outcome="FAILED", error_code="fixture_failure",
+        )
+        task = collection_tasks.read_collection_task(active_site, admission.task_id)
+    monkeypatch.setattr(
+        ac_resources_module, "read_collection_task",
+        lambda _site, _task_id: SimpleNamespace(
+            task_id=task.task_id, session_id=task.session_id, operation=task.operation,
+            state="CANCELLED", outcome="CANCELLED", fact_count=task.fact_count,
+            completed_at_ns=task.completed_at_ns, raw_receipt_sha256=task.raw_receipt_sha256,
+        ),
+    )
+
+    with pytest.raises(PermissionError, match="Tasks and History evidence differs"):
+        coordinator.read_parent_child(admission.task_id, admission.session_id)
