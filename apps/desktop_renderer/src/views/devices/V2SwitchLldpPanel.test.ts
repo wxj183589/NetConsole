@@ -109,6 +109,7 @@ it('distinguishes absent, observed zero with exact time, and unavailable', async
   await flushPromises()
   expect(wrapper.text()).toContain('已验证：0 个邻居')
   expect(wrapper.text()).toContain(observed.observed_at_ns)
+  expect(wrapper.text()).toContain(observed.evidence)
   await wrapper.get('button').trigger('click')
   await flushPromises()
   expect(wrapper.get('[role=alert]').text()).toContain('数据不可用')
