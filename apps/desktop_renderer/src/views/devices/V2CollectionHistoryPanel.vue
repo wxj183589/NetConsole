@@ -132,10 +132,11 @@ onBeforeUnmount(()=>reset())
 
 
 function scope() {
+  const role = props.addressRole
   return {
     siteId: String(props.siteId), launchId: props.launchId,
     operation: props.operation, deviceId: String(props.deviceId), addressId: String(props.addressId),
-    ...(props.addressRole === 'PRIMARY' || props.addressRole === 'BACKUP' ? { role: props.addressRole } : {}),
+    ...(role === 'PRIMARY' || role === 'BACKUP' ? { role: role as 'PRIMARY' | 'BACKUP' } : {}),
   } as const
 }
 

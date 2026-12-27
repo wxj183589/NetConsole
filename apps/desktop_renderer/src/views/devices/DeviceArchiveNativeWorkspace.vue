@@ -165,8 +165,11 @@ function currentTarget() {
   const address = addressChoices.value.find(item => identity(item.address_id) === historyAddress.value)
   if (!device || !address || identity(device.device_id) !== selected.value
     || !historyChoices.value.some(item => item.value === historyOperation.value)) return undefined
+  const role = address.role === 'PRIMARY' || address.role === 'BACKUP'
+    ? address.role as 'PRIMARY' | 'BACKUP'
+    : undefined
   return { siteId: props.expectedSiteId, launchId: props.expectedLaunchId, deviceId: selected.value,
-    addressId: historyAddress.value, operation: historyOperation.value, role: address.role }
+    addressId: historyAddress.value, operation: historyOperation.value, role }
 }
 function refresh() { void loadOrganizations(); void load(true) }
 const exportBusy = ref(false)
