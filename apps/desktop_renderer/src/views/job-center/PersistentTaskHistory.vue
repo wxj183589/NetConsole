@@ -51,7 +51,7 @@ function selectedTime() {
   return {kind:timeKind.value,from:from.toISOString(),before:before.toISOString()}
 }
 async function query(cursor:IntegerWireId | null, direction:'first'|'next'|'previous') {
-  clearPortHistory();clearConfigContent();generation++;rawNotice.value='';savingRaw.value=''
+  clearPortHistory();clearConfigContent();generation++;rawNotice.value='';savingRaw.value='';quickPingRawReceipts.value={};loadingQuickPingRaw.value=''
   active?.abort()
   const controller = new AbortController()
   active = controller
