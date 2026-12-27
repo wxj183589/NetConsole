@@ -201,6 +201,54 @@ def test_supervisor_recovers_starting_run_before_regular_tick_work() -> None:
     ]
 
 
+def test_startup_recovery_preserves_persisted_pause_state() -> None:
+    now = datetime.fromisoformat("2026-07-25T08:00:00+08:00")
+    run = {
+        "run_id": "run-paused",
+        "run_date": "2026-07-25",
+        "state": "PAUSED",
+        "paused": True,
+        "scheduled_start_at": "2026-07-25T07:00:00+08:00",
+        "scheduled_end_at": "2026-07-25T23:00:00+08:00",
+        "summary": {},
+    }
+    profile = SimpleNamespace(
+        enabled=True,
+        schedule_start_time="07:00",
+        schedule_end_time="23:00",
+        timezone="Asia/Shanghai",
+        ac_stale_grace_seconds=120,
+    )
+    supervisor = object.__new__(GroundUnattendedSupervisor)
+    supervisor.site_id = "site-a"
+    supervisor._now = lambda: now
+    supervisor._recover_syslog_batch_tasks = lambda: None
+    supervisor._network_profile_error = lambda _profile: None
+    supervisor._restore_processed_snapshot_ids = lambda _run: None
+    supervisor.inventory_sync = SimpleNamespace(synchronize=lambda: None)
+    supervisor._restore_fleet_ping_targets = lambda *_args: 0
+    supervisor._start_syslog = lambda *_args: None
+    supervisor._ensure_ac_resident_pollers = lambda *_args: None
+    supervisor.deep_scheduler = None
+    supervisor.repository = SimpleNamespace(
+        get_active_run=lambda: run,
+        get_run=lambda _run_id: run,
+        get_profile=lambda: profile,
+        latest_operation=lambda **_kwargs: None,
+        latest_open_run_session=lambda _run_id: {"session_id": "session-a"},
+        list_wmesh_events=lambda **_kwargs: [],
+        list_train_runs=lambda _run_id: [],
+        list_raw_files_for_run=lambda _run_id: [],
+        update_run=lambda _run_id, **changes: run.update(changes),
+        add_event=lambda **_values: None,
+    )
+
+    supervisor._recover_on_start()
+
+    assert run["state"] == "PAUSED"
+    assert run["paused"] is True
+
+
 def test_incomplete_operation_recovery_retries_after_transient_storage_errors(
     monkeypatch,
 ) -> None:
