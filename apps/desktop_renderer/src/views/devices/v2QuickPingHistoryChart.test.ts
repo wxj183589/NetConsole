@@ -36,4 +36,9 @@ describe('bounded approved Quick Ping Facts timeline', () => {
     expect(validateQuickPingHistoryFacts([{ ...rows[0], received_at: '2026-12-21T00:00:00' }])).toBe(false)
     expect(validateQuickPingHistoryFacts([rows[0], rows[1], rows[2], rows[0]])).toBe(false)
   })
+  it('requires a valid Raw receipt for consumers that expose replayable evidence', () => {
+    expect(validateQuickPingHistoryFacts([rows[0]], -1, true)).toBe(false)
+    expect(validateQuickPingHistoryFacts([{ ...rows[0], raw_receipt_sha256: 'a'.repeat(64) }], -1, true)).toBe(true)
+    expect(validateQuickPingHistoryFacts([{ ...rows[0], raw_receipt_sha256: 'invalid' }], -1, true)).toBe(false)
+  })
 })

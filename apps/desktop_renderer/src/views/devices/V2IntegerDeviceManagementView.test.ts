@@ -322,8 +322,8 @@ it.each([[7, 8], ['9007199254740993', '9007199254740994']])('uses only trusted V
     task_id: taskId, session_id: sessionId,
     target: { device_id: 11, address_id: 21, role: "PRIMARY", approved_address: "127.0.0.1" },
     facts: [
-      { probe_sequence: '1', received_at: '2026-12-22T00:00:00Z', outcome: 'NO_REPLY', rtt_ms: null },
-      { probe_sequence: '2', received_at: '2026-12-22T00:00:01Z', outcome: 'REPLY', rtt_ms: 12 },
+      { probe_sequence: '1', received_at: '2026-12-22T00:00:00Z', outcome: 'NO_REPLY', rtt_ms: null, raw_receipt_sha256: 'a'.repeat(64) },
+      { probe_sequence: '2', received_at: '2026-12-22T00:00:01Z', outcome: 'REPLY', rtt_ms: 12, raw_receipt_sha256: 'a'.repeat(64) },
     ],
   })
   const wrapper = mount(V2IntegerDeviceManagementView, {
@@ -383,21 +383,21 @@ it.each([[7, 8], ['9007199254740993', '9007199254740994']])('reads approved prio
       prior_launch_id: priorLaunchId, task_id: wireTaskId, session_id: wireSessionId,
       target: { device_id: 11, address_id: 22, role: "BACKUP", approved_address: null },
       has_more: true, next_cursor: 0,
-      facts: [{ probe_sequence: 0, received_at: '2026-12-22T00:00:00Z', outcome: 'REPLY', rtt_ms: 11 }],
+      facts: [{ probe_sequence: 0, received_at: '2026-12-22T00:00:00Z', outcome: 'REPLY', rtt_ms: 11, raw_receipt_sha256: 'a'.repeat(64) }],
     })
     .mockResolvedValueOnce({
       model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId,
       prior_launch_id: priorLaunchId, task_id: wireTaskId, session_id: wireSessionId,
       target: { device_id: 11, address_id: 22, role: "BACKUP", approved_address: null },
       has_more: true, next_cursor: 1,
-      facts: [{ probe_sequence: 1, received_at: '2026-12-22T00:00:01Z', outcome: 'NO_REPLY', rtt_ms: null }],
+      facts: [{ probe_sequence: 1, received_at: '2026-12-22T00:00:01Z', outcome: 'NO_REPLY', rtt_ms: null, raw_receipt_sha256: 'a'.repeat(64) }],
     })
     .mockResolvedValueOnce({
       model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId,
       prior_launch_id: priorLaunchId, task_id: wireTaskId, session_id: wireSessionId,
       target: { device_id: 11, address_id: 22, role: "BACKUP", approved_address: null },
       has_more: false, next_cursor: null,
-      facts: [{ probe_sequence: 2, received_at: '2026-12-22T00:00:02Z', outcome: 'REPLY', rtt_ms: 13 }],
+      facts: [{ probe_sequence: 2, received_at: '2026-12-22T00:00:02Z', outcome: 'REPLY', rtt_ms: 13, raw_receipt_sha256: 'a'.repeat(64) }],
     })
   const wrapper = mount(V2IntegerDeviceManagementView, {
     props: { expectedSiteId: siteId, expectedLaunchId: launchId, persistentReadOnly: true, productSurface: true },
@@ -508,9 +508,9 @@ it('requires paired receive bounds and keeps the applied range pinned across pri
   }
   mocks.getIntegerQuickPingHistory
     .mockResolvedValueOnce({ ...response, has_more: true, next_cursor: 0,
-      facts: [{ probe_sequence: 0, received_at: '2026-12-21T00:01:00.123+08:00', outcome: 'REPLY', rtt_ms: 11 }] })
+      facts: [{ probe_sequence: 0, received_at: '2026-12-21T00:01:00.123+08:00', outcome: 'REPLY', rtt_ms: 11, raw_receipt_sha256: 'a'.repeat(64) }] })
     .mockResolvedValueOnce({ ...response, has_more: false, next_cursor: null,
-      facts: [{ probe_sequence: 2, received_at: '2026-12-21T00:01:00.123+08:00', outcome: 'NO_REPLY', rtt_ms: null }] })
+      facts: [{ probe_sequence: 2, received_at: '2026-12-21T00:01:00.123+08:00', outcome: 'NO_REPLY', rtt_ms: null, raw_receipt_sha256: 'a'.repeat(64) }] })
     .mockResolvedValueOnce({ ...response, has_more: false, next_cursor: null, facts: [] })
   const wrapper = mount(V2IntegerDeviceManagementView, {
     props: { expectedSiteId: siteId, expectedLaunchId: launchId, persistentReadOnly: true, productSurface: true },
@@ -584,7 +584,7 @@ it('keeps prior-run authorization unavailable distinct and rejects the old non-p
   mocks.getIntegerQuickPingHistory.mockResolvedValue({
     model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId,
     task_id: '9007199254740993', session_id: '9007199254740994',
-    facts: [{ probe_sequence: 0, received_at: '2026-12-22T00:00:00Z', outcome: 'REPLY', rtt_ms: 9 }],
+    facts: [{ probe_sequence: 0, received_at: '2026-12-22T00:00:00Z', outcome: 'REPLY', rtt_ms: 9, raw_receipt_sha256: 'a'.repeat(64) }],
   })
   const fallbackWrapper = mount(V2IntegerDeviceManagementView, {
     props: { expectedSiteId: siteId, expectedLaunchId: launchId, persistentReadOnly: true, productSurface: true },
@@ -632,7 +632,7 @@ it('aborts prior-run History and drops a late page when the site changes', async
   first.resolve({
     model: 'netconsole-v2-integer', schema_version: 1, site_id: siteA, launch_id: launchA,
     prior_launch_id: 'c'.repeat(32), task_id: '1', session_id: '2', has_more: false, next_cursor: null,
-    facts: [{ probe_sequence: 0, received_at: '2026-12-22T00:00:00Z', outcome: 'REPLY', rtt_ms: 3 }],
+    facts: [{ probe_sequence: 0, received_at: '2026-12-22T00:00:00Z', outcome: 'REPLY', rtt_ms: 3, raw_receipt_sha256: 'a'.repeat(64) }],
   })
   await flushPromises()
   expect(wrapper.find('[data-testid="integer-quick-ping-prior-history-table"]').exists()).toBe(false)
@@ -918,10 +918,10 @@ it('refuses mixing historical address roles across pages and clears stale chart 
   mocks.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
   const base = { site_id: siteId, launch_id: launchId, prior_launch_id: priorLaunchId, task_id: 7, session_id: 8 }
   const first = { ...base, has_more: true, next_cursor: 0, target: { device_id: 11, address_id: 21, role: 'PRIMARY', approved_address: null },
-    facts: [{ probe_sequence: 0, received_at: '2026-12-22T00:00:00Z', outcome: 'REPLY', rtt_ms: 0 }] }
+    facts: [{ probe_sequence: 0, received_at: '2026-12-22T00:00:00Z', outcome: 'REPLY', rtt_ms: 0, raw_receipt_sha256: 'a'.repeat(64) }] }
   mocks.getIntegerQuickPingHistory.mockResolvedValueOnce(first)
     .mockResolvedValueOnce({ ...base, has_more: false, next_cursor: null, target: { device_id: 11, address_id: 22, role: 'BACKUP', approved_address: null },
-      facts: [{ probe_sequence: 1, received_at: '2026-12-22T00:00:01Z', outcome: 'NO_REPLY', rtt_ms: null }] })
+      facts: [{ probe_sequence: 1, received_at: '2026-12-22T00:00:01Z', outcome: 'NO_REPLY', rtt_ms: null, raw_receipt_sha256: 'a'.repeat(64) }] })
     .mockResolvedValueOnce(first)
     .mockRejectedValueOnce(new ApiRequestError('revoked', 403))
   const wrapper = mount(V2IntegerDeviceManagementView, {

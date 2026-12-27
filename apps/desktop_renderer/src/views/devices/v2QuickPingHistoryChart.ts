@@ -11,7 +11,7 @@ interface VerifiedProbe {
 const OFFSET_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/
 
 /** This UI accepts only the bounded, ordered, already-approved Fact DTOs. */
-export function validateQuickPingHistoryFacts(facts: unknown, after = -1): facts is IntegerQuickPingFact[] {
+export function validateQuickPingHistoryFacts(facts: unknown, after = -1, requireRawReceipt = false): facts is IntegerQuickPingFact[] {
   if (!Array.isArray(facts) || facts.length > 3) return false
   let prior = after
   for (const fact of facts) {
@@ -21,6 +21,7 @@ export function validateQuickPingHistoryFacts(facts: unknown, after = -1): facts
     const sequence = Number(seq)
     if (!Number.isInteger(sequence) || sequence <= prior || sequence < 0 || sequence > 2
       || typeof fact.received_at !== 'string' || !OFFSET_TIME.test(fact.received_at)
+      || requireRawReceipt && (typeof fact.raw_receipt_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(fact.raw_receipt_sha256))
       || fact.raw_receipt_sha256 !== undefined && (typeof fact.raw_receipt_sha256 !== 'string'
         || !/^[a-f0-9]{64}$/.test(fact.raw_receipt_sha256))
       || !Number.isFinite(Date.parse(fact.received_at))

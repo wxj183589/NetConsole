@@ -599,7 +599,7 @@ async function queryPriorQuickPingHistory(afterProbeSequence?: number, requested
       || typeof history.has_more !== 'boolean' || (nextCursor !== null && nextCursor !== undefined
         && (!Number.isInteger(nextCursor) || nextCursor < 0 || nextCursor > 2))
       || nextCursor === undefined || history.has_more !== (nextCursor !== null)
-      || !validateQuickPingHistoryFacts(history.facts, afterProbeSequence ?? -1)
+      || !validateQuickPingHistoryFacts(history.facts, afterProbeSequence ?? -1, true)
       || history.facts.length > priorHistoryPageSize
       || priorHistoryFacts.value.length + history.facts.length > 3
       || (history.has_more && (history.facts.length !== 1 || Number(history.facts[0]?.probe_sequence) !== nextCursor || nextCursor === 2))
@@ -684,7 +684,7 @@ async function startQuickPing(): Promise<void> {
       props.expectedSiteId, props.expectedLaunchId, taskId, sessionId, { signal: request.signal },
     )
     if (request.signal.aborted) return
-    if (!quickPingScopeMatches(history, props.expectedSiteId, props.expectedLaunchId) || integerQuickPingIdText(history.task_id) !== taskId || integerQuickPingIdText(history.session_id) !== sessionId || !validateQuickPingHistoryFacts(history.facts)) {
+    if (!quickPingScopeMatches(history, props.expectedSiteId, props.expectedLaunchId) || integerQuickPingIdText(history.task_id) !== taskId || integerQuickPingIdText(history.session_id) !== sessionId || !validateQuickPingHistoryFacts(history.facts, -1, true)) {
       quickPingState.value = 'unfinished'
       quickPingError.value = 'Quick Ping History 与本次受信任务不匹配'
       return

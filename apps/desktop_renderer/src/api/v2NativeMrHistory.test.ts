@@ -8,12 +8,12 @@ const page={site_id:8,launch_id:target.launchId,device_id:11,address_id:22,role:
  evidence:'MACHINE_RETURN_TASKS_RAW_FACTS_RECONCILED',items:[item],has_more:false,next_cursor:null}
 const response=(value:unknown)=>new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}})
 afterEach(()=>vi.unstubAllGlobals())
-it.each(['MR_CHANNEL_BUSY','MR_MESH_SWITCH_HISTORY'] as const)('exports exact selected %s archive scope through the existing file response',operation=>{
+it.each(['MR_CHANNEL_BUSY','MR_MESH_SWITCH_HISTORY','MR_MESH_LINK'] as const)('exports exact selected %s archive scope through the existing file response',operation=>{
  const request=nativeMrArchiveDownloadRequest(target,operation)
  expect(request.apiPath).toBe('/api/v2/integer/history-index/mesh-observation-export')
  expect(request.query).toEqual({site_id:target.siteId,requested_launch_id:target.launchId,device_id:target.deviceId,address_id:target.addressId,
    role:target.role,from_at:target.from,before_at:target.before,operation,origin:'NATIVE_CAPTURE',format:'json'})
- expect(request.suggestedName).toContain(operation==='MR_CHANNEL_BUSY'?'mr-channel-busy':'mr-switch-history')
+ expect(request.suggestedName).toContain(operation==='MR_CHANNEL_BUSY'?'mr-channel-busy':operation==='MR_MESH_SWITCH_HISTORY'?'mr-switch-history':'mr-mesh-link')
 })
 it('peer command original receipt and terminal remain independent, exact route and selected role',async()=>{
  const fetchMock=vi.fn(async(_input:RequestInfo|URL)=>response(page));vi.stubGlobal('fetch',fetchMock)
