@@ -3,6 +3,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { SwitchLldpPage } from '../../api/v2SwitchLldpScope'
+import type { V2CollectionHistoryItem } from '../../api/v2CollectionHistory'
 
 const mocks = vi.hoisted(() => ({
   runtimeOperations: [] as string[], canNative: vi.fn(), requestNative: vi.fn(), recoverNative: vi.fn(),
@@ -71,12 +72,12 @@ it('restores the prior port snapshot from verified History Facts after panel rem
   }
   mocks.getSwitchPortInventory.mockResolvedValue(current)
   mocks.getV2CollectionHistory.mockResolvedValue({ items: [
-    { task_id: '22', session_id: '32', operation: 'SWITCH_PORT_INVENTORY', outcome: 'OBSERVED',
-      observed_at_ns: '200', role: 'PRIMARY', device_id: '9', address_id: '12', fact_count: 1,
-      raw_receipt_sha256: 'c'.repeat(64) },
     { task_id: '21', session_id: '31', operation: 'SWITCH_PORT_INVENTORY', outcome: 'OBSERVED',
       observed_at_ns: '100', role: 'PRIMARY', device_id: '9', address_id: '12', fact_count: 1,
       raw_receipt_sha256: 'a'.repeat(64) },
+    { task_id: '22', session_id: '32', operation: 'SWITCH_PORT_INVENTORY', outcome: 'OBSERVED',
+      observed_at_ns: '200', role: 'PRIMARY', device_id: '9', address_id: '12', fact_count: 1,
+      raw_receipt_sha256: 'c'.repeat(64) },
   ], next_cursor: null })
   mocks.readExactSwitchHistory.mockResolvedValue(prior)
 
@@ -97,6 +98,47 @@ it('restores the prior port snapshot from verified History Facts after panel rem
   wrapper.unmount()
 })
 
+it('finds the latest verified port snapshot beyond the first History page', async () => {
+  const current = {
+    ...absent, status: 'observed' as const, observed_at_ns: '200', evidence: 'b'.repeat(64),
+    items: [{ interface_name: 'GE1/0/1', link_status: 'DOWN', neighbor_sysname: 'Current-Peer' }],
+  }
+  const olderFailures = Array.from({ length: 100 }, (_, index) => ({
+    task_id: String(1000 + index), session_id: String(2000 + index), operation: 'SWITCH_PORT_INVENTORY',
+    outcome: 'FAILED' as const, observed_at_ns: String(index + 1), role: 'PRIMARY' as const,
+  }))
+  const previous: V2CollectionHistoryItem = {
+    task_id: '1200', session_id: '2200', operation: 'SWITCH_PORT_INVENTORY', outcome: 'OBSERVED',
+    observed_at_ns: '150', role: 'PRIMARY', device_id: '9', address_id: '12', fact_count: 1,
+    site_id: props.siteId, source_id: '3', generation_id: '4', raw_receipt_sha256: 'a'.repeat(64),
+    raw_file_id: 'raw-file', receipt_file_id: 'receipt-file', raw_locator: 'switch/session/1.raw',
+  }
+  const currentHistory: V2CollectionHistoryItem = {
+    ...previous, task_id: '1201', session_id: '2201', observed_at_ns: '200', raw_receipt_sha256: 'b'.repeat(64),
+  }
+  mocks.getSwitchPortInventory.mockResolvedValue(current)
+  mocks.getV2CollectionHistory.mockResolvedValueOnce({
+    items: olderFailures, next_cursor: { observed_at_ns: '100', task_id: '1099' },
+  }).mockResolvedValueOnce({ items: [previous, currentHistory], next_cursor: null })
+  mocks.readExactSwitchHistory.mockResolvedValue({
+    ...current, observed_at_ns: 150, evidence: 'a'.repeat(64),
+    items: [{ interface_name: 'GE1/0/1', link_status: 'UP', neighbor_sysname: 'Previous-Peer' }],
+  })
+
+  const wrapper = mount(Panel, { props })
+  await wrapper.get('select').setValue('12')
+  await flushPromises()
+
+  expect(mocks.getV2CollectionHistory).toHaveBeenCalledTimes(2)
+  expect(mocks.getV2CollectionHistory).toHaveBeenNthCalledWith(2, expect.anything(), {
+    afterObservedAtNs: '100', afterTaskId: '1099', limit: 100, signal: expect.any(AbortSignal),
+  })
+  expect(mocks.readExactSwitchHistory.mock.calls[0][1]).toMatchObject({ task_id: '1200' })
+  expect(wrapper.text()).toContain('Previous-Peer')
+  expect(wrapper.text()).toContain('Current-Peer')
+  wrapper.unmount()
+})
+
 it('compares switch port facts and ignores sub-tolerance optical power jitter', async () => {
   const current = {
     ...absent, status: 'observed' as const, observed_at_ns: '200', evidence: 'b'.repeat(64),
@@ -114,12 +156,12 @@ it('compares switch port facts and ignores sub-tolerance optical power jitter', 
   }
   mocks.getSwitchPortInventory.mockResolvedValue(current)
   mocks.getV2CollectionHistory.mockResolvedValue({ items: [
-    { task_id: '22', session_id: '32', operation: 'SWITCH_PORT_INVENTORY', outcome: 'OBSERVED',
-      observed_at_ns: '200', role: 'PRIMARY', device_id: '9', address_id: '12', fact_count: 1,
-      raw_receipt_sha256: 'c'.repeat(64) },
     { task_id: '21', session_id: '31', operation: 'SWITCH_PORT_INVENTORY', outcome: 'OBSERVED',
       observed_at_ns: '100', role: 'PRIMARY', device_id: '9', address_id: '12', fact_count: 1,
       raw_receipt_sha256: 'a'.repeat(64) },
+    { task_id: '22', session_id: '32', operation: 'SWITCH_PORT_INVENTORY', outcome: 'OBSERVED',
+      observed_at_ns: '200', role: 'PRIMARY', device_id: '9', address_id: '12', fact_count: 1,
+      raw_receipt_sha256: 'c'.repeat(64) },
   ], next_cursor: null })
   mocks.readExactSwitchHistory.mockResolvedValue(prior)
 
