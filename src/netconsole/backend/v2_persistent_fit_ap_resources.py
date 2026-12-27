@@ -240,6 +240,11 @@ def install_persistent_fit_ap_resources_route(
                 site, ac_id=ac, address_id=address,
                 from_ns=start, before_ns=before, after=after, limit=limit,
             )
+            from netconsole.application.rail_transit.v2_persistent_ac_resources import (
+                verify_ac_resource_history_snapshot,
+            )
+            for snapshot in ([predecessor] if predecessor is not None else []) + snapshots:
+                verify_ac_resource_history_snapshot(site, snapshot)
             from netconsole.application.rail_transit.v2_fit_ap_snapshot_events import project_fit_ap_snapshot_events
             projected = project_fit_ap_snapshot_events(([predecessor] if predecessor is not None else []) + snapshots)
         except HTTPException:

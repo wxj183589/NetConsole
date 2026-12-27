@@ -64,6 +64,10 @@ def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(enroll
     from fastapi.testclient import TestClient
     from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
     from netconsole.backend.v2_persistent_fit_ap_resources import install_persistent_fit_ap_resources_route
+    from netconsole.application.rail_transit.v2_persistent_ac_resources import _raw_payload, _receipt
+    from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import (
+        IntegerAcResourceCapture, _resource_rows,
+    )
 
     site, approval, *_ = enrolled_fit_ap
     address = site.register_management_address(approval.request.ac_id, "PRIMARY", "192.0.2.13")
@@ -78,13 +82,36 @@ def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(enroll
         )
         transition_collection_task(view, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
         transition_collection_task(view, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
-        evidence = sha256(f"raw-{task_id}".encode()).hexdigest()
-        receipt = sha256(f"receipt-{task_id}".encode()).hexdigest()
         observed_at_ns = task_id * 1_000
+        outputs = {
+            "display wlan ap all": (
+                "AP name APID State Model Serial ID Group name Online time\n"
+                f"AP-01 7 {state} WA6624X SN-01 default 1:00:00\n"
+            ),
+            "display wlan ap all address":
+                "AP name IP address MAC address\nAP-01 192.0.2.41 0011-2233-4455\n",
+            "display wlan ap all radio":
+                "AP name RID State Channel BW Usage TxPower Clients\nAP-01 1 Up 149 40 27 17 0\n",
+            "display wlan ap unauthenticated": "% Unrecognized command",
+        }
+        payload_bytes = _raw_payload(outputs)
+        evidence = sha256(payload_bytes).hexdigest()
+        resources = list(_resource_rows(outputs, ac_id, observed_at_ns))
+        capture_identity = IntegerAcResourceCapture(
+            site.site_id, source, generation, ac_id, address, "PRIMARY", "192.0.2.13",
+        )
+        receipt_bytes = _receipt(capture_identity, admission.session_id, payload_bytes, observed_at_ns)
+        receipt = sha256(receipt_bytes).hexdigest()
+        raw_folder = site.directory / "raw" / "ac_fit_ap_resources" / f"session-{admission.session_id}"
+        raw_folder.mkdir(parents=True)
+        raw_path = raw_folder / "1.raw"
+        receipt_path = raw_folder / "1.receipt"
+        raw_path.write_bytes(payload_bytes)
+        receipt_path.write_bytes(receipt_bytes)
         publish_fit_ap_resource_snapshot(
             view, task_id=admission.task_id, session_id=admission.session_id, ac_id=ac_id, address_id=address,
             source_id=source, generation_id=generation, observed_at_ns=observed_at_ns, evidence=evidence,
-            resources=[{"apid": "7", "state_raw": state, "ap_mac": "00:11:22:33:44:55"}],
+            resources=resources,
         )
         finish_collection_task(
             view, admission, outcome="OBSERVED", fact_count=1, raw_receipt_sha256=receipt,
@@ -122,8 +149,35 @@ def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(enroll
     assert payload["projection"] == "EXPLICIT_APID_STATE_CHANGES_ONLY_ABSENCE_IS_NOT_OFFLINE"
     assert len(payload["events"]) == 1
     assert payload["events"][0]["event_kind"] == "AP_OFFLINE"
-    assert payload["events"][0]["raw_sha256"] == sha256(b"raw-92").hexdigest()
-    assert payload["events"][0]["raw_receipt_sha256"] == sha256(b"receipt-92").hexdigest()
+    assert payload["events"][0]["raw_sha256"] == sha256(raw_path.read_bytes()).hexdigest()
+    assert payload["events"][0]["raw_receipt_sha256"] == sha256(receipt_path.read_bytes()).hexdigest()
+    with TestClient(app) as client:
+        evidence_params = params | {"limit": "100"}
+        raw_bytes = raw_path.read_bytes()
+        raw_path.unlink()
+        response = client.get("/api/v2/integer/catalog/ac-fit-ap-resources/history-events", params=evidence_params,
+                             headers={DESKTOP_SESSION_HEADER: token})
+        assert response.status_code == 503
+        raw_path.write_bytes(raw_bytes)
+        receipt_bytes = receipt_path.read_bytes()
+        receipt_path.write_bytes(receipt_bytes + b"tampered")
+        response = client.get("/api/v2/integer/catalog/ac-fit-ap-resources/history-events", params=evidence_params,
+                             headers={DESKTOP_SESSION_HEADER: token})
+        assert response.status_code == 503
+        receipt_path.write_bytes(receipt_bytes)
+        raw_path.write_bytes(raw_bytes + b"tampered")
+        response = client.get("/api/v2/integer/catalog/ac-fit-ap-resources/history-events", params=evidence_params,
+                             headers={DESKTOP_SESSION_HEADER: token})
+        assert response.status_code == 503
+        raw_path.write_bytes(raw_bytes)
+        with closing(site._open("history", writable=True)) as db, db:
+            db.execute(
+                "UPDATE fit_ap_resource_facts SET resources_json='[]' WHERE task_id=?",
+                (direct_page[1][-1]["task_id"],),
+            )
+        response = client.get("/api/v2/integer/catalog/ac-fit-ap-resources/history-events", params=evidence_params,
+                             headers={DESKTOP_SESSION_HEADER: token})
+        assert response.status_code == 503
 
 
 def test_resource_snapshot_rejects_stale_and_conflicting_task(enrolled_fit_ap):  # noqa: F811
