@@ -1,8 +1,8 @@
 # NetConsole 当前架构
 
-NetConsole V2 是唯一正式产品，研发、集成和交付以 `nc-v2` 为准。V1 仓库、提交与原始数据只读保留，批量历史导入暂缓。
+NetConsole V2 是唯一正式产品，研发、集成和交付以 `nc-v2` 为准。V1 仓库、提交与原始数据只读保留，批量历史导入暂缓。四库、整数身份、采集和生产能力的完整约束以[当前生产运行模型](./architecture/netconsole-v2/V2-CURRENT-PRODUCTION.md)为准。
 
-从 `apps/desktop_electron` 运行 `pnpm dev:v2-product`。`src/main/entry.ts` 选择 product 后经 `v2-product-entry.ts` 调用 `startSelectedPersistentCatalog`。V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator`。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。 `legacy` 分派和 `/api/v1` 仍有源码消费者，不能由协议版本推断产品代际。
+从 `apps/desktop_electron` 运行 `pnpm dev:v2-product`。`src/main/entry.ts` 选择 product 后经 `v2-product-entry.ts` 调用 `startSelectedPersistentCatalog`。V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator`。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。`legacy` 分派和 `/api/v1` 仍有源码消费者，但只属于兼容/迁移边界，不能作为 V2 新功能入口。
 
 ## 产品边界
 
@@ -10,7 +10,7 @@ NetConsole 当前正式桌面产品只有 Electron。Electron Main/Preload 承�
 
 Qt/PySide6/QFluentWidgets 源码、入口、运行依赖和发布链已经删除。历史行为只通过 Git 与[冻结迁移矩阵](./archive/migrations/qt-to-electron/MIGRATION_MATRIX.md)追踪，不能恢复 Qt 入口规避未完成业务。
 
-旧接口的局点与数据存储遵循 `Vue -> /api/v1 -> Site/DataRoot Application Service -> PathResolver/Repository`。复制、SQLite、压缩和完整性校验只在 Python Worker 中执行；Electron Main 只维护 `bootstrap.json`、原生选择器和 Backend 生命周期。详见 [局点与数据存储](./storage/README.md)。
+V2 原生局点与数据存储遵循 `Electron -> Vue -> /api/v2/integer/... -> V2 Application Service -> four-store Repository/Runtime`。复制、SQLite、压缩和完整性校验只在 Python Worker/Application Service 中执行；Electron Main 只维护 operator authority、原生选择器和 Backend 生命周期。旧 `/api/v1` 路由只能由兼容/迁移代码使用，详见 [局点与数据存储](./storage/README.md)。
 
 所有 SQLite、raw/Artifact、derived、cache、staging 与 backup owner 还必须登记到机器可读
 Storage Registry，并遵循 [全局存储架构](./storage/STORAGE_ARCHITECTURE.md)：authority 不能按文件名
@@ -53,7 +53,7 @@ Vue 标准业务表格通过 `apps/desktop_renderer/src/components/table/NcDataT
 
 ## 后台任务与导出
 
-预计超过 300ms 的网络、磁盘、解析、批量和 CPU 工作进入 Job Center。`TaskApplicationService/TaskRuntime` 维护七状态、JSONL 事件、协作取消和 `tasks.db`；`LocalProcessAdapter` 负责 Worker 进程和 Windows 进程树回收。所有正式导出进入独立 Export Process，先写临时文件，成功后原子替换。
+预计超过 300ms 的网络、磁盘、解析、批量和 CPU 工作进入 V2 Task/Session。`CollectionScheduler`、Owner 和 V2 Tasks store 维护 admission、状态、JSONL/结构化事件、协作取消和恢复；`LocalProcessAdapter` 负责 Worker 进程和 Windows 进程树回收。所有正式导出进入独立 Export Process，先写临时文件，成功后原子替换。旧 `tasks.db`/legacy task 只作为兼容源码或历史数据证据，不是 V2 数据模型。
 
 原始业务数据的破坏性生命周期操作遵循
 `Vue -> API -> ApplicationService -> Raw Data Lifecycle Service -> Repository/File Adapter`。
@@ -97,7 +97,7 @@ flowchart LR
 ## 演进约束
 
 - 补齐尚未验证的模块时沿现有 Application Service、FastAPI、Vue 和 Electron 白名单能力建设，不恢复 Qt 或独立 Browser 产品。
-- `legacy_tasks.py` 中仍有生产消费者的实现按领域逐步下沉到明确 Service/handler，不能通过复制状态机制造第二套任务契约。
+- `legacy_tasks.py` 中仍有生产消费者的实现按领域逐步下沉到明确 Service/handler；新功能必须使用 V2 Task/Session，不能复制旧状态机制造第二套任务契约。
 - 生产设备命令进入版本化 Command Profile；无可信厂商、角色、平台、版本或样本证据时失败关闭。
 - Electron 托盘、签名、升级和安装包能力不得扩大 Native Bridge 的任意命令、路径或 URL 权限。
 - 自动化、Electron 人工、真实设备/局点和正式制品是独立证据维度；只有对应证据完成后才能提升状态。

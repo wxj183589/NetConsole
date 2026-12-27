@@ -4,13 +4,17 @@
 
 本目录维护跨领域工程规则；根 [AGENTS.md](../../AGENTS.md) 是 Codex 与仓库操作约束，[开发规则](../DEVELOPMENT_RULES.md) 是当前工程规则入口。生产代码、测试与机器可读 Registry 优先于说明文档。
 
+V2 四库、整数身份、Owner/Scheduler、Raw/Facts/Current/History、Electron 运行和剩余代码耦合以[当前生产运行模型](../architecture/netconsole-v2/V2-CURRENT-PRODUCTION.md)为准。本目录中的 dated report、SQL 记录和迁移证据不能作为 V2 新开发入口。
+
+`V1-Data-Preservation-Plan.md`、`V1-Retirement-Roadmap.md`、`V1-V2-Feature-Mapping.md` 和 `V2-Takeover-Gaps.md` 是退役治理/缺口记录；它们不授权旧路径、旧数据库或规划功能作为当前实现。
+
 ## 主要入口
 
 - [Change Impact Framework](./CHANGE_IMPACT_FRAMEWORK.md)：L1-L4、共享契约、消费者和合并后验证。
 - [API / Application 边界](./API_APPLICATION_BOUNDARY.md)：FastAPI Router、Service、Repository 与传输职责。
 - [仓库目录规范](./repository-layout.md)：源码、测试、脚本、运行数据和构建产物归位。
 - [Workspace 目录规范](./workspace-layout.md)：Workspace 顶层、Worktree、测试数据、构建报告和只读自动检查的唯一权威规则。
-- [Tray 局点同步](./TRAY_SITE_SYNC.md)：Tray current site、统一切换事件和真实应用重启。
+- [Tray 局点同步历史契约](../archive/TRAY_SITE_SYNC_CONTRACT_2026.md)：旧 `/api/v1/sites` Tray 行为证据；不是 V2 四库/整数身份开发入口。
 - [本地验证与 Gate](./SELF_HOSTED_CI.md)：GitHub Actions 退役后的本地主机/副机验证边界。
 - [Codex Skills](./CODEX_SKILLS.md)：项目 Skill 路由和维护规则。
 

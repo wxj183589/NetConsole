@@ -1,8 +1,10 @@
 # V2 接管缺口清单
 
+> 本文件是 V1 退役前的缺口治理记录，不是当前 V2 运行规范。缺口状态必须结合最新代码、测试和现场证据更新；当前四库、整数身份、Owner/Scheduler、Raw/Facts/Current/History 和 Electron 边界以[当前生产运行模型](../architecture/netconsole-v2/V2-CURRENT-PRODUCTION.md)为准。
+
 ## 使用范围
 
-本清单基于 nc-v2@804273a81b4b367130b2131b3ddb7f9e22c98e1c、冻结 github/main@3c4c23fd2、当前源码和已核实数据根建立。它记录阻碍 V1 退役的真实产品缺口与未验证边界，不把分支治理、提交数量或单元测试数量当作业务完成度。
+本清单基于 nc-v2@a9d33cfcc8be1f9c65230b7ce406b3c040973e4f、冻结 github/main@3c4c23fd2、当前源码和已核实数据根建立。它记录阻碍 V1 退役的真实产品缺口与未验证边界，不把分支治理、提交数量或单元测试数量当作业务完成度。
 
 ## P0 缺口
 

@@ -1,10 +1,12 @@
 # V1 / V2 功能接管矩阵
 
+> 本文件是接管盘点和缺口证据，不是 V2 现行开发规范。V1 代码、数据库和固定数据根仅作只读审计对象；当前身份、四库、采集和 Electron 入口以[当前生产运行模型](../architecture/netconsole-v2/V2-CURRENT-PRODUCTION.md)为准。
+
 ## 盘点基线
 
 - 盘点日期：2026-12-28。
 - V2 正式仓库：D:/study/NetConsole-Workspace/NetConsole。
-- V2 正式主线：nc-v2，当前盘点基线为 804273a81b4b367130b2131b3ddb7f9e22c98e1c。
+- V2 正式主线：nc-v2，当前盘点基线为 a9d33cfcc8be1f9c65230b7ce406b3c040973e4f。
 - V1 参考来源：同一仓库冻结的 github/main，版本文件记录为 v1.5.30。
 - V2 开发数据根：D:/NetConsoleData-dev-v2。
 - V1 开发数据根：D:/NetConsoleData-dev。

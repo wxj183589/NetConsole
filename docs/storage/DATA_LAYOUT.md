@@ -1,10 +1,8 @@
-# 数据与路径布局
+# 数据与路径布局（V1 历史证据）
 
-V2 源码与安装包均使用 Electron `app.getPath('appData')` 下的 `NetConsole-V2-Operator`。仅在专用测试账户启动，避免接触真实数据。已有目录异常时保留现场，不删除重建，不回退旧库。
+> 本文件保留旧单库、HKLM DataRoot、`sites/<site>/db` 和 Agent 目录布局，供迁移审计与故障取证使用；它不是 V2 当前运行规范。新开发、测试、运行和发布必须阅读[当前生产运行模型](../architecture/netconsole-v2/V2-CURRENT-PRODUCTION.md)和[存储与数据安全](./README.md)。V2 当前使用 Electron `appData/NetConsole-V2-Operator`、整数 `site_id`、`static.sqlite3`/`dynamic.sqlite3`/`tasks.sqlite3`/`history.sqlite3` 四库以及 Raw/Facts/Derived/Archive 分层。
 
-[正式四库契约](../architecture/netconsole-v2/V2-INTEGER-FOUNDATION.md)中，`static.sqlite3` 管理资源，`dynamic.sqlite3` 保存动态状态，`tasks.sqlite3` 记录任务，`history.sqlite3` 保存历史事实与索引。`raw/` 保存原始证据。核对 `src/netconsole/backend/v2_product_closed_site_copy.py` 的文件清单。
-
-## 既有存储组件参考（旧 HKLM 指针和迁移流程不适用于 V2）
+下文所有固定 Windows 盘符、旧数据库名、旧 API、旧任务中心和 Agent 路径均按 V1/迁移资料阅读，不得复制为 V2 操作步骤。
 
 ## 路径原则
 

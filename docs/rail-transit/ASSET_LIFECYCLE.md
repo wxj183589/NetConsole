@@ -1,4 +1,6 @@
-# 设备资产生命周期
+# 设备资产生命周期（V1 兼容证据）
+
+> 本文件保留旧 `devices.device_uuid` 资产生命周期和历史关系证据，不是 V2 新资产模型。V2 资源身份、来源绑定和四库边界以[当前生产运行模型](../architecture/netconsole-v2/V2-CURRENT-PRODUCTION.md)为准。
 
 资产只使用 devices.device_uuid；没有第二套资产表或删除标记 Schema。
 

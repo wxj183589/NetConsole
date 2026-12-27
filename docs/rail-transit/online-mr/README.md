@@ -1,4 +1,6 @@
-# Online MR 实时采集
+# Online MR 本机采集与兼容证据
+
+> 当前 V2 总规范：请先阅读[当前生产运行模型](../../architecture/netconsole-v2/V2-CURRENT-PRODUCTION.md)。本文件保留 Online MR 的本机采集、Raw/离线解析和现场证据细节；其中 `<data_root>/sites/...`、`tasks.db`、旧 `/api/rail-transit/...` 和 Agent 字段是旧实现/兼容数据证据，不能作为 V2 四库产品的新增 API、路径或任务模型。
 
 > v1.5.15 状态：当前产品只支持本机直接采集。独立 Windows Go Agent、`executor=AGENT`、远程状态轮询、采集包同步/导入和 Agent 控制入口均已退役；本文中标注“历史 Agent”或“5B”阶段的段落仅用于解释旧数据/旧设计，不是当前可用能力。
 
