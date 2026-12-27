@@ -75,6 +75,8 @@ def test_config_snapshot_keeps_diagnostic_words_in_configuration_values(descript
     "% Unrecognized command found at '^' position.", "  Invalid input detected",
     "\tUNKNOWN COMMAND", "command not found", "Error: command failed",
     " % Error while reading configuration", " -- More -- ",
+    "\x1b[31m% Unrecognized command found at '^' position.\x1b[0m",
+    "\ufeff% Unrecognized command found at '^' position.",
 ])
 @pytest.mark.parametrize("failed_index", [0,1])
 def test_config_snapshot_still_rejects_diagnostic_lines_after_complete_body(diagnostic,failed_index,monkeypatch):
