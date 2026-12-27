@@ -76,6 +76,20 @@ it('distinguishes absent, observed zero with exact time, and unavailable', async
   wrapper.unmount()
 })
 
+it('shows the backend LLDP association evidence for each current neighbor', async () => {
+  mocks.getSwitchLldpPage.mockResolvedValue({
+    ...observed,
+    items: [{ local_interface: 'GE1/0/1', neighbor_sysname: 'Trackside-A', neighbor_ip: '192.0.2.50' }],
+    association_basis: 'CURRENT_STATIC_MANAGEMENT_ADDRESS',
+    neighbor_associations: [{ state: 'AMBIGUOUS', device_id: null, address_id: null, role: null }],
+  })
+  const wrapper = mount(Panel, { props })
+  await wrapper.get('select').setValue('12')
+  await flushPromises()
+  expect(wrapper.text()).toContain('管理地址关联有歧义')
+  wrapper.unmount()
+})
+
 it('uses the exact cursor and aborts on device scope change', async () => {
   const cursor = 'b'.repeat(64) + ':1'
   let resolve!: (page: SwitchLldpPage) => void
@@ -337,6 +351,28 @@ it('reads the formal SWITCH_PORT_INVENTORY Current snapshot and exposes its unif
   expect(wrapper.text()).toContain('Trackside-A')
   expect(wrapper.get('[aria-label="SWITCH_PORT_INVENTORY 当前端口"]').text()).toContain('Tx -1.80')
   expect(wrapper.findAll('[aria-label="SWITCH_PORT_INVENTORY 统一采集历史"]').length).toBe(1)
+  wrapper.unmount()
+})
+
+it('exposes collected switch-port facts beyond the compact summary', async () => {
+  mocks.getSwitchLldpPage.mockResolvedValue(absent)
+  mocks.getSwitchPortInventory.mockResolvedValue({
+    site_id: props.siteId, launch_id: props.launchId, device_id: 9, address_id: 12,
+    status: 'observed', observed_at_ns: '9007199254740997', evidence: 'b'.repeat(64),
+    items: [{
+      interface_name: 'GigabitEthernet1/0/1', link_status: 'UP', description: '轨旁 AP 上联',
+      pvid: '120', vlan: '120,130', module_model: 'SFP-10G-SR', module_serial_number: 'SN-001',
+      temperature: '42C', rx_low_alarm: '-14.00', neighbor_ip: '192.0.2.50',
+    }],
+  })
+  const wrapper = mount(Panel, { props })
+  await wrapper.get('select').setValue('12')
+  await flushPromises()
+  expect(wrapper.text()).toContain('查看端口详细事实')
+  expect(wrapper.text()).toContain('轨旁 AP 上联')
+  expect(wrapper.text()).toContain('模块序列号')
+  expect(wrapper.text()).toContain('SN-001')
+  expect(wrapper.text()).toContain('Rx 低告警')
   wrapper.unmount()
 })
 

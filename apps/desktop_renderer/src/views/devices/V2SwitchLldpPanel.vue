@@ -7,7 +7,7 @@ import {
 } from '../../api/v2SwitchPortInventory'
 import type { SwitchPortInventoryItem, SwitchPortInventoryPage } from '../../api/v2SwitchPortInventoryScope'
 import { collectSwitchLldp, getSwitchLldpCollectionStatus, getSwitchLldpPage } from '../../api/v2SwitchLldp'
-import type { SwitchLldpCollectionResult, SwitchLldpPage, SwitchLldpScope } from '../../api/v2SwitchLldpScope'
+import type { SwitchLldpAssociation, SwitchLldpCollectionResult, SwitchLldpPage, SwitchLldpScope } from '../../api/v2SwitchLldpScope'
 import type { V2SwitchBatchResult } from '../../api/v2SwitchBatch'
 import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
 import { getRuntimeConfig, getPlatformAdapter } from '../../platform/runtime'
@@ -130,6 +130,37 @@ function portNeighbor(item: SwitchPortInventoryItem): string {
   const values = [item.neighbor_sysname, item.neighbor_interface, item.neighbor_mac, item.neighbor_ip]
   const reported = values.filter(value => value != null && value !== '')
   return reported.length ? reported.join(' · ') : '未记录'
+}
+
+const portFactLabels: Record<string, string> = {
+  interface_name: '接口', link_status: '链路状态', protocol_status: '协议状态', description: '描述',
+  speed: '速率', duplex: '双工', interface_type: '接口类型', port_status: '端口状态', pvid: 'PVID',
+  vlan: 'VLAN', ip_address: 'IP 地址', mac_address: 'MAC 地址', status: '状态',
+  module_model: '模块型号', module_serial_number: '模块序列号', module_vendor: '模块厂商',
+  wavelength: '波长', transmission_distance: '传输距离', connector_type: '连接器类型',
+  temperature: '温度', voltage: '电压', bias_current: '偏置电流', rx_power: 'Rx 光功率', tx_power: 'Tx 光功率',
+  rx_low_alarm: 'Rx 低告警', rx_high_alarm: 'Rx 高告警', rx_low_warning: 'Rx 低预警', rx_high_warning: 'Rx 高预警',
+  tx_low_alarm: 'Tx 低告警', tx_high_alarm: 'Tx 高告警', tx_low_warning: 'Tx 低预警', tx_high_warning: 'Tx 高预警',
+  neighbor_sysname: 'LLDP 邻居名称', neighbor_interface: 'LLDP 邻居端口', neighbor_mac: 'LLDP 邻居 MAC', neighbor_ip: 'LLDP 邻居 IP',
+}
+
+function portFactEntries(item: SwitchPortInventoryItem): { label: string; value: string }[] {
+  return Object.entries(item).flatMap(([key, value]) => (
+    value == null || value === '' || !portFactLabels[key]
+      ? []
+      : [{ label: portFactLabels[key], value }]
+  ))
+}
+
+function lldpAssociationLabel(association: SwitchLldpAssociation | undefined): string {
+  if (!association) return ''
+  if (association.state === 'MAPPED') return '已按当前静态管理地址登记（' + association.role + '）'
+  return ({
+    UNMAPPED: '未登记管理地址',
+    AMBIGUOUS: '管理地址关联有歧义',
+    MISSING_IP: '邻居缺少管理 IP',
+    INVALID_IP: '邻居管理 IP 无效',
+  } as const)[association.state]
 }
 
 function portInterfaceKey(value: string): string {
@@ -551,6 +582,7 @@ onUnmounted(reset)
           {{ row.local_interface }} · 邻居名称 {{ row.neighbor_sysname ?? '未记录' }}
           · 邻居端口 {{ row.neighbor_interface ?? '未记录' }}
           · MAC {{ row.neighbor_mac ?? '未记录' }} · IP {{ row.neighbor_ip ?? '未记录' }}
+          <span v-if="page.neighbor_associations?.[index]"> · 关联 {{ lldpAssociationLabel(page.neighbor_associations[index]) }}</span>
         </li>
       </ul>
       <button type="button" :disabled="collecting" @click="load()">返回首页</button>
@@ -611,6 +643,14 @@ onUnmounted(reset)
             <span v-if="row.neighbor_sysname"> · LLDP {{ row.neighbor_sysname }}</span>
             <span v-if="row.rx_power != null && row.rx_power !== ''"> · Rx {{ row.rx_power }}</span>
             <span v-if="row.tx_power != null && row.tx_power !== ''"> · Tx {{ row.tx_power }}</span>
+            <details v-if="portFactEntries(row).length" class="port-facts">
+              <summary>查看端口详细事实</summary>
+              <dl>
+                <template v-for="fact in portFactEntries(row)" :key="row.interface_name + '-' + fact.label">
+                  <dt>{{ fact.label }}</dt><dd>{{ fact.value }}</dd>
+                </template>
+              </dl>
+            </details>
           </li>
         </ul>
         <p v-else role="status">已验证：0 个端口。</p>
