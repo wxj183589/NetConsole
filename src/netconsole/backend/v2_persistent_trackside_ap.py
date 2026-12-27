@@ -347,9 +347,8 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
                 # Acquire exclusive native scope; never stop another owner.
                 if not runtime.collector_guard_drained:raise PermissionError("active native capture prevents consistent export")
                 with runtime.hold_site(exclusive=True) as (native,root,_),native.transaction_guard():
-                    settings_root = root if root is not None else runtime.enrollment.root
                     optical_threshold_dbm, optical_settings_version = read_optical_rx_threshold_snapshot(
-                        PathResolver(data_root=settings_root),
+                        PathResolver(data_root=runtime.enrollment.root),
                     )
                     with ExitStack() as held:
                         verify_optical = verify_ports = verify_lldp = None
