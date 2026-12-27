@@ -202,6 +202,8 @@ def _current_addresses(db, device_id):
 
 
 def _prepare_row(db, line, source, org, match_strategy, write_mode, engineering_present):
+    if source.get("设备ID", "").strip():
+        raise ValueError("V1 CSV 设备ID不属于V2整数身份域，必须清空后按当前主地址或唯一名称匹配")
     target, match_basis = _find_target(db, source, match_strategy) if write_mode != "CREATE_ONLY" else (None, "")
     if target is not None and (target[3] != org or target[4]):
         raise ValueError("匹配设备不属于当前目标组织或已退役")

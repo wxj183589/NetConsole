@@ -479,3 +479,9 @@ def test_v1_continuation_import_previews_and_atomically_updates_by_site_primary_
                                         "match_strategy": "SITE_PRIMARY_IP", "write_mode": "UPDATE_ONLY"}).json()
         assert rejected_id["preview_digest"] is None
         assert "V1 CSV 设备ID不属于V2整数身份域" in rejected_id["errors"][0]["message"]
+        rejected_id_create = client.post(path + "/preview", params=scope, headers=headers,
+                                         json={"text": unsafe_id, "destination": destination,
+                                               "match_strategy": "SITE_PRIMARY_IP",
+                                               "write_mode": "CREATE_ONLY"}).json()
+        assert rejected_id_create["preview_digest"] is None
+        assert "V1 CSV 设备ID不属于V2整数身份域" in rejected_id_create["errors"][0]["message"]
