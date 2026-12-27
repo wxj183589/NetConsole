@@ -163,6 +163,7 @@ function canReadCurrentRaw(task:{operation:string;state:string;outcome?:string|n
   if(task.operation==='SYSLOG')return terminal&&exact
   return terminal||exact&&(
     task.operation==='FIT_AP_OPTICAL'&&task.state==='FAILED'&&task.outcome==='FAILED'||
+    task.operation==='CONFIG_SNAPSHOT'&&task.state==='FAILED'&&task.outcome==='FAILED'||
     task.state==='CANCELLED'&&task.outcome==='CANCELLED'&&task.fact_count===null)
 }
 const v2TaskRows = computed<V2TaskRow[]>(() => {
