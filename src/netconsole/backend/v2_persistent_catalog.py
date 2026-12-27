@@ -724,7 +724,8 @@ def open_v2_persistent_catalog(
                 if type(syslog_application) is not IntegerSyslogDesktopRuntime:
                     return ()
                 tasks_file_id, entries = syslog_application.closed_collection_entries(
-                    task_id=task_id, after=after, before=before, limit=limit, after_task_id=after_task_id,
+                    task_id=task_id, after=after, before=before,
+                    limit=limit if task_id is not None else limit + 1, after_task_id=after_task_id,
                 )
                 if not entries:
                     return ()
