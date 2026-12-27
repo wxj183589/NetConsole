@@ -199,7 +199,7 @@ export interface OwnedPersistentCatalog {
   readonly prepareRuntimeSftpUpload?: (handle:string,directory:string,name:string,length:number,digest:string)=>
     Promise<'failed'|'exists'|'unconfirmed'|{requestId:string;scope:{target:string;session:NativeTerminalSession}}>
   readonly runtimeCollectionOperations?: readonly V2NativeCollectionOperation[]
-  readonly prepareRuntimeCollection?: (operation: V2NativeCollectionOperation, deviceId: string, addressId: string) => Promise<'failed' | 'unconfirmed' | {
+  readonly prepareRuntimeCollection?: (operation: V2NativeCollectionOperation, deviceId: string, addressId: string, radio?: 1 | 2 | 3) => Promise<'failed' | 'unconfirmed' | {
     scope: FitApCredentialScope | SwitchCredentialScope | AcResourceCredentialScope
     provide(credentials: FitApCredentials): Promise<'accepted' | 'failed' | 'unconfirmed'>
     provideSaved(saved: LocalSshCredentialScope): Promise<'accepted' | 'failed' | 'unconfirmed'>

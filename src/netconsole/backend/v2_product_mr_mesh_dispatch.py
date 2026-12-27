@@ -74,7 +74,7 @@ def capture_mr_mesh(
         or type(stop) is not Event
     ):
         raise ValueError("MR Mesh-Link requires an approved Host session and resource evidence")
-    domain_name, _, command, _ = mr_command_contract(slot.operation)
+    domain_name, _, command, _ = mr_command_contract(slot.operation, slot.radio)
     enrollment = slot.reservation.enrollment
     with _reserve_persistent_v2_collector(
         slot.reservation,

@@ -116,6 +116,37 @@ it.each(['SWITCH_LLDP', 'SWITCH_PORT_INVENTORY'] as const)('replays %s only thro
   wrapper.unmount()
 })
 
+it('opens MR Channel Busy History and replays its radio-bound Raw evidence', async () => {
+  const channelBusyProps = { ...props, operation: 'MR_CHANNEL_BUSY' as const, addressRole: 'BACKUP' }
+  const item = {
+    task_id: '12', session_id: '13', site_id: props.siteId, operation: 'MR_CHANNEL_BUSY' as const,
+    source_id: '2', generation_id: '3', device_id: props.deviceId, address_id: props.addressId,
+    role: 'BACKUP' as const, observed_at_ns: '101', outcome: 'OBSERVED' as const, fact_count: 2,
+    raw_receipt_sha256: 'a'.repeat(64), raw_file_id: 'b'.repeat(32), receipt_file_id: 'c'.repeat(32),
+    raw_locator: 'mr_channel_busy/session-13/1.raw',
+  }
+  mocks.getV2CollectionHistory.mockResolvedValueOnce({
+    site_id: props.siteId, launch_id: props.launchId, operation: channelBusyProps.operation,
+    device_id: props.deviceId, address_id: props.addressId, evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [item],
+  })
+  mocks.getV2CollectionHistoryRawEvidence.mockResolvedValueOnce(new TextEncoder().encode('display ar5drv 2 channelbusy'))
+  const wrapper = mount(Panel, { props: channelBusyProps })
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+  expect(mocks.getV2CollectionHistory).toHaveBeenCalledWith({
+    siteId: props.siteId, launchId: props.launchId, operation: 'MR_CHANNEL_BUSY',
+    deviceId: props.deviceId, addressId: props.addressId,
+  }, { limit: 20 })
+  expect(wrapper.text()).toContain('MR Channel Busy')
+  await wrapper.findAll('button').find(button => button.text() === '回放 Raw')!.trigger('click')
+  await flushPromises()
+  expect(mocks.getV2CollectionHistoryRawEvidence).toHaveBeenCalledWith(
+    { siteId: props.siteId, launchId: props.launchId }, '12', 'a'.repeat(64), expect.any(AbortSignal), undefined,
+  )
+  expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('display ar5drv 2 channelbusy')
+  wrapper.unmount()
+})
+
 it('disables formal Raw replay when History has no committed receipt digest', async () => {
   const panelProps = { ...props, operation: 'AC_FIT_AP_RESOURCES' as const }
   mocks.getV2CollectionHistory.mockResolvedValueOnce({

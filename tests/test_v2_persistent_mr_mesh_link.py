@@ -50,7 +50,10 @@ def native_mr(tmp_path, monkeypatch, request):
     monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA", raising=False)
     site = foundation.IntegerSite(run, 8)
     site.directory.mkdir()
-    foundation._build_integer_site(site.directory, 8, include_formal_mr_mesh=True, include_formal_mr_switch_history=switch)
+    foundation._build_integer_site(
+        site.directory, 8, include_formal_mr_mesh=True, include_formal_mr_switch_history=switch,
+        include_formal_mr_channel_busy=operation == "MR_CHANNEL_BUSY",
+    )
     mr = site.register_device("MR", kind="mr")
     address = site.register_management_address(mr, "BACKUP", "192.0.2.12")
     source = site.register_source("collector")
@@ -68,7 +71,7 @@ def native_mr(tmp_path, monkeypatch, request):
     enrollment = TrustedV2CatalogEnrollment(run, 8, "a"*64, "a"*16, "b"*32, "c"*64)
     reservation = ApprovedV2CollectorReservation(enrollment, "d"*32)
     target = mesh.IntegerMrMeshTarget(8, key, mr, address, "BACKUP")
-    folder = site.directory / "raw" / mesh.mr_command_contract(operation)[0] / "session-12"
+    folder = site.directory / "raw" / mesh.mr_command_contract(operation, 1 if operation == "MR_CHANNEL_BUSY" else None)[0] / "session-12"
     folder.mkdir(parents=True)
     raw, receipt = folder / "1.raw", folder / "1.receipt"
     raw.touch()
@@ -130,7 +133,8 @@ def native_mr(tmp_path, monkeypatch, request):
     monkeypatch.setattr(mesh, "_reserve_persistent_v2_collector", reserve)
     monkeypatch.setattr(mesh, "runtime_mode", lambda: RuntimeMode.DESKTOP)
     slot = mesh.ApprovedMrMeshRawSlot(reservation,target,"192.0.2.12",11,12,1,"e"*32,"7"*32,
-                                      identities[history].hex(),identities[folder].hex(),identities[raw].hex(),identities[receipt].hex(),operation)
+                                      identities[history].hex(),identities[folder].hex(),identities[raw].hex(),identities[receipt].hex(),
+                                      operation, 2 if operation == "MR_CHANNEL_BUSY" else None)
 
     def confirmed_response(payload=_RESPONSE):
         # TEST stand-in for the missing independently authorized production MR
@@ -303,7 +307,7 @@ def test_stale_generation_and_completed_task_never_backfill(native_mr):
     approval=confirm()
     with closing(site._open("tasks",writable=True)) as db,db:
         db.execute("UPDATE tasks SET state='COMPLETED' WHERE task_id=11")
-    with pytest.raises(ValueError,match="committed observations differ"):
+    with pytest.raises(ValueError,match="terminal state differs"):
         mesh.project_mr_mesh(approval)
     with closing(site._open("tasks",writable=True)) as db,db:
         db.execute("UPDATE tasks SET state='DISPATCH_CLAIMED' WHERE task_id=11")
@@ -1982,3 +1986,162 @@ def test_mesh_cycle_terminal_proof_does_not_retry_definite_identity_failure(monk
     with pytest.raises(ValueError,match="Raw receipt identity changed"):
         member._prove_terminal_after_dispatch(None,None)
     assert calls==[True]
+
+
+@pytest.mark.parametrize("native_mr", ["MR_CHANNEL_BUSY"], indirect=True)
+def test_channel_busy_facts_commit_with_exact_tasks_history_and_receipt(native_mr):
+    from netconsole.repositories.v2_persistent_collection_tasks import bind_existing_collection_task, transition_collection_task
+    from netconsole.repositories.v2_persistent_mr_channel_busy import (
+        commit_channel_busy_observations, read_channel_busy_observations,
+    )
+
+    _site, slot, _raw, _receipt, _events, _confirmed_response = native_mr
+    with mesh._reserve_persistent_v2_collector(
+        slot.reservation, approved_static_file_id=slot.static_file_id, approved_tasks_file_id=slot.tasks_file_id,
+    ) as owned:
+        admission = bind_existing_collection_task(
+            owned, task_id=slot.task_id, session_id=slot.session_id, operation=slot.operation,
+            source_id=slot.target.source.source_id, generation_id=slot.target.source.generation_id,
+            device_id=slot.target.device_id, address_id=slot.target.address_id, role=slot.target.role,
+        )
+        transition_collection_task(owned, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+        digest = "a" * 64
+        rows = ((slot.session_id, 1, 1, slot.target.device_id, slot.target.address_id,
+                 slot.target.source.source_id, slot.target.source.generation_id, 1_700_000_000_000_000_000,
+                 2, 1, "12:34:56", 11, 22, 33, 4, 149, "5GHz", 80.0, 60, digest),)
+        assert commit_channel_busy_observations(
+            owned, admission, rows, raw_receipt_sha256=digest, raw_file_id="b" * 32,
+            receipt_file_id="c" * 32, sequence=1,
+        ) == 1
+        assert read_channel_busy_observations(owned, rows) == rows
+
+
+@pytest.mark.parametrize("native_mr", ["MR_CHANNEL_BUSY"], indirect=True)
+def test_channel_busy_raw_projects_radio_facts_tasks_and_verified_result(native_mr):
+    from netconsole.backend.v2_product_runtime_mr_history import _verified_command
+    from netconsole.repositories.v2_persistent_collection_tasks import bind_existing_collection_task, read_collection_history_task, transition_collection_task
+    from netconsole.repositories.v2_persistent_mr_channel_busy import read_channel_busy_observations
+
+    site, slot, _raw, _receipt, _events, confirm = native_mr
+    payload = (
+        b"<MR> display ar5drv 2 channelbusy\n"
+        b"ChannelBusy information\nCtl Channel: 149\nChannel Band: 80MHz\nRecord Interval(s): 60\n"
+        b"Time(h/m/s): CtlBusy(%) TxBusy(%) RxBusy(%) ExtBusy(%)\n"
+        b"1 12:34:56 11 22 33 4\n2 12:35:56 12 23 34 5\n<MR>\n"
+    )
+    approval = confirm(payload)
+    with mesh._reserve_persistent_v2_collector(
+        slot.reservation, approved_static_file_id=slot.static_file_id, approved_tasks_file_id=slot.tasks_file_id,
+    ) as owned:
+        admission = bind_existing_collection_task(
+            owned, task_id=slot.task_id, session_id=slot.session_id, operation=slot.operation,
+            source_id=slot.target.source.source_id, generation_id=slot.target.source.generation_id,
+            device_id=slot.target.device_id, address_id=slot.target.address_id, role=slot.target.role,
+        )
+        transition_collection_task(owned, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+    assert mesh.project_mr_mesh(approval) == 2
+    read_site = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static", "dynamic", "tasks", "history"))
+    item = read_collection_history_task(read_site, slot.task_id)
+    assert item is not None and (item.operation, item.outcome, item.fact_count) == ("MR_CHANNEL_BUSY", "OBSERVED", 2)
+    with mesh._held_verified_mr_observations(approval, publish=False) as (_owned, rows, _state):
+        assert read_channel_busy_observations(read_site, rows) == rows
+    with mesh.pin_persistent_windows_root(slot.reservation.enrollment.root) as root:
+        command, raw, receipt = _verified_command(read_site, root, item, include_raw=True)
+    assert raw == payload and sha256(receipt).hexdigest() == item.raw_receipt_sha256
+    assert [row["radio"] for row in command["observations"]] == [2, 2]
+    read_site.closed.set()
+
+
+@pytest.mark.parametrize("native_mr", ["MR_CHANNEL_BUSY"], indirect=True)
+def test_channel_busy_history_index_and_exact_raw_http_routes(native_mr, monkeypatch):
+    from contextlib import contextmanager
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from types import SimpleNamespace
+    from netconsole.backend.v2_product_runtime_mr_history import install_runtime_mr_history
+    from netconsole.repositories.v2_persistent_collection_tasks import bind_existing_collection_task, transition_collection_task
+
+    site, slot, _raw, _receipt, _events, confirm = native_mr
+    payload = (
+        b"<MR> display ar5drv 2 channelbusy\n"
+        b"ChannelBusy information\nCtl Channel: 149\nChannel Band: 80MHz\nRecord Interval(s): 60\n"
+        b"Time(h/m/s): CtlBusy(%) TxBusy(%) RxBusy(%) ExtBusy(%)\n"
+        b"1 12:34:56 11 22 33 4\n2 12:35:56 12 23 34 5\n<MR>\n"
+    )
+    approval = confirm(payload)
+    with mesh._reserve_persistent_v2_collector(
+        slot.reservation, approved_static_file_id=slot.static_file_id, approved_tasks_file_id=slot.tasks_file_id,
+    ) as owned:
+        admission = bind_existing_collection_task(
+            owned, task_id=slot.task_id, session_id=slot.session_id, operation=slot.operation,
+            source_id=slot.target.source.source_id, generation_id=slot.target.source.generation_id,
+            device_id=slot.target.device_id, address_id=slot.target.address_id, role=slot.target.role,
+        )
+        transition_collection_task(owned, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+    assert mesh.project_mr_mesh(approval) == 2
+
+    launch = "a" * 32
+    read_site = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static", "dynamic", "tasks", "history"))
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
+    committed = read_collection_history_task(read_site, slot.task_id)
+    assert committed is not None
+
+    @contextmanager
+    def hold_site():
+        with mesh.pin_persistent_windows_root(slot.reservation.enrollment.root) as root:
+            yield read_site, root, None
+
+    @contextmanager
+    def hold_local_source(_site):
+        yield SimpleNamespace(source_id=slot.target.source.source_id, generation_id=slot.target.source.generation_id)
+
+    runtime = SimpleNamespace(enrollment=SimpleNamespace(site_id=site.site_id), launch_id=launch,
+                              hold_site=hold_site, hold_local_source=hold_local_source)
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def desktop(request, call_next):
+        request.state.desktop_session_authenticated = True
+        return await call_next(request)
+
+    install_runtime_mr_history(app, runtime, lease_active=read_site.active)
+    params = {
+        "site_id": str(site.site_id), "requested_launch_id": launch,
+        "device_id": str(slot.target.device_id), "address_id": str(slot.target.address_id), "role": slot.target.role,
+        "from_ns": str(committed.observed_at_ns - 1), "before_ns": str(committed.observed_at_ns + 1),
+    }
+    with TestClient(app) as client:
+        page_response = client.get("/api/v2/integer/history-index/mr-channel-busy", params=params)
+        assert page_response.status_code == 200, page_response.text
+        page = page_response.json()
+        assert page["operation"] == "MR_CHANNEL_BUSY"
+        assert page["evidence"] == "NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED"
+        assert len(page["items"]) == 1
+        item = page["items"][0]
+        assert int(item["task_id"]) == slot.task_id
+        assert item["observation_semantics"] == "OBSERVATION_ONLY"
+        assert [row["radio"] for row in item["observations"]] == [2, 2]
+
+        exact = {
+            "site_id": params["site_id"],
+            "requested_launch_id": launch,
+            "device_id": params["device_id"],
+            "address_id": params["address_id"],
+            "role": params["role"],
+            "session_id": str(slot.session_id),
+            "receipt_sha256": item["raw_receipt_sha256"],
+        }
+        result_path = f"/api/v2/integer/history-index/mr-channel-busy/{slot.task_id}/result"
+        result_response = client.get(result_path, params=exact)
+        assert result_response.status_code == 200, result_response.text
+        result = result_response.json()
+        assert result["operation"] == "MR_CHANNEL_BUSY" and result["fact_count"] == 2
+        assert [row["radio"] for row in result["command"]["observations"]] == [2, 2]
+
+        raw_response = client.get(result_path + "/raw", params=exact)
+        assert raw_response.status_code == 200 and raw_response.content == payload
+        assert raw_response.headers["x-netconsole-raw-receipt-sha256"] == item["raw_receipt_sha256"]
+        assert raw_response.headers["x-netconsole-raw-payload-sha256"] == sha256(payload).hexdigest()
+        assert client.get(result_path + "/raw", params=exact | {"receipt_sha256": "f" * 64}).status_code == 403
+
+    read_site.closed.set()

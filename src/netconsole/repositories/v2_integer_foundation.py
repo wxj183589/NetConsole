@@ -197,12 +197,24 @@ _COLLECTION_ADMISSION_DDL = _PRE_CONFIG_ADMISSION_DDL.replace(
 _COLLECTION_HISTORY_INDEX_DDL = _PRE_CONFIG_HISTORY_DDL.replace(
     "'SWITCH_PORT_INVENTORY'))", "'SWITCH_PORT_INVENTORY','CONFIG_SNAPSHOT'))",
 )
+_COLLECTION_CHANNEL_BUSY_ADMISSION_DDL = _COLLECTION_ADMISSION_DDL.replace(
+    "'CONFIG_SNAPSHOT'))", "'CONFIG_SNAPSHOT','MR_CHANNEL_BUSY'))",
+)
+_COLLECTION_CHANNEL_BUSY_HISTORY_INDEX_DDL = _COLLECTION_HISTORY_INDEX_DDL.replace(
+    "'CONFIG_SNAPSHOT'))", "'CONFIG_SNAPSHOT','MR_CHANNEL_BUSY'))",
+)
 # Independently provisioned native MR switch history: no startup migration.
 _MR_SWITCH_HISTORY_ADMISSION_DDL = _COLLECTION_ADMISSION_DDL.replace(
     "'CONFIG_SNAPSHOT'))", "'CONFIG_SNAPSHOT','MR_MESH_SWITCH_HISTORY'))",
 )
 _MR_SWITCH_HISTORY_INDEX_DDL = _COLLECTION_HISTORY_INDEX_DDL.replace(
     "'CONFIG_SNAPSHOT'))", "'CONFIG_SNAPSHOT','MR_MESH_SWITCH_HISTORY'))",
+)
+_MR_SWITCH_CHANNEL_BUSY_ADMISSION_DDL = _MR_SWITCH_HISTORY_ADMISSION_DDL.replace(
+    "'MR_MESH_SWITCH_HISTORY'))", "'MR_MESH_SWITCH_HISTORY','MR_CHANNEL_BUSY'))",
+)
+_MR_SWITCH_CHANNEL_BUSY_HISTORY_INDEX_DDL = _MR_SWITCH_HISTORY_INDEX_DDL.replace(
+    "'MR_MESH_SWITCH_HISTORY'))", "'MR_MESH_SWITCH_HISTORY','MR_CHANNEL_BUSY'))",
 )
 # Quick Ping keeps its dedicated admission, Facts, and completion-proof tables.
 # The shared task/index rows provide one cross-collector history identity while
@@ -219,6 +231,47 @@ _MR_SWITCH_QUICK_PING_ADMISSION_DDL = _MR_SWITCH_HISTORY_ADMISSION_DDL.replace(
 )
 _MR_SWITCH_QUICK_PING_HISTORY_INDEX_DDL = _MR_SWITCH_HISTORY_INDEX_DDL.replace(
     "'MR_MESH_SWITCH_HISTORY'))", "'MR_MESH_SWITCH_HISTORY','QUICK_PING'))",
+)
+# One native MR Channel Busy command is a distinct Tasks/History operation.
+# Existing sites acquire it only through the stopped, backed-up schema upgrade.
+_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL = _QUICK_PING_ADMISSION_DDL.replace(
+    "'QUICK_PING'))", "'QUICK_PING','MR_CHANNEL_BUSY'))",
+)
+_QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL = _QUICK_PING_HISTORY_INDEX_DDL.replace(
+    "'QUICK_PING'))", "'QUICK_PING','MR_CHANNEL_BUSY'))",
+)
+_MR_SWITCH_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL = _MR_SWITCH_QUICK_PING_ADMISSION_DDL.replace(
+    "'QUICK_PING'))", "'QUICK_PING','MR_CHANNEL_BUSY'))",
+)
+_MR_SWITCH_QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL = _MR_SWITCH_QUICK_PING_HISTORY_INDEX_DDL.replace(
+    "'QUICK_PING'))", "'QUICK_PING','MR_CHANNEL_BUSY'))",
+)
+_MR_CHANNEL_BUSY_FACTS_DDL = """CREATE TABLE mr_channel_busy_facts (
+    session_id INTEGER NOT NULL CHECK(session_id > 0),
+    sequence INTEGER NOT NULL CHECK(sequence > 0),
+    ordinal INTEGER NOT NULL CHECK(ordinal > 0),
+    device_id INTEGER NOT NULL CHECK(device_id > 0),
+    address_id INTEGER NOT NULL CHECK(address_id > 0),
+    source_id INTEGER NOT NULL CHECK(source_id > 0),
+    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
+    received_ns INTEGER NOT NULL CHECK(received_ns > 0),
+    radio INTEGER NOT NULL CHECK(radio BETWEEN 1 AND 3),
+    row_index INTEGER NOT NULL CHECK(row_index BETWEEN 1 AND 999),
+    device_time TEXT NOT NULL CHECK(length(device_time) = 8),
+    ctl_busy INTEGER CHECK(ctl_busy IS NULL OR ctl_busy BETWEEN 0 AND 100),
+    tx_busy INTEGER CHECK(tx_busy IS NULL OR tx_busy BETWEEN 0 AND 100),
+    rx_busy INTEGER CHECK(rx_busy IS NULL OR rx_busy BETWEEN 0 AND 100),
+    ext_busy INTEGER CHECK(ext_busy IS NULL OR ext_busy BETWEEN 0 AND 100),
+    ctl_channel INTEGER NOT NULL CHECK(ctl_channel BETWEEN 1 AND 233),
+    channel_band TEXT NOT NULL CHECK(length(channel_band) BETWEEN 1 AND 16),
+    bandwidth_mhz REAL NOT NULL CHECK(bandwidth_mhz BETWEEN 1 AND 1000),
+    record_interval_seconds INTEGER NOT NULL CHECK(record_interval_seconds BETWEEN 1 AND 3600),
+    receipt_sha256 TEXT NOT NULL CHECK(length(receipt_sha256) = 64),
+    PRIMARY KEY(session_id,sequence,ordinal)
+) STRICT, WITHOUT ROWID"""
+_MR_CHANNEL_BUSY_RANGE_DDL = (
+    "CREATE INDEX mr_channel_busy_history_range ON mr_channel_busy_facts("
+    "device_id,address_id,source_id,generation_id,radio,received_ns,session_id,sequence,ordinal)"
 )
 _MR_SWITCH_HISTORY_FACTS_DDL = """CREATE TABLE mr_mesh_switch_history_facts (
     session_id INTEGER NOT NULL CHECK(session_id > 0),
@@ -374,12 +427,12 @@ def _verify_collection_schema(connection: sqlite3.Connection, domain: str, *, sc
         raise ValueError("unsupported SQLite schema name")
     if domain == "tasks":
         _verify_exact_table(
-            connection, "collection_admissions", _collection_contract(connection, schema, "collection_admissions", _PRE_CONFIG_ADMISSION_DDL, _COLLECTION_ADMISSION_DDL, _MR_SWITCH_HISTORY_ADMISSION_DDL, _QUICK_PING_ADMISSION_DDL, _MR_SWITCH_QUICK_PING_ADMISSION_DDL),
+            connection, "collection_admissions", _collection_contract(connection, schema, "collection_admissions", _PRE_CONFIG_ADMISSION_DDL, _COLLECTION_ADMISSION_DDL, _COLLECTION_CHANNEL_BUSY_ADMISSION_DDL, _MR_SWITCH_HISTORY_ADMISSION_DDL, _MR_SWITCH_CHANNEL_BUSY_ADMISSION_DDL, _QUICK_PING_ADMISSION_DDL, _MR_SWITCH_QUICK_PING_ADMISSION_DDL, _QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL, _MR_SWITCH_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL),
             "Tasks collection admission", schema=schema,
         )
     elif domain == "history":
         _verify_exact_table(
-            connection, "collection_history_index", _collection_contract(connection, schema, "collection_history_index", _PRE_CONFIG_HISTORY_DDL, _COLLECTION_HISTORY_INDEX_DDL, _MR_SWITCH_HISTORY_INDEX_DDL, _QUICK_PING_HISTORY_INDEX_DDL, _MR_SWITCH_QUICK_PING_HISTORY_INDEX_DDL),
+            connection, "collection_history_index", _collection_contract(connection, schema, "collection_history_index", _PRE_CONFIG_HISTORY_DDL, _COLLECTION_HISTORY_INDEX_DDL, _COLLECTION_CHANNEL_BUSY_HISTORY_INDEX_DDL, _MR_SWITCH_HISTORY_INDEX_DDL, _MR_SWITCH_CHANNEL_BUSY_HISTORY_INDEX_DDL, _QUICK_PING_HISTORY_INDEX_DDL, _MR_SWITCH_QUICK_PING_HISTORY_INDEX_DDL, _QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL, _MR_SWITCH_QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL),
             "History collection index", schema=schema,
         )
         row = connection.execute(
@@ -1914,7 +1967,7 @@ def _build_integer_site(
     include_heartbeat_test_history: bool = False, include_formal_quick_ping: bool = False,
     include_formal_syslog: bool = False, include_formal_heartbeat: bool = False,
     include_formal_ac_mesh: bool = False, include_formal_mr_mesh: bool = False,
-    include_formal_mr_switch_history: bool = False,
+    include_formal_mr_switch_history: bool = False, include_formal_mr_channel_busy: bool = False,
 ) -> None:
     """Build one already-admitted directory with the canonical V2 foundation."""
     site_id = require_id(site_id)
@@ -1931,10 +1984,16 @@ def _build_integer_site(
         if folder.name != str(site_id) or safe_path(folder) != folder:
             raise ValueError("Heartbeat TEST History requires the canonical isolated integer site")
     for domain, schema in _STORES.items():
-        if include_formal_mr_switch_history:
-            schema = schema.replace(_QUICK_PING_ADMISSION_DDL, _MR_SWITCH_QUICK_PING_ADMISSION_DDL).replace(
-                _QUICK_PING_HISTORY_INDEX_DDL, _MR_SWITCH_QUICK_PING_HISTORY_INDEX_DDL,
+        if include_formal_mr_channel_busy:
+            schema = schema.replace(_QUICK_PING_ADMISSION_DDL, _QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL).replace(
+                _QUICK_PING_HISTORY_INDEX_DDL, _QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL,
             )
+        if include_formal_mr_switch_history:
+            prior_admission = _QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL if include_formal_mr_channel_busy else _QUICK_PING_ADMISSION_DDL
+            prior_history = _QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL if include_formal_mr_channel_busy else _QUICK_PING_HISTORY_INDEX_DDL
+            next_admission = _MR_SWITCH_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL if include_formal_mr_channel_busy else _MR_SWITCH_QUICK_PING_ADMISSION_DDL
+            next_history = _MR_SWITCH_QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL if include_formal_mr_channel_busy else _MR_SWITCH_QUICK_PING_HISTORY_INDEX_DDL
+            schema = schema.replace(prior_admission, next_admission).replace(prior_history, next_history)
         location = folder / f"{domain}.sqlite3"
         with closing(sqlite3.connect(location)) as connection, connection:
             connection.execute("PRAGMA foreign_keys=ON")
@@ -1963,6 +2022,9 @@ def _build_integer_site(
             if include_formal_mr_switch_history and domain == "history":
                 connection.execute(_MR_SWITCH_HISTORY_FACTS_DDL)
                 connection.execute(_MR_SWITCH_HISTORY_RANGE_DDL)
+            if include_formal_mr_channel_busy and domain == "history":
+                connection.execute(_MR_CHANNEL_BUSY_FACTS_DDL)
+                connection.execute(_MR_CHANNEL_BUSY_RANGE_DDL)
             if include_formal_mr_mesh and domain == "history":
                 connection.execute(_MR_MESH_LINK_DDL)
                 connection.execute(_MR_MESH_HISTORY_RANGE_DDL)

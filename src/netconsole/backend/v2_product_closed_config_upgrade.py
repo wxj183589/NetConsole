@@ -15,7 +15,7 @@ from netconsole.backend import v2_product_native_launch as native_launch
 from netconsole.backend.v2_product_stopped_site_copy import build_stopped_site_copy_source
 from netconsole.repositories.v2_config_snapshot_schema import (
     _digest, require_config_snapshot_schema, require_mr_switch_history_schema,
-    require_quick_ping_history_schema, upgrade_stopped_config_schema,
+    require_quick_ping_history_schema, require_channel_busy_schema, upgrade_stopped_config_schema,
 )
 from netconsole.repositories.v2_integer_site_copy_read import (
     _MAX_MANIFEST_BYTES, _manifest_entries, _verify_copied_payload,
@@ -54,18 +54,45 @@ class SelectedConfigUpgrade:
 
 def config_upgrade_needed(runtime, capability="CONFIG_SNAPSHOT_SCHEMA_V1") -> bool:
     if capability not in {"CONFIG_SNAPSHOT_SCHEMA_V1","MR_SWITCH_HISTORY_SCHEMA_V1",
-                          "QUICK_PING_HISTORY_SCHEMA_V1"}:
+                          "QUICK_PING_HISTORY_SCHEMA_V1","MR_CHANNEL_BUSY_SCHEMA_V1"}:
         raise ValueError("unrecognized native maintenance capability")
     switch=capability=="MR_SWITCH_HISTORY_SCHEMA_V1"
     quick_ping=capability=="QUICK_PING_HISTORY_SCHEMA_V1"
+    channel_busy=capability=="MR_CHANNEL_BUSY_SCHEMA_V1"
     require_schema=(require_quick_ping_history_schema if quick_ping else
-                    require_mr_switch_history_schema if switch else require_config_snapshot_schema)
+                    require_mr_switch_history_schema if switch else
+                    require_channel_busy_schema if channel_busy else require_config_snapshot_schema)
     with runtime.hold_site() as (site,_,__):
         try:
             require_schema(site)
         except ValueError:
             from contextlib import closing
             from netconsole.repositories import v2_integer_foundation as f
+            if channel_busy:
+                with site.transaction_guard(), closing(site._open("tasks")) as db:
+                    row = db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name='collection_admissions'").fetchone()
+                prior_sql = None if row is None else " ".join(row[0].split())
+                contracts = {
+                    "config": (f._COLLECTION_ADMISSION_DDL, f._COLLECTION_HISTORY_INDEX_DDL),
+                    "mr-switch": (f._MR_SWITCH_HISTORY_ADMISSION_DDL, f._MR_SWITCH_HISTORY_INDEX_DDL),
+                    "quick-ping": (f._QUICK_PING_ADMISSION_DDL, f._QUICK_PING_HISTORY_INDEX_DDL),
+                    "mr-switch-quick-ping": (f._MR_SWITCH_QUICK_PING_ADMISSION_DDL, f._MR_SWITCH_QUICK_PING_HISTORY_INDEX_DDL),
+                }
+                prior_kind = next((kind for kind, pair in contracts.items()
+                                   if prior_sql == " ".join(pair[0].split())), None)
+                if prior_kind is None:
+                    raise ValueError("prior Channel Busy collection schema unavailable")
+                with site.transaction_guard(), closing(site._open("history")) as db:
+                    f._verify_exact_table(db, "collection_history_index", contracts[prior_kind][1],
+                                          "prior Channel Busy History scope")
+                    f._verify_exact_table(db, "config_snapshot_facts", f._CONFIG_SNAPSHOT_FACTS_DDL,
+                                          "prior Channel Busy configuration Facts")
+                    if prior_kind in {"mr-switch", "mr-switch-quick-ping"}:
+                        f._verify_exact_table(db, "mr_mesh_switch_history_facts", f._MR_SWITCH_HISTORY_FACTS_DDL,
+                                              "prior Channel Busy MR switch-history Facts")
+                    if db.execute("SELECT 1 FROM sqlite_schema WHERE name IN ('mr_channel_busy_facts','mr_channel_busy_history_range')").fetchone():
+                        raise ValueError("partially upgraded Channel Busy schema")
+                return True
             with site.transaction_guard():
                 with closing(site._open("tasks")) as db:
                     prior=db.execute("SELECT sql FROM sqlite_schema WHERE name='collection_admissions'").fetchone()
@@ -127,7 +154,8 @@ def prepare_selected_config_upgrade(runtime, parent_path:str, *, capability="CON
         raise PermissionError("configuration backup must be outside DATA and CONTROL")
     with pin_selected_windows_directory(parent) as held:
         label=("mr-switch-history" if capability=="MR_SWITCH_HISTORY_SCHEMA_V1" else
-               "quick-ping-history" if capability=="QUICK_PING_HISTORY_SCHEMA_V1" else "config")
+               "quick-ping-history" if capability=="QUICK_PING_HISTORY_SCHEMA_V1" else
+               "channel-busy" if capability=="MR_CHANNEL_BUSY_SCHEMA_V1" else "config")
         name=f"NetConsole-V2-{label}-backup-{receipt.site_id}-{runtime.launch_id[:16]}"
         destination=TrustedNewSiteCopyDestination(held.canonical_root,name,held.volume_id,held.file_id)
         from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _require_absent
@@ -195,7 +223,7 @@ def upgrade_closed_product_config_schema(selection, original, launch_id, action,
     """
     current=catalog_successor or original
     if type(action) is not SelectedConfigUpgrade or action.capability not in {"CONFIG_SNAPSHOT_SCHEMA_V1","MR_SWITCH_HISTORY_SCHEMA_V1",
-                                                                               "QUICK_PING_HISTORY_SCHEMA_V1"} or (action.site_id,action.launch_id,action.receipt)!=(current.site_id,launch_id,current):
+                                                                               "QUICK_PING_HISTORY_SCHEMA_V1","MR_CHANNEL_BUSY_SCHEMA_V1"} or (action.site_id,action.launch_id,action.receipt)!=(current.site_id,launch_id,current):
         raise PermissionError("configuration maintenance selection changed after confirmation")
     with native_launch._hold_launch_record(selection,original,**({"current_receipt":current} if selection.additive else {})) as (record,control), ExitStack() as readers:
         if record["launch_id"]!=launch_id or read_approved_catalog_receipt(selection.location,expected_site_id=current.site_id,
@@ -286,6 +314,8 @@ def upgrade_closed_product_config_schema(selection, original, launch_id, action,
                         upgrade_stopped_config_schema(site,backup_root=result.directory,recheck_stopped=recheck,capability=action.capability)
                         require_mr_switch_history_schema(site)
                     elif action.capability=="QUICK_PING_HISTORY_SCHEMA_V1":
+                        upgrade_stopped_config_schema(site,backup_root=result.directory,recheck_stopped=recheck,capability=action.capability)
+                    elif action.capability=="MR_CHANNEL_BUSY_SCHEMA_V1":
                         upgrade_stopped_config_schema(site,backup_root=result.directory,recheck_stopped=recheck,capability=action.capability)
                         require_quick_ping_history_schema(site)
                     else:

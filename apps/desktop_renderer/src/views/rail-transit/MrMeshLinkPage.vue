@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { Refresh } from '@element-plus/icons-vue'
 import { useNativeMrMeshObservation } from './nativeMrMeshObservation'
 import { wmeshReceivedUtc } from './nativeWmeshHistory'
@@ -7,6 +7,8 @@ import NativeMeshBatchPanel from './NativeMeshBatchPanel.vue'
 import NativeMeshLatestObservation from './NativeMeshLatestObservation.vue'
 import MrReportedSwitchHistory from './MrReportedSwitchHistory.vue'
 import NcDataTable from '../../components/table/NcDataTable.vue'
+import { getRuntimeConfig } from '../../platform/runtime'
+import NativeMrChannelBusyPanel from './NativeMrChannelBusyPanel.vue'
 
 const props = withDefaults(defineProps<{ nativeOnly?: boolean; nativeStartBlocked?: boolean }>(), { nativeOnly: false, nativeStartBlocked: false })
 const switchFenced=ref(false)
@@ -18,6 +20,13 @@ const columns = [
   { key: 'radio_mode', label: 'Radio 模式', minWidth: 110 }, { key: 'reported_online_time', label: '报告在线时间', minWidth: 150 },
   { key: 'received_time', label: '接收时间', minWidth: 200 },
 ]
+const channelBusyScope = computed(() => {
+  const target = native.target.value
+  const binding = getRuntimeConfig().integerPersistentReadOnly
+  if (!native.runtimeMode.value || !target || !binding || (target.role !== 'PRIMARY' && target.role !== 'BACKUP')) return undefined
+  return { siteId: binding.siteId, launchId: binding.launchId, deviceId: target.deviceId, addressId: target.addressId,
+    addressRole: target.role as 'PRIMARY' | 'BACKUP' }
+})
 </script>
 
 <template>
@@ -60,6 +69,7 @@ const columns = [
     <el-empty v-if="!native.observations.value?.length" description="暂无已确认 MR Mesh-Link 观测" />
     <NcDataTable v-else table-id="ground-mr-v2-observations" route-key="ground-mr" :data="native.observations.value.map(row => ({ ...row, received_time: wmeshReceivedUtc(row.received_ns) }))" :columns="columns" compact />
     <MrReportedSwitchHistory :target="native.target.value" :blocked="nativeStartBlocked || native.busy.value" @fence="switchFenced=$event" />
+    <NativeMrChannelBusyPanel v-if="channelBusyScope" v-bind="channelBusyScope" :disabled="native.busy.value || switchFenced" />
     <section v-if="native.historyItems.value.length" class="history-panel">
       <div class="history-title">采集 History / Raw</div>
       <article v-for="item in native.historyItems.value" :key="item.task_id" class="history-item">

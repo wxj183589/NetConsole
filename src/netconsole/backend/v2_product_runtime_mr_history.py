@@ -19,6 +19,7 @@ from netconsole.services.online_mr.v2_native_mesh_projection import locate_nativ
 _PATH = "/api/v2/integer/history-index/mr-mesh"
 _AC_PATH = "/api/v2/integer/history-index/ac-mesh"
 _SWITCH_PATH = "/api/v2/integer/history-index/mr-mesh-switch-history"
+_CHANNEL_BUSY_PATH = "/api/v2/integer/history-index/mr-channel-busy"
 _NO_STORE = {"Cache-Control":"no-store"}
 
 
@@ -72,11 +73,14 @@ def _observation_evidence(item, payload, receipt, *, original_receipt, origin):
 def _verified_command(site, root, item, *, include_raw=False, allow_raw_only=False):
     ac = item.operation == "AC_MESH_LINK"
     switch = item.operation == "MR_MESH_SWITCH_HISTORY"
-    if item.operation not in {"MR_MESH_LINK","AC_MESH_LINK","MR_MESH_SWITCH_HISTORY"}:
+    channel_busy = item.operation == "MR_CHANNEL_BUSY"
+    if item.operation not in {"MR_MESH_LINK","AC_MESH_LINK","MR_MESH_SWITCH_HISTORY","MR_CHANNEL_BUSY"}:
         raise ValueError("invalid Mesh-Link operation")
     from netconsole.application.rail_transit.v2_persistent_mr_mesh_link import mr_command_contract
     if ac:
         domain_name,kind,wire_command,parser = "ac_mesh_link","ac-mesh-link-v9",C08_MESH_V9,None
+    elif channel_busy:
+        domain_name,kind,wire_command,parser = "mr_channel_busy","mr-channel-busy-command",None,None
     else:
         domain_name,kind,wire_command,parser = mr_command_contract(item.operation)
     raw_only = allow_raw_only and item.outcome == "RAW_ONLY"
@@ -108,6 +112,13 @@ def _verified_command(site, root, item, *, include_raw=False, allow_raw_only=Fal
         target=fields.get("target",{})
         if type(target) is not dict or type(target.get("source")) is not dict:
             raise ValueError("MR original receipt target malformed")
+        radio = None
+        if channel_busy:
+            radio_match = re.fullmatch(r"display ar5drv ([123]) channelbusy", fields.get("command", ""))
+            if radio_match is None:
+                raise ValueError("MR Channel Busy Raw receipt radio binding is invalid")
+            radio = int(radio_match[1])
+            domain_name, kind, wire_command, parser = mr_command_contract(item.operation, radio)
         source=target["source"]
         target_field = "ac_id" if ac else "device_id"
         expected={"kind":kind,"schema":1,"target": {
@@ -140,6 +151,14 @@ def _verified_command(site, root, item, *, include_raw=False, allow_raw_only=Fal
             projection = SimpleNamespace(slot=SimpleNamespace(session_id=item.session_id,sequence=sequence,target=target_identity),
                                          receipt_sha256=item.raw_receipt_sha256)
             rows=ac_rows(projection,payload,item.observed_at_ns)
+        elif channel_busy:
+            from netconsole.repositories.v2_persistent_mr_channel_busy import read_channel_busy_observations
+            parsed = parser(payload, radio=radio)
+            rows = tuple((item.session_id, sequence, ordinal, item.device_id, item.address_id, item.source_id,
+                          item.generation_id, item.observed_at_ns, row.radio, row.row_index, row.device_time,
+                          row.ctl_busy, row.tx_busy, row.rx_busy, row.ext_busy, row.ctl_channel, row.channel_band,
+                          row.bandwidth_mhz, row.record_interval_seconds, item.raw_receipt_sha256)
+                         for ordinal, row in enumerate(parsed, 1))
         else:
             located = locate_native_mr_mesh_rows(payload) if item.operation == "MR_MESH_LINK" else ()
             rows=tuple((item.session_id,sequence,ordinal,item.device_id,item.address_id,item.source_id,item.generation_id,
@@ -149,7 +168,10 @@ def _verified_command(site, root, item, *, include_raw=False, allow_raw_only=Fal
         if len(rows)!=item.fact_count or not 1<=len(rows)<=256:
             raise ValueError("Mesh-Link original observation count differs")
         with site.transaction_guard():
-            (read_ac_mesh_observations if ac else read_mr_mesh_observations)(site,rows,**({} if ac else {"operation":item.operation}))
+            if channel_busy:
+                read_channel_busy_observations(site, rows)
+            else:
+                (read_ac_mesh_observations if ac else read_mr_mesh_observations)(site,rows,**({} if ac else {"operation":item.operation}))
         observations=wire_mesh_observations(item.operation,tuple(row[8:-1] for row in rows),raw_rows=located)
         command={"task_id":encode_id(item.task_id),"session_id":encode_id(item.session_id),
                  "received_ns":str(item.observed_at_ns),"source_id":encode_id(item.source_id),
@@ -178,6 +200,11 @@ def wire_mesh_observations(operation,records,*,raw_rows=()):
         return [{"ordinal":i,"raw_line_number":line,"peer_name":r[0],"peer_mac":r[1],"bssid":r[2],"interface":r[3],
                  "reported_link_state":r[4],"rssi":r[5],"radio_mode":r[6],"reported_online_time":r[7]}
                 for i,(line,r) in enumerate(raw_rows,1)]
+    if operation=="MR_CHANNEL_BUSY":
+        return [{"ordinal":i,"radio":r[0],"row_index":r[1],"device_time":r[2],
+                 "ctl_busy":r[3],"tx_busy":r[4],"rx_busy":r[5],"ext_busy":r[6],
+                 "ctl_channel":r[7],"channel_band":r[8],"bandwidth_mhz":r[9],
+                 "record_interval_seconds":r[10]} for i,r in enumerate(records,1)]
     raise ValueError("invalid Mesh-Link observations operation")
 
 
@@ -251,10 +278,12 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
     @app.get(_PATH)
     @app.get(_AC_PATH)
     @app.get(_SWITCH_PATH)
+    @app.get(_CHANNEL_BUSY_PATH)
     def history(request:Request,response:Response,site_id:str,requested_launch_id:str,device_id:str,address_id:str,
                 role:str,from_ns:str,before_ns:str,after_ns:str|None=None,after_task_id:str|None=None,
                 limit:int=Query(4,ge=1,le=8),outcome:str="OBSERVED"):
-        operation = {_AC_PATH:"AC_MESH_LINK",_SWITCH_PATH:"MR_MESH_SWITCH_HISTORY"}.get(request.url.path,"MR_MESH_LINK")
+        operation = {_AC_PATH:"AC_MESH_LINK",_SWITCH_PATH:"MR_MESH_SWITCH_HISTORY",
+                     _CHANNEL_BUSY_PATH:"MR_CHANNEL_BUSY"}.get(request.url.path,"MR_MESH_LINK")
         response.headers.update(_NO_STORE)
         if getattr(request.state,"desktop_session_authenticated",False) is not True:
             raise HTTPException(401,"desktop session required",headers=_NO_STORE)
@@ -264,7 +293,7 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
             keys=[k for k,_ in request.query_params.multi_items()]
             if len(keys)!=len(set(keys)) or set(keys)-{"site_id","requested_launch_id","device_id","address_id","role","from_ns","before_ns","after_ns","after_task_id","limit","outcome"}:
                 raise ValueError("invalid keys")
-            if ("outcome" in keys and operation!="MR_MESH_SWITCH_HISTORY") or outcome not in {"OBSERVED","RAW_ONLY"}:
+            if ("outcome" in keys and operation not in {"MR_MESH_SWITCH_HISTORY","MR_CHANNEL_BUSY"}) or outcome not in {"OBSERVED","RAW_ONLY"}:
                 raise ValueError("invalid keys")
             device,address,start,end=map(_history_number,(device_id,address_id,from_ns,before_ns))
             if role not in {"PRIMARY","BACKUP"} or not 0<end-start<=31*86400*10**9 or (after_ns is None)!=(after_task_id is None):
@@ -295,6 +324,8 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
     @app.get(_AC_PATH+"/{task_id}/result")
     @app.get(_PATH+"/{task_id}/result/raw")
     @app.get(_AC_PATH+"/{task_id}/result/raw")
+    @app.get(_CHANNEL_BUSY_PATH+"/{task_id}/result")
+    @app.get(_CHANNEL_BUSY_PATH+"/{task_id}/result/raw")
     def exact_mesh_result(request:Request,response:Response,task_id:str,site_id:str,requested_launch_id:str,
                           device_id:str,address_id:str,role:str,session_id:str,receipt_sha256:str):
         """Read exactly the native batch's selected durable command, not the first history page."""
@@ -303,7 +334,8 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
             raise HTTPException(401,"desktop session required",headers=_NO_STORE)
         if (site_id,requested_launch_id)!=(str(runtime.enrollment.site_id),runtime.launch_id):
             raise HTTPException(409,"Mesh-Link result scope changed",headers=_NO_STORE)
-        operation="AC_MESH_LINK" if request.url.path.startswith(_AC_PATH+"/") else "MR_MESH_LINK"
+        operation=("AC_MESH_LINK" if request.url.path.startswith(_AC_PATH+"/") else
+                   "MR_CHANNEL_BUSY" if request.url.path.startswith(_CHANNEL_BUSY_PATH+"/") else "MR_MESH_LINK")
         try:
             if(sorted(k for k,_ in request.query_params.multi_items())!=
                     ["address_id","device_id","receipt_sha256","requested_launch_id","role","session_id","site_id"]
@@ -343,6 +375,7 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
                 "command":command}
 
     @app.get(_SWITCH_PATH+"/{task_id}/raw")
+    @app.get(_CHANNEL_BUSY_PATH+"/{task_id}/raw")
     def switch_history_raw(request:Request,task_id:str,site_id:str,requested_launch_id:str,
                            device_id:str,address_id:str,role:str):
         if getattr(request.state,"desktop_session_authenticated",False) is not True:
@@ -356,7 +389,7 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
                 raise ValueError()
             task,device,address=map(lambda v:require_id(int(v)),(task_id,device_id,address_id))
         except ValueError:
-            raise HTTPException(400,"invalid MR switch-history Raw scope",headers=_NO_STORE) from None
+            raise HTTPException(400,"invalid MR history Raw scope",headers=_NO_STORE) from None
         if not lease_active():
             raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
         from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
@@ -364,14 +397,15 @@ def install_runtime_mr_history(app, runtime, *, lease_active):
             with runtime.hold_site() as (site,root,_held),runtime.hold_local_source(site) as identity:
                 _require_enrolled_history_target(site,device,address,role)
                 item=read_collection_history_task(site,task)
+                operation = "MR_CHANNEL_BUSY" if request.url.path.startswith(_CHANNEL_BUSY_PATH+"/") else "MR_MESH_SWITCH_HISTORY"
                 if item is None or (item.operation,item.device_id,item.address_id,item.role,item.source_id,item.generation_id)!=(
-                        "MR_MESH_SWITCH_HISTORY",device,address,role,identity.source_id,identity.generation_id) or item.outcome not in {"OBSERVED","RAW_ONLY"}:
+                        operation,device,address,role,identity.source_id,identity.generation_id) or item.outcome not in {"OBSERVED","RAW_ONLY"}:
                     raise PermissionError("exact native switch-history scope required")
                 _,payload,receipt=_verified_command(site,root,item,include_raw=True,allow_raw_only=True)
         except PermissionError:
-            raise HTTPException(403,"MR switch-history Raw scope unavailable",headers=_NO_STORE) from None
+            raise HTTPException(403,"MR history Raw scope unavailable",headers=_NO_STORE) from None
         except (ValueError,TypeError,LookupError,OSError,RuntimeError,DatabaseError):
-            raise HTTPException(503,"MR switch-history Raw evidence unavailable",headers=_NO_STORE) from None
+            raise HTTPException(503,"MR history Raw evidence unavailable",headers=_NO_STORE) from None
         if not lease_active():
             raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
         return Response(payload,media_type="application/octet-stream",headers={
