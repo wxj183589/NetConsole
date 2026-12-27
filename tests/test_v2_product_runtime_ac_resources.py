@@ -261,6 +261,7 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
             with closing(site._open("history",writable=True)) as db,db:
                 db.execute("UPDATE collection_history_index SET raw_receipt_sha256=? WHERE task_id=?",
                     (changed_digest,int(task_id)))
+            assert client.get(path,params=params,headers=headers).status_code==503
             try:
                 with f.runtime.hold_site() as (read_site,_,__):
                     with pytest.raises(ValueError,match="native AC resource Raw receipt differs"):
