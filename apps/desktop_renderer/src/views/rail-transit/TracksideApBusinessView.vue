@@ -1175,7 +1175,7 @@ const nativeAcLoading = ref(false)
 const nativeAcError = ref('')
 let nativeAcController: AbortController | undefined
 const nativeOpticalAddress = ref('')
-const nativeOpticalHistoryTarget = ref<{ addressId: string; address: string; primary: boolean }>()
+const nativeOpticalHistoryTarget = ref<{ addressId: string; address: string; primary: boolean; role: 'PRIMARY' | 'BACKUP' }>()
 const nativeOpticalPage = ref<FitApOpticalPage>()
 const nativeOpticalLoading = ref(false)
 const nativeOpticalError = ref('')
@@ -1429,7 +1429,7 @@ async function loadNativeOptical(after?: string): Promise<void> {
   }
   const expectedAc = tracksideApId(row.ac_id)
   nativeOpticalHistoryTarget.value = { addressId: String(address.address_id), address: address.address,
-    primary: address.role === 'PRIMARY' }
+    primary: address.role === 'PRIMARY', role: address.role === 'BACKUP' ? 'BACKUP' : 'PRIMARY' }
   const current = nativeOpticalController = new AbortController()
   nativeOpticalLoading.value = true
   try {
@@ -3537,7 +3537,8 @@ onBeforeUnmount(() => {
           <V2CollectionHistoryPanel
             :key="`trackside-optical-${nativeOpticalHistoryTarget.addressId}-${nativeOpticalHistoryRevision}`"
             :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="FIT_AP_OPTICAL"
-            :device-id="nativeDetailRow.fit_ap_id" :address-id="nativeOpticalHistoryTarget.addressId" />
+            :device-id="nativeDetailRow.fit_ap_id" :address-id="nativeOpticalHistoryTarget.addressId"
+            :address-role="nativeOpticalHistoryTarget.role" />
         </template>
       </div>
     </NcFloatingWindow>

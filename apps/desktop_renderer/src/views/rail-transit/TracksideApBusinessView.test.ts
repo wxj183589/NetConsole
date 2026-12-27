@@ -2537,7 +2537,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     platformMocks.requestV2NativeCollection.mockResolvedValue({ status: 'observed' })
     const historyMounts: string[] = []
     const HistoryStub = defineComponent({
-      props: { operation: String },
+      props: { operation: String, addressRole: String },
       setup(props) { onMounted(() => historyMounts.push(props.operation || '')) },
       template: '<section data-testid="trackside-history-stub">统一采集历史 / Raw · {{ operation }}</section>',
     })
@@ -2557,6 +2557,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(nativeApi.getFitApOpticalPage.mock.calls[0][0]).toEqual({ ...scope, fitApId: row.fit_ap_id, addressId: address.address_id })
     expect(wrapper.text()).toContain('主管理 · 192.0.2.11')
     expect(wrapper.text()).toContain('统一采集历史')
+    expect(wrapper.findAllComponents(HistoryStub).find(panel => panel.props('operation') === 'FIT_AP_OPTICAL')?.props('addressRole')).toBe('PRIMARY')
     nativeApi.getIntegerCatalogDevice.mockResolvedValueOnce({
       site_id: scope.siteId, launch_id: scope.launchId,
       device: { device_id: 3, name: 'Registered AC', kind: 'ac', retired: false, org_id: 1 },
@@ -2673,6 +2674,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(opticalHistory).toHaveLength(1)
     expect(opticalHistory[0].attributes('device-id')).toBe(String(row.fit_ap_id))
     expect(opticalHistory[0].attributes('address-id')).toBe(address.address_id)
+    expect(opticalHistory[0].props('addressRole')).toBe('PRIMARY')
     expect(wrapper.text()).toContain('历史核对地址：主管理 · 192.0.2.11')
     expect(nativeApi.getFitApOpticalPage).toHaveBeenCalledTimes(opticalReads)
     expect(detailTable()).toBeUndefined()
