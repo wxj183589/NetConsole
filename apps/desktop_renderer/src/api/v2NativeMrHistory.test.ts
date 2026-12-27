@@ -1,5 +1,5 @@
 import { afterEach,expect,it,vi } from 'vitest'
-import { getNativeMrArchive,getNativeMrHistory,getNativeMeshExactResult,nativeMrArchiveDownloadRequest,type ExactMeshResultTarget,type MrHistoryTarget } from './v2NativeMrHistory'
+import { getNativeMrArchive,getNativeMrArchiveRawEvidence,getNativeMrHistory,getNativeMeshExactResult,nativeMrArchiveDownloadRequest,nativeMrArchiveRawDownloadRequest,type ExactMeshResultTarget,type MrHistoryTarget,type NativeMrArchiveRawTarget } from './v2NativeMrHistory'
 const target:MrHistoryTarget={siteId:'8',launchId:'a'.repeat(32),deviceId:'11',addressId:'22',role:'BACKUP',from:'2026-12-21T00:00:00.000Z',before:'2026-12-22T00:00:00.000Z'}
 const from=BigInt(Date.parse(target.from))*1_000_000n, before=BigInt(Date.parse(target.before))*1_000_000n
 const item={task_id:17,session_id:18,source_id:19,generation_id:20,received_ns:String(from+1n),terminal_at_ns:String(from+2n),observed_address:'192.0.2.1',
@@ -36,6 +36,37 @@ it.each(['MR_CHANNEL_BUSY','MR_MESH_SWITCH_HISTORY'] as const)('requests and val
  expect(url.searchParams.get('from_ns')).toBe(String(from))
  vi.stubGlobal('fetch',vi.fn(async()=>response({...archive,items:[{...row,raw_locator:'mr_mesh_link/session-18/1.raw'}]})))
  await expect(getNativeMrArchive(target,{signal:new AbortController().signal,operation})).rejects.toThrow('MR 归档记录')
+})
+const rawTarget:NativeMrArchiveRawTarget={siteId:'8',launchId:'a'.repeat(32),deviceId:'11',addressId:'22',role:'BACKUP',
+ operation:'MR_CHANNEL_BUSY',taskId:'17',sessionId:'18',receiptSha256:'b'.repeat(64)}
+it('binds MR archive Raw replay and save to the full selected record identity',async()=>{
+ const request=nativeMrArchiveRawDownloadRequest(rawTarget)
+ expect(request.apiPath).toBe('/api/v2/integer/history-index/mr-channel-busy/17/result/raw')
+ expect(request.query).toEqual({site_id:'8',requested_launch_id:'a'.repeat(32),device_id:'11',address_id:'22',role:'BACKUP',session_id:'18',receipt_sha256:'b'.repeat(64)})
+ const payload=new TextEncoder().encode('exact MR raw')
+ const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',payload)),byte=>byte.toString(16).padStart(2,'0')).join('')
+ const fetchMock=vi.fn(async(_input:RequestInfo|URL)=>new Response(payload,{headers:{'cache-control':'no-store','x-netconsole-raw-receipt-sha256':rawTarget.receiptSha256,'x-netconsole-raw-payload-sha256':digest}}))
+ vi.stubGlobal('fetch',fetchMock)
+ expect(await getNativeMrArchiveRawEvidence(rawTarget,new AbortController().signal)).toEqual(payload)
+ const url=new URL(String(fetchMock.mock.calls[0]?.[0]),'http://localhost')
+ expect(url.pathname).toBe(request.apiPath)
+ expect(Object.fromEntries(url.searchParams)).toEqual(request.query)
+})
+it.each([
+ {...rawTarget,taskId:'0'}, {...rawTarget,sessionId:'invalid'}, {...rawTarget,role:'UNKNOWN' as NativeMrArchiveRawTarget['role']},
+ {...rawTarget,operation:'UNKNOWN' as NativeMrArchiveRawTarget['operation']},
+ {...rawTarget,receiptSha256:'not-a-digest'},
+])('rejects invalid MR archive Raw record identity before fetching',async invalid=>{
+ const fetchMock=vi.fn()
+ vi.stubGlobal('fetch',fetchMock)
+ expect(()=>nativeMrArchiveRawDownloadRequest(invalid)).toThrow('MR')
+ await expect(getNativeMrArchiveRawEvidence(invalid,new AbortController().signal)).rejects.toThrow('MR')
+ expect(fetchMock).not.toHaveBeenCalled()
+})
+it('rejects MR archive Raw whose response receipt does not match the selected record',async()=>{
+ vi.stubGlobal('fetch',vi.fn(async()=>new Response('raw',{headers:{'cache-control':'no-store','x-netconsole-raw-receipt-sha256':'c'.repeat(64),
+  'x-netconsole-raw-payload-sha256':'d'.repeat(64)}})))
+ await expect(getNativeMrArchiveRawEvidence(rawTarget,new AbortController().signal)).rejects.toThrow('MR Raw')
 })
 it.each([{...page,evidence:'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED'},{...page,role:'PRIMARY'},
  {...page,items:[{...item,terminal_at_ns:String(from)}]},{...page,items:[{...item,received_ns:String(before)}]}])('rejects false peer scope or invalid original clock',async(value)=>{

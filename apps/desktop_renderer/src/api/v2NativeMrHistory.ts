@@ -122,6 +122,41 @@ type MrArchiveWireRow=Omit<MrArchiveRow,'site_id'|'device_id'|'address_id'|'task
   site_id:string|number; device_id:string|number; address_id:string|number; task_id:string|number; session_id:string|number
 }
 export type NativeMrArchiveOperation='MR_MESH_LINK'|'MR_MESH_SWITCH_HISTORY'|'MR_CHANNEL_BUSY'
+export interface NativeMrArchiveRawTarget {
+  siteId:string;launchId:string;deviceId:string;addressId:string;role:'PRIMARY'|'BACKUP'
+  operation:NativeMrArchiveOperation;taskId:string;sessionId:string;receiptSha256:string
+}
+function nativeMrArchiveRawPath(target:NativeMrArchiveRawTarget):string {
+  if([target.siteId,target.deviceId,target.addressId,target.taskId,target.sessionId].some(value=>!validIntegerId(value))||
+    !['PRIMARY','BACKUP'].includes(target.role)||!['MR_MESH_LINK','MR_MESH_SWITCH_HISTORY','MR_CHANNEL_BUSY'].includes(target.operation)||
+    !/^[a-f0-9]{64}$/.test(target.receiptSha256))
+    throw Error('MR 归档 Raw 证据身份无效')
+  const query=new URLSearchParams({site_id:target.siteId,requested_launch_id:target.launchId,device_id:target.deviceId,
+    address_id:target.addressId,role:target.role,session_id:target.sessionId,receipt_sha256:target.receiptSha256})
+  const route=target.operation==='MR_MESH_LINK'?'mr-mesh':target.operation==='MR_CHANNEL_BUSY'?'mr-channel-busy':'mr-mesh-switch-history'
+  return `/api/v2/integer/history-index/${route}/${target.taskId}/result/raw?${query}`
+}
+export function nativeMrArchiveRawDownloadRequest(target:NativeMrArchiveRawTarget):BackendDownloadRequest {
+  const url=new URL(nativeMrArchiveRawPath(target),'http://localhost')
+  return {apiPath:url.pathname,query:Object.fromEntries(url.searchParams),
+    suggestedName:`netconsole-v2-${target.operation.toLowerCase()}-${target.deviceId}-${target.taskId}.raw`,
+    filters:[{name:'V2 MR Raw 原始证据',extensions:['raw']}]}
+}
+export async function getNativeMrArchiveRawEvidence(target:NativeMrArchiveRawTarget,signal:AbortSignal):Promise<Uint8Array> {
+  const runtime=getRuntimeConfig()
+  const response=await fetch(resolveApiUrl(nativeMrArchiveRawPath(target)),{signal,redirect:'error',
+    credentials:runtime.hostType==='electron'?'include':'same-origin',headers:runtime.apiToken?{'X-NetConsole-Session':runtime.apiToken}:undefined})
+  const payloadDigest=response.headers.get('x-netconsole-raw-payload-sha256')
+  if(!response.ok||response.headers.get('cache-control')!=='no-store'||
+    response.headers.get('x-netconsole-raw-receipt-sha256')!==target.receiptSha256||
+    !payloadDigest||!/^[a-f0-9]{64}$/.test(payloadDigest))throw Error('MR Raw 收据校验不匹配')
+  const payload=await response.arrayBuffer()
+  if(!payload.byteLength||payload.byteLength>4*1024*1024)throw Error('MR Raw 长度无效')
+  const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',payload)),byte=>byte.toString(16).padStart(2,'0')).join('')
+  if(digest!==payloadDigest)throw Error('MR Raw SHA-256 校验不匹配')
+  signal.throwIfAborted()
+  return new Uint8Array(payload)
+}
 export async function getNativeMrArchive(target:MrHistoryTarget,{after,signal,operation='MR_MESH_LINK'}:{after?:MrArchiveCursor;signal:AbortSignal;operation?:NativeMrArchiveOperation}):Promise<MrArchivePage>{
   const from=syslogHistoryDateNs(target.from),before=syslogHistoryDateNs(target.before),limit=50
   const params=new URLSearchParams({site_id:target.siteId,requested_launch_id:target.launchId,device_id:target.deviceId,address_id:target.addressId,

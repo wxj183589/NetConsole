@@ -10,7 +10,7 @@ const exactSwitchHistoryMock=vi.hoisted(()=>vi.fn())
 vi.mock('../../api/v2PersistentTaskHistory',()=>({readExactSwitchHistory:exactSwitchHistoryMock}))
 const opticalMocks=vi.hoisted(()=>({getLocalOpticalHistory:vi.fn()}))
 vi.mock('../../api/v2FitApOptical',()=>opticalMocks)
-const nativeMrMocks=vi.hoisted(()=>({getNativeMrArchive:vi.fn(),nativeMrArchiveDownloadRequest:vi.fn(()=>({
+const nativeMrMocks=vi.hoisted(()=>({getNativeMrArchive:vi.fn(),getNativeMrArchiveRawEvidence:vi.fn(),nativeMrArchiveRawDownloadRequest:vi.fn(()=>({apiPath:'/api/v2/integer/history-index/mr-channel-busy/32/result/raw',query:{site_id:'9007199254740993',receipt_sha256:'d'.repeat(64)},suggestedName:'mr-raw.raw',filters:[]})),nativeMrArchiveDownloadRequest:vi.fn(()=>({
   apiPath:'/api/v2/integer/history-index/mesh-observation-export',query:{origin:'NATIVE_CAPTURE',format:'json'},
   suggestedName:'netconsole-v2-mr-history.json',filters:[{name:'V2 MR 归档事实及原始回显 JSON',extensions:['json']}],
 }))}))
@@ -23,7 +23,7 @@ const props = {
   deviceId: '9007199254740994', addressId: '9007199254740995',
 }
 
-afterEach(() => {Object.values(mocks).forEach(mock => mock.mockReset());exactSwitchHistoryMock.mockReset();opticalMocks.getLocalOpticalHistory.mockReset();nativeMrMocks.getNativeMrArchive.mockReset();nativeMrMocks.nativeMrArchiveDownloadRequest.mockClear()})
+afterEach(() => {Object.values(mocks).forEach(mock => mock.mockReset());exactSwitchHistoryMock.mockReset();opticalMocks.getLocalOpticalHistory.mockReset();nativeMrMocks.getNativeMrArchive.mockReset();nativeMrMocks.getNativeMrArchiveRawEvidence.mockReset();nativeMrMocks.nativeMrArchiveRawDownloadRequest.mockClear();nativeMrMocks.nativeMrArchiveDownloadRequest.mockClear()})
 
 it('exports FIT-AP optical History JSON through the native Save As path', async () => {
   mocks.downloadBackendResource.mockResolvedValue({ status: 'saved' })
@@ -183,10 +183,16 @@ it('reads Channel Busy archive pages through the bounded MR time cursor and repl
   expect(nativeMrMocks.getNativeMrArchive).toHaveBeenCalledWith(expect.objectContaining({siteId:props.siteId,deviceId:props.deviceId,role:'PRIMARY'}),
     expect.objectContaining({operation:'MR_CHANNEL_BUSY',signal:expect.any(AbortSignal)}))
   expect(wrapper.text()).toContain('32')
-  mocks.getV2CollectionHistoryRawEvidence.mockResolvedValueOnce(new TextEncoder().encode('channel busy raw'))
+  nativeMrMocks.getNativeMrArchiveRawEvidence.mockResolvedValueOnce(new TextEncoder().encode('channel busy raw'))
   await wrapper.findAll('button').find(button=>button.text()==='回放 Raw')!.trigger('click')
   await flushPromises()
-  expect(mocks.getV2CollectionHistoryRawEvidence).toHaveBeenCalledWith({siteId:props.siteId,launchId:props.launchId},'32','d'.repeat(64),expect.any(AbortSignal),undefined)
+  expect(nativeMrMocks.getNativeMrArchiveRawEvidence).toHaveBeenCalledWith({siteId:props.siteId,launchId:props.launchId,
+    deviceId:props.deviceId,addressId:props.addressId,role:'PRIMARY',operation:'MR_CHANNEL_BUSY',taskId:'32',sessionId:'33',receiptSha256:'d'.repeat(64)},expect.any(AbortSignal))
+  mocks.downloadBackendResource.mockResolvedValueOnce({status:'saved'})
+  await wrapper.findAll('button').find(button=>button.text()==='保存 Raw')!.trigger('click')
+  await flushPromises()
+  expect(nativeMrMocks.nativeMrArchiveRawDownloadRequest).toHaveBeenCalledWith({siteId:props.siteId,launchId:props.launchId,
+    deviceId:props.deviceId,addressId:props.addressId,role:'PRIMARY',operation:'MR_CHANNEL_BUSY',taskId:'32',sessionId:'33',receiptSha256:'d'.repeat(64)})
   await wrapper.get('[data-testid="native-mr-archive-next"]').trigger('click')
   await flushPromises()
   expect(nativeMrMocks.getNativeMrArchive).toHaveBeenLastCalledWith(expect.any(Object),expect.objectContaining({after:cursor,operation:'MR_CHANNEL_BUSY'}))
