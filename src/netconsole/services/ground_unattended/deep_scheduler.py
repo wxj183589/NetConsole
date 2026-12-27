@@ -336,6 +336,7 @@ class DeepMrCollectionScheduler:
         active_devices = {str(item.operation.device_id) for item in allocations}
         train_by_id = {row["train_id"]: row for row in trains}
         started_in_batch = 0
+        start_attempted = False
         for candidate in candidates:
             if mr_slots <= 0 or starting_slots <= 0:
                 break
@@ -379,6 +380,7 @@ class DeepMrCollectionScheduler:
                     continue
                 try:
                     request = self._build_start_request(endpoint, profile)
+                    start_attempted = True
                     self.repository.add_event(
                         run_id=run_id,
                         event_type="unattended_deep_fping_starting",
@@ -481,7 +483,7 @@ class DeepMrCollectionScheduler:
                 )
             if started_in_batch >= profile.start_batch_size:
                 break
-        if started_in_batch:
+        if started_in_batch or start_attempted:
             self._last_batch_at = now_monotonic
 
     @staticmethod

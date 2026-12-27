@@ -482,6 +482,61 @@ def test_failed_deep_operation_persistence_requests_collection_stop() -> None:
     assert "journal unavailable" in train_updates[0]["failure_reason"]
 
 
+def test_failed_collection_start_observes_start_jitter(monkeypatch) -> None:
+    starts: list[str] = []
+    updates: list[dict] = []
+    train = _train("train-a")
+    train["endpoints"] = [
+        {
+            "endpoint": "CT",
+            "device_id": 1,
+            "management_ip": "10.0.0.1",
+            "mr_id": "mr-a",
+        }
+    ]
+    scheduler = object.__new__(DeepMrCollectionScheduler)
+    scheduler.site_id = "site-a"
+    scheduler._last_batch_at = 0
+    scheduler.repository = SimpleNamespace(
+        list_deep_operations=lambda _run_id, active_only=False: [],
+        list_ping_summaries=lambda _run_id: [],
+        add_event=lambda **_values: None,
+        update_train_run=lambda _run_id, _train_id, **values: updates.append(values),
+    )
+    scheduler.policy = SimpleNamespace(
+        allocations=lambda *_args: [],
+        can_start=lambda **_kwargs: SimpleNamespace(allowed=True, message=""),
+    )
+
+    def fail_start(_request):
+        starts.append("attempt")
+        raise OnlineMrApplicationError("DEVICE_BUSY", "device is busy")
+
+    scheduler.application_service = SimpleNamespace(
+        start_local_collection=fail_start, list_operations=lambda **_kwargs: []
+    )
+    scheduler._ensure_queue = lambda _run_id, _trains: ["train-a"]
+    scheduler._build_start_request = lambda *_args: SimpleNamespace(
+        config=SimpleNamespace(fping=SimpleNamespace(target="10.0.0.1"))
+    )
+    monotonic_values = iter((100.0, 101.0))
+    monkeypatch.setattr("time.monotonic", lambda: next(monotonic_values))
+    profile = SimpleNamespace(
+        start_jitter_seconds=5,
+        max_active_trains=1,
+        max_active_mrs=1,
+        max_starting_mrs=1,
+        max_finalizing_mrs=1,
+        start_batch_size=1,
+    )
+
+    scheduler._fill_slots("run-a", profile, [train], [])
+    scheduler._fill_slots("run-a", profile, [train], [])
+
+    assert starts == ["attempt"]
+    assert updates[0]["failure_reason"] == "device is busy"
+
+
 def test_deep_fping_is_forced_and_ct_cw_keep_independent_targets() -> None:
     profile = GroundUnattendedProfileDTO(site_id="site-a")
     profile.deep_fping.enabled = False
