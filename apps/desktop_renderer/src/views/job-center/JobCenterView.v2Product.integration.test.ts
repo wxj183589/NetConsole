@@ -200,9 +200,9 @@ describe('JobCenterView V2 product integration', () => {
     mocks.apiRequest.mockResolvedValueOnce({
       site_id: scope.siteId, launch_id: scope.launchId, next_cursor: null, unknown_time_count: 0,
       items: [{
-        task_id: 12, session_id: 13, operation: 'HEARTBEAT', state: 'RUNNING',
+        task_id: 12, session_id: 13, operation: 'HEARTBEAT', state: 'COMPLETED',
         device_id: 11, address_id: 22, device_name: '测试设备', current_address: '127.0.0.1', role: 'BACKUP',
-        outcome: null, completed_at_ns: null, admitted_at_ns: null, fact_count: null, raw_receipt_sha256: null,
+        outcome: 'OBSERVED', completed_at_ns: 21, admitted_at_ns: 20, fact_count: 1, raw_receipt_sha256: 'a'.repeat(64),
         quick_ping_fact_evidence: null, first_probe_received_at: null, last_probe_received_at: null,
       }],
     })
@@ -219,12 +219,20 @@ describe('JobCenterView V2 product integration', () => {
       await history.get('[data-testid="v2-task-history-query"]').trigger('click')
       await flushPromises()
       const row = history.get('tbody tr').text()
-      expect(row).toContain('记录为运行中')
-      expect(row).not.toContain('已完成')
-      expect(row).not.toContain('Facts 0')
-      expect(history.find('[data-testid="v2-persisted-task-raw"]').exists()).toBe(false)
+      expect(row).toContain('已完成')
+      expect(row).toContain('Facts 1')
+      expect(history.find('[data-testid="v2-persisted-task-raw"]').exists()).toBe(true)
+      expect(history.find('[data-testid="v2-task-config-facts"]').exists()).toBe(false)
+      expect(history.find('[data-testid="v2-task-switch-port-facts"]').exists()).toBe(false)
+      await history.get('[data-testid="v2-persisted-task-raw"]').trigger('click')
+      await flushPromises()
+      expect(mocks.downloadBackendResource).toHaveBeenCalledExactlyOnceWith({
+        apiPath: '/api/v2/integer/tasks/history/12/raw',
+        query: { site_id: scope.siteId, requested_launch_id: scope.launchId, session_id: '13', receipt_sha256: 'a'.repeat(64) },
+        suggestedName: 'NetConsole-V2-HEARTBEAT-12.raw',
+      })
       expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
-      expect(mocks.downloadBackendResource).not.toHaveBeenCalled()
+      expect(mocks.downloadBackendResource).toHaveBeenCalledTimes(1)
       mocks.getIntegerRuntimeReady.mockRejectedValueOnce(new Error('ready temporarily unavailable'))
       await wrapper.get('[data-testid="v2-task-refresh"]').trigger('click')
       await flushPromises()
