@@ -452,7 +452,9 @@ def install_persistent_heartbeat_routes(
                 raise HTTPException(400, "invalid Heartbeat Current target", headers=_NO_STORE) from None
         try:
             with runtime_admission.hold_site() as (site, _root, _held):
-                from netconsole.repositories.v2_persistent_heartbeat_facts import read_native_heartbeat_current
+                from netconsole.repositories.v2_persistent_heartbeat_facts import (
+                    read_native_heartbeat_current,
+                )
                 current_rows = read_native_heartbeat_current(site, tuple(targets))
         except PermissionError:
             raise HTTPException(403, "Heartbeat Current target is outside the enrolled runtime", headers=_NO_STORE) from None
