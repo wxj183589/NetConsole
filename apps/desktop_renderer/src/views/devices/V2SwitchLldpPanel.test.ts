@@ -139,6 +139,37 @@ it('finds the latest verified port snapshot beyond the first History page', asyn
   wrapper.unmount()
 })
 
+it('uses the task order to restore a prior snapshot with the same observation timestamp', async () => {
+  const current = {
+    ...absent, status: 'observed' as const, observed_at_ns: '200', evidence: 'b'.repeat(64),
+    items: [{ interface_name: 'GE1/0/1', link_status: 'DOWN', neighbor_sysname: 'Current-Peer' }],
+  }
+  const prior: V2CollectionHistoryItem = {
+    task_id: '21', session_id: '31', operation: 'SWITCH_PORT_INVENTORY', outcome: 'OBSERVED',
+    observed_at_ns: '200', role: 'PRIMARY', device_id: '9', address_id: '12', fact_count: 1,
+    site_id: props.siteId, source_id: '3', generation_id: '4', raw_receipt_sha256: 'a'.repeat(64),
+    raw_file_id: 'raw-file', receipt_file_id: 'receipt-file', raw_locator: 'switch/session/1.raw',
+  }
+  const currentHistory: V2CollectionHistoryItem = {
+    ...prior, task_id: '22', session_id: '32', raw_receipt_sha256: current.evidence,
+  }
+  mocks.getSwitchPortInventory.mockResolvedValue(current)
+  mocks.getV2CollectionHistory.mockResolvedValue({ items: [prior, currentHistory], next_cursor: null })
+  mocks.readExactSwitchHistory.mockResolvedValue({
+    ...current, observed_at_ns: 200, evidence: prior.raw_receipt_sha256,
+    items: [{ interface_name: 'GE1/0/1', link_status: 'UP', neighbor_sysname: 'Previous-Peer' }],
+  })
+
+  const wrapper = mount(Panel, { props })
+  await wrapper.get('select').setValue('12')
+  await flushPromises()
+
+  expect(mocks.readExactSwitchHistory.mock.calls[0][1]).toMatchObject({ task_id: prior.task_id, session_id: prior.session_id })
+  expect(wrapper.text()).toContain('Previous-Peer')
+  expect(wrapper.text()).toContain('Current-Peer')
+  wrapper.unmount()
+})
+
 it('compares switch port facts and ignores sub-tolerance optical power jitter', async () => {
   const current = {
     ...absent, status: 'observed' as const, observed_at_ns: '200', evidence: 'b'.repeat(64),

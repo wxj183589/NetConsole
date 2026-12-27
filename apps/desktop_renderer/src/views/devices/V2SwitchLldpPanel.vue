@@ -258,15 +258,25 @@ async function readPreviousPortInventory(current: SwitchPortInventoryPage, signa
   const currentStamp = BigInt(current.observed_at_ns)
   let history: V2CollectionHistoryPage | undefined = await getV2CollectionHistory(scope, { limit: 100, signal })
   let previous: V2CollectionHistoryItem | undefined
+  let sameTimestampPrevious: V2CollectionHistoryItem | undefined
   while (history) {
     let reachedCurrent = false
     for (const item of history.items) {
       const observedAt = BigInt(item.observed_at_ns)
-      if (observedAt >= currentStamp) {
+      if (observedAt > currentStamp) {
         reachedCurrent = true
-        continue
+        break
       }
-      if (item.outcome === 'OBSERVED' && item.role === addressRole) previous = item
+      if (item.outcome !== 'OBSERVED' || item.role !== addressRole) continue
+      if (observedAt < currentStamp) {
+        previous = item
+      } else if (item.raw_receipt_sha256 === current.evidence) {
+        previous = sameTimestampPrevious ?? previous
+        reachedCurrent = true
+        break
+      } else {
+        sameTimestampPrevious = item
+      }
     }
     if (reachedCurrent || !history.next_cursor) break
     history = await getV2CollectionHistory(scope, {
