@@ -122,6 +122,10 @@ const fleetTargetIdentity = ref('')
 const fleetTargetKey = (target: GroundPingTarget): string => JSON.stringify([target.mr_id, target.target_ip, target.query_identity])
 const fleetTarget = computed(() => fleetTargets.value.find((target) => fleetTargetKey(target) === fleetTargetIdentity.value))
 const meshSessions = ref<MeshAnalysisSession[]>([])
+const meshSessionPageSize = 100
+const meshSessionPage = ref(1)
+const meshSessionTotal = ref(0)
+const meshSessionsLoadingMore = ref(false)
 const businessSessionId = ref('')
 const targetIp = ref('')
 const archiveTargetIp = ref('')
@@ -411,6 +415,8 @@ async function loadSessions(): Promise<void> {
   quickRuns.value = []
   fleetRuns.value = []
   meshSessions.value = []
+  meshSessionPage.value = 1
+  meshSessionTotal.value = 0
   const siteId = activeSiteContext.value?.siteId
   if (!siteId) return
   const controller = new AbortController()
@@ -424,8 +430,11 @@ async function loadSessions(): Promise<void> {
       const runs = await listGroundQuickPing(100, { signal })
       if (!signal.aborted) quickRuns.value = runs.items.filter((run) => run.site_id === siteId)
     } else if (activeTab.value === 'mesh' && sourceMode.value === 'business') {
-      const sessions = await listMeshAnalysisSessions({ site_id: siteId, page: 1, page_size: 100 }, signal)
-      if (!signal.aborted) meshSessions.value = sessions.items.filter((session) => session.site_id === siteId)
+      const sessions = await listMeshAnalysisSessions({ site_id: siteId, page: 1, page_size: meshSessionPageSize }, signal)
+      if (!signal.aborted) {
+        meshSessions.value = sessions.items.filter((session) => session.site_id === siteId)
+        meshSessionTotal.value = sessions.total
+      }
     } else if (activeTab.value === 'online-mr' || activeTab.value === 'mr-archive') {
       const sessions = await listRecentOnlineMrSessions(100, signal)
       if (!signal.aborted) mrSessions.value = sessions.filter((session) => session.site_id === siteId)
@@ -437,6 +446,41 @@ async function loadSessions(): Promise<void> {
     }
   } finally {
     if (mrSessionRequest === controller) mrSessionRequest = null
+  }
+}
+
+async function loadMoreMeshSessions(): Promise<void> {
+  const siteId = activeSiteContext.value?.siteId
+  if (
+    !siteId
+    || activeTab.value !== 'mesh'
+    || sourceMode.value !== 'business'
+    || meshSessionsLoadingMore.value
+    || mrSessionRequest
+    || meshSessionPage.value * meshSessionPageSize >= meshSessionTotal.value
+  ) return
+
+  const page = meshSessionPage.value + 1
+  const controller = new AbortController()
+  mrSessionRequest = controller
+  meshSessionsLoadingMore.value = true
+  try {
+    const result = await listMeshAnalysisSessions(
+      { site_id: siteId, page, page_size: meshSessionPageSize },
+      controller.signal,
+    )
+    if (controller.signal.aborted || activeSiteContext.value?.siteId !== siteId) return
+    const knownIds = new Set(meshSessions.value.map((session) => session.session_id))
+    meshSessions.value.push(
+      ...result.items.filter((session) => session.site_id === siteId && !knownIds.has(session.session_id)),
+    )
+    meshSessionPage.value = page
+    meshSessionTotal.value = result.total
+  } catch (cause) {
+    if (!controller.signal.aborted) error.value = cause instanceof Error ? cause.message : String(cause)
+  } finally {
+    if (mrSessionRequest === controller) mrSessionRequest = null
+    meshSessionsLoadingMore.value = false
   }
 }
 
@@ -881,6 +925,7 @@ function formatTime(value: string): string {
           <el-select v-if="sourceMode === 'business' && activeTab === 'mesh'" v-model="businessSessionId" class="mr-session-select" clearable filterable placeholder="选择 MESH 会话" aria-label="MESH 会话">
             <el-option v-for="session in meshSessions" :key="session.session_id" :label="[session.train_name, session.mr_role, session.mr_name, session.original_filename].filter(Boolean).join(' · ')" :value="session.session_id" />
           </el-select>
+          <el-button v-if="sourceMode === 'business' && activeTab === 'mesh' && meshSessionPage * meshSessionPageSize < meshSessionTotal" size="small" :loading="meshSessionsLoadingMore" @click="loadMoreMeshSessions">加载更早会话</el-button>
           <el-input v-if="sourceMode === 'business' && activeTab === 'mesh' && businessSessionId" v-model="peerApMac" class="compact-mr" aria-label="MESH 对端 AP MAC" placeholder="对端 AP MAC" @change="reloadObject" /><el-input-number v-if="sourceMode === 'business' && activeTab === 'mesh' && businessSessionId" v-model="meshRadio" :min="1" :max="64" :precision="0" aria-label="本端 Radio" placeholder="Radio" @change="reloadObject" />
           <el-input v-if="activeTab === 'ground' && sourceMode === 'archive'" v-model="archiveTargetDraft" class="archive-target-ip" aria-label="归档 Ping 目标 IP" placeholder="目标 IP（留空看总览）" clearable maxlength="64" @keydown.enter.prevent="selectArchiveTarget(archiveTargetDraft)" @change="selectArchiveTarget" @clear="selectArchiveTarget('')" />
           <strong class="module-context">{{ item.label }}</strong><el-select v-if="activeTab === 'ground' || activeTab === 'mesh'" v-model="sourceMode" class="compact-resolution" aria-label="数据源"><el-option :label="activeTab === 'ground' ? 'Quick Ping' : 'MESH 会话'" value="business" /><el-option v-if="activeTab === 'ground'" label="V1 导入历史" value="imported-v1" /><el-option v-if="activeTab === 'ground'" label="Heartbeat / Fleet Ping" value="fleet" /><el-option label="合成只读" value="synthetic" /><el-option :label="activeTab === 'ground' ? 'Ground 归档' : 'AC Mesh-Link 归档'" value="archive" /></el-select><el-popover :visible="timeRangeOpen && activeTab === item.key" placement="bottom-start" :width="360" trigger="click" @update:visible="timeRangeOpen = $event"><template #reference><el-button size="small" class="time-range-trigger">时间：{{ activeRangeLabel }}</el-button></template><div class="time-range-popover"><div class="time-range-options"><el-button v-for="quick in quickRanges" :key="quick.key" size="small" :type="range === quick.key ? 'primary' : 'default'" @click="setQuickRange(quick.key)">{{ quick.label }}</el-button></div><el-date-picker :model-value="customRange" type="datetimerange" value-format="YYYY-MM-DDTHH:mm:ss.SSS[Z]" range-separator="至" start-placeholder="自定义开始" end-placeholder="自定义结束" size="small" class="custom-range-picker" @update:model-value="setCustomRange" /></div></el-popover><el-input v-if="activeTab === 'syslog' || ((activeTab === 'ground' || activeTab === 'mesh') && (sourceMode === 'archive' || sourceMode === 'synthetic'))" v-model="mrId" class="compact-mr" aria-label="MR" placeholder="设备 UUID" @change="reloadObject"><template #prepend>MR</template></el-input><el-select v-if="activeTab !== 'syslog' && (!(activeTab === 'ground' || activeTab === 'mesh') || (sourceMode !== 'business' && sourceMode !== 'fleet'))" v-model="resolution" class="compact-resolution" aria-label="分辨率" @change="load"><el-option label="原始" value="raw" /><el-option label="1 分钟" value="1m" /><el-option label="5 分钟" value="5m" /><el-option label="1 小时" value="1h" /></el-select>
