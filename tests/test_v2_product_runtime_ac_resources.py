@@ -1105,6 +1105,25 @@ def test_ac_parent_child_cold_unstarted_cancel_remains_unresolved(ordinary, enro
         assert read_collection_task(active_site, admission.task_id).state == "ADMITTED"
 
 
+def test_ac_parent_child_live_unstarted_cancel_returns_terminal_evidence(ordinary, enrolled_fit_ap, monkeypatch):  # noqa: F811
+    owner, _ = _prepare_recovery_test_owner(ordinary, enrolled_fit_ap, monkeypatch)
+    coordinator = object.__new__(ProductRuntimeAcResourceCoordinator)
+    coordinator._admission = ordinary.runtime
+    coordinator.operation = "AC_FIT_AP_RESOURCES"
+    coordinator.batch = None
+    coordinator._lock = RLock()
+    coordinator._prepared = {
+        "fixture": SimpleNamespace(request_id="fixture", owner=owner,
+            device_id=owner._runtime_binding.admission.device_id,
+            address_id=owner._runtime_binding.admission.address_id),
+    }
+    admission = owner._runtime_binding.admission
+    evidence = coordinator.cancel_unstarted_parent_child(admission.task_id, admission.session_id)
+    assert (evidence.task_id, evidence.session_id, evidence.outcome) == (
+        admission.task_id, admission.session_id, "CANCELLED",
+    )
+
+
 def test_ac_parent_child_cold_read_rejects_tasks_history_terminal_mismatch(ordinary, enrolled_fit_ap):  # noqa: F811
     f = ordinary
     _, old, *_ = enrolled_fit_ap
