@@ -490,6 +490,19 @@ def test_cancel_pending_parent_child_without_owner_or_receipt():
     assert parent.aggregate_state == "CANCELLED"
 
 
+@pytest.mark.parametrize("operation", ["cancel", "recover"])
+@pytest.mark.parametrize("state", ["OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED"])
+def test_parent_reconciliation_leaves_settled_children_untouched(operation, state):
+    attempt = SimpleNamespace(
+        number=1, owner_task_id=20, owner_session_id=21, source_id=2, generation_id=3, state=state,
+    )
+    repository = _FakeRepository(state, attempt)
+    service = _parent_service(repository, object())
+    getattr(service, operation)(SimpleNamespace(site_id=1), 5)
+    assert repository.child.state == state
+    assert repository.calls == []
+
+
 def test_cancel_records_only_unconfirmed_drain_without_terminal_receipt():
     attempt = SimpleNamespace(number=1, owner_task_id=20, owner_session_id=21, source_id=2, generation_id=3)
     repository = _FakeRepository("RUNNING", attempt)
