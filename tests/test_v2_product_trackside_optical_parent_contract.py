@@ -272,6 +272,64 @@ def test_parent_pre_admission_failure_terminalizes_without_inventing_owner():
     assert parent.aggregate_state == "FAILED"
 
 
+def test_parent_dispatch_failure_does_not_strand_independent_pending_child():
+    class _TwoChildRepository(_FakeRepository):
+        def __init__(self):
+            super().__init__()
+            second_identity = SimpleNamespace(
+                child_kind="SWITCH_PORT_INVENTORY", scope_target_id=12, target_id=12,
+                resource_id=None, address_id=13, address_role="BACKUP",
+            )
+            self.second = _Child("b" * 64, second_identity, "PENDING")
+            self.finished = []
+
+        def read_parent_children(self, site, parent_task_id):
+            return self.child, self.second
+
+        def admit_parent_child_attempt(self, site, parent_task_id, child_ref, *, expected_revision, source_id, generation_id):
+            child = next(item for item in (self.child, self.second) if item.child_ref == child_ref)
+            operation = "SWITCH_LLDP" if child is self.child else "SWITCH_PORT_INVENTORY"
+            admission = _Admission(
+                operation=operation, source_id=source_id, generation_id=generation_id,
+                device_id=child.identity.target_id, address_id=child.identity.address_id, role=child.identity.address_role,
+            )
+            self.parent = replace(self.parent, revision=expected_revision + 1, aggregate_state="RUNNING")
+            return _AttemptAdmission(admission=admission, child_ref=child_ref, parent_revision=self.parent.revision)
+
+        def finish_child_attempt(self, site, parent_task_id, child_ref, attempt_number, *, expected_revision,
+                                 outcome, fact_count, raw_receipt_sha256, receipt_refs):
+            self.finished.append((child_ref, outcome))
+            self.second = replace(self.second, state=outcome)
+            self.parent = replace(self.parent, revision=expected_revision + 1, aggregate_state="RUNNING")
+            return self.parent
+
+    class _DispatchFailureAdapter(_FakeAdapter):
+        def dispatch_parent_child(self, prepared):
+            self.dispatched += 1
+            raise OSError("native dispatch failed after exact admission")
+
+    repository = _TwoChildRepository()
+    failed = _DispatchFailureAdapter()
+    healthy = _FakeAdapter(evidence=_Evidence(
+        operation="SWITCH_PORT_INVENTORY", device_id=12, address_id=13, role="BACKUP",
+    ))
+    service = TracksideOpticalParentService(repository, {
+        TracksideOpticalChildKind.SWITCH_LLDP: failed,
+        TracksideOpticalChildKind.SWITCH_PORT_INVENTORY: healthy,
+    })
+
+    with pytest.raises(OSError, match="native dispatch failed"):
+        service.start_pending(
+            SimpleNamespace(site_id=1), repository.parent, "frozen-scope",
+            request_id_factory=lambda: "d" * 32,
+        )
+
+    assert failed.dispatched == healthy.dispatched == 1
+    assert repository.child.state == "PENDING"
+    assert repository.second.state == "OBSERVED"
+    assert repository.finished == [("b" * 64, "OBSERVED")]
+
+
 def test_cold_recovery_reads_exact_admission_and_never_dispatches_it_again():
     attempt = SimpleNamespace(number=1, owner_task_id=20, owner_session_id=21, source_id=2, generation_id=3)
     repository, adapter = _FakeRepository("RUNNING", attempt), _FakeAdapter()

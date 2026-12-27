@@ -291,6 +291,7 @@ class TracksideOpticalParentService:
         # of their dependent FIT-AP work while keeping the remaining order.
         children = self._repository.read_parent_children(site, parent.parent_task_id)
         children = sorted(children, key=lambda item: item.identity.child_kind != TracksideOpticalChildKind.AC_RESOURCES)
+        failures: list[tuple[str, Exception]] = []
         for child in children:
             current = self._repository.read_parent_journal(site, parent.parent_task_id)
             if current.cancel_intent and child.state == "PENDING":
@@ -352,16 +353,23 @@ class TracksideOpticalParentService:
                 continue
             if len(admitted) != 1:
                 raise ValueError("owner preparation did not perform exactly one atomic admission")
-            evidence = adapter.dispatch_parent_child(prepared)
-            self._verify_evidence(child.identity, admitted[0], evidence)
-            current = self._repository.read_parent_journal(site, parent.parent_task_id)
-            current = self._repository.finish_child_attempt(
-                site, current.parent_task_id, child.child_ref, admitted[0].attempt_number,
-                expected_revision=current.revision, outcome=evidence.outcome,
-                fact_count=evidence.fact_count, raw_receipt_sha256=evidence.raw_receipt_sha256,
-                receipt_refs=evidence.receipt_refs,
-            )
-            results.append(evidence)
+            try:
+                evidence = adapter.dispatch_parent_child(prepared)
+                self._verify_evidence(child.identity, admitted[0], evidence)
+                current = self._repository.read_parent_journal(site, parent.parent_task_id)
+                current = self._repository.finish_child_attempt(
+                    site, current.parent_task_id, child.child_ref, admitted[0].attempt_number,
+                    expected_revision=current.revision, outcome=evidence.outcome,
+                    fact_count=evidence.fact_count, raw_receipt_sha256=evidence.raw_receipt_sha256,
+                    receipt_refs=evidence.receipt_refs,
+                )
+                results.append(evidence)
+            except Exception as exc:
+                # The exact admitted child stays unresolved for recovery, but
+                # its failure must not strand independent pending children.
+                failures.append((child.child_ref, exc))
+        if failures:
+            raise failures[0][1]
         return current, tuple(results)
 
     def _fit_ap_ac_current_is_usable(self, site, parent_task_id, scope, child) -> bool:
