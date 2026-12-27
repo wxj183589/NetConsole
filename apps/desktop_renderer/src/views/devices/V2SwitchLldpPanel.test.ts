@@ -8,7 +8,7 @@ const mocks = vi.hoisted(() => ({
   runtimeOperations: [] as string[], canNative: vi.fn(), requestNative: vi.fn(), recoverNative: vi.fn(),
   getSwitchLldpPage: vi.fn(), getSwitchLldpCollectionStatus: vi.fn(), collectSwitchLldp: vi.fn(),
   getSwitchPortInventory: vi.fn(), canRequestSwitchPortInventory: vi.fn(), requestSwitchPortInventoryCollection: vi.fn(),
-  getV2CollectionHistory: vi.fn(),
+  getV2CollectionHistory: vi.fn(), readExactSwitchHistory: vi.fn(),
 }))
 vi.mock('../../api/v2SwitchLldp', () => mocks)
 vi.mock('../../api/v2CollectionHistory', () => ({
@@ -16,6 +16,7 @@ vi.mock('../../api/v2CollectionHistory', () => ({
   getV2CollectionHistoryRaw: vi.fn(), getV2CollectionHistoryRawEvidence: vi.fn(),
   getV2ImportedMrMeshHistory: vi.fn(), getV2ImportedResourceHistory: vi.fn(),
 }))
+vi.mock('../../api/v2PersistentTaskHistory', () => ({ readExactSwitchHistory: mocks.readExactSwitchHistory }))
 vi.mock('../../platform/runtime', () => ({
   getRuntimeConfig: () => ({ hostType: 'electron', v2RuntimeCollectionOperations: mocks.runtimeOperations }),
   getPlatformAdapter: () => ({ recoverV2NativeCollection: mocks.recoverNative }),
@@ -53,9 +54,47 @@ afterEach(() => {
   mocks.getSwitchLldpCollectionStatus.mockReset()
   mocks.collectSwitchLldp.mockReset()
   mocks.getSwitchPortInventory.mockReset()
+  mocks.readExactSwitchHistory.mockReset()
   mocks.canRequestSwitchPortInventory.mockReset().mockReturnValue(false)
   mocks.requestSwitchPortInventoryCollection.mockReset()
   mocks.getV2CollectionHistory.mockReset()
+})
+
+it('restores the prior port snapshot from verified History Facts after panel remount', async () => {
+  const current = {
+    ...absent, status: 'observed' as const, observed_at_ns: '200', evidence: 'b'.repeat(64),
+    items: [{ interface_name: 'GE1/0/1', link_status: 'DOWN', neighbor_sysname: 'Current-Peer' }],
+  }
+  const prior = {
+    ...current, observed_at_ns: '100', evidence: 'a'.repeat(64),
+    items: [{ interface_name: 'GE1/0/1', link_status: 'UP', neighbor_sysname: 'Previous-Peer' }],
+  }
+  mocks.getSwitchPortInventory.mockResolvedValue(current)
+  mocks.getV2CollectionHistory.mockResolvedValue({ items: [
+    { task_id: '22', session_id: '32', operation: 'SWITCH_PORT_INVENTORY', outcome: 'OBSERVED',
+      observed_at_ns: '200', role: 'PRIMARY', device_id: '9', address_id: '12', fact_count: 1,
+      raw_receipt_sha256: 'c'.repeat(64) },
+    { task_id: '21', session_id: '31', operation: 'SWITCH_PORT_INVENTORY', outcome: 'OBSERVED',
+      observed_at_ns: '100', role: 'PRIMARY', device_id: '9', address_id: '12', fact_count: 1,
+      raw_receipt_sha256: 'a'.repeat(64) },
+  ], next_cursor: null })
+  mocks.readExactSwitchHistory.mockResolvedValue(prior)
+
+  const wrapper = mount(Panel, { props })
+  await wrapper.get('select').setValue('12')
+  await flushPromises()
+
+  expect(mocks.getV2CollectionHistory).toHaveBeenCalledWith({
+    siteId: props.siteId, launchId: props.launchId, operation: 'SWITCH_PORT_INVENTORY',
+    deviceId: '9', addressId: '12', role: 'PRIMARY',
+  }, { limit: 100, signal: expect.any(AbortSignal) })
+  expect(mocks.readExactSwitchHistory.mock.calls[0][1]).toMatchObject({
+    task_id: '21', session_id: '31', operation: 'SWITCH_PORT_INVENTORY', completed_at_ns: '100',
+  })
+  expect(wrapper.text()).toContain('与上次 Current 相比')
+  expect(wrapper.text()).toContain('链路状态 UP → DOWN')
+  expect(wrapper.text()).toContain('LLDP 邻居 Previous-Peer → Current-Peer')
+  wrapper.unmount()
 })
 
 it('distinguishes absent, observed zero with exact time, and unavailable', async () => {

@@ -8,6 +8,8 @@ import {
 import type { SwitchPortInventoryItem, SwitchPortInventoryPage } from '../../api/v2SwitchPortInventoryScope'
 import { collectSwitchLldp, getSwitchLldpCollectionStatus, getSwitchLldpPage } from '../../api/v2SwitchLldp'
 import type { SwitchLldpAssociation, SwitchLldpCollectionResult, SwitchLldpPage, SwitchLldpScope } from '../../api/v2SwitchLldpScope'
+import { getV2CollectionHistory } from '../../api/v2CollectionHistory'
+import { readExactSwitchHistory, type PersistedTaskRow } from '../../api/v2PersistentTaskHistory'
 import type { V2SwitchBatchResult } from '../../api/v2SwitchBatch'
 import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
 import { getRuntimeConfig, getPlatformAdapter } from '../../platform/runtime'
@@ -196,6 +198,31 @@ function comparePortSnapshots(previous: SwitchPortInventoryPage, current: Switch
   return changes
 }
 
+async function readPreviousPortInventory(current: SwitchPortInventoryPage, signal: AbortSignal) {
+  if (current.status !== 'observed' || current.observed_at_ns === null || current.evidence === null) return undefined
+  const selectedAddress = props.addresses.find(address => String(address.address_id) === addressId.value)
+  if (!selectedAddress || (selectedAddress.role !== 'PRIMARY' && selectedAddress.role !== 'BACKUP')) return undefined
+  const addressRole: 'PRIMARY' | 'BACKUP' = selectedAddress.role
+  const scope = { siteId: String(props.siteId), launchId: props.launchId, operation: 'SWITCH_PORT_INVENTORY' as const,
+    deviceId: String(props.deviceId), addressId: addressId.value, role: addressRole }
+  const history = await getV2CollectionHistory(scope, { limit: 100, signal })
+  const currentStamp = BigInt(current.observed_at_ns)
+  const previous = history.items.find(item => item.outcome === 'OBSERVED'
+    && item.role === addressRole && item.observed_at_ns !== current.observed_at_ns
+    && BigInt(item.observed_at_ns) < currentStamp)
+  if (!previous) return undefined
+  const row: PersistedTaskRow = {
+    task_id: previous.task_id, session_id: previous.session_id, operation: 'SWITCH_PORT_INVENTORY',
+    state: 'COMPLETED', device_id: previous.device_id, address_id: previous.address_id, role: previous.role,
+    device_name: null, current_address: null, admitted_at_ns: null, completed_at_ns: previous.observed_at_ns,
+    outcome: previous.outcome, fact_count: previous.fact_count, raw_receipt_sha256: previous.raw_receipt_sha256,
+    quick_ping_fact_evidence: null, first_probe_received_at: null, last_probe_received_at: null,
+  }
+  const facts = await readExactSwitchHistory({ siteId: scope.siteId, launchId: scope.launchId }, row, signal)
+  return { ...current, observed_at_ns: String(facts.observed_at_ns), evidence: facts.receipt_sha256,
+    items: facts.items.map(item => ({ ...item, interface_name: String(item.interface_name) })) as SwitchPortInventoryItem[] }
+}
+
 async function readPortInventory() {
   if (!hasAddress()) return
   portRequest?.abort()
@@ -209,10 +236,10 @@ async function readPortInventory() {
       siteId: props.siteId, launchId: props.launchId, deviceId: props.deviceId, addressId: addressId.value,
     }, current.signal)
     if (portRequest !== current || current.signal.aborted) return
-    const previous = lastPortPage.value
+    const previous = lastPortPage.value ?? await readPreviousPortInventory(result, current.signal)
+    if (portRequest !== current || current.signal.aborted) return
     portCompared.value = previous?.status === 'observed' && result.status === 'observed'
       && previous.evidence !== result.evidence
-    // shortcut: compares reads in this mounted panel only, upgrade when a durable prior-snapshot API exists.
     portChanges.value = portCompared.value && previous ? comparePortSnapshots(previous, result) : []
     lastPortPage.value = result.status === 'observed' ? result : undefined
     portPage.value = result
