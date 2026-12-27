@@ -8,7 +8,7 @@ import {
 import type { SwitchPortInventoryItem, SwitchPortInventoryPage } from '../../api/v2SwitchPortInventoryScope'
 import { collectSwitchLldp, getSwitchLldpCollectionStatus, getSwitchLldpPage } from '../../api/v2SwitchLldp'
 import type { SwitchLldpAssociation, SwitchLldpCollectionResult, SwitchLldpPage, SwitchLldpScope } from '../../api/v2SwitchLldpScope'
-import { getV2CollectionHistory } from '../../api/v2CollectionHistory'
+import { getV2CollectionHistory, type V2CollectionHistoryItem, type V2CollectionHistoryPage } from '../../api/v2CollectionHistory'
 import { readExactSwitchHistory, type PersistedTaskRow } from '../../api/v2PersistentTaskHistory'
 import type { V2SwitchBatchResult } from '../../api/v2SwitchBatch'
 import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
@@ -255,11 +255,24 @@ async function readPreviousPortInventory(current: SwitchPortInventoryPage, signa
   const addressRole: 'PRIMARY' | 'BACKUP' = selectedAddress.role
   const scope = { siteId: String(props.siteId), launchId: props.launchId, operation: 'SWITCH_PORT_INVENTORY' as const,
     deviceId: String(props.deviceId), addressId: addressId.value, role: addressRole }
-  const history = await getV2CollectionHistory(scope, { limit: 100, signal })
   const currentStamp = BigInt(current.observed_at_ns)
-  const previous = history.items.find(item => item.outcome === 'OBSERVED'
-    && item.role === addressRole && item.observed_at_ns !== current.observed_at_ns
-    && BigInt(item.observed_at_ns) < currentStamp)
+  let history: V2CollectionHistoryPage | undefined = await getV2CollectionHistory(scope, { limit: 100, signal })
+  let previous: V2CollectionHistoryItem | undefined
+  while (history) {
+    let reachedCurrent = false
+    for (const item of history.items) {
+      const observedAt = BigInt(item.observed_at_ns)
+      if (observedAt >= currentStamp) {
+        reachedCurrent = true
+        continue
+      }
+      if (item.outcome === 'OBSERVED' && item.role === addressRole) previous = item
+    }
+    if (reachedCurrent || !history.next_cursor) break
+    history = await getV2CollectionHistory(scope, {
+      afterObservedAtNs: history.next_cursor.observed_at_ns, afterTaskId: history.next_cursor.task_id, limit: 100, signal,
+    })
+  }
   if (!previous) return undefined
   const row: PersistedTaskRow = {
     task_id: previous.task_id, session_id: previous.session_id, operation: 'SWITCH_PORT_INVENTORY',
