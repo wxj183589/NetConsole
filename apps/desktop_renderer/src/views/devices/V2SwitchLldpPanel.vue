@@ -261,6 +261,7 @@ async function readPreviousPortInventory(current: SwitchPortInventoryPage, signa
   if (!previous) return undefined
   const row: PersistedTaskRow = {
     task_id: previous.task_id, session_id: previous.session_id, operation: 'SWITCH_PORT_INVENTORY',
+    source_id: previous.source_id, generation_id: previous.generation_id,
     state: 'COMPLETED', device_id: previous.device_id, address_id: previous.address_id, role: previous.role,
     device_name: null, current_address: null, admitted_at_ns: null, completed_at_ns: previous.observed_at_ns,
     outcome: previous.outcome, fact_count: previous.fact_count, raw_receipt_sha256: previous.raw_receipt_sha256,

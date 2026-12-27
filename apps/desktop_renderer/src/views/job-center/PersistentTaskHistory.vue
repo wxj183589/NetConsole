@@ -214,7 +214,7 @@ onDeactivated(leave)
     <table v-if="rows.length" class="history-table">
       <thead><tr><th>采集业务</th><th>设备 / 地址</th><th>持久状态</th><th>提交结果</th><th>接纳时间</th><th>完成时间</th><th v-if="!copyReadonly">原始证据</th></tr></thead>
       <tbody><tr v-for="row in rows" :key="String(row.session_id)">
-        <td>{{taskHistoryOperations[row.operation]}}</td>
+        <td>{{taskHistoryOperations[row.operation]}}<small>Task {{row.task_id}} · Session {{row.session_id}} · Source {{row.source_id ?? '—'}} · Generation {{row.generation_id ?? '—'}}</small></td>
         <td><RouterLink v-if="row.device_name && row.device_id!==null" :to="scopedDeviceArchiveRoute(siteId,row.device_id)">{{row.device_name}}</RouterLink><template v-else>{{row.device_name || (row.device_id === null ? '局点' : '无当前设备登记')}}</template><span v-if="row.current_address"> · 当前登记地址 {{row.current_address}}</span>
           <span v-if="row.role"> · 采集时{{row.role==='BACKUP'?'备用':'主用'}}</span>
           <div v-if="row.device_id!==null"><el-button data-testid="v2-task-history-filter-device" :disabled="loading" @click="selectTarget(row,false)">仅此设备</el-button><el-button v-if="row.address_id!==null&&row.role!==null" data-testid="v2-task-history-filter-address" :disabled="loading" @click="selectTarget(row,true)">仅此管理地址</el-button></div></td>

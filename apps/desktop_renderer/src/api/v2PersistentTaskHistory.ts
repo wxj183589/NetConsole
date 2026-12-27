@@ -19,6 +19,7 @@ type Operation = keyof typeof taskHistoryOperations
 type State = keyof typeof taskHistoryStates
 export interface PersistedTaskRow {
   session_id: IntegerWireId; task_id: IntegerWireId; operation: Operation; state: State
+  source_id: IntegerWireId | null; generation_id: IntegerWireId | null
   device_id: IntegerWireId | null; address_id: IntegerWireId | null; role: 'PRIMARY' | 'BACKUP' | null
   device_name: string | null; current_address: string | null
   admitted_at_ns: IntegerWireId | null; completed_at_ns: IntegerWireId | null
@@ -72,6 +73,8 @@ export async function readPersistedTaskHistory(scope: {siteId: string; launchId:
       || row.device_id !== null && !integerQuickPingIdText(row.device_id)
       || row.address_id !== null && !integerQuickPingIdText(row.address_id)
       || row.role !== null && !['PRIMARY','BACKUP'].includes(row.role)
+      || row.operation === 'SYSLOG' && (row.source_id !== null || row.generation_id !== null)
+      || row.operation !== 'SYSLOG' && (!integerQuickPingIdText(row.source_id) || !integerQuickPingIdText(row.generation_id))
       || row.admitted_at_ns !== null && !integerQuickPingIdText(row.admitted_at_ns)
       || row.completed_at_ns !== null && !integerQuickPingIdText(row.completed_at_ns)
       || row.fact_count !== null && (!Number.isSafeInteger(row.fact_count) || row.fact_count < 0))

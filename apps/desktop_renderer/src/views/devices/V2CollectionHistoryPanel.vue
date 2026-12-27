@@ -481,6 +481,7 @@ function persistedSwitchRow(item: V2CollectionHistoryItem): PersistedTaskRow {
       || item.outcome !== 'OBSERVED' || !item.raw_receipt_sha256) throw new Error('交换机历史任务未核实')
   return {
     task_id: item.task_id, session_id: item.session_id, operation: item.operation, state: 'COMPLETED',
+    source_id: item.source_id, generation_id: item.generation_id,
     device_id: item.device_id, address_id: item.address_id, role: item.role, device_name: null, current_address: null,
     admitted_at_ns: null, completed_at_ns: item.observed_at_ns, outcome: 'OBSERVED', fact_count: item.fact_count,
     raw_receipt_sha256: item.raw_receipt_sha256, quick_ping_fact_evidence: null, first_probe_received_at: null, last_probe_received_at: null,
