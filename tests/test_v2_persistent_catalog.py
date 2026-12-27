@@ -596,6 +596,93 @@ def test_catalog_close_requires_positive_syslog_drain(enrolled, raise_on_stop):
 
 
 
+def test_fixed_syslog_collection_history_uses_lookahead_for_pagination(enrolled, monkeypatch):
+    from netconsole.repositories.v2_persistent_collection_tasks import CollectionAdmission, CollectionHistoryItem
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.backend import v2_product_runtime_syslog_history as runtime_history
+    from netconsole.backend import v2_persistent_catalog as backend_catalog
+
+    _, issue = enrolled
+    enrollment = replace(issue(), approved_root_volume_id=f"{_VOLUME:016x}",
+                         approved_root_file_id=_ROOT_ID, approved_snapshot_sha256="d" * 64)
+    live = catalog.TrustedLiveStaticCatalogEnrollment(enrollment, "c" * 32)
+    rows = tuple(CollectionHistoryItem(
+        task_id=task_id, session_id=task_id, site_id=_SITE, operation="SYSLOG", source_id=None,
+        generation_id=None, device_id=None, address_id=None, role=None, observed_at_ns=task_id * 100,
+        outcome="OBSERVED", fact_count=1, raw_receipt_sha256="a" * 64,
+        raw_file_id="b" * 32, receipt_file_id="c" * 32, raw_locator=f"syslog/{task_id}.raw",
+    ) for task_id in (1, 2, 3))
+    admissions = {row.task_id: CollectionAdmission(_SITE, row.task_id, row.session_id, "SYSLOG", None, None, None, None, None)
+                  for row in rows}
+
+    class FakeSyslogApplication:
+        state = "STOPPED"
+        address = tcp_address = udp_address = None
+        saved_listener = SyslogListenerConfig()
+        saved_revision = syslog_listener_revision(_SITE, saved_listener)
+        shutdown_resources_released = True
+
+        def readback(self):
+            return ()
+
+        def stop(self):
+            return True
+
+        def reopen(self):
+            return None
+
+        def loss_snapshot(self):
+            return {}
+
+        def desktop_stop_status(self):
+            return {}
+
+        def request_shutdown(self):
+            return True
+
+        def closed_collection_entries(self, *, task_id=None, after=0, before=None, limit=100, after_task_id=None):
+            selected = [row for row in rows if row.observed_at_ns >= after and (before is None or row.observed_at_ns < before)]
+            if task_id is not None:
+                selected = [row for row in selected if row.task_id == task_id]
+            if after_task_id is not None:
+                selected = [row for row in selected if (row.observed_at_ns, row.task_id) > (after, after_task_id)]
+            return "d" * 32, tuple((row.observed_at_ns, admissions[row.task_id], row) for row in selected[:limit])
+
+    class FakeSyslogFactory:
+        live_static_enrollment = live
+
+        def matches(self, _enrollment, _launch_id):
+            return True
+
+        def __call__(self):
+            return FakeSyslogApplication()
+
+    @contextmanager
+    def static_scope(scope, **_kwargs):
+        yield _ReadOnlySite(scope.catalog.root, _SITE, Event(), domains=("static",))
+
+    monkeypatch.setattr(backend_catalog, "ProductSyslogFactory", FakeSyslogFactory)
+    monkeypatch.setattr(backend_catalog, "IntegerSyslogDesktopRuntime", FakeSyslogApplication)
+    monkeypatch.setattr(backend_catalog, "open_pinned_live_static_catalog_scope", static_scope)
+    monkeypatch.setattr(runtime_history, "read_fixed_syslog_collection_evidence",
+                        lambda _factory, **values: SimpleNamespace(item=values["retained"]))
+    params = {"site_id": str(_SITE), "requested_launch_id": _LAUNCH, "operation": "SYSLOG",
+              "after_observed_at_ns": "0", "limit": 2}
+    with _open(enrollment, syslog_application_factory=FakeSyslogFactory(), live_static_enrollment=live) as app, TestClient(app) as client:
+        status = client.get("/api/v2/integer/syslog/status",
+                            params={"site_id": str(_SITE), "launch_id": _LAUNCH}, headers=_HEADERS)
+        assert status.status_code == 200, status.text
+        first = client.get("/api/v2/integer/collection-history", params=params, headers=_HEADERS)
+        assert first.status_code == 200, first.text
+        assert [row["task_id"] for row in first.json()["items"]] == [1, 2]
+        assert first.json()["next_cursor"] == {"observed_at_ns": "200", "task_id": 2}
+        second = client.get("/api/v2/integer/collection-history",
+                            params=params | {"after_observed_at_ns": "200", "after_task_id": "2"}, headers=_HEADERS)
+        assert second.status_code == 200, second.text
+        assert [row["task_id"] for row in second.json()["items"]] == [3]
+        assert second.json()["next_cursor"] is None
+
+
 def test_syslog_host_factory_rejects_unapproved_input():
     from netconsole.backend.v2_persistent_syslog_control import TrustedSyslogApplicationFactory
 
