@@ -14,6 +14,15 @@
 - [本地验证与 Gate](./SELF_HOSTED_CI.md)：GitHub Actions 退役后的本地主机/副机验证边界。
 - [Codex Skills](./CODEX_SKILLS.md)：项目 Skill 路由和维护规则。
 
+## V1 接管与退役准备
+
+以下是随 V2 P0 持续更新的正式接管资料，不是一次性审计报告或临时计划。
+
+- [V1/V2 功能接管矩阵](./V1-V2-Feature-Mapping.md)
+- [V2 接管缺口与任务](./V2-Takeover-Gaps.md)
+- [V1 数据保全计划](./V1-Data-Preservation-Plan.md)
+- [V1 退役路线图](./V1-Retirement-Roadmap.md)
+
 ## SQL 读取优化记录
 
 - 第一阶段：[SQL 查询审计](./SQL_QUERY_AUDIT_20261117.md)、[共享读取优化报告](./SQL_QUERY_OPTIMIZATION_REPORT_20261117.md)、[定向验证](./SQL_QUERY_VALIDATION_20261117.md)。

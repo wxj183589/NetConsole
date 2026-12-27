@@ -4,7 +4,7 @@
 
 - 盘点日期：2026-12-28。
 - V2 正式仓库：D:/study/NetConsole-Workspace/NetConsole。
-- V2 正式主线：nc-v2，当前盘点基线为 804273a81b4b367130b2131b3ddb7f9e22c98e1c。
+- V2 正式主线：nc-v2，当前盘点基线为 63426c1abf63e9602e437c560928a3ce808b69f4。
 - V1 参考来源：同一仓库冻结的 github/main，版本文件记录为 v1.5.30。
 - V2 开发数据根：D:/NetConsoleData-dev-v2。
 - V1 开发数据根：D:/NetConsoleData-dev。
@@ -30,25 +30,26 @@ V1 代码、数据库和数据根仅作为只读参考。状态来自当前源�
 | --- | --- | --- | --- | --- | --- |
 | Static 基础资料、组织和设备身份 | B | D | src/netconsole/core/v2_integer_identity.py；src/netconsole/services/device_management_web_service.py；apps/desktop_renderer/src/views/devices/ | tests/test_v2_static_catalog_native_roundtrip.py；tests/test_device_management_web_api.py | 真实数据升级、Windows GUI 和现场操作 |
 | AC 管理 | B | C | src/netconsole/services/ac_*；apps/desktop_renderer/src/views/devices/ | tests/test_ac_*；tests/test_ac_application_job_contract.py | 真实 AC、主备地址和持续采集 |
-| FIT-AP 资源与历史证据 | B | C | src/netconsole/services/fit_ap_*；apps/desktop_renderer/src/api/v2FitAp*；V2FitApOpticalPanel.vue | tests/test_fit_ap_*；tests/test_v2_product_trackside_optical_parent_contract.py | 真实设备接入、跨批次历史和现场光衰 |
-| 轨旁 AP | B | F | src/netconsole/services/trackside_ap_*；src/netconsole/core/sources/rail_transit/ | tests/test_v2_trackside_*；tests/test_v2_product_trackside_optical_parent_route.py | 站点边界、设备身份冲突和真实全站操作 |
+| FIT-AP 资源与历史证据 | C | C | src/netconsole/services/fit_ap_*；src/netconsole/application/rail_transit/v2_persistent_fit_ap_resources.py；apps/desktop_renderer/src/api/v2FitAp*；V2FitApOpticalPanel.vue | tests/test_fit_ap_*；tests/test_v2_product_trackside_optical_parent_contract.py | V1 例行刷新 `display wlan ap all connection-record` 的状态/IP/时间事实未进入 V2 Raw/Current/History/导出；另有真实设备接入、跨批次历史和现场光衰验收 |
+| 轨旁 AP | B | F | src/netconsole/services/trackside_ap_*；src/netconsole/core/sources/rail_transit/；src/netconsole/core/v2_persistent_trackside_ap.py | tests/test_v2_trackside_*；tests/test_v2_product_trackside_optical_parent_route.py | V1 的交换机/接口/AP/MAC 全局文本筛选和光衰异常筛选尚未进入 V2 查询/导出；站点边界、设备身份冲突和真实全站操作仍待验收 |
 | 交换机和端口 Current | B | F | src/netconsole/services/v2_switch*；src/netconsole/core/v2_switch_port_snapshot.py | tests/test_v2_switch_lldp_product.py；tests/test_v2_product_runtime_switch_ports.py | 现场采集、长期历史分页和异常恢复 |
 | LLDP 关联 | B | F | src/netconsole/services/switch_lldp_v2.py；V2SwitchLldpPanel.vue | tests/test_v2_trackside_native_lldp_association.py | 多源身份冲突、真实拓扑和长历史性能 |
 | MESH | B | E | src/netconsole/services/mesh_*；src/netconsole/services/mr_mesh_identity_shadow.py | tests/test_ac_mesh_link_*；tests/test_vehicle_mr_* | 真实原始日志、离线回放和现场数据规模 |
 | MR 在线与离线分析 | B | E | src/netconsole/services/online_mr_*；src/netconsole/services/vehicle_mr_*；src/netconsole/storage/mr_db.py | tests/test_vehicle_mr_*；tests/test_d31_online_mr_late_raw.py；tests/test_d33_online_mr_main_link_time.py | 大文件流式、原始证据保全和真实车辆数据 |
 | Syslog | B | B | src/netconsole/services/v2_syslog_history_replay.py；src/netconsole/storage/v2_syslog* | tests/test_v2_syslog_*；tests/test_v2_product_syslog_* | 真实 UDP、重启恢复、长期写入和 Windows |
 | Quick Ping | B | B | src/netconsole/storage/v2_integer_quick_ping.py；apps/desktop_renderer/src/api/v2IntegerUnattended.ts | tests/test_v2_quick_ping_product.py；tests/test_v2_product_quick_ping_* | 多 IP、持续任务和真实网络质量 |
-| Heartbeat | B | B | src/netconsole/storage/v2_integer_heartbeat_test.py；V2IntegerHeartbeatView.vue | tests/test_ground_heartbeat_phase2_history.py；tests/test_v2_product_runtime_heartbeat.py | 长期运行、重启恢复和真实现场数据 |
+| Heartbeat | C | B | src/netconsole/storage/v2_integer_heartbeat_test.py；V2IntegerHeartbeatView.vue；apps/desktop_renderer/src/views/rail-transit/HeartbeatPage.vue | tests/test_ground_heartbeat_phase2_history.py；tests/test_v2_product_runtime_heartbeat.py；HeartbeatPage.test.ts | V2 已有单地址有限探测的 Task/Raw/Facts/History；V1 多车/CT-CW 持续 Current 看板和进程重启后的周期计划恢复尚未接管；真实现场数据待验证 |
 | Timeline / 统一时间轴 | C | E | src/netconsole/core/v2_history_index_scope.py；History、MR 和 MESH 服务 | tests/test_v2_vehicle_history_location.py 及相关 History 测试 | 多源事件、AP 接入区间、车辆和异常的统一回放 |
 | 设备诊断 | B | D | src/netconsole/services/diagnostic_download_service.py；V2DeviceDiagnosticPanel.vue | tests/test_diagnostic_*；tests/test_v2_runtime_diagnostics.py | Windows 真实设备、诊断文件和凭据边界 |
-| 软件版本 | B | D | src/netconsole/services/device_upgrade_lab.py；V2DeviceSoftwareVersionHistory.vue | tests/test_device_upgrade_lab.py；Renderer 组件测试 | 现场版本读取、升级保护和真实设备 |
-| 车辆管理 | C | E | src/netconsole/services/vehicle_*；apps/desktop_renderer/src/api/onlineMr.ts | tests/test_vehicle_mr_* | 车辆基础资料、整数身份和正式管理入口 |
-| 车辆通信质量 | C | E | src/netconsole/services/mesh_quality_analysis.py；vehicle_mr_offline_excel_report.py | tests/test_vehicle_mr_reconciliation.py | 统计口径、AP 区间、证据追溯和现场验收 |
-| 无人值守 | B | A | src/netconsole/core/v2_collection_scheduler.py；src/netconsole/core/v2_unattended_plan_contract.py | tests/test_ground_* | 全来源统一接管、72 小时长稳和 Windows 实机 |
+| 软件版本 | C | D | src/netconsole/services/device_upgrade_lab.py；V2DeviceSoftwareVersionHistory.vue；apps/desktop_renderer/src/views/devices/DeviceManagementInventory.vue | tests/test_device_upgrade_lab.py；Renderer 组件测试 | V2 Product 正式诊断范围目前限 switch/ac，V1 支持的 mobile_router/MR 软件版本链路未进入正式入口；现场读取和升级保护仍需验证 |
+| 车辆管理与 CT/TC 在线状态 | C | E | V1 `VehicleMrOnlineQueryService` / `VehicleMrOnlineStore`；V2 Static vehicle assignments；apps/desktop_renderer/src/api/onlineMr.ts | tests/test_vehicle_mr_* | V1 基于 train_id 的 MR current/events 与 V2 整数 vehicle/device/address/effective-interval assignment 尚未形成正式 Product read model；不按车号/名称猜测身份 |
+| 车辆通信历史与质量回放 | C | E | src/netconsole/services/mesh_quality_analysis.py；vehicle_mr_offline_excel_report.py；V2 Native Quick Ping/Heartbeat facts | tests/test_vehicle_mr_reconciliation.py；tests/test_v2_product_runtime_heartbeat.py；tests/test_v2_product_quick_ping* | V2 native probe facts 暂无车辆/区间映射消费者；MR/MESH link observations 不等同通信探测事实；缺失/重叠 assignment 需显式保留歧义与 Raw/Task 追溯 |
+| 无人值守 | B | A | src/netconsole/core/v2_collection_scheduler.py；src/netconsole/core/v2_unattended_plan_contract.py；src/netconsole/core/v2_product_mesh_cycle.py | tests/test_ground_* | MR_MESH_LINK 现有 ProductMeshCycleGroup 有独立周期 owner，但尚未接入统一无人值守 start/status/stop 正式调用链；全来源接管、72 小时长稳和 Windows 实机仍待完成 |
+| 设备配置下发与保存 | C | D | apps/desktop_renderer/src/views/config-collection/ConfigCollectionEntry.vue；apps/desktop_renderer/src/views/config-collection/ConfigCollectionNativeWorkspace.vue；src/netconsole/backend/api/config_collection_router.py | V2 Product 配置快照定向测试 | V1 fallback 的 `save force` 预览/确认 API 仍存在，但未进入 V2 Product 原生任务调用链；设备角色适配范围待进一步核实 |
 | History / Raw | B | B | src/netconsole/services/history_store.py；src/netconsole/services/raw_capture.py；history_export_service.py | tests/test_v2_product_tasks_history_exact.py；tests/test_audit_raw_registry_reconciliation.py | 全业务消费者一致性、历史导出和大规模性能 |
 | Excel 导入导出 | B | D/E | src/netconsole/services/device_import_export.py；src/netconsole/services/excel_stream_exporter.py；docs/export/ | tests/test_device_import_export.py；tests/test_export_process_framework.py | 真实文件、取消行为、权限和报告格式 |
 | 报表与数据库维护工具 | B | E/D | src/netconsole/services/*report*；scripts/storage/；docs/export/ | tests/test_export_*；tests/storage/* | 正式 Electron 入口、追溯和大数据量验收 |
-| V1 原始日志、数据库和现场工具 | G | RC | D:/NetConsoleData、D:/NetConsoleData-dev 及 github/main | 数据根清单、版本和运行模式已核实 | 只读清单、校验和、恢复演练和归档介质 |
+| V1 原始日志、数据库和现场工具 | G | RC | 冻结 github/main；D:/NetConsoleData-dev 及 D:/NetConsoleData-dev-v2 仅有受限元数据证据 | V1 稳定代码版本已核实；生产数据根未访问 | MR 原始日志、Syslog、MESH、Heartbeat、Timeline、数据库及工具实物清单、校验和与恢复演练均未验证 |
 
 ## 当前判断
 

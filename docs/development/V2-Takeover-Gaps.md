@@ -2,7 +2,7 @@
 
 ## 使用范围
 
-本清单基于 nc-v2@804273a81b4b367130b2131b3ddb7f9e22c98e1c、冻结 github/main@3c4c23fd2、当前源码和已核实数据根建立。它记录阻碍 V1 退役的真实产品缺口与未验证边界，不把分支治理、提交数量或单元测试数量当作业务完成度。
+本清单基于 nc-v2@63426c1abf63e9602e437c560928a3ce808b69f4、冻结 github/main@3c4c23fd2681a2058f00d69318fce51364ea2234、当前源码和已核实数据根建立。它记录阻碍 V1 退役的真实产品缺口与未验证边界，不把分支治理、提交数量或单元测试数量当作业务完成度。
 
 ## P0 缺口
 
@@ -18,6 +18,13 @@
 | P0-08 | Electron 正式入口覆盖成熟业务 | D/E/F | apps/desktop_electron；apps/desktop_renderer/src/views | 设备、采集、任务、历史、诊断、导出、MR/MESH 通过正式 Electron 入口可用 | PARTIAL |
 | P0-09 | Windows 实机与安装升级 | RC/D | apps/desktop_electron；scripts/packaging | Portable、NSIS、首次安装、升级、卸载和用户数据保护完成验证 | NOT VERIFIED |
 | P0-10 | V1 历史数据受控读取和未来导入边界 | B/RC | scripts/storage/build_v1_v2_history_import_plan.py；tests/storage/test_build_v1_v2_history_import_plan.py | 来源身份、目标整数身份和可重复导入计划可审查，当前不执行批量导入 | PARTIAL |
+| P0-11 | MR/MESH 与保存计划纳入统一无人值守生命周期 | A | src/netconsole/backend/v2_product_mesh_cycle.py；src/netconsole/core/v2_persistent_unattended.py；src/netconsole/core/v2_persistent_catalog.py；apps/desktop_renderer/src/views/rail-transit/GroundNativeStartPlan.vue | 复用既有 ProductMeshCycleGroup，使 MR_MESH_LINK 可由统一 Ground 计划 start/stop 调度；静态计划保存/回读、进程重启恢复和已存在计划兼容不可静默丢项；保留 Task/status 消费并验证 Raw/Facts/History 终态；Consumer Audit 已完成，A 正在实现跨消费者垂直切片 | OPEN |
+| P0-12 | V1 配置 `save force` 设备写入能力进入 V2 Product | D | apps/desktop_renderer/src/views/config-collection/ConfigCollectionEntry.vue；apps/desktop_renderer/src/views/config-collection/ConfigCollectionView.vue；apps/desktop_renderer/src/views/config-collection/ConfigCollectionNativeWorkspace.vue；apps/desktop_renderer/src/api/configCollection.ts；src/netconsole/backend/api/config_collection_router.py | V1 fallback 的预览/确认 API 仍存在；V2 Product 原生入口目前只有配置快照读/采集/对比/历史/导出/删除，没有对应设备写入 Task 调用链；确认角色范围及写入保护后再接入 | OPEN |
+| P0-13 | MR 设备软件版本诊断入口接管 | D | V1 `models/device_detail.py`；apps/desktop_renderer/src/views/devices/DeviceManagementInventory.vue；src/netconsole/services/device_upgrade_lab.py | 确认 V1 mobile_router 版本读取语义，在 V2 正式设备身份、Task/History 和诊断入口完成兼容；V2 当前 Product 诊断查询限定 switch/ac | OPEN，D 路续接审计/实现 |
+| P0-14 | 轨旁 AP 全局文本检索 | F | V1 `TracksideApBusinessView.vue`；src/netconsole/core/v2_persistent_trackside_ap.py；apps/desktop_renderer/src/views/rail-transit/TracksideApBusinessView.vue | V2 原生查询与 Excel 导出使用同一文本筛选结果，按 AP/站点/交换机/接口/MAC 检索，并保留整数身份、站点边界；F081 已派发 | OPEN，F081 实现中 |
+| P0-16 | FIT-AP connection-record 事实接管 | C | V1 `services/h3c_ac_collect_service.py`；src/netconsole/application/rail_transit/v2_persistent_fit_ap_resources.py；apps/desktop_renderer/src/views/ac-management/AcManagementView.vue | V2 原生 refresh 采集 V1 支持的 `display wlan ap all connection-record`，保留 Raw 与 verified Current/History，并由正式 AC/FIT-AP 入口展示/导出；Consumer Audit 已完成，C071 实现中 | OPEN，C071 实现中 |
+| P0-17 | 轨旁 AP 业务光衰异常筛选语义接管 | F | V1 `TracksideApBusinessView.vue`；src/netconsole/core/v2_persistent_trackside_ap.py | 核实并接管 V1 `is_current_optical_abnormal_row` 的设备适用性、链路/采集失败、模块/无光排除及阈值语义；V2 目前仅有观测状态，不能把 observed 直接当 abnormal | OPEN |
+| P0-18 | V1 CT/TC 车辆 MR current/events 与 V2 Native 历史身份接管 | E | V1 `VehicleMrOnlineQueryService` / `VehicleMrOnlineStore`；V2 Static vehicle_device_address_assignments；V2 Native Quick Ping/Heartbeat Facts、MR/MESH observations | 在 Product Catalog 建立有界 History read model，按精确整数 vehicle/device/address/role/effective interval 关联可对应的 Native facts；缺失/重叠归属明确呈现并保留 Task/Raw 追溯；不复用旧 GroundProbeFacts 报表或按车号猜测；E078 Consumer Audit 完成，read-model contract / ambiguity policy 尚未实现 | OPEN |
 
 ## P1 验收缺口
 
