@@ -1521,9 +1521,14 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
             sid, tid, source, generation, persisted, ct, op, cs, cg, device, address, role, admitted, completed, outcome, facts, receipt, raw_file, receipt_file, locator, error_code, qi, qd, qa, qr = row
             if ct is None and qi is None:
                 continue
-            if persisted not in states or (ct is not None and qi is not None):
+            if persisted not in states:
                 raise ValueError("invalid persisted task ownership")
             if qi is not None:
+                if ct is not None and (
+                    (ct, cs, cg, op, device, address, role)
+                    != (tid, source, generation, "QUICK_PING", qd, qa, qr)
+                ):
+                    raise ValueError("invalid persisted task ownership")
                 op, device, address, role = "QUICK_PING", qd, qa, qr
                 if source is None or generation is None:
                     raise ValueError("missing Quick Ping source identity")
