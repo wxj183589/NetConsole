@@ -9,7 +9,7 @@ import NcDataTable from '../../components/table/NcDataTable.vue'
 const binding={siteId:'41',launchId:'a'.repeat(32)}
 const snapshot=(runs:unknown[]=[])=>({model:'netconsole-v2-integer',schema_version:1,site_id:41,launch_id:binding.launchId,state:'OPEN',
   availability:'PARTIAL',terminal_for_launch:false,aggregate_start_available:false,coverage:'CURRENT_HOST_BOUND_ONLY',
-  owners:Object.fromEntries(['quick_ping','syslog','heartbeat','fit_ap_optical','switch_lldp','switch_port_inventory','ac_fit_ap_resources','mr_mesh_link','ac_mesh_link','config_snapshot'].map(name=>[name,
+  owners:Object.fromEntries(['quick_ping','syslog','heartbeat','fit_ap_optical','switch_lldp','switch_port_inventory','ac_fit_ap_resources','mr_mesh_link','ac_mesh_link','config_snapshot','device_diagnostic'].map(name=>[name,
     name==='mr_mesh_link'?{configured:true,state:'RUNNING',drain:'NOT_PROBED'}:{configured:false,state:'NOT_CONFIGURED',drain:'NOT_CONFIGURED'}])),
   quick_ping_task:{status:'NOT_BOUND',task:null},other_runs:runs})
 
