@@ -347,6 +347,18 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
             unauth_params=params|{"role":"BACKUP","address":"192.0.2.45",
                 **{key:str(current[key]) for key in ("source_id","generation_id","observed_at_ns","evidence")}}
             unauth_path=path+"/unauthenticated"
+            with closing(site._open("static",writable=True)) as db,db:
+                db.execute("UPDATE management_addresses SET role='PRIMARY' WHERE address_id=?",(backup,))
+            try:
+                migrated_role=client.get(path,params=params,headers=headers)
+                assert migrated_role.status_code==200,migrated_role.text
+                migrated_unauth=client.get(unauth_path,params=unauth_params|{"role":"PRIMARY"},headers=headers)
+                assert migrated_unauth.status_code==200,migrated_unauth.text
+                assert [row["ap_name"] for row in migrated_unauth.json()["items"]]==[
+                    "0011-2233-4466","0011-2233-4477"]
+            finally:
+                with closing(site._open("static",writable=True)) as db,db:
+                    db.execute("UPDATE management_addresses SET role='BACKUP' WHERE address_id=?",(backup,))
             assert client.get(unauth_path,params=unauth_params).status_code==401
             report=client.get(unauth_path,params={**unauth_params,"limit":1},headers=headers)
             assert report.status_code==200,report.text

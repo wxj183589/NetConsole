@@ -264,8 +264,9 @@ def _current_ac_history_item(site,current,*,role):
     if len(items)!=1:
         raise PermissionError("AC selected resource history is ambiguous")
     item=items[0]
-    if item.observed_at_ns!=observed_at_ns or (item.source_id,item.generation_id,item.role,item.outcome,item.fact_count)!=(
-        source_id,generation_id,role,"OBSERVED",len(current["items"])):
+    if item.observed_at_ns!=observed_at_ns or item.role not in ("PRIMARY", "BACKUP") or (
+        item.source_id,item.generation_id,item.outcome,item.fact_count)!=(
+        source_id,generation_id,"OBSERVED",len(current["items"])):
         raise PermissionError("AC selected resource indexed observation differs")
     return item
 
@@ -281,7 +282,7 @@ def _verified_native_current_ac_payload(site,root,held,current,item,*,role,addre
         raise PermissionError("AC selected resource native Raw locator differs")
     bound=_read_completed_raw_binding(site,operation=item.operation,locator=expected_locator,
         source_id=source_id,generation_id=generation_id,device_id=ac_id,address_id=address_id,
-        role=role,fact_count=item.fact_count,receipt_sha256=item.raw_receipt_sha256)
+        role=item.role,fact_count=item.fact_count,receipt_sha256=item.raw_receipt_sha256)
     if bound!=item:
         raise PermissionError("AC selected resource Tasks/History binding changed")
     domain=site.directory/"raw"/"ac_fit_ap_resources"
@@ -294,7 +295,7 @@ def _verified_native_current_ac_payload(site,root,held,current,item,*,role,addre
         raise PermissionError("AC selected resource original Raw identities changed")
     payload=root.api.read_snapshot(raw,root.api.snapshot_length(raw,_RAW_LIMIT))
     body=root.api.read_snapshot(receipt,root.api.snapshot_length(receipt,_RECEIPT_LIMIT))
-    capture=IntegerAcResourceCapture(site.site_id,source_id,generation_id,ac_id,address_id,role,address)
+    capture=IntegerAcResourceCapture(site.site_id,source_id,generation_id,ac_id,address_id,item.role,address)
     if (sha256(payload).hexdigest()!=evidence or sha256(body).hexdigest()!=item.raw_receipt_sha256
         or body!=_receipt(capture,item.session_id,payload,observed_at_ns) or not site.active()):
         raise PermissionError("AC selected resource original receipt differs")
