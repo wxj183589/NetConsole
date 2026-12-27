@@ -920,6 +920,12 @@ async function runNativeWholeGroup() {
         nativeBatchBusy.value = nativeCollectionBusy.value = false
         return
       }
+      if (error instanceof ApiRequestError && error.code === 'SWITCH_OPTICAL_SCOPE_INCOMPLETE') {
+        const switches = Array.isArray(error.details.switches) ? error.details.switches : []
+        nativeBatchNotice.value = '整站范围内有 ' + (switches.length || '部分') + ' 台交换机缺少唯一的所选管理地址，未创建采集任务。请核对 Static 中的交换机地址后重新预览。'
+        nativeBatchBusy.value = nativeCollectionBusy.value = false
+        return
+      }
       nativeBatchNotice.value = '启动结果未确认；请刷新父任务状态，不要再次提交。'
       nativeBatchBusy.value = nativeCollectionBusy.value = true
     }
