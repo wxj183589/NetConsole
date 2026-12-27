@@ -25,8 +25,9 @@ import { identity } from './deviceInventoryIdentity'
 import { downloadBackendResource, getRuntimeConfig, getPlatformAdapter } from '../../platform/runtime'
 import { exportDefinition } from '../../platform/exportActionRegistry'
 import { renameIntegerCatalogOrganization } from '../../api/v2OrganizationInventory'
+import { createIntegerCatalogOrganization, type IntegerOrganizationKind } from '../../api/v2OrganizationInventory'
 
-const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; organizationRenameEnabled?: boolean }>()
+const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; organizationRenameEnabled?: boolean; organizationCreateEnabled?: boolean }>()
 const inventory = useDeviceInventory(props)
 const consoleError = ref('')
 const consoleMenu: NcDataTableContextMenuItem<InventoryDevice>[] = [{
@@ -97,6 +98,16 @@ const organizationRenameName = ref('')
 const organizationRenameError = ref('')
 const organizationRenameBusy = ref(false)
 const organizationRenameTarget = computed(() => organizations.value.find(row => identity(row.org_id) === organizationRenameId.value))
+const organizationCreateOpen = ref(false)
+const organizationCreateName = ref('')
+const organizationCreateKind = ref<IntegerOrganizationKind>('station')
+const organizationCreateParent = ref('')
+const organizationCreateError = ref('')
+const organizationCreateBusy = ref(false)
+const organizationCreateKinds: Array<{ value: IntegerOrganizationKind; label: string }> = [
+  { value: 'station', label: '车站' }, { value: 'depot', label: '车辆段' },
+  { value: 'parking_yard', label: '停车场' }, { value: 'other', label: '其他' },
+]
 watch(organizationRenameId, id => {
   const target = organizations.value.find(row => identity(row.org_id) === id)
   organizationRenameName.value = target?.name ?? ''
@@ -107,6 +118,44 @@ function openOrganizationRename() {
   organizationRenameId.value = organizations.value.find(row => !row.retired)?.org_id.toString() ?? ''
   organizationRenameError.value = ''
   organizationRenameOpen.value = true
+}
+function openOrganizationCreate() {
+  if (props.organizationCreateEnabled !== true || busy.value || !organizations.value.length) return
+  organizationCreateName.value = ''
+  organizationCreateKind.value = 'station'
+  organizationCreateParent.value = identity(organizations.value.find(row => !row.retired)?.org_id) || ''
+  organizationCreateError.value = ''
+  organizationCreateOpen.value = true
+}
+async function saveOrganizationCreate() {
+  const name = organizationCreateName.value.trim()
+  const parent = organizations.value.find(row => identity(row.org_id) === organizationCreateParent.value)
+  if (props.organizationCreateEnabled !== true || organizationCreateBusy.value || busy.value || !name || !parent || parent.retired) return
+  const site = props.expectedSiteId, launchId = props.expectedLaunchId
+  organizationCreateBusy.value = true
+  organizationCreateError.value = ''
+  try {
+    const result = await createIntegerCatalogOrganization(site, { name, kind: organizationCreateKind.value, parent_id: identity(parent.org_id) })
+    if (props.expectedSiteId !== site || props.expectedLaunchId !== launchId
+        || identity(result.site_id) !== site || result.launch_id !== launchId || !result.org_id) {
+      throw new Error('组织创建回执与当前局点不匹配')
+    }
+    await loadOrganizations()
+    if (props.expectedSiteId !== site || props.expectedLaunchId !== launchId) return
+    const readback = organizations.value.find(row => identity(row.org_id) === identity(result.org_id))
+    if (!readback || readback.name !== name || readback.kind !== organizationCreateKind.value
+        || identity(readback.parent_org_id) !== identity(parent.org_id)) {
+      throw new Error('新组织读回与创建目标不一致，请刷新后核对')
+    }
+    organizationCreateOpen.value = false
+    organizationCreateName.value = ''
+    organizationCreateParent.value = ''
+    await refresh()
+  } catch (cause) {
+    if (props.expectedSiteId === site && props.expectedLaunchId === launchId) {
+      organizationCreateError.value = cause instanceof Error ? cause.message : '组织创建未确认'
+    }
+  } finally { organizationCreateBusy.value = false }
 }
 async function saveOrganizationRename() {
   const target = organizationRenameTarget.value
@@ -485,6 +534,7 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
             <el-button :icon="Refresh" :loading="loading" @click="refresh">刷新</el-button>
             <el-button data-testid="inventory-batch-import" :disabled="!batchCreateAllowed||busy" @click="importOpen=true">导入</el-button>
             <el-button v-if="organizationRenameEnabled" data-testid="inventory-organization-manage" :disabled="busy||loading||!organizations.length" @click="openOrganizationRename">{{ t('devices.inventory.organization_manage', '管理组织名称') }}</el-button>
+            <el-button v-if="organizationCreateEnabled" data-testid="inventory-organization-create" :disabled="busy||loading||!organizations.length" @click="openOrganizationCreate">{{ t('devices.inventory.organization_create', '新建组织') }}</el-button>
             <el-button :loading="exportBusy" :disabled="exportBusy || busy || loading || !loaded || !!error || !rows.length"
               :title="t('devices.inventory.csv_help', '导出当前筛选范围的只读档案，包含全部管理地址。不是四列 Excel 导入模板，也不是完整备份。')"
               @click="exportInventory()">{{ t('devices.inventory.csv_export', '导出 CSV') }}</el-button>
@@ -638,6 +688,15 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
         <el-button :disabled="organizationRenameBusy" @click="organizationRenameOpen=false">取消</el-button>
         <el-button data-testid="organization-rename-save" type="primary" :loading="organizationRenameBusy" :disabled="organizationRenameBusy||!organizationRenameName.trim()||!organizationRenameId" @click="saveOrganizationRename">{{ t('devices.inventory.organization_save_name', '保存名称') }}</el-button>
       </template>
+    </el-dialog>
+    <el-dialog v-model="organizationCreateOpen" :title="t('devices.inventory.organization_create', '新建组织')" width="min(560px, 92vw)" :close-on-click-modal="!organizationCreateBusy" :close-on-press-escape="!organizationCreateBusy">
+      <el-form label-width="90px" :disabled="organizationCreateBusy">
+        <el-form-item :label="t('devices.inventory.organization_name', '名称')"><el-input v-model="organizationCreateName" data-testid="organization-create-name" maxlength="255" /></el-form-item>
+        <el-form-item label="类型"><el-select v-model="organizationCreateKind" data-testid="organization-create-kind"><el-option v-for="item in organizationCreateKinds" :key="item.value" :label="item.label" :value="item.value" /></el-select></el-form-item>
+        <el-form-item label="上级组织"><el-select v-model="organizationCreateParent" data-testid="organization-create-parent" placeholder="选择上级组织"><el-option v-for="organization in organizations" :key="identity(organization.org_id)" :value="identity(organization.org_id)" :label="organization.name + ' · ' + organization.kind" :disabled="organization.retired" /></el-select></el-form-item>
+      </el-form>
+      <el-alert v-if="organizationCreateError" :title="organizationCreateError" type="error" :closable="false" />
+      <template #footer><el-button :disabled="organizationCreateBusy" @click="organizationCreateOpen=false">取消</el-button><el-button data-testid="organization-create-save" type="primary" :loading="organizationCreateBusy" :disabled="organizationCreateBusy||!organizationCreateName.trim()||!organizationCreateParent" @click="saveOrganizationCreate">保存</el-button></template>
     </el-dialog>
     <el-dialog v-model="visible" :title="mode === 'create' ? '新建设备' : '编辑设备'"
       width="min(1120px, 96vw)" top="4vh" :close-on-click-modal="!busy" :close-on-press-escape="!busy" :show-close="!busy">

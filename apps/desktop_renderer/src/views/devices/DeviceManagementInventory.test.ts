@@ -8,7 +8,7 @@ import { organizationTree } from './useDeviceInventory'
 import { routerKey } from 'vue-router'
 import { ApiRequestError } from '../../api/client'
 
-const m = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), organizations: vi.fn(), renameOrganization: vi.fn(),
+const m = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), organizations: vi.fn(), renameOrganization: vi.fn(), createOrganization: vi.fn(),
   download: vi.fn(), lldp: vi.fn(), lldpStatus: vi.fn(), lldpCollect: vi.fn(), optical: vi.fn(), history: vi.fn(), rawEvidence: vi.fn(), nativeCollect: vi.fn(), configureSsh: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(),moveBatch:vi.fn(),retireSelection:vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: m.lldp, getSwitchLldpCollectionStatus: m.lldpStatus, collectSwitchLldp: m.lldpCollect }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: m.optical }))
@@ -21,7 +21,7 @@ vi.mock('../../api/v2IntegerCatalog', () => ({
   listIntegerCatalogOrganizations: m.organizations, getIntegerRuntimeReady: m.ready,
   createIntegerCatalogDevice: m.create, updateIntegerCatalogDevice: m.update, retireIntegerCatalogDevice: m.retire,
 }))
-vi.mock('../../api/v2OrganizationInventory', () => ({ renameIntegerCatalogOrganization: m.renameOrganization }))
+vi.mock('../../api/v2OrganizationInventory', () => ({ renameIntegerCatalogOrganization: m.renameOrganization, createIntegerCatalogOrganization: m.createOrganization }))
 vi.mock('../../platform/runtime', () => ({ downloadBackendResource: m.download, getRuntimeConfig: m.runtime, resolveApiUrl: (path: string) => path, getPlatformAdapter: () => ({ requestV2NativeCollection: m.nativeCollect, configureV2Ssh: m.configureSsh }) }))
 vi.mock('../../components/feedback/useConfirm', () => ({ useConfirm: () => ({ confirm: m.confirm }) }))
 vi.mock('element-plus', async importOriginal => ({
@@ -40,8 +40,8 @@ const page = (items = [device], cursor: string | null = highId) => ({
 const orgPage = { site_id: 8, launch_id: launch, has_more: false, next_cursor: null,
   items: [{ org_id: 1, parent_org_id: null, kind: 'line', name: 'Line' }, { org_id: 2, parent_org_id: 1, kind: 'station', name: 'Station' }] }
 
-function open(copyMenu = false, organizationRenameEnabled = false) {
-  return mount(DeviceManagementInventory, { props: { ...params, organizationRenameEnabled }, global: {
+function open(copyMenu = false, organizationRenameEnabled = false, organizationCreateEnabled = false) {
+  return mount(DeviceManagementInventory, { props: { ...params, organizationRenameEnabled, organizationCreateEnabled }, global: {
     provide: { [routerKey]: { push: m.routePush } },
     directives: { loading: () => undefined },
     stubs: {
@@ -79,7 +79,7 @@ describe('mature persistent inventory', () => {
     m.rawEvidence.mockReset()
     m.ready.mockReset().mockResolvedValue({ model:'netconsole-v2-integer', schema_version:1, site_id:8, launch_id:launch,
       status:'ready', profile:'persistent-readonly', write_enabled:false })
-    m.create.mockReset(); m.update.mockReset(); m.retire.mockReset(); m.renameOrganization.mockReset(); m.routePush.mockReset().mockResolvedValue(undefined)
+    m.create.mockReset(); m.update.mockReset(); m.retire.mockReset(); m.renameOrganization.mockReset(); m.createOrganization.mockReset(); m.routePush.mockReset().mockResolvedValue(undefined)
     m.confirm.mockReset().mockResolvedValue(true); m.success.mockReset(); m.warning.mockReset()
     m.list.mockReset().mockResolvedValue(page())
     m.download.mockReset().mockResolvedValue({ status: 'saved' })
@@ -150,6 +150,21 @@ describe('mature persistent inventory', () => {
     })
     expect(m.organizations).toHaveBeenCalledTimes(2)
     expect(wrapper.find('[data-testid="organization-rename-save"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+  it('creates a native organization under an exact parent and verifies persistent readback', async () => {
+    const created = { ...orgPage, items: [...orgPage.items, { org_id: 3, parent_org_id: 1, kind: 'station', name: 'New Station' }] }
+    m.createOrganization.mockResolvedValue({ site_id: 8, launch_id: launch, org_id: 3 })
+    m.organizations.mockResolvedValueOnce(orgPage).mockResolvedValueOnce(created)
+    const wrapper = open(false, false, true)
+    await flushPromises()
+    await clickText(wrapper, '新建组织')
+    await wrapper.get('[data-testid="organization-create-name"]').setValue('New Station')
+    await wrapper.get('[data-testid="organization-create-save"]').trigger('click')
+    await flushPromises()
+    expect(m.createOrganization).toHaveBeenCalledExactlyOnceWith('8', { name: 'New Station', kind: 'station', parent_id: '1' })
+    expect(m.organizations).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[data-testid="organization-create-save"]').exists()).toBe(false)
     wrapper.unmount()
   })
   it('ignores stale A response after scope changes to B and back', async () => {
