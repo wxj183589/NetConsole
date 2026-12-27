@@ -13,7 +13,7 @@ from threading import Event
 from typing import Any, Mapping
 
 from fastapi import APIRouter, Body, Header, HTTPException, Query, Request, Response, status
-from netconsole.core.v2_integer_identity import encode_id
+from netconsole.core.v2_integer_identity import encode_id, require_id
 from pydantic import BaseModel, ConfigDict, Field
 
 from netconsole.application.rail_transit.v2_frozen_static_scope import (
@@ -50,7 +50,7 @@ def _parent_task_id(value: str) -> int:
     if type(value) is not str or re.fullmatch(r"[1-9][0-9]{0,18}", value) is None:
         raise HTTPException(400, detail="invalid parent task identity")
     try:
-        return int(value)
+        return require_id(int(value))
     except ValueError:
         raise HTTPException(400, detail="invalid parent task identity") from None
 
