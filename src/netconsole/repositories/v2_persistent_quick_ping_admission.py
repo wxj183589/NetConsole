@@ -8,7 +8,17 @@ import sqlite3
 from time import time_ns
 
 from netconsole.core.v2_integer_identity import require_id
-from netconsole.repositories.v2_integer_foundation import _verify_formal_quick_ping_schema
+from netconsole.repositories.v2_integer_foundation import (
+    _DEVICE_DIAGNOSTIC_MR_SWITCH_QUICK_PING_ADMISSION_DDL,
+    _DEVICE_DIAGNOSTIC_MR_SWITCH_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL,
+    _DEVICE_DIAGNOSTIC_QUICK_PING_ADMISSION_DDL,
+    _DEVICE_DIAGNOSTIC_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL,
+    _MR_SWITCH_QUICK_PING_ADMISSION_DDL,
+    _MR_SWITCH_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL,
+    _QUICK_PING_ADMISSION_DDL,
+    _QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL,
+    _verify_formal_quick_ping_schema,
+)
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
 
 
@@ -149,11 +159,23 @@ def _admit_many_under_held_pins(
             # the explicit stopped-site History capability is approved. New or
             # upgraded sites also bind this same task into shared collection
             # Tasks atomically with its dedicated admission.
-            from netconsole.repositories.v2_integer_foundation import _QUICK_PING_ADMISSION_DDL
             row = db.execute(
                 "SELECT sql FROM sqlite_schema WHERE type='table' AND name='collection_admissions'",
             ).fetchone()
-            if row is not None and " ".join(row[0].split()) == " ".join(_QUICK_PING_ADMISSION_DDL.split()):
+            quick_ping_contracts = (
+                _QUICK_PING_ADMISSION_DDL,
+                _MR_SWITCH_QUICK_PING_ADMISSION_DDL,
+                _QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL,
+                _MR_SWITCH_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL,
+                _DEVICE_DIAGNOSTIC_QUICK_PING_ADMISSION_DDL,
+                _DEVICE_DIAGNOSTIC_MR_SWITCH_QUICK_PING_ADMISSION_DDL,
+                _DEVICE_DIAGNOSTIC_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL,
+                _DEVICE_DIAGNOSTIC_MR_SWITCH_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL,
+            )
+            if row is not None and any(
+                " ".join(row[0].split()) == " ".join(contract.split())
+                for contract in quick_ping_contracts
+            ):
                 db.execute(
                     """INSERT INTO collection_admissions(
                         task_id,session_id,operation,source_id,generation_id,device_id,address_id,role,admitted_at_ns

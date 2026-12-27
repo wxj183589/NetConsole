@@ -943,6 +943,20 @@ def _head_task(tasks):
     return state
 
 
+def _quick_ping_terminal_snapshot(history, task_id):
+    with closing(sqlite3.connect(history)) as db:
+        facts = db.execute(
+            "SELECT count(*) FROM quick_ping_facts WHERE task_id=?", (task_id,),
+        ).fetchone()[0]
+        witnesses = db.execute(
+            "SELECT count(*) FROM quick_ping_completion_evidence WHERE task_id=?", (task_id,),
+        ).fetchone()[0]
+        index = db.execute(
+            "SELECT operation,outcome,fact_count FROM collection_history_index WHERE task_id=?", (task_id,),
+        ).fetchone()
+    return facts, witnesses, index
+
+
 def test_formal_quick_ping_facts_written_and_read_back_before_terminal(facts_trial):
     facts, authority, tasks, history, _paths, proof = facts_trial
     run = proof()
@@ -1188,9 +1202,16 @@ def test_formal_desktop_quick_ping_retries_exact_terminal_after_real_sqlite_busy
     assert len(captures) == 1
     assert len(attempts) == (1 if lock_outcome == "proof_changed" else 2)
     assert all(claim is captures[0].claim for claim in attempts)
-    assert len(saved_history) == 1 and (modified_history or saved_history) == [history.read_bytes()]
+    assert len(saved_history) == 1
+    if lock_outcome == "proof_changed":
+        assert modified_history == [history.read_bytes()]
+    elif lock_outcome == "held":
+        assert saved_history == [history.read_bytes()]
     assert saved_raw == [path.read_bytes() for path in raw_files]
     assert _head_task(tasks) == (("COMPLETED" if lock_outcome == "released" else "DISPATCH_CLAIMED"),)
+    assert _quick_ping_terminal_snapshot(history, execution.start.approved_admission.task_id) == (
+        3, 1, ("QUICK_PING", "OBSERVED", 3) if lock_outcome == "released" else None,
+    )
 
 
 @pytest.mark.parametrize("lock_outcome", ["released", "held", "extended_released", "extended_held", "unclassified", "target_changed"])
@@ -1317,9 +1338,12 @@ def test_no_completion_witness_before_verified_terminal_commit(facts_trial, monk
         with pytest.raises(sqlite3.OperationalError, match="terminal failure"):
             facts.publish_verified_quick_ping_completion(execution, run, current_launch_id=execution.launch_id)
     assert _head_task(tasks) == ("DISPATCH_CLAIMED",)
-    persisted = history.read_bytes()
+    assert _quick_ping_terminal_snapshot(history, execution.start.approved_admission.task_id) == (3, 1, None)
     completion = facts.publish_verified_quick_ping_completion(execution, run, current_launch_id=execution.launch_id)
-    assert history.read_bytes() == persisted and _head_task(tasks) == ("COMPLETED",)
+    assert _quick_ping_terminal_snapshot(history, execution.start.approved_admission.task_id) == (
+        3, 1, ("QUICK_PING", "OBSERVED", 3),
+    )
+    assert _head_task(tasks) == ("COMPLETED",)
     assert len(facts.read_completed_quick_ping_history(_completed_history_approval(facts, execution, completion))) == 3
 
 
@@ -1388,7 +1412,10 @@ def test_cold_quick_ping_recovery_retries_terminal_after_real_sqlite_busy(facts_
     assert attempts == {"released": ["busy", "committed"], "held": ["busy", "busy"],
                         "proof_changed": ["busy"]}[lock_outcome]
     assert _head_task(tasks) == (("COMPLETED" if lock_outcome == "released" else "DISPATCH_CLAIMED"),)
-    assert history.read_bytes() == expected_history
+    assert history.read_bytes() == expected_history or lock_outcome == "released"
+    assert _quick_ping_terminal_snapshot(history, run.claim.admitted.task_id) == (
+        3, 1, ("QUICK_PING", "OBSERVED", 3) if lock_outcome == "released" else None,
+    )
     assert {path: path.read_bytes() for path in raw} == raw
 
 
@@ -1432,11 +1459,13 @@ def test_formal_facts_exact_retry_only_if_terminal_failed(facts_trial, monkeypat
         with pytest.raises(sqlite3.OperationalError, match="terminal failure"):
             facts.publish_completed_quick_ping_facts(authority, run, current_launch_id=authority.launch_id)
     assert _head_task(tasks) == ("DISPATCH_CLAIMED",)
-    cold_history = history.read_bytes()
+    assert _quick_ping_terminal_snapshot(history, authority.start.approved_admission.task_id) == (3, 1, None)
     assert facts._mark_quick_ping_complete is original
     assert facts.publish_completed_quick_ping_facts(authority, run, current_launch_id=authority.launch_id) == 3
     assert _head_task(tasks) == ("COMPLETED",)
-    assert history.read_bytes() == cold_history
+    assert _quick_ping_terminal_snapshot(history, authority.start.approved_admission.task_id) == (
+        3, 1, ("QUICK_PING", "OBSERVED", 3),
+    )
 
 
 @pytest.mark.parametrize("failure", ["summary", "raw", "launch", "tail", "schema", "forged"])
@@ -2041,7 +2070,13 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
             assert result.status_code == 200, result.text
             assert len(result.json()["facts"]) == 3
         after = _snapshot(leaf)
-        assert {key for key in before if before[key] != after[key]} == {tasks.relative_to(leaf)}
+        assert {key for key in before if before[key] != after[key]} == {
+            tasks.relative_to(leaf), (leaf / "history.sqlite3").relative_to(leaf),
+        }
+        with closing(sqlite3.connect(leaf / "history.sqlite3")) as db:
+            assert db.execute(
+                "SELECT operation,outcome,fact_count FROM collection_history_index WHERE task_id=3",
+            ).fetchall() == [("QUICK_PING", "OBSERVED", 3)]
         assert before.keys() == after.keys()
         with closing(sqlite3.connect(tasks)) as db:
             assert db.execute("SELECT COUNT(*) FROM tasks WHERE task_id>=100 AND state='DISPATCH_CLAIMED'").fetchone() == (
