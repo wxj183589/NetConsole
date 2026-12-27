@@ -79,6 +79,7 @@ def test_adapter_dispatch_preserves_exact_integer_task_and_raw_receipt(child_kin
     assert result.raw_receipt_sha256 == "c" * 64
     assert {item["kind"] for item in result.receipt_refs} == {"raw_payload", "raw_receipt"}
     assert adapter._prepared == {}
+    assert adapter._identities == {}
     assert adapter.read_parent_child(101, 102) is result
 
 
