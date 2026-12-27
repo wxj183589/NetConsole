@@ -4,13 +4,14 @@ import json
 
 from netconsole.core.v2_integer_identity import require_id
 
-OPERATIONS = ("HEARTBEAT", "QUICK_PING")
-_PLAN_FIELDS={"site_id","syslog_enabled","period_seconds","quick_ping","heartbeat"}
+OPERATIONS = ("HEARTBEAT", "MR_MESH_LINK", "QUICK_PING")
+_PLAN_FIELDS={"site_id","syslog_enabled","period_seconds","quick_ping","heartbeat","mr_mesh_link"}
 
 
 def validate_unattended_plan(plan):
     """The stable saved plan uses internal positive integer identities."""
-    if type(plan) is not dict or set(plan)!=_PLAN_FIELDS:
+    legacy_fields=_PLAN_FIELDS-{"mr_mesh_link"}
+    if type(plan) is not dict or set(plan) not in (legacy_fields,_PLAN_FIELDS):
         raise ValueError("complete unattended plan required")
     site=require_id(plan["site_id"])
     enabled=plan["syslog_enabled"]
@@ -18,10 +19,12 @@ def validate_unattended_plan(plan):
     if type(enabled) is not bool:
         raise ValueError("unattended Syslog selection must be boolean")
     result={"site_id":site,"syslog_enabled":enabled,"period_seconds":period}
-    for key in ("quick_ping","heartbeat"):
-        targets=plan[key]
+    for key in ("quick_ping","heartbeat","mr_mesh_link"):
+        targets=plan.get(key,[])
         if type(targets) is not list or len(targets)>64:
             raise ValueError("unattended target selection exceeds per-business bound")
+        if key=="mr_mesh_link" and (len(targets)>2 or len({target.get("device_id") for target in targets if type(target) is dict})!=len(targets)):
+            raise ValueError("MR Mesh unattended targets require at most two distinct devices")
         seen=set()
         selected=[]
         for target in targets:
@@ -33,10 +36,12 @@ def validate_unattended_plan(plan):
             seen.add(pair)
             selected.append(dict(zip(("device_id","address_id"),pair,strict=True)))
         result[key]=selected
-    probes=bool(result["quick_ping"] or result["heartbeat"])
+    probes=bool(result["quick_ping"] or result["heartbeat"] or result["mr_mesh_link"])
     if not (probes or enabled):
         raise ValueError("unattended plan requires at least one selected source")
-    if period is not None and (not probes or type(period) is not int or not 1<=period<=3600):
+    if result["mr_mesh_link"] and (type(period) is not int or not 5<=period<=3600):
+        raise ValueError("MR Mesh unattended plans require an interval of at least five seconds")
+    if period is not None and (not probes or type(period) is not int or not (5 if result["mr_mesh_link"] else 1)<=period<=3600):
         raise ValueError("unattended period must match selected probe sources")
     return result
 

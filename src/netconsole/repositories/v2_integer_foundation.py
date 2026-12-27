@@ -19,7 +19,7 @@ from netconsole.core.v2_static_snapshot_validation import (
     StaticSnapshotPreflight, preflight_static_snapshot, validate_syslog_snapshot_settings,
 )
 from netconsole.repositories.v2_persistent_unattended_plan import (
-    _STATIC_UNATTENDED_PLAN_PROJECTIONS, _unattended_schema_present, _create_unattended_plan_schema, _read_plan,
+    _STATIC_UNATTENDED_PLAN_PROJECTIONS, _STATIC_UNATTENDED_MESH_PROJECTION, _unattended_schema_present, _create_unattended_plan_schema, _read_plan,
 )
 
 _SCHEMA_VERSION = 3
@@ -1128,6 +1128,7 @@ class IntegerSite:
         self, *, include_rail: bool = False, include_site_profile: bool = False, include_collection_config: bool = False,
         include_device_metadata: bool = False, include_organization_retirement: bool = False,
         include_unattended_plan: bool | None = None,
+        include_unattended_mesh_plan: bool | None = None,
         include_device_engineering: bool | None = None,
         include_vehicle_assignments: bool | None = None,
     ) -> bytes:
@@ -1141,9 +1142,10 @@ class IntegerSite:
             raise ValueError("snapshot feature flags must be booleans")
         if (include_device_engineering is not None and type(include_device_engineering) is not bool
                 or include_vehicle_assignments is not None and type(include_vehicle_assignments) is not bool
-                or include_unattended_plan is not None and type(include_unattended_plan) is not bool):
+                or include_unattended_plan is not None and type(include_unattended_plan) is not bool
+                or include_unattended_mesh_plan is not None and type(include_unattended_mesh_plan) is not bool):
             raise ValueError("snapshot extension flags must be booleans or omitted")
-        if include_device_engineering is None or include_vehicle_assignments is None or include_unattended_plan is None:
+        if include_device_engineering is None or include_vehicle_assignments is None or include_unattended_plan is None or include_unattended_mesh_plan is None:
             with closing(self._open("static")) as db:
                 if include_device_engineering is None:
                     include_device_engineering = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_engineering_attributes'").fetchone() is not None
@@ -1151,11 +1153,16 @@ class IntegerSite:
                     include_vehicle_assignments = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='vehicle_device_address_assignments'").fetchone() is not None
                 if include_unattended_plan is None:
                     include_unattended_plan = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='unattended_plan_options'").fetchone() is not None
+                if include_unattended_mesh_plan is None:
+                    include_unattended_mesh_plan=db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='unattended_plan_mesh_targets'").fetchone() is not None
         include_device_metadata = include_device_metadata or include_organization_retirement
         include_collection_config = include_collection_config or include_device_metadata or include_unattended_plan
         include_site_profile = include_site_profile or include_collection_config
         include_rail = include_rail or include_site_profile
-        schema = 9 if include_vehicle_assignments else 8 if include_device_engineering else 7 if include_unattended_plan else 6 if include_organization_retirement else 5 if include_device_metadata else (4 if include_collection_config else (3 if include_site_profile else (2 if include_rail else 1)))
+        mesh_plan_present=include_unattended_mesh_plan
+        if include_unattended_plan:
+            if mesh_plan_present and not include_unattended_plan:raise ValueError("MR Mesh plan requires the unattended plan extension")
+        schema = 10 if mesh_plan_present else 9 if include_vehicle_assignments else 8 if include_device_engineering else 7 if include_unattended_plan else 6 if include_organization_retirement else 5 if include_device_metadata else (4 if include_collection_config else (3 if include_site_profile else (2 if include_rail else 1)))
         projections = _STATIC_EXPORT_PROJECTIONS + (_STATIC_RAIL_PROJECTIONS if include_rail else ())
         if include_site_profile:
             projections += _STATIC_SITE_PROJECTIONS
@@ -1167,6 +1174,7 @@ class IntegerSite:
             projections += _STATIC_ORG_RETIREMENT_PROJECTIONS
         if include_unattended_plan:
             projections += _STATIC_UNATTENDED_PLAN_PROJECTIONS
+        if mesh_plan_present:projections += _STATIC_UNATTENDED_MESH_PROJECTION
         if include_device_engineering:
             projections += _STATIC_ENGINEERING_PROJECTIONS
         if include_vehicle_assignments:
@@ -1219,6 +1227,8 @@ class IntegerSite:
             plan_present=_unattended_schema_present(db)
             if plan_present!=include_unattended_plan:
                 raise ValueError("Static unattended plan requires exact schema-7 export scope")
+            mesh_plan_actual=db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='unattended_plan_mesh_targets'").fetchone() is not None
+            if mesh_plan_actual!=mesh_plan_present:raise ValueError("Static MR Mesh plan requires exact schema-10 export scope")
             if plan_present:
                 _read_plan(db,self.site_id,present=True)
             engineering_present=db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_engineering_attributes'").fetchone() is not None
@@ -2149,11 +2159,12 @@ def _build_integer_site(
                 if "organization_retirements" in snapshot.records:
                     _create_org_retirement_schema(connection)
                 if "unattended_plan_options" in snapshot.records:
-                    _create_unattended_plan_schema(connection)
+                    _create_unattended_plan_schema(connection,include_mesh="unattended_plan_mesh_targets" in snapshot.records)
                 projections = (
                     _STATIC_EXPORT_PROJECTIONS + _STATIC_RAIL_PROJECTIONS
                     + _STATIC_SITE_PROJECTIONS + _STATIC_COLLECTION_PROJECTIONS + _STATIC_METADATA_PROJECTIONS + _STATIC_ORG_RETIREMENT_PROJECTIONS
                     + _STATIC_UNATTENDED_PLAN_PROJECTIONS
+                    + _STATIC_UNATTENDED_MESH_PROJECTION
                     + _STATIC_ENGINEERING_PROJECTIONS
                     + _STATIC_VEHICLE_ASSIGNMENT_PROJECTIONS
                 )

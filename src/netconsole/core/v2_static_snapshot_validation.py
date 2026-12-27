@@ -26,6 +26,7 @@ _ORGANIZATION_RETIREMENT_SCHEMA = 6
 _UNATTENDED_PLAN_SCHEMA = 7
 _DEVICE_ENGINEERING_SCHEMA = 8
 _VEHICLE_ASSIGNMENT_SCHEMA = 9
+_MESH_UNATTENDED_SCHEMA = 10
 _TABLE_FIELDS = {
     "organizations": ("org_id", "parent_org_id", "kind", "name"),
     "devices": ("device_id", "name", "kind", "org_id", "retired"),
@@ -52,11 +53,13 @@ _UNATTENDED_PLAN_TABLE_FIELDS = {
     "unattended_plan_options": ("site_id","syslog_enabled","period_seconds"),
     "unattended_plan_targets": ("operation","position","device_id","address_id"),
 }
+_UNATTENDED_MESH_TABLE_FIELDS={"unattended_plan_mesh_targets":("position","device_id","address_id")}
 _DEVICE_ENGINEERING_TABLE_FIELDS = {"device_engineering_attributes": ("device_id","project_phase","debugging_status","work_scope_status","updated_at_ns")}
 _VEHICLE_ASSIGNMENT_TABLE_FIELDS = {"vehicle_device_address_assignments": ("assignment_id","vehicle_id","device_id","address_id","role","effective_from","effective_until")}
 _TABLE_ID_FIELD = {
     "organization_retirements": "org_id",
     "unattended_plan_options": "site_id",
+    "unattended_plan_mesh_targets": "position",
     "device_metadata": "device_id",
     "device_engineering_attributes": "device_id",
     "vehicle_device_address_assignments": "assignment_id",
@@ -169,6 +172,11 @@ def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
         return {"operation":_enum(row["operation"],set(OPERATIONS),"unattended plan operation"),"position":position,
             "device_id":_id(row["device_id"],"unattended_plan_targets.device_id"),
             "address_id":_id(row["address_id"],"unattended_plan_targets.address_id")}
+    if table == "unattended_plan_mesh_targets":
+        position=row["position"]
+        if type(position) is not int or not 0<=position<2:raise ValueError("invalid unattended MR Mesh target position")
+        return {"position":position,"device_id":_id(row["device_id"],"unattended_plan_mesh_targets.device_id"),
+            "address_id":_id(row["address_id"],"unattended_plan_mesh_targets.address_id")}
     if table == "organizations":
         return {
             "org_id": _id(row["org_id"], "organizations.org_id"),
@@ -288,8 +296,9 @@ def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
 
 
 def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[dict[str, object], ...]]:
-    engineering_schema = schema == _DEVICE_ENGINEERING_SCHEMA or schema == _VEHICLE_ASSIGNMENT_SCHEMA and "device_engineering_attributes" in records
-    assignment_schema = schema == _VEHICLE_ASSIGNMENT_SCHEMA
+    engineering_schema = schema == _DEVICE_ENGINEERING_SCHEMA or schema in (_VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA) and "device_engineering_attributes" in records
+    assignment_schema = schema == _VEHICLE_ASSIGNMENT_SCHEMA or schema == _MESH_UNATTENDED_SCHEMA and "vehicle_device_address_assignments" in records
+    mesh_schema = schema == _MESH_UNATTENDED_SCHEMA
     tables = dict(_TABLE_FIELDS)
     if engineering_schema:
         if not set(_DEVICE_ENGINEERING_TABLE_FIELDS).issubset(records):
@@ -314,14 +323,15 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
     # Schema 7 adds an independent optional extension to complete schema 4.
     # Older schema 5/6 feature sets stay exact; a schema-7 producer preserves
     # previously installed metadata/retirement tables without inventing them.
-    if schema in (_DEVICE_METADATA_SCHEMA,_ORGANIZATION_RETIREMENT_SCHEMA) or schema in (_UNATTENDED_PLAN_SCHEMA,_VEHICLE_ASSIGNMENT_SCHEMA) and "device_metadata" in records:
+    if schema in (_DEVICE_METADATA_SCHEMA,_ORGANIZATION_RETIREMENT_SCHEMA) or schema in (_UNATTENDED_PLAN_SCHEMA,_VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA) and "device_metadata" in records:
         tables.update(_DEVICE_METADATA_TABLE_FIELDS)
-    if schema==_ORGANIZATION_RETIREMENT_SCHEMA or schema in (_UNATTENDED_PLAN_SCHEMA,_VEHICLE_ASSIGNMENT_SCHEMA) and "organization_retirements" in records:
+    if schema==_ORGANIZATION_RETIREMENT_SCHEMA or schema in (_UNATTENDED_PLAN_SCHEMA,_VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA) and "organization_retirements" in records:
         if "device_metadata" not in tables:
             raise ValueError("organization retirement requires device metadata schema")
         tables.update(_ORG_RETIREMENT_TABLE_FIELDS)
-    if schema==_UNATTENDED_PLAN_SCHEMA or assignment_schema and "unattended_plan_options" in records:
+    if schema==_UNATTENDED_PLAN_SCHEMA or schema in (_VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA) and "unattended_plan_options" in records:
         tables.update(_UNATTENDED_PLAN_TABLE_FIELDS)
+    if mesh_schema and "unattended_plan_options" in records:tables.update(_UNATTENDED_MESH_TABLE_FIELDS)
     if engineering_schema:
         tables.update(_DEVICE_ENGINEERING_TABLE_FIELDS)
     if assignment_schema:
@@ -343,6 +353,7 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
             row = _keys(raw_row, set(fields), f"{table}[{index}]")
             item = _parse_row(table, row)
             key = ((item["operation"],item["position"]) if table=="unattended_plan_targets"
+                   else (item["position"],) if table=="unattended_plan_mesh_targets"
                    else (require_id(item["fit_ap_id"]), require_id(item["segment_id"]))
                    if table == "fit_ap_segments" else (require_id(item[_TABLE_ID_FIELD[table]]),))
             if key <= previous:
@@ -489,7 +500,7 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], s
         elif len(options)!=1 or options[0]["site_id"]!=site_id:
             raise ValueError("unattended plan site scope differs")
         else:
-            plan={**options[0],"quick_ping":[],"heartbeat":[]}
+            plan={**options[0],"quick_ping":[],"heartbeat":[],"mr_mesh_link":[]}
             addresses_by_id={row["address_id"]:row for row in records["management_addresses"]}
             for target in targets:
                 group=plan[target["operation"].lower()]
@@ -499,6 +510,14 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], s
                 if device not in devices or address is None or address["device_id"]!=device:
                     raise ValueError("unattended plan device/address binding differs")
                 group.append({"device_id":device,"address_id":target["address_id"]})
+            mesh_devices=set()
+            for target in records.get("unattended_plan_mesh_targets",()):
+                if target["position"]!=len(plan["mr_mesh_link"]):raise ValueError("unattended MR Mesh target positions are not continuous")
+                device,address=target["device_id"],addresses_by_id.get(target["address_id"])
+                if device not in devices or devices[device]["kind"]!="mr" or address is None or address["device_id"]!=device or device in mesh_devices:
+                    raise ValueError("unattended MR Mesh device/address binding differs")
+                mesh_devices.add(device)
+                plan["mr_mesh_link"].append({"device_id":device,"address_id":target["address_id"]})
             # A later retirement is visible as unavailable at runtime, never
             # an implicit reassignment or a reason to discard a saved target.
             validate_unattended_plan(plan)
@@ -550,7 +569,7 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
     root = _keys(body, {"kind", "schema", "site_id", "records"}, "Static snapshot")
     if (
         root["kind"] != _KIND or type(root["schema"]) is not int
-        or root["schema"] not in (_SCHEMA, _RAIL_SCHEMA, _SITE_PROFILE_SCHEMA, _COLLECTION_SCHEMA, _DEVICE_METADATA_SCHEMA, _ORGANIZATION_RETIREMENT_SCHEMA, _UNATTENDED_PLAN_SCHEMA, _DEVICE_ENGINEERING_SCHEMA, _VEHICLE_ASSIGNMENT_SCHEMA)
+        or root["schema"] not in (_SCHEMA, _RAIL_SCHEMA, _SITE_PROFILE_SCHEMA, _COLLECTION_SCHEMA, _DEVICE_METADATA_SCHEMA, _ORGANIZATION_RETIREMENT_SCHEMA, _UNATTENDED_PLAN_SCHEMA, _DEVICE_ENGINEERING_SCHEMA, _VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA)
     ):
         raise ValueError("unrecognized Static snapshot contract")
     site_id = _id(root["site_id"], "site_id")

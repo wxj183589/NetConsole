@@ -26,7 +26,7 @@ def _plan(site,device):
     with closing(site._open("static")) as db:
         address=db.execute("SELECT address_id FROM management_addresses WHERE device_id=? AND role='PRIMARY'",(device,)).fetchone()[0]
     return {"site_id":site.site_id,"syslog_enabled":True,"period_seconds":None,
-        "quick_ping":[{"device_id":device,"address_id":address}],"heartbeat":[{"device_id":device,"address_id":address}]}
+        "quick_ping":[{"device_id":device,"address_id":address}],"heartbeat":[{"device_id":device,"address_id":address}],"mr_mesh_link":[]}
 
 
 def test_first_explicit_plan_save_backs_up_static_and_survives_cold_export_import(admitted):
@@ -50,8 +50,8 @@ def test_first_explicit_plan_save_backs_up_static_and_survives_cold_export_impor
     assert read_unattended_plan(site)==plan and unattended_plan_schema_present(site)
     new_snapshot=writer._static_snapshot(site)
     body=json.loads(new_snapshot)
-    assert body["schema"]==7
-    assert set(body["records"])==set(json.loads(old_snapshot)["records"])|{"unattended_plan_options","unattended_plan_targets"}
+    assert body["schema"]==10
+    assert set(body["records"])==set(json.loads(old_snapshot)["records"])|{"unattended_plan_options","unattended_plan_targets","unattended_plan_mesh_targets"}
     assert owner.static_receipt.static_snapshot_sha256==sha256(new_snapshot).hexdigest()
     assert all(p.read_bytes()==data for p,data in before.items() if p.name!="static.sqlite3")
     reopened=admitted.admission()
@@ -83,6 +83,32 @@ def test_first_explicit_plan_save_backs_up_static_and_survives_cold_export_impor
     assert read_unattended_plan(site)==updated
     assert list(admitted.control.glob("unattended-plan-before-*.sqlite3"))==[backup]
     assert all(p.read_bytes()==data for p,data in before.items() if p.name!="static.sqlite3")
+
+
+def test_mr_mesh_plan_requires_mr_identity_and_exports_exact_mesh_targets(admitted):
+    from netconsole.backend.v2_unattended_plan import reviewed_unattended_plan
+    owner,site=admitted.owner,admitted.site
+    with owner.metadata_writer().open(runtime=owner) as session:
+        mr_device=session.mutate(lambda current:current.save_device("MR fixture",kind="mr",org_id=admitted.line,
+            primary_address="192.0.2.88"))
+    with closing(site._open("static")) as db:
+        mr_address=db.execute("SELECT address_id FROM management_addresses WHERE device_id=?",(mr_device,)).fetchone()[0]
+        switch_address=db.execute("SELECT address_id FROM management_addresses WHERE device_id=?",(admitted.device,)).fetchone()[0]
+    plan={"site_id":site.site_id,"syslog_enabled":False,"period_seconds":5,"quick_ping":[],"heartbeat":[],
+        "mr_mesh_link":[{"device_id":mr_device,"address_id":mr_address}]}
+    with owner.metadata_writer().open(runtime=owner) as session:
+        assert session.mutate(lambda current:save_unattended_plan(current,plan,None),unattended_plan=True)==plan
+    snapshot=writer._static_snapshot(site)
+    validated=preflight_static_snapshot(snapshot,expected_site_id=site.site_id)
+    assert validated.records["unattended_plan_mesh_targets"]==({"position":0,"device_id":mr_device,"address_id":mr_address},)
+    assert read_unattended_plan(site)==plan
+    review=reviewed_unattended_plan(site,plan,schema_ready=True)["plan"]
+    assert review["mr_mesh_targets"][0]["state"]=="READY"
+    wrong_kind={**plan,"mr_mesh_link":[{"device_id":admitted.device,"address_id":switch_address}]}
+    wrong_review=reviewed_unattended_plan(site,wrong_kind,schema_ready=True)["plan"]
+    assert wrong_review["mr_mesh_targets"][0]["reason"]=="TARGET_KIND_MISMATCH"
+    for invalid in ({**plan,"period_seconds":4},{**plan,"mr_mesh_link":plan["mr_mesh_link"]*3}):
+        with pytest.raises(ValueError):save_unattended_plan(site,invalid,plan_digest(plan))
 
 
 def test_selected_version_upgrade_can_introduce_and_replace_saved_plan(admitted,monkeypatch):
@@ -185,7 +211,7 @@ def test_plan_schema_preserves_independently_installed_extensions_and_retired_ta
         assert session.mutate(lambda current:current.retire_managed_device(admitted.device))
     raw=writer._static_snapshot(site)
     current=json.loads(raw)
-    assert current["schema"]==7
+    assert current["schema"]==10
     assert current["records"]["device_metadata"]==old["records"]["device_metadata"]
     if prior_schema==6:
         assert current["records"]["organization_retirements"]==old["records"]["organization_retirements"]
@@ -193,6 +219,7 @@ def test_plan_schema_preserves_independently_installed_extensions_and_retired_ta
         assert "organization_retirements" not in current["records"]
     assert read_unattended_plan(site)==plan
     assert preflight_static_snapshot(raw,expected_site_id=site.site_id).records["unattended_plan_targets"]
+    assert preflight_static_snapshot(raw,expected_site_id=site.site_id).records["unattended_plan_mesh_targets"]==()
     with owner.metadata_writer().open(runtime=owner) as session:
         with pytest.raises(ValueError,match="retired"):
             session.mutate(lambda current:save_unattended_plan(current,plan,plan_digest(plan)),unattended_plan=True)
