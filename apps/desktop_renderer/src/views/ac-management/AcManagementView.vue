@@ -30,8 +30,8 @@ import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../p
 import { activeSiteContext, siteContextMode, siteContextState } from '../../stores/siteContext'
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
-import { getFitApAcWebTarget, getFitApResourceCurrent, getFitApUnauthenticatedCurrent } from '../../api/v2FitApResources'
-import type { FitApAcWebSelection, FitApResourceCurrent, FitApResourceGroupFilter, FitApUnauthenticatedPage } from '../../api/v2FitApResources'
+import { getFitApAcWebTarget, getFitApResourceCurrent, getFitApResourceDetail, getFitApUnauthenticatedCurrent } from '../../api/v2FitApResources'
+import type { FitApAcWebSelection, FitApResourceCurrent, FitApResourceDetail, FitApResourceGroupFilter, FitApUnauthenticatedPage } from '../../api/v2FitApResources'
 import AcFitApHistoryEvents from './AcFitApHistoryEvents.vue'
 import { getAcResourceBatch, stopAcResourceBatch } from '../../api/v2AcResourceBatch'
 import type { AcResourceBatchStatus } from '../../api/v2AcResourceBatch'
@@ -438,6 +438,20 @@ const nativeDetailBusy = ref(false)
 const nativeAcError = ref('')
 const nativeApError = ref('')
 const nativeDetailError = ref('')
+const nativeResourceDetail = ref<FitApResourceDetail>()
+const nativeResourceDetailBusy = ref(false)
+const nativeResourceDetailError = ref('')
+let nativeResourceDetailRequest: AbortController | undefined
+const nativeFitApDetailFields = [
+  ['ap_mac', 'AP MAC'], ['ap_ip', 'AP IP'], ['model', '型号'], ['serial_number', '序列号'],
+  ['group_name', 'AC 分组'], ['state_raw', 'AC 报告状态'], ['state_display', '状态说明'], ['online_time', '在线时长'],
+  ['rid1_status', 'Radio 1 状态'], ['rid1_channel', 'Radio 1 信道'], ['rid1_bandwidth', 'Radio 1 带宽'],
+  ['rid1_usage', 'Radio 1 占用率'], ['rid1_tx_power', 'Radio 1 发射功率'], ['rid1_clients', 'Radio 1 客户端'],
+  ['rid2_status', 'Radio 2 状态'], ['rid2_channel', 'Radio 2 信道'], ['rid2_bandwidth', 'Radio 2 带宽'],
+  ['rid2_usage', 'Radio 2 占用率'], ['rid2_tx_power', 'Radio 2 发射功率'], ['rid2_clients', 'Radio 2 客户端'],
+  ['rid3_status', 'Radio 3 状态'], ['rid3_channel', 'Radio 3 信道'], ['rid3_bandwidth', 'Radio 3 带宽'],
+  ['rid3_usage', 'Radio 3 占用率'], ['rid3_tx_power', 'Radio 3 发射功率'], ['rid3_clients', 'Radio 3 客户端'],
+] as const
 let nativeAcRequest: AbortController | undefined
 let nativeApRequest: AbortController | undefined
 let nativeDetailRequest: AbortController | undefined
@@ -880,6 +894,11 @@ function resetNativeApDetail(): void {
   nativeApVisible.value = false
   nativeDetailBusy.value = false
   nativeDetailError.value = ''
+  nativeResourceDetailRequest?.abort()
+  nativeResourceDetailRequest = undefined
+  nativeResourceDetail.value = undefined
+  nativeResourceDetailBusy.value = false
+  nativeResourceDetailError.value = ''
 }
 function resetNativeAp(): void {
   resetNativeUnauthenticated()
@@ -992,7 +1011,8 @@ async function loadNativeAcBatchAddresses(row: InventoryDevice): Promise<void> {
   const id = nativeId(row.device_id)
   if (!scope || !nativeAcBatchSelected(row)) return
   nativeAcBatchAddressRequests.get(id)?.abort()
-  const request = new AbortController()
+  nativeResourceDetailRequest?.abort()
+  const request = nativeResourceDetailRequest = new AbortController()
   nativeAcBatchAddressRequests.set(id, request)
   const current = () => !request.signal.aborted && nativeAcBatchAddressRequests.get(id) === request
     && nativeAcBatchSelected(row) && scope === nativeScope.value
@@ -1230,6 +1250,7 @@ async function readNativeAcResource(detail: InventoryDetail, cursors: (string | 
       || nativeAcResourceAddressId.value !== String(address.address_id)) return
     nativeAcResourceCurrent.value = result
     nativeAcResourceCursors.value = cursors
+    if (nativeApDetail.value) void readNativeFitApDetail(nativeApDetail.value)
   } catch {
     if (request === nativeAcResourceRequest && !request.signal.aborted && key === nativeKey.value) {
       nativeAcResourceError.value = 'AC/FIT-AP 资源快照暂不可读取或观测已变化；未知不代表没有资源。请重新读取首页。'
@@ -1415,9 +1436,37 @@ async function openNativeAp(row: IntegerCatalogDevice): Promise<void> {
       || nativeId(result.device.device_id) !== nativeId(row.device_id) || result.device.kind !== 'fit_ap'
       || result.controller_id === null || nativeId(result.controller_id) !== nativeId(controller.device_id)) throw new Error('AP 关联已变化')
     nativeApDetail.value = result
+    await readNativeFitApDetail(result)
   } catch {
     if (request === nativeDetailRequest && !request.signal.aborted && key === nativeKey.value) nativeDetailError.value = 'AP 资料或所属 AC 已变化，请刷新。'
   } finally { if (request === nativeDetailRequest) { nativeDetailRequest = undefined; nativeDetailBusy.value = false } }
+}
+async function readNativeFitApDetail(detail = nativeApDetail.value): Promise<void> {
+  const scope = nativeScope.value
+  const controller = nativeController.value
+  const address = nativeAcResourceAddress.value
+  const current = nativeAcResourceCurrent.value
+  if (!scope || !controller || !address || !detail || detail.controller_id == null
+    || nativeId(detail.controller_id) !== nativeId(controller.device_id)) return
+  nativeResourceDetailBusy.value = true
+  nativeResourceDetailError.value = ''
+  const request = new AbortController()
+  const key = nativeKey.value
+  try {
+    const result = await getFitApResourceDetail({
+      ...scope, acId: controller.device_id, addressId: address.address_id, fitApId: detail.device.device_id,
+    }, current, request.signal)
+    if (request.signal.aborted || request !== nativeResourceDetailRequest || key !== nativeKey.value
+      || nativeApDetail.value?.device.device_id !== detail.device.device_id) return
+    nativeResourceDetail.value = result
+  } catch {
+    if (request === nativeResourceDetailRequest && !request.signal.aborted && key === nativeKey.value) {
+      nativeResourceDetail.value = undefined
+      nativeResourceDetailError.value = '本次 AC 资源观测已变化或详情暂不可读，请重新读取当前观测。'
+    }
+  } finally {
+    if (request === nativeResourceDetailRequest) { nativeResourceDetailRequest = undefined; nativeResourceDetailBusy.value = false }
+  }
 }
 watch(nativeApVisible, visible => { if (!visible) resetNativeApDetail() })
 watch(nativeKey, () => {
@@ -2285,6 +2334,27 @@ function formatBytes(value: number): string {
           <p v-if="!nativeApDetail.addresses.items.length">无已登记管理地址</p>
           <p v-if="nativeApDetail.addresses.has_more">首批地址已显示，更多地址尚未读取。</p>
           <p>在线状态：未知</p>
+          <section class="content-card" data-testid="native-fit-ap-resource-detail">
+            <h4>当前 AC 资源观测</h4>
+            <p v-if="nativeResourceDetailBusy">正在读取本次 AC 资源详情…</p>
+            <el-alert v-if="nativeResourceDetailError" :title="nativeResourceDetailError" type="warning" :closable="false" />
+            <template v-if="nativeResourceDetail">
+              <p v-if="nativeResourceDetail.status === 'unknown'">详情未知：{{ nativeResourceDetail.reason === 'current_absent' ? '当前 AC 尚无完整资源观测' : '资源详情不可用' }}</p>
+              <p v-else-if="nativeResourceDetail.status === 'ambiguous'">详情有歧义：当前 AC 观测中的 AP 名称不唯一，未关联字段。</p>
+              <template v-else-if="nativeResourceDetail.resource">
+                <p>观测时间：{{ nativeObservationTime(nativeResourceDetail.observed_at_ns || '') }}</p>
+                <dl class="native-fit-ap-detail-fields">
+                  <template v-for="[field,label] in nativeFitApDetailFields" :key="field">
+                    <template v-if="nativeResourceDetail.resource[field] != null && nativeResourceDetail.resource[field] !== ''">
+                      <dt>{{ label }}</dt><dd>{{ nativeResourceDetail.resource[field] }}</dd>
+                    </template>
+                  </template>
+                </dl>
+              </template>
+            </template>
+            <el-button :disabled="nativeResourceDetailBusy || nativeAcResourceBusy || !nativeAcResourceAddress" @click="readNativeFitApDetail()">读取当前 AC 资源详情</el-button>
+            <el-button v-if="nativeControllerDetail && nativeAcResourceAddress && canRequestV2NativeCollection('ac-fit-ap-resources', nativeId(nativeControllerDetail.device.device_id), nativeId(nativeAcResourceAddress.address_id))" :disabled="nativeAcResourceCollectionBusy" :loading="nativeAcResourceCollectionBusy" @click="collectNativeAcFitApResources(nativeAcResourceAddress.address_id)">刷新 AC 资源观测</el-button>
+          </section>
           <el-button v-if="!nativeApDetail.device.retired && !nativeController?.retired" link type="primary"
             :disabled="nativeSwitchAssociationBusy" @click="readNativeSwitchAssociation">查看已保存交换机关联</el-button>
           <p v-if="nativeSwitchAssociationBusy">正在读取已保存的 LLDP 关联…</p>
