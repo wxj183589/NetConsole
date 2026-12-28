@@ -33,11 +33,9 @@ _SAVE_FORCE_PROGRESS = (
     re.compile(r"^saving docker files\.+$", re.IGNORECASE),
     re.compile(r"^done\.$", re.IGNORECASE),
 )
-_SAVE_FORCE_COMMAND_ECHO = re.compile(
-    r"^(?:save force|(?:<[^<>\r\n]{1,128}>|\[[^\[\]\r\n]{1,128}\])\s*save force)$",
-    re.IGNORECASE,
-)
-_SAVE_FORCE_PROMPT = re.compile(r"^(?:<[^<>\r\n]{1,128}>|\[[^\[\]\r\n]{1,128}\])$")
+_SAVE_FORCE_PROMPT_TEXT = r"(?:<[\w.-]{1,128}>|\[[\w.~*-]{1,128}\])"
+_SAVE_FORCE_COMMAND_ECHO = re.compile(rf"(?:{_SAVE_FORCE_PROMPT_TEXT}\s*)?save force", re.IGNORECASE)
+_SAVE_FORCE_PROMPT = re.compile(_SAVE_FORCE_PROMPT_TEXT)
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,16 +91,18 @@ def _confirmed_response(output):
 
     normalized = _ANSI_CONTROL.sub("", output).replace("\ufeff", "")
     lines = [" ".join(line.split()) for line in normalized.splitlines() if line.strip()]
-    successes = [line for line in lines if _SAVE_FORCE_SUCCESS.fullmatch(line)]
-    if len(successes) != 1:
+    if any("failed" in line.casefold() for line in lines):
+        return False
+    if lines and _SAVE_FORCE_COMMAND_ECHO.fullmatch(lines[0]):
+        lines = lines[1:]
+    if lines and _SAVE_FORCE_PROMPT.fullmatch(lines[-1]):
+        lines = lines[:-1]
+    if not lines or not _SAVE_FORCE_SUCCESS.fullmatch(lines[-1]):
         return False
 
     return all(
-        _SAVE_FORCE_SUCCESS.fullmatch(line)
-        or _SAVE_FORCE_COMMAND_ECHO.fullmatch(line)
-        or _SAVE_FORCE_PROMPT.fullmatch(line)
-        or any(pattern.fullmatch(line) for pattern in _SAVE_FORCE_PROGRESS)
-        for line in lines
+        any(pattern.fullmatch(line) for pattern in _SAVE_FORCE_PROGRESS)
+        for line in lines[:-1]
     )
 
 
