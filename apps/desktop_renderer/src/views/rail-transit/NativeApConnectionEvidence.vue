@@ -22,7 +22,7 @@ const visibleRows=computed(()=>{
     [row.peer_radio_mac,row.previous_peer_radio_mac]).some(value=>nativeWmeshMac(value)===mac))
 })
 interface LocatedEvent {row:ApConnectionEvent;target:MrHistoryTarget;after?:ApConnectionCursor}
-const reconnect=shallowRef<{start:LocatedEvent;end?:LocatedEvent;ambiguous?:true}|null>(null)
+const reconnect=shallowRef<{start:LocatedEvent;end?:LocatedEvent;ambiguous?:'REPORT'|'DEVICE_TIME';reportTimeUnconfirmed?:boolean}|null>(null)
 const reconnectEndpoints=computed(()=>{
   const pair=reconnect.value
   if(!pair)return []
@@ -70,22 +70,41 @@ function reconnectPeer(value:string|null){
   const mac=nativeWmeshMac(value)
   return mac==='000000000000'?null:mac
 }
+function deviceTimeMicroseconds(value:string|null){
+  if(!value)return null
+  const match=/^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,6}))?(Z|[+-]\d\d:\d\d)$/.exec(value)
+  if(!match||match[3]==='-00:00')return null
+  // Preserve the fractional microseconds that Date.parse would truncate.
+  const milliseconds=Date.parse(match[1]+match[3])
+  if(!Number.isFinite(milliseconds))return null
+  return BigInt(milliseconds)*1000n+BigInt((match[2]??'').padEnd(6,'0'))
+}
 function scanReconnect(items:readonly ApConnectionEvent[],target:MrHistoryTarget,after?:ApConnectionCursor){
   const search=reconnect.value
   if(!search||search.end||search.ambiguous)return
-  const start=search.start.row,peer=reconnectPeer(start.peer_mac),apName=start.ap_name
+  const start=search.start.row,peer=reconnectPeer(start.peer_mac),apName=start.ap_name,apReports=start.event_kind==='AP_ONLINE'
   const match=items.find(row=>{
     if(String(row.source_id)!==String(start.source_id)||String(row.generation_id)!==String(start.generation_id))return false
-    if(start.event_kind==='AP_ONLINE')return row.reported_event_type.startsWith('APMGR_')&&(row.ap_name===apName||!row.ap_name?.trim())
+    if(apReports)return row.source_ip===start.source_ip&&row.origin===start.origin&&row.reported_event_type.startsWith('APMGR_')&&
+      (row.ap_name===apName||!row.ap_name?.trim())
     if(row.reported_event_type.startsWith('APMGR_')||row.reported_event_type==='MESH_ACTIVELINK_SWITCH')return false
     const reportedPeer=reconnectPeer(row.peer_mac)
     return !reportedPeer||reportedPeer===peer
   })
   if(!match)return
-  const expectedEnd=start.event_kind==='AP_ONLINE'?'AP_OFFLINE':'LINK_UP'
-  const sameEndpoint=start.event_kind==='AP_ONLINE'?match.ap_name===apName:reconnectPeer(match.peer_mac)===peer
-  reconnect.value=match.event_kind===expectedEnd&&sameEndpoint&&BigInt(match.received_ns)>BigInt(start.received_ns)
-    ?{...search,end:{row:match,target,after}}:{...search,ambiguous:true}
+  const expectedEnd=apReports?'AP_OFFLINE':'LINK_UP'
+  const sameEndpoint=apReports?match.ap_name===apName:reconnectPeer(match.peer_mac)===peer
+  if(match.event_kind!==expectedEnd||!sameEndpoint||BigInt(match.received_ns)<=BigInt(start.received_ns)){
+    reconnect.value={...search,ambiguous:'REPORT'}
+    return
+  }
+  const startTime=apReports?deviceTimeMicroseconds(start.device_time_with_offset):null
+  const endTime=apReports?deviceTimeMicroseconds(match.device_time_with_offset):null
+  if(startTime!==null&&endTime!==null&&endTime<=startTime){
+    reconnect.value={...search,ambiguous:'DEVICE_TIME'}
+    return
+  }
+  reconnect.value={...search,end:{row:match,target,after},reportTimeUnconfirmed:apReports&&(startTime===null||endTime===null)}
 }
 function findConnectionInterval(row:ApConnectionEvent){
   const current=rows.value
@@ -181,11 +200,12 @@ onBeforeUnmount(reset)
     <p v-if="exporting||exportNotice" data-testid="ap-connection-export-status" role="status">{{exporting?'正在准备 AP 接入事件 Artifact。':exportNotice}}</p>
     <p v-if="rows" data-testid="ap-connection-coverage" role="status">第 {{page}} 页，已扫描 {{scanned}} 条已提交且已关联日志；本页 {{rows.length}} 条 AP 连接报告。<span v-if="hasMacFilter">{{ t('ground.ap_connection.mac_matches', '本批筛选显示 {count} 条，匹配所选字段的当前或此前端点。').replace('{count}', String(visibleRows.length)) }}</span>{{next?'仍有下一批日志。':'已到所选索引窗口末页。'}}空页不代表未发生事件，或其他原始数据不存在。</p>
     <article v-if="reconnect" data-testid="ap-reconnect-evidence">
-      <h5>{{ reconnect.start.row.event_kind==='AP_ONLINE'?'AP 上下线报告区间':'断开与重连报告' }} · {{ reconnect.start.row.ap_name||reconnect.start.row.peer_mac }}</h5>
-      <p v-if="reconnect.ambiguous" role="status">{{ t('ground.ap_connection.reconnect_ambiguous', '后续报告存在重复状态、端点不明或接收时间相同的情况，无法配对。') }}</p>
+      <h5>{{ reconnect.start.row.event_kind==='AP_ONLINE'?'同源 AP 上下线报告':'断开与重连报告' }} · {{ reconnect.start.row.ap_name||reconnect.start.row.peer_mac }}</h5>
+      <p v-if="reconnect.ambiguous==='DEVICE_TIME'" role="status">设备报告时间倒序或相同，无法配对。</p>
+      <p v-else-if="reconnect.ambiguous" role="status">{{ t('ground.ap_connection.reconnect_ambiguous', '后续报告存在重复状态、端点不明或接收时间相同的情况，无法配对。') }}</p>
       <p v-else-if="!rows" role="status">{{ t('ground.ap_connection.reconnect_adjacent', '已保留前一时间窗的起始报告。请查询相邻时间窗以继续查找结束报告。') }}</p>
       <p v-else-if="!reconnect.end" role="status">{{ next?t('ground.ap_connection.reconnect_next', '已扫描批次未找到匹配的结束报告。请继续读取下一批日志。'):t('ground.ap_connection.reconnect_missing', '已扫描批次未找到匹配的结束报告。') }}</p>
-      <p v-else>{{ reconnect.start.row.event_kind==='AP_ONLINE'?'两条 APMGR 上下线报告的接收时间差':'两条链路报告的接收时间差' }} {{ reconnectSeconds }} s。{{ reconnect.start.row.event_kind==='AP_ONLINE'?'这只是设备报告的接收时间差，不能证明实际在线时长。':'日志可能缺段，无法据此确认实际断开时长或期间的链路状态。' }}</p>
+      <p v-else>{{ reconnect.start.row.event_kind==='AP_ONLINE'?'两条 APMGR 上下线报告的接收时间差':'两条链路报告的接收时间差' }} {{ reconnectSeconds }} s。<template v-if="reconnect.reportTimeUnconfirmed">设备报告时序未确认。</template>{{ reconnect.start.row.event_kind==='AP_ONLINE'?'这只是设备报告的接收时间差，不能证明实际在线时长。':'日志可能缺段，无法据此确认实际断开时长或期间的链路状态。' }}</p>
       <div v-for="evidence in reconnectEndpoints" :key="rowKey(evidence.row)">
         <p>{{ labels[evidence.row.event_kind!] }} · {{ wmeshReceivedUtc(evidence.row.received_ns) }} · {{ evidence.row.ap_name||evidence.row.interface_name||'接口未记载' }}</p>
         <p>任务 {{ evidence.row.task_id }} / 任务会话 {{ evidence.row.task_session_id }} · Raw 会话 {{ evidence.row.raw_session_id }} / 流 {{ evidence.row.raw_stream_id }} / 序号 {{ evidence.row.sequence }}</p>
