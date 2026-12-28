@@ -851,6 +851,100 @@ def test_native_optical_group_private_saved_credentials_actual_scheduler_and_raw
     assert f.coordinator.shutdown_drained
 
 
+def test_optical_batch_stop_does_not_return_or_cancel_a_successor(ordinary, monkeypatch):
+    from time import monotonic, sleep
+
+    from netconsole.backend import v2_persistent_catalog as product
+    from netconsole.backend.v2_product_optical_batch import parse_targets
+    from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+
+    f = ordinary
+    with f.runtime.hold_site() as (site, _, __):
+        original = IntegerCatalog(site).get_device(f.ap)
+        backup = next(address for address in original.addresses.items if address.address_id == f.backup)
+    successor_device = f.site.register_device("Successor FIT-AP", kind="fit_ap")
+    f.site.enroll_fit_ap(successor_device, original.controller_id)
+    successor_address = f.site.register_management_address(successor_device, "PRIMARY", "192.0.2.190")
+    first_targets = parse_targets([{
+        "device_id": str(f.ap), "address_id": str(f.backup), "ac_id": str(original.controller_id),
+        "role": backup.role, "address": backup.address,
+    }])
+    successor_targets = parse_targets([{
+        "device_id": str(successor_device), "address_id": str(successor_address), "ac_id": str(original.controller_id),
+        "role": "PRIMARY", "address": "192.0.2.190",
+    }])
+
+    @contextmanager
+    def live_scope(enrollment, **kwargs):
+        view = _ReadOnlySite(f.site.directory, f.site.site_id, Event(), domains=("static",))
+        try:
+            yield view
+        finally:
+            view.closed.set()
+
+    monkeypatch.setattr(product, "open_pinned_live_static_catalog_scope", live_scope)
+    first_id, successor_id = "c" * 32, "d" * 32
+    token = "b" * 32
+    with product.open_v2_persistent_catalog(
+        f.runtime.enrollment, session_token=token, launch_id=f.launch,
+        live_static_enrollment=f.runtime.live_static_enrollment, runtime_admission=f.runtime,
+        runtime_finite_owners={"FIT_AP_OPTICAL": f.coordinator},
+    ) as app, TestClient(app) as client:
+        batch = f.coordinator.batch
+
+        def wait_for_finish():
+            deadline = monotonic() + 5
+            while batch.busy and monotonic() < deadline:
+                sleep(.01)
+            assert not batch.busy
+
+        def stop_first_batch():
+            return client.post(
+                "/api/v2/integer/catalog/fit-ap-optical/batch/stop",
+                params={"site_id": str(f.site.site_id), "requested_launch_id": f.launch, "batch_id": first_id},
+                headers={DESKTOP_SESSION_HEADER: token},
+            )
+
+        f.coordinator.start_batch(first_id, first_targets)
+        wait_for_finish()
+        first_stop, repeated_stop = stop_first_batch(), stop_first_batch()
+        assert first_stop.status_code == repeated_stop.status_code == 200
+        assert first_stop.json() == repeated_stop.json()
+        assert repeated_stop.json()["batch_id"] == first_id
+
+        entered, release = Event(), Event()
+        recover, credential_key = batch.recover, batch._credential_key
+
+        def hold_successor_preflight(store, selected):
+            if selected == successor_targets[0]:
+                entered.set()
+                assert release.wait(10), "successor preflight was not released"
+            return credential_key(store, selected)
+
+        def start_successor_after_recover(group=None):
+            drained = recover(group)
+            if group == first_id:
+                assert drained
+                f.coordinator.start_batch(successor_id, successor_targets)
+                assert entered.wait(5), "successor preflight did not start"
+            return drained
+
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(batch, "_credential_key", hold_successor_preflight)
+                patch.setattr(batch, "recover", start_successor_after_recover)
+                raced_stop = stop_first_batch()
+            for response in (raced_stop, stop_first_batch()):
+                assert response.status_code == 409, response.text
+                assert response.headers["cache-control"] == "no-store"
+            assert not batch._stop.is_set()
+            assert batch.snapshot(summary=True) == {"batch_id": successor_id, "status": "preflight"}
+        finally:
+            release.set()
+            wait_for_finish()
+    assert not f.calls
+
+
 def test_optical_batch_private_line_limit_does_not_expand_other_commands():
     from netconsole.backend.v2_persistent_catalog_child import _read_control
     from netconsole.backend.v2_product_optical_batch import parse_targets
