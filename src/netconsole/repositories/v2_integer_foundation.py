@@ -1063,6 +1063,7 @@ _ADDRESS_CORRECTION_TABLES = {
         "device_state": "SELECT 1 FROM device_state LIMIT 1",
         "device_software_version_current": "SELECT 1 FROM device_software_version_current LIMIT 1",
         "heartbeat_current": "SELECT 1 FROM heartbeat_current LIMIT 1",
+        "mr_mesh_link_current": "SELECT 1 FROM mr_mesh_link_current LIMIT 1",
         "fit_ap_optical_current": "SELECT 1 FROM fit_ap_optical_current LIMIT 1",
         "fit_ap_resource_current": "SELECT 1 FROM fit_ap_resource_current LIMIT 1",
         "switch_lldp_current": "SELECT 1 FROM switch_lldp_current LIMIT 1",
