@@ -16,8 +16,8 @@ from netconsole.backend import v2_product_runtime_syslog_history as replay
 from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
 from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
 from netconsole.services.ground_unattended import integer_syslog_ingress
-from test_v2_product_runtime_heartbeat import runtime_site_fixture, enrolled  # noqa: F401
-from test_v2_product_runtime_syslog import _port
+from test_v2_product_runtime_heartbeat import enrolled  # noqa: F401
+from test_v2_product_runtime_syslog import _port, runtime_site_fixture
 from test_v2_product_heartbeat_approval import _wait
 from test_v2_persistent_syslog_raw_run import runtime_syslog_test_receive_bounds
 
@@ -27,7 +27,7 @@ def test_verified_native_cold_radio_events_preserve_exact_provenance_without_gue
     from test_v2_product_runtime_heartbeat import seed_runtime_heartbeat_catalog as seed
     monkeypatch.setattr("test_v2_product_runtime_heartbeat.seed_runtime_heartbeat_catalog",
                         lambda directory: seed(directory,first_kind="mr"))
-    owned,leaf,_,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    owned,leaf,_,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled,writable_receipt=True)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
     monkeypatch.setattr(integer_syslog_ingress,"_GROUP_WAIT_SECONDS",0.075)
     for module in (raw,history,segment):
