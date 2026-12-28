@@ -21,6 +21,7 @@ from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_liv
 _OPERATIONS = frozenset({
     "FIT_AP_OPTICAL", "SWITCH_LLDP", "AC_MESH_LINK", "MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY", "HEARTBEAT", "SYSLOG",
     "AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY", "CONFIG_SNAPSHOT", "DEVICE_DIAGNOSTIC", "QUICK_PING",
+    "CONFIG_SAVE_FORCE",
 })
 _ROLES = frozenset({"PRIMARY", "BACKUP"})
 _HEX32 = re.compile(r"[0-9a-f]{32}")
@@ -379,10 +380,19 @@ def _prepare_collection_finish(
     config_facts: tuple[tuple[str, str, int, int], ...] | None = None, config_raw_sha256: str | None = None,
 ) -> dict:
     _require_admission_identity(site, admission)
-    if outcome not in {"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED"}:
+    if outcome not in {"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED", "UNCONFIRMED"}:
         raise ValueError("invalid collection task outcome")
     if fact_count is not None and (type(fact_count) is not int or fact_count < 0):
         raise ValueError("invalid collection fact count")
+    if outcome == "UNCONFIRMED" and admission.operation != "CONFIG_SAVE_FORCE":
+        raise ValueError("UNCONFIRMED is reserved for an admitted controlled configuration write")
+    if admission.operation == "CONFIG_SAVE_FORCE":
+        if not advance_task_state:
+            raise ValueError("configuration write must finish Tasks and History together")
+        if outcome not in {"OBSERVED", "FAILED", "CANCELLED", "UNCONFIRMED"}:
+            raise ValueError("configuration write result must preserve its exact outcome")
+        if (outcome == "OBSERVED" and fact_count != 0) or (outcome != "OBSERVED" and fact_count is not None):
+            raise ValueError("configuration write cannot claim collection Facts")
     for value, pattern, label in (
         (raw_receipt_sha256, _HEX64, "raw receipt digest"),
         (raw_file_id, _HEX32, "raw file identity"), (receipt_file_id, _HEX32, "receipt file identity"),
@@ -390,6 +400,12 @@ def _prepare_collection_finish(
         if value is not None and (type(value) is not str or pattern.fullmatch(value) is None):
             raise ValueError(f"invalid {label}")
     raw_binding = (raw_receipt_sha256, raw_file_id, receipt_file_id, raw_locator)
+    if outcome == "UNCONFIRMED" and any(value is None for value in raw_binding):
+        raise ValueError("UNCONFIRMED configuration write requires retained Raw attempt evidence")
+    if admission.operation == "CONFIG_SAVE_FORCE" and outcome == "OBSERVED" and any(
+        value is None for value in raw_binding
+    ):
+        raise ValueError("confirmed configuration write requires committed Raw evidence")
     if admission.operation == "QUICK_PING" and any(value is not None for value in raw_binding):
         raise ValueError("Quick Ping receipts belong to its dedicated completion proof")
     if any(value is not None for value in raw_binding) and any(value is None for value in raw_binding):
@@ -401,7 +417,8 @@ def _prepare_collection_finish(
         raise ValueError("invalid Raw locator")
     completed = _positive(time_ns() if observed_at_ns is None else observed_at_ns, "observed_at_ns")
     state = {"OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY", "FAILED": "FAILED",
-             "CANCELLED": "CANCELLED", "DRAIN_UNCONFIRMED": "DRAIN_UNCONFIRMED"}[outcome]
+             "CANCELLED": "CANCELLED", "DRAIN_UNCONFIRMED": "DRAIN_UNCONFIRMED",
+             "UNCONFIRMED": "UNCONFIRMED"}[outcome]
     facts = ()
     if admission.operation == "CONFIG_SNAPSHOT" and outcome == "OBSERVED":
         if (type(config_facts) is not tuple or len(config_facts) != 2 or fact_count != 2
@@ -425,7 +442,7 @@ def _commit_collection_finish(db, site, admission, *, outcome, fact_count, raw_r
                               raw_file_id, receipt_file_id, raw_locator, error_code, completed,
                               state, facts, config_raw_sha256, advance_task_state):
     _require_committed_admission(db, admission)
-    if admission.operation != "QUICK_PING" and outcome in {"OBSERVED", "RAW_ONLY"} and any(
+    if admission.operation != "QUICK_PING" and outcome in {"OBSERVED", "RAW_ONLY", "UNCONFIRMED"} and any(
         value is None
         for value in (raw_receipt_sha256, raw_file_id, receipt_file_id, raw_locator)
     ):
@@ -461,6 +478,13 @@ def _commit_collection_finish(db, site, admission, *, outcome, fact_count, raw_r
         admission.source_id, admission.generation_id, admission.device_id, admission.address_id,
         admission.role, completed, *receipt_fields,
     )
+    if admission.operation == "CONFIG_SAVE_FORCE" and raw_locator is not None:
+        if raw_file_id == receipt_file_id or raw_locator != f"config_save_force/session-{admission.session_id}/1.raw":
+            raise ValueError("configuration write Raw locator or file identities differ from the exact attempt scope")
+        payload, receipt = _read_committed_collection_raw_pair(site, raw_locator, raw_receipt_sha256)
+        _verify_config_save_force_attempt(
+            raw_locator, admission.session_id, admission.task_id, persisted[0] or completed, payload, json.loads(receipt),
+        )
     if facts:
         from netconsole.repositories.v2_integer_foundation import _verify_exact_table, _CONFIG_SNAPSHOT_FACTS_DDL
         _verify_exact_table(db, "config_snapshot_facts", _CONFIG_SNAPSHOT_FACTS_DDL,
@@ -717,8 +741,12 @@ def _collection_task_status(row) -> CollectionTaskStatus:
     expected_outcome = {
         "COMPLETED": "OBSERVED", "RAW_ONLY": "RAW_ONLY", "FAILED": "FAILED",
         "CANCELLED": "CANCELLED", "DRAIN_UNCONFIRMED": "DRAIN_UNCONFIRMED",
+        "UNCONFIRMED": "UNCONFIRMED",
     }.get(state)
     raw_binding = (raw_digest, raw_file_id, receipt_file_id, raw_locator)
+    if state == "UNCONFIRMED" and (row[2] != "CONFIG_SAVE_FORCE" or row[5] is not None
+                                      or any(value is None for value in raw_binding)):
+        raise ValueError("unconfirmed Tasks row lacks exact configuration write attempt evidence")
     if expected_outcome is None:
         if outcome is not None or completed is not None or any(value is not None for value in raw_binding):
             raise ValueError("nonterminal collection Tasks row contains terminal evidence")
@@ -898,6 +926,7 @@ def _require_raw_tasks_history_binding(site: _ReadOnlySite, item: CollectionHist
         "FAILED": "FAILED",
         "CANCELLED": "CANCELLED",
         "DRAIN_UNCONFIRMED": "DRAIN_UNCONFIRMED",
+        "UNCONFIRMED": "UNCONFIRMED",
     }.get(item.outcome)
     if not site.active() or expected_state is None or task != (
         item.session_id, item.operation, item.source_id, item.generation_id, item.device_id, item.address_id, item.role,
@@ -915,7 +944,7 @@ def read_closed_collection_task(site: _ReadOnlySite, task_id: int) -> Collection
         for attempt in range(2):
             status = read_collection_task(site, task_id)
             if status is None or status.state not in {
-                "COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED",
+                "COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED", "UNCONFIRMED",
             }:
                 return status
             if status.operation != "QUICK_PING" and status.state in {"COMPLETED", "RAW_ONLY"} and (
@@ -935,7 +964,8 @@ def read_closed_collection_task(site: _ReadOnlySite, task_id: int) -> Collection
                     status.completed_at_ns, status.raw_receipt_sha256) != (
                     item.task_id, item.session_id, item.operation,
                     {"OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY", "FAILED": "FAILED",
-                     "CANCELLED": "CANCELLED", "DRAIN_UNCONFIRMED": "DRAIN_UNCONFIRMED"}.get(item.outcome),
+                     "CANCELLED": "CANCELLED", "DRAIN_UNCONFIRMED": "DRAIN_UNCONFIRMED",
+                     "UNCONFIRMED": "UNCONFIRMED"}.get(item.outcome),
                     item.outcome, item.fact_count, item.observed_at_ns, item.raw_receipt_sha256,
             ):
                 if attempt == 0:
@@ -1084,13 +1114,16 @@ def validate_collection_history_tasks_binding(site: _ReadOnlySite, items: tuple[
     expected_states = {
         "OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY", "FAILED": "FAILED",
         "CANCELLED": "CANCELLED", "DRAIN_UNCONFIRMED": "DRAIN_UNCONFIRMED",
+        "UNCONFIRMED": "UNCONFIRMED",
     }
     for item in items:
         raw_binding = (item.raw_receipt_sha256, item.raw_file_id, item.receipt_file_id, item.raw_locator)
         if item.operation == "QUICK_PING":
             if item.outcome != "OBSERVED" or item.fact_count != 3 or any(value is not None for value in raw_binding):
                 raise PermissionError("Quick Ping History must use its dedicated multi-receipt proof")
-        elif item.outcome in {"OBSERVED", "RAW_ONLY"}:
+        elif item.outcome in {"OBSERVED", "RAW_ONLY", "UNCONFIRMED"}:
+            if item.outcome == "UNCONFIRMED" and (item.operation != "CONFIG_SAVE_FORCE" or item.fact_count is not None):
+                raise PermissionError("unconfirmed configuration write lacks exact attempt scope")
             if (type(item.raw_receipt_sha256) is not str or _HEX64.fullmatch(item.raw_receipt_sha256) is None
                     or any(type(value) is not str or _HEX32.fullmatch(value) is None
                            for value in (item.raw_file_id, item.receipt_file_id))
@@ -1386,6 +1419,41 @@ def _read_completed_raw_binding(site, *, operation, locator, source_id, generati
     return item
 
 
+def _read_committed_collection_raw_pair(site, locator, digest, *, syslog=False):
+    raw_root = site.directory.resolve() / "raw"
+    if raw_root.resolve() != raw_root:
+        raise ValueError("collection History Raw layer is redirected")
+    raw_relative = Path(locator)
+    if raw_relative.is_absolute() or ".." in raw_relative.parts:
+        raise ValueError("collection History Raw locator is outside the site Raw layer")
+    raw_path = raw_root / raw_relative
+    if not raw_path.is_relative_to(raw_root) or raw_path.resolve() != raw_path or not raw_path.is_file():
+        raise ValueError("collection History Raw locator is outside the site Raw layer")
+    receipt_path = raw_path.with_suffix(".receipt")
+    if (not receipt_path.is_relative_to(raw_root) or receipt_path.resolve() != receipt_path
+            or not receipt_path.is_file()):
+        raise ValueError("collection History Raw receipt is missing or redirected")
+    receipt_limit = (_COLLECTION_SYSLOG_RECEIPT_MAX_BYTES if syslog
+                     else _COLLECTION_RECEIPT_MAX_BYTES)
+    receipt = _read_bounded(receipt_path, receipt_limit)
+    if sha256(receipt).hexdigest() != digest:
+        raise ValueError("collection History Raw receipt digest differs")
+    payload = _read_bounded(raw_path, _COLLECTION_RAW_MAX_BYTES)
+    if not site.active():
+        raise ValueError("persistent collection History lease ended during Raw read")
+    return payload, receipt
+
+
+def _verify_config_save_force_attempt(locator, session_id, task_id, completed, payload, metadata):
+    expected = {
+        "kind": "config-save-force-attempt", "raw_sha256": sha256(payload).hexdigest(),
+        "task_id": task_id, "session_id": session_id, "observed_at_ns": completed,
+    }
+    if (metadata != expected or locator != f"config_save_force/session-{session_id}/1.raw"
+            or any(type(metadata[name]) is not int for name in ("task_id", "session_id", "observed_at_ns"))):
+        raise ValueError("configuration write Raw receipt differs from the exact attempt scope")
+
+
 def read_collection_raw_evidence(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHistoryItem, bytes, bytes]:
     """Read one indexed Raw payload and its digest-verified committed receipt."""
     item = read_collection_history_task(site, task_id)
@@ -1402,27 +1470,9 @@ def read_collection_raw_evidence(site: _ReadOnlySite, task_id: int) -> tuple[Col
             receipt_sha256=item.raw_receipt_sha256,raw_file_id=item.raw_file_id,receipt_file_id=item.receipt_file_id)
         if indexed != item:
             raise PermissionError("cold failed optical Raw binding changed")
-    raw_root = site.directory.resolve() / "raw"
-    if raw_root.resolve() != raw_root:
-        raise ValueError("collection History Raw layer is redirected")
-    raw_relative = Path(item.raw_locator)
-    if raw_relative.is_absolute() or ".." in raw_relative.parts:
-        raise ValueError("collection History Raw locator is outside the site Raw layer")
-    raw_path = raw_root / raw_relative
-    if not raw_path.is_relative_to(raw_root) or raw_path.resolve() != raw_path or not raw_path.is_file():
-        raise ValueError("collection History Raw locator is outside the site Raw layer")
-    receipt_path = raw_path.with_suffix(".receipt")
-    if (not receipt_path.is_relative_to(raw_root) or receipt_path.resolve() != receipt_path
-            or not receipt_path.is_file()):
-        raise ValueError("collection History Raw receipt is missing or redirected")
-    receipt_limit = (_COLLECTION_SYSLOG_RECEIPT_MAX_BYTES if item.operation == "SYSLOG"
-                     else _COLLECTION_RECEIPT_MAX_BYTES)
-    receipt = _read_bounded(receipt_path, receipt_limit)
-    if sha256(receipt).hexdigest() != item.raw_receipt_sha256:
-        raise ValueError("collection History Raw receipt digest differs")
-    payload = _read_bounded(raw_path, _COLLECTION_RAW_MAX_BYTES)
-    if not site.active():
-        raise ValueError("persistent collection History lease ended during Raw read")
+    payload, receipt = _read_committed_collection_raw_pair(
+        site, item.raw_locator, item.raw_receipt_sha256, syslog=item.operation == "SYSLOG",
+    )
     if item.operation == "SYSLOG" and not item.raw_locator.startswith("machine-transfer/"):
         from netconsole.application.rail_transit.v2_persistent_syslog_segment import verify_indexed_native_syslog_segment
 
@@ -1446,9 +1496,14 @@ def read_collection_raw_evidence(site: _ReadOnlySite, task_id: int) -> tuple[Col
         "SWITCH_PORT_INVENTORY": "switch-port-inventory",
         "CONFIG_SNAPSHOT": "config-snapshot",
         "DEVICE_DIAGNOSTIC": "device-diagnostic",
+        "CONFIG_SAVE_FORCE": "config-save-force-attempt",
     }[item.operation]
     if not isinstance(metadata, dict) or metadata.get("kind") != expected_kind or metadata.get("raw_sha256") != sha256(payload).hexdigest():
         raise ValueError("collection History Raw payload differs from its receipt")
+    if item.operation == "CONFIG_SAVE_FORCE":
+        _verify_config_save_force_attempt(
+            item.raw_locator, item.session_id, item.task_id, item.observed_at_ns, payload, metadata,
+        )
     if item.operation == "AC_FIT_AP_RESOURCES" and not item.raw_locator.startswith("machine-transfer/"):
         capture = metadata.get("capture")
         expected_capture = {
@@ -1494,6 +1549,9 @@ def read_exact_persisted_task_raw(site, task_id:int, session_id:int, receipt_sha
         raise PermissionError("persisted Raw task/receipt scope changed")
     if item.operation=="SYSLOG":
         raise PermissionError("Syslog requires its exact segment proof reader")
+    if item.operation == "CONFIG_SAVE_FORCE":
+        _require_raw_tasks_history_binding(site, item)
+        return item, payload
     if item.outcome=="FAILED" and item.operation=="FIT_AP_OPTICAL":
         verified=read_failed_optical_raw_binding(site,
             admission=CollectionAdmission(item.site_id,item.task_id,item.session_id,item.operation,item.source_id,item.generation_id,item.device_id,item.address_id,item.role),
@@ -1546,7 +1604,7 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
     _require_collection_read_domains(site, "tasks", "static")
     operations = _OPERATIONS | {"QUICK_PING"}
     states = {"ADMITTED", "DISPATCH_CLAIMED", "PREPARATION_ABANDONED", "RUNNING",
-              "COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED"}
+              "COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED", "UNCONFIRMED"}
     if operation is not None and operation not in operations:
         raise ValueError("unknown task operation")
     if state is not None and state not in states:
@@ -1620,7 +1678,10 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
                 op == "FIT_AP_OPTICAL" or op == "CONFIG_SNAPSHOT" and raw_file != receipt_file
                 and _is_confirmed_failed_config_raw(sid, locator, facts, completed, error_code)
             )
-            if (ct is not None and ((persisted,outcome) in {("COMPLETED","OBSERVED"),("RAW_ONLY","RAW_ONLY")} or failed_raw or (op!="SYSLOG" and facts is None and (persisted,outcome)==("CANCELLED","CANCELLED")))
+            unconfirmed_save = (op, persisted, outcome, facts) == (
+                "CONFIG_SAVE_FORCE", "UNCONFIRMED", "UNCONFIRMED", None,
+            )
+            if (ct is not None and (unconfirmed_save or (persisted,outcome) in {("COMPLETED","OBSERVED"),("RAW_ONLY","RAW_ONLY")} or failed_raw or (op!="SYSLOG" and facts is None and (persisted,outcome)==("CANCELLED","CANCELLED")))
                     and completed is not None and _HEX64.fullmatch(receipt or "") and _HEX32.fullmatch(raw_file or "")
                     and _HEX32.fullmatch(receipt_file or "") and bool(locator)):
                 raw_candidates[tid]=(sid,site.site_id,op,source,generation,device,address,role,completed,outcome,facts,receipt,raw_file,receipt_file,locator)

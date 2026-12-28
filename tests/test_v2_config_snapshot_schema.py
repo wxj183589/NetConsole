@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from threading import Event
 import shutil
 import sqlite3
@@ -7,7 +8,7 @@ import pytest
 from netconsole.repositories import v2_integer_foundation as f
 from netconsole.repositories.v2_config_snapshot_schema import (
     upgrade_stopped_config_schema, require_config_snapshot_schema, require_device_diagnostic_schema,
-    require_mr_mesh_current_schema,
+    require_config_save_force_schema, require_mr_mesh_current_schema,
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import (
@@ -81,6 +82,58 @@ def test_stopped_upgrade_preserves_existing_rows_and_allows_actual_new_operation
     finish_collection_task(view,a,outcome="FAILED",error_code="synthetic",observed_at_ns=31)
     with sqlite3.connect(view.directory / "history.sqlite3") as db:
         assert db.execute("SELECT operation FROM collection_history_index ORDER BY task_id").fetchall() == [("HEARTBEAT",), ("CONFIG_SNAPSHOT",)]
+
+
+@pytest.mark.parametrize("save_force_first", [True, False])
+def test_save_force_upgrade_preserves_history_and_composes_with_existing_upgrades(prior, save_force_first):
+    from netconsole.backend.v2_product_closed_config_upgrade import config_upgrade_needed
+    from netconsole.repositories.v2_persistent_collection_tasks import read_closed_collection_task
+
+    view, backup, original = prior
+
+    class Runtime:
+        def hold_site(self):
+            return nullcontext((view, None, None))
+
+    runtime = Runtime()
+    save_force = "CONFIG_SAVE_FORCE_SCHEMA_V1"
+    existing = [
+        "CONFIG_SNAPSHOT_SCHEMA_V1", "MR_SWITCH_HISTORY_SCHEMA_V1", "QUICK_PING_HISTORY_SCHEMA_V1",
+        "MR_CHANNEL_BUSY_SCHEMA_V1", "DEVICE_DIAGNOSTIC_SCHEMA_V1",
+    ]
+    order = [save_force, *existing] if save_force_first else [*existing, save_force]
+    saved = None
+    for capability in order:
+        assert config_upgrade_needed(runtime, capability)
+        for path in view.directory.glob("*.sqlite3"):
+            shutil.copyfile(path, backup / path.name)
+        upgrade_stopped_config_schema(view, backup_root=backup, recheck_stopped=lambda: True, capability=capability)
+        assert not config_upgrade_needed(runtime, capability)
+        if capability == save_force:
+            saved = admit_collection_task(view, operation="CONFIG_SAVE_FORCE", session_id=None, source_id=1,
+                                          generation_id=1, device_id=1, address_id=1, role="PRIMARY")
+            finish_collection_task(view, saved, outcome="FAILED", error_code="COMMAND_NOT_SENT")
+    assert saved is not None
+    require_config_save_force_schema(view)
+    assert all(not config_upgrade_needed(runtime, capability) for capability in order)
+    assert read_closed_collection_task(view, original.task_id).outcome == "FAILED"
+    assert read_closed_collection_task(view, saved.task_id).outcome == "FAILED"
+    with sqlite3.connect(view.directory / "tasks.sqlite3") as db:
+        assert db.execute("SELECT error_code FROM collection_admissions WHERE task_id=?", (saved.task_id,)).fetchone() == (
+            "COMMAND_NOT_SENT",
+        )
+
+
+def test_save_force_upgrade_rolls_back_tasks_and_history_if_stopped_reservation_changes(prior):
+    view, backup, _ = prior
+    held = iter((True, False))
+    with pytest.raises(PermissionError, match="before commit"):
+        upgrade_stopped_config_schema(view, backup_root=backup, recheck_stopped=lambda: next(held),
+                                      capability="CONFIG_SAVE_FORCE_SCHEMA_V1")
+    for file in ("tasks.sqlite3", "history.sqlite3"):
+        assert (view.directory / file).read_bytes() == (backup / file).read_bytes()
+    with pytest.raises(ValueError, match="schema upgrade required"):
+        require_config_save_force_schema(view)
 
 
 def test_stopped_mr_mesh_current_upgrade_is_additive_and_backup_gated(prior):

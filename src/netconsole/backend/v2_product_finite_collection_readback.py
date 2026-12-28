@@ -14,7 +14,10 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
 
 _RAW_LIMIT = 4 * 1024 * 1024
 _RECEIPT_LIMIT = 4096
-_TERMINAL_STATE = {"OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY", "CANCELLED": "CANCELLED", "FAILED": "FAILED"}
+_TERMINAL_STATE = {
+    "OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY", "CANCELLED": "CANCELLED", "FAILED": "FAILED",
+    "UNCONFIRMED": "UNCONFIRMED",
+}
 
 
 def pin_collection_indexes(root, site, held: ExitStack, *, forbidden_ids, expected=None) -> tuple[str, str]:

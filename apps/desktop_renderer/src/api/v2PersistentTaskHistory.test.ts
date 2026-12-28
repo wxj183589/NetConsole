@@ -40,6 +40,28 @@ const row: PersistedTaskRow = {
   admitted_at_ns: '100', completed_at_ns: '101', outcome: 'OBSERVED', fact_count: 1, raw_receipt_sha256: 'b'.repeat(64),
   quick_ping_fact_evidence: null, first_probe_received_at: null, last_probe_received_at: null,
 }
+const unconfirmedSave = { ...row, operation: 'CONFIG_SAVE_FORCE', state: 'UNCONFIRMED',
+  outcome: 'UNCONFIRMED', fact_count: null, admitted_at_ns: 100, completed_at_ns: 101 } as const
+
+it('preserves Raw evidence for a configuration save with an unconfirmed outcome', async () => {
+  mocks.apiRequest.mockResolvedValueOnce({ site_id: scope.siteId, launch_id: scope.launchId,
+    next_cursor: null, unknown_time_count: 0, items: [unconfirmedSave, { ...row, session_id: 50, admitted_at_ns: 90, completed_at_ns: 91 }] })
+  const result = await readPersistedTaskHistory(scope, {
+    operation: '', state: '', cursor: null, signal: new AbortController().signal,
+  })
+  expect(result.items[0]).toEqual(unconfirmedSave)
+})
+
+it.each([{ raw_receipt_sha256: null }, { operation: 'HEARTBEAT' }, { fact_count: 0 }, { outcome: 'FAILED' }])(
+  'rejects an unconfirmed configuration save with inconsistent evidence %o', async invalid => {
+    mocks.apiRequest.mockResolvedValueOnce({ site_id: scope.siteId, launch_id: scope.launchId,
+      next_cursor: null, unknown_time_count: 0, items: [{ ...unconfirmedSave, ...invalid }] })
+    await expect(readPersistedTaskHistory(scope, {
+      operation: '', state: '', cursor: null, signal: new AbortController().signal,
+    })).rejects.toThrow('保存配置任务的原始尝试证据无效')
+  },
+)
+
 function response(items: Record<string, string | null>[]) { return {
   site_id: scope.siteId, launch_id: scope.launchId, task_id: row.task_id, session_id: row.session_id,
   device_id: row.device_id, address_id: row.address_id, role: row.role, observed_at_ns: row.completed_at_ns,
