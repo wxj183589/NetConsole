@@ -14,12 +14,13 @@ export interface DeviceEngineeringAttributes {
   project_phase: EngineeringProjectPhase
   debugging_status: EngineeringParticipation
   work_scope_status: EngineeringWorkScope
+  work_scope_reason: string | null
   updated_at_ns: string | null
 }
 export interface DeviceEngineeringAttributesBatchItem {
   device_id: string
   expected_updated_at_ns: string | null
-  fields: Partial<Pick<DeviceEngineeringAttributes, 'project_phase' | 'debugging_status' | 'work_scope_status'>>
+  fields: Partial<Pick<DeviceEngineeringAttributes, 'project_phase' | 'debugging_status' | 'work_scope_status' | 'work_scope_reason'>>
 }
 export interface DeviceEngineeringAttributesBatchResultItem {
   device_id: IntegerWireId

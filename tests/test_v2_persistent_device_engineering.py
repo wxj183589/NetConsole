@@ -70,3 +70,29 @@ def test_engineering_extension_round_trips_in_canonical_static_snapshot(tmp_path
     imported_root.mkdir()
     imported = initialize_integer_site_from_snapshot(imported_root, 7001, raw)
     assert read_device_engineering(imported, device_id) == saved
+
+
+def test_work_scope_reason_uses_engineering_cas_and_snapshot_round_trip(tmp_path):
+    site, device_id = _site(tmp_path)
+    saved = write_device_engineering(site, device_id, fields={"work_scope_reason": "现场联调阶段"},
+                                     expected_updated_at_ns=None)
+    assert saved.work_scope_reason == "现场联调阶段"
+    page = IntegerCatalog(site).list_inventory_devices()
+    assert page.items[0].work_scope_reason == "现场联调阶段"
+
+    updated = write_device_engineering(site, device_id, fields={"debugging_status": "included"},
+                                       expected_updated_at_ns=saved.updated_at_ns)
+    assert updated.work_scope_reason == "现场联调阶段"
+    assert updated.updated_at_ns != saved.updated_at_ns
+
+    raw = site.export_static_snapshot()
+    assert json.loads(raw)["schema"] == 11
+    imported_root = tmp_path / "reason-imported-root"
+    imported_root.mkdir()
+    imported = initialize_integer_site_from_snapshot(imported_root, 7001, raw)
+    assert read_device_engineering(imported, device_id) == updated
+
+    cleared = write_device_engineering(imported, device_id, fields={"work_scope_reason": None},
+                                       expected_updated_at_ns=updated.updated_at_ns)
+    assert cleared.work_scope_reason is None
+    assert cleared.updated_at_ns != updated.updated_at_ns

@@ -1736,7 +1736,7 @@ it.each(['switch', 'return', 'reopen', 'leave', 'address'] as const)('keeps late
     await open(acA)
     await button('查看已保存光衰').trigger('click'); await flushPromises()
     await button('读取 Tasks / History').trigger('click'); await flushPromises()
-    expect(history()?.props()).toMatchObject({ deviceId: 31, addressId: 131 })
+    expect(history()?.props()).toMatchObject({ deviceId: 31, addressId: 131, addressRole: 'PRIMARY' })
     expect(mocks.getCollectionHistory).toHaveBeenCalledWith(expect.objectContaining({
       deviceId: '31', addressId: '131', operation: 'FIT_AP_OPTICAL',
     }), expect.anything())
@@ -1744,7 +1744,7 @@ it.each(['switch', 'return', 'reopen', 'leave', 'address'] as const)('keeps late
     expect(mocks.requestNativeCollection).toHaveBeenCalledWith({ operation: 'fit-ap', deviceId: '31', addressId: '131' })
     if (transition === 'address') {
       await button('查看已保存光衰', 1).trigger('click'); await flushPromises()
-      expect(history()?.props()).toMatchObject({ deviceId: 31, addressId: 231 })
+      expect(history()?.props()).toMatchObject({ deviceId: 31, addressId: 231, addressRole: 'BACKUP' })
     } else {
       if (transition === 'switch' || transition === 'return') {
         await open(acB)
@@ -1777,7 +1777,7 @@ it.each(['switch', 'return', 'reopen', 'leave', 'address'] as const)('keeps late
     expect(wrapper.text()).not.toContain('7001')
     expect(wrapper.text()).not.toContain('采集结果尚未确认，请勿重复操作。')
     expect(mocks.getNativeOptical).toHaveBeenCalledTimes(opticalReads)
-    if (transition === 'address') expect(history()?.props()).toMatchObject({ deviceId: 31, addressId: 231 })
+    if (transition === 'address') expect(history()?.props()).toMatchObject({ deviceId: 31, addressId: 231, addressRole: 'BACKUP' })
     expect(button('采集当前光衰').attributes('disabled')).toBeUndefined()
   } finally {
     resolveCollection?.({ status: 'unconfirmed' })

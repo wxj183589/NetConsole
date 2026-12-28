@@ -145,6 +145,7 @@ def _wire_item(row) -> dict:
             "project_phase": payload.pop("project_phase"),
             "debugging_status": payload.pop("debugging_status"),
             "work_scope_status": payload.pop("work_scope_status"),
+            "work_scope_reason": payload.pop("work_scope_reason"),
             "updated_at_ns": None if payload["engineering_updated_at_ns"] is None else str(payload["engineering_updated_at_ns"]),
         }
         payload.pop("engineering_updated_at_ns")
@@ -407,6 +408,8 @@ def _syslog_address(value: object) -> dict[str, object] | None:
 def _device_write_values(payload: dict[str, object]) -> dict[str, object | None]:
     if type(payload["name"]) is not str or type(payload["kind"]) is not str:
         raise ValueError("device name and kind are required")
+    if payload["kind"] == "fit_ap":
+        raise ValueError("FIT-AP devices are managed through AC discovery and cannot be written as ordinary devices")
     org = _wire_optional_id(payload["org_id"], allow_none=True)
     if payload["org_id"] is not None and org is None:
         raise ValueError("invalid device organization")
@@ -2734,6 +2737,7 @@ def open_v2_persistent_catalog(
                     results.append({"device_id":encode_id(identity),"status":"SAVED" if value.updated_at_ns != revision else "UNCHANGED",
                         "engineering_attributes":{"project_phase":value.project_phase,"debugging_status":value.debugging_status,
                             "work_scope_status":value.work_scope_status,
+                            "work_scope_reason":value.work_scope_reason,
                             "updated_at_ns":None if value.updated_at_ns is None else str(value.updated_at_ns)}})
                 except DeviceEngineeringConflict:
                     results.append({"device_id":encode_id(identity),"status":"CONFLICT"})

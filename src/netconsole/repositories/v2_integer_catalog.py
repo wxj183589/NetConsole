@@ -37,6 +37,7 @@ class EngineeringInventoryEntry(DeviceInventoryEntry):
     project_phase: str
     debugging_status: str
     work_scope_status: str
+    work_scope_reason: str | None
     engineering_updated_at_ns: int | None
 
 
@@ -175,13 +176,14 @@ def _inventory_device(row: tuple[object, ...]) -> DeviceInventoryEntry:
 def _engineering_inventory_device(row: tuple[object, ...]) -> EngineeringInventoryEntry:
     device = _inventory_device(row)
     from netconsole.repositories.v2_persistent_device_engineering import validate_device_engineering_fields
-    values = {"project_phase": row[7], "debugging_status": row[8], "work_scope_status": row[9]}
+    values = {"project_phase": row[7], "debugging_status": row[8], "work_scope_status": row[9],
+              "work_scope_reason": row[11]}
     if len(validate_device_engineering_fields(values)) != len(values):
         raise ValueError("invalid persisted device engineering attributes")
     return EngineeringInventoryEntry(
         device.device_id, device.name, device.kind, device.org_id, device.retired,
         device.primary_address, device.backup_address, str(row[7]), str(row[8]), str(row[9]),
-        None if row[10] is None else require_id(row[10]),
+        row[11], None if row[10] is None else require_id(row[10]),
     )
 
 
@@ -378,15 +380,22 @@ class IntegerCatalog:
             connection.execute("PRAGMA query_only = ON").close()
             connection.execute("BEGIN").close()
             from netconsole.repositories.v2_persistent_device_engineering import _table
-            if _table(connection):
+            from netconsole.repositories.v2_persistent_device_engineering import _table_reason
+            engineering_present = _table(connection)
+            reason_present = _table_reason(connection)
+            if engineering_present:
                 engineering_columns = (
                     "COALESCE(e.project_phase,'unspecified'),COALESCE(e.debugging_status,'unspecified'),"
-                    "COALESCE(e.work_scope_status,'included'),e.updated_at_ns"
+                    "COALESCE(e.work_scope_status,'included'),COALESCE(e.updated_at_ns,r.updated_at_ns),r.work_scope_reason"
                 )
                 engineering_join = " LEFT JOIN device_engineering_attributes e ON e.device_id=d.device_id "
             else:
-                engineering_columns = "'unspecified','unspecified','included',NULL"
+                engineering_columns = "'unspecified','unspecified','included',r.updated_at_ns,r.work_scope_reason" if reason_present else "'unspecified','unspecified','included',NULL,NULL"
                 engineering_join = " "
+            if reason_present:
+                engineering_join += " LEFT JOIN device_engineering_reasons r ON r.device_id=d.device_id "
+            elif engineering_present:
+                engineering_join += " LEFT JOIN (SELECT NULL AS device_id,NULL AS work_scope_reason,NULL AS updated_at_ns) r ON 0 "
             with closing(connection.execute(
                 cte + "SELECT " + _INVENTORY_DEVICE_COLUMNS + "," + engineering_columns + " FROM devices d" + engineering_join + " WHERE "
                 + where + " ORDER BY d.device_id LIMIT ?",
