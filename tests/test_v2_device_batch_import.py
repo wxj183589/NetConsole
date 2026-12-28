@@ -137,6 +137,112 @@ def test_name_matched_import_rejects_preview_after_prior_address_changes(admitte
     assert failure.value.errors == [{"line": 0, "message": "预览范围变化，请重新预览"}]
 
 
+def test_import_updates_metadata_without_discarding_multiple_addresses_per_role(admitted):
+    from netconsole.repositories.v2_persistent_device_engineering import read_device_engineering
+
+    site = admitted.site
+    device = admitted.device
+    site.register_management_address(device, "PRIMARY", "192.0.2.2")
+    site.register_management_address(device, "BACKUP", "192.0.2.3")
+    site.register_management_address(device, "BACKUP", "192.0.2.4")
+    with closing(site._open("static", writable=True)) as db, db:
+        db.execute(foundation._DEVICE_ENGINEERING_DDL)
+        before = db.execute("SELECT * FROM management_addresses ORDER BY address_id").fetchall()
+
+    destination = (admitted.line, "line", "line", None)
+    text = ("名称\t类型\t主地址\t备用地址\t设备ID\t原主用地址\t建设阶段\t当前工作状态\t投运状态\n"
+            "renamed\tswitch\t\t\t\t192.0.2.2\t二期\t\t\n")
+    args = ("SITE_PRIMARY_IP", "UPDATE_ONLY")
+    prepared = device_import.preview_device_import(site, text, destination, *args)
+    assert not prepared["errors"] and prepared["rows"][0]["action"] == "UPDATE"
+    results = device_import.create_device_import(site, text, destination, prepared["preview_digest"], *args)
+    (readback,) = device_import.readback_device_import(site, destination, results)
+    assert readback["device_id"] == device and readback["name"] == "renamed"
+    assert readback["primary_address"] is readback["backup_address"] is None
+    assert read_device_engineering(site, device).project_phase == "phase_2"
+    with closing(site._open("static")) as db:
+        assert db.execute("SELECT * FROM management_addresses ORDER BY address_id").fetchall() == before
+
+    repeated = "名称\t类型\t主地址\t备用地址\nrenamed\tswitch\t192.0.2.2\t192.0.2.3\n"
+    prepared = device_import.preview_device_import(site, repeated, destination, "DEVICE_NAME", "UPDATE_ONLY")
+    assert not prepared["errors"] and prepared["rows"][0]["action"] == "UNCHANGED"
+    with closing(site._open("static", writable=True)) as db, db:
+        db.execute("UPDATE management_addresses SET address='192.0.2.5' WHERE address='192.0.2.4'")
+    with pytest.raises(device_import.BatchScopeChanged, match="address readback mismatch"):
+        device_import.readback_device_import(site, destination, results)
+
+
+def test_import_route_updates_one_address_role_without_changing_the_other(admitted):
+    owner = admitted.owner
+    site = admitted.site
+    with owner.metadata_writer().open(runtime=owner) as session:
+        backups = [
+            (session.mutate(lambda current: current.register_management_address(admitted.device, "BACKUP", value)), value)
+            for value in ("192.0.2.3", "192.0.2.4")
+        ]
+    with closing(site._open("static")) as db:
+        primary_id, = db.execute("SELECT address_id FROM management_addresses WHERE role='PRIMARY'").fetchone()
+
+    destination = {"org_id": str(admitted.line), "name": "line", "kind": "line", "parent_org_id": None}
+    payload = {
+        "text": "名称\t类型\t主地址\t备用地址\nbefore\tswitch\t192.0.2.2\t\n",
+        "destination": destination, "match_strategy": "DEVICE_NAME", "write_mode": "UPDATE_ONLY",
+    }
+    prefix = "/api/v2/integer/catalog/devices/batch-create"
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    headers = {"x-netconsole-session": "a" * 32}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        prepared = client.post(prefix + "/preview", params=scope, headers=headers, json=payload)
+        assert prepared.status_code == 200 and not prepared.json()["errors"], prepared.text
+        committed = client.post(prefix, params=scope, headers=headers,
+                                json=payload | {"preview_digest": prepared.json()["preview_digest"]})
+        assert committed.status_code == 200, committed.text
+        row, = committed.json()["rows"]
+        assert (row["device_id"], row["primary_address"], row["backup_address"]) == (admitted.device, "192.0.2.2", None)
+        assert "_preserved_addresses" not in row
+    with closing(site._open("static")) as db:
+        assert db.execute("SELECT address_id,address FROM management_addresses ORDER BY address_id").fetchall() == [
+            (primary_id, "192.0.2.2"), *backups,
+        ]
+
+
+@pytest.mark.parametrize(("primary", "backup", "reason"), [
+    ("192.0.2.19", "", "多条主地址"), ("", "__CLEAR__", "多条备用地址"),
+])
+def test_import_refuses_to_change_an_ambiguous_address_role(admitted, primary, backup, reason):
+    site = admitted.site
+    site.register_management_address(admitted.device, "PRIMARY", "192.0.2.2")
+    site.register_management_address(admitted.device, "BACKUP", "192.0.2.3")
+    site.register_management_address(admitted.device, "BACKUP", "192.0.2.4")
+    destination = (admitted.line, "line", "line", None)
+    text = f"名称\t类型\t主地址\t备用地址\nbefore\tswitch\t{primary}\t{backup}\n"
+    args = ("DEVICE_NAME", "UPDATE_ONLY")
+    prepared = device_import.preview_device_import(site, text, destination, *args)
+    assert prepared["preview_digest"] is None
+    assert reason in prepared["errors"][0]["message"]
+    static = site.directory / "static.sqlite3"
+    before = static.read_bytes()
+    with pytest.raises(device_import.DeviceImportRejected) as failure:
+        device_import.create_device_import(site, text, destination, "0" * 64, *args)
+    assert reason in failure.value.errors[0]["message"] and static.read_bytes() == before
+
+
+@pytest.mark.parametrize(("name", "mode"), [("new switch", "CREATE_ONLY"), ("before", "UPDATE_ONLY")])
+def test_import_detects_other_devices_secondary_primary_address(admitted, name, mode):
+    site = admitted.site
+    peer = site.save_device("peer", kind="switch", org_id=admitted.line, primary_address="192.0.2.31")
+    site.register_management_address(peer, "PRIMARY", "192.0.2.32")
+    site.register_management_address(peer, "PRIMARY", "192.0.2.33")
+    destination = (admitted.line, "line", "line", None)
+    text = f"名称\t类型\t主地址\t备用地址\n{name}\tswitch\t192.0.2.32\t\n"
+    prepared = device_import.preview_device_import(site, text, destination, "DEVICE_NAME", mode)
+    assert prepared["preview_digest"] is None
+    assert prepared["errors"] == [{"line": 0, "message": "变更后的主地址 192.0.2.32 与当前设备冲突"}]
+
+
 @pytest.mark.parametrize("source_format", ["csv", "xlsx"])
 def test_uploaded_address_edit_cannot_bypass_formal_preview_and_commit(admitted, source_format):
     from netconsole.services import v2_v1_device_csv_adapter as csv_adapter
