@@ -111,6 +111,8 @@ FIT-AP 详情已提供站点、里程、点位说明和方向保存入口；保�
 
 ## FIT-AP 离线身份连续性
 
+V2 FIT-AP 详情可按登记的主用或备用管理地址查看光衰历史，已退役的 AP 或 AC 也可读取。AP 更换所属 AC 后，本机历史继续按原 AP 和管理地址标识查询，采集时 AC ID 以该次 Raw 收据为准。
+
 FIT-AP 刷新将 `ap_uuid`、合法完整的 `ap_mac`、`serial_number`、`ap_name` 和 `model` 视为稳定身份字段。本次采集明确返回的有效值优先；本次值为空时，Repository 按当前 FIT-AP 资源、相同 `ap_uuid` 的 `ap_entities`、资源历史和资源快照顺序恢复最后有效值。恢复会记录 `FIT_AP_STATIC_IDENTITY_PRESERVED`，但不会把历史值伪装成本次 AC 命令的新观测，也不会从外观像 MAC 的 AP 名称推导物理 MAC。
 
 当离线行同时缺少 UUID、序列号和 MAC 时，名称连续性只用于同一 `ac_device_uuid` 的本次 FIT-AP 资源写回：本批次名称和历史候选都必须唯一，双方都有 APID 时还必须一致。同名歧义或 APID 冲突会保留为新身份并记录诊断，不选择第一条候选；该规则不进入 AP Identity 查询或 MESH Peer 匹配。

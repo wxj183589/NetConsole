@@ -45,7 +45,7 @@ import { getSwitchLldpPage } from '../../api/v2SwitchLldp'
 import type { SwitchLldpPage } from '../../api/v2SwitchLldpScope'
 import { listIntegerInventory, getIntegerInventoryDetail } from '../../api/v2DeviceInventory'
 import type { InventoryDevice, InventoryDetail, InventoryPage } from '../../api/v2DeviceInventory'
-import { validIntegerId, listIntegerCatalogOrganizations } from '../../api/v2IntegerCatalog'
+import { integerQuickPingIdText, validIntegerId, listIntegerCatalogOrganizations } from '../../api/v2IntegerCatalog'
 import type { IntegerCatalogDevice, IntegerCatalogOrganization, IntegerWireId } from '../../api/v2IntegerCatalog'
 import type { MrHistoryTarget } from '../../api/v2NativeMrHistory'
 import { useAcManagementStore } from '../../stores/acManagement'
@@ -353,9 +353,16 @@ let nativeAcResourceRequest: AbortController | undefined
 const nativeApDetail = ref<InventoryDetail>()
 const nativeOpticalPage = ref<FitApOpticalPage>()
 const nativeOpticalAddress = ref<IntegerWireId>()
-const nativeOpticalAddressRole = computed(() => nativeApDetail.value?.addresses.items
-  .find(address => String(address.address_id) === String(nativeOpticalAddress.value))?.role)
-const nativeOpticalHistoryRevision = ref(0)
+const nativeOpticalHistorySelection = ref<IntegerWireId>()
+const nativeOpticalHistoryAddress = computed(() => {
+  const selected = integerQuickPingIdText(nativeOpticalHistorySelection.value ?? nativeOpticalAddress.value)
+  if (selected === null) return undefined
+  const addresses = nativeApDetail.value?.addresses.items.filter(address => integerQuickPingIdText(address.address_id) === selected)
+  const address = addresses?.length === 1 ? addresses[0] : undefined
+  return address && (address.role === 'PRIMARY' || address.role === 'BACKUP') ? address : undefined
+})
+const nativeOpticalHistoryRevisions = reactive(new Map<string, number>())
+const nativeOpticalHistoryRevision = computed(() => nativeOpticalHistoryRevisions.get(String(nativeOpticalHistoryAddress.value?.address_id)) ?? 0)
 const nativeOpticalBusy = ref(false)
 const nativeOpticalError = ref('')
 const nativeCollectionOwner = computed(() => {
@@ -584,7 +591,7 @@ async function collectNativeFitApOptical(addressId: IntegerWireId): Promise<void
   const detail = nativeApDetail.value
   const controller = nativeController.value
   const owner = nativeCollectionOwner.value
-  if (!owner || !detail || !controller || pendingFitApOptical.has(owner)
+  if (!owner || !detail || detail.device.retired || !controller || controller.retired || pendingFitApOptical.has(owner)
     || detail.controller_id === null || nativeId(detail.controller_id) !== nativeId(controller.device_id)) return
   const deviceId = nativeId(detail.device.device_id)
   const targetAddressId = nativeId(addressId)
@@ -602,7 +609,9 @@ async function collectNativeFitApOptical(addressId: IntegerWireId): Promise<void
   try {
     const result = await requestV2NativeCollection({ operation: 'fit-ap', deviceId, addressId: targetAddressId })
     if (!isCurrent()) return
-    if (result.status !== 'unconfirmed') nativeOpticalHistoryRevision.value += 1
+    if (result.status !== 'unconfirmed') {
+      nativeOpticalHistoryRevisions.set(targetAddressId, (nativeOpticalHistoryRevisions.get(targetAddressId) ?? 0) + 1)
+    }
     if (result.status === 'observed') ElMessage.success('AP 光衰已采集并发布到 V2 当前事实；原始数据已保存。')
     else if (result.status === 'raw_only') ElMessage.warning('AP 光衰原始数据已保存，但当前事实尚未发布。')
     else throw new Error(result.status === 'unconfirmed' ? '采集结果尚未确认，请勿重复操作。' : 'AP 光衰采集失败，未发布当前事实。')
@@ -719,6 +728,15 @@ async function readNativeOptical(addressId: IntegerWireId, after?: string): Prom
   } catch {
     if (request === nativeOpticalRequest && !request.signal.aborted && key === nativeKey.value) nativeOpticalError.value = '当前光衰无法读取；不代表光衰正常或设备离线。'
   } finally { if (request === nativeOpticalRequest) { nativeOpticalRequest = undefined; nativeOpticalBusy.value = false } }
+}
+function openNativeOpticalHistory(addressId: IntegerWireId): void {
+  const scope = nativeScope.value
+  const controller = nativeController.value
+  const detail = nativeApDetail.value
+  if (!scope || !controller || !detail || !nativeApVisible.value || detail.controller_id == null
+    || String(detail.site_id) !== scope.siteId || detail.launch_id !== scope.launchId
+    || nativeId(detail.controller_id) !== nativeId(controller.device_id)) return
+  nativeOpticalHistorySelection.value = addressId
 }
 function nativeObservationTime(value: string): string {
   if (!validIntegerId(value)) return '未知'
@@ -914,6 +932,8 @@ function resetNativeApDetail(): void {
   nativeApDetailGeneration++
   nativeCollectionError.value = ''
   resetNativeOptical()
+  nativeOpticalHistorySelection.value = undefined
+  nativeOpticalHistoryRevisions.clear()
   resetNativeSwitchAssociation()
   nativeDetailRequest?.abort()
   nativeDetailRequest = undefined
@@ -2369,11 +2389,23 @@ function formatBytes(value: number): string {
           <p>所属 AC：{{ nativeApDetail.controller_name || nativeController?.name || '未知' }} · {{ nativeApDetail.device.retired ? '已退役' : '已登记' }}</p>
           <p v-for="address in nativeApDetail.addresses.items" :key="String(address.address_id)">
             {{ address.role === 'PRIMARY' ? '主管理' : '备用' }} · {{ address.address }}
+            <el-button v-if="address.role === 'PRIMARY' || address.role === 'BACKUP'" link type="primary"
+              :aria-pressed="nativeOpticalHistoryAddress?.address_id === address.address_id"
+              @click="openNativeOpticalHistory(address.address_id)">查看光衰历史</el-button>
             <el-button v-if="!nativeApDetail.device.retired && !nativeController?.retired" link type="primary" :disabled="nativeOpticalBusy" @click="readNativeOptical(address.address_id)">查看已保存光衰</el-button>
-            <el-button v-if="canRequestV2NativeCollection('fit-ap', nativeId(nativeApDetail.device.device_id), nativeId(address.address_id))" link type="primary" :loading="nativeCollectionBusy" :disabled="nativeCollectionBusy" @click="collectNativeFitApOptical(address.address_id)">采集当前光衰</el-button>
+            <el-button v-if="!nativeApDetail.device.retired && !nativeController?.retired && canRequestV2NativeCollection('fit-ap', nativeId(nativeApDetail.device.device_id), nativeId(address.address_id))" link type="primary" :loading="nativeCollectionBusy" :disabled="nativeCollectionBusy" @click="collectNativeFitApOptical(address.address_id)">采集当前光衰</el-button>
           </p>
           <p v-if="!nativeApDetail.addresses.items.length">无已登记管理地址</p>
           <p v-if="nativeApDetail.addresses.has_more">首批地址已显示，更多地址尚未读取。</p>
+          <section v-if="nativeHistorySiteId && nativeOpticalHistoryAddress">
+            <h4>光衰历史 · {{ nativeOpticalHistoryAddress.role === 'PRIMARY' ? '主管理' : '备用' }} · {{ nativeOpticalHistoryAddress.address }}</h4>
+            <V2CollectionHistoryPanel
+              :key="`fit-ap-optical-history-${nativeOpticalHistorySelection ?? ''}-${nativeOpticalHistoryAddress.address_id}-${nativeOpticalHistoryRevision}`"
+              :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="FIT_AP_OPTICAL"
+              :device-id="nativeApDetail.device.device_id" :address-id="nativeOpticalHistoryAddress.address_id"
+              :address-role="nativeOpticalHistoryAddress.role"
+              :auto-load="nativeOpticalHistorySelection !== undefined || nativeOpticalHistoryRevision > 0" />
+          </section>
           <p>在线状态：未知</p>
           <section class="content-card" data-testid="native-fit-ap-resource-detail">
             <h4>当前 AC 资源观测</h4>
@@ -2445,13 +2477,6 @@ function formatBytes(value: number): string {
             <el-button :disabled="nativeOpticalAddress == null" @click="nativeOpticalAddress != null && readNativeOptical(nativeOpticalAddress)">返回光衰首页</el-button>
             <el-button :disabled="nativeOpticalPage.next_cursor === null" @click="nativeOpticalAddress != null && nativeOpticalPage.next_cursor !== null && readNativeOptical(nativeOpticalAddress,nativeOpticalPage.next_cursor)">下一页光衰</el-button>
           </template>
-          <V2CollectionHistoryPanel
-            v-if="nativeHistorySiteId && nativeOpticalAddress != null"
-            :key="`fit-ap-optical-history-${nativeOpticalHistoryRevision}`"
-            :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="FIT_AP_OPTICAL"
-            :device-id="nativeApDetail.device.device_id" :address-id="nativeOpticalAddress"
-            :address-role="nativeOpticalAddressRole"
-            :auto-load="nativeOpticalHistoryRevision > 0" />
           <V2CollectionHistoryPanel
             v-if="nativeHistorySiteId && nativeSwitchAssociation?.switch_device_id != null && nativeSwitchAssociation.switch_address_id != null"
             :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="SWITCH_LLDP"

@@ -24,6 +24,7 @@ const mocks = vi.hoisted(() => ({
   listInventory: vi.fn(),
   getInventoryDetail: vi.fn(),
   getNativeOptical: vi.fn(),
+  getLocalOpticalHistory: vi.fn(),
   getNativeAcWebTarget: vi.fn(),
   getNativeAcResourceCurrent: vi.fn(),
   getNativeFitApResourceDetail: vi.fn(),
@@ -65,7 +66,9 @@ vi.mock('../../platform/v2NativeCollection', async importOriginal => ({
   requestV2NativeCollection: mocks.requestNativeCollection,
 }))
 vi.mock('../../api/v2IntegerCatalog', async (importOriginal) => ({ ...await importOriginal<typeof import('../../api/v2IntegerCatalog')>(), listIntegerCatalogOrganizations: mocks.listNativeOrgs }))
-vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: mocks.getNativeOptical }))
+vi.mock('../../api/v2FitApOptical', () => ({
+  getFitApOpticalPage: mocks.getNativeOptical, getLocalOpticalHistory: mocks.getLocalOpticalHistory,
+}))
 vi.mock('../../api/v2FitApResources', () => ({
   getFitApAcWebTarget: mocks.getNativeAcWebTarget, getFitApResourceCurrent: mocks.getNativeAcResourceCurrent,
   getFitApResourceDetail: mocks.getNativeFitApResourceDetail, getFitApUnauthenticatedCurrent: mocks.getNativeUnauthenticated,
@@ -1984,6 +1987,74 @@ it.each(['switch', 'return', 'reopen', 'leave', 'address'] as const)('keeps late
     resolveCollection?.({ status: 'unconfirmed' })
     resolveHistory?.({})
     wrapper.unmount()
+    clearSiteContext()
+    setSiteContextMode('legacy')
+    mocks.nativeBinding = undefined
+    mocks.runtimeCollectionOperations = []
+    await flushPromises()
+  }
+})
+
+it.each(['reassigned', 'retired AP', 'retired AC'] as const)('opens exact FIT-AP optical History in the %s case without reading Current or collecting', async state => {
+  const scope = { siteId: '12', launchId: 'a'.repeat(32) }
+  const wire = { site_id: scope.siteId, launch_id: scope.launchId }
+  const ac = { device_id: 21, name: 'Current AC', kind: 'ac', org_id: null, retired: state === 'retired AC', primary_address: null, backup_address: null }
+  const ap = { device_id: 31, name: 'AP A', kind: 'fit_ap', org_id: null, retired: state === 'retired AP', primary_address: '192.0.2.31', backup_address: '192.0.2.131' }
+  const empty = { items: [], next_cursor: null, has_more: false }
+  const addresses = [{ address_id: 131, role: 'PRIMARY', address: ap.primary_address },
+    { address_id: 231, role: 'BACKUP', address: ap.backup_address }]
+  mocks.nativeBinding = scope
+  mocks.runtimeCollectionOperations = ['fit-ap']
+  mocks.listInventory.mockReset().mockResolvedValue({ ...wire, ...empty, items: [ac] })
+  mocks.listNativeOrgs.mockReset().mockResolvedValue({ ...wire, ...empty })
+  mocks.getInventoryDetail.mockReset().mockImplementation(async (_site: string, id: string) => {
+    const device = id === String(ac.device_id) ? ac : ap
+    return { ...wire, device, ports: empty, addresses: device === ap ? { ...empty, items: addresses } : empty,
+      fit_aps: device === ac ? { ...empty, items: [ap] } : empty,
+      fit_ap_summary: { total: 1, retired: Number(ap.retired), unassigned: 1, segment_unrecorded: 1 },
+      controller_id: device === ap ? ac.device_id : null, controller_name: device === ap ? ac.name : null }
+  })
+  mocks.getCollectionHistory.mockReset().mockImplementation(async ({ addressId }: { addressId: string }) => ({
+    ...wire, operation: 'FIT_AP_OPTICAL', device_id: ap.device_id, address_id: addressId,
+    evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [], next_cursor: null,
+  }))
+  const capturedAcId = '9007199254740997'
+  mocks.getLocalOpticalHistory.mockReset().mockResolvedValue({
+    items: [{ task_id: '12', role: 'BACKUP', address: ap.backup_address, ac_id: capturedAcId,
+      captured_at_ns: '100', completed_at_ns: '200',
+      observations: [{ interface: 'GE1/0/2', rx_dbm: -7.55, tx_dbm: 0 }] }], scanned_count: 1, next_cursor: null,
+  })
+  mocks.getNativeOptical.mockReset()
+  mocks.requestNativeCollection.mockReset()
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({ ...wire, revision: scope.launchId, display_name: 'Fixture' })
+  const wrapper = mountView(optical(), '', WirelessWorkbenchView, { RouterLink: passthrough })
+  const buttons = (label: string) => wrapper.findAll('button').filter(candidate => candidate.text() === label)
+  try {
+    await vi.dynamicImportSettled(); await flushPromises()
+    const acLabel = ac.name + (ac.retired ? '（已退役）' : '')
+    await buttons(acLabel)[0]!.trigger('click'); await flushPromises()
+    await buttons('详情')[0]!.trigger('click'); await flushPromises()
+    expect(buttons('查看光衰历史')).toHaveLength(2)
+    expect(buttons('查看已保存光衰')).toHaveLength(ac.retired || ap.retired ? 0 : 2)
+    expect(buttons('采集当前光衰')).toHaveLength(ac.retired || ap.retired ? 0 : 2)
+    for (const [index, address] of addresses.entries()) {
+      await buttons('查看光衰历史')[index]!.trigger('click'); await flushPromises()
+      const history = wrapper.findAllComponents(V2CollectionHistoryPanel).find(panel => panel.props('operation') === 'FIT_AP_OPTICAL')
+      expect(history?.props()).toMatchObject({ siteId: scope.siteId, launchId: scope.launchId,
+        deviceId: ap.device_id, addressId: address.address_id, addressRole: address.role, autoLoad: true })
+      expect(mocks.getCollectionHistory).toHaveBeenLastCalledWith({ ...scope, operation: 'FIT_AP_OPTICAL',
+        deviceId: String(ap.device_id), addressId: String(address.address_id), role: address.role }, expect.anything())
+    }
+    await wrapper.get('[data-testid=local-optical-history]').trigger('click'); await flushPromises()
+    expect(mocks.getLocalOpticalHistory).toHaveBeenCalledExactlyOnceWith({ ...scope, fitApId: ap.device_id,
+      addressId: addresses[1].address_id }, expect.anything(), expect.any(AbortSignal))
+    expect(wrapper.get('[aria-label="本机光衰历史数值"] tbody tr td:nth-child(2)').text()).toBe(capturedAcId)
+    expect(mocks.getNativeOptical).not.toHaveBeenCalled()
+    expect(mocks.requestNativeCollection).not.toHaveBeenCalled()
+  } finally {
+    wrapper.unmount()
+    mocks.getLocalOpticalHistory.mockReset()
     clearSiteContext()
     setSiteContextMode('legacy')
     mocks.nativeBinding = undefined
