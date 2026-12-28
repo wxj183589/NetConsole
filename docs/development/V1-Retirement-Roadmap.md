@@ -4,7 +4,7 @@
 
 ## 当前结论
 
-R0 基线和保全准备、R1 P0 原生接管仍在推进，V1 尚未停止日常生产使用，也未达到退役门槛。当前核对点为 nc-v2@5bb0692128923c110d47ef8ac18bf8b80797a3cf，GitHub 远端独立回读一致。A081 接管文档基线、B076 Quick Ping Raw 保存入口、D080 设备导入组织 org_id 回读校验已进入主线；B077 源提交 1daf73dec 的 Quick Ping checkpoint 恢复补丁与主线提交 5bb069212 的代码树一致，恢复路径新增唯一/精确/未领取 collection admission 检查。P0-07 仍为 PARTIAL，因为全业务 Raw/History 查询、回放、导出和长周期验证未闭环。P0-19 的组织回读已修复，工程字段显式清除和现场 CSV 适配仍有缺口。resident Heartbeat plan/scheduler lease 恢复、P0-17 predicate、P0-18 MR Current producer 与车辆历史闭环、V1 历史资产清单、Windows/真实设备/长稳验收仍待完成。V1 数据根和原始资产本轮没有读取或变更。
+R0 基线和保全准备、R1 P0 原生接管仍在推进，V1 尚未停止日常生产使用，也未达到退役门槛。当前核对点为 nc-v2@c4da08c7eb654de016aaf8c6ff227381a35eabb8，GitHub 远端独立回读一致。A081 接管文档基线、B076 Quick Ping Raw 保存入口、D080 设备导入组织 org_id 回读校验和 B077 Quick Ping checkpoint 恢复校验已进入主线。A079 MR/MESH recovery 的提交已通过 patch-id 与主线核对并确认等价集成。C072 FIT-AP 光衰续导 Current 校验源提交 c47b96709 与主线 a0551e19d patch-id 匹配；C 线在当前基线报告相关定向测试 42 passed、1 warning。P0-07 全业务 Raw/History 消费者仍 PARTIAL；P0-17 predicate、P0-19 工程属性清除、Heartbeat resident plan/scheduler lease 恢复、P0-18 MR Current producer、V1 历史资产清单、Windows/真实设备/长稳验收仍待完成。V1 数据根和原始资产本轮没有读取或变更。
 
 ## 阶段路线
 
@@ -21,7 +21,7 @@ R0 基线和保全准备、R1 P0 原生接管仍在推进，V1 尚未停止日�
 - 完成四库、整数身份和统一采集引擎的正式调用链。
 - 完成 AC/FIT-AP、交换机/LLDP、轨旁 AP、Syslog、Quick Ping、Heartbeat、MESH、MR、History/Raw、设备管理和导出。
 - 完成无人值守的启动、停止、排空、归档、恢复和父子任务生命周期。
-- 5bb069212 检查点包含 B075 Heartbeat Current consumer、E081 Native Vehicle History（含 MR Channel Busy History）、D078 CSV 续导、D080 org_id 事务读回校验、B076 Quick Ping Raw 保存入口及 B077 Quick Ping checkpoint 恢复校验，并包含 C072/F087 既有修复。B077 源提交 1daf73dec 与主线 5bb069212 的代码树一致。P0-07 全业务 Raw/History 消费者仍 PARTIAL。P0-19 组织读回已修复，工程字段显式清除仍待实现/验收。resident Heartbeat plan/scheduler lease 恢复、P0-17 predicate、P0-18 MR Current 来源、现场 CSV 分布/权限和 V1 历史批量导入（暂缓）仍待处理。
+- c4da08c7 检查点包含 B075 Heartbeat Current consumer、E081 Native Vehicle History（含 MR Channel Busy History）、D078 CSV 续导、D080 org_id 事务读回校验、B076 Quick Ping Raw 保存入口及 B077 Quick Ping checkpoint 恢复校验。A079 MR/MESH recovery 的两个提交已按等价 patch-id 确认进入主线：dcfbf6f2e 对应 f61adf6bb，b5babffbb 对应 97bb4a683；runtime admission 启动调用和主线测试均已核实，旧任务分支定向测试曾记 48 passed，本轮未重跑。C072 是 FIT-AP 光衰续导 Current 校验，不是 12-column resume fix；源 c47b96709 与主线 a0551e19d patch-id 一致（另有等价提交 65d452788），C 线在 c4da08c7 上报告相关两套定向测试 42 passed、1 warning。P0-17 predicate、P0-19 工程属性显式清除语义、resident Heartbeat plan/scheduler lease 恢复、P0-18 MR Current 来源、现场 CSV 分布/权限和 V1 历史批量导入（暂缓）仍待处理。
 - 退出条件：每项成熟业务达到源码闭环、定向测试和正式入口，并记录仍待环境验收的边界。
 
 ### R2：产品和环境替代

@@ -2,7 +2,7 @@
 
 ## 当前核对点（2026-12-28）
 
-- V2 主线基线为 nc-v2@5bb0692128923c110d47ef8ac18bf8b80797a3cf，与 github/nc-v2 一致。
+- V2 主线基线为 nc-v2@c4da08c7eb654de016aaf8c6ff227381a35eabb8，与 github/nc-v2 一致。
 - 本轮只刷新代码接管证据，没有读取、递归扫描、复制、迁移或清理 V1 数据根、数据库、原始 MR 日志、Syslog、MESH、Heartbeat、Timeline 或现场工具。
 - B077 Quick Ping checkpoint 恢复补丁只核验 V2 恢复路径和 collection admission，不构成 V1 历史数据盘点或迁移。原始数据资产实物清单、校验值、归档位置和恢复演练仍未完成。
 
