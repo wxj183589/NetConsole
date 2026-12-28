@@ -36,6 +36,7 @@ _MATCH_STRATEGIES = {"SITE_PRIMARY_IP", "DEVICE_NAME"}
 _WRITE_MODES = {"CREATE_ONLY", "UPDATE_ONLY", "UPSERT"}
 _CLEAR = "__CLEAR__"
 _ADDRESS_FIELDS = (("PRIMARY", "primary_address"), ("BACKUP", "backup_address"))
+_INSTALLATION_IDENTITY_CONFLICT = "相同名称、类型、组织及主地址已存在（包括退役）"
 
 
 class DeviceImportRejected(ValueError):
@@ -272,8 +273,19 @@ def _prepare_row(db, line, source, org, match_strategy, write_mode, engineering_
                 _validate_managed_device_target(db, name, kind, org, primary, backup)
             except ValueError as exc:
                 if str(exc) == "ordinary device identity already exists; reconcile before new allocation":
-                    raise ValueError("相同名称、类型、组织及主地址已存在（包括退役）") from exc
+                    raise ValueError(_INSTALLATION_IDENTITY_CONFLICT) from exc
                 raise
+    elif name != target[1] or primary != current_addresses.get("PRIMARY"):
+        # The ordinary editor reserves the full installation identity, including retired peers.
+        primary_addresses = {address for _, address in preserved.get("PRIMARY", ())}
+        if primary is not None:
+            primary_addresses.add(primary)
+        if primary_addresses and any(address in primary_addresses for address, in db.execute(
+            "SELECT a.address FROM devices d JOIN management_addresses a USING(device_id) "
+            "WHERE d.device_id<>? AND d.name=? AND d.kind=? AND d.org_id IS ? AND a.role='PRIMARY'",
+            (target[0], name, kind, org),
+        )):
+            raise ValueError(_INSTALLATION_IDENTITY_CONFLICT)
     attributes = None
     engineering_fields_present = []
     if any(source.get(field, "").strip() for field in ("建设阶段", "当前工作状态", "投运状态", "当前工作状态说明", "投运状态说明")):
