@@ -1171,6 +1171,60 @@ def test_confirmed_switch_vendor_only_on_exact_current_association(inventory):
     assert row["association_state"]=="not_observed" and row["switch_vendor"] is None
 
 
+def test_business_optical_anomaly_filter_pages_verified_matches(inventory, monkeypatch):
+    from netconsole.backend import v2_persistent_trackside_ap as routes
+    from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
+
+    site, scope, ap, missing, _, ac, source, peer, lldp, optics = inventory
+    write_device_metadata(site, ap, vendor=None, model="WA6521", serial=None, expected_updated_at_ns=None)
+    optics(stamp=102, rx=-8.0)
+    late = site.register_device("TEST late AP", kind="fit_ap")
+    site.enroll_fit_ap(late, ac)
+    address = site.register_management_address(late, "PRIMARY", "192.0.2.23")
+    write_device_metadata(site, late, vendor=None, model="WA6521", serial=None, expected_updated_at_ns=None)
+    with closing(site._open("static")) as db:
+        generation = db.execute("SELECT max(generation_id) FROM source_generations WHERE source_id=?", (source,)).fetchone()[0]
+    site.bind_source_device(SourceDeviceKey(source, generation, 5), late)
+    assert _publish_verified_fit_ap_optical(scope, ((late, address, "GE1/0/2", ac, source, generation,
+        102, -9.0, -4.0, "unknown", "unknown", "d" * 64),))
+    lldp([peer, {"neighbor_ip": "192.0.2.23", "neighbor_mac": "aa:bb:cc:dd:ee:01", "local_interface": "GE1/0/3"}], stamp=103)
+
+    monkeypatch.setattr(routes, "read_optical_rx_threshold_snapshot", lambda _: (-7.5, "d" * 64))
+    runtime = SimpleNamespace(enrollment=SimpleNamespace(site_id=site.site_id, root=site.directory.parent), matches=lambda *_: True)
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=_TOKEN)
+    install_persistent_trackside_ap_route(app, scope, _LAUNCH, runtime=runtime)
+    headers = {DESKTOP_SESSION_HEADER: _TOKEN}
+    query = {"site_id": str(site.site_id), "requested_launch_id": _LAUNCH, "optical_anomaly_only": "1"}
+    with TestClient(app) as client:
+        response = client.get(_PATH, params=query | {"limit": 1}, headers=headers)
+        assert response.status_code == 200, response.text
+        page = response.json()
+        assert [row["fit_ap_id"] for row in page["items"]] == [ap]
+        assert page["items"][0]["optical_abnormal"] is True
+        assert page["next_cursor"] == ap and page["scanned_count"] == 3
+        next_page = client.get(_PATH, params=query | {"limit": 1, "after_id": ap}, headers=headers).json()
+        assert [row["fit_ap_id"] for row in next_page["items"]] == [late]
+        assert next_page["next_cursor"] is None
+        planned = client.get(_PATH, params=query | {"planning_state": "segment_recorded"}, headers=headers).json()
+        assert planned["items"] == []
+        unfiltered = client.get(_PATH, params=query | {"optical_anomaly_only": "0"}, headers=headers).json()
+        assert [row["fit_ap_id"] for row in unfiltered["items"]] == [ap, missing, late]
+        assert client.get(_PATH, params=query | {"optical_anomaly_only": "x"}, headers=headers).status_code == 400
+        assert client.get(_PATH, params=query | {"site_id": "1"}, headers=headers).status_code == 409
+        assert client.get(_PATH + "/export", params=query | {"mode": "filtered", "planning_state": "not_recorded"},
+            headers=headers).status_code == 400
+        monkeypatch.setattr(routes, "read_optical_rx_threshold_snapshot", lambda _: (None, None))
+        assert client.get(_PATH, params=query, headers=headers).status_code == 503
+
+    static_only = _ReadOnlySite(site.directory, site.site_id, scope.closed, domains=("static",))
+    with pytest.raises(ValueError, match="evidence unavailable"):
+        read_trackside_ap_business(static_only, optical_anomaly_only=True,
+            optical_threshold_dbm=-7.5, optical_settings_version="d" * 64)
+    with pytest.raises(ValueError, match="anomaly filter"):
+        read_trackside_ap_business(scope, optical_anomaly_only="1")
+
+
 @pytest.mark.parametrize("extra",[121,1001])
 def test_native_filter_crosses_empty_pages_before_actual_matches_and_rejects_scan_limit(inventory,monkeypatch,extra):
     from netconsole.repositories import v2_persistent_trackside_ap as reader
