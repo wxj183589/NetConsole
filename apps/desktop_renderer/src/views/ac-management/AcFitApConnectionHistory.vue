@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   getAcFitApConnectionHistoryPage, type AcFitApConnectionHistoryPage, type AcFitApConnectionHistoryTarget,
   type AcFitApConnectionObservation,
@@ -13,10 +13,11 @@ const emit = defineEmits<{ close: [] }>()
 
 const visible = ref(true)
 const page = ref<AcFitApConnectionHistoryPage>()
-const observations = ref<AcFitApConnectionHistoryPage['observations']>([])
+const observations = computed(() => page.value?.observations ?? [])
 const loading = ref(false)
 const error = ref('')
 const days = ref(1)
+const pageNumber = ref(0)
 const saving = ref<string>()
 const saveNotice = ref('')
 let beforeNs = ''
@@ -95,7 +96,7 @@ async function load(next = false) {
     resetSave()
     beforeNs = String(BigInt(Date.now()) * 1_000_000n)
     page.value = undefined
-    observations.value = []
+    pageNumber.value = 0
   }
   const fromNs = String(BigInt(beforeNs) - BigInt(days.value) * 86_400_000_000_000n)
   loading.value = true
@@ -106,7 +107,7 @@ async function load(next = false) {
     })
     if (!active.signal.aborted) {
       page.value = result
-      observations.value = [...observations.value, ...result.observations]
+      pageNumber.value = next ? pageNumber.value + 1 : 1
     }
   } catch {
     if (!active.signal.aborted) error.value = '读取 FIT-AP 连接记录历史失败'
@@ -148,7 +149,7 @@ onBeforeUnmount(() => {
       <table v-if="observations.length">
         <thead><tr><th>采集时间</th><th>当次 AP / APID</th><th>连接记录状态</th><th>记录 IP</th><th>设备记录时间</th><th>任务 / 会话</th><th>证据</th></tr></thead>
         <tbody>
-          <tr v-for="row in observations" :key="row.task_id">
+          <tr v-for="row in observations" :key="`${row.observed_at_ns}:${row.task_id}`">
             <td>{{ observationTime(row.observed_at_ns) }}</td>
             <template v-if="row.record">
               <td>{{ row.record.ap_name }} / {{ row.record.apid }}</td>
@@ -164,13 +165,17 @@ onBeforeUnmount(() => {
         </tbody>
       </table>
       <p v-else>该采集时间范围无完整 AC 资源历史。</p>
-      <el-button v-if="page.next_cursor" :disabled="loading" @click="load(true)">下一页</el-button>
+      <div class="history-pagination">
+        <span>第 {{ pageNumber }} 页（每页最多 16 条）</span>
+        <el-button v-if="page.next_cursor" :disabled="loading" @click="load(true)">下一页</el-button>
+      </div>
     </div>
   </el-dialog>
 </template>
 
 <style scoped>
 .connection-history-table { overflow-x: auto; }
+.history-pagination { align-items: center; display: flex; justify-content: space-between; margin-top: 8px; }
 table { border-collapse: collapse; margin: 12px 0; width: 100%; }
 th, td { border-bottom: 1px solid var(--el-border-color-light); padding: 8px; text-align: left; }
 </style>
