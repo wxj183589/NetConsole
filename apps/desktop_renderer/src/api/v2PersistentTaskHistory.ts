@@ -5,12 +5,12 @@ export const taskHistoryOperations = {
   QUICK_PING: 'Quick Ping', HEARTBEAT: 'Heartbeat', SYSLOG: 'Syslog', FIT_AP_OPTICAL: '轨旁 AP 光衰',
   SWITCH_LLDP: '交换机 LLDP', SWITCH_PORT_INVENTORY: '交换机端口', AC_FIT_AP_RESOURCES: 'AC / FIT-AP',
   AC_MESH_LINK: 'AC MESH', MR_MESH_LINK: 'MR MESH', MR_MESH_SWITCH_HISTORY: 'MR 主链路切换记录', CONFIG_SNAPSHOT: '配置采集',
-  DEVICE_DIAGNOSTIC: '设备诊断',
+  DEVICE_DIAGNOSTIC: '设备诊断', CONFIG_SAVE_FORCE: '保存设备配置',
 }
 export const taskHistoryStates = {
   ADMITTED: '已接纳', DISPATCH_CLAIMED: '已取得执行权', PREPARATION_ABANDONED: '准备已放弃',
   RUNNING: '记录为运行中', COMPLETED: '已完成', RAW_ONLY: '仅原始数据', FAILED: '失败',
-  CANCELLED: '已取消', DRAIN_UNCONFIRMED: '排空未确认',
+  CANCELLED: '已取消', DRAIN_UNCONFIRMED: '排空未确认', UNCONFIRMED: '保存结果未确认',
 }
 export const taskHistoryTimeKinds = {
   ADMITTED: '任务接纳时间', COMPLETED: '任务完成时间', QUICK_PING_PROBE: 'Quick Ping 原始探测接收时间',
@@ -80,8 +80,13 @@ export async function readPersistedTaskHistory(scope: {siteId: string; launchId:
       || row.completed_at_ns !== null && !integerQuickPingIdText(row.completed_at_ns)
       || row.fact_count !== null && (!Number.isSafeInteger(row.fact_count) || row.fact_count < 0))
       throw Error('历史任务证据无效')
+    const unconfirmedSave = row.operation === 'CONFIG_SAVE_FORCE' && row.state === 'UNCONFIRMED' &&
+      row.outcome === 'UNCONFIRMED' && row.fact_count === null && row.raw_receipt_sha256 != null &&
+      row.device_id !== null && row.address_id !== null && row.role !== null && row.completed_at_ns !== null
+    if ((row.state === 'UNCONFIRMED' || row.outcome === 'UNCONFIRMED') && !unconfirmedSave)
+      throw Error('保存配置任务的原始尝试证据无效')
     if(row.raw_receipt_sha256!=null&&(!/^[a-f0-9]{64}$/.test(row.raw_receipt_sha256)||row.operation==='QUICK_PING'||
-      !((row.state==='COMPLETED'&&row.outcome==='OBSERVED')||(row.state==='RAW_ONLY'&&row.outcome==='RAW_ONLY')||(row.state==='FAILED'&&row.outcome==='FAILED')||(row.operation!=='SYSLOG'&&row.state==='CANCELLED'&&row.outcome==='CANCELLED'&&row.fact_count===null))))
+      !(unconfirmedSave||(row.state==='COMPLETED'&&row.outcome==='OBSERVED')||(row.state==='RAW_ONLY'&&row.outcome==='RAW_ONLY')||(row.state==='FAILED'&&row.outcome==='FAILED')||(row.operation!=='SYSLOG'&&row.state==='CANCELLED'&&row.outcome==='CANCELLED'&&row.fact_count===null))))
       throw Error('历史任务原始证据绑定无效')
     if (row.operation === 'QUICK_PING' && row.state === 'COMPLETED') {
       if (row.quick_ping_fact_evidence === 'COMMITTED_HISTORY') {

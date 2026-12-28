@@ -290,6 +290,22 @@ def _with_device_diagnostic(ddl: str) -> str:
     end = ddl.index("))", start)
     return ddl[:end] + ", 'DEVICE_DIAGNOSTIC'" + ddl[end:]
 
+
+def _with_config_save_force(ddl: str) -> str:
+    marker = "operation TEXT NOT NULL CHECK(operation IN ("
+    start = ddl.index(marker) + len(marker)
+    end = ddl.index("))", start)
+    ddl = ddl[:end] + ", 'CONFIG_SAVE_FORCE'" + ddl[end:]
+    return ddl.replace(
+        "'DRAIN_UNCONFIRMED'))", "'DRAIN_UNCONFIRMED','UNCONFIRMED'))",
+    ).replace(
+        "    CHECK((operation='SYSLOG'",
+        "    CHECK(outcome IS NOT 'UNCONFIRMED' OR (operation='CONFIG_SAVE_FORCE' AND fact_count IS NULL "
+        "AND raw_receipt_sha256 IS NOT NULL AND raw_file_id IS NOT NULL "
+        "AND receipt_file_id IS NOT NULL AND raw_locator IS NOT NULL)),\n"
+        "    CHECK((operation='SYSLOG'",
+    )
+
 _COLLECTION_ADMISSION_VARIANTS = (
     _COLLECTION_ADMISSION_DDL, _COLLECTION_CHANNEL_BUSY_ADMISSION_DDL,
     _MR_SWITCH_HISTORY_ADMISSION_DDL, _MR_SWITCH_CHANNEL_BUSY_ADMISSION_DDL,
@@ -308,6 +324,16 @@ _DEVICE_DIAGNOSTIC_ADMISSION_DDL = _DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS[0]
 _DEVICE_DIAGNOSTIC_HISTORY_INDEX_DDL = _DEVICE_DIAGNOSTIC_HISTORY_VARIANTS[0]
 _DEVICE_DIAGNOSTIC_QUICK_PING_ADMISSION_DDL = _DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS[4]
 _DEVICE_DIAGNOSTIC_QUICK_PING_HISTORY_INDEX_DDL = _DEVICE_DIAGNOSTIC_HISTORY_VARIANTS[4]
+_CONFIG_SAVE_FORCE_PRE_ADMISSION_DDL = _with_config_save_force(_PRE_CONFIG_ADMISSION_DDL)
+_CONFIG_SAVE_FORCE_PRE_HISTORY_DDL = _with_config_save_force(_PRE_CONFIG_HISTORY_DDL)
+_CONFIG_SAVE_FORCE_ADMISSION_VARIANTS = tuple(
+    _with_config_save_force(ddl)
+    for ddl in (*_COLLECTION_ADMISSION_VARIANTS, *_DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS)
+)
+_CONFIG_SAVE_FORCE_HISTORY_VARIANTS = tuple(
+    _with_config_save_force(ddl)
+    for ddl in (*_COLLECTION_HISTORY_VARIANTS, *_DEVICE_DIAGNOSTIC_HISTORY_VARIANTS)
+)
 _DEVICE_DIAGNOSTIC_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL = _DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS[6]
 _DEVICE_DIAGNOSTIC_QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL = _DEVICE_DIAGNOSTIC_HISTORY_VARIANTS[6]
 _DEVICE_DIAGNOSTIC_MR_SWITCH_QUICK_PING_ADMISSION_DDL = _DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS[5]
@@ -523,12 +549,12 @@ def _verify_collection_schema(connection: sqlite3.Connection, domain: str, *, sc
         raise ValueError("unsupported SQLite schema name")
     if domain == "tasks":
         _verify_exact_table(
-            connection, "collection_admissions", _collection_contract(connection, schema, "collection_admissions", _PRE_CONFIG_ADMISSION_DDL, *_COLLECTION_ADMISSION_VARIANTS, *_DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS),
+            connection, "collection_admissions", _collection_contract(connection, schema, "collection_admissions", _PRE_CONFIG_ADMISSION_DDL, *_COLLECTION_ADMISSION_VARIANTS, *_DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS, _CONFIG_SAVE_FORCE_PRE_ADMISSION_DDL, *_CONFIG_SAVE_FORCE_ADMISSION_VARIANTS),
             "Tasks collection admission", schema=schema,
         )
     elif domain == "history":
         _verify_exact_table(
-            connection, "collection_history_index", _collection_contract(connection, schema, "collection_history_index", _PRE_CONFIG_HISTORY_DDL, *_COLLECTION_HISTORY_VARIANTS, *_DEVICE_DIAGNOSTIC_HISTORY_VARIANTS),
+            connection, "collection_history_index", _collection_contract(connection, schema, "collection_history_index", _PRE_CONFIG_HISTORY_DDL, *_COLLECTION_HISTORY_VARIANTS, *_DEVICE_DIAGNOSTIC_HISTORY_VARIANTS, _CONFIG_SAVE_FORCE_PRE_HISTORY_DDL, *_CONFIG_SAVE_FORCE_HISTORY_VARIANTS),
             "History collection index", schema=schema,
         )
         row = connection.execute(
@@ -2228,6 +2254,12 @@ def _build_integer_site(
             next_admission = _DEVICE_DIAGNOSTIC_MR_SWITCH_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL if include_formal_mr_channel_busy else _DEVICE_DIAGNOSTIC_MR_SWITCH_QUICK_PING_ADMISSION_DDL
             next_history = _DEVICE_DIAGNOSTIC_MR_SWITCH_QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL if include_formal_mr_channel_busy else _DEVICE_DIAGNOSTIC_MR_SWITCH_QUICK_PING_HISTORY_INDEX_DDL
             schema = schema.replace(prior_admission, next_admission).replace(prior_history, next_history)
+        if domain == "tasks":
+            schema = next(schema.replace(ddl, _with_config_save_force(ddl))
+                          for ddl in _DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS if ddl in schema)
+        elif domain == "history":
+            schema = next(schema.replace(ddl, _with_config_save_force(ddl))
+                          for ddl in _DEVICE_DIAGNOSTIC_HISTORY_VARIANTS if ddl in schema)
         location = folder / f"{domain}.sqlite3"
         with closing(sqlite3.connect(location)) as connection, connection:
             connection.execute("PRAGMA foreign_keys=ON")

@@ -15,9 +15,9 @@ from netconsole.application.rail_transit.v2_stopped_site_copy import (
 from netconsole.backend import v2_product_native_launch as native_launch
 from netconsole.backend.v2_product_stopped_site_copy import build_stopped_site_copy_source
 from netconsole.repositories.v2_config_snapshot_schema import (
-    _digest, require_config_snapshot_schema, require_device_diagnostic_schema, require_mr_switch_history_schema,
+    _base_admission_sql, _digest, require_config_snapshot_schema, require_device_diagnostic_schema, require_mr_switch_history_schema,
     require_quick_ping_history_schema, require_channel_busy_schema, require_mr_mesh_current_schema,
-    upgrade_stopped_config_schema,
+    upgrade_stopped_config_schema, config_save_force_schema_upgrade_needed, require_config_save_force_schema,
 )
 from netconsole.repositories.v2_integer_site_copy_read import (
     _MAX_MANIFEST_BYTES, _manifest_entries, _verify_copied_payload,
@@ -56,6 +56,9 @@ class SelectedConfigUpgrade:
 
 
 def config_upgrade_needed(runtime, capability="CONFIG_SNAPSHOT_SCHEMA_V1") -> bool:
+    if capability == "CONFIG_SAVE_FORCE_SCHEMA_V1":
+        with runtime.hold_site() as (site, _, __):
+            return config_save_force_schema_upgrade_needed(site)
     if capability not in {"CONFIG_SNAPSHOT_SCHEMA_V1","MR_SWITCH_HISTORY_SCHEMA_V1",
                           "QUICK_PING_HISTORY_SCHEMA_V1","MR_CHANNEL_BUSY_SCHEMA_V1",
                           "DEVICE_DIAGNOSTIC_SCHEMA_V1","MR_MESH_LINK_CURRENT_SCHEMA_V1"}:
@@ -102,7 +105,7 @@ def config_upgrade_needed(runtime, capability="CONFIG_SNAPSHOT_SCHEMA_V1") -> bo
             if channel_busy:
                 with site.transaction_guard(), closing(site._open("tasks")) as db:
                     row = db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name='collection_admissions'").fetchone()
-                prior_sql = None if row is None else " ".join(row[0].split())
+                prior_sql, retain_save_force = _base_admission_sql(None if row is None else " ".join(row[0].split()))
                 contracts = {
                     "config": (f._COLLECTION_ADMISSION_DDL, f._COLLECTION_HISTORY_INDEX_DDL),
                     "mr-switch": (f._MR_SWITCH_HISTORY_ADMISSION_DDL, f._MR_SWITCH_HISTORY_INDEX_DDL),
@@ -114,7 +117,7 @@ def config_upgrade_needed(runtime, capability="CONFIG_SNAPSHOT_SCHEMA_V1") -> bo
                 if prior_kind is None:
                     raise ValueError("prior Channel Busy collection schema unavailable")
                 with site.transaction_guard(), closing(site._open("history")) as db:
-                    f._verify_exact_table(db, "collection_history_index", contracts[prior_kind][1],
+                    f._verify_exact_table(db, "collection_history_index", retain_save_force(contracts[prior_kind][1]),
                                           "prior Channel Busy History scope")
                     f._verify_exact_table(db, "config_snapshot_facts", f._CONFIG_SNAPSHOT_FACTS_DDL,
                                           "prior Channel Busy configuration Facts")
@@ -127,8 +130,8 @@ def config_upgrade_needed(runtime, capability="CONFIG_SNAPSHOT_SCHEMA_V1") -> bo
             with site.transaction_guard():
                 with closing(site._open("tasks")) as db:
                     prior=db.execute("SELECT sql FROM sqlite_schema WHERE name='collection_admissions'").fetchone()
-                    preconfig=prior and " ".join(prior[0].split())==" ".join(f._PRE_CONFIG_ADMISSION_DDL.split())
-                    prior_sql=None if prior is None else " ".join(prior[0].split())
+                    prior_sql, retain_save_force = _base_admission_sql(None if prior is None else " ".join(prior[0].split()))
+                    preconfig = prior_sql == " ".join(f._PRE_CONFIG_ADMISSION_DDL.split())
                 if device_diagnostic:
                     if preconfig:
                         contracts={"preconfig":(f._PRE_CONFIG_ADMISSION_DDL,f._PRE_CONFIG_HISTORY_DDL)}
@@ -145,7 +148,7 @@ def config_upgrade_needed(runtime, capability="CONFIG_SNAPSHOT_SCHEMA_V1") -> bo
                     for domain,table,ddl in (("tasks","collection_admissions",admission_ddl),
                                              ("history","collection_history_index",history_ddl)):
                         with closing(site._open(domain)) as db:
-                            f._verify_exact_table(db,table,ddl,"prior device diagnostic upgrade scope")
+                            f._verify_exact_table(db,table,retain_save_force(ddl),"prior device diagnostic upgrade scope")
                     if not preconfig:
                         with closing(site._open("history")) as db:
                             f._verify_exact_table(db,"config_snapshot_facts",f._CONFIG_SNAPSHOT_FACTS_DDL,"configuration Facts")
@@ -184,9 +187,6 @@ def config_upgrade_needed(runtime, capability="CONFIG_SNAPSHOT_SCHEMA_V1") -> bo
                 if not preconfig and not switch and not quick_ping:
                     raise ValueError("prior configuration schema unavailable")
                 if quick_ping:
-                    with closing(site._open("tasks")) as db:
-                        row=db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name='collection_admissions'").fetchone()
-                    prior_sql=None if row is None else " ".join(row[0].split())
                     contracts={
                         "preconfig":(f._PRE_CONFIG_ADMISSION_DDL,f._PRE_CONFIG_HISTORY_DDL),
                         "config":(f._COLLECTION_ADMISSION_DDL,f._COLLECTION_HISTORY_INDEX_DDL),
@@ -207,7 +207,7 @@ def config_upgrade_needed(runtime, capability="CONFIG_SNAPSHOT_SCHEMA_V1") -> bo
                     ("history","collection_history_index",contracts[prior_kind][1]),
                 ):
                     with closing(site._open(domain)) as db:
-                        f._verify_exact_table(db,table,ddl,"prior native upgrade scope")
+                        f._verify_exact_table(db,table,retain_save_force(ddl),"prior native upgrade scope")
                         if domain=="history":
                             if preconfig and db.execute("SELECT 1 FROM sqlite_schema WHERE name='config_snapshot_facts'").fetchone():
                                 raise ValueError("partially upgraded configuration schema")
@@ -237,7 +237,8 @@ def prepare_selected_config_upgrade(runtime, parent_path:str, *, capability="CON
     ):
         raise PermissionError("configuration backup must be outside DATA and CONTROL")
     with pin_selected_windows_directory(parent) as held:
-        label=("device-diagnostic" if capability=="DEVICE_DIAGNOSTIC_SCHEMA_V1" else
+        label=("config-save-force" if capability=="CONFIG_SAVE_FORCE_SCHEMA_V1" else
+               "device-diagnostic" if capability=="DEVICE_DIAGNOSTIC_SCHEMA_V1" else
                "mr-mesh-current" if capability=="MR_MESH_LINK_CURRENT_SCHEMA_V1" else
                "mr-switch-history" if capability=="MR_SWITCH_HISTORY_SCHEMA_V1" else
                "quick-ping-history" if capability=="QUICK_PING_HISTORY_SCHEMA_V1" else
@@ -315,7 +316,7 @@ def upgrade_closed_product_config_schema(selection, original, launch_id, action,
     through stopped copy, backup verification, atomic DDL and cold readback.
     """
     current=catalog_successor or original
-    if type(action) is not SelectedConfigUpgrade or action.capability not in {"CONFIG_SNAPSHOT_SCHEMA_V1","MR_SWITCH_HISTORY_SCHEMA_V1",
+    if type(action) is not SelectedConfigUpgrade or action.capability not in {"CONFIG_SNAPSHOT_SCHEMA_V1","CONFIG_SAVE_FORCE_SCHEMA_V1","MR_SWITCH_HISTORY_SCHEMA_V1",
                                                                                "QUICK_PING_HISTORY_SCHEMA_V1","MR_CHANNEL_BUSY_SCHEMA_V1",
                                                                                "DEVICE_DIAGNOSTIC_SCHEMA_V1","MR_MESH_LINK_CURRENT_SCHEMA_V1"} or (action.site_id,action.launch_id,action.receipt)!=(current.site_id,launch_id,current):
         raise PermissionError("configuration maintenance selection changed after confirmation")
@@ -405,7 +406,10 @@ def upgrade_closed_product_config_schema(selection, original, launch_id, action,
                             expected_site_schema=current.site_schema,additive=selection.additive)==current)
                 status="upgraded"
                 try:
-                    if action.capability=="MR_SWITCH_HISTORY_SCHEMA_V1":
+                    if action.capability=="CONFIG_SAVE_FORCE_SCHEMA_V1":
+                        upgrade_stopped_config_schema(site,backup_root=result.directory,recheck_stopped=recheck,capability=action.capability)
+                        require_config_save_force_schema(site)
+                    elif action.capability=="MR_SWITCH_HISTORY_SCHEMA_V1":
                         upgrade_stopped_config_schema(site,backup_root=result.directory,recheck_stopped=recheck,capability=action.capability)
                         require_mr_switch_history_schema(site)
                     elif action.capability=="QUICK_PING_HISTORY_SCHEMA_V1":

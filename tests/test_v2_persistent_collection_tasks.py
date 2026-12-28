@@ -62,6 +62,69 @@ def test_one_shared_admission_lifecycle_and_history_raw_binding(collection_site)
         assert db.execute("SELECT session_id FROM collection_admissions").fetchone() == (9001,)
 
 
+@pytest.mark.parametrize("outcome,fact_count,state", [("UNCONFIRMED", None, "UNCONFIRMED"), ("OBSERVED", 0, "COMPLETED")])
+def test_save_force_attempt_round_trips_tasks_history_and_exact_raw(collection_site, outcome, fact_count, state):
+    from netconsole.repositories.v2_config_snapshot_schema import require_config_save_force_schema
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        read_closed_collection_task, read_exact_persisted_task_raw, read_persisted_task_page,
+    )
+
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    require_config_save_force_schema(view)
+    admission = admit_collection_task(view, operation="CONFIG_SAVE_FORCE", session_id=None, source_id=2,
+                                      generation_id=3, device_id=4, address_id=5, role="BACKUP", admitted_at_ns=10)
+    transition_collection_task(view, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+    transition_collection_task(view, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+    locator = f"config_save_force/session-{admission.session_id}/1.raw"
+    path = collection_site.directory / "raw" / locator
+    path.parent.mkdir(parents=True)
+    payload = b"synthetic attempted save"
+    metadata = {"kind": "config-save-force-attempt", "raw_sha256": hashlib.sha256(payload).hexdigest(),
+                "task_id": admission.task_id, "session_id": admission.session_id, "observed_at_ns": 11}
+
+    def commit(receipt):
+        finish_collection_task(view, admission, outcome=outcome, fact_count=fact_count, observed_at_ns=11,
+                               raw_receipt_sha256=hashlib.sha256(receipt).hexdigest(), raw_file_id="b" * 32,
+                               receipt_file_id="c" * 32, raw_locator=locator)
+
+    with pytest.raises(ValueError, match="Raw evidence|Raw attempt"):
+        finish_collection_task(view, admission, outcome=outcome, fact_count=fact_count, observed_at_ns=11)
+    receipt = json.dumps(metadata).encode()
+    with pytest.raises(ValueError, match="Raw locator"):
+        commit(receipt)
+    path.write_bytes(payload)
+    wrong_receipt = json.dumps({**metadata, "task_id": admission.task_id + 1}).encode()
+    path.with_suffix(".receipt").write_bytes(wrong_receipt)
+    with pytest.raises(ValueError, match="exact attempt scope"):
+        commit(wrong_receipt)
+    assert read_collection_task(view, admission.task_id).state == "RUNNING"
+    assert read_collection_history(view, operation="CONFIG_SAVE_FORCE", device_id=4, address_id=5) == ()
+
+    path.with_suffix(".receipt").write_bytes(receipt)
+    commit(receipt)
+    commit(receipt)
+    restarted = _ReadOnlySite(collection_site.directory, 1, Event())
+    status = read_closed_collection_task(restarted, admission.task_id)
+    assert (status.state, status.outcome, status.fact_count) == (state, outcome, fact_count)
+    history, replay = read_exact_persisted_task_raw(restarted, admission.task_id, admission.session_id,
+                                                    hashlib.sha256(receipt).hexdigest())
+    assert (history.outcome, history.fact_count, replay) == (outcome, fact_count, payload)
+    page = read_persisted_task_page(restarted, operation="CONFIG_SAVE_FORCE", state=state)
+    assert page[0][0]["raw_receipt_sha256"] == hashlib.sha256(receipt).hexdigest()
+    with pytest.raises(ValueError, match="differs"):
+        finish_collection_task(restarted, admission, outcome="FAILED", observed_at_ns=12)
+    assert read_closed_collection_task(restarted, admission.task_id) == status
+
+
+def test_unconfirmed_outcome_is_reserved_for_configuration_writes(collection_site):
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    admission = admit_collection_task(view, operation="HEARTBEAT", session_id=None, source_id=2,
+                                      generation_id=3, device_id=4, address_id=5, role="PRIMARY")
+    with pytest.raises(ValueError, match="reserved for an admitted controlled configuration write"):
+        finish_collection_task(view, admission, outcome="UNCONFIRMED")
+    assert read_collection_task(view, admission.task_id).state == "ADMITTED"
+
+
 def _publish_indexed_syslog(view, admission, *, damage=None, outcome="OBSERVED"):
     from netconsole.application.rail_transit.v2_persistent_syslog_segment import _canonical, _encode_records
     from netconsole.services.ground_unattended.integer_syslog_ingress import (

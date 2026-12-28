@@ -71,6 +71,51 @@ def _rebuild(db, schema, table, previous, current, indexes):
     f._verify_exact_table(db, table, current, "current native collector", schema=schema)
 
 
+def _config_save_force_contracts():
+    pairs = [(f._PRE_CONFIG_ADMISSION_DDL, f._PRE_CONFIG_HISTORY_DDL,
+              f._CONFIG_SAVE_FORCE_PRE_ADMISSION_DDL, f._CONFIG_SAVE_FORCE_PRE_HISTORY_DDL)]
+    pairs.extend(
+        (prior_admission, prior_history, next_admission, next_history)
+        for prior_admission, prior_history, next_admission, next_history in zip(
+            (*f._COLLECTION_ADMISSION_VARIANTS, *f._DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS),
+            (*f._COLLECTION_HISTORY_VARIANTS, *f._DEVICE_DIAGNOSTIC_HISTORY_VARIANTS),
+            f._CONFIG_SAVE_FORCE_ADMISSION_VARIANTS,
+            f._CONFIG_SAVE_FORCE_HISTORY_VARIANTS,
+        )
+    )
+    return tuple(pairs)
+
+
+def _base_admission_sql(sql):
+    """Identify a known DDL without discarding its configuration-write extension."""
+    for prior_admission, _, extended_admission, _ in _config_save_force_contracts():
+        if sql == _norm(extended_admission):
+            return _norm(prior_admission), f._with_config_save_force
+    return sql, lambda ddl: ddl
+
+
+def config_save_force_schema_upgrade_needed(site):
+    if type(site) is not _ReadOnlySite or not site.active() or not {"tasks", "history"} <= set(site.domains):
+        raise ValueError("CONFIG_SAVE_FORCE native Tasks/History lease required")
+    with site.transaction_guard(), closing(site._open("tasks")) as tasks, closing(site._open("history")) as history:
+        f._verify_collection_schema(tasks, "tasks")
+        f._verify_collection_schema(history, "history")
+        admission_ddl = tasks.execute("SELECT sql FROM sqlite_schema WHERE name='collection_admissions'").fetchone()[0]
+        history_ddl = history.execute("SELECT sql FROM sqlite_schema WHERE name='collection_history_index'").fetchone()[0]
+        current = (_norm(admission_ddl), _norm(history_ddl))
+        for prior_admission, prior_history, next_admission, next_history in _config_save_force_contracts():
+            if current == (_norm(next_admission), _norm(next_history)):
+                return False
+            if current == (_norm(prior_admission), _norm(prior_history)):
+                return True
+    raise ValueError("CONFIG_SAVE_FORCE Tasks/History schema contracts differ")
+
+
+def require_config_save_force_schema(site):
+    if config_save_force_schema_upgrade_needed(site):
+        raise ValueError("CONFIG_SAVE_FORCE Tasks/History schema upgrade required")
+
+
 def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capability="CONFIG_SNAPSHOT_SCHEMA_V1"):
     """Require two independently copied exact stopped files before any DDL.
 
@@ -78,7 +123,7 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
     transaction. Caller must hold native writer exclusion and recheck it before
     commit. A cold verification failure is not resolved by automatic restore.
     """
-    if capability not in {"CONFIG_SNAPSHOT_SCHEMA_V1", "MR_SWITCH_HISTORY_SCHEMA_V1",
+    if capability not in {"CONFIG_SNAPSHOT_SCHEMA_V1", "CONFIG_SAVE_FORCE_SCHEMA_V1", "MR_SWITCH_HISTORY_SCHEMA_V1",
                           "QUICK_PING_HISTORY_SCHEMA_V1", "MR_CHANNEL_BUSY_SCHEMA_V1",
                           "DEVICE_DIAGNOSTIC_SCHEMA_V1", "MR_MESH_LINK_CURRENT_SCHEMA_V1"}:
         raise ValueError("unknown stopped collection capability")
@@ -86,6 +131,7 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
         return _upgrade_stopped_mr_mesh_current_schema(
             site, backup_root=backup_root, recheck_stopped=recheck_stopped,
         )
+    save_force = capability == "CONFIG_SAVE_FORCE_SCHEMA_V1"
     switch = capability == "MR_SWITCH_HISTORY_SCHEMA_V1"
     quick_ping = capability == "QUICK_PING_HISTORY_SCHEMA_V1"
     channel_busy = capability == "MR_CHANNEL_BUSY_SCHEMA_V1"
@@ -133,7 +179,12 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
             # collector contract or the immediately preceding native contract.
             prior_admission_row = db.execute("SELECT sql FROM main.sqlite_schema WHERE name='collection_admissions'").fetchone()
             prior_admission_sql = None if prior_admission_row is None else _norm(prior_admission_row[0])
+            prior_admission_sql, retain_save_force = (prior_admission_sql, lambda ddl: ddl) if save_force else (
+                _base_admission_sql(prior_admission_sql)
+            )
             preconfig = prior_admission_sql == _norm(f._PRE_CONFIG_ADMISSION_DDL)
+            save_force_prior = next((pair for pair in _config_save_force_contracts()
+                                     if _norm(pair[0]) == prior_admission_sql), None) if save_force else None
             channel_busy_prior = {
                 _norm(f._COLLECTION_ADMISSION_DDL): (f._COLLECTION_ADMISSION_DDL, f._COLLECTION_HISTORY_INDEX_DDL,
                     f._COLLECTION_CHANNEL_BUSY_ADMISSION_DDL, f._COLLECTION_CHANNEL_BUSY_HISTORY_INDEX_DDL),
@@ -148,9 +199,13 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
                 _norm(f._MR_SWITCH_QUICK_PING_ADMISSION_DDL)}
             if channel_busy and channel_busy_prior is None:
                 raise ValueError("Channel Busy requires an exact supported stopped collection schema")
-            if not channel_busy and not switch and not quick_ping and not device_diagnostic and not preconfig:
+            if not save_force and not channel_busy and not switch and not quick_ping and not device_diagnostic and not preconfig:
                 raise ValueError("configuration schema already present or not eligible")
-            if device_diagnostic:
+            if save_force:
+                if save_force_prior is None:
+                    raise ValueError("configuration save requires an exact prior V2 Tasks/History schema")
+                prior_admission, prior_history, new_admission, new_history = save_force_prior
+            elif device_diagnostic:
                 if preconfig:
                     prior_admission, prior_history = f._PRE_CONFIG_ADMISSION_DDL, f._PRE_CONFIG_HISTORY_DDL
                     new_admission, new_history = f._DEVICE_DIAGNOSTIC_ADMISSION_DDL, f._DEVICE_DIAGNOSTIC_HISTORY_INDEX_DDL
@@ -201,12 +256,13 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
                     busy_index = db.execute("SELECT sql FROM history_db.sqlite_schema WHERE type='index' AND name='mr_channel_busy_history_range'").fetchone()
                     if busy_index is None or _norm(busy_index[0]) != _norm(f._MR_CHANNEL_BUSY_RANGE_DDL):
                         raise ValueError("existing Channel Busy History range index differs")
-            _rebuild(db, "main", "collection_admissions", prior_admission, new_admission, {})
-            _rebuild(db, "history_db", "collection_history_index", prior_history, new_history, {
+            new_admission, new_history = retain_save_force(new_admission), retain_save_force(new_history)
+            _rebuild(db, "main", "collection_admissions", retain_save_force(prior_admission), new_admission, {})
+            _rebuild(db, "history_db", "collection_history_index", retain_save_force(prior_history), new_history, {
                          "collection_history_target_time": f._COLLECTION_HISTORY_LOOKUP_DDL,
                          "collection_history_raw_locator": f._COLLECTION_HISTORY_RAW_LOCATOR_DDL,
                      })
-            if preconfig:
+            if preconfig and not save_force:
                 db.execute(f._CONFIG_SNAPSHOT_FACTS_DDL.replace("CREATE TABLE ", "CREATE TABLE history_db.", 1))
             if switch:
                 db.execute(f._MR_SWITCH_HISTORY_FACTS_DDL.replace("CREATE TABLE ", "CREATE TABLE history_db.", 1))
@@ -263,7 +319,7 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
                 f._verify_exact_table(db, "collection_admissions", new_admission, "cold configuration collector")
             elif domain == "history":
                 f._verify_exact_table(db, "collection_history_index", new_history, "cold configuration collector")
-            if domain == "history":
+            if domain == "history" and not (save_force and preconfig):
                 f._verify_exact_table(db, "config_snapshot_facts", f._CONFIG_SNAPSHOT_FACTS_DDL, "configuration Facts")
                 if device_diagnostic:
                     f._verify_exact_table(db, "device_software_version_facts", f._DEVICE_SOFTWARE_VERSION_FACTS_DDL,
@@ -398,6 +454,8 @@ def require_config_snapshot_schema(site):
                     switch_channel_busy, quick_ping_channel_busy, mr_quick_ping_channel_busy,
                     *(f._DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS if domain == "tasks"
                       else f._DEVICE_DIAGNOSTIC_HISTORY_VARIANTS),
+                    *(f._CONFIG_SAVE_FORCE_ADMISSION_VARIANTS if domain == "tasks"
+                      else f._CONFIG_SAVE_FORCE_HISTORY_VARIANTS),
                 )
                 f._verify_exact_table(db, table, selected, "configuration collection requires stopped schema upgrade")
                 if domain == "history":
@@ -419,7 +477,10 @@ def require_mr_switch_history_schema(site):
                 mr_quick_ping_channel_busy = f._MR_SWITCH_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL if domain == "tasks" else f._MR_SWITCH_QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL
                 selected = f._collection_contract(db,"main",table,ddl,ddl,extended,channel_busy,mr_quick_ping_channel_busy,
                     *(f._DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS[index] if domain == "tasks"
-                      else f._DEVICE_DIAGNOSTIC_HISTORY_VARIANTS[index] for index in (2,3,5,7)))
+                      else f._DEVICE_DIAGNOSTIC_HISTORY_VARIANTS[index] for index in (2,3,5,7)),
+                    *(f._with_config_save_force(base) for base in (ddl, extended, channel_busy, mr_quick_ping_channel_busy)),
+                    *(f._CONFIG_SAVE_FORCE_ADMISSION_VARIANTS[index + 8] if domain == "tasks"
+                      else f._CONFIG_SAVE_FORCE_HISTORY_VARIANTS[index + 8] for index in (2,3,5,7)))
                 f._verify_exact_table(db,table,selected,"MR switch-history requires stopped schema upgrade")
                 if domain=="history":
                     f._verify_exact_table(db,"mr_mesh_switch_history_facts",f._MR_SWITCH_HISTORY_FACTS_DDL,"MR switch-history Facts")
@@ -443,9 +504,13 @@ def require_quick_ping_history_schema(site):
                 channel_busy = f._QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL if domain == "tasks" else f._QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL
                 mr_quick_ping_channel_busy = f._MR_SWITCH_QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL if domain == "tasks" else f._MR_SWITCH_QUICK_PING_CHANNEL_BUSY_HISTORY_INDEX_DDL
                 allowed={_norm(standard),_norm(extended),_norm(channel_busy),_norm(mr_quick_ping_channel_busy)}
+                allowed.update(_norm(f._with_config_save_force(ddl)) for ddl in (standard,extended,channel_busy,mr_quick_ping_channel_busy))
                 allowed.update(_norm(variants) for variants in (
                     f._DEVICE_DIAGNOSTIC_ADMISSION_VARIANTS[index] if domain == "tasks"
                     else f._DEVICE_DIAGNOSTIC_HISTORY_VARIANTS[index] for index in (4,5,6,7)))
+                allowed.update(_norm(variants) for variants in (
+                    f._CONFIG_SAVE_FORCE_ADMISSION_VARIANTS[index + 8] if domain == "tasks"
+                    else f._CONFIG_SAVE_FORCE_HISTORY_VARIANTS[index + 8] for index in (4,5,6,7)))
                 if row is None or _norm(row[0]) not in allowed:
                     raise ValueError("Quick Ping History requires stopped schema upgrade")
 
@@ -469,7 +534,9 @@ def require_channel_busy_schema(site):
         ):
             with closing(site._open(domain)) as db:
                 row = db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone()
-                if row is None or _norm(row[0]) not in {_norm(ddl) for ddl in variants}:
+                if row is None or _norm(row[0]) not in {
+                    _norm(allowed) for ddl in variants for allowed in (ddl, f._with_config_save_force(ddl))
+                }:
                     raise ValueError("Channel Busy requires stopped schema upgrade")
                 if domain == "history":
                     f._verify_exact_table(db, "mr_channel_busy_facts", f._MR_CHANNEL_BUSY_FACTS_DDL,
@@ -489,7 +556,9 @@ def require_device_diagnostic_schema(site):
         ):
             with closing(site._open(domain)) as db:
                 row = db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone()
-                if row is None or _norm(row[0]) not in {_norm(ddl) for ddl in variants}:
+                if row is None or _norm(row[0]) not in {
+                    _norm(allowed) for ddl in variants for allowed in (ddl, f._with_config_save_force(ddl))
+                }:
                     raise ValueError("Device Diagnostic requires stopped schema upgrade")
         for domain, table, ddl in (("history", "device_software_version_facts", f._DEVICE_SOFTWARE_VERSION_FACTS_DDL),
                                    ("dynamic", "device_software_version_current", f._DEVICE_SOFTWARE_VERSION_CURRENT_DDL)):

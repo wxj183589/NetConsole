@@ -18,6 +18,7 @@ from netconsole.repositories.v2_integer_foundation import (
     _QUICK_PING_ADMISSION_DDL,
     _QUICK_PING_CHANNEL_BUSY_ADMISSION_DDL,
     _verify_formal_quick_ping_schema,
+    _with_config_save_force,
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
 
@@ -174,7 +175,8 @@ def _admit_many_under_held_pins(
             )
             if row is not None and any(
                 " ".join(row[0].split()) == " ".join(contract.split())
-                for contract in quick_ping_contracts
+                for base in quick_ping_contracts
+                for contract in (base, _with_config_save_force(base))
             ):
                 db.execute(
                     """INSERT INTO collection_admissions(
