@@ -6,11 +6,14 @@ import type { NativeVehicleHistoryPage } from '../../api/v2NativeVehicleHistory'
 import type { RailBaseData } from '../../api/v2RailBaseData'
 import NativeVehicleHistoryTimeline from './NativeVehicleHistoryTimeline.vue'
 
-const requests = vi.hoisted(() => ({ catalog: vi.fn(), history: vi.fn(), raw: vi.fn() }))
+const requests = vi.hoisted(() => ({ catalog: vi.fn(), history: vi.fn(), raw: vi.fn(), quickPingRaw: vi.fn() }))
 
 vi.mock('../../api/v2NativeVehicleHistory', () => ({ getNativeVehicleHistory: requests.history }))
 vi.mock('../../api/v2RailBaseData', () => ({ getRailBaseData: requests.catalog }))
-vi.mock('../../api/v2CollectionHistory', () => ({ getV2CollectionHistoryRawEvidence: requests.raw }))
+vi.mock('../../api/v2CollectionHistory', () => ({
+  getV2CollectionHistoryRawEvidence: requests.raw,
+  getV2QuickPingHistoryRawEvidence: requests.quickPingRaw,
+}))
 
 const binding = { siteId: '41', launchId: 'a'.repeat(32) }
 const assignmentCatalog = {
@@ -45,19 +48,35 @@ const table = defineComponent({
   },
 })
 
+const select = defineComponent({
+  props: { modelValue: String },
+  emits: ['update:modelValue', 'change'],
+  setup(props, { emit, slots }) {
+    return () => h('select', { value: props.modelValue, onChange: (event: Event) => {
+      const value = (event.target as HTMLSelectElement).value
+      emit('update:modelValue', value)
+      emit('change', value)
+    } }, slots.default?.())
+  },
+})
+
 afterEach(() => vi.resetAllMocks())
 
-it('reads the selected event Raw through the verified evidence API and displays its payload', async () => {
+it.each(['QUICK_PING', 'HEARTBEAT'] as const)('reads %s Raw through the selected evidence route and displays its payload', async (kind) => {
   const pageEnd = new Date(Date.now() - 1_000)
   const pageStart = new Date(Date.now() - 23 * 60 * 60 * 1000)
   const receivedUtc = new Date(Date.now() - 60_000).toISOString()
   const receipt = 'b'.repeat(64)
+  const captureLaunch = 'c'.repeat(32)
+  const sequence = kind === 'QUICK_PING' ? 0 : 5
+  const reference = { kind, task_id: '31', collection_id: '32', sequence, receipt_sha256: receipt,
+    ...(kind === 'QUICK_PING' ? { capture_launch_id: captureLaunch } : {}) }
   const page: NativeVehicleHistoryPage = {
     site_id: '41',
     launch_id: binding.launchId,
     vehicle_id: '71',
     assignment_id: '81',
-    kind: 'QUICK_PING',
+    kind,
     received_from: pageStart.toISOString(),
     received_before: pageEnd.toISOString(),
     items: [{
@@ -69,8 +88,9 @@ it('reads the selected event Raw through the verified evidence API and displays 
       address_id: '23',
       role: 'PRIMARY',
       vehicle_location: { status: 'MATCHED', vehicle_id: '71', fleet_code: 'T-071', assignment_ids: ['81'] },
-      fact: { kind: 'QUICK_PING', outcome: 'REPLY', rtt_ms: 4, receipt_sha256: receipt, origin: 'NATIVE_CAPTURE', task_id: '31', sequence: 0 },
-      raw_ref: { kind: 'QUICK_PING', task_id: '31', collection_id: '32', sequence: 0, receipt_sha256: receipt },
+      fact: { kind, outcome: 'REPLY', rtt_ms: 4, receipt_sha256: receipt, origin: 'NATIVE_CAPTURE', task_id: '31', sequence,
+        ...(kind === 'QUICK_PING' ? { session_id: '32', capture_launch_id: captureLaunch } : { run_id: '32' }) },
+      raw_ref: reference,
     }],
     has_more: false,
     next_cursor: null,
@@ -78,23 +98,32 @@ it('reads the selected event Raw through the verified evidence API and displays 
   requests.catalog.mockResolvedValue(assignmentCatalog)
   requests.history.mockResolvedValue(page)
   requests.raw.mockResolvedValue(new TextEncoder().encode('{"evidence":"verified"}'))
+  requests.quickPingRaw.mockResolvedValue(new TextEncoder().encode('{"evidence":"verified"}'))
 
   const wrapper = mount(NativeVehicleHistoryTimeline, {
     props: binding,
     global: { stubs: {
-      ElButton: button, ElSelect: true, ElOption: true, ElDatePicker: true, ElAlert: true, ElEmpty: true,
+      ElButton: button, ElSelect: select, ElOption: { props: ['value', 'label'], template: '<option :value="value">{{ label }}</option>' },
+      ElDatePicker: true, ElAlert: true, ElEmpty: true,
       ElTable: table, ElTableColumn: true, ElDialog: { template: '<div><slot /></div>' }, HistoryV2TimeNavigator: true,
     } },
   })
 
   try {
     await flushPromises()
+    if (kind !== 'QUICK_PING') await wrapper.get('select[aria-label="History Facts 类型"]').setValue(kind)
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     await wrapper.get('[data-testid="native-vehicle-history-read-raw"]').trigger('click')
     await flushPromises()
 
-    expect(requests.raw).toHaveBeenCalledWith(binding, '31', receipt, expect.any(AbortSignal))
+    if (kind === 'QUICK_PING') {
+      expect(requests.quickPingRaw).toHaveBeenCalledWith(binding, reference, expect.any(AbortSignal))
+      expect(requests.raw).not.toHaveBeenCalled()
+    } else {
+      expect(requests.raw).toHaveBeenCalledWith(binding, '31', receipt, expect.any(AbortSignal))
+      expect(requests.quickPingRaw).not.toHaveBeenCalled()
+    }
     expect(wrapper.text()).toContain('{"evidence":"verified"}')
     expect(wrapper.text()).toContain('task 31')
   } finally {

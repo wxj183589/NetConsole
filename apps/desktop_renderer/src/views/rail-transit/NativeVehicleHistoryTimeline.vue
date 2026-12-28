@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { getNativeVehicleHistory, type NativeVehicleHistoryCursor, type NativeVehicleHistoryKind } from '../../api/v2NativeVehicleHistory'
-import { getV2CollectionHistoryRawEvidence } from '../../api/v2CollectionHistory'
+import { getV2CollectionHistoryRawEvidence, getV2QuickPingHistoryRawEvidence } from '../../api/v2CollectionHistory'
 import { getRailBaseData, type RailBaseData } from '../../api/v2RailBaseData'
 import HistoryV2TimeNavigator from '../../components/charts/HistoryV2TimeNavigator.vue'
 import type { HistoryV2Viewport } from '../../types/historyV2'
@@ -143,10 +143,11 @@ async function readRaw(event: NativeVehicleHistoryTimelineEvent): Promise<void> 
   rawText.value = ''
   rawError.value = ''
   const reference = event.raw_reference
+  const scope = { siteId: props.siteId, launchId: props.launchId }
   try {
-    const payload = await getV2CollectionHistoryRawEvidence(
-      { siteId: props.siteId, launchId: props.launchId }, reference.task_id, reference.receipt_sha256, controller.signal,
-    )
+    const payload = reference.kind === 'QUICK_PING'
+      ? await getV2QuickPingHistoryRawEvidence(scope, reference, controller.signal)
+      : await getV2CollectionHistoryRawEvidence(scope, reference.task_id, reference.receipt_sha256, controller.signal)
     if (controller.signal.aborted) return
     rawText.value = new TextDecoder('utf-8', { fatal: true }).decode(payload)
   } catch (cause) {

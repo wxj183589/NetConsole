@@ -1,5 +1,5 @@
 import { apiRequest } from './client'
-import type { IntegerWireId } from './v2IntegerCatalog'
+import { validIntegerId, type IntegerWireId } from './v2IntegerCatalog'
 
 export type NativeVehicleHistoryKind = 'QUICK_PING' | 'HEARTBEAT' | 'MR_MESH_LINK' | 'MR_MESH_SWITCH_HISTORY' | 'MR_CHANNEL_BUSY'
 export type NativeVehicleHistoryCursor =
@@ -99,7 +99,15 @@ function isItem(value: unknown, kind: NativeVehicleHistoryKind): value is Native
     && (item.fact.rtt_ms === null || typeof item.fact.rtt_ms === 'number' && Number.isFinite(item.fact.rtt_ms))
     && typeof item.fact.origin === 'string' && isId(item.fact.task_id) && isSequence(kind, item.fact.sequence)
     && isSequence(kind, item.raw_ref.sequence)
-    && (kind !== 'QUICK_PING' || item.fact.capture_launch_id === item.raw_ref.capture_launch_id)
+    && (kind !== 'QUICK_PING' || (
+      String(item.fact.task_id) === String(item.raw_ref.task_id) && validIntegerId(String(item.raw_ref.task_id))
+      && isId(item.fact.session_id) && String(item.fact.session_id) === String(item.raw_ref.collection_id)
+      && validIntegerId(String(item.raw_ref.collection_id))
+      && (item.raw_ref.sequence === 0 || item.raw_ref.sequence === 1 || item.raw_ref.sequence === 2)
+      && item.fact.sequence === item.raw_ref.sequence
+      && typeof item.raw_ref.capture_launch_id === 'string' && /^[a-f0-9]{32}$/.test(item.raw_ref.capture_launch_id)
+      && item.fact.capture_launch_id === item.raw_ref.capture_launch_id
+    ))
 }
 
 export async function getNativeVehicleHistory(query: NativeVehicleHistoryQuery, signal?: AbortSignal): Promise<NativeVehicleHistoryPage> {
