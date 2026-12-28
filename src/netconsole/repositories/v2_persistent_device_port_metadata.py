@@ -1,9 +1,21 @@
 """Explicit registered port addition. Existing published port names/IDs unchanged."""
+import re
 from contextlib import closing
 from netconsole.core.v2_integer_identity import require_id,encode_id
 from netconsole.repositories.v2_integer_foundation import _name
 from netconsole.repositories.v2_persistent_device_batch import BatchScopeChanged
-from netconsole.utils.interface_normalize import normalize_interface_name
+from netconsole.utils.interface_normalize import display_interface_name, normalize_interface_name
+
+
+_HIGH_SPEED_PORT = re.compile(r"(?:25|40|100)ge[0-9]+(?:[/.:][0-9]+)*")
+
+
+def _port_identity(name: str) -> str:
+    canonical = normalize_interface_name(name).casefold()
+    # The display formatter also recognizes full high-speed Ethernet prefixes.
+    # Match the complete port path before using its shortened form for identity.
+    shortened = display_interface_name(canonical).casefold()
+    return shortened if _HIGH_SPEED_PORT.fullmatch(shortened) else canonical
 
 
 def _port_name(port_name):
@@ -12,7 +24,7 @@ def _port_name(port_name):
     name=_name(port_name)
     if any(ord(c)<32 or ord(c)==127 for c in name):
         raise ValueError("invalid concrete port name")
-    canonical=normalize_interface_name(name).casefold()
+    canonical=_port_identity(name)
     if not canonical:
         raise ValueError("invalid concrete port name")
     return name, canonical
@@ -32,7 +44,7 @@ def add_registered_ports(site,device_id,expected_name,expected_kind,expected_org
         rows=db.execute("SELECT name FROM ports WHERE device_id=? ORDER BY port_id LIMIT 10001",(device_id,)).fetchall()
         if len(rows)+len(names)>10000:
             raise ValueError("port registration scope exceeds limit")
-        existing={normalize_interface_name(prior).casefold() for prior, in rows}
+        existing={_port_identity(prior) for prior, in rows}
         if any(canonical in existing for _,canonical in names):
             raise BatchScopeChanged("registered port or recognized alias already exists")
         return [(require_id(db.execute("INSERT INTO ports(device_id,name) VALUES (?,?)",(device_id,name)).lastrowid),name) for name,_ in names]
