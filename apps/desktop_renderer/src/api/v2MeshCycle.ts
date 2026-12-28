@@ -22,6 +22,11 @@ export interface OnlineMrSessionSummary {
   online_session_id:string;target:V2MeshBatchTarget;period_seconds:number
   state:'RUNNING'|'INTERRUPTED'|'STOPPED'|'PARTIAL'|'FAILED'|'DRAIN_UNCONFIRMED'|'ROUND_LIMIT'
   created_at_ns:string;closed_at_ns:string|null
+  group?:OnlineMrGroupRef&{position:1|2}
+}
+export interface OnlineMrGroupRef {origin_launch_id:string;cycle_id:string}
+export interface OnlineMrGroup extends OnlineMrGroupRef {
+  site_id:string;launch_id:string;members:[OnlineMrSessionSummary,OnlineMrSessionSummary]
 }
 export interface OnlineMrSessionPage extends OnlineMrSessionSummary {
   site_id:string;launch_id:string;items:OnlineMrSessionRound[];next_round:number|null
@@ -45,7 +50,9 @@ function verify(scope:MeshCycleScope,operation:MeshCycleOperation,v:MeshCycleSta
     if(operation==='mr-channel-busy'||v.site_id!==scope.siteId||v.launch_id!==scope.launchId||!validCycle(v.cycle_id)||v.target!==null||v.last!==null||
        !Array.isArray(v.members)||v.members.length!==2||v.members.some(m=>!m||typeof m!=='object'||'members' in m))throw Error('Mesh-Link 周期组身份无效')
     const members=v.members.map(member=>verify(scope,operation,{...member,site_id:v.site_id,launch_id:v.launch_id}))
+    const sessionIds=members.flatMap(member=>member.online_session_id??[])
     if(members.some(member=>member.members!==undefined||member.cycle_id!==v.cycle_id||member.period_seconds!==v.period_seconds||!member.target)||
+       (sessionIds.length!==0&&new Set(sessionIds).size!==2)||
        new Set(members.map(member=>member.target!.device_id)).size!==2||v.active!==members.some(member=>member.active)||
        v.rounds_started!==members.reduce((n,m)=>n+m.rounds_started,0)||v.rounds_completed!==members.reduce((n,m)=>n+m.rounds_completed,0))throw Error('Mesh-Link 周期组证据范围无效')
     const state=(v.active?['stopping','running','preparing','starting','waiting']:['drain_unconfirmed','partial','failed','round_limit','stopped']).find(s=>members.some(m=>m.state===s))
@@ -81,12 +88,34 @@ export async function readMeshCycle(scope:MeshCycleScope,operation:MeshCycleOper
 }
 function validOnlineMrSessionSummary(session:OnlineMrSessionSummary):boolean {
   return !!session && validId(session.online_session_id) &&
+    (session.group===undefined||!!session.group&&validCycle(session.group.origin_launch_id)&&validCycle(session.group.cycle_id)&&
+      (session.group.position===1||session.group.position===2)) &&
     ['RUNNING','INTERRUPTED','STOPPED','PARTIAL','FAILED','DRAIN_UNCONFIRMED','ROUND_LIMIT'].includes(session.state) &&
     Number.isSafeInteger(session.period_seconds) && session.period_seconds>=5 && session.period_seconds<=3600 &&
     validId(session.created_at_ns) &&
     (['RUNNING','INTERRUPTED'].includes(session.state)?session.closed_at_ns===null:validId(session.closed_at_ns)) &&
     validId(session.target?.device_id) && validId(session.target?.address_id) && ['PRIMARY','BACKUP'].includes(session.target?.role) &&
     typeof session.target.address==='string' && /^[0-9a-fA-F:.]{1,45}$/.test(session.target.address)
+}
+export async function readOnlineMrGroup(scope:MeshCycleScope,group:OnlineMrGroupRef,signal?:AbortSignal):Promise<OnlineMrGroup>{
+  ensure(scope,'mr-mesh-link')
+  if(!validCycle(group.origin_launch_id)||!validCycle(group.cycle_id))throw Error('MR 周期组身份无效')
+  const query=new URLSearchParams({site_id:scope.siteId,requested_launch_id:scope.launchId})
+  const page=await apiRequest<OnlineMrGroup>(
+    onlineMrSessionsPath+'/groups/'+group.origin_launch_id+'/'+group.cycle_id+'?'+query,{signal,coalesce:false})
+  signal?.throwIfAborted()
+  ensure(scope,'mr-mesh-link')
+  if(!page||page.site_id!==scope.siteId||page.launch_id!==scope.launchId||
+    page.origin_launch_id!==group.origin_launch_id||page.cycle_id!==group.cycle_id||
+    !Array.isArray(page.members)||page.members.length!==2||
+    page.members.some((member,index)=>!validOnlineMrSessionSummary(member)||member.group?.position!==index+1||
+      member.group.origin_launch_id!==group.origin_launch_id||member.group.cycle_id!==group.cycle_id)||
+    page.members[0].online_session_id===page.members[1].online_session_id||
+    page.members[0].target.device_id===page.members[1].target.device_id||
+    page.members[0].target.address_id===page.members[1].target.address_id||
+    page.members[0].period_seconds!==page.members[1].period_seconds)
+    throw Error('MR 周期组成员或范围无效')
+  return page
 }
 export async function listOnlineMrSessionHistory(scope:MeshCycleScope,beforeSessionId:string|null=null,signal?:AbortSignal):Promise<OnlineMrSessionHistoryPage>{
   ensure(scope,'mr-mesh-link')

@@ -17,8 +17,8 @@ from netconsole.backend.v2_product_runtime_mesh import OnlineMrRoundPreparationF
 from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_online_mr_sessions import (
-    confirm_online_mr_round, create_online_mr_session, finish_online_mr_session,
-    list_online_mr_session_history, read_online_mr_session,
+    confirm_online_mr_round, create_online_mr_group, create_online_mr_session, finish_online_mr_session,
+    list_online_mr_session_history, read_online_mr_group, read_online_mr_session,
 )
 from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task
 
@@ -117,7 +117,22 @@ class ProductMeshCycle:
             raise PermissionError("native cycle saved credential unavailable")
         return status["scope_key"]
 
-    def start(self,cycle_id,target,period,*,reserved=None,gate=None,persist_online_mr=False,group_stop=None,on_failure=None):
+    def _begin(self,cycle_id,target,period,token,online_session,group_stop):
+        self._online_session=online_session
+        self._pending_online_finish=None
+        self._seen.add(cycle_id)
+        self._cycle_id,self._target,self._period,self._token=cycle_id,target,period,token
+        self._active,self._state=True,"starting"
+        self._stop=group_stop if group_stop is not None else Event()
+        self._started=0;self._completed=0;self._last=None;self._failure_reason=None
+
+    def fail_unstarted_group_member(self,cycle_id,target,period,online_session):
+        with self._lock:
+            self._begin(cycle_id,target,period,None,online_session,None)
+            self._finalize("failed","WORKER_START_FAILED")
+
+    def start(self,cycle_id,target,period,*,reserved=None,gate=None,persist_online_mr=False,
+              online_session=None,group_stop=None,on_failure=None):
         if (type(cycle_id) is not str or not re.fullmatch("[a-f0-9]{32}",cycle_id)
                 or type(target) is not MeshCycleTarget or type(period) is not int or not 5<=period<=3600):
             raise ValueError("invalid native cycle start")
@@ -134,7 +149,6 @@ class ProductMeshCycle:
                 raise PermissionError("Mesh-Link cycle unavailable")
             if reserved is None:self.coordinator.reserve_cycle(token,int(target.device_id))
             try:
-                online_session=None
                 if persist_online_mr:
                     with self.runtime.hold_site() as (site, _, __):
                         online_session=create_online_mr_session(
@@ -144,13 +158,7 @@ class ProductMeshCycle:
             except BaseException:
                 if reserved is None:self.coordinator.release_cycle(token)
                 raise
-            self._online_session=online_session
-            self._pending_online_finish=None
-            self._seen.add(cycle_id)
-            self._cycle_id,self._target,self._period,self._token=cycle_id,target,period,token
-            self._active, self._state = True, "starting"
-            self._stop = group_stop if group_stop is not None else Event()
-            self._started=0;self._completed=0;self._last=None;self._failure_reason=None
+            self._begin(cycle_id,target,period,token,online_session,group_stop)
         try:
             Thread(target=self._run,args=(target,period,store,key,token,gate,on_failure),
                    name="v2-mesh-observation-cycle",daemon=False).start()
@@ -444,7 +452,7 @@ class ProductMeshCycleGroup:
         if (type(cycle_id) is not str or not re.fullmatch("[a-f0-9]{32}",cycle_id) or type(period) is not int or not 5<=period<=3600
                 or not 1<=len(targets)<=2 or any(type(t) is not MeshCycleTarget for t in targets) or len({t.device_id for t in targets})!=len(targets)
                 or (self.coordinator.operation=="MR_CHANNEL_BUSY" and len(targets)!=1)
-                or (persist_online_mr and (self.coordinator.operation!="MR_MESH_LINK" or len(targets)!=1))):
+                or (persist_online_mr and self.coordinator.operation!="MR_MESH_LINK")):
             raise ValueError("select one or two distinct Mesh-Link devices")
         with self._lock:
             if not self.shutdown_drained:raise PermissionError("previous Mesh-Link group not drained")
@@ -464,10 +472,18 @@ class ProductMeshCycleGroup:
 
             started=[]
             previous=self._members,self._cycle_id
+            sessions=(None,)*len(targets)
             self._members=members;self._cycle_id=cycle_id
             try:
-                for member,t,key,token in zip(members,targets,keys,tokens,strict=True):
-                    member.start(cycle_id,t,period,reserved=(store,key,token),gate=gate,persist_online_mr=persist_online_mr,
+                if persist_online_mr and len(targets)==2:
+                    runtime=self._slots[0].runtime
+                    with runtime.hold_site() as (site, _, __):
+                        sessions=create_online_mr_group(site,launch_id=runtime.launch_id,cycle_id=cycle_id,
+                            targets=tuple((int(t.device_id),int(t.address_id),t.role,t.address) for t in targets),
+                            period_seconds=period)
+                for member,t,key,token,online_session in zip(members,targets,keys,tokens,sessions,strict=True):
+                    member.start(cycle_id,t,period,reserved=(store,key,token),gate=gate,
+                                 persist_online_mr=persist_online_mr and online_session is None,online_session=online_session,
                                  group_stop=group_stop,on_failure=stop_failed_group if group_stop is not None else None)
                     started.append(member)
             except BaseException:
@@ -477,6 +493,9 @@ class ProductMeshCycleGroup:
                 for token in tokens[len(started):]:
                     with self.coordinator._lock:
                         if token in self.coordinator._cycle_reservations:self.coordinator.release_cycle(token)
+                for member,t,online_session in zip(members,targets,sessions,strict=True):
+                    if online_session is not None and member.snapshot()["cycle_id"]!=cycle_id:
+                        member.fail_unstarted_group_member(cycle_id,t,period,online_session)
                 present=tuple(member for member in members if member.snapshot()["cycle_id"]==cycle_id)
                 self._members,self._cycle_id=(present,cycle_id) if present else previous
                 raise
@@ -514,7 +533,7 @@ class ProductMeshCycleGroup:
 
 
 def _online_session_summary(session, launch_id):
-    return {
+    result = {
         "online_session_id": str(session.online_session_id),
         "target": {"device_id": str(session.device_id), "address_id": str(session.address_id),
                    "role": session.role, "address": session.address},
@@ -523,6 +542,10 @@ def _online_session_summary(session, launch_id):
         "created_at_ns": str(session.created_at_ns),
         "closed_at_ns": None if session.closed_at_ns is None else str(session.closed_at_ns),
     }
+    if session.group_cycle_id is not None:
+        result["group"] = {"origin_launch_id": session.launch_id, "cycle_id": session.group_cycle_id,
+                           "position": session.group_position}
+    return result
 
 
 def install_runtime_mesh_cycles(app:FastAPI,site,launch_id,*,scheduler,mr,ac,channel_busy=None):
@@ -580,6 +603,24 @@ def install_runtime_mesh_cycles(app:FastAPI,site,launch_id,*,scheduler,mr,ac,cha
             return {"site_id": site_id, "launch_id": launch_id,
                     "items": [_online_session_summary(session, launch_id) for session in sessions],
                     "next_session_id": None if next_id is None else str(next_id)}
+
+        @app.get(sessions_path + "/groups/{origin_launch_id}/{cycle_id}")
+        def session_group(request: Request, response: Response, site_id: str, requested_launch_id: str,
+                          origin_launch_id: str, cycle_id: str):
+            check(request, response, "mr-mesh-link", site_id, requested_launch_id, ("site_id", "requested_launch_id"))
+            if any(re.fullmatch(r"[0-9a-f]{32}", value) is None for value in (origin_launch_id, cycle_id)):
+                raise HTTPException(400, "invalid Online MR group identity", headers=_NO_STORE)
+            try:
+                with mr._admission.hold_site() as (owned, _, __):
+                    members = read_online_mr_group(owned, launch_id=origin_launch_id, cycle_id=cycle_id)
+            except _ERRORS:
+                raise HTTPException(409, "Online MR group evidence unavailable", headers=_NO_STORE) from None
+            if not site.active():
+                raise HTTPException(503, "Mesh-Link cycle site ended", headers=_NO_STORE)
+            if members is None:
+                raise HTTPException(404, "Online MR group not found", headers=_NO_STORE)
+            return {"site_id": site_id, "launch_id": launch_id, "origin_launch_id": origin_launch_id, "cycle_id": cycle_id,
+                    "members": [_online_session_summary(member, launch_id) for member in members]}
 
         @app.get(sessions_path + "/{online_session_id}")
         def session_read(request:Request,response:Response,online_session_id:str,site_id:str,
@@ -642,7 +683,7 @@ def runtime_mesh_cycle_private_command(message,*,coordinators,site_id,launch_id,
             if type(target) is not list or not 1<=len(target)<=2:raise ValueError("invalid Mesh-Link cycle group")
             target=tuple(parse_mesh_cycle_target(t) for t in target)
         else:target=parse_mesh_cycle_target(target)
-        if operation=="MR_MESH_LINK" and (type(target) is MeshCycleTarget or len(target)==1):
+        if operation=="MR_MESH_LINK":
             owner.cycle.start(cycle,target,message["period_seconds"],persist_online_mr=True)
         else:
             owner.cycle.start(cycle,target,message["period_seconds"])

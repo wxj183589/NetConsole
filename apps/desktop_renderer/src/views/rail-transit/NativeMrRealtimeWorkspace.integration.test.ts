@@ -258,7 +258,7 @@ it('collects two exact selected independent devices and retains per-device actua
   const base={cycle_id:cycleId,period_seconds:30,rounds_started:1,rounds_completed:1,failure_reason:null}
   const current=()=>state==='idle'?{...binding,cycle_id:null,state:'idle',target:null,active:false,period_seconds:null,rounds_started:0,rounds_completed:0,last:null,failure_reason:null}:
     {...binding,...base,state,active:state==='waiting',target:null,last:null,rounds_started:2,rounds_completed:2,
-      members:targets.map((target,i)=>({...base,state,active:state==='waiting',target,last:{task_id:String(40+i),session_id:String(50+i),outcome:state==='waiting'?'OBSERVED':'RAW_ONLY',fact_count:state==='waiting'?1:null,raw_receipt_sha256:String(i+1).repeat(64),observed_at_ns:'1766505600123456789'}}))}
+      members:targets.map((target,i)=>({...base,state,active:state==='waiting',target,online_session_id:String(551+i),last:{task_id:String(40+i),session_id:String(50+i),outcome:state==='waiting'?'OBSERVED':'RAW_ONLY',fact_count:state==='waiting'?1:null,raw_receipt_sha256:String(i+1).repeat(64),observed_at_ns:'1766505600123456789'}}))}
   m.start.mockImplementation(async()=>{state='waiting';return {status:'accepted',cycleId}})
   m.api.mockImplementation(async(path:string,options:RequestInit={})=>{
     if(path.includes('/sessions?'))return {...binding,items:[],next_session_id:null}
@@ -287,6 +287,7 @@ it('collects two exact selected independent devices and retains per-device actua
     await wrapper.findAll('button').find(b=>b.text()==='启动周期采集')!.trigger('click');await flushPromises()
     expect(m.start).toHaveBeenCalledExactlyOnceWith({operation:'mr-mesh-link',targets,periodSeconds:30})
     expect(wrapper.findAll('[data-testid="mesh-cycle-member"]')).toHaveLength(2)
+    expect(wrapper.find('[data-testid="mesh-cycle-online-group"]').exists()).toBe(true)
     expect(wrapper.findAll('[data-testid="verified-history"]').map(x=>x.text())).toEqual(expect.arrayContaining([expect.stringContaining('21 23 40 OBSERVED'),expect.stringContaining('31 33 41 OBSERVED')]))
     const historyButtons=()=>wrapper.findAll('[data-testid="mesh-cycle-history-target"]')
     await historyButtons()[0].trigger('click');await flushPromises()
@@ -312,5 +313,55 @@ it('collects two exact selected independent devices and retains per-device actua
     await wrapper.get('[data-testid="mesh-cycle-history-query"]').trigger('click');await flushPromises()
     expect(wrapper.text()).toContain('历史 AP 192.0.2.3')
 
+  }finally{wrapper.unmount()}
+})
+
+it('recovers the original MR group by launch and cycle from history before opening a member',async()=>{
+  setSiteContextMode('v2-product');setActiveSiteContext({site_id:'8',display_name:'Synthetic site',revision:m.launch})
+  const binding={site_id:'8',launch_id:m.launch},origin='b'.repeat(32),cycle='c'.repeat(32)
+  const reference={origin_launch_id:origin,cycle_id:cycle}
+  const groupSummary={period_seconds:30,state:'STOPPED',created_at_ns:'1766505600123456789',closed_at_ns:'1766505600123460000'}
+  const members=[
+    {...groupSummary,online_session_id:'39',target:{device_id:'21',address_id:'23',role:'BACKUP',address:'192.0.2.2'},group:{...reference,position:1}},
+    {...groupSummary,online_session_id:'40',target:{device_id:'31',address_id:'33',role:'PRIMARY',address:'192.0.2.3'},group:{...reference,position:2}},
+  ]
+  const proof='e'.repeat(64)
+  let wrongGroup=true,wrongMember=true
+  m.api.mockImplementation(async(path:string)=>{
+    if(path.includes('/sessions?'))return {...binding,items:[members[1]],next_session_id:null}
+    if(path.includes('/sessions/groups/')){
+      expect(path).toContain('/sessions/groups/'+origin+'/'+cycle+'?site_id=8&requested_launch_id='+m.launch)
+      return {...binding,...reference,members:wrongGroup?[members[1],members[0]]:members}
+    }
+    if(path.includes('/sessions/39?'))return {...binding,...members[0],
+      group:wrongMember?{...members[0].group,cycle_id:'d'.repeat(32)}:members[0].group,next_round:null,
+      items:[{round_number:1,task_id:'61',session_id:'71',confirmed:true,state:'COMPLETED',outcome:'OBSERVED',
+        fact_count:1,raw_receipt_sha256:proof,completed_at_ns:'1766505600123456789'}]}
+    if(path.includes('/catalog/devices?'))return {...binding,items:[],has_more:false,next_cursor:null}
+    if(path.includes('/mesh-cycle/mr-mesh-link?'))return {...binding,cycle_id:null,state:'idle',target:null,active:false,
+      period_seconds:null,rounds_started:0,rounds_completed:0,last:null,failure_reason:null}
+    throw Error('unexpected '+path)
+  })
+  const wrapper=mount(OnlineMrRealtimeEntry,{global:{stubs:{ElSelect:select,ElOption:true,ElInput:true,ElInputNumber:true,
+    ElButton:button,ElAlert:{props:['title'],template:'<aside>{{title}}</aside>'}}}})
+  try{
+    await flushPromises()
+    const groupButton=wrapper.get('[data-testid="online-mr-session-history-group"]')
+    await groupButton.trigger('click');await flushPromises()
+    expect(wrapper.text()).toContain('无法读取原 MR 周期组')
+    wrongGroup=false
+    await groupButton.trigger('click');await flushPromises()
+    const savedGroup=wrapper.get('[data-testid="online-mr-session-group"]')
+    expect(savedGroup.text()).toContain('192.0.2.2 · 备用')
+    expect(savedGroup.text()).toContain('192.0.2.3 · 主管理')
+    const memberButton=savedGroup.findAll('[data-testid="online-mr-session-group-member"]')[0]
+    await memberButton.trigger('click');await flushPromises()
+    expect(wrapper.text()).toContain('会话回查失败')
+    expect(wrapper.find('[data-testid="online-mr-session-round"]').exists()).toBe(false)
+    wrongMember=false
+    await memberButton.trigger('click');await flushPromises()
+    await wrapper.get('[data-testid="online-mr-session-round-evidence"]').trigger('click');await flushPromises()
+    expect(wrapper.get('[data-testid="verified-history"]').text()).toBe('21 23 61 OBSERVED '+proof)
+    expect(m.start).not.toHaveBeenCalled()
   }finally{wrapper.unmount()}
 })

@@ -6,7 +6,7 @@ import re
 from time import time_ns
 
 from netconsole.core.v2_integer_identity import require_id
-from netconsole.repositories.v2_integer_foundation import _mr_online_session_schema_ready
+from netconsole.repositories.v2_integer_foundation import _mr_online_session_schema_ready, _verify_exact_table
 from netconsole.repositories.v2_persistent_collection_tasks import (
     _HOST_CLOSE_CONFIRMED_PREFIX,
     CollectionAdmission,
@@ -24,8 +24,17 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
 _OPERATION = "MR_MESH_LINK"
 ONLINE_MR_PRE_DISPATCH_RECOVERY_ERROR = "OWNER_EXITED_BEFORE_DISPATCH"
 _TERMINAL = {"OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY", "FAILED": "FAILED", "CANCELLED": "CANCELLED"}
-_SESSION_SELECT = """SELECT online_session_id,launch_id,device_id,address_id,role,address,
-                            period_seconds,state,created_at_ns,closed_at_ns FROM mr_online_sessions"""
+_SESSION_COLUMNS = """m.online_session_id,m.launch_id,m.device_id,m.address_id,m.role,m.address,
+                       m.period_seconds,m.state,m.created_at_ns,m.closed_at_ns"""
+_SESSION_SELECT = f"SELECT {_SESSION_COLUMNS} FROM mr_online_sessions AS m"
+_GROUP_TABLE = "mr_online_cycle_members"
+_GROUP_DDL = """CREATE TABLE mr_online_cycle_members (
+    launch_id TEXT NOT NULL CHECK(length(launch_id)=32 AND launch_id NOT GLOB '*[^0-9a-f]*'),
+    cycle_id TEXT NOT NULL CHECK(length(cycle_id)=32 AND cycle_id NOT GLOB '*[^0-9a-f]*'),
+    position INTEGER NOT NULL CHECK(position IN (1,2)),
+    online_session_id INTEGER NOT NULL UNIQUE REFERENCES mr_online_sessions(online_session_id),
+    PRIMARY KEY(launch_id,cycle_id,position)
+) STRICT, WITHOUT ROWID"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +50,8 @@ class OnlineMrSession:
     state: str
     created_at_ns: int
     closed_at_ns: int | None
+    group_cycle_id: str | None = None
+    group_position: int | None = None
 
     def read_state(self, current_launch_id: str) -> str:
         if self.state == "RUNNING" and self.launch_id != current_launch_id:
@@ -72,26 +83,115 @@ def _require_schema(db) -> None:
         raise ValueError("Online MR session Tasks schema requires stopped upgrade")
 
 
-def create_online_mr_session(site, *, launch_id, device_id, address_id, role, address, period_seconds):
-    _launch(launch_id)
+def _group_schema_ready(db):
+    objects = db.execute(
+        "SELECT type,name FROM sqlite_schema WHERE name=? OR (tbl_name=? AND sql IS NOT NULL)",
+        (_GROUP_TABLE, _GROUP_TABLE),
+    ).fetchall()
+    if not objects:
+        return False
+    if objects != [("table", _GROUP_TABLE)]:
+        raise ValueError("unsupported Online MR cycle group Tasks schema")
+    _verify_exact_table(db, _GROUP_TABLE, _GROUP_DDL, "Online MR cycle group Tasks")
+    return True
+
+
+def _session_select(db):
+    if _group_schema_ready(db):
+        return (f"SELECT {_SESSION_COLUMNS},g.cycle_id,g.position FROM mr_online_sessions AS m "
+                "LEFT JOIN mr_online_cycle_members AS g USING(online_session_id)")
+    return _SESSION_SELECT
+
+
+def _validate_target(device_id, address_id, role, address, period_seconds):
     require_id(device_id)
     require_id(address_id)
     if (role not in ("PRIMARY", "BACKUP") or type(address) is not str or str(ip_address(address)) != address
             or type(period_seconds) is not int or not 5 <= period_seconds <= 3600):
         raise ValueError("exact Online MR session target and period required")
+
+
+def _insert_session(db, *, launch_id, device_id, address_id, role, address, period_seconds):
+    return db.execute(
+        """INSERT INTO mr_online_sessions(
+            launch_id,device_id,address_id,role,address,period_seconds,state,created_at_ns
+        ) VALUES(?,?,?,?,?,?,'RUNNING',?) RETURNING online_session_id""",
+        (launch_id, device_id, address_id, role, address, period_seconds, time_ns()),
+    ).fetchone()[0]
+
+
+def create_online_mr_session(site, *, launch_id, device_id, address_id, role, address, period_seconds):
+    _launch(launch_id)
+    _validate_target(device_id, address_id, role, address, period_seconds)
     with _tasks_transaction(site) as db:
         _require_schema(db)
-        row = db.execute(
-            """INSERT INTO mr_online_sessions(
-                launch_id,device_id,address_id,role,address,period_seconds,state,created_at_ns
-            ) VALUES(?,?,?,?,?,?,'RUNNING',?) RETURNING online_session_id""",
-            (launch_id, device_id, address_id, role, address, period_seconds, time_ns()),
-        ).fetchone()
-        return _read_session(db, site, row[0])
+        online_id = _insert_session(db, launch_id=launch_id, device_id=device_id, address_id=address_id,
+                                    role=role, address=address, period_seconds=period_seconds)
+        return _read_session(db, site, online_id)
+
+
+def create_online_mr_group(site, *, launch_id, cycle_id, targets, period_seconds):
+    _launch(launch_id)
+    _cycle(cycle_id)
+    if len(targets) != 2 or targets[0][0] == targets[1][0] or targets[0][1] == targets[1][1]:
+        raise ValueError("exact Online MR group requires two distinct devices and management addresses")
+    for target in targets:
+        _validate_target(*target, period_seconds)
+    with _tasks_transaction(site) as db:
+        _require_schema(db)
+        if not _group_schema_ready(db):
+            db.execute(_GROUP_DDL)
+        for position, (device_id, address_id, role, address) in enumerate(targets, start=1):
+            online_id = _insert_session(db, launch_id=launch_id, device_id=device_id, address_id=address_id,
+                                        role=role, address=address, period_seconds=period_seconds)
+            db.execute(
+                "INSERT INTO mr_online_cycle_members(launch_id,cycle_id,position,online_session_id) VALUES(?,?,?,?)",
+                (launch_id, cycle_id, position, online_id),
+            )
+        return _read_group(db, site, launch_id, cycle_id)
+
+
+def _cycle(cycle_id):
+    if type(cycle_id) is not str or re.fullmatch(r"[0-9a-f]{32}", cycle_id) is None:
+        raise ValueError("canonical Online MR group cycle required")
+    return cycle_id
+
+
+def _read_group(db, site, launch_id, cycle_id):
+    rows = db.execute(
+        f"""SELECT {_SESSION_COLUMNS},g.cycle_id,g.position
+            FROM mr_online_cycle_members AS g LEFT JOIN mr_online_sessions AS m USING(online_session_id)
+            WHERE g.launch_id=? AND g.cycle_id=? ORDER BY g.position""", (launch_id, cycle_id),
+    ).fetchall()
+    if not rows:
+        return None
+    members = tuple(OnlineMrSession(site.site_id, *row) for row in rows)
+    if (tuple(member.group_position for member in members) != (1, 2)
+            or any(member.launch_id != launch_id for member in members)
+            or len({member.device_id for member in members}) != 2
+            or len({member.address_id for member in members}) != 2
+            or members[0].period_seconds != members[1].period_seconds):
+        raise ValueError("Online MR group members differ from the original cycle")
+    for member in members:
+        _validate_target(member.device_id, member.address_id, member.role, member.address, member.period_seconds)
+    return members
+
+
+def read_online_mr_group(site, *, launch_id, cycle_id):
+    _require_collection_domains(site, "tasks")
+    _launch(launch_id)
+    _cycle(cycle_id)
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
+        db.execute("BEGIN")
+        _require_schema(db)
+        members = _read_group(db, site, launch_id, cycle_id) if _group_schema_ready(db) else None
+    if not site.active():
+        raise PermissionError("Online MR group read ended with its lease")
+    return members
 
 
 def _read_session(db, site, online_session_id):
-    row = db.execute(_SESSION_SELECT + " WHERE online_session_id=?", (require_id(online_session_id),)).fetchone()
+    row = db.execute(_session_select(db) + " WHERE m.online_session_id=?", (require_id(online_session_id),)).fetchone()
     return None if row is None else OnlineMrSession(site.site_id, *row)
 
 
@@ -425,16 +525,16 @@ def list_online_mr_session_history(site, launch_id, *, before_id=None, limit=32)
     _launch(launch_id)
     if type(limit) is not int or not 1 <= limit <= 32:
         raise ValueError("bounded Online MR session page required")
-    scope = " WHERE (launch_id<>? OR state<>'RUNNING')"
+    scope = " WHERE (m.launch_id<>? OR m.state<>'RUNNING')"
     params = [launch_id]
     if before_id is not None:
-        scope += " AND online_session_id<?"
+        scope += " AND m.online_session_id<?"
         params.append(require_id(before_id))
     params.append(limit + 1)
     with site.transaction_guard(), closing(site._open("tasks")) as db:
         db.execute("BEGIN")
         _require_schema(db)
-        rows = db.execute(_SESSION_SELECT + scope + " ORDER BY online_session_id DESC LIMIT ?", params).fetchall()
+        rows = db.execute(_session_select(db) + scope + " ORDER BY m.online_session_id DESC LIMIT ?", params).fetchall()
     if not site.active():
         raise PermissionError("Online MR session history read ended with its lease")
     items = tuple(OnlineMrSession(site.site_id, *row) for row in rows[:limit])

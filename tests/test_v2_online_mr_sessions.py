@@ -1,7 +1,7 @@
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from shutil import copyfile
-from sqlite3 import OperationalError, connect
+from sqlite3 import IntegrityError, OperationalError, connect
 from threading import Event, RLock
 from types import SimpleNamespace
 
@@ -19,10 +19,12 @@ from netconsole.repositories.v2_online_mr_sessions import (
     ONLINE_MR_PRE_DISPATCH_RECOVERY_ERROR,
     admit_online_mr_round,
     confirm_online_mr_round,
+    create_online_mr_group,
     create_online_mr_session,
     finish_online_mr_pre_dispatch_failure,
     finish_online_mr_session,
     list_online_mr_session_history,
+    read_online_mr_group,
     read_online_mr_session,
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
@@ -144,6 +146,54 @@ def test_same_site_history_paginates_saved_sessions_without_the_live_cycle(site)
     with pytest.raises(ValueError):
         list_online_mr_session_history(site, _REOPENED, limit=33)
     assert tasks.read_bytes() == original
+
+
+def test_group_admission_is_atomic_and_cold_lookup_requires_original_launch(site, monkeypatch):
+    from netconsole.repositories import v2_online_mr_sessions as sessions
+
+    solo = _start(site)
+    tasks = site.directory / "tasks.sqlite3"
+    original = tasks.read_bytes()
+    cycle = "c" * 32
+    targets = ((17, 21, "BACKUP", "192.0.2.10"), (18, 24, "PRIMARY", "192.0.2.20"))
+    assert read_online_mr_group(site, launch_id=_LAUNCH, cycle_id=cycle) is None
+    assert tasks.read_bytes() == original
+
+    insert_session = sessions._insert_session
+
+    def reject_second(db, **target):
+        if target["device_id"] == 18:
+            raise OperationalError("fixture second session could not be created")
+        return insert_session(db, **target)
+
+    with monkeypatch.context() as isolated:
+        isolated.setattr(sessions, "_insert_session", reject_second)
+        with pytest.raises(OperationalError, match="second session"):
+            create_online_mr_group(site, launch_id=_LAUNCH, cycle_id=cycle, targets=targets, period_seconds=30)
+    assert tasks.read_bytes() == original
+
+    group = create_online_mr_group(site, launch_id=_LAUNCH, cycle_id=cycle, targets=targets, period_seconds=30)
+    assert [(member.device_id, member.address_id, member.role, member.address) for member in group] == list(targets)
+    assert tuple(member.group_position for member in group) == (1, 2)
+    committed = tasks.read_bytes()
+    with pytest.raises(IntegrityError):
+        create_online_mr_group(site, launch_id=_LAUNCH, cycle_id=cycle, targets=targets, period_seconds=30)
+    assert tasks.read_bytes() == committed
+
+    with pytest.raises(ValueError, match="exact Online MR session target"):
+        create_online_mr_group(site, launch_id=_LAUNCH, cycle_id="d" * 32,
+                               targets=(targets[0], (18, 24, "OTHER", "192.0.2.20")), period_seconds=30)
+    assert tasks.read_bytes() == committed
+
+    replacement = create_online_mr_group(site, launch_id=_REOPENED, cycle_id=cycle,
+                                         targets=targets[::-1], period_seconds=30)
+    cold = _ReadOnlySite(site.directory, site.site_id, Event())
+    current = tasks.read_bytes()
+    assert read_online_mr_group(cold, launch_id=_LAUNCH, cycle_id=cycle) == group
+    assert read_online_mr_group(cold, launch_id=_REOPENED, cycle_id=cycle) == replacement
+    assert read_online_mr_session(cold, solo.online_session_id) == (solo, (), None)
+    assert list_online_mr_session_history(cold, _REOPENED) == ((*group[::-1], solo), None)
+    assert tasks.read_bytes() == current
 
 
 def test_restart_reads_only_exact_ordered_rounds_and_keeps_interruption(site):
