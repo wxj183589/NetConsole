@@ -13,6 +13,8 @@ import json
 
 from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
 from netconsole.repositories.v2_integer_foundation import IntegerSite
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories.v2_static_catalog_export import export_static_catalog
 
 _ADDRESS_ROLES = frozenset({"PRIMARY", "BACKUP"})
 _OPTICAL_KINDS = frozenset({"switch", "fit_ap"})
@@ -105,7 +107,7 @@ def _target_payload(target: FrozenStaticOpticalTarget) -> dict[str, object]:
 
 
 def capture_frozen_static_scope(
-    site: IntegerSite,
+    site: IntegerSite | _ReadOnlySite,
     *,
     address_role: str = "PRIMARY",
 ) -> FrozenStaticScopeSnapshot:
@@ -115,12 +117,15 @@ def capture_frozen_static_scope(
     relation remain visible with an explicit state.  They are never silently
     removed from the frozen membership.
     """
-    if type(site) is not IntegerSite:
-        raise TypeError("site must be an IntegerSite")
+    if type(site) not in {IntegerSite, _ReadOnlySite}:
+        raise TypeError("an integer site or a pinned Catalog read scope is required")
     if address_role not in _ADDRESS_ROLES:
         raise ValueError("address_role must be PRIMARY or BACKUP")
 
-    raw = site.export_static_snapshot()
+    if isinstance(site, _ReadOnlySite):
+        raw = export_static_catalog(site, site_id=site.site_id)
+    else:
+        raw = site.export_static_snapshot()
     preflight = preflight_static_snapshot(raw, expected_site_id=site.site_id)
     devices = {row["device_id"]: row for row in preflight.records["devices"]}
 
@@ -206,7 +211,7 @@ def capture_frozen_static_scope(
 
 
 def revalidate_frozen_static_scope(
-    site: IntegerSite,
+    site: IntegerSite | _ReadOnlySite,
     expected: FrozenStaticScopeSnapshot,
 ) -> FrozenStaticScopeSnapshot:
     """Re-read the same Static scope and reject any membership or identity drift."""

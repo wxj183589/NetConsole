@@ -22,7 +22,9 @@ from netconsole.application.rail_transit.v2_frozen_static_scope import (
 from netconsole.backend.v2_product_trackside_optical_parent import (
     TracksideOpticalChildKind, TracksideOpticalParentService,
 )
+from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
 from netconsole.repositories.v2_persistent_trackside_ap import trackside_ap_selection_fingerprint
+from netconsole.repositories.v2_static_catalog_export import export_static_catalog
 
 _PATH = "/api/v2/integer/catalog/fit-ap-optical/parent"
 _OPERATION = "FIT_AP_OPTICAL_PARENT"
@@ -61,10 +63,7 @@ def _descendant_orgs(site, root: str | None, include_descendants: bool, static_r
     root_id = int(root)
     if not include_descendants:
         return {root_id}
-    from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
-    raw = site.export_static_snapshot()
-    if isinstance(raw, str):
-        raw = raw.encode("utf-8")
+    raw = export_static_catalog(site, site_id=site.site_id)
     if sha256(raw).hexdigest() != static_revision:
         raise HTTPException(409, detail={"code": "STATIC_SCOPE_DRIFT", "message": "基础资料在冻结范围后发生变化，请重新启动"})
     preflight = preflight_static_snapshot(raw, expected_site_id=site.site_id)
@@ -155,11 +154,7 @@ def _children(scope: FrozenStaticScopeSnapshot, *, ap_name: str | None, allowed:
     return tuple(ParentChildIdentity(**item) for item in result)
 
 def _ac_addresses(site, role: str, static_revision: str) -> dict[int, tuple[str, str]]:
-    from hashlib import sha256
-    from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
-    raw = site.export_static_snapshot()
-    if isinstance(raw, str):
-        raw = raw.encode("utf-8")
+    raw = export_static_catalog(site, site_id=site.site_id)
     if sha256(raw).hexdigest() != static_revision:
         raise HTTPException(409, detail={"code": "STATIC_SCOPE_DRIFT", "message": "基础资料在冻结范围后发生变化，请重新启动"})
     preflight = preflight_static_snapshot(raw, expected_site_id=site.site_id)
@@ -184,11 +179,8 @@ def _wire(parent: Any, children: tuple[object, ...], launch_id: str, site) -> di
     frozen_targets = {int(target.device_id): target for target in frozen_scope.targets}
     current_addresses: dict[int, str] = {}
     try:
-        raw = site.export_static_snapshot()
-        if isinstance(raw, str):
-            raw = raw.encode("utf-8")
+        raw = export_static_catalog(site, site_id=site.site_id)
         if sha256(raw).hexdigest() == parent.static_revision:
-            from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
             preflight = preflight_static_snapshot(raw, expected_site_id=site.site_id)
             current_addresses = {int(row["address_id"]): str(row["address"])
                                  for row in preflight.records.get("management_addresses", ())}

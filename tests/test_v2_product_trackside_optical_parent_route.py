@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from types import SimpleNamespace
 from threading import Event
 
@@ -10,11 +10,14 @@ from fastapi.testclient import TestClient
 
 from netconsole.repositories import v2_integer_foundation as foundation
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
 from netconsole.backend.v2_product_trackside_optical_parent_route import (
     _children,
     install_persistent_trackside_optical_parent_route,
 )
 from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_selection
+
+_SWITCH_ID = 9_007_199_254_740_993
 
 
 @pytest.fixture
@@ -31,21 +34,31 @@ def route_runtime(tmp_path, monkeypatch):
     run_root = test_root / "_runs" / "a-parent-route" / "fixture"
     run_root.mkdir(parents=True)
     site = foundation.initialize_integer_site(run_root, 733)
-    device_id = site.register_device("SW-1", kind="switch")
-    site.register_management_address(device_id, "PRIMARY", "192.0.2.33")
-    site.register_management_address(device_id, "BACKUP", "192.0.2.34")
+    line_id = site.register_organization("Route test line", "line")
+    site.register_site_profile("Route test site", line_id)
+    site.set_syslog_settings()
+    with closing(site._open("static", writable=True)) as db, db:
+        db.execute("INSERT INTO devices(device_id,name,kind,org_id,retired) VALUES (?,?,?,?,?)",
+                   (_SWITCH_ID, "SW-1", "switch", line_id, 0))
+    site.register_management_address(_SWITCH_ID, "PRIMARY", "192.0.2.33")
+    site.register_management_address(_SWITCH_ID, "BACKUP", "192.0.2.34")
+    write_device_metadata(site, _SWITCH_ID, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
 
     class Runtime:
         enrollment = type("Enrollment", (), {"site_id": site.site_id})()
 
         @contextmanager
         def hold_site(self):
-            yield site, None, None
+            closed = Event()
+            try:
+                yield _ReadOnlySite(site.directory, site.site_id, closed), None, None
+            finally:
+                closed.set()
 
     return site, Runtime()
 
 
-def _client(site, runtime, monkeypatch, *, adapters=None):
+def _client(site, runtime, monkeypatch, *, adapters=None, catalog=None):
     app = FastAPI()
 
     @app.middleware("http")
@@ -59,7 +72,9 @@ def _client(site, runtime, monkeypatch, *, adapters=None):
         return parent, ()
 
     monkeypatch.setattr(route.TracksideOpticalParentService, "start_pending", no_dispatch)
-    install_persistent_trackside_optical_parent_route(app, site, "a" * 32, runtime=runtime, adapters=adapters or {})
+    if catalog is None:
+        catalog = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
+    install_persistent_trackside_optical_parent_route(app, catalog, "a" * 32, runtime=runtime, adapters=adapters or {})
     return TestClient(app)
 
 
@@ -133,6 +148,23 @@ def test_start_rejects_missing_switch_address_without_creating_parent(route_runt
     assert current["status"] == "idle" and current["items"] == []
 
 
+def test_start_rejects_closed_catalog_scope_before_creating_parent(route_runtime, monkeypatch):
+    site, runtime = route_runtime
+    closed = Event()
+    closed.set()
+    catalog = _ReadOnlySite(site.directory, site.site_id, closed, domains=("static",))
+    client = _client(site, runtime, monkeypatch, catalog=catalog)
+    base = "/api/v2/integer/catalog/fit-ap-optical/parent"
+    scope = {"site_id": str(site.site_id), "requested_launch_id": "a" * 32}
+
+    rejected = client.post(f"{base}/start", params=scope,
+                           headers={"Idempotency-Key": "523456789abc123456789abc12345678"}, json={"role": "PRIMARY"})
+
+    assert rejected.status_code == 409
+    assert rejected.json()["detail"] == "Static export Catalog scope is no longer active"
+    assert client.get(f"{base}/current", params=scope).json()["status"] == "idle"
+
+
 def test_real_http_start_current_status_stop_and_idempotent_replay(route_runtime, monkeypatch):
     site, runtime = route_runtime
     client = _client(site, runtime, monkeypatch)
@@ -151,6 +183,7 @@ def test_real_http_start_current_status_stop_and_idempotent_replay(route_runtime
     payload = started.json()
     assert payload["status"] == "preparing"
     assert payload["items"][0]["address"] == "192.0.2.33"
+    assert {row["target_id"] for row in payload["items"]} == {str(_SWITCH_ID)}
     assert {item["kind"] for item in payload["items"]} == {"SWITCH_PORT_INVENTORY", "SWITCH_LLDP"}
     assert payload["summary"]["by_kind"]["SWITCH_PORT_INVENTORY"]["total"] == 1
     assert payload["summary"]["by_kind"]["SWITCH_LLDP"]["total"] == 1
@@ -299,7 +332,7 @@ def test_start_matches_case_insensitive_ap_name_preview_and_exact_descendant_sco
     organization_id = site.register_organization("Station", "station")
     subgroup_id = site.register_organization("Subgroup", "other", organization_id)
     ac_id = site.register_device("AC", kind="ac", org_id=organization_id)
-    site.register_management_address(ac_id, "PRIMARY", "192.0.2.80")
+    ac_address_id = site.register_management_address(ac_id, "PRIMARY", "192.0.2.80")
     ap_ids = []
     for name, org_id, address in (
         ("AP A", organization_id, "192.0.2.81"),
@@ -334,7 +367,20 @@ def test_start_matches_case_insensitive_ap_name_preview_and_exact_descendant_sco
     items = response.json()["items"]
     fit_ap_ids = {int(row["scope_target_id"]) for row in items if row["kind"] == "FIT_AP_OPTICAL"}
     assert fit_ap_ids == set(ap_ids[:2])
+    ac = next(row for row in items if row["kind"] == "AC_RESOURCES")
+    assert (ac["target_id"], ac["address_id"], ac["address"], ac["role"]) == (
+        str(ac_id), str(ac_address_id), "192.0.2.80", "PRIMARY",
+    )
     assert not any(row["kind"] == "SWITCH_LLDP" for row in items)
+    with closing(site._open("static", writable=True)) as db, db:
+        db.execute("UPDATE management_addresses SET address=? WHERE address_id=?", ("192.0.2.88", ac_address_id))
+    parent_id = response.json()["parent_task_id"]
+    refreshed = client.get(f"{base.removesuffix('/start')}/status?{scope}&parent_task_id={parent_id}")
+    assert refreshed.status_code == 200
+    frozen_ac = next(row for row in refreshed.json()["items"] if row["kind"] == "AC_RESOURCES")
+    assert (frozen_ac["target_id"], frozen_ac["address_id"], frozen_ac["address"], frozen_ac["reason_code"]) == (
+        str(ac_id), str(ac_address_id), "", "ADDRESS_UNAVAILABLE",
+    )
 
 
 def test_start_rejects_optical_scope_changed_after_preview(route_runtime, monkeypatch):
