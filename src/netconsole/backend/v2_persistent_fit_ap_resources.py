@@ -368,20 +368,18 @@ def install_persistent_fit_ap_resources_route(
                 project_capwap_establishment_updates, read_verified_connection_times,
             )
             ordered_snapshots = ([predecessor] if predecessor is not None else []) + snapshots
-            endpoints = {}
+            captures = {}
             connection_time_updates = []
             previous_times = None
             for snapshot in ordered_snapshots:
                 item, payload, capture = verify_ac_resource_history_snapshot(site, snapshot)
                 if capture is not None:
-                    endpoints[str(item.task_id)] = {"role": capture.role, "address": capture.approved_address}
+                    captures[item.task_id] = capture
                 current_times = read_verified_connection_times(snapshot, payload, capture)
                 connection_time_updates.extend(project_capwap_establishment_updates(previous_times, current_times))
                 previous_times = current_times
             from netconsole.application.rail_transit.v2_fit_ap_snapshot_events import project_fit_ap_snapshot_events
-            projected = project_fit_ap_snapshot_events(ordered_snapshots)
-            for event in projected["events"]:
-                event.update(endpoints.get(str(event["task_id"]), {}))
+            projected = project_fit_ap_snapshot_events(ordered_snapshots, captures=captures)
         except HTTPException:
             raise
         except (PermissionError, LookupError):

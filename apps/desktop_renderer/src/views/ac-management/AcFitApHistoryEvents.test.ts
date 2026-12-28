@@ -62,6 +62,20 @@ function openHistoryWithEvidence(evidence: AcFitApHistoryEventPage['events'][num
 }
 
 describe('AC FIT-AP history events consumer', () => {
+  it('shows endpoint continuity gaps without displaying a state change', async () => {
+    const wrapper = await openHistory({ ...second, unresolved: [
+      { task_id: '31', reason: 'AC_ENDPOINT_CHANGED' },
+      { task_id: '32', reason: 'AC_ENDPOINT_UNPROVEN' },
+    ] })
+    try {
+      expect(wrapper.text()).toContain('采集时的 AC 地址或主备角色变化')
+      expect(wrapper.text()).toContain('无法核实当次 AC 采集地址或角色')
+      expect(wrapper.find('[data-testid=ac-fit-ap-history-connection-record]').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('shows the reported CAPWAP time update with both exact captures when there are no state changes', async () => {
     const wrapper = await openHistory({ ...second, capwap_establishment_updates: [{
       ...event, previous_observed_at_ns: '1780039000000',

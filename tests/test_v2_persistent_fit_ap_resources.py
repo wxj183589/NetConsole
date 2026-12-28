@@ -2,6 +2,7 @@
 
 from contextlib import closing, contextmanager
 from hashlib import sha256
+import json
 import sqlite3
 from threading import Event
 from types import SimpleNamespace
@@ -26,7 +27,13 @@ from netconsole.repositories import v2_persistent_fit_ap_resources as resource_r
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 
 
-def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_identity(enrolled_fit_ap):  # noqa: F811
+@pytest.mark.parametrize(("new_role", "new_address"), [
+    pytest.param("PRIMARY", "192.0.2.29", id="capture-address-changed"),
+    pytest.param("BACKUP", "192.0.2.13", id="capture-role-changed"),
+])
+def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_identity(  # noqa: F811
+    enrolled_fit_ap, new_role, new_address,
+):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
@@ -40,10 +47,11 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
     address_ids = {role: site.register_management_address(ac, role, ip) for role, ip in addresses.items()}
     view = _ReadOnlySite(site.directory, site.site_id, Event())
 
-    def publish(index, *, role="PRIMARY", mac="0011-2233-4455", duplicate=False):
+    def publish(index, *, role="PRIMARY", mac="0011-2233-4455", duplicate=False,
+                reused_address_id=None, capture_address=None, offline=False, endpoint_proven=True):
         session = index + 100
         observed = index * 1_000
-        endpoint = address_ids[role]
+        endpoint = reused_address_id or address_ids[role]
         admission = admit_collection_task(
             view, operation="AC_FIT_AP_RESOURCES", session_id=session, source_id=target.source_id,
             generation_id=target.generation_id, device_id=ac, address_id=endpoint,
@@ -51,8 +59,8 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
         )
         transition_collection_task(view, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
         transition_collection_task(view, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
-        inventory_state = "Idle" if index == 1 else "R/M"
-        record_state = "Offline" if index == 1 else "Run"
+        inventory_state = "Idle" if index == 1 or offline else "R/M"
+        record_state = "Offline" if inventory_state == "Idle" else "Run"
         records = f"AP name IP address State Time\nAP-01 192.0.2.41 {record_state} 12-28 15:00:0{index}\n"
         if duplicate:
             records += "AP-01 192.0.2.99 Offline 12-28 15:00:00\n"
@@ -67,8 +75,12 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
         payload = capture._raw_payload(outputs)
         resources = list(capture._resource_rows(outputs, ac, observed))
         receipt = ac_resources._receipt(capture.IntegerAcResourceCapture(
-            site.site_id, target.source_id, target.generation_id, ac, endpoint, role, addresses[role],
+            site.site_id, target.source_id, target.generation_id, ac, endpoint, role, capture_address or addresses[role],
         ), session, payload, observed)
+        if not endpoint_proven:
+            metadata = json.loads(receipt)
+            metadata["capture"].pop("approved_address")
+            receipt = json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode("ascii")
         folder = site.directory / "raw" / "ac_fit_ap_resources" / f"session-{session}"
         folder.mkdir(parents=True)
         raw = folder / "1.raw"
@@ -143,10 +155,11 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
         assert all(row["record"] is None and row["reason"] == "AC_ENDPOINT_UNPROVEN"
                    and row["raw_receipt_sha256"] is None for row in reused_address)
 
-        new_address = "192.0.2.29"
+        # Reproduce already recorded evidence from an address ID whose Static
+        # value was reused. The current management-edit path guards such changes.
         with closing(site._open("static", writable=True)) as db, db:
-            db.execute("UPDATE management_addresses SET role='BACKUP',address=? WHERE address_id=?",
-                       (new_address, address_ids["PRIMARY"]))
+            db.execute("UPDATE management_addresses SET role=?,address=? WHERE address_id=?",
+                       (new_role, new_address, address_ids["PRIMARY"]))
         event_window = {"from_ns": "2000", "before_ns": "2001"}
         event_scope = {key: primary[key] for key in ("site_id", "requested_launch_id", "ac_id", "address_id")}
         event_page = client.get(path.replace("connection-history", "history-events"),
@@ -160,8 +173,43 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
             original["task_id"], original["session_id"], original["raw_receipt_sha256"],
         )
         assert original["record"]["device_time"] == "12-28 15:00:02"
-        current = read(primary | event_window | {"role": "BACKUP", "address": new_address})["observations"][0]
+        new_scope = {"role": new_role, "address": new_address}
+        current = read(primary | event_window | new_scope)["observations"][0]
         assert (current["record"], current["reason"]) == (None, "AC_ENDPOINT_UNPROVEN")
+
+        new_capture = {"role": new_role, "capture_address": new_address, "reused_address_id": address_ids["PRIMARY"]}
+        changed = publish(6, **new_capture, offline=True)
+        resumed = publish(7, **new_capture)
+        unproven = publish(8, **new_capture, offline=True, endpoint_proven=False)
+        new_window = {"from_ns": "6000", "before_ns": "9000"}
+        changed_row, resumed_row, unproven_row = read(primary | new_scope | new_window)["observations"]
+        verify_download(changed_row, changed)
+        verify_download(resumed_row, resumed)
+        assert (unproven_row["record"], unproven_row["reason"]) == (None, "AC_ENDPOINT_UNPROVEN")
+        unproven_raw = client.get(f"/api/v2/integer/tasks/history/{unproven_row['task_id']}/raw", params={
+            **{key: primary[key] for key in ("site_id", "requested_launch_id")},
+            "session_id": unproven_row["session_id"],
+            "receipt_sha256": sha256(unproven.with_suffix(".receipt").read_bytes()).hexdigest(),
+        }, headers=headers)
+        assert unproven_raw.status_code == 200 and unproven_raw.content == unproven.read_bytes()
+
+        events_path = path.replace("connection-history", "history-events")
+        expected = [(None, "AC_ENDPOINT_CHANGED"), ("AP_ONLINE", None), (None, "AC_ENDPOINT_UNPROVEN")]
+        events_query = event_scope | new_window | {"limit": "1"}
+        for kind, reason in expected:
+            result = client.get(events_path, params=events_query, headers=headers)
+            assert result.status_code == 200, result.text
+            result = result.json()
+            assert [event["event_kind"] for event in result["events"]] == ([kind] if kind else [])
+            assert [item["reason"] for item in result["unresolved"]] == ([reason] if reason else [])
+            if kind is not None:
+                state_event, = result["events"]
+                assert (state_event["role"], state_event["address"]) == (new_role, new_address)
+                assert str(state_event["previous_task_id"]) == changed_row["task_id"]
+                assert str(state_event["task_id"]) == resumed_row["task_id"]
+            cursor = result["next_cursor"]
+            if cursor:
+                events_query |= {"after_ns": cursor["observed_at_ns"], "after_task_id": str(cursor["task_id"])}
 
         other_endpoint = site.register_management_address(other_ac, "PRIMARY", addresses["PRIMARY"])
         replace_fit_ap_controller(site, approval.request.fit_ap_id, "same name AP", None, other_ac,
@@ -229,7 +277,9 @@ def test_snapshot_events_need_inventory_state_to_infer_a_transition():
          "resources": [resource]}
         for index, resource in enumerate(resources, start=1)
     ]
-    assert project_fit_ap_snapshot_events(snapshots)["events"] == []
+    endpoint = capture.IntegerAcResourceCapture(1, 3, 4, 1, 2, "PRIMARY", "192.0.2.13")
+    captures = dict.fromkeys((row["task_id"] for row in snapshots), endpoint)
+    assert project_fit_ap_snapshot_events(snapshots, captures=captures)["events"] == []
 
 
 @pytest.mark.parametrize("role", ["PRIMARY", "BACKUP"])
