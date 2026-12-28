@@ -26,7 +26,7 @@ from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrai
 from netconsole.repositories.v2_config_snapshot_schema import require_config_snapshot_schema
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task, transition_collection_task,
-    confirm_collection_drain, read_collection_history_task,
+    confirm_collection_drain, read_collection_history_task, validate_collection_history_tasks_binding,
 )
 from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
 
@@ -58,6 +58,38 @@ class _Credential:
                 or type(self.username) is not str or not 0 < len(self.username) <= 255 or "\0" in self.username
                 or type(self.password) is not str or not 0 < len(self.password) <= 1024 or "\0" in self.password):
             raise ValueError("invalid private configuration credential")
+
+
+@dataclass(frozen=True, slots=True)
+class _ClosedTerminal:
+    index_ids: tuple[str, str]
+    outcome: str
+    observed_at_ns: int
+    receipt_sha256: str | None
+    fact_count: int | None
+
+    def raw_binding(self, binding):
+        if self.receipt_sha256 is None:
+            return {}
+        return dict(raw_receipt_sha256=self.receipt_sha256, raw_file_id=binding.raw_file_id,
+                    receipt_file_id=binding.receipt_file_id, raw_locator=binding.locator)
+
+    def readback(self, binding, outcome):
+        if self.receipt_sha256 is None:
+            return None
+        return ExactFiniteCollectionReadback(
+            binding.admission, self.index_ids, outcome, self.fact_count if outcome == self.outcome else None,
+            self.receipt_sha256, binding.raw_directory_id, binding.raw_file_id, binding.receipt_file_id, binding.locator,
+        )
+
+
+def _capture_receipt(binding, payload, stamp):
+    admission = binding.admission
+    kind = "device-diagnostic" if admission.operation == "DEVICE_DIAGNOSTIC" else "config-snapshot"
+    return json.dumps({
+        "kind": kind, "raw_sha256": sha256(payload).hexdigest(), "observed_at_ns": stamp,
+        "task_id": admission.task_id, "session_id": admission.session_id,
+    }, sort_keys=True, separators=(",", ":")).encode("ascii")
 
 
 def _scope(target, launch):
@@ -145,6 +177,7 @@ class RuntimeConfigSnapshotOwner:
         self._parked_guard=None
         self._parked_scheduler=None
         self._exit_probe=None
+        self._closed_terminal = None
         self.pending = _PendingCollectorCredential(binding.target, _scope(binding.target, runtime.launch_id), _Credential)
 
     def _drain_admission(self):
@@ -164,33 +197,93 @@ class RuntimeConfigSnapshotOwner:
                 if not self._unconfirmed:raise RuntimeError("configuration native ownership was not retained")
             self._parked_scheduler=(scheduler,key)
 
+    def _read_closed_raw(self, site, root, held, pending):
+        b = self._runtime_binding
+        path = site.directory / "raw" / b.locator
+        _, folder_id = _pin_raw_object(root, path.parent, held, directory=True)
+        raw, raw_id = _pin_raw_object(root, path, held)
+        receipt, receipt_id = _pin_raw_object(root, path.with_suffix(".receipt"), held)
+        if (folder_id, raw_id, receipt_id) != (b.raw_directory_id, b.raw_file_id, b.receipt_file_id):
+            raise PermissionError("configuration recovery Raw identities changed")
+        payload = root.api.read_snapshot(raw, root.api.snapshot_length(raw, 4 * 1024 * 1024))
+        metadata = root.api.read_snapshot(receipt, root.api.snapshot_length(receipt, 4096))
+        if (sha256(metadata).hexdigest() != pending.receipt_sha256
+                or metadata != _capture_receipt(b, payload, pending.observed_at_ns)):
+            raise PermissionError("configuration recovery Raw differs from the original capture")
+
+    def _recover_closed_terminal(self, site, root, held):
+        pending = self._closed_terminal
+        if pending is None:
+            return False
+        b = self._runtime_binding
+        a = b.admission
+        pin_collection_indexes(root, site, held, expected=pending.index_ids,
+                               forbidden_ids={b.raw_directory_id, b.raw_file_id, b.receipt_file_id})
+        with site.transaction_guard():
+            task = read_collection_task(site, a.task_id)
+            if task is None or (task.session_id, task.operation) != (a.session_id, a.operation):
+                return False
+            fallback = pending.outcome
+            if pending.outcome == "OBSERVED":
+                fallback = "RAW_ONLY" if pending.receipt_sha256 is not None else "FAILED"
+            if task.state == "RUNNING":
+                if read_collection_history_task(site, a.task_id) is not None:
+                    return False
+                if pending.receipt_sha256 is not None:
+                    self._read_closed_raw(site, root, held, pending)
+                # A rollback leaves only Raw evidence. Never republish an
+                # uncommitted success or update software-version Current.
+                finish_collection_task(site, a, outcome=fallback, error_code="configuration_terminal_write_failed",
+                                       observed_at_ns=pending.observed_at_ns, **pending.raw_binding(b))
+                task = read_collection_task(site, a.task_id)
+            if task is None or task.outcome not in {pending.outcome, fallback}:
+                return False
+            proof = pending.readback(b, task.outcome)
+            if proof is not None:
+                if self._read_evidence(site, root, held, proof).item.observed_at_ns != pending.observed_at_ns:
+                    return False
+            else:
+                item = read_collection_history_task(site, a.task_id)
+                if (item is None or (item.session_id, item.operation, item.source_id, item.generation_id,
+                        item.device_id, item.address_id, item.role, item.observed_at_ns,
+                        item.fact_count, item.raw_receipt_sha256) != (a.session_id, a.operation, a.source_id,
+                        a.generation_id, a.device_id, a.address_id, a.role, pending.observed_at_ns, None, None)):
+                    return False
+                validate_collection_history_tasks_binding(site, (item,))
+        self._proof = proof
+        return True
+
     def recover_drain(self):
         if not self._lock.acquire(blocking=False):return False
         try:
             if not self._unconfirmed:return self._drained
             with self._site_lock:
-                if self._parked_guard is None or self._active_site is None or self._parked_scheduler is None or self._exit_probe is None:
+                if self._parked_guard is None or self._active_site is None or self._parked_scheduler is None:
                     return False
-                if not self._exit_probe():return False
-                site,root,held=self._active_site
+                site,root,_=self._active_site
                 a=self._runtime_binding.admission
                 scheduler,key=self._parked_scheduler
                 if not scheduler.owns_parked_device(key,self):return False
                 try:
-                    confirm_collection_drain(site,a,confirmed_at_ns=time_ns())
-                    task=read_collection_task(site,a.task_id);history=read_collection_history_task(site,a.task_id)
-                    if task is None or history is None or task.state!="FAILED" or history.outcome!="FAILED":return False
-                    if self._proof is not None:
-                        b=self._runtime_binding
-                        with ExitStack() as readheld:
-                            read_exact_finite_collection(root,site,readheld,proof=self._proof,
-                                forbidden_ids={b.raw_directory_id,b.raw_file_id,b.receipt_file_id})
+                    with ExitStack() as readheld:
+                        if self._exit_probe is None:
+                            if not self._recover_closed_terminal(site, root, readheld):
+                                return False
+                        else:
+                            if not self._exit_probe():
+                                return False
+                            confirm_collection_drain(site,a,confirmed_at_ns=time_ns())
+                            task=read_collection_task(site,a.task_id);history=read_collection_history_task(site,a.task_id)
+                            if task is None or history is None or task.state!="FAILED" or history.outcome!="FAILED":return False
+                            if self._proof is not None:
+                                self._read_evidence(site, root, readheld, self._proof)
                     self._parked_guard.close()
                     if not scheduler.release_parked_device(key,self):return False
                     self._parked_guard=self._active_site=self._parked_scheduler=self._exit_probe=None
+                    self._closed_terminal = None
                     self._unconfirmed=False;self._drained=True
                     return True
-                except (OSError,RuntimeError,ValueError,DatabaseError):return False
+                except (OSError,RuntimeError,ValueError,LookupError,DatabaseError):return False
         finally:self._lock.release()
 
     def cancel_unstarted_after_rejection(self):
@@ -292,11 +385,7 @@ class RuntimeConfigSnapshotOwner:
                     expected=(self._runtime.pins.tasks_file_id,self._runtime.pins.history_file_id))
                 def publish(payload=None, stamp=None):
                     nonlocal proof
-                    raw_kind = "device-diagnostic" if a.operation == "DEVICE_DIAGNOSTIC" else "config-snapshot"
-                    receipt = None if payload is None else json.dumps({
-                        "kind":raw_kind,"raw_sha256":sha256(payload).hexdigest(),"observed_at_ns":stamp,
-                        "task_id":a.task_id,"session_id":a.session_id,
-                    },sort_keys=True,separators=(",",":")).encode("ascii")
+                    receipt = None if payload is None else _capture_receipt(b, payload, stamp)
                     try:
                         _publish_approved_empty_pair(root,folder,sequence=1,raw_file_id=b.raw_file_id,
                             receipt_file_id=b.receipt_file_id,payload=payload,receipt=receipt,
@@ -313,6 +402,7 @@ class RuntimeConfigSnapshotOwner:
                 software_facts = None
                 from netmiko import ConnectHandler
                 session = owned = None
+                transport_closed = False
                 try:
                     session,owned = _open_direct(target.address,credential,self._stop,connector=ConnectHandler)
                     if a.operation == "DEVICE_DIAGNOSTIC":
@@ -333,6 +423,7 @@ class RuntimeConfigSnapshotOwner:
                     if owned is not None:
                         try:
                             _close_owned(session,owned)
+                            transport_closed = True
                         except Exception as exc:
                             if isinstance(exc,HostFitApSshCloseUnconfirmed):self._exit_probe=exc.take_exit_probe()
                             self._unconfirmed = True
@@ -340,6 +431,9 @@ class RuntimeConfigSnapshotOwner:
                 if outcome == "OBSERVED" and self._stop.is_set():
                     outcome = "RAW_ONLY"
                 count = (1 if a.operation == "DEVICE_DIAGNOSTIC" else 2) if outcome == "OBSERVED" else None
+                terminal = _ClosedTerminal(ids, outcome, proof[1] if proof else time_ns(), proof[0] if proof else None, count)
+                if transport_closed and not self._unconfirmed:
+                    self._closed_terminal = terminal
                 if a.operation == "DEVICE_DIAGNOSTIC" and outcome == "OBSERVED":
                     if proof is None or software_facts is None:
                         raise ValueError("device software version Facts require committed Raw evidence")
@@ -354,28 +448,18 @@ class RuntimeConfigSnapshotOwner:
                         raw_receipt_sha256=proof[0], raw_file_id=b.raw_file_id,
                         receipt_file_id=b.receipt_file_id, stop=self._stop,
                     )
-                    if proof:
-                        self._proof = ExactFiniteCollectionReadback(
-                            a, ids, "OBSERVED", count, proof[0], b.raw_directory_id,
-                            b.raw_file_id, b.receipt_file_id, b.locator,
-                        )
-                    self._drained = not self._unconfirmed
-                    if self._unconfirmed:
-                        raise RuntimeError("device diagnostic native drain unconfirmed")
-                    return {"task_id":str(a.task_id),"session_id":str(a.session_id),
-                            "outcome":outcome,"fact_count":count,"raw_receipt_sha256":proof[0]}
-                kwargs = dict(outcome=outcome,fact_count=count)
-                if proof:
-                    kwargs.update(raw_receipt_sha256=proof[0],raw_file_id=b.raw_file_id,
-                                  receipt_file_id=b.receipt_file_id,raw_locator=b.locator,observed_at_ns=proof[1])
-                if outcome == "OBSERVED":
-                    kwargs.update(config_facts=tuple((f.kind,f.body_sha256,f.body_bytes,f.body_lines) for f in facts),
-                                  config_raw_sha256=sha256(payload).hexdigest())
-                elif outcome != "RAW_ONLY" or not proof:
-                    kwargs["error_code"]="HOST_CLOSE_UNCONFIRMED" if outcome=="DRAIN_UNCONFIRMED" and self._exit_probe is not None else "configuration_capture_incomplete"
-                finish_collection_task(site,a,**kwargs)
+                else:
+                    kwargs = dict(outcome=outcome, fact_count=count, observed_at_ns=terminal.observed_at_ns,
+                                  **terminal.raw_binding(b))
+                    if outcome == "OBSERVED":
+                        kwargs.update(config_facts=tuple((f.kind,f.body_sha256,f.body_bytes,f.body_lines) for f in facts),
+                                      config_raw_sha256=sha256(payload).hexdigest())
+                    elif outcome != "RAW_ONLY" or not proof:
+                        kwargs["error_code"]="HOST_CLOSE_UNCONFIRMED" if outcome=="DRAIN_UNCONFIRMED" and self._exit_probe is not None else "configuration_capture_incomplete"
+                    finish_collection_task(site,a,**kwargs)
                 if proof and outcome in {"OBSERVED","RAW_ONLY","DRAIN_UNCONFIRMED"}:
-                    self._proof = ExactFiniteCollectionReadback(a,ids,"FAILED" if outcome=="DRAIN_UNCONFIRMED" else outcome,count,proof[0],b.raw_directory_id,b.raw_file_id,b.receipt_file_id,b.locator)
+                    self._proof = terminal.readback(b, "FAILED" if outcome == "DRAIN_UNCONFIRMED" else outcome)
+                self._closed_terminal = None
                 self._drained = not self._unconfirmed
                 if self._unconfirmed:raise RuntimeError("configuration native drain unconfirmed")
                 return {"task_id":str(a.task_id),"session_id":str(a.session_id),"outcome":outcome,"fact_count":count,
@@ -393,6 +477,42 @@ class RuntimeConfigSnapshotOwner:
                 self.pending.discard()
                 self._lock.release()
 
+    def _read_evidence(self, site, root, held, proof):
+        b = self._runtime_binding
+        a = proof.admission
+        evidence = read_exact_finite_collection(root, site, held, proof=proof,
+            forbidden_ids={b.raw_directory_id, b.raw_file_id, b.receipt_file_id})
+        if a.operation == "DEVICE_DIAGNOSTIC" and proof.outcome == "OBSERVED":
+            from netconsole.repositories.v2_persistent_device_software_version import read_device_software_version_fact
+            from netconsole.parsers.h3c.device_parser import parse_device
+
+            item = read_device_software_version_fact(site, task_id=a.task_id)
+            try:
+                raw = json.loads(evidence.payload)
+            except (TypeError, ValueError) as exc:
+                raise PermissionError("device diagnostic Raw envelope is invalid") from exc
+            version_output = next((row.get("output") for row in raw.get("commands", [])
+                                   if type(row) is dict and row.get("command") == "display version"), "")
+            parsed = parse_device(version_output) if type(version_output) is str else {}
+            major = parsed.get("software_major_version")
+            if (raw.get("kind") != "device-diagnostic"
+                    or any(item[key] != value for key, value in asdict(a).items() if key != "operation")
+                    or item["observed_at_ns"] != str(evidence.item.observed_at_ns)
+                    or parsed.get("software_version") != item["software_version"]
+                    or (str(major) if type(major) is int else major) != item["software_major"]
+                    or parsed.get("software_release") != item["software_release"]
+                    or item["evidence"] != sha256(evidence.payload).hexdigest()):
+                raise PermissionError("device software version Fact differs from exact Raw evidence")
+        elif proof.outcome == "OBSERVED":
+            facts, _ = project_config_snapshots(b.target, evidence.item.observed_at_ns, evidence.payload)
+            from netconsole.repositories.v2_persistent_config_snapshots import read_config_snapshot_facts
+            rows = read_config_snapshot_facts(site, a.task_id)
+            if rows != tuple((a.task_id,a.session_id,a.site_id,a.source_id,a.generation_id,a.device_id,a.address_id,
+                a.role,evidence.item.observed_at_ns,f.kind,sha256(evidence.payload).hexdigest(),
+                f.body_sha256,f.body_bytes,f.body_lines) for f in facts):
+                raise PermissionError("configuration committed Facts differ from Raw proof")
+        return evidence
+
     def read_collection_evidence(self, task_id):
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("configuration owner not drained")
@@ -400,37 +520,8 @@ class RuntimeConfigSnapshotOwner:
             proof = self._proof
             if proof is None or task_id != self.last_task_id or self._unconfirmed:
                 raise PermissionError("configuration exact current owner result unavailable")
-            b = self._runtime_binding
             with self._runtime.hold_site() as (site,root,held):
-                evidence = read_exact_finite_collection(root,site,held,proof=proof,
-                    forbidden_ids={b.raw_directory_id,b.raw_file_id,b.receipt_file_id})
-                if proof.admission.operation == "DEVICE_DIAGNOSTIC" and proof.outcome == "OBSERVED":
-                    from netconsole.repositories.v2_persistent_device_software_version import (
-                        read_device_software_version_fact,
-                    )
-                    item=read_device_software_version_fact(site,task_id=task_id)
-                    try:
-                        raw=json.loads(evidence.payload)
-                    except (TypeError,ValueError) as exc:
-                        raise PermissionError("device diagnostic Raw envelope is invalid") from exc
-                    from netconsole.parsers.h3c.device_parser import parse_device
-                    version_output=next((row.get("output") for row in raw.get("commands",[])
-                                         if type(row) is dict and row.get("command")=="display version"),"")
-                    parsed=parse_device(version_output) if type(version_output) is str else {}
-                    if (raw.get("kind")!="device-diagnostic"
-                            or parsed.get("software_version")!=item["software_version"]
-                            or item["evidence"]!=sha256(evidence.payload).hexdigest()):
-                        raise PermissionError("device software version Fact differs from exact Raw evidence")
-                elif proof.outcome == "OBSERVED":
-                    facts,_ = project_config_snapshots(b.target,evidence.item.observed_at_ns,evidence.payload)
-                    from netconsole.repositories.v2_persistent_config_snapshots import read_config_snapshot_facts
-                    rows=read_config_snapshot_facts(site,task_id)
-                    a=proof.admission
-                    if rows != tuple((a.task_id,a.session_id,a.site_id,a.source_id,a.generation_id,a.device_id,a.address_id,
-                        a.role,evidence.item.observed_at_ns,f.kind,sha256(evidence.payload).hexdigest(),
-                        f.body_sha256,f.body_bytes,f.body_lines) for f in facts):
-                        raise PermissionError("configuration committed Facts differ from Raw proof")
-                return evidence
+                return self._read_evidence(site, root, held, proof)
         finally:
             self._lock.release()
 
