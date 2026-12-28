@@ -332,23 +332,50 @@ def test_h3c_comware_v9_actual_release_resolves_wireless_capability() -> None:
 
 
 @pytest.mark.parametrize(
-    ("device_type", "version", "expected_profile"),
+    ("device_type", "version", "expected_role", "expected_profile"),
     (
         (
             "AC",
             "H3C Comware Software, Version 7.1.070, Release R7756P20",
+            "wireless_controller",
             "h3c.comware.v7.wireless_controller.config-save-force.v1",
         ),
         (
             "AC",
             "H3C Comware Software, Version 9.1.081, Release 1615P01",
+            "wireless_controller",
             "h3c.comware.v9.wireless_controller.config-save-force.v1",
+        ),
+        (
+            "SW",
+            "H3C Comware Software, Version 7.1.070, Release R7756P20",
+            "switch",
+            "h3c.comware.v7.switch.config-save-force.v1",
+        ),
+        (
+            "SW",
+            "H3C Comware Software, Version 9.1.081, Release 1615P01",
+            "switch",
+            "h3c.comware.v9.switch.config-save-force.v1",
+        ),
+        (
+            "MR",
+            "H3C Comware Software, Version 7.1.070, Release R7756P20",
+            "mobile_router",
+            "h3c.comware.v7.mobile_router.config-save-force.v1",
+        ),
+        (
+            "MR",
+            "H3C Comware Software, Version 9.1.081, Release 1615P01",
+            "mobile_router",
+            "h3c.comware.v9.mobile_router.config-save-force.v1",
         ),
     ),
 )
-def test_save_force_controlled_write_profile_is_explicit_for_h3c_ac(
+def test_save_force_controlled_write_profile_is_explicit_for_supported_h3c_roles(
     device_type: str,
     version: str,
+    expected_role: str,
     expected_profile: str,
 ) -> None:
     profile = resolve_device_controlled_write_capability(
@@ -360,7 +387,7 @@ def test_save_force_controlled_write_profile_is_explicit_for_h3c_ac(
     assert profile.profile_id == expected_profile
     assert profile.capability_id == DEVICE_CONFIG_SAVE_FORCE_CAPABILITY_ID
     assert profile.vendor == "H3C"
-    assert profile.role == "wireless_controller"
+    assert profile.role == expected_role
     assert profile.platform == "comware"
     assert profile.commands == ("save force",)
     assert profile.risk == "controlled_write"
@@ -369,11 +396,10 @@ def test_save_force_controlled_write_profile_is_explicit_for_h3c_ac(
 @pytest.mark.parametrize(
     ("vendor", "device_type", "version"),
     (
-        ("H3C", "SW", "H3C Comware Software, Version 7.1.070"),
-        ("H3C", "MR", "H3C Comware Software, Version 7.1.070"),
         ("H3C", "AC", "H3C Comware Software, Version 5.2.1"),
         ("H3C", "AC", None),
         ("H3C", "Cloud-AP", "H3C Comware Software, Version 7.1.070"),
+        ("H3C", "Other", "H3C Comware Software, Version 7.1.070"),
         ("ZTE", "SW", "ZTE Version 7.1.070"),
     ),
 )
