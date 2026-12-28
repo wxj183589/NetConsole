@@ -45,7 +45,7 @@ def _target_current(site, admission) -> None:
     with closing(site._open("static")) as static:
         target = static.execute(
             """SELECT 1 FROM devices AS d JOIN management_addresses AS a USING(device_id)
-               WHERE d.device_id=? AND d.kind IN ('switch','ac') AND d.retired=0
+               WHERE d.device_id=? AND d.kind IN ('switch','ac','mr') AND d.retired=0
                  AND a.address_id=? AND a.role=?""",
             (admission.device_id, admission.address_id, admission.role),
         ).fetchone()

@@ -75,32 +75,57 @@ def test_save_force_attempt_round_trips_tasks_history_and_exact_raw(collection_s
                                       generation_id=3, device_id=4, address_id=5, role="BACKUP", admitted_at_ns=10)
     transition_collection_task(view, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
     transition_collection_task(view, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
-    locator = f"config_save_force/session-{admission.session_id}/1.raw"
-    path = collection_site.directory / "raw" / locator
-    path.parent.mkdir(parents=True)
-    payload = b"synthetic attempted save"
-    metadata = {"kind": "config-save-force-attempt", "raw_sha256": hashlib.sha256(payload).hexdigest(),
-                "task_id": admission.task_id, "session_id": admission.session_id, "observed_at_ns": 11}
+    scoped = collection_site.directory / "raw" / "config_save_force" / f"session-{admission.session_id}"
+    scoped.mkdir(parents=True)
+    document = {
+        "schema": 1, "kind": "config-save-force-attempt", "phase": "DISPATCH_PREPARED",
+        "scope": {"site_id": 1, "source_id": 2, "generation_id": 3, "local_device_id": 4,
+                  "device_id": 4, "address_id": 5, "role": "BACKUP", "address": "192.0.2.1"},
+        "profile_id": "h3c.comware.v9.mobile_router.config-save-force.v1", "command": "save force",
+        "task_id": admission.task_id, "session_id": admission.session_id,
+        "observed_at_ns": 11, "attempt_receipt_sha256": None, "output": None,
+    }
+
+    def envelope(data):
+        payload = json.dumps(data, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")
+        metadata = {"kind": "config-save-force-attempt", "raw_sha256": hashlib.sha256(payload).hexdigest(),
+                    "task_id": data["task_id"], "session_id": data["session_id"],
+                    "observed_at_ns": data["observed_at_ns"]}
+        return payload, metadata
+
+    def publish(path, payload, metadata):
+        receipt = json.dumps(metadata).encode()
+        path.write_bytes(payload)
+        path.with_suffix(".receipt").write_bytes(receipt)
+        return receipt
+
+    if outcome == "OBSERVED":
+        raw, original = envelope(document)
+        attempt_receipt = publish(scoped / "1.raw", raw, original)
+        document = {**document, "phase": "RESPONSE_RECEIVED", "observed_at_ns": 12,
+                    "attempt_receipt_sha256": hashlib.sha256(attempt_receipt).hexdigest(),
+                    "output": "Save the current configuration successfully."}
+    path = scoped / ("2.raw" if outcome == "OBSERVED" else "1.raw")
+    locator = path.relative_to(collection_site.directory / "raw").as_posix()
+    completed = document["observed_at_ns"]
+    payload, metadata = envelope(document)
 
     def commit(receipt):
-        finish_collection_task(view, admission, outcome=outcome, fact_count=fact_count, observed_at_ns=11,
+        finish_collection_task(view, admission, outcome=outcome, fact_count=fact_count, observed_at_ns=completed,
                                raw_receipt_sha256=hashlib.sha256(receipt).hexdigest(), raw_file_id="b" * 32,
                                receipt_file_id="c" * 32, raw_locator=locator)
 
     with pytest.raises(ValueError, match="Raw evidence|Raw attempt"):
-        finish_collection_task(view, admission, outcome=outcome, fact_count=fact_count, observed_at_ns=11)
-    receipt = json.dumps(metadata).encode()
+        finish_collection_task(view, admission, outcome=outcome, fact_count=fact_count, observed_at_ns=completed)
     with pytest.raises(ValueError, match="Raw locator"):
-        commit(receipt)
-    path.write_bytes(payload)
-    wrong_receipt = json.dumps({**metadata, "task_id": admission.task_id + 1}).encode()
-    path.with_suffix(".receipt").write_bytes(wrong_receipt)
+        commit(json.dumps(metadata).encode())
+    wrong_receipt = publish(path, payload, {**metadata, "task_id": admission.task_id + 1})
     with pytest.raises(ValueError, match="exact attempt scope"):
         commit(wrong_receipt)
     assert read_collection_task(view, admission.task_id).state == "RUNNING"
     assert read_collection_history(view, operation="CONFIG_SAVE_FORCE", device_id=4, address_id=5) == ()
 
-    path.with_suffix(".receipt").write_bytes(receipt)
+    receipt = publish(path, payload, metadata)
     commit(receipt)
     commit(receipt)
     restarted = _ReadOnlySite(collection_site.directory, 1, Event())
@@ -114,6 +139,11 @@ def test_save_force_attempt_round_trips_tasks_history_and_exact_raw(collection_s
     with pytest.raises(ValueError, match="differs"):
         finish_collection_task(restarted, admission, outcome="FAILED", observed_at_ns=12)
     assert read_closed_collection_task(restarted, admission.task_id) == status
+    if outcome == "OBSERVED":
+        (scoped / "1.raw").write_bytes(b"changed dispatch proof")
+        with pytest.raises(ValueError, match="exact attempt scope"):
+            read_exact_persisted_task_raw(restarted, admission.task_id, admission.session_id,
+                                          hashlib.sha256(receipt).hexdigest())
 
 
 def test_unconfirmed_outcome_is_reserved_for_configuration_writes(collection_site):
@@ -123,6 +153,31 @@ def test_unconfirmed_outcome_is_reserved_for_configuration_writes(collection_sit
     with pytest.raises(ValueError, match="reserved for an admitted controlled configuration write"):
         finish_collection_task(view, admission, outcome="UNCONFIRMED")
     assert read_collection_task(view, admission.task_id).state == "ADMITTED"
+
+
+def test_config_save_force_unresolved_check_filters_before_limit_and_covers_device_roles(collection_site):
+    from netconsole.repositories.v2_config_snapshot_schema import require_config_save_force_schema
+    from netconsole.repositories.v2_persistent_collection_tasks import has_unresolved_config_save_force, read_persisted_task_page
+
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    require_config_save_force_schema(view)
+    write = admit_collection_task(view, operation="CONFIG_SAVE_FORCE", session_id=None, source_id=2,
+                                  generation_id=3, device_id=4, address_id=5, role="BACKUP")
+    transition_collection_task(view, write, expected="ADMITTED", state="DISPATCH_CLAIMED")
+    transition_collection_task(view, write, expected="DISPATCH_CLAIMED", state="RUNNING")
+    admit_collection_task(view, operation="HEARTBEAT", session_id=None, source_id=2, generation_id=3,
+                          device_id=4, address_id=6, role="PRIMARY")
+    admit_collection_task(view, operation="SWITCH_LLDP", session_id=None, source_id=2, generation_id=3,
+                          device_id=7, address_id=8, role="PRIMARY")
+
+    assert not read_persisted_task_page(view, operation="CONFIG_SAVE_FORCE", state="RUNNING", device_id=4, limit=1)[0]
+    assert has_unresolved_config_save_force(view, 4) is True
+    assert has_unresolved_config_save_force(view, 7) is False
+    with pytest.raises(PermissionError, match="earlier configuration save"):
+        admit_collection_task(view, operation="CONFIG_SAVE_FORCE", session_id=None, source_id=2,
+                              generation_id=3, device_id=4, address_id=6, role="PRIMARY")
+    finish_collection_task(view, write, outcome="FAILED", error_code="COMMAND_NOT_SENT")
+    assert has_unresolved_config_save_force(view, 4) is False
 
 
 def _publish_indexed_syslog(view, admission, *, damage=None, outcome="OBSERVED"):

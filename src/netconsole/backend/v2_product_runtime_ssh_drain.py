@@ -241,7 +241,15 @@ class RuntimeFiniteSshDrainCoordinator:
         # Tasks control status is authoritative even if the separate History
         # evidence is not available. In-flight tasks do not have a receipt yet.
         receipt = None
-        if (task.state, task.outcome) in {("COMPLETED","OBSERVED"),("RAW_ONLY","RAW_ONLY")}:
+        if task.operation == "CONFIG_SAVE_FORCE":
+            if task.raw_receipt_sha256 is not None:
+                try:
+                    evidence = owner.read_collection_evidence(task.task_id)
+                    if evidence.task == task:
+                        receipt = evidence.item.raw_receipt_sha256
+                except (OSError, RuntimeError, ValueError, DatabaseError):
+                    pass
+        elif (task.state, task.outcome) in {("COMPLETED","OBSERVED"),("RAW_ONLY","RAW_ONLY")}:
             try:
                 with self._admission.hold_site() as (site,_,__):
                     history=read_collection_history_task(site,task.task_id)
@@ -262,12 +270,15 @@ class RuntimeFiniteSshDrainCoordinator:
                             source_id=history.source_id,generation_id=history.generation_id,device_id=history.device_id,
                             address_id=history.address_id,role=history.role,fact_count=history.fact_count,
                             receipt_sha256=history.raw_receipt_sha256,allow_raw_only=task.outcome=="RAW_ONLY")
-                        if exact==history:receipt=history.raw_receipt_sha256
+                        if exact == history:
+                            receipt = history.raw_receipt_sha256
             except (OSError,RuntimeError,ValueError,DatabaseError):
                 pass
         key=catalog_collection_job_id(self.operation,admission.site_id,item.device_id)
         active=scheduler.owns_job(key,owner)
         cancelable=active or task.state in {"ADMITTED","DISPATCH_CLAIMED","RUNNING","DRAIN_UNCONFIRMED"}
+        if task.operation == "CONFIG_SAVE_FORCE" and owner.unattended_state == "DRAIN_UNCONFIRMED":
+            cancelable = True
         return {"task_id":encode_id(task.task_id),"session_id":encode_id(task.session_id),"operation":task.operation,
                 "state":task.state,"outcome":task.outcome,"fact_count":task.fact_count,
                 "raw_receipt_sha256":receipt,"individual_cancel_available":cancelable}
@@ -299,8 +310,7 @@ class RuntimeFiniteSshDrainCoordinator:
         scheduler.cancel_owned(key,owner)
         drained=owner.shutdown_drained and not scheduler.owns_job(key,owner)
         after=self._control_status(item,scheduler)
-        if drained and after["state"] not in {"COMPLETED","RAW_ONLY","FAILED","CANCELLED"}:
-            drained=False
+        drained = drained and _finite_operation_terminal(after["operation"], after["state"])
         return {**after,"drain":"DRAINED" if drained else "DRAIN_PENDING"}
 
     def prepare(self, device_id, address_id, request_id):
@@ -329,15 +339,20 @@ class RuntimeFiniteSshDrainCoordinator:
         if owner.unattended_state in {"BUSY", "DRAIN_UNCONFIRMED", "NOT_STARTED"}:
             return False
         snapshot = owner.task_snapshot()
-        return snapshot["status"] == "READ" and len(snapshot["tasks"]) == 1 and snapshot["tasks"][0]["state"] in {
-            "COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED",
-        }
+        return (snapshot["status"] == "READ" and len(snapshot["tasks"]) == 1
+                and _finite_operation_terminal(self.operation, snapshot["tasks"][0]["state"]))
 
     def cancel_rejected(self, device_id, address_id, dispatch_id):
         with self._lock:
             selected = self._get(dispatch_id, device_id, address_id).owner
         return selected.cancel_unstarted_after_rejection()
 
+
+
+def _finite_operation_terminal(operation, state):
+    return state in {"COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"} or (
+        operation == "CONFIG_SAVE_FORCE" and state == "UNCONFIRMED"
+    )
 
 
 def install_exact_switch_stop_route(app, site, launch_id, *, operation, runtime_owner, scheduler, child_service=None):
