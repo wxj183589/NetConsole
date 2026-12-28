@@ -264,7 +264,7 @@ def read_exact_quick_ping_task_state(
         db.execute("PRAGMA trusted_schema=OFF")
         _verify_formal_quick_ping_schema(db, "tasks")
         state = _exact_task_state(db, request, admitted)
-    if state not in {"ADMITTED", "DISPATCH_CLAIMED", "COMPLETED", "PREPARATION_ABANDONED"}:
+    if state not in {"ADMITTED", "DISPATCH_CLAIMED", "COMPLETED", "CANCELLED", "PREPARATION_ABANDONED"}:
         raise ValueError("Quick Ping persisted task state is missing or invalid")
     return state
 

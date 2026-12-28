@@ -290,9 +290,9 @@ it('cancels exact current finite task and rejects a mismatched or optimistic dra
 })
 
 
-it('Quick Ping native exit does not imply completed persisted task',async()=>{
+it.each(['DISPATCH_CLAIMED','CANCELLED'])('accepts Quick Ping drain with persisted state %s',async(state)=>{
   const task={taskId:'22',sessionId:'23',operation:'QUICK_PING'}
-  const drained={site_id:scope.siteId,launch_id:scope.launchId,task_id:22,session_id:23,operation:'QUICK_PING',state:'DISPATCH_CLAIMED',native_outcome:'CANCELLED',drain:'DRAINED'}
+  const drained={site_id:scope.siteId,launch_id:scope.launchId,task_id:22,session_id:23,operation:'QUICK_PING',state,native_outcome:'CANCELLED',drain:'DRAINED'}
   vi.stubGlobal('fetch',vi.fn(async()=>json(drained)))
   expect(await cancelIntegerFiniteTask(scope,task)).toEqual(drained)
 })

@@ -2261,7 +2261,7 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
                 stopped=final_http[0].json()
                 assert stopped["status"]=="partial" and sorted(r["task_id"] for r in stopped["items"])==[6,7]
                 assert all((r["state"],r["persisted_state"],r["raw_records"],r["reason"])==
-                    ("FAILED_UNCONFIRMED","DISPATCH_CLAIMED",1,"CANCELLATION_TASK_READBACK_UNCONFIRMED")
+                    ("CANCELLED","CANCELLED",1,"OWNER_STOPPED")
                     for r in stopped["items"]),stopped
             finally:
                 child_stopped.set()
@@ -2362,8 +2362,8 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
                 assert not active_thread.is_alive()
                 assert final[0]["status"]=="partial"
                 first,later=final[0]["items"]
-                assert (first["state"],first["task_id"],first["persisted_state"],first["raw_records"])==("FAILED_UNCONFIRMED",11,"DISPATCH_CLAIMED",1)
-                assert first["reason"]=="CANCELLATION_TASK_READBACK_UNCONFIRMED"
+                assert (first["state"],first["task_id"],first["persisted_state"],first["raw_records"])==("CANCELLED",11,"CANCELLED",1)
+                assert first["reason"]=="OWNER_STOPPED"
                 assert later["state"]=="NOT_STARTED" and later["task_id"] is None
             finally:
                 child_stopped.set()
@@ -2388,7 +2388,7 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
             assert admission=="ACCEPTED" and retry.result(2)=="released"
         with sqlite3.connect(tasks) as db:
             assert db.execute("SELECT task_id,state FROM tasks ORDER BY task_id").fetchall()==[
-                *[(i,"COMPLETED") for i in range(1,6)],(6,"DISPATCH_CLAIMED"),(7,"DISPATCH_CLAIMED"),(8,"COMPLETED"),(9,"COMPLETED"),(10,"COMPLETED"),(11,"DISPATCH_CLAIMED"),(12,"DISPATCH_CLAIMED")]
+                *[(i,"COMPLETED") for i in range(1,6)],(6,"CANCELLED"),(7,"CANCELLED"),(8,"COMPLETED"),(9,"COMPLETED"),(10,"COMPLETED"),(11,"CANCELLED"),(12,"DISPATCH_CLAIMED")]
         assert len(spawned)==12 and spawned.count("127.0.0.2")==3
         # Different ordinary finite owners share the actual enrolled
         # two-slot scheduler, one native physical site guard and short DB
@@ -2951,12 +2951,12 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
                 individual_release.set();worker.join(4);individual_mode.clear();active_targets.clear();parallel_entered.clear()
             assert replies[0].status_code==200,replies[0].text
             result=replies[0].json()
-            assert result["status"]=="partial" and [row["state"] for row in result["items"]]==["FAILED_UNCONFIRMED","COMPLETED"],result
-            assert result["items"][0]["raw_records"]==1 and result["items"][0]["persisted_state"]=="DISPATCH_CLAIMED"
-            assert result["items"][0]["reason"]=="CANCELLATION_TASK_READBACK_UNCONFIRMED"
+            assert result["status"]=="partial" and [row["state"] for row in result["items"]]==["CANCELLED","COMPLETED"],result
+            assert result["items"][0]["raw_records"]==1 and result["items"][0]["persisted_state"]=="CANCELLED"
+            assert result["items"][0]["reason"]=="OWNER_STOPPED"
             assert result["items"][1]["facts"]==3
             closed=client.post(cancel_path,params=cancel_scope,headers=headers)
-            assert closed.status_code==200 and closed.json()["drain"]=="DRAINED" and closed.json()["state"]=="DISPATCH_CLAIMED"
+            assert closed.status_code==200 and closed.json()["drain"]=="DRAINED" and closed.json()["state"]=="CANCELLED"
             assert reopened.collector_guard_drained
             unconfirmed_exit.set()
             try:

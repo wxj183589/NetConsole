@@ -20,6 +20,7 @@ from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_ro
 
 _RUN_SECONDS = 5.0
 _COMPLETE_OWNED_RUN = object()
+_OWNER_CONFIRMED_STOP = object()
 
 
 class _ProvenQuickPingPrelaunchRejection(ValueError):
@@ -57,6 +58,30 @@ def _owner_confirmed_exit_status(run: object) -> int | None:
     if type(run) is BoundedQuickPingRawRun and run._owner_proof is _COMPLETE_OWNED_RUN:
         return run._exit_status
     return None
+
+
+@dataclass(frozen=True, slots=True)
+class _StoppedQuickPingDispatch:
+    claim: ClaimedQuickPingDispatch
+    receipts: tuple[PersistentQuickPingRawReceipt, ...]
+    _owner_proof: object | None = field(default=None, init=False, repr=False, compare=False)
+
+
+def _owned_cancel_evidence(error: object) -> _StoppedQuickPingDispatch | None:
+    if type(error) is QuickPingStopped:
+        evidence = error._dispatch
+        if type(evidence) is _StoppedQuickPingDispatch and evidence._owner_proof is _OWNER_CONFIRMED_STOP:
+            return evidence
+    return None
+
+
+def _confirmed_stop(message, claim, receipts):
+    # Only used before any spawn or after finish confirms the owned child exited.
+    evidence = _StoppedQuickPingDispatch(claim, tuple(receipts))
+    object.__setattr__(evidence, "_owner_proof", _OWNER_CONFIRMED_STOP)
+    error = QuickPingStopped(message)
+    error._dispatch = evidence
+    return error
 
 
 class _BoundedQuickPingOwner:
@@ -103,10 +128,13 @@ class _BoundedQuickPingOwner:
             child.request_stop()
         return True
 
-    def _require_not_stopped_before_launch(self) -> None:
+    def _require_not_stopped_before_launch(self, claim: ClaimedQuickPingDispatch | None = None) -> None:
         with self._lock:
             if self._stop_requested:
-                raise QuickPingStopped("Quick Ping stopped before native capture started")
+                message = "Quick Ping stopped before native capture started"
+                if claim is not None:
+                    raise _confirmed_stop(message, claim, ())
+                raise QuickPingStopped(message)
 
     def release_after_confirmed_exit(self) -> bool:
         if self._held is None:
@@ -145,7 +173,7 @@ class _BoundedQuickPingOwner:
             claim = _claim_dispatch_under_held_pins(site, request, admitted, authority.approved_address)
             # A stop during the claim still prevents native launch. Keep the
             # consumed dispatch identity and release the prelaunch holds.
-            self._require_not_stopped_before_launch()
+            self._require_not_stopped_before_launch(claim)
         except BaseException:
             held.close()
             raise
@@ -202,7 +230,7 @@ class _BoundedQuickPingOwner:
         if stop_error is not None:
             raise stop_error
         if stop_requested:
-            raise QuickPingStopped("Quick Ping stopped before Raw capture completed")
+            raise _confirmed_stop("Quick Ping stopped before Raw capture completed", claim, receipts)
         # The pinned single-target fping uses 1 for an unreachable host. Only
         # the Desktop caller may forward that candidate to Facts, where the
         # exit must match complete, independently reread probe evidence.
@@ -216,3 +244,7 @@ class _BoundedQuickPingOwner:
 
 class QuickPingStopped(RuntimeError):
     """The operator stopped the owned native capture before natural EOF."""
+
+    def __init__(self, message: str):
+        super().__init__(message)
+        self._dispatch: _StoppedQuickPingDispatch | None = None

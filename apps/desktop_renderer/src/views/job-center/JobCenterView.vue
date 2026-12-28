@@ -180,10 +180,10 @@ const v2TaskRows = computed<V2TaskRow[]>(() => {
   })
   for (const task of snapshot.quick_ping_batch_tasks || []) {
     const unconfirmed = task.native_outcome === 'FAILED_UNCONFIRMED'
-      || (task.native_outcome === 'CANCELLED' && task.state !== 'PREPARATION_ABANDONED')
+      || (task.native_outcome === 'CANCELLED' && !['PREPARATION_ABANDONED','CANCELLED'].includes(task.state))
     rows.push({
       taskId: String(task.task_id), sessionId: String(task.session_id), operation: task.operation, label: 'Quick Ping',
-      state: task.state, result: unconfirmed ? '结果未确认' : task.native_outcome,
+      state: task.state, result: unconfirmed ? '结果未确认' : task.native_outcome === 'CANCELLED' ? '已取消' : task.native_outcome,
       factCount: task.fact_count, rawReceiptSha256: task.raw_receipt_sha256,
       replayRaw: false, cancelable: task.individual_cancel_available,
     })
@@ -883,7 +883,7 @@ function residentProgressLabel(task: TaskItem): string {
                 <td>Raw receipt SHA-256 {{ row.rawReceiptSha256 ?? '—' }}</td>
                 <td>{{ row.result }} <el-button v-if="row.cancelable" link type="danger" :disabled="!!v2IndividualStopping || !v2CanIndividualStop || hasIndividualReceipt(finiteStopKey(row))" :loading="v2IndividualStopping===row.taskId" data-testid="v2-finite-task-stop" @click="stopV2FiniteTask(row)">{{ hasIndividualReceipt(finiteStopKey(row)) ? '退出已确认' : '停止此任务' }}</el-button>
                   <el-button v-if="row.opticalRecoveryBatchId" link type="primary" :disabled="!!v2OpticalRecovering" :loading="v2OpticalRecovering===row.opticalRecoveryBatchId" data-testid="v2-optical-preparation-recover" @click="recoverV2OpticalPreparation(row)">确认原批次结束</el-button></td>
-                <td><el-button v-if="row.replayRaw" link type="primary" :loading="v2RawDownloading === row.taskId" @click="replayV2Raw(row)">{{row.operation==='SYSLOG'?'校验并保存完整原始封段':'回放 Raw'}}</el-button><span v-else-if="row.unmountedPreparation">未采集（无 Raw / Facts）</span><span v-else>{{row.label==='Quick Ping'?'专用 Facts':'未登记可核证 Raw'}}</span></td>
+                <td><el-button v-if="row.replayRaw" link type="primary" :loading="v2RawDownloading === row.taskId" @click="replayV2Raw(row)">{{row.operation==='SYSLOG'?'校验并保存完整原始封段':'回放 Raw'}}</el-button><span v-else-if="row.unmountedPreparation">未采集（无 Raw / Facts）</span><span v-else-if="row.operation==='QUICK_PING'&&row.state==='CANCELLED'">—</span><span v-else>{{row.label==='Quick Ping'?'专用 Facts':'未登记可核证 Raw'}}</span></td>
               </tr></tbody>
             </table>
             <p v-else-if="v2Loading && !v2Snapshot" class="empty-state">持久任务证据读取中</p>

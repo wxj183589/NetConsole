@@ -395,12 +395,16 @@ describe('JobCenterView V2 product integration', () => {
     wrapper.unmount()
   })
 
-  it.each(['FAILED_UNCONFIRMED','CANCELLED'])('reports an unconfirmed Quick Ping task outcome after exact stop (%s)',async(native_outcome)=>{
+  it.each([
+    ['DISPATCH_CLAIMED','FAILED_UNCONFIRMED'],
+    ['DISPATCH_CLAIMED','CANCELLED'],
+    ['CANCELLED','CANCELLED'],
+  ])('reports exact Quick Ping stop with persisted state %s and native outcome %s',async(state,native_outcome)=>{
     const active={task_id:'22',session_id:'23',operation:'QUICK_PING',state:'DISPATCH_CLAIMED',native_outcome:'RUNNING',individual_cancel_available:true}
     const completed={task_id:'24',session_id:'25',operation:'QUICK_PING',state:'COMPLETED',native_outcome:'COMPLETED',individual_cancel_available:false}
     mocks.getIntegerUnattendedTasks.mockResolvedValueOnce({...snapshot(),quick_ping_batch_tasks:[active,completed]})
-      .mockResolvedValue({...snapshot(),quick_ping_batch_tasks:[{...active,native_outcome,individual_cancel_available:false},completed]})
-    mocks.cancelIntegerFiniteTask.mockResolvedValue({drain:'DRAINED',state:'DISPATCH_CLAIMED'})
+      .mockResolvedValue({...snapshot(),quick_ping_batch_tasks:[{...active,state,native_outcome,individual_cancel_available:false},completed]})
+    mocks.cancelIntegerFiniteTask.mockResolvedValue({drain:'DRAINED',state})
     const warning=vi.spyOn(ElMessage,'warning')
     const success=vi.spyOn(ElMessage,'success')
     const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
@@ -411,10 +415,18 @@ describe('JobCenterView V2 product integration', () => {
       await flushPromises()
       expect(mocks.cancelIntegerFiniteTask).toHaveBeenCalledExactlyOnceWith(scope,{taskId:'22',sessionId:'23',operation:'QUICK_PING'})
       expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
-      expect(warning).toHaveBeenCalledExactlyOnceWith('已确认此任务退出，取消结果未确认。其他任务未停止。')
-      expect(success).not.toHaveBeenCalled()
-      expect(wrapper.text()).toContain('结果未确认')
-      expect(wrapper.text()).not.toContain(native_outcome)
+      if (state === 'CANCELLED') {
+        expect(success).toHaveBeenCalledExactlyOnceWith('已确认此任务退出，其他任务未停止。')
+        expect(warning).not.toHaveBeenCalled()
+        const cancelled = wrapper.findAll('.v2-task-table tbody tr').find(row => row.text().includes('Task 22'))!
+        expect(cancelled.findAll('td').slice(3).map(cell => cell.text()))
+          .toEqual(['CANCELLED','Facts —','Raw receipt SHA-256 —','已取消','—'])
+      } else {
+        expect(warning).toHaveBeenCalledExactlyOnceWith('已确认此任务退出，取消结果未确认。其他任务未停止。')
+        expect(success).not.toHaveBeenCalled()
+        expect(wrapper.text()).toContain('结果未确认')
+        expect(wrapper.text()).not.toContain(native_outcome)
+      }
     } finally {
       wrapper.unmount()
       warning.mockRestore()

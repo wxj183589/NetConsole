@@ -664,7 +664,7 @@ function batchAddress(item:IntegerQuickPingBatchItem):string {
 }
 function batchStateLabel({state,admission,reason,persisted_state}:IntegerQuickPingBatchItem):string {
   if(state==='NOT_STARTED'&&reason==='WAITING_FOR_SHARED_SLOT') return '等待共享采集资源（尚未接纳）'
-  if((state==='CANCELLED'&&persisted_state!=='PREPARATION_ABANDONED')
+  if((state==='CANCELLED'&&!['PREPARATION_ABANDONED','CANCELLED'].includes(persisted_state||''))
     ||(state==='FAILED_UNCONFIRMED'&&reason==='CANCELLATION_TASK_READBACK_UNCONFIRMED')) return '已停止，取消结果未确认'
   if(state==='NOT_STARTED'&&admission==='RESOURCE_STOP') return '未启动：存储资源不足或未确认'
   if(state==='NOT_STARTED'&&admission==='RESOURCE_HOLD') return '未启动：资源暂不可用'

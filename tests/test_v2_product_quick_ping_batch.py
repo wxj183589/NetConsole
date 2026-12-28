@@ -144,30 +144,120 @@ def test_exact_batch_cancel_before_native_launch_never_starts_child(
             assert reopened["state"] == "OPEN" and not reopened["terminal_for_launch"]
             assert reopened["aggregate_start_available"] and not reopened["cycle"]["local_stop_pending"]
             assert reopened["cycle"]["state"] == "STOPPED"
-            assert reopened["cycle"]["last_results"] == [{"owner": "quick_ping", "status": "PARTIAL" if during_claim else "CANCELLED"}]
-            assert reopened["owners"]["quick_ping"]["state"] == ("PARTIAL" if during_claim else "STOPPED")
+            assert reopened["cycle"]["last_results"] == [{"owner": "quick_ping", "status": "CANCELLED"}]
+            assert reopened["owners"]["quick_ping"]["state"] == "STOPPED"
             completed = client.get(batch_status_path, params=scope, headers=headers)
-            assert completed.json()["status"] == ("partial" if during_claim else "cancelled")
+            assert completed.json()["status"] == "cancelled"
             assert not completed.json()["drain_unconfirmed"]
         else:
             completed = future.result(timeout=5)
         assert completed.status_code == 200, completed.text
         assert not launches, "an already-cancelled probe must not launch a native child"
         item, = completed.json()["items"]
-        expected = "FAILED_UNCONFIRMED" if during_claim else "CANCELLED"
-        assert item["state"] == expected and item["raw_records"] == 0
-        if during_claim:
-            assert item["reason"] == "CANCELLATION_TASK_READBACK_UNCONFIRMED"
-        persisted = "DISPATCH_CLAIMED" if during_claim else "PREPARATION_ABANDONED"
+        assert item["state"] == "CANCELLED" and item["raw_records"] == 0, (item["reason"], item["persisted_state"])
+        persisted = "CANCELLED" if during_claim else "PREPARATION_ABANDONED"
         assert item["persisted_state"] == persisted
         cancelled = client.post(cancel_path, params=cancel_scope, headers=headers)
         assert cancelled.status_code == 200 and cancelled.json()["drain"] == "DRAINED", cancelled.text
-        assert cancelled.json()["state"] == persisted and cancelled.json()["native_outcome"] == expected
+        assert cancelled.json()["state"] == persisted and cancelled.json()["native_outcome"] == "CANCELLED"
         assert owned.collector_guard_drained
         with sqlite3.connect(leaf / "tasks.sqlite3") as db:
             assert db.execute("SELECT state FROM tasks WHERE task_id=?", (int(item["task_id"]),)).fetchone() == (persisted,)
         with sqlite3.connect(leaf / "history.sqlite3") as db:
-            assert db.execute("SELECT count(*) FROM collection_history_index WHERE task_id=?", (int(item["task_id"]),)).fetchone() == (0,)
+            history = db.execute("SELECT outcome,fact_count FROM collection_history_index WHERE task_id=?",
+                                 (int(item["task_id"]),)).fetchall()
+            assert history == ([("CANCELLED", None)] if during_claim else [])
+
+
+@pytest.mark.parametrize("cause", [None, "receipt", "occupied-tail", "exit"])
+def test_quick_ping_cancellation_requires_exact_raw_and_exit(monkeypatch, tmp_path, enrolled, cause):
+    owned, leaf, _, pin, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    for module in (facts, raw, provision, runner):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
+    for module in (raw, provision):
+        monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    monkeypatch.setattr(desktop, "runtime_mode", lambda: desktop.RuntimeMode.DESKTOP)
+    monkeypatch.setattr(native, "runtime_mode", lambda: desktop.RuntimeMode.DESKTOP)
+    record_saved, stop_child, drain_records, recover_exit = Event(), Event(), Event(), Event()
+    launches = []
+
+    class Child:
+        def request_stop(self):
+            stop_child.set()
+
+        def records(self):
+            yield b"finite raw evidence", "2026-12-28T12:00:00.000+00:00", 100
+            record_saved.set()
+            assert stop_child.wait(5)
+            assert drain_records.wait(5)
+
+        def finish(self):
+            return None if cause == "exit" and not recover_exit.is_set() else 0
+
+    def spawn(*args):
+        launches.append(args)
+        return Child()
+
+    monkeypatch.setattr(native, "_spawn_desktop", spawn)
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
+    selection = {"device_id": "11", "address_id": "22"}
+    base = "/api/v2/integer/"
+    with catalog.open_v2_persistent_catalog(
+        owned.enrollment, session_token="a" * 32, launch_id=owned.launch_id,
+        runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
+    ) as app, TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as pool:
+        assert client.post(base + "runtime/local-source", params=scope, headers=headers, json=selection).status_code == 200
+        future = pool.submit(client.post, base + "quick-ping/batch/start", params=scope, headers=headers,
+                             json={"targets": [selection]})
+        try:
+            assert record_saved.wait(5)
+            item, = client.get(base + "quick-ping/batch/status", params=scope, headers=headers).json()["items"]
+            task_id, session_id = int(item["task_id"]), int(item["session_id"])
+            cancel_scope = {**scope, "session_id": str(session_id), "operation": "QUICK_PING"}
+            cancel_path = base + f"unattended/tasks/{task_id}/cancel"
+            wrong_scope = {**cancel_scope, "session_id": str(session_id + 1)}
+            assert client.post(cancel_path, params=wrong_scope, headers=headers).status_code == 403
+            assert not stop_child.is_set()
+            folder = leaf / "raw" / "quick_ping" / f"task-{task_id}-session-{session_id}"
+            if cause == "receipt":
+                (folder / "1.receipt").write_bytes(b"{}")
+            if cause == "occupied-tail":
+                (folder / "2.raw").write_bytes(b"unreceipted evidence")
+            saved = {path: path.read_bytes() for path in folder.iterdir()}
+            accepted = client.post(cancel_path, params=cancel_scope, headers=headers)
+            assert accepted.status_code == 202, accepted.text
+            assert accepted.json()["state"] == "DISPATCH_CLAIMED"
+            drain_records.set()
+            completed = future.result(timeout=5)
+            assert completed.status_code == 200, completed.text
+            final, = completed.json()["items"]
+            assert (int(final["task_id"]), int(final["session_id"])) == (task_id, session_id)
+            assert final["raw_records"] == 1 and final["facts"] is None
+            assert (folder / "1.raw").read_bytes() == b"finite raw evidence"
+            assert {path: path.read_bytes() for path in folder.iterdir()} == saved
+            persisted = "CANCELLED" if cause is None else "DISPATCH_CLAIMED"
+            if cause == "exit":
+                assert final["state"] == "DRAIN_UNCONFIRMED" and final["persisted_state"] is None
+                pending = client.post(cancel_path, params=cancel_scope, headers=headers)
+                assert pending.status_code == 202 and pending.json()["state"] == "DISPATCH_CLAIMED", pending.text
+                recover_exit.set()
+            else:
+                assert final["state"] == ("CANCELLED" if cause is None else "FAILED_UNCONFIRMED")
+                assert final["persisted_state"] == persisted
+            with sqlite3.connect(leaf / "tasks.sqlite3") as db:
+                assert db.execute("SELECT state FROM tasks WHERE task_id=?", (task_id,)).fetchone() == (persisted,)
+            with sqlite3.connect(leaf / "history.sqlite3") as db:
+                assert db.execute("SELECT session_id,outcome,fact_count FROM collection_history_index WHERE task_id=?",
+                                  (task_id,)).fetchall() == ([(session_id, "CANCELLED", None)] if cause is None else [])
+                assert db.execute("SELECT count(*) FROM quick_ping_facts WHERE session_id=?", (session_id,)).fetchone() == (0,)
+            retry = client.post(cancel_path, params=cancel_scope, headers=headers)
+            assert retry.status_code == 200 and retry.json()["state"] == persisted, retry.text
+            assert retry.json()["drain"] == "DRAINED" and len(launches) == 1
+        finally:
+            stop_child.set()
+            drain_records.set()
+            recover_exit.set()
 
 
 def test_batch_continues_after_one_scheduler_admission_rejection(monkeypatch):

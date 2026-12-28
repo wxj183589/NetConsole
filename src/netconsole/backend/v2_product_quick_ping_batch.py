@@ -15,7 +15,8 @@ from time import monotonic
 
 from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
     PublishedQuickPingCompletion, TrustedQuickPingPreparationApproval,
-    abandon_persistent_quick_ping_preparation, read_persisted_quick_ping_task_state, read_enrolled_quick_ping_completion,
+    abandon_persistent_quick_ping_preparation, finish_stopped_quick_ping,
+    read_persisted_quick_ping_task_state, read_enrolled_quick_ping_completion,
 )
 from netconsole.application.rail_transit.v2_persistent_quick_ping_native import quick_ping_configuration
 from netconsole.application.rail_transit.v2_persistent_quick_ping_runner import QuickPingStopped
@@ -112,7 +113,7 @@ class ProductQuickPingBatch:
             state=read_persisted_quick_ping_task_state(approval)
         else:
             state=row.persisted_state
-        if state not in {"ADMITTED","DISPATCH_CLAIMED","COMPLETED","PREPARATION_ABANDONED"}:
+        if state not in {"ADMITTED","DISPATCH_CLAIMED","COMPLETED","CANCELLED","PREPARATION_ABANDONED"}:
             raise PermissionError("Quick Ping persisted task unavailable")
         job=catalog_collection_job_id("QUICK_PING",self._runtime.enrollment.site_id,row.device_id)
         return {"task_id":encode_id(row.task_id),"session_id":encode_id(row.session_id),"operation":"QUICK_PING",
@@ -413,8 +414,10 @@ class ProductQuickPingBatch:
 
     def _capture(self, row, stop):
         application = None
+        stopped = None
         completed = None
         completion_verified = False
+        cancellation_verified = False
         durable_readback = False
         drained = True
         try:
@@ -461,8 +464,8 @@ class ProductQuickPingBatch:
                     # Do not expose a terminal row while the independent
                     # persisted Task/Raw readback and owner drain are pending.
                     completion_verified = True
-                except QuickPingStopped:
-                    self._update(row,state="CANCELLED",reason="OWNER_STOPPED")
+                except QuickPingStopped as error:
+                    stopped = error
                 except Exception:
                     self._update(row,state="FAILED_UNCONFIRMED",reason="NATIVE_OWNER_FAILED")
                 finally:
@@ -477,11 +480,17 @@ class ProductQuickPingBatch:
                             self._update(row,state="DRAIN_UNCONFIRMED",reason="NATIVE_EXIT_UNCONFIRMED")
                             self.request_stop()
                         else:
+                            if stopped is not None:
+                                try:
+                                    approval = self._runtime.revalidate_quick_ping(application.approval)
+                                    finish_stopped_quick_ping(approval, stopped)
+                                except (OSError, RuntimeError, ValueError, TypeError, DatabaseError):
+                                    self._update(row,state="FAILED_UNCONFIRMED",reason="CANCELLATION_TASK_READBACK_UNCONFIRMED")
                             persisted = self._record_persisted(application,row)
-                            if row.state == "CANCELLED" and persisted != "PREPARATION_ABANDONED":
-                                # Native exit only confirms resource release. A
-                                # claimed dispatch has no durable cancellation.
-                                self._update(row,state="FAILED_UNCONFIRMED",reason="CANCELLATION_TASK_READBACK_UNCONFIRMED")
+                            if stopped is not None and row.state == "RUNNING":
+                                cancellation_verified = persisted in {"PREPARATION_ABANDONED", "CANCELLED"}
+                                if not cancellation_verified:
+                                    self._update(row,state="FAILED_UNCONFIRMED",reason="CANCELLATION_TASK_READBACK_UNCONFIRMED")
                             if completion_verified and row.state == "RUNNING":
                                 if persisted != "COMPLETED":
                                     self._update(row,state="FAILED_UNCONFIRMED",reason="COMMITTED_TASK_READBACK_UNCONFIRMED")
@@ -501,7 +510,9 @@ class ProductQuickPingBatch:
                                         self._update(row,state="FAILED_UNCONFIRMED",reason="COMPLETION_PROOF_UNAVAILABLE")
                             with self._lock:
                                 self._active.pop((row.device_id,row.address_id), None)
-            if durable_readback:
+            if cancellation_verified:
+                self._update(row,state="CANCELLED",reason="OWNER_STOPPED")
+            elif durable_readback:
                 # The surrounding site/profile holds have also exited cleanly.
                 # A single lock publishes facts and the final state together.
                 self._update(row,facts=completed.probes,state="COMPLETED")

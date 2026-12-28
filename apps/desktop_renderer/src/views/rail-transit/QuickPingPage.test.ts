@@ -361,6 +361,7 @@ describe('QuickPingPage', () => {
     ['CANCELLED','DISPATCH_CLAIMED','OWNER_STOPPED','已停止，取消结果未确认'],
     ['FAILED_UNCONFIRMED','DISPATCH_CLAIMED','CANCELLATION_TASK_READBACK_UNCONFIRMED','已停止，取消结果未确认'],
     ['CANCELLED','PREPARATION_ABANDONED','OWNER_STOPPED','已取消'],
+    ['CANCELLED','CANCELLED','OWNER_STOPPED','已取消'],
   ])('renders owned batch stop %s with persisted state %s',async(state,persisted_state,reason,label)=>{
     enableNative()
     nativeApi.ready.mockResolvedValue({...nativeTarget,status:'ready',quick_ping_runtime_admission:false,quick_ping_batch_supported:true,quick_ping_batch_admission:false})

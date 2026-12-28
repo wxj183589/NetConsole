@@ -20,7 +20,7 @@ from netconsole.application.rail_transit.v2_persistent_quick_ping_raw import (
     FPING_OUTPUT_LIMIT, _MAX_RECEIPT,
 )
 from netconsole.application.rail_transit.v2_persistent_quick_ping_runner import (
-    BoundedQuickPingRawRun, _owner_confirmed_exit_status,
+    BoundedQuickPingRawRun, QuickPingStopped, _owned_cancel_evidence, _owner_confirmed_exit_status,
 )
 from netconsole.repositories.v2_integer_foundation import _verify_formal_quick_ping_schema
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
@@ -33,6 +33,7 @@ from netconsole.repositories.v2_persistent_quick_ping_facts import (
     _publish_verified_facts, _quick_ping_recovery_candidates, _read_published_facts,
     _read_quick_ping_completion_evidence, read_quick_ping_completion_evidence,
 )
+from netconsole.repositories.v2_persistent_collection_tasks import CollectionAdmission, finish_collection_task
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 
@@ -519,6 +520,38 @@ def read_persisted_quick_ping_task_state(approval: TrustedQuickPingFactsApproval
         start.scope.reservation, approved_tasks_file_id=start.scope.tasks_file_id,
     ) as site:
         return read_exact_quick_ping_task_state(site, start.scope.approved_request, start.approved_admission)
+
+
+def finish_stopped_quick_ping(approval: TrustedQuickPingFactsApproval, stopped: QuickPingStopped) -> None:
+    """Commit exact owner-confirmed cancellation while retaining verified Raw."""
+    if type(approval) is not TrustedQuickPingFactsApproval or type(stopped) is not QuickPingStopped:
+        raise PermissionError("trusted Quick Ping stop evidence is required")
+    evidence = _owned_cancel_evidence(stopped)
+    if evidence is None:
+        return
+    claim, receipts = evidence.claim, evidence.receipts
+    start = approval.start
+    admitted = start.approved_admission
+    request = start.scope.approved_request
+    if (claim.admitted != admitted or claim.approved_target != request
+            or claim.address != start.approved_address):
+        raise PermissionError("Quick Ping stop claim differs from its exact approval")
+    if (len(receipts) > len(approval.slots)
+            or any(type(item) is not PersistentQuickPingRawReceipt for item in receipts)
+            or tuple(item.sequence for item in receipts) != tuple(range(1, len(receipts) + 1))):
+        raise PermissionError("Quick Ping stop receipt sequence differs from reserved Raw slots")
+    with _held_quick_ping_history(
+        start.scope.reservation, start.scope.tasks_file_id, approval.history_file_id, writer=True,
+    ) as (site, root, held, _history):
+        _require_claimed_raw_scope(site, claim)
+        by_sequence = {item.sequence: item for item in receipts}
+        for slot in approval.slots:
+            _cold_verified_slot(root, slot, site.directory, held, claim, by_sequence.get(slot.sequence))
+        admission = CollectionAdmission(
+            admitted.site_id, admitted.task_id, admitted.session_id, "QUICK_PING",
+            request.source_id, request.generation_id, request.device_id, request.address_id, request.role,
+        )
+        finish_collection_task(site, admission, outcome="CANCELLED")
 
 
 def read_published_quick_ping_facts(approval: TrustedQuickPingFactsApproval) -> tuple[PublishedQuickPingFact, ...]:
