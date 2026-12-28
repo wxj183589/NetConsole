@@ -4,7 +4,8 @@
 
 - 盘点日期：2026-12-28。
 - V2 正式仓库：D:/study/NetConsole-Workspace/NetConsole。
-- V2 正式主线：nc-v2，本轮核对基线为 c4da08c7eb654de016aaf8c6ff227381a35eabb8；github/nc-v2 已独立回读到相同 SHA，本地与远端同步。
+- V2 正式主线：nc-v2，本轮核对基线为 1999bb2cc9f5fb4a80a7e64a5d338f92f4603ca8；github/nc-v2 已独立回读到相同 SHA，本地与远端同步。
+- 当前阶段：V1 退役准备已启动，V1 日常生产停用尚未启动；本次基于当前主线核对，仅刷新 A085 文档修正状态，不纳入未集成 Worker 结果，也不改变既有功能缺口状态。
 - V1 参考来源：Workspace 内未发现独立 V1 checkout；使用同一仓库冻结的 github/main@3c4c23fd2681a2058f00d69318fce51364ea2234。版本文件标记为 v1.5.30，该标记不是已验证的稳定发布版或现场部署版本。
 - 本资料绝对路径：D:/study/NetConsole-Workspace/NetConsole/docs/development/V1-V2-Feature-Mapping.md。
 - V2 开发数据根：D:/NetConsoleData-dev-v2。
@@ -54,7 +55,7 @@ V1 代码仅作为只读参考。D:/NetConsoleData-dev 与 D:/NetConsoleData-dev
 
 ## 当前判断
 
-- 当前核对基线为 nc-v2@c4da08c7eb654de016aaf8c6ff227381a35eabb8，与 github/nc-v2 一致。A081 文档证据、B076 Quick Ping Raw 保存入口、D080 目标组织读回校验及 B077 Quick Ping checkpoint gap 恢复校验均已进入主线。
+- 当前核对基线为 nc-v2@1999bb2cc9f5fb4a80a7e64a5d338f92f4603ca8，与 github/nc-v2 一致。A081 文档证据、B076 Quick Ping Raw 保存入口、D080 目标组织读回校验及 B077 Quick Ping checkpoint gap 恢复校验均已进入主线。
 - Quick Ping Raw 保存与 checkpoint recovery 已进入正式调用链，恢复时精确核验 collection admission。History/Raw 全业务消费者、统一时间轴和导出闭环仍需继续核验，不能据单项恢复补丁标记完成。
 - P0-19 目标组织 org_id 读回校验已修复；工程属性显式清除、真实 CSV 分布/权限及历史批量数据接入仍未完成。
 - Resident Heartbeat plan/scheduler lease 恢复、P0-17 轨旁 AP 统一异常判定、P0-18 MR Current producer 与车辆历史闭环、Windows/真实设备/长稳验收仍未完成。

@@ -4,7 +4,7 @@
 
 ## 当前结论
 
-R0 基线和保全准备、R1 P0 原生接管仍在推进，V1 尚未停止日常生产使用，也未达到退役门槛。当前核对点为 nc-v2@c4da08c7eb654de016aaf8c6ff227381a35eabb8，GitHub 远端独立回读一致。A081 接管文档基线、B076 Quick Ping Raw 保存入口、D080 设备导入组织 org_id 回读校验和 B077 Quick Ping checkpoint 恢复校验已进入主线。A079 MR/MESH recovery 的提交已通过 patch-id 与主线核对并确认等价集成。C072 FIT-AP 光衰续导 Current 校验源提交 c47b96709 与主线 a0551e19d patch-id 匹配；C 线在当前基线报告相关定向测试 42 passed、1 warning。P0-07 全业务 Raw/History 消费者仍 PARTIAL；P0-17 predicate、P0-19 工程属性清除、Heartbeat resident plan/scheduler lease 恢复、P0-18 MR Current producer、V1 历史资产清单、Windows/真实设备/长稳验收仍待完成。V1 数据根和原始资产本轮没有读取或变更。
+V1 退役准备已启动，当前处于 R0 基线和保全准备、R1 P0 原生接管阶段；V1 日常生产停用尚未启动，也未达到退役门槛。当前核对点为 nc-v2@1999bb2cc9f5fb4a80a7e64a5d338f92f4603ca8，GitHub 远端独立回读一致。A081 接管文档基线、B076 Quick Ping Raw 保存入口、D080 设备导入组织 org_id 回读校验和 B077 Quick Ping checkpoint 恢复校验已进入主线。A079 MR/MESH recovery 的提交已通过 patch-id 与主线核对并确认等价集成。C072 FIT-AP 光衰续导 Current 校验源提交 c47b96709 与主线 a0551e19d patch-id 匹配；C 线在当前基线报告相关定向测试 42 passed、1 warning。P0-07 全业务 Raw/History 消费者仍 PARTIAL；P0-17 predicate、P0-19 工程属性清除、Heartbeat resident plan/scheduler lease 恢复、P0-18 MR Current producer、V1 历史资产清单、Windows/真实设备/长稳验收仍待完成。V1 数据根和原始资产本轮没有读取或变更。本次基于当前主线 HEAD 的 A085 只包含接管文档状态修正；本次未纳入尚未集成的 Worker 结果，也未改变功能缺口实质状态。
 
 ## 阶段路线
 
