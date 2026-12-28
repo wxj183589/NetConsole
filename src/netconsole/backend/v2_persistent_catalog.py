@@ -20,7 +20,8 @@ from starlette.concurrency import run_in_threadpool
 
 from netconsole.application.rail_transit.v2_integer_syslog_desktop import IntegerSyslogDesktopRuntime
 from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
-    PublishedQuickPingCompletion, read_approved_quick_ping_raw, read_enrolled_quick_ping_completion,
+    PublishedQuickPingCompletion, _select_verified_quick_ping_raw, read_approved_quick_ping_raw,
+    read_enrolled_quick_ping_completion,
 )
 from netconsole.application.rail_transit.v2_persistent_quick_ping_native import quick_ping_configuration
 from netconsole.application.rail_transit.v2_integer_syslog_desktop import (
@@ -96,6 +97,15 @@ from netconsole.repositories.v2_persistent_syslog_facts import read_native_syslo
 from netconsole.repositories.v2_static_catalog_export import export_static_catalog
 
 _NO_STORE = {"Cache-Control": "no-store"}
+
+
+def _select_enrolled_quick_ping_raw(probes, raw_pairs, *, origin, probe_sequence, receipt_sha256):
+    matching_fact = next((fact for fact in probes if fact.probe_sequence == probe_sequence), None)
+    if origin != "NATIVE_CAPTURE" or matching_fact is None or matching_fact.receipt_sha256 != receipt_sha256:
+        raise PermissionError("Quick Ping Raw differs from enrolled completion Facts")
+    return _select_verified_quick_ping_raw(raw_pairs, receipt_sha256)
+
+
 _logger = getLogger(__name__)
 
 
@@ -2389,15 +2399,11 @@ def open_v2_persistent_catalog(
                             read_site, root, held, task_id=task, session_id=session,
                             capture_launch_id=capture_launch, include_raw=True, include_origin=True,
                         )
-                        completed, probes, _address, _rows, _proof, raw_pairs = verified
-                        matching_fact = next((fact for fact in probes if fact.probe_sequence == probe_sequence), None)
-                        if origin != "NATIVE_CAPTURE" or matching_fact is None or matching_fact.receipt_sha256 != receipt_sha256:
-                            raise PermissionError("Quick Ping Raw differs from enrolled completion Facts")
-                        matches = [raw for sequence, _stamp, raw, receipt in raw_pairs
-                                   if sequence == probe_sequence + 1 and sha256(receipt).hexdigest() == receipt_sha256]
-                        if len(matches) != 1:
-                            raise ValueError("Quick Ping Raw receipt was not uniquely verified")
-                        payload = matches[0]
+                        _completed, probes, _address, _rows, _proof, raw_pairs = verified
+                        payload = _select_enrolled_quick_ping_raw(
+                            probes, raw_pairs, origin=origin, probe_sequence=probe_sequence,
+                            receipt_sha256=receipt_sha256,
+                        )
                 else:
                     raise PermissionError("Quick Ping Raw approval required")
             except PermissionError:
