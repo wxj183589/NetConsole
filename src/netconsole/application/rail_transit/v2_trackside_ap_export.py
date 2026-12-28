@@ -23,6 +23,7 @@ _COLUMNS = (
     ("switch_port_status", "交换机端口报告状态"),
     ("switch_optical_status", "交换机侧光衰状态"), ("ap_rx_power", "AP侧收光光衰"),
     ("ap_optical_status", "AP侧光衰状态"), ("updated_at", "业务更新时间"),
+    ("optical_abnormal", "光衰异常"),
 )
 _MAX_ROWS = 10_000
 _MAX_BYTES = 16 * 1024 * 1024

@@ -31,7 +31,7 @@ def test_workbook_suppresses_unverified_switch_ports_without_losing_independent_
     try:
         sheet = workbook["轨旁AP业务"]
         row = tuple(cell.value for cell in sheet[2])
-        assert sheet.max_column == 13 and row[1] == "TEST switch" and row[3] == "GE1/0/1"
+        assert sheet.max_column == 14 and row[1] == "TEST switch" and row[3] == "GE1/0/1"
         assert row[4] == "未知" and row[7] is None and row[8] == "未知" and row[10] == -7.5 and row[12] == "101"
         assert workbook["观测证据"].cell(2, 9).value is None
     finally:
@@ -93,6 +93,8 @@ def test_workbook_exports_the_same_ap_business_optical_classification(inventory)
         assert evidence[1][-2:] == (
             row["ap_business_optical_status"], row["ap_business_optical_reason"],
         )
+        business = list(workbook.worksheets[0].values)
+        assert business[1][-1] is row["optical_abnormal"] is True
     finally:
         workbook.close()
 
@@ -148,14 +150,16 @@ def test_actual_workbook_all_pages_unplanned_station_depot_parking_and_exact_val
     workbook = load_workbook(BytesIO(result.data), data_only=False)
     try:
         sheet = workbook["轨旁AP业务"]
-        assert tuple(cell.value for cell in sheet[1]) == _HEADERS
-        assert sheet.max_column == 13 and sheet.max_row == result.row_count + 1
+        assert tuple(cell.value for cell in sheet[1][:-1]) == _HEADERS
+        assert sheet[1][-1].value == export._COLUMNS[-1][1]
+        assert sheet.max_column == 14 and sheet.max_row == result.row_count + 1
         values = {row[6].value: row for row in list(sheet.rows)[1:]}
         unplanned = values["TEST unplanned AP"]
-        assert tuple(cell.value for cell in unplanned) == (
+        assert tuple(cell.value for cell in unplanned[:-1]) == (
             "TEST station", "TEST switch", "未知", "GE1/0/1", "未知", "aa:bb:cc:dd:ee:ff",
             "TEST unplanned AP", None, "未知", "未知", 0, "未知", "104",
         )
+        assert unplanned[-1].value is False
         assert unplanned[10].data_type == "n" and unplanned[12].data_type == "s"
         assert values["TEST planned missing AP"][10].value is None
         assert values["TEST depot AP"][0].value == "TEST depot"

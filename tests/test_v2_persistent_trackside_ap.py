@@ -848,6 +848,10 @@ def test_native_page_and_export_use_same_port_proof_callback(inventory, monkeypa
     from io import BytesIO
     from openpyxl import load_workbook
     from netconsole.backend import v2_persistent_trackside_ap as routes
+    from netconsole.repositories import v2_persistent_collection_tasks as collection_tasks
+
+    monkeypatch.setattr(collection_tasks, "read_latest_collection_history",
+        lambda *_args, **_kwargs: SimpleNamespace(outcome="OBSERVED", observed_at_ns=101))
 
     site, scope, ap, *_ = inventory
     publish_trackside_switch_port(inventory, ports=[{"interface_name": "GE1/0/1", "link_status": "UP", "rx_power": "-3"}])
