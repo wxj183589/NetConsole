@@ -312,3 +312,43 @@ def test_verified_history_range_keeps_probe_cursor_during_wall_clock_rollback():
         probes, after=cursor, limit=1, received_range=window,
     )
     assert second == (probes[2],) and end is None
+
+
+def test_quick_ping_raw_selection_uses_exact_receipt_when_capture_slots_are_out_of_order():
+    from hashlib import sha256
+    from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
+        _select_verified_quick_ping_raw,
+    )
+
+    probe_zero_receipt = b"receipt for probe zero"
+    probe_one_receipt = b"receipt for probe one"
+    raw_pairs = (
+        (1, "2026-12-21T12:00:00.000+00:00", b"probe one raw", probe_one_receipt),
+        (2, "2026-12-21T12:00:01.000+00:00", b"probe zero raw", probe_zero_receipt),
+    )
+
+    assert _select_verified_quick_ping_raw(raw_pairs, sha256(probe_zero_receipt).hexdigest()) == b"probe zero raw"
+    assert _select_verified_quick_ping_raw(raw_pairs, sha256(probe_one_receipt).hexdigest()) == b"probe one raw"
+    with pytest.raises(ValueError, match="not uniquely cold-verified"):
+        _select_verified_quick_ping_raw(raw_pairs, "f" * 64)
+
+
+def test_approved_quick_ping_raw_replays_probe_receipts_after_out_of_order_capture(facts_trial):
+    facts, execution, _tasks, _history, paths, proof = facts_trial
+    run = proof(sequences=(2, 0, 1))
+    completion = facts.publish_verified_quick_ping_completion(
+        execution, run, current_launch_id=execution.launch_id,
+    )
+    scope = execution.start.scope
+    approval = facts.TrustedQuickPingCompletedReadApproval(
+        scope.reservation, (b"s" * 16).hex(), scope.tasks_file_id, execution.history_file_id,
+        scope.approved_request, run.claim.admitted, completion.launch_id, completion.facts_sha256,
+    )
+    raw_by_receipt = {
+        receipt.receipt_sha256: paths[1 + slot * 2].read_bytes()
+        for slot, receipt in enumerate(run.receipts)
+    }
+
+    probes = facts.read_completed_quick_ping_history(approval)
+    assert [facts.read_approved_quick_ping_raw(approval, probe.probe_sequence, probe.receipt_sha256)
+            for probe in probes] == [raw_by_receipt[probe.receipt_sha256] for probe in probes]
