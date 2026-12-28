@@ -580,10 +580,11 @@ async function openSwitchHistory(item: V2CollectionHistoryItem) {
       <p>本次核查 {{ localOpticalPage.scanned_count }} 个完成时间范围内的任务索引，返回 {{ localOpticalPage.items.length }} 条原始回显已核实的本机光衰报告，未观测和回传记录不计为本机数值。</p>
       <p v-if="!localOpticalPage.items.length">本页没有已核证的本机光衰数值；不表示设备无光或离线。</p>
       <table v-else>
-        <thead><tr><th>管理地址</th><th>观测时间（原始回显）</th><th>接口</th><th>收光 dBm</th><th>发光 dBm</th><th>证据</th></tr></thead>
+        <thead><tr><th>管理地址</th><th>采集时 AC ID</th><th>观测时间（原始回显）</th><th>接口</th><th>收光 dBm</th><th>发光 dBm</th><th>证据</th></tr></thead>
         <tbody v-for="item in localOpticalPage.items" :key="item.task_id">
           <tr v-for="row in item.observations" :key="row.interface">
             <td>{{ item.address }} · {{ item.role==='PRIMARY'?'主用':'备用' }}</td>
+            <td>{{ item.ac_id ?? '未报告' }}</td>
             <td :title="'任务完成：'+formatOpticalHistoryTime(item.completed_at_ns)">{{ formatOpticalHistoryTime(item.captured_at_ns) }}</td>
             <td>{{ row.interface }}</td><td>{{ row.rx_dbm??'未报告' }}</td><td>{{ row.tx_dbm??'未报告' }}</td>
             <td><button v-if="row===item.observations[0]" type="button" :data-testid="'local-optical-raw-'+item.task_id" :disabled="replaying===String(item.task_id)" @click="replayLocalOptical(item)">{{ replaying===String(item.task_id)?'读取中…':'回放 Raw' }}</button></td>
