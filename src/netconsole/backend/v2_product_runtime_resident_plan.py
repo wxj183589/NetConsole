@@ -17,6 +17,7 @@ from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import (
 )
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.core.v2_unattended_plan_contract import (
+    AC_PLAN_FIELD,
     plan_digest,
     validate_unattended_plan,
 )
@@ -25,7 +26,7 @@ from netconsole.storage.v2_catalog_operator_receipt import _protected_profile
 
 _KIND = "netconsole-v2-resident-unattended-plan"
 _PREFIX = "unattended-resident-plan"
-_LIMIT = 16 * 1024
+_LIMIT = 32 * 1024
 _ACTIONS = {"START_PENDING", "ACTIVE", "RECOVERY_CLAIM", "STOP_REQUESTED", "REVOKED"}
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _FIELDS = {
@@ -52,13 +53,13 @@ class ResidentPlanIntent:
 
 
 def _recoverable_prior(action: str, plan: dict) -> bool:
-    # The activation gate runs before any Quick Ping or Heartbeat Task, probe,
+    # The activation gate runs before any Quick Ping, Heartbeat or AC Task, probe,
     # or Raw write. Syslog and MR/MESH can start native owners before ACTIVE.
     return action == "ACTIVE" or action == "RECOVERY_CLAIM" and _is_periodic_probe_plan(plan)
 
 
 def _is_periodic_probe_plan(plan: dict) -> bool:
-    return (plan["period_seconds"] is not None and bool(plan["quick_ping"] or plan["heartbeat"])
+    return (plan["period_seconds"] is not None and bool(plan["quick_ping"] or plan["heartbeat"] or plan.get(AC_PLAN_FIELD))
             and not (plan["mr_mesh_link"] or plan["syslog_enabled"]))
 
 
@@ -189,6 +190,23 @@ def read_resident_plan_intent(runtime) -> ResidentPlanIntent | None:
                               record["launch_id"], sha256(_canonical(record)).hexdigest())
 
 
+def _require_retired_close(runtime, control, held, launch_id):
+    from netconsole.backend.v2_product_launch_rotation import require_retired_launch_closed
+
+    require_retired_launch_closed(
+        runtime._selection, runtime._receipt, control, held, launch_id=launch_id,
+        static_file_id=runtime.pins.static_file_id,
+    )
+
+
+def _require_ac_terminal(runtime, site, control, held, owner):
+    from netconsole.repositories.v2_ac_resource_resident_origins import require_resident_ac_terminal
+
+    if owner["launch_id"] != runtime.launch_id:
+        _require_retired_close(runtime, control, held, owner["launch_id"])
+    require_resident_ac_terminal(site, owner, activation_sha256=sha256(_canonical(owner)).hexdigest())
+
+
 def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revision: str | None, source_id: int,
                                generation_id: int, prior: ResidentPlanIntent | None = None) -> ResidentPlanIntent:
     if action not in _ACTIONS:
@@ -213,22 +231,22 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
         latest = records[-1] if records else None
         if prior is not None and (latest is None or sha256(_canonical(latest)).hexdigest() != prior.record_sha256):
             raise PermissionError("resident plan event changed before transition")
+        if action == "RECOVERY_CLAIM" and latest is not None and latest["plan"].get(AC_PLAN_FIELD):
+            _require_ac_terminal(runtime, site, control, held, latest)
         if action == "REVOKED" and latest is not None and latest["action"] == "STOP_REQUESTED":
-            # The validated predecessor identifies the plan owner even if a
-            # different launch appended STOP_REQUESTED.
-            owner_launch = records[-2]["launch_id"]
-            probe_plan = _is_periodic_probe_plan(latest["plan"])
-            if probe_plan and owner_launch != latest["launch_id"]:
-                raise PermissionError("resident stop owner differs from its active plan")
-            if latest["launch_id"] != runtime.launch_id:
-                if prior is None or not probe_plan:
-                    raise PermissionError("prior resident stop requires an exact periodic probe plan")
-                from netconsole.backend.v2_product_launch_rotation import require_retired_launch_closed
-
-                require_retired_launch_closed(
-                    runtime._selection, runtime._receipt, control, held, launch_id=owner_launch,
-                    static_file_id=runtime.pins.static_file_id,
-                )
+            # The predecessor owns collection even if another launch requested stop.
+            owner = records[-2]
+            if owner["plan"].get(AC_PLAN_FIELD):
+                _require_ac_terminal(runtime, site, control, held, owner)
+            else:
+                owner_launch = owner["launch_id"]
+                probe_plan = _is_periodic_probe_plan(latest["plan"])
+                if probe_plan and owner_launch != latest["launch_id"]:
+                    raise PermissionError("resident stop owner differs from its active plan")
+                if latest["launch_id"] != runtime.launch_id:
+                    if prior is None or not probe_plan:
+                        raise PermissionError("prior resident stop requires an exact periodic probe plan")
+                    _require_retired_close(runtime, control, held, owner_launch)
         metadata = _site_metadata(runtime)
         event = {**metadata, "source_id": source_id, "generation_id": generation_id, "plan": plan,
                  "plan_digest": digest, "syslog_revision": syslog_revision,

@@ -7,8 +7,8 @@ business data based solely on process exit.
 from collections.abc import Callable
 
 from fastapi import Body, FastAPI, HTTPException, Request, Response
-from netconsole.backend.v2_product_ac_resource_batch import parse_targets as parse_ac_resource_targets
 from netconsole.backend.v2_product_quick_ping_batch import parse_quick_ping_batch
+from netconsole.backend.v2_unattended_plan import parse_unattended_ac_targets
 from netconsole.core.v2_integer_identity import require_id
 import re
 from threading import Event, Lock, Thread
@@ -81,8 +81,6 @@ def install_persistent_unattended_routes(
         @app.put(f"{_PATH}/plan")
         def save_plan(request: Request, response: Response, site_id: str, launch_id: str, payload: object=Body(...)) -> dict:
             require_scope(request,response,site_id,launch_id)
-            if type(payload) is dict and type(payload.get("plan")) is dict and "ac_resource_targets" in payload["plan"]:
-                raise HTTPException(400, "saving AC resource targets is not available", headers=_NO_STORE)
             try:
                 plan,expected,syslog_revision=parse_saved_unattended_write(payload)
             except (ValueError,TypeError):
@@ -139,14 +137,7 @@ def parse_unattended_selection(payload):
     syslog, revision = payload["syslog"], payload["syslog_revision"]
     if type(syslog) is not bool or (syslog and (type(revision) is not str or not re.fullmatch("[a-f0-9]{64}", revision))) or (not syslog and revision is not None):
         raise ValueError("explicit saved Syslog settings revision required")
-    raw_ac = payload.get("ac_resource_targets", [])
-    if (type(raw_ac) is not list or len(raw_ac) > 64
-            or any(type(row) is not dict or set(row) != {"device_id", "address_id", "role", "address"} for row in raw_ac)):
-        raise ValueError("select exact AC resource endpoints")
-    ac_targets = parse_ac_resource_targets([
-        {"ac_id": row["device_id"], "address_id": row["address_id"], "role": row["role"], "address": row["address"]}
-        for row in raw_ac
-    ]) if raw_ac else ()
+    ac_targets = parse_unattended_ac_targets(payload.get("ac_resource_targets", []))
     if not (targets or heartbeat is not None or heartbeat_targets or mesh_targets or ac_targets or syslog):
         raise ValueError("at least one source must be selected")
     period = payload.get("period_seconds")

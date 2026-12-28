@@ -44,7 +44,7 @@ const heartbeatContains = computed(() => !!selected.value && heartbeatTargets.va
 const pingContains = computed(() => !!selected.value && pingTargets.value.some(row => row.device_id===selected.value!.device_id && row.address_id===selected.value!.address_id))
 const canAddAc = computed(() => props.acResourceAvailable && selectedDevice.value?.kind === 'ac' && !!selected.value
   && acTargets.value.length < 64 && !acTargets.value.some(row=>row.device_id===selected.value?.device_id))
-const unavailableTargets=computed(()=>[...pingTargets.value,...heartbeatTargets.value].filter(row=>row.unavailable).length)
+const unavailableTargets=computed(()=>[...pingTargets.value,...heartbeatTargets.value,...acTargets.value].filter(row=>row.unavailable).length)
 const canStart = computed(() => props.available && !starting.value && !planSaving.value && !reviewRequired.value && !unavailableTargets.value
   && (finiteSelected.value || useSyslog.value) && (!finiteSelected.value || !loading.value && !addressLoading.value)
   && (!useSyslog.value || !!listener.value && !listenerLoading.value)
@@ -203,7 +203,7 @@ async function loadSavedPlan(){
   pingTargets.value=plan.quick_ping_targets.map(selectedFromReview)
   heartbeatTargets.value=plan.heartbeat_targets.map(selectedFromReview)
   meshTargets.value=(plan.mr_mesh_targets??[]).map(selectedFromReview)
-  acTargets.value=[]
+  acTargets.value=(plan.ac_resource_targets??[]).map(row=>({...selectedFromReview(row),role:row.role,address:row.address}))
   useSyslog.value=plan.syslog;repeat.value=plan.period_seconds!==null
   periodSeconds.value=plan.period_seconds??5
   reviewRequired.value=false;result.value=[];message.value=''
@@ -213,7 +213,7 @@ async function loadSavedPlan(){
   if(plan.syslog)void loadListener()
 }
 const canSavePlan=computed(()=>planEnabled.value&&!!savedPlan.value&&!planLoading.value&&!planSaving.value
-  &&!acTargets.value.length&&canStart.value)
+  &&canStart.value)
 async function savePlan(){
   const scope=props.scope,previous=savedPlan.value
   if(!scope||!previous||!canSavePlan.value)return
@@ -226,6 +226,7 @@ async function savePlan(){
     if(!matches(scope,previous)||!canSavePlan.value)return
   }
   const plan={quick_ping_targets:pingTargets.value.map(wire),heartbeat_targets:heartbeatTargets.value.map(wire),mr_mesh_targets:meshTargets.value.map(wire),
+    ...(acTargets.value.length ? {ac_resource_targets:acTargets.value.map(target=>({...wire(target),role:target.role,address:target.address}))} : {}),
     syslog:useSyslog.value,period_seconds:finiteSelected.value&&repeat.value?periodSeconds.value:null}
   const syslogRevision=useSyslog.value?listener.value!.revision:null
   planRequest?.abort()
@@ -244,7 +245,7 @@ async function savePlan(){
 function refreshSources(){void loadDevices();void loadListener();void readPlanInfo()}
 function showConfiguration() { open.value=!open.value;if(open.value) refreshSources() }
 function newSelection(){pingTargets.value=[];heartbeatTargets.value=[];meshTargets.value=[];acTargets.value=[];useSyslog.value=false;result.value=[];message.value='';reviewRequired.value=false;refreshSources()}
-const sourceNames={quick_ping:'快速 Ping',heartbeat:'Heartbeat',mr_mesh_link:'MR Mesh',ac_fit_ap_resources:'AC 资源',syslog:'Syslog'}
+const sourceNames={quick_ping:'快速 Ping',heartbeat:'Heartbeat',mr_mesh_link:'MR Mesh',ac_fit_ap_resources:'AC 资源',syslog:'Syslog',resident_plan:'常驻采集方案'}
 const resultNames={ACCEPTED:'已受理（以实际状态为准）',PARTIAL:'部分启动或完成',CANCELLED:'已取消',NOT_STARTED:'未启动',UNCONFIRMED:'未确认，请核对状态',QUEUED:'已提交续轮，等候实际采集',RETAINED:'保留正在运行的原采集任务（未重新监听）',RETAINED_PARTIAL:'保留部分可用的原采集任务（未重新监听）'}
 </script>
 
@@ -303,7 +304,6 @@ const resultNames={ACCEPTED:'已受理（以实际状态为准）',PARTIAL:'部�
         <el-button :disabled="!available || starting || planLoading || planSaving" @click="readPlanInfo">刷新已保存方案</el-button>
         <el-button :disabled="!available || starting || planLoading || planSaving || !savedPlan?.plan" data-testid="ground-plan-load" @click="loadSavedPlan">读取已保存方案</el-button>
         <el-button :disabled="!canSavePlan" :loading="planSaving" data-testid="ground-plan-save" @click="savePlan">保存当前方案</el-button>
-        <span v-if="acTargets.length">含 AC 资源的方案暂不可保存。</span>
         <span v-if="savedPlan && !savedPlan.plan">当前没有已保存方案。</span>
         <span v-if="savedPlan && !savedPlan.schema_ready">首次保存需要受控配置扩展及备份，不会自动停止采集。</span>
         <span v-if="planNotice" role="status">{{ planNotice }}</span>

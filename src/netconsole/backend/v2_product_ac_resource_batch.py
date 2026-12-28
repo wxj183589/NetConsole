@@ -111,12 +111,15 @@ class ProductAcResourceBatch:
             self._cycle_owner = None
             self._cycle_devices = frozenset()
 
-    def start(self, group, targets, *, cycle_owner=None):
+    def start(self, group, targets, *, cycle_owner=None, resident=None):
         if type(group) is not str or re.fullmatch(r"[0-9a-f]{32}", group) is None:
             raise ValueError("invalid private AC resource batch identity")
         if type(targets) is not tuple or not all(type(item) is AcResourceBatchTarget for item in targets):
             raise ValueError("typed AC resource batch targets required")
         targets = parse_targets([asdict(item) for item in targets])
+        if resident is not None and cycle_owner is None:
+            raise PermissionError("resident AC resources require an exact Ground cycle owner")
+        origin = (resident, group) if resident is not None else None
         with self._lock:
             if (self._cycle_owner is not cycle_owner or self._active or self._parked
                     or self._status == "drain_unconfirmed" or group in self._seen or not self.lease_active()):
@@ -128,7 +131,7 @@ class ProductAcResourceBatch:
             self._rows = [asdict(target) | {"state": "waiting", "reason": None, "task_id": None,
                 "session_id": None, "fact_count": None, "raw_receipt_sha256": None, "name": None} for target in targets]
         try:
-            Thread(target=self._run, args=(targets,), name="v2-ac-resource-batch", daemon=False).start()
+            Thread(target=self._run, args=(targets, origin), name="v2-ac-resource-batch", daemon=False).start()
         except BaseException:
             with self._lock:
                 self._active, self._status = False, "failed"
@@ -226,7 +229,7 @@ class ProductAcResourceBatch:
             raise PermissionError("saved AC credential unavailable")
         return status["scope_key"], name
 
-    def _run(self, targets):
+    def _run(self, targets, origin):
         store = ProductSshCredentialStore(self.runtime)
         keys = []
         try:
@@ -245,7 +248,7 @@ class ProductAcResourceBatch:
                     return
                 with self._lock:
                     self._status = "running"
-                self._run_waves(targets, keys, store)
+                self._run_waves(targets, keys, store, origin)
         except (OSError, RuntimeError, ValueError, PermissionError, DatabaseError):
             pass
         finally:
@@ -267,7 +270,7 @@ class ProductAcResourceBatch:
                 self._dispatch.clear()
                 self._active = False
 
-    def _run_waves(self, targets, keys, store):
+    def _run_waves(self, targets, keys, store, origin):
         remaining = list(range(len(targets)))
         active = {}
         halted = False
@@ -278,7 +281,7 @@ class ProductAcResourceBatch:
                     halted = True
                 while not halted and remaining and len(active) < wave_limit:
                     index = remaining.pop(0)
-                    queued = self._submit(index, targets[index], keys[index], store)
+                    queued = self._submit(index, targets[index], keys[index], store, origin)
                     if queued is None:
                         # One target's admission result is isolated; the
                         # remaining exact targets still receive their own
@@ -326,7 +329,7 @@ class ProductAcResourceBatch:
                     with self._lock:
                         self._pending.pop(index, None)
 
-    def _submit(self, index, target, key, store):
+    def _submit(self, index, target, key, store, origin):
         device, address = int(target.ac_id), int(target.address_id)
         job = catalog_collection_job_id("AC_FIT_AP_RESOURCES", self.runtime.enrollment.site_id, device)
         deadline = monotonic() + _QUEUE_START_SECONDS
@@ -334,7 +337,7 @@ class ProductAcResourceBatch:
         def run(stop):
             if stop.is_set() or self._stop.is_set() or monotonic() >= deadline or not self.lease_active():
                 return False
-            return self._capture(index, target, key, store)
+            return self._capture(index, target, key, store, origin)
 
         self._change(index, state="queued")
         admission, future = self.scheduler.submit(job, f"{self.runtime.enrollment.site_id}:{device}", run,
@@ -349,7 +352,7 @@ class ProductAcResourceBatch:
             self.scheduler.cancel_pending(job, future)
         return queued
 
-    def _capture(self, index, target, key, store):
+    def _capture(self, index, target, key, store, origin):
         dispatch = token_hex(16)
         device, address = int(target.ac_id), int(target.address_id)
         prepared = False
@@ -358,7 +361,8 @@ class ProductAcResourceBatch:
             if self._credential_key(store, target)[0] != key or self._stop.is_set():
                 raise PermissionError("AC selected credential changed")
             self._change(index, state="preparing")
-            scope = self.coordinator.prepare_batch_target(device, address, dispatch, target.role, target.address)
+            origin_args = {} if origin is None else {"resident": origin}
+            scope = self.coordinator.prepare_batch_target(device, address, dispatch, target.role, target.address, **origin_args)
             prepared = True
             owner_token = self.coordinator.batch_owner_token(dispatch)
             with self._lock:

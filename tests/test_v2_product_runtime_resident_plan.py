@@ -66,6 +66,25 @@ def test_resident_plan_event_requires_exact_json_types_and_scope():
             _parse_event(_canonical(event | mutation), _METADATA, sequence=1, previous_sha256="0" * 64)
 
 
+def test_largest_ac_resident_selection_fits_the_journal_limit():
+    from netconsole.backend.v2_product_runtime_resident_plan import _LIMIT
+
+    limit = (1 << 63) - 1
+    targets = [{"device_id": limit - index, "address_id": limit - index - 64} for index in range(64)]
+    plan = _PLAN | {
+        "quick_ping": targets,
+        "heartbeat": targets,
+        "mr_mesh_link": targets[:2],
+        "syslog_enabled": True,
+        "ac_fit_ap_resources": [row | {"role": "PRIMARY", "address": "2001:1234:5678:90ab:cdef:ffff:ffff:ffff"}
+                                for row in targets],
+    }
+    event = _event("START_PENDING", 1, "0" * 64, plan=plan)
+    encoded = _canonical(event)
+    assert 16 * 1024 < len(encoded) <= _LIMIT
+    assert _parse_event(encoded, _METADATA, sequence=1, previous_sha256="0" * 64) == event
+
+
 def test_resident_plan_transition_requires_drain_gated_revocation():
     pending = _event("START_PENDING", 1, "0" * 64)
     active = _event("ACTIVE", 2, "1" * 64)

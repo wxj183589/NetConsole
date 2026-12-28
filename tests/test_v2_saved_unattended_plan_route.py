@@ -180,3 +180,104 @@ def test_formal_plan_saves_fresh_syslog_revision_and_cold_launch_explicitly_runs
         assert client.get("/api/v2/integer/unattended/status",params=new_scope,headers=headers).json()["state"]=="DRAINED"
     from test_v2_persistent_heartbeat import assert_synthetic_heartbeat_identity
     assert_synthetic_heartbeat_identity(leaf, hb["run_id"], [(33,23)])
+
+
+def test_saved_ac_plan_first_extension_backup_roundtrip_and_frozen_address(admitted):
+    from threading import Event
+
+    from netconsole.application.rail_transit.v2_static_catalog_import import _snapshot_preview
+    from netconsole.application.rail_transit.v2_static_catalog_upgrade import apply_static_upgrade, create_static_upgrade
+    from netconsole.backend.v2_persistent_catalog_writer import _static_snapshot
+    from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
+    from netconsole.repositories.v2_integer_foundation import initialize_integer_site_from_snapshot
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_static_catalog_export import export_static_catalog
+
+    owner = admitted.owner
+    path = "/api/v2/integer/unattended/plan"
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": "8", "launch_id": owner.launch_id}
+    static = admitted.site.directory / "static.sqlite3"
+    tasks_path = admitted.site.directory / "tasks.sqlite3"
+    tasks_before = tasks_path.read_bytes()
+    with catalog.open_v2_persistent_catalog(owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+            runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment) as app, TestClient(app) as client:
+        device = {"name": "Ground AC", "kind": "ac", "org_id": str(admitted.line),
+                  "primary_address": "192.0.2.80", "backup_address": "192.0.2.81"}
+        created = client.post("/api/v2/integer/catalog/devices", params={"site_id": "8"}, headers=headers, json=device)
+        assert created.status_code == 200, created.text
+        ac_id = created.json()["device_id"]
+        with closing(admitted.site._open("static")) as db:
+            address_id, = db.execute("SELECT address_id FROM management_addresses WHERE device_id=? AND role='BACKUP'", (ac_id,)).fetchone()
+        original = {"quick_ping_targets": [{"device_id": str(ac_id), "address_id": str(address_id)}],
+                    "heartbeat_targets": [], "syslog": False, "period_seconds": None}
+        first = client.put(path, params=scope, headers=headers, json={
+            "plan": original, "expected_revision": None, "syslog_revision": None,
+        })
+        assert first.status_code == 200, first.text
+        baseline = _static_snapshot(admitted.site)
+        before = static.read_bytes()
+        backups = set(admitted.control.glob("unattended-ac-plan-before-*.sqlite3"))
+        target = {"device_id": str(ac_id), "address_id": str(address_id), "role": "BACKUP", "address": "192.0.2.81"}
+        active = original | {"quick_ping_targets": [], "ac_resource_targets": [target], "period_seconds": 60}
+        body = {"plan": active, "expected_revision": first.json()["revision"], "syslog_revision": None}
+        invalid = client.put(path, params=scope, headers=headers, json=body | {"plan": active | {
+            "ac_resource_targets": [target | {"role": "PRIMARY"}],
+        }})
+        assert invalid.status_code == 409, invalid.text
+        assert set(admitted.control.glob("unattended-ac-plan-before-*.sqlite3")) == backups
+        saved = client.put(path, params=scope, headers=headers, json=body)
+        assert saved.status_code == 200, saved.text
+        exact_backup, = set(admitted.control.glob("unattended-ac-plan-before-*.sqlite3")) - backups
+        assert exact_backup.read_bytes() == before
+        saved_plan = saved.json()
+        expected_target = target | {"device_id": ac_id, "address_id": address_id, "state": "READY",
+                                    "device_name": "Ground AC", "reason": None}
+        assert saved_plan["plan"]["ac_resource_targets"] == [expected_target]
+        assert client.put(path, params=scope, headers=headers, json=body).status_code == 409
+
+    live = _ReadOnlySite(admitted.site.directory, 8, Event(), domains=("static",))
+    snapshot = export_static_catalog(live, site_id=8)
+    assert snapshot == _static_snapshot(admitted.site)
+    checked = preflight_static_snapshot(snapshot, expected_site_id=8)
+    preview = _snapshot_preview(snapshot, checked, "Ground-AC.json")
+    assert preview.snapshot_schema == 13 and preview.unattended_plan_ac_targets == 1
+    assert checked.records["unattended_plan_ac_targets"][0].items() >= {
+        "device_id": ac_id, "address_id": address_id, "role": "BACKUP", "address": "192.0.2.81",
+    }.items()
+    for name, source in [("restored", snapshot), ("upgraded", baseline)]:
+        root = admitted.root.parent / name
+        root.mkdir()
+        imported = initialize_integer_site_from_snapshot(root, 8, source)
+        if name == "upgraded":
+            package = create_static_upgrade(baseline, snapshot, site_id=8)
+            assert apply_static_upgrade(imported, package, expected_base=sha256(baseline).hexdigest()) == {"unattended_plan_changes": 1}
+        assert _static_snapshot(imported) == snapshot
+
+    cold = ProductRuntimeAdmission(admitted.selection, owner.static_receipt, "b" * 32)
+    scope["launch_id"] = cold.launch_id
+    with catalog.open_v2_persistent_catalog(cold.enrollment, session_token="a" * 32, launch_id=cold.launch_id,
+            runtime_admission=cold, live_static_enrollment=cold.live_static_enrollment) as app, TestClient(app) as client:
+        assert client.get(path, params=scope, headers=headers).json() == saved_plan | {"launch_id": cold.launch_id}
+        addressed = client.put(f"/api/v2/integer/catalog/devices/{ac_id}", params={"site_id": "8"}, headers=headers,
+                               json=device | {"backup_address": "192.0.2.82"})
+        assert addressed.status_code == 400, addressed.text
+        # Inject catalog drift only in the isolated fixture. Ordinary runtime
+        # edits already refuse to replace an existing approved management IP.
+        import sqlite3
+        with closing(sqlite3.connect(static)) as db, db:
+            db.execute("UPDATE management_addresses SET address=? WHERE address_id=?", ("192.0.2.82", address_id))
+        from netconsole.backend.v2_unattended_plan import reviewed_unattended_plan
+        from netconsole.repositories.v2_persistent_unattended_plan import read_unattended_plan
+
+        current = admitted.site
+        review = reviewed_unattended_plan(current, read_unattended_plan(current), schema_ready=True)
+        assert review["revision"] == saved_plan["revision"]
+        assert review["plan"]["ac_resource_targets"] == [expected_target | {"state": "UNAVAILABLE", "reason": "ADDRESS_CHANGED"}]
+        changed_snapshot = _static_snapshot(admitted.site)
+        assert preflight_static_snapshot(changed_snapshot, expected_site_id=8).records["unattended_plan_ac_targets"] == checked.records["unattended_plan_ac_targets"]
+        with closing(sqlite3.connect(static)) as db, db:
+            db.execute("UPDATE management_addresses SET address=? WHERE address_id=?", ("192.0.2.81", address_id))
+    assert tasks_path.read_bytes() == tasks_before
+    assert not list((admitted.site.directory / "raw").rglob("*.raw"))
+    assert owner.read_resident_plan_intent() is None

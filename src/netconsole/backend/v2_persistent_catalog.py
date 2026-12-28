@@ -1311,7 +1311,7 @@ def open_v2_persistent_catalog(
                 raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
             return write_session
 
-        def mutate(write_session, operation, *, device_metadata=False, organization_retirement=False, unattended_plan=False, device_engineering=False, device_replacement=False):
+        def mutate(write_session, operation, *, device_metadata=False, organization_retirement=False, unattended_plan=False, unattended_ac_plan=False, device_engineering=False, device_replacement=False):
             if (device_metadata or organization_retirement or unattended_plan or device_engineering or device_replacement) and write_session is not runtime_metadata:
                 raise HTTPException(403,"device metadata requires ordinary native runtime writer",headers=_NO_STORE)
             try:
@@ -1320,7 +1320,8 @@ def open_v2_persistent_catalog(
                     with owner.open(runtime=runtime_metadata) as session:
                         return session.mutate(operation,device_metadata=device_metadata,organization_retirement=organization_retirement,
                                               unattended_plan=unattended_plan, device_engineering=device_engineering,
-                                              device_replacement=device_replacement)
+                                              device_replacement=device_replacement,
+                                              **({"unattended_ac_plan": True} if unattended_ac_plan else {}))
                 return write_session.mutate(operation)
             except (PersistentCatalogWriteBlocked, OSError, sqlite3.DatabaseError) as exc:
                 raise HTTPException(
@@ -3835,11 +3836,12 @@ def open_v2_persistent_catalog(
                 worker.join()
             return qp,outcome[0] if outcome else None
 
-        def resident_plan_selection(targets, heartbeat, heartbeat_targets, mesh_targets, syslog_revision, period):
-            syslog_only = syslog_revision is not None and not (targets or heartbeat or heartbeat_targets or mesh_targets)
+        def resident_plan_selection(targets, heartbeat, heartbeat_targets, mesh_targets, syslog_revision, period, ac_targets):
+            syslog_only = syslog_revision is not None and not (targets or heartbeat or heartbeat_targets or mesh_targets or ac_targets)
             if runtime_admission is None or (period is None and not syslog_only):
                 return None
-            from netconsole.core.v2_unattended_plan_contract import plan_digest
+            from netconsole.backend.v2_unattended_plan import ac_plan_target
+            from netconsole.core.v2_unattended_plan_contract import AC_PLAN_FIELD, plan_digest
             from netconsole.repositories.v2_persistent_unattended_plan import read_unattended_plan
 
             selected_plan = {
@@ -3855,6 +3857,8 @@ def open_v2_persistent_catalog(
                 "mr_mesh_link": [{"device_id": target.device_id, "address_id": target.address_id}
                                    for target in mesh_targets],
             }
+            if ac_targets:
+                selected_plan[AC_PLAN_FIELD] = [ac_plan_target(target) for target in ac_targets]
             with runtime_admission.hold_site() as (selected_site, _, __), selected_site.transaction_guard():
                 saved_plan = read_unattended_plan(selected_site)
             if saved_plan is None or plan_digest(saved_plan) != plan_digest(selected_plan):
@@ -3892,8 +3896,8 @@ def open_v2_persistent_catalog(
                 if quick_ping_stopping.is_set() or not site.active() or unattended_cycles.reserved:
                     raise HTTPException(409, "unattended launch is stopping or continuation already active", headers=_NO_STORE)
                 try:
-                    selected_resident = None if ac_targets else resident_plan_selection(
-                        targets, heartbeat, heartbeat_targets, mesh_targets, syslog_revision, period,
+                    selected_resident = resident_plan_selection(
+                        targets, heartbeat, heartbeat_targets, mesh_targets, syslog_revision, period, ac_targets,
                     )
                     latest_resident = (runtime_admission.read_resident_plan_intent()
                                        if selected_resident is not None or ac_targets else None)
@@ -3903,6 +3907,7 @@ def open_v2_persistent_catalog(
                 if resident_recovery is not None:
                     if (selected_resident is None or latest_resident is None
                             or latest_resident.record_sha256 != resident_recovery.record_sha256
+                            or selected_resident != (latest_resident.plan, latest_resident.source_id, latest_resident.generation_id)
                             or not latest_resident.can_recover_in(runtime_admission.launch_id)):
                         raise HTTPException(409, "resident unattended recovery scope changed", headers=_NO_STORE)
                 elif latest_resident is not None:
@@ -4088,14 +4093,17 @@ def open_v2_persistent_catalog(
                                 if period is not None and heartbeat is None:
                                     cycle_syslog_scope=ground_syslog_scope
 
+                resident_active = None
+
                 def activate_resident_intent():
+                    nonlocal resident_active
                     successful = any(result["status"] in {"QUEUED", "ACCEPTED", "RETAINED", "RETAINED_PARTIAL", "PARTIAL"}
                                      for result in results)
                     uncertain = any(result["status"] == "UNCONFIRMED" for result in results)
                     if not successful or uncertain:
                         return False
                     try:
-                        runtime_admission.append_resident_plan_event(
+                        resident_active = runtime_admission.append_resident_plan_event(
                             "ACTIVE", plan=resident_intent.plan, syslog_revision=resident_intent.syslog_revision,
                             source_id=resident_intent.source_id, generation_id=resident_intent.generation_id,
                             prior=resident_intent,
@@ -4189,7 +4197,9 @@ def open_v2_persistent_catalog(
                                 if round_stopping():
                                     return "CANCELLED"
                                 try:
-                                    runtime_ac_resources.start_batch(batch_id, ac_targets, cycle_owner=ac_cycle_owner)
+                                    runtime_ac_resources.start_batch(
+                                        batch_id, ac_targets, cycle_owner=ac_cycle_owner, resident=resident_active,
+                                    )
                                 finally:
                                     # A failed worker start can still publish the exact batch.
                                     if batch.snapshot(summary=True)["batch_id"] == batch_id:
@@ -4571,7 +4581,7 @@ def open_v2_persistent_catalog(
                     raise HTTPException(403,"ordinary saved plan writer unavailable",headers=_NO_STORE)
                 def review_desired(current):
                     desired=reviewed_unattended_plan(current,plan.repository_payload(current.site_id),schema_ready=True)["plan"]
-                    if any(row["state"]!="READY" for key in ("quick_ping_targets","heartbeat_targets") for row in desired[key]):
+                    if any(row["state"]!="READY" for key in ("quick_ping_targets","heartbeat_targets","ac_resource_targets") for row in desired.get(key, ())):
                         raise ValueError("saved plan target unavailable")
                     if plan.syslog:
                         address,port,tcp,udp=read_native_syslog_listener_settings(current)
@@ -4587,12 +4597,12 @@ def open_v2_persistent_catalog(
                 def write(current):
                     review_desired(current)
                     return save_unattended_plan(current,plan.repository_payload(current.site_id),expected)
-                saved=mutate(writer,write,unattended_plan=True)
+                saved=mutate(writer,write,unattended_plan=True,unattended_ac_plan=bool(plan.ac_resource_targets))
                 if saved!=plan.repository_payload(site.site_id):
                     raise ValueError("saved plan commit differs")
                 result=read_saved_unattended_plan()
                 if (result["revision"]!=plan.revision(site.site_id) or not result["schema_ready"]
-                        or any(row["state"]!="READY" for key in ("quick_ping_targets","heartbeat_targets") for row in result["plan"][key])):
+                        or any(row["state"]!="READY" for key in ("quick_ping_targets","heartbeat_targets","ac_resource_targets") for row in result["plan"].get(key, ()))):
                     raise ValueError("saved plan cold readback differs")
                 return result
             except PermissionError:
@@ -4722,18 +4732,6 @@ def open_v2_persistent_catalog(
                 resident_cycle_launch_id = intent.launch_id
                 if not intent.can_recover_in(runtime_admission.launch_id):
                     return
-                from netconsole.backend.v2_product_quick_ping_batch import QuickPingBatchTarget
-
-                selected = resident_plan_selection(
-                    tuple(QuickPingBatchTarget(**target) for target in intent.plan["quick_ping"]),
-                    None,
-                    tuple(QuickPingBatchTarget(**target) for target in intent.plan["heartbeat"]),
-                    tuple(QuickPingBatchTarget(**target) for target in intent.plan["mr_mesh_link"]),
-                    intent.syslog_revision, intent.plan["period_seconds"],
-                )
-                if (selected is None or selected[0] != intent.plan
-                        or (selected[1], selected[2]) != (intent.source_id, intent.generation_id)):
-                    raise PermissionError("resident unattended source or saved plan changed")
                 payload = {
                     "quick_ping_targets": [{key: str(row[key]) for key in ("device_id", "address_id")}
                                              for row in intent.plan["quick_ping"]],
@@ -4746,7 +4744,11 @@ def open_v2_persistent_catalog(
                     "period_seconds": intent.plan["period_seconds"],
                 }
                 from netconsole.backend.v2_persistent_unattended import parse_unattended_selection
+                from netconsole.backend.v2_unattended_plan import ac_plan_wire
+                from netconsole.core.v2_unattended_plan_contract import AC_PLAN_FIELD
 
+                if ac_rows := intent.plan.get(AC_PLAN_FIELD):
+                    payload["ac_resource_targets"] = [ac_plan_wire(row) for row in ac_rows]
                 targets, heartbeat, heartbeat_targets, mesh_targets, revision, period, ac_targets = parse_unattended_selection(payload)
                 results = start_unattended_plan(
                     Response(), str(site.site_id), binding["launch_id"], targets, heartbeat, heartbeat_targets,

@@ -3,6 +3,7 @@
 from logging import getLogger
 from sqlite3 import DatabaseError
 
+from netconsole.repositories.v2_ac_resource_resident_origins import read_resident_ac_task_ids
 from netconsole.repositories.v2_persistent_collection_tasks import (
     finish_collection_task, read_collection_history_task, read_collection_task,
     read_unfinished_collection_admissions_page,
@@ -32,8 +33,11 @@ def recover_prior_ac_resource_tasks(runtime) -> tuple[int, int]:
                     )
                     if not admissions:
                         break
+                    resident_ids = read_resident_ac_task_ids(site, tuple(admission.task_id for admission in admissions))
                     for admission in admissions:
                         after_task_id = admission.task_id
+                        if admission.task_id in resident_ids:
+                            continue
                         try:
                             # A History row or an already published Fact is a
                             # conflicting partial outcome. Preserve it for review.

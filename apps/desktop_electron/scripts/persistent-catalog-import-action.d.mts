@@ -19,6 +19,7 @@ export interface StaticCatalogImportPreview {
   readonly organization_retirements?: number
   readonly unattended_plan_options?: number
   readonly unattended_plan_targets?: number
+  readonly unattended_plan_ac_targets?: number
   readonly device_engineering_attributes?: number
   readonly device_replacements?: number
   readonly vehicle_device_address_assignments?: number
