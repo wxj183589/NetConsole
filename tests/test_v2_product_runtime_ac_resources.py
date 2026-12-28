@@ -798,7 +798,9 @@ def test_runtime_ac_batch_exact_addresses_raw_facts_and_cold_reparse(ordinary, m
     from datetime import datetime,timedelta,timezone
     from netconsole.backend import v2_product_ssh_credentials as local_ssh
     from netconsole.backend import v2_product_local_source as profile
-    from netconsole.backend.v2_product_ac_resource_batch import ac_resource_batch_private_command
+    from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
+    from netconsole.backend.v2_product_ac_resource_batch import ac_resource_batch_private_command, parse_targets
+    from netconsole.backend.v2_product_finite_collection_readback import read_exact_finite_collection
     from netconsole.services import h3c_ac_collect_service as parser
     f=ordinary;site=f.site
     targets=[]
@@ -952,6 +954,90 @@ def test_runtime_ac_batch_exact_addresses_raw_facts_and_cold_reparse(ordinary, m
         assert ready["collection_finite_budget"]["dispatched_slots"]==0
         assert ready["collection_finite_budget"]["reserved_raw_bytes"]==0
         assert f.runtime.collector_guard_drained
+
+        # A delayed native SSH exit must retain the exact batch, task, and
+        # scheduler reservation until the original owner proves its close.
+        block_first.clear()
+        target = targets[0]
+        target_scope = scope | {key: target[key] for key in ("ac_id", "address_id")}
+        before = client.get(path, params=target_scope, headers=headers).json()
+        close_confirmed = Event()
+
+        @contextmanager
+        def delayed_close(*args, **kwargs):
+            with session(*args, **kwargs) as transport:
+                yield transport
+            raise HostFitApSshCloseUnconfirmed("synthetic close pending", close_confirmed.is_set)
+
+        batch_id = "d" * 32
+        batch_stop = scope | {"batch_id": batch_id}
+        ground_scope = {"site_id": str(site.site_id), "launch_id": f.launch}
+        with monkeypatch.context() as patch:
+            patch.setattr(fixed, "open_native_ac_resource_ssh_session", delayed_close)
+            start(batch_id, [target])
+            pending = finished()
+        assert pending["status"] == "drain_unconfirmed"
+        row = pending["items"][0]
+        task_id, session_id = int(row["task_id"]), int(row["session_id"])
+        parked = next(item.owner for item in owner._prepared.values() if item.owner.last_task_id == task_id)
+        scheduler = owner.batch.scheduler
+        device_key = f"{site.site_id}:{target['ac_id']}"
+        try:
+            assert scheduler.owns_parked_device(device_key, parked)
+            assert scheduler.budget_snapshot()["reserved_raw_bytes"] > 0
+            with pytest.raises(PermissionError):
+                owner.start_batch("e" * 32, parse_targets([target]))
+            with f.runtime.hold_site() as (native, _, __):
+                task = collection_tasks.read_closed_collection_task(native, task_id)
+            assert (task.session_id, task.state, task.outcome) == (session_id, "DRAIN_UNCONFIRMED", "DRAIN_UNCONFIRMED")
+            assert task.raw_receipt_sha256
+            assert client.post(path + "/batch/stop", params=batch_stop | {"batch_id": "0" * 32}, headers=headers).status_code == 409
+            assert client.post(path + "/batch/stop", params=batch_stop, headers=headers).json() == pending | {
+                "site_id": scope["site_id"], "launch_id": scope["requested_launch_id"],
+            }
+            aggregate = client.post("/api/v2/integer/unattended/stop", params=ground_scope, headers=headers)
+            assert aggregate.status_code == 202 and aggregate.json()["owners"]["ac_fit_ap_resources"]["drain"] == "UNCONFIRMED"
+
+            commands = calls.copy()
+            close_confirmed.set()
+            with closing(site._open("history", writable=True)) as db, db:
+                db.execute("UPDATE collection_history_index SET role='PRIMARY' WHERE task_id=?", (task_id,))
+            try:
+                assert client.post(path + "/batch/stop", params=batch_stop, headers=headers).json()["status"] == "drain_unconfirmed"
+                assert scheduler.owns_parked_device(device_key, parked)
+            finally:
+                with closing(site._open("history", writable=True)) as db, db:
+                    db.execute("UPDATE collection_history_index SET role='BACKUP' WHERE task_id=?", (task_id,))
+            recovered = client.post(path + "/batch/stop", params=batch_stop, headers=headers)
+            assert recovered.status_code == 200 and recovered.json()["status"] == "partial", recovered.text
+            closed_row = recovered.json()["items"][0]
+            assert (int(closed_row["task_id"]), int(closed_row["session_id"]), closed_row["state"]) == (task_id, session_id, "failed")
+            with f.runtime.hold_site() as (native, _, __):
+                failed = collection_tasks.read_closed_collection_task(native, task_id)
+                history = collection_tasks.read_collection_history_task(native, task_id)
+            assert (failed.state, failed.outcome, failed.raw_receipt_sha256) == ("FAILED", "FAILED", task.raw_receipt_sha256)
+            assert (history.session_id, history.device_id, history.address_id, history.role, history.raw_receipt_sha256) == (
+                session_id, int(target["ac_id"]), int(target["address_id"]), target["role"], task.raw_receipt_sha256,
+            )
+            with f.runtime.hold_site() as (native, root, held):
+                saved = read_exact_finite_collection(root, native, held, proof=parked._readback,
+                    forbidden_ids=parked._drain_forbidden_ids())
+            assert saved.item == history and json.loads(saved.payload) == _OUTPUTS
+            assert client.get(path, params=target_scope, headers=headers).json() == before
+            assert not scheduler.owns_parked_device(device_key, parked)
+            assert scheduler.budget_snapshot()["reserved_raw_bytes"] == 0
+            assert f.runtime.collector_guard_drained
+            final = client.post("/api/v2/integer/unattended/stop", params=ground_scope, headers=headers)
+            assert final.status_code == 200 and final.json()["owners"]["ac_fit_ap_resources"]["drain"] == "DRAINED"
+            with pytest.raises(PermissionError):
+                owner.start_batch("f" * 32, parse_targets([target]))
+            assert calls == commands
+        finally:
+            close_confirmed.set()
+            # Keep the failing pre-fix test from leaking the fixture's guard.
+            if parked._parked_guard is not None and parked._parked_scheduler is None:
+                parked.bind_parked_scheduler(scheduler, device_key)
+                parked.recover_drain()
     assert owner.shutdown_drained
 
 
