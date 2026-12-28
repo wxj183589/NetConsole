@@ -26,6 +26,7 @@ class CatalogSwitchCollectionService:
         self.scheduler = scheduler
         self._lock = Lock()
         self._cycle = None
+        self._fixed_devices: set[int] = set()
         self._owners = {
             "SWITCH_LLDP": lldp_owner,
             "SWITCH_PORT_INVENTORY": port_owner,
@@ -53,7 +54,6 @@ class CatalogSwitchCollectionService:
             and self.scheduler is scheduler
             and operation in _OWNER_TYPES
             and self._owners.get(operation) is owner
-            and owner is not None
         )
 
     def prepare(self, operation, device_id, address_id, dispatch_id):
@@ -88,7 +88,7 @@ class CatalogSwitchCollectionService:
         with self._lock:
             if not self.site.active():
                 raise PermissionError("switch collection site lease ended")
-            if self._cycle is not None or any(
+            if self._cycle is not None or devices & self._fixed_devices or any(
                 devices & owner.unresolved_switch_devices() for owner in self._owners.values() if owner is not None
             ):
                 raise RuntimeError("switch cycle or device already occupied")
@@ -114,6 +114,30 @@ class CatalogSwitchCollectionService:
         if not owner.has_request(dispatch_id):
             raise PermissionError("original exact switch child dispatch required")
         return self._run(owner, device_id, address_id, dispatch_id)
+
+    def run_fixed(self, operation, owner, dispatch_id):
+        """Register an approved fixed dispatch before it enters the shared scheduler."""
+        request = owner.request
+        device_id = require_id(request.device_id)
+        address_id = require_id(request.address_id)
+        if operation not in _OWNER_TYPES or request.site_id != self.site.site_id:
+            raise PermissionError("exact fixed switch scope required")
+        with self._lock:
+            self._require_unreserved(device_id)
+            if device_id in self._fixed_devices:
+                raise RuntimeError("fixed switch device already occupied")
+            self._fixed_devices.add(device_id)
+        try:
+            return run_native_finite_ssh_collection(
+                self.scheduler, site=self.site, operation=operation, device_id=device_id,
+                address_id=address_id, dispatch_id=dispatch_id, fixed_owner=owner,
+            )
+        finally:
+            # The fixed grant has no live exact stop route. Keep an unconfirmed
+            # owner fenced for the launch, as the existing scheduler does.
+            if not self.scheduler.owns_parked_device(f"{self.site.site_id}:{device_id}", owner):
+                with self._lock:
+                    self._fixed_devices.remove(device_id)
 
     def _run(self, owner, device_id, address_id, dispatch_id):
         return run_native_finite_ssh_collection(

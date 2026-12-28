@@ -42,7 +42,7 @@ def install_persistent_switch_lldp_route(
                 or not runtime_owner.matches(runtime_owner.live_static_enrollment.catalog, launch_id)
                 or runtime_owner.live_static_enrollment.catalog.root / str(site.site_id) != site.directory):
             raise ValueError("runtime LLDP owner differs from authenticated Catalog scope")
-    if child_service is not None and (runtime_owner is None or not child_service.matches(site, scheduler, "SWITCH_LLDP", runtime_owner)):
+    if child_service is not None and not child_service.matches(site, scheduler, "SWITCH_LLDP", runtime_owner):
         raise ValueError("switch LLDP child service differs from Catalog owner scope")
 
     install_exact_switch_stop_route(app,site,launch_id,operation="SWITCH_LLDP",runtime_owner=runtime_owner,
@@ -172,15 +172,19 @@ def install_persistent_switch_lldp_route(
         if not site.active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         try:
+            if child_service is None:
+                result = run_native_finite_ssh_collection(
+                    scheduler, site=site, operation="SWITCH_LLDP", device_id=switch, address_id=address,
+                    dispatch_id=dispatch_id, runtime_owner=runtime_owner if use_runtime else None,
+                    fixed_owner=owner if not use_runtime else None,
+                )
+            elif use_runtime:
+                result = child_service.run("SWITCH_LLDP", switch, address, dispatch_id)
+            else:
+                result = child_service.run_fixed("SWITCH_LLDP", owner, dispatch_id)
             return {
                 "site_id": encode_id(site.site_id), "launch_id": launch_id, "device_id": encode_id(switch),
-                "address_id": encode_id(address), **(
-                    child_service.run("SWITCH_LLDP", switch, address, dispatch_id)
-                    if use_runtime and child_service is not None else run_native_finite_ssh_collection(
-                        scheduler,site=site,operation="SWITCH_LLDP",device_id=switch,address_id=address,dispatch_id=dispatch_id,
-                        runtime_owner=runtime_owner if use_runtime else None,fixed_owner=owner if not use_runtime else None,
-                    )
-                ),
+                "address_id": encode_id(address), **result,
             }
         except PermissionError:
             raise HTTPException(403, "operator switch LLDP approval unavailable", headers=_NO_STORE) from None

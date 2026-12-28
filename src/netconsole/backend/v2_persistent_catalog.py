@@ -1196,10 +1196,10 @@ def open_v2_persistent_catalog(
         install_persistent_ac_resource_route(app, site, launch_id, owner=ac_resource_owner, scheduler=collection_scheduler, runtime_owner=runtime_ac_resources)
         install_persistent_switch_lldp_route(app, site, launch_id, owner=switch_lldp_owner, scheduler=collection_scheduler,
                                              runtime_owner=runtime_switch_lldp,
-                                             child_service=switch_collection_service if runtime_switch_lldp is not None else None)
+                                             child_service=switch_collection_service)
         install_persistent_switch_ports_route(app, site, launch_id, owner=switch_port_owner, scheduler=collection_scheduler,
                                               runtime_owner=runtime_switch_ports, runtime=runtime_admission,
-                                              child_service=switch_collection_service if runtime_switch_ports is not None else None)
+                                              child_service=switch_collection_service)
         install_persistent_mr_mesh_collect_route(app, site, launch_id, owner=mr_mesh_owner, scheduler=collection_scheduler, runtime_owner=runtime_mr)
         install_persistent_mr_switch_history_collect_route(app, site, launch_id, scheduler=collection_scheduler, runtime_owner=runtime_mr_switch)
         from netconsole.backend.v2_persistent_mr_mesh_link import install_persistent_mr_channel_busy_collect_route
