@@ -10,6 +10,7 @@ import { wmeshEventDownloadRequest } from '../../api/v2WmeshEventExport'
 import { getEnrolledSyslogHistory, type CopySyslogCursor } from '../../api/v2CopySyslogHistory'
 import { getV2ImportedMrMeshHistory, getV2CollectionHistoryRawEvidence } from '../../api/v2CollectionHistory'
 import { getNativeMeshExactResult, getNativeMrArchive, getNativeMrArchiveRaw, meshExactRawDownloadRequest, type ExactMeshResultTarget, type MrArchiveRow, type MrCommand } from '../../api/v2NativeMrHistory'
+import { decodeV2HistoryRawText } from '../../api/v2HistoryRawText'
 import { approvedWmeshScope, isWireId, isWmeshLinkQuery, nativeWmeshEvidenceCsv, nativeWmeshMac, selectNativeWmeshHistory, filterNativeWmeshRows, type NativeWmeshRow, validWmeshWindow, wmeshReceivedTime, wmeshReceivedUtc, type NativeWmeshBinding, type NativeWmeshEventType, type NativeWmeshMacField } from './nativeWmeshHistory'
 import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import V2SyslogRadioEventCell from '../devices/V2SyslogRadioEventCell.vue'
@@ -390,7 +391,9 @@ async function readNativeMrMeshRaw(row: MrArchiveRow) {
       key,taskId,row.raw_receipt_sha256?.toLowerCase() ?? '',request.signal,{deviceId:selection.deviceId,addressId:selection.addressId})
     if (!current()) return
     const preview=imported?payload:payload.slice(0,64*1024)
-    nativeMrMeshRaw.value = { taskId, text: new TextDecoder().decode(preview)+(preview.length<payload.length?'\n【仅显示前64 KiB，完整原始响应已核证】':''), integrity: 'VERIFIED' }
+    const truncated = preview.length < payload.length
+    const text = decodeV2HistoryRawText(preview, truncated)
+    nativeMrMeshRaw.value = { taskId, text: text + (truncated ? '\n【仅显示前64 KiB，完整原始响应已核证】' : ''), integrity: 'VERIFIED' }
   } catch (cause) {
     if (current()) nativeMrMeshHistoryError.value = cause instanceof Error ? cause.message : 'MR Mesh-Link Raw 证据不可读。'
   } finally {
