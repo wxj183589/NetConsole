@@ -72,7 +72,10 @@ def _seed(site, operation, *, publish=True, device_id=17, address_id=13, target_
         locator = "syslog/run-111-session-222-stream-333/1.raw"
         if publish:
             rows = _base_rows(slot, seal, _decode(slot, seal, payload, receipt))
-            _publish_verified_syslog_facts(site, site.directory / "history.sqlite3", rows)
+            _publish_verified_syslog_facts(
+                site, site.directory / "history.sqlite3", rows,
+                mapped_rows=tuple((*row, None, None, "UNMAPPED") for row in rows),
+            )
         count = 64
         target = dict(source_id=None, generation_id=None, device_id=None, address_id=None, role=None)
 

@@ -19,7 +19,6 @@ from netconsole.backend import v2_product_runtime_syslog_history as syslog_runti
 from netconsole.backend import v2_product_runtime_admission as runtime
 from netconsole.backend import v2_product_syslog_evidence as evidence
 from netconsole.backend import v2_persistent_catalog as catalog
-from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
 from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
 from test_v2_product_runtime_heartbeat import enrolled, runtime_site_fixture as _runtime_site_fixture  # noqa: F401
 from test_v2_product_heartbeat_approval import _wait
@@ -50,14 +49,6 @@ def _port():
         except OSError:
             continue
     raise OSError("unable to reserve a dual-protocol loopback test port")
-
-
-def _seed_additive_syslog_config(owner, config):
-    # The isolated additive fixture exercises capture under one enrollment.
-    # It does not model an operator roster and writable receipt.
-    site = PersistentIntegerSite(owner.enrollment.root, owner.enrollment.site_id)
-    site.set_syslog_settings(bind_address=config.address, port=config.port,
-                             tcp_enabled=config.tcp_enabled, udp_enabled=config.udp_enabled)
 
 
 @pytest.mark.parametrize("exact_stop", [False, True], ids=["terminal-stop", "exact-stop"])
@@ -290,8 +281,10 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
     datagrams=(fixtures[1],fixtures[3])
     streams=(fixtures[2],b"<34>Dec 22 12:00:00 host TCP-1")
     expected_messages={_payload_fields(payload)["message"] for payload in (*datagrams,*streams)}
+    first = SyslogListenerConfig("127.0.0.1", _port(), True, True)
     owned, leaf, control, pin, protected = runtime_site_fixture(
         monkeypatch, tmp_path, enrolled, additive=additive, writable_receipt=not additive,
+        initial_syslog_config=first if additive else None,
     )
     primary = owned.enrollment.root / "8"
     primary_before = {path.name:path.read_bytes() for path in primary.glob("*.sqlite3")} if additive else {}
@@ -316,9 +309,6 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
                 pytest.fail("physical guard released before Syslog Facts promotion")
         return project(approval)
     monkeypatch.setattr(desktop, "publish_closed_syslog_history", project_under_guard)
-    first = SyslogListenerConfig("127.0.0.1", _port(), True, True)
-    if additive:
-        _seed_additive_syslog_config(owned, first)
     token = "a"*32
     headers = {"x-netconsole-session": token}
     scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
@@ -681,8 +671,10 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
     from test_v2_persistent_collector_lease import _RAW_TIME
     from netconsole.backend import electron_integer_quick_ping as qp_desktop
 
+    config = SyslogListenerConfig("127.0.0.1", _port(), True, True)
     owned, leaf, control, pin, protected = runtime_site_fixture(
         monkeypatch, tmp_path, enrolled, additive=additive, writable_receipt=not additive,
+        initial_syslog_config=config if additive else None,
     )
     primary = owned.enrollment.root / "8"
     primary_before = {path.name:path.read_bytes() for path in primary.glob("*.sqlite3")} if additive else {}
@@ -744,9 +736,6 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
     scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
     chosen = {"device_id":"11", "address_id":"22"}
     url = "/api/v2/integer/"
-    config = SyslogListenerConfig("127.0.0.1", _port(), True, True)
-    if additive:
-        _seed_additive_syslog_config(owned, config)
 
     with catalog.open_v2_persistent_catalog(
         owned.enrollment, session_token=token, launch_id=owned.launch_id,
