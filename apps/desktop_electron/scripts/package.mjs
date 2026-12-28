@@ -21,7 +21,7 @@ const args = process.argv.slice(2)
 if (args.length && !(args.length === 1 && args[0] === '--v2-product')) {
   throw new Error('Unknown Backend package profile')
 }
-const rendererProfile = args.length ? 'v2-product' : 'v1'
+const rendererProfile = 'v2-product'
 
 if (!python) throw new Error('未找到项目 .venv Python，无法构建 NetConsoleBackend.exe')
 if (edition !== 'full') {

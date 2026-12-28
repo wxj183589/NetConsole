@@ -220,6 +220,8 @@ jobs:
           "NETCONSOLE_PYTHON=$((Get-Command python).Source)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Run Electron contract tests
         run: pnpm exec vitest run
+      - name: Run Electron Node contract tests
+        run: pnpm run test:node-contracts
       - name: Run Electron typecheck
         run: pnpm exec tsc --noEmit -p tsconfig.json
       - name: Build Electron main and preload

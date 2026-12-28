@@ -12,7 +12,10 @@ import {
 
 const appRoot = resolve(import.meta.dirname, '..')
 const projectRoot = resolve(appRoot, '..', '..')
-const unpackedRoot = resolve(projectRoot, 'dist', 'electron', 'win-unpacked')
+const unpackedRoot = resolve(
+  process.env.NETCONSOLE_V2_PRODUCT_UNPACKED_ROOT?.trim()
+    || resolve(projectRoot, 'dist', 'electron-v2-product', 'win-unpacked'),
+)
 const buildEdition = String(process.env.NETCONSOLE_BUILD_EDITION || 'full').trim().toLowerCase()
 const portablePackageSmoke = process.env.NETCONSOLE_PORTABLE_PACKAGE_SMOKE === '1'
 if (buildEdition !== 'full') {

@@ -6,9 +6,11 @@ NetConsole V2 是唯一正式产品，研发、集成和交付以 `nc-v2` 为准
 
 V2 产品包使用独立的 `com.loveok.netconsole.v2` App ID、锁定的 Electron 版本和
 `NetConsoleV2` 可执行文件名。当前正式 Windows target 只提供 x64 Portable 与 x64
-NSIS；既有 `package:v2-product` 仍用于不安装的 unpacked 目录验证：
+NSIS；默认 Electron 构建、启动和打包入口均已指向 V2，V2 产品编排也用于不安装的 unpacked 目录验证：
 
 ```powershell
+pnpm --dir apps/desktop_electron run build
+pnpm --dir apps/desktop_electron run start
 pnpm --dir apps/desktop_electron run package:v2-product:dual
 ```
 

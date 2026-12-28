@@ -1,4 +1,4 @@
-import { cpSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -16,9 +16,11 @@ const appVersion = versionSource.match(/^APP_VERSION\s*=\s*["']v?([^"']+)["']/m)
 
 describe('Electron-only packaging', () => {
   it('accepts the pnpm argument separator for the V2 prepared-dir entry', () => {
-    expect(parseV2ProductArgs(['--', '--target', 'portable', '--prepared-dir', 'D:/prepared'])).toEqual({
+    const preparedDir = process.platform === 'win32' ? 'D:/prepared' : '/tmp/prepared'
+
+    expect(parseV2ProductArgs(['--', '--target', 'portable', '--prepared-dir', preparedDir])).toEqual({
       target: 'portable',
-      preparedDir: 'D:/prepared',
+      preparedDir,
     })
   })
 
@@ -26,13 +28,14 @@ describe('Electron-only packaging', () => {
     const packageJson = JSON.parse(readFileSync(resolve(appRoot, 'package.json'), 'utf8'))
 
     expect(appVersion).toBeDefined()
-    expect(packageJson.scripts.package).toBe('pnpm run package:full')
+    expect(packageJson.scripts.package).toBe('pnpm run package:v2-product:dual')
     expect(packageJson.scripts['package:full']).toBe('node scripts/build-edition-installer.mjs full')
     expect(packageJson.scripts).not.toHaveProperty('package:all')
     expect(packageJson.scripts).not.toHaveProperty('package:customer')
-    expect(packageJson.scripts['package:portable']).toBe('node scripts/package-portable.mjs')
+    expect(packageJson.scripts['package:portable']).toBe('node scripts/package-v2-product.mjs --target portable')
     expect(packageJson.scripts).not.toHaveProperty('package:legacy')
-    expect(packageJson.scripts['smoke:package']).toContain('package-smoke.mjs')
+    expect(packageJson.scripts['smoke:package'])
+      .toBe('pnpm run package:v2-product:dual && node scripts/package-smoke.mjs')
     expect(packageJson.build.productName).toBe(`NetConsole v${appVersion} by wxj`)
     expect(packageJson.build.win.executableName).toBe('NetConsole')
     expect(packageJson.build.electronDist).toBe('node_modules/electron/dist')
@@ -67,7 +70,7 @@ describe('Electron-only packaging', () => {
     const builder = readFileSync(resolve(appRoot, '..', '..', 'scripts', 'build', 'build_edition_installers.py'), 'utf8')
     const baseBuilder = readFileSync(resolve(appRoot, '..', '..', 'scripts', 'build', 'build_installer.py'), 'utf8')
 
-    expect(packageJson.scripts.package).toBe('pnpm run package:full')
+    expect(packageJson.scripts.package).toBe('pnpm run package:v2-product:dual')
     expect(launcher).toContain('scripts.build.build_edition_installers')
     expect(launcher).toContain("resolve(projectRoot, 'src')")
     expect(launcher).toContain('`${sourceRoot}${delimiter}${env.PYTHONPATH}`')
@@ -327,20 +330,10 @@ describe('Electron-only packaging', () => {
     expect(script).toContain('NETCONSOLE_PORTABLE_BUILD')
   })
 
-  it('packages a portable marker alongside the Windows unpacked app', () => {
-    const script = readFileSync(resolve(appRoot, 'scripts', 'package-portable.mjs'), 'utf8')
-    const smoke = readFileSync(resolve(appRoot, 'scripts', 'package-smoke.mjs'), 'utf8')
-
-    expect(script).toContain("portable.mode")
-    expect(script).toContain("NetConsole portable mode")
-    expect(script).toContain('NETCONSOLE_PORTABLE_PACKAGE_SMOKE')
-    expect(script).toContain('scripts/package-smoke.mjs')
-    expect(smoke).toContain('validatePortablePackageMarker()')
-    expect(smoke).toContain('PORTABLE_PACKAGE_MARKER=PASS')
-    expect(script).toContain("Compress-Archive")
-    expect(script).toContain("win-unpacked")
-    expect(script).toContain("NetConsole-${version}-portable.zip")
-    expect(script).toContain('NETCONSOLE_PORTABLE_BUILD')
+  it('uses the independent V2 portable packaging entry', () => {
+    expect(JSON.parse(readFileSync(resolve(appRoot, 'package.json'), 'utf8')).scripts['package:portable'])
+      .toBe('node scripts/package-v2-product.mjs --target portable')
+    expect(existsSync(resolve(appRoot, 'scripts', 'package-portable.mjs'))).toBe(false)
   })
 
   it('scans the packaged app for forbidden Qt runtime files', () => {
