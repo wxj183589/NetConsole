@@ -1,6 +1,6 @@
 """Synthetic first source and native guard provisioning, never real DATA or devices."""
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from hashlib import sha256
 import json
 import os
@@ -86,11 +86,15 @@ def source_fixture(monkeypatch, tmp_path):
     )
 
 
-@pytest.mark.parametrize("existing_guard", [False, True])
-def test_exact_first_source_is_committed_and_never_repeated(source_fixture, existing_guard, monkeypatch):
+@pytest.mark.parametrize("existing_guard,current_tables", [(False, True), (True, True), (True, False)])
+def test_exact_first_source_is_committed_and_never_repeated(source_fixture, existing_guard, current_tables, monkeypatch):
     f = source_fixture
     if existing_guard:
         f.guard.touch()
+    if not current_tables:
+        with closing(sqlite3.connect(f.directory / "dynamic.sqlite3")) as db, db:
+            db.execute("DROP TABLE heartbeat_current")
+            db.execute("DROP TABLE mr_mesh_link_current")
     before = {p.name: p.read_bytes() for p in f.directory.glob("*.sqlite3") if p.name != "static.sqlite3"}
 
     def review(scope):
@@ -155,6 +159,48 @@ def test_unconfirmed_or_used_site_is_never_modified(source_fixture, fault):
     if fault not in {"occupied-guard", "flush-failed"}:
         assert not f.guard.exists()
     assert not f.driver.handles
+
+
+@pytest.mark.parametrize(
+    "statements,error",
+    [
+        pytest.param(
+            "CREATE TABLE unknown_current (device_id INTEGER) STRICT;",
+            "unexpected store table", id="unknown-table",
+        ),
+        pytest.param(
+            "DROP TABLE heartbeat_current; CREATE TABLE heartbeat_current (device_id INTEGER) STRICT;",
+            "unexpected optional native schema", id="invalid-heartbeat-schema",
+        ),
+        pytest.param(
+            "DROP TABLE mr_mesh_link_current; CREATE TABLE mr_mesh_link_current (device_id INTEGER) STRICT;",
+            "unexpected optional native schema", id="invalid-mr-mesh-schema",
+        ),
+        pytest.param(
+            "INSERT INTO heartbeat_current VALUES (11,13,'PRIMARY',1,1,1,1,'192.0.2.1',"
+            "'2026-12-28T00:00:00Z',0,'REPLY',1.0,100,printf('%064d',0));",
+            "unused site", id="populated-heartbeat-current",
+        ),
+        pytest.param(
+            "INSERT INTO mr_mesh_link_current VALUES (11,13,'PRIMARY',1,1,1,1,1,printf('%064d',0),'[]');",
+            "unused site", id="populated-mr-mesh-current",
+        ),
+    ],
+)
+def test_first_source_rejects_unapproved_or_used_dynamic_store(source_fixture, statements, error):
+    f = source_fixture
+    with closing(sqlite3.connect(f.directory / "dynamic.sqlite3")) as db:
+        db.executescript(statements)
+
+    before = {p.name: p.read_bytes() for p in f.directory.glob("*.sqlite3")}
+    with pytest.raises(ValueError, match=error):
+        prepare.prepare_first_product_collector_source(
+            f.operator, _REQUEST,
+            review=lambda *_: pytest.fail("invalid Dynamic store reached operator review"),
+            confirm=lambda: True,
+        )
+    assert before == {p.name: p.read_bytes() for p in f.directory.glob("*.sqlite3")}
+    assert not f.guard.exists() and not f.driver.handles
 
 
 def test_bootstrap_native_guard_fresh_creation_identity(source_fixture):
