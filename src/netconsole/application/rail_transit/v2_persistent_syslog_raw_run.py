@@ -164,6 +164,7 @@ class _PersistentSyslogRawRun:
         self._collection_enabled = index_ids is not None
         self._collection_entries: list[tuple[CollectionAdmission, TrustedPersistentSyslogSegment, PersistentSyslogSeal, int]] = []
         self._collection_tasks: dict[int, _CollectionTaskState] = {}
+        self._unconfirmed_failed_admission: CollectionAdmission | None = None
 
     def admit(self, *, site_id: int, run_id: int) -> IntegerSyslogRawAdmission:
         scope = self._approval.scope
@@ -219,9 +220,11 @@ class _PersistentSyslogRawRun:
                     slot.raw_file_id, slot.receipt_file_id, seal.raw_sha256, seal.receipt_sha256,
                 ])).hexdigest()
             except BaseException:
-                if admission is not None:
-                    self._finish_collection_entry(admission, outcome="FAILED", error_code="SYSLOG_RAW_SEGMENT_FAILED")
                 self._state = "FAILED"
+                if admission is not None:
+                    # Keep the exact admission while its terminal write is uncertain.
+                    self._unconfirmed_failed_admission = admission
+                    self._finish_failed_collection_entry(admission)
                 raise
             with self._storage_lock:
                 self._segments = next_segment
@@ -336,6 +339,8 @@ class _PersistentSyslogRawRun:
 
     def abort_collection_tasks(self):
         with self._lock:
+            if self._unconfirmed_failed_admission is not None:
+                self._finish_failed_collection_entry(self._unconfirmed_failed_admission)
             for admission, slot, seal, count in self._collection_entries:
                 row = self._collection_tasks.get(admission.task_id)
                 if row is None or row.state != "RUNNING":
@@ -347,6 +352,10 @@ class _PersistentSyslogRawRun:
                     raw_locator=f"syslog/run-{slot.scope.run_id}-session-{slot.scope.session_id}-stream-{slot.scope.raw_stream_id}/{slot.segment_id}.raw",
                     error_code="SYSLOG_RAW_STOP_UNCONFIRMED",
                 )
+
+    def _finish_failed_collection_entry(self, admission: CollectionAdmission) -> None:
+        self._finish_collection_entry(admission, outcome="FAILED", error_code="SYSLOG_RAW_SEGMENT_FAILED")
+        self._unconfirmed_failed_admission = None
 
     def _finish_collection_entry(self, admission, *, outcome, fact_count=None, **kwargs):
         with self._collection_site.transaction_guard():
