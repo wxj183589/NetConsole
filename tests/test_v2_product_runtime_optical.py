@@ -245,19 +245,46 @@ def test_ordinary_optical_parent_selection_raw_current_history_and_cancel(ordina
         path = "/api/v2/integer/catalog/fit-ap-optical"
         headers = {DESKTOP_SESSION_HEADER: "b"*32}
         with TestClient(app) as client:
+            exact_headers = headers | {"x-netconsole-optical-request": dispatch}
             assert client.post(path + "/collect", params=params, headers=headers).status_code == 403
             assert client.post(path + "/collect", params=params | {"address_id": str(f.other_address)},
-                               headers=headers | {"x-netconsole-optical-request": dispatch}).status_code == 403
+                               headers=exact_headers).status_code == 403
             assert not f.calls
-            result = client.post(path + "/collect", params=params, headers=headers | {"x-netconsole-optical-request": dispatch})
+            result = client.post(path + "/collect", params=params, headers=exact_headers)
             assert result.status_code == 200, result.text
-            assert result.json()["status"] == "observed"
+            assert result.json()["status"] == "observed" and result.json()["count"] == 1
             task_id = int(result.json()["task_id"])
             assert f.calls == ["display transceiver diagnosis interface", "closed"]
             evidence = f.coordinator.read_collection_evidence(task_id)
             assert evidence.payload == f.payload and evidence.item.role == "BACKUP" and evidence.task.state == "COMPLETED"
+            assert evidence.task.session_id == result.json()["session_id"]
+            assert evidence.item.raw_receipt_sha256 == result.json()["raw_receipt_sha256"]
+
+            # The caller loses the collection response and only retains its dispatch identity.
+            assert scheduler.budget_snapshot()["parked_native_slots"] == 0
+            assert client.post(path + "/recover", params=params | {"address_id": str(f.other_address)},
+                               headers=exact_headers).status_code == 403
+            assert client.post(path + "/recover", params=params,
+                               headers=headers | {"x-netconsole-optical-request": "9" * 32}).status_code == 403
+            assert client.post(path + "/recover", params=params | {"requested_launch_id": "9" * 32},
+                               headers=exact_headers).status_code == 409
+            raw = f.site.directory / "raw" / evidence.item.raw_locator
+            raw.write_bytes(b"x" + f.payload[1:])
+            try:
+                recovery = client.post(path + "/recover", params=params, headers=exact_headers)
+                assert recovery.status_code == 200 and recovery.json()["status"] == "unconfirmed"
+            finally:
+                raw.write_bytes(f.payload)
+            for _ in range(2):
+                recovery = client.post(path + "/recover", params=params, headers=exact_headers)
+                assert recovery.status_code == 200 and recovery.headers["cache-control"] == "no-store"
+                assert recovery.json() == {
+                    "site_id": params["site_id"], "launch_id": f.launch, "fit_ap_id": str(f.ap),
+                    "address_id": str(f.backup), "status": "drained",
+                }
             assert client.get(path, params=params, headers=headers).json()["items"][0]["rx_dbm"] == -7.55
-            assert client.post(path + "/collect", params=params, headers=headers | {"x-netconsole-optical-request": dispatch}).status_code == 403
+            assert client.post(path + "/collect", params=params, headers=exact_headers).status_code == 403
+            assert f.calls == ["display transceiver diagnosis interface", "closed"]
     assert prepare("f" * 32, f.backup)["status"] == "prepared"
     cancelled = f.private({"command": "cancel-runtime-collection", "operation": "fit-ap", "request_id": "f"*32,
                            "site_id": str(f.site.site_id), "launch_id": f.launch})
@@ -305,6 +332,108 @@ def test_prepared_optical_recovery_requires_original_dispatch_and_exact_terminal
         assert recover("a" * 32, address=f.other_address)["status"] == "failed"
     f.coordinator.request_shutdown()
     assert f.coordinator.shutdown_drained
+
+
+@pytest.mark.parametrize("arrival", ["lost", "before_schedule", "after_claim"])
+def test_dispatched_optical_recovery_serializes_with_late_collect(ordinary, monkeypatch, arrival):
+    from concurrent.futures import ThreadPoolExecutor
+    from netconsole.backend import v2_persistent_fit_ap_optical as route
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task
+
+    f = ordinary
+    dispatch = "c" * 32
+    prepared = f.private({
+        "command": "prepare-runtime-collection", "operation": "fit-ap", "request_id": dispatch,
+        "site_id": str(f.site.site_id), "launch_id": f.launch,
+        "device_id": str(f.ap), "address_id": str(f.backup),
+    })
+    assert prepared["status"] == "prepared"
+    assert f.private({
+        "command": "provide-fit-ap-credential", "request_id": dispatch, "scope": prepared["scope"],
+        "port": 22, "username": "fixture", "password": "synthetic-secret",
+    })["status"] == "accepted"
+    owner = f.coordinator.batch_owner_token(dispatch, f.ap, f.backup)
+    task_id = owner.last_task_id
+    session_id = owner.task_snapshot()["session_id"]
+    entered, release = Event(), Event()
+
+    if arrival == "before_schedule":
+        original_schedule = route.run_catalog_collection
+
+        def schedule(*args, **kwargs):
+            entered.set()
+            assert release.wait(10)
+            return original_schedule(*args, **kwargs)
+
+        monkeypatch.setattr(route, "run_catalog_collection", schedule)
+    elif arrival == "after_claim":
+        original_session = fixed.open_native_fit_ap_ssh_session
+
+        def open_session(*args, **kwargs):
+            entered.set()
+            assert release.wait(10)
+            return original_session(*args, **kwargs)
+
+        monkeypatch.setattr(fixed, "open_native_fit_ap_ssh_session", open_session)
+
+    params = {"site_id": str(f.site.site_id), "requested_launch_id": f.launch,
+              "fit_ap_id": str(f.ap), "address_id": str(f.backup)}
+    headers = {DESKTOP_SESSION_HEADER: "b" * 32, "x-netconsole-optical-request": dispatch}
+    path = "/api/v2/integer/catalog/fit-ap-optical"
+    with open_catalog_collection_scheduler(runtime_shared=True) as scheduler:
+        app = FastAPI()
+        app.add_middleware(DesktopSessionMiddleware, token="b" * 32)
+        view = _ReadOnlySite(f.site.directory, f.site.site_id, Event(), domains=("static",))
+        install_persistent_fit_ap_optical_route(app, view, f.launch, runtime_owner=f.coordinator, scheduler=scheduler)
+        with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as executor:
+            pending = None
+            if arrival != "lost":
+                pending = executor.submit(client.post, path + "/collect", params=params, headers=headers)
+            try:
+                if pending is not None:
+                    assert entered.wait(10)
+                assert owner.pending.authorized(dispatch)
+                recovery = client.post(path + "/recover", params=params, headers=headers)
+                assert recovery.status_code == 200 and recovery.headers["cache-control"] == "no-store"
+                with f.runtime.hold_site() as (site, _, __):
+                    task = read_collection_task(site, task_id)
+                assert task.session_id == session_id
+                assert f.calls == [] and scheduler.budget_snapshot()["parked_native_slots"] == 0
+                if arrival == "after_claim":
+                    assert recovery.json()["status"] == "unconfirmed"
+                    assert task.state == "RUNNING" and owner.pending.authorized(dispatch)
+                else:
+                    assert recovery.json()["status"] == "drained"
+                    assert (task.state, task.outcome) == ("CANCELLED", "CANCELLED")
+                    assert not owner.pending.authorized(dispatch)
+            finally:
+                release.set()
+            if pending is not None:
+                expected = 200 if arrival == "after_claim" else 403
+                assert pending.result(timeout=10).status_code == expected
+            assert client.post(path + "/collect", params=params, headers=headers).status_code == 403
+            assert client.post(path + "/recover", params=params, headers=headers).json()["status"] == "drained"
+            assert f.calls == (["display transceiver diagnosis interface", "closed"] if arrival == "after_claim" else [])
+        f.coordinator.request_shutdown()
+        assert f.coordinator.shutdown_drained
+
+    # A new launch can read its own live catalog, but its fresh owner registry
+    # cannot recover or dispatch the old token against the same persisted task.
+    new_launch = "e" * 32
+    runtime = admission_module.ProductRuntimeAdmission(f.runtime._selection, f.runtime._receipt, new_launch)
+    budget = ResourceBudget()
+    coordinator = ProductRuntimeOpticalCoordinator(
+        runtime, "FIT_AP_OPTICAL", budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
+    )
+    with open_catalog_collection_scheduler(runtime_shared=True) as scheduler:
+        app = FastAPI()
+        app.add_middleware(DesktopSessionMiddleware, token="b" * 32)
+        install_persistent_fit_ap_optical_route(app, view, new_launch, runtime_owner=coordinator, scheduler=scheduler)
+        with TestClient(app) as client:
+            restarted = params | {"requested_launch_id": new_launch}
+            assert client.post(path + "/recover", params=params, headers=headers).status_code == 409
+            assert client.post(path + "/recover", params=restarted, headers=headers).status_code == 403
+            assert client.post(path + "/collect", params=restarted, headers=headers).status_code == 403
 
 
 @pytest.mark.parametrize("mutation", ["address", "role"])
@@ -469,6 +598,8 @@ def test_ordinary_optical_failed_parse_retains_raw_without_masquerading_as_obser
             assert result.json()["status"] == "raw_only" and result.json()["count"] is None
             evidence = f.coordinator.read_collection_evidence(int(result.json()["task_id"]))
             assert evidence.payload == f.host.output and evidence.task.state == "RAW_ONLY"
+            recovered = client.post(path + "/recover", params=params, headers=headers | {"x-netconsole-optical-request": token})
+            assert recovered.status_code == 200 and recovered.json()["status"] == "drained"
             assert client.get(path, params=params, headers=headers).json()["items"] == []
     assert f.calls == ["display transceiver diagnosis interface", "closed"]
     f.coordinator.request_shutdown()
