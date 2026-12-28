@@ -167,7 +167,7 @@ it('connects mature Syslog replay and export to the V2 History tab under the ver
   } finally { wrapper.unmount() }
 })
 
-it('mounts native vehicle quality History with the exact V2 site and launch and does not call the old report route', async () => {
+it('queries vehicle quality History through the Product tab with exact site, launch, and assignment', async () => {
   runtime.binding = binding
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: '41', revision: binding.launchId })
@@ -177,19 +177,33 @@ it('mounts native vehicle quality History with the exact V2 site and launch and 
       vehicle_assignments: [{ assignment_id: '81', vehicle_id: '71', fleet_code: 'T-071', device_id: '21', device_name: 'MR-21',
         address_id: '23', address: '192.0.2.2', role: 'PRIMARY', effective_from: '2026-12-22T00:00:00.000Z', effective_until: null }],
       vehicle_assignment_schema_enabled: true, mr_addresses: [] }
-    if (path.startsWith('/api/v2/integer/history-index/vehicle-assignment?')) return { site_id: '41', launch_id: binding.launchId,
-      vehicle_id: '71', assignment_id: '81', kind: 'QUICK_PING', received_from: '2026-12-22T00:00:00.000Z',
-      received_before: '2026-12-23T00:00:00.000Z', items: [], has_more: false, next_cursor: null }
+    if (path.startsWith('/api/v2/integer/history-index/vehicle-assignment?')) {
+      const params = new URL(path, 'http://localhost').searchParams
+      return { site_id: '41', launch_id: binding.launchId, vehicle_id: '71', assignment_id: '81', kind: 'QUICK_PING',
+        received_from: params.get('received_from'), received_before: params.get('received_before'),
+        items: [], has_more: false, next_cursor: null }
+    }
     throw new Error('Unexpected V2 History request ' + path)
   })
   const wrapper = shallowMount(RailHistoryV2View, {
-    global: { stubs: { ElTabs: slots, ElTabPane: slots, V2QueryToolbar: false, GroundArchiveWmeshSwitches: false } },
+    global: { stubs: { ElTabs: slots, ElTabPane: slots, V2QueryToolbar: false, GroundArchiveWmeshSwitches: false,
+      NativeVehicleQualityHistory: false } },
   })
   try {
     await flushPromises()
     ;(wrapper.vm as unknown as { nativeHistoryTab: string }).nativeHistoryTab = 'vehicle-quality'
     await flushPromises()
-    expect(wrapper.findComponent(NativeVehicleQualityHistory).props()).toMatchObject({ siteId: '41', launchId: binding.launchId })
+    const quality = wrapper.getComponent(NativeVehicleQualityHistory)
+    expect(quality.props()).toMatchObject({ siteId: '41', launchId: binding.launchId })
+    await quality.get('form').trigger('submit')
+    await flushPromises()
+    const request = api.mock.calls.find(([path]) => path.startsWith('/api/v2/integer/history-index/vehicle-assignment?'))
+    expect(request).toBeDefined()
+    const params = new URL(request![0], 'http://localhost').searchParams
+    expect(Object.fromEntries(params)).toMatchObject({ site_id: '41', requested_launch_id: binding.launchId,
+      vehicle_id: '71', assignment_id: '81', kind: 'QUICK_PING', limit: '32' })
+    expect(Date.parse(params.get('received_before')!) - Date.parse(params.get('received_from')!)).toBe(86_400_000)
+    expect(quality.text()).toContain('第 1 页 · 本页核验证据 0 条')
     expect(api.mock.calls.every(([path]) => !path.startsWith('/api/rail-transit/ground-unattended/history/vehicle-quality'))).toBe(true)
   } finally { wrapper.unmount() }
 })
