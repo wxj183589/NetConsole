@@ -278,6 +278,10 @@ const cycleFaultLabel = computed(() => ({
   ROUND_UNCONFIRMED:'轮次未确认',HEARTBEAT_WINDOW_FAILED:'Heartbeat 窗口失败',
   QUICK_PING_ROUND_INCOMPLETE:'快速 Ping 批次未完整结束',WORKER_START_FAILED:'续轮未启动',
   AC_RESOURCE_ROUND_INCOMPLETE:'AC 资源批次未完整观测，已暂停自动续轮',
+  SWITCH_ROUND_INCOMPLETE:'交换机采集批次未完整观测',
+  SWITCH_ROUND_UNCONFIRMED:'交换机采集轮次未确认',
+  RESIDENT_MR_RECOVERY_UNCONFIRMED:'上次常驻计划的 MR 采集终态未确认',
+  RESIDENT_MR_OWNER_UNBOUND:'上次常驻计划未记录可核对的 MR 周期身份',
   SYSLOG_ARCHIVE_UNCONFIRMED:'Syslog 接收资源已释放，但原始数据归档尚未确认，请勿重新启动本计划',
   SYSLOG_CAPTURE_UNCONFIRMED:'所选 Syslog 监听未确认启动，已暂停自动续轮',
   SYSLOG_RUNTIME_UNCONFIRMED:'所选 Syslog 监听或原始数据写入不可用，已暂停自动续轮',
@@ -290,7 +294,7 @@ const unattendedTaskStateLabel = (value: string): string => ({
 const unattendedTaskOutcomeLabel = (value: string | null): string => ({
   OBSERVED: '事实已观测', RAW_ONLY: '仅保留原始数据', FAILED: '失败', CANCELLED: '已取消', DRAIN_UNCONFIRMED: '停止未确认',
 }[value || ''] || '未结束')
-const unattendedOwnerLabel = (value: UnattendedOwner): string => ({ quick_ping: '快速 Ping', heartbeat: 'Heartbeat', syslog: 'Syslog', mr_mesh_link: 'MR Mesh-Link', ac_mesh_link: 'AC Mesh-Link', fit_ap_optical: 'FIT-AP 光衰', ac_fit_ap_resources: 'AC/FIT-AP 资源', switch_lldp: '交换机 LLDP', switch_port_inventory: '交换机端口', config_snapshot: '配置采集', device_diagnostic: 'Device diagnostic' } as const)[value]
+const unattendedOwnerLabel = (value: UnattendedOwner | 'switch_collection'): string => ({ quick_ping: '快速 Ping', heartbeat: 'Heartbeat', syslog: 'Syslog', mr_mesh_link: 'MR Mesh-Link', ac_mesh_link: 'AC Mesh-Link', fit_ap_optical: 'FIT-AP 光衰', ac_fit_ap_resources: 'AC/FIT-AP 资源', switch_lldp: '交换机 LLDP', switch_port_inventory: '交换机端口', switch_collection: '交换机采集', config_snapshot: '配置采集', device_diagnostic: 'Device diagnostic' } as const)[value]
 const ownerStateLabel = (state: string, key: UnattendedOwner) => state === 'PARTIAL' && key !== 'syslog' ? '部分结束，请核对结果' : ({
   NOT_CONFIGURED: '未配置', NOT_STARTED: '未启动', ATTEMPTED: '已尝试', OWNED: '任务持有中',
   QUEUED: '等待采集资源', BUSY: '处理中', UNKNOWN: '状态未确认', READY: '待启动',
@@ -411,6 +415,8 @@ async function changeTab(tab: string | number) {
     <GroundNativeStartPlan v-if="unattendedStatus?.aggregate_start_available || aggregatePending || unattendedStatus?.aggregate_request_pending || unattendedStatus?.cycle?.active"
       :scope="aggregateScope" :available="!!unattendedStatus?.aggregate_start_available && !unattendedStartBlocked"
       :ac-resource-available="unattendedStatus?.owners.ac_fit_ap_resources.configured === true"
+      :switch-lldp-available="unattendedStatus?.switch_cycle_operations?.includes('SWITCH_LLDP') === true"
+      :switch-ports-available="unattendedStatus?.switch_cycle_operations?.includes('SWITCH_PORT_INVENTORY') === true"
       @pending="aggregatePending=$event" @changed="refreshUnattended()"/>
     <div v-if="unattendedStatus?.cycle && unattendedStatus.cycle.state !== 'IDLE'" class="v2-unattended-owners" data-testid="v2-unattended-cycle" role="status">
       <strong>持续监测 · {{ cycleStateLabel }}</strong>
@@ -421,7 +427,8 @@ async function changeTab(tab: string | number) {
       <span v-if="unattendedStatus.cycle.local_stop_available && unattendedStatus.cycle.syslog_ownership==='RETAINED_INDEPENDENT'" data-testid="v2-cycle-syslog-ownership">独立 Syslog 已在接收，停止本计划不关闭它。</span>
 
 
-      <span>已尝试 {{ unattendedStatus.cycle.rounds_started }} 轮 · 已结束 {{ unattendedStatus.cycle.rounds_completed }} 轮 · 轮间等待 {{ unattendedStatus.cycle.period_seconds }} 秒</span>
+      <span>已尝试 {{ unattendedStatus.cycle.rounds_started }} 轮 · 已结束 {{ unattendedStatus.cycle.rounds_completed }} 轮</span>
+      <span v-if="unattendedStatus.cycle.period_seconds !== null">轮间等待 {{ unattendedStatus.cycle.period_seconds }} 秒</span>
       <span v-for="item in unattendedStatus.cycle.last_results" :key="item.owner">{{unattendedOwnerLabel(item.owner)}} · {{cycleResultLabel(item.status)}}</span>
       <span v-if="unattendedStatus.cycle.fault">停止新轮次：{{ cycleFaultLabel }}</span>
     </div>

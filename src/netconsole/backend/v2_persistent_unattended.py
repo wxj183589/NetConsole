@@ -7,6 +7,7 @@ business data based solely on process exit.
 from collections.abc import Callable
 
 from fastapi import Body, FastAPI, HTTPException, Request, Response
+from netconsole.backend.v2_ground_switch_cycle import parse_unattended_switch_targets
 from netconsole.backend.v2_product_quick_ping_batch import parse_quick_ping_batch
 from netconsole.backend.v2_unattended_plan import parse_unattended_ac_targets
 from netconsole.core.v2_integer_identity import require_id
@@ -92,11 +93,11 @@ def install_persistent_unattended_routes(
         def start(request: Request, response: Response, site_id: str, launch_id: str, payload: object = Body(...)) -> dict:
             require_scope(request, response, site_id, launch_id, starting=True)
             try:
-                targets, heartbeat, heartbeat_targets, mesh_targets, revision, period, ac_targets = parse_unattended_selection(payload)
+                targets, heartbeat, heartbeat_targets, mesh_targets, revision, period, ac_targets, switch_targets = parse_unattended_selection(payload)
             except (ValueError, TypeError):
                 raise HTTPException(400, "select valid unattended businesses and addresses", headers=_NO_STORE) from None
             results = start_plan(response, site_id, launch_id, targets, heartbeat, heartbeat_targets, mesh_targets, revision,
-                                 period, ac_targets=ac_targets)
+                                 period, ac_targets=ac_targets, switch_targets=switch_targets)
             return {**binding, **snapshot(), "start_results": results}
 
 
@@ -104,7 +105,7 @@ def parse_unattended_selection(payload):
     """Validate the entire operator selection before calling any collector."""
     required = {"quick_ping_targets", "syslog", "syslog_revision"}
     if (type(payload) is not dict or set(payload) - {"heartbeat_target", "heartbeat_targets", "mr_mesh_targets",
-                                                     "ac_resource_targets", "period_seconds"} != required
+                                                     "ac_resource_targets", "switch_targets", "period_seconds"} != required
         or ("heartbeat_target" in payload) == ("heartbeat_targets" in payload)):
         raise ValueError("exact source selection required")
     raw_targets = payload["quick_ping_targets"]
@@ -138,16 +139,19 @@ def parse_unattended_selection(payload):
     if type(syslog) is not bool or (syslog and (type(revision) is not str or not re.fullmatch("[a-f0-9]{64}", revision))) or (not syslog and revision is not None):
         raise ValueError("explicit saved Syslog settings revision required")
     ac_targets = parse_unattended_ac_targets(payload.get("ac_resource_targets", []))
-    if not (targets or heartbeat is not None or heartbeat_targets or mesh_targets or ac_targets or syslog):
+    switch_targets = parse_unattended_switch_targets(payload.get("switch_targets", []))
+    if not (targets or heartbeat is not None or heartbeat_targets or mesh_targets or ac_targets or switch_targets or syslog):
         raise ValueError("at least one source must be selected")
     period = payload.get("period_seconds")
     if period is not None and (type(period) is not int or not 1 <= period <= 3600
-                               or not (targets or heartbeat is not None or heartbeat_targets or mesh_targets or ac_targets)):
+                               or not (targets or heartbeat is not None or heartbeat_targets or mesh_targets or ac_targets or switch_targets)):
         raise ValueError("continued finite rounds require a bounded interval")
     if mesh_targets and (period is None or period<5):raise ValueError("MR Mesh unattended cycles require an interval of at least five seconds")
     if ac_targets and (period is None or heartbeat is not None):
         raise ValueError("AC resource plans require a cycle and batch Heartbeat selection")
-    return targets, heartbeat, heartbeat_targets, mesh_targets, revision, period, ac_targets
+    if switch_targets and (period is None or heartbeat is not None):
+        raise ValueError("switch collection plans require a cycle and batch Heartbeat selection")
+    return targets, heartbeat, heartbeat_targets, mesh_targets, revision, period, ac_targets, switch_targets
 
 class UnattendedCycleOwner:
     """One launch-bound bounded continuation, not another collection scheduler.
@@ -198,6 +202,15 @@ class UnattendedCycleOwner:
             if self._stop.is_set():
                 self._local_stop = None
             return False
+
+    def retain_drained_result_items(self, owner, items):
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            for result in self._last:
+                if result["owner"] == owner:
+                    result["items"] = items
+                    break
 
     @property
     def active(self) -> bool:
