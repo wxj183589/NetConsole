@@ -8,7 +8,8 @@ import { getPlatformAdapter, getPlatformRuntimeStatus, getRuntimeConfig, onPlatf
 import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import type { V2MeshBatchResult } from '../../api/v2MeshBatch'
 
-interface Target { deviceId: string; addressId: string; name: string; address: string; role: string }
+interface Target { deviceId: string; addressId: string; name: string; address: string; role: 'PRIMARY' | 'BACKUP' }
+interface HistoryRange { fromNs: string; beforeNs: string }
 export interface MrMeshObservation {
   received_ns: string
   task_id: string
@@ -36,6 +37,8 @@ interface MrMeshHistoryResponse {
   device_id: IntegerWireId
   address_id: IntegerWireId
   role: 'PRIMARY' | 'BACKUP'
+  from_ns: string
+  before_ns: string
   operation: 'MR_MESH_LINK'
   evidence: 'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED'
   items: MrMeshHistoryItem[]
@@ -55,6 +58,8 @@ export interface MrMeshTaskState {
 
 const operation = 'mr-mesh-link' as const
 const historyOperation = 'MR_MESH_LINK' as const
+const historyHours = { '1h': 1, '6h': 6, '24h': 24 }
+
 function validWireId(value: unknown): value is IntegerWireId {
   return typeof value === 'number'
     ? Number.isSafeInteger(value) && value > 0
@@ -68,6 +73,10 @@ function validObservation(value: unknown): value is MrMeshHistoryItem['observati
     .every(key => typeof item[key] === 'string')
     && (item.rssi === null || Number.isSafeInteger(item.rssi))
     && (item.reported_online_time === null || typeof item.reported_online_time === 'string')
+}
+
+function inHistoryRange(value: unknown, range: HistoryRange): boolean {
+  return validWireId(value) && BigInt(value) >= BigInt(range.fromNs) && BigInt(value) < BigInt(range.beforeNs)
 }
 
 function validCollectionHistoryItem(value: unknown, snapshot: { siteId: string; deviceId: string; addressId: string }): value is V2CollectionHistoryItem {
@@ -92,6 +101,8 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
   const devices = ref<IntegerCatalogDevice[]>([]), addresses = ref<IntegerCatalogDeviceDetail['addresses']['items']>([])
   const deviceId = ref(''), addressId = ref(''), search = ref(''), cursor = ref<IntegerWireId | null>(null), catalogLoading = ref(false), catalogError = ref('')
   const historyItems = ref<V2CollectionHistoryItem[]>([]), historyLoading = ref(false)
+  const historyPreset = ref<keyof typeof historyHours | 'custom'>('24h'), historyStart = ref(''), historyEnd = ref('')
+  const historyError = ref(''), historyRangeLabel = ref(''), taskHistoryHasMore = ref(false)
   const historyHasMore = ref(false), historyCursor = ref<{ receivedNs: string; taskId: string } | null>(null)
   const currentTask = ref<MrMeshTaskState | null>(null), taskLoading = ref(false), taskError = ref('')
   const recoveryAvailable = ref(false)
@@ -100,7 +111,9 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
   let catalogGeneration = 0
   let request: AbortController | undefined
   let generation = 0
-  let historyRange: { fromNs: string; beforeNs: string } | undefined
+  let historyRange: HistoryRange | undefined
+  let historyRequest: AbortController | undefined
+  let rawRequest: AbortController | undefined
   let autoRefreshTimer: ReturnType<typeof setInterval> | undefined
   let collectionPollTimer:ReturnType<typeof setInterval>|undefined
   let taskRequest:AbortController|undefined,stopRequest:AbortController|undefined
@@ -188,15 +201,29 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
     && scope.value?.siteId === snapshot.siteId && scope.value.launchId === snapshot.launchId
     && scope.value.deviceId === snapshot.deviceId && scope.value.addressId === snapshot.addressId
 
+  function clearRaw() {
+    rawRequest?.abort(); rawRequest = undefined
+    rawLoading.value = false; rawError.value = ''; rawEvidence.value = null
+  }
+
+  function clearHistory() {
+    historyRequest?.abort(); historyRequest = undefined; historyRange = undefined
+    historyLoading.value = false; historyError.value = ''; historyRangeLabel.value = ''
+    historyHasMore.value = false; historyCursor.value = null; taskHistoryHasMore.value = false; historyItems.value = []
+    if (observations.value !== null) observations.value = []
+    clearRaw()
+  }
+
+  watch([historyPreset, historyStart, historyEnd], clearHistory, { flush: 'sync' })
+
   function reset() {
     if (autoRefreshTimer !== undefined) { clearInterval(autoRefreshTimer); autoRefreshTimer = undefined }
     stopCollectionPoll();taskRequest?.abort();stopRequest?.abort();taskRequest=stopRequest=undefined
     collecting.value=false;stopping.value=false;taskLoading.value=false
     generation++; request?.abort(); request = undefined
+    clearHistory()
     target.value = undefined; observations.value = null; error.value = ''; feedback.value = ''; busy.value = false; loading.value = false
-    consumed.value = false; historyItems.value = []; historyLoading.value = false; historyHasMore.value = false; historyCursor.value = null
-    historyRange = undefined; currentTask.value = null; taskError.value = ''
-    recoveryAvailable.value = false; rawLoading.value = false; rawError.value = ''; rawEvidence.value = null
+    consumed.value = false; currentTask.value = null; taskError.value = ''; recoveryAvailable.value = false
   }
 
   async function loadTarget() {
@@ -210,7 +237,7 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
       if (!same(snapshot, revision) || controller.signal.aborted) return
       const item = detail.addresses.items.find(row => String(row.address_id) === snapshot.addressId)
       if (String(detail.site_id) !== snapshot.siteId || detail.launch_id !== snapshot.launchId || String(detail.device.device_id) !== snapshot.deviceId
-        || detail.device.kind !== 'mr' || !item || !['PRIMARY', 'BACKUP'].includes(item.role) || detail.addresses.has_more) {
+        || detail.device.kind !== 'mr' || !item || (item.role !== 'PRIMARY' && item.role !== 'BACKUP') || detail.addresses.has_more) {
         throw new Error('MR 管理地址与已批准范围不一致')
       }
       target.value = { deviceId: snapshot.deviceId, addressId: snapshot.addressId, name: detail.device.name, address: item.address, role: item.role }
@@ -229,29 +256,41 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
     if (!snapshot || !selected) return
     const cursor = next ? historyCursor.value : null
     if (next && !cursor) return
-    const controller = request = new AbortController()
-    if (!next || !historyRange) {
-      const before = BigInt(Date.now()) * 1_000_000n
-      historyRange = { fromNs: String(before - 24n * 60n * 60n * 1_000_000_000n), beforeNs: String(before) }
+    if (!next) {
+      clearHistory()
+      const preset = historyPreset.value
+      const end = preset === 'custom' ? Date.parse(historyEnd.value) : Date.now() + 1
+      const start = preset === 'custom' ? Date.parse(historyStart.value) : end - historyHours[preset] * 3_600_000
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start <= 0 || end > 9_223_372_036_854
+        || end <= start || end - start > 31 * 86_400_000) {
+        historyError.value = '请选择有效的历史时间范围（最长 31 天）。'
+        return
+      }
+      historyRange = { fromNs: String(BigInt(start) * 1_000_000n), beforeNs: String(BigInt(end) * 1_000_000n) }
+      historyRangeLabel.value = new Date(start).toLocaleString() + ' 至 ' + new Date(end).toLocaleString()
     }
-    historyLoading.value = true; rawError.value = ''; rawEvidence.value = null
+    const window = historyRange
+    if (!window) return
+    const controller = historyRequest = new AbortController()
+    historyLoading.value = true; historyError.value = ''
     try {
       const params: Record<string, string> = {
         site_id: snapshot.siteId, requested_launch_id: snapshot.launchId, device_id: selected.deviceId,
-        address_id: selected.addressId, role: selected.role, from_ns: historyRange.fromNs, before_ns: historyRange.beforeNs, limit: '8',
+        address_id: selected.addressId, role: selected.role, from_ns: window.fromNs, before_ns: window.beforeNs, limit: '8',
       }
       if (cursor) { params.after_ns = cursor.receivedNs; params.after_task_id = cursor.taskId }
       const page = await apiRequest<MrMeshHistoryResponse>('/api/v2/integer/history-index/mr-mesh?' + new URLSearchParams(params), { signal: controller.signal, coalesce: false })
       if (!same(snapshot, revision) || controller.signal.aborted) return
       if (String(page.site_id) !== snapshot.siteId || page.launch_id !== snapshot.launchId || String(page.device_id) !== selected.deviceId
         || String(page.address_id) !== selected.addressId || page.role !== selected.role || page.operation !== historyOperation
+        || page.from_ns !== window.fromNs || page.before_ns !== window.beforeNs
         || page.evidence !== 'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED' || !Array.isArray(page.items) || page.items.length > 8
         || typeof page.has_more !== 'boolean' || page.has_more !== (page.next_cursor !== null)
         || (page.next_cursor !== null && (!validWireId(page.next_cursor.received_ns) || !validWireId(page.next_cursor.task_id)))
         || (page.has_more && (!page.items.length || String(page.items[page.items.length - 1].received_ns) !== String(page.next_cursor?.received_ns)
           || String(page.items[page.items.length - 1].task_id) !== String(page.next_cursor?.task_id)))
         || page.items.some(item => !validWireId(item.task_id) || !validWireId(item.session_id)
-          || !validWireId(item.received_ns) || !Array.isArray(item.observations) || item.observations.length > 256
+          || !inHistoryRange(item.received_ns, window) || !Array.isArray(item.observations) || item.observations.length > 256
           || item.observations.some(observation => !validObservation(observation)))) {
         throw new Error('MR Mesh-Link History 事实范围无效，未显示数据')
       }
@@ -263,20 +302,25 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
       historyCursor.value = page.has_more && page.next_cursor
         ? { receivedNs: String(page.next_cursor.received_ns), taskId: String(page.next_cursor.task_id) } : null
       if (!runtimeMode.value && page.items.length > 0) consumed.value = true
+      if (next) return
       const history = await getV2CollectionHistory({ siteId: snapshot.siteId, launchId: snapshot.launchId, operation: historyOperation,
-        deviceId: selected.deviceId, addressId: selected.addressId }, { limit: 100, signal: controller.signal })
+        deviceId: selected.deviceId, addressId: selected.addressId, role: selected.role }, {
+        afterObservedAtNs: window.fromNs, beforeObservedAtNs: window.beforeNs, limit: 100, signal: controller.signal,
+      })
       if (!same(snapshot, revision) || controller.signal.aborted) return
       if (String(history.site_id) !== snapshot.siteId || history.launch_id !== snapshot.launchId || history.operation !== historyOperation
         || String(history.device_id) !== selected.deviceId || String(history.address_id) !== selected.addressId
         || history.evidence !== 'COMMITTED_RAW_AND_CURRENT_INDEX' || !Array.isArray(history.items) || history.items.length > 100
-        || history.items.some(item => !validCollectionHistoryItem(item, snapshot))) {
+        || history.items.some(item => !validCollectionHistoryItem(item, snapshot) || item.role !== selected.role
+          || !inHistoryRange(item.observed_at_ns, window))) {
         throw new Error('MR Mesh-Link Tasks / Raw History 范围无效，未显示数据')
       }
       historyItems.value = history.items
+      taskHistoryHasMore.value = Boolean(history.next_cursor)
     } catch (cause) {
-      if (same(snapshot, revision) && !controller.signal.aborted) error.value = String(cause)
+      if (same(snapshot, revision) && !controller.signal.aborted) historyError.value = String(cause)
     } finally {
-      if (same(snapshot, revision)) historyLoading.value = false
+      if (same(snapshot, revision) && historyRequest === controller) historyLoading.value = false
     }
   }
 
@@ -361,16 +405,19 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
 
   async function loadRaw(item: V2CollectionHistoryItem) {
     const snapshot = scope.value, selected = target.value, revision = generation
-    if (!snapshot || !selected || !item.raw_receipt_sha256 || !validCollectionHistoryItem(item, snapshot)) return
-    rawLoading.value = true; rawError.value = ''; rawEvidence.value = null
+    if (!snapshot || !selected || !item.raw_receipt_sha256 || !historyItems.value.includes(item)) return
+    clearRaw()
+    const controller = rawRequest = new AbortController()
+    rawLoading.value = true
     try {
-      const payload = await getV2CollectionHistoryRawEvidence({ siteId: snapshot.siteId, launchId: snapshot.launchId }, item.task_id, item.raw_receipt_sha256)
-      if (!same(snapshot, revision)) return
+      const payload = await getV2CollectionHistoryRawEvidence({ siteId: snapshot.siteId, launchId: snapshot.launchId }, item.task_id,
+        item.raw_receipt_sha256, controller.signal)
+      if (!same(snapshot, revision) || controller.signal.aborted) return
       rawEvidence.value = { taskId: item.task_id, text: new TextDecoder().decode(payload) }
     } catch (cause) {
-      if (same(snapshot, revision)) rawError.value = String(cause)
+      if (same(snapshot, revision) && !controller.signal.aborted) rawError.value = String(cause)
     } finally {
-      if (same(snapshot, revision)) rawLoading.value = false
+      if (same(snapshot, revision) && rawRequest === controller) rawLoading.value = false
     }
   }
 
@@ -435,5 +482,6 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
   onBeforeUnmount(() => { remove(); resetCatalog(); reset() })
   return { target, observations, error, feedback, busy, collecting, stopping, loading, canCollect, collect, loadHistory, loadMoreHistory, refreshAfterBatch, runtimeMode, devices, addresses,
     deviceId, addressId, search, cursor, catalogLoading, catalogError, loadDevices, selectDevice, historyItems, historyLoading,
-    historyHasMore, currentTask, taskLoading, taskError, stopCurrentTask, recoveryAvailable, recoverCurrent, rawLoading, rawError, rawEvidence, loadRaw, refreshReadback }
+    historyPreset, historyStart, historyEnd, historyHasMore, historyError, historyRangeLabel, taskHistoryHasMore,
+    currentTask, taskLoading, taskError, stopCurrentTask, recoveryAvailable, recoverCurrent, rawLoading, rawError, rawEvidence, loadRaw, refreshReadback }
 }
