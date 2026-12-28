@@ -425,7 +425,7 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
     sibling = f.site.register_device("sibling switch", kind="switch")
     sibling_address = f.site.register_management_address(sibling, "PRIMARY", "192.0.2.199")
     frozen_scope = capture_frozen_static_scope(f.site, address_role="PRIMARY")
-    write_device_metadata(f.site, device, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
+    vendor_metadata = write_device_metadata(f.site, device, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
     write_device_metadata(f.site, sibling, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
     for module in (switch_lldp_raw, switch_lldp_owner, switch_port_raw, switch_port_owner):
         if hasattr(module, "pin_persistent_windows_root"):
@@ -690,6 +690,51 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
             assert (successor.device_id, successor.address_id) == (device, address)
             assert successor.task_id != failed_credential.task_id and successor.session_id != failed_credential.session_id
             assert connections[connection_count:] == [by_device[sibling].session_id, successor.session_id]
+
+            previous_current = coordinator.read_current(**current_options)
+            stale = parent_service.create(site, operation="TRACKSIDE_AP_UPDATE_ALL", idempotency_key="5" * 32,
+                                          scope=frozen_scope, children=(children[0],))
+            native_provide = coordinator.provide
+            stale_admission = None
+            updated_metadata = None
+
+            def provide_then_change_vendor(request_id, *args):
+                nonlocal stale_admission, updated_metadata
+                native_provide(request_id, *args)
+                stale_owner = coordinator.exact_dispatch_owner(device, address, request_id)
+                stale_admission = stale_owner._drain_admission()
+                assert read_collection_task(site, stale_admission.task_id).state == "ADMITTED"
+                updated_metadata = write_device_metadata(f.site, device, vendor="ZTE", model=None, serial=None,
+                                                         expected_updated_at_ns=vendor_metadata.updated_at_ns)
+
+            with monkeypatch.context() as change:
+                change.setattr(coordinator, "provide", provide_then_change_vendor)
+                settled, stale_evidence = parent_service.start_pending(site, stale, frozen_scope, request_id_factory=next_request_id)
+
+            rejected = stale_evidence[0]
+            assert settled.aggregate_state == "FAILED"
+            assert (rejected.task_id, rejected.session_id, rejected.outcome, rejected.receipt_refs) == (
+                stale_admission.task_id, stale_admission.session_id, "FAILED", (),
+            )
+            assert read_collection_task(site, rejected.task_id).state == "FAILED"
+            assert read_collection_history_task(site, rejected.task_id).raw_receipt_sha256 is None
+            with closing(site._open("tasks")) as tasks:
+                assert tasks.execute("SELECT error_code FROM collection_admissions WHERE task_id=?", (rejected.task_id,)).fetchone() == (
+                    "SWITCH_COLLECTION_REJECTED_BEFORE_CLAIM",
+                )
+            assert connections[connection_count:] == [by_device[sibling].session_id, successor.session_id]
+            assert coordinator.read_current(**current_options) == previous_current
+
+            write_device_metadata(f.site, device, vendor="H3C", model=None, serial=None,
+                                  expected_updated_at_ns=updated_metadata.updated_at_ns)
+            refreshed = parent_service.create(site, operation="TRACKSIDE_AP_UPDATE_ALL", idempotency_key="6" * 32,
+                                              scope=frozen_scope, children=(children[0],))
+            settled, new_evidence = parent_service.start_pending(site, refreshed, frozen_scope, request_id_factory=next_request_id)
+            assert settled.aggregate_state == "SUCCEEDED"
+            fresh = new_evidence[0]
+            assert (fresh.device_id, fresh.address_id) == (device, address)
+            assert fresh.task_id != rejected.task_id and fresh.session_id != rejected.session_id
+            assert connections[connection_count:] == [by_device[sibling].session_id, successor.session_id, fresh.session_id]
 
     # The parent can still reference the original receipts under a fresh
     # Product launch without the original switch owners attached.
