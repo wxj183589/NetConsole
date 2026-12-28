@@ -206,6 +206,61 @@ def test_business_optical_status_preserves_nonapplicable_unknown_and_failed_prov
     assert row["ap_business_optical_reason"] == "optical_evidence_unverified"
 
 
+@pytest.mark.parametrize("field,value", [
+    ("ap_optical_module_status", "no module"),
+    ("ap_device_optical_status", "no transceiver"),
+    ("switch_port_status", "no-transceiver"),
+    ("switch_optical_status", "未插光模块"),
+    ("switch_device_optical_status", "光模块不存在"),
+])
+def test_current_optical_abnormal_predicate_excludes_v1_no_module_statuses(field, value):
+    from netconsole.repositories.v2_persistent_trackside_ap import is_current_optical_abnormal_row
+
+    row = {
+        "model": "WA6521", "association_state": "reported_ip_match",
+        "ap_mac": "aa:bb:cc:dd:ee:ff", "ap_name": "TEST AP",
+        "ap_business_optical_status": "abnormal", field: value,
+    }
+    assert not is_current_optical_abnormal_row(row)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("switch_optical_collection_status", "FAILED"),
+    ("switch_collection_status", "connection_failed"),
+    ("switch_port_status", "device_unreachable"),
+    ("switch_optical_status", "timeout"),
+    ("switch_device_optical_status", "auth_failed"),
+])
+def test_current_optical_abnormal_predicate_excludes_v1_switch_collection_failures(field, value):
+    from netconsole.repositories.v2_persistent_trackside_ap import is_current_optical_abnormal_row
+
+    row = {
+        "model": "WA6521", "association_state": "reported_ip_match",
+        "ap_mac": "aa:bb:cc:dd:ee:ff", "ap_name": "TEST AP",
+        "ap_business_optical_status": "abnormal", field: value,
+    }
+    assert not is_current_optical_abnormal_row(row)
+
+
+def test_current_optical_abnormal_predicate_keeps_v1_applicability_and_binding_gates():
+    from netconsole.repositories.v2_persistent_trackside_ap import is_current_optical_abnormal_row
+
+    row = {
+        "model": "WA6521", "association_state": "reported_ip_match",
+        "ap_mac": "aa:bb:cc:dd:ee:ff", "ap_name": "TEST AP",
+        "ap_business_optical_status": "abnormal",
+    }
+    assert is_current_optical_abnormal_row(row)
+    assert not is_current_optical_abnormal_row(row | {"model": "WA6522"})
+    assert not is_current_optical_abnormal_row(row | {"association_state": "ambiguous"})
+    assert not is_current_optical_abnormal_row(row | {"link_status": "DOWN"})
+    assert not is_current_optical_abnormal_row(row | {"ap_mac": None, "ap_name": "—"})
+    assert is_current_optical_abnormal_row(row | {"switch_optical_status": "no_light"})
+    assert not is_current_optical_abnormal_row(row | {
+        "switch_optical_status": "no_light", "ap_mac": None, "ap_name": "—",
+    })
+
+
 def test_conflicting_station_candidate_does_not_fall_back_to_another_switch(inventory):
     site, scope, ap, _, _, _, source, peer, _, _ = inventory
     with closing(site._open("static")) as db:
