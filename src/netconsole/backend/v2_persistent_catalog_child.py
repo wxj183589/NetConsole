@@ -12,6 +12,7 @@ import sqlite3
 from shutil import disk_usage
 from pathlib import Path
 import socket
+import stat
 import sys
 from tempfile import NamedTemporaryFile
 from threading import Thread, Lock
@@ -58,6 +59,7 @@ from netconsole.backend.v2_product_optical_batch import optical_batch_private_co
 from netconsole.backend.v2_product_ac_resource_batch import ac_resource_batch_private_command
 from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore, local_ssh_private_command
 from netconsole.backend.v2_product_runtime_terminal import runtime_terminal_private_command
+from netconsole.core import app_logger
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.backend.v2_product_native_launch import consume_product_native_launch, persist_product_native_launch_closed
 from netconsole.backend.v2_product_launch_rotation import (
@@ -172,6 +174,31 @@ def _mount_fixed_renderer(app, *, bundled_root: Path | None = None) -> None:
         "/network/devices", lambda: FileResponse(index, headers={"Cache-Control": "no-store"}), methods=["GET"],
     )
     app.mount("/assets", StaticFiles(directory=assets, follow_symlink=False), name="persistent-catalog-assets")
+
+
+def _product_log_path(enrollment) -> Path:
+    from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
+
+    with pin_persistent_windows_root(enrollment.root) as root:
+        if (root.canonical_root != enrollment.root
+                or (root.volume_id, root.file_id) != (
+                    enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
+                )):
+            raise PermissionError("Product log root differs from the verified Catalog enrollment")
+        path = root.canonical_root / "runtime" / "logs" / "app.log"
+        if safe_path(path) != path:
+            raise PermissionError("Product log path is not canonical")
+        lock = app_logger.log_lock_path(path)
+        if safe_path(lock) != lock:
+            raise PermissionError("Product log lock path is not canonical")
+        for item in (path, lock):
+            try:
+                info = item.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise PermissionError("Product log path must be a private regular file")
+        return path
 
 
 def _export_command(message, *, destination, site_id, launch_id, capture, output):
@@ -1572,6 +1599,9 @@ def serve_from_parent(
                         _event(output, failed, reason="DATABASE_BUSY")
                         return 1
                 raise
+            if product_approval_provider is not None:
+                product_log_path = _product_log_path(enrollment)
+                held.enter_context(app_logger.use_log_path(lambda: product_log_path))
             export_destination = import_approval = import_preview = None
             config_save_force_owner = _install_config_save_force_owner(app, runtime_admission)
             if (runtime_admission is not None and config_save_force_owner is None
