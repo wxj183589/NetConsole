@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue'
 import { getIntegerHistoryIndex, type HistoryCursor, type HistoryIndexItem, type HistoryKind, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
 import { getCopySyslogHistory, getEnrolledSyslogHistory, type CopySyslogCursor, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
-import { readApConnectionEvents, type ApConnectionCursor, type ApConnectionEvent } from '../../api/v2ApConnectionEvidence'
+import { readApConnectionEvents, readApConnectionRaw, type ApConnectionCursor, type ApConnectionEvent } from '../../api/v2ApConnectionEvidence'
 import { observationPageMarkers, historyObservationKey, syslogObservationKey } from './nativeHistoryPageNavigation'
 import HistoryV2TimeNavigator from '../charts/HistoryV2TimeNavigator.vue'
 import GroundNativeMrHistory from './GroundNativeMrHistory.vue'
@@ -14,6 +14,7 @@ type Kind = HistoryKind | 'SYSLOG'
 type Cursor = HistoryCursor | CopySyslogCursor
 type Target = Omit<HistorySelection, 'kind'>
 type Lane = { rows: HistoryIndexItem[]; logs: MappedSyslogFact[]; next: Cursor | null; loading: boolean; error: boolean; cancelled: boolean; loaded: boolean; page: number; cursors: (Cursor | undefined)[] }
+type ApRawResult = { row: ApConnectionEvent } & ({ status: 'loaded'; text: string; bytes: number } | { status: 'failed' })
 const props = defineProps<{ target: Target; copied: boolean; mrEligible?: boolean; acEligible?: boolean }>()
 const emit = defineEmits<{ detail: [row: HistoryIndexItem, selection: HistorySelection]; clearDetail: [] }>()
 const kinds: Kind[] = ['QUICK_PING', 'HEARTBEAT', 'SYSLOG']
@@ -22,6 +23,8 @@ const empty = (): Lane => ({ rows: [], logs: [], next: null, loading: false, err
 const lanes = reactive<Record<Kind, Lane>>({ QUICK_PING: empty(), HEARTBEAT: empty(), SYSLOG: empty() })
 const controllers = new Map<Kind, AbortController>()
 const apController = shallowRef<AbortController | null>(null)
+const apRawController = shallowRef<AbortController | null>(null)
+const apRaw = shallowRef<ApRawResult | null>(null)
 const apRows = ref<ApConnectionEvent[]>([])
 const apNext = ref<ApConnectionCursor | null>(null)
 const apCursors = ref<(ApConnectionCursor | undefined)[]>([undefined])
@@ -35,7 +38,8 @@ const mrLane=ref<InstanceType<typeof GroundNativeMrHistory>>()
 const peerLane=ref<InstanceType<typeof GroundNativeMrHistory>>()
 const peerMarkers=ref<HistoryV2Event[]>([])
 const peerOpen=ref(false)
-const apMarkers = computed(() => apRows.value.map(row => ({event_id:'AP_CONNECTION:'+row.raw_session_id+':'+row.raw_stream_id+':'+row.sequence,
+const apMarkerKey = (row: ApConnectionEvent) => `AP_CONNECTION:${row.raw_session_id}:${row.raw_stream_id}:${row.sequence}`
+const apMarkers = computed(() => apRows.value.map(row => ({event_id:apMarkerKey(row),
   timestamp:new Date(Number(BigInt(row.received_ns)/1_000_000n)).toISOString(),event_type:row.event_kind ?? row.reported_event_type,
   label:(row.event_kind ?? row.reported_event_type)+' · '+(row.ap_name ?? row.peer_mac ?? row.source_ip),severity:row.evidence_state==='PARSED'?'info' as const:'warning' as const,
   source_id:String(row.source_id),time_semantic:'receive_time' as const})))
@@ -45,6 +49,28 @@ const focusedTime = computed(() => markers.value.find(event => event.event_id ==
 function selectEvent(key: string) {
   if (markers.value.some(event => event.event_id === key)) focused.value = key
 }
+function clearApRaw() {
+  apRawController.value?.abort()
+  apRawController.value = null
+  apRaw.value = null
+}
+async function readApRaw(row: ApConnectionEvent) {
+  if (apLoading.value || apRawController.value || !apRows.value.includes(row)) return
+  selectEvent(apMarkerKey(row))
+  clearApRaw()
+  const controller = new AbortController()
+  const after = apCursors.value[apPage.value]
+  apRawController.value = controller
+  try {
+    const bytes = await readApConnectionRaw({ ...props.target }, row, { after, signal: controller.signal })
+    if (apRawController.value !== controller || controller.signal.aborted) return
+    apRaw.value = { row, status: 'loaded', bytes: bytes.length, text: new TextDecoder().decode(bytes) }
+  } catch {
+    if (apRawController.value === controller && !controller.signal.aborted) apRaw.value = { row, status: 'failed' }
+  } finally {
+    if (apRawController.value === controller) apRawController.value = null
+  }
+}
 function showProbe(kind: HistoryKind, row: HistoryIndexItem) {
   const lane = lanes[kind]
   if (lane.loading || !lane.rows.includes(row)) return
@@ -52,6 +78,7 @@ function showProbe(kind: HistoryKind, row: HistoryIndexItem) {
   emit('detail', row, { ...props.target, kind })
 }
 function stop() {
+  clearApRaw()
   mrLane.value?.stop(); peerLane.value?.stop()
   apController.value?.abort(); apController.value=null; apLoading.value=false
   for (const [kind, controller] of controllers) {
@@ -66,6 +93,7 @@ function clear() {
   focused.value = null
 }
 async function loadAp(page=0, after?:ApConnectionCursor) {
+  clearApRaw()
   apController.value?.abort()
   const controller=new AbortController(); apController.value=controller; apLoading.value=true; apError.value=false
   try {
@@ -107,8 +135,9 @@ async function load(kind: Kind, page = 0, after?: Cursor) {
 }
 function start() { clear(); mrLane.value?.restart(); for (const kind of kinds) void load(kind); if((props.mrEligible||props.acEligible)&&!props.copied)void loadAp() }
 watch(() => [props.target.siteId, props.target.launchId, props.target.deviceId, props.target.addressId, props.target.role, props.target.from, props.target.before, props.copied], start, { immediate: true, flush: 'sync' })
+watch(focused, clearApRaw, { flush: 'sync' })
 onBeforeUnmount(stop)
-const loading = computed(() => kinds.some(kind => lanes[kind].loading) || apLoading.value || !!mrLane.value?.loading || !!peerLane.value?.loading)
+const loading = computed(() => kinds.some(kind => lanes[kind].loading) || apLoading.value || !!apRawController.value || !!mrLane.value?.loading || !!peerLane.value?.loading)
 const time = (stamp: string) => formatBusinessDateTime(stamp) + '.' + String(new Date(stamp).getUTCMilliseconds()).padStart(3,'0')
 function apTime(ns:string) { const received=BigInt(ns); return time(new Date(Number(received/1_000_000n)).toISOString())+String(received%1_000_000n).padStart(6,'0') }
 function logTime(ns: string) { const n=BigInt(ns); return time(new Date(Number(n/1_000_000n)).toISOString()) + String(n%1_000_000n).padStart(6,'0') }
@@ -127,9 +156,18 @@ function logTime(ns: string) { const n=BigInt(ns); return time(new Date(Number(n
       <p v-if="apLoaded && !apRows.length">该页没有已提交并核验的 AP 接入事件。</p>
       <p v-if="!apLoaded && !apLoading && !apError">尚未读取或已停止。</p>
       <ul>
-        <li v-for="row in apRows" :key="row.raw_session_id+':'+row.raw_stream_id+':'+row.sequence" :class="{focused:focused==='AP_CONNECTION:'+row.raw_session_id+':'+row.raw_stream_id+':'+row.sequence}">
+        <li v-for="row in apRows" :key="apMarkerKey(row)" :class="{focused:focused===apMarkerKey(row)}">
           {{apTime(row.received_ns)}} · {{row.event_kind ?? row.reported_event_type}} · {{row.ap_name ?? row.peer_mac ?? row.source_ip}} · {{row.evidence_state}}
           <span>Raw {{row.raw_session_id}} / {{row.raw_stream_id}} / {{row.sequence}}</span>
+          <el-button link :disabled="apLoading || !!apRawController" data-testid="combined-ap-raw-read" @click="readApRaw(row)">读取原始报文</el-button>
+          <span v-if="apRawController && focused === apMarkerKey(row)" role="status">正在核证原始报文</span>
+          <template v-if="apRaw?.row === row">
+            <template v-if="apRaw.status === 'loaded'">
+              <span data-testid="combined-ap-raw-bytes">已核证 {{apRaw.bytes}} 字节 · UTF-8 预览</span>
+              <pre class="ap-raw-preview" data-testid="combined-ap-raw-preview">{{apRaw.text}}</pre>
+            </template>
+            <span v-else role="alert" data-testid="combined-ap-raw-error">未能核证所选 AP 原始报文。</span>
+          </template>
         </li>
       </ul>
       <el-button :disabled="apLoading || apPage===0" @click="loadAp(apPage-1,apCursors[apPage-1])">上一页</el-button>
@@ -165,5 +203,6 @@ function logTime(ns: string) { const n=BigInt(ns); return time(new Date(Number(n
   </section>
 </template>
 <style scoped>
+.ap-raw-preview { white-space: pre-wrap; overflow-wrap: anywhere; }
 .combined,.lane{border:1px solid var(--el-border-color-light);padding:12px;border-radius:8px}.combined{display:grid;gap:12px}.lane ul{max-height:270px;overflow:auto;margin:0 0 8px;padding-left:20px;overflow-wrap:anywhere}.lane li{padding:4px}.focused{background:var(--el-color-primary-light-9)}.combined p{margin:0;font-size:13px;color:var(--el-text-color-secondary)}
 </style>
