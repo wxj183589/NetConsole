@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { getAcFitApHistoryEventPage, type AcFitApHistoryEvent, type AcFitApHistoryEventPage } from '../../api/v2AcFitApHistoryEvents'
+import {
+  getAcFitApHistoryEventPage, type AcFitApHistoryEvent, type AcFitApHistoryEventPage, type AcFitApHistoryRawPair,
+} from '../../api/v2AcFitApHistoryEvents'
 import { connectionHistoryMac, getAcFitApConnectionHistoryPage, type AcFitApConnectionObservation } from '../../api/v2AcFitApConnectionHistory'
 import { getV2PersistedTaskRawEvidence } from '../../api/v2CollectionHistory'
 
@@ -17,6 +19,7 @@ const loading = ref(false)
 const error = ref('')
 const page = ref<AcFitApHistoryEventPage>()
 const pages = ref<AcFitApHistoryEventPage[]>([])
+const capwapUpdates = computed(() => pages.value.flatMap(item => item.capwap_establishment_updates ?? []))
 const rawPreview = ref<{ snapshot: string; taskId: string; sessionId: string; text: string | null; truncated: boolean }>()
 const connectionObservation = ref<AcFitApConnectionObservation['record']>()
 const rawLoading = ref(false)
@@ -86,7 +89,7 @@ function clearRaw() {
   rawLoading.value = false
 }
 
-async function openRaw(event: AcFitApHistoryEvent, previous: boolean) {
+async function openRaw(event: AcFitApHistoryRawPair, previous: boolean) {
   const session = previous ? event.previous_session_id : event.session_id
   if (session === undefined) return
   clearRaw()
@@ -180,8 +183,8 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <el-button data-testid="ac-fit-ap-history-events-open" @click="open">查询 AC 快照状态变化</el-button>
-  <el-dialog v-model="visible" title="AC/FIT-AP 状态变化" width="min(960px, 92vw)">
+  <el-button data-testid="ac-fit-ap-history-events-open" @click="open">查询 AC/FIT-AP 历史</el-button>
+  <el-dialog v-model="visible" title="AC/FIT-AP 历史" width="min(960px, 92vw)">
     <div v-loading="loading" data-testid="ac-fit-ap-history-events">
       <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
       <p class="coverage-note">仅使用完整已提交快照和 Raw 回执生成 APID 明确的状态变化。AP 缺席不会生成离线事件；来源或 generation 改变时会列为无法确认。</p>
@@ -204,6 +207,20 @@ onBeforeUnmount(() => {
             link type="primary" data-testid="ac-fit-ap-history-connection-record" :disabled="rawLoading"
             @click="openConnectionRecord(event)">查看当次连接记录</el-button>
         </p>
+      </section>
+      <section v-if="capwapUpdates.length" class="event-evidence" data-testid="ac-fit-ap-capwap-time-updates">
+        <h4>最近接入时刻更新</h4>
+        <p v-for="update in capwapUpdates" :key="`${update.task_id}:${update.apid}`">
+          {{ update.ap_name }} · APID {{ update.apid }} · {{ update.role === 'PRIMARY' ? '主用' : '备用' }} {{ update.address }}
+          <br>设备记录时间 {{ update.previous_device_time }} → {{ update.device_time }}
+          <br>采集时间 {{ timeLabel(update.previous_observed_at_ns) }} → {{ timeLabel(update.observed_at_ns) }}
+          <el-button link type="primary" data-testid="ac-fit-ap-capwap-previous-raw" :disabled="rawLoading"
+            @click="openRaw(update, true)">前一快照回显</el-button>
+          <el-button link type="primary" data-testid="ac-fit-ap-capwap-current-raw" :disabled="rawLoading"
+            @click="openRaw(update, false)">当前快照回显</el-button>
+        </p>
+      </section>
+      <section v-if="rawLoading || rawError || connectionObservation || rawPreview" class="event-evidence">
         <p v-if="rawLoading" role="status">正在核验连接记录证据…</p>
         <el-alert v-if="rawError" :title="rawError" type="error" :closable="false" show-icon />
         <div v-if="connectionObservation" data-testid="ac-fit-ap-history-connection-observation">

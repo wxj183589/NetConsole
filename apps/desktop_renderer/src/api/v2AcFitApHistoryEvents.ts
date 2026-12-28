@@ -32,6 +32,28 @@ export interface AcFitApHistoryEvent {
   raw_receipt_sha256: string
 }
 
+export type AcFitApHistoryRawPair = Pick<AcFitApHistoryEvent,
+  'previous_task_id' | 'task_id' | 'previous_session_id' | 'session_id'
+  | 'previous_raw_sha256' | 'raw_sha256' | 'previous_raw_receipt_sha256' | 'raw_receipt_sha256'>
+
+export interface AcFitApCapwapEstablishmentUpdate extends Required<AcFitApHistoryRawPair> {
+  ac_id: IntegerWireId
+  address_id: IntegerWireId
+  source_id: IntegerWireId
+  generation_id: IntegerWireId
+  role: 'PRIMARY' | 'BACKUP'
+  address: string
+  apid: IntegerWireId
+  ap_mac: string
+  ap_name: string
+  device_time_source: 'AC_CONNECTION_RECORD'
+  observed_at_source: 'AC_RESOURCE_CAPTURE'
+  previous_device_time: string
+  device_time: string
+  previous_observed_at_ns: string
+  observed_at_ns: string
+}
+
 export interface AcFitApHistoryEventPage {
   model: 'netconsole-v2-ac-fit-ap-history-events'
   schema_version: 1
@@ -45,6 +67,7 @@ export interface AcFitApHistoryEventPage {
   projection: 'EXPLICIT_APID_STATE_CHANGES_ONLY_ABSENCE_IS_NOT_OFFLINE'
   scanned_snapshots: number
   events: AcFitApHistoryEvent[]
+  capwap_establishment_updates?: AcFitApCapwapEstablishmentUpdate[]
   unresolved: { task_id: IntegerWireId; apid?: IntegerWireId; reason: string; row_number?: number }[]
   has_more: boolean
   next_cursor: { observed_at_ns: string; task_id: IntegerWireId } | null
@@ -53,6 +76,8 @@ export interface AcFitApHistoryEventPage {
 const path = '/api/v2/integer/catalog/ac-fit-ap-resources/history-events'
 const id = (value: unknown): boolean => integerQuickPingIdText(value) !== null
 const digest = (value: unknown): boolean => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
+const observationNs = /^(0|[1-9][0-9]{0,18})$/
+const deviceClock = /^(\d{2}-\d{2})\s+((?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)$/
 
 function ns(value: number | string): string {
   if (typeof value === 'number') {
@@ -81,10 +106,34 @@ function validEvent(event: AcFitApHistoryEvent, target: AcFitApHistoryEventTarge
     && ['online', 'offline'].includes(event.previous_state) && ['online', 'offline'].includes(event.state)
     && event.previous_state !== event.state
     && event.event_kind === (event.state === 'online' ? 'AP_ONLINE' : 'AP_OFFLINE')
-    && /^(0|[1-9][0-9]{0,18})$/.test(event.observed_at_ns)
+    && observationNs.test(event.observed_at_ns)
     && BigInt(event.observed_at_ns) >= from && BigInt(event.observed_at_ns) < before
     && digest(event.previous_raw_sha256) && digest(event.raw_sha256)
     && digest(event.previous_raw_receipt_sha256) && digest(event.raw_receipt_sha256)
+}
+
+function validCapwapUpdate(
+  update: AcFitApCapwapEstablishmentUpdate, target: AcFitApHistoryEventTarget, from: bigint, before: bigint,
+): boolean {
+  if (!update || typeof update.device_time !== 'string' || typeof update.previous_device_time !== 'string') return false
+  const priorClock = deviceClock.exec(update.previous_device_time)
+  const clock = deviceClock.exec(update.device_time)
+  return priorClock !== null && clock !== null && priorClock[1] === clock[1] && priorClock[2]! < clock[2]!
+    && update.device_time_source === 'AC_CONNECTION_RECORD' && update.observed_at_source === 'AC_RESOURCE_CAPTURE'
+    && integerQuickPingIdText(update.ac_id) === String(target.acId)
+    && integerQuickPingIdText(update.address_id) === String(target.addressId)
+    && [update.source_id, update.generation_id, update.apid, update.previous_task_id, update.task_id,
+      update.previous_session_id, update.session_id].every(id)
+    && String(update.previous_task_id) !== String(update.task_id)
+    && (update.role === 'PRIMARY' || update.role === 'BACKUP') && typeof update.address === 'string'
+    && update.address.length > 0 && update.address.length <= 253 && !update.address.includes('%')
+    && typeof update.ap_mac === 'string' && /^[a-f0-9]{12}$/.test(update.ap_mac) && update.ap_mac !== '000000000000'
+    && typeof update.ap_name === 'string' && update.ap_name.length > 0
+    && typeof update.previous_observed_at_ns === 'string' && observationNs.test(update.previous_observed_at_ns)
+    && typeof update.observed_at_ns === 'string' && observationNs.test(update.observed_at_ns)
+    && BigInt(update.previous_observed_at_ns) < BigInt(update.observed_at_ns)
+    && BigInt(update.observed_at_ns) >= from && BigInt(update.observed_at_ns) < before
+    && [update.previous_raw_sha256, update.raw_sha256, update.previous_raw_receipt_sha256, update.raw_receipt_sha256].every(digest)
 }
 
 export async function getAcFitApHistoryEventPage(
@@ -119,6 +168,10 @@ export async function getAcFitApHistoryEventPage(
     throw new Error('AC FIT-AP 历史事件页范围无效')
   }
   if (page.events.some(event => !validEvent(event, target, from, before))) throw new Error('AC FIT-AP 历史事件证据无效')
+  if (page.capwap_establishment_updates !== undefined && (!Array.isArray(page.capwap_establishment_updates)
+    || page.capwap_establishment_updates.some(update => !validCapwapUpdate(update, target, from, before)))) {
+    throw new Error('AC FIT-AP 最近接入时刻证据无效')
+  }
   if (page.unresolved.some(item => !item || !id(item.task_id) || typeof item.reason !== 'string' || !item.reason
     || item.apid !== undefined && !id(item.apid) || item.row_number !== undefined && (!Number.isSafeInteger(item.row_number) || item.row_number < 0))) {
     throw new Error('AC FIT-AP 历史未确认记录无效')
