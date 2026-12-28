@@ -3534,8 +3534,25 @@ def _resume_unfinished_quick_ping_return(site, host, package_id, fact, payload, 
             raise ValueError("unfinished Quick Ping has no unique exact admission")
         request=QuickPingAdmission(site.site_id,row[0][0],source_id,generation_id,target,address_id,fact["role"])
         admitted=AdmittedQuickPing(site.site_id,request.admission_id,task,session)
-        if (_exact_task_state(db,request,admitted)!="ADMITTED" or db.execute(
-                "SELECT 1 FROM collection_admissions WHERE task_id=? OR session_id=? LIMIT 1",(task,session)).fetchone() is not None):
+        collection_rows = db.execute(
+            "SELECT session_id,operation,source_id,generation_id,device_id,address_id,role,"
+            "started_at_ns,completed_at_ns,outcome,fact_count,raw_receipt_sha256,"
+            "raw_file_id,receipt_file_id,raw_locator,error_code "
+            "FROM collection_admissions WHERE task_id=? OR session_id=? LIMIT 2",
+            (task, session),
+        ).fetchall()
+        expected_collection_scope = (
+            session, "QUICK_PING", source_id, generation_id, target, address_id, fact["role"],
+        )
+        collection_scope_matches = (
+            not collection_rows
+            or (
+                len(collection_rows) == 1
+                and collection_rows[0][:7] == expected_collection_scope
+                and all(value is None for value in collection_rows[0][7:])
+            )
+        )
+        if _exact_task_state(db, request, admitted) != "ADMITTED" or not collection_scope_matches:
             raise ValueError("unfinished Quick Ping admission is not the exact unclaimed peer task")
     if read_collection_history_task(host,task) is not None:
         raise ValueError("unfinished Quick Ping has conflicting generic History")

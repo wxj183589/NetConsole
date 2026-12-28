@@ -1024,6 +1024,13 @@ def test_quick_ping_checkpoint_recovers_exact_admission_after_checkpoint_gap(mon
     with closing(host._open("tasks")) as db:
         assert db.execute("SELECT count(*) FROM quick_ping_admissions").fetchone() == (1,)
         assert db.execute("SELECT count(*) FROM tasks").fetchone() == (1,)
+        collection = db.execute(
+            "SELECT c.operation,c.source_id,c.generation_id,c.device_id,c.address_id,c.role,"
+            "a.device_id,a.address_id,a.role,c.started_at_ns FROM collection_admissions c "
+            "JOIN quick_ping_admissions a USING(session_id) WHERE c.task_id=(SELECT task_id FROM tasks)",
+        ).fetchone()
+        assert collection[:3] == ("QUICK_PING", peer, generation)
+        assert collection[3:6] == collection[6:9] and collection[9] is None
 
     monkeypatch.setattr(transfer._ImportCheckpoint, "update", real_update)
     restarted = foundation.PersistentIntegerSite(host_root, enrollment.site_id)
