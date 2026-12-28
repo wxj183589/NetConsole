@@ -1,6 +1,7 @@
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from hashlib import sha256
+import json
 from threading import Event
 
 import pytest
@@ -14,6 +15,7 @@ from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import (
 from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
 from netconsole.backend.v2_persistent_fit_ap_resources import install_persistent_fit_ap_resources_route
 from netconsole.backend.v2_product_tasks_history import install_closed_task_summaries
+from netconsole.parsers.h3c.ac import wlan_ap_connection_record_parser as connection_parser
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import (
     admit_collection_task, finish_collection_task, transition_collection_task,
@@ -39,15 +41,40 @@ from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
     pytest.param({"device_time": None}, False, id="record-command-not-captured"),
     pytest.param({"duplicate": True}, False, id="ambiguous-record-rows"),
     pytest.param({"record_state": "Join"}, False, id="run-not-confirmed"),
+    pytest.param({"replay": (datetime(2026, 7, 2, 8, tzinfo=UTC), 0, 8, "01-01 00:00",
+                              "2026-01-01 00:00:02", "2027-01-01 00:00:02")}, True, id="host-zone-changes-year"),
+    pytest.param({"replay": (datetime(2026, 1, 1, 0, 30, tzinfo=UTC), -8, 0, "02-29 00:00",
+                              "2024-02-29 00:00:02", None)}, True, id="host-zone-changes-leap-day-resolution"),
 ])
-def test_capwap_establishment_time_updates_keep_exact_snapshot_proof(enrolled_fit_ap, later, expected_update):  # noqa: F811
+def test_capwap_establishment_time_updates_keep_exact_snapshot_proof(  # noqa: F811
+    enrolled_fit_ap, later, expected_update, monkeypatch,
+):
     site, approval, *_ = enrolled_fit_ap
     ac_id = approval.request.ac_id
     source_id = approval.request.target.source_id
     generation_id = approval.request.target.generation_id
     address_id = site.register_management_address(ac_id, "PRIMARY", "192.0.2.13")
     view = _ReadOnlySite(site.directory, site.site_id, Event())
-    base_ns = int(datetime(2026, 12, 28, 7, tzinfo=UTC).timestamp()) * 1_000_000_000
+    current = dict(later)
+    replay = current.pop("replay", None)
+    captured_at = datetime(2026, 12, 28, 7, tzinfo=UTC)
+    clock_prefix = "12-28 15:00"
+
+    def simulate_host_zone(offset):
+        def local_reference(value):
+            parsed = datetime.fromisoformat(value) if isinstance(value, str) else value
+            if parsed.tzinfo is None:
+                return parsed
+            return parsed.astimezone(timezone(timedelta(hours=offset))).replace(tzinfo=None)
+
+        monkeypatch.setattr(connection_parser, "_coerce_datetime", local_reference)
+
+    if replay is not None:
+        captured_at, capture_offset, replay_offset, clock_prefix, captured_guess, replayed_guess = replay
+        simulate_host_zone(capture_offset)
+    base_ns = int(captured_at.timestamp()) * 1_000_000_000
+    previous_device_time = f"{clock_prefix}:01"
+    current_device_time = f"{clock_prefix}:02"
 
     def publish(index, *, device_time="12-28 15:00:02", mac="0011-2233-4455", serial="SN-01",
                 role="PRIMARY", endpoint="192.0.2.13", duplicate=False, record_state="Run"):
@@ -99,12 +126,18 @@ def test_capwap_establishment_time_updates_keep_exact_snapshot_proof(enrolled_fi
             "raw_sha256": sha256(raw).hexdigest(), "raw_receipt_sha256": sha256(receipt).hexdigest(),
         }
 
-    current = dict(later)
     shared_mac = current.pop("shared_mac", "0011-2233-4455")
     current.setdefault("mac", shared_mac)
-    prior_raw, prior_proof = publish(1, device_time="12-28 15:00:01", mac=shared_mac)
+    current.setdefault("device_time", current_device_time)
+    prior_raw, prior_proof = publish(1, device_time=previous_device_time, mac=shared_mac)
     current_raw, current_proof = publish(2, **current)
     publish(3, **current)
+    if replay is not None:
+        current_stamp = int(current_proof["observed_at_ns"])
+        outputs = json.loads(current_raw)
+        assert _resource_rows(outputs, ac_id, current_stamp)[0].get("resolved_time") == captured_guess
+        simulate_host_zone(replay_offset)
+        assert _resource_rows(outputs, ac_id, current_stamp)[0].get("resolved_time") == replayed_guess
     app = FastAPI()
     token, launch = "e" * 32, "f" * 32
     app.add_middleware(DesktopSessionMiddleware, token=token)
@@ -137,7 +170,7 @@ def test_capwap_establishment_time_updates_keep_exact_snapshot_proof(enrolled_fi
             "source_id": source_id, "generation_id": generation_id,
             "apid": 7, "ap_name": "AP-01", "ap_mac": shared_mac.replace("-", ""),
             "device_time_source": "AC_CONNECTION_RECORD", "observed_at_source": "AC_RESOURCE_CAPTURE",
-            "previous_device_time": "12-28 15:00:01", "device_time": "12-28 15:00:02",
+            "previous_device_time": previous_device_time, "device_time": current_device_time,
             **{f"previous_{key}": value for key, value in prior_proof.items()}, **current_proof,
         }
         for prefix, original in (("previous_", prior_raw), ("", current_raw)):
@@ -147,3 +180,35 @@ def test_capwap_establishment_time_updates_keep_exact_snapshot_proof(enrolled_fi
             }, headers=headers)
             assert result.status_code == 200 and result.content == original
             assert result.headers["x-netconsole-raw-payload-sha256"] == update[prefix + "raw_sha256"]
+
+        if replay is not None:
+            window = scope | {"ac_id": str(ac_id), "address_id": str(address_id),
+                              "from_ns": str(current_stamp), "before_ns": str(current_stamp + 1)}
+            connection_path = path.replace("history-events", "connection-history")
+            connection_query = window | {"role": "PRIMARY", "address": "192.0.2.13", "ap_mac": "001122334455"}
+            result = client.get(connection_path, params=connection_query, headers=headers)
+            assert result.status_code == 200, result.text
+            observation, = result.json()["observations"]
+            assert observation["record"]["device_time"] == current_device_time
+            assert observation["raw_receipt_sha256"] == current_proof["raw_receipt_sha256"]
+
+            statement = "UPDATE fit_ap_resource_facts SET resources_json=? WHERE task_id=?"
+            task = current_proof["task_id"]
+            with closing(site._open("history")) as db:
+                stored, = db.execute("SELECT resources_json FROM fit_ap_resource_facts WHERE task_id=?", (task,)).fetchone()
+            for field, invalid in (("resolved_time", f"2000-{current_device_time}"),
+                                   ("resolved_time", f"{captured_guess[:5]}{clock_prefix}:09"),
+                                   ("raw_time", f"{clock_prefix}:09"),
+                                   ("connection_time", f"{clock_prefix}:09"),
+                                   ("ap_mac", "0011-2233-4466")):
+                altered = json.loads(stored)
+                altered[0][field] = invalid
+                with closing(site._open("history", writable=True)) as db, db:
+                    db.execute(statement, (json.dumps(altered, sort_keys=True, separators=(",", ":")), task))
+                assert client.get(path, params=window, headers=headers).status_code == 503
+                rejected = client.get(connection_path, params=connection_query, headers=headers)
+                assert rejected.json()["observations"][0]["reason"] == "RAW_EVIDENCE_UNAVAILABLE"
+            with closing(site._open("history", writable=True)) as db, db:
+                db.execute(statement, (stored, task))
+
+            assert client.get(path, params=window, headers=headers).status_code == 200

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from contextlib import closing, nullcontext
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 import json
 import re
 import sqlite3
 from threading import Event
 
 from netconsole.core.v2_integer_identity import require_id
+from netconsole.parsers.h3c.ac.wlan_ap_connection_record_parser import resolve_connection_record_time
 from netconsole.repositories.v2_integer_foundation import (
     _FIT_AP_RESOURCE_CURRENT_DDL, _FIT_AP_RESOURCE_FACTS_DDL, _SCHEMA_VERSION, _verify_collection_schema,
     _verify_exact_table,
@@ -248,35 +249,50 @@ def read_fit_ap_resource_current(site, *, ac_id: int, address_id: int) -> dict:
     }
 
 
-def _same_resource_projection_except_processing_time(stored_json: str, expected_json: str) -> bool:
-    """Old V2 Facts retain parser processing-time metadata, not Raw evidence.
-
-    Do not alter it or reinterpret it as a device timestamp. Only that known
-    wall-clock field can differ on an independently verified Raw reparse;
-    every other business field, row order, identity and digest stays exact.
-    """
+def _same_resource_projection_except_host_clock(stored_json: str, expected_json: str, observed_at_ns: int) -> bool:
+    """Reconcile host-dependent parser metadata against the same original Raw."""
     try:
-        if len(stored_json.encode("utf-8"))>_MAX_RESOURCES_BYTES:return False
-        stored=json.loads(stored_json);expected=json.loads(expected_json)
-        if _resources_json(stored)!=stored_json or len(stored)!=len(expected):return False
-        for old,new in zip(stored,expected,strict=True):
-            if _resources_json([old])==_resources_json([new]):continue
-            if "updated_at" not in old or "updated_at" not in new:return False
-            for value in (old["updated_at"],new["updated_at"]):
-                if (type(value) is not str or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00",value)
-                        or datetime.fromisoformat(value).isoformat(timespec="seconds")!=value):
+        if len(stored_json.encode("utf-8")) > _MAX_RESOURCES_BYTES:
+            return False
+        stored, expected = json.loads(stored_json), json.loads(expected_json)
+        if _resources_json(stored) != stored_json or len(stored) != len(expected):
+            return False
+        observed = datetime.fromtimestamp(observed_at_ns // 1_000_000_000, UTC).replace(tzinfo=None)
+        # The native receipt retains UTC, without the host time zone. The old
+        # nearest-year resolver can switch at most once across all valid UTC
+        # offsets. For Feb 29 the switch may be between a leap year and no value.
+        max_offset = timedelta(days=1) - datetime.resolution
+        references = (observed - max_offset, observed + max_offset)
+        for old, new in zip(stored, expected, strict=True):
+            if _resources_json([old]) == _resources_json([new]):
+                continue
+            for entry in (old, new):
+                value = entry.get("updated_at")
+                if (type(value) is not str or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00", value)
+                        or datetime.fromisoformat(value).isoformat(timespec="seconds") != value):
                     return False
-            if _resources_json([{key:value for key,value in old.items() if key!="updated_at"}])!=_resources_json([
-                {key:value for key,value in new.items() if key!="updated_at"}]):
+                del entry["updated_at"]
+            if old.get("resolved_time") != new.get("resolved_time"):
+                raw_time = new.get("raw_time")
+                if type(raw_time) is not str or new.get("connection_time") != raw_time:
+                    return False
+                allowed = {resolve_connection_record_time(raw_time, reference) for reference in references}
+                for entry in (old, new):
+                    if "resolved_time" in entry and type(entry["resolved_time"]) is not str:
+                        return False
+                    if entry.pop("resolved_time", None) not in allowed:
+                        return False
+            if _resources_json([old]) != _resources_json([new]):
                 return False
         return True
-    except (TypeError,ValueError,AttributeError):return False
+    except (TypeError, ValueError, AttributeError):
+        return False
 
 
 def verify_fit_ap_resource_fact(
     site, *, task_id: int, session_id: int, ac_id: int, address_id: int,
     source_id: int, generation_id: int, observed_at_ns: int, evidence: str, resources: list[dict],
-    allow_prior_processing_time: bool = False,
+    allow_prior_host_clock: bool = False,
 ) -> int:
     """Verify the immutable exact History fact, never rely on newer Current."""
     if not site.active():
@@ -292,8 +308,8 @@ def verify_fit_ap_resource_fact(
                       observed_at_ns,evidence,resources_json FROM fit_ap_resource_facts WHERE task_id=?""",
             (task_id,),
         ).fetchone()
-    compatible=(row!=expected and allow_prior_processing_time and row is not None and row[:-1]==expected[:-1]
-                and _same_resource_projection_except_processing_time(row[-1],expected[-1]))
+    compatible=(row!=expected and allow_prior_host_clock and row is not None and row[:-1]==expected[:-1]
+                and _same_resource_projection_except_host_clock(row[-1],expected[-1],observed_at_ns))
     if not site.active() or row!=expected and not compatible:
         raise ValueError("FIT-AP resource committed Fact differs from exact Raw projection")
     return len(resources)
