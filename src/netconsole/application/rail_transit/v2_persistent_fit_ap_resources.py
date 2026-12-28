@@ -212,9 +212,18 @@ def capture_native_ac_fit_ap_resources(
         for command in AC_RESOURCE_CAPTURE_COMMANDS:
             if stop.is_set():
                 raise InterruptedError("AC resource capture cancelled")
-            output = session.send_command_timing(
-                command, read_timeout=30, last_read=2, strip_prompt=False, strip_command=False,
-            )
+            try:
+                output = session.send_command_timing(
+                    command, read_timeout=30, last_read=2, strip_prompt=False, strip_command=False,
+                )
+            except Exception:
+                # connection-record is an optional enhancement. Preserve the
+                # exact required-command Raw prefix and stop this session
+                # instead of sending the remaining optional command after a
+                # transport failure. Required-command failures still abort.
+                if command == CONNECTION_RECORD_COMMAND and payload:
+                    break
+                raise
             if (type(output) is not str or len(output.encode("utf-8")) > _MAX_RAW_BYTES
                 or (command not in {UNAUTHENTICATED_AP_COMMAND, CONNECTION_RECORD_COMMAND} and not output)):
                 raise ValueError("AC resource response is not bounded decoded text")
