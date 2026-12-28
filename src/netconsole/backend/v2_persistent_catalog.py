@@ -1197,31 +1197,6 @@ def open_v2_persistent_catalog(
         install_persistent_switch_ports_route(app, site, launch_id, owner=switch_port_owner, scheduler=collection_scheduler,
                                               runtime_owner=runtime_switch_ports, runtime=runtime_admission,
                                               child_service=switch_collection_service if runtime_switch_ports is not None else None)
-        if (runtime_admission is not None and switch_collection_service is not None
-                and all(owner is not None for owner in (
-                    runtime_optical, runtime_ac_resources, runtime_switch_lldp, runtime_switch_ports,
-                ))):
-            from netconsole.backend.v2_catalog_ac_fit_ap_parent_child_adapter import CatalogAcFitApParentChildAdapter
-            from netconsole.backend.v2_catalog_switch_parent_child_adapter import CatalogSwitchParentChildAdapter
-            from netconsole.backend.v2_product_trackside_optical_parent import TracksideOpticalChildKind
-            from netconsole.backend.v2_product_trackside_optical_parent_route import install_persistent_trackside_optical_parent_route
-
-            install_persistent_trackside_optical_parent_route(
-                app, site, launch_id, runtime=runtime_admission, adapters={
-                    TracksideOpticalChildKind.AC_RESOURCES: CatalogAcFitApParentChildAdapter(
-                        runtime_ac_resources, "AC_RESOURCES",
-                    ),
-                    TracksideOpticalChildKind.FIT_AP_OPTICAL: CatalogAcFitApParentChildAdapter(
-                        runtime_optical, "FIT_AP_OPTICAL",
-                    ),
-                    TracksideOpticalChildKind.SWITCH_PORT_INVENTORY: CatalogSwitchParentChildAdapter(
-                        switch_collection_service,
-                    ),
-                    TracksideOpticalChildKind.SWITCH_LLDP: CatalogSwitchParentChildAdapter(
-                        switch_collection_service,
-                    ),
-                },
-            )
         install_persistent_mr_mesh_collect_route(app, site, launch_id, owner=mr_mesh_owner, scheduler=collection_scheduler, runtime_owner=runtime_mr)
         install_persistent_mr_switch_history_collect_route(app, site, launch_id, scheduler=collection_scheduler, runtime_owner=runtime_mr_switch)
         from netconsole.backend.v2_persistent_mr_mesh_link import install_persistent_mr_channel_busy_collect_route
@@ -3025,6 +3000,34 @@ def open_v2_persistent_catalog(
                     and "POST" in route.methods)
             ]
 
+        # Register the nested collector router after pruning direct Catalog write routes.
+        trackside_parent_drained = None
+        if (runtime_admission is not None and switch_collection_service is not None
+                and all(owner is not None for owner in (
+                    runtime_optical, runtime_ac_resources, runtime_switch_lldp, runtime_switch_ports,
+                ))):
+            from netconsole.backend.v2_catalog_ac_fit_ap_parent_child_adapter import CatalogAcFitApParentChildAdapter
+            from netconsole.backend.v2_catalog_switch_parent_child_adapter import CatalogSwitchParentChildAdapter
+            from netconsole.backend.v2_product_trackside_optical_parent import TracksideOpticalChildKind
+            from netconsole.backend.v2_product_trackside_optical_parent_route import install_persistent_trackside_optical_parent_route
+
+            trackside_parent_drained = install_persistent_trackside_optical_parent_route(
+                app, site, launch_id, runtime=runtime_admission, launch_stopping=quick_ping_stopping.is_set, adapters={
+                    TracksideOpticalChildKind.AC_RESOURCES: CatalogAcFitApParentChildAdapter(
+                        runtime_ac_resources, "AC_RESOURCES",
+                    ),
+                    TracksideOpticalChildKind.FIT_AP_OPTICAL: CatalogAcFitApParentChildAdapter(
+                        runtime_optical, "FIT_AP_OPTICAL",
+                    ),
+                    TracksideOpticalChildKind.SWITCH_PORT_INVENTORY: CatalogSwitchParentChildAdapter(
+                        switch_collection_service,
+                    ),
+                    TracksideOpticalChildKind.SWITCH_LLDP: CatalogSwitchParentChildAdapter(
+                        switch_collection_service,
+                    ),
+                },
+            )
+
         _install_catalog_device_reads(app, scope, binding)
         if runtime_admission is not None:
             from netconsole.backend.v2_product_ac_web import install_ac_web_target
@@ -3185,6 +3188,9 @@ def open_v2_persistent_catalog(
                 return "pending"
             if aggregate_start_lock.locked():
                 shutdown_error = "unattended aggregate request exit remains unconfirmed"
+                return "pending"
+            if trackside_parent_drained is not None and not drain_confirmed(trackside_parent_drained):
+                shutdown_error = "trackside optical parent work exit remains unconfirmed"
                 return "pending"
             if runtime_plan_write.locked():
                 shutdown_error = "saved plan native Static write remains unconfirmed"
