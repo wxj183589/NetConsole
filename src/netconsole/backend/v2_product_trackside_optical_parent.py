@@ -446,6 +446,12 @@ class TracksideOpticalParentService:
             )
         elif drained and result.outcome in {"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED"}:
             current = self._repository.read_parent_journal(site, parent_task_id)
+            if child.state == "DRAIN_UNCONFIRMED" and result.outcome == "FAILED":
+                self._repository.resolve_child_drain(
+                    site, parent_task_id, child.child_ref, attempt.number,
+                    expected_revision=current.revision,
+                )
+                return
             self._repository.finish_child_attempt(
                 site, parent_task_id, child.child_ref, attempt.number,
                 expected_revision=current.revision, outcome=result.outcome,

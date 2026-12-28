@@ -45,7 +45,7 @@ def route_runtime(tmp_path, monkeypatch):
     return site, Runtime()
 
 
-def _client(site, runtime, monkeypatch):
+def _client(site, runtime, monkeypatch, *, adapters=None):
     app = FastAPI()
 
     @app.middleware("http")
@@ -59,7 +59,7 @@ def _client(site, runtime, monkeypatch):
         return parent, ()
 
     monkeypatch.setattr(route.TracksideOpticalParentService, "start_pending", no_dispatch)
-    install_persistent_trackside_optical_parent_route(app, site, "a" * 32, runtime=runtime, adapters={})
+    install_persistent_trackside_optical_parent_route(app, site, "a" * 32, runtime=runtime, adapters=adapters or {})
     return TestClient(app)
 
 
@@ -169,6 +169,85 @@ def test_real_http_start_current_status_stop_and_idempotent_replay(route_runtime
     assert stopped.status_code == 200 and stopped.json()["status"] == "cancelled"
     assert stopped.json()["items"][0]["state"] == "cancelled"
     assert client.get(f"{base}/current?{scope}").json()["status"] == "idle"
+
+
+@pytest.mark.parametrize("reconcile", ["stop", "startup"])
+def test_parent_reconciles_exact_child_after_drain_is_confirmed(route_runtime, monkeypatch, reconcile):
+    from netconsole.backend.v2_catalog_switch_parent_child_adapter import CatalogSwitchParentChildAdapter
+    from netconsole.backend.v2_product_trackside_optical_parent import TracksideOpticalChildKind
+    from netconsole.repositories.v2_parent_child_journal import (
+        admit_parent_child_attempt, read_parent_children, read_parent_journal,
+    )
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        admit_collection_task, confirm_collection_drain, finish_collection_task,
+        read_collection_history_task, read_collection_task, transition_collection_task,
+    )
+
+    site, runtime = route_runtime
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+
+    @contextmanager
+    def hold_native_site():
+        yield view, None, None
+
+    switch_runtime = SimpleNamespace(hold_site=hold_native_site)
+    switch_adapter = CatalogSwitchParentChildAdapter(SimpleNamespace(_owner=lambda _: SimpleNamespace(_admission=switch_runtime)))
+    adapters = {TracksideOpticalChildKind.SWITCH_LLDP: switch_adapter}
+    client = _client(site, runtime, monkeypatch, adapters=adapters)
+    base = "/api/v2/integer/catalog/fit-ap-optical/parent"
+    scope = {"site_id": str(site.site_id), "requested_launch_id": "a" * 32}
+    headers = {"Idempotency-Key": "123456789abc123456789abc12345678"}
+    started = client.post(f"{base}/start", params=scope, headers=headers, json={"role": "PRIMARY"})
+    assert started.status_code == 202, started.text
+    parent_id = int(started.json()["parent_task_id"])
+    child = next(row for row in read_parent_children(view, parent_id) if row.identity.child_kind == "SWITCH_LLDP")
+    bound = admit_parent_child_attempt(view, parent_id, child.child_ref, expected_revision=0, source_id=2, generation_id=3)
+    owner = bound.admission
+    transition_collection_task(view, owner, expected="ADMITTED", state="DISPATCH_CLAIMED")
+    transition_collection_task(view, owner, expected="DISPATCH_CLAIMED", state="RUNNING")
+    finish_collection_task(view, owner, outcome="DRAIN_UNCONFIRMED", error_code="HOST_CLOSE_UNCONFIRMED", observed_at_ns=20)
+
+    stop_scope = {**scope, "parent_task_id": str(parent_id)}
+    first = client.post(f"{base}/stop", params=stop_scope)
+    assert first.status_code == 200, first.text
+    assert {row["kind"]: row["state"] for row in first.json()["items"]} == {
+        "SWITCH_LLDP": "drain_unconfirmed", "SWITCH_PORT_INVENTORY": "cancelled",
+    }
+    assert client.post(f"{base}/stop", params=stop_scope).json() == first.json()
+    before = read_parent_journal(view, parent_id)
+    confirm_collection_drain(view, owner, confirmed_at_ns=25)
+    owner_history = read_collection_history_task(view, owner.task_id)
+    assert owner_history.outcome == "FAILED" and owner_history.observed_at_ns == 20
+    parallel_owner = admit_collection_task(
+        view, operation=owner.operation, session_id=None, source_id=owner.source_id,
+        generation_id=owner.generation_id, device_id=owner.device_id,
+        address_id=owner.address_id, role=owner.role, admitted_at_ns=26,
+    )
+    transition_collection_task(view, parallel_owner, expected="ADMITTED", state="DISPATCH_CLAIMED")
+    transition_collection_task(view, parallel_owner, expected="DISPATCH_CLAIMED", state="RUNNING")
+    assert client.get(f"{base}/current", params=scope).json() == first.json()
+    assert client.get(f"{base}/status", params=stop_scope).json() == first.json()
+
+    if reconcile == "startup":
+        with _client(site, runtime, monkeypatch, adapters=adapters):
+            pass  # Shutdown waits for the mounted route's startup reconciliation.
+        settled = client.get(f"{base}/status", params=stop_scope)
+    else:
+        settled = client.post(f"{base}/stop", params=stop_scope)
+    assert settled.status_code == 200, settled.text
+    final = settled.json()
+    assert final["status"] == "partial"
+    failed = next(row for row in final["items"] if row["kind"] == "SWITCH_LLDP")
+    assert (failed["task_id"], failed["session_id"], failed["state"], failed["raw_receipt_sha256"]) == (
+        owner.task_id, owner.session_id, "failed", None,
+    )
+    persisted = read_parent_journal(view, parent_id)
+    assert persisted.revision == before.revision + 1 and persisted.cancel_intent
+    assert read_collection_history_task(view, owner.task_id) == owner_history
+    assert client.post(f"{base}/stop", params=stop_scope).json() == final
+    assert read_parent_journal(view, parent_id) == persisted
+    assert read_collection_task(view, parallel_owner.task_id).state == "RUNNING"
+    assert client.get(f"{base}/current", params=scope).json()["status"] == "idle"
 
 
 def test_start_returns_before_slow_child_dispatch(route_runtime, monkeypatch):
