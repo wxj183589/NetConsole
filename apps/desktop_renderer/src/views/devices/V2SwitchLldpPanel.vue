@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onUnmounted, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 import {
@@ -23,10 +23,12 @@ const props = defineProps<{
   addresses: { address_id: IntegerWireId; role: string; address: string }[]
   refreshToken?: number
   portsOnly?: boolean
+  historyOnly?: boolean
   selectedAddressId?: string
 }>()
 
 const addressId = ref('')
+const addressRole = computed(() => props.addresses.find(address => String(address.address_id) === addressId.value)?.role)
 const page = ref<SwitchLldpPage>()
 const state = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
 const continuationFailed = ref(false)
@@ -632,7 +634,11 @@ watch(addressId, () => {
     void Promise.all([load(), readPortInventory()])
   }
 }, { flush: 'sync' })
-watch(() => props.selectedAddressId, selected => {
+watch([() => props.selectedAddressId, () => props.historyOnly], ([selected, historyOnly]) => {
+  if (historyOnly) {
+    addressId.value = ''
+    return
+  }
   if (selected === undefined) return
   addressId.value = props.addresses.some(address => String(address.address_id) === selected) ? selected : ''
 }, { flush: 'sync', immediate: true })
@@ -640,8 +646,8 @@ onUnmounted(reset)
 </script>
 
 <template>
-  <section :aria-label="portsOnly ? '交换机当前端口' : '交换机当前 LLDP'">
-    <template v-if="!portsOnly">
+  <section :aria-label="historyOnly ? '交换机历史' : portsOnly ? '交换机当前端口' : '交换机当前 LLDP'">
+    <template v-if="!historyOnly && !portsOnly">
     <h3>交换机当前 LLDP</h3>
     <label v-if="addresses.length">
       管理地址
@@ -709,7 +715,7 @@ onUnmounted(reset)
       <button v-if="page.next_cursor !== null" data-testid="switch-lldp-next-page" type="button" :disabled="collecting" @click="load(page.next_cursor)">下一页</button>
     </template>
     </template>
-    <section v-if="addressId" aria-label="SWITCH_PORT_INVENTORY 当前端口">
+    <section v-if="!historyOnly && addressId" aria-label="SWITCH_PORT_INVENTORY 当前端口">
       <h4>交换机端口 Current</h4>
       <p>请在设备档案确认厂商后采集。H3C（华三）及 ZTE（中兴）5960X-ES V2.00.20.03 支持端口采集；未知厂商不会发送华三命令。</p>
       <p v-if="portsOnly">RAW_ONLY 表示仅保存原文，未发布当前端口事实。已保存观测可能来自之前的采集，请按任务核对原文。</p>
@@ -780,14 +786,14 @@ onUnmounted(reset)
       <p v-else role="status">尚未读取交换机端口 Current。</p>
     </section>
     <V2CollectionHistoryPanel
-      v-if="addressId && !portsOnly"
+      v-if="!historyOnly && addressId && !portsOnly"
       :key="`switch-lldp-${addressId}-${historyRevision}-${lldpHistoryRevision}`"
       :site-id="props.siteId" :launch-id="props.launchId" operation="SWITCH_LLDP"
       :device-id="props.deviceId" :address-id="addressId" :auto-load="historyRevision > 0 || lldpHistoryRevision > 0" />
     <V2CollectionHistoryPanel
-      v-if="addressId"
       :key="`switch-port-inventory-${addressId}-${portHistoryRevision}-${historyRevision}`"
-      :site-id="props.siteId" :launch-id="props.launchId" operation="SWITCH_PORT_INVENTORY"
-      :device-id="props.deviceId" :address-id="addressId" :auto-load="historyRevision > 0 || portHistoryRevision > 0" />
+      :site-id="props.siteId" :launch-id="props.launchId" operation="SWITCH_PORT_INVENTORY" persisted-switch-ports
+      :device-id="props.deviceId" :address-id="addressId" :address-role="addressRole"
+      :auto-load="!historyOnly && (historyRevision > 0 || portHistoryRevision > 0)" />
   </section>
 </template>

@@ -12,12 +12,16 @@ import { clearSiteContext, setActiveSiteContext } from '../../stores/siteContext
 
 const m = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), organizations: vi.fn(), renameOrganization: vi.fn(), createOrganization: vi.fn(),
   openConsoleWorkspace: vi.fn(), setReturnTarget: vi.fn(),
-  download: vi.fn(), lldp: vi.fn(), lldpStatus: vi.fn(), lldpCollect: vi.fn(), optical: vi.fn(), history: vi.fn(), rawEvidence: vi.fn(), nativeCollect: vi.fn(), configureSsh: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(),moveBatch:vi.fn(),retireSelection:vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
+  download: vi.fn(), lldp: vi.fn(), lldpStatus: vi.fn(), lldpCollect: vi.fn(), optical: vi.fn(), history: vi.fn(), rawEvidence: vi.fn(), persistedHistory: vi.fn(), persistedRaw: vi.fn(), nativeCollect: vi.fn(), configureSsh: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(),moveBatch:vi.fn(),retireSelection:vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: m.lldp, getSwitchLldpCollectionStatus: m.lldpStatus, collectSwitchLldp: m.lldpCollect }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: m.optical }))
 vi.mock('../../api/v2CollectionHistory', async importOriginal => ({
   ...(await importOriginal<typeof import('../../api/v2CollectionHistory')>()),
   getV2CollectionHistory: m.history, getV2CollectionHistoryRawEvidence: m.rawEvidence,
+  getV2PersistedTaskRawEvidence: m.persistedRaw,
+}))
+vi.mock('../../api/v2PersistentTaskHistory', async importOriginal => ({
+  ...(await importOriginal<typeof import('../../api/v2PersistentTaskHistory')>()), readPersistedTaskHistory: m.persistedHistory,
 }))
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail,moveDeviceOrganizations:m.moveBatch,retireDeviceSelection:m.retireSelection }))
 vi.mock('../../api/v2IntegerCatalog', async importOriginal => ({
@@ -84,6 +88,8 @@ describe('mature persistent inventory', () => {
     m.history.mockResolvedValue({ site_id: '8', launch_id: launch, operation: 'SWITCH_LLDP',
       device_id: highId, address_id: '3', evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', next_cursor: null, items: [] })
     m.rawEvidence.mockReset()
+    m.persistedHistory.mockReset().mockResolvedValue({ site_id: '8', launch_id: launch, items: [], next_cursor: null, unknown_time_count: 0 })
+    m.persistedRaw.mockReset()
     m.ready.mockReset().mockResolvedValue({ model:'netconsole-v2-integer', schema_version:1, site_id:8, launch_id:launch,
       status:'ready', profile:'persistent-readonly', write_enabled:false })
     m.create.mockReset(); m.update.mockReset(); m.retire.mockReset(); m.renameOrganization.mockReset(); m.createOrganization.mockReset(); m.routePush.mockReset().mockResolvedValue(undefined)
@@ -304,7 +310,7 @@ describe('mature persistent inventory', () => {
     expect(signal.aborted).toBe(true)
     finish(response); await flushPromises()
     expect(facts.text()).not.toContain('Previous-Evidence')
-    expect(facts.findComponent({ name: 'V2CollectionHistoryPanel' }).exists()).toBe(false)
+    expect(facts.find('[data-testid="switch-port-history-selected"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -313,38 +319,63 @@ describe('mature persistent inventory', () => {
     m.lldp.mockResolvedValue({ site_id: 8, launch_id: launch, device_id: highId, address_id: 3,
       status: 'observed', observed_at_ns: '1797916500000000000', next_cursor: null,
       items: [{ local_interface: 'GE1/0/1', neighbor_sysname: 'Previous-LLDP' }] })
-    m.history.mockResolvedValue({ site_id: '8', launch_id: launch, operation: 'SWITCH_PORT_INVENTORY',
-      device_id: highId, address_id: '3', evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', next_cursor: null,
-      items: [{ task_id: taskId, session_id: '14', site_id: '8', operation: 'SWITCH_PORT_INVENTORY',
+    m.persistedHistory.mockResolvedValue({ site_id: '8', launch_id: launch, next_cursor: null, unknown_time_count: 0,
+      items: [{ task_id: taskId, session_id: '14', operation: 'SWITCH_PORT_INVENTORY', state: 'RAW_ONLY',
         source_id: '1', generation_id: '1', device_id: highId, address_id: '3', role: 'PRIMARY',
-        observed_at_ns: '1797916600000000000', outcome: 'RAW_ONLY', fact_count: null,
-        raw_receipt_sha256: 'a'.repeat(64), raw_file_id: 'b'.repeat(32), receipt_file_id: 'c'.repeat(32),
-        raw_locator: 'switch_port_inventory/session-14/1.raw' }],
+        completed_at_ns: '1797916600000000000', outcome: 'RAW_ONLY', fact_count: null,
+        raw_receipt_sha256: 'a'.repeat(64) }],
     })
-    m.rawEvidence.mockResolvedValue(new TextEncoder().encode('this-task-port-raw ---- More ----'))
+    m.persistedRaw.mockResolvedValue(new TextEncoder().encode('this-task-port-raw ---- More ----'))
     const wrapper = open(); await flushPromises()
     await clickText(wrapper, '详情'); await flushPromises()
     await clickText(wrapper, '主 · 192.0.2.1'); await flushPromises()
     const history = wrapper.findAllComponents({ name: 'V2CollectionHistoryPanel' })
       .find(panel => panel.props('operation') === 'SWITCH_PORT_INVENTORY')
     expect(history, 'formal device detail must expose switch-port task evidence').toBeDefined()
-    await history!.get('button').trigger('click'); await flushPromises()
-    expect(m.history).toHaveBeenCalledWith({ siteId: '8', launchId: launch, operation: 'SWITCH_PORT_INVENTORY',
-      deviceId: highId, addressId: '3' }, { limit: 20 })
+    await history!.get('[data-testid="switch-port-history-selected"]').trigger('click'); await flushPromises()
+    expect(m.persistedHistory).toHaveBeenCalledWith({ siteId: '8', launchId: launch }, expect.objectContaining({
+      operation: 'SWITCH_PORT_INVENTORY', target: { deviceId: highId, addressId: '3', role: 'PRIMARY' }, cursor: null,
+    }))
     expect(wrapper.text()).toContain('RAW_ONLY')
     expect(wrapper.text()).toContain('Previous-LLDP')
     expect(wrapper.text()).not.toContain('本次 LLDP 已发布')
     await history!.findAll('button').find(button => button.text() === '回放 Raw')!.trigger('click')
     await flushPromises()
-    expect(m.rawEvidence).toHaveBeenCalledOnce()
-    const rawCall = m.rawEvidence.mock.calls[0]!
-    expect(rawCall.slice(0, 4)).toEqual([{ siteId: '8', launchId: launch }, taskId, 'a'.repeat(64), expect.any(AbortSignal)])
-    expect(rawCall[4]).toBeUndefined()
+    expect(m.persistedRaw).toHaveBeenCalledExactlyOnceWith(
+      { siteId: '8', launchId: launch }, taskId, '14', 'a'.repeat(64), expect.any(AbortSignal),
+    )
+    expect(history!.find('[data-testid="collection-history-switch-port-facts"]').exists()).toBe(false)
     expect(history!.get('[data-testid="collection-history-raw"]').text()).toContain(`Task ${taskId}`)
     expect(history!.text()).toContain('this-task-port-raw ---- More ----')
     await clickText(wrapper, '备 · 198.51.100.8'); await flushPromises()
     expect(wrapper.find('[data-testid="collection-history-raw"]').exists()).toBe(false)
     wrapper.unmount()
+  })
+
+  it('finds a removed backup address in retired switch history without reading Current', async () => {
+    const retired = { ...device, retired: true }
+    const fixture = await m.detail('8', highId, {})
+    m.detail.mockReset().mockResolvedValue({ ...fixture, device: retired, addresses: { ...fixture.addresses, items: [] } })
+    m.list.mockResolvedValue(page([retired], null))
+    m.lldp.mockClear()
+    m.persistedHistory.mockResolvedValueOnce({ site_id: '8', launch_id: launch, next_cursor: null, unknown_time_count: 0,
+      items: [{ task_id: '42', session_id: '43', operation: 'SWITCH_PORT_INVENTORY', state: 'COMPLETED',
+        device_id: highId, address_id: '4', role: 'BACKUP', current_address: null,
+        completed_at_ns: '1797916600000000000', outcome: 'OBSERVED', fact_count: 1, raw_receipt_sha256: 'a'.repeat(64) }],
+    })
+    const wrapper = open(); await flushPromises()
+    try {
+      await clickText(wrapper, '详情'); await flushPromises()
+      await wrapper.get('[data-testid="switch-port-history-all"]').trigger('click'); await flushPromises()
+      expect(m.persistedHistory).toHaveBeenCalledWith({ siteId: '8', launchId: launch }, expect.objectContaining({
+        operation: 'SWITCH_PORT_INVENTORY', target: { deviceId: highId }, cursor: null,
+      }))
+      expect(wrapper.get('[data-testid="switch-port-history-captured-target"]').text()).toBe('4 · 备用')
+      expect(wrapper.find('[data-testid="switch-port-history-selected"]').exists()).toBe(false)
+      expect(wrapper.find('[aria-label="SWITCH_PORT_INVENTORY 当前端口"]').exists()).toBe(false)
+      expect(m.lldp).not.toHaveBeenCalled()
+      expect(m.history).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
   })
 
   it('offers approved LLDP collection from the mature device detail and refreshes the saved fact', async () => {

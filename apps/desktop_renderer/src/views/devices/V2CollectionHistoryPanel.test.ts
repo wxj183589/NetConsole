@@ -3,11 +3,12 @@
 import { flushPromises, mount, shallowMount } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
 
-const mocks = vi.hoisted(() => ({ getV2CollectionHistory: vi.fn(), getV2CollectionHistoryRaw: vi.fn(), getV2CollectionHistoryRawEvidence:vi.fn(), getV2CollectionTaskStatus: vi.fn(), getV2ImportedMrMeshHistory:vi.fn(),getV2ImportedResourceHistory:vi.fn(), downloadBackendResource: vi.fn() }))
+const mocks = vi.hoisted(() => ({ getV2CollectionHistory: vi.fn(), getV2CollectionHistoryRaw: vi.fn(), getV2CollectionHistoryRawEvidence:vi.fn(), getV2PersistedTaskRawEvidence:vi.fn(), getV2CollectionTaskStatus: vi.fn(), getV2ImportedMrMeshHistory:vi.fn(),getV2ImportedResourceHistory:vi.fn(), downloadBackendResource: vi.fn() }))
 vi.mock('../../api/v2CollectionHistory', () => mocks)
 vi.mock('../../platform/runtime', () => ({ downloadBackendResource: mocks.downloadBackendResource }))
 const exactSwitchHistoryMock=vi.hoisted(()=>vi.fn())
-vi.mock('../../api/v2PersistentTaskHistory',()=>({readExactSwitchHistory:exactSwitchHistoryMock}))
+const persistedTaskHistoryMock=vi.hoisted(()=>vi.fn())
+vi.mock('../../api/v2PersistentTaskHistory',()=>({readExactSwitchHistory:exactSwitchHistoryMock,readPersistedTaskHistory:persistedTaskHistoryMock}))
 const opticalMocks=vi.hoisted(()=>({getLocalOpticalHistory:vi.fn()}))
 vi.mock('../../api/v2FitApOptical',()=>opticalMocks)
 const nativeMrMocks=vi.hoisted(()=>({getNativeMrArchive:vi.fn(),getNativeMrArchiveRawEvidence:vi.fn(),getNativeMrChannelBusyResult:vi.fn(),nativeMrArchiveRawDownloadRequest:vi.fn(()=>({apiPath:'/api/v2/integer/history-index/mr-channel-busy/32/result/raw',query:{site_id:'9007199254740993',receipt_sha256:'d'.repeat(64)},suggestedName:'mr-raw.raw',filters:[]})),nativeMrArchiveDownloadRequest:vi.fn(()=>({
@@ -23,7 +24,7 @@ const props = {
   deviceId: '9007199254740994', addressId: '9007199254740995',
 }
 
-afterEach(() => {Object.values(mocks).forEach(mock => mock.mockReset());exactSwitchHistoryMock.mockReset();opticalMocks.getLocalOpticalHistory.mockReset();nativeMrMocks.getNativeMrArchive.mockReset();nativeMrMocks.getNativeMrArchiveRawEvidence.mockReset();nativeMrMocks.getNativeMrChannelBusyResult.mockReset();nativeMrMocks.nativeMrArchiveRawDownloadRequest.mockClear();nativeMrMocks.nativeMrArchiveDownloadRequest.mockClear()})
+afterEach(() => {Object.values(mocks).forEach(mock => mock.mockReset());exactSwitchHistoryMock.mockReset();persistedTaskHistoryMock.mockReset();opticalMocks.getLocalOpticalHistory.mockReset();nativeMrMocks.getNativeMrArchive.mockReset();nativeMrMocks.getNativeMrArchiveRawEvidence.mockReset();nativeMrMocks.getNativeMrChannelBusyResult.mockReset();nativeMrMocks.nativeMrArchiveRawDownloadRequest.mockClear();nativeMrMocks.nativeMrArchiveDownloadRequest.mockClear()})
 
 it('exports FIT-AP optical History JSON through the native Save As path', async () => {
   mocks.downloadBackendResource.mockResolvedValue({ status: 'saved' })
@@ -110,6 +111,140 @@ it('queries the formal History index and replays the linked Raw evidence', async
   })
   expect(wrapper.get('[role="status"]').text()).toBe('Raw 已保存。')
   wrapper.unmount()
+})
+
+it('continues persisted switch-port history after an empty exact-address scan and binds Facts and Raw to the captured identity', async () => {
+  const target = { ...props, operation: 'SWITCH_PORT_INVENTORY' as const, persistedSwitchPorts: true, addressRole: 'BACKUP', addressId: '9007199254740996' }
+  const historical = {
+    session_id: '42', task_id: '41', operation: 'SWITCH_PORT_INVENTORY' as const, state: 'COMPLETED' as const,
+    source_id: '7', generation_id: '8', device_id: target.deviceId, address_id: target.addressId, role: 'BACKUP' as const,
+    device_name: null, current_address: null, admitted_at_ns: '100', completed_at_ns: '200', outcome: 'OBSERVED',
+    fact_count: 1, raw_receipt_sha256: 'a'.repeat(64), quick_ping_fact_evidence: null,
+    first_probe_received_at: null, last_probe_received_at: null,
+  }
+  persistedTaskHistoryMock.mockResolvedValueOnce({ site_id: target.siteId, launch_id: target.launchId,
+    items: [], next_cursor: '50', unknown_time_count: 0 })
+    .mockResolvedValueOnce({ site_id: target.siteId, launch_id: target.launchId,
+      items: [historical], next_cursor: null, unknown_time_count: 0 })
+  exactSwitchHistoryMock.mockResolvedValueOnce({
+    task_id: '41', session_id: '42', site_id: target.siteId, launch_id: target.launchId,
+    device_id: target.deviceId, address_id: target.addressId, role: 'BACKUP', observed_at_ns: '200',
+    receipt_sha256: 'a'.repeat(64), captured_address: '192.0.2.82', vendor: 'H3C',
+    evidence: 'NATIVE_RAW_REPARSED_COMMITTED_FACTS', items: [{ interface_name: 'GE1/0/1', status: 'UP' }],
+  })
+  mocks.getV2PersistedTaskRawEvidence.mockResolvedValueOnce(new TextEncoder().encode('captured backup switch raw'))
+  const wrapper = mount(Panel, { props: target })
+  try {
+    await wrapper.get('[data-testid="switch-port-history-selected"]').trigger('click'); await flushPromises()
+    expect(persistedTaskHistoryMock).toHaveBeenLastCalledWith(
+      { siteId: target.siteId, launchId: target.launchId },
+      expect.objectContaining({ operation: 'SWITCH_PORT_INVENTORY', target: { deviceId: target.deviceId, addressId: target.addressId, role: 'BACKUP' }, cursor: null }),
+    )
+    expect(wrapper.get('[role="status"]').text()).toContain('继续下一页')
+    await wrapper.get('[data-testid="switch-port-history-next"]').trigger('click'); await flushPromises()
+    expect(persistedTaskHistoryMock.mock.lastCall?.[1]).toMatchObject({ cursor: '50', target: { addressId: target.addressId, role: 'BACKUP' } })
+    expect(wrapper.text()).toContain(target.addressId + ' · 备用')
+    const selectedRow = wrapper.findAll('tbody tr')[0]!
+    await selectedRow.find('[data-testid="collection-history-switch-port-facts"]').trigger('click'); await flushPromises()
+    expect(exactSwitchHistoryMock.mock.calls[0]?.[1]).toMatchObject({
+      task_id: '41', session_id: '42', device_id: target.deviceId, address_id: target.addressId, role: 'BACKUP',
+      completed_at_ns: '200', raw_receipt_sha256: 'a'.repeat(64),
+    })
+    expect(wrapper.get('[data-testid="collection-history-switch-port-facts-panel"]').text()).toContain('192.0.2.82')
+    await selectedRow.find('button').trigger('click'); await flushPromises()
+    expect(mocks.getV2PersistedTaskRawEvidence).toHaveBeenCalledWith(
+      { siteId: target.siteId, launchId: target.launchId }, '41', '42', 'a'.repeat(64), expect.any(AbortSignal),
+    )
+    expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('captured backup switch raw')
+    mocks.downloadBackendResource.mockResolvedValueOnce({ status: 'saved' })
+    await selectedRow.findAll('button').find(button => button.text() === '保存 Raw')!.trigger('click'); await flushPromises()
+    expect(mocks.downloadBackendResource).toHaveBeenCalledWith(expect.objectContaining({
+      apiPath: '/api/v2/integer/tasks/history/41/raw',
+      query: { site_id: target.siteId, requested_launch_id: target.launchId, session_id: '42', receipt_sha256: 'a'.repeat(64) },
+    }))
+    await wrapper.setProps({ launchId: 'b'.repeat(32) })
+    expect(wrapper.find('tbody tr').exists()).toBe(false)
+  } finally { wrapper.unmount() }
+})
+
+it('uses device-wide persisted switch history without depending on a current Static address', async () => {
+  const target = { ...props, operation: 'SWITCH_PORT_INVENTORY' as const, persistedSwitchPorts: true }
+  persistedTaskHistoryMock.mockResolvedValue({ site_id: target.siteId, launch_id: target.launchId, items: [], next_cursor: null, unknown_time_count: 0 })
+  const wrapper = mount(Panel, { props: target })
+  await wrapper.get('[data-testid="switch-port-history-all"]').trigger('click'); await flushPromises()
+  expect(persistedTaskHistoryMock).toHaveBeenCalledWith(
+    { siteId: target.siteId, launchId: target.launchId },
+    expect.objectContaining({ operation: 'SWITCH_PORT_INVENTORY', target: { deviceId: target.deviceId }, cursor: null }),
+  )
+  expect(wrapper.find('[data-testid="switch-port-history-selected"]').exists()).toBe(false)
+  wrapper.unmount()
+})
+
+it('drops late persisted Facts, Raw and page responses when the selected task, page or launch changes', async () => {
+  const target = { ...props, operation: 'SWITCH_PORT_INVENTORY' as const, persistedSwitchPorts: true }
+  const first = { task_id: '49', session_id: '50', operation: target.operation, state: 'COMPLETED',
+    device_id: target.deviceId, address_id: '8', role: 'BACKUP', completed_at_ns: '200',
+    outcome: 'OBSERVED', fact_count: 1, raw_receipt_sha256: 'a'.repeat(64) }
+  const second = { ...first, task_id: '47', session_id: '48', address_id: '7', role: 'PRIMARY', raw_receipt_sha256: 'b'.repeat(64) }
+  const page = { site_id: target.siteId, launch_id: target.launchId, items: [first, second], next_cursor: '45', unknown_time_count: 0 }
+  let resolveFacts!: (value: unknown) => void
+  let resolveRaw!: (value: Uint8Array) => void
+  let resolvePage!: (value: unknown) => void
+  exactSwitchHistoryMock.mockImplementationOnce(() => new Promise(resolve => { resolveFacts = resolve }))
+  mocks.getV2PersistedTaskRawEvidence.mockImplementationOnce(() => new Promise(resolve => { resolveRaw = resolve }))
+  persistedTaskHistoryMock.mockResolvedValueOnce(page).mockImplementationOnce(() => new Promise(resolve => { resolvePage = resolve }))
+  const wrapper = mount(Panel, { props: target })
+  try {
+    await wrapper.get('[data-testid="switch-port-history-all"]').trigger('click'); await flushPromises()
+    const [firstRow, secondRow] = wrapper.findAll('tbody tr')
+    await firstRow!.get('[data-testid="collection-history-switch-port-facts"]').trigger('click')
+    const factsSignal = exactSwitchHistoryMock.mock.lastCall?.[2] as AbortSignal
+    await secondRow!.get('button').trigger('click')
+    const rawSignal = mocks.getV2PersistedTaskRawEvidence.mock.lastCall?.[4] as AbortSignal
+    expect(factsSignal.aborted).toBe(true)
+    await wrapper.get('[data-testid="switch-port-history-next"]').trigger('click')
+    const pageSignal = persistedTaskHistoryMock.mock.lastCall?.[1].signal as AbortSignal
+    expect(rawSignal.aborted).toBe(true)
+    await wrapper.setProps({ launchId: 'b'.repeat(32) })
+    expect(pageSignal.aborted).toBe(true)
+    resolveFacts({ ...first, captured_address: '192.0.2.82', items: [{ interface_name: 'Stale-Facts' }] })
+    resolveRaw(new TextEncoder().encode('Stale-Raw'))
+    resolvePage({ ...page, items: [{ ...second, task_id: '41', session_id: '42' }], next_cursor: null })
+    await flushPromises()
+    expect(wrapper.find('tbody tr').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="collection-history-raw"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="collection-history-switch-port-facts-panel"]').exists()).toBe(false)
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+  } finally { wrapper.unmount() }
+})
+
+it('keeps the returned switch-port evidence reader available for the selected address', async () => {
+  const target = { ...props, operation: 'SWITCH_PORT_INVENTORY' as const, persistedSwitchPorts: true, addressRole: 'PRIMARY' }
+  const observedAtNs = String(BigInt(Date.parse('2026-12-22T12:01')) * 1000000n)
+  const item = { task_id: '12', session_id: '13', site_id: target.siteId, operation: target.operation,
+    source_id: '2', generation_id: '3', device_id: target.deviceId, address_id: target.addressId,
+    role: 'PRIMARY', observed_at_ns: observedAtNs, capture_at_ns: observedAtNs, outcome: 'OBSERVED', fact_count: 1,
+    raw_receipt_sha256: 'a'.repeat(64), raw_locator: 'machine-transfer/abcdef0123456789-9.raw', source_name: '现场电脑',
+    resource_evidence: 'COMMITTED_FACTS_NATIVE_RAW_REPARSED', observations: [{ interface_name: 'GE1/0/1' }],
+  }
+  mocks.getV2ImportedResourceHistory.mockResolvedValueOnce({ site_id: target.siteId, launch_id: target.launchId,
+    device_id: target.deviceId, address_id: target.addressId, operation: target.operation,
+    evidence: 'MACHINE_RESOURCE_RETURN_RECONCILED', items: [item], sources: [{ source_id: '2', name: '现场电脑' }], next_cursor: null,
+  })
+  mocks.getV2CollectionHistoryRawEvidence.mockResolvedValueOnce(new TextEncoder().encode('returned switch ports'))
+  const wrapper = mount(Panel, { props: target })
+  try {
+    await wrapper.get('input[aria-label="回传历史开始"]').setValue('2026-12-22T12:00')
+    await wrapper.get('input[aria-label="回传历史结束"]').setValue('2026-12-22T12:02')
+    await wrapper.get('[data-testid="imported-resource-history"]').trigger('click'); await flushPromises()
+    await wrapper.get('tbody tr button').trigger('click'); await flushPromises()
+    expect(mocks.getV2CollectionHistoryRawEvidence).toHaveBeenCalledWith(
+      { siteId: target.siteId, launchId: target.launchId }, '12', item.raw_receipt_sha256, expect.any(AbortSignal),
+      { operation: target.operation, deviceId: target.deviceId, addressId: target.addressId },
+    )
+    expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('returned switch ports')
+    expect(persistedTaskHistoryMock).not.toHaveBeenCalled()
+  } finally { wrapper.unmount() }
 })
 
 it.each([{ session_id: '14' }, { state: 'RUNNING' }])('rejects FIT-AP Raw save when the selected task differs (%j)', async overrides => {

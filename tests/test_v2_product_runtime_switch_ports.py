@@ -573,6 +573,7 @@ def test_native_switch_port_cold_current_refuses_raw_only_projection_after_index
     f=ordinary;site=f.site
     device=site.register_device("Switch at interruption",kind="switch")
     address=site.register_management_address(device,"PRIMARY","192.0.2.81")
+    backup=site.register_management_address(device,"BACKUP","192.0.2.82")
     write_device_metadata(site,device,vendor="H3C",model=None,serial=None,expected_updated_at_ns=None)
     for module in (raw,fixed):
         monkeypatch.setattr(module,"pin_persistent_windows_root",admission.pin_persistent_windows_root)
@@ -581,14 +582,17 @@ def test_native_switch_port_cold_current_refuses_raw_only_projection_after_index
     monkeypatch.setattr(ports,"runtime_mode",lambda:RuntimeMode.DESKTOP)
     original=raw._publish_approved_empty_pair
     monkeypatch.setattr(raw,"_publish_approved_empty_pair",lambda *a,**kw:original(*a,**kw,write_and_flush=lambda p,b:p.write_bytes(b)))
-    outputs=dict(zip(ports._COMMANDS,(_INTERFACE,_LLDP,_OPTICAL),strict=True))
     class Host:
-        host="192.0.2.81"
-        def send_command_timing(self,command,**kw):return outputs[command]
+        def __init__(self,address):
+            self.host=address
+
+        def send_command_timing(self,command,**kw):
+            optical=_OPTICAL if self.host=="192.0.2.81" else _OPTICAL.replace("-2.10","-8.40")
+            return dict(zip(ports._COMMANDS,(_INTERFACE,_LLDP,optical),strict=True))[command]
     @contextmanager
     def session(slot,*,credential_provider,**kw):
         assert credential_provider(slot).slot==slot
-        yield Host()
+        yield Host(slot.approved_address)
     monkeypatch.setattr(fixed,"open_native_switch_ssh_session",session)
     @contextmanager
     def live_scope(enrollment,**kwargs):
@@ -606,8 +610,8 @@ def test_native_switch_port_cold_current_refuses_raw_only_projection_after_index
         assert runtime_finite_private_command(message,coordinators={"SWITCH_PORT_INVENTORY":owner},
             site_id=site.site_id,launch_id=f.launch,running=lambda:True,output=out)
         return json.loads(out.getvalue().splitlines()[-1])
-    def prepare(token):
-        scope=owner.prepare(device,address,token)
+    def prepare(token,address_id=address):
+        scope=owner.prepare(device,address_id,token)
         assert private({"command":"provide-switch-port-inventory-credential","request_id":token,"scope":scope,
             "port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
     path="/api/v2/integer/catalog/switch-port-inventory"
@@ -622,8 +626,14 @@ def test_native_switch_port_cold_current_refuses_raw_only_projection_after_index
         first=client.post(path+"/collect",params=params,headers=headers|{"x-netconsole-switch-port-request":"b"*32})
         assert first.status_code==200 and first.json()["status"]=="observed"
         first_task=int(first.json()["task_id"])
+        prepare("f"*32,backup)
+        backup_capture=client.post(path+"/collect",params=params|{"address_id":str(backup)},
+            headers=headers|{"x-netconsole-switch-port-request":"f"*32})
+        assert backup_capture.status_code==200 and backup_capture.json()["status"]=="observed",backup_capture.text
+        backup_task=int(backup_capture.json()["task_id"])
         with f.runtime.hold_site() as (native_site,_,__):
             first_proof=read_collection_raw_evidence(native_site,first_task)
+            backup_proof=read_collection_raw_evidence(native_site,backup_task)
         assert client.get(path,params=params,headers=headers).json()["status"]=="observed"
         # Simulate interruption after the actual durable Dynamic+Facts commit,
         # before the owner can acknowledge the projection. Native handling
@@ -652,6 +662,8 @@ def test_native_switch_port_cold_current_refuses_raw_only_projection_after_index
             assert read_collection_history_task(native_site,failed_task).outcome=="RAW_ONLY"
         with closing(site._open("history")) as db:
             assert db.execute("SELECT count(*) FROM switch_port_facts WHERE task_id=?",(failed_task,)).fetchone()==(1,)
+    with closing(site._open("static",writable=True)) as db,db:
+        db.execute("DELETE FROM management_addresses WHERE address_id=?",(backup,))
     # Fresh native runtime owns no hot finite result. Exact stored Raw and
     # Facts survive, but cannot masquerade as a completed dynamic snapshot.
     restart=admission.ProductRuntimeAdmission(f.runtime._selection,f.runtime._receipt,"d"*32)
@@ -668,6 +680,44 @@ def test_native_switch_port_cold_current_refuses_raw_only_projection_after_index
         assert history_response.status_code==200,history_response.text
         report=history_response.json()
         assert report["evidence"]=="NATIVE_RAW_REPARSED_COMMITTED_FACTS" and len(report["items"])==2
+        history=client.get("/api/v2/integer/collection-history",params=params|{
+            "requested_launch_id":restart.launch_id,"operation":"SWITCH_PORT_INVENTORY","limit":"1",
+        },headers=headers)
+        assert history.status_code==200 and history.json()["items"]==[] and history.json()["next_cursor"] is None,history.text
+        history_list="/api/v2/integer/tasks/history"
+        list_query={
+            "site_id":str(site.site_id),"requested_launch_id":restart.launch_id,
+            "operation":"SWITCH_PORT_INVENTORY","device_id":str(device),"limit":"50",
+        }
+        persisted_history=client.get(history_list,params=list_query,headers=headers)
+        assert persisted_history.status_code==200,persisted_history.text
+        rows=persisted_history.json()["items"]
+        assert [(int(row["task_id"]),row["state"],int(row["address_id"]),row["role"]) for row in rows]==[
+            (failed_task,"RAW_ONLY",address,"PRIMARY"),(backup_task,"COMPLETED",backup,"BACKUP"),
+            (first_task,"COMPLETED",address,"PRIMARY"),
+        ]
+        assert rows[1]["current_address"] is None and int(rows[1]["device_id"])==device
+        exact_backup=list_query|{"address_id":str(backup),"role":"BACKUP","limit":"1"}
+        empty=client.get(history_list,params=exact_backup,headers=headers)
+        assert empty.status_code==200 and empty.json()["items"]==[] and empty.json()["next_cursor"] is not None,empty.text
+        next_page=client.get(history_list,params=exact_backup|{"before_session_id":str(empty.json()["next_cursor"])},headers=headers)
+        assert next_page.status_code==200 and next_page.json()["items"]==[rows[1]],next_page.text
+        wrong_role=client.get(history_list,params=list_query|{"address_id":str(backup),"role":"PRIMARY"},headers=headers)
+        assert wrong_role.status_code==200 and wrong_role.json()["items"]==[],wrong_role.text
+        backup_query=history_query|{"session_id":str(rows[1]["session_id"]),"receipt_sha256":rows[1]["raw_receipt_sha256"]}
+        backup_path=f"{history_list}/{backup_task}"
+        backup_facts=client.get(backup_path+"/switch-port-facts",params=backup_query,headers=headers)
+        assert backup_facts.status_code==200,backup_facts.text
+        backup_report=backup_facts.json()
+        assert backup_report["captured_address"]=="192.0.2.82" and backup_report["role"]=="BACKUP"
+        assert int(backup_report["address_id"])==backup and int(backup_report["device_id"])==device
+        assert any(row.get("rx_power")=="-8.40" for row in backup_report["items"])
+        raw_response=client.get(backup_path+"/raw",params=backup_query,headers=headers)
+        assert raw_response.status_code==200 and raw_response.content==backup_proof[1],raw_response.text
+        assert raw_response.headers["x-netconsole-raw-receipt-sha256"]==backup_proof[0].raw_receipt_sha256
+        for suffix in ("/raw","/switch-port-facts"):
+            for mismatched in ({"session_id":history_query["session_id"]},{"receipt_sha256":history_query["receipt_sha256"]}):
+                assert client.get(backup_path+suffix,params=backup_query|mismatched,headers=headers).status_code==409
         from netconsole.repositories.v2_persistent_switch_ports import read_switch_port_facts
         with restart.hold_site() as (native_site,_,__):
             assert report["items"]==read_switch_port_facts(native_site,task_id=first_task)["items"]
@@ -704,3 +754,11 @@ def test_native_switch_port_cold_current_refuses_raw_only_projection_after_index
         with final.hold_site() as (native_site,_,__):
             assert read_collection_raw_evidence(native_site,first_task)==first_proof
             assert read_collection_raw_evidence(native_site,failed_task)==retained
+    assert site.retire_device(device)
+    retired_runtime=admission.ProductRuntimeAdmission(f.runtime._selection,f.runtime._receipt,"f"*32)
+    with open_app(retired_runtime,new_owner(retired_runtime)) as app,TestClient(app) as client:
+        retired_list=client.get(history_list,params=list_query|{"requested_launch_id":retired_runtime.launch_id},headers=headers)
+        assert retired_list.status_code==200,retired_list.text
+        assert rows[1] in retired_list.json()["items"]
+        retained_raw=client.get(backup_path+"/raw",params=backup_query|{"requested_launch_id":retired_runtime.launch_id},headers=headers)
+        assert retained_raw.status_code==200 and retained_raw.content==backup_proof[1],retained_raw.text
