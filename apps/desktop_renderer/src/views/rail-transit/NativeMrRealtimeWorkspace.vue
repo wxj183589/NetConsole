@@ -3,6 +3,8 @@ import { computed,onBeforeUnmount,onMounted,ref,watch } from 'vue'
 import { getRuntimeConfig,getPlatformRuntimeStatus,onPlatformRuntimeStatusChanged,downloadBackendResource } from '../../platform/runtime'
 import { activeSiteContext,siteContextState } from '../../stores/siteContext'
 import { getIntegerInventoryDetail,listIntegerInventory,type InventoryDevice,type InventoryDetail } from '../../api/v2DeviceInventory'
+import { getV2PersistedTaskRawEvidence } from '../../api/v2CollectionHistory'
+import { decodeV2HistoryRawText } from '../../api/v2HistoryRawText'
 import {listOnlineMrSessionHistory,readMeshCycle,readOnlineMrGroup,readOnlineMrSession,startMeshCycle,stopMeshCycle,
   type MeshCycleOperation,type MeshCycleState,type MeshCycleFailure,type OnlineMrSessionHistoryPage,
   type OnlineMrGroup,type OnlineMrGroupRef,type OnlineMrSessionPage,type OnlineMrSessionRound,
@@ -23,6 +25,9 @@ const stopUncertain=ref<string|null>(null)
 const onlineSessionId=ref(''),onlineSession=ref<OnlineMrSessionPage>(),sessionEvidence=ref<ExactMeshResultTarget>()
 const onlineGroup=ref<OnlineMrGroup>()
 const sessionLoading=ref(false),sessionError=ref(''),failedRoundSaving=ref(false),failedRoundSaveNotice=ref('')
+const failedRoundPreviewLimit=64*1024
+const failedRoundPreview=ref<{round:OnlineMrSessionRound;state:'loading'|'error'}|
+  {round:OnlineMrSessionRound;state:'ready';text:string;truncated:boolean}>()
 const sessionHistory=ref<OnlineMrSessionHistoryPage>(),sessionHistoryLoading=ref(false),sessionHistoryError=ref('')
 const sessionDate=(ns:string)=>new Date(Number(BigInt(ns)/1_000_000n)).toLocaleString()
 const busy=ref(false),catalogLoading=ref(false),error=ref('')
@@ -67,7 +72,14 @@ function confirmCycleState(state:MeshCycleState){
 }
 let generation=0,request:AbortController|undefined,detailRequest:AbortController|undefined,pollRequest:AbortController|undefined,stopRequest:AbortController|undefined,timer:ReturnType<typeof setTimeout>|undefined
 let sessionRequest:AbortController|undefined,sessionHistoryRequest:AbortController|undefined
+let failedRoundPreviewRequest:AbortController|undefined
 let removeStatus:(()=>void)|undefined,disposed=false
+function clearFailedRoundPreview(){
+  failedRoundPreviewRequest?.abort()
+  failedRoundPreviewRequest=undefined
+  failedRoundPreview.value=undefined
+}
+watch(onlineSession,clearFailedRoundPreview,{flush:'sync'})
 function clear(){
   generation++;request?.abort();detailRequest?.abort();cancelPoll();stopRequest?.abort();stopRequest=undefined
   devices.value=[];cursor.value=null;detail.value=undefined;deviceId.value='';addressId.value='';cycle.value=undefined;histories.value=[];basket.value=[]
@@ -124,14 +136,42 @@ async function loadOnlineSession(id=onlineSessionId.value.trim(),afterRound=0,ex
 function selectSessionEvidence(round:OnlineMrSessionRound){
   const page=onlineSession.value
   if(!page||!round.confirmed||!round.raw_receipt_sha256||(round.outcome!=='OBSERVED'&&round.outcome!=='RAW_ONLY'))return
+  clearFailedRoundPreview()
   const target=page.target
   sessionEvidence.value={siteId:page.site_id,launchId:page.launch_id,deviceId:target.device_id,addressId:target.address_id,
     address:target.address,role:target.role,operation:'MR_MESH_LINK',taskId:round.task_id,sessionId:round.session_id,
     receiptSha256:round.raw_receipt_sha256,outcome:round.outcome,factCount:round.fact_count}
 }
+function hasFailedRoundRaw(round:OnlineMrSessionRound):round is OnlineMrSessionRound&{raw_receipt_sha256:string}{
+  return round.confirmed&&round.outcome==='FAILED'&&!!round.raw_receipt_sha256
+}
+async function readConfirmedFailedRound(round:OnlineMrSessionRound){
+  const page=onlineSession.value,binding=scope()
+  if(!page||!binding||!hasFailedRoundRaw(round)||!page.items.includes(round)||
+    page.site_id!==binding.siteId||page.launch_id!==binding.launchId)return
+  clearFailedRoundPreview()
+  sessionEvidence.value=undefined
+  const pending=failedRoundPreviewRequest=new AbortController()
+  const current=()=>{
+    const active=scope()
+    return failedRoundPreviewRequest===pending&&!pending.signal.aborted&&onlineSession.value===page&&
+      active?.siteId===binding.siteId&&active.launchId===binding.launchId
+  }
+  failedRoundPreview.value={round,state:'loading'}
+  try{
+    const raw=await getV2PersistedTaskRawEvidence(binding,round.task_id,round.session_id,round.raw_receipt_sha256,pending.signal)
+    if(!current())return
+    const truncated=raw.length>failedRoundPreviewLimit
+    const prefix=raw.subarray(0,failedRoundPreviewLimit)
+    const lastNewline=truncated?prefix.lastIndexOf(10):-1
+    const text=decodeV2HistoryRawText(lastNewline>0?prefix.subarray(0,lastNewline+1):prefix)
+    failedRoundPreview.value={round,state:'ready',text,truncated}
+  }catch{if(current())failedRoundPreview.value={round,state:'error'}}
+  finally{if(failedRoundPreviewRequest===pending)failedRoundPreviewRequest=undefined}
+}
 async function saveConfirmedFailedRound(round:OnlineMrSessionRound){
   const page=onlineSession.value,binding=scope(),epoch=generation
-  if(!page||!binding||failedRoundSaving.value||!round.confirmed||round.outcome!=='FAILED'||!round.raw_receipt_sha256||
+  if(!page||!binding||failedRoundSaving.value||!hasFailedRoundRaw(round)||
     !page.items.includes(round)||page.site_id!==binding.siteId||page.launch_id!==binding.launchId)return
   const isCurrent=()=>onlineSession.value===page&&epoch===generation
   failedRoundSaving.value=true;failedRoundSaveNotice.value=''
@@ -339,9 +379,20 @@ onBeforeUnmount(()=>{disposed=true;clear();removeStatus?.()})
           <span>{{round.outcome??round.state}} · {{round.confirmed?'已核对终态':'终态未核对'}}</span>
           <el-button v-if="round.confirmed&&(round.outcome==='OBSERVED'||round.outcome==='RAW_ONLY')&&round.raw_receipt_sha256"
             data-testid="online-mr-session-round-evidence" @click="selectSessionEvidence(round)">查看该轮证据</el-button>
-          <el-button v-if="round.confirmed&&round.outcome==='FAILED'&&round.raw_receipt_sha256"
-            :disabled="failedRoundSaving" data-testid="online-mr-session-round-raw"
-            @click="saveConfirmedFailedRound(round)">{{failedRoundSaving?'保存中…':'保存失败轮次 Raw'}}</el-button>
+          <template v-if="hasFailedRoundRaw(round)">
+            <el-button :disabled="failedRoundPreview?.round===round&&failedRoundPreview.state==='loading'"
+              data-testid="online-mr-session-round-read-raw" @click="readConfirmedFailedRound(round)">读取原始回显</el-button>
+            <el-button :disabled="failedRoundSaving" data-testid="online-mr-session-round-raw"
+              @click="saveConfirmedFailedRound(round)">{{failedRoundSaving?'保存中…':'保存失败轮次 Raw'}}</el-button>
+          </template>
+          <div v-if="failedRoundPreview?.round===round" class="failed-round-raw">
+            <p v-if="failedRoundPreview.state==='loading'" role="status">正在核对原始回显</p>
+            <p v-else-if="failedRoundPreview.state==='error'" role="alert">原始回显核证失败，请重试。</p>
+            <template v-else-if="failedRoundPreview.state==='ready'">
+              <p v-if="failedRoundPreview.truncated">仅显示前 64 KiB 内的回显，可保存完整 Raw。</p>
+              <pre data-testid="online-mr-failed-raw-preview">{{failedRoundPreview.text}}</pre>
+            </template>
+          </div>
         </div>
         <p v-if="failedRoundSaveNotice" role="status">{{failedRoundSaveNotice}}</p>
         <p v-if="!onlineSession.items.length" role="status">此页没有已登记轮次。</p>
@@ -377,4 +428,5 @@ onBeforeUnmount(()=>{disposed=true;clear();removeStatus?.()})
 .mr-workspace{padding:16px;display:flex;flex-direction:column;gap:12px}.toolbar,.status{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.toolbar .el-select,.toolbar .el-input{width:210px}.status{padding:10px;border:1px solid var(--el-border-color-light)}header p{color:var(--nc-text-secondary)}
 .session-readback{display:flex;flex-direction:column;align-items:flex-start;gap:8px}.session-readback h2,.session-readback p{margin:0}
 .session-history-items{width:100%;max-block-size:min(42vh,18rem);overflow:auto}
+.failed-round-raw{flex-basis:100%;min-width:0}.failed-round-raw pre{margin:0;max-block-size:16rem;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
 </style>
