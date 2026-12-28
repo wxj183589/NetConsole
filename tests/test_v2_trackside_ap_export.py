@@ -137,6 +137,8 @@ def test_native_export_rejects_a_stale_settings_version_until_the_page_refreshes
     page_query = {"site_id": str(site.site_id), "requested_launch_id": _LAUNCH}
     selected = {**page_query, "mode": "selected", "selected_ids": str(ap)}
     filtered = {**page_query, "mode": "filtered", "ap_name": "unplanned"}
+    anomaly_flag = {"optical_anomaly_only": "1"}
+    anomaly_filter = {**page_query, "mode": "filtered", **anomaly_flag}
 
     with TestClient(app) as client:
         page = client.get(path, params=page_query, headers=headers).json()
@@ -144,9 +146,16 @@ def test_native_export_rejects_a_stale_settings_version_until_the_page_refreshes
         assert page["items"][0]["ap_business_optical_status"] == "normal"
         matching = client.get(path + "/export", params={**selected, "expected_optical_settings_version": version}, headers=headers)
         assert matching.status_code == 200, matching.text
+        at_threshold = client.get(path + "/export", params={**anomaly_filter, "expected_optical_settings_version": version}, headers=headers)
+        assert at_threshold.status_code == 200, at_threshold.text
+        workbook = load_workbook(BytesIO(at_threshold.content), data_only=True)
+        try:
+            assert workbook["轨旁AP业务"].max_row == 1
+        finally:
+            workbook.close()
 
         settings.write_text(json.dumps({OPTICAL_RX_THRESHOLD_KEY: -7.4}), encoding="utf-8")
-        for export_query in (selected, filtered):
+        for export_query in (selected, filtered, anomaly_filter):
             stale = client.get(path + "/export", params={**export_query, "expected_optical_settings_version": version}, headers=headers)
             assert stale.status_code == 409, stale.text
             assert stale.json()["detail"] == "trackside AP optical Settings changed; refresh the business page and retry"
@@ -172,6 +181,31 @@ def test_native_export_rejects_a_stale_settings_version_until_the_page_refreshes
             assert workbook["轨旁AP业务"].cell(2, 14).value is True
         finally:
             workbook.close()
+
+        page = client.get(path, params={**page_query, **anomaly_flag}, headers=headers).json()
+        assert [str(row["fit_ap_id"]) for row in page["items"]] == [str(ap)]
+        version_key = {"expected_optical_settings_version": new_version}
+        anomaly = client.get(path + "/export", params={**anomaly_filter, **version_key}, headers=headers)
+        assert anomaly.status_code == 200, anomaly.text
+        workbook = load_workbook(BytesIO(anomaly.content), data_only=True)
+        try:
+            notes = dict(list(workbook["证据范围"].values)[1:])
+            assert notes["AP光衰业务筛选"] == "仅业务异常"
+            assert notes["Optical settings version"] == page["optical_settings_version"]
+            assert [row[1] for row in list(workbook["观测证据"].values)[1:]] == [str(ap)]
+        finally:
+            workbook.close()
+        for invalid in (
+            anomaly_filter,
+            {**selected, **anomaly_flag, **version_key},
+            {**anomaly_filter, **version_key, "selected_ids": str(ap)},
+            {**anomaly_filter, **version_key, "mode": "all"},
+            {**anomaly_filter, **version_key, "optical_anomaly_only": "0"},
+            {**filtered, **version_key, "optical_anomaly_only": "2"},
+        ):
+            assert client.get(path + "/export", params=invalid, headers=headers).status_code == 400
+        disabled = client.get(path + "/export", params={**filtered, "optical_anomaly_only": "0"}, headers=headers)
+        assert disabled.status_code == 200, disabled.text
 
 
 def test_workbook_marks_formal_station_conflict_without_discarding_independent_optical(inventory):  # noqa: F811

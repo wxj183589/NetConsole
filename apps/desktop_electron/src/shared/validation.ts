@@ -136,7 +136,7 @@ const DOWNLOAD_ENDPOINTS = [
   { pattern: /^\/api\/v2\/integer\/quick-ping\/history\/[1-9][0-9]{0,18}\/raw$/, query:new Set(['site_id','launch_id','session_id','probe_sequence','receipt_sha256','prior_launch_id']),required:new Set(['site_id','launch_id','session_id','probe_sequence','receipt_sha256']) },
   { pattern: v2MrAcRawDownloadPath, query:new Set(['site_id','requested_launch_id','device_id','address_id','role','session_id','receipt_sha256']),required:new Set(['site_id','requested_launch_id','device_id','address_id','role','session_id','receipt_sha256']) },
   { pattern: /^\/api\/v2\/integer\/catalog\/ac-fit-ap-resources\/export$/, query: new Set(['site_id','requested_launch_id','ac_id','address_id','role','address','source_id','generation_id','observed_at_ns','evidence']), required: new Set(['site_id','requested_launch_id','ac_id','address_id','role','address','source_id','generation_id','observed_at_ns','evidence']) },
-  { pattern: /^\/api\/v2\/integer\/catalog\/trackside-ap\/export$/,query:new Set(['site_id','requested_launch_id','mode','selected_ids','ap_name','station','station_id','organization_id','include_descendants','optical_state','association_state','planning_state','query','expected_optical_settings_version']),required:new Set(['site_id','requested_launch_id','mode']) },
+  { pattern: /^\/api\/v2\/integer\/catalog\/trackside-ap\/export$/,query:new Set(['site_id','requested_launch_id','mode','selected_ids','ap_name','station','station_id','organization_id','include_descendants','optical_state','association_state','planning_state','query','optical_anomaly_only','expected_optical_settings_version']),required:new Set(['site_id','requested_launch_id','mode']) },
   { pattern: /^\/api\/v2\/integer\/catalog\/switch-port-inventory\/optical-history\/export$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','interface','from_ns','before_ns','task_ids','session_ids','receipt_sha256s']), required: new Set(['site_id','requested_launch_id','device_id','address_id','interface','from_ns','before_ns','task_ids','session_ids','receipt_sha256s']) },
   { pattern: /^\/api\/v2\/integer\/local-diagnostic\/wireless-export$/, query: new Set(['site_id','requested_launch_id','scan_ref','rows','format']), required: new Set(['site_id','requested_launch_id','scan_ref','rows','format']) },
   { pattern: /^\/api\/v2\/integer\/catalog\/rail-base-data\/export$/, query: new Set(['site_id','requested_launch_id','category']), required: new Set(['site_id','requested_launch_id','category']) },
@@ -1181,10 +1181,13 @@ function validateArtifactEndpoint(apiPath: string, query: Record<string, string>
     const validId=(value:string|undefined)=>Boolean(value&&/^[1-9][0-9]{0,18}$/.test(value)&&BigInt(value)<=9223372036854775807n)
     const values=query.selected_ids?.split(',')??[]
     const filters=['ap_name','station','station_id','organization_id','include_descendants','planning_state','query'].filter(k=>k in query)
-    const evidence=['optical_state','association_state'].filter(k=>k in query)
+    const evidence=['optical_state','association_state','optical_anomaly_only'].filter(k=>k in query)
+    const anomalyOnly = query.optical_anomaly_only === '1'
     if(!validId(query.site_id)||!/^[a-f0-9]{32}$/.test(query.requested_launch_id)||!['selected','filtered'].includes(query.mode)
         ||(query.mode==='selected'?(!values.length||values.length>64||new Set(values).size!==values.length||!values.every(validId)||filters.length>0||evidence.length>0)
-          :('selected_ids' in query||!filters.some(k=>k!=='include_descendants')))
+          :('selected_ids' in query||(!anomalyOnly&&!filters.some(k=>k!=='include_descendants'))))
+        ||('optical_anomaly_only' in query&&!['0','1'].includes(query.optical_anomaly_only))
+        ||(anomalyOnly&&!query.expected_optical_settings_version)
         ||('optical_state' in query&&!['observed','rx_unavailable','ambiguous','not_observed','unavailable'].includes(query.optical_state))
         ||('association_state' in query&&!['reported_ip_match','ambiguous','not_observed','unavailable'].includes(query.association_state))
         ||('planning_state' in query&&!['segment_recorded','not_recorded'].includes(query.planning_state))

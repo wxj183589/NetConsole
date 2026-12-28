@@ -69,9 +69,9 @@ export interface TracksideApEvidenceFilters {
   planningState?: TracksideApBusinessRow['planning_state']
   opticalState?: TracksideApBusinessRow['ap_optical_state']
   associationState?: TracksideApBusinessRow['association_state']
+  opticalAnomalyOnly?: boolean
 }
 export interface TracksideApPageFilters extends TracksideApEvidenceFilters {
-  opticalAnomalyOnly?: boolean
   query?: string
 }
 export interface TracksideApBusinessPage {
@@ -143,6 +143,7 @@ function applyEvidenceFilters(params:URLSearchParams, filters:TracksideApEvidenc
     if (!Object.hasOwn(TRACKSIDE_ASSOCIATION_EVIDENCE_LABELS,filters.associationState)) throw new Error('关联筛选无效')
     params.set('association_state',filters.associationState)
   }
+  if (filters.opticalAnomalyOnly === true) params.set('optical_anomaly_only', '1')
 }
 export function tracksideApWorkbookQuery(scope:TracksideApBusinessScope,selection:{ids:IntegerWireId[]}|({filters:TracksideApFilters}&TracksideApEvidenceFilters&{query?:string}),
   expectedOpticalSettingsVersion?:string|null):Record<string,string>{
@@ -160,7 +161,8 @@ export function tracksideApWorkbookQuery(scope:TracksideApBusinessScope,selectio
   }
   applyTracksideQuery(params,selection.query)
   applyEvidenceFilters(params,selection)
-  if(!['ap_name','station','station_id','organization_id','planning_state','query'].some(k=>params.has(k)))throw new Error('请先应用明确筛选范围')
+  if (selection.opticalAnomalyOnly === true && expectedOpticalSettingsVersion == null) throw new Error('缺少光衰设置版本')
+  if(!['ap_name','station','station_id','organization_id','planning_state','query','optical_anomaly_only'].some(k=>params.has(k)))throw new Error('请先应用明确筛选范围')
   params.set('mode','filtered')
   return Object.fromEntries(params)
 }
@@ -168,7 +170,6 @@ export function tracksideApPath(scope: TracksideApBusinessScope, after?: Integer
   const params = tracksideFilterParams(scope, filters)
   applyTracksideQuery(params,filters.query)
   applyEvidenceFilters(params,filters)
-  if (filters.opticalAnomalyOnly === true) params.set('optical_anomaly_only', '1')
   params.set('limit', String(PAGE_LIMIT))
   if (after !== undefined) params.set('after_id', tracksideApId(after))
   return `/api/v2/integer/catalog/trackside-ap?${params}`

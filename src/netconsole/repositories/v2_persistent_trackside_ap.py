@@ -47,8 +47,9 @@ def validate_trackside_ap_evidence_filters(optical_state, association_state, pla
         raise ValueError("invalid trackside AP evidence filter")
 
 
-def matches_trackside_ap_evidence(row, optical_state, association_state, planning_state=None):
-    return ((planning_state is None or row["planning_state"] == planning_state)
+def matches_trackside_ap_evidence(row, optical_state, association_state, planning_state=None, *, optical_anomaly_only=False):
+    return ((not optical_anomaly_only or row["optical_abnormal"])
+        and (planning_state is None or row["planning_state"] == planning_state)
         and (optical_state is None or row["ap_optical_state"] == optical_state)
         and (association_state is None or row["association_state"] == association_state))
 
@@ -1041,8 +1042,8 @@ def _read_filtered_trackside_ap_business(site, *, after_id, limit, optical_state
                     scanned+=1
                     if scanned>_MAX_FILTER_SCAN:
                         raise TracksideEvidenceScopeLimit("AP evidence filtering exceeds bounded scan; narrow inventory scope")
-                    if ((not optical_anomaly_only or row["optical_abnormal"])
-                        and matches_trackside_ap_evidence(row,optical_state,association_state,planning_state)
+                    if (matches_trackside_ap_evidence(row,optical_state,association_state,planning_state,
+                            optical_anomaly_only=optical_anomaly_only)
                         and matches_trackside_ap_query(row,query)):
                         items.append(row)
                         if len(items)>limit:
