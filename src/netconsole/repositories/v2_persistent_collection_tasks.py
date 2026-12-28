@@ -1003,11 +1003,13 @@ def read_collection_history(
     site: _ReadOnlySite, *, operation: str, device_id: int | None, address_id: int | None,
     after_observed_at_ns: int = 0, before_observed_at_ns: int | None = None, limit: int = 100,
     after_task_id: int | None = None, collection_id: int | None = None, role: str | None = None,
-    include_lookahead: bool = False,
+    include_lookahead: bool = False, receipt_sha256: str | None = None,
 ) -> tuple[CollectionHistoryItem, ...]:
     _require_collection_read_domains(site, "history")
     if operation not in _OPERATIONS:
         raise ValueError("invalid collection History scope")
+    if receipt_sha256 is not None and (type(receipt_sha256) is not str or not _HEX64.fullmatch(receipt_sha256)):
+        raise ValueError("invalid collection History receipt digest")
     if role is not None and role not in _ROLES:
         raise ValueError("invalid collection History role")
     if collection_id is not None:
@@ -1047,6 +1049,9 @@ def read_collection_history(
         if role is not None:
             clauses.append("role=?")
             args.append(role)
+        if receipt_sha256 is not None:
+            clauses.append("raw_receipt_sha256=?")
+            args.append(receipt_sha256)
         if before is not None:
             clauses.append("observed_at_ns<?")
             args.append(before)

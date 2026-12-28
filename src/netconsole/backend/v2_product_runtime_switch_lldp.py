@@ -220,22 +220,23 @@ def _verify_native_lldp_current(site,root,held,row,target,*,native_required=True
     Reparse original pinned bytes rather than inventing one.
     """
     device,address,source,generation,stamp,digest,neighbors_json=row
+    # A same-time History row requires exact proof even if its locator or
+    # provenance differs from Current.
     rows=read_collection_history(site,operation="SWITCH_LLDP",device_id=device,address_id=address,
         after_observed_at_ns=stamp,before_observed_at_ns=stamp+1 if stamp<9223372036854775807 else None,limit=2)
-    # The private Profile can be lost or registered again. Exact historical
-    # target, source, generation and timestamp require terminal proof even
-    # when its locator is missing or damaged. Do not infer origin from a
-    # missing Profile or source name; imported provenance stays separate.
-    # Only an unindexed legacy peer observation may use this compatibility
-    # path. An existing target/time History row with a different provenance
-    # is conflicting evidence and must pass the exact checks below.
     if not native_required and not rows:
-        return
+        # A peer return may index terminal time later than the capture. Find
+        # its receipt before allowing the unindexed legacy path. Use the
+        # digest in SQL so intervening terminal rows cannot hide the proof.
+        rows=read_collection_history(site,operation="SWITCH_LLDP",device_id=device,address_id=address,
+            after_observed_at_ns=stamp,receipt_sha256=digest,limit=2)
+        if not rows:
+            return
     if len(rows)!=1:
         raise ValueError("LLDP Current terminal History not unique")
     item=rows[0]
-    if (item.observed_at_ns,item.source_id,item.generation_id,item.role,item.outcome,item.raw_receipt_sha256)!=(
-        stamp,source,generation,target.role,"OBSERVED",digest) or type(item.fact_count) is not int or item.fact_count<0:
+    if (item.source_id,item.generation_id,item.role,item.outcome,item.raw_receipt_sha256)!=(
+        source,generation,target.role,"OBSERVED",digest) or type(item.fact_count) is not int or item.fact_count<0:
         raise ValueError("LLDP Current terminal History unconfirmed")
     if (item.raw_locator or "").startswith("machine-transfer/"):
         # Imported History records terminal time. The original receipt must
@@ -250,8 +251,8 @@ def _verify_native_lldp_current(site,root,held,row,target,*,native_required=True
             raise ValueError("LLDP Current differs from imported original receipt observations")
         return
     locator=f"switch_lldp/session-{item.session_id}/1.raw"
-    if item.raw_locator!=locator:
-        raise ValueError("LLDP Current native Raw locator differs")
+    if item.observed_at_ns!=stamp or item.raw_locator!=locator:
+        raise ValueError("LLDP Current native timestamp or Raw locator differs")
     exact=_read_completed_raw_binding(site,operation=item.operation,locator=locator,source_id=source,generation_id=generation,
         device_id=device,address_id=address,role=target.role,fact_count=item.fact_count,receipt_sha256=digest)
     if exact!=item:
