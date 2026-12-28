@@ -200,7 +200,7 @@ def _install_task_raw(app: FastAPI, site, launch_id: str, runtime):
             scope = runtime.hold_site() if runtime is not None else nullcontext((site, None, None))
             with scope as (owned, root, __):
                 if runtime is None:
-                    selected, payload = read_closed_collection_raw(owned, task)
+                    selected, payload = read_closed_collection_raw(owned, task, require_failed_switch_proof=True)
                     evidence = selected
                     status = read_collection_task(owned, task)
                     if (selected.site_id, selected.task_id, selected.session_id, selected.raw_receipt_sha256) != (

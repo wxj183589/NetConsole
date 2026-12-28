@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from hashlib import sha256
+from ipaddress import ip_address
 import json
 from pathlib import Path
 import re
@@ -27,6 +28,7 @@ _ROLES = frozenset({"PRIMARY", "BACKUP"})
 _HEX32 = re.compile(r"[0-9a-f]{32}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _HOST_CLOSE_CONFIRMED_PREFIX = "HOST_CLOSE_UNCONFIRMED;CONFIRMED_"
+_NATIVE_SWITCH_RAW_DOMAINS = {"SWITCH_LLDP": "switch_lldp", "SWITCH_PORT_INVENTORY": "switch_port_inventory"}
 _COLLECTION_RAW_MAX_BYTES = 4 * 1024 * 1024
 _COLLECTION_RECEIPT_MAX_BYTES = 4096
 # Syslog segments carry metadata for up to 64 records per receipt.
@@ -1416,9 +1418,9 @@ def _require_failed_online_mr_evidence(item, error_code, address, *, raw, receip
         raise PermissionError("failed Online MR Raw receipt differs from original round identity")
 
 
-def _read_completed_raw_binding(site, *, operation, locator, source_id, generation_id, device_id, address_id, role, fact_count, receipt_sha256, allow_raw_only=False, allow_failed_optical=False, allow_cancelled=False, allow_failed_config=False, failed_online_mr_raw=None):
+def _read_completed_raw_binding(site, *, operation, locator, source_id, generation_id, device_id, address_id, role, fact_count, receipt_sha256, allow_raw_only=False, allow_failed_optical=False, allow_cancelled=False, allow_failed_config=False, failed_online_mr_raw=None, allow_failed_switch=False):
     allow_failed_mr = failed_online_mr_raw is not None
-    allow_failed = allow_failed_optical or allow_failed_config or allow_failed_mr
+    allow_failed = allow_failed_optical or allow_failed_config or allow_failed_mr or allow_failed_switch
     if allow_cancelled and (operation=="SYSLOG" or fact_count is not None or allow_raw_only or allow_failed):
         raise ValueError("cancelled Raw binding requires independently completed cancellation without Facts")
     if allow_failed_optical and (operation!="FIT_AP_OPTICAL" or fact_count is not None or allow_raw_only):
@@ -1427,6 +1429,8 @@ def _read_completed_raw_binding(site, *, operation, locator, source_id, generati
         raise ValueError("failed configuration Raw binding requires native capture without Facts")
     if allow_failed_mr and (operation != "MR_MESH_LINK" or fact_count is not None or allow_raw_only):
         raise ValueError("failed Online MR Raw binding requires native capture without Facts")
+    if allow_failed_switch and (operation not in _NATIVE_SWITCH_RAW_DOMAINS or fact_count is not None or allow_raw_only):
+        raise ValueError("failed switch Raw binding requires native capture without Facts")
     with site.transaction_guard(), closing(site._open("history")) as db:
         db.execute("BEGIN")
         _verify_collection_schema(db, "history")
@@ -1504,6 +1508,8 @@ def _read_completed_raw_binding(site, *, operation, locator, source_id, generati
         if allow_failed_mr:
             _require_confirmed_failed_online_mr_raw(db, item, task[0][-1],
                 raw=failed_online_mr_raw[0], receipt=failed_online_mr_raw[1])
+        if allow_failed_switch and not _is_confirmed_native_close(item.observed_at_ns, task[0][-1]):
+            raise PermissionError("failed switch Raw requires the committed native close confirmation")
     return item
 
 
@@ -1556,6 +1562,55 @@ def _verify_config_save_force_attempt(site, admission, outcome, locator, complet
     attempt, _ = verify_save_force_intent(original, original_receipt, admission)
     if classify_save_force_response(reply, attempt, original_receipt) != outcome:
         raise ValueError("configuration write outcome differs from exact Raw response evidence")
+
+
+def _require_confirmed_failed_switch_raw(site, item, payload, receipt):
+    domain = _NATIVE_SWITCH_RAW_DOMAINS[item.operation]
+    if item.raw_locator != f"{domain}/session-{item.session_id}/1.raw" or item.role not in _ROLES:
+        raise PermissionError("failed switch Raw requires its original native slot and role")
+    verified = _read_completed_raw_binding(
+        site, operation=item.operation, locator=item.raw_locator, source_id=item.source_id,
+        generation_id=item.generation_id, device_id=item.device_id, address_id=item.address_id,
+        role=item.role, fact_count=item.fact_count, receipt_sha256=item.raw_receipt_sha256,
+        allow_failed_switch=True,
+    )
+    if verified != item:
+        raise PermissionError("failed switch Raw original binding changed")
+
+    metadata = json.loads(receipt)
+    if item.operation == "SWITCH_LLDP":
+        from netconsole.application.rail_transit.v2_integer_trackside_switch import IntegerTracksideSwitchRequest
+        from netconsole.application.rail_transit.v2_persistent_switch_lldp import _switch_lldp_receipt
+
+        scope = metadata.get("request")
+        address = metadata.get("address")
+        if type(scope) is not dict or type(address) is not str or "%" in address:
+            raise PermissionError("failed switch LLDP Raw requires its original request and endpoint")
+        canonical = ip_address(address)
+        if str(canonical) != address or canonical.is_unspecified or canonical.is_multicast or address == "255.255.255.255":
+            raise PermissionError("failed switch LLDP Raw endpoint is invalid")
+        request = IntegerTracksideSwitchRequest(
+            item.site_id, item.source_id, item.generation_id, scope.get("local_device_id"),
+            item.device_id, item.address_id, item.role,
+        )
+        expected = _switch_lldp_receipt(
+            request, address, item.session_id, payload, item.observed_at_ns, vendor=metadata.get("vendor", "H3C"),
+        )
+    else:
+        from netconsole.application.rail_transit.v2_persistent_switch_port_capture import _receipt
+        from netconsole.application.rail_transit.v2_persistent_switch_ports import IntegerSwitchPortCapture
+
+        envelope = json.loads(payload)
+        scope = envelope.get("scope") if type(envelope) is dict else None
+        if type(scope) is not dict or scope != metadata.get("capture"):
+            raise PermissionError("failed switch port Raw requires its original capture scope")
+        target = IntegerSwitchPortCapture(
+            item.site_id, item.source_id, item.generation_id, item.device_id, item.address_id,
+            scope.get("approved_address"), vendor=scope.get("vendor", "H3C"),
+        )
+        expected = _receipt(target, item.session_id, payload, item.observed_at_ns)
+    if receipt != expected:
+        raise PermissionError("failed switch Raw receipt differs from its committed capture")
 
 
 def read_collection_raw_evidence(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHistoryItem, bytes, bytes]:
@@ -1659,6 +1714,9 @@ def read_exact_persisted_task_raw_evidence(
         raise PermissionError("persisted Raw task/receipt scope changed")
     if item.operation=="SYSLOG":
         raise PermissionError("Syslog requires its exact segment proof reader")
+    if item.outcome == "FAILED" and item.operation in _NATIVE_SWITCH_RAW_DOMAINS:
+        _require_confirmed_failed_switch_raw(site, item, payload, receipt)
+        return item, payload, receipt
     if item.operation == "CONFIG_SAVE_FORCE":
         _require_raw_tasks_history_binding(site, item)
         return item, payload, receipt
@@ -1685,11 +1743,16 @@ def read_exact_persisted_task_raw_evidence(
     return item, payload, receipt
 
 
-def read_closed_collection_raw(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHistoryItem, bytes]:
+def read_closed_collection_raw(
+    site: _ReadOnlySite, task_id: int, *, require_failed_switch_proof: bool = False,
+) -> tuple[CollectionHistoryItem, bytes]:
     """Return closed History Raw only when its original Tasks binding agrees."""
     with site.transaction_guard():
-        item, payload, _receipt = read_collection_raw_evidence(site, task_id)
-        _require_raw_tasks_history_binding(site, item)
+        item, payload, receipt = read_collection_raw_evidence(site, task_id)
+        if require_failed_switch_proof and item.outcome == "FAILED" and item.operation in _NATIVE_SWITCH_RAW_DOMAINS:
+            _require_confirmed_failed_switch_raw(site, item, payload, receipt)
+        else:
+            _require_raw_tasks_history_binding(site, item)
     return item, payload
 
 
