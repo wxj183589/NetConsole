@@ -2,6 +2,7 @@
 import { onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { getAcFitApHistoryEventPage, type AcFitApHistoryEvent, type AcFitApHistoryEventPage } from '../../api/v2AcFitApHistoryEvents'
+import { connectionHistoryMac, getAcFitApConnectionHistoryPage, type AcFitApConnectionObservation } from '../../api/v2AcFitApConnectionHistory'
 import { getV2PersistedTaskRawEvidence } from '../../api/v2CollectionHistory'
 
 const props = defineProps<{
@@ -9,6 +10,7 @@ const props = defineProps<{
   launchId: string
   acId: string | number
   addressId: string | number
+  endpoint?: { role: 'PRIMARY' | 'BACKUP'; address: string }
 }>()
 
 const visible = ref(false)
@@ -17,6 +19,7 @@ const error = ref('')
 const page = ref<AcFitApHistoryEventPage>()
 const pages = ref<AcFitApHistoryEventPage[]>([])
 const rawPreview = ref<{ snapshot: string; taskId: string; sessionId: string; text: string | null; truncated: boolean }>()
+const connectionObservation = ref<AcFitApConnectionObservation['record']>()
 const rawLoading = ref(false)
 const rawError = ref('')
 const fromNs = ref<number>()
@@ -79,6 +82,7 @@ function clearRaw() {
   rawController?.abort()
   rawController = undefined
   rawPreview.value = undefined
+  connectionObservation.value = undefined
   rawError.value = ''
   rawLoading.value = false
 }
@@ -114,11 +118,49 @@ async function openRaw(event: AcFitApHistoryEvent, previous: boolean) {
   }
 }
 
+async function openConnectionRecord(event: AcFitApHistoryEvent) {
+  const endpoint = props.endpoint
+  const apMac = connectionHistoryMac(event.ap_mac ?? '')
+  const siteId = String(props.siteId), launchId = props.launchId
+  const acId = String(props.acId), addressId = String(props.addressId)
+  if (!visible.value || !endpoint || !apMac || event.session_id === undefined || !pages.value.some(page =>
+    String(page.site_id) === siteId && page.launch_id === launchId && String(page.ac_id) === acId
+      && String(page.address_id) === addressId && page.events.includes(event),
+  )) return
+
+  clearRaw()
+  const request = rawController = new AbortController()
+  const fromNs = event.observed_at_ns
+  const taskId = BigInt(event.task_id)
+  const after = taskId > 1n ? { observed_at_ns: fromNs, task_id: String(taskId - 1n) } : undefined
+  rawLoading.value = true
+  try {
+    const result = await getAcFitApConnectionHistoryPage(
+      { siteId, launchId, acId, addressId, role: endpoint.role, address: endpoint.address, apMac },
+      { fromNs, beforeNs: String(BigInt(fromNs) + 1n), after, signal: request.signal },
+    )
+    if (rawController !== request) return
+    const matches = result.observations.filter(row => row.task_id === String(event.task_id)
+      && row.session_id === String(event.session_id) && row.observed_at_ns === fromNs
+      && row.raw_receipt_sha256 === event.raw_receipt_sha256 && row.reason === null
+      && row.record?.apid === String(event.apid))
+    if (matches.length !== 1) throw new Error('未核实所选快照的 AP 连接记录。')
+    connectionObservation.value = matches[0]?.record
+  } catch (cause) {
+    if (rawController === request) rawError.value = cause instanceof Error ? cause.message : 'AC 连接记录读取失败'
+  } finally {
+    if (rawController === request) {
+      rawController = undefined
+      rawLoading.value = false
+    }
+  }
+}
+
 watch(visible, value => {
   if (!value) clearRaw()
 })
 
-watch(() => [props.siteId, props.launchId, props.acId, props.addressId], () => {
+watch(() => [props.siteId, props.launchId, props.acId, props.addressId, props.endpoint?.role, props.endpoint?.address], () => {
   controller?.abort()
   clearRaw()
   requestVersion++
@@ -159,9 +201,16 @@ onBeforeUnmount(() => {
             @click="openRaw(event, true)">前一快照回显</el-button>
           <el-button v-if="event.session_id !== undefined" link type="primary" data-testid="ac-fit-ap-history-current-raw" :disabled="rawLoading"
             @click="openRaw(event, false)">当前快照回显</el-button>
+          <el-button v-if="endpoint && event.session_id !== undefined && connectionHistoryMac(event.ap_mac ?? '')"
+            link type="primary" data-testid="ac-fit-ap-history-connection-record" :disabled="rawLoading"
+            @click="openConnectionRecord(event)">查看当次连接记录</el-button>
         </p>
-        <p v-if="rawLoading" role="status">正在核验连接记录 Raw…</p>
+        <p v-if="rawLoading" role="status">正在核验连接记录证据…</p>
         <el-alert v-if="rawError" :title="rawError" type="error" :closable="false" show-icon />
+        <div v-if="connectionObservation" data-testid="ac-fit-ap-history-connection-observation">
+          <p>{{ connectionObservation.ap_name }} · APID {{ connectionObservation.apid }} · {{ connectionObservation.state }}</p>
+          <p>设备记录时间 {{ connectionObservation.device_time }}<template v-if="connectionObservation.ip"> · {{ connectionObservation.ip }}</template></p>
+        </div>
         <div v-if="rawPreview" class="event-raw-preview" data-testid="ac-fit-ap-history-raw-preview">
           <p>{{ rawPreview.snapshot }} · 任务 {{ rawPreview.taskId }} · 会话 {{ rawPreview.sessionId }}</p>
           <p v-if="rawPreview.text === null">该快照未采集连接记录命令。</p>

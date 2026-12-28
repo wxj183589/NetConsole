@@ -2314,7 +2314,9 @@ function formatBytes(value: number): string {
             <AcFitApHistoryEvents
               v-if="nativeHistorySiteId && nativeAcResourceAddress"
               :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId"
-              :ac-id="nativeControllerDetail.device.device_id" :address-id="nativeAcResourceAddress.address_id" />
+              :ac-id="nativeControllerDetail.device.device_id" :address-id="nativeAcResourceAddress.address_id"
+              :endpoint="nativeAcResourceAddress.role === 'PRIMARY' || nativeAcResourceAddress.role === 'BACKUP'
+                ? { role: nativeAcResourceAddress.role, address: nativeAcResourceAddress.address } : undefined" />
             <NativeApConnectionEvidence v-if="nativeApConnectionEvidenceTarget"
               :target="nativeApConnectionEvidenceTarget" />
           </div>

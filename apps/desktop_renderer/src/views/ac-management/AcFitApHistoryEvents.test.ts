@@ -4,10 +4,15 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 import { defineComponent, h } from 'vue'
 import { getAcFitApHistoryEventPage, type AcFitApHistoryEventPage } from '../../api/v2AcFitApHistoryEvents'
+import { getAcFitApConnectionHistoryPage, type AcFitApConnectionHistoryPage } from '../../api/v2AcFitApConnectionHistory'
 import { getV2PersistedTaskRawEvidence } from '../../api/v2CollectionHistory'
 import AcFitApHistoryEvents from './AcFitApHistoryEvents.vue'
 
 vi.mock('../../api/v2AcFitApHistoryEvents', () => ({ getAcFitApHistoryEventPage: vi.fn() }))
+vi.mock('../../api/v2AcFitApConnectionHistory', async importOriginal => ({
+  ...await importOriginal<typeof import('../../api/v2AcFitApConnectionHistory')>(),
+  getAcFitApConnectionHistoryPage: vi.fn(),
+}))
 vi.mock('../../api/v2CollectionHistory', () => ({ getV2PersistedTaskRawEvidence: vi.fn() }))
 vi.mock('element-plus', async (importOriginal) => {
   const actual = await importOriginal<typeof import('element-plus')>()
@@ -36,7 +41,8 @@ const raw = (outputs: Record<string, string>) => new TextEncoder().encode(JSON.s
 async function openHistoryWithEvidence() {
   vi.mocked(getAcFitApHistoryEventPage).mockReset().mockResolvedValue({ ...second, events: [event] })
   const wrapper = mount(AcFitApHistoryEvents, {
-    props: { siteId: 1, launchId: 'a'.repeat(32), acId: 2, addressId: 3 },
+    props: { siteId: 1, launchId: 'a'.repeat(32), acId: 2, addressId: 3,
+      endpoint: { role: 'BACKUP', address: '192.0.2.23' } },
     global: {
       stubs: {
         'el-button': defineComponent({ emits: ['click'], setup(_, { emit, slots }) { return () => h('button', { onClick: () => emit('click') }, slots.default?.()) } }),
@@ -52,6 +58,55 @@ async function openHistoryWithEvidence() {
 }
 
 describe('AC FIT-AP history events consumer', () => {
+  it('reads the original connection time from the old AC event without a Current AP row', async () => {
+    const connectionPage: AcFitApConnectionHistoryPage = {
+      site_id: '1', launch_id: 'a'.repeat(32), ac_id: '2', address_id: '3', role: 'BACKUP',
+      address: '192.0.2.23', ap_mac: event.ap_mac, from_ns: event.observed_at_ns, before_ns: '1780040000001',
+      observations: [{
+        task_id: event.task_id, session_id: event.session_id, observed_at_ns: event.observed_at_ns,
+        reason: null, raw_receipt_sha256: event.raw_receipt_sha256, fact_count: 1,
+        record: { ap_name: 'AP-01', apid: event.apid, state: 'Offline', ip: '192.0.2.31', device_time: '12-28 15:00:01' },
+      }],
+      next_cursor: null,
+    }
+    const read = vi.mocked(getAcFitApConnectionHistoryPage).mockReset().mockResolvedValueOnce(connectionPage)
+    const wrapper = await openHistoryWithEvidence()
+    try {
+      const open = wrapper.get('[data-testid="ac-fit-ap-history-connection-record"]')
+      await open.trigger('click')
+      await flushPromises()
+      expect(read).toHaveBeenCalledExactlyOnceWith({
+        siteId: '1', launchId: 'a'.repeat(32), acId: '2', addressId: '3', role: 'BACKUP',
+        address: '192.0.2.23', apMac: event.ap_mac,
+      }, {
+        fromNs: event.observed_at_ns, beforeNs: '1780040000001',
+        after: { observed_at_ns: event.observed_at_ns, task_id: '30' }, signal: expect.any(AbortSignal),
+      })
+      expect(wrapper.get('[data-testid="ac-fit-ap-history-connection-observation"]').text()).toContain('12-28 15:00:01')
+
+      const observation = connectionPage.observations[0]!
+      read.mockResolvedValueOnce({ ...connectionPage, observations: [{ ...observation, record: {
+        ...observation.record!, apid: '9', device_time: '12-28 15:01:01',
+      } }] })
+      await open.trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="ac-fit-ap-history-connection-observation"]').exists()).toBe(false)
+      expect(wrapper.text()).not.toContain('12-28 15:01:01')
+
+      let finishRead!: (page: AcFitApConnectionHistoryPage) => void
+      read.mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve }))
+      await open.trigger('click')
+      const signal = read.mock.calls.at(-1)?.[1].signal
+      await wrapper.setProps({ endpoint: { role: 'PRIMARY', address: '192.0.2.23' } })
+      expect(signal?.aborted).toBe(true)
+      finishRead(connectionPage)
+      await flushPromises()
+      expect(wrapper.find('[data-testid="ac-fit-ap-history-connection-observation"]').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('reads each event snapshot with its exact task, session and receipt', async () => {
     vi.mocked(getV2PersistedTaskRawEvidence).mockReset()
       .mockResolvedValueOnce(raw({ 'display wlan ap all connection-record': 'AP-01 Run 12-28 15:00:00' }))
