@@ -241,7 +241,7 @@ def _seed_copy_reader_http_fixture(source, *, quick_ping_fault=None):
         ])
     # The manifest independently binds this synthetic completed Tasks/History pair.
     with closing(sqlite3.connect(source.directory / "tasks.sqlite3")) as db, db:
-        db.execute(foundation._QUICK_PING_ADMISSION_DDL)
+        db.execute(foundation._FORMAL_QUICK_PING_SCHEMA["tasks"][1])
         db.execute("INSERT INTO tasks(task_id,state) VALUES (?,?)",
                    (110, "DISPATCH_CLAIMED" if quick_ping_fault == "pending" else "COMPLETED"))
         db.execute("INSERT INTO sessions(session_id,task_id,source_id,generation_id) VALUES (?,?,?,?)",

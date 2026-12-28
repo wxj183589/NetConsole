@@ -193,7 +193,7 @@ def test_product_copy_child_actual_private_pipe_and_http_never_selects_original(
     from netconsole.backend import v2_persistent_copy_catalog as copy_app
     from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider
 
-    f, result, _, operator, record, stage, source_before, copy_before = reader_copy
+    f, result, device, operator, record, stage, source_before, copy_before = reader_copy
     stage(record)
     with reader.hold_approved_product_copy_reader(operator) as (enrollment, _):
         digest = reader.copy_reader_binding(enrollment)
@@ -237,6 +237,16 @@ def test_product_copy_child_actual_private_pipe_and_http_never_selects_original(
                 response = httpx.get(base + _PREFIX + "/catalog/devices", params={"site_id": str(result.site_id)},
                                      headers=_HEADERS, timeout=5, trust_env=False)
                 assert response.json()["items"][0]["name"] == "Copied switch"
+                history = httpx.get(
+                    base + _PREFIX + "/history-index",
+                    params={
+                        "site_id": str(result.site_id), "requested_launch_id": _LAUNCH,
+                        "kind": "HEARTBEAT", "device_id": str(device), "address_id": "2",
+                        "role": "PRIMARY", "received_from": "2026-12-22T00:00:00.000Z",
+                        "received_before": "2026-12-22T01:00:00.000Z", "limit": 1,
+                    }, headers=_HEADERS, timeout=5, trust_env=False,
+                )
+                assert history.status_code == 200 and history.json()["items"][0]["run_id"] == 10
                 assert httpx.post(base + _PREFIX + "/catalog/devices", json={}, headers=_HEADERS,
                                   timeout=5, trust_env=False).status_code == 405
                 sender.write(json.dumps(command) + "\n")
@@ -511,14 +521,13 @@ def test_copy_shutdown_cancels_actual_sqlite_history_worker_and_drains(reader_co
 
 @pytest.mark.parametrize("fault", [None, "different-root", "different-root-file", "changed-ready", "revoked"])
 def test_native_copy_return_revalidates_original_ready_scope_before_any_host_action(
-    enrolled, monkeypatch, fault,  # noqa: F811
+    enrolled, monkeypatch, tmp_path, fault,  # noqa: F811
 ):
     """Actual private product handoff; opaque old binding never authorizes changed DATA."""
     import os
     from contextlib import nullcontext
     from dataclasses import replace
     from io import StringIO
-    from pathlib import Path
     from threading import Thread
     from time import monotonic, sleep
     from types import SimpleNamespace
@@ -535,7 +544,8 @@ def test_native_copy_return_revalidates_original_ready_scope_before_any_host_act
                                      "a"*64, enrollment.approved_ready_marker_sha256)
     digest = reader.copy_origin_binding(receipt)
     before = _snapshot(enrollment.root)
-    operator = Path(Path.cwd().anchor) / "synthetic-appdata" / "NetConsole-V2-Operator"
+    operator = tmp_path / "NetConsole-V2-Operator"
+    operator.mkdir()
     selection = SimpleNamespace(location=object(), site_id=receipt.site_id, additive=False)
     monkeypatch.setattr(child, "read_fixed_catalog_selection", lambda _: selection)
     monkeypatch.setattr(child, "read_fixed_catalog_roster", lambda *_: {})

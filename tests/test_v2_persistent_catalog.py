@@ -77,7 +77,7 @@ def enrolled(monkeypatch, tmp_path):
         assert path == root
         if path.is_symlink():
             raise ValueError("test emulation rejected linked root")
-        yield SimpleNamespace(volume_id=f"{_VOLUME:016x}", file_id=_ROOT_ID)
+        yield SimpleNamespace(canonical_root=root, volume_id=f"{_VOLUME:016x}", file_id=_ROOT_ID)
 
     class WindowsFiles:
         def open_checked(self, path, stack, *, directory, read_control, snapshot_reader):

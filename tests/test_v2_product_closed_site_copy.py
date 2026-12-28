@@ -237,6 +237,12 @@ def test_real_child_pipe_copies_only_after_lease_exit_and_proof(approved_closed_
     def runtime(_path):
         yield
 
+    @contextmanager
+    def log_root(path):
+        assert path == f.receipt.root
+        yield SimpleNamespace(canonical_root=path, volume_id=f.receipt.root_volume_id,
+                              file_id=f.receipt.root_file_id)
+
     def missing(*_args):
         raise FileNotFoundError
 
@@ -261,6 +267,7 @@ def test_real_child_pipe_copies_only_after_lease_exit_and_proof(approved_closed_
     monkeypatch.setattr(child, "read_static_catalog_import_approval", missing)
     monkeypatch.setattr(child, "rotate_stopped_product_native_launch", missing)
     monkeypatch.setattr(native, "pin_operator_private_windows_profile", runtime)
+    monkeypatch.setattr(native, "pin_persistent_windows_root", log_root)
     monkeypatch.setattr(child, "copy_closed_product_site", copy_after_close)
     if mode == "proof-failure":
         monkeypatch.setattr(child, "persist_product_native_launch_closed", missing)
