@@ -1161,6 +1161,56 @@ it('queries three independent native history sources over the same selected addr
   } finally { wrapper.unmount() }
 })
 
+it.each(['page', 'time range'] as const)('reads Quick Ping Raw from ordinary history and invalidates it on %s changes', async change => {
+  const captureLaunchId = change === 'page' ? row.capture_launch_id : binding.launchId
+  const receipt = 'd'.repeat(64)
+  const selected = { ...row, sequence: 1, capture_launch_id: captureLaunchId }
+  const probe = { probe_sequence: 1, received_at: selected.received_at, outcome: 'REPLY', rtt_ms: 3, raw_receipt_sha256: receipt }
+  mocks.ready.mockResolvedValue({ ...wire, status: 'ready', profile: 'persistent-readonly', model: 'netconsole-v2-integer', schema_version: 1, enrolled_history_read: true })
+  mocks.index.mockResolvedValueOnce({ items: [selected], has_more: true, next_cursor: { received_utc: selected.received_utc, collection_id: 8, sequence: 1 } })
+    .mockResolvedValueOnce({ items: [], has_more: false, next_cursor: null })
+  mocks.facts.mockResolvedValue({ ...wire, model: 'netconsole-v2-integer', schema_version: 1, task_id: 6, session_id: 8,
+    source_id: 4, generation_id: 5, has_more: false, next_cursor: null,
+    ...(captureLaunchId !== binding.launchId ? { prior_launch_id: captureLaunchId } : {}),
+    evidence: 'ENROLLED_TASKS_RAW_FACTS_RECONCILED', target: { device_id: 17, address_id: 13, role: 'BACKUP', approved_address: '10.0.0.3' },
+    facts: [probe],
+  })
+  const wrapper = open()
+  try {
+    await flushPromises()
+    const button = (label: string) => wrapper.findAll('button').find(item => item.text() === label)!
+    wrapper.findAllComponents({ name: 'ElSelect' })[1]!.vm.$emit('update:modelValue', '17'); await flushPromises()
+    wrapper.findAllComponents({ name: 'ElSelect' })[2]!.vm.$emit('update:modelValue', '13')
+    const picker = wrapper.findComponent({ name: 'ElDatePicker' })
+    picker.vm.$emit('update:modelValue', [new Date('2026-12-21T00:00:00Z'), new Date('2026-12-22T00:00:00Z')]); await flushPromises()
+    await button('查询回放').trigger('click'); await flushPromises()
+    await button('查看采样').trigger('click'); await flushPromises()
+
+    const rawButton = '[data-testid="combined-quick-ping-raw-read"]'
+    const preview = '[data-testid="combined-quick-ping-raw-preview"]'
+    expect(wrapper.get(rawButton).text()).toBe('读取探测 2 原文')
+    expect(readQuickPingRaw).not.toHaveBeenCalled()
+    readQuickPingRaw.mockResolvedValueOnce(new TextEncoder().encode('verified probe'))
+    await wrapper.get(rawButton).trigger('click'); await flushPromises()
+    expect(readQuickPingRaw).toHaveBeenCalledExactlyOnceWith(binding, {
+      task_id: '6', collection_id: '8', sequence: 1, capture_launch_id: captureLaunchId, receipt_sha256: receipt,
+    }, expect.any(AbortSignal))
+    expect(wrapper.get(preview).text()).toBe('verified probe')
+
+    let complete!: (bytes: Uint8Array) => void
+    readQuickPingRaw.mockReturnValueOnce(new Promise<Uint8Array>(resolve => { complete = resolve }))
+    await wrapper.get(rawButton).trigger('click'); await flushPromises()
+    const signal = readQuickPingRaw.mock.calls[1]![2]
+    if (change === 'page') await button('下一页').trigger('click')
+    else picker.vm.$emit('update:modelValue', [new Date('2026-12-21T01:00:00Z'), new Date('2026-12-22T00:00:00Z')])
+    await flushPromises()
+    expect(signal.aborted).toBe(true)
+    complete(new TextEncoder().encode('stale probe')); await flushPromises()
+    expect(wrapper.find(rawButton).exists()).toBe(false)
+    expect(wrapper.find(preview).exists()).toBe(false)
+  } finally { wrapper.unmount() }
+})
+
 it.each(['read', 'switch', 'stop', 'copy', 'machine-return', 'different-source', 'missing-receipt'] as const)
 ('checks combined history Quick Ping Raw for %s', async (action) => {
   const receipt = 'c'.repeat(64)
