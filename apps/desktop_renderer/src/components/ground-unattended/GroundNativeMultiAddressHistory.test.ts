@@ -181,11 +181,21 @@ it('merges independent local and peer Mesh commands by original receive nanoseco
   wrapper.unmount()
 })
 
-it('reads and saves the selected local MR command by its original task, session and receipt', async () => {
+it.each(['UTF-8', 'GB18030'] as const)('reads and saves the selected %s local MR command by its original task, session and receipt', async (encoding) => {
   const local = { ...targets[0]!, kind: 'MR_MESH_LINK' as const, peer: false }
   const peer = { ...local, peer: true }
   const ns = BigInt(Date.parse(binding.from)) * 1_000_000n
-  const payload = new TextEncoder().encode('original second command')
+  const previewLimit = 64 * 1024
+  const payload = encoding === 'UTF-8' ? new TextEncoder().encode('original second command')
+    : new Uint8Array(previewLimit + 1).fill(0x41)
+  if (encoding === 'GB18030') {
+    // GB18030 for 测试中, with the final character split at the preview limit.
+    payload.set([0xb2, 0xe2, 0xca, 0xd4, 0xd6, 0xd0], previewLimit - 5)
+  }
+  const expectedPreviewEnd = encoding === 'UTF-8' ? 'original second command'
+    : '测试\n【仅显示前 64 KiB，完整原始响应已核证】'
+  const tampered = payload.slice()
+  tampered[tampered.length - 1] = tampered[tampered.length - 1]! ^ 1
   const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', payload)),
     byte => byte.toString(16).padStart(2, '0')).join('')
   const observed = {
@@ -205,14 +215,14 @@ it('reads and saves the selected local MR command by its original task, session 
   mesh.mockImplementation(async (_selection, options) => ({
     items: options.peer ? [returned] : [first, second, incomplete], has_more: false, next_cursor: null,
   }))
-  const rawResponse = (body: Uint8Array<ArrayBuffer> | string, receipt: string) => new Response(body, {
+  const rawResponse = (body: Uint8Array<ArrayBuffer>, receipt: string) => new Response(body, {
     headers: { 'cache-control': 'no-store', 'x-netconsole-raw-receipt-sha256': receipt,
       'x-netconsole-raw-payload-sha256': digest },
   })
   let resolveFirst!: (response: Response) => void
   const fetchRaw = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>()
     .mockImplementationOnce(() => new Promise(resolve => { resolveFirst = resolve }))
-    .mockResolvedValueOnce(rawResponse('changed bytes', second.raw_receipt_sha256))
+    .mockResolvedValueOnce(rawResponse(tampered, second.raw_receipt_sha256))
     .mockResolvedValueOnce(rawResponse(payload, second.raw_receipt_sha256))
   vi.stubGlobal('fetch', fetchRaw)
   download.mockReset().mockResolvedValueOnce({ status: 'cancelled' }).mockResolvedValueOnce({ status: 'saved' })
@@ -245,7 +255,7 @@ it('reads and saves the selected local MR command by its original task, session 
     await expect.poll(() => wrapper.findAll('[role="alert"]')[0]?.text()).toContain('核证失败')
     expect(wrapper.find(preview).exists()).toBe(false)
     await wrapper.get(read).trigger('click')
-    await expect.poll(() => wrapper.findAll(preview)[0]?.text()).toBe('original second command')
+    await expect.poll(() => wrapper.findAll(preview)[0]?.text().slice(-expectedPreviewEnd.length)).toBe(expectedPreviewEnd)
     const secondRead = new URL(String(fetchRaw.mock.calls[2]?.[0]), 'http://localhost')
     expect(secondRead.pathname).toBe('/api/v2/integer/history-index/mr-mesh/22/result/raw')
     expect(Object.fromEntries(secondRead.searchParams)).toEqual(exactQuery(second.session_id, second.raw_receipt_sha256))
