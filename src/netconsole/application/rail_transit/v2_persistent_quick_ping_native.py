@@ -15,7 +15,7 @@ from time import monotonic
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import TrustedQuickPingDispatchApproval
 from netconsole.application.rail_transit.v2_persistent_quick_ping_raw import TrustedQuickPingRawSlot
 from netconsole.application.rail_transit.v2_persistent_quick_ping_runner import (
-    BoundedQuickPingRawRun, _BoundedQuickPingOwner, _ProvenQuickPingPrelaunchRejection,
+    BoundedQuickPingRawRun, QuickPingStopped, _BoundedQuickPingOwner, _ProvenQuickPingPrelaunchRejection,
 )
 from netconsole.core.ping.fping_v5_runner import FPING_OUTPUT_LIMIT, _stop_process, resolve_fping_v5_paths
 from netconsole.core.runtime_environment import runtime_mode
@@ -281,6 +281,9 @@ class WindowsDesktopQuickPingAdapter:
 
     def release_after_confirmed_exit(self) -> bool:
         return self._owner.release_after_confirmed_exit()
+
+    def take_recovered_stop(self) -> QuickPingStopped | None:
+        return self._owner.take_recovered_stop()
 
 
 class WindowsDetachedQuickPingTrial:

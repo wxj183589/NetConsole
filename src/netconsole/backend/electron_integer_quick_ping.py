@@ -85,12 +85,16 @@ class IntegerQuickPingDesktopApplication:
 
     def retry_stop_finalization(self) -> bool:
         """Finish only this application's retained owner-confirmed stop."""
-        stopped = self._pending_stop
-        if stopped is None:
+        if self._pending_stop is None:
+            self._pending_stop = self.take_recovered_stop()
+        if self._pending_stop is None:
             return False
-        finish_stopped_quick_ping(self._approval, stopped, retry=True)
+        finish_stopped_quick_ping(self._approval, self._pending_stop, retry=True)
         self._pending_stop = None
         return True
+
+    def take_recovered_stop(self) -> QuickPingStopped | None:
+        return self._adapter.take_recovered_stop()
 
     def persist_completion(self, completion: PublishedQuickPingCompletion) -> bool:
         """Publish only via the optional protected Host writer."""
