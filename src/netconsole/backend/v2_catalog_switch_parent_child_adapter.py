@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from hashlib import sha256
+from sqlite3 import DatabaseError
 from threading import RLock
 
 from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
@@ -218,7 +219,22 @@ class CatalogSwitchParentChildAdapter:
             except (AttributeError, LookupError, OSError, PermissionError, RuntimeError, TypeError, ValueError):
                 return False
             return isinstance(evidence, ParentChildEvidence) and evidence.outcome in _TERMINAL_OUTCOMES
-        result = prepared.coordinator.cancel_exact_task(self._service.scheduler, task_id, session_id)
+        coordinator, scheduler = prepared.coordinator, self._service.scheduler
+        result = coordinator.cancel_exact_task(scheduler, task_id, session_id)
+        if result.get("drain") == "DRAIN_PENDING":
+            try:
+                target = (prepared.device_id, prepared.address_id, prepared.request_id)
+                admission = prepared.owner._drain_admission()
+                if (admission.task_id, admission.session_id) != (task_id, session_id) or (
+                    coordinator.exact_dispatch_owner(*target) is not prepared.owner
+                ):
+                    return False
+                if not self._service.recover(prepared.operation, *target):
+                    return False
+            except (OSError, RuntimeError, ValueError, DatabaseError):
+                return False
+            # Native recovery can finish before the original scheduler job exits.
+            result = coordinator.cancel_exact_task(scheduler, task_id, session_id)
         return result.get("drain") == "DRAINED"
 
     def cancel_unstarted_parent_child(self, task_id, session_id):
