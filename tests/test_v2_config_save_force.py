@@ -77,7 +77,7 @@ def test_configuration_save_requires_durable_attempt_and_never_reissues_it(appro
     "reply",
     (
         "Save the current configuration successfully.",
-        "Validating file. Please wait....\r\n"
+        "save force\r\nValidating file. Please wait....\r\n"
         "Saved the current configuration to mainboard device successfully.",
         "[AC] save force\r\n"
         "Validating file. Please wait....\r\n"
@@ -109,6 +109,11 @@ def test_declared_h3c_profiles_accept_only_documented_save_success_replies(
     ("Saved the current configuration to mainboard device successfully.\r\n[Save failed]", 2, "COMMAND_RESULT_NOT_CONFIRMED"),
     ("Saved the current configuration to mainboard device successfully.\r\nDone.", 2, "COMMAND_RESULT_NOT_CONFIRMED"),
     ("Saved the current configuration to mainboard device successfully.\r\n[Y/N]", 2, "COMMAND_RESULT_NOT_CONFIRMED"),
+    ("Saved the current configuration to mainboard device successfully.\r\n[ERROR]", 2, "COMMAND_RESULT_NOT_CONFIRMED"),
+    ("[AC] save force\r\nSaved the current configuration to mainboard device successfully.\r\n[WARNING]", 2, "COMMAND_RESULT_NOT_CONFIRMED"),
+    ("Saved the current configuration to mainboard device successfully.\r\n<Error>", 2, "COMMAND_RESULT_NOT_CONFIRMED"),
+    ("[AC] save force\r\nSaved the current configuration to mainboard device successfully.\r\n[Other-AC]", 2, "COMMAND_RESULT_NOT_CONFIRMED"),
+    ("save force\r\nSaved the current configuration to mainboard device successfully.\r\n[AC]", 2, "COMMAND_RESULT_NOT_CONFIRMED"),
     ("Configuration is saved to device successfully.", 2, "COMMAND_RESULT_NOT_CONFIRMED"),
     ("Saved the current configuration of context Admin to mainboard device successfully.", 2, "COMMAND_RESULT_NOT_CONFIRMED"),
     ("Saved the current configuration of mdc Admin to mainboard device successfully.", 2, "COMMAND_RESULT_NOT_CONFIRMED"),
@@ -123,6 +128,11 @@ def test_send_outcome_is_unconfirmed_without_a_positive_reply(approved_save, rep
     assert (result.outcome, result.sequence, result.error_code) == ("UNCONFIRMED", sequence, code)
     assert sent == ["save force"]
     assert result.receipt_sha256 == sha256((tmp_path / f"{sequence}.receipt").read_bytes()).hexdigest()
+    if sequence == 2:
+        stored_reply = json.loads((tmp_path / "2.raw").read_bytes())
+        assert stored_reply["output"] == reply
+        attempt = json.loads((tmp_path / "1.raw").read_bytes())
+        assert capture.classify_save_force_response(stored_reply, attempt, (tmp_path / "1.receipt").read_bytes()) == "UNCONFIRMED"
 
 
 def test_cancelling_after_intent_but_before_native_send_reports_command_not_sent(approved_save):

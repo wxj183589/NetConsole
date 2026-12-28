@@ -33,9 +33,10 @@ _SAVE_FORCE_PROGRESS = (
     re.compile(r"^saving docker files\.+$", re.IGNORECASE),
     re.compile(r"^done\.$", re.IGNORECASE),
 )
-_SAVE_FORCE_PROMPT_TEXT = r"(?:<[\w.-]{1,128}>|\[[\w.~*-]{1,128}\])"
-_SAVE_FORCE_COMMAND_ECHO = re.compile(rf"(?:{_SAVE_FORCE_PROMPT_TEXT}\s*)?save force", re.IGNORECASE)
-_SAVE_FORCE_PROMPT = re.compile(_SAVE_FORCE_PROMPT_TEXT)
+_SAVE_FORCE_COMMAND_ECHO = re.compile(
+    r"(?:(?P<prompt><[\w.-]{1,128}>|\[[\w.~*-]{1,128}\])\s*)?save force",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,10 +94,13 @@ def _confirmed_response(output):
     lines = [" ".join(line.split()) for line in normalized.splitlines() if line.strip()]
     if any("failed" in line.casefold() for line in lines):
         return False
-    if lines and _SAVE_FORCE_COMMAND_ECHO.fullmatch(lines[0]):
+    echo = _SAVE_FORCE_COMMAND_ECHO.fullmatch(lines[0]) if lines else None
+    if echo:
         lines = lines[1:]
-    if lines and _SAVE_FORCE_PROMPT.fullmatch(lines[-1]):
-        lines = lines[:-1]
+        # A bracketed diagnostic can look like a prompt. The command echo
+        # must identify the same exact prompt before classification ignores it.
+        if lines and lines[-1] == echo.group("prompt"):
+            lines = lines[:-1]
     if not lines or not _SAVE_FORCE_SUCCESS.fullmatch(lines[-1]):
         return False
 
