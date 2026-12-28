@@ -273,6 +273,92 @@ test('selected Static import accepts an uncertain receipt and reports child exit
 })
 
 
+test('Product configuration-save schema upgrade requires a valid capability and confirmed close', async context => {
+  const cases = [
+    { name: 'rejects non-boolean upgrade', fields: { config_save_force_schema_upgrade: 'true' } },
+    { name: 'rejects simultaneous write and upgrade', fields: { config_save_force_schema_upgrade: true, config_save_force_enabled: true } },
+    { name: 'prepares the exact upgrade and confirms the clean close', fields: { config_save_force_schema_upgrade: true }, closed: true },
+    { name: 'withholds confirmation without the closed receipt', fields: { config_save_force_schema_upgrade: true }, closed: false },
+  ]
+  for (const { name, fields, closed } of cases) {
+    await context.test(name, async subtest => {
+      const child = new EventEmitter()
+      child.stdin = new EventEmitter()
+      child.stdout = new PassThrough()
+      const emit = message => child.stdout.write(JSON.stringify(message) + '\n')
+      const commands = []
+      const server = createServer((req, res) => {
+        const { session_token, launch_id } = commands[0]
+        assert.equal(req.headers['x-netconsole-session'], session_token)
+        res.setHeader('Cache-Control', 'no-store')
+        res.end(JSON.stringify({ model: 'netconsole-v2-integer', schema_version: 1, status: 'ready',
+          profile: 'persistent-readonly', site_id: '8', launch_id }))
+      })
+      await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+      const root = resolve('.')
+      const target = join(root, 'new-backup')
+      child.stdin.write = line => {
+        const command = JSON.parse(line)
+        commands.push(command)
+        if (commands.length === 1) {
+          emit({ event: 'listening', port: server.address().port, site_id: '8', site_choices: ['8'],
+            requested_launch_id: command.launch_id, launch_id: command.launch_id, ...fields })
+        } else {
+          emit({ event: 'config-schema-prepare', request_id: command.request_id, status: 'prepared', target })
+        }
+      }
+      child.stdin.end = line => {
+        const command = JSON.parse(line)
+        commands.push(command)
+        queueMicrotask(() => {
+          if (command.command === 'stop-and-upgrade-config-schema') {
+            emit({ event: 'config-schema-upgrade', request_id: command.request_id, status: 'upgraded' })
+          }
+          if (closed) emit({ event: 'closed' })
+          child.emit('exit', 0, null)
+          child.emit('close', 0, null)
+        })
+      }
+      const mockedSpawn = subtest.mock.method(childProcess, 'spawn', () => child)
+      syncBuiltinESMExports()
+      try {
+        const launching = launchApprovedCatalog({ operatorDirectory: join(root, 'NetConsole-V2-Operator'),
+          pythonExecutable: process.execPath, backendSourceRoot: root }, { surface: 'product' })
+        if (closed === undefined) {
+          await assert.rejects(launching, error => error.childClosed && /start unconfirmed/.test(error.message))
+          return
+        }
+        const owned = await launching
+        assert.equal(owned.prepareConfigSaveForce, undefined)
+        assert.equal(owned.prepareConfigSchemaUpgrade, undefined)
+        const prepared = await owned.prepareConfigSaveForceSchemaUpgrade(root)
+        const prepareId = commands[1].request_id
+        const launchId = commands[0].launch_id
+        assert.match(prepareId, /^[0-9a-f]{32}$/)
+        assert.deepEqual(commands[1], { command: 'prepare-config-schema-upgrade', request_id: prepareId,
+          site_id: '8', launch_id: launchId, backup_parent: root, capability: 'CONFIG_SAVE_FORCE_SCHEMA_V1' })
+        assert.equal(prepared.target, target)
+        assert.equal(owned.configSchemaUpgradeConfirmed, false)
+        const result = prepared.run()
+        assert.equal(await prepared.run(), 'failed')
+        assert.equal(await result, closed ? 'upgraded' : 'unconfirmed')
+        const stopId = commands[2].request_id
+        assert.match(stopId, /^[0-9a-f]{32}$/)
+        assert.notEqual(stopId, prepareId)
+        assert.deepEqual(commands[2], { command: 'stop-and-upgrade-config-schema', request_id: stopId,
+          prepare_id: prepareId, site_id: '8', launch_id: launchId })
+        assert.equal(commands.length, 3)
+        assert.equal(owned.configSchemaUpgradeConfirmed, closed)
+      } finally {
+        mockedSpawn.mock.restore()
+        syncBuiltinESMExports()
+        child.stdout.end()
+        await new Promise(resolve => server.close(resolve))
+      }
+    })
+  }
+})
+
 test('Catalog host handoff rejects uncontracted collection capabilities without echoing paths or credentials', () => {
   const operatorDirectory = 'C:\\private\\NetConsole-V2-Operator'
   const pythonExecutable = 'C:\\private\\python.exe'

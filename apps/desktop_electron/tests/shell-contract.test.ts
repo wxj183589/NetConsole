@@ -12,6 +12,10 @@ const persistentCatalogSource = readFileSync(
   resolve(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'main', 'persistent-catalog-entry.ts'),
   'utf8',
 )
+const persistentCatalogLaunchSource = readFileSync(
+  resolve(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'persistent-catalog-launch.mjs'),
+  'utf8',
+)
 const brandingSource = readFileSync(
   resolve(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'main', 'branding.ts'),
   'utf8',
@@ -30,6 +34,12 @@ const devRuntimeSource = readFileSync(
 )
 
 describe('Electron shell product contract', () => {
+  it('exposes configuration-save schema upgrade only through the controlled Product menu action', () => {
+    expect(persistentCatalogLaunchSource).toContain('config_save_force_schema_upgrade')
+    expect(persistentCatalogLaunchSource).toContain("'CONFIG_SAVE_FORCE_SCHEMA_V1'")
+    expect(persistentCatalogSource).toContain("[owned.prepareConfigSaveForceSchemaUpgrade, '设备配置保存']")
+  })
+
   it('isolates the packaged V2 smoke operator profile and exits at first run', () => {
     expect(persistentCatalogSource).toContain("process.env.NETCONSOLE_ELECTRON_SMOKE_TEST === '1'")
     expect(persistentCatalogSource).toContain('resolveDesktopStorageContext(process.env).runtimeRoot')
