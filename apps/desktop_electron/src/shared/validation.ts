@@ -136,7 +136,7 @@ const DOWNLOAD_ENDPOINTS = [
   { pattern: /^\/api\/v2\/integer\/quick-ping\/history\/[1-9][0-9]{0,18}\/raw$/, query:new Set(['site_id','launch_id','session_id','probe_sequence','receipt_sha256','prior_launch_id']),required:new Set(['site_id','launch_id','session_id','probe_sequence','receipt_sha256']) },
   { pattern: v2MrAcRawDownloadPath, query:new Set(['site_id','requested_launch_id','device_id','address_id','role','session_id','receipt_sha256']),required:new Set(['site_id','requested_launch_id','device_id','address_id','role','session_id','receipt_sha256']) },
   { pattern: /^\/api\/v2\/integer\/catalog\/ac-fit-ap-resources\/export$/, query: new Set(['site_id','requested_launch_id','ac_id','address_id','role','address','source_id','generation_id','observed_at_ns','evidence']), required: new Set(['site_id','requested_launch_id','ac_id','address_id','role','address','source_id','generation_id','observed_at_ns','evidence']) },
-  { pattern: /^\/api\/v2\/integer\/catalog\/trackside-ap\/export$/,query:new Set(['site_id','requested_launch_id','mode','selected_ids','ap_name','station','station_id','organization_id','include_descendants','optical_state','association_state']),required:new Set(['site_id','requested_launch_id','mode']) },
+  { pattern: /^\/api\/v2\/integer\/catalog\/trackside-ap\/export$/,query:new Set(['site_id','requested_launch_id','mode','selected_ids','ap_name','station','station_id','organization_id','include_descendants','optical_state','association_state','expected_optical_settings_version']),required:new Set(['site_id','requested_launch_id','mode']) },
   { pattern: /^\/api\/v2\/integer\/catalog\/switch-port-inventory\/optical-history\/export$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','interface','from_ns','before_ns','task_ids','session_ids','receipt_sha256s']), required: new Set(['site_id','requested_launch_id','device_id','address_id','interface','from_ns','before_ns','task_ids','session_ids','receipt_sha256s']) },
   { pattern: /^\/api\/v2\/integer\/local-diagnostic\/wireless-export$/, query: new Set(['site_id','requested_launch_id','scan_ref','rows','format']), required: new Set(['site_id','requested_launch_id','scan_ref','rows','format']) },
   { pattern: /^\/api\/v2\/integer\/catalog\/rail-base-data\/export$/, query: new Set(['site_id','requested_launch_id','category']), required: new Set(['site_id','requested_launch_id','category']) },
@@ -1186,6 +1186,7 @@ function validateArtifactEndpoint(apiPath: string, query: Record<string, string>
           :('selected_ids' in query||!filters.some(k=>k!=='include_descendants')))
         ||('optical_state' in query&&!['observed','rx_unavailable','ambiguous','not_observed','unavailable'].includes(query.optical_state))
         ||('association_state' in query&&!['reported_ip_match','ambiguous','not_observed','unavailable'].includes(query.association_state))
+        ||('expected_optical_settings_version' in query&&!/^[a-f0-9]{64}$/.test(query.expected_optical_settings_version))
         ||('station_id' in query&&(!validId(query.station_id)||'station' in query))
         ||('organization_id' in query&&(!validId(query.organization_id)||'station' in query||'station_id' in query))
         ||('include_descendants' in query&&(!['0','1'].includes(query.include_descendants)||!('organization_id' in query)))

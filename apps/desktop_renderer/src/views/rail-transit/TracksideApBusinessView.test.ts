@@ -951,14 +951,17 @@ describe('TracksideApBusinessView mounted behavior', () => {
       switch_vendor: null, interface_name: 'GE1/0/1', link_status: 'UP', ap_mac: 'aa:bb:cc:dd:ee:ff', ap_name: 'AP',
       switch_rx_power: null, switch_optical_status: null, ap_rx_power: -8, ap_optical_status: null, updated_at: '101',
     }
-    nativeApi.getTracksideApBusinessPage.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,
-      items: [row], next_cursor: null, scanned_count: 8, facts_status: 'available', verified_zero_switch_observations: 0 })
+    const page: NativePage = { site_id: scope.siteId, launch_id: scope.launchId,
+      items: [row], next_cursor: null, scanned_count: 8, facts_status: 'available', verified_zero_switch_observations: 0,
+      optical_threshold_dbm: -7.5, optical_settings_version: 'd'.repeat(64) }
+    nativeApi.getTracksideApBusinessPage.mockResolvedValue(page)
     platformMocks.hostType = 'electron'
     platformMocks.v2LocalSshConfiguration = true
     platformMocks.runtimeBinding = scope
     setSiteContextMode('v2-product')
     setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId })
     const wrapper = await mountView()
+    const downloadError = vi.spyOn(ElMessage, 'error').mockImplementation(() => '' as never)
     try {
       await wrapper.get('input[placeholder="AP 名称（全局）"]').setValue('AP')
       await buttons(wrapper, '查询')[0].trigger('click')
@@ -967,13 +970,26 @@ describe('TracksideApBusinessView mounted behavior', () => {
       await flushPromises()
       expect(nativeApi.getTracksideApBusinessPage.mock.lastCall?.[1]).toMatchObject({ opticalAnomalyOnly: true, after: undefined })
       expect(wrapper.text()).toContain('本页观测筛选结果')
+      platformMocks.downloadBackendResource.mockResolvedValueOnce({ status: 'failed' })
       await buttons(wrapper, '导出当前范围与观测筛选 Excel（跨页）')[0].trigger('click')
       await flushPromises()
       expect(platformMocks.downloadBackendResource.mock.lastCall?.[0].query).toMatchObject({
         site_id: scope.siteId, requested_launch_id: scope.launchId, mode: 'filtered', ap_name: 'AP',
+        expected_optical_settings_version: page.optical_settings_version,
       })
       expect(platformMocks.downloadBackendResource.mock.lastCall?.[0].query).not.toHaveProperty('optical_anomaly_only')
+      expect(downloadError).toHaveBeenCalledWith(expect.stringContaining('请刷新轨旁 AP 页面后重试'))
+
+      nativeApi.getTracksideApBusinessPage.mockResolvedValue({ ...page, optical_threshold_dbm: -7.4, optical_settings_version: 'e'.repeat(64) })
+      await buttons(wrapper, '刷新')[0].trigger('click')
+      await flushPromises()
+      await buttons(wrapper, '导出本页显示 Excel')[0].trigger('click')
+      await flushPromises()
+      expect(platformMocks.downloadBackendResource.mock.lastCall?.[0].query).toMatchObject({
+        mode: 'selected', selected_ids: row.fit_ap_id, expected_optical_settings_version: 'e'.repeat(64),
+      })
     } finally {
+      downloadError.mockRestore()
       wrapper.unmount()
     }
   })

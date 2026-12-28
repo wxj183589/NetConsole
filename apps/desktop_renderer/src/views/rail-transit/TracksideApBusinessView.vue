@@ -1033,18 +1033,19 @@ const nativeWorkbookAvailable=computed(()=>!!nativeScope.value&&getRuntimeConfig
 const nativeWorkbookFiltered=computed(()=>!!(nativePlanningFilter.value||nativeAppliedQuery.value||nativeApplied.value.apName||nativeApplied.value.station||nativeApplied.value.stationId!==undefined||nativeApplied.value.organizationId!==undefined))
 async function exportNativeCurrentWorkbook(mode:'visible'|'selected'|'filtered'){
   const scope=nativeScope.value,key=nativeScopeKey.value
-  if(!scope||!nativeWorkbookAvailable.value||nativeWorkbookBusy.value||nativeLoading.value)return
+  const page = nativePage.value
+  if(!scope||!page||!nativeWorkbookAvailable.value||nativeWorkbookBusy.value||nativeLoading.value)return
   try{
     const query=tracksideApWorkbookQuery(scope,mode==='filtered'?{filters:{...nativeApplied.value},query:nativeAppliedQuery.value, opticalState:nativeOpticalFilter.value||undefined,
       associationState:nativeAssociationFilter.value||undefined,planningState:nativePlanningFilter.value||undefined}:
-      {ids:(mode==='visible'?nativeVisibleRows.value:nativeSelectedApRows.value).map(row=>row.fit_ap_id)})
+      {ids:(mode==='visible'?nativeVisibleRows.value:nativeSelectedApRows.value).map(row=>row.fit_ap_id)}, page.optical_settings_version)
     nativeWorkbookBusy.value=true
     const result=await downloadBackendResource({apiPath:'/api/v2/integer/catalog/trackside-ap/export',query,
       suggestedName:'NetConsole-V2-轨旁AP-'+exportTimestamp()+'.xlsx',filters:[{name:'Excel 工作簿',extensions:['xlsx']}]})
     if(key!==nativeScopeKey.value)return
     if(result.status==='saved')ElMessage.success('已保存所选范围的当前轨旁 AP 事实；未核验字段保持未知。')
     else if(result.status==='started')ElMessage.info('已请求下载轨旁 AP 工作簿。')
-    else if(result.status==='failed')ElMessage.error('未确认工作簿保存。若当前有采集任务，请先自行停止并确认排空后重试。')
+    else if(result.status==='failed')ElMessage.error('未确认工作簿保存。请刷新轨旁 AP 页面后重试。若正在采集，请等待任务结束。')
   }catch{if(key===nativeScopeKey.value)ElMessage.error('未能导出明确范围；请核对选择与当前采集状态。')}
   finally{nativeWorkbookBusy.value=false}
 }
@@ -3426,8 +3427,8 @@ onBeforeUnmount(() => {
           <el-button :disabled="nativeLoading || !nativeScope || !nativeVisibleRows.length" @click="copyNativePage">{{ nativeEvidenceFiltered ? '复制本页筛选结果' : '复制本页表格' }}</el-button>
           <template v-if="nativeWorkbookAvailable">
             <el-button :disabled="nativeLoading||nativeWorkbookBusy||!nativeVisibleRows.length" @click="exportNativeCurrentWorkbook('visible')">导出本页显示 Excel</el-button>
-            <el-button :disabled="nativeLoading||nativeWorkbookBusy||!nativeSelectedApRows.length||nativeSelectedApRows.length>64" @click="exportNativeCurrentWorkbook('selected')">导出已选 AP Excel（最多64）</el-button>
-            <el-button :disabled="nativeLoading||nativeWorkbookBusy||!nativeWorkbookFiltered" @click="exportNativeCurrentWorkbook('filtered')">导出当前范围与观测筛选 Excel（跨页）</el-button>
+            <el-button :disabled="nativeLoading||nativeWorkbookBusy||!nativePage||!nativeSelectedApRows.length||nativeSelectedApRows.length>64" @click="exportNativeCurrentWorkbook('selected')">导出已选 AP Excel（最多64）</el-button>
+            <el-button :disabled="nativeLoading||nativeWorkbookBusy||!nativePage||!nativeWorkbookFiltered" @click="exportNativeCurrentWorkbook('filtered')">导出当前范围与观测筛选 Excel（跨页）</el-button>
           </template>
 
           <el-button :disabled="nativeLoading || !nativeScope || nativeCursors.length <= 1" @click="loadNativeRows(nativeCursors.slice(0, -1))">上一页</el-button>
