@@ -66,7 +66,7 @@ def _native_optical_result(site, source, generation, ac, ap, local_ac, local_ap,
     _publish_verified_fit_ap_optical(
         owner, tuple(
             (ap, address_id, row["interface"], ac, source, generation, stamp,
-             row["rx_dbm"], row["tx_dbm"], digest) for row in rows
+             row["rx_dbm"], row["tx_dbm"], row["module_status"], row["optical_status"], digest) for row in rows
         ),
     )
     finish_collection_task(

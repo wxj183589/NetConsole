@@ -84,6 +84,49 @@ describe('backend download manager', () => {
     expect(await readFile(target)).toEqual(bytes)
     await manager.shutdown()
   })
+  it('integrity-checks one approved Syslog History Raw segment and keeps cancellation side-effect free', async () => {
+    const scope = { siteId: '19', launchId: 'a'.repeat(32) }
+    const payload = Buffer.from('sealed syslog raw segment\r\n')
+    const payloadSha = createHash('sha256').update(payload).digest('hex')
+    const request = {
+      apiPath: '/api/v2/integer/syslog/history/raw',
+      suggestedName: 'NetConsole-V2-Syslog-8-segment-2.raw',
+      query: { site_id: scope.siteId, requested_launch_id: scope.launchId, capture_launch_id: 'b'.repeat(32),
+        run_id: '8', session_id: '9', raw_stream_id: '10', segment_id: '2', raw_sha256: payloadSha },
+    }
+    for (const change of [{ run_id: '0' }, { segment_id: '02' }, { capture_launch_id: 'invalid' },
+      { raw_sha256: 'invalid' }, { unexpected: 'yes' }]) {
+      expect(() => validatePersistentArtifactRequest({ ...request, query: { ...request.query, ...change } }, scope)).toThrow()
+    }
+    const directory = await tempDirectory()
+    let cancelled = false
+    let wrongDigest = false
+    const fetchImpl = vi.fn<typeof fetch>((input, init) => fetch(input, init))
+    const server = await loopbackServer((_request, response) => {
+      response.writeHead(200, { 'Cache-Control': 'no-store', 'Content-Length': payload.length,
+        'Content-Type': 'application/octet-stream',
+        'x-netconsole-raw-payload-sha256': wrongDigest ? '0'.repeat(64) : payloadSha })
+      response.end(payload)
+    })
+    const manager = new BackendDownloadManager({
+      backend: { getRuntimeInfo: () => ({ baseUrl: server.origin, apiToken: 'f'.repeat(48) }) },
+      dialog: { showSaveDialog: async () => cancelled ? { canceled: true, filePath: '' }
+        : { canceled: false, filePath: resolve(directory, request.suggestedName) } },
+      window: {}, pathRegistry: new GrantedPathRegistry(), exclusivePublication: true, fetchImpl,
+    })
+    const selected = validatePersistentArtifactRequest(request, scope)
+    expect((await manager.download(selected)).status).toBe('saved')
+    expect(await readFile(resolve(directory, request.suggestedName))).toEqual(payload)
+    wrongDigest = true
+    expect((await manager.download(selected)).status).toBe('failed')
+    expect(await readdir(directory)).toEqual([request.suggestedName])
+    cancelled = true
+    const callsBeforeCancel = fetchImpl.mock.calls.length
+    expect((await manager.download(selected)).status).toBe('cancelled')
+    expect(fetchImpl).toHaveBeenCalledTimes(callsBeforeCancel)
+    expect(await readdir(directory)).toEqual([request.suggestedName])
+    await manager.shutdown()
+  })
   it('saves only explicitly selected current wireless observation without overwrite, validates scope, MIME and actual hash',async()=>{
     const scope={siteId:'8',launchId:'a'.repeat(32)}
     const request={apiPath:'/api/v2/integer/local-diagnostic/wireless-export',query:{site_id:scope.siteId,

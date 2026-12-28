@@ -84,6 +84,7 @@ class ProductRuntimeAdmission:
             self._recover_heartbeat_completions()
             self._recover_quick_ping_completions()
             self._recover_ac_resource_tasks()
+            self._recover_mr_mesh_pre_dispatch_tasks()
 
     def _recover_heartbeat_completions(self):
         from netconsole.backend.v2_product_runtime_heartbeat_recovery import recover_prior_heartbeat_completions
@@ -125,6 +126,19 @@ class ProductRuntimeAdmission:
             _logger.warning("AC resource terminal recovery incomplete: recovered=%d unconfirmed=%d", recovered, unconfirmed)
         elif recovered:
             _logger.info("AC resource terminal recovery restored %d task(s)", recovered)
+
+    def _recover_mr_mesh_pre_dispatch_tasks(self):
+        from netconsole.backend.v2_product_runtime_mr_mesh_recovery import recover_prior_mr_mesh_pre_dispatch_tasks
+
+        try:
+            recovered, unconfirmed = recover_prior_mr_mesh_pre_dispatch_tasks(self)
+        except (OSError, ValueError, TypeError, RuntimeError, DatabaseError) as exc:
+            _logger.warning("MR/MESH pre-dispatch recovery unavailable: %s", type(exc).__name__)
+            return
+        if unconfirmed:
+            _logger.warning("MR/MESH pre-dispatch recovery incomplete: recovered=%d unconfirmed=%d", recovered, unconfirmed)
+        elif recovered:
+            _logger.info("MR/MESH pre-dispatch recovery cancelled %d task(s)", recovered)
 
     @staticmethod
     def _pin_index(root, path, held):
@@ -207,6 +221,21 @@ class ProductRuntimeAdmission:
         except (OSError, ValueError, RuntimeError, TypeError, DatabaseError):
             pass
         return "BLOCKED"
+
+    def read_resident_plan_intent(self):
+        """Return the latest durable explicit resident-plan admission, if any."""
+        from netconsole.backend.v2_product_runtime_resident_plan import read_resident_plan_intent
+
+        return read_resident_plan_intent(self)
+
+    def append_resident_plan_event(self, action, *, plan, syslog_revision, source_id, generation_id, prior=None):
+        """Append one exact-site lifecycle transition under the native admission locks."""
+        from netconsole.backend.v2_product_runtime_resident_plan import append_resident_plan_event
+
+        return append_resident_plan_event(
+            self, action, plan=plan, syslog_revision=syslog_revision, source_id=source_id,
+            generation_id=generation_id, prior=prior,
+        )
 
     @staticmethod
     def _pending_source_matches(site, identity):

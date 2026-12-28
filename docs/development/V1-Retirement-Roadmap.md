@@ -1,8 +1,10 @@
 # V1 退役路线图
 
+资料绝对路径：D:/study/NetConsole-Workspace/NetConsole/docs/development/V1-Retirement-Roadmap.md。
+
 ## 当前结论
 
-当前已启动 R0 基线/保全准备和 R1 P0 接管推进。V2 当前集成线为 `nc-v2`，V1 参考为冻结 `github/main@3c4c23fd2681a2058f00d69318fce51364ea2234` / 源码版本标记 `v1.5.30`；现场部署稳定版本待核实。本路线图随当前主线集成更新，不以静态 SHA 代替代码核验。V1 仍在生产使用退役门槛之外，尚未进入 R4 停止正式使用；不得据此停止现场 V1、删除代码、数据库或原始日志。
+V1 退役准备已启动，当前处于 R0 基线和保全准备、R1 P0 原生接管阶段；V1 日常生产停用尚未启动，也未达到退役门槛。当前核对点为 nc-v2@1999bb2cc9f5fb4a80a7e64a5d338f92f4603ca8，GitHub 远端独立回读一致。A081 接管文档基线、B076 Quick Ping Raw 保存入口、D080 设备导入组织 org_id 回读校验和 B077 Quick Ping checkpoint 恢复校验已进入主线。A079 MR/MESH recovery 的提交已通过 patch-id 与主线核对并确认等价集成。C072 FIT-AP 光衰续导 Current 校验源提交 c47b96709 与主线 a0551e19d patch-id 匹配；C 线在当前基线报告相关定向测试 42 passed、1 warning。P0-07 全业务 Raw/History 消费者仍 PARTIAL；P0-17 predicate、P0-19 工程属性清除、Heartbeat resident plan/scheduler lease 恢复、P0-18 MR Current producer、V1 历史资产清单、Windows/真实设备/长稳验收仍待完成。V1 数据根和原始资产本轮没有读取或变更。本次基于当前主线 HEAD 的 A085 只包含接管文档状态修正；本次未纳入尚未集成的 Worker 结果，也未改变功能缺口实质状态。
 
 ## 阶段路线
 
@@ -11,6 +13,7 @@
 - 固定 V2 基线、V1 冻结源码版本标记、待核实的现场部署版本及三个数据根用途。
 - 建立功能矩阵、缺口清单和数据保全计划。
 - 记录 V1 原始日志、数据库、工具和版本证据。
+- 当前仅有 V1 冻结源码与版本标记、开发根一级元数据观察；没有数据库/原始日志/工具实物清单或恢复演练证据，生产根未访问。
 - 退出条件：保全清单可复核，V1 数据未被修改。
 
 ### R1：P0 原生接管（进行中）
@@ -18,6 +21,7 @@
 - 完成四库、整数身份和统一采集引擎的正式调用链。
 - 完成 AC/FIT-AP、交换机/LLDP、轨旁 AP、Syslog、Quick Ping、Heartbeat、MESH、MR、History/Raw、设备管理和导出。
 - 完成无人值守的启动、停止、排空、归档、恢复和父子任务生命周期。
+- c4da08c7 检查点包含 B075 Heartbeat Current consumer、E081 Native Vehicle History（含 MR Channel Busy History）、D078 CSV 续导、D080 org_id 事务读回校验、B076 Quick Ping Raw 保存入口及 B077 Quick Ping checkpoint 恢复校验。A079 MR/MESH recovery 的两个提交已按等价 patch-id 确认进入主线：dcfbf6f2e 对应 f61adf6bb，b5babffbb 对应 97bb4a683；runtime admission 启动调用和主线测试均已核实，旧任务分支定向测试曾记 48 passed，本轮未重跑。C072 是 FIT-AP 光衰续导 Current 校验，不是 12-column resume fix；源 c47b96709 与主线 a0551e19d patch-id 一致（另有等价提交 65d452788），C 线在 c4da08c7 上报告相关两套定向测试 42 passed、1 warning。P0-17 predicate、P0-19 工程属性显式清除语义、resident Heartbeat plan/scheduler lease 恢复、P0-18 MR Current 来源、现场 CSV 分布/权限和 V1 历史批量导入（暂缓）仍待处理。
 - 退出条件：每项成熟业务达到源码闭环、定向测试和正式入口，并记录仍待环境验收的边界。
 
 ### R2：产品和环境替代
@@ -65,6 +69,8 @@
 - 多源历史统一回放和全业务 Raw/History 消费者仍需继续核验。
 - Windows 实机、真实设备、安装升级和长稳尚未完成正式验收。
 - V1 历史数据导入尚未执行，未来导入接口和来源身份能力保留。
+- V1 代码的独立仓库与维护分支未在 Workspace 内发现；稳定发布版本和现场部署版本仍未核实。
+- MR、Syslog、MESH、Heartbeat、Timeline、数据库和现场工具资产仍没有实物清单、校验和及恢复演练记录。V1 数据根保持只读，不递归扫描、复制或迁移。
 
 ## 回退与证据
 

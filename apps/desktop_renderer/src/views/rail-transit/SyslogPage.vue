@@ -2,10 +2,10 @@
 import { t } from '../../i18n/runtime'
 import { computed, defineAsyncComponent, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { apiErrorDetail } from '../../api/client'
-import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { downloadBackendResource, getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import {
-  getIntegerSyslogConfig, getIntegerSyslogHistory, getIntegerSyslogHistoryScope, getIntegerSyslogStatus,
+  getIntegerSyslogConfig, getIntegerSyslogHistory, getIntegerSyslogHistoryScope, getIntegerSyslogStatus, integerSyslogHistoryRawDownloadRequest,
   reopenIntegerSyslog, restartIntegerSyslogConfig, retryMissingIntegerSyslog, saveIntegerSyslogConfig, stopIntegerSyslog,
   type IntegerSyslogConfig, type IntegerSyslogHistoryFact, type IntegerSyslogHistoryPage,
   type IntegerSyslogHistoryScope, type IntegerSyslogHistoryScopeDiscovery, type IntegerSyslogStatus, type IntegerSyslogProtocolTraffic,
@@ -48,6 +48,8 @@ const nativeHistory = ref<IntegerSyslogHistoryFact[]>([])
 const nativeHistoryScope = ref<IntegerSyslogHistoryScope>()
 const nativeHistoryState = ref<'idle' | 'loading' | 'ready' | 'unavailable' | 'failed'>('idle')
 const nativeHistoryError = ref('')
+const nativeRawSaveState = ref<'idle' | 'saving' | 'saved' | 'cancelled' | 'started' | 'failed'>('idle')
+const nativeRawSaveError = ref('')
 const nativeHistoryHasMore = ref(false)
 const nativeHistoryCursor = ref<IntegerWireId | null>(null)
 const nativeDeviceId = ref('all')
@@ -289,12 +291,13 @@ function discoverNativeHistoryScope(result: IntegerSyslogHistoryScopeDiscovery, 
     || String(result.site_id) !== scope.siteId || result.launch_id !== scope.launchId) {
     throw new Error('Syslog History scope 与当前局点或 launch 不匹配，未启用历史')
   }
-  if (values.some((value) => value === undefined || (typeof value !== 'string' && typeof value !== 'number'))) {
+  if (values.some((value) => value === undefined || (typeof value !== 'string' && typeof value !== 'number'))
+    || typeof result.raw_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(result.raw_sha256)) {
     throw new Error('Syslog History scope 不完整，未启用历史')
   }
   return {
     captureLaunchId: result.capture_launch_id!, runId: result.run_id!, sessionId: result.session_id!,
-    rawStreamId: result.raw_stream_id!, segmentId: result.segment_id!,
+    rawStreamId: result.raw_stream_id!, segmentId: result.segment_id!, rawSha256: result.raw_sha256,
   }
 }
 
@@ -351,6 +354,7 @@ function resetNative(message = ''): void {
   nativeScope.value = undefined; nativeStatus.value = undefined; nativeConfig.value = undefined
   nativeStatusCurrent.value = false; nativeMayNeedStop.value = false; nativeBusy.value = ''; nativeError.value = message; nativeConfigError.value = ''; nativePollError.value = ''
   nativeHistory.value = []; nativeHistoryScope.value = undefined; nativeHistoryState.value = message ? 'failed' : 'idle'
+  nativeRawSaveState.value = 'idle'; nativeRawSaveError.value = ''
   nativeHistoryError.value = ''; nativeHistoryHasMore.value = false; nativeHistoryCursor.value = null; nativeDeviceId.value = 'all'
 }
 
@@ -365,8 +369,11 @@ async function refreshNativeHistoryScope(scope: NativeSyslogScope, signal: Abort
     // A successful stop can issue a different closed segment approval. Do
     // not leave rows or pagination from an older segment beneath its scope.
     const previous = nativeHistoryScope.value
-    if (!previous || !result || (['captureLaunchId', 'runId', 'sessionId', 'rawStreamId', 'segmentId'] as const)
-      .some(key => String(previous[key]) !== String(result[key]))) discardNativeHistory()
+    if (!previous || !result || (['captureLaunchId', 'runId', 'sessionId', 'rawStreamId', 'segmentId', 'rawSha256'] as const)
+      .some(key => String(previous[key]) !== String(result[key]))) {
+      discardNativeHistory()
+      nativeRawSaveState.value = 'idle'; nativeRawSaveError.value = ''
+    }
     nativeHistoryScope.value = result
     nativeHistoryState.value = nativeHistory.value.length ? 'ready' : result ? 'idle' : 'unavailable'
     nativeHistoryError.value = ''
@@ -597,6 +604,25 @@ async function loadNativeHistory(afterSequence?: IntegerWireId): Promise<void> {
   }
 }
 
+async function saveNativeHistoryRaw(): Promise<void> {
+  const scope = nativeScope.value, historyScope = nativeHistoryScope.value
+  if (!scope || !historyScope || !isCurrentNativeScope(scope) || nativeRawSaveState.value === 'saving') return
+  const generation = nativeGeneration
+  nativeRawSaveState.value = 'saving'; nativeRawSaveError.value = ''
+  try {
+    const result = await downloadBackendResource(integerSyslogHistoryRawDownloadRequest(scope.siteId, scope.launchId, historyScope))
+    if (generation !== nativeGeneration || !isCurrentNativeScope(scope)
+      || nativeHistoryScope.value?.rawSha256 !== historyScope.rawSha256) return
+    nativeRawSaveState.value = result.status === 'saved' ? 'saved' : result.status === 'cancelled' ? 'cancelled'
+      : result.status === 'started' ? 'started' : 'failed'
+    nativeRawSaveError.value = result.status === 'failed' ? result.error || 'Syslog Raw 保存未确认' : ''
+  } catch (cause) {
+    if (generation !== nativeGeneration || !isCurrentNativeScope(scope)) return
+    nativeRawSaveState.value = 'failed'
+    nativeRawSaveError.value = cause instanceof Error ? cause.message : 'Syslog Raw 保存未确认'
+  }
+}
+
 watch([nativeMode, () => activeSiteContext.value?.siteId, () => activeSiteContext.value?.revision, siteContextState], () => {
   if (nativeMode.value) void initializeNative()
   else resetNative()
@@ -784,8 +810,10 @@ function changeCategoryPageSize(page: { page: number }): void {
           <el-option v-for="deviceId in nativeDeviceOptions" :key="deviceId" :label="`设备 ${deviceId}`" :value="deviceId" />
         </el-select>
         <el-button :loading="nativeHistoryState === 'loading'" data-testid="mature-syslog-history-query" @click="loadNativeHistory()">读取 History</el-button>
+        <el-button :disabled="nativeRawSaveState === 'saving'" :loading="nativeRawSaveState === 'saving'" data-testid="mature-syslog-history-raw-save" @click="saveNativeHistoryRaw()">{{ nativeRawSaveState === 'saving' ? '保存中…' : '保存封段 Raw' }}</el-button>
         <el-button v-if="nativeHistoryHasMore && nativeHistoryCursor !== null" :loading="nativeHistoryState === 'loading'" @click="loadNativeHistory(nativeHistoryCursor)">继续加载</el-button>
       </div>
+      <p v-if="nativeRawSaveState !== 'idle'" role="status" data-testid="mature-syslog-history-raw-status">{{ nativeRawSaveState === 'saved' ? '已保存已授权封段 Raw' : nativeRawSaveState === 'cancelled' ? '已取消保存 Syslog Raw' : nativeRawSaveState === 'started' ? '已开始保存 Syslog Raw' : nativeRawSaveState === 'failed' ? nativeRawSaveError : '正在保存 Syslog Raw' }}</p>
       <el-alert v-if="nativeHistoryError" :title="nativeHistoryError" type="error" :closable="false" />
       <p v-if="nativeHistoryState === 'loading'" class="muted">正在读取已授权 History…</p>
       <table v-if="nativeVisibleHistory.length" class="native-syslog-table" data-testid="mature-syslog-history">

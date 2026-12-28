@@ -14,6 +14,7 @@ import re
 import sqlite3
 
 from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
+from netconsole.core.ap_optical_capability import is_ap_optical_applicable
 from netconsole.repositories.v2_persistent_fit_ap_optical import _qualify as _qualify_optical
 from netconsole.repositories.v2_persistent_switch_lldp import _qualify as _qualify_lldp
 from netconsole.repositories.v2_persistent_switch_ports import (
@@ -27,6 +28,9 @@ _MAX_ADDRESSES = 512
 _PROOF = re.compile(r"[a-f0-9]{64}")
 _POWER = re.compile(r"[-+]?\d+(?:\.\d+)?")
 _MAC = re.compile(r"(?:[a-fA-F0-9]{2}[:-]){5}[a-fA-F0-9]{2}|(?:[a-fA-F0-9]{4}[-.]){2}[a-fA-F0-9]{4}|[a-fA-F0-9]{12}")
+_COLLECTION_FAILURES = frozenset({"failed", "failure", "error", "cancelled", "timeout",
+    "auth_failed", "authentication_failed", "tcp_failed", "tcp_connection_failed", "ssh_failed",
+    "connection_failed", "unreachable", "device_unreachable", "collection_failed"})
 
 
 _MAX_FILTER_SCAN = 10_000
@@ -154,6 +158,23 @@ def _confirmed_switch_vendors(static, candidates, ambiguous):
         return {}
 
 
+def _confirmed_device_models(static, ids):
+    """Read only explicitly confirmed optional model metadata for exact IDs."""
+    from netconsole.repositories.v2_persistent_device_metadata import _record, _table
+
+    if not ids or not _table(static):
+        return {}
+    result = {}
+    for device_id in sorted(ids):
+        try:
+            record = _record(static, device_id)
+        except (OSError, ValueError, sqlite3.DatabaseError):
+            continue
+        if record is not None and record.model is not None:
+            result[device_id] = record.model
+    return result
+
+
 _PORT_INDEX_MAX_ENTRIES=128
 _PORT_INDEX_MAX_PORTS=4096
 _PORT_INDEX_MAX_BYTES=2*1024*1024
@@ -171,7 +192,7 @@ def _index_switch_ports(raw):
             index[interface]=None
         else:
             index[interface]=(port.get("neighbor_ip"),port.get("neighbor_mac"),port.get("link_status"),
-                              port.get("rx_power"),port.get("status"))
+                              port.get("rx_power"),port.get("status"),port.get("module_model"))
     return index,len(ports)
 
 
@@ -203,7 +224,7 @@ class _SwitchPortProjectionIndex:
         return index
 
 
-def _switch_port_evidence(dynamic, site_id, candidates, ambiguous, is_current_switch, *,port_index=None,verify_ports=None):
+def _switch_port_evidence(site, dynamic, site_id, candidates, ambiguous, is_current_switch, *,port_index=None,verify_ports=None):
     """Read only the exact LLDP-selected switch addresses, never a site-wide port scan.
 
     Port Current is independent of LLDP. Do not attach an older observation to
@@ -217,7 +238,7 @@ def _switch_port_evidence(dynamic, site_id, candidates, ambiguous, is_current_sw
         (switch, interface, mac), (stamp, peer, address) = next(iter(matches.items()))
         if address is not None:
             targets.setdefault((switch, address), []).append((ap, interface, mac, stamp, peer))
-    if not targets:
+    if not targets or site is None:
         return {}
 
     _qualify_ports(dynamic, site_id, "switch_port_current", _SWITCH_PORT_COLUMNS, "dynamic")
@@ -228,7 +249,10 @@ def _switch_port_evidence(dynamic, site_id, candidates, ambiguous, is_current_sw
             WHERE (device_id,address_id) IN ({','.join('(?,?)' for _ in pairs)})""",
         tuple(value for pair in pairs for value in pair),
     ), len(pairs))
+    from netconsole.repositories.v2_persistent_collection_tasks import read_latest_collection_history
+
     result = {}
+    latest_by_target = {}
     for row in rows:
         if not is_current_switch(row):
             continue
@@ -241,7 +265,7 @@ def _switch_port_evidence(dynamic, site_id, candidates, ambiguous, is_current_sw
             port=by_interface.get(normalize_interface_name(interface).casefold())
             if port is None or row[4] < lldp_stamp:
                 continue
-            reported_ip,reported_mac,link,raw_rx,status=port
+            reported_ip,reported_mac,link,raw_rx,status,module_model=port
             if reported_ip:
                 port_ip, lldp_ip = _canonical_ip(reported_ip), _canonical_ip(peer.get("neighbor_ip"))
                 if port_ip is None or lldp_ip is None or port_ip != lldp_ip:
@@ -253,6 +277,22 @@ def _switch_port_evidence(dynamic, site_id, candidates, ambiguous, is_current_sw
                 continue
             if link not in {"UP", "DOWN", "ADM", "STBY"}:
                 link = None
+            if verify_ports is not None:
+                if row[:2] not in latest_by_target:
+                    latest_by_target[row[:2]] = read_latest_collection_history(
+                        site, operation="SWITCH_PORT_INVENTORY", device_id=row[0], address_id=row[1],
+                    )
+                latest = latest_by_target[row[:2]]
+                if latest is None:
+                    continue
+                if latest.outcome != "OBSERVED":
+                    result[ap] = row[4], None, None, latest.outcome.casefold(), None, latest.outcome
+                    continue
+                if latest.observed_at_ns != row[4]:
+                    result[ap] = row[4], None, None, "not_collected", None, latest.outcome
+                    continue
+            else:
+                latest = None
             rx = float(raw_rx) if (
                 type(raw_rx) is str and _POWER.fullmatch(raw_rx)
                 and status != "no_module"
@@ -260,8 +300,8 @@ def _switch_port_evidence(dynamic, site_id, candidates, ambiguous, is_current_sw
             if rx is not None and not math.isfinite(rx):
                 rx = None
             status = status.strip() if isinstance(status, str) and status.strip() else None
-            if link is not None or rx is not None or status is not None:
-                result[ap] = row[4], link, rx, status
+            if link is not None or rx is not None or status is not None or module_model is not None:
+                result[ap] = row[4], link, rx, status, module_model, (latest.outcome if latest else "unverified")
     return result
 
 
@@ -280,7 +320,7 @@ def _zero_switch_rows(dynamic):
     ), _MAX_EVIDENCE)
 
 
-def _read_current(static, dynamic, site_id, page, *, page_addresses=None, matching=None, zero=None, qualified=False,
+def _read_current(site, static, dynamic, site_id, page, *, page_addresses=None, matching=None, zero=None, qualified=False,
                   port_index=None, include_optical=True, _verify_optical=None, _verify_ports=None, _verify_lldp=None):
     if not qualified:
         _qualify_lldp(dynamic, site_id)
@@ -309,7 +349,8 @@ def _read_current(static, dynamic, site_id, page, *, page_addresses=None, matchi
         matching=[]
     if zero is None:zero=_zero_switch_rows(dynamic)
     optical = _bounded(dynamic.execute(
-        f"""SELECT fit_ap_id,address_id,interface,ac_id,source_id,generation_id,observed_at_ns,rx_dbm,tx_dbm,evidence
+        f"""SELECT fit_ap_id,address_id,interface,ac_id,source_id,generation_id,observed_at_ns,rx_dbm,tx_dbm,
+                     module_status,optical_status,evidence
             FROM fit_ap_optical_current WHERE fit_ap_id IN ({_placeholders(ids)}) LIMIT ?""",
         (*ids, _MAX_EVIDENCE + 1),
     ), _MAX_EVIDENCE) if ids and include_optical else []
@@ -379,7 +420,11 @@ def _read_current(static, dynamic, site_id, page, *, page_addresses=None, matchi
 
     reported_optical = defaultdict(list)
     optical_groups = defaultdict(list)
-    for ap, address, interface, ac, source, generation, stamp, rx, tx, proof in optical:
+    history_reader = None
+    if site is not None and _verify_optical is not None:
+        from netconsole.repositories.v2_persistent_collection_tasks import read_latest_collection_history
+        history_reader = read_latest_collection_history
+    for ap, address, interface, ac, source, generation, stamp, rx, tx, module_status, optical_status, proof in optical:
         qualified_candidate = (
             page_ac[ap] == ac and devices.get(ac, (None, None))[1] == "ac"
             and (ap, address) in addresses and (ap, source, generation) in bindings and (ac, source, generation) in bindings
@@ -396,19 +441,25 @@ def _read_current(static, dynamic, site_id, page, *, page_addresses=None, matchi
             reported_optical[ap] = None
             continue
         if _verify_optical is not None:
-            optical_groups[ap, address].append((interface, ac, source, generation, stamp, rx, tx))
+            optical_groups[ap, address].append(
+                (interface, ac, source, generation, stamp, rx, tx, module_status, optical_status)
+            )
         elif qualified_candidate:
-            reported_optical[ap].append((stamp, rx))
+            reported_optical[ap].append((stamp, rx, module_status, optical_status))
     for (ap, address), observations in optical_groups.items():
         if ap in reported_optical and reported_optical[ap] is None:
             continue
         if _verify_optical(ap, address, observations):
-            reported_optical[ap].extend((row[4], row[5]) for row in observations)
+            if history_reader is not None:
+                latest = history_reader(site, operation="FIT_AP_OPTICAL", device_id=ap, address_id=address)
+                if latest is None or latest.outcome != "OBSERVED" or latest.observed_at_ns < max(row[4] for row in observations):
+                    continue
+            reported_optical[ap].extend((row[4], row[5], row[7], row[8]) for row in observations)
         else:
             # Don't let a failed candidate promote a remaining candidate to unique.
             reported_optical[ap] = None
     try:
-        switch_ports = _switch_port_evidence(dynamic, site_id, candidates, ambiguous | unavailable_associations, is_current_switch,
+        switch_ports = _switch_port_evidence(site, dynamic, site_id, candidates, ambiguous | unavailable_associations, is_current_switch,
             port_index=port_index,verify_ports=_verify_ports)
     except (OSError, ValueError, sqlite3.DatabaseError):
         # An unavailable port snapshot does not invalidate separate LLDP and
@@ -546,7 +597,7 @@ def _load_status_reports(static, dynamic, site_id, acs, cache, verify_resources)
 
 
 def _last_reported_page(static, dynamic, site_id, page, cache, verify_resources):
-    _, candidates, ambiguous, _, _, _, _ = _read_current(static, dynamic, site_id, page, include_optical=False)
+    _, candidates, ambiguous, _, _, _, _ = _read_current(None, static, dynamic, site_id, page, include_optical=False)
     targets = {}
     for ap, _, _, ac, *_ in page:
         matches = candidates.get(ap, {})
@@ -646,11 +697,12 @@ def _inventory_rows(static,*,after_id,limit,ap_name,station,station_id,organizat
     return rows
 
 
-def _project_page(rows,limit,evidence=None,*,static=None):
+def _project_page(rows,limit,evidence=None,*,static=None,optical_threshold_dbm=None):
     page=rows[:limit]
     facts_available=evidence is not None
     devices,candidates,ambiguous,optical,zero_count,switch_ports,unavailable_associations=evidence or ({},{},set(),{},None,{},set())
     vendors=_confirmed_switch_vendors(static,candidates,ambiguous) if evidence is not None and static is not None else {}
+    models=_confirmed_device_models(static, (row[0] for row in page)) if evidence is not None and static is not None else {}
     items = []
     for ap, name, org, ac, planned, organization, organization_name, organization_kind in page:
         ll = candidates.get(ap, {})
@@ -663,6 +715,7 @@ def _project_page(rows,limit,evidence=None,*,static=None):
             "rx_unavailable" if optics[0][1] is None else "observed"
         )
         switch_name = interface = mac = rx = lldp_time = optical_time = switch_id = switch_address_id = None
+        module_status = device_optical_status = None
         if association == "reported_ip_match":
             (switch_id, _, _), (lldp_time, _peer, switch_address_id) = next(iter(ll.items()))
             interface, reported_mac = _peer["local_interface"], _peer.get("neighbor_mac")
@@ -670,10 +723,38 @@ def _project_page(rows,limit,evidence=None,*,static=None):
             mac = reported_mac if reported_mac is not None and _MAC.fullmatch(reported_mac) else None
         vendor, vendor_updated = vendors.get(switch_id, (None, None))
         if optical_state in {"observed", "rx_unavailable"}:
-            optical_time, rx = optics[0]
-        port_time, link, switch_rx, switch_port_status = (
-            switch_ports.get(ap, (None, None, None, None)) if facts_available else (None, None, None, None)
+            optical_time, rx, module_status, device_optical_status = optics[0]
+        model = models.get(ap)
+        business_status, business_reason = "unknown", "optical_evidence_unavailable"
+        if not facts_available or optics is None:
+            business_reason = "optical_evidence_unverified"
+        elif model is None:
+            business_reason = "confirmed_model_unavailable"
+        elif not is_ap_optical_applicable(model):
+            business_status, business_reason = "normal", "model_not_optically_applicable"
+        elif not optics:
+            business_reason = "optical_current_not_observed"
+        elif module_status == "no_module":
+            business_status, business_reason = "normal", "no_module"
+        elif optical_threshold_dbm is None:
+            business_reason = "optical_threshold_unavailable"
+        elif rx is None:
+            business_reason = "rx_unavailable"
+        elif rx < optical_threshold_dbm:
+            business_status, business_reason = "abnormal", "rx_below_threshold"
+        else:
+            business_status, business_reason = "normal", "rx_at_or_above_threshold"
+        port = switch_ports.get(ap) if facts_available else None
+        port_time, link, switch_rx, switch_port_status, switch_module_model, switch_collection_status = (
+            port if port is not None else (None, None, None, None, None, None)
         )
+        switch_optical_status = None
+        if switch_port_status == "no_module":
+            switch_optical_status = "no_module"
+        elif switch_port_status == "no_light":
+            switch_optical_status = "no_light"
+        elif type(optical_threshold_dbm) in (int, float) and switch_rx is not None:
+            switch_optical_status = "abnormal" if switch_rx < optical_threshold_dbm else "normal"
         times = [stamp for stamp in (lldp_time, optical_time, port_time) if stamp is not None]
         # Keep independent observation timestamps: physical port status
         # does not prove AP reachability or threshold alarm state.
@@ -695,14 +776,70 @@ def _project_page(rows,limit,evidence=None,*,static=None):
             "switch_vendor_updated_at_ns": vendor_updated, "interface_name": interface,
             "link_status": link, "ap_mac": mac, "ap_name": name, "switch_rx_power": switch_rx,
             "switch_port_status": switch_port_status,
-            "switch_optical_status": None, "ap_rx_power": rx, "ap_optical_status": None,
+            "switch_optical_status": switch_optical_status,
+            "switch_optical_module_model": switch_module_model,
+            "switch_optical_collection_status": switch_collection_status,
+            "ap_rx_power": rx, "ap_optical_status": None,
+            "model": model, "ap_optical_module_status": module_status,
+            "ap_device_optical_status": device_optical_status,
+            "ap_business_optical_status": business_status, "ap_business_optical_reason": business_reason,
+            "optical_abnormal": False,
             "updated_at": str(max(times)) if times else None,
         })
+    for item in items:
+        item["optical_abnormal"] = is_current_optical_abnormal_row(item)
     return {
         "items": items, "next_cursor": encode_id(page[-1][0]) if len(rows) > limit else None,
         "facts_status": "available" if facts_available else "unavailable",
         "verified_zero_switch_observations": zero_count,
     }
+
+
+def is_current_optical_abnormal_row(row: dict[str, object | None]) -> bool:
+    """Classify only positive current AP/switch optical evidence for one exact binding."""
+    if not is_ap_optical_applicable(row.get("model")):
+        return False
+    if row.get("association_state") != "reported_ip_match" or not _has_ap_business_identity(row):
+        return False
+    if str(row.get("link_status") or "").strip().casefold() in {"down", "link_down", "链路断开", "断开"}:
+        return False
+    if any(_is_collection_failure(row.get(field)) for field in (
+        "switch_optical_collection_status", "switch_collection_status",
+        "switch_optical_status", "switch_device_optical_status", "switch_port_status",
+    )):
+        return False
+    switch_status = str(row.get("switch_optical_status") or "").strip().casefold()
+    if _explicit_no_module(row):
+        return False
+    if switch_status in {"no_light", "无光"} and not _has_ap_business_identity(row):
+        return False
+    return row.get("ap_business_optical_status") == "abnormal" or switch_status == "abnormal"
+
+
+def _has_ap_business_identity(row: dict[str, object | None]) -> bool:
+    missing = {"", "-", "—", "n/a", "na", "none", "null"}
+    return any(
+        str(row.get(field) or "").strip().casefold() not in missing
+        for field in ("ap_mac", "ap_name")
+    )
+
+
+def _is_collection_failure(value: object | None) -> bool:
+    return str(value or "").strip().casefold() in _COLLECTION_FAILURES
+
+
+def _explicit_no_module(row: dict[str, object | None]) -> bool:
+    status_text = " ".join(
+        str(row.get(field) or "")
+        for field in (
+            "ap_optical_module_status", "ap_device_optical_status", "ap_optical_status",
+            "switch_port_status", "switch_optical_status", "switch_device_optical_status",
+        )
+    ).strip().casefold()
+    return any(token in status_text for token in (
+        "no_module", "no module", "no transceiver", "no-transceiver",
+        "无光模块", "未插光模块", "光模块不存在",
+    ))
 
 
 def _read_options(site,*,after_id,limit,ap_name,station,station_id,organization_id,include_descendants,selected_ids):
@@ -728,9 +865,17 @@ def read_trackside_ap_business(
     site, *, after_id: int | None = None, limit: int = _MAX_PAGE,
     ap_name: str | None = None, station: str | None = None, station_id: int | None = None,
     organization_id: int | None = None, include_descendants: bool = False, selected_ids: tuple[int,...] = (),
-    optical_state=None, association_state=None, planning_state=None, query=None, _verify_optical=None, _verify_ports=None, _verify_lldp=None,
+    optical_state=None, association_state=None, planning_state=None, query=None,
+    optical_threshold_dbm=None, optical_settings_version=None,
+    _verify_optical=None, _verify_ports=None, _verify_lldp=None,
 ) -> dict:
     """One exact site page. Static rows remain visible even if Dynamic is unavailable."""
+    if (optical_threshold_dbm is not None and (
+            type(optical_threshold_dbm) not in (int, float) or not math.isfinite(optical_threshold_dbm)
+        ) or (optical_settings_version is not None and (
+            type(optical_settings_version) is not str or _PROOF.fullmatch(optical_settings_version) is None
+        )) or (optical_threshold_dbm is not None and optical_settings_version is None)):
+        raise ValueError("invalid pinned optical Settings snapshot")
     validate_trackside_ap_evidence_filters(optical_state, association_state, planning_state)
     if query is not None and (type(query) is not str or len(query) > 200):
         raise ValueError("invalid trackside AP search query")
@@ -738,10 +883,14 @@ def read_trackside_ap_business(
     if optical_state is not None or association_state is not None or planning_state is not None or query is not None:
         if selected_ids:
             raise ValueError("explicit selected APs cannot be combined with filters")
-        return _read_filtered_trackside_ap_business(site,after_id=after_id,limit=limit,
+        page = _read_filtered_trackside_ap_business(site,after_id=after_id,limit=limit,
             ap_name=ap_name,station=station,station_id=station_id,organization_id=organization_id,
             include_descendants=include_descendants,optical_state=optical_state,association_state=association_state,planning_state=planning_state,query=query,
+            optical_threshold_dbm=optical_threshold_dbm,optical_settings_version=optical_settings_version,
             _verify_optical=_verify_optical, _verify_ports=_verify_ports, _verify_lldp=_verify_lldp)
+        page["optical_threshold_dbm"] = optical_threshold_dbm
+        page["optical_settings_version"] = optical_settings_version
+        return page
     options=_read_options(site,after_id=after_id,limit=limit,ap_name=ap_name,station=station,station_id=station_id,
         organization_id=organization_id,include_descendants=include_descendants,selected_ids=selected_ids)
     with closing(site._open("static")) as static:
@@ -752,10 +901,13 @@ def read_trackside_ap_business(
             try:
                 with closing(site._open("dynamic")) as dynamic:
                     _begin_read(dynamic)
-                    evidence=_read_current(static,dynamic,site.site_id,rows[:limit],_verify_optical=_verify_optical, _verify_ports=_verify_ports, _verify_lldp=_verify_lldp)
+                    evidence=_read_current(site,static,dynamic,site.site_id,rows[:limit],_verify_optical=_verify_optical, _verify_ports=_verify_ports, _verify_lldp=_verify_lldp)
             except (OSError,ValueError,sqlite3.DatabaseError):
                 pass # Explicit Static-only; unavailable evidence is not zero.
-        return _project_page(rows,limit,evidence,static=static)
+        page = _project_page(rows,limit,evidence,static=static,optical_threshold_dbm=optical_threshold_dbm)
+        page["optical_threshold_dbm"] = optical_threshold_dbm
+        page["optical_settings_version"] = optical_settings_version
+        return page
 
 
 _EXPORT_WINDOW_PAGES=10
@@ -798,7 +950,9 @@ def _window_matches(dynamic,addresses):
 
 
 def iter_trackside_ap_snapshot_pages(site,*,ap_name=None,station=None,station_id=None,organization_id=None,
-                                     include_descendants=False,selected_ids=(),after_id=None,max_scan=None,_verify_optical=None, _verify_ports=None, _verify_lldp=None):
+                                     include_descendants=False,selected_ids=(),after_id=None,max_scan=None,
+                                     optical_threshold_dbm=None,optical_settings_version=None,
+                                     _verify_optical=None, _verify_ports=None, _verify_lldp=None):
     """Bounded projection iterator under the caller's held native site scope.
 
     Export requires an exclusive closed scope; live evidence filtering
@@ -841,17 +995,22 @@ def iter_trackside_ap_snapshot_pages(site,*,ap_name=None,station=None,station_id
                     matches=[None]*len(window)
                 for (rows,limit),page_addresses,matching in zip(window,addresses,matches,strict=True):
                     if not site.active():raise PermissionError("trackside AP snapshot lease ended")
-                    evidence=_read_current(static,dynamic,site.site_id,rows[:limit],
+                    evidence=_read_current(site,static,dynamic,site.site_id,rows[:limit],
                         page_addresses=page_addresses,matching=matching,zero=zero,qualified=True,port_index=port_index,
                         _verify_optical=_verify_optical, _verify_ports=_verify_ports, _verify_lldp=_verify_lldp)
-                    yield _project_page(rows,limit,evidence,static=static)
+                    page = _project_page(rows,limit,evidence,static=static,optical_threshold_dbm=optical_threshold_dbm)
+                    page["optical_threshold_dbm"] = optical_threshold_dbm
+                    page["optical_settings_version"] = optical_settings_version
+                    yield page
     except (OSError,ValueError,sqlite3.DatabaseError) as exc:
         if isinstance(exc,(PermissionError,TracksideEvidenceScopeLimit)):raise
         raise ValueError("trackside AP Dynamic facts unavailable; workbook not exported") from exc
 
 
 
-def _read_filtered_trackside_ap_business(site, *, after_id, limit, optical_state, association_state, planning_state=None, query=None, _verify_optical=None, _verify_ports=None, _verify_lldp=None, **scope):
+def _read_filtered_trackside_ap_business(site, *, after_id, limit, optical_state, association_state, planning_state=None, query=None,
+                                         optical_threshold_dbm=None,optical_settings_version=None,
+                                         _verify_optical=None, _verify_ports=None, _verify_lldp=None, **scope):
     """Keyset paging of the same native projection as scoped workbook export.
 
     Within one request, all examined observations come from one bounded read
@@ -890,6 +1049,7 @@ def _read_filtered_trackside_ap_business(site, *, after_id, limit, optical_state
     if "dynamic" in site.domains:
         try:
             return collect(iter_trackside_ap_snapshot_pages(site,after_id=after_id,max_scan=_MAX_FILTER_SCAN,
+                optical_threshold_dbm=optical_threshold_dbm,optical_settings_version=optical_settings_version,
                 _verify_optical=_verify_optical, _verify_ports=_verify_ports, _verify_lldp=_verify_lldp,**scope))
         except TracksideEvidenceScopeLimit:
             raise

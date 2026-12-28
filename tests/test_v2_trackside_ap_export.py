@@ -31,9 +31,70 @@ def test_workbook_suppresses_unverified_switch_ports_without_losing_independent_
     try:
         sheet = workbook["轨旁AP业务"]
         row = tuple(cell.value for cell in sheet[2])
-        assert sheet.max_column == 13 and row[1] == "TEST switch" and row[3] == "GE1/0/1"
+        assert sheet.max_column == 14 and row[1] == "TEST switch" and row[3] == "GE1/0/1"
         assert row[4] == "未知" and row[7] is None and row[8] == "未知" and row[10] == -7.5 and row[12] == "101"
         assert workbook["观测证据"].cell(2, 9).value is None
+    finally:
+        workbook.close()
+
+
+def test_workbook_records_the_pinned_optical_settings_snapshot(inventory):  # noqa: F811
+    _, scope, *_ = inventory
+    version = "d" * 64
+
+    result = export.build_trackside_ap_workbook(
+        scope, launch_id=_LAUNCH, optical_threshold_dbm=-12.5,
+        optical_settings_version=version,
+    )
+    workbook = load_workbook(BytesIO(result.data), data_only=True)
+    try:
+        notes = list(workbook.worksheets[1].values)
+        assert ("Optical threshold dBm", -12.5) in notes
+        assert ("Optical settings version", version) in notes
+    finally:
+        workbook.close()
+
+
+def test_workbook_keeps_missing_optical_settings_unknown(inventory):  # noqa: F811
+    _, scope, *_ = inventory
+
+    result = export.build_trackside_ap_workbook(scope, launch_id=_LAUNCH)
+    workbook = load_workbook(BytesIO(result.data), data_only=True)
+    try:
+        notes = list(workbook.worksheets[1].values)
+        assert ("Optical threshold dBm", None) in notes
+        assert ("Optical settings version", None) in notes
+    finally:
+        workbook.close()
+
+
+def test_workbook_exports_the_same_ap_business_optical_classification(inventory):  # noqa: F811
+    from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
+    from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_business
+
+    site, scope, ap, *_ = inventory
+    write_device_metadata(site, ap, vendor=None, model="WA6521", serial=None, expected_updated_at_ns=None)
+    threshold = -7.4
+    page = read_trackside_ap_business(
+        scope, optical_threshold_dbm=threshold, optical_settings_version="d" * 64,
+    )
+    row = page["items"][0]
+    assert (row["ap_business_optical_status"], row["ap_business_optical_reason"]) == (
+        "abnormal", "rx_below_threshold",
+    )
+
+    result = export.build_trackside_ap_workbook(
+        scope, launch_id=_LAUNCH, optical_threshold_dbm=threshold,
+        optical_settings_version="d" * 64,
+    )
+    workbook = load_workbook(BytesIO(result.data), data_only=True)
+    try:
+        evidence = list(workbook["观测证据"].values)
+        assert evidence[1][-2:] == (
+            row["ap_business_optical_status"], row["ap_business_optical_reason"],
+        )
+        business = list(workbook.worksheets[0].values)
+        assert business[1][-1] is row["optical_abnormal"] is True
     finally:
         workbook.close()
 
@@ -89,14 +150,16 @@ def test_actual_workbook_all_pages_unplanned_station_depot_parking_and_exact_val
     workbook = load_workbook(BytesIO(result.data), data_only=False)
     try:
         sheet = workbook["轨旁AP业务"]
-        assert tuple(cell.value for cell in sheet[1]) == _HEADERS
-        assert sheet.max_column == 13 and sheet.max_row == result.row_count + 1
+        assert tuple(cell.value for cell in sheet[1][:-1]) == _HEADERS
+        assert sheet[1][-1].value == export._COLUMNS[-1][1]
+        assert sheet.max_column == 14 and sheet.max_row == result.row_count + 1
         values = {row[6].value: row for row in list(sheet.rows)[1:]}
         unplanned = values["TEST unplanned AP"]
-        assert tuple(cell.value for cell in unplanned) == (
+        assert tuple(cell.value for cell in unplanned[:-1]) == (
             "TEST station", "TEST switch", "未知", "GE1/0/1", "未知", "aa:bb:cc:dd:ee:ff",
             "TEST unplanned AP", None, "未知", "未知", 0, "未知", "104",
         )
+        assert unplanned[-1].value is False
         assert unplanned[10].data_type == "n" and unplanned[12].data_type == "s"
         assert values["TEST planned missing AP"][10].value is None
         assert values["TEST depot AP"][0].value == "TEST depot"
@@ -319,8 +382,9 @@ def test_workbook_uses_confirmed_vendor_shared_snapshot_and_independent_static_t
         assert rows[1][2]=="Confirmed vendor" and rows[1][12]==live["updated_at"]
         assert rows[2][2]=="未知"
         evidence=list(workbook["观测证据"].values)
-        assert evidence[1][-2:]==("USER_CONFIRMED",str(proof.updated_at_ns))
-        assert evidence[2][-2:]==(None,None)
+        assert evidence[1][9:11]==("USER_CONFIRMED",str(proof.updated_at_ns))
+        assert evidence[1][11:]==("unknown","confirmed_model_unavailable")
+        assert evidence[2][-2:]==("unknown","confirmed_model_unavailable")
     finally:
         workbook.close()
     assert all(p.read_bytes()==raw for p,raw in before.items())
@@ -332,6 +396,7 @@ def test_filtered_native_http_workbook_matches_evidence_across_pages_and_bounds_
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
+    from netconsole.backend import v2_persistent_trackside_ap as trackside_backend
 
     site, scope, ap, missing, *_ = inventory
     for index in range(43):
@@ -345,6 +410,11 @@ def test_filtered_native_http_workbook_matches_evidence_across_pages_and_bounds_
 
     runtime=SimpleNamespace(enrollment=SimpleNamespace(site_id=site.site_id,root=site.directory.parent),
         matches=lambda enrollment,launch:launch==_LAUNCH,collector_guard_drained=True,hold_site=hold_site)
+    settings_roots=[]
+    def pinned_threshold(paths):
+        settings_roots.append(paths.data_root)
+        return -12.5,"e"*64
+    monkeypatch.setattr(trackside_backend,"read_optical_rx_threshold_snapshot",pinned_threshold)
     app=FastAPI()
     token="c"*32
     app.add_middleware(DesktopSessionMiddleware,token=token)
@@ -363,6 +433,9 @@ def test_filtered_native_http_workbook_matches_evidence_across_pages_and_bounds_
             names=[row[6] for row in values[1:]]
             assert "TEST unplanned AP" not in names and "TEST no evidence AP 42" in names
             assert len(set(names))==44
+            note_rows=list(workbook.worksheets[1].values)
+            assert ("Optical threshold dBm",-12.5) in note_rows
+            assert ("Optical settings version","e"*64) in note_rows
             evidence=list(workbook["观测证据"].values)[1:]
             assert evidence[0][1]==str(missing)
             assert all(row[4:6]==("not_observed","not_observed") for row in evidence)
@@ -371,11 +444,14 @@ def test_filtered_native_http_workbook_matches_evidence_across_pages_and_bounds_
             assert notes["AP光衰观测状态筛选"]==notes["LLDP关联状态筛选"]=="not_observed"
         finally:
             workbook.close()
+        assert settings_roots==[site.directory.parent]
         list_query={k:v for k,v in query.items() if k!="mode"}
         first=client.get("/api/v2/integer/catalog/trackside-ap",params=list_query,headers=headers).json()
         second=client.get("/api/v2/integer/catalog/trackside-ap",
             params={**list_query,"after_id":str(first["next_cursor"])},headers=headers).json()
         assert len(first["items"])==40 and len(second["items"])==4 and second["next_cursor"] is None
+        assert (first["optical_threshold_dbm"],first["optical_settings_version"])==(-12.5,"e"*64)
+        assert (second["optical_threshold_dbm"],second["optical_settings_version"])==(-12.5,"e"*64)
         assert first["scanned_count"]==42 and second["scanned_count"]==4
         assert [row["ap_name"] for row in first["items"]+second["items"]]==names
         # Planning is a Static fact and supplies an explicit scope by itself.

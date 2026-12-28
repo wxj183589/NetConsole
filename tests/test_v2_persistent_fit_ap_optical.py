@@ -98,6 +98,35 @@ def test_exact_replay_and_stale_observation(native_optics):
         ).fetchall() == [(100, -7.55, -6.09, approval.receipt_sha256)]
 
 
+def test_status_only_optical_observation_publishes_and_older_power_cannot_replace_it(native_optics):
+    from threading import Event
+
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_persistent_fit_ap_optical import read_fit_ap_optical_current
+
+    site, prepare, raw = native_optics
+    status_only = (
+        b"GigabitEthernet1/0/2 transceiver diagnostic information:\r\n"
+        b"  Module status: failed\r\n"
+        b"  Optical status: alarm\r\n"
+    )
+    observed = prepare(200, status_only)
+    assert optical.publish_native_fit_ap_optical(observed) == 1
+    assert fit_ap._fit_ap_optical_rows(raw.read_bytes())[0]["module_status"] == "failed"
+
+    older_power = prepare(199, sequence=2)
+    with pytest.raises(ValueError, match="stale"):
+        optical.publish_native_fit_ap_optical(older_power)
+
+    request = observed.target.request
+    rows, cursor = read_fit_ap_optical_current(
+        _ReadOnlySite(site.directory, site.site_id, Event()), fit_ap_id=request.fit_ap_id,
+        address_id=request.address_id, after="", limit=10,
+    )
+    assert cursor is None and len(rows) == 1
+    assert rows[0][4:] == (200, None, None, "failed", "alarm")
+
+
 def test_tampered_raw_wrong_file_and_missing_schema_rejected(native_optics):
     site, prepare, raw = native_optics
     approval = prepare(100)
@@ -274,7 +303,7 @@ def test_native_optical_rejected_reply_preserves_raw_and_previous_observation(na
         address_id=request.address_id, after="", limit=10,
     )
     assert cursor is None and len(rows) == 1
-    assert rows[0][4:] == (100, -7.55, -6.09)
+    assert rows[0][4:] == (100, -7.55, -6.09, "unknown", "unknown")
 
 
 @pytest.mark.parametrize("case", ["valid", "rejected", "stop_after_read", "pressure", "stale", "stop_in_commit"])
@@ -364,7 +393,7 @@ def test_native_optical_run_raw_first_and_no_late_current(native_optics, monkeyp
     )
     assert cursor is None
     if case == "valid":
-        assert len(rows) == 1 and rows[0][4:] == (101, -7.55, -6.09)
+        assert len(rows) == 1 and rows[0][4:] == (101, -7.55, -6.09, "unknown", "unknown")
     else:
         assert rows == []
         with closing(site._open("dynamic")) as db:

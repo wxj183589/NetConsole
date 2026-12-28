@@ -17,6 +17,7 @@ const runtime = vi.hoisted(() => ({
   config: {} as { integerPersistentReadOnly?: { siteId: string; launchId: string } },
   listener: undefined as ((status: unknown) => void) | undefined,
 }))
+const fileDownload = vi.hoisted(() => ({ download: vi.fn() }))
 vi.mock('../../api/groundUnattended', () => ({
   listGroundQuickPing: api.list, getGroundQuickPing: api.get,
   startGroundQuickPing: api.start, stopGroundQuickPing: api.stop, stopGroundQuickPingTarget: api.stopTarget,
@@ -38,6 +39,7 @@ vi.mock('../../api/v2IntegerCatalog', async original => ({
 }))
 vi.mock('../../platform/runtime', () => ({
   getRuntimeConfig: () => runtime.config,
+  downloadBackendResource: fileDownload.download,
   onPlatformRuntimeStatusChanged: (listener: (status: unknown) => void) => {
     runtime.listener = listener
     return () => { if (runtime.listener === listener) runtime.listener = undefined }
@@ -100,11 +102,12 @@ describe('QuickPingPage', () => {
   it('uses the mature selection and finite-result workflow without legacy task APIs', async () => {
     enableNative()
     nativeApi.start.mockResolvedValue({ site_id: nativeScope.siteId, launch_id: nativeScope.launchId, status: 'completed', task_id: 101, session_id: 202, completion_witness: 'PERSISTED' })
-    nativeApi.history.mockResolvedValue(nativeVerifiedHistory())
+    nativeApi.history.mockResolvedValue(nativeVerifiedHistory(nativeVerifiedFacts.map(fact => ({ ...fact, raw_receipt_sha256: 'a'.repeat(64) }))))
+    fileDownload.download.mockResolvedValue({ status: 'saved' })
     const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: true } })
     await flushPromises()
     const vm = wrapper.vm as unknown as {
-      nativeMode: boolean; nativeAddressId: string; nativeCanStart: boolean; startNative: () => Promise<void>; nativeFacts: unknown[]; nativeHistoryRange: Date[]
+      nativeMode: boolean; nativeAddressId: string; nativeCanStart: boolean; nativeState: string; nativeLoading: boolean; nativeHistoryState: string; nativeTaskId: string; nativeSessionId: string; nativeScope: {siteId:string;launchId:string}; currentNativeScope: () => {siteId:string;launchId:string}|undefined; startNative: () => Promise<void>; saveNativeRaw: (fact: unknown) => Promise<void>; nativeFacts: unknown[]; nativeHistoryRange: Date[]
     }
     expect(vm.nativeMode).toBe(true)
     expect(wrapper.text()).toContain('3 次探测')
@@ -120,10 +123,20 @@ describe('QuickPingPage', () => {
       nativeScope.siteId, nativeScope.launchId, '101', '202', expect.objectContaining({ limit: 3 }),
     )
     expect(vm.nativeFacts).toHaveLength(3)
+    expect((vm.nativeFacts[0] as { raw_receipt_sha256?: string }).raw_receipt_sha256).toBe('a'.repeat(64))
+    expect([vm.nativeState, vm.nativeLoading, vm.nativeHistoryState, vm.nativeTaskId, vm.nativeSessionId]).toEqual(['已完成', false, 'verified', '101', '202'])
+    expect(vm.currentNativeScope()).toEqual(nativeScope)
     expect(wrapper.get('[data-testid="native-quick-ping-facts"]').text()).toContain('第 1 次')
     expect(wrapper.get('[data-testid="native-quick-ping-facts"]').text()).toContain('成功')
     expect(wrapper.get('[data-testid="native-quick-ping-facts"]').text()).toContain('未收到回复')
     expect(wrapper.get('[data-testid="native-quick-ping-facts"]').text()).toContain('2026-12-22T05:00:01Z')
+    await wrapper.get('[data-testid="native-quick-ping-raw-0"]').trigger('click')
+    expect(fileDownload.download).toHaveBeenCalledExactlyOnceWith({
+      apiPath: '/api/v2/integer/quick-ping/history/101/raw',
+      query: { site_id: nativeScope.siteId, launch_id: nativeScope.launchId, session_id: '202', probe_sequence: '0', receipt_sha256: 'a'.repeat(64) },
+      suggestedName: 'NetConsole-V2-Quick-Ping-101-probe-1.raw',
+    })
+    expect(wrapper.get('[data-testid="native-quick-ping-raw-status"]').text()).toContain('已校验并保存')
     vm.nativeHistoryRange = [new Date('2026-12-22T05:00:00Z'), new Date('2026-12-22T05:30:00Z')]
     await flushPromises()
     expect(nativeApi.history).toHaveBeenLastCalledWith(

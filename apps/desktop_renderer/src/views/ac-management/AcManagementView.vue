@@ -351,6 +351,8 @@ let nativeAcResourceRequest: AbortController | undefined
 const nativeApDetail = ref<InventoryDetail>()
 const nativeOpticalPage = ref<FitApOpticalPage>()
 const nativeOpticalAddress = ref<IntegerWireId>()
+const nativeOpticalAddressRole = computed(() => nativeApDetail.value?.addresses.items
+  .find(address => String(address.address_id) === String(nativeOpticalAddress.value))?.role)
 const nativeOpticalHistoryRevision = ref(0)
 const nativeOpticalBusy = ref(false)
 const nativeOpticalError = ref('')
@@ -2408,6 +2410,7 @@ function formatBytes(value: number): string {
             :key="`fit-ap-optical-history-${nativeOpticalHistoryRevision}`"
             :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="FIT_AP_OPTICAL"
             :device-id="nativeApDetail.device.device_id" :address-id="nativeOpticalAddress"
+            :address-role="nativeOpticalAddressRole"
             :auto-load="nativeOpticalHistoryRevision > 0" />
           <V2CollectionHistoryPanel
             v-if="nativeHistorySiteId && nativeSwitchAssociation?.switch_device_id != null && nativeSwitchAssociation.switch_address_id != null"

@@ -387,7 +387,7 @@ def install_persistent_vehicle_history_route(
             if (start, before) != (received_from, received_before):
                 raise ValueError("canonical UTC range required")
             cursor = None
-            if kind in {"MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY"}:
+            if kind in {"MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"}:
                 if any(value is not None for value in (after_received_utc, after_collection_id, after_sequence)):
                     raise ValueError("MR History cursor fields required")
                 values = (after_received_ns, after_task_id)
@@ -409,13 +409,13 @@ def install_persistent_vehicle_history_route(
                     cursor = HistoryIndexCursor(normalized_cursor_time, _id(after_collection_id), cursor_sequence)
         except (TypeError, ValueError):
             raise HTTPException(400, "invalid Native vehicle History identity, range, or cursor", headers=_NO_STORE) from None
-        if kind not in {"QUICK_PING", "HEARTBEAT", "MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY"}:
+        if kind not in {"QUICK_PING", "HEARTBEAT", "MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"}:
             raise HTTPException(400, "unsupported Native vehicle History Fact kind", headers=_NO_STORE)
         if not lease_active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         try:
             with runtime_admission.hold_site() as (site, root, held):
-                if kind in {"MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY"}:
+                if kind in {"MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"}:
                     with runtime_admission.hold_local_source(site) as identity:
                         page = _read_vehicle_mr_history_page(
                             site, root, source_id=identity.source_id, generation_id=identity.generation_id,

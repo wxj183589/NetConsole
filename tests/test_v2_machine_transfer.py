@@ -668,6 +668,7 @@ def test_optical_return_native_receipts_map_ap_and_ac_and_preserve_newer_current
     from netconsole.repositories.v2_persistent_fit_ap_optical import _publish_verified_fit_ap_optical
 
     payload = (b"GigabitEthernet1/0/2 transceiver diagnostic information:\r\n"
+               b"Module status: present\r\nOptical status: normal\r\n"
                b"Current diagnostic parameters:\r\n"
                b"Temp.(C) Voltage(V) Bias(mA) RX power(dBm) TX power(dBm)\r\n"
                b"43       3.31       6.10     -7.55         -6.09\r\n")
@@ -707,7 +708,7 @@ def test_optical_return_native_receipts_map_ap_and_ac_and_preserve_newer_current
         rows=transfer._optical_return_rows(data)
         digest=sha256(receipt).hexdigest()
         _publish_verified_fit_ap_optical(owner,tuple((ap_id,address_id,row["interface"],ac_id,source,generation,
-            stamp,row["rx_dbm"],row["tx_dbm"],digest) for row in rows))
+            stamp,row["rx_dbm"],row["tx_dbm"],row["module_status"],row["optical_status"],digest) for row in rows))
         finish_collection_task(owner,admission,outcome="OBSERVED",fact_count=len(rows),raw_receipt_sha256=digest,
             raw_file_id=f"{2*admission.task_id:032x}",receipt_file_id=f"{2*admission.task_id+1:032x}",
             raw_locator=locator,observed_at_ns=terminal)
@@ -746,6 +747,8 @@ def test_optical_return_native_receipts_map_ap_and_ac_and_preserve_newer_current
         fact=json.loads(package.read("facts.json"))[0]
     assert fact["source_receipt"].encode()==receipt
     assert fact["terminal_at_ns"]==110 and fact["observed_at_ns"]==100
+    assert fact["items"][0]["module_status"] == "present"
+    assert fact["items"][0]["optical_status"] == "normal"
     with pytest.raises(PermissionError,match="not independently approved"):
         import_machine_return(receiver,folder/"optical.zip",source_id=source,generation_id=generation,
                               allowed_operations=frozenset({"SWITCH_LLDP"}))
@@ -756,16 +759,16 @@ def test_optical_return_native_receipts_map_ap_and_ac_and_preserve_newer_current
     item,data=read_collection_raw(owner,local)
     assert data==payload and item.device_id==mapping[ap] and item.observed_at_ns==110
     with closing(receiver._open("dynamic")) as db:
-        assert db.execute("SELECT fit_ap_id,ac_id,observed_at_ns,rx_dbm FROM fit_ap_optical_current").fetchall()==[
-            (mapping[ap],mapping[ac],200,-8.55)]
+        assert db.execute("SELECT fit_ap_id,ac_id,observed_at_ns,rx_dbm,module_status,optical_status FROM fit_ap_optical_current").fetchall()==[
+            (mapping[ap],mapping[ac],200,-8.55,"present","normal")]
     assert not import_machine_return(receiver,folder/"optical.zip",source_id=source,generation_id=generation,allowed_operations=scope).imported
     new,_=observe(sender,ac,ap,78,79,300,330,payload.replace(b"-7.55",b"-9.55"))
     assert command("new.zip","include_optical_results",True)=="saved"
     assert reads==[old.task_id,new.task_id]
     assert import_machine_return(receiver,folder/"new.zip",source_id=source,generation_id=generation,allowed_operations=scope).imported
     with closing(receiver._open("dynamic")) as db:
-        assert db.execute("SELECT fit_ap_id,ac_id,observed_at_ns,rx_dbm FROM fit_ap_optical_current").fetchall()==[
-            (mapping[ap],mapping[ac],300,-9.55)]
+        assert db.execute("SELECT fit_ap_id,ac_id,observed_at_ns,rx_dbm,module_status,optical_status FROM fit_ap_optical_current").fetchall()==[
+            (mapping[ap],mapping[ac],300,-9.55,"present","normal")]
     with pytest.raises(ValueError,match="facts differ"):
         export_machine_return(folder/"tamper.zip",site_id=509,source_id=source,generation_id=generation,
             base_revision=3,revision=4,resources=[],facts=[{**fact,"items":[]}],raw={fact["raw_member"]:payload})
@@ -1021,6 +1024,13 @@ def test_quick_ping_checkpoint_recovers_exact_admission_after_checkpoint_gap(mon
     with closing(host._open("tasks")) as db:
         assert db.execute("SELECT count(*) FROM quick_ping_admissions").fetchone() == (1,)
         assert db.execute("SELECT count(*) FROM tasks").fetchone() == (1,)
+        collection = db.execute(
+            "SELECT c.operation,c.source_id,c.generation_id,c.device_id,c.address_id,c.role,"
+            "a.device_id,a.address_id,a.role,c.started_at_ns FROM collection_admissions c "
+            "JOIN quick_ping_admissions a USING(session_id) WHERE c.task_id=(SELECT task_id FROM tasks)",
+        ).fetchone()
+        assert collection[:3] == ("QUICK_PING", peer, generation)
+        assert collection[3:6] == collection[6:9] and collection[9] is None
 
     monkeypatch.setattr(transfer._ImportCheckpoint, "update", real_update)
     restarted = foundation.PersistentIntegerSite(host_root, enrollment.site_id)
@@ -3099,7 +3109,8 @@ def test_private_runtime_optical_return_reopens_peer_current(monkeypatch,tmp_pat
     raw_path.write_bytes(payload);raw_path.with_suffix(".receipt").write_bytes(receipt)
     digest=sha256(receipt).hexdigest()
     observations=_optical_return_rows(payload)
-    _publish_verified_fit_ap_optical(view,tuple((new_device,address,row["interface"],ac,source,generation,100,row["rx_dbm"],row["tx_dbm"],digest) for row in observations))
+    _publish_verified_fit_ap_optical(view,tuple((new_device,address,row["interface"],ac,source,generation,100,
+        row["rx_dbm"],row["tx_dbm"],row["module_status"],row["optical_status"],digest) for row in observations))
     finish_collection_task(view,fixture,outcome="OBSERVED",fact_count=len(observations),raw_receipt_sha256=digest,
         raw_file_id=sha256(str(raw_path).encode()).hexdigest()[:32],receipt_file_id=sha256(str(raw_path.with_suffix(".receipt")).encode()).hexdigest()[:32],
         raw_locator=locator,observed_at_ns=110)
@@ -3533,7 +3544,8 @@ def test_peer_incremental_new_fitap_and_added_backup_preserve_old_history(monkey
             path.write_bytes(payload);path.with_suffix(".receipt").write_bytes(receipt)
             digest=sha256(receipt).hexdigest()
             observations=transfer._optical_return_rows(payload)
-            _publish_verified_fit_ap_optical(view,tuple((ap_id,address,row["interface"],ac,source,generation,stamp,row["rx_dbm"],row["tx_dbm"],digest) for row in observations))
+            _publish_verified_fit_ap_optical(view,tuple((ap_id,address,row["interface"],ac,source,generation,stamp,
+                row["rx_dbm"],row["tx_dbm"],row["module_status"],row["optical_status"],digest) for row in observations))
             finish_collection_task(view,task,outcome="OBSERVED",fact_count=len(observations),raw_receipt_sha256=digest,
                 raw_file_id=sha256(str(path).encode()).hexdigest()[:32],receipt_file_id=sha256(str(path.with_suffix(".receipt")).encode()).hexdigest()[:32],
                 raw_locator=locator,observed_at_ns=stamp+1)
@@ -3647,7 +3659,7 @@ def test_peer_incremental_new_fitap_and_added_backup_preserve_old_history(monkey
     def cold_current():
         return reader.read_current(fit_ap_id=first_ap, address_id=address_before, after="", limit=8)
     rows,cursor = cold_current()
-    assert rows == [("ge1/0/2",first_ac,source,generation,100,-7.55,-6.09)] and cursor is None
+    assert rows == [("ge1/0/2",first_ac,source,generation,100,-7.55,-6.09,"unknown","unknown")] and cursor is None
     receipt_path = (recipient.directory / "raw" / item.raw_locator).with_suffix(".receipt")
     for path in (ledger_path, receipt_path):
         original = path.read_bytes()

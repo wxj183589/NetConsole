@@ -27,6 +27,7 @@ _UNATTENDED_PLAN_SCHEMA = 7
 _DEVICE_ENGINEERING_SCHEMA = 8
 _VEHICLE_ASSIGNMENT_SCHEMA = 9
 _MESH_UNATTENDED_SCHEMA = 10
+_DEVICE_ENGINEERING_REASON_SCHEMA = 11
 _TABLE_FIELDS = {
     "organizations": ("org_id", "parent_org_id", "kind", "name"),
     "devices": ("device_id", "name", "kind", "org_id", "retired"),
@@ -55,6 +56,7 @@ _UNATTENDED_PLAN_TABLE_FIELDS = {
 }
 _UNATTENDED_MESH_TABLE_FIELDS={"unattended_plan_mesh_targets":("position","device_id","address_id")}
 _DEVICE_ENGINEERING_TABLE_FIELDS = {"device_engineering_attributes": ("device_id","project_phase","debugging_status","work_scope_status","updated_at_ns")}
+_DEVICE_ENGINEERING_REASON_TABLE_FIELDS = {"device_engineering_reasons": ("device_id","work_scope_reason","updated_at_ns")}
 _VEHICLE_ASSIGNMENT_TABLE_FIELDS = {"vehicle_device_address_assignments": ("assignment_id","vehicle_id","device_id","address_id","role","effective_from","effective_until")}
 _TABLE_ID_FIELD = {
     "organization_retirements": "org_id",
@@ -62,6 +64,7 @@ _TABLE_ID_FIELD = {
     "unattended_plan_mesh_targets": "position",
     "device_metadata": "device_id",
     "device_engineering_attributes": "device_id",
+    "device_engineering_reasons": "device_id",
     "vehicle_device_address_assignments": "assignment_id",
     "organizations": "org_id",
     "devices": "device_id",
@@ -216,6 +219,15 @@ def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
             "work_scope_status": _enum(row["work_scope_status"],{"included","excluded"},"device_engineering_attributes.work_scope_status"),
             "updated_at_ns": _id(row["updated_at_ns"],"device_engineering_attributes.updated_at_ns"),
         }
+    if table == "device_engineering_reasons":
+        reason = row["work_scope_reason"]
+        if type(reason) is not str or len(reason) > 2000 or "\0" in reason:
+            raise ValueError("device engineering reason is outside its text constraint")
+        return {
+            "device_id": _id(row["device_id"], "device_engineering_reasons.device_id"),
+            "work_scope_reason": reason,
+            "updated_at_ns": _id(row["updated_at_ns"], "device_engineering_reasons.updated_at_ns"),
+        }
     if table == "vehicle_device_address_assignments":
         from datetime import datetime
         def timestamp(value, label):
@@ -296,9 +308,9 @@ def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
 
 
 def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[dict[str, object], ...]]:
-    engineering_schema = schema == _DEVICE_ENGINEERING_SCHEMA or schema in (_VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA) and "device_engineering_attributes" in records
-    assignment_schema = schema == _VEHICLE_ASSIGNMENT_SCHEMA or schema == _MESH_UNATTENDED_SCHEMA and "vehicle_device_address_assignments" in records
-    mesh_schema = schema == _MESH_UNATTENDED_SCHEMA
+    engineering_schema = schema == _DEVICE_ENGINEERING_SCHEMA or schema in (_VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA) and "device_engineering_attributes" in records
+    assignment_schema = schema == _VEHICLE_ASSIGNMENT_SCHEMA or schema in (_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA) and "vehicle_device_address_assignments" in records
+    mesh_schema = schema in (_MESH_UNATTENDED_SCHEMA, _DEVICE_ENGINEERING_REASON_SCHEMA)
     tables = dict(_TABLE_FIELDS)
     if engineering_schema:
         if not set(_DEVICE_ENGINEERING_TABLE_FIELDS).issubset(records):
@@ -323,17 +335,19 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
     # Schema 7 adds an independent optional extension to complete schema 4.
     # Older schema 5/6 feature sets stay exact; a schema-7 producer preserves
     # previously installed metadata/retirement tables without inventing them.
-    if schema in (_DEVICE_METADATA_SCHEMA,_ORGANIZATION_RETIREMENT_SCHEMA) or schema in (_UNATTENDED_PLAN_SCHEMA,_VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA) and "device_metadata" in records:
+    if schema in (_DEVICE_METADATA_SCHEMA,_ORGANIZATION_RETIREMENT_SCHEMA) or schema in (_UNATTENDED_PLAN_SCHEMA,_VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA) and "device_metadata" in records:
         tables.update(_DEVICE_METADATA_TABLE_FIELDS)
-    if schema==_ORGANIZATION_RETIREMENT_SCHEMA or schema in (_UNATTENDED_PLAN_SCHEMA,_VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA) and "organization_retirements" in records:
+    if schema==_ORGANIZATION_RETIREMENT_SCHEMA or schema in (_UNATTENDED_PLAN_SCHEMA,_VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA) and "organization_retirements" in records:
         if "device_metadata" not in tables:
             raise ValueError("organization retirement requires device metadata schema")
         tables.update(_ORG_RETIREMENT_TABLE_FIELDS)
-    if schema==_UNATTENDED_PLAN_SCHEMA or schema in (_VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA) and "unattended_plan_options" in records:
+    if schema==_UNATTENDED_PLAN_SCHEMA or schema in (_VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA) and "unattended_plan_options" in records:
         tables.update(_UNATTENDED_PLAN_TABLE_FIELDS)
     if mesh_schema and "unattended_plan_options" in records:tables.update(_UNATTENDED_MESH_TABLE_FIELDS)
     if engineering_schema:
         tables.update(_DEVICE_ENGINEERING_TABLE_FIELDS)
+    if schema == _DEVICE_ENGINEERING_REASON_SCHEMA and "device_engineering_reasons" in records:
+        tables.update(_DEVICE_ENGINEERING_REASON_TABLE_FIELDS)
     if assignment_schema:
         tables.update(_VEHICLE_ASSIGNMENT_TABLE_FIELDS)
     if set(records) != set(tables):
@@ -569,7 +583,7 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
     root = _keys(body, {"kind", "schema", "site_id", "records"}, "Static snapshot")
     if (
         root["kind"] != _KIND or type(root["schema"]) is not int
-        or root["schema"] not in (_SCHEMA, _RAIL_SCHEMA, _SITE_PROFILE_SCHEMA, _COLLECTION_SCHEMA, _DEVICE_METADATA_SCHEMA, _ORGANIZATION_RETIREMENT_SCHEMA, _UNATTENDED_PLAN_SCHEMA, _DEVICE_ENGINEERING_SCHEMA, _VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA)
+        or root["schema"] not in (_SCHEMA, _RAIL_SCHEMA, _SITE_PROFILE_SCHEMA, _COLLECTION_SCHEMA, _DEVICE_METADATA_SCHEMA, _ORGANIZATION_RETIREMENT_SCHEMA, _UNATTENDED_PLAN_SCHEMA, _DEVICE_ENGINEERING_SCHEMA, _VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA)
     ):
         raise ValueError("unrecognized Static snapshot contract")
     site_id = _id(root["site_id"], "site_id")

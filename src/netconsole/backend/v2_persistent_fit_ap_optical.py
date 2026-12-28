@@ -155,7 +155,8 @@ def install_persistent_fit_ap_optical_route(
             "address_id": encode_id(address), "next_cursor": cursor, "items": [{
                 "interface": interface, "ac_id": encode_id(ac), "source_id": encode_id(source),
                 "generation_id": encode_id(generation), "observed_at_ns": str(stamp), "rx_dbm": rx, "tx_dbm": tx,
-            } for interface, ac, source, generation, stamp, rx, tx in rows],
+                "module_status": module_status, "optical_status": optical_status,
+            } for interface, ac, source, generation, stamp, rx, tx, module_status, optical_status in rows],
         }
 
 

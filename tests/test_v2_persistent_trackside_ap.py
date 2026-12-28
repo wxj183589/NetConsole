@@ -57,7 +57,7 @@ def inventory(isolated):  # noqa: F811
 
     def optics(*, interface="GE1/0/2", stamp=101, rx=-7.5):
         assert _publish_verified_fit_ap_optical(scope, ((
-            ap, ap_addr, interface, ac, source, generation, stamp, rx, -4.0, "b"*64,
+            ap, ap_addr, interface, ac, source, generation, stamp, rx, -4.0, "unknown", "unknown", "b"*64,
         ),))
 
     peer = {"neighbor_ip": "192.0.2.21", "neighbor_mac": "aa:bb:cc:dd:ee:ff", "local_interface": "GE1/0/1"}
@@ -144,6 +144,121 @@ def test_conflicting_formal_stations_never_authorize_switch_location(inventory, 
                 "interface_name", "ap_mac", "lldp_observed_at_ns", "link_status", "switch_rx_power"))
         assert row["ap_optical_state"]=="observed" and row["ap_rx_power"]==-7.5
     assert before=={p.name:p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+
+
+def test_business_page_carries_one_pinned_optical_settings_snapshot(inventory):
+    _, scope, *_ = inventory
+
+    page = read_trackside_ap_business(
+        scope, optical_threshold_dbm=-12.5, optical_settings_version="a" * 64,
+    )
+
+    assert page["optical_threshold_dbm"] == -12.5
+    assert page["optical_settings_version"] == "a" * 64
+
+    unknown = read_trackside_ap_business(scope)
+    assert unknown["optical_threshold_dbm"] is None
+    assert unknown["optical_settings_version"] is None
+
+
+def test_business_optical_status_uses_confirmed_model_and_strict_threshold(inventory):
+    from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
+
+    site, scope, ap, *_ = inventory
+    write_device_metadata(site, ap, vendor=None, model="WA6521", serial=None, expected_updated_at_ns=None)
+    row = read_trackside_ap_business(
+        scope, optical_threshold_dbm=-7.5, optical_settings_version="c" * 64,
+    )["items"][0]
+    assert row["ap_business_optical_status"] == "normal"
+    assert row["ap_business_optical_reason"] == "rx_at_or_above_threshold"
+
+    inventory[-1](stamp=102, rx=-7.51)
+    row = read_trackside_ap_business(
+        scope, optical_threshold_dbm=-7.5, optical_settings_version="c" * 64,
+    )["items"][0]
+    assert row["ap_business_optical_status"] == "abnormal"
+    assert row["ap_business_optical_reason"] == "rx_below_threshold"
+
+
+def test_business_optical_status_preserves_nonapplicable_unknown_and_failed_provenance(inventory):
+    from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
+
+    site, scope, ap, *_ = inventory
+    row = read_trackside_ap_business(
+        scope, optical_threshold_dbm=-7.5, optical_settings_version="c" * 64,
+    )["items"][0]
+    assert row["ap_business_optical_status"] == "unknown"
+    assert row["ap_business_optical_reason"] == "confirmed_model_unavailable"
+
+    write_device_metadata(site, ap, vendor=None, model="WA6522", serial=None, expected_updated_at_ns=None)
+    page = read_trackside_ap_business(
+        scope, optical_threshold_dbm=-7.5, optical_settings_version="c" * 64,
+    )
+    row = page["items"][0]
+    assert row["ap_business_optical_status"] == "normal"
+    assert row["ap_business_optical_reason"] == "model_not_optically_applicable"
+
+    row = read_trackside_ap_business(
+        scope, optical_threshold_dbm=-7.5, optical_settings_version="c" * 64,
+        _verify_optical=lambda *_: False,
+    )["items"][0]
+    assert row["ap_business_optical_status"] == "unknown"
+    assert row["ap_business_optical_reason"] == "optical_evidence_unverified"
+
+
+@pytest.mark.parametrize("field,value", [
+    ("ap_optical_module_status", "no module"),
+    ("ap_device_optical_status", "no transceiver"),
+    ("switch_port_status", "no-transceiver"),
+    ("switch_optical_status", "未插光模块"),
+    ("switch_device_optical_status", "光模块不存在"),
+])
+def test_current_optical_abnormal_predicate_excludes_v1_no_module_statuses(field, value):
+    from netconsole.repositories.v2_persistent_trackside_ap import is_current_optical_abnormal_row
+
+    row = {
+        "model": "WA6521", "association_state": "reported_ip_match",
+        "ap_mac": "aa:bb:cc:dd:ee:ff", "ap_name": "TEST AP",
+        "ap_business_optical_status": "abnormal", field: value,
+    }
+    assert not is_current_optical_abnormal_row(row)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("switch_optical_collection_status", "FAILED"),
+    ("switch_collection_status", "connection_failed"),
+    ("switch_port_status", "device_unreachable"),
+    ("switch_optical_status", "timeout"),
+    ("switch_device_optical_status", "auth_failed"),
+])
+def test_current_optical_abnormal_predicate_excludes_v1_switch_collection_failures(field, value):
+    from netconsole.repositories.v2_persistent_trackside_ap import is_current_optical_abnormal_row
+
+    row = {
+        "model": "WA6521", "association_state": "reported_ip_match",
+        "ap_mac": "aa:bb:cc:dd:ee:ff", "ap_name": "TEST AP",
+        "ap_business_optical_status": "abnormal", field: value,
+    }
+    assert not is_current_optical_abnormal_row(row)
+
+
+def test_current_optical_abnormal_predicate_keeps_v1_applicability_and_binding_gates():
+    from netconsole.repositories.v2_persistent_trackside_ap import is_current_optical_abnormal_row
+
+    row = {
+        "model": "WA6521", "association_state": "reported_ip_match",
+        "ap_mac": "aa:bb:cc:dd:ee:ff", "ap_name": "TEST AP",
+        "ap_business_optical_status": "abnormal",
+    }
+    assert is_current_optical_abnormal_row(row)
+    assert not is_current_optical_abnormal_row(row | {"model": "WA6522"})
+    assert not is_current_optical_abnormal_row(row | {"association_state": "ambiguous"})
+    assert not is_current_optical_abnormal_row(row | {"link_status": "DOWN"})
+    assert not is_current_optical_abnormal_row(row | {"ap_mac": None, "ap_name": "—"})
+    assert is_current_optical_abnormal_row(row | {"switch_optical_status": "no_light"})
+    assert not is_current_optical_abnormal_row(row | {
+        "switch_optical_status": "no_light", "ap_mac": None, "ap_name": "—",
+    })
 
 
 def test_conflicting_station_candidate_does_not_fall_back_to_another_switch(inventory):
@@ -788,6 +903,10 @@ def test_native_page_and_export_use_same_port_proof_callback(inventory, monkeypa
     from io import BytesIO
     from openpyxl import load_workbook
     from netconsole.backend import v2_persistent_trackside_ap as routes
+    from netconsole.repositories import v2_persistent_collection_tasks as collection_tasks
+
+    monkeypatch.setattr(collection_tasks, "read_latest_collection_history",
+        lambda *_args, **_kwargs: SimpleNamespace(outcome="OBSERVED", observed_at_ns=101))
 
     site, scope, ap, *_ = inventory
     publish_trackside_switch_port(inventory, ports=[{"interface_name": "GE1/0/1", "link_status": "UP", "rx_power": "-3"}])
@@ -1066,7 +1185,7 @@ def test_native_filter_crosses_empty_pages_before_actual_matches_and_rejects_sca
     site.enroll_fit_ap(late,ac)
     address=site.register_management_address(late,"PRIMARY","192.0.2.200")
     site.bind_source_device(SourceDeviceKey(source,generation,50),late)
-    assert _publish_verified_fit_ap_optical(scope,((late,address,"GE1/0/1",ac,source,generation,105,-8.5,-4.0,"d"*64),))
+    assert _publish_verified_fit_ap_optical(scope,((late,address,"GE1/0/1",ac,source,generation,105,-8.5,-4.0,"unknown","unknown","d"*64),))
     app=FastAPI();app.add_middleware(DesktopSessionMiddleware,token=_TOKEN)
     install_persistent_trackside_ap_route(app,scope,_LAUNCH)
     headers={DESKTOP_SESSION_HEADER:_TOKEN}

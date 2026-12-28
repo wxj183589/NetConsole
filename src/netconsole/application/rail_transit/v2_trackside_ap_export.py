@@ -1,6 +1,7 @@
 """Export a bounded, closed-scope V2 trackside AP workbook without legacy derivation."""
 from dataclasses import dataclass
 from io import BytesIO
+import math
 import re
 
 from openpyxl import Workbook
@@ -22,6 +23,7 @@ _COLUMNS = (
     ("switch_port_status", "交换机端口报告状态"),
     ("switch_optical_status", "交换机侧光衰状态"), ("ap_rx_power", "AP侧收光光衰"),
     ("ap_optical_status", "AP侧光衰状态"), ("updated_at", "业务更新时间"),
+    ("optical_abnormal", "光衰异常"),
 )
 _MAX_ROWS = 10_000
 _MAX_BYTES = 16 * 1024 * 1024
@@ -60,7 +62,9 @@ def _append_business(sheet, row):
 
 def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=None, station_id=None,
                                organization_id=None, include_descendants=False, selected_ids=(),
-                               optical_state=None, association_state=None, planning_state=None, query=None, _verify_optical=None, _verify_ports=None, _verify_lldp=None) -> TracksideApWorkbook:
+                               optical_state=None, association_state=None, planning_state=None, query=None,
+                               optical_threshold_dbm=None, optical_settings_version=None,
+                               _verify_optical=None, _verify_ports=None, _verify_lldp=None) -> TracksideApWorkbook:
     """Read all bounded pages only with a closed full native Catalog lease.
 
     The caller's read-only native share pins must remain held across all
@@ -69,6 +73,12 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
     workbook claiming completeness.
     """
     site_id = require_id(site.site_id)
+    if (optical_threshold_dbm is not None and (
+            type(optical_threshold_dbm) not in (int, float) or not math.isfinite(optical_threshold_dbm)
+        ) or (optical_settings_version is not None and (
+            type(optical_settings_version) is not str or re.fullmatch(r"[a-f0-9]{64}", optical_settings_version) is None
+        )) or (optical_threshold_dbm is not None and optical_settings_version is None)):
+        raise ValueError("invalid pinned optical Settings snapshot")
     if (
         not site.active() or "static" not in site.domains or "dynamic" not in site.domains
         or type(launch_id) is not str or re.fullmatch(r"[0-9a-f]{32}", launch_id) is None
@@ -93,13 +103,14 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
     _append_literal(detail, [
         "业务表行号", "FIT-AP整数ID", "AC整数ID", "区间资料状态", "LLDP关联状态", "AP收光观测状态",
         "LLDP观测时间（Unix ns）", "AP光衰观测时间（Unix ns）", "交换机端口观测时间（Unix ns）",
-        "交换机厂商来源", "交换机档案确认时间（Unix ns）",
+        "交换机厂商来源", "交换机档案确认时间（Unix ns）", "AP光衰业务状态", "AP光衰业务判定原因",
     ])
     try:
         total, scanned, cursor, zero_count = 0, 0, None, None
         actual=set()
         for page in iter_trackside_ap_snapshot_pages(site,ap_name=ap_name,station=station,station_id=station_id,
                 organization_id=organization_id,include_descendants=include_descendants,selected_ids=selected_ids,
+                optical_threshold_dbm=optical_threshold_dbm,optical_settings_version=optical_settings_version,
                 _verify_optical=_verify_optical, _verify_ports=_verify_ports, _verify_lldp=_verify_lldp):
             if not site.active():
                 raise PermissionError("trackside AP Catalog closed during export")
@@ -130,6 +141,7 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
                     row["planning_state"], row["association_state"], row["ap_optical_state"],
                     row["lldp_observed_at_ns"], row["ap_optical_observed_at_ns"], row["switch_port_observed_at_ns"],
                     row.get("switch_vendor_source"), row.get("switch_vendor_updated_at_ns"),
+                    row.get("ap_business_optical_status"), row.get("ap_business_optical_reason"),
                 ])
             next_cursor = page["next_cursor"]
             if next_cursor is None:
@@ -156,9 +168,11 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
             ("关联证据", "仅接受唯一 LLDP 报告管理 IP；重复或未核实关系不推断。MAC 为报告值。"),
             ("交换机厂商", "仅来自唯一已关联交换机的用户确认 Static 档案，不由协议/光衰推断；该时间不计入业务更新时间。"),
             ("交换机端口证据", "链路及收光仅为同一已核实 LLDP 关联交换机、管理地址及端口的独立观测；不代表 AP 在线。"),
-            ("完整范围限制", "不含尚未实现的阈值判定或 AP 在线率；未知不等于失败。"),
+            ("完整范围限制", "AP侧光衰状态按已确认型号、固定阈值与已核实 Current 判定；交换机侧完整异常谓词和 AP 在线率尚未接管。"),
         ):
             _append_literal(notes, [key, value])
+        _append_literal(notes, ["Optical threshold dBm", optical_threshold_dbm])
+        _append_literal(notes, ["Optical settings version", optical_settings_version])
         for sheet in workbook.worksheets:
             sheet.freeze_panes = "A2"
             for cell in sheet[1]:

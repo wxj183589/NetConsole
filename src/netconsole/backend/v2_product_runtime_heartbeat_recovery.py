@@ -64,8 +64,7 @@ def _recover_slot(runtime, site, root, control, identity, candidate):
             name = f"heartbeat-runtime-site-{site_id}-task-{task_id}-session-{session_id}.proof"
             task = _read_proof(control, control.canonical_root / name, held, forbidden)
         except FileNotFoundError:
-            # Earlier releases did not prove the original task to slot relation.
-            return False
+            raise PermissionError("Heartbeat recovery task proof is missing") from None
         launch = task.get("launch_id")
         if not _hex(launch, 32):
             raise ValueError("Heartbeat recovery proof has no original launch")
@@ -156,8 +155,23 @@ def recover_prior_heartbeat_completions(runtime):
             )
             for candidate in candidates:
                 try:
-                    recovered += _recover_slot(runtime, site, root, control, identity, candidate)
+                    if _recover_slot(runtime, site, root, control, identity, candidate):
+                        recovered += 1
+                    else:
+                        continue
                 except _ERRORS:
+                    session_id, task_id, device, address, role = candidate
+                    admission = CollectionAdmission(
+                        site.site_id, task_id, session_id, "HEARTBEAT", identity.source_id,
+                        identity.generation_id, device, address, role,
+                    )
+                    try:
+                        finish_collection_task(
+                            site, admission, outcome="DRAIN_UNCONFIRMED",
+                            error_code="RESTART_RECOVERY_UNCONFIRMED",
+                        )
+                    except _ERRORS:
+                        pass
                     unconfirmed += 1
             if cursor is None:
                 break

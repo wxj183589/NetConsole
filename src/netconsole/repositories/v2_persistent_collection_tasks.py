@@ -1023,6 +1023,39 @@ def read_collection_history(
     return items
 
 
+def read_latest_collection_history(
+    site: _ReadOnlySite, *, operation: str, device_id: int, address_id: int, role: str | None = None,
+) -> CollectionHistoryItem | None:
+    """Read the exact newest terminal item for one enrolled collection target."""
+    _require_collection_read_domains(site, "history", "tasks")
+    if operation not in _OPERATIONS or operation == "SYSLOG":
+        raise ValueError("device collection History operation required")
+    device_id, address_id = _positive(device_id, "device_id"), _positive(address_id, "address_id")
+    if role is not None and role not in _ROLES:
+        raise ValueError("invalid collection History role")
+    clauses = ["operation=?", "device_id=?", "address_id=?"]
+    args: list[object] = [operation, device_id, address_id]
+    if role is not None:
+        clauses.append("role=?")
+        args.append(role)
+    with site.transaction_guard(), closing(site._open("history")) as db:
+        db.execute("BEGIN")
+        _verify_collection_schema(db, "history")
+        row = db.execute(
+            "SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,"
+            "observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator "
+            "FROM collection_history_index WHERE " + " AND ".join(clauses)
+            + " ORDER BY observed_at_ns DESC,task_id DESC LIMIT 1", args,
+        ).fetchone()
+    if not site.active():
+        raise ValueError("persistent collection lease ended during latest History query")
+    if row is None:
+        return None
+    item = CollectionHistoryItem(*row)
+    validate_collection_history_tasks_binding(site, (item,))
+    return item
+
+
 def validate_collection_history_tasks_binding(site: _ReadOnlySite, items: tuple[CollectionHistoryItem, ...]) -> None:
     """Fail closed when a public History page disagrees with its Tasks owner."""
     _require_collection_read_domains(site, "history", "tasks")

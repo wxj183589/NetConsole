@@ -8,7 +8,6 @@ import {
   formatQuickPingCorrelation, parseQuickPingCorrelation, quickPingHistoryTarget, retireIntegerCatalogDevice, type IntegerDeviceWritePayload,
   type IntegerQuickPingFact, type IntegerWireId, type IntegerDeviceUpdatePayload, updateIntegerCatalogDevice,
 } from '../../api/v2IntegerCatalog'
-import V2FitApOpticalPanel from './V2FitApOpticalPanel.vue'
 import V2IntegerSyslogView from './V2IntegerSyslogView.vue'
 import V2QuickPingHistorySummary from './V2QuickPingHistorySummary.vue'
 import { validateQuickPingHistoryFacts } from './v2QuickPingHistoryChart'
@@ -202,26 +201,40 @@ async function load(afterId?: IntegerWireId): Promise<void> {
   try {
     const requestedSiteId = props.expectedSiteId
     const requestedLaunchId = props.expectedLaunchId
-    const page = await listIntegerCatalogDevices(requestedSiteId, {
-      limit: pageSize,
-      ...(afterId === undefined ? {} : { afterId }),
-      ...(activeSearch.value ? { search: { ...activeSearch.value } } : {}),
-      signal: controller.signal,
-    })
-    if (
-      generation !== requestGeneration || controller.signal.aborted
-      || props.expectedSiteId !== requestedSiteId || props.expectedLaunchId !== requestedLaunchId
-    ) return
-    if (String(page.site_id) !== requestedSiteId || page.launch_id !== requestedLaunchId) {
-      throw new Error('设备目录绑定与当前局点不匹配')
+    const current = () => generation === requestGeneration && !controller.signal.aborted
+      && props.expectedSiteId === requestedSiteId && props.expectedLaunchId === requestedLaunchId
+    const visible: IntegerCatalogDevice[] = []
+    let cursor = afterId
+    let hasMore = true
+    while (hasMore && visible.length < pageSize) {
+      const page = await listIntegerCatalogDevices(requestedSiteId, {
+        limit: pageSize,
+        ...(cursor === undefined ? {} : { afterId: cursor }),
+        ...(activeSearch.value ? { search: { ...activeSearch.value } } : {}),
+        signal: controller.signal,
+      })
+      if (!current()) return
+      if (String(page.site_id) !== requestedSiteId || page.launch_id !== requestedLaunchId) {
+        throw new Error('设备目录绑定与当前局点不匹配')
+      }
+      if (page.has_more && (page.next_cursor == null
+          || BigInt(String(page.next_cursor)) <= BigInt(String(cursor ?? 0)))) {
+        throw new Error('设备目录分页游标未推进')
+      }
+      const available = page.items.filter(item => item.kind !== 'fit_ap')
+      const remaining = pageSize - visible.length
+      const truncated = available.length > remaining
+      visible.push(...available.slice(0, remaining))
+      hasMore = truncated || page.has_more
+      cursor = truncated ? String(available[remaining - 1].device_id) : page.next_cursor ?? undefined
     }
     siteId.value = requestedSiteId
     if (!productSurfaceReady.value) {
       const context = activeSiteContext.value
       siteName.value = context?.siteId === requestedSiteId ? context.displayName || requestedSiteId : requestedSiteId
     }
-    rows.value = page.items.map(toRow)
-    nextCursor.value = page.has_more ? page.next_cursor : null
+    rows.value = visible.map(toRow)
+    nextCursor.value = hasMore ? cursor ?? null : null
     loaded.value = true
   } catch (cause) {
     if (generation !== requestGeneration || controller.signal.aborted) return
@@ -905,10 +918,6 @@ onBeforeUnmount(() => {
         </ul>
         <button v-if="detail.addresses.has_more" type="button" :disabled="detailLoading"
           @click="loadDetail(selectedDevice, 'addresses')">地址下一页</button>
-        <V2FitApOpticalPanel
-          v-if="productSurface && detail.device.kind === 'fit_ap' && !detail.device.retired"
-          :site-id="detail.site_id" :launch-id="detail.launch_id" :fit-ap-id="detail.device.device_id"
-          :addresses="detail.addresses.items" />
         <V2SwitchLldpPanel
           v-if="productSurface && detail.device.kind === 'switch' && !detail.device.retired"
           :site-id="detail.site_id" :launch-id="detail.launch_id" :device-id="detail.device.device_id"
@@ -931,7 +940,7 @@ onBeforeUnmount(() => {
         <label>设备名称 <input v-model="editorName" required maxlength="255" /></label>
         <label>设备类型
           <select v-model="editorKind">
-            <option value="switch">交换机</option><option value="ac">AC</option><option value="fit_ap">FIT-AP</option><option value="mr">MR</option><option value="other">其他</option>
+            <option value="switch">交换机</option><option value="ac">AC</option><option value="mr">MR</option><option value="other">其他</option>
           </select>
         </label>
         <label>组织

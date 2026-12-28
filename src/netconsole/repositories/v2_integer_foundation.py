@@ -48,6 +48,11 @@ _DEVICE_ENGINEERING_DDL = """CREATE TABLE device_engineering_attributes (
     work_scope_status TEXT NOT NULL CHECK(work_scope_status IN ('included','excluded')),
     updated_at_ns INTEGER NOT NULL CHECK(updated_at_ns>0)
 ) STRICT"""
+_DEVICE_ENGINEERING_REASON_DDL = """CREATE TABLE device_engineering_reasons (
+    device_id INTEGER PRIMARY KEY REFERENCES devices(device_id),
+    work_scope_reason TEXT NOT NULL CHECK(length(work_scope_reason) <= 2000 AND instr(work_scope_reason, char(0)) = 0),
+    updated_at_ns INTEGER NOT NULL CHECK(updated_at_ns > 0)
+) STRICT"""
 _VEHICLE_DEVICE_ADDRESS_ASSIGNMENTS_DDL = """CREATE TABLE vehicle_device_address_assignments (
     assignment_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(assignment_id > 0),
     vehicle_id INTEGER NOT NULL REFERENCES vehicles(vehicle_id),
@@ -106,6 +111,9 @@ _STATIC_METADATA_PROJECTIONS = (
 )
 _STATIC_ENGINEERING_PROJECTIONS = (
     ("device_engineering_attributes",("device_id","project_phase","debugging_status","work_scope_status","updated_at_ns"),(0,4)),
+)
+_STATIC_ENGINEERING_REASON_PROJECTIONS = (
+    ("device_engineering_reasons", ("device_id", "work_scope_reason", "updated_at_ns"), (0, 2)),
 )
 _STATIC_VEHICLE_ASSIGNMENT_PROJECTIONS = (
     ("vehicle_device_address_assignments", ("assignment_id","vehicle_id","device_id","address_id","role","effective_from","effective_until"), (0,1,2,3)),
@@ -1228,6 +1236,7 @@ class IntegerSite:
         include_unattended_plan: bool | None = None,
         include_unattended_mesh_plan: bool | None = None,
         include_device_engineering: bool | None = None,
+        include_device_engineering_reason: bool | None = None,
         include_vehicle_assignments: bool | None = None,
     ) -> bytes:
         """Export a single Static transaction; include_rail selects the versioned rail extension.
@@ -1241,12 +1250,16 @@ class IntegerSite:
         if (include_device_engineering is not None and type(include_device_engineering) is not bool
                 or include_vehicle_assignments is not None and type(include_vehicle_assignments) is not bool
                 or include_unattended_plan is not None and type(include_unattended_plan) is not bool
-                or include_unattended_mesh_plan is not None and type(include_unattended_mesh_plan) is not bool):
+                or include_unattended_mesh_plan is not None and type(include_unattended_mesh_plan) is not bool
+                or include_device_engineering_reason is not None and type(include_device_engineering_reason) is not bool):
             raise ValueError("snapshot extension flags must be booleans or omitted")
-        if include_device_engineering is None or include_vehicle_assignments is None or include_unattended_plan is None or include_unattended_mesh_plan is None:
+        if (include_device_engineering is None or include_vehicle_assignments is None or include_unattended_plan is None
+                or include_unattended_mesh_plan is None or include_device_engineering_reason is None):
             with closing(self._open("static")) as db:
                 if include_device_engineering is None:
                     include_device_engineering = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_engineering_attributes'").fetchone() is not None
+                if include_device_engineering_reason is None:
+                    include_device_engineering_reason = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_engineering_reasons'").fetchone() is not None
                 if include_vehicle_assignments is None:
                     include_vehicle_assignments = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='vehicle_device_address_assignments'").fetchone() is not None
                 if include_unattended_plan is None:
@@ -1260,7 +1273,7 @@ class IntegerSite:
         mesh_plan_present=include_unattended_mesh_plan
         if include_unattended_plan:
             if mesh_plan_present and not include_unattended_plan:raise ValueError("MR Mesh plan requires the unattended plan extension")
-        schema = 10 if mesh_plan_present else 9 if include_vehicle_assignments else 8 if include_device_engineering else 7 if include_unattended_plan else 6 if include_organization_retirement else 5 if include_device_metadata else (4 if include_collection_config else (3 if include_site_profile else (2 if include_rail else 1)))
+        schema = 11 if include_device_engineering_reason else 10 if mesh_plan_present else 9 if include_vehicle_assignments else 8 if include_device_engineering else 7 if include_unattended_plan else 6 if include_organization_retirement else 5 if include_device_metadata else (4 if include_collection_config else (3 if include_site_profile else (2 if include_rail else 1)))
         projections = _STATIC_EXPORT_PROJECTIONS + (_STATIC_RAIL_PROJECTIONS if include_rail else ())
         if include_site_profile:
             projections += _STATIC_SITE_PROJECTIONS
@@ -1275,6 +1288,8 @@ class IntegerSite:
         if mesh_plan_present:projections += _STATIC_UNATTENDED_MESH_PROJECTION
         if include_device_engineering:
             projections += _STATIC_ENGINEERING_PROJECTIONS
+        if include_device_engineering_reason:
+            projections += _STATIC_ENGINEERING_REASON_PROJECTIONS
         if include_vehicle_assignments:
             projections += _STATIC_VEHICLE_ASSIGNMENT_PROJECTIONS
         # Writer approval digests bind canonical bytes, not an in-memory
@@ -1334,6 +1349,11 @@ class IntegerSite:
                 raise ValueError("Static engineering attributes require exact schema-8 export scope")
             if engineering_present:
                 _verify_exact_table(db,"device_engineering_attributes",_DEVICE_ENGINEERING_DDL,"Static device engineering attributes")
+            engineering_reason_present=db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_engineering_reasons'").fetchone() is not None
+            if engineering_reason_present != include_device_engineering_reason:
+                raise ValueError("Static engineering reasons require exact schema-11 export scope")
+            if engineering_reason_present:
+                _verify_exact_table(db,"device_engineering_reasons",_DEVICE_ENGINEERING_REASON_DDL,"Static device engineering reasons")
             assignments_present=db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='vehicle_device_address_assignments'").fetchone() is not None
             if assignments_present != include_vehicle_assignments:
                 raise ValueError("Static vehicle assignments require exact schema-9 export scope")
@@ -2254,6 +2274,8 @@ def _build_integer_site(
                     connection.execute(_DEVICE_METADATA_DDL)
                 if "device_engineering_attributes" in snapshot.records:
                     connection.execute(_DEVICE_ENGINEERING_DDL)
+                if "device_engineering_reasons" in snapshot.records:
+                    connection.execute(_DEVICE_ENGINEERING_REASON_DDL)
                 if "vehicle_device_address_assignments" in snapshot.records:
                     _create_vehicle_assignment_schema(connection)
                 if "organization_retirements" in snapshot.records:
@@ -2266,6 +2288,7 @@ def _build_integer_site(
                     + _STATIC_UNATTENDED_PLAN_PROJECTIONS
                     + _STATIC_UNATTENDED_MESH_PROJECTION
                     + _STATIC_ENGINEERING_PROJECTIONS
+                    + _STATIC_ENGINEERING_REASON_PROJECTIONS
                     + _STATIC_VEHICLE_ASSIGNMENT_PROJECTIONS
                 )
                 for table, columns, _integer_ids in projections:

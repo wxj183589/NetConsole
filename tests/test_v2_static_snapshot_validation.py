@@ -185,3 +185,24 @@ def test_deep_acyclic_organization_hierarchy_is_accepted():
     ]
     proof = validation.preflight_static_snapshot(_wire(payload), expected_site_id=7)
     assert proof.total_rows == 5000
+
+
+def test_schema_11_round_trips_device_engineering_reason_extension() -> None:
+    payload = _payload()
+    payload["schema"] = 11
+    payload["records"].update({
+        "rail_segments": [], "fit_ap_segments": [],
+        "site_profile": [{"site_id": 7, "display_name": "Test Site", "line_org_id": 1}],
+        "vehicles": [],
+        "syslog_settings": [{"site_id": 7, "bind_address": "0.0.0.0", "port": 514,
+                             "tcp_enabled": False, "udp_enabled": True}],
+    })
+    payload["records"]["device_engineering_reasons"] = [
+        {"device_id": 1, "work_scope_reason": "现场联调阶段", "updated_at_ns": 12},
+    ]
+
+    proof = validation.preflight_static_snapshot(_wire(payload), expected_site_id=7)
+
+    assert proof.records["device_engineering_reasons"] == (
+        {"device_id": 1, "work_scope_reason": "现场联调阶段", "updated_at_ns": 12},
+    )

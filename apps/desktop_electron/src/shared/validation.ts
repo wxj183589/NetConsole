@@ -129,6 +129,7 @@ const DOWNLOAD_ENDPOINTS = [
   { pattern: /^\/api\/v2\/integer\/history-index\/mesh-observation-export$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','operation','origin','format']), required: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','operation','origin','format']) },
   { pattern: /^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/, query: new Set(['site_id','requested_launch_id']), required: new Set(['site_id','requested_launch_id']) },
   { pattern: /^\/api\/v2\/integer\/heartbeat\/history$/, query: new Set(['site_id','launch_id','prior_launch_id','run_id','sequence']), required: new Set(['site_id','launch_id','prior_launch_id','run_id','sequence']) },
+  { pattern: /^\/api\/v2\/integer\/syslog\/history\/raw$/, query: new Set(['site_id','requested_launch_id','capture_launch_id','run_id','session_id','raw_stream_id','segment_id','raw_sha256']), required: new Set(['site_id','requested_launch_id','capture_launch_id','run_id','session_id','raw_stream_id','segment_id','raw_sha256']) },
   { pattern: /^\/api\/v2\/integer\/tasks\/history\/[1-9][0-9]{0,18}\/raw$/, query:new Set(['site_id','requested_launch_id','session_id','receipt_sha256']),required:new Set(['site_id','requested_launch_id','session_id','receipt_sha256']) },
   { pattern: /^\/api\/v2\/integer\/quick-ping\/history\/[1-9][0-9]{0,18}\/raw$/, query:new Set(['site_id','launch_id','session_id','probe_sequence','receipt_sha256','prior_launch_id']),required:new Set(['site_id','launch_id','session_id','probe_sequence','receipt_sha256']) },
   { pattern: /^\/api\/v2\/integer\/history-index\/(?:mr|ac)-mesh\/[1-9][0-9]{0,18}\/result\/raw$/, query:new Set(['site_id','requested_launch_id','device_id','address_id','role','session_id','receipt_sha256']),required:new Set(['site_id','requested_launch_id','device_id','address_id','role','session_id','receipt_sha256']) },
@@ -1158,6 +1159,15 @@ function validateArtifactEndpoint(apiPath: string, query: Record<string, string>
     if (!validId(query.site_id) || !/^[a-f0-9]{32}$/.test(query.launch_id) || !/^[a-f0-9]{32}$/.test(query.prior_launch_id)
       || query.prior_launch_id === query.launch_id || !validId(query.run_id) || !validId(query.sequence)) {
       throw new TypeError('invalid exact Heartbeat Raw scope')
+    }
+  }
+  if (apiPath === '/api/v2/integer/syslog/history/raw') {
+    const validId = (value: string | undefined): boolean => Boolean(value && /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n)
+    if (!validId(query.site_id) || !validId(query.run_id) || !validId(query.session_id)
+      || !validId(query.raw_stream_id) || !validId(query.segment_id)
+      || !/^[a-f0-9]{32}$/.test(query.requested_launch_id) || !/^[a-f0-9]{32}$/.test(query.capture_launch_id)
+      || !/^[a-f0-9]{64}$/.test(query.raw_sha256)) {
+      throw new TypeError('invalid exact Syslog History Raw scope')
     }
   }
   const exactMesh=/^\/api\/v2\/integer\/history-index\/(?:mr|ac)-mesh\/([1-9][0-9]{0,18})\/result\/raw$/.exec(apiPath)

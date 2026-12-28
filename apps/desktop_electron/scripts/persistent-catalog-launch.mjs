@@ -95,6 +95,22 @@ export function resolveCatalogListeningLaunchId(surface, requestedLaunchId, anno
   return requestedLaunchId
 }
 
+export function validateAcResourceBatchStartResponse(message, requestId) {
+  if (!message || message.event !== 'ac-resource-batch-start' || message.request_id !== requestId
+      || Object.keys(message).length !== 3
+      || !['accepted', 'unconfirmed', 'failed'].includes(message.status)) {
+    throw new Error('Invalid AC resource batch start response')
+  }
+  return message.status === 'accepted' || message.status === 'unconfirmed'
+    ? Object.freeze({ status: message.status, batchId: requestId })
+    : 'failed'
+}
+
+export function unconfirmedAcResourceBatchStart(requestId) {
+  if (!canonicalLaunchId(requestId)) throw new Error('Invalid AC resource batch identity')
+  return Object.freeze({ status: 'unconfirmed', batchId: requestId })
+}
+
 const opticalScopeIds = ['site_id', 'ac_id', 'fit_ap_id', 'address_id', 'source_id', 'generation_id',
   'controller_local_id', 'target_local_id']
 
@@ -789,19 +805,29 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     }
     return { provide, collect }
   }
-  function runtimePrivateAction(line, event, requestId, timeout = 10000, validate = status => status) {
+  function runtimePrivateAction(line, event, requestId, timeout = 10000, validate = status => status, unconfirmed = 'unconfirmed') {
     if (actionPending || actionUncertain || shutdown.requested() || childExited || protocolFailure || launchId === undefined) {
       return Promise.resolve('failed')
     }
+    const unconfirmedResult = () => typeof unconfirmed === 'function' ? unconfirmed() : unconfirmed
     return new Promise(resolve => {
-      const timer = setTimeout(() => { actionUncertain = true; settleAction('unconfirmed') }, timeout)
+      const timer = setTimeout(() => {
+        actionUncertain = true
+        settleAction(unconfirmedResult())
+      }, timeout)
       timer.unref()
       actionPending = { requestId, timer, resolve, event, validate }
       try {
         child.stdin.write(line, error => {
-          if (error) { actionUncertain = true; settleAction('unconfirmed') }
+          if (error) {
+            actionUncertain = true
+            settleAction(unconfirmedResult())
+          }
         })
-      } catch { actionUncertain = true; settleAction('unconfirmed') }
+      } catch {
+        actionUncertain = true
+        settleAction(unconfirmedResult())
+      }
       finally { line = undefined }
     })
   }
@@ -923,9 +949,8 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     const line = JSON.stringify({ command:'start-ac-resource-batch', request_id:requestId, site_id:siteId, launch_id:launchId, targets }) + '\n'
     if (line.length > 256 * 1024) return 'failed'
     return runtimePrivateAction(line,'ac-resource-batch-start',requestId,15000,msg => {
-      return msg.status === 'accepted' || msg.status === 'unconfirmed'
-        ? Object.freeze({status:msg.status,batchId:requestId}) : msg.status
-    })
+      return validateAcResourceBatchStartResponse(msg, requestId)
+    }, () => unconfirmedAcResourceBatchStart(requestId))
   }
   async function prepareRuntimeSftpDirectory(handle,directory,name) {
     if(!runtimeTerminalEnabled||!canonicalSite(handle)||typeof directory!=='string'||typeof name!=='string') return 'failed'
@@ -1379,7 +1404,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         } else if (['static-export', 'static-selected-export', 'static-upgrade-export','static-upgrade-apply','trackside-ap-export', 'static-import', 'machine-transfer-export',
           'machine-transfer-import', 'fit-ap-credential', 'switch-lldp-credential',
           'switch-port-inventory-credential', 'ac-fit-ap-resources-credential', 'mr-mesh-link-credential', 'mr-mesh-switch-history-credential', 'mr-channel-busy-credential', 'ac-mesh-link-credential', 'config-snapshot-credential',
-          'runtime-collection-prepare', 'runtime-collection-cancel', 'config-schema-prepare', 'selected-stopped-copy-prepare', 'selected-copy-reader-preview','copy-recovery-preview','copy-recovery-apply', 'runtime-terminal-prepare', 'runtime-terminal-open', 'runtime-terminal-cancel', 'runtime-sftp-upload-prepare', 'runtime-sftp-directory-prepare','runtime-sftp-rename-prepare','runtime-sftp-delete-prepare', 'local-ssh-status', 'local-ssh-save', 'local-ssh-reset','local-ssh-use-prepared', 'start-fit-ap-batch', 'config-batch-start', 'mesh-cycle-start', 'ac-resource-batch-start'].includes(msg?.event)) {
+          'runtime-collection-prepare', 'runtime-collection-cancel', 'config-schema-prepare', 'selected-stopped-copy-prepare', 'selected-copy-reader-preview','copy-recovery-preview','copy-recovery-apply', 'runtime-terminal-prepare', 'runtime-terminal-open', 'runtime-terminal-cancel', 'runtime-sftp-upload-prepare', 'runtime-sftp-directory-prepare','runtime-sftp-rename-prepare','runtime-sftp-delete-prepare', 'local-ssh-status', 'local-ssh-save', 'local-ssh-reset','local-ssh-use-prepared', 'start-fit-ap-batch', 'config-batch-start', 'mesh-cycle-start'].includes(msg?.event)) {
           const success = ['static-export', 'static-selected-export', 'static-upgrade-export', 'trackside-ap-export', 'machine-transfer-export'].includes(msg.event)
             ? 'saved' : ['static-import', 'static-upgrade-apply', 'machine-transfer-import'].includes(msg.event) ? 'imported' : 'accepted'
           const runtimeStatuses = msg.event==='copy-recovery-preview'?['prepared','exists','failed']:msg.event==='copy-recovery-apply'?['saved','exists','failed','unconfirmed']:['runtime-sftp-upload-prepare','runtime-sftp-directory-prepare','runtime-sftp-rename-prepare','runtime-sftp-delete-prepare'].includes(msg.event)?['prepared','exists','failed']:['runtime-collection-prepare','runtime-terminal-prepare','config-schema-prepare','selected-stopped-copy-prepare','selected-copy-reader-preview'].includes(msg.event) ? ['prepared','failed']
@@ -1394,6 +1419,12 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               if (Object.keys(msg).length !== expectedKeys) throw new Error('Unexpected private runtime response')
               settleAction(actionPending.validate(msg))
             } else settleAction(msg.status)
+          } else if (!actionUncertain) protocolFailure = true
+        } else if (msg?.event === 'ac-resource-batch-start') {
+          if (actionPending && msg.request_id === actionPending.requestId) {
+            try {
+              settleAction(actionPending.validate(msg))
+            } catch { protocolFailure = true }
           } else if (!actionUncertain) protocolFailure = true
         } else if (msg?.event === 'config-schema-upgrade') {
           if (!configUpgradeRequest || configUpgradeRequest.status!==undefined || msg.request_id!==configUpgradeRequest.requestId

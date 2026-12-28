@@ -109,6 +109,8 @@ def parse_fit_ap_transceiver(
 ) -> dict[str, object | None]:
     result: dict[str, object | None] = {
         "interface_name": None,
+        "module_status": None,
+        "optical_status": None,
         "temperature": None,
         "tx_power": None,
         "rx_power": None,
@@ -170,11 +172,24 @@ def parse_fit_ap_transceiver_diagnosis_snapshots(output: str) -> list[dict[str, 
     snapshots = []
     for item in parse_transceiver_diagnosis(output):
         row = dict(item)
+        row["module_status"] = _status_value(row.get("module_status") or row.get("status"))
+        row["optical_status"] = _status_value(row.get("optical_status"))
+        row.setdefault("rx_power", None)
+        row.setdefault("tx_power", None)
         row["optical_interface"] = row.get("interface_name")
         row["optical_interface_normalized"] = normalize_interface_key(row.get("interface_name"))
         _normalize_numeric_fields(row)
         snapshots.append(row)
     return snapshots
+
+
+def _status_value(value: object) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return "unknown"
+    if re.fullmatch(r"(?i)no[\s_-]+module", text):
+        return "no_module"
+    return re.sub(r"\s+", "_", text.casefold())[:80]
 
 
 def _select_transceiver_module(

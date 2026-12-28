@@ -38,6 +38,24 @@ it('reads exact native MR observations with a task-ordered cursor', async () => 
   expect(String(request.mock.calls[0]?.[0])).toContain('after_task_id=50')
 })
 
+it('accepts MR Channel Busy as an exact native vehicle History kind', async () => {
+  request.mockResolvedValue({ site_id: '41', launch_id: context.launchId, vehicle_id: '71', assignment_id: '81',
+    kind: 'MR_CHANNEL_BUSY', received_from: context.receivedFrom, received_before: context.receivedBefore,
+    items: [{ received_at: context.receivedFrom, received_utc: context.receivedFrom, source_id: '31', generation_id: '41',
+      device_id: '21', address_id: '23', role: 'PRIMARY',
+      vehicle_location: { status: 'MATCHED', vehicle_id: '71', fleet_code: 'T-071', assignment_ids: ['81'] },
+      fact: { kind: 'MR_CHANNEL_BUSY', outcome: 'OBSERVED', receipt_sha256: 'a'.repeat(64), origin: 'NATIVE_CAPTURE',
+        observation_semantics: 'OBSERVATION_ONLY', task_id: '51', session_id: '61', source_id: '31', generation_id: '41',
+        observations: [{ radio: 1, ctl_busy: 36 }] },
+      raw_ref: { kind: 'MR_CHANNEL_BUSY', task_id: '51', collection_id: '61', receipt_sha256: 'a'.repeat(64),
+        raw_locator: 'mr_channel_busy/session-61/1.raw' } }], has_more: false, next_cursor: null })
+
+  const page = await getNativeVehicleHistory({ ...context, kind: 'MR_CHANNEL_BUSY' })
+
+  expect(page.items[0]?.fact.kind).toBe('MR_CHANNEL_BUSY')
+  expect(String(request.mock.calls[0]?.[0])).toContain('kind=MR_CHANNEL_BUSY')
+})
+
 it('rejects a response for another assignment or a contradictory ambiguity', async () => {
   request.mockResolvedValue({ site_id: '41', launch_id: context.launchId, vehicle_id: '71', assignment_id: '82',
     kind: 'QUICK_PING', received_from: context.receivedFrom, received_before: context.receivedBefore,

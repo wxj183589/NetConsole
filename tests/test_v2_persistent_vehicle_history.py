@@ -359,3 +359,56 @@ def test_vehicle_mr_history_route_uses_local_source_and_nanosecond_task_cursor(m
     assert invalid.status_code == 400
     assert selected["source_id"] == 31 and selected["generation_id"] == 41
     assert selected["cursor"] == (1_796_126_400_123_456_789, 51)
+
+
+def test_vehicle_mr_channel_busy_history_route_uses_exact_local_source(monkeypatch):
+    import netconsole.backend.v2_persistent_vehicle_history as history
+
+    enrollment = SimpleNamespace(site_id=41)
+    site = SimpleNamespace()
+    admission = SimpleNamespace()
+
+    @contextmanager
+    def hold_site():
+        yield site, object(), object()
+
+    @contextmanager
+    def hold_local_source(actual_site):
+        assert actual_site is site
+        yield SimpleNamespace(source_id=31, generation_id=41)
+
+    admission.hold_site = hold_site
+    admission.hold_local_source = hold_local_source
+    selected = {}
+
+    def read_page(actual_site, root, **kwargs):
+        selected.update(kwargs)
+        return {
+            "site_id": 41, "launch_id": "b" * 32, "vehicle_id": kwargs["vehicle_id"],
+            "assignment_id": kwargs["assignment_id"], "kind": kwargs["kind"],
+            "received_from": kwargs["received_from"], "received_before": kwargs["received_before"],
+            "items": [], "has_more": False, "next_cursor": None,
+        }
+
+    monkeypatch.setattr(history, "_read_vehicle_mr_history_page", read_page)
+    server = FastAPI()
+    server.add_middleware(DesktopSessionMiddleware, token="s" * 32)
+    install_persistent_vehicle_history_route(
+        server, enrollment, "b" * 32, lease_active=lambda: True, runtime_admission=admission,
+    )
+    params = {
+        "site_id": "41", "requested_launch_id": "b" * 32, "vehicle_id": "7",
+        "assignment_id": "11", "kind": "MR_CHANNEL_BUSY",
+        "received_from": "2026-12-01T00:00:00.000Z",
+        "received_before": "2026-12-02T00:00:00.000Z",
+    }
+
+    with TestClient(server) as client:
+        response = client.get(
+            "/api/v2/integer/history-index/vehicle-assignment",
+            params=params, headers={"x-netconsole-session": "s" * 32},
+        )
+
+    assert response.status_code == 200, response.text
+    assert selected["kind"] == "MR_CHANNEL_BUSY"
+    assert selected["source_id"] == 31 and selected["generation_id"] == 41

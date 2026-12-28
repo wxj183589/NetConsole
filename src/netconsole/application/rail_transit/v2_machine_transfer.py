@@ -323,7 +323,10 @@ def _optical_return_rows(payload):
     from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import _power
 
     rows = [{"interface": row["optical_interface_normalized"], "rx_dbm": _power(row["rx_power"]),
-             "tx_dbm": _power(row["tx_power"])} for row in _fit_ap_optical_rows(payload)]
+             "tx_dbm": _power(row["tx_power"]),
+             "module_status": row.get("module_status") or "unknown",
+             "optical_status": row.get("optical_status") or "unknown"}
+            for row in _fit_ap_optical_rows(payload)]
     if len(rows) > 128 or any(not 1 <= len(row["interface"]) <= 80 for row in rows):
         raise ValueError("returned FIT-AP optical facts exceed native bounds")
     return rows
@@ -384,10 +387,11 @@ def _publish_return_optical(site, *, target, controller, address_id, source_id, 
         _qualify(db, site.site_id)
         for item in items:
             row = (target, address_id, item["interface"], controller, source_id, generation_id,
-                   stamp, item["rx_dbm"], item["tx_dbm"], receipt_sha)
+                   stamp, item["rx_dbm"], item["tx_dbm"], item["module_status"],
+                   item["optical_status"], receipt_sha)
             prior = db.execute(_READ, row[:3]).fetchone()
             if prior is not None and (prior[6] >= stamp or (prior[4] == source_id and prior[5] > generation_id)):
-                if not _HEX64.fullmatch(prior[9] or ""):
+                if not _HEX64.fullmatch(prior[11] or ""):
                     raise ValueError("existing optical Current evidence is invalid")
                 continue
             current.append(row)
@@ -3474,7 +3478,8 @@ def _ensure_completed_fit_ap_optical_current(
     expected = {
         row["interface"]: (
             target, address_id, row["interface"], controller, source_id, generation_id,
-            stamp, row["rx_dbm"], row["tx_dbm"], receipt_sha,
+            stamp, row["rx_dbm"], row["tx_dbm"], row["module_status"],
+            row["optical_status"], receipt_sha,
         )
         for row in rows
     }
@@ -3486,7 +3491,7 @@ def _ensure_completed_fit_ap_optical_current(
             if prior is not None and prior[6] == stamp and prior != wanted:
                 raise ValueError("machine transfer completed FIT-AP optical Current differs; no replay")
             if prior is not None and prior[6] >= stamp:
-                if not _HEX64.fullmatch(prior[9] or ""):
+                if not _HEX64.fullmatch(prior[11] or ""):
                     raise ValueError("machine transfer completed FIT-AP optical Current evidence is invalid")
             else:
                 restore.append(interface)
@@ -3529,8 +3534,25 @@ def _resume_unfinished_quick_ping_return(site, host, package_id, fact, payload, 
             raise ValueError("unfinished Quick Ping has no unique exact admission")
         request=QuickPingAdmission(site.site_id,row[0][0],source_id,generation_id,target,address_id,fact["role"])
         admitted=AdmittedQuickPing(site.site_id,request.admission_id,task,session)
-        if (_exact_task_state(db,request,admitted)!="ADMITTED" or db.execute(
-                "SELECT 1 FROM collection_admissions WHERE task_id=? OR session_id=? LIMIT 1",(task,session)).fetchone() is not None):
+        collection_rows = db.execute(
+            "SELECT session_id,operation,source_id,generation_id,device_id,address_id,role,"
+            "started_at_ns,completed_at_ns,outcome,fact_count,raw_receipt_sha256,"
+            "raw_file_id,receipt_file_id,raw_locator,error_code "
+            "FROM collection_admissions WHERE task_id=? OR session_id=? LIMIT 2",
+            (task, session),
+        ).fetchall()
+        expected_collection_scope = (
+            session, "QUICK_PING", source_id, generation_id, target, address_id, fact["role"],
+        )
+        collection_scope_matches = (
+            not collection_rows
+            or (
+                len(collection_rows) == 1
+                and collection_rows[0][:7] == expected_collection_scope
+                and all(value is None for value in collection_rows[0][7:])
+            )
+        )
+        if _exact_task_state(db, request, admitted) != "ADMITTED" or not collection_scope_matches:
             raise ValueError("unfinished Quick Ping admission is not the exact unclaimed peer task")
     if read_collection_history_task(host,task) is not None:
         raise ValueError("unfinished Quick Ping has conflicting generic History")
@@ -3690,7 +3712,9 @@ def _resume_unfinished_exact_return(site,host,publication,package_id,fact,payloa
         with closing(publication._open("dynamic")) as db:
             _qualify(db,site.site_id)
             for item in fact["items"]:
-                expected=(target,address_id,item["interface"],controller,source_id,generation_id,fact["observed_at_ns"],item["rx_dbm"],item["tx_dbm"],receipt_sha)
+                expected=(target,address_id,item["interface"],controller,source_id,generation_id,
+                          fact["observed_at_ns"],item["rx_dbm"],item["tx_dbm"],
+                          item["module_status"],item["optical_status"],receipt_sha)
                 prior=db.execute(_READ,expected[:3]).fetchone()
                 if prior is not None and prior[6]==fact["observed_at_ns"] and prior!=expected:
                     raise ValueError("unfinished optical same-time Current evidence conflicts")

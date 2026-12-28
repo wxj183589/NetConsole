@@ -115,6 +115,8 @@ def parse_transceiver_diagnosis(output: str) -> list[dict[str, object | None]]:
         _set_if_match(current, "tx_high_alarm", line, r"(?i)Tx high alarm\s*[:\uff1a]\s*(.+)")
         _set_if_match(current, "tx_low_warning", line, r"(?i)Tx low warning\s*[:\uff1a]\s*(.+)")
         _set_if_match(current, "tx_high_warning", line, r"(?i)Tx high warning\s*[:\uff1a]\s*(.+)")
+        _set_if_match(current, "module_status", line, r"(?i)Module status\s*[:\uff1a]\s*(.+)")
+        _set_if_match(current, "optical_status", line, r"(?i)Optical(?: alarm)? status\s*[:\uff1a]\s*(.+)")
         _set_if_match(current, "status", line, r"(?i)Status\s*[:\uff1a]\s*(.+)")
     if current:
         modules.append(current)

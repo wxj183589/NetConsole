@@ -19,12 +19,34 @@ import {
   selectCatalogDesktopEntry,
   validateCatalogApproval,
   validateFitApCredentialScope,
+  validateAcResourceBatchStartResponse,
+  unconfirmedAcResourceBatchStart,
   buildFitApCredentialCommand,
   collectApprovedFitApOptical,
   isTrustedFitApPromptSender,
 } from './persistent-catalog-launch.mjs'
 
 const flag = '--v2-persistent-catalog'
+
+test('AC resource batch start preserves the exact batch identity for accepted and unconfirmed replies', () => {
+  const requestId = 'a'.repeat(32)
+  assert.deepEqual(validateAcResourceBatchStartResponse({
+    event: 'ac-resource-batch-start', request_id: requestId, status: 'accepted',
+  }, requestId), { status: 'accepted', batchId: requestId })
+  assert.deepEqual(validateAcResourceBatchStartResponse({
+    event: 'ac-resource-batch-start', request_id: requestId, status: 'unconfirmed',
+  }, requestId), { status: 'unconfirmed', batchId: requestId })
+  assert.deepEqual(unconfirmedAcResourceBatchStart(requestId), { status: 'unconfirmed', batchId: requestId })
+  assert.equal(validateAcResourceBatchStartResponse({
+    event: 'ac-resource-batch-start', request_id: requestId, status: 'failed',
+  }, requestId), 'failed')
+  assert.throws(() => validateAcResourceBatchStartResponse({
+    event: 'ac-resource-batch-start', request_id: 'b'.repeat(32), status: 'unconfirmed',
+  }, requestId), /Invalid AC resource batch start response/)
+  assert.throws(() => validateAcResourceBatchStartResponse({
+    event: 'ac-resource-batch-start', request_id: requestId, status: 'unconfirmed', batch_id: requestId,
+  }, requestId), /Invalid AC resource batch start response/)
+})
 
 test('only an exact development opt-in dispatches Catalog before legacy initialization', async () => {
   const calls = []
