@@ -378,8 +378,18 @@ describe('backend download manager', () => {
     expect(()=>validatePersistentArtifactRequest({apiPath:'/api/terminal/quick-buttons/export',suggestedName:'old.json'},scope)).toThrow()
     const bytes=Buffer.from('xlsx test bounded payload')
     const directory=await tempDirectory(),target=resolve(directory,'report.xlsx')
+    const tracksideVersions: Array<string | null> = []
     const server=await loopbackServer(async(req,res)=>{
       expect(req.headers[DESKTOP_SESSION_HEADER.toLowerCase()]).toBe('f'.repeat(48))
+      const url = new URL(req.url ?? '/', 'http://localhost')
+      if (url.pathname === '/api/v2/integer/catalog/trackside-ap/export') {
+        const version = url.searchParams.get('expected_optical_settings_version')
+        tracksideVersions.push(version)
+        if (version === 'd'.repeat(64)) {
+          res.writeHead(409).end()
+          return
+        }
+      }
       if(req.url?.startsWith('/api/v2/integer/heartbeat/history?')){
         const payload=Buffer.from('raw heartbeat output\r\n')
         res.writeHead(200,{'Cache-Control':'no-store','Content-Length':payload.length,'Content-Type':'application/octet-stream',
@@ -422,7 +432,15 @@ describe('backend download manager', () => {
     expect(()=>validatePersistentArtifactRequest({...filtered,query:{...filtered.query,optical_state:'offline'}},scope)).toThrow()
     expect(()=>validatePersistentArtifactRequest({...filtered,query:{...query,mode:'filtered',optical_state:'observed'}},scope)).toThrow()
 
-    expect((await manager.download(validatePersistentArtifactRequest(trackside,scope))).status).toBe('saved')
+    expect(validatePersistentArtifactRequest(trackside,scope).query).toEqual(trackside.query)
+    const withVersion = (version: string) => ({ ...trackside, query: { ...trackside.query, expected_optical_settings_version: version } })
+    for (const version of ['', 'D'.repeat(64), 'a'.repeat(63)]) {
+      expect(() => validatePersistentArtifactRequest(withVersion(version), scope)).toThrow()
+    }
+    expect(await manager.download(validatePersistentArtifactRequest(withVersion('d'.repeat(64)), scope))).toMatchObject({ status: 'failed' })
+    await expect(readFile(target)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect((await manager.download(validatePersistentArtifactRequest(withVersion('e'.repeat(64)), scope))).status).toBe('saved')
+    expect(tracksideVersions).toEqual(['d'.repeat(64), 'e'.repeat(64)])
     expect(await readFile(target)).toEqual(bytes)
     await manager.shutdown()
     const rawTarget=resolve(directory,'task.raw')

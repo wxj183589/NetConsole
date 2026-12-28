@@ -158,6 +158,20 @@ it('binds observed-state workbook filters to a nonempty explicit inventory scope
   expect(()=>tracksideApWorkbookQuery(scope,{filters:{station:'A'},opticalState:'offline' as never})).toThrow()
 })
 
+it('binds reports to a validated optical Settings version when the page provides one', () => {
+  const version = 'e'.repeat(64)
+  expect(() => assertTracksideApPage(scope, { ...page, optical_threshold_dbm: -7.5, optical_settings_version: version })).not.toThrow()
+  expect(() => assertTracksideApPage(scope, { ...page, optical_threshold_dbm: -7.5 })).toThrow()
+  expect(() => assertTracksideApPage(scope, { ...page, optical_settings_version: 'bad' })).toThrow()
+  expect(tracksideApWorkbookQuery(scope, { ids: [7] }, version)).toMatchObject({
+    mode: 'selected', selected_ids: '7', expected_optical_settings_version: version,
+  })
+  expect(tracksideApWorkbookQuery(scope, { filters: { apName: 'AP' } }, version)).toMatchObject({
+    mode: 'filtered', ap_name: 'AP', expected_optical_settings_version: version,
+  })
+  expect(tracksideApWorkbookQuery(scope, { ids: [7] }, null)).not.toHaveProperty('expected_optical_settings_version')
+})
+
 it('carries global trackside search into paging and workbook scopes',()=>{
   const pageQuery=new URL(tracksideApPath(scope,undefined,{query:'  GE1/0/1  '}),'http://localhost').searchParams
   expect(pageQuery.get('query')).toBe('GE1/0/1')

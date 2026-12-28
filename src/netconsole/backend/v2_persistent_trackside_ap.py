@@ -323,9 +323,12 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
             selected_ids:str|None=Query(None,max_length=1280),ap_name:str|None=Query(None,max_length=200),
             station:str|None=Query(None,max_length=200),station_id:str|None=None,organization_id:str|None=None,include_descendants:str|None=None,
             optical_state:str|None=Query(None,max_length=20),association_state:str|None=Query(None,max_length=20),planning_state:str|None=Query(None,max_length=20),
-            query:str|None=Query(None,max_length=200)):
-            allowed={"site_id","requested_launch_id","mode","selected_ids","ap_name","station","station_id","organization_id","include_descendants","optical_state","association_state","planning_state","query"}
+            query:str|None=Query(None,max_length=200),
+            expected_optical_settings_version:str|None=Query(None,max_length=64)):
+            allowed={"site_id","requested_launch_id","mode","selected_ids","ap_name","station","station_id","organization_id","include_descendants","optical_state","association_state","planning_state","query","expected_optical_settings_version"}
             require_scope(request,response,site_id,requested_launch_id,allowed)
+            if expected_optical_settings_version is not None and re.fullmatch(r"[a-f0-9]{64}",expected_optical_settings_version) is None:
+                raise HTTPException(400,"invalid expected optical Settings version",headers=_NO_STORE)
             selected=()
             if mode=="selected":
                 if selected_ids is None or set(request.query_params.keys()) & {"ap_name","station","station_id","organization_id","include_descendants","optical_state","association_state","planning_state","query"}:
@@ -354,6 +357,9 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
                     optical_threshold_dbm, optical_settings_version = read_optical_rx_threshold_snapshot(
                         PathResolver(data_root=runtime.enrollment.root),
                     )
+                    if (expected_optical_settings_version is not None
+                            and expected_optical_settings_version != optical_settings_version):
+                        raise HTTPException(409,"trackside AP optical Settings changed; refresh the business page and retry",headers=_NO_STORE)
                     with ExitStack() as held:
                         verify_optical = verify_ports = verify_lldp = None
                         if "dynamic" not in site.domains:

@@ -99,6 +99,81 @@ def test_workbook_exports_the_same_ap_business_optical_classification(inventory)
         workbook.close()
 
 
+def test_native_export_rejects_a_stale_settings_version_until_the_page_refreshes(inventory):  # noqa: F811
+    from contextlib import contextmanager
+    import json
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
+    from netconsole.core.optical_rx_threshold import OPTICAL_RX_THRESHOLD_KEY
+    from netconsole.core.paths import PathResolver
+    from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
+
+    site, scope, ap, *_ = inventory
+    write_device_metadata(site, ap, vendor=None, model="WA6521", serial=None, expected_updated_at_ns=None)
+    settings = PathResolver(data_root=site.directory.parent).settings_path
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(json.dumps({OPTICAL_RX_THRESHOLD_KEY: -7.5}), encoding="utf-8")
+
+    @contextmanager
+    def hold_site(*, exclusive):
+        assert exclusive is True
+        yield scope, None, None
+
+    runtime = SimpleNamespace(
+        enrollment=SimpleNamespace(site_id=site.site_id, root=site.directory.parent),
+        matches=lambda enrollment, launch: launch == _LAUNCH,
+        collector_guard_drained=True, hold_site=hold_site,
+    )
+    app = FastAPI()
+    token = "c" * 32
+    app.add_middleware(DesktopSessionMiddleware, token=token)
+    install_persistent_trackside_ap_route(app, scope, _LAUNCH, runtime=runtime)
+    path = "/api/v2/integer/catalog/trackside-ap"
+    headers = {DESKTOP_SESSION_HEADER: token}
+    page_query = {"site_id": str(site.site_id), "requested_launch_id": _LAUNCH}
+    selected = {**page_query, "mode": "selected", "selected_ids": str(ap)}
+    filtered = {**page_query, "mode": "filtered", "ap_name": "unplanned"}
+
+    with TestClient(app) as client:
+        page = client.get(path, params=page_query, headers=headers).json()
+        version = page["optical_settings_version"]
+        assert page["items"][0]["ap_business_optical_status"] == "normal"
+        matching = client.get(path + "/export", params={**selected, "expected_optical_settings_version": version}, headers=headers)
+        assert matching.status_code == 200, matching.text
+
+        settings.write_text(json.dumps({OPTICAL_RX_THRESHOLD_KEY: -7.4}), encoding="utf-8")
+        for export_query in (selected, filtered):
+            stale = client.get(path + "/export", params={**export_query, "expected_optical_settings_version": version}, headers=headers)
+            assert stale.status_code == 409, stale.text
+            assert stale.json()["detail"] == "trackside AP optical Settings changed; refresh the business page and retry"
+            assert "Content-Disposition" not in stale.headers
+
+        for invalid in ("D" * 64, "a" * 63, ""):
+            bad_version = client.get(path + "/export", params={**selected, "expected_optical_settings_version": invalid}, headers=headers)
+            assert bad_version.status_code == 400
+        duplicate = list(selected.items()) + [("expected_optical_settings_version", version)] * 2
+        assert client.get(path + "/export", params=duplicate, headers=headers).status_code == 400
+
+        page = client.get(path, params=page_query, headers=headers).json()
+        new_version = page["optical_settings_version"]
+        assert new_version != version
+        assert page["items"][0]["ap_business_optical_status"] == "abnormal"
+        assert client.get(path + "/export", params=filtered, headers=headers).status_code == 200
+        updated = client.get(path + "/export", params={**filtered, "expected_optical_settings_version": new_version}, headers=headers)
+        assert updated.status_code == 200, updated.text
+        workbook = load_workbook(BytesIO(updated.content), data_only=True)
+        try:
+            assert ("Optical settings version", new_version) in list(workbook["证据范围"].values)
+            assert workbook["观测证据"].cell(2, 12).value == "abnormal"
+            assert workbook["轨旁AP业务"].cell(2, 14).value is True
+        finally:
+            workbook.close()
+
+
 def test_workbook_marks_formal_station_conflict_without_discarding_independent_optical(inventory):  # noqa: F811
     site, scope, ap, *_ = inventory
     parent=site.register_organization("TEST another line", "line")

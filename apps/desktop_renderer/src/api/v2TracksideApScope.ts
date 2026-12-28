@@ -77,6 +77,8 @@ export interface TracksideApPageFilters extends TracksideApEvidenceFilters {
 export interface TracksideApBusinessPage {
   site_id: IntegerWireId
   launch_id: string
+  optical_threshold_dbm?: number | null
+  optical_settings_version?: string | null
   items: TracksideApBusinessRow[]
   next_cursor: IntegerWireId | null
   facts_status: 'available' | 'unavailable'
@@ -103,6 +105,7 @@ export interface TracksideApInventorySummary {
 }
 
 const PAGE_LIMIT = 40
+const OPTICAL_SETTINGS_VERSION = /^[a-f0-9]{64}$/
 export function tracksideApId(value: unknown): string {
   if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return String(value)
   if (typeof value === 'string' && /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n) return value
@@ -141,13 +144,20 @@ function applyEvidenceFilters(params:URLSearchParams, filters:TracksideApEvidenc
     params.set('association_state',filters.associationState)
   }
 }
-export function tracksideApWorkbookQuery(scope:TracksideApBusinessScope,selection:{ids:IntegerWireId[]}|({filters:TracksideApFilters}&TracksideApEvidenceFilters&{query?:string})):Record<string,string>{
+export function tracksideApWorkbookQuery(scope:TracksideApBusinessScope,selection:{ids:IntegerWireId[]}|({filters:TracksideApFilters}&TracksideApEvidenceFilters&{query?:string}),
+  expectedOpticalSettingsVersion?:string|null):Record<string,string>{
+  const params = tracksideFilterParams(scope, 'ids' in selection ? {} : selection.filters)
+  if (expectedOpticalSettingsVersion != null) {
+    if (!OPTICAL_SETTINGS_VERSION.test(expectedOpticalSettingsVersion)) throw new Error('光衰设置版本无效')
+    params.set('expected_optical_settings_version', expectedOpticalSettingsVersion)
+  }
   if('ids' in selection){
     const ids=selection.ids.map(tracksideApId)
     if(!ids.length||ids.length>64||new Set(ids).size!==ids.length)throw new Error('每份勾选报告最多64个明确 AP')
-    return Object.fromEntries([...tracksideFilterParams(scope,{}),['mode','selected'],['selected_ids',ids.join(',')]])
+    params.set('mode','selected')
+    params.set('selected_ids',ids.join(','))
+    return Object.fromEntries(params)
   }
-  const params=tracksideFilterParams(scope,selection.filters)
   applyTracksideQuery(params,selection.query)
   applyEvidenceFilters(params,selection)
   if(!['ap_name','station','station_id','organization_id','planning_state','query'].some(k=>params.has(k)))throw new Error('请先应用明确筛选范围')
@@ -254,6 +264,11 @@ export function assertTracksideApPage(
       || (page.verified_zero_switch_observations as number) < 0
       : page.facts_status !== 'unavailable' || page.verified_zero_switch_observations !== null)
   ) throw new Error('轨旁 AP 页面范围或事实状态无效')
+  const { optical_settings_version: version, optical_threshold_dbm: threshold } = page
+  if ((version != null && (typeof version !== 'string' || !OPTICAL_SETTINGS_VERSION.test(version)))
+    || (threshold != null && (!nullablePower(threshold) || version == null))) {
+    throw new Error('轨旁 AP 光衰设置版本无效')
+  }
   if (filters.opticalAnomalyOnly === true && !available) throw new Error('轨旁 AP 光衰异常观测不可用')
   if (filtered && (!Number.isSafeInteger(page.scanned_count) || page.scanned_count! < page.items.length
     || page.scanned_count! > 10000 || (page.next_cursor !== null && (page.items.length !== PAGE_LIMIT || page.scanned_count! <= page.items.length))))
