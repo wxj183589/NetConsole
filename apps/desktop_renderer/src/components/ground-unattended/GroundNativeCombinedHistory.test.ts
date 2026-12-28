@@ -111,10 +111,12 @@ it('reads Raw using the selected AP page cursor and displays only a verified pac
   } finally { wrapper.unmount() }
 })
 
-it.each(['marker', 'page', 'target', 'restart', 'stop', 'close'] as const)('discards an AP Raw response after leaving the selected row by %s', async (action) => {
+it.each(['marker', 'page', 'target', 'eligibility', 'restart', 'stop', 'close'] as const)('discards an AP Raw response after leaving the selected row by %s', async (action) => {
   const row = await event()
   readEvents.mockResolvedValueOnce({ items: [row, { ...row, sequence: 12 }], next_cursor: { ...after, received_ns: received, sequence: 12 } })
     .mockResolvedValue({ items: [], next_cursor: null })
+  let finishPage!: (page: { items: ApConnectionEvent[]; next_cursor: null }) => void
+  if (action === 'page') readEvents.mockImplementationOnce(() => new Promise(resolve => { finishPage = resolve }))
   let complete!: (response: Response) => void
   const fetch = vi.fn((_url: string, _options: RequestInit) => new Promise<Response>(resolve => { complete = resolve }))
   vi.stubGlobal('fetch', fetch)
@@ -125,19 +127,63 @@ it.each(['marker', 'page', 'target', 'restart', 'stop', 'close'] as const)('disc
     const signal = fetch.mock.calls[0]![1].signal
     expect(signal?.aborted).toBe(false)
     if (action === 'marker') wrapper.getComponent(HistoryV2TimeNavigator).vm.$emit('select-event', 'AP_CONNECTION:3:4:12')
-    if (action === 'page') await wrapper.get('[data-testid="ap-events-next"]').trigger('click')
+    if (action === 'page') {
+      await wrapper.get('[data-testid="ap-events-next"]').trigger('click')
+      expect(wrapper.getComponent(HistoryV2TimeNavigator).props('events')).toEqual([])
+    }
     if (action === 'target') await wrapper.setProps({ target: { ...target, addressId: '23' } })
+    if (action === 'eligibility') await wrapper.setProps({ mrEligible: false })
     if (action === 'restart') await wrapper.findAll('button').find(button => button.text() === '重新查询全部来源')!.trigger('click')
     if (action === 'stop') await wrapper.findAll('button').find(button => button.text() === '停止多来源查询')!.trigger('click')
     if (action === 'close') wrapper.unmount()
     expect(signal?.aborted).toBe(true)
     complete(rawResponse(row))
+    if (action === 'page') finishPage({ items: [], next_cursor: null })
     await flushPromises()
     if (action !== 'close') {
       expect(wrapper.find('[data-testid="combined-ap-raw-preview"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="combined-ap-raw-error"]').exists()).toBe(false)
     }
   } finally { if (action !== 'close') wrapper.unmount() }
+})
+
+it.each(['pending', 'verified'] as const)('keeps %s AP Raw bound to the selected row while Syslog changes page', async (state) => {
+  const row = await event()
+  readEvents.mockResolvedValue({ items: [row], next_cursor: null })
+  let finishPage!: (page: { items: MappedSyslogFact[]; next_cursor: null }) => void
+  readLogs.mockResolvedValueOnce({ items: [await logRow()], next_cursor: { ...after, received_ns: received, sequence: 11 } })
+    .mockImplementationOnce(() => new Promise(resolve => { finishPage = resolve }))
+  let completeRaw!: (response: Response) => void
+  const fetch = vi.fn((_url: string, _options: RequestInit) => new Promise<Response>(resolve => { completeRaw = resolve }))
+  vi.stubGlobal('fetch', fetch)
+  const preview = '[data-testid="combined-ap-raw-preview"]'
+  const wrapper = open()
+  try {
+    await flushPromises()
+    await wrapper.get('[data-testid="combined-ap-raw-read"]').trigger('click')
+    const signal = fetch.mock.calls[0]![1].signal
+    const cleared = wrapper.emitted('clearDetail')?.length
+    if (state === 'verified') {
+      completeRaw(rawResponse(row))
+      await vi.waitFor(() => expect(wrapper.get(preview).text()).toBe(packet))
+    }
+
+    const syslog = wrapper.findAll('.lane').find(lane => lane.get('h4').text() === 'Syslog')!
+    const next = syslog.findAll('button').find(button => button.text() === '下一页')!
+    await next.trigger('click')
+    expect(next.attributes('disabled')).toBeDefined()
+    expect(wrapper.getComponent(HistoryV2TimeNavigator).props('events')).toEqual([
+      expect.objectContaining({ event_id: 'AP_CONNECTION:3:4:11' }),
+    ])
+    expect(signal?.aborted).toBe(false)
+    expect(wrapper.emitted('clearDetail')?.length).toBe(cleared)
+    if (state === 'pending') completeRaw(rawResponse(row))
+    await vi.waitFor(() => expect(wrapper.get(preview).text()).toBe(packet))
+
+    finishPage({ items: [], next_cursor: null })
+    await flushPromises()
+    expect(wrapper.get(preview).text()).toBe(packet)
+  } finally { wrapper.unmount() }
 })
 
 const ordinaryMessage = '<34>Dec 24 08:01:37 switch ordinary system message'
