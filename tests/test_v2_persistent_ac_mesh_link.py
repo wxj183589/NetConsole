@@ -70,6 +70,8 @@ def native_ac(tmp_path, monkeypatch):
     class Api:
         def open_checked(self, path, _stack, **options):
             assert options["read_control"]
+            if path.name.startswith("session-") or path.parent.name == "ac-runtime-control-profile":
+                path.stat()
             return path, SimpleNamespace(volume=int(enrollment.approved_root_volume_id, 16), file_id=identities.setdefault(path, sha256(str(path).encode()).digest()[:16]))
 
         def create_empty_raw_slot(self, path, _stack):
@@ -652,9 +654,8 @@ def test_separate_ac_owner_retains_raw_only_on_stop_and_persists_cancel(formal_a
         assert db.execute("SELECT outcome,fact_count FROM collection_history_index WHERE task_id=11").fetchone()==("RAW_ONLY",None)
 
 
-def test_ac_local_prepare_uses_separate_grant_and_new_scope(native_ac, monkeypatch, tmp_path):
-    import json
-    from hashlib import sha256
+@pytest.fixture
+def fixed_ac_prepare(native_ac, monkeypatch, tmp_path):
     from netconsole.backend import v2_product_ac_mesh_prepare as prep
     from netconsole.backend import v2_product_mr_mesh_prepare as shared
     site,slot,*_=native_ac
@@ -675,10 +676,11 @@ def test_ac_local_prepare_uses_separate_grant_and_new_scope(native_ac, monkeypat
     }
     @contextmanager
     def scope(operator,target):
-        assert target==slot.target
         view=_ReadOnlySite(site.directory,site.site_id,Event())
         try:
-            yield control,root,view,site.directory/"raw",dict(record),set(),lambda:None
+            exact = dict(record, source_id=str(target.source.source_id),
+                         generation_id=str(target.source.generation_id), local_device_id=str(target.source.local_device_id))
+            yield control,root,view,site.directory/"raw",exact,set(),lambda:None
         finally:
             view.closed.set()
     def pin(_root,path,_stack,**kwargs):
@@ -692,6 +694,16 @@ def test_ac_local_prepare_uses_separate_grant_and_new_scope(native_ac, monkeypat
     monkeypatch.setattr(shared,"_pin_raw_object",pin)
     monkeypatch.setattr(shared,"_create_file",create)
     monkeypatch.setattr(shared,"_write_marker_handle",lambda handle,payload:handle.write_bytes(payload))
+    return control_dir
+
+
+def test_ac_local_prepare_uses_separate_grant_and_new_scope(native_ac, fixed_ac_prepare):
+    import json
+    from netconsole.backend import v2_product_ac_mesh_prepare as prep
+    from netconsole.backend import v2_product_mr_mesh_prepare as shared
+
+    site,slot,*_=native_ac
+    control_dir=fixed_ac_prepare
     reviews=[]
     with pytest.raises(PermissionError,match="explicit operator"):
         prep.confirm_fixed_product_ac_mesh(control_dir,slot.target,review=reviews.append,confirm=lambda:False)
@@ -1151,6 +1163,197 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
         response=cold.get(f"{history}/{item.task_id}/raw",params=query|{"session_id":str(item.session_id),"receipt_sha256":item.raw_receipt_sha256})
         assert response.status_code==200 and response.content==observed_cycle.payload
     cold_site.closed.set()
+
+
+@pytest.mark.parametrize("evidence, expected_state", [
+    ("exact", "CANCELLED"), ("not-provisioned", "CANCELLED"), ("missing-close", "ADMITTED"),
+    ("invalid-close", "ADMITTED"), ("invalid-origin", "ADMITTED"), ("partial-raw", "ADMITTED"),
+    ("nonempty-raw", "ADMITTED"), ("claimed", "DISPATCH_CLAIMED"), ("same-launch", "ADMITTED"),
+    ("changed-generation", "ADMITTED"), ("unknown-schema", "ADMITTED"), ("terminal-rollback", "ADMITTED"),
+])
+def test_runtime_ac_mesh_restart_cancels_only_proven_ordinary_admission(
+    native_ac, native_ac_runtime, fixed_ac_prepare, monkeypatch, tmp_path, evidence, expected_state,
+):
+    import json
+    from io import StringIO
+    from time import time
+
+    from netconsole.backend import v2_product_native_launch as native
+    from netconsole.backend import v2_product_runtime_ac_mesh_recovery as recovery
+    from netconsole.backend import v2_product_runtime_admission as runtime
+    from netconsole.repositories import v2_ac_mesh_runtime_origins as origins
+    from netconsole.backend.v2_product_ac_mesh_prepare import confirm_fixed_product_ac_mesh, approval
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator, runtime_finite_private_command
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        admit_collection_task, read_collection_history_task, read_collection_task,
+        read_unfinished_collection_admissions_page, transition_collection_task,
+    )
+
+    site, slot, _, _, _, host = native_ac
+    selection, receipt, _ = native_ac_runtime
+    prior_launch = "b" * 32
+    prior = ProductRuntimeAdmission(selection, receipt, prior_launch)
+    budget = ResourceBudget()
+    owner = ProductRuntimeMeshCoordinator(
+        prior, "AC_MESH_LINK", budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
+    )
+    target = slot.target
+    output = StringIO()
+    assert runtime_finite_private_command(
+        {"command": "prepare-runtime-collection", "operation": "ac-mesh-link", "request_id": "d" * 32,
+         "site_id": str(site.site_id), "launch_id": prior_launch, "device_id": str(target.ac_id),
+         "address_id": str(target.address_id)},
+        coordinators={"AC_MESH_LINK": owner}, site_id=site.site_id, launch_id=prior_launch,
+        running=lambda: True, output=output,
+    )
+    assert json.loads(output.getvalue())["status"] == "prepared"
+    ordinary = owner.exact_dispatch_owner(target.ac_id, target.address_id, "d" * 32)._runtime_binding.slot
+    assert ordinary.task_id != slot.task_id
+    assert confirm_fixed_product_ac_mesh(
+        fixed_ac_prepare, ordinary.target, review=lambda _: None, confirm=lambda: True,
+    ) == prior_launch
+    fixed = json.loads((fixed_ac_prepare / approval._FILENAME).read_bytes())
+    fixed_task = int(fixed["task_id"])
+    with prior.hold_site() as (view, _, __):
+        legacy = admit_collection_task(
+            view, operation="AC_MESH_LINK", session_id=None, source_id=ordinary.target.source.source_id,
+            generation_id=ordinary.target.source.generation_id, device_id=target.ac_id,
+            address_id=target.address_id, role=target.role,
+        )
+        for task_id in (ordinary.task_id, fixed_task, legacy.task_id):
+            assert read_collection_task(view, task_id).state == "ADMITTED"
+            assert read_collection_history_task(view, task_id) is None
+        admission = next(row for row in read_unfinished_collection_admissions_page(
+            view, operation="AC_MESH_LINK", after_task_id=0, limit=64,
+        ) if row.task_id == ordinary.task_id)
+        if evidence == "claimed":
+            transition_collection_task(view, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+    folder = site.directory / "raw" / "ac_mesh_link" / f"session-{ordinary.session_id}"
+    assert (folder / "1.raw").read_bytes() == (folder / "1.receipt").read_bytes() == b""
+    if evidence == "not-provisioned":
+        (folder / "1.raw").unlink()
+        (folder / "1.receipt").unlink()
+        folder.rmdir()
+    elif evidence == "partial-raw":
+        (folder / "1.receipt").unlink()
+    elif evidence == "nonempty-raw":
+        (folder / "1.raw").write_bytes(b"preserved")
+    raw_before = {path.name: path.read_bytes() for path in folder.iterdir()} if folder.exists() else None
+    with closing(site._open("tasks", writable=True)) as db, db:
+        assert db.execute("SELECT task_id, session_id, request_sha256 FROM ac_mesh_runtime_origins").fetchall() == [
+            (ordinary.task_id, ordinary.session_id, sha256(b"d" * 32).hexdigest()),
+        ]
+        if evidence == "invalid-origin":
+            db.execute("UPDATE ac_mesh_runtime_origins SET proof_sha256=?", ("0" * 64,))
+        elif evidence == "unknown-schema":
+            db.execute("CREATE TRIGGER unknown_origin_trigger AFTER INSERT ON ac_mesh_runtime_origins BEGIN SELECT 1; END")
+
+    location = selection.location
+    issued = int(time()) - 10
+    record = dict(
+        kind=native._KIND, schema=1, site_id=str(site.site_id), launch_id=prior_launch,
+        root_volume_id=receipt.root_volume_id, root_file_id=receipt.root_file_id,
+        ready_marker_sha256=receipt.ready_marker_sha256, static_snapshot_sha256=receipt.static_snapshot_sha256,
+        issued_at_unix=issued, expires_at_unix=issued + 60,
+    )
+    control_fixture = tmp_path / location.directory.name
+    control_fixture.mkdir()
+    prefix = control_fixture / f"product-native-launch-{prior_launch}"
+    consumed = native._consumed_bytes(receipt, prior_launch, record)
+    prefix.with_name(prefix.name + "-retired.json").write_bytes(native._canonical(record))
+    prefix.with_name(prefix.name + "-consumed.proof").write_bytes(consumed)
+    if evidence != "missing-close":
+        closed = native._closed_bytes(receipt, prior_launch, record, consumed)
+        prefix.with_name(prefix.name + "-closed.proof").write_bytes(closed if evidence != "invalid-close" else b"invalid")
+
+    @contextmanager
+    def protected_profile(path):
+        assert path == location.directory
+        with mesh.pin_persistent_windows_root(receipt.root) as root:
+            class ControlApi:
+                def open_checked(self, path, stack, **options):
+                    assert path.parent == location.directory
+                    return root.api.open_checked(control_fixture / path.name, stack, **options)
+
+                snapshot_length = root.api.snapshot_length
+                read_snapshot = root.api.read_snapshot
+
+            yield SimpleNamespace(api=ControlApi(), acl=root.acl, volume_id=location.volume_id, file_id=location.file_id)
+
+    monkeypatch.setattr(recovery, "_protected_profile", protected_profile)
+    if evidence == "terminal-rollback":
+        from sqlite3 import OperationalError
+
+        commit_finish = origins._commit_collection_finish
+
+        def fail_before_commit(*args, **kwargs):
+            commit_finish(*args, **kwargs)
+            raise OperationalError("isolated Tasks/History commit gap")
+
+        monkeypatch.setattr(origins, "_commit_collection_finish", fail_before_commit)
+    if evidence == "changed-generation":
+        generation = site.enroll_source_generation(admission.source_id)
+        original_profile = runtime.hold_profile
+
+        @contextmanager
+        def current_profile(runtime_admission):
+            with original_profile(runtime_admission) as (control, path, identity, file_id):
+                yield control, path, replace(identity, generation_id=generation), file_id
+
+        monkeypatch.setattr(runtime, "hold_profile", current_profile)
+
+    new_launch = prior_launch if evidence == "same-launch" else "c" * 32
+    observed_at = None
+    for _ in range(2):
+        cold = ProductRuntimeAdmission(selection, receipt, new_launch)
+        with cold.hold_site() as (view, _, __):
+            recovered = read_collection_task(view, ordinary.task_id)
+            assert recovered.state == expected_state
+            history = read_collection_history_task(view, ordinary.task_id)
+            if expected_state == "CANCELLED":
+                assert (history.session_id, history.outcome, history.observed_at_ns, history.raw_locator) == (
+                    ordinary.session_id, "CANCELLED", recovered.completed_at_ns, None,
+                )
+                if observed_at is not None:
+                    assert history.observed_at_ns == observed_at
+                observed_at = history.observed_at_ns
+            else:
+                assert history is None
+            for task_id in (fixed_task, legacy.task_id):
+                assert read_collection_task(view, task_id).state == "ADMITTED"
+                assert read_collection_history_task(view, task_id) is None
+            assert read_collection_task(view, slot.task_id).state == "DISPATCH_CLAIMED"
+    raw_after = {path.name: path.read_bytes() for path in folder.iterdir()} if folder.exists() else None
+    assert raw_after == raw_before
+    assert host.calls == []
+
+
+def test_runtime_ac_mesh_origin_conflict_rolls_back_task_and_session(native_ac, native_ac_runtime):
+    from sqlite3 import IntegrityError
+
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
+
+    site, slot, _, _, _, host = native_ac
+    selection, receipt, _ = native_ac_runtime
+    runtime = ProductRuntimeAdmission(selection, receipt, "c" * 32)
+    budget = ResourceBudget()
+    owners = [ProductRuntimeMeshCoordinator(
+        runtime, "AC_MESH_LINK", budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
+    ) for _ in range(2)]
+    target = (slot.target.ac_id, slot.target.address_id, "d" * 32)
+    owners[0].prepare(*target)
+    tables = ("tasks", "sessions", "collection_admissions", "ac_mesh_runtime_origins")
+    with closing(site._open("tasks")) as db:
+        before = [db.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall() for table in tables]
+    folders = set((site.directory / "raw" / "ac_mesh_link").iterdir())
+    with pytest.raises(IntegrityError, match="UNIQUE constraint failed"):
+        owners[1].prepare(*target)
+    with closing(site._open("tasks")) as db:
+        assert [db.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall() for table in tables] == before
+    assert set((site.directory / "raw" / "ac_mesh_link").iterdir()) == folders
+    assert host.calls == []
 
 
 def test_runtime_ac_mesh_recovers_exact_closed_raw_after_sqlite_contention(native_ac, native_ac_runtime, monkeypatch):

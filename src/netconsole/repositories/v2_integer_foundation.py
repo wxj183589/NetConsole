@@ -1165,6 +1165,7 @@ _ADDRESS_CORRECTION_TABLES = {
         "parent_child_attempts": "SELECT 1 FROM parent_child_attempts LIMIT 1",
         "mr_online_sessions": "SELECT 1 FROM mr_online_sessions LIMIT 1",
         "mr_online_session_rounds": "SELECT 1 FROM mr_online_session_rounds LIMIT 1",
+        "ac_mesh_runtime_origins": "SELECT 1 FROM ac_mesh_runtime_origins LIMIT 1",
         "sqlite_sequence": "SELECT 1 FROM sqlite_sequence LIMIT 1",
     },
     "history": {

@@ -9,6 +9,7 @@ dispatch, exact task completion and cancellation behaviour.
 from collections import OrderedDict
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from hashlib import sha256
 from sqlite3 import OperationalError, SQLITE_BUSY, SQLITE_LOCKED
 from threading import RLock
 
@@ -21,12 +22,14 @@ from netconsole.application.rail_transit.v2_persistent_mr_mesh_link import (
 from netconsole.backend.v2_product_finite_collection_readback import read_exact_finite_collection
 from netconsole.backend.v2_product_ac_mesh_approval import PendingAcMeshCredential, ProductAcMeshOwner
 from netconsole.backend.v2_product_ac_mesh_dispatch import AcMeshDispatchBinding, AcMeshDispatchUnconfirmed
+from netconsole.backend.v2_product_runtime_ac_mesh_recovery import ac_mesh_runtime_scope_digest
 from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator, BoundedSwitchPreparations
 from netconsole.backend.v2_product_mr_mesh_approval import PendingMrMeshCredential, ProductMrMeshOwner
 from netconsole.backend.v2_product_mr_mesh_dispatch import MrMeshDispatchBinding, MrMeshDispatchUnconfirmed
 from netconsole.core.v2_collection_resources import ResourceBudget
 from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id, encode_id
 from netconsole.repositories.v2_persistent_ac_mesh_link import IntegerAcMeshTarget, _qualify as qualify_ac
+from netconsole.repositories.v2_ac_mesh_runtime_origins import admit_ordinary_ac_mesh
 from netconsole.repositories.v2_online_mr_sessions import admit_online_mr_round, confirm_online_mr_round
 from netconsole.repositories.v2_persistent_collection_tasks import admit_collection_task, finish_collection_task
 from netconsole.repositories.v2_persistent_mr_mesh_link import IntegerMrMeshTarget, _qualify as qualify_mr
@@ -272,6 +275,8 @@ class ProductRuntimeFiniteCoordinator:
                 options["radio"] = radio
             if online_session is not None:
                 options["online_session"] = online_session
+            if self.operation == "AC_MESH_LINK":
+                options["request_sha256"] = sha256(request_id.encode("ascii")).hexdigest()
             owner = self._make_owner(device_id, address_id, **options)
             self._retain_prepared()
             self._prepared[request_id] = _Prepared(request_id, owner, device_id, address_id)
@@ -494,7 +499,7 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
         if online_session is not None:
             raise OnlineMrRoundPreparationFailed(admitted,confirmed=True) from exc
 
-    def _make_owner(self, device_id: int, address_id: int, *, radio=None, online_session=None):
+    def _make_owner(self, device_id: int, address_id: int, *, radio=None, online_session=None, request_sha256=None):
         from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
         from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
 
@@ -526,7 +531,12 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                 site.site_id, SourceDeviceKey(selected.source_id, selected.generation_id, selected.local_device_id),
                 selected.device_id, selected.address_id, selected.role,
             )
-            if online_session is None:
+            if ac:
+                admitted = admit_ordinary_ac_mesh(
+                    site, target=target, launch_id=self._admission.launch_id, request_sha256=request_sha256,
+                    scope_sha256=ac_mesh_runtime_scope_digest(self._admission, target, selected.address),
+                )
+            elif online_session is None:
                 admitted = admit_collection_task(
                     site, operation=self.operation, session_id=None, source_id=selected.source_id,
                     generation_id=selected.generation_id, device_id=selected.device_id, address_id=selected.address_id,
