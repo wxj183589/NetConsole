@@ -168,7 +168,9 @@ def test_resident_plan_history_survives_runtime_admission_reopen(monkeypatch, tm
         )
 
 
-@pytest.mark.parametrize("recovery_case", ["active", "heartbeat-claim-race", "mixed-interrupted"])
+@pytest.mark.parametrize("recovery_case", [
+    "active", "heartbeat-claim-race", "mixed-interrupted", "active-revoke-failure", "active-revoke-uncertain",
+])
 def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeypatch, tmp_path, enrolled, caplog, recovery_case):
     import json
     import sqlite3
@@ -452,7 +454,41 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
         )
         assert current.status_code == 200, current.text
         assert [row["status"] for row in current.json()["current"]] == ["REPLY", "REPLY"]
+        if recovery_case in {"active-revoke-failure", "active-revoke-uncertain"}:
+            original_append = reopened.append_resident_plan_event
+            attempted = []
+
+            def fail_revoke(action, **kwargs):
+                if action == "REVOKED":
+                    status = recovered_client.get(base + "unattended/status", params=recovered_scope, headers=headers)
+                    assert status.status_code == 200, status.text
+                    assert status.json()["state"] == "DRAIN_PENDING", status.text
+                    attempted.append(kwargs["prior"])
+                    if recovery_case == "active-revoke-uncertain":
+                        original_append(action, **kwargs)
+                    raise OSError("injected resident plan revoke interruption")
+                return original_append(action, **kwargs)
+
+            def check_pending_stop():
+                result = recovered_client.post(base + "unattended/stop", params=recovered_scope, headers=headers)
+                assert result.status_code == 202, result.text
+                if attempted:
+                    assert result.json()["state"] == "DRAIN_PENDING", result.text
+                    assert result.json()["terminal_for_launch"] is True
+                return bool(attempted)
+
+            with monkeypatch.context() as interrupted:
+                interrupted.setattr(reopened, "append_resident_plan_event", fail_revoke)
+                _wait(check_pending_stop)
+                assert len(attempted) == 1 and attempted[0].action == "STOP_REQUESTED"
+                expected_intent = None if recovery_case == "active-revoke-uncertain" else attempted[0]
+                assert reopened.read_resident_plan_intent() == expected_intent
+                status = recovered_client.get(base + "unattended/status", params=recovered_scope, headers=headers).json()
+                assert status["state"] == "DRAIN_PENDING" and status["cycle"]["state"] == "STOPPED", status
+                assert all(owner["drain"] == "DRAINED" for owner in status["owners"].values() if owner["configured"])
+
         _wait(lambda: recovered_client.post(base + "unattended/stop", params=recovered_scope, headers=headers).status_code == 200)
+        assert recovered_client.get(base + "unattended/status", params=recovered_scope, headers=headers).json()["state"] == "DRAINED"
         assert reopened.read_resident_plan_intent() is None
         event_files = sorted(control.glob(f"unattended-resident-plan-{owned.enrollment.site_id}-*.json"))
         lifecycle = [json.loads(path.read_bytes())["action"] for path in event_files]
