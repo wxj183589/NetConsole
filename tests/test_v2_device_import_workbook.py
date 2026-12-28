@@ -152,8 +152,8 @@ def test_v1_csv_adapter_maps_confirmed_core_columns_and_utf8_bom():
 
     assert sheets == ["CSV"] and columns is None
     assert table == (
-        "\u540d\u79f0\t\u7c7b\u578b\t\u4e3b\u5730\u5740\t\u5907\u7528\u5730\u5740\t\u8bbe\u5907ID\t\u539f\u4e3b\u7528\u5730\u5740\t\u5efa\u8bbe\u9636\u6bb5\t\u5f53\u524d\u5de5\u4f5c\u72b6\u6001\t\u6295\u8fd0\u72b6\u6001\n"
-        "\nSwitch A\tswitch\t192.0.2.1\t192.0.2.2\t\t\t\t\t\nAC A\tac\t192.0.2.3\t\t\t\t\t\t\n"
+        "\u540d\u79f0\t\u7c7b\u578b\t\u4e3b\u5730\u5740\t\u5907\u7528\u5730\u5740\t\u8bbe\u5907ID\t\u539f\u4e3b\u7528\u5730\u5740\t\u5efa\u8bbe\u9636\u6bb5\t\u5f53\u524d\u5de5\u4f5c\u72b6\u6001\t\u6295\u8fd0\u72b6\u6001\t\u5f53\u524d\u5de5\u4f5c\u72b6\u6001\u8bf4\u660e\t\u6295\u8fd0\u72b6\u6001\u8bf4\u660e\n"
+        "\nSwitch A\tswitch\t192.0.2.1\t192.0.2.2\t\t\t\t\t\t\t\nAC A\tac\t192.0.2.3\t\t\t\t\t\t\t\t\n"
     )
 
 
@@ -167,7 +167,10 @@ def test_v1_csv_adapter_accepts_supported_text_encodings(encoding):
     )
     _, table, _ = read_v1_device_csv("devices.csv", source.encode(encoding))
 
-    assert "\u4ea4\u6362\u673aA\tswitch\t192.0.2.1\t\t\t\t\t\t\n" in table
+    assert "\u4ea4\u6362\u673aA\tswitch\t192.0.2.1\t\t\t\t\t\t\t\t\n" in table
+    data_row = table.splitlines()[1].split("\t")
+    assert len(data_row) == 11
+    assert data_row[:3] == ["\u4ea4\u6362\u673aA", "switch", "192.0.2.1"]
 
 
 @pytest.mark.parametrize("field", ["password", "unknown"])
