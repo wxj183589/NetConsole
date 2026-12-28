@@ -21,7 +21,7 @@ from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSamp
 from netconsole.core.v2_integer_identity import SQLITE_MAX_ID, require_id
 from netconsole.repositories.v2_persistent_ac_mesh_link import (
     IntegerAcMeshTarget, commit_closed_ac_mesh_observations, current_ac_mesh_address, exact_ac_mesh_task_state,
-    publish_ac_mesh_observations, read_ac_mesh_observations,
+    index_closed_ac_mesh_raw_only, publish_ac_mesh_observations, read_ac_mesh_observations,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
 from netconsole.repositories.v2_persistent_collection_tasks import bind_existing_collection_task, finish_collection_task
@@ -100,7 +100,7 @@ def _require_scope(slot):
 
 
 @contextmanager
-def _held_scope(slot, *, capture=False):
+def _held_scope(slot, *, capture=False, allow_raw_only=False):
     _require_scope(slot)
     enrollment = slot.reservation.enrollment
     with (_reserve_persistent_v2_collector(
@@ -111,7 +111,10 @@ def _held_scope(slot, *, capture=False):
             root.volume_id, root.file_id) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
             raise PermissionError("AC Mesh-Link approved target or current source generation changed")
         state = exact_ac_mesh_task_state(site, slot.target, slot.task_id, slot.session_id)
-        if state not in {"DISPATCH_CLAIMED", "RUNNING", "COMPLETED"} or (capture and state not in {"DISPATCH_CLAIMED", "RUNNING"}):
+        allowed_states = {"DISPATCH_CLAIMED", "RUNNING"} if capture else {"DISPATCH_CLAIMED", "RUNNING", "COMPLETED"}
+        if allow_raw_only and not capture:
+            allowed_states.add("RAW_ONLY")
+        if state not in allowed_states:
             raise PermissionError("AC Mesh-Link task lifecycle does not permit this operation")
         layer = site.directory / "raw"
         domain = layer / "ac_mesh_link"
@@ -206,11 +209,11 @@ def _rows(projection, payload, received_ns):
 
 
 @contextmanager
-def _verified_history(projection, *, write):
+def _verified_response(projection, *, write, allow_raw_only=False):
     if type(projection) is not AcMeshProjection:
         raise PermissionError("AC Mesh-Link approved closed response required")
     slot = projection.slot
-    with _held_scope(slot) as (site, root, folder, held, state):
+    with _held_scope(slot, allow_raw_only=allow_raw_only) as (site, root, folder, held, state):
         raw, raw_id = _pin_raw_object(root, folder / f"{slot.sequence}.raw", held)
         receipt_handle, receipt_id = _pin_raw_object(root, folder / f"{slot.sequence}.receipt", held)
         if (raw_id, receipt_id) != (slot.raw_file_id, slot.receipt_file_id):
@@ -233,13 +236,14 @@ def _verified_history(projection, *, write):
         with site.transaction_guard():
             _no_live_journals(history)
             _rollback_header(next(root.api.snapshot_chunks(handle, root.api.snapshot_length(handle, 1 << 50)), b""))
-        yield site, _rows(projection, payload, stamp), state
+        yield site, payload, stamp, state
 
 
 def publish_ac_mesh(projection: AcMeshProjection, *, stop: Event, finalize_closed_task: bool = False) -> int:
     if type(stop) is not Event:
         raise ValueError("AC Mesh-Link requires typed stop signal")
-    with _verified_history(projection, write=True) as (site, rows, state):
+    with _verified_response(projection, write=True) as (site, payload, stamp, state):
+        rows = _rows(projection, payload, stamp)
         if stop.is_set():
             raise AcMeshAnalysisDeferred(projection)
         slot = projection.slot
@@ -275,6 +279,22 @@ def publish_ac_mesh(projection: AcMeshProjection, *, stop: Event, finalize_close
         return count
 
 
+def retry_closed_ac_mesh_index(projection: AcMeshProjection, *, error_code: str) -> None:
+    """Verify the original closed response and index it without publishing observations."""
+    with _verified_response(projection, write=True, allow_raw_only=True) as (site, _, stamp, _state):
+        slot = projection.slot
+        admission = bind_existing_collection_task(
+            site, task_id=slot.task_id, session_id=slot.session_id, operation="AC_MESH_LINK",
+            source_id=slot.target.source.source_id, generation_id=slot.target.source.generation_id,
+            device_id=slot.target.ac_id, address_id=slot.target.address_id, role=slot.target.role,
+        )
+        index_closed_ac_mesh_raw_only(
+            site, admission, sequence=slot.sequence, observed_at_ns=stamp,
+            raw_receipt_sha256=projection.receipt_sha256, raw_file_id=slot.raw_file_id,
+            receipt_file_id=slot.receipt_file_id, error_code=error_code,
+        )
+
+
 def run_ac_mesh(slot: AcMeshSlot, *, session: AcMeshHostSession, budget: ResourceBudget,
                 sample: Callable[[], ResourceSample], stop: Event) -> tuple[AcMeshProjection, int]:
     """Capture once, prioritizing confirmed Raw over optional analysis under pressure."""
@@ -286,8 +306,8 @@ def run_ac_mesh(slot: AcMeshSlot, *, session: AcMeshHostSession, budget: Resourc
 
 def read_ac_mesh(projection: AcMeshProjection):
     """Read only the exact verified and committed response, never rescan a site."""
-    with _verified_history(projection, write=False) as (site, rows, _state):
-        return read_ac_mesh_observations(site, rows)
+    with _verified_response(projection, write=False) as (site, payload, stamp, _state):
+        return read_ac_mesh_observations(site, _rows(projection, payload, stamp))
 
 
 def verify_ac_mesh_completion(projection: AcMeshProjection) -> int:
@@ -296,7 +316,8 @@ def verify_ac_mesh_completion(projection: AcMeshProjection) -> int:
     This read does not change task state and confers no new dispatch or History
     grant. The separately approved owner must have completed the existing task.
     """
-    with _verified_history(projection, write=False) as (site, rows, state):
+    with _verified_response(projection, write=False) as (site, payload, stamp, state):
+        rows = _rows(projection, payload, stamp)
         if state != "COMPLETED":
             raise PermissionError("AC Mesh-Link task owner has not completed the exact task")
         return len(read_ac_mesh_observations(site, rows))

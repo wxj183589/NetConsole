@@ -178,6 +178,42 @@ def commit_closed_ac_mesh_observations(
     return len(rows)
 
 
+def index_closed_ac_mesh_raw_only(
+    site: _ReadOnlySite, admission: CollectionAdmission, *, sequence: int, observed_at_ns: int,
+    raw_receipt_sha256: str, raw_file_id: str, receipt_file_id: str, error_code: str,
+) -> None:
+    """Seal an unresolved AC command with its exact verified Raw receipt."""
+    if admission.operation != "AC_MESH_LINK":
+        raise PermissionError("AC Mesh-Link Raw belongs to another operation")
+    prepared = _prepare_collection_finish(
+        site, admission, outcome="RAW_ONLY", raw_receipt_sha256=raw_receipt_sha256,
+        raw_file_id=raw_file_id, receipt_file_id=receipt_file_id, error_code=error_code,
+        raw_locator=f"ac_mesh_link/session-{admission.session_id}/{require_id(sequence)}.raw",
+        observed_at_ns=observed_at_ns,
+    )
+    with _tasks_history_transaction(site) as db:
+        _qualify(db, site.site_id, schema="history_db")
+        if db.execute(
+            "SELECT 1 FROM history_db.ac_mesh_link_observations WHERE session_id=? AND sequence=? LIMIT 1",
+            (admission.session_id, sequence),
+        ).fetchone() is not None:
+            raise ValueError("AC Mesh-Link pending Raw already has observations")
+        task = db.execute(
+            """SELECT t.state, a.outcome, a.completed_at_ns, a.fact_count
+               FROM tasks t JOIN collection_admissions a ON a.task_id=t.task_id WHERE t.task_id=?""",
+            (admission.task_id,),
+        ).fetchone()
+        indexed = db.execute(
+            "SELECT outcome, observed_at_ns, fact_count FROM history_db.collection_history_index WHERE task_id=?",
+            (admission.task_id,),
+        ).fetchone()
+        if task == ("RAW_ONLY", "RAW_ONLY", observed_at_ns, None) and indexed == task[1:]:
+            return  # The owner still verifies the exact committed Raw and terminal binding.
+        if task != ("RUNNING", None, None, None) or indexed is not None:
+            raise PermissionError("AC Mesh-Link pending Raw no longer matches its unresolved task")
+        _commit_collection_finish(db, site, admission, **prepared)
+
+
 def read_ac_mesh_observations(site, expected):
     """Only the independently re-verified exact response may be returned."""
     if not expected or not site.active():
