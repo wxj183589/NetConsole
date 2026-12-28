@@ -14,13 +14,22 @@ const props = defineProps<{
   addressId: string | number
 }>()
 
+const inventoryCommand = 'display wlan ap all'
+const connectionRecordCommand = 'display wlan ap all connection-record'
+const rawPreviewLimit = 8192
+type RawCommand = typeof inventoryCommand | typeof connectionRecordCommand
+
 const visible = ref(false)
 const loading = ref(false)
 const error = ref('')
 const page = ref<AcFitApHistoryEventPage>()
 const pages = ref<AcFitApHistoryEventPage[]>([])
 const capwapUpdates = computed(() => pages.value.flatMap(item => item.capwap_establishment_updates ?? []))
-const rawPreview = ref<{ snapshot: string; taskId: string; sessionId: string; text: string | null; truncated: boolean }>()
+const rawPreview = ref<{ snapshot: string; taskId: string; sessionId: string; outputs: Partial<Record<RawCommand, string>> }>()
+const rawCommand = ref<RawCommand>(inventoryCommand)
+const rawOffset = ref(0)
+const rawOutput = computed(() => rawPreview.value?.outputs[rawCommand.value])
+const rawPage = computed(() => rawOutput.value?.slice(rawOffset.value, rawOffset.value + rawPreviewLimit))
 const connectionObservation = ref<AcFitApConnectionObservation['record']>()
 const rawLoading = ref(false)
 const rawError = ref('')
@@ -30,8 +39,6 @@ let controller: AbortController | undefined
 let rawController: AbortController | undefined
 let requestVersion = 0
 
-const connectionRecordCommand = 'display wlan ap all connection-record'
-const rawPreviewLimit = 8192
 const endpointReasonLabels = new Map([
   ['AC_ENDPOINT_CHANGED', '采集时的 AC 地址或主备角色变化'],
   ['AC_ENDPOINT_UNPROVEN', '无法核实当次 AC 采集地址或角色'],
@@ -93,7 +100,12 @@ function clearRaw() {
   rawLoading.value = false
 }
 
-async function openRaw(event: AcFitApHistoryRawPair, previous: boolean) {
+function selectRawCommand(command: RawCommand) {
+  rawCommand.value = command
+  rawOffset.value = 0
+}
+
+async function openRaw(event: AcFitApHistoryRawPair, previous: boolean, command: RawCommand) {
   const session = previous ? event.previous_session_id : event.session_id
   if (session === undefined) return
   clearRaw()
@@ -108,11 +120,17 @@ async function openRaw(event: AcFitApHistoryRawPair, previous: boolean) {
     if (rawController !== request) return
     const outputs: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(payload))
     if (!outputs || typeof outputs !== 'object' || Array.isArray(outputs)) throw new Error('AC Raw 命令封装无效')
-    const text = (outputs as Record<string, unknown>)[connectionRecordCommand]
-    if (text !== undefined && typeof text !== 'string') throw new Error('AC 连接记录命令回显无效')
+    const selected: Partial<Record<RawCommand, string>> = {}
+    const commands: RawCommand[] = command === inventoryCommand ? [inventoryCommand, connectionRecordCommand] : [connectionRecordCommand]
+    for (const name of commands) {
+      const text = (outputs as Record<string, unknown>)[name]
+      if (text !== undefined && typeof text !== 'string') throw new Error('AC 命令回显无效')
+      selected[name] = text
+    }
+    selectRawCommand(command)
     rawPreview.value = {
       snapshot: previous ? '前一快照' : '当前快照', taskId, sessionId,
-      text: text?.slice(0, rawPreviewLimit) ?? null, truncated: (text?.length ?? 0) > rawPreviewLimit,
+      outputs: selected,
     }
   } catch (cause) {
     if (rawController === request) rawError.value = cause instanceof Error ? cause.message : 'AC 连接记录 Raw 读取失败'
@@ -204,9 +222,9 @@ onBeforeUnmount(() => {
         <p v-for="event in pages.flatMap(item => item.events)" :key="`${event.task_id}:${event.apid}`">
           APID {{ event.apid }} · 前一快照 {{ event.previous_raw_sha256 }} · 当前快照 {{ event.raw_sha256 }}
           <el-button v-if="event.previous_session_id !== undefined" link type="primary" data-testid="ac-fit-ap-history-previous-raw" :disabled="rawLoading"
-            @click="openRaw(event, true)">前一快照回显</el-button>
+            @click="openRaw(event, true, inventoryCommand)">前一快照清单</el-button>
           <el-button v-if="event.session_id !== undefined" link type="primary" data-testid="ac-fit-ap-history-current-raw" :disabled="rawLoading"
-            @click="openRaw(event, false)">当前快照回显</el-button>
+            @click="openRaw(event, false, inventoryCommand)">当前快照清单</el-button>
           <el-button v-if="event.role && event.address && event.session_id !== undefined && connectionHistoryMac(event.ap_mac ?? '')"
             link type="primary" data-testid="ac-fit-ap-history-connection-record" :disabled="rawLoading"
             @click="openConnectionRecord(event)">查看当次连接记录</el-button>
@@ -219,9 +237,9 @@ onBeforeUnmount(() => {
           <br>设备记录时间 {{ update.previous_device_time }} → {{ update.device_time }}
           <br>采集时间 {{ timeLabel(update.previous_observed_at_ns) }} → {{ timeLabel(update.observed_at_ns) }}
           <el-button link type="primary" data-testid="ac-fit-ap-capwap-previous-raw" :disabled="rawLoading"
-            @click="openRaw(update, true)">前一快照回显</el-button>
+            @click="openRaw(update, true, connectionRecordCommand)">前一快照回显</el-button>
           <el-button link type="primary" data-testid="ac-fit-ap-capwap-current-raw" :disabled="rawLoading"
-            @click="openRaw(update, false)">当前快照回显</el-button>
+            @click="openRaw(update, false, connectionRecordCommand)">当前快照回显</el-button>
         </p>
       </section>
       <section v-if="rawLoading || rawError || connectionObservation || rawPreview" class="event-evidence">
@@ -233,10 +251,20 @@ onBeforeUnmount(() => {
         </div>
         <div v-if="rawPreview" class="event-raw-preview" data-testid="ac-fit-ap-history-raw-preview">
           <p>{{ rawPreview.snapshot }} · 任务 {{ rawPreview.taskId }} · 会话 {{ rawPreview.sessionId }}</p>
-          <p v-if="rawPreview.text === null">该快照未采集连接记录命令。</p>
-          <p v-else-if="rawPreview.text === ''">连接记录命令回显为空。</p>
-          <pre v-else>{{ rawPreview.text }}</pre>
-          <p v-if="rawPreview.truncated">仅显示前 {{ rawPreviewLimit }} 个字符。</p>
+          <p><code>{{ rawCommand }}</code></p>
+          <el-button v-if="rawCommand === inventoryCommand && rawPreview.outputs[connectionRecordCommand] !== undefined"
+            link type="primary" data-testid="ac-fit-ap-history-raw-connection-output"
+            @click="selectRawCommand(connectionRecordCommand)">连接记录回显</el-button>
+          <el-button v-if="rawCommand === connectionRecordCommand && rawPreview.outputs[inventoryCommand] !== undefined"
+            link type="primary" @click="selectRawCommand(inventoryCommand)">AP 清单回显</el-button>
+          <p v-if="rawOutput === undefined">该快照未采集此命令。</p>
+          <p v-else-if="rawOutput === ''">命令回显为空。</p>
+          <pre v-else>{{ rawPage }}</pre>
+          <div v-if="rawOutput && rawOutput.length > rawPreviewLimit" class="event-actions">
+            <span>{{ rawOffset + 1 }}–{{ Math.min(rawOffset + rawPreviewLimit, rawOutput.length) }} / {{ rawOutput.length }} 字符</span>
+            <el-button v-if="rawOffset > 0" link type="primary" @click="rawOffset -= rawPreviewLimit">上一段回显</el-button>
+            <el-button v-if="rawOffset + rawPreviewLimit < rawOutput.length" link type="primary" @click="rawOffset += rawPreviewLimit">下一段回显</el-button>
+          </div>
         </div>
       </section>
       <section v-if="pages.some(item => item.unresolved.length)" class="event-unresolved">
