@@ -563,6 +563,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let stoppedSiteCopyTarget
   let selectedStoppedCopy=false
   let configSchemaUpgrade = false
+  let configSaveForceSchemaUpgrade = false
   let configSaveForceEnabled = false
   let mrSwitchHistorySchemaUpgrade = false
   let quickPingHistorySchemaUpgrade = false
@@ -739,6 +740,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     if (!(capability==='MR_SWITCH_HISTORY_SCHEMA_V1'?mrSwitchHistorySchemaUpgrade:
           capability==='QUICK_PING_HISTORY_SCHEMA_V1'?quickPingHistorySchemaUpgrade:
           capability==='MR_MESH_LINK_CURRENT_SCHEMA_V1'?mrMeshLinkCurrentSchemaUpgrade:
+          capability==='CONFIG_SAVE_FORCE_SCHEMA_V1'?configSaveForceSchemaUpgrade:
           capability==='CONFIG_SNAPSHOT_SCHEMA_V1'&&configSchemaUpgrade) || copyReadonly || !isAbsolute(backupParent) || backupParent.includes('\0')
         || backupParent.length > 2048) return 'failed'
     const prepareId = randomBytes(16).toString('hex')
@@ -1283,6 +1285,13 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         } else if (msg?.event === 'listening' && Number.isInteger(msg.port) && announced === undefined
           && (fixedSelection ? canonicalSite(msg.site_id) : msg.site_id === undefined)) {
           launchId = resolveCatalogListeningLaunchId(surface, requestedLaunchId, msg)
+          if (msg.config_save_force_schema_upgrade !== undefined) {
+            if (surface !== 'product' || !fixedSelection || copyReadonly || msg.config_save_force_schema_upgrade !== true
+                || msg.config_save_force_enabled !== undefined) {
+              throw new Error('Invalid controlled configuration write schema upgrade capability')
+            }
+            configSaveForceSchemaUpgrade = true
+          }
           if (copyReadonly) {
             if (msg.stopped_copy_readonly !== true || msg.launch_id !== requestedLaunchId
                 || msg.copy_reader_scope !== undefined || msg.export_directory !== undefined
@@ -1676,10 +1685,11 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             ...(stoppedSiteCopyTarget ? { stoppedSiteCopyTarget, copyStoppedSite } : {}),
             ...(selectedStoppedCopy ? {prepareSelectedStoppedCopy,previewSelectedCopyReader,prepareCopyRecovery} : {}),
             ...(configSchemaUpgrade ? {prepareConfigSchemaUpgrade} : {}),
+            ...(configSaveForceSchemaUpgrade ? {prepareConfigSaveForceSchemaUpgrade:parent=>prepareConfigSchemaUpgrade(parent,'CONFIG_SAVE_FORCE_SCHEMA_V1')} : {}),
             ...(mrSwitchHistorySchemaUpgrade ? {prepareMrSwitchHistorySchemaUpgrade:parent=>prepareConfigSchemaUpgrade(parent,'MR_SWITCH_HISTORY_SCHEMA_V1')} : {}),
             ...(quickPingHistorySchemaUpgrade ? {prepareQuickPingHistorySchemaUpgrade:parent=>prepareConfigSchemaUpgrade(parent,'QUICK_PING_HISTORY_SCHEMA_V1')} : {}),
             ...(mrMeshLinkCurrentSchemaUpgrade ? {prepareMrMeshLinkCurrentSchemaUpgrade:parent=>prepareConfigSchemaUpgrade(parent,'MR_MESH_LINK_CURRENT_SCHEMA_V1')} : {}),
-            get configSchemaUpgradeConfirmed() {return (configSchemaUpgrade||mrSwitchHistorySchemaUpgrade||quickPingHistorySchemaUpgrade||mrMeshLinkCurrentSchemaUpgrade)&&configUpgradeRequest?.status==='upgraded'&&childExited&&childExitClean&&closedEvent&&!protocolFailure},
+            get configSchemaUpgradeConfirmed() {return (configSchemaUpgrade||configSaveForceSchemaUpgrade||mrSwitchHistorySchemaUpgrade||quickPingHistorySchemaUpgrade||mrMeshLinkCurrentSchemaUpgrade)&&configUpgradeRequest?.status==='upgraded'&&childExited&&childExitClean&&closedEvent&&!protocolFailure},
 
 
             ...(importSiteId && importPreview ? { importSiteId, importPreview, importStaticSnapshot } : {}),

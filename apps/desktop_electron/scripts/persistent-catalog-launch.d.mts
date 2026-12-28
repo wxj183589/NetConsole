@@ -187,6 +187,7 @@ export interface OwnedPersistentCatalog {
   readonly prepareConfigSchemaUpgrade?: (backupParent:string)=>Promise<'failed'|'unconfirmed'|Readonly<{
     target:string;run():Promise<'upgraded'|'rolled_back'|'failed'|'unconfirmed'>
   }>>
+  readonly prepareConfigSaveForceSchemaUpgrade?: OwnedPersistentCatalog["prepareConfigSchemaUpgrade"]
   readonly prepareMrSwitchHistorySchemaUpgrade?: OwnedPersistentCatalog["prepareConfigSchemaUpgrade"]
   readonly prepareQuickPingHistorySchemaUpgrade?: OwnedPersistentCatalog["prepareConfigSchemaUpgrade"]
   readonly prepareMrMeshLinkCurrentSchemaUpgrade?: OwnedPersistentCatalog["prepareConfigSchemaUpgrade"]
