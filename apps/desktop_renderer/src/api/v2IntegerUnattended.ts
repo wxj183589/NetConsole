@@ -128,14 +128,16 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
   const cycle = result.cycle
   const cycleReserved = cycle?.active || cycle?.local_stop_pending || cycle?.local_stop_available
   const reserved = result.aggregate_reserved_owners
-  if (result.mr_mesh_cycle !== undefined && result.mr_mesh_cycle !== null && !validMrMeshCycle(result.mr_mesh_cycle))
+  const meshCycle = result.mr_mesh_cycle
+  if (meshCycle !== undefined && meshCycle !== null
+    && (!validMrMeshCycle(meshCycle) || (meshCycle.active && !result.owners.mr_mesh_link.configured)))
     throw new Error('MR Mesh cycle status is invalid')
   if (reserved !== undefined && (!Array.isArray(reserved) || reserved.length>3
     || reserved.some(owner=>owner!=='quick_ping' && owner!=='heartbeat' && owner!=='mr_mesh_link')
     || new Set(reserved).size!==reserved.length
     || reserved.some(owner=>!result.owners[owner].configured)
-    || ((cycleReserved || result.mr_mesh_cycle?.active) && reserved.length===0)
-    || (reserved.length>0 && !result.aggregate_request_pending && !cycleReserved && !result.mr_mesh_cycle?.active))) throw new Error('无人值守预约所有者范围未确认')
+    || (cycleReserved && reserved.length===0)
+    || (reserved.length>0 && !result.aggregate_request_pending && !cycleReserved))) throw new Error('无人值守预约所有者范围未确认')
   const groundSyslog=result.ground_syslog_run
   if(groundSyslog!==undefined && (!groundSyslog || !integerQuickPingIdText(groundSyslog.run_id) || !integerQuickPingIdText(groundSyslog.session_id)
     || !['STOP_AVAILABLE','UNCONFIRMED','ARCHIVED'].includes(groundSyslog.state)
