@@ -516,7 +516,7 @@ def provision_finite_raw(root, site, held, *, operation_directory, session_id):
     """Create a bounded unique Raw pair under caller-held native site/Raw pins."""
     from netconsole.core.v2_integer_identity import require_id
 
-    if operation_directory not in {"mr_mesh_link", "mr_mesh_switch_history", "ac_mesh_link", "switch_lldp", "switch_port_inventory",
+    if operation_directory not in {"mr_mesh_link", "mr_mesh_switch_history", "mr_channel_busy", "ac_mesh_link", "switch_lldp", "switch_port_inventory",
                                    "fit_ap_optical", "ac_fit_ap_resources", "config_snapshot", "config_save_force",
                                    "device_diagnostic"}:
         raise ValueError("unsupported finite Raw operation")
