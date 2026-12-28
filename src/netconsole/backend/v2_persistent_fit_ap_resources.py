@@ -364,12 +364,20 @@ def install_persistent_fit_ap_resources_route(
             from netconsole.application.rail_transit.v2_persistent_ac_resources import (
                 verify_ac_resource_history_snapshot,
             )
+            from netconsole.application.rail_transit.v2_fit_ap_connection_time_updates import (
+                project_capwap_establishment_updates, read_verified_connection_times,
+            )
             ordered_snapshots = ([predecessor] if predecessor is not None else []) + snapshots
             endpoints = {}
+            connection_time_updates = []
+            previous_times = None
             for snapshot in ordered_snapshots:
-                item, _, capture = verify_ac_resource_history_snapshot(site, snapshot)
+                item, payload, capture = verify_ac_resource_history_snapshot(site, snapshot)
                 if capture is not None:
                     endpoints[str(item.task_id)] = {"role": capture.role, "address": capture.approved_address}
+                current_times = read_verified_connection_times(snapshot, payload, capture)
+                connection_time_updates.extend(project_capwap_establishment_updates(previous_times, current_times))
+                previous_times = current_times
             from netconsole.application.rail_transit.v2_fit_ap_snapshot_events import project_fit_ap_snapshot_events
             projected = project_fit_ap_snapshot_events(ordered_snapshots)
             for event in projected["events"]:
@@ -390,6 +398,7 @@ def install_persistent_fit_ap_resources_route(
             "coverage": "COMMITTED_COMPLETE_AC_RESOURCE_FACTS_WITH_RAW_RECEIPTS",
             "projection": "EXPLICIT_APID_STATE_CHANGES_ONLY_ABSENCE_IS_NOT_OFFLINE",
             "scanned_snapshots": len(snapshots), "events": projected["events"],
+            "capwap_establishment_updates": connection_time_updates,
             "unresolved": projected["unresolved"], "has_more": more,
             "next_cursor": ({"observed_at_ns": str(snapshots[-1]["observed_at_ns"]),
                               "task_id": encode_id(snapshots[-1]["task_id"])} if more else None),

@@ -39,8 +39,8 @@ const event = {
 }
 const raw = (outputs: Record<string, string>) => new TextEncoder().encode(JSON.stringify(outputs))
 
-async function openHistoryWithEvidence(evidence: AcFitApHistoryEventPage['events'][number] = event) {
-  vi.mocked(getAcFitApHistoryEventPage).mockReset().mockResolvedValue({ ...second, events: [evidence] })
+async function openHistory(page: AcFitApHistoryEventPage) {
+  vi.mocked(getAcFitApHistoryEventPage).mockReset().mockResolvedValue(page)
   const wrapper = mount(AcFitApHistoryEvents, {
     props: { siteId: 1, launchId: 'a'.repeat(32), acId: 2, addressId: 3 },
     global: {
@@ -57,7 +57,39 @@ async function openHistoryWithEvidence(evidence: AcFitApHistoryEventPage['events
   return wrapper
 }
 
+function openHistoryWithEvidence(evidence: AcFitApHistoryEventPage['events'][number] = event) {
+  return openHistory({ ...second, events: [evidence] })
+}
+
 describe('AC FIT-AP history events consumer', () => {
+  it('shows the reported CAPWAP time update with both exact captures when there are no state changes', async () => {
+    const wrapper = await openHistory({ ...second, capwap_establishment_updates: [{
+      ...event, previous_observed_at_ns: '1780039000000',
+      device_time_source: 'AC_CONNECTION_RECORD', observed_at_source: 'AC_RESOURCE_CAPTURE',
+      previous_device_time: '12-28 15:00:01', device_time: '12-28 15:00:02',
+    }] })
+    try {
+      const updates = wrapper.get('[data-testid=ac-fit-ap-capwap-time-updates]')
+      expect(updates.text()).toContain('设备记录时间 12-28 15:00:01 → 12-28 15:00:02')
+      expect(updates.text()).toContain('备用 192.0.2.23')
+      expect(updates.text()).toContain('采集时间')
+      expect(wrapper.find('[data-testid=ac-fit-ap-history-connection-record]').exists()).toBe(false)
+      const evidence = vi.mocked(getV2PersistedTaskRawEvidence).mockReset()
+        .mockResolvedValueOnce(raw({ 'display wlan ap all connection-record': 'previous' }))
+        .mockResolvedValueOnce(raw({ 'display wlan ap all connection-record': 'current' }))
+      await updates.get('[data-testid=ac-fit-ap-capwap-previous-raw]').trigger('click')
+      await flushPromises()
+      expect(evidence.mock.calls[0]?.slice(1, 4)).toEqual(['30', '40', event.previous_raw_receipt_sha256])
+      expect(wrapper.get('[data-testid=ac-fit-ap-history-raw-preview] pre').text()).toBe('previous')
+      await updates.get('[data-testid=ac-fit-ap-capwap-current-raw]').trigger('click')
+      await flushPromises()
+      expect(evidence.mock.calls[1]?.slice(1, 4)).toEqual(['31', '41', event.raw_receipt_sha256])
+      expect(wrapper.get('[data-testid=ac-fit-ap-history-raw-preview] pre').text()).toBe('current')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('reads the original connection time from the old AC event without a Current AP row', async () => {
     const connectionPage: AcFitApConnectionHistoryPage = {
       site_id: '1', launch_id: 'a'.repeat(32), ac_id: '2', address_id: '3', role: 'BACKUP',

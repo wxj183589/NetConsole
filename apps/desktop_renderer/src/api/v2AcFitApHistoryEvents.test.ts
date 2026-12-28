@@ -52,4 +52,29 @@ describe('AC FIT-AP history event API', () => {
     await expect(getAcFitApHistoryEventPage(target, options)).rejects.toThrow('历史事件证据无效')
     await expect(getAcFitApHistoryEventPage(target, options)).rejects.toThrow('历史事件证据无效')
   })
+
+  it('validates a reported CAPWAP time update independently of state changes', async () => {
+    const update = {
+      ac_id: target.acId, address_id: target.addressId, source_id: 4, generation_id: 5,
+      apid: 8, ap_name: 'AP-01', ap_mac: '001122334455', role: 'BACKUP', address: '192.0.2.23',
+      previous_observed_at_ns: '900000000', observed_at_ns: '1400000000',
+      previous_task_id: 30, task_id: 31, previous_session_id: 40, session_id: 41,
+      previous_raw_sha256: 'a'.repeat(64), raw_sha256: 'b'.repeat(64),
+      previous_raw_receipt_sha256: 'c'.repeat(64), raw_receipt_sha256: 'd'.repeat(64),
+      device_time_source: 'AC_CONNECTION_RECORD', observed_at_source: 'AC_RESOURCE_CAPTURE',
+      previous_device_time: '12-28 15:00:01', device_time: '12-28  15:00:02',
+    }
+    const options = { fromNs: basePage.from_ns, beforeNs: basePage.before_ns }
+    const page = { ...basePage, capwap_establishment_updates: [update] }
+    mocks.apiRequest.mockResolvedValueOnce(page)
+    await expect(getAcFitApHistoryEventPage(target, options)).resolves.toEqual(page)
+    for (const invalid of [
+      { device_time: '12-28 15:00:00' }, { device_time: '12-29 15:00:02' },
+      { previous_observed_at_ns: update.observed_at_ns }, { previous_session_id: undefined },
+      { raw_receipt_sha256: 'missing' }, { address_id: 4 },
+    ]) {
+      mocks.apiRequest.mockResolvedValueOnce({ ...page, capwap_establishment_updates: [{ ...update, ...invalid }] })
+      await expect(getAcFitApHistoryEventPage(target, options)).rejects.toThrow('最近接入时刻证据无效')
+    }
+  })
 })
