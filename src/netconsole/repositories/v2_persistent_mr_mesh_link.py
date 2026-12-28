@@ -210,6 +210,16 @@ def commit_terminal_mr_mesh_observations(
 def _publish_mr_mesh_current(db, site, admission, rows, receipt_sha256):
     from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION, _verify_exact_table
 
+    # A task can pass its initial source check and then finish after the source
+    # has been re-enrolled. Keep its verified terminal evidence in Tasks and
+    # History, but never let that retired generation become Dynamic Current.
+    with closing(site._open("static")) as static:
+        current_generation = static.execute(
+            "SELECT max(generation_id) FROM source_generations WHERE source_id=?", (admission.source_id,),
+        ).fetchone()
+    if current_generation != (admission.generation_id,):
+        return
+
     if db.execute("SELECT site_id,domain,version FROM dynamic_db.site_meta LIMIT 2").fetchall() != [
         (site.site_id, "dynamic", _SCHEMA_VERSION),
     ]:
