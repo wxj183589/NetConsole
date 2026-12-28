@@ -446,27 +446,21 @@ class TracksideOpticalParentService:
         if not _is_evidence(result):
             return
         self._verify_attempt_evidence(child, result)
-        if result.outcome == "DRAIN_UNCONFIRMED":
-            current = self._repository.read_parent_journal(site, parent_task_id)
-            self._repository.finish_child_attempt(
+        if result.outcome != "DRAIN_UNCONFIRMED" and (not drained or result.outcome not in _SETTLED_CHILD_OUTCOMES):
+            return
+        current = self._repository.read_parent_journal(site, parent_task_id)
+        if child.state == "DRAIN_UNCONFIRMED" and result.outcome == "FAILED":
+            self._repository.resolve_child_drain(
                 site, parent_task_id, child.child_ref, attempt.number,
-                expected_revision=current.revision, outcome="DRAIN_UNCONFIRMED",
-                fact_count=None, raw_receipt_sha256=None, receipt_refs=(),
+                expected_revision=current.revision,
             )
-        elif drained and result.outcome in {"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED"}:
-            current = self._repository.read_parent_journal(site, parent_task_id)
-            if child.state == "DRAIN_UNCONFIRMED" and result.outcome == "FAILED":
-                self._repository.resolve_child_drain(
-                    site, parent_task_id, child.child_ref, attempt.number,
-                    expected_revision=current.revision,
-                )
-                return
-            self._repository.finish_child_attempt(
-                site, parent_task_id, child.child_ref, attempt.number,
-                expected_revision=current.revision, outcome=result.outcome,
-                fact_count=result.fact_count, raw_receipt_sha256=result.raw_receipt_sha256,
-                receipt_refs=result.receipt_refs,
-            )
+            return
+        self._repository.finish_child_attempt(
+            site, parent_task_id, child.child_ref, attempt.number,
+            expected_revision=current.revision, outcome=result.outcome,
+            fact_count=result.fact_count, raw_receipt_sha256=result.raw_receipt_sha256,
+            receipt_refs=result.receipt_refs,
+        )
 
     def recover(self, site, parent_task_id: int):
         """Reconcile persisted attempts. Never dispatch an owner after restart."""
@@ -533,9 +527,8 @@ class TracksideOpticalParentService:
         return self._repository.finish_child_attempt(
             site, parent_task_id, child.child_ref, attempt.number,
             expected_revision=current.revision, outcome=evidence.outcome,
-            fact_count=None if evidence.outcome == "DRAIN_UNCONFIRMED" else evidence.fact_count,
-            raw_receipt_sha256=None if evidence.outcome == "DRAIN_UNCONFIRMED" else evidence.raw_receipt_sha256,
-            receipt_refs=() if evidence.outcome == "DRAIN_UNCONFIRMED" else evidence.receipt_refs,
+            fact_count=evidence.fact_count, raw_receipt_sha256=evidence.raw_receipt_sha256,
+            receipt_refs=evidence.receipt_refs,
         )
 
     def _verify_attempt_evidence(self, child, evidence: ParentChildEvidence) -> None:

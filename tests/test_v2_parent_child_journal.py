@@ -573,7 +573,8 @@ def test_ac_resource_child_kind_maps_to_exact_ac_owner_operation(parent_site):
     assert child.identity.child_kind == "AC_RESOURCES"
 
 
-def test_unconfirmed_drain_stays_recoverable_until_exact_owner_resolves(parent_site):
+@pytest.mark.parametrize("with_raw", [False, True])
+def test_unconfirmed_drain_stays_recoverable_until_exact_owner_resolves(parent_site, with_raw):
     integer_site, device_id, address_id = parent_site
     scope = capture_frozen_static_scope(integer_site)
     view = _ReadOnlySite(integer_site.directory, integer_site.site_id, Event())
@@ -593,10 +594,28 @@ def test_unconfirmed_drain_stays_recoverable_until_exact_owner_resolves(parent_s
     ) == 1
     transition_collection_task(view, owner, expected="ADMITTED", state="DISPATCH_CLAIMED")
     transition_collection_task(view, owner, expected="DISPATCH_CLAIMED", state="RUNNING")
-    finish_collection_task(view, owner, outcome="DRAIN_UNCONFIRMED", error_code="HOST_CLOSE_UNCONFIRMED", observed_at_ns=20)
+    raw_binding = {}
+    refs = ()
+    if with_raw:
+        raw_binding = dict(raw_receipt_sha256="a" * 64, raw_file_id="b" * 32, receipt_file_id="c" * 32,
+                           raw_locator=f"switch_lldp/session-{owner.session_id}/1.raw")
+        refs = ({"kind": "raw_payload", "id": "b" * 32, "sha256": "d" * 64},
+                {"kind": "raw_receipt", "id": "c" * 32, "sha256": "a" * 64})
+    finish_collection_task(
+        view, owner, outcome="DRAIN_UNCONFIRMED", error_code="HOST_CLOSE_UNCONFIRMED", observed_at_ns=20,
+        **raw_binding,
+    )
+    if with_raw:
+        with pytest.raises(ValueError, match="receipt reference differs"):
+            finish_child_attempt(
+                view, parent.parent_task_id, child.child_ref, 1, expected_revision=1,
+                outcome="DRAIN_UNCONFIRMED", fact_count=None, raw_receipt_sha256=raw_binding["raw_receipt_sha256"],
+                receipt_refs=(refs[0], {**refs[1], "id": "e" * 32}), completed_at_ns=21,
+            )
     unconfirmed = finish_child_attempt(
         view, parent.parent_task_id, child.child_ref, 1, expected_revision=1,
-        outcome="DRAIN_UNCONFIRMED", fact_count=None, raw_receipt_sha256=None, receipt_refs=[], completed_at_ns=21,
+        outcome="DRAIN_UNCONFIRMED", fact_count=None, raw_receipt_sha256=raw_binding.get("raw_receipt_sha256"),
+        receipt_refs=refs, completed_at_ns=21,
     )
     assert unconfirmed.aggregate_state == "RUNNING"
     assert read_unfinished_parent_journals_page(view) == (unconfirmed,)
@@ -618,8 +637,23 @@ def test_unconfirmed_drain_stays_recoverable_until_exact_owner_resolves(parent_s
             "UPDATE collection_admissions SET error_code=? WHERE task_id=?",
             ("HOST_CLOSE_UNCONFIRMED;CONFIRMED_25", owner.task_id),
         )
+    if with_raw:
+        for receipt_file_id in ("e" * 32, raw_binding["receipt_file_id"]):
+            for database, table in (("tasks", "collection_admissions"), ("history", "collection_history_index")):
+                with closing(sqlite3.connect(integer_site.directory / f"{database}.sqlite3")) as db, db:
+                    db.execute(f"UPDATE {table} SET receipt_file_id=? WHERE task_id=?", (receipt_file_id, owner.task_id))
+            if receipt_file_id != raw_binding["receipt_file_id"]:
+                with pytest.raises(ValueError, match="Raw receipt reference differs"):
+                    read_parent_children(view, parent.parent_task_id)
+                with pytest.raises(ValueError, match="not durably resolved"):
+                    resolve_child_drain(view, parent.parent_task_id, child.child_ref, 1, expected_revision=2)
+                assert read_parent_journal(view, parent.parent_task_id) == unconfirmed
     resolved = resolve_child_drain(view, parent.parent_task_id, child.child_ref, 1, expected_revision=2, completed_at_ns=26)
     assert resolved.aggregate_state == "FAILED" and resolved.revision == 3
+    attempt = read_parent_children(view, parent.parent_task_id)[0].latest_attempt
+    assert (attempt.state, attempt.fact_count, attempt.raw_receipt_sha256, attempt.receipt_refs) == (
+        "FAILED", None, raw_binding.get("raw_receipt_sha256"), refs,
+    )
     assert read_unfinished_parent_journals_page(view) == ()
 
 

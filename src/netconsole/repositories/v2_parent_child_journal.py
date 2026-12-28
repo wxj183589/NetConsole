@@ -128,6 +128,20 @@ def _canonical(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
+def _drain_receipts_match(refs: object, digest: str | None, raw_file_id: str | None, receipt_file_id: str | None) -> bool:
+    if digest is None:
+        return refs == [] and raw_file_id is None and receipt_file_id is None
+    if type(refs) is not list or len(refs) != 2 or raw_file_id is None or receipt_file_id is None:
+        return False
+    receipt_ref = {"kind": "raw_receipt", "id": receipt_file_id, "sha256": digest}
+    return receipt_ref in refs and any(
+        type(item) is dict and set(item) == {"kind", "id", "sha256"}
+        and item["kind"] == "raw_payload" and item["id"] == raw_file_id
+        and type(item["sha256"]) is str and _HEX64.fullmatch(item["sha256"]) is not None
+        for item in refs
+    )
+
+
 def _scope_values(scope: object) -> tuple[str, str, str, str, int]:
     from netconsole.application.rail_transit.v2_frozen_static_scope import FrozenStaticScopeSnapshot
 
@@ -656,6 +670,8 @@ def finish_child_attempt(
         raise ValueError("unsupported owner outcome")
     if fact_count is not None and (type(fact_count) is not int or fact_count < 0):
         raise ValueError("fact_count must be a nonnegative integer or null")
+    if outcome == "DRAIN_UNCONFIRMED" and fact_count is not None:
+        raise ValueError("unconfirmed drain cannot claim collection Facts")
     if raw_receipt_sha256 is not None and (type(raw_receipt_sha256) is not str or not _HEX64.fullmatch(raw_receipt_sha256)):
         raise ValueError("raw receipt digest must be lowercase sha256")
     if type(receipt_refs) not in (tuple, list) or len(receipt_refs) > 32:
@@ -743,6 +759,8 @@ def finish_child_attempt(
             item == {"kind": "raw_receipt", "id": owner[4], "sha256": raw_receipt_sha256} for item in refs
         ):
             raise ValueError("typed receipt reference does not match the exact owner receipt")
+        if outcome == "DRAIN_UNCONFIRMED" and not _drain_receipts_match(refs, raw_receipt_sha256, owner[5], owner[4]):
+            raise ValueError("unconfirmed drain Raw receipt reference differs from the exact owner receipt")
         db.execute(
             "UPDATE parent_child_attempts SET state=?,outcome=?,fact_count=?,raw_receipt_sha256=?,receipt_refs_json=?,completed_at_ns=? "
             "WHERE parent_task_id=? AND child_ref=? AND attempt_number=? AND state='RUNNING'",
@@ -780,7 +798,7 @@ def resolve_child_drain(
     expected_revision: int,
     completed_at_ns: int | None = None,
 ) -> ParentJournal:
-    """Resolve an unconfirmed drain only after its exact owner is durably FAILED."""
+    """Resolve an exact owner's confirmed close while preserving its original Raw binding."""
     parent_task_id = require_id(parent_task_id)
     if type(attempt_number) is not int or attempt_number <= 0 or type(expected_revision) is not int or expected_revision < 0:
         raise ValueError("invalid child attempt or parent revision")
@@ -802,7 +820,7 @@ def resolve_child_drain(
         ).fetchone()
         if attempt is None:
             raise KeyError((child_ref, attempt_number))
-        if attempt[4:] != ("DRAIN_UNCONFIRMED", "DRAIN_UNCONFIRMED", None, None, "[]"):
+        if attempt[4:7] != ("DRAIN_UNCONFIRMED", "DRAIN_UNCONFIRMED", None):
             raise RuntimeError("child attempt is not an exact unresolved drain")
         owner = db.execute(
             "SELECT t.state,c.outcome,c.fact_count,c.raw_receipt_sha256,c.session_id,c.source_id,c.generation_id,"
@@ -816,18 +834,20 @@ def resolve_child_drain(
             "FROM history_db.collection_history_index WHERE task_id=?", (attempt[0],),
         ).fetchone()
         child = db.execute(
-            "SELECT child_kind,target_id,address_id,address_role FROM parent_child_journals WHERE parent_task_id=? AND child_ref=?",
-            (parent_task_id, child_ref),
+            "SELECT child_kind,target_id,address_id,address_role,outcome,fact_count,raw_receipt_sha256,receipt_refs_json "
+            "FROM parent_child_journals WHERE parent_task_id=? AND child_ref=? AND latest_attempt=? AND state='DRAIN_UNCONFIRMED'",
+            (parent_task_id, child_ref, attempt_number),
         ).fetchone()
-        if child is None:
+        if child is None or child[4:] != attempt[5:]:
             raise ValueError("unresolved drain has no expected child")
         owner_operation = _owner_operation(child[0])
         expected_identity = (attempt[0], attempt[1], site.site_id, owner_operation, attempt[2], attempt[3], child[1], child[2], child[3])
-        if (owner is None or owner[:7] != ("FAILED", "FAILED", None, None, attempt[1], attempt[2], attempt[3])
+        if (owner is None or owner[:7] != ("FAILED", "FAILED", None, attempt[7], attempt[1], attempt[2], attempt[3])
                 or owner[7:11] != (owner_operation, child[1], child[2], child[3]) or history is None
                 or not _is_confirmed_native_close(owner[14], owner[15])
                 or history[:9] != expected_identity or history[9:11] != ("FAILED", owner[14])
-                or history[11:] != (owner[2], owner[3], owner[11], owner[12], owner[13])):
+                or history[11:] != (owner[2], owner[3], owner[11], owner[12], owner[13])
+                or not _drain_receipts_match(json.loads(attempt[8]), attempt[7], owner[11], owner[12])):
             raise ValueError("exact owner has not durably resolved its drain to FAILED")
         db.execute(
             "UPDATE parent_child_attempts SET state='FAILED',outcome='FAILED',completed_at_ns=? "
@@ -929,8 +949,8 @@ def read_parent_children(site: _ReadOnlySite, parent_task_id: int) -> tuple[Chil
                     if owner[8:12] != (expected_task_state, attempt[6], attempt[7], attempt[8]):
                         # The owner commits native close before the parent reconciles its attempt.
                         if not (
-                            attempt[5:] == ("DRAIN_UNCONFIRMED", "DRAIN_UNCONFIRMED", None, None, "[]")
-                            and owner[8:12] == ("FAILED", "FAILED", None, None)
+                            attempt[5:8] == ("DRAIN_UNCONFIRMED", "DRAIN_UNCONFIRMED", None)
+                            and owner[8:12] == ("FAILED", "FAILED", None, attempt[8])
                             and _is_confirmed_native_close(owner[15], owner[16])
                         ):
                             raise ValueError("terminal parent child attempt differs from its exact Tasks owner")
@@ -966,15 +986,22 @@ def read_parent_children(site: _ReadOnlySite, parent_task_id: int) -> tuple[Chil
                 status.fact_count, status.raw_receipt_sha256,
             ) != (owner[0], owner[1], owner[2], owner[8], owner[9], owner[10], owner[11]):
                 raise ValueError("parent child terminal owner differs from committed Tasks/History")
-            if parent_attempt_state in {"OBSERVED", "RAW_ONLY"}:
+            successful_receipt = parent_attempt_state in {"OBSERVED", "RAW_ONLY"}
+            drain_receipts = parent_attempt_state == "DRAIN_UNCONFIRMED" or (
+                parent_attempt_state == "FAILED" and _is_confirmed_native_close(owner[15], owner[16])
+            )
+            if successful_receipt or drain_receipts:
                 history_item = read_collection_history_task(site, owner[0])
-                if history_item is None or not any(
-                    item == {
-                        "kind": "raw_receipt", "id": history_item.receipt_file_id,
-                        "sha256": history_item.raw_receipt_sha256,
-                    }
-                    for item in refs
-                ):
+                if history_item is None:
+                    raise ValueError("parent child Raw receipt reference differs from committed History")
+                if drain_receipts:
+                    matches = _drain_receipts_match(
+                        refs, history_item.raw_receipt_sha256, history_item.raw_file_id, history_item.receipt_file_id,
+                    )
+                else:
+                    matches = {"kind": "raw_receipt", "id": history_item.receipt_file_id,
+                               "sha256": history_item.raw_receipt_sha256} in refs
+                if not matches:
                     raise ValueError("parent child Raw receipt reference differs from committed History")
     return tuple(result)
 
