@@ -20,8 +20,30 @@ from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import (
     admit_collection_task, finish_collection_task, transition_collection_task,
 )
-from netconsole.repositories.v2_persistent_fit_ap_resources import publish_fit_ap_resource_snapshot
+from netconsole.repositories.v2_persistent_fit_ap_resources import (
+    _same_resource_projection_except_host_clock, publish_fit_ap_resource_snapshot,
+)
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
+
+
+@pytest.mark.parametrize("second_token, stored_years, compatible", [
+    pytest.param("01-01 00:00:02", (2026, 2027), False, id="same-token-conflict"),
+    pytest.param("01-01 08:00:02", (2026, 2027), False, id="disjoint-reference-windows"),
+    pytest.param("01-01 08:00:02", (2027, 2026), True, id="overlapping-reference-windows"),
+    pytest.param("01-01 08:00:02", (2026, 2026), True, id="both-use-capture-year"),
+])
+def test_connection_replay_requires_one_capture_host_clock(second_token, stored_years, compatible):
+    observed = datetime(2026, 7, 2, 8, tzinfo=UTC)
+    stored, replayed = [], []
+    for apid, (token, year) in enumerate(zip(("01-01 00:00:02", second_token), stored_years, strict=True), 1):
+        row = {"apid": apid, "connection_time": token, "raw_time": token, "updated_at": observed.isoformat()}
+        stored.append(dict(row, resolved_time=f"{year}-{token}"))
+        replayed.append(dict(row, resolved_time=f"2027-{token}"))
+    assert _same_resource_projection_except_host_clock(
+        json.dumps(stored, sort_keys=True, separators=(",", ":")),
+        json.dumps(replayed, sort_keys=True, separators=(",", ":")),
+        int(observed.timestamp()) * 1_000_000_000,
+    ) is compatible
 
 
 @pytest.mark.parametrize("later, expected_update", [
