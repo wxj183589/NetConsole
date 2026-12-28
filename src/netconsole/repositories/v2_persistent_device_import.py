@@ -210,12 +210,11 @@ def _find_target(db, source, match_strategy):
 
 
 def _current_addresses(db, device_id):
-    rows = db.execute(
-        "SELECT role,address_id,address FROM management_addresses WHERE device_id=?", (device_id,),
-    ).fetchall()
-    addresses = {role: (address_id, address) for role, address_id, address in rows}
-    if len(addresses) != len(rows):
-        raise BatchScopeChanged("设备包含多个同角色管理地址，无法安全导入")
+    addresses = {role: [] for role, _ in _ADDRESS_FIELDS}
+    for role, address_id, address in db.execute(
+        "SELECT role,address_id,address FROM management_addresses WHERE device_id=? ORDER BY address_id", (device_id,),
+    ):
+        addresses[role].append((address_id, address))
     return addresses
 
 
@@ -228,7 +227,8 @@ def _prepare_row(db, line, source, org, match_strategy, write_mode, engineering_
     if target is None and write_mode == "UPDATE_ONLY":
         raise ValueError(f"未匹配到设备：{match_basis}")
     current = _current_addresses(db, target[0]) if target is not None else {}
-    current_addresses = {role: address for role, (_, address) in current.items()}
+    current_addresses = {role: rows[0][1] for role, rows in current.items() if len(rows) == 1}
+    preserved = {role: rows for role, rows in current.items() if len(rows) > 1}
     name_text = source.get("名称", "").strip()
     kind_text = source.get("类型", "").strip()
     if (target is not None and target[2] == "fit_ap") or (target is None and _KIND.get(kind_text) == "fit_ap"):
@@ -249,13 +249,18 @@ def _prepare_row(db, line, source, org, match_strategy, write_mode, engineering_
         kind = target[2] if not kind_text else _KIND.get(kind_text)
         if kind is None or kind != target[2]:
             raise ValueError("V2 设备类型是稳定身份字段，导入不能修改")
-        primary = current_addresses.get("PRIMARY") if not primary_text else (
-            None if primary_text == _CLEAR else _management_address(primary_text)
-        )
-        backup = current_addresses.get("BACKUP") if not backup_text else (
-            None if backup_text == _CLEAR else _management_address(backup_text)
-        )
-    if primary is None and backup is None:
+        addresses = {}
+        for role, label, value in (("PRIMARY", "主地址", primary_text), ("BACKUP", "备用地址", backup_text)):
+            requested = current_addresses.get(role) if not value else (
+                None if value == _CLEAR else _management_address(value)
+            )
+            if role in preserved:
+                if value and all(address != requested for _, address in preserved[role]):
+                    raise ValueError(f"设备包含多条{label}，无法确定要改写或清空的地址")
+                requested = None
+            addresses[role] = requested
+        primary, backup = addresses["PRIMARY"], addresses["BACKUP"]
+    if primary is None and backup is None and not preserved:
         raise ValueError("主地址和备用地址不能同时为空")
     for address in (primary, backup):
         if address is not None:
@@ -304,9 +309,11 @@ def _prepare_row(db, line, source, org, match_strategy, write_mode, engineering_
         "engineering_attributes": attributes,
         "engineering_fields_present": engineering_fields_present,
     }
+    if preserved:
+        plan["_preserved_addresses"] = preserved
     changes = [
-        (target[0], *current[role], role) for role, field in _ADDRESS_FIELDS
-        if role in current and plan[field] != current_addresses[role]
+        (target[0], *current[role][0], role) for role, field in _ADDRESS_FIELDS
+        if role in current_addresses and plan[field] != current_addresses[role]
     ]
     return plan, changes
 
@@ -360,23 +367,29 @@ def _preview(site, db, evidence, text, destination, match_strategy, write_mode):
             errors.append(error)
     if errors:
         return rows, errors, None, False
-    final_primary = {
-        row[0]: row[1]
-        for row in db.execute(
+    final_primary = {}
+    for device_id, address in db.execute(
             "SELECT a.device_id,a.address FROM management_addresses a JOIN devices d USING(device_id) WHERE a.role='PRIMARY' AND d.retired=0",
-        ).fetchall()
-    }
+    ):
+        final_primary.setdefault(device_id, set()).add(address)
+    assigned_primary = set()
     for row in rows:
+        if "PRIMARY" in row.get("_preserved_addresses", {}):
+            continue
         key = row["device_id"] if row["device_id"] is not None else f"line:{row['line']}"
-        if row["primary_address"] is None:
+        address = row["primary_address"]
+        if address is None:
             final_primary.pop(key, None)
         else:
-            final_primary[key] = row["primary_address"]
-    address_keys = {}
-    for key, address in final_primary.items():
-        address_keys.setdefault(address, []).append(key)
-    for address, keys in address_keys.items():
-        if len(keys) > 1:
+            if address not in final_primary.get(key, ()):
+                assigned_primary.add(address)
+            final_primary[key] = {address}
+    conflicts = dict.fromkeys(assigned_primary, 0)
+    for addresses in final_primary.values():
+        for address in addresses.intersection(assigned_primary):
+            conflicts[address] += 1
+    for address in sorted(conflicts):
+        if conflicts[address] > 1:
             errors.append({"line": 0, "message": f"变更后的主地址 {address} 与当前设备冲突"})
     if address_changes and not errors:
         try:
@@ -398,12 +411,16 @@ def _preview(site, db, evidence, text, destination, match_strategy, write_mode):
     return rows, errors, digest, bool(address_changes)
 
 
+def _public_row(row):
+    return {key: value for key, value in row.items() if key != "_preserved_addresses"}
+
+
 def preview_device_import(site, text, destination, match_strategy="SITE_PRIMARY_IP", write_mode="CREATE_ONLY"):
     with closing(site._open("static")) as db, ExitStack() as evidence:
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
         rows, errors, digest, _ = _preview(site, db, evidence, text, destination, match_strategy, write_mode)
-    return {"rows": rows, "errors": errors, "preview_digest": digest}
+    return {"rows": [_public_row(row) for row in rows], "errors": errors, "preview_digest": digest}
 
 
 def _write_engineering(db, device_id, attributes, enum_fields_present):
@@ -457,6 +474,8 @@ def _write_device(db, row):
         device_id = row["device_id"]
         db.execute("UPDATE devices SET name=? WHERE device_id=?", (row["name"], device_id))
     for role, key in _ADDRESS_FIELDS:
+        if role in row.get("_preserved_addresses", {}):
+            continue
         address = row[key]
         current = db.execute(
             "SELECT address_id,address FROM management_addresses WHERE device_id=? AND role=?", (device_id, role),
@@ -501,13 +520,16 @@ def readback_device_import(site, destination, results):
             if (device is None or device[0] != expected["name"] or device[1] != expected["kind"]
                     or device[2] != expected["org_id"] or device[3]):
                 raise BatchScopeChanged("device import readback mismatch")
-            addresses = {role: address for role, (_, address) in _current_addresses(db, identity).items()}
-            expected_addresses = {
-                role: expected[key] for role, key in _ADDRESS_FIELDS
-                if expected[key] is not None
-            }
-            if addresses != expected_addresses:
-                raise BatchScopeChanged("device import address readback mismatch")
+            addresses = _current_addresses(db, identity)
+            preserved = expected.get("_preserved_addresses", {})
+            for role, key in _ADDRESS_FIELDS:
+                if role in preserved:
+                    matches = addresses[role] == preserved[role]
+                else:
+                    literal = expected[key]
+                    matches = [value for _, value in addresses[role]] == ([] if literal is None else [literal])
+                if not matches:
+                    raise BatchScopeChanged("device import address readback mismatch")
             attributes = expected["engineering_attributes"]
             if attributes is not None:
                 try:
@@ -516,5 +538,5 @@ def readback_device_import(site, destination, results):
                     raise BatchScopeChanged("device import engineering readback mismatch") from exc
                 if any(getattr(actual, key) != attributes.get(key) for key in (*_DEFAULTS, "work_scope_reason")):
                     raise BatchScopeChanged("device import engineering readback mismatch")
-            readback.append({**expected, "device_id": encode_id(identity)})
+            readback.append({**_public_row(expected), "device_id": encode_id(identity)})
     return readback
