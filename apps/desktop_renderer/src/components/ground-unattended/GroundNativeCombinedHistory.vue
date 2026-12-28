@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue'
 import { getIntegerHistoryIndex, type HistoryCursor, type HistoryIndexItem, type HistoryKind, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
-import { getCopySyslogHistory, getEnrolledSyslogHistory, readEnrolledSyslogRaw, type CopySyslogCursor, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
+import { enrolledSyslogRawDownloadRequest, getCopySyslogHistory, getEnrolledSyslogHistory, readEnrolledSyslogRaw, type CopySyslogCursor, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
 import { readApConnectionEvents, readApConnectionRaw, type ApConnectionCursor, type ApConnectionEvent } from '../../api/v2ApConnectionEvidence'
+import { downloadBackendResource, getRuntimeConfig } from '../../platform/runtime'
 import { observationPageMarkers, historyObservationKey, syslogObservationKey } from './nativeHistoryPageNavigation'
 import HistoryV2TimeNavigator from '../charts/HistoryV2TimeNavigator.vue'
 import GroundNativeMrHistory from './GroundNativeMrHistory.vue'
@@ -25,6 +26,8 @@ const controllers = new Map<Kind, AbortController>()
 const apController = shallowRef<AbortController | null>(null)
 const rawController = shallowRef<AbortController | null>(null)
 const rawResult = shallowRef<RawResult | null>(null)
+const syslogRawSaving = ref(false)
+const syslogRawSaveNotice = ref('')
 const apRows = ref<ApConnectionEvent[]>([])
 const apNext = ref<ApConnectionCursor | null>(null)
 const apCursors = ref<(ApConnectionCursor | undefined)[]>([undefined])
@@ -57,6 +60,7 @@ function clearRaw() {
   rawController.value?.abort()
   rawController.value = null
   rawResult.value = null
+  syslogRawSaveNotice.value = ''
 }
 function clearLaneSelection(kind: Kind | 'AP_CONNECTION') {
   if (!focused.value?.startsWith(kind + ':')) return
@@ -84,13 +88,38 @@ function readApRaw(row: ApConnectionEvent) {
   const after = apCursors.value[apPage.value]
   return readRaw(apMarkerKey(row), signal => readApConnectionRaw({ ...props.target }, row, { after, signal }))
 }
-function readSyslogRaw(row: MappedSyslogFact) {
+function currentSyslogRawScope(row: MappedSyslogFact) {
   const lane = lanes.SYSLOG
   if (props.copied || lane.loading || !row.raw_evidence || !lane.logs.includes(row)) return
   const after = lane.cursors[lane.page]
   if (after && !('received_ns' in after)) return
   const { role: _role, ...scope } = props.target
-  return readRaw(syslogMarkerKey(row), signal => readEnrolledSyslogRaw({ ...scope, kind: 'SYSLOG' }, row, { after, limit: 32, signal }))
+  return { selection: { ...scope, kind: 'SYSLOG' as const }, options: { after, limit: 32 } }
+}
+function readSyslogRaw(row: MappedSyslogFact) {
+  const scope = currentSyslogRawScope(row)
+  if (scope) return readRaw(syslogMarkerKey(row), signal => readEnrolledSyslogRaw(scope.selection, row, { ...scope.options, signal }))
+}
+const nativeSyslogRawSaveAvailable = () => getRuntimeConfig().hostType === 'electron'
+async function saveSyslogRaw(row: MappedSyslogFact) {
+  if (syslogRawSaving.value || !nativeSyslogRawSaveAvailable()) return
+  const scope = currentSyslogRawScope(row)
+  const preview = rawResult.value
+  if (!scope || preview?.status !== 'loaded' || preview.key !== syslogMarkerKey(row) || focused.value !== preview.key) return
+  syslogRawSaving.value = true
+  syslogRawSaveNotice.value = ''
+  const failed = 'Syslog 原始报文保存失败，可重试。'
+  try {
+    const result = await downloadBackendResource(enrolledSyslogRawDownloadRequest(scope.selection, row, scope.options))
+    if (rawResult.value !== preview) return
+    syslogRawSaveNotice.value = result.status === 'saved' ? '已核验并保存所选 Syslog 原始报文。'
+      : result.status === 'cancelled' ? '已取消保存 Syslog 原始报文。'
+      : result.status === 'started' ? '已发起保存，尚未确认完成。' : failed
+  } catch {
+    if (rawResult.value === preview) syslogRawSaveNotice.value = failed
+  } finally {
+    syslogRawSaving.value = false
+  }
 }
 function showProbe(kind: HistoryKind, row: HistoryIndexItem) {
   const lane = lanes[kind]
@@ -223,6 +252,9 @@ function logTime(ns: string) { const n=BigInt(ns); return time(new Date(Number(n
             <template v-if="rawResult.status === 'loaded'">
               <span>已核证 {{rawResult.bytes}} 字节 · UTF-8 预览</span>
               <pre class="raw-preview" data-testid="combined-syslog-raw-preview">{{rawResult.text}}</pre>
+              <el-button v-if="nativeSyslogRawSaveAvailable()" link :disabled="syslogRawSaving" :loading="syslogRawSaving"
+                data-testid="combined-syslog-raw-save" @click="saveSyslogRaw(row)">另存原始报文</el-button>
+              <p v-if="syslogRawSaveNotice" role="status" data-testid="combined-syslog-raw-save-status">{{syslogRawSaveNotice}}</p>
             </template>
             <span v-else role="alert" data-testid="combined-syslog-raw-error">未能核证所选 Syslog 原始报文。</span>
           </template>
