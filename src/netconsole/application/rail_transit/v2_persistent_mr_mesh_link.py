@@ -112,11 +112,11 @@ def canonical_mr_mesh_receipt(slot: ApprovedMrMeshRawSlot, payload: bytes, recei
 
 
 @contextmanager
-def _held_verified_mr_observations(approval, *, publish, allow_raw_only=False):
+def _held_verified_mr_raw(approval, *, publish, allow_raw_only):
     if runtime_mode() is not RuntimeMode.DESKTOP or type(approval) is not ApprovedMrMeshProjection:
         raise PermissionError("MR Mesh-Link requires an independently approved exact Desktop Raw receipt")
     slot = approval.slot
-    domain_name, _, _, parse = mr_command_contract(slot.operation, slot.radio)
+    domain_name, _, _, _ = mr_command_contract(slot.operation, slot.radio)
     enrollment = slot.reservation.enrollment
     with (
         _reserve_persistent_v2_collector(slot.reservation, approved_static_file_id=slot.static_file_id,
@@ -160,6 +160,16 @@ def _held_verified_mr_observations(approval, *, publish, allow_raw_only=False):
         with site.transaction_guard():
             _no_live_journals(history)
             _rollback_header(next(root.api.snapshot_chunks(handle, root.api.snapshot_length(handle, 1 << 50)), b""))
+        yield site, payload, received, task_state
+
+
+@contextmanager
+def _held_verified_mr_observations(approval, *, publish, allow_raw_only=False):
+    with _held_verified_mr_raw(approval, publish=publish, allow_raw_only=allow_raw_only) as (
+        site, payload, received, task_state,
+    ):
+        slot = approval.slot
+        _, _, _, parse = mr_command_contract(slot.operation, slot.radio)
         # Only complete one-command table observations are accepted. The
         # captured command has no device clock field; no calendar or time zone
         # is inferred from received_ns and the parser never produces radio=1.
@@ -239,7 +249,7 @@ def read_mr_mesh(approval: ApprovedMrMeshProjection):
 
 def retry_closed_mr_mesh_index(approval: ApprovedMrMeshProjection, *, operation: str, error_code: str) -> None:
     """Reverify the original command and seal its pending Raw index only."""
-    with _held_verified_mr_observations(approval, publish=True, allow_raw_only=True) as (site, _rows, _state):
+    with _held_verified_mr_raw(approval, publish=True, allow_raw_only=True) as (site, _, _, _):
         slot = approval.slot
         admission = bind_existing_collection_task(
             site, task_id=slot.task_id, session_id=slot.session_id, operation=operation,
