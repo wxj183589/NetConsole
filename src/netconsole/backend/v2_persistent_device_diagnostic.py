@@ -57,7 +57,7 @@ def install_persistent_device_diagnostic_routes(app, site, launch_id, *, owner, 
         return {
             "site_id": site_id, "launch_id": launch_id, "device_id": device_id, "address_id": address_id,
             "task_id": result["task_id"], "session_id": result["session_id"],
-            "status": result["outcome"].lower(), "count": None,
+            "status": result["outcome"].lower(), "count": result["fact_count"],
             "raw_receipt_sha256": result["raw_receipt_sha256"],
         }
 
