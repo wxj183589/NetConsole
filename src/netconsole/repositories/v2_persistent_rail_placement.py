@@ -100,6 +100,9 @@ def replace_rail_placement(
             (device_id, expected_segment_id),
         ).fetchone() is None:
             raise ValueError("expected AP interval association changed")
+        # History resolves retired APs through their retained segment association.
+        if site._require_current_device(db, device_id) != "fit_ap":
+            raise ValueError("placement requires an active FIT-AP")
         if site._require_current_device(db, replacement_device_id) != "fit_ap":
             raise ValueError("placement requires an active FIT-AP")
         endpoints = db.execute("""SELECT s.from_org_id,s.to_org_id FROM rail_segments s
@@ -127,6 +130,13 @@ def remove_rail_placement(site, device_id: int, segment_id: int) -> bool:
     device_id, segment_id = require_id(device_id), require_id(segment_id)
     with closing(site._open("static", writable=True)) as db, db:
         db.execute("BEGIN IMMEDIATE")
+        if db.execute(
+            "SELECT 1 FROM fit_ap_segments WHERE fit_ap_id=? AND segment_id=?",
+            (device_id, segment_id),
+        ).fetchone() is None:
+            return False
+        if site._require_current_device(db, device_id) != "fit_ap":
+            raise ValueError("placement requires an active FIT-AP")
         cursor = db.execute(
             "DELETE FROM fit_ap_segments WHERE fit_ap_id=? AND segment_id=?",
             (device_id, segment_id),

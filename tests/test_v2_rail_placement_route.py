@@ -1,5 +1,9 @@
 """The mature engineering operation uses the ordinary native Static writer."""
+from contextlib import closing
+
+import pytest
 from fastapi.testclient import TestClient
+
 from netconsole.backend import v2_persistent_catalog as catalog
 from test_v2_runtime_metadata_write import admitted  # noqa: F401,F811
 
@@ -121,6 +125,70 @@ def test_rail_placement_replace_and_remove_exact_references(admitted):
         assert current["placements"]==[]
         assert [row["device_id"] for row in current["aps"]]==[ap,other_ap]
         assert [row["segment_id"] for row in current["segments"]]==[segment,other_segment]
+
+
+@pytest.mark.parametrize("operation", ["replace", "remove"])
+def test_stale_rail_placement_edit_preserves_retired_ap_history_scope(admitted, operation):
+    owner = admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as session:
+        start = session.mutate(lambda site: site.register_organization("A", "station", admitted.line))
+        end = session.mutate(lambda site: site.register_organization("B", "station", admitted.line))
+        ap = session.mutate(lambda site: site.save_device(
+            "AP1", kind="fit_ap", org_id=start, primary_address="192.0.2.31", backup_address="192.0.2.32"))
+        other_ap = session.mutate(lambda site: site.save_device(
+            "AP2", kind="fit_ap", org_id=end, primary_address="192.0.2.33"))
+        segment = session.mutate(lambda site: site.register_rail_segment(start, end, "UP"))
+
+    with closing(admitted.site._open("history", writable=True)) as db, db:
+        db.execute("INSERT INTO device_events(device_id,session_id,observed_at_ns,event_kind) VALUES (?,1,123,?)",
+                   (ap, "kept"))
+    raw = admitted.site.directory / "raw" / "retired-ap.bin"
+    raw.write_bytes(b"isolated retired AP evidence")
+    nonstatic = {file: file.read_bytes() for file in admitted.site.directory.glob("*.sqlite3")
+                 if file.name != "static.sqlite3"}
+
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    placement = "/api/v2/integer/catalog/rail-placement"
+    devices = "/api/v2/integer/history-index/location-devices"
+    addresses = "/api/v2/integer/history-index/location-addresses"
+    location = scope | {"kind": "SEGMENT", "location_id": str(segment)}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        request_pair = {"device_id": str(ap), "segment_id": str(segment)}
+        created = client.put(placement, params=scope, headers=headers, json=request_pair)
+        assert created.status_code == 200, created.text
+        assert created.json()["placements"] == [{"device_id": ap, "segment_id": segment}]
+        retired = client.delete(f"/api/v2/integer/catalog/devices/{ap}", params={"site_id": "8"}, headers=headers)
+        assert retired.status_code == 200 and retired.json()["retired"], retired.text
+        assert client.get(placement, params=scope, headers=headers).json()["placements"] == []
+        previous_devices = client.get(devices, params=location, headers=headers).json()["items"]
+        previous_addresses = client.get(addresses, params=location, headers=headers).json()["items"]
+        assert [(row["device_id"], row["retired"]) for row in previous_devices] == [(ap, True)]
+        assert [(row["device_id"], row["role"], row["address"], row["retired"]) for row in previous_addresses] == [
+            (ap, "PRIMARY", "192.0.2.31", True), (ap, "BACKUP", "192.0.2.32", True),
+        ]
+        if operation == "replace":
+            changed = client.patch(placement, params=scope, headers=headers, json={
+                "device_id": str(ap), "expected_segment_id": str(segment),
+                "replacement_device_id": str(other_ap), "replacement_segment_id": str(segment),
+            })
+        else:
+            changed = client.delete(placement, params=scope | request_pair, headers=headers)
+
+    restarted = admitted.admission()
+    with catalog.open_v2_persistent_catalog(
+        restarted.enrollment, session_token="a" * 32, launch_id=restarted.launch_id,
+        runtime_admission=restarted, live_static_enrollment=restarted.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        current_devices = client.get(devices, params=location, headers=headers).json()["items"]
+        current_addresses = client.get(addresses, params=location, headers=headers).json()["items"]
+        assert (changed.status_code, current_devices, current_addresses) == (409, previous_devices, previous_addresses)
+        assert client.get(placement, params=scope, headers=headers).json()["placements"] == []
+    assert all(file.read_bytes() == before for file, before in nonstatic.items())
+    assert raw.read_bytes() == b"isolated retired AP evidence"
 
 
 def test_rail_segment_direction_update_preserves_identity_and_rejects_stale_or_duplicate(admitted):
