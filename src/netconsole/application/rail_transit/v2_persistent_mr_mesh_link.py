@@ -239,7 +239,7 @@ def read_mr_mesh(approval: ApprovedMrMeshProjection):
 
 def retry_closed_mr_mesh_index(approval: ApprovedMrMeshProjection, *, operation: str, error_code: str) -> None:
     """Reverify the original command and seal its pending Raw index only."""
-    with _held_verified_mr_observations(approval, publish=True, allow_raw_only=True) as (site, rows, _state):
+    with _held_verified_mr_observations(approval, publish=True, allow_raw_only=True) as (site, _rows, _state):
         slot = approval.slot
         admission = bind_existing_collection_task(
             site, task_id=slot.task_id, session_id=slot.session_id, operation=operation,
@@ -247,7 +247,7 @@ def retry_closed_mr_mesh_index(approval: ApprovedMrMeshProjection, *, operation:
             device_id=slot.target.device_id, address_id=slot.target.address_id, role=slot.target.role,
         )
         index_closed_mr_mesh_raw_only(
-            site, admission, sequence=slot.sequence, observed_at_ns=rows[0][7],
+            site, admission, sequence=slot.sequence, observed_at_ns=require_id(approval.received_ns),
             raw_receipt_sha256=approval.receipt_sha256, raw_file_id=slot.raw_file_id,
             receipt_file_id=slot.receipt_file_id, error_code=error_code,
         )
