@@ -3,12 +3,16 @@
 import asyncio
 import re
 import zlib
-from threading import Lock, Timer
+from collections.abc import Callable
+from dataclasses import dataclass
+from threading import Event, Lock, Timer
 from time import monotonic
+from typing import BinaryIO
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
+from starlette.responses import StreamingResponse
 
 from netconsole.application.rail_transit.v2_local_mesh_log import (
     MAX_MESH_LOG_BYTES,
@@ -21,6 +25,29 @@ _HEADERS = {"Cache-Control": "no-store"}
 _SHA256 = re.compile(r"[a-f0-9]{64}")
 _BLOCK = 64 * 1024
 _REPORT_TTL_SECONDS = 300
+_ANALYSIS_TIMEOUT_SECONDS = 120
+
+
+@dataclass(frozen=True)
+class _MeshReport:
+    report_id: str
+    payload: BinaryIO
+    digest: str
+    size: int
+    format: str
+    expires_at: float
+
+
+class _ReportDownload(StreamingResponse):
+    def __init__(self, *args, release: Callable[[], None], **kwargs):
+        super().__init__(*args, **kwargs)
+        self._release = release
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._release()
 
 
 def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str) -> None:
@@ -77,32 +104,38 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str) -> Non
         finally:
             active.release()
 
-    reports: dict[str, tuple[bytes, str, float]] = {}
+    report: _MeshReport | None = None
+    downloading: _MeshReport | None = None
     report_lock = Lock()
     report_timer: Timer | None = None
+    report_epoch = 0
+
+    def retire_report_locked() -> None:
+        nonlocal report, report_timer
+        if report_timer is not None:
+            report_timer.cancel()
+            report_timer = None
+        if report is not None and report is not downloading:
+            report.payload.close()
+        report = None
 
     def clear_reports() -> None:
-        nonlocal report_timer
+        nonlocal report_epoch
         with report_lock:
-            if report_timer is not None:
-                report_timer.cancel()
-                report_timer = None
-            reports.clear()
+            report_epoch += 1
+            retire_report_locked()
 
-    def expire_report(report_id: str, expires_at: float) -> None:
-        nonlocal report_timer
+    def expire_report(candidate: _MeshReport) -> None:
         with report_lock:
-            report = reports.get(report_id)
-            if report is not None and report[2] == expires_at and monotonic() >= expires_at:
-                reports.clear()
-                report_timer = None
+            if report is candidate:
+                retire_report_locked()
 
     app.state.clear_local_mesh_reports = clear_reports
 
     @app.post(LOCAL_MESH_INSPECT_PATH + "/analyze")
     async def analyze(request: Request, response: Response, site_id: str, requested_launch_id: str,
                       format: str, source_name: str, expected_sha256: str | None = None):
-        nonlocal report_timer
+        nonlocal report, report_timer
         response.headers.update(_HEADERS)
         if getattr(request.state, "desktop_session_authenticated", False) is not True:
             raise HTTPException(401, "desktop session required", headers=_HEADERS)
@@ -125,35 +158,48 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str) -> Non
             raise HTTPException(503, "persistent V2 lease ended", headers=_HEADERS)
         if not active.acquire(blocking=False):
             raise HTTPException(409, "another MESH inspection is running", headers=_HEADERS)
+        worker = None
+        payload = None
+        interrupted = Event()
         try:
+            with report_lock:
+                epoch = report_epoch
             scanner = LocalMeshLogInspection(compressed=format == "gzip", retain_content=True)
+            deadline = monotonic() + _ANALYSIS_TIMEOUT_SECONDS
 
             def check_active() -> None:
                 if not site.active():
                     raise HTTPException(503, "persistent V2 lease ended", headers=_HEADERS)
+                if interrupted.is_set() or monotonic() >= deadline:
+                    raise TimeoutError
 
-            async with asyncio.timeout(120):
+            async with asyncio.timeout(_ANALYSIS_TIMEOUT_SECONDS):
                 async for chunk in request.stream():
-                    check_active()
-                    await run_in_threadpool(scanner.feed, chunk)
+                    for start in range(0, len(chunk), _BLOCK):
+                        check_active()
+                        await run_in_threadpool(scanner.feed, chunk[start:start + _BLOCK])
                 if length is not None and scanner.raw_size != int(length):
                     raise ValueError("incomplete MESH file upload")
-                result, payload = await run_in_threadpool(
+                worker = asyncio.create_task(run_in_threadpool(
                     scanner.analyze_report, expected_sha256=expected_sha256, source_name=source_name,
                     check_active=check_active,
-                )
-            check_active()
-            expires_at = monotonic() + _REPORT_TTL_SECONDS
+                ))
+                result, payload = await asyncio.shield(worker)
+                worker = None
             with report_lock:
-                if report_timer is not None:
-                    report_timer.cancel()
-                reports.clear()
-                reports[result["report_id"]] = (payload, result["report_sha256"], expires_at)
-                report_timer = Timer(
-                    _REPORT_TTL_SECONDS, expire_report, args=(result["report_id"], expires_at),
+                check_active()
+                if epoch != report_epoch:
+                    raise HTTPException(503, "MESH report scope ended", headers=_HEADERS)
+                retire_report_locked()
+                candidate = _MeshReport(
+                    result["report_id"], payload, result["report_sha256"], result["report_size"],
+                    result["report_format"], monotonic() + _REPORT_TTL_SECONDS,
                 )
+                report_timer = Timer(_REPORT_TTL_SECONDS, expire_report, args=(candidate,))
                 report_timer.daemon = True
                 report_timer.start()
+                report = candidate
+                payload = None
             return result
         except (ClientDisconnect, TimeoutError):
             raise HTTPException(408, "MESH analysis interrupted", headers=_HEADERS) from None
@@ -163,32 +209,73 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str) -> Non
             raise HTTPException(422, "invalid gzip MESH log", headers=_HEADERS) from None
         except ValueError as exc:
             raise HTTPException(422, str(exc), headers=_HEADERS) from None
+        except OSError:
+            raise HTTPException(503, "MESH analysis report staging unavailable", headers=_HEADERS) from None
         finally:
-            active.release()
+            if worker is None:
+                try:
+                    if payload is not None:
+                        payload.close()
+                finally:
+                    active.release()
+            else:
+                interrupted.set()
+
+                def discard_interrupted_report(finished: asyncio.Task) -> None:
+                    try:
+                        if not finished.cancelled() and finished.exception() is None:
+                            finished.result()[1].close()
+                    finally:
+                        active.release()
+
+                worker.add_done_callback(discard_interrupted_report)
 
     @app.get(LOCAL_MESH_INSPECT_PATH + "/reports/{report_id}")
     def download_report(request: Request, report_id: str, site_id: str, requested_launch_id: str):
-        nonlocal report_timer
+        nonlocal downloading
         if getattr(request.state, "desktop_session_authenticated", False) is not True:
             raise HTTPException(401, "desktop session required", headers=_HEADERS)
         if (site_id, requested_launch_id) != (str(site.site_id), launch_id):
             raise HTTPException(409, "MESH report scope changed", headers=_HEADERS)
         if not re.fullmatch(r"[a-f0-9]{32}", report_id):
             raise HTTPException(404, "MESH report is unavailable", headers=_HEADERS)
+        keys = [key for key, _ in request.query_params.multi_items()]
+        if sorted(keys) != ["requested_launch_id", "site_id"]:
+            raise HTTPException(400, "invalid MESH report scope", headers=_HEADERS)
         if not site.active():
             clear_reports()
             raise HTTPException(404, "MESH report is unavailable", headers=_HEADERS)
         with report_lock:
-            report = reports.get(report_id)
-            if report is not None and report[2] < monotonic():
-                reports.pop(report_id, None)
-                if report_timer is not None:
-                    report_timer.cancel()
-                    report_timer = None
-                report = None
-            if report is None:
+            if report is not None and report.expires_at <= monotonic():
+                retire_report_locked()
+            candidate = report
+            if candidate is None or candidate.report_id != report_id:
                 raise HTTPException(404, "MESH report is unavailable", headers=_HEADERS)
-        payload, digest, _expires_at = report
-        return Response(payload, media_type="application/json", headers={
-            **_HEADERS, "Content-Length": str(len(payload)), "X-Content-SHA256": digest,
-        })
+            if downloading is not None:
+                raise HTTPException(409, "another MESH report download is running", headers=_HEADERS)
+            candidate.payload.seek(0)
+            downloading = candidate
+        released = False
+
+        def release_download() -> None:
+            nonlocal downloading, released
+            with report_lock:
+                released = True
+                downloading = None
+                if report is not candidate:
+                    candidate.payload.close()
+
+        def chunks():
+            while site.active():
+                with report_lock:
+                    if released:
+                        return
+                    chunk = candidate.payload.read(_BLOCK)
+                if not chunk:
+                    return
+                yield chunk
+
+        return _ReportDownload(
+            chunks(), release=release_download, media_type="application/" + candidate.format,
+            headers={**_HEADERS, "Content-Length": str(candidate.size), "X-Content-SHA256": candidate.digest},
+        )

@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { analyzeLocalMeshLog, inspectLocalMeshLog, type LocalMeshAnalysisResult, type LocalMeshInspection } from '../../api/v2LocalMeshLog'
-import { prepareLocalSaveDestination } from '../../composables/useUserSelectedExport'
 import { downloadBackendResource } from '../../platform/runtime'
 import { t } from '../../i18n/runtime'
 import { getRuntimeConfig } from '../../platform/runtime'
@@ -14,6 +13,7 @@ const error = ref('')
 const busy = ref(false)
 const searchEnd = shallowRef<LocalMeshInspection['scan']>()
 const analysis = shallowRef<LocalMeshAnalysisResult>()
+const saving = ref(false)
 let request: AbortController | undefined
 
 const scope = computed(readScope)
@@ -101,21 +101,25 @@ async function analyze() {
 async function saveAnalysis() {
   const binding = scope.value
   const value = analysis.value
-  if (!binding || !value || readScope() !== binding) return
+  if (!binding || !value || saving.value || readScope() !== binding) return
   const current = () => readScope() === binding && analysis.value === value
-  const destination = await prepareLocalSaveDestination({
-    suggestedName: 'mesh-analysis-' + value.report_id + '.json', extensions: ['json'],
-    filters: [{ name: 'JSON 文件', extensions: ['json'] }], addActiveSitePrefix: true,
-  })
-  if (!destination || !current()) return
-  const saved = await downloadBackendResource({
-    apiPath: '/api/v2/integer/local-mesh-log/inspect/reports/' + value.report_id,
-    query: { site_id: binding.siteId, requested_launch_id: binding.launchId },
-    suggestedName: destination.fileName,
-    ...(destination.mode === 'electron' ? { destinationPath: destination.path } : {}),
-    expectedSizeBytes: value.report_size, expectedSha256: value.report_sha256,
-  })
-  if (saved.status === 'failed' && current()) error.value = saved.error || '报告保存失败。'
+  const extension = value.report_format
+  saving.value = true
+  error.value = ''
+  try {
+    const saved = await downloadBackendResource({
+      apiPath: '/api/v2/integer/local-mesh-log/inspect/reports/' + value.report_id,
+      query: { site_id: binding.siteId, requested_launch_id: binding.launchId },
+      suggestedName: 'mesh-analysis-' + value.report_id + '.' + extension,
+      filters: [{ name: extension === 'zip' ? 'ZIP 压缩包' : 'JSON 文件', extensions: [extension] }],
+      expectedSizeBytes: value.report_size, expectedSha256: value.report_sha256,
+    })
+    if (saved.status === 'failed' && current()) error.value = saved.error || '报告保存失败。'
+  } catch (cause) {
+    if (current()) error.value = cause instanceof Error ? cause.message : '报告保存失败。'
+  } finally {
+    saving.value = false
+  }
 }
 
 function scanSummary(scan: LocalMeshInspection['scan']) {
@@ -171,7 +175,7 @@ onBeforeUnmount(resetInspection)
       <p>记录 {{ analysis.record_count }} · 事件 {{ analysis.event_count }} · 解析问题 {{ analysis.issue_count }}</p>
       <p>原始 SHA-256 {{ analysis.source.raw_sha256 }}</p>
       <pre>{{ JSON.stringify(analysis.summary, null, 2) }}</pre>
-      <button type="button" @click="saveAnalysis">保存 JSON 报告</button>
+      <button type="button" :disabled="saving" @click="saveAnalysis">保存 {{ analysis.report_format.toUpperCase() }} 报告</button>
     </section>
     <template v-if="result">
       <details>
