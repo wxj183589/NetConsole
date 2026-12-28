@@ -1719,6 +1719,143 @@ def test_ac_parent_child_cold_read_rejects_tasks_history_terminal_mismatch(ordin
         coordinator.read_parent_child(admission.task_id, admission.session_id)
 
 
+@pytest.mark.parametrize("case", ["unprovisioned", "stopped-empty", "guard", "rollback", "missing-close",
+                                  "claimed", "running", "raw", "partial-raw", "history", "fact", "activation"])
+def test_resident_ac_cold_start_settles_only_proven_pre_dispatch(monkeypatch, tmp_path, enrolled, case):
+    from test_v2_product_native_launch import launch_record, stage
+    from test_v2_product_runtime_heartbeat import runtime_site_fixture, seed_runtime_heartbeat_catalog
+
+    from netconsole.backend import v2_product_native_launch as native
+    from netconsole.backend import v2_product_runtime_resident_plan as resident
+    from netconsole.core.v2_unattended_plan_contract import AC_PLAN_FIELD
+    from netconsole.repositories import v2_ac_resource_resident_origins as origins
+    from netconsole.storage import v2_host_operator_approval as grants
+
+    monkeypatch.setattr("test_v2_product_runtime_heartbeat.seed_runtime_heartbeat_catalog",
+                        lambda directory: seed_runtime_heartbeat_catalog(directory, first_kind="ac"))
+    runtime, leaf, control, _, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled, writable_receipt=True)
+    for module in (resident, grants):
+        monkeypatch.setattr(module, "_protected_profile", protected)
+    for module in (native, resident, admission_module):
+        monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    event_pin, event_create = resident._pin_raw_object, resident._create_file
+
+    def pin_event(control, path, held, **kwargs):
+        handle, _ = event_pin(control, path, held, **kwargs)
+        return handle, f"{path.stat().st_ino:032x}"
+
+    def create_event(control, path, held, forbidden):
+        handle, _ = event_create(control, path, held, forbidden)
+        return handle, f"{path.stat().st_ino:032x}"
+
+    monkeypatch.setattr(resident, "_pin_raw_object", pin_event)
+    monkeypatch.setattr(resident, "_create_file", create_event)
+
+    runtime.register_local_source(11, 22)
+    receipt = runtime.static_receipt
+    ticket, _ = stage(control, launch_record(receipt) | {"launch_id": runtime.launch_id})
+    assert native.consume_product_native_launch(runtime._selection, receipt) == runtime.launch_id
+    target = {"device_id": 11, "address_id": 22, "role": "BACKUP", "address": "127.0.0.1"}
+    with runtime.hold_site() as (site, _, __), runtime.hold_local_source(site) as source:
+        scope = {"source_id": source.source_id, "generation_id": source.generation_id}
+    plan = {"site_id": runtime.enrollment.site_id, "syslog_enabled": False, "period_seconds": 3600,
+            "quick_ping": [], "heartbeat": [], "mr_mesh_link": [], AC_PLAN_FIELD: [target]}
+    binding = {"plan": plan, "syslog_revision": None, **scope}
+    pending = runtime.append_resident_plan_event("START_PENDING", **binding)
+    active = runtime.append_resident_plan_event("ACTIVE", prior=pending, **binding)
+    capture = SimpleNamespace(ac_id=11, address_id=22, role="BACKUP", approved_address="127.0.0.1", **scope)
+    with runtime.hold_site() as (site, root, held):
+        admitted = origins.admit_resident_ac_resource(
+            site, capture=capture, launch_id=runtime.launch_id, activation=active, batch_id="d" * 32,
+        )
+        if case in {"claimed", "running"}:
+            collection_tasks.transition_collection_task(site, admitted, expected="ADMITTED", state="DISPATCH_CLAIMED")
+        if case == "running":
+            collection_tasks.transition_collection_task(site, admitted, expected="DISPATCH_CLAIMED", state="RUNNING")
+        if case in {"stopped-empty", "raw", "partial-raw"}:
+            admission_module.provision_finite_raw(
+                root, site, held, operation_directory="ac_fit_ap_resources", session_id=admitted.session_id,
+            )
+        before = collection_tasks.read_collection_task(site, admitted.task_id)
+    raw_dir = leaf / "raw" / "ac_fit_ap_resources" / f"session-{admitted.session_id}"
+    if case == "raw":
+        (raw_dir / "1.raw").write_bytes(b"unconfirmed acquisition evidence")
+    if case == "partial-raw":
+        (raw_dir / "1.receipt").unlink()
+    if case == "activation":
+        with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db, db:
+            db.execute("UPDATE ac_resource_resident_origins SET activation_sha256=?", ("e" * 64,))
+    identity = (admitted.task_id, admitted.session_id, site.site_id, admitted.operation,
+                admitted.source_id, admitted.generation_id, admitted.device_id, admitted.address_id, admitted.role)
+    with closing(sqlite3.connect(leaf / "history.sqlite3")) as db, db:
+        if case == "history":
+            db.execute("INSERT INTO collection_history_index VALUES (?,?,?,?,?,?,?,?,?,1,'FAILED',NULL,NULL,NULL,NULL,NULL)",
+                       identity)
+        if case == "fact":
+            db.execute("INSERT INTO fit_ap_resource_facts VALUES (1,?,?,?,?,?,?,?,1,?,'[]')",
+                       (admitted.task_id, admitted.session_id, site.site_id, admitted.device_id, admitted.address_id,
+                        admitted.source_id, admitted.generation_id, "f" * 64))
+
+    prior = runtime.append_resident_plan_event("STOP_REQUESTED", prior=active, **binding) if case == "stopped-empty" else active
+    assert runtime.collector_guard_drained
+    if case == "guard":
+        successor = admission_module.ProductRuntimeAdmission(runtime._selection, receipt, "b" * 32)
+    if case != "missing-close":
+        native.persist_product_native_launch_closed(runtime._selection, receipt, runtime.launch_id)
+    ticket.rename(control / f"product-native-launch-{runtime.launch_id}-retired.json")
+
+    history_path = leaf / "history.sqlite3"
+    raw_path = leaf / "raw"
+    history_before = history_path.read_bytes()
+    raw_before = {path: path.read_bytes() for path in raw_path.rglob("*") if path.is_file()}
+    if case == "guard":
+        with runtime.hold_site(exclusive=True) as (site, _, __):
+            assert recover_prior_ac_resource_tasks(successor) == (0, 1)
+            assert collection_tasks.read_collection_task(site, admitted.task_id) == before
+            assert collection_tasks.read_collection_history_task(site, admitted.task_id) is None
+    if case == "rollback":
+        finish = origins._commit_collection_finish
+
+        def interrupted_finish(*args, **kwargs):
+            finish(*args, **kwargs)
+            raise sqlite3.OperationalError("fixture interruption before commit")
+
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(origins, "_commit_collection_finish", interrupted_finish)
+            first_attempt = admission_module.ProductRuntimeAdmission(runtime._selection, receipt, "c" * 32)
+            with first_attempt.hold_site() as (site, _, __):
+                assert collection_tasks.read_collection_task(site, admitted.task_id) == before
+                assert collection_tasks.read_collection_history_task(site, admitted.task_id) is None
+    successor = admission_module.ProductRuntimeAdmission(runtime._selection, receipt, "b" * 32)
+    assert successor.read_resident_plan_intent() == prior
+    with successor.hold_site() as (site, _, __):
+        task = collection_tasks.read_collection_task(site, admitted.task_id)
+        terminal = collection_tasks.read_collection_history_task(site, admitted.task_id)
+    assert {path: path.read_bytes() for path in raw_path.rglob("*") if path.is_file()} == raw_before
+    if case not in {"unprovisioned", "stopped-empty", "guard", "rollback"}:
+        assert task == before and history_path.read_bytes() == history_before
+        with pytest.raises(PermissionError):
+            successor.append_resident_plan_event("RECOVERY_CLAIM", prior=prior, **binding)
+        return
+
+    assert (task.task_id, task.session_id, task.state, task.outcome) == (*identity[:2], "CANCELLED", "CANCELLED")
+    assert (terminal.task_id, terminal.session_id, terminal.site_id, terminal.operation, terminal.source_id,
+            terminal.generation_id, terminal.device_id, terminal.address_id, terminal.role) == identity
+    assert (terminal.observed_at_ns, terminal.outcome, terminal.fact_count, terminal.raw_locator) == (
+        task.completed_at_ns, "CANCELLED", None, None,
+    )
+    assert recover_prior_ac_resource_tasks(successor) == (0, 0)
+    with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db:
+        assert db.execute("SELECT session_id FROM sessions WHERE task_id=?", (admitted.task_id,)).fetchall() == [(admitted.session_id,)]
+        assert db.execute("SELECT error_code FROM collection_admissions WHERE task_id=?", (admitted.task_id,)).fetchone() == (
+            "OWNER_EXITED_BEFORE_DISPATCH",)
+    with closing(sqlite3.connect(history_path)) as db:
+        assert db.execute("SELECT count(*) FROM collection_history_index").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM fit_ap_resource_facts").fetchone() == (0,)
+    transition = "REVOKED" if case == "stopped-empty" else "RECOVERY_CLAIM"
+    assert successor.append_resident_plan_event(transition, prior=prior, **binding).action == transition
+
+
 def test_saved_ground_ac_resumes_only_after_exact_native_close_and_terminals(monkeypatch, tmp_path, enrolled):
     from test_v2_product_heartbeat_approval import _wait
     from test_v2_product_native_launch import launch_record, stage
