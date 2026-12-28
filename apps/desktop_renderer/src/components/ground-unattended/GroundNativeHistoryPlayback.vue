@@ -291,7 +291,7 @@ const exportSelection = computed(() => {
   if (!requested || (requested.kind === 'QUICK_PING' && !enrolledHistory.value) || unassociatedMode.value || syslogFilterActive.value || syslogIdentityFilterActive.value) return undefined
   return requested.kind === 'SYSLOG'
     ? { ...requested, operation: 'SYSLOG' as const, deviceId: undefined, addressId: undefined }
-    : { ...requested, role: enrolledHistory.value ? requested.role : undefined, operation: requested.kind }
+    : { ...requested, role: enrolledHistory.value || stoppedCopy.value ? requested.role : undefined, operation: requested.kind }
 })
 const selectedSyslogExport = computed(() => {
   const requested=selection.value

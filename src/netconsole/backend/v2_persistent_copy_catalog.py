@@ -132,7 +132,7 @@ def open_v2_stopped_copy_catalog(
         def unattended_history_export(
             request: Request, response: Response, site_id: str, requested_launch_id: str,
             operation: str, from_at: str, before_at: str, device_id: str | None = None,
-            address_id: str | None = None, collection_id: str | None = None, format: str = "json",
+            address_id: str | None = None, collection_id: str | None = None, role: str | None = None, format: str = "json",
         ) -> Response:
             scope(site_id, response)
             if requested_launch_id != launch_id:
@@ -140,7 +140,7 @@ def open_v2_stopped_copy_catalog(
             keys = [key for key, _ in request.query_params.multi_items()]
             if len(keys) != len(set(keys)) or set(keys) - {
                 "site_id", "requested_launch_id", "operation", "from_at", "before_at",
-                "device_id", "address_id", "collection_id", "format",
+                "device_id", "address_id", "collection_id", "role", "format",
             }:
                 raise HTTPException(400, "invalid V2 unattended export query", headers=_NO_STORE)
             if format != "json":
@@ -149,7 +149,7 @@ def open_v2_stopped_copy_catalog(
                 payload = build_v2_unattended_history_export(
                     site, operation=operation, from_at=from_at, before_at=before_at,
                     device_id=_optional_id(device_id), address_id=_optional_id(address_id),
-                    collection_id=_optional_id(collection_id),
+                    collection_id=_optional_id(collection_id), role=role,
                     read_history=read_collection_history, read_task=read_collection_task,
                     read_raw=read_collection_raw_evidence,
                 )

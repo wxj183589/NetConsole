@@ -41,9 +41,9 @@ def site(tmp_path):
 
 
 def _seed(site, operation, *, publish=True, device_id=17, address_id=13, target_ip="192.0.2.1", syslog_span_ns=1,
-          heartbeat_run_id=111):
+          heartbeat_run_id=111, heartbeat_role="PRIMARY"):
     if operation == "HEARTBEAT":
-        scope = (heartbeat_run_id, 222, site.site_id, 3, 4, device_id, address_id, "PRIMARY", target_ip)
+        scope = (heartbeat_run_id, 222, site.site_id, 3, 4, device_id, address_id, heartbeat_role, target_ip)
         slot = SimpleNamespace(scope=lambda: scope, target=scope[-1])
         payload = json.dumps({"resp": {"host": target_ip, "seq": 9, "rtt": 2.5}}, separators=(",", ":")).encode()
         stamp = "2027-01-15T08:00:00.000+08:00"
@@ -53,7 +53,7 @@ def _seed(site, operation, *, publish=True, device_id=17, address_id=13, target_
         if publish:
             publish_native_heartbeat_fact(site, site.directory / "history.sqlite3", scope[:2], row)
         count = 1
-        target = dict(source_id=3, generation_id=4, device_id=device_id, address_id=address_id, role="PRIMARY")
+        target = dict(source_id=3, generation_id=4, device_id=device_id, address_id=address_id, role=heartbeat_role)
     else:
         scope = IntegerSyslogRawAdmission(site.site_id, 111, 222, 333)
         # 64 long IPv6 observations produce a valid native receipt large enough
