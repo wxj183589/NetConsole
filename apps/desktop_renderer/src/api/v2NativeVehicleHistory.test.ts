@@ -62,3 +62,22 @@ it('rejects a response for another assignment or a contradictory ambiguity', asy
     items: [], has_more: false, next_cursor: null })
   await expect(getNativeVehicleHistory(context)).rejects.toThrow('Native vehicle History response identity')
 })
+
+const probe = { kind: 'QUICK_PING', task_id: 51, session_id: 61, sequence: 0, capture_launch_id: 'c'.repeat(32),
+  outcome: 'REPLY', rtt_ms: 3, origin: 'NATIVE_CAPTURE', receipt_sha256: 'b'.repeat(64) }
+const probeRaw = { kind: 'QUICK_PING', task_id: 51, collection_id: 61, sequence: 0,
+  capture_launch_id: probe.capture_launch_id, receipt_sha256: probe.receipt_sha256 }
+
+it.each([{}, { task_id: 52 }, { collection_id: 62 }, { sequence: 1 }, { capture_launch_id: undefined }])(
+  'validates the exact Quick Ping Fact and Raw reference binding with %j', async override => {
+    const row = { received_at: context.receivedFrom, received_utc: context.receivedFrom, source_id: 31, generation_id: 41,
+      device_id: 21, address_id: 23, role: 'PRIMARY',
+      vehicle_location: { status: 'MATCHED', vehicle_id: 71, fleet_code: 'T-071', assignment_ids: [81] },
+      fact: probe, raw_ref: { ...probeRaw, ...override } }
+    request.mockResolvedValue({ site_id: 41, launch_id: context.launchId, vehicle_id: 71, assignment_id: 81,
+      kind: 'QUICK_PING', received_from: context.receivedFrom, received_before: context.receivedBefore,
+      items: [row], has_more: false, next_cursor: null })
+    if (Object.keys(override).length) await expect(getNativeVehicleHistory(context)).rejects.toThrow('Native vehicle History response identity')
+    else await expect(getNativeVehicleHistory(context)).resolves.toMatchObject({ items: [row] })
+  },
+)

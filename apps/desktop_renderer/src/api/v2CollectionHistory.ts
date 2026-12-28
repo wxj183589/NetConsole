@@ -230,14 +230,40 @@ export async function getV2CollectionHistoryRawEvidence(
   scope: { siteId: string; launchId: string }, taskId: string, receiptDigest: string, signal?: AbortSignal,
   importedMr?: {deviceId: string; addressId: string; operation?: V2CollectionHistoryOperation},
 ): Promise<Uint8Array> {
+  const params = new URLSearchParams({
+    site_id: scope.siteId, requested_launch_id: scope.launchId,
+    ...(importedMr ? {device_id:importedMr.deviceId,address_id:importedMr.addressId,...(importedMr.operation && !["AC_MESH_LINK","MR_MESH_LINK"].includes(importedMr.operation) ? {operation:importedMr.operation} : {})} : {}),
+  })
+  const source = importedMr ? (importedMr.operation === 'AC_MESH_LINK' ? 'history-index/ac-mesh-return' : importedMr.operation === 'MR_MESH_LINK' || !importedMr.operation ? 'history-index/mr-mesh-return' : 'history-index/resource-return') : 'collection-history'
+  return getVerifiedRawEvidence(
+    `/api/v2/integer/${source}/${encodeURIComponent(taskId)}/raw?${params}`, receiptDigest, signal,
+  )
+}
+
+export async function getV2QuickPingHistoryRawEvidence(
+  scope: { siteId: string; launchId: string },
+  reference: { task_id: string; collection_id: string; sequence?: IntegerWireId | 0; capture_launch_id?: string; receipt_sha256: string },
+  signal?: AbortSignal,
+): Promise<Uint8Array> {
+  const { task_id, collection_id, sequence, capture_launch_id, receipt_sha256 } = reference
+  if (!validIntegerId(scope.siteId) || !/^[a-f0-9]{32}$/.test(scope.launchId)
+    || !validIntegerId(task_id) || !validIntegerId(collection_id)
+    || (sequence !== 0 && sequence !== 1 && sequence !== 2)
+    || !capture_launch_id || !/^[a-f0-9]{32}$/.test(capture_launch_id)) {
+    throw new Error('Quick Ping Raw 证据身份无效。')
+  }
+  const params = new URLSearchParams({
+    site_id: scope.siteId, launch_id: scope.launchId, session_id: collection_id,
+    probe_sequence: String(sequence), receipt_sha256,
+  })
+  if (capture_launch_id !== scope.launchId) params.set('prior_launch_id', capture_launch_id)
+  return getVerifiedRawEvidence(`/api/v2/integer/quick-ping/history/${task_id}/raw?${params}`, receipt_sha256, signal)
+}
+
+async function getVerifiedRawEvidence(path: string, receiptDigest: string, signal?: AbortSignal): Promise<Uint8Array> {
   if (!/^[0-9a-f]{64}$/.test(receiptDigest)) throw new Error('未登记 Raw 收据摘要，不读取该证据。')
   const runtime = getRuntimeConfig()
-  const response = await fetch(resolveApiUrl(
-    `/api/v2/integer/${importedMr ? (importedMr.operation === 'AC_MESH_LINK' ? 'history-index/ac-mesh-return' : importedMr.operation === 'MR_MESH_LINK' || !importedMr.operation ? 'history-index/mr-mesh-return' : 'history-index/resource-return') : 'collection-history'}/${encodeURIComponent(taskId)}/raw?${new URLSearchParams({
-      site_id: scope.siteId, requested_launch_id: scope.launchId,
-      ...(importedMr ? {device_id:importedMr.deviceId,address_id:importedMr.addressId,...(importedMr.operation && !["AC_MESH_LINK","MR_MESH_LINK"].includes(importedMr.operation) ? {operation:importedMr.operation} : {})} : {}),
-    })}`,
-  ), {
+  const response = await fetch(resolveApiUrl(path), {
     signal, redirect: 'error',
     credentials: runtime.hostType === 'electron' ? 'include' : 'same-origin',
     headers: runtime.apiToken ? { [DESKTOP_SESSION_HEADER]: runtime.apiToken } : undefined,
