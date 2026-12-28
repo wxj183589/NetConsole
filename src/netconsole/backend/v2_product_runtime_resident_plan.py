@@ -54,11 +54,12 @@ class ResidentPlanIntent:
 def _recoverable_prior(action: str, plan: dict) -> bool:
     # The activation gate runs before any Quick Ping or Heartbeat Task, probe,
     # or Raw write. Syslog and MR/MESH can start native owners before ACTIVE.
-    return action == "ACTIVE" or (
-        action == "RECOVERY_CLAIM" and plan["period_seconds"] is not None
-        and bool(plan["quick_ping"] or plan["heartbeat"])
-        and not (plan["mr_mesh_link"] or plan["syslog_enabled"])
-    )
+    return action == "ACTIVE" or action == "RECOVERY_CLAIM" and _is_periodic_probe_plan(plan)
+
+
+def _is_periodic_probe_plan(plan: dict) -> bool:
+    return (plan["period_seconds"] is not None and bool(plan["quick_ping"] or plan["heartbeat"])
+            and not (plan["mr_mesh_link"] or plan["syslog_enabled"]))
 
 
 def _is_resident_plan(plan: dict) -> bool:
@@ -212,6 +213,22 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
         latest = records[-1] if records else None
         if prior is not None and (latest is None or sha256(_canonical(latest)).hexdigest() != prior.record_sha256):
             raise PermissionError("resident plan event changed before transition")
+        if action == "REVOKED" and latest is not None and latest["action"] == "STOP_REQUESTED":
+            # The validated predecessor identifies the plan owner even if a
+            # different launch appended STOP_REQUESTED.
+            owner_launch = records[-2]["launch_id"]
+            probe_plan = _is_periodic_probe_plan(latest["plan"])
+            if probe_plan and owner_launch != latest["launch_id"]:
+                raise PermissionError("resident stop owner differs from its active plan")
+            if latest["launch_id"] != runtime.launch_id:
+                if prior is None or not probe_plan:
+                    raise PermissionError("prior resident stop requires an exact periodic probe plan")
+                from netconsole.backend.v2_product_launch_rotation import require_retired_launch_closed
+
+                require_retired_launch_closed(
+                    runtime._selection, runtime._receipt, control, held, launch_id=owner_launch,
+                    static_file_id=runtime.pins.static_file_id,
+                )
         metadata = _site_metadata(runtime)
         event = {**metadata, "source_id": source_id, "generation_id": generation_id, "plan": plan,
                  "plan_digest": digest, "syslog_revision": syslog_revision,

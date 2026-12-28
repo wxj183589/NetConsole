@@ -4560,9 +4560,9 @@ def open_v2_persistent_catalog(
             try:
                 latest = runtime_admission.read_resident_plan_intent()
                 if latest is not None:
-                    # Current owners draining does not prove that an older
-                    # launch stopped and archived its exact run.
-                    if latest != resident_stop or resident_stop.launch_id != runtime_admission.launch_id:
+                    # The journal verifies retired-launch evidence under the
+                    # same transaction as the exact stop transition.
+                    if latest != resident_stop:
                         return False
                     runtime_admission.append_resident_plan_event(
                         "REVOKED", plan=resident_stop.plan, syslog_revision=resident_stop.syslog_revision,

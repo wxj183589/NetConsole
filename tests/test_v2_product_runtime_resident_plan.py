@@ -271,6 +271,7 @@ def _hold_running_channel_busy_round(monkeypatch, runtime, owner, pin, client, s
 @pytest.mark.parametrize("recovery_case", [
     "active", "heartbeat-claim-race", "quick-ping-claim-race", "mixed-interrupted", "active-revoke-failure", "active-revoke-uncertain",
     "active-channel-busy-revoke", "interrupted-stop", "interrupted-stop-saved-change",
+    "closed-stop-quick-ping", "closed-stop-heartbeat", "closed-stop-mixed", "closed-stop-wrong-owner",
 ])
 def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeypatch, tmp_path, enrolled, caplog, recovery_case):
     import json
@@ -281,6 +282,7 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
     from test_v2_persistent_collector_lease import _RAW_TIME
     from test_v2_persistent_heartbeat import assert_synthetic_heartbeat_identity
     from test_v2_product_heartbeat_approval import _wait
+    from test_v2_product_native_launch import launch_record, stage
     from test_v2_product_runtime_heartbeat import _STAMP, _Child, runtime_site_fixture
 
     from netconsole.application.rail_transit import (
@@ -312,11 +314,17 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
     )
     from netconsole.backend import electron_integer_quick_ping as quick_ping_desktop
     from netconsole.backend import v2_persistent_catalog as catalog
+    from netconsole.backend import v2_product_launch_rotation as rotation
+    from netconsole.backend import v2_product_native_launch as native
     from netconsole.backend import v2_product_runtime_resident_plan as resident
     from netconsole.backend import v2_product_syslog_evidence as syslog_evidence
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.storage import v2_host_operator_approval as grants
 
     channel_busy = recovery_case == "active-channel-busy-revoke"
+    closed_stop = recovery_case.startswith("closed-stop-")
+    wrong_owner = recovery_case == "closed-stop-wrong-owner"
+    runtime_successor = recovery_case == "closed-stop-mixed"
     owned, leaf, control, _pin, protected = runtime_site_fixture(
         monkeypatch, tmp_path, enrolled, writable_receipt=True, extra_devices=True, channel_busy=channel_busy,
     )
@@ -377,8 +385,8 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
     headers = {"x-netconsole-session": "a" * 32}
     base_scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
     chosen = {"device_id": "11", "address_id": "22"}
-    selects_quick_ping = recovery_case != "heartbeat-claim-race"
-    heartbeat_targets = [] if recovery_case == "quick-ping-claim-race" else [
+    selects_quick_ping = recovery_case not in {"heartbeat-claim-race", "closed-stop-heartbeat"}
+    heartbeat_targets = [] if recovery_case in {"quick-ping-claim-race", "closed-stop-quick-ping"} else [
         {"device_id": "33", "address_id": "23"}, {"device_id": "44", "address_id": "24"},
     ]
     base = "/api/v2/integer/"
@@ -399,6 +407,23 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
         "mr_mesh_link": [],
     }
     start_count = 0
+
+    def probe_evidence():
+        with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db:
+            task_count, = db.execute("SELECT count(*) FROM tasks").fetchone()
+        return task_count, frozenset(path for path in (leaf / "raw").rglob("*") if path.is_file())
+
+    def consume_ticket(admission):
+        receipt = admission.static_receipt
+        ticket, _ = stage(control, dict(launch_record(receipt), launch_id=admission.launch_id))
+        assert native.consume_product_native_launch(admission._selection, receipt) == admission.launch_id
+        return ticket, receipt
+
+    if closed_stop:
+        monkeypatch.setattr(grants, "_protected_profile", protected)
+        monkeypatch.setattr(native, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    if runtime_successor:
+        ticket, original_receipt = consume_ticket(owned)
 
     with catalog.open_v2_persistent_catalog(
         owned.enrollment, session_token="a" * 32, launch_id=owned.launch_id,
@@ -421,20 +446,48 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
         assert first_intent.action == "ACTIVE" and first_intent.plan == plan
         start_count = len(actual_runs)
         assert start_count == len(heartbeat_targets) + int(selects_quick_ping)
+        if closed_stop and not wrong_owner:
+            original_append = owned.append_resident_plan_event
+
+            def fail_revoke(action, **kwargs):
+                if action == "REVOKED":
+                    raise OSError("injected resident plan revoke interruption")
+                return original_append(action, **kwargs)
+
+            with monkeypatch.context() as interrupted:
+                interrupted.setattr(owned, "append_resident_plan_event", fail_revoke)
+                stopped = first_client.post(base + "unattended/stop", params=base_scope, headers=headers)
+                assert stopped.status_code == 202 and stopped.json()["state"] == "DRAIN_PENDING", stopped.text
         _wait(lambda: first_app.state.probe_owned_shutdown() == "closed")
+        if runtime_successor:
+            assert first_app.state.capture_catalog_successor() == owned.static_receipt
+            assert original_receipt != owned.static_receipt
 
     # Close native owners as a process restart would, leaving durable ACTIVE
     # intent available for the next backend launch to claim and resume.
-    assert owned.read_resident_plan_intent().action == "ACTIVE"
+    assert owned.read_resident_plan_intent().action == ("STOP_REQUESTED" if closed_stop and not wrong_owner else "ACTIVE")
 
     refused = ProductRuntimeAdmission(owned._selection, owned.static_receipt, "c" * 32)
     refused_scope = base_scope | {"launch_id": refused.launch_id}
 
-    if recovery_case in {"interrupted-stop", "interrupted-stop-saved-change"}:
-        pending_stop = owned.append_resident_plan_event(
-            "STOP_REQUESTED", plan=plan, syslog_revision=None, source_id=first_intent.source_id,
-            generation_id=first_intent.generation_id, prior=first_intent,
-        )
+    if closed_stop or recovery_case in {"interrupted-stop", "interrupted-stop-saved-change"}:
+        stop_owner = refused if wrong_owner else owned
+        pending_stop = owned.read_resident_plan_intent()
+        if pending_stop.action != "STOP_REQUESTED":
+            pending_stop = stop_owner.append_resident_plan_event(
+                "STOP_REQUESTED", plan=plan, syslog_revision=None, source_id=first_intent.source_id,
+                generation_id=first_intent.generation_id, prior=first_intent,
+            )
+        if closed_stop:
+            if not runtime_successor:
+                ticket, original_receipt = consume_ticket(stop_owner)
+            native.persist_product_native_launch_closed(
+                stop_owner._selection, original_receipt, stop_owner.launch_id,
+                catalog_successor=owned.static_receipt if runtime_successor else None,
+                runtime_successor=runtime_successor,
+            )
+            retired = ticket.rename(control / f"product-native-launch-{stop_owner.launch_id}-retired.json")
+            closed = control / f"product-native-launch-{stop_owner.launch_id}-closed.proof"
         if recovery_case == "interrupted-stop-saved-change":
             with catalog.open_v2_persistent_catalog(
                 refused.enrollment, session_token="a" * 32, launch_id=refused.launch_id,
@@ -452,6 +505,7 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
                 _wait(lambda: config_app.state.probe_owned_shutdown() == "closed")
 
         stopped = ProductRuntimeAdmission(refused._selection, refused.static_receipt, "b" * 32)
+        original_evidence = probe_evidence()
         stopped_scope = base_scope | {"launch_id": stopped.launch_id}
         open_static = catalog.open_pinned_live_static_catalog_scope
 
@@ -469,14 +523,62 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
             observed = stopped_client.get(base + "unattended/status", params=stopped_scope, headers=headers)
             assert observed.status_code == 200, observed.text
             assert observed.json()["cycle"]["rounds_started"] == 0
-            result = stopped_client.post(base + "unattended/stop", params=stopped_scope, headers=headers)
-            assert result.status_code == 202 and result.json()["state"] == "DRAIN_PENDING", result.text
+            stop_path = base + "unattended/stop"
+            if runtime_successor:
+                for scope, auth, status in [
+                    (stopped_scope, {}, 401),
+                    (stopped_scope | {"site_id": "9"}, headers, 409),
+                    (stopped_scope | {"launch_id": owned.launch_id}, headers, 409),
+                ]:
+                    rejected = stopped_client.post(stop_path, params=scope, headers=auth)
+                    assert rejected.status_code == status, rejected.text
+                    assert stopped.read_resident_plan_intent() == pending_stop
+                assert stopped_client.post(stop_path, params=stopped_scope, headers=headers, json={}).status_code == 400
+
+                def check_pending():
+                    result = stopped_client.post(stop_path, params=stopped_scope, headers=headers)
+                    assert result.status_code == 202 and result.json()["state"] == "DRAIN_PENDING", result.text
+                    assert stopped.read_resident_plan_intent() == pending_stop
+                    assert probe_evidence() == original_evidence and len(actual_runs) == start_count
+
+                moved = closed.rename(control / f"product-native-launch-{refused.launch_id}-closed.proof")
+                check_pending()
+                moved.rename(closed)
+                proof = closed.read_bytes()
+                for field, value in [("consumed_sha256", "0" * 64), ("successor_static_snapshot_sha256", "0" * 64)]:
+                    closed.write_bytes(native._canonical(dict(json.loads(proof), **{field: value})))
+                    check_pending()
+                closed.write_bytes(proof)
+                pin_evidence = rotation._pin_raw_object
+
+                def alias_closed(profile, path, held):
+                    handle, identity = pin_evidence(profile, path, held)
+                    return handle, stopped.pins.static_file_id if path == closed else identity
+
+                with monkeypatch.context() as aliased:
+                    aliased.setattr(rotation, "_pin_raw_object", alias_closed)
+                    check_pending()
+
+                raw = retired.read_bytes()
+                retired.write_bytes(native._canonical(dict(json.loads(raw), launch_id=refused.launch_id)))
+                check_pending()
+                retired.write_bytes(raw)
+            should_revoke = closed_stop and not wrong_owner
+            expected_status, expected_state = (200, "DRAINED") if should_revoke else (202, "DRAIN_PENDING")
+            result = stopped_client.post(stop_path, params=stopped_scope, headers=headers)
+            assert result.status_code == expected_status and result.json()["state"] == expected_state, result.text
             repeated = stopped_client.post(base + "unattended/stop", params=stopped_scope, headers=headers)
-            assert repeated.status_code == 202 and repeated.json()["state"] == "DRAIN_PENDING", repeated.text
+            assert repeated.status_code == expected_status and repeated.json()["state"] == expected_state, repeated.text
             observed = stopped_client.get(base + "unattended/status", params=stopped_scope, headers=headers)
-            assert observed.status_code == 200 and observed.json()["state"] == "DRAIN_PENDING", observed.text
-            assert stopped.read_resident_plan_intent() == pending_stop
-            assert len(actual_runs) == start_count
+            assert observed.status_code == 200 and observed.json()["state"] == expected_state, observed.text
+            assert stopped.read_resident_plan_intent() == (None if should_revoke else pending_stop)
+            assert len(actual_runs) == start_count and probe_evidence() == original_evidence
+            if should_revoke:
+                event_files = sorted(control.glob(f"unattended-resident-plan-{stopped.enrollment.site_id}-*.json"))
+                events = [json.loads(path.read_bytes()) for path in event_files]
+                assert [event["action"] for event in events] == ["START_PENDING", "ACTIVE", "STOP_REQUESTED", "REVOKED"]
+                assert events[-1]["launch_id"] == stopped.launch_id
+                assert events[-1]["previous_sha256"] == pending_stop.record_sha256
         return
 
     preview_target = refused.preview_target
@@ -523,11 +625,6 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
             response = client.get(base + "unattended/status", params=scope, headers=headers)
             assert response.status_code == 200, response.text
             return response.json()["cycle"]
-
-        def probe_evidence():
-            with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db:
-                task_count, = db.execute("SELECT count(*) FROM tasks").fetchone()
-            return task_count, frozenset(path for path in (leaf / "raw").rglob("*") if path.is_file())
 
         original_evidence = probe_evidence()
         claim_actions = ["RECOVERY_CLAIM"]
