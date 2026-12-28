@@ -58,10 +58,12 @@ def add_vehicle_device_address_assignment(site, *, vehicle_id: int, device_id: i
         if present is None:
             raise ValueError("vehicle MR assignments are unavailable in this Static schema")
         _verify_vehicle_assignment_schema(db)
-        target = db.execute("""SELECT d.kind,m.device_id,m.role FROM devices d
+        target = db.execute("""SELECT d.kind,m.role,d.retired FROM devices d
             JOIN management_addresses m ON m.device_id=d.device_id WHERE d.device_id=? AND m.address_id=?""", (device_id, address_id)).fetchone()
-        if target != ("mr", device_id, role) or db.execute("SELECT 1 FROM vehicles WHERE vehicle_id=?", (vehicle_id,)).fetchone() is None:
+        if target is None or target[:2] != ("mr", role) or db.execute("SELECT 1 FROM vehicles WHERE vehicle_id=?", (vehicle_id,)).fetchone() is None:
             raise ValueError("vehicle assignment requires exact registered vehicle and MR address identity")
+        if target[2]:
+            raise BatchScopeChanged("selected MR device retired; refresh before assigning its address")
         if db.execute("""SELECT 1 FROM vehicle_device_address_assignments
             WHERE device_id=? AND address_id=? AND role=?
               AND (effective_until IS NULL OR effective_until>?) LIMIT 1""",
