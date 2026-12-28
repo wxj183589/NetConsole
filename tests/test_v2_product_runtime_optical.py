@@ -1685,7 +1685,7 @@ def test_native_optical_cold_current_refuses_unconfirmed_projection(ordinary,mon
         with closing(load_workbook(BytesIO(response.content),read_only=True)) as workbook:
             return list(workbook["轨旁AP业务"].values)[1:],list(workbook["观测证据"].values)[1:]
 
-    def assert_trackside_unavailable(client, launch_id=f.launch, *, port_available=True):
+    def assert_trackside_unavailable(client, launch_id=f.launch, *, port_available=False):
         row=trackside(client,launch_id)
         assert row["ap_optical_state"]=="unavailable",row
         assert row["ap_rx_power"] is None and row["ap_optical_observed_at_ns"] is None
