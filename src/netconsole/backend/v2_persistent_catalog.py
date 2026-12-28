@@ -9,6 +9,7 @@ import csv
 from io import BytesIO, StringIO
 from logging import getLogger
 import re
+from secrets import token_hex
 import sqlite3
 from threading import Event, Lock, Thread
 from time import monotonic, time_ns
@@ -642,6 +643,8 @@ def open_v2_persistent_catalog(
         aggregate_single_heartbeat_selected = False
         aggregate_mesh_selected = False
         aggregate_mesh_cycle_id = None
+        aggregate_ac_cycle_owner = None
+        aggregate_ac_batch_id = None
         runtime_heartbeat_request = Lock()
         runtime_heartbeat_stop_request = Lock()
         runtime_plan_write = Lock()
@@ -3422,6 +3425,8 @@ def open_v2_persistent_catalog(
                     if aggregate_heartbeat_selected:
                         reserved_owners.append("heartbeat")
                     if aggregate_mesh_selected:reserved_owners.append("mr_mesh_link")
+                    if aggregate_ac_cycle_owner is not None:
+                        reserved_owners.append("ac_fit_ap_resources")
             return {
                 "state": state, "terminal_for_launch": stopping,
                 "aggregate_request_pending": aggregate_pending,
@@ -3861,10 +3866,12 @@ def open_v2_persistent_catalog(
         # the successor's persistent intent.
         resident_cycle_launch_id = None
 
-        def start_unattended_plan(response, site_id, requested_launch, targets, heartbeat, heartbeat_targets, mesh_targets, syslog_revision, period, *, resident_recovery=None):
+        def start_unattended_plan(response, site_id, requested_launch, targets, heartbeat, heartbeat_targets, mesh_targets,
+                                  syslog_revision, period, *, ac_targets=(), resident_recovery=None):
             """Use existing admitted owners; never launch a duplicate scheduler or hidden test route."""
             nonlocal aggregate_quick_ping_selected, aggregate_heartbeat_selected, aggregate_single_heartbeat_selected,aggregate_mesh_selected
             nonlocal aggregate_mesh_cycle_id
+            nonlocal aggregate_ac_cycle_owner, aggregate_ac_batch_id
             nonlocal cycle_syslog_scope,cycle_syslog_external
             nonlocal resident_cycle_launch_id
             with quick_ping_scope_lock:
@@ -3877,15 +3884,19 @@ def open_v2_persistent_catalog(
                 aggregate_single_heartbeat_selected = period is not None and heartbeat is not None
                 aggregate_mesh_selected=bool(mesh_targets)
                 aggregate_mesh_cycle_id = None
+                aggregate_ac_cycle_owner = None
+                aggregate_ac_batch_id = None
+            ac_cycle_owner = object() if ac_targets else None
+            ac_cycle_started = False
             try:
                 if quick_ping_stopping.is_set() or not site.active() or unattended_cycles.reserved:
                     raise HTTPException(409, "unattended launch is stopping or continuation already active", headers=_NO_STORE)
                 try:
-                    selected_resident = resident_plan_selection(
+                    selected_resident = None if ac_targets else resident_plan_selection(
                         targets, heartbeat, heartbeat_targets, mesh_targets, syslog_revision, period,
                     )
                     latest_resident = (runtime_admission.read_resident_plan_intent()
-                                       if selected_resident is not None else None)
+                                       if selected_resident is not None or ac_targets else None)
                 except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
                     raise HTTPException(503, "resident unattended lifecycle is unconfirmed", headers=_NO_STORE) from None
                 resident_intent = None
@@ -3902,6 +3913,8 @@ def open_v2_persistent_catalog(
                     raise HTTPException(503, "new unattended capture paused by disk safety budget", headers=_NO_STORE)
                 if runtime_admission.local_source_state() != "READY":
                     raise HTTPException(403, "initialize current local collector source first", headers=_NO_STORE)
+                if ac_targets and (runtime_ac_resources is None or runtime_ac_resources.batch is None):
+                    raise HTTPException(409, "AC resource owner unavailable", headers=_NO_STORE)
                 # No allocations or native process/socket starts occur until
                 # every selected target, saved settings and owner readiness
                 # have passed preflight. Individual owner starts still
@@ -3919,6 +3932,10 @@ def open_v2_persistent_catalog(
                     for hb_target in heartbeat_targets:
                         preview("HEARTBEAT",hb_target.device_id,hb_target.address_id)
                     for mesh_target in mesh_targets:preview("MR_MESH_LINK",mesh_target.device_id,mesh_target.address_id)
+                    if ac_targets:
+                        runtime_ac_resources.reserve_cycle(ac_cycle_owner, ac_targets)
+                        with quick_ping_scope_lock:
+                            aggregate_ac_cycle_owner = ac_cycle_owner
                     if syslog_revision is not None:
                         with runtime_admission.hold_site() as (selected_site, _, __), selected_site.transaction_guard():
                             address, port, tcp, udp = read_native_syslog_listener_settings(selected_site)
@@ -3966,7 +3983,7 @@ def open_v2_persistent_catalog(
                 if syslog_revision is not None:
                     with syslog_lock:
                         if syslog_application is not None and not syslog_application.shutdown_resources_released:
-                            if (not (targets or heartbeat is not None or heartbeat_targets)
+                            if (not (targets or heartbeat is not None or heartbeat_targets or ac_targets)
                                     or verified_live_syslog(syslog_application) is None):
                                 raise HTTPException(409, "Syslog owner is already admitted or unconfirmed", headers=_NO_STORE)
                             retained_instance,retained_scope=syslog_application,syslog_application.current_scope
@@ -3994,7 +4011,6 @@ def open_v2_persistent_catalog(
                 mesh_cycle_id = None
                 cycle_targets = ()
                 if mesh_targets:
-                    from secrets import token_hex
                     from netconsole.backend.v2_product_mesh_cycle import MeshCycleTarget
                     try:
                         cycle_targets=tuple(MeshCycleTarget(str(target.device_id),str(target.address_id),
@@ -4120,7 +4136,7 @@ def open_v2_persistent_catalog(
                         return quick_ping_stopping.is_set() or plan_stop is not None and plan_stop.is_set()
 
                     expected_mesh_cycle = mesh_cycle_result.get("cycle_id") if mesh_cycle_result is not None else None
-                    mesh_only_plan = bool(mesh_targets) and not (targets or heartbeat is not None or heartbeat_targets)
+                    mesh_only_plan = bool(mesh_targets) and not (targets or heartbeat is not None or heartbeat_targets or ac_targets)
 
                     def selected_mesh_members():
                         if expected_mesh_cycle is None:
@@ -4163,6 +4179,32 @@ def open_v2_persistent_catalog(
                         if runtime_admission.local_source_state() != "READY":
                             return "SOURCE_UNAVAILABLE"
                         return None
+
+                    def run_ac_resource_round():
+                        nonlocal aggregate_ac_batch_id
+                        batch_id = token_hex(16)
+                        batch = runtime_ac_resources.batch
+                        try:
+                            with quick_ping_scope_lock:
+                                if round_stopping():
+                                    return "CANCELLED"
+                                try:
+                                    runtime_ac_resources.start_batch(batch_id, ac_targets, cycle_owner=ac_cycle_owner)
+                                finally:
+                                    # A failed worker start can still publish the exact batch.
+                                    if batch.snapshot(summary=True)["batch_id"] == batch_id:
+                                        aggregate_ac_batch_id = batch_id
+                            while not round_stopping():
+                                state = batch.snapshot(summary=True, group=batch_id)["status"]
+                                if state == "completed":
+                                    rows = batch.snapshot(group=batch_id)["items"]
+                                    return "COMPLETED" if all(row["state"] == "observed" for row in rows) else "PARTIAL"
+                                if state not in {"preflight", "running"}:
+                                    return {"partial": "PARTIAL", "cancelled": "CANCELLED"}.get(state, "UNCONFIRMED")
+                                plan_stop.wait(.1)
+                            return "CANCELLED"
+                        except (OSError, RuntimeError, ValueError, sqlite3.DatabaseError):
+                            return "UNCONFIRMED"
 
                     def execute_round():
                         outcomes = []
@@ -4271,6 +4313,11 @@ def open_v2_persistent_catalog(
                             except (HTTPException, OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
                                 outcomes.append({"owner":"heartbeat","status":"UNCONFIRMED"})
                                 fault = fault or "HEARTBEAT_WINDOW_FAILED"
+                        if ac_targets and fault is None and not round_stopping():
+                            status = run_ac_resource_round()
+                            outcomes.append({"owner": "ac_fit_ap_resources", "status": status})
+                            if status != "COMPLETED" and not round_stopping():
+                                fault = "AC_RESOURCE_ROUND_INCOMPLETE"
                         # Keep the finite siblings' evidence, but a selected
                         # listener that never started makes this round ineligible
                         # for automatic renewal. Leave its drain to the exact owner.
@@ -4286,6 +4333,8 @@ def open_v2_persistent_catalog(
                         return outcomes, fault
 
                     names = (["heartbeat"] if heartbeat is not None or heartbeat_targets else []) + (["quick_ping"] if targets else [])
+                    if ac_targets:
+                        names.append("ac_fit_ap_resources")
                     resident_activation_gate = Event() if resident_intent is not None else None
                     resident_activation_confirmed = Event() if resident_intent is not None else None
 
@@ -4342,7 +4391,8 @@ def open_v2_persistent_catalog(
                                                 local_stop=plan_stop,
                                                 check_renewal=renewal_fault if syslog_revision is not None and not mesh_only_plan else None,
                                                 check_wait=mesh_cycle_fault if mesh_targets and not mesh_only_plan else None,
-                                                allow_resume_after_resource_hold=not mesh_targets and resident_intent is None)
+                                                allow_resume_after_resource_hold=not (mesh_targets or ac_targets) and resident_intent is None)
+                        ac_cycle_started = ac_cycle_owner is not None
                         results.extend({"owner":name,"status":"QUEUED"} for name in names)
                     except (RuntimeError, ValueError, OSError):
                         stop_mesh_cycle()
@@ -4383,7 +4433,13 @@ def open_v2_persistent_catalog(
                     activate_resident_intent()
                 return results
             finally:
-                aggregate_start_lock.release()
+                try:
+                    if aggregate_ac_cycle_owner is not None and not ac_cycle_started:
+                        with quick_ping_scope_lock:
+                            runtime_ac_resources.batch.release_cycle(aggregate_ac_cycle_owner)
+                            aggregate_ac_cycle_owner = None
+                finally:
+                    aggregate_start_lock.release()
 
         @app.get("/api/v2/integer/unattended/live-summary")
         def unattended_live_summary(request: Request, response: Response, site_id: str, launch_id: str,
@@ -4550,6 +4606,7 @@ def open_v2_persistent_catalog(
         def stop_finite_unattended_plan(generation):
             nonlocal cycle_syslog_scope,cycle_syslog_external
             nonlocal aggregate_mesh_selected, aggregate_mesh_cycle_id
+            nonlocal aggregate_ac_cycle_owner, aggregate_ac_batch_id
             nonlocal ground_syslog_archive_confirmed
             nonlocal resident_cycle_launch_id
             if not finite_plan_stop_lock.acquire(blocking=False):
@@ -4578,12 +4635,19 @@ def open_v2_persistent_catalog(
                     hb_selected=aggregate_heartbeat_selected
                     owned_syslog=cycle_syslog_scope
                     mesh_cycle_id = aggregate_mesh_cycle_id
+                    ac_cycle_owner = aggregate_ac_cycle_owner
+                    ac_batch_id = aggregate_ac_batch_id
                 # The selected owners remain reserved until both real native
                 # drain and the continuation thread's exit are confirmed.
                 if ping_selected:runtime_quick_ping_batch.request_stop()
                 if hb_selected:runtime_heartbeat_batch.request_stop()
                 if mesh_cycle_id is not None:
                     runtime_mr.cycle.stop_if_current(mesh_cycle_id)
+                ac_drained = True
+                if ac_batch_id is not None:
+                    batch = runtime_ac_resources.batch
+                    batch.stop(ac_batch_id)
+                    ac_drained = batch.recover(ac_batch_id)
                 # Only a listener owned by this reserved plan can delay its drain.
                 if owned_syslog is not None:
                     if not syslog_lock.acquire(blocking=False):return False
@@ -4609,7 +4673,7 @@ def open_v2_persistent_catalog(
                     and drain_confirmed(runtime_heartbeat_batch.shutdown_drained)
                 )
                 mesh_drained = mesh_cycle_id is None or drain_confirmed(lambda: runtime_mr.cycle.drained_for_cycle(mesh_cycle_id))
-                if not ping_drained or not hb_drained or not mesh_drained:return False
+                if not ping_drained or not hb_drained or not mesh_drained or not ac_drained:return False
                 with quick_ping_scope_lock:
                     # Keep the exact stop retryable until the resident journal
                     # confirms revocation, even after every owner has drained.
@@ -4619,12 +4683,16 @@ def open_v2_persistent_catalog(
                             source_id=resident_stop.source_id, generation_id=resident_stop.generation_id,
                             prior=resident_stop,
                         )
+                    if ac_cycle_owner is not None:
+                        runtime_ac_resources.batch.release_cycle(ac_cycle_owner)
                     if not unattended_cycles.confirm_local_stop():return False
                     resident_cycle_launch_id = None
                     cycle_syslog_scope=None
                     cycle_syslog_external=False
                     aggregate_mesh_selected=False
                     aggregate_mesh_cycle_id = None
+                    aggregate_ac_cycle_owner = None
+                    aggregate_ac_batch_id = None
                     return True
             except (OSError,RuntimeError,ValueError,sqlite3.DatabaseError):
                 raise HTTPException(503,"finite plan drain remains unconfirmed",headers=_NO_STORE) from None
@@ -4679,10 +4747,10 @@ def open_v2_persistent_catalog(
                 }
                 from netconsole.backend.v2_persistent_unattended import parse_unattended_selection
 
-                targets, heartbeat, heartbeat_targets, mesh_targets, revision, period = parse_unattended_selection(payload)
+                targets, heartbeat, heartbeat_targets, mesh_targets, revision, period, ac_targets = parse_unattended_selection(payload)
                 results = start_unattended_plan(
                     Response(), str(site.site_id), binding["launch_id"], targets, heartbeat, heartbeat_targets,
-                    mesh_targets, revision, period, resident_recovery=intent,
+                    mesh_targets, revision, period, ac_targets=ac_targets, resident_recovery=intent,
                 )
                 if any(result["status"] == "UNCONFIRMED" for result in results):
                     raise RuntimeError("resident unattended owner admission remains unconfirmed")

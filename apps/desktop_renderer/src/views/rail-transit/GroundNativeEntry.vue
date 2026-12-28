@@ -277,6 +277,7 @@ const cycleFaultLabel = computed(() => ({
   RESOURCE_HOLD:'磁盘资源不足',SOURCE_UNAVAILABLE:'当前采集来源不可用',LEASE_ENDED:'局点运行租约结束',
   ROUND_UNCONFIRMED:'轮次未确认',HEARTBEAT_WINDOW_FAILED:'Heartbeat 窗口失败',
   QUICK_PING_ROUND_INCOMPLETE:'快速 Ping 批次未完整结束',WORKER_START_FAILED:'续轮未启动',
+  AC_RESOURCE_ROUND_INCOMPLETE:'AC 资源批次未完整观测，已暂停自动续轮',
   SYSLOG_ARCHIVE_UNCONFIRMED:'Syslog 接收资源已释放，但原始数据归档尚未确认，请勿重新启动本计划',
   SYSLOG_CAPTURE_UNCONFIRMED:'所选 Syslog 监听未确认启动，已暂停自动续轮',
   SYSLOG_RUNTIME_UNCONFIRMED:'所选 Syslog 监听或原始数据写入不可用，已暂停自动续轮',
@@ -409,6 +410,7 @@ async function changeTab(tab: string | number) {
     <GroundNativeResources v-if="aggregateScope" :scope="aggregateScope"/>
     <GroundNativeStartPlan v-if="unattendedStatus?.aggregate_start_available || aggregatePending || unattendedStatus?.aggregate_request_pending || unattendedStatus?.cycle?.active"
       :scope="aggregateScope" :available="!!unattendedStatus?.aggregate_start_available && !unattendedStartBlocked"
+      :ac-resource-available="unattendedStatus?.owners.ac_fit_ap_resources.configured === true"
       @pending="aggregatePending=$event" @changed="refreshUnattended()"/>
     <div v-if="unattendedStatus?.cycle && unattendedStatus.cycle.state !== 'IDLE'" class="v2-unattended-owners" data-testid="v2-unattended-cycle" role="status">
       <strong>持续监测 · {{ cycleStateLabel }}</strong>

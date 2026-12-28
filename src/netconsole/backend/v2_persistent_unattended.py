@@ -7,6 +7,7 @@ business data based solely on process exit.
 from collections.abc import Callable
 
 from fastapi import Body, FastAPI, HTTPException, Request, Response
+from netconsole.backend.v2_product_ac_resource_batch import parse_targets as parse_ac_resource_targets
 from netconsole.backend.v2_product_quick_ping_batch import parse_quick_ping_batch
 from netconsole.core.v2_integer_identity import require_id
 import re
@@ -80,6 +81,8 @@ def install_persistent_unattended_routes(
         @app.put(f"{_PATH}/plan")
         def save_plan(request: Request, response: Response, site_id: str, launch_id: str, payload: object=Body(...)) -> dict:
             require_scope(request,response,site_id,launch_id)
+            if type(payload) is dict and type(payload.get("plan")) is dict and "ac_resource_targets" in payload["plan"]:
+                raise HTTPException(400, "saving AC resource targets is not available", headers=_NO_STORE)
             try:
                 plan,expected,syslog_revision=parse_saved_unattended_write(payload)
             except (ValueError,TypeError):
@@ -91,17 +94,19 @@ def install_persistent_unattended_routes(
         def start(request: Request, response: Response, site_id: str, launch_id: str, payload: object = Body(...)) -> dict:
             require_scope(request, response, site_id, launch_id, starting=True)
             try:
-                targets, heartbeat, heartbeat_targets, mesh_targets, revision, period = parse_unattended_selection(payload)
+                targets, heartbeat, heartbeat_targets, mesh_targets, revision, period, ac_targets = parse_unattended_selection(payload)
             except (ValueError, TypeError):
                 raise HTTPException(400, "select valid unattended businesses and addresses", headers=_NO_STORE) from None
-            results = start_plan(response, site_id, launch_id, targets, heartbeat, heartbeat_targets, mesh_targets, revision, period)
+            results = start_plan(response, site_id, launch_id, targets, heartbeat, heartbeat_targets, mesh_targets, revision,
+                                 period, ac_targets=ac_targets)
             return {**binding, **snapshot(), "start_results": results}
 
 
 def parse_unattended_selection(payload):
     """Validate the entire operator selection before calling any collector."""
     required = {"quick_ping_targets", "syslog", "syslog_revision"}
-    if (type(payload) is not dict or set(payload) - {"heartbeat_target","heartbeat_targets","mr_mesh_targets","period_seconds"} != required
+    if (type(payload) is not dict or set(payload) - {"heartbeat_target", "heartbeat_targets", "mr_mesh_targets",
+                                                     "ac_resource_targets", "period_seconds"} != required
         or ("heartbeat_target" in payload) == ("heartbeat_targets" in payload)):
         raise ValueError("exact source selection required")
     raw_targets = payload["quick_ping_targets"]
@@ -134,13 +139,24 @@ def parse_unattended_selection(payload):
     syslog, revision = payload["syslog"], payload["syslog_revision"]
     if type(syslog) is not bool or (syslog and (type(revision) is not str or not re.fullmatch("[a-f0-9]{64}", revision))) or (not syslog and revision is not None):
         raise ValueError("explicit saved Syslog settings revision required")
-    if not targets and heartbeat is None and not heartbeat_targets and not mesh_targets and not syslog:
+    raw_ac = payload.get("ac_resource_targets", [])
+    if (type(raw_ac) is not list or len(raw_ac) > 64
+            or any(type(row) is not dict or set(row) != {"device_id", "address_id", "role", "address"} for row in raw_ac)):
+        raise ValueError("select exact AC resource endpoints")
+    ac_targets = parse_ac_resource_targets([
+        {"ac_id": row["device_id"], "address_id": row["address_id"], "role": row["role"], "address": row["address"]}
+        for row in raw_ac
+    ]) if raw_ac else ()
+    if not (targets or heartbeat is not None or heartbeat_targets or mesh_targets or ac_targets or syslog):
         raise ValueError("at least one source must be selected")
     period = payload.get("period_seconds")
-    if period is not None and (type(period) is not int or not 1 <= period <= 3600 or not (targets or heartbeat is not None or heartbeat_targets or mesh_targets)):
+    if period is not None and (type(period) is not int or not 1 <= period <= 3600
+                               or not (targets or heartbeat is not None or heartbeat_targets or mesh_targets or ac_targets)):
         raise ValueError("continued finite rounds require a bounded interval")
     if mesh_targets and (period is None or period<5):raise ValueError("MR Mesh unattended cycles require an interval of at least five seconds")
-    return targets, heartbeat, heartbeat_targets, mesh_targets, revision, period
+    if ac_targets and (period is None or heartbeat is not None):
+        raise ValueError("AC resource plans require a cycle and batch Heartbeat selection")
+    return targets, heartbeat, heartbeat_targets, mesh_targets, revision, period, ac_targets
 
 class UnattendedCycleOwner:
     """One launch-bound bounded continuation, not another collection scheduler.
