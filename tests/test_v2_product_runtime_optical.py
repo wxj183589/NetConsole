@@ -1430,6 +1430,9 @@ def test_local_optical_history_reopens_original_values_and_exact_receipt_without
                            (f.ap,))
                 db.execute("UPDATE management_addresses SET role='PRIMARY' WHERE address_id=?", (f.backup,))
                 db.execute("UPDATE devices SET retired=1 WHERE device_id=?", (f.ap,))
+            replacement_ac = f.site.register_device("TEST replacement AC", kind="ac")
+            with closing(f.site._open("static", writable=True)) as db, db:
+                db.execute("UPDATE fit_ap_ac SET ac_id=? WHERE fit_ap_id=?", (replacement_ac, f.ap))
     calls=list(f.calls)
     launch="c"*32
     reboot=ProductRuntimeAdmission(f.runtime._selection,f.runtime._receipt,launch)
