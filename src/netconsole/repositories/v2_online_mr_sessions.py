@@ -52,6 +52,7 @@ class OnlineMrSession:
     closed_at_ns: int | None
     group_cycle_id: str | None = None
     group_position: int | None = None
+    group_size: int | None = None
 
     def read_state(self, current_launch_id: str) -> str:
         if self.state == "RUNNING" and self.launch_id != current_launch_id:
@@ -98,8 +99,10 @@ def _group_schema_ready(db):
 
 def _session_select(db):
     if _group_schema_ready(db):
-        return (f"SELECT {_SESSION_COLUMNS},g.cycle_id,g.position FROM mr_online_sessions AS m "
-                "LEFT JOIN mr_online_cycle_members AS g USING(online_session_id)")
+        return f"""SELECT {_SESSION_COLUMNS},g.cycle_id,g.position,
+                   NULLIF((SELECT count(*) FROM mr_online_cycle_members AS members
+                           WHERE members.launch_id=g.launch_id AND members.cycle_id=g.cycle_id),0)
+                   FROM mr_online_sessions AS m LEFT JOIN mr_online_cycle_members AS g USING(online_session_id)"""
     return _SESSION_SELECT
 
 
@@ -133,8 +136,9 @@ def create_online_mr_session(site, *, launch_id, device_id, address_id, role, ad
 def create_online_mr_group(site, *, launch_id, cycle_id, targets, period_seconds):
     _launch(launch_id)
     _cycle(cycle_id)
-    if len(targets) != 2 or targets[0][0] == targets[1][0] or targets[0][1] == targets[1][1]:
-        raise ValueError("exact Online MR group requires two distinct devices and management addresses")
+    if not 1 <= len(targets) <= 2 or (len(targets) == 2 and (
+            targets[0][0] == targets[1][0] or targets[0][1] == targets[1][1])):
+        raise ValueError("exact Online MR cycle requires one or two distinct devices and management addresses")
     for target in targets:
         _validate_target(*target, period_seconds)
     with _tasks_transaction(site) as db:
@@ -148,7 +152,7 @@ def create_online_mr_group(site, *, launch_id, cycle_id, targets, period_seconds
                 "INSERT INTO mr_online_cycle_members(launch_id,cycle_id,position,online_session_id) VALUES(?,?,?,?)",
                 (launch_id, cycle_id, position, online_id),
             )
-        return _read_group(db, site, launch_id, cycle_id)
+        return _read_group(db, site, launch_id, cycle_id, member_count=len(targets))
 
 
 def _cycle(cycle_id):
@@ -157,7 +161,7 @@ def _cycle(cycle_id):
     return cycle_id
 
 
-def _read_group(db, site, launch_id, cycle_id):
+def _read_group(db, site, launch_id, cycle_id, *, member_count):
     rows = db.execute(
         f"""SELECT {_SESSION_COLUMNS},g.cycle_id,g.position
             FROM mr_online_cycle_members AS g LEFT JOIN mr_online_sessions AS m USING(online_session_id)
@@ -165,28 +169,46 @@ def _read_group(db, site, launch_id, cycle_id):
     ).fetchall()
     if not rows:
         return None
-    members = tuple(OnlineMrSession(site.site_id, *row) for row in rows)
-    if (tuple(member.group_position for member in members) != (1, 2)
+    members = tuple(OnlineMrSession(site.site_id, *row, len(rows)) for row in rows)
+    if (tuple(member.group_position for member in members) != tuple(range(1, member_count + 1))
             or any(member.launch_id != launch_id for member in members)
-            or len({member.device_id for member in members}) != 2
-            or len({member.address_id for member in members}) != 2
-            or members[0].period_seconds != members[1].period_seconds):
+            or len({member.device_id for member in members}) != member_count
+            or len({member.address_id for member in members}) != member_count
+            or len({member.period_seconds for member in members}) != 1):
         raise ValueError("Online MR group members differ from the original cycle")
     for member in members:
         _validate_target(member.device_id, member.address_id, member.role, member.address, member.period_seconds)
     return members
 
 
-def read_online_mr_group(site, *, launch_id, cycle_id):
+def _read_cycle(site, *, launch_id, cycle_id, member_count):
     _require_collection_domains(site, "tasks")
     _launch(launch_id)
     _cycle(cycle_id)
     with site.transaction_guard(), closing(site._open("tasks")) as db:
         db.execute("BEGIN")
         _require_schema(db)
-        members = _read_group(db, site, launch_id, cycle_id) if _group_schema_ready(db) else None
+        members = (_read_group(db, site, launch_id, cycle_id, member_count=member_count)
+                   if _group_schema_ready(db) else None)
     if not site.active():
         raise PermissionError("Online MR group read ended with its lease")
+    return members
+
+
+def read_online_mr_group(site, *, launch_id, cycle_id):
+    return _read_cycle(site, launch_id=launch_id, cycle_id=cycle_id, member_count=2)
+
+
+def read_online_mr_resident_cycle(site, *, launch_id, cycle_id, target_ids, period_seconds):
+    """Read only the exact Sessions admitted for a verified resident plan selection."""
+    if not 1 <= len(target_ids) <= 2 or type(period_seconds) is not int or not 5 <= period_seconds <= 3600:
+        raise ValueError("exact resident Online MR targets and period required")
+    expected = tuple((require_id(device_id), require_id(address_id)) for device_id, address_id in target_ids)
+    members = _read_cycle(site, launch_id=launch_id, cycle_id=cycle_id, member_count=len(expected))
+    if members is not None and (
+            tuple((member.device_id, member.address_id) for member in members) != expected
+            or any(member.period_seconds != period_seconds for member in members)):
+        raise PermissionError("Online MR cycle differs from the original resident plan targets or period")
     return members
 
 

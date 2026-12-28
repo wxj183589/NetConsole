@@ -18,7 +18,7 @@ from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialSt
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_online_mr_sessions import (
     confirm_online_mr_round, create_online_mr_group, create_online_mr_session, finish_online_mr_session,
-    list_online_mr_session_history, read_online_mr_group, read_online_mr_session,
+    list_online_mr_session_history, read_online_mr_group, read_online_mr_resident_cycle, read_online_mr_session,
 )
 from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task
 
@@ -131,7 +131,7 @@ class ProductMeshCycle:
             self._begin(cycle_id,target,period,None,online_session,None)
             self._finalize("failed","WORKER_START_FAILED")
 
-    def start(self,cycle_id,target,period,*,reserved=None,gate=None,persist_online_mr=False,
+    def start(self,cycle_id,target,period,*,reserved=None,gate=None,
               online_session=None,group_stop=None,on_failure=None):
         if (type(cycle_id) is not str or not re.fullmatch("[a-f0-9]{32}",cycle_id)
                 or type(target) is not MeshCycleTarget or type(period) is not int or not 5<=period<=3600):
@@ -148,16 +148,6 @@ class ProductMeshCycle:
                     or not self.site.active()):
                 raise PermissionError("Mesh-Link cycle unavailable")
             if reserved is None:self.coordinator.reserve_cycle(token,int(target.device_id))
-            try:
-                if persist_online_mr:
-                    with self.runtime.hold_site() as (site, _, __):
-                        online_session=create_online_mr_session(
-                            site,launch_id=self.runtime.launch_id,device_id=int(target.device_id),
-                            address_id=int(target.address_id),role=target.role,address=target.address,period_seconds=period,
-                        )
-            except BaseException:
-                if reserved is None:self.coordinator.release_cycle(token)
-                raise
             self._begin(cycle_id,target,period,token,online_session,group_stop)
         try:
             Thread(target=self._run,args=(target,period,store,key,token,gate,on_failure),
@@ -447,7 +437,10 @@ class ProductMeshCycleGroup:
     def shutdown_drained(self):
         with self._lock:return all(member.shutdown_drained for member in self._members)
 
-    def start(self,cycle_id,target,period,*,persist_online_mr=False,stop_group_on_failure=False):
+    def start_resident(self, cycle_id, targets, period):
+        self.start(cycle_id, targets, period, persist_online_mr=True, stop_group_on_failure=True, _resident=True)
+
+    def start(self,cycle_id,target,period,*,persist_online_mr=False,stop_group_on_failure=False,_resident=False):
         targets=target if type(target) is tuple else (target,)
         if (type(cycle_id) is not str or not re.fullmatch("[a-f0-9]{32}",cycle_id) or type(period) is not int or not 5<=period<=3600
                 or not 1<=len(targets)<=2 or any(type(t) is not MeshCycleTarget for t in targets) or len({t.device_id for t in targets})!=len(targets)
@@ -475,15 +468,23 @@ class ProductMeshCycleGroup:
             sessions=(None,)*len(targets)
             self._members=members;self._cycle_id=cycle_id
             try:
-                if persist_online_mr and len(targets)==2:
+                if persist_online_mr:
                     runtime=self._slots[0].runtime
                     with runtime.hold_site() as (site, _, __):
-                        sessions=create_online_mr_group(site,launch_id=runtime.launch_id,cycle_id=cycle_id,
-                            targets=tuple((int(t.device_id),int(t.address_id),t.role,t.address) for t in targets),
-                            period_seconds=period)
+                        if _resident or len(targets) == 2:
+                            sessions=create_online_mr_group(site,launch_id=runtime.launch_id,cycle_id=cycle_id,
+                                targets=tuple((int(t.device_id),int(t.address_id),t.role,t.address) for t in targets),
+                                period_seconds=period)
+                        else:
+                            selected, = targets
+                            sessions = (create_online_mr_session(
+                                site, launch_id=runtime.launch_id, device_id=int(selected.device_id),
+                                address_id=int(selected.address_id), role=selected.role, address=selected.address,
+                                period_seconds=period,
+                            ),)
                 for member,t,key,token,online_session in zip(members,targets,keys,tokens,sessions,strict=True):
                     member.start(cycle_id,t,period,reserved=(store,key,token),gate=gate,
-                                 persist_online_mr=persist_online_mr and online_session is None,online_session=online_session,
+                                 online_session=online_session,
                                  group_stop=group_stop,on_failure=stop_failed_group if group_stop is not None else None)
                     started.append(member)
             except BaseException:
@@ -500,6 +501,15 @@ class ProductMeshCycleGroup:
                 self._members,self._cycle_id=(present,cycle_id) if present else previous
                 raise
             finally:gate.set()
+
+    def read_resident_sessions(self, *, origin_launch_id, cycle_id, target_ids, period_seconds):
+        if self.coordinator.operation != "MR_MESH_LINK":
+            raise ValueError("resident Online MR sessions require the MR Mesh-Link owner")
+        with self._slots[0].runtime.hold_site() as (site, _, __):
+            return read_online_mr_resident_cycle(
+                site, launch_id=origin_launch_id, cycle_id=cycle_id,
+                target_ids=target_ids, period_seconds=period_seconds,
+            )
 
     def stop(self,cycle_id=None):
         with self._lock:
@@ -542,7 +552,7 @@ def _online_session_summary(session, launch_id):
         "created_at_ns": str(session.created_at_ns),
         "closed_at_ns": None if session.closed_at_ns is None else str(session.closed_at_ns),
     }
-    if session.group_cycle_id is not None:
+    if session.group_size == 2:
         result["group"] = {"origin_launch_id": session.launch_id, "cycle_id": session.group_cycle_id,
                            "position": session.group_position}
     return result

@@ -25,6 +25,7 @@ from netconsole.repositories.v2_online_mr_sessions import (
     finish_online_mr_session,
     list_online_mr_session_history,
     read_online_mr_group,
+    read_online_mr_resident_cycle,
     read_online_mr_session,
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
@@ -194,6 +195,48 @@ def test_group_admission_is_atomic_and_cold_lookup_requires_original_launch(site
     assert read_online_mr_session(cold, solo.online_session_id) == (solo, (), None)
     assert list_online_mr_session_history(cold, _REOPENED) == ((*group[::-1], solo), None)
     assert tasks.read_bytes() == current
+
+
+@pytest.mark.parametrize("size", (1, 2))
+def test_resident_cycle_cold_read_keeps_exact_order_scope_and_existing_rounds(site, size):
+    candidates = ((17, 21, "BACKUP", "192.0.2.10"), (18, 24, "PRIMARY", "192.0.2.20"))
+    targets = candidates[:size]
+    target_ids = tuple(target[:2] for target in targets)
+    cycle_id = "d" * 32
+    selection = dict(launch_id=_LAUNCH, cycle_id=cycle_id, target_ids=target_ids, period_seconds=30)
+    present = create_online_mr_group(site, launch_id=_LAUNCH, cycle_id=cycle_id, targets=targets, period_seconds=30)
+    original = present[0]
+    admitted = admit_online_mr_round(site, original, launch_id=_LAUNCH, **_SOURCE)
+    finish_collection_task(site, admitted, outcome="CANCELLED")
+    _confirm(site, original, admitted)
+    successor = create_online_mr_group(site, launch_id=_REOPENED, cycle_id=cycle_id, targets=targets, period_seconds=30)
+    assert present != successor
+    cold = _ReadOnlySite(site.directory, site.site_id, Event())
+    tasks = site.directory / "tasks.sqlite3"
+    before = tasks.read_bytes()
+
+    assert read_online_mr_resident_cycle(cold, **selection) == present
+    assert read_online_mr_resident_cycle(cold, **(selection | {"launch_id": _REOPENED})) == successor
+    assert read_online_mr_resident_cycle(cold, **(selection | {"cycle_id": "e" * 32})) is None
+    for wrong in ({"target_ids": ((17, 23), *target_ids[1:])}, {"period_seconds": 31}):
+        with pytest.raises(PermissionError, match="original resident plan"):
+            read_online_mr_resident_cycle(cold, **(selection | wrong))
+    if size == 2:
+        with pytest.raises(PermissionError, match="original resident plan"):
+            read_online_mr_resident_cycle(cold, **(selection | {"target_ids": target_ids[::-1]}))
+    different_size = tuple(target[:2] for target in candidates[:3 - size])
+    with pytest.raises(ValueError, match="original cycle"):
+        read_online_mr_resident_cycle(cold, **(selection | {"target_ids": different_size}))
+
+    stored, rounds, cursor = read_online_mr_session(cold, original.online_session_id)
+    assert stored == original and stored.read_state(_REOPENED) == "INTERRUPTED" and cursor is None
+    (first_round,) = rounds
+    assert (first_round.task_id, first_round.session_id, first_round.outcome, first_round.confirmed) == (
+        admitted.task_id, admitted.session_id, "CANCELLED", True,
+    )
+    with pytest.raises(PermissionError, match="session or launch changed"):
+        admit_online_mr_round(cold, stored, launch_id=_REOPENED, **_SOURCE)
+    assert tasks.read_bytes() == before
 
 
 def test_restart_reads_only_exact_ordered_rounds_and_keeps_interruption(site):

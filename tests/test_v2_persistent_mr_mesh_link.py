@@ -1988,7 +1988,7 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             return json.loads(output.getvalue())["status"]
         assert start_cycle("PRIMARY","1"*32)=="failed"
         assert host.calls==1
-        assert start_cycle("BACKUP","2"*32)=="accepted"
+        owner.cycle.start_resident("2" * 32, cycles.parse_mesh_cycle_target(target), 5)
         cycle_path="/api/v2/integer/catalog/mesh-cycle/mr-mesh-link"
         cycle_params={"site_id":"8","requested_launch_id":launch}
         def wait_for(condition):
@@ -2031,6 +2031,7 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             assert page.status_code==200 and page.headers["cache-control"]=="no-store",page.text
             page=page.json()
             assert page["state"]=="RUNNING" and page["target"]==target and page["next_round"]==1
+            assert "group" not in page
             history = client.get(f"{cycle_path}/sessions", params=cycle_params)
             assert history.status_code == 200 and history.json()["items"] == []
             head,=page["items"]
@@ -2068,6 +2069,13 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         with monkeypatch.context() as isolated:
             isolated.setattr(cycles,"ProductSshCredentialStore",lambda *_:pytest.fail("historical read opened credentials"))
             cycles.install_runtime_mesh_cycles(cold_app,view,cold_launch,scheduler=scheduler,mr=cold_owner,ac=None)
+            resident_scope = dict(origin_launch_id=launch, cycle_id="2" * 32,
+                                  target_ids=((int(target["device_id"]), int(target["address_id"])),), period_seconds=5)
+            original, = cold_owner.cycle.read_resident_sessions(**resident_scope)
+            assert str(original.online_session_id) == online_id and original.read_state(cold_launch) == "INTERRUPTED"
+            assert cold_owner.cycle.read_resident_sessions(**(resident_scope | {"origin_launch_id": cold_launch})) is None
+            with pytest.raises(PermissionError, match="original resident plan"):
+                cold_owner.cycle.read_resident_sessions(**(resident_scope | {"period_seconds": 6}))
             install_runtime_mr_history(cold_app,cold_runtime,lease_active=view.active)
             from netconsole.backend.v2_product_tasks_history import install_persisted_task_history
             install_persisted_task_history(cold_app,view,cold_launch,cold_runtime)
@@ -2469,7 +2477,8 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
                 assert [item["online_session_id"] for item in groups["members"]] == group_ids
                 assert [item["target"] for item in groups["members"]] == [target, target2]
                 assert cold.get(pair_url.replace(launch, cold_launch), params=cold_scope).status_code == 404
-                assert cold.get(pair_url.replace("f" * 32, "2" * 32), params=cold_scope).status_code == 404
+                assert cold.get(pair_url.replace("f" * 32, "0" * 32), params=cold_scope).status_code == 404
+                assert cold.get(pair_url.replace("f" * 32, "2" * 32), params=cold_scope).status_code == 409
                 for member, result in zip(groups["members"], group["members"], strict=True):
                     detail = cold.get(f"{cycle_path}/sessions/{member['online_session_id']}", params=cold_scope).json()
                     row, = detail["items"]
