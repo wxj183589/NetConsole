@@ -286,9 +286,36 @@ def test_runtime_config_exact_private_prepare_raw_facts_and_rejected_capture(ord
         payload=client.get(path+"/"+first["task_id"],params=reopened_params,headers=reopened_headers)
         assert payload.status_code==200 and payload.json()["running"]==body["running"]
 
+        from hashlib import sha256
+        # The configuration-center Raw action seeks just above the selected session in persisted Tasks.
+        selected=next(row for row in history.json()["items"] if row["task_id"]==first["task_id"])
+        task_scope={"site_id":params["site_id"],"requested_launch_id":cold_launch}
+        task_page=client.get("/api/v2/integer/tasks/history",headers=reopened_headers,params=task_scope|{
+            "operation":"CONFIG_SNAPSHOT","state":"COMPLETED","device_id":str(device),"limit":50,
+            "before_session_id":str(int(selected["session_id"])+1),
+        })
+        assert task_page.status_code==200,task_page.text
+        assert len(task_page.json()["items"])==1
+        task=task_page.json()["items"][0]
+        assert tuple(str(task[key]) for key in ("task_id","session_id","device_id","address_id","completed_at_ns"))==(
+            selected["task_id"],selected["session_id"],str(device),str(backup),selected["observed_at_ns"],
+        )
+        assert (task["state"],task["outcome"],task["fact_count"],task["raw_receipt_sha256"])==(
+            "COMPLETED","OBSERVED",2,first["raw_receipt_sha256"],
+        )
+        raw_path=f"/api/v2/integer/tasks/history/{selected['task_id']}/raw"
+        raw_scope=task_scope|{"session_id":selected["session_id"],"receipt_sha256":task["raw_receipt_sha256"]}
+        raw=client.get(raw_path,params=raw_scope,headers=reopened_headers)
+        assert raw.status_code==200,raw.text
+        assert raw.headers["x-netconsole-raw-receipt-sha256"]==task["raw_receipt_sha256"]
+        assert raw.headers["x-netconsole-raw-payload-sha256"]==sha256(raw.content).hexdigest()
+        assert raw.json()["scope"]["address_id"]==backup
+        assert [item["output"] for item in raw.json()["commands"]]==[_RUNNING,_SAVED]
+        assert client.get(raw_path,params=raw_scope|{"session_id":second["session_id"]},headers=reopened_headers).status_code==409
+        assert client.get(raw_path,params=raw_scope|{"receipt_sha256":"0"*64},headers=reopened_headers).status_code==409
+
         cold_diff=client.get(path+"/compare",params=comparison|{"requested_launch_id":cold_launch},headers=reopened_headers)
         assert cold_diff.status_code==200 and cold_diff.json()["comparison"]["summary"]["modified"]==1
-        from hashlib import sha256
         txt=client.get(path+"/"+first["task_id"]+"/export",params=reopened_params|{"config_type":"running","format":"txt"},headers=reopened_headers)
         assert txt.status_code==200 and txt.content==body["running"].encode()
         assert txt.headers["x-netconsole-content-sha256"]==sha256(txt.content).hexdigest()

@@ -1,4 +1,6 @@
 import { apiRequest } from './client'
+import { validIntegerId } from './v2IntegerCatalog'
+import { readPersistedTaskHistory } from './v2PersistentTaskHistory'
 import type { ConfigDiffRow, ConfigDiffSummary } from '../types/configCollection'
 
 export interface ConfigTarget { siteId:string;launchId:string;deviceId:string;addressId:string }
@@ -64,6 +66,26 @@ export async function listNativeConfigHistory(target:ConfigTarget,signal?:AbortS
     previous=row
   }
   return {items:value.items,has_more:value.has_more}
+}
+
+export async function readNativeConfigRawReceipt(target: ConfigTarget, row: ConfigHistoryItem, signal: AbortSignal) {
+  if (row.outcome !== 'OBSERVED' || row.fact_count !== 2 || !validIntegerId(row.task_id)
+    || !validIntegerId(row.session_id) || !validIntegerId(row.observed_at_ns)
+    || !validIntegerId(target.deviceId) || !validIntegerId(target.addressId)) {
+    throw new Error('配置快照 Raw 身份无效')
+  }
+  // Seek immediately above the selected session so an old snapshot does not require paging through newer tasks.
+  const nextSession = String(BigInt(row.session_id) + 1n)
+  const page = await readPersistedTaskHistory(target, {
+    operation: 'CONFIG_SNAPSHOT', state: 'COMPLETED', target: { deviceId: target.deviceId },
+    cursor: validIntegerId(nextSession) ? nextSession : null, signal,
+  })
+  const task = page.items.find(item => String(item.session_id) === row.session_id && String(item.task_id) === row.task_id)
+  if (!task || String(task.address_id) !== target.addressId || task.outcome !== 'OBSERVED' || task.fact_count !== 2
+    || String(task.completed_at_ns) !== row.observed_at_ns || !task.raw_receipt_sha256) {
+    throw new Error('配置快照 Raw 收据未核实')
+  }
+  return task.raw_receipt_sha256
 }
 export async function readNativeConfigContent(target:ConfigTarget,taskId:string,signal?:AbortSignal) {
   if (!id(taskId)) throw new Error('配置快照标识无效')

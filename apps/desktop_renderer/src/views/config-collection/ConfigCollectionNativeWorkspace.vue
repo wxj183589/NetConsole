@@ -15,7 +15,9 @@ import { getRuntimeConfig,getPlatformAdapter,onPlatformRuntimeStatusChanged } fr
 import { apiRequest } from '../../api/client'
 import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import { listIntegerInventory,getIntegerInventoryDetail,type InventoryDevice,type InventoryDetail } from '../../api/v2DeviceInventory'
-import { listNativeConfigHistory,readNativeConfigContent,compareNativeConfigs,exportNativeConfig,type ConfigTarget,type ConfigHistoryItem,type NativeConfigContent,type ConfigSnapshotChoice,readConfigBatch,previewConfigBatch,type ConfigBatchStatus,type ConfigBatchItem } from '../../api/v2ConfigSnapshot'
+import { listNativeConfigHistory,readNativeConfigContent,readNativeConfigRawReceipt,compareNativeConfigs,exportNativeConfig,type ConfigTarget,type ConfigHistoryItem,type NativeConfigContent,type ConfigSnapshotChoice,readConfigBatch,previewConfigBatch,type ConfigBatchStatus,type ConfigBatchItem } from '../../api/v2ConfigSnapshot'
+import { getV2PersistedTaskRawEvidence } from '../../api/v2CollectionHistory'
+import { decodeV2HistoryRawText } from '../../api/v2HistoryRawText'
 import { integerQuickPingIdText } from '../../api/v2IntegerCatalog'
 
 function configuredScope() {
@@ -247,7 +249,7 @@ const historyColumns:NcTableColumn<ConfigHistoryItem>[]=[
   {key:'selection',label:'',type:'selection',valueType:'selection',hideable:false},
   {key:'observed_at_ns',label:'采集时间',valueType:'text',displayValue:row=>new Date(Number(BigInt(row.observed_at_ns)/1000000n)).toLocaleString()},
   {key:'outcome',label:'状态',valueType:'text',displayValue:row=>({OBSERVED:'运行配置 + 保存配置',RAW_ONLY:'仅原始结果已保存',FAILED:'失败',CANCELLED:'取消',DRAIN_UNCONFIRMED:'未确认结束'})[row.outcome]},
-  {key:'actions',label:'操作',valueType:'actions',cellKind:'actions',actionLabels:['查看','设为左侧','设为右侧','下载 TXT'],minWidth:250},
+  {key:'actions',label:'操作',valueType:'actions',cellKind:'actions',actionLabels:['查看','设为左侧','设为右侧','下载 TXT','查看 Raw','保存 Raw'],minWidth:370},
 ]
 const model=computed(()=> content.value?.comparison ? configCollectionDiffModel({comparisonId:content.value.task_id,
   originalLabel:'保存配置 (saved)',modifiedLabel:'运行配置 (running)',originalText:content.value.saved,modifiedText:content.value.running,
@@ -463,6 +465,63 @@ function completeHistoryRow(row:ConfigHistoryItem){
 function downloadableHistory(row:ConfigHistoryItem){
   return histories.value.includes(row)&&completeHistoryRow(row)&&!!snapshotChoice(row)
 }
+
+const rawHistoryGuard = shallowRef<() => boolean>()
+const rawHistoryPending = ref(false)
+const rawHistoryPreview = ref<{ taskId: string; text: string; truncated: boolean }>()
+const rawHistoryNotice = ref('')
+let rawHistoryRequest: AbortController | undefined
+watch(() => rawHistoryGuard.value?.(), valid => {
+  if (valid === false) {
+    rawHistoryRequest?.abort()
+    rawHistoryGuard.value = undefined
+    rawHistoryPreview.value = undefined
+    rawHistoryNotice.value = ''
+  }
+}, { flush: 'sync' })
+
+async function openHistoryRaw(row: ConfigHistoryItem, action: 'preview' | 'save') {
+  const scope = historyTarget()
+  if (!scope || rawHistoryPending.value || historyLoading.value || !downloadableHistory(row)) return
+  const frozen = { ...row }
+  const kind = snapshotType.value
+  const call = rawHistoryRequest = new AbortController()
+  const bound = () => scopeSame(scope) && sameHistory(scope) && snapshotType.value === kind
+    && downloadableHistory(row) && row.task_id === frozen.task_id && row.session_id === frozen.session_id
+    && row.observed_at_ns === frozen.observed_at_ns
+  const current = () => rawHistoryGuard.value === bound && bound() && !call.signal.aborted
+  rawHistoryGuard.value = bound
+  rawHistoryPending.value = true
+  rawHistoryPreview.value = undefined
+  rawHistoryNotice.value = ''
+  try {
+    const receipt = await readNativeConfigRawReceipt(scope, frozen, call.signal)
+    if (!current()) return
+    if (action === 'preview') {
+      const bytes = await getV2PersistedTaskRawEvidence(scope, frozen.task_id, frozen.session_id, receipt, call.signal)
+      if (current()) {
+        const text = decodeV2HistoryRawText(bytes)
+        const limit = 64 * 1024
+        rawHistoryPreview.value = { taskId: frozen.task_id, text: text.slice(0, limit), truncated: text.length > limit }
+      }
+      return
+    }
+    const result = await getPlatformAdapter().downloadBackendResource({
+      apiPath: '/api/v2/integer/tasks/history/' + frozen.task_id + '/raw',
+      query: { site_id: scope.siteId, requested_launch_id: scope.launchId,
+        session_id: frozen.session_id, receipt_sha256: receipt },
+      suggestedName: 'NetConsole-V2-CONFIG_SNAPSHOT-' + frozen.task_id + '.raw',
+    })
+    if (!current()) return
+    if (result.status === 'saved') rawHistoryNotice.value = '已核验并保存所选配置采集 Raw。'
+    else if (result.status === 'started') rawHistoryNotice.value = '浏览器已开始下载所选配置采集 Raw。'
+    else if (result.status === 'failed') rawHistoryNotice.value = '配置采集 Raw 保存未确认，请重试。'
+  } catch {
+    if (current()) rawHistoryNotice.value = '配置采集 Raw 证据未核实，请重试。'
+  } finally {
+    rawHistoryPending.value = false
+  }
+}
 watch(()=>historyExportGuard.value?.(),valid=>{
   if(valid===false){historyExportGuard.value=undefined;error.value='';message.value=''}
 },{flush:'sync'})
@@ -560,7 +619,7 @@ onMounted(()=>{
   })
   void load();void refreshGroup()
 })
-onBeforeUnmount(()=>{disposed=true;unsubscribeRuntime?.();resetGroup();generation++;listRequest?.abort();detailRequest?.abort();historyRequest?.abort();contentRequest?.abort();comparisonRequest?.abort()})
+onBeforeUnmount(()=>{disposed=true;unsubscribeRuntime?.();resetGroup();generation++;listRequest?.abort();detailRequest?.abort();historyRequest?.abort();contentRequest?.abort();comparisonRequest?.abort();rawHistoryRequest?.abort()})
 </script>
 <template>
 <section class="config-collection">
@@ -600,9 +659,14 @@ onBeforeUnmount(()=>{disposed=true;unsubscribeRuntime?.();resetGroup();generatio
       </div>
       <p v-if="checkedSnapshots.length" role="status" data-testid="config-checked-snapshots">{{checkedPair?t('config.history.checked_pair','已选择两条快照用于比较'):t('config.history.choose_two','请选择当前历史中的两条完整快照')}}<el-button link @click="clearHistorySelection">{{t('config.history.clear_selection','清空勾选')}}</el-button></p>
       <NcDataTable ref="historyTable" :data="histories" :columns="historyColumns" table-id="config-snapshots" route-key="/config-collection" row-key="task_id" height="100%" @selection-change="selectSnapshots">
-        <template #cell-actions="{row}"><el-button link :disabled="!completeHistoryRow(row)" @click="chooseSnapshot(row,'left')">设为左侧</el-button><el-button link :disabled="!completeHistoryRow(row)" @click="chooseSnapshot(row,'right')">设为右侧</el-button><el-button link type="primary" :icon="View" :disabled="!downloadableHistory(row)" @click="view(row)">查看</el-button><el-button link :disabled="exporting||historyLoading||!downloadableHistory(row)" @click="exportHistory(row)">{{t('config.history.download_txt','下载 TXT')}}</el-button></template>
+        <template #cell-actions="{row}">
+          <el-button link :disabled="!completeHistoryRow(row)" @click="chooseSnapshot(row,'left')">设为左侧</el-button><el-button link :disabled="!completeHistoryRow(row)" @click="chooseSnapshot(row,'right')">设为右侧</el-button><el-button link type="primary" :icon="View" :disabled="!downloadableHistory(row)" @click="view(row)">查看</el-button><el-button link :disabled="exporting||historyLoading||!downloadableHistory(row)" @click="exportHistory(row)">{{t('config.history.download_txt','下载 TXT')}}</el-button>
+          <el-button link data-testid="config-history-raw-preview" :disabled="rawHistoryPending||historyLoading||!downloadableHistory(row)" @click="openHistoryRaw(row,'preview')">查看 Raw</el-button>
+          <el-button link data-testid="config-history-raw-save" :disabled="rawHistoryPending||historyLoading||!downloadableHistory(row)" @click="openHistoryRaw(row,'save')">保存 Raw</el-button>
+        </template>
       </NcDataTable>
       <el-button v-if="historyMore" data-testid="config-history-more" :disabled="busy||historyLoading" :loading="historyLoading" @click="loadHistory(true)">{{t('config.history.load_more','加载更早历史')}}</el-button>
+      <p v-if="rawHistoryNotice" role="status">{{rawHistoryNotice}}</p>
     </div>
   </div>
   <div v-if="available&&batchAvailable&&kind!=='mr'&&!retiredHistoryMode" class="content-card" data-testid="config-batch">
@@ -625,6 +689,14 @@ onBeforeUnmount(()=>{disposed=true;unsubscribeRuntime?.();resetGroup();generatio
     <el-alert v-if="batchTaskError" :title="batchTaskError" type="warning" :closable="false"/>
     <div v-if="batchTaskEvidence" data-testid="config-batch-task-evidence">任务 {{batchTaskEvidence.task_id}} · Session {{batchTaskEvidence.session_id}} · {{batchTaskEvidence.state}} · {{batchTaskEvidence.outcome||'—'}} · Facts {{batchTaskEvidence.fact_count??'—'}}</div>
   </div>
+  <section v-if="rawHistoryPreview" class="content-card">
+    <div class="card-heading">
+      <h2>配置快照 Raw · Task {{rawHistoryPreview.taskId}}</h2>
+      <el-button @click="rawHistoryPreview=undefined">关闭</el-button>
+    </div>
+    <p v-if="rawHistoryPreview.truncated">预览已截断。保存 Raw 可获取完整文件。</p>
+    <pre class="code-panel raw-panel" data-testid="config-history-raw-text">{{rawHistoryPreview.text}}</pre>
+  </section>
   <div v-if="content||crossModel" class="content-card result-card">
     <div class="card-heading"><div><h2>配置结果</h2><p v-if="content" data-testid="config-result-source">{{t('config.snapshot.source_device','设备 ID')}} {{content.device_id}} · {{t('config.snapshot.source_address','地址 ID')}} {{content.address_id}} · Task {{content.task_id}}</p><p v-else>已核验的原始配置快照</p></div><div class="heading-actions">
       <template v-if="content"><el-button @click="resultKind='running'">运行配置</el-button><el-button @click="resultKind='saved'">保存配置</el-button><el-button :disabled="!model" @click="resultKind='compare'">对比差异</el-button></template><el-button :loading="exporting" @click="exportDisplayed('txt')">导出 TXT</el-button><el-button :loading="exporting" @click="exportDisplayed('json')">导出 JSON</el-button><el-button @click="content=undefined;crossModel=undefined">清空</el-button>
@@ -643,6 +715,7 @@ onBeforeUnmount(()=>{disposed=true;unsubscribeRuntime?.();resetGroup();generatio
 .main-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;flex:1;min-height:420px}
 .content-card{border:1px solid var(--el-border-color);border-radius:6px;padding:12px;display:flex;flex-direction:column;gap:10px;min-width:0;min-height:0}
 .device-card,.snapshot-card{min-height:350px}.device-card.is-collapsed{min-height:0}.device-selection-body{display:flex;min-height:0;flex:1;flex-direction:column}.device-selection-body>.nc-data-table{min-height:0;flex:1}.result-card{min-height:320px}.code-panel{max-height:520px;overflow:auto;white-space:pre-wrap;margin:0;background:var(--el-fill-color-light);padding:12px}
+.raw-panel{overflow-wrap:anywhere}
 .heading-actions .el-input,.heading-actions .el-select{width:180px}
 .comparison-basket{display:grid;grid-template-columns:1fr 1fr auto;gap:8px;align-items:center}.snapshot-choice{display:flex;min-width:0;flex-direction:column;border:1px solid var(--el-border-color-light);padding:8px}.snapshot-choice strong{overflow:hidden;text-overflow:ellipsis}.snapshot-choice span{color:var(--el-text-color-secondary)}
 @media(max-width:1200px){.main-grid{grid-template-columns:1fr;min-height:0}.main-grid.is-device-collapsed{flex:0 0 auto}}

@@ -4,11 +4,11 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { clearSiteContext, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
 import type { ConfigHistoryItem } from '../../api/v2ConfigSnapshot'
 
-const m=vi.hoisted(()=>({list:vi.fn(),detail:vi.fn(),history:vi.fn(),compare:vi.fn(),content:vi.fn(),exportFile:vi.fn(),clearSelection:vi.fn()}))
+const m=vi.hoisted(()=>({list:vi.fn(),detail:vi.fn(),history:vi.fn(),compare:vi.fn(),content:vi.fn(),exportFile:vi.fn(),rawReceipt:vi.fn(),download:vi.fn(),clearSelection:vi.fn()}))
 const site='8',launch='a'.repeat(32)
-vi.mock('../../platform/runtime',()=>({getRuntimeConfig:()=>({hostType:'electron',integerPersistentReadOnly:{siteId:'8',launchId:'a'.repeat(32)},v2RuntimeCollectionOperations:['config-snapshot']}),onPlatformRuntimeStatusChanged:()=>()=>undefined,getPlatformAdapter:()=>({})}))
+vi.mock('../../platform/runtime',()=>({getRuntimeConfig:()=>({hostType:'electron',integerPersistentReadOnly:{siteId:'8',launchId:'a'.repeat(32)},v2RuntimeCollectionOperations:['config-snapshot']}),onPlatformRuntimeStatusChanged:()=>()=>undefined,getPlatformAdapter:()=>({downloadBackendResource:m.download})}))
 vi.mock('../../api/v2DeviceInventory',()=>({listIntegerInventory:m.list,getIntegerInventoryDetail:m.detail}))
-vi.mock('../../api/v2ConfigSnapshot',()=>({listNativeConfigHistory:m.history,readNativeConfigContent:m.content,compareNativeConfigs:m.compare,exportNativeConfig:m.exportFile,readConfigBatch:vi.fn(),previewConfigBatch:vi.fn()}))
+vi.mock('../../api/v2ConfigSnapshot',()=>({listNativeConfigHistory:m.history,readNativeConfigContent:m.content,readNativeConfigRawReceipt:m.rawReceipt,compareNativeConfigs:m.compare,exportNativeConfig:m.exportFile,readConfigBatch:vi.fn(),previewConfigBatch:vi.fn()}))
 vi.mock('../../components/config-diff/ConfigDiffViewer.vue',()=>({default:{name:'ConfigDiffViewer',props:['model'],template:'<div data-testid="selection-diff" />'}}))
 import ConfigCollectionNativeWorkspace from './ConfigCollectionNativeWorkspace.vue'
 
@@ -172,7 +172,7 @@ it.each(['device','address','type','refresh','scope','row'] as const)('discards 
     expect(wrapper.text()).not.toContain('配置证据已保存到选择的本机文件')
   }finally{wrapper.unmount()}
 })
-it.each(['RAW_ONLY','incomplete','task','session'] as const)('refuses history download with %s evidence',async invalid=>{
+it.each(['RAW_ONLY','incomplete','task','session'] as const)('refuses history export and Raw actions with %s evidence',async invalid=>{
   const {wrapper,rows,click,choose}=open()
   try{
     await flushPromises();await choose()
@@ -183,5 +183,30 @@ it.each(['RAW_ONLY','incomplete','task','session'] as const)('refuses history do
     if(invalid==='session')row.session_id='01'
     await flushPromises();await click('下载 TXT');await flushPromises()
     expect(m.exportFile).not.toHaveBeenCalled()
+    for(const action of ['preview','save']){
+      const button=wrapper.findAll('[data-testid="config-history-raw-'+action+'"]')[0]!
+      expect(button.attributes('disabled')).toBe('')
+      await button.trigger('click')
+    }
+    expect(m.rawReceipt).not.toHaveBeenCalled()
+  }finally{wrapper.unmount()}
+})
+
+it('drops a late native Raw save result after rebinding the site',async()=>{
+  const {wrapper,choose}=open()
+  let finish!:(result:{status:'saved'})=>void
+  m.rawReceipt.mockResolvedValueOnce('d'.repeat(64))
+  m.download.mockReturnValueOnce(new Promise(resolve=>{finish=resolve}))
+  try{
+    await flushPromises();await choose()
+    await wrapper.findAll('[data-testid="config-history-raw-save"]')[0]!.trigger('click')
+    await flushPromises()
+    expect(m.download).toHaveBeenCalledTimes(1)
+    setActiveSiteContext({site_id:'9',display_name:'Other',revision:launch})
+    setActiveSiteContext({site_id:site,display_name:'Returned',revision:launch})
+    await flushPromises();await choose()
+    finish({status:'saved'});await flushPromises()
+    expect(wrapper.text()).not.toContain('已核验并保存所选配置采集 Raw')
+    expect(wrapper.findAll('[data-testid="config-history-raw-save"]')[0]!.attributes('disabled')).toBeUndefined()
   }finally{wrapper.unmount()}
 })
