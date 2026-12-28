@@ -23,6 +23,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
 
 _OPERATION = "MR_MESH_LINK"
 ONLINE_MR_PRE_DISPATCH_RECOVERY_ERROR = "OWNER_EXITED_BEFORE_DISPATCH"
+_PRE_DISPATCH_CANCELLATION_REASONS = (ONLINE_MR_PRE_DISPATCH_RECOVERY_ERROR, "owner_stopped_before_dispatch")
 _TERMINAL = {"OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY", "FAILED": "FAILED", "CANCELLED": "CANCELLED"}
 _SESSION_COLUMNS = """m.online_session_id,m.launch_id,m.device_id,m.address_id,m.role,m.address,
                        m.period_seconds,m.state,m.created_at_ns,m.closed_at_ns"""
@@ -313,7 +314,7 @@ def recover_online_mr_pre_dispatch_round(
         else:
             if (task_state != "CANCELLED" or outcome != "CANCELLED" or fact_count is not None or completed is None
                     or any(value is not None for value in (raw_receipt, raw_file, receipt_file, raw_locator))
-                    or stored_error != ONLINE_MR_PRE_DISPATCH_RECOVERY_ERROR):
+                    or stored_error not in _PRE_DISPATCH_CANCELLATION_REASONS):
                 raise PermissionError("Online MR restart Task is not an exact no-Raw pre-dispatch cancellation")
             expected_history = (
                 task_id, session_id, site.site_id, operation, source, generation, admitted_device,
@@ -349,12 +350,12 @@ def read_online_mr_pre_dispatch_recovery_candidates(site, *, current_launch_id, 
                  JOIN collection_admissions AS a USING(task_id) JOIN tasks AS t USING(task_id)
                 WHERE r.confirmed=0 AND r.task_id>? AND m.launch_id<>? AND m.state IN ('RUNNING','DRAIN_UNCONFIRMED')
                   AND a.operation=? AND a.source_id=? AND a.generation_id=? AND t.state='CANCELLED'
-                  AND a.outcome='CANCELLED' AND a.error_code=? AND a.started_at_ns IS NULL
+                  AND a.outcome='CANCELLED' AND a.error_code IN (?,?) AND a.started_at_ns IS NULL
                   AND a.fact_count IS NULL AND a.raw_receipt_sha256 IS NULL AND a.raw_file_id IS NULL
                   AND a.receipt_file_id IS NULL AND a.raw_locator IS NULL
                 ORDER BY r.task_id LIMIT ?""",
             (after_task_id, current_launch_id, _OPERATION, source_id, generation_id,
-             ONLINE_MR_PRE_DISPATCH_RECOVERY_ERROR, limit),
+             *_PRE_DISPATCH_CANCELLATION_REASONS, limit),
         ).fetchall()
     if not site.active():
         raise PermissionError("Online MR recovery page ended with its Tasks lease")

@@ -1159,6 +1159,76 @@ def test_shutdown_before_mr_dispatch_cancels_prepared_admission_without_command(
     assert host.calls==0 and raw.read_bytes()==receipt.read_bytes()==b""
 
 
+@pytest.mark.parametrize("fault", [None, "same_launch", "source", "started", "other_reason", "history"])
+def test_online_mr_restart_confirms_exact_owner_cancelled_before_dispatch(formal_mr_owner, fault):
+    from netconsole.backend.v2_product_runtime_mr_mesh_recovery import recover_prior_mr_mesh_pre_dispatch_tasks
+    from netconsole.repositories.v2_online_mr_sessions import create_online_mr_session, read_online_mr_session
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task, read_collection_task
+
+    site, slot, raw, receipt, events, _, host, bind = formal_mr_owner
+    launch_id = "a" * 32
+    with mesh._reserve_persistent_v2_collector(
+        slot.reservation, approved_static_file_id=slot.static_file_id, approved_tasks_file_id=slot.tasks_file_id,
+    ) as view:
+        session = create_online_mr_session(
+            view, launch_id=launch_id, device_id=slot.target.device_id, address_id=slot.target.address_id,
+            role=slot.target.role, address=slot.address, period_seconds=30,
+        )
+    with closing(site._open("tasks", writable=True)) as db, db:
+        db.execute("INSERT INTO mr_online_session_rounds(online_session_id,round_number,task_id,session_id) VALUES(?,1,?,?)",
+                   (session.online_session_id, slot.task_id, slot.session_id))
+
+    owner = bind()
+    owner.request_shutdown()
+    assert owner.shutdown_drained
+    if fault == "started":
+        with closing(site._open("tasks", writable=True)) as db, db:
+            db.execute("UPDATE collection_admissions SET started_at_ns=admitted_at_ns WHERE task_id=?", (slot.task_id,))
+    if fault == "other_reason":
+        with closing(site._open("tasks", writable=True)) as db, db:
+            db.execute("UPDATE collection_admissions SET error_code='InterruptedError' WHERE task_id=?", (slot.task_id,))
+    if fault == "history":
+        with closing(site._open("history", writable=True)) as db, db:
+            db.execute("UPDATE collection_history_index SET address_id=999 WHERE task_id=?", (slot.task_id,))
+
+    class Runtime:
+        launch_id = "a" * 32 if fault == "same_launch" else "b" * 32
+
+        @contextmanager
+        def hold_site(self, *, exclusive=True):
+            assert exclusive
+            with mesh._reserve_persistent_v2_collector(
+                slot.reservation, approved_static_file_id=slot.static_file_id, approved_tasks_file_id=slot.tasks_file_id,
+            ) as view:
+                yield view, None, None
+
+        @contextmanager
+        def hold_local_source(self, _site):
+            source = slot.target.source
+            yield SimpleNamespace(source_id=source.source_id + (fault == "source"), generation_id=source.generation_id)
+
+    runtime = Runtime()
+    with runtime.hold_site() as (view, _, __):
+        before_task = read_collection_task(view, slot.task_id)
+        before_history = read_collection_history_task(view, slot.task_id)
+    assert (before_task.state, before_history.outcome) == ("CANCELLED", "CANCELLED")
+    assert recover_prior_mr_mesh_pre_dispatch_tasks(runtime) == (
+        (1, 0) if fault is None else (0, int(fault == "history"))
+    )
+    with runtime.hold_site() as (view, _, __):
+        saved, rounds, _ = read_online_mr_session(view, session.online_session_id)
+        recovered, = rounds
+        assert saved == session and recovered.confirmed is (fault is None)
+        assert (recovered.task_id, recovered.session_id, recovered.outcome, recovered.raw_receipt_sha256) == (
+            slot.task_id, slot.session_id, "CANCELLED", None,
+        )
+        assert read_collection_task(view, slot.task_id) == before_task
+        assert read_collection_history_task(view, slot.task_id) == before_history
+    if fault is None:
+        assert recover_prior_mr_mesh_pre_dispatch_tasks(runtime) == (0, 0)
+    assert host.calls == 0 and events == [] and raw.read_bytes() == receipt.read_bytes() == b""
+
+
 def test_mr_queued_scheduler_visible_with_prepared_task_and_stop_cancels_without_capture(formal_mr_owner, monkeypatch):
     from threading import Thread
     from time import monotonic, sleep
