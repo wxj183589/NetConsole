@@ -724,6 +724,8 @@ def test_new_runtime_cancels_only_exact_mr_mesh_admissions_before_dispatch(nativ
     )
 
     class Runtime:
+        launch_id = "d" * 32
+
         @contextmanager
         def hold_site(self, *, exclusive=False):
             assert exclusive
