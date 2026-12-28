@@ -912,6 +912,29 @@ it('advances formal Mesh History with the exact timestamp and task cursor', asyn
   wrapper.unmount()
 })
 
+it('keeps the last formal History page and cursor when continuation fails', async () => {
+  const meshProps = { ...props, operation: 'MR_MESH_LINK' as const }
+  const first = {
+    site_id: meshProps.siteId, launch_id: meshProps.launchId, operation: meshProps.operation,
+    device_id: meshProps.deviceId, address_id: meshProps.addressId, evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX' as const,
+    items: [{ task_id: '12', session_id: '13', site_id: meshProps.siteId, operation: meshProps.operation,
+      source_id: null, generation_id: null, device_id: meshProps.deviceId, address_id: meshProps.addressId,
+      role: 'PRIMARY' as const, observed_at_ns: '101', outcome: 'OBSERVED' as const, fact_count: 2,
+      raw_receipt_sha256: 'a'.repeat(64), raw_file_id: null, receipt_file_id: null, raw_locator: 'mesh/session-13/1.raw' }],
+    next_cursor: { observed_at_ns: '101', task_id: '12' },
+  }
+  mocks.getV2CollectionHistory.mockResolvedValueOnce(first).mockRejectedValueOnce(new Error('continuation unavailable'))
+  const wrapper = mount(Panel, { props: meshProps })
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+  await wrapper.get('[data-testid="collection-history-next"]').trigger('click')
+  await flushPromises()
+  expect(wrapper.get('tbody tr').findAll('td')[1]!.text()).toBe('12')
+  expect(wrapper.find('[data-testid="collection-history-next"]').exists()).toBe(true)
+  expect(wrapper.get('[role="alert"]').text()).toContain('continuation unavailable')
+  wrapper.unmount()
+})
+
 it('reads only reconciled imported AC in the selected time range and clears evidence on device change', async () => {
   const meshProps={...props,operation:'AC_MESH_LINK' as const,addressRole:'BACKUP'}
   const item={task_id:'12',session_id:'13',site_id:props.siteId,operation:'AC_MESH_LINK',
