@@ -1132,16 +1132,18 @@ it('applies enrolled Syslog run and raw-session filters to every page and disabl
   wrapper.unmount()
 })
 
-const syslogRawCursor = { received_ns: '1797811200000000000', session_id: '9007199254740993', raw_stream_id: '9', sequence: '1' }
+const syslogRawCursor = { received_ns: '1797811200000000000', session_id: '9007199254740993', raw_stream_id: 9, sequence: 1 }
 const syslogRawRow = {
-  ...syslogRawCursor, received_ns: '1797811200123456789', sequence: '2', run_id: '41', segment_id: '21',
-  device_id: '17', address_id: '13', mapping_state: 'MAPPED', source_ip: '10.0.0.3', source_port: 45142,
+  ...syslogRawCursor, received_ns: '1797811200123456789', sequence: 2, run_id: 41, segment_id: 21,
+  device_id: 17, address_id: 13, mapping_state: 'MAPPED', source_ip: '10.0.0.3', source_port: 45142,
   transport: 'TCP', parse_state: 'PARSED', format: 'rfc5424', priority: 13, message: '链路变化',
   reported_time_text: null, device_time_with_offset: null, origin: 'MACHINE_RETURN',
   raw_evidence: { size: 12, sha256: 'a'.repeat(64), segment_receipt_sha256: 'b'.repeat(64) },
 } satisfies MappedSyslogFact
 const syslogRawAction = '[data-testid="syslog-history-raw-read"]'
 const syslogRawPreview = '[data-testid="syslog-history-raw-preview"]'
+const syslogRawSaveAction = '[data-testid="syslog-history-raw-save"]'
+const syslogRawSaveStatus = '[data-testid="syslog-history-raw-save-status"]'
 
 async function selectSyslogHistory(wrapper: ReturnType<typeof open>, syslogOnly: boolean) {
   await flushPromises()
@@ -1186,6 +1188,7 @@ it.each([
     await flushPromises()
     await click('查询回放')
     await click('下一页')
+    expect(wrapper.find(syslogRawSaveAction).exists()).toBe(false)
     const read = async () => { await wrapper.get(syslogRawAction).trigger('click'); await flushPromises() }
     readSyslogRaw.mockRejectedValueOnce(new Error('receipt mismatch'))
     await read()
@@ -1194,12 +1197,38 @@ it.each([
     expect(readSyslogRaw).toHaveBeenLastCalledWith(expected, fact, { after: syslogRawCursor, limit: 32, signal: expect.any(AbortSignal) })
     expect(wrapper.get('[role="alert"]').text()).toContain('所选 Syslog 原始报文核验失败，可重试。')
     expect(wrapper.find(syslogRawPreview).exists()).toBe(false)
+    expect(wrapper.find(syslogRawSaveAction).exists()).toBe(false)
 
     readSyslogRaw.mockResolvedValueOnce(new TextEncoder().encode(syslogRawRow.message))
     await read()
     expect(wrapper.get(syslogRawPreview).text()).toBe(syslogRawRow.message)
     expect(wrapper.text()).toContain('已核证 12 字节')
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(mocks.download).not.toHaveBeenCalled()
+
+    mocks.download.mockResolvedValueOnce({ status: 'cancelled' }).mockRejectedValueOnce(new Error('save failed'))
+    const save = async () => { await wrapper.get(syslogRawSaveAction).trigger('click'); await flushPromises() }
+    await save()
+    expect(mocks.download).toHaveBeenCalledExactlyOnceWith({
+      apiPath: '/api/v2/integer/history-index/syslog-facts',
+      query: expect.objectContaining({
+        site_id: '19', requested_launch_id: binding.launchId, device_id: '17', address_id: '13',
+        received_from_ns: '1797811200000000000', received_before_ns: '1797897600000000000', limit: '32',
+        run_id: '41', session_id: fact.session_id,
+        after_received_ns: syslogRawCursor.received_ns, after_session_id: syslogRawCursor.session_id,
+        after_raw_stream_id: String(syslogRawCursor.raw_stream_id), after_sequence: String(syslogRawCursor.sequence),
+        raw_run_id: '41', raw_segment_id: '21', raw_session_id: fact.session_id, raw_stream_id: '9', raw_sequence: '2',
+        raw_received_ns: fact.received_ns, raw_origin: fact.origin, raw_sha256: fact.raw_evidence.sha256,
+        segment_receipt_sha256: fact.raw_evidence.segment_receipt_sha256, ...(syslogOnly ? { transport: 'TCP', keyword: '链路' } : {}),
+      }),
+      suggestedName: 'NetConsole-V2-Syslog-41-9007199254740993-9-2.raw',
+      expectedSizeBytes: fact.raw_evidence.size, expectedSha256: fact.raw_evidence.sha256,
+    })
+    expect(wrapper.get(syslogRawSaveStatus).text()).toBe('已取消保存 Syslog 原始报文。')
+    await save()
+    expect(wrapper.get(syslogRawSaveStatus).text()).toBe('Syslog 原始报文保存失败，可重试。')
+    await save()
+    expect(wrapper.get(syslogRawSaveStatus).text()).toBe('已核验并保存所选 Syslog 原始报文。')
 
     let finish!: (bytes: Uint8Array) => void
     readSyslogRaw.mockReturnValueOnce(new Promise<Uint8Array>(resolve => { finish = resolve }))
@@ -1211,7 +1240,41 @@ it.each([
     finish(new TextEncoder().encode('stale Syslog'))
     await flushPromises()
     expect(wrapper.find(syslogRawPreview).exists()).toBe(false)
+    expect(wrapper.find(syslogRawSaveStatus).exists()).toBe(false)
     expect(wrapper.text()).not.toContain('stale Syslog')
+  } finally { wrapper.unmount() }
+})
+
+it.each(['filter', 'site'] as const)('discards a late Syslog Raw save response after switching $0', async change => {
+  mocks.ready.mockResolvedValue({ ...wire, status: 'ready', profile: 'persistent-readonly', model: 'netconsole-v2-integer', schema_version: 1, enrolled_history_read: true })
+  mocks.enrolledSyslog.mockResolvedValue({ evidence: 'ENROLLED_TASKS_RAW_FACTS_RECONCILED', items: [syslogRawRow], has_more: false })
+  readSyslogRaw.mockResolvedValueOnce(new TextEncoder().encode(syslogRawRow.message))
+  let finish!: (value: { status: 'saved' }) => void
+  mocks.download.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+  const wrapper = open(true)
+  try {
+    const { enter, click } = await selectSyslogHistory(wrapper, true)
+    await click('查询回放')
+    await wrapper.get(syslogRawAction).trigger('click'); await flushPromises()
+    await wrapper.get(syslogRawSaveAction).trigger('click'); await flushPromises()
+    expect(mocks.download).toHaveBeenCalledOnce()
+    expect(wrapper.get(syslogRawSaveAction).attributes('disabled')).toBeDefined()
+
+    if (change === 'filter') {
+      enter('Syslog 日志关键词', '链路')
+      await flushPromises()
+      await click('查询回放')
+      readSyslogRaw.mockResolvedValueOnce(new TextEncoder().encode(syslogRawRow.message))
+      await wrapper.get(syslogRawAction).trigger('click'); await flushPromises()
+      expect(wrapper.get(syslogRawPreview).text()).toBe(syslogRawRow.message)
+    } else siteContextState.value = 'switching'
+    await flushPromises()
+    finish({ status: 'saved' })
+    await flushPromises()
+    if (change === 'filter') expect(wrapper.get(syslogRawSaveAction).attributes('disabled')).toBeUndefined()
+    else expect(wrapper.find(syslogRawSaveAction).exists()).toBe(false)
+    expect(wrapper.find(syslogRawSaveStatus).exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('已核验并保存所选 Syslog 原始报文。')
   } finally { wrapper.unmount() }
 })
 
@@ -1220,7 +1283,7 @@ it.each(['ENROLLED_TASKS_RAW_FACTS_RECONCILED', 'MANIFEST_BOUND_COMMITTED_FACTS'
   const stopped = evidence === 'MANIFEST_BOUND_COMMITTED_FACTS'
   mocks.ready.mockResolvedValue({ ...wire, status: 'ready', profile: 'persistent-readonly', model: 'netconsole-v2-integer', schema_version: 1,
     enrolled_history_read: enrolled, stopped_copy_readonly: stopped })
-  const items = enrolled ? [{ ...syslogRawRow, raw_evidence: undefined }, { ...syslogRawRow, sequence: '3', origin: undefined }] : [syslogRawRow]
+  const items = enrolled ? [{ ...syslogRawRow, raw_evidence: undefined }, { ...syslogRawRow, sequence: 3, origin: undefined }] : [syslogRawRow]
   const reader = enrolled ? mocks.enrolledSyslog : stopped ? mocks.syslog : mocks.liveSyslog
   reader.mockResolvedValue({ items, has_more: false, next_cursor: null, evidence })
   const wrapper = open()
@@ -1230,6 +1293,7 @@ it.each(['ENROLLED_TASKS_RAW_FACTS_RECONCILED', 'MANIFEST_BOUND_COMMITTED_FACTS'
     expect(reader).toHaveBeenCalledOnce()
     expect(wrapper.findAll('button').filter(button => button.text() === '定位时间')).toHaveLength(items.length)
     expect(wrapper.find(syslogRawAction).exists()).toBe(false)
+    expect(wrapper.find(syslogRawSaveAction).exists()).toBe(false)
     expect(readSyslogRaw).not.toHaveBeenCalled()
   } finally { wrapper.unmount() }
 })
