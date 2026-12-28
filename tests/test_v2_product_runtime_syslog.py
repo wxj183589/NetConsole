@@ -3109,6 +3109,31 @@ def test_enrolled_syslog_literal_protocol_filters_paginate_exact_cold_committed_
         for invalid in ({"transport":"tcp"},{"keyword":"x"*129},{"keyword":"bad\x00text"}):
             assert client.get(endpoint,params=base|invalid,headers=headers).status_code==400
 
+        row = results[1]
+        raw_evidence = row["raw_evidence"]
+        exact = {f"raw_{key}": str(row[key]) for key in ("run_id", "segment_id", "session_id", "sequence", "received_ns", "origin")}
+        exact.update(raw_stream_id=str(row["raw_stream_id"]), raw_sha256=raw_evidence["sha256"],
+                     segment_receipt_sha256=raw_evidence["segment_receipt_sha256"])
+        packet = client.get(endpoint, params=chosen | cursor | exact, headers=headers)
+        assert packet.status_code == 200, packet.text
+        assert packet.content == payload("error%literal-0")
+        assert raw_evidence["size"] == len(packet.content)
+        assert packet.headers["content-type"] == "application/octet-stream"
+        assert packet.headers["cache-control"] == "no-store"
+        assert packet.headers["x-netconsole-raw-payload-sha256"] == raw_evidence["sha256"]
+        assert packet.headers["x-netconsole-raw-receipt-sha256"] == raw_evidence["segment_receipt_sha256"]
+        assert client.get(endpoint, params=chosen | exact, headers=headers).status_code == 403
+        assert client.get(endpoint, params=chosen | cursor | {"raw_sequence": exact["raw_sequence"]}, headers=headers).status_code == 400
+        for mismatch in ({"raw_session_id": "999"}, {"raw_stream_id": "999"}, {"raw_sequence": "999"},
+                         {"raw_run_id": "999"}, {"raw_segment_id": "999"}, {"raw_received_ns": str(low + 1)},
+                         {"raw_origin": "MACHINE_RETURN"}, {"raw_sha256": "0" * 64}, {"segment_receipt_sha256": "0" * 64},
+                         {"address_id": "23"}, {"device_id": "999"}):
+            rejected = client.get(endpoint, params=chosen | cursor | exact | mismatch, headers=headers)
+            assert rejected.status_code == 403, (mismatch, rejected.text)
+        assert client.get(endpoint, params=chosen | cursor | exact | {"site_id": "999"}, headers=headers).status_code == 409
+        assert client.get(endpoint, params=chosen | cursor | exact | {"requested_launch_id": "c" * 32}, headers=headers).status_code == 409
+        assert client.get(endpoint, params=chosen | cursor | exact).status_code == 401
+
 
 def test_selected_unassociated_export_keeps_source_and_saved_state_independent(monkeypatch,tmp_path,enrolled):
     """One real IP changes from unmapped to ambiguous; old immutable facts are never remapped."""

@@ -1,6 +1,7 @@
 import { apiRequest } from './client'
 import type { IntegerSyslogRadioEvent } from './v2SyslogRadioEvent'
 import { integerQuickPingIdText, validIntegerId, type IntegerWireId } from './v2IntegerCatalog'
+import { getRuntimeConfig, resolveApiUrl } from '../platform/runtime'
 
 export interface SyslogReplaySelection {
   siteId: string
@@ -40,6 +41,7 @@ export interface MappedSyslogFact extends CopySyslogObservation {
   device_id: IntegerWireId
   address_id: IntegerWireId
   mapping_state: 'MAPPED'
+  raw_evidence?: { size: number; sha256: string; segment_receipt_sha256: string }
 }
 export interface CopySyslogPage {
   model: 'netconsole-v2-integer'
@@ -89,6 +91,14 @@ export function assertMappedSyslogFact(row: MappedSyslogFact, selection: SyslogR
       || (selection.runId !== undefined && integerQuickPingIdText(row.run_id) !== selection.runId)
       || (selection.sessionId !== undefined && integerQuickPingIdText(row.session_id) !== selection.sessionId)
       || row.mapping_state !== 'MAPPED') throw new Error('Syslog 事实无效或映射不匹配')
+  if (row.raw_evidence !== undefined && (!row.raw_evidence || !row.origin
+      || !Number.isSafeInteger(row.raw_evidence.size) || row.raw_evidence.size < 0 || row.raw_evidence.size > 65535
+      || !validDigest(row.raw_evidence.sha256) || !validDigest(row.raw_evidence.segment_receipt_sha256))) {
+    throw new Error('Syslog 原始报文证据无效')
+  }
+}
+function validDigest(value: unknown): boolean {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
 }
 function validRadioEvent(event: IntegerSyslogRadioEvent | null | undefined): boolean {
   if(event===undefined||event===null)return true
@@ -120,14 +130,14 @@ function assertCopySyslogObservation(row: UnassociatedSyslogObservation, allowLe
 
 /** Only for a separately opened stopped-copy scope. Stored mappings and received nanoseconds, not inferred role/Radio classification. */
 type SyslogPageOptions = { after?: CopySyslogCursor; limit?: number; signal?: AbortSignal }
+const MAPPED_HISTORY_PATH = '/api/v2/integer/history-index/syslog-facts'
 export function getCopySyslogHistory(selection: SyslogReplaySelection, options: SyslogPageOptions = {}): Promise<CopySyslogPage> {
   return getVerifiedSyslogHistory(selection, 'MANIFEST_BOUND_COMMITTED_FACTS', options)
 }
 export function getEnrolledSyslogHistory(selection: SyslogReplaySelection, options: SyslogPageOptions = {}): Promise<CopySyslogPage> {
   return getVerifiedSyslogHistory(selection, 'ENROLLED_TASKS_RAW_FACTS_RECONCILED', options)
 }
-async function getVerifiedSyslogHistory(selection: SyslogReplaySelection, evidence: CopySyslogPage['evidence'], options: SyslogPageOptions): Promise<CopySyslogPage> {
-  const { after, limit = 32, signal } = options
+function mappedHistoryQuery(selection: SyslogReplaySelection, evidence: CopySyslogPage['evidence'], { after, limit = 32 }: SyslogPageOptions) {
   const from = syslogHistoryDateNs(selection.from), before = syslogHistoryDateNs(selection.before)
   if (selection.kind !== 'SYSLOG' || ![selection.siteId, selection.deviceId, selection.addressId].every(validIntegerId)
     || ![selection.runId, selection.sessionId].every(value => value === undefined || validIntegerId(value))
@@ -143,13 +153,19 @@ async function getVerifiedSyslogHistory(selection: SyslogReplaySelection, eviden
   if (selection.sessionId !== undefined) params.set('session_id', selection.sessionId)
   if(transport)params.set('transport',transport)
   if(keyword)params.set('keyword',keyword)
-  let previous = after ? cursorKey(after, from, before) : undefined
+  const previous = after ? cursorKey(after, from, before) : undefined
   if (after) {
     params.set('after_received_ns', after.received_ns); params.set('after_session_id', String(after.session_id))
     params.set('after_raw_stream_id', String(after.raw_stream_id)); params.set('after_sequence', String(after.sequence))
   }
+  return { params, from, before, limit, transport, keyword, filtered, previous }
+}
+async function getVerifiedSyslogHistory(selection: SyslogReplaySelection, evidence: CopySyslogPage['evidence'], options: SyslogPageOptions): Promise<CopySyslogPage> {
+  const { params, from, before, limit, transport, keyword, filtered, previous: cursor } = mappedHistoryQuery(selection, evidence, options)
+  const { signal } = options
+  let previous = cursor
   signal?.throwIfAborted()
-  const page = await apiRequest<CopySyslogPage>(`/api/v2/integer/history-index/syslog-facts?${params}`, { signal, coalesce: false })
+  const page = await apiRequest<CopySyslogPage>(MAPPED_HISTORY_PATH + '?' + params, { signal, coalesce: false })
   signal?.throwIfAborted()
   if (!page || page.model !== 'netconsole-v2-integer' || page.schema_version !== 1 || integerQuickPingIdText(page.site_id) !== selection.siteId || page.launch_id !== selection.launchId
     || integerQuickPingIdText(page.device_id) !== selection.deviceId || integerQuickPingIdText(page.address_id) !== selection.addressId
@@ -167,6 +183,37 @@ async function getVerifiedSyslogHistory(selection: SyslogReplaySelection, eviden
   }
   if (page.has_more ? page.items.length !== limit || !page.next_cursor || !previous || compare(previous, cursorKey(page.next_cursor, from, before)) !== 0 : page.next_cursor !== null) throw new Error('副本 Syslog 历史分页无效')
   return page
+}
+
+export async function readEnrolledSyslogRaw(selection: SyslogReplaySelection, row: MappedSyslogFact, options: SyslogPageOptions): Promise<Uint8Array> {
+  const { params, from, before, previous } = mappedHistoryQuery(selection, 'ENROLLED_TASKS_RAW_FACTS_RECONCILED', options)
+  const { signal } = options
+  assertMappedSyslogFact(row, selection)
+  const cursor = cursorKey(row, from, before)
+  const evidence = row.raw_evidence
+  if (!evidence || !row.origin || (previous && compare(previous, cursor) >= 0)) throw new Error('Syslog 原始报文范围无效')
+  Object.entries({ raw_run_id: row.run_id, raw_segment_id: row.segment_id, raw_session_id: row.session_id,
+    raw_stream_id: row.raw_stream_id, raw_sequence: row.sequence, raw_received_ns: row.received_ns,
+    raw_origin: row.origin, raw_sha256: evidence.sha256, segment_receipt_sha256: evidence.segment_receipt_sha256,
+  }).forEach(([key, value]) => params.set(key, String(value)))
+
+  signal?.throwIfAborted()
+  const runtime = getRuntimeConfig()
+  const response = await fetch(resolveApiUrl(MAPPED_HISTORY_PATH + '?' + params), { signal, redirect: 'error',
+    credentials: runtime.hostType === 'electron' ? 'include' : 'same-origin',
+    headers: runtime.apiToken ? { 'X-NetConsole-Session': runtime.apiToken } : undefined,
+  })
+  if (!response.ok || response.headers.get('cache-control') !== 'no-store'
+      || response.headers.get('content-type')?.split(';', 1)[0].trim() !== 'application/octet-stream'
+      || response.headers.get('x-netconsole-raw-payload-sha256') !== evidence.sha256
+      || response.headers.get('x-netconsole-raw-receipt-sha256') !== evidence.segment_receipt_sha256) throw new Error('Syslog 原始报文收据未核证')
+  const bytes = new Uint8Array(await response.arrayBuffer())
+  if (bytes.length !== evidence.size) throw new Error('Syslog 原始报文长度不符')
+  const digest = await crypto.subtle.digest('SHA-256', bytes)
+  const actual = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+  if (actual !== evidence.sha256) throw new Error('Syslog 原始报文 SHA-256 校验不符')
+  signal?.throwIfAborted()
+  return bytes
 }
 
 export type UnassociatedSyslogState = 'UNMAPPED' | 'AMBIGUOUS'

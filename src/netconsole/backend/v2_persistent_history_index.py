@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import asdict, dataclass, field
+from hashlib import sha256
 import re
 from sqlite3 import DatabaseError
 
@@ -269,6 +270,9 @@ def install_persistent_history_index_route(
         after_received_ns: str | None = None, after_session_id: str | None = None,
         after_raw_stream_id: str | None = None, after_sequence: str | None = None,
         limit: int = Query(32, ge=1, le=64), transport: str = "", keyword: str = "",
+        raw_run_id: str | None = None, raw_segment_id: str | None = None, raw_session_id: str | None = None,
+        raw_stream_id: str | None = None, raw_sequence: str | None = None, raw_received_ns: str | None = None,
+        raw_origin: str | None = None, raw_sha256: str | None = None, segment_receipt_sha256: str | None = None,
     ):
         if getattr(request.state, "desktop_session_authenticated", False) is not True:
             raise HTTPException(401, "desktop session required", headers=_NO_STORE)
@@ -279,6 +283,8 @@ def install_persistent_history_index_route(
             "site_id", "requested_launch_id", "device_id", "address_id", "received_from_ns",
             "received_before_ns", "after_received_ns", "after_session_id", "after_raw_stream_id",
             "after_sequence", "limit", "run_id", "session_id", "transport", "keyword",
+            "raw_run_id", "raw_segment_id", "raw_session_id", "raw_stream_id", "raw_sequence", "raw_received_ns",
+            "raw_origin", "raw_sha256", "segment_receipt_sha256",
         }:
             raise HTTPException(400, "invalid enrolled Syslog Facts query", headers=_NO_STORE)
         if runtime_admission is None:
@@ -297,16 +303,26 @@ def install_persistent_history_index_route(
                 if any(value is None for value in cursor):
                     raise ValueError("all Syslog cursor fields required")
                 after = (_id(cursor[0], zero=True), *(_id(value) for value in cursor[1:]))
+            raw_ids = (raw_session_id, raw_stream_id, raw_sequence, raw_run_id, raw_segment_id)
+            raw_fields = (*raw_ids, raw_received_ns, raw_origin, raw_sha256, segment_receipt_sha256)
+            raw_requested = any(value is not None for value in raw_fields)
+            if raw_requested:
+                if (any(value is None for value in raw_fields) or raw_origin not in {"NATIVE_CAPTURE", "MACHINE_RETURN"}
+                        or not all(re.fullmatch(r"[a-f0-9]{64}", value) for value in (raw_sha256, segment_receipt_sha256))):
+                    raise ValueError("exact Syslog Raw identity required")
+                raw_key = tuple(_id(value) for value in raw_ids)
+                raw_received = _id(raw_received_ns, zero=True)
         except (TypeError, ValueError):
             raise HTTPException(400, "invalid enrolled Syslog Facts scope", headers=_NO_STORE) from None
         if not lease_active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         from netconsole.backend.v2_product_runtime_syslog_history import read_enrolled_syslog_page
         try:
-            rows, more, origins, radio = read_enrolled_syslog_page(
+            rows, more, origins, radio, *originals = read_enrolled_syslog_page(
                 runtime_admission, device_id=device, address_id=address, received_from_ns=start,
-                received_before_ns=end, after=after, limit=limit, include_origins=True,include_radio_events=True,
-                run_id=run, session_id=session, transport=transport,keyword=keyword,
+                received_before_ns=end, after=after, limit=limit, include_origins=True, include_radio_events=True,
+                include_original_payloads=raw_requested, run_id=run, session_id=session,
+                transport=transport, keyword=keyword,
             )
         except PermissionError:
             raise HTTPException(403, "exact committed Syslog evidence required", headers=_NO_STORE) from None
@@ -315,6 +331,21 @@ def install_persistent_history_index_route(
         if not lease_active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         response.headers.update(_NO_STORE)
+
+        if raw_requested:
+            # Only a message from the same verified page and origin is exposed.
+            selected = next(((payload, row[9]) for row, origin, (payload, _) in zip(rows, origins, originals[0], strict=True)
+                             if row[:5] == raw_key and origin == raw_origin
+                             and (row[8], row[10], row[11]) == (raw_received, raw_sha256, segment_receipt_sha256)), None)
+            if selected is None:
+                raise HTTPException(403, "exact Syslog Raw evidence unavailable", headers=_NO_STORE)
+            payload, raw_size = selected
+            if len(payload) != raw_size or sha256(payload).hexdigest() != raw_sha256:
+                raise HTTPException(403, "Syslog Raw digest differs from committed evidence", headers=_NO_STORE)
+            return Response(payload, media_type="application/octet-stream", headers={
+                **_NO_STORE, "X-NetConsole-Raw-Payload-SHA256": raw_sha256,
+                "X-NetConsole-Raw-Receipt-SHA256": segment_receipt_sha256,
+            })
 
         def cursor_for(row):
             return dict(zip(("received_ns", "session_id", "raw_stream_id", "sequence"),
@@ -330,6 +361,7 @@ def install_persistent_history_index_route(
             "evidence": "ENROLLED_TASKS_RAW_FACTS_RECONCILED", "coverage": "MAPPED_COMMITTED_FACTS_ONLY",
             **({"filter":{"transport":transport,"keyword":keyword}} if transport or keyword else {}),
             "items": [{**cursor_for(row), "run_id": encode_id(row[3]), "segment_id": encode_id(row[4]),
+                       "raw_evidence": {"size": row[9], "sha256": row[10], "segment_receipt_sha256": row[11]},
                        "transport": row[5], "source_ip": row[6], "source_port": row[7],
                        "parse_state": row[12], "format": row[13], "priority": row[14], "message": row[15],
                        "reported_time_text": row[16], "device_time_with_offset": row[17],

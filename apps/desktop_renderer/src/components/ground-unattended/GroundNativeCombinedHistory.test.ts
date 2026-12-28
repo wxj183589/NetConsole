@@ -1,11 +1,14 @@
 // @vitest-environment happy-dom
 import { flushPromises, shallowMount } from '@vue/test-utils'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { ApConnectionEvent } from '../../api/v2ApConnectionEvidence'
+import type { MappedSyslogFact } from '../../api/v2CopySyslogHistory'
 import GroundNativeCombinedHistory from './GroundNativeCombinedHistory.vue'
 import HistoryV2TimeNavigator from '../charts/HistoryV2TimeNavigator.vue'
 
 const readEvents = vi.hoisted(() => vi.fn())
+const readLogs = vi.hoisted(() => vi.fn())
+const readCopiedLogs = vi.hoisted(() => vi.fn())
 vi.mock('../../api/v2ApConnectionEvidence', async original => ({
   ...await original<typeof import('../../api/v2ApConnectionEvidence')>(), readApConnectionEvents: readEvents,
 }))
@@ -14,7 +17,8 @@ vi.mock('../../api/v2IntegerHistoryIndex', () => ({
 }))
 vi.mock('../../api/v2CopySyslogHistory', async original => ({
   ...await original<typeof import('../../api/v2CopySyslogHistory')>(),
-  getEnrolledSyslogHistory: async () => ({ items: [], next_cursor: null }),
+  getEnrolledSyslogHistory: readLogs,
+  getCopySyslogHistory: readCopiedLogs,
 }))
 vi.mock('../../platform/runtime', () => ({
   getRuntimeConfig: () => ({ hostType: 'electron', apiToken: 'local-session' }),
@@ -49,8 +53,8 @@ async function event(): Promise<ApConnectionEvent> {
   }
 }
 
-function open() {
-  return shallowMount(GroundNativeCombinedHistory, { props: { target, copied: false, mrEligible: true }, global: {
+function open({ copied = false, mrEligible = true } = {}) {
+  return shallowMount(GroundNativeCombinedHistory, { props: { target, copied, mrEligible }, global: {
     stubs: {
       ElButton: { props: ['disabled'], emits: ['click'], template: `<button :disabled="disabled" @click="$emit('click')"><slot /></button>` },
       GroundNativeMrHistory: { methods: { restart() {}, stop() {} }, template: '<div />' },
@@ -67,6 +71,7 @@ function rawResponse(row: ApConnectionEvent, tampered = false) {
   } })
 }
 
+beforeEach(() => { readLogs.mockResolvedValue({ items: [], next_cursor: null }) })
 afterEach(() => { vi.resetAllMocks(); vi.unstubAllGlobals() })
 
 it('reads Raw using the selected AP page cursor and displays only a verified packet', async () => {
@@ -133,4 +138,99 @@ it.each(['marker', 'page', 'target', 'restart', 'stop', 'close'] as const)('disc
       expect(wrapper.find('[data-testid="combined-ap-raw-error"]').exists()).toBe(false)
     }
   } finally { if (action !== 'close') wrapper.unmount() }
+})
+
+const ordinaryMessage = '<34>Dec 24 08:01:37 switch ordinary system message'
+const ordinaryPacket = new TextEncoder().encode(ordinaryMessage)
+async function logRow(): Promise<MappedSyslogFact> {
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', ordinaryPacket))
+  return {
+    ...after, received_ns: received, sequence: 11, run_id: 5, segment_id: 6,
+    transport: 'UDP', source_ip: '192.0.2.22', source_port: 514, parse_state: 'PARSED', format: 'RFC3164',
+    priority: 34, message: 'ordinary system message', reported_time_text: null, device_time_with_offset: null,
+    origin: 'NATIVE_CAPTURE', device_id: 11, address_id: 22, mapping_state: 'MAPPED', radio_event: null,
+    raw_evidence: { size: ordinaryPacket.length, sha256: Array.from(hash, byte => byte.toString(16).padStart(2, '0')).join(''),
+      segment_receipt_sha256: receipt },
+  }
+}
+
+function logResponse(row: MappedSyslogFact, tampered = false) {
+  const bytes = ordinaryPacket.slice()
+  if (tampered) bytes[0] = 0
+  return new Response(bytes, { headers: {
+    'cache-control': 'no-store', 'content-type': 'application/octet-stream',
+    'x-netconsole-raw-payload-sha256': row.raw_evidence!.sha256,
+    'x-netconsole-raw-receipt-sha256': row.raw_evidence!.segment_receipt_sha256,
+  } })
+}
+
+const logPreview = '[data-testid="combined-syslog-raw-preview"]'
+const logRead = '[data-testid="combined-syslog-raw-read"]'
+const logError = '[data-testid="combined-syslog-raw-error"]'
+
+it('requests only the selected ordinary Syslog packet from the displayed page and checks the bytes', async () => {
+  const row = await logRow()
+  readLogs.mockResolvedValueOnce({ items: [], next_cursor: after }).mockResolvedValueOnce({ items: [row], next_cursor: null })
+  const fetch = vi.fn().mockResolvedValueOnce(logResponse(row, true)).mockResolvedValueOnce(logResponse(row))
+  vi.stubGlobal('fetch', fetch)
+  const wrapper = open({ mrEligible: false })
+  try {
+    await flushPromises()
+    const syslog = wrapper.findAll('.lane').find(lane => lane.get('h4').text() === 'Syslog')!
+    await syslog.findAll('button').find(button => button.text() === '下一页')!.trigger('click')
+    await flushPromises()
+    expect(fetch).not.toHaveBeenCalled()
+    await wrapper.get(logRead).trigger('click')
+    await vi.waitFor(() => expect(wrapper.get(logError).text()).toContain('未能核证'))
+    expect(wrapper.find(logPreview).exists()).toBe(false)
+    const url = new URL(fetch.mock.calls[0]![0])
+    expect(url.pathname).toBe('/api/v2/integer/history-index/syslog-facts')
+    expect(Object.fromEntries(url.searchParams)).toMatchObject({
+      site_id: target.siteId, requested_launch_id: target.launchId, device_id: target.deviceId, address_id: target.addressId,
+      after_received_ns: after.received_ns, after_session_id: '3', after_raw_stream_id: '4', after_sequence: '10', limit: '32',
+      raw_received_ns: received, raw_run_id: '5', raw_segment_id: '6', raw_session_id: '3', raw_stream_id: '4',
+      raw_sequence: '11', raw_origin: 'NATIVE_CAPTURE', raw_sha256: row.raw_evidence!.sha256, segment_receipt_sha256: receipt,
+    })
+    await wrapper.get(logRead).trigger('click')
+    await vi.waitFor(() => expect(wrapper.get(logPreview).text()).toBe(ordinaryMessage))
+  } finally { wrapper.unmount() }
+})
+
+it.each(['marker', 'page', 'target', 'stop', 'close'] as const)('discards a pending Syslog Raw response after %s', async (action) => {
+  const row = await logRow()
+  readLogs.mockResolvedValueOnce({ items: [row, { ...row, sequence: 12 }], next_cursor: { ...after, received_ns: received, sequence: 12 } })
+    .mockResolvedValue({ items: [], next_cursor: null })
+  let complete!: (response: Response) => void
+  const fetch = vi.fn((_url: string, _options: RequestInit) => new Promise<Response>(resolve => { complete = resolve }))
+  vi.stubGlobal('fetch', fetch)
+  const wrapper = open({ mrEligible: false })
+  try {
+    await flushPromises()
+    await wrapper.findAll(logRead)[0]!.trigger('click')
+    const signal = fetch.mock.calls[0]![1].signal
+    expect(signal?.aborted).toBe(false)
+    if (action === 'marker') wrapper.getComponent(HistoryV2TimeNavigator).vm.$emit('select-event', 'SYSLOG:' + received + ':3:4:12')
+    if (action === 'page') await wrapper.findAll('.lane').find(lane => lane.get('h4').text() === 'Syslog')!
+      .findAll('button').find(button => button.text() === '下一页')!.trigger('click')
+    if (action === 'target') await wrapper.setProps({ target: { ...target, addressId: '23' } })
+    if (action === 'stop') await wrapper.findAll('button').find(button => button.text() === '停止多来源查询')!.trigger('click')
+    if (action === 'close') wrapper.unmount()
+    expect(signal?.aborted).toBe(true)
+    complete(logResponse(row))
+    await flushPromises()
+    if (action !== 'close') {
+      expect(wrapper.find(logPreview).exists()).toBe(false)
+      expect(wrapper.find(logError).exists()).toBe(false)
+    }
+  } finally { if (action !== 'close') wrapper.unmount() }
+})
+
+it('leaves stopped-copy Syslog rows in fact-only mode', async () => {
+  readCopiedLogs.mockResolvedValue({ items: [await logRow()], next_cursor: null })
+  const wrapper = open({ copied: true, mrEligible: false })
+  try {
+    await flushPromises()
+    expect(wrapper.text()).toContain('ordinary system message')
+    expect(wrapper.find(logRead).exists()).toBe(false)
+  } finally { wrapper.unmount() }
 })
