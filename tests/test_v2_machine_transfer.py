@@ -2838,6 +2838,8 @@ def test_catalog_child_mesh_machine_return_schema_roundtrip(request,tmp_path,mon
     "equal","equal_zte","equal_zero","tamper_current","tamper_raw","missing_raw",
     "tamper_receipt","missing_receipt","tamper_ledger","tamper_history_source",
     "tamper_current_source","tamper_task_outcome","tamper_current_time",
+    "tamper_raw_after_capture","missing_receipt_after_capture","tamper_current_after_capture",
+    "tamper_history_source_after_capture",
 ])
 def test_private_runtime_lldp_return_reopens_peer_current(monkeypatch,tmp_path,enrolled,stage):
     from io import StringIO
@@ -2872,8 +2874,10 @@ def test_private_runtime_lldp_return_reopens_peer_current(monkeypatch,tmp_path,e
         for command in zte_lldp._ZTE_LLDP_COMMANDS[1:]:
             selected[command] = command + "\n" + selected[command] + "ZXR10#\n"
         payload = zte_lldp._zte_lldp_payload(selected)
+    distinct_terminal=stage.endswith("_after_capture")
+    stage=stage.removesuffix("_after_capture")
     stamp=99 if stage=="tamper_current_time" else 100
-    terminal=110 if stage in {"normal","before_raw","after_facts","after_ledger","normal_zte"} else 100
+    terminal=110 if distinct_terminal or stage in {"normal","before_raw","after_facts","after_ledger","normal_zte"} else 100
     fixture,receipt=_native_lldp_return_fixture(site,source,generation,new_device,new_device,stamp,terminal,payload,native_path_ids=True,vendor=vendor)
     exchange=tmp_path/"lldp-exchange";exchange.mkdir()
     with pin(sender.enrollment.root) as root:
