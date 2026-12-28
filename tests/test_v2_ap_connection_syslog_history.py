@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 import socket
 
+import pytest
 from fastapi.testclient import TestClient
 
 from netconsole.application.rail_transit import (
@@ -23,7 +24,15 @@ from test_v2_persistent_syslog_raw_run import runtime_syslog_test_receive_bounds
 from test_v2_product_runtime_syslog import _port, _wait, enrolled, runtime_site_fixture  # noqa: F401
 
 
-def test_h3c_apmgr_log_state_reports_survive_native_capture_history_and_export(monkeypatch, tmp_path, enrolled):
+@pytest.mark.parametrize("stamps, device_times", [
+    pytest.param(("Dec 28 12:00:00", "Dec 28 12:00:01"), (None, None), id="rfc3164"),
+    pytest.param(("2026-12-28T12:00:00.000002+08:00", "2026-12-28T04:00:00.000001Z"),
+                 ("2026-12-28T12:00:00.000002+08:00", "2026-12-28T04:00:00.000001+00:00"),
+                 id="rfc5424-out-of-order-device-clock"),
+])
+def test_h3c_apmgr_log_state_reports_survive_native_capture_history_and_export(
+    monkeypatch, tmp_path, enrolled, stamps, device_times,
+):
     owned, leaf, _, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled, writable_receipt=True)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
     for module in (raw, history, segment):
@@ -41,10 +50,13 @@ def test_h3c_apmgr_log_state_reports_survive_native_capture_history_and_export(m
     scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
     config = SyslogListenerConfig("127.0.0.1", _port(), True, True)
     # H3C WX2800X/WSG1800X System Log Messages Reference, APMGR section (CHID=1079431).
-    payloads = {
-        "APMGR_LOG_ONLINE": b"<190>Dec 28 12:00:00 ac APMGR/6/APMGR_LOG_ONLINE: AP ap1 came online. State changed to Run.",
-        "APMGR_LOG_OFFLINE": b"<190>Dec 28 12:00:01 ac APMGR/6/APMGR_LOG_OFFLINE: AP ap1 went offline. State changed to Idle.",
-    }
+    payloads = {}
+    for (tag, message), stamp in zip((
+        ("APMGR_LOG_ONLINE", "AP ap1 came online. State changed to Run."),
+        ("APMGR_LOG_OFFLINE", "AP ap1 went offline. State changed to Idle."),
+    ), stamps, strict=True):
+        envelope = f"<190>{stamp} ac" if device_times[0] is None else f"<190>1 {stamp} ac APMGR - - -"
+        payloads[tag] = f"{envelope} APMGR/6/{tag}: {message}".encode("ascii")
     with catalog.open_v2_persistent_catalog(owned.enrollment, session_token=token, launch_id=owned.launch_id,
             runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment) as app, TestClient(app) as client:
         def status():
@@ -84,6 +96,11 @@ def test_h3c_apmgr_log_state_reports_survive_native_capture_history_and_export(m
         assert response.status_code == 200, response.text
         page = response.json()
         assert page["scanned_count"] == len(payloads) and not page["has_more"]
+        assert [row["reported_event_type"] for row in page["items"]] == list(payloads)
+        assert [row["reported_time_text"] for row in page["items"]] == list(stamps)
+        assert [row["device_time_with_offset"] for row in page["items"]] == list(device_times)
+        assert int(page["items"][0]["received_ns"]) < int(page["items"][1]["received_ns"])
+        assert {row["source_ip"] for row in page["items"]} == {"127.0.0.1"}
         rows = {row["reported_event_type"]: row for row in page["items"]}
         assert set(rows) == set(payloads)
         for tag, kind, state in (("APMGR_LOG_ONLINE", "AP_ONLINE", "RUN"),

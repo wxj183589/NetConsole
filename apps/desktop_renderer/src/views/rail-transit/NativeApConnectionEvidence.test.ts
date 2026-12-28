@@ -198,6 +198,40 @@ it.each([
   }finally{wrapper.unmount()}
 })
 
+it.each([
+  ['earlier device time','2026-12-28T04:00:00.000001+00:00',false],
+  ['equal device time','2026-12-28T04:00:00.000002+00:00',false],
+  ['later device time','2026-12-28T04:00:00.000003+00:00',true],
+  ['unconfirmed device time',null,true],
+] as const)('handles an APMGR offline report with %s across receive windows',async(_label,offlineClock,paired)=>{
+  const sha='a'.repeat(64)
+  const onlineClock='2026-12-28T12:00:00.000002+08:00'
+  const following={...target,from:target.before,before:'2026-12-24T02:00:00.000Z'}
+  const followingBefore=String(BigInt(Date.parse(following.before))*1_000_000n)
+  const online={...row(sha),reported_event_type:'APMGR_LOG_ONLINE',event_kind:'AP_ONLINE',ap_name:'ap1',ap_reported_state:'RUN',
+    received_ns:String(BigInt(before)-1n),reported_time_text:onlineClock,device_time_with_offset:onlineClock} as const
+  const offline={...row(sha),reported_event_type:'APMGR_LOG_OFFLINE',event_kind:'AP_OFFLINE',ap_name:'ap1',ap_reported_state:'IDLE',
+    sequence:35,received_ns:before,reported_time_text:offlineClock?.replace('+00:00','Z')??'Dec 28 12:00:01',device_time_with_offset:offlineClock,
+    task_id:41,task_session_id:42,raw_session_id:7,raw_stream_id:8,run_id:9,raw_locator:'syslog/run-9-session-7-stream-8/6.raw',source_port:49152} as const
+  m.api.mockResolvedValueOnce({...header,items:[online],scanned_count:1,has_more:false,next_cursor:null})
+    .mockResolvedValueOnce({...header,received_from_ns:before,received_before_ns:followingBefore,
+      items:[offline],scanned_count:1,has_more:false,next_cursor:null})
+  const wrapper=shallowMount(NativeApConnectionEvidence,{props:{target},global:{stubs}})
+  const read=()=>wrapper.get('[data-testid="ap-connection-read"]').trigger('click')
+  try{
+    await read();await flushPromises()
+    await wrapper.get('[data-testid="ap-interval-find"]').trigger('click')
+    await wrapper.setProps({target:following})
+    await read();await flushPromises()
+    const evidence=wrapper.get('[data-testid="ap-reconnect-evidence"]')
+    expect(evidence.findAll('[data-testid="ap-reconnect-raw"]')).toHaveLength(paired?2:1)
+    expect(evidence.text()).toContain(paired?'0.000000001 s':'设备报告时间倒序或相同，无法配对')
+    if(!offlineClock)expect(evidence.text()).toContain('设备报告时序未确认')
+    expect(wrapper.get('[data-testid="ap-connection-row"]').text()).toContain('历史 AP 整数身份未确认')
+    expect(wrapper.get('[data-testid="ap-connection-row"]').find('[data-testid="ap-connection-raw-read"]').exists()).toBe(true)
+  }finally{wrapper.unmount()}
+})
+
 it('filters reported Peer and Radio MACs exactly across scanned batches without merging distinct evidence',async()=>{
   const sha=hex(await crypto.subtle.digest('SHA-256',rawBytes))
   const first={...row(sha),peer_mac:'0200-0000-00b1',peer_radio_mac:'0200-0000-00a1'}
