@@ -666,6 +666,7 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
     from threading import Event, Lock
     from concurrent.futures import ThreadPoolExecutor
     from contextlib import closing
+    from hashlib import sha256
     import json
     import sqlite3
     from netconsole.application.rail_transit import (
@@ -827,8 +828,7 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
         assert result["state"] == "DRAINED" and result["terminal_for_launch"]
         assert result["owners"]["heartbeat"]["drain"] == result["owners"]["syslog"]["drain"] == "DRAINED"
         if cancel_batch:
-            # Native exit released both slots. The dispatch was already claimed
-            # and no durable cancellation or completion was recorded.
+            # Native exit and verified Raw allowed both claimed tasks to be cancelled.
             assert completed["drain_unconfirmed"] is False
             assert result["owners"]["quick_ping"]["drain"] == "DRAINED"
             assert {(item["device_id"], item["address_id"]) for item in completed["items"]} == {(11, 22), (33, 23)}
@@ -840,7 +840,7 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
                 (item["task_id"], item["session_id"]) for item in completed["items"]
             }
             assert all((row["operation"], row["state"], row["native_outcome"], row["individual_cancel_available"]) == (
-                "QUICK_PING", "DISPATCH_CLAIMED", "FAILED_UNCONFIRMED", False,
+                "QUICK_PING", "CANCELLED", "CANCELLED", False,
             ) for row in controls)
         # Confirm persisted Heartbeat and Syslog results independently of drain.
         runs = task_runs()
@@ -883,10 +883,10 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
         for item in completed["items"]:
             prior = client.get(url+"quick-ping/batch/history",params=scope|{"task_id":item["task_id"],"session_id":item["session_id"]},headers=headers)
             if cancel_batch:
-                assert item["state"] == "FAILED_UNCONFIRMED"
-                assert item["reason"] == "CANCELLATION_TASK_READBACK_UNCONFIRMED"
-                assert item["admission"] == "DURABLY_ADMITTED" and item["persisted_state"] == "DISPATCH_CLAIMED"
-                assert item["facts"] is None and item["raw_records"] >= 1
+                assert item["state"] == "CANCELLED"
+                assert item["reason"] == "OWNER_STOPPED"
+                assert item["admission"] == "DURABLY_ADMITTED" and item["persisted_state"] == "CANCELLED"
+                assert item["facts"] is None and item["raw_records"] == 4
                 assert prior.status_code==403
             else:
                 assert item["facts"]==3 and item["persisted_state"]=="COMPLETED"
@@ -927,17 +927,31 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
             sqlite3.connect((leaf/"history.sqlite3").as_uri()+"?mode=ro", uri=True),
         ) as persisted_history:
             for item in completed["items"]:
-                identity = (item["task_id"], item["session_id"])
+                identity = (int(item["task_id"]), int(item["session_id"]))
                 assert tasks.execute(
                     "SELECT tasks.state FROM tasks JOIN sessions USING (task_id) WHERE task_id=? AND session_id=?",
                     identity,
-                ).fetchall() == [("DISPATCH_CLAIMED",)]
+                ).fetchall() == [("CANCELLED",)]
+                assert persisted_history.execute(
+                    "SELECT operation, outcome, fact_count, raw_locator FROM collection_history_index "
+                    "WHERE task_id=? AND session_id=?", identity,
+                ).fetchall() == [("QUICK_PING", "CANCELLED", None, None)]
                 assert persisted_history.execute(
                     "SELECT COUNT(*) FROM quick_ping_facts WHERE task_id=? AND session_id=?", identity,
                 ).fetchone() == (0,)
                 assert persisted_history.execute(
                     "SELECT COUNT(*) FROM quick_ping_completion_evidence WHERE task_id=? AND session_id=?", identity,
                 ).fetchone() == (0,)
+                raw_run = leaf / "raw" / "quick_ping" / f"task-{identity[0]}-session-{identity[1]}"
+                for sequence in range(1, item["raw_records"] + 1):
+                    payload = (raw_run / f"{sequence}.raw").read_bytes()
+                    receipt = json.loads((raw_run / f"{sequence}.receipt").read_bytes())
+                    assert receipt["sequence"] == sequence and receipt["size"] == len(payload) > 0
+                    assert receipt["raw_sha256"] == sha256(payload).hexdigest()
+                    assert (receipt["admitted"]["task_id"], receipt["admitted"]["session_id"]) == identity
+                    assert (receipt["target"]["device_id"], receipt["target"]["address_id"], receipt["target"]["role"]) == (
+                        int(item["device_id"]), int(item["address_id"]), item["role"],
+                    )
     assert len(list((leaf/"raw"/"heartbeat").glob("run-*/*.raw"))) == (0 if cancel_batch else 16)
     assert 1 <= len(list((leaf/"raw"/"syslog").glob("run-*/*.raw"))) <= 2
     if additive:
