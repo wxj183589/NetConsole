@@ -173,6 +173,11 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str) -> Non
                 if interrupted.is_set() or monotonic() >= deadline:
                     raise TimeoutError
 
+            async def watch_disconnect() -> None:
+                while (await request.receive())["type"] != "http.disconnect":
+                    pass
+                interrupted.set()
+
             async with asyncio.timeout(_ANALYSIS_TIMEOUT_SECONDS):
                 async for chunk in request.stream():
                     for start in range(0, len(chunk), _BLOCK):
@@ -180,12 +185,22 @@ def install_local_mesh_log_inspection(app: FastAPI, site, launch_id: str) -> Non
                         await run_in_threadpool(scanner.feed, chunk[start:start + _BLOCK])
                 if length is not None and scanner.raw_size != int(length):
                     raise ValueError("incomplete MESH file upload")
-                worker = asyncio.create_task(run_in_threadpool(
-                    scanner.analyze_report, expected_sha256=expected_sha256, source_name=source_name,
-                    check_active=check_active,
-                ))
-                result, payload = await asyncio.shield(worker)
-                worker = None
+                disconnect = asyncio.create_task(watch_disconnect())
+                try:
+                    worker = asyncio.create_task(run_in_threadpool(
+                        scanner.analyze_report, expected_sha256=expected_sha256, source_name=source_name,
+                        check_active=check_active,
+                    ))
+                    await asyncio.wait((worker, disconnect), return_when=asyncio.FIRST_COMPLETED)
+                    # A disconnect observed before publication wins even if the report is already staged.
+                    if disconnect.done():
+                        disconnect.result()
+                        raise ClientDisconnect
+                    result, payload = worker.result()
+                    worker = None
+                finally:
+                    disconnect.cancel()
+                    await asyncio.gather(disconnect, return_exceptions=True)
             with report_lock:
                 check_active()
                 if epoch != report_epoch:

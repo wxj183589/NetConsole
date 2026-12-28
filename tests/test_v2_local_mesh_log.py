@@ -5,9 +5,12 @@ import time
 from datetime import datetime, timedelta
 from hashlib import sha256
 from io import BytesIO
+from threading import Event
 from types import SimpleNamespace
+from urllib.parse import urlencode
 from zipfile import ZipFile
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -483,7 +486,11 @@ def test_auth_scope_digest_lease_and_expansion_limits(app, site, monkeypatch):
     assert _post(app, _CLOCK).status_code == 503
 
 
-def test_disconnected_upload_does_not_leave_an_active_inspection(app):
+@pytest.mark.parametrize("suffix", ("", "/analyze"))
+def test_disconnected_upload_does_not_leave_an_active_inspection(app, suffix):
+    path = LOCAL_MESH_INSPECT_PATH + suffix
+    params = {**_SCOPE, "source_name": "mr.log"} if suffix else _SCOPE
+
     async def disconnect():
         events = iter((
             {"type": "http.request", "body": _CLOCK, "more_body": True},
@@ -499,12 +506,81 @@ def test_disconnected_upload_does_not_leave_an_active_inspection(app):
 
         await app({
             "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
-            "scheme": "http", "path": LOCAL_MESH_INSPECT_PATH,
-            "query_string": f"site_id=41&requested_launch_id={'a' * 32}&format=text".encode(),
+            "scheme": "http", "path": path, "query_string": urlencode(params).encode(),
             "headers": [(name.lower().encode(), value.encode()) for name, value in _HEADERS.items()],
             "server": ("test", 80), "client": ("test", 9999),
         }, receive, send)
         return sent
 
     assert asyncio.run(disconnect())[0]["status"] == 408
-    assert _post(app, _CLOCK).status_code == 200
+    with TestClient(app) as client:
+        assert client.post(path, params=params, headers=_HEADERS, content=_CLOCK + _ACTIVE).status_code == 200
+
+
+def test_analysis_disconnect_discards_staged_report_and_keeps_slot_until_worker_exits(app, monkeypatch):
+    original = mesh.LocalMeshLogInspection.analyze_report
+    staged = Event()
+    release_worker = Event()
+    staged_reports = []
+
+    def stage_report(scanner, *, source_name, **kwargs):
+        result, payload = original(scanner, source_name=source_name, **kwargs)
+        if source_name == "disconnected.log":
+            staged_reports.append((result["report_id"], payload))
+            staged.set()
+            assert release_worker.wait(5)
+        return result, payload
+
+    monkeypatch.setattr(mesh.LocalMeshLogInspection, "analyze_report", stage_report)
+
+    async def run():
+        path = LOCAL_MESH_INSPECT_PATH + "/analyze"
+        raw = _CLOCK + _ACTIVE
+        download_scope = {key: _SCOPE[key] for key in ("site_id", "requested_launch_id")}
+        messages = asyncio.Queue()
+        messages.put_nowait({"type": "http.request", "body": raw, "more_body": False})
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+
+        scope = {
+            "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1", "method": "POST", "scheme": "http", "path": path,
+            "query_string": urlencode({**_SCOPE, "source_name": "disconnected.log"}).encode(),
+            "headers": [(name.lower().encode(), value.encode()) for name, value in _HEADERS.items()],
+            "server": ("test", 80), "client": ("test", 9999),
+        }
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            async def generate(name):
+                return await client.post(path, params={**_SCOPE, "source_name": name}, headers=_HEADERS, content=raw)
+
+            async def read(report_id):
+                return await client.get(LOCAL_MESH_INSPECT_PATH + "/reports/" + report_id,
+                                        params=download_scope, headers=_HEADERS)
+
+            previous = await generate("previous.log")
+            assert previous.status_code == 200
+            task = asyncio.create_task(app(scope, messages.get, send))
+            try:
+                assert await asyncio.to_thread(staged.wait, 2)
+                report_id, payload = staged_reports[0]
+                messages.put_nowait({"type": "http.disconnect"})
+                await asyncio.wait_for(task, 2)
+                assert sent[0]["status"] == 408
+                assert (await generate("busy.log")).status_code == 409
+                assert not payload.closed
+            finally:
+                release_worker.set()
+
+            async with asyncio.timeout(2):
+                while not payload.closed:
+                    await asyncio.sleep(0.01)
+
+            assert (await read(report_id)).status_code == 404
+            assert (await read(previous.json()["report_id"])).status_code == 200
+            retry = await generate("retry.log")
+            assert retry.status_code == 200
+            assert (await read(retry.json()["report_id"])).status_code == 200
+
+    asyncio.run(run())
