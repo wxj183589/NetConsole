@@ -6,7 +6,8 @@ from fastapi import HTTPException, Request, Response
 
 from netconsole.application.rail_transit.v2_persistent_history_index import _require_enrolled_history_target
 from netconsole.core.v2_integer_identity import encode_id, require_id
-from netconsole.repositories.v2_persistent_mr_mesh_link import read_latest_native_mesh_history
+from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
+from netconsole.repositories.v2_persistent_mr_mesh_link import read_latest_native_mesh_history, read_native_mr_mesh_current
 
 _NO_STORE={"Cache-Control":"no-store"}
 _PATH="/api/v2/integer/history-index"
@@ -37,9 +38,43 @@ def install_native_mesh_latest(app,runtime,*,lease_active,verify_command):
         try:
             with runtime.hold_site() as (site,root,_held),runtime.hold_local_source(site) as identity:
                 _require_enrolled_history_target(site,device,address,role)
-                item=read_latest_native_mesh_history(site,operation=operation,device_id=device,address_id=address,role=role,
-                    source_id=identity.source_id,generation_id=identity.generation_id)
+                if operation == "MR_MESH_LINK":
+                    current = read_native_mr_mesh_current(
+                        site, device_id=device, address_id=address, role=role,
+                        source_id=identity.source_id, generation_id=identity.generation_id,
+                    )
+                    item = read_latest_native_mesh_history(
+                        site, operation=operation, device_id=device, address_id=address, role=role,
+                        source_id=identity.source_id, generation_id=identity.generation_id,
+                    )
+                    if item is not None and item.outcome == "OBSERVED":
+                        if current is None:
+                            raise ValueError("MR Mesh-Link successful History has no Dynamic Current projection")
+                        current_item = read_collection_history_task(site, current["task_id"])
+                        if current_item is None or (
+                            current_item.task_id, current_item.session_id, current_item.operation, current_item.outcome,
+                            current_item.fact_count, current_item.device_id, current_item.address_id, current_item.role,
+                            current_item.source_id, current_item.generation_id, current_item.observed_at_ns,
+                            current_item.raw_receipt_sha256,
+                        ) != (
+                            current["task_id"], current["session_id"], "MR_MESH_LINK", "OBSERVED",
+                            len(current["observations"]), device, address, role, identity.source_id,
+                            identity.generation_id, current["received_ns"], current["receipt_sha256"],
+                        ):
+                            raise ValueError("MR Mesh-Link Current differs from its exact Tasks/History terminal record")
+                else:
+                    current = None
+                    item=read_latest_native_mesh_history(site,operation=operation,device_id=device,address_id=address,role=role,
+                        source_id=identity.source_id,generation_id=identity.generation_id)
                 command=verify_command(site,root,item,allow_raw_only=True) if item is not None else None
+                if current is not None and item is not None and item.task_id == current["task_id"]:
+                    reported = tuple((
+                        observation.get("peer_name"), observation.get("peer_mac"), observation.get("bssid"),
+                        observation.get("interface"), observation.get("reported_link_state"), observation.get("rssi"),
+                        observation.get("radio_mode"), observation.get("reported_online_time"),
+                    ) for observation in command["observations"])
+                    if reported != tuple(tuple(observation) for observation in current["observations"]):
+                        raise ValueError("MR Mesh-Link Current differs from its exact Raw-verified facts")
         except PermissionError:
             raise HTTPException(403,"native Mesh-Link latest scope unavailable",headers=_NO_STORE) from None
         except (ValueError,TypeError,LookupError,OSError,RuntimeError,DatabaseError,KeyError):

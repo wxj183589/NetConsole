@@ -80,8 +80,12 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
     """
     if capability not in {"CONFIG_SNAPSHOT_SCHEMA_V1", "MR_SWITCH_HISTORY_SCHEMA_V1",
                           "QUICK_PING_HISTORY_SCHEMA_V1", "MR_CHANNEL_BUSY_SCHEMA_V1",
-                          "DEVICE_DIAGNOSTIC_SCHEMA_V1"}:
+                          "DEVICE_DIAGNOSTIC_SCHEMA_V1", "MR_MESH_LINK_CURRENT_SCHEMA_V1"}:
         raise ValueError("unknown stopped collection capability")
+    if capability == "MR_MESH_LINK_CURRENT_SCHEMA_V1":
+        return _upgrade_stopped_mr_mesh_current_schema(
+            site, backup_root=backup_root, recheck_stopped=recheck_stopped,
+        )
     switch = capability == "MR_SWITCH_HISTORY_SCHEMA_V1"
     quick_ping = capability == "QUICK_PING_HISTORY_SCHEMA_V1"
     channel_busy = capability == "MR_CHANNEL_BUSY_SCHEMA_V1"
@@ -277,6 +281,96 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
         require_device_diagnostic_schema(site)
 
 
+def _upgrade_stopped_mr_mesh_current_schema(site, *, backup_root, recheck_stopped):
+    """Add only the MR Mesh-Link History and Dynamic tables to an exact stopped site."""
+    if (type(site) is not _ReadOnlySite or not site.active() or site.runtime_shared
+            or not {"history", "dynamic"} <= set(site.domains) or not callable(recheck_stopped)):
+        raise PermissionError("stopped MR Mesh-Link Current maintenance required")
+    import netconsole.repositories.v2_integer_foundation as f
+
+    history_path = site.directory / "history.sqlite3"
+    dynamic_path = site.directory / "dynamic.sqlite3"
+    history_copy = backup_root / history_path.name
+    dynamic_copy = backup_root / dynamic_path.name
+    for path, copy in ((history_path, history_copy), (dynamic_path, dynamic_copy)):
+        _no_live_journals(path)
+        _no_live_journals(copy)
+        if (copy.resolve() == path.resolve() or not copy.is_file() or copy.is_symlink()
+                or path.samefile(copy) or _digest(path) != _digest(copy)):
+            raise ValueError("independent exact stopped backup required")
+        with closing(sqlite3.connect(copy.as_uri() + "?mode=ro", uri=True)) as copied:
+            _integrity(copied, "main")
+    if recheck_stopped() is not True:
+        raise PermissionError("stopped MR Mesh-Link Current maintenance pin changed")
+
+    with closing(sqlite3.connect(history_path.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("ATTACH DATABASE ? AS dynamic_db", (dynamic_path.as_uri() + "?mode=rw",))
+        for schema, domain in (("main", "history"), ("dynamic_db", "dynamic")):
+            db.execute(f"PRAGMA {schema}.synchronous=FULL")
+            if (db.execute(f"PRAGMA {schema}.journal_mode").fetchone() != ("delete",)
+                    or db.execute(f"SELECT site_id,domain,version FROM {schema}.site_meta LIMIT 2").fetchall()
+                       != [(site.site_id, domain, f._SCHEMA_VERSION)]):
+                raise ValueError("MR Mesh-Link maintenance site identity or journal mode mismatch")
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            for path, copy in ((history_path, history_copy), (dynamic_path, dynamic_copy)):
+                if _digest(path) != _digest(copy):
+                    raise ValueError("MR Mesh-Link source changed after backup")
+            _integrity(db, "main")
+            _integrity(db, "dynamic_db")
+            history_table = db.execute(
+                "SELECT sql FROM main.sqlite_schema WHERE type='table' AND name='mr_mesh_link_observations'",
+            ).fetchone()
+            current_table = db.execute(
+                "SELECT sql FROM dynamic_db.sqlite_schema WHERE type='table' AND name='mr_mesh_link_current'",
+            ).fetchone()
+            history_index = db.execute(
+                "SELECT sql FROM main.sqlite_schema WHERE type='index' AND name='mr_mesh_link_history_range'",
+            ).fetchone()
+            if history_table is None:
+                if history_index is not None:
+                    raise ValueError("partial MR Mesh-Link History schema")
+                db.execute(f._MR_MESH_LINK_DDL)
+                db.execute(f._MR_MESH_HISTORY_RANGE_DDL)
+            elif " ".join(history_table[0].split()) != " ".join(f._MR_MESH_LINK_DDL.split()):
+                raise ValueError("prior MR Mesh-Link History schema is not exact")
+            elif history_index is None:
+                db.execute(f._MR_MESH_HISTORY_RANGE_DDL)
+            elif " ".join(history_index[0].split()) != " ".join(f._MR_MESH_HISTORY_RANGE_DDL.split()):
+                raise ValueError("prior MR Mesh-Link History index is not exact")
+            if current_table is not None:
+                raise ValueError("partial MR Mesh-Link Current schema")
+            db.execute(f._MR_MESH_LINK_CURRENT_DDL.replace(
+                "CREATE TABLE ", "CREATE TABLE dynamic_db.", 1,
+            ))
+            _integrity(db, "main")
+            _integrity(db, "dynamic_db")
+            if not site.active() or recheck_stopped() is not True:
+                raise PermissionError("stopped MR Mesh-Link Current pin changed before commit")
+            db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
+
+    for path, domain, table, ddl in (
+        (history_path, "history", "mr_mesh_link_observations", f._MR_MESH_LINK_DDL),
+        (dynamic_path, "dynamic", "mr_mesh_link_current", f._MR_MESH_LINK_CURRENT_DDL),
+    ):
+        _no_live_journals(path)
+        with closing(site._open(domain)) as cold:
+            _integrity(cold, "main")
+            if cold.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
+                (site.site_id, domain, f._SCHEMA_VERSION),
+            ]:
+                raise ValueError("cold MR Mesh-Link schema identity changed")
+            f._verify_exact_table(cold, table, ddl, "MR Mesh-Link stopped schema upgrade")
+    require_mr_mesh_current_schema(site)
+
+
 def require_config_snapshot_schema(site):
     """Fail before credential/Raw allocation on a not-yet-upgraded native site."""
     if type(site) is not _ReadOnlySite or not site.active():
@@ -406,3 +500,32 @@ def require_device_diagnostic_schema(site):
                                   "Heartbeat resident Current projection")
             f._verify_exact_table(db, "fit_ap_optical_current", f._FIT_AP_OPTICAL_DDL,
                                   "FIT-AP optical status projection")
+
+
+def require_mr_mesh_current_schema(site):
+    """Require an exact MR Mesh-Link History source and Dynamic Current projection."""
+    import netconsole.repositories.v2_integer_foundation as f
+
+    if type(site) is not _ReadOnlySite or not site.active() or not {"history", "dynamic"} <= set(site.domains):
+        raise PermissionError("MR Mesh-Link Current requires an active native site")
+    require_config_snapshot_schema(site)
+    with site.transaction_guard():
+        with closing(site._open("history")) as history:
+            if history.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
+                (site.site_id, "history", f._SCHEMA_VERSION),
+            ]:
+                raise ValueError("MR Mesh-Link History identity changed")
+            f._verify_exact_table(history, "mr_mesh_link_observations", f._MR_MESH_LINK_DDL,
+                                  "MR Mesh-Link History observations")
+            index = history.execute(
+                "SELECT sql FROM sqlite_schema WHERE type='index' AND name='mr_mesh_link_history_range'",
+            ).fetchone()
+            if index is None or _norm(index[0]) != _norm(f._MR_MESH_HISTORY_RANGE_DDL):
+                raise ValueError("MR Mesh-Link History range index differs")
+        with closing(site._open("dynamic")) as dynamic:
+            if dynamic.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
+                (site.site_id, "dynamic", f._SCHEMA_VERSION),
+            ]:
+                raise ValueError("MR Mesh-Link Dynamic identity changed")
+            f._verify_exact_table(dynamic, "mr_mesh_link_current", f._MR_MESH_LINK_CURRENT_DDL,
+                                  "MR Mesh-Link Dynamic Current")

@@ -865,6 +865,21 @@ _MR_MESH_LINK_DDL = """CREATE TABLE mr_mesh_link_observations (
     PRIMARY KEY(session_id,sequence,ordinal)
 ) STRICT, WITHOUT ROWID"""
 
+
+_MR_MESH_LINK_CURRENT_DDL = """CREATE TABLE mr_mesh_link_current (
+    device_id INTEGER NOT NULL CHECK(device_id > 0),
+    address_id INTEGER NOT NULL CHECK(address_id > 0),
+    role TEXT NOT NULL CHECK(role IN ('PRIMARY','BACKUP')),
+    source_id INTEGER NOT NULL CHECK(source_id > 0),
+    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
+    task_id INTEGER NOT NULL CHECK(task_id > 0),
+    session_id INTEGER NOT NULL CHECK(session_id > 0),
+    received_ns INTEGER NOT NULL CHECK(received_ns > 0),
+    receipt_sha256 TEXT NOT NULL CHECK(length(receipt_sha256) = 64),
+    observations_json TEXT NOT NULL CHECK(length(observations_json) BETWEEN 2 AND 1048576),
+    PRIMARY KEY(device_id,address_id,role)
+) STRICT, WITHOUT ROWID"""
+
 _AC_MESH_HISTORY_RANGE_DDL = (
     "CREATE INDEX ac_mesh_link_history_range ON ac_mesh_link_observations("
     "ac_id,address_id,source_id,generation_id,received_ns,session_id,sequence,ordinal)"
@@ -2220,6 +2235,7 @@ def _build_integer_site(
                 connection.execute(_SWITCH_LLDP_CURRENT_DDL)
                 connection.execute(_SWITCH_PORT_CURRENT_DDL)
                 connection.execute(_HEARTBEAT_CURRENT_DDL)
+                connection.execute(_MR_MESH_LINK_CURRENT_DDL)
             if include_formal_quick_ping and domain in _FORMAL_QUICK_PING_SCHEMA:
                 connection.execute(_FORMAL_QUICK_PING_SCHEMA[domain][1])
                 if domain == "history":

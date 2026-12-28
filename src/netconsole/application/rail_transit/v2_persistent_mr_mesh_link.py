@@ -20,11 +20,11 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    bind_existing_collection_task, finish_collection_task, read_collection_history_task, transition_collection_task,
+    bind_existing_collection_task, read_collection_history_task, transition_collection_task,
 )
 from netconsole.repositories.v2_persistent_mr_mesh_link import (
     IntegerMrMeshTarget, commit_terminal_mr_mesh_observations, current_mr_mesh_scope, index_closed_mr_mesh_raw_only,
-    publish_mr_mesh_observations, read_mr_mesh_observations,
+    read_mr_mesh_observations,
 )
 from netconsole.repositories.v2_persistent_mr_channel_busy import commit_channel_busy_observations
 from netconsole.services.online_mr.v2_native_mesh_projection import MR_MESH_COMMAND, MAX_MR_MESH_RAW, parse_native_mr_mesh_rows
@@ -193,7 +193,6 @@ def project_mr_mesh(approval: ApprovedMrMeshProjection, *, finalize_closed_task:
             source_id=slot.target.source.source_id, generation_id=slot.target.source.generation_id,
             device_id=slot.target.device_id, address_id=slot.target.address_id, role=slot.target.role,
         )
-        raw_locator = f"{mr_command_contract(slot.operation, slot.radio)[0]}/session-{slot.session_id}/{slot.sequence}.raw"
         if slot.operation == "MR_CHANNEL_BUSY" and not rows:
             index_closed_mr_mesh_raw_only(
                 site, admission, sequence=slot.sequence, observed_at_ns=require_id(approval.received_ns),
@@ -213,6 +212,7 @@ def project_mr_mesh(approval: ApprovedMrMeshProjection, *, finalize_closed_task:
             return commit_terminal_mr_mesh_observations(
                 site, admission, rows, raw_receipt_sha256=approval.receipt_sha256,
                 raw_file_id=slot.raw_file_id, receipt_file_id=slot.receipt_file_id,
+                include_dynamic=slot.operation == "MR_MESH_LINK",
             )
         if state == "COMPLETED":
             _require_indexed_mr_recovery(site, approval, rows, state)
@@ -220,14 +220,11 @@ def project_mr_mesh(approval: ApprovedMrMeshProjection, *, finalize_closed_task:
             return len(rows)
         if state == "DISPATCH_CLAIMED":
             transition_collection_task(site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
-        count = publish_mr_mesh_observations(site, rows, operation=approval.slot.operation)
-        finish_collection_task(
-            site, admission, outcome="OBSERVED", fact_count=count,
-            raw_receipt_sha256=approval.receipt_sha256, raw_file_id=slot.raw_file_id,
-            receipt_file_id=slot.receipt_file_id, raw_locator=raw_locator,
-            observed_at_ns=rows[0][7],
+        return commit_terminal_mr_mesh_observations(
+            site, admission, rows, raw_receipt_sha256=approval.receipt_sha256,
+            raw_file_id=slot.raw_file_id, receipt_file_id=slot.receipt_file_id,
+            include_dynamic=slot.operation == "MR_MESH_LINK",
         )
-        return count
 
 
 def read_mr_mesh(approval: ApprovedMrMeshProjection):
@@ -308,4 +305,5 @@ def promote_mr_mesh_raw_only(approval: ApprovedMrMeshProjection) -> int:
         return commit_terminal_mr_mesh_observations(
             site, admission, rows, raw_receipt_sha256=approval.receipt_sha256,
             raw_file_id=slot.raw_file_id, receipt_file_id=slot.receipt_file_id, recovering_raw_only=True,
+            include_dynamic=slot.operation == "MR_MESH_LINK",
         )

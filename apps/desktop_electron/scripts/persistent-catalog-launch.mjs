@@ -451,6 +451,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let configSchemaUpgrade = false
   let mrSwitchHistorySchemaUpgrade = false
   let quickPingHistorySchemaUpgrade = false
+  let mrMeshLinkCurrentSchemaUpgrade = false
   let configUpgradeRequest
   let importSiteId
   let importPreview
@@ -622,6 +623,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   async function prepareConfigSchemaUpgrade(backupParent, capability='CONFIG_SNAPSHOT_SCHEMA_V1') {
     if (!(capability==='MR_SWITCH_HISTORY_SCHEMA_V1'?mrSwitchHistorySchemaUpgrade:
           capability==='QUICK_PING_HISTORY_SCHEMA_V1'?quickPingHistorySchemaUpgrade:
+          capability==='MR_MESH_LINK_CURRENT_SCHEMA_V1'?mrMeshLinkCurrentSchemaUpgrade:
           capability==='CONFIG_SNAPSHOT_SCHEMA_V1'&&configSchemaUpgrade) || copyReadonly || !isAbsolute(backupParent) || backupParent.includes('\0')
         || backupParent.length > 2048) return 'failed'
     const prepareId = randomBytes(16).toString('hex')
@@ -1240,6 +1242,10 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               if(surface!=='product'||msg.quick_ping_history_schema_upgrade!==true||copyReadonly) throw new Error('Invalid Quick Ping history upgrade capability')
               quickPingHistorySchemaUpgrade=true
             }
+            if (msg.mr_mesh_link_current_schema_upgrade !== undefined) {
+              if(surface!=='product'||msg.mr_mesh_link_current_schema_upgrade!==true||copyReadonly) throw new Error('Invalid MR Mesh-Link Current upgrade capability')
+              mrMeshLinkCurrentSchemaUpgrade=true
+            }
             if (msg.fit_ap_credential_scope !== undefined) {
               if (surface !== 'product') throw new Error('Unexpected optical credential scope')
               fitApCredentialScope = validateFitApCredentialScope(msg.fit_ap_credential_scope, siteId, launchId)
@@ -1532,7 +1538,8 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             ...(configSchemaUpgrade ? {prepareConfigSchemaUpgrade} : {}),
             ...(mrSwitchHistorySchemaUpgrade ? {prepareMrSwitchHistorySchemaUpgrade:parent=>prepareConfigSchemaUpgrade(parent,'MR_SWITCH_HISTORY_SCHEMA_V1')} : {}),
             ...(quickPingHistorySchemaUpgrade ? {prepareQuickPingHistorySchemaUpgrade:parent=>prepareConfigSchemaUpgrade(parent,'QUICK_PING_HISTORY_SCHEMA_V1')} : {}),
-            get configSchemaUpgradeConfirmed() {return (configSchemaUpgrade||mrSwitchHistorySchemaUpgrade||quickPingHistorySchemaUpgrade)&&configUpgradeRequest?.status==='upgraded'&&childExited&&childExitClean&&closedEvent&&!protocolFailure},
+            ...(mrMeshLinkCurrentSchemaUpgrade ? {prepareMrMeshLinkCurrentSchemaUpgrade:parent=>prepareConfigSchemaUpgrade(parent,'MR_MESH_LINK_CURRENT_SCHEMA_V1')} : {}),
+            get configSchemaUpgradeConfirmed() {return (configSchemaUpgrade||mrSwitchHistorySchemaUpgrade||quickPingHistorySchemaUpgrade||mrMeshLinkCurrentSchemaUpgrade)&&configUpgradeRequest?.status==='upgraded'&&childExited&&childExitClean&&closedEvent&&!protocolFailure},
 
 
             ...(importSiteId && importPreview ? { importSiteId, importPreview, importStaticSnapshot } : {}),

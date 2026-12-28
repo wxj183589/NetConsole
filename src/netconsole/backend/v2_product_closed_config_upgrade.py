@@ -15,7 +15,8 @@ from netconsole.backend import v2_product_native_launch as native_launch
 from netconsole.backend.v2_product_stopped_site_copy import build_stopped_site_copy_source
 from netconsole.repositories.v2_config_snapshot_schema import (
     _digest, require_config_snapshot_schema, require_device_diagnostic_schema, require_mr_switch_history_schema,
-    require_quick_ping_history_schema, require_channel_busy_schema, upgrade_stopped_config_schema,
+    require_quick_ping_history_schema, require_channel_busy_schema, require_mr_mesh_current_schema,
+    upgrade_stopped_config_schema,
 )
 from netconsole.repositories.v2_integer_site_copy_read import (
     _MAX_MANIFEST_BYTES, _manifest_entries, _verify_copied_payload,
@@ -56,22 +57,47 @@ class SelectedConfigUpgrade:
 def config_upgrade_needed(runtime, capability="CONFIG_SNAPSHOT_SCHEMA_V1") -> bool:
     if capability not in {"CONFIG_SNAPSHOT_SCHEMA_V1","MR_SWITCH_HISTORY_SCHEMA_V1",
                           "QUICK_PING_HISTORY_SCHEMA_V1","MR_CHANNEL_BUSY_SCHEMA_V1",
-                          "DEVICE_DIAGNOSTIC_SCHEMA_V1"}:
+                          "DEVICE_DIAGNOSTIC_SCHEMA_V1","MR_MESH_LINK_CURRENT_SCHEMA_V1"}:
         raise ValueError("unrecognized native maintenance capability")
     switch=capability=="MR_SWITCH_HISTORY_SCHEMA_V1"
     quick_ping=capability=="QUICK_PING_HISTORY_SCHEMA_V1"
     channel_busy=capability=="MR_CHANNEL_BUSY_SCHEMA_V1"
     device_diagnostic=capability=="DEVICE_DIAGNOSTIC_SCHEMA_V1"
+    mr_mesh_current=capability=="MR_MESH_LINK_CURRENT_SCHEMA_V1"
     require_schema=(require_quick_ping_history_schema if quick_ping else
                     require_mr_switch_history_schema if switch else
                     require_channel_busy_schema if channel_busy else
-                    require_device_diagnostic_schema if device_diagnostic else require_config_snapshot_schema)
+                    require_device_diagnostic_schema if device_diagnostic else
+                    require_mr_mesh_current_schema if mr_mesh_current else require_config_snapshot_schema)
     with runtime.hold_site() as (site,_,__):
         try:
             require_schema(site)
         except ValueError:
             from contextlib import closing
             from netconsole.repositories import v2_integer_foundation as f
+            if mr_mesh_current:
+                require_config_snapshot_schema(site)
+                with site.transaction_guard(),ExitStack() as held:
+                    with closing(site._open("history")) as history:
+                        table=history.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name='mr_mesh_link_observations'").fetchone()
+                        index=history.execute("SELECT sql FROM sqlite_schema WHERE type='index' AND name='mr_mesh_link_history_range'").fetchone()
+                    with closing(site._open("dynamic")) as dynamic:
+                        meta=dynamic.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall()
+                        current=dynamic.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name='mr_mesh_link_current'").fetchone()
+                        current_objects=dynamic.execute(
+                            "SELECT type,name FROM sqlite_schema WHERE name='mr_mesh_link_current' OR tbl_name='mr_mesh_link_current'",
+                        ).fetchall()
+                    if meta!=[(site.site_id,"dynamic",f._SCHEMA_VERSION)]:
+                        raise ValueError("prior MR Mesh-Link Dynamic identity unavailable")
+                    if table is not None and " ".join(table[0].split())!=" ".join(f._MR_MESH_LINK_DDL.split()):
+                        raise ValueError("prior MR Mesh-Link History schema differs")
+                    if index is not None and " ".join(index[0].split())!=" ".join(f._MR_MESH_HISTORY_RANGE_DDL.split()):
+                        raise ValueError("prior MR Mesh-Link History index differs")
+                    if table is None and index is not None:
+                        raise ValueError("partial MR Mesh-Link History schema")
+                    if current is not None or current_objects:
+                        raise ValueError("partial MR Mesh-Link Dynamic Current schema")
+                return True
             if channel_busy:
                 with site.transaction_guard(), closing(site._open("tasks")) as db:
                     row = db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name='collection_admissions'").fetchone()
@@ -211,6 +237,7 @@ def prepare_selected_config_upgrade(runtime, parent_path:str, *, capability="CON
         raise PermissionError("configuration backup must be outside DATA and CONTROL")
     with pin_selected_windows_directory(parent) as held:
         label=("device-diagnostic" if capability=="DEVICE_DIAGNOSTIC_SCHEMA_V1" else
+               "mr-mesh-current" if capability=="MR_MESH_LINK_CURRENT_SCHEMA_V1" else
                "mr-switch-history" if capability=="MR_SWITCH_HISTORY_SCHEMA_V1" else
                "quick-ping-history" if capability=="QUICK_PING_HISTORY_SCHEMA_V1" else
                "channel-busy" if capability=="MR_CHANNEL_BUSY_SCHEMA_V1" else "config")
@@ -282,7 +309,7 @@ def upgrade_closed_product_config_schema(selection, original, launch_id, action,
     current=catalog_successor or original
     if type(action) is not SelectedConfigUpgrade or action.capability not in {"CONFIG_SNAPSHOT_SCHEMA_V1","MR_SWITCH_HISTORY_SCHEMA_V1",
                                                                                "QUICK_PING_HISTORY_SCHEMA_V1","MR_CHANNEL_BUSY_SCHEMA_V1",
-                                                                               "DEVICE_DIAGNOSTIC_SCHEMA_V1"} or (action.site_id,action.launch_id,action.receipt)!=(current.site_id,launch_id,current):
+                                                                               "DEVICE_DIAGNOSTIC_SCHEMA_V1","MR_MESH_LINK_CURRENT_SCHEMA_V1"} or (action.site_id,action.launch_id,action.receipt)!=(current.site_id,launch_id,current):
         raise PermissionError("configuration maintenance selection changed after confirmation")
     with native_launch._hold_launch_record(selection,original,**({"current_receipt":current} if selection.additive else {})) as (record,control), ExitStack() as readers:
         if record["launch_id"]!=launch_id or read_approved_catalog_receipt(selection.location,expected_site_id=current.site_id,
@@ -381,12 +408,16 @@ def upgrade_closed_product_config_schema(selection, original, launch_id, action,
                     elif action.capability=="DEVICE_DIAGNOSTIC_SCHEMA_V1":
                         upgrade_stopped_config_schema(site,backup_root=result.directory,recheck_stopped=recheck,capability=action.capability)
                         require_device_diagnostic_schema(site)
+                    elif action.capability=="MR_MESH_LINK_CURRENT_SCHEMA_V1":
+                        upgrade_stopped_config_schema(site,backup_root=result.directory,recheck_stopped=recheck,capability=action.capability)
+                        require_mr_mesh_current_schema(site)
                     else:
                         upgrade_stopped_config_schema(site,backup_root=result.directory,recheck_stopped=recheck)
                         require_config_snapshot_schema(site)
                 except BaseException:
                     # Confirm exact prior bytes before declaring a safe abort.
-                    if not all(_digest(source.directory/name)==_digest(result.directory/name) for name in ("tasks.sqlite3","history.sqlite3")):
+                    rollback_files=("history.sqlite3","dynamic.sqlite3") if action.capability=="MR_MESH_LINK_CURRENT_SCHEMA_V1" else ("tasks.sqlite3","history.sqlite3","dynamic.sqlite3") if action.capability=="DEVICE_DIAGNOSTIC_SCHEMA_V1" else ("tasks.sqlite3","history.sqlite3")
+                    if not all(_digest(source.directory/name)==_digest(result.directory/name) for name in rollback_files):
                         raise
                     status="rolled_back"
                 proof=native_launch._canonical({"kind":"config-schema-result","pending_sha256":sha256(pending).hexdigest(),"status":status})

@@ -1,11 +1,13 @@
 """Positive native MR command observations in the existing integer History database."""
 
 from contextlib import closing
+import json
 from dataclasses import dataclass
 import sqlite3
 
 from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id
 from netconsole.repositories.v2_integer_foundation import (
+    _MR_MESH_LINK_CURRENT_DDL,
     _MR_CHANNEL_BUSY_FACTS_DDL, _MR_MESH_LINK_DDL, _MR_SWITCH_HISTORY_FACTS_DDL, _SCHEMA_VERSION,
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
@@ -170,7 +172,7 @@ def publish_mr_mesh_observations(site, rows, *, operation="MR_MESH_LINK"):
 def commit_terminal_mr_mesh_observations(
     site: _ReadOnlySite, admission: CollectionAdmission, rows: tuple, *,
     raw_receipt_sha256: str, raw_file_id: str, receipt_file_id: str,
-    recovering_raw_only: bool = False,
+    recovering_raw_only: bool = False, include_dynamic: bool = False,
 ) -> int:
     """Commit exact verified Facts, History index and Tasks in one transaction."""
     _validate_observations(site, rows)
@@ -189,7 +191,7 @@ def commit_terminal_mr_mesh_observations(
         observed_at_ns=rows[0][7],
     )
     prior = "RAW_ONLY" if recovering_raw_only else "RUNNING"
-    with _tasks_history_transaction(site) as db:
+    with _tasks_history_transaction(site, include_dynamic=include_dynamic) as db:
         state = db.execute("SELECT state FROM tasks WHERE task_id=?", (admission.task_id,)).fetchone()
         if state != (prior,):
             raise PermissionError("MR Mesh-Link terminal publication requires the exact prior task")
@@ -199,8 +201,95 @@ def commit_terminal_mr_mesh_observations(
         ).fetchone() != ("RAW_ONLY", rows[0][7], None):
             raise PermissionError("MR Mesh-Link recovery History index changed before promotion")
         _write_observations(db, site, rows, operation=operation, schema="history_db")
+        if include_dynamic and operation == "MR_MESH_LINK":
+            _publish_mr_mesh_current(db, site, admission, rows, raw_receipt_sha256)
         _commit_collection_finish(db, site, admission, **prepared)
     return len(rows)
+
+
+def _publish_mr_mesh_current(db, site, admission, rows, receipt_sha256):
+    from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION, _verify_exact_table
+
+    if db.execute("SELECT site_id,domain,version FROM dynamic_db.site_meta LIMIT 2").fetchall() != [
+        (site.site_id, "dynamic", _SCHEMA_VERSION),
+    ]:
+        raise ValueError("MR Mesh-Link Dynamic site identity changed")
+    _verify_exact_table(db, "mr_mesh_link_current", _MR_MESH_LINK_CURRENT_DDL,
+                        "MR Mesh-Link Dynamic Current", schema="dynamic_db")
+    observations = tuple((row[8], row[9], row[10], row[11], row[12], row[13], row[14], row[15]) for row in rows)
+    encoded = json.dumps(observations, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+    if len(encoded.encode("utf-8")) > 1024 * 1024:
+        raise ValueError("MR Mesh-Link Current observations exceed the bounded projection")
+    identity = (admission.device_id, admission.address_id, admission.role)
+    current = (*identity, admission.source_id, admission.generation_id, admission.task_id, admission.session_id,
+               rows[0][7], receipt_sha256, encoded)
+    previous = db.execute(
+        "SELECT device_id,address_id,role,source_id,generation_id,task_id,session_id,received_ns,receipt_sha256,observations_json "
+        "FROM dynamic_db.mr_mesh_link_current WHERE device_id=? AND address_id=? AND role=?", identity,
+    ).fetchone()
+    same_generation = previous is not None and previous[3:5] == current[3:5]
+    if same_generation and previous != current and previous[7] >= current[7]:
+        raise ValueError("MR Mesh-Link Current is stale or conflicts at the same receipt time")
+    if previous != current:
+        db.execute(
+            """INSERT INTO dynamic_db.mr_mesh_link_current(
+                   device_id,address_id,role,source_id,generation_id,task_id,session_id,received_ns,receipt_sha256,observations_json)
+               VALUES (?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(device_id,address_id,role) DO UPDATE SET
+                 source_id=excluded.source_id,generation_id=excluded.generation_id,task_id=excluded.task_id,
+                 session_id=excluded.session_id,received_ns=excluded.received_ns,receipt_sha256=excluded.receipt_sha256,
+                 observations_json=excluded.observations_json""", current,
+        )
+    if db.execute(
+        "SELECT device_id,address_id,role,source_id,generation_id,task_id,session_id,received_ns,receipt_sha256,observations_json "
+        "FROM dynamic_db.mr_mesh_link_current WHERE device_id=? AND address_id=? AND role=?", identity,
+    ).fetchone() != current:
+        raise ValueError("MR Mesh-Link Dynamic Current differs from exact committed observations")
+
+
+def read_native_mr_mesh_current(site, *, device_id, address_id, role, source_id, generation_id):
+    from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION, _verify_exact_table
+
+    device_id, address_id, source_id, generation_id = map(require_id, (device_id, address_id, source_id, generation_id))
+    if role not in {"PRIMARY", "BACKUP"} or not site.active():
+        raise ValueError("MR Mesh-Link Current requires an exact active target")
+    with site.transaction_guard(), closing(site._open("static")) as static, closing(site._open("dynamic")) as dynamic:
+        static.execute("PRAGMA trusted_schema=OFF")
+        enrolled = static.execute(
+            """SELECT 1 FROM devices d JOIN management_addresses a USING(device_id)
+               JOIN source_device_bindings b ON b.device_id=d.device_id
+               WHERE d.device_id=? AND d.kind='mr' AND d.retired=0 AND a.address_id=? AND a.role=?
+                 AND b.source_id=? AND b.generation_id=?
+                 AND b.generation_id=(SELECT max(generation_id) FROM source_generations WHERE source_id=b.source_id)
+               LIMIT 2""", (device_id, address_id, role, source_id, generation_id),
+        ).fetchall()
+        if enrolled != [(1,)]:
+            raise PermissionError("MR Mesh-Link Current target or source generation is no longer enrolled")
+        if dynamic.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
+            (site.site_id, "dynamic", _SCHEMA_VERSION),
+        ]:
+            raise ValueError("MR Mesh-Link Dynamic site identity changed")
+        _verify_exact_table(dynamic, "mr_mesh_link_current", _MR_MESH_LINK_CURRENT_DDL,
+                            "MR Mesh-Link Dynamic Current")
+        row = dynamic.execute(
+            "SELECT device_id,address_id,role,source_id,generation_id,task_id,session_id,received_ns,receipt_sha256,observations_json "
+            "FROM mr_mesh_link_current WHERE device_id=? AND address_id=? AND role=?", (device_id, address_id, role),
+        ).fetchone()
+    if not site.active():
+        raise PermissionError("MR Mesh-Link Current lease ended")
+    if row is None or row[3:5] != (source_id, generation_id):
+        return None
+    try:
+        observations = json.loads(row[9])
+    except (TypeError, json.JSONDecodeError):
+        raise ValueError("MR Mesh-Link Current projection is invalid") from None
+    if type(observations) is not list or not observations or any(type(item) is not list or len(item) != 8 for item in observations):
+        raise ValueError("MR Mesh-Link Current observation set is invalid")
+    return {
+        "device_id": row[0], "address_id": row[1], "role": row[2], "source_id": row[3],
+        "generation_id": row[4], "task_id": row[5], "session_id": row[6], "received_ns": row[7],
+        "receipt_sha256": row[8], "observations": observations,
+    }
 
 
 def read_mr_mesh_observations(site, expected, *, operation="MR_MESH_LINK"):
