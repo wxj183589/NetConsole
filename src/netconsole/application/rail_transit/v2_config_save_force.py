@@ -154,3 +154,30 @@ def verify_save_force_payload(payload, admission, *, phase, observed_at_ns):
             or _encode(document) != payload):
         raise ValueError("configuration save Raw record does not match its exact device or task scope")
     return document
+
+
+def verify_save_force_raw_pair(raw, receipt, admission, *, phase):
+    metadata = json.loads(receipt)
+    stamp = require_id(metadata.get("observed_at_ns") if type(metadata) is dict else None)
+    if (metadata != {
+        "kind": "config-save-force-attempt", "raw_sha256": sha256(raw).hexdigest(),
+        "task_id": admission.task_id, "session_id": admission.session_id, "observed_at_ns": stamp,
+    } or any(type(metadata[name]) is not int for name in ("task_id", "session_id"))):
+        raise ValueError("configuration write Raw receipt differs from its exact attempt scope")
+    return verify_save_force_payload(raw, admission, phase=phase, observed_at_ns=stamp), stamp
+
+
+def verify_save_force_intent(raw, receipt, admission):
+    attempt, stamp = verify_save_force_raw_pair(raw, receipt, admission, phase="DISPATCH_PREPARED")
+    if attempt.get("attempt_receipt_sha256") is not None or attempt.get("output") is not None:
+        raise ValueError("configuration write dispatch evidence cannot include a response")
+    return attempt, stamp
+
+
+def classify_save_force_response(reply, attempt, attempt_receipt):
+    output = reply.get("output")
+    if (reply.get("attempt_receipt_sha256") != sha256(attempt_receipt).hexdigest()
+            or attempt["scope"] != reply["scope"] or attempt["profile_id"] != reply["profile_id"]
+            or type(output) is not str or not output):
+        raise ValueError("configuration write response does not match the original dispatch evidence")
+    return "OBSERVED" if _confirmed_response(output) else "UNCONFIRMED"

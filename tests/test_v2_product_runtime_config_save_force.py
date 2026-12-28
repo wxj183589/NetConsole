@@ -14,7 +14,9 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.repositories.v2_config_snapshot_schema import upgrade_stopped_config_schema
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
-from netconsole.repositories.v2_persistent_collection_tasks import read_closed_collection_task, transition_collection_task
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    read_closed_collection_raw, read_closed_collection_task, transition_collection_task,
+)
 from netconsole.repositories.v2_persistent_device_software_version import read_device_software_version_current
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 from test_v2_product_runtime_optical import ordinary  # noqa: F401
@@ -242,3 +244,71 @@ def test_startup_recovery_terminalizes_or_retains_attempt_without_replay(product
     else:
         assert not sent
         assert task.outcome == "FAILED" and task.raw_receipt_sha256 is None
+
+
+@pytest.mark.parametrize("corrupt_response_receipt", [False, True])
+def test_startup_recovery_reads_persisted_response_without_replaying_write(product_save, corrupt_response_receipt, monkeypatch):
+    device, address = product_save.diagnose()
+    owner = product_save.coordinator()
+    exact, _ = _prepare(owner, device, address)
+    sent = product_save.connect()
+    with product_save.runtime.hold_site(exclusive=True) as (site, root, held):
+        credential = exact.pending(exact._runtime_binding.target)
+        exact._capture(site, root, held, credential)
+
+    response_receipt = (product_save.site.directory / "raw" / "config_save_force"
+                       / f"session-{exact._runtime_binding.admission.session_id}" / "2.receipt")
+    if corrupt_response_receipt:
+        response_receipt.write_bytes(b"tampered receipt")
+
+    monkeypatch.setattr(save, "_open_direct", lambda *_a, **_kw: pytest.fail("recovery opened a transport"))
+    recovered = product_save.coordinator()
+    assert recovered.recover_unfinished_on_startup() == 1
+    with product_save.runtime.hold_site() as (site, _, __):
+        task = read_closed_collection_task(site, exact.last_task_id)
+        item, payload = read_closed_collection_raw(site, exact.last_task_id)
+    if corrupt_response_receipt:
+        assert task.outcome == "UNCONFIRMED"
+        assert item.raw_locator.endswith("/1.raw")
+    else:
+        assert task.outcome == "OBSERVED"
+        assert task.fact_count == 0 and item.raw_locator.endswith("/2.raw")
+        assert json.loads(payload)["phase"] == "RESPONSE_RECEIVED"
+    assert sent == ["save force"]
+
+
+def test_partial_intent_keeps_exact_device_locked_and_does_not_block_other_admission(product_save, monkeypatch):
+    device, address = product_save.diagnose()
+    first_owner = product_save.coordinator()
+    first, _ = _prepare(first_owner, device, address, request="b" * 32)
+    sent = product_save.connect()
+
+    def partial_publication(_root, folder, *, sequence, payload, **_fields):
+        (folder / f"{sequence}.raw").write_bytes(payload)
+        raise RuntimeError("simulated loss before publishing receipt")
+
+    monkeypatch.setattr(save, "publish_config_save_force_raw", partial_publication)
+    with product_save.runtime.hold_site(exclusive=True) as (site, root, held):
+        credential = first.pending(first._runtime_binding.target)
+        first._capture(site, root, held, credential)
+
+    second_device, second_address = product_save.diagnose("switch", address="192.0.2.82")
+    second_owner = product_save.coordinator()
+    second, _ = _prepare(second_owner, second_device, second_address, request="c" * 32)
+    first_raw = (product_save.site.directory / "raw" / "config_save_force"
+                 / f"session-{first._runtime_binding.admission.session_id}" / "1.raw")
+    original = first_raw.read_bytes()
+    assert original and first_raw.with_suffix(".receipt").read_bytes() == b""
+
+    monkeypatch.setattr(save, "_open_direct", lambda *_a, **_kw: pytest.fail("recovery opened a transport"))
+    recovered = product_save.coordinator()
+    assert recovered.recover_unfinished_on_startup() == 1
+    with product_save.runtime.hold_site() as (site, _, __):
+        unresolved = read_closed_collection_task(site, first.last_task_id)
+        rejected = read_closed_collection_task(site, second.last_task_id)
+    assert unresolved.state == "RUNNING"
+    assert rejected.state == "FAILED" and rejected.raw_receipt_sha256 is None
+    with pytest.raises(PermissionError, match="earlier configuration save"):
+        recovered.preview(device, address)
+    assert recovered.preview(second_device, second_address)["target"]["device_id"] == second_device
+    assert first_raw.read_bytes() == original and not sent
