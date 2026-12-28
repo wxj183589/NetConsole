@@ -1177,6 +1177,7 @@ _ADDRESS_CORRECTION_TABLES = {
         "quick_ping_test_samples_v1": "SELECT 1 FROM quick_ping_test_samples_v1 LIMIT 1",
         "heartbeat_test_facts_v1": "SELECT 1 FROM heartbeat_test_facts_v1 LIMIT 1",
         "quick_ping_facts": "SELECT 1 FROM quick_ping_facts LIMIT 1",
+        "quick_ping_completion_evidence": "SELECT 1 FROM quick_ping_completion_evidence LIMIT 1",
         "device_software_version_facts": "SELECT 1 FROM device_software_version_facts LIMIT 1",
         "heartbeat_facts": "SELECT 1 FROM heartbeat_facts LIMIT 1",
         "collection_history_index": "SELECT 1 FROM collection_history_index LIMIT 1",
@@ -1254,6 +1255,14 @@ def _hold_no_collection_evidence(site, held: ExitStack) -> None:
             or not tables <= set(proofs) | {"site_meta"}
         ):
             raise ValueError(_ADDRESS_CORRECTION_BLOCKED)
+        if store == "history" and "quick_ping_completion_evidence" in tables:
+            try:
+                _verify_exact_table(
+                    db, "quick_ping_completion_evidence", _QUICK_PING_COMPLETION_EVIDENCE_DDL,
+                    "Quick Ping completion evidence",
+                )
+            except ValueError as exc:
+                raise ValueError(_ADDRESS_CORRECTION_BLOCKED) from exc
         for table, query in proofs.items():
             if table in tables and db.execute(query).fetchone() is not None:
                 raise ValueError(_ADDRESS_CORRECTION_BLOCKED)
