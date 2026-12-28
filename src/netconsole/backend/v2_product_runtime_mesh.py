@@ -10,7 +10,7 @@ from collections import OrderedDict
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
-from sqlite3 import OperationalError, SQLITE_BUSY, SQLITE_LOCKED
+from sqlite3 import DatabaseError, OperationalError, SQLITE_BUSY, SQLITE_LOCKED
 from threading import RLock
 
 from netconsole.application.rail_transit.v2_persistent_ac_mesh_link import (
@@ -126,6 +126,18 @@ class RuntimeMrMeshOwner(_RuntimeMeshAuthority, ProductMrMeshOwner):
     def _validate_scope(cls, *args, **kwargs):
         from netconsole.repositories.v2_persistent_mr_mesh_link import current_mr_mesh_scope
         return current_mr_mesh_scope(*args, operation=cls._operation, **kwargs)
+
+    def recover_drain(self):
+        if super().recover_drain():
+            return True
+        if not self._stop.is_set():
+            return False
+        # A stopped pre-dispatch owner can lack a parked SSH guard. Its
+        # original admission still needs exact terminal Tasks/History proof.
+        try:
+            return self.cancel_unstarted_after_rejection()
+        except (OSError, RuntimeError, ValueError, DatabaseError):
+            return False
 
     def _retain_closed_terminal(self, projection, publish_error, index_error):
         if (type(publish_error) is MrMeshDispatchUnconfirmed
