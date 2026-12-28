@@ -4489,19 +4489,24 @@ def open_v2_persistent_catalog(
                 finite_plan_stop_lock.release()
 
         def recover_resident_unattended_plan():
-            nonlocal resident_cycle_launch_id
+            nonlocal resident_cycle_launch_id, resident_stop_pending
             if runtime_admission is None:
                 return
             try:
+                intent = runtime_admission.read_resident_plan_intent()
+                if intent is None:
+                    return
+                if intent.action == "STOP_REQUESTED":
+                    # A later Static selection cannot discard a stop for the
+                    # exact resident plan that previously owned collection.
+                    resident_stop_pending = intent
+                    return
                 saved = read_saved_unattended_plan()["plan"]
                 if saved is None:
                     return
                 if saved["period_seconds"] is None and (not saved["syslog"] or any(
                     saved[key] for key in ("quick_ping_targets", "heartbeat_targets", "mr_mesh_targets")
                 )):
-                    return
-                intent = runtime_admission.read_resident_plan_intent()
-                if intent is None:
                     return
                 resident_cycle_launch_id = intent.launch_id
                 if not intent.can_recover_in(runtime_admission.launch_id):
@@ -4555,7 +4560,9 @@ def open_v2_persistent_catalog(
             try:
                 latest = runtime_admission.read_resident_plan_intent()
                 if latest is not None:
-                    if latest != resident_stop:
+                    # Current owners draining does not prove that an older
+                    # launch stopped and archived its exact run.
+                    if latest != resident_stop or resident_stop.launch_id != runtime_admission.launch_id:
                         return False
                     runtime_admission.append_resident_plan_event(
                         "REVOKED", plan=resident_stop.plan, syslog_revision=resident_stop.syslog_revision,

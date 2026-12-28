@@ -270,12 +270,12 @@ def _hold_running_channel_busy_round(monkeypatch, runtime, owner, pin, client, s
 
 @pytest.mark.parametrize("recovery_case", [
     "active", "heartbeat-claim-race", "quick-ping-claim-race", "mixed-interrupted", "active-revoke-failure", "active-revoke-uncertain",
-    "active-channel-busy-revoke",
+    "active-channel-busy-revoke", "interrupted-stop", "interrupted-stop-saved-change",
 ])
 def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeypatch, tmp_path, enrolled, caplog, recovery_case):
     import json
     import sqlite3
-    from contextlib import ExitStack, closing
+    from contextlib import ExitStack, closing, contextmanager
 
     from fastapi.testclient import TestClient
     from test_v2_persistent_collector_lease import _RAW_TIME
@@ -429,6 +429,55 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
 
     refused = ProductRuntimeAdmission(owned._selection, owned.static_receipt, "c" * 32)
     refused_scope = base_scope | {"launch_id": refused.launch_id}
+
+    if recovery_case in {"interrupted-stop", "interrupted-stop-saved-change"}:
+        pending_stop = owned.append_resident_plan_event(
+            "STOP_REQUESTED", plan=plan, syslog_revision=None, source_id=first_intent.source_id,
+            generation_id=first_intent.generation_id, prior=first_intent,
+        )
+        if recovery_case == "interrupted-stop-saved-change":
+            with catalog.open_v2_persistent_catalog(
+                refused.enrollment, session_token="a" * 32, launch_id=refused.launch_id,
+                runtime_admission=refused, live_static_enrollment=refused.live_static_enrollment,
+            ) as config_app, TestClient(config_app) as config_client:
+                configured = config_client.get(plan_route, params=refused_scope, headers=headers)
+                assert configured.status_code == 200, configured.text
+                changed = config_client.put(plan_route, params=refused_scope, headers=headers, json={
+                    "plan": {"quick_ping_targets": [chosen], "heartbeat_targets": [], "syslog": False,
+                             "period_seconds": None},
+                    "expected_revision": configured.json()["revision"], "syslog_revision": None,
+                })
+                assert changed.status_code == 200, changed.text
+                assert changed.json()["plan"]["period_seconds"] is None
+                _wait(lambda: config_app.state.probe_owned_shutdown() == "closed")
+
+        stopped = ProductRuntimeAdmission(refused._selection, refused.static_receipt, "b" * 32)
+        stopped_scope = base_scope | {"launch_id": stopped.launch_id}
+        open_static = catalog.open_pinned_live_static_catalog_scope
+
+        @contextmanager
+        def reopen_static(candidate, *, hold_files=True):
+            assert candidate == stopped.live_static_enrollment
+            with open_static(owned.live_static_enrollment, hold_files=hold_files) as static:
+                yield static
+
+        monkeypatch.setattr(catalog, "open_pinned_live_static_catalog_scope", reopen_static)
+        with catalog.open_v2_persistent_catalog(
+            stopped.enrollment, session_token="a" * 32, launch_id=stopped.launch_id,
+            runtime_admission=stopped, live_static_enrollment=stopped.live_static_enrollment,
+        ) as stopped_app, TestClient(stopped_app) as stopped_client:
+            observed = stopped_client.get(base + "unattended/status", params=stopped_scope, headers=headers)
+            assert observed.status_code == 200, observed.text
+            assert observed.json()["cycle"]["rounds_started"] == 0
+            result = stopped_client.post(base + "unattended/stop", params=stopped_scope, headers=headers)
+            assert result.status_code == 202 and result.json()["state"] == "DRAIN_PENDING", result.text
+            repeated = stopped_client.post(base + "unattended/stop", params=stopped_scope, headers=headers)
+            assert repeated.status_code == 202 and repeated.json()["state"] == "DRAIN_PENDING", repeated.text
+            observed = stopped_client.get(base + "unattended/status", params=stopped_scope, headers=headers)
+            assert observed.status_code == 200 and observed.json()["state"] == "DRAIN_PENDING", observed.text
+            assert stopped.read_resident_plan_intent() == pending_stop
+            assert len(actual_runs) == start_count
+        return
 
     preview_target = refused.preview_target
 
