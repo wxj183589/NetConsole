@@ -505,6 +505,49 @@ it('does not save native AC FIT-AP Raw after changing the selected address role 
   } finally { wrapper.unmount() }
 })
 
+it('saves a cancelled native AC FIT-AP Raw receipt while keeping its Facts count empty', async () => {
+  const resourceProps = { ...props, operation: 'AC_FIT_AP_RESOURCES' as const, addressRole: 'BACKUP' as const }
+  const page = rawReplayPage('AC_FIT_AP_RESOURCES', props.addressId, 'BACKUP')
+  const item = { ...page.items[0]!, outcome: 'CANCELLED', fact_count: null }
+  mocks.getV2CollectionHistory.mockResolvedValue({ ...page, items: [item] })
+  mockOpticalTaskStatus({ operation: 'AC_FIT_AP_RESOURCES', state: 'CANCELLED', outcome: 'CANCELLED', fact_count: null })
+  mocks.downloadBackendResource.mockResolvedValue({ status: 'saved' })
+  const wrapper = mount(Panel, { props: { ...resourceProps, autoLoad: true } })
+  try {
+    await flushPromises()
+    expect(wrapper.findAll('tbody tr')[0]!.findAll('td')[4]!.text()).toBe('—')
+    await wrapper.findAll('button').find(button => button.text() === '保存 Raw')!.trigger('click')
+    await flushPromises()
+    expect(mocks.getV2CollectionTaskStatus).toHaveBeenCalledWith(
+      { siteId: props.siteId, launchId: props.launchId }, item.task_id, expect.any(AbortSignal),
+    )
+    expect(mocks.downloadBackendResource).toHaveBeenCalledExactlyOnceWith({
+      apiPath: '/api/v2/integer/tasks/history/' + item.task_id + '/raw',
+      query: { site_id: props.siteId, requested_launch_id: props.launchId, session_id: item.session_id,
+        receipt_sha256: item.raw_receipt_sha256 },
+      suggestedName: 'netconsole-v2-task-' + item.task_id + '.raw',
+      filters: [{ name: 'V2 Raw 文件', extensions: ['raw'] }],
+    })
+    expect(wrapper.get('[role="status"]').text()).toBe('Raw 已保存。')
+  } finally { wrapper.unmount() }
+})
+
+it('rejects a cancelled native AC FIT-AP Raw receipt when the Tasks session binding differs', async () => {
+  const resourceProps = { ...props, operation: 'AC_FIT_AP_RESOURCES' as const, addressRole: 'BACKUP' as const }
+  const page = rawReplayPage('AC_FIT_AP_RESOURCES', props.addressId, 'BACKUP')
+  const item = { ...page.items[0]!, outcome: 'CANCELLED', fact_count: null }
+  mocks.getV2CollectionHistory.mockResolvedValue({ ...page, items: [item] })
+  mockOpticalTaskStatus({ operation: 'AC_FIT_AP_RESOURCES', session_id: '14', state: 'CANCELLED', outcome: 'CANCELLED', fact_count: null })
+  const wrapper = mount(Panel, { props: { ...resourceProps, autoLoad: true } })
+  try {
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === '保存 Raw')!.trigger('click')
+    await flushPromises()
+    expect(mocks.downloadBackendResource).not.toHaveBeenCalled()
+    expect(wrapper.get('[role="alert"]').text()).toContain('任务回读与该条 AC/FIT-AP 历史不一致')
+  } finally { wrapper.unmount() }
+})
+
 it('clears the previous Raw preview and shows a current read failure without losing History rows', async () => {
   mocks.getV2CollectionHistory.mockResolvedValue(rawReplayPage())
   let rejectRead!: (reason: Error) => void

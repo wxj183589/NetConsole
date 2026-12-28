@@ -405,7 +405,7 @@ function nativeAcResourceRawBinding(item: V2CollectionHistoryItem) {
     || !validIntegerId(item.task_id) || !validIntegerId(item.session_id)
     || !item.raw_receipt_sha256 || !/^[a-f0-9]{64}$/.test(item.raw_receipt_sha256)) return undefined
   const expectedState = item.outcome === 'OBSERVED' ? 'COMPLETED'
-    : item.outcome === 'RAW_ONLY' || item.outcome === 'FAILED' ? item.outcome : undefined
+    : item.outcome === 'RAW_ONLY' || item.outcome === 'FAILED' || item.outcome === 'CANCELLED' ? item.outcome : undefined
   if (!expectedState || (item.outcome === 'OBSERVED'
     ? typeof item.fact_count !== 'number' || !Number.isSafeInteger(item.fact_count) || item.fact_count < 0
     : item.fact_count !== null)) return undefined
