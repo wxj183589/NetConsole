@@ -1111,7 +1111,7 @@ def test_catalog_eighth_owner_presents_exact_task_and_pending_stop_then_raw_only
         client=TestClient(app)
         status=client.get(path+"/status",params=scope,headers=headers).json()
         assert set(status["owners"]) == {"quick_ping","syslog","heartbeat","fit_ap_optical","switch_lldp",
-            "switch_port_inventory","ac_fit_ap_resources","mr_mesh_link","ac_mesh_link","config_snapshot"}
+            "switch_port_inventory","ac_fit_ap_resources","mr_mesh_link","ac_mesh_link","config_snapshot","device_diagnostic"}
         assert not status["owners"]["config_snapshot"]["configured"]
         assert status["owners"]["mr_mesh_link"] == {
             "configured":True,"state":"NOT_STARTED","drain":"NOT_PROBED",
