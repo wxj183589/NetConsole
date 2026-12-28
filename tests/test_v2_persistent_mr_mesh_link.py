@@ -2052,6 +2052,10 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         with admission.hold_site() as (owned,_,__):
             interrupted=cycles.create_online_mr_session(owned,launch_id=launch,device_id=int(target["device_id"]),
                 address_id=int(target["address_id"]),role="BACKUP",address=target["address"],period_seconds=5)
+        # Restore the crash window after the last round's terminal commit and before its confirmation.
+        with closing(site._open("tasks", writable=True)) as db, db:
+            db.execute("UPDATE mr_online_sessions SET state='RUNNING',closed_at_ns=NULL WHERE online_session_id=?", (online_id,))
+            db.execute("UPDATE mr_online_session_rounds SET confirmed=0 WHERE online_session_id=? AND round_number=2", (online_id,))
         cold_launch="7"*32
         cold_runtime=runtime.ProductRuntimeAdmission(selection,receipt,cold_launch)
         cold_owner=ProductRuntimeMeshCoordinator(cold_runtime,"MR_MESH_LINK",budget=budget,
@@ -2077,7 +2081,7 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
                 assert history.status_code == 200 and history.headers["cache-control"] == "no-store"
                 assert [(item["online_session_id"], item["state"], item["target"])
                         for item in history.json()["items"]] == [
-                            (str(interrupted.online_session_id), "INTERRUPTED", target), (online_id, "STOPPED", target),
+                            (str(interrupted.online_session_id), "INTERRUPTED", target), (online_id, "INTERRUPTED", target),
                         ]
                 assert history.json()["next_session_id"] is None
                 older = cold.get(session_list_url, params=cold_scope | {"before_session_id": str(interrupted.online_session_id)})
@@ -2091,8 +2095,8 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
                 result=cold.get(online_url,params=cold_scope|{"after_round":"1"})
                 assert result.status_code==200,result.text
                 tail=result.json()
-                assert tail["online_session_id"]==online_id and tail["state"]=="STOPPED"
-                assert tail["next_round"] is None and tail["closed_at_ns"] is not None
+                assert tail["online_session_id"]==online_id and tail["state"]=="INTERRUPTED"
+                assert tail["next_round"] is None and tail["closed_at_ns"] is None
                 round_two,=tail["items"]
                 assert round_two["confirmed"] and round_two["round_number"]==2
                 raw_scope=cold_scope|{"device_id":target["device_id"],"address_id":target["address_id"],
@@ -2635,6 +2639,97 @@ def test_channel_busy_raw_projects_radio_facts_tasks_and_verified_result(native_
     assert raw == payload and sha256(receipt).hexdigest() == item.raw_receipt_sha256
     assert [row["radio"] for row in command["observations"]] == [2, 2]
     read_site.closed.set()
+
+
+@pytest.mark.parametrize(("outcome", "fault"), [
+    ("OBSERVED", None), ("RAW_ONLY", None), ("OBSERVED", "same_launch"),
+    ("OBSERVED", "other_source"), ("OBSERVED", "other_generation"), ("OBSERVED", "session"),
+    ("OBSERVED", "address"), ("OBSERVED", "raw"), ("OBSERVED", "receipt"), ("OBSERVED", "history"),
+])
+def test_online_mr_startup_recovers_only_exact_committed_round(native_mr, outcome, fault):
+    from json import loads
+
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.repositories import v2_online_mr_sessions as sessions
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        admit_collection_task, bind_existing_collection_task, read_collection_task, transition_collection_task,
+    )
+
+    site, slot, raw, receipt, events, confirm = native_mr
+    payload = _RESPONSE if outcome == "OBSERVED" else b"<MR>\n% Unrecognized command\n<MR>\n"
+    projection = confirm(payload)
+    source = slot.target.source
+    target = dict(device_id=slot.target.device_id, address_id=slot.target.address_id, role=slot.target.role)
+    old_launch = "a" * 32
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    owner = sessions.create_online_mr_session(view, launch_id=old_launch, address=slot.address, period_seconds=30, **target)
+    with closing(site._open("tasks", writable=True)) as db, db:
+        db.execute("INSERT INTO mr_online_session_rounds(online_session_id,round_number,task_id,session_id) VALUES(?,1,?,?)",
+                   (owner.online_session_id, slot.task_id, slot.session_id))
+    admission = bind_existing_collection_task(
+        view, task_id=slot.task_id, session_id=slot.session_id, operation=slot.operation,
+        source_id=source.source_id, generation_id=source.generation_id, **target,
+    )
+    transition_collection_task(view, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+    if outcome == "OBSERVED":
+        assert mesh.project_mr_mesh(projection, finalize_closed_task=True) == 2
+    else:
+        mesh.index_closed_mr_mesh_raw_only(
+            view, admission, sequence=slot.sequence, observed_at_ns=loads(receipt.read_bytes())["received_ns"],
+            raw_receipt_sha256=projection.receipt_sha256, raw_file_id=slot.raw_file_id,
+            receipt_file_id=slot.receipt_file_id, error_code="RESPONSE_UNRECOGNIZED",
+        )
+    if fault == "session":
+        unrelated = admit_collection_task(
+            view, operation=slot.operation, session_id=None,
+            source_id=source.source_id, generation_id=source.generation_id, **target,
+        )
+        transition_collection_task(view, unrelated, expected="ADMITTED", state="DISPATCH_CLAIMED")
+        with closing(site._open("tasks", writable=True)) as db, db:
+            db.execute("UPDATE mr_online_session_rounds SET session_id=? WHERE task_id=?",
+                       (unrelated.session_id, slot.task_id))
+    elif fault == "address":
+        with closing(site._open("tasks", writable=True)) as db, db:
+            db.execute("UPDATE mr_online_sessions SET address='192.0.2.99' WHERE online_session_id=?", (owner.online_session_id,))
+    elif fault == "history":
+        with closing(site._open("history", writable=True)) as db, db:
+            db.execute("DELETE FROM collection_history_index WHERE task_id=?", (slot.task_id,))
+    elif fault in {"raw", "receipt"}:
+        path = raw if fault == "raw" else receipt
+        path.write_bytes(path.read_bytes() + b"x")
+    view.closed.set()
+
+    class Runtime:
+        launch_id = old_launch if fault == "same_launch" else "b" * 32
+
+        @contextmanager
+        def hold_site(self, *, exclusive):
+            assert exclusive
+            with mesh._reserve_persistent_v2_collector(
+                slot.reservation, approved_static_file_id=slot.static_file_id, approved_tasks_file_id=slot.tasks_file_id,
+            ) as owned, mesh.pin_persistent_windows_root(slot.reservation.enrollment.root) as root:
+                yield owned, root, None
+
+        @contextmanager
+        def hold_local_source(self, _site):
+            yield SimpleNamespace(source_id=source.source_id + (fault == "other_source"),
+                                  generation_id=source.generation_id + (fault == "other_generation"))
+
+    runtime = Runtime()
+    unchanged = (raw, receipt, site.directory / "history.sqlite3", site.directory / "dynamic.sqlite3")
+    before = [path.read_bytes() for path in unchanged]
+    for _ in range(2):
+        ProductRuntimeAdmission._recover_mr_mesh_pre_dispatch_tasks(runtime)
+        with closing(site._open("tasks")) as db:
+            assert db.execute("SELECT confirmed FROM mr_online_session_rounds WHERE task_id=?",
+                              (slot.task_id,)).fetchone() == (int(fault is None),)
+        assert [path.read_bytes() for path in unchanged] == before and events == ["1.raw", "1.receipt"]
+    if fault is None:
+        with runtime.hold_site(exclusive=True) as (reopened, _, __):
+            saved, rounds, _ = sessions.read_online_mr_session(reopened, owner.online_session_id)
+            assert saved == owner and saved.read_state(runtime.launch_id) == "INTERRUPTED"
+            assert rounds[0].confirmed and rounds[0].outcome == outcome
+            assert read_collection_task(reopened, slot.task_id).raw_receipt_sha256 == projection.receipt_sha256
 
 
 def test_native_mr_latest_remains_readable_and_current_can_be_backfilled(native_mr):
