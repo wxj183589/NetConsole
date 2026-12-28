@@ -600,6 +600,7 @@ async function presentPersistentCatalog(
     [owned.prepareConfigSchemaUpgrade, '配置采集中心'],
     [owned.prepareMrSwitchHistorySchemaUpgrade, 'MR 主链路切换记录'],
     [owned.prepareQuickPingHistorySchemaUpgrade, 'Quick Ping 统一历史'],
+    [owned.prepareMrMeshLinkCurrentSchemaUpgrade, 'MR Mesh-Link Current'],
   ] as const) {
     if (surface !== 'product' || !prepare || owned.copyReadonly) continue
     fileMenu.push({

@@ -7,6 +7,7 @@ import pytest
 from netconsole.repositories import v2_integer_foundation as f
 from netconsole.repositories.v2_config_snapshot_schema import (
     upgrade_stopped_config_schema, require_config_snapshot_schema, require_device_diagnostic_schema,
+    require_mr_mesh_current_schema,
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import (
@@ -80,6 +81,34 @@ def test_stopped_upgrade_preserves_existing_rows_and_allows_actual_new_operation
     finish_collection_task(view,a,outcome="FAILED",error_code="synthetic",observed_at_ns=31)
     with sqlite3.connect(view.directory / "history.sqlite3") as db:
         assert db.execute("SELECT operation FROM collection_history_index ORDER BY task_id").fetchall() == [("HEARTBEAT",), ("CONFIG_SNAPSHOT",)]
+
+
+def test_stopped_mr_mesh_current_upgrade_is_additive_and_backup_gated(prior):
+    view, backup, _ = prior
+    upgrade_stopped_config_schema(view, backup_root=backup, recheck_stopped=lambda: True)
+    for name in ("history.sqlite3", "dynamic.sqlite3"):
+        shutil.copyfile(view.directory / name, backup / name)
+    with pytest.raises(ValueError, match="MR Mesh-Link History"):
+        require_mr_mesh_current_schema(view)
+
+    with pytest.raises(ValueError, match="independent exact stopped backup"):
+        upgrade_stopped_config_schema(
+            view, backup_root=view.directory, recheck_stopped=lambda: True,
+            capability="MR_MESH_LINK_CURRENT_SCHEMA_V1",
+        )
+
+    upgrade_stopped_config_schema(
+        view, backup_root=backup, recheck_stopped=lambda: True,
+        capability="MR_MESH_LINK_CURRENT_SCHEMA_V1",
+    )
+    require_mr_mesh_current_schema(view)
+    with sqlite3.connect(view.directory / "history.sqlite3") as history:
+        f._verify_exact_table(history, "mr_mesh_link_observations", f._MR_MESH_LINK_DDL, "MR Mesh-Link Facts")
+        assert history.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (1,)
+    with sqlite3.connect(view.directory / "dynamic.sqlite3") as dynamic, sqlite3.connect(backup / "dynamic.sqlite3") as old:
+        f._verify_exact_table(dynamic, "mr_mesh_link_current", f._MR_MESH_LINK_CURRENT_DDL, "MR Mesh-Link Current")
+        assert dynamic.execute("SELECT * FROM retained_current").fetchall() == old.execute("SELECT * FROM retained_current").fetchall()
+        assert old.execute("SELECT count(*) FROM sqlite_schema WHERE name='mr_mesh_link_current'").fetchone() == (0,)
 
 
 def test_device_diagnostic_upgrade_is_additive_and_preserves_prior_rows(prior):

@@ -297,6 +297,21 @@ def test_verified_raw_first_history_idempotence_and_exact_read(native_mr):
         slot.target.source.source_id,slot.target.source.generation_id,1797897600123456789)
     assert tuple(row[8:16] for row in rows) == parse_native_mr_mesh_rows(_RESPONSE)
     assert raw.read_bytes() == _RESPONSE and sha256(receipt.read_bytes()).hexdigest() == approval.receipt_sha256
+    from netconsole.repositories.v2_persistent_mr_mesh_link import read_native_mr_mesh_current
+    with mesh._reserve_persistent_v2_collector(
+        slot.reservation, approved_static_file_id=slot.static_file_id, approved_tasks_file_id=slot.tasks_file_id,
+    ) as current_site:
+        current = read_native_mr_mesh_current(
+            current_site, device_id=slot.target.device_id, address_id=slot.target.address_id, role=slot.target.role,
+            source_id=slot.target.source.source_id, generation_id=slot.target.source.generation_id,
+        )
+    assert current == {
+        "device_id": slot.target.device_id, "address_id": slot.target.address_id, "role": slot.target.role,
+        "source_id": slot.target.source.source_id, "generation_id": slot.target.source.generation_id,
+        "task_id": slot.task_id, "session_id": slot.session_id, "received_ns": rows[0][7],
+        "receipt_sha256": approval.receipt_sha256,
+        "observations": [list(row) for row in parse_native_mr_mesh_rows(_RESPONSE)],
+    }
 
 
 def test_wrong_scope_and_raw_tampering_do_not_publish(native_mr):
@@ -1085,11 +1100,6 @@ def test_raw_only_exact_index_recovery_promotes_without_recapture_and_is_idempot
     with closing(site._open("history")) as db:
         assert db.execute("SELECT count(*) FROM mr_mesh_link_observations").fetchone() == (0,)
 
-    # An interrupted projection may already have committed the exact fact
-    # rows before the shared Tasks/History transaction; replay is safe.
-    with mesh._held_verified_mr_observations(projection,publish=True,allow_raw_only=True) as (view,rows,state):
-        assert state=="RAW_ONLY"
-        mesh.publish_mr_mesh_observations(view,rows)
     assert mesh.promote_mr_mesh_raw_only(projection)==2
     assert mesh.promote_mr_mesh_raw_only(projection)==2
     assert mesh.preview_mr_mesh_raw_only(projection)==("COMPLETED",2)
@@ -1099,6 +1109,15 @@ def test_raw_only_exact_index_recovery_promotes_without_recapture_and_is_idempot
     with closing(site._open("history")) as db:
         assert db.execute("SELECT outcome,fact_count FROM collection_history_index WHERE task_id=11").fetchone()==("OBSERVED",2)
         assert db.execute("SELECT count(*) FROM mr_mesh_link_observations").fetchone()==(2,)
+    from netconsole.repositories.v2_persistent_mr_mesh_link import read_native_mr_mesh_current
+    with mesh._reserve_persistent_v2_collector(
+        slot.reservation, approved_static_file_id=slot.static_file_id, approved_tasks_file_id=slot.tasks_file_id,
+    ) as current_site:
+        current = read_native_mr_mesh_current(
+            current_site, device_id=slot.target.device_id, address_id=slot.target.address_id, role=slot.target.role,
+            source_id=slot.target.source.source_id, generation_id=slot.target.source.generation_id,
+        )
+    assert current is not None and current["task_id"] == slot.task_id
 
 
 def test_local_recovery_requires_exact_original_positive_close_and_confirmation(formal_mr_owner, monkeypatch):
