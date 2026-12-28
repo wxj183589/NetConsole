@@ -26,6 +26,7 @@ const mocks = vi.hoisted(() => ({
   getNativeOptical: vi.fn(),
   getNativeAcWebTarget: vi.fn(),
   getNativeAcResourceCurrent: vi.fn(),
+  getNativeFitApResourceDetail: vi.fn(),
   getNativeUnauthenticated:vi.fn(),
   getNativeSwitchAssociation: vi.fn(),
   getNativeLldpPage: vi.fn(),
@@ -65,7 +66,10 @@ vi.mock('../../platform/v2NativeCollection', async importOriginal => ({
 }))
 vi.mock('../../api/v2IntegerCatalog', async (importOriginal) => ({ ...await importOriginal<typeof import('../../api/v2IntegerCatalog')>(), listIntegerCatalogOrganizations: mocks.listNativeOrgs }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: mocks.getNativeOptical }))
-vi.mock('../../api/v2FitApResources', () => ({ getFitApAcWebTarget: mocks.getNativeAcWebTarget, getFitApResourceCurrent: mocks.getNativeAcResourceCurrent, getFitApUnauthenticatedCurrent:mocks.getNativeUnauthenticated }))
+vi.mock('../../api/v2FitApResources', () => ({
+  getFitApAcWebTarget: mocks.getNativeAcWebTarget, getFitApResourceCurrent: mocks.getNativeAcResourceCurrent,
+  getFitApResourceDetail: mocks.getNativeFitApResourceDetail, getFitApUnauthenticatedCurrent: mocks.getNativeUnauthenticated,
+}))
 vi.mock('../../api/v2TracksideAp', () => ({ getTracksideApBusinessPage: mocks.getNativeSwitchAssociation }))
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: mocks.getNativeLldpPage }))
 vi.mock('../../api/v2CollectionHistory', () => ({
@@ -1733,6 +1737,120 @@ it.each(['unchanged', 'address', 'return', 'new observation'] as const)('keeps A
     clearSiteContext()
     setSiteContextMode('legacy')
     await flushPromises()
+  }
+})
+
+it.each(['retry', 'AC switch', 'address switch', 'batch address reads'] as const)('keeps FIT-AP resource details usable during %s', async scenario => {
+  const scope = { siteId: '12', launchId: 'a'.repeat(32) }
+  const wire = { site_id: scope.siteId, launch_id: scope.launchId }
+  const empty = { items: [], next_cursor: null, has_more: false }
+  const acA = { device_id: 21, name: 'Resource AC A', kind: 'ac', org_id: null, retired: false, primary_address: '192.0.2.21', backup_address: '192.0.2.25' }
+  const acB = { ...acA, device_id: 22, name: 'Resource AC B', primary_address: '192.0.2.22', backup_address: null }
+  const apA = { ...acA, device_id: 31, name: 'Resource AP A', kind: 'fit_ap', primary_address: '192.0.2.31', backup_address: null }
+  const apB = { ...apA, device_id: 32, name: 'Resource AP B', primary_address: '192.0.2.32' }
+  function inventoryDetail(id: number) {
+    const device = [acA, acB, apA, apB].find(row => row.device_id === id)!
+    const controller = device === apA ? acA : acB
+    return { ...wire, device, ports: empty, addresses: { ...empty, items: [
+      { role: 'PRIMARY', address_id: id + 100, address: device.primary_address },
+      ...(device === acA ? [{ role: 'BACKUP', address_id: 125, address: acA.backup_address }] : []),
+    ] }, fit_aps: { ...empty, items: device === acA ? [apA] : device === acB ? [apB] : [] },
+    fit_ap_summary: { total: 1, retired: 0, unassigned: 1, segment_unrecorded: 1 },
+    controller_id: device.kind === 'fit_ap' ? controller.device_id : null, controller_name: controller.name }
+  }
+  function currentFor(acId: number, addressId: number) {
+    return { ...wire, ac_id: acId, address_id: addressId, status: 'observed', source_id: 1, generation_id: 2,
+      observed_at_ns: '100', evidence: 'c'.repeat(64), items: [], group_names: [], total_count: 0,
+      filtered_total_count: 0, reported_states: { running: 0, offline: 0, other_known: 0, unknown: 0 }, next_cursor: null }
+  }
+  function resourceFor(acId: number, addressId: number, fitApId: number) {
+    return { ...currentFor(acId, addressId), fit_ap_id: fitApId, resource: { model: 'AP model ' + acId + '/' + addressId + '/' + fitApId } }
+  }
+  mocks.nativeBinding = scope
+  mocks.acResourceBatchSupported = scenario === 'batch address reads'
+  mocks.runtimeCollectionOperations = mocks.acResourceBatchSupported ? ['ac-fit-ap-resources'] : []
+  mocks.getAcResourceBatch.mockReset().mockResolvedValue({ ...wire, batch_id: null, status: 'idle', items: [] })
+  mocks.listInventory.mockReset().mockResolvedValue({ ...wire, ...empty, items: [acA, acB] })
+  mocks.listNativeOrgs.mockReset().mockResolvedValue({ ...wire, ...empty })
+  mocks.getInventoryDetail.mockReset().mockImplementation(async (_site, id) => inventoryDetail(Number(id)))
+  mocks.getNativeAcResourceCurrent.mockReset().mockImplementation(async ({ acId, addressId }) => currentFor(acId, addressId))
+  let finishDetail!: (value: ReturnType<typeof resourceFor>) => void
+  mocks.getNativeFitApResourceDetail.mockReset().mockImplementationOnce(() => new Promise(resolve => { finishDetail = resolve }))
+    .mockImplementation(async ({ acId, addressId, fitApId }) => resourceFor(acId, addressId, fitApId))
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId, display_name: 'Fixture' })
+  const wrapper = mountView(optical(), '', AcManagementView, { RouterLink: passthrough })
+  const panel = () => wrapper.get('[data-testid="native-fit-ap-resource-detail"]')
+  const readDetail = () => panel().findAll('button').find(button => button.text() === '读取当前 AC 资源详情')!
+  const click = async (label: string) => {
+    await wrapper.findAll('button').find(button => button.text() === label)!.trigger('click')
+    await flushPromises()
+  }
+  try {
+    await flushPromises()
+    await click(acA.name)
+    await click('详情')
+    expect(panel().text()).toContain('正在读取本次 AC 资源详情')
+    expect(readDetail().attributes('disabled')).toBeDefined()
+    expect(mocks.getNativeFitApResourceDetail).toHaveBeenCalledExactlyOnceWith(
+      { ...scope, acId: 21, addressId: 121, fitApId: 31 }, currentFor(21, 121), expect.any(AbortSignal),
+    )
+    const originalSignal = mocks.getNativeFitApResourceDetail.mock.calls[0]![2] as AbortSignal
+    if (scenario === 'AC switch') {
+      await click(acB.name)
+      await click('详情')
+      expect(originalSignal.aborted).toBe(true)
+      expect(panel().text()).toContain('AP model 22/122/32')
+    } else if (scenario === 'address switch') {
+      let finishCurrent!: (value: ReturnType<typeof currentFor>) => void
+      mocks.getNativeAcResourceCurrent.mockImplementationOnce(() => new Promise(resolve => { finishCurrent = resolve }))
+      await wrapper.get('select[data-native-select="选择 AC 资源管理地址"]').setValue('125')
+      expect(originalSignal.aborted).toBe(true)
+      finishDetail(resourceFor(21, 121, 31)); await flushPromises()
+      expect(panel().text()).not.toContain('AP model 21/121/31')
+      finishCurrent(currentFor(21, 125)); await flushPromises()
+      expect(panel().text()).toContain('AP model 21/125/31')
+    } else if (scenario === 'batch address reads') {
+      const finishBatchAddresses: ((value: ReturnType<typeof inventoryDetail>) => void)[] = []
+      for (let index = 0; index < 2; index++) {
+        mocks.getInventoryDetail.mockImplementationOnce(() => new Promise(resolve => { finishBatchAddresses.push(resolve) }))
+      }
+      const selectors = wrapper.findAll('input[type="checkbox"]')
+      await selectors[0]!.setValue(true)
+      await selectors[1]!.setValue(true)
+      const batchSignals = mocks.getInventoryDetail.mock.calls.slice(-2).map(call => call[2].signal as AbortSignal)
+      expect(batchSignals.map(signal => signal.aborted)).toEqual([false, false])
+      expect(originalSignal.aborted).toBe(false)
+      finishBatchAddresses[1]!(inventoryDetail(22))
+      finishBatchAddresses[0]!(inventoryDetail(21))
+      await flushPromises()
+      expect(wrapper.get('[data-testid="native-ac-batch-address-21"]').text()).toContain(acA.primary_address)
+      expect(wrapper.get('[data-testid="native-ac-batch-address-22"]').text()).toContain(acB.primary_address)
+    }
+    finishDetail(resourceFor(21, 121, 31)); await flushPromises()
+    expect(panel().text()).not.toContain('正在读取本次 AC 资源详情')
+    if (scenario === 'retry' || scenario === 'batch address reads') expect(panel().text()).toContain('AP model 21/121/31')
+    else expect(panel().text()).not.toContain('AP model 21/121/31')
+    expect(readDetail().attributes('disabled')).toBeUndefined()
+
+    if (scenario === 'retry') {
+      mocks.getNativeFitApResourceDetail.mockRejectedValueOnce(new Error('Selected observation unavailable'))
+      await click('读取当前 AC 资源详情')
+      expect(panel().text()).toContain('详情暂不可读')
+      expect(panel().text()).not.toContain('AP model 21/121/31')
+      expect(readDetail().attributes('disabled')).toBeUndefined()
+      await click('读取当前 AC 资源详情')
+      expect(panel().text()).toContain('AP model 21/121/31')
+      expect(panel().text()).not.toContain('详情暂不可读')
+    }
+  } finally {
+    wrapper.unmount()
+    mocks.getNativeFitApResourceDetail.mockReset()
+    mocks.nativeBinding = undefined
+    mocks.acResourceBatchSupported = false
+    mocks.runtimeCollectionOperations = []
+    clearSiteContext()
+    setSiteContextMode('legacy')
   }
 })
 

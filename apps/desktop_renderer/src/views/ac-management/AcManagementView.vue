@@ -889,6 +889,14 @@ async function readNativeSwitchAssociation(): Promise<void> {
   }
 }
 
+function resetNativeResourceDetail(): void {
+  nativeResourceDetailRequest?.abort()
+  nativeResourceDetailRequest = undefined
+  nativeResourceDetail.value = undefined
+  nativeResourceDetailBusy.value = false
+  nativeResourceDetailError.value = ''
+}
+
 function resetNativeApDetail(): void {
   nativeApDetailGeneration++
   nativeCollectionError.value = ''
@@ -900,11 +908,7 @@ function resetNativeApDetail(): void {
   nativeApVisible.value = false
   nativeDetailBusy.value = false
   nativeDetailError.value = ''
-  nativeResourceDetailRequest?.abort()
-  nativeResourceDetailRequest = undefined
-  nativeResourceDetail.value = undefined
-  nativeResourceDetailBusy.value = false
-  nativeResourceDetailError.value = ''
+  resetNativeResourceDetail()
 }
 function resetNativeAp(): void {
   resetNativeUnauthenticated()
@@ -1019,8 +1023,7 @@ async function loadNativeAcBatchAddresses(row: InventoryDevice): Promise<void> {
   const id = nativeId(row.device_id)
   if (!scope || !nativeAcBatchSelected(row)) return
   nativeAcBatchAddressRequests.get(id)?.abort()
-  nativeResourceDetailRequest?.abort()
-  const request = nativeResourceDetailRequest = new AbortController()
+  const request = new AbortController()
   nativeAcBatchAddressRequests.set(id, request)
   const current = () => !request.signal.aborted && nativeAcBatchAddressRequests.get(id) === request
     && nativeAcBatchSelected(row) && scope === nativeScope.value
@@ -1241,6 +1244,7 @@ async function readNativeAcResource(detail: InventoryDetail, cursors: (string | 
   const address = detail.addresses.items.find(item => String(item.address_id) === nativeAcResourceAddressId.value)
   if (!scope || !controller || !address || nativeId(detail.device.device_id) !== nativeId(controller.device_id)) return
   resetNativeUnauthenticated()
+  resetNativeResourceDetail()
   nativeAcResourceRequest?.abort()
   const request = nativeAcResourceRequest = new AbortController()
   const key = nativeKey.value
@@ -1464,9 +1468,9 @@ async function readNativeFitApDetail(detail = nativeApDetail.value): Promise<voi
   const current = nativeAcResourceCurrent.value
   if (!scope || !controller || !address || !detail || detail.controller_id == null
     || nativeId(detail.controller_id) !== nativeId(controller.device_id)) return
+  resetNativeResourceDetail()
+  const request = nativeResourceDetailRequest = new AbortController()
   nativeResourceDetailBusy.value = true
-  nativeResourceDetailError.value = ''
-  const request = new AbortController()
   const key = nativeKey.value
   try {
     const result = await getFitApResourceDetail({
