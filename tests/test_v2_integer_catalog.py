@@ -308,6 +308,56 @@ def test_address_correction_checks_formal_mr_mesh_current_evidence(isolated):
         )
 
 
+@pytest.mark.parametrize("store,table", [
+    ("dynamic", "device_software_version_current"),
+    ("dynamic", "heartbeat_current"),
+    ("dynamic", "mr_mesh_link_current"),
+    ("history", "device_software_version_facts"),
+    ("history", "mr_mesh_link_observations"),
+    ("history", "mr_mesh_switch_history_facts"),
+    ("history", "mr_channel_busy_facts"),
+])
+def test_address_correction_checks_optional_collection_evidence_tables(isolated, store, table):
+    site = foundation.initialize_integer_site(isolated, 76)
+    device = site.save_device("switch", kind="switch", primary_address="192.0.2.10")
+    address = catalog.IntegerCatalog(site).get_device(device).addresses.items[0].address_id
+
+    with closing(site._open(store, writable=True)) as db, db:
+        db.execute(f"DROP TABLE IF EXISTS {table}")
+        db.execute(f"CREATE TABLE {table}(value INTEGER)")
+        db.execute(f"INSERT INTO {table}(value) VALUES (1)")
+
+    with pytest.raises(ValueError, match="no collection evidence"):
+        site.save_device("must not change", kind="switch", device_id=device,
+                         primary_address="192.0.2.11", backup_address=None)
+    assert catalog.IntegerCatalog(site).get_device(device).addresses.items[0].address_id == address
+    assert catalog.IntegerCatalog(site).get_device(device).addresses.items[0].address == "192.0.2.10"
+
+
+@pytest.mark.parametrize("store,table", [
+    ("dynamic", "device_software_version_current"),
+    ("dynamic", "heartbeat_current"),
+    ("dynamic", "mr_mesh_link_current"),
+    ("history", "device_software_version_facts"),
+    ("history", "mr_mesh_link_observations"),
+    ("history", "mr_mesh_switch_history_facts"),
+    ("history", "mr_channel_busy_facts"),
+])
+def test_address_correction_accepts_absent_optional_collection_evidence_tables(isolated, store, table):
+    site = foundation.initialize_integer_site(isolated, 77)
+    device = site.save_device("switch", kind="switch", primary_address="192.0.2.10")
+    address = catalog.IntegerCatalog(site).get_device(device).addresses.items[0].address_id
+
+    with closing(site._open(store, writable=True)) as db, db:
+        db.execute(f"DROP TABLE IF EXISTS {table}")
+
+    assert site.save_device("corrected", kind="switch", device_id=device,
+                            primary_address="192.0.2.11", backup_address=None) == device
+    updated = catalog.IntegerCatalog(site).get_device(device)
+    assert updated.addresses.items[0].address_id == address
+    assert updated.addresses.items[0].address == "192.0.2.11"
+
+
 @pytest.mark.parametrize("evidence", ["dynamic", "tasks", "history", "raw", "detached_archive", "binding", "unknown_schema"])
 def test_address_correction_refuses_collection_or_unknown_evidence_without_touching_original(isolated, evidence):
     site = foundation.initialize_integer_site(isolated, 74)
