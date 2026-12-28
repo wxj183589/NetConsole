@@ -421,7 +421,11 @@ export async function collectApprovedFitApOptical(baseUrl, token, scope, dispatc
     method: 'POST', redirect: 'error', headers: { 'X-NetConsole-Session': token, [requestHeader]: dispatchId },
     signal: AbortSignal.timeout(isConfig || isDiagnostic ? 660000 : 75000),
   })
-  if (!response.ok || response.headers.get('cache-control') !== 'no-store') return { status: 'failed' }
+  if (!response.ok || response.headers.get('cache-control') !== 'no-store') {
+    // After dispatch, an HTTP error or a missing no-store header does not
+    // establish whether the diagnostic Owner admitted or drained a Task.
+    return { status: isDiagnostic ? 'unconfirmed' : 'failed' }
+  }
   const result = await readBoundBody(response)
   if (String(result?.site_id) !== scope.site_id || result?.launch_id !== scope.launch_id
       || ((isSwitch || isSwitchPortInventory || isAcResource || isMesh || isConfig || isDiagnostic) && (
