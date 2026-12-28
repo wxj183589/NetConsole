@@ -344,6 +344,112 @@ def test_switch_cycle_reservation_is_checked_before_manual_or_parent_allocation(
         assert service.reserve_cycle(selection).stop() is True
 
 
+@pytest.mark.parametrize("fixed_operation", ["SWITCH_LLDP", "SWITCH_PORT_INVENTORY"])
+@pytest.mark.parametrize("same_runtime", [True, False])
+def test_fixed_switch_route_shares_cycle_reservation(ordinary, monkeypatch, fixed_operation, same_runtime):  # noqa: F811
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from threading import Event
+
+    from fastapi.testclient import TestClient
+
+    from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER
+    from netconsole.backend import v2_persistent_catalog as product
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+
+    f = ordinary
+    device = f.site.register_device("fixed cycle switch", kind="switch")
+    address = f.site.register_management_address(device, "PRIMARY", "192.0.2.198")
+    budget = ResourceBudget()
+
+    def sample():
+        return ResourceSample(budget.disk_soft_bytes + 1)
+
+    lldp = ProductRuntimeSwitchLldpCoordinator(f.runtime, "SWITCH_LLDP", budget=budget, sample=sample)
+    ports = ProductRuntimeSwitchPortCoordinator(f.runtime, "SWITCH_PORT_INVENTORY", budget=budget, sample=sample)
+    if fixed_operation == "SWITCH_LLDP":
+        owner_type = switch_lldp_owner.ProductSwitchLldpOwner
+        owner_param = "switch_lldp_owner"
+        route, header = "switch-lldp", "x-netconsole-switch-request"
+        other_runtime, route_runtime = ports, lldp
+    else:
+        owner_type = switch_port_owner.ProductSwitchPortOwner
+        owner_param = "switch_port_owner"
+        route, header = "switch-port-inventory", "x-netconsole-switch-port-request"
+        other_runtime, route_runtime = lldp, ports
+    target = SimpleNamespace(site_id=f.site.site_id, device_id=device, address_id=address)
+    slot = SimpleNamespace(reservation=SimpleNamespace(enrollment=f.runtime.enrollment), request=target, target=target,
+                           static_file_id=f.runtime.live_static_enrollment.approved_static_file_id)
+    grant = SimpleNamespace(slot=slot, launch=f.launch)
+    started, release = Event(), Event()
+    approved_dispatch = "d" * 32
+    calls = []
+
+    @contextmanager
+    def hold_grant(*_args):
+        yield grant
+
+    @contextmanager
+    def live_scope(_enrollment, **_kwargs):
+        site = _ReadOnlySite(f.site.directory, f.site.site_id, Event(), domains=("static",))
+        try:
+            yield site
+        finally:
+            site.closed.set()
+
+    def collect(_owner, *, dispatch_id):
+        if dispatch_id != approved_dispatch:
+            raise PermissionError("fixed grant requires its exact private dispatch")
+        calls.append(dispatch_id)
+        started.set()
+        assert release.wait(5)
+        return {"status": "observed"}
+
+    monkeypatch.setattr(owner_type, "_hold_grant", hold_grant)
+    monkeypatch.setattr(owner_type, "run", collect)
+    monkeypatch.setattr(product, "open_pinned_live_static_catalog_scope", live_scope)
+    fixed = owner_type(f.runtime._selection, f.runtime._receipt, f.launch,
+                       credential_provider=lambda *_: None, budget=budget, sample=sample)
+    owners = {other_runtime.operation: other_runtime}
+    if same_runtime:
+        owners[route_runtime.operation] = route_runtime
+    with product.open_v2_persistent_catalog(
+        f.runtime.enrollment, session_token="b" * 32, launch_id=f.launch,
+        live_static_enrollment=f.runtime.live_static_enrollment, runtime_admission=f.runtime,
+        runtime_finite_owners=owners, **{owner_param: fixed},
+    ) as app:
+        service = app.state.catalog_switch_collection_service
+        params = {"site_id": str(f.site.site_id), "requested_launch_id": f.launch,
+                  "device_id": str(device), "address_id": str(address)}
+        headers = {DESKTOP_SESSION_HEADER: "b" * 32, header: approved_dispatch}
+        path = f"/api/v2/integer/catalog/{route}/collect"
+        selection = ((other_runtime.operation, device, address),)
+        with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as worker:
+            cycle = service.reserve_cycle(selection)
+            release.set()
+            try:
+                response = client.post(path, params=params, headers=headers)
+                assert response.status_code == 403 and calls == [], response.text
+            finally:
+                assert cycle.stop() is True
+                release.clear()
+            wrong = client.post(path, params=params | {"address_id": str(address + 1)}, headers=headers)
+            assert wrong.status_code == 403 and calls == [], wrong.text
+            unapproved = client.post(path, params=params, headers=headers | {header: "e" * 32})
+            assert unapproved.status_code == 403 and calls == [], unapproved.text
+            request = worker.submit(client.post, path, params=params, headers=headers)
+            try:
+                assert started.wait(5)
+                with pytest.raises(RuntimeError, match="occupied"):
+                    service.reserve_cycle(selection)
+            finally:
+                release.set()
+            response = request.result(timeout=5)
+            assert response.status_code == 200 and response.json()["status"] == "observed", response.text
+            assert calls == [approved_dispatch]
+            assert service.reserve_cycle(selection).stop() is True
+
+
 @pytest.mark.parametrize("failure", [
     "preparation", "terminal_write", "credential_missing", "credential_scope", "credential_stop", "credential_write",
 ])
