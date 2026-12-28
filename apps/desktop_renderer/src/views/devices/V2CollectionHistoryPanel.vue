@@ -146,12 +146,15 @@ async function openChannelBusyFacts(item:HistoryItem){
 }
 function opticalExportRange() {
   const from = Date.parse(rangeStart.value), before = Date.parse(rangeEnd.value)
-  if (!Number.isFinite(from) || !Number.isFinite(before) || before <= from) throw new Error('请选择有效的光衰历史时间范围。')
+  if (!Number.isFinite(from) || !Number.isFinite(before) || before <= from || before - from > 31 * 86400000)
+    throw new Error('请选择有效的 31 天以内任务完成时间窗口。')
   return { from: new Date(from).toISOString(), before: new Date(before).toISOString() }
 }
 async function exportOpticalHistory() {
   if (props.operation !== 'FIT_AP_OPTICAL' || exporting.value) return
   const current = epoch
+  const start = rangeStart.value, end = rangeEnd.value
+  const stillCurrent = () => current === epoch && start === rangeStart.value && end === rangeEnd.value
   try {
     if (props.addressRole !== 'PRIMARY' && props.addressRole !== 'BACKUP') throw new Error('FIT-AP 光衰导出缺少管理地址角色。')
     const range = opticalExportRange()
@@ -163,19 +166,22 @@ async function exportOpticalHistory() {
     request.filters = exportDefinition('rail.history_v2_facts_json').filters
     exporting.value = true; exportNotice.value = ''
     const result = await downloadBackendResource(request)
-    if (current !== epoch) return
+    if (!stillCurrent()) return
     exportNotice.value = result.status === 'saved' ? 'FIT-AP 光衰历史 JSON 已保存。'
       : result.status === 'cancelled' ? '已取消保存 FIT-AP 光衰历史 JSON。'
       : 'FIT-AP 光衰历史 JSON 保存未确认。'
   } catch (cause) {
-    if (current === epoch) exportNotice.value = cause instanceof Error ? cause.message : 'FIT-AP 光衰历史导出失败。'
+    if (stillCurrent()) exportNotice.value = cause instanceof Error ? cause.message : 'FIT-AP 光衰历史导出失败。'
   } finally {
-    if (current === epoch) exporting.value = false
+    exporting.value = false
   }
 }
 watch(()=>[props.siteId,props.launchId,props.operation,props.deviceId,props.addressId,props.addressRole,props.persistedSwitchPorts],()=>reset(),{flush:'sync'})
 watch([()=>props.fixedWindow?.from,()=>props.fixedWindow?.before],()=>reset(),{flush:'sync'})
-watch([rangeStart,rangeEnd],()=>{if(imported.value||meshMode.value||localOptical.value||nativeMrArchiveMode.value)reset()},{flush:'sync'})
+watch([rangeStart,rangeEnd],()=>{
+  exportNotice.value=''
+  if(imported.value||meshMode.value||localOptical.value||nativeMrArchiveMode.value)reset()
+},{flush:'sync'})
 onBeforeUnmount(()=>reset())
 
 
@@ -350,6 +356,7 @@ async function loadLocalOptical(next=false){
   if(!Number.isFinite(start)||!Number.isFinite(end)||start>=end||end-start>31*86400000){
     state.value='error';error.value='请选择有效的 31 天以内任务完成时间窗口。';return
   }
+  const previousPage=localOpticalPage.value
   reset();localOptical.value=true;state.value='loading'
   const current=epoch,signal=(controller=new AbortController()).signal
   try{
@@ -359,6 +366,8 @@ async function loadLocalOptical(next=false){
     localOpticalPage.value=result;localOpticalCursor.value=result.next_cursor;state.value='ready'
   }catch(cause){
     if(current!==epoch||signal.aborted)return
+    localOpticalPage.value=previousPage
+    localOpticalCursor.value=previousPage?.next_cursor??null
     error.value=cause instanceof Error?cause.message:'本机光衰历史证据不可读取。';state.value='error'
   }
 }

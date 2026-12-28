@@ -1739,6 +1739,26 @@ def test_local_optical_history_reopens_original_values_and_exact_receipt_without
                 "interface": "ge1/0/3", "rx_dbm": None, "tx_dbm": None,
                 "module_status": "failed", "optical_status": "alarm",
             }
+            from datetime import UTC, datetime
+            from netconsole.backend.v2_unattended_history_export import build_enrolled_unattended_history_export
+
+            def utc(ns):
+                return datetime.fromtimestamp(ns / 10**9, UTC).isoformat(timespec="milliseconds")
+
+            scope = dict(operation="FIT_AP_OPTICAL", device_id=f.ap, address_id=f.backup,
+                         from_at=utc(start), before_at=utc(before), role="PRIMARY")
+            with build_enrolled_unattended_history_export(reboot, **scope) as stream:
+                exported = json.load(stream)
+            assert exported["interval"]["time_basis"] == "COMPLETED_AT"
+            assert [entry["history"]["task_id"] for entry in exported["items"]] == tasks
+            for entry, original_row in zip(exported["items"], [row, b["items"][0]], strict=True):
+                assert entry["history"]["role"] == original_row["role"]
+                assert entry["history"]["raw_receipt_sha256"] == original_row["raw_receipt_sha256"]
+                assert entry["facts"] == original_row["observations"]
+            with pytest.raises(ValueError, match="角色"):
+                build_enrolled_unattended_history_export(reboot, **(scope | {"role": "BACKUP"}))
+            with pytest.raises(ValueError, match="筛选"):
+                build_enrolled_unattended_history_export(reboot, **scope, collection_id=1)
             with closing(f.site._open("history",writable=True)) as db,db:
                 db.execute("UPDATE collection_history_index SET role='PRIMARY' WHERE task_id=?",(tasks[0],))
             try:
