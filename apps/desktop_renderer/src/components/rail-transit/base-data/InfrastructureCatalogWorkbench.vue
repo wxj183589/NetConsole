@@ -149,8 +149,8 @@ const moveTarget = ref('')
 const moveChecking = ref(false)
 const moveError = ref('')
 const engineeringSelection = ref(new Map<string, InventoryDevice>())
-const engineeringFields = ref<{ project_phase: EngineeringProjectPhase | null; debugging_status: EngineeringParticipation | null; work_scope_status: EngineeringWorkScope | null }>({
-  project_phase: null, debugging_status: null, work_scope_status: null,
+const engineeringFields = ref<{ project_phase: EngineeringProjectPhase | null; debugging_status: EngineeringParticipation | null; work_scope_status: EngineeringWorkScope | null; work_scope_reason: string | null | undefined }>({
+  project_phase: null, debugging_status: null, work_scope_status: null, work_scope_reason: undefined,
 })
 const engineeringConfirmVisible = ref(false)
 const engineeringBusy = ref(false)
@@ -176,6 +176,7 @@ const engineeringColumns: NcTableColumn<InventoryDevice>[] = [
   { key: 'project_phase', label: '建设阶段', valueType: 'text', displayValue: row => engineeringLabel(row.engineering_attributes?.project_phase) },
   { key: 'debugging_status', label: '参与调试', valueType: 'text', displayValue: row => engineeringLabel(row.engineering_attributes?.debugging_status) },
   { key: 'work_scope_status', label: '参与收集', valueType: 'text', displayValue: row => engineeringLabel(row.engineering_attributes?.work_scope_status) },
+  { key: 'work_scope_reason', label: '工作状态说明', valueType: 'text', displayValue: row => row.engineering_attributes?.work_scope_reason || '' },
 ]
 function selectEngineeringRows(selection: InventoryDevice[]) {
   const next = new Map(engineeringSelection.value)
@@ -187,7 +188,8 @@ function selectEngineeringRows(selection: InventoryDevice[]) {
 function openEngineeringConfirm() {
   engineeringError.value = ''; engineeringNotice.value = ''
   if (!moveCapability.value.update || !engineeringReady.value || engineeringBusy.value || moveVisible.value || moveChecking.value) return
-  if (![engineeringFields.value.project_phase, engineeringFields.value.debugging_status, engineeringFields.value.work_scope_status].some(value => value !== null)) {
+  if (![engineeringFields.value.project_phase, engineeringFields.value.debugging_status, engineeringFields.value.work_scope_status].some(value => value !== null)
+    && engineeringFields.value.work_scope_reason === undefined) {
     engineeringError.value = '请选择至少一个需要修改的工程属性。'; return
   }
   engineeringConfirmVisible.value = true
@@ -197,7 +199,9 @@ async function applyEngineeringAttributes() {
   const site = props.expectedSiteId, launch = props.expectedLaunchId, stamp = engineeringGeneration
   if (!sameMoveScope(site, launch)) { engineeringError.value = '当前局点运行范围已变化，请刷新后重试。'; return }
   const selected = engineeringRows.value.slice()
-  const fields = Object.fromEntries(Object.entries(engineeringFields.value).filter(([, value]) => value !== null)) as Record<string, string>
+  const fields = Object.fromEntries(Object.entries(engineeringFields.value).filter(([key, value]) => key === 'work_scope_reason'
+    ? value === null || typeof value === 'string' && value.trim().length > 0
+    : value !== null)) as Record<string, string | null>
   const items = selected.map(row => ({
     device_id: identity(row.device_id),
     expected_updated_at_ns: row.engineering_attributes!.updated_at_ns,
@@ -244,7 +248,7 @@ async function applyEngineeringAttributes() {
 function resetEngineering() {
   engineeringGeneration++; engineeringRequest?.abort(); engineeringRequest = undefined
   engineeringBusy.value = false; engineeringConfirmVisible.value = false; engineeringSelection.value = new Map(); engineeringTableRevision.value++
-  engineeringError.value = ''; engineeringNotice.value = ''; engineeringFields.value = { project_phase: null, debugging_status: null, work_scope_status: null }
+  engineeringError.value = ''; engineeringNotice.value = ''; engineeringFields.value = { project_phase: null, debugging_status: null, work_scope_status: null, work_scope_reason: undefined }
 }
 let moveRequest: AbortController | undefined
 function knownOrganization(value: string) {
@@ -411,6 +415,8 @@ watch(() => [props.expectedSiteId, props.expectedLaunchId], () => { activeTab.va
             <label>建设阶段<el-select v-model="engineeringFields.project_phase" :disabled="!moveCapability.update || engineeringBusy" aria-label="建设阶段"><el-option :value="null" label="不修改" /><el-option value="phase_1" label="一期" /><el-option value="phase_2" label="二期" /><el-option value="phase_3" label="三期" /><el-option value="other" label="其他" /><el-option value="unspecified" label="未指定" /></el-select></label>
             <label>参与调试<el-select v-model="engineeringFields.debugging_status" :disabled="!moveCapability.update || engineeringBusy" aria-label="参与调试"><el-option :value="null" label="不修改" /><el-option value="included" label="参与" /><el-option value="excluded" label="不参与" /><el-option value="unspecified" label="未指定" /></el-select></label>
             <label>参与收集<el-select v-model="engineeringFields.work_scope_status" :disabled="!moveCapability.update || engineeringBusy" aria-label="参与收集"><el-option :value="null" label="不修改" /><el-option value="included" label="参与" /><el-option value="excluded" label="不参与" /></el-select></label>
+            <label>工作状态说明<el-input v-model="engineeringFields.work_scope_reason" :disabled="!moveCapability.update || engineeringBusy" maxlength="2000" aria-label="工作状态说明" /></label>
+            <el-button :disabled="!moveCapability.update || engineeringBusy" @click="engineeringFields.work_scope_reason = null">清除工作状态说明</el-button>
           </div>
           <el-alert v-if="!moveCapability.update" title="当前运行会话没有设备资料修改权限。" type="info" :closable="false" />
           <el-alert v-else-if="engineeringRows.length > 500" title="最多可同时修改 500 台，请取消部分选择。" type="warning" :closable="false" />
@@ -422,6 +428,7 @@ watch(() => [props.expectedSiteId, props.expectedLaunchId], () => { activeTab.va
               <template #cell-project_phase="{ row }">{{ engineeringLabel(row.engineering_attributes?.project_phase) }}</template>
               <template #cell-debugging_status="{ row }">{{ engineeringLabel(row.engineering_attributes?.debugging_status) }}</template>
               <template #cell-work_scope_status="{ row }">{{ engineeringLabel(row.engineering_attributes?.work_scope_status) }}</template>
+              <template #cell-work_scope_reason="{ row }">{{ row.engineering_attributes?.work_scope_reason || '—' }}</template>
             </NcDataTable>
           </div>
           <p>列表当前页 {{ rows.length }} 台，可跨页累计选择，最多 500 台。每台设备独立校验版本，冲突项不会覆盖新资料。</p>

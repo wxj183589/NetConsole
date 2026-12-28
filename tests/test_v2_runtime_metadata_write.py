@@ -131,11 +131,14 @@ def test_enrolled_product_metadata_edit_no_grant_and_restart_preserves_ids(admit
         caps=client.get("/api/v2/integer/ready",headers=headers).json()
         assert caps["metadata_edit_enabled"] and not caps["write_enabled"] and not caps["address_correction_enabled"]
         payload={"name":"updated","kind":"switch","org_id":admitted.line}
+        fit_ap_payload={**payload,"kind":"fit_ap"}
         path=f"{base}/{admitted.device}"
         assert client.put(path,params=params,json=payload).status_code==401
         assert client.post(base,params=params,headers=headers,json={**payload,"primary_address":None,"backup_address":None}).status_code==400
         assert client.delete(path,params={"site_id":"9"},headers=headers).status_code==409
         assert client.put(path,params=params,headers=headers,json={**payload,"kind":"mr"}).status_code==400
+        assert client.post(base,params=params,headers=headers,json={**fit_ap_payload,"primary_address":"192.0.2.3","backup_address":None}).status_code==400
+        assert client.put(path,params=params,headers=headers,json=fit_ap_payload).status_code==400
         assert client.put(path,params=params,headers=headers,json={**payload,"primary_address":"192.0.2.2","backup_address":None}).status_code==400
         response=client.put(path,params=params,headers=headers,json=payload)
         assert response.status_code==200,response.text
@@ -229,7 +232,8 @@ def test_device_engineering_batch_uses_metadata_edit_gate_and_per_item_cas(admit
     base="/api/v2/integer/catalog/device-engineering-attributes/batch"
     params={"site_id":"8","requested_launch_id":owner.launch_id}
     payload={"items":[{"device_id":str(admitted.device),"expected_updated_at_ns":None,
-                         "fields":{"project_phase":"phase_2","work_scope_status":"excluded"}}]}
+                         "fields":{"project_phase":"phase_2","work_scope_status":"excluded",
+                                   "work_scope_reason":"现场联调"}}]}
     with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,
         runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app, TestClient(app) as client:
         assert client.get("/api/v2/integer/ready",headers=headers).json()["metadata_edit_enabled"]
@@ -240,12 +244,17 @@ def test_device_engineering_batch_uses_metadata_edit_gate_and_per_item_cas(admit
         assert item["status"]=="SAVED"
         assert item["engineering_attributes"]["project_phase"]=="phase_2"
         assert item["engineering_attributes"]["work_scope_status"]=="excluded"
+        assert item["engineering_attributes"]["work_scope_reason"]=="现场联调"
         assert type(item["engineering_attributes"]["updated_at_ns"]) is str
         stale=client.post(base,params=params,headers=headers,json=payload).json()["items"][0]
         assert stale=={"device_id":admitted.device,"status":"CONFLICT"}
         inventory=client.get("/api/v2/integer/catalog/devices",params={"site_id":"8","inventory":"true"},headers=headers).json()
         projected=next(row for row in inventory["items"] if str(row["device_id"])==str(admitted.device))
         assert projected["engineering_attributes"]==item["engineering_attributes"]
+        clear=client.post(base,params=params,headers=headers,json={"items":[{"device_id":str(admitted.device),
+            "expected_updated_at_ns":item["engineering_attributes"]["updated_at_ns"],"fields":{"work_scope_reason":None}}]})
+        assert clear.status_code==200
+        assert clear.json()["items"][0]["engineering_attributes"]["work_scope_reason"] is None
 
 
 def test_primary_metadata_successor_chain_preserves_additive_original_anchor(admitted, monkeypatch):
