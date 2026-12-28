@@ -175,6 +175,21 @@ it('reads exact approved prior Heartbeat Raw slot bytes and verifies response bi
   expect(init.body).toBeUndefined()
 })
 
+it('reads Raw for a FACT slot when the exact Fact binding matches the approved prior run', async () => {
+  const bytes = new TextEncoder().encode('fact slot raw output\r\n')
+  const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), byte => byte.toString(16).padStart(2, '0')).join('')
+  const fetchMock = vi.fn(async () => new Response(bytes, { status: 200, headers: {
+    'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store',
+    'X-NetConsole-Raw-Receipt-SHA256': 'c'.repeat(64), 'X-NetConsole-Raw-Payload-SHA256': digest,
+  } }))
+  vi.stubGlobal('fetch', fetchMock)
+  const item = { sequence: 1, projection: 'FACT' as const, fact: { ...fact, sequence: 1 } }
+  await expect(getIntegerHeartbeatHistoryRaw(scope, priorLaunchId, binding.run_id, item)).resolves.toEqual(bytes)
+  expect(fetchMock).toHaveBeenCalledOnce()
+  const [url] = fetchMock.mock.calls[0] as unknown as [RequestInfo | URL]
+  expect(String(url)).toContain('&sequence=1')
+})
+
 it.each([
   { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-NetConsole-Raw-Receipt-SHA256': 'c'.repeat(64), 'X-NetConsole-Raw-Payload-SHA256': 'd'.repeat(64) },
   { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'public', 'X-NetConsole-Raw-Receipt-SHA256': 'c'.repeat(64), 'X-NetConsole-Raw-Payload-SHA256': 'd'.repeat(64) },
@@ -185,10 +200,15 @@ it.each([
   await expect(getIntegerHeartbeatHistoryRaw(scope, priorLaunchId, binding.run_id, { sequence: '2', projection: 'RAW_ONLY', fact: null })).rejects.toThrow()
 })
 
-it('rejects a non-RAW_ONLY slot before transport', async () => {
+it('rejects a FACT whose sequence or prior-run binding differs before transport', async () => {
   const fetchMock = vi.fn()
   vi.stubGlobal('fetch', fetchMock)
-  await expect(getIntegerHeartbeatHistoryRaw(scope, priorLaunchId, binding.run_id, { sequence: '2', projection: 'FACT', fact })).rejects.toThrow('Heartbeat Raw')
+  await expect(getIntegerHeartbeatHistoryRaw(scope, priorLaunchId, binding.run_id, {
+    sequence: 2, projection: 'FACT', fact,
+  })).rejects.toThrow('Heartbeat Raw')
+  await expect(getIntegerHeartbeatHistoryRaw(scope, priorLaunchId, binding.run_id, {
+    sequence: 1, projection: 'FACT', fact: { ...fact, sequence: 1, run_id: '8' },
+  })).rejects.toThrow('Heartbeat Raw')
   expect(fetchMock).not.toHaveBeenCalled()
 })
 
