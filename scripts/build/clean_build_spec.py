@@ -745,7 +745,7 @@ coll = COLLECT(
 
 def write_version_info_file() -> Path:
     from netconsole.core.version import APP_VERSION
-    from scripts.build.release import render_version_info
+    from scripts.build.version_info import render_version_info
 
     VERSION_INFO_FILE.parent.mkdir(parents=True, exist_ok=True)
     VERSION_INFO_FILE.write_text(render_version_info(APP_VERSION), encoding="utf-8")

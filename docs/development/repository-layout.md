@@ -187,7 +187,7 @@ V2 源码与安装包通过 Electron `app.getPath('appData')` 下的 `NetConsole
 | `netconsole/` | `src/netconsole/` | 共享 Python 包，导入名仍是 `netconsole` |
 | `profiles/` | `config/profiles/` | Feature profile 配置 |
 | `project/build_*.py` | `scripts/build/` | 构建脚本 |
-| `project/release.py` | `scripts/build/release.py` | 发布辅助脚本 |
+| `project/release.py` | `scripts/build/version_info.py` | PyInstaller PE 版本资源 helper；旧 Git 发布编排已移除 |
 | 根 `build_*.bat` | `scripts/build/` | Windows 构建入口 |
 | 根 `clean_build_spec.py` | `scripts/build/clean_build_spec.py` | PyInstaller 构建检查 |
 | 历史根 `data/` | `D:\NetConsoleData` | 无覆盖迁移；冲突保留并审计 |
