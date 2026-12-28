@@ -6,6 +6,8 @@ V2 正式 AC/FIT-AP 批量采集保留每个目标的管理地址、角色、终
 
 V2 本机光衰历史的“采集时 AC ID”来自该次采集核证的 Raw 收据，与当时的管理地址及主备角色一并展示。缺少该字段的回执显示“未报告”。
 
+V2 已保存的 AC/FIT-AP 资源快照支持按报告名称、IP 或 MAC 搜索，并与 AP 分组组合筛选。查询按选定 AC 和管理地址的快照分页，包含已观察但尚未登记的 AP，导出仍使用完整快照。
+
 主要入口为 `AcManagementView.vue` 和对等页面。修改字段或操作流程时检查 API/Store、权限和 Feature key，并运行本目录测试。
 
 页面顶部 AC 写动作只提交 `persist_auto_ap` / `enable_ap_remote_login` 语义 ID，并使用后端动作计划完成固定命令预览、二次确认、任务执行和审计；`confirm_token` 不渲染、不写日志，`localStorage` 只保存 `plan_id`。当前 DTO/确认 client 仍让 Renderer 在内存中接收并回传 Token，这是待收紧的已知边界，不能据现有 UI 测试宣称前端从未接收 Token。动作任务与资源刷新任务使用独立 Store 状态，并按 `target_id` 只锁定当前冲突 AC。

@@ -697,6 +697,61 @@ def test_ac_resource_pagination_reports_total_and_never_mixes_replaced_snapshot(
         assert latest["reported_states"]=={"running":0,"offline":0,"other_known":0,"unknown":1}
 
 
+def test_ac_resource_search_filters_snapshot_before_pagination_and_binds_cursor(enrolled_fit_ap):  # noqa: F811
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
+    from netconsole.backend.v2_persistent_fit_ap_resources import install_persistent_fit_ap_resources_route
+
+    site, approval, *_ = enrolled_fit_ap
+    ac_id = approval.request.ac_id
+    address = site.register_management_address(ac_id, "PRIMARY", "192.0.2.13")
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    resources = [
+        {"ap_name": "Observed North", "ap_ip": "192.0.2.41", "ap_mac": "0011-2233-4455", "group_name": "north"},
+        {"ap_name": "Observed South", "ap_ip": "192.0.2.42", "ap_mac": "0011-2233-4466", "group_name": "south"},
+        {"ap_name": "Observed West", "ap_ip": "192.0.2.43", "ap_mac": "0011-2233-4477", "group_name": "north"},
+    ]
+    publish_fit_ap_resource_snapshot(
+        view, task_id=91, session_id=92, ac_id=ac_id, address_id=address,
+        source_id=approval.request.target.source_id, generation_id=approval.request.target.generation_id,
+        observed_at_ns=101, evidence="a" * 64, resources=resources,
+    )
+    app = FastAPI()
+    token, launch = "e" * 32, "f" * 32
+    app.add_middleware(DesktopSessionMiddleware, token=token)
+    install_persistent_fit_ap_resources_route(app, view, launch)
+    params = {"site_id": str(site.site_id), "requested_launch_id": launch,
+              "ac_id": str(ac_id), "address_id": str(address)}
+    headers = {DESKTOP_SESSION_HEADER: token}
+    uri = "/api/v2/integer/catalog/ac-fit-ap-resources"
+    with TestClient(app) as client:
+        for search, expected in (("south", resources[1]), ("192.0.2.43", resources[2]), ("00:11:22:33:44:55", resources[0])):
+            response = client.get(uri, params=params | {"search": search}, headers=headers)
+            assert response.status_code == 200
+            assert response.json()["items"] == [expected]
+            assert response.json()["filtered_total_count"] == 1
+            assert "fit_ap_id" not in response.json()["items"][0]
+        filters = {"search": "  OBSERVED  ", "group_name": "north", "limit": "1"}
+        combined = client.get(uri, params=params | filters, headers=headers).json()
+        assert combined["items"] == [resources[0]]
+        assert combined["total_count"] == 3 and combined["filtered_total_count"] == 2
+        continuation = {"cursor": combined["next_cursor"]}
+        second = client.get(uri, params=params | filters | continuation, headers=headers).json()
+        assert second["items"] == [resources[2]] and second["next_cursor"] is None
+        assert client.get(uri, params=params | continuation | {"search": "Observed"}, headers=headers).status_code == 409
+        assert client.get(uri, params=params | filters | continuation | {"search": "observ"}, headers=headers).status_code == 409
+        assert client.get(uri, params=params | filters | {"cursor": "invalid"}, headers=headers).status_code == 400
+        no_match = client.get(uri, params=params | filters | {"search": "South"}, headers=headers).json()
+        assert no_match["status"] == "observed" and no_match["items"] == [] and no_match["filtered_total_count"] == 0
+        publish_fit_ap_resource_snapshot(
+            view, task_id=93, session_id=94, ac_id=ac_id, address_id=address,
+            source_id=approval.request.target.source_id, generation_id=approval.request.target.generation_id,
+            observed_at_ns=102, evidence="b" * 64, resources=resources,
+        )
+        assert client.get(uri, params=params | filters | continuation, headers=headers).status_code == 409
+
+
 def test_ac_resource_wrong_private_dispatch_never_consumes_credential_admits_or_calls_host(enrolled_fit_ap, monkeypatch, finite_catalog_scheduler):  # noqa: F811
     from fastapi import FastAPI
     from fastapi.testclient import TestClient

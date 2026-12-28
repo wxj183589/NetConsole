@@ -28,6 +28,9 @@ describe('v2 AC FIT-AP resources', () => {
       '/api/v2/integer/catalog/ac-fit-ap-resources?site_id=41&requested_launch_id=' + 'a'.repeat(32) + '&ac_id=43&address_id=44&limit=1000',
     )
     expect(fitApResourceCurrentPath(scope, undefined, { groupName: 'Line A / East' })).toContain('&group_name=Line+A+%2F+East')
+    expect(fitApResourceCurrentPath(scope, 'c'.repeat(64) + ':1', { groupName: 'Line A' }, 'AP-01'))
+      .toContain('&cursor=' + encodeURIComponent('c'.repeat(64) + ':1') + '&group_name=Line+A&search=AP-01')
+    expect(fitApResourceCurrentPath(scope, undefined, undefined, '  192.0.2.1  ')).toContain('&search=192.0.2.1')
     expect(fitApResourceCurrentPath(scope, undefined, { ungrouped: true })).toContain('&ungrouped=true')
     expect(() => fitApResourceCurrentPath(scope, undefined, { groupName: ' ', ungrouped: true })).toThrow()
   })
