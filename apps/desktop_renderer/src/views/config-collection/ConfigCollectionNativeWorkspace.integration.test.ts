@@ -1,10 +1,12 @@
 // @vitest-environment happy-dom
 import { mount,flushPromises } from '@vue/test-utils'
 import { afterEach,expect,it,vi } from 'vitest'
+import { createHash, webcrypto } from 'node:crypto'
 import { setActiveSiteContext,clearSiteContext,setSiteContextMode } from '../../stores/siteContext'
 const m=vi.hoisted(()=>({site:'8',launch:'a'.repeat(32),api:vi.fn(),request:vi.fn(),saveForce:vi.fn(),batch:vi.fn(),exportFile:vi.fn(),download:vi.fn(),listeners:new Set<(status:{state:string})=>void>()}))
 vi.mock('../../platform/runtime',()=>({
   getRuntimeConfig:()=>({hostType:'electron',integerPersistentReadOnly:{siteId:m.site,launchId:m.launch},v2RuntimeCollectionOperations:['config-snapshot'],v2ConfigBatch:true,v2ConfigSaveForce:true}),
+  resolveApiUrl:(path:string)=>'http://localhost'+path,
   onPlatformRuntimeStatusChanged:(listener:(status:{state:string})=>void)=>{m.listeners.add(listener);return ()=>m.listeners.delete(listener)},
   getPlatformAdapter:()=>({requestV2NativeCollection:m.request,startV2ConfigBatch:m.batch,startV2ConfigSaveForce:m.saveForce,exportV2ConfigSnapshot:m.exportFile,downloadBackendResource:m.download}),
 }))
@@ -12,7 +14,7 @@ vi.mock('../../api/client',()=>({apiRequest:m.api}))
 vi.mock('./ConfigCollectionView.vue',()=>({default:{template:'<div data-testid="legacy-config">legacy</div>'}}))
 vi.mock('../../components/config-diff/ConfigDiffViewer.vue',()=>({default:{props:['model'],template:'<div data-testid="config-diff">{{model.original.content}} → {{model.modified.content}}</div>'}}))
 import ConfigCollectionEntry from './ConfigCollectionEntry.vue'
-afterEach(()=>{setSiteContextMode('legacy');clearSiteContext();m.listeners.clear();vi.clearAllMocks()})
+afterEach(()=>{setSiteContextMode('legacy');clearSiteContext();m.listeners.clear();vi.clearAllMocks();vi.unstubAllGlobals()})
 
 it('selects a registered device backup address, runs ordinary native collection and opens persisted snapshot comparison',async()=>{
   setSiteContextMode('legacy');setActiveSiteContext({site_id:m.site,display_name:'测试局点',revision:m.launch})
@@ -27,6 +29,16 @@ it('selects a registered device backup address, runs ordinary native collection 
   const batchContent={...scope,address_id:'11',task_id:'19',observed_at_ns:'3000000000000',
     saved:'sysname BatchSaved',running:'sysname BatchRunning',comparison:null}
   const batchId="b".repeat(32)
+  const receipt='e'.repeat(64)
+  const raw='{"commands":[{"output":"synthetic full transcript"}]}'
+  const digest=createHash('sha256').update(raw).digest('hex')
+  const rawResponse=(receiptHash=receipt,payloadHash=digest)=>new Response(raw,{headers:{
+    'cache-control':'no-store','x-netconsole-raw-receipt-sha256':receiptHash,'x-netconsole-raw-payload-sha256':payloadHash,
+  }})
+  const readRaw=vi.fn((_url:string,_options:RequestInit)=>Promise.resolve(rawResponse()))
+  vi.stubGlobal('crypto',webcrypto)
+  vi.stubGlobal('fetch',readRaw)
+  let taskAddress=12
   let displayedBatchId=batchId, observedReceipt='d'.repeat(64)
   m.batch.mockImplementation(async()=>{batchStarted=true;return {status:"accepted",batchId}})
   m.request.mockImplementation(async()=>{captured=true;return {status:'observed',task_id:'13'}})
@@ -66,6 +78,17 @@ it('selects a registered device backup address, runs ordinary native collection 
         comparison:{rows:[{left_line:1,left_text:'sysname B',right_line:1,right_text:'sysname C',status:'~'}],summary:{added:0,removed:0,modified:1}}}
     }
     if(path.includes('/api/v2/integer/tasks/17?'))return {site_id:Number(m.site),launch_id:m.launch,task:{task_id:17,session_id:18,operation:'CONFIG_SNAPSHOT',state:'RAW_ONLY',outcome:'RAW_ONLY',fact_count:null,completed_at_ns:null}}
+    if(path.includes('/api/v2/integer/tasks/history?')){
+      const query=new URL(path,'http://localhost').searchParams
+      expect(Object.fromEntries(query)).toEqual({site_id:m.site,requested_launch_id:m.launch,limit:'50',
+        operation:'CONFIG_SNAPSHOT',state:'COMPLETED',before_session_id:'15',device_id:device.device_id})
+      return {site_id:m.site,launch_id:m.launch,next_cursor:null,unknown_time_count:0,items:[{
+        task_id:13,session_id:14,operation:'CONFIG_SNAPSHOT',state:'COMPLETED',outcome:'OBSERVED',fact_count:2,
+        source_id:1,generation_id:1,device_id:device.device_id,address_id:taskAddress,role:'BACKUP',
+        admitted_at_ns:1000000000000,completed_at_ns:2000000000000,raw_receipt_sha256:receipt,
+        quick_ping_fact_evidence:null,first_probe_received_at:null,last_probe_received_at:null,
+      }]}
+    }
     if(path.includes('/config-snapshot/13?'))return {...scope,task_id:'13',observed_at_ns:'1000000000000',saved:'sysname A',running:'sysname B',comparison:{rows:[{left_line:1,left_text:'sysname A',right_line:1,right_text:'sysname B',status:'~'}],summary:{added:0,removed:0,modified:1}}}
     throw new Error('unexpected '+path)
   })
@@ -117,6 +140,42 @@ it('selects a registered device backup address, runs ordinary native collection 
     await flushPromises()
     expect(m.request).toHaveBeenCalledExactlyOnceWith({operation:'config-snapshot',deviceId:device.device_id,addressId:'12'})
     expect(wrapper.text()).toContain('运行与保存配置已写入快照历史')
+    const previewRaw=()=>wrapper.findAll('[data-testid="config-history-raw-preview"]')[0]!.trigger('click')
+    const saveRaw=()=>wrapper.findAll('[data-testid="config-history-raw-save"]')[0]!.trigger('click')
+    const rawPath='/api/v2/integer/tasks/history/13/raw'
+    const rawQuery={site_id:m.site,requested_launch_id:m.launch,session_id:'14',receipt_sha256:receipt}
+    await previewRaw();await flushPromises()
+    expect(readRaw).toHaveBeenCalledExactlyOnceWith('http://localhost'+rawPath+'?'+new URLSearchParams(rawQuery),expect.any(Object))
+    await vi.waitFor(()=>expect(wrapper.get('[data-testid="config-history-raw-text"]').text()).toBe(raw))
+    for(const response of [rawResponse('0'.repeat(64)),rawResponse(receipt,'0'.repeat(64))]){
+      readRaw.mockResolvedValueOnce(response)
+      await previewRaw();await flushPromises()
+      await vi.waitFor(()=>expect(wrapper.text()).toContain('配置采集 Raw 证据未核实'))
+      expect(wrapper.find('[data-testid="config-history-raw-text"]').exists()).toBe(false)
+    }
+    taskAddress=11
+    await saveRaw();await flushPromises()
+    expect(m.download).not.toHaveBeenCalled()
+    taskAddress=12
+    m.download.mockResolvedValueOnce({status:'saved'})
+    await saveRaw();await flushPromises()
+    expect(m.download).toHaveBeenCalledExactlyOnceWith({apiPath:rawPath,query:rawQuery,suggestedName:'NetConsole-V2-CONFIG_SNAPSHOT-13.raw'})
+    expect(wrapper.text()).toContain('已核验并保存所选配置采集 Raw')
+    m.download.mockClear()
+    let finishPreview!: (response:Response)=>void
+    readRaw.mockClear().mockImplementationOnce(()=>new Promise(resolve=>{finishPreview=resolve}))
+    await previewRaw();await flushPromises();await previewRaw();await saveRaw()
+    expect(readRaw).toHaveBeenCalledTimes(1)
+    expect(m.download).not.toHaveBeenCalled()
+    const rawSignal=readRaw.mock.calls[0]![1].signal
+    await wrapper.get('[data-testid="config-address"]').setValue('11')
+    await flushPromises()
+    expect(rawSignal?.aborted).toBe(true)
+    finishPreview(rawResponse())
+    await vi.waitFor(()=>expect(wrapper.findAll('[data-testid="config-history-raw-preview"]')[0]!.attributes('disabled')).toBeUndefined())
+    expect(wrapper.find('[data-testid="config-history-raw-text"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="config-address"]').setValue('12')
+    await flushPromises()
     await wrapper.findAll('button').find(b=>b.text()==='查看')!.trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('sysname B')
@@ -206,7 +265,7 @@ it('selects a registered device backup address, runs ordinary native collection 
     expect(wrapper.find('[data-testid="config-batch-task-evidence"]').exists()).toBe(true)
     expect(m.download).not.toHaveBeenCalled()
     m.download.mockResolvedValueOnce({status:'saved'})
-    await wrapper.findAll('button').filter(b=>b.text()==='保存 Raw')[1]!.trigger('click')
+    await wrapper.get('[data-testid="config-batch"]').findAll('button').filter(b=>b.text()==='保存 Raw')[1]!.trigger('click')
     await flushPromises()
     expect(m.download).toHaveBeenCalledExactlyOnceWith({
       apiPath:'/api/v2/integer/tasks/history/17/raw',
@@ -216,7 +275,7 @@ it('selects a registered device backup address, runs ordinary native collection 
     expect(wrapper.text()).toContain('已核验并保存所选配置采集 Raw。')
     let finishRaw!: (result: {status:string})=>void
     m.download.mockImplementationOnce(()=>new Promise(resolve=>{finishRaw=resolve}))
-    await wrapper.findAll('button').filter(b=>b.text()==='保存 Raw')[1]!.trigger('click')
+    await wrapper.get('[data-testid="config-batch"]').findAll('button').filter(b=>b.text()==='保存 Raw')[1]!.trigger('click')
     await flushPromises()
     expect(m.download).toHaveBeenCalledTimes(2)
     displayedBatchId='e'.repeat(32)
