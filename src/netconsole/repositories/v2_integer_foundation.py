@@ -1192,9 +1192,74 @@ _ADDRESS_CORRECTION_REQUIRED = {
     "history": {"device_events", "quick_ping_test_samples_v1", "fit_ap_resource_facts", "switch_port_facts", "sqlite_sequence"},
 }
 _ADDRESS_CORRECTION_BLOCKED = (
-    "management address correction requires a site with no collection evidence or prior collection binding; "
+    "management address correction requires no collection evidence, prior collection binding or saved address reference; "
     "used addresses require a new identity"
 )
+
+
+def _require_unused_address_correction(
+    site, static: sqlite3.Connection, targets: tuple[tuple[int, int], ...], held: ExitStack,
+) -> None:
+    """Conservative no-evidence proof, holding rollback read locks until Static commits.
+
+    Unmapped Raw or an unknown domain schema could still refer to a target.
+    Reject prior collection evidence and saved references to the affected IDs.
+    """
+    device_ids = tuple({device_id for device_id, _ in targets})
+    address_ids = tuple(address_id for _, address_id in targets)
+    for table, column, ids in (
+        ("source_device_bindings", "device_id", device_ids),
+        ("unattended_plan_targets", "address_id", address_ids),
+        ("unattended_plan_mesh_targets", "address_id", address_ids),
+        ("vehicle_device_address_assignments", "address_id", address_ids),
+    ):
+        if table != "source_device_bindings" and static.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name=?", (table,),
+        ).fetchone() is None:
+            continue
+        placeholders = ",".join("?" for _ in ids)
+        if static.execute(
+            f"SELECT 1 FROM {table} WHERE {column} IN ({placeholders}) LIMIT 1", ids,
+        ).fetchone() is not None:
+            raise ValueError(_ADDRESS_CORRECTION_BLOCKED)
+    _hold_no_collection_evidence(site, held)
+
+
+def _hold_no_collection_evidence(site, held: ExitStack) -> None:
+    """Hold rollback reader locks and prove all known evidence stores empty."""
+    for store, proofs in _ADDRESS_CORRECTION_TABLES.items():
+        location = site.directory / f"{store}.sqlite3"
+        # WAL readers cannot block a concurrent writer's commit. Only
+        # rollback-mode stores without journal sidecars are admissible.
+        if any(os.path.lexists(location.with_name(location.name + suffix))
+               for suffix in ("-wal", "-shm", "-journal")):
+            raise ValueError(_ADDRESS_CORRECTION_BLOCKED)
+        db = held.enter_context(closing(site._open(store)))
+        if db.execute("PRAGMA journal_mode").fetchone()[0].lower() not in {"delete", "truncate", "persist"}:
+            raise ValueError(_ADDRESS_CORRECTION_BLOCKED)
+        db.execute("BEGIN")
+        schema = db.execute(
+            "SELECT type,name FROM sqlite_schema WHERE type IN ('table','trigger','view')",
+        ).fetchall()
+        tables = {name for kind, name in schema if kind == "table"}
+        if (
+            any(kind != "table" for kind, _ in schema)
+            or not (_ADDRESS_CORRECTION_REQUIRED[store] | {"site_meta"}) <= tables
+            or not tables <= set(proofs) | {"site_meta"}
+        ):
+            raise ValueError(_ADDRESS_CORRECTION_BLOCKED)
+        for table, query in proofs.items():
+            if table in tables and db.execute(query).fetchone() is not None:
+                raise ValueError(_ADDRESS_CORRECTION_BLOCKED)
+    _require_empty_address_evidence_layers(site.directory)
+
+
+def _require_empty_address_evidence_layers(directory: Path) -> None:
+    for name in _DATA_LAYERS:
+        layer = directory / name
+        if safe_path(layer) != layer or not layer.is_dir() or next(layer.iterdir(), None) is not None:
+            raise ValueError(_ADDRESS_CORRECTION_BLOCKED)
+
 
 _STATIC_EXPORT_LIMIT = 50_000
 _STATIC_EXPORT_BYTES = 16 * 1024 * 1024
@@ -1745,55 +1810,8 @@ class IntegerSite:
                 "INSERT INTO devices(name,kind,org_id) VALUES (?, ?, ?)", (_name(name), kind, org_id),
             ).lastrowid)
 
-    def _require_unused_address_correction(
-        self, static: sqlite3.Connection, device_id: int, held: ExitStack,
-    ) -> None:
-        """Conservative no-evidence proof, holding rollback read locks until Static commits.
-
-        An empty row for one IP is not sufficient: unmapped Raw or an unknown
-        domain schema could still refer to it. This slice does not retire IDs
-        or reinterpret any current/history data. It intentionally declines
-        correction in sites with any collection artifacts or nonstatic rows.
-        """
-        if static.execute(
-            "SELECT 1 FROM source_device_bindings WHERE device_id=? LIMIT 1", (device_id,),
-        ).fetchone() is not None:
-            raise ValueError(_ADDRESS_CORRECTION_BLOCKED)
-        self._hold_no_collection_evidence(held)
-
     def _hold_no_collection_evidence(self, held: ExitStack) -> None:
-        """Hold rollback reader locks and prove all known evidence stores empty."""
-        for store, proofs in _ADDRESS_CORRECTION_TABLES.items():
-            location = self.directory / f"{store}.sqlite3"
-            # WAL readers cannot block a concurrent writer's commit. Only
-            # rollback-mode stores without journal sidecars are admissible.
-            if any(os.path.lexists(location.with_name(location.name + suffix))
-                   for suffix in ("-wal", "-shm", "-journal")):
-                raise ValueError(_ADDRESS_CORRECTION_BLOCKED)
-            db = held.enter_context(closing(self._open(store)))
-            if db.execute("PRAGMA journal_mode").fetchone()[0].lower() not in {"delete", "truncate", "persist"}:
-                raise ValueError(_ADDRESS_CORRECTION_BLOCKED)
-            db.execute("BEGIN")
-            schema = db.execute(
-                "SELECT type,name FROM sqlite_schema WHERE type IN ('table','trigger','view')",
-            ).fetchall()
-            tables = {name for kind, name in schema if kind == "table"}
-            if (
-                any(kind != "table" for kind, _ in schema)
-                or not (_ADDRESS_CORRECTION_REQUIRED[store] | {"site_meta"}) <= tables
-                or not tables <= set(proofs) | {"site_meta"}
-            ):
-                raise ValueError(_ADDRESS_CORRECTION_BLOCKED)
-            for table, query in proofs.items():
-                if table in tables and db.execute(query).fetchone() is not None:
-                    raise ValueError(_ADDRESS_CORRECTION_BLOCKED)
-        self._require_empty_address_evidence_layers()
-
-    def _require_empty_address_evidence_layers(self) -> None:
-        for name in _DATA_LAYERS:
-            layer = self.directory / name
-            if safe_path(layer) != layer or not layer.is_dir() or next(layer.iterdir(), None) is not None:
-                raise ValueError(_ADDRESS_CORRECTION_BLOCKED)
+        _hold_no_collection_evidence(self, held)
 
     def create_managed_device(
         self, name: str, *, kind: str, org_id: int | None,
@@ -1908,7 +1926,9 @@ class IntegerSite:
                         if by_role[role] and by_role[role][0][1] != requested
                     ]
                     if corrections:
-                        self._require_unused_address_correction(connection, device_id, evidence)
+                        _require_unused_address_correction(
+                            self, connection, tuple((device_id, address_id) for address_id, _ in corrections), evidence,
+                        )
                         for address_id, requested in corrections:
                             connection.execute(
                                 "UPDATE management_addresses SET address = ? WHERE address_id = ?",
@@ -1916,7 +1936,7 @@ class IntegerSite:
                             )
                         # Reject any newly materialized evidence before Static
                         # commits, while the cross-store read locks remain held.
-                        self._require_empty_address_evidence_layers()
+                        _require_empty_address_evidence_layers(self.directory)
                 if (name, kind, org_id) != (row[2], row[1], row[3]) and connection.execute(
                     """SELECT 1 FROM management_addresses current_address
                        JOIN devices peer ON peer.device_id <> current_address.device_id
