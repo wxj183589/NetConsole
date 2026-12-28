@@ -21,6 +21,7 @@ V2 是唯一正式产品。V1 已按产品决策退出研发和生产使用范�
 - 完成四库、整数身份和统一采集引擎的正式调用链。
 - 完成 AC/FIT-AP、交换机/LLDP、轨旁 AP、Syslog、Quick Ping、Heartbeat、MESH、MR、History/Raw、设备管理和导出。
 - 完成无人值守的启动、停止、排空、归档、恢复和父子任务生命周期。
+- Ground 正式入口已接通 AC 和 MR 保存计划与冷恢复。交换机已具备周期适配和地址漂移保护，正式调用接线由 F124 负责。真实设备、全来源闭环和长稳验收继续按 [接管矩阵](V1-V2-Feature-Mapping.md) 跟踪。
 - c4da08c7 检查点包含 B075 Heartbeat Current consumer、E081 Native Vehicle History（含 MR Channel Busy History）、D078 CSV 续导、D080 org_id 事务读回校验、B076 Quick Ping Raw 保存入口及 B077 Quick Ping checkpoint 恢复校验。A079 MR/MESH recovery 的两个提交已按等价 patch-id 确认进入主线：dcfbf6f2e 对应 f61adf6bb，b5babffbb 对应 97bb4a683；runtime admission 启动调用和主线测试均已核实，旧任务分支定向测试曾记 48 passed，本轮未重跑。C072 是 FIT-AP 光衰续导 Current 校验，不是 12-column resume fix；源 c47b96709 与主线 a0551e19d patch-id 一致（另有等价提交 65d452788），C 线在 c4da08c7 上报告相关两套定向测试 42 passed、1 warning。P0-17 predicate、P0-19 工程属性显式清除语义、resident Heartbeat plan/scheduler lease 恢复、P0-18 MR Current 来源、现场 CSV 分布/权限和 V1 历史批量导入（暂缓）仍待处理。
 - 退出条件：每项成熟业务达到源码闭环、定向测试和正式入口，并记录仍待环境验收的边界。
 

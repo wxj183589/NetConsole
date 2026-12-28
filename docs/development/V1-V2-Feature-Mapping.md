@@ -63,5 +63,7 @@ V1 代码仅作为只读参考。D:/NetConsoleData-dev 与 D:/NetConsoleData-dev
 ### 无人值守主线证据
 
 - A113（`560c903a4`）在正式 Ground 入口接通 AC 资源保存计划、冷恢复和原轮次排空，保留原 Task、Session 和 Raw 回执。Python 38 项、Renderer 149 项定向验证通过。真实 AC、Windows 和长期运行仍待验收。相关实现见 [AC 常驻计划恢复](../../src/netconsole/backend/v2_product_runtime_resident_plan.py) 和 [原轮次证据](../../src/netconsole/repositories/v2_ac_resource_resident_origins.py)。
-- E117（`a7e1d6279`）交付 MR Owner 和 Repository 的原周期、端点顺序、激活前发布门禁和终态证据读取。正式复验 12 项通过。Ground 保存、激活和冷恢复的正式接线由 A114 继续完成。相关实现见 [MR 周期 Owner](../../src/netconsole/backend/v2_product_mesh_cycle.py) 和 [MR 会话仓储](../../src/netconsole/repositories/v2_online_mr_sessions.py)。
-- F122（`75848ec83`）交付 Ground 交换机周期适配，复用原生交换机预约、精确回读任务及 Raw 回执、按原句柄重试排空。Ground 正式调用接线及现场交换机验收仍待完成。相关实现见 [交换机周期适配](../../src/netconsole/backend/v2_ground_switch_cycle.py) 和 [定向用例](../../tests/test_v2_ground_switch_cycle.py)。
+- E117（`a7e1d6279`）交付 MR Owner 和 Repository 的原周期、端点顺序、激活前发布门禁和终态证据读取。正式复验 12 项通过。A114 已将这些能力接入 Ground 正式保存计划。相关实现见 [MR 周期 Owner](../../src/netconsole/backend/v2_product_mesh_cycle.py) 和 [MR 会话仓储](../../src/netconsole/repositories/v2_online_mr_sessions.py)。
+- A114（`db7e1efa0`）已在 Ground 正式入口接通 MR 保存计划、激活、停止排空及冷恢复。正式复验 5 项通过，覆盖单 MR、双 MR 和双 MR 加 Heartbeat。缺原关闭凭证或 History 不一致时保持原计划并阻断自动续采。真实 MR、Windows 和长稳仍待验收。相关实现见 [Ground 正式入口](../../src/netconsole/backend/v2_persistent_catalog.py) 和 [主线定向用例](../../tests/test_v2_product_runtime_resident_plan.py)。
+- E119（`8c6c72687`）在 SQLite 写锁解除后，按原 admission 重试未派发 MR 任务的取消，并以 Tasks 和 History 的终态证据确认排空。相关实现见 [MR 运行时 Owner](../../src/netconsole/backend/v2_product_runtime_mesh.py)。
+- F122（`75848ec83`）交付 Ground 交换机周期适配，复用原生交换机预约、精确回读任务及 Raw 回执、按原句柄重试排空。F123（`3d7652f4e`）在写入来源绑定前重新核对预检端点，拒绝已漂移的设备地址。Ground 正式接线由 F124 负责，现场交换机仍待验收。相关实现见 [交换机周期适配](../../src/netconsole/backend/v2_ground_switch_cycle.py) 和 [定向用例](../../tests/test_v2_ground_switch_cycle.py)。
