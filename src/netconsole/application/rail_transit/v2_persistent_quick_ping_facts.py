@@ -599,8 +599,15 @@ def read_approved_quick_ping_raw(approval, probe_sequence: int, receipt_sha256: 
         completed_target, completed_facts, _address, _rows, _proof, raw_pairs = verified
         if completed_target != target or completed_facts != facts:
             raise ValueError("Quick Ping Raw completion differs from independently approved History")
-        matches = [raw for sequence, _stamp, raw, receipt in raw_pairs
-                   if sequence == probe_sequence + 1 and sha256(receipt).hexdigest() == receipt_sha256]
-        if len(matches) != 1:
-            raise ValueError("Quick Ping Raw receipt was not uniquely cold-verified")
-        return matches[0]
+        return _select_verified_quick_ping_raw(raw_pairs, receipt_sha256)
+
+
+def _select_verified_quick_ping_raw(raw_pairs, receipt_sha256: str) -> bytes:
+    """Select one cold-verified Raw pair by its committed receipt identity."""
+    matches = [
+        raw for _slot_sequence, _stamp, raw, receipt in raw_pairs
+        if type(receipt) is bytes and sha256(receipt).hexdigest() == receipt_sha256
+    ]
+    if len(matches) != 1:
+        raise ValueError("Quick Ping Raw receipt was not uniquely cold-verified")
+    return matches[0]
