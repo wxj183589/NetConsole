@@ -52,6 +52,7 @@ from netconsole.backend.v2_product_mr_mesh_approval import PendingMrMeshCredenti
 from netconsole.backend.v2_product_ac_mesh_approval import PendingAcMeshCredential, _hold_ac_grant
 from netconsole.backend.v2_product_runtime_mesh import runtime_finite_private_command as _runtime_finite_command
 from netconsole.backend.v2_product_config_batch import runtime_config_batch_private_command
+from netconsole.backend.v2_product_config_save_force_private import config_save_force_private_command
 from netconsole.backend.v2_product_mesh_cycle import runtime_mesh_cycle_private_command
 from netconsole.backend.v2_product_optical_batch import optical_batch_private_command
 from netconsole.backend.v2_product_ac_resource_batch import ac_resource_batch_private_command
@@ -133,6 +134,26 @@ def _event(output, event, **fields):
     # any other owned child protocol output.
     with _EVENT_LOCK:
         print(json.dumps({"event": event, **fields}, ensure_ascii=False, separators=(",", ":")), file=output, flush=True)
+
+
+def _install_config_save_force_owner(app, runtime):
+    """Mount only when the real Catalog shares its task scheduler and drain."""
+    install = getattr(app.state, "install_config_save_force", None)
+    if runtime is None or not callable(install):
+        return None
+    from netconsole.backend.v2_product_runtime_config_save_force import ProductRuntimeConfigSaveForceCoordinator
+
+    owner = ProductRuntimeConfigSaveForceCoordinator(
+        runtime, budget=ResourceBudget(),
+        sample=lambda: ResourceSample(disk_usage(runtime.enrollment.root).free),
+    )
+    try:
+        owner.recover_unfinished_on_startup()
+    except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
+        owner.request_shutdown()
+        return None
+    install(owner)
+    return owner
 
 
 def _mount_fixed_renderer(app, *, bundled_root: Path | None = None) -> None:
@@ -1046,6 +1067,7 @@ def serve_from_parent(
     config_upgrade_request_id = None
     config_upgrade_prepare_id = None
     config_upgrade_available = False
+    config_save_force_upgrade_available = False
     mr_switch_upgrade_available = False
     mr_channel_busy_upgrade_available = False
     quick_ping_history_upgrade_available = False
@@ -1551,6 +1573,16 @@ def serve_from_parent(
                         return 1
                 raise
             export_destination = import_approval = import_preview = None
+            config_save_force_owner = _install_config_save_force_owner(app, runtime_admission)
+            if (runtime_admission is not None and config_save_force_owner is None
+                    and callable(getattr(app.state, "install_config_save_force", None))):
+                from netconsole.backend.v2_product_closed_config_upgrade import config_upgrade_needed
+                try:
+                    config_save_force_upgrade_available = config_upgrade_needed(
+                        runtime_admission, "CONFIG_SAVE_FORCE_SCHEMA_V1",
+                    )
+                except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
+                    pass
             if is_fixed:
                 from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
 
@@ -1775,6 +1807,7 @@ def serve_from_parent(
                                 try:
                                     capability=command.get("capability","CONFIG_SNAPSHOT_SCHEMA_V1")
                                     available={"CONFIG_SNAPSHOT_SCHEMA_V1":config_upgrade_available,
+                                               "CONFIG_SAVE_FORCE_SCHEMA_V1":config_save_force_upgrade_available,
                                                "MR_SWITCH_HISTORY_SCHEMA_V1":mr_switch_upgrade_available,
                                                "QUICK_PING_HISTORY_SCHEMA_V1":quick_ping_history_upgrade_available,
                                                "MR_CHANNEL_BUSY_SCHEMA_V1":mr_channel_busy_upgrade_available,
@@ -1887,6 +1920,11 @@ def serve_from_parent(
                                 site_id=site_id,launch_id=request["launch_id"],running=lambda: server.started and not server.should_exit,output=output)
                             or runtime_config_batch_private_command(command,owner=runtime_finite_owners.get("CONFIG_SNAPSHOT"),
                                 site_id=site_id,launch_id=request["launch_id"],running=lambda: server.started and not server.should_exit,output=output)
+                            or config_save_force_private_command(
+                                command, owner=config_save_force_owner, store=local_ssh, site_id=site_id,
+                                launch_id=request["launch_id"], running=lambda: server.started and not server.should_exit,
+                                emit=lambda event, **fields: _event(output, event, **fields),
+                            )
                             or _runtime_finite_command(
                                 command, coordinators=runtime_finite_owners, site_id=site_id,
                                 launch_id=request["launch_id"], running=lambda: server.started and not server.should_exit,
@@ -2017,6 +2055,7 @@ def serve_from_parent(
                 **({"stopped_site_copy_target": copy_action.target} if copy_action is not None else {}),
                 **({"selected_stopped_copy":True} if runtime_admission is not None else {}),
                 **({"config_schema_upgrade":True} if config_upgrade_available else {}),
+                **({"config_save_force_schema_upgrade": True} if config_save_force_upgrade_available else {}),
                 **({"mr_switch_history_schema_upgrade":True} if mr_switch_upgrade_available else {}),
                 **({"mr_channel_busy_schema_upgrade":True} if mr_channel_busy_upgrade_available else {}),
                 **({"quick_ping_history_schema_upgrade":True} if quick_ping_history_upgrade_available else {}),
@@ -2030,6 +2069,7 @@ def serve_from_parent(
                 **({"ac_mesh_link_credential_scope": ac_mesh_prompt.scope} if ac_mesh_prompt is not None else {}),
                 **({"local_ssh_configuration": True} if local_ssh is not None else {}),
                 **({"runtime_terminal_enabled": True} if runtime_terminal is not None else {}),
+                **({"config_save_force_enabled": True} if config_save_force_owner is not None else {}),
                 **({"runtime_mesh_cycle": True} if local_ssh is not None and any(
                     getattr(runtime_finite_owners.get(operation),"cycle",None) is not None
                     for operation in ("MR_MESH_LINK","AC_MESH_LINK")
