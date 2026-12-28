@@ -4,7 +4,10 @@ from contextlib import contextmanager
 from dataclasses import replace
 from io import StringIO
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -26,6 +29,73 @@ _VOLUME = "0" * 15 + "1"
 _LAUNCH = "b" * 32
 _CONFIG = SyslogListenerConfig()
 _REVISION = syslog_listener_revision(_SITE, _CONFIG)
+
+
+def test_product_and_first_run_import_without_default_data_root(monkeypatch):
+    repository = Path(__file__).resolve().parents[1]
+    environment = dict(os.environ)
+    environment.pop("NETCONSOLE_DATA_ROOT", None)
+    environment["NETCONSOLE_RUNTIME_MODE"] = "desktop-development"
+    environment["PYTHONPATH"] = str(repository / "src")
+    probe = """
+import socket
+import sqlite3
+import subprocess
+import asyncio
+import uvicorn
+from netconsole.core import runtime_environment
+
+def reject_default_data_root():
+    raise AssertionError("Product import tried to resolve the default data root")
+
+def reject_side_effect(*args, **kwargs):
+    raise AssertionError("Product import attempted an I/O side effect")
+
+class RejectPopen(subprocess.Popen):
+    def __init__(self, *args, **kwargs):
+        reject_side_effect(*args, **kwargs)
+
+runtime_environment.data_root = reject_default_data_root
+sqlite3.connect = reject_side_effect
+socket.socket.bind = reject_side_effect
+subprocess.Popen = RejectPopen
+from netconsole.backend import v2_persistent_product_child, v2_product_first_run
+"""
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", probe], cwd=repository, env=environment,
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_product_log_path_uses_only_the_pinned_enrollment_root(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
+    from netconsole.storage import v2_persistent_bootstrap as bootstrap
+
+    root = tmp_path / "approved-data"
+    root.mkdir()
+    enrollment = TrustedV2CatalogEnrollment(root, _SITE, "1" * 64, _VOLUME, "2" * 32, "3" * 64)
+    pins = []
+
+    @contextmanager
+    def pin(candidate):
+        pins.append(candidate)
+        yield SimpleNamespace(canonical_root=root, volume_id=_VOLUME, file_id="2" * 32)
+
+    monkeypatch.setattr(bootstrap, "pin_persistent_windows_root", pin)
+    assert child._product_log_path(enrollment) == root / "runtime" / "logs" / "app.log"
+    assert pins == [root]
+
+    @contextmanager
+    def wrong_identity(candidate):
+        yield SimpleNamespace(canonical_root=root, volume_id=_VOLUME, file_id="4" * 32)
+
+    monkeypatch.setattr(bootstrap, "pin_persistent_windows_root", wrong_identity)
+    with pytest.raises(PermissionError, match="verified Catalog enrollment"):
+        child._product_log_path(enrollment)
 
 
 @pytest.fixture()

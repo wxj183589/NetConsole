@@ -95,6 +95,14 @@ def _serve_fixture(folder: Path, pending=False, expired=False, running_mr=False)
 
         mp.setattr(rotation, "_rename_ticket", first_rename_pin)
         mp.setattr(rotation, "_stopped_data", first_stopped)
+        @contextmanager
+        def synthetic_data_root(candidate):
+            assert candidate == f.receipt.root
+            yield SimpleNamespace(
+                canonical_root=candidate, volume_id=f.receipt.root_volume_id,
+                file_id=f.receipt.root_file_id,
+            )
+        mp.setattr(storage, "pin_persistent_windows_root", synthetic_data_root)
         mp.setattr(managed, "read_fixed_catalog_selection", lambda _: f.selection)
         mp.setattr(managed, "read_approved_catalog_receipt", lambda *_a, **_k: f.receipt)
         mp.setattr(managed, "read_fixed_catalog_roster", lambda *_: {})
@@ -205,6 +213,13 @@ def _serve_reopened_fixture(folder: Path, active=False):
         mp.setattr(rotation, "_move_ticket", move)
         mp.setattr(rotation, "_write_marker_handle", driver.flush)
         mp.setattr(launch, "_write_marker_handle", driver.flush)
+        @contextmanager
+        def synthetic_data_root(candidate):
+            assert candidate == receipt.root
+            yield SimpleNamespace(
+                canonical_root=candidate, volume_id=receipt.root_volume_id, file_id=receipt.root_file_id,
+            )
+        mp.setattr(storage, "pin_persistent_windows_root", synthetic_data_root)
         mp.setattr(managed, "read_fixed_catalog_selection", lambda _: selection)
         mp.setattr(managed, "read_approved_catalog_receipt", lambda *_a, **_k: receipt)
         mp.setattr(managed, "read_fixed_catalog_roster", lambda *_: {})

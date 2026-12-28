@@ -25,6 +25,45 @@ def configure(tmp_path):
     return paths
 
 
+def test_log_path_is_resolved_only_for_default_log_operations(tmp_path, monkeypatch):
+    resolver = PathResolver(data_root=tmp_path / "default")
+    resolutions = []
+
+    def resolve_default():
+        resolutions.append(resolver)
+        return resolver
+
+    monkeypatch.setattr(app_logger, "_paths", None)
+    monkeypatch.setattr(app_logger, "PathResolver", resolve_default)
+    explicit = tmp_path / "explicit" / "logs" / "app.log"
+    app_logger.log_info("EXPLICIT", log_path=explicit)
+    assert app_logger.get_logs(log_path=explicit).rows[0]["event"] == "EXPLICIT"
+    app_logger.clear_logs(log_path=explicit)
+    assert resolutions == []
+
+    app_logger.log_info("DEFAULT")
+    assert app_logger.read_logs()[0]["event"] == "DEFAULT"
+    assert resolutions == [resolver]
+
+    configured = PathResolver(data_root=tmp_path / "configured")
+    app_logger.configure_path_resolver(configured)
+    app_logger.log_info("CONFIGURED")
+    assert "CONFIGURED" in configured.app_log_path.read_text(encoding="utf-8")
+    assert resolutions == [resolver]
+
+
+def test_scoped_log_path_takes_precedence_for_worker_calls(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_logger, "_paths", None)
+    monkeypatch.setattr(app_logger, "PathResolver", lambda: pytest.fail("default root was resolved"))
+    approved = tmp_path / "approved" / "runtime" / "logs" / "app.log"
+
+    with app_logger.use_log_path(lambda: approved):
+        app_logger.log_info("APPROVED_SCOPE")
+
+    assert app_logger.get_logs(log_path=approved).rows[0]["event"] == "APPROVED_SCOPE"
+    assert app_logger._paths is None
+
+
 def test_app_logger_writes_and_reads_levels_keyword_and_export(tmp_path):
     paths = configure(tmp_path)
 

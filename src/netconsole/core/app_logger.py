@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import traceback
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -24,7 +25,9 @@ from netconsole.core.log_pagination import (
 from netconsole.core.log_event import log_context
 
 
-_paths = PathResolver()
+_paths: PathResolver | None = None
+_scoped_log_path: Callable[[], Path] | None = None
+_PATH_GUARD = threading.Lock()
 APP_LOG_MAX_BYTES = LOG_POLICY.backend.max_file_bytes
 APPLICATION_LOG_MAX_BYTES = LOG_POLICY.application_log.max_event_bytes
 _ROTATED_LOG_PATTERN = "app-*.log"
@@ -73,10 +76,25 @@ _SENSITIVE_KEYS = (
 
 def configure_path_resolver(paths: PathResolver) -> None:
     global _paths
-    _paths = paths
+    with _PATH_GUARD:
+        _paths = paths
     _reset_log_failure_incident()
     with _ROTATION_GUARD:
         _ROTATION_FAILURES.clear()
+
+
+@contextmanager
+def use_log_path(resolve: Callable[[], Path]) -> Iterator[None]:
+    """Bind the managed child and its worker threads to an approved log path."""
+    global _scoped_log_path
+    with _PATH_GUARD:
+        previous = _scoped_log_path
+        _scoped_log_path = resolve
+    try:
+        yield
+    finally:
+        with _PATH_GUARD:
+            _scoped_log_path = previous
 
 
 def log_info(event: str, detail: str = "", *, log_path: Path | None = None) -> None:
@@ -184,7 +202,14 @@ def _write_log(level: str, event: str, detail: str = "", *, log_path: Path | Non
 
 
 def _log_path() -> Path:
-    return _paths.app_log_path
+    global _paths
+    with _PATH_GUARD:
+        resolve = _scoped_log_path
+        if resolve is None:
+            if _paths is None:
+                _paths = PathResolver()
+            return _paths.app_log_path
+    return resolve()
 
 
 def log_lock_path(path: Path) -> Path:
