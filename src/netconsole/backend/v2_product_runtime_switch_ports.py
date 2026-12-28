@@ -18,7 +18,7 @@ from netconsole.backend.v2_product_finite_collection_readback import (
     ExactFiniteCollectionReadback, read_exact_finite_collection,
 )
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
-from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator, BoundedSwitchPreparations
+from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator, RuntimeSwitchPreparations
 from netconsole.core.v2_integer_identity import encode_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, CollectionHistoryItem, admit_collection_task, finish_collection_task, read_collection_task,
@@ -350,7 +350,7 @@ def _verified_native_port_current(site, root, current, *, device_id, address_id,
             raise ValueError("switch port Current differs from immutable Facts")
 
 
-class ProductRuntimeSwitchPortCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshDrainCoordinator, ProductRuntimeFiniteCoordinator):
+class ProductRuntimeSwitchPortCoordinator(RuntimeSwitchPreparations, RuntimeFiniteSshDrainCoordinator, ProductRuntimeFiniteCoordinator):
     operations = frozenset({"SWITCH_PORT_INVENTORY"})
 
     def control_tasks(self,scheduler):
@@ -366,7 +366,7 @@ class ProductRuntimeSwitchPortCoordinator(BoundedSwitchPreparations, RuntimeFini
             except (OSError,RuntimeError,ValueError,DatabaseError):continue
         return result
 
-    def _make_owner(self, device_id, address_id, *, parent_child=None):
+    def _make_owner(self, device_id, address_id, *, parent_child=None, on_admitted=None):
         from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
         runtime = self._admission
         p = runtime.pins
@@ -392,6 +392,8 @@ class ProductRuntimeSwitchPortCoordinator(BoundedSwitchPreparations, RuntimeFini
                     site, operation=self.operation, session_id=None, source_id=target.source_id,
                     generation_id=target.generation_id, device_id=target.device_id, address_id=target.address_id, role=target.role,
                 )
+                if on_admitted is not None:
+                    on_admitted(admitted)
             else:
                 child_ref, admit, expected_role, expected_address = parent_child
                 parent_admission = admit(target.source_id, target.generation_id)
@@ -426,7 +428,6 @@ class ProductRuntimeSwitchPortCoordinator(BoundedSwitchPreparations, RuntimeFini
             raise
 
     def prepare_parent_child_target(self, *, parent_task_id, child_ref, scope, identity, request_id, admit):
-        from netconsole.backend.v2_product_runtime_mesh import _MAX_RETAINED, _Prepared, _TERMINAL
         from netconsole.core.v2_integer_identity import require_id
         from netconsole.storage.v2_catalog_operator_receipt import _hex
         require_id(parent_task_id)
@@ -445,27 +446,10 @@ class ProductRuntimeSwitchPortCoordinator(BoundedSwitchPreparations, RuntimeFini
         target = targets[0]
         if getattr(target, "ready", False) is not True:
             raise PermissionError("switch port target is not ready in frozen Static scope")
-        with self._lock:
-            if self._stopping or request_id in self._seen_requests:
-                raise PermissionError("switch port parent child unavailable or duplicate")
-            for item in self._prepared.values():
-                if item.device_id == device_id and item.owner.unattended_state in {"BUSY", "NOT_STARTED", "DRAIN_UNCONFIRMED"}:
-                    raise RuntimeError("switch already owns an unresolved native task")
-            if len(self._prepared) >= _MAX_RETAINED:
-                stale_id = next((key for key, item in self._prepared.items()
-                    if item.owner.unattended_state not in {"BUSY", "NOT_STARTED", "DRAIN_UNCONFIRMED"}
-                    and (snapshot := item.owner.task_snapshot())["status"] == "READ"
-                    and len(snapshot["tasks"]) == 1 and snapshot["tasks"][0]["state"] in _TERMINAL), None)
-                if stale_id is None:
-                    raise RuntimeError("switch port owner retention full")
-                del self._prepared[stale_id]
-            self._seen_requests.add(request_id)
-            owner = self._make_owner(
-                device_id, address_id, parent_child=(child_ref, admit, addresses[0].role, addresses[0].address),
-            )
-            prepared = _Prepared(request_id, owner, device_id, address_id)
-            self._prepared[request_id] = prepared
-            return prepared
+        return self._prepare_bound_switch(
+            device_id, address_id, request_id,
+            parent_child=(child_ref, admit, addresses[0].role, addresses[0].address),
+        )
 
     def read_current(self, *, device_id, address_id):
         with self._lock:

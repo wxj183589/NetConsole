@@ -57,6 +57,77 @@ class PreparedSwitchChild:
     owner: object
 
 
+def provide_saved_switch_credentials(coordinator, prepared, role):
+    store = ProductSshCredentialStore(coordinator._admission)
+    status = store.status(prepared.device_id, prepared.address_id)
+    if (status["configured"], status["unreadable"], status["role"]) != (True, False, role):
+        raise PermissionError("saved exact switch SSH credential unavailable")
+    config = store.resolve(prepared.device_id, prepared.address_id, expected_scope=status["scope_key"])
+    if config is None:
+        raise PermissionError("saved exact switch SSH credential unavailable")
+    try:
+        coordinator.provide(
+            prepared.request_id, prepared.owner.pending.scope, config.port, config.username, config.password,
+        )
+    finally:
+        del config
+
+
+def read_switch_collection_evidence(runtime, task_id, session_id, *, admission=None):
+    with runtime.hold_site() as (site, _, __):
+        from netconsole.repositories.v2_persistent_collection_tasks import (
+            read_collection_history_task, read_collection_raw_evidence, read_collection_task,
+        )
+        task = read_collection_task(site, task_id)
+        if task is None or task.session_id != session_id:
+            raise PermissionError("exact persisted switch child task unavailable")
+        history = read_collection_history_task(site, task_id)
+        if history is None:
+            if admission is not None and task.state == "DRAIN_UNCONFIRMED":
+                return ParentChildEvidence(
+                    admission.task_id, admission.session_id, admission.operation, admission.source_id,
+                    admission.generation_id, admission.device_id, admission.address_id, admission.role,
+                    "DRAIN_UNCONFIRMED", None, None, (),
+                )
+            return ParentChildUnresolved(task_id, session_id, task.state, "terminal History evidence unavailable")
+        if (history.site_id, history.session_id, history.operation) != (site.site_id, session_id, task.operation) or task.operation not in {
+            "SWITCH_LLDP", "SWITCH_PORT_INVENTORY",
+        }:
+            raise PermissionError("switch child History identity differs from exact Tasks row")
+        if (task.state, task.outcome, task.fact_count) != (
+            _TASK_STATE_BY_OUTCOME.get(history.outcome), history.outcome, history.fact_count,
+        ):
+            raise PermissionError("switch child Tasks terminal facts differ from native History")
+        if admission is not None:
+            if (history.task_id, history.session_id, history.operation, history.source_id, history.generation_id,
+                history.device_id, history.address_id, history.role) != (
+                admission.task_id, admission.session_id, admission.operation, admission.source_id,
+                admission.generation_id, admission.device_id, admission.address_id, admission.role,
+            ):
+                raise PermissionError("switch child History differs from exact native admission")
+        refs = ()
+        raw_fields = (
+            history.raw_receipt_sha256, history.raw_file_id, history.receipt_file_id, history.raw_locator,
+        )
+        if history.outcome in {"OBSERVED", "RAW_ONLY"} and any(value is None for value in raw_fields):
+            raise PermissionError("switch child terminal outcome lacks exact Raw receipt evidence")
+        if any(value is not None for value in raw_fields):
+            if any(value is None for value in raw_fields):
+                raise PermissionError("switch child Raw receipt identity is incomplete")
+            indexed, payload, receipt = read_collection_raw_evidence(site, task_id)
+            receipt_sha256 = sha256(receipt).hexdigest()
+            if indexed != history or receipt_sha256 != history.raw_receipt_sha256:
+                raise PermissionError("switch child Raw receipt differs from native History")
+            refs = (
+                {"kind": "raw_payload", "id": str(history.raw_file_id), "sha256": sha256(payload).hexdigest()},
+                {"kind": "raw_receipt", "id": str(history.receipt_file_id), "sha256": receipt_sha256},
+            )
+        return ParentChildEvidence(
+            history.task_id, history.session_id, history.operation, history.source_id, history.generation_id,
+            history.device_id, history.address_id, history.role, history.outcome, history.fact_count,
+            history.raw_receipt_sha256, refs,
+        )
+
 class CatalogSwitchParentChildAdapter:
     """Bind parent admissions to the existing Catalog switch owners."""
 
@@ -129,7 +200,7 @@ class CatalogSwitchParentChildAdapter:
                 raise PermissionError("prepared switch child identity changed")
         rejection = "SAVED_SWITCH_SSH_CREDENTIAL_UNAVAILABLE"
         try:
-            self._provide_saved_credentials(prepared, admission.role)
+            provide_saved_switch_credentials(prepared.coordinator, prepared, admission.role)
             rejection = "SWITCH_COLLECTION_REJECTED_BEFORE_CLAIM"
             self._service.run(prepared.operation, prepared.device_id, prepared.address_id, prepared.request_id)
         except (OSError, RuntimeError, ValueError, DatabaseError) as error:
@@ -144,83 +215,14 @@ class CatalogSwitchParentChildAdapter:
             raise PermissionError("native switch child did not produce terminal History evidence")
         return evidence
 
-    def _provide_saved_credentials(self, prepared, role):
-        store = ProductSshCredentialStore(prepared.coordinator._admission)
-        status = store.status(prepared.device_id, prepared.address_id)
-        if (status["configured"], status["unreadable"], status["role"]) != (True, False, role):
-            raise PermissionError("saved exact switch SSH credential unavailable")
-        config = store.resolve(prepared.device_id, prepared.address_id, expected_scope=status["scope_key"])
-        if config is None:
-            raise PermissionError("saved exact switch SSH credential unavailable")
-        try:
-            prepared.coordinator.provide(
-                prepared.request_id, prepared.owner.pending.scope, config.port, config.username, config.password,
-            )
-        finally:
-            del config
-
     def read_parent_child(self, task_id, session_id):
         with self._lock:
             prepared = self._prepared.get((task_id, session_id))
-        if prepared is not None:
-            runtime = prepared.coordinator._admission
-        else:
-            runtime = self._runtime_for_task(task_id, session_id)
-        with runtime.hold_site() as (site, _, __):
-            from netconsole.repositories.v2_persistent_collection_tasks import (
-                read_collection_history_task, read_collection_raw_evidence, read_collection_task,
-            )
-            task = read_collection_task(site, task_id)
-            if task is None or task.session_id != session_id:
-                raise PermissionError("exact persisted switch child task unavailable")
-            history = read_collection_history_task(site, task_id)
-            if history is None:
-                if prepared is not None and task.state == "DRAIN_UNCONFIRMED":
-                    admission = prepared.owner._drain_admission()
-                    return ParentChildEvidence(
-                        admission.task_id, admission.session_id, admission.operation, admission.source_id,
-                        admission.generation_id, admission.device_id, admission.address_id, admission.role,
-                        "DRAIN_UNCONFIRMED", None, None, (),
-                    )
-                return ParentChildUnresolved(task_id, session_id, task.state, "terminal History evidence unavailable")
-            if (history.site_id, history.session_id, history.operation) != (site.site_id, session_id, task.operation) or task.operation not in {
-                "SWITCH_LLDP", "SWITCH_PORT_INVENTORY",
-            }:
-                raise PermissionError("switch child History identity differs from exact Tasks row")
-            if (task.state, task.outcome, task.fact_count) != (
-                _TASK_STATE_BY_OUTCOME.get(history.outcome), history.outcome, history.fact_count,
-            ):
-                raise PermissionError("switch child Tasks terminal facts differ from native History")
-            if prepared is not None:
-                admission = prepared.owner._drain_admission()
-                if (history.task_id, history.session_id, history.operation, history.source_id, history.generation_id,
-                    history.device_id, history.address_id, history.role) != (
-                    admission.task_id, admission.session_id, admission.operation, admission.source_id,
-                    admission.generation_id, admission.device_id, admission.address_id, admission.role,
-                ):
-                    raise PermissionError("switch child History differs from exact native admission")
-            refs = ()
-            raw_fields = (
-                history.raw_receipt_sha256, history.raw_file_id, history.receipt_file_id, history.raw_locator,
-            )
-            if history.outcome in {"OBSERVED", "RAW_ONLY"} and any(value is None for value in raw_fields):
-                raise PermissionError("switch child terminal outcome lacks exact Raw receipt evidence")
-            if any(value is not None for value in raw_fields):
-                if any(value is None for value in raw_fields):
-                    raise PermissionError("switch child Raw receipt identity is incomplete")
-                indexed, payload, receipt = read_collection_raw_evidence(site, task_id)
-                receipt_sha256 = sha256(receipt).hexdigest()
-                if indexed != history or receipt_sha256 != history.raw_receipt_sha256:
-                    raise PermissionError("switch child Raw receipt differs from native History")
-                refs = (
-                    {"kind": "raw_payload", "id": str(history.raw_file_id), "sha256": sha256(payload).hexdigest()},
-                    {"kind": "raw_receipt", "id": str(history.receipt_file_id), "sha256": receipt_sha256},
-                )
-            return ParentChildEvidence(
-                history.task_id, history.session_id, history.operation, history.source_id, history.generation_id,
-                history.device_id, history.address_id, history.role, history.outcome, history.fact_count,
-                history.raw_receipt_sha256, refs,
-            )
+        if prepared is None:
+            return read_switch_collection_evidence(self._runtime_for_task(task_id, session_id), task_id, session_id)
+        return read_switch_collection_evidence(
+            prepared.coordinator._admission, task_id, session_id, admission=prepared.owner._drain_admission(),
+        )
 
     def cancel_parent_child(self, task_id, session_id):
         with self._lock:

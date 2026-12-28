@@ -209,9 +209,38 @@ class BoundedSwitchPreparations:
 
     def prepare(self, device_id, address_id, request_id, **options):
         with self._lock:
+            if request_id in self._prepared and request_id not in self._seen_requests:
+                raise PermissionError("switch cycle owns this dispatch")
             scope=super().prepare(device_id,address_id,request_id,**options)
             self._unresolved_preparations.add(request_id)
             return scope
+
+    def _prepare_bound_switch(self, device_id, address_id, request_id, *, cycle=None, **options):
+        from netconsole.backend.v2_product_runtime_mesh import _Prepared
+        with self._lock:
+            if self._stopping or request_id in self._seen_requests or request_id in self._prepared:
+                raise PermissionError("bound switch owner unavailable or duplicate")
+            self._check_preparation(device_id)
+            if cycle is None:
+                self._seen_requests.add(request_id)
+            owner = self._make_owner(device_id, address_id, **options)
+            prepared = _Prepared(request_id, owner, device_id, address_id)
+            self._prepared[request_id] = prepared
+            self._unresolved_preparations.add(request_id)
+            return prepared
+
+    def unresolved_switch_devices(self):
+        with self._lock:
+            return {self._prepared[key].device_id for key in self._unresolved_preparations
+                    if self._is_live(self._prepared[key])}
+
+    def release_switch_cycle_dispatch(self, prepared):
+        with self._lock:
+            if (self._prepared.get(prepared.request_id) is not prepared
+                    or prepared.request_id in self._seen_requests or self._is_live(prepared)):
+                raise PermissionError("exact terminal switch cycle dispatch required")
+            self._unresolved_preparations.discard(prepared.request_id)
+            del self._prepared[prepared.request_id]
 
     def _is_live(self, item):
         from netconsole.backend.v2_product_runtime_mesh import _TERMINAL
@@ -241,7 +270,8 @@ class BoundedSwitchPreparations:
     def _release_stale_preparation(self):
         from netconsole.backend.v2_product_runtime_mesh import _MAX_RETAINED
         if len(self._prepared)>=_MAX_RETAINED:
-            stale=next((key for key in self._prepared if key not in self._unresolved_preparations),None)
+            stale=next((key for key in self._prepared if key in self._seen_requests
+                        and key not in self._unresolved_preparations),None)
             if stale is None:raise RuntimeError("switch retained-owner budget occupied")
             del self._prepared[stale]
 
@@ -256,6 +286,39 @@ class BoundedSwitchPreparations:
             if latest not in current:
                 current.append(latest)
         return current
+
+
+class RuntimeSwitchPreparations(BoundedSwitchPreparations):
+    """Serialize switch reservation with both native preparation entry points."""
+
+    _collection_service = None
+
+    def bind_switch_collection_service(self, service):
+        with self._lock:
+            if self._collection_service is not None and self._collection_service.site.active():
+                raise ValueError("runtime switch collection service already attached")
+            self._collection_service = service
+
+    def prepare(self, device_id, address_id, request_id, **options):
+        service = self._collection_service
+        if service is None:
+            return super().prepare(device_id, address_id, request_id, **options)
+        with service._lock:
+            service._require_unreserved(device_id)
+            return super().prepare(device_id, address_id, request_id, **options)
+
+    def _prepare_bound_switch(self, device_id, address_id, request_id, *, cycle=None, **options):
+        service = self._collection_service
+        if service is None:
+            if cycle is not None:
+                raise PermissionError("native switch cycle service unavailable")
+            return super()._prepare_bound_switch(device_id, address_id, request_id, **options)
+        with service._lock:
+            if cycle is None:
+                service._require_unreserved(device_id)
+            elif service._cycle is not cycle or device_id not in cycle.devices:
+                raise PermissionError("exact reserved switch cycle device required")
+            return super()._prepare_bound_switch(device_id, address_id, request_id, cycle=cycle, **options)
 
 
 class RuntimeFiniteSshDrainCoordinator:

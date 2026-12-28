@@ -1,8 +1,11 @@
 """Exact runtime child operations for Catalog switch collection owners."""
 
+from threading import Lock
+
 from netconsole.backend.v2_product_runtime_ssh_drain import run_native_finite_ssh_collection
 from netconsole.backend.v2_product_runtime_switch_lldp import ProductRuntimeSwitchLldpCoordinator
 from netconsole.backend.v2_product_runtime_switch_ports import ProductRuntimeSwitchPortCoordinator
+from netconsole.backend.v2_product_switch_cycle import SwitchCollectionCycle
 from netconsole.core.v2_collection_scheduler import CollectionScheduler
 from netconsole.core.v2_integer_identity import require_id
 
@@ -14,21 +17,27 @@ _OWNER_TYPES = {
 
 
 class CatalogSwitchCollectionService:
-    """Expose only exact single-target operations through existing Catalog owners."""
+    """Coordinate preparations and dispatch through the existing Catalog owners."""
 
     def __init__(self, site, scheduler: CollectionScheduler, *, lldp_owner=None, port_owner=None):
         if type(scheduler) is not CollectionScheduler:
             raise ValueError("switch child service requires the shared Catalog scheduler")
         self.site = site
         self.scheduler = scheduler
+        self._lock = Lock()
+        self._cycle = None
         self._owners = {
             "SWITCH_LLDP": lldp_owner,
             "SWITCH_PORT_INVENTORY": port_owner,
         }
         for operation, owner in self._owners.items():
             expected = _OWNER_TYPES[operation]
-            if owner is not None and (type(owner) is not expected or owner.operation != operation):
+            if owner is not None and (type(owner) is not expected or owner.operation != operation
+                                      or owner._admission.enrollment.site_id != site.site_id):
                 raise ValueError("switch child service owner operation differs")
+        for owner in self._owners.values():
+            if owner is not None:
+                owner.bind_switch_collection_service(self)
 
     def _owner(self, operation):
         if type(operation) is not str or operation not in _OWNER_TYPES:
@@ -53,6 +62,50 @@ class CatalogSwitchCollectionService:
         require_id(address_id)
         return self._owner(operation).prepare(device_id, address_id, dispatch_id)
 
+    def _require_unreserved(self, device_id):
+        if self._cycle is not None and device_id in self._cycle.devices:
+            raise PermissionError("switch device is reserved by a collection cycle")
+
+    def reserve_cycle(self, targets):
+        """Reserve one or two exact devices across both switch operations."""
+        if type(targets) is not tuple or not 1 <= len(targets) <= 4:
+            raise ValueError("bounded switch cycle targets required")
+        addresses = {}
+        selections = set()
+        for target in targets:
+            if type(target) is not tuple or len(target) != 3:
+                raise ValueError("exact switch cycle target required")
+            operation, device_id, address_id = target
+            self._owner(operation)
+            require_id(device_id)
+            require_id(address_id)
+            if addresses.setdefault(device_id, address_id) != address_id or (operation, device_id) in selections:
+                raise ValueError("switch cycle requires one address and distinct operations per device")
+            selections.add((operation, device_id))
+        if len(addresses) > 2:
+            raise ValueError("switch cycle requires at most two devices")
+        devices = frozenset(addresses)
+        with self._lock:
+            if not self.site.active():
+                raise PermissionError("switch collection site lease ended")
+            if self._cycle is not None or any(
+                devices & owner.unresolved_switch_devices() for owner in self._owners.values() if owner is not None
+            ):
+                raise RuntimeError("switch cycle or device already occupied")
+            self._cycle = SwitchCollectionCycle(self, targets, devices)
+            return self._cycle
+
+    def _require_cycle(self, cycle):
+        with self._lock:
+            if self._cycle is not cycle:
+                raise PermissionError("exact switch collection cycle required")
+
+    def _release_cycle(self, cycle):
+        with self._lock:
+            if self._cycle is not cycle:
+                raise PermissionError("exact switch collection cycle required")
+            self._cycle = None
+
     def run(self, operation, device_id, address_id, dispatch_id):
         """Run one prepared owner through the Catalog's shared finite scheduler."""
         require_id(device_id)
@@ -60,10 +113,13 @@ class CatalogSwitchCollectionService:
         owner = self._owner(operation)
         if not owner.has_request(dispatch_id):
             raise PermissionError("original exact switch child dispatch required")
+        return self._run(owner, device_id, address_id, dispatch_id)
+
+    def _run(self, owner, device_id, address_id, dispatch_id):
         return run_native_finite_ssh_collection(
             self.scheduler,
             site=self.site,
-            operation=operation,
+            operation=owner.operation,
             device_id=device_id,
             address_id=address_id,
             dispatch_id=dispatch_id,
