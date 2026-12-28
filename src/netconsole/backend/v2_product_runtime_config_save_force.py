@@ -10,8 +10,8 @@ from sqlite3 import DatabaseError
 from types import SimpleNamespace
 
 from netconsole.application.rail_transit.v2_config_save_force import (
-    ConfigSaveExecution, execute_approved_config_save_force, publish_config_save_force_raw,
-    resolve_config_save_force_profile,
+    ConfigSaveExecution, classify_save_force_response, execute_approved_config_save_force, publish_config_save_force_raw,
+    resolve_config_save_force_profile, verify_save_force_intent, verify_save_force_raw_pair,
 )
 from netconsole.application.rail_transit.v2_config_snapshot_capture import IntegerConfigSnapshotTarget
 from netconsole.application.rail_transit.v2_fit_ap_host_session import (
@@ -387,30 +387,63 @@ def _recover_config_save_admissions(site, root):
                 raise PermissionError("configuration save recovery lost the exact Tasks admission")
             if status.state == "RUNNING":
                 with ExitStack() as pinned:
-                    _recover_running_save(site, root, pinned, admission)
+                    recovered = _recover_running_save(site, root, pinned, admission)
             else:
                 finish_collection_task(site, admission, outcome="FAILED", error_code="RESTART_COMMAND_NOT_SENT")
+                recovered = True
             after = admission.task_id
-            count += 1
+            count += int(recovered)
     return count
 
 
 def _recover_running_save(site, root, held, admission):
     locator = f"{_RAW_DIRECTORY}/session-{admission.session_id}/1.raw"
     path = site.directory / "raw" / locator
-    _pin_raw_object(root, path.parent.parent, held, directory=True)
-    _pin_raw_object(root, path.parent, held, directory=True)
+    try:
+        _pin_raw_object(root, path.parent.parent, held, directory=True)
+        _pin_raw_object(root, path.parent, held, directory=True)
+        payload, receipt, raw_id, receipt_id = _read_recovery_pair(root, path, held)
+        if payload or receipt:
+            attempt, stamp = verify_save_force_intent(payload, receipt, admission)
+    except (OSError, ValueError, RuntimeError):
+        # Keep unverifiable intent closed to new dispatch on this device.
+        # Its original RUNNING row lets recovery continue for other devices.
+        return False
+    if not payload and not receipt:
+        finish_collection_task(site, admission, outcome="FAILED", error_code="RESTART_COMMAND_NOT_SENT")
+        return True
+
+    outcome, error_code = "UNCONFIRMED", "RESTART_COMMAND_RESULT_UNKNOWN"
+    response_locator = f"{_RAW_DIRECTORY}/session-{admission.session_id}/2.raw"
+    try:
+        reply_raw, reply_receipt, reply_id, reply_receipt_id = _read_recovery_pair(
+            root, path.with_name("2.raw"), held,
+        )
+        if reply_raw or reply_receipt:
+            if len({raw_id, receipt_id, reply_id, reply_receipt_id}) != 4:
+                raise ValueError("configuration save recovery Raw files overlap")
+            reply, reply_stamp = verify_save_force_raw_pair(reply_raw, reply_receipt, admission, phase="RESPONSE_RECEIVED")
+            outcome = classify_save_force_response(reply, attempt, receipt)
+            error_code = None if outcome == "OBSERVED" else "COMMAND_RESULT_NOT_CONFIRMED"
+            locator, receipt, raw_id, receipt_id, stamp = response_locator, reply_receipt, reply_id, reply_receipt_id, reply_stamp
+    except (OSError, ValueError, RuntimeError):
+        # The verified intent still proves that this command may have run.
+        pass
+    finish_collection_task(
+        site, admission, outcome=outcome, fact_count=0 if outcome == "OBSERVED" else None, error_code=error_code,
+        raw_locator=locator, raw_receipt_sha256=sha256(receipt).hexdigest(), raw_file_id=raw_id,
+        receipt_file_id=receipt_id, observed_at_ns=stamp,
+    )
+    return True
+
+
+def _read_recovery_pair(root, path, held):
     raw_handle, raw_id = _pin_raw_object(root, path, held)
     receipt_handle, receipt_id = _pin_raw_object(root, path.with_suffix(".receipt"), held)
+    if raw_id == receipt_id:
+        raise ValueError("configuration save recovery requires distinct Raw and receipt files")
     raw_length = root.api.snapshot_length(raw_handle, 128 * 1024)
     receipt_length = root.api.snapshot_length(receipt_handle, 4096)
-    if raw_length == receipt_length == 0:
-        finish_collection_task(site, admission, outcome="FAILED", error_code="RESTART_COMMAND_NOT_SENT")
-        return
-    if not raw_length or not receipt_length:
-        raise PermissionError("configuration save recovery found incomplete attempt evidence")
-    receipt = root.api.read_snapshot(receipt_handle, receipt_length)
-    stamp = json.loads(receipt).get("observed_at_ns")
-    finish_collection_task(site, admission, outcome="UNCONFIRMED", error_code="RESTART_COMMAND_RESULT_UNKNOWN",
-                           raw_locator=locator, raw_receipt_sha256=sha256(receipt).hexdigest(), raw_file_id=raw_id,
-                           receipt_file_id=receipt_id, observed_at_ns=stamp)
+    payload = root.api.read_snapshot(raw_handle, raw_length) if raw_length else b""
+    receipt = root.api.read_snapshot(receipt_handle, receipt_length) if receipt_length else b""
+    return payload, receipt, raw_id, receipt_id

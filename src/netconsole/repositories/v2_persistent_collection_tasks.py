@@ -1469,42 +1469,29 @@ def _read_committed_collection_raw_pair(site, locator, digest, *, syslog=False):
 
 
 def _verify_config_save_force_attempt(site, admission, outcome, locator, completed, payload, receipt):
-    from netconsole.application.rail_transit.v2_config_save_force import _confirmed_response, verify_save_force_payload
+    from netconsole.application.rail_transit.v2_config_save_force import (
+        classify_save_force_response, verify_save_force_intent, verify_save_force_raw_pair,
+    )
 
     root = f"config_save_force/session-{admission.session_id}"
     attempt_locator = f"{root}/1.raw"
     if locator not in {attempt_locator, f"{root}/2.raw"}:
         raise ValueError("configuration write Raw locator differs from the exact attempt scope")
 
-    def verify_pair(raw, receipt_bytes, observed, phase):
-        metadata = json.loads(receipt_bytes)
-        expected = {
-            "kind": "config-save-force-attempt", "raw_sha256": sha256(raw).hexdigest(),
-            "task_id": admission.task_id, "session_id": admission.session_id, "observed_at_ns": observed,
-        }
-        if (metadata != expected or any(type(metadata[name]) is not int
-                                        for name in ("task_id", "session_id", "observed_at_ns"))):
-            raise ValueError("configuration write Raw receipt differs from the exact attempt scope")
-        return verify_save_force_payload(raw, admission, phase=phase, observed_at_ns=observed)
-
     if locator == attempt_locator:
-        attempt = verify_pair(payload, receipt, completed, "DISPATCH_PREPARED")
-        if outcome == "OBSERVED" or attempt.get("attempt_receipt_sha256") is not None or attempt.get("output") is not None:
+        _, stamp = verify_save_force_intent(payload, receipt, admission)
+        if outcome == "OBSERVED" or stamp != completed:
             raise ValueError("a prepared command cannot certify a saved configuration")
         return
-    reply = verify_pair(payload, receipt, completed, "RESPONSE_RECEIVED")
-    digest, output = reply.get("attempt_receipt_sha256"), reply.get("output")
-    if (type(digest) is not str or _HEX64.fullmatch(digest) is None or type(output) is not str or not output
-            or outcome not in {"OBSERVED", "UNCONFIRMED"} or (outcome == "OBSERVED") != _confirmed_response(output)):
+    reply, stamp = verify_save_force_raw_pair(payload, receipt, admission, phase="RESPONSE_RECEIVED")
+    digest = reply.get("attempt_receipt_sha256")
+    if (stamp != completed or type(digest) is not str or _HEX64.fullmatch(digest) is None
+            or outcome not in {"OBSERVED", "UNCONFIRMED"}):
         raise ValueError("configuration write result disagrees with exact Raw response evidence")
     original, original_receipt = _read_committed_collection_raw_pair(site, attempt_locator, digest)
-    metadata = json.loads(original_receipt)
-    if type(metadata) is not dict:
-        raise ValueError("configuration write lacks an exact dispatch receipt")
-    attempt = verify_pair(original, original_receipt, metadata.get("observed_at_ns"), "DISPATCH_PREPARED")
-    if (attempt["scope"] != reply["scope"] or attempt["profile_id"] != reply["profile_id"]
-            or attempt.get("attempt_receipt_sha256") is not None or attempt.get("output") is not None):
-        raise ValueError("configuration write response does not match the original dispatch evidence")
+    attempt, _ = verify_save_force_intent(original, original_receipt, admission)
+    if classify_save_force_response(reply, attempt, original_receipt) != outcome:
+        raise ValueError("configuration write outcome differs from exact Raw response evidence")
 
 
 def read_collection_raw_evidence(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHistoryItem, bytes, bytes]:
