@@ -25,6 +25,7 @@ const props = withDefaults(defineProps<{
   addressId: IntegerWireId
   addressRole?: string
   autoLoad?: boolean
+  fixedWindow?: Pick<MrHistoryTarget, 'from' | 'before'>
 }>(), { autoLoad: false })
 
 const items = ref<V2CollectionHistoryItem[]>([])
@@ -151,6 +152,7 @@ async function exportOpticalHistory() {
   }
 }
 watch(()=>[props.siteId,props.launchId,props.operation,props.deviceId,props.addressId,props.addressRole],()=>reset(),{flush:'sync'})
+watch([()=>props.fixedWindow?.from,()=>props.fixedWindow?.before],()=>reset(),{flush:'sync'})
 watch([rangeStart,rangeEnd],()=>{if(imported.value||meshMode.value||localOptical.value||nativeMrArchiveMode.value)reset()},{flush:'sync'})
 onBeforeUnmount(()=>reset())
 
@@ -205,6 +207,17 @@ async function load(next=false) {
 const nativeMrArchiveOperation = computed<NativeMrArchiveOperation|undefined>(() =>
   ['MR_MESH_LINK','MR_MESH_SWITCH_HISTORY','MR_CHANNEL_BUSY'].includes(props.operation)
     ? props.operation as NativeMrArchiveOperation : undefined)
+const nativeMrArchiveTarget = computed<MrHistoryTarget | undefined>(() => {
+  const role = props.addressRole
+  if (role !== 'PRIMARY' && role !== 'BACKUP') return
+  const start = Date.parse(props.fixedWindow?.from ?? rangeStart.value)
+  const end = Date.parse(props.fixedWindow?.before ?? rangeEnd.value)
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start >= end || end - start > 31 * 86400000) return
+  return {
+    siteId: String(props.siteId), launchId: props.launchId, deviceId: String(props.deviceId),
+    addressId: String(props.addressId), role, from: new Date(start).toISOString(), before: new Date(end).toISOString(),
+  }
+})
 const timeRangeStartLabel=computed(()=>nativeMrArchiveOperation.value?'MR 历史开始':props.operation==='FIT_AP_OPTICAL'?'历史窗口开始':'回传历史开始')
 const timeRangeEndLabel=computed(()=>nativeMrArchiveOperation.value?'MR 历史结束':props.operation==='FIT_AP_OPTICAL'?'历史窗口结束':'回传历史结束')
 async function loadNativeMrArchive(next=false) {
@@ -212,14 +225,12 @@ async function loadNativeMrArchive(next=false) {
   if(!operation||!role||!['PRIMARY','BACKUP'].includes(role))return
   const cursor=next?nativeMrArchiveCursor.value:null
   if(next&&!cursor)return
-  const start=Date.parse(rangeStart.value),end=Date.parse(rangeEnd.value)
-  if(!Number.isFinite(start)||!Number.isFinite(end)||start>=end||end-start>31*86400000){
+  const target = nativeMrArchiveTarget.value
+  if(!target){
     state.value='error';error.value='请选择有效的 31 天以内 MR 历史时间范围。';return
   }
   reset();nativeMrArchiveMode.value=true;state.value='loading'
   const current=epoch,signal=(controller=new AbortController()).signal
-  const target:MrHistoryTarget={siteId:String(props.siteId),launchId:props.launchId,deviceId:String(props.deviceId),
-    addressId:String(props.addressId),role:role as 'PRIMARY'|'BACKUP',from:new Date(start).toISOString(),before:new Date(end).toISOString()}
   try{
     const page=await getNativeMrArchive(target,{after:cursor??undefined,signal,operation})
     if(current!==epoch||signal.aborted)return
@@ -240,13 +251,11 @@ async function loadNativeMrArchive(next=false) {
 async function exportNativeMrArchive() {
   const operation=nativeMrArchiveOperation.value,role=props.addressRole
   if(!operation||!role||!['PRIMARY','BACKUP'].includes(role)||nativeMrArchiveExporting.value)return
-  const start=Date.parse(rangeStart.value),end=Date.parse(rangeEnd.value)
-  if(!Number.isFinite(start)||!Number.isFinite(end)||start>=end||end-start>31*86400000){
+  const target = nativeMrArchiveTarget.value
+  if(!target){
     nativeMrArchiveExportNotice.value='请选择有效的 31 天以内 MR 历史时间范围。';return
   }
   const current=epoch
-  const target:MrHistoryTarget={siteId:String(props.siteId),launchId:props.launchId,deviceId:String(props.deviceId),
-    addressId:String(props.addressId),role:role as 'PRIMARY'|'BACKUP',from:new Date(start).toISOString(),before:new Date(end).toISOString()}
   nativeMrArchiveExporting.value=true;nativeMrArchiveExportNotice.value=''
   try{
     const result=await downloadBackendResource(nativeMrArchiveDownloadRequest(target,operation))
@@ -260,7 +269,9 @@ async function exportNativeMrArchive() {
   }
 }
 
-onMounted(() => { if (props.autoLoad) void load() })
+onMounted(() => {
+  if (props.autoLoad) void (props.fixedWindow ? loadNativeMrArchive() : load())
+})
 
 async function loadLocalOptical(next=false){
   if(props.operation!=='FIT_AP_OPTICAL')return
@@ -553,12 +564,15 @@ async function openSwitchHistory(item: V2CollectionHistoryItem) {
 <template>
   <section class="collection-history" :aria-label="`${operation} 统一采集历史`">
     <h4>统一采集历史</h4>
-    <button type="button" :disabled="state === 'loading'" @click="load()">
+    <button v-if="!fixedWindow" type="button" :disabled="state === 'loading'" @click="load()">
       {{ state === 'loading' ? '读取中…' : '读取 Tasks / History' }}
     </button>
     <div class="peer-history-controls">
-      <label>{{ timeRangeStartLabel }} <input v-model="rangeStart" type="datetime-local" aria-label="回传历史开始" /></label>
-      <label>{{ timeRangeEndLabel }} <input v-model="rangeEnd" type="datetime-local" aria-label="回传历史结束" /></label>
+      <p v-if="fixedWindow">归档接收时间 {{fixedWindow.from}} 至 {{fixedWindow.before}}（不含结束）</p>
+      <template v-else>
+        <label>{{ timeRangeStartLabel }} <input v-model="rangeStart" type="datetime-local" aria-label="回传历史开始" /></label>
+        <label>{{ timeRangeEndLabel }} <input v-model="rangeEnd" type="datetime-local" aria-label="回传历史结束" /></label>
+      </template>
       <label v-if="operation !== 'AC_MESH_LINK' && returnedSources.length">回传来源（本窗口已核对来源）
         <select v-model="sourceChoice" @change="loadImported()" :disabled="state === 'loading'"><option value="">全部来源</option>
           <option v-for="source in returnedSources" :key="source.source_id" :value="source.source_id">{{ source.name }}</option>
@@ -570,11 +584,11 @@ async function openSwitchHistory(item: V2CollectionHistoryItem) {
       </template>
       <button v-if="operation==='FIT_AP_OPTICAL'" type="button" :disabled="state==='loading'" data-testid="local-optical-history" @click="loadLocalOptical()">查看本机光衰历史数值</button>
       <button v-if="operation==='FIT_AP_OPTICAL'" type="button" :disabled="state==='loading' || exporting || !addressRole" data-testid="export-optical-history" @click="exportOpticalHistory()">{{ exporting ? '导出中…' : '导出光衰历史 JSON' }}</button>
-      <button v-if="nativeMrArchiveOperation && addressRole" type="button" data-testid="native-mr-archive-history" :disabled="state==='loading'" @click="loadNativeMrArchive()">读取 31 天 MR 历史</button>
+      <button v-if="nativeMrArchiveOperation && addressRole" type="button" data-testid="native-mr-archive-history" :disabled="state==='loading'" @click="loadNativeMrArchive()">{{fixedWindow ? `读取当前范围 ${operationLabel} 历史` : '读取 31 天 MR 历史'}}</button>
       <button v-if="nativeMrArchiveOperation && addressRole" type="button" data-testid="native-mr-archive-export" :disabled="nativeMrArchiveExporting" @click="exportNativeMrArchive()">{{nativeMrArchiveExporting?'导出中…':'导出 MR 历史 JSON'}}</button>
       <button v-if="nativeMrArchiveMode && nativeMrArchiveCursor" type="button" data-testid="native-mr-archive-next" :disabled="state==='loading'" @click="loadNativeMrArchive(true)">下一页 MR 历史</button>
       <button v-if="localOptical&&localOpticalCursor" type="button" :disabled="state==='loading'" data-testid="local-optical-next" @click="loadLocalOptical(true)">下一页本机光衰</button>
-      <button type="button" :data-testid="operation === 'AC_MESH_LINK' ? 'imported-ac-mesh-history' : operation === 'MR_MESH_LINK' ? 'imported-mr-mesh-history' : 'imported-resource-history'" :disabled="state === 'loading' || !importedMeshRoleReady" @click="loadImported()">读取其他电脑回传历史</button>
+      <button v-if="!fixedWindow" type="button" :data-testid="operation === 'AC_MESH_LINK' ? 'imported-ac-mesh-history' : operation === 'MR_MESH_LINK' ? 'imported-mr-mesh-history' : 'imported-resource-history'" :disabled="state === 'loading' || !importedMeshRoleReady" @click="loadImported()">读取其他电脑回传历史</button>
       <p v-if="imported && state === 'ready'">已核对回传原始命令回显及事实；每页检查 16 个历史任务，未枚举后续页不得当作完整范围。</p>
       <button v-if="imported && importedCursor" type="button" data-testid="collection-history-imported-next" @click="loadImported(true)">下一页</button>
       <button v-if="!imported && formalCursor" type="button" data-testid="collection-history-next" :disabled="state === 'loading'" @click="load(true)">下一页</button>
