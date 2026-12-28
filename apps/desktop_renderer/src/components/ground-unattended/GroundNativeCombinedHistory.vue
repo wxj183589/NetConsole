@@ -15,7 +15,7 @@ type Cursor = HistoryCursor | CopySyslogCursor
 type Target = Omit<HistorySelection, 'kind'>
 type Lane = { rows: HistoryIndexItem[]; logs: MappedSyslogFact[]; next: Cursor | null; loading: boolean; error: boolean; cancelled: boolean; loaded: boolean; page: number; cursors: (Cursor | undefined)[] }
 type ApRawResult = { row: ApConnectionEvent } & ({ status: 'loaded'; text: string; bytes: number } | { status: 'failed' })
-const props = defineProps<{ target: Target; copied: boolean; mrEligible?: boolean; acEligible?: boolean }>()
+const props = defineProps<{ target: Target; copied: boolean; mrEligible?: boolean; acEligible?: boolean; detailLoading?: boolean }>()
 const emit = defineEmits<{ detail: [row: HistoryIndexItem, selection: HistorySelection]; clearDetail: [] }>()
 const kinds: Kind[] = ['QUICK_PING', 'HEARTBEAT', 'SYSLOG']
 const labels = { QUICK_PING: '快速 Ping', HEARTBEAT: 'Heartbeat', SYSLOG: 'Syslog' }
@@ -47,7 +47,10 @@ const markers = computed(() => [...kinds.flatMap(kind => lanes[kind].loading ? [
   .map(event => ({ ...event, event_id: kind + ':' + event.event_id }))),...apMarkers.value,...mrMarkers.value,...peerMarkers.value].sort((a,b) => a.timestamp.localeCompare(b.timestamp) || a.event_id.localeCompare(b.event_id)))
 const focusedTime = computed(() => markers.value.find(event => event.event_id === focused.value)?.timestamp)
 function selectEvent(key: string) {
-  if (markers.value.some(event => event.event_id === key)) focused.value = key
+  if (focused.value !== key && markers.value.some(event => event.event_id === key)) {
+    focused.value = key
+    emit('clearDetail')
+  }
 }
 function clearApRaw() {
   apRawController.value?.abort()
@@ -78,6 +81,7 @@ function showProbe(kind: HistoryKind, row: HistoryIndexItem) {
   emit('detail', row, { ...props.target, kind })
 }
 function stop() {
+  emit('clearDetail')
   clearApRaw()
   mrLane.value?.stop(); peerLane.value?.stop()
   apController.value?.abort(); apController.value=null; apLoading.value=false
@@ -137,7 +141,7 @@ function start() { clear(); mrLane.value?.restart(); for (const kind of kinds) v
 watch(() => [props.target.siteId, props.target.launchId, props.target.deviceId, props.target.addressId, props.target.role, props.target.from, props.target.before, props.copied], start, { immediate: true, flush: 'sync' })
 watch(focused, clearApRaw, { flush: 'sync' })
 onBeforeUnmount(stop)
-const loading = computed(() => kinds.some(kind => lanes[kind].loading) || apLoading.value || !!apRawController.value || !!mrLane.value?.loading || !!peerLane.value?.loading)
+const loading = computed(() => kinds.some(kind => lanes[kind].loading) || apLoading.value || !!apRawController.value || !!mrLane.value?.loading || !!peerLane.value?.loading || props.detailLoading)
 const time = (stamp: string) => formatBusinessDateTime(stamp) + '.' + String(new Date(stamp).getUTCMilliseconds()).padStart(3,'0')
 function apTime(ns:string) { const received=BigInt(ns); return time(new Date(Number(received/1_000_000n)).toISOString())+String(received%1_000_000n).padStart(6,'0') }
 function logTime(ns: string) { const n=BigInt(ns); return time(new Date(Number(n/1_000_000n)).toISOString()) + String(n%1_000_000n).padStart(6,'0') }

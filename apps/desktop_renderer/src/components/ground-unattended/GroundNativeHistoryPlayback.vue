@@ -13,6 +13,7 @@ import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFa
 import { getIntegerHeartbeatFacts, integerHeartbeatIdText, type IntegerHeartbeatFact } from '../../api/v2IntegerHeartbeat'
 import { getCopySyslogHistory, getEnrolledSyslogHistory, type SyslogReplaySelection, type CopySyslogPage, type CopySyslogCursor, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
 import { getLiveSyslogReplay, type LiveSyslogReplayPage } from '../../api/v2LiveSyslogReplay'
+import { getV2QuickPingHistoryRawEvidence } from '../../api/v2CollectionHistory'
 import { historyPageClipboard } from './nativeHistoryPageClipboard'
 import QuickPingChart from './QuickPingChart.vue'
 import GroundNativeCombinedHistory from './GroundNativeCombinedHistory.vue'
@@ -67,6 +68,11 @@ const catalogLoading = ref(false)
 const error = ref('')
 const factLoading = ref(false)
 const factError = ref('')
+const quickPingRawSelection = ref<{ scope: Scope; reference: Parameters<typeof getV2QuickPingHistoryRawEvidence>[1] }>()
+const quickPingRawPreview = ref<{ text: string; bytes: number }>()
+const quickPingRawLoading = ref(false)
+const quickPingRawError = ref(false)
+let quickPingRawRequest: AbortController | undefined
 const copyNotice = ref('')
 const copying = ref(false)
 const exportNotice = ref('')
@@ -311,6 +317,9 @@ function current(expected: Scope, controller: AbortController) {
   return visible && !controller.signal.aborted && !!binding && binding.siteId === expected.siteId && binding.launchId === expected.launchId
 }
 function clearFacts() {
+  quickPingRawRequest?.abort(); quickPingRawRequest = undefined
+  quickPingRawSelection.value = undefined; quickPingRawPreview.value = undefined
+  quickPingRawLoading.value = false; quickPingRawError.value = false
   detailScope.value = undefined
   factRequest?.abort(); factRequest = undefined; facts.value = []; heartbeatFact.value = undefined; historicalAddress.value = null; factEvidence.value = 'independent'
   factError.value = ''; factLoading.value = false
@@ -659,6 +668,8 @@ async function readFacts(row: HistoryIndexItem, combinedSelection?: HistorySelec
     const target = quickPingHistoryTarget(result.target)
     const evidence = (result as typeof result & { evidence?: unknown }).evidence
     if (evidence !== undefined && evidence !== 'MANIFEST_BOUND_COMMITTED_FACTS' && evidence !== 'ENROLLED_TASKS_RAW_FACTS_RECONCILED' && evidence !== 'ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED') throw new Error('历史事实证据无效')
+    const selectedProbe = Array.isArray(result.facts) ? result.facts.find(fact => fact.probe_sequence === row.sequence
+      && fact.received_at === row.received_at && exactHistoryReceiptTime(fact.received_at, row.received_utc)) : undefined
     if (!scopeMatches(result, requested) || result.model !== 'netconsole-v2-integer' || result.schema_version !== 1
       || integerQuickPingIdText(result.task_id) !== String(row.task_id) || integerQuickPingIdText(result.session_id) !== String(row.session_id)
       || result.prior_launch_id !== prior || !target || target.deviceId !== requested.deviceId || target.addressId !== requested.addressId || target.role !== requested.role
@@ -670,12 +681,39 @@ async function readFacts(row: HistoryIndexItem, combinedSelection?: HistorySelec
           || !utc || utc < requested.from || utc >= requested.before
           || (fact.outcome === 'REPLY' ? typeof fact.rtt_ms !== 'number' || !Number.isFinite(fact.rtt_ms) || fact.rtt_ms < 0 : fact.outcome !== 'NO_REPLY' || fact.rtt_ms !== null)
       })
-      || !result.facts.some(fact => fact.probe_sequence === row.sequence && fact.received_at === row.received_at
-        && exactHistoryReceiptTime(fact.received_at, row.received_utc))) throw new Error('历史事实范围不匹配')
+      || !selectedProbe) throw new Error('历史事实范围不匹配')
     facts.value = result.facts; historicalAddress.value = target.approvedAddress
     factEvidence.value = evidence === 'MANIFEST_BOUND_COMMITTED_FACTS' ? 'copy' : evidence === 'ENROLLED_TASKS_RAW_FACTS_RECONCILED' ? 'enrolled' : evidence === 'ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED' ? 'machine-return' : 'independent'
+    const receipt = selectedProbe.raw_receipt_sha256
+    if (combined.value && combinedSelection && enrolledHistory.value && !stoppedCopy.value && factEvidence.value === 'enrolled'
+      && typeof receipt === 'string' && /^[a-f0-9]{64}$/.test(receipt)
+      && integerQuickPingIdText(result.source_id) === String(row.source_id)
+      && integerQuickPingIdText(result.generation_id) === String(row.generation_id)) {
+      quickPingRawSelection.value = {
+        scope: { siteId: requested.siteId, launchId: requested.launchId },
+        reference: { task_id: String(row.task_id), collection_id: String(row.session_id), sequence: selectedProbe.probe_sequence,
+          capture_launch_id: row.capture_launch_id, receipt_sha256: receipt },
+      }
+    }
   } catch { if (factRequest === controller && current(requested, controller)) factError.value = '历史采样事实需独立批准，当前不可读。' }
   finally { if (factRequest === controller) factLoading.value = false }
+}
+async function readQuickPingRaw() {
+  const selection = quickPingRawSelection.value
+  if (!selection || quickPingRawRequest) return
+  const controller = quickPingRawRequest = new AbortController()
+  quickPingRawLoading.value = true; quickPingRawError.value = false; quickPingRawPreview.value = undefined
+  try {
+    const bytes = await getV2QuickPingHistoryRawEvidence(selection.scope, selection.reference, controller.signal)
+    if (quickPingRawRequest !== controller || !current(selection.scope, controller)) return
+    quickPingRawPreview.value = { text: new TextDecoder().decode(bytes), bytes: bytes.length }
+  } catch {
+    if (quickPingRawRequest === controller && current(selection.scope, controller)) quickPingRawError.value = true
+  } finally {
+    if (quickPingRawRequest === controller) {
+      quickPingRawRequest = undefined; quickPingRawLoading.value = false
+    }
+  }
 }
 async function readHistoryFact(row: HistoryIndexItem, combinedSelection?: HistorySelection) {
   const requested = combinedSelection ?? queryScope.value
@@ -920,7 +958,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
     </section>
     <GroundNativeMultiAddressHistory v-if="singleReplayOpen && singleReplayTargets.length" :targets="singleReplayTargets" @detail="readHistoryFact" @nearby="showNearbyLogs" @loss-context="showLossContext" @clear-detail="clearFacts();clearNearbyLogs()" />
     <GroundNativeMultiAddressHistory v-if="multiQueryOpen && multiQueryTargets.length" :targets="multiQueryTargets" @detail="readHistoryFact" @nearby="showNearbyLogs" @loss-context="showLossContext" @clear-detail="clearFacts();clearNearbyLogs()" />
-    <GroundNativeCombinedHistory v-if="combined && combinedTarget && pagedSyslog" :target="combinedTarget" :copied="stoppedCopy" :mr-eligible="selectedDevice?.kind === 'mr'" :ac-eligible="selectedDevice?.kind === 'ac'" @detail="readHistoryFact" @clear-detail="clearFacts" />
+    <GroundNativeCombinedHistory v-if="combined && combinedTarget && pagedSyslog" :target="combinedTarget" :copied="stoppedCopy" :mr-eligible="selectedDevice?.kind === 'mr'" :ac-eligible="selectedDevice?.kind === 'ac'" :detail-loading="factLoading || quickPingRawLoading" @detail="readHistoryFact" @clear-detail="clearFacts" />
     <GroundCopyUnassociatedSyslog v-if="unassociatedMode && pagedSyslog && scope" :scope="scope" :range="range" :enrolled="enrolledHistory" />
     <label v-if="exportSelection?.operation === 'SYSLOG'" class="playback-boundary">
       <input v-model="syslogSiteExportConfirmed" type="checkbox" data-testid="confirm-site-syslog-export" :disabled="exporting" />
@@ -1022,10 +1060,17 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
     <section v-if="facts.length" class="track" aria-label="快速 Ping 采样明细">
       <h3>快速 Ping 采样明细</h3><p class="playback-boundary">历史地址：{{ historicalAddress ?? '未保留字面 IP' }}；{{ factEvidence === 'copy' ? '整站副本已验证清单内的已提交事实，未重新验证源站 Raw。' : factEvidence === 'enrolled' ? '已核对原始日志、回执、任务及已提交事实。' : factEvidence === 'machine-return' ? '已核对其他电脑回传原始三探针、完成证明及本地映射任务；非本机原生采集。' : '仅显示独立核验的样本。' }}</p>
       <el-table :data="facts" size="small"><el-table-column label="接收时间"><template #default="{ row }">{{ format(row.received_at) }}</template></el-table-column><el-table-column label="探测结果"><template #default="{ row }">{{ row.outcome === 'REPLY' ? '收到回复' : '未收到回复' }}</template></el-table-column><el-table-column label="RTT (ms)"><template #default="{ row }">{{ row.rtt_ms ?? '未知' }}</template></el-table-column></el-table>
+      <el-button v-if="quickPingRawSelection" link :disabled="quickPingRawLoading" :loading="quickPingRawLoading" data-testid="combined-quick-ping-raw-read" @click="readQuickPingRaw">读取探测 {{ Number(quickPingRawSelection.reference.sequence) + 1 }} 原文</el-button>
+      <p v-if="quickPingRawError" role="alert">所选探针原文核验失败。</p>
+      <template v-if="quickPingRawPreview">
+        <p>已核证 {{ quickPingRawPreview.bytes }} 字节 · UTF-8 预览</p>
+        <pre class="quick-ping-raw-preview" data-testid="combined-quick-ping-raw-preview">{{ quickPingRawPreview.text }}</pre>
+      </template>
     </section>
   </section>
 </template>
 
 <style scoped>
+.quick-ping-raw-preview { max-height: 16rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .playback-workspace{display:flex;flex-direction:column;gap:14px;min-width:0}.playback-heading{display:flex;justify-content:space-between;align-items:center}.playback-heading h2{margin:0;font-size:16px}.playback-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px}.playback-toolbar :deep(.el-select){width:210px}.playback-toolbar :deep(.el-input){max-width:210px}.playback-boundary{margin:0;color:var(--el-text-color-secondary);font-size:13px}.track,.playback-results{border:1px solid var(--el-border-color-light);border-radius:8px;padding:12px;min-width:0}.track h3{margin:0 0 10px;font-size:14px}.timeline-controls{display:flex;align-items:center;gap:10px;margin-top:12px}
 </style>
