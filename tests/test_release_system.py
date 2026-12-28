@@ -9,7 +9,7 @@ import sys
 
 from scripts.build import clean_build_spec
 import pytest
-from scripts.build import release
+from scripts.build import version_info
 from scripts.build import build_release
 from scripts.build.build_metadata import BUILD_METADATA_ENV, decode_build_metadata
 from scripts.build.check_runtime_deps import REQUIRED_TOOLS, check_runtime_deps
@@ -108,57 +108,18 @@ def test_release_identity_matches_desktop_manifests_and_changelogs():
     assert packaged_changelog.lstrip().startswith(APP_VERSION)
 
 
-def test_release_version_defaults_to_app_version_without_tag_scan():
-    with pytest.raises(ValueError, match="显式指定"):
-        release.get_release_version()
-    assert release.get_release_version("v9.9.9") == "v9.9.9"
-    assert not hasattr(release, "next_patch_version")
-    assert not hasattr(release, "get_next_version")
+def test_version_info_requires_explicit_semver():
+    with pytest.raises(ValueError, match="invalid version"):
+        version_info.render_version_info("1.0.9")
+    assert "ProductVersion', '9.9.9.0'" in version_info.render_version_info("v9.9.9")
 
 
 def test_render_version_info_contains_requested_product_version():
-    text = release.render_version_info("v1.0.7")
+    text = version_info.render_version_info("v1.0.7")
 
     assert "filevers=(1, 0, 7, 0)" in text
     assert "prodvers=(1, 0, 7, 0)" in text
     assert "ProductVersion', '1.0.7.0'" in text
-
-
-def test_release_script_documents_the_supported_packaging_entrypoint():
-    root = Path(__file__).resolve().parents[1]
-    text = (root / "scripts" / "build" / "release.py").read_text(encoding="utf-8")
-    docs = (root / "docs" / "release" / "BUILD_AND_RELEASE.md").read_text(
-        encoding="utf-8"
-    )
-    build_readme = (root / "scripts" / "build" / "README.md").read_text(
-        encoding="utf-8"
-    )
-
-    assert not (root / "release.py").exists()
-    assert "scripts/build/package_windows.ps1" in text
-    assert "ReleaseAutomationDisabled" in text
-    assert "Gitea" not in text
-    assert "scripts/build/release.py` 的旧 Git 发布编排已停用" in docs
-    assert "只有显式 `python -m scripts.build.release" not in docs
-    assert "旧 Git 发布编排已停用" in build_readme
-    assert "只有显式 release 命令才允许发布新版本" not in build_readme
-
-
-def test_legacy_release_script_has_no_git_mutation_commands():
-    root = Path(__file__).resolve().parents[1]
-    text = (root / "scripts" / "build" / "release.py").read_text(encoding="utf-8")
-
-    assert "subprocess" not in text
-    assert '"git", "add"' not in text
-    assert '"git", "commit"' not in text
-    assert '"git", "tag"' not in text
-    assert '"git", "push"' not in text
-
-
-def test_legacy_release_entrypoint_fails_closed_even_for_dry_run():
-    for dry_run in (False, True):
-        with pytest.raises(release.ReleaseAutomationDisabled, match="package_windows.ps1"):
-            release.release(version="v1.0.9", dry_run=dry_run)
 
 
 def test_package_smoke_reads_current_changelog_version_from_product_source():
@@ -203,15 +164,6 @@ def test_changelog_source_is_chinese_for_zh_ui():
     ]
 
     assert all(fragment not in text for fragment in forbidden_fragments)
-
-
-def test_release_script_does_not_create_commits_or_tags():
-    root = Path(__file__).resolve().parents[1]
-    text = (root / "scripts" / "build" / "release.py").read_text(encoding="utf-8")
-
-    assert "git commit" not in text
-    assert "--allow-empty" not in text
-    assert "git tag" not in text
 
 
 def test_clean_build_spec_uses_strict_whitelist_and_excludes():
