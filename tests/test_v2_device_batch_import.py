@@ -1,10 +1,10 @@
 from contextlib import closing
 from io import BytesIO
 
+import pytest
 from fastapi.testclient import TestClient
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import PatternFill
-import pytest
 
 pytest_plugins = ("test_v2_runtime_metadata_write",)
 
@@ -485,3 +485,23 @@ def test_v1_continuation_import_previews_and_atomically_updates_by_site_primary_
                                                "write_mode": "CREATE_ONLY"}).json()
         assert rejected_id_create["preview_digest"] is None
         assert "V1 CSV 设备ID不属于V2整数身份域" in rejected_id_create["errors"][0]["message"]
+
+
+def test_device_import_readback_rejects_organization_mismatch(admitted):
+    from netconsole.repositories.v2_persistent_device_batch import BatchScopeChanged
+    from netconsole.repositories.v2_persistent_device_import import (
+        create_device_import,
+        parse_import_scope,
+        preview_device_import,
+        readback_device_import,
+    )
+
+    text = "名称\t类型\t主地址\t备用地址\nReadback switch\tswitch\t192.0.2.101\t\n"
+    destination_payload = {"org_id": str(admitted.line), "name": "line", "kind": "line", "parent_org_id": None}
+    destination = parse_import_scope({"text": text, "destination": destination_payload})[1]
+    preview = preview_device_import(admitted.site, text, destination)
+    rows = create_device_import(admitted.site, text, destination, preview["preview_digest"])
+
+    wrong_scope_rows = [{**rows[0], "org_id": admitted.line + 1}]
+    with pytest.raises(BatchScopeChanged, match="device import readback mismatch"):
+        readback_device_import(admitted.site, destination, wrong_scope_rows)
