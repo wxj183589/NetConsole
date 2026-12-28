@@ -853,6 +853,19 @@ describe('TracksideApBusinessView mounted behavior', () => {
       operation: 'SWITCH_PORT_INVENTORY', deviceId: '83', addressId: '203', addressRole: 'PRIMARY', autoLoad: true,
     })
     opticalRaw.mockReset()
+    expect(platformMocks.downloadBackendResource).not.toHaveBeenCalled()
+    platformMocks.downloadBackendResource.mockResolvedValueOnce({ status: 'cancelled' })
+    await wrapper.get('[data-testid="native-parent-dependency-raw-save"]').trigger('click')
+    await flushPromises()
+    expect(platformMocks.downloadBackendResource).toHaveBeenCalledExactlyOnceWith({
+      apiPath: '/api/v2/integer/tasks/history/303/raw',
+      query: { site_id: scope.siteId, requested_launch_id: scope.launchId, session_id: '403', receipt_sha256: 'b'.repeat(64) },
+      suggestedName: 'netconsole-v2-task-303.raw', filters: [{ name: 'V2 Raw 文件', extensions: ['raw'] }],
+    })
+    expect(opticalRaw).not.toHaveBeenCalled()
+    expect(wrapper.text()).not.toContain('完整原始回显已保存')
+    expect(parentApi.start).toHaveBeenCalledTimes(1)
+    expect(api.startTracksideApBusinessExport).not.toHaveBeenCalled()
     let finishPortRaw!: (value: Uint8Array) => void
     opticalRaw.mockImplementationOnce(() => new Promise<Uint8Array>(resolve => { finishPortRaw = resolve }))
     const parentRawButtons = wrapper.findAll('[data-testid="native-parent-dependency-raw-read"]')
@@ -866,7 +879,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('本次采集的原始回显不可用或校验失败')
     expect(wrapper.find('[data-testid="native-parent-dependency-raw-preview"]').exists()).toBe(false)
-    opticalRaw.mockResolvedValueOnce(new TextEncoder().encode('verified parent failed LLDP Raw'))
+    opticalRaw.mockResolvedValueOnce(new TextEncoder().encode('verified parent failed LLDP Raw' + 'x'.repeat(8192) + 'full Raw tail'))
     await parentRawButtons[1]!.trigger('click')
     finishPortRaw(new TextEncoder().encode('stale parent port Raw'))
     await flushPromises()
@@ -875,13 +888,31 @@ describe('TracksideApBusinessView mounted behavior', () => {
     const verifiedRaw = wrapper.get('[data-testid="native-parent-dependency-raw-preview"]').text()
     expect(verifiedRaw).toContain('Task 304 · Session 404')
     expect(verifiedRaw).toContain('verified parent failed LLDP Raw')
+    expect(verifiedRaw).toContain('前 8192 字节')
+    expect(verifiedRaw).not.toContain('full Raw tail')
     expect(wrapper.text()).not.toContain('stale parent port Raw')
+    await wrapper.get('[data-testid="native-parent-dependency-raw-save"]').trigger('click')
+    await flushPromises()
+    expect(platformMocks.downloadBackendResource).toHaveBeenLastCalledWith({
+      apiPath: '/api/v2/integer/tasks/history/304/raw',
+      query: { site_id: scope.siteId, requested_launch_id: scope.launchId, session_id: '404', receipt_sha256: 'c'.repeat(64) },
+      suggestedName: 'netconsole-v2-task-304.raw', filters: [{ name: 'V2 Raw 文件', extensions: ['raw'] }],
+    })
+    expect(wrapper.text()).toContain('完整原始回显已保存。')
+    expect(opticalRaw).toHaveBeenCalledTimes(3)
     opticalRaw.mockImplementationOnce(async (_scope, _taskId, _sessionId, _receipt, signal: AbortSignal) => {
       await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))
       return new TextEncoder().encode('stale parent result after status refresh')
     })
     await parentRawButtons[1]!.trigger('click')
     const refreshSignal = opticalRaw.mock.calls[3]![4] as AbortSignal
+    let finishSave!: (result: { status: 'saved' }) => void
+    platformMocks.downloadBackendResource.mockImplementationOnce(() => new Promise(resolve => { finishSave = resolve }))
+    const parentSave = wrapper.get('[data-testid="native-parent-dependency-raw-save"]')
+    await parentSave.trigger('click')
+    expect(parentSave.attributes('disabled')).toBeDefined()
+    await parentSave.trigger('click')
+    expect(platformMocks.downloadBackendResource).toHaveBeenCalledTimes(3)
     parentApi.status.mockResolvedValueOnce({ ...parentResult, items: parentResult.items.map(item => item.kind === 'SWITCH_LLDP'
       ? { ...item, task_id: '305', session_id: '405', raw_receipt_sha256: 'd'.repeat(64) } : item) })
     await buttons(wrapper, '刷新批次状态')[0]!.trigger('click')
@@ -889,6 +920,11 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(parentApi.status).toHaveBeenCalledWith(scope, 71, expect.any(AbortSignal))
     expect(refreshSignal.aborted).toBe(true)
     expect(wrapper.find('[aria-label="所选 AC 或交换机依赖项采集历史"]').exists()).toBe(false)
+    await wrapper.findAll('[data-testid="native-parent-dependency-history"]')[1]!.trigger('click')
+    finishSave({ status: 'saved' })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('完整原始回显已保存。')
+    expect(wrapper.get('[data-testid="native-parent-dependency-raw-save"]').attributes('disabled')).toBeUndefined()
     expect(platformMocks.startOpticalBatch).not.toHaveBeenCalled()
     // Selecting the same-named unrelated organization by exact identity
     // neither includes the prior station nor infers a shared plan.
@@ -1746,6 +1782,23 @@ describe('TracksideApBusinessView mounted behavior', () => {
       expect(preview.text()).toContain('Task 12 · Session 22')
       expect(preview.text()).toContain('Second AP optical raw')
       expect(wrapper.text()).not.toContain('First AP stale optical raw')
+      const save = wrapper.get('[data-testid="native-optical-batch-raw-save"]')
+      platformMocks.downloadBackendResource.mockResolvedValueOnce({ status: 'failed' })
+      await save.trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[aria-label="所选 AP 地址采集历史"] [role="alert"]').text()).toBe('原始回显保存失败，可重试。')
+      platformMocks.downloadBackendResource.mockResolvedValueOnce({ status: 'started' })
+      await save.trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('浏览器已开始下载原始回显。')
+      expect(wrapper.text()).not.toContain('完整原始回显已保存。')
+      expect(platformMocks.downloadBackendResource).toHaveBeenCalledTimes(2)
+      expect(platformMocks.downloadBackendResource).toHaveBeenLastCalledWith({
+        apiPath: '/api/v2/integer/tasks/history/12/raw',
+        query: { site_id: scope.siteId, requested_launch_id: scope.launchId, session_id: '22', receipt_sha256: 'b'.repeat(64) },
+        suggestedName: 'netconsole-v2-task-12.raw', filters: [{ name: 'V2 Raw 文件', extensions: ['raw'] }],
+      })
+      expect(opticalRaw).toHaveBeenCalledTimes(2)
     } else await historyButtons[0].trigger('click')
     const history = wrapper.get('[data-testid="batch-history-stub"]').text()
     expect(history).toContain(`${scope.siteId} ${scope.launchId} FIT_AP_OPTICAL ${rows[scenario === 'raw-only' ? 1 : 0].fit_ap_id} ${scenario === 'raw-only' ? '42' : '41'}`)
