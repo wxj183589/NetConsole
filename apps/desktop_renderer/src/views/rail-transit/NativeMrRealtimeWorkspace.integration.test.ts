@@ -7,6 +7,7 @@ const m=vi.hoisted(()=>({api:vi.fn(),start:vi.fn(),download:vi.fn(),launch:'a'.r
 vi.mock('../../platform/runtime',()=>({
   getRuntimeConfig:()=>({hostType:'electron',v2MeshCycle:true,v2RuntimeCollectionOperations:['mr-mesh-link','ac-mesh-link','mr-channel-busy'],integerPersistentReadOnly:{siteId:m.scope,launchId:m.launch}}),
   getPlatformStatus:()=>({state:'ready'}),getPlatformRuntimeStatus:()=>({state:'ready'}),getPlatformAdapter:()=>({startV2MeshCycle:m.start}),
+  resolveApiUrl:(path:string)=>new URL(path,'http://localhost').href,
   downloadBackendResource:m.download,onPlatformRuntimeStatusChanged:()=>()=>{},
 }))
 vi.mock('../../api/client',()=>({apiRequest:m.api}))
@@ -16,7 +17,7 @@ vi.mock('../devices/V2CollectionHistoryPanel.vue',()=>({default:{props:['operati
 import OnlineMrRealtimeEntry from './OnlineMrRealtimeEntry.vue'
 const select=defineComponent({props:['modelValue','disabled'],emits:['update:modelValue'],template:'<select :disabled="disabled" :value="modelValue" @change="$emit(\'update:modelValue\',$event.target.value)"><slot/></select>'})
 const button=defineComponent({props:['disabled'],emits:['click'],template:'<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>'})
-afterEach(()=>{setSiteContextMode('legacy');clearSiteContext();vi.clearAllMocks()})
+afterEach(()=>{setSiteContextMode('legacy');clearSiteContext();vi.clearAllMocks();vi.unstubAllGlobals()})
 it('binds Channel Busy to a selected Radio and its own history and exact stop',async()=>{
   setSiteContextMode('v2-product');setActiveSiteContext({site_id:'8',display_name:'Synthetic site',revision:m.launch})
   const binding={site_id:'8',launch_id:m.launch},cycleId='e'.repeat(32)
@@ -114,7 +115,7 @@ it('ordinary mature route selects registered backup, starts actual private cycle
   }finally{wrapper.unmount()}
 })
 
-it('discovers historical sessions and exposes Raw save only for the confirmed failed round',async()=>{
+it('discovers historical sessions and reads or saves Raw only for the confirmed failed round',async()=>{
   setSiteContextMode('v2-product');setActiveSiteContext({site_id:'8',display_name:'Synthetic site',revision:m.launch})
   const binding={site_id:'8',launch_id:m.launch},proof='d'.repeat(64),savedAt='1766505600123456789'
   const target={device_id:'21',address_id:'23',role:'BACKUP',address:'192.0.2.2'}
@@ -122,6 +123,14 @@ it('discovers historical sessions and exposes Raw save only for the confirmed fa
   const completed=Array.from({length:32},(_,index)=>({round_number:index+1,task_id:String(101+index),session_id:String(201+index),
     confirmed:true,state:'COMPLETED',outcome:'OBSERVED',fact_count:2,raw_receipt_sha256:proof,completed_at_ns:savedAt}))
   let mismatched=false,failedRoundConfirmed=false
+  const payload=new TextEncoder().encode('<MR>\n'+'原始响应\n'.repeat(10000)+'末尾原文')
+  const hash=new Uint8Array(await crypto.subtle.digest('SHA-256',payload))
+  const digest=Array.from(hash,byte=>byte.toString(16).padStart(2,'0')).join('')
+  const rawResponse=(hash=digest)=>new Response(payload,{headers:{
+    'cache-control':'no-store','x-netconsole-raw-receipt-sha256':proof,'x-netconsole-raw-payload-sha256':hash,
+  }})
+  const fetchRaw=vi.fn((_path:string,_options:RequestInit)=>Promise.resolve(rawResponse()))
+  vi.stubGlobal('fetch',fetchRaw)
   const history=Array.from({length:32},(_,index)=>({...persisted,online_session_id:String(539-index)}))
   m.api.mockImplementation(async(path:string,options:RequestInit={})=>{
     if(path.includes('/sessions?')){
@@ -133,6 +142,7 @@ it('discovers historical sessions and exposes Raw save only for the confirmed fa
     }
     if(path.includes('/catalog/devices?'))return {...binding,items:[],has_more:false,next_cursor:null}
     if(path.includes('/mesh-cycle/mr-mesh-link?'))return {...binding,cycle_id:null,state:'idle',target:null,active:false,period_seconds:null,rounds_started:0,rounds_completed:0,last:null,failure_reason:null}
+    if(path.includes('/sessions/538?'))return {...persisted,online_session_id:'538',items:[],next_round:null}
     if(path.includes('/sessions/539?')){
       expect(options.method).toBeUndefined();expect(path).toContain('requested_launch_id='+m.launch)
       if(mismatched)return {...persisted,launch_id:'c'.repeat(32),items:completed,next_round:32}
@@ -171,12 +181,31 @@ it('discovers historical sessions and exposes Raw save only for the confirmed fa
     expect(archive.get('[data-testid="online-mr-session-round"]').text()).toContain('终态未核对')
     expect(archive.find('[data-testid="verified-history"]').exists()).toBe(false)
     expect(archive.findAll('[data-testid="online-mr-session-round-raw"]')).toHaveLength(0)
+    expect(archive.find('[data-testid="online-mr-session-round-read-raw"]').exists()).toBe(false)
+    expect(fetchRaw).not.toHaveBeenCalled()
     expect(m.download).not.toHaveBeenCalled()
     failedRoundConfirmed=true
     await archive.get('[data-testid="online-mr-session-query"]').trigger('click');await flushPromises()
     await archive.get('[data-testid="online-mr-session-next"]').trigger('click');await flushPromises()
     expect(archive.get('[data-testid="online-mr-session-round"]').text()).toContain('FAILED · 已核对终态')
     expect(m.download).not.toHaveBeenCalled()
+    expect(fetchRaw).not.toHaveBeenCalled()
+    const readRaw=archive.get('[data-testid="online-mr-session-round-read-raw"]')
+    fetchRaw.mockResolvedValueOnce(rawResponse('0'.repeat(64)))
+    await readRaw.trigger('click');await flushPromises()
+    await vi.waitFor(()=>expect(archive.text()).toContain('原始回显核证失败'))
+    expect(archive.find('[data-testid="online-mr-failed-raw-preview"]').exists()).toBe(false)
+    await readRaw.trigger('click');await flushPromises()
+    await vi.waitFor(()=>expect(archive.get('[data-testid="online-mr-failed-raw-preview"]').text()).toContain('原始响应'))
+    const [path,options]=fetchRaw.mock.calls[1]!
+    expect(new URL(path).pathname).toBe('/api/v2/integer/tasks/history/133/raw')
+    expect(Object.fromEntries(new URL(path).searchParams)).toEqual({
+      site_id:'8',requested_launch_id:m.launch,session_id:'233',receipt_sha256:proof,
+    })
+    expect(options).toMatchObject({redirect:'error',credentials:'include'})
+    expect(archive.get('[data-testid="online-mr-failed-raw-preview"]').text()).not.toContain('末尾原文')
+    expect(archive.text()).toContain('仅显示前 64 KiB')
+    expect(archive.find('[data-testid="verified-history"]').exists()).toBe(false)
     m.download.mockResolvedValueOnce({status:'cancelled'}).mockResolvedValueOnce({status:'saved'})
     const save=archive.get('[data-testid="online-mr-session-round-raw"]')
     await save.trigger('click');await flushPromises()
@@ -188,6 +217,15 @@ it('discovers historical sessions and exposes Raw save only for the confirmed fa
     expect(archive.text()).not.toContain('失败轮次 Raw 已保存。')
     await save.trigger('click');await flushPromises()
     expect(archive.text()).toContain('失败轮次 Raw 已保存。')
+    let resolveLate!:(response:Response)=>void
+    fetchRaw.mockImplementationOnce(()=>new Promise<Response>(resolve=>{resolveLate=resolve}))
+    await readRaw.trigger('click');await flushPromises()
+    const lateSignal=fetchRaw.mock.calls[2]![1].signal
+    await historyItems[1].get('[data-testid="online-mr-session-history-open"]').trigger('click');await flushPromises()
+    expect(lateSignal?.aborted).toBe(true)
+    expect(archive.text()).toContain('MR 会话 538')
+    resolveLate(rawResponse());await flushPromises()
+    expect(archive.find('[data-testid="online-mr-failed-raw-preview"]').exists()).toBe(false)
     await archive.get('[data-testid="online-mr-session-history-next"]').trigger('click');await flushPromises()
     expect(archive.findAll('[data-testid="online-mr-session-history-item"]')).toHaveLength(1)
     expect(archive.find('[data-testid="online-mr-session-history-next"]').exists()).toBe(false)
@@ -195,6 +233,7 @@ it('discovers historical sessions and exposes Raw save only for the confirmed fa
     await archive.get('[data-testid="online-mr-session-history-refresh"]').trigger('click');await flushPromises()
     expect(archive.text()).toContain('无法读取本局点的 MR 历史会话')
     expect(archive.findAll('[data-testid="online-mr-session-history-item"]')).toHaveLength(1)
+    await input.setValue('539')
     await archive.get('[data-testid="online-mr-session-query"]').trigger('click');await flushPromises()
     expect(archive.text()).toContain('会话回查失败')
     expect(archive.find('[data-testid="online-mr-session-round"]').exists()).toBe(false)
