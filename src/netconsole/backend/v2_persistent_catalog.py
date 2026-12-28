@@ -1878,12 +1878,16 @@ def open_v2_persistent_catalog(
 
         def release_quick_ping() -> bool:
             """Run only under the lifecycle lock; retain an unconfirmed owner."""
-            nonlocal quick_ping_application
+            nonlocal quick_ping_application, quick_ping_state, quick_ping_raw_records
             application = quick_ping_application
             if application is None:
                 return True
             try:
                 confirmed = application.release_after_confirmed_exit() is True
+                if (confirmed and type(application) is IntegerQuickPingDesktopApplication
+                        and application.retry_stop_finalization()):
+                    quick_ping_state = "CANCELLED"
+                    quick_ping_raw_records = application.raw_records
             except Exception:
                 return False
             if confirmed:
@@ -2071,6 +2075,8 @@ def open_v2_persistent_catalog(
                         quick_ping_state = "DRAIN_UNCONFIRMED"
                         if runtime_admission is not None and selected is not None:
                             collection_scheduler.park_device(f"{site.site_id}:{selected[0]}", application)
+                    elif quick_ping_state == "CANCELLED":
+                        error = None
                     quick_ping_done.set()
             if not drain_confirmed:
                 raise HTTPException(503, "Quick Ping drain is not confirmed", headers=_NO_STORE)
@@ -2125,10 +2131,8 @@ def open_v2_persistent_catalog(
                         raise HTTPException(409, "Quick Ping queued request cancellation is pending", headers=_NO_STORE)
             if state == "DRAIN_UNCONFIRMED" and application is not None and runtime_admission is not None:
                 with quick_ping_lock:
-                    if quick_ping_application is application and release_quick_ping():
-                        # Only actual native exit evidence releases the
-                        # shared device fence. The prior result remains
-                        # failed/unconfirmed, never upgraded to completed.
+                    if (quick_ping_application is application and release_quick_ping()
+                            and quick_ping_state == "DRAIN_UNCONFIRMED"):
                         quick_ping_state = "FAILED"
             if state == "RUNNING" and application is not None:
                 request_stop = getattr(application, "request_stop", None)
@@ -2158,7 +2162,8 @@ def open_v2_persistent_catalog(
                     # excludes a replacement while the native worker drains.
                     runtime_quick_ping_cancel.set()
                     if quick_ping_state=="DRAIN_UNCONFIRMED":
-                        if release_quick_ping():quick_ping_state="FAILED"
+                        if release_quick_ping() and quick_ping_state == "DRAIN_UNCONFIRMED":
+                            quick_ping_state = "FAILED"
                     elif quick_ping_state=="RUNNING":
                         application.request_stop()
                 state=reader.task_state()
@@ -3074,7 +3079,8 @@ def open_v2_persistent_catalog(
             ping_closed = False
             if quick_ping_lock.acquire(blocking=False):
                 try:
-                    ping_closed = release_quick_ping()
+                    # The native child can exit before the direct worker retains its stop evidence.
+                    ping_closed = quick_ping_done.is_set() and release_quick_ping()
                 finally:
                     quick_ping_lock.release()
 
