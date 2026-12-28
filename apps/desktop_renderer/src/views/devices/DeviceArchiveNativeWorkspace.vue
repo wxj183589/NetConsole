@@ -112,11 +112,12 @@ async function saveMetadata() {
     }
   } finally { if(revision===archiveMetadataRevision&&key===archiveMetadataKey.value) archiveMetadataSaving.value=false }
 }
+const diagnosticHistory = { value: 'DEVICE_DIAGNOSTIC' as const, label: '设备诊断' }
 const operations: Record<string, { value: V2CollectionHistoryOperation; label: string }[]> = {
-  switch: [{ value: 'SWITCH_PORT_INVENTORY', label: '交换机端口' }, { value: 'SWITCH_LLDP', label: 'LLDP 邻居' }],
-  ac: [{ value: 'AC_FIT_AP_RESOURCES', label: 'AC/FIT-AP 资源' }, { value: 'AC_MESH_LINK', label: 'AC Mesh-Link' }],
+  switch: [{ value: 'SWITCH_PORT_INVENTORY', label: '交换机端口' }, { value: 'SWITCH_LLDP', label: 'LLDP 邻居' }, diagnosticHistory],
+  ac: [{ value: 'AC_FIT_AP_RESOURCES', label: 'AC/FIT-AP 资源' }, { value: 'AC_MESH_LINK', label: 'AC Mesh-Link' }, diagnosticHistory],
   fit_ap: [{ value: 'FIT_AP_OPTICAL', label: 'AP 光衰' }],
-  mr: [{ value: 'MR_MESH_LINK', label: 'MR Mesh-Link' }],
+  mr: [{ value: 'MR_MESH_LINK', label: 'MR Mesh-Link' }, diagnosticHistory],
 }
 const historyChoices = computed(() => [{ value: 'HEARTBEAT' as const, label: 'Heartbeat' }, ...(operations[detail.value?.device.kind ?? ''] || [])])
 const historyAddress = ref('')
