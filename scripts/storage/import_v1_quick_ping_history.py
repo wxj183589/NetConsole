@@ -31,9 +31,8 @@ def _sha256(path: Path) -> str:
 
 
 def _read_source(index: Path, devices: Path, static: Path, expected_site_id: int):
-    index_hash, devices_hash = _sha256(index), _sha256(devices)
-
     def read_index(db):
+        index_hash = _sha256(index)
         available = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
         if not set(_SOURCE_TABLES) <= available:
             raise ValueError("V1 Quick Ping schema is incomplete")
@@ -51,9 +50,10 @@ def _read_source(index: Path, devices: Path, static: Path, expected_site_id: int
         ).fetchall()
         if len(runs) > 10000 or len(stats) > 50000 or len(events) > 50000:
             raise ValueError("V1 Quick Ping source exceeds bounded import limits")
-        return runs, stats, events
+        return index_hash, runs, stats, events
 
     def read_devices(db):
+        devices_hash = _sha256(devices)
         names = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
         if "devices" not in names:
             raise ValueError("V1 devices schema is missing")
@@ -68,7 +68,7 @@ def _read_source(index: Path, devices: Path, static: Path, expected_site_id: int
             if not device_uuid:
                 continue
             by_uuid.setdefault(device_uuid, []).append(device_id)
-        return by_uuid
+        return by_uuid, devices_hash
 
     def read_static(db):
         site_rows = db.execute("SELECT site_id FROM site_meta WHERE domain='static'").fetchall()
@@ -80,8 +80,8 @@ def _read_source(index: Path, devices: Path, static: Path, expected_site_id: int
         devices_found = {row[0] for row in db.execute("SELECT device_id FROM devices")}
         return rows, devices_found
 
-    runs, stats, events = read_quiescent_sqlite(index, read_index)
-    v1_devices = read_quiescent_sqlite(devices, read_devices)
+    index_hash, runs, stats, events = read_quiescent_sqlite(index, read_index)
+    v1_devices, devices_hash = read_quiescent_sqlite(devices, read_devices)
     address_rows, v2_devices = read_quiescent_sqlite(static, read_static)
     address_to_row = {}
     for row in address_rows:

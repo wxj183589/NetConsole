@@ -115,6 +115,111 @@ def test_history_reads_events_from_each_import_for_the_v2_site():
         assert len(result["events"]) == 2
 
 
+def test_source_digests_are_read_inside_each_quiescent_sqlite_gate(monkeypatch):
+    index = Path("/synthetic/index.sqlite")
+    devices = Path("/synthetic/devices.db")
+    static = Path("/synthetic/static.sqlite")
+    gate_paths = []
+    active_gate = None
+
+    class Result:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def fetchall(self):
+            return self.rows
+
+        def __iter__(self):
+            return iter(self.rows)
+
+    class Database:
+        def __init__(self, path):
+            self.path = path
+
+        def execute(self, sql):
+            if self.path == index and "sqlite_schema" in sql:
+                return Result([(name,) for name in importer._SOURCE_TABLES])
+            if self.path == index and "quick_ping_runs" in sql:
+                return Result([
+                    (
+                        "hzdt-09", "run-1",
+                        '[{"target_ip":"198.51.100.10","mr_id":"legacy-device"}]',
+                        "2026-12-17T18:39:21.827+08:00",
+                        "2026-12-17T18:40:00.000+08:00",
+                        "INTERRUPTED",
+                    ),
+                ])
+            if self.path == index and "quick_ping_stats" in sql:
+                return Result([
+                    (
+                        "hzdt-09", "run-1", "198.51.100.10", 12, 12, 10, 2, 141.5, 10.0,
+                        20.0, "2026-12-17T18:39:59.000+08:00",
+                    ),
+                ])
+            if self.path == index:
+                return Result([])
+            if self.path == devices and "sqlite_schema" in sql:
+                return Result([("devices",)])
+            if self.path == devices and "table_info" in sql:
+                return Result([(0, "id"), (1, "device_uuid")])
+            if self.path == devices:
+                return Result([(67, "legacy-device")])
+            if "site_meta" in sql:
+                return Result([(741,)])
+            if "management_addresses" in sql:
+                return Result([(96, 741, "PRIMARY", "198.51.100.10")])
+            return Result([(741,)])
+
+    def read_under_gate(path, reader):
+        nonlocal active_gate
+        gate_paths.append(path)
+        previous_gate, active_gate = active_gate, path
+        try:
+            return reader(Database(path))
+        finally:
+            active_gate = previous_gate
+
+    def digest_under_gate(path):
+        assert active_gate == path
+        return {index: "a" * 64, devices: "b" * 64}[path]
+
+    monkeypatch.setattr(importer, "read_quiescent_sqlite", read_under_gate)
+    monkeypatch.setattr(importer, "_sha256", digest_under_gate)
+
+    result = importer._read_source(index, devices, static, 741)
+    index_hash, devices_hash, facts, _totals, _events, _snapshot = result
+
+    assert gate_paths == [index, devices, static]
+    assert (index_hash, devices_hash) == ("a" * 64, "b" * 64)
+    assert len(facts) == 1
+
+
+def test_source_digest_failure_stays_within_the_quiescent_gate(monkeypatch):
+    index = Path("/synthetic/index.sqlite")
+    gate_paths = []
+
+    class Database:
+        def execute(self, _sql):
+            pytest.fail("source content must not be read after digest failure")
+
+    def read_under_gate(path, reader):
+        gate_paths.append(path)
+        return reader(Database())
+
+    def fail_digest(path):
+        assert gate_paths[-1] == path
+        raise OSError("synthetic source digest failure")
+
+    monkeypatch.setattr(importer, "read_quiescent_sqlite", read_under_gate)
+    monkeypatch.setattr(importer, "_sha256", fail_digest)
+
+    with pytest.raises(OSError, match="synthetic source digest failure"):
+        importer._read_source(
+            index, Path("/synthetic/devices.db"), Path("/synthetic/static.sqlite"), 741,
+        )
+    assert gate_paths == [index]
+
+
 def test_history_identifies_every_capped_result_section_as_incomplete():
     facts = tuple(
         replace(_fact(), source_run_id=f"run-{index}", source_device_id=1000 + index,
