@@ -121,6 +121,67 @@ def test_import_rechecks_exact_address_proof_at_commit_without_rebinding_history
     assert (history.device_id, history.address_id, history.role, replay) == (device, address_id, "PRIMARY", payload)
 
 
+@pytest.mark.parametrize("history_change", ["empty", "completion", "malformed", "unknown"])
+def test_import_address_correction_checks_formal_quick_ping_evidence(admitted, history_change):
+    site = admitted.site
+    owner = admitted.owner
+    with closing(site._open("history", writable=True)) as db, db:
+        db.execute(foundation._QUICK_PING_COMPLETION_EVIDENCE_DDL)
+    with closing(site._open("static")) as db:
+        address_id, = db.execute(
+            "SELECT address_id FROM management_addresses WHERE device_id=? AND role='PRIMARY'", (admitted.device,),
+        ).fetchone()
+
+    payload = {
+        "text": "名称\t类型\t主地址\t备用地址\nbefore\tswitch\t192.0.2.2\t\n",
+        "destination": {"org_id": str(admitted.line), "name": "line", "kind": "line", "parent_org_id": None},
+        "match_strategy": "DEVICE_NAME",
+        "write_mode": "UPDATE_ONLY",
+    }
+    prefix = "/api/v2/integer/catalog/devices/batch-create"
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    headers = {"x-netconsole-session": "a" * 32}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        preview = client.post(prefix + "/preview", params=scope, headers=headers, json=payload)
+        assert preview.status_code == 200 and not preview.json()["errors"], preview.text
+        preview_digest = preview.json()["preview_digest"]
+        assert preview_digest is not None
+
+        with closing(site._open("history", writable=True)) as db, db:
+            if history_change == "completion":
+                db.execute(
+                    "INSERT INTO quick_ping_completion_evidence VALUES (1, 1, ?, ?, ?, ?)",
+                    ("a" * 32, "b" * 64, "c" * 64, b"fixture proof"),
+                )
+            elif history_change == "malformed":
+                db.execute("DROP TABLE quick_ping_completion_evidence")
+                db.execute("CREATE TABLE quick_ping_completion_evidence (unexpected TEXT)")
+            elif history_change == "unknown":
+                db.execute("CREATE TABLE unknown_evidence (id INTEGER)")
+
+        stores_before = {file: file.read_bytes() for file in site.directory.glob("*.sqlite3")}
+        result = client.post(prefix, params=scope, headers=headers, json=payload | {"preview_digest": preview_digest})
+        if history_change == "empty":
+            assert result.status_code == 200, result.text
+            assert result.json()["rows"][0]["device_id"] == admitted.device
+            assert result.json()["rows"][0]["primary_address"] == "192.0.2.2"
+            del stores_before[site.directory / "static.sqlite3"]
+            expected_address = "192.0.2.2"
+        else:
+            assert result.status_code == 409, result.text
+            assert "no collection evidence" in result.json()["detail"]["details"]["errors"][0]["message"]
+            expected_address = "192.0.2.1"
+
+    assert {file: file.read_bytes() for file in stores_before} == stores_before
+    with closing(site._open("static")) as db:
+        assert db.execute(
+            "SELECT address_id, address FROM management_addresses WHERE device_id=? AND role='PRIMARY'", (admitted.device,),
+        ).fetchall() == [(address_id, expected_address)]
+
+
 def test_name_matched_import_rejects_preview_after_prior_address_changes(admitted):
     site = admitted.site
     destination = (admitted.line, "line", "line", None)
