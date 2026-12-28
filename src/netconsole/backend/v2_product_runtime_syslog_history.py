@@ -397,7 +397,8 @@ def _recover_closed_syslog_run(runtime, run_id, budget):
 
 
 def read_enrolled_syslog_page(runtime, *, device_id=None, address_id=None, source_ip=None, mapping_state=None, received_from_ns, received_before_ns,
-                              after=None, limit=32, include_origins=False, include_radio_events=False, run_id=None, session_id=None, transport="", keyword=""):
+                              after=None, limit=32, include_origins=False, include_radio_events=False, include_original_payloads=False,
+                              run_id=None, session_id=None, transport="", keyword=""):
     """Bounded page with evidence for each selected segment's original source."""
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
     if type(runtime) is not ProductRuntimeAdmission:
@@ -406,6 +407,7 @@ def read_enrolled_syslog_page(runtime, *, device_id=None, address_id=None, sourc
         return read_held_enrolled_syslog_page(runtime,site,root,device_id=device_id,address_id=address_id,
             source_ip=source_ip,mapping_state=mapping_state,received_from_ns=received_from_ns,received_before_ns=received_before_ns,
             after=after,limit=limit,include_origins=include_origins,include_radio_events=include_radio_events,
+            include_original_payloads=include_original_payloads,
             run_id=run_id,session_id=session_id,transport=transport,keyword=keyword)
 
 

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue'
 import { getIntegerHistoryIndex, type HistoryCursor, type HistoryIndexItem, type HistoryKind, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
-import { getCopySyslogHistory, getEnrolledSyslogHistory, type CopySyslogCursor, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
+import { getCopySyslogHistory, getEnrolledSyslogHistory, readEnrolledSyslogRaw, type CopySyslogCursor, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
 import { readApConnectionEvents, readApConnectionRaw, type ApConnectionCursor, type ApConnectionEvent } from '../../api/v2ApConnectionEvidence'
 import { observationPageMarkers, historyObservationKey, syslogObservationKey } from './nativeHistoryPageNavigation'
 import HistoryV2TimeNavigator from '../charts/HistoryV2TimeNavigator.vue'
@@ -14,7 +14,7 @@ type Kind = HistoryKind | 'SYSLOG'
 type Cursor = HistoryCursor | CopySyslogCursor
 type Target = Omit<HistorySelection, 'kind'>
 type Lane = { rows: HistoryIndexItem[]; logs: MappedSyslogFact[]; next: Cursor | null; loading: boolean; error: boolean; cancelled: boolean; loaded: boolean; page: number; cursors: (Cursor | undefined)[] }
-type ApRawResult = { row: ApConnectionEvent } & ({ status: 'loaded'; text: string; bytes: number } | { status: 'failed' })
+type RawResult = { key: string } & ({ status: 'loaded'; text: string; bytes: number } | { status: 'failed' })
 const props = defineProps<{ target: Target; copied: boolean; mrEligible?: boolean; acEligible?: boolean; detailLoading?: boolean }>()
 const emit = defineEmits<{ detail: [row: HistoryIndexItem, selection: HistorySelection]; clearDetail: [] }>()
 const kinds: Kind[] = ['QUICK_PING', 'HEARTBEAT', 'SYSLOG']
@@ -23,8 +23,8 @@ const empty = (): Lane => ({ rows: [], logs: [], next: null, loading: false, err
 const lanes = reactive<Record<Kind, Lane>>({ QUICK_PING: empty(), HEARTBEAT: empty(), SYSLOG: empty() })
 const controllers = new Map<Kind, AbortController>()
 const apController = shallowRef<AbortController | null>(null)
-const apRawController = shallowRef<AbortController | null>(null)
-const apRaw = shallowRef<ApRawResult | null>(null)
+const rawController = shallowRef<AbortController | null>(null)
+const rawResult = shallowRef<RawResult | null>(null)
 const apRows = ref<ApConnectionEvent[]>([])
 const apNext = ref<ApConnectionCursor | null>(null)
 const apCursors = ref<(ApConnectionCursor | undefined)[]>([undefined])
@@ -38,6 +38,7 @@ const mrLane=ref<InstanceType<typeof GroundNativeMrHistory>>()
 const peerLane=ref<InstanceType<typeof GroundNativeMrHistory>>()
 const peerMarkers=ref<HistoryV2Event[]>([])
 const peerOpen=ref(false)
+const syslogMarkerKey = (row: MappedSyslogFact) => 'SYSLOG:' + syslogObservationKey(row)
 const apMarkerKey = (row: ApConnectionEvent) => `AP_CONNECTION:${row.raw_session_id}:${row.raw_stream_id}:${row.sequence}`
 const apMarkers = computed(() => apRows.value.map(row => ({event_id:apMarkerKey(row),
   timestamp:new Date(Number(BigInt(row.received_ns)/1_000_000n)).toISOString(),event_type:row.event_kind ?? row.reported_event_type,
@@ -52,27 +53,39 @@ function selectEvent(key: string) {
     emit('clearDetail')
   }
 }
-function clearApRaw() {
-  apRawController.value?.abort()
-  apRawController.value = null
-  apRaw.value = null
+function clearRaw() {
+  rawController.value?.abort()
+  rawController.value = null
+  rawResult.value = null
 }
-async function readApRaw(row: ApConnectionEvent) {
-  if (apLoading.value || apRawController.value || !apRows.value.includes(row)) return
-  selectEvent(apMarkerKey(row))
-  clearApRaw()
+async function readRaw(key: string, read: (signal: AbortSignal) => Promise<Uint8Array>) {
+  if (rawController.value) return
+  selectEvent(key)
+  clearRaw()
   const controller = new AbortController()
-  const after = apCursors.value[apPage.value]
-  apRawController.value = controller
+  rawController.value = controller
   try {
-    const bytes = await readApConnectionRaw({ ...props.target }, row, { after, signal: controller.signal })
-    if (apRawController.value !== controller || controller.signal.aborted) return
-    apRaw.value = { row, status: 'loaded', bytes: bytes.length, text: new TextDecoder().decode(bytes) }
+    const bytes = await read(controller.signal)
+    if (rawController.value !== controller || controller.signal.aborted) return
+    rawResult.value = { key, status: 'loaded', bytes: bytes.length, text: new TextDecoder().decode(bytes) }
   } catch {
-    if (apRawController.value === controller && !controller.signal.aborted) apRaw.value = { row, status: 'failed' }
+    if (rawController.value === controller && !controller.signal.aborted) rawResult.value = { key, status: 'failed' }
   } finally {
-    if (apRawController.value === controller) apRawController.value = null
+    if (rawController.value === controller) rawController.value = null
   }
+}
+function readApRaw(row: ApConnectionEvent) {
+  if (apLoading.value || !apRows.value.includes(row)) return
+  const after = apCursors.value[apPage.value]
+  return readRaw(apMarkerKey(row), signal => readApConnectionRaw({ ...props.target }, row, { after, signal }))
+}
+function readSyslogRaw(row: MappedSyslogFact) {
+  const lane = lanes.SYSLOG
+  if (props.copied || lane.loading || !row.raw_evidence || !lane.logs.includes(row)) return
+  const after = lane.cursors[lane.page]
+  if (after && !('received_ns' in after)) return
+  const { role: _role, ...scope } = props.target
+  return readRaw(syslogMarkerKey(row), signal => readEnrolledSyslogRaw({ ...scope, kind: 'SYSLOG' }, row, { after, limit: 32, signal }))
 }
 function showProbe(kind: HistoryKind, row: HistoryIndexItem) {
   const lane = lanes[kind]
@@ -82,7 +95,7 @@ function showProbe(kind: HistoryKind, row: HistoryIndexItem) {
 }
 function stop() {
   emit('clearDetail')
-  clearApRaw()
+  clearRaw()
   mrLane.value?.stop(); peerLane.value?.stop()
   apController.value?.abort(); apController.value=null; apLoading.value=false
   for (const [kind, controller] of controllers) {
@@ -97,7 +110,7 @@ function clear() {
   focused.value = null
 }
 async function loadAp(page=0, after?:ApConnectionCursor) {
-  clearApRaw()
+  if (focused.value?.startsWith('AP_CONNECTION:')) clearRaw()
   apController.value?.abort()
   const controller=new AbortController(); apController.value=controller; apLoading.value=true; apError.value=false
   try {
@@ -139,9 +152,9 @@ async function load(kind: Kind, page = 0, after?: Cursor) {
 }
 function start() { clear(); mrLane.value?.restart(); for (const kind of kinds) void load(kind); if((props.mrEligible||props.acEligible)&&!props.copied)void loadAp() }
 watch(() => [props.target.siteId, props.target.launchId, props.target.deviceId, props.target.addressId, props.target.role, props.target.from, props.target.before, props.copied], start, { immediate: true, flush: 'sync' })
-watch(focused, clearApRaw, { flush: 'sync' })
+watch(focused, clearRaw, { flush: 'sync' })
 onBeforeUnmount(stop)
-const loading = computed(() => kinds.some(kind => lanes[kind].loading) || apLoading.value || !!apRawController.value || !!mrLane.value?.loading || !!peerLane.value?.loading || props.detailLoading)
+const loading = computed(() => kinds.some(kind => lanes[kind].loading) || apLoading.value || !!rawController.value || !!mrLane.value?.loading || !!peerLane.value?.loading || props.detailLoading)
 const time = (stamp: string) => formatBusinessDateTime(stamp) + '.' + String(new Date(stamp).getUTCMilliseconds()).padStart(3,'0')
 function apTime(ns:string) { const received=BigInt(ns); return time(new Date(Number(received/1_000_000n)).toISOString())+String(received%1_000_000n).padStart(6,'0') }
 function logTime(ns: string) { const n=BigInt(ns); return time(new Date(Number(n/1_000_000n)).toISOString()) + String(n%1_000_000n).padStart(6,'0') }
@@ -163,12 +176,12 @@ function logTime(ns: string) { const n=BigInt(ns); return time(new Date(Number(n
         <li v-for="row in apRows" :key="apMarkerKey(row)" :class="{focused:focused===apMarkerKey(row)}">
           {{apTime(row.received_ns)}} · {{row.event_kind ?? row.reported_event_type}} · {{row.ap_name ?? row.peer_mac ?? row.source_ip}} · {{row.evidence_state}}
           <span>Raw {{row.raw_session_id}} / {{row.raw_stream_id}} / {{row.sequence}}</span>
-          <el-button link :disabled="apLoading || !!apRawController" data-testid="combined-ap-raw-read" @click="readApRaw(row)">读取原始报文</el-button>
-          <span v-if="apRawController && focused === apMarkerKey(row)" role="status">正在核证原始报文</span>
-          <template v-if="apRaw?.row === row">
-            <template v-if="apRaw.status === 'loaded'">
-              <span data-testid="combined-ap-raw-bytes">已核证 {{apRaw.bytes}} 字节 · UTF-8 预览</span>
-              <pre class="ap-raw-preview" data-testid="combined-ap-raw-preview">{{apRaw.text}}</pre>
+          <el-button link :disabled="apLoading || !!rawController" data-testid="combined-ap-raw-read" @click="readApRaw(row)">读取原始报文</el-button>
+          <span v-if="rawController && focused === apMarkerKey(row)" role="status">正在核证原始报文</span>
+          <template v-if="rawResult?.key === apMarkerKey(row)">
+            <template v-if="rawResult.status === 'loaded'">
+              <span data-testid="combined-ap-raw-bytes">已核证 {{rawResult.bytes}} 字节 · UTF-8 预览</span>
+              <pre class="raw-preview" data-testid="combined-ap-raw-preview">{{rawResult.text}}</pre>
             </template>
             <span v-else role="alert" data-testid="combined-ap-raw-error">未能核证所选 AP 原始报文。</span>
           </template>
@@ -194,10 +207,19 @@ function logTime(ns: string) { const n=BigInt(ns); return time(new Date(Number(n
         </li>
       </ul>
       <ul v-else>
-        <li v-for="row in lanes.SYSLOG.logs" :key="syslogObservationKey(row)" :class="{focused:focused==='SYSLOG:'+syslogObservationKey(row)}">
+        <li v-for="row in lanes.SYSLOG.logs" :key="syslogMarkerKey(row)" :class="{focused: focused === syslogMarkerKey(row)}">
           {{logTime(row.received_ns)}} · {{row.source_ip}} · {{row.transport}} · {{row.origin==='MACHINE_RETURN'?'其他电脑回传':row.origin==='NATIVE_CAPTURE'?'本机采集':'来源性质未标记'}} · {{row.message ?? '未解析'}}
           <V2SyslogRadioEventCell :event="row.radio_event" />
           <span v-if="row.reported_time_text">设备钟原文：{{row.reported_time_text}}</span>
+          <el-button v-if="!copied && row.raw_evidence" link :disabled="lanes.SYSLOG.loading || !!rawController" data-testid="combined-syslog-raw-read" @click="readSyslogRaw(row)">读取原始报文</el-button>
+          <span v-if="rawController && focused === syslogMarkerKey(row)" role="status">正在核证原始报文</span>
+          <template v-if="rawResult?.key === syslogMarkerKey(row)">
+            <template v-if="rawResult.status === 'loaded'">
+              <span>已核证 {{rawResult.bytes}} 字节 · UTF-8 预览</span>
+              <pre class="raw-preview" data-testid="combined-syslog-raw-preview">{{rawResult.text}}</pre>
+            </template>
+            <span v-else role="alert" data-testid="combined-syslog-raw-error">未能核证所选 Syslog 原始报文。</span>
+          </template>
         </li>
       </ul>
       <el-button :disabled="lanes[kind].loading || lanes[kind].page===0" @click="load(kind,lanes[kind].page-1,lanes[kind].cursors[lanes[kind].page-1])">上一页</el-button>
@@ -207,6 +229,6 @@ function logTime(ns: string) { const n=BigInt(ns); return time(new Date(Number(n
   </section>
 </template>
 <style scoped>
-.ap-raw-preview { white-space: pre-wrap; overflow-wrap: anywhere; }
+.raw-preview { white-space: pre-wrap; overflow-wrap: anywhere; }
 .combined,.lane{border:1px solid var(--el-border-color-light);padding:12px;border-radius:8px}.combined{display:grid;gap:12px}.lane ul{max-height:270px;overflow:auto;margin:0 0 8px;padding-left:20px;overflow-wrap:anywhere}.lane li{padding:4px}.focused{background:var(--el-color-primary-light-9)}.combined p{margin:0;font-size:13px;color:var(--el-text-color-secondary)}
 </style>
