@@ -62,10 +62,10 @@ def test_native_blank_template_is_readonly_scoped_and_empty_import_creates_nothi
         assert [row["name"] for row in created.json()["rows"]] == ["0007"]
 
 
-def workbook_bytes_for_device_import(*, multiple=False, invalid_row=False, formatted_tail=False):
+def workbook_bytes_for_device_import(*, multiple=False, invalid_row=False, formatted_tail=False, kind="switch"):
     workbook = Workbook()
     workbook.active.append(("名称", "类型", "主地址", "备用地址"))
-    workbook.active.append(("Excel Switch", "switch", "192.0.2.44", None))
+    workbook.active.append(("Excel Switch", kind, "192.0.2.44", None))
     if formatted_tail:
         workbook.active["A200"].fill = PatternFill(fill_type="solid", fgColor="FFFF00")
     if multiple:
@@ -505,3 +505,89 @@ def test_device_import_readback_rejects_organization_mismatch(admitted):
     wrong_scope_rows = [{**rows[0], "org_id": admitted.line + 1}]
     with pytest.raises(BatchScopeChanged, match="device import readback mismatch"):
         readback_device_import(admitted.site, destination, wrong_scope_rows)
+
+
+def test_v1_work_scope_reason_prefers_current_column_and_supports_keep_and_clear():
+    from netconsole.repositories.v2_persistent_device_import import _engineering_values
+
+    existing = {"project_phase": "phase_1", "debugging_status": "unspecified",
+                "work_scope_status": "included", "work_scope_reason": "原有说明"}
+    kept = _engineering_values({"当前工作状态说明": "", "投运状态说明": ""}, existing)
+    preferred = _engineering_values({"当前工作状态说明": "当前说明", "投运状态说明": "旧说明"}, existing)
+    fallback = _engineering_values({"当前工作状态说明": "", "投运状态说明": "旧说明"}, existing)
+    cleared = _engineering_values({"当前工作状态说明": "__CLEAR__", "投运状态说明": "旧说明"}, existing)
+
+    assert kept["work_scope_reason"] == "原有说明"
+    assert preferred["work_scope_reason"] == "当前说明"
+    assert fallback["work_scope_reason"] == "旧说明"
+    assert cleared["work_scope_reason"] is None
+
+
+def test_native_device_import_persists_and_reads_back_work_scope_reason(admitted):
+    from netconsole.repositories.v2_integer_foundation import _DEVICE_ENGINEERING_DDL
+    from netconsole.repositories.v2_persistent_device_import import (
+        create_device_import, parse_import_scope, preview_device_import, readback_device_import,
+    )
+
+    with closing(admitted.site._open("static", writable=True)) as db, db:
+        db.execute(_DEVICE_ENGINEERING_DDL)
+    header = ["名称", "类型", "主地址", "备用地址", "设备ID", "原主用地址", "建设阶段",
+              "当前工作状态", "投运状态", "当前工作状态说明", "投运状态说明"]
+    row = ["reason switch", "switch", "192.0.2.111", "", "", "", "", "", "", "当前工作说明", "旧说明"]
+    text = "\t".join(header) + chr(10) + "\t".join(row) + chr(10)
+    destination_payload = {"org_id": str(admitted.line), "name": "line", "kind": "line", "parent_org_id": None}
+    destination = parse_import_scope({"text": text, "destination": destination_payload})[1]
+    preview = preview_device_import(admitted.site, text, destination)
+    assert preview["errors"] == []
+    rows = create_device_import(admitted.site, text, destination, preview["preview_digest"])
+
+    assert rows[0]["engineering_attributes"]["work_scope_reason"] == "当前工作说明"
+    assert readback_device_import(admitted.site, destination, rows)[0]["engineering_attributes"]["work_scope_reason"] == "当前工作说明"
+
+
+@pytest.mark.parametrize("source_format", ["xlsx", "csv"])
+def test_ordinary_import_rejects_fit_ap_for_workbook_and_v1_csv(admitted, source_format):
+    import csv
+    from io import StringIO
+
+    from netconsole.services import v2_v1_device_csv_adapter as v1_adapter
+
+    owner = admitted.owner
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    prefix = "/api/v2/integer/catalog/devices/batch-create"
+    destination = {"org_id": str(admitted.line), "name": "line", "kind": "line", "parent_org_id": None}
+    if source_format == "xlsx":
+        filename = "fit-ap.xlsx"
+        content = workbook_bytes_for_device_import(kind="fit_ap")
+        upload_headers = headers | {"content-type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}
+    else:
+        filename = "fit-ap.csv"
+        output = StringIO(newline="")
+        writer = csv.writer(output)
+        writer.writerow((v1_adapter._NAME, v1_adapter._PRIMARY, v1_adapter._BACKUP, v1_adapter._KIND))
+        writer.writerow(("Imported FIT-AP", "192.0.2.81", "", "FIT-AP"))
+        content = output.getvalue().encode("utf-8")
+        upload_headers = headers | {"content-type": "text/csv"}
+
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        uploaded = client.post(prefix + "/workbook", params=scope | {"filename": filename},
+                               headers=upload_headers, content=content)
+        assert uploaded.status_code == 200, uploaded.text
+        preview = client.post(prefix + "/preview", params=scope, headers=headers,
+                              json={"text": uploaded.json()["text"], "destination": destination})
+        assert preview.status_code == 200, preview.text
+        result = preview.json()
+        assert result["preview_digest"] is None
+        assert result["errors"] and "FIT-AP" in result["errors"][0]["message"]
+        rejected = client.post(prefix, params=scope, headers=headers, json={
+            "text": uploaded.json()["text"], "destination": destination, "preview_digest": "0" * 64,
+        })
+        assert rejected.status_code == 409
+        assert rejected.json()["detail"]["details"]["errors"] == result["errors"]
+        inventory = client.get("/api/v2/integer/catalog/devices", params={"site_id": "8", "inventory": "true"}, headers=headers)
+        assert inventory.status_code == 200
+        assert all(row["kind"] != "fit_ap" for row in inventory.json()["items"])

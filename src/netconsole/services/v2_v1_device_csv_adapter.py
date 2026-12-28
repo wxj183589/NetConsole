@@ -12,11 +12,11 @@ _BACKUP = "备用地址"
 _KIND = "设备类型"
 _OUTPUT_HEADERS = (
     "名称", "类型", "主地址", "备用地址", "设备ID", "原主用地址",
-    "建设阶段", "当前工作状态", "投运状态",
+    "建设阶段", "当前工作状态", "投运状态", "当前工作状态说明", "投运状态说明",
 )
 _SUPPORTED = {
     _NAME, _PRIMARY, _BACKUP, _KIND, "设备ID", "原主用地址",
-    "建设阶段", "当前工作状态", "投运状态",
+    "建设阶段", "当前工作状态", "投运状态", "当前工作状态说明", "投运状态说明",
 }
 _V1_KIND = {
     "SW": "switch",
@@ -76,7 +76,7 @@ def read_v1_device_csv(filename: str, content: bytes) -> tuple[list[str], str, N
             writer.writerow((
                 value(_NAME), kind, value(_PRIMARY), value(_BACKUP),
                 value("设备ID"), value("原主用地址"), value("建设阶段"),
-                value("当前工作状态"), value("投运状态"),
+                value("当前工作状态"), value("投运状态"), value("当前工作状态说明"), value("投运状态说明"),
             ))
         normalized = output.getvalue()
         if count == 0:
