@@ -3135,6 +3135,9 @@ def open_v2_persistent_catalog(
             mr_mesh_closed = mr_mesh_closed and (runtime_mr is None or drain_confirmed(lambda: runtime_mr.shutdown_drained)) and (runtime_mr_switch is None or drain_confirmed(lambda: runtime_mr_switch.shutdown_drained)) and (runtime_mr_channel_busy is None or drain_confirmed(lambda: runtime_mr_channel_busy.shutdown_drained))
             ac_mesh_closed = ac_mesh_closed and (runtime_ac is None or drain_confirmed(lambda: runtime_ac.shutdown_drained))
             config_closed = runtime_config_snapshot is None or drain_confirmed(lambda: runtime_config_snapshot.shutdown_drained)
+            diagnostic_closed = runtime_device_diagnostic is None or drain_confirmed(
+                lambda: runtime_device_diagnostic.shutdown_drained,
+            )
             save_owner = runtime_finite.get("CONFIG_SAVE_FORCE")
             config_save_closed = save_owner is None or drain_confirmed(lambda: save_owner.shutdown_drained)
             drain_observations.update(
@@ -3148,6 +3151,7 @@ def open_v2_persistent_catalog(
                 mr_mesh_link="DRAINED" if mr_mesh_closed else "UNCONFIRMED",
                 ac_mesh_link="DRAINED" if ac_mesh_closed else "UNCONFIRMED",
                 config_snapshot="DRAINED" if config_closed else "UNCONFIRMED",
+                device_diagnostic="DRAINED" if diagnostic_closed else "UNCONFIRMED",
             )
             if not ping_closed:
                 shutdown_error = "Quick Ping owner exit remains unconfirmed"
@@ -3169,6 +3173,8 @@ def open_v2_persistent_catalog(
                 shutdown_error = "AC Mesh-Link owner drain remains unconfirmed"
             elif not config_closed:
                 shutdown_error = "configuration owner drain remains unconfirmed"
+            elif not diagnostic_closed:
+                shutdown_error = "device diagnostic owner drain remains unconfirmed"
             elif not config_save_closed:
                 shutdown_error = "configuration save owner drain remains unconfirmed"
             if signal_failures:
@@ -3192,7 +3198,12 @@ def open_v2_persistent_catalog(
             if runtime_admission is not None and not runtime_admission.collector_guard_drained:
                 shutdown_error = "native runtime collector guard release remains unconfirmed"
                 return "pending"
-            if not config_closed or not config_save_closed or not ac_mesh_closed or not mr_mesh_closed or not ping_closed or not (syslog_closed or syslog_released) or not heartbeat_closed or not optical_closed or not switch_closed or not switch_port_closed or not ac_resource_closed:
+            if (
+                not config_closed or not diagnostic_closed or not config_save_closed
+                or not ac_mesh_closed or not mr_mesh_closed or not ping_closed or not (syslog_closed or syslog_released)
+                or not heartbeat_closed or not optical_closed or not switch_closed or not switch_port_closed
+                or not ac_resource_closed
+            ):
                 return "pending"
             unattended_cycles.confirm_local_stop()
             ground_syslog_terminal_recovery = retryable_ground_syslog
@@ -3219,6 +3230,7 @@ def open_v2_persistent_catalog(
             "mr_mesh_link": mr_mesh_owner is not None or runtime_mr is not None or runtime_mr_switch is not None or runtime_mr_channel_busy is not None,
             "ac_mesh_link": ac_mesh_owner is not None or runtime_ac is not None,
             "config_snapshot": runtime_config_snapshot is not None,
+            "device_diagnostic": runtime_device_diagnostic is not None,
         }
 
         def finite_owner_state(owner, operation: str, device_id: int) -> str:
