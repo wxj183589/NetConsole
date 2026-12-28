@@ -2,7 +2,7 @@
 
 ## 使用范围
 
-本清单对应的 nc-v2 检查点为 c4da08c7eb654de016aaf8c6ff227381a35eabb8；GitHub 远端已独立回读到相同 SHA，本地与远端同步。V1 参考为冻结 github/main@3c4c23fd2681a2058f00d69318fce51364ea2234；Workspace 内没有发现独立 V1 checkout。源码版本文件标记 v1.5.30，但稳定发布版和现场部署版未核实。本资料绝对路径为 D:/study/NetConsole-Workspace/NetConsole/docs/development/V2-Takeover-Gaps.md。它依据源码、测试文件与范围受限的数据根一级元数据观察记录产品缺口及未验收边界；已记录的候选基线 11-file suite 为 393 passed / 11 failed，11 项失败在固定干净 aa9 基线的相同节点复现；F087 focused 为 167 passed / 1 skipped，Renderer 4 files 为 10 passed，vue-tsc PASS。上述结果不能替代现场、Windows 或真实设备验收。
+本清单对应的 nc-v2 检查点为 1999bb2cc9f5fb4a80a7e64a5d338f92f4603ca8；GitHub 远端已独立回读到相同 SHA，本地与远端同步。V1 参考为冻结 github/main@3c4c23fd2681a2058f00d69318fce51364ea2234；Workspace 内没有发现独立 V1 checkout。源码版本文件标记 v1.5.30，但稳定发布版和现场部署版未核实。本资料绝对路径为 D:/study/NetConsole-Workspace/NetConsole/docs/development/V2-Takeover-Gaps.md。它依据源码、测试文件与范围受限的数据根一级元数据观察记录产品缺口及未验收边界；已记录的候选基线 11-file suite 为 393 passed / 11 failed，11 项失败在固定干净 aa9 基线的相同节点复现；F087 focused 为 167 passed / 1 skipped，Renderer 4 files 为 10 passed，vue-tsc PASS。上述结果不能替代现场、Windows 或真实设备验收。
 
 ## P0 缺口
 
