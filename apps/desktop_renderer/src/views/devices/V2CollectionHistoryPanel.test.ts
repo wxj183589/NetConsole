@@ -469,6 +469,48 @@ it('disables formal Raw replay when History has no committed receipt digest', as
   wrapper.unmount()
 })
 
+it.each(['SWITCH_LLDP', 'SWITCH_PORT_INVENTORY'] as const)('keeps %s Facts and Raw on the same task during late reads', async operation => {
+  const items = ['12','14'].map((task_id, index) => ({
+    task_id, session_id: String(Number(task_id) + 1), site_id: props.siteId, operation,
+    source_id: '2', generation_id: '3', device_id: props.deviceId, address_id: props.addressId,
+    role: 'PRIMARY', observed_at_ns: String(101 + index), outcome: 'OBSERVED', fact_count: 0,
+    raw_receipt_sha256: (index ? 'b' : 'a').repeat(64),
+  }))
+  mocks.getV2CollectionHistory.mockResolvedValueOnce({
+    site_id: props.siteId, launch_id: props.launchId, operation, device_id: props.deviceId, address_id: props.addressId,
+    evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items,
+  })
+  const wrapper = mount(Panel, { props: { ...props, operation } })
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+  const raw = wrapper.findAll('button').filter(button => button.text() === '回放 Raw')
+  const facts = wrapper.findAll(operation === 'SWITCH_LLDP' ? '[data-testid="collection-history-switch-lldp"]'
+    : '[data-testid="collection-history-switch-port-facts"]')
+  let finish!: () => void
+  mocks.getV2CollectionHistoryRawEvidence.mockImplementationOnce(() => new Promise(resolve => {
+    finish = () => resolve(new TextEncoder().encode('late task 12'))
+  }))
+  await raw[0]!.trigger('click')
+  exactSwitchHistoryMock.mockResolvedValueOnce({ task_id: '14', captured_address: '192.0.2.14', items: [] })
+  await facts[1]!.trigger('click')
+  expect(mocks.getV2CollectionHistoryRawEvidence.mock.lastCall?.[3].aborted).toBe(true)
+  finish()
+  await flushPromises()
+  expect(wrapper.text()).not.toContain('late task 12')
+  expect(wrapper.text()).toContain('192.0.2.14')
+  mocks.getV2CollectionHistoryRawEvidence.mockResolvedValueOnce(new TextEncoder().encode('same task'))
+  await raw[1]!.trigger('click')
+  await flushPromises()
+  expect(wrapper.text()).toContain('192.0.2.14')
+  expect(wrapper.text()).toContain('same task')
+  mocks.getV2CollectionHistoryRawEvidence.mockResolvedValueOnce(new TextEncoder().encode('new task'))
+  await raw[0]!.trigger('click')
+  await flushPromises()
+  expect(wrapper.text()).not.toContain('192.0.2.14')
+  expect(wrapper.text()).toContain('new task')
+  wrapper.unmount()
+})
+
 it('renders receipt-bound LLDP neighbor Facts from the formal History page', async () => {
   const switchProps={...props,operation:'SWITCH_LLDP' as const}
   const item={task_id:'12',session_id:'13',site_id:props.siteId,operation:'SWITCH_LLDP',source_id:'2',generation_id:'3',device_id:props.deviceId,
