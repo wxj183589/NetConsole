@@ -109,6 +109,41 @@ def test_vehicle_mr_assignment_has_native_authorized_write_and_readback(admitted
         assert revised.json()["vehicle_assignments"][0]["effective_until"]=="2026-12-21T10:00:00.000Z"
         next_period=client.post(path,params=scope,headers=headers,json=payload|{"effective_from":"2026-12-21T12:00:00.000Z"})
         assert next_period.status_code==200,next_period.text
+        next_assignment = next_period.json()["assignment_id"]
+        retired = client.delete(f"/api/v2/integer/catalog/devices/{device}", params={"site_id": "8"}, headers=headers)
+        assert retired.status_code == 200, retired.text
+        ended_at = "2026-12-22T00:00:00.000Z"
+        closed = client.put(f"{path}/{next_assignment}", params=scope, headers=headers,
+                            json={"expected_effective_until": None, "effective_until": ended_at})
+        assert closed.status_code == 200, closed.text
+        assert closed.json()["mr_addresses"] == []
+        assert [row["effective_until"] for row in closed.json()["vehicle_assignments"]] == [
+            "2026-12-21T10:00:00.000Z", ended_at,
+        ]
+
+        stale = client.post(path, params=scope, headers=headers, json=payload | {"effective_from": ended_at})
+        assert stale.status_code == 409, stale.text
+        assert "retired" in stale.json()["detail"]
+        readback = client.get("/api/v2/integer/catalog/rail-base-data", params=scope, headers=headers)
+        assert readback.status_code == 200, readback.text
+        assert readback.json()["vehicle_assignments"] == closed.json()["vehicle_assignments"]
+
+        replacement = client.post("/api/v2/integer/catalog/devices", params={"site_id": "8"}, headers=headers,
+                                  json={"name": "Replacement MR", "kind": "mr", "org_id": None,
+                                        "primary_address": "192.0.2.77", "backup_address": None})
+        assert replacement.status_code == 200, replacement.text
+        refreshed = client.get("/api/v2/integer/catalog/rail-base-data", params=scope, headers=headers)
+        assert refreshed.status_code == 200, refreshed.text
+        target, = refreshed.json()["mr_addresses"]
+        assert target["device_id"] != device and target["address_id"] != address
+        assert target["address"] == "192.0.2.77"
+        reassigned = client.post(path, params=scope, headers=headers, json=payload | {
+            "device_id": str(target["device_id"]), "address_id": str(target["address_id"]), "effective_from": ended_at,
+        })
+        assert reassigned.status_code == 200, reassigned.text
+        *old_assignments, new_assignment = reassigned.json()["vehicle_assignments"]
+        assert old_assignments == closed.json()["vehicle_assignments"]
+        assert (new_assignment["device_id"], new_assignment["address_id"]) == (target["device_id"], target["address_id"])
 
 
 def test_vehicle_can_switch_between_same_named_homes_by_integer_identity(admitted):  # noqa: F811
