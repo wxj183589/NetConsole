@@ -102,13 +102,73 @@ it('queries the formal History index and replays the linked Raw evidence', async
   mocks.downloadBackendResource.mockResolvedValueOnce({status:'saved'})
   await wrapper.findAll('button').find(button => button.text() === '保存 Raw')!.trigger('click')
   await flushPromises()
+  expect(mocks.getV2CollectionTaskStatus).toHaveBeenCalledTimes(2)
   expect(mocks.downloadBackendResource).toHaveBeenLastCalledWith({
-    apiPath:'/api/v2/integer/collection-history/12/raw',
-    query:{site_id:props.siteId,requested_launch_id:props.launchId},
+    apiPath:'/api/v2/integer/tasks/history/12/raw',
+    query:{site_id:props.siteId,requested_launch_id:props.launchId,session_id:'13',receipt_sha256:'a'.repeat(64)},
     suggestedName:'netconsole-v2-task-12.raw',filters:[{name:'V2 Raw 文件',extensions:['raw']}],
   })
   expect(wrapper.get('[role="status"]').text()).toBe('Raw 已保存。')
   wrapper.unmount()
+})
+
+it.each([{ session_id: '14' }, { state: 'RUNNING' }])('rejects FIT-AP Raw save when the selected task differs (%j)', async overrides => {
+  mocks.getV2CollectionHistory.mockResolvedValue(rawReplayPage())
+  mockOpticalTaskStatus(overrides)
+  const wrapper = mount(Panel, { props: { ...props, addressRole: 'PRIMARY', autoLoad: true } })
+  try {
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === '保存 Raw')!.trigger('click')
+    await flushPromises()
+    expect(mocks.downloadBackendResource).not.toHaveBeenCalled()
+    expect(wrapper.get('[role="alert"]').text()).toContain('任务回读与该条光衰历史不一致')
+    expect(wrapper.findAll('button').find(button => button.text() === '保存 Raw')!.attributes('disabled')).toBeUndefined()
+  } finally { wrapper.unmount() }
+})
+
+it('does not open the FIT-AP Raw save dialog when the selected address role changes during task verification', async () => {
+  const page = rawReplayPage()
+  mocks.getV2CollectionHistory.mockResolvedValue(page)
+  let finishStatus!: (value: Record<string, unknown>) => void
+  mocks.getV2CollectionTaskStatus.mockImplementationOnce(() => new Promise(resolve => { finishStatus = resolve }))
+  const wrapper = mount(Panel, { props: { ...props, addressRole: 'PRIMARY', autoLoad: true } })
+  try {
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === '保存 Raw')!.trigger('click')
+    await flushPromises()
+    await wrapper.setProps({ addressRole: 'BACKUP' })
+    finishStatus({
+      site_id: props.siteId, launch_id: props.launchId, operation: 'FIT_AP_OPTICAL', task_id: '12',
+      session_id: '13', state: 'COMPLETED', outcome: 'OBSERVED', fact_count: 1,
+    })
+    await flushPromises()
+    expect(mocks.getV2CollectionTaskStatus.mock.calls[0]![2]).toMatchObject({ aborted: true })
+    expect(mocks.downloadBackendResource).not.toHaveBeenCalled()
+  } finally { wrapper.unmount() }
+})
+
+it('discards a FIT-AP Raw save completion after switching to the other address role', async () => {
+  const page = rawReplayPage()
+  const backupAddress = '24'
+  const backupPage = rawReplayPage('FIT_AP_OPTICAL', backupAddress)
+  mocks.getV2CollectionHistory.mockResolvedValueOnce(page).mockResolvedValueOnce({ ...backupPage, items: [] })
+  mockOpticalTaskStatus()
+  let finishSave!: (value: { status: 'saved' }) => void
+  mocks.downloadBackendResource.mockImplementationOnce(() => new Promise(resolve => { finishSave = resolve }))
+  const wrapper = mount(Panel, { props: { ...props, addressRole: 'PRIMARY', autoLoad: true } })
+  try {
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === '保存 Raw')!.trigger('click')
+    await flushPromises()
+    await wrapper.setProps({ addressId: backupAddress, addressRole: 'BACKUP' })
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    finishSave({ status: 'saved' })
+    await flushPromises()
+    expect(mocks.downloadBackendResource).toHaveBeenCalledOnce()
+    expect(wrapper.get('[role="status"]').text()).toBe('暂无已索引的历史任务。')
+    expect(wrapper.text()).not.toContain('Raw 已保存。')
+  } finally { wrapper.unmount() }
 })
 
 it.each(['SWITCH_LLDP', 'SWITCH_PORT_INVENTORY'] as const)('replays %s only through receipt-bound Raw evidence', async operation => {
