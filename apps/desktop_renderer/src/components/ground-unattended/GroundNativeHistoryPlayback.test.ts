@@ -9,6 +9,10 @@ import HistoryV2TimeNavigator from '../charts/HistoryV2TimeNavigator.vue'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 
 const binding = { siteId: '19', launchId: 'a'.repeat(32) }
+const readQuickPingRaw = vi.hoisted(() => vi.fn())
+vi.mock('../../api/v2CollectionHistory', async original => ({
+  ...await original<typeof import('../../api/v2CollectionHistory')>(), getV2QuickPingHistoryRawEvidence: readQuickPingRaw,
+}))
 const mocks = vi.hoisted(() => ({ mr: vi.fn(), ap:vi.fn(), locations:vi.fn(),locationDevices:vi.fn(),locationAddresses:vi.fn(),ready: vi.fn(), devices: vi.fn(), detail: vi.fn(), index: vi.fn(), scope: vi.fn(), facts: vi.fn(), heartbeat: vi.fn(), enrolledHeartbeat: vi.fn(), nativeHeartbeatFacts: vi.fn(), syslog: vi.fn(), enrolledSyslog: vi.fn(), unassociated: vi.fn(), enrolledUnassociated: vi.fn(), liveSyslog: vi.fn(), runtime: vi.fn(), status: vi.fn(), clipboard: vi.fn(), download: vi.fn() }))
 vi.mock('../../api/v2IntegerCatalog', async original => ({ ...await original<typeof import('../../api/v2IntegerCatalog')>(),
   getIntegerRuntimeReady: mocks.ready, listIntegerCatalogDevices: mocks.devices, getIntegerCatalogDevice: mocks.detail, getIntegerQuickPingHistory: mocks.facts,
@@ -1141,6 +1145,74 @@ it('queries three independent native history sources over the same selected addr
     expect(mocks.enrolledSyslog).toHaveBeenCalledOnce()
     siteContextState.value='switching'; await flushPromises()
     expect(wrapper.find('[aria-label="多来源历史回放"]').exists()).toBe(false)
+  } finally { wrapper.unmount() }
+})
+
+it.each(['read', 'switch', 'stop', 'copy', 'machine-return', 'different-source', 'missing-receipt'] as const)
+('checks combined history Quick Ping Raw for %s', async (action) => {
+  const receipt = 'c'.repeat(64)
+  const secondReceipt = 'd'.repeat(64)
+  const secondProbe = { ...row, sequence:1, received_at:'2026-12-21T08:00:01.123+08:00', received_utc:'2026-12-21T00:00:01.123Z' }
+  mocks.ready.mockResolvedValue({ ...wire, status:'ready', profile:'persistent-readonly', model:'netconsole-v2-integer', schema_version:1,
+    enrolled_history_read: action !== 'copy', stopped_copy_readonly: action === 'copy',
+  })
+  mocks.index.mockImplementation(async (selection) => selection.kind === 'HEARTBEAT'
+    ? { items:[{ ...row, session_id:null, run_id:10, task_id:null, capture_launch_id:null }], has_more:false, next_cursor:null }
+    : { items:[row, secondProbe], has_more:false, next_cursor:null })
+  mocks.enrolledSyslog.mockResolvedValue({ items: [], has_more: false, next_cursor: null })
+  mocks.syslog.mockResolvedValue({ items: [], has_more: false, next_cursor: null })
+  mocks.facts.mockResolvedValue({ ...wire, model:'netconsole-v2-integer', schema_version:1, task_id:6, session_id:8,
+    source_id:action === 'different-source' ? 14 : 4, generation_id:5, prior_launch_id:row.capture_launch_id, has_more:false, next_cursor:null,
+    evidence:action === 'copy' ? 'MANIFEST_BOUND_COMMITTED_FACTS'
+      : action === 'machine-return' ? 'ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED' : 'ENROLLED_TASKS_RAW_FACTS_RECONCILED',
+    target:{ device_id:17, address_id:13, role:'BACKUP', approved_address:'10.0.0.3' },
+    facts:[
+      { probe_sequence:1, received_at:secondProbe.received_at, outcome:'NO_REPLY', rtt_ms:null, raw_receipt_sha256:secondReceipt },
+      { probe_sequence:0, received_at:row.received_at, outcome:'REPLY', rtt_ms:3, raw_receipt_sha256:action === 'missing-receipt' ? undefined : receipt },
+    ],
+  })
+  const wrapper = open(); await flushPromises()
+  try {
+    const button = (label: string) => wrapper.findAll('button').find(button => button.text() === label)!
+    const showProbe = async (index: number) => {
+      await wrapper.findAll('.lane')[0]!.findAll('button').filter(button => button.text() === '查看采样证据')[index]!.trigger('click')
+      await flushPromises()
+    }
+    const rawButton = '[data-testid="combined-quick-ping-raw-read"]'
+    const preview = '[data-testid="combined-quick-ping-raw-preview"]'
+    wrapper.findAllComponents({ name:'ElSelect' })[1]!.vm.$emit('update:modelValue', '17'); await flushPromises()
+    wrapper.findAllComponents({ name:'ElSelect' })[2]!.vm.$emit('update:modelValue', '13')
+    wrapper.findComponent({ name:'ElDatePicker' }).vm.$emit('update:modelValue', [new Date('2026-12-21T00:00:00Z'), new Date('2026-12-22T00:00:00Z')]); await flushPromises()
+    await button('多来源时间轴').trigger('click'); await flushPromises()
+    await showProbe(0)
+    expect(wrapper.find('[aria-label="快速 Ping 采样明细"]').exists()).toBe(true)
+    expect(readQuickPingRaw).not.toHaveBeenCalled()
+    if (action === 'copy' || action === 'machine-return' || action === 'different-source' || action === 'missing-receipt') {
+      expect(wrapper.find(rawButton).exists()).toBe(false)
+      return
+    }
+
+    let complete!: (bytes: Uint8Array) => void
+    readQuickPingRaw.mockReturnValueOnce(new Promise<Uint8Array>(resolve => { complete = resolve }))
+    await wrapper.get(rawButton).trigger('click'); await flushPromises()
+    expect(readQuickPingRaw).toHaveBeenCalledExactlyOnceWith(binding, {
+      task_id:'6', collection_id:'8', sequence:0, capture_launch_id:row.capture_launch_id, receipt_sha256:receipt,
+    }, expect.any(AbortSignal))
+    const signal = readQuickPingRaw.mock.calls[0]![2]
+    expect(signal.aborted).toBe(false)
+    if (action === 'switch') {
+      await showProbe(1)
+      expect(signal.aborted).toBe(true)
+      readQuickPingRaw.mockResolvedValueOnce(new TextEncoder().encode('verified probe one'))
+      await wrapper.get(rawButton).trigger('click'); await flushPromises()
+      expect(readQuickPingRaw.mock.calls[1]![1]).toMatchObject({ sequence:1, receipt_sha256:secondReceipt })
+    } else if (action === 'stop') {
+      await button('停止多来源查询').trigger('click'); await flushPromises()
+      expect(signal.aborted).toBe(true)
+    }
+    complete(new TextEncoder().encode('verified probe zero')); await flushPromises()
+    if (action === 'stop') expect(wrapper.find(preview).exists()).toBe(false)
+    else expect(wrapper.get(preview).text()).toBe(action === 'switch' ? 'verified probe one' : 'verified probe zero')
   } finally { wrapper.unmount() }
 })
 
