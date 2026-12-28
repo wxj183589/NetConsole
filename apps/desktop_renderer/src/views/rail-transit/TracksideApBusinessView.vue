@@ -37,7 +37,7 @@ import { currentNativeConsoleScope, openNativeDeviceConsole, type NativeDeviceCo
 import { downloadBackendResource,getPlatformAdapter, getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import { activeSiteContext, siteContextMode, siteContextState } from '../../stores/siteContext'
-import { getIntegerCatalogDevice, listIntegerCatalogOrganizations } from '../../api/v2IntegerCatalog'
+import { getIntegerCatalogDevice, listIntegerCatalogOrganizations, validIntegerId } from '../../api/v2IntegerCatalog'
 import type { IntegerCatalogDeviceDetail, IntegerCatalogOrganization } from '../../api/v2IntegerCatalog'
 import { getSwitchLldpPage } from '../../api/v2SwitchLldp'
 import type { SwitchLldpAssociation, SwitchLldpPage } from '../../api/v2SwitchLldpScope'
@@ -343,6 +343,11 @@ type NativeParentDependencyResult = {
 const nativeBatchResults = ref<NativeBatchResult[]>([])
 const nativeParentDependencyResults = ref<NativeParentDependencyResult[]>([])
 const nativeParentHistoryTarget = ref<NativeParentDependencyResult>()
+const nativeParentHistoryEvidence = computed(() => {
+  const selected = nativeParentHistoryTarget.value
+  if (!selected?.taskId || !selected.sessionId || !selected.rawReceipt || nativeBatchBusy.value) return
+  return { taskId: selected.taskId, sessionId: selected.sessionId, receipt: selected.rawReceipt }
+})
 const nativeParentRawPreview = ref<{ text: string; bytes: number; truncated: boolean }>()
 const nativeParentRawLoading = ref(false)
 const nativeParentRawError = ref(false)
@@ -369,13 +374,13 @@ onBeforeUnmount(clearNativeParentRaw)
 const nativeParentHistoryOperation = computed<'AC_FIT_AP_RESOURCES' | 'SWITCH_PORT_INVENTORY' | 'SWITCH_LLDP' | undefined>(() => nativeParentHistoryTarget.value?.kind === 'AC_RESOURCES'
   ? 'AC_FIT_AP_RESOURCES' : nativeParentHistoryTarget.value?.kind)
 async function readNativeParentRaw() {
-  const scope = nativeScope.value, selected = nativeParentHistoryTarget.value
-  if (!scope || !selected?.taskId || !selected.sessionId || !selected.rawReceipt || !pageActive.value || nativeParentRawLoading.value) return
+  const scope = nativeScope.value, selected = nativeParentHistoryEvidence.value
+  if (!scope || !selected || !pageActive.value || nativeParentRawLoading.value) return
   clearNativeParentRaw()
   const request = nativeParentRawRequest = new AbortController()
   nativeParentRawLoading.value = true
   try {
-    const payload = await getV2PersistedTaskRawEvidence(scope, selected.taskId, selected.sessionId, selected.rawReceipt, request.signal)
+    const payload = await getV2PersistedTaskRawEvidence(scope, selected.taskId, selected.sessionId, selected.receipt, request.signal)
     if (nativeParentRawRequest !== request || request.signal.aborted) return
     const preview = payload.subarray(0, 8192)
     nativeParentRawPreview.value = {
@@ -436,6 +441,44 @@ async function readNativeBatchRaw() {
       nativeBatchRawRequest = undefined
       nativeBatchRawLoading.value = false
     }
+  }
+}
+type NativeRawSection = 'parent' | 'batch'
+const nativeRawSaving = ref(false)
+const nativeRawSaveNotice = ref<{ section: NativeRawSection; message: string; failed: boolean }>()
+let nativeRawSaveRevision = 0
+function clearNativeRawSaveNotice() {
+  nativeRawSaveRevision += 1
+  nativeRawSaveNotice.value = undefined
+}
+watch([nativeParentHistoryEvidence, nativeBatchHistoryEvidence, nativeScopeKey, pageActive], clearNativeRawSaveNotice, { flush: 'sync' })
+onBeforeUnmount(clearNativeRawSaveNotice)
+async function saveNativeRaw(section: NativeRawSection) {
+  const scope = nativeScope.value
+  const selected = section === 'parent' ? nativeParentHistoryEvidence.value : nativeBatchHistoryEvidence.value
+  if (!scope || !selected || !pageActive.value || nativeRawSaving.value
+    || !validIntegerId(selected.taskId) || !validIntegerId(selected.sessionId) || !/^[a-f0-9]{64}$/.test(selected.receipt)) return
+  const revision = nativeRawSaveRevision
+  nativeRawSaveNotice.value = undefined
+  nativeRawSaving.value = true
+  try {
+    const result = await downloadBackendResource({
+      apiPath: `/api/v2/integer/tasks/history/${selected.taskId}/raw`,
+      query: {
+        site_id: scope.siteId, requested_launch_id: scope.launchId,
+        session_id: selected.sessionId, receipt_sha256: selected.receipt,
+      },
+      suggestedName: `netconsole-v2-task-${selected.taskId}.raw`,
+      filters: [{ name: 'V2 Raw 文件', extensions: ['raw'] }],
+    })
+    if (revision !== nativeRawSaveRevision || result.status === 'cancelled') return
+    const message = result.status === 'saved' ? '完整原始回显已保存。'
+      : result.status === 'started' ? '浏览器已开始下载原始回显。' : '原始回显保存失败，可重试。'
+    nativeRawSaveNotice.value = { section, message, failed: result.status === 'failed' }
+  } catch {
+    if (revision === nativeRawSaveRevision) nativeRawSaveNotice.value = { section, message: '原始回显保存失败，可重试。', failed: true }
+  } finally {
+    nativeRawSaving.value = false
   }
 }
 const nativeBatchNotice = ref('')
@@ -3487,6 +3530,9 @@ onBeforeUnmount(() => {
         <section v-if="nativeParentHistoryTarget && nativeScope && nativeParentHistoryOperation" aria-label="所选 AC 或交换机依赖项采集历史">
           <p>{{ nativeParentHistoryTarget.label }} · 设备 {{ nativeParentHistoryTarget.targetId }} · {{ nativeParentHistoryTarget.address }} · Task {{ nativeParentHistoryTarget.taskId || '—' }}</p>
           <el-button link @click="nativeParentHistoryTarget = undefined">关闭历史</el-button>
+          <el-button v-if="nativeParentHistoryEvidence" link data-testid="native-parent-dependency-raw-save" :disabled="nativeRawSaving"
+            @click="saveNativeRaw('parent')">保存完整原始回显</el-button>
+          <p v-if="nativeRawSaveNotice?.section === 'parent'" :role="nativeRawSaveNotice.failed ? 'alert' : 'status'">{{ nativeRawSaveNotice.message }}</p>
           <p v-if="nativeParentRawLoading" role="status">正在核对本次采集的原始回显…</p>
           <p v-if="nativeParentRawError" role="alert">本次采集的原始回显不可用或校验失败，可重试。</p>
           <div v-if="nativeParentRawPreview" data-testid="native-parent-dependency-raw-preview">
@@ -3504,6 +3550,9 @@ onBeforeUnmount(() => {
           <div v-if="nativeBatchHistoryEvidence">
             <el-button link data-testid="native-optical-batch-raw-read" :disabled="nativeBatchRawLoading"
               @click="readNativeBatchRaw">读取本次采集原始回显</el-button>
+            <el-button link data-testid="native-optical-batch-raw-save" :disabled="nativeRawSaving"
+              @click="saveNativeRaw('batch')">保存完整原始回显</el-button>
+            <p v-if="nativeRawSaveNotice?.section === 'batch'" :role="nativeRawSaveNotice.failed ? 'alert' : 'status'">{{ nativeRawSaveNotice.message }}</p>
             <p v-if="nativeBatchRawLoading" role="status">正在核对本次采集的原始回显…</p>
             <p v-if="nativeBatchRawError" role="alert">本次采集的原始回显不可用或校验失败，可重试。</p>
             <div v-if="nativeBatchRawPreview" data-testid="native-optical-batch-raw-preview">
