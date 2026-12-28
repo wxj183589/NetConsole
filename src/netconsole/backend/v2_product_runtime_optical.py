@@ -107,9 +107,10 @@ class RuntimeFitApOpticalOwner(ProductFitApOpticalOwner):
 
     _retain_unconfirmed = True
 
-    def __init__(self, admission, binding, *, budget, sample):
+    def __init__(self, admission, binding, *, budget, sample, ordinary_preparation):
         self._runtime_admission, self._runtime_binding = admission, binding
         self._cancelled_unstarted = False
+        self.ordinary_preparation = ordinary_preparation
         super().__init__(
             admission._selection, admission._receipt, admission.launch_id,
             credential_provider=PendingFitApCredential(admission.launch_id, binding.slot.target),
@@ -567,6 +568,24 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
             return False
         return self.recover_parked_owner(owner,scheduler,device_id)
 
+    def recover_prepared_target(self, dispatch, device_id, address_id):
+        with self._lock:
+            item = self._get(dispatch, device_id, address_id)
+            owner = item.owner
+            admission = owner._runtime_binding.admission
+            if not owner.ordinary_preparation or owner.unattended_state not in {"NOT_STARTED", "STOPPED"}:
+                return False
+            if self.batch is not None and self.batch.scheduler.owns_job(
+                catalog_collection_job_id(self.operation, admission.site_id, device_id), owner
+            ):
+                return False
+            owner.request_shutdown()
+            with self._admission.hold_site() as (site, _, __):
+                task = read_collection_task(site, admission.task_id)
+                return owner.shutdown_drained and task is not None and (
+                    task.task_id, task.session_id, task.operation, task.state, task.outcome
+                ) == (admission.task_id, admission.session_id, self.operation, "CANCELLED", "CANCELLED")
+
     def request_shutdown(self):
         if self.batch is not None:
             self.batch.stop()
@@ -702,7 +721,10 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                 finish_collection_task(site, admitted, outcome="FAILED", error_code=type(exc).__name__)
                 raise
         try:
-            return RuntimeFitApOpticalOwner(runtime, binding, budget=self._budget, sample=self._sample)
+            return RuntimeFitApOpticalOwner(
+                runtime, binding, budget=self._budget, sample=self._sample,
+                ordinary_preparation=expected_scope is None and parent_child is None,
+            )
         except BaseException as exc:
             if expected_scope is not None and isinstance(exc,(OSError,RuntimeError,ValueError,DatabaseError)):
                 error=OpticalBatchPreparationFailed(admitted,type(exc).__name__)

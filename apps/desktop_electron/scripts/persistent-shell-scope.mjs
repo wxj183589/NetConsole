@@ -19,6 +19,20 @@ export function createPersistentShellScope(window, target, isTrusted) {
   }
 }
 
+export async function finishPersistentNativeCollection(admission, pending, reportUnconfirmed) {
+  let status = 'unconfirmed'
+  try {
+    const result = await pending
+    status = result.status
+    return result
+  } catch (cause) {
+    if (reportUnconfirmed) return { status }
+    throw cause
+  } finally {
+    admission.finish(status)
+  }
+}
+
 /**
  * One window owns at most two independent ordinary runtime collection HTTPs.
  * Keep the private credential/prompt phase single-flight. Never infer native

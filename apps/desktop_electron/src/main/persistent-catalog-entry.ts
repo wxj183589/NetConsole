@@ -20,7 +20,7 @@ import {
   type WorkspaceWindowSnapshot,
 } from '../shared/bridge'
 import { validateClipboardText, validateRendererReadyReport, validateV2ConfigSaveForceRequest, validateWorkspaceWindowSnapshot } from '../shared/validation'
-import { createPersistentShellScope, createPersistentNativeCollectionScope } from '../../scripts/persistent-shell-scope.mjs'
+import { createPersistentShellScope, createPersistentNativeCollectionScope, finishPersistentNativeCollection } from '../../scripts/persistent-shell-scope.mjs'
 import { resolveDesktopBackgroundColor } from './config'
 import { existsSync, lstatSync, realpathSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -1037,14 +1037,21 @@ async function presentPersistentCatalog(
       return runConfirmedSwitchTarget(request.operation, confirmedSwitchTarget, owned, isCurrent, captureStarted, bindPreparedRecovery)
     }
     if (owned.runtimeCollectionOperations?.includes(request.operation) && owned.prepareRuntimeCollection) {
-      const prepared = await owned.prepareRuntimeCollection(request.operation, request.deviceId, request.addressId, request.radio)
+      let opticalRecovery: (() => Promise<boolean>) | undefined
+      const prepared = await owned.prepareRuntimeCollection(request.operation, request.deviceId, request.addressId, request.radio,
+        request.operation === 'fit-ap' && bindPreparedRecovery ? recover => {
+          bindPreparedRecovery(recover)
+          opticalRecovery = recover
+        } : undefined)
       if (typeof prepared === 'string') return { status: prepared }
       const mesh=['mr-mesh-link','mr-mesh-switch-history','ac-mesh-link'].includes(request.operation)
-      const recover=prepared.recover?()=>prepared.recover!(mesh):undefined
+      const recover=opticalRecovery ?? (prepared.recover?()=>prepared.recover!(mesh):undefined)
       if(mesh&&recover)bindPreparedRecovery?.(recover)
       if (!isCurrent()) { await prepared.cancel(); return { status: 'unconfirmed' } }
       let credentials: 'accepted' | 'failed' | 'unconfirmed' | 'cancelled'
-      const saved = owned.localSshStatus ? await owned.localSshStatus(request.deviceId,request.addressId) : 'failed'
+      const saved = prepared.localSshStatus ? await prepared.localSshStatus()
+        : owned.localSshStatus ? await owned.localSshStatus(request.deviceId,request.addressId) : 'failed'
+      if (prepared.localSshStatus && saved === 'unconfirmed') return { status: 'unconfirmed' }
       if (!isCurrent()) { await prepared.cancel(); return { status:'unconfirmed' } }
       if (typeof saved !== 'string' && saved.configured) {
         const choice = await dialog.showMessageBox(window,{
@@ -1522,7 +1529,6 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     if (ordinary) {
       const admission = nativeCollectionScope.reserve(request.deviceId,{operation:request.operation,addressId:request.addressId})
       let pending: Promise<V2NativeCollectionResult>
-      let status: V2NativeCollectionResult['status'] = 'unconfirmed'
       pending = requestNativeCollection(request, recover => {
         admission.captureStarted(recover)
         // The private child prompt/credential protocol is still single-flight.
@@ -1532,11 +1538,8 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
       admission.attach(pending)
       fileActionPending = pending
       try {
-        const result = await pending
-        status = result.status
-        return result
+        return await finishPersistentNativeCollection(admission, pending, request.operation === 'fit-ap')
       } finally {
-        admission.finish(status)
         if (fileActionPending === pending) fileActionPending = undefined
       }
     }

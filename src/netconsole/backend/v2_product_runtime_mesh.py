@@ -574,6 +574,8 @@ def runtime_finite_private_command(message, *, coordinators, site_id: int, launc
             return False
         event = "runtime-collection-prepare" if command.startswith("prepare") else "runtime-collection-cancel"
         mode = "prepare" if command.startswith("prepare") else "cancel"
+    elif command == "recover-fit-ap-preparation" and operation == "fit-ap":
+        event, mode = "fit-ap-preparation-recovery", "recover_preparation"
     else:
         operation = next((name for name in names if command == f"provide-{name}-credential"), None)
         if operation is None:
@@ -603,12 +605,14 @@ def runtime_finite_private_command(message, *, coordinators, site_id: int, launc
             result["status"] = "accepted"
         else:
             common = {"command", "request_id", "operation", "site_id", "launch_id"}
-            expected = common | {"device_id", "address_id"} if mode == "prepare" else common
+            expected = common | {"device_id", "address_id"} if mode in {"prepare", "recover_preparation"} else common
+            if mode == "recover_preparation":
+                expected.add("dispatch_id")
             if mode == "prepare" and operation == "mr-channel-busy":
                 expected.add("radio")
             if message.keys() != expected or (message["site_id"],message["launch_id"]) != (str(site_id),launch_id):
                 raise PermissionError("runtime Mesh-Link private selection scope differs")
-            if mode == "prepare":
+            if mode in {"prepare", "recover_preparation"}:
                 ids = (message["device_id"], message["address_id"])
                 if any(type(value) is not str or re.fullmatch(r"[1-9][0-9]{0,18}", value) is None for value in ids):
                     raise PermissionError("runtime Mesh-Link requires canonical integer selectors")
@@ -616,11 +620,14 @@ def runtime_finite_private_command(message, *, coordinators, site_id: int, launc
                 if operation == "mr-channel-busy" and (type(radio) is not int or radio not in (1, 2, 3)):
                     raise PermissionError("runtime MR Channel Busy radio selector differs")
                 target_ids = tuple(require_id(int(value)) for value in ids)
-                result["scope"] = (
-                    coordinator.prepare(*target_ids, request_id, radio=radio)
-                    if operation == "mr-channel-busy" else coordinator.prepare(*target_ids, request_id)
-                )
-                result["status"] = "prepared"
+                if mode == "recover_preparation":
+                    result["status"] = "cancelled" if coordinator.recover_prepared_target(message["dispatch_id"], *target_ids) else "unconfirmed"
+                else:
+                    result["scope"] = (
+                        coordinator.prepare(*target_ids, request_id, radio=radio)
+                        if operation == "mr-channel-busy" else coordinator.prepare(*target_ids, request_id)
+                    )
+                    result["status"] = "prepared"
             else:
                 result["status"] = "cancelled" if coordinator.cancel(request_id) else "unconfirmed"
     except (OSError, RuntimeError, TypeError, ValueError, DatabaseError):

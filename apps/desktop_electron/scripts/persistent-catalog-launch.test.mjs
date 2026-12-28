@@ -273,6 +273,105 @@ test('selected Static import accepts an uncertain receipt and reports child exit
 })
 
 
+test('FIT-AP preparation and cancellation timeouts require exact private drain proof', { timeout: 6000 }, async context => {
+  const child = new EventEmitter()
+  child.stdin = new EventEmitter()
+  child.stdout = new PassThrough()
+  const commands = []
+  const emit = message => child.stdout.write(JSON.stringify(message) + '\n')
+  const server = createServer((req, res) => {
+    const { session_token, launch_id } = commands[0]
+    assert.equal(req.headers['x-netconsole-session'], session_token)
+    assert.equal(req.url, '/api/v2/integer/ready')
+    res.setHeader('Cache-Control', 'no-store')
+    res.end(JSON.stringify({ model: 'netconsole-v2-integer', schema_version: 1, status: 'ready',
+      profile: 'persistent-readonly', site_id: '8', launch_id }))
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  child.stdin.write = line => {
+    const command = JSON.parse(line)
+    commands.push(command)
+    if (commands.length === 1) emit({ event: 'listening', port: server.address().port, site_id: '8',
+      site_choices: ['8'], requested_launch_id: command.launch_id, launch_id: command.launch_id,
+      runtime_collection_operations: ['fit-ap'] })
+  }
+  const mockedSpawn = context.mock.method(childProcess, 'spawn', () => child)
+  syncBuiltinESMExports()
+  try {
+    const owned = await launchApprovedCatalog({ operatorDirectory: resolve('NetConsole-V2-Operator'),
+      pythonExecutable: process.execPath, backendSourceRoot: resolve('.') }, { surface: 'product' })
+    context.mock.timers.enable({ apis: ['setTimeout'] })
+    const prepare = bind => owned.prepareRuntimeCollection('fit-ap', '9', '6', undefined, bind)
+    let recover
+    const preparing = prepare(prove => {
+      assert.equal(commands.length, 1)
+      recover = prove
+    })
+    const original = commands.at(-1)
+    assert.equal(original.command, 'prepare-runtime-collection')
+    assert.equal(typeof recover, 'function')
+    context.mock.timers.tick(15000)
+    assert.equal(await preparing, 'unconfirmed')
+    assert.equal(await prepare(), 'failed')
+    assert.equal(commands.at(-1), original)
+
+    const probe = (recover, original) => {
+      const pending = recover()
+      const command = commands.at(-1)
+      const { request_id: probeId } = command
+      assert.match(probeId, /^[a-f0-9]{32}$/)
+      assert.notEqual(probeId, original.request_id)
+      assert.deepEqual(command, { ...original, command: 'recover-fit-ap-preparation',
+        request_id: probeId, dispatch_id: original.request_id })
+      return { pending, probeId }
+    }
+    const reply = (request_id, status) => emit({ event: 'fit-ap-preparation-recovery', request_id, status })
+    const uncertain = probe(recover, original)
+    reply(original.request_id, 'cancelled')
+    reply(uncertain.probeId, 'unconfirmed')
+    assert.equal(await uncertain.pending, false)
+    assert.equal(await prepare(), 'failed')
+    const proved = probe(recover, original)
+    assert.notEqual(proved.probeId, uncertain.probeId)
+    reply(uncertain.probeId, 'cancelled')
+    reply(proved.probeId, 'cancelled')
+    assert.equal(await proved.pending, true)
+
+    const next = prepare(prove => { recover = prove })
+    const prepared = commands.at(-1)
+    assert.notEqual(prepared.request_id, original.request_id)
+    emit({ event: 'runtime-collection-prepare', request_id: prepared.request_id, status: 'prepared', scope: {
+      site_id: '8', launch_id: prepared.launch_id, fit_ap_id: '9', address_id: '6', ac_id: '3',
+      controller_local_id: '4', target_local_id: '10', source_id: '1', generation_id: '2',
+      role: 'BACKUP', address: '192.0.2.1',
+    } })
+    const actions = await next
+    const cancelling = actions.cancel()
+    assert.equal(commands.at(-1).request_id, prepared.request_id)
+    assert.equal(commands.at(-1).command, 'cancel-runtime-collection')
+    context.mock.timers.tick(10000)
+    assert.equal(await cancelling, 'unconfirmed')
+    assert.equal(await prepare(), 'failed')
+    const afterCancel = probe(recover, prepared)
+    emit({ event: 'runtime-collection-cancel', request_id: prepared.request_id, status: 'cancelled' })
+    reply(afterCancel.probeId, 'cancelled')
+    assert.equal(await afterCancel.pending, true)
+    const retry = prepare()
+    const retryRequest = commands.at(-1)
+    assert.notEqual(retryRequest.request_id, prepared.request_id)
+    emit({ event: 'runtime-collection-prepare', request_id: retryRequest.request_id, status: 'failed' })
+    assert.equal(await retry, 'failed')
+  } finally {
+    context.mock.timers.reset()
+    child.emit('exit', 0, null)
+    child.emit('close', 0, null)
+    mockedSpawn.mock.restore()
+    syncBuiltinESMExports()
+    child.stdout.end()
+    await new Promise(resolve => server.close(resolve))
+  }
+})
+
 test('Product schema upgrade requires a valid capability and confirmed close', async context => {
   const cases = [
     { name: 'rejects non-boolean upgrade', fields: { config_save_force_schema_upgrade: 'true' } },

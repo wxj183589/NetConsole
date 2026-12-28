@@ -267,6 +267,46 @@ def test_ordinary_optical_parent_selection_raw_current_history_and_cancel(ordina
     assert f.coordinator.shutdown_drained
 
 
+def test_prepared_optical_recovery_requires_original_dispatch_and_exact_terminal_task(ordinary, monkeypatch):
+    from dataclasses import replace
+    from netconsole.backend import v2_product_runtime_optical as runtime_optical
+
+    f = ordinary
+    dispatch = "b" * 32
+    prepared = f.private({
+        "command": "prepare-runtime-collection", "operation": "fit-ap", "request_id": dispatch,
+        "site_id": str(f.site.site_id), "launch_id": f.launch,
+        "device_id": str(f.ap), "address_id": str(f.backup),
+    })
+    assert prepared["status"] == "prepared"
+
+    def recover(request_id, dispatched=dispatch, device=f.ap, address=f.backup):
+        return f.private({
+            "command": "recover-fit-ap-preparation", "operation": "fit-ap", "request_id": request_id,
+            "site_id": str(f.site.site_id), "launch_id": f.launch, "dispatch_id": dispatched,
+            "device_id": str(device), "address_id": str(address),
+        })
+
+    assert recover("c" * 32, device=f.ap + 1)["status"] == "failed"
+    assert f.coordinator.task_snapshot()["tasks"][0]["state"] == "ADMITTED"
+    with open_catalog_collection_scheduler() as scheduler:
+        f.coordinator.attach_batch(scheduler, lambda: True)
+        read_task = runtime_optical.read_collection_task
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime_optical, "read_collection_task", lambda *args: replace(read_task(*args), session_id=99))
+            assert recover("8" * 32)["status"] == "unconfirmed"
+        assert recover("d" * 32)["status"] == "cancelled"
+        task = f.coordinator.task_snapshot()["tasks"][0]
+        assert task["state"] == "CANCELLED"
+        assert task["outcome"] == "CANCELLED"
+        assert f.calls == []
+        assert recover("e" * 32)["status"] == "cancelled"
+        assert recover("f" * 32, dispatched="9" * 32)["status"] == "failed"
+        assert recover("a" * 32, address=f.other_address)["status"] == "failed"
+    f.coordinator.request_shutdown()
+    assert f.coordinator.shutdown_drained
+
+
 @pytest.mark.parametrize("mutation", ["address", "role"])
 def test_single_optical_target_change_before_dispatch_finishes_admission_without_capture(ordinary, mutation):
     f = ordinary
@@ -1150,8 +1190,10 @@ def test_optical_batch_rejects_changed_selected_scope_and_keeps_admitted_task(or
         # scope response occurs before the batch receives its return value.
         from netconsole.backend.v2_product_runtime_optical import OpticalBatchScopeChanged
         original_prepare=f.coordinator.prepare_batch_target
-        def exceptional_prepare(*args,**kwargs):
-            original_prepare(*args,**kwargs)
+        def exceptional_prepare(device_id,address_id,request_id,*args,**kwargs):
+            original_prepare(device_id,address_id,request_id,*args,**kwargs)
+            assert not f.coordinator.recover_prepared_target(request_id,device_id,address_id)
+            assert f.coordinator.batch_task_snapshot(request_id)["tasks"][0]["state"] == "ADMITTED"
             raise OpticalBatchScopeChanged("controlled scope response rejected after owner registration")
         monkeypatch.setattr(f.coordinator,"prepare_batch_target",exceptional_prepare)
     target={"device_id":str(f.ap),"address_id":str(f.backup),"ac_id":str(detail.controller_id),"role":address.role,"address":address.address}
