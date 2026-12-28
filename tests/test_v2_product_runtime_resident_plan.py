@@ -5,6 +5,7 @@ import pytest
 pytest_plugins = ("test_v2_product_runtime_heartbeat",)
 
 from netconsole.backend.v2_product_runtime_resident_plan import (
+    ResidentPlanIntent,
     _canonical,
     _parse_event,
     _verify_transitions,
@@ -136,6 +137,296 @@ def test_recovery_claim_cannot_be_reclaimed_when_an_owner_may_have_started(sourc
     retry = _event("RECOVERY_CLAIM", 4, "3" * 64, launch_id="f" * 32, plan=plan)
     with pytest.raises(PermissionError, match="recoverable prior owner"):
         _verify_transitions([pending, active, claim, retry])
+
+
+def test_mr_journal_preserves_ordered_endpoints_and_gives_each_launch_its_own_cycle():
+    targets = [{"device_id": 30, "address_id": 31}, {"device_id": 20, "address_id": 21}]
+    plan = _PLAN | {"mr_mesh_link": targets}
+    endpoints = [targets[0] | {"role": "BACKUP", "address": "192.0.2.30"},
+                 targets[1] | {"role": "PRIMARY", "address": "192.0.2.20"}]
+    binding = {"cycle_id": "a" * 32, "targets": endpoints}
+    pending = _event("START_PENDING", 1, "0" * 64, plan=plan) | {"mr_cycle": binding}
+    original = _event("ACTIVE", 2, "1" * 64, plan=plan)
+    active = original | {"mr_cycle": binding}
+    claim = _event("RECOVERY_CLAIM", 3, "2" * 64, launch_id="e" * 32, plan=plan)
+    next_binding = binding | {"cycle_id": "b" * 32}
+    _verify_transitions([pending, active, claim | {"mr_cycle": next_binding}])
+    assert _parse_event(_canonical(pending), _METADATA, sequence=1, previous_sha256="0" * 64) == pending
+    assert _parse_event(_canonical(original), _METADATA, sequence=2, previous_sha256="1" * 64) == original
+    old_intent = ResidentPlanIntent("ACTIVE", 2, plan, plan_digest(plan), None, _SOURCE_ID, _GENERATION_ID, _LAUNCH_ID, "2" * 64)
+    assert not old_intent.can_recover_in("e" * 32)
+    assert ResidentPlanIntent("ACTIVE", 2, plan, plan_digest(plan), None, _SOURCE_ID, _GENERATION_ID,
+                              _LAUNCH_ID, "2" * 64, binding).can_recover_in("e" * 32)
+    with pytest.raises(ValueError, match="endpoint differs"):
+        wrong = pending | {"mr_cycle": binding | {"targets": list(reversed(endpoints))}}
+        _parse_event(_canonical(wrong), _METADATA, sequence=1, previous_sha256="0" * 64)
+    for wrong in (binding, next_binding | {"targets": [endpoints[0] | {"address": "192.0.2.100"}, endpoints[1]]}):
+        with pytest.raises(PermissionError, match="recovery must retain endpoints"):
+            _verify_transitions([pending, active, claim | {"mr_cycle": wrong}])
+    with pytest.raises(PermissionError, match="cycle changed"):
+        _verify_transitions([pending, active | {"mr_cycle": next_binding}])
+
+
+@pytest.mark.parametrize(("target_count", "with_heartbeat"), [(1, False), (2, False), (2, True)])
+def test_saved_ground_mr_collects_only_after_activation_and_recovers_exact_original_cycle(
+    monkeypatch, tmp_path, enrolled, target_count, with_heartbeat,
+):
+    import json
+    import sqlite3
+    from collections import Counter
+    from contextlib import closing
+    from threading import Event
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from netconsole.application.rail_transit import v2_persistent_heartbeat_desktop as heartbeat
+    from netconsole.application.rail_transit import v2_persistent_mr_mesh_link as mesh
+    from netconsole.backend import v2_persistent_catalog as catalog
+    from netconsole.backend import v2_product_mr_mesh_approval as approvals
+    from netconsole.backend import v2_product_mr_mesh_dispatch as dispatch
+    from netconsole.backend import v2_product_native_launch as native
+    from netconsole.backend import v2_product_runtime_admission as admission_module
+    from netconsole.backend import v2_product_runtime_resident_plan as resident
+    from netconsole.backend import v2_product_ssh_credentials as local_ssh
+    from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
+    from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+    from netconsole.repositories.v2_online_mr_sessions import read_online_mr_resident_cycle
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.storage import v2_host_operator_approval as grants
+    from test_v2_persistent_heartbeat import _STAMP
+    from test_v2_persistent_mr_mesh_link import MR_MESH_COMMAND, _RESPONSE
+    from test_v2_product_heartbeat_approval import _Child, _wait
+    from test_v2_product_native_launch import launch_record, stage
+    from test_v2_product_runtime_heartbeat import runtime_site_fixture
+
+    runtime, leaf, control, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled, writable_receipt=True)
+    for module in (mesh, approvals, dispatch):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
+    for module in (resident, local_ssh, grants):
+        monkeypatch.setattr(module, "_protected_profile", protected)
+    for module in (native, resident, local_ssh, admission_module):
+        monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    monkeypatch.setattr(mesh, "runtime_mode", lambda: mesh.RuntimeMode.DESKTOP)
+    monkeypatch.setattr(local_ssh, "protect_windows_data", lambda data, entropy: data[::-1])
+    monkeypatch.setattr(local_ssh, "unprotect_windows_data", lambda data, entropy: data[::-1])
+    publish = dispatch._publish_approved_empty_pair
+    monkeypatch.setattr(dispatch, "_publish_approved_empty_pair", lambda *args, **kwargs: publish(
+        *args, **kwargs, write_and_flush=lambda path, data: path.write_bytes(data),
+    ))
+
+    original_pin = resident._pin_raw_object
+
+    def pin_event(control, path, held, **kwargs):
+        handle, file_id = original_pin(control, path, held, **kwargs)
+        return handle, "d" * 32 if path.name.startswith("unattended-resident-plan-") else file_id
+
+    create_event = resident._create_file
+
+    def fixture_create_event(control, path, held, forbidden):
+        handle, _ = create_event(control, path, held, forbidden)
+        return handle, "d" * 32
+
+    monkeypatch.setattr(resident, "_pin_raw_object", pin_event)
+    monkeypatch.setattr(resident, "_create_file", fixture_create_event)
+
+    @contextmanager
+    def live_scope(enrollment, **kwargs):
+        view = _ReadOnlySite(leaf, runtime.enrollment.site_id, Event(), domains=("static",))
+        try:
+            yield view
+        finally:
+            view.closed.set()
+
+    monkeypatch.setattr(catalog, "open_pinned_live_static_catalog_scope", live_scope)
+    calls = Counter()
+    owner_runtime = None
+
+    @contextmanager
+    def open_session(slot, *, credential_provider, budget, sample, stop):
+        assert credential_provider(slot).slot == slot
+        active = owner_runtime.read_resident_plan_intent()
+        assert active.action == "ACTIVE" and active.launch_id == owner_runtime.launch_id
+        assert any(row["device_id"] == slot.target.device_id and row["address_id"] == slot.target.address_id
+                   and row["address"] == slot.address for row in active.mr_cycle["targets"])
+
+        def send_command(command, **kwargs):
+            assert command == MR_MESH_COMMAND
+            calls[slot.target.device_id] += 1
+            return _RESPONSE.decode()
+
+        yield SimpleNamespace(host=slot.address, send_command_timing=send_command)
+
+    monkeypatch.setattr(approvals, "open_native_mr_mesh_ssh_session", open_session)
+    heartbeat_launches = []
+
+    def fping(**kwargs):
+        active = owner_runtime.read_resident_plan_intent()
+        assert active.action == "ACTIVE" and active.launch_id == owner_runtime.launch_id
+        heartbeat_launches.append(active.launch_id)
+        kwargs["process_observer"](_Child())
+        payload = {"resp": {"host": kwargs["target"], "seq": 1, "rtt": 4.25}}
+        kwargs["persist_timed_output"](json.dumps(payload).encode(), _STAMP, kwargs["timeout_ms"])
+        return iter(())
+
+    monkeypatch.setattr(heartbeat, "run_fping_v5_json", fping)
+    budget = ResourceBudget()
+
+    def open_catalog(admission):
+        nonlocal owner_runtime
+        owner_runtime = admission
+        owner = ProductRuntimeMeshCoordinator(admission, "MR_MESH_LINK", budget=budget,
+                                              sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
+        return catalog.open_v2_persistent_catalog(
+            admission.enrollment, session_token="a" * 32, launch_id=admission.launch_id,
+            live_static_enrollment=admission.live_static_enrollment, runtime_admission=admission,
+            runtime_finite_owners={"MR_MESH_LINK": owner},
+        )
+
+    base = "/api/v2/integer"
+    ground = base + "/unattended"
+    headers = {"x-netconsole-session": "a" * 32}
+
+    def scope(admission):
+        return {"site_id": str(admission.enrollment.site_id), "launch_id": admission.launch_id}
+
+    def cycle(client, admission):
+        status = client.get(ground + "/status", params=scope(admission), headers=headers)
+        assert status.status_code == 200, status.text
+        return status.json()["cycle"]
+
+    def sessions(admission, intent):
+        with admission.hold_site() as (site, _, __):
+            return read_online_mr_resident_cycle(
+                site, launch_id=intent.launch_id, cycle_id=intent.mr_cycle["cycle_id"], period_seconds=3600,
+                target_ids=tuple((row["device_id"], row["address_id"]) for row in intent.mr_cycle["targets"]),
+            )
+
+    def evidence():
+        with (closing(sqlite3.connect(leaf / "tasks.sqlite3")) as tasks,
+              closing(sqlite3.connect(leaf / "history.sqlite3")) as history):
+            return (
+                tasks.execute("SELECT * FROM mr_online_sessions ORDER BY online_session_id").fetchall(),
+                tasks.execute("SELECT * FROM mr_online_session_rounds ORDER BY online_session_id, round_number").fetchall(),
+                history.execute("SELECT * FROM collection_history_index WHERE operation='MR_MESH_LINK' ORDER BY task_id").fetchall(),
+            )
+
+    def observe_round(client, admission, total_mr_rounds):
+        _wait(lambda: cycle(client, admission)["state"] == "FAILED" or (
+            cycle(client, admission)["state"] == "WAITING" and sum(row[4] for row in evidence()[1]) == total_mr_rounds
+        ))
+        observed = cycle(client, admission)
+        assert observed["rounds_completed"] == 1, observed
+        return observed
+
+    receipt = runtime.static_receipt
+    ticket, _ = stage(control, launch_record(receipt) | {"launch_id": runtime.launch_id})
+    assert native.consume_product_native_launch(runtime._selection, receipt) == runtime.launch_id
+    with open_catalog(runtime) as app, TestClient(app) as client:
+        params = scope(runtime)
+        with closing(sqlite3.connect(leaf / "static.sqlite3")) as db:
+            line, = db.execute("SELECT line_org_id FROM site_profile").fetchone()
+        targets = []
+        for index in range(target_count):
+            created = client.post(base + "/catalog/devices", params={"site_id": params["site_id"]}, headers=headers, json={
+                "name": f"Ground MR {index}", "kind": "mr", "org_id": str(line),
+                "primary_address": f"192.0.2.{71 + index}", "backup_address": f"192.0.2.{81 + index}",
+            })
+            assert created.status_code == 200, created.text
+            device_id = created.json()["device_id"]
+            role = "BACKUP" if index == 0 else "PRIMARY"
+            with closing(sqlite3.connect(leaf / "static.sqlite3")) as db:
+                address_id, = db.execute("SELECT address_id FROM management_addresses WHERE device_id=? AND role=?",
+                                         (device_id, role)).fetchone()
+            targets.insert(0, {"device_id": str(device_id), "address_id": str(address_id)})
+        source_target = {"device_id": "11", "address_id": "22"}
+        plan = {"quick_ping_targets": [], "heartbeat_targets": [source_target] if with_heartbeat else [], "mr_mesh_targets": targets,
+                "syslog": False, "period_seconds": 3600}
+        saved = client.put(ground + "/plan", params=params, headers=headers,
+                           json={"plan": plan, "expected_revision": None, "syslog_revision": None})
+        assert saved.status_code == 200, saved.text
+        assert runtime.read_resident_plan_intent() is None and not calls
+        assert cycle(client, runtime)["rounds_started"] == 0
+        source = client.post(base + "/runtime/local-source", params=params, headers=headers,
+                             json=source_target)
+        assert source.status_code == 200, source.text
+        assert client.post(ground + "/start", params=params, headers=headers,
+                           json=plan | {"syslog_revision": None}).status_code == 403
+        assert runtime.read_resident_plan_intent() is None and not calls
+        for target in targets:
+            local_ssh.ProductSshCredentialStore(runtime).save(int(target["device_id"]), int(target["address_id"]),
+                                                               local_ssh.SshConfiguration(22, "fixture", "synthetic"))
+        started = client.post(ground + "/start", params=params, headers=headers, json=plan | {"syslog_revision": None})
+        assert started.status_code == 202, started.text
+        observe_round(client, runtime, target_count)
+        active = runtime.read_resident_plan_intent()
+        originals = sessions(runtime, active)
+        assert [(str(member.device_id), str(member.address_id)) for member in originals] == [
+            (row["device_id"], row["address_id"]) for row in targets
+        ]
+        assert all(member.period_seconds == 3600 for member in originals)
+        _wait(lambda: app.state.probe_owned_shutdown() == "closed")
+        assert app.state.capture_catalog_successor() == runtime.static_receipt
+
+    original_evidence = evidence()
+    assert len(original_evidence[1]) == len(original_evidence[2]) == target_count
+
+    def reopen(launch_id):
+        return admission_module.ProductRuntimeAdmission(runtime._selection, runtime.static_receipt, launch_id)
+
+    def confirm_blocked(launch_id, expected_evidence):
+        blocked = reopen(launch_id)
+        with open_catalog(blocked) as app, TestClient(app) as client:
+            status = cycle(client, blocked)
+            assert status["rounds_started"] == 0 and status["state"] == "FAILED"
+            assert status["fault"] == "RESIDENT_MR_RECOVERY_UNCONFIRMED"
+            attempted = client.post(ground + "/start", params=scope(blocked), headers=headers,
+                                    json=plan | {"syslog_revision": None, "period_seconds": 300})
+            assert attempted.status_code == 409, attempted.text
+            assert blocked.read_resident_plan_intent() == active
+            assert set(calls.values()) == {1} and sum(calls.values()) == target_count
+            assert evidence() == expected_evidence
+            _wait(lambda: app.state.probe_owned_shutdown() == "closed")
+
+    confirm_blocked("c" * 32, original_evidence)
+    native.persist_product_native_launch_closed(runtime._selection, receipt, runtime.launch_id,
+                                                catalog_successor=runtime.static_receipt, runtime_successor=True)
+    ticket.rename(control / f"product-native-launch-{runtime.launch_id}-retired.json")
+    task_id = original_evidence[1][0][2]
+    with closing(sqlite3.connect(leaf / "history.sqlite3")) as db, db:
+        db.execute("UPDATE collection_history_index SET observed_at_ns=observed_at_ns+1 WHERE task_id=?", (task_id,))
+    confirm_blocked("e" * 32, evidence())
+    with closing(sqlite3.connect(leaf / "history.sqlite3")) as db, db:
+        db.execute("UPDATE collection_history_index SET observed_at_ns=observed_at_ns-1 WHERE task_id=?", (task_id,))
+    assert evidence() == original_evidence
+
+    second = reopen("f" * 32)
+    with open_catalog(second) as app, TestClient(app) as client:
+        current = observe_round(client, second, 2 * target_count)
+        assert set(calls.values()) == {2}
+        successor = second.read_resident_plan_intent()
+        assert successor.plan_digest == active.plan_digest and successor.mr_cycle["targets"] == active.mr_cycle["targets"]
+        assert successor.mr_cycle["cycle_id"] != active.mr_cycle["cycle_id"]
+        assert {row.online_session_id for row in sessions(second, successor)}.isdisjoint(
+            row.online_session_id for row in originals
+        )
+
+        def stop_cycle():
+            stopped = client.post(ground + "/cycle/stop", params=scope(second), headers=headers,
+                                  json={"generation": current["generation"]})
+            assert stopped.status_code in (200, 202), stopped.text
+            return stopped.status_code == 200
+
+        _wait(stop_cycle)
+        assert second.read_resident_plan_intent() is None
+
+    completed = evidence()
+    assert all(rows[:target_count] == previous for rows, previous in zip(completed, original_evidence, strict=True))
+    third = reopen("9" * 32)
+    with open_catalog(third) as app, TestClient(app) as client:
+        assert cycle(client, third)["rounds_started"] == 0
+        assert evidence() == completed and set(calls.values()) == {2}
+        assert heartbeat_launches == ([runtime.launch_id, second.launch_id] if with_heartbeat else [])
 
 
 def test_resident_plan_history_survives_runtime_admission_reopen(monkeypatch, tmp_path, enrolled):

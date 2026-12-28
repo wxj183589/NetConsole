@@ -669,6 +669,7 @@ def test_saved_ground_four_sources_drain_before_exact_stop_revokes_plan(monkeypa
         v2_product_mesh_cycle as mesh_cycles,
         v2_product_mr_mesh_approval as approvals,
         v2_product_mr_mesh_dispatch as dispatch,
+        v2_product_ssh_credentials as local_ssh,
     )
     from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
     from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
@@ -770,16 +771,17 @@ def test_saved_ground_four_sources_drain_before_exact_stop_revokes_plan(monkeypa
     monkeypatch.setattr(qp_native, "_spawn_desktop", lambda target, *_args: PingChild(target))
     monkeypatch.setattr(heartbeat, "run_fping_v5_json", fping)
     monkeypatch.setattr(mesh_cycles, "ProductSshCredentialStore", Credentials)
+    monkeypatch.setattr(local_ssh, "ProductSshCredentialStore", Credentials)
     monkeypatch.setattr(approvals, "open_native_mr_mesh_ssh_session", open_session)
 
-    start_mesh = mesh_cycles.ProductMeshCycleGroup.start
+    start_mesh = mesh_cycles.ProductMeshCycleGroup.start_resident
 
     def start_mesh_before_probes(group, *args, **kwargs):
         start_mesh(group, *args, **kwargs)
         # Both held probe children could take the finite slots before MR starts.
         assert mr_entered.wait(8), group.snapshot()
 
-    monkeypatch.setattr(mesh_cycles.ProductMeshCycleGroup, "start", start_mesh_before_probes)
+    monkeypatch.setattr(mesh_cycles.ProductMeshCycleGroup, "start_resident", start_mesh_before_probes)
     budget = ResourceBudget()
     owner = ProductRuntimeMeshCoordinator(owned, "MR_MESH_LINK", budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
 

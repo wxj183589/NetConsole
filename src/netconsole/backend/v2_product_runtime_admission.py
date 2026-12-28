@@ -248,13 +248,14 @@ class ProductRuntimeAdmission:
 
         return read_resident_plan_intent(self)
 
-    def append_resident_plan_event(self, action, *, plan, syslog_revision, source_id, generation_id, prior=None):
+    def append_resident_plan_event(self, action, *, plan, syslog_revision, source_id, generation_id, prior=None,
+                                   mr_targets=None):
         """Append one exact-site lifecycle transition under the native admission locks."""
         from netconsole.backend.v2_product_runtime_resident_plan import append_resident_plan_event
 
         return append_resident_plan_event(
             self, action, plan=plan, syslog_revision=syslog_revision, source_id=source_id,
-            generation_id=generation_id, prior=prior,
+            generation_id=generation_id, prior=prior, mr_targets=mr_targets,
         )
 
     @staticmethod

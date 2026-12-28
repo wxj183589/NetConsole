@@ -3087,6 +3087,7 @@ def open_v2_persistent_catalog(
         shutdown_lock = Lock()
         shutdown_result: str | None = None
         resident_stop_pending = None
+        resident_mr_recovery_fault = None
         # (original application, original scope, exact archive confirmed).
         # Keep the initial terminal failure as the diagnostic record.
         ground_syslog_terminal_recovery = None
@@ -3415,6 +3416,8 @@ def open_v2_persistent_catalog(
             with quick_ping_scope_lock:
                 aggregate_pending = result is None and aggregate_start_lock.locked()
                 cycle_status = unattended_cycles.snapshot()
+                if resident_mr_recovery_fault is not None and cycle_status["state"] == "IDLE":
+                    cycle_status.update(state="FAILED", fault=resident_mr_recovery_fault)
                 cycle_reserved = (cycle_status["active"] or cycle_status["local_stop_pending"]
                                   or cycle_status["local_stop_available"])
                 cycle_status["syslog_ownership"] = ("OWNED" if cycle_syslog_scope is not None else
@@ -3433,6 +3436,7 @@ def open_v2_persistent_catalog(
                 "aggregate_request_pending": aggregate_pending,
                 "aggregate_start_available": (runtime_admission is not None and state == "OPEN"
                     and not aggregate_pending and not cycle_reserved
+                    and resident_mr_recovery_fault is None
                     and not runtime_heartbeat_batch.busy and runtime_admission.local_source_state() == "READY"),
                 **({"cycle": cycle_status, "heartbeat_batch": hb_batch_state,"mr_mesh_cycle":mr_mesh_cycle,
                     "live_targets": live_scope_targets, "aggregate_reserved_owners": reserved_owners}
@@ -3899,8 +3903,11 @@ def open_v2_persistent_catalog(
                     selected_resident = resident_plan_selection(
                         targets, heartbeat, heartbeat_targets, mesh_targets, syslog_revision, period, ac_targets,
                     )
+                    pending_resident_mesh = mesh_targets and (
+                        resident_cycle_launch_id is not None or resident_stop_pending is not None
+                    )
                     latest_resident = (runtime_admission.read_resident_plan_intent()
-                                       if selected_resident is not None or ac_targets else None)
+                                       if selected_resident is not None or ac_targets or pending_resident_mesh else None)
                 except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
                     raise HTTPException(503, "resident unattended lifecycle is unconfirmed", headers=_NO_STORE) from None
                 resident_intent = None
@@ -3926,17 +3933,46 @@ def open_v2_persistent_catalog(
                 # independently revalidate current authority afterwards.
                 try:
                     selected_live_targets = {}
+                    resident_mr_targets = None
                     def preview(kind, device, address):
                         selected = runtime_admission.preview_target(device,address)
                         selected_live_targets[(kind,device,address)] = {"kind":kind,"device_id":encode_id(device),
                             "address_id":encode_id(address),"role":selected.role,"address":selected.address}
+                        return selected
                     for target in targets:
                         preview("QUICK_PING",target.device_id,target.address_id)
                     if heartbeat is not None:
                         preview("HEARTBEAT",*heartbeat)
                     for hb_target in heartbeat_targets:
                         preview("HEARTBEAT",hb_target.device_id,hb_target.address_id)
-                    for mesh_target in mesh_targets:preview("MR_MESH_LINK",mesh_target.device_id,mesh_target.address_id)
+                    if mesh_targets:
+                        from netconsole.backend.v2_product_mesh_cycle import MeshCycleTarget
+
+                        cycle_targets = []
+                        for target in mesh_targets:
+                            selected = preview("MR_MESH_LINK", target.device_id, target.address_id)
+                            if selected.kind != "mr":
+                                raise PermissionError("MR Mesh cycle requires an exact MR endpoint")
+                            cycle_targets.append(MeshCycleTarget(
+                                str(target.device_id), str(target.address_id), selected.role, selected.address,
+                            ))
+                        cycle_targets = tuple(cycle_targets)
+                        if selected_resident is not None:
+                            from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
+
+                            store = ProductSshCredentialStore(runtime_admission)
+                            resident_mr_targets = []
+                            for target in cycle_targets:
+                                device_id, address_id = int(target.device_id), int(target.address_id)
+                                status = store.status(device_id, address_id)
+                                if (status["configured"], status["unreadable"], status["role"], status["address"]) != (
+                                    True, False, target.role, target.address,
+                                ):
+                                    raise PermissionError("resident MR cycle saved credential unavailable")
+                                resident_mr_targets.append({"device_id": device_id, "address_id": address_id,
+                                                            "role": target.role, "address": target.address})
+                            if resident_recovery is not None and resident_mr_targets != resident_recovery.mr_cycle["targets"]:
+                                raise PermissionError("resident MR cycle endpoint changed since activation")
                     if ac_targets:
                         runtime_ac_resources.reserve_cycle(ac_cycle_owner, ac_targets)
                         with quick_ping_scope_lock:
@@ -4007,6 +4043,7 @@ def open_v2_persistent_catalog(
                         resident_intent = runtime_admission.append_resident_plan_event(
                             pending_action, plan=selected_resident[0], syslog_revision=syslog_revision,
                             source_id=selected_resident[1], generation_id=selected_resident[2], prior=resident_recovery,
+                            **({"mr_targets": resident_mr_targets} if resident_mr_targets is not None else {}),
                         )
                         resident_cycle_launch_id = resident_intent.launch_id
                     except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
@@ -4014,20 +4051,17 @@ def open_v2_persistent_catalog(
 
                 mesh_cycle_result=None
                 mesh_cycle_id = None
-                cycle_targets = ()
                 if mesh_targets:
-                    from netconsole.backend.v2_product_mesh_cycle import MeshCycleTarget
+                    resident_mr_cycle = resident_intent.mr_cycle if resident_intent is not None else None
+                    mesh_cycle_id = resident_mr_cycle["cycle_id"] if resident_mr_cycle is not None else token_hex(16)
+                    # A partial worker start can publish this ID before raising.
+                    aggregate_mesh_cycle_id = mesh_cycle_id
+                    mesh_cycle_result = {"owner": "mr_mesh_link", "status": "QUEUED", "cycle_id": mesh_cycle_id}
                     try:
-                        cycle_targets=tuple(MeshCycleTarget(str(target.device_id),str(target.address_id),
-                            selected_live_targets[("MR_MESH_LINK",target.device_id,target.address_id)]["role"],
-                            selected_live_targets[("MR_MESH_LINK",target.device_id,target.address_id)]["address"]) for target in mesh_targets)
-                        mesh_cycle_id=token_hex(16)
-                        # A partial worker start can publish this ID before raising.
-                        aggregate_mesh_cycle_id = mesh_cycle_id
-                        runtime_mr.cycle.start(mesh_cycle_id,cycle_targets,period,stop_group_on_failure=True)
-                        mesh_cycle_result={"owner":"mr_mesh_link","status":"QUEUED","cycle_id":mesh_cycle_id}
+                        if resident_mr_cycle is None:
+                            runtime_mr.cycle.start(mesh_cycle_id, cycle_targets, period, stop_group_on_failure=True)
                     except (OSError,RuntimeError,TypeError,ValueError,PermissionError):
-                        mesh_cycle_result={"owner":"mr_mesh_link","status":"UNCONFIRMED"}
+                        mesh_cycle_result["status"] = "UNCONFIRMED"
 
                 heartbeat_collides = heartbeat is not None and any(target.device_id==heartbeat[0] for target in targets)
                 results = []
@@ -4172,6 +4206,27 @@ def open_v2_persistent_catalog(
                                            for member in members):
                             return None
                         return "MR_MESH_ROUND_INCOMPLETE"
+
+                    def completed_mesh_rounds(members):
+                        # A non-observed terminal round is outside the verified prefix.
+                        return min((member["rounds_completed"] - int(
+                            member["last"] is not None and member["last"]["outcome"] != "OBSERVED"
+                        ) for member in members), default=0)
+
+                    verified_mixed_mr_rounds = 0
+
+                    def confirm_mixed_mr_round():
+                        nonlocal verified_mixed_mr_rounds
+                        while not round_stopping():
+                            members = selected_mesh_members()
+                            fault = mesh_members_fault(members)
+                            if fault is not None:
+                                return fault
+                            if completed_mesh_rounds(members) > verified_mixed_mr_rounds:
+                                verified_mixed_mr_rounds += 1
+                                return None
+                            (plan_stop if plan_stop is not None else quick_ping_stopping).wait(.1)
+                        return None
 
                     def mesh_cycle_fault():
                         fault = mesh_members_fault(selected_mesh_members())
@@ -4338,6 +4393,8 @@ def open_v2_persistent_catalog(
                                 fault = syslog_runtime_fault() or fault
                             if mesh_targets:
                                 fault = mesh_members_fault(selected_mesh_members()) or fault
+                                if fault is None and resident_mr_targets is not None:
+                                    fault = confirm_mixed_mr_round()
                                 if fault is not None:
                                     stop_mesh_cycle()
                         return outcomes, fault
@@ -4379,11 +4436,7 @@ def open_v2_persistent_catalog(
                             return 0, 0, fault
                         members = selected_mesh_members()
                         started = max((member["rounds_started"] for member in members), default=0)
-                        # The native member exits on its first non-observed terminal round.
-                        # Only the observed prefix shared by every exact member is complete.
-                        completed = min((member["rounds_completed"] - int(
-                            member["last"] is not None and member["last"]["outcome"] != "OBSERVED"
-                        ) for member in members), default=0)
+                        completed = completed_mesh_rounds(members)
                         fault = mesh_members_fault(members)
                         if fault is not None:
                             stop_mesh_cycle()
@@ -4395,6 +4448,12 @@ def open_v2_persistent_catalog(
                             stop_mesh_cycle()
                         return fault
 
+                    def activate_before_mr_dispatch():
+                        if round_stopping() or not activate_resident_intent():
+                            raise RuntimeError("resident MR activation remains unconfirmed")
+
+                    round_admissions = [{"owner": name, "status": "QUEUED"} for name in names]
+                    results.extend(round_admissions)
                     try:
                         unattended_cycles.start(period, None if mesh_only_plan else execute_admitted_round,
                                                 observe_rounds=observe_mesh_rounds if mesh_only_plan else None,
@@ -4403,15 +4462,21 @@ def open_v2_persistent_catalog(
                                                 check_wait=mesh_cycle_fault if mesh_targets and not mesh_only_plan else None,
                                                 allow_resume_after_resource_hold=not (mesh_targets or ac_targets) and resident_intent is None)
                         ac_cycle_started = ac_cycle_owner is not None
-                        results.extend({"owner":name,"status":"QUEUED"} for name in names)
-                    except (RuntimeError, ValueError, OSError):
+                        if resident_mr_targets is not None:
+                            runtime_mr.cycle.start_resident(
+                                mesh_cycle_id, cycle_targets, period, before_dispatch=activate_before_mr_dispatch,
+                            )
+                    except (RuntimeError, ValueError, OSError, TypeError, sqlite3.DatabaseError):
                         stop_mesh_cycle()
                         if mesh_cycle_result is not None:
                             mesh_cycle_result["status"] = "UNCONFIRMED"
-                        results.extend({"owner":name,"status":"UNCONFIRMED"} for name in names)
-                    if resident_intent is not None and activate_resident_intent():
-                        resident_activation_confirmed.set()
+                        for entry in round_admissions:
+                            entry["status"] = "UNCONFIRMED"
                     if resident_activation_gate is not None:
+                        if resident_mr_targets is None:
+                            activate_resident_intent()
+                        if resident_active is not None:
+                            resident_activation_confirmed.set()
                         resident_activation_gate.set()
                     return results
 
@@ -4710,9 +4775,10 @@ def open_v2_persistent_catalog(
                 finite_plan_stop_lock.release()
 
         def recover_resident_unattended_plan():
-            nonlocal resident_cycle_launch_id, resident_stop_pending
+            nonlocal resident_cycle_launch_id, resident_stop_pending, resident_mr_recovery_fault
             if runtime_admission is None:
                 return
+            intent = None
             try:
                 intent = runtime_admission.read_resident_plan_intent()
                 if intent is None:
@@ -4722,8 +4788,15 @@ def open_v2_persistent_catalog(
                     # exact resident plan that previously owned collection.
                     resident_stop_pending = intent
                     return
+                if intent.plan["mr_mesh_link"]:
+                    resident_cycle_launch_id = intent.launch_id
+                    if intent.mr_cycle is None:
+                        resident_mr_recovery_fault = "RESIDENT_MR_OWNER_UNBOUND"
+                        return
                 saved = read_saved_unattended_plan()["plan"]
                 if saved is None:
+                    if intent.plan["mr_mesh_link"]:
+                        resident_mr_recovery_fault = "RESIDENT_MR_RECOVERY_UNCONFIRMED"
                     return
                 if saved["period_seconds"] is None and (not saved["syslog"] or any(
                     saved[key] for key in ("quick_ping_targets", "heartbeat_targets", "mr_mesh_targets")
@@ -4731,6 +4804,8 @@ def open_v2_persistent_catalog(
                     return
                 resident_cycle_launch_id = intent.launch_id
                 if not intent.can_recover_in(runtime_admission.launch_id):
+                    if intent.plan["mr_mesh_link"] and intent.launch_id != runtime_admission.launch_id:
+                        resident_mr_recovery_fault = "RESIDENT_MR_RECOVERY_UNCONFIRMED"
                     return
                 payload = {
                     "quick_ping_targets": [{key: str(row[key]) for key in ("device_id", "address_id")}
@@ -4757,6 +4832,8 @@ def open_v2_persistent_catalog(
                 if any(result["status"] == "UNCONFIRMED" for result in results):
                     raise RuntimeError("resident unattended owner admission remains unconfirmed")
             except (HTTPException, OSError, PermissionError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError) as exc:
+                if intent is not None and intent.plan["mr_mesh_link"]:
+                    resident_mr_recovery_fault = "RESIDENT_MR_RECOVERY_UNCONFIRMED"
                 _logger.error(
                     "RESIDENT_UNATTENDED_RECOVERY_BLOCKED site=%s error=%s",
                     site.site_id, exc.__class__.__name__,
@@ -4765,7 +4842,7 @@ def open_v2_persistent_catalog(
         recover_resident_unattended_plan()
 
         def confirm_resident_revoke_locked() -> bool:
-            nonlocal resident_stop_pending, resident_cycle_launch_id
+            nonlocal resident_stop_pending, resident_cycle_launch_id, resident_mr_recovery_fault
             nonlocal resident_syslog_only_scope
             resident_stop = resident_stop_pending
             if resident_stop is None:
@@ -4788,6 +4865,7 @@ def open_v2_persistent_catalog(
             resident_cycle_launch_id = None
             resident_stop_pending = None
             resident_syslog_only_scope = None
+            resident_mr_recovery_fault = None
             return True
 
         def request_resident_stop_locked() -> bool:
