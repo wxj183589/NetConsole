@@ -117,11 +117,12 @@ def _normalize_operation_status(value):
 
 
 def _engineering_values(source, existing=None):
-    current = existing or {
+    values = {
         "project_phase": "unspecified", "debugging_status": "unspecified",
         "work_scope_status": "included",
     }
-    values = dict(current)
+    if existing:
+        values.update(existing)
     phase = source.get("建设阶段", "").strip()
     if phase:
         aliases = {"一期": "phase_1", "二期": "phase_2", "三期": "phase_3", "其他": "other", "未指定": "unspecified"}
@@ -423,9 +424,13 @@ def _write_device(db, row):
             if reason is None:
                 db.execute("DELETE FROM device_engineering_reasons WHERE device_id=?", (device_id,))
             else:
-                db.execute("INSERT INTO device_engineering_reasons(device_id,work_scope_reason,updated_at_ns) VALUES (?,?,?) "
-                           "ON CONFLICT(device_id) DO UPDATE SET work_scope_reason=excluded.work_scope_reason,updated_at_ns=excluded.updated_at_ns",
-                           (device_id, reason, updated_at_ns))
+                db.execute(
+                    "INSERT INTO device_engineering_reasons(device_id,work_scope_reason,updated_at_ns) VALUES (?,?,?) "
+                    "ON CONFLICT(device_id) DO UPDATE SET work_scope_reason=excluded.work_scope_reason, "
+                    "updated_at_ns=excluded.updated_at_ns "
+                    "WHERE device_engineering_reasons.work_scope_reason <> excluded.work_scope_reason",
+                    (device_id, reason, updated_at_ns),
+                )
     return device_id
 
 

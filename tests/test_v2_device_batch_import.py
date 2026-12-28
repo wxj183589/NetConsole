@@ -543,6 +543,42 @@ def test_native_device_import_persists_and_reads_back_work_scope_reason(admitted
 
     assert rows[0]["engineering_attributes"]["work_scope_reason"] == "当前工作说明"
     assert readback_device_import(admitted.site, destination, rows)[0]["engineering_attributes"]["work_scope_reason"] == "当前工作说明"
+    device_id = rows[0]["device_id"]
+
+    with closing(admitted.site._open("static")) as db:
+        assert db.execute("SELECT * FROM device_engineering_attributes WHERE device_id=?", (device_id,)).fetchone() is None
+        saved_reason = db.execute("SELECT * FROM device_engineering_reasons WHERE device_id=?", (device_id,)).fetchone()
+
+    def update(**values):
+        cells = row.copy()
+        cells[9:11] = ["", ""]
+        for field, value in values.items():
+            cells[header.index(field)] = value
+        source = "\t".join(header) + "\n" + "\t".join(cells) + "\n"
+        result = preview_device_import(admitted.site, source, destination, write_mode="UPDATE_ONLY")
+        assert result["errors"] == []
+        written = create_device_import(
+            admitted.site, source, destination, result["preview_digest"], write_mode="UPDATE_ONLY",
+        )
+        return readback_device_import(admitted.site, destination, written)[0]
+
+    changed = update(建设阶段="二期")
+    assert changed["device_id"] == device_id
+    assert changed["engineering_attributes"] == {
+        "project_phase": "phase_2", "debugging_status": "unspecified",
+        "work_scope_status": "included", "work_scope_reason": "当前工作说明",
+    }
+    with closing(admitted.site._open("static")) as db:
+        assert db.execute("SELECT * FROM device_engineering_reasons WHERE device_id=?", (device_id,)).fetchone() == saved_reason
+
+    cleared = update(当前工作状态说明="__CLEAR__")
+    assert cleared["engineering_attributes"] == {**changed["engineering_attributes"], "work_scope_reason": None}
+    with closing(admitted.site._open("static")) as db:
+        assert db.execute("SELECT * FROM device_engineering_reasons WHERE device_id=?", (device_id,)).fetchone() is None
+        assert db.execute(
+            "SELECT project_phase,debugging_status,work_scope_status FROM device_engineering_attributes WHERE device_id=?",
+            (device_id,),
+        ).fetchone() == ("phase_2", "unspecified", "included")
 
 
 @pytest.mark.parametrize("source_format", ["xlsx", "csv"])
