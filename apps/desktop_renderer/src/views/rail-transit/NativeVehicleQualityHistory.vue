@@ -70,6 +70,8 @@ function resetPage(): void {
 
 async function loadCatalog(): Promise<void> {
   catalogRequest?.abort()
+  catalogRequest = undefined
+  loadingCatalog.value = false
   resetPage()
   catalog.value = null
   assignmentId.value = ''
