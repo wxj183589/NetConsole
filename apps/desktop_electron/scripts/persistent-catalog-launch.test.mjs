@@ -273,14 +273,22 @@ test('selected Static import accepts an uncertain receipt and reports child exit
 })
 
 
-test('Product configuration-save schema upgrade requires a valid capability and confirmed close', async context => {
+test('Product schema upgrade requires a valid capability and confirmed close', async context => {
   const cases = [
     { name: 'rejects non-boolean upgrade', fields: { config_save_force_schema_upgrade: 'true' } },
     { name: 'rejects simultaneous write and upgrade', fields: { config_save_force_schema_upgrade: true, config_save_force_enabled: true } },
     { name: 'prepares the exact upgrade and confirms the clean close', fields: { config_save_force_schema_upgrade: true }, closed: true },
     { name: 'withholds confirmation without the closed receipt', fields: { config_save_force_schema_upgrade: true }, closed: false },
+    { name: 'rejects non-boolean device diagnostic upgrade', fields: { device_diagnostic_schema_upgrade: 'true' } },
+    { name: 'prepares the exact device diagnostic upgrade and confirms the clean close',
+      fields: { device_diagnostic_schema_upgrade: true }, closed: true,
+      method: 'prepareDeviceDiagnosticSchemaUpgrade', capability: 'DEVICE_DIAGNOSTIC_SCHEMA_V1' },
+    { name: 'withholds device diagnostic upgrade confirmation without the closed receipt',
+      fields: { device_diagnostic_schema_upgrade: true }, closed: false,
+      method: 'prepareDeviceDiagnosticSchemaUpgrade', capability: 'DEVICE_DIAGNOSTIC_SCHEMA_V1' },
   ]
-  for (const { name, fields, closed } of cases) {
+  for (const { name, fields, closed, method = 'prepareConfigSaveForceSchemaUpgrade',
+    capability = 'CONFIG_SAVE_FORCE_SCHEMA_V1' } of cases) {
     await context.test(name, async subtest => {
       const child = new EventEmitter()
       child.stdin = new EventEmitter()
@@ -331,12 +339,12 @@ test('Product configuration-save schema upgrade requires a valid capability and 
         const owned = await launching
         assert.equal(owned.prepareConfigSaveForce, undefined)
         assert.equal(owned.prepareConfigSchemaUpgrade, undefined)
-        const prepared = await owned.prepareConfigSaveForceSchemaUpgrade(root)
+        const prepared = await owned[method](root)
         const prepareId = commands[1].request_id
         const launchId = commands[0].launch_id
         assert.match(prepareId, /^[0-9a-f]{32}$/)
         assert.deepEqual(commands[1], { command: 'prepare-config-schema-upgrade', request_id: prepareId,
-          site_id: '8', launch_id: launchId, backup_parent: root, capability: 'CONFIG_SAVE_FORCE_SCHEMA_V1' })
+          site_id: '8', launch_id: launchId, backup_parent: root, capability })
         assert.equal(prepared.target, target)
         assert.equal(owned.configSchemaUpgradeConfirmed, false)
         const result = prepared.run()
