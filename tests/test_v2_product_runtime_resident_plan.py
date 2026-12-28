@@ -144,7 +144,7 @@ def test_resident_plan_history_survives_runtime_admission_reopen(monkeypatch, tm
         )
 
 
-def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeypatch, tmp_path, enrolled):
+def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeypatch, tmp_path, enrolled, caplog):
     import json
     import sqlite3
     from contextlib import closing
@@ -248,12 +248,12 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
     headers = {"x-netconsole-session": "a" * 32}
     base_scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
     chosen = {"device_id": "11", "address_id": "22"}
-    heartbeat_target = {"device_id": "33", "address_id": "23"}
+    heartbeat_targets = [{"device_id": "33", "address_id": "23"}, {"device_id": "44", "address_id": "24"}]
     base = "/api/v2/integer/"
     plan_route = base + "unattended/plan"
     start_payload = {
         "quick_ping_targets": [chosen],
-        "heartbeat_targets": [heartbeat_target],
+        "heartbeat_targets": heartbeat_targets,
         "syslog": False,
         "syslog_revision": None,
         "period_seconds": 3600,
@@ -263,7 +263,7 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
         "syslog_enabled": False,
         "period_seconds": 3600,
         "quick_ping": [{"device_id": 11, "address_id": 22}],
-        "heartbeat": [{"device_id": 33, "address_id": 23}],
+        "heartbeat": [{"device_id": 33, "address_id": 23}, {"device_id": 44, "address_id": 24}],
         "mr_mesh_link": [],
     }
     start_count = 0
@@ -288,12 +288,35 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
         first_intent = owned.read_resident_plan_intent()
         assert first_intent.action == "ACTIVE" and first_intent.plan == plan
         start_count = len(actual_runs)
-        assert start_count == 2
+        assert start_count == 3
         _wait(lambda: first_app.state.probe_owned_shutdown() == "closed")
 
     # Close native owners as a process restart would, leaving durable ACTIVE
     # intent available for the next backend launch to claim and resume.
     assert owned.read_resident_plan_intent().action == "ACTIVE"
+
+    refused = ProductRuntimeAdmission(owned._selection, owned.static_receipt, "c" * 32)
+    refused_scope = base_scope | {"launch_id": refused.launch_id}
+
+    preview_target = refused.preview_target
+
+    def reject_target(device_id, address_id):
+        if (device_id, address_id) == (44, 24):
+            raise PermissionError("synthetic preflight rejection")
+        return preview_target(device_id, address_id)
+
+    with monkeypatch.context() as rejected_preflight:
+        rejected_preflight.setattr(refused, "preview_target", reject_target)
+        with catalog.open_v2_persistent_catalog(
+            refused.enrollment, session_token="a" * 32, launch_id=refused.launch_id,
+            runtime_admission=refused, live_static_enrollment=refused.live_static_enrollment,
+        ) as refused_app, TestClient(refused_app) as refused_client:
+            cycle = refused_client.get(base + "unattended/status", params=refused_scope, headers=headers).json()["cycle"]
+            assert cycle["rounds_started"] == 0
+            assert "RESIDENT_UNATTENDED_RECOVERY_BLOCKED" in caplog.text
+            assert len(actual_runs) == start_count
+            assert refused.read_resident_plan_intent() == first_intent
+            _wait(lambda: refused_app.state.probe_owned_shutdown() == "closed")
 
     reopened = ProductRuntimeAdmission(owned._selection, owned.static_receipt, "b" * 32)
     recovered_scope = base_scope | {"launch_id": reopened.launch_id}
@@ -307,7 +330,7 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
         assert recovered.plan == plan
         cycle = recovered_client.get(base + "unattended/status", params=recovered_scope, headers=headers).json()["cycle"]
         assert cycle["rounds_started"] == cycle["rounds_completed"] == 1
-        assert len(actual_runs) == start_count + 2
+        assert len(actual_runs) == start_count + 3
         assert recovered_client.post(base + "unattended/start", params=recovered_scope, headers=headers, json=start_payload).status_code == 409
 
         tasks = recovered_client.get(base + "unattended/tasks", params=recovered_scope, headers=headers)
@@ -321,19 +344,23 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
         assert quick_history.status_code == 200, quick_history.text
         assert [fact["probe_sequence"] for fact in quick_history.json()["facts"]] == [0, 1, 2]
 
-        _wait(lambda: recovered_client.get(base + "unattended/status", params=recovered_scope, headers=headers)
-              .json()["heartbeat_batch"]["items"][0]["observed"] == 1)
-        heartbeat_item = recovered_client.get(base + "unattended/status", params=recovered_scope, headers=headers).json()["heartbeat_batch"]["items"][0]
-        assert heartbeat_item["state"] in {"COMPLETED", "PARTIAL"}
+        heartbeat_items = recovered_client.get(
+            base + "unattended/status", params=recovered_scope, headers=headers,
+        ).json()["heartbeat_batch"]["items"]
+        assert len(heartbeat_items) == len(heartbeat_targets)
+        current_targets = []
         with closing(sqlite3.connect(leaf / "history.sqlite3")) as db:
-            fact = db.execute("SELECT * FROM heartbeat_facts WHERE run_id=?", (heartbeat_item["run_id"],)).fetchone()
-        assert fact is not None and fact[2] == owned.enrollment.site_id
-        current = recovered_client.post(base + "heartbeat/current", params=recovered_scope, headers=headers, json={
-            "targets": [{"device_id": str(fact[5]), "address_id": str(fact[6]), "role": fact[7],
-                          "source_id": str(fact[3]), "generation_id": str(fact[4])}],
-        })
+            for item, target in zip(heartbeat_items, heartbeat_targets, strict=True):
+                assert item["observed"] == 1 and item["state"] in {"COMPLETED", "PARTIAL"}
+                fact = db.execute("SELECT * FROM heartbeat_facts WHERE run_id=?", (item["run_id"],)).fetchone()
+                assert fact is not None and fact[2] == owned.enrollment.site_id
+                assert (str(fact[5]), str(fact[6])) == (target["device_id"], target["address_id"])
+                current_targets.append({**target, "role": fact[7], "source_id": str(fact[3]), "generation_id": str(fact[4])})
+        current = recovered_client.post(
+            base + "heartbeat/current", params=recovered_scope, headers=headers, json={"targets": current_targets},
+        )
         assert current.status_code == 200, current.text
-        assert current.json()["current"][0]["status"] == "REPLY"
+        assert [row["status"] for row in current.json()["current"]] == ["REPLY", "REPLY"]
         _wait(lambda: recovered_client.post(base + "unattended/stop", params=recovered_scope, headers=headers).status_code == 200)
         assert reopened.read_resident_plan_intent() is None
         event_files = sorted(control.glob(f"unattended-resident-plan-{owned.enrollment.site_id}-*.json"))
@@ -345,5 +372,6 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
     raw_files = [path for path in (leaf / "raw").rglob("*") if path.is_file()]
     assert raw_files
     with closing(sqlite3.connect(leaf / "history.sqlite3")) as db:
-        assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (2,)
-    assert_synthetic_heartbeat_identity(leaf, heartbeat_item["run_id"], [(33, 23)])
+        assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (4,)
+    for item, target in zip(heartbeat_items, heartbeat_targets, strict=True):
+        assert_synthetic_heartbeat_identity(leaf, item["run_id"], [(int(target["device_id"]), int(target["address_id"]))])
