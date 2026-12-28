@@ -271,6 +271,7 @@ def _hold_running_channel_busy_round(monkeypatch, runtime, owner, pin, client, s
 @pytest.mark.parametrize("recovery_case", [
     "active", "heartbeat-claim-race", "quick-ping-claim-race", "mixed-interrupted", "active-revoke-failure", "active-revoke-uncertain",
     "active-channel-busy-revoke", "interrupted-stop", "interrupted-stop-saved-change",
+    "local-revoke-failure", "local-revoke-uncertain",
     "closed-stop-quick-ping", "closed-stop-heartbeat", "closed-stop-mixed", "closed-stop-wrong-owner",
 ])
 def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeypatch, tmp_path, enrolled, caplog, recovery_case):
@@ -731,6 +732,50 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
             )
             assert current.status_code == 200, current.text
             assert [row["status"] for row in current.json()["current"]] == ["REPLY"] * len(current_targets)
+        if recovery_case in {"local-revoke-failure", "local-revoke-uncertain"}:
+            original_append = reopened.append_resident_plan_event
+            stop_path = base + "unattended/cycle/stop"
+            generation = cycle["generation"]
+            evidence_before_stop = probe_evidence()
+
+            def interrupt_revoke(action, **kwargs):
+                if action != "REVOKED":
+                    return original_append(action, **kwargs)
+                if recovery_case == "local-revoke-uncertain":
+                    original_append(action, **kwargs)
+                raise OSError("injected local plan revoke interruption")
+
+            def reach_revoke():
+                result = recovered_client.post(stop_path, params=recovered_scope, headers=headers, json={"generation": generation})
+                assert result.status_code in {202, 503}, result.text
+                return result.status_code == 503
+
+            with monkeypatch.context() as interrupted:
+                interrupted.setattr(reopened, "append_resident_plan_event", interrupt_revoke)
+                _wait(reach_revoke)
+
+            pending = recovered_client.get(base + "unattended/status", params=recovered_scope, headers=headers).json()
+            assert pending["state"] == "OPEN" and pending["terminal_for_launch"] is False
+            assert pending["cycle"]["generation"] == generation and not pending["cycle"]["active"]
+            assert pending["cycle"]["state"] == "STOPPING"
+            assert pending["cycle"]["local_stop_pending"] and pending["cycle"]["local_stop_available"]
+            assert pending["aggregate_start_available"] is False and "quick_ping" in pending["aggregate_reserved_owners"]
+            if recovery_case == "local-revoke-failure":
+                assert reopened.read_resident_plan_intent().action == "STOP_REQUESTED"
+            else:
+                assert reopened.read_resident_plan_intent() is None
+            stale = recovered_client.post(stop_path, params=recovered_scope, headers=headers, json={"generation": generation + 1})
+            assert stale.status_code == 409, stale.text
+            assert recovered_client.post(base + "unattended/start", params=recovered_scope, headers=headers, json=start_payload).status_code == 409
+            assert recovered_client.post(base + "quick-ping/start", params=recovered_scope, headers=headers, json=chosen).status_code == 409
+
+            result = recovered_client.post(stop_path, params=recovered_scope, headers=headers, json={"generation": generation})
+            assert result.status_code == 200, result.text
+            stopped_cycle = result.json()["cycle"]
+            assert stopped_cycle["state"] == "STOPPED" and stopped_cycle["generation"] == generation
+            assert not stopped_cycle["local_stop_pending"] and not stopped_cycle["local_stop_available"]
+            assert result.json()["aggregate_start_available"] is True
+            assert len(actual_runs) == 2 * start_count and probe_evidence() == evidence_before_stop
         if channel_busy or recovery_case in {"active-revoke-failure", "active-revoke-uncertain"}:
             original_append = reopened.append_resident_plan_event
             attempted = []
