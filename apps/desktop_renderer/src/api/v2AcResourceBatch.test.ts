@@ -37,4 +37,10 @@ describe('AC/FIT-AP resource batch status API', () => {
     mocks.apiRequest.mockResolvedValue({ ...running, items: [{ ...item, state: 'raw_only', fact_count: 1 }] })
     await expect(getAcResourceBatch(scope)).rejects.toThrow('AC/FIT-AP 批量持久证据无效')
   })
+
+  it('rejects another batch from the same site and launch during exact readback', async () => {
+    mocks.apiRequest.mockResolvedValueOnce({ ...running, batch_id: 'd'.repeat(32) }).mockResolvedValueOnce(running)
+    await expect(getAcResourceBatch(scope, undefined, batchId)).rejects.toThrow('AC/FIT-AP 批量范围无效')
+    await expect(getAcResourceBatch(scope, undefined, batchId)).resolves.toEqual(running)
+  })
 })

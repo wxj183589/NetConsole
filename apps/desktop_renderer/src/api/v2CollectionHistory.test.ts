@@ -1,9 +1,56 @@
-import { describe, expect, it, vi } from 'vitest'
-import { getV2CollectionHistory, getV2CollectionTaskStatus, getV2ImportedMrMeshHistory } from './v2CollectionHistory'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { getV2CollectionHistory, getV2CollectionTaskStatus, getV2ImportedMrMeshHistory, getV2QuickPingHistoryRawEvidence } from './v2CollectionHistory'
 import { decodeV2HistoryRawText } from './v2HistoryRawText'
 
 const mocks = vi.hoisted(() => ({ apiRequest: vi.fn() }))
 vi.mock('./client', () => mocks)
+
+afterEach(() => vi.unstubAllGlobals())
+
+const rawScope = { siteId: '41', launchId: 'a'.repeat(32) }
+const quickPingReference = { task_id: '9007199254740993', collection_id: '9007199254740994', sequence: 0,
+  capture_launch_id: 'c'.repeat(32), receipt_sha256: 'b'.repeat(64) }
+
+describe('Quick Ping History Raw evidence', () => {
+  it.each([rawScope.launchId, quickPingReference.capture_launch_id])('reads the exact probe captured under launch %s', async captureLaunch => {
+    const payload = new TextEncoder().encode('{"probe_sequence":0}')
+    const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', payload))
+    const digest = Array.from(hash, byte => byte.toString(16).padStart(2, '0')).join('')
+    const fetchRaw = vi.fn(async (_path: string, _options: RequestInit) => new Response(payload, { headers: {
+      'cache-control': 'no-store', 'x-netconsole-raw-receipt-sha256': quickPingReference.receipt_sha256,
+      'x-netconsole-raw-payload-sha256': digest,
+    } }))
+    vi.stubGlobal('fetch', fetchRaw)
+    const signal = new AbortController().signal
+    await expect(getV2QuickPingHistoryRawEvidence(rawScope, { ...quickPingReference, capture_launch_id: captureLaunch }, signal)).resolves.toEqual(payload)
+    const [path, options] = fetchRaw.mock.calls[0]!
+    const url = new URL(path, 'http://localhost')
+    expect(url.pathname).toBe('/api/v2/integer/quick-ping/history/9007199254740993/raw')
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      site_id: '41', launch_id: rawScope.launchId, session_id: '9007199254740994', probe_sequence: '0',
+      receipt_sha256: quickPingReference.receipt_sha256,
+      ...(captureLaunch !== rawScope.launchId ? { prior_launch_id: captureLaunch } : {}),
+    })
+    expect(options).toMatchObject({ signal, redirect: 'error' })
+  })
+
+  it.each([{ capture_launch_id: undefined }, { sequence: 3 }, { collection_id: '0' }, { receipt_sha256: 'bad' }])(
+    'rejects invalid exact probe proof %j before requesting bytes', async invalid => {
+      const fetchRaw = vi.fn()
+      vi.stubGlobal('fetch', fetchRaw)
+      await expect(getV2QuickPingHistoryRawEvidence(rawScope, { ...quickPingReference, ...invalid })).rejects.toThrow('Raw')
+      expect(fetchRaw).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each(['c'.repeat(64), quickPingReference.receipt_sha256])('refuses mismatched receipt or payload evidence', async receipt => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('tampered raw', { headers: {
+      'cache-control': 'no-store', 'x-netconsole-raw-receipt-sha256': receipt,
+      'x-netconsole-raw-payload-sha256': 'd'.repeat(64),
+    } })))
+    await expect(getV2QuickPingHistoryRawEvidence(rawScope, quickPingReference)).rejects.toThrow('SHA-256')
+  })
+})
 
 const emptyPage = () => ({
   site_id: 1, launch_id: 'a'.repeat(32), operation: 'SWITCH_LLDP', device_id: 4, address_id: 5,

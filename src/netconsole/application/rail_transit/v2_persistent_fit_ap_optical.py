@@ -362,7 +362,7 @@ def read_native_fit_ap_optical_history(site, root, *, fit_ap_id, address_id, rol
             rows=_fit_ap_optical_rows(payload)
             if len(rows)!=item.fact_count:
                 raise ValueError("native optical History observed count differs")
-            results.append({"task_id":encode_id(item.task_id),"source_id":encode_id(item.source_id),
+            results.append({"task_id":encode_id(item.task_id),"ac_id":encode_id(request.ac_id),"source_id":encode_id(item.source_id),
                 "generation_id":encode_id(item.generation_id),"captured_at_ns":str(stamp),
                 "completed_at_ns":str(item.observed_at_ns),"role":item.role,"address":address,
                 "raw_receipt_sha256":item.raw_receipt_sha256,

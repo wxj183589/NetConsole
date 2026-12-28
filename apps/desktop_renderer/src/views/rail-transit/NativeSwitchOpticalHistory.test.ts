@@ -114,6 +114,52 @@ it('default exclusive upper minute includes the just-collected sample',async()=>
     expect(wrapper.findAll('tbody tr')).toHaveLength(1)
   }finally{wrapper.unmount();vi.useRealTimers()}
 })
+it('refreshes a queried port after a newer Current observation and advances the default window', async () => {
+  vi.setSystemTime(new Date('2026-12-20T10:10:42'))
+  const empty = { ...page, items: [], scanned_count: 0, next_cursor: null }
+  mocks.apiRequest.mockReset().mockResolvedValueOnce(empty).mockResolvedValueOnce({
+    ...empty, items: [{ ...item, observed_at_ns: later }], scanned_count: 1,
+  })
+  const wrapper = mount(Panel, { props: { ...props, observedAtNs: stamp } })
+  try {
+    expect(mocks.apiRequest).not.toHaveBeenCalled()
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('tbody tr')).toHaveLength(0)
+
+    vi.setSystemTime(new Date('2026-12-20T10:20:42'))
+    await wrapper.setProps({ observedAtNs: later })
+    await flushPromises()
+
+    const url = new URL(mocks.apiRequest.mock.calls[1]![0], 'http://localhost')
+    expect(url.searchParams.get('device_id')).toBe(props.deviceId)
+    expect(url.searchParams.get('address_id')).toBe(props.addressId)
+    expect(url.searchParams.get('interface')).toBe(props.interfaceName)
+    expect(url.searchParams.get('before_ns')).toBe(String(BigInt(new Date('2026-12-20T10:21:00').getTime()) * 1000000n))
+    expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+  } finally { wrapper.unmount(); vi.useRealTimers() }
+})
+
+it('reuses an explicit window and does not reload the old query for a different port', async () => {
+  const empty = { ...page, items: [], scanned_count: 0, next_cursor: null }
+  mocks.apiRequest.mockReset().mockResolvedValue(empty)
+  const wrapper = mount(Panel, { props: { ...props, observedAtNs: stamp } })
+  await wrapper.findAll('input')[0]!.setValue('2026-12-20T09:00')
+  await wrapper.findAll('input')[1]!.setValue('2026-12-20T11:00')
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+  await wrapper.setProps({ observedAtNs: later })
+  await flushPromises()
+  expect(mocks.apiRequest).toHaveBeenCalledTimes(2)
+  expect(mocks.apiRequest.mock.calls[1]![0]).toBe(mocks.apiRequest.mock.calls[0]![0])
+
+  await wrapper.setProps({ addressId: '904', observedAtNs: stamp })
+  await flushPromises()
+  expect(mocks.apiRequest).toHaveBeenCalledTimes(2)
+  expect(wrapper.find('table').exists()).toBe(false)
+  wrapper.unmount()
+})
+
 it.each([Number.MAX_SAFE_INTEGER+1,'12','9223372036854775808','+12'])('rejects noncanonical wire task identity %s',async(task_id)=>{
   mocks.apiRequest.mockReset().mockResolvedValueOnce({...page,items:[{...item,task_id}]})
   const wrapper=mount(Panel,{props})

@@ -137,6 +137,7 @@ def build_v2_unattended_history_export(
     read_history: Callable,
     read_task: Callable,
     read_raw: Callable,
+    role: str | None = None,
 ) -> bytes:
     """Return one complete JSON file, or fail before returning any bytes.
 
@@ -160,6 +161,8 @@ def build_v2_unattended_history_export(
         raise ValueError("Syslog V2 导出仅接受明确的整站范围，不接受设备、地址或运行筛选")
     if operation == "HEARTBEAT" and (device_id is None or address_id is None):
         raise ValueError("Heartbeat V2 导出必须指定整数设备和管理地址")
+    if role is not None and (operation != "HEARTBEAT" or role not in {"PRIMARY", "BACKUP"}):
+        raise ValueError("所选 Heartbeat 管理地址角色无效")
 
     history_scope = {
         "operation": operation,
@@ -171,6 +174,8 @@ def build_v2_unattended_history_export(
     }
     if collection_id is not None:
         history_scope["collection_id"] = collection_id
+    if role is not None:
+        history_scope["role"] = role
     rows = read_history(site, **history_scope)
     if not rows:
         raise LookupError("所选范围没有已提交的 V2 History")
@@ -216,6 +221,7 @@ def build_v2_unattended_history_export(
         "evidence": "V2_TASKS_HISTORY_RAW_FACTS_RECONCILED",
         "site_id": str(site.site_id),
         "operation": operation,
+        **({"role": role} if role is not None else {}),
         **({"collection_id": collection_id} if collection_id is not None else {}),
         "interval": {"from": from_at, "before": before_at, "end_inclusive": False},
         "items": items,

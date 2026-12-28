@@ -1257,6 +1257,7 @@ def open_v2_persistent_catalog(
                 "device_port_create_enabled": ordinary_static_write,
                 "device_port_batch_create_enabled": ordinary_static_write,
                 "fit_ap_controller_create_enabled": ordinary_static_write,
+                "fit_ap_controller_replace_enabled": ordinary_static_write,
                 "device_backup_add_enabled": ordinary_static_write,
                 "device_primary_add_enabled": ordinary_static_write,
                 "organization_rename_enabled": ordinary_static_write,
@@ -2586,24 +2587,44 @@ def open_v2_persistent_catalog(
             return {**binding,**result}
 
         @app.post("/api/v2/integer/catalog/devices/{device_id}/fit-ap-controller")
-        def add_fit_ap_controller(request:Request,response:Response,site_id:str,requested_launch_id:str,device_id:str,payload:object=Body(...)):
+        @app.put("/api/v2/integer/catalog/devices/{device_id}/fit-ap-controller")
+        def write_fit_ap_controller(request:Request,response:Response,site_id:str,requested_launch_id:str,device_id:str,payload:object=Body(...)):
             writer=write_scope(site_id,response,metadata=True)
             if writer is not runtime_metadata:
                 raise HTTPException(403,"ordinary native engineering assignment unavailable",headers=_NO_STORE)
             if requested_launch_id!=launch_id or sorted(key for key,_ in request.query_params.multi_items())!=["requested_launch_id","site_id"]:
                 raise HTTPException(409,"engineering assignment scope changed",headers=_NO_STORE)
-            if type(payload) is not dict or set(payload)!={"ap_name","ap_org_id","ac_id","ac_name","ac_org_id","ac_primary_address","ac_backup_address"} or any(type(payload[k]) is not str for k in ("ap_name","ac_name","ac_id")):
+            replacing = request.method == "PUT"
+            keys = {"ap_name","ap_org_id","ac_id","ac_name","ac_org_id","ac_primary_address","ac_backup_address"}
+            strings = {"ap_name", "ac_name", "ac_id"}
+            if replacing:
+                keys.add("expected_ac_id")
+                strings.add("expected_ac_id")
+            if type(payload) is not dict or set(payload) != keys or any(type(payload[k]) is not str for k in strings):
                 raise HTTPException(422,"explicit registered AP and AC required",headers=_NO_STORE)
-            from netconsole.repositories.v2_persistent_fit_ap_assignment import register_fit_ap_controller,readback_fit_ap_controller
+            from netconsole.repositories.v2_persistent_fit_ap_assignment import (
+                register_fit_ap_controller, replace_fit_ap_controller, readback_fit_ap_controller,
+            )
             from netconsole.repositories.v2_persistent_device_batch import _id,BatchScopeChanged
             try:
                 ap_id=_id(device_id);ac_id=_id(payload["ac_id"]);ap_org=_id(payload["ap_org_id"],True);ac_org=_id(payload["ac_org_id"],True)
                 if any(value is not None and (type(value) is not str or not 1<=len(value)<=45) for value in (payload["ac_primary_address"],payload["ac_backup_address"])):
                     raise ValueError("exact selected AC address snapshot required")
-                mutate(writer,lambda current:register_fit_ap_controller(current,ap_id,payload["ap_name"],ap_org,ac_id,payload["ac_name"],ac_org,payload["ac_primary_address"],payload["ac_backup_address"]))
-                with runtime_metadata.hold_site() as (current,_,__):result=readback_fit_ap_controller(current,ap_id,ac_id)
+                args = (ap_id, payload["ap_name"], ap_org, ac_id, payload["ac_name"], ac_org,
+                        payload["ac_primary_address"], payload["ac_backup_address"])
+                if replacing:
+                    expected_ac_id = _id(payload["expected_ac_id"])
+                    pending_optical = runtime_optical.hold_fit_ap_reassignment() if runtime_optical is not None else nullcontext()
+                    with pending_optical:
+                        mutate(writer, lambda current: replace_fit_ap_controller(current, *args, expected_ac_id=expected_ac_id))
+                else:
+                    mutate(writer, lambda current: register_fit_ap_controller(current, *args))
+                with runtime_metadata.hold_site() as (current, _, __):
+                    result = readback_fit_ap_controller(current, ap_id, ac_id)
             except BatchScopeChanged as exc:
                 raise HTTPException(409,str(exc),headers=_NO_STORE) from None
+            except OSError as exc:
+                raise HTTPException(409, "FIT-AP controller operation unavailable or readback unconfirmed", headers=_NO_STORE) from exc
             except ValueError as exc:
                 raise HTTPException(400,str(exc),headers=_NO_STORE) from None
             return {**binding,**result}
@@ -3295,10 +3316,12 @@ def open_v2_persistent_catalog(
             with quick_ping_scope_lock:
                 aggregate_pending = result is None and aggregate_start_lock.locked()
                 cycle_status = unattended_cycles.snapshot()
+                cycle_reserved = (cycle_status["active"] or cycle_status["local_stop_pending"]
+                                  or cycle_status["local_stop_available"])
                 cycle_status["syslog_ownership"] = ("OWNED" if cycle_syslog_scope is not None else
                     "RETAINED_INDEPENDENT" if cycle_syslog_external else "NONE")
                 reserved_owners = []
-                if aggregate_pending or cycle_status["active"] or cycle_status["local_stop_pending"]:
+                if aggregate_pending or cycle_reserved:
                     if aggregate_quick_ping_selected:
                         reserved_owners.append("quick_ping")
                     if aggregate_heartbeat_selected:
@@ -3308,14 +3331,14 @@ def open_v2_persistent_catalog(
                 "state": state, "terminal_for_launch": stopping,
                 "aggregate_request_pending": aggregate_pending,
                 "aggregate_start_available": (runtime_admission is not None and state == "OPEN"
-                    and not aggregate_pending and not cycle_status["active"] and not cycle_status["local_stop_pending"]
+                    and not aggregate_pending and not cycle_reserved
                     and not runtime_heartbeat_batch.busy and runtime_admission.local_source_state() == "READY"),
                 **({"cycle": cycle_status, "heartbeat_batch": hb_batch_state,"mr_mesh_cycle":mr_mesh_cycle,
                     "live_targets": live_scope_targets, "aggregate_reserved_owners": reserved_owners}
                    if runtime_admission is not None else {}),
                 **({"ground_syslog_run": ground_listener} if ground_listener is not None
                     and (state == "OPEN" or (state == "DRAINED" and ground_listener["state"] == "ARCHIVED"))
-                    and not aggregate_pending and not cycle_status["active"] and not cycle_status["local_stop_pending"] else {}),
+                    and not aggregate_pending and not cycle_reserved else {}),
                 **({"ground_syslog_terminal_recovery": recovery_receipt} if recovery_receipt is not None else {}),
                 "availability": (
                     "EMPTY" if configured_count == 0 else
@@ -3729,14 +3752,16 @@ def open_v2_persistent_catalog(
                 return selected_plan, source.source_id, source.generation_id
 
         resident_cycle_drain_confirmed = False
-        resident_cycle_admitted = False
+        # A superseded Catalog can drain its own resources, but cannot revoke
+        # the successor's persistent intent.
+        resident_cycle_launch_id = None
 
         def start_unattended_plan(response, site_id, requested_launch, targets, heartbeat, heartbeat_targets, mesh_targets, syslog_revision, period, *, resident_recovery=None):
             """Use existing admitted owners; never launch a duplicate scheduler or hidden test route."""
             nonlocal aggregate_quick_ping_selected, aggregate_heartbeat_selected, aggregate_single_heartbeat_selected,aggregate_mesh_selected
             nonlocal cycle_syslog_scope,cycle_syslog_external
             nonlocal resident_cycle_drain_confirmed
-            nonlocal resident_cycle_admitted
+            nonlocal resident_cycle_launch_id
             with quick_ping_scope_lock:
                 if (runtime_admission is None or quick_ping_stopping.is_set()
                         or unattended_cycles.reserved or runtime_plan_write.locked() or ((heartbeat is not None or heartbeat_targets) and (runtime_heartbeat_request.locked() or runtime_heartbeat_stop_request.locked()))
@@ -3757,20 +3782,14 @@ def open_v2_persistent_catalog(
                                        if selected_resident is not None else None)
                 except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
                     raise HTTPException(503, "resident unattended lifecycle is unconfirmed", headers=_NO_STORE) from None
+                resident_intent = None
                 if resident_recovery is not None:
                     if (selected_resident is None or latest_resident is None
                             or latest_resident.record_sha256 != resident_recovery.record_sha256
-                            or latest_resident.action != "ACTIVE"):
+                            or not latest_resident.can_recover_in(runtime_admission.launch_id)):
                         raise HTTPException(409, "resident unattended recovery scope changed", headers=_NO_STORE)
-                    resident_intent = runtime_admission.append_resident_plan_event(
-                        "RECOVERY_CLAIM", plan=selected_resident[0], syslog_revision=syslog_revision,
-                        source_id=selected_resident[1], generation_id=selected_resident[2], prior=resident_recovery,
-                    )
-                    resident_cycle_admitted = True
-                else:
-                    if latest_resident is not None:
-                        raise HTTPException(409, "resident unattended lifecycle requires confirmed stop", headers=_NO_STORE)
-                    resident_intent = None
+                elif latest_resident is not None:
+                    raise HTTPException(409, "resident unattended lifecycle requires confirmed stop", headers=_NO_STORE)
                 if targets and runtime_quick_ping_request.locked():
                     raise HTTPException(409, "Quick Ping owner is already admitted", headers=_NO_STORE)
                 if collection_resources.status()["action"] in {"STOP_CAPTURE", "HOLD_NEW_CAPTURE"}:
@@ -3852,13 +3871,16 @@ def open_v2_persistent_catalog(
                     live_targets.clear()
                     live_targets.update(selected_live_targets)
 
-                if selected_resident is not None and resident_recovery is None:
+                if selected_resident is not None:
+                    # A preflight refusal must leave the prior ACTIVE intent
+                    # available for the next launch to recover.
+                    pending_action = "RECOVERY_CLAIM" if resident_recovery is not None else "START_PENDING"
                     try:
                         resident_intent = runtime_admission.append_resident_plan_event(
-                            "START_PENDING", plan=selected_resident[0], syslog_revision=syslog_revision,
-                            source_id=selected_resident[1], generation_id=selected_resident[2],
+                            pending_action, plan=selected_resident[0], syslog_revision=syslog_revision,
+                            source_id=selected_resident[1], generation_id=selected_resident[2], prior=resident_recovery,
                         )
-                        resident_cycle_admitted = True
+                        resident_cycle_launch_id = resident_intent.launch_id
                     except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
                         raise HTTPException(409, "resident unattended admission could not be confirmed", headers=_NO_STORE) from None
 
@@ -4100,7 +4122,8 @@ def open_v2_persistent_catalog(
 
                     try:
                         unattended_cycles.start(period, execute_admitted_round, local_stop=plan_stop,
-                                                check_renewal=syslog_runtime_fault if syslog_revision is not None else None)
+                                                check_renewal=syslog_runtime_fault if syslog_revision is not None else None,
+                                                allow_resume_after_resource_hold=not mesh_targets and resident_intent is None)
                         results.extend({"owner":name,"status":"QUEUED"} for name in names)
                     except (RuntimeError, ValueError, OSError):
                         results.extend({"owner":name,"status":"UNCONFIRMED"} for name in names)
@@ -4319,14 +4342,14 @@ def open_v2_persistent_catalog(
             nonlocal aggregate_mesh_selected
             nonlocal ground_syslog_archive_confirmed
             nonlocal resident_cycle_drain_confirmed
-            nonlocal resident_cycle_admitted
+            nonlocal resident_cycle_launch_id
             if not finite_plan_stop_lock.acquire(blocking=False):
                 raise HTTPException(409,"finite plan stop already being checked",headers=_NO_STORE)
             try:
                 resident_stop = None
-                if runtime_admission is not None and resident_cycle_admitted:
+                if runtime_admission is not None and resident_cycle_launch_id is not None:
                     resident = runtime_admission.read_resident_plan_intent()
-                    if resident is not None and resident.action in {
+                    if resident is not None and resident.launch_id == resident_cycle_launch_id and resident.action in {
                         "START_PENDING", "ACTIVE", "RECOVERY_CLAIM", "STOP_REQUESTED",
                     }:
                         if unattended_cycles.snapshot()["generation"] != generation:
@@ -4335,9 +4358,12 @@ def open_v2_persistent_catalog(
                             "STOP_REQUESTED", plan=resident.plan, syslog_revision=resident.syslog_revision,
                             source_id=resident.source_id, generation_id=resident.generation_id, prior=resident,
                         )
+                        resident_cycle_launch_id = resident_stop.launch_id
                 with quick_ping_scope_lock:
                     if aggregate_start_lock.locked():
                         raise HTTPException(409,"finite plan start pending",headers=_NO_STORE)
+                    if resident_cycle_drain_confirmed and unattended_cycles.snapshot()["generation"] != generation:
+                        raise HTTPException(409, "resident unattended cycle generation changed", headers=_NO_STORE)
                     if not resident_cycle_drain_confirmed:
                         try:unattended_cycles.request_local_stop(generation)
                         except ValueError:
@@ -4381,7 +4407,7 @@ def open_v2_persistent_catalog(
                 with quick_ping_scope_lock:
                     if not resident_cycle_drain_confirmed:
                         if not unattended_cycles.confirm_local_stop():return False
-                        resident_cycle_drain_confirmed = True
+                        resident_cycle_drain_confirmed = resident_stop is not None
                     cycle_syslog_scope=None
                     cycle_syslog_external=False
                     aggregate_mesh_selected=False
@@ -4392,7 +4418,7 @@ def open_v2_persistent_catalog(
                             prior=resident_stop,
                         )
                         resident_cycle_drain_confirmed = False
-                        resident_cycle_admitted = False
+                        resident_cycle_launch_id = None
                     return True
             except (OSError,RuntimeError,ValueError,sqlite3.DatabaseError):
                 raise HTTPException(503,"finite plan drain remains unconfirmed",headers=_NO_STORE) from None
@@ -4400,7 +4426,7 @@ def open_v2_persistent_catalog(
                 finite_plan_stop_lock.release()
 
         def recover_resident_unattended_plan():
-            nonlocal resident_cycle_admitted
+            nonlocal resident_cycle_launch_id
             if runtime_admission is None:
                 return
             try:
@@ -4410,8 +4436,8 @@ def open_v2_persistent_catalog(
                 intent = runtime_admission.read_resident_plan_intent()
                 if intent is None:
                     return
-                resident_cycle_admitted = True
-                if intent.action != "ACTIVE":
+                resident_cycle_launch_id = intent.launch_id
+                if not intent.can_recover_in(runtime_admission.launch_id):
                     return
                 from netconsole.backend.v2_product_quick_ping_batch import QuickPingBatchTarget
 
@@ -4454,19 +4480,19 @@ def open_v2_persistent_catalog(
         recover_resident_unattended_plan()
 
         def stop_unattended_and_revoke():
-            nonlocal resident_cycle_admitted, resident_cycle_drain_confirmed
+            nonlocal resident_cycle_launch_id, resident_cycle_drain_confirmed
             resident_stop = None
-            if runtime_admission is not None and resident_cycle_admitted:
+            if runtime_admission is not None and resident_cycle_launch_id is not None:
                 try:
                     resident = runtime_admission.read_resident_plan_intent()
-                    if resident is not None and resident.action in {
+                    if resident is not None and resident.launch_id == resident_cycle_launch_id and resident.action in {
                         "START_PENDING", "ACTIVE", "RECOVERY_CLAIM", "STOP_REQUESTED",
                     }:
-                        resident_cycle_admitted = True
                         resident_stop = resident if resident.action == "STOP_REQUESTED" else runtime_admission.append_resident_plan_event(
                             "STOP_REQUESTED", plan=resident.plan, syslog_revision=resident.syslog_revision,
                             source_id=resident.source_id, generation_id=resident.generation_id, prior=resident,
                         )
+                        resident_cycle_launch_id = resident_stop.launch_id
                 except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
                     return "pending"
             result = probe_shutdown()
@@ -4478,7 +4504,7 @@ def open_v2_persistent_catalog(
                     )
                 except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
                     return "pending"
-                resident_cycle_admitted = False
+                resident_cycle_launch_id = None
                 resident_cycle_drain_confirmed = False
             return result
 

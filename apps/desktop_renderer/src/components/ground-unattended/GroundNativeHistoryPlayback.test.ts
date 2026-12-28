@@ -140,7 +140,8 @@ it.each(['single', 'multi'] as const)('shows safe retry feedback and clears busy
   wrapper.unmount()
 })
 
-it('exports only the supported Heartbeat V2 range through the native download caller', async () => {
+it.each([false, true])('exports the supported Heartbeat V2 range (stopped copy: %s)', async (stoppedCopy) => {
+  if (stoppedCopy) mocks.ready.mockResolvedValue({ ...wire, status: 'ready', profile: 'persistent-readonly', model: 'netconsole-v2-integer', schema_version: 1, stopped_copy_readonly: true })
   const wrapper = open(); await flushPromises()
   wrapper.findAllComponents({ name: 'ElSelect' })[0]!.vm.$emit('update:modelValue', 'HEARTBEAT')
   wrapper.findAllComponents({ name: 'ElSelect' })[1]!.vm.$emit('update:modelValue', '17'); await flushPromises()
@@ -152,7 +153,7 @@ it('exports only the supported Heartbeat V2 range through the native download ca
     query: expect.objectContaining({operation:'HEARTBEAT',device_id:'17',address_id:'13'}),
     suggestedName: 'netconsole-v2-unattended-heartbeat.json',
   }))
-  expect(mocks.download.mock.lastCall?.[0].query).not.toHaveProperty('role')
+  expect(mocks.download.mock.lastCall?.[0].query.role).toBe(stoppedCopy ? 'BACKUP' : undefined)
   expect(wrapper.text()).toContain('V2 Raw/Facts 对账文件已保存')
   wrapper.unmount()
 })

@@ -102,6 +102,10 @@ export function inventoryFitApControllerCreateReady(value:unknown,site:string,la
   return inventoryScopedReady(value,site,launch)&&value.fit_ap_controller_create_enabled===true
 }
 
+export function inventoryFitApControllerReplaceReady(value: unknown, site: string, launch: string): boolean {
+  return inventoryScopedReady(value, site, launch) && value.fit_ap_controller_replace_enabled === true
+}
+
 export function inventoryOrganizationMoveReady(value: unknown, site: string, launch: string): boolean {
   return inventoryScopedReady(value, site, launch) && value.organization_move_enabled === true
 }

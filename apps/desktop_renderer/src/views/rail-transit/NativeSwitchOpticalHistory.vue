@@ -4,7 +4,7 @@ import { apiRequest } from '../../api/client'
 import { integerQuickPingIdText, type IntegerWireId } from '../../api/v2IntegerCatalog'
 import { downloadBackendResource } from '../../platform/runtime'
 
-const props=defineProps<{siteId:IntegerWireId;launchId:string;deviceId:IntegerWireId;addressId:IntegerWireId;interfaceName:string}>()
+const props=defineProps<{siteId:IntegerWireId;launchId:string;deviceId:IntegerWireId;addressId:IntegerWireId;interfaceName:string;observedAtNs?:string|null}>()
 interface Cursor {observed_at_ns:IntegerWireId;task_id:IntegerWireId}
 interface Point extends Cursor {
   session_id:IntegerWireId
@@ -20,8 +20,11 @@ function localTime(ms:number) {
   return new Date(ms-value.getTimezoneOffset()*60000).toISOString().slice(0,16)
 }
 // datetime-local has minute precision; the backend uses an exclusive end.
-const endOfCurrentMinute=Math.floor(Date.now()/60000)*60000+60000
-const from=ref(localTime(endOfCurrentMinute-24*3600000)),before=ref(localTime(endOfCurrentMinute))
+const endOfCurrentMinute=()=>Math.floor(Date.now()/60000)*60000+60000
+const initialEnd=endOfCurrentMinute()
+let defaultFrom=localTime(initialEnd-24*3600000)
+let defaultBefore=localTime(initialEnd)
+const from=ref(defaultFrom),before=ref(defaultBefore)
 const page=ref<Page>(),busy=ref(false),exporting=ref(false),error=ref(''),exportNotice=ref('')
 let epoch=0,controller:AbortController|undefined
 function clear(keepPage = false) {
@@ -34,12 +37,22 @@ function clear(keepPage = false) {
   exportNotice.value = ''
 }
 watch(()=>[props.siteId,props.launchId,props.deviceId,props.addressId,props.interfaceName,from.value,before.value],()=>clear(),{flush:'sync'})
+watch(()=>props.observedAtNs, stamp=>{
+  if(stamp && (page.value || busy.value)) void load()
+})
 onBeforeUnmount(clear)
 const validId=(value:unknown)=>integerQuickPingIdText(value)!==null
 const later=(a:Cursor,b:Cursor)=> BigInt(a.observed_at_ns)>BigInt(b.observed_at_ns)||(BigInt(a.observed_at_ns)===BigInt(b.observed_at_ns)&&BigInt(a.task_id)>BigInt(b.task_id))
 async function load(next=false){
   const cursor=next?page.value?.next_cursor:null
   if(next&&!cursor)return
+  if(!next&&from.value===defaultFrom&&before.value===defaultBefore){
+    const end=endOfCurrentMinute()
+    defaultFrom=localTime(end-24*3600000)
+    defaultBefore=localTime(end)
+    from.value=defaultFrom
+    before.value=defaultBefore
+  }
   const start=Date.parse(from.value),end=Date.parse(before.value)
   clear(next)
   if(!Number.isFinite(start)||!Number.isFinite(end)||start>=end||end-start>31*86400000){error.value='请选择有效的 31 天以内时间窗口。';return}

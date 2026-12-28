@@ -39,6 +39,23 @@ it('uses current scope and an explicit empty POST, accepting pending without cla
   expect(calls[1]![1]?.body).toBeUndefined()
 })
 
+it('accepts an exact local-stop offer after its failed round worker exits', async () => {
+  const failed: IntegerUnattendedStatus = {
+    ...ready,
+    owners: { ...ready.owners, heartbeat: { configured: true, state: 'READY', drain: 'NOT_PROBED' } },
+    cycle: {
+      active: false, state: 'FAILED', period_seconds: 2, rounds_started: 1, rounds_completed: 0,
+      last_results: [{ owner: 'heartbeat', status: 'UNCONFIRMED' }], fault: 'HEARTBEAT_WINDOW_FAILED',
+      generation: 12, local_stop_available: true, local_stop_pending: false,
+    },
+    aggregate_start_available: false,
+    aggregate_reserved_owners: ['heartbeat'],
+  }
+  const fetchMock = vi.fn(async () => json(failed))
+  vi.stubGlobal('fetch', fetchMock)
+  expect(await getIntegerUnattendedStatus(scope)).toEqual(failed)
+})
+
 it.each([
   { ...ready, site_id: '9007199254740994' },
   { ...ready, launch_id: 'b'.repeat(32) },
@@ -394,6 +411,28 @@ it('accepts a running MR Mesh unattended reservation and returns its cycle evide
   }
   vi.stubGlobal('fetch', vi.fn(async () => json(value)))
   expect(await getIntegerUnattendedStatus(scope)).toEqual(value)
+})
+
+it('accepts an independent MR Mesh cycle with an empty aggregate reservation', async () => {
+  const configured = { configured: true, state: 'READY', drain: 'NOT_PROBED' } as const
+  const value: IntegerUnattendedStatus = {
+    ...ready,
+    aggregate_start_available: true,
+    owners: { ...ready.owners, quick_ping: configured, heartbeat: configured,
+      mr_mesh_link: { configured: true, state: 'OWNED', drain: 'UNCONFIRMED' } },
+    aggregate_reserved_owners: [],
+    mr_mesh_cycle: { cycle_id: 'b'.repeat(32), state: 'waiting', active: true,
+      target: { device_id: '9007199254740993', address_id: '9007199254740994', role: 'PRIMARY', address: '192.0.2.1' },
+      period_seconds: 30, rounds_started: 1, rounds_completed: 1, failure_reason: null, last: null },
+  }
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce(json(value))
+    .mockResolvedValueOnce(json({ ...value, aggregate_reserved_owners: ['mr_mesh_link'] }))
+    .mockResolvedValueOnce(json({ ...value, owners: { ...value.owners, mr_mesh_link: absent } }))
+  vi.stubGlobal('fetch', fetchMock)
+  expect(await getIntegerUnattendedStatus(scope)).toEqual(value)
+  await expect(getIntegerUnattendedStatus(scope)).rejects.toThrow('预约所有者')
+  await expect(getIntegerUnattendedStatus(scope)).rejects.toThrow('MR Mesh cycle status is invalid')
 })
 
 it('validates the bounded Syslog task preview without mistaking it for complete History', async () => {

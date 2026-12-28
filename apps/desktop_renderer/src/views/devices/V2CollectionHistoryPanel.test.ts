@@ -786,11 +786,12 @@ it('shows scoped native historical optical values and exact continuation without
   const begin='2026-12-23T12:00',end='2026-12-23T13:00'
   const lower=BigInt(Date.parse(begin))*1000000n,upper=BigInt(Date.parse(end))*1000000n
   const firstTime=String(lower+1n),nextTime=String(lower+2n)
+  const capturedAcId='9007199254740997'
   const row={task_id:'12',source_id:'2',generation_id:'3',captured_at_ns:firstTime,completed_at_ns:firstTime,
     role:'BACKUP',address:'192.0.2.21',raw_receipt_sha256:'a'.repeat(64),
     observations:[{interface:'GE1/0/2',rx_dbm:-7.55,tx_dbm:0}]}
   const mark={observed_at_ns:firstTime,task_id:'12'}
-  opticalMocks.getLocalOpticalHistory.mockResolvedValueOnce({items:[row],scanned_count:8,next_cursor:mark})
+  opticalMocks.getLocalOpticalHistory.mockResolvedValueOnce({items:[{...row,ac_id:capturedAcId}],scanned_count:8,next_cursor:mark})
     .mockResolvedValueOnce({items:[{...row,task_id:'13',captured_at_ns:nextTime,completed_at_ns:nextTime,
       observations:[{interface:'GE1/0/2',rx_dbm:-11.11,tx_dbm:null}]}],scanned_count:1,next_cursor:null})
   const wrapper=mount(Panel,{props})
@@ -803,6 +804,7 @@ it('shows scoped native historical optical values and exact continuation without
   const panel=wrapper.get('[aria-label="本机光衰历史数值"]')
   expect(panel.text()).toContain('-7.55')
   expect(panel.text()).toContain('192.0.2.21 · 备用')
+  expect(panel.get('tbody tr td:nth-child(2)').text()).toBe(capturedAcId)
   expect(panel.text()).not.toContain('-11.11')
   mocks.getV2CollectionHistoryRawEvidence.mockResolvedValueOnce(new TextEncoder().encode('verified local optical raw'))
   await wrapper.get('[data-testid="local-optical-raw-12"]').trigger('click')
@@ -813,7 +815,7 @@ it('shows scoped native historical optical values and exact continuation without
   await flushPromises()
   expect(opticalMocks.getLocalOpticalHistory.mock.lastCall?.[1]).toMatchObject({cursor:mark})
   expect(wrapper.get('[aria-label="本机光衰历史数值"]').text()).toContain('-11.11')
-  expect(wrapper.get('[aria-label="本机光衰历史数值"]').text()).toContain('未报告')
+  expect(wrapper.get('[aria-label="本机光衰历史数值"] tbody tr td:nth-child(2)').text()).toBe('未报告')
   expect(mocks.getV2ImportedResourceHistory).not.toHaveBeenCalled()
   await wrapper.setProps({addressId:'9007199254740996'})
   expect(wrapper.find('[aria-label="本机光衰历史数值"]').exists()).toBe(false)
@@ -832,6 +834,8 @@ it('rejects contradictory local optical numeric evidence and scope',async()=>{
     items:[row],scanned_count:1,next_cursor:null}
   expect(localOpticalHistoryPath(scope,range)).toContain('/local-history?')
   expect(()=>assertLocalOpticalHistoryPage(scope,range,page)).not.toThrow()
+  expect(()=>assertLocalOpticalHistoryPage(scope,range,{...page,items:[{...row,ac_id:'9007199254740997'}]})).not.toThrow()
+  expect(()=>assertLocalOpticalHistoryPage(scope,range,{...page,items:[{...row,ac_id:'0'}]})).toThrow()
   expect(()=>assertLocalOpticalHistoryPage(scope,range,{...page,address_id:'999'})).toThrow()
   expect(()=>assertLocalOpticalHistoryPage(scope,range,{...page,items:[{...row,observations:[{interface:'GE1/0/2',rx_dbm:null,tx_dbm:null}]}]})).toThrow()
   expect(()=>assertLocalOpticalHistoryPage(scope,range,{...page,items:[{...row,completed_at_ns:'2000'}]})).toThrow()

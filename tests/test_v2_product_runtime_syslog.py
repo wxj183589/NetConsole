@@ -800,6 +800,7 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
     (False,False,False,False,False,"syslog_sole_listener_loss_during_round"),
     (False,False,False,False,False,"syslog_partial_listener_loss"),
     (False,False,False,False,False,"syslog_durability_failure"),
+    (False,True,False,False,False,"cycle_worker_start_failure"),
 ])
 def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(monkeypatch, tmp_path, enrolled, request, disk_hold,multi_hb,cancel_multi,resume_after_hold,partial_resume,local_stop_mode):
     """Two real native persisted rounds, one continuous Syslog socket owner."""
@@ -817,6 +818,7 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
     )
     from netconsole.backend import electron_integer_quick_ping as qp_desktop
     from netconsole.backend import v2_product_runtime_admission as runtime
+    from netconsole.backend import v2_product_runtime_syslog_history as syslog_replay
     from test_v2_product_heartbeat_approval import _Child
     from test_v2_persistent_heartbeat import _STAMP
     from test_v2_persistent_collector_lease import _RAW_TIME
@@ -830,6 +832,7 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
     monkeypatch.setattr(segment,"_publish_approved_empty_pair",lambda *a,**kw:pair._publish_approved_empty_pair(
         *a,**kw,write_and_flush=lambda path,data:path.write_bytes(data)))
     monkeypatch.setattr(evidence,"_protected_profile",protected)
+    monkeypatch.setattr(syslog_replay, "_protected_profile", protected)
     monkeypatch.setattr(qp_desktop,"runtime_mode",lambda:qp_desktop.RuntimeMode.DESKTOP)
     monkeypatch.setattr(qp_native,"runtime_mode",lambda:qp_desktop.RuntimeMode.DESKTOP)
     heartbeat_runs, ping_runs = [], []
@@ -950,6 +953,54 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
             independent_marker,=control.glob("syslog-runtime-*-allocated.proof")
             independent_bytes=independent_marker.read_bytes()
         assert client.post(endpoint,params=scope,headers=headers,json=selection|{"period_seconds":0}).status_code==400
+        if local_stop_mode == "cycle_worker_start_failure":
+            from netconsole.backend import v2_persistent_unattended as unattended
+            from netconsole.backend.v2_product_runtime_syslog import ProductRuntimeSyslog
+            from test_v2_persistent_syslog_raw_run import assert_synthetic_syslog_raw_hashes
+
+            class FailedContinuation(unattended.Thread):
+                def start(self):
+                    raise RuntimeError("fixture continuation worker unavailable")
+
+            with monkeypatch.context() as startup:
+                startup.setattr(unattended, "Thread", FailedContinuation)
+                started = client.post(endpoint, params=scope, headers=headers, json=selection)
+            assert started.status_code == 202, started.text
+            failed = started.json()
+            cycle = failed["cycle"]
+            assert cycle["state"] == "FAILED" and cycle["fault"] == "WORKER_START_FAILED"
+            assert not cycle["active"] and cycle["local_stop_available"] and cycle["syslog_ownership"] == "OWNED"
+            assert not failed["aggregate_start_available"] and "ground_syslog_run" not in failed
+            assert failed["aggregate_reserved_owners"] == ["quick_ping", "heartbeat"]
+
+            generation = cycle["generation"]
+            stop_url = url + "unattended/cycle/stop"
+
+            def stop_cycle(selected_generation):
+                return client.post(stop_url, params=scope, headers=headers, json={"generation": selected_generation})
+
+            assert stop_cycle(generation + 1).status_code == 409
+            assert client.post(endpoint, params=scope, headers=headers, json=selection).status_code == 409
+            original = b"<34>Dec 22 12:00:00 host native-listener-after-cycle-worker-failure"
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                udp.sendto(original, ("127.0.0.1", config.port))
+            _wait(lambda: client.get(url + "syslog/status", params=scope, headers=headers).json()["traffic"]["UDP"]["raw_confirmed_records"] == 1)
+            with monkeypatch.context() as blocked:
+                blocked.setattr(ProductRuntimeSyslog, "stop", lambda self: False)
+                pending = stop_cycle(generation)
+                assert pending.status_code == 202 and pending.json()["cycle"]["local_stop_pending"]
+                assert client.post(endpoint, params=scope, headers=headers, json=selection).status_code == 409
+                assert not list(control.glob("syslog-runtime-*-closed.proof"))
+            stopped = stop_cycle(generation)
+            assert stopped.status_code == 200, stopped.text
+            terminal = stopped.json()
+            assert terminal["state"] == "OPEN" and terminal["cycle"]["state"] == "STOPPED"
+            assert not terminal["cycle"]["local_stop_available"] and not terminal["aggregate_reserved_owners"]
+            assert terminal["ground_syslog_run"]["state"] == "ARCHIVED"
+            assert stop_cycle(generation + 1).status_code == 409
+            assert len(list(control.glob("syslog-runtime-*-closed.proof"))) == 1
+            assert_synthetic_syslog_raw_hashes(leaf, [original], expected_runs=1)
+            return
         started=client.post(endpoint,params=scope,headers=headers,json=selection)
         assert started.status_code==202,started.text
         assert {row["owner"]:row["status"] for row in started.json()["start_results"]}=={

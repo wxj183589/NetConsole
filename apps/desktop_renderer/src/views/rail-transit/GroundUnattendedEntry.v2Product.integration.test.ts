@@ -6,6 +6,7 @@ import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import { ElTabs, ElTabPane, ElMessageBox } from 'element-plus'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { IntegerMrMeshCycleStatus } from '../../api/v2IntegerUnattended'
 import { clearSiteContext, markSiteContextSwitching, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
 import type { ActiveRuntimeConfig } from '../../platform/types'
 import type { BackendStatus } from '../../../../desktop_electron/src/shared/bridge'
@@ -40,6 +41,7 @@ const runtime = vi.hoisted(() => ({
   planBody: undefined as unknown,
   startGate: undefined as Promise<void> | undefined,
   cycle: undefined as Record<string,unknown> | undefined,
+  mrMeshCycle: undefined as IntegerMrMeshCycleStatus | undefined,
   ownerStates: {} as Record<string,string>,
   resourceAction:undefined as string|undefined,
   heartbeatBatch: undefined as Record<string,unknown> | undefined,
@@ -101,8 +103,9 @@ function aggregateSnapshot() {
   const drained = state === 'DRAINED', failed = state === 'DRAIN_FAILED'
   const activeOwner = { configured: true, state: drained || failed ? 'STOPPED' : 'RUNNING', drain: drained || failed ? 'DRAINED' : 'UNCONFIRMED' }
   const readyOwner = { ...activeOwner, state: drained || failed ? 'STOPPED' : 'READY' }
-  return { ...binding, state, availability: 'ALL_CONFIGURED', terminal_for_launch: state !== 'OPEN', aggregate_start_available: runtime.aggregateAvailable && state === 'OPEN' && !runtime.cycle?.active && !runtime.cycle?.local_stop_pending && !runtime.aggregateRequestPending,aggregate_request_pending:runtime.aggregateRequestPending,
+  return { ...binding, state, availability: 'ALL_CONFIGURED', terminal_for_launch: state !== 'OPEN', aggregate_start_available: runtime.aggregateAvailable && state === 'OPEN' && !runtime.cycle?.active && !runtime.cycle?.local_stop_pending && !runtime.cycle?.local_stop_available && !runtime.aggregateRequestPending,aggregate_request_pending:runtime.aggregateRequestPending,
     ...(runtime.cycle ? {cycle:runtime.cycle} : {}),
+    ...(runtime.mrMeshCycle ? {mr_mesh_cycle:runtime.mrMeshCycle} : {}),
     ...(runtime.groundSyslog && (state === 'OPEN' || drained)
       ? { ground_syslog_run: drained ? { ...runtime.groundSyslog, state: 'ARCHIVED' } : runtime.groundSyslog }
       : {}),
@@ -115,7 +118,8 @@ function aggregateSnapshot() {
     owners: {
       quick_ping: {...activeOwner,state:runtime.ownerStates.quick_ping||activeOwner.state}, heartbeat: {...activeOwner,state:runtime.ownerStates.heartbeat||activeOwner.state},
       syslog: failed ? { ...activeOwner, drain: 'FINALIZATION_FAILED' } : {...activeOwner,state:runtime.ownerStates.syslog||activeOwner.state},
-      fit_ap_optical: readyOwner, switch_lldp: readyOwner, switch_port_inventory: readyOwner, ac_fit_ap_resources: readyOwner, mr_mesh_link: readyOwner, ac_mesh_link: readyOwner, config_snapshot: readyOwner, device_diagnostic: readyOwner,
+      fit_ap_optical: readyOwner, switch_lldp: readyOwner, switch_port_inventory: readyOwner, ac_fit_ap_resources: readyOwner, ac_mesh_link: readyOwner, config_snapshot: readyOwner, device_diagnostic: readyOwner,
+      mr_mesh_link: runtime.mrMeshCycle?.active ? { ...activeOwner, state: 'OWNED' } : readyOwner,
     } }
 }
 function installTransport() {
@@ -244,6 +248,10 @@ function installTransport() {
         await runtime.stopGate
         if(runtime.loseStopResponse){runtime.loseStopResponse=false;runtime.failStatus=true;return response({detail:'stop reply lost'},503)}
         runtime.drainState = runtime.stopResults.shift() || 'DRAINED'
+        if (runtime.mrMeshCycle) {
+          const active = runtime.drainState === 'DRAIN_PENDING' && runtime.mrMeshCycle.active
+          runtime.mrMeshCycle = { ...runtime.mrMeshCycle, active, state: active ? 'stopping' : 'stopped' }
+        }
         return response(aggregateSnapshot(), runtime.drainState === 'DRAIN_PENDING' ? 202 : runtime.drainState === 'DRAIN_FAILED' ? 503 : 200)
       }
       case 'heartbeat/status': return response(runtime.heartbeatReady ? {...binding,run_id:null,state:'READY',drained:true,drain_unconfirmed:false,runtime_selection_required:true,runtime_admission:true} : { ...binding, run_id: 7, state: 'RUNNING', drained: false, drain_unconfirmed: false })
@@ -333,6 +341,7 @@ beforeEach(() => {
   runtime.taskRuns = []
   runtime.quickPingTask = undefined
   runtime.quickPingBatchTasks = undefined
+  runtime.mrMeshCycle = undefined
   runtime.statusError = 0; runtime.wrongStatusLaunch = false
   runtime.groundSyslogTerminalRecovery = false
   runtime.drainState = 'OPEN'; runtime.stopResults = []; runtime.stopGate = undefined; runtime.failTasks = false;runtime.taskGate=undefined;runtime.failStatus=false;runtime.loseStopResponse=false; runtime.failCatalog=false;runtime.failListener=false;runtime.catalogGate=undefined;runtime.batchMode=false
@@ -395,15 +404,24 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
         assertNoLegacy()
       }finally{wrapper.unmount()}
     })
-  it.each(['OWNED','RETAINED_INDEPENDENT'])('stops only the verified finite monitoring generation (%s Syslog), retries its real pending drain without closing the site',async(ownership)=>{
+  it.each([
+    { ownership: 'OWNED', active: true },
+    { ownership: 'RETAINED_INDEPENDENT', active: true },
+    { ownership: 'OWNED', active: false },
+  ])('stops the verified finite generation ($ownership Syslog, worker active $active) without closing the site', async ({ ownership, active }) => {
     runtime.aggregateAvailable=true
-    runtime.cycle={active:true,state:'WAITING',period_seconds:7,rounds_started:1,rounds_completed:1,last_results:[{owner:'quick_ping',status:'COMPLETED'}],
-      fault:null,generation:7,local_stop_available:true,local_stop_pending:false,syslog_ownership:ownership}
+    runtime.cycle = { active, state: active ? 'WAITING' : 'FAILED', period_seconds: 7,
+      rounds_started: active ? 1 : 0, rounds_completed: active ? 1 : 0,
+      last_results: active ? [{ owner: 'quick_ping', status: 'COMPLETED' }] : [],
+      fault: active ? null : 'WORKER_START_FAILED', generation: 7,
+      local_stop_available: true, local_stop_pending: false, syslog_ownership: ownership,
+    }
     runtime.reservedOwners=['quick_ping'];runtime.ownerStates.heartbeat='RUNNING'
     const wrapper=await openPage('heartbeat')
     try{
       const selector='[data-testid="v2-unattended-cycle-stop"]'
       await vi.waitFor(()=>expect(wrapper.find(selector).exists()).toBe(true))
+      if (!active) expect(wrapper.text()).toContain('停止新轮次：续轮未启动')
       expect(wrapper.get('[data-testid="v2-cycle-syslog-ownership"]').text()).toContain(ownership==='OWNED'?'随计划停止并归档':'停止本计划不关闭它')
       await wrapper.get(selector).trigger('click')
       await vi.waitFor(()=>expect(wrapper.get(selector).text()).toContain('继续确认'))
@@ -416,6 +434,34 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       expect(countPath('/unattended/stop')).toBe(0)
       assertNoLegacy()
     }finally{wrapper.unmount()}
+  })
+
+  it('keeps site drain available while an independent MR Mesh cycle owns its native worker', async () => {
+    runtime.aggregateAvailable = true
+    runtime.reservedOwners = []
+    runtime.mrMeshCycle = {
+      cycle_id: 'b'.repeat(32), active: true, state: 'waiting', period_seconds: 30,
+      target: { device_id: 4, address_id: 5, role: 'PRIMARY', address: '192.0.2.10' },
+      rounds_started: 1, rounds_completed: 1, failure_reason: null, last: null,
+    }
+    runtime.stopResults = ['DRAIN_PENDING', 'DRAINED']
+    const wrapper = await openPage('heartbeat')
+    try {
+      await waitPage(wrapper, '.native-heartbeat-page')
+      const stop = wrapper.get('[data-testid="v2-unattended-stop"]')
+      await vi.waitFor(() => expect(stop.attributes('disabled')).toBeUndefined())
+      expect(wrapper.find('[data-testid="v2-unattended-cycle-stop"]').exists()).toBe(false)
+      const configure = wrapper.get('.ground-plan').get('button')
+      expect(configure.text()).toBe('统一采集配置')
+      expect(configure.attributes('disabled')).toBeUndefined()
+      await stop.trigger('click')
+      await vi.waitFor(() => expect(stop.text()).toBe('继续确认排空'))
+      await stop.trigger('click')
+      await vi.waitFor(() => expect(stop.attributes('disabled')).toBeDefined())
+      expect(countPath('/unattended/stop')).toBe(2)
+      expect(countPath('/unattended/cycle/stop')).toBe(0)
+      assertNoLegacy()
+    } finally { wrapper.unmount() }
   })
 
   it('stops only the exact Syslog-only Ground run without closing site or inventing a finite cycle',async()=>{

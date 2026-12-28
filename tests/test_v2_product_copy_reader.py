@@ -26,14 +26,28 @@ _PREFIX = "/api/v2/integer"
 def reader_copy(approved_closed_copy, monkeypatch, request):  # noqa: F811
     f = approved_closed_copy
     fault = getattr(request, "param", None)
-    device = _seed_copy_reader_http_fixture(f.source, quick_ping_fault=fault)
-    if fault in {"export-heartbeat", "export-heartbeat-missing"}:
+    if fault in {"export-heartbeat", "export-heartbeat-missing", "export-heartbeat-roles"}:
+        from contextlib import closing
+        import sqlite3
         from threading import Event
+        from netconsole.repositories import v2_integer_foundation as foundation
         from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
         from test_v2_unattended_history_export import _seed
 
-        _seed(_ReadOnlySite(f.source.directory, f.source.site_id, Event()), "HEARTBEAT",
-              publish=fault == "export-heartbeat", device_id=device, address_id=2, target_ip="192.0.2.9")
+        with closing(sqlite3.connect(f.source.directory / "static.sqlite3")) as db, db:
+            device = db.execute("SELECT device_id FROM devices").fetchone()[0]
+            db.execute("INSERT INTO management_addresses(address_id,device_id,role,address) VALUES (?,?,?,?)",
+                       (2, device, "PRIMARY", "192.0.2.9"))
+        with closing(sqlite3.connect(f.source.directory / "history.sqlite3")) as db, db:
+            db.execute(foundation._HEARTBEAT_FACTS_DDL)
+            db.execute(foundation._HEARTBEAT_HISTORY_RANGE_DDL)
+        source = _ReadOnlySite(f.source.directory, f.source.site_id, Event())
+        target = dict(device_id=device, address_id=2, target_ip="192.0.2.9")
+        _seed(source, "HEARTBEAT", publish=fault != "export-heartbeat-missing", **target)
+        if fault == "export-heartbeat-roles":
+            _seed(source, "HEARTBEAT", heartbeat_run_id=112, heartbeat_role="BACKUP", **target)
+    else:
+        device = _seed_copy_reader_http_fixture(f.source, quick_ping_fault=fault)
     source_before = _directory_rows(f.source.directory)
     assert f.consume() == "a"*32
     f.close()
@@ -626,6 +640,47 @@ def test_stopped_copy_export_reconciles_actual_facts_with_verified_manifest(read
                 admit_collection_task(copy_site, operation="SYSLOG", session_id=None, source_id=None,
                                       generation_id=None, device_id=None, address_id=None, role=None)
             assert copy_site.wait_drained(0.1)
+    assert _directory_rows(f.source.directory) == source_before
+    assert _directory_rows(result.directory) == copy_before
+
+
+@pytest.mark.parametrize("reader_copy", ["export-heartbeat-roles"], indirect=True)
+def test_stopped_copy_heartbeat_export_uses_captured_role_before_row_limit(reader_copy, monkeypatch):
+    from netconsole.backend import v2_unattended_history_export as export
+
+    f, result, device, operator, record, stage, source_before, copy_before = reader_copy
+    stage(record)
+    params = {"site_id": str(result.site_id), "requested_launch_id": _LAUNCH,
+              "operation": "HEARTBEAT", "device_id": str(device), "address_id": "2",
+              "from_at": "2027-01-15T00:00:00Z", "before_at": "2027-01-16T00:00:00Z"}
+    path = _PREFIX + "/unattended/history/export"
+    with reader.hold_approved_product_copy_reader(operator) as (enrollment, manifest):
+        with open_v2_stopped_copy_catalog(enrollment, manifest, session_token=_TOKEN, launch_id=_LAUNCH) as app:
+            with TestClient(app) as client:
+                unfiltered = client.get(path, params=params, headers=_HEADERS)
+                assert unfiltered.status_code == 200
+                assert "role" not in unfiltered.json()
+                assert {item["history"]["role"] for item in unfiltered.json()["items"]} == {"PRIMARY", "BACKUP"}
+
+                monkeypatch.setattr(export, "_MAX_ROWS", 2)
+                over_limit = client.get(path, params=params, headers=_HEADERS)
+                assert over_limit.status_code == 409
+                assert "content-disposition" not in over_limit.headers
+                for role, run_id in [("PRIMARY", 111), ("BACKUP", 112)]:
+                    selected = client.get(path, params=params | {"role": role}, headers=_HEADERS)
+                    assert selected.status_code == 200
+                    document = selected.json()
+                    assert document["role"] == role
+                    item, = document["items"]
+                    assert item["history"]["role"] == role
+                    assert [(fact["role"], fact["run_id"]) for fact in item["facts"]] == [(role, run_id)]
+                    assert selected.headers["content-disposition"].startswith("attachment;")
+
+                syslog = {key: value for key, value in params.items() if key not in {"device_id", "address_id"}}
+                for invalid in [params | {"role": "OTHER"}, syslog | {"operation": "SYSLOG", "role": "PRIMARY"}]:
+                    rejected = client.get(path, params=invalid, headers=_HEADERS)
+                    assert rejected.status_code == 409
+                    assert "content-disposition" not in rejected.headers
     assert _directory_rows(f.source.directory) == source_before
     assert _directory_rows(result.directory) == copy_before
 
