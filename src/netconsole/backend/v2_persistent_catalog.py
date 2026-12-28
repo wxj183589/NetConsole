@@ -3937,6 +3937,7 @@ def open_v2_persistent_catalog(
                         raise HTTPException(409, "resident unattended admission could not be confirmed", headers=_NO_STORE) from None
 
                 mesh_cycle_result=None
+                cycle_targets = ()
                 if mesh_targets:
                     from secrets import token_hex
                     from netconsole.backend.v2_product_mesh_cycle import MeshCycleTarget
@@ -4063,7 +4064,33 @@ def open_v2_persistent_catalog(
                     def round_stopping():
                         return quick_ping_stopping.is_set() or plan_stop is not None and plan_stop.is_set()
 
+                    expected_mesh_cycle = mesh_cycle_result.get("cycle_id") if mesh_cycle_result is not None else None
+                    mesh_only_round = bool(mesh_targets) and not (targets or heartbeat is not None or heartbeat_targets)
+                    observed_mesh_rounds = 0
+
+                    def active_mesh_members():
+                        if expected_mesh_cycle is None:
+                            return ()
+                        cycle = runtime_mr.cycle.snapshot()
+                        if cycle["cycle_id"] != expected_mesh_cycle:
+                            return ()
+                        members = cycle.get("members", (cycle,))
+                        if len(members) != len(cycle_targets):
+                            return ()
+                        for member, target in zip(members, cycle_targets, strict=True):
+                            if (member["cycle_id"] != expected_mesh_cycle or not member["active"]
+                                    or member["state"] == "stopping"
+                                    or member["target"] != {"device_id": target.device_id, "address_id": target.address_id,
+                                                            "role": target.role, "address": target.address}
+                                    or member["last"] is not None and member["last"]["outcome"] != "OBSERVED"):
+                                return ()
+                        return members
+
+                    def mesh_cycle_fault():
+                        return "MR_MESH_ROUND_INCOMPLETE" if not active_mesh_members() else None
+
                     def execute_round():
+                        nonlocal observed_mesh_rounds
                         outcomes = []
                         fault = None
                         if round_stopping() or not site.active():
@@ -4072,6 +4099,26 @@ def open_v2_persistent_catalog(
                             return outcomes, "RESOURCE_HOLD"
                         if runtime_admission.local_source_state() != "READY":
                             return outcomes, "SOURCE_UNAVAILABLE"
+                        if mesh_targets and not mesh_only_round and mesh_cycle_fault() is not None:
+                            return outcomes, "MR_MESH_ROUND_INCOMPLETE"
+                        # MR schedules its own rounds. Only a plan without a finite
+                        # sibling waits for MR evidence before counting its round.
+                        if mesh_only_round and not syslog_start_unconfirmed:
+                            while not round_stopping():
+                                members = active_mesh_members()
+                                if not members:
+                                    return outcomes, "MR_MESH_ROUND_INCOMPLETE"
+                                fault = syslog_runtime_fault()
+                                if fault is not None:
+                                    return outcomes, fault
+                                completed = min(member["rounds_completed"] for member in members)
+                                if completed > observed_mesh_rounds and all(member["last"] is not None for member in members):
+                                    observed_mesh_rounds = completed
+                                    return outcomes, None
+                                if not site.active():
+                                    return outcomes, "LEASE_ENDED"
+                                plan_stop.wait(.1)
+                            return outcomes, None
                         heartbeat_started = False
                         heartbeat_run_id = None
                         if heartbeat is not None and not heartbeat_collides:
@@ -4177,6 +4224,8 @@ def open_v2_persistent_catalog(
                         # listener that never started makes this round ineligible
                         # for automatic renewal. Leave its drain to the exact owner.
                         if not round_stopping():
+                            if mesh_targets:
+                                fault = mesh_cycle_fault() or fault
                             if syslog_start_unconfirmed:
                                 fault = "SYSLOG_CAPTURE_UNCONFIRMED"
                             else:
@@ -4196,6 +4245,7 @@ def open_v2_persistent_catalog(
                     try:
                         unattended_cycles.start(period, execute_admitted_round, local_stop=plan_stop,
                                                 check_renewal=syslog_runtime_fault if syslog_revision is not None else None,
+                                                check_wait=mesh_cycle_fault if mesh_targets else None,
                                                 allow_resume_after_resource_hold=not mesh_targets and resident_intent is None)
                         results.extend({"owner":name,"status":"QUEUED"} for name in names)
                     except (RuntimeError, ValueError, OSError):
