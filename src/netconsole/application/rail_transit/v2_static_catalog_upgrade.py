@@ -13,6 +13,9 @@ import re
 from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
 from netconsole.core.v2_static_snapshot_validation import MAX_SNAPSHOT_BYTES, preflight_static_snapshot
 from netconsole.repositories import v2_integer_foundation as foundation
+from netconsole.repositories.v2_persistent_device_replacement import (
+    DEVICE_REPLACEMENTS_DDL, DEVICE_REPLACEMENT_PROJECTIONS, replacement_schema_present,
+)
 from netconsole.repositories.v2_persistent_unattended_plan import (_STATIC_UNATTENDED_PLAN_PROJECTIONS,_MESH_TARGETS_DDL,
     _STATIC_UNATTENDED_MESH_PROJECTION, _create_unattended_plan_schema, _unattended_schema_present, _replace_plan, _read_plan, _validate_target_pairs)
 
@@ -28,12 +31,13 @@ def _canonical(value):
     return json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode()
 
 
-def _projections():
+def _projections(records):
     return (foundation._STATIC_EXPORT_PROJECTIONS+foundation._STATIC_RAIL_PROJECTIONS
             +foundation._STATIC_SITE_PROJECTIONS+foundation._STATIC_COLLECTION_PROJECTIONS
             +foundation._STATIC_METADATA_PROJECTIONS+foundation._STATIC_ORG_RETIREMENT_PROJECTIONS
             +_STATIC_UNATTENDED_PLAN_PROJECTIONS+_STATIC_UNATTENDED_MESH_PROJECTION+foundation._STATIC_ENGINEERING_PROJECTIONS
-            +foundation._STATIC_VEHICLE_ASSIGNMENT_PROJECTIONS)
+            +foundation._STATIC_VEHICLE_ASSIGNMENT_PROJECTIONS+DEVICE_REPLACEMENT_PROJECTIONS
+            +(foundation._STATIC_ENGINEERING_REASON_PROJECTIONS if "device_replacements" in records else ()))
 
 
 def _row_key(table,row,columns):
@@ -50,8 +54,10 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
                         and following_tables==previous_tables|{"unattended_plan_mesh_targets"})
     new_assignment_extension=(assignment_tables.isdisjoint(previous_tables) and following_tables==previous_tables|assignment_tables
                               and "vehicles" in previous_tables)
+    new_replacement_extension = ("device_replacements" not in previous_tables
+                                 and following_tables == previous_tables | {"device_replacements"})
     if (not previous.records.get("site_profile") or previous_tables!=following_tables
-            and not (allow_existing and (new_plan_extension or new_assignment_extension or new_mesh_extension))):
+            and not (allow_existing and (new_plan_extension or new_assignment_extension or new_mesh_extension or new_replacement_extension))):
         raise ValueError("Static upgrade requires identical complete schema; explicit extension activation is separate")
     delta={}
     plan_changed=(new_plan_extension or new_mesh_extension or any(previous.records.get(table,())!=following.records.get(table,())
@@ -63,7 +69,7 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
         # guesses about omitted targets, and never starts collection.
         delta["unattended_plan_changes"]=[following.records["unattended_plan_options"][0]]
     retired_previous_orgs={row["org_id"] for row in previous.records.get("organization_retirements",())}
-    for table,columns,_ in _projections():
+    for table,columns,_ in _projections(following.records):
         if table in _PLAN_TABLES:
             continue
         if table not in previous.records:
@@ -122,6 +128,9 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
             if any(row[columns[0]]<=highest for row in delta[table]):
                 raise ValueError("Static upgrade cannot fill historical integer ID gaps")
     new_devices={row["device_id"] for row in delta.get("devices",())}
+    if any(not allow_existing or row["new_device_id"] not in new_devices
+           for row in delta.get("device_replacements", ())):
+        raise ValueError("Static upgrade replacement requires a newly allocated successor")
     seen_orgs=set()
     renamed_orgs={row["org_id"] for row in delta.get("organization_renames",())}
     for row in previous.records["organizations"]:
@@ -140,18 +149,26 @@ def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:
                 addresses[row["device_id"]].get("PRIMARY"),addresses[row["device_id"]].get("BACKUP"))
     renamed_devices={row["device_id"] for row in delta.get("device_renames",())}
     identities={device_key(row) for row in previous.records["devices"] if row["device_id"] not in renamed_devices}
+    existing_devices={row["device_id"]:row for row in previous.records["devices"]}
+    final_devices={row["device_id"]:row for row in following.records["devices"]}
+    predecessors = {row["new_device_id"]: final_devices[row["old_device_id"]]
+                    for row in delta.get("device_replacements", ())}
+    active_installations = ({device_key(final_devices[identity])[:4] for identity in existing_devices
+                             if not final_devices[identity]["retired"]} if predecessors else set())
     for row in [*delta.get("devices",()),*delta.get("device_renames",())]:
         key=device_key(row)
-        if key in identities:
+        predecessor = predecessors.get(row["device_id"])
+        if (key in identities and (predecessor is None or device_key(predecessor) != key)
+                or predecessor is not None and key[:4] in active_installations):
             raise ValueError("Static upgrade new device duplicates an existing business identity")
         identities.add(key)
+        if predecessors and not row["retired"]:
+            active_installations.add(key[:4])
     if any(row["retired"] for row in delta.get("devices",())):
         raise ValueError("new device upgrade rows must be active")
     # Exact common base permits a first confirmed association for an
     # existing active AP, but never a replacement or extension of an
     # already published association. Schema 1 retains its original scope.
-    existing_devices={row["device_id"]:row for row in previous.records["devices"]}
-    final_devices={row["device_id"]:row for row in following.records["devices"]}
     for table,confirmation in (("fit_ap_ac","fit_ap_ac_confirmations"),("fit_ap_segments","fit_ap_segment_confirmations")):
         additions=[row for row in delta.get(table,()) if row["fit_ap_id"] not in new_devices]
         prior_associated={row["fit_ap_id"] for row in previous.records.get(table,())}
@@ -216,8 +233,8 @@ def create_static_upgrade(base:bytes,target:bytes,*,site_id:int)->bytes:
     # successful Schema-2 comparison is also additive when it contains only
     # ordinary new table rows. Avoid parsing both snapshots again merely
     # because an existing confirmed resource or retirement changed.
-    previous,_,delta=compare_static_upgrade(base,target,site_id=site_id,allow_existing=True)
-    schema=10 if "unattended_plan_mesh_targets" in delta else 9 if "vehicle_device_address_assignments" in delta else 2 if any(
+    previous,following,delta=compare_static_upgrade(base,target,site_id=site_id,allow_existing=True)
+    schema=12 if "device_replacements" in following.records else 10 if "unattended_plan_mesh_targets" in delta else 9 if "vehicle_device_address_assignments" in delta else 2 if any(
         rows and (key not in previous.records or key in {"organization_retirements", "device_engineering_updates"})
         for key,rows in delta.items()) else 1
     raw=_canonical({"kind":_KIND,"schema":schema,"site_id":encode_id(site_id),
@@ -238,19 +255,21 @@ def read_static_upgrade(raw:bytes,*,site_id:int):
     except (ValueError,TypeError,UnicodeError,RecursionError) as exc:
         raise ValueError("invalid Static version upgrade package") from exc
     if (type(value) is not dict or set(value)!=_FIELDS or value["kind"]!=_KIND
-        or type(value["schema"]) is not int or value["schema"] not in (1,2,9,10) or decode_id(value["site_id"])!=site_id
+        or type(value["schema"]) is not int or value["schema"] not in (1,2,9,10,12) or decode_id(value["site_id"])!=site_id
         or any(type(value[key]) is not str or not re.fullmatch(r"[0-9a-f]{64}",value[key])
                for key in ("base_snapshot_sha256","target_snapshot_sha256"))):
         raise ValueError("exact versioned Static upgrade for selected site required")
     target=_canonical(value["target"])
     if sha256(target).hexdigest()!=value["target_snapshot_sha256"]:
         raise ValueError("Static upgrade target digest differs")
-    preflight_static_snapshot(target,expected_site_id=site_id)
+    snapshot = preflight_static_snapshot(target, expected_site_id=site_id)
+    if (value["schema"] == 12) != ("device_replacements" in snapshot.records):
+        raise ValueError("Static upgrade replacement schema differs from its target")
     return value["base_snapshot_sha256"],value["target_snapshot_sha256"],target
 
 
 def _verify_rows(db,records):
-    for table,columns,_ in _projections():
+    for table,columns,_ in _projections(records):
         if table not in records:
             continue
         order=",".join(columns[:2]) if table in {"fit_ap_segments","unattended_plan_targets"} else columns[0]
@@ -282,7 +301,7 @@ def apply_static_upgrade(site,raw:bytes,*,expected_base:str,site_label_guard=Non
     base=_static_snapshot(site)
     if sha256(base).hexdigest()!=base_digest or base_digest!=expected_base:
         raise ValueError("Static upgrade requires the exact preceding enrolled snapshot")
-    previous,following,delta=compare_static_upgrade(base,target,site_id=site_id,allow_existing=json.loads(raw)["schema"] in (2,9,10))
+    previous,following,delta=compare_static_upgrade(base,target,site_id=site_id,allow_existing=json.loads(raw)["schema"] in (2,9,10,12))
     with ExitStack() as held,closing(site._open("static",writable=True)) as db,db:
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("PRAGMA synchronous=FULL")
@@ -291,6 +310,8 @@ def apply_static_upgrade(site,raw:bytes,*,expected_base:str,site_label_guard=Non
         if "vehicle_device_address_assignments" in delta:
             foundation._create_vehicle_assignment_schema(db)
         if "unattended_plan_mesh_targets" in delta:db.execute(_MESH_TARGETS_DDL)
+        if "device_replacements" in delta and not replacement_schema_present(db):
+            db.execute(DEVICE_REPLACEMENTS_DDL)
         _verify_rows(db,previous.records)
         if delta.get("site_renames"):
             if not callable(site_label_guard) or len(delta["site_renames"])!=1:
@@ -317,7 +338,7 @@ def apply_static_upgrade(site,raw:bytes,*,expected_base:str,site_label_guard=Non
                        WHERE device_id=?""",
                        tuple(row[key] for key in ("project_phase","debugging_status","work_scope_status","updated_at_ns","device_id")))
         highwater=dict(db.execute("SELECT name,seq FROM sqlite_sequence"))
-        for table,columns,_ in _projections():
+        for table,columns,_ in _projections(following.records):
             if table in _PLAN_TABLES:
                 continue
             rows=delta.get(table,())

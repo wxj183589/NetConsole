@@ -16,6 +16,7 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.repositories.v2_config_snapshot_schema import upgrade_stopped_config_schema
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories.v2_persistent_device_replacement import register_device_replacement
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 from test_v2_product_runtime_optical import ordinary  # noqa: F401
 from threading import Event
@@ -209,11 +210,15 @@ def test_product_reopens_diagnostic_at_exact_address(ordinary, monkeypatch, tmp_
     assert owner.shutdown_drained
 
     assert site.retire_managed_device(device)
-    replacement = site.create_managed_device(
-        "Replacement switch", kind="switch", org_id=None,
-        primary_address="192.0.2.83", backup_address="192.0.2.82",
+    replacement = register_device_replacement(
+        site, device, expected_primary_address_id=primary,
+        name="Diagnostic switch", kind="switch", org_id=None,
+        primary_address="192.0.2.81", backup_address="192.0.2.82",
     )
-    replacement_address = site.register_management_address(replacement, "BACKUP", "192.0.2.82")
+    with closing(site._open("static")) as db:
+        replacement_address, = db.execute(
+            "SELECT address_id FROM management_addresses WHERE device_id=? AND role='BACKUP'", (replacement,),
+        ).fetchone()
     assert replacement != device and replacement_address != backup
     replacement_target = {"device_id": str(replacement), "address_id": str(replacement_address)}
     cold_launch = "e" * 32

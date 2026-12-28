@@ -11,7 +11,7 @@ import { resetRendererFeaturesForTest, setRendererFeaturesForTest } from '../../
 import { clearSiteContext, setActiveSiteContext } from '../../stores/siteContext'
 
 const m = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), organizations: vi.fn(), renameOrganization: vi.fn(), createOrganization: vi.fn(),
-  openConsoleWorkspace: vi.fn(), setReturnTarget: vi.fn(),
+  openConsoleWorkspace: vi.fn(), setReturnTarget: vi.fn(), replaceDevice: vi.fn(),
   download: vi.fn(), lldp: vi.fn(), lldpStatus: vi.fn(), lldpCollect: vi.fn(), optical: vi.fn(), history: vi.fn(), rawEvidence: vi.fn(), persistedHistory: vi.fn(), persistedRaw: vi.fn(), nativeCollect: vi.fn(), configureSsh: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(),moveBatch:vi.fn(),retireSelection:vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: m.lldp, getSwitchLldpCollectionStatus: m.lldpStatus, collectSwitchLldp: m.lldpCollect }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: m.optical }))
@@ -23,7 +23,7 @@ vi.mock('../../api/v2CollectionHistory', async importOriginal => ({
 vi.mock('../../api/v2PersistentTaskHistory', async importOriginal => ({
   ...(await importOriginal<typeof import('../../api/v2PersistentTaskHistory')>()), readPersistedTaskHistory: m.persistedHistory,
 }))
-vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail,moveDeviceOrganizations:m.moveBatch,retireDeviceSelection:m.retireSelection }))
+vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail,moveDeviceOrganizations:m.moveBatch,retireDeviceSelection:m.retireSelection,registerDeviceReplacement:m.replaceDevice }))
 vi.mock('../../api/v2IntegerCatalog', async importOriginal => ({
   ...(await importOriginal<typeof import('../../api/v2IntegerCatalog')>()),
   listIntegerCatalogOrganizations: m.organizations, getIntegerRuntimeReady: m.ready,
@@ -1647,6 +1647,36 @@ describe('mature inventory write authorization', () => {
     expect(m.confirm).toHaveBeenCalled()
     expect(m.retire).toHaveBeenCalledWith('8',highId)
     expect(m.success).toHaveBeenCalledWith('设备已退役，历史身份保留')
+    wrapper.unmount()
+  })
+
+  it('registers a replacement only after confirmation and presents the independently read new identity', async () => {
+    m.replaceDevice.mockReset()
+    const retired = { ...device, retired: true }
+    const newId = '9007199254740994'
+    const existing = await m.detail('8', highId)
+    const original = { ...existing, addresses: { ...existing.addresses, items: [ ...existing.addresses.items,
+      { address_id: 4, role: 'BACKUP', address: device.backup_address },
+    ] } }
+    m.ready.mockResolvedValue({ ...ready, metadata_edit_enabled: true, device_replacement_enabled: true })
+    m.list.mockResolvedValue(page([retired], null))
+    m.detail.mockImplementation(async (_site, id) => id === highId ? { ...original, device: retired } : {
+      ...original, device: { ...device, device_id: newId },
+      addresses: { ...original.addresses, items: original.addresses.items.map((row: { address_id: number }) => ({ ...row, address_id: row.address_id + 10 })) },
+    })
+    m.replaceDevice.mockResolvedValue({ site_id: 8, launch_id: launch, old_device_id: highId, device_id: newId })
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '详情'); await flushPromises()
+    m.confirm.mockResolvedValueOnce(false)
+    await clickText(wrapper, '登记替换设备'); await flushPromises()
+    expect(m.replaceDevice).not.toHaveBeenCalled()
+    await clickText(wrapper, '登记替换设备'); await flushPromises()
+    expect(m.replaceDevice).toHaveBeenCalledExactlyOnceWith('8', launch, highId, {
+      name: device.name, kind: 'switch', org_id: 2, primary_address: device.primary_address,
+      backup_address: device.backup_address, expected_primary_address_id: 3,
+    })
+    expect(m.detail).toHaveBeenCalledWith('8', newId, expect.objectContaining({ signal: expect.any(AbortSignal) }))
+    expect(m.success).toHaveBeenCalledWith('替换设备已登记，新设备 ID ' + newId)
     wrapper.unmount()
   })
 

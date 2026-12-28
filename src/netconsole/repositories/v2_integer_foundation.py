@@ -18,6 +18,9 @@ from netconsole.core.v2_integer_light_pack import decode_device_light_pack, devi
 from netconsole.core.v2_static_snapshot_validation import (
     StaticSnapshotPreflight, preflight_static_snapshot, validate_syslog_snapshot_settings,
 )
+from netconsole.repositories.v2_persistent_device_replacement import (
+    DEVICE_REPLACEMENTS_DDL, DEVICE_REPLACEMENT_PROJECTIONS, replacement_schema_present,
+)
 from netconsole.repositories.v2_persistent_unattended_plan import (
     _STATIC_UNATTENDED_PLAN_PROJECTIONS, _STATIC_UNATTENDED_MESH_PROJECTION, _unattended_schema_present, _create_unattended_plan_schema, _read_plan,
 )
@@ -1323,7 +1326,7 @@ def _management_address(value: str | None) -> str | None:
         raise ValueError("expected a concrete IP address") from exc
 
 
-def _validate_managed_device_target(connection,name,kind,org_id,primary_address,backup_address):
+def _validate_managed_device_addresses(primary_address, backup_address):
     if primary_address is None:
         raise ValueError("ordinary device creation requires a primary management address")
     for address in (primary_address,backup_address):
@@ -1331,10 +1334,27 @@ def _validate_managed_device_target(connection,name,kind,org_id,primary_address,
             ip=ip_address(address)
             if ip.is_unspecified or ip.is_multicast or address=="255.255.255.255":
                 raise ValueError("ordinary device creation requires usable management addresses")
+
+
+def _validate_managed_device_target(connection,name,kind,org_id,primary_address,backup_address):
+    _validate_managed_device_addresses(primary_address, backup_address)
     if connection.execute("""SELECT 1 FROM devices d JOIN management_addresses a USING(device_id)
         WHERE d.name=? AND d.kind=? AND d.org_id IS ? AND a.role='PRIMARY' AND a.address=? LIMIT 1""",
         (name,kind,org_id,primary_address)).fetchone():
         raise ValueError("ordinary device identity already exists; reconcile before new allocation")
+
+
+def _insert_device_with_addresses(connection, name, kind, org_id, primary_address, backup_address):
+    device_id = require_id(connection.execute(
+        "INSERT INTO devices(name,kind,org_id) VALUES (?, ?, ?)", (name, kind, org_id),
+    ).lastrowid)
+    for role, address in (("PRIMARY", primary_address), ("BACKUP", backup_address)):
+        if address is not None:
+            connection.execute(
+                "INSERT INTO management_addresses(device_id,role,address) VALUES (?, ?, ?)",
+                (device_id, role, address),
+            )
+    return device_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -1501,6 +1521,9 @@ class IntegerSite:
                 raise ValueError("Static vehicle assignments require exact schema-9 export scope")
             if assignments_present:
                 _verify_vehicle_assignment_schema(db)
+            if replacement_schema_present(db):
+                schema = 12
+                projections += DEVICE_REPLACEMENT_PROJECTIONS
             for table_index, (table, columns, integer_ids) in enumerate(sorted(projections)):
                 if table_index:
                     append(b",")
@@ -1865,10 +1888,7 @@ class IntegerSite:
                 backup_address = _management_address(None if backup_address is _UNCHANGED_ADDRESS else backup_address)
                 if _ordinary_create:
                     _validate_managed_device_target(connection,name,kind,org_id,primary_address,backup_address)
-                device_id = require_id(connection.execute(
-                    "INSERT INTO devices(name,kind,org_id) VALUES (?, ?, ?)",
-                    (name, kind, org_id),
-                ).lastrowid)
+                return _insert_device_with_addresses(connection, name, kind, org_id, primary_address, backup_address)
             else:
                 row = connection.execute(
                     "SELECT retired, kind, name, org_id FROM devices WHERE device_id = ?", (device_id,),
@@ -1953,13 +1973,6 @@ class IntegerSite:
                     (name, kind, org_id, device_id),
                 )
                 return device_id
-            for role, address in (("PRIMARY", primary_address), ("BACKUP", backup_address)):
-                if address is not None:
-                    connection.execute(
-                        "INSERT INTO management_addresses(device_id,role,address) VALUES (?, ?, ?)",
-                        (device_id, role, address),
-                    )
-        return device_id
 
     def register_port(self, device_id: int, name: str) -> int:
         device_id = require_id(device_id)
@@ -2375,6 +2388,8 @@ def _build_integer_site(
                 connection.execute("PRAGMA defer_foreign_keys=ON")
                 if "device_metadata" in snapshot.records:
                     connection.execute(_DEVICE_METADATA_DDL)
+                if "device_replacements" in snapshot.records:
+                    connection.execute(DEVICE_REPLACEMENTS_DDL)
                 if "device_engineering_attributes" in snapshot.records:
                     connection.execute(_DEVICE_ENGINEERING_DDL)
                 if "device_engineering_reasons" in snapshot.records:
@@ -2393,6 +2408,7 @@ def _build_integer_site(
                     + _STATIC_ENGINEERING_PROJECTIONS
                     + _STATIC_ENGINEERING_REASON_PROJECTIONS
                     + _STATIC_VEHICLE_ASSIGNMENT_PROJECTIONS
+                    + DEVICE_REPLACEMENT_PROJECTIONS
                 )
                 for table, columns, _integer_ids in projections:
                     if table not in snapshot.records:

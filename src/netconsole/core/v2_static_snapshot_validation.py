@@ -28,6 +28,7 @@ _DEVICE_ENGINEERING_SCHEMA = 8
 _VEHICLE_ASSIGNMENT_SCHEMA = 9
 _MESH_UNATTENDED_SCHEMA = 10
 _DEVICE_ENGINEERING_REASON_SCHEMA = 11
+_DEVICE_REPLACEMENT_SCHEMA = 12
 _TABLE_FIELDS = {
     "organizations": ("org_id", "parent_org_id", "kind", "name"),
     "devices": ("device_id", "name", "kind", "org_id", "retired"),
@@ -57,8 +58,10 @@ _UNATTENDED_PLAN_TABLE_FIELDS = {
 _UNATTENDED_MESH_TABLE_FIELDS={"unattended_plan_mesh_targets":("position","device_id","address_id")}
 _DEVICE_ENGINEERING_TABLE_FIELDS = {"device_engineering_attributes": ("device_id","project_phase","debugging_status","work_scope_status","updated_at_ns")}
 _DEVICE_ENGINEERING_REASON_TABLE_FIELDS = {"device_engineering_reasons": ("device_id","work_scope_reason","updated_at_ns")}
+_DEVICE_REPLACEMENT_TABLE_FIELDS = {"device_replacements": ("old_device_id", "new_device_id")}
 _VEHICLE_ASSIGNMENT_TABLE_FIELDS = {"vehicle_device_address_assignments": ("assignment_id","vehicle_id","device_id","address_id","role","effective_from","effective_until")}
 _TABLE_ID_FIELD = {
+    "device_replacements": "old_device_id",
     "organization_retirements": "org_id",
     "unattended_plan_options": "site_id",
     "unattended_plan_mesh_targets": "position",
@@ -163,6 +166,8 @@ def validate_syslog_snapshot_settings(settings: object) -> dict[str, object]:
 
 
 def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
+    if table == "device_replacements":
+        return {key: _id(row[key], f"{table}.{key}") for key in _DEVICE_REPLACEMENT_TABLE_FIELDS[table]}
     if table == "unattended_plan_options":
         enabled,period=row["syslog_enabled"],row["period_seconds"]
         if type(enabled) is not bool or period is not None and (type(period) is not int or not 1<=period<=3600):
@@ -312,7 +317,21 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
     assignment_schema = schema == _VEHICLE_ASSIGNMENT_SCHEMA or schema in (_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA) and "vehicle_device_address_assignments" in records
     mesh_schema = schema in (_MESH_UNATTENDED_SCHEMA, _DEVICE_ENGINEERING_REASON_SCHEMA)
     tables = dict(_TABLE_FIELDS)
-    if engineering_schema:
+    if schema == _DEVICE_REPLACEMENT_SCHEMA:
+        tables.update(_DEVICE_REPLACEMENT_TABLE_FIELDS)
+        extensions = (
+            _RAIL_TABLE_FIELDS, _SITE_PROFILE_TABLE_FIELDS, _COLLECTION_TABLE_FIELDS,
+            _DEVICE_METADATA_TABLE_FIELDS, _ORG_RETIREMENT_TABLE_FIELDS, _UNATTENDED_PLAN_TABLE_FIELDS,
+            _UNATTENDED_MESH_TABLE_FIELDS, _DEVICE_ENGINEERING_TABLE_FIELDS,
+            _DEVICE_ENGINEERING_REASON_TABLE_FIELDS, _VEHICLE_ASSIGNMENT_TABLE_FIELDS,
+        )
+        for extension in extensions:
+            present = set(extension) & records.keys()
+            if present and present != set(extension):
+                raise ValueError("Static snapshot contains an incomplete extension")
+            if present:
+                tables.update(extension)
+    elif engineering_schema:
         if not set(_DEVICE_ENGINEERING_TABLE_FIELDS).issubset(records):
             raise ValueError("schema-8 Static snapshot lacks device engineering attributes")
         extensions = (
@@ -328,9 +347,9 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
                 tables.update(extension)
     elif schema >= _RAIL_SCHEMA:
         tables.update(_RAIL_TABLE_FIELDS)
-    if not engineering_schema and schema >= _SITE_PROFILE_SCHEMA:
+    if schema != _DEVICE_REPLACEMENT_SCHEMA and not engineering_schema and schema >= _SITE_PROFILE_SCHEMA:
         tables.update(_SITE_PROFILE_TABLE_FIELDS)
-    if not engineering_schema and schema >= _COLLECTION_SCHEMA:
+    if schema != _DEVICE_REPLACEMENT_SCHEMA and not engineering_schema and schema >= _COLLECTION_SCHEMA:
         tables.update(_COLLECTION_TABLE_FIELDS)
     # Schema 7 adds an independent optional extension to complete schema 4.
     # Older schema 5/6 feature sets stay exact; a schema-7 producer preserves
@@ -350,6 +369,16 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
         tables.update(_DEVICE_ENGINEERING_REASON_TABLE_FIELDS)
     if assignment_schema:
         tables.update(_VEHICLE_ASSIGNMENT_TABLE_FIELDS)
+    if schema == _DEVICE_REPLACEMENT_SCHEMA:
+        dependencies = {
+            "site_profile": "rail_segments", "syslog_settings": "site_profile",
+            "device_metadata": "syslog_settings", "organization_retirements": "device_metadata",
+            "unattended_plan_options": "syslog_settings", "unattended_plan_mesh_targets": "unattended_plan_options",
+            "device_engineering_reasons": "device_engineering_attributes",
+            "vehicle_device_address_assignments": "vehicles",
+        }
+        if any(table in tables and required not in tables for table, required in dependencies.items()):
+            raise ValueError("Static snapshot extension dependency is missing")
     if set(records) != set(tables):
         raise ValueError("Static snapshot must contain exactly the tables approved for its version")
     parsed: dict[str, tuple[dict[str, object], ...]] = {}
@@ -425,6 +454,14 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], s
         raise ValueError("device metadata requires exact existing V2 device identity")
     if any(row["device_id"] not in devices for row in records.get("device_engineering_attributes",())):
         raise ValueError("device engineering attributes require exact existing V2 device identity")
+
+    replacements = set()
+    for row in records.get("device_replacements", ()):
+        old, new = row["old_device_id"], row["new_device_id"]
+        if (old >= new or old not in devices or not devices[old]["retired"]
+                or devices[old]["kind"] == "fit_ap" or new not in devices or new in replacements):
+            raise ValueError("device replacement requires unique exact retired and new V2 device identities")
+        replacements.add(new)
 
     address_keys: set[tuple[object, object, object]] = set()
     for row in records["management_addresses"]:
@@ -583,7 +620,7 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
     root = _keys(body, {"kind", "schema", "site_id", "records"}, "Static snapshot")
     if (
         root["kind"] != _KIND or type(root["schema"]) is not int
-        or root["schema"] not in (_SCHEMA, _RAIL_SCHEMA, _SITE_PROFILE_SCHEMA, _COLLECTION_SCHEMA, _DEVICE_METADATA_SCHEMA, _ORGANIZATION_RETIREMENT_SCHEMA, _UNATTENDED_PLAN_SCHEMA, _DEVICE_ENGINEERING_SCHEMA, _VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA)
+        or root["schema"] not in (_SCHEMA, _RAIL_SCHEMA, _SITE_PROFILE_SCHEMA, _COLLECTION_SCHEMA, _DEVICE_METADATA_SCHEMA, _ORGANIZATION_RETIREMENT_SCHEMA, _UNATTENDED_PLAN_SCHEMA, _DEVICE_ENGINEERING_SCHEMA, _VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA, _DEVICE_REPLACEMENT_SCHEMA)
     ):
         raise ValueError("unrecognized Static snapshot contract")
     site_id = _id(root["site_id"], "site_id")

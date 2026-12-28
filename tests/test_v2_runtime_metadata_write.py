@@ -1,5 +1,5 @@
 """Actual SQLite metadata edits through the enrolled product runtime; native handles emulated."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from hashlib import sha256
 import json
@@ -14,6 +14,7 @@ from netconsole.application.rail_transit import v2_integer_persistent_collector_
 from netconsole.backend import v2_persistent_catalog as catalog
 from netconsole.backend import v2_persistent_catalog_writer as writer
 from netconsole.backend import v2_product_runtime_admission as runtime
+from netconsole.backend import v2_product_runtime_resident_plan as resident_plan
 from netconsole.backend import v2_product_local_source as local_source
 from netconsole.backend import v2_product_primary_anchor as primary_anchor
 from netconsole.repositories import v2_integer_foundation as foundation
@@ -88,7 +89,7 @@ def admitted(tmp_path,monkeypatch):
         monkeypatch.setattr(module,"pin_persistent_windows_root",root_pin)
     from netconsole.storage import v2_persistent_bootstrap as storage_bootstrap
     monkeypatch.setattr(storage_bootstrap,"pin_persistent_windows_root",root_pin)
-    for module in (writer,controls,local_source,primary_anchor):
+    for module in (writer,controls,local_source,primary_anchor,resident_plan):
         monkeypatch.setattr(module,"_protected_profile",control_pin)
     for module in (writer,controls,repo_catalog):
         monkeypatch.setattr(module,"_Win32",Native)
@@ -153,6 +154,132 @@ def test_enrolled_product_metadata_edit_no_grant_and_restart_preserves_ids(admit
         with site._open("static") as db:
             assert db.execute("SELECT device_id,name,kind,org_id FROM devices").fetchall()==[(admitted.device,"again","switch",admitted.line)]
             assert db.execute("SELECT address_id,address FROM management_addresses").fetchall()==[(1,"192.0.2.1")]
+
+
+def test_enrolled_product_replaces_device_with_same_installation_identity(admitted):
+    owner = admitted.owner
+    headers = {"x-netconsole-session": "a" * 32}
+    base = "/api/v2/integer/catalog/devices"
+    path = f"{base}/{admitted.device}"
+    params = {"site_id": "8"}
+    payload = {
+        "name": "before", "kind": "switch", "org_id": str(admitted.line),
+        "primary_address": "192.0.2.1", "backup_address": None,
+    }
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        replacement_path = f"{path}/replace"
+        replacement_params = {**params, "requested_launch_id": owner.launch_id}
+        original = client.get(path, params=params, headers=headers).json()
+        original_address_id = original["addresses"]["items"][0]["address_id"]
+        replacement = {**payload, "expected_primary_address_id": original_address_id}
+        assert client.post(replacement_path, params=replacement_params, headers=headers, json=replacement).status_code == 409
+        assert client.delete(path, params=params, headers=headers).status_code == 200
+        previous = client.get(path, params=params, headers=headers)
+        assert previous.status_code == 200
+        assert previous.json()["device"]["retired"]
+        assert client.post(base, params=params, headers=headers, json=payload).status_code == 400
+        assert client.post(replacement_path, params=replacement_params | {"requested_launch_id": "stale"},
+                           headers=headers, json=replacement).status_code == 409
+        assert client.post(replacement_path, params=replacement_params, headers=headers,
+                           json=replacement | {"expected_primary_address_id": 999}).status_code == 409
+        response = client.post(replacement_path, params=replacement_params, headers=headers, json=replacement)
+        assert response.status_code == 200, response.text
+        new_id = response.json()["device_id"]
+        assert str(new_id) != str(admitted.device)
+        new_path = f"{base}/{new_id}"
+        result = client.get(new_path, params=params, headers=headers).json()
+        assert result["device"]["name"] == "before" and not result["device"]["retired"]
+        new_address = result["addresses"]["items"][0]
+        assert new_address["address_id"] != original_address_id and new_address["address"] == "192.0.2.1"
+        assert client.get(path, params=params, headers=headers).json() == previous.json()
+        assert client.post(replacement_path, params=replacement_params, headers=headers, json=replacement).status_code == 409
+        assert client.put(new_path, params=params, headers=headers,
+                          json={"name": "renamed", "kind": "switch", "org_id": str(admitted.line)}).status_code == 200
+        assert client.delete(new_path, params=params, headers=headers).status_code == 200
+        assert client.post(replacement_path, params=replacement_params, headers=headers, json=replacement).status_code == 409
+    assert list(admitted.control.glob("device-replacement-before-*.sqlite3"))
+    restarted = admitted.admission()
+    assert restarted.static_receipt == owner.static_receipt
+    with restarted.hold_site() as (site, _, __), closing(site._open("static")) as db:
+        assert db.execute("SELECT * FROM device_replacements").fetchall() == [(admitted.device, int(new_id))]
+
+
+def test_device_replacement_survives_concurrent_retry_and_static_restore(admitted):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Event
+
+    from netconsole.application.rail_transit.v2_static_catalog_upgrade import apply_static_upgrade, create_static_upgrade
+    from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_persistent_collector_source import _validate
+    from netconsole.repositories.v2_persistent_device_replacement import register_device_replacement
+    from netconsole.repositories.v2_static_catalog_export import export_static_catalog
+
+    site = admitted.site
+    assert site.retire_managed_device(admitted.device)
+    base = writer._static_snapshot(site)
+    with closing(site._open("static")) as db:
+        address_id, = db.execute("SELECT address_id FROM management_addresses WHERE device_id=?", (admitted.device,)).fetchone()
+    start = Barrier(2)
+
+    def attempt():
+        start.wait(timeout=10)
+        try:
+            return register_device_replacement(
+                site, admitted.device, expected_primary_address_id=address_id,
+                name="before", kind="switch", org_id=admitted.line,
+                primary_address="192.0.2.1", backup_address=None,
+            )
+        except foundation.DeviceEditConflict:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = [pool.submit(attempt) for _ in range(2)]
+        results = [task.result(timeout=10) for task in attempts]
+    replacement, = [identity for identity in results if identity is not None]
+    live = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
+    target = export_static_catalog(live, site_id=8)
+    assert target == writer._static_snapshot(site)
+    assert json.loads(target)["schema"] == 12
+    assert preflight_static_snapshot(target, expected_site_id=8).records["device_replacements"] == (
+        {"old_device_id": admitted.device, "new_device_id": replacement},
+    )
+
+    peer_root = admitted.root.parent / "replacement-upgrade"
+    peer_root.mkdir()
+    peer = foundation.initialize_integer_site_from_snapshot(peer_root, 8, base)
+    package = create_static_upgrade(base, target, site_id=8)
+    assert apply_static_upgrade(peer, package, expected_base=sha256(base).hexdigest())["device_replacements"] == 1
+    assert writer._static_snapshot(peer) == target
+
+    restore_root = admitted.root.parent / "replacement-restore"
+    restore_root.mkdir()
+    restored = foundation.initialize_integer_site_from_snapshot(restore_root, 8, target)
+    assert writer._static_snapshot(restored) == target
+
+    port_id = site.register_port(replacement, "GigabitEthernet1/0/1")
+    upgraded = writer._static_snapshot(site)
+    package = create_static_upgrade(target, upgraded, site_id=8)
+    assert json.loads(package)["schema"] == 12
+    assert apply_static_upgrade(restored, package, expected_base=sha256(target).hexdigest()) == {"ports": 1}
+    assert writer._static_snapshot(restored) == upgraded
+    omitted = json.loads(upgraded)
+    omitted["records"]["device_replacements"].clear()
+    with pytest.raises(ValueError, match="cannot omit an existing resource"):
+        create_static_upgrade(target, json.dumps(omitted, ensure_ascii=False, sort_keys=True,
+                                                 separators=(",", ":")).encode(), site_id=8)
+    with closing(restored._open("static")) as db:
+        assert db.execute("SELECT device_id FROM ports WHERE port_id=?", (port_id,)).fetchone() == (replacement,)
+        _validate(db, site.site_id, "static")
+    with pytest.raises(foundation.DeviceEditConflict, match="already has a registered replacement"):
+        register_device_replacement(
+            restored, admitted.device, expected_primary_address_id=address_id,
+            name="before", kind="switch", org_id=admitted.line,
+            primary_address="192.0.2.1", backup_address=None,
+        )
 
 
 @pytest.mark.parametrize("failure",["receipt","successor"])
@@ -915,7 +1042,7 @@ def _additive_runtime(admitted, monkeypatch):
         controls.TrustedCatalogReceiptLocation(secondary_control,secondary.root_volume_id,"6"*32),9,True)
     (operator/"catalog-selection.json").write_bytes(b"isolated primary selection")
     monkeypatch.setattr(controls,"read_fixed_catalog_selection",lambda *_:admitted.selection)
-    for module in (writer,local_source,native,rotation):
+    for module in (writer,local_source,native,rotation,resident_plan):
         monkeypatch.setattr(module,"_protected_profile",primary_anchor._protected_profile)
     monkeypatch.setattr(rotation,"pin_persistent_windows_root",writer.pin_persistent_windows_root)
     monkeypatch.setattr(native,"_write_marker_handle",lambda p,b:p.write_bytes(b))

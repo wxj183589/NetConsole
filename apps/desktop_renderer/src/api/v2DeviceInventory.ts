@@ -97,6 +97,17 @@ export function retireDeviceSelection(siteId:string,launchId:string,targets:Devi
   return apiRequest<{site_id:IntegerWireId;launch_id:string;device_ids:IntegerWireId[];retired:boolean}>(`/api/v2/integer/catalog/devices/batch-retire?${params}`,{method:'POST',body:JSON.stringify({targets}),coalesce:false})
 }
 
+export function registerDeviceReplacement(siteId: string, launchId: string, retiredDeviceId: string, payload: {
+  name: string; kind: string; org_id: IntegerWireId | null
+  primary_address: string; backup_address: string | null; expected_primary_address_id: IntegerWireId
+}) {
+  const params = new URLSearchParams({ site_id: siteId, requested_launch_id: launchId })
+  return apiRequest<{ site_id: IntegerWireId; launch_id: string; old_device_id: IntegerWireId; device_id: IntegerWireId }>(
+    `/api/v2/integer/catalog/devices/${encodeURIComponent(retiredDeviceId)}/replace?${params}`,
+    { method: 'POST', body: JSON.stringify(payload), coalesce: false },
+  )
+}
+
 export interface DeviceImportRow {line:number;name:string;kind:string;primary_address:string;backup_address:string|null}
 export interface DeviceImportError {line:number;message:string;field?:'name'|'kind'|'primary_address'|'backup_address'}
 export interface DeviceImportPreviewRow extends DeviceImportRow { action:'CREATE'|'UPDATE'|'UNCHANGED'; match_strategy:string; match_basis:string; device_id:string|null }

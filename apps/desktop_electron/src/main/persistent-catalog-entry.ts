@@ -408,6 +408,7 @@ async function presentPersistentCatalog(
                 + (preview.organization_retirements !== undefined ? `已退役组织 ${preview.organization_retirements} 条\n` : '')
                 + (preview.unattended_plan_options !== undefined ? `无人值守方案：${preview.unattended_plan_options?'已包含，目标 '+preview.unattended_plan_targets+' 项':'未设置'}（仅保存，不自动启动采集）\n` : '')
                 + (preview.device_engineering_attributes !== undefined ? `设备工程属性 ${preview.device_engineering_attributes} 条\n` : '')
+                + (preview.device_replacements !== undefined ? `设备替换关系 ${preview.device_replacements} 条\n` : '')
                 + `Syslog 配置：${preview.has_syslog_settings ? '包含' : enrolledSelectionImport ? '不包含，将初始化 V2 默认监听配置（不启动采集）' : '不包含'}\nSHA-256：${preview.snapshot_sha256}\n`
                 + (enrolledSelectionImport ? '使用包内核验的整数局点/资源身份，独立登记新局点；目标重复、高水位冲突或未结束意图时拒绝，不覆盖已有局点。重启后可切换，不导入 Raw、Tasks 或 History。'
                   : '使用包内核验的整数局点/资源身份；目标重复或冲突时拒绝，不覆盖现有局点。该切片不携带 Raw、Tasks 或 History，不会自动启用或切换到新局点。'),
@@ -462,11 +463,11 @@ async function presentPersistentCatalog(
           }
           const labels:Record<string,string>={organizations:'组织',devices:'设备',management_addresses:'管理地址',ports:'端口',
             fit_ap_ac:'AC/FIT-AP 关联',rail_segments:'区间',fit_ap_segments:'AP 区间关联',vehicles:'车辆',device_metadata:'设备档案'}
-          const changes:Record<string,string>={site_renames:'局点改名',fit_ap_ac_confirmations:'既有 AP 首次确认 AC',fit_ap_segment_confirmations:'既有 AP 首次确认区间',device_metadata_confirmations:'设备档案首次确认',device_metadata_updates:'设备档案更新',device_renames:'设备改名',unattended_plan_changes:'无人值守保存方案',device_retirements:'设备退役',organization_renames:'组织改名',organization_retirements:'组织退役'}
+          const changes:Record<string,string>={device_replacements:'设备替换',site_renames:'局点改名',fit_ap_ac_confirmations:'既有 AP 首次确认 AC',fit_ap_segment_confirmations:'既有 AP 首次确认区间',device_metadata_confirmations:'设备档案首次确认',device_metadata_updates:'设备档案更新',device_renames:'设备改名',unattended_plan_changes:'无人值守保存方案',device_retirements:'设备退役',organization_renames:'组织改名',organization_retirements:'组织退役'}
           const detail=Object.entries(result.preview.counts).map(([key,count])=>`${changes[key]??labels[key]}：${changes[key]?'变更':'新增'} ${count}`).join('\n')
           const review=result.preview.review??[]
           const changed=Object.entries(result.preview.counts).filter(([key])=>!!changes[key]).reduce((sum,[,n])=>sum+n,0)
-          const reviewed=review.map(([kind,before,after])=>`${changes[kind]}：${JSON.stringify(before)}${(kind.endsWith('renames')||kind==='unattended_plan_changes')?' → '+JSON.stringify(after):kind.startsWith('device_metadata_')?'：'+after:kind.startsWith('fit_ap_')?' → '+JSON.stringify(after):''}`).join('\n')
+          const reviewed=review.map(([kind,before,after])=>`${changes[kind]}：${JSON.stringify(before)}${(kind==='device_replacements'||kind.endsWith('renames')||kind==='unattended_plan_changes')?' → '+JSON.stringify(after):kind.startsWith('device_metadata_')?'：'+after:kind.startsWith('fit_ap_')?' → '+JSON.stringify(after):''}`).join('\n')
           const reviewDetail=reviewed?(reviewed+(changed>review.length?`\n（另有 ${changed-review.length} 项变更；完整计数见上方）`:'')):''
 
           if ((await dialog.showMessageBox(window,{type:'question',title:'确认基础资料升级',message:'将核验完成的新增、首次确认 AP 关联、改名、无人值守保存方案、已确认档案字段更新及软退役写入当前局点？',
