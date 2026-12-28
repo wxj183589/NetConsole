@@ -407,7 +407,7 @@ async function refresh() {
     if (!scopeMatches(ready, binding) || ready.model !== 'netconsole-v2-integer' || ready.status !== 'ready' || ready.schema_version !== 1 || ready.profile !== 'persistent-readonly') throw new Error('局点不匹配')
     scope.value = binding; stoppedCopy.value = (ready as typeof ready & { stopped_copy_readonly?: unknown }).stopped_copy_readonly === true
     enrolledHistory.value = !stoppedCopy.value && (ready as typeof ready & { enrolled_history_read?: unknown }).enrolled_history_read === true
-    if (props.syslogOnly && !enrolledHistory.value) {
+    if (props.syslogOnly && !pagedSyslog.value) {
       scope.value = undefined; error.value = '当前未确认正式 Syslog 历史读取，未回退到最近封段。'; return
     }
     if (!props.syslogOnly && !stoppedCopy.value && await prefillApproved(binding, controller)) return
@@ -967,6 +967,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
     <p v-if="syslogFilterActive" class="playback-boundary">筛选仅查询已提交 Facts 的日志字段（字面匹配，区分大小写），不是原始字节搜索。完整地址/整站导出及回放请先清除筛选。</p>
     <p v-if="selectedSyslogExport" class="playback-boundary">先停止采集再导出。所选地址导出逐条核对原始报文及已提交事实，严格按所选时间范围，不扩大至其他地址或整封段；最多 4096 条、32 MiB，超限请缩小范围，不保存部分结果。</p>
     <p v-if="enrolledHistory && exportSelection" class="playback-boundary">按实际接收时间导出全部选定范围内已提交且原始证据完整的事实；不代表枚举未提交或缺失记录。整站 Syslog 原始封段及快速 Ping 完整运行不可拆分，若边界截断，请扩大时间范围后重试。超出文件或记录上限时不会保存部分结果。</p>
+    <p v-else-if="stoppedCopy && exportSelection?.operation === 'SYSLOG'" class="playback-boundary">按实际接收时间导出副本内已提交且原始证据完整的 Syslog。时间边界须包含完整原始封段，超出文件或记录上限时请缩小时间范围。</p>
     <p v-if="locationError" role="alert">{{locationError}}</p>
     <p v-if="locationChoices" class="playback-boundary">工程位置筛选依据当前登记关系：车站仅筛选该组织树内设备；区间仅筛选明确登记的 FIT-AP。{{location ? '当前选择：'+location.label+'。' : ''}}选择后继续指定实际设备、管理地址及接收时间窗；可逐个加入明确多地址导出范围，不等同整站/区间所有设备的历史汇总。当前工程归属不是历史时刻位置，不推断车辆、邻站或历史漫游关系；未登记设备不自动纳入。</p>
     <p v-if="approvedPrefilled" class="playback-boundary">已选定当前局点独立登记的历史范围，可直接查询或搜索其他设备；实际查询仍按已批准范围核验。</p>
@@ -1030,7 +1031,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <p v-if="syslogPage.evidence === 'MANIFEST_BOUND_COMMITTED_FACTS'" class="playback-boundary">整站副本已验证清单内的已提交 Syslog 事实，仅枚举选定设备与地址的已保存映射；不包含未知映射，不推断历史地址角色或无线事件，未重新验证源站 Raw。</p>
       <p v-if="'filter' in syslogPage && syslogPage.filter" class="playback-boundary" data-testid="syslog-history-active-filter">当前结果全部页使用协议 {{ syslogPage.filter.transport || '不限' }}，日志关键词 {{ syslogPage.filter.keyword || '不限' }}。</p>
       <p v-if="syslogPage.evidence === 'ENROLLED_TASKS_RAW_FACTS_RECONCILED'" class="playback-boundary">已核对原始日志、回执、停止证明、任务及已提交映射事实。回传记录核对原始源站封段及本机映射，不是本机原生采集。仅查询选定设备、地址和接收时间，不包含未知映射；无线事件仅来自原始报文核证，不推断链路状态或因果。</p>
-      <p v-else class="playback-boundary">仅读取当前独立批准的一个已关段 Syslog 段（最多 64 条），并按保存的设备/地址身份、接收时间筛选；不代表整站历史，无匹配不代表没有其他事件。</p>
+      <p v-else-if="!pagedSyslog" class="playback-boundary">仅读取当前独立批准的一个已关段 Syslog 段（最多 64 条），并按保存的设备/地址身份、接收时间筛选；不代表整站历史，无匹配不代表没有其他事件。</p>
       <NcDataTable table-id="ground-native-syslog" route-key="rail.ground-history-playback" :data="visibleSyslogItems" :columns="pageSyslogColumns" :row-key="syslogRowKey" max-height="360" empty-text="当前条件没有匹配的已提交事实" auto-height><template #cell-radio_event="{row}"><V2SyslogRadioEventCell :event="row.radio_event" /></template><template #cell-actions="{row}"><el-button link type="primary" @click.stop="focusObservation(syslogRowKey(row))">定位时间</el-button></template></NcDataTable>
       <div class="timeline-controls"><el-button :disabled="loading || copying || !syslogPage.items.length" @click="copyCurrentPage">{{ focusedObservationKey ? '复制当前可见记录' : '复制当前页' }}</el-button><el-button :disabled="loading || pageNumber === 0" @click="readPage(pageNumber - 1, cursors[pageNumber - 1])">上一页</el-button><span>第 {{ pageNumber + 1 }} 页</span><el-button :disabled="loading || !syslogPage.has_more || syslogPage.next_cursor === null" @click="readPage(pageNumber + 1, syslogPage.next_cursor ?? undefined)">下一页</el-button></div>
     </section>

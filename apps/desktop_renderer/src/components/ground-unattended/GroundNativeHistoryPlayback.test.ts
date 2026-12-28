@@ -313,13 +313,15 @@ it('searches formal device catalog by name rather than loading the entire statio
   wrapper.unmount()
 })
 
-it('offers copied Syslog only for independently verified stopped-copy readiness and uses the saved mapping', async () => {
+it.each([false, true])('uses the saved Syslog mapping for independently verified stopped copies (Syslog-only: %s)', async (syslogOnly) => {
   mocks.ready.mockResolvedValue({ ...wire, status: 'ready', profile: 'persistent-readonly', model: 'netconsole-v2-integer', schema_version: 1, stopped_copy_readonly: true })
   mocks.syslog.mockResolvedValue({ items: [], has_more: false, next_cursor: null, evidence: 'MANIFEST_BOUND_COMMITTED_FACTS' })
-  const wrapper = open(); await flushPromises()
-  wrapper.findAllComponents({ name: 'ElSelect' })[0]!.vm.$emit('update:modelValue', 'SYSLOG')
-  wrapper.findAllComponents({ name: 'ElSelect' })[1]!.vm.$emit('update:modelValue', '17'); await flushPromises()
-  wrapper.findAllComponents({ name: 'ElSelect' })[2]!.vm.$emit('update:modelValue', '13')
+  const wrapper = open(syslogOnly); await flushPromises()
+  const select = (label: string, value: string) => wrapper.findAllComponents({ name: 'ElSelect' })
+    .find(item => item.attributes('aria-label') === label)!.vm.$emit('update:modelValue', value)
+  if (!syslogOnly) select('采集来源', 'SYSLOG')
+  select('设备', '17'); await flushPromises()
+  select('管理地址', '13')
   wrapper.findComponent({ name: 'ElDatePicker' }).vm.$emit('update:modelValue', [new Date('2026-12-21T00:00:00Z'), new Date('2026-12-22T00:00:00Z')]); await flushPromises()
   await wrapper.findAll('button').find(item => item.text() === '查询回放')!.trigger('click'); await flushPromises()
   expect(mocks.syslog).toHaveBeenCalledWith({ ...binding, kind: 'SYSLOG', deviceId: '17', addressId: '13', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }, expect.objectContaining({ signal: expect.anything() }))
@@ -329,6 +331,17 @@ it('offers copied Syslog only for independently verified stopped-copy readiness 
   expect(mocks.syslog.mock.calls[1]?.[1]).toMatchObject({ after:undefined, limit:64 })
   expect(wrapper.text()).toContain('已核对 1 页 / 0 条')
   expect(wrapper.text()).toContain('整站副本按已验证清单读取')
+  expect(wrapper.text()).not.toContain('仅读取当前独立批准的一个已关段 Syslog 段')
+  expect(wrapper.find('[data-testid="export-selected-syslog-messages"]').exists()).toBe(false)
+  const siteExport = wrapper.findAll('button').find(item => item.text() === '导出整站 Syslog Raw/Facts')!
+  expect(siteExport.attributes('disabled')).toBeDefined()
+  await wrapper.get('[data-testid="confirm-site-syslog-export"]').setValue(true)
+  await siteExport.trigger('click'); await flushPromises()
+  expect(mocks.download).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    apiPath: '/api/v2/integer/unattended/history/export',
+    query: { site_id: '19', requested_launch_id: binding.launchId, operation: 'SYSLOG', format: 'json',
+      from_at: '2026-12-21T00:00:00.000Z', before_at: '2026-12-22T00:00:00.000Z' },
+  }))
   wrapper.unmount()
 })
 

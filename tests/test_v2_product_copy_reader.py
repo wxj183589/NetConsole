@@ -56,6 +56,23 @@ def reader_copy(approved_closed_copy, monkeypatch, request):  # noqa: F811
         if fault == "export-heartbeat-mismatch":
             with closing(sqlite3.connect(f.source.directory / "history.sqlite3")) as db, db:
                 db.execute("UPDATE heartbeat_facts SET rtt_ms=3.5")
+    elif fault == "export-syslog":
+        from contextlib import closing
+        import sqlite3
+        from threading import Event
+        from netconsole.repositories import v2_integer_foundation as foundation
+        from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+        from test_v2_unattended_history_export import _seed
+
+        with closing(sqlite3.connect(f.source.directory / "static.sqlite3")) as db, db:
+            db.execute(foundation._SYSLOG_ADDRESS_LOOKUP_DDL)
+        with closing(sqlite3.connect(f.source.directory / "history.sqlite3")) as db, db:
+            db.execute(foundation._SYSLOG_FACTS_DDL)
+            db.execute(foundation._SYSLOG_BY_SEGMENT_DDL)
+            db.execute(foundation._SYSLOG_SITE_RANGE_DDL)
+        source = _ReadOnlySite(f.source.directory, f.source.site_id, Event())
+        _seed(source, "SYSLOG", syslog_span_ns=1_000_000)
+        device = None
     else:
         device = _seed_copy_reader_http_fixture(f.source, quick_ping_fault=fault)
     source_before = _directory_rows(f.source.directory)
@@ -741,6 +758,49 @@ def test_stopped_copy_heartbeat_export_uses_captured_role_before_row_limit(reade
                     rejected = client.get(path, params=invalid, headers=_HEADERS)
                     assert rejected.status_code == 409
                     assert "content-disposition" not in rejected.headers
+    assert _directory_rows(f.source.directory) == source_before
+    assert _directory_rows(result.directory) == copy_before
+
+
+@pytest.mark.parametrize("reader_copy", ["export-syslog"], indirect=True)
+def test_stopped_copy_site_syslog_export_uses_receive_window_and_complete_original_segment(reader_copy):
+    import base64
+    from test_v2_unattended_history_export import _OBSERVED
+
+    f, result, _, operator, record, stage, source_before, copy_before = reader_copy
+    stage(record)
+    original = f.source.directory / "raw/syslog/run-111-session-222-stream-333/1.raw"
+    path = _PREFIX + "/unattended/history/export"
+    params = {
+        "site_id": str(result.site_id), "requested_launch_id": _LAUNCH, "operation": "SYSLOG",
+        "from_at": "2027-01-15T16:00:00.001+08:00", "before_at": "2027-01-15T08:00:00.065Z",
+    }
+    with reader.hold_approved_product_copy_reader(operator) as (enrollment, manifest):
+        with open_v2_stopped_copy_catalog(enrollment, manifest, session_token=_TOKEN, launch_id=_LAUNCH) as app:
+            with TestClient(app) as client:
+                exported = client.get(path, headers=_HEADERS, params=params)
+                assert exported.status_code == 200, exported.text
+                assert exported.headers["content-disposition"].startswith("attachment;")
+                document = exported.json()
+                assert document["interval"]["time_basis"] == "RECEIVED_AT"
+                assert document["interval"]["end_inclusive"] is False
+                item, = document["items"]
+                assert item["history"]["observed_at_ns"] == _OBSERVED
+                assert [row["received_ns"] for row in item["facts"]] == [
+                    _OBSERVED + seq * 1_000_000 for seq in range(1, 65)
+                ]
+                assert base64.b64decode(item["raw"]["payload_base64"]) == original.read_bytes()
+                assert base64.b64decode(item["raw"]["receipt_base64"]) == original.with_suffix(".receipt").read_bytes()
+
+                for bounds, status in [
+                    ({"from_at": "2027-01-15T08:00:00.001000001Z"}, 409),
+                    ({"before_at": "2027-01-15T08:00:00.064Z"}, 409),
+                    ({"from_at": "2027-01-15T08:00:00Z", "before_at": "2027-01-15T08:00:00.001Z"}, 404),
+                ]:
+                    rejected = client.get(path, headers=_HEADERS, params=params | bounds)
+                    assert rejected.status_code == status, rejected.text
+                    assert "content-disposition" not in rejected.headers
+                assert app.state.wait_copy_drained(0.1)
     assert _directory_rows(f.source.directory) == source_before
     assert _directory_rows(result.directory) == copy_before
 
