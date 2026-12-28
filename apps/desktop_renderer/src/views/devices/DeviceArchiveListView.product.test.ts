@@ -95,7 +95,9 @@ function assertNoLegacy() {
   expect(m.legacyGroups).not.toHaveBeenCalled(); expect(m.legacyTotals).not.toHaveBeenCalled()
 }
 
-it('opens the original archive route on actual integer inventory, exact address history and verified Raw with no internal IDs', async () => {
+it.each(['SWITCH_LLDP', 'SWITCH_PORT_INVENTORY', 'HEARTBEAT'])('opens exact %s history and verified Raw on the product archive route', async operation => {
+  m.history.mockResolvedValueOnce({ ...scope, operation, device_id: device, address_id: backup,
+    evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [{ ...item, operation }] })
   const wrapper = await render()
   expect(wrapper.get('[aria-label="V2 原生设备档案"]').text()).toContain('真实局点')
   expect(wrapper.text()).toContain(row.name)
@@ -110,10 +112,10 @@ it('opens the original archive route on actual integer inventory, exact address 
   expect(wrapper.text()).not.toContain(device)
   expect(wrapper.findAll('a').find(a=>a.text()==='独立打开设备档案')?.attributes('href')).toContain('/devices/'+device+'?site_id='+site)
   await wrapper.get('select[aria-label="档案管理地址"]').setValue(backup)
-  await wrapper.get('select[aria-label="档案观测类型"]').setValue('SWITCH_LLDP')
+  await wrapper.get('select[aria-label="档案观测类型"]').setValue(operation)
   await button(wrapper, '读取采集档案').trigger('click')
   await flushPromises()
-  expect(m.history.mock.lastCall?.[0]).toMatchObject({ siteId: site, launchId: launch, deviceId: device, addressId: backup, operation: 'SWITCH_LLDP', role: 'BACKUP' })
+  expect(m.history.mock.lastCall?.[0]).toMatchObject({ siteId: site, launchId: launch, deviceId: device, addressId: backup, operation, role: 'BACKUP' })
   expect(wrapper.text()).toContain('已发布 · 事实 2 条')
   expect(wrapper.text()).not.toContain(task)
   await button(wrapper, '查看原始证据').trigger('click')
@@ -122,6 +124,58 @@ it('opens the original archive route on actual integer inventory, exact address 
   expect(wrapper.text()).toContain('独立核验的原始 LLDP')
   assertNoLegacy()
   wrapper.unmount()
+})
+
+it('reads the retired diagnostic Raw without binding it to the same-IP replacement', async () => {
+  const retired = { ...row, retired: true }
+  const replacement = { ...row, device_id: '9007199254741001', name: '替换交换机' }
+  const newBackup = '9007199254741003'
+  const replacementAddresses = [{ ...addresses[0]!, address_id: '9007199254741002' },
+    { ...addresses[1]!, address_id: newBackup }]
+  m.detail.mockImplementation(async (_site: string, deviceId: string) => ({
+    ...scope, device: deviceId === device ? retired : replacement, controller_id: null, controller_name: null,
+    addresses: { items: deviceId === device ? addresses : replacementAddresses, next_cursor: null, has_more: false },
+    ports: { items: [], next_cursor: null, has_more: false }, fit_aps: { items: [], next_cursor: null, has_more: false },
+  }))
+  m.inventory.mockResolvedValue({ ...scope, items: [retired, replacement], next_cursor: null, has_more: false })
+  m.history.mockImplementation(async (target: { deviceId: string; addressId: string; operation: string }) => ({
+    ...scope, operation: target.operation, device_id: target.deviceId, address_id: target.addressId,
+    evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', next_cursor: null,
+    items: target.deviceId === device ? [{ ...item, operation: 'DEVICE_DIAGNOSTIC', outcome: 'RAW_ONLY', fact_count: null }] : [],
+  }))
+  m.download.mockResolvedValue({ status: 'saved' })
+  const wrapper = await render()
+  try {
+    const archiveActions = () => wrapper.findAll('button').filter(element => element.text() === '查看')
+    const selectDiagnostic = async (address: string) => {
+      await wrapper.get('select[aria-label="档案管理地址"]').setValue(address)
+      const operation = wrapper.get('select[aria-label="档案观测类型"]')
+      expect(operation.find('option[value="DEVICE_DIAGNOSTIC"]').exists()).toBe(true)
+      await operation.setValue('DEVICE_DIAGNOSTIC')
+      await button(wrapper, '读取采集档案').trigger('click')
+      await flushPromises()
+    }
+    await archiveActions()[0]!.trigger('click'); await flushPromises()
+    expect(m.detail.mock.lastCall?.slice(0, 2)).toEqual([site, device])
+    await selectDiagnostic(backup)
+    const oldTarget = { siteId: site, launchId: launch, deviceId: device, addressId: backup, operation: 'DEVICE_DIAGNOSTIC', role: 'BACKUP' }
+    expect(m.history).toHaveBeenLastCalledWith(oldTarget, expect.anything())
+    expect(wrapper.get('[data-testid="archive-history-records"]').text()).toContain('原始数据已保存')
+    await button(wrapper, '查看原始证据').trigger('click'); await flushPromises()
+    expect(m.raw).toHaveBeenCalledWith(oldTarget, task, digest, expect.any(AbortSignal))
+    await button(wrapper, '保存完整 Raw').trigger('click'); await flushPromises()
+    expect(m.download).toHaveBeenCalledWith(expect.objectContaining({
+      apiPath: '/api/v2/integer/tasks/history/' + task + '/raw',
+      query: { site_id: site, requested_launch_id: launch, session_id: item.session_id, receipt_sha256: digest },
+    }))
+    await archiveActions()[1]!.trigger('click'); await flushPromises()
+    await selectDiagnostic(newBackup)
+    expect(m.history).toHaveBeenLastCalledWith({ ...oldTarget, deviceId: replacement.device_id,
+      addressId: newBackup }, expect.anything())
+    expect(wrapper.find('[data-testid="archive-history-records"]').exists()).toBe(false)
+    expect(button(wrapper, '保存完整 Raw')).toBeUndefined()
+    assertNoLegacy()
+  } finally { wrapper.unmount() }
 })
 
 it('opens and verifies History with numeric IDs from the product backend', async () => {
