@@ -5,11 +5,17 @@ from threading import Event
 from types import SimpleNamespace
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from netconsole.application.rail_transit import v2_config_save_force as capture
 from netconsole.backend import v2_product_runtime_config_save_force as save
 from netconsole.backend import v2_product_runtime_config_snapshot as diagnostic
 from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
+from netconsole.backend.v2_persistent_catalog_child import _install_config_save_force_owner
+from netconsole.backend.v2_persistent_config_save_force import install_persistent_config_save_force
+from netconsole.backend.v2_product_config_save_force_private import config_save_force_private_command
+from netconsole.backend.v2_product_runtime_mesh import runtime_finite_private_command
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.repositories.v2_config_snapshot_schema import upgrade_stopped_config_schema
@@ -312,3 +318,96 @@ def test_partial_intent_keeps_exact_device_locked_and_does_not_block_other_admis
         recovered.preview(device, address)
     assert recovered.preview(second_device, second_address)["target"]["device_id"] == second_device
     assert first_raw.read_bytes() == original and not sent
+
+
+def test_child_recovers_before_mounting_and_withholds_the_write_capability_on_failure(product_save, monkeypatch):
+    app = FastAPI()
+    runtime = product_save.runtime
+    calls = []
+    monkeypatch.setattr(save.ProductRuntimeConfigSaveForceCoordinator, "recover_unfinished_on_startup",
+                        lambda _: calls.append("recovered"))
+    assert _install_config_save_force_owner(app, runtime) is None
+    assert calls == []
+
+    app.state.install_config_save_force = lambda owner: calls.append(owner)
+    owner = _install_config_save_force_owner(app, runtime)
+    assert calls == ["recovered", owner]
+
+    def fail(_):
+        raise OperationalError("fixture unavailable")
+
+    monkeypatch.setattr(save.ProductRuntimeConfigSaveForceCoordinator, "recover_unfinished_on_startup", fail)
+    assert _install_config_save_force_owner(app, runtime) is None
+    assert calls == ["recovered", owner]
+
+
+def test_private_child_confirmation_and_authenticated_dispatch_reach_exact_native_owner(product_save):
+    device, address = product_save.diagnose("switch", 9)
+    runtime, app = product_save.runtime, FastAPI()
+    sent = product_save.connect()
+    stopping = Event()
+    site = SimpleNamespace(site_id=product_save.site.site_id, directory=product_save.site.directory, active=lambda: True)
+    launch = runtime.launch_id
+    common = {"site_id": str(site.site_id), "launch_id": launch,
+              "device_id": str(device), "address_id": str(address)}
+    dispatch = "b" * 32
+    endpoint = "/api/v2/integer/catalog/config-save-force/execute"
+
+    @app.middleware("http")
+    async def test_desktop_session(request, call_next):
+        request.state.desktop_session_authenticated = request.headers.get("x-fixture-auth") == "authorized"
+        return await call_next(request)
+
+    with open_catalog_collection_scheduler() as scheduler:
+        app.state.install_config_save_force = lambda owner: install_persistent_config_save_force(
+            app, site, launch, owner=owner, scheduler=scheduler, launch_stopping=stopping.is_set,
+        )
+        owner = _install_config_save_force_owner(app, runtime)
+
+        def private(command, **fields):
+            emitted = []
+            message = {"command": command, "request_id": dispatch} | common | fields
+            assert config_save_force_private_command(
+                message, owner=owner, store=None, site_id=site.site_id, launch_id=launch, running=lambda: True,
+                emit=lambda event, **result: emitted.append({"event": event, **result}),
+            )
+            assert message == {} and "synthetic" not in json.dumps(emitted)
+            return emitted[0]
+
+        assert runtime_finite_private_command(
+            {"command": "prepare-runtime-collection", "operation": "config-save-force"},
+            coordinators={"CONFIG_SAVE_FORCE": owner}, site_id=site.site_id, launch_id=launch,
+            running=lambda: True, output=None,
+        ) is False
+        plan = private("preview-config-save-force")["plan"]
+        assert plan["target"]["device_id"] == str(device) and plan["target"]["role"] == "BACKUP"
+        assert plan["profile_id"] == "h3c.comware.v9.switch.config-save-force.v1"
+        assert private("preview-config-save-force", device_id=device)["status"] == "failed"
+        assert private("confirm-config-save-force", confirmation_token="1" * 32)["status"] == "failed"
+        prepared = private("confirm-config-save-force", confirmation_token=plan["confirmation_token"])
+        assert prepared["status"] == "prepared"
+        assert private("confirm-config-save-force", confirmation_token=plan["confirmation_token"])["status"] == "failed"
+        credentials = {"scope": prepared["scope"], "port": 22, "username": "fixture", "password": "synthetic"}
+        assert private("provide-config-save-force-credential", **(credentials | {
+            "scope": prepared["scope"] | {"role": "PRIMARY"},
+        }))["status"] == "failed"
+        assert private("provide-config-save-force-credential", **credentials)["status"] == "accepted"
+        assert sent == []
+
+        selectors = {key: value for key, value in common.items() if key != "launch_id"}
+        selectors["requested_launch_id"] = launch
+        headers = {"x-fixture-auth": "authorized", "x-netconsole-config-save-force-request": dispatch}
+        with TestClient(app) as client:
+            assert client.post(endpoint, params=selectors).status_code == 401
+            assert client.post(endpoint, params=selectors, headers={"x-fixture-auth": "authorized"}).status_code == 403
+            assert client.post(endpoint, params=selectors | {"address_id": str(address + 1)}, headers=headers).status_code == 403
+            assert sent == []
+            verified = client.post(endpoint, params=selectors, headers=headers)
+            assert verified.status_code == 200
+            assert (verified.json()["status"], verified.json()["drain"]) == ("observed", "DRAINED")
+            assert (verified.json()["task_id"], verified.json()["session_id"]) == (prepared["task_id"], prepared["session_id"])
+            assert client.post(endpoint, params=selectors, headers=headers).status_code == 403
+            stopping.set()
+            assert client.post(endpoint, params=selectors, headers=headers).status_code == 503
+        assert private("recover-config-save-force")["status"] == "drained"
+    assert sent == ["save force"]
