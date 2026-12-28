@@ -16,7 +16,7 @@ from netconsole.backend.v2_product_mr_mesh_approval import MeshOwnerLockBusy
 from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
 from netconsole.core.v2_integer_identity import require_id
 
-_OPERATIONS={"mr-mesh-link":"MR_MESH_LINK","ac-mesh-link":"AC_MESH_LINK"}
+_OPERATIONS={"mr-mesh-link":"MR_MESH_LINK","ac-mesh-link":"AC_MESH_LINK","mr-channel-busy":"MR_CHANNEL_BUSY"}
 _MAX_ROUNDS=100000
 _NO_STORE={"Cache-Control":"no-store"}
 _ERRORS=(OSError,RuntimeError,ValueError,TypeError,KeyError,AttributeError,DatabaseError,HTTPException)
@@ -32,17 +32,23 @@ class MeshCycleTarget:
     address_id:str
     role:str
     address:str
+    radio:int|None=None
 
 
 def parse_mesh_cycle_target(value):
-    if type(value) is not dict or value.keys()!={"device_id","address_id","role","address"}:
-        raise ValueError("exact Mesh-Link cycle target required")
+    if type(value) is not dict or value.keys() not in (
+        {"device_id","address_id","role","address"},
+        {"device_id","address_id","role","address","radio"},
+    ):
+        raise ValueError("exact native MR cycle target required")
     for key in ("device_id","address_id"):
         if type(value[key]) is not str or not re.fullmatch("[1-9][0-9]{0,18}",value[key]):
             raise ValueError("invalid Mesh-Link cycle identity")
         require_id(int(value[key]))
     if value["role"] not in ("PRIMARY","BACKUP") or type(value["address"]) is not str or str(ip_address(value["address"]))!=value["address"]:
-        raise ValueError("invalid Mesh-Link cycle address")
+        raise ValueError("invalid native MR cycle address")
+    if "radio" in value and (type(value["radio"]) is not int or value["radio"] not in (1,2,3)):
+        raise ValueError("invalid MR Channel Busy radio")
     return MeshCycleTarget(**value)
 
 
@@ -76,25 +82,32 @@ class ProductMeshCycle:
     def snapshot(self):
         with self._lock:
             return {"cycle_id":self._cycle_id,"state":self._state,"active":self._active,
-                    "target":asdict(self._target) if self._target else None,"period_seconds":self._period,
+                    "target":({key:value for key,value in asdict(self._target).items() if key!="radio" or value is not None} if self._target else None),"period_seconds":self._period,
                     "rounds_started":self._started,"rounds_completed":self._completed,
                     "failure_reason":self._failure_reason,"last":self._last.copy() if self._last else None}
 
     def _credential(self,store,target):
         device,address=int(target.device_id),int(target.address_id)
         current=self.runtime.preview_target(device,address)
-        kind="mr" if self.coordinator.operation=="MR_MESH_LINK" else "ac"
+        kind="ac" if self.coordinator.operation=="AC_MESH_LINK" else "mr"
         if (current.kind,current.role,current.address)!=(kind,target.role,target.address):
-            raise PermissionError("Mesh-Link cycle target changed")
+            raise PermissionError("native cycle target changed")
+        if self.coordinator.operation=="MR_CHANNEL_BUSY":
+            if type(target.radio) is not int or target.radio not in (1,2,3):
+                raise PermissionError("MR Channel Busy cycle requires an exact radio selector")
+        elif target.radio is not None:
+            raise PermissionError("radio selector is reserved for MR Channel Busy cycles")
         status=store.status(device,address)
         if (status["configured"],status["unreadable"],status["role"],status["address"])!=(True,False,target.role,target.address):
-            raise PermissionError("Mesh-Link cycle saved credential unavailable")
+            raise PermissionError("native cycle saved credential unavailable")
         return status["scope_key"]
 
     def start(self,cycle_id,target,period,*,reserved=None,gate=None):
         if (type(cycle_id) is not str or not re.fullmatch("[a-f0-9]{32}",cycle_id)
                 or type(target) is not MeshCycleTarget or type(period) is not int or not 5<=period<=3600):
-            raise ValueError("invalid Mesh-Link cycle start")
+            raise ValueError("invalid native cycle start")
+        if self.coordinator.operation=="MR_CHANNEL_BUSY" and target.radio is None:
+            raise ValueError("MR Channel Busy cycle requires an exact radio selector")
         if reserved is None:
             store=ProductSshCredentialStore(self.runtime)
             key=self._credential(store,target)
@@ -191,7 +204,7 @@ class ProductMeshCycle:
                     stage="TASK_PREPARATION_FAILED"
                     with self._lock:
                         if not self._running():break
-                        scope,owner=self.coordinator.prepare_cycle(token,device,address,dispatch)
+                        scope,owner=self.coordinator.prepare_cycle(token,device,address,dispatch,radio=target.radio)
                         self._current=(dispatch,owner,target)
                         self._started+=1
                         self._lifetime_rounds+=1
@@ -302,7 +315,8 @@ class ProductMeshCycleGroup:
     def start(self,cycle_id,target,period):
         targets=target if type(target) is tuple else (target,)
         if (type(cycle_id) is not str or not re.fullmatch("[a-f0-9]{32}",cycle_id) or type(period) is not int or not 5<=period<=3600
-                or not 1<=len(targets)<=2 or any(type(t) is not MeshCycleTarget for t in targets) or len({t.device_id for t in targets})!=len(targets)):
+                or not 1<=len(targets)<=2 or any(type(t) is not MeshCycleTarget for t in targets) or len({t.device_id for t in targets})!=len(targets)
+                or (self.coordinator.operation=="MR_CHANNEL_BUSY" and len(targets)!=1)):
             raise ValueError("select one or two distinct Mesh-Link devices")
         with self._lock:
             if not self.shutdown_drained:raise PermissionError("previous Mesh-Link group not drained")
@@ -365,10 +379,10 @@ class ProductMeshCycleGroup:
                 "failure_reason":reason,"last":None,"members":rows}
 
 
-def install_runtime_mesh_cycles(app:FastAPI,site,launch_id,*,scheduler,mr,ac):
-    for name,owner in (("mr-mesh-link",mr),("ac-mesh-link",ac)):
+def install_runtime_mesh_cycles(app:FastAPI,site,launch_id,*,scheduler,mr,ac,channel_busy=None):
+    for name,owner in (("mr-mesh-link",mr),("ac-mesh-link",ac),("mr-channel-busy",channel_busy)):
         if owner is not None:owner.cycle=ProductMeshCycleGroup(owner,scheduler,site)
-    owners={"mr-mesh-link":mr,"ac-mesh-link":ac}
+    owners={"mr-mesh-link":mr,"ac-mesh-link":ac,"mr-channel-busy":channel_busy}
     path="/api/v2/integer/catalog/mesh-cycle/{operation}"
     def check(request,response,operation,site_id,requested_launch_id,keys):
         response.headers.update(_NO_STORE)
