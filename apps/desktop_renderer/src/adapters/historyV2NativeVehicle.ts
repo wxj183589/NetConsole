@@ -1,4 +1,4 @@
-import type { NativeVehicleHistoryItem, NativeVehicleHistoryPage, NativeVehicleHistoryQuery } from '../api/v2NativeVehicleHistory'
+import type { NativeVehicleHistoryFact, NativeVehicleHistoryItem, NativeVehicleHistoryPage, NativeVehicleHistoryQuery } from '../api/v2NativeVehicleHistory'
 import type { HistoryV2Event, HistoryV2Query, HistoryV2Result } from '../types/historyV2'
 
 export type NativeVehicleHistoryRawReference = {
@@ -43,6 +43,50 @@ function timeOf(item: NativeVehicleHistoryItem): string {
   return item.received_utc
 }
 
+function assignmentLabel(location: NativeVehicleHistoryItem['vehicle_location']): string {
+  if (location.status === 'AMBIGUOUS') return '归属冲突'
+  if (location.status === 'UNASSIGNED') return '未归属'
+  return location.fleet_code || String(location.vehicle_id ?? '已匹配')
+}
+
+function valuesOf(observations: Record<string, unknown>[], key: string): number[] {
+  return observations.map(row => row?.[key]).filter((value): value is number => typeof value === 'number' && Number.isFinite(value))
+}
+
+function evidenceLabel(fact: NativeVehicleHistoryFact): string {
+  if (!('observations' in fact)) {
+    return fact.outcome === 'REPLY' && typeof fact.rtt_ms === 'number'
+      ? `RTT ${fact.rtt_ms} ms` : ''
+  }
+  if (fact.outcome === 'RAW_ONLY') return '仅 Raw'
+  const rows = fact.observations
+  if (fact.kind === 'MR_MESH_LINK') {
+    const active = rows.filter(row => typeof row?.reported_link_state === 'string'
+      && /^ACTIVE(?:\([^)]+\))?$/i.test(row.reported_link_state.trim()))
+    const rssi = valuesOf(active, 'rssi')
+    if (!rssi.length) return `${rows.length} 条观测 · 主链路 RSSI 未报告`
+    const average = rssi.reduce((sum, value) => sum + value, 0) / rssi.length
+    return `主链路 RSSI ${rssi.length}/${active.length} 条 · 平均 ${Number(average.toFixed(2))} · 最低 ${Math.min(...rssi)}`
+  }
+  if (fact.kind === 'MR_MESH_SWITCH_HISTORY') {
+    const first = rows[0]
+    const deviceTime = typeof first?.reported_switched_at === 'string' && first.reported_switched_at.trim()
+    const peer = typeof first?.peer_mac === 'string' && first.peer_mac.trim()
+    const parts = [
+      deviceTime ? `设备报告时间 ${deviceTime}` : '',
+      peer ? `对端 ${peer}` : '',
+      typeof first?.in_rssi === 'number' ? `In RSSI ${first.in_rssi}` : '',
+      typeof first?.out_rssi === 'number' ? `Out RSSI ${first.out_rssi}` : '',
+    ].filter(Boolean)
+    const count = rows.length + ' 条切换观测'
+    return parts.length ? count + ' · 首条 ' + parts.join(' / ') : count
+  }
+  const tx = valuesOf(rows, 'tx_busy')
+  const rx = valuesOf(rows, 'rx_busy')
+  const peak = (values: number[]) => values.length ? `${Math.max(...values)}%` : '未报告'
+  return `${rows.length} 条信道观测 · TxBusy 最大 ${peak(tx)} · RxBusy 最大 ${peak(rx)}`
+}
+
 export function nativeVehicleHistoryTimelineEvent(item: NativeVehicleHistoryItem): NativeVehicleHistoryTimelineEvent {
   const reference = rawReference(item)
   const outcome = item.fact.outcome
@@ -51,7 +95,7 @@ export function nativeVehicleHistoryTimelineEvent(item: NativeVehicleHistoryItem
     event_id: [item.fact.kind, item.fact.task_id, item.raw_ref.collection_id, item.raw_ref.sequence ?? '', reference.receipt_sha256].join(':'),
     timestamp: timeOf(item),
     event_type: 'native_vehicle_' + item.fact.kind.toLowerCase(),
-    label: item.fact.kind + ' · ' + outcome,
+    label: [item.fact.kind, outcome, assignmentLabel(item.vehicle_location), evidenceLabel(item.fact)].filter(Boolean).join(' · '),
     severity: outcome === 'NO_REPLY' || outcome === 'RAW_ONLY' ? 'warning' : 'info',
     source_id: identity,
     time_semantic: 'receive_time',
