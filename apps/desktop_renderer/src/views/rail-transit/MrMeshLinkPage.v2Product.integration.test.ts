@@ -92,15 +92,18 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
       }
       return { site_id: '41', launch_id: binding.launchId, device_id: '31', address_id: '41', role: 'PRIMARY', operation: 'MR_MESH_LINK', ...range,
         evidence: 'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED', has_more: true, next_cursor: { received_ns: '1797897600123456789', task_id: '51' },
-        items: [{ task_id: '51', session_id: '52', received_ns: '1797897600123456789', observations: [{ peer_name: 'AP-1',
+        items: [{ task_id: '51', session_id: '52', source_id: '1', generation_id: '2', received_ns: '1797897600123456789', observations: [{ peer_name: 'AP-1',
           peer_mac: '00:11:22:33:44:55', bssid: '66:77:88:99:aa:bb', interface: 'WLAN0', reported_link_state: 'UP', rssi: -52,
           radio_mode: '11ac', reported_online_time: '1d' }] }] }
     }
     if (path.startsWith('/api/v2/integer/collection-history?')) return {
       site_id: 41, launch_id: binding.launchId, operation: 'MR_MESH_LINK', device_id: 31, address_id: 41,
       evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [{ task_id: '51', session_id: '52', site_id: '41', operation: 'MR_MESH_LINK',
-        source_id: null, generation_id: null, device_id: '31', address_id: '41', role: 'PRIMARY', observed_at_ns: '1797897600123456789',
-        outcome: 'OBSERVED', fact_count: 1, raw_receipt_sha256: 'b'.repeat(64), raw_file_id: 'c'.repeat(32), receipt_file_id: 'd'.repeat(32), raw_locator: 'mr_mesh_link/session-52/1.raw' }],
+        source_id: '1', generation_id: '2', device_id: '31', address_id: '41', role: 'PRIMARY', observed_at_ns: '1797897600123456789',
+        outcome: 'OBSERVED', fact_count: 1, raw_receipt_sha256: 'b'.repeat(64), raw_file_id: 'c'.repeat(32), receipt_file_id: 'd'.repeat(32), raw_locator: 'mr_mesh_link/session-52/1.raw' },
+      { task_id: '53', session_id: '54', site_id: '41', operation: 'MR_MESH_LINK', source_id: '1', generation_id: '1',
+        device_id: '31', address_id: '41', role: 'PRIMARY', observed_at_ns: '1797897600123456789', outcome: 'FAILED', fact_count: null,
+        raw_receipt_sha256: 'f'.repeat(64), raw_file_id: 'c'.repeat(32), receipt_file_id: 'd'.repeat(32), raw_locator: 'mr_mesh_link/session-54/1.raw' }],
     }
     if (path.startsWith('/api/v2/integer/unattended/tasks?')) return unattended()
     if (path.startsWith('/api/v2/integer/unattended/tasks/'+liveTaskId+'/cancel?')) {
@@ -133,6 +136,13 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
     await flushPromises()
     expect(wrapper.text()).toContain('MR-CT')
     expect(wrapper.text()).toContain('AP-1')
+    const localObservations = wrapper.get('section[aria-labelledby="mr-mesh-local-observations"]')
+    const taskHistory = wrapper.get('section[aria-labelledby="mr-mesh-task-history"]')
+    expect(localObservations.text()).toContain('本机当前采集代的观测')
+    expect(localObservations.text()).not.toContain('Task 53')
+    expect(taskHistory.text()).toContain('此地址全部来源的采集记录')
+    expect(taskHistory.findAll('article')[1].text()).toContain('Task 53 · FAILED')
+    expect(taskHistory.findAll('article')[1].text()).toContain('来源 ID 1 · 采集代 ID 1')
     expect(wrapper.find('[data-testid="mr-mesh-history-next"]').exists()).toBe(true)
     const readHistory = wrapper.findAll('button').find(button => button.text() === '读取 History')!
     const historyQueries = () => api.mock.calls.flatMap(([path]) => path.startsWith('/api/v2/integer/history-index/mr-mesh?')
@@ -210,9 +220,21 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
     await vi.advanceTimersByTimeAsync(1000);await flushPromises()
     expect(api.mock.calls.filter(([path])=>path.startsWith('/api/v2/integer/unattended/tasks?')).length).toBe(afterCollectPolls)
     expect(vm.native.feedback.value).toContain('仅保留原始数据，未确认解析')
-    expect(vm.native.historyItems.value).toHaveLength(1)
+    expect(vm.native.historyItems.value).toHaveLength(2)
     await vm.native.loadRaw(vm.native.historyItems.value[0])
     expect(vm.native.rawEvidence.value?.text).toBe(rawText)
+    const failedRaw = new TextEncoder().encode('original failed round')
+    const failedRawDigest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', failedRaw)), b => b.toString(16).padStart(2, '0')).join('')
+    vi.mocked(fetch).mockImplementationOnce(async path => {
+      const url = new URL(String(path), 'http://localhost')
+      expect(url.pathname).toBe('/api/v2/integer/tasks/history/53/raw')
+      expect(url.searchParams.get('session_id')).toBe('54')
+      expect(url.searchParams.get('receipt_sha256')).toBe('f'.repeat(64))
+      return new Response(failedRaw, { headers: { 'cache-control': 'no-store',
+        'x-netconsole-raw-receipt-sha256': 'f'.repeat(64), 'x-netconsole-raw-payload-sha256': failedRawDigest } })
+    })
+    await vm.native.loadRaw(vm.native.historyItems.value[1])
+    expect(vm.native.rawEvidence.value?.text).toBe('original failed round')
     runtime.collect.mockResolvedValue({ status: 'unconfirmed' })
     await vm.native.collect()
     await flushPromises()
@@ -229,6 +251,13 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
     const countBeforeInvalidRange = historyQueries().length
     await readHistory.trigger('click')
     expect(historyQueries()).toHaveLength(countBeforeInvalidRange)
+    if (process.env.TZ === 'America/New_York') {
+      expect(new Date('2026-03-08T02:30').getHours()).toBe(3)
+      await wrapper.get('input[aria-label="MR 历史开始"]').setValue('2026-03-08T02:30')
+      await wrapper.get('input[aria-label="MR 历史结束"]').setValue('2026-03-08T03:45')
+      await readHistory.trigger('click')
+      expect(historyQueries()).toHaveLength(countBeforeInvalidRange)
+    }
     await wrapper.get('input[aria-label="MR 历史开始"]').setValue(localInput(start))
     await wrapper.get('input[aria-label="MR 历史结束"]').setValue(localInput(end))
     await expectFreshHistory()
@@ -237,7 +266,7 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
     expect(historyQueries().at(-1)?.get('before_ns')).toBe(toNs(end))
     expect(taskHistoryQueries().at(-1)?.get('after_observed_at_ns')).toBe(toNs(start))
     expect(taskHistoryQueries().at(-1)?.get('before_observed_at_ns')).toBe(toNs(end))
-    expect(vm.native.historyItems.value).toHaveLength(1)
+    expect(vm.native.historyItems.value).toHaveLength(2)
     const staleTask = vm.native.historyItems.value[0]
     let resolveRaw!: (response: Response) => void
     vi.mocked(fetch).mockImplementationOnce(() => new Promise(resolve => { resolveRaw = resolve }))

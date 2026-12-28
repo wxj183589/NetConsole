@@ -1,7 +1,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { apiRequest } from '../../api/client'
 import { cancelIntegerFiniteTask, getIntegerUnattendedTasks, type IntegerUnattendedScope } from '../../api/v2IntegerUnattended'
-import { getV2CollectionHistory, getV2CollectionHistoryRawEvidence, type V2CollectionHistoryItem } from '../../api/v2CollectionHistory'
+import { getV2CollectionHistory, getV2CollectionHistoryRawEvidence, getV2PersistedTaskRawEvidence, type V2CollectionHistoryItem } from '../../api/v2CollectionHistory'
 import { getIntegerCatalogDevice, listIntegerCatalogDevices, validIntegerId, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerWireId } from '../../api/v2IntegerCatalog'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getPlatformAdapter, getPlatformRuntimeStatus, getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
@@ -77,6 +77,14 @@ function validObservation(value: unknown): value is MrMeshHistoryItem['observati
 
 function inHistoryRange(value: unknown, range: HistoryRange): boolean {
   return validWireId(value) && BigInt(value) >= BigInt(range.fromNs) && BigInt(value) < BigInt(range.beforeNs)
+}
+
+function parseLocalHistoryTime(value: string): number {
+  const timestamp = Date.parse(value)
+  if (!Number.isFinite(timestamp) || timestamp <= 0 || timestamp > 9_223_372_036_854) return NaN
+  const local = new Date(timestamp - new Date(timestamp).getTimezoneOffset() * 60_000)
+  // A skipped local time can parse successfully after rolling over into the next hour.
+  return local.toISOString().startsWith(value) ? timestamp : NaN
 }
 
 function validCollectionHistoryItem(value: unknown, snapshot: { siteId: string; deviceId: string; addressId: string }): value is V2CollectionHistoryItem {
@@ -259,8 +267,8 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
     if (!next) {
       clearHistory()
       const preset = historyPreset.value
-      const end = preset === 'custom' ? Date.parse(historyEnd.value) : Date.now() + 1
-      const start = preset === 'custom' ? Date.parse(historyStart.value) : end - historyHours[preset] * 3_600_000
+      const end = preset === 'custom' ? parseLocalHistoryTime(historyEnd.value) : Date.now() + 1
+      const start = preset === 'custom' ? parseLocalHistoryTime(historyStart.value) : end - historyHours[preset] * 3_600_000
       if (!Number.isFinite(start) || !Number.isFinite(end) || start <= 0 || end > 9_223_372_036_854
         || end <= start || end - start > 31 * 86_400_000) {
         historyError.value = '请选择有效的历史时间范围（最长 31 天）。'
@@ -345,7 +353,8 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
       currentTask.value = task ? {
         taskId: String(task.task_id), sessionId: String(task.session_id), state: task.state, outcome: task.outcome,
         factCount: task.fact_count,
-        rawReceiptSha256: historyItems.value.find(item => item.task_id === String(task.task_id))?.raw_receipt_sha256
+        rawReceiptSha256: historyItems.value.find(item => item.task_id === String(task.task_id)
+          && item.session_id === String(task.session_id))?.raw_receipt_sha256
           ?? (typeof task.raw_receipt_sha256 === 'string' && /^[0-9a-f]{64}$/i.test(task.raw_receipt_sha256) ? task.raw_receipt_sha256.toLowerCase() : null),
         individualCancelAvailable: task.individual_cancel_available === true,
       } : null
@@ -410,8 +419,10 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
     const controller = rawRequest = new AbortController()
     rawLoading.value = true
     try {
-      const payload = await getV2CollectionHistoryRawEvidence({ siteId: snapshot.siteId, launchId: snapshot.launchId }, item.task_id,
-        item.raw_receipt_sha256, controller.signal)
+      const rawScope = { siteId: snapshot.siteId, launchId: snapshot.launchId }
+      const payload = item.outcome === 'FAILED'
+        ? await getV2PersistedTaskRawEvidence(rawScope, item.task_id, item.session_id, item.raw_receipt_sha256, controller.signal)
+        : await getV2CollectionHistoryRawEvidence(rawScope, item.task_id, item.raw_receipt_sha256, controller.signal)
       if (!same(snapshot, revision) || controller.signal.aborted) return
       rawEvidence.value = { taskId: item.task_id, text: new TextDecoder().decode(payload) }
     } catch (cause) {
