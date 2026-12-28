@@ -99,3 +99,17 @@ def test_failed_cycle_keeps_exact_local_stop_until_confirmed(monkeypatch, failur
     assert not stopped["local_stop_available"] and not owner.reserved
     with pytest.raises(ValueError, match="finite plan no longer selected"):
         owner.request_local_stop(generation)
+
+
+def test_native_absolute_round_counts_preserve_skipped_prefix_and_fault():
+    owner = UnattendedCycleOwner(Event())
+    plan_stop = Event()
+    observations = iter(((2, 0, None), (3, 2, None), (3, 2, "MR_MESH_ROUND_INCOMPLETE")))
+    owner.start(5, observe_rounds=lambda: next(observations), local_stop=plan_stop)
+    owner._thread.join(timeout=5)
+
+    failed = owner.snapshot()
+    assert not owner.active
+    assert failed["state"] == "FAILED" and failed["fault"] == "MR_MESH_ROUND_INCOMPLETE"
+    assert failed["rounds_started"] == 3 and failed["rounds_completed"] == 2
+    assert failed["local_stop_available"] and owner.reserved

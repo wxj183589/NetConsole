@@ -207,11 +207,14 @@ class UnattendedCycleOwner:
                     "generation": self._generation, "local_stop_available": self._local_stop is not None and not self._stop.is_set(),
                     "local_stop_pending": self._local_pending}
 
-    def start(self, period: int, execute_round: Callable[[], tuple[list[dict], str | None]], *,
+    def start(self, period: int, execute_round: Callable[[], tuple[list[dict], str | None]] | None = None, *,
+              observe_rounds: Callable[[], tuple[int, int, str | None]] | None = None,
               local_stop: Event | None = None, check_renewal: Callable[[], str | None] | None = None,
               check_wait: Callable[[], str | None] | None = None,
               allow_resume_after_resource_hold: bool = False) -> None:
-        if type(period) is not int or not 1 <= period <= 3600 or not callable(execute_round):
+        if (type(period) is not int or not 1 <= period <= 3600
+                or (execute_round is None) == (observe_rounds is None)
+                or not callable(execute_round if observe_rounds is None else observe_rounds)):
             raise ValueError("invalid continuation bounds")
         with self._lock:
             if self._stop.is_set() or self._local_stop is not None or self._thread is not None and self._thread.is_alive():
@@ -225,7 +228,8 @@ class UnattendedCycleOwner:
             self._state = "RUNNING"
             try:
                 thread = self._thread = Thread(
-                    target=self._run, args=(execute_round, local_stop, check_renewal, check_wait, allow_resume_after_resource_hold),
+                    target=self._run, args=(execute_round, observe_rounds, local_stop, check_renewal,
+                                            check_wait, allow_resume_after_resource_hold),
                     daemon=True, name="native-unattended-continuation",
                 )
                 thread.start()
@@ -234,10 +238,13 @@ class UnattendedCycleOwner:
                 self._state, self._fault = "FAILED", "WORKER_START_FAILED"
                 raise
 
-    def _run(self, execute_round, local_stop, check_renewal, check_wait, allow_resume_after_resource_hold):
+    def _run(self, execute_round, observe_rounds, local_stop, check_renewal, check_wait, allow_resume_after_resource_hold):
         def stopping():
             return self._stop.is_set() or local_stop is not None and local_stop.is_set()
         try:
+            if observe_rounds is not None:
+                self._observe_rounds(observe_rounds, stopping, local_stop if local_stop is not None else self._stop)
+                return
             while True:
                 with self._lock:
                     if stopping():
@@ -295,3 +302,21 @@ class UnattendedCycleOwner:
                     self._state = "STOPPED"
                 elif self._state != "FAILED":
                     self._state, self._fault = "FAILED", "ROUND_UNCONFIRMED"
+
+    def _observe_rounds(self, observe_rounds, stopping, wait_event):
+        # Native sources already schedule themselves. Read their absolute
+        # counts without introducing a second period or dropping skipped polls.
+        while not stopping():
+            started, completed, fault = observe_rounds()
+            with self._lock:
+                if stopping():
+                    return
+                if not 0 <= completed <= started:
+                    raise ValueError("invalid native unattended round counts")
+                self._started = max(self._started, started)
+                self._completed = max(self._completed, completed)
+                if fault is not None:
+                    self._state, self._fault = "FAILED", fault
+                    return
+                self._state = "WAITING" if self._started == self._completed > 0 else "RUNNING"
+            wait_event.wait(.1)

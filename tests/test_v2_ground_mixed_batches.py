@@ -392,7 +392,8 @@ def test_saved_unattended_mr_mesh_plan_routes_two_exact_static_targets_without_p
     budget=ResourceBudget()
     owner=ProductRuntimeMeshCoordinator(owned,"MR_MESH_LINK",budget=budget,
         sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
-    def capture_start(_self,cycle,targets,period):
+    def capture_start(_self,cycle,targets,period,*,stop_group_on_failure):
+        assert stop_group_on_failure
         starts.append((cycle,targets,period))
     monkeypatch.setattr(mesh_cycles.ProductMeshCycleGroup,"start",capture_start)
     monkeypatch.setattr(mesh_cycles.ProductMeshCycleGroup,"active",property(lambda _self:False))
@@ -431,7 +432,7 @@ def test_ground_exact_cycle_stop_does_not_stop_independent_mesh_successor(monkey
     import json
     import sqlite3
     from io import StringIO
-    from threading import Event
+    from threading import Event, current_thread
 
     from netconsole.backend import v2_product_mesh_cycle as mesh_cycles
     from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
@@ -449,6 +450,9 @@ def test_ground_exact_cycle_stop_does_not_stop_independent_mesh_successor(monkey
     fail_ground = Event()
     successor_entered = Event()
     release_successor = Event()
+    native_stop_pending = Event()
+    release_native_stop = Event()
+    native_stop_returned = Event()
     preflight_devices = set()
 
     def controlled_credential(_self, _store, target):
@@ -464,6 +468,18 @@ def test_ground_exact_cycle_stop_does_not_stop_independent_mesh_successor(monkey
         return "fixture-scope"
 
     monkeypatch.setattr(mesh_cycles.ProductMeshCycle, "_credential", controlled_credential)
+    stop_if_current = mesh_cycles.ProductMeshCycleGroup.stop_if_current
+
+    def delay_native_stop(group, cycle_id):
+        if current_thread().name == "v2-mesh-observation-cycle" and cycle_id != "b" * 32:
+            native_stop_pending.set()
+            assert release_native_stop.wait(12)
+            stop_if_current(group, cycle_id)
+            native_stop_returned.set()
+        else:
+            stop_if_current(group, cycle_id)
+
+    monkeypatch.setattr(mesh_cycles.ProductMeshCycleGroup, "stop_if_current", delay_native_stop)
     scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
     headers = {"x-netconsole-session": "a" * 32}
     with catalog.open_v2_persistent_catalog(
@@ -492,13 +508,14 @@ def test_ground_exact_cycle_stop_does_not_stop_independent_mesh_successor(monkey
             assert pending["cycle"]["state"] == "RUNNING" and pending["cycle"]["rounds_completed"] == 0
             assert pending["mr_mesh_cycle"]["cycle_id"] == ground_cycle and pending["mr_mesh_cycle"]["rounds_completed"] == 0
             fail_ground.set()
+            assert native_stop_pending.wait(5)
             _wait(lambda: owner.cycle.shutdown_drained)
             original = owner.cycle.snapshot()
             assert original["cycle_id"] == ground_cycle and original["state"] == "failed"
             _wait(lambda: not read_status()["cycle"]["active"])
             failed = read_status()["cycle"]
             assert failed["state"] == "FAILED" and failed["fault"] == "MR_MESH_ROUND_INCOMPLETE"
-            assert failed["rounds_started"] == 1 and failed["rounds_completed"] == 0
+            assert failed["rounds_started"] == failed["rounds_completed"] == 0
             assert failed["local_stop_available"]
             output = StringIO()
             assert mesh_cycles.runtime_mesh_cycle_private_command(
@@ -511,6 +528,9 @@ def test_ground_exact_cycle_stop_does_not_stop_independent_mesh_successor(monkey
             successor_started = json.loads(output.getvalue())["status"] == "accepted"
             assert successor_started, output.getvalue()
             assert successor_entered.wait(5)
+            release_native_stop.set()
+            assert native_stop_returned.wait(5)
+            assert owner.cycle.snapshot()["state"] == "preparing"
 
             def ground_stopped():
                 stop = client.post(stop_path, params=scope, headers=headers, json=generation)
@@ -527,6 +547,7 @@ def test_ground_exact_cycle_stop_does_not_stop_independent_mesh_successor(monkey
             _wait(ground_stopped)
         finally:
             fail_ground.set()
+            release_native_stop.set()
             if successor_started:
                 owner.cycle.stop(successor_id)
             release_successor.set()
@@ -536,7 +557,7 @@ def test_ground_exact_cycle_stop_does_not_stop_independent_mesh_successor(monkey
                 _wait(lambda: client.post(stop_path, params=scope, headers=headers, json=generation).status_code == 200)
 
 
-@pytest.mark.parametrize("cycle_fault", ["member-failed", "identity-changed"])
+@pytest.mark.parametrize("cycle_fault", ["member-failed", "identity-changed", "failure-before-round", "failure-during-round"])
 def test_ground_mixed_heartbeat_stops_renewing_on_exact_mesh_fault(monkeypatch, tmp_path, enrolled, cycle_fault):  # noqa: F811
     import json
     import sqlite3
@@ -558,6 +579,8 @@ def test_ground_mixed_heartbeat_stops_renewing_on_exact_mesh_fault(monkeypatch, 
     release_mesh = {device: Event() for device in ("11", "33")}
     preflight_devices = set()
     changed_identity = Event()
+    heartbeat_entered = Event()
+    release_heartbeat = Event()
     heartbeat_runs = []
 
     def controlled_credential(_self, _store, target):
@@ -576,6 +599,9 @@ def test_ground_mixed_heartbeat_stops_renewing_on_exact_mesh_fault(monkeypatch, 
     def fping(**kwargs):
         target = kwargs["target"]
         heartbeat_runs.append(target)
+        heartbeat_entered.set()
+        if cycle_fault == "failure-during-round":
+            assert release_heartbeat.wait(10)
         kwargs["process_observer"](_Child())
         kwargs["persist_timed_output"](json.dumps({"resp": {"host": target, "seq": 1, "rtt": 4.25}}).encode(),
             _STAMP, kwargs["timeout_ms"])
@@ -584,6 +610,15 @@ def test_ground_mixed_heartbeat_stops_renewing_on_exact_mesh_fault(monkeypatch, 
     monkeypatch.setattr(mesh_cycles.ProductMeshCycle, "_credential", controlled_credential)
     monkeypatch.setattr(mesh_cycles.ProductMeshCycleGroup, "snapshot", mesh_snapshot)
     monkeypatch.setattr(adapter, "run_fping_v5_json", fping)
+    if cycle_fault == "failure-before-round":
+        start_continuation = catalog.UnattendedCycleOwner.start
+
+        def start_after_mesh_failure(continuation, *args, **kwargs):
+            release_mesh["11"].set()
+            _wait(lambda: owner.cycle.snapshot()["members"][0]["state"] == "failed")
+            return start_continuation(continuation, *args, **kwargs)
+
+        monkeypatch.setattr(catalog.UnattendedCycleOwner, "start", start_after_mesh_failure)
     scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
     headers = {"x-netconsole-session": "a" * 32}
     hb_target = {"device_id": "44", "address_id": "24"}
@@ -604,26 +639,36 @@ def test_ground_mixed_heartbeat_stops_renewing_on_exact_mesh_fault(monkeypatch, 
         try:
             started = client.post(prefix + "/start", params=scope, headers=headers, json=plan)
             assert started.status_code == 202, started.text
-            _wait(lambda: read_status()["cycle"]["state"] == "WAITING")
-            observed = read_status()
-            assert observed["cycle"]["rounds_completed"] == 1
-            assert observed["heartbeat_batch"]["items"][0]["observed"] == 1
-            assert observed["mr_mesh_cycle"]["rounds_completed"] == 0
-            assert heartbeat_runs == ["192.0.2.4"]
-
-            if cycle_fault == "member-failed":
+            assert heartbeat_entered.wait(5)
+            failed_in_round = cycle_fault in {"failure-before-round", "failure-during-round"}
+            if cycle_fault == "failure-during-round":
                 release_mesh["11"].set()
-            else:
-                changed_identity.set()
+                # Do not wait for the finite sibling to finish before stopping MR.
+                _wait(lambda: owner.cycle.snapshot()["members"][1]["state"] == "stopping")
+                release_heartbeat.set()
+            if not failed_in_round:
+                _wait(lambda: read_status()["cycle"]["state"] == "WAITING")
+                if cycle_fault == "member-failed":
+                    release_mesh["11"].set()
+                else:
+                    changed_identity.set()
             _wait(lambda: not read_status()["cycle"]["active"])
             paused = read_status()
-            assert paused["mr_mesh_cycle"]["active"]
-            if cycle_fault == "member-failed":
-                assert [row["state"] for row in paused["mr_mesh_cycle"]["members"]] == ["failed", "preparing"]
+            assert paused["heartbeat_batch"]["items"][0]["observed"] == 1
+            assert heartbeat_runs == ["192.0.2.4"]
             assert paused["cycle"]["state"] == "FAILED" and paused["cycle"]["fault"] == "MR_MESH_ROUND_INCOMPLETE"
-            assert paused["cycle"]["rounds_completed"] == paused["cycle"]["rounds_started"] == 1
-            assert paused["cycle"]["last_results"] == observed["cycle"]["last_results"]
+            assert paused["cycle"]["rounds_started"] == 1
+            assert paused["cycle"]["rounds_completed"] == (0 if failed_in_round else 1)
+            assert paused["cycle"]["last_results"] == [{"owner": "heartbeat", "status": "PARTIAL"}]
+            assert paused["cycle"]["local_stop_available"]
+            assert paused["mr_mesh_cycle"]["members"][1]["state"] in {"stopping", "stopped"}
+            for release in release_mesh.values():
+                release.set()
+            _wait(lambda: owner.cycle.shutdown_drained)
+            healthy = owner.cycle.snapshot()["members"][1]
+            assert healthy["state"] == "stopped" and healthy["rounds_started"] == 0
         finally:
+            release_heartbeat.set()
             changed_identity.clear()
             for release in release_mesh.values():
                 release.set()
@@ -632,6 +677,160 @@ def test_ground_mixed_heartbeat_stops_renewing_on_exact_mesh_fault(monkeypatch, 
                 payload = {"generation": status["cycle"]["generation"]}
                 _wait(lambda: client.post(prefix + "/cycle/stop", params=scope, headers=headers, json=payload).status_code == 200)
             assert owner.cycle.shutdown_drained and not read_status()["cycle"]["active"]
+
+
+@pytest.mark.parametrize("terminal_raw_only", [False, True])
+def test_ground_mr_only_counts_skipped_exact_observed_rounds_and_persists_history(
+    monkeypatch, tmp_path, enrolled, terminal_raw_only,  # noqa: F811
+):
+    import sqlite3
+    from collections import Counter
+    from contextlib import contextmanager
+    from threading import Event, current_thread
+    from types import SimpleNamespace
+    from time import monotonic, sleep, time_ns
+
+    from netconsole.application.rail_transit import v2_persistent_mr_mesh_link as mesh
+    from netconsole.backend import v2_product_mesh_cycle as mesh_cycles
+    from netconsole.backend import v2_product_mr_mesh_approval as approvals
+    from netconsole.backend import v2_product_mr_mesh_dispatch as dispatch
+    from netconsole.backend import v2_product_runtime_admission as admission
+    from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
+    from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+    from test_v2_persistent_mr_mesh_link import MR_MESH_COMMAND, _RESPONSE
+
+    owned, leaf, _, pin, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    monkeypatch.setattr(mesh, "runtime_mode", lambda: mesh.RuntimeMode.DESKTOP)
+    with sqlite3.connect(leaf / "static.sqlite3") as db:
+        db.execute("UPDATE devices SET kind='mr' WHERE device_id IN (11,33)")
+    for module in (mesh, approvals, dispatch):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
+    monkeypatch.setattr(admission, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    publish = dispatch._publish_approved_empty_pair
+    monkeypatch.setattr(dispatch, "_publish_approved_empty_pair", lambda root, folder, **kwargs:
+        publish(root, folder, write_and_flush=lambda path, data: path.write_bytes(data), **kwargs))
+
+    class CredentialStore:
+        def __init__(self, runtime):
+            assert runtime is owned
+
+        def status(self, device, address):
+            target = owned.preview_target(device, address)
+            return {"configured": True, "unreadable": False, "role": target.role,
+                    "address": target.address, "scope_key": str(address)}
+
+        def resolve(self, device, address, expected_scope):
+            assert expected_scope == self.status(device, address)["scope_key"]
+            return SimpleNamespace(port=22, username="fixture", password="fixture")
+
+    calls = Counter()
+    release_lagging_member = Event()
+    release_observer = Event()
+    raw_only = f"<MR>{MR_MESH_COMMAND}\n% Unrecognized command\n<MR>\n".encode()
+
+    @contextmanager
+    def open_session(slot, *, credential_provider, budget, sample, stop):
+        assert credential_provider(slot).slot == slot
+
+        def send_command(command, **_kwargs):
+            assert command == MR_MESH_COMMAND
+            calls[slot.target.device_id] += 1
+            if slot.target.device_id == 33 and calls[33] == 1:
+                assert release_lagging_member.wait(12)
+            if terminal_raw_only and slot.target.device_id == 11 and calls[11] == 3:
+                return raw_only.decode()
+            return _RESPONSE.decode()
+
+        yield SimpleNamespace(host=slot.address, send_command_timing=send_command)
+
+    group_snapshot = mesh_cycles.ProductMeshCycleGroup.snapshot
+
+    def snapshot(group):
+        if current_thread().name == "native-unattended-continuation":
+            assert release_observer.wait(25)
+        return group_snapshot(group)
+
+    monkeypatch.setattr(mesh_cycles, "ProductSshCredentialStore", CredentialStore)
+    monkeypatch.setattr(mesh_cycles.ProductMeshCycleGroup, "snapshot", snapshot)
+    monkeypatch.setattr(approvals, "open_native_mr_mesh_ssh_session", open_session)
+    budget = ResourceBudget()
+    owner = ProductRuntimeMeshCoordinator(owned, "MR_MESH_LINK", budget=budget,
+                                          sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
+    scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
+    headers = {"x-netconsole-session": "a" * 32}
+    targets = [{"device_id": "11", "address_id": "21"}, {"device_id": "33", "address_id": "23"}]
+    plan = {"quick_ping_targets": [], "heartbeat_targets": [], "mr_mesh_targets": targets,
+            "syslog": False, "syslog_revision": None, "period_seconds": 5}
+    with catalog.open_v2_persistent_catalog(
+        owned.enrollment, session_token="a" * 32, launch_id=owned.launch_id,
+        runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
+        runtime_finite_owners={"MR_MESH_LINK": owner},
+    ) as app, TestClient(app) as client:
+        prefix = "/api/v2/integer/unattended"
+        assert client.post("/api/v2/integer/runtime/local-source", params=scope, headers=headers,
+                           json=targets[0]).status_code == 200
+
+        def wait_native(predicate):
+            deadline = monotonic() + 20
+            while monotonic() < deadline:
+                rows = group_snapshot(owner.cycle)["members"]
+                if predicate(rows):
+                    return rows
+                sleep(.05)
+            pytest.fail(str(rows))
+
+        def read_cycle():
+            return client.get(prefix + "/status", params=scope, headers=headers).json()["cycle"]
+
+        capture_start = time_ns()
+        started = client.post(prefix + "/start", params=scope, headers=headers, json=plan)
+        assert started.status_code == 202, started.text
+        generation = {"generation": started.json()["cycle"]["generation"]}
+        try:
+            skewed = wait_native(lambda rows: rows[0]["rounds_completed"] == 1 and calls[33] == 1)
+            assert skewed[1]["rounds_completed"] == 0 and read_cycle()["rounds_completed"] == 0
+            release_lagging_member.set()
+            if terminal_raw_only:
+                wait_native(lambda rows: not any(row["active"] for row in rows))
+            else:
+                wait_native(lambda rows: all(row["rounds_completed"] == 2 for row in rows))
+            release_observer.set()
+            deadline = monotonic() + 3
+            while monotonic() < deadline and read_cycle()["rounds_completed"] < 2:
+                sleep(.02)
+            cycle = read_cycle()
+            assert cycle["rounds_completed"] == 2
+            if terminal_raw_only:
+                assert cycle["state"] == "FAILED" and cycle["fault"] == "MR_MESH_ROUND_INCOMPLETE"
+                assert cycle["rounds_started"] == 3 and calls[11] == 3
+            else:
+                assert cycle["state"] == "WAITING" and cycle["rounds_started"] == 2
+        finally:
+            release_lagging_member.set()
+            release_observer.set()
+            _wait(lambda: client.post(prefix + "/cycle/stop", params=scope, headers=headers, json=generation).status_code == 200)
+
+        assert owner.cycle.shutdown_drained and read_cycle()["rounds_completed"] == 2
+        history_url = "/api/v2/integer/history-index/mr-mesh"
+        history_scope = {"site_id": scope["site_id"], "requested_launch_id": scope["launch_id"]}
+        window = {"from_ns": str(capture_start), "before_ns": str(time_ns())}
+        for target in targets:
+            target_scope = history_scope | target | {"role": "PRIMARY"}
+            archive = client.get(history_url + "/archive", params=target_scope | window, headers=headers)
+            assert archive.status_code == 200, archive.text
+            items = archive.json()["items"]
+            observed = [item for item in items if item["outcome"] == "OBSERVED"]
+            assert len(observed) >= 2 and len({item["session_id"] for item in observed}) == len(observed)
+            for item in items:
+                evidence = owner.read_collection_evidence(int(item["task_id"]))
+                result_scope = target_scope | {"session_id": item["session_id"], "receipt_sha256": item["raw_receipt_sha256"]}
+                expected = raw_only if terminal_raw_only and target == targets[0] and item["outcome"] == "RAW_ONLY" else _RESPONSE
+                assert evidence.item.fact_count == item["fact_count"] == (2 if item["outcome"] == "OBSERVED" else None)
+                assert evidence.item.raw_receipt_sha256 == item["raw_receipt_sha256"]
+                raw = client.get(f"{history_url}/{item['task_id']}/result/raw", params=result_scope, headers=headers)
+                assert raw.status_code == 200 and raw.content == evidence.payload == expected
+            if terminal_raw_only and target == targets[0]:
+                assert [item["outcome"] for item in items].count("RAW_ONLY") == 1
 
 
 def test_ground_real_disk_pressure_readback_refuses_new_batch_without_losing_stop(monkeypatch,tmp_path,enrolled):
