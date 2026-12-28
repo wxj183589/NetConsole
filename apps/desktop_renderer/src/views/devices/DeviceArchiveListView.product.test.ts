@@ -9,6 +9,7 @@ import DeviceDetailView from './DeviceDetailView.vue'
 const m = vi.hoisted(() => ({
   config: vi.fn(), observe: vi.fn(), ready: vi.fn(), profile: vi.fn(), organizations: vi.fn(),
   archiveRead:vi.fn(), archiveWrite:vi.fn(), download: vi.fn(), inventory: vi.fn(), detail: vi.fn(), history: vi.fn(), raw: vi.fn(),
+  taskRequest: vi.fn(), persistedRaw: vi.fn(),
   legacyGet: vi.fn(), legacyList: vi.fn(), legacyGroups: vi.fn(), legacyTotals: vi.fn(),
 }))
 vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: m.config, onPlatformRuntimeStatusChanged: m.observe, downloadBackendResource: m.download }))
@@ -20,12 +21,17 @@ vi.mock('../../api/deviceManagement', () => ({
   getDeviceEditProfile: vi.fn(), getDeviceOverview: vi.fn(), getDeviceMaintenanceOptions: vi.fn(), previewDeviceMaintenance: vi.fn(),
   executeDeviceMaintenance: vi.fn(), retryDeviceMaintenance: vi.fn(), patchDeviceMaintenance: vi.fn(),
 }))
-vi.mock('../../api/v2IntegerCatalog', () => ({
+vi.mock('../../api/client', () => ({ apiRequest: m.taskRequest }))
+vi.mock('../../api/v2IntegerCatalog', async importOriginal => ({
+  ...await importOriginal<typeof import('../../api/v2IntegerCatalog')>(),
   getIntegerRuntimeReady: m.ready, getIntegerCatalogSiteProfile: m.profile, listIntegerCatalogOrganizations: m.organizations,
 }))
 vi.mock('../../api/v2DeviceArchiveMetadata',()=>({getArchiveMetadata:m.archiveRead,putArchiveMetadata:m.archiveWrite}))
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.inventory, getIntegerInventoryDetail: m.detail }))
-vi.mock('../../api/v2CollectionHistory', () => ({ getV2CollectionHistory: m.history, getV2CollectionHistoryRawEvidence: m.raw }))
+vi.mock('../../api/v2CollectionHistory', () => ({
+  getV2CollectionHistory: m.history, getV2CollectionHistoryRawEvidence: m.raw,
+  getV2PersistedTaskRawEvidence: m.persistedRaw,
+}))
 vi.mock('./DeviceArchiveMaintenanceDialog.vue', () => ({ default: { template: '<div data-testid="legacy-maintenance"/>' } }))
 
 const site = '9007199254740993', launch = 'a'.repeat(32), device = '9007199254740995'
@@ -36,7 +42,7 @@ const row = { device_id: device, name: '真实轨旁交换机', kind: 'switch', 
   primary_address: '192.0.2.11', backup_address: '192.0.2.12' }
 const addresses = [{ address_id: primary, role: 'PRIMARY', address: row.primary_address },
   { address_id: backup, role: 'BACKUP', address: row.backup_address }]
-const item = { task_id: task, session_id: '9', site_id: site, operation: 'SWITCH_LLDP', source_id: '1', generation_id: '1',
+const item = { task_id: task, session_id: '9', site_id: site, operation: 'SWITCH_PORT_INVENTORY', source_id: '1', generation_id: '1',
   device_id: device, address_id: backup, role: 'BACKUP', observed_at_ns: '1797990123456789012', outcome: 'OBSERVED',
   fact_count: 2, raw_receipt_sha256: digest, raw_file_id: 'a'.repeat(32), receipt_file_id: 'b'.repeat(32), raw_locator: 'switch_lldp/session-9/1.raw' }
 let runtimeStatus: (value: { state: string }) => void
@@ -59,9 +65,9 @@ beforeEach(() => {
     ports: { items: [{ port_id: 5, name: 'GE1/0/1' }], next_cursor: null, has_more: false },
     fit_aps: { items: [], next_cursor: null, has_more: false },
   })
-  m.history.mockResolvedValue({ ...scope, operation: 'SWITCH_LLDP', device_id: device, address_id: backup,
+  m.history.mockResolvedValue({ ...scope, operation: 'SWITCH_PORT_INVENTORY', device_id: device, address_id: backup,
     evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [item] })
-  m.raw.mockResolvedValue(new TextEncoder().encode('独立核验的原始 LLDP'))
+  m.raw.mockResolvedValue(new TextEncoder().encode('独立核验的原始端口'))
   m.archiveRead.mockResolvedValue(null)
 })
 afterEach(() => { clearSiteContext(); setSiteContextMode('legacy') })
@@ -95,7 +101,109 @@ function assertNoLegacy() {
   expect(m.legacyGroups).not.toHaveBeenCalled(); expect(m.legacyTotals).not.toHaveBeenCalled()
 }
 
-it.each(['SWITCH_LLDP', 'SWITCH_PORT_INVENTORY', 'HEARTBEAT'])('opens exact %s history and verified Raw on the product archive route', async operation => {
+const persistedLldp = {
+  task_id: task, session_id: 9, operation: 'SWITCH_LLDP', state: 'COMPLETED', outcome: 'OBSERVED',
+  source_id: 1, generation_id: 1, device_id: device, address_id: backup, role: 'BACKUP',
+  admitted_at_ns: item.observed_at_ns, completed_at_ns: '1797990123456789013',
+  fact_count: 2, raw_receipt_sha256: digest, quick_ping_fact_evidence: null,
+  first_probe_received_at: null, last_probe_received_at: null,
+}
+
+async function openLldpArchive() {
+  const wrapper = await render()
+  await button(wrapper, '查看').trigger('click'); await flushPromises()
+  await wrapper.get('select[aria-label="档案管理地址"]').setValue(backup)
+  await wrapper.get('select[aria-label="档案观测类型"]').setValue('SWITCH_LLDP')
+  return wrapper
+}
+
+it('reads older LLDP tasks and verified Raw in the archive with no live collection owner', async () => {
+  m.history.mockResolvedValueOnce({ ...scope, operation: 'SWITCH_LLDP', device_id: device, address_id: backup,
+    evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [], next_cursor: null })
+  m.taskRequest.mockResolvedValueOnce({ ...scope, items: [persistedLldp], unknown_time_count: 0, next_cursor: 9 })
+    .mockResolvedValueOnce({ ...scope, items: [{ ...persistedLldp, task_id: 5, session_id: 8, state: 'CANCELLED',
+      outcome: 'CANCELLED', fact_count: null, raw_receipt_sha256: null }], unknown_time_count: 0, next_cursor: null })
+  m.persistedRaw.mockResolvedValueOnce(new TextEncoder().encode('独立核验的原始 LLDP'))
+  const wrapper = await openLldpArchive()
+  await button(wrapper, '读取采集档案').trigger('click'); await flushPromises()
+  expect(wrapper.text()).toContain('已发布 · 事实 2 条')
+  const [path, options] = m.taskRequest.mock.lastCall!
+  const url = new URL(path, 'http://localhost')
+  expect(url.pathname).toBe('/api/v2/integer/tasks/history')
+  expect(Object.fromEntries(url.searchParams)).toMatchObject({ site_id: site, requested_launch_id: launch,
+    device_id: device, address_id: backup, role: 'BACKUP', operation: 'SWITCH_LLDP' })
+  expect(options.signal).toBeInstanceOf(AbortSignal)
+  await button(wrapper, '查看原始证据').trigger('click'); await flushPromises()
+  expect(m.persistedRaw).toHaveBeenCalledExactlyOnceWith({ siteId: site, launchId: launch }, task, '9', digest, expect.any(AbortSignal))
+  expect(wrapper.text()).toContain('独立核验的原始 LLDP')
+  m.download.mockResolvedValueOnce({ status: 'saved' })
+  await button(wrapper, '保存完整 Raw').trigger('click'); await flushPromises()
+  expect(m.download.mock.lastCall?.[0]).toMatchObject({ apiPath: '/api/v2/integer/tasks/history/' + task + '/raw',
+    query: { site_id: site, requested_launch_id: launch, session_id: '9', receipt_sha256: digest } })
+  await button(wrapper, '下一页历史').trigger('click'); await flushPromises()
+  expect(new URLSearchParams(m.taskRequest.mock.lastCall?.[0].split('?')[1]).get('before_session_id')).toBe('9')
+  expect(wrapper.text()).toContain('取消 · 事实 未确认 条')
+  expect(wrapper.get('[data-testid="archive-history-records"]').findAll('li')).toHaveLength(2)
+  expect(wrapper.findAll('button').filter(item => item.text() === '查看原始证据')).toHaveLength(1)
+  expect(button(wrapper, '下一页历史').attributes('disabled')).toBeDefined()
+  expect(m.history).not.toHaveBeenCalled()
+  expect(m.raw).not.toHaveBeenCalled()
+  assertNoLegacy()
+  wrapper.unmount()
+})
+
+it.each([
+  ['retired device with the same IP', { device_id: '41', current_address: row.backup_address }],
+  ['wrong address role', { role: 'PRIMARY' }],
+  ['wrong launch', {}],
+  ['wrong site', {}],
+] as const)('rejects LLDP History from %s and clears previous evidence', async (scenario, adjustment) => {
+  m.taskRequest.mockResolvedValueOnce({ ...scope, items: [persistedLldp], unknown_time_count: 0, next_cursor: null })
+    .mockResolvedValueOnce({ ...scope, site_id: scenario === 'wrong site' ? '8' : site,
+      launch_id: scenario === 'wrong launch' ? 'b'.repeat(32) : launch,
+      items: [{ ...persistedLldp, ...adjustment }], unknown_time_count: 0, next_cursor: null })
+  const wrapper = await openLldpArchive()
+  await button(wrapper, '读取采集档案').trigger('click'); await flushPromises()
+  expect(wrapper.text()).toContain('已发布 · 事实 2 条')
+  await button(wrapper, '读取采集档案').trigger('click'); await flushPromises()
+  expect(wrapper.text()).toContain('采集档案不可读取或无法核实')
+  expect(button(wrapper, '查看原始证据')).toBeUndefined()
+  expect(button(wrapper, '保存完整 Raw')).toBeUndefined()
+  expect(m.history).not.toHaveBeenCalled()
+  wrapper.unmount()
+})
+
+it('cancels LLDP archive reads when the address changes and accepts an empty page in the new scope', async () => {
+  const numericDevice = { ...row, device_id: 15 }
+  const numericAddresses = addresses.map((address, index) => ({ ...address, address_id: 16 + index }))
+  m.inventory.mockResolvedValue({ ...scope, items: [numericDevice], next_cursor: null, has_more: false })
+  m.detail.mockResolvedValue({ ...scope, device: numericDevice, controller_id: null, controller_name: null,
+    addresses: { items: numericAddresses, next_cursor: null, has_more: false },
+    ports: { items: [], next_cursor: null, has_more: false }, fit_aps: { items: [], next_cursor: null, has_more: false },
+  })
+  let finish!: (value: unknown) => void
+  m.taskRequest.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    .mockResolvedValueOnce({ ...scope, items: [], unknown_time_count: 0, next_cursor: null })
+  const wrapper = await render()
+  await button(wrapper, '查看').trigger('click'); await flushPromises()
+  await wrapper.get('select[aria-label="档案管理地址"]').setValue('17')
+  await wrapper.get('select[aria-label="档案观测类型"]').setValue('SWITCH_LLDP')
+  await button(wrapper, '读取采集档案').trigger('click'); await flushPromises()
+  await wrapper.get('select[aria-label="档案管理地址"]').setValue('16')
+  expect(m.taskRequest.mock.lastCall?.[1].signal.aborted).toBe(true)
+  finish({ ...scope, items: [persistedLldp], unknown_time_count: 0, next_cursor: null })
+  await flushPromises()
+  expect(wrapper.find('[data-testid="archive-history-records"]').exists()).toBe(false)
+  await button(wrapper, '读取采集档案').trigger('click'); await flushPromises()
+  expect(Object.fromEntries(new URL(m.taskRequest.mock.lastCall?.[0], 'http://localhost').searchParams))
+    .toMatchObject({ device_id: '15', address_id: '16', role: 'PRIMARY' })
+  expect(wrapper.text()).toContain('此范围暂无已索引采集档案。')
+  expect(button(wrapper, '下一页历史').attributes('disabled')).toBeDefined()
+  expect(m.history).not.toHaveBeenCalled()
+  wrapper.unmount()
+})
+
+it.each(['SWITCH_PORT_INVENTORY', 'HEARTBEAT'])('opens exact %s history and verified Raw on the product archive route', async operation => {
   m.history.mockResolvedValueOnce({ ...scope, operation, device_id: device, address_id: backup,
     evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [{ ...item, operation }] })
   const wrapper = await render()
@@ -121,7 +229,7 @@ it.each(['SWITCH_LLDP', 'SWITCH_PORT_INVENTORY', 'HEARTBEAT'])('opens exact %s h
   await button(wrapper, '查看原始证据').trigger('click')
   await flushPromises()
   expect(m.raw.mock.lastCall?.slice(1, 3)).toEqual([task, digest])
-  expect(wrapper.text()).toContain('独立核验的原始 LLDP')
+  expect(wrapper.text()).toContain('独立核验的原始端口')
   assertNoLegacy()
   wrapper.unmount()
 })
@@ -186,20 +294,20 @@ it('opens and verifies History with numeric IDs from the product backend', async
     addresses: { items: numericAddresses, next_cursor: null, has_more: false },
     ports: { items: [], next_cursor: null, has_more: false }, fit_aps: { items: [], next_cursor: null, has_more: false },
   })
-  const page = { ...scope, operation: 'SWITCH_LLDP', device_id: 15, address_id: 17,
+  const page = { ...scope, operation: 'SWITCH_PORT_INVENTORY', device_id: 15, address_id: 17,
     evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', next_cursor: null }
   const numericItem = { ...item, device_id: 15, address_id: 17, task_id: 18, session_id: 9 }
   m.history.mockResolvedValueOnce({ ...page, items: [numericItem] })
   const wrapper = await render()
   await button(wrapper, '查看').trigger('click'); await flushPromises()
   await wrapper.get('select[aria-label="档案管理地址"]').setValue('17')
-  await wrapper.get('select[aria-label="档案观测类型"]').setValue('SWITCH_LLDP')
+  await wrapper.get('select[aria-label="档案观测类型"]').setValue('SWITCH_PORT_INVENTORY')
   await button(wrapper, '读取采集档案').trigger('click'); await flushPromises()
   expect(m.history.mock.lastCall?.[0]).toMatchObject({ deviceId: '15', addressId: '17', role: 'BACKUP' })
   expect(wrapper.text()).toContain('已发布 · 事实 2 条')
   await button(wrapper, '查看原始证据').trigger('click'); await flushPromises()
   expect(m.raw.mock.lastCall?.slice(1, 3)).toEqual(['18', digest])
-  expect(wrapper.text()).toContain('独立核验的原始 LLDP')
+  expect(wrapper.text()).toContain('独立核验的原始端口')
 
   m.history.mockResolvedValueOnce({ ...page, items: [{ ...numericItem, address_id: 16 }] })
   await button(wrapper, '读取采集档案').trigger('click'); await flushPromises()
@@ -220,7 +328,7 @@ it.each([
   await button(wrapper, '查看').trigger('click')
   await flushPromises()
   await wrapper.get('select[aria-label="档案管理地址"]').setValue(backup)
-  await wrapper.get('select[aria-label="档案观测类型"]').setValue('SWITCH_LLDP')
+  await wrapper.get('select[aria-label="档案观测类型"]').setValue('SWITCH_PORT_INVENTORY')
   await button(wrapper, '读取采集档案').trigger('click')
   await flushPromises()
   expect(m.download).not.toHaveBeenCalled()
@@ -231,7 +339,7 @@ it.each([
   expect(m.download).toHaveBeenCalledExactlyOnceWith({
     apiPath: '/api/v2/integer/tasks/history/' + task + '/raw',
     query: { site_id: site, requested_launch_id: launch, session_id: item.session_id, receipt_sha256: digest },
-    suggestedName: 'NetConsole-V2-SWITCH_LLDP-' + task + '.raw',
+    suggestedName: 'NetConsole-V2-SWITCH_PORT_INVENTORY-' + task + '.raw',
   })
   expect(m.raw).not.toHaveBeenCalled()
   if (message) expect(wrapper.text()).toContain(message)
@@ -246,7 +354,7 @@ it('suppresses an earlier Raw save result after selecting another management add
   await flushPromises()
   const address = wrapper.get('select[aria-label="档案管理地址"]')
   await address.setValue(backup)
-  await wrapper.get('select[aria-label="档案观测类型"]').setValue('SWITCH_LLDP')
+  await wrapper.get('select[aria-label="档案观测类型"]').setValue('SWITCH_PORT_INVENTORY')
   await button(wrapper, '读取采集档案').trigger('click')
   await flushPromises()
 
@@ -265,8 +373,8 @@ it('rejects mis-scoped history and clears old evidence after target change or ru
   const wrapper = await render()
   await button(wrapper, '查看').trigger('click'); await flushPromises()
   await wrapper.get('select[aria-label="档案管理地址"]').setValue(backup)
-  await wrapper.get('select[aria-label="档案观测类型"]').setValue('SWITCH_LLDP')
-  m.history.mockResolvedValueOnce({ ...scope, operation: 'SWITCH_LLDP', device_id: device, address_id: primary,
+  await wrapper.get('select[aria-label="档案观测类型"]').setValue('SWITCH_PORT_INVENTORY')
+  m.history.mockResolvedValueOnce({ ...scope, operation: 'SWITCH_PORT_INVENTORY', device_id: device, address_id: primary,
     evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [{ ...item, address_id: primary }] })
   await button(wrapper, '读取采集档案').trigger('click'); await flushPromises()
   expect(wrapper.text()).toContain('采集档案不可读取或无法核实')
@@ -276,7 +384,7 @@ it('rejects mis-scoped history and clears old evidence after target change or ru
   await button(wrapper, '读取采集档案').trigger('click'); await flushPromises()
   await wrapper.get('select[aria-label="档案管理地址"]').setValue(primary)
   expect(m.history.mock.lastCall?.[1].signal.aborted).toBe(true)
-  finish({ ...scope, operation: 'SWITCH_LLDP', device_id: device, address_id: backup,
+  finish({ ...scope, operation: 'SWITCH_PORT_INVENTORY', device_id: device, address_id: backup,
     evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [item] })
   await flushPromises()
   expect(wrapper.text()).not.toContain('事实 2 条')
@@ -296,14 +404,14 @@ it('uses the backend history cursor instead of treating a full terminal page as 
     ...item, task_id: String(BigInt(task) + BigInt(index)), observed_at_ns: String(BigInt(item.observed_at_ns) + BigInt(index)),
     raw_receipt_sha256: null,
   }))
-  m.history.mockResolvedValueOnce({ ...scope, operation: 'SWITCH_LLDP', device_id: device, address_id: backup,
+  m.history.mockResolvedValueOnce({ ...scope, operation: 'SWITCH_PORT_INVENTORY', device_id: device, address_id: backup,
     evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: terminalItems, next_cursor: terminalItems.at(-1)!.task_id })
-    .mockResolvedValueOnce({ ...scope, operation: 'SWITCH_LLDP', device_id: device, address_id: backup,
+    .mockResolvedValueOnce({ ...scope, operation: 'SWITCH_PORT_INVENTORY', device_id: device, address_id: backup,
       evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [{ ...item, task_id: String(BigInt(task) + 20n), observed_at_ns: String(BigInt(item.observed_at_ns) + 20n), raw_receipt_sha256: null }], next_cursor: null })
   const wrapper = await render()
   await button(wrapper, '查看').trigger('click'); await flushPromises()
   await wrapper.get('select[aria-label="档案管理地址"]').setValue(backup)
-  await wrapper.get('select[aria-label="档案观测类型"]').setValue('SWITCH_LLDP')
+  await wrapper.get('select[aria-label="档案观测类型"]').setValue('SWITCH_PORT_INVENTORY')
   await button(wrapper, '读取采集档案').trigger('click'); await flushPromises()
   expect(m.history).toHaveBeenCalledOnce()
   expect(wrapper.get('[data-testid="archive-history-records"]').findAll('li')).toHaveLength(20)
