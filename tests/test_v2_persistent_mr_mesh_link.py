@@ -1923,6 +1923,10 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             assert exported_command["operation"]=="MR_MESH_SWITCH_HISTORY" and exported_command["fact_count"]==2
             assert exported_command["raw_receipt_sha256"]==item["raw_receipt_sha256"]
             assert base64.b64decode(exported_command["raw_payload_base64"])==payload
+            explicit_archive = TestClient(app).get("/api/v2/integer/history-index/mesh-observation-export",
+                                                   params=export_params | {"include_raw_only": "true"})
+            assert explicit_archive.status_code == 200, explicit_archive.text
+            assert explicit_archive.json()["items"] == [exported_command]
             assert TestClient(app).post(f"/api/v2/integer/catalog/{route}/collect",params=params,headers={header:dispatch_id}).status_code in (403,503)
             # Two independent verified commands with identical receipt time
             # and identical reported device rows remain distinct by task/ordinal.
@@ -2699,7 +2703,9 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         with admission.hold_site() as (held_site,_,__):
             previous=read_collection_history_task(held_site,int(one_result.json()["task_id"]))
         monkeypatch.setattr(dispatch,"time_ns",lambda:previous.observed_at_ns)
-        unsupported=f"<MR>{mesh.mr_command_contract('MR_MESH_LINK')[2]}\n% Unrecognized command\n<MR>\n".encode()
+        unsupported = (
+            f"<MR>{mesh.mr_command_contract('MR_MESH_LINK')[2]}\n% Unrecognized command\n".encode() + b"X" * (80 * 1024)
+        )
         class UnsupportedHost:
             host=old_slot.address
             def send_command_timing(self,actual,**kwargs):return unsupported.decode()
@@ -2780,6 +2786,47 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             raw_only, = second.json()["items"]
             assert raw_only["task_id"] == newer.task_id and raw_only["outcome"] == "RAW_ONLY", second.json()
             assert raw_only["fact_count"] is None and second.json()["next_cursor"] is None
+
+            export_stamp = newer.observed_at_ns // 1_000_000
+            scoped_export = target | {
+                "role": "BACKUP", "operation": "MR_MESH_LINK", "origin": "NATIVE_CAPTURE", "format": "json",
+                "from_at": boundary(export_stamp), "before_at": boundary(export_stamp + 1),
+            }
+            export_scope = scoped_export | {"include_raw_only": "true"}
+            from netconsole.backend import v2_mesh_observation_export
+            with monkeypatch.context() as pages:
+                pages.setattr(v2_mesh_observation_export, "_PAGE", 1)
+                archive_export = cold.get(export_path, headers=browser, params=export_scope)
+            assert archive_export.status_code == 200, archive_export.text
+            document = archive_export.json()
+            assert document["coverage"] == "COMPLETE_SELECTED_COMMITTED_OBSERVED_AND_RAW_ONLY_COMMANDS"
+            assert document["evidence"] == "NATIVE_LOCAL_SOURCE_TASKS_RAW_AND_AVAILABLE_FACTS_RECONCILED"
+            assert document["summary"]["complete_selected_committed_range"] is True
+            entries = {entry["task_id"]: entry for entry in document["items"]}
+            assert entries[older.task_id]["outcome"] == "OBSERVED"
+            retained = entries[newer.task_id]
+            assert retained["outcome"] == "RAW_ONLY" and retained["fact_count"] is None and retained["observations"] == []
+            assert retained["session_id"] == newer.session_id and retained["raw_locator"] == newer.raw_locator
+            assert base64.b64decode(retained["raw_payload_base64"]) == unsupported
+            assert retained["raw_payload_sha256"] == sha256(unsupported).hexdigest()
+            assert sha256(base64.b64decode(retained["original_receipt_base64"])).hexdigest() == newer.raw_receipt_sha256
+            observations_export = cold.get(export_path, headers=browser, params=scoped_export)
+            assert observations_export.status_code == 200, observations_export.text
+            observations = observations_export.json()
+            assert observations["coverage"] == "COMPLETE_SELECTED_COMMITTED_OBSERVATIONS_ONLY_RAW_ONLY_OR_MISSING_NOT_ENUMERATED"
+            assert all(entry["outcome"] == "OBSERVED" for entry in observations["items"])
+            assert newer.task_id not in {entry["task_id"] for entry in observations["items"]}
+            for invalid in (export_scope | {"origin": "MACHINE_RETURN"}, export_scope | {"operation": "AC_MESH_LINK"},
+                            export_scope | {"include_raw_only": "false"},
+                            [*export_scope.items(), ("include_raw_only", "true")]):
+                rejected = cold.get(export_path, headers=browser, params=invalid)
+                assert rejected.status_code == 400 and "content-disposition" not in rejected.headers
+            stale = cold.get(export_path, headers=browser, params=export_scope | {"requested_launch_id": launch})
+            assert stale.status_code == 409 and "content-disposition" not in stale.headers
+            with monkeypatch.context() as limits:
+                limits.setattr(v2_mesh_observation_export, "_MAX_COMMANDS", 1)
+                limited = cold.get(export_path, headers=browser, params=export_scope)
+                assert limited.status_code == 409 and "content-disposition" not in limited.headers
 
             assert cold.get(archive_url, params=query).status_code == 401
             assert cold.get(archive_url, headers=browser, params=query | {"requested_launch_id": launch}).status_code == 409
@@ -3288,6 +3335,10 @@ def test_channel_busy_history_index_and_exact_raw_http_routes(native_mr, monkeyp
         assert b64decode(exported_command["raw_payload_base64"]) == payload
         assert b64decode(exported_command["raw_receipt_base64"]) == b64decode(exported_command["original_receipt_base64"])
         assert body["summary"] == {"commands": 1, "observations": 2, "complete_selected_committed_range": True}
+        explicit_archive = client.get("/api/v2/integer/history-index/mesh-observation-export",
+                                      params=export_scope | {"include_raw_only": "true"})
+        assert explicit_archive.status_code == 200, explicit_archive.text
+        assert explicit_archive.json()["items"] == [exported_command]
         assert client.get("/api/v2/integer/history-index/mesh-observation-export", params=export_scope | {
             "origin": "MACHINE_RETURN",
         }).status_code == 409

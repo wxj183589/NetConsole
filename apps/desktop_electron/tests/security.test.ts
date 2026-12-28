@@ -325,7 +325,14 @@ it('accepts exact local or peer Mesh-Link observation downloads, never mixed sco
   const request={apiPath:'/api/v2/integer/history-index/mesh-observation-export',query,suggestedName:'mesh.json'}
   expect(validateBackendDownloadRequest(request)).toMatchObject({query})
   expect(validateBackendDownloadRequest({...request,query:{...query,operation:'AC_MESH_LINK',origin:'NATIVE_CAPTURE'}})).toMatchObject({apiPath:request.apiPath})
-  for(const invalid of [{...query,device_id:''},{...query,role:'ALL'},{...query,origin:'ALL'},{...query,operation:'SYSLOG'},{...query,scope:'site'}])
+  const archive = {...query,origin:'NATIVE_CAPTURE',include_raw_only:'true'}
+  for (const operation of ['MR_MESH_LINK','MR_MESH_SWITCH_HISTORY','MR_CHANNEL_BUSY']) {
+    const archiveQuery = {...archive,operation}
+    expect(validateBackendDownloadRequest({...request,query:archiveQuery})).toMatchObject({query:archiveQuery})
+  }
+  for(const invalid of [{...query,device_id:''},{...query,role:'ALL'},{...query,origin:'ALL'},{...query,operation:'SYSLOG'},{...query,scope:'site'},
+    {...query,operation:'MR_CHANNEL_BUSY',origin:'NATIVE_CAPTURE'}, {...archive,include_raw_only:'false'},
+    {...archive,operation:'AC_MESH_LINK'}, {...archive,origin:'MACHINE_RETURN'}])
     expect(()=>validateBackendDownloadRequest({...request,query:invalid})).toThrow()
 })
 

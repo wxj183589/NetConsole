@@ -291,7 +291,7 @@ export function nativeMrArchiveDownloadRequest(
   const name=operation==='MR_CHANNEL_BUSY'?'mr-channel-busy':operation==='MR_MESH_SWITCH_HISTORY'?'mr-switch-history':'mr-mesh-link'
   return {apiPath:'/api/v2/integer/history-index/mesh-observation-export',
     query:{site_id:target.siteId,requested_launch_id:target.launchId,device_id:target.deviceId,address_id:target.addressId,
-      role:target.role,from_at:target.from,before_at:target.before,operation,origin:'NATIVE_CAPTURE',format:'json'},
+      role:target.role,from_at:target.from,before_at:target.before,operation,origin:'NATIVE_CAPTURE',format:'json',include_raw_only:'true'},
     suggestedName:'netconsole-v2-'+name+'-'+target.deviceId+'-'+target.addressId+'.json',
     filters:[{name:'V2 MR 归档事实及原始回显 JSON',extensions:['json']}]}
 }

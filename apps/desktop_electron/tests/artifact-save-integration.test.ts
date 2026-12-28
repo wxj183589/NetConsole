@@ -32,7 +32,7 @@ afterEach(async () => {
 })
 
 describe('artifact save bridge integration', () => {
-  it.each(['legacy CSV', 'native V2 JSON', 'native Quick Ping JSON', 'native multi-address JSON', 'native combined probe JSON', 'native WMESH event JSON', 'native Syslog message JSON', 'native unassociated Syslog JSON', 'native Mesh observation JSON', 'native device archive CSV', 'native device template XLSX'] as const)('writes and verifies a real file through Preload bridge, Main IPC and download manager (%s)', async (variant) => {
+  it.each(['legacy CSV', 'native V2 JSON', 'native Quick Ping JSON', 'native multi-address JSON', 'native combined probe JSON', 'native WMESH event JSON', 'native Syslog message JSON', 'native unassociated Syslog JSON', 'native Mesh observation JSON', 'native MR archive JSON', 'native device archive CSV', 'native device template XLSX'] as const)('writes and verifies a real file through Preload bridge, Main IPC and download manager (%s)', async (variant) => {
     const native = variant !== 'legacy CSV'
     const combined = variant === 'native combined probe JSON'
     const multi = variant === 'native multi-address JSON' || combined
@@ -40,7 +40,8 @@ describe('artifact save bridge integration', () => {
     const wmesh = variant === 'native WMESH event JSON'
     const syslogMessages = variant === 'native Syslog message JSON'
     const unknownSyslog = variant === 'native unassociated Syslog JSON'
-    const mesh = variant === 'native Mesh observation JSON'
+    const mrArchive = variant === 'native MR archive JSON'
+    const mesh = variant === 'native Mesh observation JSON' || mrArchive
     const archive = variant === 'native device archive CSV'
     const template = variant === 'native device template XLSX'
     const content = Buffer.from(template ? 'bounded template transport fixture' : native && !archive ? JSON.stringify({coverage:'COMMITTED_FACTS_ONLY_RAW_ONLY_OR_MISSING_NOT_ENUMERATED', facts:['原始回采']})
@@ -124,7 +125,9 @@ describe('artifact save bridge integration', () => {
       suggestedName: 'netconsole-v2-device-archive.csv',
     } : mesh ? {
       apiPath:'/api/v2/integer/history-index/mesh-observation-export',query:{site_id:'19',requested_launch_id:'a'.repeat(32),device_id:'17',address_id:'14',role:'BACKUP',
-        from_at:'2026-12-21T00:00:00.000Z',before_at:'2026-12-22T00:00:00.000Z',operation:'MR_MESH_LINK',origin:'MACHINE_RETURN',format:'json'},suggestedName:'netconsole-v2-mesh-observations.json',
+        from_at:'2026-12-21T00:00:00.000Z',before_at:'2026-12-22T00:00:00.000Z',format:'json',
+        ...(mrArchive ? {operation:'MR_CHANNEL_BUSY',origin:'NATIVE_CAPTURE',include_raw_only:'true'}
+          : {operation:'MR_MESH_LINK',origin:'MACHINE_RETURN'})},suggestedName:'netconsole-v2-mesh-observations.json',
     } : unknownSyslog ? {
       apiPath:'/api/v2/integer/history-index/syslog-unassociated-export',query:{site_id:'19',requested_launch_id:'a'.repeat(32),source_ip:'192.0.2.5',
         mapping_state:'AMBIGUOUS',from_at:'2026-12-21T00:00:00.000Z',before_at:'2026-12-23T00:00:00.000Z',format:'json'},suggestedName:'netconsole-v2-syslog-unassociated.json',
