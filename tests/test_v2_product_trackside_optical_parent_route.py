@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
+from hashlib import sha256
+import json
 from types import SimpleNamespace
 from threading import Event
 
@@ -204,8 +206,12 @@ def test_real_http_start_current_status_stop_and_idempotent_replay(route_runtime
     assert client.get(f"{base}/current?{scope}").json()["status"] == "idle"
 
 
-@pytest.mark.parametrize("reconcile", ["stop", "startup"])
-def test_parent_reconciles_exact_child_after_drain_is_confirmed(route_runtime, monkeypatch, reconcile):
+@pytest.mark.parametrize(
+    ("with_raw", "first_read", "reconcile"),
+    [(False, "stop", "stop"), (False, "stop", "startup"),
+     (True, "stop", "stop"), (True, "stop", "startup"), (True, "startup", "startup")],
+)
+def test_parent_reconciles_exact_child_after_drain_is_confirmed(route_runtime, monkeypatch, with_raw, first_read, reconcile):
     from netconsole.backend.v2_catalog_switch_parent_child_adapter import CatalogSwitchParentChildAdapter
     from netconsole.backend.v2_product_trackside_optical_parent import TracksideOpticalChildKind
     from netconsole.repositories.v2_parent_child_journal import (
@@ -213,7 +219,7 @@ def test_parent_reconciles_exact_child_after_drain_is_confirmed(route_runtime, m
     )
     from netconsole.repositories.v2_persistent_collection_tasks import (
         admit_collection_task, confirm_collection_drain, finish_collection_task,
-        read_collection_history_task, read_collection_task, transition_collection_task,
+        read_collection_history_task, read_collection_raw_evidence, read_collection_task, transition_collection_task,
     )
 
     site, runtime = route_runtime
@@ -238,14 +244,36 @@ def test_parent_reconciles_exact_child_after_drain_is_confirmed(route_runtime, m
     owner = bound.admission
     transition_collection_task(view, owner, expected="ADMITTED", state="DISPATCH_CLAIMED")
     transition_collection_task(view, owner, expected="DISPATCH_CLAIMED", state="RUNNING")
-    finish_collection_task(view, owner, outcome="DRAIN_UNCONFIRMED", error_code="HOST_CLOSE_UNCONFIRMED", observed_at_ns=20)
+    raw_binding = {}
+    if with_raw:
+        payload = b"simulated switch LLDP output"
+        receipt = json.dumps({"kind": "switch-lldp", "raw_sha256": sha256(payload).hexdigest()}).encode("ascii")
+        locator = f"switch_lldp/session-{owner.session_id}/1.raw"
+        path = site.directory / "raw" / locator
+        path.parent.mkdir(parents=True)
+        path.write_bytes(payload)
+        path.with_suffix(".receipt").write_bytes(receipt)
+        raw_binding = dict(raw_receipt_sha256=sha256(receipt).hexdigest(), raw_file_id="b" * 32,
+                           receipt_file_id="c" * 32, raw_locator=locator)
+    finish_collection_task(
+        view, owner, outcome="DRAIN_UNCONFIRMED", error_code="HOST_CLOSE_UNCONFIRMED", observed_at_ns=20,
+        **raw_binding,
+    )
 
     stop_scope = {**scope, "parent_task_id": str(parent_id)}
+    if first_read == "startup":
+        with _client(site, runtime, monkeypatch, adapters=adapters):
+            pass
+        readback = client.get(f"{base}/status", params=stop_scope)
+        assert readback.status_code == 200, readback.text
+        assert next(row for row in readback.json()["items"] if row["kind"] == "SWITCH_LLDP")["state"] == "drain_unconfirmed"
     first = client.post(f"{base}/stop", params=stop_scope)
     assert first.status_code == 200, first.text
     assert {row["kind"]: row["state"] for row in first.json()["items"]} == {
-        "SWITCH_LLDP": "drain_unconfirmed", "SWITCH_PORT_INVENTORY": "cancelled",
+        "SWITCH_LLDP": "drain_unconfirmed", "SWITCH_PORT_INVENTORY": "cancelled" if first_read == "stop" else "failed",
     }
+    uncertain = next(row for row in first.json()["items"] if row["kind"] == "SWITCH_LLDP")
+    assert (uncertain["fact_count"], uncertain["raw_receipt_sha256"]) == (None, raw_binding.get("raw_receipt_sha256"))
     assert client.post(f"{base}/stop", params=stop_scope).json() == first.json()
     before = read_parent_journal(view, parent_id)
     confirm_collection_drain(view, owner, confirmed_at_ns=25)
@@ -269,11 +297,19 @@ def test_parent_reconciles_exact_child_after_drain_is_confirmed(route_runtime, m
         settled = client.post(f"{base}/stop", params=stop_scope)
     assert settled.status_code == 200, settled.text
     final = settled.json()
-    assert final["status"] == "partial"
+    assert final["status"] == ("partial" if first_read == "stop" else "failed")
     failed = next(row for row in final["items"] if row["kind"] == "SWITCH_LLDP")
     assert (failed["task_id"], failed["session_id"], failed["state"], failed["raw_receipt_sha256"]) == (
-        owner.task_id, owner.session_id, "failed", None,
+        owner.task_id, owner.session_id, "failed", raw_binding.get("raw_receipt_sha256"),
     )
+    assert failed["fact_count"] is None
+    if with_raw:
+        assert read_collection_raw_evidence(view, owner.task_id) == (owner_history, payload, receipt)
+        attempt = next(row.latest_attempt for row in read_parent_children(view, parent_id) if row.child_ref == child.child_ref)
+        assert attempt.receipt_refs == (
+            {"kind": "raw_payload", "id": raw_binding["raw_file_id"], "sha256": sha256(payload).hexdigest()},
+            {"kind": "raw_receipt", "id": raw_binding["receipt_file_id"], "sha256": raw_binding["raw_receipt_sha256"]},
+        )
     persisted = read_parent_journal(view, parent_id)
     assert persisted.revision == before.revision + 1 and persisted.cancel_intent
     assert read_collection_history_task(view, owner.task_id) == owner_history
