@@ -4,7 +4,7 @@
 
 ## 当前结论
 
-V2 是唯一正式产品。V1 已按产品决策退出研发和生产使用范围，旧代码、原始数据和必要工具保留为只读历史资产。现场 V1 进程停用、末次采集和写入未核验。V2 的独立生产能力按 [接管矩阵](V1-V2-Feature-Mapping.md) 和 [P0 缺口](V2-Takeover-Gaps.md) 验收，Windows、真实设备和长稳仍待完成。
+V2 是唯一正式产品。V1 已按产品决策退出研发和生产使用范围，旧代码、原始数据和必要工具保留为只读历史资产。2026-12-29 06:37（UTC+8）在 ROG 本机只读检查时，未观测到可确认为 V1 正式运行的进程。Windows 服务和计划任务均无 NetConsole 匹配项。本机观察仅覆盖当时可见的进程、服务和调度记录。现场 V1 停用、末次采集和数据库写入仍待核验。V2 的独立生产能力按 [接管矩阵](V1-V2-Feature-Mapping.md) 和 [P0 缺口](V2-Takeover-Gaps.md) 验收，Windows、真实设备和长稳仍待完成。
 
 ## 阶段路线
 
@@ -26,6 +26,8 @@ V2 是唯一正式产品。V1 已按产品决策退出研发和生产使用范�
 
 ### R2：产品和环境替代
 
+- V2 默认 Electron 和正式 Windows 包的源码入口均进入 [V2 Product launcher](../../apps/desktop_electron/src/main/v2-product-entry.ts)。正式包调用包内 [V2 Backend child](../../src/netconsole/backend/v2_persistent_product_child.py)，通过 V2 持久 Catalog 建立独立 API。已核对的启动链未发现 V1 运行依赖。无 V1 安装环境的 Windows 产品实机仍待验收。
+- 通用旧 Backend 入口仍可调用 Legacy MESH 服务，作为剩余旧入口继续退役。保留必要的历史读取和转换能力。
 - Electron 正式入口覆盖成熟业务。
 - Windows Portable/NSIS、首次安装、覆盖升级、卸载和用户数据保护通过。
 - 真实 AC、FIT-AP、交换机、LLDP、轨旁 AP、光衰、MR、Syslog 和监测数据验证通过。
