@@ -11,7 +11,7 @@ import { getIntegerCatalogDevice, getIntegerRuntimeReady, listIntegerCatalogDevi
   integerQuickPingIdText, validIntegerId, quickPingHistoryTarget, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerQuickPingFact, type IntegerWireId } from '../../api/v2IntegerCatalog'
 import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFact, getEnrolledHeartbeatFact, getEnrolledHeartbeatRawEvidence, historyScopeMatches as scopeMatches, exactHistoryReceiptTime, historyReceiptUtc, type CopyHeartbeatFact, type HistoryCursor, type HistoryIndexItem, type HistoryIndexPage, type HistoryKind, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
 import { getIntegerHeartbeatFacts, integerHeartbeatIdText, type IntegerHeartbeatFact } from '../../api/v2IntegerHeartbeat'
-import { getCopySyslogHistory, getEnrolledSyslogHistory, type SyslogReplaySelection, type CopySyslogPage, type CopySyslogCursor, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
+import { getCopySyslogHistory, getEnrolledSyslogHistory, readEnrolledSyslogRaw, type SyslogReplaySelection, type CopySyslogPage, type CopySyslogCursor, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
 import { getLiveSyslogReplay, type LiveSyslogReplayPage } from '../../api/v2LiveSyslogReplay'
 import { getV2QuickPingHistoryRawEvidence, v2QuickPingHistoryRawDownloadRequest } from '../../api/v2CollectionHistory'
 import { historyPageClipboard } from './nativeHistoryPageClipboard'
@@ -80,6 +80,9 @@ const heartbeatRawPreview = ref<{ text: string; bytes: number }>()
 const heartbeatRawLoading = ref(false)
 const heartbeatRawError = ref(false)
 let heartbeatRawRequest: AbortController | undefined
+const syslogRawResult = ref<{ status: 'failed' } | { status: 'loaded'; text: string; bytes: number }>()
+const syslogRawLoading = ref(false)
+let syslogRawRequest: AbortController | undefined
 const copyNotice = ref('')
 const copying = ref(false)
 const exportNotice = ref('')
@@ -214,6 +217,8 @@ const factEvidence = ref<'independent' | 'copy' | 'enrolled' | 'machine-return'>
 const stoppedCopy = ref(false)
 const enrolledHistory = ref(false)
 const pagedSyslog = computed(() => stoppedCopy.value || enrolledHistory.value)
+const syslogRawAvailable = computed(() => enrolledHistory.value && !stoppedCopy.value
+  && syslogPage.value?.evidence === 'ENROLLED_TASKS_RAW_FACTS_RECONCILED')
 const unassociatedMode = ref(false)
 const syslogProtocol = ref<''|'TCP'|'UDP'>('')
 const syslogKeyword = ref('')
@@ -331,6 +336,8 @@ function clearFacts() {
   heartbeatRawRequest?.abort(); heartbeatRawRequest = undefined
   heartbeatRawSelection.value = undefined; heartbeatRawPreview.value = undefined
   heartbeatRawLoading.value = false; heartbeatRawError.value = false
+  syslogRawRequest?.abort(); syslogRawRequest = undefined
+  syslogRawResult.value = undefined; syslogRawLoading.value = false
   detailScope.value = undefined
   factRequest?.abort(); factRequest = undefined; facts.value = []; heartbeatFact.value = undefined; historicalAddress.value = null; factEvidence.value = 'independent'
   factError.value = ''; factLoading.value = false
@@ -823,6 +830,31 @@ function formatNs(value: string) {
   return `${format(new Date(Number(milliseconds)).toISOString())}${String(ns % 1_000_000n).padStart(6, '0')}`
 }
 function syslogRowKey(row: MappedSyslogFact) { return syslogObservationKey(row) }
+function canReadSyslogRaw(row: MappedSyslogFact) {
+  return syslogRawAvailable.value && !!row.origin && !!row.raw_evidence
+}
+async function readSyslogRaw(row: MappedSyslogFact) {
+  const requested = queryScope.value, after = cursors.value[pageNumber.value]
+  if (requested?.kind !== 'SYSLOG' || loading.value || syslogRawRequest || !canReadSyslogRaw(row)
+    || !visibleSyslogItems.value.includes(row) || (after && !('received_ns' in after))) return
+
+  focusObservation(syslogRowKey(row))
+  const controller = syslogRawRequest = new AbortController()
+  const stillCurrent = () => syslogRawRequest === controller && current(requested, controller)
+  syslogRawLoading.value = true
+  syslogRawResult.value = undefined
+  try {
+    const bytes = await readEnrolledSyslogRaw(requested, row, { after, limit: 32, signal: controller.signal })
+    if (stillCurrent()) syslogRawResult.value = { status: 'loaded', text: new TextDecoder().decode(bytes), bytes: bytes.length }
+  } catch {
+    if (stillCurrent()) syslogRawResult.value = { status: 'failed' }
+  } finally {
+    if (syslogRawRequest === controller) {
+      syslogRawRequest = undefined
+      syslogRawLoading.value = false
+    }
+  }
+}
 const syslogSourcePortLabel = t('ground.history.syslog_source_port', '实际来源端口')
 const syslogReportedTimeLabel = t('ground.history.syslog_reported_time', '设备自报时间原文')
 const syslogColumns: NcTableColumn<MappedSyslogFact>[] = [
@@ -837,10 +869,10 @@ const syslogColumns: NcTableColumn<MappedSyslogFact>[] = [
   { key: 'message', label: '消息', valueType: 'description', showOverflowTooltip: true, displayValue: row => row.message ?? '未解析消息' },
   { key:'radio_event',label:'原始报文无线事件' },
 ]
-const pageSyslogColumns: NcTableColumn<MappedSyslogFact>[] = [
+const pageSyslogColumns = computed<NcTableColumn<MappedSyslogFact>[]>(() => [
   ...syslogColumns,
-  { key:'actions',label:'操作',valueType:'actions',cellKind:'actions',actionLabels:['定位时间'] },
-]
+  { key:'actions',label:'操作',valueType:'actions',cellKind:'actions',actionLabels:syslogRawAvailable.value ? ['定位时间', '读取原始报文'] : ['定位时间'] },
+])
 const nearbyLogColumns: NcTableColumn<MappedSyslogFact>[] = [
   ...syslogColumns,
   { key: 'relative', label: '相对所选采样接收时刻', displayValue: row => nearbyLogAnchor.value ? nearbySyslogDelta(nearbyLogAnchor.value, row.received_ns) : '未知' },
@@ -1090,7 +1122,19 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <p v-if="'filter' in syslogPage && syslogPage.filter" class="playback-boundary" data-testid="syslog-history-active-filter">当前结果全部页使用协议 {{ syslogPage.filter.transport || '不限' }}，日志关键词 {{ syslogPage.filter.keyword || '不限' }}。</p>
       <p v-if="syslogPage.evidence === 'ENROLLED_TASKS_RAW_FACTS_RECONCILED'" class="playback-boundary">已核对原始日志、回执、停止证明、任务及已提交映射事实。回传记录核对原始源站封段及本机映射，不是本机原生采集。仅查询选定设备、地址和接收时间，不包含未知映射；无线事件仅来自原始报文核证，不推断链路状态或因果。</p>
       <p v-else-if="!pagedSyslog" class="playback-boundary">仅读取当前独立批准的一个已关段 Syslog 段（最多 64 条），并按保存的设备/地址身份、接收时间筛选；不代表整站历史，无匹配不代表没有其他事件。</p>
-      <NcDataTable table-id="ground-native-syslog" route-key="rail.ground-history-playback" :data="visibleSyslogItems" :columns="pageSyslogColumns" :row-key="syslogRowKey" max-height="360" empty-text="当前条件没有匹配的已提交事实" auto-height><template #cell-radio_event="{row}"><V2SyslogRadioEventCell :event="row.radio_event" /></template><template #cell-actions="{row}"><el-button link type="primary" @click.stop="focusObservation(syslogRowKey(row))">定位时间</el-button></template></NcDataTable>
+      <NcDataTable table-id="ground-native-syslog" route-key="rail.ground-history-playback" :data="visibleSyslogItems" :columns="pageSyslogColumns" :row-key="syslogRowKey" max-height="360" empty-text="当前条件没有匹配的已提交事实" auto-height>
+        <template #cell-radio_event="{row}"><V2SyslogRadioEventCell :event="row.radio_event" /></template>
+        <template #cell-actions="{row}">
+          <el-button link type="primary" @click.stop="focusObservation(syslogRowKey(row))">定位时间</el-button>
+          <el-button v-if="canReadSyslogRaw(row)" link type="primary" :disabled="syslogRawLoading" :loading="syslogRawLoading"
+            data-testid="syslog-history-raw-read" @click.stop="readSyslogRaw(row)">读取原始报文</el-button>
+        </template>
+      </NcDataTable>
+      <p v-if="syslogRawResult?.status === 'failed'" role="alert">所选 Syslog 原始报文核验失败，可重试。</p>
+      <template v-else-if="syslogRawResult?.status === 'loaded'">
+        <p>已核证 {{ syslogRawResult.bytes }} 字节 · UTF-8 预览</p>
+        <pre class="history-raw-preview" data-testid="syslog-history-raw-preview">{{ syslogRawResult.text }}</pre>
+      </template>
       <div class="timeline-controls"><el-button :disabled="loading || copying || !syslogPage.items.length" @click="copyCurrentPage">{{ focusedObservationKey ? '复制当前可见记录' : '复制当前页' }}</el-button><el-button :disabled="loading || pageNumber === 0" @click="readPage(pageNumber - 1, cursors[pageNumber - 1])">上一页</el-button><span>第 {{ pageNumber + 1 }} 页</span><el-button :disabled="loading || !syslogPage.has_more || syslogPage.next_cursor === null" @click="readPage(pageNumber + 1, syslogPage.next_cursor ?? undefined)">下一页</el-button></div>
     </section>
     <section v-if="page || (syslogPage && pagedSyslog) || rangeReview" class="track" aria-label="所选范围核对">

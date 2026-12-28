@@ -6,10 +6,12 @@ import GroundNativeHistoryPlayback from './GroundNativeHistoryPlayback.vue'
 import GroundNativeCombinedHistory from './GroundNativeCombinedHistory.vue'
 import GroundNativeMrHistory from './GroundNativeMrHistory.vue'
 import HistoryV2TimeNavigator from '../charts/HistoryV2TimeNavigator.vue'
+import type { MappedSyslogFact } from '../../api/v2CopySyslogHistory'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 
 const binding = { siteId: '19', launchId: 'a'.repeat(32) }
 const readQuickPingRaw = vi.hoisted(() => vi.fn())
+const readSyslogRaw = vi.hoisted(() => vi.fn())
 vi.mock('../../api/v2CollectionHistory', async original => ({
   ...await original<typeof import('../../api/v2CollectionHistory')>(), getV2QuickPingHistoryRawEvidence: readQuickPingRaw,
 }))
@@ -27,7 +29,7 @@ vi.mock('./QuickPingChart.vue', async () => {
   return { default: defineComponent({ name: 'QuickPingChart', props: { rows: Array, discreteSamples: Boolean, active: Boolean, intervalMs: Number, start: String, end: String },
     setup() { return () => h('div', { 'data-testid': 'actual-probe-chart' }) } }) }
 })
-vi.mock('../../api/v2CopySyslogHistory', async original => ({ ...await original<typeof import('../../api/v2CopySyslogHistory')>(), getCopySyslogHistory: mocks.syslog, getEnrolledSyslogHistory: mocks.enrolledSyslog, getCopyUnassociatedSyslogHistory: mocks.unassociated, getEnrolledUnassociatedSyslogHistory: mocks.enrolledUnassociated }))
+vi.mock('../../api/v2CopySyslogHistory', async original => ({ ...await original<typeof import('../../api/v2CopySyslogHistory')>(), getCopySyslogHistory: mocks.syslog, getEnrolledSyslogHistory: mocks.enrolledSyslog, getCopyUnassociatedSyslogHistory: mocks.unassociated, getEnrolledUnassociatedSyslogHistory: mocks.enrolledUnassociated, readEnrolledSyslogRaw: readSyslogRaw }))
 vi.mock('../../api/v2LiveSyslogReplay', () => ({ getLiveSyslogReplay: mocks.liveSyslog }))
 vi.mock('../../platform/runtime', () => ({ downloadBackendResource: mocks.download, getRuntimeConfig: mocks.runtime, onPlatformRuntimeStatusChanged: mocks.status, getPlatformAdapter: () => ({writeClipboardText: mocks.clipboard}) }))
 vi.mock('../table/NcDataTable.vue', async () => {
@@ -1128,6 +1130,108 @@ it('applies enrolled Syslog run and raw-session filters to every page and disabl
   await wrapper.findAll('button').find(item => item.text() === '下一页')!.trigger('click'); await flushPromises()
   expect(mocks.enrolledSyslog).toHaveBeenLastCalledWith(expected, expect.objectContaining({ after:cursor, signal:expect.anything() }))
   wrapper.unmount()
+})
+
+const syslogRawCursor = { received_ns: '1797811200000000000', session_id: '9007199254740993', raw_stream_id: '9', sequence: '1' }
+const syslogRawRow = {
+  ...syslogRawCursor, received_ns: '1797811200123456789', sequence: '2', run_id: '41', segment_id: '21',
+  device_id: '17', address_id: '13', mapping_state: 'MAPPED', source_ip: '10.0.0.3', source_port: 45142,
+  transport: 'TCP', parse_state: 'PARSED', format: 'rfc5424', priority: 13, message: '链路变化',
+  reported_time_text: null, device_time_with_offset: null, origin: 'MACHINE_RETURN',
+  raw_evidence: { size: 12, sha256: 'a'.repeat(64), segment_receipt_sha256: 'b'.repeat(64) },
+} satisfies MappedSyslogFact
+const syslogRawAction = '[data-testid="syslog-history-raw-read"]'
+const syslogRawPreview = '[data-testid="syslog-history-raw-preview"]'
+
+async function selectSyslogHistory(wrapper: ReturnType<typeof open>, syslogOnly: boolean) {
+  await flushPromises()
+  const choose = (label: string, value: string) => wrapper.findAllComponents({ name: 'ElSelect' })
+    .find(item => item.attributes('aria-label') === label)!.vm.$emit('update:modelValue', value)
+  if (!syslogOnly) choose('采集来源', 'SYSLOG')
+  choose('设备', '17'); await flushPromises()
+  choose('管理地址', '13')
+  wrapper.findComponent({ name: 'ElDatePicker' }).vm.$emit('update:modelValue',
+    [new Date('2026-12-21T00:00:00Z'), new Date('2026-12-22T00:00:00Z')])
+  await flushPromises()
+  return {
+    choose,
+    enter: (label: string, value: string) => wrapper.findAllComponents({ name: 'ElInput' })
+      .find(item => item.attributes('aria-label') === label)!.vm.$emit('update:modelValue', value),
+    click: async (label: string) => {
+      await wrapper.findAll('button').find(item => item.text() === label)!.trigger('click')
+      await flushPromises()
+    },
+  }
+}
+
+it.each([
+  { syslogOnly: false, change: 'page' },
+  { syslogOnly: true, change: 'filter' },
+])('reads exact Syslog Raw from page two and discards a late preview after a $change change', async ({ syslogOnly, change }) => {
+  mocks.ready.mockResolvedValue({ ...wire, status: 'ready', profile: 'persistent-readonly', model: 'netconsole-v2-integer', schema_version: 1, enrolled_history_read: true })
+  const first = { evidence: 'ENROLLED_TASKS_RAW_FACTS_RECONCILED', items: [], has_more: true, next_cursor: syslogRawCursor }
+  const fact = syslogOnly ? syslogRawRow : { ...syslogRawRow, origin: 'NATIVE_CAPTURE' }
+  const second = { ...first, items: [fact], has_more: false, next_cursor: null }
+  mocks.enrolledSyslog.mockResolvedValueOnce(first).mockResolvedValueOnce(second).mockResolvedValue(first)
+  const wrapper = open(syslogOnly)
+  try {
+    const { choose, enter, click } = await selectSyslogHistory(wrapper, syslogOnly)
+    enter('Syslog 运行 ID', '41')
+    enter('Syslog 原始会话 ID', syslogRawRow.session_id)
+    const filters = syslogOnly ? { transport: 'TCP', keyword: '链路' } : {}
+    if (syslogOnly) {
+      choose('Syslog 接收协议', 'TCP')
+      enter('Syslog 日志关键词', '链路')
+    }
+    await flushPromises()
+    await click('查询回放')
+    await click('下一页')
+    const read = async () => { await wrapper.get(syslogRawAction).trigger('click'); await flushPromises() }
+    readSyslogRaw.mockRejectedValueOnce(new Error('receipt mismatch'))
+    await read()
+    const expected = { ...binding, kind: 'SYSLOG', deviceId: '17', addressId: '13', from: '2026-12-21T00:00:00.000Z',
+      before: '2026-12-22T00:00:00.000Z', runId: '41', sessionId: syslogRawRow.session_id, ...filters }
+    expect(readSyslogRaw).toHaveBeenLastCalledWith(expected, fact, { after: syslogRawCursor, limit: 32, signal: expect.any(AbortSignal) })
+    expect(wrapper.get('[role="alert"]').text()).toContain('所选 Syslog 原始报文核验失败，可重试。')
+    expect(wrapper.find(syslogRawPreview).exists()).toBe(false)
+
+    readSyslogRaw.mockResolvedValueOnce(new TextEncoder().encode(syslogRawRow.message))
+    await read()
+    expect(wrapper.get(syslogRawPreview).text()).toBe(syslogRawRow.message)
+    expect(wrapper.text()).toContain('已核证 12 字节')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+
+    let finish!: (bytes: Uint8Array) => void
+    readSyslogRaw.mockReturnValueOnce(new Promise<Uint8Array>(resolve => { finish = resolve }))
+    await read()
+    const signal = readSyslogRaw.mock.lastCall![2].signal as AbortSignal
+    if (change === 'page') await click('上一页')
+    else { enter('Syslog 日志关键词', 'new'); await flushPromises() }
+    expect(signal.aborted).toBe(true)
+    finish(new TextEncoder().encode('stale Syslog'))
+    await flushPromises()
+    expect(wrapper.find(syslogRawPreview).exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('stale Syslog')
+  } finally { wrapper.unmount() }
+})
+
+it.each(['ENROLLED_TASKS_RAW_FACTS_RECONCILED', 'MANIFEST_BOUND_COMMITTED_FACTS', 'INDEPENDENTLY_VERIFIED_CLOSED_SEGMENT'])('only offers Syslog Raw for proved source rows in %s', async evidence => {
+  const enrolled = evidence === 'ENROLLED_TASKS_RAW_FACTS_RECONCILED'
+  const stopped = evidence === 'MANIFEST_BOUND_COMMITTED_FACTS'
+  mocks.ready.mockResolvedValue({ ...wire, status: 'ready', profile: 'persistent-readonly', model: 'netconsole-v2-integer', schema_version: 1,
+    enrolled_history_read: enrolled, stopped_copy_readonly: stopped })
+  const items = enrolled ? [{ ...syslogRawRow, raw_evidence: undefined }, { ...syslogRawRow, sequence: '3', origin: undefined }] : [syslogRawRow]
+  const reader = enrolled ? mocks.enrolledSyslog : stopped ? mocks.syslog : mocks.liveSyslog
+  reader.mockResolvedValue({ items, has_more: false, next_cursor: null, evidence })
+  const wrapper = open()
+  try {
+    const { click } = await selectSyslogHistory(wrapper, false)
+    await click('查询回放')
+    expect(reader).toHaveBeenCalledOnce()
+    expect(wrapper.findAll('button').filter(button => button.text() === '定位时间')).toHaveLength(items.length)
+    expect(wrapper.find(syslogRawAction).exists()).toBe(false)
+    expect(readSyslogRaw).not.toHaveBeenCalled()
+  } finally { wrapper.unmount() }
 })
 
 it.each(['QUICK_PING', 'HEARTBEAT'] as const)('does not reuse a %s collection ID across the combined history sources', async (kind) => {
