@@ -72,6 +72,7 @@ describe('AC FIT-AP history event API', () => {
       { device_time: '12-28 15:00:00' }, { device_time: '12-29 15:00:02' },
       { previous_observed_at_ns: update.observed_at_ns }, { previous_session_id: undefined },
       { raw_receipt_sha256: 'missing' }, { address_id: 4 },
+      { ap_mac: '01005e000001' }, { ap_mac: 'ffffffffffff' }, { ap_mac: '000000000000' },
     ]) {
       mocks.apiRequest.mockResolvedValueOnce({ ...page, capwap_establishment_updates: [{ ...update, ...invalid }] })
       await expect(getAcFitApHistoryEventPage(target, options)).rejects.toThrow('最近接入时刻证据无效')

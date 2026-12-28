@@ -128,6 +128,7 @@ function validCapwapUpdate(
     && (update.role === 'PRIMARY' || update.role === 'BACKUP') && typeof update.address === 'string'
     && update.address.length > 0 && update.address.length <= 253 && !update.address.includes('%')
     && typeof update.ap_mac === 'string' && /^[a-f0-9]{12}$/.test(update.ap_mac) && update.ap_mac !== '000000000000'
+    && (Number.parseInt(update.ap_mac.slice(0, 2), 16) & 1) === 0
     && typeof update.ap_name === 'string' && update.ap_name.length > 0
     && typeof update.previous_observed_at_ns === 'string' && observationNs.test(update.previous_observed_at_ns)
     && typeof update.observed_at_ns === 'string' && observationNs.test(update.observed_at_ns)
