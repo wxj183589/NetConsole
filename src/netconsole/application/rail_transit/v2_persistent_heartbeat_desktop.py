@@ -130,6 +130,10 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
                     # exact same-run snapshot; all native Raw preflights have
                     # succeeded and the independently claimed run is still unused.
                     read_native_heartbeat_facts(site, tuple((slot.scope()[:2], None) for slot in self.approval.slots))
+                    # Keep the independent file claim outside the Tasks transaction.
+                    # A later Tasks failure leaves this run consumed and the worker unstarted.
+                    if self.approval.claim_operator_run is not None:
+                        self.approval.claim_operator_run()
                     admissions = admit_running_native_heartbeat_window(
                         site, slot_count=len(self.approval.slots),
                         source_id=first.source_id, generation_id=first.generation_id,
@@ -141,13 +145,6 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
                          "fact_count": None}
                         for admission in admissions
                     ]
-                    if self.approval.claim_operator_run is not None:
-                        try:
-                            self.approval.claim_operator_run()
-                        except BaseException:
-                            for admission in admissions:
-                                finish_collection_task(site, admission, outcome="FAILED", error_code="HEARTBEAT_RUN_CLAIM_FAILED")
-                            raise
                 self._collection_admissions = admissions
                 self._scope = (site, root, folder, history)
                 self._owned = opening.pop_all()
