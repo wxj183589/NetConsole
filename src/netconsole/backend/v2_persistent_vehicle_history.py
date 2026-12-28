@@ -384,8 +384,8 @@ def install_persistent_vehicle_history_route(
         try:
             selected_vehicle, selected_assignment = _id(vehicle_id), _id(assignment_id)
             start, before = history_utc_millis(received_from), history_utc_millis(received_before)
-            if (start, before) != (received_from, received_before):
-                raise ValueError("canonical UTC range required")
+            if (start, before) != (received_from, received_before) or start >= before:
+                raise ValueError("canonical half-open UTC range required")
             cursor = None
             if kind in {"MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"}:
                 if any(value is not None for value in (after_received_utc, after_collection_id, after_sequence)):
@@ -394,7 +394,10 @@ def install_persistent_vehicle_history_route(
                 if any(value is not None for value in values):
                     if any(value is None for value in values) or re.fullmatch(r"[1-9][0-9]{0,19}", after_received_ns) is None:
                         raise ValueError("complete MR History cursor required")
-                    cursor = (int(after_received_ns), _id(after_task_id))
+                    cursor_ns = require_id(int(after_received_ns))
+                    if not history_epoch_millis(start) * 1_000_000 <= cursor_ns < history_epoch_millis(before) * 1_000_000:
+                        raise ValueError("MR History cursor is outside the requested interval")
+                    cursor = (cursor_ns, _id(after_task_id))
             else:
                 if after_received_ns is not None or after_task_id is not None:
                     raise ValueError("non-MR History cursor fields are invalid")
