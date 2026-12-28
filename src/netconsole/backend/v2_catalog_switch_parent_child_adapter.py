@@ -127,17 +127,18 @@ class CatalogSwitchParentChildAdapter:
         with self._lock:
             if self._prepared.get((admission.task_id, admission.session_id)) is not prepared:
                 raise PermissionError("prepared switch child identity changed")
+        rejection = "SAVED_SWITCH_SSH_CREDENTIAL_UNAVAILABLE"
         try:
             self._provide_saved_credentials(prepared, admission.role)
+            rejection = "SWITCH_COLLECTION_REJECTED_BEFORE_CLAIM"
+            self._service.run(prepared.operation, prepared.device_id, prepared.address_id, prepared.request_id)
         except (OSError, RuntimeError, ValueError, DatabaseError) as error:
             try:
-                settled = prepared.owner.reject_unstarted_credentials()
+                settled = prepared.owner.reject_unstarted(error_code=rejection)
             except (OSError, RuntimeError, ValueError, DatabaseError) as settle_error:
                 raise error from settle_error
             if not settled:
                 raise
-        else:
-            self._service.run(prepared.operation, prepared.device_id, prepared.address_id, prepared.request_id)
         evidence = self.read_parent_child(admission.task_id, admission.session_id)
         if not isinstance(evidence, ParentChildEvidence):
             raise PermissionError("native switch child did not produce terminal History evidence")

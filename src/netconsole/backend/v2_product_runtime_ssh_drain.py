@@ -176,8 +176,8 @@ class RuntimeFiniteSshDrainOwner:
         finally:
             self._lock.release()
 
-    def reject_unstarted_credentials(self):
-        """Settle an unused switch owner after its saved SSH credential preflight failed."""
+    def reject_unstarted(self, *, error_code):
+        """Settle the original unused owner when preparation or native validation rejects it."""
         if not self._lock.acquire(blocking=False):
             return False
         try:
@@ -185,7 +185,7 @@ class RuntimeFiniteSshDrainOwner:
                 return False
             if not self._stop.is_set():
                 # Keep this reason in the original owner if the index needs a retry.
-                self._unstarted_error_code = "SAVED_SWITCH_SSH_CREDENTIAL_UNAVAILABLE"
+                self._unstarted_error_code = error_code
             super().request_shutdown()
             self._settle_unstarted_locked()
             return self._cancelled_unstarted
