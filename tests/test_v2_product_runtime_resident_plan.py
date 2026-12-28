@@ -278,6 +278,7 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
     import json
     import sqlite3
     from contextlib import ExitStack, closing, contextmanager
+    from threading import Event
 
     from fastapi.testclient import TestClient
     from test_v2_persistent_collector_lease import _RAW_TIME
@@ -436,10 +437,27 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
         })
         assert saved.status_code == 200, saved.text
         assert first_client.post(base + "runtime/local-source", params=base_scope, headers=headers, json=chosen).status_code == 200
-        started = first_client.post(base + "unattended/start", params=base_scope, headers=headers, json=start_payload)
+        first_round_waiting = Event()
+        start_cycle = catalog.UnattendedCycleOwner.start
+
+        def observe_first_round(owner, *args, check_wait=None, **kwargs):
+            def signal_waiting():
+                fault = check_wait() if check_wait is not None else None
+                first_round_waiting.set()
+                return fault
+
+            return start_cycle(owner, *args, check_wait=signal_waiting, **kwargs)
+
+        with monkeypatch.context() as observe:
+            observe.setattr(catalog.UnattendedCycleOwner, "start", observe_first_round)
+            started = first_client.post(base + "unattended/start", params=base_scope, headers=headers, json=start_payload)
         assert started.status_code == 202, started.text
-        _wait(lambda: first_client.get(base + "unattended/status", params=base_scope, headers=headers).json()["cycle"]["state"] in {"WAITING", "FAILED"})
-        first_cycle = first_client.get(base + "unattended/status", params=base_scope, headers=headers).json()["cycle"]
+        # Read the HTTP status once the continuation enters its real inter-round wait.
+        first_round_waiting.wait(3)
+        first_status = first_client.get(base + "unattended/status", params=base_scope, headers=headers)
+        assert first_status.status_code == 200, first_status.text
+        first_cycle = first_status.json()["cycle"]
+        assert first_round_waiting.is_set() and first_cycle["state"] == "WAITING", first_cycle
         assert first_cycle["fault"] is None, first_cycle
         assert first_cycle["rounds_started"] == first_cycle["rounds_completed"] == 1, first_cycle
         assert first_client.post(base + "unattended/start", params=base_scope, headers=headers, json=start_payload).status_code == 409

@@ -51,6 +51,22 @@ def _port():
     raise OSError("unable to reserve a dual-protocol loopback test port")
 
 
+def _use_synthetic_resident_plan_files(monkeypatch):
+    pin_raw_object = resident_plan._pin_raw_object
+
+    def pin_event(protected, path, held, **kwargs):
+        handle, file_id = pin_raw_object(protected, path, held, **kwargs)
+        return handle, "d" * 32 if path.name.startswith("unattended-resident-plan-") else file_id
+
+    def create_event(protected, path, held, forbidden):
+        handle, _ = protected.api.create_empty_raw_slot(path, held)
+        protected.acl.check(handle, protected=False)
+        return handle, "d" * 32
+
+    monkeypatch.setattr(resident_plan, "_pin_raw_object", pin_event)
+    monkeypatch.setattr(resident_plan, "_create_file", create_event)
+
+
 @pytest.mark.parametrize("exact_stop", [False, True], ids=["terminal-stop", "exact-stop"])
 def test_saved_syslog_only_plan_resumes_after_product_catalog_restart(monkeypatch, tmp_path, enrolled, exact_stop):
     from netconsole.backend import v2_product_runtime_resident_plan as resident
@@ -66,19 +82,7 @@ def test_saved_syslog_only_plan_resumes_after_product_catalog_restart(monkeypatc
         monkeypatch.setattr(module, "_protected_profile", protected)
     monkeypatch.setattr(segment, "_publish_approved_empty_pair", lambda *args, **kwargs:
                         pair._publish_approved_empty_pair(*args, **kwargs, write_and_flush=lambda path, data: path.write_bytes(data)))
-    pin_raw_object = resident._pin_raw_object
-
-    def pin_event(protected, path, held, **kwargs):
-        handle, file_id = pin_raw_object(protected, path, held, **kwargs)
-        return handle, "d" * 32 if path.name.startswith("unattended-resident-plan-") else file_id
-
-    def create_event(protected, path, held, forbidden):
-        handle, _ = protected.api.create_empty_raw_slot(path, held)
-        protected.acl.check(handle, protected=False)
-        return handle, "d" * 32
-
-    monkeypatch.setattr(resident, "_pin_raw_object", pin_event)
-    monkeypatch.setattr(resident, "_create_file", create_event)
+    _use_synthetic_resident_plan_files(monkeypatch)
     scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
     headers = {"x-netconsole-session": "a" * 32}
     base = "/api/v2/integer/"
@@ -642,6 +646,230 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
         raw_path.write_bytes(original)
         corrupt_runtime_syslog_test_raw_binding(leaf)
         assert client.get(endpoint,params=params,headers=headers).status_code == 403
+
+
+def test_saved_ground_four_sources_drain_before_exact_stop_revokes_plan(monkeypatch, tmp_path, enrolled):
+    """Real loopback Syslog and SQLite with controlled native device children."""
+    import sqlite3
+    from collections import Counter
+    from contextlib import closing, contextmanager
+    from threading import Event
+
+    from netconsole.application.rail_transit import (
+        v2_persistent_heartbeat_desktop as heartbeat,
+        v2_persistent_mr_mesh_link as mesh,
+        v2_persistent_quick_ping_facts as qp_facts,
+        v2_persistent_quick_ping_native as qp_native,
+        v2_persistent_quick_ping_raw as qp_raw,
+        v2_persistent_quick_ping_raw_provision as qp_provision,
+        v2_persistent_quick_ping_runner as qp_runner,
+    )
+    from netconsole.backend import (
+        electron_integer_quick_ping as qp_desktop,
+        v2_product_mesh_cycle as mesh_cycles,
+        v2_product_mr_mesh_approval as approvals,
+        v2_product_mr_mesh_dispatch as dispatch,
+    )
+    from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
+    from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+    from test_v2_persistent_collector_lease import _RAW_TIME
+    from test_v2_persistent_heartbeat import _STAMP, seed_runtime_heartbeat_catalog
+    from test_v2_persistent_mr_mesh_link import MR_MESH_COMMAND, _RESPONSE
+    from test_v2_persistent_syslog_raw_run import assert_synthetic_syslog_raw_hashes
+
+    def seed(directory):
+        seed_runtime_heartbeat_catalog(directory)
+        with closing(sqlite3.connect(directory / "static.sqlite3")) as db, db:
+            db.execute("UPDATE devices SET kind='mr' WHERE device_id=33")
+
+    monkeypatch.setattr("test_v2_product_runtime_heartbeat.seed_runtime_heartbeat_catalog", seed)
+    owned, leaf, control, pin, protected = runtime_site_fixture(
+        monkeypatch, tmp_path, enrolled, writable_receipt=True, extra_devices=True,
+    )
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
+    for module in (raw, history, segment, qp_facts, qp_raw, qp_runner, qp_provision, mesh, approvals, dispatch):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
+    for module in (raw, evidence, qp_raw, qp_provision, runtime, resident_plan):
+        monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    monkeypatch.setattr(segment, "_publish_approved_empty_pair", lambda *args, **kwargs: pair._publish_approved_empty_pair(
+        *args, **kwargs, write_and_flush=lambda path, data: path.write_bytes(data)))
+    publish = dispatch._publish_approved_empty_pair
+    monkeypatch.setattr(dispatch, "_publish_approved_empty_pair", lambda root, folder, **kwargs:
+        publish(root, folder, write_and_flush=lambda path, data: path.write_bytes(data), **kwargs))
+    monkeypatch.setattr(evidence, "_protected_profile", protected)
+    for module in (qp_desktop, qp_native, mesh):
+        monkeypatch.setattr(module, "runtime_mode", lambda: qp_desktop.RuntimeMode.DESKTOP)
+
+    _use_synthetic_resident_plan_files(monkeypatch)
+
+    ping_entered, heartbeat_entered, mr_entered = Event(), Event(), Event()
+    release_ping, release_heartbeat, release_mr, hb_stopping = Event(), Event(), Event(), Event()
+    calls = Counter()
+
+    class PingChild:
+        def __init__(self, target):
+            self.target = target
+
+        def records(self):
+            calls["quick_ping"] += 1
+            for sequence in range(3):
+                yield (json.dumps({"resp": {"host": self.target, "seq": sequence, "size": 72, "rtt": 0.1}}) + "\n").encode(), _RAW_TIME, 100
+                if sequence == 0:
+                    ping_entered.set()
+                    assert release_ping.wait(20)
+            summary = {"summary": {"host": self.target, "xmt": 3, "rcv": 3, "loss": 0}}
+            yield (json.dumps(summary) + "\n").encode(), "2026-12-21T00:01:01.123+08:00", 100
+
+        def request_stop(self):
+            release_ping.set()
+
+        def finish(self):
+            return 0
+
+    class HeartbeatChild:
+        def poll(self):
+            return 0 if release_heartbeat.is_set() else None
+
+    def fping(**kwargs):
+        calls["heartbeat"] += 1
+        kwargs["process_observer"](HeartbeatChild())
+        payload = {"resp": {"host": kwargs["target"], "seq": 1, "rtt": 4.25}}
+        kwargs["persist_timed_output"](json.dumps(payload).encode(), _STAMP, kwargs["timeout_ms"])
+        heartbeat_entered.set()
+        assert kwargs["stop_event"].wait(20)
+        hb_stopping.set()
+        assert release_heartbeat.wait(20)
+        return iter(())
+
+    class Credentials:
+        def __init__(self, runtime):
+            assert runtime is owned
+
+        def status(self, device, address):
+            target = owned.preview_target(device, address)
+            return {"configured": True, "unreadable": False, "role": target.role,
+                    "address": target.address, "scope_key": str(address)}
+
+        def resolve(self, device, address, expected_scope):
+            assert expected_scope == self.status(device, address)["scope_key"]
+            return SimpleNamespace(port=22, username="fixture", password="fixture")
+
+    @contextmanager
+    def open_session(slot, *, credential_provider, budget, sample, stop):
+        assert credential_provider(slot).slot == slot
+
+        def send_command(command, **_kwargs):
+            assert command == MR_MESH_COMMAND
+            calls["mr_mesh_link"] += 1
+            mr_entered.set()
+            assert release_mr.wait(20)
+            return _RESPONSE.decode()
+
+        yield SimpleNamespace(host=slot.address, send_command_timing=send_command)
+
+    monkeypatch.setattr(qp_native, "_spawn_desktop", lambda target, *_args: PingChild(target))
+    monkeypatch.setattr(heartbeat, "run_fping_v5_json", fping)
+    monkeypatch.setattr(mesh_cycles, "ProductSshCredentialStore", Credentials)
+    monkeypatch.setattr(approvals, "open_native_mr_mesh_ssh_session", open_session)
+
+    start_mesh = mesh_cycles.ProductMeshCycleGroup.start
+
+    def start_mesh_before_probes(group, *args, **kwargs):
+        start_mesh(group, *args, **kwargs)
+        # Both held probe children could take the finite slots before MR starts.
+        assert mr_entered.wait(8), group.snapshot()
+
+    monkeypatch.setattr(mesh_cycles.ProductMeshCycleGroup, "start", start_mesh_before_probes)
+    budget = ResourceBudget()
+    owner = ProductRuntimeMeshCoordinator(owned, "MR_MESH_LINK", budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
+
+    query = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
+    headers = {"x-netconsole-session": "a" * 32}
+    base = "/api/v2/integer/"
+    ground = base + "unattended/"
+    qp_target = {"device_id": "11", "address_id": "22"}
+    plan = {"quick_ping_targets": [qp_target], "heartbeat_targets": [{"device_id": "44", "address_id": "24"}],
+            "mr_mesh_targets": [{"device_id": "33", "address_id": "23"}], "syslog": True, "period_seconds": 3600}
+    config = SyslogListenerConfig("127.0.0.1", _port(), True, True)
+    payload = b"<34>Dec 22 12:00:00 host four-source-ground"
+    with catalog.open_v2_persistent_catalog(
+        owned.enrollment, session_token="a" * 32, launch_id=owned.launch_id,
+        runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
+        runtime_finite_owners={"MR_MESH_LINK": owner},
+    ) as app, TestClient(app) as client:
+        def get(path):
+            response = client.get(path, params=query, headers=headers)
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        def post(path, **kwargs):
+            return client.post(path, params=query, headers=headers, **kwargs)
+
+        def put(path, body):
+            return client.put(path, params=query, headers=headers, json=body)
+
+        saved_cfg = get(base + "syslog/config")["saved_listener"]
+        updated = put(base + "syslog/config", {**config.as_settings(), "expected_revision": saved_cfg["revision"]})
+        assert updated.status_code == 200, updated.text
+        revision = updated.json()["saved_listener"]["revision"]
+        save = {"plan": plan, "expected_revision": None, "syslog_revision": revision}
+        saved = put(ground + "plan", save)
+        assert saved.status_code == 200, saved.text
+        assert get(ground + "status")["cycle"]["state"] == "IDLE" and not calls
+        assert post(base + "runtime/local-source", json=qp_target).status_code == 200
+        request = {**plan, "syslog_revision": revision}
+        try:
+            started = post(ground + "start", json=request)
+            assert started.status_code == 202, started.text
+            assert {row["owner"] for row in started.json()["start_results"]} == {"quick_ping", "heartbeat", "mr_mesh_link", "syslog"}
+            generation = started.json()["cycle"]["generation"]
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                udp.sendto(payload, ("127.0.0.1", config.port))
+            _wait(lambda: get(base + "syslog/status")["traffic"]["UDP"]["raw_confirmed_records"] == 1)
+            # The product deliberately allows two simultaneous finite workers.
+            # Let MR persist its first poll and wait for its next period, then
+            # both probes can overlap while MR and Syslog are still active.
+            release_mr.set()
+            assert ping_entered.wait(8) and heartbeat_entered.wait(8), json.dumps(get(ground + "status"))
+            _wait(lambda: get(ground + "status")["mr_mesh_cycle"]["rounds_completed"] == 1)
+            assert owned.read_resident_plan_intent().action == "ACTIVE"
+            running = get(ground + "status")
+            assert running["cycle"]["syslog_ownership"] == "OWNED"
+            assert running["cycle"]["active"] and running["cycle"]["rounds_started"] == 1
+            assert running["mr_mesh_cycle"]["active"]
+            assert set(running["aggregate_reserved_owners"]) == {"quick_ping", "heartbeat", "mr_mesh_link"}
+
+            def stop():
+                return post(ground + "cycle/stop", json={"generation": generation})
+
+            assert post(ground + "cycle/stop", json={"generation": generation + 1}).status_code == 409
+            assert owned.read_resident_plan_intent().action == "ACTIVE"
+            with monkeypatch.context() as delayed:
+                delayed.setattr(ProductRuntimeSyslog, "stop", lambda self: False)
+                pending = stop()
+                assert pending.status_code == 202, pending.text
+                assert hb_stopping.wait(8)
+                assert owned.read_resident_plan_intent().action == "STOP_REQUESTED"
+                assert not list(control.glob("syslog-runtime-*-closed.proof"))
+                assert post(ground + "start", json=request).status_code == 409
+        finally:
+            release_ping.set()
+            release_heartbeat.set()
+            release_mr.set()
+        _wait(lambda: stop().status_code == 200)
+        stopped = get(ground + "status")
+        assert stopped["state"] == "OPEN", stopped
+        assert stopped["cycle"]["state"] == "STOPPED" and not stopped["cycle"]["active"]
+        assert stopped["ground_syslog_run"]["state"] == "ARCHIVED"
+        assert owner.cycle.shutdown_drained and owned.collector_guard_drained
+        assert owned.read_resident_plan_intent() is None
+        events = [json.loads(path.read_bytes()) for path in sorted(control.glob("unattended-resident-plan-*.json"))]
+        assert [event["action"] for event in events] == ["START_PENDING", "ACTIVE", "STOP_REQUESTED", "REVOKED"]
+        assert calls == {"quick_ping": 1, "heartbeat": 1, "mr_mesh_link": 1}
+        assert len(list(control.glob("syslog-runtime-*-closed.proof"))) == 1
+        assert_synthetic_syslog_raw_hashes(leaf, (payload,), expected_runs=1)
+        with closing(sqlite3.connect(leaf / "history.sqlite3")) as db:
+            assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (1,)
 
 
 @pytest.mark.parametrize("additive", [False, True])
