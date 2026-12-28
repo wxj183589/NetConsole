@@ -1,5 +1,5 @@
 import { apiRequest } from './client'
-import { validIntegerId, type IntegerWireId } from './v2IntegerCatalog'
+import { integerQuickPingIdText, validIntegerId, type IntegerWireId } from './v2IntegerCatalog'
 
 export type NativeVehicleHistoryKind = 'QUICK_PING' | 'HEARTBEAT' | 'MR_MESH_LINK' | 'MR_MESH_SWITCH_HISTORY' | 'MR_CHANNEL_BUSY'
 export type NativeVehicleHistoryCursor =
@@ -75,7 +75,9 @@ function isSequence(kind: NativeVehicleHistoryKind, value: unknown): value is In
   return kind === 'QUICK_PING' ? value === 0 || isId(value) : isId(value)
 }
 
-function matchesAssignment(location: NativeVehicleHistoryItem['vehicle_location'], query: NativeVehicleHistoryQuery): boolean {
+function matchesAssignment(
+  location: NativeVehicleHistoryItem['vehicle_location'], query: { vehicleId: string; assignmentId: string },
+): boolean {
   const { status, vehicle_id, fleet_code, assignment_ids } = location
   if (status === 'MATCHED') {
     return String(vehicle_id) === query.vehicleId
@@ -83,6 +85,119 @@ function matchesAssignment(location: NativeVehicleHistoryItem['vehicle_location'
   }
   return vehicle_id === null && fleet_code === null
     && (status === 'AMBIGUOUS' ? assignment_ids.length > 0 : assignment_ids.length === 0)
+}
+
+export interface VehicleOnlineMrRoundCursor {
+  admitted_ns: string
+  task_id: IntegerWireId
+}
+
+export interface VehicleOnlineMrRound extends VehicleOnlineMrRoundCursor {
+  online_session_id: IntegerWireId
+  session_id: IntegerWireId
+  session_state: 'RUNNING' | 'STOPPED' | 'PARTIAL' | 'FAILED' | 'DRAIN_UNCONFIRMED' | 'ROUND_LIMIT' | 'INTERRUPTED'
+  round_number: number
+  task_state: string
+  outcome: 'OBSERVED' | 'RAW_ONLY' | 'FAILED' | 'CANCELLED' | null
+  raw_receipt_sha256: string | null
+  vehicle_location: NativeVehicleHistoryItem['vehicle_location']
+}
+
+export interface VehicleOnlineMrRoundQuery {
+  siteId: string
+  launchId: string
+  vehicleId: string
+  assignmentId: string
+  deviceId: string
+  addressId: string
+  role: 'PRIMARY' | 'BACKUP'
+  admittedFrom: string
+  admittedBefore: string
+  cursor?: VehicleOnlineMrRoundCursor
+  limit: number
+}
+
+export interface VehicleOnlineMrRoundPage {
+  site_id: IntegerWireId
+  launch_id: string
+  vehicle_id: IntegerWireId
+  assignment_id: IntegerWireId
+  device_id: IntegerWireId
+  address_id: IntegerWireId
+  role: 'PRIMARY' | 'BACKUP'
+  admitted_from: string
+  admitted_before: string
+  items: VehicleOnlineMrRound[]
+  next_cursor: VehicleOnlineMrRoundCursor | null
+}
+
+const confirmedRoundStates = { OBSERVED: 'COMPLETED', RAW_ONLY: 'RAW_ONLY', FAILED: 'FAILED', CANCELLED: 'CANCELLED' }
+const roundSessionStates = ['RUNNING', 'STOPPED', 'PARTIAL', 'FAILED', 'DRAIN_UNCONFIRMED', 'ROUND_LIMIT', 'INTERRUPTED']
+const invalidRoundScope = '车辆 Online MR 轮次范围或证据不一致。'
+
+function roundKey(row: VehicleOnlineMrRoundCursor, lower: bigint, upper: bigint): [bigint, bigint] {
+  const task = integerQuickPingIdText(row?.task_id)
+  if (!task || !validIntegerId(row?.admitted_ns)) throw new Error(invalidRoundScope)
+  const stamp = BigInt(row.admitted_ns)
+  if (stamp < lower || stamp >= upper) throw new Error(invalidRoundScope)
+  return [stamp, BigInt(task)]
+}
+
+function validRound(row: VehicleOnlineMrRound, query: VehicleOnlineMrRoundQuery): boolean {
+  const rawAllowed = row?.outcome === 'OBSERVED' || row?.outcome === 'RAW_ONLY'
+  const location = row?.vehicle_location
+  return !!row && !!integerQuickPingIdText(row.online_session_id) && !!integerQuickPingIdText(row.session_id)
+    && roundSessionStates.includes(row.session_state)
+    && Number.isSafeInteger(row.round_number) && row.round_number > 0 && row.round_number <= 100_000
+    && typeof row.task_state === 'string' && /^[A-Z_]{1,32}$/.test(row.task_state)
+    && (row.outcome === null || (Object.hasOwn(confirmedRoundStates, row.outcome)
+      && row.task_state === confirmedRoundStates[row.outcome]))
+    && (rawAllowed ? typeof row.raw_receipt_sha256 === 'string' && /^[a-f0-9]{64}$/.test(row.raw_receipt_sha256)
+      : row.raw_receipt_sha256 === null)
+    && !!location && ['MATCHED', 'AMBIGUOUS', 'UNASSIGNED'].includes(location.status)
+    && Array.isArray(location.assignment_ids) && location.assignment_ids.every(integerQuickPingIdText)
+    && matchesAssignment(location, query)
+}
+
+export async function getVehicleOnlineMrRounds(query: VehicleOnlineMrRoundQuery, signal: AbortSignal): Promise<VehicleOnlineMrRoundPage> {
+  const params = new URLSearchParams({
+    site_id: query.siteId, requested_launch_id: query.launchId, vehicle_id: query.vehicleId,
+    assignment_id: query.assignmentId, admitted_from: query.admittedFrom, admitted_before: query.admittedBefore,
+    limit: String(query.limit),
+  })
+  if (query.cursor) {
+    params.set('after_admitted_ns', query.cursor.admitted_ns)
+    params.set('after_task_id', String(query.cursor.task_id))
+  }
+  const page = await apiRequest<VehicleOnlineMrRoundPage>(
+    '/api/v2/integer/history-index/vehicle-assignment/online-mr-rounds?' + params, { signal, coalesce: false },
+  )
+  signal.throwIfAborted()
+  if (!page || integerQuickPingIdText(page.site_id) !== query.siteId || page.launch_id !== query.launchId
+    || integerQuickPingIdText(page.vehicle_id) !== query.vehicleId || integerQuickPingIdText(page.assignment_id) !== query.assignmentId
+    || integerQuickPingIdText(page.device_id) !== query.deviceId || integerQuickPingIdText(page.address_id) !== query.addressId
+    || page.role !== query.role || page.admitted_from !== query.admittedFrom || page.admitted_before !== query.admittedBefore
+    || !Array.isArray(page.items) || page.items.length > query.limit || page.next_cursor === undefined) {
+    throw new Error(invalidRoundScope)
+  }
+  const lower = BigInt(Date.parse(query.admittedFrom)) * 1_000_000n
+  const upper = BigInt(Date.parse(query.admittedBefore)) * 1_000_000n
+  let previous = query.cursor ? roundKey(query.cursor, lower, upper) : null
+  for (const row of page.items) {
+    if (!validRound(row, query)) throw new Error(invalidRoundScope)
+    const current = roundKey(row, lower, upper)
+    if (previous && (current[0] < previous[0] || (current[0] === previous[0] && current[1] <= previous[1]))) {
+      throw new Error(invalidRoundScope)
+    }
+    previous = current
+  }
+  if (page.next_cursor) {
+    const next = roundKey(page.next_cursor, lower, upper)
+    if (page.items.length !== query.limit || !previous || next[0] !== previous[0] || next[1] !== previous[1]) {
+      throw new Error(invalidRoundScope)
+    }
+  } else if (page.next_cursor !== null) throw new Error(invalidRoundScope)
+  return page
 }
 
 function isItem(value: unknown, kind: NativeVehicleHistoryKind): value is NativeVehicleHistoryItem {

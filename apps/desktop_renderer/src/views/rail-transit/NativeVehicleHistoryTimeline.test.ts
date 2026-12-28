@@ -2,13 +2,15 @@
 import { defineComponent, h, type VNode } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
-import type { NativeVehicleHistoryItem, NativeVehicleHistoryPage, NativeVehicleHistoryQuery } from '../../api/v2NativeVehicleHistory'
+import type {
+  NativeVehicleHistoryItem, NativeVehicleHistoryPage, NativeVehicleHistoryQuery, VehicleOnlineMrRoundQuery,
+} from '../../api/v2NativeVehicleHistory'
 import type { RailBaseData } from '../../api/v2RailBaseData'
 import NativeVehicleHistoryTimeline from './NativeVehicleHistoryTimeline.vue'
 
-const requests = vi.hoisted(() => ({ catalog: vi.fn(), history: vi.fn(), raw: vi.fn(), quickPingRaw: vi.fn(), mrRaw: vi.fn(), download: vi.fn() }))
+const requests = vi.hoisted(() => ({ catalog: vi.fn(), history: vi.fn(), rounds: vi.fn(), raw: vi.fn(), quickPingRaw: vi.fn(), mrRaw: vi.fn(), download: vi.fn() }))
 
-vi.mock('../../api/v2NativeVehicleHistory', () => ({ getNativeVehicleHistory: requests.history }))
+vi.mock('../../api/v2NativeVehicleHistory', () => ({ getNativeVehicleHistory: requests.history, getVehicleOnlineMrRounds: requests.rounds }))
 vi.mock('../../api/v2RailBaseData', () => ({ getRailBaseData: requests.catalog }))
 vi.mock('../../api/v2CollectionHistory', () => ({
   getV2CollectionHistoryRawEvidence: requests.raw,
@@ -142,6 +144,62 @@ function mountTimeline() {
     } },
   })
 }
+
+it('shows failed and interrupted Online MR rounds and opens Raw only for the exact confirmed round', async () => {
+  const receipt = 'a'.repeat(64)
+  requests.rounds.mockImplementation((query: VehicleOnlineMrRoundQuery) => {
+    const firstNs = BigInt(Date.parse(query.admittedFrom)) * 1_000_000n
+    const commonRound = { online_session_id: '21', session_state: 'INTERRUPTED', round_number: 1, task_state: 'FAILED',
+      vehicle_location: { status: 'AMBIGUOUS', assignment_ids: ['82', '83'], vehicle_id: null, fleet_code: null } }
+    const page = {
+      site_id: query.siteId, launch_id: query.launchId, vehicle_id: query.vehicleId, assignment_id: query.assignmentId,
+      device_id: query.deviceId, address_id: query.addressId, role: query.role,
+      admitted_from: query.admittedFrom, admitted_before: query.admittedBefore,
+    }
+    if (query.cursor) return { ...page, next_cursor: null, items: [{
+      ...commonRound, round_number: 3, task_state: 'RAW_ONLY', admitted_ns: (firstNs + 3n).toString(),
+      task_id: '53', session_id: '63', outcome: 'RAW_ONLY', raw_receipt_sha256: receipt,
+    }] }
+    return { ...page, next_cursor: { admitted_ns: (firstNs + 2n).toString(), task_id: '52' }, items: [{
+      ...commonRound, admitted_ns: (firstNs + 1n).toString(), task_id: '51', session_id: '61',
+      outcome: 'FAILED', raw_receipt_sha256: null,
+    }, {
+      ...commonRound, round_number: 2, task_state: 'ADMITTED', admitted_ns: (firstNs + 2n).toString(),
+      task_id: '52', session_id: '62', outcome: null, raw_receipt_sha256: null,
+    }] }
+  })
+  requests.mrRaw.mockResolvedValue(new TextEncoder().encode('selected round'))
+  const wrapper = mountTimeline()
+  try {
+    await flushPromises()
+    await wrapper.get('select[aria-label="History Facts 类型"]').setValue('ONLINE_MR_ROUNDS')
+    await wrapper.get('[data-testid="change-date-range"]').trigger('click')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    const rows = wrapper.getComponent(table).props('data') as { label: string; timestamp: string }[]
+    expect(rows.map(row => row.label)).toEqual([
+      'MR 会话 21 · 第 1 轮 · 失败 · 会话已中断 · 归属冲突',
+      'MR 会话 21 · 第 2 轮 · 终态未确认 · 会话已中断 · 归属冲突',
+    ])
+    expect(rows[0]?.timestamp).toBe('2026-12-22T00:00:00.000000001Z')
+    expect(wrapper.find('[data-testid="native-vehicle-history-read-raw"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('Task 52 · Session 62')
+    expect(requests.history).not.toHaveBeenCalled()
+
+    await wrapper.get('.more button').trigger('click')
+    await flushPromises()
+    const [secondQuery] = requests.rounds.mock.calls[1]!
+    expect(secondQuery).toMatchObject({ assignmentId: '81', deviceId: '21', addressId: '23', role: 'PRIMARY',
+      cursor: { task_id: '52', admitted_ns: '1797897600000000002' } })
+    await wrapper.get('[data-testid="native-vehicle-history-read-raw"]').trigger('click')
+    await flushPromises()
+    expect(requests.mrRaw).toHaveBeenCalledWith({ ...binding, deviceId: '21', addressId: '23', role: 'PRIMARY',
+      operation: 'MR_MESH_LINK', taskId: '53', sessionId: '63', receiptSha256: receipt }, expect.any(AbortSignal))
+    expect(wrapper.get('[role="dialog"]').text()).toContain('selected round')
+  } finally {
+    wrapper.unmount()
+  }
+})
 
 it('expands all verified switch observations with the exact capture context and clears them on page or filter changes', async () => {
   const observations = [
