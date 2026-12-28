@@ -110,6 +110,7 @@ class _BoundedQuickPingOwner:
         self._used = False
         self._stop_requested = False
         self._finished = False
+        self._late_stop: _StoppedQuickPingDispatch | None = None
         self._lock = Lock()
         self._received = 0
 
@@ -144,7 +145,17 @@ class _BoundedQuickPingOwner:
         self._held.close()
         self._held = None
         self._child = None
+        with self._lock:
+            self._finished = True
         return True
+
+    def take_recovered_stop(self) -> "QuickPingStopped | None":
+        with self._lock:
+            evidence = self._late_stop
+            if evidence is None or not self._finished:
+                return None
+            self._late_stop = None
+        return _confirmed_stop("Quick Ping stopped after delayed exit confirmation", evidence.claim, evidence.receipts)
 
     def run(
         self, spawn: Callable[[str, int, float], _FiniteOwnedChild], *, allow_unreachable: bool = False,
@@ -192,6 +203,7 @@ class _BoundedQuickPingOwner:
             self._held = None
             raise
         receipts = []
+        records_drained = False
         stop_error: Exception | None = None
         try:
             with self._lock:
@@ -214,9 +226,13 @@ class _BoundedQuickPingOwner:
                 receipts.append(evidence)
                 with self._lock:
                     self._received = len(receipts)
+            records_drained = True
         finally:
             status = self._child.finish()
             if type(status) is not int:
+                with self._lock:
+                    if records_drained and self._stop_requested and stop_error is None:
+                        self._late_stop = _StoppedQuickPingDispatch(claim, tuple(receipts))
                 error = RuntimeError("Quick Ping child exit unconfirmed; reservation held")
                 if stop_error is not None:
                     raise error from stop_error

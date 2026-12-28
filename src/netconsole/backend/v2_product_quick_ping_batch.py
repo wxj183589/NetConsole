@@ -211,6 +211,10 @@ class ProductQuickPingBatch:
         try:
             if application.release_after_confirmed_exit() is not True:
                 return
+            if pending_cancel is None:
+                pending_cancel = application.take_recovered_stop()
+                if pending_cancel is not None:
+                    self._update(row, _pending_cancel=pending_cancel)
             if pending_cancel is not None:
                 approval = self._runtime.revalidate_quick_ping(application.approval)
                 finish_stopped_quick_ping(approval, pending_cancel, retry=True)
@@ -431,6 +435,7 @@ class ProductQuickPingBatch:
         completion_verified = False
         cancellation_verified = False
         durable_readback = False
+        native_failed = False
         drained = True
         try:
             with self._runtime.hold_site(), hold_profile(self._runtime) as (_, __, identity, file_id):
@@ -480,7 +485,7 @@ class ProductQuickPingBatch:
                 except QuickPingStopped as error:
                     stopped = error
                 except Exception:
-                    self._update(row,state="FAILED_UNCONFIRMED",reason="NATIVE_OWNER_FAILED")
+                    native_failed = True
                 finally:
                     if type(application) is IntegerQuickPingDesktopApplication:
                         try:
@@ -488,13 +493,17 @@ class ProductQuickPingBatch:
                         except Exception:
                             drained = False
                         self._update(row,raw_records=application.raw_records)
+                        recovered_stop = application.take_recovered_stop() if drained and stopped is None else None
+                        if recovered_stop is not None:
+                            stopped = recovered_stop
                         if drained and stopped is not None:
                             try:
                                 approval = self._runtime.revalidate_quick_ping(application.approval)
                                 finish_stopped_quick_ping(approval, stopped)
                             except (OSError, RuntimeError, ValueError, TypeError, DatabaseError) as exc:
-                                if (isinstance(exc, OperationalError) and _is_sqlite_busy(exc)
-                                        and _owned_cancel_evidence(stopped) is not None):
+                                retry_busy = (isinstance(exc, OperationalError) and _is_sqlite_busy(exc)
+                                              and _owned_cancel_evidence(stopped) is not None)
+                                if recovered_stop is not None or retry_busy:
                                     self._update(row, _pending_cancel=stopped)
                                 else:
                                     self._update(row,state="FAILED_UNCONFIRMED",reason="CANCELLATION_TASK_READBACK_UNCONFIRMED")
@@ -529,6 +538,8 @@ class ProductQuickPingBatch:
                                         self._update(row,state="FAILED_UNCONFIRMED",reason="COMPLETION_PROOF_UNAVAILABLE")
                             with self._lock:
                                 self._active.pop((row.device_id,row.address_id), None)
+                    if native_failed and stopped is None and drained:
+                        self._update(row,state="FAILED_UNCONFIRMED",reason="NATIVE_OWNER_FAILED")
             if cancellation_verified:
                 self._update(row,state="CANCELLED",reason="OWNER_STOPPED")
             elif durable_readback:

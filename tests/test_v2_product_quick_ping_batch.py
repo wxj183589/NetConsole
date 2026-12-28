@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing
 import sqlite3
 from threading import Event, Lock
 from time import monotonic
@@ -169,7 +170,7 @@ def test_exact_batch_cancel_before_native_launch_never_starts_child(
             assert history == ([("CANCELLED", None)] if during_claim else [])
 
 
-@pytest.mark.parametrize("cause", [None, "receipt", "occupied-tail", "exit"])
+@pytest.mark.parametrize("cause", [None, "receipt", "occupied-tail", "exit", "exit-incomplete", "exit-immediate"])
 def test_quick_ping_cancellation_requires_exact_raw_and_exit(monkeypatch, tmp_path, enrolled, cause):
     owned, leaf, _, pin, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
     for module in (facts, raw, provision, runner):
@@ -180,6 +181,9 @@ def test_quick_ping_cancellation_requires_exact_raw_and_exit(monkeypatch, tmp_pa
     monkeypatch.setattr(native, "runtime_mode", lambda: desktop.RuntimeMode.DESKTOP)
     record_saved, stop_child, drain_records, recover_exit = Event(), Event(), Event(), Event()
     launches = []
+    delayed_exit = cause in {"exit", "exit-incomplete"}
+    immediate_retry = cause == "exit-immediate"
+    finish_calls = 0
 
     class Child:
         def request_stop(self):
@@ -190,9 +194,15 @@ def test_quick_ping_cancellation_requires_exact_raw_and_exit(monkeypatch, tmp_pa
             record_saved.set()
             assert stop_child.wait(5)
             assert drain_records.wait(5)
+            if cause == "exit-incomplete":
+                raise OSError("pipe closed before EOF")
 
         def finish(self):
-            return None if cause == "exit" and not recover_exit.is_set() else 0
+            nonlocal finish_calls
+            finish_calls += 1
+            if immediate_retry and finish_calls == 1:
+                return None
+            return None if delayed_exit and not recover_exit.is_set() else 0
 
     def spawn(*args):
         launches.append(args)
@@ -236,24 +246,39 @@ def test_quick_ping_cancellation_requires_exact_raw_and_exit(monkeypatch, tmp_pa
             assert final["raw_records"] == 1 and final["facts"] is None
             assert (folder / "1.raw").read_bytes() == b"finite raw evidence"
             assert {path: path.read_bytes() for path in folder.iterdir()} == saved
-            persisted = "CANCELLED" if cause is None else "DISPATCH_CLAIMED"
-            if cause == "exit":
+            persisted = "CANCELLED" if cause is None or immediate_retry else "DISPATCH_CLAIMED"
+            if delayed_exit:
                 assert final["state"] == "DRAIN_UNCONFIRMED" and final["persisted_state"] is None
                 pending = client.post(cancel_path, params=cancel_scope, headers=headers)
                 assert pending.status_code == 202 and pending.json()["state"] == "DISPATCH_CLAIMED", pending.text
                 recover_exit.set()
             else:
-                assert final["state"] == ("CANCELLED" if cause is None else "FAILED_UNCONFIRMED")
+                assert final["state"] == ("CANCELLED" if persisted == "CANCELLED" else "FAILED_UNCONFIRMED")
                 assert final["persisted_state"] == persisted
             with sqlite3.connect(leaf / "tasks.sqlite3") as db:
                 assert db.execute("SELECT state FROM tasks WHERE task_id=?", (task_id,)).fetchone() == (persisted,)
             with sqlite3.connect(leaf / "history.sqlite3") as db:
                 assert db.execute("SELECT session_id,outcome,fact_count FROM collection_history_index WHERE task_id=?",
-                                  (task_id,)).fetchall() == ([(session_id, "CANCELLED", None)] if cause is None else [])
+                                  (task_id,)).fetchall() == ([(session_id, "CANCELLED", None)] if persisted == "CANCELLED" else [])
                 assert db.execute("SELECT count(*) FROM quick_ping_facts WHERE session_id=?", (session_id,)).fetchone() == (0,)
             retry = client.post(cancel_path, params=cancel_scope, headers=headers)
-            assert retry.status_code == 200 and retry.json()["state"] == persisted, retry.text
+            recovered_state = "CANCELLED" if cause == "exit" else persisted
+            assert retry.status_code == 200 and retry.json()["state"] == recovered_state, retry.text
             assert retry.json()["drain"] == "DRAINED" and len(launches) == 1
+            if delayed_exit:
+                repeated = client.post(cancel_path, params=cancel_scope, headers=headers)
+                assert repeated.status_code == 200 and repeated.json() == retry.json()
+                assert {path: path.read_bytes() for path in folder.iterdir()} == saved
+                with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db:
+                    rows = db.execute("SELECT state FROM tasks WHERE task_id=?", (task_id,)).fetchall()
+                    assert rows == [(recovered_state,)]
+                with closing(sqlite3.connect(leaf / "history.sqlite3")) as db:
+                    rows = db.execute(
+                        "SELECT session_id,outcome,fact_count FROM collection_history_index WHERE task_id=?", (task_id,),
+                    ).fetchall()
+                    assert rows == ([(session_id, "CANCELLED", None)] if cause == "exit" else [])
+                    count = db.execute("SELECT count(*) FROM quick_ping_facts WHERE session_id=?", (session_id,)).fetchone()
+                    assert count == (0,)
         finally:
             stop_child.set()
             drain_records.set()
@@ -264,14 +289,14 @@ def test_quick_ping_cancellation_requires_exact_raw_and_exit(monkeypatch, tmp_pa
     ("direct", "corrupt_raw"),
     ("direct", "rollback"),
     ("direct", "after_commit"),
+    ("direct", "late_exit_after_commit"),
     ("direct", "shutdown_rollback"),
     ("batch", "rollback"),
     ("batch", "after_commit"),
+    ("batch", "late_exit_after_commit"),
     ("batch", "shutdown_rollback"),
 ])
 def test_quick_ping_cancellation_preserves_original_evidence(monkeypatch, tmp_path, enrolled, entry, fault):
-    from contextlib import closing
-
     from netconsole.repositories import v2_persistent_collection_tasks as collection_tasks
     owned, leaf, _, pin, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
     for module in (facts, raw, provision, runner):
@@ -282,6 +307,8 @@ def test_quick_ping_cancellation_preserves_original_evidence(monkeypatch, tmp_pa
     monkeypatch.setattr(native, "runtime_mode", lambda: desktop.RuntimeMode.DESKTOP)
     raw_saved, child_stopped, drain = Event(), Event(), Event()
     terminal_entered, terminal_resume = Event(), Event()
+    late_exit = fault == "late_exit_after_commit"
+    recover_exit = Event()
     payload = b"finite Quick Ping raw evidence"
     launches = []
     terminal_attempts = []
@@ -307,7 +334,7 @@ def test_quick_ping_cancellation_preserves_original_evidence(monkeypatch, tmp_pa
                 terminal_entered.set()
                 assert terminal_resume.wait(8)
         finish(site, admission, **kwargs)
-        if kwargs["outcome"] == "CANCELLED" and fault == "after_commit" and busy:
+        if kwargs["outcome"] == "CANCELLED" and fault in {"after_commit", "late_exit_after_commit"} and busy:
             inject_busy()
 
     monkeypatch.setattr(collection_tasks, "_commit_collection_finish", commit_terminal)
@@ -324,7 +351,7 @@ def test_quick_ping_cancellation_preserves_original_evidence(monkeypatch, tmp_pa
             assert drain.wait(5)
 
         def finish(self):
-            return 0
+            return None if late_exit and not recover_exit.is_set() else 0
 
     def spawn(*args):
         launches.append(args)
@@ -393,10 +420,19 @@ def test_quick_ping_cancellation_preserves_original_evidence(monkeypatch, tmp_pa
                     "SELECT count(*) FROM quick_ping_completion_evidence WHERE task_id=? AND session_id=?", (task, session),
                 ).fetchone() == (0,)
             if fault != "corrupt_raw":
+                if late_exit:
+                    recover_exit.set()
+                    raw_file = folder / "1.raw"
+                    raw_file.write_bytes(payload[:-1] + b"!")
+                    pending = client.post(cancel_path, params=params, headers=headers)
+                    assert pending.status_code == 202 and pending.json()["state"] == "DISPATCH_CLAIMED", pending.text
+                    assert not terminal_attempts
+                    raw_file.write_bytes(saved[raw_file.name])
                 previous = len(terminal_attempts)
                 pending = client.post(cancel_path, params=params, headers=headers)
                 assert pending.status_code == 202, pending.text
-                assert (pending.json()["state"], pending.json()["drain"]) == (durable_state, "DRAIN_PENDING")
+                pending_state = "CANCELLED" if late_exit else durable_state
+                assert (pending.json()["state"], pending.json()["drain"]) == (pending_state, "DRAIN_PENDING")
                 assert len(terminal_attempts) > previous
                 previous = len(terminal_attempts)
                 wrong = client.post(cancel_path, params={**params, "session_id": str(session + 1)}, headers=headers)
@@ -446,6 +482,7 @@ def test_quick_ping_cancellation_preserves_original_evidence(monkeypatch, tmp_pa
             assert {path.name: path.read_bytes() for path in folder.iterdir()} == saved
         finally:
             busy = False
+            recover_exit.set()
             terminal_resume.set()
             child_stopped.set()
             drain.set()
@@ -535,6 +572,9 @@ def test_parked_quick_ping_release_requires_both_proofs_and_is_retryable(blocked
     class Application:
         def release_after_confirmed_exit(self):
             return application_release["value"]
+
+        def take_recovered_stop(self):
+            return None
 
     application = Application()
     batch._active = {(11, 22): (application, row)}
