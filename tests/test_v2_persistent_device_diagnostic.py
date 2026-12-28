@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from hashlib import sha256
 from shutil import copyfile
 from types import SimpleNamespace
@@ -21,6 +21,7 @@ from test_v2_product_runtime_optical import ordinary  # noqa: F401
 from threading import Event
 import json
 import pytest
+import sqlite3
 
 
 def test_device_diagnostic_keeps_registered_profile_output_as_raw_only(monkeypatch):
@@ -216,6 +217,156 @@ def test_product_reopens_diagnostic_at_exact_address(ordinary, monkeypatch, tmp_
         assert raw.headers["cache-control"] == "no-store"
         assert raw.headers["x-netconsole-raw-receipt-sha256"] == row["raw_receipt_sha256"]
         assert raw.headers["x-netconsole-raw-payload-sha256"] == sha256(raw_before_restart).hexdigest()
+
+
+@pytest.mark.parametrize("operation", ["CONFIG_SNAPSHOT", "DEVICE_DIAGNOSTIC"])
+@pytest.mark.parametrize("commit_succeeded", [False, True], ids=["rollback", "lost-ack"])
+def test_product_recovers_terminal_write_after_confirmed_ssh_close(ordinary, monkeypatch, tmp_path, operation, commit_succeeded):
+    from netconsole.repositories import v2_persistent_collection_tasks as tasks
+    from test_v2_config_snapshot_capture import _RUNNING, _SAVED
+
+    site = ordinary.site
+    diagnostic = operation == "DEVICE_DIAGNOSTIC"
+    if diagnostic:
+        schema_backup = tmp_path / "terminal-recovery-schema-backup"
+        schema_backup.mkdir()
+        for domain in ("dynamic", "tasks", "history"):
+            name = f"{domain}.sqlite3"
+            copyfile(site.directory / name, schema_backup / name)
+        upgrade_stopped_config_schema(
+            _ReadOnlySite(site.directory, site.site_id, Event()), backup_root=schema_backup,
+            recheck_stopped=lambda: True, capability="DEVICE_DIAGNOSTIC_SCHEMA_V1",
+        )
+    device = site.register_device("Terminal recovery switch", kind="switch")
+    address = site.register_management_address(device, "PRIMARY", "192.0.2.81")
+    segment = operation.lower().replace("_", "-")
+    endpoint = f"/api/v2/integer/catalog/{segment}/collect"
+    io = []
+    if diagnostic:
+        replies = {
+            "display version": "H3C Comware Software, Version 7.1.070, Release 6607P20\r\nSwitch uptime is 1 day",
+            "screen-length disable": "ok", "display diagnostic-information": "synthetic diagnostics", "n": "ok",
+        }
+    else:
+        replies = dict(zip((command for _, command in capture.CONFIG_COMMANDS), (_RUNNING, _SAVED), strict=True))
+
+    class Session:
+        host = "192.0.2.81"
+
+        def send_command_timing(self, command, **_kwargs):
+            io.append(command)
+            return replies[command]
+
+    def connect(*_args, **_kwargs):
+        io.append("open")
+        return Session(), object()
+
+    monkeypatch.setattr(owner_module, "_open_direct", connect)
+    monkeypatch.setattr(owner_module, "_close_owned", lambda *_: io.append("close"))
+    monkeypatch.setattr(capture, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.setattr(owner_module, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    publish = owner_module._publish_approved_empty_pair
+    monkeypatch.setattr(owner_module, "_publish_approved_empty_pair", lambda *args, **kwargs: publish(
+        *args, **kwargs, write_and_flush=lambda path, payload: path.write_bytes(payload),
+    ))
+
+    @contextmanager
+    def live_scope(_enrollment, **_kwargs):
+        view = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
+        try:
+            yield view
+        finally:
+            view.closed.set()
+
+    monkeypatch.setattr(product, "open_pinned_live_static_catalog_scope", live_scope)
+    budget = ResourceBudget()
+    owner = owner_module.ProductRuntimeConfigSnapshotCoordinator(
+        ordinary.runtime, operation, budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
+    )
+    request_id = "b" * 32
+    prepared = owner.prepare(device, address, request_id)
+    owner.provide(request_id, prepared, 22, "fixture", "synthetic")
+    selected = owner.exact_dispatch_owner(device, address, request_id)
+    admission = selected._drain_admission()
+    transaction = tasks._tasks_history_transaction
+    injected = []
+
+    @contextmanager
+    def interrupt_terminal_write(*args, **kwargs):
+        inject = False
+        with transaction(*args, **kwargs) as db:
+            yield db
+            if not injected and io == ["open", *replies, "close"] and db.execute(
+                "SELECT state FROM tasks WHERE task_id=?", (admission.task_id,),
+            ).fetchone() == ("COMPLETED",):
+                inject = True
+                injected.append(admission.task_id)
+                if not commit_succeeded:
+                    db.execute("SELECT * FROM missing_terminal_write_fault_fixture")
+        if inject:
+            raise sqlite3.OperationalError("fixture lost the terminal commit acknowledgement")
+
+    monkeypatch.setattr(tasks, "_tasks_history_transaction", interrupt_terminal_write)
+    scope = {"site_id": str(site.site_id), "requested_launch_id": ordinary.launch}
+    target = {"device_id": str(device), "address_id": str(address)}
+    headers = {DESKTOP_SESSION_HEADER: "c" * 32}
+    with product.open_v2_persistent_catalog(
+        ordinary.runtime.enrollment, session_token="c" * 32, launch_id=ordinary.launch,
+        live_static_enrollment=ordinary.runtime.live_static_enrollment, runtime_admission=ordinary.runtime,
+        runtime_finite_owners={operation: owner},
+    ) as app, TestClient(app) as client:
+        response = client.post(endpoint, params=scope | target, headers=headers | {f"x-netconsole-{segment}-request": request_id})
+        assert response.status_code == 503, response.text
+        assert injected == [admission.task_id]
+        assert selected.unattended_state == "DRAIN_UNCONFIRMED"
+        scheduler, key = selected._parked_scheduler
+        assert scheduler.owns_parked_device(key, selected)
+        before = selected.read_control_task()
+        assert before.state == ("COMPLETED" if commit_succeeded else "RUNNING")
+        raw_path = site.directory / "raw" / selected._runtime_binding.locator
+        raw_before = raw_path.read_bytes()
+        receipt_before = raw_path.with_suffix(".receipt").read_bytes()
+
+        if not commit_succeeded:
+            raw_path.write_bytes(raw_before + b"changed")
+            try:
+                assert not owner.recover_exact(device, address, request_id)
+                assert scheduler.owns_parked_device(key, selected)
+                assert selected.read_control_task().state == "RUNNING"
+            finally:
+                raw_path.write_bytes(raw_before)
+
+        next_request = "e" * 32
+        owner.prepare(device, address, next_request)
+        assert owner.cancel(next_request)
+        assert owner.recover_exact(device, address, request_id)
+        assert not scheduler.owns_parked_device(key, selected)
+        assert io == ["open", *replies, "close"]
+        evidence = selected.read_collection_evidence(admission.task_id)
+        expected_outcome = "OBSERVED" if commit_succeeded else "RAW_ONLY"
+        expected_count = (1 if diagnostic else 2) if commit_succeeded else None
+        assert (evidence.task.state, evidence.task.fact_count) == (
+            ("COMPLETED" if commit_succeeded else "RAW_ONLY"), expected_count,
+        )
+        item = evidence.item
+        assert (item.task_id, item.session_id, item.device_id, item.address_id, item.outcome, item.raw_receipt_sha256) == (
+            admission.task_id, admission.session_id, device, address, expected_outcome, sha256(receipt_before).hexdigest(),
+        )
+        assert evidence.payload == raw_before
+        assert raw_path.read_bytes() == raw_before
+        assert raw_path.with_suffix(".receipt").read_bytes() == receipt_before
+        persisted = client.get(f"/api/v2/integer/tasks/history/{item.task_id}/raw", params=scope | {
+            "session_id": str(item.session_id), "receipt_sha256": item.raw_receipt_sha256,
+        }, headers=headers)
+        assert persisted.status_code == 200, persisted.text
+        assert persisted.content == raw_before
+        if diagnostic:
+            current = client.get(endpoint.removesuffix("/collect") + "/software-version/current", params=scope | target, headers=headers)
+            assert current.status_code == 200, current.text
+            assert current.json()["status"] == ("observed" if commit_succeeded else "absent")
+        with closing(site._open("history")) as db:
+            table = "device_software_version_facts" if diagnostic else "config_snapshot_facts"
+            assert db.execute(f"SELECT count(*) FROM {table} WHERE task_id=?", (admission.task_id,)).fetchone() == (expected_count or 0,)
 
 
 @pytest.mark.parametrize(("outcome", "fact_count"), [
