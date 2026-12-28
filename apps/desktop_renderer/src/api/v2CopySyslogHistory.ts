@@ -185,9 +185,8 @@ async function getVerifiedSyslogHistory(selection: SyslogReplaySelection, eviden
   return page
 }
 
-export async function readEnrolledSyslogRaw(selection: SyslogReplaySelection, row: MappedSyslogFact, options: SyslogPageOptions): Promise<Uint8Array> {
+function enrolledSyslogRawQuery(selection: SyslogReplaySelection, row: MappedSyslogFact, options: SyslogPageOptions) {
   const { params, from, before, previous } = mappedHistoryQuery(selection, 'ENROLLED_TASKS_RAW_FACTS_RECONCILED', options)
-  const { signal } = options
   assertMappedSyslogFact(row, selection)
   const cursor = cursorKey(row, from, before)
   const evidence = row.raw_evidence
@@ -196,7 +195,12 @@ export async function readEnrolledSyslogRaw(selection: SyslogReplaySelection, ro
     raw_stream_id: row.raw_stream_id, raw_sequence: row.sequence, raw_received_ns: row.received_ns,
     raw_origin: row.origin, raw_sha256: evidence.sha256, segment_receipt_sha256: evidence.segment_receipt_sha256,
   }).forEach(([key, value]) => params.set(key, String(value)))
+  return { params, evidence }
+}
 
+export async function readEnrolledSyslogRaw(selection: SyslogReplaySelection, row: MappedSyslogFact, options: SyslogPageOptions): Promise<Uint8Array> {
+  const { params, evidence } = enrolledSyslogRawQuery(selection, row, options)
+  const { signal } = options
   signal?.throwIfAborted()
   const runtime = getRuntimeConfig()
   const response = await fetch(resolveApiUrl(MAPPED_HISTORY_PATH + '?' + params), { signal, redirect: 'error',
@@ -214,6 +218,18 @@ export async function readEnrolledSyslogRaw(selection: SyslogReplaySelection, ro
   if (actual !== evidence.sha256) throw new Error('Syslog 原始报文 SHA-256 校验不符')
   signal?.throwIfAborted()
   return bytes
+}
+
+export function enrolledSyslogRawDownloadRequest(
+  selection: SyslogReplaySelection, row: MappedSyslogFact, options: SyslogPageOptions = {},
+) {
+  const { params, evidence } = enrolledSyslogRawQuery(selection, row, options)
+  return {
+    apiPath: MAPPED_HISTORY_PATH,
+    query: Object.fromEntries(params),
+    suggestedName: `NetConsole-V2-Syslog-${row.run_id}-${row.session_id}-${row.raw_stream_id}-${row.sequence}.raw`,
+    expectedSizeBytes: evidence.size, expectedSha256: evidence.sha256,
+  }
 }
 
 export type UnassociatedSyslogState = 'UNMAPPED' | 'AMBIGUOUS'

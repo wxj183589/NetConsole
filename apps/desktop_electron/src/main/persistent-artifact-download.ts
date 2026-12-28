@@ -16,15 +16,21 @@ const paths=new Set([
   '/api/v2/integer/local-diagnostic/wireless-export',
 ])
 export function validatePersistentArtifactRequest(value:unknown,scope:{siteId:string;launchId:string}):BackendDownloadRequest{
-  if(!value||typeof value!=='object'||Object.keys(value).some(k=>!['apiPath','query','suggestedName','filters'].includes(k)))
+  if(!value||typeof value!=='object')
     throw new TypeError('Native V2 export requires an independent Save dialog')
   const request=validateBackendDownloadRequest(value)
   const quickPingRaw=/^\/api\/v2\/integer\/quick-ping\/history\/[1-9][0-9]{0,18}\/raw$/.test(request.apiPath)
   const syslogRaw=request.apiPath==='/api/v2/integer/syslog/history/raw'
+  const syslogFactRaw=request.apiPath==='/api/v2/integer/history-index/syslog-facts'
+  const allowedKeys=['apiPath','query','suggestedName','filters']
+  if(syslogFactRaw)allowedKeys.push('expectedSizeBytes','expectedSha256')
+  if(Object.keys(value).some(key=>!allowedKeys.includes(key)))
+    throw new TypeError('Native V2 export requires an independent Save dialog')
   if(!paths.has(request.apiPath)&&!/^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/.test(request.apiPath)
     &&!/^\/api\/v2\/integer\/tasks\/history\/[1-9][0-9]{0,18}\/raw$/.test(request.apiPath)
     &&!quickPingRaw
     &&!syslogRaw
+    &&!syslogFactRaw
     &&!v2MrAcRawDownloadPath.test(request.apiPath))
     throw new TypeError('Unapproved native V2 export route')
   const heartbeatRaw = request.apiPath === '/api/v2/integer/heartbeat/history'

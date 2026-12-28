@@ -144,6 +144,7 @@ const DOWNLOAD_ENDPOINTS = [
   { pattern: /^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/, query: new Set(['site_id','requested_launch_id']), required: new Set(['site_id','requested_launch_id']) },
   { pattern: /^\/api\/v2\/integer\/heartbeat\/history$/, query: new Set(['site_id','launch_id','prior_launch_id','run_id','sequence']), required: new Set(['site_id','launch_id','prior_launch_id','run_id','sequence']) },
   { pattern: /^\/api\/v2\/integer\/syslog\/history\/raw$/, query: new Set(['site_id','requested_launch_id','capture_launch_id','run_id','session_id','raw_stream_id','segment_id','raw_sha256']), required: new Set(['site_id','requested_launch_id','capture_launch_id','run_id','session_id','raw_stream_id','segment_id','raw_sha256']) },
+  { pattern: /^\/api\/v2\/integer\/history-index\/syslog-facts$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','received_from_ns','received_before_ns','run_id','session_id','after_received_ns','after_session_id','after_raw_stream_id','after_sequence','limit','transport','keyword','raw_run_id','raw_segment_id','raw_session_id','raw_stream_id','raw_sequence','raw_received_ns','raw_origin','raw_sha256','segment_receipt_sha256']), required: new Set(['site_id','requested_launch_id','device_id','address_id','received_from_ns','received_before_ns','raw_run_id','raw_segment_id','raw_session_id','raw_stream_id','raw_sequence','raw_received_ns','raw_origin','raw_sha256','segment_receipt_sha256']) },
   { pattern: /^\/api\/v2\/integer\/tasks\/history\/[1-9][0-9]{0,18}\/raw$/, query:new Set(['site_id','requested_launch_id','session_id','receipt_sha256']),required:new Set(['site_id','requested_launch_id','session_id','receipt_sha256']) },
   { pattern: /^\/api\/v2\/integer\/quick-ping\/history\/[1-9][0-9]{0,18}\/raw$/, query:new Set(['site_id','launch_id','session_id','probe_sequence','receipt_sha256','prior_launch_id']),required:new Set(['site_id','launch_id','session_id','probe_sequence','receipt_sha256']) },
   { pattern: v2MrAcRawDownloadPath, query:new Set(['site_id','requested_launch_id','device_id','address_id','role','session_id','receipt_sha256']),required:new Set(['site_id','requested_launch_id','device_id','address_id','role','session_id','receipt_sha256']) },
@@ -820,6 +821,12 @@ export function validateBackendDownloadRequest(value: unknown): BackendDownloadR
   }
   validateArtifactEndpoint(apiPath, query ?? {})
   const artifactSuffix = validateArtifactFileName(saveOptions.suggestedName)
+  if (apiPath === '/api/v2/integer/history-index/syslog-facts'
+    && (artifactSuffix !== '.raw' || record.destinationPath !== undefined
+      || expectedSizeBytes === undefined || expectedSizeBytes > 65535
+      || expectedSha256 !== query?.raw_sha256)) {
+    throw new TypeError('Syslog fact Raw requires its verified size and digest and an independent .raw Save As')
+  }
   if ((/^\/api\/v2\/integer\/tasks\/history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)||/^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)||v2MrAcRawDownloadPath.test(apiPath)) && artifactSuffix!=='.raw') throw new TypeError('V2 Raw requires .raw file')
   if(apiPath==='/api/v2/integer/catalog/devices/batch-create/template'&&artifactSuffix!=='.xlsx')
     throw new TypeError('V2 device import template requires XLSX')
@@ -1182,6 +1189,31 @@ function validateArtifactEndpoint(apiPath: string, query: Record<string, string>
       || !/^[a-f0-9]{32}$/.test(query.requested_launch_id) || !/^[a-f0-9]{32}$/.test(query.capture_launch_id)
       || !/^[a-f0-9]{64}$/.test(query.raw_sha256)) {
       throw new TypeError('invalid exact Syslog History Raw scope')
+    }
+  }
+  if (apiPath === '/api/v2/integer/history-index/syslog-facts') {
+    const validId = (value: string | undefined): boolean => Boolean(value && /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n)
+    const validNs = (value: string | undefined): boolean => Boolean(value && /^(?:0|[1-9][0-9]{0,18})$/.test(value) && BigInt(value) <= 9223372036854775807n)
+    const cursor = ['after_received_ns','after_session_id','after_raw_stream_id','after_sequence']
+    if (!validId(query.site_id) || !/^[a-f0-9]{32}$/.test(query.requested_launch_id)
+      || !validId(query.device_id) || !validId(query.address_id)
+      || !validNs(query.received_from_ns) || !validNs(query.received_before_ns)
+      || BigInt(query.received_from_ns) >= BigInt(query.received_before_ns)
+      || BigInt(query.received_before_ns) - BigInt(query.received_from_ns) > 31n * 86_400_000_000_000n
+      || !validId(query.raw_run_id) || !validId(query.raw_segment_id) || !validId(query.raw_session_id)
+      || !validId(query.raw_stream_id) || !validId(query.raw_sequence) || !validNs(query.raw_received_ns)
+      || BigInt(query.raw_received_ns) < BigInt(query.received_from_ns) || BigInt(query.raw_received_ns) >= BigInt(query.received_before_ns)
+      || !['NATIVE_CAPTURE','MACHINE_RETURN'].includes(query.raw_origin)
+      || !/^[a-f0-9]{64}$/.test(query.raw_sha256) || !/^[a-f0-9]{64}$/.test(query.segment_receipt_sha256)
+      || cursor.some(key => key in query) && !cursor.every(key => key in query)
+      || 'after_received_ns' in query && !validNs(query.after_received_ns)
+      || ['after_session_id','after_raw_stream_id','after_sequence'].some(key => key in query && !validId(query[key]))
+      || 'run_id' in query && query.run_id !== query.raw_run_id
+      || 'session_id' in query && query.session_id !== query.raw_session_id
+      || 'limit' in query && (!/^[0-9]+$/.test(query.limit) || Number(query.limit) < 1 || Number(query.limit) > 64)
+      || 'transport' in query && !['TCP','UDP'].includes(query.transport)
+      || 'keyword' in query && (query.keyword.length > 128 || /[\x00-\x1f\x7f]/.test(query.keyword))) {
+      throw new TypeError('invalid exact enrolled Syslog Raw scope')
     }
   }
   const exactMrAcRaw=v2MrAcRawDownloadPath.exec(apiPath)
