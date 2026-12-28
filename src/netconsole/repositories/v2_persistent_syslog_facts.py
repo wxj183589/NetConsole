@@ -1,6 +1,6 @@
 """Bounded formal Syslog Facts transactions under independently pinned stores."""
 
-from contextlib import closing
+from contextlib import ExitStack, closing, nullcontext
 from ipaddress import ip_address
 import sqlite3
 import re
@@ -45,12 +45,13 @@ def _read_exact(db, key, base, *, required: bool) -> tuple[tuple, ...]:
     return rows
 
 
-def _map_approved_static(site, base) -> tuple[tuple, ...]:
+def _map_approved_static(site, base, *, static_db=None) -> tuple[tuple, ...]:
     by_ip = {}
     result = []
-    with closing(site._open("static")) as db:
-        db.execute("PRAGMA trusted_schema=OFF")
-        _verify_formal_syslog_schema(db, "static")
+    with closing(site._open("static")) if static_db is None else nullcontext(static_db) as db:
+        if static_db is None:
+            db.execute("PRAGMA trusted_schema=OFF")
+            _verify_formal_syslog_schema(db, "static")
         for row in base:
             ip = str(ip_address(row[6]))
             if ip not in by_ip:
@@ -78,22 +79,22 @@ def _read_verified_syslog_facts(site, base: tuple[tuple, ...], *, required=True)
         return _read_exact(db, key, base, required=required)
 
 
-def _publish_verified_syslog_facts(site, history, base: tuple[tuple, ...], *, mapped_rows=None) -> tuple[tuple, ...]:
-    """Commit one verified segment, or return its exact prior immutable projection."""
+def _publish_verified_syslog_facts(site, history, base: tuple[tuple, ...], *, mapped_rows) -> tuple[tuple, ...]:
+    """Commit one imported segment with independent source mapping evidence."""
     key = _check_scope(base)
-    if mapped_rows is not None:
-        if type(mapped_rows) is not tuple or tuple(row[:-3] for row in mapped_rows) != base:
-            raise ValueError("imported Syslog mapping differs from verified Raw projection")
-        for row in mapped_rows:
-            device,address,state=row[-3:]
-            if state=="MAPPED":
-                require_id(device);require_id(address)
-            elif state not in {"UNMAPPED","AMBIGUOUS"} or device is not None or address is not None:
-                raise ValueError("invalid immutable imported Syslog mapping")
+    if type(mapped_rows) is not tuple or tuple(row[:-3] for row in mapped_rows) != base:
+        raise ValueError("imported Syslog mapping differs from verified Raw projection")
+    for row in mapped_rows:
+        device, address, state = row[-3:]
+        if state == "MAPPED":
+            require_id(device)
+            require_id(address)
+        elif state not in {"UNMAPPED", "AMBIGUOUS"} or device is not None or address is not None:
+            raise ValueError("invalid immutable imported Syslog mapping")
     return _commit_verified_syslog_fact_plans(site, history, ((key, base, mapped_rows),))[0]
 
 
-def _publish_verified_native_syslog_fact_group(site, history, bases: tuple[tuple[tuple, ...], ...]):
+def _publish_verified_native_syslog_fact_group(site, history, bases: tuple[tuple[tuple, ...], ...], *, verify_capture_static):
     """Publish a small contiguous local group only; peer mappings remain single-segment."""
     if type(bases) is not tuple or not 1 <= len(bases) <= NATIVE_SYSLOG_FACTS_GROUP:
         raise ValueError("native Syslog Facts group outside bound")
@@ -106,15 +107,15 @@ def _publish_verified_native_syslog_fact_group(site, history, bases: tuple[tuple
             raise ValueError("native Syslog Facts group must be contiguous in one run")
         prior = (session, stream, run, segment + 1, first + len(base))
         plans.append((key, base, None))
-    return _commit_verified_syslog_fact_plans(site, history, tuple(plans))
+    return _commit_verified_syslog_fact_plans(site, history, tuple(plans), verify_capture_static=verify_capture_static)
 
 
-def _commit_verified_syslog_fact_plans(site, history, plans):
+def _commit_verified_syslog_fact_plans(site, history, plans, *, verify_capture_static=None):
     if not site.active() or history != site.directory / "history.sqlite3":
         raise ValueError("Syslog Facts History is outside the held site")
     _no_live_journals(history)
     committed = []
-    with closing(sqlite3.connect(history.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
+    with closing(sqlite3.connect(history.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db, ExitStack() as held:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA synchronous=FULL")
         if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
@@ -126,10 +127,24 @@ def _commit_verified_syslog_fact_plans(site, history, plans):
             ]:
                 raise ValueError("Syslog Facts History identity mismatch")
             _verify_formal_syslog_schema(db, "history")
+            static_db = None
+            same_capture_static = False
             for key, base, mapped_rows in plans:
                 rows = _read_exact(db, key, base, required=False)
                 if not rows:
-                    rows = _map_approved_static(site, base) if mapped_rows is None else mapped_rows
+                    if mapped_rows is not None:
+                        rows = mapped_rows
+                    else:
+                        if static_db is None:
+                            static_db = held.enter_context(closing(site._open("static")))
+                            static_db.execute("PRAGMA trusted_schema=OFF")
+                            static_db.execute("BEGIN")
+                            # In rollback mode this read pins the same Static
+                            # snapshot until digest and IP lookup are complete.
+                            _verify_formal_syslog_schema(static_db, "static")
+                            same_capture_static = verify_capture_static()
+                        rows = (_map_approved_static(site, base, static_db=static_db) if same_capture_static
+                                else tuple((*row, None, None, "AMBIGUOUS") for row in base))
                     db.executemany(_INSERT, rows)
                 elif mapped_rows is not None and rows != mapped_rows:
                     raise ValueError("imported Syslog saved mapping changed")

@@ -339,7 +339,7 @@ def test_unattended_single_heartbeat_cycle_keeps_reservation_until_exact_drain(m
 
 
 def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False, writable_receipt=False, extra_devices=False, reuse=False,
-                         channel_busy=False):
+                         channel_busy=False, initial_syslog_config=None):
     reservation, leaf, guard, _, exclusive = enrolled
     enrollment = reservation.enrollment
     if additive:
@@ -383,6 +383,23 @@ def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False, wri
             if channel_busy:
                 db.execute("INSERT INTO devices(device_id,name,kind) VALUES(55,'synthetic MR','mr')")
                 db.execute("INSERT INTO management_addresses VALUES(25,55,'BACKUP','192.0.2.55')")
+    if initial_syslog_config is not None:
+        assert additive and not writable_receipt
+        from netconsole.application.rail_transit.v2_static_catalog_upgrade import _static_snapshot
+        from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
+
+        site = PersistentIntegerSite(enrollment.root, enrollment.site_id)
+        line = site.register_organization("synthetic line", "line")
+        site.register_site_profile("synthetic receiver", line)
+        site.set_syslog_settings(bind_address=initial_syslog_config.address, port=initial_syslog_config.port,
+                                 tcp_enabled=initial_syslog_config.tcp_enabled, udp_enabled=initial_syslog_config.udp_enabled)
+        snapshot_digest = hashlib.sha256(_static_snapshot(site)).hexdigest()
+        selected["static_snapshot_sha256"] = snapshot_digest
+        raw_marker = json.dumps(selected, sort_keys=True, separators=(",", ":")).encode()
+        (leaf / ".netconsole-v2-site-ready").write_bytes(raw_marker)
+        enrollment = replace(enrollment, approved_snapshot_sha256=snapshot_digest,
+                             approved_ready_marker_sha256=hashlib.sha256(raw_marker).hexdigest())
+        reservation = replace(reservation, enrollment=enrollment)
     task_file_id = (b"t"*16).hex()
     identities = {guard: reservation.guard_file_id, tasks: task_file_id}
     volume = int(enrollment.approved_root_volume_id, 16)

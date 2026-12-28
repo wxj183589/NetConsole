@@ -14,11 +14,13 @@ from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import (
 from netconsole.application.rail_transit.v2_persistent_syslog_segment import (
     PersistentSyslogSeal, TrustedPersistentSyslogSegment, _pin_segment_directory, _read_held_segment_evidence,
 )
+from netconsole.application.rail_transit.v2_static_catalog_upgrade import _static_snapshot
 from netconsole.core.v2_integer_identity import SQLITE_MAX_ID
+from netconsole.repositories.v2_integer_foundation import IntegerSite
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
 from netconsole.repositories.v2_persistent_syslog_facts import (
     NATIVE_SYSLOG_FACTS_GROUP, _publish_verified_native_syslog_fact_group,
-    _publish_verified_syslog_facts, _read_verified_syslog_facts,
+    _read_verified_syslog_facts,
 )
 from netconsole.services.local_network_services.syslog_facts_parser import PARSER, _payload_fields
 from netconsole.services.local_network_services.v2_syslog_radio_event import (
@@ -252,22 +254,53 @@ def _held_projection(approval: TrustedPersistentSyslogHistory, *, writer: bool):
         yield site,history,rows,verified
 
 
+class _PinnedStaticSnapshot:
+    export_static_snapshot = IntegerSite.export_static_snapshot
+
+    def __init__(self, site):
+        self.site_id = site.site_id
+        self._open = site._open
+
+
+def _capture_static_matches(site, expected_sha256):
+    snapshot = _PinnedStaticSnapshot(site)
+    # Standalone V2 bootstrap also accepts older exact snapshot scopes and
+    # supplies defaults outside those scopes. Each scope still binds every
+    # device, retired flag and address the Syslog source lookup uses.
+    exports = (
+        lambda: _static_snapshot(snapshot),
+        lambda: snapshot.export_static_snapshot(include_site_profile=True),
+        lambda: snapshot.export_static_snapshot(include_rail=True),
+        snapshot.export_static_snapshot,
+    )
+    for export in exports:
+        try:
+            current = export()
+        except ValueError:
+            continue
+        if sha256(current).hexdigest() == expected_sha256:
+            return True
+    return False
+
+
 def publish_closed_syslog_history_group(approvals: tuple[TrustedPersistentSyslogHistory, ...]):
     """Commit at most four independently approved sealed segments together."""
     with _held_projection_group(approvals,writer=True) as (site,history,groups):
-        rows = _publish_verified_native_syslog_fact_group(site,history,tuple(base for base,_ in groups))
+        capture_sha256 = approvals[0].slot.reservation.enrollment.approved_snapshot_sha256
+        rows = _publish_verified_native_syslog_fact_group(
+            site, history, tuple(base for base, _ in groups),
+            verify_capture_static=lambda: _capture_static_matches(site, capture_sha256),
+        )
         return tuple(_published(row,verified) for row,(_,verified) in zip(rows,groups,strict=True))
 
 
 def publish_closed_syslog_history(approval: TrustedPersistentSyslogHistory) -> tuple[PublishedSyslogFact, ...]:
     """Write one verified closed segment, without opening a listener or changing Tasks.
 
-    Source mapping is a unique active exact-IP match in the independently
-    approved Static file at projection, never an inference from the message
-    hostname. Exact retries keep the first committed source mapping.
+    First source mapping requires the original Static digest and a unique
+    active exact-IP match. Exact retries keep the first committed mapping.
     """
-    with _held_projection(approval, writer=True) as (site, history, rows, verified):
-        return _published(_publish_verified_syslog_facts(site, history, rows), verified)
+    return publish_closed_syslog_history_group((approval,))[0]
 
 
 def read_closed_syslog_history(approval: TrustedPersistentSyslogHistory) -> tuple[PublishedSyslogFact, ...]:

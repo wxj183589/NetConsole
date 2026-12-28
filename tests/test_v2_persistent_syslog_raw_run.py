@@ -16,7 +16,8 @@ from netconsole.application.rail_transit import v2_persistent_syslog_history as 
 from netconsole.application.rail_transit import v2_persistent_syslog_raw_run as rolling
 from netconsole.application.rail_transit import v2_persistent_syslog_segment as segment
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import ApprovedV2CollectorReservation
-from netconsole.repositories.v2_integer_foundation import _build_integer_site
+from netconsole.application.rail_transit.v2_static_catalog_upgrade import _static_snapshot
+from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite, _build_integer_site
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, TrustedV2CatalogEnrollment
 from netconsole.services.ground_unattended.integer_syslog_ingress import (
     IntegerSyslogEnvelope, IntegerSyslogRawAdmission, IntegerSyslogTransport,
@@ -83,10 +84,12 @@ class RunDriver:
         self.operations.append(("flush", handle.name))
 
 
-def _fixture(monkeypatch, tmp_path, *, native=False, with_history=False, formal_schema=True):
+def _fixture(monkeypatch, tmp_path, *, native=False, with_history=False, formal_schema=True,
+             replace_source=False, pre_collection_snapshot=False):
     root_path = tmp_path / "rolling"
     directory = root_path / "12"
     raw = directory / "raw"
+    snapshot_sha256 = "3" * 64
     if with_history:
         directory.mkdir(parents=True)
         _build_integer_site(directory, 12, include_formal_syslog=formal_schema)
@@ -99,6 +102,15 @@ def _fixture(monkeypatch, tmp_path, *, native=False, with_history=False, formal_
                 "INSERT INTO management_addresses(address_id,device_id,role,address) VALUES(?,?,'PRIMARY',?)",
                 ((1, 1, "192.0.2.9"), (2, 2, "192.0.2.10"), (3, 3, "192.0.2.10"), (4, 4, "192.0.2.11")),
             )
+        catalog = PersistentIntegerSite(root_path, 12)
+        line = catalog.register_organization("Synthetic line", "line")
+        catalog.register_site_profile("Synthetic receiver", line)
+        if replace_source:
+            _replace_syslog_source(catalog)
+        if formal_schema:
+            snapshot = (catalog.export_static_snapshot(include_site_profile=True)
+                        if pre_collection_snapshot else _static_snapshot(catalog))
+            snapshot_sha256 = sha256(snapshot).hexdigest()
     else:
         raw.mkdir(parents=True)
     run = raw / "syslog" / "run-21-session-31-stream-41"
@@ -111,7 +123,7 @@ def _fixture(monkeypatch, tmp_path, *, native=False, with_history=False, formal_
     else:
         api, raw_id, volume = RunDriver(raw), _RAW_ID.hex(), _VOLUME
     enrollment = TrustedV2CatalogEnrollment(
-        root_path, 12, "1" * 64, f"{volume:016x}", "2" * 32, "3" * 64,
+        root_path, 12, "1" * 64, f"{volume:016x}", "2" * 32, snapshot_sha256,
     )
     reservation = ApprovedV2CollectorReservation(enrollment, "4" * 32)
     approval = rolling.TrustedPersistentSyslogRawRun(
@@ -321,6 +333,63 @@ def _closed_history(monkeypatch, tmp_path, *, native=False, formal_schema=True):
         _native_id(api, site / "history.sqlite3", native=native),
     )
     return permit, site, run
+
+
+def _replace_syslog_source(catalog):
+    assert catalog.retire_managed_device(1)
+    replacement = catalog.create_managed_device(
+        "Replacement", kind="switch", org_id=None, primary_address="192.0.2.9",
+    )
+    assert replacement != 1
+    return replacement
+
+
+def test_delayed_first_syslog_projection_cannot_claim_reused_source_ip(monkeypatch, tmp_path):
+    permit, site, run = _closed_history(monkeypatch, tmp_path)
+    original = (run / "1.raw").read_bytes()
+    _replace_syslog_source(PersistentIntegerSite(site.parent, 12))
+
+    facts = history.publish_closed_syslog_history(permit)
+    assert (facts[0].device_id, facts[0].address_id, facts[0].mapping_state) == (None, None, "AMBIGUOUS")
+    assert history.read_closed_syslog_history(permit) == facts
+    assert history.read_closed_syslog_history_raw(permit) == original
+
+
+@pytest.mark.parametrize("changed_after_capture,pre_collection_snapshot", [(False, False), (True, False), (False, True)])
+def test_grouped_first_projection_requires_capture_generation_for_reused_address(
+    monkeypatch, tmp_path, changed_after_capture, pre_collection_snapshot,
+):
+    approval, api, run, _ = _fixture(
+        monkeypatch, tmp_path, with_history=True, replace_source=not changed_after_capture,
+        pre_collection_snapshot=pre_collection_snapshot,
+    )
+    directory = run.parents[2]
+    catalog = PersistentIntegerSite(directory.parent, 12)
+    with rolling.open_persistent_syslog_raw_run(approval) as writer:
+        writer.admit(site_id=12, run_id=21)
+        batches = [writer.persist_batch((_env(sequence),)) for sequence in (1, 2)]
+        closed = writer.close()
+    permits = tuple(history.TrustedPersistentSyslogHistory(
+        batch.slot, batch.seal, closed, _native_id(api, directory / "static.sqlite3", native=False),
+        _native_id(api, directory / "history.sqlite3", native=False),
+    ) for batch in batches)
+    if changed_after_capture:
+        _replace_syslog_source(catalog)
+    expected_mapping = (None, None, "AMBIGUOUS") if changed_after_capture else (5, 5, "MAPPED")
+    capture_checks = []
+    verify = history._capture_static_matches
+
+    def verify_pinned_static(site, expected_sha256):
+        capture_checks.append(expected_sha256)
+        with closing(sqlite3.connect(directory / "static.sqlite3", timeout=0)) as writer:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                writer.execute("BEGIN EXCLUSIVE")
+        return verify(site, expected_sha256)
+
+    monkeypatch.setattr(history, "_capture_static_matches", verify_pinned_static)
+    facts = history.publish_closed_syslog_history_group(permits)
+    assert [(fact.device_id, fact.address_id, fact.mapping_state) for (fact,) in facts] == [expected_mapping] * 2
+    assert capture_checks == [approval.reservation.enrollment.approved_snapshot_sha256]
 
 
 def test_history_publishes_and_cold_reads_exact_receipt_with_original_clocks_and_mapping(monkeypatch, tmp_path):
@@ -1009,10 +1078,10 @@ def test_verified_native_facts_group_only_publishes_complete_verified_unit(monke
             patch.setattr(desktop,"publish_closed_syslog_history_group",corrupt_last)
         elif fault=="mapping":
             mapping=repo._map_approved_static
-            def fail_last(current,base):
+            def fail_last(current,base,**kwargs):
                 if base[0][4]==8:
                     raise OSError("fixture second group mapping interruption")
-                return mapping(current,base)
+                return mapping(current,base,**kwargs)
             patch.setattr(repo,"_map_approved_static",fail_last)
         elif fault=="missing-facts":
             promote=handoff._promote_collection_group
