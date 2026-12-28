@@ -268,3 +268,41 @@ it('rejects conflicting or stale native terminal link without retaining a prior 
     expect(m.open).not.toHaveBeenCalled()
   }finally{wrapper.unmount();m.site=originalSite;m.launch=originalLaunch}
 })
+
+it('selects an exact address beyond the first device detail page', async () => {
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({ site_id: m.site, revision: m.launch })
+  const binding = { site_id: m.site, launch_id: m.launch }
+  const device = { device_id: 10, name: 'Many-address switch', kind: 'switch', org_id: null, retired: false }
+  const empty = { items: [], next_cursor: null, has_more: false }
+  const target = { address_id: '9223372036854775807', role: 'BACKUP', address: '198.51.100.7' }
+  const firstPage = { has_more: true, next_cursor: 100, items: Array.from({ length: 100 }, (_, index) => ({
+    address_id: index + 1, role: 'PRIMARY', address: '192.0.2.' + (index + 1),
+  })) }
+  m.api.mockImplementation(async (path: string) => {
+    const url = new URL(path, 'http://localhost')
+    if (url.pathname.endsWith('/catalog/devices')) return { ...binding, ...empty, items: [device] }
+    if (url.pathname.endsWith('/catalog/devices/10')) {
+      const after = url.searchParams.get('after_address_id')
+      if (after !== null) expect(after).toBe('9223372036854775806')
+      return { ...binding, device, ports: empty, fit_aps: empty,
+        addresses: after === null ? firstPage : { ...empty, items: [target] } }
+    }
+    throw new Error('unexpected ' + path)
+  })
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/console', name: 'device-console', component: ConsoleEntry }] })
+  const query = { site_id: m.site, terminal_launch: m.launch, terminal_device: '10', terminal_address: target.address_id, terminal_role: target.role }
+  await router.push({ name: 'device-console', query })
+  const wrapper = mount(ConsoleEntry, { global: { plugins: [router] } })
+  try {
+    await flushPromises()
+    expect((wrapper.get('.native-console-connect select').element as HTMLSelectElement).value).toBe(target.address_id)
+    m.open.mockResolvedValue({ status: 'cancelled' })
+    await wrapper.findAll('button').find(button => button.text() === '连接控制台')!.trigger('click')
+    expect(m.open).toHaveBeenCalledExactlyOnceWith({ deviceId: '10', addressId: target.address_id, protocol: 'SSH' })
+
+    await router.push({ name: 'device-console', query: { ...query, terminal_role: 'PRIMARY' } }); await flushPromises()
+    expect((wrapper.get('.native-console-connect select').element as HTMLSelectElement).value).toBe('')
+    expect(wrapper.findAll('button').find(button => button.text() === '连接控制台')?.attributes('disabled')).toBeDefined()
+  } finally { wrapper.unmount() }
+})

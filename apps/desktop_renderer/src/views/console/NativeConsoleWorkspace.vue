@@ -56,12 +56,27 @@ async function selectDevice(deviceId: string, preferredAddress?: string, preferr
   if (!current) return
   detailRequest?.abort()
   const call=detailRequest=new AbortController()
+  const isCurrent = () => !disposed && !call.signal.aborted && detailRequest === call && same(current)
+  const verify = (detail: InventoryDetail) => {
+    if (String(detail.site_id) !== current.siteId || detail.launch_id !== current.launchId
+      || String(detail.device.device_id) !== deviceId || detail.device.retired) throw new Error('设备范围已变化')
+  }
   selected.value=undefined;selectedAddress.value='';error.value='';targetError.value=''
   try {
-    const detail=await getIntegerInventoryDetail(current.siteId,deviceId,{signal:call.signal})
-    if (disposed || call.signal.aborted || detailRequest!==call || !same(current)) return
-    if (String(detail.site_id)!==current.siteId || detail.launch_id!==current.launchId
-      ||String(detail.device.device_id)!==deviceId||detail.device.retired) throw new Error('设备范围已变化')
+    let detail = await getIntegerInventoryDetail(current.siteId, deviceId, { signal: call.signal })
+    if (!isCurrent()) return
+    verify(detail)
+    const cursor = String(detail.addresses.next_cursor)
+    if (preferredAddress && detail.addresses.has_more && validIntegerId(cursor) && BigInt(preferredAddress) > BigInt(cursor)) {
+      // The exclusive cursor can start directly before the requested address ID.
+      const following = await getIntegerInventoryDetail(current.siteId, deviceId, {
+        afterAddressId: String(BigInt(preferredAddress) - 1n), signal: call.signal,
+      })
+      if (!isCurrent()) return
+      verify(following)
+      const requested = following.addresses.items.find(item => String(item.address_id) === preferredAddress)
+      if (requested) detail = { ...detail, addresses: { ...detail.addresses, items: [...detail.addresses.items, requested] } }
+    }
     selected.value=detail
     const management = detail.addresses.items.filter(item => item.role === 'PRIMARY' || item.role === 'BACKUP')
     const address = preferredAddress ? management.find(item => String(item.address_id) === preferredAddress && (!preferredRole || item.role === preferredRole))
@@ -69,7 +84,7 @@ async function selectDevice(deviceId: string, preferredAddress?: string, preferr
       : management.find(item => item.role === 'PRIMARY') ?? management[0]
     selectedAddress.value = address ? String(address.address_id) : ''
     if (!address) error.value = '所选管理地址不可用，请核对设备资料后选择地址'
-  } catch { if (!call.signal.aborted && same(current)) error.value='管理地址读取失败' }
+  } catch { if (isCurrent()) error.value='管理地址读取失败' }
 }
 const addresses = computed(() => selected.value?.addresses.items.filter(item => item.role === 'PRIMARY' || item.role === 'BACKUP') ?? [])
 type RouteTarget={kind:'target';deviceId:string;address?:string;role?:'PRIMARY'|'BACKUP'}|{kind:'manual'|'invalid'}
