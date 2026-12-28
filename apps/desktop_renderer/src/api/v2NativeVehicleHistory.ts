@@ -90,9 +90,12 @@ function isItem(value: unknown, kind: NativeVehicleHistoryKind): value is Native
   if (!common) return false
   if (kind === 'MR_MESH_LINK' || kind === 'MR_MESH_SWITCH_HISTORY' || kind === 'MR_CHANNEL_BUSY') {
     return (item.fact.outcome === 'OBSERVED' || item.fact.outcome === 'RAW_ONLY')
-      && typeof item.fact.origin === 'string' && typeof item.fact.observation_semantics === 'string'
-      && isId(item.fact.task_id) && isId(item.fact.session_id) && isId(item.fact.source_id)
-      && isId(item.fact.generation_id) && Array.isArray(item.fact.observations)
+      && item.fact.origin === 'NATIVE_CAPTURE' && typeof item.fact.observation_semantics === 'string'
+      && isId(item.fact.task_id) && String(item.fact.task_id) === String(item.raw_ref.task_id)
+      && isId(item.fact.session_id) && String(item.fact.session_id) === String(item.raw_ref.collection_id)
+      && isId(item.fact.source_id) && String(item.fact.source_id) === String(item.source_id)
+      && isId(item.fact.generation_id) && String(item.fact.generation_id) === String(item.generation_id)
+      && Array.isArray(item.fact.observations)
       && typeof item.raw_ref.raw_locator === 'string'
   }
   return (item.fact.outcome === 'REPLY' || item.fact.outcome === 'NO_REPLY')
