@@ -350,15 +350,20 @@ def test_parent_continues_other_switch_child_after_exact_admission_fails_to_prep
      ("SWITCH_PORT_INVENTORY", ProductRuntimeSwitchPortCoordinator)],
 )
 def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(ordinary, monkeypatch, operation, coordinator_type):  # noqa: F811
-    from contextlib import contextmanager
+    from contextlib import closing, contextmanager
     from hashlib import sha256
+    import json
     from threading import Event
 
+    from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
-    from netconsole.backend import v2_persistent_catalog
+    from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
+    from netconsole.backend import v2_persistent_catalog, v2_product_tasks_history
+    from netconsole.backend.desktop_session import DesktopSessionMiddleware
     from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
     from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task, read_collection_task
 
     f = ordinary
     device = f.site.register_device(f"parent dispatch {operation}", kind="switch")
@@ -398,10 +403,17 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
         def send_command_timing(self, command, **kwargs):
             return payload.decode() if commands is None else commands[command]
 
+    close_at = None
+    exit_confirmed = False
+
     @contextmanager
     def session(slot, *, credential_provider, **kwargs):
         assert slot.approved_address == _Host.host
+        if close_at == "setup":
+            raise HostFitApSshCloseUnconfirmed("fixture SSH close pending", lambda: exit_confirmed)
         yield _Host()
+        if close_at == "exit":
+            raise HostFitApSshCloseUnconfirmed("fixture SSH close pending", lambda: exit_confirmed)
 
     monkeypatch.setattr(owner_module, "open_native_switch_ssh_session", session)
 
@@ -487,6 +499,43 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
         assert failed.session_id != evidence.session_id
         assert coordinator.read_current(**current_options) == current
 
+        if commands is None:
+            payload = _HEADER + _ROW + _END
+        else:
+            commands[switch_port_protocol._COMMANDS[1]] = _LLDP
+        for close_at, request_id in (("exit", "e" * 32), ("setup", "f" * 32)):
+            exit_confirmed = False
+            prepared = adapter.prepare_parent_child_target(
+                parent_task_id=9, child_ref=child_ref, scope=scope, identity=identity, request_id=request_id, admit=admit,
+            )
+            with pytest.raises(HostFitApSshCloseUnconfirmed):
+                adapter.dispatch_parent_child(prepared)
+            native = prepared.owner._drain_admission()
+            uncertain = adapter.read_parent_child(native.task_id, native.session_id)
+            assert uncertain.outcome == "DRAIN_UNCONFIRMED" and uncertain.fact_count is None
+            if close_at == "exit":
+                assert uncertain.raw_receipt_sha256
+                read_app = FastAPI()
+                read_app.add_middleware(DesktopSessionMiddleware, token="b" * 32)
+                v2_product_tasks_history.install_persisted_task_history(read_app, view, f.launch, f.runtime)
+                with TestClient(read_app) as read_client:
+                    denied = read_client.get(f"/api/v2/integer/tasks/history/{native.task_id}/raw", params={
+                        "site_id": str(f.site.site_id), "requested_launch_id": f.launch,
+                        "session_id": str(native.session_id), "receipt_sha256": uncertain.raw_receipt_sha256,
+                    }, headers={"X-NetConsole-Session": "b" * 32})
+                assert denied.status_code == 409, denied.text
+            else:
+                assert uncertain.raw_receipt_sha256 is None
+            exit_confirmed = True
+            assert service.recover(operation, device, address, request_id)
+            closed = adapter.read_parent_child(native.task_id, native.session_id)
+            assert (closed.outcome, closed.fact_count, closed.receipt_refs) == ("FAILED", None, uncertain.receipt_refs)
+            if close_at == "exit":
+                failed_with_raw = closed
+            else:
+                failed_without_raw = closed
+            assert coordinator.read_current(**current_options) == current
+
     # The parent can still reference the original receipts under a fresh
     # Product launch without the original switch owners attached.
     @contextmanager
@@ -501,11 +550,19 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
     restarted = runtime_admission.ProductRuntimeAdmission(f.runtime._selection, f.runtime._receipt, "8" * 32)
     query = {"site_id": str(f.site.site_id), "requested_launch_id": restarted.launch_id}
     headers = {"X-NetConsole-Session": "b" * 32}
-    with v2_persistent_catalog.open_v2_persistent_catalog(
-        restarted.enrollment, session_token="b" * 32, launch_id=restarted.launch_id,
-        live_static_enrollment=restarted.live_static_enrollment, runtime_admission=restarted,
-    ) as app, TestClient(app) as client:
-        for item, other in ((evidence, failed), (failed, evidence)):
+    stopped = FastAPI()
+    stopped.add_middleware(DesktopSessionMiddleware, token="b" * 32)
+    stopped_site = _ReadOnlySite(f.site.directory, f.site.site_id, Event(), domains=("tasks", "history"))
+    v2_product_tasks_history.install_closed_task_summaries(stopped, stopped_site, restarted.launch_id)
+    with (
+        v2_persistent_catalog.open_v2_persistent_catalog(
+            restarted.enrollment, session_token="b" * 32, launch_id=restarted.launch_id,
+            live_static_enrollment=restarted.live_static_enrollment, runtime_admission=restarted,
+        ) as app,
+        TestClient(app) as client,
+        TestClient(stopped) as stopped_client,
+    ):
+        for item, other in ((evidence, failed), (failed, evidence), (failed_with_raw, evidence)):
             launch_local = f"/api/v2/integer/collection-history/{item.task_id}/raw"
             assert client.get(launch_local, params=query, headers=headers).status_code == 403
             raw_path = f"/api/v2/integer/tasks/history/{item.task_id}/raw"
@@ -517,6 +574,74 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
             assert (rejected_output.encode() in replay.content) == (item.outcome == "RAW_ONLY")
             assert client.get(raw_path, params={**exact, "session_id": str(other.session_id)}, headers=headers).status_code == 409
             assert client.get(raw_path, params={**exact, "receipt_sha256": other.raw_receipt_sha256}, headers=headers).status_code == 409
+
+        raw_path = f"/api/v2/integer/tasks/history/{failed_with_raw.task_id}/raw"
+        exact = {**query, "session_id": str(failed_with_raw.session_id), "receipt_sha256": failed_with_raw.raw_receipt_sha256}
+        with restarted.hold_site() as (active_site, _, __):
+            item = read_collection_history_task(active_site, failed_with_raw.task_id)
+            before = read_collection_task(active_site, failed_with_raw.task_id)
+            assert (before.state, before.outcome, before.fact_count) == ("FAILED", "FAILED", None)
+            path = active_site.directory / "raw" / item.raw_locator
+        original_raw = path.read_bytes()
+        stopped_replay = stopped_client.get(raw_path, params=exact, headers=headers)
+        assert stopped_replay.status_code == 200, stopped_replay.text
+        assert stopped_replay.content == original_raw
+        receipt_path = path.with_suffix(".receipt")
+        original_receipt = receipt_path.read_bytes()
+        for damaged, original in ((path, original_raw), (receipt_path, original_receipt)):
+            damaged.write_bytes(original + b"tampered")
+            try:
+                assert client.get(raw_path, params=exact, headers=headers).status_code == 409
+            finally:
+                damaged.write_bytes(original)
+
+        pin = v2_product_tasks_history._pin_raw_object
+
+        def replaced_file(root, candidate, held, **options):
+            handle, identity = pin(root, candidate, held, **options)
+            return handle, "0" * 32 if candidate == path else identity
+
+        with monkeypatch.context() as patched:
+            patched.setattr(v2_product_tasks_history, "_pin_raw_object", replaced_file)
+            assert client.get(raw_path, params=exact, headers=headers).status_code == 409
+
+        metadata = json.loads(original_receipt)
+        metadata["request" if operation == "SWITCH_LLDP" else "capture"]["address_id"] += 1
+        changed_receipt = json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode("ascii")
+        changed_digest = sha256(changed_receipt).hexdigest()
+
+        def replace_indexed_receipt(body, digest):
+            receipt_path.write_bytes(body)
+            for domain, table in (("tasks", "collection_admissions"), ("history", "collection_history_index")):
+                with closing(f.site._open(domain, writable=True)) as db, db:
+                    db.execute(f"UPDATE {table} SET raw_receipt_sha256=? WHERE task_id=?", (digest, item.task_id))
+
+        replace_indexed_receipt(changed_receipt, changed_digest)
+        try:
+            for reader in (client, stopped_client):
+                assert reader.get(raw_path, params={**exact, "receipt_sha256": changed_digest}, headers=headers).status_code == 409
+        finally:
+            replace_indexed_receipt(original_receipt, item.raw_receipt_sha256)
+
+        with closing(f.site._open("tasks", writable=True)) as db, db:
+            original_error, = db.execute("SELECT error_code FROM collection_admissions WHERE task_id=?", (item.task_id,)).fetchone()
+            db.execute("UPDATE collection_admissions SET error_code='HOST_CLOSE_UNCONFIRMED' WHERE task_id=?", (item.task_id,))
+        try:
+            for reader in (client, stopped_client):
+                assert reader.get(raw_path, params=exact, headers=headers).status_code == 409
+        finally:
+            with closing(f.site._open("tasks", writable=True)) as db, db:
+                db.execute("UPDATE collection_admissions SET error_code=? WHERE task_id=?", (original_error, item.task_id))
+        assert client.get(raw_path, params=exact, headers=headers).content == original_raw
+        facts_route = "switch-lldp-neighbors" if operation == "SWITCH_LLDP" else "switch-port-facts"
+        assert client.get(raw_path.removesuffix("raw") + facts_route, params=exact, headers=headers).status_code == 409
+        assert client.get(f"/api/v2/integer/tasks/history/{failed_without_raw.task_id}/raw", params={
+            **query, "session_id": str(failed_without_raw.session_id), "receipt_sha256": item.raw_receipt_sha256,
+        }, headers=headers).status_code == 409
+        with restarted.hold_site() as (active_site, _, __):
+            assert read_collection_task(active_site, failed_without_raw.task_id).state == "FAILED"
+            assert read_collection_task(active_site, item.task_id) == before
+            assert read_collection_history_task(active_site, item.task_id) == item
 
 
 @pytest.mark.parametrize(
