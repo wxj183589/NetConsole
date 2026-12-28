@@ -2058,7 +2058,14 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             return json.loads(output.getvalue())["status"]
         assert start_cycle("PRIMARY","1"*32)=="failed"
         assert host.calls==1
-        assert start_cycle("BACKUP","2"*32)=="accepted"
+        activations = []
+        def publish_active():
+            assert host.calls == 1
+            persisted, = owner.cycle.read_resident_sessions(origin_launch_id=launch, cycle_id="2" * 32,
+                target_ids=((int(target["device_id"]), int(target["address_id"])),), period_seconds=5)
+            assert owner.cycle.snapshot()["rounds_started"] == 0 and persisted.state == "RUNNING"
+            activations.append(persisted.online_session_id)
+        owner.cycle.start_resident("2" * 32, cycles.parse_mesh_cycle_target(target), 5, before_dispatch=publish_active)
         cycle_path="/api/v2/integer/catalog/mesh-cycle/mr-mesh-link"
         cycle_params={"site_id":"8","requested_launch_id":launch}
         def wait_for(condition):
@@ -2095,12 +2102,14 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         assert first["last"]["task_id"]!=second["last"]["task_id"]
         online_id=first["online_session_id"]
         assert online_id.isdecimal() and second["online_session_id"]==online_id
+        assert activations == [int(online_id)]
         online_url=f"{cycle_path}/sessions/{online_id}"
         with TestClient(app) as client:
             page=client.get(online_url,params=cycle_params|{"limit":"1"})
             assert page.status_code==200 and page.headers["cache-control"]=="no-store",page.text
             page=page.json()
             assert page["state"]=="RUNNING" and page["target"]==target and page["next_round"]==1
+            assert "group" not in page
             history = client.get(f"{cycle_path}/sessions", params=cycle_params)
             assert history.status_code == 200 and history.json()["items"] == []
             head,=page["items"]
@@ -2138,6 +2147,13 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         with monkeypatch.context() as isolated:
             isolated.setattr(cycles,"ProductSshCredentialStore",lambda *_:pytest.fail("historical read opened credentials"))
             cycles.install_runtime_mesh_cycles(cold_app,view,cold_launch,scheduler=scheduler,mr=cold_owner,ac=None)
+            resident_scope = dict(origin_launch_id=launch, cycle_id="2" * 32,
+                                  target_ids=((int(target["device_id"]), int(target["address_id"])),), period_seconds=5)
+            original, = cold_owner.cycle.read_resident_sessions(**resident_scope)
+            assert str(original.online_session_id) == online_id and original.read_state(cold_launch) == "INTERRUPTED"
+            assert cold_owner.cycle.read_resident_sessions(**(resident_scope | {"origin_launch_id": cold_launch})) is None
+            with pytest.raises(PermissionError, match="original resident plan"):
+                cold_owner.cycle.read_resident_sessions(**(resident_scope | {"period_seconds": 6}))
             install_runtime_mr_history(cold_app,cold_runtime,lease_active=view.active)
             from netconsole.backend.v2_product_tasks_history import install_persisted_task_history
             install_persisted_task_history(cold_app,view,cold_launch,cold_runtime)
@@ -2527,6 +2543,15 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             evidence=owner.read_collection_evidence(int(member["last"]["task_id"]))
             assert evidence.payload==_RESPONSE and evidence.item.raw_receipt_sha256==member["last"]["raw_receipt_sha256"]
 
+        from netconsole.repositories.v2_online_mr_sessions import require_resident_mr_terminal
+        selected_ids = tuple((int(row["device_id"]), int(row["address_id"])) for row in (target, target2))
+        selected_endpoints = tuple((*ids, row["role"], row["address"])
+                                   for ids, row in zip(selected_ids, (target, target2), strict=True))
+        terminal_scope = dict(launch_id=launch, targets=selected_endpoints, period_seconds=5,
+                              source_id=local_source, generation_id=local_generation)
+        members = require_resident_mr_terminal(view, cycle_id="f" * 32, **terminal_scope)
+        assert tuple(str(member.online_session_id) for member in members) == tuple(group_ids)
+
         pair_url = f"{cycle_path}/sessions/groups/{launch}/{'f' * 32}"
         with monkeypatch.context() as isolated:
             isolated.setattr(cycles, "ProductSshCredentialStore", lambda *_: pytest.fail("group replay opened credentials"))
@@ -2539,7 +2564,8 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
                 assert [item["online_session_id"] for item in groups["members"]] == group_ids
                 assert [item["target"] for item in groups["members"]] == [target, target2]
                 assert cold.get(pair_url.replace(launch, cold_launch), params=cold_scope).status_code == 404
-                assert cold.get(pair_url.replace("f" * 32, "2" * 32), params=cold_scope).status_code == 404
+                assert cold.get(pair_url.replace("f" * 32, "0" * 32), params=cold_scope).status_code == 404
+                assert cold.get(pair_url.replace("f" * 32, "2" * 32), params=cold_scope).status_code == 409
                 for member, result in zip(groups["members"], group["members"], strict=True):
                     detail = cold.get(f"{cycle_path}/sessions/{member['online_session_id']}", params=cold_scope).json()
                     row, = detail["items"]
@@ -2579,6 +2605,22 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             response = TestClient(app).get(f"{cycle_path}/sessions/{member['online_session_id']}", params=cycle_params)
             assert response.status_code == 200 and response.json()["items"] == []
         assert start_group([target, target2], failed_group_id) == "failed"
+
+        rejected_id = "c1" * 16
+        selected_targets = tuple(cycles.parse_mesh_cycle_target(row) for row in (target, target2))
+        def reject_active():
+            sessions = owner.cycle.read_resident_sessions(origin_launch_id=launch, cycle_id=rejected_id,
+                target_ids=selected_ids, period_seconds=5)
+            assert tuple((member.device_id, member.address_id) for member in sessions) == selected_ids
+            assert owner.cycle.snapshot()["rounds_started"] == 0
+            raise PermissionError("fixture resident activation publication failed")
+        with pytest.raises(PermissionError, match="activation publication failed"):
+            owner.cycle.start_resident(rejected_id, selected_targets, 5, before_dispatch=reject_active)
+        rejected = wait_for(lambda snap: not snap["active"])
+        assert rejected["cycle_id"] == rejected_id and rejected["rounds_started"] == 0
+        assert owner.cycle.shutdown_drained and not owner._cycle_reservations
+        sessions = require_resident_mr_terminal(view, cycle_id=rejected_id, **terminal_scope)
+        assert tuple(member.state for member in sessions) == ("STOPPED", "STOPPED")
 
         assert TestClient(app).get("/api/v2/integer/history-index/mr-mesh",params=history_params | {"role":"PRIMARY"}).status_code==403
         raw_path=site.directory/"raw"/f"mr_mesh_link/session-{item['session_id']}/1.raw"

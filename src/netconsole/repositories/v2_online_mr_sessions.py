@@ -8,9 +8,11 @@ from time import time_ns
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import _mr_online_session_schema_ready, _verify_exact_table
 from netconsole.repositories.v2_persistent_collection_tasks import (
+    _COLLECTION_TASK_STATUS_SELECT,
     _HOST_CLOSE_CONFIRMED_PREFIX,
     CollectionAdmission,
     CollectionHistoryItem,
+    _collection_task_status,
     _commit_collection_finish,
     _insert_collection_admission,
     _prepare_collection_finish,
@@ -19,6 +21,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     _tasks_history_transaction,
     _tasks_transaction,
     _validate_scope,
+    _verify_collection_schema,
 )
 
 _OPERATION = "MR_MESH_LINK"
@@ -53,6 +56,7 @@ class OnlineMrSession:
     closed_at_ns: int | None
     group_cycle_id: str | None = None
     group_position: int | None = None
+    group_size: int | None = None
 
     def read_state(self, current_launch_id: str) -> str:
         if self.state == "RUNNING" and self.launch_id != current_launch_id:
@@ -99,8 +103,10 @@ def _group_schema_ready(db):
 
 def _session_select(db):
     if _group_schema_ready(db):
-        return (f"SELECT {_SESSION_COLUMNS},g.cycle_id,g.position FROM mr_online_sessions AS m "
-                "LEFT JOIN mr_online_cycle_members AS g USING(online_session_id)")
+        return f"""SELECT {_SESSION_COLUMNS},g.cycle_id,g.position,
+                   NULLIF((SELECT count(*) FROM mr_online_cycle_members AS members
+                           WHERE members.launch_id=g.launch_id AND members.cycle_id=g.cycle_id),0)
+                   FROM mr_online_sessions AS m LEFT JOIN mr_online_cycle_members AS g USING(online_session_id)"""
     return _SESSION_SELECT
 
 
@@ -134,8 +140,9 @@ def create_online_mr_session(site, *, launch_id, device_id, address_id, role, ad
 def create_online_mr_group(site, *, launch_id, cycle_id, targets, period_seconds):
     _launch(launch_id)
     _cycle(cycle_id)
-    if len(targets) != 2 or targets[0][0] == targets[1][0] or targets[0][1] == targets[1][1]:
-        raise ValueError("exact Online MR group requires two distinct devices and management addresses")
+    if not 1 <= len(targets) <= 2 or (len(targets) == 2 and (
+            targets[0][0] == targets[1][0] or targets[0][1] == targets[1][1])):
+        raise ValueError("exact Online MR cycle requires one or two distinct devices and management addresses")
     for target in targets:
         _validate_target(*target, period_seconds)
     with _tasks_transaction(site) as db:
@@ -149,7 +156,7 @@ def create_online_mr_group(site, *, launch_id, cycle_id, targets, period_seconds
                 "INSERT INTO mr_online_cycle_members(launch_id,cycle_id,position,online_session_id) VALUES(?,?,?,?)",
                 (launch_id, cycle_id, position, online_id),
             )
-        return _read_group(db, site, launch_id, cycle_id)
+        return _read_group(db, site, launch_id, cycle_id, member_count=len(targets))
 
 
 def _cycle(cycle_id):
@@ -158,7 +165,7 @@ def _cycle(cycle_id):
     return cycle_id
 
 
-def _read_group(db, site, launch_id, cycle_id):
+def _read_group(db, site, launch_id, cycle_id, *, member_count):
     rows = db.execute(
         f"""SELECT {_SESSION_COLUMNS},g.cycle_id,g.position
             FROM mr_online_cycle_members AS g LEFT JOIN mr_online_sessions AS m USING(online_session_id)
@@ -166,28 +173,109 @@ def _read_group(db, site, launch_id, cycle_id):
     ).fetchall()
     if not rows:
         return None
-    members = tuple(OnlineMrSession(site.site_id, *row) for row in rows)
-    if (tuple(member.group_position for member in members) != (1, 2)
+    members = tuple(OnlineMrSession(site.site_id, *row, len(rows)) for row in rows)
+    if (tuple(member.group_position for member in members) != tuple(range(1, member_count + 1))
             or any(member.launch_id != launch_id for member in members)
-            or len({member.device_id for member in members}) != 2
-            or len({member.address_id for member in members}) != 2
-            or members[0].period_seconds != members[1].period_seconds):
+            or len({member.device_id for member in members}) != member_count
+            or len({member.address_id for member in members}) != member_count
+            or len({member.period_seconds for member in members}) != 1):
         raise ValueError("Online MR group members differ from the original cycle")
     for member in members:
         _validate_target(member.device_id, member.address_id, member.role, member.address, member.period_seconds)
     return members
 
 
-def read_online_mr_group(site, *, launch_id, cycle_id):
+def _read_cycle(site, *, launch_id, cycle_id, member_count):
     _require_collection_domains(site, "tasks")
     _launch(launch_id)
     _cycle(cycle_id)
     with site.transaction_guard(), closing(site._open("tasks")) as db:
         db.execute("BEGIN")
         _require_schema(db)
-        members = _read_group(db, site, launch_id, cycle_id) if _group_schema_ready(db) else None
+        members = (_read_group(db, site, launch_id, cycle_id, member_count=member_count)
+                   if _group_schema_ready(db) else None)
     if not site.active():
         raise PermissionError("Online MR group read ended with its lease")
+    return members
+
+
+def read_online_mr_group(site, *, launch_id, cycle_id):
+    return _read_cycle(site, launch_id=launch_id, cycle_id=cycle_id, member_count=2)
+
+
+def read_online_mr_resident_cycle(site, *, launch_id, cycle_id, target_ids, period_seconds):
+    """Read only the exact Sessions admitted for a verified resident plan selection."""
+    if not 1 <= len(target_ids) <= 2 or type(period_seconds) is not int or not 5 <= period_seconds <= 3600:
+        raise ValueError("exact resident Online MR targets and period required")
+    expected = tuple((require_id(device_id), require_id(address_id)) for device_id, address_id in target_ids)
+    members = _read_cycle(site, launch_id=launch_id, cycle_id=cycle_id, member_count=len(expected))
+    if members is not None and (
+            tuple((member.device_id, member.address_id) for member in members) != expected
+            or any(member.period_seconds != period_seconds for member in members)):
+        raise PermissionError("Online MR cycle differs from the original resident plan targets or period")
+    return members
+
+
+def _require_resident_rounds_terminal(tasks, history, site_id, member, source):
+    rounds = tasks.execute(
+        """SELECT r.round_number,r.task_id,r.session_id,r.confirmed,a.device_id,a.address_id,a.role
+             FROM mr_online_session_rounds AS r LEFT JOIN collection_admissions AS a USING(task_id)
+            WHERE r.online_session_id=? ORDER BY r.round_number""",
+        (member.online_session_id,),
+    )
+    endpoint = member.device_id, member.address_id, member.role
+    for expected_round, (number, task_id, session_id, confirmed, device_id, address_id, role) in enumerate(rounds, 1):
+        if number != expected_round or confirmed != 1 or (device_id, address_id, role) != endpoint:
+            raise PermissionError("resident MR cycle has an unconfirmed or different round")
+        task = tasks.execute(_COLLECTION_TASK_STATUS_SELECT + " WHERE ca.task_id=?", (task_id,)).fetchone()
+        terminal = history.execute(
+            """SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,
+                      observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator
+                 FROM collection_history_index WHERE task_id=?""", (task_id,),
+        ).fetchone()
+        if (task is None or task[:3] != (task_id, session_id, _OPERATION) or task[11:13] != source
+                or _collection_task_status(task).state != _TERMINAL.get(task[4])
+                or (task[4] in {"OBSERVED", "RAW_ONLY"} and task[7] is None)
+                or terminal != (task_id, session_id, site_id, _OPERATION, *source, *endpoint,
+                                task[6], task[4], task[5], *task[7:11])):
+            raise PermissionError("resident MR round differs from its Tasks or History terminal evidence")
+
+
+def require_resident_mr_terminal(site, *, launch_id, cycle_id, targets, period_seconds, source_id, generation_id,
+                                 retired_owner_closed=False):
+    """Reconcile the exact persisted cycle after the caller verifies its plan and owner exit."""
+    _require_collection_domains(site, "tasks", "history")
+    _launch(launch_id)
+    _cycle(cycle_id)
+    if type(targets) is not tuple or not 1 <= len(targets) <= 2 or type(retired_owner_closed) is not bool:
+        raise ValueError("one or two exact resident MR endpoints and verified close state required")
+    for target in targets:
+        if type(target) is not tuple or len(target) != 4:
+            raise ValueError("exact resident MR endpoint required")
+        _validate_target(*target, period_seconds)
+    source = require_id(source_id), require_id(generation_id)
+    acceptable = {"STOPPED", "PARTIAL", "FAILED", "ROUND_LIMIT"}
+    if retired_owner_closed:
+        acceptable.update({"RUNNING", "DRAIN_UNCONFIRMED"})
+    with site.transaction_guard(), closing(site._open("tasks")) as tasks, closing(site._open("history")) as history:
+        tasks.execute("BEGIN")
+        history.execute("BEGIN")
+        _require_schema(tasks)
+        members = (_read_group(tasks, site, launch_id, cycle_id, member_count=len(targets))
+                   if _group_schema_ready(tasks) else None)
+        if members is not None:
+            _verify_collection_schema(tasks, "tasks")
+            _verify_collection_schema(history, "history")
+            for member, endpoint in zip(members, targets, strict=True):
+                if ((member.device_id, member.address_id, member.role, member.address) != endpoint
+                        or member.period_seconds != period_seconds):
+                    raise PermissionError("resident MR cycle differs from its exact plan endpoints or period")
+                if (member.state not in acceptable or (member.state == "RUNNING") != (member.closed_at_ns is None)
+                        or (member.closed_at_ns is not None and member.closed_at_ns < member.created_at_ns)):
+                    raise PermissionError("resident MR session drain is unconfirmed")
+                _require_resident_rounds_terminal(tasks, history, site.site_id, member, source)
+    if not site.active():
+        raise PermissionError("resident MR terminal read ended with its lease")
     return members
 
 
