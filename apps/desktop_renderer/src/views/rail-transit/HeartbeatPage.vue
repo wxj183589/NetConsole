@@ -221,7 +221,7 @@ async function loadNativeHistory(afterSequence?: IntegerWireId): Promise<void> {
 }
 async function loadNativeHistoryRaw(item: IntegerHeartbeatHistoryItem): Promise<void> {
   const scope = nativeScope.value, historyScope = nativeHistoryScope.value
-  const selected = nativeHistory.value.find(row => String(row.sequence) === String(item.sequence) && row.projection === 'RAW_ONLY')
+  const selected = nativeHistory.value.find(row => String(row.sequence) === String(item.sequence) && row.projection === item.projection)
   if (!scope || !historyScope || !selected || !isCurrentNativeScope(scope) || nativeRawHistorySequence.value !== null) return
   nativeRawHistoryRequest?.abort()
   const request = nativeRawHistoryRequest = new AbortController()
@@ -242,7 +242,7 @@ async function loadNativeHistoryRaw(item: IntegerHeartbeatHistoryItem): Promise<
 async function saveNativeHistoryRaw(item: IntegerHeartbeatHistoryItem): Promise<void> {
   const scope = nativeScope.value, historyScope = nativeHistoryScope.value
   const sequence = String(item.sequence)
-  const selected = nativeHistory.value.find(row => String(row.sequence) === sequence && row.projection === 'RAW_ONLY')
+  const selected = nativeHistory.value.find(row => String(row.sequence) === sequence && row.projection === item.projection)
   if (!scope || !historyScope || !selected || nativeRawHistory.value?.sequence !== sequence
     || !isCurrentNativeScope(scope) || nativeRawHistorySaveSequence.value !== null) return
   nativeRawHistorySaveSequence.value = sequence
@@ -671,13 +671,17 @@ const metrics = computed(() => {
         </div>
         <el-alert v-if="nativeHistoryError" :title="nativeHistoryError" type="error" :closable="false" />
         <table v-if="nativeVisibleHistory.length" class="native-heartbeat-table" data-testid="mature-heartbeat-history">
-          <thead><tr><th>管理角色</th><th>接收时间</th><th>结果</th><th>RTT (ms)</th><th>超时 (ms)</th></tr></thead>
+          <thead><tr><th>管理角色</th><th>接收时间</th><th>结果</th><th>RTT (ms)</th><th>超时 (ms)</th><th>Raw</th></tr></thead>
           <tbody><tr v-for="item in nativeVisibleHistory" :key="String(item.sequence)">
-            <template v-if="item.fact"><td>{{ item.fact.role === 'PRIMARY' ? '主用' : '备用' }}</td><td>{{ formatUserDateTime(item.fact.received_at) }}</td><td>{{ item.fact.outcome === 'REPLY' ? '成功' : '未收到回复' }}</td><td>{{ item.fact.rtt_ms ?? '—' }}</td><td>{{ item.fact.timeout_ms }}</td></template>
-            <template v-else><td colspan="5">
+            <template v-if="item.fact"><td>{{ item.fact.role === 'PRIMARY' ? '主用' : '备用' }}</td><td>{{ formatUserDateTime(item.fact.received_at) }}</td><td>{{ item.fact.outcome === 'REPLY' ? '成功' : '未收到回复' }}</td><td>{{ item.fact.rtt_ms ?? '—' }}</td><td>{{ item.fact.timeout_ms }}</td><td>
+              <el-button size="small" :data-testid="'heartbeat-history-raw-' + item.sequence" :loading="nativeRawHistorySequence === String(item.sequence)" :disabled="nativeRawHistorySequence !== null" @click="loadNativeHistoryRaw(item)">查看 Raw</el-button>
+              <el-button v-if="nativeRawHistory?.sequence === String(item.sequence)" size="small" :data-testid="'heartbeat-history-save-raw-' + item.sequence" :loading="nativeRawHistorySaveSequence === String(item.sequence)" :disabled="nativeRawHistorySaveSequence !== null" @click="saveNativeHistoryRaw(item)">保存 Raw</el-button>
+              <pre v-if="nativeRawHistory?.sequence === String(item.sequence)" class="native-heartbeat-raw" :data-testid="'heartbeat-raw-' + item.sequence">{{ nativeRawHistory.text }}</pre>
+            </td></template>
+            <template v-else><td colspan="6">
               <span>已保留原始证据，暂无可显示事实</span>
-              <el-button size="small" :loading="nativeRawHistorySequence === String(item.sequence)" :disabled="nativeRawHistorySequence !== null" @click="loadNativeHistoryRaw(item)">查看 Raw</el-button>
-                <el-button v-if="nativeRawHistory?.sequence === String(item.sequence)" size="small" :loading="nativeRawHistorySaveSequence === String(item.sequence)" :disabled="nativeRawHistorySaveSequence !== null" @click="saveNativeHistoryRaw(item)">保存 Raw</el-button>
+              <el-button size="small" :data-testid="'heartbeat-history-raw-' + item.sequence" :loading="nativeRawHistorySequence === String(item.sequence)" :disabled="nativeRawHistorySequence !== null" @click="loadNativeHistoryRaw(item)">查看 Raw</el-button>
+                <el-button v-if="nativeRawHistory?.sequence === String(item.sequence)" size="small" :data-testid="'heartbeat-history-save-raw-' + item.sequence" :loading="nativeRawHistorySaveSequence === String(item.sequence)" :disabled="nativeRawHistorySaveSequence !== null" @click="saveNativeHistoryRaw(item)">保存 Raw</el-button>
               <pre v-if="nativeRawHistory?.sequence === String(item.sequence)" class="native-heartbeat-raw" :data-testid="`heartbeat-raw-${item.sequence}`">{{ nativeRawHistory.text }}</pre>
             </td></template>
           </tr></tbody>

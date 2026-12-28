@@ -87,13 +87,24 @@ export type IntegerHeartbeatHistoryItem = {
 const RAW_SHA256 = /^[0-9a-f]{64}$/
 const DESKTOP_SESSION_HEADER = 'X-NetConsole-Session'
 
-/** Fetches only an explicitly selected, approved RAW_ONLY prior-run slot. */
+function canonicalHeartbeatHistoryId(value: unknown): string | null {
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? String(value) : null
+  return typeof value === 'string' && validIntegerId(value) ? value : null
+}
+
+/** Fetches the Raw evidence for one explicitly selected, approved prior-run slot. */
 export async function getIntegerHeartbeatHistoryRaw(
   scope: IntegerHeartbeatScope, priorLaunchId: string, runId: string, item: IntegerHeartbeatHistoryItem,
   signal?: AbortSignal,
 ): Promise<Uint8Array> {
   if (
-    item?.projection !== 'RAW_ONLY' || item.fact !== null
+    (item?.projection !== 'RAW_ONLY' && item?.projection !== 'FACT')
+    || (item.projection === 'RAW_ONLY' ? item.fact !== null : (
+      item.fact === null
+      || canonicalHeartbeatHistoryId(item.fact.sequence) !== canonicalHeartbeatHistoryId(item.sequence)
+      || canonicalHeartbeatHistoryId(item.fact.run_id) !== runId
+      || canonicalHeartbeatHistoryId(item.fact.site_id) !== String(scope.siteId)
+    ))
     || !integerHeartbeatIdText(item.sequence)
     || priorLaunchId.length !== 32 || !/^[0-9a-f]{32}$/.test(priorLaunchId) || priorLaunchId === scope.launchId
     || !validIntegerId(runId) || runId !== runId.trim()

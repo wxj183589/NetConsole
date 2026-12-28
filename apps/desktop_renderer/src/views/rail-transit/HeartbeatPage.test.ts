@@ -270,6 +270,41 @@ describe('persisted heartbeat UI', () => {
     } finally { wrapper.unmount() }
   })
 
+  it('replays and saves the exact Raw slot for a FACT history row after an explicit click', async () => {
+    const scope = { siteId: '41', launchId: 'a'.repeat(32) }
+    const historyScope = { site_id: scope.siteId, launch_id: scope.launchId, prior_launch_id: 'b'.repeat(32), run_id: '8' }
+    runtime.config = { integerPersistentReadOnly: scope }
+    setActiveSiteContext({ site_id: scope.siteId, display_name: 'Synthetic site', revision: 'r1' })
+    nativeApi.status.mockResolvedValue({ ...historyScope, state: 'READY', drained: true, drain_unconfirmed: false })
+    nativeApi.historyScope.mockResolvedValue(historyScope)
+    const item = { sequence: 2, projection: 'FACT' as const, fact: {
+      run_id: '8', sequence: 2, site_id: '41', source_id: '3', generation_id: '4', device_id: '5', address_id: '6',
+      role: 'PRIMARY' as const, received_at: '2026-12-22T00:00:00.000Z', probe_sequence: '1',
+      outcome: 'REPLY' as const, rtt_ms: 12, timeout_ms: 100,
+    } }
+    nativeApi.history.mockResolvedValue({ items: [item], has_more: false, next_cursor: null })
+    nativeApi.historyRaw.mockResolvedValue(new TextEncoder().encode('verified fact raw\r\n'))
+    fileDownload.download.mockResolvedValue({ status: 'saved', filePath: 'heartbeat-8-2.raw' })
+    const wrapper = shallowMount(HeartbeatPage, { props: props as never, global })
+    try {
+      await flushPromises()
+      await wrapper.findAll('button').find(button => button.text() === '读取历史记录')!.trigger('click')
+      await flushPromises()
+      expect(nativeApi.historyRaw).not.toHaveBeenCalled()
+      await wrapper.get('[data-testid="heartbeat-history-raw-2"]').trigger('click')
+      await flushPromises()
+      expect(nativeApi.historyRaw).toHaveBeenCalledWith(scope, historyScope.prior_launch_id, historyScope.run_id, item, expect.any(AbortSignal))
+      expect(wrapper.get('[data-testid="heartbeat-raw-2"]').text()).toContain('verified fact raw')
+      await wrapper.get('[data-testid="heartbeat-history-save-raw-2"]').trigger('click')
+      await flushPromises()
+      expect(fileDownload.download).toHaveBeenCalledWith(expect.objectContaining({
+        apiPath: '/api/v2/integer/heartbeat/history',
+        query: { site_id: '41', launch_id: scope.launchId, prior_launch_id: historyScope.prior_launch_id, run_id: '8', sequence: '2' },
+        suggestedName: 'heartbeat-8-2.raw',
+      }))
+    } finally { wrapper.unmount() }
+  })
+
   it('aborts and clears a prior Raw replay when native history is reinitialized', async () => {
     const scope = { siteId: '41', launchId: 'a'.repeat(32) }
     const historyScope = { site_id: scope.siteId, launch_id: scope.launchId, prior_launch_id: 'b'.repeat(32), run_id: '8' }
