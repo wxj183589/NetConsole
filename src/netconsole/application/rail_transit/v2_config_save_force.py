@@ -2,6 +2,7 @@
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
+import re
 from threading import Event
 from time import time_ns
 
@@ -21,7 +22,22 @@ from netconsole.services.device_command_profile_service import (
 _COMMAND = "save force"
 _ROLES = {"ac": "AC", "switch": "SW", "mr": "MR"}
 _RESULT_LIMIT = 128 * 1024
-_H3C_SUCCESS = "save the current configuration successfully."
+_SAVE_FORCE_SUCCESS = re.compile(
+    r"^(?:save the current configuration successfully|"
+    r"saved the current configuration to mainboard device successfully)\.$",
+    re.IGNORECASE,
+)
+_SAVE_FORCE_PROGRESS = (
+    re.compile(r"^validating file\. please wait\.+$", re.IGNORECASE),
+    re.compile(r"^saving docker files need some time\.$", re.IGNORECASE),
+    re.compile(r"^saving docker files\.+$", re.IGNORECASE),
+    re.compile(r"^done\.$", re.IGNORECASE),
+)
+_SAVE_FORCE_COMMAND_ECHO = re.compile(
+    r"^(?:save force|(?:<[^<>\r\n]{1,128}>|\[[^\[\]\r\n]{1,128}\])\s*save force)$",
+    re.IGNORECASE,
+)
+_SAVE_FORCE_PROMPT = re.compile(r"^(?:<[^<>\r\n]{1,128}>|\[[^\[\]\r\n]{1,128}\])$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,10 +88,22 @@ def _publish(persist, scope, phase, *, response=None, attempt_receipt=None):
 
 
 def _confirmed_response(output):
-    normalized = _ANSI_CONTROL.sub("", output)
-    lines = {line.strip().casefold() for line in normalized.splitlines()}
-    return (_H3C_SUCCESS in lines and not _has_incomplete_marker(output)
-            and not any("failed" in line or line.endswith("[y/n]") for line in lines))
+    if type(output) is not str or not output or _has_incomplete_marker(output):
+        return False
+
+    normalized = _ANSI_CONTROL.sub("", output).replace("\ufeff", "")
+    lines = [" ".join(line.split()) for line in normalized.splitlines() if line.strip()]
+    successes = [line for line in lines if _SAVE_FORCE_SUCCESS.fullmatch(line)]
+    if len(successes) != 1:
+        return False
+
+    return all(
+        _SAVE_FORCE_SUCCESS.fullmatch(line)
+        or _SAVE_FORCE_COMMAND_ECHO.fullmatch(line)
+        or _SAVE_FORCE_PROMPT.fullmatch(line)
+        or any(pattern.fullmatch(line) for pattern in _SAVE_FORCE_PROGRESS)
+        for line in lines
+    )
 
 
 def execute_approved_config_save_force(
