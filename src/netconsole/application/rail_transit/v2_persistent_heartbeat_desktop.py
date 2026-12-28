@@ -24,11 +24,11 @@ from netconsole.repositories.v2_persistent_heartbeat_facts import (
     read_native_heartbeat_facts, require_current_heartbeat_target,
 )
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    CollectionAdmission, _require_committed_admission, admit_collection_task,
-    finish_collection_task, read_collection_task, transition_collection_task,
+    MAX_NATIVE_HEARTBEAT_SLOTS, CollectionAdmission, _require_committed_admission,
+    admit_running_native_heartbeat_window, finish_collection_task, read_collection_task,
 )
 
-_MAX_SLOTS = 32
+_MAX_SLOTS = MAX_NATIVE_HEARTBEAT_SLOTS
 _MAX_WINDOW_MS = 60_000
 _FACT_FIELDS = (
     "run_id", "sequence", "site_id", "source_id", "generation_id", "device_id", "address_id",
@@ -130,17 +130,11 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
                     # exact same-run snapshot; all native Raw preflights have
                     # succeeded and the independently claimed run is still unused.
                     read_native_heartbeat_facts(site, tuple((slot.scope()[:2], None) for slot in self.approval.slots))
-                    admissions = tuple(
-                        admit_collection_task(
-                            site, operation="HEARTBEAT", session_id=None,
-                            source_id=slot.source_id, generation_id=slot.generation_id,
-                            device_id=slot.device_id, address_id=slot.address_id, role=slot.role,
-                        )
-                        for slot in self.approval.slots
+                    admissions = admit_running_native_heartbeat_window(
+                        site, slot_count=len(self.approval.slots),
+                        source_id=first.source_id, generation_id=first.generation_id,
+                        device_id=first.device_id, address_id=first.address_id, role=first.role,
                     )
-                    for admission in admissions:
-                        transition_collection_task(site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
-                        transition_collection_task(site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
                     self._collection_tasks = [
                         {"task_id": admission.task_id, "session_id": admission.session_id,
                          "operation": admission.operation, "state": "RUNNING", "outcome": None,

@@ -1540,6 +1540,76 @@ def test_direct_heartbeat_queued_stop_does_not_publish_false_admission(monkeypat
     assert owned.collector_guard_drained
 
 
+@pytest.mark.parametrize("fault", ["insert", "transition"])
+def test_direct_heartbeat_rolls_back_a_partially_written_window(monkeypatch, tmp_path, enrolled, fault):  # noqa: F811
+    import sqlite3
+    from contextlib import closing
+
+    from netconsole.repositories import v2_persistent_collection_tasks as tasks
+
+    owned, leaf, _, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    inserted = []
+    running = []
+    capture_attempted = Event()
+    insert = tasks._insert_collection_admission
+    transition = tasks._transition_collection_task_in_transaction
+
+    def insert_slot(db, values, operation, role, stamp):
+        admission = insert(db, values, operation, role, stamp)
+        if operation == "HEARTBEAT":
+            inserted.append(admission.task_id)
+            if fault == "insert" and len(inserted) == 2:
+                raise sqlite3.OperationalError("injected failure after inserting the second Heartbeat slot")
+        return admission
+
+    def transition_slot(db, admission, expected, state):
+        transition(db, admission, expected, state)
+        if admission.operation == "HEARTBEAT" and state == "RUNNING":
+            running.append(admission.task_id)
+            if fault == "transition" and len(running) == 2:
+                raise sqlite3.OperationalError("injected failure after starting the second Heartbeat slot")
+
+    def unexpected_capture(**_kwargs):
+        capture_attempted.set()
+        pytest.fail("rolled-back window must not launch")
+
+    monkeypatch.setattr(tasks, "_insert_collection_admission", insert_slot)
+    monkeypatch.setattr(tasks, "_transition_collection_task_in_transaction", transition_slot)
+    monkeypatch.setattr(adapter, "run_fping_v5_json", unexpected_capture)
+    token = "a" * 32
+    headers = {"x-netconsole-session": token}
+    params = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
+    chosen = {"device_id": "11", "address_id": "22"}
+    base = "/api/v2/integer/"
+    with catalog.open_v2_persistent_catalog(
+        owned.enrollment, session_token=token, launch_id=owned.launch_id,
+        runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        assert client.post(base + "runtime/local-source", params=params, headers=headers, json=chosen).status_code == 200
+        failed = client.post(base + "heartbeat/start", params=params, headers=headers, json=chosen)
+        assert failed.status_code == 503, failed.text
+        stopped = client.post(base + "unattended/stop", params=params, headers=headers)
+        assert stopped.status_code == 200 and stopped.json()["state"] == "DRAINED", stopped.text
+        assert owned.collector_guard_drained
+
+    assert not capture_attempted.is_set()
+    assert len(inserted) >= 2
+    if fault == "transition":
+        assert running == inserted[:2]
+    run, = (leaf / "raw" / "heartbeat").glob("run-*")
+    assert {path.name: path.read_bytes() for path in run.iterdir()} == {
+        f"{sequence}.{suffix}": b""
+        for sequence in range(1, 17) for suffix in ("raw", "receipt")
+    }
+    with closing(sqlite3.connect(leaf / "history.sqlite3")) as db:
+        assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM collection_history_index").fetchone() == (0,)
+    with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db:
+        assert db.execute("SELECT state FROM tasks ORDER BY task_id").fetchall() == []
+        assert db.execute("SELECT count(*) FROM sessions").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM collection_admissions").fetchone() == (0,)
+
+
 def test_runtime_heartbeat_high_water_streams_all_names_without_changing_recovery_authority(tmp_path):
     import re
     from netconsole.backend.v2_product_runtime_heartbeat import _scan_runtime_heartbeat_high_water
