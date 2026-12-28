@@ -65,6 +65,16 @@
 - `ce82b4120` 的 A095、E094、C085 等交叉回归为 123 项通过、1 项跳过。A095 补充消费者回归为 51 项通过、11 项跳过，E094 补充回归 32 项通过。C085 最终版 `d9da919b9` 独立定向 46 项通过、1 项跳过。
 - D084/D085 定向 Electron 90 项通过、Node 31 项通过及 13 项跳过、Renderer 207 项通过、Python 51 项通过及 11 项跳过，两端类型通过。B086 定向 9 项通过。F099 定向 Python 14 项通过、1 项跳过。架构检查的 5/12 项既有失败未命中本批生产路径。
 
+### `44b268033` 核对的正式调用链
+
+| 切片 | P0 缺口 | 源码与定向证据 |
+| --- | --- | --- |
+| B110 `0fbc813d9` | P0-07 | [地面历史回放](../../apps/desktop_renderer/src/components/ground-unattended/GroundNativeHistoryPlayback.vue) 为已核证的单地址 Syslog 记录提供 Raw 预览，通过 [Syslog Raw 客户端](../../apps/desktop_renderer/src/api/v2CopySyslogHistory.ts) 检查回执、字节长度和摘要。切换筛选条件时取消旧请求。[Renderer 用例](../../apps/desktop_renderer/src/components/ground-unattended/GroundNativeHistoryPlayback.test.ts) 覆盖预览和失败重试。 |
+| C098 `8a51b0c2e` | P0-05 | [FIT-AP 历史读回](../../src/netconsole/backend/v2_persistent_fit_ap_resources.py) 使用 [状态事件投影](../../src/netconsole/application/rail_transit/v2_fit_ap_snapshot_events.py)。前后快照的已知序列号冲突时记录 `AP_SERIAL_CONFLICT`，跳过该状态事件。[持久资源测试](../../tests/test_v2_persistent_fit_ap_resources.py) 覆盖拒绝及冲突原因。 |
+| A109 `44b268033` | P0-03、P0-05 | [AC 批次 Owner](../../src/netconsole/backend/v2_product_runtime_ac_resources.py) 在原生 SSH 关闭未确认时保留 Scheduler 和 Raw 资源，核证同一任务的终态后才完成停机确认。[AC Runtime](../../tests/test_v2_product_runtime_ac_resources.py)、[任务历史](../../tests/test_v2_product_tasks_history_exact.py) 和 [Catalog 停机](../../tests/test_v2_persistent_catalog.py) 的 4 个正式提交定向用例通过，使用合成数据。 |
+
+三项切片仍沿用各自 P0 缺口的 PARTIAL 状态。Windows、真实设备和现场接管均待核验。
+
 ## 历史验证记录
 
 - 早期候选基线 11-file suite 为 393 passed、11 failed，11 项失败在固定干净 aa9 基线的相同节点复现。F087 定向为 167 passed、1 skipped，Renderer 4 files 为 10 passed，vue-tsc PASS。
@@ -84,5 +94,5 @@
 
 1. 先完成 P0-01、P0-02、P0-03 和 P0-04 的生产调用链。
 2. 同步推进 P0-05、P0-06 和 P0-07 的真实设备与证据闭环。
-3. 完成 P0-08、P0-09 后再评估 V1 停止日常使用的条件。
+3. 完成 P0-08、P0-09 并记录 V2 独立接管和 V1 现场停用的核验结果。
 4. P0-10 保持接口和来源身份准备，不把批量导入作为当前研发门禁。
