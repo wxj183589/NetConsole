@@ -75,6 +75,8 @@
 
 三项切片仍沿用各自 P0 缺口的 PARTIAL 状态。Windows、真实设备和现场接管均待核验。
 
+A112 已进入主线 `9af0632f8`，对应 P0-03、P0-05，均为 PARTIAL。[地面无人值守入口](../../apps/desktop_renderer/src/views/rail-transit/GroundNativeEntry.vue)可从当前窗口手工启停 AC 资源周期，[AC 资源 Owner](../../src/netconsole/backend/v2_product_runtime_ac_resources.py)在周期等待和停机未确认时拒绝单次采集准备，已有单次准备也会阻止地面周期准入。排空确认后可重新准备。[运行时用例](../../tests/test_v2_product_runtime_ac_resources.py)核验两轮 Task、Raw 和 History，拒绝请求时无新增 Task 或 Raw，已保存计划仍拒绝 AC 资源目标。Windows GUI、真实设备和现场长稳待验。
+
 ## 历史验证记录
 
 - 早期候选基线 11-file suite 为 393 passed、11 failed，11 项失败在固定干净 aa9 基线的相同节点复现。F087 定向为 167 passed、1 skipped，Renderer 4 files 为 10 passed，vue-tsc PASS。
