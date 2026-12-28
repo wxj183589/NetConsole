@@ -36,7 +36,12 @@ def prior_closed(monkeypatch,request):
     root_fields={"schema":1,"profile":"integer-v2","state":"READY","site_schema":3,
                  "root_volume_id":env.receipt.root_volume_id,"root_file_id":env.receipt.root_file_id,
                  "static_snapshot_sha256":env.receipt.static_snapshot_sha256}
-    if request.param is True:
+    online_mr = request.param in {"online-mr-primary", "online-mr-additive"}
+    if online_mr:
+        with sqlite3.connect(source.directory / "tasks.sqlite3") as db:
+            db.execute("DROP TABLE mr_online_session_rounds")
+            db.execute("DROP TABLE mr_online_sessions")
+    if request.param is True or request.param == "online-mr-additive":
         primary=1
         primary_marker=_wire({**root_fields,"kind":"netconsole-v2-persistent","site_id":primary})
         (env.receipt.root/".netconsole-v2-persistent").write_bytes(primary_marker)
@@ -88,6 +93,7 @@ def prior_closed(monkeypatch,request):
             tasks_file_id=identity("tasks.sqlite3"),history_file_id=identity("history.sqlite3")))
     capability=("MR_SWITCH_HISTORY_SCHEMA_V1" if request.param=="switch" else
                 "QUICK_PING_HISTORY_SCHEMA_V1" if request.param=="quick-ping" else
+                "MR_ONLINE_SESSION_SCHEMA_V1" if online_mr else
                 "CONFIG_SNAPSHOT_SCHEMA_V1")
     action=upgrade.prepare_selected_config_upgrade(runtime,str(env.destination.parent),capability=capability)
     assert not (action.destination.parent/action.destination.name).exists()
@@ -198,3 +204,25 @@ def test_explicit_quick_ping_capability_uses_same_verified_closed_backup(prior_c
     require_quick_ping_history_schema(reopened)
     with sqlite3.connect(env.source.directory/"tasks.sqlite3") as db:
         assert db.execute("SELECT sql FROM sqlite_schema WHERE name='collection_admissions'").fetchone()[0] == f._QUICK_PING_ADMISSION_DDL
+
+
+@pytest.mark.parametrize("prior_closed", ["online-mr-primary", "online-mr-additive"], indirect=True)
+def test_explicit_online_mr_upgrade_preserves_cold_data_and_requires_verified_close(prior_closed):
+    from netconsole.repositories.v2_config_snapshot_schema import require_online_mr_session_schema
+
+    env, receipt, action = prior_closed
+    assert action.capability == "MR_ONLINE_SESSION_SCHEMA_V1"
+    target = action.destination.parent / action.destination.name
+    before = {p.name: p.read_bytes() for p in env.source.directory.glob("*.sqlite3")}
+    assert launch.consume_product_native_launch(env.selection, receipt) == _LAUNCH
+    with pytest.raises((PermissionError, FileNotFoundError)):
+        upgrade.upgrade_closed_product_config_schema(env.selection, receipt, _LAUNCH, action)
+    assert not target.exists()
+    launch.persist_product_native_launch_closed(env.selection, receipt, _LAUNCH)
+    assert upgrade.upgrade_closed_product_config_schema(env.selection, receipt, _LAUNCH, action) == "upgraded"
+    require_online_mr_session_schema(_ReadOnlySite(env.source.directory, receipt.site_id, Event()))
+    for name, content in before.items():
+        assert (target / name).read_bytes() == content
+        assert ((env.source.directory / name).read_bytes() != content) == (name == "tasks.sqlite3")
+    assert (target / "raw/capture.sealed").read_bytes() == (env.source.directory / "raw/capture.sealed").read_bytes()
+    upgrade.ensure_no_unconfirmed_config_upgrade(env.selection, receipt)
