@@ -227,7 +227,74 @@ def _assert_export_power(client, query, headers, ap, expected):
     assert response.status_code == 200, response.text
     workbook = load_workbook(BytesIO(response.content))
     try:
-        assert workbook.worksheets[0].max_row == 2
-        assert workbook.worksheets[0].cell(2, 10).value == expected
+        business = workbook.worksheets[0]
+        assert business.max_row == 2
+        columns = [cell.column for cell in business[1] if cell.value == "AP侧收光光衰"]
+        assert len(columns) == 1
+        assert business.cell(2, columns[0]).value == expected
     finally:
         workbook.close()
+
+
+@pytest.mark.parametrize("entrypoint", ["direct", "trackside", "export"])
+def test_optical_current_receipt_amid_failed_attempts(ordinary, entrypoint):  # noqa: F811
+    from netconsole.backend.v2_persistent_trackside_ap import install_persistent_trackside_ap_route
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        admit_collection_task, finish_collection_task, read_collection_history_task,
+    )
+
+    f = ordinary
+    token = "b" * 32
+    selected = f.coordinator.prepare(f.ap, f.backup, token)
+    f.coordinator.provide(token, selected, 22, "fixture", "synthetic")
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=token)
+    view = _ReadOnlySite(f.site.directory, f.site.site_id, Event(), domains=("static",))
+    path = "/api/v2/integer/catalog/fit-ap-optical"
+    query = {"site_id": str(f.site.site_id), "requested_launch_id": f.launch}
+    target = query | {"fit_ap_id": str(f.ap), "address_id": str(f.backup)}
+    headers = {DESKTOP_SESSION_HEADER: token}
+    with open_catalog_collection_scheduler() as scheduler:
+        install_persistent_fit_ap_optical_route(app, view, f.launch, runtime_owner=f.coordinator, scheduler=scheduler)
+        install_persistent_trackside_ap_route(app, view, f.launch, runtime=f.runtime)
+        with TestClient(app) as client:
+            observed = client.post(path + "/collect", params=target, headers=headers | {"x-netconsole-optical-request": token})
+            assert observed.status_code == 200 and observed.json()["status"] == "observed", observed.text
+            before = client.get(path, params=target, headers=headers)
+            assert before.status_code == 200, before.text
+            current = before.json()
+            observation, = current["items"]
+            assert observation["rx_dbm"] == -7.55
+            with f.runtime.hold_site() as (site, _, __):
+                proof = read_collection_history_task(site, int(observed.json()["task_id"]))
+                since = proof.observed_at_ns
+                if entrypoint != "direct":
+                    # Trackside displays only results from a latest successful
+                    # terminal outcome. Intervening attempts must not hide its proof.
+                    since = int(observation["observed_at_ns"])
+                    assert since + 33 < proof.observed_at_ns
+                for elapsed in range(1, 34):
+                    attempted_at = since + elapsed
+                    attempt = admit_collection_task(site, operation="FIT_AP_OPTICAL", session_id=None,
+                        source_id=proof.source_id, generation_id=proof.generation_id, device_id=f.ap,
+                        address_id=f.backup, role=proof.role, admitted_at_ns=attempted_at)
+                    finish_collection_task(site, attempt, outcome="FAILED", error_code="READ_TIMEOUT",
+                        observed_at_ns=attempted_at)
+            if entrypoint == "direct":
+                response = client.get(path, params=target, headers=headers)
+                assert response.status_code == 200, response.text
+                assert response.json() == current
+                # A second index row claiming the same receipt is ambiguous,
+                # even after an otherwise verified terminal observation.
+                with closing(f.site._open("history", writable=True)) as db, db:
+                    db.execute("UPDATE collection_history_index SET raw_receipt_sha256=? WHERE task_id=?",
+                               (proof.raw_receipt_sha256, attempt.task_id))
+                assert client.get(path, params=target, headers=headers).status_code == 503
+            elif entrypoint == "trackside":
+                response = client.get("/api/v2/integer/catalog/trackside-ap", params=query, headers=headers)
+                assert response.status_code == 200, response.text
+                row = next(row for row in response.json()["items"] if row["fit_ap_id"] == f.ap)
+                assert (row["ap_optical_state"], row["ap_rx_power"]) == ("observed", -7.55)
+                assert row["ap_optical_observed_at_ns"] == observation["observed_at_ns"]
+            else:
+                _assert_export_power(client, query, headers, f.ap, -7.55)

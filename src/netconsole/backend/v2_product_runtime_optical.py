@@ -267,8 +267,8 @@ def _verify_native_optical_page(site,root,rows,*,fit_ap_id,address_id,target,loc
 
     Dynamic stores capture time; terminal History records task completion
     time. Seek on the existing target/time index from capture time, then
-    require an exact unique receipt digest rather than equating timestamps.
-    Never scan beyond the bounded candidate page or invent a terminal result.
+    require one terminal row with the exact receipt digest. Later unsuccessful
+    collections leave the original Current and its receipt in place.
     """
     from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
     proof_rows = rows
@@ -292,10 +292,9 @@ def _verify_native_optical_page(site,root,rows,*,fit_ap_id,address_id,target,loc
         key=(row[1],row[2],row[3],row[4],matched[-1])
         groups.setdefault(key,[]).append(row)
     for (ac_id,source,generation,stamp,digest),selected in groups.items():
-        candidates=read_collection_history(site,operation="FIT_AP_OPTICAL",device_id=fit_ap_id,address_id=address_id,
-            after_observed_at_ns=stamp,limit=33)
-        matches=[item for item in candidates if item.raw_receipt_sha256==digest]
-        if len(candidates) > 32 or len(matches)!=1:
+        matches=read_collection_history(site,operation="FIT_AP_OPTICAL",device_id=fit_ap_id,address_id=address_id,
+            after_observed_at_ns=stamp,receipt_sha256=digest,limit=2)
+        if len(matches)!=1:
             raise ValueError("optical Current terminal receipt unavailable or ambiguous")
         item=matches[0]
         if (item.source_id,item.generation_id,item.role,item.outcome)!=(source,generation,target.role,"OBSERVED") or type(item.fact_count) is not int or not 1<=item.fact_count<=128:
