@@ -332,6 +332,63 @@ describe('persisted heartbeat UI', () => {
     } finally { wrapper.unmount() }
   })
 
+  it.each(['preview', 'pending read', 'pending save', 'direct refresh'] as const)(
+    'keeps Heartbeat Raw results bound to the currently loaded history (%s)', async (operation) => {
+      const scope = { siteId: '41', launchId: 'a'.repeat(32) }
+      const historyScope = { site_id: scope.siteId, launch_id: scope.launchId, prior_launch_id: 'b'.repeat(32), run_id: '8' }
+      const item = { sequence: '1', projection: 'RAW_ONLY' as const, fact: null }
+      const firstPage = { items: [item], has_more: true, next_cursor: '1' }
+      runtime.config = { integerPersistentReadOnly: scope }
+      setActiveSiteContext({ site_id: scope.siteId, display_name: 'Synthetic site', revision: 'r1' })
+      nativeApi.status.mockResolvedValue({ ...historyScope, state: 'READY', drained: true, drain_unconfirmed: false })
+      nativeApi.historyScope.mockResolvedValue(historyScope)
+      nativeApi.history.mockReset().mockResolvedValueOnce(firstPage)
+        .mockResolvedValue({ items: [{ ...item }], has_more: false, next_cursor: null })
+      if (operation !== 'direct refresh') nativeApi.history.mockRejectedValueOnce(new ApiRequestError('历史授权已撤销', 403))
+      let finishRead!: (bytes: Uint8Array) => void
+      let finishSave!: (result: { status: 'saved' }) => void
+      const oldBytes = new TextEncoder().encode('previous preview')
+      const freshBytes = new TextEncoder().encode('fresh preview')
+      nativeApi.historyRaw.mockReset().mockResolvedValue(freshBytes).mockReturnValueOnce(
+        operation === 'pending read' ? new Promise<Uint8Array>(resolve => { finishRead = resolve }) : Promise.resolve(oldBytes),
+      )
+      fileDownload.download.mockReset().mockImplementationOnce(() => new Promise(resolve => { finishSave = resolve }))
+      const wrapper = shallowMount(HeartbeatPage, { props: props as never, global })
+      const action = (label: string) => wrapper.findAll('button').find(button => button.text() === label)!
+      const preview = '[data-testid="heartbeat-raw-1"]'
+      const save = '[data-testid="heartbeat-history-save-raw-1"]'
+      try {
+        await flushPromises()
+        await action('读取历史记录').trigger('click'); await flushPromises()
+        await action('查看 Raw').trigger('click'); await flushPromises()
+        const rawSignal = nativeApi.historyRaw.mock.calls[0]![4] as AbortSignal
+        if (operation !== 'pending read') expect(wrapper.get(preview).text()).toBe('previous preview')
+        if (operation === 'pending save') {
+          await wrapper.get(save).trigger('click'); await flushPromises()
+          expect(fileDownload.download).toHaveBeenCalledOnce()
+        }
+
+        if (operation !== 'direct refresh') {
+          await action('继续加载').trigger('click'); await flushPromises()
+          expect(wrapper.get('el-alert-stub').attributes('title')).toBe('历史授权已撤销')
+        }
+        if (operation === 'pending read') expect(rawSignal.aborted).toBe(true)
+        await action('读取历史记录').trigger('click'); await flushPromises()
+        expect(wrapper.find(preview).exists()).toBe(false)
+        expect(wrapper.find(save).exists()).toBe(false)
+        await action('查看 Raw').trigger('click'); await flushPromises()
+        if (operation === 'pending save') expect(wrapper.get(save).attributes('disabled')).toBeDefined()
+        finishRead?.(oldBytes)
+        finishSave?.({ status: 'saved' })
+        await flushPromises()
+        expect(wrapper.get(preview).text()).toBe('fresh preview')
+        expect(wrapper.get(save).attributes('disabled')).toBeUndefined()
+        expect(wrapper.find('el-alert-stub').exists()).toBe(false)
+        expect(fileDownload.download).toHaveBeenCalledTimes(operation === 'pending save' ? 1 : 0)
+      } finally { wrapper.unmount() }
+    },
+  )
+
   it('includes a Heartbeat history boundary record only in the window that starts there', async () => {
     const scope = { siteId: '41', launchId: 'a'.repeat(32) }
     const binding = { site_id: scope.siteId, launch_id: scope.launchId, prior_launch_id: 'b'.repeat(32), run_id: '8' }
