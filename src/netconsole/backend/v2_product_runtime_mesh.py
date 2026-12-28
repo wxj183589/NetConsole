@@ -17,7 +17,7 @@ from netconsole.application.rail_transit.v2_persistent_ac_mesh_link import (
     AcMeshProjection, AcMeshSlot, retry_closed_ac_mesh_index,
 )
 from netconsole.application.rail_transit.v2_persistent_mr_mesh_link import (
-    ApprovedMrMeshProjection, ApprovedMrMeshRawSlot, mr_command_contract, retry_closed_mr_mesh_index,
+    ApprovedMrMeshProjection, ApprovedMrMeshRawSlot, _held_verified_mr_raw, mr_command_contract, retry_closed_mr_mesh_index,
 )
 from netconsole.backend.v2_product_finite_collection_readback import read_exact_finite_collection
 from netconsole.backend.v2_product_ac_mesh_approval import PendingAcMeshCredential, ProductAcMeshOwner
@@ -150,6 +150,28 @@ class RuntimeMrMeshOwner(_RuntimeMeshAuthority, ProductMrMeshOwner):
         if ((failed_analysis or deferred_analysis) and type(projection) is ApprovedMrMeshProjection
                 and projection.received_ns is not None and _is_sqlite_contention(index_error)):
             self._pending_closed_index = projection, type(publish_error).__name__
+
+    def _retain_unconfirmed_close(self, projection, index_error):
+        probe = self._exit_probe
+        if (probe is None or type(projection) is not ApprovedMrMeshProjection
+                or projection.received_ns is None or not _is_sqlite_contention(index_error)):
+            return
+
+        def confirm_exit_and_index():
+            # The shared drain calls this probe under the original parked device lease.
+            if not probe():
+                return False
+            with self._hold_grant(self._selection, self._receipt, self._binding.launch_id) as grant:
+                if grant != self._runtime_binding or projection.slot != grant.slot:
+                    return False
+                with _held_verified_mr_raw(projection, publish=True, allow_raw_only=False) as (site, _, _, state):
+                    if state != "RUNNING":
+                        return False
+                    self._index_unconfirmed_close(site, self._admission(), projection)
+                    self._exit_probe = probe
+            return True
+
+        self._exit_probe = confirm_exit_and_index
 
     def _recover_closed_terminal(self):
         pending = self._pending_closed_index

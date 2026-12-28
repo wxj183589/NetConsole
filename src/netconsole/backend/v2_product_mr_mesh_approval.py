@@ -303,6 +303,28 @@ class _ProductMeshOwner:
     def _retain_closed_terminal(self, projection, publish_error, index_error):
         """Only the ordinary MR runtime may retain a closed index retry."""
 
+    def _retain_unconfirmed_close(self, projection, index_error):
+        """A runtime owner can retain failed close indexing with its exact exit probe."""
+
+    def _index_unconfirmed_close(self, site, admission, projection):
+        raw_fields = {}
+        if projection is not None:
+            slot = self._binding.slot
+            raw_fields = {
+                "raw_receipt_sha256": projection.receipt_sha256,
+                "raw_file_id": slot.raw_file_id,
+                "receipt_file_id": slot.receipt_file_id,
+                "raw_locator": f"{self._raw_domain}/session-{slot.session_id}/{slot.sequence}.raw",
+                "observed_at_ns": projection.received_ns,
+            }
+        finish_collection_task(
+            site, admission, outcome="DRAIN_UNCONFIRMED", error_code="HOST_CLOSE_UNCONFIRMED", **raw_fields,
+        )
+        if projection is not None:
+            self._remember_terminal_readback(
+                admission, outcome="FAILED", count=None, receipt_sha256=projection.receipt_sha256,
+            )
+
     def _start_dispatch(self, site, admission):
         transition_collection_task(site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
         self._used = True
@@ -383,16 +405,12 @@ class _ProductMeshOwner:
                     outcome = dispatch.complete_captured(projection)
                 except HostFitApSshCloseUnconfirmed as exc:
                     self._exit_probe = exc.take_exit_probe()
-                    with self._reserve() as site:
-                        raw_fields = {} if projection is None else {
-                            "raw_receipt_sha256":projection.receipt_sha256,"raw_file_id":slot.raw_file_id,
-                            "receipt_file_id":slot.receipt_file_id,
-                            "raw_locator":f"{self._raw_domain}/session-{slot.session_id}/{slot.sequence}.raw",
-                            "observed_at_ns":projection.received_ns,
-                        }
-                        finish_collection_task(site,admission,outcome="DRAIN_UNCONFIRMED",error_code="HOST_CLOSE_UNCONFIRMED",**raw_fields)
-                    if projection is not None:
-                        self._remember_terminal_readback(admission,outcome="FAILED",count=None,receipt_sha256=projection.receipt_sha256)
+                    try:
+                        with self._reserve() as site:
+                            self._index_unconfirmed_close(site, admission, projection)
+                    except DatabaseError as index_error:
+                        self._retain_unconfirmed_close(projection, index_error)
+                        raise
                     raise
                 except self._retained_errors as exc:
                     # A publication/analysis failure cannot erase captured Raw.
