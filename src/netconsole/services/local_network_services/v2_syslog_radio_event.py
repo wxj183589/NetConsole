@@ -5,12 +5,21 @@ import re
 
 from netconsole.services.local_network_services.wmesh_event_parser import WmeshRealtimeParser, _event_identity
 
+# The WX2800X/WSG1800X System Log Messages Reference documents LOG_ONLINE
+# with "came online". The original AP_* reports use "went" in both directions.
+APMGR_TRANSITIONS = {
+    "APMGR_AP_ONLINE": ("AP_ONLINE", "RUN", "went online"),
+    "APMGR_AP_OFFLINE": ("AP_OFFLINE", "IDLE", "went offline"),
+    "APMGR_LOG_ONLINE": ("AP_ONLINE", "RUN", "came online"),
+    "APMGR_LOG_OFFLINE": ("AP_OFFLINE", "IDLE", "went offline"),
+}
+_APMGR_TAGS = "|".join(APMGR_TRANSITIONS)
 _APMGR_EVENT_RE = re.compile(
-    r"APMGR/\d+/(?P<event>APMGR_AP_ONLINE|APMGR_AP_OFFLINE)\s*:\s*",
+    rf"APMGR/\d+/(?P<event>{_APMGR_TAGS})\s*:\s*",
     re.IGNORECASE,
 )
 _APMGR_AP_STATE_RE = re.compile(
-    r"AP\s+(?P<ap_name>.+?)\s+went\s+(?P<direction>online|offline)\.\s+"
+    r"AP\s+(?P<ap_name>.+?)\s+(?P<verb>went|came)\s+(?P<direction>online|offline)\.\s+"
     r"State\s+changed\s+to\s+(?P<state>Run|Idle)\.\s*",
     re.IGNORECASE,
 )
@@ -60,12 +69,11 @@ def classify_verified_syslog_radio_event(payload: bytes, *, parsed: bool) -> Sys
         match = _APMGR_AP_STATE_RE.fullmatch(raw_text[apmgr.end():].strip())
         if match is None:
             return SyslogRadioEvent("MALFORMED", family, event_type)
-        direction = match.group("direction").upper()
+        reported_phrase = f"{match.group('verb')} {match.group('direction')}".lower()
         reported_state = match.group("state").upper()
-        expected_direction = ("ONLINE" if event_type == "APMGR_AP_ONLINE" else "OFFLINE")
-        expected_state = "RUN" if expected_direction == "ONLINE" else "IDLE"
+        _, expected_state, expected_phrase = APMGR_TRANSITIONS[event_type]
         ap_name = match.group("ap_name").strip()
-        if (direction != expected_direction or reported_state != expected_state
+        if (reported_phrase != expected_phrase or reported_state != expected_state
                 or not ap_name or len(ap_name) > 128
                 or any(ord(char) < 32 or ord(char) == 127 for char in ap_name)):
             return SyslogRadioEvent("MALFORMED", family, event_type)

@@ -70,6 +70,10 @@ def test_radio_report_quantities_keep_zero_and_reject_unbounded_wire_numbers():
      "APMGR_AP_ONLINE", "platform-ap-01", "RUN"),
     (b"APMGR/6/APMGR_AP_OFFLINE: AP platform-ap-01 went offline. State changed to Idle.",
      "APMGR_AP_OFFLINE", "platform-ap-01", "IDLE"),
+    (b"APMGR/6/APMGR_LOG_ONLINE: AP ap1 came online. State changed to Run.",
+     "APMGR_LOG_ONLINE", "ap1", "RUN"),
+    (b"APMGR/6/APMGR_LOG_OFFLINE: AP ap1 went offline. State changed to Idle.",
+     "APMGR_LOG_OFFLINE", "ap1", "IDLE"),
 ])
 def test_classifies_reported_ac_ap_state_transition_from_original_syslog(payload, event_type, ap_name, reported_state):
     event = classify_verified_syslog_radio_event(payload, parsed=True)
@@ -84,6 +88,10 @@ def test_classifies_reported_ac_ap_state_transition_from_original_syslog(payload
     b"APMGR/6/APMGR_AP_ONLINE: AP platform-ap-01 went online. State changed to Idle.",
     b"APMGR/6/APMGR_AP_OFFLINE: AP platform-ap-01 went offline. State changed to Run.",
     b"APMGR/6/APMGR_AP_ONLINE: AP platform-ap-01 changed state.",
+    b"APMGR/6/APMGR_LOG_ONLINE: AP ap1 went online. State changed to Run.",
+    b"APMGR/6/APMGR_LOG_ONLINE: AP ap1 came online. State changed to Idle.",
+    b"APMGR/6/APMGR_LOG_OFFLINE: AP ap1 came online. State changed to Run.",
+    b"APMGR/6/APMGR_LOG_OFFLINE: AP ap1 went offline. State changed to Run.",
 ])
 def test_does_not_confirm_inconsistent_or_unrecognized_ac_ap_state_report(payload):
     event = classify_verified_syslog_radio_event(payload, parsed=True)

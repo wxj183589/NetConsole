@@ -9,7 +9,8 @@ export interface ApConnectionCursor {
   received_ns:string;session_id:IntegerWireId;raw_stream_id:IntegerWireId;sequence:IntegerWireId
 }
 const events={MESH_LINKUP:'LINK_UP',MESH_LINKDOWN:'LINK_DOWN',MESH_ACTIVELINK_SWITCH:'ACTIVE_LINK_SWITCH',
-  APMGR_AP_ONLINE:'AP_ONLINE',APMGR_AP_OFFLINE:'AP_OFFLINE'} as const
+  APMGR_AP_ONLINE:'AP_ONLINE',APMGR_AP_OFFLINE:'AP_OFFLINE',
+  APMGR_LOG_ONLINE:'AP_ONLINE',APMGR_LOG_OFFLINE:'AP_OFFLINE'} as const
 export interface ApConnectionEvent {
   site_id:IntegerWireId;source_id:IntegerWireId;generation_id:IntegerWireId;device_id:IntegerWireId;address_id:IntegerWireId
   current_catalog_role:'PRIMARY'|'BACKUP';historical_role:null;task_id:IntegerWireId;task_session_id:IntegerWireId
@@ -60,8 +61,8 @@ function query(target:MrHistoryTarget,after?:ApConnectionCursor){
   return {q,from,before}
 }
 function validateRow(row:ApConnectionEvent,target:MrHistoryTarget,from:bigint,before:bigint){
-  const expectedApReportedState=row?.reported_event_type==='APMGR_AP_ONLINE'?'RUN':
-    row?.reported_event_type==='APMGR_AP_OFFLINE'?'IDLE':null
+  const kind=events[row?.reported_event_type]
+  const expectedApReportedState=kind==='AP_ONLINE'?'RUN':kind==='AP_OFFLINE'?'IDLE':null
   if(!row||integerQuickPingIdText(row.site_id)!==target.siteId||integerQuickPingIdText(row.device_id)!==target.deviceId||
     integerQuickPingIdText(row.address_id)!==target.addressId||row.current_catalog_role!==target.role||row.historical_role!==null||
     ![row.source_id,row.generation_id,row.task_id,row.task_session_id,row.raw_session_id,row.raw_stream_id,row.run_id,row.segment_id,row.sequence].every(id)||
