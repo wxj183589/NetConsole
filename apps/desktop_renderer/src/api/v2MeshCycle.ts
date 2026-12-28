@@ -5,7 +5,7 @@ type MeshCycleTarget = V2MeshBatchTarget & {readonly radio?:1|2|3}
 export type MeshCycleScope={siteId:string;launchId:string}
 export type MeshCycleOperation=V2MeshCycleRequest['operation']
 export interface MeshCycleState {
-  site_id:string;launch_id:string;cycle_id:string|null
+  site_id:string;launch_id:string;cycle_id:string|null;online_session_id?:string
   state:'idle'|'starting'|'preparing'|'running'|'waiting'|'stopping'|'stopped'|'failed'|'partial'|'drain_unconfirmed'|'round_limit'
   failure_reason:MeshCycleFailure|null
   active:boolean;target:MeshCycleTarget|null;period_seconds:number|null;rounds_started:number;rounds_completed:number
@@ -13,6 +13,16 @@ export interface MeshCycleState {
   last:{task_id:string;session_id:string;outcome:'OBSERVED'|'RAW_ONLY'|'FAILED'|'CANCELLED';fact_count:number|null;raw_receipt_sha256:string|null;observed_at_ns:string|null}|null
 }
 export type MeshCycleFailure='WORKER_START_FAILED'|'TARGET_OR_CREDENTIAL_CHANGED'|'TASK_PREPARATION_FAILED'|'CREDENTIAL_DELIVERY_FAILED'|'COLLECTION_OR_TERMINAL_CHECK_FAILED'|'ROUND_NOT_OBSERVED'|'DRAIN_UNCONFIRMED'|'DRAIN_RECOVERED'|'ROUND_LIMIT'
+export interface OnlineMrSessionRound {
+  round_number:number;task_id:string;session_id:string;confirmed:boolean
+  state:string;outcome:'OBSERVED'|'RAW_ONLY'|'FAILED'|'CANCELLED'|'DRAIN_UNCONFIRMED'|null
+  fact_count:number|null;raw_receipt_sha256:string|null;completed_at_ns:string|null
+}
+export interface OnlineMrSessionPage {
+  site_id:string;launch_id:string;online_session_id:string;target:V2MeshBatchTarget;period_seconds:number
+  state:'RUNNING'|'INTERRUPTED'|'STOPPED'|'PARTIAL'|'FAILED'|'DRAIN_UNCONFIRMED'|'ROUND_LIMIT'
+  created_at_ns:string;closed_at_ns:string|null;items:OnlineMrSessionRound[];next_round:number|null
+}
 const failures=['WORKER_START_FAILED','TARGET_OR_CREDENTIAL_CHANGED','TASK_PREPARATION_FAILED','CREDENTIAL_DELIVERY_FAILED','COLLECTION_OR_TERMINAL_CHECK_FAILED','ROUND_NOT_OBSERVED','DRAIN_UNCONFIRMED','DRAIN_RECOVERED','ROUND_LIMIT']
 const validId=(value:unknown)=>typeof value==='string'&&/^[1-9][0-9]{0,18}$/.test(value)&&BigInt(value)<=9223372036854775807n
 const validCycle=(value:unknown)=>typeof value==='string'&&/^[0-9a-f]{32}$/.test(value)
@@ -22,6 +32,8 @@ function ensure(scope:MeshCycleScope,operation:MeshCycleOperation){
 }
 function verify(scope:MeshCycleScope,operation:MeshCycleOperation,v:MeshCycleState){
   ensure(scope,operation)
+  if(v?.online_session_id!==undefined&&(operation!=='mr-mesh-link'||v.state==='idle'||v.members!==undefined||!validId(v.online_session_id)))
+    throw Error('Online MR 会话身份无效')
   if(v?.members!==undefined){
     if(operation==='mr-channel-busy'||v.site_id!==scope.siteId||v.launch_id!==scope.launchId||!validCycle(v.cycle_id)||v.target!==null||v.last!==null||
        !Array.isArray(v.members)||v.members.length!==2||v.members.some(m=>!m||typeof m!=='object'||'members' in m))throw Error('Mesh-Link 周期组身份无效')
@@ -59,6 +71,40 @@ function url(scope:MeshCycleScope,operation:MeshCycleOperation,cycleId?:string){
 }
 export async function readMeshCycle(scope:MeshCycleScope,operation:MeshCycleOperation,signal?:AbortSignal){
   return verify(scope,operation,await apiRequest<MeshCycleState>(url(scope,operation),{signal,coalesce:false}))
+}
+export async function readOnlineMrSession(scope:MeshCycleScope,onlineSessionId:string,afterRound=0,signal?:AbortSignal):Promise<OnlineMrSessionPage>{
+  ensure(scope,'mr-mesh-link')
+  if(!validId(onlineSessionId)||!Number.isSafeInteger(afterRound)||afterRound<0||afterRound>100000)
+    throw Error('Online MR 会话身份或轮次游标无效')
+  const query=new URLSearchParams({site_id:scope.siteId,requested_launch_id:scope.launchId})
+  if(afterRound!==0)query.set('after_round',String(afterRound))
+  const page=await apiRequest<OnlineMrSessionPage>('/api/v2/integer/catalog/mesh-cycle/mr-mesh-link/sessions/'+onlineSessionId+'?'+query,{signal,coalesce:false})
+  signal?.throwIfAborted()
+  ensure(scope,'mr-mesh-link')
+  if(!page||page.site_id!==scope.siteId||page.launch_id!==scope.launchId||page.online_session_id!==onlineSessionId||
+    !['RUNNING','INTERRUPTED','STOPPED','PARTIAL','FAILED','DRAIN_UNCONFIRMED','ROUND_LIMIT'].includes(page.state)||
+    !Number.isSafeInteger(page.period_seconds)||page.period_seconds<5||page.period_seconds>3600||!validId(page.created_at_ns)||
+    (['RUNNING','INTERRUPTED'].includes(page.state)?page.closed_at_ns!==null:!validId(page.closed_at_ns))||
+    !validId(page.target?.device_id)||!validId(page.target?.address_id)||!['PRIMARY','BACKUP'].includes(page.target?.role)||
+    typeof page.target.address!=='string'||!/^[0-9a-fA-F:.]{1,45}$/.test(page.target.address)||
+    !Array.isArray(page.items)||page.items.length>32||
+    (page.next_round!==null&&(page.items.length!==32||page.next_round!==afterRound+page.items.length||page.next_round>=100000)))
+    throw Error('Online MR 会话范围或证据无效')
+  const terminal={OBSERVED:'COMPLETED',RAW_ONLY:'RAW_ONLY',FAILED:'FAILED',CANCELLED:'CANCELLED',DRAIN_UNCONFIRMED:'DRAIN_UNCONFIRMED'}
+  const taskIds=new Set<string>(),sessionIds=new Set<string>()
+  page.items.forEach((row,index)=>{
+    const observed=row?.outcome==='OBSERVED',rawOnly=row?.outcome==='RAW_ONLY'
+    if(!row||row.round_number!==afterRound+index+1||row.round_number>100000||!validId(row.task_id)||!validId(row.session_id)||
+      taskIds.has(row.task_id)||sessionIds.has(row.session_id)||typeof row.confirmed!=='boolean'||
+      (row.outcome===null?row.confirmed||!['ADMITTED','DISPATCH_CLAIMED','RUNNING','PREPARATION_ABANDONED'].includes(row.state)||row.completed_at_ns!==null:
+        terminal[row.outcome]!==row.state||!validId(row.completed_at_ns))||
+      (row.confirmed&&row.outcome==='DRAIN_UNCONFIRMED')||
+      (observed?(!Number.isSafeInteger(row.fact_count)||row.fact_count!<1||row.fact_count!>256):row.fact_count!==null)||
+      ((observed||rawOnly||row.raw_receipt_sha256!==null)&&!/^[a-f0-9]{64}$/.test(row.raw_receipt_sha256??'')))
+      throw Error('Online MR 会话轮次证据无效')
+    taskIds.add(row.task_id);sessionIds.add(row.session_id)
+  })
+  return page
 }
 export async function stopMeshCycle(scope:MeshCycleScope,operation:MeshCycleOperation,cycleId:string,signal?:AbortSignal){
   const result=verify(scope,operation,await apiRequest<MeshCycleState>(url(scope,operation,cycleId),{method:'POST',signal,coalesce:false}))

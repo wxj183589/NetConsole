@@ -187,9 +187,9 @@ class BoundedSwitchPreparations:
         # necessary to admit unrelated devices.
         self._unresolved_preparations = set()
 
-    def prepare(self, device_id, address_id, request_id):
+    def prepare(self, device_id, address_id, request_id, **options):
         with self._lock:
-            scope=super().prepare(device_id,address_id,request_id)
+            scope=super().prepare(device_id,address_id,request_id,**options)
             self._unresolved_preparations.add(request_id)
             return scope
 
@@ -336,12 +336,12 @@ class RuntimeFiniteSshDrainCoordinator:
         drained = drained and _finite_operation_terminal(after["operation"], after["state"])
         return {**after,"drain":"DRAINED" if drained else "DRAIN_PENDING"}
 
-    def prepare(self, device_id, address_id, request_id):
+    def prepare(self, device_id, address_id, request_id, **options):
         with self._lock:
             previous = self._latest()
         if previous is not None and previous.unattended_state == "DRAIN_UNCONFIRMED":
             previous.recover_drain()
-        return super().prepare(device_id,address_id,request_id)
+        return super().prepare(device_id,address_id,request_id,**options)
 
     def parked_dispatch(self, device_id, address_id, dispatch_id):
         with self._lock:
