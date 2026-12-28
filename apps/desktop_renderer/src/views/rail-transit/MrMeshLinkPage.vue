@@ -79,15 +79,19 @@ const channelBusyScope = computed(() => {
     </div>
     <div v-if="native.historyRangeLabel.value">接收时间 {{ native.historyRangeLabel.value }}（本地时间，结束不含）</div>
     <el-alert v-if="native.historyError.value" :title="native.historyError.value" type="error" :closable="false" />
-    <el-empty v-if="native.historyRangeLabel.value && !native.historyLoading.value && !native.historyError.value && !native.observations.value?.length" description="此范围暂无已确认 MR Mesh-Link 观测" />
-    <NcDataTable v-if="native.observations.value?.length" table-id="ground-mr-v2-observations" route-key="ground-mr" :data="native.observations.value.map(row => ({ ...row, received_time: wmeshReceivedUtc(row.received_ns) }))" :columns="columns" compact />
+    <section v-if="native.historyRangeLabel.value" aria-labelledby="mr-mesh-local-observations">
+      <h3 id="mr-mesh-local-observations">本机当前采集代的观测</h3>
+      <el-empty v-if="!native.historyLoading.value && !native.historyError.value && !native.observations.value?.length" description="此范围暂无已确认 MR Mesh-Link 观测" />
+      <NcDataTable v-if="native.observations.value?.length" table-id="ground-mr-v2-observations" route-key="ground-mr" :data="native.observations.value.map(row => ({ ...row, received_time: wmeshReceivedUtc(row.received_ns) }))" :columns="columns" compact />
+    </section>
     <MrReportedSwitchHistory :target="native.target.value" :blocked="nativeStartBlocked || native.busy.value" @fence="switchFenced=$event" />
     <NativeMrChannelBusyPanel v-if="channelBusyScope" v-bind="channelBusyScope" :disabled="native.busy.value || switchFenced" />
-    <section v-if="native.historyItems.value.length" class="history-panel">
-      <div class="history-title">采集 History / Raw</div>
+    <section v-if="native.historyItems.value.length" class="history-panel" aria-labelledby="mr-mesh-task-history">
+      <h3 id="mr-mesh-task-history">此地址全部来源的采集记录</h3>
       <div v-if="native.taskHistoryHasMore.value" class="history-meta">此范围显示前 100 条任务，缩小时间范围可查看其余任务。</div>
       <article v-for="item in native.historyItems.value" :key="item.task_id" class="history-item">
         <div>Task {{ item.task_id }} · {{ item.outcome }} · Facts {{ item.fact_count ?? '—' }} · {{ item.observed_at_ns }}</div>
+        <div class="history-meta">来源 ID {{ item.source_id ?? '未登记' }} · 采集代 ID {{ item.generation_id ?? '未登记' }}</div>
         <div class="history-meta">Raw 收据 {{ item.raw_receipt_sha256 ?? '未登记' }}</div>
         <el-button v-if="item.raw_receipt_sha256" data-testid="mr-mesh-history-raw" size="small" :loading="native.rawLoading.value && native.rawEvidence.value?.taskId !== item.task_id" @click="native.loadRaw(item)">读取已验证 Raw</el-button>
         <pre v-if="native.rawEvidence.value?.taskId === item.task_id" class="raw-evidence">{{ native.rawEvidence.value.text }}</pre>
@@ -97,5 +101,5 @@ const channelBusyScope = computed(() => {
 </template>
 
 <style scoped>
-.mr-mesh-page{display:flex;flex-direction:column;gap:14px;min-width:0}.page-heading,.controller-actions,.data-bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.page-heading{justify-content:space-between}.page-heading h2{margin:3px 0}.eyebrow{margin:0;color:var(--el-color-primary);font-size:12px;font-weight:700}.controller-actions .el-select{width:270px}.data-bar{justify-content:space-between;padding:10px;background:var(--el-fill-color-light);border-radius:6px;font-size:12px;color:var(--el-text-color-secondary)}.history-panel{display:flex;flex-direction:column;gap:8px}.history-title{font-weight:700}.history-item{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px;border:1px solid var(--el-border-color-lighter);border-radius:6px}.history-meta{color:var(--el-text-color-secondary);font-size:12px}.raw-evidence{flex:1 1 100%;max-height:260px;overflow:auto;margin:4px 0 0;padding:10px;background:var(--el-fill-color-light);white-space:pre-wrap}
+.mr-mesh-page{display:flex;flex-direction:column;gap:14px;min-width:0}.page-heading,.controller-actions,.data-bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.page-heading{justify-content:space-between}.page-heading h2{margin:3px 0}.eyebrow{margin:0;color:var(--el-color-primary);font-size:12px;font-weight:700}.controller-actions .el-select{width:270px}.data-bar{justify-content:space-between;padding:10px;background:var(--el-fill-color-light);border-radius:6px;font-size:12px;color:var(--el-text-color-secondary)}.history-panel{display:flex;flex-direction:column;gap:8px}.history-panel h3{margin:0}.history-item{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px;border:1px solid var(--el-border-color-lighter);border-radius:6px}.history-meta{color:var(--el-text-color-secondary);font-size:12px}.raw-evidence{flex:1 1 100%;max-height:260px;overflow:auto;margin:4px 0 0;padding:10px;background:var(--el-fill-color-light);white-space:pre-wrap}
 </style>
