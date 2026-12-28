@@ -1,17 +1,25 @@
 """Durable admission history for explicitly started resident V2 plans."""
+import json
+import re
 from contextlib import ExitStack
 from dataclasses import dataclass
 from hashlib import sha256
-import json
-import re
-from time import time_ns
 from secrets import token_hex
+from time import time_ns
 
-from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _rename_no_replace, _write_marker_handle
+from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import (
+    _rename_no_replace,
+    _write_marker_handle,
+)
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
-from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import _create_file
+from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import (
+    _create_file,
+)
 from netconsole.core.v2_integer_identity import require_id
-from netconsole.core.v2_unattended_plan_contract import plan_digest, validate_unattended_plan
+from netconsole.core.v2_unattended_plan_contract import (
+    plan_digest,
+    validate_unattended_plan,
+)
 from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
 from netconsole.storage.v2_catalog_operator_receipt import _protected_profile
 
@@ -135,9 +143,12 @@ def _verify_transitions(records: list[dict]) -> None:
         elif action == "STOP_REQUESTED":
             if previous is None or previous["action"] not in {"ACTIVE", "RECOVERY_CLAIM", "START_PENDING"} or not _same_intent(previous, record):
                 raise PermissionError("resident plan stop request lacks an exact selected intent")
-        elif action == "REVOKED":
-            if previous is None or previous["action"] != "STOP_REQUESTED" or not _same_intent(previous, record):
-                raise PermissionError("resident plan revocation lacks a drain-gated stop request")
+        elif action == "REVOKED" and (
+            previous is None
+            or previous["action"] != "STOP_REQUESTED"
+            or not _same_intent(previous, record)
+        ):
+            raise PermissionError("resident plan revocation lacks a drain-gated stop request")
         previous = record
 
 

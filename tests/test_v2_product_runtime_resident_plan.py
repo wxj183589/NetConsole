@@ -1,13 +1,13 @@
 import pytest
 
+pytest_plugins = ("test_v2_product_runtime_heartbeat",)
+
 from netconsole.backend.v2_product_runtime_resident_plan import (
     _canonical,
     _parse_event,
     _verify_transitions,
 )
 from netconsole.core.v2_unattended_plan_contract import plan_digest
-from test_v2_product_runtime_heartbeat import enrolled  # noqa: F401
-
 
 _METADATA = {
     "kind": "netconsole-v2-resident-unattended-plan",
@@ -89,6 +89,7 @@ def test_resident_plan_transition_requires_drain_gated_revocation():
 
 def test_resident_plan_history_survives_runtime_admission_reopen(monkeypatch, tmp_path, enrolled):
     from test_v2_product_runtime_heartbeat import runtime_site_fixture
+
     from netconsole.backend import v2_product_runtime_resident_plan as resident
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
 
@@ -119,7 +120,7 @@ def test_resident_plan_history_survives_runtime_admission_reopen(monkeypatch, tm
         "START_PENDING", plan=plan, syslog_revision=None,
         source_id=identity[0], generation_id=identity[1],
     )
-    active = owner.append_resident_plan_event(
+    owner.append_resident_plan_event(
         "ACTIVE", plan=plan, syslog_revision=None,
         source_id=identity[0], generation_id=identity[1], prior=pending,
     )
@@ -144,32 +145,48 @@ def test_resident_plan_history_survives_runtime_admission_reopen(monkeypatch, tm
 
 
 def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeypatch, tmp_path, enrolled):
-    from contextlib import closing
-    import hashlib
     import json
     import sqlite3
+    from contextlib import closing
 
     from fastapi.testclient import TestClient
-    from netconsole.backend import v2_persistent_catalog as catalog
-    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
-    from netconsole.backend import v2_product_runtime_resident_plan as resident
-    from test_v2_product_runtime_heartbeat import runtime_site_fixture, _Child, _STAMP
-    from test_v2_product_heartbeat_approval import _wait
-    from test_v2_persistent_heartbeat import assert_synthetic_heartbeat_identity
     from test_v2_persistent_collector_lease import _RAW_TIME
+    from test_v2_persistent_heartbeat import assert_synthetic_heartbeat_identity
+    from test_v2_product_heartbeat_approval import _wait
+    from test_v2_product_runtime_heartbeat import _STAMP, _Child, runtime_site_fixture
+
+    from netconsole.application.rail_transit import (
+        v2_persistent_heartbeat_desktop as heartbeat_desktop,
+    )
     from netconsole.application.rail_transit import (
         v2_persistent_quick_ping_facts as qp_facts,
-        v2_persistent_quick_ping_raw as qp_raw,
-        v2_persistent_quick_ping_runner as qp_runner,
-        v2_persistent_quick_ping_raw_provision as qp_provision,
-        v2_persistent_syslog_raw_run as syslog_raw,
-        v2_persistent_syslog_history as syslog_history,
-        v2_persistent_syslog_segment as syslog_segment,
-        v2_persistent_heartbeat_desktop as heartbeat_desktop,
+    )
+    from netconsole.application.rail_transit import (
         v2_persistent_quick_ping_native as qp_native,
     )
+    from netconsole.application.rail_transit import (
+        v2_persistent_quick_ping_raw as qp_raw,
+    )
+    from netconsole.application.rail_transit import (
+        v2_persistent_quick_ping_raw_provision as qp_provision,
+    )
+    from netconsole.application.rail_transit import (
+        v2_persistent_quick_ping_runner as qp_runner,
+    )
+    from netconsole.application.rail_transit import (
+        v2_persistent_syslog_history as syslog_history,
+    )
+    from netconsole.application.rail_transit import (
+        v2_persistent_syslog_raw_run as syslog_raw,
+    )
+    from netconsole.application.rail_transit import (
+        v2_persistent_syslog_segment as syslog_segment,
+    )
     from netconsole.backend import electron_integer_quick_ping as quick_ping_desktop
+    from netconsole.backend import v2_persistent_catalog as catalog
+    from netconsole.backend import v2_product_runtime_resident_plan as resident
     from netconsole.backend import v2_product_syslog_evidence as syslog_evidence
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
 
     owned, leaf, control, _pin, protected = runtime_site_fixture(
         monkeypatch, tmp_path, enrolled, writable_receipt=True, extra_devices=True,
