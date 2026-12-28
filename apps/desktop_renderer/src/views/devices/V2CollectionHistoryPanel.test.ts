@@ -43,6 +43,27 @@ it('exports FIT-AP optical History JSON through the native Save As path', async 
   wrapper.unmount()
 })
 
+it('unlocks optical export after a stale save and enforces the local history window', async () => {
+  let finish!: () => void
+  mocks.downloadBackendResource.mockImplementationOnce(() => new Promise(resolve => {
+    finish = () => resolve({ status: 'saved' })
+  }))
+  const wrapper = mount(Panel, { props: { ...props, addressRole: 'PRIMARY' } })
+  const button = wrapper.get('[data-testid="export-optical-history"]')
+  await button.trigger('click')
+  await wrapper.setProps({ addressRole: 'BACKUP' })
+  finish()
+  await flushPromises()
+  expect(button.attributes('disabled')).toBeUndefined()
+  expect(wrapper.text()).not.toContain('已保存')
+  await wrapper.get('input[aria-label="回传历史开始"]').setValue('2026-01-01T12:00')
+  await wrapper.get('input[aria-label="回传历史结束"]').setValue('2026-02-01T12:01')
+  await button.trigger('click')
+  expect(wrapper.text()).toContain('31 天以内')
+  expect(mocks.downloadBackendResource).toHaveBeenCalledOnce()
+  wrapper.unmount()
+})
+
 it('reports Save As cancellation without creating another request', async () => {
   mocks.downloadBackendResource.mockResolvedValue({ status: 'cancelled' })
   const wrapper = mount(Panel, { props: { ...props, addressRole: 'BACKUP' } })
@@ -1118,6 +1139,7 @@ it('shows scoped native historical optical values and exact continuation without
     observations:[{interface:'GE1/0/2',rx_dbm:-7.55,tx_dbm:0}]}
   const mark={observed_at_ns:firstTime,task_id:'12'}
   opticalMocks.getLocalOpticalHistory.mockResolvedValueOnce({items:[{...row,ac_id:capturedAcId}],scanned_count:8,next_cursor:mark})
+    .mockRejectedValueOnce(new Error('temporary optical read error'))
     .mockResolvedValueOnce({items:[{...row,task_id:'13',captured_at_ns:nextTime,completed_at_ns:nextTime,
       observations:[{interface:'GE1/0/2',rx_dbm:-11.11,tx_dbm:null}]}],scanned_count:1,next_cursor:null})
   const wrapper=mount(Panel,{props})
@@ -1137,6 +1159,10 @@ it('shows scoped native historical optical values and exact continuation without
   await flushPromises()
   expect(mocks.getV2CollectionHistoryRawEvidence).toHaveBeenCalledWith({siteId:props.siteId,launchId:props.launchId},'12','a'.repeat(64),expect.any(AbortSignal))
   expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('verified local optical raw')
+  await wrapper.get('[data-testid="local-optical-next"]').trigger('click')
+  await flushPromises()
+  expect(wrapper.text()).toContain('temporary optical read error')
+  expect(wrapper.get('[aria-label="本机光衰历史数值"]').text()).toContain('-7.55')
   await wrapper.get('[data-testid="local-optical-next"]').trigger('click')
   await flushPromises()
   expect(opticalMocks.getLocalOpticalHistory.mock.lastCall?.[1]).toMatchObject({cursor:mark})
