@@ -1354,23 +1354,70 @@ def read_failed_optical_raw_binding(site, *, admission:CollectionAdmission, loca
     return item
 
 
-def _is_confirmed_failed_config_raw(session_id, locator, fact_count, observed_at_ns, error_code):
-    if (fact_count is not None or locator != f"config_snapshot/session-{session_id}/1.raw"
-            or type(observed_at_ns) is not int or type(error_code) is not str
+def _is_confirmed_native_close(observed_at_ns, error_code):
+    if (type(observed_at_ns) is not int or type(error_code) is not str
             or not error_code.startswith(_HOST_CLOSE_CONFIRMED_PREFIX)):
         return False
     confirmed_at = error_code[len(_HOST_CLOSE_CONFIRMED_PREFIX):]
     return bool(re.fullmatch(r"[1-9][0-9]{0,18}", confirmed_at)) and observed_at_ns <= int(confirmed_at) <= SQLITE_MAX_ID
 
 
-def _read_completed_raw_binding(site, *, operation, locator, source_id, generation_id, device_id, address_id, role, fact_count, receipt_sha256, allow_raw_only=False, allow_failed_optical=False, allow_cancelled=False, allow_failed_config=False):
-    allow_failed = allow_failed_optical or allow_failed_config
+def _is_confirmed_failed_config_raw(session_id, locator, fact_count, observed_at_ns, error_code):
+    return (fact_count is None and locator == f"config_snapshot/session-{session_id}/1.raw"
+            and _is_confirmed_native_close(observed_at_ns, error_code))
+
+
+def _require_confirmed_failed_online_mr_raw(db, item, error_code, *, raw, receipt):
+    from netconsole.repositories.v2_integer_foundation import _mr_online_session_schema_ready
+    from netconsole.services.online_mr.v2_native_mesh_projection import MR_MESH_COMMAND
+
+    if (item.raw_locator != f"mr_mesh_link/session-{item.session_id}/1.raw"
+            or not _is_confirmed_native_close(item.observed_at_ns, error_code)
+            or not _mr_online_session_schema_ready(db)):
+        raise PermissionError("failed Online MR Raw requires the original native close confirmation")
+    owned = db.execute(
+        """SELECT s.address FROM mr_online_session_rounds AS r
+           JOIN mr_online_sessions AS s USING (online_session_id)
+           WHERE r.task_id=? AND r.session_id=? AND r.confirmed=1
+             AND (s.device_id,s.address_id,s.role)=(?,?,?)""",
+        (item.task_id, item.session_id, item.device_id, item.address_id, item.role),
+    ).fetchone()
+    if owned is None:
+        raise PermissionError("failed Online MR Raw requires its confirmed original session round")
+    metadata = json.loads(receipt)
+    if not isinstance(metadata, dict):
+        raise PermissionError("failed Online MR Raw requires the original command receipt")
+    target = metadata.get("target")
+    source = target.get("source") if isinstance(target, dict) else None
+    if not isinstance(source, dict):
+        raise PermissionError("failed Online MR Raw requires the original command receipt")
+    expected = {
+        "schema": 1, "kind": "mr-mesh-link-command", "command": MR_MESH_COMMAND,
+        "task_id": item.task_id, "session_id": item.session_id, "sequence": 1,
+        "address": owned[0], "received_ns": item.observed_at_ns,
+        "size": len(raw), "raw_sha256": sha256(raw).hexdigest(),
+        "target": {
+            "site_id": item.site_id, "device_id": item.device_id,
+            "address_id": item.address_id, "role": item.role,
+            "source": {"source_id": item.source_id, "generation_id": item.generation_id,
+                       "local_device_id": require_id(source.get("local_device_id"))},
+        },
+    }
+    if receipt != json.dumps(expected, sort_keys=True, separators=(",", ":")).encode("ascii"):
+        raise PermissionError("failed Online MR Raw receipt differs from original round identity")
+
+
+def _read_completed_raw_binding(site, *, operation, locator, source_id, generation_id, device_id, address_id, role, fact_count, receipt_sha256, allow_raw_only=False, allow_failed_optical=False, allow_cancelled=False, allow_failed_config=False, failed_online_mr_raw=None):
+    allow_failed_mr = failed_online_mr_raw is not None
+    allow_failed = allow_failed_optical or allow_failed_config or allow_failed_mr
     if allow_cancelled and (operation=="SYSLOG" or fact_count is not None or allow_raw_only or allow_failed):
         raise ValueError("cancelled Raw binding requires independently completed cancellation without Facts")
     if allow_failed_optical and (operation!="FIT_AP_OPTICAL" or fact_count is not None or allow_raw_only):
         raise ValueError("failed Raw binding is restricted to native optical without Facts")
     if allow_failed_config and (operation != "CONFIG_SNAPSHOT" or fact_count is not None or allow_raw_only):
         raise ValueError("failed configuration Raw binding requires native capture without Facts")
+    if allow_failed_mr and (operation != "MR_MESH_LINK" or fact_count is not None or allow_raw_only):
+        raise ValueError("failed Online MR Raw binding requires native capture without Facts")
     with site.transaction_guard(), closing(site._open("history")) as db:
         db.execute("BEGIN")
         _verify_collection_schema(db, "history")
@@ -1433,18 +1480,21 @@ def _read_completed_raw_binding(site, *, operation, locator, source_id, generati
             "WHERE ca.task_id=? LIMIT 2",
             (item.task_id,),
         ).fetchall()
-    if len(task) != 1 or task[0][:-1] != (
-        item.session_id,item.operation,item.source_id,item.generation_id,item.device_id,item.address_id,item.role,
-        "CANCELLED" if allow_cancelled else "FAILED" if allow_failed else "RAW_ONLY" if item.outcome=="RAW_ONLY" else "COMPLETED",
-        item.observed_at_ns,item.outcome,item.fact_count,
-        item.raw_receipt_sha256,item.raw_file_id,item.receipt_file_id,item.raw_locator,
-        item.task_id,item.source_id,item.generation_id,
-    ) or not site.active():
-        raise PermissionError("committed Tasks and History binding differs")
-    if allow_failed_config and not _is_confirmed_failed_config_raw(
-        item.session_id, item.raw_locator, item.fact_count, item.observed_at_ns, task[0][-1],
-    ):
-        raise PermissionError("failed configuration Raw requires the committed native close confirmation")
+        if len(task) != 1 or task[0][:-1] != (
+            item.session_id,item.operation,item.source_id,item.generation_id,item.device_id,item.address_id,item.role,
+            "CANCELLED" if allow_cancelled else "FAILED" if allow_failed else "RAW_ONLY" if item.outcome=="RAW_ONLY" else "COMPLETED",
+            item.observed_at_ns,item.outcome,item.fact_count,
+            item.raw_receipt_sha256,item.raw_file_id,item.receipt_file_id,item.raw_locator,
+            item.task_id,item.source_id,item.generation_id,
+        ) or not site.active():
+            raise PermissionError("committed Tasks and History binding differs")
+        if allow_failed_config and not _is_confirmed_failed_config_raw(
+            item.session_id, item.raw_locator, item.fact_count, item.observed_at_ns, task[0][-1],
+        ):
+            raise PermissionError("failed configuration Raw requires the committed native close confirmation")
+        if allow_failed_mr:
+            _require_confirmed_failed_online_mr_raw(db, item, task[0][-1],
+                raw=failed_online_mr_raw[0], receipt=failed_online_mr_raw[1])
     return item
 
 
@@ -1601,6 +1651,7 @@ def read_exact_persisted_task_raw(site, task_id:int, session_id:int, receipt_sha
             locator=item.raw_locator,receipt_sha256=receipt_sha256,raw_file_id=item.raw_file_id,receipt_file_id=item.receipt_file_id)
     else:
         failed_config = (item.operation, item.outcome) == ("CONFIG_SNAPSHOT", "FAILED")
+        failed_online_mr = (item.operation, item.outcome) == ("MR_MESH_LINK", "FAILED")
         if failed_config and receipt != json.dumps({
             "kind": "config-snapshot", "raw_sha256": sha256(payload).hexdigest(),
             "observed_at_ns": item.observed_at_ns, "task_id": task_id, "session_id": session_id,
@@ -1609,8 +1660,9 @@ def read_exact_persisted_task_raw(site, task_id:int, session_id:int, receipt_sha
         verified=_read_completed_raw_binding(site,operation=item.operation,locator=item.raw_locator,
             source_id=item.source_id,generation_id=item.generation_id,device_id=item.device_id,address_id=item.address_id,
               role=item.role,fact_count=item.fact_count,receipt_sha256=receipt_sha256,
-              allow_raw_only=item.outcome!="CANCELLED" and not failed_config,allow_cancelled=item.outcome=="CANCELLED",
-              allow_failed_config=failed_config)
+              allow_raw_only=item.outcome!="CANCELLED" and not (failed_config or failed_online_mr),
+              allow_cancelled=item.outcome=="CANCELLED",allow_failed_config=failed_config,
+              failed_online_mr_raw=(payload, receipt) if failed_online_mr else None)
     if verified!=item:
         raise PermissionError("persisted Raw original binding changed")
     return item,payload
