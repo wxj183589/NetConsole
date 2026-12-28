@@ -34,10 +34,13 @@ export async function runConfirmedConfigSaveForce(
     const prepared = await plan.confirm()
     if (typeof prepared === 'string') return { ...targetIdentity, status: prepared }
     const identity = { ...targetIdentity, taskId: prepared.task_id, sessionId: prepared.session_id }
-    const recover = async (): Promise<V2ConfigSaveForceResult> => {
+    const recoverDrain = async () => {
       const drain = await prepared.recover().catch(() => 'unconfirmed')
-      return { ...identity, status: 'unconfirmed', drain: drain === 'drained' ? 'DRAINED' : 'DRAIN_PENDING' }
+      return drain === 'drained' ? 'DRAINED' : 'DRAIN_PENDING'
     }
+    const recover = async (): Promise<V2ConfigSaveForceResult> => ({
+      ...identity, status: 'unconfirmed', drain: await recoverDrain(),
+    })
     const cancel = async (status: 'failed' | 'cancelled'): Promise<V2ConfigSaveForceResult> => {
       const drain = await prepared.cancel().catch(() => 'unconfirmed')
       return drain === 'drained'
@@ -54,7 +57,8 @@ export async function runConfirmedConfigSaveForce(
       if (typeof result === 'string' || result.site_id !== siteId || result.launch_id !== launchId
         || result.device_id !== deviceId || result.address_id !== addressId
         || result.task_id !== identity.taskId || result.session_id !== identity.sessionId) return recover()
-      return { ...identity, status: result.status, drain: result.drain,
+      const drain = result.drain === 'DRAIN_PENDING' ? await recoverDrain() : result.drain
+      return { ...identity, status: result.status, drain,
         ...(result.raw_receipt_sha256 ? { rawReceiptSha256: result.raw_receipt_sha256 } : {}) }
     } catch {
       return recover()
