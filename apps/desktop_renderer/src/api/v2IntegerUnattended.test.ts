@@ -39,6 +39,23 @@ it('uses current scope and an explicit empty POST, accepting pending without cla
   expect(calls[1]![1]?.body).toBeUndefined()
 })
 
+it('accepts an exact local-stop offer after its failed round worker exits', async () => {
+  const failed: IntegerUnattendedStatus = {
+    ...ready,
+    owners: { ...ready.owners, heartbeat: { configured: true, state: 'READY', drain: 'NOT_PROBED' } },
+    cycle: {
+      active: false, state: 'FAILED', period_seconds: 2, rounds_started: 1, rounds_completed: 0,
+      last_results: [{ owner: 'heartbeat', status: 'UNCONFIRMED' }], fault: 'HEARTBEAT_WINDOW_FAILED',
+      generation: 12, local_stop_available: true, local_stop_pending: false,
+    },
+    aggregate_start_available: false,
+    aggregate_reserved_owners: ['heartbeat'],
+  }
+  const fetchMock = vi.fn(async () => json(failed))
+  vi.stubGlobal('fetch', fetchMock)
+  expect(await getIntegerUnattendedStatus(scope)).toEqual(failed)
+})
+
 it.each([
   { ...ready, site_id: '9007199254740994' },
   { ...ready, launch_id: 'b'.repeat(32) },

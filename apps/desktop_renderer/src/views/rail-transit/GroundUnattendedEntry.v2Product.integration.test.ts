@@ -101,7 +101,7 @@ function aggregateSnapshot() {
   const drained = state === 'DRAINED', failed = state === 'DRAIN_FAILED'
   const activeOwner = { configured: true, state: drained || failed ? 'STOPPED' : 'RUNNING', drain: drained || failed ? 'DRAINED' : 'UNCONFIRMED' }
   const readyOwner = { ...activeOwner, state: drained || failed ? 'STOPPED' : 'READY' }
-  return { ...binding, state, availability: 'ALL_CONFIGURED', terminal_for_launch: state !== 'OPEN', aggregate_start_available: runtime.aggregateAvailable && state === 'OPEN' && !runtime.cycle?.active && !runtime.cycle?.local_stop_pending && !runtime.aggregateRequestPending,aggregate_request_pending:runtime.aggregateRequestPending,
+  return { ...binding, state, availability: 'ALL_CONFIGURED', terminal_for_launch: state !== 'OPEN', aggregate_start_available: runtime.aggregateAvailable && state === 'OPEN' && !runtime.cycle?.active && !runtime.cycle?.local_stop_pending && !runtime.cycle?.local_stop_available && !runtime.aggregateRequestPending,aggregate_request_pending:runtime.aggregateRequestPending,
     ...(runtime.cycle ? {cycle:runtime.cycle} : {}),
     ...(runtime.groundSyslog && (state === 'OPEN' || drained)
       ? { ground_syslog_run: drained ? { ...runtime.groundSyslog, state: 'ARCHIVED' } : runtime.groundSyslog }
@@ -395,15 +395,24 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
         assertNoLegacy()
       }finally{wrapper.unmount()}
     })
-  it.each(['OWNED','RETAINED_INDEPENDENT'])('stops only the verified finite monitoring generation (%s Syslog), retries its real pending drain without closing the site',async(ownership)=>{
+  it.each([
+    { ownership: 'OWNED', active: true },
+    { ownership: 'RETAINED_INDEPENDENT', active: true },
+    { ownership: 'OWNED', active: false },
+  ])('stops the verified finite generation ($ownership Syslog, worker active $active) without closing the site', async ({ ownership, active }) => {
     runtime.aggregateAvailable=true
-    runtime.cycle={active:true,state:'WAITING',period_seconds:7,rounds_started:1,rounds_completed:1,last_results:[{owner:'quick_ping',status:'COMPLETED'}],
-      fault:null,generation:7,local_stop_available:true,local_stop_pending:false,syslog_ownership:ownership}
+    runtime.cycle = { active, state: active ? 'WAITING' : 'FAILED', period_seconds: 7,
+      rounds_started: active ? 1 : 0, rounds_completed: active ? 1 : 0,
+      last_results: active ? [{ owner: 'quick_ping', status: 'COMPLETED' }] : [],
+      fault: active ? null : 'WORKER_START_FAILED', generation: 7,
+      local_stop_available: true, local_stop_pending: false, syslog_ownership: ownership,
+    }
     runtime.reservedOwners=['quick_ping'];runtime.ownerStates.heartbeat='RUNNING'
     const wrapper=await openPage('heartbeat')
     try{
       const selector='[data-testid="v2-unattended-cycle-stop"]'
       await vi.waitFor(()=>expect(wrapper.find(selector).exists()).toBe(true))
+      if (!active) expect(wrapper.text()).toContain('停止新轮次：续轮未启动')
       expect(wrapper.get('[data-testid="v2-cycle-syslog-ownership"]').text()).toContain(ownership==='OWNED'?'随计划停止并归档':'停止本计划不关闭它')
       await wrapper.get(selector).trigger('click')
       await vi.waitFor(()=>expect(wrapper.get(selector).text()).toContain('继续确认'))
