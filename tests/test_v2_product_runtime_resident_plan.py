@@ -141,3 +141,192 @@ def test_resident_plan_history_survives_runtime_admission_reopen(monkeypatch, tm
             "REVOKED", plan=plan, syslog_revision=None,
             source_id=identity[0], generation_id=identity[1], prior=claim,
         )
+
+
+def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeypatch, tmp_path, enrolled):
+    from contextlib import closing
+    import hashlib
+    import json
+    import sqlite3
+
+    from fastapi.testclient import TestClient
+    from netconsole.backend import v2_persistent_catalog as catalog
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.backend import v2_product_runtime_resident_plan as resident
+    from test_v2_product_runtime_heartbeat import runtime_site_fixture, _Child, _STAMP
+    from test_v2_product_heartbeat_approval import _wait
+    from test_v2_persistent_heartbeat import assert_synthetic_heartbeat_identity
+    from test_v2_persistent_collector_lease import _RAW_TIME
+    from netconsole.application.rail_transit import (
+        v2_persistent_quick_ping_facts as qp_facts,
+        v2_persistent_quick_ping_raw as qp_raw,
+        v2_persistent_quick_ping_runner as qp_runner,
+        v2_persistent_quick_ping_raw_provision as qp_provision,
+        v2_persistent_syslog_raw_run as syslog_raw,
+        v2_persistent_syslog_history as syslog_history,
+        v2_persistent_syslog_segment as syslog_segment,
+        v2_persistent_heartbeat_desktop as heartbeat_desktop,
+        v2_persistent_quick_ping_native as qp_native,
+    )
+    from netconsole.backend import electron_integer_quick_ping as quick_ping_desktop
+    from netconsole.backend import v2_product_syslog_evidence as syslog_evidence
+
+    owned, leaf, control, _pin, protected = runtime_site_fixture(
+        monkeypatch, tmp_path, enrolled, writable_receipt=True, extra_devices=True,
+    )
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
+    for module in (syslog_raw, syslog_history, syslog_segment, qp_facts, qp_raw, qp_runner, qp_provision):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", _pin)
+    for module in (syslog_raw, syslog_evidence, qp_raw, qp_provision):
+        monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    monkeypatch.setattr(resident, "_protected_profile", protected)
+    monkeypatch.setattr(resident, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    original_pin = resident._pin_raw_object
+
+    def pin_event(control, path, held, **kwargs):
+        handle, file_id = original_pin(control, path, held, **kwargs)
+        if path.name.startswith("unattended-resident-plan-"):
+            return handle, "d" * 32
+        return handle, file_id
+
+    def create_event(control, path, stack, forbidden):
+        handle, _identity = control.api.create_empty_raw_slot(path, stack)
+        control.acl.check(handle, protected=False)
+        return handle, "d" * 32
+
+    monkeypatch.setattr(resident, "_pin_raw_object", pin_event)
+    monkeypatch.setattr(resident, "_create_file", create_event)
+    actual_runs = []
+
+    class QuickChild:
+        def __init__(self, target):
+            self.target = target
+
+        def records(self):
+            actual_runs.append(("quick_ping", self.target))
+            for sequence in range(3):
+                yield (json.dumps({"resp": {"host": self.target, "seq": sequence,"size": 72,"rtt": 0.1}}) + "\n").encode(), _RAW_TIME, 100
+            yield (json.dumps({"summary": {"host": self.target, "xmt": 3, "rcv": 3, "loss": 0}}) + "\n").encode(), "2026-12-21T00:01:01.123+08:00", 100
+
+        def request_stop(self):
+            pass
+
+        def finish(self):
+            return 0
+
+    def fping(**kwargs):
+        actual_runs.append(("heartbeat", kwargs["target"]))
+        kwargs["process_observer"](_Child())
+        kwargs["persist_timed_output"](
+            json.dumps({"resp": {"host": kwargs["target"], "seq": 1, "rtt": 4.25}}).encode(),
+            _STAMP, kwargs["timeout_ms"],
+        )
+        return iter(())
+
+    monkeypatch.setattr(quick_ping_desktop, "runtime_mode", lambda: quick_ping_desktop.RuntimeMode.DESKTOP)
+    monkeypatch.setattr(qp_native, "runtime_mode", lambda: quick_ping_desktop.RuntimeMode.DESKTOP)
+    monkeypatch.setattr(qp_native, "_spawn_desktop", lambda target, *_: QuickChild(target))
+    monkeypatch.setattr(heartbeat_desktop, "run_fping_v5_json", fping)
+
+    headers = {"x-netconsole-session": "a" * 32}
+    base_scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
+    chosen = {"device_id": "11", "address_id": "22"}
+    heartbeat_target = {"device_id": "33", "address_id": "23"}
+    base = "/api/v2/integer/"
+    plan_route = base + "unattended/plan"
+    start_payload = {
+        "quick_ping_targets": [chosen],
+        "heartbeat_targets": [heartbeat_target],
+        "syslog": False,
+        "syslog_revision": None,
+        "period_seconds": 3600,
+    }
+    plan = {
+        "site_id": owned.enrollment.site_id,
+        "syslog_enabled": False,
+        "period_seconds": 3600,
+        "quick_ping": [{"device_id": 11, "address_id": 22}],
+        "heartbeat": [{"device_id": 33, "address_id": 23}],
+        "mr_mesh_link": [],
+    }
+    start_count = 0
+
+    with catalog.open_v2_persistent_catalog(
+        owned.enrollment, session_token="a" * 32, launch_id=owned.launch_id,
+        runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
+    ) as first_app, TestClient(first_app) as first_client:
+        saved = first_client.put(plan_route, params=base_scope, headers=headers, json={
+            "plan": {key: value for key, value in start_payload.items() if key != "syslog_revision"},
+            "expected_revision": None, "syslog_revision": None,
+        })
+        assert saved.status_code == 200, saved.text
+        assert first_client.post(base + "runtime/local-source", params=base_scope, headers=headers, json=chosen).status_code == 200
+        started = first_client.post(base + "unattended/start", params=base_scope, headers=headers, json=start_payload)
+        assert started.status_code == 202, started.text
+        _wait(lambda: first_client.get(base + "unattended/status", params=base_scope, headers=headers).json()["cycle"]["state"] in {"WAITING", "FAILED"})
+        first_cycle = first_client.get(base + "unattended/status", params=base_scope, headers=headers).json()["cycle"]
+        assert first_cycle["fault"] is None, first_cycle
+        assert first_cycle["rounds_started"] == first_cycle["rounds_completed"] == 1, first_cycle
+        assert first_client.post(base + "unattended/start", params=base_scope, headers=headers, json=start_payload).status_code == 409
+        first_intent = owned.read_resident_plan_intent()
+        assert first_intent.action == "ACTIVE" and first_intent.plan == plan
+        start_count = len(actual_runs)
+        assert start_count == 2
+        _wait(lambda: first_app.state.probe_owned_shutdown() == "closed")
+
+    # Close native owners as a process restart would, leaving durable ACTIVE
+    # intent available for the next backend launch to claim and resume.
+    assert owned.read_resident_plan_intent().action == "ACTIVE"
+
+    reopened = ProductRuntimeAdmission(owned._selection, owned.static_receipt, "b" * 32)
+    recovered_scope = base_scope | {"launch_id": reopened.launch_id}
+    with catalog.open_v2_persistent_catalog(
+        reopened.enrollment, session_token="a" * 32, launch_id=reopened.launch_id,
+        runtime_admission=reopened, live_static_enrollment=reopened.live_static_enrollment,
+    ) as recovered_app, TestClient(recovered_app) as recovered_client:
+        _wait(lambda: recovered_client.get(base + "unattended/status", params=recovered_scope, headers=headers).json()["cycle"]["rounds_completed"] == 1)
+        recovered = reopened.read_resident_plan_intent()
+        assert recovered.action == "ACTIVE" and recovered.launch_id == reopened.launch_id
+        assert recovered.plan == plan
+        cycle = recovered_client.get(base + "unattended/status", params=recovered_scope, headers=headers).json()["cycle"]
+        assert cycle["rounds_started"] == cycle["rounds_completed"] == 1
+        assert len(actual_runs) == start_count + 2
+        assert recovered_client.post(base + "unattended/start", params=recovered_scope, headers=headers, json=start_payload).status_code == 409
+
+        tasks = recovered_client.get(base + "unattended/tasks", params=recovered_scope, headers=headers)
+        assert tasks.status_code == 200, tasks.text
+        assert len(tasks.json()["quick_ping_batch_tasks"]) == 1
+        quick_task = tasks.json()["quick_ping_batch_tasks"][0]
+        assert quick_task["state"] == "COMPLETED" and quick_task["native_outcome"] == "COMPLETED"
+        quick_history = recovered_client.get(base + "quick-ping/batch/history", params=recovered_scope | {
+            "task_id": str(quick_task["task_id"]), "session_id": str(quick_task["session_id"]),
+        }, headers=headers)
+        assert quick_history.status_code == 200, quick_history.text
+        assert [fact["probe_sequence"] for fact in quick_history.json()["facts"]] == [0, 1, 2]
+
+        _wait(lambda: recovered_client.get(base + "unattended/status", params=recovered_scope, headers=headers)
+              .json()["heartbeat_batch"]["items"][0]["observed"] == 1)
+        heartbeat_item = recovered_client.get(base + "unattended/status", params=recovered_scope, headers=headers).json()["heartbeat_batch"]["items"][0]
+        assert heartbeat_item["state"] in {"COMPLETED", "PARTIAL"}
+        with closing(sqlite3.connect(leaf / "history.sqlite3")) as db:
+            fact = db.execute("SELECT * FROM heartbeat_facts WHERE run_id=?", (heartbeat_item["run_id"],)).fetchone()
+        assert fact is not None and fact[2] == owned.enrollment.site_id
+        current = recovered_client.post(base + "heartbeat/current", params=recovered_scope, headers=headers, json={
+            "targets": [{"device_id": str(fact[5]), "address_id": str(fact[6]), "role": fact[7],
+                          "source_id": str(fact[3]), "generation_id": str(fact[4])}],
+        })
+        assert current.status_code == 200, current.text
+        assert current.json()["current"][0]["status"] == "REPLY"
+        _wait(lambda: recovered_client.post(base + "unattended/stop", params=recovered_scope, headers=headers).status_code == 200)
+        assert reopened.read_resident_plan_intent() is None
+        event_files = sorted(control.glob(f"unattended-resident-plan-{owned.enrollment.site_id}-*.json"))
+        lifecycle = [json.loads(path.read_bytes())["action"] for path in event_files]
+        assert lifecycle == ["START_PENDING", "ACTIVE", "RECOVERY_CLAIM", "ACTIVE", "STOP_REQUESTED", "REVOKED"]
+        assert recovered_client.get(base + "unattended/status", params=recovered_scope, headers=headers).json()["cycle"]["state"] == "STOPPED"
+        assert reopened.collector_guard_drained
+
+    raw_files = [path for path in (leaf / "raw").rglob("*") if path.is_file()]
+    assert raw_files
+    with closing(sqlite3.connect(leaf / "history.sqlite3")) as db:
+        assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (2,)
+    assert_synthetic_heartbeat_identity(leaf, heartbeat_item["run_id"], [(33, 23)])

@@ -4085,8 +4085,17 @@ def open_v2_persistent_catalog(
                         return outcomes, fault
 
                     names = (["heartbeat"] if heartbeat is not None or heartbeat_targets else []) + (["quick_ping"] if targets else [])
+                    resident_activation_gate = Event() if resident_intent is not None else None
+                    resident_activation_confirmed = Event() if resident_intent is not None else None
+
+                    def execute_admitted_round():
+                        if resident_activation_gate is not None:
+                            if not resident_activation_gate.wait(30.0) or not resident_activation_confirmed.is_set():
+                                return [], "RESIDENT_ADMISSION_UNCONFIRMED"
+                        return execute_round()
+
                     try:
-                        unattended_cycles.start(period, execute_round, local_stop=plan_stop,
+                        unattended_cycles.start(period, execute_admitted_round, local_stop=plan_stop,
                                                 check_renewal=syslog_runtime_fault if syslog_revision is not None else None)
                         results.extend({"owner":name,"status":"QUEUED"} for name in names)
                     except (RuntimeError, ValueError, OSError):
@@ -4105,6 +4114,10 @@ def open_v2_persistent_catalog(
                                 )
                             except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
                                 results.append({"owner": "resident_plan", "status": "UNCONFIRMED"})
+                            else:
+                                resident_activation_confirmed.set()
+                        if resident_activation_gate is not None:
+                            resident_activation_gate.set()
                     return results
 
                 if heartbeat is not None and not heartbeat_collides:
