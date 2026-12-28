@@ -228,19 +228,31 @@ it('opens MR Channel Busy History and replays its radio-bound Raw evidence', asy
   wrapper.unmount()
 })
 
-it('reads Channel Busy archive pages through the bounded MR time cursor and replays selected Raw',async()=>{
+it.each([false, true])('reads Channel Busy archive pages and replays exact Raw with fixed window %s', async fixed => {
   const archiveProps={...props,operation:'MR_CHANNEL_BUSY' as const,addressRole:'PRIMARY' as const}
+  const window = { from: '2026-12-20T00:00:15.250Z', before: '2026-12-21T00:01:30.125Z' }
+  const range = fixed ? window : {
+    from: new Date('2026-12-20T00:00').toISOString(), before: new Date('2026-12-21T00:00').toISOString(),
+  }
+  const target = { siteId: props.siteId, launchId: props.launchId, deviceId: props.deviceId,
+    addressId: props.addressId, role: 'PRIMARY', ...range }
   const row={task_id:'32',session_id:'33',site_id:props.siteId,operation:'MR_CHANNEL_BUSY',device_id:props.deviceId,address_id:props.addressId,
     role:'PRIMARY',observed_at_ns:'2026',outcome:'OBSERVED',fact_count:2,raw_receipt_sha256:'d'.repeat(64),raw_locator:'mr_channel_busy/session-33/1.raw'}
   const cursor={observed_at_ns:'2026',task_id:'32'}
   nativeMrMocks.getNativeMrArchive.mockResolvedValueOnce({items:[row],next_cursor:cursor})
     .mockResolvedValueOnce({items:[],next_cursor:null})
-  const wrapper=mount(Panel,{props:archiveProps})
-  await wrapper.get('input[aria-label="回传历史开始"]').setValue('2026-12-20T00:00')
-  await wrapper.get('input[aria-label="回传历史结束"]').setValue('2026-12-21T00:00')
+  const wrapper=mount(Panel,{props:{ ...archiveProps, ...(fixed ? { fixedWindow: window } : {}) }})
+  if (fixed) {
+    expect(wrapper.find('input[type="datetime-local"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="imported-resource-history"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('读取 Tasks / History')
+  } else {
+    await wrapper.get('input[aria-label="回传历史开始"]').setValue('2026-12-20T00:00')
+    await wrapper.get('input[aria-label="回传历史结束"]').setValue('2026-12-21T00:00')
+  }
   await wrapper.get('[data-testid="native-mr-archive-history"]').trigger('click')
   await flushPromises()
-  expect(nativeMrMocks.getNativeMrArchive).toHaveBeenCalledWith(expect.objectContaining({siteId:props.siteId,deviceId:props.deviceId,role:'PRIMARY'}),
+  expect(nativeMrMocks.getNativeMrArchive).toHaveBeenCalledWith(target,
     expect.objectContaining({operation:'MR_CHANNEL_BUSY',signal:expect.any(AbortSignal)}))
   expect(wrapper.text()).toContain('32')
   nativeMrMocks.getNativeMrArchiveRawEvidence.mockResolvedValueOnce(new TextEncoder().encode('channel busy raw'))
@@ -264,8 +276,42 @@ it('reads Channel Busy archive pages through the bounded MR time cursor and repl
   expect(wrapper.get('[data-testid="native-mr-channel-busy-facts"]').text()).toContain('36')
   await wrapper.get('[data-testid="native-mr-archive-next"]').trigger('click')
   await flushPromises()
-  expect(nativeMrMocks.getNativeMrArchive).toHaveBeenLastCalledWith(expect.any(Object),expect.objectContaining({after:cursor,operation:'MR_CHANNEL_BUSY'}))
+  expect(nativeMrMocks.getNativeMrArchive).toHaveBeenLastCalledWith(target,expect.objectContaining({after:cursor,operation:'MR_CHANNEL_BUSY'}))
+  mocks.downloadBackendResource.mockResolvedValueOnce({ status: 'saved' })
+  await wrapper.get('[data-testid="native-mr-archive-export"]').trigger('click')
+  await flushPromises()
+  expect(nativeMrMocks.nativeMrArchiveDownloadRequest).toHaveBeenCalledWith(target, 'MR_CHANNEL_BUSY')
   wrapper.unmount()
+})
+
+it('invalidates a pending Channel Busy archive page and cursor when the archive window changes', async () => {
+  let resolveNextPage!: (value: { items: unknown[]; next_cursor: object | null }) => void
+  const pendingNextPage = new Promise<{ items: unknown[]; next_cursor: object | null }>(resolve => { resolveNextPage = resolve })
+  const oldWindow = { from: '2026-12-20T00:00:00.000Z', before: '2026-12-21T00:00:00.000Z' }
+  const newWindow = { from: oldWindow.before, before: '2026-12-22T00:00:00.000Z' }
+  const cursor = { observed_at_ns: String(BigInt(Date.parse(oldWindow.from)) * 1000000n + 1n), task_id: '32' }
+  nativeMrMocks.getNativeMrArchive.mockResolvedValueOnce({ items: [], next_cursor: cursor })
+    .mockReturnValueOnce(pendingNextPage)
+    .mockResolvedValueOnce({ items: [], next_cursor: null })
+  const wrapper = mount(Panel, { props: { ...props, operation: 'MR_CHANNEL_BUSY', addressRole: 'PRIMARY', fixedWindow: oldWindow } })
+  try {
+    await wrapper.get('[data-testid="native-mr-archive-history"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="native-mr-archive-next"]').trigger('click')
+    const request = nativeMrMocks.getNativeMrArchive.mock.calls[1]?.[1]
+    expect(request?.after).toEqual(cursor)
+
+    await wrapper.setProps({ fixedWindow: newWindow })
+    expect(request?.signal.aborted).toBe(true)
+    resolveNextPage({ items: [], next_cursor: cursor })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="native-mr-archive-next"]').exists()).toBe(false)
+
+    await wrapper.get('[data-testid="native-mr-archive-history"]').trigger('click')
+    await flushPromises()
+    expect(nativeMrMocks.getNativeMrArchive).toHaveBeenLastCalledWith(expect.objectContaining(newWindow),
+      expect.objectContaining({ after: undefined, operation: 'MR_CHANNEL_BUSY' }))
+  } finally { wrapper.unmount() }
 })
 
 it('disables formal Raw replay when History has no committed receipt digest', async () => {

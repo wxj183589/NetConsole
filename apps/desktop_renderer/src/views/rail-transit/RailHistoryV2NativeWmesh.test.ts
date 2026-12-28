@@ -51,7 +51,10 @@ it('mounts native MR Channel Busy History only for the exact selected V2 site, l
     const history = wrapper.findComponent(V2CollectionHistoryPanel)
     expect(history.exists()).toBe(true)
     expect(history.props()).toMatchObject({ siteId: '41', launchId: binding.launchId, operation: 'MR_CHANNEL_BUSY',
-      deviceId: '21', addressId: '23', addressRole: 'BACKUP' })
+      deviceId: '21', addressId: '23', addressRole: 'BACKUP',
+      fixedWindow: { from: '2026-12-22T00:00:00.000Z', before: '2026-12-22T00:01:00.000Z' } })
+    await wrapper.setProps({ endTime: '2026-12-22T00:02:30.125Z' })
+    expect(history.props('fixedWindow')).toEqual({ from: '2026-12-22T00:00:00.000Z', before: '2026-12-22T00:02:30.125Z' })
     await wrapper.setProps({ historyOnly: false })
     expect(wrapper.findComponent(V2CollectionHistoryPanel).exists()).toBe(false)
   } finally { wrapper.unmount() }
