@@ -271,7 +271,7 @@ def test_address_correction_checks_formal_mr_mesh_current_evidence(isolated):
     site = foundation.initialize_integer_site(isolated, 77)
     device = site.save_device("switch", kind="switch", primary_address="192.0.2.20")
     with closing(site._open("dynamic", writable=True)) as db, db:
-        db.execute("""CREATE TABLE mr_mesh_link_current (
+        db.execute("""CREATE TABLE IF NOT EXISTS mr_mesh_link_current (
             device_id INTEGER NOT NULL CHECK(device_id > 0),
             address_id INTEGER NOT NULL CHECK(address_id > 0),
             role TEXT NOT NULL CHECK(role IN ('PRIMARY','BACKUP')),
