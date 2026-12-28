@@ -4,9 +4,11 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 import { defineComponent, h } from 'vue'
 import { getAcFitApHistoryEventPage, type AcFitApHistoryEventPage } from '../../api/v2AcFitApHistoryEvents'
+import { getV2PersistedTaskRawEvidence } from '../../api/v2CollectionHistory'
 import AcFitApHistoryEvents from './AcFitApHistoryEvents.vue'
 
 vi.mock('../../api/v2AcFitApHistoryEvents', () => ({ getAcFitApHistoryEventPage: vi.fn() }))
+vi.mock('../../api/v2CollectionHistory', () => ({ getV2PersistedTaskRawEvidence: vi.fn() }))
 vi.mock('element-plus', async (importOriginal) => {
   const actual = await importOriginal<typeof import('element-plus')>()
   return { ...actual, ElMessage: { error: vi.fn() } }
@@ -22,10 +24,85 @@ const first: AcFitApHistoryEventPage = {
 }
 const second = { ...first, scanned_snapshots: 1, unresolved: [], has_more: false, next_cursor: null }
 
+const event = {
+  event_kind: 'AP_OFFLINE' as const, ac_id: '2', address_id: '3', source_id: '4', generation_id: '5', apid: '8',
+  ap_mac: '001122334455', ap_name: 'AP-01', previous_state: 'online' as const, state: 'offline' as const,
+  observed_at_ns: '1780040000000', previous_task_id: '30', task_id: '31', previous_session_id: '40', session_id: '41',
+  previous_raw_sha256: 'a'.repeat(64), raw_sha256: 'b'.repeat(64),
+  previous_raw_receipt_sha256: 'c'.repeat(64), raw_receipt_sha256: 'd'.repeat(64),
+}
+const raw = (outputs: Record<string, string>) => new TextEncoder().encode(JSON.stringify(outputs))
+
+async function openHistoryWithEvidence() {
+  vi.mocked(getAcFitApHistoryEventPage).mockReset().mockResolvedValue({ ...second, events: [event] })
+  const wrapper = mount(AcFitApHistoryEvents, {
+    props: { siteId: 1, launchId: 'a'.repeat(32), acId: 2, addressId: 3 },
+    global: {
+      stubs: {
+        'el-button': defineComponent({ emits: ['click'], setup(_, { emit, slots }) { return () => h('button', { onClick: () => emit('click') }, slots.default?.()) } }),
+        'el-dialog': { template: '<div><slot /></div>' }, 'el-table': { template: '<div><slot /></div>' },
+        'el-table-column': true, 'el-alert': true,
+      },
+      directives: { loading: () => undefined },
+    },
+  })
+  await wrapper.get('[data-testid=ac-fit-ap-history-events-open]').trigger('click')
+  await flushPromises()
+  return wrapper
+}
+
 describe('AC FIT-AP history events consumer', () => {
+  it('reads each event snapshot with its exact task, session and receipt', async () => {
+    vi.mocked(getV2PersistedTaskRawEvidence).mockReset()
+      .mockResolvedValueOnce(raw({ 'display wlan ap all connection-record': 'AP-01 Run 12-28 15:00:00' }))
+      .mockResolvedValueOnce(raw({ 'display wlan ap all': 'observed after optional read timeout' }))
+      .mockResolvedValueOnce(raw({ 'display wlan ap all connection-record': '' }))
+    const wrapper = await openHistoryWithEvidence()
+    try {
+      await wrapper.get('[data-testid=ac-fit-ap-history-previous-raw]').trigger('click')
+      await flushPromises()
+      const scope = { siteId: '1', launchId: 'a'.repeat(32) }
+      expect(getV2PersistedTaskRawEvidence).toHaveBeenNthCalledWith(1, scope, '30', '40', 'c'.repeat(64), expect.any(AbortSignal))
+      expect(wrapper.get('[data-testid=ac-fit-ap-history-raw-preview]').text()).toContain('AP-01 Run 12-28 15:00:00')
+
+      const current = wrapper.get('[data-testid=ac-fit-ap-history-current-raw]')
+      await current.trigger('click')
+      await flushPromises()
+      expect(getV2PersistedTaskRawEvidence).toHaveBeenNthCalledWith(2, scope, '31', '41', 'd'.repeat(64), expect.any(AbortSignal))
+      expect(wrapper.get('[data-testid=ac-fit-ap-history-raw-preview]').text()).toContain('该快照未采集连接记录命令')
+
+      await current.trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-testid=ac-fit-ap-history-raw-preview]').text()).toContain('连接记录命令回显为空')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('aborts Raw when the AC address changes and ignores late evidence', async () => {
+    let finishRaw!: (payload: Uint8Array) => void
+    const readRaw = vi.mocked(getV2PersistedTaskRawEvidence).mockReset().mockImplementation(
+      () => new Promise(resolve => { finishRaw = resolve }),
+    )
+    const wrapper = await openHistoryWithEvidence()
+    try {
+      await wrapper.get('[data-testid=ac-fit-ap-history-current-raw]').trigger('click')
+      const signal = readRaw.mock.calls[0]?.[4]
+      expect(signal?.aborted).toBe(false)
+      await wrapper.setProps({ addressId: '6' })
+      expect(signal?.aborted).toBe(true)
+      finishRaw(raw({ 'display wlan ap all connection-record': 'stale raw' }))
+      await flushPromises()
+      expect(wrapper.find('[data-testid=ac-fit-ap-history-raw-preview]').exists()).toBe(false)
+      expect(wrapper.text()).not.toContain('stale raw')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('retains the page window, accumulates pagination, and shows unresolved lineage', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(1780086400000)
-    vi.mocked(getAcFitApHistoryEventPage).mockResolvedValueOnce(first).mockResolvedValueOnce(second)
+    vi.mocked(getAcFitApHistoryEventPage).mockReset().mockResolvedValueOnce(first).mockResolvedValueOnce(second)
     const wrapper = mount(AcFitApHistoryEvents, {
       props: { siteId: 1, launchId: 'a'.repeat(32), acId: 2, addressId: 3 },
       global: { stubs: { 'el-button': defineComponent({ emits: ['click'], setup(_, { emit }) { return () => h('button', { onClick: () => emit('click') }) } }), 'el-dialog': { template: '<div><slot /></div>' }, 'el-table': { template: '<div><slot /></div>' }, 'el-table-column': true, 'el-alert': true }, directives: { loading: () => undefined } },

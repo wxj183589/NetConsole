@@ -31,4 +31,22 @@ describe('AC FIT-AP history event API', () => {
     mocks.apiRequest.mockResolvedValue({ ...basePage, unresolved: [], next_cursor: { observed_at_ns: '1200000000', task_id: '9007199254740996' } })
     await expect(getAcFitApHistoryEventPage(target, { fromNs: '1000000000', beforeNs: '2000000000', after: { observed_at_ns: '1200000000', task_id: '9007199254740996' } })).rejects.toThrow('历史事件游标无效')
   })
+
+  it('accepts prior event pages and requires any new Raw session binding to be complete', async () => {
+    const event = {
+      event_kind: 'AP_OFFLINE', ac_id: target.acId, address_id: target.addressId, source_id: 4, generation_id: 5,
+      apid: 8, ap_mac: null, ap_name: 'AP-01', previous_state: 'online', state: 'offline',
+      observed_at_ns: '1400000000', previous_task_id: 30, task_id: 31,
+      previous_raw_sha256: 'a'.repeat(64), raw_sha256: 'b'.repeat(64),
+      previous_raw_receipt_sha256: 'c'.repeat(64), raw_receipt_sha256: 'd'.repeat(64),
+    }
+    const options = { fromNs: basePage.from_ns, beforeNs: basePage.before_ns }
+    const oldPage = { ...basePage, events: [event] }
+    const exactPage = { ...basePage, events: [{ ...event, previous_session_id: 40, session_id: '9007199254740999' }] }
+    mocks.apiRequest.mockResolvedValueOnce(oldPage).mockResolvedValueOnce(exactPage)
+      .mockResolvedValueOnce({ ...basePage, events: [{ ...event, session_id: 41 }] })
+    await expect(getAcFitApHistoryEventPage(target, options)).resolves.toEqual(oldPage)
+    await expect(getAcFitApHistoryEventPage(target, options)).resolves.toEqual(exactPage)
+    await expect(getAcFitApHistoryEventPage(target, options)).rejects.toThrow('历史事件证据无效')
+  })
 })

@@ -121,6 +121,8 @@ def project_fit_ap_snapshot_events(snapshots: Iterable[dict]) -> dict:
                     "observed_at_ns": str(current["observed_at_ns"]),
                     "previous_task_id": encode_id(old_snapshot["task_id"]),
                     "task_id": encode_id(current["task_id"]),
+                    "previous_session_id": encode_id(old_snapshot["session_id"]),
+                    "session_id": encode_id(current["session_id"]),
                     "previous_raw_sha256": old_snapshot["evidence"],
                     "raw_sha256": current["evidence"],
                     "previous_raw_receipt_sha256": old_snapshot["raw_receipt_sha256"],

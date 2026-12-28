@@ -66,6 +66,7 @@ def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(enroll
     from fastapi.testclient import TestClient
     from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
     from netconsole.backend.v2_persistent_fit_ap_resources import install_persistent_fit_ap_resources_route
+    from netconsole.backend.v2_product_tasks_history import install_closed_task_summaries
     from netconsole.application.rail_transit.v2_persistent_ac_resources import _raw_payload, _receipt
     from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import (
         IntegerAcResourceCapture, _resource_rows,
@@ -107,6 +108,10 @@ def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(enroll
                 "AP name RID State Channel BW Usage TxPower Clients\nsame name AP 1 Up 149 40 27 17 0\n",
             "display wlan ap unauthenticated": "% Unrecognized command",
         }
+        if state == "R/M":
+            outputs["display wlan ap all connection-record"] = (
+                "AP name IP address State Time\nsame name AP 192.0.2.41 Run 12-28 15:00:00\n"
+            )
         payload_bytes = _raw_payload(outputs)
         evidence = sha256(payload_bytes).hexdigest()
         resources = list(_resource_rows(outputs, ac_id, observed_at_ns))
@@ -136,6 +141,7 @@ def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(enroll
     token, launch_id = "e" * 32, "f" * 32
     app.add_middleware(DesktopSessionMiddleware, token=token)
     install_persistent_fit_ap_resources_route(app, view, launch_id)
+    install_closed_task_summaries(app, view, launch_id)
     direct_page = resource_repository.read_fit_ap_resource_snapshot_event_page(
         view, ac_id=ac_id, address_id=address,
         from_ns=0, before_ns=100_000,
@@ -183,6 +189,21 @@ def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(enroll
                               params=params | {"limit": "100"}, headers=headers)
         assert response.status_code == 200
         assert response.json()["events"] == payload["events"]
+        event = response.json()["events"][0]
+        scope = {"site_id": str(site.site_id), "requested_launch_id": launch_id}
+        for prefix, item in zip(("previous_", ""), direct_page[1], strict=True):
+            assert event[prefix + "task_id"] == item["task_id"]
+            assert event[prefix + "session_id"] == item["session_id"]
+            query = scope | {"session_id": str(event[prefix + "session_id"]),
+                             "receipt_sha256": event[prefix + "raw_receipt_sha256"]}
+            path = f"/api/v2/integer/tasks/history/{event[prefix + 'task_id']}/raw"
+            raw = client.get(path, params=query, headers=headers)
+            assert raw.status_code == 200
+            assert raw.headers["x-netconsole-raw-payload-sha256"] == event[prefix + "raw_sha256"]
+            assert raw.headers["x-netconsole-raw-receipt-sha256"] == query["receipt_sha256"]
+            assert (b"display wlan ap all connection-record" in raw.content) == (prefix == "previous_")
+            wrong_session = client.get(path, params=query | {"session_id": "999"}, headers=headers)
+            assert wrong_session.status_code == 409
         site.retire_device(other_ap)
         restored = client.get(detail_path, params=detail_params | {"fit_ap_id": str(ap)}, headers=headers)
         assert restored.status_code == 200 and restored.json()["resource"] == before.json()["resource"]
