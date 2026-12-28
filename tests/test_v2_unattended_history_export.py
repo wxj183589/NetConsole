@@ -41,15 +41,16 @@ def site(tmp_path):
 
 
 def _seed(site, operation, *, publish=True, device_id=17, address_id=13, target_ip="192.0.2.1", syslog_span_ns=1,
-          heartbeat_run_id=111, heartbeat_role="PRIMARY"):
+          heartbeat_run_id=111, heartbeat_role="PRIMARY", heartbeat_sequence=222,
+          heartbeat_received_at="2027-01-15T08:00:00.000+08:00"):
     if operation == "HEARTBEAT":
-        scope = (heartbeat_run_id, 222, site.site_id, 3, 4, device_id, address_id, heartbeat_role, target_ip)
+        scope = (heartbeat_run_id, heartbeat_sequence, site.site_id, 3, 4, device_id, address_id, heartbeat_role, target_ip)
         slot = SimpleNamespace(scope=lambda: scope, target=scope[-1])
         payload = json.dumps({"resp": {"host": target_ip, "seq": 9, "rtt": 2.5}}, separators=(",", ":")).encode()
-        stamp = "2027-01-15T08:00:00.000+08:00"
+        stamp = heartbeat_received_at
         receipt, seal = _receipt(slot, payload, stamp, 200)
         row = _project(slot, payload, stamp, 200, seal)
-        locator = f"heartbeat/run-{heartbeat_run_id}/222.raw"
+        locator = f"heartbeat/run-{heartbeat_run_id}/{heartbeat_sequence}.raw"
         if publish:
             publish_native_heartbeat_fact(site, site.directory / "history.sqlite3", scope[:2], row)
         count = 1
@@ -76,7 +77,7 @@ def _seed(site, operation, *, publish=True, device_id=17, address_id=13, target_
         target = dict(source_id=None, generation_id=None, device_id=None, address_id=None, role=None)
 
     path = site.directory / "raw" / locator
-    path.parent.mkdir(parents=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(payload)
     path.with_suffix(".receipt").write_bytes(receipt)
     admission = admit_collection_task(site, operation=operation, session_id=None, admitted_at_ns=_OBSERVED-1, **target)

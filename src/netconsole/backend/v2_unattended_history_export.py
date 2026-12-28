@@ -6,7 +6,7 @@ import base64
 import hashlib
 import json
 from dataclasses import asdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
 import re
 from types import SimpleNamespace
@@ -17,8 +17,11 @@ from netconsole.application.rail_transit.v2_persistent_heartbeat import (
 )
 from netconsole.application.rail_transit.v2_persistent_syslog_history import _base_rows as _syslog_base_rows
 from netconsole.application.rail_transit.v2_persistent_syslog_segment import PersistentSyslogSeal, _decode as _decode_syslog
+from netconsole.core.v2_history_index_scope import HistoryIndexSelection
 from netconsole.core.v2_integer_identity import require_id
-from netconsole.repositories.v2_persistent_heartbeat_facts import read_native_heartbeat_fact
+from netconsole.repositories.v2_persistent_collection_tasks import read_completed_heartbeat_raw_binding
+from netconsole.repositories.v2_persistent_heartbeat_facts import read_native_heartbeat_fact, read_stopped_copy_heartbeat_fact
+from netconsole.repositories.v2_persistent_history_index import read_history_index
 from netconsole.repositories.v2_persistent_syslog_facts import _read_verified_syslog_facts
 from netconsole.services.ground_unattended.integer_syslog_ingress import IntegerSyslogRawAdmission
 
@@ -125,6 +128,41 @@ def _utc_ns(value: str) -> int:
     return (int(stamp.timestamp()) * 1_000_000_000) + stamp.microsecond * 1_000
 
 
+def _received_millisecond_bound(ns: int) -> str:
+    # Heartbeat Facts have millisecond timestamps. For both ends of a
+    # half-open window, the first index key at or after the bound is exact.
+    millis = (ns + 999_999) // 1_000_000
+    try:
+        stamp = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=millis)
+    except OverflowError as exc:
+        raise ValueError("Heartbeat 接收时间超出可查询范围") from exc
+    return stamp.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _stopped_copy_heartbeat_history(site, *, start, end, device_id, address_id, run_id, role):
+    received_from, received_before = map(_received_millisecond_bound, (start, end))
+    if received_from == received_before:
+        return ()
+    slots = []
+    roles = (role,) if role is not None else ("PRIMARY", "BACKUP")
+    for selected_role in roles:
+        selection = HistoryIndexSelection(
+            "HEARTBEAT", device_id, address_id, selected_role, received_from, received_before, run_id,
+        )
+        page, more = read_history_index(site, selection, limit=_MAX_ROWS - len(slots))
+        slots.extend(page)
+        if more or len(slots) == _MAX_ROWS:
+            raise ValueError("导出范围超过单文件上限，请缩小时间范围")
+
+    rows = []
+    for slot in sorted(slots, key=lambda row: (row.received_utc, row.collection_id, row.sequence)):
+        identity = dict(run_id=slot.collection_id, sequence=slot.sequence, source_id=slot.source_id,
+                        generation_id=slot.generation_id, device_id=slot.device_id, address_id=slot.address_id, role=slot.role)
+        fact = read_stopped_copy_heartbeat_fact(site, **identity, received_utc=slot.received_utc)
+        rows.append(read_completed_heartbeat_raw_binding(site, **identity, receipt_sha256=fact[-1]))
+    return rows
+
+
 def build_v2_unattended_history_export(
     site,
     *,
@@ -138,6 +176,7 @@ def build_v2_unattended_history_export(
     read_task: Callable,
     read_raw: Callable,
     role: str | None = None,
+    stopped_copy: bool = False,
 ) -> bytes:
     """Return one complete JSON file, or fail before returning any bytes.
 
@@ -164,21 +203,27 @@ def build_v2_unattended_history_export(
     if role is not None and (operation != "HEARTBEAT" or role not in {"PRIMARY", "BACKUP"}):
         raise ValueError("所选 Heartbeat 管理地址角色无效")
 
-    history_scope = {
-        "operation": operation,
-        "device_id": device_id,
-        "address_id": address_id,
-        "after_observed_at_ns": start,
-        "before_observed_at_ns": end,
-        "limit": _MAX_ROWS,
-    }
-    if collection_id is not None:
-        history_scope["collection_id"] = collection_id
-    if role is not None:
-        history_scope["role"] = role
-    rows = read_history(site, **history_scope)
+    by_received_time = stopped_copy and operation == "HEARTBEAT"
+    if by_received_time:
+        rows = _stopped_copy_heartbeat_history(
+            site, start=start, end=end, device_id=device_id, address_id=address_id, run_id=collection_id, role=role,
+        )
+    else:
+        history_scope = {
+            "operation": operation,
+            "device_id": device_id,
+            "address_id": address_id,
+            "after_observed_at_ns": start,
+            "before_observed_at_ns": end,
+            "limit": _MAX_ROWS,
+        }
+        if collection_id is not None:
+            history_scope["collection_id"] = collection_id
+        if role is not None:
+            history_scope["role"] = role
+        rows = read_history(site, **history_scope)
     if not rows:
-        raise LookupError("所选范围没有已提交的 V2 History")
+        raise LookupError("所选接收时段没有已提交的 Heartbeat 事实" if by_received_time else "所选范围没有已提交的 V2 History")
     if len(rows) == _MAX_ROWS:
         raise ValueError("导出范围超过单文件上限，请缩小时间范围")
 
@@ -226,6 +271,9 @@ def build_v2_unattended_history_export(
         "interval": {"from": from_at, "before": before_at, "end_inclusive": False},
         "items": items,
     }
+    if by_received_time:
+        document["interval"]["time_basis"] = "RECEIVED_AT"
+        document["coverage"] = "COMMITTED_FACTS_ONLY_RAW_ONLY_OR_MISSING_NOT_ENUMERATED"
     return json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
