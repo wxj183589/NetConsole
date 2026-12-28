@@ -1238,6 +1238,7 @@ def test_private_runtime_heartbeat_transfer_selected_peer_roundtrip(monkeypatch,
     replay=runtime.ProductRuntimeAdmission(host._selection,host._receipt,"d"*32)
     actual=history_utc_millis(_STAMP)
     selection=HistoryIndexSelection("HEARTBEAT",11,22,"BACKUP",actual[:10]+"T00:00:00.000Z",actual[:10]+"T23:59:59.999Z")
+    returned_receipts = {}
     with replay.hold_site() as (site,root,held):
         rows,more=read_history_index(site,selection)
         assert len(rows)==2 and not more
@@ -1246,6 +1247,7 @@ def test_private_runtime_heartbeat_transfer_selected_peer_roundtrip(monkeypatch,
                      source_id=row.source_id,generation_id=row.generation_id,device_id=11,address_id=22,role="BACKUP",
                      received_utc=row.received_utc,include_origin=True)
             assert origin=="MACHINE_RETURN" and fact[12]==9.5 and fact[3]==peer
+            returned_receipts[row.collection_id] = fact[-1]
     # A later returned Fact may not be reported as verified if the preceding
     # peer revision is absent, even when its original Raw and receipt match.
     ledger_path=pending.parent/"import-ledger.json"
@@ -1261,6 +1263,9 @@ def test_private_runtime_heartbeat_transfer_selected_peer_roundtrip(monkeypatch,
         verified=client.get(endpoint,params=query,headers=headers)
         assert verified.status_code==200,verified.text
         assert verified.json()["evidence"]=="ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED"
+        assert "raw_receipt_sha256" not in verified.json()
+        raw = client.get(endpoint+"/raw", params=query|{"receipt_sha256":returned_receipts[row.collection_id]}, headers=headers)
+        assert raw.status_code == 403
         source_fact=transfer._read_package(directory/"second.zip")[3][0]
         origin_run,origin_slot=json.loads(source_fact["source_receipt"])["scope"][:2]
         assert verified.json()["fact"]["origin_run_id"]==origin_run

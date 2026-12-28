@@ -9,7 +9,7 @@ import { downloadBackendResource, getPlatformAdapter, getRuntimeConfig, onPlatfo
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getIntegerCatalogDevice, getIntegerRuntimeReady, listIntegerCatalogDevices, getIntegerQuickPingHistory,
   integerQuickPingIdText, validIntegerId, quickPingHistoryTarget, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerQuickPingFact, type IntegerWireId } from '../../api/v2IntegerCatalog'
-import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFact, getEnrolledHeartbeatFact, historyScopeMatches as scopeMatches, exactHistoryReceiptTime, historyReceiptUtc, type CopyHeartbeatFact, type HistoryCursor, type HistoryIndexItem, type HistoryIndexPage, type HistoryKind, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
+import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFact, getEnrolledHeartbeatFact, getEnrolledHeartbeatRawEvidence, historyScopeMatches as scopeMatches, exactHistoryReceiptTime, historyReceiptUtc, type CopyHeartbeatFact, type HistoryCursor, type HistoryIndexItem, type HistoryIndexPage, type HistoryKind, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
 import { getIntegerHeartbeatFacts, integerHeartbeatIdText, type IntegerHeartbeatFact } from '../../api/v2IntegerHeartbeat'
 import { getCopySyslogHistory, getEnrolledSyslogHistory, type SyslogReplaySelection, type CopySyslogPage, type CopySyslogCursor, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
 import { getLiveSyslogReplay, type LiveSyslogReplayPage } from '../../api/v2LiveSyslogReplay'
@@ -73,6 +73,11 @@ const quickPingRawPreview = ref<{ text: string; bytes: number }>()
 const quickPingRawLoading = ref(false)
 const quickPingRawError = ref(false)
 let quickPingRawRequest: AbortController | undefined
+const heartbeatRawSelection = ref<{ requested: HistorySelection; row: HistoryIndexItem; receipt: string }>()
+const heartbeatRawPreview = ref<{ text: string; bytes: number }>()
+const heartbeatRawLoading = ref(false)
+const heartbeatRawError = ref(false)
+let heartbeatRawRequest: AbortController | undefined
 const copyNotice = ref('')
 const copying = ref(false)
 const exportNotice = ref('')
@@ -320,6 +325,9 @@ function clearFacts() {
   quickPingRawRequest?.abort(); quickPingRawRequest = undefined
   quickPingRawSelection.value = undefined; quickPingRawPreview.value = undefined
   quickPingRawLoading.value = false; quickPingRawError.value = false
+  heartbeatRawRequest?.abort(); heartbeatRawRequest = undefined
+  heartbeatRawSelection.value = undefined; heartbeatRawPreview.value = undefined
+  heartbeatRawLoading.value = false; heartbeatRawError.value = false
   detailScope.value = undefined
   factRequest?.abort(); factRequest = undefined; facts.value = []; heartbeatFact.value = undefined; historicalAddress.value = null; factEvidence.value = 'independent'
   factError.value = ''; factLoading.value = false
@@ -723,12 +731,14 @@ async function readHistoryFact(row: HistoryIndexItem, combinedSelection?: Histor
   const controller = factRequest = new AbortController()
   try {
     let fact: HeartbeatReplayFact
+    let receipt: string | undefined
     if (stoppedCopy.value) {
       const copy = await getCopyHeartbeatFact(requested, row, controller.signal)
       fact = { ...copy, evidence: 'copy' }
     } else if (enrolledHistory.value) {
       const verified = await getEnrolledHeartbeatFact(requested, row, controller.signal)
       fact = { ...verified, evidence: verified.machine_return ? 'machine-return' : 'enrolled' }
+      receipt = verified.raw_receipt_sha256
     } else {
       const result = await getIntegerHeartbeatFacts({ siteId: requested.siteId, launchId: requested.launchId }, controller.signal)
       const selected = result.facts.find(item => integerHeartbeatIdText(item.sequence) === integerHeartbeatIdText(row.sequence))
@@ -745,8 +755,32 @@ async function readHistoryFact(row: HistoryIndexItem, combinedSelection?: Histor
     }
     if (factRequest !== controller || !current(requested, controller)) return
     heartbeatFact.value = fact
+    if (fact.evidence === 'enrolled' && receipt) heartbeatRawSelection.value = { requested, row, receipt }
   } catch { if (factRequest === controller && current(requested, controller)) factError.value = stoppedCopy.value ? '副本 Heartbeat 采样事实暂不可读。' : enrolledHistory.value ? 'Heartbeat 原始证据或已提交事实核验失败，未显示采样。' : '当前 Heartbeat 事实与所选历史记录不匹配，未显示采样。' }
   finally { if (factRequest === controller) factLoading.value = false }
+}
+async function readHeartbeatRaw() {
+  const selected = heartbeatRawSelection.value
+  if (!selected || heartbeatRawRequest) return
+  const { requested, row, receipt } = selected
+  const controller = new AbortController()
+  if (!current(requested, controller)) return
+  heartbeatRawRequest = controller
+  heartbeatRawLoading.value = true
+  heartbeatRawError.value = false
+  heartbeatRawPreview.value = undefined
+  try {
+    const bytes = await getEnrolledHeartbeatRawEvidence(requested, row, receipt, controller.signal)
+    if (heartbeatRawRequest !== controller || !current(requested, controller)) return
+    heartbeatRawPreview.value = { text: new TextDecoder().decode(bytes), bytes: bytes.length }
+  } catch {
+    if (heartbeatRawRequest === controller && current(requested, controller)) heartbeatRawError.value = true
+  } finally {
+    if (heartbeatRawRequest === controller) {
+      heartbeatRawRequest = undefined
+      heartbeatRawLoading.value = false
+    }
+  }
 }
 function heartbeatDisplayFact(fact: IntegerHeartbeatFact): HeartbeatProbeFact {
   return { received_at: fact.received_at, probe_sequence: fact.probe_sequence, outcome: fact.outcome, rtt_ms: fact.rtt_ms, timeout_ms: fact.timeout_ms, observed_target: null }
@@ -1057,6 +1091,12 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
     <section v-if="heartbeatFact" class="track" aria-label="Heartbeat 采样明细">
       <h3>Heartbeat 采样明细</h3><p class="playback-boundary">{{ heartbeatFact.evidence === 'copy' ? '整站副本已验证清单内的已提交事实，未重新验证源站 Raw。' : heartbeatFact.evidence === 'enrolled' ? '已核对原始日志、回执、任务及已提交事实。' : heartbeatFact.evidence === 'machine-return' ? '已核对其他电脑回传原始数据、源回执、映射身份及本地任务；非本机原生采集。' : '当前运行已提交事实；Current Facts 未保存实际探测地址。' }}</p>
       <el-descriptions :column="2" border><el-descriptions-item label="接收时间">{{ format(heartbeatFact.received_at) }}</el-descriptions-item><el-descriptions-item label="实际探测地址">{{ heartbeatFact.observed_target || 'Current Facts 未记录' }}</el-descriptions-item><el-descriptions-item label="探测结果">{{ heartbeatFact.outcome === 'REPLY' ? '收到回复' : '未收到回复' }}</el-descriptions-item><el-descriptions-item label="RTT (ms)">{{ heartbeatFact.rtt_ms ?? '未知' }}</el-descriptions-item><el-descriptions-item label="超时设置 (ms)">{{ heartbeatFact.timeout_ms }}</el-descriptions-item></el-descriptions>
+      <el-button v-if="heartbeatRawSelection" link :disabled="heartbeatRawLoading" :loading="heartbeatRawLoading" data-testid="heartbeat-history-raw-read" @click="readHeartbeatRaw">读取原始报文</el-button>
+      <p v-if="heartbeatRawError" role="alert">所选 Heartbeat 原始报文核验失败。</p>
+      <template v-if="heartbeatRawPreview">
+        <p>已核证 {{ heartbeatRawPreview.bytes }} 字节 · UTF-8 预览</p>
+        <pre class="history-raw-preview" data-testid="heartbeat-history-raw-preview">{{ heartbeatRawPreview.text }}</pre>
+      </template>
     </section>
     <section v-if="facts.length" class="track" aria-label="快速 Ping 采样明细">
       <h3>快速 Ping 采样明细</h3><p class="playback-boundary">历史地址：{{ historicalAddress ?? '未保留字面 IP' }}；{{ factEvidence === 'copy' ? '整站副本已验证清单内的已提交事实，未重新验证源站 Raw。' : factEvidence === 'enrolled' ? '已核对原始日志、回执、任务及已提交事实。' : factEvidence === 'machine-return' ? '已核对其他电脑回传原始三探针、完成证明及本地映射任务；非本机原生采集。' : '仅显示独立核验的样本。' }}</p>
@@ -1065,13 +1105,13 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <p v-if="quickPingRawError" role="alert">所选探针原文核验失败。</p>
       <template v-if="quickPingRawPreview">
         <p>已核证 {{ quickPingRawPreview.bytes }} 字节 · UTF-8 预览</p>
-        <pre class="quick-ping-raw-preview" data-testid="combined-quick-ping-raw-preview">{{ quickPingRawPreview.text }}</pre>
+        <pre class="history-raw-preview" data-testid="combined-quick-ping-raw-preview">{{ quickPingRawPreview.text }}</pre>
       </template>
     </section>
   </section>
 </template>
 
 <style scoped>
-.quick-ping-raw-preview { max-height: 16rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.history-raw-preview { max-height: 16rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .playback-workspace{display:flex;flex-direction:column;gap:14px;min-width:0}.playback-heading{display:flex;justify-content:space-between;align-items:center}.playback-heading h2{margin:0;font-size:16px}.playback-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px}.playback-toolbar :deep(.el-select){width:210px}.playback-toolbar :deep(.el-input){max-width:210px}.playback-boundary{margin:0;color:var(--el-text-color-secondary);font-size:13px}.track,.playback-results{border:1px solid var(--el-border-color-light);border-radius:8px;padding:12px;min-width:0}.track h3{margin:0 0 10px;font-size:14px}.timeline-controls{display:flex;align-items:center;gap:10px;margin-top:12px}
 </style>

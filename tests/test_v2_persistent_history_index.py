@@ -533,6 +533,32 @@ def test_enrolled_heartbeat_fact_reconciles_terminal_tasks_original_receipt_and_
         assert response.json()["evidence"] == "ENROLLED_TASKS_RAW_FACTS_RECONCILED"
         assert response.json()["fact"]["rtt_ms"] == 12.25
         assert {"origin_run_id", "origin_slot_sequence"}.isdisjoint(response.json()["fact"])
+        assert response.json()["raw_receipt_sha256"] == seal.receipt_sha256
+        raw_path = endpoint + "/raw"
+        proof = params | {"receipt_sha256": seal.receipt_sha256}
+        assert client.get(raw_path, params=proof).status_code == 401
+        assert client.get(raw_path, params=params, headers=_HEADERS).status_code == 400
+        assert client.get(endpoint, params=proof, headers=_HEADERS).status_code == 400
+        assert client.get(raw_path, params=[*proof.items(), ("sequence", str(slot.sequence))], headers=_HEADERS).status_code == 400
+        for changes, status in (
+            ({"site_id": "13"}, 409), ({"requested_launch_id": "b" * 32}, 409),
+            ({"run_id": "99"}, 403), ({"sequence": "99"}, 403),
+            ({"source_id": "99"}, 403), ({"generation_id": "99"}, 403),
+            ({"device_id": "99"}, 403), ({"address_id": "99"}, 403), ({"role": "BACKUP"}, 403),
+            ({"received_utc": _END}, 503), ({"received_utc": stamp}, 400),
+            ({"receipt_sha256": "a" * 64}, 403), ({"receipt_sha256": "invalid"}, 400),
+        ):
+            rejected = client.get(raw_path, params=proof | changes, headers=_HEADERS)
+            assert rejected.status_code == status, (changes, rejected.text)
+            assert rejected.headers["cache-control"] == "no-store"
+            assert body not in rejected.content
+        raw_response = client.get(raw_path, params=proof, headers=_HEADERS)
+        assert raw_response.status_code == 200
+        assert raw_response.content == body
+        assert raw_response.headers["content-type"] == "application/octet-stream"
+        assert raw_response.headers["cache-control"] == "no-store"
+        assert raw_response.headers["x-netconsole-raw-receipt-sha256"] == seal.receipt_sha256
+        assert raw_response.headers["x-netconsole-raw-payload-sha256"] == sha256(body).hexdigest()
         assert all(p.read_bytes() == content for p, content in before.items())
         # The selected user time is receipt time, deliberately not the
         # terminal task wall-clock completion time from this fixture.
@@ -557,9 +583,15 @@ def test_enrolled_heartbeat_fact_reconciles_terminal_tasks_original_receipt_and_
                 export.build_enrolled_unattended_history_export(admission,**selection)
         raw.write_bytes(body.replace(b"12.25", b"10.00"))
         assert client.get(endpoint, params=params, headers=_HEADERS).status_code == 503
+        assert client.get(raw_path, params=proof, headers=_HEADERS).status_code == 503
         with pytest.raises(ValueError):
             export.build_enrolled_unattended_history_export(admission,**selection)
+        raw.write_bytes(b"a" * (native.FPING_OUTPUT_LIMIT + 1))
+        assert client.get(raw_path, params=proof, headers=_HEADERS).status_code == 503
         raw.write_bytes(before[raw])
+        receipt.write_bytes(before[receipt] + b" ")
+        assert client.get(raw_path, params=proof, headers=_HEADERS).status_code == 503
+        receipt.write_bytes(before[receipt])
         with closing(sqlite3.connect(f.directory/"history.sqlite3")) as db, db:
             db.execute("UPDATE heartbeat_facts SET rtt_ms=13")
         assert client.get(endpoint, params=params, headers=_HEADERS).status_code == 503
