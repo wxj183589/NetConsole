@@ -20,6 +20,7 @@ afterEach(() => { vi.useRealTimers(); clearSiteContext(); setSiteContextMode('le
 
 it('opens the formal MR Mesh-Link desktop path, collects through Electron, and reads reconciled History', async () => {
   vi.useFakeTimers()
+  vi.setSystemTime('2026-12-22T00:00:10Z')
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: binding.siteId, revision: binding.launchId, display_name: 'fixture' })
   runtime.collect.mockResolvedValue({ status: 'observed' })
@@ -42,6 +43,7 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
       ac_fit_ap_resources: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
       ac_mesh_link: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
       config_snapshot: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
+      device_diagnostic: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
       syslog: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
       mr_mesh_link: { configured: true, state: taskState === 'RUNNING' ? 'RUNNING' : 'COMPLETED', drain: 'NOT_PROBED' },
     },
@@ -78,16 +80,17 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
     if (path.startsWith('/api/v2/integer/history-index/mr-mesh?')) {
       const query = new URL(path, 'http://localhost').searchParams
       expect(query.get('role')).toBe('PRIMARY')
+      const range = { from_ns: query.get('from_ns'), before_ns: query.get('before_ns') }
       if (query.has('after_ns')) {
         expect(query.get('after_ns')).toBe('1797897600123456789')
         expect(query.get('after_task_id')).toBe('51')
-        return { site_id: '41', launch_id: binding.launchId, device_id: '31', address_id: '41', role: 'PRIMARY', operation: 'MR_MESH_LINK',
+        return { site_id: '41', launch_id: binding.launchId, device_id: '31', address_id: '41', role: 'PRIMARY', operation: 'MR_MESH_LINK', ...range,
           evidence: 'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED', has_more: false, next_cursor: null,
           items: [{ task_id: '52', session_id: '53', received_ns: '1797897601123456789', observations: [{ peer_name: 'AP-2',
             peer_mac: '00:11:22:33:44:66', bssid: '66:77:88:99:aa:bc', interface: 'WLAN1', reported_link_state: 'UP', rssi: -54,
             radio_mode: '11ac', reported_online_time: '2d' }] }] }
       }
-      return { site_id: '41', launch_id: binding.launchId, device_id: '31', address_id: '41', role: 'PRIMARY', operation: 'MR_MESH_LINK',
+      return { site_id: '41', launch_id: binding.launchId, device_id: '31', address_id: '41', role: 'PRIMARY', operation: 'MR_MESH_LINK', ...range,
         evidence: 'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED', has_more: true, next_cursor: { received_ns: '1797897600123456789', task_id: '51' },
         items: [{ task_id: '51', session_id: '52', received_ns: '1797897600123456789', observations: [{ peer_name: 'AP-1',
           peer_mac: '00:11:22:33:44:55', bssid: '66:77:88:99:aa:bb', interface: 'WLAN0', reported_link_state: 'UP', rssi: -52,
@@ -134,6 +137,8 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
     const readHistory = wrapper.findAll('button').find(button => button.text() === '读取 History')!
     const historyQueries = () => api.mock.calls.flatMap(([path]) => path.startsWith('/api/v2/integer/history-index/mr-mesh?')
       ? [new URL(path, 'http://localhost').searchParams] : [])
+    const taskHistoryQueries = () => api.mock.calls.flatMap(([path]) => path.startsWith('/api/v2/integer/collection-history?')
+      ? [new URL(path, 'http://localhost').searchParams] : [])
     async function expectFreshHistory() {
       const before = historyQueries().length
       await readHistory.trigger('click')
@@ -143,9 +148,17 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
       expect(historyQueries().at(-1)?.has('after_task_id')).toBe(false)
       expect(vm.native.observations.value.map(row => row.peer_name)).toEqual(['AP-1'])
     }
+    expect(taskHistoryQueries().at(-1)?.get('role')).toBe('PRIMARY')
+    expect(taskHistoryQueries().at(-1)?.get('after_observed_at_ns')).toBe(historyQueries().at(-1)?.get('from_ns'))
+    expect(taskHistoryQueries().at(-1)?.get('before_observed_at_ns')).toBe(historyQueries().at(-1)?.get('before_ns'))
     await expectFreshHistory()
+    const firstRange = historyQueries().at(-1)!
+    const taskQueriesBeforePaging = taskHistoryQueries().length
     await vm.native.loadMoreHistory()
     await flushPromises()
+    expect(historyQueries().at(-1)?.get('from_ns')).toBe(firstRange.get('from_ns'))
+    expect(historyQueries().at(-1)?.get('before_ns')).toBe(firstRange.get('before_ns'))
+    expect(taskHistoryQueries()).toHaveLength(taskQueriesBeforePaging)
     expect(vm.native.observations.value.map(row => row.peer_name)).toEqual(['AP-1', 'AP-2'])
     expect(vm.native.historyHasMore.value).toBe(false)
     expect(wrapper.find('[data-testid="mr-mesh-history-next"]').exists()).toBe(false)
@@ -208,6 +221,35 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
     await flushPromises()
     expect(runtime.recover).toHaveBeenCalledWith({ operation: 'mr-mesh-link', deviceId: '31', addressId: '41' })
     expect(vm.native.recoveryAvailable.value).toBe(false)
+    vi.setSystemTime('2026-12-25T00:00:00Z')
+    const start = Date.parse('2026-12-22T00:00:00Z'), end = start + 60_000
+    const localInput = (time: number) => new Date(time - new Date(time).getTimezoneOffset() * 60_000).toISOString().slice(0, 16)
+    const rangePreset = wrapper.get('select[aria-label="MR 历史时间范围"]')
+    await rangePreset.setValue('custom')
+    const countBeforeInvalidRange = historyQueries().length
+    await readHistory.trigger('click')
+    expect(historyQueries()).toHaveLength(countBeforeInvalidRange)
+    await wrapper.get('input[aria-label="MR 历史开始"]').setValue(localInput(start))
+    await wrapper.get('input[aria-label="MR 历史结束"]').setValue(localInput(end))
+    await expectFreshHistory()
+    const toNs = (time: number) => String(BigInt(time) * 1_000_000n)
+    expect(historyQueries().at(-1)?.get('from_ns')).toBe(toNs(start))
+    expect(historyQueries().at(-1)?.get('before_ns')).toBe(toNs(end))
+    expect(taskHistoryQueries().at(-1)?.get('after_observed_at_ns')).toBe(toNs(start))
+    expect(taskHistoryQueries().at(-1)?.get('before_observed_at_ns')).toBe(toNs(end))
+    expect(vm.native.historyItems.value).toHaveLength(1)
+    const staleTask = vm.native.historyItems.value[0]
+    let resolveRaw!: (response: Response) => void
+    vi.mocked(fetch).mockImplementationOnce(() => new Promise(resolve => { resolveRaw = resolve }))
+    const pendingRaw = vm.native.loadRaw(staleTask)
+    await flushPromises()
+    await rangePreset.setValue('24h')
+    resolveRaw(new Response(rawPayload, { status: 200, headers: {
+      'cache-control': 'no-store', 'x-netconsole-raw-receipt-sha256': 'b'.repeat(64), 'x-netconsole-raw-payload-sha256': rawDigest,
+    } }))
+    await pendingRaw
+    expect(vm.native.rawEvidence.value).toBeNull()
+    expect(vm.native.historyItems.value).toHaveLength(0)
     // If the runtime scope actually changes, abort old Task reads and stop
     // the fast poll; a late old-launch result cannot revive the old page.
     let finishOld!:(value:{status:'raw_only'})=>void

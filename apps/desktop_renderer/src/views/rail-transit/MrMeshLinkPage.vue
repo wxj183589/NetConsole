@@ -47,8 +47,6 @@ const channelBusyScope = computed(() => {
         </template>
         <span v-if="native.target.value">{{ native.target.value.name }} · {{ native.target.value.address }} ({{ native.target.value.role }})</span>
         <el-button type="primary" :icon="Refresh" :loading="native.busy.value" :disabled="!native.canCollect.value" @click="native.collect">采集 MR Mesh-Link</el-button>
-        <el-button :disabled="!native.target.value || native.busy.value || native.historyLoading.value" @click="native.loadHistory()">读取 History</el-button>
-        <el-button v-if="native.historyHasMore.value" data-testid="mr-mesh-history-next" :disabled="native.busy.value || native.historyLoading.value" @click="native.loadMoreHistory">读取更多 History</el-button>
         <el-button v-if="native.currentTask.value?.individualCancelAvailable" data-testid="mr-mesh-stop" :disabled="native.stopping.value || (native.busy.value && !native.collecting.value) || switchFenced" :loading="native.stopping.value" @click="native.stopCurrentTask">停止当前任务</el-button>
         <el-button v-if="native.recoveryAvailable.value" data-testid="mr-mesh-recover" type="warning" :disabled="native.busy.value" @click="native.recoverCurrent">确认恢复/排空</el-button>
       </div>
@@ -62,16 +60,32 @@ const channelBusyScope = computed(() => {
     <el-alert v-if="native.taskError.value" :title="native.taskError.value" type="error" :closable="false" />
     <el-alert v-if="native.rawError.value" :title="native.rawError.value" type="error" :closable="false" />
     <el-alert v-if="native.feedback.value" :title="native.feedback.value" type="info" :closable="false" />
-    <div class="data-bar">
-      <span>24 小时已对账 History（最近一次见上方） · {{ native.observations.value?.length ?? '—' }} 条 · Raw / Facts / Tasks 由后端正式证据链确认</span>
-      <span v-if="native.currentTask.value" data-testid="mr-mesh-current-task-evidence">Task {{ native.currentTask.value.taskId }} · Session {{ native.currentTask.value.sessionId }} · {{ native.currentTask.value.state }} · Facts {{ native.currentTask.value.factCount ?? '—' }} · Raw receipt SHA-256 {{ native.currentTask.value.rawReceiptSha256 ?? '—' }}</span>
+    <div v-if="native.currentTask.value" class="data-bar">
+      <span data-testid="mr-mesh-current-task-evidence">Task {{ native.currentTask.value.taskId }} · Session {{ native.currentTask.value.sessionId }} · {{ native.currentTask.value.state }} · Facts {{ native.currentTask.value.factCount ?? '—' }} · Raw receipt SHA-256 {{ native.currentTask.value.rawReceiptSha256 ?? '—' }}</span>
     </div>
-    <el-empty v-if="!native.observations.value?.length" description="暂无已确认 MR Mesh-Link 观测" />
-    <NcDataTable v-else table-id="ground-mr-v2-observations" route-key="ground-mr" :data="native.observations.value.map(row => ({ ...row, received_time: wmeshReceivedUtc(row.received_ns) }))" :columns="columns" compact />
+    <div v-if="native.target.value" class="controller-actions">
+      <label>历史时间范围 <select v-model="native.historyPreset.value" aria-label="MR 历史时间范围">
+        <option value="1h">最近 1 小时</option>
+        <option value="6h">最近 6 小时</option>
+        <option value="24h">最近 24 小时</option>
+        <option value="custom">自定义</option>
+      </select></label>
+      <template v-if="native.historyPreset.value === 'custom'">
+        <label>开始 <input v-model="native.historyStart.value" type="datetime-local" aria-label="MR 历史开始" /></label>
+        <label>结束（不含） <input v-model="native.historyEnd.value" type="datetime-local" aria-label="MR 历史结束" /></label>
+      </template>
+      <el-button :disabled="native.busy.value || native.historyLoading.value" @click="native.loadHistory()">读取 History</el-button>
+      <el-button v-if="native.historyHasMore.value" data-testid="mr-mesh-history-next" :disabled="native.busy.value || native.historyLoading.value" @click="native.loadMoreHistory">读取更多 History</el-button>
+    </div>
+    <div v-if="native.historyRangeLabel.value">接收时间 {{ native.historyRangeLabel.value }}（本地时间，结束不含）</div>
+    <el-alert v-if="native.historyError.value" :title="native.historyError.value" type="error" :closable="false" />
+    <el-empty v-if="native.historyRangeLabel.value && !native.historyLoading.value && !native.historyError.value && !native.observations.value?.length" description="此范围暂无已确认 MR Mesh-Link 观测" />
+    <NcDataTable v-if="native.observations.value?.length" table-id="ground-mr-v2-observations" route-key="ground-mr" :data="native.observations.value.map(row => ({ ...row, received_time: wmeshReceivedUtc(row.received_ns) }))" :columns="columns" compact />
     <MrReportedSwitchHistory :target="native.target.value" :blocked="nativeStartBlocked || native.busy.value" @fence="switchFenced=$event" />
     <NativeMrChannelBusyPanel v-if="channelBusyScope" v-bind="channelBusyScope" :disabled="native.busy.value || switchFenced" />
     <section v-if="native.historyItems.value.length" class="history-panel">
       <div class="history-title">采集 History / Raw</div>
+      <div v-if="native.taskHistoryHasMore.value" class="history-meta">此范围显示前 100 条任务，缩小时间范围可查看其余任务。</div>
       <article v-for="item in native.historyItems.value" :key="item.task_id" class="history-item">
         <div>Task {{ item.task_id }} · {{ item.outcome }} · Facts {{ item.fact_count ?? '—' }} · {{ item.observed_at_ns }}</div>
         <div class="history-meta">Raw 收据 {{ item.raw_receipt_sha256 ?? '未登记' }}</div>
