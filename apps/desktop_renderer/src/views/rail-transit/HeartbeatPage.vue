@@ -75,10 +75,11 @@ const nativeHistoryScope = ref<IntegerHeartbeatHistoryScope>()
 const nativeHistory = ref<IntegerHeartbeatHistoryItem[]>([])
 const nativeHistoryState = ref<'idle' | 'loading' | 'ready' | 'unavailable' | 'failed'>('idle')
 const nativeHistoryError = ref('')
-const nativeRawHistory = ref<{ sequence: string; text: string } | null>(null)
+type NativeRawHistoryPreview = { sequence: string; text: string }
+const nativeRawHistory = ref<NativeRawHistoryPreview | null>(null)
 const nativeRawHistorySequence = ref<string | null>(null)
 const nativeRawHistoryError = ref('')
-const nativeRawHistorySaveSequence = ref<string | null>(null)
+const nativeRawHistorySaving = ref<NativeRawHistoryPreview | null>(null)
 const nativeHistoryRange = ref<Date[] | null>([])
 const nativeHistoryHasMore = ref(false)
 const nativeHistoryCursor = ref<IntegerWireId | null>(null)
@@ -172,18 +173,22 @@ function isCurrentNativeScope(scope: IntegerHeartbeatScope): boolean {
   return current?.siteId === scope.siteId && current.launchId === scope.launchId
     && nativeScope.value?.siteId === scope.siteId && nativeScope.value?.launchId === scope.launchId
 }
+function clearNativeHistoryRows(): void {
+  nativeRawHistoryRequest?.abort(); nativeRawHistoryRequest = undefined
+  nativeRawHistory.value = null; nativeRawHistorySequence.value = null; nativeRawHistoryError.value = ''
+  nativeHistory.value = []; nativeHistoryHasMore.value = false; nativeHistoryCursor.value = null
+}
 function resetNative(message = ''): void {
   nativeGeneration += 1
   nativeRequest?.abort(); nativeHistoryRequest?.abort(); resetNativeTarget()
-  nativeRawHistoryRequest?.abort(); nativeRawHistoryRequest = undefined
+  clearNativeHistoryRows()
   if (nativeStatusTimer) clearTimeout(nativeStatusTimer)
   nativeStatusTimer = undefined
   nativeRequest = undefined; nativeHistoryRequest = undefined
   nativeScope.value = undefined; nativeStatus.value = undefined; nativeStatusCurrent.value = false
   nativeBusy.value = ''; nativeMayNeedStop.value = false; nativeError.value = message; nativeFacts.value = []; nativeCurrent.value = []
-  nativeHistoryScope.value = undefined; nativeHistory.value = []; nativeHistoryState.value = message ? 'failed' : 'idle'
-  nativeHistoryError.value = ''; nativeHistoryRange.value = []; nativeHistoryHasMore.value = false; nativeHistoryCursor.value = null
-  nativeRawHistory.value = null; nativeRawHistorySequence.value = null; nativeRawHistoryError.value = ''
+  nativeHistoryScope.value = undefined; nativeHistoryState.value = message ? 'failed' : 'idle'
+  nativeHistoryError.value = ''; nativeHistoryRange.value = []
 }
 function discoverNativeHistoryScope(result: IntegerHeartbeatHistoryScopeDiscovery, scope: IntegerHeartbeatScope): IntegerHeartbeatHistoryScope | undefined {
   if (result.site_id === undefined || result.launch_id === undefined) return undefined
@@ -197,6 +202,7 @@ async function loadNativeHistory(afterSequence?: IntegerWireId): Promise<void> {
   const scope = nativeScope.value, historyScope = nativeHistoryScope.value
   if (!scope || !isCurrentNativeScope(scope) || !historyScope) { nativeHistoryState.value = 'unavailable'; return }
   nativeHistoryRequest?.abort()
+  if (afterSequence === undefined) clearNativeHistoryRows()
   const request = nativeHistoryRequest = new AbortController()
   nativeHistoryState.value = 'loading'; nativeHistoryError.value = ''
   try {
@@ -210,9 +216,7 @@ async function loadNativeHistory(afterSequence?: IntegerWireId): Promise<void> {
     if (request.signal.aborted || !isCurrentNativeScope(scope)) return
     const { status } = apiErrorDetail(cause)
     const canRetryPage = afterSequence !== undefined && (status === 0 || status >= 500)
-    if (!canRetryPage) {
-      nativeHistory.value = []; nativeHistoryHasMore.value = false; nativeHistoryCursor.value = null
-    }
+    if (!canRetryPage) clearNativeHistoryRows()
     nativeHistoryState.value = 'failed'
     nativeHistoryError.value = canRetryPage
       ? t('ground.heartbeat.history_continue_failed', '继续加载失败，已读取记录保持不变。')
@@ -235,17 +239,20 @@ async function loadNativeHistoryRaw(item: IntegerHeartbeatHistoryItem): Promise<
     if (request.signal.aborted || nativeRawHistoryRequest !== request || !isCurrentNativeScope(scope)) return
     nativeRawHistoryError.value = cause instanceof Error ? cause.message : 'Heartbeat Raw 历史证据暂不可用。'
   } finally {
-    if (nativeRawHistoryRequest === request) nativeRawHistoryRequest = undefined
-    if (nativeRawHistorySequence.value === sequence) nativeRawHistorySequence.value = null
+    if (nativeRawHistoryRequest === request) {
+      nativeRawHistoryRequest = undefined
+      nativeRawHistorySequence.value = null
+    }
   }
 }
 async function saveNativeHistoryRaw(item: IntegerHeartbeatHistoryItem): Promise<void> {
   const scope = nativeScope.value, historyScope = nativeHistoryScope.value
+  const preview = nativeRawHistory.value
   const sequence = String(item.sequence)
   const selected = nativeHistory.value.find(row => String(row.sequence) === sequence && row.projection === item.projection)
-  if (!scope || !historyScope || !selected || nativeRawHistory.value?.sequence !== sequence
-    || !isCurrentNativeScope(scope) || nativeRawHistorySaveSequence.value !== null) return
-  nativeRawHistorySaveSequence.value = sequence
+  if (!scope || !historyScope || !selected || preview?.sequence !== sequence
+    || !isCurrentNativeScope(scope) || nativeRawHistorySaving.value !== null) return
+  nativeRawHistorySaving.value = preview
   nativeRawHistoryError.value = ''
   try {
     const definition = exportDefinition('rail.heartbeat_history_raw')
@@ -257,15 +264,15 @@ async function saveNativeHistoryRaw(item: IntegerHeartbeatHistoryItem): Promise<
       },
       suggestedName: 'heartbeat-' + historyScope.runId + '-' + sequence + '.raw', filters: definition.filters,
     })
-    if (!isCurrentNativeScope(scope)) return
+    if (!isCurrentNativeScope(scope) || nativeRawHistory.value !== preview) return
     nativeRawHistoryError.value = result.status === 'saved' ? 'Heartbeat 历史 Raw 已保存。'
       : result.status === 'cancelled' ? '已取消 Heartbeat Raw 保存。'
         : result.status === 'started' ? '已发起 Heartbeat Raw 保存，尚未确认完成。'
           : result.error || 'Heartbeat Raw 保存未完成。'
   } catch {
-    if (isCurrentNativeScope(scope)) nativeRawHistoryError.value = 'Heartbeat Raw 保存失败，可重试。'
+    if (isCurrentNativeScope(scope) && nativeRawHistory.value === preview) nativeRawHistoryError.value = 'Heartbeat Raw 保存失败，可重试。'
   } finally {
-    if (nativeRawHistorySaveSequence.value === sequence) nativeRawHistorySaveSequence.value = null
+    nativeRawHistorySaving.value = null
   }
 }
 async function readNativeFacts(scope: IntegerHeartbeatScope, request: AbortController): Promise<void> {
@@ -399,8 +406,7 @@ async function initializeNative(): Promise<void> {
   if (!scope) { resetNative(siteContextState.value === 'switching' ? '正在切换局点，请稍候。' : '当前局点暂时无法进行 Heartbeat。'); return }
   const generation = ++nativeGeneration
   nativeRequest?.abort(); nativeHistoryRequest?.abort(); resetNativeTarget()
-  nativeRawHistoryRequest?.abort(); nativeRawHistoryRequest = undefined
-  nativeRawHistory.value = null; nativeRawHistorySequence.value = null; nativeRawHistoryError.value = ''
+  clearNativeHistoryRows()
   if (nativeStatusTimer) clearTimeout(nativeStatusTimer)
   nativeStatusTimer = undefined
   const request = nativeRequest = new AbortController()
@@ -410,8 +416,7 @@ async function initializeNative(): Promise<void> {
     nativeMayNeedStop.value = false; nativeHistoryRange.value = []
   }
   nativeScope.value = scope; nativeStatus.value = undefined; nativeStatusCurrent.value = false; nativeBusy.value = 'status'; nativeError.value = ''
-  nativeFacts.value = []; nativeHistory.value = []; nativeHistoryScope.value = undefined; nativeHistoryState.value = 'idle'; nativeHistoryError.value = ''
-  nativeHistoryHasMore.value = false; nativeHistoryCursor.value = null
+  nativeFacts.value = []; nativeHistoryScope.value = undefined; nativeHistoryState.value = 'idle'; nativeHistoryError.value = ''
   // History is optional evidence, not a prerequisite for the current
   // lifecycle. Do not hold start/stop Busy while its independent lookup runs.
   const discovery = nativeHistoryRequest = new AbortController()
@@ -675,13 +680,13 @@ const metrics = computed(() => {
           <tbody><tr v-for="item in nativeVisibleHistory" :key="String(item.sequence)">
             <template v-if="item.fact"><td>{{ item.fact.role === 'PRIMARY' ? '主用' : '备用' }}</td><td>{{ formatUserDateTime(item.fact.received_at) }}</td><td>{{ item.fact.outcome === 'REPLY' ? '成功' : '未收到回复' }}</td><td>{{ item.fact.rtt_ms ?? '—' }}</td><td>{{ item.fact.timeout_ms }}</td><td>
               <el-button size="small" :data-testid="'heartbeat-history-raw-' + item.sequence" :loading="nativeRawHistorySequence === String(item.sequence)" :disabled="nativeRawHistorySequence !== null" @click="loadNativeHistoryRaw(item)">查看 Raw</el-button>
-              <el-button v-if="nativeRawHistory?.sequence === String(item.sequence)" size="small" :data-testid="'heartbeat-history-save-raw-' + item.sequence" :loading="nativeRawHistorySaveSequence === String(item.sequence)" :disabled="nativeRawHistorySaveSequence !== null" @click="saveNativeHistoryRaw(item)">保存 Raw</el-button>
+              <el-button v-if="nativeRawHistory?.sequence === String(item.sequence)" size="small" :data-testid="'heartbeat-history-save-raw-' + item.sequence" :loading="nativeRawHistorySaving === nativeRawHistory" :disabled="nativeRawHistorySaving !== null" @click="saveNativeHistoryRaw(item)">保存 Raw</el-button>
               <pre v-if="nativeRawHistory?.sequence === String(item.sequence)" class="native-heartbeat-raw" :data-testid="'heartbeat-raw-' + item.sequence">{{ nativeRawHistory.text }}</pre>
             </td></template>
             <template v-else><td colspan="6">
               <span>已保留原始证据，暂无可显示事实</span>
               <el-button size="small" :data-testid="'heartbeat-history-raw-' + item.sequence" :loading="nativeRawHistorySequence === String(item.sequence)" :disabled="nativeRawHistorySequence !== null" @click="loadNativeHistoryRaw(item)">查看 Raw</el-button>
-                <el-button v-if="nativeRawHistory?.sequence === String(item.sequence)" size="small" :data-testid="'heartbeat-history-save-raw-' + item.sequence" :loading="nativeRawHistorySaveSequence === String(item.sequence)" :disabled="nativeRawHistorySaveSequence !== null" @click="saveNativeHistoryRaw(item)">保存 Raw</el-button>
+                <el-button v-if="nativeRawHistory?.sequence === String(item.sequence)" size="small" :data-testid="'heartbeat-history-save-raw-' + item.sequence" :loading="nativeRawHistorySaving === nativeRawHistory" :disabled="nativeRawHistorySaving !== null" @click="saveNativeHistoryRaw(item)">保存 Raw</el-button>
               <pre v-if="nativeRawHistory?.sequence === String(item.sequence)" class="native-heartbeat-raw" :data-testid="`heartbeat-raw-${item.sequence}`">{{ nativeRawHistory.text }}</pre>
             </td></template>
           </tr></tbody>
