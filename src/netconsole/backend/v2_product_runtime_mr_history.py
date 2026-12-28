@@ -73,6 +73,27 @@ def _observation_evidence(item, payload, receipt, *, original_receipt, origin):
     }
 
 
+def _read_pinned_command_pair(site, root, item, held, *, domain_name, max_raw):
+    match = re.fullmatch(rf"{domain_name}/session-([1-9][0-9]*)/([1-9][0-9]*)\.raw", item.raw_locator or "")
+    if match is None or int(match[1]) != item.session_id:
+        raise ValueError("invalid native MR raw locator")
+    sequence = require_id(int(match[2]))
+    domain = site.directory / "raw" / domain_name
+    folder = domain / f"session-{item.session_id}"
+    _pin_raw_object(root, domain, held, directory=True)
+    _pin_raw_object(root, folder, held, directory=True)
+    raw, raw_id = _pin_raw_object(root, folder / f"{sequence}.raw", held)
+    receipt, receipt_id = _pin_raw_object(root, folder / f"{sequence}.receipt", held)
+    if raw_id == receipt_id or (raw_id, receipt_id) != (item.raw_file_id, item.receipt_file_id):
+        raise PermissionError("MR original Raw identities changed")
+    payload = root.api.read_snapshot(raw, root.api.snapshot_length(raw, max_raw))
+    body = root.api.read_snapshot(receipt, root.api.snapshot_length(receipt, 4096))
+    indexed, checked_payload, checked_receipt = read_collection_raw_evidence(site, item.task_id)
+    if indexed != item or payload != checked_payload or body != checked_receipt:
+        raise ValueError("MR Raw index changed")
+    return sequence, payload, body
+
+
 def _verified_command(site, root, item, *, include_raw=False, allow_raw_only=False):
     ac = item.operation == "AC_MESH_LINK"
     switch = item.operation == "MR_MESH_SWITCH_HISTORY"
@@ -93,24 +114,10 @@ def _verified_command(site, root, item, *, include_raw=False, allow_raw_only=Fal
     if task is None or (task.session_id,task.operation,task.state,task.outcome,task.fact_count,task.completed_at_ns) != (
         item.session_id,item.operation,"RAW_ONLY" if raw_only else "COMPLETED","RAW_ONLY" if raw_only else "OBSERVED",item.fact_count,item.observed_at_ns):
         raise ValueError("MR terminal Tasks mismatch")
-    match = re.fullmatch(rf"{domain_name}/session-([1-9][0-9]*)/([1-9][0-9]*)\.raw",item.raw_locator or "")
-    if match is None or int(match[1]) != item.session_id:
-        raise ValueError("invalid native MR raw locator")
-    sequence = require_id(int(match[2]))
     with ExitStack() as held:
-        domain = site.directory/"raw"/domain_name
-        folder = domain/f"session-{item.session_id}"
-        _pin_raw_object(root,domain,held,directory=True)
-        _pin_raw_object(root,folder,held,directory=True)
-        raw, raw_id = _pin_raw_object(root,folder/f"{sequence}.raw",held)
-        receipt, receipt_id = _pin_raw_object(root,folder/f"{sequence}.receipt",held)
-        if (raw_id,receipt_id)!=(item.raw_file_id,item.receipt_file_id):
-            raise PermissionError("MR original Raw identities changed")
-        payload=root.api.read_snapshot(raw,root.api.snapshot_length(raw,MAX_AC_MESH_RAW if ac else MAX_MR_MESH_RAW))
-        body=root.api.read_snapshot(receipt,root.api.snapshot_length(receipt,4096))
-        indexed, checked_payload, checked_receipt=read_collection_raw_evidence(site,item.task_id)
-        if indexed!=item or payload!=checked_payload or body!=checked_receipt:
-            raise ValueError("MR Raw index changed")
+        sequence, payload, body = _read_pinned_command_pair(
+            site, root, item, held, domain_name=domain_name, max_raw=MAX_AC_MESH_RAW if ac else MAX_MR_MESH_RAW,
+        )
         fields=json.loads(body)
         target=fields.get("target",{})
         if type(target) is not dict or type(target.get("source")) is not dict:
