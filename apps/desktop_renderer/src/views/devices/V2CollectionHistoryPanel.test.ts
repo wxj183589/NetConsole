@@ -426,11 +426,11 @@ it('accepts AC Mesh-Link as the formal History and Raw replay operation', async 
   wrapper.unmount()
 })
 
-function rawReplayPage(operation: 'FIT_AP_OPTICAL' | 'AC_FIT_AP_RESOURCES' = 'FIT_AP_OPTICAL', addressId = props.addressId) {
+function rawReplayPage(operation: 'FIT_AP_OPTICAL' | 'AC_FIT_AP_RESOURCES' = 'FIT_AP_OPTICAL', addressId = props.addressId, role = 'PRIMARY') {
   const binding = { site_id: props.siteId, operation, device_id: props.deviceId, address_id: addressId }
   return { ...binding, launch_id: props.launchId, evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', next_cursor: null,
     items: ['12', '14'].map((taskId, index) => ({ ...binding, task_id: taskId, session_id: '13',
-      observed_at_ns: String(101 + index), role: 'PRIMARY', outcome: 'OBSERVED', fact_count: 1,
+      observed_at_ns: String(101 + index), role, outcome: 'OBSERVED', fact_count: 1,
       raw_receipt_sha256: 'a'.repeat(64), raw_locator: 'fit_ap_optical/session-13/1.raw' })) }
 }
 
@@ -460,6 +460,48 @@ it.each(['FIT_AP_OPTICAL', 'AC_FIT_AP_RESOURCES'] as const)('keeps the most rece
     expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('second selected Raw')
     expect(wrapper.text()).not.toContain('first stale Raw')
     expect(readRaw.mock.calls[0]![3]).toMatchObject({ aborted: true })
+  } finally { wrapper.unmount() }
+})
+
+it('saves native AC FIT-AP resource Raw through exact task, session, and receipt binding', async () => {
+  const resourceProps = { ...props, operation: 'AC_FIT_AP_RESOURCES' as const, addressRole: 'BACKUP' as const }
+  const page = rawReplayPage('AC_FIT_AP_RESOURCES', props.addressId, 'BACKUP')
+  mocks.getV2CollectionHistory.mockResolvedValue(page)
+  mockOpticalTaskStatus({ operation: 'AC_FIT_AP_RESOURCES' })
+  mocks.downloadBackendResource.mockResolvedValue({ status: 'saved' })
+  const wrapper = mount(Panel, { props: { ...resourceProps, autoLoad: true } })
+  try {
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === '保存 Raw')!.trigger('click')
+    await flushPromises()
+    expect(mocks.getV2CollectionTaskStatus).toHaveBeenCalledWith(
+      { siteId: props.siteId, launchId: props.launchId }, '12', expect.any(AbortSignal),
+    )
+    expect(mocks.downloadBackendResource).toHaveBeenCalledExactlyOnceWith({
+      apiPath: '/api/v2/integer/tasks/history/12/raw',
+      query: { site_id: props.siteId, requested_launch_id: props.launchId, session_id: '13', receipt_sha256: 'a'.repeat(64) },
+      suggestedName: 'netconsole-v2-task-12.raw', filters: [{ name: 'V2 Raw 文件', extensions: ['raw'] }],
+    })
+    expect(wrapper.get('[role="status"]').text()).toBe('Raw 已保存。')
+  } finally { wrapper.unmount() }
+})
+
+it('does not save native AC FIT-AP Raw after changing the selected address role during task verification', async () => {
+  const resourceProps = { ...props, operation: 'AC_FIT_AP_RESOURCES' as const, addressRole: 'PRIMARY' as const }
+  mocks.getV2CollectionHistory.mockResolvedValue(rawReplayPage('AC_FIT_AP_RESOURCES', props.addressId, 'PRIMARY'))
+  let finishStatus!: (value: Record<string, unknown>) => void
+  mocks.getV2CollectionTaskStatus.mockImplementationOnce(() => new Promise(resolve => { finishStatus = resolve }))
+  const wrapper = mount(Panel, { props: { ...resourceProps, autoLoad: true } })
+  try {
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === '保存 Raw')!.trigger('click')
+    await flushPromises()
+    await wrapper.setProps({ addressRole: 'BACKUP' })
+    finishStatus({ site_id: props.siteId, launch_id: props.launchId, operation: 'AC_FIT_AP_RESOURCES', task_id: '12',
+      session_id: '13', state: 'COMPLETED', outcome: 'OBSERVED', fact_count: 1 })
+    await flushPromises()
+    expect(mocks.getV2CollectionTaskStatus.mock.calls[0]![2]).toMatchObject({ aborted: true })
+    expect(mocks.downloadBackendResource).not.toHaveBeenCalled()
   } finally { wrapper.unmount() }
 })
 

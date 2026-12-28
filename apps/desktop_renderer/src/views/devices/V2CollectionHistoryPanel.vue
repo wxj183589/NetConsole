@@ -384,7 +384,7 @@ function nativeOpticalRawBinding(item: V2CollectionHistoryItem) {
   const receipt = item.raw_receipt_sha256
   const locator = /^fit_ap_optical\/session-([1-9][0-9]{0,18})\/[1-9][0-9]{0,18}\.raw$/.exec(item.raw_locator ?? '')
   const expectedState = item.outcome === 'OBSERVED' ? 'COMPLETED'
-    : item.outcome === 'RAW_ONLY' || item.outcome === 'FAILED' ? item.outcome : undefined
+    : item.outcome === 'RAW_ONLY' || item.outcome === 'FAILED' || item.outcome === 'CANCELLED' ? item.outcome : undefined
   if (!expectedState || item.operation !== 'FIT_AP_OPTICAL' || String(item.site_id) !== key.siteId
     || String(item.device_id) !== key.deviceId || String(item.address_id) !== key.addressId
     || (item.role !== 'PRIMARY' && item.role !== 'BACKUP') || (props.addressRole && item.role !== props.addressRole)
@@ -397,12 +397,30 @@ function nativeOpticalRawBinding(item: V2CollectionHistoryItem) {
   return { key: { siteId: key.siteId, launchId: key.launchId }, taskId, sessionId, expectedState, receipt }
 }
 
-async function matchesNativeOpticalRawTask(
-  item: V2CollectionHistoryItem, binding: NonNullable<ReturnType<typeof nativeOpticalRawBinding>>, signal: AbortSignal,
+function nativeAcResourceRawBinding(item: V2CollectionHistoryItem) {
+  const key = scope()
+  if (props.operation !== 'AC_FIT_AP_RESOURCES' || item.operation !== 'AC_FIT_AP_RESOURCES'
+    || String(item.site_id) !== key.siteId || String(item.device_id) !== key.deviceId || String(item.address_id) !== key.addressId
+    || (item.role !== 'PRIMARY' && item.role !== 'BACKUP') || (props.addressRole && item.role !== props.addressRole)
+    || !validIntegerId(item.task_id) || !validIntegerId(item.session_id)
+    || !item.raw_receipt_sha256 || !/^[a-f0-9]{64}$/.test(item.raw_receipt_sha256)) return undefined
+  const expectedState = item.outcome === 'OBSERVED' ? 'COMPLETED'
+    : item.outcome === 'RAW_ONLY' || item.outcome === 'FAILED' ? item.outcome : undefined
+  if (!expectedState || (item.outcome === 'OBSERVED'
+    ? typeof item.fact_count !== 'number' || !Number.isSafeInteger(item.fact_count) || item.fact_count < 0
+    : item.fact_count !== null)) return undefined
+  return { key: { siteId: key.siteId, launchId: key.launchId }, taskId: item.task_id,
+    sessionId: item.session_id, expectedState, receipt: item.raw_receipt_sha256 }
+}
+
+async function matchesNativeTaskHistoryStatus(
+  item: V2CollectionHistoryItem,
+  binding: NonNullable<ReturnType<typeof nativeOpticalRawBinding> | ReturnType<typeof nativeAcResourceRawBinding>>,
+  signal: AbortSignal,
 ) {
   const { key, taskId, sessionId, expectedState } = binding
   const status = await getV2CollectionTaskStatus(key, taskId, signal)
-  return !!status && status.site_id === key.siteId && status.launch_id === key.launchId && status.operation === 'FIT_AP_OPTICAL'
+  return !!status && status.site_id === key.siteId && status.launch_id === key.launchId && status.operation === item.operation
     && status.task_id === taskId && status.session_id === sessionId
     && status.state === expectedState && status.outcome === item.outcome && status.fact_count === item.fact_count
 }
@@ -438,7 +456,7 @@ async function replay(item: V2CollectionHistoryItem) {
     if(nativeMrBinding) {
       payload=await getNativeMrArchiveRawEvidence(nativeMrBinding,request.signal)
     } else if (binding) {
-      const matches = await matchesNativeOpticalRawTask(item, binding, request.signal)
+      const matches = await matchesNativeTaskHistoryStatus(item, binding, request.signal)
       if (!stillCurrent()) return
       if (!matches) throw new Error(fitApOpticalHistoryLabel('taskMismatch'))
       payload = await getV2CollectionHistoryRawEvidence(key, binding.taskId, binding.receipt, request.signal)
@@ -466,23 +484,27 @@ async function saveRaw(item: V2CollectionHistoryItem) {
   if(imported.value||!items.value.includes(item)||!item.raw_receipt_sha256||rawSaving.value)return
   const opticalBinding = nativeOpticalHistory.value ? nativeOpticalRawBinding(item) : undefined
   if (nativeOpticalHistory.value && !opticalBinding) return
+  const acResourceBinding = props.operation === 'AC_FIT_AP_RESOURCES' ? nativeAcResourceRawBinding(item) : undefined
+  if (props.operation === 'AC_FIT_AP_RESOURCES' && !acResourceBinding) return
+  const exactTaskBinding = opticalBinding ?? acResourceBinding
   const nativeMrBinding=nativeMrArchiveRawBinding(item)
   if(nativeMrArchiveMode.value&&!nativeMrBinding)return
   rawSaving.value=item.task_id; rawSaveNotice.value=''; error.value=''
   try {
-    if (opticalBinding) {
+    if (exactTaskBinding) {
       const check = opticalRawSaveCheck = new AbortController()
-      const matches = await matchesNativeOpticalRawTask(item, opticalBinding, check.signal)
+      const matches = await matchesNativeTaskHistoryStatus(item, exactTaskBinding, check.signal)
       if (current !== epoch || check.signal.aborted || !items.value.includes(item)) return
       opticalRawSaveCheck = undefined
-      if (!matches) throw new Error('任务回读与该条光衰历史不一致，未保存 Raw。')
+      if (!matches) throw new Error(opticalBinding ? fitApOpticalHistoryLabel('taskMismatch')
+        : '任务回读与该条 AC/FIT-AP 历史不一致，未保存 Raw。')
     }
     const result=await downloadBackendResource(nativeMrBinding?nativeMrArchiveRawDownloadRequest(nativeMrBinding):{
-      apiPath: opticalBinding ? '/api/v2/integer/tasks/history/' + opticalBinding.taskId + '/raw'
+      apiPath: exactTaskBinding ? '/api/v2/integer/tasks/history/' + exactTaskBinding.taskId + '/raw'
         : '/api/v2/integer/collection-history/' + encodeURIComponent(item.task_id) + '/raw',
-      query: opticalBinding ? {
-        site_id: opticalBinding.key.siteId, requested_launch_id: opticalBinding.key.launchId,
-        session_id: opticalBinding.sessionId, receipt_sha256: opticalBinding.receipt,
+      query: exactTaskBinding ? {
+        site_id: exactTaskBinding.key.siteId, requested_launch_id: exactTaskBinding.key.launchId,
+        session_id: exactTaskBinding.sessionId, receipt_sha256: exactTaskBinding.receipt,
       } : {site_id:String(props.siteId),requested_launch_id:props.launchId},
       suggestedName:'netconsole-v2-task-'+item.task_id+'.raw',
       filters:[{name:'V2 Raw 文件',extensions:['raw']}],
