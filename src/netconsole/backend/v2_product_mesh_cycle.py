@@ -116,7 +116,7 @@ class ProductMeshCycle:
             raise PermissionError("native cycle saved credential unavailable")
         return status["scope_key"]
 
-    def start(self,cycle_id,target,period,*,reserved=None,gate=None,persist_online_mr=False):
+    def start(self,cycle_id,target,period,*,reserved=None,gate=None,persist_online_mr=False,group_stop=None,on_failure=None):
         if (type(cycle_id) is not str or not re.fullmatch("[a-f0-9]{32}",cycle_id)
                 or type(target) is not MeshCycleTarget or type(period) is not int or not 5<=period<=3600):
             raise ValueError("invalid native cycle start")
@@ -145,10 +145,12 @@ class ProductMeshCycle:
             self._pending_online_finish=None
             self._seen.add(cycle_id)
             self._cycle_id,self._target,self._period,self._token=cycle_id,target,period,token
-            self._active=True;self._state="starting";self._stop.clear()
+            self._active, self._state = True, "starting"
+            self._stop = group_stop if group_stop is not None else Event()
             self._started=0;self._completed=0;self._last=None;self._failure_reason=None
         try:
-            Thread(target=self._run,args=(target,period,store,key,token,gate),name="v2-mesh-observation-cycle",daemon=False).start()
+            Thread(target=self._run,args=(target,period,store,key,token,gate,on_failure),
+                   name="v2-mesh-observation-cycle",daemon=False).start()
         except BaseException:
             with self._lock:
                 try:self._finalize("failed","WORKER_START_FAILED")
@@ -255,7 +257,7 @@ class ProductMeshCycle:
                 if attempt==4:raise
                 sleep(0.05)
 
-    def _run(self,target,period,store,key,token,gate=None):
+    def _run(self,target,period,store,key,token,gate=None,on_failure=None):
         final="stopped"
         failure=None
         device,address=int(target.device_id),int(target.address_id)
@@ -353,7 +355,14 @@ class ProductMeshCycle:
         finally:
             with self._lock:
                 self._finalize(final,failure)
-                if self._parked is None:self.coordinator.release_cycle(token)
+                if on_failure is not None and failure is not None:
+                    self._stop.set()
+                if self._parked is None:
+                    self.coordinator.release_cycle(token)
+            # The stop event gates the next dispatch. Cancel any already active
+            # sibling outside the member lock, using the original group ID.
+            if on_failure is not None and failure is not None:
+                on_failure()
 
     def observe_recovery(self):
         with self._lock:
@@ -404,7 +413,7 @@ class ProductMeshCycleGroup:
     def shutdown_drained(self):
         with self._lock:return all(member.shutdown_drained for member in self._members)
 
-    def start(self,cycle_id,target,period,*,persist_online_mr=False):
+    def start(self,cycle_id,target,period,*,persist_online_mr=False,stop_group_on_failure=False):
         targets=target if type(target) is tuple else (target,)
         if (type(cycle_id) is not str or not re.fullmatch("[a-f0-9]{32}",cycle_id) or type(period) is not int or not 5<=period<=3600
                 or not 1<=len(targets)<=2 or any(type(t) is not MeshCycleTarget for t in targets) or len({t.device_id for t in targets})!=len(targets)
@@ -422,12 +431,18 @@ class ProductMeshCycleGroup:
                 raise PermissionError("Mesh-Link group round budget exhausted")
             self.coordinator.reserve_cycles((token,int(t.device_id)) for token,t in zip(tokens,targets,strict=True))
             gate=Event()
+            group_stop=Event() if stop_group_on_failure else None
+
+            def stop_failed_group():
+                self.stop_if_current(cycle_id)
+
             started=[]
             previous=self._members,self._cycle_id
             self._members=members;self._cycle_id=cycle_id
             try:
                 for member,t,key,token in zip(members,targets,keys,tokens,strict=True):
-                    member.start(cycle_id,t,period,reserved=(store,key,token),gate=gate,persist_online_mr=persist_online_mr)
+                    member.start(cycle_id,t,period,reserved=(store,key,token),gate=gate,persist_online_mr=persist_online_mr,
+                                 group_stop=group_stop,on_failure=stop_failed_group if group_stop is not None else None)
                     started.append(member)
             except BaseException:
                 for member in started:member.stop(cycle_id)
