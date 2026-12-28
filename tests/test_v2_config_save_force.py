@@ -79,7 +79,7 @@ def test_configuration_save_requires_durable_attempt_and_never_reissues_it(appro
         "Save the current configuration successfully.",
         "Validating file. Please wait....\r\n"
         "Saved the current configuration to mainboard device successfully.",
-        "save force\r\n"
+        "[AC] save force\r\n"
         "Validating file. Please wait....\r\n"
         "Saving docker files need some time.\r\n"
         "Saving docker files............\r\n"
@@ -106,6 +106,9 @@ def test_declared_h3c_profiles_accept_only_documented_save_success_replies(
     ("<switch>", 2, "COMMAND_RESULT_NOT_CONFIRMED"),
     ("Save the current configuration successfully.\r\nError: save failed", 2, "COMMAND_RESULT_NOT_CONFIRMED"),
     ("Saved the current configuration to mainboard device successfully.\r\nunexpected warning", 2, "COMMAND_RESULT_NOT_CONFIRMED"),
+    ("Saved the current configuration to mainboard device successfully.\r\n[Save failed]", 2, "COMMAND_RESULT_NOT_CONFIRMED"),
+    ("Saved the current configuration to mainboard device successfully.\r\nDone.", 2, "COMMAND_RESULT_NOT_CONFIRMED"),
+    ("Saved the current configuration to mainboard device successfully.\r\n[Y/N]", 2, "COMMAND_RESULT_NOT_CONFIRMED"),
     ("Configuration is saved to device successfully.", 2, "COMMAND_RESULT_NOT_CONFIRMED"),
     ("Saved the current configuration of context Admin to mainboard device successfully.", 2, "COMMAND_RESULT_NOT_CONFIRMED"),
     ("Saved the current configuration of mdc Admin to mainboard device successfully.", 2, "COMMAND_RESULT_NOT_CONFIRMED"),
