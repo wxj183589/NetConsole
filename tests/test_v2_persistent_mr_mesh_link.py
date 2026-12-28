@@ -724,6 +724,8 @@ def test_new_runtime_cancels_only_exact_mr_mesh_admissions_before_dispatch(nativ
     )
 
     class Runtime:
+        launch_id = "d" * 32
+
         @contextmanager
         def hold_site(self, *, exclusive=False):
             assert exclusive
@@ -2063,6 +2065,8 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             isolated.setattr(cycles,"ProductSshCredentialStore",lambda *_:pytest.fail("historical read opened credentials"))
             cycles.install_runtime_mesh_cycles(cold_app,view,cold_launch,scheduler=scheduler,mr=cold_owner,ac=None)
             install_runtime_mr_history(cold_app,cold_runtime,lease_active=view.active)
+            from netconsole.backend.v2_product_tasks_history import install_persisted_task_history
+            install_persisted_task_history(cold_app,view,cold_launch,cold_runtime)
             cold_scope=cycle_params|{"requested_launch_id":cold_launch}
             with TestClient(cold_app) as cold:
                 assert cold.get(online_url,params=cold_scope).status_code==401
@@ -2159,17 +2163,49 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
                 parked=wait_for(lambda snap:snap["state"]=="drain_unconfirmed")
                 assert not owner.cycle.shutdown_drained
                 parked_url=f"{cycle_path}/sessions/{parked['online_session_id']}"
-                with TestClient(app) as client:
+                with TestClient(app) as client, TestClient(cold_app) as cold:
+                    cold.headers["x-test-session"]="fixture"
                     blocked=client.get(parked_url,params=cycle_params).json()
                     blocked_round,=blocked["items"]
                     assert blocked["state"]=="DRAIN_UNCONFIRMED" and not blocked_round["confirmed"]
                     assert blocked_round["raw_receipt_sha256"] and start_cycle("BACKUP","8"*32)=="failed"
+                    exact_path=f"/api/v2/integer/tasks/history/{blocked_round['task_id']}/raw"
+                    exact_scope=cold_scope|{"session_id":blocked_round["session_id"],
+                        "receipt_sha256":blocked_round["raw_receipt_sha256"]}
+                    assert cold.get(exact_path,params=exact_scope).status_code==409
                     positive_exit.set()
                     assert client.post(cycle_path+"/stop",params=cycle_params|{"cycle_id":"7"*32}).status_code==200
                     recovered=client.get(parked_url,params=cycle_params).json()
                     confirmed,=recovered["items"]
                     assert recovered["state"]=="PARTIAL" and confirmed["confirmed"] and confirmed["outcome"]=="FAILED"
                     assert confirmed["raw_receipt_sha256"]==blocked_round["raw_receipt_sha256"]
+                    original=cold.get(exact_path,params=exact_scope)
+                    assert original.status_code==200 and original.content==_RESPONSE,original.text
+                    assert original.headers["cache-control"]=="no-store"
+                    assert original.headers["x-netconsole-raw-receipt-sha256"]==confirmed["raw_receipt_sha256"]
+                    assert original.headers["x-netconsole-raw-payload-sha256"]==sha256(_RESPONSE).hexdigest()
+                    for wrong in ({"session_id":round_two["session_id"]},{"receipt_sha256":"f"*64}):
+                        assert cold.get(exact_path,params=exact_scope|wrong).status_code==409
+                    failed_task=int(confirmed["task_id"])
+                    with closing(connect(site.directory/"tasks.sqlite3")) as db:
+                        for table,column,invalid in (
+                            ("collection_admissions","error_code","HOST_CLOSE_UNCONFIRMED"),
+                            ("mr_online_session_rounds","confirmed",0),
+                        ):
+                            previous,=db.execute(f"SELECT {column} FROM {table} WHERE task_id=?",(failed_task,)).fetchone()
+                            with db:
+                                db.execute(f"UPDATE {table} SET {column}=? WHERE task_id=?",(invalid,failed_task))
+                            try:
+                                assert cold.get(exact_path,params=exact_scope).status_code==409
+                            finally:
+                                with db:
+                                    db.execute(f"UPDATE {table} SET {column}=? WHERE task_id=?",(previous,failed_task))
+                    raw_path=site.directory/"raw"/"mr_mesh_link"/f"session-{confirmed['session_id']}"/"1.raw"
+                    raw_path.write_bytes(b"tampered")
+                    try:
+                        assert cold.get(exact_path,params=exact_scope).status_code==409
+                    finally:
+                        raw_path.write_bytes(_RESPONSE)
             finally:
                 positive_exit.set()
                 cycle_close_pending=False

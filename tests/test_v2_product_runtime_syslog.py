@@ -1505,7 +1505,10 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
                 assert result.json()["summary"]=={"items":2,"facts":2,"complete_committed_range":True}
 
 
-def test_runtime_syslog_failed_group_restart_keeps_uncertain_raw_and_reserves_new_identity(monkeypatch, tmp_path, enrolled):
+@pytest.mark.parametrize("interrupted_finish", [None, "before_commit", "after_commit"])
+def test_runtime_syslog_failed_group_restart_keeps_uncertain_raw_and_reserves_new_identity(
+    monkeypatch, tmp_path, enrolled, interrupted_finish,
+):
     from netconsole.backend import v2_product_runtime_syslog_history as replay
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
     from netconsole.services.ground_unattended import integer_syslog_ingress
@@ -1520,6 +1523,24 @@ def test_runtime_syslog_failed_group_restart_keeps_uncertain_raw_and_reserves_ne
     for module in (evidence,replay):
         monkeypatch.setattr(module,"_protected_profile",protected)
     fail_receipt = True
+    failed_admissions = []
+    original_finish = raw.finish_collection_task
+
+    def finish(site, admission, **kwargs):
+        if kwargs["outcome"] != "FAILED":
+            return original_finish(site, admission, **kwargs)
+        assert site.active()
+        failed_admissions.append((site, admission))
+        if len(failed_admissions) == 1:
+            if interrupted_finish == "before_commit":
+                raise OSError("injected failed task interruption before commit")
+            if interrupted_finish == "after_commit":
+                original_finish(site, admission, **kwargs)
+                raise OSError("injected failed task interruption after commit")
+        return original_finish(site, admission, **kwargs)
+
+    monkeypatch.setattr(raw, "finish_collection_task", finish)
+
     def write_flush(path,data):
         if fail_receipt and path.suffix == ".receipt":
             raise OSError("injected first run receipt interruption")
@@ -1562,8 +1583,15 @@ def test_runtime_syslog_failed_group_restart_keeps_uncertain_raw_and_reserves_ne
     assert set(original) == {"1.raw","1.receipt"} and original["1.receipt"] == b""
     assert b"oldother" in original["1.raw"]
     assert not list(control.glob("syslog-runtime-*-closed.proof"))
-    from test_v2_persistent_syslog_raw_run import synthetic_syslog_task_rows
+    from test_v2_persistent_syslog_raw_run import synthetic_syslog_admission_state, synthetic_syslog_task_rows
+    original_site, original_admission = failed_admissions[0]
+    assert synthetic_syslog_admission_state(leaf) == (
+        original_admission.task_id, original_admission.session_id, "FAILED",
+    )
     failed_task, = synthetic_syslog_task_rows(leaf, failed=True)
+    assert failed_task == original_admission.task_id
+    assert failed_admissions == [(original_site, original_admission)] * (1 if interrupted_finish is None else 2)
+    assert runtime_syslog_finalization_rows(leaf) == ([], [("FAILED", None)])
     fail_receipt = False
     restarted = ProductRuntimeAdmission(owned._selection,owned._receipt,"b"*32)
     scope = {"site_id":str(restarted.enrollment.site_id),"launch_id":restarted.launch_id}
@@ -1572,6 +1600,9 @@ def test_runtime_syslog_failed_group_restart_keeps_uncertain_raw_and_reserves_ne
         status = lambda: client.get(endpoint+"/status",params=scope,headers=headers).json()
         if not status()["runtime_admission"]:
             assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json={"device_id":"11","address_id":"22"}).status_code==200
+        assert synthetic_syslog_admission_state(leaf) == (
+            original_admission.task_id, original_admission.session_id, "FAILED",
+        )
         with pytest.raises(PermissionError,match="not independently sealed"):
             replay.read_enrolled_syslog_task_raw(restarted,failed_task)
         started=client.post(endpoint+"/reopen",params=scope,headers=headers)
@@ -1587,6 +1618,12 @@ def test_runtime_syslog_failed_group_restart_keeps_uncertain_raw_and_reserves_ne
     fresh_run, = set((leaf/"raw"/"syslog").glob("run-*"))-{old_run}
     assert int(fresh_run.name.split("-")[1])>old_id
     assert {path.name:path.read_bytes() for path in old_run.iterdir()} == original
+    facts, terminal_rows = runtime_syslog_finalization_rows(leaf)
+    assert len(facts) == 2
+    assert terminal_rows[0] == ("FAILED", None)
+    assert terminal_rows[1][0] == "OBSERVED"
+    assert terminal_rows[1][1].startswith(f"syslog/run-{int(fresh_run.name.split('-')[1])}-session-")
+    assert terminal_rows[1][1].endswith("/1.raw")
     assert (fresh_run/"run.closed").exists()
     assert len(list(control.glob("syslog-runtime-*-allocated.proof"))) == 2
     assert len(list(control.glob("syslog-runtime-*-closed.proof"))) == 1

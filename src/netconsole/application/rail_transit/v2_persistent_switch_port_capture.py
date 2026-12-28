@@ -100,6 +100,18 @@ def _pin_folder(root, site, slot, held):
     return folder
 
 
+def _read_switch_port_pair(root, site, slot, held):
+    folder = _pin_folder(root, site, slot, held)
+    raw, raw_id = _pin_raw_object(root, folder / "1.raw", held)
+    receipt, receipt_id = _pin_raw_object(root, folder / "1.receipt", held)
+    if (raw_id, receipt_id) != (slot.raw_file_id, slot.receipt_file_id):
+        raise ValueError("switch port Raw identities differ from approval")
+    return (
+        root.api.read_snapshot(raw, root.api.snapshot_length(raw, _RAW_LIMIT)),
+        root.api.read_snapshot(receipt, root.api.snapshot_length(receipt, _RECEIPT_LIMIT)),
+    )
+
+
 def _receipt(target: IntegerSwitchPortCapture, session_id: int, payload: bytes, observed_at_ns: int) -> bytes:
     return json.dumps({
         "kind": "switch-port-inventory", "schema": 1, "capture": _capture_scope(target),
@@ -192,13 +204,7 @@ def publish_approved_switch_ports(
             root.volume_id, root.file_id
         ) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
             raise PermissionError("switch port current Static target differs from approval")
-        folder = _pin_folder(root, site, projection, held)
-        raw, raw_id = _pin_raw_object(root, folder / "1.raw", held)
-        receipt_handle, receipt_id = _pin_raw_object(root, folder / "1.receipt", held)
-        if (raw_id, receipt_id) != (projection.raw_file_id, projection.receipt_file_id):
-            raise ValueError("switch port Raw identities differ from approval")
-        payload = root.api.read_snapshot(raw, root.api.snapshot_length(raw, _RAW_LIMIT))
-        receipt = root.api.read_snapshot(receipt_handle, root.api.snapshot_length(receipt_handle, _RECEIPT_LIMIT))
+        payload, receipt = _read_switch_port_pair(root, site, projection, held)
         if payload != projection.raw_payload or sha256(payload).hexdigest() != projection.raw_sha256:
             raise ValueError("switch port Raw payload differs from capture witness")
         if sha256(receipt).hexdigest() != projection.receipt_sha256 or receipt != _receipt(
@@ -219,7 +225,7 @@ def publish_approved_switch_ports(
             site, admission,
             observed_at_ns=projection.observed_at_ns, evidence=projection.raw_sha256,
             ports=ports, raw_receipt_sha256=projection.receipt_sha256,
-            raw_file_id=raw_id, receipt_file_id=receipt_id, stop=stop,
+            raw_file_id=projection.raw_file_id, receipt_file_id=projection.receipt_file_id, stop=stop,
         )
 
 

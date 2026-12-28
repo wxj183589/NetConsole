@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed,onBeforeUnmount,onMounted,ref,watch } from 'vue'
-import { getRuntimeConfig,getPlatformRuntimeStatus,onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { getRuntimeConfig,getPlatformRuntimeStatus,onPlatformRuntimeStatusChanged,downloadBackendResource } from '../../platform/runtime'
 import { activeSiteContext,siteContextState } from '../../stores/siteContext'
 import { getIntegerInventoryDetail,listIntegerInventory,type InventoryDevice,type InventoryDetail } from '../../api/v2DeviceInventory'
 import {listOnlineMrSessionHistory,readMeshCycle,readOnlineMrSession,startMeshCycle,stopMeshCycle,
@@ -20,7 +20,7 @@ const cycle=ref<MeshCycleState>(),histories=ref<ExactMeshResultTarget[]>([]),bas
 const historyMember=ref<{cycleId:string;target:V2MeshBatchTarget}>(),historyRange=ref<[Date,Date]|null>(null),appliedHistory=ref<MrHistoryTarget>()
 const stopUncertain=ref<string|null>(null)
 const onlineSessionId=ref(''),onlineSession=ref<OnlineMrSessionPage>(),sessionEvidence=ref<ExactMeshResultTarget>()
-const sessionLoading=ref(false),sessionError=ref('')
+const sessionLoading=ref(false),sessionError=ref(''),failedRoundSaving=ref(false),failedRoundSaveNotice=ref('')
 const sessionHistory=ref<OnlineMrSessionHistoryPage>(),sessionHistoryLoading=ref(false),sessionHistoryError=ref('')
 const sessionDate=(ns:string)=>new Date(Number(BigInt(ns)/1_000_000n)).toLocaleString()
 const busy=ref(false),catalogLoading=ref(false),error=ref('')
@@ -71,7 +71,7 @@ function clear(){
   devices.value=[];cursor.value=null;detail.value=undefined;deviceId.value='';addressId.value='';cycle.value=undefined;histories.value=[];basket.value=[]
   closeHistory();stopUncertain.value=null;radio.value=undefined
   sessionRequest?.abort();sessionRequest=undefined;onlineSessionId.value='';onlineSession.value=undefined
-  sessionEvidence.value=undefined;sessionError.value='';sessionLoading.value=false
+  sessionEvidence.value=undefined;sessionError.value='';sessionLoading.value=false;failedRoundSaveNotice.value=''
   sessionHistoryRequest?.abort();sessionHistoryRequest=undefined;sessionHistory.value=undefined
   sessionHistoryLoading.value=false;sessionHistoryError.value=''
   busy.value=false;catalogLoading.value=false;error.value='';available.value=false;statusVerified.value=false
@@ -93,7 +93,7 @@ async function loadSessionHistory(beforeId:string|null=null){
 async function loadOnlineSession(id=onlineSessionId.value.trim(),afterRound=0){
   const binding=scope(),epoch=generation
   if(!binding||operation.value!=='mr-mesh-link'||!id||sessionLoading.value)return
-  onlineSessionId.value=id;onlineSession.value=undefined;sessionEvidence.value=undefined;sessionError.value=''
+  onlineSessionId.value=id;onlineSession.value=undefined;sessionEvidence.value=undefined;sessionError.value='';failedRoundSaveNotice.value=''
   const call=sessionRequest=new AbortController();sessionLoading.value=true
   try{
     const page=await readOnlineMrSession(binding,id,afterRound,call.signal)
@@ -108,6 +108,23 @@ function selectSessionEvidence(round:OnlineMrSessionRound){
   sessionEvidence.value={siteId:page.site_id,launchId:page.launch_id,deviceId:target.device_id,addressId:target.address_id,
     address:target.address,role:target.role,operation:'MR_MESH_LINK',taskId:round.task_id,sessionId:round.session_id,
     receiptSha256:round.raw_receipt_sha256,outcome:round.outcome,factCount:round.fact_count}
+}
+async function saveConfirmedFailedRound(round:OnlineMrSessionRound){
+  const page=onlineSession.value,binding=scope(),epoch=generation
+  if(!page||!binding||failedRoundSaving.value||!round.confirmed||round.outcome!=='FAILED'||!round.raw_receipt_sha256||
+    !page.items.includes(round)||page.site_id!==binding.siteId||page.launch_id!==binding.launchId)return
+  const isCurrent=()=>onlineSession.value===page&&epoch===generation
+  failedRoundSaving.value=true;failedRoundSaveNotice.value=''
+  try{
+    const result=await downloadBackendResource({
+      apiPath:`/api/v2/integer/tasks/history/${round.task_id}/raw`,
+      query:{site_id:page.site_id,requested_launch_id:page.launch_id,session_id:round.session_id,receipt_sha256:round.raw_receipt_sha256},
+      suggestedName:`NetConsole-V2-MR-Mesh-Link-${round.task_id}.raw`,filters:[{name:'原始命令响应',extensions:['raw']}],
+    })
+    if(isCurrent())failedRoundSaveNotice.value=result.status==='saved'?'失败轮次 Raw 已保存。':
+      result.status==='cancelled'?'已取消保存。':'失败轮次 Raw 保存未确认，请核对证据。'
+  }catch{if(isCurrent())failedRoundSaveNotice.value='失败轮次 Raw 保存未确认，请核对证据。'}
+  finally{failedRoundSaving.value=false}
 }
 async function load(append=false){
   const binding=scope(),mode=operation.value,epoch=generation
@@ -290,7 +307,11 @@ onBeforeUnmount(()=>{disposed=true;clear();removeStatus?.()})
           <span>{{round.outcome??round.state}} · {{round.confirmed?'已核对终态':'终态未核对'}}</span>
           <el-button v-if="round.confirmed&&(round.outcome==='OBSERVED'||round.outcome==='RAW_ONLY')&&round.raw_receipt_sha256"
             data-testid="online-mr-session-round-evidence" @click="selectSessionEvidence(round)">查看该轮证据</el-button>
+          <el-button v-if="round.confirmed&&round.outcome==='FAILED'&&round.raw_receipt_sha256"
+            :disabled="failedRoundSaving" data-testid="online-mr-session-round-raw"
+            @click="saveConfirmedFailedRound(round)">{{failedRoundSaving?'保存中…':'保存失败轮次 Raw'}}</el-button>
         </div>
+        <p v-if="failedRoundSaveNotice" role="status">{{failedRoundSaveNotice}}</p>
         <p v-if="!onlineSession.items.length" role="status">此页没有已登记轮次。</p>
         <el-button v-if="onlineSession.next_round!==null" data-testid="online-mr-session-next"
           @click="loadOnlineSession(onlineSession.online_session_id,onlineSession.next_round)">下一页</el-button>

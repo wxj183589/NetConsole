@@ -27,6 +27,7 @@ import {
   executeConfigSaveForce,
   previewConfigSaveForce,
 } from './persistent-catalog-launch.mjs'
+import { requestDeviceDiagnosticBatch, runDeviceDiagnosticBatch } from '../src/main/device-diagnostic-batch.ts'
 
 const flag = '--v2-persistent-catalog'
 
@@ -272,6 +273,105 @@ test('selected Static import accepts an uncertain receipt and reports child exit
   }
 })
 
+
+test('FIT-AP preparation and cancellation timeouts require exact private drain proof', { timeout: 6000 }, async context => {
+  const child = new EventEmitter()
+  child.stdin = new EventEmitter()
+  child.stdout = new PassThrough()
+  const commands = []
+  const emit = message => child.stdout.write(JSON.stringify(message) + '\n')
+  const server = createServer((req, res) => {
+    const { session_token, launch_id } = commands[0]
+    assert.equal(req.headers['x-netconsole-session'], session_token)
+    assert.equal(req.url, '/api/v2/integer/ready')
+    res.setHeader('Cache-Control', 'no-store')
+    res.end(JSON.stringify({ model: 'netconsole-v2-integer', schema_version: 1, status: 'ready',
+      profile: 'persistent-readonly', site_id: '8', launch_id }))
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  child.stdin.write = line => {
+    const command = JSON.parse(line)
+    commands.push(command)
+    if (commands.length === 1) emit({ event: 'listening', port: server.address().port, site_id: '8',
+      site_choices: ['8'], requested_launch_id: command.launch_id, launch_id: command.launch_id,
+      runtime_collection_operations: ['fit-ap'] })
+  }
+  const mockedSpawn = context.mock.method(childProcess, 'spawn', () => child)
+  syncBuiltinESMExports()
+  try {
+    const owned = await launchApprovedCatalog({ operatorDirectory: resolve('NetConsole-V2-Operator'),
+      pythonExecutable: process.execPath, backendSourceRoot: resolve('.') }, { surface: 'product' })
+    context.mock.timers.enable({ apis: ['setTimeout'] })
+    const prepare = bind => owned.prepareRuntimeCollection('fit-ap', '9', '6', undefined, bind)
+    let recover
+    const preparing = prepare(prove => {
+      assert.equal(commands.length, 1)
+      recover = prove
+    })
+    const original = commands.at(-1)
+    assert.equal(original.command, 'prepare-runtime-collection')
+    assert.equal(typeof recover, 'function')
+    context.mock.timers.tick(15000)
+    assert.equal(await preparing, 'unconfirmed')
+    assert.equal(await prepare(), 'failed')
+    assert.equal(commands.at(-1), original)
+
+    const probe = (recover, original) => {
+      const pending = recover()
+      const command = commands.at(-1)
+      const { request_id: probeId } = command
+      assert.match(probeId, /^[a-f0-9]{32}$/)
+      assert.notEqual(probeId, original.request_id)
+      assert.deepEqual(command, { ...original, command: 'recover-fit-ap-preparation',
+        request_id: probeId, dispatch_id: original.request_id })
+      return { pending, probeId }
+    }
+    const reply = (request_id, status) => emit({ event: 'fit-ap-preparation-recovery', request_id, status })
+    const uncertain = probe(recover, original)
+    reply(original.request_id, 'cancelled')
+    reply(uncertain.probeId, 'unconfirmed')
+    assert.equal(await uncertain.pending, false)
+    assert.equal(await prepare(), 'failed')
+    const proved = probe(recover, original)
+    assert.notEqual(proved.probeId, uncertain.probeId)
+    reply(uncertain.probeId, 'cancelled')
+    reply(proved.probeId, 'cancelled')
+    assert.equal(await proved.pending, true)
+
+    const next = prepare(prove => { recover = prove })
+    const prepared = commands.at(-1)
+    assert.notEqual(prepared.request_id, original.request_id)
+    emit({ event: 'runtime-collection-prepare', request_id: prepared.request_id, status: 'prepared', scope: {
+      site_id: '8', launch_id: prepared.launch_id, fit_ap_id: '9', address_id: '6', ac_id: '3',
+      controller_local_id: '4', target_local_id: '10', source_id: '1', generation_id: '2',
+      role: 'BACKUP', address: '192.0.2.1',
+    } })
+    const actions = await next
+    const cancelling = actions.cancel()
+    assert.equal(commands.at(-1).request_id, prepared.request_id)
+    assert.equal(commands.at(-1).command, 'cancel-runtime-collection')
+    context.mock.timers.tick(10000)
+    assert.equal(await cancelling, 'unconfirmed')
+    assert.equal(await prepare(), 'failed')
+    const afterCancel = probe(recover, prepared)
+    emit({ event: 'runtime-collection-cancel', request_id: prepared.request_id, status: 'cancelled' })
+    reply(afterCancel.probeId, 'cancelled')
+    assert.equal(await afterCancel.pending, true)
+    const retry = prepare()
+    const retryRequest = commands.at(-1)
+    assert.notEqual(retryRequest.request_id, prepared.request_id)
+    emit({ event: 'runtime-collection-prepare', request_id: retryRequest.request_id, status: 'failed' })
+    assert.equal(await retry, 'failed')
+  } finally {
+    context.mock.timers.reset()
+    child.emit('exit', 0, null)
+    child.emit('close', 0, null)
+    mockedSpawn.mock.restore()
+    syncBuiltinESMExports()
+    child.stdout.end()
+    await new Promise(resolve => server.close(resolve))
+  }
+})
 
 test('Product schema upgrade requires a valid capability and confirmed close', async context => {
   const cases = [
@@ -906,6 +1006,102 @@ test('switch port inventory wire uses its independent endpoint, header and Tasks
   const indexed = new URL(calls[2].url)
   assert.equal(indexed.searchParams.get('operation'), 'SWITCH_PORT_INVENTORY')
   assert.equal(indexed.searchParams.get('device_id'), '7')
+})
+
+test('device diagnostic batch stops after an unconfirmed HTTP dispatch', async context => {
+  const baseUrl = 'http://127.0.0.1:43123'
+  const dispatch = 'c'.repeat(32)
+  const targets = [{ device_id: '7', address_id: '6' }, { device_id: '7', address_id: '8' }]
+  const scope = { ...targets[0], site_id: '8', launch_id: 'a'.repeat(32),
+    source_id: '1', generation_id: '2', local_device_id: '10', role: 'PRIMARY', address: '192.0.2.1' }
+  const reply = (body, response = {}) => Response.json(body, { headers: { 'cache-control': 'no-store' }, ...response })
+
+  for (const [name, response] of [
+    ['HTTP 503 after POST', { status: 503 }],
+    ['successful HTTP missing no-store', { headers: {} }],
+  ]) {
+    await context.test(name, async () => {
+      const calls = []
+      const fetchImpl = async (value, options) => {
+        const url = new URL(value)
+        calls.push(url.searchParams.get('address_id'))
+        assert.equal(options.method, 'POST')
+        return reply({}, response)
+      }
+      const result = await runDeviceDiagnosticBatch(targets, target => collectApprovedFitApOptical(
+        baseUrl, 'fixture', { ...scope, ...target }, dispatch, fetchImpl, 'device-diagnostic',
+      ))
+      assert.deepEqual(result, { status: 'unconfirmed', items: [
+        { ...targets[0], status: 'unconfirmed' }, { ...targets[1], status: 'not_submitted' },
+      ] })
+      assert.deepEqual(calls, ['6'])
+      assert.deepEqual(await collectApprovedFitApOptical(
+        baseUrl, 'fixture', scope, dispatch, fetchImpl, 'switch-lldp',
+      ), { status: 'failed' })
+    })
+  }
+
+  const refuseFetch = () => assert.fail('Rejected diagnostic must not dispatch a POST')
+  assert.deepEqual(await requestDeviceDiagnosticBatch({ targets }, () => false, refuseFetch, refuseFetch),
+    { status: 'failed', items: [] })
+  await assert.rejects(collectApprovedFitApOptical(
+    baseUrl, 'fixture', scope, 'invalid', refuseFetch, 'device-diagnostic',
+  ), /Invalid owned collection origin/)
+
+  const failed = { ...targets[0], site_id: scope.site_id, launch_id: scope.launch_id,
+    task_id: '42', session_id: '43', status: 'failed', count: null, raw_receipt_sha256: null }
+  const terminal = { task_id: failed.task_id, session_id: failed.session_id, outcome: 'FAILED',
+    fact_count: null, raw_receipt_sha256: null }
+  const calls = []
+  const result = await collectApprovedFitApOptical(baseUrl, 'fixture', scope, dispatch, async value => {
+    const { pathname } = new URL(value)
+    calls.push(pathname)
+    if (pathname.endsWith('/collect')) return reply(failed)
+    if (pathname.endsWith('/42')) return reply({ ...terminal, site_id: scope.site_id, launch_id: scope.launch_id,
+      operation: 'DEVICE_DIAGNOSTIC', state: 'FAILED' })
+    return reply({ evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [terminal] })
+  }, 'device-diagnostic')
+  assert.deepEqual(result, failed)
+  assert.deepEqual(calls, ['/api/v2/integer/catalog/device-diagnostic/collect',
+    '/api/v2/integer/collection-tasks/42', '/api/v2/integer/collection-history'])
+})
+
+test('device diagnostic confirms the observed software-version fact count against Tasks, History and Raw', async () => {
+  const target = { device_id: '7', address_id: '6' }
+  const scope = { ...target, site_id: '8', launch_id: 'a'.repeat(32),
+    source_id: '1', generation_id: '2', local_device_id: '10', role: 'PRIMARY', address: '192.0.2.1' }
+  const receipt = 'd'.repeat(64)
+  const calls = []
+  const reply = body => Response.json(body, { headers: { 'cache-control': 'no-store' } })
+  const fetchImpl = async (value, options) => {
+    const url = new URL(value)
+    calls.push({ url, options })
+    if (url.pathname.endsWith('/device-diagnostic/collect')) return reply({
+      site_id: scope.site_id, launch_id: scope.launch_id, device_id: scope.device_id, address_id: scope.address_id,
+      task_id: '42', session_id: '43', status: 'observed', count: 1, raw_receipt_sha256: receipt,
+    })
+    if (url.pathname.endsWith('/collection-tasks/42')) return reply({
+      site_id: scope.site_id, launch_id: scope.launch_id, task_id: '42', session_id: '43',
+      operation: 'DEVICE_DIAGNOSTIC', state: 'COMPLETED', outcome: 'OBSERVED', fact_count: 1,
+    })
+    if (url.pathname.endsWith('/collection-history')) return reply({
+      evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX',
+      items: [{ task_id: '42', session_id: '43', outcome: 'OBSERVED', fact_count: 1, raw_receipt_sha256: receipt }],
+    })
+    return new Response('diagnostic Raw', { headers: {
+      'cache-control': 'no-store', 'x-netconsole-raw-receipt-sha256': receipt,
+    } })
+  }
+
+  const result = await runDeviceDiagnosticBatch([target], () => collectApprovedFitApOptical(
+    'http://127.0.0.1:43123', 'token', scope, 'c'.repeat(32), fetchImpl, 'device-diagnostic',
+  ))
+
+  assert.equal(result.status, 'completed')
+  assert.equal(result.items[0].status, 'observed')
+  assert.equal(result.items[0].count, 1)
+  assert.equal(calls.length, 4)
+  assert.ok(calls.every(call => call.options.headers['X-NetConsole-Session'] === 'token'))
 })
 
 test('credential IPC sender must be the exact live isolated modal main frame and fixed document', () => {

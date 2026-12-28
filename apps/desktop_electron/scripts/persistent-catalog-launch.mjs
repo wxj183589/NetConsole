@@ -421,7 +421,11 @@ export async function collectApprovedFitApOptical(baseUrl, token, scope, dispatc
     method: 'POST', redirect: 'error', headers: { 'X-NetConsole-Session': token, [requestHeader]: dispatchId },
     signal: AbortSignal.timeout(isConfig || isDiagnostic ? 660000 : 75000),
   })
-  if (!response.ok || response.headers.get('cache-control') !== 'no-store') return { status: 'failed' }
+  if (!response.ok || response.headers.get('cache-control') !== 'no-store') {
+    // After dispatch, an HTTP error or a missing no-store header does not
+    // establish whether the diagnostic Owner admitted or drained a Task.
+    return { status: isDiagnostic ? 'unconfirmed' : 'failed' }
+  }
   const result = await readBoundBody(response)
   if (String(result?.site_id) !== scope.site_id || result?.launch_id !== scope.launch_id
       || ((isSwitch || isSwitchPortInventory || isAcResource || isMesh || isConfig || isDiagnostic) && (
@@ -939,33 +943,33 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     }
     return { provide, collect }
   }
-  function runtimePrivateAction(line, event, requestId, timeout = 10000, validate = status => status, unconfirmed = 'unconfirmed') {
-    if (actionPending || actionUncertain || shutdown.requested() || childExited || protocolFailure || launchId === undefined) {
+  function runtimePrivateAction(line, event, requestId, timeout = 10000, validate = status => status, unconfirmed = 'unconfirmed', opticalAction) {
+    const recoveringExactPreparation = opticalAction?.recovery && actionUncertain?.opticalDispatch === opticalAction.dispatchId
+    if (actionPending || (actionUncertain && !recoveringExactPreparation) || shutdown.requested() || childExited || protocolFailure || launchId === undefined) {
       return Promise.resolve('failed')
     }
     const unconfirmedResult = () => typeof unconfirmed === 'function' ? unconfirmed() : unconfirmed
     return new Promise(resolve => {
-      const timer = setTimeout(() => {
-        actionUncertain = true
+      const markUnconfirmed = () => {
+        if (actionPending !== action) return
+        actionUncertain = opticalAction ? { opticalDispatch: opticalAction.dispatchId } : true
         settleAction(unconfirmedResult())
-      }, timeout)
+      }
+      const timer = setTimeout(markUnconfirmed, timeout)
       timer.unref()
-      actionPending = { requestId, timer, resolve, event, validate }
+      const action = { requestId, timer, resolve, event, validate }
+      actionPending = action
       try {
         child.stdin.write(line, error => {
-          if (error) {
-            actionUncertain = true
-            settleAction(unconfirmedResult())
-          }
+          if (error) markUnconfirmed()
         })
       } catch {
-        actionUncertain = true
-        settleAction(unconfirmedResult())
+        markUnconfirmed()
       }
       finally { line = undefined }
     })
   }
-  async function localSshAction(command, deviceId, addressId, fields = {}) {
+  async function localSshAction(command, deviceId, addressId, fields = {}, opticalAction) {
     if (!localSshConfiguration || !canonicalSite(deviceId) || !canonicalSite(addressId)) return 'failed'
     const requestId = randomBytes(16).toString('hex')
     return runtimePrivateAction(JSON.stringify({
@@ -982,7 +986,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         throw new Error('Invalid private local SSH target scope')
       }
       return Object.freeze(v)
-    })
+    }, 'unconfirmed', opticalAction)
   }
   async function prepareRuntimeTerminal(deviceId, addressId, protocol) {
     if (!runtimeTerminalEnabled || !canonicalSite(deviceId) || !canonicalSite(addressId) || !['SSH','TELNET'].includes(protocol)) return 'failed'
@@ -1154,11 +1158,28 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
       })
     return typeof scope==='string'?scope:Object.freeze({requestId,scope})
   }
-  async function prepareRuntimeCollection(operation, deviceId, addressId, radio) {
+  async function prepareRuntimeCollection(operation, deviceId, addressId, radio, bindOpticalRecovery) {
     if (!runtimeCollectionOperations.includes(operation) || !canonicalSite(deviceId) || !canonicalSite(addressId)) return 'failed'
     if (operation === 'mr-channel-busy' ? ![1, 2, 3].includes(radio) : radio !== undefined) return 'failed'
     const requestId = randomBytes(16).toString('hex')
     const context = { operation, request_id: requestId, site_id: siteId, launch_id: launchId }
+    const opticalAction = operation === 'fit-ap' ? { dispatchId: requestId } : undefined
+    let requested = false, cancelled = false
+    let recoverCapture
+    if (opticalAction && bindOpticalRecovery) bindOpticalRecovery(async () => {
+      if (requested) return (await recoverCapture?.()) === true
+      const probeId = randomBytes(16).toString('hex')
+      const status = await runtimePrivateAction(JSON.stringify({
+        command: 'recover-fit-ap-preparation', ...context, request_id: probeId, dispatch_id: requestId,
+        device_id: deviceId, address_id: addressId,
+      }) + '\n', 'fit-ap-preparation-recovery', probeId, 10000, msg => {
+        if (msg.status === 'cancelled' && actionUncertain?.opticalDispatch === requestId) actionUncertain = false
+        return msg.status
+      }, 'unconfirmed', { ...opticalAction, recovery: true })
+      if (status !== 'cancelled') return false
+      cancelled = true
+      return true
+    })
     const prepared = await runtimePrivateAction(JSON.stringify({
       command: 'prepare-runtime-collection', ...context, device_id: deviceId, address_id: addressId,
       ...(operation === 'mr-channel-busy' ? { radio } : {}),
@@ -1168,19 +1189,20 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
       const selected = 'fit_ap_id' in scope ? scope.fit_ap_id : 'device_id' in scope ? scope.device_id : scope.ac_id
       if (selected !== deviceId || scope.address_id !== addressId) throw new Error('Runtime finite scope differs from selected target')
       return scope
-    })
+    }, 'unconfirmed', opticalAction)
     if (typeof prepared === 'string') return prepared
     const scope = prepared
-    let provided = false, accepted = false, requested = false, cancelled = false
-    return {
+    let provided = false, accepted = false
+    const actions = {
       scope,
+      ...(opticalAction && localSshConfiguration ? { localSshStatus: () => localSshAction('local-ssh-status', deviceId, addressId, {}, opticalAction) } : {}),
       provide: async credentials => {
         if (provided || cancelled) return 'failed'
         let line
         try { line = buildFitApCredentialCommand(scope, requestId, credentials, operation) }
         catch { return 'failed' }
         provided = true
-        const status = await runtimePrivateAction(line, operation + '-credential', requestId, 5000, msg => msg.status)
+        const status = await runtimePrivateAction(line, operation + '-credential', requestId, 5000, msg => msg.status, 'unconfirmed', opticalAction)
         line = undefined
         accepted = status === 'accepted'
         return status
@@ -1193,7 +1215,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         const status = await runtimePrivateAction(JSON.stringify({
           command:'local-ssh-use-prepared',request_id:requestId,site_id:siteId,launch_id:launchId,
           device_id:deviceId,address_id:addressId,scope_key:saved.scope_key,operation,scope,
-        })+'\n','local-ssh-use-prepared',requestId,10000,msg=>msg.status)
+        })+'\n','local-ssh-use-prepared',requestId,10000,msg=>msg.status,'unconfirmed',opticalAction)
         accepted = status === 'accepted'
         return status
       },
@@ -1256,9 +1278,11 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         if (cancelled || requested) return 'unconfirmed'
         cancelled = true
         return runtimePrivateAction(JSON.stringify({ command: 'cancel-runtime-collection', ...context }) + '\n',
-          'runtime-collection-cancel', requestId, 10000, msg => msg.status)
+          'runtime-collection-cancel', requestId, 10000, msg => msg.status, 'unconfirmed', opticalAction)
       },
     }
+    recoverCapture = actions.recover
+    return actions
   }
   const fitApActions = credentialActions('fit-ap', () => fitApCredentialScope)
   const switchActions = credentialActions('switch-lldp', () => switchCredentialScope)
@@ -1572,6 +1596,11 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
           if (actionPending && msg.event === actionPending.event && msg.request_id === actionPending.requestId
               && Object.keys(msg).length === 3 && ['imported', 'exists', 'failed', 'unconfirmed'].includes(msg.status)) {
             settleAction(msg.status)
+          } else if (!actionUncertain) protocolFailure = true
+        } else if (msg?.event === 'fit-ap-preparation-recovery') {
+          if (actionPending?.event === msg.event && actionPending.requestId === msg.request_id
+              && Object.keys(msg).length === 3 && ['cancelled', 'unconfirmed', 'failed'].includes(msg.status)) {
+            settleAction(actionPending.validate(msg))
           } else if (!actionUncertain) protocolFailure = true
         } else if (['static-export', 'static-selected-export', 'static-upgrade-export','static-upgrade-apply','trackside-ap-export', 'static-import', 'machine-transfer-export',
           'machine-transfer-import', 'fit-ap-credential', 'switch-lldp-credential',
