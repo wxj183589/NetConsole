@@ -24,6 +24,7 @@ from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDeskt
 from netconsole.backend.v2_product_local_source import (
     LocalSourceIdentity, hold_profile, local_source_name, begin_profile, finish_profile,
 )
+from netconsole.repositories.v2_ac_mesh_runtime_origins import has_ac_mesh_runtime_origin_schema
 from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
 from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment
 from netconsole.repositories.v2_product_runtime_targets import (admit_runtime_quick_ping, resolve_runtime_target, preview_runtime_target)
@@ -75,8 +76,12 @@ class ProductRuntimeAdmission:
                 raise PermissionError("native runtime site identities alias")
             self.pins = RuntimeSitePins(ApprovedV2CollectorReservation(self.enrollment, guard_id, RuntimeCollectorGuard(self.enrollment, guard_id, ids[0])), *ids, raw_id)
         self._local_profile_id = None
-        with self.hold_site():
-            pass
+        with self.hold_site() as (site, _, __):
+            try:
+                ac_mesh_origin_schema = has_ac_mesh_runtime_origin_schema(site)
+            except (OSError, ValueError, RuntimeError, DatabaseError) as exc:
+                _logger.warning("AC Mesh-Link origin presence unconfirmed: %s", type(exc).__name__)
+                ac_mesh_origin_schema = False
         with hold_profile(self) as (_, __, identity, file_id):
             if identity is not None:
                 self._local_profile_id = file_id
@@ -85,6 +90,8 @@ class ProductRuntimeAdmission:
             self._recover_quick_ping_completions()
             self._recover_ac_resource_tasks()
             self._recover_mr_mesh_pre_dispatch_tasks()
+            if ac_mesh_origin_schema:
+                self._recover_ac_mesh_pre_dispatch_tasks()
 
     def _recover_heartbeat_completions(self):
         from netconsole.backend.v2_product_runtime_heartbeat_recovery import recover_prior_heartbeat_completions
@@ -139,6 +146,19 @@ class ProductRuntimeAdmission:
             _logger.warning("MR/MESH pre-dispatch recovery incomplete: recovered=%d unconfirmed=%d", recovered, unconfirmed)
         elif recovered:
             _logger.info("MR/MESH pre-dispatch recovery cancelled %d task(s)", recovered)
+
+    def _recover_ac_mesh_pre_dispatch_tasks(self):
+        from netconsole.backend.v2_product_runtime_ac_mesh_recovery import recover_prior_ac_mesh_pre_dispatch_tasks
+
+        try:
+            recovered, unconfirmed = recover_prior_ac_mesh_pre_dispatch_tasks(self)
+        except (OSError, ValueError, TypeError, RuntimeError, DatabaseError) as exc:
+            _logger.warning("AC Mesh-Link pre-dispatch recovery unavailable: %s", type(exc).__name__)
+            return
+        if unconfirmed:
+            _logger.warning("AC Mesh-Link pre-dispatch recovery incomplete: recovered=%d unconfirmed=%d", recovered, unconfirmed)
+        elif recovered:
+            _logger.info("AC Mesh-Link pre-dispatch recovery cancelled %d task(s)", recovered)
 
     @staticmethod
     def _pin_index(root, path, held):

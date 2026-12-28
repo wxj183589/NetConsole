@@ -316,6 +316,7 @@ def test_address_correction_checks_formal_mr_mesh_current_evidence(isolated):
     ("history", "mr_mesh_link_observations"),
     ("history", "mr_mesh_switch_history_facts"),
     ("history", "mr_channel_busy_facts"),
+    ("tasks", "ac_mesh_runtime_origins"),
 ])
 def test_address_correction_checks_optional_collection_evidence_tables(isolated, store, table):
     site = foundation.initialize_integer_site(isolated, 76)
@@ -342,6 +343,7 @@ def test_address_correction_checks_optional_collection_evidence_tables(isolated,
     ("history", "mr_mesh_link_observations"),
     ("history", "mr_mesh_switch_history_facts"),
     ("history", "mr_channel_busy_facts"),
+    ("tasks", "ac_mesh_runtime_origins"),
 ])
 def test_address_correction_accepts_absent_optional_collection_evidence_tables(isolated, store, table):
     site = foundation.initialize_integer_site(isolated, 77)
@@ -356,6 +358,20 @@ def test_address_correction_accepts_absent_optional_collection_evidence_tables(i
     updated = catalog.IntegerCatalog(site).get_device(device)
     assert updated.addresses.items[0].address_id == address
     assert updated.addresses.items[0].address == "192.0.2.11"
+
+
+def test_address_correction_accepts_empty_ac_mesh_runtime_origin_table(isolated):
+    from netconsole.repositories.v2_ac_mesh_runtime_origins import _DDL
+
+    site = foundation.initialize_integer_site(isolated, 77)
+    device = site.save_device("ac", kind="ac", primary_address="192.0.2.10")
+    address = catalog.IntegerCatalog(site).get_device(device).addresses.items[0].address_id
+    with closing(site._open("tasks", writable=True)) as db, db:
+        db.execute(_DDL)
+    assert site.save_device("corrected", kind="ac", device_id=device,
+                            primary_address="192.0.2.11", backup_address=None) == device
+    updated = catalog.IntegerCatalog(site).get_device(device).addresses.items[0]
+    assert (updated.address_id, updated.address) == (address, "192.0.2.11")
 
 
 @pytest.mark.parametrize("evidence", ["dynamic", "tasks", "history", "raw", "detached_archive", "binding", "unknown_schema"])
