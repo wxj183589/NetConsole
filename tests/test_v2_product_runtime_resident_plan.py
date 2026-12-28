@@ -1,3 +1,5 @@
+from contextlib import contextmanager
+
 import pytest
 
 pytest_plugins = ("test_v2_product_runtime_heartbeat",)
@@ -168,8 +170,96 @@ def test_resident_plan_history_survives_runtime_admission_reopen(monkeypatch, tm
         )
 
 
+@contextmanager
+def _hold_running_channel_busy_round(monkeypatch, runtime, owner, pin, client, scope, headers):
+    import json
+    from io import StringIO
+    from threading import Event
+    from types import SimpleNamespace
+
+    from test_v2_persistent_mr_mesh_link import _CHANNEL_BUSY_RESPONSE
+    from netconsole.application.rail_transit import v2_persistent_mr_mesh_link as mesh
+    from netconsole.application.rail_transit.v2_persistent_raw_pair import _publish_approved_empty_pair
+    from netconsole.backend import v2_product_mesh_cycle as cycles
+    from netconsole.backend import v2_product_mr_mesh_approval as approvals
+    from netconsole.backend import v2_product_mr_mesh_dispatch as dispatch
+    from netconsole.backend import v2_product_runtime_admission as admission_module
+
+    target = {"device_id": "55", "address_id": "25", "role": "BACKUP", "address": "192.0.2.55", "radio": 2}
+    cycle_id = "7" * 32
+    cycle_path = "/api/v2/integer/catalog/mesh-cycle/mr-channel-busy"
+    entered, release = Event(), Event()
+    stops = []
+
+    class CycleCredentials:
+        def __init__(self, admission):
+            assert admission is runtime
+
+        def status(self, device, address):
+            assert (device, address) == (55, 25)
+            return {"configured": True, "unreadable": False, "role": "BACKUP", "address": target["address"],
+                    "scope_key": "fixture"}
+
+        def resolve(self, device, address, *, expected_scope):
+            assert (device, address, expected_scope) == (55, 25, "fixture")
+            return SimpleNamespace(port=22, username="fixture", password="fixture")
+
+    class Host:
+        host = target["address"]
+
+        def send_command_timing(self, command, **_kwargs):
+            assert command == "display ar5drv 2 channelbusy"
+            if len(stops) == 2:
+                entered.set()
+                assert release.wait(12)
+            return _CHANNEL_BUSY_RESPONSE.decode()
+
+    @contextmanager
+    def open_session(slot, *, credential_provider, budget, sample, stop):
+        assert credential_provider(slot).slot == slot
+        assert (slot.target.device_id, slot.target.address_id, slot.radio) == (55, 25, 2)
+        stops.append(stop)
+        yield Host()
+
+    def start_cycle(selection, identity=cycle_id):
+        command = {"command": "start-mesh-cycle", "operation": "mr-channel-busy", "request_id": identity,
+                   "site_id": scope["site_id"], "launch_id": scope["requested_launch_id"],
+                   "period_seconds": 5, "target": selection}
+        output = StringIO()
+        assert cycles.runtime_mesh_cycle_private_command(
+            command, coordinators={"MR_CHANNEL_BUSY": owner}, site_id=runtime.enrollment.site_id,
+            launch_id=runtime.launch_id, running=lambda: True, output=output,
+        )
+        assert not command
+        return json.loads(output.getvalue())["status"]
+
+    for module in (mesh, approvals, dispatch):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
+    monkeypatch.setattr(admission_module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    monkeypatch.setattr(dispatch, "_publish_approved_empty_pair", lambda *args, **kwargs:
+                        _publish_approved_empty_pair(*args, **kwargs, write_and_flush=lambda path, data: path.write_bytes(data)))
+    monkeypatch.setattr(approvals, "open_native_mr_mesh_ssh_session", open_session)
+    monkeypatch.setattr(cycles, "ProductSshCredentialStore", CycleCredentials)
+    try:
+        assert start_cycle(target | {"radio": True}) == "failed"
+        assert start_cycle(target) == "accepted"
+        assert entered.wait(9), repr(owner.cycle.snapshot())
+        response = client.get(cycle_path, params=scope, headers=headers)
+        assert response.status_code == 200, response.text
+        cycle = response.json()
+        assert cycle["cycle_id"] == cycle_id and cycle["target"] == target and cycle["state"] == "running"
+        assert cycle["rounds_started"] == 2 and cycle["rounds_completed"] == 1
+        wrong_stop = client.post(cycle_path + "/stop", params=scope | {"cycle_id": "8" * 32}, headers=headers)
+        assert wrong_stop.status_code == 409, wrong_stop.text
+        assert not stops[1].is_set()
+        yield cycle_path, cycle, stops, _CHANNEL_BUSY_RESPONSE
+    finally:
+        release.set()
+
+
 @pytest.mark.parametrize("recovery_case", [
     "active", "heartbeat-claim-race", "mixed-interrupted", "active-revoke-failure", "active-revoke-uncertain",
+    "active-channel-busy-revoke",
 ])
 def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeypatch, tmp_path, enrolled, caplog, recovery_case):
     import json
@@ -215,8 +305,9 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
     from netconsole.backend import v2_product_syslog_evidence as syslog_evidence
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
 
+    channel_busy = recovery_case == "active-channel-busy-revoke"
     owned, leaf, control, _pin, protected = runtime_site_fixture(
-        monkeypatch, tmp_path, enrolled, writable_receipt=True, extra_devices=True,
+        monkeypatch, tmp_path, enrolled, writable_receipt=True, extra_devices=True, channel_busy=channel_busy,
     )
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
     for module in (syslog_raw, syslog_history, syslog_segment, qp_facts, qp_raw, qp_runner, qp_provision):
@@ -348,11 +439,21 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
 
     reopened = ProductRuntimeAdmission(owned._selection, owned.static_receipt, "b" * 32)
     recovered_scope = base_scope | {"launch_id": reopened.launch_id}
+    finite_owners = {}
+    if channel_busy:
+        from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
+        from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+
+        budget = ResourceBudget()
+        finite_owners["MR_CHANNEL_BUSY"] = ProductRuntimeMeshCoordinator(
+            reopened, "MR_CHANNEL_BUSY", budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
+        )
     with ExitStack() as catalogs:
         def open_client(admission):
             app = catalogs.enter_context(catalog.open_v2_persistent_catalog(
                 admission.enrollment, session_token="a" * 32, launch_id=admission.launch_id,
                 runtime_admission=admission, live_static_enrollment=admission.live_static_enrollment,
+                runtime_finite_owners=finite_owners if admission is reopened else None,
             ))
             return catalogs.enter_context(TestClient(app))
 
@@ -454,7 +555,7 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
         )
         assert current.status_code == 200, current.text
         assert [row["status"] for row in current.json()["current"]] == ["REPLY", "REPLY"]
-        if recovery_case in {"active-revoke-failure", "active-revoke-uncertain"}:
+        if channel_busy or recovery_case in {"active-revoke-failure", "active-revoke-uncertain"}:
             original_append = reopened.append_resident_plan_event
             attempted = []
 
@@ -479,8 +580,24 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
 
             with monkeypatch.context() as interrupted:
                 interrupted.setattr(reopened, "append_resident_plan_event", fail_revoke)
+                if channel_busy:
+                    channel_scope = {"site_id": recovered_scope["site_id"], "requested_launch_id": reopened.launch_id}
+                    owner = finite_owners["MR_CHANNEL_BUSY"]
+                    with _hold_running_channel_busy_round(interrupted, reopened, owner, _pin, recovered_client,
+                                                          channel_scope, headers) as (cycle_path, channel_cycle, stops, payload):
+                        assert not reopened.collector_guard_drained
+                        with pytest.raises(PermissionError, match="native guard busy"), reopened.hold_site(exclusive=True):
+                            pytest.fail("a separate collector guard acquired while Channel Busy was running")
+                        pending = recovered_client.post(base + "unattended/stop", params=recovered_scope, headers=headers)
+                        assert pending.status_code == 202 and pending.json()["state"] == "DRAIN_PENDING", pending.text
+                        assert pending.json()["terminal_for_launch"] and stops[1].is_set()
+                        assert not attempted and owner.cycle.active
+                        pending_intent = reopened.read_resident_plan_intent()
+                        assert pending_intent.action == "STOP_REQUESTED" and pending_intent.plan == recovered.plan
                 _wait(check_pending_stop)
                 assert len(attempted) == 1 and attempted[0].action == "STOP_REQUESTED"
+                if channel_busy:
+                    assert attempted[0] == pending_intent
                 expected_intent = None if recovery_case == "active-revoke-uncertain" else attempted[0]
                 assert reopened.read_resident_plan_intent() == expected_intent
                 status = recovered_client.get(base + "unattended/status", params=recovered_scope, headers=headers).json()
@@ -495,6 +612,23 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
         assert lifecycle == ["START_PENDING", "ACTIVE", *claim_actions, "ACTIVE", "STOP_REQUESTED", "REVOKED"]
         assert recovered_client.get(base + "unattended/status", params=recovered_scope, headers=headers).json()["cycle"]["state"] == "STOPPED"
         assert reopened.collector_guard_drained
+        if channel_busy:
+            stopped = recovered_client.get(cycle_path, params=channel_scope, headers=headers)
+            assert stopped.status_code == 200, stopped.text
+            assert stopped.json()["state"] == "stopped" and stopped.json()["cycle_id"] == channel_cycle["cycle_id"]
+            assert stopped.json()["target"] == channel_cycle["target"] and len(stops) == 2
+            first = channel_cycle["last"]
+            readback_scope = channel_scope | {
+                key: channel_cycle["target"][key] for key in ("device_id", "address_id", "role")
+            } | {"session_id": first["session_id"], "receipt_sha256": first["raw_receipt_sha256"]}
+            result_uri = base + f"history-index/mr-channel-busy/{first['task_id']}/result"
+            verified = recovered_client.get(result_uri, params=readback_scope, headers=headers)
+            assert verified.status_code == 200, verified.text
+            assert verified.json()["operation"] == "MR_CHANNEL_BUSY"
+            assert [row["radio"] for row in verified.json()["command"]["observations"]] == [2, 2]
+            raw = recovered_client.get(result_uri + "/raw", params=readback_scope, headers=headers)
+            assert raw.status_code == 200 and raw.content == payload
+            assert raw.headers["x-netconsole-raw-receipt-sha256"] == first["raw_receipt_sha256"]
 
     raw_files = [path for path in (leaf / "raw").rglob("*") if path.is_file()]
     assert raw_files
