@@ -304,6 +304,105 @@ def test_vehicle_history_route_requires_desktop_auth_exact_scope_and_reaches_nat
     }
 
 
+def test_native_vehicle_history_export_binds_exact_task_and_pages_native_facts(monkeypatch, tmp_path):
+    import json
+    import netconsole.backend.v2_persistent_vehicle_history as history
+
+    enrollment = SimpleNamespace(site_id=41)
+    site = SimpleNamespace()
+
+    class Admission:
+        @contextmanager
+        def hold_site(self):
+            yield site, object(), object()
+
+    pages = []
+
+    def read_page(actual_site, root, held, **kwargs):
+        assert actual_site is site
+        pages.append(kwargs)
+        if kwargs["cursor"] is None:
+            return {
+                "items": [{
+                    "received_utc": "2026-12-01T00:00:00.000Z",
+                    "vehicle_location": {"status": "MATCHED", "vehicle_id": 7, "fleet_code": "T-7"},
+                    "device_id": 21, "address_id": 23, "role": "PRIMARY",
+                    "source_id": 31, "generation_id": 41,
+                    "fact": {
+                        "kind": "QUICK_PING", "outcome": "REPLY", "rtt_ms": 3.5,
+                        "task_id": 51, "session_id": 61, "sequence": 1,
+                        "origin": "native_probe", "receipt_sha256": "a" * 64,
+                    },
+                }],
+                "has_more": True,
+                "next_cursor": {
+                    "received_utc": "2026-12-01T00:00:00.000Z", "collection_id": 61, "sequence": 1,
+                },
+            }
+        return {"items": [], "has_more": False, "next_cursor": None}
+
+    monkeypatch.setattr(history, "_read_vehicle_history_page", read_page)
+    service_calls = []
+
+    class ExportService:
+        def start_native_vehicle_quality_history_export(self, site_id, *, query, source_preparer):
+            service_calls.append((site_id, query, source_preparer))
+            return SimpleNamespace(
+                task_id="task-1", status="RUNNING", action="export",
+                artifact_id="artifact-1", artifact_name="history.csv",
+            )
+
+    server = FastAPI()
+    server.state.rail_transit_web_application_service = ExportService()
+    server.add_middleware(DesktopSessionMiddleware, token="s" * 32)
+    install_persistent_vehicle_history_route(
+        server, enrollment, "b" * 32, lease_active=lambda: True, runtime_admission=Admission(),
+    )
+    path = "/api/v2/integer/history-index/vehicle-assignment/export"
+    params = {
+        "site_id": "41", "requested_launch_id": "b" * 32,
+    }
+    body = {
+        "vehicle_id": "7", "assignment_id": "11", "kind": "QUICK_PING",
+        "received_from": "2026-12-01T00:00:00.000Z",
+        "received_before": "2026-12-02T00:00:00.000Z",
+    }
+
+    with TestClient(server) as client:
+        assert client.post(path, params=params, json=body).status_code == 401
+        invalid = client.post(
+            path, params=params, json=body | {"received_before": body["received_from"]},
+            headers={"x-netconsole-session": "s" * 32},
+        )
+        response = client.post(path, params=params, json=body, headers={"x-netconsole-session": "s" * 32})
+
+    assert invalid.status_code == 400
+    assert response.status_code == 200, response.text
+    assert response.json()["task_id"] == "task-1"
+    assert service_calls[0][0] == "41"
+    assert service_calls[0][1] == {
+        "site_id": "41", "requested_launch_id": "b" * 32, "vehicle_id": "7",
+        "assignment_id": "11", "kind": "QUICK_PING",
+        "received_from": body["received_from"], "received_before": body["received_before"],
+    }
+    source_path = tmp_path / "native-history.jsonl"
+    source_preparer = service_calls[0][2]
+    source_preparer(
+        SimpleNamespace(params={"payload": {"source": {"result_file": str(source_path)}}}),
+        lambda: False, lambda *_args: None,
+    )
+    rows = [json.loads(line) for line in source_path.read_text(encoding="utf-8").splitlines()]
+    assert len(pages) == 2 and pages[1]["cursor"] is not None
+    assert rows == [{
+        "received_utc": "2026-12-01T00:00:00.000Z", "vehicle_status": "MATCHED",
+        "vehicle_id": 7, "fleet_code": "T-7", "device_id": 21, "address_id": 23,
+        "role": "PRIMARY", "kind": "QUICK_PING", "outcome": "REPLY",
+        "rtt_ms": 3.5, "source_id": 31, "generation_id": 41, "task_id": 51,
+        "collection_id": 61, "sequence": 1, "origin": "native_probe",
+        "receipt_sha256": "a" * 64,
+    }]
+
+
 def test_vehicle_mr_history_route_uses_local_source_and_nanosecond_task_cursor(monkeypatch):
     import netconsole.backend.v2_persistent_vehicle_history as history
 

@@ -88,6 +88,8 @@ from netconsole.services.export.export_task_builders import (
     inline_rows_source,
     online_mr_report_xlsx_spec,
     repository_query_source,
+    result_file_rows_source,
+    table_csv_source_spec,
     table_xlsx_spec,
     vehicle_mr_history_xlsx_spec,
 )
@@ -263,6 +265,7 @@ class RailTransitWebApplicationService:
         "web_export_table_xlsx",
         "web_export_vehicle_mr_history_xlsx",
         "web_export_ground_history_csv",
+        "web_export_native_vehicle_quality_history_csv",
     }
     _OWNER = "web_rail_transit"
     _ARTIFACT_TASK_TYPES = {
@@ -279,6 +282,7 @@ class RailTransitWebApplicationService:
         "trackside_ap_plan": "web_export_multi_sheet_xlsx",
         "vehicle_mr_history": "web_export_vehicle_mr_history_xlsx",
         "ground_history": "web_export_ground_history_csv",
+        "native_vehicle_quality_history": "web_export_native_vehicle_quality_history_csv",
         "vehicle_mr_mapping_template": "web_export_table_xlsx",
         "switch_vendor_sample": "switch_vendor_sample_collect",
     }
@@ -297,6 +301,7 @@ class RailTransitWebApplicationService:
         "web_export_table_xlsx": "trackside_ap_plan_export",
         "web_export_vehicle_mr_history_xlsx": "vehicle_mr_history_export",
         "web_export_ground_history_csv": "ground_history_export",
+        "web_export_native_vehicle_quality_history_csv": "native_vehicle_quality_history_export",
         "switch_vendor_sample_collect": "switch_vendor_sample_collect",
     }
     _ARTIFACT_ACTIONS = {
@@ -313,6 +318,7 @@ class RailTransitWebApplicationService:
         "trackside_ap_plan": "trackside_ap_plan_export",
         "vehicle_mr_history": "vehicle_mr_history_export",
         "ground_history": "ground_history_export",
+        "native_vehicle_quality_history": "native_vehicle_quality_history_export",
         "vehicle_mr_mapping_template": "vehicle_mr_mapping_template_export",
         "switch_vendor_sample": "switch_vendor_sample_collect",
     }
@@ -3118,6 +3124,56 @@ class RailTransitWebApplicationService:
         ).to_job(task_id)
         return self._start_export(site_id, job, "ground_history_export", reservation)
 
+    def start_native_vehicle_quality_history_export(
+        self, site_id: str, *, query: dict[str, str], source_preparer,
+    ) -> RailTransitTaskDTO:
+        site_id = self._site(site_id)
+        task_id = f"rail-export-{uuid4().hex}"
+        source_root = self.paths.runtime_cache_dir / "native_vehicle_quality_exports" / task_id
+        snapshot_path = (source_root / "facts.jsonl").resolve()
+        ready_path = (source_root / "source.ready").resolve()
+        error_path = (source_root / "source.error").resolve()
+        try:
+            reservation = self.artifact_store.reserve(
+                site_id=site_id, owner=self._OWNER, source="native_vehicle_quality_history",
+                artifact_type="csv", task_id=task_id,
+                task_type=self._ARTIFACT_TASK_TYPES["native_vehicle_quality_history"],
+                output_root=self.paths.site_files_dir(site_id) / "native_vehicle_quality_exports",
+                preferred_name="V2车辆通信质量历史.csv",
+            )
+        except (OSError, WebArtifactError) as exc:
+            raise RailTransitWebError("NATIVE_VEHICLE_QUALITY_EXPORT_UNAVAILABLE", str(exc)) from exc
+        spec = table_csv_source_spec(
+            reservation.output_path,
+            columns=[
+                ("接收时间 UTC", "received_utc"), ("车辆归属", "vehicle_status"),
+                ("车辆编号", "vehicle_id"), ("车辆代码", "fleet_code"),
+                ("设备 ID", "device_id"), ("地址 ID", "address_id"),
+                ("角色", "role"), ("探测类型", "kind"), ("结果", "outcome"),
+                ("RTT ms", "rtt_ms"), ("Source ID", "source_id"),
+                ("Generation ID", "generation_id"), ("Task ID", "task_id"),
+                ("Collection ID", "collection_id"), ("Sequence", "sequence"),
+                ("来源", "origin"), ("Raw SHA-256", "receipt_sha256"),
+            ],
+            source=result_file_rows_source(snapshot_path),
+            title="V2 原生车辆通信质量历史事实",
+        )
+        payload = {
+            **spec.payload, "source_ready_path": str(ready_path), "source_error_path": str(error_path),
+            "query_scope": dict(query),
+        }
+        job = replace(spec.to_job(task_id), site_name=site_id, params={"payload": payload})
+        try:
+            return self._start_export(
+                site_id, job, "native_vehicle_quality_history_export", reservation,
+                cleanup_paths=(snapshot_path, snapshot_path.with_name(snapshot_path.name + ".tmp"), ready_path, error_path),
+                source_preparer=source_preparer,
+            )
+        except Exception:
+            self.artifact_store.fail(reservation)
+            self._cleanup_staging_paths((snapshot_path, snapshot_path.with_name(snapshot_path.name + ".tmp"), ready_path, error_path))
+            raise
+
     def start_vehicle_mr_history_export(
         self,
         site_id: str,
@@ -4530,6 +4586,7 @@ class RailTransitWebApplicationService:
         *,
         resource_keys: list[str] | None = None,
         cleanup_paths: Sequence[Path] = (),
+        source_preparer=None,
     ) -> RailTransitTaskDTO:
         def completed(value: LocalProcessCompletion) -> None:
             try:
@@ -4573,6 +4630,7 @@ class RailTransitWebApplicationService:
                 },
                 resource_keys=resource_keys,
                 on_complete=completed,
+                **({"source_preparer": source_preparer} if source_preparer is not None else {}),
             )
             if job.job_type == "trackside_ap_business":
                 app_logger.log_info(

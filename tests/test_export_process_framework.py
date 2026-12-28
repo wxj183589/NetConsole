@@ -185,6 +185,83 @@ def test_table_csv_source_spec_reads_jsonl_result_file_in_export_process(tmp_pat
     assert "鼓楼站" in text
 
 
+def test_table_csv_source_spec_waits_for_prepared_jsonl_and_streams_rows(tmp_path) -> None:
+    from netconsole.services.export.common_exporters import export_table_csv
+
+    source = tmp_path / "native-history.jsonl"
+    ready = tmp_path / "native-history.ready"
+    error = tmp_path / "native-history.error"
+    output = tmp_path / "native-history.csv"
+    source.write_text(
+        '{"device_id":21,"outcome":"REPLY"}\n'
+        '{"device_id":22,"outcome":"TIMEOUT"}\n',
+        encoding="utf-8",
+    )
+    payload = table_csv_source_spec(
+        output, columns=[("Device ID", "device_id"), ("Outcome", "outcome")],
+        source=result_file_rows_source(source),
+    ).payload
+    payload.update(source_ready_path=str(ready), source_error_path=str(error))
+    ready.touch()
+
+    assert export_table_csv(output, payload) == 2
+    rows = output.read_text(encoding="utf-8-sig").splitlines()
+    assert rows == ["Device ID,Outcome", "21,REPLY", "22,TIMEOUT"]
+
+
+def test_table_csv_source_preparation_failure_and_cancel_are_terminal_errors(tmp_path) -> None:
+    from netconsole.services.export.common_exporters import ExportCancelled, _wait_for_source_preparation
+
+    ready = tmp_path / "native-history.ready"
+    error = tmp_path / "native-history.error"
+    payload = {"source_ready_path": str(ready), "source_error_path": str(error)}
+    error.write_text("native history lease ended", encoding="utf-8")
+    ready.touch()
+
+    with pytest.raises(RuntimeError, match="native history lease ended"):
+        _wait_for_source_preparation(payload, None)
+    with pytest.raises(ExportCancelled):
+        _wait_for_source_preparation(payload, lambda: True)
+
+
+@pytest.mark.parametrize(
+    ("cancelled", "expected_exit", "expected_event"),
+    [(False, 1, "error"), (True, 2, "cancelled")],
+)
+def test_prepared_source_failure_and_cancel_terminalize_export_worker(
+    tmp_path, monkeypatch, cancelled, expected_exit, expected_event,
+) -> None:
+    from netconsole import export_worker
+
+    output = tmp_path / "native-history.csv"
+    temporary = tmp_path / "native-history.csv.tmp"
+    source = tmp_path / "native-history.jsonl"
+    ready = tmp_path / "native-history.ready"
+    error = tmp_path / "native-history.error"
+    cancel_path = tmp_path / "native-history.cancel"
+    error.write_text("native history lease ended", encoding="utf-8")
+    ready.touch()
+    if cancelled:
+        cancel_path.touch()
+    temporary.write_text("partial", encoding="utf-8")
+    events = []
+    monkeypatch.setattr(export_worker, "_emit", events.append)
+    job = ExportJob(
+        job_id="native-history-worker", job_type="table_csv", output_path=str(output),
+        tmp_path=str(temporary), cancel_path=str(cancel_path),
+        params={"payload": {
+            "columns": [{"key": "device_id", "title": "Device ID"}],
+            "source": {"type": "jsonl_rows", "result_file": str(source)},
+            "source_ready_path": str(ready), "source_error_path": str(error),
+        }},
+    )
+
+    assert export_worker.run_job(job) == expected_exit
+    assert events[-1]["type"] == expected_event
+    assert not temporary.exists()
+    assert not output.exists()
+
+
 def test_inline_rows_builder_rejects_large_payload(tmp_path) -> None:
     rows = ({"name": str(index)} for index in range(INLINE_ROW_LIMIT + 1))
 

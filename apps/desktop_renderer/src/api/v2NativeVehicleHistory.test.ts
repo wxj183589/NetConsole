@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { apiRequest } from './client'
-import { getNativeVehicleHistory } from './v2NativeVehicleHistory'
+import { getNativeVehicleHistory, startNativeVehicleQualityHistoryExport } from './v2NativeVehicleHistory'
 
 vi.mock('./client', async original => ({ ...await original<typeof import('./client')>(), apiRequest: vi.fn() }))
 const request = vi.mocked(apiRequest)
@@ -22,6 +22,21 @@ it('reads an exact bounded assignment slice and carries its stable History curso
   expect(String(request.mock.calls[0]?.[0])).toContain('/api/v2/integer/history-index/vehicle-assignment?')
   expect(String(request.mock.calls[0]?.[0])).toContain('vehicle_id=71')
   expect(String(request.mock.calls[0]?.[0])).toContain('after_collection_id=60')
+})
+
+it('submits a native vehicle History Export Task with the exact selected scope', async () => {
+  request.mockResolvedValue({ task_id: 'task-1', status: 'RUNNING', action: 'export' })
+
+  const task = await startNativeVehicleQualityHistoryExport(context)
+
+  expect(task.task_id).toBe('task-1')
+  expect(request).toHaveBeenCalledWith(
+    `/api/v2/integer/history-index/vehicle-assignment/export?site_id=41&requested_launch_id=${context.launchId}`,
+    { method: 'POST', body: JSON.stringify({
+      vehicle_id: context.vehicleId, assignment_id: context.assignmentId, kind: context.kind,
+      received_from: context.receivedFrom, received_before: context.receivedBefore,
+    }) },
+  )
 })
 
 it('reads exact native MR observations with a task-ordered cursor', async () => {

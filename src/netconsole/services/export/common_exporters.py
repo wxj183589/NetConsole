@@ -4,6 +4,7 @@ import csv
 import json
 import os
 import shutil
+import time
 import zipfile
 from copy import copy
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -114,9 +115,10 @@ def export_multi_sheet_xlsx(path: Path, payload: Mapping[str, Any], progress: Pr
 
 def export_table_csv(path: Path, payload: Mapping[str, Any], progress: ProgressCallback | None = None, should_cancel: CancelCallback | None = None) -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
+    _wait_for_source_preparation(payload, should_cancel)
     columns = normalize_columns(payload.get("columns") or [])
-    rows = resolve_rows(payload)
-    total = len(rows)
+    rows = iter_export_rows(payload, should_cancel)
+    total = count_export_rows(payload, should_cancel)
     _emit(progress, "write_csv", 0, total, "正在写入 CSV")
     with path.open("w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.writer(handle)
@@ -127,6 +129,68 @@ def export_table_csv(path: Path, payload: Mapping[str, Any], progress: ProgressC
                 _emit(progress, "write_csv", index, total, f"正在写入 CSV {index}/{total}")
                 _check_cancel(should_cancel)
     return total
+
+
+def count_export_rows(payload: Mapping[str, Any], should_cancel: CancelCallback | None = None) -> int:
+    source = payload.get("source")
+    if isinstance(source, Mapping) and str(source.get("type") or "") == "jsonl_rows":
+        result_file = _jsonl_result_file(source)
+        total = 0
+        with result_file.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                _check_cancel(should_cancel)
+                if line.strip():
+                    total += 1
+        return total
+    return len(resolve_rows(payload))
+
+
+def iter_export_rows(payload: Mapping[str, Any], should_cancel: CancelCallback | None = None):
+    source = payload.get("source")
+    if not isinstance(source, Mapping) or str(source.get("type") or "") != "jsonl_rows":
+        yield from resolve_rows(payload)
+        return
+    result_file = _jsonl_result_file(source)
+    line_count = 0
+    with result_file.open("r", encoding="utf-8") as handle:
+        for line_count, line in enumerate(handle, start=1):
+            _check_cancel(should_cancel)
+            text = line.strip()
+            if not text:
+                continue
+            value = json.loads(text)
+            if not isinstance(value, Mapping):
+                raise ValueError(f"运行结果文件第 {line_count} 行不是对象")
+            yield dict(value)
+
+
+def _jsonl_result_file(source: Mapping[str, Any]) -> Path:
+    result_file = Path(str(source.get("result_file") or ""))
+    if not result_file.is_file():
+        raise FileNotFoundError(f"运行结果文件不存在：{result_file}")
+    return result_file
+
+
+def _wait_for_source_preparation(payload: Mapping[str, Any], should_cancel: CancelCallback | None) -> None:
+    ready_path = str(payload.get("source_ready_path") or "").strip()
+    error_path = str(payload.get("source_error_path") or "").strip()
+    if not ready_path and not error_path:
+        return
+    if not ready_path or not error_path:
+        raise ValueError("导出数据源就绪契约不完整")
+    ready = Path(ready_path)
+    error = Path(error_path)
+    if not ready.is_absolute() or not error.is_absolute() or ready.parent != error.parent:
+        raise ValueError("导出数据源就绪标识路径无效")
+    while not ready.exists():
+        _check_cancel(should_cancel)
+        if error.exists():
+            break
+        time.sleep(0.05)
+    _check_cancel(should_cancel)
+    if error.exists():
+        message = error.read_text(encoding="utf-8", errors="replace").strip()
+        raise RuntimeError(message[:500] or "导出数据源准备失败")
 
 
 def export_markdown_text(path: Path, payload: Mapping[str, Any], progress: ProgressCallback | None = None, should_cancel: CancelCallback | None = None) -> int:
@@ -1092,20 +1156,7 @@ def resolve_rows(payload: Mapping[str, Any]) -> list[Any]:
 
 
 def _resolve_jsonl_rows(source: Mapping[str, Any]) -> list[dict[str, Any]]:
-    result_file = Path(str(source.get("result_file") or ""))
-    if not result_file.is_file():
-        raise FileNotFoundError(f"运行结果文件不存在：{result_file}")
-    rows: list[dict[str, Any]] = []
-    with result_file.open("r", encoding="utf-8") as handle:
-        for line_no, line in enumerate(handle, start=1):
-            text = line.strip()
-            if not text:
-                continue
-            value = json.loads(text)
-            if not isinstance(value, Mapping):
-                raise ValueError(f"运行结果文件第 {line_no} 行不是对象")
-            rows.append(dict(value))
-    return rows
+    return list(iter_export_rows({"source": source}))
 
 
 def _resolve_repository_rows(source: Mapping[str, Any]) -> list[dict[str, Any]]:

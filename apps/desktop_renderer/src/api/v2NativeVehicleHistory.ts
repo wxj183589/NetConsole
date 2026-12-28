@@ -1,5 +1,6 @@
 import { apiRequest } from './client'
 import { validIntegerId, type IntegerWireId } from './v2IntegerCatalog'
+import type { RailTransitTask } from '../types/railTransitWeb'
 
 export type NativeVehicleHistoryKind = 'QUICK_PING' | 'HEARTBEAT' | 'MR_MESH_LINK' | 'MR_MESH_SWITCH_HISTORY' | 'MR_CHANNEL_BUSY'
 export type NativeVehicleHistoryCursor =
@@ -157,4 +158,18 @@ export async function getNativeVehicleHistory(query: NativeVehicleHistoryQuery, 
     throw new Error('Native vehicle History response identity or shape is invalid')
   }
   return page
+}
+
+export function startNativeVehicleQualityHistoryExport(query: NativeVehicleHistoryQuery): Promise<RailTransitTask> {
+  const params = new URLSearchParams({ site_id: query.siteId, requested_launch_id: query.launchId })
+  return apiRequest<RailTransitTask>(
+    '/api/v2/integer/history-index/vehicle-assignment/export?' + params,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        vehicle_id: query.vehicleId, assignment_id: query.assignmentId, kind: query.kind,
+        received_from: query.receivedFrom, received_before: query.receivedBefore,
+      }),
+    },
+  )
 }

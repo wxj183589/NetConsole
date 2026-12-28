@@ -1,11 +1,14 @@
 """Read a bounded Native vehicle History slice under the active Catalog lease."""
 
 import re
+import json
+import os
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime
+from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi import Body, FastAPI, HTTPException, Query, Request, Response
 
 from netconsole.application.rail_transit.v2_persistent_history_index import (
     read_enrolled_heartbeat_fact,
@@ -442,3 +445,107 @@ def install_persistent_vehicle_history_route(
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         response.headers.update(_NO_STORE)
         return page
+
+    @app.post(_PATH + "/export")
+    def export_vehicle_assignment_history(
+        request: Request, response: Response, site_id: str, requested_launch_id: str,
+        payload: dict[str, str] = Body(...),
+    ) -> dict:
+        response.headers.update(_NO_STORE)
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        if (site_id, requested_launch_id) != (str(enrollment.site_id), launch_id):
+            raise HTTPException(409, "persistent V2 vehicle History export scope changed", headers=_NO_STORE)
+        if set(payload) != {"vehicle_id", "assignment_id", "kind", "received_from", "received_before"}:
+            raise HTTPException(400, "exact Native vehicle History export scope required", headers=_NO_STORE)
+        try:
+            selected_vehicle = _id(payload["vehicle_id"])
+            selected_assignment = _id(payload["assignment_id"])
+            start = history_utc_millis(payload["received_from"])
+            before = history_utc_millis(payload["received_before"])
+            if (start != payload["received_from"] or before != payload["received_before"]
+                    or start >= before or history_epoch_millis(before) - history_epoch_millis(start) > 31 * 86_400_000):
+                raise ValueError
+            if payload["kind"] not in {"QUICK_PING", "HEARTBEAT"}:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise HTTPException(400, "invalid Native vehicle History export identity or range", headers=_NO_STORE) from None
+        if runtime_admission is None or not lease_active():
+            raise HTTPException(503, "Native vehicle History runtime unavailable", headers=_NO_STORE)
+        service = getattr(request.app.state, "rail_transit_web_application_service", None)
+        if service is None:
+            raise HTTPException(503, "Export Task service unavailable", headers=_NO_STORE)
+
+        query = {
+            "site_id": site_id, "requested_launch_id": launch_id,
+            "vehicle_id": str(selected_vehicle), "assignment_id": str(selected_assignment),
+            "kind": payload["kind"], "received_from": start, "received_before": before,
+        }
+
+        def prepare_source(job, cancelled, progress) -> None:
+            job_payload = dict(job.params.get("payload") or {})
+            source = dict(job_payload.get("source") or {})
+            snapshot_path = Path(str(source.get("result_file") or ""))
+            if not snapshot_path.is_absolute():
+                raise ValueError("Native vehicle History snapshot path is invalid")
+            snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = snapshot_path.with_name(snapshot_path.name + ".tmp")
+            cursor = None
+            rows_written = 0
+            try:
+                with temporary.open("w", encoding="utf-8", newline="") as output:
+                    while True:
+                        if cancelled():
+                            raise RuntimeError("Native vehicle History export cancelled")
+                        with runtime_admission.hold_site() as (site, root, held):
+                            page = _read_vehicle_history_page(
+                                site, root, held, site_id=enrollment.site_id, launch_id=launch_id,
+                                vehicle_id=selected_vehicle, assignment_id=selected_assignment,
+                                kind=payload["kind"], received_from=start, received_before=before,
+                                cursor=cursor, limit=_MAX_PAGE,
+                            )
+                        if not lease_active():
+                            raise PermissionError("Native vehicle History lease ended during export")
+                        for item in page["items"]:
+                            fact = item["fact"]
+                            location = item["vehicle_location"]
+                            row = {
+                                "received_utc": item["received_utc"],
+                                "vehicle_status": location["status"],
+                                "vehicle_id": location["vehicle_id"],
+                                "fleet_code": location["fleet_code"],
+                                "device_id": item["device_id"], "address_id": item["address_id"],
+                                "role": item["role"], "kind": fact["kind"],
+                                "outcome": fact["outcome"], "rtt_ms": fact.get("rtt_ms"),
+                                "source_id": item["source_id"], "generation_id": item["generation_id"],
+                                "task_id": fact["task_id"],
+                                "collection_id": fact.get("session_id", fact.get("run_id")),
+                                "sequence": fact["sequence"], "origin": fact["origin"],
+                                "receipt_sha256": fact["receipt_sha256"],
+                            }
+                            output.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+                            rows_written += 1
+                        output.flush()
+                        progress(rows_written, 0, f"已核验 {rows_written} 条原生 History 事实")
+                        next_cursor = page.get("next_cursor")
+                        if not page["has_more"]:
+                            break
+                        if not next_cursor or not page["items"]:
+                            raise ValueError("Native vehicle History cursor did not advance")
+                        cursor = HistoryIndexCursor(
+                            next_cursor["received_utc"], _id(str(next_cursor["collection_id"])),
+                            _id(str(next_cursor["sequence"])) if next_cursor["sequence"] != 0 else 0,
+                        )
+                os.replace(temporary, snapshot_path)
+                progress(rows_written, rows_written, f"原生 History 快照已就绪，共 {rows_written} 条")
+            finally:
+                temporary.unlink(missing_ok=True)
+
+        try:
+            task = service.start_native_vehicle_quality_history_export(
+                site_id, query=query, source_preparer=prepare_source,
+            )
+        except Exception as exc:
+            raise HTTPException(503, "Native vehicle History Export Task could not start") from exc
+        return {"task_id": task.task_id, "status": task.status, "action": task.action,
+                "artifact_id": task.artifact_id, "artifact_name": task.artifact_name}

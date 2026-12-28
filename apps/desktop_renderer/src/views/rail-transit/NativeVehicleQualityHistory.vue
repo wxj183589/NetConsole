@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { nativeVehicleHistoryTimelineResult } from '../../adapters/historyV2NativeVehicle'
-import { getNativeVehicleHistory, type NativeVehicleHistoryCursor, type NativeVehicleHistoryPage } from '../../api/v2NativeVehicleHistory'
+import { getNativeVehicleHistory, startNativeVehicleQualityHistoryExport, type NativeVehicleHistoryCursor, type NativeVehicleHistoryPage } from '../../api/v2NativeVehicleHistory'
 import { getRailBaseData, type RailBaseData } from '../../api/v2RailBaseData'
+import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
 
 const props = defineProps<{ siteId: string; launchId: string }>()
+const EXPORT_ACTION = 'rail.native_vehicle_quality_history' as const
+const { submitExportAfterDestinationSelected, hasActiveExportAction } = useUserSelectedExport()
 const dayMillis = 86_400_000
 const end = Date.now()
 const range = ref<[Date, Date] | null>([new Date(end - dayMillis), new Date(end)])
@@ -135,6 +138,26 @@ async function loadPage(cursor?: NativeVehicleHistoryCursor): Promise<void> {
   }
 }
 
+async function exportHistory(): Promise<void> {
+  const result = page.value
+  if (!result || loadingPage.value || hasActiveExportAction(EXPORT_ACTION)) return
+  await submitExportAfterDestinationSelected({
+    action: EXPORT_ACTION,
+    suggestedName: 'V2_native_vehicle_quality_history.csv',
+    context: {
+      siteId: result.site_id, launchId: result.launch_id, vehicleId: String(result.vehicle_id),
+      assignmentId: String(result.assignment_id), kind: result.kind,
+      receivedFrom: result.received_from, receivedBefore: result.received_before,
+    },
+    submit: () => startNativeVehicleQualityHistoryExport({
+      siteId: String(result.site_id), launchId: result.launch_id, vehicleId: String(result.vehicle_id),
+      assignmentId: String(result.assignment_id), kind: result.kind,
+      receivedFrom: result.received_from, receivedBefore: result.received_before,
+    }),
+    taskId: task => task.task_id,
+  })
+}
+
 function milliseconds(value: number | null): string {
   return value === null ? '—' : `${value.toFixed(1)} ms`
 }
@@ -164,6 +187,7 @@ onBeforeUnmount(() => { catalogRequest?.abort(); pageRequest?.abort() })
     <template v-if="page">
       <p class="scope">接收时间 UTC {{ page.received_from }} 至 {{ page.received_before }}（不含结束）</p>
       <p role="status">第 {{ pageNumber }} 页 · 本页核验证据 {{ page.items.length }} 条 · 归属冲突 {{ ambiguous }} 条 · 未归属 {{ unassigned }} 条</p>
+      <el-button data-testid="native-vehicle-quality-history-export" :disabled="loadingPage || hasActiveExportAction(EXPORT_ACTION)" @click="exportHistory">导出所选范围 CSV</el-button>
       <NcDataTable v-if="summaries.length" table-id="vehicle-probe-quality-history" route-key="vehicle-history"
         :data="summaries" :columns="summaryColumns" row-key="id" :show-column-settings="false" compact>
         <template #cell-lossRate="{ row }">{{ (row.lossRate * 100).toFixed(1) }}%</template>

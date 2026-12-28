@@ -6,9 +6,15 @@ import type { NativeVehicleHistoryItem, NativeVehicleHistoryPage, NativeVehicleH
 import type { RailBaseData } from '../../api/v2RailBaseData'
 import NativeVehicleQualityHistory from './NativeVehicleQualityHistory.vue'
 
-const api = vi.hoisted(() => ({ catalog: vi.fn(), history: vi.fn() }))
+const api = vi.hoisted(() => ({ catalog: vi.fn(), history: vi.fn(), startExport: vi.fn() }))
+const exportCoordinator = vi.hoisted(() => ({
+  submitExportAfterDestinationSelected: vi.fn(), hasActiveExportAction: vi.fn(() => false),
+}))
 vi.mock('../../api/v2RailBaseData', () => ({ getRailBaseData: api.catalog }))
-vi.mock('../../api/v2NativeVehicleHistory', () => ({ getNativeVehicleHistory: api.history }))
+vi.mock('../../api/v2NativeVehicleHistory', () => ({
+  getNativeVehicleHistory: api.history, startNativeVehicleQualityHistoryExport: api.startExport,
+}))
+vi.mock('../../composables/useUserSelectedExport', () => ({ useUserSelectedExport: () => exportCoordinator }))
 
 const binding = { siteId: '41', launchId: 'a'.repeat(32) }
 const catalog = {
@@ -145,6 +151,52 @@ it('uses Heartbeat reply outcomes and counts only its valid nonnegative RTT samp
     expect(api.history.mock.calls[0]?.[0]).toMatchObject({ kind: 'HEARTBEAT', limit: 32 })
     expect(wrapper.get('[data-testid="quality-summary"]').findAll('tr')[0]?.findAll('td').map(cell => cell.text()))
       .toEqual(['本机采集 · Source 5 · Generation 6', '2', '1', '50.0%', '1', '14.5 ms', '14.5 ms'])
+  } finally { wrapper.unmount() }
+})
+
+it('does not submit an Export Task when Save As is cancelled', async () => {
+  api.history.mockImplementation(async query => page(query, [probe(query, { taskId: '52', outcome: 'REPLY', rtt: 4 })]))
+  exportCoordinator.submitExportAfterDestinationSelected.mockResolvedValue({ status: 'cancelled' })
+  const wrapper = mountPage()
+  try {
+    await flushPromises()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    await wrapper.get('[data-testid="native-vehicle-quality-history-export"]').trigger('click')
+    await flushPromises()
+    expect(exportCoordinator.submitExportAfterDestinationSelected).toHaveBeenCalledWith(expect.objectContaining({
+      action: 'rail.native_vehicle_quality_history',
+      context: expect.objectContaining({ siteId: '41', launchId: binding.launchId, vehicleId: '71', assignmentId: '81' }),
+      taskId: expect.any(Function),
+    }))
+    expect(api.startExport).not.toHaveBeenCalled()
+  } finally { wrapper.unmount() }
+})
+
+it('submits the selected scope through the shared Export Task flow', async () => {
+  api.history.mockImplementation(async query => page(query, [probe(query, { taskId: '53', outcome: 'REPLY', rtt: 6 })]))
+  api.startExport.mockResolvedValue({ task_id: 'task-1', status: 'RUNNING', action: 'export' })
+  exportCoordinator.submitExportAfterDestinationSelected.mockImplementation(async options => {
+    await options.submit()
+    return { status: 'started' }
+  })
+  const wrapper = mountPage()
+  try {
+    await flushPromises()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    await wrapper.get('[data-testid="native-vehicle-quality-history-export"]').trigger('click')
+    await flushPromises()
+    const selected = api.history.mock.calls[0]![0] as NativeVehicleHistoryQuery
+    expect(api.startExport).toHaveBeenCalledWith(expect.objectContaining({
+      siteId: selected.siteId, launchId: selected.launchId, vehicleId: selected.vehicleId,
+      assignmentId: selected.assignmentId, kind: selected.kind,
+      receivedFrom: selected.receivedFrom, receivedBefore: selected.receivedBefore,
+    }))
+    expect(exportCoordinator.submitExportAfterDestinationSelected).toHaveBeenCalledWith(expect.objectContaining({
+      suggestedName: 'V2_native_vehicle_quality_history.csv',
+      taskId: expect.any(Function),
+    }))
   } finally { wrapper.unmount() }
 })
 
