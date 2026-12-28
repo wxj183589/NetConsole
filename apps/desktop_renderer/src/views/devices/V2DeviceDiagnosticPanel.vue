@@ -22,7 +22,7 @@ const state = ref<'idle' | 'running' | 'raw_only' | 'failed' | 'cancelled' | 'un
 const softwareVersion = ref<DeviceSoftwareVersionCurrent | null>(null)
 const softwareVersionError = ref(false)
 let selectionGeneration = 0
-let softwareVersionGeneration = 0
+let softwareVersionRequest: AbortController | undefined
 const historyGeneration = ref(0)
 const addresses = computed(() => props.detail.addresses.items.filter(
   (row): row is ManagementAddress => row.role === 'PRIMARY' || row.role === 'BACKUP',
@@ -30,6 +30,7 @@ const addresses = computed(() => props.detail.addresses.items.filter(
 const deviceId = computed(() => identity(props.detail.device.device_id))
 const selectedAddress = computed(() => addresses.value.find(row => identity(row.address_id) === selectedAddressId.value))
 const supportedDevice = computed(() => ['switch', 'ac', 'mr'].includes(props.detail.device.kind))
+const retired = computed(() => props.detail.device.retired)
 const historyAddresses = computed(() => addresses.value.filter(row => {
   const addressId = identity(row.address_id)
   return addressId === selectedAddressId.value || batchItems.value.some(item =>
@@ -38,7 +39,7 @@ const historyAddresses = computed(() => addresses.value.filter(row => {
 }))
 const approved = computed(() => {
   const runtime = getRuntimeConfig()
-  if (!supportedDevice.value || !selectedAddress.value || runtime.hostType !== 'electron'
+  if (retired.value || !supportedDevice.value || !selectedAddress.value || runtime.hostType !== 'electron'
       || runtime.integerPersistentReadOnly?.siteId !== props.siteId
       || runtime.integerPersistentReadOnly.launchId !== props.launchId
       || identity(props.detail.site_id) !== props.siteId || props.detail.launch_id !== props.launchId) return false
@@ -50,7 +51,7 @@ const batchTargets = computed(() => addresses.value
   .map(row => ({ device_id: deviceId.value, address_id: identity(row.address_id) })))
 const batchApproved = computed(() => {
   const runtime = getRuntimeConfig()
-  return supportedDevice.value && !collectionRunning.value && runtime.hostType === 'electron'
+  return !retired.value && supportedDevice.value && !collectionRunning.value && runtime.hostType === 'electron'
     && runtime.integerPersistentReadOnly?.siteId === props.siteId
     && runtime.integerPersistentReadOnly.launchId === props.launchId
     && identity(props.detail.site_id) === props.siteId && props.detail.launch_id === props.launchId
@@ -60,7 +61,8 @@ const batchApproved = computed(() => {
     })
 })
 
-watch(() => [props.siteId, props.launchId, props.detail.site_id, props.detail.launch_id, deviceId.value, props.detail.device.kind], () => {
+watch([() => props.siteId, () => props.launchId, () => props.detail.site_id, () => props.detail.launch_id,
+  deviceId, () => props.detail.device.kind], () => {
   selectedAddressId.value = ''
   selectedBatchAddressIds.value = []
   batchItems.value = []
@@ -78,7 +80,13 @@ watch(() => addresses.value.map(row => [identity(row.address_id), row.role, row.
   selectedBatchAddressIds.value = selectedBatchAddressIds.value.filter(sameAddress)
   batchItems.value = batchItems.value.filter(item => sameAddress(item.address_id))
 }, { flush: 'sync' })
-watch(selectedAddressId, () => {
+watch([selectedAddressId, retired], ([, isRetired], [, wasRetired]) => {
+  if (isRetired && !wasRetired) {
+    batchGeneration.value++
+    selectedBatchAddressIds.value = []
+    batchItems.value = []
+    batchStatus.value = ''
+  }
   selectionGeneration++
   state.value = 'idle'
   historyGeneration.value++
@@ -87,21 +95,26 @@ watch(selectedAddressId, () => {
 }, { flush: 'sync' })
 onBeforeUnmount(() => {
   selectionGeneration++
-  softwareVersionGeneration++
+  softwareVersionRequest?.abort()
   batchGeneration.value++
 })
 
 async function loadSoftwareVersion(): Promise<void> {
+  softwareVersionRequest?.abort()
+  softwareVersionRequest = undefined
   const selected = selectedAddressId.value
-  const generation = ++softwareVersionGeneration
   softwareVersionError.value = false
-  if (!selected || !supportedDevice.value || !approvedTargetScope()) return
-  const current = () => generation === softwareVersionGeneration && approvedTargetScope()
+  if (retired.value || !selected || !supportedDevice.value || !approvedTargetScope()) return
+  const controller = new AbortController()
+  softwareVersionRequest = controller
+  const current = () => !controller.signal.aborted && !retired.value && approvedTargetScope()
   try {
-    const version = await getDeviceSoftwareVersionCurrent(props.siteId, props.launchId, deviceId.value, selected)
+    const version = await getDeviceSoftwareVersionCurrent(props.siteId, props.launchId, deviceId.value, selected, controller.signal)
     if (current()) softwareVersion.value = version
   } catch {
     if (current()) softwareVersionError.value = true
+  } finally {
+    if (softwareVersionRequest === controller) softwareVersionRequest = undefined
   }
 }
 
@@ -176,8 +189,8 @@ async function collectBatch(): Promise<void> {
 </script>
 
 <template>
-  <section class="device-diagnostic" aria-label="设备诊断">
-    <h3>设备诊断</h3>
+  <section class="device-diagnostic" :aria-label="retired ? '设备诊断历史' : '设备诊断'">
+    <h3>{{ retired ? '设备诊断历史' : '设备诊断' }}</h3>
     <div v-if="addresses.length" class="device-diagnostic-addresses" role="group" aria-label="选择诊断管理地址">
       <button v-for="address in addresses" :key="identity(address.address_id)" type="button"
         :aria-pressed="selectedAddressId === identity(address.address_id)"
@@ -185,12 +198,12 @@ async function collectBatch(): Promise<void> {
         {{ address.role === 'PRIMARY' ? '主' : '备' }} · {{ address.address }}
       </button>
     </div>
-    <p v-if="selectedAddress" class="device-software-version" aria-live="polite">
+    <p v-if="selectedAddress && !retired" class="device-software-version" aria-live="polite">
       软件版本 · {{ softwareVersion?.status === 'observed' ? softwareVersion.software_version : softwareVersionError ? '读取失败' : '尚无已核验版本' }}
       <span v-if="softwareVersion?.status === 'observed'"> · {{ formatObservedAt(softwareVersion.observed_at_ns) }}</span>
       <span v-if="softwareVersion?.status === 'observed' && softwareVersionError"> · 刷新失败</span>
     </p>
-    <fieldset v-if="addresses.length" class="device-diagnostic-batch" :disabled="batchRunning || collectionRunning">
+    <fieldset v-if="addresses.length && !retired" class="device-diagnostic-batch" :disabled="batchRunning || collectionRunning">
       <legend>批量诊断目标</legend>
       <label v-for="address in addresses" :key="identity(address.address_id)">
         <input type="checkbox" :checked="selectedBatchAddressIds.includes(identity(address.address_id))"

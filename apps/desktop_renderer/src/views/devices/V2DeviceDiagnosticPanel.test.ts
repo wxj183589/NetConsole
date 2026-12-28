@@ -43,8 +43,8 @@ const detail = {
   fit_aps: { items: [], has_more: false, next_cursor: null },
 } satisfies InventoryDetail
 const wrappers: ReturnType<typeof mount>[] = []
-function open() {
-  const wrapper = mount(V2DeviceDiagnosticPanel, { props: { siteId: '8', launchId: launch, detail }, global: { stubs: {
+function open(selectedDetail: InventoryDetail = detail) {
+  const wrapper = mount(V2DeviceDiagnosticPanel, { props: { siteId: '8', launchId: launch, detail: selectedDetail }, global: { stubs: {
     'el-button': { props: ['disabled', 'loading'], emits: ['click'],
       template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>' },
   } } })
@@ -79,10 +79,57 @@ beforeEach(() => {
 afterEach(() => { wrappers.splice(0).forEach(wrapper => wrapper.unmount()) })
 
 describe('V2 device diagnostic entry', () => {
+  it('keeps retired-device Tasks, Raw and software-version History separate from a replacement at the same IP', async () => {
+    const retired = { ...detail, device: { ...detail.device, retired: true } }
+    m.readHistory.mockImplementation(async (url: string) => {
+      const query = new URLSearchParams(url.split('?')[1])
+      return page(query.get('device_id') === deviceId && query.get('address_id') === '42'
+        && query.get('role') === 'BACKUP' ? [rawOnly] : [])
+    })
+    m.replayRaw.mockResolvedValueOnce(new TextEncoder().encode('stored diagnostic output'))
+    const wrapper = open(retired)
+    await click(wrapper, '备 · 192.0.2.42')
+    expect(wrapper.find('[data-testid=device-diagnostic-collect]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid=device-diagnostic-batch-collect]').exists()).toBe(false)
+    expect(getDeviceSoftwareVersionCurrent).not.toHaveBeenCalled()
+    expect(getDeviceSoftwareVersionHistory).toHaveBeenLastCalledWith('8', launch, deviceId, '42', expect.anything())
+    await wrapper.get('[data-testid=device-diagnostic-raw-replay-' + rawOnly.task_id + ']').trigger('click')
+    await flushPromises()
+    expect(m.replayRaw).toHaveBeenCalledExactlyOnceWith({ siteId: '8', launchId: launch }, rawOnly.task_id,
+      rawOnly.session_id, receipt, expect.any(AbortSignal))
+
+    const replacementId = '9007199254740996'
+    await wrapper.setProps({ detail: { ...detail, device: { ...detail.device, device_id: replacementId },
+      addresses: { ...detail.addresses, items: [{ ...detail.addresses.items[1]!, address_id: 43 }] } } })
+    await click(wrapper, '备 · 192.0.2.42')
+    expect(wrapper.get(historySection).text()).not.toContain(rawOnly.task_id)
+    expect(getDeviceSoftwareVersionHistory).toHaveBeenLastCalledWith('8', launch, replacementId, '43', expect.anything())
+    await click(wrapper, '采集诊断信息')
+    expect(m.collect).toHaveBeenCalledExactlyOnceWith({ operation: 'device-diagnostic', deviceId: replacementId, addressId: '43' })
+  })
+
+  it('aborts in-flight software-version Current when a selected device retires', async () => {
+    type Version = Awaited<ReturnType<typeof getDeviceSoftwareVersionCurrent>>
+    let finish!: (value: Version) => void
+    vi.mocked(getDeviceSoftwareVersionCurrent).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = open()
+    await click(wrapper, '备 · 192.0.2.42')
+    const signal = vi.mocked(getDeviceSoftwareVersionCurrent).mock.calls[0]![4]
+    await wrapper.setProps({ detail: { ...detail, device: { ...detail.device, retired: true } } })
+    expect(signal?.aborted).toBe(true)
+    finish({ site_id: '8', launch_id: launch, device_id: deviceId, address_id: '42', status: 'observed',
+      source_id: '11', generation_id: '12', role: 'BACKUP', observed_at_ns: '1735689600000000000',
+      evidence: 'e'.repeat(64), software_version: 'Late Current', software_major: null, software_release: null })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('Late Current')
+    expect(getDeviceSoftwareVersionCurrent).toHaveBeenCalledTimes(1)
+    expect(wrapper.get(historySection).text()).toContain('备用 192.0.2.42')
+  })
+
   it('uses the exact selected management address and exposes Task History Raw saving', async () => {
     const wrapper = open()
     await click(wrapper, '备 · 192.0.2.42')
-    expect(getDeviceSoftwareVersionCurrent).toHaveBeenLastCalledWith('8', launch, deviceId, '42')
+    expect(getDeviceSoftwareVersionCurrent).toHaveBeenLastCalledWith('8', launch, deviceId, '42', expect.any(AbortSignal))
     expect(getDeviceSoftwareVersionHistory).toHaveBeenLastCalledWith('8', launch, deviceId, '42', expect.anything())
     expect(wrapper.find('[data-testid="device-software-version-history"]').exists()).toBe(true)
     expect(wrapper.text()).toContain('Comware 7.1.070')
@@ -187,7 +234,7 @@ describe('V2 device diagnostic entry', () => {
     })
     const wrapper = open()
     await click(wrapper, '主 · 192.0.2.41')
-    expect(getDeviceSoftwareVersionCurrent).toHaveBeenLastCalledWith('8', launch, deviceId, '41')
+    expect(getDeviceSoftwareVersionCurrent).toHaveBeenLastCalledWith('8', launch, deviceId, '41', expect.any(AbortSignal))
     expect(wrapper.text()).toContain('尚无已核验版本')
     expect(wrapper.text()).not.toContain('Comware 7.1.070')
   })
@@ -207,7 +254,7 @@ describe('V2 device diagnostic entry', () => {
 
     await click(wrapper, '备 · 192.0.2.42')
 
-    expect(getDeviceSoftwareVersionCurrent).toHaveBeenLastCalledWith('8', launch, deviceId, '42')
+    expect(getDeviceSoftwareVersionCurrent).toHaveBeenLastCalledWith('8', launch, deviceId, '42', expect.any(AbortSignal))
     expect(wrapper.find('[data-testid="device-software-version-history"]').exists()).toBe(true)
     expect(m.canCollect).toHaveBeenLastCalledWith('device-diagnostic', deviceId, '42')
     await click(wrapper, '采集诊断信息')
@@ -263,7 +310,7 @@ describe('V2 device diagnostic entry', () => {
     await flushPromises()
     expect(wrapper.find('[role=alert]').exists()).toBe(false)
     expect(wrapper.get(historySection).text()).toContain('暂无已持久化的诊断任务')
-    expect(getDeviceSoftwareVersionCurrent).toHaveBeenLastCalledWith(m.scope.siteId, m.scope.launchId, deviceId, '42')
+    expect(getDeviceSoftwareVersionCurrent).toHaveBeenLastCalledWith(m.scope.siteId, m.scope.launchId, deviceId, '42', expect.any(AbortSignal))
   })
 
   it.each(['raw_only', 'failed'])('keeps verified Current on a %s diagnostic result', async status => {
@@ -275,7 +322,7 @@ describe('V2 device diagnostic entry', () => {
     await click(wrapper, '采集诊断信息')
     expect(wrapper.get('.device-software-version').text()).toBe(version)
     expect(wrapper.get(historySection).text()).toContain('备用 192.0.2.42')
-    expect(getDeviceSoftwareVersionCurrent).toHaveBeenCalledExactlyOnceWith('8', launch, deviceId, '42')
+    expect(getDeviceSoftwareVersionCurrent).toHaveBeenCalledExactlyOnceWith('8', launch, deviceId, '42', expect.any(AbortSignal))
   })
 
   it('retains the last verified version and shows a refresh error if observed Current cannot be reread', async () => {
@@ -285,7 +332,7 @@ describe('V2 device diagnostic entry', () => {
     vi.mocked(getDeviceSoftwareVersionCurrent).mockRejectedValueOnce(new Error('Current read unavailable'))
     await click(wrapper, '采集诊断信息')
     expect(getDeviceSoftwareVersionCurrent).toHaveBeenCalledTimes(2)
-    expect(getDeviceSoftwareVersionCurrent).toHaveBeenLastCalledWith('8', launch, deviceId, '42')
+    expect(getDeviceSoftwareVersionCurrent).toHaveBeenLastCalledWith('8', launch, deviceId, '42', expect.any(AbortSignal))
     expect(wrapper.get('.device-software-version').text()).toContain('Comware 7.1.070')
     expect(wrapper.get('.device-software-version').text()).toContain('刷新失败')
   })
@@ -302,7 +349,7 @@ describe('V2 device diagnostic entry', () => {
     await wrapper.findAll('input[type=checkbox]')[addressId === '41' ? 0 : 1]!.setValue(true)
     await click(wrapper, '采集所选地址')
     expect(getDeviceSoftwareVersionCurrent).toHaveBeenCalledTimes(result === 'observed' ? 2 : 1)
-    expect(getDeviceSoftwareVersionCurrent).toHaveBeenLastCalledWith('8', launch, deviceId, '42')
+    expect(getDeviceSoftwareVersionCurrent).toHaveBeenLastCalledWith('8', launch, deviceId, '42', expect.any(AbortSignal))
     expect(wrapper.get('.device-software-version').text()).toContain(result === 'observed' ? 'Comware 7.1.080' : 'Comware 7.1.070')
   })
 })
