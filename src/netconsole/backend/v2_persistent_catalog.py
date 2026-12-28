@@ -3757,20 +3757,14 @@ def open_v2_persistent_catalog(
                                        if selected_resident is not None else None)
                 except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
                     raise HTTPException(503, "resident unattended lifecycle is unconfirmed", headers=_NO_STORE) from None
+                resident_intent = None
                 if resident_recovery is not None:
                     if (selected_resident is None or latest_resident is None
                             or latest_resident.record_sha256 != resident_recovery.record_sha256
                             or latest_resident.action != "ACTIVE"):
                         raise HTTPException(409, "resident unattended recovery scope changed", headers=_NO_STORE)
-                    resident_intent = runtime_admission.append_resident_plan_event(
-                        "RECOVERY_CLAIM", plan=selected_resident[0], syslog_revision=syslog_revision,
-                        source_id=selected_resident[1], generation_id=selected_resident[2], prior=resident_recovery,
-                    )
-                    resident_cycle_admitted = True
-                else:
-                    if latest_resident is not None:
-                        raise HTTPException(409, "resident unattended lifecycle requires confirmed stop", headers=_NO_STORE)
-                    resident_intent = None
+                elif latest_resident is not None:
+                    raise HTTPException(409, "resident unattended lifecycle requires confirmed stop", headers=_NO_STORE)
                 if targets and runtime_quick_ping_request.locked():
                     raise HTTPException(409, "Quick Ping owner is already admitted", headers=_NO_STORE)
                 if collection_resources.status()["action"] in {"STOP_CAPTURE", "HOLD_NEW_CAPTURE"}:
@@ -3852,11 +3846,14 @@ def open_v2_persistent_catalog(
                     live_targets.clear()
                     live_targets.update(selected_live_targets)
 
-                if selected_resident is not None and resident_recovery is None:
+                if selected_resident is not None:
+                    # A preflight refusal must leave the prior ACTIVE intent
+                    # available for the next launch to recover.
+                    pending_action = "RECOVERY_CLAIM" if resident_recovery is not None else "START_PENDING"
                     try:
                         resident_intent = runtime_admission.append_resident_plan_event(
-                            "START_PENDING", plan=selected_resident[0], syslog_revision=syslog_revision,
-                            source_id=selected_resident[1], generation_id=selected_resident[2],
+                            pending_action, plan=selected_resident[0], syslog_revision=syslog_revision,
+                            source_id=selected_resident[1], generation_id=selected_resident[2], prior=resident_recovery,
                         )
                         resident_cycle_admitted = True
                     except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
