@@ -15,6 +15,7 @@ from netconsole.application.rail_transit.v2_persistent_syslog_history import (
 )
 from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import TrustedPersistentSyslogRawRun, _INITIAL_CHAIN
 from netconsole.application.rail_transit.v2_persistent_syslog_segment import _canonical, _pin_segment_directory, _read_held_segment_evidence
+from netconsole.backend.v2_product_primary_anchor import verify_primary_static_ancestor
 from netconsole.backend.v2_product_syslog_evidence import ProtectedSyslogSegmentEvidence, _runtime_syslog_proof_prefix
 from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
@@ -24,7 +25,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
 )
 from netconsole.repositories.v2_persistent_syslog_facts import read_stopped_copy_syslog_facts
 from netconsole.services.ground_unattended.integer_syslog_ingress import IntegerSyslogRawAdmission
-from netconsole.storage.v2_catalog_operator_receipt import _protected_profile
+from netconsole.storage.v2_catalog_operator_receipt import _hex, _protected_profile
 
 
 def _read_runtime_allocation(runtime, control, held, site, run_id):
@@ -33,11 +34,17 @@ def _read_runtime_allocation(runtime, control, held, site, run_id):
     handle, file_id = _pin_raw_object(control, path, held)
     body = control.api.read_snapshot(handle, control.api.snapshot_length(handle, 4096))
     value = json.loads(body)
+    if type(value) is not dict or type(value.get("schema")) is not int or value["schema"] not in {1, 2}:
+        raise PermissionError("Syslog original runtime allocation schema differs")
     keys = {"kind","schema","site_id","launch_id","run_id","source_id","generation_id","revision"}
-    if (type(value) is not dict or set(value) != keys
+    if value["schema"] == 2:
+        generation_keys = {"ready_marker_sha256", "static_snapshot_sha256"}
+        if not all(_hex(value.get(key), 64) for key in generation_keys):
+            raise PermissionError("Syslog original runtime allocation generation differs")
+        keys |= generation_keys
+    if (set(value) != keys
             or json.dumps(value, sort_keys=True, separators=(",", ":")).encode() != body
             or value["kind"] != "netconsole-v2-runtime-syslog-allocation"
-            or type(value["schema"]) is not int or value["schema"] != 1
             or (value["site_id"], value["run_id"]) != (str(site.site_id), str(run_id))
             or not isinstance(value["launch_id"], str) or not re.fullmatch("[a-f0-9]{32}", value["launch_id"])
             or not isinstance(value["revision"], str) or not re.fullmatch("[a-f0-9]{64}", value["revision"])
@@ -77,14 +84,37 @@ def _runtime_allocation_evidence(runtime, control, held, site, run_id, session_i
     )
     evidence = ProtectedSyslogSegmentEvidence(raw, location, value["launch_id"], runtime_namespace=True)
     evidence.verify_binding(raw, value["launch_id"])
-    return evidence,value["launch_id"],(value["source_id"],value["generation_id"])
+    return evidence, value
 
 
-def _runtime_run_evidence(runtime,control,held,site,run_id,session_id,stream_id,*,include_source=False):
-    evidence,_launch,source=_runtime_allocation_evidence(runtime,control,held,site,run_id,session_id,stream_id)
-    pins=runtime.pins
-    result=(evidence,evidence.read_close(static_file_id=pins.static_file_id,history_file_id=pins.history_file_id))
-    return (*result,source) if include_source else result
+def _read_runtime_close(runtime, evidence, allocation):
+    pins = runtime.pins
+    receipt = runtime.static_receipt
+
+    def verify_generation(ready):
+        if allocation.get("ready_marker_sha256", ready) != ready:
+            raise PermissionError("Syslog close generation differs from the original allocation")
+        snapshot = allocation.get("static_snapshot_sha256")
+        if ready == receipt.ready_marker_sha256:
+            if snapshot is not None and snapshot != receipt.static_snapshot_sha256:
+                raise PermissionError("Syslog allocation snapshot differs from the current receipt")
+        else:
+            # A missing successor is invalid close evidence. Recovery may
+            # treat only a missing close proof itself as an unclosed run.
+            try:
+                verify_primary_static_ancestor(runtime._selection, receipt, ready, snapshot)
+            except FileNotFoundError as exc:
+                raise PermissionError("Syslog historical Static successor proof is missing") from exc
+
+    return evidence.read_close(static_file_id=pins.static_file_id, history_file_id=pins.history_file_id,
+                               verify_generation=verify_generation)
+
+
+def _runtime_run_evidence(runtime, control, held, site, run_id, session_id, stream_id, *, include_source=False):
+    evidence, allocation = _runtime_allocation_evidence(runtime, control, held, site, run_id, session_id, stream_id)
+    closed = _read_runtime_close(runtime, evidence, allocation)
+    source = (allocation["source_id"], allocation["generation_id"])
+    return (evidence, closed, source) if include_source else (evidence, closed)
 
 
 _ABANDONED_SEGMENT_BUDGET=128
@@ -126,11 +156,12 @@ def recover_latest_unclosed_syslog_tasks(runtime, candidates, more_runs):
 
 def _recover_unclosed_syslog_tasks(runtime, control, held, site, root, identity, run_id, budget, result):
     # Filesystem names are only discovery hints, not permission to write.
-    evidence, launch, source = _runtime_allocation_evidence(runtime, control, held, site, run_id, run_id, run_id)
-    if launch == runtime.launch_id or source != (str(identity.source_id), str(identity.generation_id)):
+    evidence, allocation = _runtime_allocation_evidence(runtime, control, held, site, run_id, run_id, run_id)
+    if (allocation["launch_id"] == runtime.launch_id or (allocation["source_id"], allocation["generation_id"])
+            != (str(identity.source_id), str(identity.generation_id))):
         return
     try:
-        evidence.read_close(static_file_id=runtime.pins.static_file_id, history_file_id=runtime.pins.history_file_id)
+        _read_runtime_close(runtime, evidence, allocation)
     except FileNotFoundError:
         pass
     else:
