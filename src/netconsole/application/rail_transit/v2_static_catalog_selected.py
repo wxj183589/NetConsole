@@ -166,7 +166,9 @@ def _read_selected_upgrade(path,*,operator,runtime,capture):
             raise StaticUpgradeAlreadyCurrent("selected upgrade target is already current")
         if current_digest!=base_digest or enrolled_digest!=base_digest:
             raise ValueError("selected upgrade base does not match the current exact enrolled Static")
-        previous,following,delta=compare_static_upgrade(base,target,site_id=site_id,allow_existing=json.loads(raw)["schema"] in (2,12))
+        from netconsole.core.v2_static_snapshot_validation import AC_UNATTENDED_SNAPSHOT_SCHEMA
+        previous,following,delta=compare_static_upgrade(base,target,site_id=site_id,
+            allow_existing=json.loads(raw)["schema"] in (2,12,AC_UNATTENDED_SNAPSHOT_SCHEMA))
         old_orgs={row["org_id"]:row for row in previous.records["organizations"]}
         old_devices={row["device_id"]:row for row in previous.records["devices"]}
         old_archives={row["device_id"]:row for row in previous.records.get("device_metadata",())}
@@ -180,6 +182,7 @@ def _read_selected_upgrade(path,*,operator,runtime,capture):
                 return "未设置方案"
             opt=options[0]
             targets=snapshot.records["unattended_plan_targets"]
+            ac_targets = snapshot.records.get("unattended_plan_ac_targets", ())
             addresses={row["address_id"]:row for row in snapshot.records["management_addresses"]}
             counts={operation:sum(row["operation"]==operation for row in targets) for operation in ("QUICK_PING","HEARTBEAT")}
             summary=(f"Quick Ping {counts['QUICK_PING']}，Heartbeat {counts['HEARTBEAT']}，Syslog {'开' if opt['syslog_enabled'] else '关'}，"
@@ -190,6 +193,10 @@ def _read_selected_upgrade(path,*,operator,runtime,capture):
                 summary+=f"；{row['operation']} {target['name'][:24]} {address['role']} {address['address']}"
             if len(targets)>2:
                 summary+=f"；另 {len(targets)-2} 个已核验目标"
+            if ac_targets:
+                summary += f"；AC 资源 {len(ac_targets)} 个"
+                for row in ac_targets[:2]:
+                    summary += f"；{devices[row['device_id']]['name'][:24]} {row['role']} {row['address']}"
             return summary if len(summary)<=255 else summary[:254]+"…"
         for key in ("device_replacements","unattended_plan_changes","site_renames","fit_ap_ac_confirmations","fit_ap_segment_confirmations","device_metadata_confirmations","device_metadata_updates","organization_renames","device_renames","device_retirements","organization_retirements"):
             for after in delta.get(key,()):
@@ -232,15 +239,18 @@ def preview_selected_upgrade(path,*,operator,runtime,capture):
 
 def apply_selected_upgrade(preview,*,operator,runtime,capture,site_label_guard=None):
     from netconsole.application.rail_transit.v2_static_catalog_upgrade import apply_static_upgrade
+    from netconsole.core.v2_static_snapshot_validation import AC_UNATTENDED_SNAPSHOT_SCHEMA
     if type(preview) is not SelectedStaticUpgrade:
         raise PermissionError("exact confirmed Static upgrade preview required")
     with _read_selected_upgrade(preview.path,operator=operator,runtime=runtime,capture=capture) as (confirmed,raw):
         if confirmed!=preview:
             raise PermissionError("selected upgrade file or base changed after confirmation")
+        plan_changed = any(key == "unattended_plan_changes" for key, _ in preview.counts)
         with runtime.metadata_writer().open(runtime=runtime) as session:
             return session.mutate(lambda site:apply_static_upgrade(site,raw,expected_base=preview.base_snapshot_sha256,
                 site_label_guard=site_label_guard),managed_transfer=True,
-                unattended_plan=any(key=="unattended_plan_changes" for key,_ in preview.counts),
+                unattended_plan=plan_changed,
+                **({"unattended_ac_plan": True} if plan_changed and json.loads(raw)["schema"] == AC_UNATTENDED_SNAPSHOT_SCHEMA else {}),
                 device_replacement=any(key == "device_replacements" for key, _ in preview.counts))
 
 

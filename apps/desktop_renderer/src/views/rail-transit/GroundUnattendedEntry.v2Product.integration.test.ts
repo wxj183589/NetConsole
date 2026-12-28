@@ -176,9 +176,12 @@ function installTransport() {
         if(!runtime.planCapability)return response({detail:'unsupported'},404)
         if(method==='GET')return response(runtime.savedPlan??{...binding,schema_ready:false,revision:null,plan:null})
         runtime.savedPutBody=JSON.parse(String(options.body))
-        const body=runtime.savedPutBody as {plan:{quick_ping_targets:Array<{device_id:string;address_id:string}>;heartbeat_targets:Array<{device_id:string;address_id:string}>;syslog:boolean;period_seconds:number|null}}
+        const body=runtime.savedPutBody as {plan:{quick_ping_targets:Array<{device_id:string;address_id:string}>;heartbeat_targets:Array<{device_id:string;address_id:string}>;ac_resource_targets?:Array<{device_id:string;address_id:string;role:string;address:string}>;syslog:boolean;period_seconds:number|null}}
         const review=(rows:typeof body.plan.quick_ping_targets)=>rows.map(row=>({device_id:Number(row.device_id),address_id:Number(row.address_id),state:'READY',device_name:'已登记检测设备',role:'PRIMARY',address:'192.0.2.10',reason:null}))
-        runtime.savedPlan={...binding,schema_ready:true,revision:'c'.repeat(64),plan:{...body.plan,quick_ping_targets:review(body.plan.quick_ping_targets),heartbeat_targets:review(body.plan.heartbeat_targets)}}
+        const reviewAc=(rows:NonNullable<typeof body.plan.ac_resource_targets>)=>rows.map(row=>({...row,
+          device_id:Number(row.device_id),address_id:Number(row.address_id),state:'READY',device_name:'Ground AC',reason:null}))
+        runtime.savedPlan={...binding,schema_ready:true,revision:'c'.repeat(64),plan:{...body.plan,quick_ping_targets:review(body.plan.quick_ping_targets),heartbeat_targets:review(body.plan.heartbeat_targets),
+          ...(body.plan.ac_resource_targets ? {ac_resource_targets:reviewAc(body.plan.ac_resource_targets)} : {})}}
         return response(runtime.savedPlan)
       }
       case 'unattended/status': {
@@ -496,9 +499,10 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
     }finally{wrapper.unmount()}
   })
 
-  it('starts the exact AC backup in Ground and retries only its cycle stop', async () => {
+  it('saves, reads and starts the exact AC backup in Ground and retries only its cycle stop', async () => {
     runtime.acPlanMode = true
     runtime.planCapability = true
+    vi.spyOn(ElMessageBox,'confirm').mockResolvedValue(undefined as never)
     runtime.aggregateAvailable = true
     const wrapper = await openPage('heartbeat')
     try {
@@ -519,8 +523,15 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       await add.trigger('click')
       expect(add.attributes('disabled')).toBeDefined()
       expect(plan.text()).toContain('Ground AC · 备 192.0.2.81')
-      expect(plan.text()).toContain('含 AC 资源的方案暂不可保存。')
-      expect(plan.get('[data-testid="ground-plan-save"]').attributes('disabled')).toBeDefined()
+      const chosen = {device_id:'19', address_id:'21', role:'BACKUP', address:'192.0.2.81'}
+      expect(plan.get('[data-testid="ground-plan-save"]').attributes('disabled')).toBeUndefined()
+      await plan.get('[data-testid="ground-plan-save"]').trigger('click')
+      await vi.waitFor(() => expect(runtime.savedPutBody).toMatchObject({plan:{ac_resource_targets:[chosen]}}))
+      await flushPromises()
+      expect(ElMessageBox.confirm).toHaveBeenCalledTimes(1)
+      expect(countPath('/unattended/start')).toBe(0)
+      await plan.get('[data-testid="ground-plan-load"]').trigger('click')
+      await flushPromises()
       await plan.get('[data-testid="ground-plan-start"]').trigger('click')
       await vi.waitFor(() => expect(runtime.planBody).toEqual({
         quick_ping_targets: [], heartbeat_targets: [], mr_mesh_targets: [], syslog: false, syslog_revision: null,
@@ -534,7 +545,7 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       await wrapper.get(stop).trigger('click')
       await vi.waitFor(() => expect(wrapper.find(stop).exists()).toBe(false))
       expect(runtime.finiteStopCalls).toEqual([21, 21])
-      expect(runtime.savedPutBody).toBeUndefined()
+      expect(runtime.savedPutBody).toMatchObject({plan:{ac_resource_targets:[chosen]}})
       expect(countPath('/unattended/stop')).toBe(0)
       assertNoLegacy()
     } finally { wrapper.unmount() }

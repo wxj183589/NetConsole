@@ -238,11 +238,11 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
             raise RuntimeError("AC resource batch already attached")
         self.batch = ProductAcResourceBatch(self, scheduler, lease_active)
 
-    def start_batch(self, request_id, targets, *, cycle_owner=None):
+    def start_batch(self, request_id, targets, *, cycle_owner=None, resident=None):
         with self._lock:
             if self.batch is None or self._stopping:
                 raise PermissionError("AC resource batch unavailable or stopping")
-            self.batch.start(request_id, targets, cycle_owner=cycle_owner)
+            self.batch.start(request_id, targets, cycle_owner=cycle_owner, resident=resident)
 
     def reserve_cycle(self, cycle_owner, targets):
         selected_devices = {int(target.ac_id) for target in targets}
@@ -268,7 +268,7 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
                 raise RuntimeError("AC resource batch owns finite dispatch")
             return super().prepare(device_id, address_id, request_id)
 
-    def prepare_batch_target(self, device_id, address_id, request_id, expected_role, expected_address):
+    def prepare_batch_target(self, device_id, address_id, request_id, expected_role, expected_address, *, resident=None):
         from netconsole.backend.v2_product_runtime_mesh import _MAX_RETAINED, _Prepared
         from netconsole.storage.v2_catalog_operator_receipt import _hex
         require_id(device_id); require_id(address_id)
@@ -285,7 +285,7 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
                     raise RuntimeError("AC resource owner retention full")
                 del self._prepared[stale_id]
             self._seen_requests.add(request_id)
-            owner = self._make_owner(device_id, address_id, batch_preparation=True)
+            owner = self._make_owner(device_id, address_id, batch_preparation=True, resident=resident)
             capture = owner._runtime_binding.slot.capture
             if (capture.role, capture.approved_address) != (expected_role, expected_address):
                 owner.request_shutdown()
@@ -421,7 +421,7 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
         return (self._stopping and (self.batch is None or self.batch.recover())
                 and super().shutdown_drained)
 
-    def _make_owner(self, device_id, address_id, *, radio=None, parent_child=None, batch_preparation=False):
+    def _make_owner(self, device_id, address_id, *, radio=None, parent_child=None, batch_preparation=False, resident=None):
         from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
         if radio is not None:
             raise PermissionError("AC resource owner does not accept a radio target")
@@ -438,7 +438,13 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
             qualify_runtime_ac_resource(site)
             capture=IntegerAcResourceCapture(site.site_id,target.source_id,target.generation_id,
                 target.device_id,target.address_id,target.role,target.address)
-            if parent_child is None:
+            if resident is not None:
+                from netconsole.repositories.v2_ac_resource_resident_origins import admit_resident_ac_resource
+
+                activation, batch_id = resident
+                admitted = admit_resident_ac_resource(site, capture=capture, launch_id=runtime.launch_id,
+                                                      activation=activation, batch_id=batch_id)
+            elif parent_child is None:
                 admitted=admit_collection_task(site,operation=self.operation,session_id=None,source_id=target.source_id,
                     generation_id=target.generation_id,device_id=target.device_id,address_id=target.address_id,role=target.role)
             else:

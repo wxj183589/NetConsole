@@ -1,17 +1,30 @@
 """Portable, credential-free integer unattended plan contract."""
 from hashlib import sha256
+from ipaddress import ip_address
 import json
 
 from netconsole.core.v2_integer_identity import require_id
 
 OPERATIONS = ("HEARTBEAT", "MR_MESH_LINK", "QUICK_PING")
 _PLAN_FIELDS={"site_id","syslog_enabled","period_seconds","quick_ping","heartbeat","mr_mesh_link"}
+AC_PLAN_FIELD = "ac_fit_ap_resources"
+
+
+def validate_unattended_ac_target(target):
+    if type(target) is not dict or set(target) != {"device_id", "address_id", "role", "address"}:
+        raise ValueError("unattended AC requires an exact management endpoint")
+    role, address = target["role"], target["address"]
+    if (role not in ("PRIMARY", "BACKUP") or type(address) is not str or len(address) > 45
+            or "%" in address or str(ip_address(address)) != address):
+        raise ValueError("unattended AC requires a canonical management endpoint")
+    return {"device_id": require_id(target["device_id"]), "address_id": require_id(target["address_id"]),
+            "role": role, "address": address}
 
 
 def validate_unattended_plan(plan):
     """The stable saved plan uses internal positive integer identities."""
     legacy_fields=_PLAN_FIELDS-{"mr_mesh_link"}
-    if type(plan) is not dict or set(plan) not in (legacy_fields,_PLAN_FIELDS):
+    if type(plan) is not dict or set(plan) - {AC_PLAN_FIELD} not in (legacy_fields,_PLAN_FIELDS):
         raise ValueError("complete unattended plan required")
     site=require_id(plan["site_id"])
     enabled=plan["syslog_enabled"]
@@ -36,7 +49,17 @@ def validate_unattended_plan(plan):
             seen.add(pair)
             selected.append(dict(zip(("device_id","address_id"),pair,strict=True)))
         result[key]=selected
-    probes=bool(result["quick_ping"] or result["heartbeat"] or result["mr_mesh_link"])
+    ac_targets = plan.get(AC_PLAN_FIELD, [])
+    if type(ac_targets) is not list or len(ac_targets) > 64:
+        raise ValueError("unattended AC target selection exceeds its bound")
+    if ac_targets:
+        selected = [validate_unattended_ac_target(target) for target in ac_targets]
+        if len({target["device_id"] for target in selected}) != len(selected):
+            raise ValueError("one unattended resource target per AC is required")
+        if period is None:
+            raise ValueError("unattended AC requires a finite round period")
+        result[AC_PLAN_FIELD] = selected
+    probes=bool(result["quick_ping"] or result["heartbeat"] or result["mr_mesh_link"] or ac_targets)
     if not (probes or enabled):
         raise ValueError("unattended plan requires at least one selected source")
     if result["mr_mesh_link"] and (type(period) is not int or not 5<=period<=3600):

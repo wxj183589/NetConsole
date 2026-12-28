@@ -82,8 +82,9 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
                   "device_replacements": DEVICE_REPLACEMENTS_DDL}
         from netconsole.repositories.v2_integer_foundation import _VEHICLE_DEVICE_ADDRESS_ASSIGNMENTS_DDL
         optional["vehicle_device_address_assignments"]=_VEHICLE_DEVICE_ADDRESS_ASSIGNMENTS_DDL
-        from netconsole.repositories.v2_persistent_unattended_plan import _MESH_TARGETS_DDL
+        from netconsole.repositories.v2_persistent_unattended_plan import _AC_TARGETS_DDL, _MESH_TARGETS_DDL
         optional["unattended_plan_mesh_targets"]=_MESH_TARGETS_DDL
+        optional["unattended_plan_ac_targets"]=_AC_TARGETS_DDL
     expected = _expected_tables(domain)
     if domain == "static":
         # Schema 7 operator plan is a paired, exact and independently

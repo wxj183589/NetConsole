@@ -11,7 +11,9 @@ from ipaddress import IPv4Address, ip_address
 import json
 
 from netconsole.core.v2_integer_identity import decode_id, require_id
-from netconsole.core.v2_unattended_plan_contract import OPERATIONS, validate_unattended_plan
+from netconsole.core.v2_unattended_plan_contract import (
+    AC_PLAN_FIELD, OPERATIONS, validate_unattended_ac_target, validate_unattended_plan,
+)
 
 MAX_SNAPSHOT_ROWS = 50_000
 MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
@@ -29,6 +31,7 @@ _VEHICLE_ASSIGNMENT_SCHEMA = 9
 _MESH_UNATTENDED_SCHEMA = 10
 _DEVICE_ENGINEERING_REASON_SCHEMA = 11
 _DEVICE_REPLACEMENT_SCHEMA = 12
+AC_UNATTENDED_SNAPSHOT_SCHEMA = 13
 _TABLE_FIELDS = {
     "organizations": ("org_id", "parent_org_id", "kind", "name"),
     "devices": ("device_id", "name", "kind", "org_id", "retired"),
@@ -56,6 +59,7 @@ _UNATTENDED_PLAN_TABLE_FIELDS = {
     "unattended_plan_targets": ("operation","position","device_id","address_id"),
 }
 _UNATTENDED_MESH_TABLE_FIELDS={"unattended_plan_mesh_targets":("position","device_id","address_id")}
+_UNATTENDED_AC_TABLE_FIELDS = {"unattended_plan_ac_targets": ("position", "device_id", "address_id", "role", "address")}
 _DEVICE_ENGINEERING_TABLE_FIELDS = {"device_engineering_attributes": ("device_id","project_phase","debugging_status","work_scope_status","updated_at_ns")}
 _DEVICE_ENGINEERING_REASON_TABLE_FIELDS = {"device_engineering_reasons": ("device_id","work_scope_reason","updated_at_ns")}
 _DEVICE_REPLACEMENT_TABLE_FIELDS = {"device_replacements": ("old_device_id", "new_device_id")}
@@ -65,6 +69,7 @@ _TABLE_ID_FIELD = {
     "organization_retirements": "org_id",
     "unattended_plan_options": "site_id",
     "unattended_plan_mesh_targets": "position",
+    "unattended_plan_ac_targets": "position",
     "device_metadata": "device_id",
     "device_engineering_attributes": "device_id",
     "device_engineering_reasons": "device_id",
@@ -185,6 +190,16 @@ def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
         if type(position) is not int or not 0<=position<2:raise ValueError("invalid unattended MR Mesh target position")
         return {"position":position,"device_id":_id(row["device_id"],"unattended_plan_mesh_targets.device_id"),
             "address_id":_id(row["address_id"],"unattended_plan_mesh_targets.address_id")}
+    if table == "unattended_plan_ac_targets":
+        position = row["position"]
+        if type(position) is not int or not 0 <= position < 64:
+            raise ValueError("invalid unattended AC target position")
+        target = validate_unattended_ac_target({
+            "device_id": _id(row["device_id"], "unattended_plan_ac_targets.device_id"),
+            "address_id": _id(row["address_id"], "unattended_plan_ac_targets.address_id"),
+            "role": row["role"], "address": row["address"],
+        })
+        return {"position": position, **target}
     if table == "organizations":
         return {
             "org_id": _id(row["org_id"], "organizations.org_id"),
@@ -317,14 +332,20 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
     assignment_schema = schema == _VEHICLE_ASSIGNMENT_SCHEMA or schema in (_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA) and "vehicle_device_address_assignments" in records
     mesh_schema = schema in (_MESH_UNATTENDED_SCHEMA, _DEVICE_ENGINEERING_REASON_SCHEMA)
     tables = dict(_TABLE_FIELDS)
+    has_independent_extensions = schema in (_DEVICE_REPLACEMENT_SCHEMA, AC_UNATTENDED_SNAPSHOT_SCHEMA)
     if schema == _DEVICE_REPLACEMENT_SCHEMA:
         tables.update(_DEVICE_REPLACEMENT_TABLE_FIELDS)
+    if schema == AC_UNATTENDED_SNAPSHOT_SCHEMA:
+        tables.update(_UNATTENDED_AC_TABLE_FIELDS)
+    if has_independent_extensions:
         extensions = (
             _RAIL_TABLE_FIELDS, _SITE_PROFILE_TABLE_FIELDS, _COLLECTION_TABLE_FIELDS,
             _DEVICE_METADATA_TABLE_FIELDS, _ORG_RETIREMENT_TABLE_FIELDS, _UNATTENDED_PLAN_TABLE_FIELDS,
             _UNATTENDED_MESH_TABLE_FIELDS, _DEVICE_ENGINEERING_TABLE_FIELDS,
             _DEVICE_ENGINEERING_REASON_TABLE_FIELDS, _VEHICLE_ASSIGNMENT_TABLE_FIELDS,
         )
+        if schema == AC_UNATTENDED_SNAPSHOT_SCHEMA:
+            extensions += (_DEVICE_REPLACEMENT_TABLE_FIELDS,)
         for extension in extensions:
             present = set(extension) & records.keys()
             if present and present != set(extension):
@@ -347,9 +368,9 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
                 tables.update(extension)
     elif schema >= _RAIL_SCHEMA:
         tables.update(_RAIL_TABLE_FIELDS)
-    if schema != _DEVICE_REPLACEMENT_SCHEMA and not engineering_schema and schema >= _SITE_PROFILE_SCHEMA:
+    if not has_independent_extensions and not engineering_schema and schema >= _SITE_PROFILE_SCHEMA:
         tables.update(_SITE_PROFILE_TABLE_FIELDS)
-    if schema != _DEVICE_REPLACEMENT_SCHEMA and not engineering_schema and schema >= _COLLECTION_SCHEMA:
+    if not has_independent_extensions and not engineering_schema and schema >= _COLLECTION_SCHEMA:
         tables.update(_COLLECTION_TABLE_FIELDS)
     # Schema 7 adds an independent optional extension to complete schema 4.
     # Older schema 5/6 feature sets stay exact; a schema-7 producer preserves
@@ -369,11 +390,12 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
         tables.update(_DEVICE_ENGINEERING_REASON_TABLE_FIELDS)
     if assignment_schema:
         tables.update(_VEHICLE_ASSIGNMENT_TABLE_FIELDS)
-    if schema == _DEVICE_REPLACEMENT_SCHEMA:
+    if has_independent_extensions:
         dependencies = {
             "site_profile": "rail_segments", "syslog_settings": "site_profile",
             "device_metadata": "syslog_settings", "organization_retirements": "device_metadata",
             "unattended_plan_options": "syslog_settings", "unattended_plan_mesh_targets": "unattended_plan_options",
+            "unattended_plan_ac_targets": "unattended_plan_options",
             "device_engineering_reasons": "device_engineering_attributes",
             "vehicle_device_address_assignments": "vehicles",
         }
@@ -396,7 +418,7 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
             row = _keys(raw_row, set(fields), f"{table}[{index}]")
             item = _parse_row(table, row)
             key = ((item["operation"],item["position"]) if table=="unattended_plan_targets"
-                   else (item["position"],) if table=="unattended_plan_mesh_targets"
+                   else (item["position"],) if table in {"unattended_plan_mesh_targets", "unattended_plan_ac_targets"}
                    else (require_id(item["fit_ap_id"]), require_id(item["segment_id"]))
                    if table == "fit_ap_segments" else (require_id(item[_TABLE_ID_FIELD[table]]),))
             if key <= previous:
@@ -545,8 +567,9 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], s
 
     if "unattended_plan_options" in records:
         options,targets=records["unattended_plan_options"],records["unattended_plan_targets"]
+        ac_targets = records.get("unattended_plan_ac_targets", ())
         if not options:
-            if targets:
+            if targets or ac_targets:
                 raise ValueError("unattended plan targets require saved options")
         elif len(options)!=1 or options[0]["site_id"]!=site_id:
             raise ValueError("unattended plan site scope differs")
@@ -569,6 +592,16 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], s
                     raise ValueError("unattended MR Mesh device/address binding differs")
                 mesh_devices.add(device)
                 plan["mr_mesh_link"].append({"device_id":device,"address_id":target["address_id"]})
+            if ac_targets:
+                selected = []
+                for target in ac_targets:
+                    device = target["device_id"]
+                    address = addresses_by_id.get(target["address_id"])
+                    if (target["position"] != len(selected) or device not in devices or devices[device]["kind"] != "ac"
+                            or address is None or address["device_id"] != device):
+                        raise ValueError("unattended AC device/address binding differs")
+                    selected.append({key: target[key] for key in ("device_id", "address_id", "role", "address")})
+                plan[AC_PLAN_FIELD] = selected
             # A later retirement is visible as unavailable at runtime, never
             # an implicit reassignment or a reason to discard a saved target.
             validate_unattended_plan(plan)
@@ -620,7 +653,7 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
     root = _keys(body, {"kind", "schema", "site_id", "records"}, "Static snapshot")
     if (
         root["kind"] != _KIND or type(root["schema"]) is not int
-        or root["schema"] not in (_SCHEMA, _RAIL_SCHEMA, _SITE_PROFILE_SCHEMA, _COLLECTION_SCHEMA, _DEVICE_METADATA_SCHEMA, _ORGANIZATION_RETIREMENT_SCHEMA, _UNATTENDED_PLAN_SCHEMA, _DEVICE_ENGINEERING_SCHEMA, _VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA, _DEVICE_REPLACEMENT_SCHEMA)
+        or root["schema"] not in (_SCHEMA, _RAIL_SCHEMA, _SITE_PROFILE_SCHEMA, _COLLECTION_SCHEMA, _DEVICE_METADATA_SCHEMA, _ORGANIZATION_RETIREMENT_SCHEMA, _UNATTENDED_PLAN_SCHEMA, _DEVICE_ENGINEERING_SCHEMA, _VEHICLE_ASSIGNMENT_SCHEMA,_MESH_UNATTENDED_SCHEMA,_DEVICE_ENGINEERING_REASON_SCHEMA, _DEVICE_REPLACEMENT_SCHEMA, AC_UNATTENDED_SNAPSHOT_SCHEMA)
     ):
         raise ValueError("unrecognized Static snapshot contract")
     site_id = _id(root["site_id"], "site_id")

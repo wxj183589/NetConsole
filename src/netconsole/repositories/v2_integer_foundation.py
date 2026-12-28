@@ -16,13 +16,14 @@ from netconsole.core.test_storage import safe_path
 from netconsole.core.v2_integer_identity import SourceDeviceKey, encode_id, require_id
 from netconsole.core.v2_integer_light_pack import decode_device_light_pack, device_light_pack_digest
 from netconsole.core.v2_static_snapshot_validation import (
-    StaticSnapshotPreflight, preflight_static_snapshot, validate_syslog_snapshot_settings,
+    AC_UNATTENDED_SNAPSHOT_SCHEMA, StaticSnapshotPreflight, preflight_static_snapshot, validate_syslog_snapshot_settings,
 )
 from netconsole.repositories.v2_persistent_device_replacement import (
     DEVICE_REPLACEMENTS_DDL, DEVICE_REPLACEMENT_PROJECTIONS, replacement_schema_present,
 )
 from netconsole.repositories.v2_persistent_unattended_plan import (
     _STATIC_UNATTENDED_PLAN_PROJECTIONS, _STATIC_UNATTENDED_MESH_PROJECTION, _unattended_schema_present, _create_unattended_plan_schema, _read_plan,
+    _STATIC_UNATTENDED_AC_PROJECTION, _ac_plan_schema_present,
 )
 
 _SCHEMA_VERSION = 3
@@ -1215,6 +1216,7 @@ def _require_unused_address_correction(
         ("source_device_bindings", "device_id", device_ids),
         ("unattended_plan_targets", "address_id", address_ids),
         ("unattended_plan_mesh_targets", "address_id", address_ids),
+        ("unattended_plan_ac_targets", "address_id", address_ids),
         ("vehicle_device_address_assignments", "address_id", address_ids),
     ):
         if table != "source_device_bindings" and static.execute(
@@ -1524,6 +1526,9 @@ class IntegerSite:
             if replacement_schema_present(db):
                 schema = 12
                 projections += DEVICE_REPLACEMENT_PROJECTIONS
+            if _ac_plan_schema_present(db):
+                schema = AC_UNATTENDED_SNAPSHOT_SCHEMA
+                projections += _STATIC_UNATTENDED_AC_PROJECTION
             for table_index, (table, columns, integer_ids) in enumerate(sorted(projections)):
                 if table_index:
                     append(b",")
@@ -2399,12 +2404,14 @@ def _build_integer_site(
                 if "organization_retirements" in snapshot.records:
                     _create_org_retirement_schema(connection)
                 if "unattended_plan_options" in snapshot.records:
-                    _create_unattended_plan_schema(connection,include_mesh="unattended_plan_mesh_targets" in snapshot.records)
+                    _create_unattended_plan_schema(connection, include_mesh="unattended_plan_mesh_targets" in snapshot.records,
+                                                   include_ac="unattended_plan_ac_targets" in snapshot.records)
                 projections = (
                     _STATIC_EXPORT_PROJECTIONS + _STATIC_RAIL_PROJECTIONS
                     + _STATIC_SITE_PROJECTIONS + _STATIC_COLLECTION_PROJECTIONS + _STATIC_METADATA_PROJECTIONS + _STATIC_ORG_RETIREMENT_PROJECTIONS
                     + _STATIC_UNATTENDED_PLAN_PROJECTIONS
                     + _STATIC_UNATTENDED_MESH_PROJECTION
+                    + _STATIC_UNATTENDED_AC_PROJECTION
                     + _STATIC_ENGINEERING_PROJECTIONS
                     + _STATIC_ENGINEERING_REASON_PROJECTIONS
                     + _STATIC_VEHICLE_ASSIGNMENT_PROJECTIONS

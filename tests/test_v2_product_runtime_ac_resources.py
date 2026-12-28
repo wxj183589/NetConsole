@@ -32,6 +32,7 @@ from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories import v2_persistent_collection_tasks as collection_tasks
 from netconsole.repositories.v2_persistent_fit_ap_resources import read_fit_ap_resource_current
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
+from test_v2_product_runtime_heartbeat import enrolled  # noqa: F401
 from test_v2_product_runtime_optical import ordinary  # noqa: F401
 
 
@@ -1164,10 +1165,10 @@ def test_ground_ac_resource_cycle_exact_admission_observation_and_stop(ordinary,
         saved = get("/plan")
         initial = {path: path.read_bytes() for path in site.directory.glob("*.sqlite3")}
         refused_save = client.put(ground + "/plan", params=scope, headers=headers, json={
-            "plan": selection, "expected_revision": saved["revision"], "syslog_revision": None,
+            "plan": {key: value for key, value in selection.items() if key != "syslog_revision"},
+            "expected_revision": saved["revision"], "syslog_revision": None,
         })
-        assert refused_save.status_code == 400
-        assert refused_save.json()["detail"] == "saving AC resource targets is not available"
+        assert refused_save.status_code == 409, refused_save.text
         assert get("/plan") == saved
         assert start({key: value for key, value in selection.items() if key != "period_seconds"}).status_code == 400
         assert start(selection).status_code == 403
@@ -1716,3 +1717,158 @@ def test_ac_parent_child_cold_read_rejects_tasks_history_terminal_mismatch(ordin
 
     with pytest.raises(PermissionError, match="Tasks and History evidence differs"):
         coordinator.read_parent_child(admission.task_id, admission.session_id)
+
+
+def test_saved_ground_ac_resumes_only_after_exact_native_close_and_terminals(monkeypatch, tmp_path, enrolled):
+    from test_v2_product_heartbeat_approval import _wait
+    from test_v2_product_native_launch import launch_record, stage
+    from test_v2_product_runtime_heartbeat import runtime_site_fixture
+
+    from netconsole.backend import v2_product_native_launch as native
+    from netconsole.backend import v2_product_runtime_resident_plan as resident
+    from netconsole.backend import v2_product_ssh_credentials as local_ssh
+    from netconsole.storage import v2_host_operator_approval as grants
+
+    runtime, leaf, control, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled, writable_receipt=True)
+    for module in (raw, fixed):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
+    for module in (raw, capture):
+        monkeypatch.setattr(module, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    for module in (resident, local_ssh, grants):
+        monkeypatch.setattr(module, "_protected_profile", protected)
+    for module in (native, resident, local_ssh, admission_module):
+        monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    monkeypatch.setattr(local_ssh, "protect_windows_data", lambda data, entropy: data[::-1])
+    monkeypatch.setattr(local_ssh, "unprotect_windows_data", lambda data, entropy: data[::-1])
+    publish = raw._publish_approved_empty_pair
+    monkeypatch.setattr(raw, "_publish_approved_empty_pair", lambda *a, **kw: publish(
+        *a, **kw, write_and_flush=lambda path, data: path.write_bytes(data),
+    ))
+    pin_event = resident._pin_raw_object
+    def fixture_pin_event(control, path, held, **kwargs):
+        handle, file_id = pin_event(control, path, held, **kwargs)
+        return handle, "d" * 32 if path.name.startswith("unattended-resident-plan-") else file_id
+    create_event = resident._create_file
+    def fixture_create_event(control, path, held, forbidden):
+        handle, _file_id = create_event(control, path, held, forbidden)
+        return handle, "d" * 32
+    monkeypatch.setattr(resident, "_pin_raw_object", fixture_pin_event)
+    monkeypatch.setattr(resident, "_create_file", fixture_create_event)
+
+    address, calls = "192.0.2.81", []
+    @contextmanager
+    def session(slot, *, credential_provider, **kwargs):
+        assert credential_provider(slot).slot == slot
+        calls.append(slot.capture.approved_address)
+        yield SimpleNamespace(host=address, send_command_timing=lambda command, **kwargs: _OUTPUTS[command])
+    monkeypatch.setattr(fixed, "open_native_ac_resource_ssh_session", session)
+    @contextmanager
+    def live_scope(enrollment, **kwargs):
+        view = _ReadOnlySite(leaf, runtime.enrollment.site_id, Event(), domains=("static",))
+        try:
+            yield view
+        finally:
+            view.closed.set()
+    monkeypatch.setattr(product, "open_pinned_live_static_catalog_scope", live_scope)
+    budget = ResourceBudget()
+    def open_catalog(admission):
+        owner = ProductRuntimeAcResourceCoordinator(admission, "AC_FIT_AP_RESOURCES", budget=budget,
+            sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
+        return product.open_v2_persistent_catalog(admission.enrollment, session_token="a" * 32,
+            launch_id=admission.launch_id, live_static_enrollment=admission.live_static_enrollment,
+            runtime_admission=admission, runtime_finite_owners={"AC_FIT_AP_RESOURCES": owner})
+    def scope(launch_id):
+        return {"site_id": str(runtime.enrollment.site_id), "launch_id": launch_id}
+    def origins():
+        with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db:
+            return db.execute("SELECT * FROM ac_resource_resident_origins ORDER BY task_id").fetchall()
+    base = "/api/v2/integer"
+    ground = base + "/unattended"
+    headers = {DESKTOP_SESSION_HEADER: "a" * 32}
+    def cycle(client, launch_id):
+        status = client.get(ground + "/status", params=scope(launch_id), headers=headers)
+        assert status.status_code == 200, status.text
+        return status.json()["cycle"]
+
+    initial_receipt = runtime.static_receipt
+    ticket, _ = stage(control, launch_record(initial_receipt) | {"launch_id": runtime.launch_id})
+    assert native.consume_product_native_launch(runtime._selection, initial_receipt) == runtime.launch_id
+    with open_catalog(runtime) as app, TestClient(app) as client:
+        params = scope(runtime.launch_id)
+        with closing(sqlite3.connect(leaf / "static.sqlite3")) as db:
+            line, = db.execute("SELECT line_org_id FROM site_profile").fetchone()
+        created = client.post(base + "/catalog/devices", params={"site_id": params["site_id"]}, headers=headers, json={
+            "name": "Ground AC", "kind": "ac", "org_id": str(line), "primary_address": "192.0.2.80", "backup_address": address,
+        })
+        assert created.status_code == 200, created.text
+        ac_id = created.json()["device_id"]
+        with closing(sqlite3.connect(leaf / "static.sqlite3")) as db:
+            address_id, = db.execute("SELECT address_id FROM management_addresses WHERE device_id=? AND role='BACKUP'", (ac_id,)).fetchone()
+        target = {"device_id": str(ac_id), "address_id": str(address_id), "role": "BACKUP", "address": address}
+        plan = {"quick_ping_targets": [], "heartbeat_targets": [], "ac_resource_targets": [target],
+                "syslog": False, "period_seconds": 3600}
+        saved = client.put(ground + "/plan", params=params, headers=headers, json={
+            "plan": plan, "expected_revision": None, "syslog_revision": None,
+        })
+        assert saved.status_code == 200, saved.text
+        assert runtime.read_resident_plan_intent() is None and not calls
+        source = client.post(base + "/runtime/local-source", params=params, headers=headers,
+                             json={"device_id": "11", "address_id": "22"})
+        assert source.status_code == 200, source.text
+        local_ssh.ProductSshCredentialStore(runtime).save(ac_id, address_id, local_ssh.SshConfiguration(22, "fixture", "synthetic"))
+        start = client.post(ground + "/start", params=params, headers=headers, json=plan | {"syslog_revision": None})
+        assert start.status_code == 202, start.text
+        _wait(lambda: cycle(client, runtime.launch_id)["state"] in {"WAITING", "FAILED"})
+        assert cycle(client, runtime.launch_id)["rounds_completed"] == 1, cycle(client, runtime.launch_id)
+        active = runtime.read_resident_plan_intent()
+        assert active.action == "ACTIVE" and calls == [address]
+        original, = origins()
+        assert original[2:6] == (runtime.launch_id, active.sequence, active.record_sha256, active.plan_digest)
+        assert original[7:] == (ac_id, address_id, "BACKUP", address)
+        _wait(lambda: app.state.probe_owned_shutdown() == "closed")
+        assert app.state.capture_catalog_successor() == runtime.static_receipt
+
+    def reopen(launch_id):
+        return admission_module.ProductRuntimeAdmission(runtime._selection, runtime.static_receipt, launch_id)
+    def confirm_blocked(launch_id):
+        refused = reopen(launch_id)
+        with open_catalog(refused) as app, TestClient(app) as client:
+            assert cycle(client, launch_id)["rounds_started"] == 0
+            assert refused.read_resident_plan_intent() == active
+            assert calls == [address] and origins() == [original]
+            _wait(lambda: app.state.probe_owned_shutdown() == "closed")
+
+    confirm_blocked("c" * 32)
+    native.persist_product_native_launch_closed(runtime._selection, initial_receipt, runtime.launch_id,
+                                                catalog_successor=runtime.static_receipt, runtime_successor=True)
+    ticket.rename(control / f"product-native-launch-{runtime.launch_id}-retired.json")
+    # A retained close proof cannot cover incomplete or mismatched original History.
+    with closing(sqlite3.connect(leaf / "history.sqlite3")) as db, db:
+        db.execute("UPDATE collection_history_index SET observed_at_ns=observed_at_ns+1 WHERE task_id=?", (original[0],))
+    confirm_blocked("e" * 32)
+    with closing(sqlite3.connect(leaf / "history.sqlite3")) as db, db:
+        db.execute("UPDATE collection_history_index SET observed_at_ns=observed_at_ns-1 WHERE task_id=?", (original[0],))
+
+    second = reopen("f" * 32)
+    with open_catalog(second) as app, TestClient(app) as client:
+        _wait(lambda: cycle(client, second.launch_id)["state"] in {"WAITING", "FAILED"})
+        current = cycle(client, second.launch_id)
+        assert current["rounds_completed"] == 1 and calls == [address, address], current
+        successor = second.read_resident_plan_intent()
+        prior_origin, new_origin = origins()
+        assert prior_origin == original
+        assert new_origin[0] != original[0] and new_origin[1] != original[1] and new_origin[6] != original[6]
+        assert new_origin[2:6] == (second.launch_id, successor.sequence, successor.record_sha256, active.plan_digest)
+        assert new_origin[7:] == original[7:]
+        def stop_cycle():
+            response = client.post(ground + "/cycle/stop", params=scope(second.launch_id), headers=headers,
+                                   json={"generation": current["generation"]})
+            assert response.status_code in (200, 202), response.text
+            return response.status_code == 200
+        _wait(stop_cycle)
+        assert second.read_resident_plan_intent() is None
+
+    third = reopen("9" * 32)
+    with open_catalog(third) as app, TestClient(app) as client:
+        assert cycle(client, third.launch_id)["rounds_started"] == 0
+        assert calls == [address, address] and origins() == [original, new_origin]

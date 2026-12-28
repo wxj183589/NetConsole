@@ -130,3 +130,16 @@ test('schema-12 Static preview preserves the exact replacement count', () => {
   assert.throws(() => validateStaticImportPreview(missing, summary.site_id), /Invalid/)
   assert.throws(() => validateStaticImportPreview({ ...full, device_replacements: summary.devices }, summary.site_id), /Invalid/)
 })
+
+
+test('schema-13 Static preview reports exact AC resource counts and prior extensions', () => {
+  const preview = {...summary, snapshot_schema:13, devices:4, unattended_plan_options:1,
+    unattended_plan_targets:0, unattended_plan_ac_targets:2, device_replacements:1}
+  assert.deepEqual(validateStaticImportPreview(preview, summary.site_id), preview)
+  const {unattended_plan_ac_targets, ...missing} = preview
+  for (const bad of [missing, {...preview, unattended_plan_ac_targets:5},
+    {...preview, unattended_plan_ac_targets:-1}, {...preview, unattended_plan_options:0},
+    {...preview, snapshot_schema:12}]) {
+    assert.throws(() => validateStaticImportPreview(bad, summary.site_id))
+  }
+})
