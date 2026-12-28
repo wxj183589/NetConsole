@@ -229,17 +229,41 @@ describe('V2 integer device management route', () => {
     })
     await flushPromises()
     expect(wrapper.get('[data-testid="catalog-rows"]').text()).toContain('device-first')
-    const next = wrapper.findAll('button').find((button) => button.text() === '下一页')
-    expect(next).toBeDefined()
-    await next!.trigger('click')
-    await flushPromises()
+
     expect(mocks.listIntegerCatalogDevices).toHaveBeenNthCalledWith(2, '1', {
       afterId: '9007199254740992', limit: 100, signal: expect.any(AbortSignal),
     })
     expect(wrapper.get('[data-testid="catalog-rows"]').text()).toContain('device-second')
-    expect(wrapper.get('[data-testid="catalog-rows"]').text()).not.toContain('device-first')
+    expect(wrapper.get('[data-testid="catalog-rows"]').text()).toContain('device-first')
     wrapper.unmount()
   })
+})
+
+it('caps a filtered page and resumes from the last displayed device without skipping rows', async () => {
+  const siteId = '1'
+  const launchId = 'a'.repeat(32)
+  const device = (deviceId: string) => ({ device_id: deviceId, name: 'device-' + deviceId, kind: 'switch', org_id: null, retired: false })
+  mocks.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
+  mocks.listIntegerCatalogDevices
+    .mockResolvedValueOnce({ site_id: siteId, launch_id: launchId, items: Array.from({ length: 99 }, (_, index) => device(String(index + 1))), next_cursor: '99', has_more: true })
+    .mockResolvedValueOnce({ site_id: siteId, launch_id: launchId, items: [device('100'), device('101'), device('102')], next_cursor: null, has_more: false })
+    .mockResolvedValueOnce({ site_id: siteId, launch_id: launchId, items: [device('101'), device('102')], next_cursor: null, has_more: false })
+  const wrapper = mount(V2IntegerDeviceManagementView, {
+    props: { expectedSiteId: siteId, expectedLaunchId: launchId },
+    global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
+  })
+  await flushPromises()
+  const rows = wrapper.get('[data-testid="catalog-rows"]')
+  expect(rows.text().match(/device-/g)).toHaveLength(100)
+  expect(rows.text()).toContain('device-100')
+  expect(rows.text()).not.toContain('device-101')
+  await wrapper.findAll('.catalog-pagination button')[1]!.trigger('click')
+  await flushPromises()
+  expect(mocks.listIntegerCatalogDevices).toHaveBeenNthCalledWith(3, siteId, {
+    afterId: '100', limit: 100, signal: expect.any(AbortSignal),
+  })
+  expect(wrapper.get('[data-testid="catalog-rows"]').text()).toContain('device-101')
+  wrapper.unmount()
 })
 
 it('shows organizations only through the existing persistent view and keeps exact scope IDs', async () => {
@@ -804,12 +828,12 @@ it('shows an unfinished state when start does not return a completed trusted tas
   wrapper.unmount()
 })
 
-const exactDevice = { device_id: '9007199254740994', name: 'Synthetic FIT-AP', kind: 'fit_ap', org_id: null, retired: false }
+const exactDevice = { device_id: '9007199254740994', name: 'Synthetic switch', kind: 'switch', org_id: null, retired: false }
 const relatedPage = <T,>(items: T[]) => ({ items, has_more: false, next_cursor: null })
 const scopeA = { site_id: '9007199254740993', launch_id: 'a'.repeat(32) }
 const scopeB = { site_id: '9007199254740995', launch_id: 'b'.repeat(32) }
 const exactDetail = {
-  ...scopeA, device: exactDevice, controller_id: '9007199254740996',
+  ...scopeA, device: exactDevice, controller_id: null,
   addresses: relatedPage([{ address_id: 1, role: 'PRIMARY', address: '192.0.2.1' }]),
   ports: relatedPage([{ port_id: '9007199254740997', name: 'Synthetic port' }]),
 }
@@ -877,7 +901,7 @@ it('opens the exact row, shows only available addresses, and paginates ports ind
   const panel = wrapper.get('section[aria-label="设备详情（只读）"]')
   expect(panel.text()).toContain('主用（PRIMARY）：192.0.2.1')
   expect(panel.text()).not.toContain('BACKUP')
-  expect(panel.text()).toContain('关联 AC ID：9007199254740996')
+  expect(panel.text()).not.toContain('9007199254740996')
   expect(panel.text()).toContain('Synthetic port')
   expect(mocks.getIntegerCatalogDevice).toHaveBeenNthCalledWith(1, scopeA.site_id, exactDevice.device_id, { signal: expect.any(AbortSignal) })
   await panel.findAll('button').find(button => button.text() === '端口下一页')!.trigger('click')
@@ -888,28 +912,43 @@ it('opens the exact row, shows only available addresses, and paginates ports ind
   wrapper.unmount()
 })
 
-it('mounts the optical panel only for active FIT-AP Product detail', async () => {
-  mocks.getIntegerCatalogDevice.mockResolvedValue(exactDetail)
-  const wrapper = mountPersistent()
-  await wrapper.setProps({ productSurface: true })
+it('continues keyset paging past FIT-AP-only pages and hides FIT-AP creation from the top-level catalog', async () => {
+  const fitApPage = { ...exactDevice, device_id: '99', name: 'AC child AP', kind: 'fit_ap' }
+  const nextRows = [exactDevice, { ...exactDevice, device_id: '101', name: 'Synthetic AC', kind: 'ac' }]
+  mocks.listIntegerCatalogDevices
+    .mockResolvedValueOnce({ ...scopeA, items: Array.from({ length: 100 }, (_, index) => ({
+      ...fitApPage, device_id: String(index + 1), name: 'AC child AP ' + String(index + 1),
+    })), next_cursor: '100', has_more: true })
+    .mockResolvedValueOnce({ ...scopeA, items: nextRows, next_cursor: null, has_more: false })
+  const wrapper = mount(V2IntegerDeviceManagementView, {
+    props: { expectedSiteId: scopeA.site_id, expectedLaunchId: scopeA.launch_id, persistentReadOnly: false },
+    global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
+  })
   await flushPromises()
-  await wrapper.get('button.detail-link').trigger('click')
-  await flushPromises()
-  const optical = wrapper.get('section[aria-label="FIT-AP 当前光衰"]')
-  expect(optical.text()).toContain('192.0.2.1')
-  await wrapper.setProps({ productSurface: false })
-  expect(wrapper.find('section[aria-label="FIT-AP 当前光衰"]').exists()).toBe(false)
+  expect(wrapper.get('[data-testid="catalog-rows"]').text()).toContain('Synthetic switch')
+  expect(wrapper.get('[data-testid="catalog-rows"]').text()).toContain('Synthetic AC')
+  expect(wrapper.get('[data-testid="catalog-rows"]').text()).not.toContain('AC child AP')
+  expect(mocks.listIntegerCatalogDevices).toHaveBeenNthCalledWith(1, scopeA.site_id, expect.objectContaining({ limit: 100 }))
+  expect(mocks.listIntegerCatalogDevices).toHaveBeenNthCalledWith(2, scopeA.site_id, expect.objectContaining({ limit: 100, afterId: '100' }))
+  await wrapper.get('button.device-create').trigger('click')
+  const editor = wrapper.get('section[aria-label]')
+  expect(editor.find('option[value="fit_ap"]').exists()).toBe(false)
   wrapper.unmount()
 })
 
-it('keeps the mature FIT-AP panel visible when catalog writes are approved', async () => {
-  mocks.getIntegerCatalogDevice.mockResolvedValue(exactDetail)
-  const wrapper = mountPersistent(false)
-  await wrapper.setProps({ productSurface: true })
+it('does not expose an FIT-AP detail entry or duplicate optical panel from the top-level catalog', async () => {
+  mocks.listIntegerCatalogOrganizations.mockResolvedValue({ ...scopeA, items: [], next_cursor: null, has_more: false })
+  mocks.listIntegerCatalogDevices.mockResolvedValue({ ...scopeA, items: [
+    { ...exactDevice, name: 'AC child AP', kind: 'fit_ap' },
+  ], next_cursor: null, has_more: false })
+  const wrapper = mount(V2IntegerDeviceManagementView, {
+    props: { expectedSiteId: scopeA.site_id, expectedLaunchId: scopeA.launch_id },
+    global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
+  })
   await flushPromises()
-  await wrapper.get('button.detail-link').trigger('click')
-  await flushPromises()
-  expect(wrapper.get('section[aria-label="FIT-AP 当前光衰"]')).toBeTruthy()
+  expect(wrapper.get('.table-host').text()).not.toContain('AC child AP')
+  expect(wrapper.find('button.detail-link').exists()).toBe(false)
+  expect(wrapper.find('section[aria-label="FIT-AP 当前光衰"]').exists()).toBe(false)
   wrapper.unmount()
 })
 
