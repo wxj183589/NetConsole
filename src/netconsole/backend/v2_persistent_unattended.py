@@ -164,12 +164,11 @@ class UnattendedCycleOwner:
     @property
     def reserved(self) -> bool:
         with self._lock:
-            return self._local_pending or self._thread is not None and self._thread.is_alive()
+            return self._local_stop is not None or self._thread is not None and self._thread.is_alive()
 
     def request_local_stop(self,generation):
         with self._lock:
-            if (self._stop.is_set() or self._local_stop is None or self._generation!=generation
-                    or not (self._local_pending or self._thread is not None and self._thread.is_alive())):
+            if self._stop.is_set() or self._local_stop is None or self._generation != generation:
                 raise ValueError("finite plan no longer selected")
             self._local_pending=True
             self._local_stop.set()
@@ -180,11 +179,16 @@ class UnattendedCycleOwner:
 
     def confirm_local_stop(self):
         with self._lock:
-            if self._local_pending and not (self._thread is not None and self._thread.is_alive()):
-                self._local_pending=False
+            if self._thread is not None and self._thread.is_alive():
+                return False
+            if self._local_pending:
+                self._local_pending = False
+                self._local_stop = None
                 if self._fault=="SYSLOG_ARCHIVE_UNCONFIRMED":self._fault=None
                 self._state="STOPPED"
                 return True
+            if self._stop.is_set():
+                self._local_stop = None
             return False
 
     @property
@@ -199,15 +203,16 @@ class UnattendedCycleOwner:
             return {"active": active, "state": state, "period_seconds": self._period,
                     "rounds_started": self._started, "rounds_completed": self._completed,
                     "last_results": [dict(result) for result in self._last], "fault": self._fault,
-                    "generation": self._generation, "local_stop_available": self._local_stop is not None and (active or self._local_pending) and not self._stop.is_set(),
+                    "generation": self._generation, "local_stop_available": self._local_stop is not None and not self._stop.is_set(),
                     "local_stop_pending": self._local_pending}
 
     def start(self, period: int, execute_round: Callable[[], tuple[list[dict], str | None]], *,
-              local_stop: Event | None = None, check_renewal: Callable[[], str | None] | None = None) -> None:
+              local_stop: Event | None = None, check_renewal: Callable[[], str | None] | None = None,
+              allow_resume_after_resource_hold: bool = False) -> None:
         if type(period) is not int or not 1 <= period <= 3600 or not callable(execute_round):
             raise ValueError("invalid continuation bounds")
         with self._lock:
-            if self._stop.is_set() or self._local_pending or self._thread is not None and self._thread.is_alive():
+            if self._stop.is_set() or self._local_stop is not None or self._thread is not None and self._thread.is_alive():
                 raise RuntimeError("unattended continuation already active or stopping")
             self._generation += 1
             self._local_stop = local_stop
@@ -217,15 +222,17 @@ class UnattendedCycleOwner:
             self._fault = None
             self._state = "RUNNING"
             try:
-                thread = self._thread = Thread(target=self._run, args=(execute_round,local_stop,check_renewal), daemon=True,
-                                               name="native-unattended-continuation")
+                thread = self._thread = Thread(
+                    target=self._run, args=(execute_round, local_stop, check_renewal, allow_resume_after_resource_hold),
+                    daemon=True, name="native-unattended-continuation",
+                )
                 thread.start()
             except BaseException:
                 self._thread = None
                 self._state, self._fault = "FAILED", "WORKER_START_FAILED"
                 raise
 
-    def _run(self, execute_round,local_stop,check_renewal):
+    def _run(self, execute_round, local_stop, check_renewal, allow_resume_after_resource_hold):
         def stopping():
             return self._stop.is_set() or local_stop is not None and local_stop.is_set()
         try:
@@ -243,6 +250,10 @@ class UnattendedCycleOwner:
                         return
                     if fault is not None:
                         self._state, self._fault = "FAILED", fault
+                        # A pause before admission can release an eligible
+                        # plan for reselection under the normal preflight.
+                        if fault == "RESOURCE_HOLD" and allow_resume_after_resource_hold:
+                            self._local_stop = None
                         return
                     self._completed += 1
                     self._state = "WAITING"

@@ -49,3 +49,53 @@ def test_stop_before_round_admission_does_not_start_round(stop_plan: bool) -> No
     assert not executed.is_set()
     assert stopped["state"] == "STOPPED"
     assert stopped["rounds_started"] == stopped["rounds_completed"] == 0
+
+
+@pytest.mark.parametrize("failure", ["round", "renewal", "startup"])
+def test_failed_cycle_keeps_exact_local_stop_until_confirmed(monkeypatch, failure):
+    owner = UnattendedCycleOwner(Event())
+    plan_stop = Event()
+    fault = {
+        "round": "HEARTBEAT_WINDOW_FAILED",
+        "renewal": "SYSLOG_RUNTIME_UNCONFIRMED",
+        "startup": "WORKER_START_FAILED",
+    }[failure]
+
+    def execute_round():
+        return [], fault if failure == "round" else None
+
+    def check_renewal():
+        return fault if failure == "renewal" else None
+
+    if failure == "startup":
+        def fail_start(_thread):
+            raise RuntimeError("worker unavailable")
+
+        with monkeypatch.context() as startup:
+            startup.setattr("netconsole.backend.v2_persistent_unattended.Thread.start", fail_start)
+            with pytest.raises(RuntimeError, match="worker unavailable"):
+                owner.start(1, execute_round, local_stop=plan_stop, check_renewal=check_renewal)
+    else:
+        owner.start(1, execute_round, local_stop=plan_stop, check_renewal=check_renewal)
+        owner._thread.join(timeout=5)
+
+    failed = owner.snapshot()
+    generation = failed["generation"]
+    assert failed["state"] == "FAILED" and failed["fault"] == fault
+    assert not failed["active"] and failed["local_stop_available"]
+    assert owner.reserved and not owner.confirm_local_stop()
+    with pytest.raises(ValueError, match="finite plan no longer selected"):
+        owner.request_local_stop(generation + 1)
+    with pytest.raises(RuntimeError, match="already active or stopping"):
+        owner.start(1, execute_round)
+    assert not plan_stop.is_set()
+
+    owner.request_local_stop(generation)
+    assert plan_stop.is_set()
+    assert owner.reserved and owner.snapshot()["state"] == "STOPPING"
+    assert owner.confirm_local_stop()
+    stopped = owner.snapshot()
+    assert stopped["state"] == "STOPPED" and stopped["fault"] == fault
+    assert not stopped["local_stop_available"] and not owner.reserved
+    with pytest.raises(ValueError, match="finite plan no longer selected"):
+        owner.request_local_stop(generation)

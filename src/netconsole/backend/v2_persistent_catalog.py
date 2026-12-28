@@ -3295,10 +3295,12 @@ def open_v2_persistent_catalog(
             with quick_ping_scope_lock:
                 aggregate_pending = result is None and aggregate_start_lock.locked()
                 cycle_status = unattended_cycles.snapshot()
+                cycle_reserved = (cycle_status["active"] or cycle_status["local_stop_pending"]
+                                  or cycle_status["local_stop_available"])
                 cycle_status["syslog_ownership"] = ("OWNED" if cycle_syslog_scope is not None else
                     "RETAINED_INDEPENDENT" if cycle_syslog_external else "NONE")
                 reserved_owners = []
-                if aggregate_pending or cycle_status["active"] or cycle_status["local_stop_pending"]:
+                if aggregate_pending or cycle_reserved:
                     if aggregate_quick_ping_selected:
                         reserved_owners.append("quick_ping")
                     if aggregate_heartbeat_selected:
@@ -3308,14 +3310,14 @@ def open_v2_persistent_catalog(
                 "state": state, "terminal_for_launch": stopping,
                 "aggregate_request_pending": aggregate_pending,
                 "aggregate_start_available": (runtime_admission is not None and state == "OPEN"
-                    and not aggregate_pending and not cycle_status["active"] and not cycle_status["local_stop_pending"]
+                    and not aggregate_pending and not cycle_reserved
                     and not runtime_heartbeat_batch.busy and runtime_admission.local_source_state() == "READY"),
                 **({"cycle": cycle_status, "heartbeat_batch": hb_batch_state,"mr_mesh_cycle":mr_mesh_cycle,
                     "live_targets": live_scope_targets, "aggregate_reserved_owners": reserved_owners}
                    if runtime_admission is not None else {}),
                 **({"ground_syslog_run": ground_listener} if ground_listener is not None
                     and (state == "OPEN" or (state == "DRAINED" and ground_listener["state"] == "ARCHIVED"))
-                    and not aggregate_pending and not cycle_status["active"] and not cycle_status["local_stop_pending"] else {}),
+                    and not aggregate_pending and not cycle_reserved else {}),
                 **({"ground_syslog_terminal_recovery": recovery_receipt} if recovery_receipt is not None else {}),
                 "availability": (
                     "EMPTY" if configured_count == 0 else
@@ -4097,7 +4099,8 @@ def open_v2_persistent_catalog(
 
                     try:
                         unattended_cycles.start(period, execute_admitted_round, local_stop=plan_stop,
-                                                check_renewal=syslog_runtime_fault if syslog_revision is not None else None)
+                                                check_renewal=syslog_runtime_fault if syslog_revision is not None else None,
+                                                allow_resume_after_resource_hold=not mesh_targets and resident_intent is None)
                         results.extend({"owner":name,"status":"QUEUED"} for name in names)
                     except (RuntimeError, ValueError, OSError):
                         results.extend({"owner":name,"status":"UNCONFIRMED"} for name in names)
@@ -4335,6 +4338,8 @@ def open_v2_persistent_catalog(
                 with quick_ping_scope_lock:
                     if aggregate_start_lock.locked():
                         raise HTTPException(409,"finite plan start pending",headers=_NO_STORE)
+                    if resident_cycle_drain_confirmed and unattended_cycles.snapshot()["generation"] != generation:
+                        raise HTTPException(409, "resident unattended cycle generation changed", headers=_NO_STORE)
                     if not resident_cycle_drain_confirmed:
                         try:unattended_cycles.request_local_stop(generation)
                         except ValueError:
@@ -4378,7 +4383,7 @@ def open_v2_persistent_catalog(
                 with quick_ping_scope_lock:
                     if not resident_cycle_drain_confirmed:
                         if not unattended_cycles.confirm_local_stop():return False
-                        resident_cycle_drain_confirmed = True
+                        resident_cycle_drain_confirmed = resident_stop is not None
                     cycle_syslog_scope=None
                     cycle_syslog_external=False
                     aggregate_mesh_selected=False

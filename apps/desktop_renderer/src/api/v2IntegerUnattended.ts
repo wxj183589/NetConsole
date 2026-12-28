@@ -125,6 +125,8 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
   if (result.live_targets !== undefined && (!Array.isArray(result.live_targets) || result.live_targets.length>128
     || result.live_targets.some(item=>!validLiveTarget(item))
     || new Set(result.live_targets.map(liveTargetKey)).size!==result.live_targets.length)) throw new Error('实时采集选择范围未确认')
+  const cycle = result.cycle
+  const cycleReserved = cycle?.active || cycle?.local_stop_pending || cycle?.local_stop_available
   const reserved = result.aggregate_reserved_owners
   if (result.mr_mesh_cycle !== undefined && result.mr_mesh_cycle !== null && !validMrMeshCycle(result.mr_mesh_cycle))
     throw new Error('MR Mesh cycle status is invalid')
@@ -132,13 +134,13 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
     || reserved.some(owner=>owner!=='quick_ping' && owner!=='heartbeat' && owner!=='mr_mesh_link')
     || new Set(reserved).size!==reserved.length
     || reserved.some(owner=>!result.owners[owner].configured)
-    || ((result.cycle?.active || result.cycle?.local_stop_pending || result.mr_mesh_cycle?.active) && reserved.length===0)
-    || (reserved.length>0 && !result.aggregate_request_pending && !result.cycle?.active && !result.cycle?.local_stop_pending && !result.mr_mesh_cycle?.active))) throw new Error('无人值守预约所有者范围未确认')
+    || ((cycleReserved || result.mr_mesh_cycle?.active) && reserved.length===0)
+    || (reserved.length>0 && !result.aggregate_request_pending && !cycleReserved && !result.mr_mesh_cycle?.active))) throw new Error('无人值守预约所有者范围未确认')
   const groundSyslog=result.ground_syslog_run
   if(groundSyslog!==undefined && (!groundSyslog || !integerQuickPingIdText(groundSyslog.run_id) || !integerQuickPingIdText(groundSyslog.session_id)
     || !['STOP_AVAILABLE','UNCONFIRMED','ARCHIVED'].includes(groundSyslog.state)
     || (result.state !== 'OPEN' && !(result.state === 'DRAINED' && groundSyslog.state === 'ARCHIVED'))
-    || result.aggregate_request_pending || result.cycle?.active || result.cycle?.local_stop_pending || !result.owners.syslog.configured))
+    || result.aggregate_request_pending || cycleReserved || !result.owners.syslog.configured))
     throw new Error('本计划 Syslog 运行身份未确认')
   const recovery = result.ground_syslog_terminal_recovery
   if (recovery !== undefined && (!recovery || !integerQuickPingIdText(recovery.run_id) || !integerQuickPingIdText(recovery.session_id)
@@ -175,7 +177,6 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
       || (hbBatch.complete_windows && (!hbBatch.items.length || hbBatch.items.some(item=>!['COMPLETED','PARTIAL'].includes(item.state))))
       || (result.state==='DRAINED' && hbBatch.active)) throw new Error('Heartbeat 多地址状态未确认')
   }
-  const cycle = result.cycle
   if (cycle !== undefined && (!cycle || typeof cycle.active !== 'boolean'
     || !['IDLE','RUNNING','WAITING','STOPPING','STOPPED','FAILED'].includes(cycle.state)
     || !(cycle.period_seconds === null || Number.isInteger(cycle.period_seconds) && cycle.period_seconds >= 1 && cycle.period_seconds <= 3600)
@@ -190,8 +191,10 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
     || (cycle.local_stop_available !== undefined && typeof cycle.local_stop_available !== 'boolean')
     || (cycle.local_stop_pending !== undefined && typeof cycle.local_stop_pending !== 'boolean')
     || (cycle.syslog_ownership !== undefined && !['NONE','OWNED','RETAINED_INDEPENDENT'].includes(cycle.syslog_ownership))
-    || (cycle.local_stop_available && (!(cycle.generation && cycle.generation>0) || !cycle.active&&!cycle.local_stop_pending || result.terminal_for_launch))
-    || (cycle.local_stop_pending && (cycle.state!=='STOPPING'||result.aggregate_start_available))
+    || (cycle.local_stop_available && (!(cycle.generation && cycle.generation > 0)
+      || (!cycle.active && !cycle.local_stop_pending && cycle.state !== 'FAILED') || result.terminal_for_launch))
+    || (cycle.local_stop_pending && cycle.state !== 'STOPPING')
+    || (cycleReserved && result.aggregate_start_available)
     || (result.state === 'DRAINED' && (cycle.active||cycle.local_stop_pending)))) throw new Error('无人值守续轮状态未确认')
   return result
 }
