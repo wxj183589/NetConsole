@@ -24,12 +24,13 @@ from netconsole.core.v2_integer_identity import require_id
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
 from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainCoordinator, run_native_finite_ssh_collection
 from netconsole.repositories import v2_persistent_collection_tasks as collection_tasks
+from netconsole.repositories.v2_config_read_runtime_origins import admit_runtime_config_read
 from netconsole.repositories.v2_config_snapshot_schema import require_config_snapshot_schema
 from netconsole.repositories.v2_integer_foundation import (
     _CONFIG_SNAPSHOT_FACTS_DDL, _DEVICE_SOFTWARE_VERSION_FACTS_DDL, _verify_exact_table,
 )
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task, transition_collection_task,
+    CollectionAdmission, finish_collection_task, read_collection_task, transition_collection_task,
     confirm_collection_drain, read_collection_history_task, validate_collection_history_tasks_binding,
 )
 from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
@@ -98,6 +99,18 @@ def _capture_receipt(binding, payload, stamp):
 
 def _scope(target, launch):
     return {**{field: str(value) if type(value) is int else value for field,value in asdict(target).items()}, "launch_id": launch}
+
+
+def config_read_runtime_scope_digest(runtime, operation, target, device_kind):
+    pins = runtime.pins
+    enrollment = pins.reservation.enrollment
+    control = runtime._selection.location
+    scope = (
+        operation, asdict(target), device_kind, control.volume_id, control.file_id,
+        enrollment.approved_root_volume_id, enrollment.approved_root_file_id, pins.reservation.guard_file_id,
+        pins.static_file_id, pins.dynamic_file_id, pins.tasks_file_id, pins.history_file_id, pins.raw_layer_id,
+    )
+    return sha256(json.dumps(scope, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
 
 
 def capture_device_diagnostic(target, *, device_kind, session, budget, sample, stop, persist_raw):
@@ -685,8 +698,10 @@ class ProductRuntimeConfigSnapshotCoordinator(RuntimeFiniteSshDrainCoordinator, 
                 require_config_snapshot_schema(site)
             target=IntegerConfigSnapshotTarget(site.site_id,current.source_id,current.generation_id,current.local_device_id,
                 current.device_id,current.address_id,current.role,current.address)
-            admission=admit_collection_task(site,operation=self.operation,session_id=None,source_id=target.source_id,
-                generation_id=target.generation_id,device_id=target.device_id,address_id=target.address_id,role=target.role)
+            admission = admit_runtime_config_read(
+                site, operation=self.operation, target=target, launch_id=runtime.launch_id,
+                scope_sha256=config_read_runtime_scope_digest(runtime, self.operation, target, current.kind),
+            )
             try:
                 operation_directory = "device_diagnostic" if diagnostic else "config_snapshot"
                 ids=provision_finite_raw(root,site,held,operation_directory=operation_directory,session_id=admission.session_id)

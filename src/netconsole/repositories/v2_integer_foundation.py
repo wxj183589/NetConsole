@@ -456,6 +456,12 @@ _COLLECTION_SESSIONS_DDL = """CREATE TABLE sessions (
     generation_id INTEGER CHECK(generation_id IS NULL OR generation_id > 0),
     CHECK((source_id IS NULL AND generation_id IS NULL) OR (source_id IS NOT NULL AND generation_id IS NOT NULL))
 ) STRICT"""
+_CONFIG_READ_RUNTIME_ORIGINS_DDL = """CREATE TABLE config_read_runtime_origins (
+    task_id INTEGER PRIMARY KEY REFERENCES tasks(task_id),
+    session_id INTEGER NOT NULL UNIQUE REFERENCES sessions(session_id),
+    launch_id TEXT NOT NULL CHECK(length(launch_id) = 32 AND launch_id NOT GLOB '*[^0-9a-f]*'),
+    proof_sha256 TEXT NOT NULL CHECK(length(proof_sha256) = 64 AND proof_sha256 NOT GLOB '*[^0-9a-f]*')
+) STRICT"""
 
 _MR_ONLINE_SESSION_TABLES = {
     "mr_online_sessions": """CREATE TABLE mr_online_sessions (
@@ -1170,6 +1176,7 @@ _ADDRESS_CORRECTION_TABLES = {
         "mr_online_sessions": "SELECT 1 FROM mr_online_sessions LIMIT 1",
         "mr_online_session_rounds": "SELECT 1 FROM mr_online_session_rounds LIMIT 1",
         "ac_mesh_runtime_origins": "SELECT 1 FROM ac_mesh_runtime_origins LIMIT 1",
+        "config_read_runtime_origins": "SELECT 1 FROM config_read_runtime_origins LIMIT 1",
         "sqlite_sequence": "SELECT 1 FROM sqlite_sequence LIMIT 1",
     },
     "history": {
@@ -1260,6 +1267,13 @@ def _hold_no_collection_evidence(site, held: ExitStack) -> None:
                 _verify_exact_table(
                     db, "quick_ping_completion_evidence", _QUICK_PING_COMPLETION_EVIDENCE_DDL,
                     "Quick Ping completion evidence",
+                )
+            except ValueError as exc:
+                raise ValueError(_ADDRESS_CORRECTION_BLOCKED) from exc
+        if store == "tasks" and "config_read_runtime_origins" in tables:
+            try:
+                _verify_exact_table(
+                    db, "config_read_runtime_origins", _CONFIG_READ_RUNTIME_ORIGINS_DDL, "configuration read origin",
                 )
             except ValueError as exc:
                 raise ValueError(_ADDRESS_CORRECTION_BLOCKED) from exc
