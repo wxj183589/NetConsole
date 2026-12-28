@@ -108,8 +108,12 @@ export interface V2MeshBatchTarget {
   readonly role: 'PRIMARY' | 'BACKUP'
   readonly address: string
 }
-export type V2MeshCycleRequest = {readonly operation:V2MeshBatchOperation;readonly periodSeconds:number}&
+export type V2MrChannelBusyCycleTarget = V2MeshBatchTarget & { readonly radio: 1 | 2 | 3 }
+export type V2MeshCycleRequest = {readonly periodSeconds:number} & (
+  {readonly operation:V2MeshBatchOperation} &
   ({readonly target:V2MeshBatchTarget;readonly targets?:never}|{readonly targets:readonly V2MeshBatchTarget[];readonly target?:never})
+  | {readonly operation:'mr-channel-busy';readonly target:V2MrChannelBusyCycleTarget;readonly targets?:never}
+)
 export type V2MeshCycleResult = {status:'accepted';cycleId:string}|{status:'failed'|'cancelled'|'unconfirmed'}
 export interface V2MeshBatchRequest {
   readonly operation: V2MeshBatchOperation

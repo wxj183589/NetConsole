@@ -330,7 +330,8 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
     def reserve_cycles(self,entries):
         entries=tuple(entries)
         devices={require_id(device) for _,device in entries}
-        if not 1<=len(entries)<=2 or len(devices)!=len(entries) or len({token for token,_ in entries})!=len(entries):
+        limit = 1 if self.operation == "MR_CHANNEL_BUSY" else 2
+        if not 1<=len(entries)<=limit or len(devices)!=len(entries) or len({token for token,_ in entries})!=len(entries):
             raise ValueError("distinct bounded Mesh-Link cycle devices required")
         with self._lock:
             if self.operation not in {"AC_MESH_LINK","MR_MESH_LINK","MR_CHANNEL_BUSY"} or self._stopping or self._cycle_reservations:
@@ -359,16 +360,14 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
             elif radio is not None:
                 raise ValueError("radio selector is reserved for MR Channel Busy")
             reserved=set(self._cycle_reservations.values())
-            if device_id in reserved:
+            if device_id in reserved or (reserved and self.operation == "MR_CHANNEL_BUSY"):
                 raise PermissionError("runtime Mesh-Link cycle owns this device")
             if reserved:
                 live={self._prepared[key].device_id for key in self._unresolved_preparations if self._is_live(self._prepared[key])}
                 if len(reserved|live|{device_id})>2:
                     raise RuntimeError("runtime Mesh-Link unrelated preparation budget occupied")
             if self.operation == "MR_CHANNEL_BUSY":
-                scope=ProductRuntimeFiniteCoordinator.prepare(self,device_id,address_id,request_id,radio=radio)
-                self._unresolved_preparations.add(request_id)
-                return scope
+                return ProductRuntimeFiniteCoordinator.prepare(self,device_id,address_id,request_id,radio=radio)
             return super().prepare(device_id,address_id,request_id)
 
     def prepare_cycle(self,token,device_id,address_id,request_id,*,radio=None):
@@ -376,12 +375,13 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
             if self._cycle_reservations.get(token)!=device_id:
                 raise PermissionError("runtime Mesh-Link cycle device ownership differs")
             if self.operation=="MR_CHANNEL_BUSY":
-                scope=ProductRuntimeFiniteCoordinator.prepare(self,device_id,address_id,request_id,radio=radio)
-                self._unresolved_preparations.add(request_id)
-                owner=self._get(request_id,device_id,address_id).owner
-                self.require_channel_busy_radio(device_id,address_id,request_id,radio)
-                return scope,owner
-            scope=super().prepare(device_id,address_id,request_id)
+                if type(radio) is not int or radio not in (1, 2, 3):
+                    raise ValueError("MR Channel Busy cycle requires an exact radio selector")
+                scope = ProductRuntimeFiniteCoordinator.prepare(self, device_id, address_id, request_id, radio=radio)
+            else:
+                if radio is not None:
+                    raise ValueError("radio selector is reserved for MR Channel Busy cycles")
+                scope = super().prepare(device_id,address_id,request_id)
             return scope,self._get(request_id,device_id,address_id).owner
 
     def require_channel_busy_radio(self, device_id, address_id, dispatch_id, radio):
@@ -408,12 +408,12 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
         return state
 
     def _check_preparation(self, device_id):
-        if self.operation == "MR_MESH_SWITCH_HISTORY":
+        if self.operation in {"MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"}:
             return ProductRuntimeFiniteCoordinator._check_preparation(self,device_id)
         return super()._check_preparation(device_id)
 
     def _retain_prepared(self):
-        if self.operation == "MR_MESH_SWITCH_HISTORY":
+        if self.operation in {"MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"}:
             return ProductRuntimeFiniteCoordinator._retain_prepared(self)
         return super()._retain_prepared()
 

@@ -1174,7 +1174,7 @@ input.on('line',line=>{
     if(url.pathname==='/api/v2/integer/collection-history/'+base.task_id+'/raw'){res.setHeader('x-netconsole-raw-receipt-sha256','${digest}');res.setHeader('x-netconsole-raw-payload-sha256',createHash('sha256').update('synthetic Raw').digest('hex'));return res.end('synthetic Raw')}
     res.writeHead(404).end()
    })
-   server.listen(0,'127.0.0.1',()=>emit({event:'listening',port:server.address().port,site_id:'8',site_choices:['8'],requested_launch_id:initial.launch_id,launch_id:initial.launch_id,export_directory:process.cwd(),selected_static_export:true,selected_static_upgrade:true,machine_runtime_heartbeat_return:true,machine_runtime_quick_ping_return:true,machine_runtime_syslog_return:true,machine_runtime_mr_mesh_return:true,machine_runtime_ac_mesh_return:true,machine_runtime_lldp_return:true,machine_runtime_optical_return:true,machine_runtime_base_return:true,local_ssh_configuration:true,runtime_terminal_enabled:true,runtime_mesh_cycle:true,runtime_collection_operations:['ac-mesh-link','mr-mesh-link','mr-mesh-switch-history','ac-fit-ap-resources','switch-lldp','switch-port-inventory','fit-ap','config-snapshot']}))
+   server.listen(0,'127.0.0.1',()=>emit({event:'listening',port:server.address().port,site_id:'8',site_choices:['8'],requested_launch_id:initial.launch_id,launch_id:initial.launch_id,export_directory:process.cwd(),selected_static_export:true,selected_static_upgrade:true,machine_runtime_heartbeat_return:true,machine_runtime_quick_ping_return:true,machine_runtime_syslog_return:true,machine_runtime_mr_mesh_return:true,machine_runtime_ac_mesh_return:true,machine_runtime_lldp_return:true,machine_runtime_optical_return:true,machine_runtime_base_return:true,local_ssh_configuration:true,runtime_terminal_enabled:true,runtime_mesh_cycle:true,runtime_collection_operations:['ac-mesh-link','mr-mesh-link','mr-channel-busy','mr-mesh-switch-history','ac-fit-ap-resources','switch-lldp','switch-port-inventory','fit-ap','config-snapshot']}))
  }else if(msg.command==='export-selected-static'){
    emit({event:'static-selected-export',request_id:msg.request_id,status:'unconfirmed'})
  }else if(msg.command==='export-selected-static-upgrade'){
@@ -1210,9 +1210,10 @@ input.on('line',line=>{
  }else if(msg.command==='start-mesh-cycle'){
    const targetList=msg.targets??[msg.target]
    const valid=['command,launch_id,operation,period_seconds,request_id,site_id,target','command,launch_id,operation,period_seconds,request_id,site_id,targets'].includes(Object.keys(msg).sort().join(','))
-     && ['mr-mesh-link','ac-mesh-link'].includes(msg.operation) && msg.period_seconds===30
+    && ['mr-mesh-link','ac-mesh-link','mr-channel-busy'].includes(msg.operation) && msg.period_seconds===30
      && msg.site_id==='8'&&msg.launch_id===initial.launch_id&&targetList[0].role==='BACKUP'&&targetList[0].address_id==='7'
-     && targetList.every(target=>Object.keys(target).sort().join(',')==='address,address_id,device_id,role')
+    && targetList.every(target=>Object.keys(target).sort().join(',')===(msg.operation==='mr-channel-busy'?'address,address_id,device_id,radio,role':'address,address_id,device_id,role'))
+    && (msg.operation!=='mr-channel-busy'||targetList.length===1&&[1,2,3].includes(targetList[0].radio))
      && (targetList.length===1||targetList.length===2&&targetList[1].device_id==='10'&&targetList[1].address_id==='8'&&targetList[1].role==='PRIMARY')
    emit({event:'mesh-cycle-start',request_id:msg.request_id,status:valid?'accepted':'failed'})
  }else if(msg.command==='start-config-batch'){
@@ -1317,6 +1318,9 @@ input.on('line',line=>{
     assert.equal(configBatch.status,'accepted');assert.match(configBatch.batchId,/^[0-9a-f]{32}$/)
     const meshCycle=await owned.startMeshCycle({operation:'mr-mesh-link',periodSeconds:30,target:{device_id:'9',address_id:'7',role:'BACKUP',address:'192.0.2.2'}})
     assert.equal(meshCycle.status,'accepted');assert.match(meshCycle.cycleId,/^[0-9a-f]{32}$/)
+    const channelBusyCycle=await owned.startMeshCycle({operation:'mr-channel-busy',periodSeconds:30,target:{device_id:'9',address_id:'7',role:'BACKUP',address:'192.0.2.2',radio:2}})
+    assert.equal(channelBusyCycle.status,'accepted');assert.match(channelBusyCycle.cycleId,/^[0-9a-f]{32}$/)
+    assert.equal(await owned.startMeshCycle({operation:'mr-channel-busy',periodSeconds:30,target:{device_id:'9',address_id:'7',role:'BACKUP',address:'192.0.2.2',radio:4}}),'failed')
     assert.equal(await owned.startMeshCycle({operation:'mr-mesh-link',periodSeconds:10,target:{device_id:'9',address_id:'7',role:'BACKUP',address:'192.0.2.2'}}),'failed')
     const meshCycleGroup=await owned.startMeshCycle({operation:'mr-mesh-link',periodSeconds:30,targets:[{device_id:'9',address_id:'7',role:'BACKUP',address:'192.0.2.2'},{device_id:'10',address_id:'8',role:'PRIMARY',address:'192.0.2.3'}]})
     assert.equal(meshCycleGroup.status,'accepted');assert.match(meshCycleGroup.cycleId,/^[a-f0-9]{32}$/)

@@ -1,13 +1,14 @@
 import { apiRequest } from './client'
 import { getRuntimeConfig,getPlatformAdapter } from '../platform/runtime'
 import type { V2MeshCycleRequest, V2MeshBatchTarget } from '../../../desktop_electron/src/shared/bridge'
+type MeshCycleTarget = V2MeshBatchTarget & {readonly radio?:1|2|3}
 export type MeshCycleScope={siteId:string;launchId:string}
 export type MeshCycleOperation=V2MeshCycleRequest['operation']
 export interface MeshCycleState {
   site_id:string;launch_id:string;cycle_id:string|null
   state:'idle'|'starting'|'preparing'|'running'|'waiting'|'stopping'|'stopped'|'failed'|'partial'|'drain_unconfirmed'|'round_limit'
   failure_reason:MeshCycleFailure|null
-  active:boolean;target:V2MeshBatchTarget|null;period_seconds:number|null;rounds_started:number;rounds_completed:number
+  active:boolean;target:MeshCycleTarget|null;period_seconds:number|null;rounds_started:number;rounds_completed:number
   members?:Omit<MeshCycleState,'site_id'|'launch_id'|'members'>[]
   last:{task_id:string;session_id:string;outcome:'OBSERVED'|'RAW_ONLY'|'FAILED'|'CANCELLED';fact_count:number|null;raw_receipt_sha256:string|null;observed_at_ns:string|null}|null
 }
@@ -22,7 +23,7 @@ function ensure(scope:MeshCycleScope,operation:MeshCycleOperation){
 function verify(scope:MeshCycleScope,operation:MeshCycleOperation,v:MeshCycleState){
   ensure(scope,operation)
   if(v?.members!==undefined){
-    if(v.site_id!==scope.siteId||v.launch_id!==scope.launchId||!validCycle(v.cycle_id)||v.target!==null||v.last!==null||
+    if(operation==='mr-channel-busy'||v.site_id!==scope.siteId||v.launch_id!==scope.launchId||!validCycle(v.cycle_id)||v.target!==null||v.last!==null||
        !Array.isArray(v.members)||v.members.length!==2||v.members.some(m=>!m||typeof m!=='object'||'members' in m))throw Error('Mesh-Link 周期组身份无效')
     const members=v.members.map(member=>verify(scope,operation,{...member,site_id:v.site_id,launch_id:v.launch_id}))
     if(members.some(member=>member.members!==undefined||member.cycle_id!==v.cycle_id||member.period_seconds!==v.period_seconds||!member.target)||
@@ -42,6 +43,7 @@ function verify(scope:MeshCycleScope,operation:MeshCycleOperation,v:MeshCycleSta
     (v.state==='idle'?v.cycle_id!==null||v.target!==null||v.period_seconds!==null:
       !validCycle(v.cycle_id)||!v.target||!validId(v.target.device_id)||!validId(v.target.address_id)||
       !['PRIMARY','BACKUP'].includes(v.target.role)||typeof v.target.address!=='string'||v.target.address.length>45||
+      (operation==='mr-channel-busy'?(v.target.radio!==1&&v.target.radio!==2&&v.target.radio!==3):v.target.radio!==undefined)||
       !Number.isInteger(v.period_seconds)||Number(v.period_seconds)<5||Number(v.period_seconds)>3600)||
     (v.last!==null&&(!validId(v.last.task_id)||!validId(v.last.session_id)||!['OBSERVED','RAW_ONLY','FAILED','CANCELLED'].includes(v.last.outcome)||
       (v.last.outcome==='OBSERVED'? !Number.isSafeInteger(v.last.fact_count)||v.last.fact_count!<1:v.last.fact_count!==null)||

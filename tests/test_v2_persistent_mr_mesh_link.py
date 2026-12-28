@@ -1553,12 +1553,14 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
     from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
     history_lock = None
     positive_exit = Event()
+    cycle_close_pending = False
     @contextmanager
     def open_session(slot,*,credential_provider,budget,sample,stop):
         nonlocal history_lock
         assert credential_provider(slot).slot==slot
+        host.stop = stop
         yield host
-        if terminal_fault == "unconfirmed_close":
+        if terminal_fault == "unconfirmed_close" or cycle_close_pending:
             raise HostFitApSshCloseUnconfirmed("fixture has no positive exit yet", positive_exit.is_set)
         if terminal_fault == "busy_after_close":
             history_lock = connect(site.directory / "history.sqlite3", isolation_level=None, check_same_thread=False)
@@ -1582,7 +1584,9 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         install_persistent_mr_switch_history_collect_route(app,view,launch,scheduler=scheduler,runtime_owner=owner)
     elif channel_busy:
         from netconsole.backend.v2_persistent_mr_mesh_link import install_persistent_mr_channel_busy_collect_route
+        from netconsole.backend import v2_product_mesh_cycle as cycles
         install_persistent_mr_channel_busy_collect_route(app, view, launch, scheduler=scheduler, runtime_owner=owner)
+        cycles.install_runtime_mesh_cycles(app, view, launch, scheduler=scheduler, mr=None, ac=None, channel_busy=owner)
     else:
         install_persistent_mr_mesh_collect_route(app,view,launch,scheduler=scheduler,runtime_owner=owner)
         from netconsole.backend import v2_product_mesh_cycle as cycles
@@ -1672,12 +1676,126 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             assert evidence.payload == payload
             unstarted = "7" * 32
             owner.prepare(old_slot.target.device_id, old_slot.target.address_id, unstarted, radio=3)
+            from io import StringIO
+            import json
+            from time import monotonic, sleep
+            from types import SimpleNamespace
+
+            class CycleCredentials:
+                def __init__(self, runtime):
+                    assert runtime is admission
+
+                def status(self, device, address):
+                    assert (device, address) == (old_slot.target.device_id, old_slot.target.address_id)
+                    return {"configured": True, "unreadable": False, "role": "BACKUP", "address": old_slot.address, "scope_key": "fixture"}
+
+                def resolve(self, device, address, *, expected_scope):
+                    assert expected_scope == "fixture"
+                    return SimpleNamespace(port=22, username="fixture", password="fixture")
+
+            monkeypatch.setattr(cycles, "ProductSshCredentialStore", CycleCredentials)
+            cycle_target = {
+                "device_id": scope["device_id"], "address_id": scope["address_id"],
+                "role": "BACKUP", "address": old_slot.address, "radio": old_slot.radio,
+            }
+            cycle_params = {"site_id": "8", "requested_launch_id": launch}
+            cycle_path = "/api/v2/integer/catalog/mesh-cycle/mr-channel-busy"
+            cycle_id = "2" * 32
+
+            def start_cycle(request_id=cycle_id, **changes):
+                message = {"command": "start-mesh-cycle", "operation": "mr-channel-busy", "request_id": request_id,
+                           "site_id": "8", "launch_id": launch, "period_seconds": 5, "target": cycle_target} | changes
+                output = StringIO()
+                assert cycles.runtime_mesh_cycle_private_command(message, coordinators={"MR_CHANNEL_BUSY": owner}, site_id=8,
+                    launch_id=launch, running=lambda: True, output=output)
+                assert not message
+                return json.loads(output.getvalue())["status"]
+
+            assert start_cycle() == "failed"
             with TestClient(app) as client:
                 stopped = client.post(f"/api/v2/integer/catalog/{route}/collect/recover",
                                       params=params | {"radio": "3"}, headers={header: unstarted})
-            assert stopped.status_code == 200 and stopped.json()["status"] == "drained", stopped.text
-            assert owner.task_snapshot()["tasks"][0]["state"] == "CANCELLED"
-            assert host.calls == 1
+                assert stopped.status_code == 200 and stopped.json()["status"] == "drained", stopped.text
+                assert owner.task_snapshot()["tasks"][0]["state"] == "CANCELLED"
+                assert start_cycle(target=cycle_target | {"radio": "2"}) == "failed"
+                assert start_cycle(target=cycle_target | {"radio": True}) == "failed"
+                assert start_cycle(target={k: v for k, v in cycle_target.items() if k != "radio"}) == "failed"
+                assert start_cycle(target=cycle_target | {"role": "PRIMARY"}) == "failed"
+                assert start_cycle(target=cycle_target | {"address": "192.0.2.73"}) == "failed"
+                assert start_cycle(launch_id="f" * 32) == "failed"
+                assert start_cycle(targets=[cycle_target]) == "failed"
+                assert host.calls == 1
+
+                def wait_cycle(predicate):
+                    deadline = monotonic() + 9
+                    while monotonic() < deadline:
+                        response = client.get(cycle_path, params=cycle_params)
+                        assert response.status_code == 200, response.text
+                        state = response.json()
+                        if predicate(state):
+                            return state
+                        assert state["state"] not in {"failed", "partial"}, state
+                        sleep(0.025)
+                    pytest.fail(f"Channel Busy cycle timeout: {state}")
+
+                def stop_cycle(identity):
+                    return client.post(cycle_path + "/stop", params=cycle_params | {"cycle_id": identity})
+
+                assert start_cycle() == "accepted"
+                first = wait_cycle(lambda state: state["rounds_completed"] == 1 and state["state"] == "waiting")
+                assert first["target"] == cycle_target
+                assert start_cycle("3" * 32) == "failed"
+                with pytest.raises(PermissionError):
+                    owner.prepare(old_slot.target.device_id, old_slot.target.address_id, "4" * 32, radio=1)
+                assert stop_cycle("1" * 32).status_code == 409
+                second = wait_cycle(lambda state: state["rounds_completed"] == 2 and state["state"] == "waiting")
+                assert second["target"] == cycle_target
+                assert first["last"]["task_id"] != second["last"]["task_id"]
+                assert first["last"]["session_id"] != second["last"]["session_id"]
+                for state in (first, second):
+                    last = state["last"]
+                    capture = owner.read_collection_evidence(int(last["task_id"]))
+                    assert capture.task.state == "COMPLETED" and capture.item.operation == "MR_CHANNEL_BUSY"
+                    assert capture.payload == payload and capture.item.raw_receipt_sha256 == last["raw_receipt_sha256"]
+                    assert capture.item.fact_count == last["fact_count"] == 2
+                    found = client.get(history_url, params=history_params | {
+                        "from_ns": last["observed_at_ns"], "before_ns": str(int(last["observed_at_ns"]) + 1),
+                    })
+                    assert found.status_code == 200, found.text
+                    command, = found.json()["items"]
+                    assert str(command["task_id"]) == last["task_id"] and str(command["session_id"]) == last["session_id"]
+                    assert command["raw_receipt_sha256"] == last["raw_receipt_sha256"]
+                    assert [row["radio"] for row in command["observations"]] == [2, 2]
+                assert stop_cycle(cycle_id).status_code in (200, 202)
+                assert wait_cycle(lambda state: not state["active"])["state"] == "stopped"
+                assert host.calls == 3 and owner.cycle.shutdown_drained
+                assert start_cycle() == "failed"
+
+                entered = Event()
+                original_command = host.send_command_timing
+
+                def capture_until_stop(*args, **kwargs):
+                    entered.set()
+                    assert host.stop.wait(5)
+                    return original_command(*args, **kwargs)
+
+                cycle_close_pending = True
+                monkeypatch.setattr(host, "send_command_timing", capture_until_stop)
+                new_cycle = "5" * 32
+                assert start_cycle(new_cycle) == "accepted"
+                assert entered.wait(3)
+                assert stop_cycle(cycle_id).status_code == 409
+                assert stop_cycle(new_cycle).status_code == 202
+                parked = wait_cycle(lambda state: state["state"] == "drain_unconfirmed")
+                assert parked["rounds_started"] == 1 and parked["rounds_completed"] == 0
+                assert not owner.cycle.shutdown_drained and start_cycle("6" * 32) == "failed"
+                positive_exit.set()
+                assert stop_cycle(new_cycle).status_code == 200
+                recovered = wait_cycle(lambda state: state["state"] == "partial")
+                assert recovered["failure_reason"] == "DRAIN_RECOVERED" and recovered["rounds_completed"] == 1
+                assert owner.cycle.shutdown_drained and host.calls == 4
+                drained = owner.read_collection_evidence(int(recovered["last"]["task_id"]))
+                assert drained.payload == payload and drained.task.state == "FAILED"
             return
 
         if switch:

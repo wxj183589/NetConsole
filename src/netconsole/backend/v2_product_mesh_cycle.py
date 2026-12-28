@@ -1,4 +1,4 @@
-"""Periodic user-selected MR/AC Mesh-Link observation over the existing finite owner."""
+"""Periodic MR/AC Mesh-Link and MR Channel Busy observation over native finite owners."""
 from dataclasses import dataclass, asdict
 from ipaddress import ip_address
 import json
@@ -35,12 +35,12 @@ class MeshCycleTarget:
     radio:int|None=None
 
 
-def parse_mesh_cycle_target(value):
-    if type(value) is not dict or value.keys() not in (
-        {"device_id","address_id","role","address"},
-        {"device_id","address_id","role","address","radio"},
-    ):
-        raise ValueError("exact native MR cycle target required")
+def parse_mesh_cycle_target(value, *, channel_busy=False):
+    keys = {"device_id", "address_id", "role", "address"}
+    if channel_busy:
+        keys.add("radio")
+    if type(value) is not dict or value.keys() != keys:
+        raise ValueError("exact native cycle target required")
     for key in ("device_id","address_id"):
         if type(value[key]) is not str or not re.fullmatch("[1-9][0-9]{0,18}",value[key]):
             raise ValueError("invalid Mesh-Link cycle identity")
@@ -81,8 +81,11 @@ class ProductMeshCycle:
 
     def snapshot(self):
         with self._lock:
+            target = asdict(self._target) if self._target else None
+            if target is not None and target["radio"] is None:
+                del target["radio"]
             return {"cycle_id":self._cycle_id,"state":self._state,"active":self._active,
-                    "target":({key:value for key,value in asdict(self._target).items() if key!="radio" or value is not None} if self._target else None),"period_seconds":self._period,
+                    "target":target,"period_seconds":self._period,
                     "rounds_started":self._started,"rounds_completed":self._completed,
                     "failure_reason":self._failure_reason,"last":self._last.copy() if self._last else None}
 
@@ -106,8 +109,6 @@ class ProductMeshCycle:
         if (type(cycle_id) is not str or not re.fullmatch("[a-f0-9]{32}",cycle_id)
                 or type(target) is not MeshCycleTarget or type(period) is not int or not 5<=period<=3600):
             raise ValueError("invalid native cycle start")
-        if self.coordinator.operation=="MR_CHANNEL_BUSY" and target.radio is None:
-            raise ValueError("MR Channel Busy cycle requires an exact radio selector")
         if reserved is None:
             store=ProductSshCredentialStore(self.runtime)
             key=self._credential(store,target)
@@ -151,6 +152,8 @@ class ProductMeshCycle:
 
     def _prove_terminal(self,owner,target):
         admission=owner._drain_admission()
+        if target.radio is not None and owner._runtime_binding.slot.radio != target.radio:
+            raise RuntimeError("MR Channel Busy cycle radio differs from prepared task")
         snap=owner.task_snapshot(report_lock_contention=True)
         if snap["status"]=="LOCK_BUSY":
             raise _TerminalProofPending("Mesh-Link cycle native owner lock still occupied")
@@ -380,9 +383,10 @@ class ProductMeshCycleGroup:
 
 
 def install_runtime_mesh_cycles(app:FastAPI,site,launch_id,*,scheduler,mr,ac,channel_busy=None):
-    for name,owner in (("mr-mesh-link",mr),("ac-mesh-link",ac),("mr-channel-busy",channel_busy)):
-        if owner is not None:owner.cycle=ProductMeshCycleGroup(owner,scheduler,site)
     owners={"mr-mesh-link":mr,"ac-mesh-link":ac,"mr-channel-busy":channel_busy}
+    for owner in owners.values():
+        if owner is not None:
+            owner.cycle=ProductMeshCycleGroup(owner,scheduler,site)
     path="/api/v2/integer/catalog/mesh-cycle/{operation}"
     def check(request,response,operation,site_id,requested_launch_id,keys):
         response.headers.update(_NO_STORE)
@@ -418,10 +422,15 @@ def runtime_mesh_cycle_private_command(message,*,coordinators,site_id,launch_id,
         if (not running() or message.keys()!={"command","request_id","site_id","launch_id","operation",target_key,"period_seconds"}
                 or (message["site_id"],message["launch_id"])!=(str(site_id),launch_id)):
             raise PermissionError("Mesh-Link cycle current launch differs")
-        owner=coordinators.get(_OPERATIONS[message["operation"]])
+        operation = _OPERATIONS[message["operation"]]
+        owner=coordinators.get(operation)
         if owner is None or owner.cycle is None:raise PermissionError("Mesh-Link cycle unavailable")
         target=message[target_key]
-        if target_key=="targets":
+        if operation == "MR_CHANNEL_BUSY":
+            if target_key != "target":
+                raise ValueError("MR Channel Busy requires one cycle target")
+            target = parse_mesh_cycle_target(target, channel_busy=True)
+        elif target_key=="targets":
             if type(target) is not list or not 1<=len(target)<=2:raise ValueError("invalid Mesh-Link cycle group")
             target=tuple(parse_mesh_cycle_target(t) for t in target)
         else:target=parse_mesh_cycle_target(target)
