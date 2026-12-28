@@ -1519,13 +1519,16 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
                 assert result.json()["summary"]=={"items":2,"facts":2,"complete_committed_range":True}
 
 
-@pytest.mark.parametrize("interrupted_finish", [None, "before_commit", "after_commit"])
+@pytest.mark.parametrize("interrupted_finish", [None, "before_commit", "after_commit", "blocked_until_retry"])
 def test_runtime_syslog_failed_group_restart_keeps_uncertain_raw_and_reserves_new_identity(
     monkeypatch, tmp_path, enrolled, interrupted_finish,
 ):
+    from contextlib import ExitStack, contextmanager
+
     from netconsole.backend import v2_product_runtime_syslog_history as replay
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
     from netconsole.services.ground_unattended import integer_syslog_ingress
+    from test_v2_persistent_syslog_raw_run import synthetic_syslog_admission_state, synthetic_syslog_task_rows
 
     owned, leaf, control, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled, writable_receipt=True)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
@@ -1537,6 +1540,8 @@ def test_runtime_syslog_failed_group_restart_keeps_uncertain_raw_and_reserves_ne
     for module in (evidence,replay):
         monkeypatch.setattr(module,"_protected_profile",protected)
     fail_receipt = True
+    same_launch_retry = interrupted_finish == "blocked_until_retry"
+    block_terminal_write = same_launch_retry
     failed_admissions = []
     original_finish = raw.finish_collection_task
 
@@ -1545,6 +1550,8 @@ def test_runtime_syslog_failed_group_restart_keeps_uncertain_raw_and_reserves_ne
             return original_finish(site, admission, **kwargs)
         assert site.active()
         failed_admissions.append((site, admission))
+        if block_terminal_write:
+            raise TimeoutError("injected terminal write timeout")
         if len(failed_admissions) == 1:
             if interrupted_finish == "before_commit":
                 raise OSError("injected failed task interruption before commit")
@@ -1566,10 +1573,48 @@ def test_runtime_syslog_failed_group_restart_keeps_uncertain_raw_and_reserves_ne
     endpoint = "/api/v2/integer/syslog"
     scope = {"site_id":str(owned.enrollment.site_id),"launch_id":owned.launch_id}
     config = SyslogListenerConfig("127.0.0.1",_port(),True,True)
-    # The resource lease is released, but the product must not certify the
-    # failed archive as a successful terminal shutdown.
-    with pytest.raises(RuntimeError, match="Syslog owner drain remains unconfirmed"), catalog.open_v2_persistent_catalog(owned.enrollment,session_token=token,launch_id=owned.launch_id,
-            runtime_admission=owned,live_static_enrollment=owned.live_static_enrollment) as app, TestClient(app) as client:
+
+    @contextmanager
+    def open_catalog(admitted, *, clean_exit):
+        lifecycle = ExitStack()
+        app = lifecycle.enter_context(catalog.open_v2_persistent_catalog(
+            admitted.enrollment, session_token=token, launch_id=admitted.launch_id, runtime_admission=admitted,
+            live_static_enrollment=admitted.live_static_enrollment,
+        ))
+        shutdown_error = None
+        try:
+            yield app
+        finally:
+            try:
+                lifecycle.close()
+            except RuntimeError as error:
+                shutdown_error = str(error)
+        assert shutdown_error == (None if clean_exit else "Syslog owner drain remains unconfirmed")
+
+    def capture_new_run(client, admitted, old_admission):
+        params = {"site_id": str(admitted.enrollment.site_id), "launch_id": admitted.launch_id}
+
+        def status():
+            return client.get(endpoint + "/status", params=params, headers=headers).json()
+
+        if not status()["runtime_admission"]:
+            assert client.post("/api/v2/integer/runtime/local-source", params=params, headers=headers,
+                               json={"device_id": "11", "address_id": "22"}).status_code == 200
+        with pytest.raises(PermissionError, match="not independently sealed"):
+            replay.read_enrolled_syslog_task_raw(admitted, old_admission.task_id)
+        started = client.post(endpoint + "/reopen", params=params, headers=headers)
+        assert started.status_code == 200, started.text
+        assert synthetic_syslog_admission_state(leaf) == (old_admission.task_id, old_admission.session_id, "FAILED")
+        with socket.create_connection(("127.0.0.1", config.port), timeout=2) as tcp:
+            tcp.sendall(b"9 new-first10 new-second")
+        _wait(lambda: status()["storage"]["sealed_records"] == 2)
+        stopped = client.post(endpoint + "/stop", params=params, headers=headers)
+        assert stopped.status_code == 200, stopped.text
+        assert stopped.json()["storage"]["closed"]
+        committed = client.get(endpoint + "/readback", params=params, headers=headers).json()
+        assert committed["count"] == 2 and {row["message"] for row in committed["readback"]} == {"new-first", "new-second"}
+
+    with open_catalog(owned, clean_exit=same_launch_retry) as app, TestClient(app) as client:
         assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json={"device_id":"11","address_id":"22"}).status_code==200
         expected = client.get(endpoint+"/config",params=scope,headers=headers).json()["saved_listener"]["revision"]
         assert client.put(endpoint+"/config",params=scope,headers=headers,json={**config.as_settings(),"expected_revision":expected}).status_code==200
@@ -1579,56 +1624,60 @@ def test_runtime_syslog_failed_group_restart_keeps_uncertain_raw_and_reserves_ne
         status = lambda: client.get(endpoint+"/status",params=scope,headers=headers).json()
         _wait(lambda: status()["loss"].get("failure_code") == "DURABILITY_UNCONFIRMED")
         assert status()["loss"]["unconfirmed_records"] == 2
-        running = status()
+        assert status()["resources_released"] is False
         assert client.post(endpoint+"/stop",params=scope,headers=headers).status_code==503
+        if block_terminal_write:
+            pending = status()
+            assert pending["resources_released"] is False and not owned.collector_guard_drained
+            assert all(pending[key] is None for key in ("address", "tcp_address", "udp_address"))
+            assert client.post(endpoint+"/reopen",params=scope,headers=headers).status_code == 503
+            assert len(list(control.glob("syslog-runtime-*-allocated.proof"))) == 1
+            admission = failed_admissions[0][1]
+            assert synthetic_syslog_admission_state(leaf) == (admission.task_id, admission.session_id, "RUNNING")
+            assert runtime_syslog_finalization_rows(leaf) == ([], [])
+            retries = len(failed_admissions)
+            assert retries >= 3
+            assert client.post(endpoint+"/stop",params=scope,headers=headers).status_code == 503
+            assert len(failed_admissions) > retries and not owned.collector_guard_drained
+            block_terminal_write = False
+            assert client.post(endpoint+"/stop",params=scope,headers=headers).status_code == 503
+            assert synthetic_syslog_admission_state(leaf) == (admission.task_id, admission.session_id, "FAILED")
+            retries = len(failed_admissions)
+            assert client.post(endpoint+"/stop",params=scope,headers=headers).status_code == 503
+            assert len(failed_admissions) == retries
         assert owned.collector_guard_drained
         released = status()
         assert status()["storage"]["sealed_records"] == 0 and not status()["storage"]["closed"]
         assert client.get(endpoint+"/readback",params=scope,headers=headers).json()["count"] == 0
-    # The expected shutdown exception must not hide status assertion failures.
-    assert running["resources_released"] is False
-    assert released["runtime_owner"] and released["runtime_admission"]
-    assert released["state"] == "UNAVAILABLE" and released["resources_released"] is True
-    assert all(released[key] is None for key in ("address", "tcp_address", "udp_address"))
-    assert released["loss"]["failure_code"] == "DURABILITY_UNCONFIRMED"
-    old_run, = (leaf/"raw"/"syslog").glob("run-*")
-    old_id = int(old_run.name.split("-")[1])
-    original = {path.name:path.read_bytes() for path in old_run.iterdir()}
-    assert set(original) == {"1.raw","1.receipt"} and original["1.receipt"] == b""
-    assert b"oldother" in original["1.raw"]
-    assert not list(control.glob("syslog-runtime-*-closed.proof"))
-    from test_v2_persistent_syslog_raw_run import synthetic_syslog_admission_state, synthetic_syslog_task_rows
-    original_site, original_admission = failed_admissions[0]
-    assert synthetic_syslog_admission_state(leaf) == (
-        original_admission.task_id, original_admission.session_id, "FAILED",
-    )
-    failed_task, = synthetic_syslog_task_rows(leaf, failed=True)
-    assert failed_task == original_admission.task_id
-    assert failed_admissions == [(original_site, original_admission)] * (1 if interrupted_finish is None else 2)
-    assert runtime_syslog_finalization_rows(leaf) == ([], [("FAILED", None)])
-    fail_receipt = False
-    restarted = ProductRuntimeAdmission(owned._selection,owned._receipt,"b"*32)
-    scope = {"site_id":str(restarted.enrollment.site_id),"launch_id":restarted.launch_id}
-    with catalog.open_v2_persistent_catalog(restarted.enrollment,session_token=token,launch_id=restarted.launch_id,
-            runtime_admission=restarted,live_static_enrollment=restarted.live_static_enrollment) as app, TestClient(app) as client:
-        status = lambda: client.get(endpoint+"/status",params=scope,headers=headers).json()
-        if not status()["runtime_admission"]:
-            assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json={"device_id":"11","address_id":"22"}).status_code==200
+        assert released["runtime_owner"] and released["runtime_admission"]
+        assert released["state"] == "UNAVAILABLE" and released["resources_released"] is True
+        assert all(released[key] is None for key in ("address", "tcp_address", "udp_address"))
+        assert released["loss"]["failure_code"] == "DURABILITY_UNCONFIRMED"
+        old_run, = (leaf/"raw"/"syslog").glob("run-*")
+        old_id = int(old_run.name.split("-")[1])
+        original = {path.name:path.read_bytes() for path in old_run.iterdir()}
+        assert set(original) == {"1.raw","1.receipt"} and original["1.receipt"] == b""
+        assert b"oldother" in original["1.raw"]
+        assert not list(control.glob("syslog-runtime-*-closed.proof"))
+        assert not list(control.glob("syslog-runtime-*-1.proof"))
+        original_site, original_admission = failed_admissions[0]
         assert synthetic_syslog_admission_state(leaf) == (
             original_admission.task_id, original_admission.session_id, "FAILED",
         )
-        with pytest.raises(PermissionError,match="not independently sealed"):
-            replay.read_enrolled_syslog_task_raw(restarted,failed_task)
-        started=client.post(endpoint+"/reopen",params=scope,headers=headers)
-        assert started.status_code==200, started.text
-        with socket.create_connection(("127.0.0.1",config.port),timeout=2) as tcp:
-            tcp.sendall(b"9 new-first10 new-second")
-        _wait(lambda: status()["storage"]["sealed_records"]==2)
-        stopped=client.post(endpoint+"/stop",params=scope,headers=headers)
-        assert stopped.status_code==200,stopped.text
-        assert stopped.json()["storage"]["closed"]
-        committed=client.get(endpoint+"/readback",params=scope,headers=headers).json()
-        assert committed["count"]==2 and {row["message"] for row in committed["readback"]}=={"new-first","new-second"}
+        failed_task, = synthetic_syslog_task_rows(leaf, failed=True)
+        assert failed_task == original_admission.task_id
+        if not same_launch_retry:
+            assert len(failed_admissions) == (1 if interrupted_finish is None else 2)
+        assert all(pair == (original_site, original_admission) for pair in failed_admissions)
+        assert runtime_syslog_finalization_rows(leaf) == ([], [("FAILED", None)])
+        fail_receipt = False
+        if same_launch_retry:
+            capture_new_run(client, owned, original_admission)
+
+    if not same_launch_retry:
+        restarted = ProductRuntimeAdmission(owned._selection, owned._receipt, "b"*32)
+        with open_catalog(restarted, clean_exit=True) as app, TestClient(app) as client:
+            capture_new_run(client, restarted, original_admission)
     fresh_run, = set((leaf/"raw"/"syslog").glob("run-*"))-{old_run}
     assert int(fresh_run.name.split("-")[1])>old_id
     assert {path.name:path.read_bytes() for path in old_run.iterdir()} == original
@@ -1638,6 +1687,10 @@ def test_runtime_syslog_failed_group_restart_keeps_uncertain_raw_and_reserves_ne
     assert terminal_rows[1][0] == "OBSERVED"
     assert terminal_rows[1][1].startswith(f"syslog/run-{int(fresh_run.name.split('-')[1])}-session-")
     assert terminal_rows[1][1].endswith("/1.raw")
+    fresh_binding, = control.glob("syslog-runtime-*-1.proof")
+    binding = json.loads(fresh_binding.read_bytes())
+    assert int(binding["task_id"]) > original_admission.task_id
+    assert int(binding["task_session_id"]) > original_admission.session_id
     assert (fresh_run/"run.closed").exists()
     assert len(list(control.glob("syslog-runtime-*-allocated.proof"))) == 2
     assert len(list(control.glob("syslog-runtime-*-closed.proof"))) == 1

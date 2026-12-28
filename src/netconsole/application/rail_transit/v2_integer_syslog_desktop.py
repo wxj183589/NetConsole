@@ -185,6 +185,7 @@ class _NativeRunHandoff:
         if self.writer is None:
             return
         entries = ()
+        terminal_unconfirmed = False
         try:
             if clean:
                 witness = self.writer.close()
@@ -202,15 +203,17 @@ class _NativeRunHandoff:
                 self.writer.abort_collection_tasks()
                 self._collection_tasks = self.writer.collection_task_states()
             except BaseException:
-                pass
+                # A later stop must retry the same admission with the original indexes held.
+                terminal_unconfirmed = not clean
             self.stop_failed = True
             raise
         finally:
             self._terminal_storage = self.writer.storage_snapshot()
-            self.writer = None
-            self.release_uncertain = True
-            self.resources.close()
-            self.release_uncertain = False
+            if not terminal_unconfirmed:
+                self.writer = None
+                self.release_uncertain = True
+                self.resources.close()
+                self.release_uncertain = False
         if clean and self.closed is not None and self.approval.project_after_close and entries:
             try:
                 for start in range(0,len(entries),NATIVE_SYSLOG_FACTS_GROUP):
