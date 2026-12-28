@@ -1369,7 +1369,7 @@ it.each(['partial', 'cancelled'] as const)('binds %s AC batch evidence to the ex
   }
 })
 
-it.each(['accepted', 'unconfirmed', 'rejected'] as const)('retries the owned batch readback after %s start and a failed status read', async startStatus => {
+it.each(['accepted', 'unconfirmed with ID', 'unconfirmed without ID', 'rejected'] as const)('retries the batch readback after %s start and a failed status read', async startStatus => {
   const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
   const wired = { site_id: scope.siteId, launch_id: scope.launchId }
   const ac1 = { device_id: '9007199254740994', name: 'AC-1', kind: 'ac', org_id: null, retired: false, primary_address: '192.0.2.1', backup_address: null }
@@ -1378,6 +1378,7 @@ it.each(['accepted', 'unconfirmed', 'rejected'] as const)('retries the owned bat
     addresses: { items: [{ address_id: addressId, role: 'PRIMARY' as const, address: ac.primary_address }], has_more: false, next_cursor: null },
     ports: { items: [], has_more: false, next_cursor: null }, fit_aps: { items: [], has_more: false, next_cursor: null } })
   const batchId = 'b'.repeat(32)
+  const expectedBatchId = startStatus === 'accepted' || startStatus === 'unconfirmed with ID' ? batchId : undefined
   const previous = { ...wired, batch_id: 'd'.repeat(32), status: 'completed' as const, items: [] }
   const running = { ...wired, batch_id: batchId, status: 'running' as const, items: [
     { ac_id: ac1.device_id, address_id: '11', role: 'PRIMARY' as const, address: ac1.primary_address, name: ac1.name, state: 'observed' as const, reason: null, task_id: '51', session_id: '61', fact_count: 1, raw_receipt_sha256: 'c'.repeat(64) },
@@ -1394,7 +1395,7 @@ it.each(['accepted', 'unconfirmed', 'rejected'] as const)('retries the owned bat
     .mockResolvedValueOnce(running).mockResolvedValueOnce(cancelled)
   mocks.startAcResourceBatch.mockReset()
   if (startStatus === 'rejected') mocks.startAcResourceBatch.mockRejectedValue(new Error('Electron 调用中断'))
-  else mocks.startAcResourceBatch.mockResolvedValue(startStatus === 'accepted' ? { status: 'accepted', batchId } : { status: 'unconfirmed' })
+  else mocks.startAcResourceBatch.mockResolvedValue({ status: startStatus === 'accepted' ? 'accepted' : 'unconfirmed', batchId: expectedBatchId })
   mocks.stopAcResourceBatch.mockReset().mockResolvedValue(cancelled)
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId, display_name: '批量局点' })
@@ -1409,6 +1410,7 @@ it.each(['accepted', 'unconfirmed', 'rejected'] as const)('retries the owned bat
     await start().trigger('click')
     await flushPromises()
     expect(mocks.getAcResourceBatch).toHaveBeenCalledTimes(2)
+    expect(mocks.getAcResourceBatch).toHaveBeenLastCalledWith(scope, expect.any(AbortSignal), expectedBatchId)
     expect(wrapper.text()).toContain('批次状态未确认，暂不能开始新采集')
     expect(start().attributes('disabled')).toBeDefined()
     expect(wrapper.find('[data-testid="native-ac-resource-batch-stop"]').exists()).toBe(false)
@@ -1417,7 +1419,7 @@ it.each(['accepted', 'unconfirmed', 'rejected'] as const)('retries the owned bat
     await wrapper.get('[data-testid="native-ac-resource-batch-retry-status"]').trigger('click')
     await flushPromises()
     expect(mocks.getAcResourceBatch).toHaveBeenCalledTimes(3)
-    expect(mocks.getAcResourceBatch).toHaveBeenLastCalledWith(scope, expect.any(AbortSignal), startStatus === 'accepted' ? batchId : undefined)
+    expect(mocks.getAcResourceBatch).toHaveBeenLastCalledWith(scope, expect.any(AbortSignal), expectedBatchId)
     expect(wrapper.find('[data-testid="native-ac-resource-batch-retry-status"]').exists()).toBe(false)
     expect(wrapper.text()).toContain('状态：采集中')
     const rows = wrapper.get('[data-testid="native-ac-resource-batch-results"]').findAll('tbody tr')

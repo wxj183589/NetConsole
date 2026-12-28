@@ -1182,7 +1182,7 @@ async function startNativeAcResourceBatch(): Promise<void> {
       nativeAcBatchError.value = 'AC/FIT-AP 批量采集结果未确认，正在读取正式批次状态。'
       // The IPC start result is not the ownership authority. Re-read the
       // scoped backend batch before exposing stop/recovery to the operator.
-      await refreshNativeAcBatch()
+      await refreshNativeAcBatch(result.batchId)
     } else {
       nativeAcBatchStatusKnown.value = true
       nativeAcBatchError.value = 'AC/FIT-AP 批量采集未启动，未提交任何目标。'
