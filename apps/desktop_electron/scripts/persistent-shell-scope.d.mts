@@ -1,3 +1,5 @@
+import type { V2NativeCollectionResult } from '../src/shared/bridge'
+
 export function createPersistentShellScope<E extends { senderFrame?: { url: string } | null }>(
   window: { isDestroyed(): boolean; webContents: { mainFrame: unknown } },
   target: string,
@@ -15,3 +17,9 @@ export function createPersistentNativeCollectionScope(limit?: number): {
   recover(deviceId: string, context: {operation: string; addressId: string}): Promise<boolean>
   drainHttp(): Promise<void>
 }
+
+export function finishPersistentNativeCollection(
+  admission: { finish(status: V2NativeCollectionResult['status']): void },
+  pending: Promise<V2NativeCollectionResult>,
+  reportUnconfirmed: boolean,
+): Promise<V2NativeCollectionResult>

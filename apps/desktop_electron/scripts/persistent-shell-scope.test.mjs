@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createPersistentShellScope, createPersistentNativeCollectionScope } from './persistent-shell-scope.mjs'
+import { createPersistentShellScope, createPersistentNativeCollectionScope, finishPersistentNativeCollection } from './persistent-shell-scope.mjs'
 
 test('persistent shell accepts only exact initial owned frame and same frame SPA history updates', () => {
   const origin = 'http://127.0.0.1:50001'
@@ -87,6 +87,32 @@ test('a confirmed pre-dispatch rejection releases its slot, but failed HTTP is n
   started.finish('failed')
   assert.equal(scope.busyForFile(), true)
   assert.throws(() => scope.reserve('11'), /设备采集/)
+})
+
+test('native collection completion keeps post-reserve FIT-AP errors fenced until exact recovery proves drain', async () => {
+  const scope = createPersistentNativeCollectionScope()
+  const context = { operation: 'fit-ap', addressId: '22' }
+  const other = scope.reserve('33', context)
+  assert.throws(() => scope.reserve('11', context), /凭据操作/)
+  other.finish('failed')
+  assert.equal(scope.busyForFile(), false)
+
+  const admitted = scope.reserve('11', context)
+  let recoveryProof = false
+  admitted.bindPreparedRecovery(async () => recoveryProof)
+  const pending = Promise.reject(new Error('private action response lost'))
+  admitted.attach(pending)
+  const result = await finishPersistentNativeCollection(admitted, pending, true)
+  assert.deepEqual(result, { status: 'unconfirmed' })
+  assert.equal(scope.busyForFile(), true)
+  assert.throws(() => scope.reserve('11', context), /设备采集/)
+  assert.equal(await scope.recover('11', { ...context, addressId: '23' }), false)
+  assert.equal(await scope.recover('11', context), false)
+  assert.equal(scope.busyForFile(), true)
+  recoveryProof = true
+  assert.equal(await scope.recover('11', context), true)
+  assert.equal(scope.busyForFile(), false)
+  scope.reserve('11', context).finish('failed')
 })
 
 test('only the original exact token-bound recovery closure clears its uncertain device', async () => {
