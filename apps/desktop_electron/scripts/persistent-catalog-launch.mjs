@@ -175,6 +175,11 @@ const configSaveForceEvents = new Set([
   'use-config-save-force-credential', 'cancel-config-save-force', 'recover-config-save-force',
 ])
 
+export function isConfigSaveForceProfile(kind, profileId) {
+  const role = new Map([['ac', 'wireless_controller'], ['switch', 'switch'], ['mr', 'mobile_router']]).get(kind)
+  return role !== undefined && [7, 9].some(major => profileId === 'h3c.comware.v' + major + '.' + role + '.config-save-force.v1')
+}
+
 export async function previewConfigSaveForce({ siteId, launchId, deviceId, addressId, requestId, send, run, current, saved }) {
   if (!current() || !canonicalSite(siteId) || !canonicalLaunchId(launchId) || !canonicalLaunchId(requestId)
       || !canonicalSite(deviceId) || !canonicalSite(addressId)) return 'failed'
@@ -186,8 +191,7 @@ export async function previewConfigSaveForce({ siteId, launchId, deviceId, addre
         || plan.command !== 'save force' || !canonicalLaunchId(plan.confirmation_token)
         || typeof plan.software_version !== 'string' || !plan.software_version.length || plan.software_version.length > 512
         || /[\u0000-\u001f\u007f]/u.test(plan.software_version)) throw new Error('Invalid configuration save preview')
-    const role = { ac: 'wireless_controller', switch: 'switch', mr: 'mobile_router' }[plan.kind]
-    if (role === undefined || ![7, 9].some(major => plan.profile_id === 'h3c.comware.v' + major + '.' + role + '.config-save-force.v1')) {
+    if (!isConfigSaveForceProfile(plan.kind, plan.profile_id)) {
       throw new Error('Invalid configuration save profile')
     }
     const target = validateFitApCredentialScope({ ...plan.target, launch_id: launchId }, siteId, launchId, 'config-snapshot')

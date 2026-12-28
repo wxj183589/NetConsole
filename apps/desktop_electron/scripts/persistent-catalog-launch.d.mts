@@ -116,10 +116,11 @@ export interface PreparedConfigSaveForce {
   recover(): Promise<'drained' | 'unconfirmed' | 'failed'>
 }
 export interface ConfigSaveForcePlan {
-  readonly kind: 'wireless_controller' | 'switch' | 'mobile_router'; readonly software_version: string
+  readonly kind: 'ac' | 'switch' | 'mr'; readonly software_version: string
   readonly profile_id: string; readonly command: 'save force'; readonly target: ConfigSaveForceScope
   confirm(): Promise<PreparedConfigSaveForce | 'failed' | 'unconfirmed'>
 }
+export function isConfigSaveForceProfile(kind: unknown, profileId: unknown): boolean
 export interface OwnedPersistentCatalog {
   readonly baseUrl: string
   readonly launchId: string

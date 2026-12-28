@@ -18,6 +18,7 @@ export interface DesktopRuntimeConfig {
   readonly v2LocalSshConfiguration?: true
   readonly v2MeshCycle?: true
   readonly v2ConfigBatch?: true
+  readonly v2ConfigSaveForce?: true
   readonly v2OpticalBatch?: true
   readonly v2AcResourceBatch?: true
   readonly v2SwitchBatch?: true
@@ -44,6 +45,21 @@ export type V2ConfigExportRequest =
   | {readonly kind:'comparison';readonly format:'txt'|'json';readonly left:V2ConfigExportSelection;readonly right:V2ConfigExportSelection}
   | {readonly kind:'batch';readonly format:'zip';readonly selections:readonly V2ConfigExportSelection[]}
 export type V2ConfigExportResult = {status:'saved'|'cancelled'|'exists'|'failed'}
+
+export interface V2ConfigSaveForceRequest {
+  readonly deviceId: string
+  readonly addressId: string
+}
+
+export interface V2ConfigSaveForceResult extends V2ConfigSaveForceRequest {
+  readonly status: 'observed' | 'failed' | 'cancelled' | 'unconfirmed'
+  readonly siteId: string
+  readonly launchId: string
+  readonly taskId?: string
+  readonly sessionId?: string
+  readonly drain?: 'DRAINED' | 'DRAIN_PENDING'
+  readonly rawReceiptSha256?: string
+}
 
 export interface V2NativeCollectionRequest {
   readonly operation: V2NativeCollectionOperation
@@ -622,6 +638,7 @@ export interface NetConsoleDesktopBridge {
   startV2DeviceDiagnosticBatch?(request: {readonly targets: readonly V2DeviceDiagnosticBatchTarget[]}): Promise<V2DeviceDiagnosticBatchResult>
   startV2MeshCycle?(request:V2MeshCycleRequest):Promise<V2MeshCycleResult>
   startV2ConfigBatch?(targets: readonly V2ConfigBatchTarget[]): Promise<V2OpticalBatchResult>
+  startV2ConfigSaveForce?(request: V2ConfigSaveForceRequest): Promise<V2ConfigSaveForceResult>
   startV2OpticalBatch?(targets: readonly V2OpticalBatchTarget[]): Promise<V2OpticalBatchResult>
   startV2AcResourceBatch?(targets: readonly V2AcResourceBatchTarget[]): Promise<V2OpticalBatchResult>
   startV2SwitchBatch?(request: V2SwitchBatchRequest): Promise<V2SwitchBatchResult>
