@@ -248,6 +248,102 @@ def test_runtime_switch_coordinator_preparation_binds_parent_admission(ordinary,
     assert (evidence.operation, evidence.device_id, evidence.address_id, evidence.role) == (operation, device, address, "BACKUP")
 
 
+@pytest.mark.parametrize("terminal_written", [True, False])
+def test_parent_continues_other_switch_child_after_exact_admission_fails_to_prepare(
+    ordinary, monkeypatch, terminal_written,  # noqa: F811
+):
+    from itertools import count
+
+    from netconsole.application.rail_transit.v2_frozen_static_scope import capture_frozen_static_scope
+    from netconsole.backend import v2_product_runtime_switch_lldp, v2_product_runtime_switch_ports
+    from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
+    from netconsole.backend.v2_product_trackside_optical_parent import (
+        TracksideOpticalChildKind, TracksideOpticalParentService,
+    )
+    from netconsole.repositories import v2_parent_child_journal as journal
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        finish_collection_task, read_collection_history_task, read_collection_task,
+    )
+
+    f = ordinary
+    device = f.site.register_device("switch parent", kind="switch")
+    address = f.site.register_management_address(device, "PRIMARY", "192.0.2.198")
+    scope = capture_frozen_static_scope(f.site, address_role="PRIMARY")
+    write_device_metadata(f.site, device, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
+    budget = ResourceBudget()
+
+    def sample():
+        return ResourceSample(0)
+
+    lldp = ProductRuntimeSwitchLldpCoordinator(f.runtime, "SWITCH_LLDP", budget=budget, sample=sample)
+    ports = ProductRuntimeSwitchPortCoordinator(f.runtime, "SWITCH_PORT_INVENTORY", budget=budget, sample=sample)
+    kinds = (TracksideOpticalChildKind.SWITCH_LLDP, TracksideOpticalChildKind.SWITCH_PORT_INVENTORY)
+    identities = tuple(journal.ParentChildIdentity(kind.value, device, device, None, address, "PRIMARY") for kind in kinds)
+    provision = runtime_admission.provision_finite_raw
+    preparations, dispatches = [], []
+
+    def fail_first_provision(*args, **kwargs):
+        preparations.append(kwargs["session_id"])
+        if len(preparations) == 1:
+            raise OSError("switch Raw slot preparation failed")
+        return provision(*args, **kwargs)
+
+    monkeypatch.setattr(runtime_admission, "provision_finite_raw", fail_first_provision)
+    if not terminal_written:
+        def fail_first_terminal_write(site, admission, **kwargs):
+            if admission.session_id == preparations[0]:
+                raise OSError("switch terminal History write failed")
+            return finish_collection_task(site, admission, **kwargs)
+
+        for module in (v2_product_runtime_switch_lldp, v2_product_runtime_switch_ports):
+            monkeypatch.setattr(module, "finish_collection_task", fail_first_terminal_write)
+
+    with open_catalog_collection_scheduler() as scheduler, f.runtime.hold_site() as (site, _, __):
+        adapter = CatalogSwitchParentChildAdapter(
+            CatalogSwitchCollectionService(site, scheduler, lldp_owner=lldp, port_owner=ports),
+        )
+
+        def stop_at_dispatch(prepared):
+            owner = prepared.owner._drain_admission()
+            dispatches.append(owner.session_id)
+            return adapter.cancel_unstarted_parent_child(owner.task_id, owner.session_id)
+
+        monkeypatch.setattr(adapter, "dispatch_parent_child", stop_at_dispatch)
+        service = TracksideOpticalParentService(journal, {kind: adapter for kind in kinds})
+        parent = service.create(site, operation="TRACKSIDE_AP_UPDATE_ALL", idempotency_key="1" * 32,
+                                scope=scope, children=identities)
+        tokens = count(1)
+
+        def request_id():
+            return f"{next(tokens):032x}"
+
+        if terminal_written:
+            settled, evidence = service.start_pending(site, parent, scope, request_id_factory=request_id)
+            assert settled.aggregate_state == "PARTIAL"
+            assert [item.outcome for item in evidence] == ["FAILED", "CANCELLED"]
+        else:
+            with pytest.raises(OSError, match="switch terminal History write failed"):
+                service.start_pending(site, parent, scope, request_id_factory=request_id)
+            settled = journal.read_parent_journal(site, parent.parent_task_id)
+            assert settled.aggregate_state == "RUNNING"
+        failed, cancelled = journal.read_parent_children(site, parent.parent_task_id)
+        assert (failed.state, cancelled.state) == ("FAILED" if terminal_written else "RUNNING", "CANCELLED")
+        assert [failed.latest_attempt.owner_session_id, cancelled.latest_attempt.owner_session_id] == preparations
+        assert [cancelled.latest_attempt.owner_session_id] == dispatches
+        history = read_collection_history_task(site, failed.latest_attempt.owner_task_id)
+        if terminal_written:
+            assert (history.task_id, history.session_id, history.operation, history.device_id, history.address_id,
+                    history.role, history.outcome, history.raw_receipt_sha256) == (
+                failed.latest_attempt.owner_task_id, failed.latest_attempt.owner_session_id, failed.identity.child_kind,
+                device, address, "PRIMARY", "FAILED", None,
+            )
+        else:
+            assert history is None
+            assert read_collection_task(site, failed.latest_attempt.owner_task_id).state == "ADMITTED"
+        assert service.start_pending(site, parent, scope, request_id_factory=request_id) == (settled, ())
+        assert len(preparations) == 2 and len(dispatches) == 1
+
+
 @pytest.mark.parametrize(
     ("operation", "coordinator_type"),
     [("SWITCH_LLDP", ProductRuntimeSwitchLldpCoordinator),

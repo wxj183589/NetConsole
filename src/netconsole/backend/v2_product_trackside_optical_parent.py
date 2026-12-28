@@ -337,24 +337,33 @@ class TracksideOpticalParentService:
                     raise ValueError("atomic owner target differs from the frozen parent child")
                 return result
 
+            preparation_error = None
             try:
                 prepared = adapter.prepare_parent_child_target(
                     parent_task_id=current.parent_task_id, child_ref=child.child_ref, scope=scope,
                     identity=child.identity, request_id=request_id_factory(), admit=admit,
                 )
-            except Exception:
+            except Exception as exc:
                 if admitted:
-                    raise
-                fresh = self._repository.read_parent_journal(site, parent.parent_task_id)
-                current = self._repository.finish_pending_child(
-                    site, parent.parent_task_id, child.child_ref,
-                    expected_revision=fresh.revision, outcome="FAILED",
-                )
-                continue
+                    preparation_error = exc
+                else:
+                    fresh = self._repository.read_parent_journal(site, parent.parent_task_id)
+                    current = self._repository.finish_pending_child(
+                        site, parent.parent_task_id, child.child_ref,
+                        expected_revision=fresh.revision, outcome="FAILED",
+                    )
+                    continue
             if len(admitted) != 1:
                 raise ValueError("owner preparation did not perform exactly one atomic admission")
             try:
-                evidence = adapter.dispatch_parent_child(prepared)
+                if preparation_error is None:
+                    evidence = adapter.dispatch_parent_child(prepared)
+                else:
+                    # Preparation can fail after the exact owner commits its failure.
+                    owner = admitted[0].admission
+                    evidence = adapter.read_parent_child(owner.task_id, owner.session_id)
+                    if not _is_evidence(evidence) or evidence.outcome != "FAILED":
+                        raise preparation_error
                 self._verify_evidence(child.identity, admitted[0], evidence)
                 current = self._repository.read_parent_journal(site, parent.parent_task_id)
                 current = self._repository.finish_child_attempt(
