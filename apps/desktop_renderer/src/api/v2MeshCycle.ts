@@ -18,11 +18,18 @@ export interface OnlineMrSessionRound {
   state:string;outcome:'OBSERVED'|'RAW_ONLY'|'FAILED'|'CANCELLED'|'DRAIN_UNCONFIRMED'|null
   fact_count:number|null;raw_receipt_sha256:string|null;completed_at_ns:string|null
 }
-export interface OnlineMrSessionPage {
-  site_id:string;launch_id:string;online_session_id:string;target:V2MeshBatchTarget;period_seconds:number
+export interface OnlineMrSessionSummary {
+  online_session_id:string;target:V2MeshBatchTarget;period_seconds:number
   state:'RUNNING'|'INTERRUPTED'|'STOPPED'|'PARTIAL'|'FAILED'|'DRAIN_UNCONFIRMED'|'ROUND_LIMIT'
-  created_at_ns:string;closed_at_ns:string|null;items:OnlineMrSessionRound[];next_round:number|null
+  created_at_ns:string;closed_at_ns:string|null
 }
+export interface OnlineMrSessionPage extends OnlineMrSessionSummary {
+  site_id:string;launch_id:string;items:OnlineMrSessionRound[];next_round:number|null
+}
+export interface OnlineMrSessionHistoryPage {
+  site_id:string;launch_id:string;items:OnlineMrSessionSummary[];next_session_id:string|null
+}
+const onlineMrSessionsPath='/api/v2/integer/catalog/mesh-cycle/mr-mesh-link/sessions'
 const failures=['WORKER_START_FAILED','TARGET_OR_CREDENTIAL_CHANGED','TASK_PREPARATION_FAILED','CREDENTIAL_DELIVERY_FAILED','COLLECTION_OR_TERMINAL_CHECK_FAILED','ROUND_NOT_OBSERVED','DRAIN_UNCONFIRMED','DRAIN_RECOVERED','ROUND_LIMIT']
 const validId=(value:unknown)=>typeof value==='string'&&/^[1-9][0-9]{0,18}$/.test(value)&&BigInt(value)<=9223372036854775807n
 const validCycle=(value:unknown)=>typeof value==='string'&&/^[0-9a-f]{32}$/.test(value)
@@ -72,21 +79,46 @@ function url(scope:MeshCycleScope,operation:MeshCycleOperation,cycleId?:string){
 export async function readMeshCycle(scope:MeshCycleScope,operation:MeshCycleOperation,signal?:AbortSignal){
   return verify(scope,operation,await apiRequest<MeshCycleState>(url(scope,operation),{signal,coalesce:false}))
 }
+function validOnlineMrSessionSummary(session:OnlineMrSessionSummary):boolean {
+  return !!session && validId(session.online_session_id) &&
+    ['RUNNING','INTERRUPTED','STOPPED','PARTIAL','FAILED','DRAIN_UNCONFIRMED','ROUND_LIMIT'].includes(session.state) &&
+    Number.isSafeInteger(session.period_seconds) && session.period_seconds>=5 && session.period_seconds<=3600 &&
+    validId(session.created_at_ns) &&
+    (['RUNNING','INTERRUPTED'].includes(session.state)?session.closed_at_ns===null:validId(session.closed_at_ns)) &&
+    validId(session.target?.device_id) && validId(session.target?.address_id) && ['PRIMARY','BACKUP'].includes(session.target?.role) &&
+    typeof session.target.address==='string' && /^[0-9a-fA-F:.]{1,45}$/.test(session.target.address)
+}
+export async function listOnlineMrSessionHistory(scope:MeshCycleScope,beforeSessionId:string|null=null,signal?:AbortSignal):Promise<OnlineMrSessionHistoryPage>{
+  ensure(scope,'mr-mesh-link')
+  if(beforeSessionId!==null&&!validId(beforeSessionId))throw Error('Online MR 历史游标无效')
+  const query=new URLSearchParams({site_id:scope.siteId,requested_launch_id:scope.launchId})
+  if(beforeSessionId!==null)query.set('before_session_id',beforeSessionId)
+  const page=await apiRequest<OnlineMrSessionHistoryPage>(onlineMrSessionsPath+'?'+query,{signal,coalesce:false})
+  signal?.throwIfAborted()
+  ensure(scope,'mr-mesh-link')
+  if(!page||page.site_id!==scope.siteId||page.launch_id!==scope.launchId||!Array.isArray(page.items)||page.items.length>32||
+    (page.next_session_id!==null&&(page.items.length!==32||page.next_session_id!==page.items.at(-1)?.online_session_id)))
+    throw Error('Online MR 历史会话范围无效')
+  let previousId=beforeSessionId
+  for(const session of page.items){
+    if(!validOnlineMrSessionSummary(session)||session.state==='RUNNING'||
+      (previousId!==null&&BigInt(session.online_session_id)>=BigInt(previousId)))
+      throw Error('Online MR 历史会话身份或状态无效')
+    previousId=session.online_session_id
+  }
+  return page
+}
 export async function readOnlineMrSession(scope:MeshCycleScope,onlineSessionId:string,afterRound=0,signal?:AbortSignal):Promise<OnlineMrSessionPage>{
   ensure(scope,'mr-mesh-link')
   if(!validId(onlineSessionId)||!Number.isSafeInteger(afterRound)||afterRound<0||afterRound>100000)
     throw Error('Online MR 会话身份或轮次游标无效')
   const query=new URLSearchParams({site_id:scope.siteId,requested_launch_id:scope.launchId})
   if(afterRound!==0)query.set('after_round',String(afterRound))
-  const page=await apiRequest<OnlineMrSessionPage>('/api/v2/integer/catalog/mesh-cycle/mr-mesh-link/sessions/'+onlineSessionId+'?'+query,{signal,coalesce:false})
+  const page=await apiRequest<OnlineMrSessionPage>(onlineMrSessionsPath+'/'+onlineSessionId+'?'+query,{signal,coalesce:false})
   signal?.throwIfAborted()
   ensure(scope,'mr-mesh-link')
   if(!page||page.site_id!==scope.siteId||page.launch_id!==scope.launchId||page.online_session_id!==onlineSessionId||
-    !['RUNNING','INTERRUPTED','STOPPED','PARTIAL','FAILED','DRAIN_UNCONFIRMED','ROUND_LIMIT'].includes(page.state)||
-    !Number.isSafeInteger(page.period_seconds)||page.period_seconds<5||page.period_seconds>3600||!validId(page.created_at_ns)||
-    (['RUNNING','INTERRUPTED'].includes(page.state)?page.closed_at_ns!==null:!validId(page.closed_at_ns))||
-    !validId(page.target?.device_id)||!validId(page.target?.address_id)||!['PRIMARY','BACKUP'].includes(page.target?.role)||
-    typeof page.target.address!=='string'||!/^[0-9a-fA-F:.]{1,45}$/.test(page.target.address)||
+    !validOnlineMrSessionSummary(page)||
     !Array.isArray(page.items)||page.items.length>32||
     (page.next_round!==null&&(page.items.length!==32||page.next_round!==afterRound+page.items.length||page.next_round>=100000)))
     throw Error('Online MR 会话范围或证据无效')

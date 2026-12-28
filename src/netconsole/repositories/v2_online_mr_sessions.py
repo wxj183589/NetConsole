@@ -16,8 +16,8 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
 
 _OPERATION = "MR_MESH_LINK"
 _TERMINAL = {"OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY", "FAILED": "FAILED", "CANCELLED": "CANCELLED"}
-_SESSION_SELECT = """SELECT launch_id,device_id,address_id,role,address,period_seconds,state,created_at_ns,closed_at_ns
-                     FROM mr_online_sessions WHERE online_session_id=?"""
+_SESSION_SELECT = """SELECT online_session_id,launch_id,device_id,address_id,role,address,
+                            period_seconds,state,created_at_ns,closed_at_ns FROM mr_online_sessions"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,8 +83,8 @@ def create_online_mr_session(site, *, launch_id, device_id, address_id, role, ad
 
 
 def _read_session(db, site, online_session_id):
-    row = db.execute(_SESSION_SELECT, (require_id(online_session_id),)).fetchone()
-    return None if row is None else OnlineMrSession(site.site_id, online_session_id, *row)
+    row = db.execute(_SESSION_SELECT + " WHERE online_session_id=?", (require_id(online_session_id),)).fetchone()
+    return None if row is None else OnlineMrSession(site.site_id, *row)
 
 
 def _require_owned_session(db, site, session, launch_id):
@@ -198,3 +198,25 @@ def read_online_mr_session(site, online_session_id, *, after_round=0, limit=32):
             raise ValueError("confirmed Online MR round lost terminal Tasks evidence")
     rounds = tuple(OnlineMrRound(*row[:3], bool(row[3]), *row[4:9]) for row in rows[:limit])
     return session, rounds, rounds[-1].round_number if len(rows) > limit else None
+
+
+def list_online_mr_session_history(site, launch_id, *, before_id=None, limit=32):
+    """Read a newest-first page of same-site sessions outside the live cycle."""
+    _require_collection_domains(site, "tasks")
+    _launch(launch_id)
+    if type(limit) is not int or not 1 <= limit <= 32:
+        raise ValueError("bounded Online MR session page required")
+    scope = " WHERE (launch_id<>? OR state<>'RUNNING')"
+    params = [launch_id]
+    if before_id is not None:
+        scope += " AND online_session_id<?"
+        params.append(require_id(before_id))
+    params.append(limit + 1)
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
+        db.execute("BEGIN")
+        _require_schema(db)
+        rows = db.execute(_SESSION_SELECT + scope + " ORDER BY online_session_id DESC LIMIT ?", params).fetchall()
+    if not site.active():
+        raise PermissionError("Online MR session history read ended with its lease")
+    items = tuple(OnlineMrSession(site.site_id, *row) for row in rows[:limit])
+    return items, items[-1].online_session_id if len(rows) > limit else None
