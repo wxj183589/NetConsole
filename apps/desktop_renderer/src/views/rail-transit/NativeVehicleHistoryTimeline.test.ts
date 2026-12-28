@@ -126,10 +126,81 @@ function mountTimeline() {
           ...(slots.default?.() ?? []),
           ...(slots.footer?.() ?? []),
         ]) : null } },
-      HistoryV2TimeNavigator: true,
+      HistoryV2TimeNavigator: true, NcDataTable: {
+        props: ['data', 'columns'],
+        setup(props) {
+          return () => {
+            const columns = props.columns as { key: string; label: string }[]
+            const records = props.data as Record<string, unknown>[]
+            return h('table', { 'data-testid': 'switch-observations' }, [
+              h('thead', [h('tr', columns.map(column => h('th', column.label)))]),
+              h('tbody', records.map(record => h('tr', columns.map(column => h('td', String(record[column.key])))))),
+            ])
+          }
+        },
+      },
     } },
   })
 }
+
+it('expands all verified switch observations with the exact capture context and clears them on page or filter changes', async () => {
+  const observations = [
+    { ordinal: 1, reported_switched_at: '12-31 23:59:59', peer_name: 'AP-1', peer_mac: 'abcd-ef01-2345',
+      reported_role: 'Active', reported_reason: 'RSSI', in_rssi: 54, out_rssi: 0, reported_active_time: '00:01:02' },
+    { ordinal: 2, reported_switched_at: '01-01 00:00:00', peer_name: 'AP-2', peer_mac: 'abcd-ef01-2346',
+      reported_role: 'Active', reported_reason: 'Peer lost', in_rssi: 56, out_rssi: 51, reported_active_time: '00:02:03' },
+  ]
+  requests.history.mockImplementation((query: NativeVehicleHistoryQuery) => {
+    if (query.cursor) return historyPage(query, '41')
+    const page = historyPage(query, '31', true)
+    const item = page.items[0]!
+    if (item.fact.kind !== 'MR_MESH_SWITCH_HISTORY') return page
+    page.next_cursor = { received_ns: '1797897600000000000', task_id: '31' }
+    item.fact = { ...item.fact, outcome: 'OBSERVED', observation_semantics: 'DEVICE_REPORTED_SWITCH_HISTORY', observations }
+    return page
+  })
+  const wrapper = mountTimeline()
+  const toggle = '[data-testid="native-vehicle-history-switch-details"]'
+  const panel = '[data-testid="native-vehicle-history-switch-details-panel"]'
+  try {
+    await flushPromises()
+    const kind = wrapper.get('select[aria-label="History Facts 类型"]')
+    await kind.setValue('MR_MESH_SWITCH_HISTORY')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.find(panel).exists()).toBe(false)
+
+    await wrapper.get(toggle).trigger('click')
+    const table = wrapper.get('[data-testid="switch-observations"]')
+    expect(table.findAll('th').map(header => header.text())).toEqual([
+      '序号', '设备报告时间（无年份/时区）', '对端名称', '对端 MAC', '报告角色', '报告原因',
+      'In RSSI', 'Out RSSI', '报告持续时间',
+    ])
+    expect(table.findAll('tbody tr').map(row => row.findAll('td').map(cell => cell.text())))
+      .toEqual(observations.map(observation => Object.values(observation).map(String)))
+    const receipt = '31'.padStart(64, 'b')
+    const queriedPage = historyPage(requests.history.mock.calls[0]![0], '31')
+    expect(wrapper.get(panel).text()).toContain('采集接收时间 UTC ' + queriedPage.items[0]!.received_utc)
+    expect(wrapper.get(panel).text()).toContain('Task 31 · Session 32 · Receipt ' + receipt)
+    expect(wrapper.get(panel).text()).toContain('21/23/PRIMARY')
+    expect(wrapper.get(panel).text()).toContain('归属 MATCHED')
+    expect(wrapper.get(panel).text()).toContain('Assignment 81')
+    expect(requests.mrRaw).not.toHaveBeenCalled()
+
+    await wrapper.get('.more button').trigger('click')
+    await flushPromises()
+    expect(wrapper.find(panel).exists()).toBe(false)
+    await wrapper.findAll(toggle)[1]!.trigger('click')
+    expect(wrapper.get(panel).text()).toContain('仅原始响应，未解析为核验切换观测')
+    expect(wrapper.find('[data-testid="switch-observations"]').exists()).toBe(false)
+    expect(wrapper.get(panel).text()).toContain('Task 41 · Session 42')
+
+    await kind.setValue('HEARTBEAT')
+    expect(wrapper.find(panel).exists()).toBe(false)
+  } finally {
+    wrapper.unmount()
+  }
+})
 
 it.each(['QUICK_PING', 'HEARTBEAT', 'MR_MESH_LINK', 'MR_MESH_SWITCH_HISTORY', 'MR_CHANNEL_BUSY'] as const)('reads %s Raw through the selected evidence route and displays its payload', async (kind) => {
   const isMr = kind !== 'QUICK_PING' && kind !== 'HEARTBEAT'

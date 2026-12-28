@@ -120,14 +120,23 @@ describe('native vehicle History V2 timeline adapter', () => {
   })
 
   it('shows switch evidence with device-reported time and keeps the receive-time marker', () => {
-    const event = nativeVehicleHistoryTimelineEvent(mrItem('MR_MESH_SWITCH_HISTORY', [
-      { reported_switched_at: '12-31 23:59:59', peer_mac: 'abcd-ef01-2345', in_rssi: 54, out_rssi: 0 },
-      { reported_switched_at: '01-01 00:00:00', in_rssi: 56, out_rssi: 51 },
-    ]))
+    const observations = [
+      { ordinal: 1, reported_switched_at: '12-31 23:59:59', peer_mac: 'abcd-ef01-2345', in_rssi: 54, out_rssi: 0 },
+      { ordinal: 2, reported_switched_at: '01-01 00:00:00', in_rssi: 56, out_rssi: 51 },
+    ]
+    const result = mrItem('MR_MESH_SWITCH_HISTORY', observations)
+    const event = nativeVehicleHistoryTimelineEvent(result)
 
     expect(event.label).toContain('2 条切换观测 · 首条 设备报告时间 12-31 23:59:59 / 对端 abcd-ef01-2345 / In RSSI 54 / Out RSSI 0')
     expect(event.timestamp).toBe('2026-12-22T12:34:56.123456789Z')
     expect(event.time_semantic).toBe('receive_time')
+    expect(event.switch_observations).toEqual(observations)
+    expect(event.raw_reference).toMatchObject({ task_id: '33', collection_id: '34', receipt_sha256: 'c'.repeat(64) })
+    expect(event.details).toMatchObject({ assignment_status: 'MATCHED', assignment_ids: '81' })
+
+    if (!('observations' in result.fact)) throw new Error('expected MR fact')
+    result.fact = { ...result.fact, outcome: 'RAW_ONLY' }
+    expect(nativeVehicleHistoryTimelineEvent(result).switch_observations).toBeUndefined()
   })
 
   it('reports channel utilization peaks while distinguishing zero and missing data', () => {
