@@ -370,6 +370,44 @@ def test_stale_generation_and_completed_task_never_backfill(native_mr):
     assert raw.read_bytes()==_RESPONSE
 
 
+def test_generation_retired_after_admission_keeps_terminal_history_without_replacing_current(native_mr, monkeypatch):
+    from netconsole.application.rail_transit import v2_persistent_mr_mesh_link as application
+
+    site, slot, raw, _, _, confirm = native_mr
+    approval = confirm()
+    newer_generation = site.enroll_source_generation(slot.target.source.source_id)
+    newer_current = (
+        slot.target.device_id, slot.target.address_id, slot.target.role, slot.target.source.source_id,
+        newer_generation, 99, 100, 1797897600123456790, "a" * 64, "[]",
+    )
+    with closing(site._open("dynamic", writable=True)) as db, db:
+        db.execute(
+            "INSERT INTO mr_mesh_link_current VALUES(?,?,?,?,?,?,?,?,?,?)", newer_current,
+        )
+    with closing(site._open("tasks", writable=True)) as db, db:
+        db.execute("UPDATE tasks SET state='RUNNING' WHERE task_id=?", (slot.task_id,))
+
+    # Model a generation change after the in-flight operation's last admission
+    # check and before its terminal Tasks/History/Dynamic transaction.
+    monkeypatch.setattr(
+        application, "current_mr_mesh_scope",
+        lambda *_args, **_kwargs: ("192.0.2.12", "RUNNING"),
+    )
+    assert mesh.project_mr_mesh(approval) == 2
+
+    with closing(site._open("dynamic")) as db:
+        current = db.execute(
+            "SELECT * FROM mr_mesh_link_current WHERE device_id=? AND address_id=? AND role=?",
+            (slot.target.device_id, slot.target.address_id, slot.target.role),
+        ).fetchone()
+    assert current == newer_current
+    with closing(site._open("history")) as db:
+        assert db.execute(
+            "SELECT outcome,fact_count FROM collection_history_index WHERE task_id=?", (slot.task_id,),
+        ).fetchone() == ("OBSERVED", 2)
+    assert raw.read_bytes() == _RESPONSE
+
+
 def test_independently_approved_get_is_exact_and_has_no_inferred_device_clock(native_mr):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
