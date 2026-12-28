@@ -1,15 +1,23 @@
 from contextlib import contextmanager
+from hashlib import sha256
+from shutil import copyfile
 from types import SimpleNamespace
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from netconsole.application.rail_transit import v2_config_snapshot_capture as capture
+from netconsole.backend import v2_persistent_catalog as product
 from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER
 from netconsole.backend import v2_persistent_device_diagnostic as routes
 from netconsole.backend import v2_product_runtime_config_snapshot as owner_module
+from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+from netconsole.repositories.v2_config_snapshot_schema import upgrade_stopped_config_schema
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
+from test_v2_product_runtime_optical import ordinary  # noqa: F401
 from threading import Event
 import json
 import pytest
@@ -85,6 +93,109 @@ def test_device_diagnostic_accepts_registered_h3c_mobile_router_profile(monkeypa
         "software_major": "7",
         "software_release": "6607P20",
     }
+
+
+def test_product_reopens_raw_only_diagnostic_at_exact_address(ordinary, monkeypatch, tmp_path):
+    site = ordinary.site
+    schema_backup = tmp_path / "diagnostic-schema-backup"
+    schema_backup.mkdir()
+    for domain in ("dynamic", "tasks", "history"):
+        name = f"{domain}.sqlite3"
+        copyfile(site.directory / name, schema_backup / name)
+    upgrade_stopped_config_schema(
+        _ReadOnlySite(site.directory, site.site_id, Event()), backup_root=schema_backup,
+        recheck_stopped=lambda: True, capability="DEVICE_DIAGNOSTIC_SCHEMA_V1",
+    )
+    device = site.register_device("Diagnostic switch", kind="switch")
+    primary = site.register_management_address(device, "PRIMARY", "192.0.2.81")
+    backup = site.register_management_address(device, "BACKUP", "192.0.2.82")
+    endpoint = "/api/v2/integer/catalog/device-diagnostic/collect"
+    history_path = "/api/v2/integer/tasks/history"
+    operation = "DEVICE_DIAGNOSTIC"
+    budget = ResourceBudget()
+
+    class Session:
+        host = "192.0.2.82"
+
+        def send_command_timing(self, command, **_kwargs):
+            return f"synthetic output for {command}"
+
+    monkeypatch.setattr(capture, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.setattr(owner_module, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.setattr(owner_module, "_open_direct", lambda *_a, **_kw: (Session(), object()))
+    monkeypatch.setattr(owner_module, "_close_owned", lambda *_: None)
+    publish = owner_module._publish_approved_empty_pair
+    monkeypatch.setattr(owner_module, "_publish_approved_empty_pair", lambda *a, **kw: publish(
+        *a, **kw, write_and_flush=lambda path, payload: path.write_bytes(payload),
+    ))
+
+    @contextmanager
+    def live_scope(_enrollment, **_kwargs):
+        view = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
+        try:
+            yield view
+        finally:
+            view.closed.set()
+
+    monkeypatch.setattr(product, "open_pinned_live_static_catalog_scope", live_scope)
+
+    def make_owner(runtime):
+        return owner_module.ProductRuntimeConfigSnapshotCoordinator(
+            runtime, operation, budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
+        )
+
+    def open_product(runtime, owner, launch, token):
+        return product.open_v2_persistent_catalog(
+            runtime.enrollment, session_token=token, launch_id=launch,
+            live_static_enrollment=runtime.live_static_enrollment, runtime_admission=runtime,
+            runtime_finite_owners={operation: owner},
+        )
+
+    owner = make_owner(ordinary.runtime)
+    scope = {"site_id": str(site.site_id), "requested_launch_id": ordinary.launch}
+    target = {"device_id": str(device), "address_id": str(backup)}
+    request_id = "b" * 32
+
+    prepared = owner.prepare(device, backup, request_id)
+    assert prepared["role"] == "BACKUP"
+    owner.provide(request_id, prepared, 22, "fixture", "synthetic")
+    with open_product(ordinary.runtime, owner, ordinary.launch, "c" * 32) as app, TestClient(app) as client:
+        collected = client.post(endpoint, params=scope | target, headers={
+            DESKTOP_SESSION_HEADER: "c" * 32, "x-netconsole-device-diagnostic-request": request_id,
+        })
+        assert collected.status_code == 200, collected.text
+        capture_result = collected.json()
+        assert capture_result["status"] == "raw_only"
+        raw_before_restart = owner.read_collection_evidence(int(capture_result["task_id"])).payload
+    owner.request_shutdown()
+    assert owner.shutdown_drained
+
+    cold_launch = "e" * 32
+    cold_runtime = ProductRuntimeAdmission(ordinary.runtime._selection, ordinary.runtime._receipt, cold_launch)
+    cold_owner = make_owner(cold_runtime)
+    assert cold_owner.latest_task_id(device, backup) is None
+    cold_scope = scope | {"requested_launch_id": cold_launch}
+    params = cold_scope | target | {"operation": operation, "role": "BACKUP", "limit": 50}
+    headers = {DESKTOP_SESSION_HEADER: "d" * 32}
+    with open_product(cold_runtime, cold_owner, cold_launch, "d" * 32) as app, TestClient(app) as client:
+        response = client.get(history_path, params=params, headers=headers)
+        assert response.status_code == 200, response.text
+        assert len(response.json()["items"]) == 1
+        row = response.json()["items"][0]
+        assert (row["state"], row["outcome"], row["fact_count"]) == ("RAW_ONLY", "RAW_ONLY", None)
+        assert (str(row["task_id"]), str(row["session_id"]), row["raw_receipt_sha256"]) == (
+            capture_result["task_id"], capture_result["session_id"], capture_result["raw_receipt_sha256"],
+        )
+        wrong_address = client.get(history_path, params=params | {"address_id": str(primary), "role": "PRIMARY"}, headers=headers)
+        assert wrong_address.status_code == 200 and wrong_address.json()["items"] == []
+        raw = client.get(f"{history_path}/{row['task_id']}/raw", params=cold_scope | {
+            "session_id": str(row["session_id"]), "receipt_sha256": row["raw_receipt_sha256"],
+        }, headers=headers)
+        assert raw.status_code == 200, raw.text
+        assert raw.content == raw_before_restart
+        assert raw.headers["cache-control"] == "no-store"
+        assert raw.headers["x-netconsole-raw-receipt-sha256"] == row["raw_receipt_sha256"]
+        assert raw.headers["x-netconsole-raw-payload-sha256"] == sha256(raw_before_restart).hexdigest()
 
 
 def test_device_diagnostic_route_requires_exact_private_native_dispatch(monkeypatch, tmp_path):
