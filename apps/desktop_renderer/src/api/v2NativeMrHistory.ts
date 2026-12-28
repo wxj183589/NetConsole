@@ -9,7 +9,12 @@ export type MrHistoryTarget = Omit<HistorySelection,'kind'>
 export interface MrHistoryCursor { received_ns:string; task_id:string|number }
 export interface MrObservation {ordinal:number;raw_line_number?:number;peer_name:string;peer_mac:string;bssid:string;interface:string;reported_link_state:string;rssi:number;radio_mode:string;reported_online_time:string}
 export interface AcObservation {ordinal:number;device_clock:string|null;local_ap_name:string;peer_name:string;peer_mac:string;local_mac:string;reported_link_state:string;rssi:number|null;rx_packets:string|number;tx_packets:string|number}
-export interface MrCommand extends MrHistoryCursor {terminal_at_ns?:string;session_id:string|number;source_id:string|number;generation_id:string|number;observed_address:string;observations:(MrObservation|AcObservation)[]}
+export interface MrCommand extends MrHistoryCursor {
+  terminal_at_ns?:string;session_id:string|number;source_id:string|number;generation_id:string|number
+  observed_address:string;observations:(MrObservation|AcObservation)[]
+  site_id?:string|number;device_id?:string|number;address_id?:string|number;historical_role?:string;origin?:string
+  raw_sha256?:string;raw_receipt_sha256?:string;original_receipt_sha256?:string
+}
 type MeshOperation='MR_MESH_LINK'|'AC_MESH_LINK'
 function validMeshObservation(row:MrObservation|AcObservation,i:number,operation:MeshOperation){
   return !!row&&row.ordinal===i+1&&[row.peer_name,row.peer_mac,row.reported_link_state].every(v=>typeof v==='string')&&
