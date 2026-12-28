@@ -179,6 +179,96 @@ it('merges independent local and peer Mesh commands by original receive nanoseco
   wrapper.unmount()
 })
 
+it('reads and saves the selected local MR command by its original task, session and receipt', async () => {
+  const local = { ...targets[0]!, kind: 'MR_MESH_LINK' as const, peer: false }
+  const peer = { ...local, peer: true }
+  const ns = BigInt(Date.parse(binding.from)) * 1_000_000n
+  const payload = new TextEncoder().encode('original second command')
+  const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', payload)),
+    byte => byte.toString(16).padStart(2, '0')).join('')
+  const observed = {
+    site_id: Number(binding.siteId), device_id: Number(binding.deviceId), address_id: Number(local.addressId),
+    historical_role: local.role, origin: 'NATIVE_CAPTURE', source_id: 4, generation_id: 7,
+    observed_address: local.address, raw_sha256: digest,
+    observations: [{ ordinal: 1, peer_name: 'AP', peer_mac: '01:02:03:04:05:06',
+      reported_link_state: 'CONNECTED', rssi: -41, bssid: 'abc', interface: 'wlan1',
+      radio_mode: 'mesh', reported_online_time: '30' }],
+  }
+  const first = { ...observed, received_ns: String(ns + 1n), task_id: 21, session_id: 31,
+    raw_receipt_sha256: 'a'.repeat(64), original_receipt_sha256: 'a'.repeat(64) }
+  const second = { ...observed, received_ns: String(ns + 2n), task_id: 22, session_id: 32,
+    raw_receipt_sha256: 'b'.repeat(64), original_receipt_sha256: 'b'.repeat(64) }
+  const incomplete = { ...second, received_ns: String(ns + 3n), task_id: 23, original_receipt_sha256: undefined }
+  const returned = { ...second, received_ns: String(ns + 4n), task_id: 24 }
+  mesh.mockImplementation(async (_selection, options) => ({
+    items: options.peer ? [returned] : [first, second, incomplete], has_more: false, next_cursor: null,
+  }))
+  const rawResponse = (body: Uint8Array<ArrayBuffer> | string, receipt: string) => new Response(body, {
+    headers: { 'cache-control': 'no-store', 'x-netconsole-raw-receipt-sha256': receipt,
+      'x-netconsole-raw-payload-sha256': digest },
+  })
+  let resolveFirst!: (response: Response) => void
+  const fetchRaw = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>()
+    .mockImplementationOnce(() => new Promise(resolve => { resolveFirst = resolve }))
+    .mockResolvedValueOnce(rawResponse('changed bytes', second.raw_receipt_sha256))
+    .mockResolvedValueOnce(rawResponse(payload, second.raw_receipt_sha256))
+  vi.stubGlobal('fetch', fetchRaw)
+  download.mockReset().mockResolvedValueOnce({ status: 'cancelled' }).mockResolvedValueOnce({ status: 'saved' })
+  const wrapper = mount(GroundNativeMultiAddressHistory, { props: { targets: [local, peer] },
+    global: { stubs: { ElButton: button, HistoryV2TimeNavigator: true } } })
+  const read = '[data-testid="multi-mr-raw-read"]', save = '[data-testid="multi-mr-raw-save"]'
+  const preview = '[data-testid="multi-mr-raw-preview"]'
+  const exactQuery = (session: number, receipt: string) => ({
+    site_id: binding.siteId, requested_launch_id: binding.launchId, device_id: binding.deviceId,
+    address_id: local.addressId, role: local.role, session_id: String(session), receipt_sha256: receipt,
+  })
+  try {
+    await flushPromises()
+    const [older, newer, unverified, peerRow] = wrapper.findAll('ol > li')
+    expect(fetchRaw).not.toHaveBeenCalled()
+    expect(download).not.toHaveBeenCalled()
+    await older!.get('button').trigger('click')
+    await wrapper.get(read).trigger('click')
+    const [path, requestOptions] = fetchRaw.mock.calls[0]!
+    const url = new URL(String(path), 'http://localhost')
+    expect(url.pathname).toBe('/api/v2/integer/history-index/mr-mesh/21/result/raw')
+    expect(Object.fromEntries(url.searchParams)).toEqual(exactQuery(first.session_id, first.raw_receipt_sha256))
+
+    await newer!.get('button').trigger('click')
+    expect(requestOptions?.signal?.aborted).toBe(true)
+    resolveFirst(rawResponse(payload, first.raw_receipt_sha256))
+    await flushPromises()
+    expect(wrapper.find(preview).exists()).toBe(false)
+    await wrapper.get(read).trigger('click')
+    await expect.poll(() => wrapper.findAll('[role="alert"]')[0]?.text()).toContain('核证失败')
+    expect(wrapper.find(preview).exists()).toBe(false)
+    await wrapper.get(read).trigger('click')
+    await expect.poll(() => wrapper.findAll(preview)[0]?.text()).toBe('original second command')
+    const secondRead = new URL(String(fetchRaw.mock.calls[2]?.[0]), 'http://localhost')
+    expect(secondRead.pathname).toBe('/api/v2/integer/history-index/mr-mesh/22/result/raw')
+    expect(Object.fromEntries(secondRead.searchParams)).toEqual(exactQuery(second.session_id, second.raw_receipt_sha256))
+
+    await wrapper.get(save).trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('已取消保存。')
+    await wrapper.get(save).trigger('click'); await flushPromises()
+    expect(download).toHaveBeenCalledTimes(2)
+    expect(download).toHaveBeenLastCalledWith(expect.objectContaining({
+      apiPath: '/api/v2/integer/history-index/mr-mesh/22/result/raw',
+      query: exactQuery(second.session_id, second.raw_receipt_sha256),
+    }))
+    expect(wrapper.text()).toContain('完整原始回显已保存。')
+
+    await unverified!.get('button').trigger('click')
+    expect(wrapper.find(read).exists()).toBe(false)
+    expect(wrapper.find(preview).exists()).toBe(false)
+    await peerRow!.get('button').trigger('click')
+    expect(wrapper.find(save).exists()).toBe(false)
+  } finally {
+    wrapper.unmount()
+    vi.unstubAllGlobals()
+  }
+})
+
 it('resumes across midnight at the exact first nanosecond of the next address page and preserves unparsed logs', async () => {
   const start = '2026-12-21T23:59:59.999Z', midnight = '2026-12-22T00:00:00.000Z', end = '2026-12-22T00:00:00.001Z'
   const ns = BigInt(Date.parse(midnight)) * 1_000_000n

@@ -6,7 +6,11 @@ import { getEnrolledSyslogHistory, type CopySyslogCursor, type MappedSyslogFact 
 import V2SyslogRadioEventCell from '../../views/devices/V2SyslogRadioEventCell.vue'
 import HistoryV2TimeNavigator from '../charts/HistoryV2TimeNavigator.vue'
 import { observationPageMarkers } from './nativeHistoryPageNavigation'
-import {getNativeMrHistory,meshObservationDownloadRequest,type MrCommand,type MrHistoryCursor} from '../../api/v2NativeMrHistory'
+import { integerQuickPingIdText } from '../../api/v2IntegerCatalog'
+import {
+  getNativeMrHistory, getNativeMeshExactRaw, meshExactRawDownloadRequest, meshObservationDownloadRequest,
+  type ExactMeshResultTarget, type MrCommand, type MrHistoryCursor,
+} from '../../api/v2NativeMrHistory'
 import {downloadBackendResource} from '../../platform/runtime'
 import { syslogMessageDownloadRequest } from '../../api/v2WmeshEventExport'
 import { v2UnattendedHistoryDownloadRequest } from '../../api/v2UnattendedExport'
@@ -64,6 +68,74 @@ const pageReadComplete=computed(()=>page.value>0&&!loading.value&&!failed.value&
 const failedTargets=ref<string[]>([])
 const targetCount=computed(()=>new Set(props.targets.map(t=>t.deviceId+':'+t.addressId)).size)
 const focused=ref<string|null>(null)
+const selectedMrRaw = computed<{ target: ExactMeshResultTarget; digest: string } | undefined>(() => {
+  const row = rows.value.find(row => rowKey(row) === focused.value)
+  if (row?.kind !== 'MESH' || row.target.kind !== 'MR_MESH_LINK' || row.target.peer) return
+  const { target, item } = row
+  const taskId = integerQuickPingIdText(item.task_id), sessionId = integerQuickPingIdText(item.session_id)
+  const receiptSha256 = item.raw_receipt_sha256, digest = item.raw_sha256
+  if (item.origin !== 'NATIVE_CAPTURE' || integerQuickPingIdText(item.site_id) !== target.siteId
+    || integerQuickPingIdText(item.device_id) !== target.deviceId || integerQuickPingIdText(item.address_id) !== target.addressId
+    || item.historical_role !== target.role || !taskId || !sessionId || !receiptSha256 || !digest
+    || !/^[a-f0-9]{64}$/.test(receiptSha256) || !/^[a-f0-9]{64}$/.test(digest)
+    || item.original_receipt_sha256 !== receiptSha256) return
+  return {
+    target: { siteId: target.siteId, launchId: target.launchId, deviceId: target.deviceId, addressId: target.addressId,
+      address: item.observed_address, role: target.role, operation: target.kind, taskId, sessionId, receiptSha256,
+      outcome: 'OBSERVED', factCount: item.observations.length },
+    digest,
+  }
+})
+const mrRawPreview = ref(''), mrRawReadFailed = ref(false), mrRawLoading = ref(false)
+const mrRawSaving = ref(false), mrRawSaveNotice = ref('')
+let mrRawRequest: AbortController | undefined
+function clearMrRaw() {
+  mrRawRequest?.abort()
+  mrRawRequest = undefined
+  mrRawLoading.value = false
+  mrRawPreview.value = ''
+  mrRawReadFailed.value = false
+  mrRawSaveNotice.value = ''
+}
+watch(selectedMrRaw, clearMrRaw, { flush: 'sync' })
+async function readMrRaw() {
+  const selected = selectedMrRaw.value
+  if (!selected || mrRawLoading.value || loading.value) return
+  const pending = mrRawRequest = new AbortController()
+  const current = () => mrRawRequest === pending && !pending.signal.aborted
+  mrRawLoading.value = true
+  mrRawPreview.value = ''
+  mrRawReadFailed.value = false
+  try {
+    const bytes = await getNativeMeshExactRaw(selected.target, selected.digest, pending.signal)
+    if (!current()) return
+    const preview = bytes.slice(0, 64 * 1024)
+    mrRawPreview.value = new TextDecoder().decode(preview)
+      + (preview.length < bytes.length ? '\n【仅显示前 64 KiB，完整原始响应已核证】' : '')
+  } catch {
+    if (current()) mrRawReadFailed.value = true
+  } finally {
+    if (current()) {
+      mrRawRequest = undefined
+      mrRawLoading.value = false
+    }
+  }
+}
+async function saveMrRaw() {
+  const selected = selectedMrRaw.value
+  if (!selected || mrRawSaving.value || loading.value) return
+  const current = () => visible && selectedMrRaw.value === selected
+  const failure = '保存原始回显失败，请重试。'
+  mrRawSaving.value = true
+  mrRawSaveNotice.value = ''
+  try {
+    const result = await downloadBackendResource(meshExactRawDownloadRequest(selected.target))
+    if (current()) mrRawSaveNotice.value = result.status === 'saved' ? '完整原始回显已保存。'
+      : result.status === 'cancelled' ? '已取消保存。' : result.status === 'started' ? '已发起下载，尚未确认保存。' : failure
+  } catch {
+    if (current()) mrRawSaveNotice.value = failure
+  } finally { mrRawSaving.value = false }
+}
 function targetLabel(target:Target){
   const source=target.kind==='QUICK_PING'?'快速 Ping':target.kind==='HEARTBEAT'?'Heartbeat':target.kind==='SYSLOG'?'Syslog':target.kind==='MR_MESH_LINK'?'MR Mesh-Link':'AC Mesh-Link'
   return `${source} · ${target.name} · ${target.address}${'peer' in target ? (target.peer ? ' · 其他电脑回传' : ' · 本机') : ''}`
@@ -290,7 +362,7 @@ async function manualNext(){
   playhead.value=order(rows.value[0]!)[0]!
 }
 watch(()=>props.targets,resetFull,{immediate:true,flush:'sync'})
-onBeforeUnmount(()=>{visible=false;stop()})
+onBeforeUnmount(()=>{visible=false;stop();clearMrRaw()})
 const time=(stamp:string)=>formatBusinessDateTime(stamp)+'.'+String(new Date(stamp).getUTCMilliseconds()).padStart(3,'0')
 function logTime(ns:string){
   const value=BigInt(ns)
@@ -412,6 +484,15 @@ function toggleMeshDetail(row: Extract<Row,{kind:'MESH'}>){
               <template v-if="'local_ap_name' in obs"> · 本端 {{obs.local_ap_name}} · MAC {{obs.local_mac}} · RX {{obs.rx_packets}} / TX {{obs.tx_packets}} · 设备报告时间 {{obs.device_clock??'未报告'}}</template>
               <template v-else> · {{obs.interface}} · {{obs.radio_mode}} · 在线时长 {{obs.reported_online_time}} · BSSID {{obs.bssid}}</template>
             </li></ul>
+            <template v-if="selectedMrRaw">
+              <el-button link :disabled="loading || mrRawLoading" :loading="mrRawLoading"
+                data-testid="multi-mr-raw-read" @click="readMrRaw">读取原始回显</el-button>
+              <el-button link :disabled="loading || mrRawSaving" :loading="mrRawSaving"
+                data-testid="multi-mr-raw-save" @click="saveMrRaw">保存完整原始回显</el-button>
+              <p v-if="mrRawReadFailed" role="alert">原始回显核证失败，请重试。</p>
+              <p v-if="mrRawSaveNotice" role="status">{{ mrRawSaveNotice }}</p>
+              <pre v-if="mrRawPreview" class="history-raw-preview" data-testid="multi-mr-raw-preview">{{ mrRawPreview }}</pre>
+            </template>
           </div>
         </template>
       </li>
@@ -422,4 +503,5 @@ function toggleMeshDetail(row: Extract<Row,{kind:'MESH'}>){
 </template>
 <style scoped>
 .multi-history{border:1px solid var(--el-border-color-light);padding:12px;border-radius:8px}.multi-history ol{max-height:420px;overflow:auto}.multi-history li{padding:4px}.focused{background:var(--el-color-primary-light-9)}.multi-history p{font-size:13px;color:var(--el-text-color-secondary)}
+.history-raw-preview { max-height: 16rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>
