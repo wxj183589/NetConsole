@@ -3,7 +3,9 @@ import { computed,onBeforeUnmount,onMounted,ref,watch } from 'vue'
 import { getRuntimeConfig,getPlatformRuntimeStatus,onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { activeSiteContext,siteContextState } from '../../stores/siteContext'
 import { getIntegerInventoryDetail,listIntegerInventory,type InventoryDevice,type InventoryDetail } from '../../api/v2DeviceInventory'
-import {readMeshCycle,readOnlineMrSession,startMeshCycle,stopMeshCycle,type MeshCycleOperation,type MeshCycleState,type MeshCycleFailure,type OnlineMrSessionPage,type OnlineMrSessionRound} from '../../api/v2MeshCycle'
+import {listOnlineMrSessionHistory,readMeshCycle,readOnlineMrSession,startMeshCycle,stopMeshCycle,
+  type MeshCycleOperation,type MeshCycleState,type MeshCycleFailure,type OnlineMrSessionHistoryPage,
+  type OnlineMrSessionPage,type OnlineMrSessionRound} from '../../api/v2MeshCycle'
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 import type { V2MeshBatchTarget } from '../../../../desktop_electron/src/shared/bridge'
 import type { ExactMeshResultTarget, MrHistoryTarget } from '../../api/v2NativeMrHistory'
@@ -19,6 +21,8 @@ const historyMember=ref<{cycleId:string;target:V2MeshBatchTarget}>(),historyRang
 const stopUncertain=ref<string|null>(null)
 const onlineSessionId=ref(''),onlineSession=ref<OnlineMrSessionPage>(),sessionEvidence=ref<ExactMeshResultTarget>()
 const sessionLoading=ref(false),sessionError=ref('')
+const sessionHistory=ref<OnlineMrSessionHistoryPage>(),sessionHistoryLoading=ref(false),sessionHistoryError=ref('')
+const sessionDate=(ns:string)=>new Date(Number(BigInt(ns)/1_000_000n)).toLocaleString()
 const busy=ref(false),catalogLoading=ref(false),error=ref('')
 const supported=()=>getRuntimeConfig().v2RuntimeCollectionOperations??[]
 const kind=()=>operation.value==='ac-mesh-link'?'ac':'mr'
@@ -60,7 +64,7 @@ function confirmCycleState(state:MeshCycleState){
   if(stopUncertain.value===state.cycle_id&&!state.active&&state.state!=='drain_unconfirmed')stopUncertain.value=null
 }
 let generation=0,request:AbortController|undefined,detailRequest:AbortController|undefined,pollRequest:AbortController|undefined,stopRequest:AbortController|undefined,timer:ReturnType<typeof setTimeout>|undefined
-let sessionRequest:AbortController|undefined
+let sessionRequest:AbortController|undefined,sessionHistoryRequest:AbortController|undefined
 let removeStatus:(()=>void)|undefined,disposed=false
 function clear(){
   generation++;request?.abort();detailRequest?.abort();cancelPoll();stopRequest?.abort();stopRequest=undefined
@@ -68,7 +72,23 @@ function clear(){
   closeHistory();stopUncertain.value=null;radio.value=undefined
   sessionRequest?.abort();sessionRequest=undefined;onlineSessionId.value='';onlineSession.value=undefined
   sessionEvidence.value=undefined;sessionError.value='';sessionLoading.value=false
+  sessionHistoryRequest?.abort();sessionHistoryRequest=undefined;sessionHistory.value=undefined
+  sessionHistoryLoading.value=false;sessionHistoryError.value=''
   busy.value=false;catalogLoading.value=false;error.value='';available.value=false;statusVerified.value=false
+}
+async function loadSessionHistory(beforeId:string|null=null){
+  const binding=scope(),epoch=generation
+  if(!binding||operation.value!=='mr-mesh-link'||sessionHistoryLoading.value)return
+  const call=sessionHistoryRequest=new AbortController()
+  sessionHistoryLoading.value=true;sessionHistoryError.value=''
+  try{
+    const page=await listOnlineMrSessionHistory(binding,beforeId,call.signal)
+    if(epoch===generation&&sessionHistoryRequest===call&&!call.signal.aborted)sessionHistory.value=page
+  }catch{
+    if(epoch===generation&&sessionHistoryRequest===call&&!call.signal.aborted)sessionHistoryError.value='无法读取本局点的 MR 历史会话'
+  }finally{
+    if(sessionHistoryRequest===call){sessionHistoryRequest=undefined;sessionHistoryLoading.value=false}
+  }
 }
 async function loadOnlineSession(id=onlineSessionId.value.trim(),afterRound=0){
   const binding=scope(),epoch=generation
@@ -190,7 +210,10 @@ async function stop(){
 }
 function initialize(){
   clear();available.value=!!scope()
-  if(available.value){void load();void poll()}
+  if(available.value){
+    void load();void poll()
+    if(operation.value==='mr-mesh-link')void loadSessionHistory()
+  }
 }
 watch(operation,initialize)
 watch([activeSiteContext,siteContextState],initialize)
@@ -237,6 +260,23 @@ onBeforeUnmount(()=>{disposed=true;clear();removeStatus?.()})
     </section>
     <section v-if="operation==='mr-mesh-link'&&available" class="session-readback" data-testid="online-mr-session-readback">
       <div class="toolbar">
+        <h2>MR 历史会话</h2>
+        <el-button :disabled="sessionHistoryLoading" data-testid="online-mr-session-history-refresh" @click="loadSessionHistory()">刷新</el-button>
+        <span v-if="sessionHistoryLoading" role="status">正在读取历史会话</span>
+      </div>
+      <el-alert v-if="sessionHistoryError" :title="sessionHistoryError" type="warning" :closable="false"/>
+      <template v-if="sessionHistory">
+        <div v-if="sessionHistory.items.length" class="session-history-items">
+          <div v-for="session in sessionHistory.items" :key="session.online_session_id" class="status" data-testid="online-mr-session-history-item">
+            <span>{{sessionDate(session.created_at_ns)}} · {{session.target.address}} · {{session.target.role==='PRIMARY'?'主管理':'备用'}} · {{sessionStates[session.state]}}</span>
+            <el-button :disabled="sessionLoading" data-testid="online-mr-session-history-open" @click="loadOnlineSession(session.online_session_id)">查看轮次</el-button>
+          </div>
+        </div>
+        <p v-if="!sessionHistory.items.length" role="status">本局点暂无已保存的 MR 历史会话。</p>
+        <el-button v-if="sessionHistory.next_session_id!==null" :disabled="sessionHistoryLoading" data-testid="online-mr-session-history-next"
+          @click="loadSessionHistory(sessionHistory.next_session_id)">更早会话</el-button>
+      </template>
+      <div class="toolbar">
         <el-input v-model="onlineSessionId" aria-label="在线 MR 会话 ID" placeholder="在线 MR 会话 ID" maxlength="19" inputmode="numeric"
           :disabled="sessionLoading" @keyup.enter="loadOnlineSession()"/>
         <el-button :disabled="sessionLoading||!onlineSessionId.trim()" data-testid="online-mr-session-query" @click="loadOnlineSession()">只读回查</el-button>
@@ -282,5 +322,6 @@ onBeforeUnmount(()=>{disposed=true;clear();removeStatus?.()})
 </template>
 <style scoped>
 .mr-workspace{padding:16px;display:flex;flex-direction:column;gap:12px}.toolbar,.status{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.toolbar .el-select,.toolbar .el-input{width:210px}.status{padding:10px;border:1px solid var(--el-border-color-light)}header p{color:var(--nc-text-secondary)}
-.session-readback{display:flex;flex-direction:column;align-items:flex-start;gap:8px}.session-readback p{margin:0}
+.session-readback{display:flex;flex-direction:column;align-items:flex-start;gap:8px}.session-readback h2,.session-readback p{margin:0}
+.session-history-items{width:100%;max-block-size:min(42vh,18rem);overflow:auto}
 </style>

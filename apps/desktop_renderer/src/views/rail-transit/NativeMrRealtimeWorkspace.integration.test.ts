@@ -27,6 +27,7 @@ it('binds Channel Busy to a selected Radio and its own history and exact stop',a
     last:{task_id:'31',session_id:'32',outcome:'OBSERVED',fact_count:2,raw_receipt_sha256:'d'.repeat(64),observed_at_ns:'1766505600123456789'}}
   m.start.mockImplementation(async()=>{state='waiting';return {status:'accepted',cycleId}})
   m.api.mockImplementation(async(path:string,options:RequestInit={})=>{
+    if(path.includes('/sessions?'))return {...binding,items:[],next_session_id:null}
     if(path.includes('/catalog/devices?')){expect(path).toContain('kind=mr');return {...binding,items:[device],has_more:false,next_cursor:null}}
     if(path.includes('/catalog/devices/21'))return {...binding,device,addresses:{items:[{address_id:23,role:'BACKUP',address:'192.0.2.2'}],has_more:false,next_cursor:null}}
     if(path.includes('/mesh-cycle/mr-channel-busy/stop?')){
@@ -72,6 +73,7 @@ it('ordinary mature route selects registered backup, starts actual private cycle
     ...(state==='idle'?{}:{online_session_id:'539'})})
   m.start.mockImplementation(async()=>{state='waiting';return {status:'accepted',cycleId}})
   m.api.mockImplementation(async(path:string,options:RequestInit={})=>{
+    if(path.includes('/sessions?'))return {...binding,items:[],next_session_id:null}
     if(path.includes('/catalog/devices?'))return {...binding,items:[device],has_more:false,next_cursor:null}
     if(path.includes('/catalog/devices/21'))return {...binding,device,addresses:{items:[{address_id:22,role:'PRIMARY',address:'192.0.2.1'},{address_id:23,role:'BACKUP',address:'192.0.2.2'}],has_more:false,next_cursor:null}}
     if(path.includes('/mesh-cycle/mr-mesh-link/stop?')){
@@ -111,7 +113,7 @@ it('ordinary mature route selects registered backup, starts actual private cycle
   }finally{wrapper.unmount()}
 })
 
-it('reads interrupted Online MR sessions by exact integer ID and opens only a selected proven round',async()=>{
+it('discovers interrupted sessions after restart and opens only their selected proven rounds',async()=>{
   setSiteContextMode('v2-product');setActiveSiteContext({site_id:'8',display_name:'Synthetic site',revision:m.launch})
   const binding={site_id:'8',launch_id:m.launch},proof='d'.repeat(64),savedAt='1766505600123456789'
   const target={device_id:'21',address_id:'23',role:'BACKUP',address:'192.0.2.2'}
@@ -119,7 +121,15 @@ it('reads interrupted Online MR sessions by exact integer ID and opens only a se
   const completed=Array.from({length:32},(_,index)=>({round_number:index+1,task_id:String(101+index),session_id:String(201+index),
     confirmed:true,state:'COMPLETED',outcome:'OBSERVED',fact_count:2,raw_receipt_sha256:proof,completed_at_ns:savedAt}))
   let mismatched=false
+  const history=Array.from({length:32},(_,index)=>({...persisted,online_session_id:String(539-index)}))
   m.api.mockImplementation(async(path:string,options:RequestInit={})=>{
+    if(path.includes('/sessions?')){
+      expect(path).toContain('requested_launch_id='+m.launch)
+      expect(options.method).toBeUndefined()
+      if(mismatched)return {...binding,items:[{...persisted,state:'RUNNING'}],next_session_id:null}
+      if(path.includes('before_session_id=508'))return {...binding,items:[{...persisted,online_session_id:'198'}],next_session_id:null}
+      return {...binding,items:history,next_session_id:'508'}
+    }
     if(path.includes('/catalog/devices?'))return {...binding,items:[],has_more:false,next_cursor:null}
     if(path.includes('/mesh-cycle/mr-mesh-link?'))return {...binding,cycle_id:null,state:'idle',target:null,active:false,period_seconds:null,rounds_started:0,rounds_completed:0,last:null,failure_reason:null}
     if(path.includes('/sessions/539?')){
@@ -140,10 +150,16 @@ it('reads interrupted Online MR sessions by exact integer ID and opens only a se
   try{
     await flushPromises()
     const archive=wrapper.get('[data-testid="online-mr-session-readback"]')
-    await archive.get('[aria-label="在线 MR 会话 ID"]').setValue('539')
-    const query=archive.get('[data-testid="online-mr-session-query"]')
-    await query.trigger('click');await flushPromises()
-    expect(archive.text()).toContain('因运行中断，排空未确认')
+    const input=archive.get('[aria-label="在线 MR 会话 ID"]')
+    expect((input.element as HTMLInputElement).value).toBe('')
+    const historyItems=archive.findAll('[data-testid="online-mr-session-history-item"]')
+    expect(historyItems).toHaveLength(32)
+    expect(historyItems[0].text()).toContain('192.0.2.2 · 备用 · 因运行中断，排空未确认')
+    expect(wrapper.text()).toContain('未启动')
+    expect(wrapper.find('[data-testid="mesh-cycle-online-session"]').exists()).toBe(false)
+    await historyItems[0].get('[data-testid="online-mr-session-history-open"]').trigger('click');await flushPromises()
+    expect((input.element as HTMLInputElement).value).toBe('539')
+    expect(archive.text()).toContain('MR 会话 539')
     expect(archive.findAll('[data-testid="online-mr-session-round"]')).toHaveLength(32)
     expect(archive.find('[data-testid="verified-history"]').exists()).toBe(false)
     await archive.findAll('[data-testid="online-mr-session-round-evidence"]')[0].trigger('click');await flushPromises()
@@ -151,8 +167,14 @@ it('reads interrupted Online MR sessions by exact integer ID and opens only a se
     await archive.get('[data-testid="online-mr-session-next"]').trigger('click');await flushPromises()
     expect(archive.get('[data-testid="online-mr-session-round"]').text()).toContain('终态未核对')
     expect(archive.find('[data-testid="verified-history"]').exists()).toBe(false)
+    await archive.get('[data-testid="online-mr-session-history-next"]').trigger('click');await flushPromises()
+    expect(archive.findAll('[data-testid="online-mr-session-history-item"]')).toHaveLength(1)
+    expect(archive.find('[data-testid="online-mr-session-history-next"]').exists()).toBe(false)
     mismatched=true
-    await query.trigger('click');await flushPromises()
+    await archive.get('[data-testid="online-mr-session-history-refresh"]').trigger('click');await flushPromises()
+    expect(archive.text()).toContain('无法读取本局点的 MR 历史会话')
+    expect(archive.findAll('[data-testid="online-mr-session-history-item"]')).toHaveLength(1)
+    await archive.get('[data-testid="online-mr-session-query"]').trigger('click');await flushPromises()
     expect(archive.text()).toContain('会话回查失败')
     expect(archive.find('[data-testid="online-mr-session-round"]').exists()).toBe(false)
     expect(m.start).not.toHaveBeenCalled()
@@ -167,6 +189,7 @@ it('reopens a running AC cycle from the same product page and cancels only its a
   let acState='running',defer=false,finish!:()=>void,oldSignal:AbortSignal|undefined
   const current=()=>({...binding,state:acState,active:acState==='running',cycle_id:cycleId,target,period_seconds:15,rounds_started:1,rounds_completed:0,failure_reason:null,last:null})
   m.api.mockImplementation(async(path:string,options:RequestInit={})=>{
+    if(path.includes('/sessions?'))return {...binding,items:[],next_session_id:null}
     if(path.includes('/catalog/devices?'))return {...binding,items:[],has_more:false,next_cursor:null}
     if(path.includes('/mesh-cycle/mr-mesh-link?'))return idle
     if(path.includes('/mesh-cycle/ac-mesh-link/stop?')){
@@ -217,6 +240,7 @@ it('collects two exact selected independent devices and retains per-device actua
       members:targets.map((target,i)=>({...base,state,active:state==='waiting',target,last:{task_id:String(40+i),session_id:String(50+i),outcome:state==='waiting'?'OBSERVED':'RAW_ONLY',fact_count:state==='waiting'?1:null,raw_receipt_sha256:String(i+1).repeat(64),observed_at_ns:'1766505600123456789'}}))}
   m.start.mockImplementation(async()=>{state='waiting';return {status:'accepted',cycleId}})
   m.api.mockImplementation(async(path:string,options:RequestInit={})=>{
+    if(path.includes('/sessions?'))return {...binding,items:[],next_session_id:null}
     if(path.includes('/catalog/devices?'))return {...binding,items:devices,has_more:false,next_cursor:null}
     if(path.includes('/catalog/devices/')){
       const i=path.includes('/21')?0:1,t=targets[i]

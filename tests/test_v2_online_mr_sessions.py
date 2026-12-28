@@ -13,6 +13,7 @@ from netconsole.repositories.v2_online_mr_sessions import (
     confirm_online_mr_round,
     create_online_mr_session,
     finish_online_mr_session,
+    list_online_mr_session_history,
     read_online_mr_session,
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
@@ -106,6 +107,28 @@ def test_lost_stopped_pin_rolls_back_both_tables(site, tmp_path):
         db.execute("CREATE TABLE mr_online_sessions (wrong INTEGER)")
     with pytest.raises(ValueError, match="partial or unsupported"):
         config_upgrade_needed(_Runtime(site), _CAPABILITY)
+
+
+def test_same_site_history_paginates_saved_sessions_without_the_live_cycle(site):
+    oldest = _start(site)
+    stopped = finish_online_mr_session(site, oldest, launch_id=_LAUNCH, state="STOPPED")
+    prior_unconfirmed = _start(site)
+    live = create_online_mr_session(site, launch_id=_REOPENED, address="192.0.2.10", period_seconds=30, **_TARGET)
+    tasks = site.directory / "tasks.sqlite3"
+    original = tasks.read_bytes()
+
+    first, cursor = list_online_mr_session_history(site, _REOPENED, limit=1)
+    assert first == (prior_unconfirmed,) and cursor == prior_unconfirmed.online_session_id
+    assert first[0].read_state(_REOPENED) == "INTERRUPTED"
+    second, cursor = list_online_mr_session_history(site, _REOPENED, before_id=cursor, limit=1)
+    assert second == (stopped,) and cursor is None
+    assert list_online_mr_session_history(site, _REOPENED, before_id=stopped.online_session_id) == ((), None)
+    assert list_online_mr_session_history(site, _LAUNCH)[0] == (live, stopped)
+    with pytest.raises(ValueError):
+        list_online_mr_session_history(site, _REOPENED, before_id=True)
+    with pytest.raises(ValueError):
+        list_online_mr_session_history(site, _REOPENED, limit=33)
+    assert tasks.read_bytes() == original
 
 
 def test_restart_reads_only_exact_ordered_rounds_and_keeps_interruption(site):

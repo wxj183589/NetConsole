@@ -2029,6 +2029,8 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             assert page.status_code==200 and page.headers["cache-control"]=="no-store",page.text
             page=page.json()
             assert page["state"]=="RUNNING" and page["target"]==target and page["next_round"]==1
+            history = client.get(f"{cycle_path}/sessions", params=cycle_params)
+            assert history.status_code == 200 and history.json()["items"] == []
             head,=page["items"]
             assert head["round_number"]==1 and head["confirmed"]
             assert (head["task_id"],head["session_id"],head["raw_receipt_sha256"])==tuple(
@@ -2064,7 +2066,24 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             cold_scope=cycle_params|{"requested_launch_id":cold_launch}
             with TestClient(cold_app) as cold:
                 assert cold.get(online_url,params=cold_scope).status_code==401
+                session_list_url = f"{cycle_path}/sessions"
+                assert cold.get(session_list_url, params=cold_scope).status_code == 401
                 cold.headers["x-test-session"]="fixture"
+                history = cold.get(session_list_url, params=cold_scope)
+                assert history.status_code == 200 and history.headers["cache-control"] == "no-store"
+                assert [(item["online_session_id"], item["state"], item["target"])
+                        for item in history.json()["items"]] == [
+                            (str(interrupted.online_session_id), "INTERRUPTED", target), (online_id, "STOPPED", target),
+                        ]
+                assert history.json()["next_session_id"] is None
+                older = cold.get(session_list_url, params=cold_scope | {"before_session_id": str(interrupted.online_session_id)})
+                assert [item["online_session_id"] for item in older.json()["items"]] == [online_id]
+                for invalid in ("0", "01", "9223372036854775808"):
+                    assert cold.get(session_list_url, params=cold_scope | {"before_session_id": invalid}).status_code == 400
+                duplicated = [*cold_scope.items(), ("before_session_id", "1"), ("before_session_id", "2")]
+                assert cold.get(session_list_url, params=duplicated).status_code == 400
+                assert cold.get(session_list_url, params=cold_scope | {"site_id": "9"}).status_code == 409
+                assert cold.get(session_list_url, params=cold_scope | {"requested_launch_id": launch}).status_code == 409
                 result=cold.get(online_url,params=cold_scope|{"after_round":"1"})
                 assert result.status_code==200,result.text
                 tail=result.json()

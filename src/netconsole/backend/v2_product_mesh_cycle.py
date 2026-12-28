@@ -17,7 +17,8 @@ from netconsole.backend.v2_product_runtime_mesh import OnlineMrRoundPreparationF
 from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_online_mr_sessions import (
-    confirm_online_mr_round, create_online_mr_session, finish_online_mr_session, read_online_mr_session,
+    confirm_online_mr_round, create_online_mr_session, finish_online_mr_session,
+    list_online_mr_session_history, read_online_mr_session,
 )
 from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task
 
@@ -471,6 +472,18 @@ class ProductMeshCycleGroup:
                 "failure_reason":reason,"last":None,"members":rows}
 
 
+def _online_session_summary(session, launch_id):
+    return {
+        "online_session_id": str(session.online_session_id),
+        "target": {"device_id": str(session.device_id), "address_id": str(session.address_id),
+                   "role": session.role, "address": session.address},
+        "period_seconds": session.period_seconds,
+        "state": session.read_state(launch_id),
+        "created_at_ns": str(session.created_at_ns),
+        "closed_at_ns": None if session.closed_at_ns is None else str(session.closed_at_ns),
+    }
+
+
 def install_runtime_mesh_cycles(app:FastAPI,site,launch_id,*,scheduler,mr,ac,channel_busy=None):
     owners={"mr-mesh-link":mr,"ac-mesh-link":ac,"mr-channel-busy":channel_busy}
     for owner in owners.values():
@@ -501,7 +514,33 @@ def install_runtime_mesh_cycles(app:FastAPI,site,launch_id,*,scheduler,mr,ac,cha
         return {"site_id":site_id,"launch_id":launch_id,**result}
 
     if mr is not None:
-        @app.get("/api/v2/integer/catalog/mesh-cycle/mr-mesh-link/sessions/{online_session_id}")
+        sessions_path = "/api/v2/integer/catalog/mesh-cycle/mr-mesh-link/sessions"
+
+        @app.get(sessions_path)
+        def session_history(request: Request, response: Response, site_id: str, requested_launch_id: str,
+                            before_session_id: str | None = None):
+            keys = ["site_id", "requested_launch_id"]
+            if before_session_id is not None:
+                keys.append("before_session_id")
+            check(request, response, "mr-mesh-link", site_id, requested_launch_id, keys)
+            try:
+                if before_session_id is not None and re.fullmatch(r"[1-9][0-9]{0,18}", before_session_id) is None:
+                    raise ValueError("invalid Online MR session cursor")
+                before_id = None if before_session_id is None else require_id(int(before_session_id))
+            except ValueError:
+                raise HTTPException(400, "invalid Online MR session cursor", headers=_NO_STORE) from None
+            try:
+                with mr._admission.hold_site() as (owned, _, __):
+                    sessions, next_id = list_online_mr_session_history(owned, launch_id, before_id=before_id)
+            except _ERRORS:
+                raise HTTPException(409, "Online MR session history unavailable", headers=_NO_STORE) from None
+            if not site.active():
+                raise HTTPException(503, "Mesh-Link cycle site ended", headers=_NO_STORE)
+            return {"site_id": site_id, "launch_id": launch_id,
+                    "items": [_online_session_summary(session, launch_id) for session in sessions],
+                    "next_session_id": None if next_id is None else str(next_id)}
+
+        @app.get(sessions_path + "/{online_session_id}")
         def session_read(request:Request,response:Response,online_session_id:str,site_id:str,
                          requested_launch_id:str,after_round:str|None=None,limit:str|None=None):
             keys=["site_id","requested_launch_id"]
@@ -536,12 +575,8 @@ def install_runtime_mesh_cycles(app:FastAPI,site,launch_id,*,scheduler,mr,ac,cha
                 for field in ("task_id","session_id","completed_at_ns"):
                     if item[field] is not None:item[field]=str(item[field])
                 items.append(item)
-            return {"site_id":site_id,"launch_id":launch_id,"online_session_id":online_session_id,
-                    "target":{"device_id":str(session.device_id),"address_id":str(session.address_id),
-                              "role":session.role,"address":session.address},"period_seconds":session.period_seconds,
-                    "state":session.read_state(launch_id),"created_at_ns":str(session.created_at_ns),
-                    "closed_at_ns":None if session.closed_at_ns is None else str(session.closed_at_ns),
-                    "items":items,"next_round":next_round}
+            return {"site_id": site_id, "launch_id": launch_id, **_online_session_summary(session, launch_id),
+                    "items": items, "next_round": next_round}
 
 
 def runtime_mesh_cycle_private_command(message,*,coordinators,site_id,launch_id,running,output):
