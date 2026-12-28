@@ -140,6 +140,17 @@ class RuntimeFitApOpticalOwner(ProductFitApOpticalOwner):
         # there is no second independent operator evidence directory.
         yield None
 
+    @contextmanager
+    def _hold_readback(self):
+        # Read the exact sealed evidence under the current approved Static
+        # generation. The original grant is still required for dispatch.
+        runtime = self._runtime_admission
+        target = self._runtime_binding.slot.capture.target.target
+        with runtime.hold_site() as scope, runtime.hold_local_source(scope[0]) as source:
+            if (source.source_id, source.generation_id) != (target.source_id, target.generation_id):
+                raise PermissionError("runtime optical readback source changed")
+            yield scope
+
     def _admit_task(self, site, grant):
         if grant != self._runtime_binding:
             raise PermissionError("runtime optical binding changed")
@@ -451,6 +462,18 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
             if self._blocked_previous():
                 raise RuntimeError("optical owner not drained")
             return super().prepare(device_id,address_id,request_id)
+
+    @contextmanager
+    def hold_fit_ap_reassignment(self):
+        """Fence prepared owners while the Static writer reserves the native guard."""
+        with self._lock:
+            # Preparing any AP captures the same site-wide Static receipt.
+            if any(
+                item.owner.unattended_state in {"NOT_STARTED", "BUSY", "DRAIN_UNCONFIRMED"}
+                for item in self._prepared.values()
+            ):
+                raise PermissionError("FIT-AP optical collection must finish or be cancelled before reassignment")
+            yield
 
     def prepare_batch_target(self, device_id,address_id,request_id,expected_ac_id,expected_role,expected_address):
         from netconsole.backend.v2_product_runtime_mesh import _MAX_RETAINED, _Prepared, _TERMINAL

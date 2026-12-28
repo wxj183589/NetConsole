@@ -6,7 +6,7 @@ import { apiErrorDetail } from '../../api/client'
 import { getRuntimeConfig } from '../../platform/runtime'
 import { t } from '../../i18n/runtime'
 import { useConfirm } from '../../components/feedback/useConfirm'
-import { identity, inventoryWriteReady, inventoryDeviceCreateReady, inventoryDeviceRetireReady, inventoryBackupAddReady, inventoryPrimaryAddReady,inventoryDeviceBatchOrganizationReady,inventoryDeviceBatchRetireReady,inventoryDeviceBatchCreateReady,inventoryPortCreateReady,inventoryFitApControllerCreateReady } from './deviceInventoryIdentity'
+import { identity, inventoryWriteReady, inventoryDeviceCreateReady, inventoryDeviceRetireReady, inventoryBackupAddReady, inventoryPrimaryAddReady,inventoryDeviceBatchOrganizationReady,inventoryDeviceBatchRetireReady,inventoryDeviceBatchCreateReady,inventoryPortCreateReady,inventoryFitApControllerCreateReady,inventoryFitApControllerReplaceReady } from './deviceInventoryIdentity'
 import type { InventoryScope } from './useDeviceInventory'
 
 type Permission = 'create' | 'update' | 'retire'
@@ -36,6 +36,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
   const batchCreateAllowed=ref(false)
   const portCreateAllowed=ref(false)
   const fitApControllerCreateAllowed=ref(false)
+  const fitApControllerReplaceAllowed=ref(false)
   const batchRetireAtomicAllowed=ref(false)
   const batchOrganizationSummary=ref('')
   const visible = ref(false)
@@ -80,7 +81,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
     primaryAddAuthorized.value = false
     metadataOnly.value = false
     ordinaryCreate.value = false
-    batchOrganizationAllowed.value=false;batchRetireAtomicAllowed.value=false;batchCreateAllowed.value=false;portCreateAllowed.value=false;fitApControllerCreateAllowed.value=false
+    batchOrganizationAllowed.value=false;batchRetireAtomicAllowed.value=false;batchCreateAllowed.value=false;portCreateAllowed.value=false;fitApControllerCreateAllowed.value=false;fitApControllerReplaceAllowed.value=false
     const request = statusRequest = new AbortController()
     const site = scope.expectedSiteId, launch = scope.expectedLaunchId, stamp = generation
     if (!active(site, launch, stamp)) { capabilityRefreshing.value = false; return false }
@@ -96,6 +97,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
       batchCreateAllowed.value=inventoryDeviceBatchCreateReady(result,site,launch)
       portCreateAllowed.value=inventoryPortCreateReady(result,site,launch)
       fitApControllerCreateAllowed.value=inventoryFitApControllerCreateReady(result,site,launch)
+      fitApControllerReplaceAllowed.value=inventoryFitApControllerReplaceReady(result,site,launch)
       if (!update && !ordinaryCreate.value && !retire) return false
       metadataOnly.value = !full
       capability.value = { create: full || ordinaryCreate.value, update, retire }
@@ -545,10 +547,10 @@ ${r.name}（${r.primary_address??r.backup_address??"无管理地址"}）`).join(
   function reset() {
     generation++; statusRequest?.abort(); readbackRequest?.abort()
     capabilityRefreshing.value = false
-    capability.value = disabled(); visible.value = false; editing.value = ''; busy.value = false; editorLoading.value = false; clearAddressBaseline(); addressCorrectionAuthorized.value = false; metadataOnly.value = false; ordinaryCreate.value = false; state.value = ''; batchRetireSummary.value = '';batchOrganizationAllowed.value=false;batchRetireAtomicAllowed.value=false;batchOrganizationSummary.value='';batchCreateAllowed.value=false;portCreateAllowed.value=false;fitApControllerCreateAllowed.value=false
+    capability.value = disabled(); visible.value = false; editing.value = ''; busy.value = false; editorLoading.value = false; clearAddressBaseline(); addressCorrectionAuthorized.value = false; metadataOnly.value = false; ordinaryCreate.value = false; state.value = ''; batchRetireSummary.value = '';batchOrganizationAllowed.value=false;batchRetireAtomicAllowed.value=false;batchOrganizationSummary.value='';batchCreateAllowed.value=false;portCreateAllowed.value=false;fitApControllerCreateAllowed.value=false;fitApControllerReplaceAllowed.value=false
   }
   watch(() => [scope.expectedSiteId, scope.expectedLaunchId], () => { reset(); void refreshCapability() }, { immediate: true })
   onBeforeUnmount(() => { mounted = false; reset() })
 
-  return { capability, capabilityRefreshing, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchCreateAllowed,portCreateAllowed,fitApControllerCreateAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary, addressListRequired, addressListNotice, editorAddresses: baselineAddressRows }
+  return { capability, capabilityRefreshing, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchCreateAllowed,portCreateAllowed,fitApControllerCreateAllowed,fitApControllerReplaceAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary, addressListRequired, addressListNotice, editorAddresses: baselineAddressRows }
 }
