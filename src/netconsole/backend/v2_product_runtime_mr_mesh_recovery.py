@@ -1,11 +1,13 @@
-"""Cancel MR/MESH admissions that never reached native dispatch."""
+"""Recover exact MR/MESH evidence left by an exited product owner."""
 
 from logging import getLogger
 from sqlite3 import DatabaseError
 
 from netconsole.repositories.v2_online_mr_sessions import (
     ONLINE_MR_PRE_DISPATCH_RECOVERY_ERROR,
+    confirm_recovered_online_mr_terminal_round,
     read_online_mr_pre_dispatch_recovery_candidates,
+    read_online_mr_terminal_recovery_candidates,
     recover_online_mr_pre_dispatch_round,
 )
 from netconsole.repositories.v2_persistent_collection_tasks import (
@@ -20,16 +22,54 @@ _OPERATIONS = ("MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY")
 _PAGE_SIZE = 64
 
 
+def _recover_online_mr_terminal_rounds(site, root, *, current_launch_id, source_id, generation_id):
+    from netconsole.backend.v2_product_runtime_mr_history import _verified_command
+
+    scope = dict(current_launch_id=current_launch_id, source_id=source_id, generation_id=generation_id)
+    recovered = unconfirmed = after_task_id = 0
+    try:
+        while True:
+            candidates = read_online_mr_terminal_recovery_candidates(
+                site, after_task_id=after_task_id, limit=_PAGE_SIZE, **scope,
+            )
+            for task_id, session_id, online_session_id in candidates:
+                after_task_id = task_id
+                try:
+                    item = read_collection_history_task(site, task_id)
+                    if (item is None or (item.session_id, item.operation, item.source_id, item.generation_id)
+                            != (session_id, "MR_MESH_LINK", source_id, generation_id)
+                            or item.outcome not in {"OBSERVED", "RAW_ONLY"}):
+                        raise PermissionError("Online MR terminal History binding changed")
+                    command = _verified_command(site, root, item, allow_raw_only=True)
+                    confirm_recovered_online_mr_terminal_round(
+                        site, online_session_id, item, observed_address=command["observed_address"], **scope,
+                    )
+                    recovered += 1
+                except (OSError, RuntimeError, ValueError, TypeError, DatabaseError, LookupError) as exc:
+                    unconfirmed += 1
+                    _logger.warning("Online MR terminal round unconfirmed task_id=%s reason=%s", task_id, type(exc).__name__)
+            if len(candidates) < _PAGE_SIZE:
+                break
+    except (OSError, RuntimeError, ValueError, TypeError, DatabaseError) as exc:
+        _logger.warning("Online MR terminal round recovery page unavailable: %s", type(exc).__name__)
+        return
+    if unconfirmed or recovered:
+        _logger.info("Online MR terminal round recovery recovered=%d unconfirmed=%d", recovered, unconfirmed)
+
+
 def recover_prior_mr_mesh_pre_dispatch_tasks(runtime) -> tuple[int, int]:
     """Cancel exact local MR/MESH admissions left before dispatch by an exited owner.
 
-    Only ADMITTED tasks are safe to cancel. DISPATCH_CLAIMED and RUNNING tasks
-    may have a live SSH child or Raw response, so they remain untouched for
-    their exact owner or operator recovery path.
+    Confirm separately any already committed Online MR evidence. Return the
+    pre-dispatch cancellation counts used by the existing startup caller.
     """
     recovered = unconfirmed = 0
     try:
-        with runtime.hold_site(exclusive=True) as (site, _root, _held), runtime.hold_local_source(site) as identity:
+        with runtime.hold_site(exclusive=True) as (site, root, _held), runtime.hold_local_source(site) as identity:
+            _recover_online_mr_terminal_rounds(
+                site, root, current_launch_id=runtime.launch_id, source_id=identity.source_id,
+                generation_id=identity.generation_id,
+            )
             after_task_id = 0
             while True:
                 candidates = read_online_mr_pre_dispatch_recovery_candidates(
