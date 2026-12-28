@@ -4,6 +4,8 @@ import { mount,flushPromises } from '@vue/test-utils'
 import { expect,it,vi } from 'vitest'
 import GroundNativeMultiAddressHistory from './GroundNativeMultiAddressHistory.vue'
 import type { HistorySelection } from '../../api/v2IntegerHistoryIndex'
+import type { MappedSyslogFact } from '../../api/v2CopySyslogHistory'
+import * as platformRuntime from '../../platform/runtime'
 const request=vi.hoisted(()=>vi.fn())
 const logs=vi.hoisted(()=>vi.fn())
 const mesh=vi.hoisted(()=>vi.fn())
@@ -267,6 +269,156 @@ it('reads and saves the selected local MR command by its original task, session 
     wrapper.unmount()
     vi.unstubAllGlobals()
   }
+})
+
+const syslogRead = '[data-testid="multi-syslog-raw-read"]'
+const syslogPreview = '[data-testid="multi-syslog-raw-preview"]'
+const syslogSave = '[data-testid="multi-syslog-raw-save"]'
+const syslogNotice = '[data-testid="multi-syslog-raw-save-status"]'
+const syslogTargets = targets.map(target => ({ ...target, kind: 'SYSLOG' as const }))
+
+async function syslogRawFixture() {
+  const message = '<34>Dec 21 08:00:00 switch original Syslog'
+  const bytes = new TextEncoder().encode(message)
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
+  const sha256 = Array.from(hash, byte => byte.toString(16).padStart(2, '0')).join('')
+  const receipt = 'a'.repeat(64)
+  const ns = BigInt(Date.parse(binding.from)) * 1_000_000n
+  const log = (address: number, sequence: number, offset: number): MappedSyslogFact => ({
+    run_id: 41, segment_id: address, session_id: '9007199254740993', raw_stream_id: address,
+    sequence, received_ns: String(ns + BigInt(offset)), device_id: 17, address_id: address,
+    mapping_state: 'MAPPED', source_ip: address === 13 ? '10.0.0.3' : '10.0.0.4', source_port: 514,
+    transport: 'TCP', parse_state: 'PARSED', format: 'rfc3164', priority: 34, message: 'Syslog fact',
+    reported_time_text: null, device_time_with_offset: null, origin: address === 13 ? 'NATIVE_CAPTURE' : 'MACHINE_RETURN',
+    raw_evidence: { size: bytes.length, sha256, segment_receipt_sha256: receipt },
+  })
+  const response = (tampered = false) => {
+    const payload = bytes.slice()
+    if (tampered) payload[0] = 0
+    return new Response(payload, { headers: {
+      'cache-control': 'no-store', 'content-type': 'application/octet-stream',
+      'x-netconsole-raw-payload-sha256': sha256, 'x-netconsole-raw-receipt-sha256': receipt,
+    } })
+  }
+  return { log, message, response, sha256, receipt, bytes }
+}
+
+it('uses each multi-address Syslog lane cursor for Raw in the merged page and saves only the verified selected row', async () => {
+  const { log, message, response, sha256, receipt, bytes } = await syslogRawFixture()
+  const firstPage = (address: number, offset: number) => Array.from({ length: 32 }, (_, i) => log(address, i + 1, offset + i))
+  const firstA = firstPage(13, 1), firstB = firstPage(14, 101)
+  const secondA = log(13, 33, 201), nextA = log(13, 34, 202), secondB = log(14, 33, 301)
+  const endOf = (page: MappedSyslogFact[]) => {
+    const { received_ns, session_id, raw_stream_id, sequence } = page.at(-1)!
+    return { received_ns, session_id, raw_stream_id, sequence }
+  }
+  const cursorA = endOf(firstA), cursorB = endOf(firstB)
+  logs.mockReset().mockImplementation(async (selection, { after }) => {
+    const isA = selection.addressId === '13'
+    const cursor = isA ? cursorA : cursorB
+    if (!after) return { items: isA ? firstA : firstB, has_more: true, next_cursor: cursor }
+    expect(after).toEqual(cursor)
+    return { items: isA ? [secondA, nextA] : [secondB], has_more: false, next_cursor: null }
+  })
+  const runtime = platformRuntime.getRuntimeConfig()
+  const host = vi.spyOn(platformRuntime, 'getRuntimeConfig').mockReturnValue({ ...runtime, hostType: 'electron' })
+  const fetchRaw = vi.fn().mockResolvedValueOnce(response(true)).mockResolvedValueOnce(response()).mockResolvedValueOnce(response())
+  vi.stubGlobal('fetch', fetchRaw)
+  download.mockReset().mockResolvedValueOnce({ status: 'cancelled' }).mockRejectedValueOnce(new Error('save failed')).mockResolvedValueOnce({ status: 'saved' })
+  const wrapper = mount(GroundNativeMultiAddressHistory, { props: { targets: syslogTargets }, global: { stubs: { ElButton: button, HistoryV2TimeNavigator: true } } })
+  const queryOf = (index: number) => {
+    const url = new URL(String(fetchRaw.mock.calls[index]?.[0]), 'http://localhost')
+    expect(url.pathname).toBe('/api/v2/integer/history-index/syslog-facts')
+    return Object.fromEntries(url.searchParams)
+  }
+  try {
+    await flushPromises()
+    const next = async () => { await wrapper.findAll('button').find(item => item.text() === '下一页')!.trigger('click'); await flushPromises() }
+    await next(); await next()
+    expect(wrapper.text()).toContain('第 3 页')
+    const [rowA, sameReceiptRow, rowB] = wrapper.findAll('ol > li')
+    expect(wrapper.findAll('ol > li')).toHaveLength(3)
+    expect(wrapper.find(syslogSave).exists()).toBe(false)
+    const read = (row: typeof rowA) => row!.get(syslogRead).trigger('click')
+    await read(rowA)
+    await expect.poll(() => rowA!.find('[role="alert"]').exists()).toBe(true)
+    expect(wrapper.find(syslogSave).exists()).toBe(false)
+    await read(rowA)
+    await expect.poll(() => rowA!.find(syslogPreview).text()).toBe(message)
+    expect(queryOf(1)).toMatchObject({ address_id: '13', after_received_ns: cursorA.received_ns,
+      after_raw_stream_id: '13', after_sequence: '32', raw_sequence: '33', segment_receipt_sha256: receipt })
+
+    const markers = wrapper.getComponent({ name: 'HistoryV2TimeNavigator' })
+    markers.vm.$emit('select-event', markers.props('events')[1].event_id)
+    await flushPromises()
+    expect(sameReceiptRow!.find(syslogPreview).exists()).toBe(false)
+    expect(wrapper.find(syslogSave).exists()).toBe(false)
+    expect(download).not.toHaveBeenCalled()
+
+    await read(rowB)
+    await expect.poll(() => rowB!.find(syslogPreview).text()).toBe(message)
+    const queryB = queryOf(2)
+    expect(queryB).toEqual({ site_id: '19', requested_launch_id: binding.launchId, device_id: '17', address_id: '14',
+      received_from_ns: '1797811200000000000', received_before_ns: '1797897600000000000', limit: '32',
+      after_received_ns: cursorB.received_ns, after_session_id: cursorB.session_id,
+      after_raw_stream_id: '14', after_sequence: '32', raw_run_id: '41', raw_segment_id: '14', raw_session_id: secondB.session_id,
+      raw_stream_id: '14', raw_sequence: '33', raw_received_ns: secondB.received_ns, raw_origin: 'MACHINE_RETURN',
+      raw_sha256: sha256, segment_receipt_sha256: receipt })
+    const save = async () => { await rowB!.get(syslogSave).trigger('click'); await flushPromises() }
+    await save()
+    expect(rowB!.get(syslogNotice).text()).toBe('已取消保存 Syslog 原始报文。')
+    await save()
+    expect(rowB!.get(syslogNotice).text()).toBe('Syslog 原始报文保存失败，可重试。')
+    await save()
+    expect(rowB!.get(syslogNotice).text()).toBe('已核验并保存所选 Syslog 原始报文。')
+    expect(download).toHaveBeenCalledTimes(3)
+    expect(download).toHaveBeenLastCalledWith({ apiPath: '/api/v2/integer/history-index/syslog-facts', query: queryB,
+      suggestedName: 'NetConsole-V2-Syslog-41-9007199254740993-14-33.raw', expectedSizeBytes: bytes.length, expectedSha256: sha256 })
+  } finally { wrapper.unmount(); host.mockRestore(); vi.unstubAllGlobals() }
+})
+
+it.each([
+  { change: 'page', saving: false }, { change: 'site', saving: false }, { change: 'time window', saving: false },
+  { change: 'page', saving: true }, { change: 'site', saving: true }, { change: 'time window', saving: true },
+])('drops stale multi-address Syslog evidence after $change changes (saving=$saving)', async ({ change, saving }) => {
+  const { log, message, response } = await syslogRawFixture()
+  const items = Array.from({ length: 32 }, (_, i) => log(13, i + 1, i + 1))
+  const { received_ns, session_id, raw_stream_id, sequence } = items.at(-1)!
+  logs.mockReset().mockResolvedValueOnce({ items, has_more: true, next_cursor: { received_ns, session_id, raw_stream_id, sequence } })
+    .mockResolvedValue({ items: [], has_more: false, next_cursor: null })
+  const runtime = platformRuntime.getRuntimeConfig()
+  const host = vi.spyOn(platformRuntime, 'getRuntimeConfig').mockReturnValue({ ...runtime, hostType: 'electron' })
+  let finishPreview!: (value: Response) => void
+  const fetchRaw = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>()
+  if (saving) fetchRaw.mockResolvedValueOnce(response())
+  else fetchRaw.mockImplementationOnce(() => new Promise(resolve => { finishPreview = resolve }))
+  vi.stubGlobal('fetch', fetchRaw)
+  let finishSave!: (value: { status: 'saved' }) => void
+  download.mockReset().mockImplementationOnce(() => new Promise(resolve => { finishSave = resolve }))
+  const wrapper = mount(GroundNativeMultiAddressHistory, { props: { targets: [syslogTargets[0]!] }, global: { stubs: { ElButton: button, HistoryV2TimeNavigator: true } } })
+  try {
+    await flushPromises()
+    await wrapper.findAll(syslogRead)[0]!.trigger('click')
+    if (saving) {
+      await expect.poll(() => wrapper.find(syslogPreview).text()).toBe(message)
+      await wrapper.get(syslogSave).trigger('click'); await flushPromises()
+      expect(download).toHaveBeenCalledOnce()
+    }
+    if (change === 'page') await wrapper.findAll('button').find(item => item.text() === '下一页')!.trigger('click')
+    else if (change === 'site') await wrapper.setProps({ targets: [{ ...syslogTargets[0]!, siteId: '20', launchId: 'b'.repeat(32) }] })
+    else wrapper.getComponent({ name: 'HistoryV2TimeNavigator' }).vm.$emit('update:viewport',
+      { start_time: '2026-12-21T00:00:00.001Z', end_time: binding.before })
+    await flushPromises()
+    if (saving) finishSave({ status: 'saved' })
+    else {
+      expect(fetchRaw.mock.calls[0]?.[1]?.signal?.aborted).toBe(true)
+      finishPreview(response())
+    }
+    await flushPromises()
+    expect(wrapper.find(syslogPreview).exists()).toBe(false)
+    expect(wrapper.find(syslogSave).exists()).toBe(false)
+    expect(wrapper.find(syslogNotice).exists()).toBe(false)
+  } finally { wrapper.unmount(); host.mockRestore(); vi.unstubAllGlobals() }
 })
 
 it('resumes across midnight at the exact first nanosecond of the next address page and preserves unparsed logs', async () => {
