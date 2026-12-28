@@ -260,6 +260,19 @@ export async function getV2QuickPingHistoryRawEvidence(
   return getVerifiedRawEvidence(`/api/v2/integer/quick-ping/history/${task_id}/raw?${params}`, receipt_sha256, signal)
 }
 
+export function getV2PersistedTaskRawEvidence(
+  scope: { siteId: string; launchId: string }, taskId: string, sessionId: string, receiptDigest: string, signal: AbortSignal,
+): Promise<Uint8Array> {
+  if (!validIntegerId(scope.siteId) || !/^[a-f0-9]{32}$/.test(scope.launchId)
+    || !validIntegerId(taskId) || !validIntegerId(sessionId)) {
+    throw new Error('历史任务 Raw 证据身份无效。')
+  }
+  const params = new URLSearchParams({
+    site_id: scope.siteId, requested_launch_id: scope.launchId, session_id: sessionId, receipt_sha256: receiptDigest,
+  })
+  return getVerifiedRawEvidence(`/api/v2/integer/tasks/history/${taskId}/raw?${params}`, receiptDigest, signal)
+}
+
 async function getVerifiedRawEvidence(path: string, receiptDigest: string, signal?: AbortSignal): Promise<Uint8Array> {
   if (!/^[0-9a-f]{64}$/.test(receiptDigest)) throw new Error('未登记 Raw 收据摘要，不读取该证据。')
   const runtime = getRuntimeConfig()

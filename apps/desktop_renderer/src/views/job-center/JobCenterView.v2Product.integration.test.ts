@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 
+import { createHash } from 'node:crypto'
 import { defineComponent } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { ElMessage } from 'element-plus'
@@ -26,6 +27,7 @@ vi.mock('../../router/v2ProductGuard', () => ({ isV2ProductMode: () => true }))
 vi.mock('../../platform/runtime', () => ({
   getRuntimeConfig: mocks.getRuntimeConfig,
   downloadBackendResource: mocks.downloadBackendResource,
+  resolveApiUrl: (path: string) => new URL(path, 'http://localhost').href,
 }))
 vi.mock('../../api/v2IntegerUnattended', async original => ({
   ...await original<typeof import('../../api/v2IntegerUnattended')>(),
@@ -701,6 +703,70 @@ describe('JobCenterView V2 product integration', () => {
     expect(history.find('[data-testid="v2-task-switch-lldp-neighbors"]').exists()).toBe(true)
     expect(history.find('[data-testid="v2-persisted-task-raw"]').exists()).toBe(true)
     wrapper.unmount()
+  })
+
+  it('replays the AC command for the selected historical address and discards late Raw', async () => {
+    const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': AlertStub, 'el-skeleton': true, RouterLink: true } } })
+    const receipt = 'b'.repeat(64)
+    const primaryReceipt = 'c'.repeat(64)
+    const command = 'display wlan ap all connection-record'
+    const older = { session_id: 31, task_id: 30, operation: 'AC_FIT_AP_RESOURCES', state: 'COMPLETED',
+      device_id: 11, address_id: 22, role: 'BACKUP', device_name: null, current_address: null,
+      admitted_at_ns: 100, completed_at_ns: 200, outcome: 'OBSERVED', fact_count: 1, raw_receipt_sha256: receipt,
+      quick_ping_fact_evidence: null, first_probe_received_at: null, last_probe_received_at: null }
+    const newer = { ...older, session_id: 33, task_id: 32, address_id: 23, role: 'PRIMARY', raw_receipt_sha256: primaryReceipt }
+    mocks.apiRequest.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId, items: [newer, older], next_cursor: null, unknown_time_count: 0 })
+    function rawResponse(body: string, receiptDigest: string) {
+      return new Response(body, { headers: { 'cache-control': 'no-store', 'content-type': 'application/octet-stream',
+        'x-netconsole-raw-payload-sha256': createHash('sha256').update(body).digest('hex'),
+        'x-netconsole-raw-receipt-sha256': receiptDigest } })
+    }
+    let finishOlder!: (response: Response) => void
+    const fetchRaw = vi.fn().mockImplementationOnce(() => new Promise<Response>(resolve => { finishOlder = resolve }))
+      .mockResolvedValueOnce(rawResponse(JSON.stringify({ [command]: '' }), primaryReceipt))
+      .mockResolvedValueOnce(rawResponse(JSON.stringify({ [command]: 'AP-OLD Run\n'.repeat(900) }), receipt))
+      .mockResolvedValueOnce(rawResponse(JSON.stringify({ 'display wlan ap all': 'AP ledger' }), receipt))
+      .mockResolvedValueOnce(rawResponse(JSON.stringify({ [command]: 'wrong receipt' }), primaryReceipt))
+    vi.stubGlobal('fetch', fetchRaw)
+    try {
+      await flushPromises()
+      const history = wrapper.get('[data-testid="v2-task-history"]')
+      const preview = () => history.get('[data-testid="v2-task-ac-connection-preview"]')
+      const action = (index: number) => history.findAll('[data-testid="v2-task-ac-connection-raw"]')[index]!
+      await history.get('[data-testid="v2-task-history-query"]').trigger('click')
+      await flushPromises()
+      expect(history.get('tbody').text()).toContain('无当前设备登记')
+      await action(1).trigger('click')
+      expect(fetchRaw).toHaveBeenCalledTimes(1)
+      const [olderUrl, olderRequest] = fetchRaw.mock.calls[0]!
+      const target = new URL(olderUrl)
+      expect(target.pathname).toBe('/api/v2/integer/tasks/history/30/raw')
+      expect(Object.fromEntries(target.searchParams)).toEqual({ site_id: scope.siteId, requested_launch_id: scope.launchId,
+        session_id: '31', receipt_sha256: receipt })
+      await action(0).trigger('click')
+      expect(olderRequest.signal.aborted).toBe(true)
+      await vi.waitFor(() => expect(preview().text()).toContain('Task 32 · Session 33 · AC 11 · 地址 ID 23 · 采集时主用'))
+      expect(preview().text()).toContain('此命令的原始回显为空。')
+      finishOlder(rawResponse(JSON.stringify({ [command]: 'stale command' }), receipt))
+      await flushPromises()
+      expect(preview().text()).not.toContain('stale command')
+
+      await action(1).trigger('click')
+      await vi.waitFor(() => expect(preview().text()).toContain('Task 30 · Session 31 · AC 11 · 地址 ID 22 · 采集时备用'))
+      expect(preview().get('pre').text()).toContain('AP-OLD Run')
+      expect(preview().get('pre').text().length).toBeLessThanOrEqual(8192)
+      expect(preview().text()).toContain('回显预览已截断')
+      await action(1).trigger('click')
+      await vi.waitFor(() => expect(preview().text()).toContain('未保留此命令回显'))
+      await action(1).trigger('click')
+      await flushPromises()
+      expect(history.get('[role="alert"]').text()).toContain('原始回显无法核实')
+      expect(history.find('[data-testid="v2-task-ac-connection-preview"]').exists()).toBe(false)
+      expect(history.findAll('[data-testid="v2-persisted-task-raw"]')).toHaveLength(2)
+    } finally {
+      wrapper.unmount()
+      vi.unstubAllGlobals()
+    }
   })
 
   it('opens the exact selected historical switch port Facts, never Current, and removes stale detail',async()=>{
