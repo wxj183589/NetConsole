@@ -267,6 +267,22 @@ class ProductSwitchLldpOwner:
             self._grant.slot, session=session, budget=self._budget, sample=self._sample, stop=self._stop,
         )
 
+    def _record_close_failure(self, grant, admission, witness, proof):
+        raw_evidence = {} if proof is None else {
+            "raw_receipt_sha256": proof.receipt_sha256,
+            "raw_file_id": proof.raw_file_id,
+            "receipt_file_id": proof.receipt_file_id,
+            "raw_locator": proof.raw_locator,
+        }
+        with _reserve_persistent_v2_collector(
+            grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id,
+        ) as task_site:
+            finish_collection_task(
+                task_site, admission, outcome="DRAIN_UNCONFIRMED", error_code="HOST_CLOSE_UNCONFIRMED",
+                observed_at_ns=witness.observed_at_ns if witness is not None else time_ns(),
+                **raw_evidence,
+            )
+
     def _confirm_committed_projection(self, grant, admission, index_ids, witness):
         # Pin owners still hold Tasks/History. A post-commit cleanup error
         # must not reclassify a durably OBSERVED capture as RAW_ONLY.
@@ -401,27 +417,14 @@ class ProductSwitchLldpOwner:
                     return {**result, **({"reason": reason} if reason else {})}
                 except HostFitApSshCloseUnconfirmed as close_failure:
                     self._exit_probe = close_failure.take_exit_probe()
-                    raw_evidence = {} if witness is None else {
-                        "raw_receipt_sha256": witness.receipt_sha256,
-                        "raw_file_id": grant.slot.raw_file_id, "receipt_file_id": grant.slot.receipt_file_id,
-                        "raw_locator": f"switch_lldp/session-{grant.slot.session_id}/1.raw",
-                    }
-                    with _reserve_persistent_v2_collector(
-                        grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id,
-                    ) as task_site:
-                        finish_collection_task(
-                            task_site, admission, outcome="DRAIN_UNCONFIRMED", error_code="HOST_CLOSE_UNCONFIRMED",
-                            observed_at_ns=witness.observed_at_ns if witness is not None else time_ns(),
-                            **raw_evidence,
-                        )
-                    if witness is not None:
-                        # Dormant until the exact native close proof becomes
-                        # durably FAILED; never claim Current/Facts publication.
-                        self._readback = ExactFiniteCollectionReadback(
-                            admission,index_ids,"FAILED",None,witness.receipt_sha256,
-                            grant.slot.raw_directory_id,grant.slot.raw_file_id,grant.slot.receipt_file_id,
-                            f"switch_lldp/session-{grant.slot.session_id}/1.raw",
-                        )
+                    # Keep the original Raw proof if the terminal journal write fails.
+                    # It remains unreadable until the native drain is confirmed.
+                    self._readback = None if witness is None else ExactFiniteCollectionReadback(
+                        admission, index_ids, "FAILED", None, witness.receipt_sha256,
+                        grant.slot.raw_directory_id, grant.slot.raw_file_id, grant.slot.receipt_file_id,
+                        f"switch_lldp/session-{admission.session_id}/1.raw",
+                    )
+                    self._record_close_failure(grant, admission, witness, self._readback)
                     raise
                 except BaseException as exc:
                     # If the Raw-only terminal write itself failed, do not

@@ -922,3 +922,158 @@ def test_native_lldp_cold_current_preserves_last_confirmed_projection(ordinary,m
         with final.hold_site() as (native_site,_,__):
             assert read_collection_raw_evidence(native_site,first_task)==prior
             assert read_collection_raw_evidence(native_site,failed_task)==retained
+
+
+@pytest.mark.parametrize("index_committed", [False, True])
+def test_native_lldp_retries_close_failure_index_with_original_exit_probe(ordinary, monkeypatch, index_committed):
+    from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
+    from netconsole.backend import v2_product_runtime_ssh_drain as drain
+    from netconsole.repositories import v2_persistent_collection_tasks as tasks
+
+    site, runtime = ordinary.site, ordinary.runtime
+    device = site.register_device("Switch with delayed close confirmation", kind="switch")
+    address = site.register_management_address(device, "PRIMARY", "192.0.2.81")
+    backup = site.register_management_address(device, "BACKUP", "192.0.2.82")
+    write_device_metadata(site, device, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
+    for module in (raw, fixed):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", admission.pin_persistent_windows_root)
+        monkeypatch.setattr(module, "_reserve_persistent_v2_collector", admission._reserve_persistent_v2_collector)
+    monkeypatch.setattr(raw, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    publish_pair = raw._publish_approved_empty_pair
+    monkeypatch.setattr(raw, "_publish_approved_empty_pair", lambda *args, **kwargs: publish_pair(
+        *args, **kwargs, write_and_flush=lambda path, body: path.write_bytes(body),
+    ))
+    connections, commands, probes = [], [], []
+    exit_confirmed = False
+
+    class Host:
+        host = "192.0.2.81"
+
+        def send_command_timing(self, command, **kwargs):
+            commands.append(command)
+            return (_HEADER + _ROW + _END).decode()
+
+    @contextmanager
+    def session(slot, *, credential_provider, **kwargs):
+        assert credential_provider(slot).slot == slot
+        connections.append(slot.session_id)
+        yield Host()
+
+        def confirm_exit():
+            probes.append(slot.session_id)
+            return exit_confirmed
+
+        raise HostFitApSshCloseUnconfirmed("injected native close failure", confirm_exit)
+
+    @contextmanager
+    def live_scope(enrollment, **kwargs):
+        view = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
+        try:
+            yield view
+        finally:
+            view.closed.set()
+
+    commit = tasks._commit_collection_finish
+    finish = fixed.finish_collection_task
+    fail_index = True
+    close_index_attempts = []
+
+    def interrupt_index(db, active_site, task, **terminal):
+        commit(db, active_site, task, **terminal)
+        if terminal["outcome"] == "DRAIN_UNCONFIRMED":
+            close_index_attempts.append(task.task_id)
+            if fail_index and not index_committed:
+                raise sqlite3.OperationalError("injected interruption before commit of close evidence")
+
+    def miss_ack(*args, **kwargs):
+        finish(*args, **kwargs)
+        if fail_index and index_committed and kwargs["outcome"] == "DRAIN_UNCONFIRMED":
+            raise OSError("injected missing commit acknowledgment for close evidence")
+
+    monkeypatch.setattr(tasks, "_commit_collection_finish", interrupt_index)
+    monkeypatch.setattr(fixed, "finish_collection_task", miss_ack)
+    monkeypatch.setattr(fixed, "open_native_switch_ssh_session", session)
+    monkeypatch.setattr(product, "open_pinned_live_static_catalog_scope", live_scope)
+    budget = ResourceBudget()
+    owner = ProductRuntimeSwitchLldpCoordinator(runtime, "SWITCH_LLDP", budget=budget,
+        sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
+    token = "c" * 32
+    selected = owner.prepare(device, address, token)
+    owner.provide(token, selected, 22, "fixture", "synthetic")
+    path = "/api/v2/integer/catalog/switch-lldp"
+    params = {"site_id": str(site.site_id), "requested_launch_id": ordinary.launch,
+              "device_id": str(device), "address_id": str(address)}
+    headers = {DESKTOP_SESSION_HEADER: "b" * 32, "x-netconsole-switch-request": token}
+    with product.open_v2_persistent_catalog(runtime.enrollment, session_token="b" * 32, launch_id=ordinary.launch,
+        live_static_enrollment=runtime.live_static_enrollment, runtime_admission=runtime,
+        runtime_finite_owners={"SWITCH_LLDP": owner}) as app, TestClient(app) as client:
+        failed = client.post(path + "/collect", params=params, headers=headers)
+        assert failed.status_code == 503, failed.text
+        original = owner.exact_dispatch_owner(device, address, token)
+        item = original._drain_admission()
+        scheduler, lease = original._parked_scheduler
+        assert scheduler.owns_parked_device(lease, original)
+        expected_pending = "DRAIN_UNCONFIRMED" if index_committed else "RUNNING"
+
+        def state():
+            with runtime.hold_site() as (active_site, _, __):
+                return tasks.read_collection_task(active_site, item.task_id).state
+
+        assert state() == expected_pending
+        recover = path + "/collect/recover"
+        assert client.post(recover, params=params | {"address_id": str(backup)}, headers=headers).status_code == 403
+        assert client.post(recover, params=params | {"device_id": str(device + 1)}, headers=headers).status_code == 403
+        assert client.post(recover, params=params, headers=headers | {"x-netconsole-switch-request": "d" * 32}).status_code == 403
+        assert probes == []
+        fail_index = False
+        waiting = client.post(recover, params=params, headers=headers)
+        assert waiting.json()["status"] == "unconfirmed", waiting.text
+        assert state() == expected_pending and close_index_attempts == [item.task_id]
+        exit_confirmed = True
+        raw_dir = site.directory / "raw" / "switch_lldp" / f"session-{item.session_id}"
+        raw_path = raw_dir / "1.raw"
+        original_pair = raw_path.read_bytes(), (raw_dir / "1.receipt").read_bytes()
+        raw_path.write_bytes(original_pair[0] + b" altered fixture")
+        try:
+            blocked = client.post(recover, params=params, headers=headers)
+            assert blocked.json()["status"] == "unconfirmed", blocked.text
+            assert state() == expected_pending and close_index_attempts == [item.task_id]
+            assert scheduler.owns_parked_device(lease, original)
+        finally:
+            raw_path.write_bytes(original_pair[0])
+        receipt_path = raw_dir / "1.receipt"
+        wrong_receipt = json.loads(original_pair[1])
+        wrong_receipt["request"]["address_id"] = backup
+        receipt_path.write_text(json.dumps(wrong_receipt, sort_keys=True, separators=(",", ":")), encoding="ascii")
+        try:
+            blocked = client.post(recover, params=params, headers=headers)
+            assert blocked.json()["status"] == "unconfirmed", blocked.text
+            assert state() == expected_pending and close_index_attempts == [item.task_id]
+            assert scheduler.owns_parked_device(lease, original)
+        finally:
+            receipt_path.write_bytes(original_pair[1])
+        confirm_drain = drain.confirm_collection_drain
+
+        def miss_confirm_ack(*args, **kwargs):
+            confirm_drain(*args, **kwargs)
+            raise OSError("injected missing commit acknowledgment for drain confirmation")
+
+        monkeypatch.setattr(drain, "confirm_collection_drain", miss_confirm_ack)
+        waiting = client.post(recover, params=params, headers=headers)
+        assert waiting.json()["status"] == "unconfirmed", waiting.text
+        assert state() == "FAILED" and scheduler.owns_parked_device(lease, original)
+        monkeypatch.setattr(drain, "confirm_collection_drain", confirm_drain)
+        for _ in range(2):
+            drained = client.post(recover, params=params, headers=headers)
+            assert drained.json()["status"] == "drained", drained.text
+        assert not scheduler.owns_parked_device(lease, original) and runtime.collector_guard_drained
+        assert connections == [item.session_id] and commands == [raw._LLDP_COMMAND]
+        assert probes == [item.session_id] * 2
+        assert close_index_attempts == [item.task_id] * (1 if index_committed else 2)
+        proof = owner.read_collection_evidence(item.task_id)
+        assert (proof.task.state, proof.task.session_id, proof.item.device_id, proof.item.address_id, proof.item.fact_count) == (
+            "FAILED", item.session_id, device, address, None,
+        )
+        with runtime.hold_site() as (active_site, _, __):
+            assert tasks.read_collection_raw_evidence(active_site, item.task_id)[1:] == original_pair
+        assert client.get(path, params=params, headers=headers).json()["status"] == "absent"
