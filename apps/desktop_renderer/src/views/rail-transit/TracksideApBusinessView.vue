@@ -3454,12 +3454,13 @@ onBeforeUnmount(() => {
         <p v-if="nativeHistorySiteId && nativeLldpHistoryTarget && nativeDetailRow.association_state !== 'reported_ip_match'">{{ t('trackside_ap.lldp.prior_history_target', '此前已核实的 LLDP 历史目标：') }}{{ nativeLldpHistoryTarget.name || t('trackside_ap.history.unknown_name', '未知名称') }}</p>
         <V2CollectionHistoryPanel
           v-if="nativeHistorySiteId && nativeLldpHistoryTarget"
-          :key="`trackside-switch-port-${nativeLldpHistoryTarget.deviceId}-${nativeLldpHistoryTarget.addressId}-${nativeSwitchPortHistoryRevision}`"
+          :key="`trackside-switch-port-${nativeLldpHistoryTarget.deviceId}-${nativeLldpHistoryTarget.addressId}-${nativeSwitchPortHistoryRevision}-${nativeDetailRow.switch_port_observed_at_ns ?? ''}`"
           :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="SWITCH_PORT_INVENTORY"
           :device-id="nativeLldpHistoryTarget.deviceId" :address-id="nativeLldpHistoryTarget.addressId" />
         <NativeSwitchOpticalHistory v-if="nativeHistorySiteId && nativeDetailRow.association_state === 'reported_ip_match' && nativeDetailRow.switch_device_id != null && nativeDetailRow.switch_address_id != null && nativeDetailRow.interface_name"
           :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" :device-id="nativeDetailRow.switch_device_id"
-          :address-id="nativeDetailRow.switch_address_id" :interface-name="nativeDetailRow.interface_name" />
+          :address-id="nativeDetailRow.switch_address_id" :interface-name="nativeDetailRow.interface_name"
+          :observed-at-ns="nativeDetailRow.switch_port_observed_at_ns" />
         <el-button v-if="nativeDetailRow.switch_address_id != null" :disabled="nativeLldpLoading" @click="loadNativeLldp()">查看交换机 LLDP</el-button>
         <el-button v-if="nativeDetailRow.switch_device_id != null && nativeDetailRow.switch_address_id != null && canRequestV2NativeCollection('switch-lldp', String(nativeDetailRow.switch_device_id), String(nativeDetailRow.switch_address_id))" type="primary" :loading="nativeCollectionBusy" :disabled="nativeCollectionBusy || nativeOpticalReviewBusy" @click="collectNativeSwitchLldp">采集当前 LLDP</el-button>
         <p v-else-if="nativeDetailRow.association_state === 'reported_ip_match'">有已验证关联，但未确认唯一观测地址，不能打开交换机邻居。</p>
@@ -3483,7 +3484,7 @@ onBeforeUnmount(() => {
         </template>
         <template v-if="nativeHistorySiteId && nativeLldpHistoryTarget">
           <V2CollectionHistoryPanel
-            :key="`trackside-switch-lldp-${nativeLldpHistoryTarget.deviceId}-${nativeLldpHistoryTarget.addressId}-${nativeLldpHistoryRevision}`"
+            :key="`trackside-switch-lldp-${nativeLldpHistoryTarget.deviceId}-${nativeLldpHistoryTarget.addressId}-${nativeLldpHistoryRevision}-${nativeDetailRow.lldp_observed_at_ns ?? ''}`"
             :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="SWITCH_LLDP"
             :device-id="nativeLldpHistoryTarget.deviceId" :address-id="nativeLldpHistoryTarget.addressId" />
         </template>
