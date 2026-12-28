@@ -267,6 +267,47 @@ def test_organization_retirement_refuses_formal_heartbeat_current_evidence(isola
         )
 
 
+def test_address_correction_checks_formal_mr_mesh_current_evidence(isolated):
+    site = foundation.initialize_integer_site(isolated, 77)
+    device = site.save_device("switch", kind="switch", primary_address="192.0.2.20")
+    with closing(site._open("dynamic", writable=True)) as db, db:
+        db.execute("""CREATE TABLE mr_mesh_link_current (
+            device_id INTEGER NOT NULL CHECK(device_id > 0),
+            address_id INTEGER NOT NULL CHECK(address_id > 0),
+            role TEXT NOT NULL CHECK(role IN ('PRIMARY','BACKUP')),
+            source_id INTEGER NOT NULL CHECK(source_id > 0),
+            generation_id INTEGER NOT NULL CHECK(generation_id > 0),
+            task_id INTEGER NOT NULL CHECK(task_id > 0),
+            session_id INTEGER NOT NULL CHECK(session_id > 0),
+            received_ns INTEGER NOT NULL CHECK(received_ns > 0),
+            receipt_sha256 TEXT NOT NULL CHECK(length(receipt_sha256) = 64),
+            observations_json TEXT NOT NULL CHECK(length(observations_json) BETWEEN 2 AND 1048576),
+            PRIMARY KEY(device_id,address_id,role)
+        ) STRICT, WITHOUT ROWID""")
+
+    assert site.save_device(
+        "switch", kind="switch", device_id=device,
+        primary_address="192.0.2.21", backup_address=None,
+    ) == device
+
+    with closing(site._open("static")) as db:
+        address_id = db.execute(
+            "SELECT address_id FROM management_addresses WHERE device_id=? AND role='PRIMARY'",
+            (device,),
+        ).fetchone()[0]
+    with closing(site._open("dynamic", writable=True)) as db, db:
+        db.execute(
+            "INSERT INTO mr_mesh_link_current VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (device, address_id, "PRIMARY", 1, 1, 1, 1, 1, "a" * 64, "[]"),
+        )
+
+    with pytest.raises(ValueError, match="no collection evidence"):
+        site.save_device(
+            "switch", kind="switch", device_id=device,
+            primary_address="192.0.2.22", backup_address=None,
+        )
+
+
 @pytest.mark.parametrize("evidence", ["dynamic", "tasks", "history", "raw", "detached_archive", "binding", "unknown_schema"])
 def test_address_correction_refuses_collection_or_unknown_evidence_without_touching_original(isolated, evidence):
     site = foundation.initialize_integer_site(isolated, 74)
