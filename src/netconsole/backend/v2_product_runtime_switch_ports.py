@@ -6,18 +6,24 @@ from dataclasses import dataclass
 from sqlite3 import DatabaseError
 
 from netconsole.application.rail_transit.v2_persistent_switch_lldp import ApprovedSwitchLldpSlot
-from netconsole.application.rail_transit.v2_persistent_switch_port_capture import ApprovedSwitchPortSlot, _receipt, verify_switch_port_readback
+from netconsole.application.rail_transit.v2_persistent_switch_port_capture import (
+    ApprovedSwitchPortSlot, SwitchPortRawWitness, _read_switch_port_pair, _receipt, verify_switch_port_readback,
+)
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.application.rail_transit.v2_persistent_switch_ports import IntegerSwitchPortCapture, confirmed_switch_port_vendor
 from netconsole.application.rail_transit.v2_integer_trackside_switch import IntegerTracksideSwitchRequest, _read_current_switch_address
 from netconsole.backend.v2_product_switch_ports_approval import ProductSwitchPortOwner
 from netconsole.backend.v2_product_fit_ap_credentials import PendingSwitchPortCredential
+from netconsole.backend.v2_product_finite_collection_readback import (
+    ExactFiniteCollectionReadback, read_exact_finite_collection,
+)
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
 from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator, BoundedSwitchPreparations
 from netconsole.core.v2_integer_identity import encode_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task,
-    read_collection_history, read_collection_raw_evidence, _read_completed_raw_binding,
+    read_collection_history, read_collection_history_task, read_collection_raw_evidence,
+    validate_collection_history_tasks_binding, _read_completed_raw_binding,
 )
 from netconsole.repositories.v2_persistent_switch_ports import (
     _qualify, _CURRENT_COLUMNS, _FACT_COLUMNS, _SWITCH_PORT_CURRENT_DDL, _SWITCH_PORT_FACTS_DDL, read_switch_port_current, read_switch_port_facts, _port_transaction_guard,
@@ -40,10 +46,19 @@ class RuntimeSwitchPortBinding:
                 slot.receipt_file_id)
 
 
+@dataclass(frozen=True, slots=True)
+class _PendingSwitchPortIndex:
+    admission: CollectionAdmission
+    index_ids: tuple[str, str]
+    witness: SwitchPortRawWitness
+    error_code: str | None
+
+
 class RuntimeSwitchPortOwner(RuntimeFiniteSshDrainOwner, ProductSwitchPortOwner):
     def __init__(self, runtime, binding, *, budget, sample):
         self._runtime_admission, self._runtime_binding = runtime, binding
         self._cancelled_unstarted = False
+        self._pending_closed_index: _PendingSwitchPortIndex | None = None
         self._initialize_runtime_drain()
         super().__init__(runtime._selection, runtime._receipt, runtime.launch_id,
                          credential_provider=PendingSwitchPortCredential(runtime.launch_id, binding.host_slot),
@@ -106,6 +121,58 @@ class RuntimeSwitchPortOwner(RuntimeFiniteSshDrainOwner, ProductSwitchPortOwner)
     def _claim(self, grant, evidence):
         if grant != self._runtime_binding or evidence is not None:
             raise PermissionError("runtime switch port durable dispatch changed")
+
+    def _record_raw(self, grant, admission, index_ids, outcome, witness, *, error_code=None):
+        try:
+            return super()._record_raw(grant, admission, index_ids, outcome, witness, error_code=error_code)
+        except (OSError, RuntimeError, ValueError, DatabaseError):
+            if outcome == "RAW_ONLY":
+                # This path already exited the native SSH session. A close failure
+                # records DRAIN_UNCONFIRMED and keeps its separate exit probe.
+                self._pending_closed_index = _PendingSwitchPortIndex(admission, index_ids, witness, error_code)
+            raise
+
+    def _recover_closed_terminal(self):
+        pending = self._pending_closed_index
+        if pending is None:
+            return False
+        runtime = self._runtime_admission
+        with (
+            self._hold_grant(self._selection, self._receipt, self._grant.launch) as grant,
+            runtime.hold_site() as (site, root, held),
+            site.transaction_guard(),
+        ):
+            item, slot, witness = grant.admission, grant.slot, pending.witness
+            if (pending.admission, pending.index_ids) != (item, self._expected_index_ids()):
+                return False
+            payload, receipt = _read_switch_port_pair(root, site, slot, held)
+            if sha256(receipt).hexdigest() != witness.receipt_sha256 or receipt != _receipt(
+                slot.target, item.session_id, payload, witness.observed_at_ns,
+            ):
+                return False
+            proof = ExactFiniteCollectionReadback(
+                item, pending.index_ids, "RAW_ONLY", None, witness.receipt_sha256,
+                slot.raw_directory_id, slot.raw_file_id, slot.receipt_file_id,
+                f"switch_port_inventory/session-{item.session_id}/1.raw",
+            )
+            task = read_collection_task(site, item.task_id)
+            if task is None or (task.session_id, task.operation) != (item.session_id, item.operation):
+                return False
+            if task.state == "RUNNING":
+                if task.fact_count is not None or read_collection_history_task(site, item.task_id) is not None:
+                    return False
+                finish_collection_task(
+                    site, item, outcome="RAW_ONLY", error_code=pending.error_code,
+                    raw_receipt_sha256=proof.receipt_sha256, raw_file_id=proof.raw_file_id,
+                    receipt_file_id=proof.receipt_file_id, raw_locator=proof.raw_locator,
+                    observed_at_ns=witness.observed_at_ns,
+                )
+            verified = read_exact_finite_collection(root, site, held, proof=proof, forbidden_ids=grant.data_ids)
+            if verified.item.observed_at_ns != witness.observed_at_ns:
+                return False
+            validate_collection_history_tasks_binding(site, (verified.item,))
+        self._readback = proof
+        return True
 
     @property
     def unattended_state(self):
