@@ -14,19 +14,32 @@ const maxLine = 8192
 export function selectCatalogDesktopEntry(argv, packaged) {
   const catalogFlags = argv.filter(value => value === flag || value.startsWith(flag + '='))
   const productFlags = argv.filter(value => value === productFlag || value.startsWith(productFlag + '='))
-  if (!catalogFlags.length && !productFlags.length) return 'legacy'
-  if (packaged || argv.includes('--v2-integer-runtime') || catalogFlags.length && productFlags.length) return 'blocked'
+  const integerFlags = argv.filter(value => value === '--v2-integer-runtime' || value.startsWith('--v2-integer-runtime='))
+  const unknownFlags = argv.slice(1).filter(value => ![
+    ...catalogFlags, ...productFlags, ...integerFlags,
+  ].includes(value))
+  if (!catalogFlags.length && !productFlags.length && !integerFlags.length) {
+    return unknownFlags.length ? 'blocked' : 'product'
+  }
+  if (catalogFlags.length && productFlags.length || catalogFlags.length && integerFlags.length
+      || productFlags.length && integerFlags.length) return 'blocked'
+  if (integerFlags.length) {
+    return !packaged && integerFlags.length === 1 && integerFlags[0] === '--v2-integer-runtime'
+      && argv.at(-1) === '--v2-integer-runtime' ? 'test' : 'blocked'
+  }
+  if (packaged && catalogFlags.length) return 'blocked'
+  if (unknownFlags.length) return 'blocked'
   if (productFlags.length) {
-    return productFlags.length === 1 && productFlags[0] === productFlag && argv.at(-1) === productFlag
+    return !packaged && productFlags.length === 1 && productFlags[0] === productFlag && argv.at(-1) === productFlag
       ? 'product' : 'blocked'
   }
   return catalogFlags.length === 1 && catalogFlags[0] === flag && argv.at(-1) === flag
     ? 'catalog' : 'blocked'
 }
 
-export function dispatchCatalogDesktopEntry(argv, packaged, { legacy, catalog, product, blocked }) {
+export function dispatchCatalogDesktopEntry(argv, packaged, { test, catalog, product, blocked }) {
   const mode = selectCatalogDesktopEntry(argv, packaged)
-  if (mode === 'legacy') return legacy()
+  if (mode === 'test') return test()
   if (mode === 'blocked') return blocked()
   if (mode === 'product') return product()
   return catalog()

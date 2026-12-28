@@ -48,28 +48,33 @@ test('AC resource batch start preserves the exact batch identity for accepted an
   }, requestId), /Invalid AC resource batch start response/)
 })
 
-test('only an exact development opt-in dispatches Catalog before legacy initialization', async () => {
+test('defaults to the V2 Product and keeps TEST runtime behind an explicit opt-in', async () => {
   const calls = []
   const entries = {
-    legacy: () => calls.push('legacy'),
+    test: () => calls.push('test'),
     catalog: () => { calls.push('catalog'); throw new Error('unavailable') },
-    product: () => { calls.push('product'); throw new Error('unavailable') },
+    product: () => calls.push('product'),
     blocked: () => calls.push('blocked'),
   }
+  dispatchCatalogDesktopEntry(['application'], false, entries)
+  assert.deepEqual(calls, ['product'])
+  calls.length = 0
+  assert.equal(selectCatalogDesktopEntry(['application'], true), 'product')
   assert.throws(() => dispatchCatalogDesktopEntry(['application', flag], false, entries), /unavailable/)
   assert.deepEqual(calls, ['catalog'])
-  assert.equal(selectCatalogDesktopEntry(['application', '--v2-integer-runtime'], false), 'legacy')
+  assert.equal(selectCatalogDesktopEntry(['application', '--v2-integer-runtime'], false), 'test')
   assert.equal(selectCatalogDesktopEntry(['application', '--v2-product'], false), 'product')
   assert.equal(selectCatalogDesktopEntry(['application', '--v2-product'], true), 'blocked')
   assert.equal(selectCatalogDesktopEntry(['application', flag], true), 'blocked')
+  assert.equal(selectCatalogDesktopEntry(['application', '--some-existing-legacy-control'], false), 'blocked')
   for (const args of [[flag, flag], [flag, '--data-root', 'invalid'], [flag + '=fixture'],
     ['--v2-integer-runtime', flag], ['--v2-product', '--v2-persistent-catalog'], ['--v2-product=fixture']]) {
     assert.equal(selectCatalogDesktopEntry(['application', ...args], false), 'blocked')
   }
-  assert.throws(() => dispatchCatalogDesktopEntry(['application', '--v2-product'], false, entries), /unavailable/)
+  dispatchCatalogDesktopEntry(['application', '--v2-product'], false, entries)
   assert.deepEqual(calls, ['catalog', 'product'])
   dispatchCatalogDesktopEntry(['app','--some-existing-legacy-control'], false, entries)
-  assert.deepEqual(calls, ['catalog', 'product', 'legacy'])
+  assert.deepEqual(calls, ['catalog', 'product', 'blocked'])
 })
 
 test('readiness requires existing session header, no-store, exact persistent scope and precise IDs', async () => {

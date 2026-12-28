@@ -212,7 +212,7 @@ export interface OwnedPersistentCatalog {
 }
 
 export function dispatchCatalogDesktopEntry<T>(argv: readonly string[], packaged: boolean, entry: {
-  legacy: () => T; catalog: () => T; product: () => T; blocked: () => T
+  test: () => T; catalog: () => T; product: () => T; blocked: () => T
 }): T
 
 export function launchApprovedCatalog(approved: ApprovedCatalogActivation, options?: { requestedSiteId?: string; copyReaderDigest?: string; copyReaderSelection?: Readonly<{directory:string;manifest_path:string}>; returnOriginBinding?: string; timeoutMs?: number; surface?: 'catalog' | 'product' }): Promise<OwnedPersistentCatalog>

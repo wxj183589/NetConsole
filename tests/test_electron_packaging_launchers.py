@@ -1,4 +1,4 @@
-"""Exercise the legacy package CLI without building or touching repository artifacts."""
+"""Exercise the retained installer CLI without building or touching artifacts."""
 
 from __future__ import annotations
 
@@ -13,16 +13,14 @@ _SCRIPTS = Path(__file__).resolve().parents[1] / "apps" / "desktop_electron" / "
 
 
 @pytest.mark.parametrize(
-    ("launcher", "args", "valid_legacy_invocation"),
+    ("launcher", "args", "valid_full_invocation"),
     [
         ("build-edition-installer.mjs", ["v2-rc-test"], False),
         ("build-edition-installer.mjs", ["full", "--v2-rc-test"], False),
-        ("package-portable.mjs", ["--v2-rc-test"], False),
         ("build-edition-installer.mjs", ["full"], True),
-        ("package-portable.mjs", [], True),
     ],
 )
-def test_only_valid_legacy_invocations_can_reach_builder(tmp_path, launcher, args, valid_legacy_invocation):
+def test_only_valid_full_invocations_can_reach_builder(tmp_path, launcher, args, valid_full_invocation):
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is required for the Electron launcher contract")
@@ -33,7 +31,7 @@ def test_only_valid_legacy_invocations_can_reach_builder(tmp_path, launcher, arg
     shutil.copyfile(_SCRIPTS / launcher, script)
     (stage / "package.json").write_text('{"version":"0.0.0"}', encoding="utf-8")
 
-    # The old launchers must never reach a native builder during this test,
+    # The installer launcher must never reach a native builder during this test,
     # even when running the test against the unfixed revision on Windows.
     preload = tmp_path / "no-builder.mjs"
     preload.write_text(
@@ -56,6 +54,6 @@ def test_only_valid_legacy_invocations_can_reach_builder(tmp_path, launcher, arg
         check=False,
     )
     assert result.returncode != 0
-    assert ("UNEXPECTED_BUILDER_CALL" in result.stderr) is valid_legacy_invocation
-    assert ("NETCONSOLE_PACKAGE_SELECTION_UNSUPPORTED" in result.stderr) is not valid_legacy_invocation
+    assert ("UNEXPECTED_BUILDER_CALL" in result.stderr) is valid_full_invocation
+    assert ("NETCONSOLE_PACKAGE_SELECTION_UNSUPPORTED" in result.stderr) is not valid_full_invocation
     assert not (tmp_path / "dist").exists()
