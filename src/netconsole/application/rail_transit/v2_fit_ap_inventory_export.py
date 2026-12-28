@@ -47,7 +47,8 @@ _OBSERVATION_COLUMNS=(
     ("ap_name","AP 名称"),("ap_mac","AP MAC"),("ap_ip","报告 AP IP"),
     ("model","报告 AP 型号"),("serial_number","报告序列号"),("group_name","报告 AP 分组"),
     ("state_raw","报告 AP 状态"),("state_display","报告 AP 状态说明"),("online_time","报告在线时长"),
-    ("connection_record_status","连接记录证据状态"),("connection_state","连接记录状态"),
+    ("connection_record_status","连接记录命令状态"),("connection_record_matched","逐 AP 连接记录匹配"),
+    ("connection_state","连接记录状态"),
     ("connection_ip","连接记录 IP"),("connection_time","设备建链时间"),("resolved_time","解析建链时间"),
     *((f"rid{rid}_{field}",f"Radio {rid} {label}") for rid in (1,2,3) for field,label in (
         ("status","状态"),("channel","信道"),("bandwidth","带宽"),("usage","利用率"),
@@ -67,6 +68,9 @@ def build_fit_ap_observation_workbook(current,*,site_name,ac_name,role,address):
         values=[]
         for field,_ in _OBSERVATION_COLUMNS:
             value=item.get(field)
+            if field=="connection_record_matched":
+                value=(item.get("connection_record_observed") is True
+                       if item.get("connection_record_status")=="observed" else None)
             if value is not None and type(value) not in (str,int,float,bool):
                 raise ValueError("AC snapshot field is not a supported scalar")
             if type(value) is str and len(value)>32767:raise ValueError("AC snapshot field exceeds XLSX cell")
@@ -86,6 +90,7 @@ def build_fit_ap_observation_workbook(current,*,site_name,ac_name,role,address):
         ("来源编号/代次",f'{current["source_id"]}/{current["generation_id"]}'),
         ("本次 Current 观测证据",current["evidence"]),("观测记录数",len(items)),
         ("范围","本次已登记 AC 指定管理地址完整 Current 快照；不是当前在线探测"),
+        ("连接记录匹配","逐 AP 匹配仅在本次连接记录命令可解析时导出为 TRUE/FALSE；未采集、失败或无法解析时留空。命令成功不代表每台 AP 都匹配。"),
         ("关联","不与 Static 的 AP 身份猜测合并。不覆盖基础资源。采集未返回的字段为空白。"),
         ("原始数据","本工作簿是已提交 Current Facts 视图，不代替原始日志或现场验证。")):_literal(note,pair)
     apply_worksheet_autofit(note)
