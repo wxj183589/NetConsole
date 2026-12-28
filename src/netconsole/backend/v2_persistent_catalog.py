@@ -274,6 +274,7 @@ def _install_catalog_device_reads(app, scope, binding):
         headers = (
             "局点", "设备名称", "设备类型", "组织归属", "管理 IP", "备用地址", "资源状态",
             "厂商", "型号", "序列号", "资料来源", "确认时间 UTC", "建设阶段", "参与调试", "参与收集",
+            "当前工作状态说明",
         )
         kinds = {"switch": "交换机", "ac": "无线控制器 AC", "fit_ap": "FIT-AP", "mr": "MR", "other": "其他设备"}
         phases = {"phase_1": "一期", "phase_2": "二期", "phase_3": "三期", "other": "其他", "unspecified": "未设置"}
@@ -286,6 +287,7 @@ def _install_catalog_device_reads(app, scope, binding):
                 "用户确认" if row[12] else None,
                 None if row[13] is None else datetime.fromtimestamp(row[13]//1_000_000_000,timezone.utc).strftime("%Y-%m-%dT%H:%M:%S") + f".{row[13]%1_000_000_000:09d}Z",
                 phases[row[14]], participation[row[15]], "是" if row[16] == "included" else "否",
+                row[17],
             ))
         if format == "xlsx":
             from openpyxl import Workbook
