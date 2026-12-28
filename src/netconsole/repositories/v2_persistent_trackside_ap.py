@@ -866,6 +866,7 @@ def read_trackside_ap_business(
     ap_name: str | None = None, station: str | None = None, station_id: int | None = None,
     organization_id: int | None = None, include_descendants: bool = False, selected_ids: tuple[int,...] = (),
     optical_state=None, association_state=None, planning_state=None, query=None,
+    optical_anomaly_only: bool = False,
     optical_threshold_dbm=None, optical_settings_version=None,
     _verify_optical=None, _verify_ports=None, _verify_lldp=None,
 ) -> dict:
@@ -876,16 +877,21 @@ def read_trackside_ap_business(
             type(optical_settings_version) is not str or _PROOF.fullmatch(optical_settings_version) is None
         )) or (optical_threshold_dbm is not None and optical_settings_version is None)):
         raise ValueError("invalid pinned optical Settings snapshot")
+    if type(optical_anomaly_only) is not bool:
+        raise ValueError("invalid trackside AP optical anomaly filter")
+    if optical_anomaly_only and optical_threshold_dbm is None:
+        raise ValueError("trackside AP optical threshold unavailable")
     validate_trackside_ap_evidence_filters(optical_state, association_state, planning_state)
     if query is not None and (type(query) is not str or len(query) > 200):
         raise ValueError("invalid trackside AP search query")
     query = query.strip() if query and query.strip() else None
-    if optical_state is not None or association_state is not None or planning_state is not None or query is not None:
+    if optical_state is not None or association_state is not None or planning_state is not None or query is not None or optical_anomaly_only:
         if selected_ids:
             raise ValueError("explicit selected APs cannot be combined with filters")
         page = _read_filtered_trackside_ap_business(site,after_id=after_id,limit=limit,
             ap_name=ap_name,station=station,station_id=station_id,organization_id=organization_id,
             include_descendants=include_descendants,optical_state=optical_state,association_state=association_state,planning_state=planning_state,query=query,
+            optical_anomaly_only=optical_anomaly_only,
             optical_threshold_dbm=optical_threshold_dbm,optical_settings_version=optical_settings_version,
             _verify_optical=_verify_optical, _verify_ports=_verify_ports, _verify_lldp=_verify_lldp)
         page["optical_threshold_dbm"] = optical_threshold_dbm
@@ -1009,6 +1015,7 @@ def iter_trackside_ap_snapshot_pages(site,*,ap_name=None,station=None,station_id
 
 
 def _read_filtered_trackside_ap_business(site, *, after_id, limit, optical_state, association_state, planning_state=None, query=None,
+                                         optical_anomaly_only=False,
                                          optical_threshold_dbm=None,optical_settings_version=None,
                                          _verify_optical=None, _verify_ports=None, _verify_lldp=None, **scope):
     """Keyset paging of the same native projection as scoped workbook export.
@@ -1034,7 +1041,8 @@ def _read_filtered_trackside_ap_business(site, *, after_id, limit, optical_state
                     scanned+=1
                     if scanned>_MAX_FILTER_SCAN:
                         raise TracksideEvidenceScopeLimit("AP evidence filtering exceeds bounded scan; narrow inventory scope")
-                    if (matches_trackside_ap_evidence(row,optical_state,association_state,planning_state)
+                    if ((not optical_anomaly_only or row["optical_abnormal"])
+                        and matches_trackside_ap_evidence(row,optical_state,association_state,planning_state)
                         and matches_trackside_ap_query(row,query)):
                         items.append(row)
                         if len(items)>limit:
@@ -1057,7 +1065,7 @@ def _read_filtered_trackside_ap_business(site, *, after_id, limit, optical_state
             pass
     # Do not present unobserved or offline as the outcome of an unavailable
     # read. Only an explicit unavailable-state query can show Static rows.
-    if optical_state not in (None,"unavailable") or association_state not in (None,"unavailable"):
+    if optical_anomaly_only or optical_state not in (None,"unavailable") or association_state not in (None,"unavailable"):
         raise ValueError("trackside AP evidence unavailable; selected observations cannot be verified")
 
     def static_pages():

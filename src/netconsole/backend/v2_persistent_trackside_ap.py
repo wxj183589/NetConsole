@@ -260,12 +260,15 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
         station_id: str | None = Query(None, max_length=19),
         organization_id: str | None = Query(None, max_length=19), include_descendants: str | None = Query(None, max_length=1),
         optical_state:str|None=Query(None,max_length=20),association_state:str|None=Query(None,max_length=20),planning_state:str|None=Query(None,max_length=20),
+        optical_anomaly_only: str | None = Query(None, max_length=1),
         query: str | None = Query(None, max_length=200),
     ) -> dict:
         require_scope(request, response, site_id, requested_launch_id,
-                      {"site_id", "requested_launch_id", "after_id", "limit", "ap_name", "station", "station_id", "organization_id", "include_descendants", "optical_state", "association_state", "planning_state", "query"})
+                      {"site_id", "requested_launch_id", "after_id", "limit", "ap_name", "station", "station_id", "organization_id", "include_descendants", "optical_state", "association_state", "planning_state", "optical_anomaly_only", "query"})
         try:
             validate_trackside_ap_evidence_filters(optical_state,association_state,planning_state)
+            if optical_anomaly_only not in (None, "0", "1"):
+                raise ValueError("invalid optical anomaly filter")
         except ValueError:
             raise HTTPException(400,"invalid AP evidence filter",headers=_NO_STORE) from None
         query = query.strip() if query and query.strip() else None
@@ -284,6 +287,7 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
         try:
             options=dict(after_id=cursor,limit=limit,ap_name=ap_name,station=station,station_id=station_key,
                 organization_id=organization,include_descendants=descendants,optical_state=optical_state,association_state=association_state,planning_state=planning_state,query=query)
+            options["optical_anomaly_only"] = optical_anomaly_only == "1"
             options["optical_threshold_dbm"] = optical_threshold_dbm
             options["optical_settings_version"] = optical_settings_version
             if runtime is not None and "dynamic" not in site.domains:

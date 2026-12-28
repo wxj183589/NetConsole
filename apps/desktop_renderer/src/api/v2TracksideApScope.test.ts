@@ -85,6 +85,7 @@ it('requires exact LLDP switch/address scope and independent non-older timestamp
   expect(() => assertTracksideApPage(scope, current)).not.toThrow()
   const statusOnly = { ...row, link_status: null, switch_rx_power: null, switch_port_status: 'no_module', updated_at: '102' }
   expect(() => assertTracksideApPage(scope, { ...current, items: [statusOnly] })).not.toThrow()
+  expect(() => assertTracksideApPage(scope, { ...current, items: [{ ...statusOnly, switch_optical_status: 'no_module' }] })).not.toThrow()
   // Business time is exactly the newest independently displayed observation,
   // never a later archive confirmation or unrelated collection time.
   for (const updated_at of ['100', '103', null]) {
@@ -190,4 +191,25 @@ it('uses the same evidence filters for native page queries and validates scanned
   expect(()=>assertTracksideApPage(scope,result,undefined,{planningState:'segment_recorded'})).toThrow()
   expect(()=>tracksideApPath(scope,undefined,{planningState:'unplanned_online' as never})).toThrow()
   expect(()=>tracksideApWorkbookQuery(scope,{filters:{},planningState:'invalid' as never})).toThrow()
+})
+
+it('keeps optical abnormal filtering page-only and verifies the existing business predicate', () => {
+  const row: TracksideApBusinessPage['items'][number] = {
+    fit_ap_id: 5, ac_id: 3, planning_state: 'not_recorded', association_state: 'reported_ip_match',
+    ap_optical_state: 'observed', lldp_observed_at_ns: '101', ap_optical_observed_at_ns: '102',
+    switch_device_id: 7, switch_address_id: 9, switch_port_observed_at_ns: '102', site: 'TEST',
+    device_name: 'switch', switch_vendor: null, interface_name: 'GE1/0/1', link_status: 'UP',
+    ap_mac: 'aa:bb:cc:dd:ee:ff', ap_name: 'AP', switch_rx_power: -8, switch_optical_status: 'abnormal',
+    ap_rx_power: -6, ap_optical_status: null,
+    optical_abnormal: true, updated_at: '102',
+  }
+  const result = { ...page, facts_status: 'available' as const, verified_zero_switch_observations: 0,
+    items: [row], scanned_count: 2 }
+  const query = new URL(tracksideApPath(scope, undefined, { opticalAnomalyOnly: true }), 'http://localhost').searchParams
+  expect(query.get('optical_anomaly_only')).toBe('1')
+  expect(() => assertTracksideApPage(scope, result, undefined, { opticalAnomalyOnly: true })).not.toThrow()
+  expect(() => assertTracksideApPage(scope, { ...result, items: [{ ...row, optical_abnormal: false }] }, undefined,
+    { opticalAnomalyOnly: true })).toThrow()
+  expect(() => assertTracksideApPage(scope, { ...result, facts_status: 'unavailable' }, undefined,
+    { opticalAnomalyOnly: true })).toThrow()
 })

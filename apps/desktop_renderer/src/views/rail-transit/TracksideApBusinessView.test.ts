@@ -942,6 +942,42 @@ describe('TracksideApBusinessView mounted behavior', () => {
     }
   })
 
+  it('filters only the Trackside AP page by business optical abnormality and leaves filtered XLSX scope unchanged', async () => {
+    const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
+    const row: NativeRow = {
+      fit_ap_id: '9007199254740995', ac_id: null, planning_state: 'not_recorded',
+      association_state: 'reported_ip_match', ap_optical_state: 'observed', optical_abnormal: true,
+      lldp_observed_at_ns: '100', ap_optical_observed_at_ns: '101', site: 'TEST station', device_name: 'switch',
+      switch_vendor: null, interface_name: 'GE1/0/1', link_status: 'UP', ap_mac: 'aa:bb:cc:dd:ee:ff', ap_name: 'AP',
+      switch_rx_power: null, switch_optical_status: null, ap_rx_power: -8, ap_optical_status: null, updated_at: '101',
+    }
+    nativeApi.getTracksideApBusinessPage.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,
+      items: [row], next_cursor: null, scanned_count: 8, facts_status: 'available', verified_zero_switch_observations: 0 })
+    platformMocks.hostType = 'electron'
+    platformMocks.v2LocalSshConfiguration = true
+    platformMocks.runtimeBinding = scope
+    setSiteContextMode('v2-product')
+    setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId })
+    const wrapper = await mountView()
+    try {
+      await wrapper.get('input[placeholder="AP 名称（全局）"]').setValue('AP')
+      await buttons(wrapper, '查询')[0].trigger('click')
+      await flushPromises()
+      await wrapper.findAll('.toolbar input[type="checkbox"]')[0].setValue(true)
+      await flushPromises()
+      expect(nativeApi.getTracksideApBusinessPage.mock.lastCall?.[1]).toMatchObject({ opticalAnomalyOnly: true, after: undefined })
+      expect(wrapper.text()).toContain('本页观测筛选结果')
+      await buttons(wrapper, '导出当前范围与观测筛选 Excel（跨页）')[0].trigger('click')
+      await flushPromises()
+      expect(platformMocks.downloadBackendResource.mock.lastCall?.[0].query).toMatchObject({
+        site_id: scope.siteId, requested_launch_id: scope.launchId, mode: 'filtered', ap_name: 'AP',
+      })
+      expect(platformMocks.downloadBackendResource.mock.lastCall?.[0].query).not.toHaveProperty('optical_anomaly_only')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('runs the original mature workspace on scoped integer inventory, real global filters and no legacy calls', async () => {
     const a = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
     const b = { siteId: '9007199254740994', launchId: 'b'.repeat(32) }

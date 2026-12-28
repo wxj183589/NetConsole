@@ -62,12 +62,17 @@ export interface TracksideApBusinessRow {
   switch_optical_status: string | null
   ap_rx_power: number | null
   ap_optical_status: string | null
+  optical_abnormal?: boolean
   updated_at: string | null
 }
 export interface TracksideApEvidenceFilters {
   planningState?: TracksideApBusinessRow['planning_state']
   opticalState?: TracksideApBusinessRow['ap_optical_state']
   associationState?: TracksideApBusinessRow['association_state']
+}
+export interface TracksideApPageFilters extends TracksideApEvidenceFilters {
+  opticalAnomalyOnly?: boolean
+  query?: string
 }
 export interface TracksideApBusinessPage {
   site_id: IntegerWireId
@@ -149,10 +154,11 @@ export function tracksideApWorkbookQuery(scope:TracksideApBusinessScope,selectio
   params.set('mode','filtered')
   return Object.fromEntries(params)
 }
-export function tracksideApPath(scope: TracksideApBusinessScope, after?: IntegerWireId, filters: TracksideApFilters & TracksideApEvidenceFilters & {query?:string} = {}): string {
+export function tracksideApPath(scope: TracksideApBusinessScope, after?: IntegerWireId, filters: TracksideApFilters & TracksideApPageFilters = {}): string {
   const params = tracksideFilterParams(scope, filters)
   applyTracksideQuery(params,filters.query)
   applyEvidenceFilters(params,filters)
+  if (filters.opticalAnomalyOnly === true) params.set('optical_anomaly_only', '1')
   params.set('limit', String(PAGE_LIMIT))
   if (after !== undefined) params.set('after_id', tracksideApId(after))
   return `/api/v2/integer/catalog/trackside-ap?${params}`
@@ -236,9 +242,10 @@ const nullablePower = (value: unknown): boolean => value === null || (typeof val
 
 export function assertTracksideApPage(
   scope: TracksideApBusinessScope, page: TracksideApBusinessPage, after?: IntegerWireId,
-  filters: TracksideApEvidenceFilters & {query?:string} = {},
+  filters: TracksideApPageFilters = {},
 ): void {
-  const filtered = filters.opticalState !== undefined || filters.associationState !== undefined || filters.planningState !== undefined || Boolean(filters.query?.trim())
+  const filtered = filters.opticalState !== undefined || filters.associationState !== undefined || filters.planningState !== undefined
+    || filters.opticalAnomalyOnly === true || Boolean(filters.query?.trim())
   const available = page?.facts_status === 'available'
   if (
     !page || tracksideApId(page.site_id) !== tracksideApId(scope.siteId) || page.launch_id !== scope.launchId
@@ -247,6 +254,7 @@ export function assertTracksideApPage(
       || (page.verified_zero_switch_observations as number) < 0
       : page.facts_status !== 'unavailable' || page.verified_zero_switch_observations !== null)
   ) throw new Error('轨旁 AP 页面范围或事实状态无效')
+  if (filters.opticalAnomalyOnly === true && !available) throw new Error('轨旁 AP 光衰异常观测不可用')
   if (filtered && (!Number.isSafeInteger(page.scanned_count) || page.scanned_count! < page.items.length
     || page.scanned_count! > 10000 || (page.next_cursor !== null && (page.items.length !== PAGE_LIMIT || page.scanned_count! <= page.items.length))))
     throw new Error('轨旁 AP 观测筛选范围或分页不完整')
@@ -255,14 +263,15 @@ export function assertTracksideApPage(
     if (!row) throw new Error('轨旁 AP 记录无效')
     if ((filters.planningState !== undefined && row.planning_state !== filters.planningState)
       || (filters.opticalState !== undefined && row.ap_optical_state !== filters.opticalState)
-      || (filters.associationState !== undefined && row.association_state !== filters.associationState))
+      || (filters.associationState !== undefined && row.association_state !== filters.associationState)
+      || (filters.opticalAnomalyOnly === true && row.optical_abnormal !== true))
       throw new Error('轨旁 AP 观测状态与请求筛选不符')
     const current = BigInt(tracksideApId(row.fit_ap_id))
     if (row.organization != null) assertTracksideOrganization(row.organization)
     if (row.planning_count !== undefined && (!Number.isSafeInteger(row.planning_count) || row.planning_count < 0
       || (row.planning_count > 0) !== (row.planning_state === 'segment_recorded'))) throw new Error('AP 规划数量无效')
     const portTime = row.switch_port_observed_at_ns ?? null
-    const observedPort = row.link_status !== null || row.switch_rx_power !== null || row.switch_port_status != null
+    const observedPort = row.link_status !== null || row.switch_rx_power !== null || row.switch_port_status != null || row.switch_optical_status !== null
     if (row.ac_id !== null) tracksideApId(row.ac_id)
     if (row.switch_device_id != null) tracksideApId(row.switch_device_id)
     if (row.switch_address_id != null) tracksideApId(row.switch_address_id)
@@ -293,7 +302,9 @@ export function assertTracksideApPage(
         || BigInt(portTime) < BigInt(row.lldp_observed_at_ns)
         || !timestamp(row.updated_at) || row.updated_at === null || BigInt(row.updated_at) < BigInt(portTime)
       ) : portTime !== null)
-      || row.switch_optical_status !== null || row.ap_optical_status !== null
+      || (row.switch_optical_status !== null && !['normal', 'abnormal', 'no_module', 'no_light'].includes(row.switch_optical_status))
+      || (['normal', 'abnormal'].includes(row.switch_optical_status ?? '') && row.switch_rx_power === null)
+      || row.ap_optical_status !== null
       || ![row.updated_at, row.lldp_observed_at_ns, row.ap_optical_observed_at_ns].every(timestamp)
       || (row.association_state === 'reported_ip_match'
         ? !row.device_name || !row.interface_name || !row.lldp_observed_at_ns
