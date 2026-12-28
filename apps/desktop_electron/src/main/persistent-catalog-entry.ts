@@ -620,6 +620,7 @@ async function presentPersistentCatalog(
     [owned.prepareMrSwitchHistorySchemaUpgrade, 'MR 主链路切换记录'],
     [owned.prepareQuickPingHistorySchemaUpgrade, 'Quick Ping 统一历史'],
     [owned.prepareMrMeshLinkCurrentSchemaUpgrade, 'MR Mesh-Link Current'],
+    [owned.prepareMrOnlineSessionSchemaUpgrade, '在线 MR 会话记录'],
   ] as const) {
     if (surface !== 'product' || !prepare || owned.copyReadonly) continue
     fileMenu.push({

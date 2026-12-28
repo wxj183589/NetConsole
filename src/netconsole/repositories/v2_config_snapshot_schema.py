@@ -10,6 +10,7 @@ import sqlite3
 
 from netconsole.repositories import v2_integer_foundation as f
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
+from netconsole.repositories.v2_persistent_collection_tasks import _tasks_transaction
 
 
 def _norm(sql):
@@ -29,6 +30,16 @@ def _integrity(db, schema):
         raise ValueError("configuration schema integrity check failed")
     if db.execute(f"PRAGMA {schema}.foreign_key_check").fetchone() is not None:
         raise ValueError("configuration schema foreign key check failed")
+
+
+def _verify_stopped_backup(path, copy):
+    _no_live_journals(path)
+    _no_live_journals(copy)
+    if (copy.resolve() == path.resolve() or not copy.is_file() or copy.is_symlink()
+            or path.samefile(copy) or _digest(path) != _digest(copy)):
+        raise ValueError("independent exact stopped backup required")
+    with closing(sqlite3.connect(copy.as_uri() + "?mode=ro", uri=True)) as db:
+        _integrity(db, "main")
 
 
 def _objects(db, schema):
@@ -116,6 +127,43 @@ def require_config_save_force_schema(site):
         raise ValueError("CONFIG_SAVE_FORCE Tasks/History schema upgrade required")
 
 
+def online_mr_session_schema_upgrade_needed(site):
+    if type(site) is not _ReadOnlySite or not site.active() or "tasks" not in site.domains:
+        raise ValueError("Online MR session Tasks lease required")
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
+        f._verify_collection_schema(db, "tasks")
+        f._verify_exact_table(db, "sessions", f._COLLECTION_SESSIONS_DDL, "Online MR collection Sessions")
+        return not f._mr_online_session_schema_ready(db)
+
+
+def require_online_mr_session_schema(site):
+    if online_mr_session_schema_upgrade_needed(site):
+        raise ValueError("Online MR session Tasks schema upgrade required")
+
+
+def _upgrade_stopped_online_mr_session_schema(site, *, backup_root, recheck_stopped):
+    if (type(site) is not _ReadOnlySite or not site.active() or site.runtime_shared
+            or "tasks" not in site.domains or not callable(recheck_stopped)):
+        raise PermissionError("stopped Online MR Tasks schema maintenance required")
+    path = site.directory / "tasks.sqlite3"
+    copy = backup_root / path.name
+    _verify_stopped_backup(path, copy)
+    if recheck_stopped() is not True:
+        raise PermissionError("stopped Online MR session maintenance pin changed")
+    with _tasks_transaction(site) as db:
+        if _digest(path) != _digest(copy):
+            raise PermissionError("stopped Online MR Tasks source changed")
+        f._verify_exact_table(db, "sessions", f._COLLECTION_SESSIONS_DDL, "Online MR collection Sessions")
+        if f._mr_online_session_schema_ready(db):
+            raise ValueError("Online MR Tasks schema is already upgraded")
+        for ddl in f._MR_ONLINE_SESSION_TABLES.values():
+            db.execute(ddl)
+        _integrity(db, "main")
+        if recheck_stopped() is not True:
+            raise PermissionError("stopped Online MR session maintenance pin changed before commit")
+    require_online_mr_session_schema(site)
+
+
 def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capability="CONFIG_SNAPSHOT_SCHEMA_V1"):
     """Require two independently copied exact stopped files before any DDL.
 
@@ -125,8 +173,13 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
     """
     if capability not in {"CONFIG_SNAPSHOT_SCHEMA_V1", "CONFIG_SAVE_FORCE_SCHEMA_V1", "MR_SWITCH_HISTORY_SCHEMA_V1",
                           "QUICK_PING_HISTORY_SCHEMA_V1", "MR_CHANNEL_BUSY_SCHEMA_V1",
-                          "DEVICE_DIAGNOSTIC_SCHEMA_V1", "MR_MESH_LINK_CURRENT_SCHEMA_V1"}:
+                          "DEVICE_DIAGNOSTIC_SCHEMA_V1", "MR_MESH_LINK_CURRENT_SCHEMA_V1",
+                          "MR_ONLINE_SESSION_SCHEMA_V1"}:
         raise ValueError("unknown stopped collection capability")
+    if capability == "MR_ONLINE_SESSION_SCHEMA_V1":
+        return _upgrade_stopped_online_mr_session_schema(
+            site, backup_root=backup_root, recheck_stopped=recheck_stopped,
+        )
     if capability == "MR_MESH_LINK_CURRENT_SCHEMA_V1":
         return _upgrade_stopped_mr_mesh_current_schema(
             site, backup_root=backup_root, recheck_stopped=recheck_stopped,
@@ -143,13 +196,7 @@ def upgrade_stopped_config_schema(site, *, backup_root, recheck_stopped, capabil
     paths = [site.directory / (domain + ".sqlite3") for domain in domains]
     copies = [backup_root / path.name for path in paths]
     for path, copy in zip(paths, copies):
-        _no_live_journals(path)
-        _no_live_journals(copy)
-        if (copy.resolve() == path.resolve() or not copy.is_file() or copy.is_symlink()
-                or path.samefile(copy) or _digest(path) != _digest(copy)):
-            raise ValueError("independent exact stopped backup required")
-        with closing(sqlite3.connect(copy.as_uri() + "?mode=ro", uri=True)) as db:
-            _integrity(db, "main")
+        _verify_stopped_backup(path, copy)
     if recheck_stopped() is not True:
         raise PermissionError("stopped maintenance pin changed")
     with closing(sqlite3.connect(paths[0].as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:

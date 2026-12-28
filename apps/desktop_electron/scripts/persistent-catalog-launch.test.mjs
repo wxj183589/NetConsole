@@ -286,6 +286,13 @@ test('Product schema upgrade requires a valid capability and confirmed close', a
     { name: 'withholds device diagnostic upgrade confirmation without the closed receipt',
       fields: { device_diagnostic_schema_upgrade: true }, closed: false,
       method: 'prepareDeviceDiagnosticSchemaUpgrade', capability: 'DEVICE_DIAGNOSTIC_SCHEMA_V1' },
+    { name: 'rejects non-boolean Online MR session upgrade', fields: { mr_online_session_schema_upgrade: 'true' } },
+    { name: 'prepares the exact Online MR session upgrade and confirms the clean close',
+      fields: { mr_online_session_schema_upgrade: true }, closed: true,
+      method: 'prepareMrOnlineSessionSchemaUpgrade', capability: 'MR_ONLINE_SESSION_SCHEMA_V1' },
+    { name: 'withholds Online MR session upgrade confirmation without the closed receipt',
+      fields: { mr_online_session_schema_upgrade: true }, closed: false,
+      method: 'prepareMrOnlineSessionSchemaUpgrade', capability: 'MR_ONLINE_SESSION_SCHEMA_V1' },
   ]
   for (const { name, fields, closed, method = 'prepareConfigSaveForceSchemaUpgrade',
     capability = 'CONFIG_SAVE_FORCE_SCHEMA_V1' } of cases) {

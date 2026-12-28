@@ -453,6 +453,30 @@ _COLLECTION_SESSIONS_DDL = """CREATE TABLE sessions (
     CHECK((source_id IS NULL AND generation_id IS NULL) OR (source_id IS NOT NULL AND generation_id IS NOT NULL))
 ) STRICT"""
 
+_MR_ONLINE_SESSION_TABLES = {
+    "mr_online_sessions": """CREATE TABLE mr_online_sessions (
+    online_session_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(online_session_id > 0),
+    launch_id TEXT NOT NULL CHECK(length(launch_id) = 32 AND launch_id NOT GLOB '*[^0-9a-f]*'),
+    device_id INTEGER NOT NULL CHECK(device_id > 0),
+    address_id INTEGER NOT NULL CHECK(address_id > 0),
+    role TEXT NOT NULL CHECK(role IN ('PRIMARY','BACKUP')),
+    address TEXT NOT NULL CHECK(length(address) BETWEEN 2 AND 64),
+    period_seconds INTEGER NOT NULL CHECK(period_seconds BETWEEN 5 AND 3600),
+    state TEXT NOT NULL CHECK(state IN ('RUNNING','STOPPED','PARTIAL','FAILED','DRAIN_UNCONFIRMED','ROUND_LIMIT')),
+    created_at_ns INTEGER NOT NULL CHECK(created_at_ns > 0),
+    closed_at_ns INTEGER CHECK(closed_at_ns >= created_at_ns),
+    CHECK((state = 'RUNNING') = (closed_at_ns IS NULL))
+) STRICT""",
+    "mr_online_session_rounds": """CREATE TABLE mr_online_session_rounds (
+    online_session_id INTEGER NOT NULL REFERENCES mr_online_sessions(online_session_id),
+    round_number INTEGER NOT NULL CHECK(round_number BETWEEN 1 AND 100000),
+    task_id INTEGER NOT NULL UNIQUE REFERENCES tasks(task_id) CHECK(task_id > 0),
+    session_id INTEGER NOT NULL UNIQUE REFERENCES sessions(session_id) CHECK(session_id > 0),
+    confirmed INTEGER NOT NULL DEFAULT 0 CHECK(confirmed IN (0,1)),
+    PRIMARY KEY(online_session_id,round_number)
+) STRICT, WITHOUT ROWID""",
+}
+
 # Parent/child collection journals are additive Tasks-only persistence.  They
 # are provisioned on first parent admission for existing sites and included in
 # newly created sites.  Legacy task rows are never backfilled into these tables.
@@ -542,6 +566,21 @@ def _collection_contract(connection, schema, table, previous, current, *extended
     ).fetchone()
     return next((ddl for ddl in (previous, current, *extended)
                  if row and " ".join(row[0].split()) == " ".join(ddl.split())), current)
+
+
+def _mr_online_session_schema_ready(db: sqlite3.Connection) -> bool:
+    objects = tuple(db.execute(
+        "SELECT type,name,tbl_name FROM sqlite_schema "
+        "WHERE name IN ('mr_online_sessions','mr_online_session_rounds') "
+        "OR (tbl_name IN ('mr_online_sessions','mr_online_session_rounds') AND sql IS NOT NULL)",
+    ))
+    if not objects:
+        return False
+    if set(objects) != {("table", name, name) for name in _MR_ONLINE_SESSION_TABLES}:
+        raise ValueError("partial or unsupported Online MR Tasks schema")
+    for table, ddl in _MR_ONLINE_SESSION_TABLES.items():
+        _verify_exact_table(db, table, ddl, "Online MR Tasks")
+    return True
 
 
 def _verify_collection_schema(connection: sqlite3.Connection, domain: str, *, schema: str = "main") -> None:
@@ -1032,7 +1071,9 @@ _STORES = {
         ) STRICT;
     """ + _COLLECTION_SESSIONS_DDL + ";" + """
         """ + _DEVICE_DIAGNOSTIC_QUICK_PING_ADMISSION_DDL + ";" + _PARENT_TASK_JOURNAL_DDL + ";"
-        + _PARENT_CHILD_JOURNAL_DDL + ";" + _PARENT_CHILD_ATTEMPT_DDL + """
+        + _PARENT_CHILD_JOURNAL_DDL + ";" + _PARENT_CHILD_ATTEMPT_DDL + ";"
+        + _MR_ONLINE_SESSION_TABLES["mr_online_sessions"] + ";"
+        + _MR_ONLINE_SESSION_TABLES["mr_online_session_rounds"] + """
     """,
     "history": """
         CREATE TABLE device_events (
@@ -1122,6 +1163,8 @@ _ADDRESS_CORRECTION_TABLES = {
         "parent_task_journals": "SELECT 1 FROM parent_task_journals LIMIT 1",
         "parent_child_journals": "SELECT 1 FROM parent_child_journals LIMIT 1",
         "parent_child_attempts": "SELECT 1 FROM parent_child_attempts LIMIT 1",
+        "mr_online_sessions": "SELECT 1 FROM mr_online_sessions LIMIT 1",
+        "mr_online_session_rounds": "SELECT 1 FROM mr_online_session_rounds LIMIT 1",
         "sqlite_sequence": "SELECT 1 FROM sqlite_sequence LIMIT 1",
     },
     "history": {
