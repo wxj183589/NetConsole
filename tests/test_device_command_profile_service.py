@@ -14,6 +14,7 @@ from netconsole.models.device_detail import (
 )
 from netconsole.services import device_command_profile_service
 from netconsole.services.device_command_profile_service import (
+    DEVICE_CONFIG_SAVE_FORCE_CAPABILITY_ID,
     DEVICE_INVENTORY_OPERATION_ID,
     DEVICE_SFTP_ENABLE_OPERATION_ID,
     DeviceCommandProfileError,
@@ -30,6 +31,7 @@ from netconsole.services.device_command_profile_service import (
     resolve_device_operation_profile,
     resolve_device_sftp_enable_profile,
     resolve_device_capability_commands,
+    resolve_device_controlled_write_capability,
     resolve_h3c_capability,
 )
 from scripts.maintenance.audit_commands import (
@@ -327,6 +329,74 @@ def test_h3c_comware_v9_actual_release_resolves_wireless_capability() -> None:
     assert facts.software_release == "R1615P01"
     assert capability.family_id == "h3c_comware_v9_wireless_controller"
     assert capability.commands == ("display wlan ap all",)
+
+
+@pytest.mark.parametrize(
+    ("device_type", "version", "expected_profile"),
+    (
+        (
+            "AC",
+            "H3C Comware Software, Version 7.1.070, Release R7756P20",
+            "h3c.comware.v7.wireless_controller.config-save-force.v1",
+        ),
+        (
+            "AC",
+            "H3C Comware Software, Version 9.1.081, Release 1615P01",
+            "h3c.comware.v9.wireless_controller.config-save-force.v1",
+        ),
+    ),
+)
+def test_save_force_controlled_write_profile_is_explicit_for_h3c_ac(
+    device_type: str,
+    version: str,
+    expected_profile: str,
+) -> None:
+    profile = resolve_device_controlled_write_capability(
+        Device(name="AC", device_vendor="H3C", device_type=device_type),
+        DEVICE_CONFIG_SAVE_FORCE_CAPABILITY_ID,
+        software_version=version,
+    )
+
+    assert profile.profile_id == expected_profile
+    assert profile.capability_id == DEVICE_CONFIG_SAVE_FORCE_CAPABILITY_ID
+    assert profile.vendor == "H3C"
+    assert profile.role == "wireless_controller"
+    assert profile.platform == "comware"
+    assert profile.commands == ("save force",)
+    assert profile.risk == "controlled_write"
+
+
+@pytest.mark.parametrize(
+    ("vendor", "device_type", "version"),
+    (
+        ("H3C", "SW", "H3C Comware Software, Version 7.1.070"),
+        ("H3C", "MR", "H3C Comware Software, Version 7.1.070"),
+        ("H3C", "AC", "H3C Comware Software, Version 5.2.1"),
+        ("H3C", "AC", None),
+        ("H3C", "Cloud-AP", "H3C Comware Software, Version 7.1.070"),
+        ("ZTE", "SW", "ZTE Version 7.1.070"),
+    ),
+)
+def test_save_force_controlled_write_profile_fails_closed_for_unregistered_devices(
+    vendor: str,
+    device_type: str,
+    version: str | None,
+) -> None:
+    with pytest.raises(DeviceCommandProfileNotFound, match="未注册受控写入"):
+        resolve_device_controlled_write_capability(
+            Device(name="device", device_vendor=vendor, device_type=device_type),
+            DEVICE_CONFIG_SAVE_FORCE_CAPABILITY_ID,
+            software_version=version,
+        )
+
+
+def test_save_force_controlled_write_profile_rejects_unregistered_capability() -> None:
+    with pytest.raises(DeviceCommandProfileNotFound, match="未注册受控写入"):
+        resolve_device_controlled_write_capability(
+            Device(name="AC", device_vendor="H3C", device_type="AC"),
+            "config.unknown_write",
+            software_version="H3C Comware Software, Version 7.1.070",
+        )
 
 
 def test_h3c_capability_without_software_fact_does_not_default_to_v7() -> None:

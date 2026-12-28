@@ -125,6 +125,7 @@ H3C_COMWARE_V7_WIRELESS_CONTROLLER_FAMILY = (
 )
 H3C_COMWARE_SUPPORTED_MAJORS = frozenset({"V7", "V9"})
 H3C_COMWARE_WIRELESS_MAJORS = frozenset({"V5", "V7", "V9"})
+DEVICE_CONFIG_SAVE_FORCE_CAPABILITY_ID = "config.save_force"
 
 
 @dataclass(frozen=True)
@@ -162,6 +163,18 @@ class H3cCapability:
     @property
     def candidates(self) -> tuple[str, ...]:
         return tuple(dict.fromkeys((*self.commands, *self.fallback_commands)))
+
+
+@dataclass(frozen=True)
+class DeviceControlledWriteCapability:
+    profile_id: str
+    capability_id: str
+    vendor: str
+    role: str
+    platform: str
+    software_major: str
+    commands: tuple[str, ...]
+    risk: str = "controlled_write"
 
 
 _ZTE_CLI_ERROR_PATTERNS = tuple(
@@ -307,6 +320,39 @@ _H3C_WIRELESS_CAPABILITIES: dict[str, H3cCapability] = {
         "wireless_controller",
         ("display wlan ap name <name> verbose",),
         optional=True,
+    ),
+}
+
+_DEVICE_CONTROLLED_WRITE_CAPABILITIES = {
+    (
+        "h3c",
+        "wireless_controller",
+        "comware",
+        "V7",
+        DEVICE_CONFIG_SAVE_FORCE_CAPABILITY_ID,
+    ): DeviceControlledWriteCapability(
+        profile_id="h3c.comware.v7.wireless_controller.config-save-force.v1",
+        capability_id=DEVICE_CONFIG_SAVE_FORCE_CAPABILITY_ID,
+        vendor="H3C",
+        role="wireless_controller",
+        platform="comware",
+        software_major="V7",
+        commands=("save force",),
+    ),
+    (
+        "h3c",
+        "wireless_controller",
+        "comware",
+        "V9",
+        DEVICE_CONFIG_SAVE_FORCE_CAPABILITY_ID,
+    ): DeviceControlledWriteCapability(
+        profile_id="h3c.comware.v9.wireless_controller.config-save-force.v1",
+        capability_id=DEVICE_CONFIG_SAVE_FORCE_CAPABILITY_ID,
+        vendor="H3C",
+        role="wireless_controller",
+        platform="comware",
+        software_major="V9",
+        commands=("save force",),
     ),
 }
 
@@ -477,6 +523,41 @@ def resolve_device_capability_commands(
     device: Device, capability: str
 ) -> tuple[str, ...]:
     return resolve_vendor_command_profile(device).commands_for(capability)
+
+
+def resolve_device_controlled_write_capability(
+    device: Device,
+    capability: str,
+    *,
+    software_version: str | None = None,
+) -> DeviceControlledWriteCapability:
+    normalized_capability = str(capability or "").strip().casefold()
+    facts = identify_device_platform(
+        vendor=device.device_vendor,
+        device_type=device.device_type,
+        software_version=software_version,
+    )
+    role = normalize_device_role(
+        device.device_type,
+        vendor=device.device_vendor,
+        platform=facts.platform,
+    )
+    key = (
+        str(facts.vendor or "").strip().casefold(),
+        role,
+        str(facts.platform or "").strip().casefold(),
+        str(facts.software_major or "").strip().upper(),
+        normalized_capability,
+    )
+    profile = _DEVICE_CONTROLLED_WRITE_CAPABILITIES.get(key)
+    if profile is None:
+        raise DeviceCommandProfileNotFound(
+            "当前设备未注册受控写入命令能力："
+            f"vendor={key[0] or 'unknown'}, role={role or 'unknown'}, "
+            f"platform={key[2] or 'unknown'}, major={key[3] or 'unknown'}, "
+            f"capability={normalized_capability or 'unknown'}"
+        )
+    return profile
 
 
 def device_cli_output_is_unsupported(device: Device, output: object) -> bool:
