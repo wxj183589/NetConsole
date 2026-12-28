@@ -1478,7 +1478,7 @@ input.on('line',line=>{
    emit({event:'static-upgrade-export',request_id:msg.request_id,status:msg.path.includes('uncertain')?'unconfirmed':msg.base_path&&msg.path?'saved':'failed'})
  }else if(msg.command==='preview-selected-static-upgrade'){
    uncertainUpgrade=msg.path.includes('uncertain')
-   emit({event:'static-upgrade-preview',request_id:msg.request_id,status:'preview',preview_id:msg.request_id,preview:{site_id:'8',base_snapshot_sha256:'1'.repeat(64),target_snapshot_sha256:'2'.repeat(64),counts:{devices:1,ports:2,device_renames:1,site_renames:1,device_metadata_updates:1,fit_ap_ac_confirmations:1,fit_ap_segment_confirmations:1},review:[['site_renames','Site A','Site B'],['device_renames','old','new'],['device_metadata_updates','Switch','厂商: A → B'],['fit_ap_ac_confirmations','AP','AC'],['fit_ap_segment_confirmations','AP','A → B UP']]}})
+   emit({event:'static-upgrade-preview',request_id:msg.request_id,status:'preview',preview_id:msg.request_id,preview:{site_id:'8',base_snapshot_sha256:'1'.repeat(64),target_snapshot_sha256:'2'.repeat(64),counts:{devices:1,ports:2,device_renames:1,site_renames:1,device_metadata_updates:1,fit_ap_ac_confirmations:1,fit_ap_segment_confirmations:1,device_replacements:1},review:[['site_renames','Site A','Site B'],['device_renames','old','new'],['device_metadata_updates','Switch','厂商: A → B'],['fit_ap_ac_confirmations','AP','AC'],['fit_ap_segment_confirmations','AP','A → B UP'],['device_replacements','9007199254740993','9007199254740994']]}})
  }else if(msg.command==='apply-selected-static-upgrade'){
    if(msg.preview_id&&!uncertainUpgrade)emit({event:'site-label-updated',site_id:'8',launch_id:initial.launch_id,name:'Site B'})
    emit({event:'static-upgrade-apply',request_id:msg.request_id,status:uncertainUpgrade?'unconfirmed':msg.preview_id?'imported':'failed'})
@@ -1577,8 +1577,8 @@ input.on('line',line=>{
     assert.equal(owned.importMachineTransfer,undefined)
     assert.equal(await owned.exportSelectedStaticUpgrade('D:\\base.json','D:\\upgrade.json'),'saved')
     const staticUpgrade=await owned.previewSelectedStaticUpgrade('D:\\upgrade.json')
-    assert.deepEqual(staticUpgrade.preview.counts,{devices:1,ports:2,device_renames:1,site_renames:1,device_metadata_updates:1,fit_ap_ac_confirmations:1,fit_ap_segment_confirmations:1})
-    assert.deepEqual(staticUpgrade.preview.review,[['site_renames','Site A','Site B'],['device_renames','old','new'],['device_metadata_updates','Switch','厂商: A → B'],['fit_ap_ac_confirmations','AP','AC'],['fit_ap_segment_confirmations','AP','A → B UP']])
+    assert.deepEqual(staticUpgrade.preview.counts,{devices:1,ports:2,device_renames:1,site_renames:1,device_metadata_updates:1,fit_ap_ac_confirmations:1,fit_ap_segment_confirmations:1,device_replacements:1})
+    assert.deepEqual(staticUpgrade.preview.review,[['site_renames','Site A','Site B'],['device_renames','old','new'],['device_metadata_updates','Switch','厂商: A → B'],['fit_ap_ac_confirmations','AP','AC'],['fit_ap_segment_confirmations','AP','A → B UP'],['device_replacements','9007199254740993','9007199254740994']])
     assert.equal(await owned.applySelectedStaticUpgrade(staticUpgrade.previewId),'imported')
     assert.equal(owned.siteLabels['8'],'Site B')
     assert.equal(await owned.exportSelectedStatic('D:\\uncertain.json'),'unconfirmed')

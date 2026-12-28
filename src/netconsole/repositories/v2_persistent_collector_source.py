@@ -16,6 +16,7 @@ from netconsole.repositories.v2_integer_foundation import (
     _HEARTBEAT_CURRENT_DDL, _MR_MESH_LINK_CURRENT_DDL,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
+from netconsole.repositories.v2_persistent_device_replacement import DEVICE_REPLACEMENTS_DDL
 
 _SOURCE_TABLES = ("sources", "source_generations", "source_device_bindings", "light_pack_receipts", "light_pack_devices")
 
@@ -77,7 +78,8 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
         }
     elif domain=="static":
         optional={"device_metadata":_DEVICE_METADATA_DDL,"organization_retirements":_ORGANIZATION_RETIREMENT_DDL,
-                  "device_engineering_attributes":_DEVICE_ENGINEERING_DDL}
+                  "device_engineering_attributes":_DEVICE_ENGINEERING_DDL,
+                  "device_replacements": DEVICE_REPLACEMENTS_DDL}
         from netconsole.repositories.v2_integer_foundation import _VEHICLE_DEVICE_ADDRESS_ASSIGNMENTS_DDL
         optional["vehicle_device_address_assignments"]=_VEHICLE_DEVICE_ADDRESS_ASSIGNMENTS_DDL
         from netconsole.repositories.v2_persistent_unattended_plan import _MESH_TARGETS_DDL

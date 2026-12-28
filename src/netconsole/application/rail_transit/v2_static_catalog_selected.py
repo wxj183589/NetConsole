@@ -166,7 +166,7 @@ def _read_selected_upgrade(path,*,operator,runtime,capture):
             raise StaticUpgradeAlreadyCurrent("selected upgrade target is already current")
         if current_digest!=base_digest or enrolled_digest!=base_digest:
             raise ValueError("selected upgrade base does not match the current exact enrolled Static")
-        previous,following,delta=compare_static_upgrade(base,target,site_id=site_id,allow_existing=json.loads(raw)["schema"]==2)
+        previous,following,delta=compare_static_upgrade(base,target,site_id=site_id,allow_existing=json.loads(raw)["schema"] in (2,12))
         old_orgs={row["org_id"]:row for row in previous.records["organizations"]}
         old_devices={row["device_id"]:row for row in previous.records["devices"]}
         old_archives={row["device_id"]:row for row in previous.records.get("device_metadata",())}
@@ -191,10 +191,12 @@ def _read_selected_upgrade(path,*,operator,runtime,capture):
             if len(targets)>2:
                 summary+=f"；另 {len(targets)-2} 个已核验目标"
             return summary if len(summary)<=255 else summary[:254]+"…"
-        for key in ("unattended_plan_changes","site_renames","fit_ap_ac_confirmations","fit_ap_segment_confirmations","device_metadata_confirmations","device_metadata_updates","organization_renames","device_renames","device_retirements","organization_retirements"):
+        for key in ("device_replacements","unattended_plan_changes","site_renames","fit_ap_ac_confirmations","fit_ap_segment_confirmations","device_metadata_confirmations","device_metadata_updates","organization_renames","device_renames","device_retirements","organization_retirements"):
             for after in delta.get(key,()):
                 if len(review)>=8:break
-                if key=="unattended_plan_changes":
+                if key == "device_replacements":
+                    item = (key, str(after["old_device_id"]), str(after["new_device_id"]))
+                elif key=="unattended_plan_changes":
                     item=(key,plan_summary(previous,old_devices),plan_summary(following,current_devices))
                 elif key=="site_renames":
                     item=(key,previous.records["site_profile"][0]["display_name"],after["display_name"])
@@ -238,7 +240,8 @@ def apply_selected_upgrade(preview,*,operator,runtime,capture,site_label_guard=N
         with runtime.metadata_writer().open(runtime=runtime) as session:
             return session.mutate(lambda site:apply_static_upgrade(site,raw,expected_base=preview.base_snapshot_sha256,
                 site_label_guard=site_label_guard),managed_transfer=True,
-                unattended_plan=any(key=="unattended_plan_changes" for key,_ in preview.counts))
+                unattended_plan=any(key=="unattended_plan_changes" for key,_ in preview.counts),
+                device_replacement=any(key == "device_replacements" for key, _ in preview.counts))
 
 
 def export_selected_upgrade(base_path,path,*,operator,runtime,capture):

@@ -1259,6 +1259,7 @@ def open_v2_persistent_catalog(
                 "rail_vehicle_assignment_write_enabled": ordinary_static_write,
                 "device_create_enabled": ordinary_static_write,
                 "device_retire_enabled": ordinary_static_write,
+                "device_replacement_enabled": ordinary_static_write,
                 "device_batch_organization_enabled": ordinary_static_write,
                 "device_batch_retire_enabled": ordinary_static_write,
                 "device_batch_create_enabled": ordinary_static_write,
@@ -1307,15 +1308,16 @@ def open_v2_persistent_catalog(
                 raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
             return write_session
 
-        def mutate(write_session, operation, *, device_metadata=False, organization_retirement=False, unattended_plan=False, device_engineering=False):
-            if (device_metadata or organization_retirement or unattended_plan or device_engineering) and write_session is not runtime_metadata:
+        def mutate(write_session, operation, *, device_metadata=False, organization_retirement=False, unattended_plan=False, device_engineering=False, device_replacement=False):
+            if (device_metadata or organization_retirement or unattended_plan or device_engineering or device_replacement) and write_session is not runtime_metadata:
                 raise HTTPException(403,"device metadata requires ordinary native runtime writer",headers=_NO_STORE)
             try:
                 if write_session is runtime_metadata:
                     owner = runtime_metadata.metadata_writer()
                     with owner.open(runtime=runtime_metadata) as session:
                         return session.mutate(operation,device_metadata=device_metadata,organization_retirement=organization_retirement,
-                                              unattended_plan=unattended_plan, device_engineering=device_engineering)
+                                              unattended_plan=unattended_plan, device_engineering=device_engineering,
+                                              device_replacement=device_replacement)
                 return write_session.mutate(operation)
             except (PersistentCatalogWriteBlocked, OSError, sqlite3.DatabaseError) as exc:
                 raise HTTPException(
@@ -2457,6 +2459,34 @@ def open_v2_persistent_catalog(
             except ValueError as exc:
                 raise HTTPException(400, str(exc), headers=_NO_STORE) from exc
             return {**binding, "device_id": encode_id(device_id)}
+
+        if runtime_metadata is not None:
+            from netconsole.repositories.v2_integer_foundation import DeviceEditConflict
+            from netconsole.repositories.v2_persistent_device_replacement import register_device_replacement
+
+            @app.post("/api/v2/integer/catalog/devices/{device_id}/replace")
+            def replace_device(request: Request, response: Response, site_id: str, requested_launch_id: str,
+                               device_id: str, payload: object = Body(...)) -> dict:
+                writer = write_scope(site_id, response, metadata=True)
+                if (requested_launch_id != launch_id or
+                        sorted(key for key, _ in request.query_params.multi_items()) != ["requested_launch_id", "site_id"]):
+                    raise HTTPException(409, "device replacement requires the exact active scope", headers=_NO_STORE)
+                if (type(payload) is not dict or set(payload) != {
+                    "name", "kind", "org_id", "primary_address", "backup_address", "expected_primary_address_id",
+                }):
+                    raise HTTPException(422, "exact replacement device and management identity required", headers=_NO_STORE)
+                try:
+                    original_id = require_id(_optional_id(device_id))
+                    expected_address = decode_id(payload["expected_primary_address_id"])
+                    replacement_id = mutate(writer, lambda site: register_device_replacement(
+                        site, original_id, expected_primary_address_id=expected_address,
+                        **_device_write_values(payload),
+                    ), device_replacement=True)
+                except DeviceEditConflict as exc:
+                    raise HTTPException(409, str(exc), headers=_NO_STORE) from exc
+                except ValueError as exc:
+                    raise HTTPException(400, str(exc), headers=_NO_STORE) from exc
+                return {**binding, "old_device_id": encode_id(original_id), "device_id": encode_id(replacement_id)}
 
         @app.post("/api/v2/integer/catalog/devices/batch-organization")
         @app.post("/api/v2/integer/catalog/devices/batch-retire")

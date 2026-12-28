@@ -91,7 +91,7 @@ const labels: Record<string, string> = { switch: '交换机', ac: '无线控制�
 const organizationName = (row: InventoryDevice) => row.org_id === null ? '未分组' : names.value.get(String(row.org_id)) ?? '组织待核实'
 const writer = useDeviceInventoryWrite(props, () => load(true))
 const { capability, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchCreateAllowed,portCreateAllowed,fitApControllerCreateAllowed,fitApControllerReplaceAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary } = writer
-const { addressListRequired, addressListNotice, editorAddresses } = writer
+const { addressListRequired, addressListNotice, editorAddresses, replacementAllowed, replaceRetired } = writer
 const organizationRenameOpen = ref(false)
 const organizationRenameId = ref('')
 const organizationRenameName = ref('')
@@ -371,9 +371,9 @@ function editDetail() {
 function retireDetail() {
   if (currentDetailScope() && !detailLoading.value && actionRow.value) void retire(actionRow.value)
 }
-async function saveAndPresent() {
+async function presentWrite(operation: () => ReturnType<typeof save>) {
   const site = props.expectedSiteId, launch = props.expectedLaunchId
-  const actual = await save()
+  const actual = await operation()
   if (!actual || props.expectedSiteId !== site || props.expectedLaunchId !== launch) return
   const runtime = getRuntimeConfig()
   if (runtime.hostType !== 'electron' || runtime.integerPersistentReadOnly?.siteId !== site
@@ -384,6 +384,11 @@ async function saveAndPresent() {
       savedDetailId.value = identity(actual.device.device_id)
     }
   } catch { /* Never present malformed or stale readback. */ }
+}
+function saveAndPresent() { return presentWrite(save) }
+function replaceDetail() {
+  const row = actionRow.value
+  if (currentDetailScope() && !detailLoading.value && row) void presentWrite(() => replaceRetired(row))
 }
 watch(selected, id => { if (id !== savedDetailId.value) savedDetailId.value = '' })
 const detailTrail = ref<({ deviceId: string } & InventoryDetailPosition)[]>([])
@@ -695,6 +700,9 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
                   @click="editDetail">编辑</el-button>
                 <el-button type="danger" plain :disabled="!capability.retire || detail.device.retired || busy || !actionRow"
                   @click="retireDetail">退役</el-button>
+                <el-button v-if="replacementAllowed && detail.device.retired && detail.device.kind !== 'fit_ap'"
+                  data-testid="inventory-register-replacement" :disabled="busy || detailLoading || !actionRow"
+                  @click="replaceDetail">登记替换设备</el-button>
               </div>
             </template>
           </div>

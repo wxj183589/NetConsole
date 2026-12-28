@@ -122,3 +122,11 @@ test('schema-8 full Static preview requires bounded device engineering attribute
   assert.throws(()=>validateStaticImportPreview(missing,summary.site_id))
   assert.throws(()=>validateStaticImportPreview({...complete,snapshot_schema:7},summary.site_id))
 })
+
+test('schema-12 Static preview preserves the exact replacement count', () => {
+  const { device_replacements, ...missing } = { ...summary, snapshot_schema: 12, device_replacements: 2 }
+  const full = { ...missing, device_replacements, vehicle_device_address_assignments: 2 }
+  assert.deepEqual(validateStaticImportPreview(full, summary.site_id), full)
+  assert.throws(() => validateStaticImportPreview(missing, summary.site_id), /Invalid/)
+  assert.throws(() => validateStaticImportPreview({ ...full, device_replacements: summary.devices }, summary.site_id), /Invalid/)
+})

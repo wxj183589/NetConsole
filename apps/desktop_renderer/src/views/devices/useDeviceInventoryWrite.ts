@@ -1,13 +1,14 @@
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { createIntegerCatalogDevice, updateIntegerCatalogDevice, retireIntegerCatalogDevice, getIntegerRuntimeReady } from '../../api/v2IntegerCatalog'
-import { getIntegerInventoryDetail, moveDeviceOrganizations, retireDeviceSelection, type DeviceBatchDestination, type InventoryDevice } from '../../api/v2DeviceInventory'
+import { getIntegerInventoryDetail, moveDeviceOrganizations, registerDeviceReplacement, retireDeviceSelection, type DeviceBatchDestination, type InventoryDevice } from '../../api/v2DeviceInventory'
 import { apiErrorDetail } from '../../api/client'
 import { getRuntimeConfig } from '../../platform/runtime'
 import { t } from '../../i18n/runtime'
 import { useConfirm } from '../../components/feedback/useConfirm'
 import { identity, inventoryWriteReady, inventoryDeviceCreateReady, inventoryDeviceRetireReady, inventoryBackupAddReady, inventoryPrimaryAddReady,inventoryDeviceBatchOrganizationReady,inventoryDeviceBatchRetireReady,inventoryDeviceBatchCreateReady,inventoryPortCreateReady,inventoryFitApControllerCreateReady,inventoryFitApControllerReplaceReady } from './deviceInventoryIdentity'
 import type { InventoryScope } from './useDeviceInventory'
+import { inventoryDeviceReplacementReady } from './deviceInventoryIdentity'
 
 type Permission = 'create' | 'update' | 'retire'
 const disabled = () => ({ create: false, update: false, retire: false })
@@ -52,6 +53,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
   const primaryAddAuthorized = ref(false)
   const metadataOnly = ref(false)
   const ordinaryCreate = ref(false)
+  const replacementAllowed = ref(false)
   const baselineDevice = ref<{ name: string; kind: string; organization: string }>()
   const form = reactive({ name: '', kind: 'other', organization: '', primary: '', backup: '' })
   const { confirm } = useConfirm()
@@ -81,6 +83,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
     primaryAddAuthorized.value = false
     metadataOnly.value = false
     ordinaryCreate.value = false
+    replacementAllowed.value = false
     batchOrganizationAllowed.value=false;batchRetireAtomicAllowed.value=false;batchCreateAllowed.value=false;portCreateAllowed.value=false;fitApControllerCreateAllowed.value=false;fitApControllerReplaceAllowed.value=false
     const request = statusRequest = new AbortController()
     const site = scope.expectedSiteId, launch = scope.expectedLaunchId, stamp = generation
@@ -92,6 +95,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
       const update = inventoryWriteReady(result, site, launch, true)
       ordinaryCreate.value = !full && inventoryDeviceCreateReady(result, site, launch)
       const retire = full || inventoryDeviceRetireReady(result, site, launch)
+      replacementAllowed.value = inventoryDeviceReplacementReady(result, site, launch)
       batchOrganizationAllowed.value=inventoryDeviceBatchOrganizationReady(result,site,launch)
       batchRetireAtomicAllowed.value=inventoryDeviceBatchRetireReady(result,site,launch)
       batchCreateAllowed.value=inventoryDeviceBatchCreateReady(result,site,launch)
@@ -399,6 +403,76 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
   }
 
 
+  async function replaceRetired(row: InventoryDevice) {
+    if (!replacementAllowed.value || !row.retired || row.kind === 'fit_ap' || busy.value) return
+    const site = scope.expectedSiteId, launch = scope.expectedLaunchId, stamp = generation
+    if (!active(site, launch, stamp)) return
+    const oldId = identity(row.device_id)
+    busy.value = true
+    let dispatched = false
+    try {
+      const request = readbackRequest = new AbortController()
+      const previous = await getIntegerInventoryDetail(site, oldId, { signal: request.signal })
+      if (!active(site, launch, stamp) || request.signal.aborted) return
+      verifyBinding(previous, site, launch)
+      const addresses = previous.addresses.items
+      const primary = addresses.find(item => item.role === 'PRIMARY')
+      const backup = addresses.find(item => item.role === 'BACKUP')
+      const old = previous.device
+      if (identity(old.device_id) !== oldId || !old.retired || old.kind === 'fit_ap' || !primary
+        || previous.addresses.has_more || previous.addresses.next_cursor !== null || addresses.length !== (backup ? 2 : 1)) {
+        throw new Error('登记替换需要已退役档案及明确的主备地址，请核对设备详情。')
+      }
+      if (!await confirm({ type: 'WARNING', title: '登记替换设备',
+        message: '为「' + old.name + '」（原设备 ID ' + oldId + '，主管理地址 ' + primary.address + '）登记新设备？',
+        detail: '新设备沿用上述安装资料，获得全新设备及地址 ID。旧设备保留历史；请为新设备重新配置所需的采集任务和连接。',
+        confirmText: '确认登记新设备' })) return
+      if (!active(site, launch, stamp)) return
+      if (!await refreshCapability() || !active(site, launch, stamp) || !replacementAllowed.value) {
+        throw new Error('当前局点未授权登记替换设备。')
+      }
+      dispatched = true
+      const receipt = await registerDeviceReplacement(site, launch, oldId, {
+        name: old.name, kind: old.kind, org_id: old.org_id, primary_address: primary.address,
+        backup_address: backup?.address ?? null, expected_primary_address_id: primary.address_id,
+      })
+      if (!active(site, launch, stamp)) return
+      verifyBinding(receipt, site, launch)
+      const newId = identity(receipt.device_id)
+      if (!newId || newId === oldId || identity(receipt.old_device_id) !== oldId) throw new Error('替换身份回执不一致')
+      const result = await getIntegerInventoryDetail(site, newId, { signal: request.signal })
+      if (!active(site, launch, stamp) || request.signal.aborted) return
+      verifyBinding(result, site, launch)
+      const newAddresses = result.addresses.items
+      const oldAddressIds = new Set(addresses.map(item => identity(item.address_id)))
+      if (identity(result.device.device_id) !== newId || result.device.retired || result.device.name !== old.name
+        || result.device.kind !== old.kind || identity(result.device.org_id) !== identity(old.org_id)
+        || result.addresses.has_more || result.addresses.next_cursor !== null || newAddresses.length !== addresses.length
+        || new Set(newAddresses.map(item => identity(item.address_id))).size !== newAddresses.length
+        || newAddresses.some(item => !identity(item.address_id) || oldAddressIds.has(identity(item.address_id)))
+        || !addresses.every(item => newAddresses.some(saved => saved.role === item.role && saved.address === item.address))) {
+        throw new Error('换新设备或管理地址身份未确认')
+      }
+      const reloaded = await reload().catch(() => false)
+      if (!active(site, launch, stamp)) return
+      if (reloaded) ElMessage.success('替换设备已登记，新设备 ID ' + newId)
+      else ElMessage.warning('替换设备已回读确认，列表刷新失败，请手动刷新。')
+      return result
+    } catch (cause) {
+      if (!active(site, launch, stamp)) return
+      const failure = apiErrorDetail(cause)
+      if (failure.status === 409 && failure.originalMessage === 'this retired device already has a registered replacement') {
+        ElMessage.warning('此退役设备已完成替换登记，请核对设备台账。')
+      } else {
+        ElMessage.warning(dispatched ? '登记结果或设备读回未确认，请刷新核对。'
+          : cause instanceof Error ? cause.message : '设备替换预检失败。')
+      }
+      if (dispatched) await reload().catch(() => false)
+    } finally {
+      if (stamp === generation) { busy.value = false; void refreshCapability() }
+    }
+  }
+
   // Native API supports individually confirmed retirement, not an atomic batch.
   // Freeze selection before confirmation; never retry an uncertain write.
   async function retireBatch(rows: InventoryDevice[]) {
@@ -547,10 +621,11 @@ ${r.name}（${r.primary_address??r.backup_address??"无管理地址"}）`).join(
   function reset() {
     generation++; statusRequest?.abort(); readbackRequest?.abort()
     capabilityRefreshing.value = false
+    replacementAllowed.value = false
     capability.value = disabled(); visible.value = false; editing.value = ''; busy.value = false; editorLoading.value = false; clearAddressBaseline(); addressCorrectionAuthorized.value = false; metadataOnly.value = false; ordinaryCreate.value = false; state.value = ''; batchRetireSummary.value = '';batchOrganizationAllowed.value=false;batchRetireAtomicAllowed.value=false;batchOrganizationSummary.value='';batchCreateAllowed.value=false;portCreateAllowed.value=false;fitApControllerCreateAllowed.value=false;fitApControllerReplaceAllowed.value=false
   }
   watch(() => [scope.expectedSiteId, scope.expectedLaunchId], () => { reset(); void refreshCapability() }, { immediate: true })
   onBeforeUnmount(() => { mounted = false; reset() })
 
-  return { capability, capabilityRefreshing, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchCreateAllowed,portCreateAllowed,fitApControllerCreateAllowed,fitApControllerReplaceAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary, addressListRequired, addressListNotice, editorAddresses: baselineAddressRows }
+  return { capability, capabilityRefreshing, metadataOnly, ordinaryCreate, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, replaceRetired, replacementAllowed, batchRetireSummary, batchOrganizationAllowed,batchRetireAtomicAllowed,batchCreateAllowed,portCreateAllowed,fitApControllerCreateAllowed,fitApControllerReplaceAllowed,batchOrganizationSummary,batchEdit, canCorrectAddress, canAddBackup, canAddPrimary, addressListRequired, addressListNotice, editorAddresses: baselineAddressRows }
 }
