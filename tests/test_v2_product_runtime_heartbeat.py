@@ -338,7 +338,8 @@ def test_unattended_single_heartbeat_cycle_keeps_reservation_until_exact_drain(m
             _wait(lambda: client.post(base + "unattended/stop", params=scope, headers=headers).status_code == 200)
 
 
-def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False, writable_receipt=False, extra_devices=False, reuse=False):
+def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False, writable_receipt=False, extra_devices=False, reuse=False,
+                         channel_busy=False):
     reservation, leaf, guard, _, exclusive = enrolled
     enrollment = reservation.enrollment
     if additive:
@@ -368,15 +369,20 @@ def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False, wri
         full.mkdir()
         _build_integer_site(full, enrollment.site_id, include_formal_quick_ping=True,
                             include_formal_syslog=True, include_formal_heartbeat=True,
-                            include_formal_ac_mesh=True, include_formal_mr_mesh=True)
+                            include_formal_ac_mesh=True, include_formal_mr_mesh=True,
+                            include_formal_mr_channel_busy=channel_busy)
         for domain in ("static", "dynamic", "tasks", "history"):
             (leaf / f"{domain}.sqlite3").write_bytes((full / f"{domain}.sqlite3").read_bytes())
         seed_runtime_heartbeat_catalog(tasks.parent)
-    if extra_devices:
+    if extra_devices or channel_busy:
         import sqlite3
         with sqlite3.connect(tasks.parent/"static.sqlite3") as db:
-            db.execute("INSERT INTO devices(device_id,name,kind) VALUES(44,'third','switch')")
-            db.execute("INSERT INTO management_addresses VALUES(24,44,'PRIMARY','192.0.2.4')")
+            if extra_devices:
+                db.execute("INSERT INTO devices(device_id,name,kind) VALUES(44,'third','switch')")
+                db.execute("INSERT INTO management_addresses VALUES(24,44,'PRIMARY','192.0.2.4')")
+            if channel_busy:
+                db.execute("INSERT INTO devices(device_id,name,kind) VALUES(55,'synthetic MR','mr')")
+                db.execute("INSERT INTO management_addresses VALUES(25,55,'BACKUP','192.0.2.55')")
     task_file_id = (b"t"*16).hex()
     identities = {guard: reservation.guard_file_id, tasks: task_file_id}
     volume = int(enrollment.approved_root_volume_id, 16)

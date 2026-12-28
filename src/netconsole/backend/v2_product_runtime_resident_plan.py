@@ -166,7 +166,10 @@ def _verify_transitions(records: list[dict]) -> None:
 
 
 def read_resident_plan_intent(runtime) -> ResidentPlanIntent | None:
-    with runtime.hold_site(exclusive=True) as (_site, _root, _data_held), _protected_profile(runtime._selection.location.directory) as control, ExitStack() as held:
+    # The current runtime may already own the physical collector guard while
+    # STOP_REQUESTED is being recorded. Serialize journal transitions under it.
+    with (runtime.hold_site() as (site, _root, _data_held), site.transaction_guard(),
+          _protected_profile(runtime._selection.location.directory) as control, ExitStack() as held):
         if (control.volume_id, control.file_id) != (runtime._selection.location.volume_id, runtime._selection.location.file_id):
             raise PermissionError("resident plan CONTROL identity changed")
         records = _read_history(runtime, control, held=held)
@@ -191,7 +194,9 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
         raise ValueError("resident plan must be an exact continued local-site selection")
     source_id, generation_id = require_id(source_id), require_id(generation_id)
     digest = plan_digest(plan)
-    with runtime.hold_site(exclusive=True) as (site, _root, _data_held), runtime.hold_local_source(site) as source, _protected_profile(runtime._selection.location.directory) as control, ExitStack() as held:
+    with (runtime.hold_site() as (site, _root, _data_held), site.transaction_guard(),
+          runtime.hold_local_source(site) as source,
+          _protected_profile(runtime._selection.location.directory) as control, ExitStack() as held):
         if (control.volume_id, control.file_id) != (runtime._selection.location.volume_id, runtime._selection.location.file_id):
             raise PermissionError("resident plan CONTROL identity changed")
         if (source.source_id, source.generation_id) != (source_id, generation_id):
