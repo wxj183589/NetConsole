@@ -23,7 +23,11 @@ export interface IntegerUnattendedOwnerStatus {
   state: typeof OWNER_STATES[number]
   drain: typeof DRAIN_STATES[number]
 }
-export type IntegerUnattendedReservedOwner = 'quick_ping' | 'heartbeat' | 'mr_mesh_link' | 'ac_fit_ap_resources'
+const RESERVED_OWNERS = ['quick_ping', 'heartbeat', 'mr_mesh_link', 'ac_fit_ap_resources',
+  'switch_lldp', 'switch_port_inventory'] as const
+const SWITCH_CYCLE_OWNERS = { SWITCH_LLDP: 'switch_lldp', SWITCH_PORT_INVENTORY: 'switch_port_inventory' } as const
+const ROUND_RESULT_OWNERS = ['quick_ping', 'heartbeat', 'ac_fit_ap_resources', 'switch_collection'] as const
+export type IntegerUnattendedReservedOwner = typeof RESERVED_OWNERS[number]
 export interface IntegerMrMeshCycleStatus {
   cycle_id: string | null
   state: 'idle' | 'starting' | 'preparing' | 'running' | 'waiting' | 'stopping' | 'stopped' | 'partial' | 'failed' | 'round_limit' | 'drain_unconfirmed'
@@ -52,6 +56,7 @@ export interface IntegerUnattendedStatus {
     state: 'RETRY_AVAILABLE' | 'RECOVERED'; previous_drain: 'FINALIZATION_FAILED'
   }
   aggregate_reserved_owners?: IntegerUnattendedReservedOwner[]
+  switch_cycle_operations?: IntegerUnattendedSwitchTarget['operation'][]
   mr_mesh_cycle?: IntegerMrMeshCycleStatus | null
   live_targets?: IntegerUnattendedLiveTarget[]
   heartbeat_batch?: {
@@ -76,7 +81,7 @@ export interface IntegerUnattendedStatus {
     syslog_ownership?: 'NONE'|'OWNED'|'RETAINED_INDEPENDENT'
     rounds_started: number
     rounds_completed: number
-    last_results: Array<{owner:'quick_ping'|'heartbeat'|'ac_fit_ap_resources';status:'COMPLETED'|'PARTIAL'|'CANCELLED'|'UNCONFIRMED'}>
+    last_results: Array<{owner:typeof ROUND_RESULT_OWNERS[number];status:'COMPLETED'|'PARTIAL'|'CANCELLED'|'UNCONFIRMED'}>
     fault: string | null
   }
   owners: Record<UnattendedOwner, IntegerUnattendedOwnerStatus>
@@ -132,12 +137,19 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
   if (meshCycle !== undefined && meshCycle !== null
     && (!validMrMeshCycle(meshCycle) || (meshCycle.active && !result.owners.mr_mesh_link.configured)))
     throw new Error('MR Mesh cycle status is invalid')
-  if (reserved !== undefined && (!Array.isArray(reserved) || reserved.length>4
-    || reserved.some(owner=>!['quick_ping','heartbeat','mr_mesh_link','ac_fit_ap_resources'].includes(owner))
+  if (reserved !== undefined && (!Array.isArray(reserved) || reserved.length>RESERVED_OWNERS.length
+    || reserved.some(owner=>!RESERVED_OWNERS.includes(owner))
     || new Set(reserved).size!==reserved.length
     || reserved.some(owner=>!result.owners[owner].configured)
     || (cycleReserved && reserved.length===0)
     || (reserved.length>0 && !result.aggregate_request_pending && !cycleReserved))) throw new Error('无人值守预约所有者范围未确认')
+  const switchOperations = result.switch_cycle_operations
+  if (switchOperations !== undefined && (!Array.isArray(switchOperations)
+    || new Set(switchOperations).size !== switchOperations.length
+    || switchOperations.some(operation => typeof operation !== 'string' || !Object.hasOwn(SWITCH_CYCLE_OWNERS, operation)
+      || !result.owners[SWITCH_CYCLE_OWNERS[operation]].configured))) {
+    throw new Error('Host returned invalid switch cycle capabilities')
+  }
   const groundSyslog=result.ground_syslog_run
   if(groundSyslog!==undefined && (!groundSyslog || !integerQuickPingIdText(groundSyslog.run_id) || !integerQuickPingIdText(groundSyslog.session_id)
     || !['STOP_AVAILABLE','UNCONFIRMED','ARCHIVED'].includes(groundSyslog.state)
@@ -184,9 +196,9 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
     || !(cycle.period_seconds === null || Number.isInteger(cycle.period_seconds) && cycle.period_seconds >= 1 && cycle.period_seconds <= 3600)
     || !Number.isSafeInteger(cycle.rounds_started) || cycle.rounds_started < 0
     || !Number.isSafeInteger(cycle.rounds_completed) || cycle.rounds_completed < 0 || cycle.rounds_completed > cycle.rounds_started
-    || !Array.isArray(cycle.last_results) || cycle.last_results.length > 3
+    || !Array.isArray(cycle.last_results) || cycle.last_results.length > ROUND_RESULT_OWNERS.length
     || new Set(cycle.last_results.map(item => item.owner)).size !== cycle.last_results.length
-    || cycle.last_results.some(item => !['quick_ping','heartbeat','ac_fit_ap_resources'].includes(item.owner) || !['COMPLETED','PARTIAL','CANCELLED','UNCONFIRMED'].includes(item.status))
+    || cycle.last_results.some(item => !ROUND_RESULT_OWNERS.includes(item.owner) || !['COMPLETED','PARTIAL','CANCELLED','UNCONFIRMED'].includes(item.status))
     || !(cycle.fault === null || typeof cycle.fault === 'string')
     || (cycle.active && cycle.period_seconds === null)
     || (cycle.generation !== undefined && (!Number.isSafeInteger(cycle.generation) || cycle.generation < 0))
@@ -438,10 +450,32 @@ function validAcEndpoint(target: {role: unknown; address: unknown}): boolean {
   return (target.role === 'PRIMARY' || target.role === 'BACKUP')
     && typeof target.address === 'string' && target.address.length > 0 && target.address.length <= 45
 }
+export interface IntegerUnattendedSwitchTarget {
+  operation: 'SWITCH_LLDP' | 'SWITCH_PORT_INVENTORY'
+  device_id: string
+  address_id: string
+}
+function validSwitchTargets(targets: IntegerUnattendedSwitchTarget[]): boolean {
+  if (!Array.isArray(targets) || targets.length > 4) return false
+  const addresses = new Map<string, string>()
+  const operations = new Set<string>()
+  const exactId = (value: unknown) => typeof value === 'string' && value.trim() === value && validIntegerId(value)
+  for (const target of targets) {
+    if (!target || Object.keys(target).length !== 3 || !exactId(target.device_id) || !exactId(target.address_id)
+      || (target.operation !== 'SWITCH_LLDP' && target.operation !== 'SWITCH_PORT_INVENTORY')) return false
+    const selectedAddress = addresses.get(target.device_id)
+    const operationKey = target.device_id + '/' + target.operation
+    if ((selectedAddress !== undefined && selectedAddress !== target.address_id) || operations.has(operationKey)) return false
+    addresses.set(target.device_id, target.address_id)
+    operations.add(operationKey)
+  }
+  return addresses.size <= 2
+}
 export interface IntegerUnattendedSelection {
   quick_ping_targets: Array<{ device_id: string; address_id: string }>
   mr_mesh_targets?: Array<{device_id:string;address_id:string}>
   ac_resource_targets?: IntegerUnattendedAcTarget[]
+  switch_targets?: IntegerUnattendedSwitchTarget[]
   heartbeat_target?: { device_id: string; address_id: string } | null
   heartbeat_targets?: Array<{device_id:string;address_id:string}>
   syslog: boolean
@@ -450,7 +484,7 @@ export interface IntegerUnattendedSelection {
 }
 export interface IntegerUnattendedStartResult extends IntegerUnattendedStatus {
   start_results: Array<{
-    owner: 'quick_ping' | 'heartbeat' | 'syslog' | 'mr_mesh_link' | 'ac_fit_ap_resources' | 'resident_plan'
+    owner: 'quick_ping' | 'heartbeat' | 'syslog' | 'mr_mesh_link' | 'ac_fit_ap_resources' | 'switch_collection' | 'resident_plan'
     status: 'ACCEPTED' | 'PARTIAL' | 'CANCELLED' | 'NOT_STARTED' | 'UNCONFIRMED' | 'QUEUED' | 'RETAINED' | 'RETAINED_PARTIAL'
   }>
 }
@@ -459,6 +493,7 @@ export async function startIntegerUnattended(scope: IntegerUnattendedScope, sele
   const targets = selection.quick_ping_targets
   const meshTargets=selection.mr_mesh_targets??[]
   const acTargets=selection.ac_resource_targets??[]
+  const switchTargets=selection.switch_targets === undefined ? [] : selection.switch_targets
   const heartbeatTargets = selection.heartbeat_targets ?? (selection.heartbeat_target ? [selection.heartbeat_target] : [])
   if (targets.length > 64 || targets.some(target => !targetValid(target))
     || new Set(targets.map(target => target.device_id+'/'+target.address_id)).size !== targets.length
@@ -468,16 +503,19 @@ export async function startIntegerUnattended(scope: IntegerUnattendedScope, sele
     ||meshTargets.length>2||meshTargets.some(target=>!targetValid(target))||new Set(meshTargets.map(target=>target.device_id)).size!==meshTargets.length
     || acTargets.length>64 || new Set(acTargets.map(target=>target.device_id)).size!==acTargets.length
     || acTargets.some(target=>!targetValid(target) || !validAcEndpoint(target))
+    || !validSwitchTargets(switchTargets)
     || (selection.syslog ? !selection.syslog_revision || !/^[a-f0-9]{64}$/.test(selection.syslog_revision) : selection.syslog_revision !== null)
     || (selection.period_seconds !== undefined && (!Number.isInteger(selection.period_seconds) || selection.period_seconds < (meshTargets.length ? 5 : 1)
-      || selection.period_seconds > 3600 || (!targets.length && !heartbeatTargets.length && !meshTargets.length && !acTargets.length)))
+      || selection.period_seconds > 3600 || (!targets.length && !heartbeatTargets.length && !meshTargets.length && !acTargets.length && !switchTargets.length)))
     || (meshTargets.length>0&&selection.period_seconds===undefined)
     || (acTargets.length>0 && (selection.period_seconds===undefined || !!selection.heartbeat_target))
-    || (!targets.length && !heartbeatTargets.length && !meshTargets.length && !acTargets.length && !selection.syslog)) throw new Error('请选择有效的无人值守业务及管理地址')
+    || (switchTargets.length>0 && (selection.period_seconds===undefined || !!selection.heartbeat_target))
+    || (!targets.length && !heartbeatTargets.length && !meshTargets.length && !acTargets.length && !switchTargets.length && !selection.syslog)) throw new Error('请选择有效的无人值守业务及管理地址')
   const result = await apiRequest<IntegerUnattendedStartResult>(scopePath(scope, 'start'), {method:'POST', body:JSON.stringify(selection), signal, coalesce:false})
   validate(scope, result)
   const expected = new Set([...(targets.length ? ['quick_ping'] : []), ...(heartbeatTargets.length ? ['heartbeat'] : []),
-    ...(meshTargets.length ? ['mr_mesh_link'] : []), ...(acTargets.length ? ['ac_fit_ap_resources'] : []), ...(selection.syslog ? ['syslog'] : [])])
+    ...(meshTargets.length ? ['mr_mesh_link'] : []), ...(acTargets.length ? ['ac_fit_ap_resources'] : []),
+    ...(switchTargets.length ? ['switch_collection'] : []), ...(selection.syslog ? ['syslog'] : [])])
   const results = result.start_results
   const resident = Array.isArray(results) && results.find(item => item.owner === 'resident_plan')
   if (resident && resident.status === 'UNCONFIRMED') expected.add('resident_plan')

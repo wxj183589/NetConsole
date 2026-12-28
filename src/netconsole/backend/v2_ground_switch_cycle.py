@@ -10,8 +10,8 @@ from netconsole.core.v2_integer_identity import encode_id
 from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
 
 
-_OPERATIONS = frozenset({"SWITCH_LLDP", "SWITCH_PORT_INVENTORY"})
-_OWNER = "switch_collection"
+SWITCH_CYCLE_OWNERS = {"SWITCH_LLDP": "switch_lldp", "SWITCH_PORT_INVENTORY": "switch_port_inventory"}
+SWITCH_CYCLE_RESULT_OWNER = "switch_collection"
 
 
 def parse_unattended_switch_targets(raw):
@@ -22,7 +22,7 @@ def parse_unattended_switch_targets(raw):
     by_device = {}
     for row in raw:
         if (type(row) is not dict or set(row) != {"operation", "device_id", "address_id"}
-                or type(row["operation"]) is not str or row["operation"] not in _OPERATIONS):
+                or type(row["operation"]) is not str or row["operation"] not in SWITCH_CYCLE_OWNERS):
             raise ValueError("select an exact switch operation and address")
         target, = parse_quick_ping_batch({"targets": [{"device_id": row["device_id"], "address_id": row["address_id"]}]})
         selection = (row["operation"], target.device_id, target.address_id)
@@ -53,7 +53,7 @@ def reserve_ground_switch_cycle(service, runtime, targets):
             True, False, target.role, target.address,
         ):
             raise PermissionError("current saved SSH credential required for the selected switch address")
-    return GroundSwitchCycle(service.reserve_cycle(targets, expected_targets=previews), len(targets))
+    return GroundSwitchCycle(service.reserve_cycle(targets, expected_targets=previews), targets)
 
 
 def _wire_evidence(evidence):
@@ -67,9 +67,10 @@ def _wire_evidence(evidence):
 
 
 class GroundSwitchCycle:
-    def __init__(self, cycle, target_count):
+    def __init__(self, cycle, targets):
         self._cycle = cycle
-        self._target_count = target_count
+        self._target_count = len(targets)
+        self.reserved_owners = tuple(dict.fromkeys(SWITCH_CYCLE_OWNERS[operation] for operation, _, _ in targets))
 
     def last_round_items(self):
         """Return native evidence already confirmed, including results recovered at stop."""
@@ -80,14 +81,14 @@ class GroundSwitchCycle:
         try:
             evidence = self._cycle.run_round()
         except (CatalogCollectionNotStarted, OSError, RuntimeError, ValueError, DatabaseError):
-            return [{"owner": _OWNER, "status": "UNCONFIRMED", "items": self.last_round_items()}], "SWITCH_ROUND_UNCONFIRMED"
+            return [{"owner": SWITCH_CYCLE_RESULT_OWNER, "status": "UNCONFIRMED", "items": self.last_round_items()}], "SWITCH_ROUND_UNCONFIRMED"
         if len(evidence) == self._target_count and all(item.outcome == "OBSERVED" for item in evidence):
             status, fault = "COMPLETED", None
         elif all(item.outcome == "CANCELLED" for item in evidence):
             status, fault = "CANCELLED", "SWITCH_ROUND_INCOMPLETE"
         else:
             status, fault = "PARTIAL", "SWITCH_ROUND_INCOMPLETE"
-        return [{"owner": _OWNER, "status": status, "items": _wire_evidence(evidence)}], fault
+        return [{"owner": SWITCH_CYCLE_RESULT_OWNER, "status": status, "items": _wire_evidence(evidence)}], fault
 
     def stop(self):
         """Retry the same native handle until its exact work drains."""

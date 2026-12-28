@@ -1,0 +1,337 @@
+from contextlib import closing, contextmanager
+from functools import partial
+from threading import Event
+from time import monotonic, sleep
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from netconsole.application.rail_transit import v2_persistent_switch_ports as port_commands
+from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
+from netconsole.backend import v2_catalog_switch_parent_child_adapter as switch_adapter
+from netconsole.backend import v2_ground_switch_cycle as ground
+from netconsole.backend import v2_persistent_catalog as catalog
+from netconsole.backend import v2_product_local_source as local_source
+from netconsole.backend import v2_product_runtime_resident_plan as resident_plan
+from netconsole.backend import v2_product_switch_lldp_approval as lldp
+from netconsole.backend import v2_product_switch_ports_approval as ports
+from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER
+from netconsole.backend.v2_product_runtime_switch_lldp import ProductRuntimeSwitchLldpCoordinator
+from netconsole.backend.v2_product_runtime_switch_ports import ProductRuntimeSwitchPortCoordinator
+from netconsole.backend.v2_product_switch_port_history import read_exact_switch_lldp_history, read_exact_switch_port_history
+from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
+from test_v2_ground_switch_cycle import _LLDP_OPERATION, _PORT_OPERATION, _selection, _use_native_fixture
+from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
+from test_v2_persistent_switch_lldp import _END, _HEADER, _ROW
+from test_v2_persistent_switch_ports import _INTERFACE, _LLDP, _OPTICAL
+from test_v2_product_runtime_optical import ordinary  # noqa: F401
+
+
+_BASE = "/api/v2/integer"
+_GROUND = _BASE + "/unattended"
+_TOKEN = "b" * 32
+
+
+def _wait(read, predicate):
+    deadline = monotonic() + 10
+    while True:
+        result = read()
+        if predicate(result):
+            return result
+        assert monotonic() < deadline, result
+        sleep(.02)
+
+
+@pytest.fixture
+def switch_runtime(ordinary, monkeypatch):  # noqa: F811
+    f = ordinary
+    device = f.site.register_device("Ground switch", kind="switch")
+    address = f.site.register_management_address(device, "BACKUP", "192.0.2.69")
+    write_device_metadata(f.site, device, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
+    guard = SimpleNamespace(credential_ready=True, hold_exit=False, exit_confirmed=True, connections=[], scope={
+        "site_id": str(f.site.site_id), "launch_id": f.launch,
+    }, headers={DESKTOP_SESSION_HEADER: _TOKEN})
+
+    _use_native_fixture(monkeypatch)
+    monkeypatch.setattr(resident_plan, "_protected_profile", local_source._protected_profile)
+    port_outputs = dict(zip(port_commands._COMMANDS,
+                            (_INTERFACE, _LLDP, _OPTICAL), strict=True))
+
+    class Credentials:
+        def __init__(self, runtime):
+            assert runtime is f.runtime
+
+        def status(self, selected_device, selected_address):
+            target = f.runtime.preview_target(selected_device, selected_address)
+            return {"configured": guard.credential_ready, "unreadable": False, "role": target.role,
+                    "address": target.address, "scope_key": str(selected_address)}
+
+        def resolve(self, selected_device, selected_address, *, expected_scope):
+            assert expected_scope == self.status(selected_device, selected_address)["scope_key"]
+            return SimpleNamespace(port=22, username="fixture", password="synthetic")
+
+    @contextmanager
+    def session(operation, slot, *, credential_provider, **_kwargs):
+        assert slot.approved_address == "192.0.2.69"
+        assert credential_provider(slot).slot is slot
+        guard.connections.append((operation, slot.session_id))
+
+        def output(command, **_kwargs):
+            return (_HEADER + _ROW + _END).decode() if operation == _LLDP_OPERATION else port_outputs[command]
+
+        yield SimpleNamespace(host=slot.approved_address, send_command_timing=output)
+        if guard.hold_exit and operation == _LLDP_OPERATION:
+            raise HostFitApSshCloseUnconfirmed("synthetic SSH close pending", lambda: guard.exit_confirmed)
+
+    @contextmanager
+    def live_scope(_enrollment, **_kwargs):
+        view = _ReadOnlySite(f.site.directory, f.site.site_id, Event(), domains=("static",))
+        try:
+            yield view
+        finally:
+            view.closed.set()
+
+    monkeypatch.setattr(catalog, "open_pinned_live_static_catalog_scope", live_scope)
+    monkeypatch.setattr(ground, "ProductSshCredentialStore", Credentials)
+    monkeypatch.setattr(switch_adapter, "ProductSshCredentialStore", Credentials)
+    monkeypatch.setattr(lldp, "open_native_switch_ssh_session", partial(session, _LLDP_OPERATION))
+    monkeypatch.setattr(ports, "open_native_switch_ssh_session", partial(session, _PORT_OPERATION))
+
+    budget = ResourceBudget()
+
+    def sample():
+        return ResourceSample(budget.disk_soft_bytes + 1)
+
+    owners = {
+        _LLDP_OPERATION: ProductRuntimeSwitchLldpCoordinator(f.runtime, _LLDP_OPERATION, budget=budget, sample=sample),
+        _PORT_OPERATION: ProductRuntimeSwitchPortCoordinator(f.runtime, _PORT_OPERATION, budget=budget, sample=sample),
+    }
+    payload = {"quick_ping_targets": [], "heartbeat_targets": [], "syslog": False, "syslog_revision": None,
+               "period_seconds": 3600, "switch_targets": [_selection(op, device, address) for op in reversed(owners)]}
+    return f, guard, owners, payload, Credentials, budget, sample
+
+
+@pytest.mark.parametrize("global_stop", [False, True], ids=["generation_stop", "launch_shutdown"])
+def test_ground_http_switch_cycle_keeps_exact_tasks_through_stop_retry(switch_runtime, global_stop):
+    f, guard, owners, payload, *_ = switch_runtime
+    guard.hold_exit = True
+    guard.exit_confirmed = False
+    with catalog.open_v2_persistent_catalog(
+        f.runtime.enrollment, session_token=_TOKEN, launch_id=f.launch,
+        live_static_enrollment=f.runtime.live_static_enrollment, runtime_admission=f.runtime,
+        runtime_finite_owners=owners,
+    ) as app, TestClient(app) as client:
+        def request(method, path, **kwargs):
+            return client.request(method, _GROUND + path, params=guard.scope, headers=guard.headers, **kwargs)
+
+        def status():
+            response = request("GET", "/status")
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        def stop(generation):
+            if global_stop:
+                return request("POST", "/stop")
+            return request("POST", "/cycle/stop", json={"generation": generation})
+
+        try:
+            assert status()["switch_cycle_operations"] == [_LLDP_OPERATION, _PORT_OPERATION]
+            invalid = {**payload, "period_seconds": None}
+            assert request("POST", "/start", json=invalid).status_code == 400
+            legacy = {key: value for key, value in payload.items() if key != "heartbeat_targets"}
+            legacy["heartbeat_target"] = {key: payload["switch_targets"][0][key] for key in ("device_id", "address_id")}
+            assert request("POST", "/start", json=legacy).status_code == 400
+            guard.credential_ready = False
+            rejected = request("POST", "/start", json=payload)
+            assert rejected.status_code == 403, rejected.text
+            assert status()["aggregate_start_available"] and status()["aggregate_reserved_owners"] == []
+            assert guard.connections == []
+
+            guard.credential_ready = True
+            started = request("POST", "/start", json=payload)
+            assert started.status_code == 202, started.text
+            assert started.json()["start_results"] == [{"owner": "switch_collection", "status": "QUEUED"}]
+            generation = started.json()["cycle"]["generation"]
+            failed = _wait(status, lambda state: state["cycle"]["state"] == "FAILED" and not state["cycle"]["active"])
+            assert failed["aggregate_reserved_owners"] == ["switch_port_inventory", "switch_lldp"]
+            assert failed["cycle"]["fault"] == "SWITCH_ROUND_UNCONFIRMED"
+            partial, = failed["cycle"]["last_results"]
+            observed, = partial["items"]
+            assert observed["operation"] == _PORT_OPERATION and observed["outcome"] == "OBSERVED"
+            history = read_exact_switch_port_history(f.runtime, observed["task_id"], observed["session_id"],
+                                                     observed["raw_receipt_sha256"])
+            assert history["captured_address"] == "192.0.2.69" and len(history["items"]) == observed["fact_count"]
+            assert request("POST", "/cycle/stop", json={"generation": generation + 1}).status_code == 409
+            assert request("POST", "/start", json=payload).status_code == 409
+            pending = stop(generation)
+            assert pending.status_code == 202, pending.text
+            assert pending.json()["cycle"]["last_results"] == [partial]
+            guard.exit_confirmed = True
+            terminal = stop(generation)
+            assert terminal.status_code == 200, terminal.text
+            assert terminal.json()["aggregate_reserved_owners"] == []
+            recovered = terminal.json()["cycle"]["last_results"][0]["items"]
+            assert recovered[0] == observed
+            assert [(row["operation"], row["session_id"]) for row in recovered] == guard.connections
+            assert recovered[1]["outcome"] == "FAILED"
+            with f.runtime.hold_site() as (site, _, __):
+                indexed, raw, _ = read_collection_raw_evidence(site, recovered[1]["task_id"])
+            assert indexed.raw_receipt_sha256 == recovered[1]["raw_receipt_sha256"] and raw
+            assert f.runtime.read_resident_plan_intent() is None
+            if global_stop:
+                assert terminal.json()["state"] == "DRAINED"
+            else:
+                guard.hold_exit = False
+                retry = request("POST", "/start", json={**payload, "period_seconds": 1})
+                assert retry.status_code == 202, retry.text
+                next_generation = retry.json()["cycle"]["generation"]
+                assert next_generation > generation
+                assert stop(generation).status_code == 409
+                completed = _wait(status, lambda state: state["cycle"]["rounds_completed"] >= 1)
+                last, = completed["cycle"]["last_results"]
+                assert last["status"] == "COMPLETED"
+                first, final = last["items"]
+                assert first["task_id"] != recovered[0]["task_id"] and final["task_id"] != recovered[1]["task_id"]
+                lldp_history = read_exact_switch_lldp_history(f.runtime, final["task_id"], final["session_id"], final["raw_receipt_sha256"])
+                assert lldp_history["captured_address"] == "192.0.2.69" and len(lldp_history["items"]) == final["fact_count"]
+                repeated = _wait(status, lambda state: state["cycle"]["rounds_completed"] > completed["cycle"]["rounds_completed"])
+                next_first, next_final = repeated["cycle"]["last_results"][0]["items"]
+                assert next_first["task_id"] != first["task_id"] and next_final["task_id"] != final["task_id"]
+                _wait(lambda: stop(next_generation), lambda response: response.status_code == 200)
+        finally:
+            guard.exit_confirmed = True
+            _wait(lambda: request("POST", "/stop"), lambda response: response.status_code == 200)
+
+
+def test_ground_http_checks_mr_and_heartbeat_while_running_launch_local_switches(switch_runtime, monkeypatch, tmp_path):
+    import json
+
+    from netconsole.application.rail_transit import (
+        v2_persistent_heartbeat as hb,
+        v2_persistent_heartbeat_desktop as heartbeat,
+        v2_persistent_mr_mesh_link as mesh,
+    )
+    from netconsole.backend import (
+        v2_product_mesh_cycle as mesh_cycles,
+        v2_product_mr_mesh_approval as mr_approval,
+        v2_product_mr_mesh_dispatch as dispatch,
+        v2_product_runtime_admission as admission,
+        v2_product_runtime_heartbeat as runtime_hb,
+    )
+    from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
+    from netconsole.core.runtime_mode import RuntimeMode
+    from netconsole.repositories import v2_integer_foundation as foundation
+    from netconsole.repositories.v2_persistent_unattended_plan import read_unattended_plan, save_unattended_plan
+    from test_v2_persistent_heartbeat import _STAMP
+    from test_v2_persistent_mr_mesh_link import MR_MESH_COMMAND, _RESPONSE
+    from test_v2_product_heartbeat_approval import _Child
+
+    f, guard, owners, payload, credentials, budget, sample = switch_runtime
+    mr = f.site.register_device("Ground MR", kind="mr")
+    mr_address = f.site.register_management_address(mr, "PRIMARY", "192.0.2.70")
+    hb_device = f.site.register_device("Ground Heartbeat", kind="switch")
+    hb_address = f.site.register_management_address(hb_device, "PRIMARY", "192.0.2.71")
+    saved = {"site_id": f.site.site_id, "quick_ping": [], "syslog_enabled": False,
+             "mr_mesh_link": [{"device_id": mr, "address_id": mr_address}],
+             "heartbeat": [{"device_id": hb_device, "address_id": hb_address}], "period_seconds": 3600}
+    with closing(f.site._open("history", writable=True)) as db, db:
+        for schema in (foundation._MR_MESH_LINK_DDL, foundation._MR_MESH_HISTORY_RANGE_DDL,
+                       foundation._HEARTBEAT_FACTS_DDL, foundation._HEARTBEAT_HISTORY_RANGE_DDL):
+            db.execute(schema)
+    save_unattended_plan(f.site, saved, None)
+    payload = {**payload, "switch_targets": [payload["switch_targets"][-1]],
+               "mr_mesh_targets": [{key: str(value) for key, value in saved["mr_mesh_link"][0].items()}],
+               "heartbeat_targets": [{key: str(value) for key, value in saved["heartbeat"][0].items()}]}
+    for module in (hb, mesh, mr_approval, dispatch):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", admission.pin_persistent_windows_root)
+        monkeypatch.setattr(module, "_reserve_persistent_v2_collector", admission._reserve_persistent_v2_collector)
+    for module in (hb, dispatch):
+        publish = module._publish_approved_empty_pair
+        monkeypatch.setattr(module, "_publish_approved_empty_pair",
+                            lambda *a, _publish=publish, **kw: _publish(
+                                *a, **kw, write_and_flush=lambda path, data: path.write_bytes(data)))
+    for module in (mesh, heartbeat):
+        monkeypatch.setattr(module, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.setattr("netconsole.application.rail_transit.v2_integer_heartbeat_desktop.runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.setattr(heartbeat, "_pin_tools", lambda _held: tmp_path / "synthetic-fping.exe")
+    protected_profile = local_source._protected_profile
+
+    @contextmanager
+    def profile(path):
+        with protected_profile(path) as control:
+            control.canonical_root = path
+            yield control
+
+    monkeypatch.setattr(local_source, "_protected_profile", profile)
+    monkeypatch.setattr(runtime_hb, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    monkeypatch.setattr(mesh_cycles, "ProductSshCredentialStore", credentials)
+    heartbeat_observed = Event()
+    mr_entered, release_mr = Event(), Event()
+
+    def fping(**kwargs):
+        assert kwargs["target"] == "192.0.2.71"
+        kwargs["process_observer"](_Child())
+        kwargs["persist_timed_output"](json.dumps({"resp": {"host": kwargs["target"], "seq": 1, "rtt": 2.25}}).encode(),
+                                        _STAMP, kwargs["timeout_ms"])
+        heartbeat_observed.set()
+        return iter(())
+
+    @contextmanager
+    def mr_session(slot, *, credential_provider, **_kwargs):
+        assert slot.address == "192.0.2.70" and credential_provider(slot).slot is slot
+
+        def output(command, **_kwargs):
+            assert command == MR_MESH_COMMAND
+            mr_entered.set()
+            assert release_mr.wait(12)
+            return _RESPONSE.decode()
+
+        yield SimpleNamespace(host=slot.address, send_command_timing=output)
+
+    monkeypatch.setattr(heartbeat, "run_fping_v5_json", fping)
+    monkeypatch.setattr(mr_approval, "open_native_mr_mesh_ssh_session", mr_session)
+    owners["MR_MESH_LINK"] = ProductRuntimeMeshCoordinator(f.runtime, "MR_MESH_LINK", budget=budget, sample=sample)
+    with catalog.open_v2_persistent_catalog(
+        f.runtime.enrollment, session_token=_TOKEN, launch_id=f.launch,
+        live_static_enrollment=f.runtime.live_static_enrollment, runtime_admission=f.runtime,
+        runtime_finite_owners=owners,
+    ) as app, TestClient(app) as client:
+        def request(method, path, **kwargs):
+            return client.request(method, _GROUND + path, params=guard.scope, headers=guard.headers, **kwargs)
+
+        def status():
+            response = request("GET", "/status")
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        try:
+            started = request("POST", "/start", json=payload)
+            assert started.status_code == 202, started.text
+            assert {row["owner"] for row in started.json()["start_results"]} == {"heartbeat", "switch_collection", "mr_mesh_link"}
+            assert mr_entered.wait(5), (started.json()["start_results"], status()["mr_mesh_cycle"], status()["cycle"])
+            assert heartbeat_observed.wait(5), (status()["heartbeat_batch"], status()["cycle"])
+            _wait(status, lambda _: bool(guard.connections))
+            assert status()["cycle"]["rounds_completed"] == 0
+            assert set(status()["aggregate_reserved_owners"]) == {"mr_mesh_link", "heartbeat", "switch_lldp"}
+            assert f.runtime.read_resident_plan_intent() is None
+            release_mr.set()
+            completed = _wait(status, lambda state: state["cycle"]["state"] in {"WAITING", "FAILED"})
+            assert completed["cycle"]["rounds_completed"] == 1, completed
+            assert completed["mr_mesh_cycle"]["rounds_completed"] == 1
+            assert completed["mr_mesh_cycle"]["last"]["outcome"] == "OBSERVED"
+            hb_result, sw_result = completed["cycle"]["last_results"]
+            assert hb_result == {"owner": "heartbeat", "status": "PARTIAL"}
+            assert sw_result["owner"] == "switch_collection" and sw_result["status"] == "COMPLETED"
+            generation = started.json()["cycle"]["generation"]
+            stopped = _wait(lambda: request("POST", "/cycle/stop", json={"generation": generation}),
+                            lambda response: response.status_code == 200)
+            assert stopped.json()["aggregate_reserved_owners"] == []
+            assert stopped.json()["mr_mesh_cycle"]["active"] is False
+            assert f.runtime.read_resident_plan_intent() is None and read_unattended_plan(f.site) == saved
+        finally:
+            release_mr.set()
+            _wait(lambda: request("POST", "/stop"), lambda response: response.status_code == 200)
