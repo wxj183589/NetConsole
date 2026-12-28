@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from fastapi.testclient import TestClient
 
 from netconsole.backend import v2_persistent_catalog as catalog, v2_persistent_catalog_child as child
+from netconsole.backend import v2_product_runtime_resident_plan as resident_plan
 from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
 from netconsole.core.v2_integer_identity import SourceDeviceKey
 from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
@@ -17,7 +18,8 @@ from test_v2_machine_transfer import _native_lldp_return_fixture
 
 
 def test_host_issued_peer_source_and_explicit_field_pairing(monkeypatch,tmp_path,enrolled):
-    host,_leaf,_control,host_pin,_protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled,writable_receipt=True)
+    host,_leaf,_control,host_pin,host_protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled,writable_receipt=True)
+    monkeypatch.setattr(resident_plan, "_protected_profile", host_protected)
     host.register_local_source(11,21)
     own=host.resolve_target(11,21)
     token="a"*32;headers={"x-netconsole-session":token}
@@ -28,7 +30,7 @@ def test_host_issued_peer_source_and_explicit_field_pairing(monkeypatch,tmp_path
             runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment)
     def send(client,owner,**payload):
         return client.post(url,params=params(owner),headers=headers,json={"confirmed":True,**payload})
-    ap_payload={"name":"new field AP","kind":"fit_ap","org_id":None,
+    mr_payload={"name":"new field MR","kind":"mr","org_id":None,
                 "primary_address":"192.0.2.90","backup_address":"192.0.2.91"}
     def create_resource(client,owner,payload):
         response=client.post("/api/v2/integer/catalog/devices",params={"site_id":str(owner.enrollment.site_id)},headers=headers,json=payload)
@@ -46,7 +48,8 @@ def test_host_issued_peer_source_and_explicit_field_pairing(monkeypatch,tmp_path
     field_tmp=tmp_path/"field";field_tmp.mkdir()
     with monkeypatch.context() as field_patch:
         field_fixture=enrolled_fn.__wrapped__(field_patch,field_tmp)
-        field,_leaf,_control,pin,_protected=runtime_site_fixture(field_patch,field_tmp,field_fixture,writable_receipt=True)
+        field,_leaf,_control,pin,field_protected=runtime_site_fixture(field_patch,field_tmp,field_fixture,writable_receipt=True)
+        field_patch.setattr(resident_plan, "_protected_profile", field_protected)
         with open_client(field) as app,TestClient(app) as client:
             bad={**descriptor,"static_snapshot_sha256":"0"*64}
             assert send(client,field,action="accept",descriptor=bad,device_id="11",address_id="21").status_code==409
@@ -81,11 +84,11 @@ def test_host_issued_peer_source_and_explicit_field_pairing(monkeypatch,tmp_path
             assert send(client,field,action="accept",descriptor=descriptor,device_id="11",address_id="22").status_code==409
         assert {path:(path.stat().st_ino,path.read_bytes()) for path in durable_paths}==prior
         with open_client(field) as app,TestClient(app) as client:
-            field_ap=create_resource(client,field,ap_payload)
-            result=send(client,field,action="describe",device_id=field_ap)
+            field_mr=create_resource(client,field,mr_payload)
+            result=send(client,field,action="describe",device_id=field_mr)
             assert result.status_code==200,result.text
-            ap_review=result.json()["result"]
-            assert ap_review["review"]=={"name":ap_payload["name"],"kind":"fit_ap",
+            mr_review=result.json()["result"]
+            assert mr_review["review"]=={"name":mr_payload["name"],"kind":"mr",
                                         "addresses":{"PRIMARY":"192.0.2.90","BACKUP":"192.0.2.91"}}
         field_site=PersistentIntegerSite(field.enrollment.root,field.enrollment.site_id)
         source,generation=int(descriptor["source_id"]),int(descriptor["generation_id"])
@@ -110,19 +113,19 @@ def test_host_issued_peer_source_and_explicit_field_pairing(monkeypatch,tmp_path
             assert result.status_code==200,result.text
             assert send(client,host,action="bind",descriptor=reviewed,device_id=device).status_code==200
         assert send(client,host,action="bind",descriptor={**review[0],"generation_id":"2"},device_id="11").status_code==409
-        decoy=create_resource(client,host,{**ap_payload,"name":"unrelated host AP","primary_address":"192.0.2.92","backup_address":None})
-        # Same compact integer is deliberately occupied by a different AP.
-        assert decoy==field_ap
-        assert send(client,host,action="bind",descriptor=ap_review,device_id=decoy).status_code==409
-        assert host_site.resolve_source_device(SourceDeviceKey(source,generation,int(field_ap))) is None
-        host_ap=create_resource(client,host,ap_payload)
-        assert host_ap!=field_ap
-        wrong_roles={**ap_review,"review":{**ap_review["review"],"addresses":{"PRIMARY":"192.0.2.91","BACKUP":"192.0.2.90"}}}
-        assert send(client,host,action="bind",descriptor=wrong_roles,device_id=host_ap).status_code==409
+        decoy=create_resource(client,host,{**mr_payload,"name":"unrelated host MR","primary_address":"192.0.2.92","backup_address":None})
+        # Same compact integer is deliberately occupied by a different MR.
+        assert decoy==field_mr
+        assert send(client,host,action="bind",descriptor=mr_review,device_id=decoy).status_code==409
+        assert host_site.resolve_source_device(SourceDeviceKey(source,generation,int(field_mr))) is None
+        host_mr=create_resource(client,host,mr_payload)
+        assert host_mr!=field_mr
+        wrong_roles={**mr_review,"review":{**mr_review["review"],"addresses":{"PRIMARY":"192.0.2.91","BACKUP":"192.0.2.90"}}}
+        assert send(client,host,action="bind",descriptor=wrong_roles,device_id=host_mr).status_code==409
         for _ in range(2):
-            result=send(client,host,action="bind",descriptor=ap_review,device_id=host_ap)
+            result=send(client,host,action="bind",descriptor=mr_review,device_id=host_mr)
             assert result.status_code==200,result.text
-        assert host_site.resolve_source_device(SourceDeviceKey(source,generation,int(field_ap)))==int(host_ap)
+        assert host_site.resolve_source_device(SourceDeviceKey(source,generation,int(field_mr)))==int(host_mr)
     with host_pin(host.enrollment.root) as root:
         destination=SimpleNamespace(canonical_root=exchange,api=root.api,acl=root.acl,volume_id=root.volume_id,file_id="f"*32)
     for _ in range(2):
@@ -137,7 +140,7 @@ def test_host_issued_peer_source_and_explicit_field_pairing(monkeypatch,tmp_path
         assert item.source_id==source and item.generation_id==generation
         assert read_collection_raw_evidence(site,item.task_id)[1]==raw
     with open_client(reopened) as app,TestClient(app) as client:
-        assert send(client,reopened,action="bind",descriptor=ap_review,device_id=host_ap).status_code==200
-        assert send(client,reopened,action="bind",descriptor=ap_review,device_id=decoy).status_code==409
+        assert send(client,reopened,action="bind",descriptor=mr_review,device_id=host_mr).status_code==200
+        assert send(client,reopened,action="bind",descriptor=mr_review,device_id=decoy).status_code==409
     assert PersistentIntegerSite(reopened.enrollment.root,reopened.enrollment.site_id).resolve_source_device(
-        SourceDeviceKey(source,generation,int(field_ap)))==int(host_ap)
+        SourceDeviceKey(source,generation,int(field_mr)))==int(host_mr)
