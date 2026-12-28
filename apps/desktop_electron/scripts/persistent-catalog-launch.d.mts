@@ -107,6 +107,10 @@ export interface ConfigSaveForceResult {
   readonly task_id: string; readonly session_id: string; readonly status: 'observed' | 'failed' | 'cancelled' | 'unconfirmed'
   readonly drain: 'DRAINED' | 'DRAIN_PENDING'; readonly raw_receipt_sha256: string | null
 }
+export function executeConfigSaveForce(
+  baseUrl: string, token: string, prepared: Pick<PreparedConfigSaveForce, 'scope' | 'task_id' | 'session_id'>,
+  requestId: string, fetchImpl?: typeof fetch,
+): Promise<ConfigSaveForceResult>
 export interface PreparedConfigSaveForce {
   readonly scope: ConfigSaveForceScope; readonly task_id: string; readonly session_id: string
   provide(credentials: FitApCredentials): Promise<'accepted' | 'failed' | 'unconfirmed'>

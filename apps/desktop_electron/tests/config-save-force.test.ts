@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { ConfigSaveForcePlan, ConfigSaveForceResult } from '../scripts/persistent-catalog-launch.mjs'
+import { executeConfigSaveForce, type ConfigSaveForcePlan, type ConfigSaveForceResult } from '../scripts/persistent-catalog-launch.mjs'
 import { runConfirmedConfigSaveForce } from '../src/main/config-save-force'
 
 const request = { deviceId: '9007199254740994', addressId: '41' }
@@ -20,7 +20,7 @@ function fixture(kind: ConfigSaveForcePlan['kind'], role: string, major: number)
       task_id: '51', session_id: '61', status: 'observed', drain: 'DRAINED', raw_receipt_sha256: receipt,
     }),
     cancel: vi.fn(async () => 'drained' as const),
-    recover: vi.fn(async () => 'unconfirmed' as const),
+    recover: vi.fn<() => Promise<'drained' | 'unconfirmed' | 'failed'>>().mockResolvedValue('unconfirmed'),
   }
   const plan = { kind, target, command: 'save force' as const, software_version: 'Comware V' + major,
     profile_id: 'h3c.comware.v' + major + '.' + role + '.config-save-force.v1',
@@ -83,6 +83,44 @@ describe('Product configuration save entry', () => {
     prepared.execute.mockResolvedValueOnce('unconfirmed')
     await expect(runConfirmedConfigSaveForce(request, owned, () => true, async () => true))
       .resolves.toEqual({ ...identity, status: 'unconfirmed', drain: 'DRAIN_PENDING' })
+    expect(prepared.execute).toHaveBeenCalledOnce()
+    expect(prepared.recover).toHaveBeenCalledOnce()
+  })
+
+  it.each([['drained', 'DRAINED'], ['unconfirmed', 'DRAIN_PENDING']] as const)(
+    'keeps the actual launcher disconnect unconfirmed when exact recovery returns %s', async (recovery, drain) => {
+      const { plan, owned, prepared } = fixture('ac', 'wireless_controller', 9)
+      const fetch = vi.fn(async () => { throw new Error('synthetic loopback disconnect after dispatch') })
+      prepared.execute.mockImplementationOnce(() => executeConfigSaveForce(
+        'http://127.0.0.1:43120', 'e'.repeat(32), prepared, 'f'.repeat(32), fetch,
+      ))
+      prepared.recover.mockResolvedValueOnce(recovery)
+
+      await expect(runConfirmedConfigSaveForce(request, owned, () => true, async () => true)).resolves.toEqual({
+        ...identity, status: 'unconfirmed', drain,
+      })
+
+      expect(fetch).toHaveBeenCalledOnce()
+      expect(plan.confirm).toHaveBeenCalledOnce()
+      expect(prepared.useSaved).toHaveBeenCalledExactlyOnceWith('b'.repeat(64))
+      expect(prepared.execute).toHaveBeenCalledOnce()
+      expect(prepared.recover).toHaveBeenCalledOnce()
+    },
+  )
+
+  it('keeps the exact Raw receipt when write execution is observed but SSH drain is unconfirmed', async () => {
+    const { owned, prepared } = fixture('mr', 'mobile_router', 9)
+    prepared.execute.mockResolvedValueOnce({
+      site_id: siteId, launch_id: launchId, device_id: request.deviceId, address_id: request.addressId,
+      task_id: identity.taskId, session_id: identity.sessionId, status: 'observed', drain: 'DRAIN_PENDING',
+      raw_receipt_sha256: receipt,
+    })
+    prepared.recover.mockResolvedValueOnce('unconfirmed')
+
+    await expect(runConfirmedConfigSaveForce(request, owned, () => true, async () => true)).resolves.toEqual({
+      ...identity, status: 'observed', drain: 'DRAIN_PENDING', rawReceiptSha256: receipt,
+    })
+
     expect(prepared.execute).toHaveBeenCalledOnce()
     expect(prepared.recover).toHaveBeenCalledOnce()
   })
