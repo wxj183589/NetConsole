@@ -4,7 +4,7 @@
 
 ## 当前结论
 
-R0 基线和保全准备、R1 P0 原生接管均在推进中，尚未完成。当前 nc-v2 检查点为 ac47e5fe57a94f4c2f52e6dc02f02f62aa7e7626，GitHub 远端已独立回读到相同 SHA，本地与远端同步。Heartbeat Current consumer、E081 Vehicle History、D078 CSV 续导、C072 resume 与 F087 snapshot 修复已进入已推送主线；A079 MR/MESH recovery 的提交去向单独核对，不以测试通过代替集成证据。P0-11 Current 回读与单任务终态修复已有调用链，resident plan/scheduler lease 冷启动恢复调用链未找到。C072 12-column resume fix、F087 threshold/version snapshot 与 PathResolver authority 修复已进入并推送至 nc-v2@ac47e5fe；F087 仍未实现 P0-17 predicate。V1 历史批量导入暂缓。开发数据根仅做一级元数据观察，生产根未访问，原始资产未形成清单。候选基线 11-file suite 记录为 393 passed / 11 failed，11 项失败在固定干净 aa9 基线的相同节点复现。F087 focused 167 passed / 1 skipped，Renderer 4 files 10 passed，vue-tsc PASS。V1 未达到停止正式使用门槛，未进入 R4。
+R0 基线与保全准备、R1 P0 原生接管仍在推进，V1 尚未启动生产退役，也未达到停止日常使用门槛。当前核对点为 nc-v2@26d2582afd0af4bf27a33ac258b724c7a4845e14，GitHub 远端独立回读一致。A081 文档证据、B076 Quick Ping Raw 保存入口（源提交 3db5eb19e，主线 5620c8388）和 D080 设备导入组织回读（源提交 cb0ce3b7c，主线 26d2582af）已集成。已有主线验证记录为 Python 63 passed、1 warning，Quick Ping Renderer 67 passed，vue-tsc -b --pretty false PASS；本工作树缺少 pytest、pnpm 和 renderer node_modules，未重跑。P0-19 的目标组织回读缺口已修复，显式工程字段清除及 UPSERT/较高风险写入边界仍开放。Resident Heartbeat plan/scheduler lease 恢复、P0-17 统一异常 predicate、P0-18 MR Current producer 与车辆历史闭环、V1 历史数据处理和现场验收仍未完成。V1 数据根与原始资产没有在本轮读取或变更。
 
 ## 阶段路线
 
@@ -21,7 +21,7 @@ R0 基线和保全准备、R1 P0 原生接管均在推进中，尚未完成。�
 - 完成四库、整数身份和统一采集引擎的正式调用链。
 - 完成 AC/FIT-AP、交换机/LLDP、轨旁 AP、Syslog、Quick Ping、Heartbeat、MESH、MR、History/Raw、设备管理和导出。
 - 完成无人值守的启动、停止、排空、归档、恢复和父子任务生命周期。
-- ac47e5fe 检查点包含 B075 Heartbeat Current consumer、E081 Native Vehicle History（含 MR Channel Busy History）、D078 CSV 续导、C072 12-column resume fix 与 F087 threshold/version snapshot、PathResolver authority 修复。上述主线已推送并独立回读。A079 MR/MESH recovery 的任务分支定向测试证据为 48 passed，是否进入该检查点应按提交图单独核验。resident Heartbeat plan/scheduler lease 恢复、P0-17 predicate、P0-19 org_id 目标组织回读校验和工程字段清除语义、P0-18 MR Current 来源、现场 CSV 分布/权限、V1 历史批量导入（暂缓）仍待处理或确认。
+- 当前 P0 接管状态：B076 Quick Ping Raw 路由和 D080 设备导入 org_id 读回校验已进入主线；P0-19 剩余工程字段清除及 UPSERT/较高风险写入语义、resident Heartbeat plan/scheduler lease 恢复、P0-17 predicate、P0-18 MR Current producer、历史数据规划及真实环境验收仍待处理。
 - 退出条件：每项成熟业务达到源码闭环、定向测试和正式入口，并记录仍待环境验收的边界。
 
 ### R2：产品和环境替代

@@ -1,5 +1,11 @@
 # V1 数据保全计划
 
+## 当前核对点（2026-12-28）
+
+- V2 主线基线为 nc-v2@26d2582afd0af4bf27a33ac258b724c7a4845e14，与 github/nc-v2 一致。
+- 本轮只更新代码接管证据，没有读取、递归扫描、复制、迁移或清理 V1 数据根、数据库、原始 MR 日志、Syslog、MESH、Heartbeat、Timeline 或现场工具。
+- D080 集成只验证 V2 设备导入读回中的目标组织身份，不构成对 V1 数据资产的盘点或迁移。原始数据资产实物清单、校验值、归档位置和恢复演练仍未完成。
+
 资料绝对路径：D:/study/NetConsole-Workspace/NetConsole/docs/development/V1-Data-Preservation-Plan.md。
 
 ## 目的
