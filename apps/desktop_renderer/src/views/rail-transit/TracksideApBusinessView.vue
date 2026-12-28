@@ -47,7 +47,7 @@ import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
 import TracksideSiteOpticalHistory from './TracksideSiteOpticalHistory.vue'
 import NativeSwitchOpticalHistory from './NativeSwitchOpticalHistory.vue'
 import V2SwitchBatchPanel from '../devices/V2SwitchBatchPanel.vue'
-import { getV2CollectionHistoryRawEvidence } from '../../api/v2CollectionHistory'
+import { getV2PersistedTaskRawEvidence } from '../../api/v2CollectionHistory'
 import { decodeV2HistoryRawText } from '../../api/v2HistoryRawText'
 import { getOpticalBatch, startOpticalBatch, stopOpticalBatch, type OpticalBatchStatus } from '../../api/v2OpticalBatch'
 import { getOpticalParentCurrent, getOpticalParentStatus, newOpticalParentIdempotencyKey, startOpticalParent, stopOpticalParent, type OpticalParentItem, type OpticalParentSelector, type OpticalParentStatus } from '../../api/v2OpticalParent'
@@ -355,17 +355,27 @@ function clearNativeParentRaw() {
   nativeParentRawError.value = false
 }
 watch([nativeParentHistoryTarget, nativeScopeKey, pageActive], clearNativeParentRaw, { flush: 'sync' })
+watch(nativeParentDependencyResults, rows => {
+  const selected = nativeParentHistoryTarget.value
+  if (selected && !rows.some(row => row.key === selected.key && row.targetId === selected.targetId
+    && row.role === selected.role && row.address === selected.address
+    && row.taskId === selected.taskId && row.sessionId === selected.sessionId
+    && row.state === selected.state && row.factCount === selected.factCount
+    && row.rawReceipt === selected.rawReceipt)) {
+    nativeParentHistoryTarget.value = undefined
+  }
+}, { flush: 'sync' })
 onBeforeUnmount(clearNativeParentRaw)
 const nativeParentHistoryOperation = computed<'AC_FIT_AP_RESOURCES' | 'SWITCH_PORT_INVENTORY' | 'SWITCH_LLDP' | undefined>(() => nativeParentHistoryTarget.value?.kind === 'AC_RESOURCES'
   ? 'AC_FIT_AP_RESOURCES' : nativeParentHistoryTarget.value?.kind)
 async function readNativeParentRaw() {
   const scope = nativeScope.value, selected = nativeParentHistoryTarget.value
-  if (!scope || !selected?.taskId || !selected.rawReceipt || !pageActive.value || nativeParentRawLoading.value) return
+  if (!scope || !selected?.taskId || !selected.sessionId || !selected.rawReceipt || !pageActive.value || nativeParentRawLoading.value) return
   clearNativeParentRaw()
   const request = nativeParentRawRequest = new AbortController()
   nativeParentRawLoading.value = true
   try {
-    const payload = await getV2CollectionHistoryRawEvidence(scope, selected.taskId, selected.rawReceipt, request.signal)
+    const payload = await getV2PersistedTaskRawEvidence(scope, selected.taskId, selected.sessionId, selected.rawReceipt, request.signal)
     if (nativeParentRawRequest !== request || request.signal.aborted) return
     const preview = payload.subarray(0, 8192)
     nativeParentRawPreview.value = {
@@ -413,7 +423,7 @@ async function readNativeBatchRaw() {
   const request = nativeBatchRawRequest = new AbortController()
   nativeBatchRawLoading.value = true
   try {
-    const payload = await getV2CollectionHistoryRawEvidence(scope, selected.taskId, selected.receipt, request.signal)
+    const payload = await getV2PersistedTaskRawEvidence(scope, selected.taskId, selected.sessionId, selected.receipt, request.signal)
     if (nativeBatchRawRequest !== request || request.signal.aborted) return
     const preview = payload.subarray(0, 8192)
     nativeBatchRawPreview.value = {
