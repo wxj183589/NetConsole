@@ -840,13 +840,14 @@ def open_v2_persistent_catalog(
                     raise ValueError
                 exact_task = _optional_id(task_id)
                 if exact_task is not None:
-                    if operation != "AC_FIT_AP_RESOURCES" or collection is None or role is None or cursor_task is not None:
+                    if operation not in {"AC_FIT_AP_RESOURCES", "CONFIG_SAVE_FORCE"} or collection is None or role is None or cursor_task is not None:
                         raise ValueError
                     if "history" in site.domains:
                         item = read_collection_history_task(site, exact_task)
                     else:
-                        if runtime_ac_resources is None or not runtime_ac_resources.owns_task(exact_task):
-                            raise PermissionError("exact AC resource History requires the current owner")
+                        owner = runtime_finite.get(operation)
+                        if owner is None or not owner.owns_task(exact_task):
+                            raise PermissionError("exact collection History requires the current owner")
                         item = live_finite_task_evidence(exact_task).item
                     items = (item,) if item is not None and (
                         item.operation, item.device_id, item.address_id, item.role, item.session_id
@@ -1152,6 +1153,24 @@ def open_v2_persistent_catalog(
             "model": "netconsole-v2-integer", "site_id": encode_id(site.site_id),
             "schema_version": 1, "launch_id": launch_id,
         }
+        if runtime_admission is not None:
+            from netconsole.backend.v2_persistent_config_save_force import install_persistent_config_save_force
+            from netconsole.backend.v2_product_runtime_config_save_force import ProductRuntimeConfigSaveForceCoordinator
+
+            def install_config_save_force(owner):
+                # The Child calls this before serving, after exact startup recovery.
+                if (type(owner) is not ProductRuntimeConfigSaveForceCoordinator
+                        or not owner.matches(enrollment, launch_id)
+                        or owner.live_static_enrollment != live_static_enrollment
+                        or quick_ping_stopping.is_set() or owner.operation in runtime_finite):
+                    raise PermissionError("configuration save requires a new exact current Catalog owner")
+                install_persistent_config_save_force(
+                    app, site, launch_id, owner=owner, scheduler=collection_scheduler,
+                    launch_stopping=quick_ping_stopping.is_set,
+                )
+                runtime_finite[owner.operation] = owner
+
+            app.state.install_config_save_force = install_config_save_force
         if runtime_terminal is not None:
             from netconsole.backend.v2_persistent_terminal import install_persistent_terminal_routes
             install_persistent_terminal_routes(app, site, launch_id, owner=runtime_terminal)
@@ -3098,6 +3117,8 @@ def open_v2_persistent_catalog(
             mr_mesh_closed = mr_mesh_closed and (runtime_mr is None or drain_confirmed(lambda: runtime_mr.shutdown_drained)) and (runtime_mr_switch is None or drain_confirmed(lambda: runtime_mr_switch.shutdown_drained)) and (runtime_mr_channel_busy is None or drain_confirmed(lambda: runtime_mr_channel_busy.shutdown_drained))
             ac_mesh_closed = ac_mesh_closed and (runtime_ac is None or drain_confirmed(lambda: runtime_ac.shutdown_drained))
             config_closed = runtime_config_snapshot is None or drain_confirmed(lambda: runtime_config_snapshot.shutdown_drained)
+            save_owner = runtime_finite.get("CONFIG_SAVE_FORCE")
+            config_save_closed = save_owner is None or drain_confirmed(lambda: save_owner.shutdown_drained)
             drain_observations.update(
                 quick_ping="DRAINED" if ping_closed else "UNCONFIRMED",
                 syslog="DRAINED" if syslog_closed else ("FINALIZATION_FAILED" if syslog_released else "UNCONFIRMED"),
@@ -3130,6 +3151,8 @@ def open_v2_persistent_catalog(
                 shutdown_error = "AC Mesh-Link owner drain remains unconfirmed"
             elif not config_closed:
                 shutdown_error = "configuration owner drain remains unconfirmed"
+            elif not config_save_closed:
+                shutdown_error = "configuration save owner drain remains unconfirmed"
             if signal_failures:
                 shutdown_error = "Collector stop request remains unconfirmed: " + ", ".join(signal_failures)
                 return "pending"
@@ -3151,7 +3174,7 @@ def open_v2_persistent_catalog(
             if runtime_admission is not None and not runtime_admission.collector_guard_drained:
                 shutdown_error = "native runtime collector guard release remains unconfirmed"
                 return "pending"
-            if not config_closed or not ac_mesh_closed or not mr_mesh_closed or not ping_closed or not (syslog_closed or syslog_released) or not heartbeat_closed or not optical_closed or not switch_closed or not switch_port_closed or not ac_resource_closed:
+            if not config_closed or not config_save_closed or not ac_mesh_closed or not mr_mesh_closed or not ping_closed or not (syslog_closed or syslog_released) or not heartbeat_closed or not optical_closed or not switch_closed or not switch_port_closed or not ac_resource_closed:
                 return "pending"
             unattended_cycles.confirm_local_stop()
             ground_syslog_terminal_recovery = retryable_ground_syslog
