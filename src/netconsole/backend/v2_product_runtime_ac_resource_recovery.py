@@ -1,14 +1,23 @@
 """Cold recovery for AC FIT-AP resource admissions left by an exited owner."""
 
+from contextlib import ExitStack
+from hashlib import sha256
+from itertools import islice
 from logging import getLogger
 from sqlite3 import DatabaseError
 
-from netconsole.repositories.v2_ac_resource_resident_origins import read_resident_ac_task_ids
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+from netconsole.backend import v2_product_runtime_resident_plan as resident
+from netconsole.core.v2_unattended_plan_contract import AC_PLAN_FIELD
+from netconsole.repositories.v2_ac_resource_resident_origins import (
+    cancel_prior_resident_ac_origin, matches_resident_ac_origin, read_resident_ac_origins,
+)
 from netconsole.repositories.v2_persistent_collection_tasks import (
     finish_collection_task, read_collection_history_task, read_collection_task,
     read_unfinished_collection_admissions_page,
 )
 from netconsole.repositories.v2_persistent_fit_ap_resources import fit_ap_resource_fact_exists
+from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
 
 _logger = getLogger(__name__)
 _OPERATION = "AC_FIT_AP_RESOURCES"
@@ -16,29 +25,97 @@ _RECOVERY_ERROR = "OWNER_EXITED_BEFORE_TERMINAL"
 _PAGE_SIZE = 64
 
 
-def recover_prior_ac_resource_tasks(runtime) -> tuple[int, int]:
-    """Fail closed stale AC tasks after acquiring the exclusive owner fence.
+def _read_retired_ac_activation(runtime, identity, held):
+    location = runtime._selection.location
+    control = held.enter_context(resident._protected_profile(location.directory))
+    if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
+        raise PermissionError("resident AC resource CONTROL identity changed")
+    records = resident._read_history(runtime, control, held=held)
+    if not records:
+        raise PermissionError("resident AC resource activation journal is missing")
+    owner = records[-2] if records[-1]["action"] == "STOP_REQUESTED" else records[-1]
+    targets = owner["plan"].get(AC_PLAN_FIELD)
+    if (owner["action"] != "ACTIVE" or not targets or owner["launch_id"] == runtime.launch_id
+            or (owner["source_id"], owner["generation_id"]) != (identity.source_id, identity.generation_id)):
+        raise PermissionError("resident AC resource activation is outside the retired local scope")
+    resident._require_retired_close(runtime, control, held, owner["launch_id"])
+    endpoints = {(row["device_id"], row["address_id"], row["role"], row["address"]) for row in targets}
+    return owner, sha256(resident._canonical(owner)).hexdigest(), endpoints
 
-    Existing Raw and receipt files are deliberately left untouched. They do not
-    prove that a complete resource snapshot was captured or published.
+
+def _require_empty_resident_raw_slots(site, root, held, session_id, pins):
+    base = site.directory / "raw" / "ac_fit_ap_resources"
+    directory = base / f"session-{session_id}"
+    identities = {root.file_id, pins.reservation.guard_file_id, pins.raw_layer_id, pins.static_file_id,
+                  pins.tasks_file_id, pins.dynamic_file_id, pins.history_file_id}
+    for path in (base, directory):
+        try:
+            _, file_id = _pin_raw_object(root, path, held, directory=True)
+        except FileNotFoundError:
+            # The resident origin commits before this directory is provisioned.
+            return
+        if file_id in identities:
+            raise PermissionError("resident AC resource Raw directory aliases pinned evidence")
+        identities.add(file_id)
+    expected = ("1.raw", "1.receipt")
+    if {path.name for path in islice(directory.iterdir(), len(expected) + 1)} != set(expected):
+        raise PermissionError("resident AC resource Raw provisioning is incomplete or changed")
+    for name in expected:
+        handle, file_id = _pin_raw_object(root, directory / name, held)
+        if file_id in identities or root.api.snapshot_length(handle, 0) != 0:
+            raise PermissionError("resident AC resource task has conflicting Raw evidence")
+        identities.add(file_id)
+
+
+def _recover_resident_ac_origin(runtime, site, root, admission, origin, activation):
+    if activation is None:
+        raise PermissionError("resident AC resource activation is unconfirmed")
+    owner, activation_sha256, endpoints = activation
+    if not matches_resident_ac_origin(origin, owner, activation_sha256, endpoints):
+        raise PermissionError("resident AC resource origin differs from the exact retired activation")
+    if (admission.source_id, admission.generation_id) != (owner["source_id"], owner["generation_id"]):
+        raise PermissionError("resident AC resource admission source differs from its activation")
+    target = resolve_runtime_target(
+        site, admission.device_id, admission.address_id, source_id=admission.source_id, generation_id=admission.generation_id,
+    )
+    if target.kind != "ac" or (target.device_id, target.address_id, target.role, target.address) != origin[7:]:
+        raise PermissionError("resident AC resource target differs from its original endpoint")
+    with ExitStack() as held:
+        _require_empty_resident_raw_slots(site, root, held, admission.session_id, runtime.pins)
+        cancel_prior_resident_ac_origin(site, admission, origin)
+
+
+def recover_prior_ac_resource_tasks(runtime) -> tuple[int, int]:
+    """Settle stale AC tasks under the exclusive owner fence.
+
+    Resident tasks additionally need their retired launch and pre-dispatch
+    evidence. The original Raw and receipt files remain available for review.
     """
     recovered = unconfirmed = 0
     try:
-        with runtime.hold_site(exclusive=True) as (site, _root, _held):
-            with runtime.hold_local_source(site):
+        with runtime.hold_site(exclusive=True) as (site, root, _held):
+            with runtime.hold_local_source(site) as identity, ExitStack() as proof:
                 after_task_id = 0
+                checked_activation = False
+                activation = None
                 while True:
                     admissions = read_unfinished_collection_admissions_page(
                         site, operation=_OPERATION, after_task_id=after_task_id, limit=_PAGE_SIZE,
                     )
                     if not admissions:
                         break
-                    resident_ids = read_resident_ac_task_ids(site, tuple(admission.task_id for admission in admissions))
+                    origins = read_resident_ac_origins(site, tuple(admission.task_id for admission in admissions))
                     for admission in admissions:
                         after_task_id = admission.task_id
-                        if admission.task_id in resident_ids:
-                            continue
                         try:
+                            origin = origins.get(admission.task_id)
+                            if origin is not None:
+                                if not checked_activation:
+                                    checked_activation = True
+                                    activation = _read_retired_ac_activation(runtime, identity, proof)
+                                _recover_resident_ac_origin(runtime, site, root, admission, origin, activation)
+                                recovered += 1
+                                continue
                             # A History row or an already published Fact is a
                             # conflicting partial outcome. Preserve it for review.
                             if (read_collection_history_task(site, admission.task_id) is not None
