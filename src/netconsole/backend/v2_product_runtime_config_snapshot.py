@@ -23,7 +23,11 @@ from netconsole.core.v2_collection_resources import ResourceBudget, decide_press
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
 from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainCoordinator, run_native_finite_ssh_collection
+from netconsole.repositories import v2_persistent_collection_tasks as collection_tasks
 from netconsole.repositories.v2_config_snapshot_schema import require_config_snapshot_schema
+from netconsole.repositories.v2_integer_foundation import (
+    _CONFIG_SNAPSHOT_FACTS_DDL, _DEVICE_SOFTWARE_VERSION_FACTS_DDL, _verify_exact_table,
+)
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task, transition_collection_task,
     confirm_collection_drain, read_collection_history_task, validate_collection_history_tasks_binding,
@@ -178,6 +182,7 @@ class RuntimeConfigSnapshotOwner:
         self._parked_scheduler=None
         self._exit_probe=None
         self._closed_terminal = None
+        self._unstarted_cancel_ns = None
         self.pending = _PendingCollectorCredential(binding.target, _scope(binding.target, runtime.launch_id), _Credential)
 
     def _drain_admission(self):
@@ -253,10 +258,79 @@ class RuntimeConfigSnapshotOwner:
         self._proof = proof
         return True
 
+    def _settle_unstarted_locked(self):
+        b = self._runtime_binding
+        a = b.admission
+        error_code = "owner_stopped_before_dispatch"
+        with self._runtime.hold_site() as (site, root, held):
+            path = site.directory / "raw" / b.locator
+            _, directory_id = _pin_raw_object(root, path.parent, held, directory=True)
+            raw, raw_id = _pin_raw_object(root, path, held)
+            receipt, receipt_id = _pin_raw_object(root, path.with_suffix(".receipt"), held)
+            if ((directory_id, raw_id, receipt_id) != (b.raw_directory_id, b.raw_file_id, b.receipt_file_id)
+                    or root.api.snapshot_length(raw, 1) != 0 or root.api.snapshot_length(receipt, 1) != 0):
+                raise PermissionError("undispatched configuration Raw slots changed")
+
+            with collection_tasks._tasks_history_transaction(site) as db:
+                collection_tasks._require_committed_admission(db, a)
+                table, ddl = (
+                    ("device_software_version_facts", _DEVICE_SOFTWARE_VERSION_FACTS_DDL)
+                    if a.operation == "DEVICE_DIAGNOSTIC" else ("config_snapshot_facts", _CONFIG_SNAPSHOT_FACTS_DDL)
+                )
+                _verify_exact_table(db, table, ddl, "undispatched configuration Facts", schema="history_db")
+                if db.execute(
+                    f"SELECT 1 FROM history_db.{table} WHERE task_id=? OR session_id=? LIMIT 1",
+                    (a.task_id, a.session_id),
+                ).fetchone() is not None:
+                    raise PermissionError("undispatched configuration already has Facts")
+
+                def read_tasks_and_history():
+                    status = db.execute(
+                        """SELECT t.state,t.parent_task_id,ca.started_at_ns,ca.completed_at_ns,ca.outcome,ca.error_code,
+                                  ca.fact_count,ca.raw_receipt_sha256,ca.raw_file_id,ca.receipt_file_id,ca.raw_locator
+                           FROM tasks AS t JOIN collection_admissions AS ca USING(task_id) WHERE t.task_id=?""",
+                        (a.task_id,),
+                    ).fetchone()
+                    history = db.execute(
+                        """SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,
+                                  observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator
+                           FROM history_db.collection_history_index WHERE task_id=? OR session_id=?""",
+                        (a.task_id, a.session_id),
+                    ).fetchall()
+                    return status, history
+
+                status, history = read_tasks_and_history()
+                if status == ("ADMITTED", None, None, None, None, None, None, None, None, None, None) and not history:
+                    if self._unstarted_cancel_ns is None:
+                        self._unstarted_cancel_ns = time_ns()
+                    prepared = collection_tasks._prepare_collection_finish(
+                        site, a, outcome="CANCELLED", error_code=error_code, observed_at_ns=self._unstarted_cancel_ns,
+                    )
+                    collection_tasks._commit_collection_finish(db, site, a, **prepared)
+                    status, history = read_tasks_and_history()
+
+                # Require the original write even when its commit acknowledgement was lost.
+                stamp = self._unstarted_cancel_ns
+                if stamp is None or status != (
+                    "CANCELLED", None, None, stamp, "CANCELLED", error_code, None, None, None, None, None,
+                ) or history != [(
+                    a.task_id, a.session_id, a.site_id, a.operation, a.source_id, a.generation_id,
+                    a.device_id, a.address_id, a.role, stamp, "CANCELLED", None, None, None, None, None,
+                )]:
+                    raise PermissionError("undispatched configuration Tasks or History changed")
+        self._unconfirmed = False
+        self._drained = True
+
     def recover_drain(self):
         if not self._lock.acquire(blocking=False):return False
         try:
             if not self._unconfirmed:return self._drained
+            if not self._used and self._stop.is_set():
+                try:
+                    self._settle_unstarted_locked()
+                    return True
+                except (OSError, RuntimeError, ValueError, LookupError, DatabaseError):
+                    return False
             with self._site_lock:
                 if self._parked_guard is None or self._active_site is None or self._parked_scheduler is None:
                     return False
@@ -332,10 +406,7 @@ class RuntimeConfigSnapshotOwner:
             return
         try:
             if not self._used and not self._drained:
-                with self._runtime.hold_site() as (site, _, __):
-                    finish_collection_task(site, self._runtime_binding.admission, outcome="CANCELLED",
-                                           error_code="owner_stopped_before_dispatch")
-                self._drained = True
+                self._settle_unstarted_locked()
         except Exception:
             self._unconfirmed = True
             raise
@@ -465,7 +536,8 @@ class RuntimeConfigSnapshotOwner:
                 return {"task_id":str(a.task_id),"session_id":str(a.session_id),"outcome":outcome,"fact_count":count,
                         "raw_receipt_sha256":proof[0] if proof else None}
         except Exception:
-            self._unconfirmed = True
+            if self._used or not self._drained:
+                self._unconfirmed = True
             raise
         finally:
             try:
@@ -527,6 +599,11 @@ class RuntimeConfigSnapshotOwner:
 
 
 class ProductRuntimeConfigSnapshotCoordinator(RuntimeFiniteSshDrainCoordinator, ProductRuntimeFiniteCoordinator):
+    def parked_dispatch(self, device_id, address_id, dispatch_id):
+        # A queued request rejected after stop has no native session to park.
+        owner = super().parked_dispatch(device_id, address_id, dispatch_id)
+        return owner if owner is not None and owner._used else None
+
     def run_scheduled(self,scheduler,device_id,address_id,dispatch_id,lease_active):
         # Both individual product collection and a bounded group enter the same
         # original exclusive scheduler slot and park the exact native owner.

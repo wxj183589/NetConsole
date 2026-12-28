@@ -14,6 +14,7 @@ from netconsole.backend import v2_product_runtime_config_snapshot as owner_modul
 from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+from netconsole.core.v2_collection_scheduler import CollectionScheduler
 from netconsole.repositories.v2_config_snapshot_schema import upgrade_stopped_config_schema
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_device_replacement import register_device_replacement
@@ -265,6 +266,173 @@ def test_product_reopens_diagnostic_at_exact_address(ordinary, monkeypatch, tmp_
         assert raw.headers["cache-control"] == "no-store"
         assert raw.headers["x-netconsole-raw-receipt-sha256"] == row["raw_receipt_sha256"]
         assert raw.headers["x-netconsole-raw-payload-sha256"] == sha256(raw_before_restart).hexdigest()
+
+
+@pytest.fixture(params=("CONFIG_SNAPSHOT", "DEVICE_DIAGNOSTIC"))
+def undispatched_config_read(request, ordinary, monkeypatch, tmp_path):
+    operation = request.param
+    site = ordinary.site
+    if operation == "DEVICE_DIAGNOSTIC":
+        backup = tmp_path / "cancel-schema-backup"
+        backup.mkdir()
+        for name in ("dynamic.sqlite3", "tasks.sqlite3", "history.sqlite3"):
+            copyfile(site.directory / name, backup / name)
+        upgrade_stopped_config_schema(
+            _ReadOnlySite(site.directory, site.site_id, Event()), backup_root=backup,
+            recheck_stopped=lambda: True, capability="DEVICE_DIAGNOSTIC_SCHEMA_V1",
+        )
+    device = site.register_device("Undispatched switch", kind="switch")
+    address = site.register_management_address(device, "PRIMARY", "192.0.2.82")
+    budget = ResourceBudget()
+    coordinator = owner_module.ProductRuntimeConfigSnapshotCoordinator(
+        ordinary.runtime, operation, budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
+    )
+    request_id = "b" * 32
+    scope = coordinator.prepare(device, address, request_id)
+    coordinator.provide(request_id, scope, 22, "fixture", "synthetic")
+    owner = coordinator.exact_dispatch_owner(device, address, request_id)
+    monkeypatch.setattr(owner_module, "_open_direct", lambda *_a, **_kw: pytest.fail("unexpected SSH open"))
+    monkeypatch.setattr(owner_module, "_publish_approved_empty_pair",
+                        lambda *_a, **_kw: pytest.fail("unexpected Raw publication"))
+    assert owner.pending.authorized(request_id)
+    return site, coordinator, owner, (device, address, request_id)
+
+
+@pytest.mark.parametrize("domain", ("tasks", "history"))
+def test_undispatched_read_recovers_after_sqlite_unlock(undispatched_config_read, domain):
+    from netconsole.repositories.v2_persistent_collection_tasks import CollectionHistoryItem, read_collection_history_task
+
+    site, coordinator, owner, scope = undispatched_config_read
+    device, address, request_id = scope
+    a = owner._drain_admission()
+    raw = site.directory / "raw" / owner._runtime_binding.locator
+    original_files = sorted(raw.parent.iterdir())
+    with closing(sqlite3.connect(site.directory / f"{domain}.sqlite3")) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                coordinator.cancel(request_id)
+            assert owner.unattended_state == "DRAIN_UNCONFIRMED"
+            assert not owner.pending.ready and not owner.pending.authorized(request_id)
+            assert not owner.shutdown_drained
+            assert owner.read_control_task().state == "ADMITTED"
+            scheduler = CollectionScheduler(max_active=1)
+            try:
+                with pytest.raises(PermissionError, match="private dispatch no longer valid"):
+                    coordinator.run_scheduled(scheduler, *scope, lease_active=lambda: True)
+                assert not scheduler.owns_parked_device(f"{site.site_id}:{device}", owner)
+            finally:
+                scheduler.shutdown()
+        finally:
+            db.rollback()
+
+    with pytest.raises(PermissionError):
+        coordinator.recover_exact(device, address + 1, request_id)
+    assert coordinator.recover_exact(*scope)
+    assert owner.shutdown_drained
+    assert coordinator.recover_exact(*scope)
+    assert coordinator.exact_dispatch_owner(*scope) is owner
+    with pytest.raises(PermissionError):
+        coordinator.run(device, address, dispatch_id=request_id)
+    assert owner.shutdown_drained
+    status = owner.read_control_task()
+    assert (status.task_id, status.session_id, status.state, status.outcome) == (
+        a.task_id, a.session_id, "CANCELLED", "CANCELLED",
+    )
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    assert read_collection_history_task(view, a.task_id) == CollectionHistoryItem(
+        a.task_id, a.session_id, a.site_id, a.operation, a.source_id, a.generation_id,
+        device, address, a.role, status.completed_at_ns, "CANCELLED", None, None, None, None, None,
+    )
+    with closing(sqlite3.connect(site.directory / "tasks.sqlite3")) as db:
+        assert db.execute("SELECT task_id,session_id,started_at_ns,error_code FROM collection_admissions").fetchall() == [
+            (a.task_id, a.session_id, None, "owner_stopped_before_dispatch"),
+        ]
+    assert sorted(raw.parent.iterdir()) == original_files
+    assert [path.read_bytes() for path in original_files] == [b"", b""]
+
+
+@pytest.mark.parametrize("conflict", ("missing_session", "claimed", "running", "missing_history",
+                                       "history", "missing_raw", "raw", "facts"))
+def test_undispatched_read_recovery_preserves_conflicting_evidence(undispatched_config_read, conflict):
+    site, coordinator, owner, scope = undispatched_config_read
+    a = owner._drain_admission()
+    tasks_path = site.directory / "tasks.sqlite3"
+    history_path = site.directory / "history.sqlite3"
+    raw = site.directory / "raw" / owner._runtime_binding.locator
+    with closing(sqlite3.connect(tasks_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            coordinator.cancel(scope[2])
+        db.rollback()
+        if conflict == "missing_session":
+            db.execute("DELETE FROM sessions WHERE session_id=?", (a.session_id,))
+        if conflict in {"claimed", "running"}:
+            state = {"claimed": "DISPATCH_CLAIMED", "running": "RUNNING"}[conflict]
+            db.execute("UPDATE tasks SET state=? WHERE task_id=?", (state, a.task_id))
+        if conflict == "missing_history":
+            db.execute("UPDATE tasks SET state='CANCELLED' WHERE task_id=?", (a.task_id,))
+            db.execute("UPDATE collection_admissions SET completed_at_ns=1,outcome='CANCELLED',error_code=? WHERE task_id=?",
+                       ("owner_stopped_before_dispatch", a.task_id))
+        db.commit()
+    with closing(sqlite3.connect(history_path)) as db:
+        if conflict == "history":
+            db.execute("INSERT INTO collection_history_index VALUES(?,?,?,?,?,?,?,?,?,1,'FAILED',NULL,NULL,NULL,NULL,NULL)",
+                       (a.task_id, a.session_id, a.site_id, a.operation, a.source_id, a.generation_id,
+                        a.device_id, a.address_id, a.role))
+        if conflict == "facts":
+            if a.operation == "CONFIG_SNAPSHOT":
+                db.execute("INSERT INTO config_snapshot_facts VALUES(?,?,?,?,?,?,?,?,1,'running',?,?,1,1)",
+                           (a.task_id, a.session_id, a.site_id, a.source_id, a.generation_id,
+                            a.device_id, a.address_id, a.role, "a" * 64, "b" * 64))
+            else:
+                db.execute("INSERT INTO device_software_version_facts VALUES(?,?,?,?,?,?,?,?,1,?,'fixture',NULL,NULL)",
+                           (a.task_id, a.session_id, a.site_id, a.device_id, a.address_id,
+                            a.source_id, a.generation_id, a.role, "a" * 64))
+        db.commit()
+    if conflict == "raw":
+        raw.write_bytes(b"preserve capture bytes")
+    if conflict == "missing_raw":
+        raw.unlink()
+    files = (tasks_path, history_path, raw, raw.with_suffix(".receipt"))
+    before = [path.read_bytes() if path.exists() else None for path in files]
+    assert not coordinator.recover_exact(*scope)
+    assert owner.unattended_state == "DRAIN_UNCONFIRMED"
+    assert not owner.shutdown_drained
+    assert not owner.pending.ready
+    assert [path.read_bytes() if path.exists() else None for path in files] == before
+
+
+@pytest.mark.parametrize("history_missing", (False, True))
+def test_undispatched_read_recovers_only_exact_lost_commit_ack(undispatched_config_read, monkeypatch, history_missing):
+    from netconsole.repositories import v2_persistent_collection_tasks as tasks
+
+    site, coordinator, owner, scope = undispatched_config_read
+    a = owner._drain_admission()
+    transaction = tasks._tasks_history_transaction
+
+    @contextmanager
+    def lose_commit_ack(*args, **kwargs):
+        with transaction(*args, **kwargs) as db:
+            yield db
+        raise sqlite3.OperationalError("cancel commit acknowledgement lost")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tasks, "_tasks_history_transaction", lose_commit_ack)
+        with pytest.raises(sqlite3.OperationalError, match="acknowledgement lost"):
+            coordinator.cancel(scope[2])
+    assert owner.unattended_state == "DRAIN_UNCONFIRMED"
+    assert not owner.pending.ready
+    assert owner.read_control_task().state == "CANCELLED"
+    history = site.directory / "history.sqlite3"
+    if history_missing:
+        with closing(sqlite3.connect(history)) as db:
+            db.execute("DELETE FROM collection_history_index WHERE task_id=?", (a.task_id,))
+            db.commit()
+    before = history.read_bytes()
+    assert coordinator.recover_exact(*scope) is not history_missing
+    assert owner.shutdown_drained is not history_missing
+    assert history.read_bytes() == before
 
 
 @pytest.mark.parametrize(("operation", "commit_succeeded", "shutdown_recovery"), [
