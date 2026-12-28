@@ -19,7 +19,6 @@ from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_persistent_syslog_facts import (
     read_native_syslog_high_water, read_native_syslog_listener_settings, require_unused_native_syslog_scope,
 )
-from netconsole.repositories.v2_persistent_syslog_settings import save_stopped_syslog_settings
 from netconsole.services.ground_unattended.integer_syslog_ingress import IntegerSyslogRawAdmission
 from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
 
@@ -172,14 +171,23 @@ class ProductRuntimeSyslog:
             if self._held is not None or self._stopping.is_set():
                 raise RuntimeError("Syslog must be stopped and drained before changing settings")
             runtime = self._runtime
-            with runtime.hold_site(static_write=True) as (site, _, __):
-                def confirm(old):
-                    return old is not None and syslog_listener_revision(site.site_id, old) == expected_revision
-                with site.transaction_guard():
-                    config = save_stopped_syslog_settings(
-                        site.directory, site.site_id, config, confirm=confirm,
-                        before_commit=runtime._check_receipt,
+
+            def save(site):
+                # The Catalog writer holds the exclusive stopped-site lease
+                # across revision validation, the write, and publication.
+                old = _listener(site)
+                if syslog_listener_revision(site.site_id, old) != expected_revision:
+                    raise PermissionError("Syslog settings revision changed")
+                if old != config:
+                    if runtime.enrollment.primary_site_id is not None:
+                        raise PermissionError("Syslog settings change requires a local Static successor proof")
+                    site.set_syslog_settings(
+                        bind_address=config.address, port=config.port,
+                        tcp_enabled=config.tcp_enabled, udp_enabled=config.udp_enabled,
                     )
+
+            with runtime.metadata_writer().open(runtime=runtime) as writer:
+                writer.mutate(save)
             self._config = config
             return config
 
@@ -190,6 +198,8 @@ class ProductRuntimeSyslog:
                     or self.state not in {"RUNNING", "PARTIAL"}
                     or expected_revision != self.saved_revision or config == self._config):
                 raise RuntimeError("live Syslog configuration revision not confirmed")
+            if self._runtime.enrollment.primary_site_id is not None:
+                raise PermissionError("Syslog settings change requires a local Static successor proof")
             self._runtime._check_receipt()
             # The same owner lock also guards normal start/stop/config routes.
             # Never apply new settings until the old Raw and Facts are closed.
@@ -284,9 +294,12 @@ class ProductRuntimeSyslog:
             # The independent marker reserves all three integers; an interrupted
             # prepare never recycles them on subsequent starts or DATA restore.
             path = control.canonical_root / f"syslog-runtime-site-{site.site_id}-run-{run_id}-allocated.proof"
-            _write_proof(control, path, dict(kind="netconsole-v2-runtime-syslog-allocation", schema=1,
+            receipt = runtime.static_receipt
+            _write_proof(control, path, dict(kind="netconsole-v2-runtime-syslog-allocation", schema=2,
                          site_id=str(site.site_id), launch_id=runtime.launch_id, run_id=str(run_id),
                          source_id=str(identity.source_id), generation_id=str(identity.generation_id),
+                         ready_marker_sha256=receipt.ready_marker_sha256,
+                         static_snapshot_sha256=receipt.static_snapshot_sha256,
                          revision=revision), {control.file_id, profile_id, root.file_id, p.raw_layer_id,
                          p.reservation.guard_file_id, p.static_file_id, p.history_file_id, p.tasks_file_id, p.dynamic_file_id})
             raw = TrustedPersistentSyslogRawRun(p.reservation,
@@ -441,7 +454,7 @@ def install_runtime_syslog_settings_route(app, *, application_for, binding, stat
                 raise HTTPException(403, "ordinary runtime Syslog settings unavailable", headers=headers)
             try:
                 saved = owner.save_config(config, expected)
-            except (OSError, RuntimeError, ValueError, TypeError):
+            except (OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
                 raise HTTPException(409, "Syslog configuration stopped-state or revision not confirmed", headers=headers) from None
             return {**binding, "saved_listener": {**saved.as_settings(), "revision": owner.saved_revision}}
 

@@ -196,15 +196,17 @@ class ProtectedSyslogSegmentEvidence:
             raise PermissionError("Syslog segment proof lacks confirmed Task identity")
         return witness,admission
 
-    def _closed_file(self, witness: ClosedSyslogRawRun, static_file_id: str, history_file_id: str):
+    def _closed_file(self, witness: ClosedSyslogRawRun, static_file_id: str, history_file_id: str, *, ready=None):
         raw = self._raw
         enroll = raw.reservation.enrollment
+        if ready is None:
+            ready = enroll.approved_ready_marker_sha256
         ids = (witness.run_directory_id, witness.marker_file_id, static_file_id, history_file_id)
         pinned = {raw.raw_layer_id, raw.reservation.guard_file_id, enroll.approved_root_file_id}
         if (
             type(witness) is not ClosedSyslogRawRun
             or any(not _hex(value, 32) for value in ids) or len({*ids, *pinned}) != 7
-            or any(not _hex(value, 64) for value in (witness.marker_sha256, witness.chain_sha256))
+            or any(not _hex(value, 64) for value in (ready, witness.marker_sha256, witness.chain_sha256))
             or type(witness.segments) is not int or type(witness.records) is not int
             or not 0 <= witness.segments <= witness.records <= SQLITE_MAX_ID
             or bool(witness.segments) != bool(witness.records)
@@ -215,7 +217,7 @@ class ProtectedSyslogSegmentEvidence:
             "launch": self._launch, "scope": [str(i) for i in _identity(raw.scope)],
             "revision": raw.settings_revision, "raw_layer_id": raw.raw_layer_id,
             "root_volume": enroll.approved_root_volume_id, "root_id": enroll.approved_root_file_id,
-            "ready": enroll.approved_ready_marker_sha256, "guard": raw.reservation.guard_file_id,
+            "ready": ready, "guard": raw.reservation.guard_file_id,
             "static_id": static_file_id, "history_id": history_file_id,
             "directory_id": witness.run_directory_id, "marker_id": witness.marker_file_id,
             "marker_sha256": witness.marker_sha256, "chain_sha256": witness.chain_sha256,
@@ -234,8 +236,10 @@ class ProtectedSyslogSegmentEvidence:
             forbidden.update((tail.slot.raw_file_id, tail.slot.receipt_file_id))
         self._write(path, data, forbidden)
 
-    def read_close(self, *, static_file_id: str, history_file_id: str) -> ClosedSyslogRawRun:
+    def read_close(self, *, static_file_id: str, history_file_id: str, verify_generation=None) -> ClosedSyslogRawRun:
         """Restore only the independently retained successful stop, never infer it from Raw."""
+        if verify_generation is not None and not self._runtime_namespace:
+            raise PermissionError("Syslog historical generation requires ordinary runtime proof")
         location = self._location
         with _protected_profile(location.directory) as profile, ExitStack() as read:
             if (profile.volume_id, profile.file_id) != (location.volume_id, location.file_id):
@@ -243,8 +247,10 @@ class ProtectedSyslogSegmentEvidence:
             handle, file_id = _pin_raw_object(profile, location.directory / f"{self._prefix}-closed.proof", read)
             data = profile.api.read_snapshot(handle, profile.api.snapshot_length(handle, _LIMIT))
         value = json.loads(data)
-        if type(value) is not dict or not {"directory_id", "marker_id", "marker_sha256",
-                                          "chain_sha256", "segments", "records"} <= value.keys():
+        required = {"directory_id", "marker_id", "marker_sha256", "chain_sha256", "segments", "records"}
+        if verify_generation is not None:
+            required.add("ready")
+        if type(value) is not dict or not required <= value.keys():
             raise ValueError("invalid closed Syslog Host proof")
         for key in ("segments", "records"):
             text = value[key]
@@ -254,9 +260,12 @@ class ProtectedSyslogSegmentEvidence:
             value["directory_id"], value["marker_id"], value["marker_sha256"],
             int(value["segments"]), int(value["records"]), value["chain_sha256"],
         )
-        _, expected, forbidden = self._closed_file(witness, static_file_id, history_file_id)
+        ready = value["ready"] if verify_generation is not None else None
+        _, expected, forbidden = self._closed_file(witness, static_file_id, history_file_id, ready=ready)
         if expected != data or file_id in {location.file_id, *forbidden}:
             raise ValueError("closed Syslog Host proof differs from approved binding")
+        if verify_generation is not None:
+            verify_generation(ready)
         return witness
 
     def closed_history_segment(

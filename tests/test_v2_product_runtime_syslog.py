@@ -14,17 +14,25 @@ from netconsole.application.rail_transit import (
     v2_persistent_syslog_segment as segment,
     v2_persistent_raw_pair as pair,
 )
+from netconsole.backend import v2_product_runtime_resident_plan as resident_plan
 from netconsole.backend import v2_product_runtime_syslog_history as syslog_runtime_history
 from netconsole.backend import v2_product_runtime_admission as runtime
 from netconsole.backend import v2_product_syslog_evidence as evidence
 from netconsole.backend import v2_persistent_catalog as catalog
+from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
 from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
-from test_v2_product_runtime_heartbeat import runtime_site_fixture, enrolled  # noqa: F401
+from test_v2_product_runtime_heartbeat import enrolled, runtime_site_fixture as _runtime_site_fixture  # noqa: F401
 from test_v2_product_heartbeat_approval import _wait
 from test_v2_persistent_syslog_raw_run import (
     assert_runtime_syslog_counts, runtime_syslog_test_receive_bounds, corrupt_runtime_syslog_test_raw_binding,
     runtime_syslog_finalization_rows,
 )
+
+
+def runtime_site_fixture(monkeypatch, *args, **kwargs):
+    site = _runtime_site_fixture(monkeypatch, *args, **kwargs)
+    monkeypatch.setattr(resident_plan, "_protected_profile", site[4])
+    return site
 
 
 def _port():
@@ -44,17 +52,20 @@ def _port():
     raise OSError("unable to reserve a dual-protocol loopback test port")
 
 
+def _seed_additive_syslog_config(owner, config):
+    # The isolated additive fixture exercises capture under one enrollment.
+    # It does not model an operator roster and writable receipt.
+    site = PersistentIntegerSite(owner.enrollment.root, owner.enrollment.site_id)
+    site.set_syslog_settings(bind_address=config.address, port=config.port,
+                             tcp_enabled=config.tcp_enabled, udp_enabled=config.udp_enabled)
+
+
 @pytest.mark.parametrize("exact_stop", [False, True], ids=["terminal-stop", "exact-stop"])
 def test_saved_syslog_only_plan_resumes_after_product_catalog_restart(monkeypatch, tmp_path, enrolled, exact_stop):
     from netconsole.backend import v2_product_runtime_resident_plan as resident
-    from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
 
     config = SyslogListenerConfig("127.0.0.1", _port(), True, True)
-    set_syslog_settings = PersistentIntegerSite.set_syslog_settings
-    with monkeypatch.context() as approved_config:
-        approved_config.setattr(PersistentIntegerSite, "set_syslog_settings",
-                                lambda site: set_syslog_settings(site, bind_address=config.address, port=config.port))
-        owned, leaf, control, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled, writable_receipt=True)
+    owned, leaf, control, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled, writable_receipt=True)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
     for module in (raw, history, segment):
         monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
@@ -98,7 +109,11 @@ def test_saved_syslog_only_plan_resumes_after_product_catalog_restart(monkeypatc
         assert source.status_code == 200, source.text
         configured = client.get(base + "syslog/config", params=scope, headers=headers)
         assert configured.status_code == 200, configured.text
-        revision = configured.json()["saved_listener"]["revision"]
+        saved_config = client.put(base + "syslog/config", params=scope, headers=headers, json={
+            **config.as_settings(), "expected_revision": configured.json()["saved_listener"]["revision"],
+        })
+        assert saved_config.status_code == 200, saved_config.text
+        revision = saved_config.json()["saved_listener"]["revision"]
         saved = client.put(base + "unattended/plan", params=scope, headers=headers, json={
             "plan": start_plan, "expected_revision": None, "syslog_revision": revision,
         })
@@ -164,7 +179,7 @@ def test_saved_syslog_only_plan_resumes_after_product_catalog_restart(monkeypatc
 def test_product_syslog_releases_writer_and_guard_after_partial_thread_start(monkeypatch, tmp_path, enrolled):
     from threading import Thread
 
-    owned, leaf, _, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    owned, leaf, _, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled, writable_receipt=True)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
     for module in (raw, history, segment):
         monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
@@ -275,7 +290,9 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
     datagrams=(fixtures[1],fixtures[3])
     streams=(fixtures[2],b"<34>Dec 22 12:00:00 host TCP-1")
     expected_messages={_payload_fields(payload)["message"] for payload in (*datagrams,*streams)}
-    owned, leaf, control, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled, additive=additive)
+    owned, leaf, control, pin, protected = runtime_site_fixture(
+        monkeypatch, tmp_path, enrolled, additive=additive, writable_receipt=not additive,
+    )
     primary = owned.enrollment.root / "8"
     primary_before = {path.name:path.read_bytes() for path in primary.glob("*.sqlite3")} if additive else {}
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
@@ -289,7 +306,6 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
         v2_integer_persistent_collector_lease as collector,
         v2_integer_syslog_desktop as desktop,
     )
-    physical_only = collector.ApprovedV2CollectorReservation(owned.enrollment, owned.pins.reservation.guard_file_id)
     project = desktop.publish_closed_syslog_history
     def project_under_guard(approval):
         # The rolling Raw writer has released its own lease by this point.
@@ -301,6 +317,8 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
         return project(approval)
     monkeypatch.setattr(desktop, "publish_closed_syslog_history", project_under_guard)
     first = SyslogListenerConfig("127.0.0.1", _port(), True, True)
+    if additive:
+        _seed_additive_syslog_config(owned, first)
     token = "a"*32
     headers = {"x-netconsole-session": token}
     scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
@@ -320,16 +338,22 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
         payload = {**first.as_settings(),"expected_revision":original["revision"]}
         assert client.put(url+"/config",params=scope,json=payload).status_code == 401
         assert client.put(url+"/config",params={**scope,"site_id":"10"},headers=headers,json=payload).status_code == 409
-        saved = client.put(url+"/config",params=scope,headers=headers,json=payload)
-        assert saved.status_code==200, saved.text
-        assert saved.json()["saved_listener"]["port"]==first.port
-        assert client.put(url+"/config",params=scope,headers=headers,json=payload).status_code==409
+        if additive:
+            assert original["port"] == first.port
+        else:
+            saved = client.put(url+"/config",params=scope,headers=headers,json=payload)
+            assert saved.status_code==200, saved.text
+            assert saved.json()["saved_listener"]["port"]==first.port
+            assert client.put(url+"/config",params=scope,headers=headers,json=payload).status_code==409
         for idx in range(2):
-            config = SyslogListenerConfig("127.0.0.1", _port(), True, True)
+            config = first if additive else SyslogListenerConfig("127.0.0.1", _port(), True, True)
             status=client.get(url+"/status",params=scope,headers=headers).json()
-            payload={**config.as_settings(),"expected_revision":status["saved_listener"]["revision"]}
-            saved=client.put(url+"/config",params=scope,headers=headers,json=payload)
-            assert saved.status_code==200,saved.text
+            revision = status["saved_listener"]["revision"]
+            if not additive:
+                saved=client.put(url+"/config",params=scope,headers=headers,json={**config.as_settings(),"expected_revision":revision})
+                assert saved.status_code==200,saved.text
+                revision = saved.json()["saved_listener"]["revision"]
+            physical_only = collector.ApprovedV2CollectorReservation(owned.enrollment, owned.pins.reservation.guard_file_id)
             assert client.post(url+"/reopen",params=scope,headers=headers,json={"port":514}).status_code==400
             assert client.post(url+"/reopen",params={**scope,"port":"514"},headers=headers).status_code==400
             previous_runs = set((leaf / "raw" / "syslog").glob("run-*"))
@@ -342,7 +366,7 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
             assert state["storage"] == {"sealed_segments": 0, "sealed_records": 0,
                 "message_payload_bytes": 0, "raw_file_bytes": 0, "receipt_file_bytes": 0,
                 "close_marker_bytes": 0, "closed": False}
-            assert client.put(url+"/config",params=scope,headers=headers,json={**payload,"expected_revision":saved.json()["saved_listener"]["revision"]}).status_code==409
+            assert client.put(url+"/config",params=scope,headers=headers,json={**config.as_settings(),"expected_revision":revision}).status_code==409
             with socket.create_connection(address,timeout=2) as tcp, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
                 udp.sendto(datagrams[idx],address)
                 data=streams[idx]
@@ -656,7 +680,9 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
     from test_v2_persistent_collector_lease import _RAW_TIME
     from netconsole.backend import electron_integer_quick_ping as qp_desktop
 
-    owned, leaf, control, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled, additive=additive)
+    owned, leaf, control, pin, protected = runtime_site_fixture(
+        monkeypatch, tmp_path, enrolled, additive=additive, writable_receipt=not additive,
+    )
     primary = owned.enrollment.root / "8"
     primary_before = {path.name:path.read_bytes() for path in primary.glob("*.sqlite3")} if additive else {}
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
@@ -718,9 +744,8 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
     chosen = {"device_id":"11", "address_id":"22"}
     url = "/api/v2/integer/"
     config = SyslogListenerConfig("127.0.0.1", _port(), True, True)
-    physical_only = collector.ApprovedV2CollectorReservation(
-        owned.enrollment, owned.pins.reservation.guard_file_id,
-    )
+    if additive:
+        _seed_additive_syslog_config(owned, config)
 
     with catalog.open_v2_persistent_catalog(
         owned.enrollment, session_token=token, launch_id=owned.launch_id,
@@ -728,11 +753,17 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
     ) as app, TestClient(app) as client:
         assert client.post(url+"runtime/local-source",params=scope,headers=headers,json=chosen).status_code == 200
         original = client.get(url+"syslog/config",params=scope,headers=headers).json()["saved_listener"]
-        settings = {**config.as_settings(), "expected_revision":original["revision"]}
-        saved = client.put(url+"syslog/config",params=scope,headers=headers,json=settings)
-        assert saved.status_code == 200
+        revision = original["revision"]
+        if not additive:
+            settings = {**config.as_settings(), "expected_revision":revision}
+            saved = client.put(url+"syslog/config",params=scope,headers=headers,json=settings)
+            assert saved.status_code == 200, saved.text
+            revision = saved.json()["saved_listener"]["revision"]
+        physical_only = collector.ApprovedV2CollectorReservation(
+            owned.enrollment, owned.pins.reservation.guard_file_id,
+        )
         selection = {"quick_ping_targets":[chosen,{"device_id":"33","address_id":"23"}],
-                     "heartbeat_target":chosen,"syslog":True,"syslog_revision":saved.json()["saved_listener"]["revision"]}
+                     "heartbeat_target":chosen,"syslog":True,"syslog_revision":revision}
         endpoint = url+"unattended/start"
         assert client.post(endpoint,params=scope,json=selection).status_code == 401
         assert client.post(endpoint,params=scope,headers=headers,json=selection|{"quick_ping_targets":[chosen,chosen]}).status_code == 400
@@ -941,7 +972,7 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
     from test_v2_persistent_heartbeat import _STAMP
     from test_v2_persistent_collector_lease import _RAW_TIME
 
-    owned, leaf, control, pin, protected = runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    owned, leaf, control, pin, protected = runtime_site_fixture(monkeypatch,tmp_path,enrolled,writable_receipt=True)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
     for module in (raw,history,segment,qp_facts,qp_raw,qp_runner,qp_provision):
         monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
@@ -1051,7 +1082,6 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
         udp_occupied.bind(("127.0.0.1",config.port))
         request.addfinalizer(udp_occupied.close)
     expected_syslog="PARTIAL" if partial_resume else "RUNNING"
-    external = collector.ApprovedV2CollectorReservation(owned.enrollment,owned.pins.reservation.guard_file_id)
     completed=[]
     heartbeat_ids=[]
     expected_exit = pytest.raises(RuntimeError,match="^Syslog owner drain remains unconfirmed$") if syslog_bind_failure or durability_failure else nullcontext()
@@ -1061,6 +1091,7 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
         original=client.get(url+"syslog/config",params=scope,headers=headers).json()["saved_listener"]
         saved=client.put(url+"syslog/config",params=scope,headers=headers,json={**config.as_settings(),"expected_revision":original["revision"]})
         assert saved.status_code==200
+        external = collector.ApprovedV2CollectorReservation(owned.enrollment, owned.pins.reservation.guard_file_id)
         hb_targets=[{"device_id":"11","address_id":"21"},chosen,{"device_id":"33","address_id":"23"}]
         selection={"quick_ping_targets":[chosen,{"device_id":"33","address_id":"23"}],
                    **({"heartbeat_targets":hb_targets} if multi_hb else {"heartbeat_target":chosen}),
@@ -1479,7 +1510,7 @@ def test_runtime_syslog_failed_group_restart_keeps_uncertain_raw_and_reserves_ne
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
     from netconsole.services.ground_unattended import integer_syslog_ingress
 
-    owned, leaf, control, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    owned, leaf, control, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled, writable_receipt=True)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
     monkeypatch.setattr(integer_syslog_ingress, "_GROUP_WAIT_SECONDS", .075)
     for module in (raw,history,segment):
@@ -1568,7 +1599,7 @@ def test_enrolled_restart_finalizes_only_verified_committed_syslog_facts(monkeyp
     from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
     from netconsole.repositories import v2_persistent_syslog_facts as facts_repo
 
-    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled,writable_receipt=True)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
     for module in (raw,history,segment):
         monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
@@ -1712,7 +1743,7 @@ def test_runtime_syslog_retries_only_exact_final_group(monkeypatch, tmp_path, en
     from netconsole.backend import v2_product_runtime_syslog_history as replay
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
 
-    owned, leaf, control, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    owned, leaf, control, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled, writable_receipt=True)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
     monkeypatch.setattr(desktop, "NATIVE_SYSLOG_FACTS_GROUP", 2)
     for module in (raw, history, segment):
@@ -1904,7 +1935,7 @@ def test_runtime_syslog_retries_only_exact_final_group(monkeypatch, tmp_path, en
 
 
 def test_runtime_syslog_high_water_streams_all_reserved_native_names(monkeypatch,tmp_path,enrolled):
-    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled,writable_receipt=True)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
     for module in (raw,history,segment):
         monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
@@ -1960,7 +1991,7 @@ def test_runtime_syslog_bounded_preview_retains_every_fact_for_cold_paging(monke
                 return size+sum(visit(getattr(obj,f.name)) for f in fields(obj))
             return size
         return sum(map(visit,roots))
-    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled,writable_receipt=True)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
     for module in (raw,history,segment):
         monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
@@ -2056,7 +2087,7 @@ def test_runtime_syslog_bounded_preview_retains_every_fact_for_cold_paging(monke
 
 @pytest.mark.parametrize("missing", ["TCP", "UDP"])
 def test_runtime_syslog_retries_only_missing_protocol_on_live_admitted_run(monkeypatch,tmp_path,enrolled,missing):
-    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled,writable_receipt=True)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
     for module in (raw,history,segment):
         monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
@@ -2144,7 +2175,7 @@ def test_live_syslog_reconfigure_explicit_drain_commit_restart(monkeypatch,tmp_p
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
     from netconsole.backend import v2_product_runtime_syslog_history as replay
     from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
-    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled,writable_receipt=True)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
     for module in (raw,history,segment):
         monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
@@ -2260,6 +2291,14 @@ def test_live_syslog_reconfigure_explicit_drain_commit_restart(monkeypatch,tmp_p
             assert (new_dir/"run.closed").is_file()
         assert (old_dir/"run.closed").is_file()
         assert len(list(parent.glob("run-*")))==(2 if case in {"success","partial"} else 1)
+        if case == "success":
+            # Another approved change puts both runs behind the current
+            # generation, with the earlier run crossing two protected edges.
+            updated = client.put(url+"/config", params=scope, headers=headers, json={
+                **new.as_settings(), "udp_enabled": False,
+                "expected_revision": status()["saved_listener"]["revision"],
+            })
+            assert updated.status_code == 200, updated.text
     # Reopen a different launch and prove all original Facts still belong to
     # the original registered device/address, with independent run identities.
     reopened=ProductRuntimeAdmission(owned._selection,owned._receipt,"b"*32)
@@ -2269,7 +2308,8 @@ def test_live_syslog_reconfigure_explicit_drain_commit_restart(monkeypatch,tmp_p
            "received_before_ns":str(high+1),"limit":32}
     with catalog.open_v2_persistent_catalog(reopened.enrollment,session_token=token,launch_id=reopened.launch_id,
             runtime_admission=reopened,live_static_enrollment=reopened.live_static_enrollment) as app,TestClient(app) as client:
-        page=client.get("/api/v2/integer/history-index/syslog-facts",params=query,headers=headers)
+        endpoint = "/api/v2/integer/history-index/syslog-facts"
+        page=client.get(endpoint,params=query,headers=headers)
         assert page.status_code==200,page.text
         rows=page.json()["items"]
         expected={"old TCP","old UDP"}|({"new TCP","new UDP"} if case in {"success","partial"} else set())
@@ -2278,6 +2318,49 @@ def test_live_syslog_reconfigure_explicit_drain_commit_restart(monkeypatch,tmp_p
         assert len({row["run_id"] for row in rows})==(2 if case in {"success","partial"} else 1)
         assert len({row["session_id"] for row in rows})==(2 if case in {"success","partial"} else 1)
         assert all(str(row["device_id"])=="11" and str(row["address_id"])=="22" for row in rows)
+        if case == "success":
+            from test_v2_persistent_syslog_raw_run import synthetic_syslog_task_rows
+
+            old_run = next(row["run_id"] for row in rows if row["message"] == "old TCP")
+            (task_id, locator), = [(task_id, locator) for task_id, locator in synthetic_syslog_task_rows(leaf)
+                                  if locator.split("/")[1] == old_dir.name]
+            with reopened.hold_site() as (site, _, __):
+                task = replay.read_collection_history_task(site, task_id)
+            raw_endpoint = f"/api/v2/integer/tasks/history/{task_id}/raw"
+            raw_query = {"site_id": query["site_id"], "requested_launch_id": query["requested_launch_id"],
+                         "session_id": str(task.session_id), "receipt_sha256": task.raw_receipt_sha256}
+            original = client.get(raw_endpoint, params=raw_query, headers=headers)
+            assert original.status_code == 200, original.text
+            assert original.content == (leaf / "raw" / locator).read_bytes()
+            allocation = control / f"syslog-runtime-site-{owned.enrollment.site_id}-run-{old_run}-allocated.proof"
+            allocated = json.loads(allocation.read_bytes())
+            assert allocated["schema"] == 2
+            edge = control / f"primary-static-successor-{allocated['ready_marker_sha256']}.json"
+            edge_bytes = edge.read_bytes()
+            # Retain the v1 allocation fields to exercise existing history.
+            previous = {key: value for key, value in allocated.items()
+                        if key not in {"ready_marker_sha256", "static_snapshot_sha256"}}
+            allocation.write_bytes(segment._canonical(dict(previous, schema=1)))
+            legacy = client.get(endpoint, params=query, headers=headers)
+            assert legacy.status_code == 200, legacy.text
+            assert legacy.json()["items"] == rows
+            allocation.write_bytes(segment._canonical(dict(allocated, static_snapshot_sha256="0"*64)))
+            assert client.get(endpoint, params=query, headers=headers).status_code == 403
+            assert client.get(raw_endpoint, params=raw_query, headers=headers).status_code == 409
+            allocation.write_bytes(segment._canonical(allocated))
+            absent = edge.with_suffix(".absent")
+            edge.rename(absent)
+            try:
+                assert client.get(endpoint, params=query, headers=headers).status_code == 403
+            finally:
+                absent.rename(edge)
+            broken = json.loads(edge_bytes)
+            broken["next_static_sha256"] = "f"*64
+            edge.write_bytes(segment._canonical(broken))
+            try:
+                assert client.get(endpoint, params=query, headers=headers).status_code == 403
+            finally:
+                edge.write_bytes(edge_bytes)
 
 
 @pytest.mark.parametrize("newer_missing,damaged,checkpoint_fault",[(1,False,None),(1,True,None),(4,False,None),(4,True,"torn"),(4,False,"generation"),(4,False,"write")])
@@ -2286,7 +2369,12 @@ def test_native_syslog_recovery_does_not_starve_older_verified_run(monkeypatch,t
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
     from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
     from netconsole.repositories import v2_persistent_syslog_facts as facts_repo
-    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    from netconsole.storage.v2_catalog_operator_receipt import read_approved_catalog_receipt
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from contextlib import contextmanager
+    from threading import Event
+
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled,writable_receipt=True)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
     for module in (raw,history,segment):
         monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
@@ -2298,6 +2386,25 @@ def test_native_syslog_recovery_does_not_starve_older_verified_run(monkeypatch,t
         pair._publish_approved_empty_pair(*a,**kw,write_and_flush=lambda path,data:path.write_bytes(data)))
     token="a"*32;headers={"x-netconsole-session":token};url="/api/v2/integer/syslog"
     runs=[]
+    def admit(launch_id):
+        selection = owned._selection
+        receipt = read_approved_catalog_receipt(selection.location, expected_site_id=selection.site_id,
+                                                expected_site_schema=owned.static_receipt.site_schema)
+        current = ProductRuntimeAdmission(selection, receipt, launch_id)
+
+        # The generic synthetic Catalog scope is bound to the original owner.
+        # This test reopens with a freshly read receipt after each publication.
+        @contextmanager
+        def live(candidate, *, hold_files=True):
+            assert candidate == current.live_static_enrollment and not hold_files
+            closed = Event()
+            try:
+                yield _ReadOnlySite(leaf, candidate.catalog.site_id, closed, ("static",))
+            finally:
+                closed.set()
+
+        monkeypatch.setattr(catalog, "open_pinned_live_static_catalog_scope", live)
+        return current
     def fail(*_a,**_kw): raise OSError("fixture interrupted close")
     # Build actual V2 closed runs with one original committed Fact and newer
     # runs that retain Raw but have no Facts. Earlier recovery unavailable.
@@ -2305,7 +2412,7 @@ def test_native_syslog_recovery_does_not_starve_older_verified_run(monkeypatch,t
         unavailable.setattr(replay,"recover_latest_closed_syslog_finalization",
                             lambda *a,**kw:{"state":"UNCONFIRMED","promoted_segments":0})
         for index in range(newer_missing+1):
-            runtime=ProductRuntimeAdmission(owned._selection,owned._receipt,format(index+1,"x")*32) if index else owned
+            runtime=admit(format(index+1,"x")*32)
             scope={"site_id":str(runtime.enrollment.site_id),"launch_id":runtime.launch_id}
             config=SyslogListenerConfig("127.0.0.1",_port(),True,True)
             parent=leaf/"raw"/"syslog"
@@ -2342,7 +2449,7 @@ def test_native_syslog_recovery_does_not_starve_older_verified_run(monkeypatch,t
     old_rows,old_tasks=runtime_syslog_finalization_rows(leaf)
     assert len(old_rows)==1 and len(old_tasks)==newer_missing+1 and all(row[0]=="RAW_ONLY" for row in old_tasks)
     def launch_new(launch_id):
-        current=ProductRuntimeAdmission(owned._selection,owned._receipt,launch_id)
+        current=admit(launch_id)
         scope={"site_id":str(current.enrollment.site_id),"launch_id":current.launch_id}
         with catalog.open_v2_persistent_catalog(current.enrollment,session_token=token,launch_id=current.launch_id,
                 runtime_admission=current,live_static_enrollment=current.live_static_enrollment) as app,TestClient(app) as client:
@@ -2401,7 +2508,7 @@ def test_native_syslog_recovery_does_not_starve_older_verified_run(monkeypatch,t
     assert rows==old_rows
     assert after==[("OBSERVED",old_tasks[0][1]),*old_tasks[1:]]
     assert all(path.read_bytes()==data for path,data in original.items())
-    cold=ProductRuntimeAdmission(owned._selection,owned._receipt,"d"*32)
+    cold=admit("d"*32)
     low,high=runtime_syslog_test_receive_bounds(leaf)
     query={"site_id":str(cold.enrollment.site_id),"requested_launch_id":cold.launch_id,"device_id":"11",
            "address_id":"22","received_from_ns":str(low),"received_before_ns":str(high+1),"limit":32}
@@ -2421,7 +2528,7 @@ def test_native_syslog_complete_history_keeps_primary_backup_and_cross_run_curso
     def two_loopbacks(directory):
         seed(directory,first_primary="127.0.0.2")
     monkeypatch.setattr("test_v2_product_runtime_heartbeat.seed_runtime_heartbeat_catalog",two_loopbacks)
-    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled,writable_receipt=True)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
     for module in (raw,history,segment):
         monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
@@ -2484,7 +2591,7 @@ def test_native_syslog_live_protocol_traffic_remains_readable_while_raw_flush_bl
     from threading import Event
     from netconsole.backend import v2_product_runtime_syslog_history as replay
 
-    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled,writable_receipt=True)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
     for module in (raw,history,segment):
         monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
@@ -2613,7 +2720,7 @@ def test_native_syslog_rejects_incomplete_udp_input_without_disrupting_other_pro
     from netconsole.services.ground_unattended import integer_syslog_ingress as ingress_module
     from netconsole.services.ground_unattended import syslog_udp_transport as udp_transport
 
-    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled,writable_receipt=True)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
     for module in (raw,history,segment):
         monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
@@ -2702,7 +2809,7 @@ def test_native_syslog_runtime_udp_receive_fault_isolated_and_verified_prefix_ar
     from netconsole.backend import v2_product_runtime_syslog_history as replay
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
     from netconsole.services.ground_unattended import integer_syslog_ingress as ingress_module
-    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled,writable_receipt=True)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
     for module in (raw,history,segment):
         monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
@@ -2795,7 +2902,7 @@ def test_native_syslog_accept_fault_isolated_until_retired_tcp_handlers_drain(mo
     from contextlib import ExitStack
     from netconsole.backend import v2_product_runtime_syslog_history as replay
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
-    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled,writable_receipt=True)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
     for module in (raw,history,segment):
         monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
@@ -2920,7 +3027,7 @@ def test_selected_syslog_message_export_spans_days_without_widening_mixed_segmen
     def two_loopbacks(directory):
         seed(directory,first_primary="127.0.0.2")
     monkeypatch.setattr("test_v2_product_runtime_heartbeat.seed_runtime_heartbeat_catalog",two_loopbacks)
-    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled,writable_receipt=True)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
     for module in (raw,history,segment):
         monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
@@ -3041,7 +3148,7 @@ def test_enrolled_syslog_literal_protocol_filters_paginate_exact_cold_committed_
     def two_loopbacks(directory):
         seed(directory,first_primary="127.0.0.2")
     monkeypatch.setattr("test_v2_product_runtime_heartbeat.seed_runtime_heartbeat_catalog",two_loopbacks)
-    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled,writable_receipt=True)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
     for module in (raw,history,segment):monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
     for module in (raw,evidence):monkeypatch.setattr(module,"_write_marker_handle",lambda path,data:path.write_bytes(data))
@@ -3142,7 +3249,7 @@ def test_selected_unassociated_export_keeps_source_and_saved_state_independent(m
     from netconsole.backend import v2_product_runtime_syslog_history as replay, v2_wmesh_event_export as exporter
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
     from netconsole.storage import v2_catalog_operator_receipt as controls
-    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled,writable_receipt=True)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
     for module in (raw,history,segment):monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
     for module in (raw,evidence):monkeypatch.setattr(module,"_write_marker_handle",lambda path,data:path.write_bytes(data))
@@ -3157,10 +3264,11 @@ def test_selected_unassociated_export_keeps_source_and_saved_state_independent(m
         assert client.post("/api/v2/integer/runtime/local-source",params=scope,headers=headers,json={"device_id":"11","address_id":"22"}).status_code==200
         for expected in ("UNMAPPED","AMBIGUOUS"):
             if expected=="AMBIGUOUS":
-                # Only synthetic isolated fixture; same observed source now
-                # has two candidate device addresses, without changing local source.
+                # Publish the synthetic ambiguous addresses as a new approved
+                # generation without touching old Facts or the local source.
                 from test_v2_persistent_syslog_raw_run import set_synthetic_syslog_ambiguous_source
-                set_synthetic_syslog_ambiguous_source(leaf)
+                with owned.metadata_writer().open(runtime=owned) as writer:
+                    writer.mutate(lambda site: set_synthetic_syslog_ambiguous_source(site.directory))
             status=lambda:client.get(url+"/status",params=scope,headers=headers).json()
             config=SyslogListenerConfig("127.0.0.1",_port(),True,True)
             assert client.put(url+"/config",params=scope,headers=headers,json={**config.as_settings(),
@@ -3236,7 +3344,7 @@ def test_native_syslog_abandoned_confirmed_segment_preserves_actual_task_without
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
     from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
     from hashlib import sha256
-    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled,writable_receipt=True)
     interrupted_close = case in {"marker_only", "marker_wrong_launch"}
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
     for module in (raw,history,segment):monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
@@ -3382,7 +3490,7 @@ def test_native_syslog_abandoned_recovery_skips_damaged_newer_run(monkeypatch, t
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
     from test_v2_persistent_syslog_raw_run import synthetic_syslog_task_state
 
-    owned, leaf, control, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    owned, leaf, control, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled, writable_receipt=True)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
     for module in (raw, history, segment):
         monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
@@ -3521,7 +3629,7 @@ def test_ground_single_syslog_plan_stops_exact_run(monkeypatch, tmp_path, enroll
     )
     from netconsole.backend import electron_integer_quick_ping as qp_desktop
     from test_v2_persistent_collector_lease import _RAW_TIME
-    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled,writable_receipt=True)
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
     for module in (raw,history,segment,qp_facts,qp_raw,qp_runner,qp_provision):monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
     for module in (raw,evidence,qp_raw,qp_provision):monkeypatch.setattr(module,"_write_marker_handle",lambda path,data:path.write_bytes(data))

@@ -153,36 +153,52 @@ def verify_primary_anchor_successor(primary_selection, primary_receipt, additive
             != (primary_receipt.root, primary_receipt.root_volume_id, primary_receipt.root_file_id)
             or not _hex(additive_receipt.primary_ready_marker_sha256, 64)):
         raise PermissionError("additive receipt does not refer to this primary enrollment")
-    _read_receipt(primary_selection, primary_receipt)
     original = additive_receipt.primary_ready_marker_sha256
-    cursor = original
-    previous_static = None
-    seen = {cursor}
-    ids = set()
-    if cursor != primary_receipt.ready_marker_sha256:
-        with _protected_profile(primary_selection.location.directory) as control, ExitStack() as held:
-            if (control.volume_id, control.file_id) != (primary_selection.location.volume_id, primary_selection.location.file_id):
-                raise PermissionError("primary successor CONTROL identity changed")
-            for _ in range(_MAX_CHAIN):
-                edge, identity = _read_edge(control, primary_selection, cursor, scope, read_hold=held)
-                if identity in ids or (previous_static is not None and edge["previous_static_sha256"] != previous_static):
-                    raise PermissionError("primary successor chain is discontinuous or aliased")
-                ids.add(identity)
-                cursor, previous_static = edge["next_marker_sha256"], edge["next_static_sha256"]
-                if cursor in seen:
-                    raise PermissionError("primary successor chain contains a cycle")
-                seen.add(cursor)
-                if cursor == primary_receipt.ready_marker_sha256:
-                    if previous_static != primary_receipt.static_snapshot_sha256:
-                        raise PermissionError("primary successor final snapshot differs from receipt")
-                    break
-            else:
-                raise PermissionError("primary successor chain exceeds bounded history")
-            _read_receipt(primary_selection, primary_receipt)
+    _verify_primary_static_chain(primary_selection, primary_receipt, original, None, scope)
     return VerifiedPrimaryAnchor(
         primary_receipt.site_id, primary_receipt.root_volume_id, primary_receipt.root_file_id,
         original, primary_receipt.ready_marker_sha256, primary_receipt.static_snapshot_sha256,
     )
+
+
+def verify_primary_static_ancestor(selection, receipt, marker_sha256, static_sha256):
+    """Confirm a previously retained primary generation against the current receipt.
+
+    Older protected proofs retain the READY digest alone. The first protected
+    edge supplies the matching Static digest for those proofs.
+    """
+    scope = _scope(selection, receipt)
+    if not _hex(marker_sha256, 64) or (static_sha256 is not None and not _hex(static_sha256, 64)):
+        raise PermissionError("primary ancestor generation differs from retained proof")
+    _verify_primary_static_chain(selection, receipt, marker_sha256, static_sha256, scope)
+
+
+def _verify_primary_static_chain(primary_selection, primary_receipt, cursor, previous_static, scope):
+    _read_receipt(primary_selection, primary_receipt)
+    if cursor == primary_receipt.ready_marker_sha256:
+        if previous_static is not None and previous_static != primary_receipt.static_snapshot_sha256:
+            raise PermissionError("primary ancestor snapshot differs from receipt")
+        return
+    seen = {cursor}
+    ids = set()
+    with _protected_profile(primary_selection.location.directory) as control, ExitStack() as held:
+        if (control.volume_id, control.file_id) != (primary_selection.location.volume_id, primary_selection.location.file_id):
+            raise PermissionError("primary successor CONTROL identity changed")
+        for _ in range(_MAX_CHAIN):
+            edge, identity = _read_edge(control, primary_selection, cursor, scope, read_hold=held)
+            if identity in ids or (previous_static is not None and edge["previous_static_sha256"] != previous_static):
+                raise PermissionError("primary successor chain is discontinuous or aliased")
+            ids.add(identity)
+            cursor, previous_static = edge["next_marker_sha256"], edge["next_static_sha256"]
+            if cursor in seen:
+                raise PermissionError("primary successor chain contains a cycle")
+            seen.add(cursor)
+            if cursor == primary_receipt.ready_marker_sha256:
+                if previous_static != primary_receipt.static_snapshot_sha256:
+                    raise PermissionError("primary successor final snapshot differs from receipt")
+                _read_receipt(primary_selection, primary_receipt)
+                return
+        raise PermissionError("primary successor chain exceeds bounded history")
 
 
 def primary_dependent_ids(root, primary_site_id):
