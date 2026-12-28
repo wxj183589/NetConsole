@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { getNativeVehicleHistory, type NativeVehicleHistoryCursor, type NativeVehicleHistoryKind } from '../../api/v2NativeVehicleHistory'
 import { getV2CollectionHistoryRawEvidence, getV2QuickPingHistoryRawEvidence } from '../../api/v2CollectionHistory'
-import { getNativeMrArchiveRawEvidence } from '../../api/v2NativeMrHistory'
+import { getNativeMrArchiveRawEvidence, nativeMrArchiveRawDownloadRequest, type NativeMrArchiveRawTarget } from '../../api/v2NativeMrHistory'
+import { downloadBackendResource } from '../../platform/runtime'
 import { decodeV2HistoryRawText } from '../../api/v2HistoryRawText'
 import { getRailBaseData, type RailBaseData } from '../../api/v2RailBaseData'
 import HistoryV2TimeNavigator from '../../components/charts/HistoryV2TimeNavigator.vue'
@@ -25,6 +26,10 @@ const rawOpen = ref(false)
 const rawLoading = ref(false)
 const rawText = ref('')
 const rawError = ref('')
+const verifiedMrRaw = shallowRef<NativeMrArchiveRawTarget>()
+const rawSaving = ref(false)
+const rawSaveNotice = ref('')
+const rawSaveError = ref('')
 let catalogRequest: AbortController | null = null
 let pageRequest: AbortController | null = null
 let rawRequest: AbortController | null = null
@@ -102,6 +107,7 @@ async function loadPage(after?: NativeVehicleHistoryCursor): Promise<void> {
 }
 
 function selectEvent(eventId: string): void {
+  if (selectedEventId.value !== eventId) closeRaw()
   selectedEventId.value = eventId
 }
 
@@ -116,6 +122,9 @@ function closeRaw(): void {
   rawLoading.value = false
   rawText.value = ''
   rawError.value = ''
+  verifiedMrRaw.value = undefined
+  rawSaveNotice.value = ''
+  rawSaveError.value = ''
 }
 
 function dismissRaw(done: () => void): void {
@@ -137,29 +146,29 @@ function resetQuery(): void {
 
 async function readRaw(event: NativeVehicleHistoryTimelineEvent): Promise<void> {
   if (!events.value.includes(event)) return
-  rawRequest?.abort()
+  closeRaw()
   selectedEventId.value = event.event_id
   const controller = new AbortController()
   rawRequest = controller
   rawOpen.value = true
   rawLoading.value = true
-  rawText.value = ''
-  rawError.value = ''
   const reference = event.raw_reference
   const operation = reference.kind
   const scope = { siteId: props.siteId, launchId: props.launchId }
   try {
     const isMr = operation !== 'QUICK_PING' && operation !== 'HEARTBEAT'
     let payload: Uint8Array
+    let mrTarget: NativeMrArchiveRawTarget | undefined
     if (isMr) {
       const { device_id, address_id, role } = event.details ?? {}
       if (typeof device_id !== 'string' || typeof address_id !== 'string' || (role !== 'PRIMARY' && role !== 'BACKUP')) {
         throw new Error('车辆 MR Raw 证据缺少设备、地址或历史角色。')
       }
-      payload = await getNativeMrArchiveRawEvidence({
+      mrTarget = {
         ...scope, deviceId: device_id, addressId: address_id, role, operation,
         taskId: reference.task_id, sessionId: reference.collection_id, receiptSha256: reference.receipt_sha256,
-      }, controller.signal)
+      }
+      payload = await getNativeMrArchiveRawEvidence(mrTarget, controller.signal)
     } else if (operation === 'QUICK_PING') {
       payload = await getV2QuickPingHistoryRawEvidence(scope, reference, controller.signal)
     } else {
@@ -167,6 +176,7 @@ async function readRaw(event: NativeVehicleHistoryTimelineEvent): Promise<void> 
     }
     if (controller.signal.aborted) return
     rawText.value = isMr ? decodeV2HistoryRawText(payload) : new TextDecoder('utf-8', { fatal: true }).decode(payload)
+    verifiedMrRaw.value = mrTarget
   } catch (cause) {
     if (!controller.signal.aborted) rawError.value = cause instanceof Error ? cause.message : String(cause)
   } finally {
@@ -177,12 +187,31 @@ async function readRaw(event: NativeVehicleHistoryTimelineEvent): Promise<void> 
   }
 }
 
+async function saveMrRaw(): Promise<void> {
+  const target = verifiedMrRaw.value
+  if (!target || rawSaving.value) return
+  rawSaving.value = true
+  rawSaveNotice.value = ''
+  rawSaveError.value = ''
+  try {
+    const result = await downloadBackendResource(nativeMrArchiveRawDownloadRequest(target))
+    if (verifiedMrRaw.value !== target) return
+    if (result.status === 'saved') rawSaveNotice.value = '已保存原始证据。'
+    else if (result.status === 'started') rawSaveNotice.value = '浏览器已开始下载。'
+    else if (result.status === 'failed') rawSaveError.value = result.error || '原始证据保存失败，可重试。'
+  } catch (cause) {
+    if (verifiedMrRaw.value === target) rawSaveError.value = cause instanceof Error ? cause.message : '原始证据保存失败，可重试。'
+  } finally {
+    rawSaving.value = false
+  }
+}
+
 watch([assignmentId, kind, range], resetQuery, { flush: 'sync' })
 watch(() => [props.siteId, props.launchId], () => { void loadCatalog() }, { immediate: true })
 onBeforeUnmount(() => {
   catalogRequest?.abort()
   pageRequest?.abort()
-  rawRequest?.abort()
+  closeRaw()
 })
 </script>
 
@@ -225,6 +254,11 @@ onBeforeUnmount(() => {
       <p v-if="rawLoading" role="status">正在读取并核验 Raw…</p>
       <el-alert v-else-if="rawError" :title="rawError" type="error" :closable="false" />
       <pre v-else class="raw-payload">{{ rawText }}</pre>
+      <template v-if="verifiedMrRaw" #footer>
+        <p v-if="rawSaveNotice" role="status">{{ rawSaveNotice }}</p>
+        <el-alert v-if="rawSaveError" :title="rawSaveError" type="error" :closable="false" />
+        <el-button data-testid="native-vehicle-history-save-raw" :loading="rawSaving" @click="saveMrRaw">另存原始证据</el-button>
+      </template>
     </el-dialog>
   </section>
 </template>

@@ -15,6 +15,7 @@ import {
   isOpenableArtifactFileName,
   validateArtifactFileName,
   validateBackendDownloadRequest,
+  v2MrAcRawDownloadPath,
 } from '../shared/validation'
 import type { BackendRuntimeInfo } from './backend-manager'
 import type { DesktopLogger } from './logger'
@@ -593,7 +594,7 @@ function downloadRouteCategory(apiPath: string): string {
   if (/^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)) return 'v2_collection_raw'
   if (apiPath === '/api/v2/integer/heartbeat/history') return 'v2_heartbeat_history_raw'
   if (apiPath === '/api/v2/integer/syslog/history/raw') return 'v2_syslog_history_raw'
-  if (/^\/api\/v2\/integer\/history-index\/(?:mr|ac)-mesh\/[1-9][0-9]{0,18}\/result\/raw$/.test(apiPath)) return 'v2_mesh_result_raw'
+  if (v2MrAcRawDownloadPath.test(apiPath)) return 'v2_mesh_result_raw'
   if (apiPath === '/api/v2/integer/catalog/trackside-ap/export') return 'v2_trackside_ap'
   if (apiPath === '/api/v2/integer/catalog/switch-port-inventory/optical-history/export') return 'v2_switch_optical_history_export'
   if (apiPath === '/api/v2/integer/catalog/fit-ap-inventory/export' || apiPath === '/api/v2/integer/catalog/ac-fit-ap-resources/export') return 'v2_fit_ap_inventory'
