@@ -52,11 +52,12 @@ class ResidentPlanIntent:
 
 
 def _recoverable_prior(action: str, plan: dict) -> bool:
-    # A Heartbeat-only claim cannot submit scheduler work before ACTIVE is durable.
-    # Mixed plans can acquire other native owners before that transition.
+    # The activation gate runs before any Quick Ping or Heartbeat Task, probe,
+    # or Raw write. Syslog and MR/MESH can start native owners before ACTIVE.
     return action == "ACTIVE" or (
-        action == "RECOVERY_CLAIM" and bool(plan["heartbeat"])
-        and not (plan["quick_ping"] or plan["mr_mesh_link"] or plan["syslog_enabled"])
+        action == "RECOVERY_CLAIM" and plan["period_seconds"] is not None
+        and bool(plan["quick_ping"] or plan["heartbeat"])
+        and not (plan["mr_mesh_link"] or plan["syslog_enabled"])
     )
 
 

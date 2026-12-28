@@ -41,7 +41,7 @@ def _event(action, sequence, previous_sha256, *, launch_id=_LAUNCH_ID, plan=_PLA
         "generation_id": _GENERATION_ID,
         "plan": plan,
         "plan_digest": plan_digest(plan),
-        "syslog_revision": None,
+        "syslog_revision": "8" * 64 if plan["syslog_enabled"] else None,
         "sequence": sequence,
         "previous_sha256": previous_sha256,
         "action": action,
@@ -80,8 +80,6 @@ def test_resident_plan_transition_requires_drain_gated_revocation():
     with pytest.raises(PermissionError, match="revocation"):
         _verify_transitions([pending, active, _event("REVOKED", 3, "2" * 64)])
     with pytest.raises(PermissionError, match="recovery claim"):
-        _verify_transitions([pending, active, claim, _event("RECOVERY_CLAIM", 4, "3" * 64, launch_id="f" * 32)])
-    with pytest.raises(PermissionError, match="recovery claim"):
         _verify_transitions([pending, _event("RECOVERY_CLAIM", 2, "1" * 64, launch_id="f" * 32)])
     with pytest.raises(PermissionError, match="revocation"):
         _verify_transitions([pending, active, _event("REVOKED", 3, "2" * 64)])
@@ -89,23 +87,36 @@ def test_resident_plan_transition_requires_drain_gated_revocation():
         _verify_transitions([pending, active, claim, resumed, stop, _event("START_PENDING", 6, "5" * 64)])
 
 
-def test_only_exact_heartbeat_only_recovery_claim_can_be_reclaimed():
-    heartbeat_plan = _PLAN | {
-        "quick_ping": [],
-        "heartbeat": [{"device_id": 30, "address_id": 31}, {"device_id": 40, "address_id": 41}],
+@pytest.mark.parametrize("selection", ["heartbeat", "quick_ping", "mixed"])
+def test_only_exact_probe_recovery_claim_can_be_reclaimed(selection):
+    plan = _PLAN | {
+        "quick_ping": [] if selection == "heartbeat" else _PLAN["quick_ping"],
+        "heartbeat": [] if selection == "quick_ping" else [{"device_id": 30, "address_id": 31}],
     }
-    pending = _event("START_PENDING", 1, "0" * 64, plan=heartbeat_plan)
-    active = _event("ACTIVE", 2, "1" * 64, plan=heartbeat_plan)
-    first_claim = _event("RECOVERY_CLAIM", 3, "2" * 64, launch_id="e" * 32, plan=heartbeat_plan)
-    second_claim = _event("RECOVERY_CLAIM", 4, "3" * 64, launch_id="f" * 32, plan=heartbeat_plan)
-    resumed = _event("ACTIVE", 5, "4" * 64, launch_id="f" * 32, plan=heartbeat_plan)
+    pending = _event("START_PENDING", 1, "0" * 64, plan=plan)
+    active = _event("ACTIVE", 2, "1" * 64, plan=plan)
+    first_claim = _event("RECOVERY_CLAIM", 3, "2" * 64, launch_id="e" * 32, plan=plan)
+    second_claim = _event("RECOVERY_CLAIM", 4, "3" * 64, launch_id="f" * 32, plan=plan)
+    resumed = _event("ACTIVE", 5, "4" * 64, launch_id="f" * 32, plan=plan)
     _verify_transitions([pending, active, first_claim, second_claim, resumed])
     for mutation in ({"launch_id": first_claim["launch_id"]}, {"source_id": _SOURCE_ID + 1},
-                     {"generation_id": _GENERATION_ID + 1}, {"plan": _PLAN}):
+                     {"generation_id": _GENERATION_ID + 1}, {"plan": plan | {"period_seconds": 120}}):
         with pytest.raises(PermissionError, match="recoverable prior owner"):
             _verify_transitions([pending, active, first_claim, second_claim | mutation])
     with pytest.raises(PermissionError, match="exact pending admission"):
         _verify_transitions([pending, active, first_claim, second_claim, resumed | {"launch_id": first_claim["launch_id"]}])
+
+
+@pytest.mark.parametrize("source", ["syslog", "mr_mesh_link"])
+def test_recovery_claim_cannot_be_reclaimed_when_an_owner_may_have_started(source):
+    plan = _PLAN | ({"syslog_enabled": True} if source == "syslog"
+                    else {"mr_mesh_link": [{"device_id": 30, "address_id": 31}]})
+    pending = _event("START_PENDING", 1, "0" * 64, plan=plan)
+    active = _event("ACTIVE", 2, "1" * 64, plan=plan)
+    claim = _event("RECOVERY_CLAIM", 3, "2" * 64, launch_id="e" * 32, plan=plan)
+    retry = _event("RECOVERY_CLAIM", 4, "3" * 64, launch_id="f" * 32, plan=plan)
+    with pytest.raises(PermissionError, match="recoverable prior owner"):
+        _verify_transitions([pending, active, claim, retry])
 
 
 def test_resident_plan_history_survives_runtime_admission_reopen(monkeypatch, tmp_path, enrolled):
@@ -258,7 +269,7 @@ def _hold_running_channel_busy_round(monkeypatch, runtime, owner, pin, client, s
 
 
 @pytest.mark.parametrize("recovery_case", [
-    "active", "heartbeat-claim-race", "mixed-interrupted", "active-revoke-failure", "active-revoke-uncertain",
+    "active", "heartbeat-claim-race", "quick-ping-claim-race", "mixed-interrupted", "active-revoke-failure", "active-revoke-uncertain",
     "active-channel-busy-revoke",
 ])
 def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeypatch, tmp_path, enrolled, caplog, recovery_case):
@@ -366,12 +377,14 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
     headers = {"x-netconsole-session": "a" * 32}
     base_scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
     chosen = {"device_id": "11", "address_id": "22"}
-    heartbeat_targets = [{"device_id": "33", "address_id": "23"}, {"device_id": "44", "address_id": "24"}]
+    selects_quick_ping = recovery_case != "heartbeat-claim-race"
+    heartbeat_targets = [] if recovery_case == "quick-ping-claim-race" else [
+        {"device_id": "33", "address_id": "23"}, {"device_id": "44", "address_id": "24"},
+    ]
     base = "/api/v2/integer/"
     plan_route = base + "unattended/plan"
-    mixed = recovery_case != "heartbeat-claim-race"
     start_payload = {
-        "quick_ping_targets": [chosen] if mixed else [],
+        "quick_ping_targets": [chosen] if selects_quick_ping else [],
         "heartbeat_targets": heartbeat_targets,
         "syslog": False,
         "syslog_revision": None,
@@ -381,8 +394,8 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
         "site_id": owned.enrollment.site_id,
         "syslog_enabled": False,
         "period_seconds": 3600,
-        "quick_ping": [{"device_id": 11, "address_id": 22}] if mixed else [],
-        "heartbeat": [{"device_id": 33, "address_id": 23}, {"device_id": 44, "address_id": 24}],
+        "quick_ping": [{"device_id": 11, "address_id": 22}] if selects_quick_ping else [],
+        "heartbeat": [{key: int(value) for key, value in target.items()} for target in heartbeat_targets],
         "mr_mesh_link": [],
     }
     start_count = 0
@@ -407,7 +420,7 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
         first_intent = owned.read_resident_plan_intent()
         assert first_intent.action == "ACTIVE" and first_intent.plan == plan
         start_count = len(actual_runs)
-        assert start_count == (3 if mixed else 2)
+        assert start_count == len(heartbeat_targets) + int(selects_quick_ping)
         _wait(lambda: first_app.state.probe_owned_shutdown() == "closed")
 
     # Close native owners as a process restart would, leaving durable ACTIVE
@@ -420,7 +433,7 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
     preview_target = refused.preview_target
 
     def reject_target(device_id, address_id):
-        if (device_id, address_id) == (44, 24):
+        if (device_id, address_id) == ((44, 24) if heartbeat_targets else (11, 22)):
             raise PermissionError("synthetic preflight rejection")
         return preview_target(device_id, address_id)
 
@@ -462,23 +475,38 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
             assert response.status_code == 200, response.text
             return response.json()["cycle"]
 
+        def probe_evidence():
+            with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db:
+                task_count, = db.execute("SELECT count(*) FROM tasks").fetchone()
+            return task_count, frozenset(path for path in (leaf / "raw").rglob("*") if path.is_file())
+
+        original_evidence = probe_evidence()
+        claim_actions = ["RECOVERY_CLAIM"]
         if recovery_case == "mixed-interrupted":
             interrupted = ProductRuntimeAdmission(owned._selection, owned.static_receipt, "e" * 32)
-            claim = interrupted.append_resident_plan_event(
-                "RECOVERY_CLAIM", plan=plan, syslog_revision=None, source_id=first_intent.source_id,
-                generation_id=first_intent.generation_id, prior=first_intent,
-            )
-            blocked_client = open_client(reopened)
-            assert read_cycle(blocked_client, recovered_scope)["rounds_started"] == 0
-            assert reopened.read_resident_plan_intent() == claim
-            assert len(actual_runs) == start_count
-            assert blocked_client.post(base + "unattended/start", params=recovered_scope, headers=headers, json=start_payload).status_code == 409
-            _wait(lambda: blocked_client.post(base + "unattended/stop", params=recovered_scope, headers=headers).status_code == 200)
-            assert reopened.read_resident_plan_intent() is None
-            return
+            interrupted_scope = base_scope | {"launch_id": interrupted.launch_id}
+            append_interrupted = interrupted.append_resident_plan_event
 
-        claim_actions = ["RECOVERY_CLAIM"]
-        if recovery_case == "heartbeat-claim-race":
+            def fail_activation(action, **kwargs):
+                if action == "ACTIVE":
+                    raise OSError("synthetic interruption before ACTIVE publication")
+                return append_interrupted(action, **kwargs)
+
+            monkeypatch.setattr(interrupted, "append_resident_plan_event", fail_activation)
+            unconfirmed_client = open_client(interrupted)
+            _wait(lambda: read_cycle(unconfirmed_client, interrupted_scope)["state"] == "FAILED")
+            assert read_cycle(unconfirmed_client, interrupted_scope)["fault"] == "RESIDENT_ADMISSION_UNCONFIRMED"
+            claim = interrupted.read_resident_plan_intent()
+            assert claim.action == "RECOVERY_CLAIM" and claim.launch_id == interrupted.launch_id
+            assert claim.plan == first_intent.plan
+            assert len(actual_runs) == start_count
+            assert probe_evidence() == original_evidence
+            _wait(lambda: unconfirmed_client.app.state.probe_owned_shutdown() == "closed")
+            recovered_client = open_client(reopened)
+            recovered_cycle = read_cycle(recovered_client, recovered_scope)
+            assert recovered_cycle["state"] != "IDLE", recovered_cycle
+            claim_actions.append("RECOVERY_CLAIM")
+        elif recovery_case in {"heartbeat-claim-race", "quick-ping-claim-race"}:
             interrupted = ProductRuntimeAdmission(owned._selection, owned.static_receipt, "d" * 32)
             interrupted.append_resident_plan_event(
                 "RECOVERY_CLAIM", plan=plan, syslog_revision=None, source_id=first_intent.source_id,
@@ -494,6 +522,7 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
                     # Keep the first worker at the activation gate while the next launch takes over.
                     assert superseded.read_resident_plan_intent() == kwargs["prior"]
                     assert len(actual_runs) == start_count
+                    assert probe_evidence() == original_evidence
                     winner.append(open_client(reopened))
                     _wait(lambda: read_cycle(winner[0], recovered_scope)["rounds_completed"] == 1)
                 return original_append(action, **kwargs)
@@ -528,8 +557,8 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
         tasks = recovered_client.get(base + "unattended/tasks", params=recovered_scope, headers=headers)
         assert tasks.status_code == 200, tasks.text
         quick_tasks = tasks.json()["quick_ping_batch_tasks"]
-        assert len(quick_tasks) == int(mixed)
-        if mixed:
+        assert len(quick_tasks) == int(selects_quick_ping)
+        if selects_quick_ping:
             quick_task = quick_tasks[0]
             assert quick_task["state"] == "COMPLETED" and quick_task["native_outcome"] == "COMPLETED"
             quick_history = recovered_client.get(base + "quick-ping/batch/history", params=recovered_scope | {
@@ -550,11 +579,12 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
                 assert fact is not None and fact[2] == owned.enrollment.site_id
                 assert (str(fact[5]), str(fact[6])) == (target["device_id"], target["address_id"])
                 current_targets.append({**target, "role": fact[7], "source_id": str(fact[3]), "generation_id": str(fact[4])})
-        current = recovered_client.post(
-            base + "heartbeat/current", params=recovered_scope, headers=headers, json={"targets": current_targets},
-        )
-        assert current.status_code == 200, current.text
-        assert [row["status"] for row in current.json()["current"]] == ["REPLY", "REPLY"]
+        if current_targets:
+            current = recovered_client.post(
+                base + "heartbeat/current", params=recovered_scope, headers=headers, json={"targets": current_targets},
+            )
+            assert current.status_code == 200, current.text
+            assert [row["status"] for row in current.json()["current"]] == ["REPLY"] * len(current_targets)
         if channel_busy or recovery_case in {"active-revoke-failure", "active-revoke-uncertain"}:
             original_append = reopened.append_resident_plan_event
             attempted = []
@@ -633,6 +663,6 @@ def test_saved_periodic_plan_recovers_through_http_dispatcher_and_drains(monkeyp
     raw_files = [path for path in (leaf / "raw").rglob("*") if path.is_file()]
     assert raw_files
     with closing(sqlite3.connect(leaf / "history.sqlite3")) as db:
-        assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (4,)
+        assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (2 * len(heartbeat_targets),)
     for item, target in zip(heartbeat_items, heartbeat_targets, strict=True):
         assert_synthetic_heartbeat_identity(leaf, item["run_id"], [(int(target["device_id"]), int(target["address_id"]))])
