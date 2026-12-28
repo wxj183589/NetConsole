@@ -452,7 +452,8 @@ it('reads the approved local MR index and exact Raw route without changing WMESH
     expect(wrapper.get('[data-testid="native-mr-mesh-history-evidence"]').text()).toContain('Facts：2')
     expect(wrapper.get('[data-testid="native-mr-mesh-history-evidence"]').text()).toContain(`Raw receipt SHA-256：${historyItem.raw_receipt_sha256}`)
     expect(wrapper.text()).toContain('MR Mesh-Link 历史索引')
-    const rawPayload='verified mr mesh raw\n'.repeat(4100)
+    const rawPrefix = 'verified mr mesh raw\n'
+    const rawPayload = rawPrefix.padEnd(64 * 1024 - 1, '.') + '终'
     const rawSha=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(rawPayload))),x=>x.toString(16).padStart(2,'0')).join('')
     const rawFetch = vi.fn(async (_input: RequestInfo | URL) => new Response(rawPayload, { status: 200, headers: {
       'cache-control': 'no-store', 'x-netconsole-raw-receipt-sha256': historyItem.raw_receipt_sha256,
@@ -465,8 +466,7 @@ it('reads the approved local MR index and exact Raw route without changing WMESH
     expect(Object.fromEntries(exactRaw.searchParams)).toMatchObject({device_id:'21',address_id:'23',role:'BACKUP',session_id:historyItem.session_id,receipt_sha256:historyItem.raw_receipt_sha256})
     await vi.waitFor(() => expect(wrapper.text()).toContain('SHA-256 已验证'))
     expect(wrapper.text()).toContain('verified mr mesh raw')
-    expect(wrapper.get('.raw-output').text()).toContain('仅显示前64 KiB')
-    expect(wrapper.get('.raw-output').text().length).toBeLessThan(rawPayload.length)
+    expect(wrapper.get('.raw-output').text().slice(64 * 1024 - 1)).toBe('\n【仅显示前64 KiB，完整原始响应已核证】')
     const save='[data-testid="local-mr-mesh-raw-save"]'
     runtime.download.mockResolvedValueOnce({status:'saved'})
     await wrapper.get(save).trigger('click');await flushPromises()
@@ -843,6 +843,19 @@ it('opens independent V2 MR archive, reuses the mature verified Raw workspace, a
     expect(requested?.get('before_ns')).toBe(before)
     expect(requested?.get('address_id')).toBe('23')
     expect(pane.get('[data-testid="native-mr-mesh-history-evidence"]').text()).toContain('Facts：未生成')
+    const previewLimit = 64 * 1024
+    const rawPayload = new Uint8Array(previewLimit + 5).fill(0x2e)
+    rawPayload.set([0xb2, 0xe2, 0xca, 0xd4, 0xd6, 0xd0], previewLimit - 5) // GB18030 for 测试中
+    rawPayload.set(new TextEncoder().encode('TAIL'), previewLimit + 1)
+    const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', rawPayload))
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(rawPayload, { headers: {
+      'cache-control': 'no-store', 'x-netconsole-raw-receipt-sha256': 'a'.repeat(64),
+      'x-netconsole-raw-payload-sha256': Array.from(hash, byte => byte.toString(16).padStart(2, '0')).join(''),
+    } })))
+    await pane.get('[data-testid="native-mr-mesh-raw"]').trigger('click')
+    await vi.waitFor(() => expect(pane.text()).toContain('SHA-256 已验证'))
+    const preview = pane.get('.raw-output').text()
+    expect(preview.slice(previewLimit - 5)).toBe('测试\n【仅显示前64 KiB，完整原始响应已核证】')
     runtime.download.mockResolvedValueOnce({status:'saved'})
     await pane.get('[data-testid="local-mr-mesh-raw-save"]').trigger('click');await flushPromises()
     expect(runtime.download).toHaveBeenCalledWith(expect.objectContaining({apiPath:'/api/v2/integer/history-index/mr-mesh/11/result/raw',
