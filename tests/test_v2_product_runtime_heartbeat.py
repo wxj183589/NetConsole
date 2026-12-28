@@ -1880,7 +1880,7 @@ def _heartbeat_exit_after_capture_boundary(tmp_path, reservation, leaf, guard, r
 
 @pytest.mark.parametrize("case", ["verified", "raw_only", "retired_raw_only", "retired_raw_only_tampered_receipt",
                                   "missing_task_binding", "damaged_raw", "wrong_source", "missing_fact", "beyond_first_page",
-                                  "busy_released", "busy_held", "busy_fact_changed"])
+                                  "busy_released", "busy_held", "busy_released_after_retry", "busy_fact_changed"])
 def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch, tmp_path, enrolled, case, caplog):
     import multiprocessing
     import sqlite3
@@ -1909,7 +1909,8 @@ def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch,
         child.close()
 
     binding, = control.glob("heartbeat-runtime-*-task-*.proof")
-    task_id = int(json.loads(binding.read_bytes())["task_id"])
+    witness = json.loads(binding.read_bytes())
+    task_id = int(witness["task_id"])
     with sqlite3.connect(leaf / "tasks.sqlite3") as db:
         assert db.execute("SELECT state FROM tasks WHERE task_id=?", (task_id,)).fetchone() == ("RUNNING",)
     history = leaf / "history.sqlite3"
@@ -1936,7 +1937,6 @@ def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch,
 
     run, = (leaf / "raw" / "heartbeat").glob("run-*")
     if retired_target:
-        witness = json.loads(binding.read_bytes())
         receipt_path = run / "1.receipt"
         receipt = json.loads(receipt_path.read_bytes())
         assert tuple(receipt["scope"][5:]) == (*target, "PRIMARY", "192.0.2.3")
@@ -1991,13 +1991,15 @@ def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch,
                 except sqlite3.OperationalError as error:
                     assert error.sqlite_errorcode == sqlite3.SQLITE_BUSY
                     attempts.append("busy")
+                    if case == "busy_released_after_retry" and len(attempts) == 2:
+                        reader.rollback()
                     raise
                 attempts.append("committed")
 
             def pause_for_reader(seconds):
                 pauses.append(seconds)
                 assert attempts == ["busy"]
-                if case != "busy_held":
+                if case in {"busy_released", "busy_fact_changed"}:
                     reader.rollback()
                 if case == "busy_fact_changed":
                     with sqlite3.connect(history) as db:
@@ -2006,19 +2008,34 @@ def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch,
 
             reader.execute("BEGIN")
             assert reader.execute("SELECT state FROM tasks WHERE task_id=?", (task_id,)).fetchone() == ("RUNNING",)
-            monkeypatch.setattr(recovery, "finish_collection_task", record_attempt)
-            monkeypatch.setattr(recovery, "sleep", pause_for_reader, raising=False)
-            restarted = runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, "b" * 32)
+            with monkeypatch.context() as patch:
+                patch.setattr(recovery, "finish_collection_task", record_attempt)
+                patch.setattr(recovery, "sleep", pause_for_reader)
+                restarted = runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, "b" * 32)
         assert pauses == [0.05]
-        assert attempts == {"busy_released": ["busy", "committed"], "busy_held": ["busy", "busy", "busy"],
-                            "busy_fact_changed": ["busy", "committed"]}[case]
+        if case == "busy_released_after_retry":
+            with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db:
+                assert db.execute("SELECT state FROM tasks WHERE task_id=?", (task_id,)).fetchone() == ("RUNNING",)
+            with closing(sqlite3.connect(history)) as db:
+                assert db.execute("SELECT outcome FROM collection_history_index WHERE task_id=?", (task_id,)).fetchall() == []
+            assert attempts == ["busy", "busy"]
+            for launch in ("c" * 32, "d" * 32):
+                restarted = runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, launch)
+                with closing(sqlite3.connect(history)) as db:
+                    assert db.execute(
+                        "SELECT outcome FROM collection_history_index WHERE task_id=?", (task_id,),
+                    ).fetchall() == [("OBSERVED",)]
+        else:
+            assert attempts == {"busy_released": ["busy", "committed"], "busy_held": ["busy", "busy"],
+                                "busy_fact_changed": ["busy", "committed"]}[case]
     else:
         for launch in ("b" * 32, "c" * 32):
             restarted = runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, launch)
     assert restarted.local_source_state() == "READY"
     assert restarted.collector_guard_drained
 
-    should_recover = case in {"verified", "raw_only", "retired_raw_only", "beyond_first_page", "busy_released"}
+    should_recover = case in {"verified", "raw_only", "retired_raw_only", "beyond_first_page",
+                              "busy_released", "busy_released_after_retry"}
     should_mark_unconfirmed = case in {"missing_task_binding", "damaged_raw", "wrong_source",
                                        "missing_fact", "beyond_first_page", "busy_fact_changed",
                                        "retired_raw_only_tampered_receipt"}
@@ -2030,12 +2047,12 @@ def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch,
         if should_recover:
             assert (task_id, *outcome) in recovered
             assert len(recovered) == expected_history_count
-            if retired_target:
+            if retired_target or case == "busy_released_after_retry":
                 assert db.execute(
                     "SELECT session_id,source_id,generation_id,device_id,address_id,role,raw_locator "
                     "FROM collection_history_index WHERE task_id=?", (task_id,),
                 ).fetchone() == (int(witness["session_id"]), int(witness["source_id"]), int(witness["generation_id"]),
-                                 *target, "PRIMARY", f"heartbeat/{run.name}/1.raw")
+                                 *target, witness["role"], f"heartbeat/{run.name}/1.raw")
         elif should_mark_unconfirmed:
             assert (task_id, "DRAIN_UNCONFIRMED", None, None) in recovered
             assert len(recovered) == expected_history_count

@@ -31,6 +31,10 @@ from netconsole.storage.v2_catalog_operator_receipt import _hex
 _ERRORS = (OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError)
 
 
+def _is_sqlite_busy(error):
+    return isinstance(error, sqlite3.OperationalError) and (getattr(error, "sqlite_errorcode", 0) & 0xFF) == sqlite3.SQLITE_BUSY
+
+
 def _read_proof(control, path, held, forbidden):
     handle, file_id = _pin_raw_object(control, path, held)
     if file_id in forbidden:
@@ -146,7 +150,7 @@ def _recover_slot(runtime, site, root, control, identity, candidate):
         try:
             finish_collection_task(site, admission, **evidence)
         except sqlite3.OperationalError as exc:
-            if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) != sqlite3.SQLITE_BUSY:
+            if not _is_sqlite_busy(exc):
                 raise
             # Keep the original proof and Raw handles pinned through the retry.
             # A busy commit rolled back, so recheck the Fact before trying once.
@@ -175,7 +179,10 @@ def recover_prior_heartbeat_completions(runtime):
                         recovered += 1
                     else:
                         continue
-                except _ERRORS:
+                except _ERRORS as exc:
+                    if _is_sqlite_busy(exc):
+                        # Contention leaves this candidate pending for the next runtime.
+                        continue
                     session_id, task_id, device, address, role = candidate
                     admission = CollectionAdmission(
                         site.site_id, task_id, session_id, "HEARTBEAT", identity.source_id,
