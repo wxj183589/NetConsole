@@ -364,10 +364,16 @@ def install_persistent_fit_ap_resources_route(
             from netconsole.application.rail_transit.v2_persistent_ac_resources import (
                 verify_ac_resource_history_snapshot,
             )
-            for snapshot in ([predecessor] if predecessor is not None else []) + snapshots:
-                verify_ac_resource_history_snapshot(site, snapshot)
+            ordered_snapshots = ([predecessor] if predecessor is not None else []) + snapshots
+            endpoints = {}
+            for snapshot in ordered_snapshots:
+                item, _, capture = verify_ac_resource_history_snapshot(site, snapshot)
+                if capture is not None:
+                    endpoints[str(item.task_id)] = {"role": capture.role, "address": capture.approved_address}
             from netconsole.application.rail_transit.v2_fit_ap_snapshot_events import project_fit_ap_snapshot_events
-            projected = project_fit_ap_snapshot_events(([predecessor] if predecessor is not None else []) + snapshots)
+            projected = project_fit_ap_snapshot_events(ordered_snapshots)
+            for event in projected["events"]:
+                event.update(endpoints.get(str(event["task_id"]), {}))
         except HTTPException:
             raise
         except (PermissionError, LookupError):

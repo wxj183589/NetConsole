@@ -10,7 +10,6 @@ const props = defineProps<{
   launchId: string
   acId: string | number
   addressId: string | number
-  endpoint?: { role: 'PRIMARY' | 'BACKUP'; address: string }
 }>()
 
 const visible = ref(false)
@@ -119,11 +118,11 @@ async function openRaw(event: AcFitApHistoryEvent, previous: boolean) {
 }
 
 async function openConnectionRecord(event: AcFitApHistoryEvent) {
-  const endpoint = props.endpoint
+  const { role, address } = event
   const apMac = connectionHistoryMac(event.ap_mac ?? '')
   const siteId = String(props.siteId), launchId = props.launchId
   const acId = String(props.acId), addressId = String(props.addressId)
-  if (!visible.value || !endpoint || !apMac || event.session_id === undefined || !pages.value.some(page =>
+  if (!visible.value || !role || !address || !apMac || event.session_id === undefined || !pages.value.some(page =>
     String(page.site_id) === siteId && page.launch_id === launchId && String(page.ac_id) === acId
       && String(page.address_id) === addressId && page.events.includes(event),
   )) return
@@ -136,7 +135,7 @@ async function openConnectionRecord(event: AcFitApHistoryEvent) {
   rawLoading.value = true
   try {
     const result = await getAcFitApConnectionHistoryPage(
-      { siteId, launchId, acId, addressId, role: endpoint.role, address: endpoint.address, apMac },
+      { siteId, launchId, acId, addressId, role, address, apMac },
       { fromNs, beforeNs: String(BigInt(fromNs) + 1n), after, signal: request.signal },
     )
     if (rawController !== request) return
@@ -160,7 +159,7 @@ watch(visible, value => {
   if (!value) clearRaw()
 })
 
-watch(() => [props.siteId, props.launchId, props.acId, props.addressId, props.endpoint?.role, props.endpoint?.address], () => {
+watch(() => [props.siteId, props.launchId, props.acId, props.addressId], () => {
   controller?.abort()
   clearRaw()
   requestVersion++
@@ -201,7 +200,7 @@ onBeforeUnmount(() => {
             @click="openRaw(event, true)">前一快照回显</el-button>
           <el-button v-if="event.session_id !== undefined" link type="primary" data-testid="ac-fit-ap-history-current-raw" :disabled="rawLoading"
             @click="openRaw(event, false)">当前快照回显</el-button>
-          <el-button v-if="endpoint && event.session_id !== undefined && connectionHistoryMac(event.ap_mac ?? '')"
+          <el-button v-if="event.role && event.address && event.session_id !== undefined && connectionHistoryMac(event.ap_mac ?? '')"
             link type="primary" data-testid="ac-fit-ap-history-connection-record" :disabled="rawLoading"
             @click="openConnectionRecord(event)">查看当次连接记录</el-button>
         </p>

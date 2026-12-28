@@ -31,6 +31,7 @@ const second = { ...first, scanned_snapshots: 1, unresolved: [], has_more: false
 
 const event = {
   event_kind: 'AP_OFFLINE' as const, ac_id: '2', address_id: '3', source_id: '4', generation_id: '5', apid: '8',
+  role: 'BACKUP' as const, address: '192.0.2.23',
   ap_mac: '001122334455', ap_name: 'AP-01', previous_state: 'online' as const, state: 'offline' as const,
   observed_at_ns: '1780040000000', previous_task_id: '30', task_id: '31', previous_session_id: '40', session_id: '41',
   previous_raw_sha256: 'a'.repeat(64), raw_sha256: 'b'.repeat(64),
@@ -38,11 +39,10 @@ const event = {
 }
 const raw = (outputs: Record<string, string>) => new TextEncoder().encode(JSON.stringify(outputs))
 
-async function openHistoryWithEvidence() {
-  vi.mocked(getAcFitApHistoryEventPage).mockReset().mockResolvedValue({ ...second, events: [event] })
+async function openHistoryWithEvidence(evidence: AcFitApHistoryEventPage['events'][number] = event) {
+  vi.mocked(getAcFitApHistoryEventPage).mockReset().mockResolvedValue({ ...second, events: [evidence] })
   const wrapper = mount(AcFitApHistoryEvents, {
-    props: { siteId: 1, launchId: 'a'.repeat(32), acId: 2, addressId: 3,
-      endpoint: { role: 'BACKUP', address: '192.0.2.23' } },
+    props: { siteId: 1, launchId: 'a'.repeat(32), acId: 2, addressId: 3 },
     global: {
       stubs: {
         'el-button': defineComponent({ emits: ['click'], setup(_, { emit, slots }) { return () => h('button', { onClick: () => emit('click') }, slots.default?.()) } }),
@@ -97,11 +97,21 @@ describe('AC FIT-AP history events consumer', () => {
       read.mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve }))
       await open.trigger('click')
       const signal = read.mock.calls.at(-1)?.[1].signal
-      await wrapper.setProps({ endpoint: { role: 'PRIMARY', address: '192.0.2.23' } })
+      await wrapper.setProps({ addressId: '6' })
       expect(signal?.aborted).toBe(true)
       finishRead(connectionPage)
       await flushPromises()
       expect(wrapper.find('[data-testid="ac-fit-ap-history-connection-observation"]').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('offers Raw evidence when the snapshot lacks a proven capture endpoint', async () => {
+    const wrapper = await openHistoryWithEvidence({ ...event, role: undefined, address: undefined })
+    try {
+      expect(wrapper.find('[data-testid=ac-fit-ap-history-connection-record]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid=ac-fit-ap-history-current-raw]').exists()).toBe(true)
     } finally {
       wrapper.unmount()
     }

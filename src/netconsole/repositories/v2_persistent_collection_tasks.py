@@ -1637,6 +1637,14 @@ def read_collection_raw(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHi
 
 def read_exact_persisted_task_raw(site, task_id:int, session_id:int, receipt_sha256:str) -> tuple[CollectionHistoryItem,bytes]:
     """Selected cold task, exact receipt and original stable ownership."""
+    item, payload, _ = read_exact_persisted_task_raw_evidence(site, task_id, session_id, receipt_sha256)
+    return item, payload
+
+
+def read_exact_persisted_task_raw_evidence(
+    site, task_id: int, session_id: int, receipt_sha256: str,
+) -> tuple[CollectionHistoryItem, bytes, bytes]:
+    """Read the payload and receipt of a selected task with original stable ownership."""
     item,payload,receipt=read_collection_raw_evidence(site,task_id)
     if (item.site_id,item.task_id,item.session_id,item.raw_receipt_sha256)!=(site.site_id,task_id,session_id,receipt_sha256):
         raise PermissionError("persisted Raw task/receipt scope changed")
@@ -1644,7 +1652,7 @@ def read_exact_persisted_task_raw(site, task_id:int, session_id:int, receipt_sha
         raise PermissionError("Syslog requires its exact segment proof reader")
     if item.operation == "CONFIG_SAVE_FORCE":
         _require_raw_tasks_history_binding(site, item)
-        return item, payload
+        return item, payload, receipt
     if item.outcome=="FAILED" and item.operation=="FIT_AP_OPTICAL":
         verified=read_failed_optical_raw_binding(site,
             admission=CollectionAdmission(item.site_id,item.task_id,item.session_id,item.operation,item.source_id,item.generation_id,item.device_id,item.address_id,item.role),
@@ -1665,7 +1673,7 @@ def read_exact_persisted_task_raw(site, task_id:int, session_id:int, receipt_sha
               failed_online_mr_raw=(payload, receipt) if failed_online_mr else None)
     if verified!=item:
         raise PermissionError("persisted Raw original binding changed")
-    return item,payload
+    return item, payload, receipt
 
 
 def read_closed_collection_raw(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHistoryItem, bytes]:

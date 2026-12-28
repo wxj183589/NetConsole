@@ -14,6 +14,8 @@ export interface AcFitApHistoryEvent {
   address_id: IntegerWireId
   source_id: IntegerWireId
   generation_id: IntegerWireId
+  role?: 'PRIMARY' | 'BACKUP'
+  address?: string
   apid: IntegerWireId
   ap_mac: string | null
   ap_name: string | null
@@ -70,6 +72,10 @@ function validEvent(event: AcFitApHistoryEvent, target: AcFitApHistoryEventTarge
     && [event.source_id, event.generation_id, event.apid, event.previous_task_id, event.task_id].every(id)
     && ((event.previous_session_id === undefined && event.session_id === undefined)
       || [event.previous_session_id, event.session_id].every(id))
+    && ((event.role === undefined && event.address === undefined)
+      || (id(event.session_id) && (event.role === 'PRIMARY' || event.role === 'BACKUP')
+        && typeof event.address === 'string' && event.address.length > 0 && event.address.length <= 253
+        && !event.address.includes('%')))
     && (event.ap_mac === null || typeof event.ap_mac === 'string')
     && (event.ap_name === null || typeof event.ap_name === 'string')
     && ['online', 'offline'].includes(event.previous_state) && ['online', 'offline'].includes(event.state)
