@@ -1257,6 +1257,7 @@ def open_v2_persistent_catalog(
                 "device_port_create_enabled": ordinary_static_write,
                 "device_port_batch_create_enabled": ordinary_static_write,
                 "fit_ap_controller_create_enabled": ordinary_static_write,
+                "fit_ap_controller_replace_enabled": ordinary_static_write,
                 "device_backup_add_enabled": ordinary_static_write,
                 "device_primary_add_enabled": ordinary_static_write,
                 "organization_rename_enabled": ordinary_static_write,
@@ -2586,24 +2587,44 @@ def open_v2_persistent_catalog(
             return {**binding,**result}
 
         @app.post("/api/v2/integer/catalog/devices/{device_id}/fit-ap-controller")
-        def add_fit_ap_controller(request:Request,response:Response,site_id:str,requested_launch_id:str,device_id:str,payload:object=Body(...)):
+        @app.put("/api/v2/integer/catalog/devices/{device_id}/fit-ap-controller")
+        def write_fit_ap_controller(request:Request,response:Response,site_id:str,requested_launch_id:str,device_id:str,payload:object=Body(...)):
             writer=write_scope(site_id,response,metadata=True)
             if writer is not runtime_metadata:
                 raise HTTPException(403,"ordinary native engineering assignment unavailable",headers=_NO_STORE)
             if requested_launch_id!=launch_id or sorted(key for key,_ in request.query_params.multi_items())!=["requested_launch_id","site_id"]:
                 raise HTTPException(409,"engineering assignment scope changed",headers=_NO_STORE)
-            if type(payload) is not dict or set(payload)!={"ap_name","ap_org_id","ac_id","ac_name","ac_org_id","ac_primary_address","ac_backup_address"} or any(type(payload[k]) is not str for k in ("ap_name","ac_name","ac_id")):
+            replacing = request.method == "PUT"
+            keys = {"ap_name","ap_org_id","ac_id","ac_name","ac_org_id","ac_primary_address","ac_backup_address"}
+            strings = {"ap_name", "ac_name", "ac_id"}
+            if replacing:
+                keys.add("expected_ac_id")
+                strings.add("expected_ac_id")
+            if type(payload) is not dict or set(payload) != keys or any(type(payload[k]) is not str for k in strings):
                 raise HTTPException(422,"explicit registered AP and AC required",headers=_NO_STORE)
-            from netconsole.repositories.v2_persistent_fit_ap_assignment import register_fit_ap_controller,readback_fit_ap_controller
+            from netconsole.repositories.v2_persistent_fit_ap_assignment import (
+                register_fit_ap_controller, replace_fit_ap_controller, readback_fit_ap_controller,
+            )
             from netconsole.repositories.v2_persistent_device_batch import _id,BatchScopeChanged
             try:
                 ap_id=_id(device_id);ac_id=_id(payload["ac_id"]);ap_org=_id(payload["ap_org_id"],True);ac_org=_id(payload["ac_org_id"],True)
                 if any(value is not None and (type(value) is not str or not 1<=len(value)<=45) for value in (payload["ac_primary_address"],payload["ac_backup_address"])):
                     raise ValueError("exact selected AC address snapshot required")
-                mutate(writer,lambda current:register_fit_ap_controller(current,ap_id,payload["ap_name"],ap_org,ac_id,payload["ac_name"],ac_org,payload["ac_primary_address"],payload["ac_backup_address"]))
-                with runtime_metadata.hold_site() as (current,_,__):result=readback_fit_ap_controller(current,ap_id,ac_id)
+                args = (ap_id, payload["ap_name"], ap_org, ac_id, payload["ac_name"], ac_org,
+                        payload["ac_primary_address"], payload["ac_backup_address"])
+                if replacing:
+                    expected_ac_id = _id(payload["expected_ac_id"])
+                    pending_optical = runtime_optical.hold_fit_ap_reassignment() if runtime_optical is not None else nullcontext()
+                    with pending_optical:
+                        mutate(writer, lambda current: replace_fit_ap_controller(current, *args, expected_ac_id=expected_ac_id))
+                else:
+                    mutate(writer, lambda current: register_fit_ap_controller(current, *args))
+                with runtime_metadata.hold_site() as (current, _, __):
+                    result = readback_fit_ap_controller(current, ap_id, ac_id)
             except BatchScopeChanged as exc:
                 raise HTTPException(409,str(exc),headers=_NO_STORE) from None
+            except OSError as exc:
+                raise HTTPException(409, "FIT-AP controller operation unavailable or readback unconfirmed", headers=_NO_STORE) from exc
             except ValueError as exc:
                 raise HTTPException(400,str(exc),headers=_NO_STORE) from None
             return {**binding,**result}

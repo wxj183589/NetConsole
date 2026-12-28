@@ -131,10 +131,24 @@ export function addRegisteredDevicePort(siteId:string,launchId:string,deviceId:s
   )
 }
 
-export function addFitApController(siteId:string,launchId:string,apId:string,apName:string,apOrgId:string|null,acId:string,acName:string,acOrgId:string|null,acPrimaryAddress:string|null,acBackupAddress:string|null){
+interface FitApControllerSelection {
+  ap_name: string
+  ap_org_id: string | null
+  ac_id: string
+  ac_name: string
+  ac_org_id: string | null
+  ac_primary_address: string | null
+  ac_backup_address: string | null
+}
+
+export function saveFitApController(siteId: string, launchId: string, apId: string, selection: FitApControllerSelection, expectedAcId: string | null) {
   const params=new URLSearchParams({site_id:siteId,requested_launch_id:launchId})
   return apiRequest<{site_id:IntegerWireId;launch_id:string;device_id:IntegerWireId;ac_id:IntegerWireId;controller_name:string}>(
-    `/api/v2/integer/catalog/devices/${encodeURIComponent(apId)}/fit-ap-controller?${params}`,{method:'POST',body:JSON.stringify({ap_name:apName,ap_org_id:apOrgId,ac_id:acId,ac_name:acName,ac_org_id:acOrgId,ac_primary_address:acPrimaryAddress,ac_backup_address:acBackupAddress}),coalesce:false},
+    `/api/v2/integer/catalog/devices/${encodeURIComponent(apId)}/fit-ap-controller?${params}`, {
+      method: expectedAcId === null ? 'POST' : 'PUT',
+      body: JSON.stringify(expectedAcId === null ? selection : { ...selection, expected_ac_id: expectedAcId }),
+      coalesce: false,
+    },
   )
 }
 

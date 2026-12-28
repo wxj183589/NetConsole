@@ -440,6 +440,25 @@ class ProductFitApOpticalOwner:
 
 
 
+    @contextmanager
+    def _hold_readback(self):
+        with self._hold_grant(self._selection, self._receipt, self._grant.launch) as grant:
+            if grant != self._grant:
+                raise PermissionError("finite collection readback grant changed")
+            enrollment = grant.slot.target.reservation.enrollment
+            with (
+                _reserve_persistent_v2_collector(
+                    grant.slot.target.reservation, approved_static_file_id=grant.slot.static_file_id,
+                ) as site,
+                pin_persistent_windows_root(enrollment.root) as root,
+                ExitStack() as held,
+            ):
+                if (root.volume_id, root.file_id) != (
+                    enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
+                ):
+                    raise PermissionError("finite collection readback root differs from approval")
+                yield site, root, held
+
     def read_collection_evidence(self, task_id: int):
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("finite collection owner has not drained")
@@ -452,32 +471,18 @@ class ProductFitApOpticalOwner:
                     or self._retain_unconfirmed and proof.outcome in {"RAW_ONLY","OBSERVED"}))
             ):
                 raise PermissionError("finite collection readback requires exact current owner result")
-            with self._hold_grant(self._selection, self._receipt, self._grant.launch) as grant:
-                if grant != self._grant:
-                    raise PermissionError("finite collection readback grant changed")
-                enrollment = grant.slot.target.reservation.enrollment
-                with (
-                    _reserve_persistent_v2_collector(
-                        grant.slot.target.reservation, approved_static_file_id=grant.slot.static_file_id,
-                    ) as site,
-                    pin_persistent_windows_root(enrollment.root) as root,
-                    ExitStack() as held,
-                ):
-                    if (root.volume_id, root.file_id) != (
-                        enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
-                    ):
-                        raise PermissionError("finite collection readback root differs from approval")
-                    indexed = read_failed_optical_raw_binding(
-                        site, admission=proof.admission, locator=proof.raw_locator,
-                        receipt_sha256=proof.receipt_sha256, raw_file_id=proof.raw_file_id,
-                        receipt_file_id=proof.receipt_file_id,
-                    ) if proof.outcome == "FAILED" else None
-                    verified = read_exact_finite_collection(
-                        root, site, held, proof=proof, forbidden_ids=grant.data_ids,
-                    )
-                    if indexed is not None and verified.item != indexed:
-                        raise PermissionError("failed optical Raw index changed during exact replay")
-                    return verified
+            with self._hold_readback() as (site, root, held):
+                indexed = read_failed_optical_raw_binding(
+                    site, admission=proof.admission, locator=proof.raw_locator,
+                    receipt_sha256=proof.receipt_sha256, raw_file_id=proof.raw_file_id,
+                    receipt_file_id=proof.receipt_file_id,
+                ) if proof.outcome == "FAILED" else None
+                verified = read_exact_finite_collection(
+                    root, site, held, proof=proof, forbidden_ids=self._grant.data_ids,
+                )
+                if indexed is not None and verified.item != indexed:
+                    raise PermissionError("failed optical Raw index changed during exact replay")
+                return verified
         finally:
             self._lock.release()
 

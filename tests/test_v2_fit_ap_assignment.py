@@ -1,27 +1,164 @@
-from contextlib import closing
+from contextlib import closing, contextmanager
+from time import time_ns
+
 from fastapi.testclient import TestClient
 from netconsole.backend import v2_persistent_catalog as catalog
+from netconsole.application.rail_transit import v2_persistent_fit_ap_optical as optical
+from netconsole.backend import v2_product_fit_ap_optical_approval as native_optical
+from netconsole.backend import v2_product_local_source as local_source
+from netconsole.backend import v2_product_runtime_admission as runtime_admission
+from netconsole.backend.v2_product_runtime_optical import ProductRuntimeOpticalCoordinator
+from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from test_v2_runtime_metadata_write import admitted  # noqa:F401
 
-def test_native_fit_ap_assignment_exact_current_ac_snapshot_no_replacement(admitted):
+def test_native_fit_ap_assignment_and_explicit_replacement(admitted):
     owner=admitted.owner
     with owner.metadata_writer().open(runtime=owner) as w:
         ac=w.mutate(lambda s:s.create_managed_device("AC A",kind="ac",org_id=admitted.line,primary_address="192.0.2.10",backup_address="192.0.2.11"))
         second=w.mutate(lambda s:s.create_managed_device("AC B",kind="ac",org_id=admitted.line,primary_address="192.0.2.20",backup_address=None))
+        retired=w.mutate(lambda s:s.create_managed_device("AC retired",kind="ac",org_id=admitted.line,primary_address="192.0.2.30"))
+        w.mutate(lambda s:s.retire_managed_device(retired))
         ap=w.mutate(lambda s:s.save_device("AP",kind="fit_ap",org_id=admitted.line))
     path=f"/api/v2/integer/catalog/devices/{ap}/fit-ap-controller";scope={"site_id":"8","requested_launch_id":owner.launch_id};headers={"x-netconsole-session":"a"*32}
     values={"ap_name":"AP","ap_org_id":str(admitted.line),"ac_id":str(ac),"ac_name":"AC A","ac_org_id":str(admitted.line),"ac_primary_address":"192.0.2.10","ac_backup_address":"192.0.2.11"}
     other={f:f.read_bytes() for f in admitted.site.directory.glob("*.sqlite3") if f.name!="static.sqlite3"}
     with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app,TestClient(app) as c:
-        assert c.get("/api/v2/integer/ready",headers=headers).json()["fit_ap_controller_create_enabled"]
+        ready=c.get("/api/v2/integer/ready",headers=headers).json()
+        assert ready["fit_ap_controller_create_enabled"] and ready["fit_ap_controller_replace_enabled"]
         assert c.post(path,params=scope,json=values).status_code==401
         assert c.post(path,params=scope,headers=headers,json=values|{"ac_primary_address":"192.0.2.99"}).status_code==409
         assert c.post(path,params=scope,headers=headers,json=values|{"ac_id":str(admitted.device),"ac_name":"before","ac_primary_address":"192.0.2.1","ac_backup_address":None}).status_code==409
         result=c.post(path,params=scope,headers=headers,json=values);assert result.status_code==200,result.text
         assert result.json()["ac_id"]==ac
-        assert c.post(path,params=scope,headers=headers,json=values|{"ac_id":str(second),"ac_name":"AC B","ac_primary_address":"192.0.2.20","ac_backup_address":None}).status_code==409
+        replacement={**values,"ac_id":str(second),"ac_name":"AC B","ac_primary_address":"192.0.2.20","ac_backup_address":None,"expected_ac_id":str(ac)}
+        assert c.post(path,params=scope,headers=headers,json={k:v for k,v in replacement.items() if k!="expected_ac_id"}).status_code==409
+        assert c.put(path,params=scope,json=replacement).status_code==401
+        assert c.put(path,params=scope|{"site_id":"9"},headers=headers,json=replacement).status_code==409
+        assert c.put(path,params=scope|{"requested_launch_id":"b"*32},headers=headers,json=replacement).status_code==409
+        assert c.put(path,params=scope,headers=headers,json=replacement|{"expected_ac_id":str(admitted.device)}).status_code==409
+        assert c.put(path,params=scope,headers=headers,json=replacement|{"ac_primary_address":"192.0.2.99"}).status_code==409
+        assert c.put(path,params=scope,headers=headers,json=replacement|{
+            "ac_id":str(retired),"ac_name":"AC retired","ac_primary_address":"192.0.2.30",
+        }).status_code==409
+        with owner.hold_site():
+            assert c.put(path,params=scope,headers=headers,json=replacement).status_code==409
+        changed=c.put(path,params=scope,headers=headers,json=replacement)
+        assert changed.status_code==200,changed.text
+        assert changed.json()["device_id"]==ap and changed.json()["ac_id"]==second
+        assert c.put(path,params=scope,headers=headers,json=replacement).status_code==409
     restarted=admitted.admission()
     with restarted.hold_site() as (s,_,__):
         with closing(s._open("static")) as db:
-            assert db.execute("SELECT * FROM fit_ap_ac").fetchall()==[(ap,ac)]
+            assert db.execute("SELECT * FROM fit_ap_ac").fetchall()==[(ap,second)]
     assert all(f.read_bytes()==raw for f,raw in other.items())
+
+
+def test_reassignment_preserves_prior_optical_raw_and_history(admitted, monkeypatch):
+    owner = admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as writer:
+        old_ac = writer.mutate(lambda site: site.save_device("Old AC", kind="ac", primary_address="192.0.2.10"))
+        new_ac = writer.mutate(lambda site: site.save_device("New AC", kind="ac", primary_address="192.0.2.20"))
+        ap = writer.mutate(lambda site: site.save_device("AP", kind="fit_ap"))
+        address = writer.mutate(lambda site: site.register_management_address(ap, "PRIMARY", "192.0.2.30"))
+        writer.mutate(lambda site: site.enroll_fit_ap(ap, old_ac))
+    update_file = lambda path, data: path.write_bytes(data)
+    monkeypatch.setattr(local_source, "_write_marker_handle", update_file)
+    monkeypatch.setattr(runtime_admission, "_write_marker_handle", update_file)
+    for module in (native_optical, optical):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", runtime_admission.pin_persistent_windows_root)
+    monkeypatch.setattr(optical, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    from netconsole.application.rail_transit import v2_persistent_fit_ap as fit_ap
+    monkeypatch.setattr(fit_ap, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    publish = optical._publish_approved_empty_pair
+    monkeypatch.setattr(optical, "_publish_approved_empty_pair", lambda *args, **kwargs: publish(
+        *args, **kwargs, write_and_flush=update_file,
+    ))
+    calls = []
+
+    class Host:
+        host = "192.0.2.30"
+
+        def send_command_timing(self, command, **_kwargs):
+            assert command == "display transceiver diagnosis interface"
+            calls.append(command)
+            return (
+                "GigabitEthernet1/0/2 transceiver diagnostic information:\r\n"
+                "Current diagnostic parameters:\r\n"
+                "Temp.(C) Voltage(V) Bias(mA) RX power(dBm) TX power(dBm)\r\n"
+                "43       3.31       6.10     -7.55         -6.09\r\n"
+            )
+
+    @contextmanager
+    def open_session(slot, *, credential_provider, **_kwargs):
+        assert credential_provider(slot.target).target == slot.target
+        yield Host()
+
+    monkeypatch.setattr(native_optical, "open_native_fit_ap_ssh_session", open_session)
+    owner.register_local_source(ap, address)
+    budget = ResourceBudget()
+    coordinator = ProductRuntimeOpticalCoordinator(
+        owner, "FIT_AP_OPTICAL", budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
+    )
+    token = "b" * 32
+    dispatch = "c" * 32
+    start = time_ns()
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    headers = {"x-netconsole-session": token}
+    optical_query = {**scope, "fit_ap_id": str(ap), "address_id": str(address)}
+    optical_path = "/api/v2/integer/catalog/fit-ap-optical"
+    relation_path = f"/api/v2/integer/catalog/devices/{ap}/fit-ap-controller"
+    replacement = {
+        "ap_name": "AP", "ap_org_id": None, "ac_id": str(new_ac), "ac_name": "New AC", "ac_org_id": None,
+        "ac_primary_address": "192.0.2.20", "ac_backup_address": None, "expected_ac_id": str(old_ac),
+    }
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token=token, launch_id=owner.launch_id, runtime_admission=owner,
+        live_static_enrollment=owner.live_static_enrollment, runtime_finite_owners={"FIT_AP_OPTICAL": coordinator},
+    ) as app, TestClient(app) as client:
+        prepared = coordinator.prepare(ap, address, dispatch)
+        blocked = client.put(relation_path, params=scope, headers=headers, json=replacement)
+        assert blocked.status_code == 409 and not calls
+        coordinator.provide(dispatch, prepared, 22, "fixture", "fixture")
+        capture = client.post(optical_path + "/collect", params=optical_query,
+                              headers={**headers, "x-netconsole-optical-request": dispatch})
+        assert capture.status_code == 200 and capture.json()["status"] == "observed", capture.text
+        task_id = capture.json()["task_id"]
+        raw_path = f"/api/v2/integer/collection-history/{task_id}/raw"
+        before_raw = client.get(raw_path, params=scope, headers=headers)
+        assert before_raw.status_code == 200
+        other_domains = {p: p.read_bytes() for p in admitted.site.directory.glob("*.sqlite3") if p.name != "static.sqlite3"}
+        changed = client.put(relation_path, params=scope, headers=headers, json=replacement)
+        assert changed.status_code == 200 and changed.json()["ac_id"] == new_ac, changed.text
+        assert all(p.read_bytes() == content for p, content in other_domains.items())
+        assert client.get(optical_path, params=optical_query, headers=headers).json()["items"] == []
+        after_raw = client.get(raw_path, params=scope, headers=headers)
+        assert after_raw.status_code == 200 and after_raw.content == before_raw.content
+        assert after_raw.headers["X-NetConsole-Raw-Receipt-SHA256"] == before_raw.headers["X-NetConsole-Raw-Receipt-SHA256"]
+
+    restarted = admitted.admission()
+    cold_coordinator = ProductRuntimeOpticalCoordinator(
+        restarted, "FIT_AP_OPTICAL", budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
+    )
+    with catalog.open_v2_persistent_catalog(
+        restarted.enrollment, session_token=token, launch_id=restarted.launch_id, runtime_admission=restarted,
+        live_static_enrollment=restarted.live_static_enrollment, runtime_finite_owners={"FIT_AP_OPTICAL": cold_coordinator},
+    ) as app, TestClient(app) as client:
+        detail = client.get(relation_path.removesuffix("/fit-ap-controller"),
+                            params={"site_id": "8", "inventory": "true"}, headers=headers)
+        assert detail.status_code == 200 and detail.json()["controller_id"] == new_ac, detail.text
+        history = client.get(optical_path + "/local-history", params={
+            **optical_query, "from_ns": str(start), "before_ns": str(time_ns()),
+        }, headers=headers)
+        assert history.status_code == 200, history.text
+        row, = history.json()["items"]
+        assert row["task_id"] == task_id and row["ac_id"] == old_ac and row["observations"][0]["rx_dbm"] == -7.55
+        next_dispatch = "d" * 32
+        prepared = cold_coordinator.prepare(ap, address, next_dispatch)
+        cold_coordinator.provide(next_dispatch, prepared, 22, "fixture", "fixture")
+        capture = client.post(optical_path + "/collect", params=optical_query,
+                              headers={**headers, "x-netconsole-optical-request": next_dispatch})
+        assert capture.status_code == 200 and capture.json()["status"] == "observed", capture.text
+        current = client.get(optical_path, params=optical_query, headers=headers)
+        assert current.status_code == 200 and current.json()["items"][0]["ac_id"] == new_ac
+    assert calls == ["display transceiver diagnosis interface"] * 2

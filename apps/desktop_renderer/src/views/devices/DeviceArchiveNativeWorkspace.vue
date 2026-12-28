@@ -20,7 +20,7 @@ import DeviceGroupPanel from './DeviceGroupPanel.vue'
 import PeerSourceEnrollmentPanel from './PeerSourceEnrollmentPanel.vue'
 import { getV2CollectionHistory, getV2CollectionHistoryRawEvidence, type V2CollectionHistoryItem, type V2CollectionHistoryOperation } from '../../api/v2CollectionHistory'
 
-const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; siteName: string; focusedDeviceId?:string;archiveEditable?:boolean; peerSourceEnabled?:boolean;portCreateEnabled?:boolean;fitApControllerCreateEnabled?:boolean }>()
+const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; siteName: string; focusedDeviceId?:string;archiveEditable?:boolean; peerSourceEnabled?:boolean;portCreateEnabled?:boolean;fitApControllerCreateEnabled?:boolean;fitApControllerReplaceEnabled?:boolean }>()
 const {
   rows, tree, names, group, kind, size, page, next, loading, loaded, error, organizationError, selected, detail, detailLoading, detailError,
   load, loadOrganizations, searchDevices, searchInput, search, selectGroup, previousPage, nextPage, showDetail, closeDetail,
@@ -384,7 +384,7 @@ async function saveRaw(item: V2CollectionHistoryItem) {
               </template></dl>
               <el-button v-if="detail.addresses.has_more" :disabled="detailLoading" link @click="showDetail(detail.device, 'addresses')">读取更多地址</el-button>
             </section>
-            <section v-if="detail.device.kind==='fit_ap'"><h3>所属 AC 工程关联</h3><p>{{detail.controller_name??'未关联'}}</p><FitApControllerRegistration v-if="fitApControllerCreateEnabled&&detail.controller_id===null&&!detail.device.retired" :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" :names="names" :disabled="detailLoading" @created="()=>detail&&showDetail(detail.device)"/></section>
+            <section v-if="detail.device.kind==='fit_ap'"><h3>所属 AC 工程关联</h3><p>{{detail.controller_name??'未关联'}}</p><FitApControllerRegistration v-if="!detail.device.retired&&(detail.controller_id===null?fitApControllerCreateEnabled:fitApControllerReplaceEnabled)" :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" :names="names" :disabled="detailLoading" @saved="()=>detail&&showDetail(detail.device)"/></section>
             <section><h3>已登记端口及接口</h3><p v-if="!detail.ports.items.length">暂无已登记端口</p>
               <ul><li v-for="port in detail.ports.items" :key="identity(port.port_id)">{{ port.name }}</li></ul>
               <el-button v-if="detail.ports.has_more" :disabled="detailLoading" link @click="showDetail(detail.device, 'ports')">读取更多端口</el-button>

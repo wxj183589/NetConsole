@@ -19,7 +19,7 @@ function mountRegistration(){
   const binding={site_id:8,launch_id:m.scope.launchId}
   const detail={...binding,device:{device_id:9,name:'AP',kind:'fit_ap',org_id:2,retired:false},addresses:{items:[],has_more:false,next_cursor:null},ports:{items:[],has_more:false,next_cursor:null},controller_id:null,controller_name:null,fit_aps:{items:[],has_more:false,next_cursor:null}}
   m.confirm.mockResolvedValue(true)
-  m.request.mockImplementation(async(path:string,opts?:{method?:string})=>path.includes('/ready')?{...binding,model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',fit_ap_controller_create_enabled:true}:opts?.method==='POST'?{...binding,device_id:9,ac_id:10,controller_name:'AC A'}:{...binding,items:[{device_id:10,name:'AC A',kind:'ac',org_id:2,primary_address:'192.0.2.10',backup_address:null,retired:false}],has_more:false,next_cursor:null})
+  m.request.mockImplementation(async(path:string,opts?:{method?:string})=>path.includes('/ready')?{...binding,model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',fit_ap_controller_create_enabled:true,fit_ap_controller_replace_enabled:true}:opts?.method==='POST'||opts?.method==='PUT'?{...binding,device_id:9,ac_id:10,controller_name:'AC A'}:{...binding,items:[{device_id:10,name:'AC A',kind:'ac',org_id:2,primary_address:'192.0.2.10',backup_address:null,retired:false}],has_more:false,next_cursor:null})
   const w=mount(FitApControllerRegistration,{props:{siteId:'8',launchId:m.scope.launchId,detail,names:new Map([['2','Station']])},global:{stubs:{
     ElButton:{props:['disabled'],template:'<button :disabled="disabled"><slot/></button>'},
     ElSelect:{props:['modelValue'],emits:['update:modelValue'],template:'<select :value="modelValue" @change="$emit(\'update:modelValue\',$event.target.value)"><slot/></select>'},
@@ -36,15 +36,15 @@ it('selects an explicit actual controller from native AC catalog and commits exa
   await w.get('[data-testid="fit-ap-controller-confirm"]').trigger('click');await flushPromises()
   expect(m.request).toHaveBeenCalledWith(expect.stringContaining('/devices/9/fit-ap-controller?'),expect.objectContaining({method:'POST',body:'{"ap_name":"AP","ap_org_id":"2","ac_id":"10","ac_name":"AC A","ac_org_id":"2","ac_primary_address":"192.0.2.10","ac_backup_address":null}'}))
   expect(w.text()).toContain('已登记并独立读回 AC AC A')
-  expect(w.emitted('created')).toEqual([['AC A']])
+  expect(w.emitted('saved')).toEqual([['AC A']])
   w.unmount()
 })
 
 it('keeps identically labeled ACs selectable by their exact integer identities',async()=>{
   const w=mountRegistration()
   m.request.mockImplementation(async(path:string,opts?:{method?:string})=>path.includes('/ready')?{site_id:8,launch_id:m.scope.launchId,
-    model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',fit_ap_controller_create_enabled:true}
-    :opts?.method==='POST'?{site_id:8,launch_id:m.scope.launchId,device_id:9,ac_id:11,controller_name:'AC A'}
+    model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',fit_ap_controller_create_enabled:true,fit_ap_controller_replace_enabled:true}
+    :opts?.method==='POST'||opts?.method==='PUT'?{site_id:8,launch_id:m.scope.launchId,device_id:9,ac_id:11,controller_name:'AC A'}
     :{site_id:8,launch_id:m.scope.launchId,items:[
       {device_id:10,name:'AC A',kind:'ac',org_id:2,primary_address:'192.0.2.10',backup_address:null,retired:false},
       {device_id:11,name:'AC A',kind:'ac',org_id:2,primary_address:'192.0.2.10',backup_address:null,retired:false},
@@ -59,6 +59,30 @@ it('keeps identically labeled ACs selectable by their exact integer identities',
   expect(m.request).toHaveBeenCalledWith(expect.stringContaining('/devices/9/fit-ap-controller?'),expect.objectContaining({
     method:'POST',body:expect.stringContaining('"ac_id":"11"'),
   }))
+  w.unmount()
+})
+
+it('replaces an existing exact controller only after confirming old and new identities',async()=>{
+  const w=mountRegistration()
+  await w.setProps({detail:{...w.props().detail,controller_id:10,controller_name:'Old AC'}})
+  m.request.mockImplementation(async(path:string,opts?:{method?:string})=>path.includes('/ready')
+    ?{site_id:8,launch_id:m.scope.launchId,model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',fit_ap_controller_replace_enabled:true}
+    :opts?.method==='PUT'?{site_id:8,launch_id:m.scope.launchId,device_id:9,ac_id:11,controller_name:'New AC'}
+    :{site_id:8,launch_id:m.scope.launchId,items:[
+      {device_id:10,name:'Old AC',kind:'ac',org_id:2,primary_address:'192.0.2.10',backup_address:null,retired:false},
+      {device_id:11,name:'New AC',kind:'ac',org_id:2,primary_address:'192.0.2.11',backup_address:null,retired:false},
+    ],has_more:false,next_cursor:null})
+  await w.get('[data-testid="fit-ap-controller-open"]').trigger('click');await flushPromises()
+  const options=w.findAll('[data-testid="fit-ap-controller-select"] option')
+  expect(options.map(option=>option.text())).toEqual(['New AC · Station · 192.0.2.11 · ID 11'])
+  await w.get('[data-testid="fit-ap-controller-select"]').setValue('11')
+  await w.get('[data-testid="fit-ap-controller-confirm"]').trigger('click');await flushPromises()
+  expect(m.confirm).toHaveBeenCalledWith(expect.objectContaining({title:'更换所属 AC',message:expect.stringContaining('Old AC · ID 10')}))
+  expect(m.request).toHaveBeenCalledWith(expect.stringContaining('/devices/9/fit-ap-controller?'),expect.objectContaining({
+    method:'PUT',body:'{"ap_name":"AP","ap_org_id":"2","ac_id":"11","ac_name":"New AC","ac_org_id":"2","ac_primary_address":"192.0.2.11","ac_backup_address":null,"expected_ac_id":"10"}',
+  }))
+  expect(w.text()).toContain('已更换并独立读回 AC New AC')
+  expect(w.emitted('saved')).toEqual([['New AC']])
   w.unmount()
 })
 
@@ -77,7 +101,7 @@ it.each(['switching','rollback'] as const)('invalidates old FIT-AP confirmation 
   await flushPromises()
 
   expect(m.request).toHaveBeenCalledTimes(1)
-  expect(w.emitted('created')).toBeUndefined()
+  expect(w.emitted('saved')).toBeUndefined()
   expect(w.find('[data-testid="fit-ap-controller-select"]').exists()).toBe(false)
   expect(w.get('[data-testid="fit-ap-controller-open"]').attributes('disabled')!==undefined).toBe(state==='switching')
   w.unmount()
@@ -99,7 +123,7 @@ it('does not dispatch the association when the ready reply arrives after a site 
   await flushPromises()
 
   expect(m.request).toHaveBeenCalledTimes(2)
-  expect(w.emitted('created')).toBeUndefined()
+  expect(w.emitted('saved')).toBeUndefined()
   expect(w.get('[data-testid="fit-ap-controller-open"]').attributes('disabled')).toBeDefined()
   w.unmount()
 })
