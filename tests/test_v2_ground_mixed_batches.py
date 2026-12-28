@@ -445,6 +445,8 @@ def test_ground_exact_cycle_stop_does_not_stop_independent_mesh_successor(monkey
         owned, "MR_MESH_LINK", budget=budget,
         sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
     )
+    ground_entered = Event()
+    fail_ground = Event()
     successor_entered = Event()
     release_successor = Event()
     preflight_devices = set()
@@ -454,6 +456,8 @@ def test_ground_exact_cycle_stop_does_not_stop_independent_mesh_successor(monkey
             preflight_devices.add(target.device_id)
             return "fixture-scope"
         if target.device_id == "11":
+            ground_entered.set()
+            assert fail_ground.wait(10)
             raise PermissionError("injected Ground worker preflight failure")
         successor_entered.set()
         assert release_successor.wait(10)
@@ -479,10 +483,23 @@ def test_ground_exact_cycle_stop_does_not_stop_independent_mesh_successor(monkey
         generation = {"generation": started.json()["cycle"]["generation"]}
         successor_id = "b" * 32
         successor_started = False
+        def read_status():
+            return client.get("/api/v2/integer/unattended/status", params=scope, headers=headers).json()
+
         try:
+            assert ground_entered.wait(3)
+            pending = read_status()
+            assert pending["cycle"]["state"] == "RUNNING" and pending["cycle"]["rounds_completed"] == 0
+            assert pending["mr_mesh_cycle"]["cycle_id"] == ground_cycle and pending["mr_mesh_cycle"]["rounds_completed"] == 0
+            fail_ground.set()
             _wait(lambda: owner.cycle.shutdown_drained)
             original = owner.cycle.snapshot()
             assert original["cycle_id"] == ground_cycle and original["state"] == "failed"
+            _wait(lambda: not read_status()["cycle"]["active"])
+            failed = read_status()["cycle"]
+            assert failed["state"] == "FAILED" and failed["fault"] == "MR_MESH_ROUND_INCOMPLETE"
+            assert failed["rounds_started"] == 1 and failed["rounds_completed"] == 0
+            assert failed["local_stop_available"]
             output = StringIO()
             assert mesh_cycles.runtime_mesh_cycle_private_command(
                 {"command": "start-mesh-cycle", "request_id": successor_id, **scope, "operation": "mr-mesh-link",
@@ -509,6 +526,7 @@ def test_ground_exact_cycle_stop_does_not_stop_independent_mesh_successor(monkey
 
             _wait(ground_stopped)
         finally:
+            fail_ground.set()
             if successor_started:
                 owner.cycle.stop(successor_id)
             release_successor.set()
@@ -516,6 +534,104 @@ def test_ground_exact_cycle_stop_does_not_stop_independent_mesh_successor(monkey
             status = client.get("/api/v2/integer/unattended/status", params=scope, headers=headers).json()
             if status["cycle"]["local_stop_available"]:
                 _wait(lambda: client.post(stop_path, params=scope, headers=headers, json=generation).status_code == 200)
+
+
+@pytest.mark.parametrize("cycle_fault", ["member-failed", "identity-changed"])
+def test_ground_mixed_heartbeat_stops_renewing_on_exact_mesh_fault(monkeypatch, tmp_path, enrolled, cycle_fault):  # noqa: F811
+    import json
+    import sqlite3
+    from threading import Event
+
+    from netconsole.application.rail_transit import v2_persistent_heartbeat_desktop as adapter
+    from netconsole.backend import v2_product_mesh_cycle as mesh_cycles
+    from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
+    from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+    from test_v2_persistent_heartbeat import _STAMP
+    from test_v2_product_heartbeat_approval import _Child
+
+    owned, leaf, *_ = runtime_site_fixture(monkeypatch, tmp_path, enrolled, extra_devices=True)
+    with sqlite3.connect(leaf / "static.sqlite3") as db:
+        db.execute("UPDATE devices SET kind='mr' WHERE device_id IN (11,33)")
+    budget = ResourceBudget()
+    owner = ProductRuntimeMeshCoordinator(owned, "MR_MESH_LINK", budget=budget,
+        sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
+    release_mesh = {device: Event() for device in ("11", "33")}
+    preflight_devices = set()
+    changed_identity = Event()
+    heartbeat_runs = []
+
+    def controlled_credential(_self, _store, target):
+        if target.device_id not in preflight_devices:
+            preflight_devices.add(target.device_id)
+            return "fixture-scope"
+        assert release_mesh[target.device_id].wait(10)
+        raise PermissionError("injected MR worker preflight failure")
+
+    original_snapshot = mesh_cycles.ProductMeshCycleGroup.snapshot
+
+    def mesh_snapshot(group):
+        snapshot = original_snapshot(group)
+        return snapshot | {"cycle_id": "f" * 32} if changed_identity.is_set() else snapshot
+
+    def fping(**kwargs):
+        target = kwargs["target"]
+        heartbeat_runs.append(target)
+        kwargs["process_observer"](_Child())
+        kwargs["persist_timed_output"](json.dumps({"resp": {"host": target, "seq": 1, "rtt": 4.25}}).encode(),
+            _STAMP, kwargs["timeout_ms"])
+        return iter(())
+
+    monkeypatch.setattr(mesh_cycles.ProductMeshCycle, "_credential", controlled_credential)
+    monkeypatch.setattr(mesh_cycles.ProductMeshCycleGroup, "snapshot", mesh_snapshot)
+    monkeypatch.setattr(adapter, "run_fping_v5_json", fping)
+    scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
+    headers = {"x-netconsole-session": "a" * 32}
+    hb_target = {"device_id": "44", "address_id": "24"}
+    plan = {"quick_ping_targets": [], "heartbeat_targets": [hb_target],
+            "mr_mesh_targets": [{"device_id": "11", "address_id": "21"}, {"device_id": "33", "address_id": "23"}],
+            "syslog": False, "syslog_revision": None, "period_seconds": 3600}
+    with catalog.open_v2_persistent_catalog(
+        owned.enrollment, session_token="a" * 32, launch_id=owned.launch_id,
+        runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
+        runtime_finite_owners={"MR_MESH_LINK": owner},
+    ) as app, TestClient(app) as client:
+        prefix = "/api/v2/integer/unattended"
+        assert client.post("/api/v2/integer/runtime/local-source", params=scope, headers=headers, json=hb_target).status_code == 200
+
+        def read_status():
+            return client.get(prefix + "/status", params=scope, headers=headers).json()
+
+        try:
+            started = client.post(prefix + "/start", params=scope, headers=headers, json=plan)
+            assert started.status_code == 202, started.text
+            _wait(lambda: read_status()["cycle"]["state"] == "WAITING")
+            observed = read_status()
+            assert observed["cycle"]["rounds_completed"] == 1
+            assert observed["heartbeat_batch"]["items"][0]["observed"] == 1
+            assert observed["mr_mesh_cycle"]["rounds_completed"] == 0
+            assert heartbeat_runs == ["192.0.2.4"]
+
+            if cycle_fault == "member-failed":
+                release_mesh["11"].set()
+            else:
+                changed_identity.set()
+            _wait(lambda: not read_status()["cycle"]["active"])
+            paused = read_status()
+            assert paused["mr_mesh_cycle"]["active"]
+            if cycle_fault == "member-failed":
+                assert [row["state"] for row in paused["mr_mesh_cycle"]["members"]] == ["failed", "preparing"]
+            assert paused["cycle"]["state"] == "FAILED" and paused["cycle"]["fault"] == "MR_MESH_ROUND_INCOMPLETE"
+            assert paused["cycle"]["rounds_completed"] == paused["cycle"]["rounds_started"] == 1
+            assert paused["cycle"]["last_results"] == observed["cycle"]["last_results"]
+        finally:
+            changed_identity.clear()
+            for release in release_mesh.values():
+                release.set()
+            status = read_status()
+            if status["cycle"]["local_stop_available"]:
+                payload = {"generation": status["cycle"]["generation"]}
+                _wait(lambda: client.post(prefix + "/cycle/stop", params=scope, headers=headers, json=payload).status_code == 200)
+            assert owner.cycle.shutdown_drained and not read_status()["cycle"]["active"]
 
 
 def test_ground_real_disk_pressure_readback_refuses_new_batch_without_losing_stop(monkeypatch,tmp_path,enrolled):

@@ -11,6 +11,7 @@ from netconsole.backend.v2_product_quick_ping_batch import parse_quick_ping_batc
 from netconsole.core.v2_integer_identity import require_id
 import re
 from threading import Event, Lock, Thread
+from time import monotonic
 
 _PATH = "/api/v2/integer/unattended"
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -208,6 +209,7 @@ class UnattendedCycleOwner:
 
     def start(self, period: int, execute_round: Callable[[], tuple[list[dict], str | None]], *,
               local_stop: Event | None = None, check_renewal: Callable[[], str | None] | None = None,
+              check_wait: Callable[[], str | None] | None = None,
               allow_resume_after_resource_hold: bool = False) -> None:
         if type(period) is not int or not 1 <= period <= 3600 or not callable(execute_round):
             raise ValueError("invalid continuation bounds")
@@ -223,7 +225,7 @@ class UnattendedCycleOwner:
             self._state = "RUNNING"
             try:
                 thread = self._thread = Thread(
-                    target=self._run, args=(execute_round, local_stop, check_renewal, allow_resume_after_resource_hold),
+                    target=self._run, args=(execute_round, local_stop, check_renewal, check_wait, allow_resume_after_resource_hold),
                     daemon=True, name="native-unattended-continuation",
                 )
                 thread.start()
@@ -232,7 +234,7 @@ class UnattendedCycleOwner:
                 self._state, self._fault = "FAILED", "WORKER_START_FAILED"
                 raise
 
-    def _run(self, execute_round, local_stop, check_renewal, allow_resume_after_resource_hold):
+    def _run(self, execute_round, local_stop, check_renewal, check_wait, allow_resume_after_resource_hold):
         def stopping():
             return self._stop.is_set() or local_stop is not None and local_stop.is_set()
         try:
@@ -259,13 +261,23 @@ class UnattendedCycleOwner:
                     self._state = "WAITING"
                 # Delay after the prior verified window/batch completes.
                 # No catch-up jobs or overlap with a previous round.
-                if local_stop is None:
+                if local_stop is None and check_wait is None:
                     if self._stop.wait(self._period):return
                 else:
-                    from time import monotonic
-                    deadline=monotonic()+self._period
-                    while not stopping() and monotonic()<deadline:
-                        local_stop.wait(max(0,min(.1,deadline-monotonic())))
+                    deadline = monotonic() + self._period
+                    wait_event = local_stop if local_stop is not None else self._stop
+                    while not stopping():
+                        if check_wait is not None:
+                            fault = check_wait()
+                            if fault is not None:
+                                with self._lock:
+                                    if not stopping():
+                                        self._state, self._fault = "FAILED", fault
+                                return
+                        remaining = deadline - monotonic()
+                        if remaining <= 0:
+                            break
+                        wait_event.wait(min(.1, remaining))
                     if stopping():return
                 if not stopping() and check_renewal is not None:
                     fault = check_renewal()
