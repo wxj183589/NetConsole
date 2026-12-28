@@ -9,16 +9,17 @@ import type { V2MeshBatchTarget } from '../../../../desktop_electron/src/shared/
 import type { ExactMeshResultTarget, MrHistoryTarget } from '../../api/v2NativeMrHistory'
 import NativeMeshLatestObservation from './NativeMeshLatestObservation.vue'
 import GroundNativeMrHistory from '../../components/ground-unattended/GroundNativeMrHistory.vue'
+import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
 import { validWmeshWindow } from './nativeWmeshHistory'
 const operation=ref<MeshCycleOperation>('mr-mesh-link')
 const query=ref(''),devices=ref<InventoryDevice[]>([]),cursor=ref<IntegerWireId|null>(null)
-const detail=ref<InventoryDetail>(),deviceId=ref(''),addressId=ref(''),period=ref(30)
+const detail=ref<InventoryDetail>(),deviceId=ref(''),addressId=ref(''),period=ref(30),radio=ref<1|2|3>()
 const cycle=ref<MeshCycleState>(),histories=ref<ExactMeshResultTarget[]>([]),basket=ref<V2MeshBatchTarget[]>([])
 const historyMember=ref<{cycleId:string;target:V2MeshBatchTarget}>(),historyRange=ref<[Date,Date]|null>(null),appliedHistory=ref<MrHistoryTarget>()
 const stopUncertain=ref<string|null>(null)
 const busy=ref(false),catalogLoading=ref(false),error=ref('')
 const supported=()=>getRuntimeConfig().v2RuntimeCollectionOperations??[]
-const kind=()=>operation.value==='mr-mesh-link'?'mr':'ac'
+const kind=()=>operation.value==='ac-mesh-link'?'ac':'mr'
 const scope=()=>{
   const runtime=getRuntimeConfig(),binding=runtime.integerPersistentReadOnly
   if(getPlatformRuntimeStatus().state!=='ready'||runtime.v2MeshCycle!==true||!binding||!supported().includes(operation.value)||siteContextState.value!=='ready'||
@@ -28,7 +29,9 @@ const scope=()=>{
 const available=ref(false),statusVerified=ref(false),locked=computed(()=>busy.value||cycle.value?.active===true||cycle.value?.state==='drain_unconfirmed')
 const address=computed(()=>detail.value?.addresses.items.find(row=>String(row.address_id)===addressId.value))
 const selected=computed(()=>devices.value.find(row=>String(row.device_id)===deviceId.value))
-const canStart=computed(()=>available.value&&statusVerified.value&&!locked.value&&!!cycle.value&&(basket.value.length>0||!!address.value&&!!selected.value)&&Number.isInteger(period.value)&&period.value>=5&&period.value<=3600)
+const canStart=computed(()=>available.value&&statusVerified.value&&!locked.value&&!!cycle.value&&
+  (operation.value==='mr-channel-busy'?!!radio.value&&!!address.value&&!!selected.value:basket.value.length>0||!!address.value&&!!selected.value)&&
+  Number.isInteger(period.value)&&period.value>=5&&period.value<=3600)
 const states:Record<MeshCycleState['state'],string>={idle:'未启动',starting:'准备中',preparing:'核对身份及创建任务',running:'实际调度/采集',waiting:'等待下一周期',stopping:'停止并排空',stopped:'已停止',failed:'启动失败或未完成',partial:'部分完成，请检查已保存结果',drain_unconfirmed:'排空未确认',round_limit:'达到本次运行累计轮数上限'}
 const failureLabels:Record<MeshCycleFailure,string>={WORKER_START_FAILED:'周期工作线程未能启动',TARGET_OR_CREDENTIAL_CHANGED:'所选管理地址或本机 SSH 凭据已变化，请重新核对配置',TASK_PREPARATION_FAILED:'本轮任务准备失败，请核对当前采集资源',CREDENTIAL_DELIVERY_FAILED:'本轮 SSH 凭据未能交给采集任务，请核对配置',COLLECTION_OR_TERMINAL_CHECK_FAILED:'本轮采集或终态核验失败，请检查任务中心',ROUND_NOT_OBSERVED:'本轮未形成已解析观测，请检查保留的原始回显',DRAIN_UNCONFIRMED:'资源排空尚未确认，请再次检查停止状态',DRAIN_RECOVERED:'先前未确认的资源排空已核证，请核对保留的任务结果',ROUND_LIMIT:'达到周期执行上限，可重新启动'}
 const pollWarning='周期采集状态未确认，请核对任务中心；不会自动重试启动'
@@ -57,7 +60,7 @@ let removeStatus:(()=>void)|undefined,disposed=false
 function clear(){
   generation++;request?.abort();detailRequest?.abort();cancelPoll();stopRequest?.abort();stopRequest=undefined
   devices.value=[];cursor.value=null;detail.value=undefined;deviceId.value='';addressId.value='';cycle.value=undefined;histories.value=[];basket.value=[]
-  closeHistory();stopUncertain.value=null
+  closeHistory();stopUncertain.value=null;radio.value=undefined
   busy.value=false;catalogLoading.value=false;error.value='';available.value=false;statusVerified.value=false
 }
 async function load(append=false){
@@ -100,6 +103,7 @@ function addTarget(){
   basket.value=[...basket.value,target];error.value=''
 }
 function showLatest(binding:{siteId:string;launchId:string},state:MeshCycleState){
+  if(operation.value==='mr-channel-busy')return
   const next=(state.members??[state]).flatMap(row=>{
     const last=row.last,target=row.target
     if(!last||!target||(last.outcome!=='OBSERVED'&&last.outcome!=='RAW_ONLY')||!last.raw_receipt_sha256)return []
@@ -136,10 +140,13 @@ async function start(){
   const binding=scope(),target=address.value,device=selected.value,epoch=generation,mode=operation.value
   if(!binding||!canStart.value)return
   const targets:V2MeshBatchTarget[]=basket.value.length?[...basket.value]:target&&device&&(target.role==='PRIMARY'||target.role==='BACKUP')?[{device_id:String(device.device_id),address_id:String(target.address_id),role:target.role,address:target.address}]:[]
-  if(!targets.length)return
+  const periodSeconds=period.value,selectedRadio=radio.value
+  if(!targets.length||mode==='mr-channel-busy'&&(targets.length!==1||!selectedRadio))return
   busy.value=true;error.value='';histories.value=[];closeHistory();cancelPoll()
   try{
-    const result=await startMeshCycle(binding,{operation:mode,...(targets.length===1?{target:targets[0]}:{targets}),periodSeconds:period.value})
+    const result=mode==='mr-channel-busy'
+      ?await startMeshCycle(binding,{operation:mode,target:{...targets[0],radio:selectedRadio!},periodSeconds})
+      :await startMeshCycle(binding,{operation:mode,...(targets.length===1?{target:targets[0]}:{targets}),periodSeconds})
     if(epoch!==generation)return
     if(result.status!=='accepted'&&result.status!=='cancelled')error.value='启动未确认，请检查所选目标的本机 SSH 配置和当前资源'
   }catch{if(epoch===generation)error.value='启动未确认，请先核对状态'}
@@ -166,15 +173,21 @@ onBeforeUnmount(()=>{disposed=true;clear();removeStatus?.()})
 </script>
 <template>
   <section class="mr-workspace">
-    <header><h1>车载 MR / 地面 AC Mesh-Link 周期采集</h1><p>独立读取已登记设备的实际 Mesh-Link 命令回显，每轮 Raw/Facts 持久化后等待设定时间再采集。当前不提供其它车载 MR 实时命令或推测 AP 切换事件。</p></header>
+    <header><h1>车载 MR / 地面 AC 周期采集</h1></header>
     <div class="toolbar">
-      <el-select v-model="operation" :disabled="busy" aria-label="设备类别"><el-option label="车载 MR" value="mr-mesh-link"/><el-option label="地面 AC" value="ac-mesh-link"/></el-select>
+      <el-select v-model="operation" :disabled="busy" aria-label="设备类别"><el-option label="车载 MR" value="mr-mesh-link"/><el-option label="MR Channel Busy" value="mr-channel-busy"/><el-option label="地面 AC" value="ac-mesh-link"/></el-select>
       <el-input v-model="query" placeholder="搜索登记设备" :disabled="locked" @keyup.enter="load()"/>
       <el-button :disabled="locked||catalogLoading" @click="load()">查询</el-button>
       <el-button :disabled="locked||catalogLoading||cursor===null" @click="load(true)">下一页</el-button>
       <el-select :model-value="deviceId" aria-label="选择登记设备" :disabled="locked" @update:model-value="choose(String($event))"><el-option v-for="row in devices" :key="String(row.device_id)" :label="row.name" :value="String(row.device_id)"/></el-select>
       <el-select v-model="addressId" aria-label="选择管理地址" :disabled="locked"><el-option v-for="row in detail?.addresses.items||[]" :key="String(row.address_id)" :label="`${row.role==='PRIMARY'?'主管理':'备用'} ${row.address}`" :value="String(row.address_id)"/></el-select>
-      <el-button :disabled="locked||!address||!selected||basket.length>=2" data-testid="mesh-cycle-add-target" @click="addTarget">加入周期目标</el-button>
+      <label v-if="operation==='mr-channel-busy'">Radio
+        <select v-model.number="radio" :disabled="locked" aria-label="周期 Channel Busy Radio">
+          <option :value="undefined" disabled>选择 Radio</option>
+          <option v-for="value in [1,2,3]" :key="value" :value="value">Radio {{value}}</option>
+        </select>
+      </label>
+      <el-button v-if="operation!=='mr-channel-busy'" :disabled="locked||!address||!selected||basket.length>=2" data-testid="mesh-cycle-add-target" @click="addTarget">加入周期目标</el-button>
       <label>轮次间隔（秒） <el-input-number v-model="period" :min="5" :max="3600" :step="5" :disabled="locked"/></label>
       <el-button type="primary" :disabled="!canStart" @click="start">启动周期采集</el-button>
       <el-button type="danger" :disabled="busy||!(cycle?.active||cycle?.state==='drain_unconfirmed')" @click="stop">停止并排空</el-button>
@@ -188,7 +201,7 @@ onBeforeUnmount(()=>{disposed=true;clear();removeStatus?.()})
     <el-alert v-if="error" :title="error" type="warning" :closable="false"/>
     <el-alert v-if="stopUncertain" :title="stopWarning" type="warning" :closable="false"/>
     <section v-if="cycle" class="status"><strong>{{states[cycle.state]}}</strong>
-      <span v-if="cycle.target">{{cycle.target.address}} · {{cycle.target.role==='PRIMARY'?'主管理':'备用'}}</span>
+      <span v-if="cycle.target">{{cycle.target.address}} · {{cycle.target.role==='PRIMARY'?'主管理':'备用'}}<template v-if="cycle.target.radio"> · Radio {{cycle.target.radio}}</template></span>
       <span>已创建轮次 {{cycle.rounds_started}}，已核对终态 {{cycle.rounds_completed}}</span>
       <span v-if="cycle.failure_reason" role="alert" data-testid="mesh-cycle-failure">{{failureLabels[cycle.failure_reason]}}；最近终态仅表示已完成的轮次，不代表本轮成功。</span>
       <el-button v-if="cycle.target" :disabled="!statusVerified" data-testid="mesh-cycle-history-target" @click="selectHistory(cycle.target)">查看此管理地址历史</el-button>
@@ -209,7 +222,11 @@ onBeforeUnmount(()=>{disposed=true;clear();removeStatus?.()})
       <el-button @click="closeHistory">关闭历史</el-button>
       <p v-if="!validHistoryRange" role="alert">请选择24小时以内的有效接收时间范围。</p>
     </section>
-    <GroundNativeMrHistory v-if="appliedHistory" :target="appliedHistory" :focused="null" :ac="operation==='ac-mesh-link'"/>
+    <V2CollectionHistoryPanel v-if="appliedHistory&&operation==='mr-channel-busy'" operation="MR_CHANNEL_BUSY"
+      :site-id="appliedHistory.siteId" :launch-id="appliedHistory.launchId" :device-id="appliedHistory.deviceId"
+      :address-id="appliedHistory.addressId" :address-role="appliedHistory.role"
+      :fixed-window="{from:appliedHistory.from,before:appliedHistory.before}" auto-load/>
+    <GroundNativeMrHistory v-else-if="appliedHistory" :target="appliedHistory" :focused="null" :ac="operation==='ac-mesh-link'"/>
     <NativeMeshLatestObservation v-for="history in histories" :key="history.deviceId" :operation="history.operation" :exact="history"/>
   </section>
 </template>

@@ -5,16 +5,61 @@ import { setActiveSiteContext,setSiteContextMode,clearSiteContext } from '../../
 import { defineComponent } from 'vue'
 const m=vi.hoisted(()=>({api:vi.fn(),start:vi.fn(),launch:'a'.repeat(32),scope:'8'}))
 vi.mock('../../platform/runtime',()=>({
-  getRuntimeConfig:()=>({hostType:'electron',v2MeshCycle:true,v2RuntimeCollectionOperations:['mr-mesh-link','ac-mesh-link'],integerPersistentReadOnly:{siteId:m.scope,launchId:m.launch}}),
+  getRuntimeConfig:()=>({hostType:'electron',v2MeshCycle:true,v2RuntimeCollectionOperations:['mr-mesh-link','ac-mesh-link','mr-channel-busy'],integerPersistentReadOnly:{siteId:m.scope,launchId:m.launch}}),
   getPlatformStatus:()=>({state:'ready'}),getPlatformRuntimeStatus:()=>({state:'ready'}),getPlatformAdapter:()=>({startV2MeshCycle:m.start}),onPlatformRuntimeStatusChanged:()=>()=>{},
 }))
 vi.mock('../../api/client',()=>({apiRequest:m.api}))
 vi.mock('./OnlineMrRealtimeView.vue',()=>({default:{template:'<div data-testid="legacy">legacy</div>'}}))
 vi.mock('./NativeMeshLatestObservation.vue',()=>({default:{props:['exact','operation'],template:'<div data-testid="verified-history">{{exact.deviceId}} {{exact.addressId}} {{exact.taskId}} {{exact.outcome}} {{exact.receiptSha256}}</div>'}}))
+vi.mock('../devices/V2CollectionHistoryPanel.vue',()=>({default:{props:['operation','deviceId','addressId','addressRole','fixedWindow'],template:'<div data-testid="channel-busy-history">{{operation}} {{deviceId}} {{addressId}} {{addressRole}} {{fixedWindow.from}}</div>'}}))
 import OnlineMrRealtimeEntry from './OnlineMrRealtimeEntry.vue'
 const select=defineComponent({props:['modelValue','disabled'],emits:['update:modelValue'],template:'<select :disabled="disabled" :value="modelValue" @change="$emit(\'update:modelValue\',$event.target.value)"><slot/></select>'})
 const button=defineComponent({props:['disabled'],emits:['click'],template:'<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>'})
 afterEach(()=>{setSiteContextMode('legacy');clearSiteContext();vi.clearAllMocks()})
+it('binds Channel Busy to a selected Radio and its own history and exact stop',async()=>{
+  setSiteContextMode('v2-product');setActiveSiteContext({site_id:'8',display_name:'Synthetic site',revision:m.launch})
+  const binding={site_id:'8',launch_id:m.launch},cycleId='e'.repeat(32)
+  const target={device_id:'21',address_id:'23',role:'BACKUP',address:'192.0.2.2',radio:2}
+  const device={device_id:21,name:'Synthetic MR',kind:'mr',org_id:null,retired:false}
+  const idle={...binding,state:'idle',active:false,cycle_id:null,target:null,period_seconds:null,rounds_started:0,rounds_completed:0,failure_reason:null,last:null}
+  let state='idle'
+  const current=()=>state==='idle'?idle:{...idle,state,active:state==='waiting',cycle_id:cycleId,target,period_seconds:30,rounds_started:1,rounds_completed:1,
+    last:{task_id:'31',session_id:'32',outcome:'OBSERVED',fact_count:2,raw_receipt_sha256:'d'.repeat(64),observed_at_ns:'1766505600123456789'}}
+  m.start.mockImplementation(async()=>{state='waiting';return {status:'accepted',cycleId}})
+  m.api.mockImplementation(async(path:string,options:RequestInit={})=>{
+    if(path.includes('/catalog/devices?')){expect(path).toContain('kind=mr');return {...binding,items:[device],has_more:false,next_cursor:null}}
+    if(path.includes('/catalog/devices/21'))return {...binding,device,addresses:{items:[{address_id:23,role:'BACKUP',address:'192.0.2.2'}],has_more:false,next_cursor:null}}
+    if(path.includes('/mesh-cycle/mr-channel-busy/stop?')){
+      expect(path).toContain('cycle_id='+cycleId);expect(options.method).toBe('POST');state='stopped';return current()
+    }
+    if(path.includes('/mesh-cycle/mr-channel-busy?'))return current()
+    if(path.includes('/mesh-cycle/mr-mesh-link?'))return idle
+    throw Error('unexpected '+path)
+  })
+  const wrapper=mount(OnlineMrRealtimeEntry,{global:{stubs:{
+    ElSelect:select,ElOption:{props:['label','value'],template:'<option :value="value">{{label}}</option>'},
+    ElInput:true,ElInputNumber:true,ElButton:button,ElDatePicker:true,ElAlert:true
+  }}})
+  try{
+    await flushPromises()
+    await wrapper.get('[aria-label="设备类别"]').setValue('mr-channel-busy');await flushPromises()
+    await wrapper.get('[aria-label="选择登记设备"]').setValue('21');await flushPromises()
+    const start=wrapper.findAll('button').find(item=>item.text()==='启动周期采集')!
+    expect(start.attributes('disabled')).toBeDefined()
+    expect(wrapper.find('[data-testid="mesh-cycle-add-target"]').exists()).toBe(false)
+    await wrapper.get('[aria-label="周期 Channel Busy Radio"]').setValue('2')
+    await start.trigger('click');await flushPromises()
+    expect(m.start).toHaveBeenCalledExactlyOnceWith({operation:'mr-channel-busy',target,periodSeconds:30})
+    expect(wrapper.text()).toContain('192.0.2.2 · 备用 · Radio 2')
+    expect(wrapper.find('[data-testid="verified-history"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="mesh-cycle-history-target"]').trigger('click')
+    await wrapper.get('[data-testid="mesh-cycle-history-query"]').trigger('click');await flushPromises()
+    expect(wrapper.get('[data-testid="channel-busy-history"]').text()).toContain('MR_CHANNEL_BUSY 21 23 BACKUP')
+    await wrapper.findAll('button').find(item=>item.text()==='停止并排空')!.trigger('click');await flushPromises()
+    expect(wrapper.text()).toContain('已停止')
+  }finally{wrapper.unmount()}
+})
+
 it('ordinary mature route selects registered backup, starts actual private cycle then shows verified latest evidence and stops exact cycle',async()=>{
   setSiteContextMode('v2-product');setActiveSiteContext({site_id:'8',display_name:'Synthetic site',revision:m.launch})
   const cycleId='b'.repeat(32),binding={site_id:'8',launch_id:m.launch}
