@@ -5,7 +5,7 @@
 - 盘点日期：2026-12-28。
 - V2 正式仓库：D:/study/NetConsole-Workspace/NetConsole。
 - V2 正式主线为 `nc-v2`。本轮源码原盘点基线为 `nc-v2@c81b6adf53109bd6c37b2ec0a1c604ff6a0581f0`。C086 和 E097 已按本地与 GitHub 独立回读一致的 `nc-v2@67340cf6407aaedf848517aad34b8a9d3e2160f5` 补录。F103、A100、B095 的本轮证据按 nc-v2@9600cd0aca37d743aeee77709f803bdefb8d2aff 核对。V2 产品版本以 `src/netconsole/core/version.py` 的 `V2_PRODUCT_VERSION` 为准。
-- V1 退役准备已启动，V1 日常生产停用尚未启动。以下接管状态依据核对基线，历史结果保留原验证范围。
+- V2 是唯一正式产品。V1 已按产品决策退出研发和生产使用范围，仅保留历史参考和归档。现场 V1 进程停用、末次采集和写入未核验。以下接管状态依据核对基线，历史结果保留原验证范围。新增主线调用链证据见 [P0 缺口清单](V2-Takeover-Gaps.md)。
 - V1 参考来源为同一仓库的冻结分支 `github/main@3c4c23fd2681a2058f00d69318fce51364ea2234`。源码标记为 `v1.5.30`，稳定发布版和现场部署版本待核实。
 - V2 开发数据根：D:/NetConsoleData-dev-v2。
 - V1 开发数据根：D:/NetConsoleData-dev。
