@@ -30,6 +30,15 @@ def _id(value: str) -> int:
         raise HTTPException(400, "invalid integer AC resource identity", headers=_NO_STORE) from None
 
 
+def _history_timestamp(value: str) -> int:
+    if re.fullmatch(r"0|[1-9][0-9]{0,18}", value) is None:
+        raise ValueError("noncanonical AC resource History timestamp")
+    parsed = int(value)
+    if parsed > (1 << 63) - 1:
+        raise ValueError("AC resource History timestamp is too large")
+    return parsed
+
+
 def _reported_states(items: list[dict]) -> dict[str, int]:
     """Count only explicit AP state in the selected immutable AC observation.
 
@@ -344,19 +353,10 @@ def install_persistent_fit_ap_resources_route(
         if (after_ns is None) != (after_task_id is None):
             raise HTTPException(400, "complete AC resource History cursor required", headers=_NO_STORE)
 
-        def timestamp(value: str, *, allow_zero: bool = False) -> int:
-            pattern = r"0|[1-9][0-9]{0,18}" if allow_zero else r"[1-9][0-9]{0,18}"
-            if re.fullmatch(pattern, value) is None:
-                raise ValueError("noncanonical AC resource History timestamp")
-            parsed = int(value)
-            if parsed > (1 << 63) - 1:
-                raise ValueError("AC resource History timestamp is too large")
-            return parsed
-
         try:
             ac, address = map(_id, (ac_id, address_id))
-            start, before = timestamp(from_ns, allow_zero=True), timestamp(before_ns, allow_zero=True)
-            after = None if after_ns is None else (timestamp(after_ns, allow_zero=True), _id(after_task_id))
+            start, before = _history_timestamp(from_ns), _history_timestamp(before_ns)
+            after = None if after_ns is None else (_history_timestamp(after_ns), _id(after_task_id))
             predecessor, snapshots, more = read_fit_ap_resource_snapshot_event_page(
                 site, ac_id=ac, address_id=address,
                 from_ns=start, before_ns=before, after=after, limit=limit,
@@ -385,6 +385,61 @@ def install_persistent_fit_ap_resources_route(
             "projection": "EXPLICIT_APID_STATE_CHANGES_ONLY_ABSENCE_IS_NOT_OFFLINE",
             "scanned_snapshots": len(snapshots), "events": projected["events"],
             "unresolved": projected["unresolved"], "has_more": more,
+            "next_cursor": ({"observed_at_ns": str(snapshots[-1]["observed_at_ns"]),
+                              "task_id": encode_id(snapshots[-1]["task_id"])} if more else None),
+        }
+
+    @app.get("/api/v2/integer/catalog/ac-fit-ap-resources/connection-history")
+    def ac_fit_ap_connection_history(
+        request: Request, response: Response, site_id: str, requested_launch_id: str,
+        ac_id: str, address_id: str, role: str, address: str, ap_mac: str,
+        from_ns: str, before_ns: str, after_ns: str | None = None, after_task_id: str | None = None,
+        limit: int = Query(16, ge=1, le=16),
+    ) -> dict:
+        response.headers.update(_NO_STORE)
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        if (site_id, requested_launch_id) != (str(site.site_id), launch_id):
+            raise HTTPException(409, "AC connection History scope changed", headers=_NO_STORE)
+        keys = [key for key, _ in request.query_params.multi_items()]
+        allowed = {"site_id", "requested_launch_id", "ac_id", "address_id", "role", "address", "ap_mac",
+                   "from_ns", "before_ns", "after_ns", "after_task_id", "limit"}
+        mac = normalize_mac_key(ap_mac)
+        if (len(keys) != len(set(keys)) or set(keys) - allowed or mac is None
+                or role not in {"PRIMARY", "BACKUP"} or not address or len(address) > 253 or "%" in address
+                or (after_ns is None) != (after_task_id is None)):
+            raise HTTPException(400, "invalid AC connection History scope", headers=_NO_STORE)
+        ac, address_key = map(_id, (ac_id, address_id))
+        try:
+            start, before = _history_timestamp(from_ns), _history_timestamp(before_ns)
+            after = None if after_ns is None else (_history_timestamp(after_ns), _id(after_task_id))
+            if not 0 <= start < before or before - start > 31 * 86400 * 10**9:
+                raise ValueError("invalid History window")
+            if after is not None and not start <= after[0] < before:
+                raise ValueError("invalid History cursor")
+        except ValueError:
+            raise HTTPException(400, "invalid AC connection History window or cursor", headers=_NO_STORE) from None
+        try:
+            _, snapshots, more = read_fit_ap_resource_snapshot_event_page(
+                site, ac_id=ac, address_id=address_key, from_ns=start, before_ns=before,
+                after=after, limit=limit, include_predecessor=False,
+            )
+        except (PermissionError, LookupError):
+            raise HTTPException(404, "AC connection History target is unavailable", headers=_NO_STORE) from None
+        except (OSError, sqlite3.DatabaseError, TypeError, ValueError, RuntimeError):
+            raise HTTPException(503, "AC connection History evidence is unavailable", headers=_NO_STORE) from None
+
+        from netconsole.application.rail_transit.v2_persistent_ac_resources import read_ac_connection_observation
+
+        observations = [read_ac_connection_observation(site, snapshot, mac=mac, role=role, address=address)
+                        for snapshot in snapshots]
+        if not site.active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        return {
+            "site_id": encode_id(site.site_id), "launch_id": launch_id,
+            "ac_id": encode_id(ac), "address_id": encode_id(address_key), "role": role, "address": address,
+            "ap_mac": mac, "from_ns": str(start), "before_ns": str(before),
+            "observations": observations,
             "next_cursor": ({"observed_at_ns": str(snapshots[-1]["observed_at_ns"]),
                               "task_id": encode_id(snapshots[-1]["task_id"])} if more else None),
         }

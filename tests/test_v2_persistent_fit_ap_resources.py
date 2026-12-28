@@ -26,6 +26,106 @@ from netconsole.repositories import v2_persistent_fit_ap_resources as resource_r
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 
 
+def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_identity(enrolled_fit_ap):  # noqa: F811
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
+    from netconsole.backend.v2_persistent_fit_ap_resources import install_persistent_fit_ap_resources_route
+
+    site, approval, *_ = enrolled_fit_ap
+    target = approval.request.target
+    ac = approval.request.ac_id
+    addresses = {"PRIMARY": "192.0.2.13", "BACKUP": "192.0.2.14"}
+    address_ids = {role: site.register_management_address(ac, role, ip) for role, ip in addresses.items()}
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+
+    def publish(index, *, role="PRIMARY", mac="0011-2233-4455", duplicate=False):
+        session = index + 100
+        observed = index * 1_000
+        endpoint = address_ids[role]
+        admission = admit_collection_task(
+            view, operation="AC_FIT_AP_RESOURCES", session_id=session, source_id=target.source_id,
+            generation_id=target.generation_id, device_id=ac, address_id=endpoint,
+            role=role, admitted_at_ns=observed - 1,
+        )
+        transition_collection_task(view, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+        transition_collection_task(view, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+        records = f"AP name IP address State Time\nAP-01 192.0.2.41 Run 12-28 15:00:0{index}\n"
+        if duplicate:
+            records += "AP-01 192.0.2.99 Offline 12-28 15:00:00\n"
+        outputs = {
+            "display wlan ap all": "AP name APID State Model Serial ID Group name Online time\n"
+                                  "AP-01 7 R/M WA6624X SN-01 default 1:00:00\n",
+            "display wlan ap all address": f"AP name IP address MAC address\nAP-01 192.0.2.41 {mac}\n",
+            "display wlan ap all radio": "AP name RID State Channel BW Usage TxPower Clients\n"
+                                        "AP-01 1 Up 149 40 27 17 0\n",
+            "display wlan ap all connection-record": records,
+        }
+        payload = capture._raw_payload(outputs)
+        resources = list(capture._resource_rows(outputs, ac, observed))
+        receipt = ac_resources._receipt(capture.IntegerAcResourceCapture(
+            site.site_id, target.source_id, target.generation_id, ac, endpoint, role, addresses[role],
+        ), session, payload, observed)
+        folder = site.directory / "raw" / "ac_fit_ap_resources" / f"session-{session}"
+        folder.mkdir(parents=True)
+        raw = folder / "1.raw"
+        raw.write_bytes(payload)
+        (folder / "1.receipt").write_bytes(receipt)
+        publish_fit_ap_resource_snapshot(
+            view, task_id=admission.task_id, session_id=session, ac_id=ac, address_id=endpoint,
+            source_id=target.source_id, generation_id=target.generation_id, observed_at_ns=observed,
+            evidence=sha256(payload).hexdigest(), resources=resources,
+        )
+        finish_collection_task(
+            view, admission, outcome="OBSERVED", fact_count=len(resources),
+            raw_receipt_sha256=sha256(receipt).hexdigest(), raw_file_id=f"{index * 2:032x}",
+            receipt_file_id=f"{index * 2 + 1:032x}",
+            raw_locator=f"ac_fit_ap_resources/session-{session}/1.raw", observed_at_ns=observed,
+        )
+        return raw
+
+    first = publish(1)
+    second = publish(2)
+    publish(3, role="BACKUP")
+    publish(4, mac="0011-2233-4466")  # Same name and APID, different physical AP.
+    publish(5, duplicate=True)
+
+    app = FastAPI()
+    token, launch = "e" * 32, "f" * 32
+    app.add_middleware(DesktopSessionMiddleware, token=token)
+    install_persistent_fit_ap_resources_route(app, view, launch)
+    path = "/api/v2/integer/catalog/ac-fit-ap-resources/connection-history"
+    primary = {"site_id": str(site.site_id), "requested_launch_id": launch, "ac_id": str(ac),
+               "address_id": str(address_ids["PRIMARY"]), "address": addresses["PRIMARY"], "role": "PRIMARY",
+               "ap_mac": "001122334455", "from_ns": "0", "before_ns": "10000"}
+    headers = {DESKTOP_SESSION_HEADER: token}
+    with TestClient(app) as client:
+        def read(params):
+            response = client.get(path, params=params, headers=headers)
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        page = read(primary | {"limit": "1"})
+        assert page["observations"][0]["record"]["device_time"] == "12-28 15:00:01"
+        cursor = page["next_cursor"]
+        observations = read(primary | {"after_ns": cursor["observed_at_ns"],
+                                       "after_task_id": str(cursor["task_id"])})["observations"]
+        assert [row["reason"] for row in observations] == [None, "AP_IDENTITY_UNPROVEN", "CONNECTION_RECORD_IDENTITY_UNPROVEN"]
+        assert observations[0]["record"] == {"ap_name": "AP-01", "apid": "7", "state": "Run",
+                                              "ip": "192.0.2.41", "device_time": "12-28 15:00:02"}
+
+        backup = read(primary | {"role": "BACKUP", "address_id": str(address_ids["BACKUP"]), "address": addresses["BACKUP"]})
+        assert backup["role"] == "BACKUP"
+        assert [row["observed_at_ns"] for row in backup["observations"]] == ["3000"]
+        reused_address = read(primary | {"address": "192.0.2.29"})["observations"]
+        assert all(row["record"] is None and row["reason"] == "AC_ENDPOINT_UNPROVEN" for row in reused_address)
+
+        first.unlink()
+        second.write_bytes(second.read_bytes() + b"tampered")
+        broken = read(primary)["observations"]
+        assert [(row["record"], row["reason"]) for row in broken[:2]] == [(None, "RAW_EVIDENCE_UNAVAILABLE")] * 2
+
+
 def test_resource_snapshot_publishes_current_history_and_restarts(enrolled_fit_ap):  # noqa: F811
     site, approval, *_ = enrolled_fit_ap
     ac_address = site.register_management_address(approval.request.ac_id, "PRIMARY", "192.0.2.13")

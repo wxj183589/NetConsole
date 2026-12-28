@@ -5,16 +5,18 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import ExitStack, closing
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from hashlib import sha256
 import json
 import re
+import sqlite3
 from threading import Event
 
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
     ApprovedV2CollectorReservation, _reserve_persistent_v2_collector,
 )
 from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import (
-    H3cAcResourceSession, IntegerAcResourceCapture,
+    CONNECTION_RECORD_COMMAND, H3cAcResourceSession, IntegerAcResourceCapture,
     capture_native_ac_fit_ap_resources, complete_ac_resource_envelope, derive_unauthenticated_ap_report, _raw_payload, _resource_rows,
 )
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object, _publish_approved_empty_pair
@@ -23,7 +25,7 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
-from netconsole.repositories.v2_persistent_collection_tasks import CollectionAdmission
+from netconsole.repositories.v2_persistent_collection_tasks import CollectionAdmission, CollectionHistoryItem
 from netconsole.repositories.v2_persistent_fit_ap_resources import (
     commit_terminal_fit_ap_resource_snapshot, read_fit_ap_resource_current, verify_fit_ap_resource_fact,
 )
@@ -253,7 +255,7 @@ def verify_ac_resource_readback(site, item, payload: bytes):
         raise ValueError("AC resource exact indexed Fact count differs")
 
 
-def verify_ac_resource_history_snapshot(site, snapshot: dict) -> None:
+def verify_ac_resource_history_snapshot(site, snapshot: dict) -> tuple[CollectionHistoryItem, bytes]:
     """Reconcile one History event snapshot with its committed Raw and Fact."""
     from netconsole.repositories.v2_persistent_collection_tasks import read_exact_persisted_task_raw
 
@@ -275,6 +277,73 @@ def verify_ac_resource_history_snapshot(site, snapshot: dict) -> None:
     if (indexed_identity != snapshot_identity or sha256(payload).hexdigest() != snapshot["evidence"]):
         raise ValueError("AC resource History snapshot differs from its exact Raw binding")
     verify_ac_resource_readback(site, item, payload)
+    return item, payload
+
+
+def read_ac_connection_observation(site, snapshot: dict, *, mac: str, role: str, address: str) -> dict:
+    """Project one connection-record observation from its exact immutable AC snapshot."""
+    from netconsole.application.rail_transit.v2_fit_ap_snapshot_events import _apid
+    from netconsole.core.ap_identity.normalizers import normalize_mac_key
+    from netconsole.parsers.h3c.ac.wlan_ap_address_parser import parse_wlan_ap_addresses
+    from netconsole.parsers.h3c.ac.wlan_ap_connection_record_parser import parse_wlan_ap_connection_record_rows
+    from netconsole.parsers.h3c.ac.wlan_ap_parser import parse_wlan_ap_list
+
+    result = {key: str(snapshot[key]) for key in ("task_id", "session_id", "observed_at_ns")}
+
+    def unavailable(reason: str) -> dict:
+        return {**result, "record": None, "reason": reason}
+
+    try:
+        item, payload = verify_ac_resource_history_snapshot(site, snapshot)
+    except (OSError, LookupError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
+        return unavailable("RAW_EVIDENCE_UNAVAILABLE")
+
+    # The address text can change while its Static address ID stays in place.
+    # Verify the requested endpoint against the original native receipt digest.
+    capture = IntegerAcResourceCapture(item.site_id, item.source_id, item.generation_id,
+                                       item.device_id, item.address_id, role, address)
+    expected = _receipt(capture, item.session_id, payload, item.observed_at_ns)
+    if item.role != role or sha256(expected).hexdigest() != item.raw_receipt_sha256:
+        return unavailable("AC_ENDPOINT_UNPROVEN")
+
+    outputs = json.loads(payload)
+    # The usual address map collapses repeated AP names. Preserve duplicates
+    # here so the proof cannot be supplied by the last of two conflicting rows.
+    addresses = [entry for line in outputs["display wlan ap all address"].splitlines()
+                 for entry in parse_wlan_ap_addresses(line).values()]
+    matches = [entry for entry in addresses if normalize_mac_key(entry.get("ap_mac")) == mac]
+    if len(matches) != 1:
+        return unavailable("AP_IDENTITY_UNPROVEN")
+    name = matches[0]["ap_name"]
+    inventory = parse_wlan_ap_list(outputs["display wlan ap all"])
+    inventory_matches = [entry for entry in inventory if entry.get("ap_name") == name]
+    if len(inventory_matches) != 1 or sum(entry.get("ap_name") == name for entry in addresses) != 1:
+        return unavailable("AP_IDENTITY_UNPROVEN")
+    apid = _apid(inventory_matches[0].get("apid"))
+    if apid is None or sum(_apid(entry.get("apid")) == apid for entry in inventory) != 1:
+        return unavailable("AP_IDENTITY_UNPROVEN")
+
+    facts = [entry for entry in snapshot["resources"] if entry.get("ap_name") == name
+             and normalize_mac_key(entry.get("ap_mac")) == mac and _apid(entry.get("apid")) == apid]
+    if len(facts) != 1:
+        return unavailable("AP_IDENTITY_UNPROVEN")
+    record_status = facts[0].get("connection_record_status")
+    if record_status != "observed":
+        return unavailable("CONNECTION_RECORD_NOT_CAPTURED" if CONNECTION_RECORD_COMMAND not in outputs
+                           else "CONNECTION_RECORD_UNAVAILABLE")
+
+    observed_at = datetime.fromtimestamp(item.observed_at_ns // 1_000_000_000, UTC)
+    records = parse_wlan_ap_connection_record_rows(outputs[CONNECTION_RECORD_COMMAND], collected_at=observed_at)
+    same_name = [entry for entry in records if entry.get("ap_name") == name]
+    if not same_name:
+        return unavailable("CONNECTION_RECORD_ABSENT")
+    if len(same_name) != 1 or same_name[0].get("ap_mac") not in (None, mac):
+        return unavailable("CONNECTION_RECORD_IDENTITY_UNPROVEN")
+    record = same_name[0]
+    return {**result, "reason": None, "record": {
+        "ap_name": name, "apid": str(apid), "state": record["connection_state"],
+        "ip": record["connection_ip"], "device_time": record["connection_time"],
+    }}
 
 
 def _current_ac_history_item(site,current,*,role):
