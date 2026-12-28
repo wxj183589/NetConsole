@@ -30,7 +30,7 @@ from netconsole.core.v2_collection_resources import ResourceBudget
 from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id, encode_id
 from netconsole.repositories.v2_persistent_ac_mesh_link import IntegerAcMeshTarget, _qualify as qualify_ac
 from netconsole.repositories.v2_ac_mesh_runtime_origins import admit_ordinary_ac_mesh
-from netconsole.repositories.v2_online_mr_sessions import admit_online_mr_round, confirm_online_mr_round
+from netconsole.repositories.v2_online_mr_sessions import admit_online_mr_round, finish_online_mr_pre_dispatch_failure
 from netconsole.repositories.v2_persistent_collection_tasks import admit_collection_task, finish_collection_task
 from netconsole.repositories.v2_persistent_mr_mesh_link import IntegerMrMeshTarget, _qualify as qualify_mr
 from netconsole.storage.v2_catalog_operator_receipt import _hex
@@ -42,10 +42,11 @@ _MAX_RETAINED = 64
 class OnlineMrRoundPreparationFailed(RuntimeError):
     """A persisted Online MR round failed before dispatch."""
 
-    def __init__(self,admission,*,confirmed):
+    def __init__(self, admission, *, error_code, confirmed):
         super().__init__("Online MR round preparation failed")
-        self.admission=admission
-        self.confirmed=confirmed
+        self.admission = admission
+        self.error_code = error_code
+        self.confirmed = confirmed
 
 
 def _is_sqlite_contention(error):
@@ -485,19 +486,26 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
     def _fail_pre_dispatch(self, site, admitted, online_session, exc):
         # Allocated IDs and partial Raw are never reused or overwritten. The
         # owner has not entered the scheduler and no credential was delivered.
+        error_code = type(exc).__name__
+        if online_session is None:
+            finish_collection_task(site, admitted, outcome="FAILED", error_code=error_code)
+            return
         try:
-            finish_collection_task(site, admitted, outcome="FAILED", error_code=type(exc).__name__)
-            if online_session is not None:
-                confirm_online_mr_round(
-                    site,online_session,launch_id=self._admission.launch_id,task_id=admitted.task_id,
-                    session_id=admitted.session_id,outcome="FAILED",fact_count=None,raw_receipt_sha256=None,
-                )
+            finish_online_mr_pre_dispatch_failure(
+                site, online_session, admitted, launch_id=self._admission.launch_id, error_code=error_code,
+            )
         except Exception as failure:
-            if online_session is not None:
-                raise OnlineMrRoundPreparationFailed(admitted,confirmed=False) from failure
-            raise
-        if online_session is not None:
-            raise OnlineMrRoundPreparationFailed(admitted,confirmed=True) from exc
+            raise OnlineMrRoundPreparationFailed(admitted, error_code=error_code, confirmed=False) from failure
+        raise OnlineMrRoundPreparationFailed(admitted, error_code=error_code, confirmed=True) from exc
+
+    def retry_online_mr_pre_dispatch_failure(self, token, session, admission, *, error_code):
+        with self._lock:
+            if self.operation != "MR_MESH_LINK" or self._cycle_reservations.get(token) != admission.device_id:
+                raise PermissionError("Online MR preparation failure reservation differs")
+            with self._admission.hold_site() as (site, _, __):
+                finish_online_mr_pre_dispatch_failure(
+                    site, session, admission, launch_id=self._admission.launch_id, error_code=error_code,
+                )
 
     def _make_owner(self, device_id: int, address_id: int, *, radio=None, online_session=None, request_sha256=None):
         from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
