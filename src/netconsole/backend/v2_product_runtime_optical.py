@@ -15,7 +15,7 @@ from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoord
 from netconsole.backend.v2_persistent_collection_admission import catalog_collection_job_id
 from netconsole.core.v2_integer_identity import SourceDeviceKey, encode_id, require_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task, read_collection_tasks, read_failed_optical_raw_binding, read_collection_history, _read_completed_raw_binding,
+    CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task, read_collection_tasks, read_failed_optical_raw_binding, read_collection_history, read_collection_history_task, _read_completed_raw_binding,
 )
 from netconsole.repositories.v2_persistent_fit_ap_target import IntegerFitApRequest, _read_current_fit_ap_address
 from netconsole.repositories.v2_persistent_fit_ap_optical import read_fit_ap_optical_current, _qualify
@@ -196,16 +196,58 @@ class RuntimeFitApOpticalOwner(ProductFitApOpticalOwner):
             if not self._used and not self._cancelled_unstarted:
                 try:
                     with self._runtime_admission.hold_site() as (site, _, __):
-                        item = self._runtime_binding.admission
-                        status = read_collection_task(site, item.task_id)
-                        if status is not None and status.state == "ADMITTED":
-                            finish_collection_task(site, item, outcome="CANCELLED", error_code="owner_stopped_before_dispatch")
-                            self._cancelled_unstarted = True
+                        self._cancel_unstarted(site)
                 except (OSError, RuntimeError, ValueError, DatabaseError):
                     self._close_unconfirmed = True
                     raise
         finally:
             self._lock.release()
+
+    def _cancel_unstarted(self, site):
+        admission = self._runtime_binding.admission
+        task = read_collection_task(site, admission.task_id)
+        if task is not None and task.state == "ADMITTED":
+            finish_collection_task(site, admission, outcome="CANCELLED", error_code="owner_stopped_before_dispatch")
+            self._cancelled_unstarted = True
+
+    def recover_dispatch(self):
+        """Confirm exact readback or revoke dispatch before it can claim the task."""
+        if not self._lock.acquire(blocking=False):
+            return False
+        admission = self._runtime_binding.admission
+        try:
+            if self._close_unconfirmed:
+                return False
+            if not self._used:
+                # run() checks the stop flag under this same lock, including
+                # when the HTTP route already selected this owner for scheduling.
+                super().request_shutdown()
+                with self._runtime_admission.hold_site() as (site, _, __):
+                    self._cancel_unstarted(site)
+                    task = read_collection_task(site, admission.task_id)
+                    history = read_collection_history_task(site, admission.task_id)
+                    if task is None or history is None or (
+                        task.task_id, task.session_id, task.operation, task.state, task.outcome,
+                        history.task_id, history.session_id, history.site_id, history.operation,
+                        history.source_id, history.generation_id, history.device_id, history.address_id,
+                        history.role, history.outcome, history.observed_at_ns, history.raw_receipt_sha256,
+                    ) != (
+                        admission.task_id, admission.session_id, admission.operation, "CANCELLED", "CANCELLED",
+                        admission.task_id, admission.session_id, admission.site_id, admission.operation,
+                        admission.source_id, admission.generation_id, admission.device_id, admission.address_id,
+                        admission.role, "CANCELLED", task.completed_at_ns, None,
+                    ):
+                        return False
+                    self._cancelled_unstarted = True
+                    return True
+            if self._readback is None or self._readback.admission != admission:
+                return False
+        finally:
+            self._lock.release()
+        # The one-use owner cannot dispatch again. This verifies terminal
+        # Tasks and History, the native Raw pair and exact admission identity.
+        evidence = self.read_collection_evidence(admission.task_id)
+        return evidence is not None
 
     @property
     def unattended_state(self):
@@ -563,10 +605,16 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
 
     def recover_target(self,dispatch,device_id,address_id,scheduler):
         with self._lock:
-            owner=self._get(dispatch,device_id,address_id).owner
-        if owner is None or (self.batch is not None and self.batch.owns_parked_owner(owner)):
+            owner = self._get(dispatch, device_id, address_id).owner
+        if self.batch is not None and self.batch.owns_parked_owner(owner):
             return False
-        return self.recover_parked_owner(owner,scheduler,device_id)
+        key = f"{self._admission.enrollment.site_id}:{device_id}"
+        if not owner.ordinary_preparation or scheduler.owns_parked_device(key, owner):
+            return self.recover_parked_owner(owner, scheduler, device_id)
+        try:
+            return owner.recover_dispatch()
+        except (OSError, RuntimeError, ValueError, DatabaseError):
+            return False
 
     def recover_prepared_target(self, dispatch, device_id, address_id):
         with self._lock:
