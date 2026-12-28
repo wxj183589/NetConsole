@@ -33,6 +33,7 @@ _COLLECTION_RAW_MAX_BYTES = 4 * 1024 * 1024
 _COLLECTION_RECEIPT_MAX_BYTES = 4096
 # Syslog segments carry metadata for up to 64 records per receipt.
 _COLLECTION_SYSLOG_RECEIPT_MAX_BYTES = 32 * 1024
+MAX_NATIVE_HEARTBEAT_SLOTS = 32
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,8 +263,6 @@ def admit_running_native_syslog_segment(site: _ReadOnlySite) -> CollectionAdmiss
     The caller already owns the admitted site/run and serialized segment.
     The same FULL Tasks transaction commits all lifecycle evidence before
     returning; no Raw file can be allocated using a partly admitted task.
-    Scheduler-owned and other finite tasks still use the ordinary three-step
-    public lifecycle.
     """
     operation = "SYSLOG"
     values = _validate_scope(site, operation, None, None, None, None, None, None)
@@ -273,6 +272,24 @@ def admit_running_native_syslog_segment(site: _ReadOnlySite) -> CollectionAdmiss
         _transition_collection_task_in_transaction(db, admission, "ADMITTED", "DISPATCH_CLAIMED")
         _transition_collection_task_in_transaction(db, admission, "DISPATCH_CLAIMED", "RUNNING")
         return admission
+
+
+def admit_running_native_heartbeat_window(
+    site: _ReadOnlySite, *, slot_count: int, source_id: int, generation_id: int,
+    device_id: int, address_id: int, role: str,
+) -> tuple[CollectionAdmission, ...]:
+    """Commit every slot in one preflighted, single-target Heartbeat window."""
+    if type(slot_count) is not int or not 1 <= slot_count <= MAX_NATIVE_HEARTBEAT_SLOTS:
+        raise ValueError("Heartbeat admission requires a bounded slot count")
+    operation = "HEARTBEAT"
+    values = _validate_scope(site, operation, None, source_id, generation_id, device_id, address_id, role)
+    stamp = _positive(time_ns(), "admitted_at_ns")
+    with _tasks_transaction(site) as db:
+        admissions = tuple(_insert_collection_admission(db, values, operation, role, stamp) for _ in range(slot_count))
+        for admission in admissions:
+            _transition_collection_task_in_transaction(db, admission, "ADMITTED", "DISPATCH_CLAIMED")
+            _transition_collection_task_in_transaction(db, admission, "DISPATCH_CLAIMED", "RUNNING")
+        return admissions
 
 
 def bind_existing_collection_task(
