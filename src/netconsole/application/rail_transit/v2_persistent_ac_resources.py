@@ -312,6 +312,9 @@ def read_ac_connection_observation(site, snapshot: dict, *, mac: str, role: str,
     if capture is None or (capture.role, capture.approved_address) != (role, address):
         return unavailable("AC_ENDPOINT_UNPROVEN")
 
+    if mac == "000000000000" or int(mac[:2], 16) & 1:
+        return unavailable("AP_IDENTITY_UNPROVEN")
+
     outputs = json.loads(payload)
     # The usual address map collapses repeated AP names. Preserve duplicates
     # here so the proof cannot be supplied by the last of two conflicting rows.
