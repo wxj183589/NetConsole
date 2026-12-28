@@ -449,7 +449,7 @@ let nativeResourceDetailRequest: AbortController | undefined
 const nativeFitApDetailFields = [
   ['ap_mac', 'AP MAC'], ['ap_ip', 'AP IP'], ['model', '型号'], ['serial_number', '序列号'],
   ['group_name', 'AC 分组'], ['state_raw', 'AC 报告状态'], ['state_display', '状态说明'], ['online_time', '在线时长'],
-  ['connection_record_status', '连接记录证据状态'], ['connection_state', '连接记录状态'],
+  ['connection_state', '连接记录状态'],
   ['connection_ip', '连接记录 IP'], ['connection_time', '设备建链时间'], ['resolved_time', '解析建链时间'],
   ['rid1_status', 'Radio 1 状态'], ['rid1_channel', 'Radio 1 信道'], ['rid1_bandwidth', 'Radio 1 带宽'],
   ['rid1_usage', 'Radio 1 占用率'], ['rid1_tx_power', 'Radio 1 发射功率'], ['rid1_clients', 'Radio 1 客户端'],
@@ -458,6 +458,19 @@ const nativeFitApDetailFields = [
   ['rid3_status', 'Radio 3 状态'], ['rid3_channel', 'Radio 3 信道'], ['rid3_bandwidth', 'Radio 3 带宽'],
   ['rid3_usage', 'Radio 3 占用率'], ['rid3_tx_power', 'Radio 3 发射功率'], ['rid3_clients', 'Radio 3 客户端'],
 ] as const
+const nativeFitApConnectionStatus = computed(() => {
+  const resource = nativeResourceDetail.value?.resource
+  switch (resource?.connection_record_status) {
+    case 'observed':
+      return resource.connection_record_observed === true
+        ? '本次回显已匹配连接记录' : '本次回显未匹配到该 AP 的连接记录'
+    case 'unsupported_or_rejected': return '连接记录命令不受支持或被拒绝'
+    case 'unparseable': return '连接记录回显无法解析'
+    case 'not_captured':
+    case undefined: return '本次未采集连接记录'
+    default: return '连接记录证据状态未知'
+  }
+})
 let nativeAcRequest: AbortController | undefined
 let nativeApRequest: AbortController | undefined
 let nativeDetailRequest: AbortController | undefined
@@ -2367,11 +2380,14 @@ function formatBytes(value: number): string {
             <p v-if="nativeResourceDetailBusy">正在读取本次 AC 资源详情…</p>
             <el-alert v-if="nativeResourceDetailError" :title="nativeResourceDetailError" type="warning" :closable="false" />
             <template v-if="nativeResourceDetail">
+              <p v-if="nativeAcResourceAddress">AC 地址：{{ nativeAcResourceAddress.role === 'PRIMARY' ? '主管理' : '备用' }} · {{ nativeAcResourceAddress.address }}</p>
               <p v-if="nativeResourceDetail.status === 'unknown'">详情未知：{{ nativeResourceDetail.reason === 'current_absent' ? '当前 AC 尚无完整资源观测' : '资源详情不可用' }}</p>
               <p v-else-if="nativeResourceDetail.status === 'ambiguous'">详情有歧义：当前 AC 观测中的 AP 名称不唯一，未关联字段。</p>
               <template v-else-if="nativeResourceDetail.resource">
                 <p>观测时间：{{ nativeObservationTime(nativeResourceDetail.observed_at_ns || '') }}</p>
                 <dl class="native-fit-ap-detail-fields">
+                  <dt>连接记录证据状态</dt>
+                  <dd data-testid="native-fit-ap-connection-status">{{ nativeFitApConnectionStatus }}</dd>
                   <template v-for="[field,label] in nativeFitApDetailFields" :key="field">
                     <template v-if="nativeResourceDetail.resource[field] != null && nativeResourceDetail.resource[field] !== ''">
                       <dt>{{ label }}</dt><dd>{{ nativeResourceDetail.resource[field] }}</dd>

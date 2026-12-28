@@ -1764,7 +1764,11 @@ it.each(['retry', 'AC switch', 'address switch', 'batch address reads'] as const
       filtered_total_count: 0, reported_states: { running: 0, offline: 0, other_known: 0, unknown: 0 }, next_cursor: null }
   }
   function resourceFor(acId: number, addressId: number, fitApId: number) {
-    return { ...currentFor(acId, addressId), fit_ap_id: fitApId, resource: { model: 'AP model ' + acId + '/' + addressId + '/' + fitApId } }
+    return { ...currentFor(acId, addressId), fit_ap_id: fitApId, resource: {
+      model: 'AP model ' + acId + '/' + addressId + '/' + fitApId,
+      connection_record_status: 'observed',
+      ...(addressId === 121 ? { connection_record_observed: true, connection_state: 'Run' } : {}),
+    } }
   }
   mocks.nativeBinding = scope
   mocks.acResourceBatchSupported = scenario === 'batch address reads'
@@ -1810,6 +1814,9 @@ it.each(['retry', 'AC switch', 'address switch', 'batch address reads'] as const
       expect(panel().text()).not.toContain('AP model 21/121/31')
       finishCurrent(currentFor(21, 125)); await flushPromises()
       expect(panel().text()).toContain('AP model 21/125/31')
+      expect(panel().text()).toContain('备用 · 192.0.2.25')
+      expect(panel().get('[data-testid="native-fit-ap-connection-status"]').text()).toBe('本次回显未匹配到该 AP 的连接记录')
+      expect(panel().text()).not.toContain('Run')
     } else if (scenario === 'batch address reads') {
       const finishBatchAddresses: ((value: ReturnType<typeof inventoryDetail>) => void)[] = []
       for (let index = 0; index < 2; index++) {
@@ -1834,6 +1841,21 @@ it.each(['retry', 'AC switch', 'address switch', 'batch address reads'] as const
     expect(readDetail().attributes('disabled')).toBeUndefined()
 
     if (scenario === 'retry') {
+      const connectionStatus = () => panel().get('[data-testid="native-fit-ap-connection-status"]').text()
+      expect(panel().text()).toContain('主管理 · 192.0.2.21')
+      expect(connectionStatus()).toBe('本次回显已匹配连接记录')
+      expect(panel().text()).toContain('Run')
+      const result = resourceFor(21, 121, 31)
+      for (const [fields, label] of [
+        [{}, '本次未采集连接记录'],
+        [{ connection_record_status: 'unsupported_or_rejected' }, '连接记录命令不受支持或被拒绝'],
+        [{ connection_record_status: 'unparseable' }, '连接记录回显无法解析'],
+      ] as const) {
+        mocks.getNativeFitApResourceDetail.mockResolvedValueOnce({ ...result, resource: { model: result.resource.model, ...fields } })
+        await click('读取当前 AC 资源详情')
+        expect(connectionStatus()).toBe(label)
+        expect(panel().text()).not.toContain('Run')
+      }
       mocks.getNativeFitApResourceDetail.mockRejectedValueOnce(new Error('Selected observation unavailable'))
       await click('读取当前 AC 资源详情')
       expect(panel().text()).toContain('详情暂不可读')
