@@ -1540,7 +1540,8 @@ def test_live_static_catalog_mr_exact_owner_readback_is_not_broad_history_grant(
 
 @pytest.mark.parametrize("native_mr", ["MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"], indirect=True)
 @pytest.mark.parametrize(
-    "terminal_fault", [None, "busy_after_close", "partial_raw_then_busy", "deferred_then_busy", "unconfirmed_close"],
+    "terminal_fault", [None, "busy_after_close", "partial_raw_then_busy", "deferred_then_busy",
+                       "unconfirmed_close", "unconfirmed_close_busy"],
 )
 def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(native_mr, monkeypatch, terminal_fault):
     from fastapi import FastAPI
@@ -1639,7 +1640,10 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         assert credential_provider(slot).slot==slot
         host.stop = stop
         yield host
-        if terminal_fault == "unconfirmed_close" or cycle_close_pending:
+        if terminal_fault == "unconfirmed_close_busy" or (channel_busy and cycle_close_pending):
+            history_lock = connect(site.directory / "history.sqlite3", isolation_level=None, check_same_thread=False)
+            history_lock.execute("BEGIN IMMEDIATE")
+        if terminal_fault in {"unconfirmed_close", "unconfirmed_close_busy"} or cycle_close_pending:
             raise HostFitApSshCloseUnconfirmed("fixture has no positive exit yet", positive_exit.is_set)
         if lock_history_after_close:
             history_lock = connect(site.directory / "history.sqlite3", isolation_level=None, check_same_thread=False)
@@ -1725,6 +1729,20 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
                 expected = "RAW_ONLY"
             else:
                 assert fixed._parked_guard is not None
+                if terminal_fault == "unconfirmed_close_busy":
+                    with closing(site._open("tasks")) as db:
+                        assert db.execute("SELECT state FROM tasks WHERE task_id=?", (task_id,)).fetchone() == ("RUNNING",)
+                    history_lock.close()
+                    history_lock = None
+                    assert TestClient(app).post(recovery, params=params, headers=headers).json()["status"] == "unconfirmed"
+                    assert fixed._parked_guard is not None
+                    retained.write_bytes(payload + b" ")
+                    positive_exit.set()
+                    try:
+                        assert TestClient(app).post(recovery, params=params, headers=headers).json()["status"] == "unconfirmed"
+                        assert fixed._parked_guard is not None
+                    finally:
+                        retained.write_bytes(payload)
                 positive_exit.set()
                 expected = "FAILED"
             assert TestClient(app).post(recovery, params=params, headers=headers).json()["status"] == "drained"
@@ -1883,6 +1901,9 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
                 parked = wait_cycle(lambda state: state["state"] == "drain_unconfirmed")
                 assert parked["rounds_started"] == 1 and parked["rounds_completed"] == 0
                 assert not owner.cycle.shutdown_drained and start_cycle("6" * 32) == "failed"
+                history_lock.close()
+                history_lock = None
+                assert stop_cycle(new_cycle).status_code == 202
                 positive_exit.set()
                 assert stop_cycle(new_cycle).status_code == 200
                 recovered = wait_cycle(lambda state: state["state"] == "partial")
