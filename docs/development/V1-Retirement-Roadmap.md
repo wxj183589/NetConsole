@@ -4,7 +4,7 @@
 
 ## 当前结论
 
-R0 基线和保全准备、R1 P0 原生接管均在推进中，尚未完成。当前 nc-v2 检查点为 ac47e5fe57a94f4c2f52e6dc02f02f62aa7e7626，GitHub 远端已独立回读到相同 SHA，本地与远端同步。Heartbeat Current consumer、E081 Vehicle History、D078 CSV 续导、C072 resume 与 F087 snapshot 修复已进入已推送主线；A079 MR/MESH recovery 的提交去向单独核对，不以测试通过代替集成证据。P0-11 Current 回读与单任务终态修复已有调用链，resident plan/scheduler lease 冷启动恢复调用链未找到。C072 12-column resume fix、F087 threshold/version snapshot 与 PathResolver authority 修复已进入并推送至 nc-v2@ac47e5fe；F087 仍未实现 P0-17 predicate。V1 历史批量导入暂缓。开发数据根仅做一级元数据观察，生产根未访问，原始资产未形成清单。候选基线 11-file suite 记录为 393 passed / 11 failed，11 项失败在固定干净 aa9 基线的相同节点复现。F087 focused 167 passed / 1 skipped，Renderer 4 files 10 passed，vue-tsc PASS。V1 未达到停止正式使用门槛，未进入 R4。
+R0 基线和保全准备、R1 P0 原生接管仍在推进，V1 尚未停止日常生产使用，也未达到退役门槛。当前核对点为 nc-v2@5bb0692128923c110d47ef8ac18bf8b80797a3cf，GitHub 远端独立回读一致。A081 接管文档基线、B076 Quick Ping Raw 保存入口、D080 设备导入组织 org_id 回读校验已进入主线；B077 源提交 1daf73dec 的 Quick Ping checkpoint 恢复补丁与主线提交 5bb069212 的代码树一致，恢复路径新增唯一/精确/未领取 collection admission 检查。P0-07 仍为 PARTIAL，因为全业务 Raw/History 查询、回放、导出和长周期验证未闭环。P0-19 的组织回读已修复，工程字段显式清除和现场 CSV 适配仍有缺口。resident Heartbeat plan/scheduler lease 恢复、P0-17 predicate、P0-18 MR Current producer 与车辆历史闭环、V1 历史资产清单、Windows/真实设备/长稳验收仍待完成。V1 数据根和原始资产本轮没有读取或变更。
 
 ## 阶段路线
 
@@ -21,7 +21,7 @@ R0 基线和保全准备、R1 P0 原生接管均在推进中，尚未完成。�
 - 完成四库、整数身份和统一采集引擎的正式调用链。
 - 完成 AC/FIT-AP、交换机/LLDP、轨旁 AP、Syslog、Quick Ping、Heartbeat、MESH、MR、History/Raw、设备管理和导出。
 - 完成无人值守的启动、停止、排空、归档、恢复和父子任务生命周期。
-- ac47e5fe 检查点包含 B075 Heartbeat Current consumer、E081 Native Vehicle History（含 MR Channel Busy History）、D078 CSV 续导、C072 12-column resume fix 与 F087 threshold/version snapshot、PathResolver authority 修复。上述主线已推送并独立回读。A079 MR/MESH recovery 的任务分支定向测试证据为 48 passed，是否进入该检查点应按提交图单独核验。resident Heartbeat plan/scheduler lease 恢复、P0-17 predicate、P0-19 org_id 目标组织回读校验和工程字段清除语义、P0-18 MR Current 来源、现场 CSV 分布/权限、V1 历史批量导入（暂缓）仍待处理或确认。
+- 5bb069212 检查点包含 B075 Heartbeat Current consumer、E081 Native Vehicle History（含 MR Channel Busy History）、D078 CSV 续导、D080 org_id 事务读回校验、B076 Quick Ping Raw 保存入口及 B077 Quick Ping checkpoint 恢复校验，并包含 C072/F087 既有修复。B077 源提交 1daf73dec 与主线 5bb069212 的代码树一致。P0-07 全业务 Raw/History 消费者仍 PARTIAL。P0-19 组织读回已修复，工程字段显式清除仍待实现/验收。resident Heartbeat plan/scheduler lease 恢复、P0-17 predicate、P0-18 MR Current 来源、现场 CSV 分布/权限和 V1 历史批量导入（暂缓）仍待处理。
 - 退出条件：每项成熟业务达到源码闭环、定向测试和正式入口，并记录仍待环境验收的边界。
 
 ### R2：产品和环境替代

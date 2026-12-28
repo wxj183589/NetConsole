@@ -4,7 +4,7 @@
 
 - 盘点日期：2026-12-28。
 - V2 正式仓库：D:/study/NetConsole-Workspace/NetConsole。
-- V2 正式主线：nc-v2，本轮核对基线为 ac47e5fe57a94f4c2f52e6dc02f02f62aa7e7626；github/nc-v2 已独立回读到相同 SHA，本地与远端同步。
+- V2 正式主线：nc-v2，本轮核对基线为 5bb0692128923c110d47ef8ac18bf8b80797a3cf；github/nc-v2 已独立回读到相同 SHA，本地与远端同步。
 - V1 参考来源：Workspace 内未发现独立 V1 checkout；使用同一仓库冻结的 github/main@3c4c23fd2681a2058f00d69318fce51364ea2234。版本文件标记为 v1.5.30，该标记不是已验证的稳定发布版或现场部署版本。
 - 本资料绝对路径：D:/study/NetConsole-Workspace/NetConsole/docs/development/V1-V2-Feature-Mapping.md。
 - V2 开发数据根：D:/NetConsoleData-dev-v2。
@@ -38,7 +38,7 @@ V1 代码仅作为只读参考。D:/NetConsoleData-dev 与 D:/NetConsoleData-dev
 | MESH | B | E | src/netconsole/services/mesh_*；src/netconsole/services/mr_mesh_identity_shadow.py | tests/test_ac_mesh_link_*；tests/test_vehicle_mr_* | 真实原始日志、离线回放和现场数据规模 |
 | MR 在线与离线分析 | B | E | src/netconsole/services/online_mr_*；src/netconsole/services/vehicle_mr_*；src/netconsole/storage/mr_db.py | tests/test_vehicle_mr_*；tests/test_d31_online_mr_late_raw.py；tests/test_d33_online_mr_main_link_time.py | 大文件流式、原始证据保全和真实车辆数据 |
 | Syslog | B | B | src/netconsole/services/v2_syslog_history_replay.py；src/netconsole/storage/v2_syslog* | tests/test_v2_syslog_*；tests/test_v2_product_syslog_* | 真实 UDP、重启恢复、长期写入和 Windows |
-| Quick Ping | B | B | src/netconsole/storage/v2_integer_quick_ping.py；apps/desktop_renderer/src/api/v2IntegerUnattended.ts | tests/test_v2_quick_ping_product.py；tests/test_v2_product_quick_ping_* | 多 IP、持续任务和真实网络质量 |
+| Quick Ping | B | B | src/netconsole/storage/v2_integer_quick_ping.py；apps/desktop_renderer/src/api/v2IntegerUnattended.ts；apps/desktop_renderer/src/views/rail-transit/QuickPingPage.vue；src/netconsole/application/rail_transit/v2_machine_transfer.py | tests/test_v2_quick_ping_product.py；tests/test_v2_product_quick_ping_*；apps/desktop_renderer/src/views/rail-transit/QuickPingPage.test.ts；tests/test_v2_machine_transfer.py（test_quick_ping_checkpoint_recovers_exact_admission_after_checkpoint_gap）；B076 Raw 入口已进 5620c8388，B077 源 1daf73dec 与主线 5bb069212 代码树一致并补唯一/精确/未领取 QUICK_PING collection admission 恢复核验；本轮未重跑 | 长周期无人值守、真实网络和跨重启历史访问仍待验收 |
 | Heartbeat | B | A（计划生命周期）；B（Current） | src/netconsole/backend/v2_persistent_heartbeat.py；src/netconsole/backend/v2_product_runtime_heartbeat_recovery.py；src/netconsole/repositories/v2_persistent_heartbeat_facts.py；src/netconsole/backend/v2_persistent_catalog.py；apps/desktop_renderer/src/views/rail-transit/GroundNativeStartPlan.vue | tests/test_v2_product_runtime_heartbeat.py；tests/test_v2_persistent_heartbeat_routes.py；tests/test_v2_saved_unattended_plan_route.py；apps/desktop_renderer/src/views/rail-transit/HeartbeatPage.test.ts；tests/test_v2_persistent_mr_mesh_link.py 覆盖相邻 MR/MESH 恢复，不是 Heartbeat 计划恢复证据 | B075 Current consumer 和页面读回有主线代码/测试文件证据。Admission 冷启动恢复针对 prior Heartbeat 单任务终态；Saved Plan 可读、可存并需显式启动。未找到 resident multi-car 计划与 scheduler lease 的冷启动恢复调用链。A079 MR/MESH recovery 已在候选检查点验证 48 passed；远端集成状态以 A079 独立任务分支/合入记录核对，不能由此测试结果推定。现场数据待验证 |
 | Timeline / 统一时间轴 | C | E | src/netconsole/core/v2_history_index_scope.py；History、MR 和 MESH 服务 | tests/test_v2_vehicle_history_location.py；E080 回放定向测试 68 passed | AP 接入事件已纳入多来源回放并保留时间精度与 Raw 定位；Heartbeat、Quick Ping、Syslog、MESH、MR、车辆及异常仍需完整统一和正式调用链验收 |
 | 设备诊断 | B | D | src/netconsole/services/diagnostic_download_service.py；V2DeviceDiagnosticPanel.vue | tests/test_diagnostic_*；tests/test_v2_runtime_diagnostics.py | Windows 真实设备、诊断文件和凭据边界 |
@@ -48,13 +48,14 @@ V1 代码仅作为只读参考。D:/NetConsoleData-dev 与 D:/NetConsoleData-dev
 | 无人值守 | B | A | src/netconsole/core/v2_collection_scheduler.py；src/netconsole/core/v2_unattended_plan_contract.py；src/netconsole/backend/v2_persistent_catalog.py；src/netconsole/backend/v2_product_runtime_admission.py | tests/test_v2_saved_unattended_plan_route.py；tests/test_v2_unattended_cycle_owner.py；tests/test_v2_persistent_mr_mesh_link.py；tests/test_v2_product_runtime_heartbeat.py | 有持久保存方案及显式读取/启动控制。MR/MESH pre-dispatch recovery 代码与测试见 A079 任务分支，定向测试证据为 48 passed；是否进入 ac47e5fe 检查点应按提交图核验。未发现 resident plan/scheduler lease 冷启动恢复调用链；其他来源统一接管、72 小时长稳和 Windows 实机仍待完成 |
 | 设备配置下发与保存 | C | D | V1 `github/main`：ConfigCollectionView.vue → configCollection.ts → config_collection_router.py → ConfigCollectionWebService → `config_web_save_force` Job → ConfigLifecycleService；V2：ConfigCollectionEntry.vue → ConfigCollectionNativeWorkspace.vue → `v2ConfigSnapshot.ts` → `v2_product_runtime_config_snapshot.py` | `tests/test_config_collection_web_api.py`；`tests/test_config_lifecycle_service.py`；`ConfigCollectionView.test.ts`；D074 audit 155 Python / 31 Renderer tests passed | V1 旧链只固定执行 `save force`，限 H3C 且 `work_scope_status=included`，最多 50 台，预览/确认 token+digest 单次消费，Task 在设备间检查点恢复；仅保存命令 Raw audit，不生成 saved-configuration snapshot。V2 Product 入口切到只读整数身份 ConfigSnapshot Owner，没有写入 Task/Owner。AC Action Plan 仅允许两项固定 AC 动作且规范明确排除 standalone save-force；Profile `controlled_write` 目前仅允许设备 SFTP。V2 standalone save-force 的设备 kind 范围与持久审计/Task 语义待产品决策 |
 | History / Raw | B | B | src/netconsole/services/history_store.py；src/netconsole/services/raw_capture.py；history_export_service.py | tests/test_v2_product_tasks_history_exact.py；tests/test_audit_raw_registry_reconciliation.py | 全业务消费者一致性、历史导出和大规模性能 |
-| Excel 导入导出 | B | D/E | src/netconsole/services/v2_v1_device_csv_adapter.py；src/netconsole/repositories/v2_persistent_device_import.py；apps/desktop_renderer/src/views/devices/DeviceBatchImportDialog.vue；src/netconsole/services/excel_stream_exporter.py；docs/export/ | tests/test_v2_device_batch_import.py；tests/test_v2_device_import_workbook.py；apps/desktop_renderer/src/views/devices/DeviceBatchImportDialog.test.ts | D078 续导语义及拒绝 V1 设备 ID 创建导入已进入 nc-v2@ac47e5fe。当前发现事务回读虽取得 org_id，但未校验是否等于目标组织。__CLEAR__ 仅清除主/备用地址，工程字段空值保留且不支持该标记。V1 历史数据批量导入仍暂缓；真实 CSV 分布、权限和报告格式待验收 |
+| Excel 导入导出 | B | D/E | src/netconsole/services/v2_v1_device_csv_adapter.py；src/netconsole/repositories/v2_persistent_device_import.py；apps/desktop_renderer/src/views/devices/DeviceBatchImportDialog.vue；src/netconsole/services/excel_stream_exporter.py；docs/export/ | tests/test_v2_device_batch_import.py；tests/test_v2_device_import_workbook.py；apps/desktop_renderer/src/views/devices/DeviceBatchImportDialog.test.ts；D080 cb0ce3b7c 已进 26d2582af，事务读回校验目标 org_id；已有主线定向结果 63 passed、1 warning，本轮未重跑 | 工程属性显式清除语义、真实 CSV 分布/权限/凭据边界和报表格式待核验；V1 历史批量导入暂缓 |
 | 报表与数据库维护工具 | B | E/D | src/netconsole/services/*report*；scripts/storage/；docs/export/ | tests/test_export_*；tests/storage/* | 正式 Electron 入口、追溯和大数据量验收 |
 | V1 原始日志、数据库和现场工具 | G | RC | 冻结 github/main；开发根仅有一级元数据观察，生产根未访问 | 冻结源码 SHA 和 v1.5.30 源码版本标记已核实；稳定发布版和现场部署版本待核实；数据库与原始日志未读取 | MR 原始日志、Syslog、MESH、Heartbeat、Timeline、数据库及工具实物清单、校验和、归档位置与恢复演练均未验证；不递归扫描或复制 V1 数据根 |
 
 ## 当前判断
 
-- 已具备较完整 V2 原生代码的领域集中在四库、整数身份、设备管理、无人值守、AC/FIT-AP、交换机/LLDP、Syslog、Quick Ping、Heartbeat、MR/MESH、History/Raw 和导出。
-- Timeline、车辆管理、车辆质量以及跨来源统一回放按 C 处理，不能因局部页面或测试存在而标记为完整接管。
-- 所有 B 项仍需 Windows、真实设备、真实数据或长稳验收。
-- G 类资产在 V1 退役前保持只读保留。
+- 当前核对基线为 nc-v2@5bb0692128923c110d47ef8ac18bf8b80797a3cf，与 github/nc-v2 一致。A081 文档证据、B076 Quick Ping Raw 保存入口、D080 目标组织读回校验及 B077 Quick Ping checkpoint gap 恢复校验均已进入主线。
+- Quick Ping Raw 保存与 checkpoint recovery 已进入正式调用链，恢复时精确核验 collection admission。History/Raw 全业务消费者、统一时间轴和导出闭环仍需继续核验，不能据单项恢复补丁标记完成。
+- P0-19 目标组织 org_id 读回校验已修复；工程属性显式清除、真实 CSV 分布/权限及历史批量数据接入仍未完成。
+- Resident Heartbeat plan/scheduler lease 恢复、P0-17 轨旁 AP 统一异常判定、P0-18 MR Current producer 与车辆历史闭环、Windows/真实设备/长稳验收仍未完成。
+- V1 代码、数据库、原始日志和现场工具继续只读保留。当前没有达到停止日常生产使用 V1 的退役条件。
