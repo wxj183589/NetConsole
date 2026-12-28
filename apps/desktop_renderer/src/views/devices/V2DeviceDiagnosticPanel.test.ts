@@ -276,6 +276,48 @@ describe('V2 device diagnostic entry', () => {
     expect(wrapper.get(historySection).text()).toContain('备用 192.0.2.42')
   })
 
+  it('shows the confirmed batch result and History after paging unrelated device ports', async () => {
+    m.readHistory.mockResolvedValueOnce(page([rawOnly]))
+    let finish!: () => void
+    m.batch.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ status: 'completed', items: [
+        { device_id: deviceId, address_id: '42', status: 'raw_only', task_id: rawOnly.task_id,
+          session_id: rawOnly.session_id, raw_receipt_sha256: receipt },
+      ] })
+    }))
+    const wrapper = open()
+    await wrapper.findAll('input[type=checkbox]')[1]!.setValue(true)
+    await click(wrapper, '采集所选地址')
+    await wrapper.setProps({ detail: { ...detail, ports: { ...detail.ports, items: [{ port_id: 55, name: 'GE1/0/1' }] } } })
+    finish()
+    await flushPromises()
+    expect(wrapper.text()).toContain('1 / 1 个目标已返回可核验结果')
+    expect(wrapper.get(historySection).text()).toContain('备用 192.0.2.42')
+    expect(wrapper.get(historySection).text()).toContain(rawOnly.task_id)
+  })
+
+  it('rejects the late result if the submitted address changes and then returns to its old value', async () => {
+    let finish!: () => void
+    m.batch.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ status: 'completed', items: [
+        { device_id: deviceId, address_id: '42', status: 'raw_only', task_id: rawOnly.task_id,
+          session_id: rawOnly.session_id, raw_receipt_sha256: receipt },
+      ] })
+    }))
+    const wrapper = open()
+    await wrapper.findAll('input[type=checkbox]')[1]!.setValue(true)
+    await click(wrapper, '采集所选地址')
+    await wrapper.setProps({ detail: { ...detail, addresses: { ...detail.addresses, items: [
+      detail.addresses.items[0]!, { ...detail.addresses.items[1]!, address: '192.0.2.99' },
+    ] } } })
+    await wrapper.setProps({ detail })
+    finish()
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('批量诊断完成')
+    expect(wrapper.find(historySection).exists()).toBe(false)
+    expect(m.readHistory).not.toHaveBeenCalled()
+  })
+
   it('discards a late single result after switching A → B → A and keeps the in-flight collection locked', async () => {
     let finish!: () => void
     m.collect.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ status: 'raw_only' }) }))

@@ -70,15 +70,19 @@ watch([() => props.siteId, () => props.launchId, () => props.detail.site_id, () 
   batchGeneration.value++
 }, { flush: 'sync' })
 watch(() => addresses.value.map(row => [identity(row.address_id), row.role, row.address] as const), (current, previous) => {
-  batchGeneration.value++
   const sameAddress = (id: string) => {
     const selected = current.find(row => row[0] === id)
     const before = previous.find(row => row[0] === id)
     return selected && before && selected[1] === before[1] && selected[2] === before[2]
   }
   if (!sameAddress(selectedAddressId.value)) selectedAddressId.value = ''
-  selectedBatchAddressIds.value = selectedBatchAddressIds.value.filter(sameAddress)
-  batchItems.value = batchItems.value.filter(item => sameAddress(item.address_id))
+  const remaining = selectedBatchAddressIds.value.filter(sameAddress)
+  if (remaining.length !== selectedBatchAddressIds.value.length) {
+    batchGeneration.value++
+    selectedBatchAddressIds.value = remaining
+    batchItems.value = batchItems.value.filter(item => sameAddress(item.address_id))
+    batchStatus.value = ''
+  }
 }, { flush: 'sync' })
 watch([selectedAddressId, retired], ([, isRetired], [, wasRetired]) => {
   if (isRetired && !wasRetired) {
