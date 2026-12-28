@@ -93,9 +93,11 @@ function openMeshMode(mode:'local'|'peer'){if(meshTarget.value){reset();meshMode
 let epoch=0
 let controller:AbortController|null=null
 let rawRequest:AbortController|undefined
+let opticalRawSaveCheck:AbortController|undefined
 function reset(keepSources=false) {
   channelBusyRequest?.abort();channelBusyRequest=undefined;channelBusyFacts.value=undefined;channelBusyLoading.value=undefined;channelBusyError.value=''
   rawRequest?.abort(); rawRequest=undefined
+  opticalRawSaveCheck?.abort(); opticalRawSaveCheck=undefined
   meshMode.value=null
   localOptical.value=false;localOpticalPage.value=undefined;localOpticalCursor.value=null
   if(!keepSources){sourceChoice.value='';returnedSources.value=[]}
@@ -392,7 +394,17 @@ function nativeOpticalRawBinding(item: V2CollectionHistoryItem) {
     || (item.outcome === 'OBSERVED'
       ? typeof item.fact_count !== 'number' || !Number.isSafeInteger(item.fact_count) || item.fact_count < 0
       : item.fact_count !== null)) return undefined
-  return { taskId, sessionId, expectedState, receipt }
+  return { key: { siteId: key.siteId, launchId: key.launchId }, taskId, sessionId, expectedState, receipt }
+}
+
+async function matchesNativeOpticalRawTask(
+  item: V2CollectionHistoryItem, binding: NonNullable<ReturnType<typeof nativeOpticalRawBinding>>, signal: AbortSignal,
+) {
+  const { key, taskId, sessionId, expectedState } = binding
+  const status = await getV2CollectionTaskStatus(key, taskId, signal)
+  return !!status && status.site_id === key.siteId && status.launch_id === key.launchId && status.operation === 'FIT_AP_OPTICAL'
+    && status.task_id === taskId && status.session_id === sessionId
+    && status.state === expectedState && status.outcome === item.outcome && status.fact_count === item.fact_count
 }
 
 function nativeMrArchiveRawBinding(item:V2CollectionHistoryItem):NativeMrArchiveRawTarget|undefined {
@@ -426,13 +438,9 @@ async function replay(item: V2CollectionHistoryItem) {
     if(nativeMrBinding) {
       payload=await getNativeMrArchiveRawEvidence(nativeMrBinding,request.signal)
     } else if (binding) {
-      const status = await getV2CollectionTaskStatus(key, binding.taskId, request.signal)
+      const matches = await matchesNativeOpticalRawTask(item, binding, request.signal)
       if (!stillCurrent()) return
-      if (!status || status.site_id !== key.siteId || status.launch_id !== key.launchId || status.operation !== 'FIT_AP_OPTICAL'
-        || status.task_id !== binding.taskId || status.session_id !== binding.sessionId
-        || status.state !== binding.expectedState || status.outcome !== item.outcome || status.fact_count !== item.fact_count) {
-        throw new Error(fitApOpticalHistoryLabel('taskMismatch'))
-      }
+      if (!matches) throw new Error(fitApOpticalHistoryLabel('taskMismatch'))
       payload = await getV2CollectionHistoryRawEvidence(key, binding.taskId, binding.receipt, request.signal)
     } else {
       if (!item.raw_receipt_sha256) throw new Error('未登记 Raw 收据摘要，不读取该证据。')
@@ -456,13 +464,26 @@ async function replay(item: V2CollectionHistoryItem) {
 async function saveRaw(item: V2CollectionHistoryItem) {
   const current=epoch
   if(imported.value||!items.value.includes(item)||!item.raw_receipt_sha256||rawSaving.value)return
+  const opticalBinding = nativeOpticalHistory.value ? nativeOpticalRawBinding(item) : undefined
+  if (nativeOpticalHistory.value && !opticalBinding) return
   const nativeMrBinding=nativeMrArchiveRawBinding(item)
   if(nativeMrArchiveMode.value&&!nativeMrBinding)return
   rawSaving.value=item.task_id; rawSaveNotice.value=''; error.value=''
   try {
+    if (opticalBinding) {
+      const check = opticalRawSaveCheck = new AbortController()
+      const matches = await matchesNativeOpticalRawTask(item, opticalBinding, check.signal)
+      if (current !== epoch || check.signal.aborted || !items.value.includes(item)) return
+      opticalRawSaveCheck = undefined
+      if (!matches) throw new Error('任务回读与该条光衰历史不一致，未保存 Raw。')
+    }
     const result=await downloadBackendResource(nativeMrBinding?nativeMrArchiveRawDownloadRequest(nativeMrBinding):{
-      apiPath:'/api/v2/integer/collection-history/'+encodeURIComponent(item.task_id)+'/raw',
-      query:{site_id:String(props.siteId),requested_launch_id:props.launchId},
+      apiPath: opticalBinding ? '/api/v2/integer/tasks/history/' + opticalBinding.taskId + '/raw'
+        : '/api/v2/integer/collection-history/' + encodeURIComponent(item.task_id) + '/raw',
+      query: opticalBinding ? {
+        site_id: opticalBinding.key.siteId, requested_launch_id: opticalBinding.key.launchId,
+        session_id: opticalBinding.sessionId, receipt_sha256: opticalBinding.receipt,
+      } : {site_id:String(props.siteId),requested_launch_id:props.launchId},
       suggestedName:'netconsole-v2-task-'+item.task_id+'.raw',
       filters:[{name:'V2 Raw 文件',extensions:['raw']}],
     })
@@ -473,7 +494,7 @@ async function saveRaw(item: V2CollectionHistoryItem) {
   } catch(cause) {
     if(current===epoch)error.value=cause instanceof Error?cause.message:'Raw 保存失败，可重试。'
   } finally {
-    if(current===epoch)rawSaving.value=undefined
+    if(current===epoch){opticalRawSaveCheck=undefined;rawSaving.value=undefined}
   }
 }
 
