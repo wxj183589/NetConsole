@@ -145,7 +145,7 @@ def read_device_software_version_current(site, *, device_id: int, address_id: in
     device_id, address_id = require_id(device_id), require_id(address_id)
     with site.transaction_guard(), closing(site._open("static")) as static:
         target = static.execute(
-            """SELECT 1 FROM devices AS d JOIN management_addresses AS a USING(device_id)
+            """SELECT a.role FROM devices AS d JOIN management_addresses AS a USING(device_id)
                WHERE d.device_id=? AND d.kind IN ('switch','ac','mr') AND d.retired=0 AND a.address_id=?""",
             (device_id, address_id),
         ).fetchone()
@@ -158,7 +158,7 @@ def read_device_software_version_current(site, *, device_id: int, address_id: in
                 " FROM device_software_version_current WHERE device_id=? AND address_id=?",
                 (device_id, address_id),
             ).fetchone()
-            if row is None:
+            if row is None or row[4] != target[0]:
                 return {"status": "absent", "device_id": device_id, "address_id": address_id,
                         "observed_at_ns": None, "software_version": None, "software_major": None,
                         "software_release": None, "evidence": None}
