@@ -54,11 +54,13 @@ def _qualify(
         raise ValueError(f"FIT-AP resource {domain} schema is not independently provisioned")
 
 
-def _require_target(static: sqlite3.Connection, ac_id: int, address_id: int) -> None:
+def _require_target(
+    static: sqlite3.Connection, ac_id: int, address_id: int, *, include_retired: bool = False,
+) -> None:
     if static.execute(
         """SELECT 1 FROM devices d JOIN management_addresses a USING(device_id)
-           WHERE d.device_id=? AND d.kind='ac' AND d.retired=0 AND a.address_id=?""",
-        (require_id(ac_id), require_id(address_id)),
+           WHERE d.device_id=? AND d.kind='ac' AND (d.retired=0 OR ?) AND a.address_id=?""",
+        (require_id(ac_id), int(include_retired), require_id(address_id)),
     ).fetchone() is None:
         raise LookupError("AC resource target is not enrolled")
 
@@ -339,7 +341,7 @@ def read_fit_ap_resource_snapshot_event_page(
         static.execute("PRAGMA trusted_schema=OFF")
         static.execute("PRAGMA query_only=ON")
         static.execute("BEGIN")
-        _require_target(static, ac_id, address_id)
+        _require_target(static, ac_id, address_id, include_retired=True)
         with closing(site._open("history")) as db:
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA query_only=ON")

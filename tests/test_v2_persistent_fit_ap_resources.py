@@ -151,6 +151,20 @@ def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(enroll
     assert payload["events"][0]["event_kind"] == "AP_OFFLINE"
     assert payload["events"][0]["raw_sha256"] == sha256(raw_path.read_bytes()).hexdigest()
     assert payload["events"][0]["raw_receipt_sha256"] == sha256(receipt_path.read_bytes()).hexdigest()
+    site.retire_device(ac_id)
+    with TestClient(app) as client:
+        response = client.get("/api/v2/integer/catalog/ac-fit-ap-resources/history-events", params=params | {"limit": "100"},
+                             headers={DESKTOP_SESSION_HEADER: token})
+    assert response.status_code == 200
+    assert len(response.json()["events"]) == 1
+    with pytest.raises(LookupError, match="not enrolled"):
+        read_fit_ap_resource_current(view, ac_id=ac_id, address_id=address)
+    with pytest.raises(LookupError, match="not enrolled"):
+        publish_fit_ap_resource_snapshot(
+            view, task_id=999, session_id=999, ac_id=ac_id, address_id=address,
+            source_id=source, generation_id=generation, observed_at_ns=99_999,
+            evidence=sha256(b"retired-write").hexdigest(), resources=[],
+        )
     with TestClient(app) as client:
         evidence_params = params | {"limit": "100"}
         raw_bytes = raw_path.read_bytes()
