@@ -27,6 +27,7 @@ import {
   executeConfigSaveForce,
   previewConfigSaveForce,
 } from './persistent-catalog-launch.mjs'
+import { requestDeviceDiagnosticBatch, runDeviceDiagnosticBatch } from '../src/main/device-diagnostic-batch.ts'
 
 const flag = '--v2-persistent-catalog'
 
@@ -906,6 +907,64 @@ test('switch port inventory wire uses its independent endpoint, header and Tasks
   const indexed = new URL(calls[2].url)
   assert.equal(indexed.searchParams.get('operation'), 'SWITCH_PORT_INVENTORY')
   assert.equal(indexed.searchParams.get('device_id'), '7')
+})
+
+test('device diagnostic batch stops after an unconfirmed HTTP dispatch', async context => {
+  const baseUrl = 'http://127.0.0.1:43123'
+  const dispatch = 'c'.repeat(32)
+  const targets = [{ device_id: '7', address_id: '6' }, { device_id: '7', address_id: '8' }]
+  const scope = { ...targets[0], site_id: '8', launch_id: 'a'.repeat(32),
+    source_id: '1', generation_id: '2', local_device_id: '10', role: 'PRIMARY', address: '192.0.2.1' }
+  const reply = (body, response = {}) => Response.json(body, { headers: { 'cache-control': 'no-store' }, ...response })
+
+  for (const [name, response] of [
+    ['HTTP 503 after POST', { status: 503 }],
+    ['successful HTTP missing no-store', { headers: {} }],
+  ]) {
+    await context.test(name, async () => {
+      const calls = []
+      const fetchImpl = async (value, options) => {
+        const url = new URL(value)
+        calls.push(url.searchParams.get('address_id'))
+        assert.equal(options.method, 'POST')
+        return reply({}, response)
+      }
+      const result = await runDeviceDiagnosticBatch(targets, target => collectApprovedFitApOptical(
+        baseUrl, 'fixture', { ...scope, ...target }, dispatch, fetchImpl, 'device-diagnostic',
+      ))
+      assert.deepEqual(result, { status: 'unconfirmed', items: [
+        { ...targets[0], status: 'unconfirmed' }, { ...targets[1], status: 'not_submitted' },
+      ] })
+      assert.deepEqual(calls, ['6'])
+      assert.deepEqual(await collectApprovedFitApOptical(
+        baseUrl, 'fixture', scope, dispatch, fetchImpl, 'switch-lldp',
+      ), { status: 'failed' })
+    })
+  }
+
+  const refuseFetch = () => assert.fail('Rejected diagnostic must not dispatch a POST')
+  assert.deepEqual(await requestDeviceDiagnosticBatch({ targets }, () => false, refuseFetch, refuseFetch),
+    { status: 'failed', items: [] })
+  await assert.rejects(collectApprovedFitApOptical(
+    baseUrl, 'fixture', scope, 'invalid', refuseFetch, 'device-diagnostic',
+  ), /Invalid owned collection origin/)
+
+  const failed = { ...targets[0], site_id: scope.site_id, launch_id: scope.launch_id,
+    task_id: '42', session_id: '43', status: 'failed', count: null, raw_receipt_sha256: null }
+  const terminal = { task_id: failed.task_id, session_id: failed.session_id, outcome: 'FAILED',
+    fact_count: null, raw_receipt_sha256: null }
+  const calls = []
+  const result = await collectApprovedFitApOptical(baseUrl, 'fixture', scope, dispatch, async value => {
+    const { pathname } = new URL(value)
+    calls.push(pathname)
+    if (pathname.endsWith('/collect')) return reply(failed)
+    if (pathname.endsWith('/42')) return reply({ ...terminal, site_id: scope.site_id, launch_id: scope.launch_id,
+      operation: 'DEVICE_DIAGNOSTIC', state: 'FAILED' })
+    return reply({ evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [terminal] })
+  }, 'device-diagnostic')
+  assert.deepEqual(result, failed)
+  assert.deepEqual(calls, ['/api/v2/integer/catalog/device-diagnostic/collect',
+    '/api/v2/integer/collection-tasks/42', '/api/v2/integer/collection-history'])
 })
 
 test('credential IPC sender must be the exact live isolated modal main frame and fixed document', () => {
