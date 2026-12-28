@@ -314,6 +314,59 @@ def test_verified_history_range_keeps_probe_cursor_during_wall_clock_rollback():
     assert second == (probes[2],) and end is None
 
 
+def test_enrolled_catalog_raw_replay_uses_verified_receipt_after_out_of_order_capture(facts_trial):
+    from hashlib import sha256
+    from netconsole.backend.v2_persistent_catalog import _select_enrolled_quick_ping_raw
+
+    facts, execution, _tasks, _history, paths, proof = facts_trial
+    run = proof(sequences=(2, 0, 1))
+    facts.publish_verified_quick_ping_completion(execution, run, current_launch_id=execution.launch_id)
+    probes = facts.read_published_quick_ping_facts(execution)
+    raw_by_receipt = {
+        receipt.receipt_sha256: paths[1 + slot * 2].read_bytes()
+        for slot, receipt in enumerate(run.receipts)
+    }
+    raw_pairs = tuple(
+        (slot + 1, "", paths[1 + slot * 2].read_bytes(), paths[2 + slot * 2].read_bytes())
+        for slot in range(len(run.receipts))
+    )
+
+    selected = [
+        _select_enrolled_quick_ping_raw(
+            probes, raw_pairs, origin="NATIVE_CAPTURE", probe_sequence=probe.probe_sequence,
+            receipt_sha256=probe.receipt_sha256,
+        )
+        for probe in probes
+    ]
+    assert selected == [raw_by_receipt[probe.receipt_sha256] for probe in probes]
+    with pytest.raises(PermissionError):
+        _select_enrolled_quick_ping_raw(
+            probes, raw_pairs, origin="MACHINE_RETURN", probe_sequence=probes[0].probe_sequence,
+            receipt_sha256=probes[0].receipt_sha256,
+        )
+    with pytest.raises(PermissionError):
+        _select_enrolled_quick_ping_raw(
+            probes, raw_pairs, origin="NATIVE_CAPTURE", probe_sequence=probes[0].probe_sequence,
+            receipt_sha256="f" * 64,
+        )
+    missing_probe = probes[-1]
+    missing_receipt = tuple(
+        pair for pair in raw_pairs if sha256(pair[3]).hexdigest() != missing_probe.receipt_sha256
+    )
+    with pytest.raises(ValueError, match="not uniquely cold-verified"):
+        _select_enrolled_quick_ping_raw(
+            probes, missing_receipt, origin="NATIVE_CAPTURE", probe_sequence=missing_probe.probe_sequence,
+            receipt_sha256=missing_probe.receipt_sha256,
+        )
+    selected_pair = next(pair for pair in raw_pairs if sha256(pair[3]).hexdigest() == probes[0].receipt_sha256)
+    duplicate_receipt = (*raw_pairs, selected_pair)
+    with pytest.raises(ValueError, match="not uniquely cold-verified"):
+        _select_enrolled_quick_ping_raw(
+            probes, duplicate_receipt, origin="NATIVE_CAPTURE", probe_sequence=probes[0].probe_sequence,
+            receipt_sha256=probes[0].receipt_sha256,
+        )
+
+
 def test_quick_ping_raw_selection_uses_exact_receipt_when_capture_slots_are_out_of_order():
     from hashlib import sha256
     from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
