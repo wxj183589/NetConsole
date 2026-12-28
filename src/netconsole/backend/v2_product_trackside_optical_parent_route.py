@@ -4,12 +4,13 @@ This module owns only the product route adapter. Static scope capture, durable
 journal writes and native child owners remain injected dependencies."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import contextmanager
 from hashlib import sha256
 import asyncio
 import logging
 import re
-from threading import Event
+from threading import Event, Lock
 from typing import Any, Mapping
 
 from fastapi import APIRouter, Body, Header, HTTPException, Query, Request, Response, status
@@ -235,7 +236,10 @@ def _wire(parent: Any, children: tuple[object, ...], launch_id: str, site) -> di
         "launch_id": launch_id, "status": aggregate, "summary": summary, "items": items,
     }
 
-def install_persistent_trackside_optical_parent_route(app, site, launch_id: str, *, runtime, adapters: Mapping[TracksideOpticalChildKind, object]) -> None:
+def install_persistent_trackside_optical_parent_route(
+    app, site, launch_id: str, *, runtime, launch_stopping: Callable[[], bool],
+    adapters: Mapping[TracksideOpticalChildKind, object],
+) -> Callable[[], bool]:
     from netconsole.repositories.v2_parent_child_journal import (
         create_parent_journal, finish_child_attempt, finish_pending_child,
         read_parent_children, read_parent_journal,
@@ -252,6 +256,8 @@ def install_persistent_trackside_optical_parent_route(app, site, launch_id: str,
     _Journal.resolve_child_drain = staticmethod(resolve_child_drain)
     router = APIRouter(prefix=_PATH, tags=["v2-persistent-trackside-optical-parent"])
     service = TracksideOpticalParentService(_Journal(), adapters)
+    lifetime_lock = Lock()
+    starts_in_progress = 0
     dispatch_tasks: set[asyncio.Task] = set()
     recovery_task: asyncio.Task | None = None
 
@@ -339,26 +345,45 @@ def install_persistent_trackside_optical_parent_route(app, site, launch_id: str,
     async def schedule_startup_recovery() -> None:
         nonlocal recovery_task
         # Do not delay application readiness on potentially slow native-owner reads.
-        recovery_task = asyncio.create_task(asyncio.to_thread(recover_unfinished_parents))
+        with lifetime_lock:
+            if not launch_stopping():
+                recovery_task = asyncio.create_task(asyncio.to_thread(recover_unfinished_parents))
+
+    def parent_work_drained() -> bool:
+        with lifetime_lock:
+            return (not starts_in_progress and not dispatch_tasks
+                    and (recovery_task is None or recovery_task.done()))
+
+    def forget_dispatch(task: asyncio.Task) -> None:
+        with lifetime_lock:
+            dispatch_tasks.discard(task)
 
     async def drain_dispatch_tasks() -> None:
-        if recovery_task is not None:
-            await asyncio.gather(recovery_task, return_exceptions=True)
-        if dispatch_tasks:
-            await asyncio.gather(*tuple(dispatch_tasks), return_exceptions=True)
+        with lifetime_lock:
+            workers = tuple(dispatch_tasks)
+            if recovery_task is not None:
+                workers += (recovery_task,)
+        await asyncio.gather(*(asyncio.shield(worker) for worker in workers), return_exceptions=True)
 
     app.router.add_event_handler("startup", schedule_startup_recovery)
     app.router.add_event_handler("shutdown", drain_dispatch_tasks)
 
     @router.post("/start", status_code=status.HTTP_202_ACCEPTED)
     async def start(request: Request, response: Response, selector: OpticalParentSelector = Body(...), site_id: str = Query(...), requested_launch_id: str = Query(...), idempotency_key: str = Header(..., alias="Idempotency-Key")):
-        if recovery_task is not None:
-            await recovery_task
+        nonlocal starts_in_progress
         guard(request, response, site_id, requested_launch_id)
         if selector.role not in _ROLES:
             raise HTTPException(422, detail={"code": "INVALID_ADDRESS_ROLE", "message": "role must be PRIMARY or BACKUP"})
         if not re.fullmatch(r"[0-9a-f]{32}", idempotency_key):
             raise HTTPException(422, detail="Idempotency-Key must be lowercase hex32")
+        if launch_stopping():
+            raise HTTPException(409, detail="persistent V2 launch is stopping")
+        if recovery_task is not None:
+            await asyncio.shield(recovery_task)
+        with lifetime_lock:
+            if launch_stopping():
+                raise HTTPException(409, detail="persistent V2 launch is stopping")
+            starts_in_progress += 1
         try:
             with held_site() as journal_site:
                 static_site = static_site_in(journal_site)
@@ -376,13 +401,17 @@ def install_persistent_trackside_optical_parent_route(app, site, launch_id: str,
                 task = asyncio.create_task(asyncio.to_thread(
                     dispatch_parent, parent.parent_task_id, start_revision,
                 ))
-                dispatch_tasks.add(task)
-                task.add_done_callback(dispatch_tasks.discard)
+                with lifetime_lock:
+                    dispatch_tasks.add(task)
+                task.add_done_callback(forget_dispatch)
                 return _wire(parent, read_parent_children(journal_site, parent.parent_task_id), launch_id, static_site)
         except HTTPException:
             raise
         except (KeyError, ValueError, RuntimeError) as exc:
             raise HTTPException(409, detail=str(exc)) from exc
+        finally:
+            with lifetime_lock:
+                starts_in_progress -= 1
 
     @router.get("/current")
     def current(request: Request, response: Response, site_id: str = Query(...), requested_launch_id: str = Query(...)):
@@ -424,6 +453,7 @@ def install_persistent_trackside_optical_parent_route(app, site, launch_id: str,
             raise HTTPException(409, detail=str(exc)) from exc
 
     app.include_router(router)
+    return parent_work_drained
 
 
 __all__ = ["OpticalParentSelector", "install_persistent_trackside_optical_parent_route"]

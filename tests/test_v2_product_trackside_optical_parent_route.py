@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 from types import SimpleNamespace
 from threading import Event
+from time import monotonic, sleep
 
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -18,6 +19,8 @@ from netconsole.backend.v2_product_trackside_optical_parent_route import (
     install_persistent_trackside_optical_parent_route,
 )
 from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_selection
+from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
+from test_v2_product_runtime_optical import ordinary  # noqa: F401
 
 _SWITCH_ID = 9_007_199_254_740_993
 
@@ -76,8 +79,142 @@ def _client(site, runtime, monkeypatch, *, adapters=None, catalog=None):
     monkeypatch.setattr(route.TracksideOpticalParentService, "start_pending", no_dispatch)
     if catalog is None:
         catalog = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
-    install_persistent_trackside_optical_parent_route(app, catalog, "a" * 32, runtime=runtime, adapters=adapters or {})
+    install_persistent_trackside_optical_parent_route(
+        app, catalog, "a" * 32, runtime=runtime, launch_stopping=lambda: False, adapters=adapters or {},
+    )
     return TestClient(app)
+
+
+@pytest.fixture
+def catalog_parent(ordinary, monkeypatch):  # noqa: F811
+    from netconsole.backend import v2_persistent_catalog as catalog
+    from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER
+    from netconsole.backend.v2_product_runtime_ac_resources import ProductRuntimeAcResourceCoordinator
+    from netconsole.backend.v2_product_runtime_switch_lldp import ProductRuntimeSwitchLldpCoordinator
+    from netconsole.backend.v2_product_runtime_switch_ports import ProductRuntimeSwitchPortCoordinator
+    from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+
+    site = ordinary.site
+    line = site.register_organization("Parent lifecycle line", "line")
+    site.register_site_profile("Parent lifecycle site", line)
+    switch = site.register_device("Parent lifecycle switch", kind="switch")
+    site.register_management_address(switch, "PRIMARY", "192.0.2.193")
+
+    @contextmanager
+    def live_scope(_enrollment, **_options):
+        closed = Event()
+        try:
+            yield _ReadOnlySite(site.directory, site.site_id, closed, domains=("static",))
+        finally:
+            closed.set()
+
+    monkeypatch.setattr(catalog, "open_pinned_live_static_catalog_scope", live_scope)
+    token = "f" * 32
+    budget = ResourceBudget()
+
+    def sample():
+        return ResourceSample(0)
+
+    owners = {"FIT_AP_OPTICAL": ordinary.coordinator}
+    for operation, coordinator in (
+        ("AC_FIT_AP_RESOURCES", ProductRuntimeAcResourceCoordinator),
+        ("SWITCH_LLDP", ProductRuntimeSwitchLldpCoordinator),
+        ("SWITCH_PORT_INVENTORY", ProductRuntimeSwitchPortCoordinator),
+    ):
+        owners[operation] = coordinator(ordinary.runtime, operation, budget=budget, sample=sample)
+    with catalog.open_v2_persistent_catalog(
+        ordinary.runtime.enrollment, session_token=token, launch_id=ordinary.launch,
+        live_static_enrollment=ordinary.runtime.live_static_enrollment,
+        runtime_admission=ordinary.runtime, runtime_finite_owners=owners,
+    ) as app:
+        yield SimpleNamespace(
+            app=app, site=site, headers={DESKTOP_SESSION_HEADER: token},
+            stop_scope={"site_id": str(site.site_id), "launch_id": ordinary.launch},
+            parent_scope={"site_id": str(site.site_id), "requested_launch_id": ordinary.launch},
+        )
+
+
+def test_catalog_parent_rejects_start_after_unified_stop(catalog_parent):
+    product = catalog_parent
+    path = "/api/v2/integer/catalog/fit-ap-optical/parent"
+    with TestClient(product.app) as client:
+        def stop_launch():
+            return client.post("/api/v2/integer/unattended/stop", params=product.stop_scope, headers=product.headers)
+
+        deadline = monotonic() + 5
+        stopped = stop_launch()
+        while stopped.status_code == 202 and monotonic() < deadline:
+            sleep(0.01)
+            stopped = stop_launch()
+        assert stopped.status_code == 200, stopped.text
+        rejected = client.post(
+            f"{path}/start", params=product.parent_scope,
+            headers=product.headers | {"Idempotency-Key": "e" * 32}, json={"role": "PRIMARY"},
+        )
+        assert rejected.status_code == 409, rejected.text
+        assert rejected.json()["detail"] == "persistent V2 launch is stopping"
+        current = client.get(f"{path}/current", params=product.parent_scope, headers=product.headers)
+        assert current.status_code == 200 and current.json()["status"] == "idle"
+    with closing(product.site._open("tasks")) as db:
+        assert db.execute("SELECT COUNT(*) FROM parent_task_journals").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("paused_worker", ["dispatch_parent", "recover_unfinished_parents"])
+def test_catalog_shutdown_waits_for_optical_parent_work(catalog_parent, monkeypatch, paused_worker):
+    from netconsole.backend import v2_product_trackside_optical_parent_route as route
+
+    product = catalog_parent
+    path = "/api/v2/integer/catalog/fit-ap-optical/parent"
+    entered = Event()
+    release = Event()
+    to_thread = route.asyncio.to_thread
+
+    async def pause_before_native_work(function, *args):
+        if function.__name__ == paused_worker:
+            entered.set()
+            assert await to_thread(release.wait, 5)
+        return await to_thread(function, *args)
+
+    monkeypatch.setattr(route.asyncio, "to_thread", pause_before_native_work)
+    with TestClient(product.app) as client:
+        try:
+            parent = None
+            if paused_worker == "dispatch_parent":
+                started = client.post(
+                    f"{path}/start", params=product.parent_scope,
+                    headers=product.headers | {"Idempotency-Key": "d" * 32}, json={"role": "PRIMARY"},
+                )
+                assert started.status_code == 202, started.text
+                parent = started.json()["parent_task_id"]
+
+            assert entered.wait(timeout=2)
+            stopped = client.post("/api/v2/integer/unattended/stop", params=product.stop_scope, headers=product.headers)
+            assert stopped.status_code == 202, stopped.text
+            assert stopped.json()["state"] == "DRAIN_PENDING"
+            assert product.app.state.probe_owned_shutdown() == "pending"
+            rejected = client.post(
+                f"{path}/start", params=product.parent_scope,
+                headers=product.headers | {"Idempotency-Key": "a" * 32}, json={"role": "PRIMARY"},
+            )
+            assert rejected.status_code == 409, rejected.text
+            if parent is not None:
+                scope = product.parent_scope | {"parent_task_id": parent}
+                cancelled = client.post(f"{path}/stop", params=scope, headers=product.headers)
+                assert cancelled.status_code == 200 and cancelled.json()["status"] == "cancelled"
+                status = client.get(f"{path}/status", params=scope, headers=product.headers)
+                assert status.status_code == 200 and status.json()["parent_task_id"] == parent
+        finally:
+            release.set()
+
+        deadline = monotonic() + 2
+        result = product.app.state.probe_owned_shutdown()
+        while result == "pending" and monotonic() < deadline:
+            sleep(0.01)
+            result = product.app.state.probe_owned_shutdown()
+        assert result == "closed"
+    with closing(product.site._open("tasks")) as db:
+        assert db.execute("SELECT COUNT(*) FROM parent_task_journals").fetchone() == (int(parent is not None),)
+        assert db.execute("SELECT COUNT(*) FROM parent_child_attempts").fetchone() == (0,)
 
 
 def test_optical_parent_scope_over_journal_bound_returns_client_error():
