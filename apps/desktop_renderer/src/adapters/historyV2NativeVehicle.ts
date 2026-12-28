@@ -14,6 +14,7 @@ export type NativeVehicleHistoryRawReference = {
 
 export type NativeVehicleHistoryTimelineEvent = HistoryV2Event & {
   raw_reference: NativeVehicleHistoryRawReference
+  switch_observations?: readonly Record<string, unknown>[]
 }
 
 function rawReference(item: NativeVehicleHistoryItem): NativeVehicleHistoryRawReference {
@@ -115,11 +116,15 @@ export function nativeVehicleHistoryTimelineEvent(item: NativeVehicleHistoryItem
       address_id: String(item.address_id),
       role: item.role,
       assignment_status: item.vehicle_location.status,
+      assignment_ids: item.vehicle_location.assignment_ids.join(', '),
       ...(item.vehicle_location.fleet_code ? { fleet_code: item.vehicle_location.fleet_code } : {}),
       outcome,
       ...('rtt_ms' in item.fact && item.fact.rtt_ms !== undefined ? { rtt_ms: item.fact.rtt_ms } : {}),
       fact_count: 'observations' in item.fact ? item.fact.observations.length : 1,
     },
+    ...(item.fact.kind === 'MR_MESH_SWITCH_HISTORY' && item.fact.outcome === 'OBSERVED'
+      ? { switch_observations: item.fact.observations }
+      : {}),
   }
 }
 
