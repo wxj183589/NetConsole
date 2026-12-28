@@ -137,7 +137,7 @@ const historyItems = ref<ArchiveHistoryItem[]>([])
 const historyState = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
 const historyError = ref('')
 const historyMore = ref(false)
-let lldpCursor: IntegerWireId | null = null
+let persistedCursor: IntegerWireId | null = null
 const rawPreview = ref<{ bytes: number; text: string; truncated: boolean }>()
 const rawBusy = ref(false)
 const savingRaw = ref('')
@@ -164,7 +164,7 @@ function resetEvidence(preserveHistory = false) {
   historyState.value = 'idle'
   historyError.value = ''
   historyMore.value = false
-  lldpCursor = null
+  persistedCursor = null
   rawPreview.value = undefined
   rawBusy.value = false
   rawSaveNotice.value = ''
@@ -220,21 +220,26 @@ async function exportArchive(format: 'csv' | 'xlsx' = 'csv') {
 }
 
 
+function usesPersistedSwitchHistory(operation: V2CollectionHistoryOperation): operation is 'SWITCH_LLDP' | 'SWITCH_PORT_INVENTORY' {
+  return operation === 'SWITCH_LLDP' || operation === 'SWITCH_PORT_INVENTORY'
+}
+
 async function loadHistory(nextPage = false) {
   const selection = currentTarget()
   if (!selection || historyState.value === 'loading') return
   const target = selection.collection
   const last = nextPage ? historyItems.value.at(-1) : undefined
-  if (nextPage && (!last || !historyMore.value)) return
+  const persisted = usesPersistedSwitchHistory(target.operation)
+  const cursor = nextPage ? persistedCursor : null
+  if (nextPage && (!historyMore.value || (persisted ? cursor === null : !last?.recordedAtNs))) return
   const previousItems = nextPage ? [...historyItems.value] : []
-  const cursor = nextPage ? lldpCursor : null
   const key = historyKey.value
   resetEvidence(nextPage)
   const request = historyRequest = new AbortController()
   historyState.value = 'loading'
   const stillCurrent = () => !request.signal.aborted && historyRequest === request && key === historyKey.value
   try {
-    if (target.operation === 'SWITCH_LLDP') {
+    if (persisted) {
       const { siteId, launchId } = target
       const page = await readPersistedTaskHistory({ siteId, launchId }, {
         operation: target.operation, state: '', cursor, target: selection.persisted, signal: request.signal,
@@ -247,8 +252,8 @@ async function loadHistory(nextPage = false) {
           ? outcomeLabels[row.outcome as keyof typeof outcomeLabels] : taskHistoryStates[row.state],
         factCount: row.fact_count, receipt: row.raw_receipt_sha256 ?? null,
       }))]
-      lldpCursor = page.next_cursor
-      historyMore.value = lldpCursor !== null
+      persistedCursor = page.next_cursor
+      historyMore.value = persistedCursor !== null
       historyState.value = 'ready'
       return
     }
@@ -291,7 +296,7 @@ async function readRaw(item: ArchiveHistoryItem) {
   rawPreview.value = undefined
   historyError.value = ''
   try {
-    const payload = target.operation === 'SWITCH_LLDP'
+    const payload = usesPersistedSwitchHistory(target.operation)
       ? await getV2PersistedTaskRawEvidence({ siteId: target.siteId, launchId: target.launchId },
         item.taskId, item.sessionId, item.receipt, request.signal)
       : await getV2CollectionHistoryRawEvidence(target, item.taskId, item.receipt, request.signal)
@@ -445,7 +450,9 @@ async function saveRaw(item: ArchiveHistoryItem) {
               </el-select>
               <el-button :loading="historyState === 'loading'" :disabled="!historyAddress" @click="loadHistory()">读取采集档案</el-button>
               <el-alert v-if="historyError" type="warning" :title="historyError" :closable="false" />
-              <p v-if="historyState === 'ready' && !historyItems.length">此范围暂无已索引采集档案。</p>
+              <p v-if="historyState === 'ready' && !historyItems.length">
+                {{ historyMore ? '本页暂无匹配的采集档案，可继续下一页。' : '此范围暂无已索引采集档案。' }}
+              </p>
               <ul v-if="historyItems.length" data-testid="archive-history-records">
                 <li v-for="item in historyItems" :key="item.taskId">
                   {{ item.recordedAtNs === null ? '完成时间未记录' : time(item.recordedAtNs) }} · {{ item.label }} · 事实 {{ item.factCount ?? '未确认' }} 条
