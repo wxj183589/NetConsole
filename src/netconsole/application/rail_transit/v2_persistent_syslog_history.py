@@ -12,7 +12,7 @@ from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import (
     ClosedSyslogRawRun, _CLOSE_FILE, _CLOSE_LIMIT, _close_payload,
 )
 from netconsole.application.rail_transit.v2_persistent_syslog_segment import (
-    PersistentSyslogSeal, TrustedPersistentSyslogSegment, _pin_segment_directory, _read_held_segment, _read_held_segment_evidence,
+    PersistentSyslogSeal, TrustedPersistentSyslogSegment, _pin_segment_directory, _read_held_segment_evidence,
 )
 from netconsole.core.v2_integer_identity import SQLITE_MAX_ID
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
@@ -210,7 +210,7 @@ def _validate_projection_group(approvals):
 
 
 @contextmanager
-def _held_projection_group(approvals, *, writer: bool):
+def _held_projection_group(approvals, *, writer: bool, include_raw: bool = False):
     _validate_projection_group(approvals)
     approval = approvals[0]
     slot, closed = approval.slot, approval.close
@@ -239,8 +239,9 @@ def _held_projection_group(approvals, *, writer: bool):
                 raise ValueError("Syslog History collector lease closed")
             groups = []
             for item in approvals:
-                verified = _read_held_segment(root, run, held, item.slot, item.seal)
-                groups.append((_base_rows(item.slot, item.seal, verified), verified))
+                verified, payload, _receipt = _read_held_segment_evidence(root, run, held, item.slot, item.seal)
+                projected = (_base_rows(item.slot, item.seal, verified), verified)
+                groups.append((*projected, payload) if include_raw else projected)
             yield site, history, tuple(groups)
 
 
@@ -273,3 +274,9 @@ def read_closed_syslog_history(approval: TrustedPersistentSyslogHistory) -> tupl
     """Cold-read an exact segment under the same independent Raw and run pins."""
     with _held_projection(approval, writer=False) as (site, _history, rows, verified):
         return _published(_read_verified_syslog_facts(site, rows), verified)
+
+
+def read_closed_syslog_history_raw(approval: TrustedPersistentSyslogHistory) -> bytes:
+    """Return one independently approved segment's original verified Raw bytes."""
+    with _held_projection_group((approval,), writer=False, include_raw=True) as (_site, _history, groups):
+        return groups[0][2]

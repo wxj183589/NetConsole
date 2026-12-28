@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
-  getIntegerSyslogConfig, getIntegerSyslogHistory, getIntegerSyslogHistoryScope, getIntegerSyslogReadback, getIntegerSyslogStatus,
+  getIntegerSyslogConfig, getIntegerSyslogHistory, getIntegerSyslogHistoryScope, getIntegerSyslogReadback, getIntegerSyslogStatus, integerSyslogHistoryRawDownloadRequest,
   reopenIntegerSyslog, restartIntegerSyslogConfig, stopIntegerSyslog,
 } from './v2IntegerSyslog'
 
@@ -59,7 +59,7 @@ describe('V2 integer Syslog API', () => {
 
     await getIntegerSyslogHistory('41', 'b'.repeat(32), {
       captureLaunchId: 'c'.repeat(32), runId: '9007199254740993', sessionId: '9007199254740994',
-      rawStreamId: '9007199254740995', segmentId: '9007199254740996',
+      rawStreamId: '9007199254740995', segmentId: '9007199254740996', rawSha256: 'd'.repeat(64),
     }, { afterSequence: '9007199254740997', limit: 32, signal: new AbortController().signal })
 
     expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
@@ -73,6 +73,7 @@ describe('V2 integer Syslog API', () => {
     const fetchMock = vi.fn(async (_input: RequestInfo | URL, _options?: RequestInit) => new Response(JSON.stringify({
       site_id: '41', launch_id: 'b'.repeat(32), capture_launch_id: 'c'.repeat(32),
       run_id: '1', session_id: '2', raw_stream_id: '3', segment_id: '4',
+      raw_sha256: 'd'.repeat(64),
     }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
     vi.stubGlobal('fetch', fetchMock)
 
@@ -81,5 +82,20 @@ describe('V2 integer Syslog API', () => {
     expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
       `/api/v2/integer/syslog/history/scope?site_id=41&requested_launch_id=${'b'.repeat(32)}`,
     )
+  })
+
+  it('binds the Raw download request to the exact approved sealed segment and digest', () => {
+    const request = integerSyslogHistoryRawDownloadRequest('41', 'b'.repeat(32), {
+      captureLaunchId: 'c'.repeat(32), runId: '1', sessionId: '2', rawStreamId: '3', segmentId: '4', rawSha256: 'd'.repeat(64),
+    })
+    expect(request).toEqual({
+      apiPath: '/api/v2/integer/syslog/history/raw',
+      query: { site_id: '41', requested_launch_id: 'b'.repeat(32), capture_launch_id: 'c'.repeat(32),
+        run_id: '1', session_id: '2', raw_stream_id: '3', segment_id: '4', raw_sha256: 'd'.repeat(64) },
+      suggestedName: 'NetConsole-V2-Syslog-1-segment-4.raw',
+    })
+    expect(() => integerSyslogHistoryRawDownloadRequest('41', 'b'.repeat(32), {
+      captureLaunchId: 'c'.repeat(32), runId: '1', sessionId: '2', rawStreamId: '3', segmentId: '4', rawSha256: 'invalid',
+    })).toThrow()
   })
 })

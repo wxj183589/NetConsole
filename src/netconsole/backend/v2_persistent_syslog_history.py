@@ -8,7 +8,7 @@ from sqlite3 import DatabaseError
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 
 from netconsole.application.rail_transit.v2_persistent_syslog_history import (
-    PublishedSyslogFact,
+    PublishedSyslogFact, TrustedPersistentSyslogHistory,
 )
 from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import (
     TrustedPersistentSyslogRawRun,
@@ -125,6 +125,26 @@ class TrustedProductSyslogHistoryReader:
             raise ValueError("Syslog Facts differ from the exact approved segment")
         return rows
 
+    def raw_receipt_sha256(self) -> str:
+        approval = self._validated_approval()
+        self.evidence.verify_binding(self.raw, approval.capture_launch_id)
+        segment = self.evidence.read(approval.segment_id)
+        close = self.evidence.read_close(
+            static_file_id=approval.static_file_id, history_file_id=approval.history_file_id,
+        )
+        TrustedPersistentSyslogHistory(
+            segment.slot, segment.seal, close, approval.static_file_id, approval.history_file_id,
+        )
+        return segment.seal.raw_sha256
+
+    def read_raw(self) -> tuple[bytes, str]:
+        approval = self._validated_approval()
+        self.evidence.verify_binding(self.raw, approval.capture_launch_id)
+        return self.evidence.closed_history_raw_segment(
+            self.receipt, approval.segment_id,
+            static_file_id=approval.static_file_id, history_file_id=approval.history_file_id,
+        )
+
 
 def _id(value: str) -> int:
     try:
@@ -157,6 +177,7 @@ def _wire_scope(reader: TrustedProductSyslogHistoryReader) -> dict[str, str | in
         "session_id": encode_id(session_id),
         "raw_stream_id": encode_id(raw_stream_id),
         "segment_id": encode_id(segment_id),
+        "raw_sha256": reader.raw_receipt_sha256(),
     }
 
 
@@ -240,3 +261,44 @@ def install_persistent_syslog_history_route(
             "items": items, "has_more": len(remaining) > limit,
             "next_cursor": encode_id(rows[-1].sequence) if len(remaining) > limit else None,
         }
+
+    @app.get(f"{_PATH}/raw")
+    def history_raw(
+        request: Request, response: Response,
+        site_id: str, requested_launch_id: str, capture_launch_id: str,
+        run_id: str, session_id: str, raw_stream_id: str, segment_id: str, raw_sha256: str,
+    ) -> Response:
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        query_keys = [key for key, _value in request.query_params.multi_items()]
+        if len(query_keys) != len(set(query_keys)) or set(query_keys) != {
+            "site_id", "requested_launch_id", "capture_launch_id", "run_id",
+            "session_id", "raw_stream_id", "segment_id", "raw_sha256",
+        }:
+            raise HTTPException(400, "invalid exact Syslog Raw query", headers=_NO_STORE)
+        if site_id != str(enrollment.site_id) or requested_launch_id != launch_id:
+            raise HTTPException(409, "persistent V2 Syslog History scope changed", headers=_NO_STORE)
+        if reader is None:
+            raise HTTPException(403, "operator Syslog History approval required", headers=_NO_STORE)
+        approved = reader.approval
+        requested = tuple(_id(value) for value in (run_id, session_id, raw_stream_id, segment_id))
+        if (capture_launch_id, requested) != (approved.capture_launch_id, approved.ids()):
+            raise HTTPException(403, "operator Syslog History approval required", headers=_NO_STORE)
+        if re.fullmatch(r"[a-f0-9]{64}", raw_sha256) is None:
+            raise HTTPException(400, "invalid Syslog Raw digest", headers=_NO_STORE)
+        if not lease_active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        try:
+            payload, verified_digest = reader.read_raw()
+            if raw_sha256 != verified_digest:
+                raise PermissionError("Syslog Raw digest differs from the approved segment")
+        except PermissionError:
+            raise HTTPException(403, "operator Syslog History approval required", headers=_NO_STORE) from None
+        except (OSError, RuntimeError, TypeError, ValueError, DatabaseError):
+            raise HTTPException(503, "persistent V2 Syslog Raw unavailable", headers=_NO_STORE) from None
+        if not lease_active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        response.headers.update(_NO_STORE)
+        return Response(payload, media_type="application/octet-stream", headers={
+            **_NO_STORE, "X-NetConsole-Raw-Payload-SHA256": verified_digest,
+        })

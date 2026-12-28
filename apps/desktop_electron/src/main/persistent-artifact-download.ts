@@ -20,15 +20,31 @@ export function validatePersistentArtifactRequest(value:unknown,scope:{siteId:st
     throw new TypeError('Native V2 export requires an independent Save dialog')
   const request=validateBackendDownloadRequest(value)
   const quickPingRaw=/^\/api\/v2\/integer\/quick-ping\/history\/[1-9][0-9]{0,18}\/raw$/.test(request.apiPath)
+  const syslogRaw=request.apiPath==='/api/v2/integer/syslog/history/raw'
   if(!paths.has(request.apiPath)&&!/^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/.test(request.apiPath)
     &&!/^\/api\/v2\/integer\/tasks\/history\/[1-9][0-9]{0,18}\/raw$/.test(request.apiPath)
     &&!quickPingRaw
+    &&!syslogRaw
     &&!/^\/api\/v2\/integer\/history-index\/(?:mr|ac)-mesh\/[1-9][0-9]{0,18}\/result\/raw$/.test(request.apiPath))
     throw new TypeError('Unapproved native V2 export route')
   const heartbeatRaw = request.apiPath === '/api/v2/integer/heartbeat/history'
   if(request.query?.site_id!==scope.siteId
     ||(heartbeatRaw||quickPingRaw ? request.query?.launch_id!==scope.launchId : request.query?.requested_launch_id!==scope.launchId))
     throw new TypeError('Native V2 export scope changed')
+  if(syslogRaw){
+    const query=request.query??{}
+    const expectedKeys=['capture_launch_id','raw_sha256','raw_stream_id','requested_launch_id','run_id','segment_id','session_id','site_id']
+    const keys=Object.keys(query).sort()
+    if(keys.length!==expectedKeys.length||expectedKeys.some((key,index)=>keys[index]!==key)
+      ||!/^\d+$/.test(query.run_id??'')||BigInt(query.run_id??'0')<=0n||BigInt(query.run_id??'0')>9223372036854775807n
+      ||!/^\d+$/.test(query.session_id??'')||BigInt(query.session_id??'0')<=0n||BigInt(query.session_id??'0')>9223372036854775807n
+      ||!/^\d+$/.test(query.raw_stream_id??'')||BigInt(query.raw_stream_id??'0')<=0n||BigInt(query.raw_stream_id??'0')>9223372036854775807n
+      ||!/^\d+$/.test(query.segment_id??'')||BigInt(query.segment_id??'0')<=0n||BigInt(query.segment_id??'0')>9223372036854775807n
+      ||!/^([a-f0-9]{32})$/.test(query.capture_launch_id??'')
+      ||! /^[a-f0-9]{64}$/.test(query.raw_sha256??'')
+      ||!request.suggestedName.toLowerCase().endsWith('.raw'))
+      throw new TypeError('Syslog Raw requires exact sealed segment identity and digest')
+  }
   if (heartbeatRaw && !request.suggestedName.toLowerCase().endsWith('.raw')) throw new TypeError('Heartbeat Raw requires .raw file')
   if(quickPingRaw){
     const query=request.query??{}

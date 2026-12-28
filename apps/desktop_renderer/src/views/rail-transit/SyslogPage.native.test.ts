@@ -6,11 +6,12 @@ import { clearSiteContext, setActiveSiteContext } from '../../stores/siteContext
 import SyslogPage from './SyslogPage.vue'
 
 const nativeApi = vi.hoisted(() => ({
-  config: vi.fn(), save: vi.fn(), status: vi.fn(), historyScope: vi.fn(), history: vi.fn(), readback: vi.fn(), reopen: vi.fn(), stop: vi.fn(), retry: vi.fn(), restartConfig:vi.fn(),
+  config: vi.fn(), save: vi.fn(), status: vi.fn(), historyScope: vi.fn(), history: vi.fn(), readback: vi.fn(), reopen: vi.fn(), stop: vi.fn(), retry: vi.fn(), restartConfig:vi.fn(), rawRequest: vi.fn(),
 }))
 const runtime = vi.hoisted(() => ({
   config: {} as { integerPersistentReadOnly?: { siteId: string; launchId: string } },
   listener: undefined as (() => void) | undefined,
+  download: vi.fn(),
 }))
 const context = vi.hoisted(() => ({ current: {} as Record<string, unknown> }))
 
@@ -21,6 +22,7 @@ vi.mock('../../api/v2IntegerSyslog', () => ({
   getIntegerSyslogStatus: nativeApi.status,
   getIntegerSyslogHistoryScope: nativeApi.historyScope,
   getIntegerSyslogHistory: nativeApi.history,
+  integerSyslogHistoryRawDownloadRequest: nativeApi.rawRequest,
   getIntegerSyslogReadback: nativeApi.readback,
   reopenIntegerSyslog: nativeApi.reopen,
   stopIntegerSyslog: nativeApi.stop,
@@ -29,6 +31,7 @@ vi.mock('../../api/v2IntegerSyslog', () => ({
 }))
 vi.mock('../../platform/runtime', () => ({
   getRuntimeConfig: () => runtime.config,
+  downloadBackendResource: runtime.download,
   onPlatformRuntimeStatusChanged: (listener: () => void) => {
     runtime.listener = listener
     return () => { if (runtime.listener === listener) runtime.listener = undefined }
@@ -43,6 +46,7 @@ const binding = { model: 'netconsole-v2-integer' as const, schema_version: 1 as 
 const historyScope = {
   site_id: scope.siteId, launch_id: scope.launchId, capture_launch_id: 'b'.repeat(32),
   run_id: '7', session_id: '8', raw_stream_id: '9', segment_id: '10',
+  raw_sha256: 'c'.repeat(64),
 }
 const readyStatus = { ...binding, state: 'READY', saved_listener: savedListener, address: null, tcp_address: null, udp_address: null, loss: {} }
 const config = { ...binding, saved_listener: savedListener }
@@ -78,6 +82,12 @@ beforeEach(() => {
   nativeApi.reopen.mockResolvedValue({ ...readyStatus, state: 'RUNNING', tcp_address: { host: '0.0.0.0', port: 5514 }, udp_address: { host: '0.0.0.0', port: 5514 } })
   nativeApi.stop.mockResolvedValue({ ...readyStatus, state: 'STOPPED' })
   nativeApi.history.mockResolvedValue({ ...historyScope, items: facts, has_more: false, next_cursor: null })
+  nativeApi.rawRequest.mockImplementation((siteId, launchId, selected) => ({
+    apiPath: '/api/v2/integer/syslog/history/raw',
+    query: {site_id:siteId,requested_launch_id:launchId,capture_launch_id:selected.captureLaunchId,run_id:String(selected.runId),
+      session_id:String(selected.sessionId),raw_stream_id:String(selected.rawStreamId),segment_id:String(selected.segmentId),raw_sha256:selected.rawSha256},
+    suggestedName:`NetConsole-V2-Syslog-${selected.runId}-segment-${selected.segmentId}.raw`,
+  }))
 })
 
 afterEach(() => { runtime.config = {}; runtime.listener = undefined; clearSiteContext(); vi.resetAllMocks() })
@@ -105,6 +115,26 @@ describe('mature Syslog native page', () => {
       await flushPromises()
       expect(wrapper.find('[data-testid="full-history-child"]').exists()).toBe(false)
     }finally{wrapper.unmount()}
+  })
+  it('saves only the exact authorized closed segment through the native user-file path', async () => {
+    runtime.download.mockResolvedValue({ status: 'cancelled' })
+    const wrapper = shallowMount(SyslogPage)
+    try {
+      await flushPromises()
+      await wrapper.get('[data-testid="mature-syslog-history-raw-save"]').trigger('click')
+      await flushPromises()
+      expect(runtime.download).toHaveBeenCalledExactlyOnceWith({
+        apiPath: '/api/v2/integer/syslog/history/raw',
+        query: {
+          site_id: scope.siteId, requested_launch_id: scope.launchId, capture_launch_id: historyScope.capture_launch_id,
+          run_id: historyScope.run_id, session_id: historyScope.session_id, raw_stream_id: historyScope.raw_stream_id,
+          segment_id: historyScope.segment_id, raw_sha256: historyScope.raw_sha256,
+        },
+        suggestedName: 'NetConsole-V2-Syslog-7-segment-10.raw',
+      })
+      expect(wrapper.get('[data-testid="mature-syslog-history-raw-status"]').text()).toContain('已取消保存')
+      expect(nativeApi.history).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
   })
   it('edits one saved listener port only after actual runtime drain and does not hide a restart', async () => {
     const listener = {...savedListener, revision:'a'.repeat(64)}
@@ -204,7 +234,7 @@ describe('mature Syslog native page', () => {
     await vm.loadNativeHistory()
     expect(nativeApi.history).toHaveBeenCalledWith(scope.siteId, scope.launchId, {
       captureLaunchId: historyScope.capture_launch_id, runId: historyScope.run_id, sessionId: historyScope.session_id,
-      rawStreamId: historyScope.raw_stream_id, segmentId: historyScope.segment_id,
+      rawStreamId: historyScope.raw_stream_id, segmentId: historyScope.segment_id, rawSha256: historyScope.raw_sha256,
     }, expect.objectContaining({ limit: 32, signal: expect.any(AbortSignal) }))
     expect(wrapper.find('[data-testid="mature-syslog-history"]').exists()).toBe(true)
     expect(wrapper.text()).toContain('native tcp fact')
