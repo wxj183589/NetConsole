@@ -7,19 +7,19 @@ unattempted selection is never represented as a persisted Task.
 """
 from collections.abc import Callable
 from concurrent.futures import CancelledError, Future, TimeoutError
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, field, fields
 import re
 from threading import Event, Lock
-from sqlite3 import DatabaseError
+from sqlite3 import DatabaseError, OperationalError
 from time import monotonic
 
 from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
     PublishedQuickPingCompletion, TrustedQuickPingPreparationApproval,
-    abandon_persistent_quick_ping_preparation, finish_stopped_quick_ping,
+    _is_sqlite_busy, abandon_persistent_quick_ping_preparation, finish_stopped_quick_ping,
     read_persisted_quick_ping_task_state, read_enrolled_quick_ping_completion,
 )
 from netconsole.application.rail_transit.v2_persistent_quick_ping_native import quick_ping_configuration
-from netconsole.application.rail_transit.v2_persistent_quick_ping_runner import QuickPingStopped
+from netconsole.application.rail_transit.v2_persistent_quick_ping_runner import QuickPingStopped, _owned_cancel_evidence
 from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDesktopApplication
 from netconsole.backend.v2_persistent_collection_admission import (
     _QUEUE_START_SECONDS, _RAW_LIMIT, catalog_collection_job_id,
@@ -69,10 +69,15 @@ class _TargetOutcome:
     facts: int | None = None
     raw_records: int | None = None
     reason: str | None = None
+    _pending_cancel: QuickPingStopped | None = field(default=None, repr=False, compare=False)
 
     def wire(self):
-        return {key: encode_id(value) if value is not None and key.endswith("_id") else value
-                for key, value in asdict(self).items()}
+        result = {}
+        for attr in fields(self):
+            if not attr.name.startswith("_"):
+                value = getattr(self, attr.name)
+                result[attr.name] = encode_id(value) if value is not None and attr.name.endswith("_id") else value
+        return result
 
 
 class ProductQuickPingBatch:
@@ -202,20 +207,29 @@ class ProductQuickPingBatch:
                 return
         if self._scheduler.owns_job(job, row) or not self._scheduler.owns_parked_device(device_key, application):
             return
+        pending_cancel = row._pending_cancel
         try:
             if application.release_after_confirmed_exit() is not True:
                 return
+            if pending_cancel is not None:
+                approval = self._runtime.revalidate_quick_ping(application.approval)
+                finish_stopped_quick_ping(approval, pending_cancel, retry=True)
         except Exception:
             return
-        if self._record_persisted(application, row) is None:
+        persisted = self._record_persisted(application, row)
+        if persisted is None or (pending_cancel is not None and persisted != "CANCELLED"):
             return
         if self._scheduler.release_parked_device(device_key, application) is not True:
             return
         with self._lock:
             self._active.pop(key)
-            row.state, row.reason = "FAILED_UNCONFIRMED", "DRAIN_CONFIRMED_AFTER_FAILURE"
+            if pending_cancel is None:
+                row.state, row.reason = "FAILED_UNCONFIRMED", "DRAIN_CONFIRMED_AFTER_FAILURE"
+            else:
+                row.state, row.reason = "CANCELLED", "OWNER_STOPPED"
+                row._pending_cancel = None
             if not self._active and not self._running and self._state == "DRAIN_UNCONFIRMED":
-                self._state = settled_state
+                self._state = self._result_state() if pending_cancel is not None else settled_state
 
     def shutdown_drained(self):
         if not self._drain_lock.acquire(blocking=False):
@@ -309,26 +323,24 @@ class ProductQuickPingBatch:
                 for row in self._rows:
                     if row.admission == "NOT_SUBMITTED":
                         row.reason = "STOPPED_BEFORE_ADMISSION" if self._stop.is_set() else "BATCH_ADMISSION_HALTED"
-                if self._active:
-                    self._state = "DRAIN_UNCONFIRMED"
-                elif all(row.state == "COMPLETED" for row in self._rows):
-                    self._state = "COMPLETED"
-                elif self._stop.is_set() and all(
-                    row.state in {"COMPLETED", "CANCELLED", "NOT_STARTED"} for row in self._rows
-                ):
-                    has_evidence = any(
-                        (type(row.facts) is int and row.facts > 0)
-                        or (type(row.raw_records) is int and row.raw_records > 0)
-                        for row in self._rows
-                    )
-                    self._state = "PARTIAL" if has_evidence else "CANCELLED"
-                else:
-                    # Releasing native resources is independent of confirming
-                    # every admitted task's result after cancellation.
-                    self._state = "PARTIAL"
+                self._state = self._result_state()
                 self._pending.clear()
                 self._running = False
         return self.snapshot()
+
+    def _result_state(self):
+        if self._active:
+            return "DRAIN_UNCONFIRMED"
+        if all(row.state == "COMPLETED" for row in self._rows):
+            return "COMPLETED"
+        if self._stop.is_set() and all(row.state in {"COMPLETED", "CANCELLED", "NOT_STARTED"} for row in self._rows):
+            has_evidence = any(
+                (type(row.facts) is int and row.facts > 0)
+                or (type(row.raw_records) is int and row.raw_records > 0)
+                for row in self._rows
+            )
+            return "PARTIAL" if has_evidence else "CANCELLED"
+        return "PARTIAL"
 
     def _submit_one(self, row, *, immediate_slot=False):
         deadline = monotonic() + _QUEUE_START_SECONDS
@@ -476,17 +488,23 @@ class ProductQuickPingBatch:
                         except Exception:
                             drained = False
                         self._update(row,raw_records=application.raw_records)
-                        if not drained:
-                            self._scheduler.park_device(f"{self._runtime.enrollment.site_id}:{row.device_id}", application)
-                            self._update(row,state="DRAIN_UNCONFIRMED",reason="NATIVE_EXIT_UNCONFIRMED")
-                            self.request_stop()
-                        else:
-                            if stopped is not None:
-                                try:
-                                    approval = self._runtime.revalidate_quick_ping(application.approval)
-                                    finish_stopped_quick_ping(approval, stopped)
-                                except (OSError, RuntimeError, ValueError, TypeError, DatabaseError):
+                        if drained and stopped is not None:
+                            try:
+                                approval = self._runtime.revalidate_quick_ping(application.approval)
+                                finish_stopped_quick_ping(approval, stopped)
+                            except (OSError, RuntimeError, ValueError, TypeError, DatabaseError) as exc:
+                                if (isinstance(exc, OperationalError) and _is_sqlite_busy(exc)
+                                        and _owned_cancel_evidence(stopped) is not None):
+                                    self._update(row, _pending_cancel=stopped)
+                                else:
                                     self._update(row,state="FAILED_UNCONFIRMED",reason="CANCELLATION_TASK_READBACK_UNCONFIRMED")
+                        if not drained or row._pending_cancel is not None:
+                            self._scheduler.park_device(f"{self._runtime.enrollment.site_id}:{row.device_id}", application)
+                            reason = "CANCELLATION_TASK_READBACK_UNCONFIRMED" if drained else "NATIVE_EXIT_UNCONFIRMED"
+                            self._update(row, state="DRAIN_UNCONFIRMED", reason=reason)
+                            if not drained:
+                                self.request_stop()
+                        else:
                             persisted = self._record_persisted(application,row)
                             if stopped is not None and row.state == "RUNNING":
                                 cancellation_verified = persisted in {"PREPARATION_ABANDONED", "CANCELLED"}
@@ -520,4 +538,5 @@ class ProductQuickPingBatch:
         except Exception:
             # The after-owner identity verification also matters. Preserve
             # task/session and raw/fact counts even if it now fails closed.
-            self._update(row,state="FAILED_UNCONFIRMED" if drained else "DRAIN_UNCONFIRMED",reason="NATIVE_SCOPE_UNCONFIRMED")
+            pending_drain = not drained or row._pending_cancel is not None
+            self._update(row,state="DRAIN_UNCONFIRMED" if pending_drain else "FAILED_UNCONFIRMED",reason="NATIVE_SCOPE_UNCONFIRMED")

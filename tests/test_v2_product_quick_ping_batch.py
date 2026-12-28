@@ -260,8 +260,16 @@ def test_quick_ping_cancellation_requires_exact_raw_and_exit(monkeypatch, tmp_pa
             recover_exit.set()
 
 
-@pytest.mark.parametrize("fault", ["corrupt_raw", "rollback", "after_commit", "shutdown_rollback"])
-def test_direct_quick_ping_cancellation_preserves_original_evidence(monkeypatch, tmp_path, enrolled, fault):
+@pytest.mark.parametrize(("entry", "fault"), [
+    ("direct", "corrupt_raw"),
+    ("direct", "rollback"),
+    ("direct", "after_commit"),
+    ("direct", "shutdown_rollback"),
+    ("batch", "rollback"),
+    ("batch", "after_commit"),
+    ("batch", "shutdown_rollback"),
+])
+def test_quick_ping_cancellation_preserves_original_evidence(monkeypatch, tmp_path, enrolled, entry, fault):
     from contextlib import closing
 
     from netconsole.repositories import v2_persistent_collection_tasks as collection_tasks
@@ -274,7 +282,7 @@ def test_direct_quick_ping_cancellation_preserves_original_evidence(monkeypatch,
     monkeypatch.setattr(native, "runtime_mode", lambda: desktop.RuntimeMode.DESKTOP)
     raw_saved, child_stopped, drain = Event(), Event(), Event()
     terminal_entered, terminal_resume = Event(), Event()
-    payload = b"finite direct raw evidence"
+    payload = b"finite Quick Ping raw evidence"
     launches = []
     terminal_attempts = []
     busy = True
@@ -327,16 +335,19 @@ def test_direct_quick_ping_cancellation_preserves_original_evidence(monkeypatch,
     scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
     selection = {"device_id": "11", "address_id": "22"}
     base = "/api/v2/integer/"
+    route = base + ("quick-ping/batch" if entry == "batch" else "quick-ping")
+    request_body = {"targets": [selection]} if entry == "batch" else selection
     with catalog.open_v2_persistent_catalog(
         owned.enrollment, session_token="a" * 32, launch_id=owned.launch_id,
         runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
     ) as app, TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as pool:
         assert client.post(base + "runtime/local-source", params=scope, headers=headers, json=selection).status_code == 200
-        start = pool.submit(client.post, base + "quick-ping/start", params=scope, headers=headers, json=selection)
+        start = pool.submit(client.post, route + "/start", params=scope, headers=headers, json=request_body)
         try:
             assert raw_saved.wait(5)
-            status = client.get(base + "quick-ping/status", params=scope, headers=headers).json()
-            task, session = int(status["task_id"]), int(status["session_id"])
+            status = client.get(route + "/status", params=scope, headers=headers).json()
+            item = status["items"][0] if entry == "batch" else status
+            task, session = int(item["task_id"]), int(item["session_id"])
             folder = leaf / "raw" / "quick_ping" / f"task-{task}-session-{session}"
             if fault == "corrupt_raw":
                 (folder / "1.receipt").write_bytes(b"{}")
@@ -353,9 +364,16 @@ def test_direct_quick_ping_cancellation_preserves_original_evidence(monkeypatch,
                 assert app.state.probe_owned_shutdown() == "pending"
                 terminal_resume.set()
             result = start.result(timeout=5)
-            assert result.status_code == 503, result.text
-            status = client.get(base + "quick-ping/status", params=scope, headers=headers).json()
+            assert result.status_code == (200 if entry == "batch" else 503), result.text
+            status = client.get(route + "/status", params=scope, headers=headers).json()
             assert status["status"] == ("failed" if fault == "corrupt_raw" else "drain_unconfirmed")
+            if entry == "batch":
+                assert status["drain_unconfirmed"] is True
+                assert status["items"][0]["raw_records"] == 1
+                assert status["items"][0]["facts"] is None
+                if fault != "shutdown_rollback":
+                    blocked = client.post(route + "/start", params=scope, headers=headers, json=request_body)
+                    assert blocked.status_code == 409, blocked.text
             durable_state = "CANCELLED" if fault == "after_commit" else "DISPATCH_CLAIMED"
             with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db:
                 row = db.execute(
@@ -384,11 +402,24 @@ def test_direct_quick_ping_cancellation_preserves_original_evidence(monkeypatch,
                 wrong = client.post(cancel_path, params={**params, "session_id": str(session + 1)}, headers=headers)
                 assert wrong.status_code == 403 and len(terminal_attempts) == previous
                 busy = False
+                if entry == "batch" and fault == "rollback":
+                    receipt = folder / "1.receipt"
+                    receipt.write_bytes(b"{}")
+                    pending = client.post(cancel_path, params=params, headers=headers)
+                    assert pending.status_code == 202, pending.text
+                    assert pending.json()["state"] == "DISPATCH_CLAIMED"
+                    assert len(terminal_attempts) == previous
+                    receipt.write_bytes(saved[receipt.name])
                 if fault == "shutdown_rollback":
                     assert app.state.probe_owned_shutdown() == "closed"
                 if fault == "after_commit":
-                    stopped = client.post(base + "quick-ping/stop", params=scope, headers=headers)
-                    assert stopped.status_code == 200 and stopped.json()["status"] == "cancelled", stopped.text
+                    stopped = client.post(route + "/stop", params=scope, headers=headers)
+                    assert stopped.status_code == 200, stopped.text
+                    if entry == "batch":
+                        assert stopped.json()["drain_unconfirmed"] is False
+                        assert stopped.json()["items"][0]["state"] == "CANCELLED"
+                    else:
+                        assert stopped.json()["status"] == "cancelled"
 
             drained = client.post(cancel_path, params=params, headers=headers)
             expected = "DISPATCH_CLAIMED" if fault == "corrupt_raw" else "CANCELLED"
