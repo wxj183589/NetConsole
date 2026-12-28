@@ -73,6 +73,13 @@ def _state(item: dict) -> str:
     return classify_fit_ap_state(inventory_state) if type(inventory_state) is str else "unknown"
 
 
+def _physical_ap_mac(value: object) -> str | None:
+    mac = normalize_mac_key(value) if isinstance(value, str) else None
+    if mac is None or mac == "000000000000" or int(mac[:2], 16) & 1:
+        return None
+    return mac
+
+
 def project_fit_ap_snapshot_events(
     snapshots: Iterable[dict], *, captures: Mapping[int, IntegerAcResourceCapture],
 ) -> dict:
@@ -113,8 +120,8 @@ def project_fit_ap_snapshot_events(
                 old_snapshot, old_item = previous
                 old_mac_value = old_item.get("ap_mac")
                 new_mac_value = item.get("ap_mac")
-                old_mac = normalize_mac_key(old_mac_value) if type(old_mac_value) is str and old_mac_value.strip() else None
-                new_mac = normalize_mac_key(new_mac_value) if type(new_mac_value) is str and new_mac_value.strip() else None
+                old_mac = _physical_ap_mac(old_mac_value)
+                new_mac = _physical_ap_mac(new_mac_value)
                 if ((old_mac_value and old_mac is None) or (new_mac_value and new_mac is None)
                         or (old_mac is not None and new_mac is not None and old_mac != new_mac)):
                     unresolved.append({"task_id": encode_id(current["task_id"]),

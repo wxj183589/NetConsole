@@ -246,6 +246,28 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
         assert restored["session_id"] == "110" and restored["record"]["device_time"] == "12-28 15:00:10"
         verify_download(restored, restored_raw)
 
+        publish(11, **new_capture, mac=unproven_mac, offline=True)
+        invalid_event_raw = publish(12, **new_capture, mac=unproven_mac)
+        invalid_window = {"from_ns": "12000", "before_ns": "12001"}
+        response = client.get(events_path, params=event_scope | invalid_window, headers=headers)
+        assert response.status_code == 200, response.text
+        invalid_events = response.json()
+        invalid_observation, = read(primary | new_scope | invalid_window | {"ap_mac": unproven_mac})["observations"]
+        assert invalid_events["events"] == []
+        assert invalid_events["unresolved"] == [{
+            "task_id": int(invalid_observation["task_id"]), "apid": 7, "reason": "AP_MAC_CONFLICT",
+        }]
+        assert invalid_observation["reason"] == "AP_IDENTITY_UNPROVEN"
+        verify_download(invalid_observation, invalid_event_raw, attributed=False)
+
+        publish(13, **new_capture, mac="-", offline=True)
+        publish(14, **new_capture, mac="-")
+        missing_window = {"from_ns": "14000", "before_ns": "14001"}
+        response = client.get(events_path, params=event_scope | missing_window, headers=headers)
+        assert response.status_code == 200, response.text
+        event, = response.json()["events"]
+        assert (event["event_kind"], event["apid"], event["ap_mac"]) == ("AP_ONLINE", 7, None)
+
 
 def test_resource_snapshot_publishes_current_history_and_restarts(enrolled_fit_ap):  # noqa: F811
     site, approval, *_ = enrolled_fit_ap
