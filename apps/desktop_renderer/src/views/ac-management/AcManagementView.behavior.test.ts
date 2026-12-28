@@ -1955,8 +1955,9 @@ it.each(['retry', 'AC switch', 'address switch', 'batch address reads', 'connect
   }
 })
 
-it.each(['switch', 'return', 'reopen', 'leave', 'address'] as const)('keeps late FIT-AP collection and History scoped on %s', async (transition) => {
-  const scope = { siteId: '12', launchId: 'a'.repeat(32) }
+const opticalLifecycleCases = ['switch', 'return', 'reopen', 'leave', 'address', 'address-unconfirmed', 'prompt-cancel', 'ipc-rejected'] as const
+it.each(opticalLifecycleCases)('keeps FIT-AP optical collection and recovery scoped on %s', async transition => {
+  const scope = { siteId: '12', launchId: String(opticalLifecycleCases.indexOf(transition) + 1).repeat(32) }
   const acA = { device_id: 21, name: 'Controller A', kind: 'ac', org_id: null, retired: false, primary_address: null, backup_address: null }
   const acB = { ...acA, device_id: 22, name: 'Controller B' }
   const apA = { ...acA, device_id: 31, name: 'AP A', kind: 'fit_ap', primary_address: '192.0.2.31' }
@@ -1991,8 +1992,15 @@ it.each(['switch', 'return', 'reopen', 'leave', 'address'] as const)('keeps late
   let resolveHistory!: (result: unknown) => void
   mocks.getCollectionHistory.mockReset().mockImplementationOnce(() => new Promise(resolve => { resolveHistory = resolve }))
   let resolveCollection!: (result: unknown) => void
-  mocks.requestNativeCollection.mockReset().mockImplementationOnce(() => new Promise(resolve => { resolveCollection = resolve }))
+  let rejectCollection!: (reason: Error) => void
+  mocks.requestNativeCollection.mockReset().mockImplementationOnce(() => new Promise((resolve, reject) => {
+    resolveCollection = resolve
+    rejectCollection = reject
+  }))
     .mockResolvedValue({ status: 'failed' })
+  let resolveRecovery!: (result: unknown) => void
+  mocks.recoverNativeCollection.mockReset().mockResolvedValueOnce({ status: 'unconfirmed' })
+    .mockImplementationOnce(() => new Promise(resolve => { resolveRecovery = resolve }))
   const closeableWindow = defineComponent({
     inheritAttrs: false, emits: ['update:modelValue'],
     setup(_props, { attrs, emit, slots }) {
@@ -2006,7 +2014,11 @@ it.each(['switch', 'return', 'reopen', 'leave', 'address'] as const)('keeps late
   })
   let wrapper = mountRoute()
   const button = (label: string, index = 0) => wrapper.findAll('button').filter(candidate => candidate.text() === label)[index]!
+  const recoveryLabel = '确认上次光衰采集退出'
+  const unresolved = '上次 AP 光衰采集退出尚未确认。'
   const history = () => wrapper.findAllComponents(V2CollectionHistoryPanel).find(panel => panel.props('operation') === 'FIT_AP_OPTICAL')
+  const switchAddress = transition === 'address' || transition === 'address-unconfirmed'
+  const waitingInDetail = transition === 'prompt-cancel' || transition === 'ipc-rejected'
   async function open(ac: typeof acA) {
     await button(ac.name).trigger('click'); await flushPromises()
     await button('详情').trigger('click'); await flushPromises()
@@ -2022,10 +2034,10 @@ it.each(['switch', 'return', 'reopen', 'leave', 'address'] as const)('keeps late
     }), expect.anything())
     await button('采集当前光衰').trigger('click'); await flushPromises()
     expect(mocks.requestNativeCollection).toHaveBeenCalledWith({ operation: 'fit-ap', deviceId: '31', addressId: '131' })
-    if (transition === 'address') {
+    if (switchAddress) {
       await button('查看已保存光衰', 1).trigger('click'); await flushPromises()
       expect(history()?.props()).toMatchObject({ deviceId: 31, addressId: 231, addressRole: 'BACKUP' })
-    } else {
+    } else if (!waitingInDetail) {
       if (transition === 'switch' || transition === 'return') {
         await open(acB)
         expect(wrapper.text()).toContain('所属 AC：Controller B')
@@ -2052,16 +2064,53 @@ it.each(['switch', 'return', 'reopen', 'leave', 'address'] as const)('keeps late
     resolveHistory({ ...wire, evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', operation: 'FIT_AP_OPTICAL',
       device_id: 31, address_id: 131, items: [{ site_id: scope.siteId, operation: 'FIT_AP_OPTICAL',
         device_id: 31, address_id: 131, task_id: 7001, observed_at_ns: '100' }], next_cursor: null })
-    resolveCollection({ status: transition === 'address' ? 'observed' : 'unconfirmed' })
+    if (transition === 'ipc-rejected') rejectCollection(new Error('已有设备采集正在执行'))
+    else resolveCollection({ status: transition === 'address' ? 'observed' : transition === 'prompt-cancel' ? 'failed' : 'unconfirmed' })
     await flushPromises()
-    expect(wrapper.text()).not.toContain('7001')
-    expect(wrapper.text()).not.toContain('采集结果尚未确认，请勿重复操作。')
+    if (!waitingInDetail) expect(wrapper.text()).not.toContain('7001')
     expect(mocks.getNativeOptical).toHaveBeenCalledTimes(opticalReads)
-    if (transition === 'address') expect(history()?.props()).toMatchObject({ deviceId: 31, addressId: 231, addressRole: 'BACKUP' })
+    if (switchAddress) expect(history()?.props()).toMatchObject({ deviceId: 31, addressId: 231, addressRole: 'BACKUP' })
+    if (transition === 'switch' || waitingInDetail || transition === 'address') {
+      expect(wrapper.text()).not.toContain(unresolved)
+      expect(button(recoveryLabel)).toBeUndefined()
+      expect(button('采集当前光衰').attributes('disabled')).toBeUndefined()
+    }
+    if (waitingInDetail || transition === 'address') return
+    if (transition === 'switch') await open(acA)
+
+    expect(wrapper.text()).toContain(unresolved)
+    expect(button('采集当前光衰').attributes('disabled')).toBeDefined()
+    expect(button('采集当前光衰', 1).attributes('disabled')).toBeDefined()
+    await button('采集当前光衰', 1).trigger('click'); await flushPromises()
+    expect(mocks.requestNativeCollection).toHaveBeenCalledTimes(1)
+
+    const original = { operation: 'fit-ap', deviceId: '31', addressId: '131' }
+    await button(recoveryLabel).trigger('click'); await flushPromises()
+    expect(mocks.recoverNativeCollection).toHaveBeenCalledExactlyOnceWith(original)
+    expect(wrapper.text()).toContain(unresolved)
+    expect(button('采集当前光衰').attributes('disabled')).toBeDefined()
+
+    await button(recoveryLabel).trigger('click'); await flushPromises()
+    expect(button(recoveryLabel).attributes('disabled')).toBeDefined()
+    await button(recoveryLabel).trigger('click'); await flushPromises()
+    expect(mocks.recoverNativeCollection.mock.calls).toEqual([[original], [original]])
+    if (transition === 'switch') await open(acB)
+    resolveRecovery({ status: 'drained' }); await flushPromises()
+    expect(wrapper.text()).not.toContain(unresolved)
+    expect(button(recoveryLabel)).toBeUndefined()
+    if (transition === 'switch') {
+      expect(history()).toBeUndefined()
+      await open(acA)
+    }
     expect(button('采集当前光衰').attributes('disabled')).toBeUndefined()
+    expect(button('采集当前光衰', 1).attributes('disabled')).toBeUndefined()
+    expect(mocks.getNativeOptical).toHaveBeenCalledTimes(opticalReads)
+    expect(mocks.requestNativeCollection).toHaveBeenCalledTimes(1)
+    if (switchAddress) expect(history()?.props()).toMatchObject({ deviceId: 31, addressId: 231, addressRole: 'BACKUP' })
   } finally {
-    resolveCollection?.({ status: 'unconfirmed' })
+    resolveCollection?.({ status: 'failed' })
     resolveHistory?.({})
+    resolveRecovery?.({ status: 'drained' })
     wrapper.unmount()
     clearSiteContext()
     setSiteContextMode('legacy')
