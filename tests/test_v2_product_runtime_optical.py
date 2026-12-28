@@ -1425,12 +1425,14 @@ def test_local_optical_history_reopens_original_values_and_exact_receipt_without
                 tasks.append(int(response.json()["task_id"]))
             current=client.get(target,params=base,headers=headers).json()
             assert current["items"][0]["rx_dbm"]==-11.11
+            captured_ac_id=current["items"][0]["ac_id"]
             with closing(f.site._open("static", writable=True)) as db, db:
                 db.execute("UPDATE management_addresses SET address='192.0.2.99' WHERE device_id=? AND role='PRIMARY'",
                            (f.ap,))
                 db.execute("UPDATE management_addresses SET role='PRIMARY' WHERE address_id=?", (f.backup,))
                 db.execute("UPDATE devices SET retired=1 WHERE device_id=?", (f.ap,))
             replacement_ac = f.site.register_device("TEST replacement AC", kind="ac")
+            assert str(replacement_ac)!=str(captured_ac_id)
             with closing(f.site._open("static", writable=True)) as db, db:
                 db.execute("UPDATE fit_ap_ac SET ac_id=? WHERE fit_ap_id=?", (replacement_ac, f.ap))
     calls=list(f.calls)
@@ -1454,11 +1456,13 @@ def test_local_optical_history_reopens_original_values_and_exact_receipt_without
             assert a["evidence"]=="LOCAL_RAW_RECEIPT_REPARSED_AND_TASK_INDEX"
             row=a["items"][0]
             assert str(row["task_id"])==str(tasks[0]) and row["role"]=="BACKUP"
+            assert row["ac_id"]==captured_ac_id
             assert row["observations"][0]["rx_dbm"]==-7.55
             assert a["next_cursor"] and a["scanned_count"]==1
             mark=a["next_cursor"]
             b=client.get(path,params=params|{"cursor_ns":mark["observed_at_ns"],"cursor_task":str(mark["task_id"])},headers=headers).json()
             assert b["items"][0]["observations"][0]["rx_dbm"]==-11.11 and b["next_cursor"] is None
+            assert b["items"][0]["ac_id"]==captured_ac_id
             with closing(f.site._open("history",writable=True)) as db,db:
                 db.execute("UPDATE collection_history_index SET role='PRIMARY' WHERE task_id=?",(tasks[0],))
             try:

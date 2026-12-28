@@ -66,7 +66,7 @@ export interface LocalOpticalHistoryPage {
   site_id:IntegerWireId;launch_id:string;fit_ap_id:IntegerWireId;address_id:IntegerWireId
   from_ns:string;before_ns:string;evidence:'LOCAL_RAW_RECEIPT_REPARSED_AND_TASK_INDEX'
   scanned_count:number;next_cursor:LocalOpticalHistoryCursor|null
-  items:{task_id:IntegerWireId;source_id:IntegerWireId;generation_id:IntegerWireId;captured_at_ns:string;completed_at_ns:string
+  items:{task_id:IntegerWireId;ac_id?:IntegerWireId;source_id:IntegerWireId;generation_id:IntegerWireId;captured_at_ns:string;completed_at_ns:string
     role:'PRIMARY'|'BACKUP';address:string;raw_receipt_sha256:string;observations:{interface:string;rx_dbm:number|null;tx_dbm:number|null}[]}[]
 }
 const validOpticalHistoryId=(value:unknown)=>(
@@ -97,6 +97,7 @@ export function assertLocalOpticalHistoryPage(scope:FitApOpticalScope,range:Loca
   const validPower=(value:unknown)=>value===null||typeof value==='number'&&Number.isFinite(value)
   for(const row of page.items){
     if(![row.task_id,row.source_id,row.generation_id,row.captured_at_ns,row.completed_at_ns].every(validOpticalHistoryId)
+      ||(row.ac_id!==undefined&&!validOpticalHistoryId(row.ac_id))
       ||!['PRIMARY','BACKUP'].includes(row.role)||typeof row.address!=='string'||!row.address||row.address.length>45
       ||!/^[0-9a-f]{64}$/.test(row.raw_receipt_sha256)||!Array.isArray(row.observations)||!row.observations.length
       ||row.observations.length>128||new Set(row.observations.map(o=>o.interface)).size!==row.observations.length
