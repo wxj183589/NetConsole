@@ -291,6 +291,102 @@ def test_uploaded_address_edit_cannot_bypass_formal_preview_and_commit(admitted,
         assert blocked.status_code == 200 and blocked.json()["preview_digest"] is None
 
 
+@pytest.mark.parametrize("source_format", ["csv", "xlsx"])
+def test_uploaded_rename_reserves_a_retired_installation_identity(admitted, source_format):
+    from netconsole.services import v2_v1_device_csv_adapter as csv_adapter
+
+    owner = admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as session:
+        other_org = session.mutate(lambda site: site.register_organization("other station", "station", admitted.line))
+
+        def reserve_identity(site, org):
+            device = site.create_managed_device(
+                "former switch", kind="switch", org_id=org, primary_address="192.0.2.1",
+            )
+            site.retire_managed_device(device)
+            return device
+
+        other_device = session.mutate(lambda site: reserve_identity(site, other_org))
+
+    if source_format == "csv":
+        buffer = StringIO(newline="")
+        writer = csv.writer(buffer)
+        writer.writerow((csv_adapter._NAME, csv_adapter._KIND, csv_adapter._PRIMARY, csv_adapter._BACKUP))
+        writer.writerow(("former switch", "SW", "192.0.2.1", ""))
+        content, content_type = buffer.getvalue().encode(), "text/csv"
+    else:
+        workbook = Workbook()
+        workbook.active.append(("名称", "类型", "主地址", "备用地址"))
+        workbook.active.append(("former switch", "switch", "192.0.2.1", None))
+        stream = BytesIO()
+        workbook.save(stream)
+        workbook.close()
+        content = stream.getvalue()
+        content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+    prefix = "/api/v2/integer/catalog/devices/batch-create"
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    headers = {"x-netconsole-session": "a" * 32}
+    destination = {"org_id": str(admitted.line), "name": "line", "kind": "line", "parent_org_id": None}
+    message = "相同名称、类型、组织及主地址已存在（包括退役）"
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        upload = client.post(prefix + "/workbook", params=scope | {"filename": f"devices.{source_format}"},
+                             headers=headers | {"content-type": content_type}, content=content)
+        assert upload.status_code == 200, upload.text
+        payload = {"text": upload.json()["text"], "destination": destination,
+                   "match_strategy": "SITE_PRIMARY_IP", "write_mode": "UPDATE_ONLY"}
+        prepared = client.post(prefix + "/preview", params=scope, headers=headers, json=payload)
+        assert prepared.status_code == 200 and prepared.json()["preview_digest"], prepared.text
+
+        with owner.metadata_writer().open(runtime=owner) as session:
+            retired_peer = session.mutate(lambda site: reserve_identity(site, admitted.line))
+        receipt = owner.static_receipt
+        before = {path: path.read_bytes() for path in admitted.site.directory.glob("*.sqlite3")}
+        blocked = client.post(prefix + "/preview", params=scope, headers=headers, json=payload)
+        assert blocked.status_code == 200 and blocked.json()["preview_digest"] is None, blocked.text
+        assert blocked.json()["errors"] == [{"line": 2, "message": message}]
+        rejected = client.post(prefix, params=scope, headers=headers,
+                               json=payload | {"preview_digest": prepared.json()["preview_digest"]})
+        assert rejected.status_code == 409, rejected.text
+        assert rejected.json()["detail"]["details"]["errors"] == [{"line": 2, "message": message}]
+        assert owner.static_receipt == receipt
+        assert all(path.read_bytes() == data for path, data in before.items())
+
+    restarted = admitted.admission()
+    with restarted.hold_site() as (site, _, __), closing(site._open("static")) as db:
+        assert db.execute("SELECT device_id,name,org_id,retired FROM devices ORDER BY device_id").fetchall() == [
+            (admitted.device, "before", admitted.line, 0),
+            (other_device, "former switch", other_org, 1),
+            (retired_peer, "former switch", admitted.line, 1),
+        ]
+
+
+def test_import_allows_an_unchanged_legacy_installation_identity(admitted):
+    site = admitted.site
+    former = site.register_device("before", kind="switch", org_id=admitted.line)
+    site.register_management_address(former, "PRIMARY", "192.0.2.1")
+    site.register_management_address(former, "PRIMARY", "192.0.2.2")
+    site.retire_managed_device(former)
+    destination = (admitted.line, "line", "line", None)
+    header = "名称\t类型\t主地址\t备用地址\n"
+    backup_update = header + "before\tswitch\t\t192.0.2.3\n"
+    prepared = device_import.preview_device_import(site, backup_update, destination, "DEVICE_NAME", "UPDATE_ONLY")
+    assert not prepared["errors"] and prepared["preview_digest"]
+    applied = device_import.create_device_import(
+        site, backup_update, destination, prepared["preview_digest"], "DEVICE_NAME", "UPDATE_ONLY",
+    )
+    assert [(row["device_id"], row["primary_address"], row["backup_address"]) for row in applied] == [
+        (admitted.device, "192.0.2.1", "192.0.2.3"),
+    ]
+    primary_update = header + "before\tswitch\t192.0.2.2\t\n"
+    rejected = device_import.preview_device_import(site, primary_update, destination, "DEVICE_NAME", "UPDATE_ONLY")
+    assert rejected["preview_digest"] is None
+    assert rejected["errors"] == [{"line": 2, "message": "相同名称、类型、组织及主地址已存在（包括退役）"}]
+
+
 def test_native_blank_template_is_readonly_scoped_and_empty_import_creates_nothing(admitted):
     from netconsole.services.v2_device_import_workbook import read_device_workbook
 
