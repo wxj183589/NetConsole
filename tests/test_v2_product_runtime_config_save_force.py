@@ -1,4 +1,5 @@
 import json
+from contextlib import contextmanager
 from shutil import copyfile
 from sqlite3 import OperationalError
 from threading import Event
@@ -410,4 +411,63 @@ def test_private_child_confirmation_and_authenticated_dispatch_reach_exact_nativ
             stopping.set()
             assert client.post(endpoint, params=selectors, headers=headers).status_code == 503
         assert private("recover-config-save-force")["status"] == "drained"
+    assert sent == ["save force"]
+
+
+def test_product_catalog_owns_save_history_raw_and_shutdown(product_save, monkeypatch):
+    from netconsole.backend import v2_persistent_catalog as product
+    from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER
+
+    device, address = product_save.diagnose("switch", 9)
+    sent = product_save.connect(TimeoutError("fixture response lost"))
+    runtime, fixture_site = product_save.runtime, product_save.site
+    launch, token, dispatch = runtime.launch_id, "c" * 32, "b" * 32
+
+    @contextmanager
+    def live_static_scope(enrollment, **_):
+        assert enrollment == runtime.live_static_enrollment
+        site = _ReadOnlySite(fixture_site.directory, fixture_site.site_id, Event(), domains=("static",))
+        try:
+            yield site
+        finally:
+            site.closed.set()
+
+    monkeypatch.setattr(product, "open_pinned_live_static_catalog_scope", live_static_scope)
+    scope = {"site_id": str(fixture_site.site_id), "requested_launch_id": launch}
+    target = {"device_id": str(device), "address_id": str(address)}
+    endpoint = "/api/v2/integer/catalog/config-save-force/execute"
+    session = {DESKTOP_SESSION_HEADER: token}
+    with product.open_v2_persistent_catalog(
+        runtime.enrollment, session_token=token, launch_id=launch,
+        live_static_enrollment=runtime.live_static_enrollment, runtime_admission=runtime,
+    ) as app, TestClient(app) as client:
+        assert client.post(endpoint, params=scope | target, headers=session).status_code == 404
+        owner = _install_config_save_force_owner(app, runtime)
+        assert owner is not None
+        with pytest.raises(PermissionError):
+            app.state.install_config_save_force(product_save.coordinator())
+        _prepare(owner, device, address, dispatch)
+        result = client.post(endpoint, params=scope | target,
+                             headers=session | {"X-NetConsole-Config-Save-Force-Request": dispatch})
+        assert result.status_code == 200, result.text
+        assert (result.json()["status"], result.json()["drain"]) == ("unconfirmed", "DRAINED")
+        task, collection = result.json()["task_id"], result.json()["session_id"]
+        task_response = client.get(f"/api/v2/integer/collection-tasks/{task}", params=scope, headers=session)
+        assert task_response.status_code == 200, task_response.text
+        assert task_response.json()["state"] == "UNCONFIRMED"
+        history = client.get("/api/v2/integer/collection-history", headers=session, params=scope | target | {
+            "operation": "CONFIG_SAVE_FORCE", "task_id": task, "collection_id": collection, "role": "BACKUP",
+        })
+        assert history.status_code == 200, history.text
+        assert [str(record["task_id"]) for record in history.json()["items"]] == [task]
+        raw = client.get(f"/api/v2/integer/collection-history/{task}/raw", params=scope, headers=session)
+        assert raw.status_code == 200, raw.text
+        assert raw.headers["X-NetConsole-Raw-Receipt-SHA256"] == result.json()["raw_receipt_sha256"]
+        assert raw.json()["command"] == "save force"
+        drained = type(owner).shutdown_drained
+        monkeypatch.setattr(type(owner), "shutdown_drained", property(lambda _: False))
+        assert app.state.probe_owned_shutdown() == "pending"
+        monkeypatch.setattr(type(owner), "shutdown_drained", drained)
+        assert app.state.probe_owned_shutdown() == "closed"
+        assert client.post(endpoint, params=scope | target, headers=session).status_code == 503
     assert sent == ["save force"]
