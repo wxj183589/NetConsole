@@ -146,13 +146,16 @@ def _install_mesh_collect_route(app: FastAPI, site, launch_id: str, *, owner, sc
             raise HTTPException(403, "operator Mesh-Link approval required", headers=_NO_STORE)
         if not site.active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        dispatch_id = request.headers.get(request_header)
         try:
+            if radio_selector and runtime_owner is not None:
+                runtime_owner.require_channel_busy_radio(device, address, dispatch_id, selected_radio)
             return {
                 "site_id": encode_id(site.site_id), "launch_id": launch_id,
                 "device_id": encode_id(device), "address_id": encode_id(address),
                 **({"radio": selected_radio} if radio_selector else {}),
                 **run_native_finite_ssh_collection(scheduler,site=site,operation=operation,
-                    device_id=device,address_id=address,dispatch_id=request.headers.get(request_header),
+                    device_id=device,address_id=address,dispatch_id=dispatch_id,
                     runtime_owner=runtime_owner,fixed_owner=owner if runtime_owner is None else None),
             }
         except PermissionError:
@@ -188,6 +191,8 @@ def _install_mesh_collect_route(app: FastAPI, site, launch_id: str, *, owner, sc
         if not site.active():
             raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
         try:
+            if radio_selector and runtime_owner is not None:
+                runtime_owner.require_channel_busy_radio(device, address, ticket, selected_radio)
             confirmed=runtime_owner.recover_exact(device,address,ticket)
         except PermissionError:
             raise HTTPException(403,"original Mesh-Link recovery scope differs",headers=_NO_STORE) from None

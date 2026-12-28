@@ -101,6 +101,16 @@ class RuntimeMrMeshOwner(_RuntimeMeshAuthority, ProductMrMeshOwner):
 
     _pending_closed_index: tuple[ApprovedMrMeshProjection, str] | None = None
 
+    @classmethod
+    def _read_task(cls, *args):
+        from netconsole.repositories.v2_persistent_mr_mesh_link import read_exact_mr_mesh_task
+        return read_exact_mr_mesh_task(*args, operation=cls._operation)
+
+    @classmethod
+    def _validate_scope(cls, *args, **kwargs):
+        from netconsole.repositories.v2_persistent_mr_mesh_link import current_mr_mesh_scope
+        return current_mr_mesh_scope(*args, operation=cls._operation, **kwargs)
+
     def _retain_closed_terminal(self, projection, publish_error, index_error):
         if (type(publish_error) is MrMeshDispatchUnconfirmed
                 and type(projection) is ApprovedMrMeshProjection and projection.received_ns is not None
@@ -134,16 +144,6 @@ class RuntimeMrSwitchHistoryOwner(RuntimeMrMeshOwner):
     """Same runtime MR lifecycle, distinct exact command and operation."""
     _operation = "MR_MESH_SWITCH_HISTORY"
     _raw_domain = "mr_mesh_switch_history"
-
-    @staticmethod
-    def _read_task(*args):
-        from netconsole.repositories.v2_persistent_mr_mesh_link import read_exact_mr_mesh_task
-        return read_exact_mr_mesh_task(*args,operation="MR_MESH_SWITCH_HISTORY")
-
-    @staticmethod
-    def _validate_scope(*args, **kwargs):
-        from netconsole.repositories.v2_persistent_mr_mesh_link import current_mr_mesh_scope
-        return current_mr_mesh_scope(*args,operation="MR_MESH_SWITCH_HISTORY",**kwargs)
 
 
 class RuntimeMrChannelBusyOwner(RuntimeMrMeshOwner):
@@ -375,6 +375,11 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                 raise PermissionError("runtime Mesh-Link cycle device ownership differs")
             scope=super().prepare(device_id,address_id,request_id)
             return scope,self._get(request_id,device_id,address_id).owner
+
+    def require_channel_busy_radio(self, device_id, address_id, dispatch_id, radio):
+        owner = self.exact_dispatch_owner(device_id, address_id, dispatch_id)
+        if type(owner) is not RuntimeMrChannelBusyOwner or owner._runtime_binding.slot.radio != radio:
+            raise PermissionError("runtime MR Channel Busy radio differs from the prepared task")
 
     def request_shutdown(self):
         with self._lock:

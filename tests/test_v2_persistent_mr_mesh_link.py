@@ -27,6 +27,13 @@ _RESPONSE = (f"<MR>{MR_MESH_COMMAND}\n"
              "                        4ce9-e4ef-aae0 30   5cf7-9605-960f WLAN-MeshLink24   Standby(a)       00h 43m 07s\n"
              "<MR>\n").encode()
 
+_CHANNEL_BUSY_RESPONSE = (
+    b"<MR> display ar5drv 2 channelbusy\n"
+    b"ChannelBusy information\nCtl Channel: 149\nChannel Band: 80MHz\nRecord Interval(s): 60\n"
+    b"Time(h/m/s): CtlBusy(%) TxBusy(%) RxBusy(%) ExtBusy(%)\n"
+    b"1 12:34:56 11 22 33 4\n2 12:35:56 12 23 34 5\n<MR>\n"
+)
+
 
 def test_mr_mesh_raw_line_numbers_preserve_blank_lines_and_separators():
     opening, header, active, standby, closing_prompt = _RESPONSE.splitlines()
@@ -1459,7 +1466,7 @@ def test_live_static_catalog_mr_exact_owner_readback_is_not_broad_history_grant(
         assert host.calls == 1
 
 
-@pytest.mark.parametrize("native_mr",["MR_MESH_LINK","MR_MESH_SWITCH_HISTORY"],indirect=True)
+@pytest.mark.parametrize("native_mr", ["MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"], indirect=True)
 @pytest.mark.parametrize("terminal_fault", [None, "busy_after_close", "unconfirmed_close"])
 def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(native_mr, monkeypatch, terminal_fault):
     from fastapi import FastAPI
@@ -1476,13 +1483,19 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
 
     site,old_slot,old_raw,old_receipt,events,_=native_mr
     switch=old_slot.operation=="MR_MESH_SWITCH_HISTORY"
-    command=mesh.mr_command_contract(old_slot.operation)[2]
+    channel_busy = old_slot.operation == "MR_CHANNEL_BUSY"
+    command=mesh.mr_command_contract(old_slot.operation, old_slot.radio)[2]
     payload=(f"<MR>{command}\n Peer Name Peer MAC Reason In/Out RSSI Switched At ActiveTime\n"
              " bc5a-3457-cde0 bc5a-3457-cdef(A) N/A 54/0 01-01 00:00:01 01h 07m 41s\n"
              " 0000-0000-0000(A) Link establish 0/0 12-31 23:59:59 00h 00m 07s\n<MR>\n").encode() if switch else _RESPONSE
     route="mr-mesh-switch-history" if switch else "mr-mesh-link"
     header="x-netconsole-mr-switch-history-request" if switch else "x-netconsole-mr-mesh-request"
     history_url="/api/v2/integer/history-index/"+("mr-mesh-switch-history" if switch else "mr-mesh")
+    if channel_busy:
+        payload = _CHANNEL_BUSY_RESPONSE
+        route = "mr-channel-busy"
+        header = "x-netconsole-mr-channel-busy-request"
+        history_url = "/api/v2/integer/history-index/mr-channel-busy"
 
     enrollment=old_slot.reservation.enrollment
     receipt=ApprovedCatalogReceipt(enrollment.root,enrollment.approved_root_volume_id,enrollment.approved_root_file_id,
@@ -1533,7 +1546,7 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         host=old_slot.address
         calls=0
         def send_command_timing(self,actual,**kwargs):
-            assert actual==mesh.mr_command_contract(old_slot.operation)[2]
+            assert actual == mesh.mr_command_contract(old_slot.operation, old_slot.radio)[2]
             self.calls+=1
             return payload.decode()
     host=Host()
@@ -1555,7 +1568,7 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
     admission=runtime.ProductRuntimeAdmission(selection,receipt,launch)
     budget=ResourceBudget()
     owner=ProductRuntimeMeshCoordinator(admission,old_slot.operation,budget=budget,sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
-    scope=owner.prepare(old_slot.target.device_id,old_slot.target.address_id,dispatch_id)
+    scope=owner.prepare(old_slot.target.device_id,old_slot.target.address_id,dispatch_id,radio=old_slot.radio)
     assert scope["role"]=="BACKUP" and host.calls==0
     owner.provide(dispatch_id,scope,22,"fixture","secret")
     app=FastAPI()
@@ -1567,6 +1580,9 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
     if switch:
         from netconsole.backend.v2_persistent_mr_mesh_link import install_persistent_mr_switch_history_collect_route
         install_persistent_mr_switch_history_collect_route(app,view,launch,scheduler=scheduler,runtime_owner=owner)
+    elif channel_busy:
+        from netconsole.backend.v2_persistent_mr_mesh_link import install_persistent_mr_channel_busy_collect_route
+        install_persistent_mr_channel_busy_collect_route(app, view, launch, scheduler=scheduler, runtime_owner=owner)
     else:
         install_persistent_mr_mesh_collect_route(app,view,launch,scheduler=scheduler,runtime_owner=owner)
         from netconsole.backend import v2_product_mesh_cycle as cycles
@@ -1575,6 +1591,16 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
     install_runtime_mr_history(app,admission,lease_active=view.active)
     try:
         params={"site_id":"8","requested_launch_id":launch,"device_id":scope["device_id"],"address_id":scope["address_id"]}
+        if channel_busy:
+            params["radio"] = str(old_slot.radio)
+            assert owner.task_snapshot()["tasks"][0]["operation"] == "MR_CHANNEL_BUSY"
+            with TestClient(app) as client:
+                for suffix in ("collect", "collect/recover"):
+                    rejected = client.post(f"/api/v2/integer/catalog/{route}/{suffix}",
+                                           params=params | {"radio": "1"}, headers={header: dispatch_id})
+                    assert rejected.status_code == 403, rejected.text
+            assert host.calls == 0
+            assert owner.task_snapshot()["tasks"][0]["state"] == "ADMITTED"
         result=TestClient(app).post(f"/api/v2/integer/catalog/{route}/collect",params=params,
             headers={header:dispatch_id})
         if terminal_fault:
@@ -1611,7 +1637,8 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             assert TestClient(app).post(recovery, params=params, headers=headers).json()["status"] == "drained"
             assert fixed._parked_guard is None and host.calls == 1
             with closing(site._open("history")) as db:
-                table = "mr_mesh_switch_history_facts" if switch else "mr_mesh_link_observations"
+                table = ("mr_channel_busy_facts" if channel_busy else
+                         "mr_mesh_switch_history_facts" if switch else "mr_mesh_link_observations")
                 assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
             saved = fixed.read_collection_evidence(task_id)
             assert saved.task.state == saved.item.outcome == expected and saved.payload == payload
@@ -1622,8 +1649,11 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             assert db.execute("SELECT source_id FROM collection_admissions WHERE task_id=?",(result.json()["task_id"],)).fetchone()==(local_source,)
         assert old_raw.read_bytes()==old_receipt.read_bytes()==b""
         assert owner.task_snapshot()["tasks"][0]["state"]=="COMPLETED"
-        observed = owner.read_collection_evidence(int(result.json()["task_id"])).item.observed_at_ns
-        history_params = params | {"role":"BACKUP","from_ns":str(observed-1),"before_ns":str(observed+1)}
+        evidence = owner.read_collection_evidence(int(result.json()["task_id"]))
+        observed = evidence.item.observed_at_ns
+        history_params = {k: v for k, v in params.items() if k != "radio"} | {
+            "role":"BACKUP","from_ns":str(observed-1),"before_ns":str(observed+1),
+        }
         history = TestClient(app).get(history_url,params=history_params)
         assert history.status_code==200, history.text
         item, = history.json()["items"]
@@ -1634,6 +1664,21 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         assert item["raw_sha256"]==sha256(payload).hexdigest()
         assert item["raw_receipt_sha256"]==item["original_receipt_sha256"]
         assert "event_kind" not in item and "event_at_ns" not in item
+
+        if channel_busy:
+            assert result.json()["radio"] == old_slot.radio
+            assert history.json()["operation"] == "MR_CHANNEL_BUSY"
+            assert [row["radio"] for row in item["observations"]] == [2, 2]
+            assert evidence.payload == payload
+            unstarted = "7" * 32
+            owner.prepare(old_slot.target.device_id, old_slot.target.address_id, unstarted, radio=3)
+            with TestClient(app) as client:
+                stopped = client.post(f"/api/v2/integer/catalog/{route}/collect/recover",
+                                      params=params | {"radio": "3"}, headers={header: unstarted})
+            assert stopped.status_code == 200 and stopped.json()["status"] == "drained", stopped.text
+            assert owner.task_snapshot()["tasks"][0]["state"] == "CANCELLED"
+            assert host.calls == 1
+            return
 
         if switch:
             assert [row["reported_switched_at"] for row in item["observations"]]==["01-01 00:00:01","12-31 23:59:59"]
@@ -2294,12 +2339,7 @@ def test_channel_busy_raw_projects_radio_facts_tasks_and_verified_result(native_
     from netconsole.repositories.v2_persistent_mr_channel_busy import read_channel_busy_observations
 
     site, slot, _raw, _receipt, _events, confirm = native_mr
-    payload = (
-        b"<MR> display ar5drv 2 channelbusy\n"
-        b"ChannelBusy information\nCtl Channel: 149\nChannel Band: 80MHz\nRecord Interval(s): 60\n"
-        b"Time(h/m/s): CtlBusy(%) TxBusy(%) RxBusy(%) ExtBusy(%)\n"
-        b"1 12:34:56 11 22 33 4\n2 12:35:56 12 23 34 5\n<MR>\n"
-    )
+    payload = _CHANNEL_BUSY_RESPONSE
     approval = confirm(payload)
     with mesh._reserve_persistent_v2_collector(
         slot.reservation, approved_static_file_id=slot.static_file_id, approved_tasks_file_id=slot.tasks_file_id,
@@ -2427,12 +2467,7 @@ def test_channel_busy_history_index_and_exact_raw_http_routes(native_mr, monkeyp
     from netconsole.repositories.v2_persistent_collection_tasks import bind_existing_collection_task, transition_collection_task
 
     site, slot, _raw, _receipt, _events, confirm = native_mr
-    payload = (
-        b"<MR> display ar5drv 2 channelbusy\n"
-        b"ChannelBusy information\nCtl Channel: 149\nChannel Band: 80MHz\nRecord Interval(s): 60\n"
-        b"Time(h/m/s): CtlBusy(%) TxBusy(%) RxBusy(%) ExtBusy(%)\n"
-        b"1 12:34:56 11 22 33 4\n2 12:35:56 12 23 34 5\n<MR>\n"
-    )
+    payload = _CHANNEL_BUSY_RESPONSE
     approval = confirm(payload)
     with mesh._reserve_persistent_v2_collector(
         slot.reservation, approved_static_file_id=slot.static_file_id, approved_tasks_file_id=slot.tasks_file_id,
