@@ -8,6 +8,7 @@
 - 本轮开始时 `origin/nc-v2`：`927f13d6de88efbf246470c3c9fdaa2fda7214c6`
 - 本轮清理提交：`5f40ee5c4792d3cec5a23ef4aff65bde442e43a5`
 - 远端回读：`origin/audit/v2-web-scripts-tests-cleanup-20261228` 与清理提交一致。
+- 交付时 `origin/nc-v2` 回读：`025c498ba15c553468d16d60d624eaffff097925`；该分支在本轮执行期间由其它活动线路前进，本轮没有向 `nc-v2` 推送或写入。
 
 本轮只操作独立审计分支。没有修改 `nc-v2`、`main`、其它工作树、`.venv`、`node_modules`、数据库、用户数据、原始日志或 MR/MESH 原始资产；没有执行 `git clean`、`git reset`、stash 或强制推送。
 
@@ -94,8 +95,8 @@
 - 分支：`audit/v2-web-scripts-tests-cleanup-20261228`
 - 清理提交：`5f40ee5c4792d3cec5a23ef4aff65bde442e43a5`
 - 报告提交：本报告所在提交
-- `origin/nc-v2`：保持 `927f13d6de88efbf246470c3c9fdaa2fda7214c6`
-- 未合并 `nc-v2`，未修改正式主线。
+- `origin/nc-v2`：起始基线为 `927f13d6de88efbf246470c3c9fdaa2fda7214c6`，交付回读为 `025c498ba15c553468d16d60d624eaffff097925`；本轮未修改该分支。
+- 未合并新的 `nc-v2` 提交，未修改正式主线。
 
 需要 ROG 本地/Windows 处理：
 
