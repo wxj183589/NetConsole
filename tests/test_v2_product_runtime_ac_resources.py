@@ -176,6 +176,8 @@ _OUTPUTS={
 
 
 def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrolled_fit_ap,monkeypatch):
+    from netmiko.exceptions import ReadTimeout
+
     f=ordinary;site,old,*_=enrolled_fit_ap
     ac=old.request.ac_id
     backup=site.register_management_address(ac,"BACKUP","192.0.2.45")
@@ -192,11 +194,13 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
         pytest.fail("ordinary AC resource must not open independently staged per-operation grant")
         yield
     monkeypatch.setattr(fixed,"_hold_native_grant",external)
-    calls=[]; reject=False; override=None
+    calls=[]; reject=False; override=None; timeout_connection_record=False
     class Host:
         host="192.0.2.45"
         def send_command_timing(self,command,**kw):
             calls.append(command)
+            if timeout_connection_record and command == capture.CONNECTION_RECORD_COMMAND:
+                raise ReadTimeout("synthetic connection-record timeout")
             return "% Unrecognized command" if reject else (override or _OUTPUTS)[command]
     host=Host()
     @contextmanager
@@ -597,6 +601,29 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
                 **{key:str(empty_current[key]) for key in ("source_id","generation_id","observed_at_ns","evidence")}}
             empty_report=client.get(unauth_path,params=empty_params,headers=headers).json()
             assert empty_report["status"]=="observed" and empty_report["total_count"]==0 and empty_report["items"]==[]
+            override = None
+            timeout_connection_record = True
+            calls.clear()
+            timeout_request = "1a" * 16
+            candidate = prepare(timeout_request)
+            assert candidate["status"] == "prepared"
+            assert private({"command":"provide-ac-fit-ap-resources-credential", "request_id":timeout_request,
+                "scope":candidate["scope"], "port":22, "username":"fixture", "password":"synthetic"})["status"] == "accepted"
+            partial = client.post(path+"/collect", params=params, headers={**headers,"x-netconsole-ac-resource-request":timeout_request})
+            assert partial.status_code == 200 and partial.json()["status"] == "observed" and partial.json()["count"] == 1, partial.text
+            assert calls == [*capture.FIT_AP_RESOURCE_COMMANDS, capture.CONNECTION_RECORD_COMMAND, "closed"]
+            partial_task = int(partial.json()["task_id"])
+            partial_proof = owner.read_collection_evidence(partial_task)
+            assert partial_proof.task.state == "COMPLETED" and partial_proof.item.fact_count == 1
+            assert json.loads(partial_proof.payload) == {command: _OUTPUTS[command] for command in capture.FIT_AP_RESOURCE_COMMANDS}
+            assert owner.read_parent_child(partial_task, partial_proof.task.session_id).outcome == "OBSERVED"
+            partial_current = client.get(path, params=params, headers=headers).json()
+            assert partial_current["items"][0]["ap_name"] == "AP-01"
+            assert not any(key.startswith("connection_") for key in partial_current["items"][0])
+            partial_params = params | {"role":"BACKUP", "address":"192.0.2.45",
+                **{key:str(partial_current[key]) for key in ("source_id","generation_id","observed_at_ns","evidence")}}
+            partial_report = client.get(unauth_path, params=partial_params, headers=headers).json()
+            assert partial_report["status"] == "unknown" and partial_report["reason"] == "not_captured"
             # Previously published V2 records saved the parser's actual
             # processing timestamp. Do not rewrite it and do not treat it as
             # another device observation. Verify all Raw-derived fields.

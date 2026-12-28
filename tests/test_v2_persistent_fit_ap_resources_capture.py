@@ -149,7 +149,8 @@ def test_native_unauthenticated_command_projection_keeps_three_command_history_a
         _verify_native_base_return_projection(fact,foreign,**options)
 
 
-def test_optional_connection_record_timeout_publishes_required_prefix_and_stops_remaining_commands(monkeypatch):
+@pytest.mark.parametrize("failure", ["timeout", "cancelled_during_timeout", "internal_error"])
+def test_optional_connection_record_failure_preserves_exact_prefix(monkeypatch, failure):
     from netmiko.exceptions import ReadTimeout
 
     monkeypatch.setattr(capture, "runtime_mode", lambda: RuntimeMode.DESKTOP)
@@ -164,6 +165,7 @@ def test_optional_connection_record_timeout_publishes_required_prefix_and_stops_
             "AP-01 1 Up 149 40 27 17 0\n"
         ),
     }
+    stop = Event()
 
     class Session:
         host = "192.0.2.10"
@@ -174,24 +176,38 @@ def test_optional_connection_record_timeout_publishes_required_prefix_and_stops_
         def send_command_timing(self, command, **kwargs):
             self.commands.append(command)
             if command == capture.CONNECTION_RECORD_COMMAND:
+                if failure == "internal_error":
+                    raise RuntimeError("synthetic session error")
+                if failure == "cancelled_during_timeout":
+                    stop.set()
                 raise ReadTimeout("synthetic connection-record timeout")
             return outputs[command]
 
     session = Session()
     writes = []
-    result = capture.capture_native_ac_fit_ap_resources(
-        capture.IntegerAcResourceCapture(8, 2, 3, 4, 5, "PRIMARY", session.host),
-        session=session, budget=ResourceBudget(),
-        sample=lambda: ResourceSample(ResourceBudget().disk_soft_bytes + 1), stop=Event(),
-        persist_raw=lambda payload, stamp: writes.append((payload, stamp)),
-    )
+    def collect():
+        return capture.capture_native_ac_fit_ap_resources(
+            capture.IntegerAcResourceCapture(8, 2, 3, 4, 5, "PRIMARY", session.host),
+            session=session, budget=ResourceBudget(),
+            sample=lambda: ResourceSample(ResourceBudget().disk_soft_bytes + 1), stop=stop,
+            persist_raw=lambda payload, stamp: writes.append((payload, stamp)),
+        )
+
+    if failure == "cancelled_during_timeout":
+        with pytest.raises(InterruptedError, match="cancelled"):
+            collect()
+    elif failure == "internal_error":
+        with pytest.raises(RuntimeError, match="synthetic session error"):
+            collect()
+    else:
+        result = collect()
+        assert len(result.resources) == 1
+        assert result.resources[0]["ap_name"] == "AP-01"
+        assert "connection_record_status" not in result.resources[0]
 
     assert session.commands == [*capture.FIT_AP_RESOURCE_COMMANDS, capture.CONNECTION_RECORD_COMMAND]
     assert len(writes) == 1
     assert json.loads(writes[0][0]) == outputs
-    assert len(result.resources) == 1
-    assert result.resources[0]["ap_name"] == "AP-01"
-    assert "connection_record_status" not in result.resources[0]
 
 
 def test_required_command_timeout_still_aborts_capture(monkeypatch):
