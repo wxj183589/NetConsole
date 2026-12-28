@@ -3803,7 +3803,6 @@ def open_v2_persistent_catalog(
             with runtime_admission.hold_site() as (selected_site, _, __), runtime_admission.hold_local_source(selected_site) as source:
                 return selected_plan, source.source_id, source.generation_id
 
-        resident_cycle_drain_confirmed = False
         # A superseded Catalog can drain its own resources, but cannot revoke
         # the successor's persistent intent.
         resident_cycle_launch_id = None
@@ -3813,7 +3812,6 @@ def open_v2_persistent_catalog(
             nonlocal aggregate_quick_ping_selected, aggregate_heartbeat_selected, aggregate_single_heartbeat_selected,aggregate_mesh_selected
             nonlocal aggregate_mesh_cycle_id
             nonlocal cycle_syslog_scope,cycle_syslog_external
-            nonlocal resident_cycle_drain_confirmed
             nonlocal resident_cycle_launch_id
             with quick_ping_scope_lock:
                 if (runtime_admission is None or quick_ping_stopping.is_set()
@@ -4036,7 +4034,6 @@ def open_v2_persistent_catalog(
                     return True
 
                 if period is not None:
-                    resident_cycle_drain_confirmed = False
                     # Start the saved listener only once. Its actual Raw
                     # owner remains live while finite sibling windows renew.
                     syslog_start_unconfirmed = False
@@ -4405,7 +4402,6 @@ def open_v2_persistent_catalog(
             nonlocal cycle_syslog_scope,cycle_syslog_external
             nonlocal aggregate_mesh_selected, aggregate_mesh_cycle_id
             nonlocal ground_syslog_archive_confirmed
-            nonlocal resident_cycle_drain_confirmed
             nonlocal resident_cycle_launch_id
             if not finite_plan_stop_lock.acquire(blocking=False):
                 raise HTTPException(409,"finite plan stop already being checked",headers=_NO_STORE)
@@ -4426,12 +4422,9 @@ def open_v2_persistent_catalog(
                 with quick_ping_scope_lock:
                     if aggregate_start_lock.locked():
                         raise HTTPException(409,"finite plan start pending",headers=_NO_STORE)
-                    if resident_cycle_drain_confirmed and unattended_cycles.snapshot()["generation"] != generation:
-                        raise HTTPException(409, "resident unattended cycle generation changed", headers=_NO_STORE)
-                    if not resident_cycle_drain_confirmed:
-                        try:unattended_cycles.request_local_stop(generation)
-                        except ValueError:
-                            raise HTTPException(409,"exact active finite plan unavailable",headers=_NO_STORE) from None
+                    try:unattended_cycles.request_local_stop(generation)
+                    except ValueError:
+                        raise HTTPException(409,"exact active finite plan unavailable",headers=_NO_STORE) from None
                     ping_selected=aggregate_quick_ping_selected
                     hb_selected=aggregate_heartbeat_selected
                     owned_syslog=cycle_syslog_scope
@@ -4469,21 +4462,20 @@ def open_v2_persistent_catalog(
                 mesh_drained = mesh_cycle_id is None or drain_confirmed(lambda: runtime_mr.cycle.drained_for_cycle(mesh_cycle_id))
                 if not ping_drained or not hb_drained or not mesh_drained:return False
                 with quick_ping_scope_lock:
-                    if not resident_cycle_drain_confirmed:
-                        if not unattended_cycles.confirm_local_stop():return False
-                        resident_cycle_drain_confirmed = resident_stop is not None
-                    cycle_syslog_scope=None
-                    cycle_syslog_external=False
-                    aggregate_mesh_selected=False
-                    aggregate_mesh_cycle_id = None
+                    # Keep the exact stop retryable until the resident journal
+                    # confirms revocation, even after every owner has drained.
                     if resident_stop is not None:
                         runtime_admission.append_resident_plan_event(
                             "REVOKED", plan=resident_stop.plan, syslog_revision=resident_stop.syslog_revision,
                             source_id=resident_stop.source_id, generation_id=resident_stop.generation_id,
                             prior=resident_stop,
                         )
-                        resident_cycle_drain_confirmed = False
-                        resident_cycle_launch_id = None
+                    if not unattended_cycles.confirm_local_stop():return False
+                    resident_cycle_launch_id = None
+                    cycle_syslog_scope=None
+                    cycle_syslog_external=False
+                    aggregate_mesh_selected=False
+                    aggregate_mesh_cycle_id = None
                     return True
             except (OSError,RuntimeError,ValueError,sqlite3.DatabaseError):
                 raise HTTPException(503,"finite plan drain remains unconfirmed",headers=_NO_STORE) from None
@@ -4554,7 +4546,7 @@ def open_v2_persistent_catalog(
         recover_resident_unattended_plan()
 
         def confirm_resident_revoke_locked() -> bool:
-            nonlocal resident_stop_pending, resident_cycle_launch_id, resident_cycle_drain_confirmed
+            nonlocal resident_stop_pending, resident_cycle_launch_id
             nonlocal resident_syslog_only_scope
             resident_stop = resident_stop_pending
             if resident_stop is None:
@@ -4575,7 +4567,6 @@ def open_v2_persistent_catalog(
             # The validated append-only history may already end in REVOKED
             # after an uncertain publication or an overlapping cycle stop.
             resident_cycle_launch_id = None
-            resident_cycle_drain_confirmed = False
             resident_stop_pending = None
             resident_syslog_only_scope = None
             return True
