@@ -22,6 +22,8 @@ export interface AcFitApHistoryEvent {
   observed_at_ns: string
   previous_task_id: IntegerWireId
   task_id: IntegerWireId
+  previous_session_id?: IntegerWireId
+  session_id?: IntegerWireId
   previous_raw_sha256: string
   raw_sha256: string
   previous_raw_receipt_sha256: string
@@ -66,6 +68,8 @@ function validEvent(event: AcFitApHistoryEvent, target: AcFitApHistoryEventTarge
     && integerQuickPingIdText(event.ac_id) === String(target.acId)
     && integerQuickPingIdText(event.address_id) === String(target.addressId)
     && [event.source_id, event.generation_id, event.apid, event.previous_task_id, event.task_id].every(id)
+    && ((event.previous_session_id === undefined && event.session_id === undefined)
+      || [event.previous_session_id, event.session_id].every(id))
     && (event.ap_mac === null || typeof event.ap_mac === 'string')
     && (event.ap_name === null || typeof event.ap_name === 'string')
     && ['online', 'offline'].includes(event.previous_state) && ['online', 'offline'].includes(event.state)
