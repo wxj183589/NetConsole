@@ -2382,7 +2382,7 @@ function formatBytes(value: number): string {
             <template v-if="nativeResourceDetail">
               <p v-if="nativeAcResourceAddress">AC 地址：{{ nativeAcResourceAddress.role === 'PRIMARY' ? '主管理' : '备用' }} · {{ nativeAcResourceAddress.address }}</p>
               <p v-if="nativeResourceDetail.status === 'unknown'">详情未知：{{ nativeResourceDetail.reason === 'current_absent' ? '当前 AC 尚无完整资源观测' : '资源详情不可用' }}</p>
-              <p v-else-if="nativeResourceDetail.status === 'ambiguous'">详情有歧义：当前 AC 观测中的 AP 名称不唯一，未关联字段。</p>
+              <p v-else-if="nativeResourceDetail.status === 'ambiguous'">该 AP 名称在当前 AC 的登记或采集记录中不唯一，无法显示资源详情。</p>
               <template v-else-if="nativeResourceDetail.resource">
                 <p>观测时间：{{ nativeObservationTime(nativeResourceDetail.observed_at_ns || '') }}</p>
                 <dl class="native-fit-ap-detail-fields">

@@ -18,6 +18,7 @@ from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import (
     admit_collection_task, finish_collection_task, transition_collection_task,
 )
+from netconsole.repositories.v2_persistent_fit_ap_assignment import replace_fit_ap_controller
 from netconsole.repositories.v2_persistent_fit_ap_resources import (
     publish_fit_ap_resource_snapshot, read_fit_ap_resource_current,
 )
@@ -59,7 +60,8 @@ def test_resource_snapshot_publishes_current_history_and_restarts(enrolled_fit_a
     assert read_fit_ap_resource_current(restarted, ac_id=approval.request.ac_id, address_id=ac_address)["items"] == items
 
 
-def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(enrolled_fit_ap):  # noqa: F811
+@pytest.mark.parametrize("role", ["PRIMARY", "BACKUP"])
+def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(enrolled_fit_ap, role):  # noqa: F811
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
@@ -69,15 +71,26 @@ def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(enroll
         IntegerAcResourceCapture, _resource_rows,
     )
 
-    site, approval, *_ = enrolled_fit_ap
-    address = site.register_management_address(approval.request.ac_id, "PRIMARY", "192.0.2.13")
+    site, approval, _, keys, other_ac, *_ = enrolled_fit_ap
+    ac_primary, ac_backup = "192.0.2.13", "192.0.2.14"
+    address_scopes = {
+        address_role: (site.register_management_address(approval.request.ac_id, address_role, ip), ip)
+        for address_role, ip in (("PRIMARY", ac_primary), ("BACKUP", ac_backup))
+    }
+    address, ac_ip = address_scopes[role]
     view = _ReadOnlySite(site.directory, site.site_id, Event())
     source, generation, ac_id = (approval.request.target.source_id, approval.request.target.generation_id,
                                  approval.request.ac_id)
+    ap = approval.request.fit_ap_id
+    with closing(site._open("static")) as db:
+        other_ap, = db.execute(
+            "SELECT device_id FROM source_device_bindings WHERE source_id=? AND generation_id=? AND local_device_id=?",
+            (source, generation, keys[3].local_device_id),
+        ).fetchone()
     for task_id, state in ((91, "R/M"), (92, "Idle")):
         admission = admit_collection_task(
             view, operation="AC_FIT_AP_RESOURCES", session_id=task_id + 100, source_id=source,
-            generation_id=generation, device_id=ac_id, address_id=address, role="PRIMARY",
+            generation_id=generation, device_id=ac_id, address_id=address, role=role,
             admitted_at_ns=task_id * 100,
         )
         transition_collection_task(view, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
@@ -86,19 +99,19 @@ def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(enroll
         outputs = {
             "display wlan ap all": (
                 "AP name APID State Model Serial ID Group name Online time\n"
-                f"AP-01 7 {state} WA6624X SN-01 default 1:00:00\n"
+                f"same name AP 7 {state} WA6624X SN-01 default 1:00:00\n"
             ),
             "display wlan ap all address":
-                "AP name IP address MAC address\nAP-01 192.0.2.41 0011-2233-4455\n",
+                "AP name IP address MAC address\nsame name AP 192.0.2.41 0011-2233-4455\n",
             "display wlan ap all radio":
-                "AP name RID State Channel BW Usage TxPower Clients\nAP-01 1 Up 149 40 27 17 0\n",
+                "AP name RID State Channel BW Usage TxPower Clients\nsame name AP 1 Up 149 40 27 17 0\n",
             "display wlan ap unauthenticated": "% Unrecognized command",
         }
         payload_bytes = _raw_payload(outputs)
         evidence = sha256(payload_bytes).hexdigest()
         resources = list(_resource_rows(outputs, ac_id, observed_at_ns))
         capture_identity = IntegerAcResourceCapture(
-            site.site_id, source, generation, ac_id, address, "PRIMARY", "192.0.2.13",
+            site.site_id, source, generation, ac_id, address, role, ac_ip,
         )
         receipt_bytes = _receipt(capture_identity, admission.session_id, payload_bytes, observed_at_ns)
         receipt = sha256(receipt_bytes).hexdigest()
@@ -151,6 +164,28 @@ def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(enroll
     assert payload["events"][0]["event_kind"] == "AP_OFFLINE"
     assert payload["events"][0]["raw_sha256"] == sha256(raw_path.read_bytes()).hexdigest()
     assert payload["events"][0]["raw_receipt_sha256"] == sha256(receipt_path.read_bytes()).hexdigest()
+    detail_params = {key: params[key] for key in ("site_id", "requested_launch_id", "ac_id", "address_id")}
+    headers = {DESKTOP_SESSION_HEADER: token}
+    with TestClient(app) as client:
+        detail_path = "/api/v2/integer/catalog/ac-fit-ap-resources/detail"
+        before = client.get(detail_path, params=detail_params | {"fit_ap_id": str(ap)}, headers=headers)
+        assert before.status_code == 200 and before.json()["status"] == "observed"
+        assert before.json()["resource"]["state_raw"] == "IDLE"
+        replace_fit_ap_controller(site, other_ap, "same name AP", None, ac_id, "same name AC", None,
+                                  ac_primary, ac_backup, expected_ac_id=other_ac)
+        for fit_ap_id in (ap, other_ap):
+            response = client.get(detail_path, params=detail_params | {"fit_ap_id": str(fit_ap_id)}, headers=headers)
+            assert response.status_code == 200
+            detail = response.json()
+            assert detail["fit_ap_id"] == fit_ap_id
+            assert (detail["status"], detail["reason"], detail["resource"]) == ("ambiguous", "ap_name_not_unique", None)
+        response = client.get("/api/v2/integer/catalog/ac-fit-ap-resources/history-events",
+                              params=params | {"limit": "100"}, headers=headers)
+        assert response.status_code == 200
+        assert response.json()["events"] == payload["events"]
+        site.retire_device(other_ap)
+        restored = client.get(detail_path, params=detail_params | {"fit_ap_id": str(ap)}, headers=headers)
+        assert restored.status_code == 200 and restored.json()["resource"] == before.json()["resource"]
     site.retire_device(ac_id)
     with TestClient(app) as client:
         response = client.get("/api/v2/integer/catalog/ac-fit-ap-resources/history-events", params=params | {"limit": "100"},
@@ -304,14 +339,15 @@ def test_ac_resource_current_requires_authenticated_desktop_session(enrolled_fit
         assert response.json()["items"] == [{"ap_name": "AP-01"}]
 
 
-def test_native_fit_ap_detail_binds_integer_relation_and_exact_current_observation(enrolled_fit_ap):  # noqa: F811
+@pytest.mark.parametrize("role", ["PRIMARY", "BACKUP"])
+def test_native_fit_ap_detail_binds_integer_relation_and_exact_current_observation(enrolled_fit_ap, role):  # noqa: F811
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
     from netconsole.backend.v2_persistent_fit_ap_resources import install_persistent_fit_ap_resources_route
 
     site, approval, _, _, other_ac, *_ = enrolled_fit_ap
-    ac_address = site.register_management_address(approval.request.ac_id, "PRIMARY", "192.0.2.13")
+    ac_address = site.register_management_address(approval.request.ac_id, role, "192.0.2.13")
     view = _ReadOnlySite(site.directory, site.site_id, Event())
     evidence = "a" * 64
     publish_fit_ap_resource_snapshot(
