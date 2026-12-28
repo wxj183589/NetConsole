@@ -127,6 +127,35 @@ def admit_online_mr_round(site, session: OnlineMrSession, *, launch_id, source_i
         return admission
 
 
+def finish_online_mr_pre_dispatch_failure(site, session: OnlineMrSession, admission: CollectionAdmission, *,
+                                         launch_id, error_code):
+    """Commit the original no-dispatch failure and its round confirmation together."""
+    if (admission.site_id, admission.operation, admission.device_id, admission.address_id, admission.role) != (
+        session.site_id, _OPERATION, session.device_id, session.address_id, session.role,
+    ):
+        raise PermissionError("Online MR preparation failure target differs")
+    prepared = _prepare_collection_finish(site, admission, outcome="FAILED", error_code=error_code)
+    round_key = (session.online_session_id, admission.task_id, admission.session_id)
+    with _tasks_history_transaction(site) as db:
+        _require_schema(db)
+        current = _require_owned_session(db, site, session, launch_id)
+        if current.state not in {"RUNNING", "DRAIN_UNCONFIRMED"}:
+            raise PermissionError("Online MR session no longer accepts preparation failure")
+        row = db.execute(
+            """SELECT t.state,r.confirmed FROM mr_online_session_rounds AS r
+               JOIN collection_admissions AS a USING(task_id) JOIN tasks AS t USING(task_id)
+               WHERE r.online_session_id=? AND r.task_id=? AND r.session_id=? AND a.started_at_ns IS NULL""",
+            round_key,
+        ).fetchone()
+        if row not in {("ADMITTED", 0), ("FAILED", 1)}:
+            raise PermissionError("Online MR preparation failure lacks exact pre-dispatch admission")
+        _commit_collection_finish(db, site, admission, **prepared)
+        db.execute(
+            "UPDATE mr_online_session_rounds SET confirmed=1 WHERE online_session_id=? AND task_id=? AND session_id=?",
+            round_key,
+        )
+
+
 def recover_online_mr_pre_dispatch_round(
     site, *, task_id, session_id, current_launch_id, source_id, generation_id,
 ):
@@ -344,9 +373,9 @@ def finish_online_mr_session(site, session: OnlineMrSession, *, launch_id, state
     with _tasks_transaction(site) as db:
         _require_schema(db)
         current = _require_owned_session(db, site, session, launch_id)
-        if current.state != "RUNNING" and not (current.state == "DRAIN_UNCONFIRMED" and state == "PARTIAL"):
+        if current.state != "RUNNING" and not (current.state == "DRAIN_UNCONFIRMED" and state in {"PARTIAL", "FAILED"}):
             raise PermissionError("Online MR session already closed")
-        if state in {"STOPPED", "PARTIAL", "ROUND_LIMIT"} and db.execute(
+        if state != "DRAIN_UNCONFIRMED" and db.execute(
             "SELECT 1 FROM mr_online_session_rounds WHERE online_session_id=? AND confirmed=0 LIMIT 1",
             (session.online_session_id,),
         ).fetchone() is not None:

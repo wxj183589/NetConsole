@@ -81,6 +81,7 @@ class ProductMeshCycle:
         self._parked_proof_failed=False
         self._failure_reason=None
         self._online_session=None
+        self._pending_pre_dispatch=None
         self._pending_online_finish=None
 
     @property
@@ -127,7 +128,9 @@ class ProductMeshCycle:
         else:
             store,key,token=reserved
         with self._lock:
-            if self._active or self._parked is not None or cycle_id in self._seen or len(self._seen)>=1000 or self._lifetime_rounds>=_MAX_ROUNDS or not self.site.active():
+            if (self._active or self._parked is not None or self._pending_pre_dispatch is not None
+                    or cycle_id in self._seen or len(self._seen)>=1000 or self._lifetime_rounds>=_MAX_ROUNDS
+                    or not self.site.active()):
                 raise PermissionError("Mesh-Link cycle unavailable")
             if reserved is None:self.coordinator.reserve_cycle(token,int(target.device_id))
             try:
@@ -185,6 +188,11 @@ class ProductMeshCycle:
                 self._online_session=finish_online_mr_session(
                     site,self._online_session,launch_id=self.runtime.launch_id,state=state.upper(),
                 )
+
+    def _record_pre_dispatch_failure(self, admission):
+        self._last = {"task_id": str(admission.task_id), "session_id": str(admission.session_id),
+                      "outcome": "FAILED", "fact_count": None, "raw_receipt_sha256": None, "observed_at_ns": None}
+        self._completed += 1
 
     def _finalize(self,state,reason):
         try:
@@ -310,9 +318,9 @@ class ProductMeshCycle:
                             self._started+=1
                             self._lifetime_rounds+=1
                             if exc.confirmed:
-                                self._completed+=1
-                                self._last={"task_id":str(exc.admission.task_id),"session_id":str(exc.admission.session_id),
-                                            "outcome":"FAILED","fact_count":None,"raw_receipt_sha256":None,"observed_at_ns":None}
+                                self._record_pre_dispatch_failure(exc.admission)
+                            elif _is_sqlite_contention(exc.__cause__):
+                                self._pending_pre_dispatch = (exc.admission, exc.error_code, token)
                         final="failed" if exc.confirmed else "drain_unconfirmed"
                         failure=stage if exc.confirmed else "DRAIN_UNCONFIRMED"
                     elif owner is None:
@@ -357,7 +365,7 @@ class ProductMeshCycle:
                 self._finalize(final,failure)
                 if on_failure is not None and failure is not None:
                     self._stop.set()
-                if self._parked is None:
+                if self._parked is None and self._pending_pre_dispatch is None:
                     self.coordinator.release_cycle(token)
             # The stop event gates the next dispatch. Cancel any already active
             # sibling outside the member lock, using the original group ID.
@@ -366,6 +374,24 @@ class ProductMeshCycle:
 
     def observe_recovery(self):
         with self._lock:
+            if self._pending_pre_dispatch is not None:
+                if self._active:
+                    return False
+                admission, error_code, token = self._pending_pre_dispatch
+                try:
+                    self.coordinator.retry_online_mr_pre_dispatch_failure(
+                        token, self._online_session, admission, error_code=error_code,
+                    )
+                    self._finish_online_session("failed")
+                except _ERRORS:
+                    return False
+                self.coordinator.release_cycle(token)
+                self._pending_pre_dispatch = None
+                self._pending_online_finish = None
+                self._record_pre_dispatch_failure(admission)
+                self._state = "failed"
+                self._failure_reason = "TASK_PREPARATION_FAILED"
+                return True
             parked=self._parked
             if parked is not None and (self._active or self._parked_proof_failed):return False
             if parked is None:

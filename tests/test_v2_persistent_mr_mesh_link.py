@@ -2156,6 +2156,45 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             assert failed_page["state"]=="FAILED" and failed_round["confirmed"] and failed_round["outcome"]=="FAILED"
             assert failed_round["raw_receipt_sha256"] is None and failed_round["task_id"]==failed["last"]["task_id"]
 
+        # A reader holding History open can prevent the failed preparation's
+        # terminal write. Stop must close the original round after it releases.
+        blocked_cycle_id = "a1" * 16
+        with monkeypatch.context() as isolated, TestClient(app) as client:
+            isolated.setattr(runtime, "provision_finite_raw", fail_provision)
+            with closing(connect(site.directory / "history.sqlite3", isolation_level=None)) as reader:
+                reader.execute("BEGIN")
+                reader.execute("SELECT COUNT(*) FROM collection_history_index").fetchone()
+                assert start_cycle("BACKUP", blocked_cycle_id) == "accepted"
+                parked = wait_for(lambda snap: snap["state"] == "drain_unconfirmed")
+                stop_params = cycle_params | {"cycle_id": blocked_cycle_id}
+                assert client.post(cycle_path + "/stop", params=stop_params).status_code == 202
+                assert not owner.cycle.shutdown_drained
+                original_url = f"{cycle_path}/sessions/{parked['online_session_id']}"
+                pending, = client.get(original_url, params=cycle_params).json()["items"]
+                assert pending["state"] == "ADMITTED" and not pending["confirmed"]
+                assert start_cycle("BACKUP", "a2" * 16) == "failed"
+
+            assert client.post(cycle_path + "/stop", params=stop_params | {"cycle_id": "a3" * 16}).status_code == 409
+            assert client.post(cycle_path + "/stop", params=stop_params | {"requested_launch_id": "a4" * 16}).status_code == 409
+            assert client.get(original_url, params=cycle_params).json()["items"] == [pending]
+            stopped = client.post(cycle_path + "/stop", params=stop_params)
+            assert stopped.status_code == 200, stopped.text
+            assert stopped.json()["rounds_started"] == stopped.json()["rounds_completed"] == 1
+            assert client.post(cycle_path + "/stop", params=stop_params).json() == stopped.json()
+            finished = client.get(original_url, params=cycle_params).json()
+            recovered, = finished["items"]
+            assert finished["state"] == "FAILED" and recovered["confirmed"] and recovered["outcome"] == "FAILED"
+            assert (recovered["task_id"], recovered["session_id"]) == (pending["task_id"], pending["session_id"])
+            assert recovered["raw_receipt_sha256"] is None and host.calls == calls_before_failure
+            assert not owner._cycle_reservations and owner.cycle.shutdown_drained
+            from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
+
+            with admission.hold_site() as (held_site, _, __):
+                history = read_collection_history_task(held_site, int(recovered["task_id"]))
+                assert (history.session_id, history.outcome, history.raw_receipt_sha256) == (
+                    int(recovered["session_id"]), "FAILED", None,
+                )
+
         # Positive exit proof can close a parked session that retained Raw
         # from a failed command. No later round can start while it is parked.
         with monkeypatch.context() as isolated:

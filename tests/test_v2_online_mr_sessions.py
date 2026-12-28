@@ -1,4 +1,5 @@
 from contextlib import closing, contextmanager
+from dataclasses import replace
 from shutil import copyfile
 from sqlite3 import OperationalError, connect
 from threading import Event, RLock
@@ -19,6 +20,7 @@ from netconsole.repositories.v2_online_mr_sessions import (
     admit_online_mr_round,
     confirm_online_mr_round,
     create_online_mr_session,
+    finish_online_mr_pre_dispatch_failure,
     finish_online_mr_session,
     list_online_mr_session_history,
     read_online_mr_session,
@@ -248,6 +250,38 @@ def test_pre_dispatch_recovery_never_cancels_the_current_launch_round(site):
     assert read_collection_task(site, admission.task_id).state == "ADMITTED"
     assert read_collection_history_task(site, admission.task_id) is None
     assert not read_online_mr_session(site, live.online_session_id)[1][0].confirmed
+
+
+def test_current_launch_pre_dispatch_failure_retries_only_the_original_unclaimed_round(site):
+    session = _start(site)
+    admitted = admit_online_mr_round(site, session, launch_id=_LAUNCH, **_SOURCE)
+    other = _start(site)
+    claimed = admit_online_mr_round(site, other, launch_id=_LAUNCH, **_SOURCE)
+    transition_collection_task(site, claimed, expected="ADMITTED", state="DISPATCH_CLAIMED")
+    draining = finish_online_mr_session(site, session, launch_id=_LAUNCH, state="DRAIN_UNCONFIRMED")
+    failure = {"launch_id": _LAUNCH, "error_code": "OSError"}
+
+    for wrong in (claimed, replace(admitted, session_id=claimed.session_id)):
+        with pytest.raises(PermissionError, match="exact pre-dispatch admission"):
+            finish_online_mr_pre_dispatch_failure(site, draining, wrong, **failure)
+    with pytest.raises(PermissionError, match="exact pre-dispatch admission"):
+        finish_online_mr_pre_dispatch_failure(site, other, claimed, **failure)
+    with pytest.raises(PermissionError, match="session or launch changed"):
+        finish_online_mr_pre_dispatch_failure(site, draining, admitted, **(failure | {"launch_id": _REOPENED}))
+    with pytest.raises(PermissionError, match="confirmed round drain"):
+        finish_online_mr_session(site, draining, launch_id=_LAUNCH, state="FAILED")
+    assert read_collection_history_task(site, admitted.task_id) is None
+    assert read_collection_history_task(site, claimed.task_id) is None
+    assert read_collection_task(site, claimed.task_id).state == "DISPATCH_CLAIMED"
+
+    finish_online_mr_pre_dispatch_failure(site, draining, admitted, **failure)
+    history = read_collection_history_task(site, admitted.task_id)
+    assert history.session_id == admitted.session_id and history.outcome == "FAILED"
+    finish_online_mr_pre_dispatch_failure(site, draining, admitted, **failure)
+    assert read_collection_history_task(site, admitted.task_id) == history
+    closed = finish_online_mr_session(site, draining, launch_id=_LAUNCH, state="FAILED")
+    header, (row,), _ = read_online_mr_session(site, session.online_session_id)
+    assert header == closed and row.confirmed and row.outcome == "FAILED"
 
 
 def test_pre_dispatch_confirmation_rolls_back_with_failed_persistence_and_retries(site, monkeypatch):
