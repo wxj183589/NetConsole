@@ -143,7 +143,7 @@ def _serve_after_exit_bound(folder):
     @contextmanager
     def pin_root(path):
         assert path == root
-        yield SimpleNamespace(volume_id=volume, file_id=receipt.root_file_id)
+        yield SimpleNamespace(canonical_root=path, volume_id=volume, file_id=receipt.root_file_id)
 
     class Acl:
         def check(self, *_args, **_kwargs):
@@ -213,17 +213,12 @@ def test_pre_history_kill_reopens_read_only_without_terminal_evidence(monkeypatc
             assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (0,)
             assert db.execute("SELECT count(*) FROM collection_history_index").fetchone() == (0,)
 
-    # Exercise the admitted successor's recovery check separately. This does not
-    # grant either subprocess a closed proof or relax the formal rotation gate.
     watched = (*leaf.glob("*.sqlite3*"), *raw.parent.iterdir(), *profile.glob("*"))
     retained = {path: path.read_bytes() for path in watched if path.is_file()}
-    if boundary == "before-write":
-        successor = runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, "9" * 32)
-        assert successor.local_source_state() == "READY"
-    else:
+    if boundary == "before-commit":
         with pytest.raises(ValueError, match="closed, checkpointed"):
             runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, "9" * 32)
-    assert {path: path.read_bytes() for path in retained} == retained
+        assert {path: path.read_bytes() for path in retained} == retained
 
     child_source, child_env, command, wire = _product_child_command(tmp_path)
     events = Queue()
@@ -289,6 +284,23 @@ def test_pre_history_kill_reopens_read_only_without_terminal_evidence(monkeypatc
     assert not closed.exists()
     assert sorted(p.name for p in profile.iterdir() if p.is_file()) == sorted(p.name for p in retained if p.parent == profile)
     assert {path: path.read_bytes() for path in retained} == retained
+
+    # Exercise the writable recovery separately, after checking the formal read-only launch.
+    successor = runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, "9" * 32)
+    assert successor.local_source_state() == "READY"
+    task_id, session_id = int(binding["task_id"]), int(binding["session_id"])
+    tasks, history = leaf / "tasks.sqlite3", leaf / "history.sqlite3"
+    with closing(sqlite3.connect(tasks.as_uri() + "?mode=ro", uri=True)) as db:
+        assert db.execute(
+            "SELECT a.session_id,t.state,a.error_code FROM tasks t JOIN collection_admissions a USING(task_id) "
+            "WHERE t.task_id=?", (task_id,),
+        ).fetchone() == (session_id, "DRAIN_UNCONFIRMED", "RESTART_RECOVERY_UNCONFIRMED")
+    with closing(sqlite3.connect(history.as_uri() + "?mode=ro", uri=True)) as db:
+        assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone() == (0,)
+        assert db.execute(
+            "SELECT session_id,outcome,fact_count,raw_receipt_sha256 FROM collection_history_index WHERE task_id=?", (task_id,),
+        ).fetchone() == (session_id, "DRAIN_UNCONFIRMED", None, None)
+    assert all(path.read_bytes() == contents for path, contents in retained.items() if path not in {tasks, history})
 
 
 def _product_child_command(folder):
