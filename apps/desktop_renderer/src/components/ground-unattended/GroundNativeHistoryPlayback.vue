@@ -685,7 +685,7 @@ async function readFacts(row: HistoryIndexItem, combinedSelection?: HistorySelec
     facts.value = result.facts; historicalAddress.value = target.approvedAddress
     factEvidence.value = evidence === 'MANIFEST_BOUND_COMMITTED_FACTS' ? 'copy' : evidence === 'ENROLLED_TASKS_RAW_FACTS_RECONCILED' ? 'enrolled' : evidence === 'ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED' ? 'machine-return' : 'independent'
     const receipt = selectedProbe.raw_receipt_sha256
-    if (combined.value && combinedSelection && enrolledHistory.value && !stoppedCopy.value && factEvidence.value === 'enrolled'
+    if (enrolledHistory.value && !stoppedCopy.value && factEvidence.value === 'enrolled'
       && typeof receipt === 'string' && /^[a-f0-9]{64}$/.test(receipt)
       && integerQuickPingIdText(result.source_id) === String(row.source_id)
       && integerQuickPingIdText(result.generation_id) === String(row.generation_id)) {
