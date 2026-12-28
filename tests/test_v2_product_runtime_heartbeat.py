@@ -1960,8 +1960,8 @@ def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch,
             monkeypatch.setattr(recovery, "sleep", pause_for_reader, raising=False)
             restarted = runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, "b" * 32)
         assert pauses == [0.05]
-        assert attempts == {"busy_released": ["busy", "committed"], "busy_held": ["busy", "busy"],
-                            "busy_fact_changed": ["busy"]}[case]
+        assert attempts == {"busy_released": ["busy", "committed"], "busy_held": ["busy", "busy", "busy"],
+                            "busy_fact_changed": ["busy", "committed"]}[case]
     else:
         for launch in ("b" * 32, "c" * 32):
             restarted = runtime.ProductRuntimeAdmission(owned._selection, owned._receipt, launch)
@@ -1969,16 +1969,28 @@ def test_new_runtime_recovers_only_original_verified_heartbeat_task(monkeypatch,
     assert restarted.collector_guard_drained
 
     should_recover = case in {"verified", "raw_only", "beyond_first_page", "busy_released"}
+    should_mark_unconfirmed = case in {"damaged_raw", "wrong_source", "missing_fact", "beyond_first_page", "busy_fact_changed"}
     with sqlite3.connect(history) as db:
         assert db.execute("SELECT * FROM heartbeat_facts ORDER BY run_id, sequence").fetchall() == expected_facts
         recovered = db.execute("SELECT task_id,outcome,fact_count,raw_receipt_sha256 FROM collection_history_index").fetchall()
         outcome = ("RAW_ONLY", 0, json.loads(binding.read_bytes())["receipt_sha256"]) if case == "raw_only" else ("OBSERVED", 1, original_fact[-1])
-        assert recovered == ([(task_id, *outcome)] if should_recover else [])
+        if should_recover:
+            assert (task_id, *outcome) in recovered
+            assert len(recovered) == (2 if case == "beyond_first_page" else 1)
+        elif should_mark_unconfirmed:
+            assert (task_id, "DRAIN_UNCONFIRMED", None, None) in recovered
+            with sqlite3.connect(leaf / "tasks.sqlite3") as tasks:
+                assert tasks.execute("SELECT error_code FROM collection_admissions WHERE task_id=?", (task_id,)).fetchone() == ("RESTART_RECOVERY_UNCONFIRMED",)
+        else:
+            assert recovered == []
     with sqlite3.connect(leaf / "tasks.sqlite3") as db:
         assert db.execute("SELECT state FROM tasks WHERE task_id=?", (task_id,)).fetchone() == (
-            ("RAW_ONLY" if case == "raw_only" else "COMPLETED") if should_recover else "RUNNING",
+            ("RAW_ONLY" if case == "raw_only" else "COMPLETED") if should_recover else
+            "DRAIN_UNCONFIRMED" if should_mark_unconfirmed else "RUNNING",
         )
-        assert db.execute("SELECT count(*) FROM tasks WHERE state='RUNNING' AND task_id<>?", (task_id,)).fetchone() == (15 + skipped_tasks,)
+        assert db.execute("SELECT count(*) FROM tasks WHERE state='RUNNING' AND task_id<>?", (task_id,)).fetchone() == (
+            15 + skipped_tasks - (1 if case == "beyond_first_page" else 0),
+        )
     if case == "beyond_first_page":
         assert "Heartbeat terminal recovery incomplete: recovered=1 unconfirmed=1" in caplog.text
     if case == "verified":

@@ -156,8 +156,23 @@ def recover_prior_heartbeat_completions(runtime):
             )
             for candidate in candidates:
                 try:
-                    recovered += _recover_slot(runtime, site, root, control, identity, candidate)
+                    if _recover_slot(runtime, site, root, control, identity, candidate):
+                        recovered += 1
+                    else:
+                        continue
                 except _ERRORS:
+                    session_id, task_id, device, address, role = candidate
+                    admission = CollectionAdmission(
+                        site.site_id, task_id, session_id, "HEARTBEAT", identity.source_id,
+                        identity.generation_id, device, address, role,
+                    )
+                    try:
+                        finish_collection_task(
+                            site, admission, outcome="DRAIN_UNCONFIRMED",
+                            error_code="RESTART_RECOVERY_UNCONFIRMED",
+                        )
+                    except _ERRORS:
+                        pass
                     unconfirmed += 1
             if cursor is None:
                 break
