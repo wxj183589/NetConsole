@@ -6,7 +6,8 @@ import json
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
 from netconsole.application.rail_transit.v2_integer_syslog_desktop import NativeSyslogDesktopHandoff
 from netconsole.application.rail_transit.v2_persistent_syslog_history import (
-    PublishedSyslogFact, TrustedPersistentSyslogHistory, publish_closed_syslog_history, read_closed_syslog_history,
+    PublishedSyslogFact, TrustedPersistentSyslogHistory, publish_closed_syslog_history,
+    read_closed_syslog_history, read_closed_syslog_history_raw,
 )
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import (
@@ -269,6 +270,22 @@ class ProtectedSyslogSegmentEvidence:
         approval = TrustedPersistentSyslogHistory(segment.slot, segment.seal, close, static_file_id, history_file_id)
         project = publish_closed_syslog_history if publish else read_closed_syslog_history
         return project(approval)
+
+    def closed_history_raw_segment(
+        self, receipt: ApprovedCatalogReceipt, segment_id: int, *,
+        static_file_id: str, history_file_id: str,
+    ) -> tuple[bytes, str]:
+        """Return Raw bytes only after the same closed-run and segment proofs as History."""
+        verify_native_syslog_enrollment(self._raw, receipt, runtime_namespace=self._runtime_namespace)
+        close = self.read_close(static_file_id=static_file_id, history_file_id=history_file_id)
+        segment = self.read(segment_id)
+        TrustedPersistentSyslogHistory(segment.slot, segment.seal, close, static_file_id, history_file_id)
+        payload = read_closed_syslog_history_raw(
+            TrustedPersistentSyslogHistory(
+                segment.slot, segment.seal, close, static_file_id, history_file_id,
+            ),
+        )
+        return payload, segment.seal.raw_sha256
 
     def make_handoff(
         self, receipt: ApprovedCatalogReceipt, *, static_file_id: str, history_file_id: str,

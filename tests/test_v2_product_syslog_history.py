@@ -24,6 +24,7 @@ _CURRENT = "a" * 32
 _CAPTURE = "b" * 32
 _HEADERS = {"x-netconsole-session": _TOKEN}
 _PATH = "/api/v2/integer/syslog/history"
+_RAW_PATH = f"{_PATH}/raw"
 _SCOPE_PATH = f"{_PATH}/scope"
 
 
@@ -156,8 +157,24 @@ def test_product_syslog_history_cold_pages_only_one_separately_approved_segment(
         assert discovered.json() == {
             "site_id": 12, "launch_id": _CURRENT, "capture_launch_id": _CAPTURE,
             "run_id": 21, "session_id": 31, "raw_stream_id": 41, "segment_id": 1,
+            "raw_sha256": reader.raw_receipt_sha256(),
         }
         assert "static_file_id" not in discovered.json() and "history_file_id" not in discovered.json()
+        raw_params = {key: params[key] for key in (
+            "site_id", "requested_launch_id", "capture_launch_id", "run_id",
+            "session_id", "raw_stream_id", "segment_id",
+        )} | {"raw_sha256": discovered.json()["raw_sha256"]}
+        assert reader.read_raw()[0] == (run / "1.raw").read_bytes()
+        raw_response = client.get(_RAW_PATH, headers=_HEADERS, params=raw_params)
+        assert raw_response.status_code == 200 and raw_response.headers["cache-control"] == "no-store"
+        assert raw_response.content == (run / "1.raw").read_bytes()
+        assert raw_response.headers["x-netconsole-raw-payload-sha256"] == discovered.json()["raw_sha256"]
+        duplicate_raw_query = list(raw_params.items()) + [("segment_id", "1")]
+        assert client.get(_RAW_PATH, headers=_HEADERS, params=duplicate_raw_query).status_code == 400
+        assert client.get(_RAW_PATH, headers=_HEADERS, params={**raw_params, "raw_sha256": "f" * 64}).status_code == 403
+        for key in ("run_id", "session_id", "raw_stream_id", "capture_launch_id", "segment_id"):
+            assert client.get(_RAW_PATH, headers=_HEADERS, params={**raw_params, key: "2"}).status_code == 403
+        assert client.get(_RAW_PATH, headers=_HEADERS, params={key: value for key, value in raw_params.items() if key != "raw_sha256"}).status_code == 422
         assert client.get(_PATH, headers=_HEADERS, params=params).status_code == 503
         assert (site / "history.sqlite3").read_bytes() == prior
         # Existing read approval cannot project. A separate, current, explicit bounded

@@ -117,6 +117,7 @@ export interface IntegerSyslogHistoryScope {
   sessionId: IntegerWireId
   rawStreamId: IntegerWireId
   segmentId: IntegerWireId
+  rawSha256?: string
 }
 
 export interface IntegerSyslogHistoryScopeDiscovery {
@@ -127,6 +128,7 @@ export interface IntegerSyslogHistoryScopeDiscovery {
   session_id?: IntegerWireId
   raw_stream_id?: IntegerWireId
   segment_id?: IntegerWireId
+  raw_sha256?: string
 }
 
 export interface IntegerSyslogHistoryFact {
@@ -316,4 +318,25 @@ export function getIntegerSyslogHistory(
     }
     return page
   })
+}
+
+export function integerSyslogHistoryRawDownloadRequest(
+  siteId: string, launchId: string, scope: IntegerSyslogHistoryScope,
+): { apiPath: string; query: Record<string, string>; suggestedName: string } {
+  const rawSha256 = scope.rawSha256
+  if (!/^[0-9a-f]{32}$/.test(launchId) || !/^[0-9a-f]{32}$/.test(scope.captureLaunchId)
+    || !/^[0-9]+$/.test(String(scope.runId)) || !/^[0-9]+$/.test(String(scope.sessionId))
+    || !/^[0-9]+$/.test(String(scope.rawStreamId)) || !/^[0-9]+$/.test(String(scope.segmentId))
+    || typeof rawSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(rawSha256)) {
+    throw new Error('Syslog Raw History 鑼冨洿鎴栨牎楠屽€兼棤鏁?')
+  }
+  return {
+    apiPath: '/api/v2/integer/syslog/history/raw',
+    query: {
+      site_id: siteId, requested_launch_id: launchId, capture_launch_id: scope.captureLaunchId,
+      run_id: String(scope.runId), session_id: String(scope.sessionId),
+      raw_stream_id: String(scope.rawStreamId), segment_id: String(scope.segmentId), raw_sha256: rawSha256,
+    },
+    suggestedName: `NetConsole-V2-Syslog-${scope.runId}-segment-${scope.segmentId}.raw`,
+  }
 }
