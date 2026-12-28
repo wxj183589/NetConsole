@@ -14,11 +14,13 @@ from netconsole.application.rail_transit.v2_integer_quick_ping import (
     IntegerQuickPingOwner, read_verified_integer_quick_ping_facts,
 )
 from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
-    PublishedQuickPingCompletion, TrustedQuickPingFactsApproval, publish_verified_quick_ping_completion,
+    PublishedQuickPingCompletion, TrustedQuickPingFactsApproval,
+    finish_stopped_quick_ping, publish_verified_quick_ping_completion,
     read_published_quick_ping_facts,
     require_ready_quick_ping_facts,
 )
 from netconsole.application.rail_transit.v2_persistent_quick_ping_native import WindowsDesktopQuickPingAdapter
+from netconsole.application.rail_transit.v2_persistent_quick_ping_runner import QuickPingStopped
 from netconsole.application.rail_transit.v2_integer_managed_owner import (
     IntegerManagedCapacityFull, IntegerManagedOwner, IntegerManagedOwnerStopping, IntegerManagedProfile,
     IntegerManagedStartUsed,
@@ -61,11 +63,16 @@ class IntegerQuickPingDesktopApplication:
     def run(self) -> int:
         return self.run_verified().probes
 
-    def run_verified(self) -> PublishedQuickPingCompletion:
-        """Return committed evidence to the Host, not prior-read authority."""
+    def run_verified(self, *, finalize_stop: bool = True) -> PublishedQuickPingCompletion:
+        """Return committed evidence and finalize a direct owner-confirmed stop."""
         if self._run is None:
             require_ready_quick_ping_facts(self._approval)
-            self._run = self._adapter.run()
+            try:
+                self._run = self._adapter.run()
+            except QuickPingStopped as stopped:
+                if finalize_stop:
+                    finish_stopped_quick_ping(self._approval, stopped)
+                raise
         return publish_verified_quick_ping_completion(
             self._approval, self._run, current_launch_id=self._approval.launch_id,
         )

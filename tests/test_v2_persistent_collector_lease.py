@@ -3071,7 +3071,13 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
                 child_stopped.set();worker.join(4);block_capture.clear();child_entered.clear();child_stopped.clear();active_targets.clear()
             assert replies[0].status_code==200 and replies[0].json()["status"]=="cancelled",replies[0].text
             final=client.post(cancel_path,params=cancel_scope,headers=headers)
-            assert final.status_code==200 and final.json()["state"]=="DISPATCH_CLAIMED" and final.json()["drain"]=="DRAINED"
+            assert final.status_code == 200 and final.json()["state"] == "CANCELLED" and final.json()["drain"] == "DRAINED"
+            stopped_identity = (int(task["task_id"]), int(task["session_id"]))
+            with sqlite3.connect(leaf / "history.sqlite3") as db:
+                assert db.execute(
+                    "SELECT outcome, fact_count, raw_locator FROM collection_history_index WHERE task_id=? AND session_id=?",
+                    stopped_identity,
+                ).fetchall() == [("CANCELLED", None, None)]
             assert client.get("/api/v2/integer/unattended/status",params=qp_query,headers=headers).json()["state"]=="OPEN"
             unconfirmed_exit.set()
             try:

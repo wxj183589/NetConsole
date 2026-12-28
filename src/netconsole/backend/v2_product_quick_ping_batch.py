@@ -456,7 +456,8 @@ class ProductQuickPingBatch:
                         raise PermissionError("Quick Ping admitted source differs from held local provenance")
                     if self._stop.is_set() or stop.is_set() or not self._lease_active():
                         application.request_stop()
-                    completed = application.run_verified()
+                    # The batch confirms cancellation with its own release and readback below.
+                    completed = application.run_verified(finalize_stop=False)
                     if (type(completed) is not PublishedQuickPingCompletion or completed.admitted != admitted
                             or completed.launch_id != self._runtime.launch_id
                             or completed.probes != quick_ping_configuration()["probe_count"]):

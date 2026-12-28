@@ -260,6 +260,85 @@ def test_quick_ping_cancellation_requires_exact_raw_and_exit(monkeypatch, tmp_pa
             recover_exit.set()
 
 
+def test_direct_quick_ping_cancellation_preserves_unverified_raw(monkeypatch, tmp_path, enrolled):
+    owned, leaf, _, pin, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    for module in (facts, raw, provision, runner):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
+    for module in (raw, provision):
+        monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    monkeypatch.setattr(desktop, "runtime_mode", lambda: desktop.RuntimeMode.DESKTOP)
+    monkeypatch.setattr(native, "runtime_mode", lambda: desktop.RuntimeMode.DESKTOP)
+    raw_saved, child_stopped, drain = Event(), Event(), Event()
+    payload = b"finite direct raw evidence"
+
+    class Child:
+        def request_stop(self):
+            child_stopped.set()
+
+        def records(self):
+            yield payload, "2026-12-28T12:00:00.000+00:00", 100
+            raw_saved.set()
+            assert child_stopped.wait(5)
+            assert drain.wait(5)
+
+        def finish(self):
+            return 0
+
+    monkeypatch.setattr(native, "_spawn_desktop", lambda *_args: Child())
+    headers = {"x-netconsole-session": "a" * 32}
+    scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
+    selection = {"device_id": "11", "address_id": "22"}
+    base = "/api/v2/integer/"
+    with catalog.open_v2_persistent_catalog(
+        owned.enrollment, session_token="a" * 32, launch_id=owned.launch_id,
+        runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
+    ) as app, TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as pool:
+        assert client.post(base + "runtime/local-source", params=scope, headers=headers, json=selection).status_code == 200
+        start = pool.submit(client.post, base + "quick-ping/start", params=scope, headers=headers, json=selection)
+        try:
+            assert raw_saved.wait(5)
+            status = client.get(base + "quick-ping/status", params=scope, headers=headers).json()
+            task, session = int(status["task_id"]), int(status["session_id"])
+            folder = leaf / "raw" / "quick_ping" / f"task-{task}-session-{session}"
+            (folder / "1.receipt").write_bytes(b"{}")
+            saved = {path.name: path.read_bytes() for path in folder.iterdir()}
+            cancel_path = base + f"unattended/tasks/{task}/cancel"
+            params = {**scope, "session_id": str(session), "operation": "QUICK_PING"}
+            wrong = client.post(cancel_path, params={**params, "session_id": str(session + 1)}, headers=headers)
+            assert wrong.status_code == 403 and not child_stopped.is_set()
+            accepted = client.post(cancel_path, params=params, headers=headers)
+            assert accepted.status_code == 202 and accepted.json()["state"] == "DISPATCH_CLAIMED"
+            drain.set()
+            result = start.result(timeout=5)
+            assert result.status_code == 503, result.text
+            status = client.get(base + "quick-ping/status", params=scope, headers=headers).json()
+            assert status["status"] == "failed"
+            with sqlite3.connect(leaf / "tasks.sqlite3") as db:
+                row = db.execute(
+                    "SELECT state FROM tasks JOIN sessions USING (task_id) WHERE task_id=? AND session_id=?",
+                    (task, session),
+                ).fetchone()
+                assert row == ("DISPATCH_CLAIMED",)
+            with sqlite3.connect(leaf / "history.sqlite3") as db:
+                history = db.execute(
+                    "SELECT outcome, fact_count, raw_locator FROM collection_history_index WHERE task_id=? AND session_id=?",
+                    (task, session),
+                ).fetchall()
+                assert history == []
+                assert db.execute("SELECT count(*) FROM quick_ping_facts WHERE session_id=?", (session,)).fetchone() == (0,)
+                assert db.execute(
+                    "SELECT count(*) FROM quick_ping_completion_evidence WHERE task_id=? AND session_id=?", (task, session),
+                ).fetchone() == (0,)
+            drained = client.post(cancel_path, params=params, headers=headers)
+            assert drained.status_code == 200 and drained.json()["state"] == "DISPATCH_CLAIMED"
+            assert drained.json()["drain"] == "DRAINED"
+            assert saved["1.raw"] == payload
+            assert {path.name: path.read_bytes() for path in folder.iterdir()} == saved
+        finally:
+            child_stopped.set()
+            drain.set()
+
+
 def test_batch_continues_after_one_scheduler_admission_rejection(monkeypatch):
     batch = object.__new__(ProductQuickPingBatch)
     batch._runtime = object()
