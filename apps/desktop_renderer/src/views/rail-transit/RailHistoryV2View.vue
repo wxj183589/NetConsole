@@ -7,7 +7,7 @@ import GroundArchiveWmeshSwitches from './GroundArchiveWmeshSwitches.vue'
 import NativeMrArchiveWorkspace from './NativeMrArchiveWorkspace.vue'
 import GroundNativeHistoryPlayback from '../../components/ground-unattended/GroundNativeHistoryPlayback.vue'
 import NativeVehicleHistoryTimeline from './NativeVehicleHistoryTimeline.vue'
-import VehicleQualityHistoryReport from './VehicleQualityHistoryReport.vue'
+import NativeVehicleQualityHistory from './NativeVehicleQualityHistory.vue'
 import GroundLossEventContext from './GroundLossEventContext.vue'
 import HistoryV2TrackCard from '../../components/charts/HistoryV2Track.vue'
 import V2PageHeader from '../../components/workspace/V2PageHeader.vue'
@@ -1002,7 +1002,8 @@ function formatTime(value: string): string {
         <p v-else-if="nativeHistoryTab === 'vehicle-history'" role="status">等待当前局点只读绑定</p>
       </el-tab-pane>
       <el-tab-pane name="vehicle-quality" label="车辆质量历史" lazy>
-        <VehicleQualityHistoryReport v-if="nativeHistoryTab === 'vehicle-quality' && nativeScope" :site-id="nativeScope.siteId" />
+        <NativeVehicleQualityHistory v-if="nativeHistoryTab === 'vehicle-quality' && nativeScope"
+          :site-id="nativeScope.siteId" :launch-id="nativeScope.launchId" />
         <p v-else-if="nativeHistoryTab === 'vehicle-quality'" role="status">等待当前局点只读绑定</p>
       </el-tab-pane>
     </el-tabs>
