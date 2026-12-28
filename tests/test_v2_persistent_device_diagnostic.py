@@ -188,9 +188,34 @@ def test_product_reopens_diagnostic_at_exact_address(ordinary, monkeypatch, tmp_
         assert readback.status_code == 200, readback.text
         assert readback.content == raw_before_restart
         assert readback.headers["x-netconsole-raw-receipt-sha256"] == capture_result["raw_receipt_sha256"]
+        version_path = endpoint.removesuffix("/collect") + "/software-version"
+        current = client.get(version_path + "/current", params=scope | target, headers=headers)
+        assert current.status_code == 200, current.text
+        assert current.json()["status"] == ("observed" if outcome == "OBSERVED" else "absent")
+        if outcome == "OBSERVED":
+            import sqlite3
+
+            assert current.json()["role"] == "BACKUP"
+            with sqlite3.connect(site.directory / "dynamic.sqlite3") as dynamic:
+                dynamic.execute(
+                    "UPDATE device_software_version_current SET role='PRIMARY' WHERE device_id=? AND address_id=?",
+                    (device, backup),
+                )
+            mismatched = client.get(version_path + "/current", params=scope | target, headers=headers)
+            assert mismatched.status_code == 200, mismatched.text
+            assert mismatched.json()["status"] == "absent"
+            assert mismatched.json()["software_version"] is None
     owner.request_shutdown()
     assert owner.shutdown_drained
 
+    assert site.retire_managed_device(device)
+    replacement = site.create_managed_device(
+        "Replacement switch", kind="switch", org_id=None,
+        primary_address="192.0.2.83", backup_address="192.0.2.82",
+    )
+    replacement_address = site.register_management_address(replacement, "BACKUP", "192.0.2.82")
+    assert replacement != device and replacement_address != backup
+    replacement_target = {"device_id": str(replacement), "address_id": str(replacement_address)}
     cold_launch = "e" * 32
     cold_runtime = ProductRuntimeAdmission(ordinary.runtime._selection, ordinary.runtime._receipt, cold_launch)
     cold_owner = make_owner(cold_runtime)
@@ -199,6 +224,24 @@ def test_product_reopens_diagnostic_at_exact_address(ordinary, monkeypatch, tmp_
     params = cold_scope | target | {"operation": operation, "role": "BACKUP", "limit": 50}
     headers = {DESKTOP_SESSION_HEADER: "d" * 32}
     with open_product(cold_runtime, cold_owner, cold_launch, "d" * 32) as app, TestClient(app) as client:
+        retired_current = client.get(version_path + "/current", params=cold_scope | target, headers=headers)
+        assert retired_current.status_code == 404, retired_current.text
+        current = client.get(version_path + "/current", params=cold_scope | replacement_target, headers=headers)
+        assert current.status_code == 200, current.text
+        assert current.json()["status"] == "absent"
+        assert current.json()["software_version"] is None
+        cross_identity = client.get(version_path + "/current", params=cold_scope | target | {
+            "address_id": str(replacement_address),
+        }, headers=headers)
+        assert cross_identity.status_code == 404, cross_identity.text
+        versions = client.get(version_path + "/history", params=cold_scope | target, headers=headers)
+        assert versions.status_code == 200, versions.text
+        assert [item["task_id"] for item in versions.json()["items"]] == (
+            [task_id] if outcome == "OBSERVED" else []
+        )
+        replacement_versions = client.get(version_path + "/history", params=cold_scope | replacement_target, headers=headers)
+        assert replacement_versions.status_code == 200, replacement_versions.text
+        assert replacement_versions.json()["items"] == []
         response = client.get(history_path, params=params, headers=headers)
         assert response.status_code == 200, response.text
         assert len(response.json()["items"]) == 1
