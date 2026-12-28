@@ -714,13 +714,15 @@ describe('TracksideApBusinessView mounted behavior', () => {
     const row: NativeRow = {
       fit_ap_id: '9007199254740995', ac_id: null, planning_state: 'segment_recorded', planning_count: 1,
       organization: { org_id: child.org_id, name: child.name, kind: 'other' },
-      association_state: 'unavailable', ap_optical_state: 'unavailable', lldp_observed_at_ns: null, ap_optical_observed_at_ns: null,
-      site: null, device_name: null, switch_vendor: null, interface_name: null, link_status: null,
+      association_state: 'reported_ip_match', ap_optical_state: 'unavailable', lldp_observed_at_ns: '100', ap_optical_observed_at_ns: null,
+      site: 'TEST station', device_name: 'TEST switch', switch_device_id: '83', switch_address_id: '203',
+      switch_vendor: null, interface_name: 'GE1/0/1', link_status: null,
       ap_mac: null, ap_name: 'Planned AP', switch_rx_power: null, switch_optical_status: null,
-      ap_rx_power: null, ap_optical_status: null, updated_at: null,
+      ap_rx_power: null, ap_optical_status: null, updated_at: '100',
     }
-    nativeApi.getTracksideApBusinessPage.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId, items: [row],
-      next_cursor: null, facts_status: 'unavailable', verified_zero_switch_observations: null })
+    const page: NativePage = { site_id: scope.siteId, launch_id: scope.launchId, items: [row],
+      next_cursor: null, facts_status: 'available', verified_zero_switch_observations: 0 }
+    nativeApi.getTracksideApBusinessPage.mockResolvedValue(page)
     nativeApi.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,
       items: [{ org_id: 1, name: 'Line', kind: 'line', parent_org_id: null }, child, { ...child, org_id: 5, parent_org_id: null }, station],
       has_more: false, next_cursor: null })
@@ -763,9 +765,13 @@ describe('TracksideApBusinessView mounted behavior', () => {
       props: { operation: String, deviceId: String, addressId: String, addressRole: String, autoLoad: Boolean },
       template: '<section data-testid="parent-history-stub">{{ operation }} {{ deviceId }} {{ addressId }} {{ addressRole }} {{ autoLoad }}</section>',
     })
+    const SwitchOpticalHistoryStub = defineComponent({
+      props: { deviceId: String, addressId: String, observedAtNs: String },
+      template: '<section />',
+    })
     wrapper = mount(TracksideApBusinessView, { global: { plugins: [router], directives: { loading: () => undefined }, stubs: {
       ...ElementStubs, NcDataTable: NcDataTableStub, NcMultiValueFilter: NcMultiValueFilterStub,
-      V2CollectionHistoryPanel: ParentHistoryStub,
+      V2CollectionHistoryPanel: ParentHistoryStub, NativeSwitchOpticalHistory: SwitchOpticalHistoryStub,
       NcFloatingWindow: defineComponent({ props: { modelValue: Boolean, title: String }, template: '<div v-if="modelValue"><h2>{{ title }}</h2><slot /></div>' }),
     } } })
     await flushPromises()
@@ -775,6 +781,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(wrapper.text()).toContain('已登记区间 1 条')
     await buttons(wrapper, 'Planned AP')[0].trigger('click')
     await flushPromises()
+    expect(wrapper.getComponent(SwitchOpticalHistoryStub).props()).toMatchObject({ deviceId: '83', addressId: '203', observedAtNs: undefined })
     const placement = wrapper.get('[aria-label="AP 实际规划及组织归属"]')
     expect(placement.text()).toContain('TEST station · 车站 → End station · 车站')
     expect(placement.text()).toContain('方向 up')
@@ -823,11 +830,15 @@ describe('TracksideApBusinessView mounted behavior', () => {
     parentApi.start.mockClear()
     await top.trigger('click')
     await flushPromises()
+    nativeApi.getTracksideApBusinessPage.mockResolvedValueOnce({ ...page, items: [
+      { ...row, link_status: 'UP', switch_rx_power: -3.4, switch_port_observed_at_ns: '110', updated_at: '110' },
+    ] })
     await buttons(wrapper, '采集当前组织全部 AP 光衰')[0].trigger('click')
     await flushPromises()
     expect(parentApi.start).toHaveBeenCalledExactlyOnceWith(scope, {
       organization_id:orgId, include_descendants:true, ap_name:null, role:'BACKUP', preview_fingerprint:'b'.repeat(64),
     }, '12345678-1234-4123-8123-123456789abc')
+    expect(wrapper.getComponent(SwitchOpticalHistoryStub).props()).toMatchObject({ deviceId: '83', addressId: '203', observedAtNs: '110' })
     expect(wrapper.text()).toContain('AC 资源采集 · 设备 82 · 192.0.2.82（主地址）')
     expect(wrapper.text()).toContain('交换机端口采集 · 设备 83 · 192.0.2.83')
     expect(wrapper.text()).toContain('交换机 LLDP 采集 · 设备 83 · 192.0.2.83')
