@@ -63,8 +63,9 @@ def _index_snapshot(snapshot: dict) -> tuple[dict[int, dict], list[dict]]:
 
 
 def _state(item: dict) -> str:
-    values = [item.get(key) for key in ("state_raw", "state") if type(item.get(key)) is str and item.get(key).strip()]
-    return classify_fit_ap_state(*values)
+    # The connection-record ledger can replace state with a prior connection state.
+    inventory_state = item.get("state_raw")
+    return classify_fit_ap_state(inventory_state) if type(inventory_state) is str else "unknown"
 
 
 def project_fit_ap_snapshot_events(snapshots: Iterable[dict]) -> dict:

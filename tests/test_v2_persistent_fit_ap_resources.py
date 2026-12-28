@@ -213,8 +213,28 @@ def test_resource_snapshot_publishes_current_history_and_restarts(enrolled_fit_a
     assert read_fit_ap_resource_current(restarted, ac_id=approval.request.ac_id, address_id=ac_address)["items"] == items
 
 
+def test_snapshot_events_need_inventory_state_to_infer_a_transition():
+    from netconsole.application.rail_transit.v2_fit_ap_snapshot_events import project_fit_ap_snapshot_events
+
+    resources = [
+        {"apid": "7", "state_raw": "R/M", "state": "Run"},
+        {"apid": "7", "state": "Offline", "connection_state": "Offline"},
+        {"apid": "7", "state_raw": "IDLE", "state": "Idle"},
+        {"apid": "7", "state_raw": " ", "state": "Run", "connection_state": "Run"},
+        {"apid": "7", "state_raw": "R/M", "state": "Run"},
+    ]
+    snapshots = [
+        {"task_id": index, "session_id": index, "ac_id": 1, "address_id": 2, "source_id": 3,
+         "generation_id": 4, "observed_at_ns": index, "evidence": "a" * 64, "raw_receipt_sha256": "b" * 64,
+         "resources": [resource]}
+        for index, resource in enumerate(resources, start=1)
+    ]
+    assert project_fit_ap_snapshot_events(snapshots)["events"] == []
+
+
 @pytest.mark.parametrize("role", ["PRIMARY", "BACKUP"])
-def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(enrolled_fit_ap, role):  # noqa: F811
+@pytest.mark.parametrize("record_on_idle", [False, True])
+def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(enrolled_fit_ap, role, record_on_idle):  # noqa: F811
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
@@ -261,7 +281,7 @@ def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(enroll
                 "AP name RID State Channel BW Usage TxPower Clients\nsame name AP 1 Up 149 40 27 17 0\n",
             "display wlan ap unauthenticated": "% Unrecognized command",
         }
-        if state == "R/M":
+        if state == "R/M" or record_on_idle:
             outputs["display wlan ap all connection-record"] = (
                 "AP name IP address State Time\nsame name AP 192.0.2.41 Run 12-28 15:00:00\n"
             )
@@ -321,6 +341,7 @@ def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(enroll
     assert payload["projection"] == "EXPLICIT_APID_STATE_CHANGES_ONLY_ABSENCE_IS_NOT_OFFLINE"
     assert len(payload["events"]) == 1
     assert payload["events"][0]["event_kind"] == "AP_OFFLINE"
+    assert (payload["events"][0]["previous_state"], payload["events"][0]["state"]) == ("online", "offline")
     assert payload["events"][0]["raw_sha256"] == sha256(raw_path.read_bytes()).hexdigest()
     assert payload["events"][0]["raw_receipt_sha256"] == sha256(receipt_path.read_bytes()).hexdigest()
     detail_params = {key: params[key] for key in ("site_id", "requested_launch_id", "ac_id", "address_id")}
@@ -354,9 +375,20 @@ def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(enroll
             assert raw.status_code == 200
             assert raw.headers["x-netconsole-raw-payload-sha256"] == event[prefix + "raw_sha256"]
             assert raw.headers["x-netconsole-raw-receipt-sha256"] == query["receipt_sha256"]
-            assert (b"display wlan ap all connection-record" in raw.content) == (prefix == "previous_")
+            assert (b"display wlan ap all connection-record" in raw.content) == (prefix == "previous_" or record_on_idle)
             wrong_session = client.get(path, params=query | {"session_id": "999"}, headers=headers)
             assert wrong_session.status_code == 409
+        if record_on_idle:
+            connection = client.get(
+                "/api/v2/integer/catalog/ac-fit-ap-resources/connection-history",
+                params=detail_params | {"role": event["role"], "address": event["address"],
+                                        "ap_mac": event["ap_mac"], "from_ns": "92000", "before_ns": "92001"},
+                headers=headers,
+            )
+            assert connection.status_code == 200, connection.text
+            observation, = connection.json()["observations"]
+            assert observation["raw_receipt_sha256"] == event["raw_receipt_sha256"]
+            assert (observation["record"]["state"], observation["record"]["device_time"]) == ("Run", "12-28 15:00:00")
         site.retire_device(other_ap)
         restored = client.get(detail_path, params=detail_params | {"fit_ap_id": str(ap)}, headers=headers)
         assert restored.status_code == 200 and restored.json()["resource"] == before.json()["resource"]
