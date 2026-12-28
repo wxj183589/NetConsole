@@ -160,6 +160,53 @@ def _ticket_predecessor(raw, receipt):
         return _ticket(raw, previous), previous
 
 
+def _verify_consumed_launch_close(selection, receipt, control, held, *, record, previous, consumed, consumed_id, forbidden):
+    old = record["launch_id"]
+    if consumed != native._consumed_bytes(previous, old, record) or consumed_id in forbidden:
+        raise PermissionError("old launch consumption unconfirmed")
+    try:
+        closed, closed_id = _read(control, selection.location.directory / f"product-native-launch-{old}-closed.proof", held)
+    except FileNotFoundError as exc:
+        raise PriorLaunchCloseProofMissing("old consumed launch close proof missing") from exc
+    advanced = previous != receipt
+    runtime_successor = advanced and closed == native._catalog_successor_closed_bytes(
+        previous, old, record, consumed, receipt, runtime_successor=True,
+    )
+    if advanced and selection.additive and not runtime_successor:
+        raise PermissionError("additive Catalog rotation requires runtime successor proof")
+    expected_closed = (
+        native._catalog_successor_closed_bytes(previous, old, record, consumed, receipt,
+                                               runtime_successor=runtime_successor)
+        if advanced else native._closed_bytes(receipt, old, record, consumed)
+    )
+    if closed != expected_closed or closed_id in forbidden | {consumed_id}:
+        raise PermissionError("old consumed launch closure unconfirmed")
+    forbidden.update((consumed_id, closed_id))
+    if advanced:
+        current_ids = native._hold_catalog_successor(control, selection, receipt, held, runtime_successor=runtime_successor)
+        if forbidden & current_ids:
+            raise PermissionError("Catalog successor control aliases prior launch")
+        forbidden.update(current_ids)
+
+
+def require_retired_launch_closed(selection, receipt, control, held, *, launch_id, static_file_id):
+    """Read exact, protected close evidence for an already retired launch."""
+    if not _hex(launch_id, 32) or launch_id == "0" * 32:
+        raise PermissionError("retired native launch identity is invalid")
+    profile = selection.location.directory
+    raw, retired_id = _read(control, profile / f"product-native-launch-{launch_id}-retired.json", held)
+    record, previous = _ticket_predecessor(raw, receipt)
+    forbidden = {control.file_id, receipt.root_file_id, static_file_id}
+    if record["launch_id"] != launch_id or retired_id in forbidden:
+        raise PermissionError("retired native launch differs from exact scope")
+    forbidden.add(retired_id)
+    consumed, consumed_id = _read(control, profile / f"product-native-launch-{launch_id}-consumed.proof", held)
+    _verify_consumed_launch_close(
+        selection, receipt, control, held, record=record, previous=previous, consumed=consumed,
+        consumed_id=consumed_id, forbidden=forbidden,
+    )
+
+
 def _spent_grants(selection, receipt, control, held, site, old_launch):
     """No automatic adoption/deletion of pending grants, including old task-bound Quick Ping."""
     from netconsole.backend import (
@@ -257,30 +304,12 @@ def rotate_stopped_product_native_launch(selection, receipt, *, verified_primary
                     raise PermissionError("old unconsumed launch remains current")
                 _absent(control, closed_path)
             else:
-                if consumed != native._consumed_bytes(previous, old, record) or len(forbidden | {consumed_id}) != 4:
+                if len(forbidden) != 3:
                     raise PermissionError("old launch consumption unconfirmed")
-                try:
-                    closed, closed_id = _read(control, closed_path, held)
-                except FileNotFoundError as exc:
-                    raise PriorLaunchCloseProofMissing("old consumed launch close proof missing") from exc
-                runtime_successor = advanced and closed == native._catalog_successor_closed_bytes(
-                    previous, old, record, consumed, receipt, runtime_successor=True,
+                _verify_consumed_launch_close(
+                    selection, receipt, control, held, record=record, previous=previous, consumed=consumed,
+                    consumed_id=consumed_id, forbidden=forbidden,
                 )
-                if advanced and selection.additive and not runtime_successor:
-                    raise PermissionError("additive Catalog rotation requires runtime successor proof")
-                expected_closed = (
-                    native._catalog_successor_closed_bytes(previous, old, record, consumed, receipt,
-                                                           runtime_successor=runtime_successor)
-                    if advanced else native._closed_bytes(receipt, old, record, consumed)
-                )
-                if closed != expected_closed or closed_id in forbidden | {consumed_id}:
-                    raise PermissionError("old consumed launch closure unconfirmed")
-                forbidden.update((consumed_id, closed_id))
-                if advanced:
-                    current_ids = native._hold_catalog_successor(control, selection, receipt, held, runtime_successor=runtime_successor)
-                    if forbidden & current_ids:
-                        raise PermissionError("Catalog successor control aliases prior launch")
-                    forbidden.update(current_ids)
             site = stopped.enter_context(_stopped_data(receipt, **({"verified_primary_anchor": verified_primary_anchor} if verified_primary_anchor is not None else {})))
             if advanced:
                 from netconsole.backend.v2_persistent_catalog_writer import _static_snapshot
