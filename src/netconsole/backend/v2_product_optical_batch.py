@@ -78,8 +78,10 @@ class ProductOpticalBatch:
         with self._lock:
             return self._active
 
-    def snapshot(self, *, summary=False):
+    def snapshot(self, *, summary=False, group=None):
         with self._lock:
+            if group is not None and group != self._group:
+                raise PermissionError("optical group scope changed")
             result={"batch_id":self._group,"status":self._status}
             if not summary:
                 result["items"]=[row.copy() for row in self._rows]
@@ -147,23 +149,29 @@ class ProductOpticalBatch:
     def recover(self, group=None):
         """Confirm exact retained owners only; never reissue an optical command."""
         with self._lock:
-            if group is not None and group != self._group:
+            current_group = self._group
+            if group is not None and group != current_group:
                 raise PermissionError("optical group scope changed")
             if self._active:
                 return False
-            parked=tuple(self._parked.items())
+            parked = tuple(
+                (index, owner, int(self._rows[index]["device_id"])) for index, owner in self._parked.items()
+            )
             unmounted=tuple(self._unmounted.items())
-        for index,owner in parked:
-            device=self._rows[index]["device_id"]
-            if self.coordinator.recover_parked_owner(owner, self.scheduler, int(device)):
+        for index, owner, device in parked:
+            if self.coordinator.recover_parked_owner(owner, self.scheduler, device):
                 self._mark_recovered(index,owner)
         for index,preparation in unmounted:
             if self._confirm_unmounted_failure(*preparation):
                 with self._lock:
-                    if self._unmounted.get(index) is preparation:
+                    if self._group == current_group and self._unmounted.get(index) is preparation:
                         self._unmounted.pop(index)
                         self._rows[index].update(state="failed",reason="native_preparation_failed")
         with self._lock:
+            if self._group != current_group:
+                if group is not None:
+                    raise PermissionError("optical group scope changed")
+                return False
             if self._status=="drain_unconfirmed" and not self._parked and not self._unmounted and all(row["state"]!="drain_unconfirmed" for row in self._rows):
                 self._status="partial"
             return self._status!="drain_unconfirmed"

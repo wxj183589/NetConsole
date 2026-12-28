@@ -71,9 +71,10 @@ def install_persistent_fit_ap_optical_route(
             try:
                 runtime_owner.batch.stop(batch_id)
                 runtime_owner.batch.recover(batch_id)
+                snapshot = runtime_owner.batch.snapshot(group=batch_id)
             except PermissionError:
                 raise HTTPException(409,"optical batch identity changed",headers=_NO_STORE) from None
-            return {"site_id":site_id,"launch_id":launch_id,**runtime_owner.batch.snapshot()}
+            return {"site_id":site_id,"launch_id":launch_id,**snapshot}
 
     if runtime_owner is not None:
         @app.get("/api/v2/integer/catalog/fit-ap-optical/local-history")
