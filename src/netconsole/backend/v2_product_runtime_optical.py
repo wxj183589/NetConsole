@@ -786,21 +786,38 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                 finish_collection_task(site, admitted, outcome="FAILED", error_code=type(exc).__name__)
             raise
 
+    @staticmethod
+    def _local_optical_history_role(site, fit_ap_id, address_id):
+        with site.transaction_guard(), closing(site._open("static")) as db:
+            targets = db.execute(
+                """SELECT a.role FROM management_addresses a
+                   JOIN devices d USING(device_id)
+                   WHERE d.device_id=? AND a.address_id=? AND d.kind='fit_ap'
+                   LIMIT 2""",
+                (fit_ap_id, address_id),
+            ).fetchall()
+        if len(targets) != 1 or targets[0][0] not in {"PRIMARY", "BACKUP"}:
+            raise PermissionError("native optical History target is not FIT-AP")
+        return targets[0][0]
+
     def read_local_optical_history(self, *, fit_ap_id,address_id,from_ns,before_ns,cursor_ns=None,cursor_task=None,limit=8):
         from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import read_native_fit_ap_optical_history
-        with self._admission.hold_site() as (site,root,_):
-            with site.transaction_guard(), closing(site._open("static")) as db:
-                targets = db.execute(
-                    """SELECT a.role FROM management_addresses a
-                       JOIN devices d USING(device_id)
-                       WHERE d.device_id=? AND a.address_id=? AND d.kind='fit_ap'
-                       LIMIT 2""",
-                    (fit_ap_id, address_id),
-                ).fetchall()
-            if len(targets) != 1 or targets[0][0] not in {"PRIMARY", "BACKUP"}:
-                raise PermissionError("native optical History target is not FIT-AP")
+
+        with self._admission.hold_site() as (site, root, _):
+            role = self._local_optical_history_role(site, fit_ap_id, address_id)
             return read_native_fit_ap_optical_history(site,root,fit_ap_id=fit_ap_id,address_id=address_id,
-                role=targets[0][0],from_ns=from_ns,before_ns=before_ns,cursor_ns=cursor_ns,cursor_task=cursor_task,limit=limit)
+                role=role,from_ns=from_ns,before_ns=before_ns,cursor_ns=cursor_ns,cursor_task=cursor_task,limit=limit)
+
+    def read_local_optical_history_raw(self, *, fit_ap_id, address_id, task_id, session_id, ac_id, receipt_sha256):
+        from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import read_native_fit_ap_optical_history_raw
+
+        with self._admission.hold_site() as (site, root, _):
+            self._local_optical_history_role(site, fit_ap_id, address_id)
+            return read_native_fit_ap_optical_history_raw(
+                site, root, fit_ap_id=fit_ap_id, address_id=address_id, task_id=task_id,
+                session_id=session_id, ac_id=ac_id, receipt_sha256=receipt_sha256,
+            )
+
     def prepare_parent_child_target(self, *, parent_task_id, child_ref, scope, identity, request_id, admit):
         """Prepare one exact parent-owned FIT-AP optical child without dispatching it."""
         from netconsole.application.rail_transit.v2_frozen_static_scope import FrozenStaticScopeSnapshot
