@@ -64,8 +64,7 @@ def _recover_slot(runtime, site, root, control, identity, candidate):
             name = f"heartbeat-runtime-site-{site_id}-task-{task_id}-session-{session_id}.proof"
             task = _read_proof(control, control.canonical_root / name, held, forbidden)
         except FileNotFoundError:
-            # Earlier releases did not prove the original task to slot relation.
-            return False
+            raise PermissionError("Heartbeat recovery task proof is missing") from None
         launch = task.get("launch_id")
         if not _hex(launch, 32):
             raise ValueError("Heartbeat recovery proof has no original launch")
