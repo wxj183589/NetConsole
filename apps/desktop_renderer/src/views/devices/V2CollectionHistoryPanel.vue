@@ -2,12 +2,12 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import {
-  getV2CollectionHistory, getV2CollectionHistoryRawEvidence, getV2CollectionTaskStatus, getV2ImportedMrMeshHistory, getV2ImportedResourceHistory,
+  getV2CollectionHistory, getV2CollectionHistoryRawEvidence, getV2CollectionTaskStatus, getV2ImportedMrMeshHistory, getV2ImportedResourceHistory, getV2PersistedTaskRawEvidence,
   type V2CollectionHistoryItem, type V2CollectionHistoryOperation, type V2ImportedResourceHistoryItem,
 } from '../../api/v2CollectionHistory'
 import { decodeV2HistoryRawText } from '../../api/v2HistoryRawText'
 import { validIntegerId, type IntegerWireId } from '../../api/v2IntegerCatalog'
-import { readExactSwitchHistory, type ExactPortHistory, type PersistedTaskRow } from '../../api/v2PersistentTaskHistory'
+import { readExactSwitchHistory, readPersistedTaskHistory, type ExactPortHistory, type PersistedTaskRow, type TaskHistoryTarget } from '../../api/v2PersistentTaskHistory'
 import { fitApOpticalHistoryLabel } from '../../i18n/fitApOpticalHistory'
 import GroundNativeMrHistory from '../../components/ground-unattended/GroundNativeMrHistory.vue'
 import { getNativeMrArchive, getNativeMrArchiveRawEvidence, getNativeMrChannelBusyResult, nativeMrArchiveDownloadRequest, nativeMrArchiveRawDownloadRequest, type MrArchiveCursor, type MrHistoryTarget, type NativeMrArchiveOperation, type NativeMrArchiveRawTarget, type NativeMrChannelBusyObservation } from '../../api/v2NativeMrHistory'
@@ -24,11 +24,13 @@ const props = withDefaults(defineProps<{
   deviceId: IntegerWireId
   addressId: IntegerWireId
   addressRole?: string
+  persistedSwitchPorts?: boolean
   autoLoad?: boolean
   fixedWindow?: Pick<MrHistoryTarget, 'from' | 'before'>
 }>(), { autoLoad: false })
 
-const items = ref<V2CollectionHistoryItem[]>([])
+type HistoryItem = Omit<V2CollectionHistoryItem, 'outcome'> & { outcome: string | null; persistedRow?: PersistedTaskRow }
+const items = ref<HistoryItem[]>([])
 const state = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
 const error = ref('')
 const replaying = ref<string>()
@@ -50,6 +52,15 @@ const returnedSources=ref<Array<{source_id:string;name:string}>>([])
 const peerRows=ref<V2ImportedResourceHistoryItem[]>([])
 const importedCursor = ref<{observed_at_ns:string;task_id:string}|null>(null)
 const formalCursor = ref<{observed_at_ns:string;task_id:string}|null>(null)
+const persistedCursor = ref<IntegerWireId | null>(null)
+const persistedTarget = ref<TaskHistoryTarget>()
+const persistedPortHistory = computed(() => props.persistedSwitchPorts && props.operation === 'SWITCH_PORT_INVENTORY')
+const showingPersistedPorts = computed(() => persistedPortHistory.value && !imported.value)
+const selectedPortAddress = computed(() => {
+  const role = props.addressRole
+  if (!validIntegerId(String(props.addressId)) || (role !== 'PRIMARY' && role !== 'BACKUP')) return
+  return { addressId: props.addressId, role } as const
+})
 const nativeMrArchiveCursor = ref<MrArchiveCursor|null>(null)
 const nativeMrArchiveMode = ref(false)
 const nativeMrArchiveExporting=ref(false)
@@ -94,7 +105,15 @@ function openMeshMode(mode:'local'|'peer'){if(meshTarget.value){reset();meshMode
 let epoch=0
 let controller:AbortController|null=null
 let rawRequest:AbortController|undefined
+let switchHistoryRequest: AbortController | undefined
 let opticalRawSaveCheck:AbortController|undefined
+function clearSwitchHistory() {
+  switchHistoryRequest?.abort()
+  switchHistoryRequest = undefined
+  switchHistory.value = undefined
+  switchHistoryLoading.value = undefined
+  switchHistoryError.value = ''
+}
 function reset(keepSources=false) {
   channelBusyRequest?.abort();channelBusyRequest=undefined;channelBusyFacts.value=undefined;channelBusyLoading.value=undefined;channelBusyError.value=''
   rawRequest?.abort(); rawRequest=undefined
@@ -103,10 +122,13 @@ function reset(keepSources=false) {
   localOptical.value=false;localOpticalPage.value=undefined;localOpticalCursor.value=null
   if(!keepSources){sourceChoice.value='';returnedSources.value=[]}
   peerRows.value=[]
-  ++epoch; controller?.abort(); switchHistory.value=undefined; switchHistoryLoading.value=undefined; switchHistoryError.value=''; imported.value=false; importedCursor.value=null; formalCursor.value=null; nativeMrArchiveCursor.value=null; nativeMrArchiveMode.value=false; items.value=[]; rawPreview.value=undefined
+  clearSwitchHistory()
+  persistedCursor.value = null
+  persistedTarget.value = undefined
+  ++epoch; controller?.abort(); imported.value=false; importedCursor.value=null; formalCursor.value=null; nativeMrArchiveCursor.value=null; nativeMrArchiveMode.value=false; items.value=[]; rawPreview.value=undefined
   state.value='idle'; error.value=''; exportNotice.value=''; nativeMrArchiveExportNotice.value=''; replaying.value=undefined; rawSaving.value=undefined; rawSaveNotice.value=''
 }
-async function openChannelBusyFacts(item:V2CollectionHistoryItem){
+async function openChannelBusyFacts(item:HistoryItem){
   const binding=nativeMrArchiveRawBinding(item)
   if(!binding||binding.operation!=='MR_CHANNEL_BUSY'||item.outcome!=='OBSERVED'||!Number.isSafeInteger(item.fact_count)||item.fact_count===null)return
   channelBusyRequest?.abort()
@@ -151,7 +173,7 @@ async function exportOpticalHistory() {
     if (current === epoch) exporting.value = false
   }
 }
-watch(()=>[props.siteId,props.launchId,props.operation,props.deviceId,props.addressId,props.addressRole],()=>reset(),{flush:'sync'})
+watch(()=>[props.siteId,props.launchId,props.operation,props.deviceId,props.addressId,props.addressRole,props.persistedSwitchPorts],()=>reset(),{flush:'sync'})
 watch([()=>props.fixedWindow?.from,()=>props.fixedWindow?.before],()=>reset(),{flush:'sync'})
 watch([rangeStart,rangeEnd],()=>{if(imported.value||meshMode.value||localOptical.value||nativeMrArchiveMode.value)reset()},{flush:'sync'})
 onBeforeUnmount(()=>reset())
@@ -166,7 +188,48 @@ function scope() {
   } as const
 }
 
-async function load(next=false) {
+async function loadPersistedSwitchPorts(next: boolean, allAddresses: boolean) {
+  const cursor = next ? persistedCursor.value : null
+  const target = next ? persistedTarget.value : {
+    deviceId: props.deviceId, ...(allAddresses ? undefined : selectedPortAddress.value),
+  }
+  if (!target || (next && cursor === null)) return
+  const previousItems = items.value
+  reset()
+  persistedTarget.value = target
+  state.value = 'loading'
+  const current = epoch, signal = (controller = new AbortController()).signal
+  const { siteId, launchId } = scope()
+  try {
+    const page = await readPersistedTaskHistory({ siteId, launchId }, {
+      operation: 'SWITCH_PORT_INVENTORY', state: '', cursor, target, signal,
+    })
+    if (current !== epoch || signal.aborted) return
+    items.value = page.items.map(row => ({
+      persistedRow: row, site_id: siteId, operation: 'SWITCH_PORT_INVENTORY',
+      task_id: String(row.task_id), session_id: String(row.session_id),
+      device_id: String(row.device_id), address_id: row.address_id === null ? null : String(row.address_id), role: row.role,
+      source_id: row.source_id === null ? null : String(row.source_id),
+      generation_id: row.generation_id === null ? null : String(row.generation_id),
+      observed_at_ns: row.completed_at_ns === null ? '' : String(row.completed_at_ns),
+      outcome: row.outcome, fact_count: row.fact_count, raw_receipt_sha256: row.raw_receipt_sha256 ?? null,
+      raw_file_id: null, receipt_file_id: null, raw_locator: null,
+    }))
+    persistedCursor.value = page.next_cursor
+    state.value = 'ready'
+  } catch (cause) {
+    if (current !== epoch || signal.aborted) return
+    if (next) {
+      items.value = previousItems
+      persistedCursor.value = cursor
+    }
+    state.value = 'error'
+    error.value = cause instanceof Error ? cause.message : '交换机端口历史读取失败'
+  }
+}
+
+async function load(next=false, allAddresses=false) {
+  if (persistedPortHistory.value) return loadPersistedSwitchPorts(next, allAddresses)
   const cursor=next?formalCursor.value:null
   if(next&&!cursor)return
   reset(); formalCursor.value=cursor; const current=epoch
@@ -389,7 +452,7 @@ async function loadImported(next=false) {
   }
 }
 
-function nativeOpticalRawBinding(item: V2CollectionHistoryItem) {
+function nativeOpticalRawBinding(item: HistoryItem) {
   const key = scope()
   const taskId = item.task_id, sessionId = item.session_id
   const receipt = item.raw_receipt_sha256
@@ -408,7 +471,7 @@ function nativeOpticalRawBinding(item: V2CollectionHistoryItem) {
   return { key: { siteId: key.siteId, launchId: key.launchId }, taskId, sessionId, expectedState, receipt }
 }
 
-function nativeAcResourceRawBinding(item: V2CollectionHistoryItem) {
+function nativeAcResourceRawBinding(item: HistoryItem) {
   const key = scope()
   if (props.operation !== 'AC_FIT_AP_RESOURCES' || item.operation !== 'AC_FIT_AP_RESOURCES'
     || String(item.site_id) !== key.siteId || String(item.device_id) !== key.deviceId || String(item.address_id) !== key.addressId
@@ -425,7 +488,7 @@ function nativeAcResourceRawBinding(item: V2CollectionHistoryItem) {
 }
 
 async function matchesNativeTaskHistoryStatus(
-  item: V2CollectionHistoryItem,
+  item: HistoryItem,
   binding: NonNullable<ReturnType<typeof nativeOpticalRawBinding> | ReturnType<typeof nativeAcResourceRawBinding>>,
   signal: AbortSignal,
 ) {
@@ -436,7 +499,7 @@ async function matchesNativeTaskHistoryStatus(
     && status.state === expectedState && status.outcome === item.outcome && status.fact_count === item.fact_count
 }
 
-function nativeMrArchiveRawBinding(item:V2CollectionHistoryItem):NativeMrArchiveRawTarget|undefined {
+function nativeMrArchiveRawBinding(item:HistoryItem):NativeMrArchiveRawTarget|undefined {
   const role=props.addressRole
   if(!nativeMrArchiveMode.value||!nativeMrArchiveOperation.value||!role||!['PRIMARY','BACKUP'].includes(role)||
     item.operation!==nativeMrArchiveOperation.value||String(item.site_id)!==String(props.siteId)||
@@ -447,7 +510,16 @@ function nativeMrArchiveRawBinding(item:V2CollectionHistoryItem):NativeMrArchive
     receiptSha256:item.raw_receipt_sha256}
 }
 
-async function replay(item: V2CollectionHistoryItem) {
+function persistedPortRawBinding(item: HistoryItem) {
+  const row = item.persistedRow
+  if (!persistedPortHistory.value || !row?.raw_receipt_sha256 || !row.address_id || !row.role) return
+  return {
+    key: { siteId: String(props.siteId), launchId: props.launchId },
+    taskId: String(row.task_id), sessionId: String(row.session_id), receipt: row.raw_receipt_sha256,
+  }
+}
+
+async function replay(item: HistoryItem) {
   if(!items.value.includes(item))return
   const current=epoch; const peer=imported.value
   const optical = nativeOpticalHistory.value
@@ -455,6 +527,9 @@ async function replay(item: V2CollectionHistoryItem) {
   if (optical && !binding) return
   const nativeMrBinding=nativeMrArchiveRawBinding(item)
   if(nativeMrArchiveMode.value&&!nativeMrBinding)return
+  const persistedBinding = persistedPortRawBinding(item)
+  if (showingPersistedPorts.value && !persistedBinding) return
+  if (persistedBinding && switchHistoryLoading.value !== item.task_id && String(switchHistory.value?.task_id) !== item.task_id) clearSwitchHistory()
   rawRequest?.abort()
   const request=rawRequest=new AbortController()
   const stillCurrent=()=>current===epoch&&rawRequest===request&&!request.signal.aborted&&items.value.includes(item)
@@ -464,7 +539,9 @@ async function replay(item: V2CollectionHistoryItem) {
   try {
     const key = { siteId: String(props.siteId), launchId: props.launchId }
     let payload: Uint8Array
-    if(nativeMrBinding) {
+    if (persistedBinding) {
+      payload = await getV2PersistedTaskRawEvidence(persistedBinding.key, persistedBinding.taskId, persistedBinding.sessionId, persistedBinding.receipt, request.signal)
+    } else if(nativeMrBinding) {
       payload=await getNativeMrArchiveRawEvidence(nativeMrBinding,request.signal)
     } else if (binding) {
       const matches = await matchesNativeTaskHistoryStatus(item, binding, request.signal)
@@ -479,7 +556,7 @@ async function replay(item: V2CollectionHistoryItem) {
     if(!stillCurrent())return
     const previewText = decodeV2HistoryRawText(payload)
     rawPreview.value = {
-      taskId: item.task_id, sessionId: binding?.sessionId??nativeMrBinding?.sessionId, bytes: payload.byteLength,
+      taskId: item.task_id, sessionId: persistedBinding?.sessionId ?? binding?.sessionId ?? nativeMrBinding?.sessionId, bytes: payload.byteLength,
       text: previewText.slice(0, 8192), truncated: previewText.length > 8192,
     }
   } catch (cause) {
@@ -490,7 +567,7 @@ async function replay(item: V2CollectionHistoryItem) {
   }
 }
 
-async function saveRaw(item: V2CollectionHistoryItem) {
+async function saveRaw(item: HistoryItem) {
   const current=epoch
   if(imported.value||!items.value.includes(item)||!item.raw_receipt_sha256||rawSaving.value)return
   const opticalBinding = nativeOpticalHistory.value ? nativeOpticalRawBinding(item) : undefined
@@ -500,6 +577,9 @@ async function saveRaw(item: V2CollectionHistoryItem) {
   const exactTaskBinding = opticalBinding ?? acResourceBinding
   const nativeMrBinding=nativeMrArchiveRawBinding(item)
   if(nativeMrArchiveMode.value&&!nativeMrBinding)return
+  const persistedBinding = persistedPortRawBinding(item)
+  if (showingPersistedPorts.value && !persistedBinding) return
+  const downloadBinding = persistedBinding ?? exactTaskBinding
   rawSaving.value=item.task_id; rawSaveNotice.value=''; error.value=''
   try {
     if (exactTaskBinding) {
@@ -511,11 +591,11 @@ async function saveRaw(item: V2CollectionHistoryItem) {
         : '任务回读与该条 AC/FIT-AP 历史不一致，未保存 Raw。')
     }
     const result=await downloadBackendResource(nativeMrBinding?nativeMrArchiveRawDownloadRequest(nativeMrBinding):{
-      apiPath: exactTaskBinding ? '/api/v2/integer/tasks/history/' + exactTaskBinding.taskId + '/raw'
+      apiPath: downloadBinding ? '/api/v2/integer/tasks/history/' + downloadBinding.taskId + '/raw'
         : '/api/v2/integer/collection-history/' + encodeURIComponent(item.task_id) + '/raw',
-      query: exactTaskBinding ? {
-        site_id: exactTaskBinding.key.siteId, requested_launch_id: exactTaskBinding.key.launchId,
-        session_id: exactTaskBinding.sessionId, receipt_sha256: exactTaskBinding.receipt,
+      query: downloadBinding ? {
+        site_id: downloadBinding.key.siteId, requested_launch_id: downloadBinding.key.launchId,
+        session_id: downloadBinding.sessionId, receipt_sha256: downloadBinding.receipt,
       } : {site_id:String(props.siteId),requested_launch_id:props.launchId},
       suggestedName:'netconsole-v2-task-'+item.task_id+'.raw',
       filters:[{name:'V2 Raw 文件',extensions:['raw']}],
@@ -531,7 +611,8 @@ async function saveRaw(item: V2CollectionHistoryItem) {
   }
 }
 
-function persistedSwitchRow(item: V2CollectionHistoryItem): PersistedTaskRow {
+function persistedSwitchRow(item: HistoryItem): PersistedTaskRow {
+  if (item.persistedRow) return item.persistedRow
   if ((item.operation !== 'SWITCH_LLDP' && item.operation !== 'SWITCH_PORT_INVENTORY') || item.role === null || item.device_id === null || item.address_id === null
       || item.outcome !== 'OBSERVED' || !item.raw_receipt_sha256) throw new Error('交换机历史任务未核实')
   return {
@@ -543,31 +624,50 @@ function persistedSwitchRow(item: V2CollectionHistoryItem): PersistedTaskRow {
   }
 }
 
-async function openSwitchHistory(item: V2CollectionHistoryItem) {
+async function openSwitchHistory(item: HistoryItem) {
   if ((props.operation !== 'SWITCH_LLDP' && props.operation !== 'SWITCH_PORT_INVENTORY') || state.value === 'loading' || !items.value.includes(item)) return
+  if (showingPersistedPorts.value && !persistedPortRawBinding(item)) return
+  if (showingPersistedPorts.value && replaying.value !== item.task_id && rawPreview.value?.taskId !== item.task_id) {
+    rawRequest?.abort()
+    rawRequest = undefined
+    rawPreview.value = undefined
+    replaying.value = undefined
+  }
   const current = epoch
-  const request = controller = new AbortController()
-  switchHistory.value = undefined
-  switchHistoryError.value = ''
+  clearSwitchHistory()
+  const request = switchHistoryRequest = new AbortController()
+  const stillCurrent = () => current === epoch && switchHistoryRequest === request && !request.signal.aborted && items.value.includes(item)
   switchHistoryLoading.value = item.task_id
   try {
     const result = await readExactSwitchHistory({ siteId: String(props.siteId), launchId: props.launchId }, persistedSwitchRow(item), request.signal)
-    if (current === epoch && !request.signal.aborted && items.value.includes(item)) switchHistory.value = result
+    if (stillCurrent()) switchHistory.value = result
   } catch (cause) {
-    if (current === epoch && !request.signal.aborted) switchHistoryError.value = cause instanceof Error ? cause.message : '所选任务的 LLDP 原始邻居无法核实，未显示业务数据。'
+    if (stillCurrent()) switchHistoryError.value = cause instanceof Error ? cause.message : '所选任务的交换机历史 Facts 无法核实。'
   } finally {
-    if (current === epoch) switchHistoryLoading.value = undefined
+    if (switchHistoryRequest === request) {
+      switchHistoryRequest = undefined
+      switchHistoryLoading.value = undefined
+    }
   }
 }
 </script>
 
 <template>
   <section class="collection-history" :aria-label="`${operation} 统一采集历史`">
-    <h4>统一采集历史</h4>
-    <button v-if="!fixedWindow" type="button" :disabled="state === 'loading'" @click="load()">
+    <h4>{{ persistedPortHistory ? '交换机端口历史' : '统一采集历史' }}</h4>
+    <template v-if="persistedPortHistory">
+      <button v-if="selectedPortAddress" data-testid="switch-port-history-selected" type="button"
+        :aria-pressed="persistedTarget?.addressId !== undefined" :disabled="state === 'loading'" @click="load()">读取所选地址历史</button>
+      <button data-testid="switch-port-history-all" type="button" :disabled="state === 'loading'"
+        :aria-pressed="persistedTarget !== undefined && persistedTarget.addressId === undefined" @click="load(false, true)">读取全部地址历史</button>
+      <button v-if="persistedCursor !== null" data-testid="switch-port-history-next" type="button"
+        :disabled="state === 'loading'" @click="load(true)">下一页</button>
+      <p v-if="state === 'loading'" role="status">读取中…</p>
+    </template>
+    <button v-else-if="!fixedWindow" type="button" :disabled="state === 'loading'" @click="load()">
       {{ state === 'loading' ? '读取中…' : '读取 Tasks / History' }}
     </button>
-    <div class="peer-history-controls">
+    <div v-if="!persistedPortHistory || selectedPortAddress" class="peer-history-controls">
       <p v-if="fixedWindow">归档接收时间 {{fixedWindow.from}} 至 {{fixedWindow.before}}（不含结束）</p>
       <template v-else>
         <label>{{ timeRangeStartLabel }} <input v-model="rangeStart" type="datetime-local" aria-label="回传历史开始" /></label>
@@ -598,17 +698,19 @@ async function openSwitchHistory(item: V2CollectionHistoryItem) {
     <GroundNativeMrHistory v-if="meshMode && meshTarget" :key="meshMode" :target="meshTarget" :focused="null" :ac="operation === 'AC_MESH_LINK'" :peer="meshMode==='peer'" />
     <p v-if="state === 'error' || error" role="alert">{{ error }}</p>
     <p v-if="rawSaveNotice" role="status">{{ rawSaveNotice }}</p>
-    <p v-if="state === 'ready' && !localOptical && !items.length" role="status">{{ imported ? '本页暂无匹配来源的已核对回传任务。' : '暂无已索引的历史任务。' }}</p>
+    <p v-if="state === 'ready' && !localOptical && !items.length" role="status">{{ showingPersistedPorts ? (persistedCursor !== null ? '本页无匹配任务，可继续下一页。' : '本页暂无匹配的历史任务。') : imported ? '本页暂无匹配来源的已核对回传任务。' : '暂无已索引的历史任务。' }}</p>
     <table v-if="items.length">
-      <thead><tr><th>语义</th><th>Task</th><th>Session</th><th>结果</th><th>Facts</th><th>Raw receipt SHA-256</th><th>观测时间</th><th>证据</th></tr></thead>
+      <thead><tr><th>语义</th><th>Task</th><th>Session</th><th v-if="showingPersistedPorts">采集时地址 ID / 角色</th><th>结果</th><th>Facts</th><th>Raw receipt SHA-256</th><th>{{ showingPersistedPorts ? '结束时间' : '观测时间' }}</th><th>证据</th></tr></thead>
       <tbody>
-        <tr v-for="item in items" :key="item.task_id">
-          <td>{{ operationLabel }}</td><td>{{ item.task_id }}</td><td>{{ item.session_id }}</td><td>{{ item.outcome }}</td><td>{{ item.fact_count ?? '—' }}</td><td>{{ item.raw_receipt_sha256 ?? '—' }}</td><td>{{ item.observed_at_ns }}</td>
+        <tr v-for="item in items" :key="showingPersistedPorts ? item.session_id : item.task_id">
+          <td>{{ operationLabel }}</td><td>{{ item.task_id }}</td><td>{{ item.session_id }}</td>
+          <td v-if="showingPersistedPorts" data-testid="switch-port-history-captured-target">{{ item.address_id ?? '—' }} · {{ item.role === 'PRIMARY' ? '主用' : item.role === 'BACKUP' ? '备用' : '—' }}</td>
+          <td>{{ item.outcome ?? item.persistedRow?.state }}</td><td>{{ item.fact_count ?? '—' }}</td><td>{{ item.raw_receipt_sha256 ?? '—' }}</td><td>{{ item.observed_at_ns || '—' }}</td>
           <td>
             <span v-if="nativeOpticalHistory && !nativeOpticalRawBinding(item)">{{ fitApOpticalHistoryLabel('noRaw') }}</span>
-            <button v-else type="button" :disabled="replaying === item.task_id || !item.raw_receipt_sha256" @click="replay(item)">{{ replaying === item.task_id ? '读取中…' : '回放 Raw' }}</button>
-            <button v-if="!imported && item.raw_receipt_sha256 && (!nativeOpticalHistory || nativeOpticalRawBinding(item))" type="button" :disabled="rawSaving !== undefined" @click="saveRaw(item)">{{ rawSaving === item.task_id ? '保存中…' : '保存 Raw' }}</button>
-            <button v-if="(operation==='SWITCH_LLDP' || operation==='SWITCH_PORT_INVENTORY') && item.outcome==='OBSERVED' && item.raw_receipt_sha256 && item.role && item.device_id && item.address_id" type="button" :data-testid="operation==='SWITCH_LLDP' ? 'collection-history-switch-lldp' : 'collection-history-switch-port-facts'" :disabled="!!switchHistoryLoading" @click="openSwitchHistory(item)">{{ switchHistoryLoading===item.task_id?'读取中…':operation==='SWITCH_LLDP'?'查看 LLDP 邻居':'查看端口 Facts' }}</button>
+            <button v-else type="button" :disabled="replaying === item.task_id || !item.raw_receipt_sha256 || (showingPersistedPorts && !persistedPortRawBinding(item))" @click="replay(item)">{{ replaying === item.task_id ? '读取中…' : '回放 Raw' }}</button>
+            <button v-if="!imported && item.raw_receipt_sha256 && (!nativeOpticalHistory || nativeOpticalRawBinding(item)) && (!showingPersistedPorts || persistedPortRawBinding(item))" type="button" :disabled="rawSaving !== undefined" @click="saveRaw(item)">{{ rawSaving === item.task_id ? '保存中…' : '保存 Raw' }}</button>
+            <button v-if="(operation==='SWITCH_LLDP' || operation==='SWITCH_PORT_INVENTORY') && item.outcome==='OBSERVED' && item.raw_receipt_sha256 && item.role && item.device_id && item.address_id && (!item.persistedRow || item.persistedRow.state === 'COMPLETED')" type="button" :data-testid="operation==='SWITCH_LLDP' ? 'collection-history-switch-lldp' : 'collection-history-switch-port-facts'" :disabled="showingPersistedPorts ? switchHistoryLoading === item.task_id : !!switchHistoryLoading" @click="openSwitchHistory(item)">{{ switchHistoryLoading===item.task_id?'读取中…':operation==='SWITCH_LLDP'?'查看 LLDP 邻居':'查看端口 Facts' }}</button>
             <button v-if="nativeMrArchiveMode && operation==='MR_CHANNEL_BUSY' && item.outcome==='OBSERVED' && item.fact_count" type="button" :data-testid="'native-mr-channel-busy-facts-'+item.task_id" :disabled="!!channelBusyLoading" @click="openChannelBusyFacts(item)">{{channelBusyLoading===item.task_id?'读取中…':'查看 Channel Busy Facts'}}</button>
           </td>
         </tr>
@@ -629,6 +731,7 @@ async function openSwitchHistory(item: V2CollectionHistoryItem) {
     </section>
     <section v-if="switchHistory && operation==='SWITCH_PORT_INVENTORY'" aria-label="交换机端口事实" data-testid="collection-history-switch-port-facts-panel">
       <h5>交换机端口 Facts · {{ switchHistory.captured_address }} · {{ switchHistory.vendor }} · {{ switchHistory.observed_at_ns }}</h5>
+      <p v-if="showingPersistedPorts">Task {{ switchHistory.task_id }} · Session {{ switchHistory.session_id }} · 地址 {{ switchHistory.address_id }} · {{ switchHistory.role === 'PRIMARY' ? '主用' : '备用' }}</p>
       <p v-if="!switchHistory.items.length" role="status">原始回显核实为零条交换机端口记录。</p>
       <table v-else><thead><tr><th>接口</th><th>状态</th><th>速率</th><th>双工</th><th>邻居设备</th><th>邻居接口</th></tr></thead>
         <tbody><tr v-for="(port,index) in switchHistory.items" :key="index"><td>{{ port.interface_name }}</td><td>{{ port.status ?? '未报告' }}</td><td>{{ port.speed ?? '未报告' }}</td><td>{{ port.duplex ?? '未报告' }}</td><td>{{ port.neighbor_sysname ?? '未报告' }}</td><td>{{ port.neighbor_interface ?? '未报告' }}</td></tr></tbody></table>

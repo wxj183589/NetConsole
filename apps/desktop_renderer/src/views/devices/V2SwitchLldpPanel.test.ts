@@ -31,6 +31,7 @@ vi.mock('../../api/v2SwitchPortInventory', () => ({
   requestSwitchPortInventoryCollection: mocks.requestSwitchPortInventoryCollection,
 }))
 import Panel from './V2SwitchLldpPanel.vue'
+import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
 
 const props = {
   siteId: '9007199254740993', launchId: 'a'.repeat(32), deviceId: 9,
@@ -594,6 +595,23 @@ it('refreshes Current and mounts auto-loading History after a successful batch t
   expect(mocks.getSwitchPortInventory).toHaveBeenCalledTimes(portCalls + 1)
   expect(wrapper.get('[data-testid="history"]').attributes('data-auto-load')).toBe('true')
   wrapper.unmount()
+})
+
+it('binds the open switch-port History to the selected backup while retaining device-wide History for retired devices', async () => {
+  const addresses = [...props.addresses, { address_id: 13, role: 'BACKUP', address: '192.0.2.13' }]
+  const wrapper = mount(Panel, { props: { ...props, addresses, selectedAddressId: '13' } })
+  try {
+    const portHistory = () => wrapper.findAllComponents(V2CollectionHistoryPanel).find(panel => panel.props('operation') === 'SWITCH_PORT_INVENTORY')!
+    expect(portHistory().props()).toMatchObject({ deviceId: 9, addressId: '13', addressRole: 'BACKUP', persistedSwitchPorts: true })
+    const lldpHistory = wrapper.findAllComponents(V2CollectionHistoryPanel).find(panel => panel.props('operation') === 'SWITCH_LLDP')!
+    expect(lldpHistory.props('persistedSwitchPorts')).toBe(false)
+    const portReads = mocks.getSwitchPortInventory.mock.calls.length
+    await wrapper.setProps({ historyOnly: true })
+    expect(portHistory().props()).toMatchObject({ deviceId: 9, addressId: '', persistedSwitchPorts: true, autoLoad: false })
+    expect(wrapper.find('[data-testid="switch-port-history-all"]').exists()).toBe(true)
+    expect(wrapper.find('[aria-label="SWITCH_PORT_INVENTORY 当前端口"]').exists()).toBe(false)
+    expect(mocks.getSwitchPortInventory).toHaveBeenCalledTimes(portReads)
+  } finally { wrapper.unmount() }
 })
 
 it('shows link and LLDP neighbor changes between distinct Current snapshots', async () => {

@@ -26,6 +26,7 @@ const opticalCollecting = ref(false)
 const opticalCollectionResult = ref<'observed' | 'raw_only' | 'failed' | 'cancelled' | 'unconfirmed'>()
 const addresses = computed(() => props.detail.addresses.items.filter(row => row.role === 'PRIMARY' || row.role === 'BACKUP'))
 const kind = computed(() => props.detail.device.kind)
+const retiredSwitch = computed(() => kind.value === 'switch' && props.detail.device.retired)
 const next = computed(() => lldp.value?.next_cursor ?? optical.value?.next_cursor ?? null)
 let request: AbortController | undefined
 let collectionRequest: AbortController | undefined
@@ -195,7 +196,8 @@ async function readOptical(cursor?: string) {
 </script>
 
 <template>
-  <section class="device-detail-section inventory-facts" :aria-label="kind === 'switch' ? '当前 LLDP 邻居' : '当前 AP 光功率'">
+  <section class="device-detail-section inventory-facts" :aria-label="retiredSwitch ? '交换机历史' : kind === 'switch' ? '当前 LLDP 邻居' : '当前 AP 光功率'">
+    <template v-if="!retiredSwitch">
     <h3>{{ kind === 'switch' ? '当前 LLDP 邻居' : '当前 AP 光功率' }}</h3>
     <p v-if="!addresses.length">没有已配置的管理地址。</p>
     <div v-else class="fact-addresses" role="group" aria-label="选择要查看的管理地址">
@@ -230,9 +232,10 @@ async function readOptical(cursor?: string) {
       <el-button link @click="readOptical()">重新读取</el-button>
       <el-button v-if="next !== null" link @click="readOptical(next)">下一页</el-button>
     </div>
+    </template>
     <V2SwitchLldpPanel v-if="kind === 'switch'"
       :site-id="props.siteId" :launch-id="props.launchId" :device-id="props.detail.device.device_id"
-      :addresses="addresses" :selected-address-id="selectedAddressId" />
+      :addresses="addresses" :selected-address-id="selectedAddressId" :history-only="retiredSwitch" />
     <V2CollectionHistoryPanel
       v-if="selectedAddress && kind === 'fit_ap'"
       :site-id="props.siteId" :launch-id="props.launchId" operation="FIT_AP_OPTICAL"
