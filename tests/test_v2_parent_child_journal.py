@@ -603,6 +603,21 @@ def test_unconfirmed_drain_stays_recoverable_until_exact_owner_resolves(parent_s
     with pytest.raises(ValueError, match="not durably resolved"):
         resolve_child_drain(view, parent.parent_task_id, child.child_ref, 1, expected_revision=2)
     confirm_collection_drain(view, owner, confirmed_at_ns=25)
+    assert read_parent_children(view, parent.parent_task_id)[0].state == "DRAIN_UNCONFIRMED"
+    with closing(sqlite3.connect(integer_site.directory / "tasks.sqlite3")) as db, db:
+        db.execute(
+            "UPDATE collection_admissions SET error_code=? WHERE task_id=?",
+            ("HOST_CLOSE_UNCONFIRMED;CONFIRMED_19", owner.task_id),
+        )
+    with pytest.raises(ValueError, match="differs from its exact Tasks owner"):
+        read_parent_children(view, parent.parent_task_id)
+    with pytest.raises(ValueError, match="not durably resolved"):
+        resolve_child_drain(view, parent.parent_task_id, child.child_ref, 1, expected_revision=2)
+    with closing(sqlite3.connect(integer_site.directory / "tasks.sqlite3")) as db, db:
+        db.execute(
+            "UPDATE collection_admissions SET error_code=? WHERE task_id=?",
+            ("HOST_CLOSE_UNCONFIRMED;CONFIRMED_25", owner.task_id),
+        )
     resolved = resolve_child_drain(view, parent.parent_task_id, child.child_ref, 1, expected_revision=2, completed_at_ns=26)
     assert resolved.aggregate_state == "FAILED" and resolved.revision == 3
     assert read_unfinished_parent_journals_page(view) == ()

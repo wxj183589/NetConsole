@@ -28,6 +28,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission,
     _OPERATIONS,
     _insert_collection_admission,
+    _is_confirmed_native_close,
     _validate_scope,
 )
 
@@ -824,7 +825,7 @@ def resolve_child_drain(
         expected_identity = (attempt[0], attempt[1], site.site_id, owner_operation, attempt[2], attempt[3], child[1], child[2], child[3])
         if (owner is None or owner[:7] != ("FAILED", "FAILED", None, None, attempt[1], attempt[2], attempt[3])
                 or owner[7:11] != (owner_operation, child[1], child[2], child[3]) or history is None
-                or type(owner[15]) is not str or not re.fullmatch(r"HOST_CLOSE_UNCONFIRMED;CONFIRMED_[1-9][0-9]{0,18}", owner[15])
+                or not _is_confirmed_native_close(owner[14], owner[15])
                 or history[:9] != expected_identity or history[9:11] != ("FAILED", owner[14])
                 or history[11:] != (owner[2], owner[3], owner[11], owner[12], owner[13])):
             raise ValueError("exact owner has not durably resolved its drain to FAILED")
@@ -909,7 +910,8 @@ def read_parent_children(site: _ReadOnlySite, parent_task_id: int) -> tuple[Chil
                 owner_operation = _owner_operation(child_kind)
                 owner = db.execute(
                     "SELECT c.task_id,c.session_id,c.operation,c.source_id,c.generation_id,c.device_id,c.address_id,c.role,"
-                    "t.state,c.outcome,c.fact_count,c.raw_receipt_sha256,s.task_id,s.source_id,s.generation_id "
+                    "t.state,c.outcome,c.fact_count,c.raw_receipt_sha256,s.task_id,s.source_id,s.generation_id,"
+                    "c.completed_at_ns,c.error_code "
                     "FROM collection_admissions c JOIN tasks t USING(task_id) JOIN sessions s USING(session_id) "
                     "WHERE c.task_id=? AND c.session_id=? AND c.source_id=? AND c.generation_id=?",
                     (attempt[1], attempt[2], attempt[3], attempt[4]),
@@ -917,7 +919,7 @@ def read_parent_children(site: _ReadOnlySite, parent_task_id: int) -> tuple[Chil
                 if (owner is None
                         or owner[:8] != (attempt[1], attempt[2], owner_operation, attempt[3], attempt[4],
                                          target_id, address_id, address_role)
-                        or owner[12:] != (attempt[1], attempt[3], attempt[4])):
+                        or owner[12:15] != (attempt[1], attempt[3], attempt[4])):
                     raise ValueError("parent child latest attempt differs from its exact Tasks owner")
                 if attempt[5] in _CHILD_TERMINAL:
                     expected_task_state = {
@@ -925,7 +927,13 @@ def read_parent_children(site: _ReadOnlySite, parent_task_id: int) -> tuple[Chil
                         "CANCELLED": "CANCELLED", "DRAIN_UNCONFIRMED": "DRAIN_UNCONFIRMED",
                     }[attempt[5]]
                     if owner[8:12] != (expected_task_state, attempt[6], attempt[7], attempt[8]):
-                        raise ValueError("terminal parent child attempt differs from its exact Tasks owner")
+                        # The owner commits native close before the parent reconciles its attempt.
+                        if not (
+                            attempt[5:] == ("DRAIN_UNCONFIRMED", "DRAIN_UNCONFIRMED", None, None, "[]")
+                            and owner[8:12] == ("FAILED", "FAILED", None, None)
+                            and _is_confirmed_native_close(owner[15], owner[16])
+                        ):
+                            raise ValueError("terminal parent child attempt differs from its exact Tasks owner")
                 if owner[8] in {
                     "COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED",
                 }:
