@@ -139,6 +139,102 @@ function open() {
   }
 }
 
+async function openPagedRetiredAddresses() {
+  const workspace = open()
+  const { wrapper, devices, choose } = workspace
+  await flushPromises()
+  const retired = devices.map(device => ({ ...device, retired: true }))
+  const scope = { site_id: site, launch_id: launch }
+  const empty = { items: [], next_cursor: null, has_more: false }
+  const laterAddress = '9007199254741234'
+  const firstAddresses = Array.from({ length: 100 }, (_, index) => ({
+    address_id: index + 11, role: index === 0 ? 'PRIMARY' : 'BACKUP', address: '192.0.2.' + (index + 1),
+  }))
+  const nextPage = { ...empty, items: [{ address_id: laterAddress, role: 'BACKUP', address: '192.0.2.200' }] }
+  const requestPage = vi.fn(async (_signal: AbortSignal | undefined) => nextPage)
+  m.api.mockImplementation(async (path: string, options?: { signal?: AbortSignal }) => {
+    const url = new URL(path, 'http://localhost'), query = url.searchParams
+    if (url.pathname.endsWith('/catalog/devices')) return { ...scope, ...empty, items: retired }
+    if (url.pathname.endsWith('/config-snapshot/batch')) return { ...scope, batch_id: null, status: 'idle', items: [] }
+    const index = retired.findIndex(device => url.pathname.endsWith('/catalog/devices/' + device.device_id))
+    if (index >= 0) {
+      const cursor = query.get('after_address_id')
+      if (cursor) expect(cursor).toBe('110')
+      const addresses = cursor ? await requestPage(options?.signal)
+        : index === 0 ? { items: firstAddresses, has_more: true, next_cursor: 110 }
+          : { ...empty, items: [{ address_id: 333, role: 'PRIMARY', address: '192.0.2.1' }] }
+      return { ...scope, device: retired[index], addresses, ports: empty, fit_aps: empty }
+    }
+    const binding = { ...scope, device_id: query.get('device_id'), address_id: query.get('address_id') }
+    if (url.pathname.endsWith('/config-snapshot')) return { ...binding, has_more: false, items: binding.address_id === laterAddress ? [
+      { task_id: '77', session_id: '88', observed_at_ns: '1000000000000', outcome: 'OBSERVED', fact_count: 2 },
+    ] : [] }
+    if (url.pathname.endsWith('/config-snapshot/77')) return { ...binding, task_id: '77', observed_at_ns: '1000000000000',
+      running: 'archived later address', saved: 'saved later address', comparison: null }
+    throw new Error('unexpected ' + path)
+  })
+  await wrapper.get('[data-testid="config-retired-history-toggle"]').trigger('click')
+  await flushPromises()
+  await choose(0)
+  return { ...workspace, requestPage, nextPage, laterAddress }
+}
+
+it('replays and exports configuration from an exact retired address on a later page', async () => {
+  const { wrapper, devices, click, laterAddress } = await openPagedRetiredAddresses()
+  try {
+    await wrapper.get('[data-testid="config-address-more"]').trigger('click'); await flushPromises()
+    const address = wrapper.get('[data-testid="config-address"]')
+    expect(address.element).toHaveProperty('value', '11')
+    expect(address.findAll('option')).toHaveLength(101)
+    expect(wrapper.find('[data-testid="config-address-more"]').exists()).toBe(false)
+    await address.setValue(laterAddress); await flushPromises()
+    await click('查看'); await flushPromises()
+    expect(wrapper.get('[data-testid="config-result-source"]').text()).toContain('地址 ID ' + laterAddress + ' · Task 77')
+    expect(wrapper.text()).toContain('archived later address')
+    expect(wrapper.find('[data-testid="config-collect"]').exists()).toBe(false)
+    await click('导出 TXT'); await flushPromises()
+    expect(m.exportFile).toHaveBeenLastCalledWith({ kind: 'snapshot', format: 'txt', snapshot: {
+      deviceId: devices[0]!.device_id, addressId: laterAddress, taskId: '77', configType: 'running',
+    } })
+  } finally { wrapper.unmount() }
+})
+
+it('discards a late address page after switching to another retired device with the same name and IP', async () => {
+  const { wrapper, choose, requestPage, nextPage, laterAddress } = await openPagedRetiredAddresses()
+  try {
+    let complete!: (value: typeof nextPage) => void
+    requestPage.mockImplementationOnce(() => new Promise(resolve => { complete = resolve }))
+    await wrapper.get('[data-testid="config-address-more"]').trigger('click')
+    const signal = requestPage.mock.calls[0]![0]
+    await choose(1)
+    expect(signal?.aborted).toBe(true)
+    complete(nextPage); await flushPromises()
+    expect(wrapper.get('[data-testid="config-address"]').element).toHaveProperty('value', '333')
+    expect(wrapper.find('option[value="' + laterAddress + '"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="config-address-more"]').exists()).toBe(false)
+  } finally { wrapper.unmount() }
+})
+
+it('keeps the verified selection and cursor when an address page fails or repeats an old ID', async () => {
+  const { wrapper, requestPage } = await openPagedRetiredAddresses()
+  try {
+    requestPage.mockRejectedValueOnce(new Error('catalog unavailable')).mockResolvedValueOnce({
+      has_more: false, next_cursor: null, items: [{ address_id: '110', role: 'BACKUP', address: '192.0.2.100' }],
+    })
+    const more = wrapper.get('[data-testid="config-address-more"]')
+    const address = wrapper.get('[data-testid="config-address"]')
+    for (const _ of [0, 1]) {
+      await more.trigger('click'); await flushPromises()
+      expect(wrapper.text()).toContain('加载更多管理地址失败')
+      expect(address.element).toHaveProperty('value', '11')
+      expect(address.findAll('option')).toHaveLength(100)
+    }
+    await more.trigger('click'); await flushPromises()
+    expect(address.findAll('option')).toHaveLength(101)
+    expect(wrapper.text()).not.toContain('加载更多管理地址失败')
+  } finally { wrapper.unmount() }
+})
+
 it('loads and opens a snapshot older than the first 100 on its exact target', async () => {
   const { wrapper, choose, setHistoryPages } = open()
   try {
