@@ -240,24 +240,36 @@ export async function getV2CollectionHistoryRawEvidence(
   )
 }
 
-export async function getV2QuickPingHistoryRawEvidence(
+type QuickPingHistoryRawReference = { task_id: string; collection_id: string; sequence?: IntegerWireId | 0; capture_launch_id?: string; receipt_sha256: string }
+
+export function v2QuickPingHistoryRawDownloadRequest(
   scope: { siteId: string; launchId: string },
-  reference: { task_id: string; collection_id: string; sequence?: IntegerWireId | 0; capture_launch_id?: string; receipt_sha256: string },
-  signal?: AbortSignal,
-): Promise<Uint8Array> {
+  reference: QuickPingHistoryRawReference,
+) {
   const { task_id, collection_id, sequence, capture_launch_id, receipt_sha256 } = reference
   if (!validIntegerId(scope.siteId) || !/^[a-f0-9]{32}$/.test(scope.launchId)
     || !validIntegerId(task_id) || !validIntegerId(collection_id)
     || (sequence !== 0 && sequence !== 1 && sequence !== 2)
-    || !capture_launch_id || !/^[a-f0-9]{32}$/.test(capture_launch_id)) {
+    || !capture_launch_id || !/^[a-f0-9]{32}$/.test(capture_launch_id)
+    || !/^[a-f0-9]{64}$/.test(receipt_sha256)) {
     throw new Error('Quick Ping Raw 证据身份无效。')
   }
-  const params = new URLSearchParams({
+  const query: Record<string, string> = {
     site_id: scope.siteId, launch_id: scope.launchId, session_id: collection_id,
     probe_sequence: String(sequence), receipt_sha256,
-  })
-  if (capture_launch_id !== scope.launchId) params.set('prior_launch_id', capture_launch_id)
-  return getVerifiedRawEvidence(`/api/v2/integer/quick-ping/history/${task_id}/raw?${params}`, receipt_sha256, signal)
+  }
+  if (capture_launch_id !== scope.launchId) query.prior_launch_id = capture_launch_id
+  return {
+    apiPath: `/api/v2/integer/quick-ping/history/${task_id}/raw`, query,
+    suggestedName: `NetConsole-V2-Quick-Ping-${task_id}-probe-${sequence + 1}.raw`,
+  }
+}
+
+export async function getV2QuickPingHistoryRawEvidence(
+  scope: { siteId: string; launchId: string }, reference: QuickPingHistoryRawReference, signal?: AbortSignal,
+): Promise<Uint8Array> {
+  const { apiPath, query } = v2QuickPingHistoryRawDownloadRequest(scope, reference)
+  return getVerifiedRawEvidence(`${apiPath}?${new URLSearchParams(query)}`, reference.receipt_sha256, signal)
 }
 
 export function getV2PersistedTaskRawEvidence(

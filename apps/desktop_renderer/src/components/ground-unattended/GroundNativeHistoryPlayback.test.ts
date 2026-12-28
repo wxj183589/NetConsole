@@ -1265,7 +1265,7 @@ it.each(['page', 'time range'] as const)('reads Quick Ping Raw from ordinary his
   } finally { wrapper.unmount() }
 })
 
-it.each(['read', 'switch', 'stop', 'copy', 'machine-return', 'different-source', 'missing-receipt'] as const)
+it.each(['read', 'switch', 'stop', 'copy', 'machine-return', 'different-source', 'missing-receipt', 'invalid-receipt', 'save', 'save-switch'] as const)
 ('checks combined history Quick Ping Raw for %s', async (action) => {
   const receipt = 'c'.repeat(64)
   const secondReceipt = 'd'.repeat(64)
@@ -1285,7 +1285,7 @@ it.each(['read', 'switch', 'stop', 'copy', 'machine-return', 'different-source',
     target:{ device_id:17, address_id:13, role:'BACKUP', approved_address:'10.0.0.3' },
     facts:[
       { probe_sequence:1, received_at:secondProbe.received_at, outcome:'NO_REPLY', rtt_ms:null, raw_receipt_sha256:secondReceipt },
-      { probe_sequence:0, received_at:row.received_at, outcome:'REPLY', rtt_ms:3, raw_receipt_sha256:action === 'missing-receipt' ? undefined : receipt },
+      { probe_sequence:0, received_at:row.received_at, outcome:'REPLY', rtt_ms:3, raw_receipt_sha256:action === 'missing-receipt' ? undefined : action === 'invalid-receipt' ? 'bad-digest' : receipt },
     ],
   })
   const wrapper = open(); await flushPromises()
@@ -1296,6 +1296,7 @@ it.each(['read', 'switch', 'stop', 'copy', 'machine-return', 'different-source',
       await flushPromises()
     }
     const rawButton = '[data-testid="combined-quick-ping-raw-read"]'
+    const saveButton = '[data-testid="combined-quick-ping-raw-save"]'
     const preview = '[data-testid="combined-quick-ping-raw-preview"]'
     wrapper.findAllComponents({ name:'ElSelect' })[1]!.vm.$emit('update:modelValue', '17'); await flushPromises()
     wrapper.findAllComponents({ name:'ElSelect' })[2]!.vm.$emit('update:modelValue', '13')
@@ -1304,8 +1305,44 @@ it.each(['read', 'switch', 'stop', 'copy', 'machine-return', 'different-source',
     await showProbe(0)
     expect(wrapper.find('[aria-label="快速 Ping 采样明细"]').exists()).toBe(true)
     expect(readQuickPingRaw).not.toHaveBeenCalled()
-    if (action === 'copy' || action === 'machine-return' || action === 'different-source' || action === 'missing-receipt') {
+    expect(mocks.download).not.toHaveBeenCalled()
+    if (action === 'copy' || action === 'machine-return' || action === 'different-source' || action === 'missing-receipt' || action === 'invalid-receipt') {
       expect(wrapper.find(rawButton).exists()).toBe(false)
+      expect(wrapper.find(saveButton).exists()).toBe(false)
+      return
+    }
+    const saveNotice = '[aria-label="快速 Ping 采样明细"] [role="status"]'
+    if (action === 'save') {
+      mocks.download.mockResolvedValueOnce({ status:'cancelled' }).mockResolvedValueOnce({ status:'failed' })
+      await wrapper.get(saveButton).trigger('click'); await flushPromises()
+      expect(mocks.download).toHaveBeenCalledExactlyOnceWith({
+        apiPath:'/api/v2/integer/quick-ping/history/6/raw',
+        query:{ site_id:'19', launch_id:binding.launchId, session_id:'8', probe_sequence:'0', receipt_sha256:receipt, prior_launch_id:row.capture_launch_id },
+        suggestedName:'NetConsole-V2-Quick-Ping-6-probe-1.raw',
+      })
+      expect(wrapper.get(saveNotice).text()).toBe('已取消保存探针原文。')
+      await wrapper.get(saveButton).trigger('click'); await flushPromises()
+      expect(wrapper.get(saveNotice).text()).toBe('探针原文保存失败，可重试。')
+      await wrapper.get(saveButton).trigger('click'); await flushPromises()
+      expect(wrapper.get(saveNotice).text()).toBe('已核验并保存所选探针原文。')
+      expect(readQuickPingRaw).not.toHaveBeenCalled()
+      return
+    }
+    if (action === 'save-switch') {
+      let complete!: (result: { status: 'saved' }) => void
+      mocks.download.mockReturnValueOnce(new Promise(resolve => { complete = resolve }))
+      await wrapper.get(saveButton).trigger('click'); await flushPromises()
+      await showProbe(1)
+      expect(wrapper.get(saveButton).attributes('disabled')).toBeDefined()
+      complete({ status:'saved' }); await flushPromises()
+      expect(wrapper.find(saveNotice).exists()).toBe(false)
+      await wrapper.get(saveButton).trigger('click'); await flushPromises()
+      expect(mocks.download).toHaveBeenCalledTimes(2)
+      expect(mocks.download).toHaveBeenLastCalledWith({
+        apiPath:'/api/v2/integer/quick-ping/history/6/raw',
+        query:{ site_id:'19', launch_id:binding.launchId, session_id:'8', probe_sequence:'1', receipt_sha256:secondReceipt, prior_launch_id:row.capture_launch_id },
+        suggestedName:'NetConsole-V2-Quick-Ping-6-probe-2.raw',
+      })
       return
     }
 

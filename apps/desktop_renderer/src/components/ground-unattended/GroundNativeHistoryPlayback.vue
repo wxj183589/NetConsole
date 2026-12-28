@@ -13,7 +13,7 @@ import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFa
 import { getIntegerHeartbeatFacts, integerHeartbeatIdText, type IntegerHeartbeatFact } from '../../api/v2IntegerHeartbeat'
 import { getCopySyslogHistory, getEnrolledSyslogHistory, type SyslogReplaySelection, type CopySyslogPage, type CopySyslogCursor, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
 import { getLiveSyslogReplay, type LiveSyslogReplayPage } from '../../api/v2LiveSyslogReplay'
-import { getV2QuickPingHistoryRawEvidence } from '../../api/v2CollectionHistory'
+import { getV2QuickPingHistoryRawEvidence, v2QuickPingHistoryRawDownloadRequest } from '../../api/v2CollectionHistory'
 import { historyPageClipboard } from './nativeHistoryPageClipboard'
 import QuickPingChart from './QuickPingChart.vue'
 import GroundNativeCombinedHistory from './GroundNativeCombinedHistory.vue'
@@ -73,6 +73,8 @@ const quickPingRawPreview = ref<{ text: string; bytes: number }>()
 const quickPingRawLoading = ref(false)
 const quickPingRawError = ref(false)
 let quickPingRawRequest: AbortController | undefined
+const quickPingRawSaving = ref(false)
+const quickPingRawSaveNotice = ref('')
 const heartbeatRawSelection = ref<{ requested: HistorySelection; row: HistoryIndexItem; receipt: string }>()
 const heartbeatRawPreview = ref<{ text: string; bytes: number }>()
 const heartbeatRawLoading = ref(false)
@@ -325,6 +327,7 @@ function clearFacts() {
   quickPingRawRequest?.abort(); quickPingRawRequest = undefined
   quickPingRawSelection.value = undefined; quickPingRawPreview.value = undefined
   quickPingRawLoading.value = false; quickPingRawError.value = false
+  quickPingRawSaveNotice.value = ''
   heartbeatRawRequest?.abort(); heartbeatRawRequest = undefined
   heartbeatRawSelection.value = undefined; heartbeatRawPreview.value = undefined
   heartbeatRawLoading.value = false; heartbeatRawError.value = false
@@ -723,6 +726,27 @@ async function readQuickPingRaw() {
     }
   }
 }
+async function saveQuickPingRaw() {
+  const selected = quickPingRawSelection.value
+  const stillCurrent = () => {
+    const binding = trustedScope()
+    return selected && visible && enrolledHistory.value && !stoppedCopy.value && quickPingRawSelection.value === selected
+      && binding?.siteId === selected.scope.siteId && binding.launchId === selected.scope.launchId
+  }
+  if (!selected || quickPingRawSaving.value || !stillCurrent()) return
+  quickPingRawSaving.value = true
+  quickPingRawSaveNotice.value = ''
+  try {
+    const result = await downloadBackendResource(v2QuickPingHistoryRawDownloadRequest(selected.scope, selected.reference))
+    if (stillCurrent()) quickPingRawSaveNotice.value = result.status === 'saved' ? '已核验并保存所选探针原文。'
+      : result.status === 'cancelled' ? '已取消保存探针原文。'
+      : result.status === 'started' ? '已发起保存，尚未确认完成。' : '探针原文保存失败，可重试。'
+  } catch {
+    if (stillCurrent()) quickPingRawSaveNotice.value = '探针原文保存失败，可重试。'
+  } finally {
+    quickPingRawSaving.value = false
+  }
+}
 async function readHistoryFact(row: HistoryIndexItem, combinedSelection?: HistorySelection) {
   const requested = combinedSelection ?? queryScope.value
   if (requested?.kind === 'QUICK_PING') return readFacts(row, combinedSelection)
@@ -1102,6 +1126,9 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <h3>快速 Ping 采样明细</h3><p class="playback-boundary">历史地址：{{ historicalAddress ?? '未保留字面 IP' }}；{{ factEvidence === 'copy' ? '整站副本已验证清单内的已提交事实，未重新验证源站 Raw。' : factEvidence === 'enrolled' ? '已核对原始日志、回执、任务及已提交事实。' : factEvidence === 'machine-return' ? '已核对其他电脑回传原始三探针、完成证明及本地映射任务；非本机原生采集。' : '仅显示独立核验的样本。' }}</p>
       <el-table :data="facts" size="small"><el-table-column label="接收时间"><template #default="{ row }">{{ format(row.received_at) }}</template></el-table-column><el-table-column label="探测结果"><template #default="{ row }">{{ row.outcome === 'REPLY' ? '收到回复' : '未收到回复' }}</template></el-table-column><el-table-column label="RTT (ms)"><template #default="{ row }">{{ row.rtt_ms ?? '未知' }}</template></el-table-column></el-table>
       <el-button v-if="quickPingRawSelection" link :disabled="quickPingRawLoading" :loading="quickPingRawLoading" data-testid="combined-quick-ping-raw-read" @click="readQuickPingRaw">读取探测 {{ Number(quickPingRawSelection.reference.sequence) + 1 }} 原文</el-button>
+      <el-button v-if="quickPingRawSelection" link :disabled="quickPingRawSaving" :loading="quickPingRawSaving"
+        data-testid="combined-quick-ping-raw-save" @click="saveQuickPingRaw">保存探测 {{ Number(quickPingRawSelection.reference.sequence) + 1 }} 原文</el-button>
+      <p v-if="quickPingRawSaveNotice" role="status">{{ quickPingRawSaveNotice }}</p>
       <p v-if="quickPingRawError" role="alert">所选探针原文核验失败。</p>
       <template v-if="quickPingRawPreview">
         <p>已核证 {{ quickPingRawPreview.bytes }} 字节 · UTF-8 预览</p>
