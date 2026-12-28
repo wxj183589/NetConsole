@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 import logging
-from threading import Event
+from threading import Event, Lock
 from typing import Literal, TypeVar
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
@@ -99,6 +99,7 @@ from netconsole.services.mesh_local_scan_service import MeshLocalScanError
 
 router = APIRouter(prefix="/rail-transit/mesh-analysis", tags=["rail-transit-mesh-analysis"])
 logger = logging.getLogger(__name__)
+_LEGACY_SERVICE_LOCK = Lock()
 T = TypeVar("T")
 
 
@@ -108,8 +109,16 @@ def _service(request: Request) -> MeshAnalysisQueryService:
 
 def _legacy_v1_service(request: Request) -> LegacyMeshV1ApplicationService:
     service = getattr(request.app.state, "legacy_mesh_v1_application_service", None)
-    if service is None:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="旧 MESH v1 服务未接线")
+    if service is not None:
+        return service
+    paths = getattr(request.app.state, "paths", None)
+    if paths is None:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="旧 MESH v1 历史读取未接线")
+    with _LEGACY_SERVICE_LOCK:
+        service = getattr(request.app.state, "legacy_mesh_v1_application_service", None)
+        if service is None:
+            service = LegacyMeshV1ApplicationService(paths)
+            request.app.state.legacy_mesh_v1_application_service = service
     return service
 
 

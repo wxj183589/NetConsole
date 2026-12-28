@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 from netconsole.backend.api.main import create_app
 from netconsole.backend.api.mesh_analysis_router import (
     _gui_production_authorization,
+    _legacy_v1_service,
     peer_segment_chart,
     router as mesh_analysis_router,
 )
@@ -36,6 +37,29 @@ from tests.support.mesh_analysis_test_support import EmptyBaseQuery, create_mesh
 
 def _fingerprint(path: Path) -> tuple[int, str]:
     return path.stat().st_mtime_ns, hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_legacy_mesh_service_is_created_only_on_first_history_request(monkeypatch) -> None:
+    import netconsole.backend.api.mesh_analysis_router as routes
+
+    paths = object()
+    created = []
+
+    class FakeLegacyService:
+        def __init__(self, supplied_paths) -> None:
+            created.append(supplied_paths)
+
+    monkeypatch.setattr(routes, "LegacyMeshV1ApplicationService", FakeLegacyService)
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(paths=paths)),
+    )
+
+    assert not hasattr(request.app.state, "legacy_mesh_v1_application_service")
+    first = _legacy_v1_service(request)
+    second = _legacy_v1_service(request)
+
+    assert first is second
+    assert created == [paths]
 
 
 def test_peer_chart_stops_work_after_http_disconnect(monkeypatch) -> None:

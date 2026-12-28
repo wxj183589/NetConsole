@@ -136,9 +136,6 @@ from netconsole.services.rail_transit.import_preview_service import RailTransitI
 from netconsole.services.rail_transit.station_source_discovery_service import StationSourceDiscoveryService
 from netconsole.services.rail_transit.station_template_service import StationTemplateService
 from netconsole.services.rail_transit.mesh_analysis_query_service import MeshAnalysisQueryService
-from netconsole.services.rail_transit.legacy_mesh_v1_application_service import (
-    LegacyMeshV1ApplicationService,
-)
 from netconsole.services.rail_transit.train_communication_query_service import TrainCommunicationQueryService
 from netconsole.services.rail_transit.trackside_ap_business_query_service import TracksideApBusinessQueryService
 from netconsole.services.rail_transit.trackside_ap_issues import TracksideIssueService
@@ -1531,7 +1528,6 @@ def create_app(
         paths,
         base_query=app.state.rail_transit_base_data_query_service,
     )
-    app.state.legacy_mesh_v1_application_service = LegacyMeshV1ApplicationService(paths)
     if rail_base_data_write_feature_enabled is None:
         rail_base_data_write_feature_enabled = feature_gate.is_enabled(WRITE_FEATURE_ID)
     if rail_base_data_desktop_write_enabled is None:
