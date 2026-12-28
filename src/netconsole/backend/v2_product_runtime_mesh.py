@@ -25,7 +25,9 @@ from netconsole.backend.v2_product_ac_mesh_dispatch import AcMeshDispatchBinding
 from netconsole.backend.v2_product_runtime_ac_mesh_recovery import ac_mesh_runtime_scope_digest
 from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator, BoundedSwitchPreparations
 from netconsole.backend.v2_product_mr_mesh_approval import PendingMrMeshCredential, ProductMrMeshOwner
-from netconsole.backend.v2_product_mr_mesh_dispatch import MrMeshDispatchBinding, MrMeshDispatchUnconfirmed
+from netconsole.backend.v2_product_mr_mesh_dispatch import (
+    MrMeshDispatchBinding, MrMeshDispatchDeferred, MrMeshDispatchUnconfirmed,
+)
 from netconsole.core.v2_collection_resources import ResourceBudget
 from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id, encode_id
 from netconsole.repositories.v2_persistent_ac_mesh_link import IntegerAcMeshTarget, _qualify as qualify_ac
@@ -140,9 +142,13 @@ class RuntimeMrMeshOwner(_RuntimeMeshAuthority, ProductMrMeshOwner):
             return False
 
     def _retain_closed_terminal(self, projection, publish_error, index_error):
-        if (type(publish_error) is MrMeshDispatchUnconfirmed
-                and type(projection) is ApprovedMrMeshProjection and projection.received_ns is not None
-                and _is_sqlite_contention(publish_error.__cause__) and _is_sqlite_contention(index_error)):
+        cause = publish_error.__cause__
+        failed_analysis = type(publish_error) is MrMeshDispatchUnconfirmed and (
+            isinstance(cause, ValueError) or _is_sqlite_contention(cause)
+        )
+        deferred_analysis = type(publish_error) is MrMeshDispatchDeferred and cause is None
+        if ((failed_analysis or deferred_analysis) and type(projection) is ApprovedMrMeshProjection
+                and projection.received_ns is not None and _is_sqlite_contention(index_error)):
             self._pending_closed_index = projection, type(publish_error).__name__
 
     def _recover_closed_terminal(self):
