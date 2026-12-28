@@ -45,7 +45,7 @@ const apMarkers = computed(() => apRows.value.map(row => ({event_id:apMarkerKey(
   label:(row.event_kind ?? row.reported_event_type)+' · '+(row.ap_name ?? row.peer_mac ?? row.source_ip),severity:row.evidence_state==='PARSED'?'info' as const:'warning' as const,
   source_id:String(row.source_id),time_semantic:'receive_time' as const})))
 const markers = computed(() => [...kinds.flatMap(kind => lanes[kind].loading ? [] : observationPageMarkers(kind, lanes[kind].rows, lanes[kind].logs)
-  .map(event => ({ ...event, event_id: kind + ':' + event.event_id }))),...apMarkers.value,...mrMarkers.value,...peerMarkers.value].sort((a,b) => a.timestamp.localeCompare(b.timestamp) || a.event_id.localeCompare(b.event_id)))
+  .map(event => ({ ...event, event_id: kind + ':' + event.event_id }))),...(apLoading.value ? [] : apMarkers.value),...mrMarkers.value,...peerMarkers.value].sort((a,b) => a.timestamp.localeCompare(b.timestamp) || a.event_id.localeCompare(b.event_id)))
 const focusedTime = computed(() => markers.value.find(event => event.event_id === focused.value)?.timestamp)
 function selectEvent(key: string) {
   if (focused.value !== key && markers.value.some(event => event.event_id === key)) {
@@ -57,6 +57,11 @@ function clearRaw() {
   rawController.value?.abort()
   rawController.value = null
   rawResult.value = null
+}
+function clearLaneSelection(kind: Kind | 'AP_CONNECTION') {
+  if (!focused.value?.startsWith(kind + ':')) return
+  focused.value = null
+  emit('clearDetail')
 }
 async function readRaw(key: string, read: (signal: AbortSignal) => Promise<Uint8Array>) {
   if (rawController.value) return
@@ -104,13 +109,13 @@ function stop() {
   controllers.clear()
 }
 function clear() {
-  stop(); peerOpen.value=false; peerMarkers.value=[]
+  stop(); peerOpen.value=false; peerMarkers.value=[]; mrMarkers.value=[]
   apRows.value=[]; apNext.value=null; apCursors.value=[undefined]; apPage.value=0; apError.value=false; apLoaded.value=false
   for (const kind of kinds) lanes[kind] = empty()
   focused.value = null
 }
 async function loadAp(page=0, after?:ApConnectionCursor) {
-  if (focused.value?.startsWith('AP_CONNECTION:')) clearRaw()
+  clearLaneSelection('AP_CONNECTION')
   apController.value?.abort()
   const controller=new AbortController(); apController.value=controller; apLoading.value=true; apError.value=false
   try {
@@ -127,7 +132,8 @@ async function load(kind: Kind, page = 0, after?: Cursor) {
   controllers.get(kind)?.abort()
   const controller = new AbortController(); controllers.set(kind, controller)
   const target = { ...props.target }, lane = lanes[kind]
-  lane.loading = true; lane.error = false; lane.cancelled = false; focused.value = null; emit('clearDetail')
+  lane.loading = true; lane.error = false; lane.cancelled = false
+  clearLaneSelection(kind)
   try {
     if (kind === 'SYSLOG') {
       if (after && !('received_ns' in after)) throw new Error('cursor')
@@ -151,7 +157,7 @@ async function load(kind: Kind, page = 0, after?: Cursor) {
   }
 }
 function start() { clear(); mrLane.value?.restart(); for (const kind of kinds) void load(kind); if((props.mrEligible||props.acEligible)&&!props.copied)void loadAp() }
-watch(() => [props.target.siteId, props.target.launchId, props.target.deviceId, props.target.addressId, props.target.role, props.target.from, props.target.before, props.copied], start, { immediate: true, flush: 'sync' })
+watch(() => [props.target.siteId, props.target.launchId, props.target.deviceId, props.target.addressId, props.target.role, props.target.from, props.target.before, props.copied, props.mrEligible, props.acEligible], start, { immediate: true, flush: 'sync' })
 watch(focused, clearRaw, { flush: 'sync' })
 onBeforeUnmount(stop)
 const loading = computed(() => kinds.some(kind => lanes[kind].loading) || apLoading.value || !!rawController.value || !!mrLane.value?.loading || !!peerLane.value?.loading || props.detailLoading)
