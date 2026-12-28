@@ -205,6 +205,8 @@ def capture_native_ac_fit_ap_resources(
         raise InterruptedError("AC resource capture is cancelled or held by resource budget")
     if persist_raw is not None and not callable(persist_raw):
         raise ValueError("AC resource Raw persistence callback invalid")
+    from netmiko.exceptions import ReadTimeout
+
     outputs: dict[str, str] = {}
     payload = b""
     observed_at_ns = 0
@@ -216,11 +218,9 @@ def capture_native_ac_fit_ap_resources(
                 output = session.send_command_timing(
                     command, read_timeout=30, last_read=2, strip_prompt=False, strip_command=False,
                 )
-            except Exception:
-                # connection-record is an optional enhancement. Preserve the
-                # exact required-command Raw prefix and stop this session
-                # instead of sending the remaining optional command after a
-                # transport failure. Required-command failures still abort.
+            except ReadTimeout:
+                # Preserve the exact required responses without issuing any
+                # more commands on the session after the optional read times out.
                 if command == CONNECTION_RECORD_COMMAND and payload:
                     break
                 raise
