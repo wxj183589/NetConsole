@@ -8,12 +8,13 @@ import type {
 import type { RailBaseData } from '../../api/v2RailBaseData'
 import NativeVehicleHistoryTimeline from './NativeVehicleHistoryTimeline.vue'
 
-const requests = vi.hoisted(() => ({ catalog: vi.fn(), history: vi.fn(), rounds: vi.fn(), raw: vi.fn(), quickPingRaw: vi.fn(), mrRaw: vi.fn(), download: vi.fn() }))
+const requests = vi.hoisted(() => ({ catalog: vi.fn(), history: vi.fn(), rounds: vi.fn(), raw: vi.fn(), quickPingRaw: vi.fn(), mrRaw: vi.fn(), taskRaw: vi.fn(), download: vi.fn() }))
 
 vi.mock('../../api/v2NativeVehicleHistory', () => ({ getNativeVehicleHistory: requests.history, getVehicleOnlineMrRounds: requests.rounds }))
 vi.mock('../../api/v2RailBaseData', () => ({ getRailBaseData: requests.catalog }))
 vi.mock('../../api/v2CollectionHistory', () => ({
   getV2CollectionHistoryRawEvidence: requests.raw,
+  getV2PersistedTaskRawEvidence: requests.taskRaw,
   getV2QuickPingHistoryRawEvidence: requests.quickPingRaw,
 }))
 vi.mock('../../api/v2NativeMrHistory', async (importOriginal) => ({
@@ -147,6 +148,7 @@ function mountTimeline() {
 
 it('shows failed and interrupted Online MR rounds and opens Raw only for the exact confirmed round', async () => {
   const receipt = 'a'.repeat(64)
+  const failedReceipt = 'f'.repeat(64)
   requests.rounds.mockImplementation((query: VehicleOnlineMrRoundQuery) => {
     const firstNs = BigInt(Date.parse(query.admittedFrom)) * 1_000_000n
     const commonRound = { online_session_id: '21', session_state: 'INTERRUPTED', round_number: 1, task_state: 'FAILED',
@@ -159,6 +161,9 @@ it('shows failed and interrupted Online MR rounds and opens Raw only for the exa
     if (query.cursor) return { ...page, next_cursor: null, items: [{
       ...commonRound, round_number: 3, task_state: 'RAW_ONLY', admitted_ns: (firstNs + 3n).toString(),
       task_id: '53', session_id: '63', outcome: 'RAW_ONLY', raw_receipt_sha256: receipt,
+    }, {
+      ...commonRound, round_number: 4, admitted_ns: (firstNs + 4n).toString(),
+      task_id: '54', session_id: '64', outcome: 'FAILED', raw_receipt_sha256: failedReceipt,
     }] }
     return { ...page, next_cursor: { admitted_ns: (firstNs + 2n).toString(), task_id: '52' }, items: [{
       ...commonRound, admitted_ns: (firstNs + 1n).toString(), task_id: '51', session_id: '61',
@@ -169,6 +174,9 @@ it('shows failed and interrupted Online MR rounds and opens Raw only for the exa
     }] }
   })
   requests.mrRaw.mockResolvedValue(new TextEncoder().encode('selected round'))
+  requests.taskRaw.mockRejectedValueOnce(new Error('证据范围不匹配'))
+  requests.taskRaw.mockResolvedValue(new TextEncoder().encode('confirmed failure response'))
+  requests.download.mockResolvedValue({ status: 'saved' })
   const wrapper = mountTimeline()
   try {
     await flushPromises()
@@ -191,11 +199,30 @@ it('shows failed and interrupted Online MR rounds and opens Raw only for the exa
     const [secondQuery] = requests.rounds.mock.calls[1]!
     expect(secondQuery).toMatchObject({ assignmentId: '81', deviceId: '21', addressId: '23', role: 'PRIMARY',
       cursor: { task_id: '52', admitted_ns: '1797897600000000002' } })
-    await wrapper.get('[data-testid="native-vehicle-history-read-raw"]').trigger('click')
+    const rawButtons = wrapper.findAll('[data-testid="native-vehicle-history-read-raw"]')
+    expect(rawButtons).toHaveLength(2)
+    await rawButtons[0].trigger('click')
     await flushPromises()
     expect(requests.mrRaw).toHaveBeenCalledWith({ ...binding, deviceId: '21', addressId: '23', role: 'PRIMARY',
       operation: 'MR_MESH_LINK', taskId: '53', sessionId: '63', receiptSha256: receipt }, expect.any(AbortSignal))
     expect(wrapper.get('[role="dialog"]').text()).toContain('selected round')
+    await rawButtons[1].trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="dialog"]').text()).toContain('证据范围不匹配')
+    const saveButton = '[data-testid="native-vehicle-history-save-raw"]'
+    expect(wrapper.find(saveButton).exists()).toBe(false)
+    await rawButtons[1].trigger('click')
+    await flushPromises()
+    expect(requests.taskRaw).toHaveBeenLastCalledWith(binding, '54', '64', failedReceipt, expect.any(AbortSignal))
+    expect(wrapper.get('[role="dialog"]').text()).toContain('confirmed failure response')
+    await wrapper.get(saveButton).trigger('click')
+    await flushPromises()
+    expect(requests.download).toHaveBeenCalledExactlyOnceWith({
+      apiPath: '/api/v2/integer/tasks/history/54/raw',
+      query: { site_id: binding.siteId, requested_launch_id: binding.launchId, session_id: '64', receipt_sha256: failedReceipt },
+      suggestedName: 'netconsole-v2-mr-mesh-link-54.raw',
+      filters: [{ name: 'V2 MR Raw 原始证据', extensions: ['raw'] }],
+    })
   } finally {
     wrapper.unmount()
   }

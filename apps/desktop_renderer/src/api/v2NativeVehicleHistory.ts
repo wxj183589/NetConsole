@@ -144,7 +144,7 @@ function roundKey(row: VehicleOnlineMrRoundCursor, lower: bigint, upper: bigint)
 }
 
 function validRound(row: VehicleOnlineMrRound, query: VehicleOnlineMrRoundQuery): boolean {
-  const rawAllowed = row?.outcome === 'OBSERVED' || row?.outcome === 'RAW_ONLY'
+  const rawRequired = row?.outcome === 'OBSERVED' || row?.outcome === 'RAW_ONLY'
   const location = row?.vehicle_location
   return !!row && !!integerQuickPingIdText(row.online_session_id) && !!integerQuickPingIdText(row.session_id)
     && roundSessionStates.includes(row.session_state)
@@ -152,8 +152,9 @@ function validRound(row: VehicleOnlineMrRound, query: VehicleOnlineMrRoundQuery)
     && typeof row.task_state === 'string' && /^[A-Z_]{1,32}$/.test(row.task_state)
     && (row.outcome === null || (Object.hasOwn(confirmedRoundStates, row.outcome)
       && row.task_state === confirmedRoundStates[row.outcome]))
-    && (rawAllowed ? typeof row.raw_receipt_sha256 === 'string' && /^[a-f0-9]{64}$/.test(row.raw_receipt_sha256)
-      : row.raw_receipt_sha256 === null)
+    && (row.raw_receipt_sha256 === null ? !rawRequired
+      : (rawRequired || row.outcome === 'FAILED') && typeof row.raw_receipt_sha256 === 'string'
+        && /^[a-f0-9]{64}$/.test(row.raw_receipt_sha256))
     && !!location && ['MATCHED', 'AMBIGUOUS', 'UNASSIGNED'].includes(location.status)
     && Array.isArray(location.assignment_ids) && location.assignment_ids.every(integerQuickPingIdText)
     && matchesAssignment(location, query)
