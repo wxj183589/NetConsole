@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
 import V2DeviceSoftwareVersionHistory from './V2DeviceSoftwareVersionHistory.vue'
 import type { InventoryDetail } from '../../api/v2DeviceInventory'
@@ -16,9 +16,11 @@ const batchRunning = ref(false)
 const batchItems = ref<readonly V2DeviceDiagnosticBatchItem[]>([])
 const batchStatus = ref<'completed' | 'partial' | 'failed' | 'cancelled' | 'unconfirmed' | ''>('')
 const batchGeneration = ref(0)
+const collectionRunning = ref(false)
 const state = ref<'idle' | 'running' | 'raw_only' | 'failed' | 'cancelled' | 'unconfirmed'>('idle')
 const softwareVersion = ref<DeviceSoftwareVersionCurrent | null>(null)
 const softwareVersionError = ref(false)
+let selectionGeneration = 0
 let softwareVersionGeneration = 0
 const historyGeneration = ref(0)
 const addresses = computed(() => props.detail.addresses.items.filter(row => row.role === 'PRIMARY' || row.role === 'BACKUP'))
@@ -39,7 +41,7 @@ const batchTargets = computed(() => addresses.value
   .map(row => ({ device_id: deviceId.value, address_id: identity(row.address_id) })))
 const batchApproved = computed(() => {
   const runtime = getRuntimeConfig()
-  return supportedDevice.value && state.value !== 'running' && runtime.hostType === 'electron'
+  return supportedDevice.value && !collectionRunning.value && runtime.hostType === 'electron'
     && runtime.integerPersistentReadOnly?.siteId === props.siteId
     && runtime.integerPersistentReadOnly.launchId === props.launchId
     && identity(props.detail.site_id) === props.siteId && props.detail.launch_id === props.launchId
@@ -49,46 +51,48 @@ const batchApproved = computed(() => {
     })
 })
 
-watch(() => [props.siteId, props.launchId, deviceId.value, props.detail.device.kind], () => {
+watch(() => [props.siteId, props.launchId, props.detail.site_id, props.detail.launch_id, deviceId.value, props.detail.device.kind], () => {
   selectedAddressId.value = ''
   selectedBatchAddressIds.value = []
   batchItems.value = []
   batchStatus.value = ''
   batchGeneration.value++
+}, { flush: 'sync' })
+watch(() => addresses.value.map(row => [identity(row.address_id), row.role, row.address] as const), (current, previous) => {
+  batchGeneration.value++
+  const sameAddress = (id: string) => {
+    const selected = current.find(row => row[0] === id)
+    const before = previous.find(row => row[0] === id)
+    return selected && before && selected[1] === before[1] && selected[2] === before[2]
+  }
+  if (!sameAddress(selectedAddressId.value)) selectedAddressId.value = ''
+  selectedBatchAddressIds.value = selectedBatchAddressIds.value.filter(sameAddress)
+  batchItems.value = batchItems.value.filter(item => sameAddress(item.address_id))
+}, { flush: 'sync' })
+watch(selectedAddressId, () => {
+  selectionGeneration++
   state.value = 'idle'
   historyGeneration.value++
-  softwareVersionGeneration++
   softwareVersion.value = null
-  softwareVersionError.value = false
+  void loadSoftwareVersion()
 }, { flush: 'sync' })
-watch(() => addresses.value.map(row => [identity(row.address_id), row.role, row.address]), (current, previous) => {
+onBeforeUnmount(() => {
+  selectionGeneration++
+  softwareVersionGeneration++
   batchGeneration.value++
-  const selected = current.find(row => row[0] === selectedAddressId.value)
-  const before = previous.find(row => row[0] === selectedAddressId.value)
-  if (!selected || !before || selected[1] !== before[1] || selected[2] !== before[2]) {
-    selectedAddressId.value = ''
-    state.value = 'idle'
-    historyGeneration.value++
-    softwareVersionGeneration++
-    softwareVersion.value = null
-    softwareVersionError.value = false
-  }
-  selectedBatchAddressIds.value = selectedBatchAddressIds.value.filter(id => current.some(row => row[0] === id))
-  batchItems.value = batchItems.value.filter(item => current.some(row => row[0] === item.address_id))
-}, { flush: 'sync' })
-watch(selectedAddressId, () => { void loadSoftwareVersion() }, { flush: 'sync' })
+})
 
 async function loadSoftwareVersion(): Promise<void> {
   const selected = selectedAddressId.value
   const generation = ++softwareVersionGeneration
-  softwareVersion.value = null
   softwareVersionError.value = false
   if (!selected || !supportedDevice.value || !approvedTargetScope()) return
+  const current = () => generation === softwareVersionGeneration && approvedTargetScope()
   try {
-    const current = await getDeviceSoftwareVersionCurrent(props.siteId, props.launchId, deviceId.value, selected)
-    if (generation === softwareVersionGeneration && selectedAddressId.value === selected) softwareVersion.value = current
+    const version = await getDeviceSoftwareVersionCurrent(props.siteId, props.launchId, deviceId.value, selected)
+    if (current()) softwareVersion.value = version
   } catch {
-    if (generation === softwareVersionGeneration && selectedAddressId.value === selected) softwareVersionError.value = true
+    if (current()) softwareVersionError.value = true
   }
 }
 
@@ -115,36 +119,47 @@ function toggleBatchAddress(addressId: string, checked: boolean): void {
 }
 
 async function collect(): Promise<void> {
-  if (!approved.value || !selectedAddress.value || state.value === 'running' || batchRunning.value) return
-  const selected = selectedAddressId.value
+  if (!approved.value || collectionRunning.value || batchRunning.value) return
+  const generation = selectionGeneration
+  const current = () => generation === selectionGeneration && approvedTargetScope()
+  collectionRunning.value = true
   state.value = 'running'
   try {
-    const result = await requestV2NativeCollection({ operation: 'device-diagnostic', deviceId: deviceId.value, addressId: selected })
-    if (selectedAddressId.value !== selected || identity(props.detail.device.device_id) !== deviceId.value) return
+    const result = await requestV2NativeCollection({ operation: 'device-diagnostic', deviceId: deviceId.value, addressId: selectedAddressId.value })
+    if (!current()) return
     state.value = result.status === 'raw_only' ? 'raw_only' : result.status === 'observed' ? 'idle'
       : result.status === 'failed' ? 'failed' : result.status === 'cancelled' ? 'cancelled' : 'unconfirmed'
-    await loadSoftwareVersion()
     historyGeneration.value++
+    if (result.status === 'observed') void loadSoftwareVersion()
   } catch {
-    if (selectedAddressId.value === selected) state.value = 'unconfirmed'
+    if (current()) state.value = 'unconfirmed'
+  } finally {
+    collectionRunning.value = false
   }
 }
 
 async function collectBatch(): Promise<void> {
-  if (!batchApproved.value || batchRunning.value || state.value === 'running') return
+  if (!batchApproved.value || batchRunning.value) return
   const targets = [...batchTargets.value]
   const generation = batchGeneration.value
+  const current = () => generation === batchGeneration.value && approvedTargetScope()
   batchRunning.value = true
   batchItems.value = []
   batchStatus.value = ''
   try {
     const result = await requestV2DeviceDiagnosticBatch(targets)
-    if (generation !== batchGeneration.value) return
+    if (!current()) return
     batchItems.value = result.items
     batchStatus.value = result.status
     historyGeneration.value++
+    const selected = selectedAddressId.value
+    const device = deviceId.value
+    if (targets.some(target => target.device_id === device && target.address_id === selected)
+        && result.items.some(item => item.device_id === device && item.address_id === selected && item.status === 'observed')) {
+      void loadSoftwareVersion()
+    }
   } catch {
-    if (generation === batchGeneration.value) batchStatus.value = 'unconfirmed'
+    if (current()) batchStatus.value = 'unconfirmed'
   } finally {
     batchRunning.value = false
   }
@@ -157,15 +172,16 @@ async function collectBatch(): Promise<void> {
     <div v-if="addresses.length" class="device-diagnostic-addresses" role="group" aria-label="选择诊断管理地址">
       <button v-for="address in addresses" :key="identity(address.address_id)" type="button"
         :aria-pressed="selectedAddressId === identity(address.address_id)"
-        @click="selectedAddressId = identity(address.address_id); state = 'idle'; historyGeneration++">
+        @click="selectedAddressId = identity(address.address_id)">
         {{ address.role === 'PRIMARY' ? '主' : '备' }} · {{ address.address }}
       </button>
     </div>
     <p v-if="selectedAddress" class="device-software-version" aria-live="polite">
       软件版本 · {{ softwareVersion?.status === 'observed' ? softwareVersion.software_version : softwareVersionError ? '读取失败' : '尚无已核验版本' }}
       <span v-if="softwareVersion?.status === 'observed'"> · {{ formatObservedAt(softwareVersion.observed_at_ns) }}</span>
+      <span v-if="softwareVersion?.status === 'observed' && softwareVersionError"> · 刷新失败</span>
     </p>
-    <fieldset v-if="addresses.length" class="device-diagnostic-batch" :disabled="batchRunning || state === 'running'">
+    <fieldset v-if="addresses.length" class="device-diagnostic-batch" :disabled="batchRunning || collectionRunning">
       <legend>批量诊断目标</legend>
       <label v-for="address in addresses" :key="identity(address.address_id)">
         <input type="checkbox" :checked="selectedBatchAddressIds.includes(identity(address.address_id))"
@@ -180,7 +196,7 @@ async function collectBatch(): Promise<void> {
       {{ batchItems.filter(item => item.status === 'observed' || item.status === 'raw_only').length }} / {{ batchItems.length }} 个目标已返回可核验结果。
     </p>
     <el-button v-if="approved" data-testid="device-diagnostic-collect" :loading="state === 'running'"
-      :disabled="state === 'running' || batchRunning" @click="collect">采集诊断信息</el-button>
+      :disabled="collectionRunning || batchRunning" @click="collect">采集诊断信息</el-button>
     <p v-if="state === 'raw_only'" role="status">诊断输出已写入 V2 Raw，可在下方核验并保存。</p>
     <p v-else-if="state === 'failed'" role="alert">诊断采集失败，未发布 Current 或 Facts。</p>
     <p v-else-if="state === 'cancelled'" role="status">诊断采集已取消，未发布 Current 或 Facts。</p>
