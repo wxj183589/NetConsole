@@ -56,6 +56,25 @@ it('accepts MR Channel Busy as an exact native vehicle History kind', async () =
   expect(String(request.mock.calls[0]?.[0])).toContain('kind=MR_CHANNEL_BUSY')
 })
 
+it.each([
+  { task_id: 52 }, { session_id: 62 }, { source_id: 32 }, { generation_id: 42 }, { origin: 'MACHINE_RETURN' },
+])('rejects MR vehicle rows without matching original capture proof %j', async override => {
+  const kind = 'MR_MESH_LINK' as const
+  const receipt = 'a'.repeat(64)
+  request.mockResolvedValue({ site_id: 41, launch_id: context.launchId, vehicle_id: 71, assignment_id: 81,
+    kind, received_from: context.receivedFrom, received_before: context.receivedBefore, has_more: false, next_cursor: null,
+    items: [{ received_at: context.receivedFrom, received_utc: context.receivedFrom, source_id: 31, generation_id: 41,
+      device_id: 21, address_id: 23, role: 'PRIMARY',
+      vehicle_location: { status: 'MATCHED', vehicle_id: 71, fleet_code: 'T-071', assignment_ids: [81] },
+      fact: { kind, outcome: 'OBSERVED', receipt_sha256: receipt, origin: 'NATIVE_CAPTURE',
+        observation_semantics: 'OBSERVATION_ONLY', task_id: 51, session_id: 61, source_id: 31, generation_id: 41,
+        observations: [], ...override },
+      raw_ref: { kind, task_id: 51, collection_id: 61, receipt_sha256: receipt, raw_locator: 'mr_mesh_link/session-61/1.raw' },
+    }],
+  })
+  await expect(getNativeVehicleHistory({ ...context, kind })).rejects.toThrow('Native vehicle History response identity')
+})
+
 it('rejects a response for another assignment or a contradictory ambiguity', async () => {
   request.mockResolvedValue({ site_id: '41', launch_id: context.launchId, vehicle_id: '71', assignment_id: '82',
     kind: 'QUICK_PING', received_from: context.receivedFrom, received_before: context.receivedBefore,

@@ -2,6 +2,8 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { getNativeVehicleHistory, type NativeVehicleHistoryCursor, type NativeVehicleHistoryKind } from '../../api/v2NativeVehicleHistory'
 import { getV2CollectionHistoryRawEvidence, getV2QuickPingHistoryRawEvidence } from '../../api/v2CollectionHistory'
+import { getNativeMrArchiveRawEvidence } from '../../api/v2NativeMrHistory'
+import { decodeV2HistoryRawText } from '../../api/v2HistoryRawText'
 import { getRailBaseData, type RailBaseData } from '../../api/v2RailBaseData'
 import HistoryV2TimeNavigator from '../../components/charts/HistoryV2TimeNavigator.vue'
 import type { HistoryV2Viewport } from '../../types/historyV2'
@@ -143,13 +145,27 @@ async function readRaw(event: NativeVehicleHistoryTimelineEvent): Promise<void> 
   rawText.value = ''
   rawError.value = ''
   const reference = event.raw_reference
+  const operation = reference.kind
   const scope = { siteId: props.siteId, launchId: props.launchId }
   try {
-    const payload = reference.kind === 'QUICK_PING'
-      ? await getV2QuickPingHistoryRawEvidence(scope, reference, controller.signal)
-      : await getV2CollectionHistoryRawEvidence(scope, reference.task_id, reference.receipt_sha256, controller.signal)
+    const isMr = operation !== 'QUICK_PING' && operation !== 'HEARTBEAT'
+    let payload: Uint8Array
+    if (isMr) {
+      const { device_id, address_id, role } = event.details ?? {}
+      if (typeof device_id !== 'string' || typeof address_id !== 'string' || (role !== 'PRIMARY' && role !== 'BACKUP')) {
+        throw new Error('车辆 MR Raw 证据缺少设备、地址或历史角色。')
+      }
+      payload = await getNativeMrArchiveRawEvidence({
+        ...scope, deviceId: device_id, addressId: address_id, role, operation,
+        taskId: reference.task_id, sessionId: reference.collection_id, receiptSha256: reference.receipt_sha256,
+      }, controller.signal)
+    } else if (operation === 'QUICK_PING') {
+      payload = await getV2QuickPingHistoryRawEvidence(scope, reference, controller.signal)
+    } else {
+      payload = await getV2CollectionHistoryRawEvidence(scope, reference.task_id, reference.receipt_sha256, controller.signal)
+    }
     if (controller.signal.aborted) return
-    rawText.value = new TextDecoder('utf-8', { fatal: true }).decode(payload)
+    rawText.value = isMr ? decodeV2HistoryRawText(payload) : new TextDecoder('utf-8', { fatal: true }).decode(payload)
   } catch (cause) {
     if (!controller.signal.aborted) rawError.value = cause instanceof Error ? cause.message : String(cause)
   } finally {
