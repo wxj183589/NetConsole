@@ -10,6 +10,7 @@ import re
 from collections.abc import Iterable
 
 from netconsole.core.ap_identity.normalizers import normalize_mac_key
+from netconsole.core.fit_ap_serial_identity import fit_ap_serial_identity_key
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.parsers.h3c.ac.state_mapper import classify_fit_ap_state
 
@@ -104,6 +105,12 @@ def project_fit_ap_snapshot_events(snapshots: Iterable[dict]) -> dict:
                         or (old_mac is not None and new_mac is not None and old_mac != new_mac)):
                     unresolved.append({"task_id": encode_id(current["task_id"]),
                                        "apid": encode_id(apid), "reason": "AP_MAC_CONFLICT"})
+                    continue
+                old_serial = fit_ap_serial_identity_key(old_item.get("serial_number"))
+                new_serial = fit_ap_serial_identity_key(item.get("serial_number"))
+                if old_serial and new_serial and old_serial != new_serial:
+                    unresolved.append({"task_id": encode_id(current["task_id"]),
+                                       "apid": encode_id(apid), "reason": "AP_SERIAL_CONFLICT"})
                     continue
                 before, after = _state(old_item), _state(item)
                 if before == "unknown" or after == "unknown" or before == after:
