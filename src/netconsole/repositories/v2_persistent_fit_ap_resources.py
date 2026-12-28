@@ -323,6 +323,7 @@ def fit_ap_resource_fact_exists(site: _ReadOnlySite, *, task_id: int) -> bool:
 def read_fit_ap_resource_snapshot_event_page(
     site: _ReadOnlySite, *, ac_id: int, address_id: int,
     from_ns: int, before_ns: int, after: tuple[int, int] | None = None, limit: int = 100,
+    include_predecessor: bool = True,
 ) -> tuple[dict | None, list[dict], bool]:
     """Read complete AC resource Facts and their exact committed Raw receipts.
 
@@ -368,7 +369,7 @@ def read_fit_ap_resource_snapshot_event_page(
             has_more = len(raw_rows) > limit
             selected = raw_rows[:limit]
             predecessor = None
-            if selected:
+            if selected and include_predecessor:
                 first = selected[0]
                 prior = db.execute(
                     """SELECT f.task_id,f.session_id,f.site_id,f.ac_id,f.address_id,f.source_id,f.generation_id,

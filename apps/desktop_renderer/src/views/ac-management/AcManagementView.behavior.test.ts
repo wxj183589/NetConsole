@@ -28,6 +28,7 @@ const mocks = vi.hoisted(() => ({
   getNativeAcWebTarget: vi.fn(),
   getNativeAcResourceCurrent: vi.fn(),
   getNativeFitApResourceDetail: vi.fn(),
+  getNativeConnectionHistory: vi.fn(),
   getNativeUnauthenticated:vi.fn(),
   getNativeSwitchAssociation: vi.fn(),
   getNativeLldpPage: vi.fn(),
@@ -72,6 +73,10 @@ vi.mock('../../api/v2FitApOptical', () => ({
 vi.mock('../../api/v2FitApResources', () => ({
   getFitApAcWebTarget: mocks.getNativeAcWebTarget, getFitApResourceCurrent: mocks.getNativeAcResourceCurrent,
   getFitApResourceDetail: mocks.getNativeFitApResourceDetail, getFitApUnauthenticatedCurrent: mocks.getNativeUnauthenticated,
+}))
+vi.mock('../../api/v2AcFitApConnectionHistory', async importOriginal => ({
+  ...await importOriginal<typeof import('../../api/v2AcFitApConnectionHistory')>(),
+  getAcFitApConnectionHistoryPage: mocks.getNativeConnectionHistory,
 }))
 vi.mock('../../api/v2TracksideAp', () => ({ getTracksideApBusinessPage: mocks.getNativeSwitchAssociation }))
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: mocks.getNativeLldpPage }))
@@ -1743,7 +1748,7 @@ it.each(['unchanged', 'address', 'return', 'new observation'] as const)('keeps A
   }
 })
 
-it.each(['retry', 'AC switch', 'address switch', 'batch address reads'] as const)('keeps FIT-AP resource details usable during %s', async scenario => {
+it.each(['retry', 'AC switch', 'address switch', 'batch address reads', 'connection history'] as const)('keeps FIT-AP resource details usable during %s', async scenario => {
   const scope = { siteId: '12', launchId: 'a'.repeat(32) }
   const wire = { site_id: scope.siteId, launch_id: scope.launchId }
   const empty = { items: [], next_cursor: null, has_more: false }
@@ -1795,6 +1800,39 @@ it.each(['retry', 'AC switch', 'address switch', 'batch address reads'] as const
   }
   try {
     await flushPromises()
+    if (scenario === 'connection history') {
+      mocks.getNativeAcResourceCurrent.mockImplementation(async ({ acId, addressId }) => ({
+        ...currentFor(acId, addressId), total_count: 1, filtered_total_count: 1,
+        items: [{ ap_name: apA.name, ap_mac: '0011-2233-4455' }],
+      }))
+      mocks.getNativeConnectionHistory.mockReset().mockResolvedValueOnce({ next_cursor: null, observations: [
+        { task_id: '51', session_id: '61', observed_at_ns: '1000', record: {
+          ap_name: apA.name, apid: '7', state: 'Run', ip: '192.0.2.31', device_time: '12-28 15:00:01',
+        } },
+        { task_id: '52', session_id: '62', observed_at_ns: '2000', record: {
+          ap_name: apA.name, apid: '7', state: 'Run', ip: '192.0.2.31', device_time: '12-28 15:00:02',
+        } },
+        { task_id: '53', session_id: '63', observed_at_ns: '3000', record: null, reason: 'AP_IDENTITY_UNPROVEN' },
+      ] }).mockResolvedValueOnce({ next_cursor: null, observations: [] })
+      await click(acA.name)
+      await click('连接记录历史')
+      const history = wrapper.get('[data-testid="ac-fit-ap-connection-history"]')
+      expect(history.text()).toContain('12-28 15:00:01')
+      expect(history.text()).toContain('12-28 15:00:02')
+      expect(history.text()).toContain('无法核实当次 AP 身份')
+      expect(mocks.getNativeConnectionHistory.mock.calls[0]?.[0]).toEqual({
+        ...scope, acId: '21', addressId: '121', role: 'PRIMARY', address: acA.primary_address, apMac: '001122334455',
+      })
+      await wrapper.get('select[data-native-select="选择 AC 资源管理地址"]').setValue('125')
+      await flushPromises()
+      expect(mocks.getNativeConnectionHistory.mock.calls[0]?.[1].signal.aborted).toBe(true)
+      expect(wrapper.find('[data-testid="ac-fit-ap-connection-history"]').exists()).toBe(false)
+      await click('连接记录历史')
+      expect(mocks.getNativeConnectionHistory.mock.calls[1]?.[0]).toEqual({
+        ...scope, acId: '21', addressId: '125', role: 'BACKUP', address: acA.backup_address, apMac: '001122334455',
+      })
+      return
+    }
     await click(acA.name)
     await click('详情')
     expect(panel().text()).toContain('正在读取本次 AC 资源详情')

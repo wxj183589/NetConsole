@@ -33,6 +33,8 @@ import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
 import { getFitApAcWebTarget, getFitApResourceCurrent, getFitApResourceDetail, getFitApUnauthenticatedCurrent } from '../../api/v2FitApResources'
 import type { FitApAcWebSelection, FitApResourceCurrent, FitApResourceDetail, FitApResourceGroupFilter, FitApUnauthenticatedPage } from '../../api/v2FitApResources'
 import AcFitApHistoryEvents from './AcFitApHistoryEvents.vue'
+import AcFitApConnectionHistory from './AcFitApConnectionHistory.vue'
+import { connectionHistoryMac, type AcFitApConnectionHistoryTarget } from '../../api/v2AcFitApConnectionHistory'
 import { getAcResourceBatch, stopAcResourceBatch } from '../../api/v2AcResourceBatch'
 import type { AcResourceBatchStatus } from '../../api/v2AcResourceBatch'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
@@ -208,6 +210,23 @@ const nativeController = ref<InventoryDevice>()
 const nativeControllerDetail = ref<InventoryDetail>()
 const nativeAcResourceAddressId = ref('')
 const nativeAcResourceAddress = computed(() => nativeControllerDetail.value?.addresses.items.find(address => String(address.address_id) === nativeAcResourceAddressId.value))
+const nativeConnectionHistory = ref<{ target: AcFitApConnectionHistoryTarget; acName: string; apName: string }>()
+watch(() => [nativeKey.value, nativeController.value?.device_id, nativeAcResourceAddress.value?.address_id,
+  nativeAcResourceAddress.value?.address, nativeAcResourceAddress.value?.role], () => {
+  nativeConnectionHistory.value = undefined
+})
+
+function openNativeConnectionHistory(apName: string, apMac: string) {
+  const scope = nativeScope.value
+  const ac = nativeController.value
+  const endpoint = nativeAcResourceAddress.value
+  const mac = connectionHistoryMac(apMac)
+  if (!scope || !ac || !endpoint || !mac || (endpoint.role !== 'PRIMARY' && endpoint.role !== 'BACKUP')) return
+  nativeConnectionHistory.value = {
+    target: { ...scope, acId: String(ac.device_id), addressId: String(endpoint.address_id),
+      role: endpoint.role, address: endpoint.address, apMac: mac }, acName: ac.name, apName,
+  }
+}
 const nativeApConnectionEvidenceTarget = ref<MrHistoryTarget>()
 function openNativeApConnectionEvidence(): void {
   const scope = nativeScope.value
@@ -2336,7 +2355,12 @@ function formatBytes(value: number): string {
             <thead><tr><th>FIT-AP</th><th>MAC</th><th>报告 IP</th><th>型号</th><th>序列号</th><th>报告分组</th><th>报告状态</th><th>报告在线时长</th><th>Radio 1</th><th>Radio 2</th><th>Radio 3</th></tr></thead>
             <tbody>
               <tr v-for="item in nativeAcResourceRows" :key="item.row">
-                <td>{{ item.name }}</td><td>{{ item.mac }}</td><td>{{ item.address }}</td><td>{{ item.model }}</td><td>{{ item.serial }}</td><td>{{ item.group }}</td>
+                <td>
+                  {{ item.name }}
+                  <el-button v-if="connectionHistoryMac(item.mac) && nativeAcResourceAddress" link type="primary"
+                    data-testid="native-ac-fit-ap-connection-history-open" :aria-label="item.name + ' 连接记录历史'"
+                    @click="openNativeConnectionHistory(item.name, item.mac)">连接记录历史</el-button>
+                </td><td>{{ item.mac }}</td><td>{{ item.address }}</td><td>{{ item.model }}</td><td>{{ item.serial }}</td><td>{{ item.group }}</td>
                 <td>{{ item.state }}<template v-if="item.stateDisplay!=='—'&&item.stateDisplay!==item.state"> · {{ item.stateDisplay }}</template></td><td>{{ item.onlineTime }}</td>
                 <td>{{ item.radio1 }}</td><td>{{ item.radio2 }}</td><td>{{ item.radio3 }}</td>
               </tr>
@@ -2344,6 +2368,8 @@ function formatBytes(value: number): string {
           </table>
         </div>
       </div>
+      <AcFitApConnectionHistory v-if="nativeConnectionHistory" v-bind="nativeConnectionHistory"
+        @close="nativeConnectionHistory = undefined" />
       <div v-if="nativeFitApSummary" class="summary-grid summary-grid--compact">
         <article><span>筛选关联记录总数</span><strong>{{ nativeFitApSummary.total }}</strong></article>
         <article><span>已登记（非退役）</span><strong>{{ nativeFitApSummary.total - nativeFitApSummary.retired }}</strong></article>
