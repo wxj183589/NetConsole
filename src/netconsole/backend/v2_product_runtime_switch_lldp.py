@@ -6,7 +6,8 @@ from dataclasses import dataclass, replace
 from sqlite3 import DatabaseError
 
 from netconsole.application.rail_transit.v2_persistent_switch_lldp import (
-    ApprovedSwitchLldpSlot, _read_verified_switch_lldp_pair, _switch_lldp_receipt, _verified_switch_lldp_raw, _RAW_LIMIT, _RECEIPT_LIMIT,
+    ApprovedSwitchLldpSlot, _pin_switch_lldp_folder, _read_verified_switch_lldp_pair,
+    _switch_lldp_receipt, _verified_switch_lldp_raw, _RAW_LIMIT, _RECEIPT_LIMIT,
 )
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.application.rail_transit.v2_integer_trackside_switch import IntegerTracksideSwitchRequest, _read_current_switch_address
@@ -97,21 +98,22 @@ class RuntimeSwitchLldpOwner(RuntimeFiniteSshDrainOwner, ProductSwitchLldpOwner)
         if grant != self._runtime_binding or evidence is not None:
             raise PermissionError("runtime LLDP durable dispatch changed")
 
-    def _record_close_failure(self, grant, admission, witness, proof):
+    def _record_close_failure(self, grant, admission, witness, proof, *, observed_at_ns):
         try:
-            super()._record_close_failure(grant, admission, witness, proof)
+            super()._record_close_failure(grant, admission, witness, proof, observed_at_ns=observed_at_ns)
         except (OSError, RuntimeError, ValueError, DatabaseError):
             probe = self._exit_probe
-            if probe is not None and proof is not None:
+            if probe is not None:
                 # The shared drain calls this under its existing owner locks and
-                # only while the original scheduler reservation is parked.
+                # only while the original scheduler reservation is parked. An
+                # interrupted setup close has no capture witness or Raw proof.
                 def confirm_exit_and_index():
-                    return probe() and self._recover_close_index(grant, witness, proof)
+                    return probe() and self._recover_close_index(grant, admission, witness, proof, observed_at_ns)
 
                 self._exit_probe = confirm_exit_and_index
             raise
 
-    def _recover_close_index(self, original_grant, witness, proof):
+    def _recover_close_index(self, original_grant, original_admission, witness, proof, observed_at_ns):
         runtime = self._runtime_admission
         with (
             self._hold_grant(self._selection, self._receipt, self._grant.launch) as grant,
@@ -120,22 +122,36 @@ class RuntimeSwitchLldpOwner(RuntimeFiniteSshDrainOwner, ProductSwitchLldpOwner)
             site.transaction_guard(),
         ):
             item, slot = grant.admission, grant.slot
-            if grant != original_grant or (proof.admission, proof.index_ids) != (item, self._expected_index_ids()):
+            if grant != original_grant or item != original_admission:
                 return False
-            if witness != replace(
-                witness, reservation=slot.reservation, request=slot.request,
-                approved_address=slot.approved_address, session_id=slot.session_id,
-                static_file_id=slot.static_file_id, dynamic_file_id=slot.dynamic_file_id,
-                vendor=slot.vendor, raw_directory_id=slot.raw_directory_id,
-                raw_file_id=slot.raw_file_id, receipt_file_id=slot.receipt_file_id,
-            ):
+            if witness is None and proof is None:
+                folder = _pin_switch_lldp_folder(root, site, slot, held)
+                raw_handle, raw_id = _pin_raw_object(root, folder / "1.raw", held)
+                receipt_handle, receipt_id = _pin_raw_object(root, folder / "1.receipt", held)
+                if (raw_id, receipt_id) != (slot.raw_file_id, slot.receipt_file_id) or (
+                    root.api.snapshot_length(raw_handle, 1) != 0 or root.api.snapshot_length(receipt_handle, 1) != 0
+                ):
+                    return False
+                raw_binding = (None, None, None, None)
+            elif witness is None or proof is None:
                 return False
-            _, stamp = _read_verified_switch_lldp_pair(root, site, held, witness)
+            else:
+                if (proof.admission, proof.index_ids) != (item, self._expected_index_ids()) or witness != replace(
+                    witness, reservation=slot.reservation, request=slot.request,
+                    approved_address=slot.approved_address, session_id=slot.session_id,
+                    static_file_id=slot.static_file_id, dynamic_file_id=slot.dynamic_file_id,
+                    vendor=slot.vendor, raw_directory_id=slot.raw_directory_id,
+                    raw_file_id=slot.raw_file_id, receipt_file_id=slot.receipt_file_id,
+                ):
+                    return False
+                _, stamp = _read_verified_switch_lldp_pair(root, site, held, witness)
+                if stamp != observed_at_ns:
+                    return False
+                raw_binding = (proof.receipt_sha256, proof.raw_file_id, proof.receipt_file_id, proof.raw_locator)
             expected = CollectionHistoryItem(
                 item.task_id, item.session_id, item.site_id, item.operation, item.source_id,
-                item.generation_id, item.device_id, item.address_id, item.role, stamp,
-                "DRAIN_UNCONFIRMED", None, proof.receipt_sha256,
-                proof.raw_file_id, proof.receipt_file_id, proof.raw_locator,
+                item.generation_id, item.device_id, item.address_id, item.role, observed_at_ns,
+                "DRAIN_UNCONFIRMED", None, *raw_binding,
             )
             history = read_collection_history_task(site, item.task_id)
             if history is None:
@@ -146,9 +162,9 @@ class RuntimeSwitchLldpOwner(RuntimeFiniteSshDrainOwner, ProductSwitchLldpOwner)
                     return False
                 finish_collection_task(
                     site, item, outcome=expected.outcome, error_code="HOST_CLOSE_UNCONFIRMED",
-                    raw_receipt_sha256=proof.receipt_sha256, raw_file_id=proof.raw_file_id,
-                    receipt_file_id=proof.receipt_file_id, raw_locator=proof.raw_locator,
-                    observed_at_ns=stamp,
+                    raw_receipt_sha256=expected.raw_receipt_sha256, raw_file_id=expected.raw_file_id,
+                    receipt_file_id=expected.receipt_file_id, raw_locator=expected.raw_locator,
+                    observed_at_ns=expected.observed_at_ns,
                 )
                 history = read_collection_history_task(site, item.task_id)
             if history not in (expected, replace(expected, outcome="FAILED")):

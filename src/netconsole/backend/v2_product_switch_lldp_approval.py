@@ -267,7 +267,7 @@ class ProductSwitchLldpOwner:
             self._grant.slot, session=session, budget=self._budget, sample=self._sample, stop=self._stop,
         )
 
-    def _record_close_failure(self, grant, admission, witness, proof):
+    def _record_close_failure(self, grant, admission, witness, proof, *, observed_at_ns):
         raw_evidence = {} if proof is None else {
             "raw_receipt_sha256": proof.receipt_sha256,
             "raw_file_id": proof.raw_file_id,
@@ -279,7 +279,7 @@ class ProductSwitchLldpOwner:
         ) as task_site:
             finish_collection_task(
                 task_site, admission, outcome="DRAIN_UNCONFIRMED", error_code="HOST_CLOSE_UNCONFIRMED",
-                observed_at_ns=witness.observed_at_ns if witness is not None else time_ns(),
+                observed_at_ns=observed_at_ns,
                 **raw_evidence,
             )
 
@@ -424,7 +424,10 @@ class ProductSwitchLldpOwner:
                         grant.slot.raw_directory_id, grant.slot.raw_file_id, grant.slot.receipt_file_id,
                         f"switch_lldp/session-{admission.session_id}/1.raw",
                     )
-                    self._record_close_failure(grant, admission, witness, self._readback)
+                    self._record_close_failure(
+                        grant, admission, witness, self._readback,
+                        observed_at_ns=witness.observed_at_ns if witness is not None else time_ns(),
+                    )
                     raise
                 except BaseException as exc:
                     # If the Raw-only terminal write itself failed, do not

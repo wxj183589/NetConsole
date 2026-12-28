@@ -925,7 +925,10 @@ def test_native_lldp_cold_current_preserves_last_confirmed_projection(ordinary,m
 
 
 @pytest.mark.parametrize("index_committed", [False, True])
-def test_native_lldp_retries_close_failure_index_with_original_exit_probe(ordinary, monkeypatch, index_committed):
+@pytest.mark.parametrize("setup_failure", [False, True], ids=["sealed-raw", "setup-without-raw"])
+def test_native_lldp_retries_close_failure_index_with_original_exit_probe(
+    ordinary, monkeypatch, index_committed, setup_failure,
+):
     from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
     from netconsole.backend import v2_product_runtime_ssh_drain as drain
     from netconsole.repositories import v2_persistent_collection_tasks as tasks
@@ -957,12 +960,14 @@ def test_native_lldp_retries_close_failure_index_with_original_exit_probe(ordina
     def session(slot, *, credential_provider, **kwargs):
         assert credential_provider(slot).slot == slot
         connections.append(slot.session_id)
-        yield Host()
 
         def confirm_exit():
             probes.append(slot.session_id)
             return exit_confirmed
 
+        if setup_failure:
+            raise HostFitApSshCloseUnconfirmed("injected native setup close failure", confirm_exit)
+        yield Host()
         raise HostFitApSshCloseUnconfirmed("injected native close failure", confirm_exit)
 
     @contextmanager
@@ -977,11 +982,13 @@ def test_native_lldp_retries_close_failure_index_with_original_exit_probe(ordina
     finish = fixed.finish_collection_task
     fail_index = True
     close_index_attempts = []
+    close_times = []
 
     def interrupt_index(db, active_site, task, **terminal):
         commit(db, active_site, task, **terminal)
         if terminal["outcome"] == "DRAIN_UNCONFIRMED":
             close_index_attempts.append(task.task_id)
+            close_times.append(terminal["completed"])
             if fail_index and not index_committed:
                 raise sqlite3.OperationalError("injected interruption before commit of close evidence")
 
@@ -1013,6 +1020,14 @@ def test_native_lldp_retries_close_failure_index_with_original_exit_probe(ordina
         item = original._drain_admission()
         scheduler, lease = original._parked_scheduler
         assert scheduler.owns_parked_device(lease, original)
+        release_device = scheduler.release_parked_device
+        released = []
+
+        def release_exact(key, parked_owner):
+            released.append((key, parked_owner))
+            return release_device(key, parked_owner)
+
+        monkeypatch.setattr(scheduler, "release_parked_device", release_exact)
         expected_pending = "DRAIN_UNCONFIRMED" if index_committed else "RUNNING"
 
         def state():
@@ -1032,7 +1047,10 @@ def test_native_lldp_retries_close_failure_index_with_original_exit_probe(ordina
         exit_confirmed = True
         raw_dir = site.directory / "raw" / "switch_lldp" / f"session-{item.session_id}"
         raw_path = raw_dir / "1.raw"
-        original_pair = raw_path.read_bytes(), (raw_dir / "1.receipt").read_bytes()
+        receipt_path = raw_dir / "1.receipt"
+        original_pair = raw_path.read_bytes(), receipt_path.read_bytes()
+        if setup_failure:
+            assert original_pair == (b"", b"")
         raw_path.write_bytes(original_pair[0] + b" altered fixture")
         try:
             blocked = client.post(recover, params=params, headers=headers)
@@ -1041,10 +1059,12 @@ def test_native_lldp_retries_close_failure_index_with_original_exit_probe(ordina
             assert scheduler.owns_parked_device(lease, original)
         finally:
             raw_path.write_bytes(original_pair[0])
-        receipt_path = raw_dir / "1.receipt"
-        wrong_receipt = json.loads(original_pair[1])
-        wrong_receipt["request"]["address_id"] = backup
-        receipt_path.write_text(json.dumps(wrong_receipt, sort_keys=True, separators=(",", ":")), encoding="ascii")
+        if setup_failure:
+            receipt_path.write_bytes(b"occupied receipt fixture")
+        else:
+            wrong_receipt = json.loads(original_pair[1])
+            wrong_receipt["request"]["address_id"] = backup
+            receipt_path.write_text(json.dumps(wrong_receipt, sort_keys=True, separators=(",", ":")), encoding="ascii")
         try:
             blocked = client.post(recover, params=params, headers=headers)
             assert blocked.json()["status"] == "unconfirmed", blocked.text
@@ -1067,13 +1087,31 @@ def test_native_lldp_retries_close_failure_index_with_original_exit_probe(ordina
             drained = client.post(recover, params=params, headers=headers)
             assert drained.json()["status"] == "drained", drained.text
         assert not scheduler.owns_parked_device(lease, original) and runtime.collector_guard_drained
-        assert connections == [item.session_id] and commands == [raw._LLDP_COMMAND]
+        assert released == [(lease, original)]
+        assert connections == [item.session_id] and commands == ([] if setup_failure else [raw._LLDP_COMMAND])
         assert probes == [item.session_id] * 2
         assert close_index_attempts == [item.task_id] * (1 if index_committed else 2)
-        proof = owner.read_collection_evidence(item.task_id)
-        assert (proof.task.state, proof.task.session_id, proof.item.device_id, proof.item.address_id, proof.item.fact_count) == (
-            "FAILED", item.session_id, device, address, None,
-        )
-        with runtime.hold_site() as (active_site, _, __):
-            assert tasks.read_collection_raw_evidence(active_site, item.task_id)[1:] == original_pair
+        assert close_times == [close_times[0]] * len(close_index_attempts)
+        if setup_failure:
+            with runtime.hold_site() as (active_site, _, __):
+                history = tasks.read_collection_history_task(active_site, item.task_id)
+                assert history == tasks.CollectionHistoryItem(
+                    item.task_id, item.session_id, item.site_id, item.operation, item.source_id,
+                    item.generation_id, device, address, item.role, close_times[0], "FAILED", None,
+                    None, None, None, None,
+                )
+                tasks.validate_collection_history_tasks_binding(active_site, (history,))
+                with closing(active_site._open("tasks")) as db:
+                    error, = db.execute("SELECT error_code FROM collection_admissions WHERE task_id = ?",
+                        (item.task_id,)).fetchone()
+                assert error.startswith(tasks._HOST_CLOSE_CONFIRMED_PREFIX)
+                assert int(error.removeprefix(tasks._HOST_CLOSE_CONFIRMED_PREFIX)) >= close_times[0]
+            assert (raw_path.read_bytes(), receipt_path.read_bytes()) == original_pair
+        else:
+            proof = owner.read_collection_evidence(item.task_id)
+            assert (proof.task.state, proof.task.session_id, proof.item.device_id, proof.item.address_id, proof.item.fact_count) == (
+                "FAILED", item.session_id, device, address, None,
+            )
+            with runtime.hold_site() as (active_site, _, __):
+                assert tasks.read_collection_raw_evidence(active_site, item.task_id)[1:] == original_pair
         assert client.get(path, params=params, headers=headers).json()["status"] == "absent"
