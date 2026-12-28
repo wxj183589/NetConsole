@@ -4,6 +4,7 @@ import re
 from contextlib import ExitStack
 from dataclasses import dataclass
 from hashlib import sha256
+from ipaddress import ip_address
 from secrets import token_hex
 from time import time_ns
 
@@ -28,7 +29,9 @@ _KIND = "netconsole-v2-resident-unattended-plan"
 _PREFIX = "unattended-resident-plan"
 _LIMIT = 32 * 1024
 _ACTIONS = {"START_PENDING", "ACTIVE", "RECOVERY_CLAIM", "STOP_REQUESTED", "REVOKED"}
+_HEX32 = re.compile(r"[0-9a-f]{32}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
+_MR_CYCLE = "mr_cycle"
 _FIELDS = {
     "kind", "schema", "site_id", "root_volume_id", "root_file_id", "static_file_id",
     "site_schema", "source_schema", "source_id", "generation_id", "plan", "plan_digest",
@@ -47,20 +50,23 @@ class ResidentPlanIntent:
     generation_id: int
     launch_id: str
     record_sha256: str
+    mr_cycle: dict | None = None
 
     def can_recover_in(self, launch_id: str) -> bool:
-        return self.launch_id != launch_id and _recoverable_prior(self.action, self.plan)
+        return (self.launch_id != launch_id and (not self.plan.get("mr_mesh_link") or self.mr_cycle is not None)
+                and _recoverable_prior(self.action, self.plan, self.mr_cycle))
 
 
-def _recoverable_prior(action: str, plan: dict) -> bool:
-    # The activation gate runs before any Quick Ping, Heartbeat or AC Task, probe,
-    # or Raw write. Syslog and MR/MESH can start native owners before ACTIVE.
-    return action == "ACTIVE" or action == "RECOVERY_CLAIM" and _is_periodic_probe_plan(plan)
+def _recoverable_prior(action: str, plan: dict, mr_cycle=None) -> bool:
+    # Bound MR members wait for ACTIVE before collecting. Syslog can start earlier.
+    return action == "ACTIVE" or action == "RECOVERY_CLAIM" and (
+        _is_periodic_probe_plan(plan) or (mr_cycle is not None and not plan["syslog_enabled"])
+    )
 
 
 def _is_periodic_probe_plan(plan: dict) -> bool:
     return (plan["period_seconds"] is not None and bool(plan["quick_ping"] or plan["heartbeat"] or plan.get(AC_PLAN_FIELD))
-            and not (plan["mr_mesh_link"] or plan["syslog_enabled"]))
+            and not (plan.get("mr_mesh_link") or plan["syslog_enabled"]))
 
 
 def _is_resident_plan(plan: dict) -> bool:
@@ -90,12 +96,26 @@ def _site_metadata(runtime) -> dict:
     }
 
 
+def _validate_mr_cycle(binding, plan):
+    if (type(binding) is not dict or binding.keys() != {"cycle_id", "targets"}
+            or type(binding["cycle_id"]) is not str or _HEX32.fullmatch(binding["cycle_id"]) is None
+            or type(binding["targets"]) is not list or not plan["mr_mesh_link"]
+            or len(binding["targets"]) != len(plan["mr_mesh_link"])):
+        raise ValueError("resident MR cycle requires the exact ordered plan selection")
+    for target, selected in zip(binding["targets"], plan["mr_mesh_link"], strict=True):
+        if (type(target) is not dict or target.keys() != {"device_id", "address_id", "role", "address"}
+                or any(require_id(target[key]) != selected[key] for key in selected)
+                or target["role"] not in ("PRIMARY", "BACKUP") or type(target["address"]) is not str
+                or "%" in target["address"] or str(ip_address(target["address"])) != target["address"]):
+            raise ValueError("resident MR cycle endpoint differs from its plan")
+
+
 def _parse_event(raw: bytes, expected_metadata: dict, *, sequence: int, previous_sha256: str) -> dict:
     try:
         record = json.loads(raw.decode("utf-8"))
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError("resident plan event is not valid canonical JSON") from exc
-    if type(record) is not dict or set(record) != _FIELDS or _canonical(record) != raw:
+    if type(record) is not dict or set(record) - {_MR_CYCLE} != _FIELDS or _canonical(record) != raw:
         raise ValueError("resident plan event scope or schema differs")
     if (any(type(record[key]) is not type(value) or record[key] != value
             for key, value in expected_metadata.items())
@@ -104,7 +124,7 @@ def _parse_event(raw: bytes, expected_metadata: dict, *, sequence: int, previous
             or type(record["created_at_ns"]) is not int or record["created_at_ns"] <= 0
             or type(record["action"]) is not str or record["action"] not in _ACTIONS
             or type(record["launch_id"]) is not str
-            or re.fullmatch(r"[0-9a-f]{32}", record["launch_id"]) is None
+            or _HEX32.fullmatch(record["launch_id"]) is None
             or type(record["plan_digest"]) is not str or _HEX64.fullmatch(record["plan_digest"]) is None
             or record["syslog_revision"] is not None and (type(record["syslog_revision"]) is not str
                 or _HEX64.fullmatch(record["syslog_revision"]) is None)):
@@ -116,6 +136,8 @@ def _parse_event(raw: bytes, expected_metadata: dict, *, sequence: int, previous
             or record["source_id"] != require_id(record["source_id"])
             or record["generation_id"] != require_id(record["generation_id"])):
         raise ValueError("resident plan event binding differs")
+    if _MR_CYCLE in record:
+        _validate_mr_cycle(record[_MR_CYCLE], plan)
     return record
 
 
@@ -151,6 +173,8 @@ def _verify_transitions(records: list[dict]) -> None:
     previous = None
     for record in records:
         action = record["action"]
+        binding = record.get(_MR_CYCLE)
+        previous_binding = previous.get(_MR_CYCLE) if previous else None
         if action == "START_PENDING":
             if previous is not None and previous["action"] != "REVOKED":
                 raise PermissionError("resident plan start overlaps an unresolved lifecycle event")
@@ -159,9 +183,13 @@ def _verify_transitions(records: list[dict]) -> None:
                     or previous["launch_id"] != record["launch_id"] or not _same_intent(previous, record)):
                 raise PermissionError("resident plan activation lacks an exact pending admission")
         elif action == "RECOVERY_CLAIM":
-            if (previous is None or not _recoverable_prior(previous["action"], previous["plan"])
+            if (previous is None or not _recoverable_prior(previous["action"], previous["plan"], previous_binding)
                     or not _same_intent(previous, record) or previous["launch_id"] == record["launch_id"]):
                 raise PermissionError("resident plan recovery claim lacks a recoverable prior owner")
+            if binding is not None or previous_binding is not None:
+                if (binding is None or previous_binding is None or binding["targets"] != previous_binding["targets"]
+                        or binding["cycle_id"] == previous_binding["cycle_id"]):
+                    raise PermissionError("resident MR recovery must retain endpoints with a new cycle")
         elif action == "STOP_REQUESTED":
             if previous is None or previous["action"] not in {"ACTIVE", "RECOVERY_CLAIM", "START_PENDING"} or not _same_intent(previous, record):
                 raise PermissionError("resident plan stop request lacks an exact selected intent")
@@ -171,6 +199,8 @@ def _verify_transitions(records: list[dict]) -> None:
             or not _same_intent(previous, record)
         ):
             raise PermissionError("resident plan revocation lacks a drain-gated stop request")
+        if action in {"ACTIVE", "STOP_REQUESTED", "REVOKED"} and binding != previous_binding:
+            raise PermissionError("resident MR cycle changed during its lifecycle")
         previous = record
 
 
@@ -187,7 +217,7 @@ def read_resident_plan_intent(runtime) -> ResidentPlanIntent | None:
     record = records[-1]
     return ResidentPlanIntent(record["action"], record["sequence"], record["plan"], record["plan_digest"],
                               record["syslog_revision"], record["source_id"], record["generation_id"],
-                              record["launch_id"], sha256(_canonical(record)).hexdigest())
+                              record["launch_id"], sha256(_canonical(record)).hexdigest(), record.get(_MR_CYCLE))
 
 
 def _require_retired_close(runtime, control, held, launch_id):
@@ -199,16 +229,33 @@ def _require_retired_close(runtime, control, held, launch_id):
     )
 
 
-def _require_ac_terminal(runtime, site, control, held, owner):
-    from netconsole.repositories.v2_ac_resource_resident_origins import require_resident_ac_terminal
-
-    if owner["launch_id"] != runtime.launch_id:
+def _require_resident_terminal(runtime, site, control, held, owner):
+    retired = owner["launch_id"] != runtime.launch_id
+    if retired:
         _require_retired_close(runtime, control, held, owner["launch_id"])
-    require_resident_ac_terminal(site, owner, activation_sha256=sha256(_canonical(owner)).hexdigest())
+    if owner["plan"].get(AC_PLAN_FIELD):
+        from netconsole.repositories.v2_ac_resource_resident_origins import require_resident_ac_terminal
+
+        require_resident_ac_terminal(site, owner, activation_sha256=sha256(_canonical(owner)).hexdigest())
+    if owner["plan"].get("mr_mesh_link"):
+        from netconsole.repositories.v2_online_mr_sessions import require_resident_mr_terminal
+
+        binding = owner.get(_MR_CYCLE)
+        if binding is None:
+            raise PermissionError("prior resident MR collection lacks an exact native cycle binding")
+        members = require_resident_mr_terminal(
+            site, launch_id=owner["launch_id"], cycle_id=binding["cycle_id"],
+            targets=tuple((row["device_id"], row["address_id"], row["role"], row["address"]) for row in binding["targets"]),
+            period_seconds=owner["plan"]["period_seconds"], source_id=owner["source_id"],
+            generation_id=owner["generation_id"], retired_owner_closed=retired,
+        )
+        if members is None and owner["action"] == "ACTIVE":
+            raise PermissionError("active resident MR collection lacks its original Sessions")
 
 
 def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revision: str | None, source_id: int,
-                               generation_id: int, prior: ResidentPlanIntent | None = None) -> ResidentPlanIntent:
+                               generation_id: int, prior: ResidentPlanIntent | None = None,
+                               mr_targets: list[dict] | None = None) -> ResidentPlanIntent:
     if action not in _ACTIONS:
         raise ValueError("unsupported resident plan event")
     if action == "RECOVERY_CLAIM" and prior is None:
@@ -220,6 +267,9 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
         raise ValueError("resident plan must be an exact continued local-site selection")
     source_id, generation_id = require_id(source_id), require_id(generation_id)
     digest = plan_digest(plan)
+    starting = action in {"START_PENDING", "RECOVERY_CLAIM"}
+    if (mr_targets is not None) != (starting and bool(plan["mr_mesh_link"])):
+        raise ValueError("resident MR admission requires frozen native endpoints")
     with (runtime.hold_site() as (site, _root, _data_held), site.transaction_guard(),
           runtime.hold_local_source(site) as source,
           _protected_profile(runtime._selection.location.directory) as control, ExitStack() as held):
@@ -231,13 +281,32 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
         latest = records[-1] if records else None
         if prior is not None and (latest is None or sha256(_canonical(latest)).hexdigest() != prior.record_sha256):
             raise PermissionError("resident plan event changed before transition")
-        if action == "RECOVERY_CLAIM" and latest is not None and latest["plan"].get(AC_PLAN_FIELD):
-            _require_ac_terminal(runtime, site, control, held, latest)
+        binding = latest.get(_MR_CYCLE) if latest is not None and not starting else None
+        if mr_targets is not None:
+            binding = {"cycle_id": token_hex(16), "targets": mr_targets}
+            _validate_mr_cycle(binding, plan)
+        if action == "RECOVERY_CLAIM" and latest is not None and (latest["plan"].get(AC_PLAN_FIELD) or latest["plan"].get("mr_mesh_link")):
+            _require_resident_terminal(runtime, site, control, held, latest)
+        if action == "ACTIVE" and plan["mr_mesh_link"]:
+            from netconsole.repositories.v2_online_mr_sessions import read_online_mr_resident_cycle
+
+            if binding is None:
+                raise PermissionError("resident MR activation lacks an exact native cycle binding")
+            members = read_online_mr_resident_cycle(
+                site, launch_id=runtime.launch_id, cycle_id=binding["cycle_id"],
+                target_ids=tuple((row["device_id"], row["address_id"]) for row in binding["targets"]),
+                period_seconds=plan["period_seconds"],
+            )
+            if members is None or any(
+                (member.role, member.address, member.state) != (target["role"], target["address"], "RUNNING")
+                for member, target in zip(members, binding["targets"], strict=True)
+            ):
+                raise PermissionError("resident MR activation lacks matching native Sessions")
         if action == "REVOKED" and latest is not None and latest["action"] == "STOP_REQUESTED":
             # The predecessor owns collection even if another launch requested stop.
             owner = records[-2]
-            if owner["plan"].get(AC_PLAN_FIELD):
-                _require_ac_terminal(runtime, site, control, held, owner)
+            if owner["plan"].get(AC_PLAN_FIELD) or owner["plan"].get("mr_mesh_link"):
+                _require_resident_terminal(runtime, site, control, held, owner)
             else:
                 owner_launch = owner["launch_id"]
                 probe_plan = _is_periodic_probe_plan(latest["plan"])
@@ -252,8 +321,8 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
                  "plan_digest": digest, "syslog_revision": syslog_revision,
                  "sequence": len(records) + 1, "previous_sha256": sha256(_canonical(latest)).hexdigest() if latest else "0" * 64,
                  "action": action, "launch_id": runtime.launch_id, "created_at_ns": time_ns()}
-        if event.keys() != _FIELDS:
-            raise ValueError("resident plan event fields changed")
+        if binding is not None:
+            event[_MR_CYCLE] = binding
         _verify_transitions([*records, event])
         raw = _canonical(event)
         if len(raw) > _LIMIT:
@@ -277,4 +346,4 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
             if final_id != staged_file_id or actual != raw:
                 raise PermissionError("resident plan event publication readback differs")
     return ResidentPlanIntent(action, event["sequence"], plan, digest, syslog_revision, source_id, generation_id,
-                              runtime.launch_id, sha256(raw).hexdigest())
+                              runtime.launch_id, sha256(raw).hexdigest(), binding)
