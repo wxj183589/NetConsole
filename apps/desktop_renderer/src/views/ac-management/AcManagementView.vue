@@ -1,8 +1,14 @@
 <script lang="ts">
 import { reactive as reactiveCollectionState } from 'vue'
 
-// Keep the original AP guarded even while the route is unmounted.
-const pendingFitApOptical = reactiveCollectionState(new Set<string>())
+type FitApOpticalCollection = {
+  deviceId: string
+  addressId: string
+  state: 'collecting' | 'unconfirmed' | 'recovering'
+}
+
+// Electron owns the device reservation beyond the lifetime of the detail window.
+const pendingFitApOptical = reactiveCollectionState(new Map<string, FitApOpticalCollection>())
 </script>
 
 <script setup lang="ts">
@@ -387,10 +393,11 @@ const nativeOpticalError = ref('')
 const nativeCollectionOwner = computed(() => {
   const scope = nativeScope.value
   const detail = nativeApDetail.value
-  return nativeApVisible.value && scope && detail
+  return nativeApVisible.value && scope && detail && String(detail.site_id) === scope.siteId && detail.launch_id === scope.launchId
     ? JSON.stringify([scope.siteId, scope.launchId, String(detail.device.device_id)]) : ''
 })
-const nativeCollectionBusy = computed(() => pendingFitApOptical.has(nativeCollectionOwner.value))
+const nativeOpticalCollection = computed(() => pendingFitApOptical.get(nativeCollectionOwner.value))
+const nativeCollectionUnconfirmed = computed(() => nativeOpticalCollection.value && nativeOpticalCollection.value.state !== 'collecting')
 const nativeCollectionError = ref('')
 let nativeApDetailGeneration = 0
 let nativeOpticalReadGeneration = 0
@@ -623,10 +630,15 @@ async function collectNativeFitApOptical(addressId: IntegerWireId): Promise<void
   const opticalGeneration = nativeOpticalReadGeneration
   const isCurrent = () => owner === nativeCollectionOwner.value && controller === nativeController.value
     && detailGeneration === nativeApDetailGeneration && opticalGeneration === nativeOpticalReadGeneration
-  pendingFitApOptical.add(owner)
+  const ordinary = getRuntimeConfig().v2RuntimeCollectionOperations?.includes('fit-ap') === true
+  pendingFitApOptical.set(owner, { deviceId, addressId: targetAddressId, state: 'collecting' })
   nativeCollectionError.value = ''
   try {
     const result = await requestV2NativeCollection({ operation: 'fit-ap', deviceId, addressId: targetAddressId })
+    if (ordinary && result.status === 'unconfirmed') {
+      pendingFitApOptical.set(owner, { deviceId, addressId: targetAddressId, state: 'unconfirmed' })
+      return
+    }
     if (!isCurrent()) return
     if (result.status !== 'unconfirmed') {
       nativeOpticalHistoryRevisions.set(targetAddressId, (nativeOpticalHistoryRevisions.get(targetAddressId) ?? 0) + 1)
@@ -638,7 +650,34 @@ async function collectNativeFitApOptical(addressId: IntegerWireId): Promise<void
   } catch (cause) {
     if (isCurrent()) nativeCollectionError.value = cause instanceof Error ? cause.message : 'AP 光衰采集失败。'
   } finally {
+    if (pendingFitApOptical.get(owner)?.state === 'collecting') pendingFitApOptical.delete(owner)
+  }
+}
+async function recoverNativeFitApOptical(): Promise<void> {
+  const owner = nativeCollectionOwner.value
+  const collection = nativeOpticalCollection.value
+  const recover = getPlatformAdapter().recoverV2NativeCollection
+  if (!owner || collection?.state !== 'unconfirmed' || !recover) return
+
+  const { deviceId, addressId } = collection
+  const detailGeneration = nativeApDetailGeneration
+  const opticalGeneration = nativeOpticalReadGeneration
+  const isCurrent = () => owner === nativeCollectionOwner.value && detailGeneration === nativeApDetailGeneration
+    && opticalGeneration === nativeOpticalReadGeneration
+  collection.state = 'recovering'
+  nativeCollectionError.value = ''
+  try {
+    const result = await recover({ operation: 'fit-ap', deviceId, addressId })
+    if (result.status !== 'drained') return
     pendingFitApOptical.delete(owner)
+    if (isCurrent()) {
+      nativeOpticalHistoryRevisions.set(addressId, (nativeOpticalHistoryRevisions.get(addressId) ?? 0) + 1)
+      ElMessage.success('已确认上次 AP 光衰采集退出。')
+    }
+  } catch {
+    if (isCurrent()) nativeCollectionError.value = '无法确认上次 AP 光衰采集退出，请稍后再试。'
+  } finally {
+    if (pendingFitApOptical.get(owner) === collection) collection.state = 'unconfirmed'
   }
 }
 function nativePageValid(page: { items: IntegerCatalogDevice[]; has_more: boolean; next_cursor: IntegerWireId | null }, kind: string, after?: IntegerWireId): boolean {
@@ -2419,10 +2458,15 @@ function formatBytes(value: number): string {
               :aria-pressed="nativeOpticalHistoryAddress?.address_id === address.address_id"
               @click="openNativeOpticalHistory(address.address_id)">查看光衰历史</el-button>
             <el-button v-if="!nativeApDetail.device.retired && !nativeController?.retired" link type="primary" :disabled="nativeOpticalBusy" @click="readNativeOptical(address.address_id)">查看已保存光衰</el-button>
-            <el-button v-if="!nativeApDetail.device.retired && !nativeController?.retired && canRequestV2NativeCollection('fit-ap', nativeId(nativeApDetail.device.device_id), nativeId(address.address_id))" link type="primary" :loading="nativeCollectionBusy" :disabled="nativeCollectionBusy" @click="collectNativeFitApOptical(address.address_id)">采集当前光衰</el-button>
+            <el-button v-if="!nativeApDetail.device.retired && !nativeController?.retired && canRequestV2NativeCollection('fit-ap', nativeId(nativeApDetail.device.device_id), nativeId(address.address_id))" link type="primary" :loading="nativeOpticalCollection?.state === 'collecting'" :disabled="!!nativeOpticalCollection" @click="collectNativeFitApOptical(address.address_id)">采集当前光衰</el-button>
           </p>
           <p v-if="!nativeApDetail.addresses.items.length">无已登记管理地址</p>
           <p v-if="nativeApDetail.addresses.has_more">首批地址已显示，更多地址尚未读取。</p>
+          <template v-if="nativeCollectionUnconfirmed">
+            <el-alert :title="nativeCollectionError || '上次 AP 光衰采集退出尚未确认。'" type="warning" :closable="false" />
+            <el-button :loading="nativeOpticalCollection?.state === 'recovering'" :disabled="nativeOpticalCollection?.state === 'recovering'"
+              @click="recoverNativeFitApOptical">确认上次光衰采集退出</el-button>
+          </template>
           <section v-if="nativeHistorySiteId && nativeOpticalHistoryAddress">
             <h4>光衰历史 · {{ nativeOpticalHistoryAddress.role === 'PRIMARY' ? '主管理' : '备用' }} · {{ nativeOpticalHistoryAddress.address }}</h4>
             <V2CollectionHistoryPanel
@@ -2495,7 +2539,7 @@ function formatBytes(value: number): string {
             <p v-else>AP 光衰事实不可用。</p>
           </div>
           <el-alert v-if="nativeOpticalError" :title="nativeOpticalError" type="warning" :closable="false" />
-          <el-alert v-if="nativeCollectionError" :title="nativeCollectionError" type="warning" :closable="false" />
+          <el-alert v-if="nativeCollectionError && !nativeCollectionUnconfirmed" :title="nativeCollectionError" type="warning" :closable="false" />
           <p v-if="nativeOpticalBusy">正在读取已保存的当前光衰…</p>
           <template v-if="nativeOpticalPage">
             <h4>当前 AP 光衰 · {{ nativeApDetail.addresses.items.find(address => String(address.address_id) === String(nativeOpticalAddress))?.address || '未知地址' }}</h4>
