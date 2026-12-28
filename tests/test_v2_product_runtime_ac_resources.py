@@ -1041,6 +1041,97 @@ def test_runtime_ac_batch_exact_addresses_raw_facts_and_cold_reparse(ordinary, m
     assert owner.shutdown_drained
 
 
+def test_ac_batch_stop_does_not_return_or_cancel_a_successor(ordinary, monkeypatch):
+    from time import monotonic, sleep
+
+    from netconsole.backend.v2_product_ac_resource_batch import parse_targets
+
+    site, runtime = ordinary.site, ordinary.runtime
+
+    def target(name, address):
+        ac_id = site.register_device(name, kind="ac")
+        address_id = site.register_management_address(ac_id, "PRIMARY", address)
+        return {"ac_id": str(ac_id), "address_id": str(address_id), "role": "PRIMARY", "address": address}
+
+    original_targets = parse_targets([target("Original AC", "192.0.2.81")])
+    successor_targets = parse_targets([target("Successor AC", "192.0.2.82")])
+    budget = ResourceBudget()
+    owner = ProductRuntimeAcResourceCoordinator(
+        runtime, "AC_FIT_AP_RESOURCES", budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
+    )
+
+    @contextmanager
+    def live_scope(enrollment, **kwargs):
+        view = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
+        try:
+            yield view
+        finally:
+            view.closed.set()
+
+    monkeypatch.setattr(product, "open_pinned_live_static_catalog_scope", live_scope)
+    original, successor = "a" * 32, "b" * 32
+    session_token = "b" * 32
+    with product.open_v2_persistent_catalog(
+        runtime.enrollment, session_token=session_token, launch_id=ordinary.launch,
+        live_static_enrollment=runtime.live_static_enrollment, runtime_admission=runtime,
+        runtime_finite_owners={"AC_FIT_AP_RESOURCES": owner},
+    ) as app, TestClient(app) as client:
+        batch = owner.batch
+
+        def wait_for_finish():
+            deadline = monotonic() + 5
+            while batch.busy and monotonic() < deadline:
+                sleep(.01)
+            assert not batch.busy
+
+        def stop_original():
+            return client.post(
+                "/api/v2/integer/catalog/ac-fit-ap-resources/batch/stop",
+                params={"site_id": str(site.site_id), "requested_launch_id": ordinary.launch, "batch_id": original},
+                headers={DESKTOP_SESSION_HEADER: session_token},
+            )
+
+        owner.start_batch(original, original_targets)
+        wait_for_finish()
+        first_stop = stop_original()
+        repeated_stop = stop_original()
+        assert first_stop.status_code == repeated_stop.status_code == 200
+        assert first_stop.json() == repeated_stop.json()
+        assert repeated_stop.json()["batch_id"] == original
+
+        entered, release = Event(), Event()
+        recover = batch.recover
+        credential_key = batch._credential_key
+
+        def hold_successor_preflight(store, selected):
+            if selected == successor_targets[0]:
+                entered.set()
+                assert release.wait(10), "successor preflight was not released"
+            return credential_key(store, selected)
+
+        def start_successor_after_recover(group=None):
+            drained = recover(group)
+            if group == original:
+                assert drained
+                owner.start_batch(successor, successor_targets)
+                assert entered.wait(5), "successor preflight did not start"
+            return drained
+
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(batch, "_credential_key", hold_successor_preflight)
+                patch.setattr(batch, "recover", start_successor_after_recover)
+                raced_stop = stop_original()
+            for response in (raced_stop, stop_original()):
+                assert response.status_code == 409, response.text
+                assert response.headers["cache-control"] == "no-store"
+            assert not batch._stop.is_set()
+            assert batch.snapshot(summary=True) == {"batch_id": successor, "status": "preflight"}
+        finally:
+            release.set()
+            wait_for_finish()
+
+
 def test_native_ac_cold_current_refuses_unconfirmed_projection(ordinary,enrolled_fit_ap,monkeypatch):
     from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task,read_collection_raw_evidence
     f=ordinary;site,old,*_=enrolled_fit_ap;ac=old.request.ac_id
