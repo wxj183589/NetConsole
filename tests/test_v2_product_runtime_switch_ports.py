@@ -904,3 +904,143 @@ def test_switch_port_recovers_original_closed_raw_only_task(ordinary, monkeypatc
         assert (payload, receipt) == (original_raw, original_receipt)
         with closing(site._open("history")) as db:
             assert db.execute("SELECT count(*) FROM switch_port_facts WHERE task_id=?", (item.task_id,)).fetchone() == (0,)
+
+
+@pytest.mark.parametrize("index_committed", [False, True], ids=["rolled-back", "lost-ack"])
+@pytest.mark.parametrize("setup_failure", [False, True], ids=["sealed-raw", "setup-without-raw"])
+def test_switch_port_shutdown_retries_original_close_index(ordinary, monkeypatch, index_committed, setup_failure):
+    from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
+
+    site, runtime = ordinary.site, ordinary.runtime
+    device = site.register_device("Switch close retry", kind="switch")
+    address = site.register_management_address(device, "PRIMARY", "192.0.2.81")
+    write_device_metadata(site, device, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
+    for module in (raw, fixed):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", admission.pin_persistent_windows_root)
+        monkeypatch.setattr(module, "_reserve_persistent_v2_collector", admission._reserve_persistent_v2_collector)
+    monkeypatch.setattr(raw, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.setattr(ports, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    publish_pair = raw._publish_approved_empty_pair
+    monkeypatch.setattr(raw, "_publish_approved_empty_pair", lambda *args, **kwargs: publish_pair(
+        *args, **kwargs, write_and_flush=lambda path, body: path.write_bytes(body),
+    ))
+    outputs = dict(zip(ports._COMMANDS, (_INTERFACE, _LLDP, _OPTICAL), strict=True))
+    connections, commands, probes, index_writes = [], [], [], []
+    exit_confirmed = False
+    index_fault = True
+
+    class Host:
+        host = "192.0.2.81"
+
+        def send_command_timing(self, command, **kwargs):
+            commands.append(command)
+            return outputs[command]
+
+    @contextmanager
+    def session(slot, *, credential_provider, **kwargs):
+        assert credential_provider(slot).slot == slot
+        connections.append(slot.session_id)
+
+        def confirm_exit():
+            probes.append(slot.session_id)
+            return exit_confirmed
+
+        if not setup_failure:
+            yield Host()
+        raise HostFitApSshCloseUnconfirmed("injected native close failure", confirm_exit)
+
+    @contextmanager
+    def live_scope(enrollment, **kwargs):
+        view = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
+        try:
+            yield view
+        finally:
+            view.closed.set()
+
+    commit_finish = collection_tasks._commit_collection_finish
+    finish = fixed.finish_collection_task
+
+    def interrupt_index(db, active_site, task, **terminal):
+        commit_finish(db, active_site, task, **terminal)
+        if terminal["outcome"] == "DRAIN_UNCONFIRMED":
+            index_writes.append((task.task_id, terminal["completed"]))
+            if index_fault and not index_committed:
+                raise sqlite3.OperationalError("injected rollback of close index")
+
+    def miss_ack(*args, **kwargs):
+        result = finish(*args, **kwargs)
+        if index_fault and index_committed and kwargs["outcome"] == "DRAIN_UNCONFIRMED":
+            raise OSError("injected missing acknowledgment after committing close index")
+        return result
+
+    monkeypatch.setattr(collection_tasks, "_commit_collection_finish", interrupt_index)
+    monkeypatch.setattr(fixed, "finish_collection_task", miss_ack)
+    monkeypatch.setattr(fixed, "open_native_switch_ssh_session", session)
+    monkeypatch.setattr(product, "open_pinned_live_static_catalog_scope", live_scope)
+    budget = ResourceBudget()
+    owner = ProductRuntimeSwitchPortCoordinator(runtime, "SWITCH_PORT_INVENTORY", budget=budget,
+        sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
+    token = "c" * 32
+    selected = owner.prepare(device, address, token)
+    owner.provide(token, selected, 22, "fixture", "synthetic")
+    path = "/api/v2/integer/catalog/switch-port-inventory"
+    params = {"site_id": str(site.site_id), "requested_launch_id": ordinary.launch,
+              "device_id": str(device), "address_id": str(address)}
+    headers = {DESKTOP_SESSION_HEADER: "b" * 32, "x-netconsole-switch-port-request": token}
+    with product.open_v2_persistent_catalog(
+        runtime.enrollment, session_token="b" * 32, launch_id=ordinary.launch,
+        live_static_enrollment=runtime.live_static_enrollment, runtime_admission=runtime,
+        runtime_finite_owners={"SWITCH_PORT_INVENTORY": owner},
+    ) as app, TestClient(app) as client:
+        response = client.post(path + "/collect", params=params, headers=headers)
+        assert response.status_code == 503, response.text
+        original = owner.exact_dispatch_owner(device, address, token)
+        item = original._drain_admission()
+        scheduler, lease = original._parked_scheduler
+        with runtime.hold_site() as (active_site, _, __):
+            task = collection_tasks.read_collection_task(active_site, item.task_id)
+        assert task.state == ("DRAIN_UNCONFIRMED" if index_committed else "RUNNING")
+        index_fault = False
+        assert app.state.probe_owned_shutdown() == "pending"
+        assert scheduler.owns_parked_device(lease, original) and not runtime.collector_guard_drained
+        assert len(index_writes) == 1
+        exit_confirmed = True
+        raw_path = site.directory / "raw" / "switch_port_inventory" / f"session-{item.session_id}" / "1.raw"
+        receipt_path = raw_path.with_suffix(".receipt")
+        original_receipt = receipt_path.read_bytes()
+        if setup_failure:
+            changed_receipt = b"unexpected receipt"
+        else:
+            change = json.loads(original_receipt)
+            change["capture"]["source_id"] = item.source_id + 1
+            changed_receipt = json.dumps(change, sort_keys=True, separators=(",", ":")).encode("ascii")
+        receipt_path.write_bytes(changed_receipt)
+        try:
+            assert app.state.probe_owned_shutdown() == "pending"
+            assert scheduler.owns_parked_device(lease, original) and not runtime.collector_guard_drained
+            assert len(index_writes) == 1
+        finally:
+            receipt_path.write_bytes(original_receipt)
+        assert app.state.probe_owned_shutdown() == "closed"
+        assert app.state.probe_owned_shutdown() == "closed"
+        assert not scheduler.owns_parked_device(lease, original) and runtime.collector_guard_drained
+        assert connections == [item.session_id] and commands == ([] if setup_failure else list(outputs))
+        assert probes == [item.session_id] * 2
+        assert index_writes == [index_writes[0]] * (1 if index_committed else 2)
+        with runtime.hold_site() as (active_site, _, __):
+            history = collection_tasks.read_collection_history_task(active_site, item.task_id)
+            task = collection_tasks.read_collection_task(active_site, item.task_id)
+            assert (task.state, task.outcome, task.fact_count) == ("FAILED", "FAILED", None)
+            assert (history.task_id, history.session_id, history.source_id, history.generation_id,
+                    history.device_id, history.address_id, history.role, history.observed_at_ns, history.outcome) == (
+                item.task_id, item.session_id, item.source_id, item.generation_id,
+                device, address, item.role, index_writes[0][1], "FAILED",
+            )
+            if setup_failure:
+                assert history.raw_locator is None
+            else:
+                evidence, payload, receipt = collection_tasks.read_collection_raw_evidence(active_site, item.task_id)
+                assert evidence == history and payload == raw_path.read_bytes() and receipt == original_receipt
+            assert read_switch_port_current(active_site, device_id=device, address_id=address)["status"] == "absent"
+        with closing(site._open("history")) as db:
+            assert db.execute("SELECT count(*) FROM switch_port_facts WHERE task_id=?", (item.task_id,)).fetchone() == (0,)
