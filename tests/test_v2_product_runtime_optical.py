@@ -1679,7 +1679,12 @@ def test_local_optical_history_reopens_original_values_and_exact_receipt_without
         view=_ReadOnlySite(f.site.directory,f.site.site_id,Event(),domains=("static",))
         install_persistent_fit_ap_optical_route(app,view,f.launch,runtime_owner=f.coordinator,scheduler=scheduler)
         with TestClient(app) as client:
-            for token,payload in (("1"*32,f.payload),("2"*32,f.payload.replace(b"-7.55",b"-11.11"))):
+            status_only = (
+                b"GigabitEthernet1/0/3 transceiver diagnostic information:\r\n"
+                b"  Module status: failed\r\n"
+                b"  Optical status: alarm\r\n"
+            )
+            for token,payload in (("1"*32,f.payload),("2"*32,f.payload.replace(b"-7.55",b"-11.11") + status_only)):
                 f.host.output=payload
                 prepared=f.private({"command":"prepare-runtime-collection","operation":"fit-ap","request_id":token,
                     "site_id":str(f.site.site_id),"launch_id":f.launch,"device_id":str(f.ap),"address_id":str(f.backup)})
@@ -1730,6 +1735,10 @@ def test_local_optical_history_reopens_original_values_and_exact_receipt_without
             b=client.get(path,params=params|{"cursor_ns":mark["observed_at_ns"],"cursor_task":str(mark["task_id"])},headers=headers).json()
             assert b["items"][0]["observations"][0]["rx_dbm"]==-11.11 and b["next_cursor"] is None
             assert b["items"][0]["ac_id"]==captured_ac_id
+            assert b["items"][0]["observations"][1] == {
+                "interface": "ge1/0/3", "rx_dbm": None, "tx_dbm": None,
+                "module_status": "failed", "optical_status": "alarm",
+            }
             with closing(f.site._open("history",writable=True)) as db,db:
                 db.execute("UPDATE collection_history_index SET role='PRIMARY' WHERE task_id=?",(tasks[0],))
             try:

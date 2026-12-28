@@ -2174,7 +2174,7 @@ it.each(['reassigned', 'retired AP', 'retired AC'] as const)('opens exact FIT-AP
     await wrapper.get('[data-testid=local-optical-history]').trigger('click'); await flushPromises()
     expect(mocks.getLocalOpticalHistory).toHaveBeenCalledExactlyOnceWith({ ...scope, fitApId: ap.device_id,
       addressId: addresses[1].address_id }, expect.anything(), expect.any(AbortSignal))
-    expect(wrapper.get('[aria-label="本机光衰历史数值"] tbody tr td:nth-child(2)').text()).toBe(capturedAcId)
+    expect(wrapper.get('[aria-label="本机光衰历史"] tbody tr td:nth-child(2)').text()).toBe(capturedAcId)
     expect(mocks.getNativeOptical).not.toHaveBeenCalled()
     expect(mocks.requestNativeCollection).not.toHaveBeenCalled()
   } finally {
