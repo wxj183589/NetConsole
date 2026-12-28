@@ -723,8 +723,16 @@ def test_zte_first_read_timeout_is_not_swallowed():
         raw._capture_zte_lldp(Unavailable(), ResourceBudget(), lambda: ResourceSample(disk_free_bytes=1<<40), Event())
 
 
-@pytest.mark.parametrize("interruption", ["observed_only", "both_writes_locked", "cancelled_write_locked", "fallback_postcommit"])
-def test_native_lldp_cold_current_preserves_last_confirmed_projection(ordinary,monkeypatch,interruption):
+@pytest.mark.parametrize(("interruption", "ground_stop"), [
+    ("observed_only", False),
+    ("both_writes_locked", False),
+    ("cancelled_write_locked", False),
+    ("fallback_postcommit", False),
+    ("both_writes_locked", True),
+    ("cancelled_write_locked", True),
+    ("fallback_postcommit", True),
+])
+def test_native_lldp_cold_current_preserves_last_confirmed_projection(ordinary,monkeypatch,interruption,ground_stop):
     from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task,read_collection_raw_evidence
     f=ordinary;site=f.site
     device=site.register_device("Switch at interruption",kind="switch")
@@ -871,10 +879,17 @@ def test_native_lldp_cold_current_preserves_last_confirmed_projection(ordinary,m
             if locked is not None:
                 locked.close()
         if interruption!="observed_only":
+            ground_path = "/api/v2/integer/unattended/stop"
+            ground_scope = {"site_id": str(site.site_id), "launch_id": f.launch}
             candidate=folder/"1.raw"
             candidate.write_bytes(pair[0]+b"tampered fixture")
             try:
-                assert client.post(recover,params=params,headers=exact_headers).json()["status"]=="unconfirmed"
+                if ground_stop:
+                    waiting = client.post(ground_path, params=ground_scope, headers=headers)
+                    assert waiting.status_code == 202 and waiting.json()["state"] == "DRAIN_PENDING", waiting.text
+                    assert exact_owner.index_recovery_pending
+                else:
+                    assert client.post(recover,params=params,headers=exact_headers).json()["status"]=="unconfirmed"
             finally:
                 candidate.write_bytes(pair[0])
             def reject_another_write(*args,**kwargs):
@@ -882,11 +897,24 @@ def test_native_lldp_cold_current_preserves_last_confirmed_projection(ordinary,m
             if interruption=="fallback_postcommit":
                 from netconsole.backend import v2_product_runtime_switch_lldp as runtime_lldp
                 monkeypatch.setattr(runtime_lldp,"finish_collection_task",reject_another_write)
-            assert client.post(recover,params=params,headers=exact_headers).json()["status"]=="drained"
+            if ground_stop:
+                stopped = client.post(ground_path, params=ground_scope, headers=headers)
+                if stopped.status_code != 200:
+                    # Finish the fixture through exact recovery so teardown preserves the stop assertion.
+                    client.post(recover, params=params, headers=exact_headers)
+                assert stopped.status_code == 200, stopped.text
+                assert stopped.json()["owners"]["switch_lldp"]["drain"] == "DRAINED"
+                assert not exact_owner.index_recovery_pending
+            else:
+                assert client.post(recover,params=params,headers=exact_headers).json()["status"]=="drained"
             from netconsole.backend import v2_product_runtime_switch_lldp as runtime_lldp
             monkeypatch.setattr(runtime_lldp,"finish_collection_task",reject_another_write)
             monkeypatch.setattr(fixed,"finish_collection_task",reject_another_write)
-            assert client.post(recover,params=params,headers=exact_headers).json()["status"]=="drained"
+            if ground_stop:
+                repeated = client.post(ground_path, params=ground_scope, headers=headers)
+                assert repeated.status_code == 200, repeated.text
+            else:
+                assert client.post(recover,params=params,headers=exact_headers).json()["status"]=="drained"
             monkeypatch.setattr(runtime_lldp,"finish_collection_task",original_finish)
             monkeypatch.setattr(fixed,"finish_collection_task",original_finish)
             assert len(exits)==2

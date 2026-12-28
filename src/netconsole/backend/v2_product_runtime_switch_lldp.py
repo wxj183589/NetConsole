@@ -181,7 +181,7 @@ class RuntimeSwitchLldpOwner(RuntimeFiniteSshDrainOwner, ProductSwitchLldpOwner)
         return super().shutdown_drained and not self.index_recovery_pending
 
     def recover_pending_index(self) -> bool | None:
-        """Explicit original-dispatch repair; never run from native drain or prepare."""
+        """Reconcile the original dispatch's terminal index after native SSH exit."""
         if not self._runtime_capture_lock.acquire(blocking=False):
             return False
         try:
@@ -363,6 +363,20 @@ def _verify_native_lldp_current(site,root,held,row,target,*,native_required=True
 
 class ProductRuntimeSwitchLldpCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshDrainCoordinator, ProductRuntimeFiniteCoordinator):
     operations = frozenset({"SWITCH_LLDP"})
+
+    @property
+    def shutdown_drained(self):
+        with self._lock:
+            if not self._stopping:
+                return False
+            pending = tuple(item.owner for item in self._prepared.values() if item.owner.index_recovery_pending)
+        for owner in pending:
+            try:
+                owner.recover_pending_index()
+            except (OSError, RuntimeError, ValueError, DatabaseError):
+                # Keep this owner pending while checking the other prepared target.
+                continue
+        return super().shutdown_drained
 
     def _is_live(self, item):
         return super()._is_live(item) or item.owner.index_recovery_pending
