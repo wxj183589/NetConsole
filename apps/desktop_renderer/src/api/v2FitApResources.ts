@@ -51,7 +51,7 @@ function exactId(value: unknown): string {
   throw new Error('AC FIT-AP 资源整数身份无效')
 }
 
-function scopeParams(scope: FitApResourceScope, cursor?: string, groupFilter?: FitApResourceGroupFilter): URLSearchParams {
+function scopeParams(scope: FitApResourceScope, cursor?: string, groupFilter?: FitApResourceGroupFilter, search = ''): URLSearchParams {
   if (!/^[a-f0-9]{32}$/.test(scope.launchId)) throw new Error('AC FIT-AP 资源启动范围无效')
   const params = new URLSearchParams({
     site_id: exactId(scope.siteId), requested_launch_id: scope.launchId,
@@ -67,6 +67,7 @@ function scopeParams(scope: FitApResourceScope, cursor?: string, groupFilter?: F
   } else if (groupFilter?.ungrouped) {
     params.set('ungrouped', 'true')
   }
+  if (search.trim()) params.set('search', search.trim())
   return params
 }
 
@@ -76,8 +77,8 @@ function parseCursor(cursor: string): { proof: string; offset: number } {
   return { proof: parsed[1], offset: Number(parsed[2]) }
 }
 
-export function fitApResourceCurrentPath(scope: FitApResourceScope, cursor?: string, groupFilter?: FitApResourceGroupFilter): string {
-  return `/api/v2/integer/catalog/ac-fit-ap-resources?${scopeParams(scope, cursor, groupFilter)}`
+export function fitApResourceCurrentPath(scope: FitApResourceScope, cursor?: string, groupFilter?: FitApResourceGroupFilter, search = ''): string {
+  return `/api/v2/integer/catalog/ac-fit-ap-resources?${scopeParams(scope, cursor, groupFilter, search)}`
 }
 
 function validReportedStates(value: FitApResourceCurrent['reported_states'], total:number): boolean {
@@ -116,8 +117,8 @@ export function assertFitApResourceCurrent(scope: FitApResourceScope, value: Fit
   }
 }
 
-export async function getFitApResourceCurrent(scope: FitApResourceScope, signal?: AbortSignal, cursor?: string, groupFilter?: FitApResourceGroupFilter): Promise<FitApResourceCurrent> {
-  const value = await apiRequest<FitApResourceCurrent>(fitApResourceCurrentPath(scope, cursor, groupFilter), { signal, coalesce: false })
+export async function getFitApResourceCurrent(scope: FitApResourceScope, signal?: AbortSignal, cursor?: string, groupFilter?: FitApResourceGroupFilter, search = ''): Promise<FitApResourceCurrent> {
+  const value = await apiRequest<FitApResourceCurrent>(fitApResourceCurrentPath(scope, cursor, groupFilter, search), { signal, coalesce: false })
   assertFitApResourceCurrent(scope, value, cursor)
   return value
 }

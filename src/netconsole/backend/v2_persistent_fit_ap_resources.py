@@ -1,13 +1,15 @@
 """Read the V2 AC FIT-AP resource snapshot through the authenticated Catalog."""
 
-from hashlib import sha256
-from contextlib import closing
+import json
 import re
 import sqlite3
+from contextlib import closing
+from hashlib import sha256
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 
 from netconsole.backend.v2_product_ac_resources_approval import ProductAcResourceOwner
+from netconsole.core.ap_identity.normalizers import normalize_mac_key
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.parsers.h3c.ac.state_mapper import (
     FIT_AP_RUNNING_STATE_DISPLAYS, FIT_AP_RUNNING_STATE_TOKENS, STATE_DISPLAY, normalize_fit_ap_state_token,
@@ -241,7 +243,7 @@ def install_persistent_fit_ap_resources_route(
         request: Request, response: Response, site_id: str, requested_launch_id: str,
         ac_id: str, address_id: str, limit: int = Query(100, ge=1, le=1000),
         cursor: str | None = Query(None, max_length=74), group_name: str | None = Query(None, max_length=200),
-        ungrouped: bool = False,
+        ungrouped: bool = False, search: str = Query("", max_length=200),
     ) -> dict:
         response.headers.update(_NO_STORE)
         if getattr(request.state, "desktop_session_authenticated", False) is not True:
@@ -249,7 +251,11 @@ def install_persistent_fit_ap_resources_route(
         if (site_id, requested_launch_id) != (str(site.site_id), launch_id):
             raise HTTPException(409, "persistent V2 AC resource scope changed", headers=_NO_STORE)
         keys = [key for key, _ in request.query_params.multi_items()]
-        if len(set(keys)) != len(keys) or set(keys) - {"site_id", "requested_launch_id", "ac_id", "address_id", "limit", "cursor", "group_name", "ungrouped"}:
+        allowed_keys = {
+            "site_id", "requested_launch_id", "ac_id", "address_id",
+            "limit", "cursor", "group_name", "ungrouped", "search",
+        }
+        if len(set(keys)) != len(keys) or set(keys) - allowed_keys:
             raise HTTPException(400, "invalid AC resource page scope", headers=_NO_STORE)
         if (group_name is not None and (not group_name.strip() or ungrouped)):
             raise HTTPException(400, "invalid AC resource group filter", headers=_NO_STORE)
@@ -274,18 +280,31 @@ def install_persistent_fit_ap_resources_route(
             ]
         else:
             filtered_items = snapshot_items
+        search_key = search.strip().casefold()
+        if search_key:
+            normalized_mac_search = normalize_mac_key(search_key)
+            filtered_items = [
+                item for item in filtered_items
+                if any(
+                    search_key in str(item.get(field) or "").casefold()
+                    for field in ("ap_name", "ap_ip", "ap_mac")
+                ) or (
+                    normalized_mac_search is not None
+                    and normalized_mac_search == normalize_mac_key(item.get("ap_mac"))
+                )
+            ]
         total = len(snapshot_items)
         filtered_total = len(filtered_items)
         offset = 0 if requested is None else int(requested[2])
         observation = None
         if current["status"] == "observed":
-            # Bind continuation to the exact Current observation, not to an
-            # array index in whatever replacement happened during pagination.
-            observation = sha256(
-                f"{site.site_id}:{launch_id}:{ac}:{address}:{current['source_id']}:"
-                f"{current['generation_id']}:{current['observed_at_ns']}:{current['evidence']}:"
-                f"{group_name or ''}:{int(ungrouped)}".encode("utf-8")
-            ).hexdigest()
+            # Bind continuation to the exact Current observation and filter.
+            observation_scope = (
+                site.site_id, launch_id, ac, address, current["source_id"],
+                current["generation_id"], current["observed_at_ns"], current["evidence"],
+                group_name, ungrouped, search_key,
+            )
+            observation = sha256(json.dumps(observation_scope).encode("utf-8")).hexdigest()
         if requested is not None and (requested[1] != observation or offset >= filtered_total):
             raise HTTPException(409, "AC resource observation changed", headers=_NO_STORE)
         end = min(offset + limit, filtered_total)

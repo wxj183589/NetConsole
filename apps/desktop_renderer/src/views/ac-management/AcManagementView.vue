@@ -223,6 +223,8 @@ function openNativeApConnectionEvidence(): void {
 }
 const nativeAcResourceCursors = ref<(string | undefined)[]>([undefined])
 const nativeAcResourceGroupSelection = ref('')
+const nativeAcResourceSearch = ref('')
+const nativeAcResourceSearchApplied = ref('')
 const nativeAcResourceGroupFilter = computed<FitApResourceGroupFilter | undefined>(() => {
   if (nativeAcResourceGroupSelection.value === 'ungrouped') return { ungrouped: true }
   if (nativeAcResourceGroupSelection.value.startsWith('group:')) return { groupName: nativeAcResourceGroupSelection.value.slice(6) }
@@ -911,6 +913,8 @@ function resetNativeAp(): void {
   nativeAcResourceCurrent.value = undefined
   nativeAcResourceAddressId.value = ''
   nativeAcResourceCursors.value = [undefined]
+  nativeAcResourceGroupSelection.value = ''
+  nativeAcResourceSearch.value = nativeAcResourceSearchApplied.value = ''
   nativeAcResourceBusy.value = false
   nativeAcResourceError.value = ''
   nativeAcResourceCollectionBusy.value = false
@@ -1247,9 +1251,8 @@ async function readNativeAcResource(detail: InventoryDetail, cursors: (string | 
     const target = { ...scope, acId: detail.device.device_id, addressId: address.address_id }
     const cursor = cursors[cursors.length - 1]
     const groupFilter = nativeAcResourceGroupFilter.value
-    const result = cursor === undefined
-      ? groupFilter ? await getFitApResourceCurrent(target, request.signal, undefined, groupFilter) : await getFitApResourceCurrent(target, request.signal)
-      : groupFilter ? await getFitApResourceCurrent(target, request.signal, cursor, groupFilter) : await getFitApResourceCurrent(target, request.signal, cursor)
+    const search = nativeAcResourceSearchApplied.value
+    const result = await getFitApResourceCurrent(target, request.signal, cursor, groupFilter, search)
     if (request !== nativeAcResourceRequest || request.signal.aborted || key !== nativeKey.value
       || nativeAcResourceAddressId.value !== String(address.address_id)) return
     nativeAcResourceCurrent.value = result
@@ -1271,11 +1274,20 @@ function selectNativeAcResourceGroup(value: string): void {
   const detail = nativeControllerDetail.value
   if (detail) void readNativeAcResource(detail)
 }
+function applyNativeAcResourceSearch(): void {
+  const search = nativeAcResourceSearch.value.trim()
+  if (nativeAcResourceSearchApplied.value === search && !nativeAcResourceError.value) return
+  nativeAcResourceSearchApplied.value = search
+  nativeAcResourceCursors.value = [undefined]
+  const detail = nativeControllerDetail.value
+  if (detail) void readNativeAcResource(detail)
+}
 function selectNativeAcResourceAddress(addressId: string): void {
   const detail = nativeControllerDetail.value
   if (!detail || nativeAcBatchActive.value || nativeAcResourceCollectionBusy.value || !detail.addresses.items.some(item => String(item.address_id) === addressId)) return
   nativeAcResourceAddressId.value = addressId
   nativeAcResourceGroupSelection.value = ''
+  nativeAcResourceSearch.value = nativeAcResourceSearchApplied.value = ''
   nativeApConnectionEvidenceTarget.value = undefined
   nativeAcResourceCursors.value = [undefined]
   nativeAcResourceCollectionError.value = ''
@@ -2214,10 +2226,18 @@ function formatBytes(value: number): string {
         </NcFloatingWindow>
       </div>
       <el-alert v-if="nativeAcResourceError" :title="nativeAcResourceError" type="warning" :closable="false" />
+      <form v-if="nativeAcResourceAddress && (nativeAcResourceCurrent?.status === 'observed' || nativeAcResourceBusy || nativeAcResourceError)"
+        class="native-ac-resource-search" @submit.prevent="applyNativeAcResourceSearch">
+        <label for="native-ac-resource-search">搜索快照</label>
+        <input id="native-ac-resource-search" v-model="nativeAcResourceSearch" type="search" maxlength="200"
+          :disabled="nativeAcResourceBusy || nativeAcResourceCollectionBusy" placeholder="名称、IP 或 MAC" />
+        <el-button native-type="submit" :disabled="nativeAcResourceBusy || nativeAcResourceCollectionBusy">搜索</el-button>
+      </form>
       <div v-if="nativeAcResourceCurrent || nativeAcResourceBusy" class="ac-info-details" data-testid="native-ac-resource-current">
         <span v-if="nativeAcResourceBusy">正在读取 AC 资源快照…</span>
         <template v-else-if="nativeAcResourceCurrent?.status === 'observed'">
-          <span v-if="!nativeAcResourceGroupSelection && nativeAcResourceCurrent.items.length === nativeAcResourceCurrent.total_count">
+          <span v-if="nativeAcResourceSearchApplied">当前筛选匹配 {{ nativeAcResourceCurrent.filtered_total_count }} / {{ nativeAcResourceCurrent.total_count }} 条 · 本页 {{ nativeAcResourceCurrent.items.length }} 条 · 第 {{ nativeAcResourceCursors.length }} 页 · </span>
+          <span v-else-if="!nativeAcResourceGroupSelection && nativeAcResourceCurrent.items.length === nativeAcResourceCurrent.total_count">
             最近完整 AC/FIT-AP 资源快照：{{ nativeAcResourceCurrent.total_count }} 条 ·
           </span>
           <span v-else-if="nativeAcResourceGroupSelection">当前分组匹配 {{ nativeAcResourceCurrent.filtered_total_count }} / {{ nativeAcResourceCurrent.total_count }} 条 · 本页 {{ nativeAcResourceCurrent.items.length }} 条 · 第 {{ nativeAcResourceCursors.length }} 页 · </span>
@@ -2830,6 +2850,7 @@ function formatBytes(value: number): string {
 .ac-info-summary span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ac-info-summary .el-button { margin-left: auto; flex: 0 0 auto; }
 .ac-info-details { margin-top: 8px; }
+.native-ac-resource-search { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 .summary-grid { display: grid; grid-template-columns: repeat(6, minmax(125px, 1fr)); gap: 12px; margin-bottom: 16px; }
 .summary-grid article { padding: 15px 17px; background: var(--nc-bg-panel); border: 1px solid var(--nc-border); border-top: 3px solid var(--nc-border-strong); border-radius: 10px; }
 .summary-grid article.success { border-top-color: var(--nc-success); }

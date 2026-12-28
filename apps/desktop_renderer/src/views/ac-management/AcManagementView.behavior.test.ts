@@ -750,19 +750,25 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     expect(mocks.getNativeAcResourceCurrent).toHaveBeenCalledTimes(resourceReadsBeforeCollect + 1)
     expect(mocks.getNativeAcResourceCurrent).toHaveBeenLastCalledWith(
       expect.objectContaining({ ...scope, acId: ac.device_id, addressId: 99 }),
-      expect.any(AbortSignal),
+      expect.any(AbortSignal), undefined, undefined, '',
     )
     expect(wrapper.get('[data-testid="native-ac-resource-current"]').text()).toContain('最近完整 AC/FIT-AP 资源快照：1 条')
     mocks.getNativeAcResourceCurrent.mockResolvedValueOnce(refreshedResourceCurrent)
     await wrapper.get('select[aria-label="筛选 AC 报告 AP 分组"]').setValue('group:default')
     await flushPromises()
     expect(mocks.getNativeAcResourceCurrent).toHaveBeenLastCalledWith(
-      expect.objectContaining({ ...scope, acId: ac.device_id, addressId: 99 }), expect.any(AbortSignal), undefined, { groupName: 'default' },
+      expect.objectContaining({ ...scope, acId: ac.device_id, addressId: 99 }), expect.any(AbortSignal), undefined, { groupName: 'default' }, '',
     )
     expect(wrapper.get('[data-testid="native-ac-resource-current"]').text()).toContain('当前分组匹配 1 / 1 条')
     mocks.getNativeAcResourceCurrent.mockResolvedValueOnce(refreshedResourceCurrent)
-    await wrapper.get('select[aria-label="筛选 AC 报告 AP 分组"]').setValue('')
+    const resourceSearch = wrapper.get('#native-ac-resource-search')
+    await resourceSearch.setValue('  00:11:22:33:44:55  ')
+    await wrapper.get('form.native-ac-resource-search').trigger('submit')
     await flushPromises()
+    expect(mocks.getNativeAcResourceCurrent).toHaveBeenLastCalledWith(
+      expect.objectContaining({ ...scope, acId: ac.device_id, addressId: 99 }), expect.any(AbortSignal), undefined, { groupName: 'default' }, '00:11:22:33:44:55',
+    )
+    expect(wrapper.get('[data-testid="native-ac-resource-current"]').text()).toContain('当前筛选匹配 1 / 1 条')
     expect(wrapper.get('[data-testid="native-ac-resource-snapshot"]').text()).toContain('TEST AP')
     expect(wrapper.get('[data-testid="native-ac-resource-snapshot"]').text()).toContain('00:11:22:33:44:55')
     const observation=wrapper.get('[data-testid="native-ac-resource-snapshot"]')
@@ -835,7 +841,7 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     await acAddressSelect.setValue('1')
     await flushPromises()
     expect(mocks.getNativeAcResourceCurrent).toHaveBeenLastCalledWith(
-      expect.objectContaining({ ...scope, acId: ac.device_id, addressId: 1 }), expect.any(AbortSignal),
+      expect.objectContaining({ ...scope, acId: ac.device_id, addressId: 1 }), expect.any(AbortSignal), undefined, undefined, '',
     )
     expect(wrapper.findAll('button').some(button => button.text() === '采集 AC/FIT-AP 资源')).toBe(true)
     expect(wrapper.find('[data-testid="native-ac-resource-snapshot"]').exists()).toBe(false)
@@ -854,7 +860,7 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     await findButton('下一页资源').trigger('click')
     await flushPromises()
     expect(mocks.getNativeAcResourceCurrent).toHaveBeenLastCalledWith(
-      expect.objectContaining({ ...scope, acId: ac.device_id, addressId: 99 }), expect.any(AbortSignal), continuation,
+      expect.objectContaining({ ...scope, acId: ac.device_id, addressId: 99 }), expect.any(AbortSignal), continuation, undefined, '',
     )
     expect(wrapper.get('[data-testid="native-ac-resource-current"]').text()).toContain('第 2 页')
     expect(wrapper.get('[data-testid="native-ac-reported-states"]').text()).toContain('运行 1')
@@ -1603,6 +1609,59 @@ it.each(['primary', 'backup', 'disabled', 'browser', 'bridge failure', 'stale'] 
   },
 )
 
+it('clears the snapshot filter and discards a late result when switching AC', async () => {
+  const scope = { siteId: '12', launchId: 'a'.repeat(32) }
+  const wire = { site_id: scope.siteId, launch_id: scope.launchId }
+  const acA = { device_id: 21, name: 'Controller A', kind: 'ac', org_id: null, retired: false, primary_address: '192.0.2.1', backup_address: null }
+  const acB = { ...acA, device_id: 22, name: 'Controller B', primary_address: '192.0.2.2' }
+  const empty = { items: [], next_cursor: null, has_more: false }
+  const snapshot = (acId: number, addressId: number, apName: string) => ({
+    ...wire, ac_id: acId, address_id: addressId, status: 'observed', source_id: 1, generation_id: 2,
+    observed_at_ns: '100', evidence: 'a'.repeat(64), items: [{ ap_name: apName }], group_names: [],
+    total_count: 1, filtered_total_count: 1, next_cursor: null,
+  })
+  mocks.nativeBinding = scope
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({ ...wire, revision: scope.launchId, display_name: 'Fixture' })
+  mocks.listInventory.mockReset().mockResolvedValue({ ...wire, ...empty, items: [acA, acB] })
+  mocks.listNativeOrgs.mockReset().mockResolvedValue({ ...wire, ...empty })
+  mocks.getInventoryDetail.mockReset().mockImplementation(async (_site, id) => {
+    const device = String(acA.device_id) === id ? acA : acB
+    return { ...wire, device, ports: empty, fit_aps: empty,
+      addresses: { ...empty, items: [{ address_id: device.device_id + 10, role: 'PRIMARY', address: device.primary_address }] },
+      fit_ap_summary: { total: 0, retired: 0, unassigned: 0, segment_unrecorded: 0 } }
+  })
+  let finishSearch!: (result: ReturnType<typeof snapshot>) => void
+  mocks.getNativeAcResourceCurrent.mockReset()
+    .mockResolvedValueOnce(snapshot(21, 31, 'Observed A'))
+    .mockImplementationOnce(() => new Promise(resolve => { finishSearch = resolve }))
+    .mockResolvedValueOnce(snapshot(22, 32, 'Observed B'))
+  const wrapper = mountView()
+  const selectAc = (name: string) => wrapper.findAll('.ac-controller-entry').find(entry => entry.text().includes(name))!.trigger('click')
+  try {
+    await flushPromises()
+    await selectAc(acA.name); await flushPromises()
+    await wrapper.get('#native-ac-resource-search').setValue('Observed A')
+    await wrapper.get('form.native-ac-resource-search').trigger('submit')
+    const searchSignal = mocks.getNativeAcResourceCurrent.mock.lastCall?.[1] as AbortSignal
+    await selectAc(acB.name); await flushPromises()
+    expect(searchSignal.aborted).toBe(true)
+    expect(mocks.getNativeAcResourceCurrent).toHaveBeenLastCalledWith(
+      expect.objectContaining({ acId: 22, addressId: 32 }), expect.any(AbortSignal), undefined, undefined, '',
+    )
+    finishSearch(snapshot(21, 31, 'Late result from A'))
+    await flushPromises()
+    expect(wrapper.get('[data-testid="native-ac-resource-snapshot"]').text()).toContain('Observed B')
+    expect(wrapper.text()).not.toContain('Late result from A')
+  } finally {
+    finishSearch?.(snapshot(21, 31, 'Late result from A'))
+    wrapper.unmount()
+    mocks.nativeBinding = undefined
+    clearSiteContext()
+    setSiteContextMode('legacy')
+  }
+})
+
 it.each(['unchanged', 'address', 'return', 'new observation'] as const)('keeps AC snapshot export feedback scoped after %s', async (transition) => {
   const scope = { siteId: '12', launchId: 'a'.repeat(32) }
   const wire = { site_id: scope.siteId, launch_id: scope.launchId }
@@ -1653,7 +1712,7 @@ it.each(['unchanged', 'address', 'return', 'new observation'] as const)('keeps A
       expect(wrapper.findComponent(NativeApConnectionEvidence).exists()).toBe(false)
       if (transition === 'return') { await address.setValue('31'); await flushPromises() }
       expect(mocks.getNativeAcResourceCurrent).toHaveBeenLastCalledWith(
-        expect.objectContaining({ addressId: transition === 'return' ? 31 : 32 }), expect.any(AbortSignal),
+        expect.objectContaining({ addressId: transition === 'return' ? 31 : 32 }), expect.any(AbortSignal), undefined, undefined, '',
       )
     } else if (transition === 'new observation') {
       observedAt = '101'
