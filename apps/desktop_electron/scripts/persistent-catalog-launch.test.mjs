@@ -95,6 +95,54 @@ test('save force HTTP uncertainty retains the exact prepared task and never rese
   assert.equal(requests, 1)
 })
 
+test('save force admits the registered AC, switch and MR Comware major-role profiles only', async () => {
+  const roles = [
+    ['ac', 'wireless_controller'], ['switch', 'switch'], ['mr', 'mobile_router'],
+  ]
+  for (const major of [7, 9]) {
+    for (const [kind, role] of roles) {
+      const requestId = 'a'.repeat(32)
+      const target = {
+        site_id: '8', source_id: '12', generation_id: '13', local_device_id: '14',
+        device_id: '9', address_id: '6', role: 'BACKUP', address: '192.0.2.9',
+      }
+      const plan = {
+        command: 'save force', confirmation_token: 'c'.repeat(32), kind,
+        profile_id: 'h3c.comware.v' + major + '.' + role + '.config-save-force.v1',
+        software_version: 'Comware V' + major, target,
+      }
+      const send = async (command, id, _fields, validate) => validate({
+        event: command, request_id: id, status: 'previewed', plan,
+      })
+      const reviewed = await previewConfigSaveForce({
+        siteId: '8', launchId: 'b'.repeat(32), deviceId: '9', addressId: '6', requestId, send,
+        current: () => true, saved: false, run: async () => 'unused',
+      })
+      assert.equal(reviewed.profile_id, plan.profile_id)
+    }
+  }
+  for (const [kind, acceptedRole] of roles) {
+    for (const [, otherRole] of roles.filter(([, role]) => role !== acceptedRole)) {
+      const plan = {
+        command: 'save force', confirmation_token: 'c'.repeat(32), kind,
+        profile_id: 'h3c.comware.v7.' + otherRole + '.config-save-force.v1',
+        software_version: 'Comware V7', target: {
+          site_id: '8', source_id: '12', generation_id: '13', local_device_id: '14',
+          device_id: '9', address_id: '6', role: 'BACKUP', address: '192.0.2.9',
+        },
+      }
+      await assert.rejects(previewConfigSaveForce({
+        siteId: '8', launchId: 'b'.repeat(32), deviceId: '9', addressId: '6',
+        requestId: 'd'.repeat(32),
+        send: async (command, id, _fields, validate) => validate({
+          event: command, request_id: id, status: 'previewed', plan,
+        }),
+        current: () => true, saved: false, run: async () => 'unused',
+      }), /Invalid configuration save profile/u)
+    }
+  }
+})
+
 test('AC resource batch start preserves the exact batch identity for accepted and unconfirmed replies', () => {
   const requestId = 'a'.repeat(32)
   assert.deepEqual(validateAcResourceBatchStartResponse({
