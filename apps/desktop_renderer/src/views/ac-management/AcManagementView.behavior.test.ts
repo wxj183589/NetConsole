@@ -1808,11 +1808,12 @@ it.each(['retry', 'AC switch', 'address switch', 'batch address reads', 'connect
       mocks.getNativeConnectionHistory.mockReset().mockResolvedValueOnce({ next_cursor: null, observations: [
         { task_id: '51', session_id: '61', observed_at_ns: '1000', record: {
           ap_name: apA.name, apid: '7', state: 'Run', ip: '192.0.2.31', device_time: '12-28 15:00:01',
-        } },
+        }, reason: null, raw_receipt_sha256: 'a'.repeat(64), fact_count: 1 },
         { task_id: '52', session_id: '62', observed_at_ns: '2000', record: {
           ap_name: apA.name, apid: '7', state: 'Run', ip: '192.0.2.31', device_time: '12-28 15:00:02',
-        } },
-        { task_id: '53', session_id: '63', observed_at_ns: '3000', record: null, reason: 'AP_IDENTITY_UNPROVEN' },
+        }, reason: null, raw_receipt_sha256: 'b'.repeat(64), fact_count: 1 },
+        { task_id: '53', session_id: '63', observed_at_ns: '3000', record: null, reason: 'AP_IDENTITY_UNPROVEN',
+          raw_receipt_sha256: null, fact_count: null },
       ] }).mockResolvedValueOnce({ next_cursor: null, observations: [] })
       await click(acA.name)
       await click('连接记录历史')
@@ -1823,8 +1824,45 @@ it.each(['retry', 'AC switch', 'address switch', 'batch address reads', 'connect
       expect(mocks.getNativeConnectionHistory.mock.calls[0]?.[0]).toEqual({
         ...scope, acId: '21', addressId: '121', role: 'PRIMARY', address: acA.primary_address, apMac: '001122334455',
       })
+      const terminal = { site_id: scope.siteId, launch_id: scope.launchId,
+        operation: 'AC_FIT_AP_RESOURCES', task_id: '51', session_id: '61', state: 'COMPLETED', outcome: 'OBSERVED',
+        fact_count: 1, completed_at_ns: '1000' }
+      mocks.getCollectionTaskStatus.mockReset().mockResolvedValue(terminal)
+      mocks.download.mockReset().mockResolvedValueOnce({ status: 'cancelled' }).mockResolvedValueOnce({ status: 'saved' })
+      const save = history.findAll('button').find(button => button.text() === '另存当次 AC Raw')!
+      expect(history.findAll('button').filter(button => button.text() === '另存当次 AC Raw')).toHaveLength(2)
+      expect(history.findAll('tbody tr')[2]?.find('button').exists()).toBe(false)
+      await save.trigger('click')
+      await flushPromises()
+      expect(mocks.getCollectionTaskStatus).toHaveBeenCalledExactlyOnceWith(
+        { siteId: scope.siteId, launchId: scope.launchId }, '51', expect.any(AbortSignal),
+      )
+      expect(mocks.download).toHaveBeenCalledExactlyOnceWith({
+        apiPath: '/api/v2/integer/tasks/history/51/raw',
+        query: { site_id: scope.siteId, requested_launch_id: scope.launchId, session_id: '61', receipt_sha256: 'a'.repeat(64) },
+        suggestedName: 'netconsole-v2-task-51.raw', filters: [{ name: 'V2 Raw 文件', extensions: ['raw'] }],
+      })
+      expect(wrapper.text()).not.toContain('Raw 已保存。')
+      await save.trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('Raw 已保存。')
+      const secondSave = history.findAll('button').filter(button => button.text() === '另存当次 AC Raw')[1]!
+      await secondSave.trigger('click')
+      await flushPromises()
+      expect(mocks.download).toHaveBeenCalledTimes(2)
+      expect(wrapper.text()).toContain('任务回读与该条 AC/FIT-AP 历史不一致')
+
+      let finishTaskCheck!: (value: typeof terminal) => void
+      mocks.getCollectionTaskStatus.mockImplementationOnce(() => new Promise(resolve => { finishTaskCheck = resolve }))
+      await save.trigger('click')
+      await flushPromises()
+      const saveSignal = mocks.getCollectionTaskStatus.mock.calls.at(-1)?.[2] as AbortSignal
       await wrapper.get('select[data-native-select="选择 AC 资源管理地址"]').setValue('125')
       await flushPromises()
+      finishTaskCheck(terminal)
+      await flushPromises()
+      expect(saveSignal.aborted).toBe(true)
+      expect(mocks.download).toHaveBeenCalledTimes(2)
       expect(mocks.getNativeConnectionHistory.mock.calls[0]?.[1].signal.aborted).toBe(true)
       expect(wrapper.find('[data-testid="ac-fit-ap-connection-history"]').exists()).toBe(false)
       await click('连接记录历史')

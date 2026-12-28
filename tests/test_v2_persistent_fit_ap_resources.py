@@ -31,8 +31,9 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
     from fastapi.testclient import TestClient
     from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
     from netconsole.backend.v2_persistent_fit_ap_resources import install_persistent_fit_ap_resources_route
+    from netconsole.backend.v2_product_tasks_history import install_closed_task_summaries
 
-    site, approval, *_ = enrolled_fit_ap
+    site, approval, _, _, other_ac, *_ = enrolled_fit_ap
     target = approval.request.target
     ac = approval.request.ac_id
     addresses = {"PRIMARY": "192.0.2.13", "BACKUP": "192.0.2.14"}
@@ -86,7 +87,7 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
 
     first = publish(1)
     second = publish(2)
-    publish(3, role="BACKUP")
+    backup_raw = publish(3, role="BACKUP")
     publish(4, mac="0011-2233-4466")  # Same name and APID, different physical AP.
     publish(5, duplicate=True)
 
@@ -94,6 +95,7 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
     token, launch = "e" * 32, "f" * 32
     app.add_middleware(DesktopSessionMiddleware, token=token)
     install_persistent_fit_ap_resources_route(app, view, launch)
+    install_closed_task_summaries(app, view, launch)
     path = "/api/v2/integer/catalog/ac-fit-ap-resources/connection-history"
     primary = {"site_id": str(site.site_id), "requested_launch_id": launch, "ac_id": str(ac),
                "address_id": str(address_ids["PRIMARY"]), "address": addresses["PRIMARY"], "role": "PRIMARY",
@@ -105,25 +107,54 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
             assert response.status_code == 200, response.text
             return response.json()
 
+        def verify_download(row, raw):
+            receipt = sha256(raw.with_suffix(".receipt").read_bytes()).hexdigest()
+            assert row["raw_receipt_sha256"] == receipt
+            assert row["fact_count"] == 1
+            response = client.get(f"/api/v2/integer/tasks/history/{row['task_id']}/raw", params={
+                "site_id": str(site.site_id), "requested_launch_id": launch,
+                "session_id": row["session_id"], "receipt_sha256": receipt,
+            }, headers=headers)
+            assert response.status_code == 200, response.text
+            assert response.content == raw.read_bytes()
+
         page = read(primary | {"limit": "1"})
-        assert page["observations"][0]["record"]["device_time"] == "12-28 15:00:01"
+        first_observation = page["observations"][0]
+        assert first_observation["record"]["device_time"] == "12-28 15:00:01"
+        verify_download(first_observation, first)
         cursor = page["next_cursor"]
         observations = read(primary | {"after_ns": cursor["observed_at_ns"],
                                        "after_task_id": str(cursor["task_id"])})["observations"]
         assert [row["reason"] for row in observations] == [None, "AP_IDENTITY_UNPROVEN", "CONNECTION_RECORD_IDENTITY_UNPROVEN"]
         assert observations[0]["record"] == {"ap_name": "AP-01", "apid": "7", "state": "Run",
                                               "ip": "192.0.2.41", "device_time": "12-28 15:00:02"}
+        verify_download(observations[0], second)
+        assert all(row["raw_receipt_sha256"] is None and row["fact_count"] is None for row in observations[1:])
 
         backup = read(primary | {"role": "BACKUP", "address_id": str(address_ids["BACKUP"]), "address": addresses["BACKUP"]})
         assert backup["role"] == "BACKUP"
         assert [row["observed_at_ns"] for row in backup["observations"]] == ["3000"]
+        verify_download(backup["observations"][0], backup_raw)
+        wrong_role = read(primary | {"role": "BACKUP"})["observations"]
+        assert all(row["reason"] == "AC_ENDPOINT_UNPROVEN" and row["raw_receipt_sha256"] is None for row in wrong_role)
         reused_address = read(primary | {"address": "192.0.2.29"})["observations"]
-        assert all(row["record"] is None and row["reason"] == "AC_ENDPOINT_UNPROVEN" for row in reused_address)
+        assert all(row["record"] is None and row["reason"] == "AC_ENDPOINT_UNPROVEN"
+                   and row["raw_receipt_sha256"] is None for row in reused_address)
+
+        other_endpoint = site.register_management_address(other_ac, "PRIMARY", addresses["PRIMARY"])
+        replace_fit_ap_controller(site, approval.request.fit_ap_id, "same name AP", None, other_ac,
+                                  "same name AC", None, addresses["PRIMARY"], None, expected_ac_id=ac)
+        new_controller = read(primary | {"ac_id": str(other_ac), "address_id": str(other_endpoint)})
+        assert new_controller["observations"] == []
+        old_controller = read(primary | {"limit": "1"})["observations"][0]
+        assert old_controller == first_observation
+        verify_download(old_controller, first)
 
         first.unlink()
         second.write_bytes(second.read_bytes() + b"tampered")
         broken = read(primary)["observations"]
         assert [(row["record"], row["reason"]) for row in broken[:2]] == [(None, "RAW_EVIDENCE_UNAVAILABLE")] * 2
+        assert all(row["raw_receipt_sha256"] is None and row["fact_count"] is None for row in broken)
 
 
 def test_resource_snapshot_publishes_current_history_and_restarts(enrolled_fit_ap):  # noqa: F811

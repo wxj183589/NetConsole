@@ -291,7 +291,7 @@ def read_ac_connection_observation(site, snapshot: dict, *, mac: str, role: str,
     result = {key: str(snapshot[key]) for key in ("task_id", "session_id", "observed_at_ns")}
 
     def unavailable(reason: str) -> dict:
-        return {**result, "record": None, "reason": reason}
+        return {**result, "record": None, "reason": reason, "raw_receipt_sha256": None, "fact_count": None}
 
     try:
         item, payload = verify_ac_resource_history_snapshot(site, snapshot)
@@ -340,7 +340,8 @@ def read_ac_connection_observation(site, snapshot: dict, *, mac: str, role: str,
     if len(same_name) != 1 or same_name[0].get("ap_mac") not in (None, mac):
         return unavailable("CONNECTION_RECORD_IDENTITY_UNPROVEN")
     record = same_name[0]
-    return {**result, "reason": None, "record": {
+    return {**result, "reason": None, "raw_receipt_sha256": item.raw_receipt_sha256,
+            "fact_count": item.fact_count, "record": {
         "ap_name": name, "apid": str(apid), "state": record["connection_state"],
         "ip": record["connection_ip"], "device_time": record["connection_time"],
     }}
