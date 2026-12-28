@@ -2184,9 +2184,28 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
                     assert original.headers["cache-control"]=="no-store"
                     assert original.headers["x-netconsole-raw-receipt-sha256"]==confirmed["raw_receipt_sha256"]
                     assert original.headers["x-netconsole-raw-payload-sha256"]==sha256(_RESPONSE).hexdigest()
+                    from netconsole.core.v2_integer_identity import SQLITE_MAX_ID
+                    from netconsole.repositories.v2_vehicle_online_mr_rounds import read_vehicle_online_mr_rounds
+
+                    failed_task = int(confirmed["task_id"])
+
+                    def vehicle_round():
+                        with cold_runtime.hold_site() as (vehicle_site, _, __), cold_runtime.hold_local_source(vehicle_site) as local:
+                            rows, _ = read_vehicle_online_mr_rounds(
+                                vehicle_site, launch_id=cold_launch, device_id=int(target["device_id"]),
+                                address_id=int(target["address_id"]), role="BACKUP",
+                                source_id=local.source_id, generation_id=local.generation_id,
+                                start_ns=1, before_ns=SQLITE_MAX_ID, after=None, limit=100,
+                            )
+                        selected, = (row for row in rows if row.task_id == failed_task)
+                        return selected
+
+                    selected_failure = vehicle_round()
+                    assert selected_failure.outcome == "FAILED"
+                    assert selected_failure.session_id == int(confirmed["session_id"])
+                    assert selected_failure.raw_receipt_sha256 == confirmed["raw_receipt_sha256"]
                     for wrong in ({"session_id":round_two["session_id"]},{"receipt_sha256":"f"*64}):
                         assert cold.get(exact_path,params=exact_scope|wrong).status_code==409
-                    failed_task=int(confirmed["task_id"])
                     with closing(connect(site.directory/"tasks.sqlite3")) as db:
                         for table,column,invalid in (
                             ("collection_admissions","error_code","HOST_CLOSE_UNCONFIRMED"),
@@ -2197,6 +2216,7 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
                                 db.execute(f"UPDATE {table} SET {column}=? WHERE task_id=?",(invalid,failed_task))
                             try:
                                 assert cold.get(exact_path,params=exact_scope).status_code==409
+                                assert vehicle_round().raw_receipt_sha256 is None
                             finally:
                                 with db:
                                     db.execute(f"UPDATE {table} SET {column}=? WHERE task_id=?",(previous,failed_task))

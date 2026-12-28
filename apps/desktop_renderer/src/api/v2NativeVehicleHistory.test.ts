@@ -45,11 +45,19 @@ it.each([
   { ...roundPage, address_id: 24 },
   { ...roundPage, items: [{ ...roundRow, outcome: 'OBSERVED' }] },
   { ...roundPage, items: [{ ...roundRow, raw_receipt_sha256: 'a'.repeat(64) }] },
+  { ...roundPage, items: [{ ...roundRow, outcome: 'FAILED', task_state: 'FAILED', raw_receipt_sha256: 'bad' }] },
   { ...roundPage, items: [{ ...roundRow, admitted_ns: (BigInt(Date.parse(roundQuery.admittedBefore)) * 1_000_000n).toString() }] },
   { ...roundPage, next_cursor: { admitted_ns: roundStamp, task_id: 5 } },
 ])('rejects mismatched Online MR scope, proof, or cursor', async invalid => {
   request.mockResolvedValue(invalid)
   await expect(getVehicleOnlineMrRounds(roundQuery, new AbortController().signal)).rejects.toThrow('轮次范围或证据不一致')
+})
+
+it('accepts only an optional exact Raw receipt for failed Online MR rounds', async () => {
+  const failed = { ...roundRow, task_state: 'FAILED', outcome: 'FAILED', raw_receipt_sha256: 'a'.repeat(64) }
+  request.mockResolvedValue({ ...roundPage, items: [failed] })
+  const page = await getVehicleOnlineMrRounds(roundQuery, new AbortController().signal)
+  expect(page.items).toEqual([failed])
 })
 
 it('reads an exact bounded assignment slice and carries its stable History cursor', async () => {

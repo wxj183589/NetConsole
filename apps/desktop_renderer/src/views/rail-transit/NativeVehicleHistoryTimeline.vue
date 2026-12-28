@@ -4,7 +4,7 @@ import {
   getNativeVehicleHistory, getVehicleOnlineMrRounds, type NativeVehicleHistoryCursor, type NativeVehicleHistoryKind,
   type VehicleOnlineMrRound, type VehicleOnlineMrRoundCursor, type VehicleOnlineMrRoundPage,
 } from '../../api/v2NativeVehicleHistory'
-import { getV2CollectionHistoryRawEvidence, getV2QuickPingHistoryRawEvidence } from '../../api/v2CollectionHistory'
+import { getV2CollectionHistoryRawEvidence, getV2PersistedTaskRawEvidence, getV2QuickPingHistoryRawEvidence } from '../../api/v2CollectionHistory'
 import { getNativeMrArchiveRawEvidence, nativeMrArchiveRawDownloadRequest, type NativeMrArchiveRawTarget } from '../../api/v2NativeMrHistory'
 import { downloadBackendResource } from '../../platform/runtime'
 import { decodeV2HistoryRawText } from '../../api/v2HistoryRawText'
@@ -35,7 +35,7 @@ const rawOpen = ref(false)
 const rawLoading = ref(false)
 const rawText = ref('')
 const rawError = ref('')
-const verifiedMrRaw = shallowRef<NativeMrArchiveRawTarget>()
+const verifiedMrDownload = shallowRef<Parameters<typeof downloadBackendResource>[0]>()
 const rawSaving = ref(false)
 const rawSaveNotice = ref('')
 const rawSaveError = ref('')
@@ -111,7 +111,7 @@ function onlineMrRoundEvent(row: VehicleOnlineMrRound, page: VehicleOnlineMrRoun
     severity: row.outcome === 'OBSERVED' ? 'info' : 'warning',
     source_id: [device_id, address_id, role].join('/'),
     details: { device_id: String(device_id), address_id: String(address_id), role,
-      task_id: String(row.task_id), collection_id: String(row.session_id),
+      task_id: String(row.task_id), collection_id: String(row.session_id), outcome: row.outcome,
       assignment_ids: location.assignment_ids.join(', ') },
     ...(row.raw_receipt_sha256 ? { raw_reference: {
       kind: 'MR_MESH_LINK', task_id: String(row.task_id), collection_id: String(row.session_id),
@@ -198,7 +198,7 @@ function closeRaw(): void {
   rawLoading.value = false
   rawText.value = ''
   rawError.value = ''
-  verifiedMrRaw.value = undefined
+  verifiedMrDownload.value = undefined
   rawSaveNotice.value = ''
   rawSaveError.value = ''
 }
@@ -235,17 +235,27 @@ async function readRaw(event: VehicleTimelineEvent): Promise<void> {
   try {
     const isMr = operation !== 'QUICK_PING' && operation !== 'HEARTBEAT'
     let payload: Uint8Array
-    let mrTarget: NativeMrArchiveRawTarget | undefined
-    if (isMr) {
+    let mrDownload: Parameters<typeof downloadBackendResource>[0] | undefined
+    if (event.event_type === 'native_vehicle_online_mr_round' && event.details?.outcome === 'FAILED') {
+      const { task_id, collection_id, receipt_sha256 } = reference
+      payload = await getV2PersistedTaskRawEvidence(scope, task_id, collection_id, receipt_sha256, controller.signal)
+      mrDownload = {
+        apiPath: '/api/v2/integer/tasks/history/' + task_id + '/raw',
+        query: { site_id: scope.siteId, requested_launch_id: scope.launchId, session_id: collection_id, receipt_sha256 },
+        suggestedName: 'netconsole-v2-mr-mesh-link-' + task_id + '.raw',
+        filters: [{ name: 'V2 MR Raw 原始证据', extensions: ['raw'] }],
+      }
+    } else if (isMr) {
       const { device_id, address_id, role } = event.details ?? {}
       if (typeof device_id !== 'string' || typeof address_id !== 'string' || (role !== 'PRIMARY' && role !== 'BACKUP')) {
         throw new Error('车辆 MR Raw 证据缺少设备、地址或历史角色。')
       }
-      mrTarget = {
+      const mrTarget: NativeMrArchiveRawTarget = {
         ...scope, deviceId: device_id, addressId: address_id, role, operation,
         taskId: reference.task_id, sessionId: reference.collection_id, receiptSha256: reference.receipt_sha256,
       }
       payload = await getNativeMrArchiveRawEvidence(mrTarget, controller.signal)
+      mrDownload = nativeMrArchiveRawDownloadRequest(mrTarget)
     } else if (operation === 'QUICK_PING') {
       payload = await getV2QuickPingHistoryRawEvidence(scope, reference, controller.signal)
     } else {
@@ -253,7 +263,7 @@ async function readRaw(event: VehicleTimelineEvent): Promise<void> {
     }
     if (controller.signal.aborted) return
     rawText.value = isMr ? decodeV2HistoryRawText(payload) : new TextDecoder('utf-8', { fatal: true }).decode(payload)
-    verifiedMrRaw.value = mrTarget
+    verifiedMrDownload.value = mrDownload
   } catch (cause) {
     if (!controller.signal.aborted) rawError.value = cause instanceof Error ? cause.message : String(cause)
   } finally {
@@ -265,19 +275,19 @@ async function readRaw(event: VehicleTimelineEvent): Promise<void> {
 }
 
 async function saveMrRaw(): Promise<void> {
-  const target = verifiedMrRaw.value
-  if (!target || rawSaving.value) return
+  const download = verifiedMrDownload.value
+  if (!download || rawSaving.value) return
   rawSaving.value = true
   rawSaveNotice.value = ''
   rawSaveError.value = ''
   try {
-    const result = await downloadBackendResource(nativeMrArchiveRawDownloadRequest(target))
-    if (verifiedMrRaw.value !== target) return
+    const result = await downloadBackendResource(download)
+    if (verifiedMrDownload.value !== download) return
     if (result.status === 'saved') rawSaveNotice.value = '已保存原始证据。'
     else if (result.status === 'started') rawSaveNotice.value = '浏览器已开始下载。'
     else if (result.status === 'failed') rawSaveError.value = result.error || '原始证据保存失败，可重试。'
   } catch (cause) {
-    if (verifiedMrRaw.value === target) rawSaveError.value = cause instanceof Error ? cause.message : '原始证据保存失败，可重试。'
+    if (verifiedMrDownload.value === download) rawSaveError.value = cause instanceof Error ? cause.message : '原始证据保存失败，可重试。'
   } finally {
     rawSaving.value = false
   }
@@ -352,7 +362,7 @@ onBeforeUnmount(() => {
       <p v-if="rawLoading" role="status">正在读取并核验 Raw…</p>
       <el-alert v-else-if="rawError" :title="rawError" type="error" :closable="false" />
       <pre v-else class="raw-payload">{{ rawText }}</pre>
-      <template v-if="verifiedMrRaw" #footer>
+      <template v-if="verifiedMrDownload" #footer>
         <p v-if="rawSaveNotice" role="status">{{ rawSaveNotice }}</p>
         <el-alert v-if="rawSaveError" :title="rawSaveError" type="error" :closable="false" />
         <el-button data-testid="native-vehicle-history-save-raw" :loading="rawSaving" @click="saveMrRaw">另存原始证据</el-button>
