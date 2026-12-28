@@ -258,11 +258,6 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
       const pageObservations = page.items.flatMap(item => item.observations.map(observation => ({
         ...observation, received_ns: String(item.received_ns), task_id: String(item.task_id), session_id: String(item.session_id),
       })))
-      observations.value = next ? [...(observations.value ?? []), ...pageObservations] : pageObservations
-      historyHasMore.value = page.has_more
-      historyCursor.value = page.has_more && page.next_cursor
-        ? { receivedNs: String(page.next_cursor.received_ns), taskId: String(page.next_cursor.task_id) } : null
-      if (!runtimeMode.value && page.items.length > 0) consumed.value = true
       const history = await getV2CollectionHistory({ siteId: snapshot.siteId, launchId: snapshot.launchId, operation: historyOperation,
         deviceId: selected.deviceId, addressId: selected.addressId }, { limit: 100, signal: controller.signal })
       if (!same(snapshot, revision) || controller.signal.aborted) return
@@ -272,6 +267,13 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
         || history.items.some(item => !validCollectionHistoryItem(item, snapshot))) {
         throw new Error('MR Mesh-Link Tasks / Raw History 范围无效，未显示数据')
       }
+      // Commit both reads together. A Tasks/Raw reconciliation failure must
+      // leave the last verified observations and cursor available for retry.
+      observations.value = next ? [...(observations.value ?? []), ...pageObservations] : pageObservations
+      historyHasMore.value = page.has_more
+      historyCursor.value = page.has_more && page.next_cursor
+        ? { receivedNs: String(page.next_cursor.received_ns), taskId: String(page.next_cursor.task_id) } : null
+      if (!runtimeMode.value && page.items.length > 0) consumed.value = true
       historyItems.value = history.items
     } catch (cause) {
       if (same(snapshot, revision) && !controller.signal.aborted) error.value = String(cause)
