@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from 'vue'
 import { Refresh } from '@element-plus/icons-vue'
 import NcDataTable from '../table/NcDataTable.vue'
 import type { NcTableColumn } from '../table/NcTableColumn'
@@ -11,7 +11,7 @@ import { getIntegerCatalogDevice, getIntegerRuntimeReady, listIntegerCatalogDevi
   integerQuickPingIdText, validIntegerId, quickPingHistoryTarget, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerQuickPingFact, type IntegerWireId } from '../../api/v2IntegerCatalog'
 import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFact, getEnrolledHeartbeatFact, getEnrolledHeartbeatRawEvidence, historyScopeMatches as scopeMatches, exactHistoryReceiptTime, historyReceiptUtc, type CopyHeartbeatFact, type HistoryCursor, type HistoryIndexItem, type HistoryIndexPage, type HistoryKind, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
 import { getIntegerHeartbeatFacts, integerHeartbeatIdText, type IntegerHeartbeatFact } from '../../api/v2IntegerHeartbeat'
-import { getCopySyslogHistory, getEnrolledSyslogHistory, readEnrolledSyslogRaw, type SyslogReplaySelection, type CopySyslogPage, type CopySyslogCursor, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
+import { enrolledSyslogRawDownloadRequest, getCopySyslogHistory, getEnrolledSyslogHistory, readEnrolledSyslogRaw, type SyslogReplaySelection, type CopySyslogPage, type CopySyslogCursor, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
 import { getLiveSyslogReplay, type LiveSyslogReplayPage } from '../../api/v2LiveSyslogReplay'
 import { getV2QuickPingHistoryRawEvidence, v2QuickPingHistoryRawDownloadRequest } from '../../api/v2CollectionHistory'
 import { historyPageClipboard } from './nativeHistoryPageClipboard'
@@ -80,8 +80,12 @@ const heartbeatRawPreview = ref<{ text: string; bytes: number }>()
 const heartbeatRawLoading = ref(false)
 const heartbeatRawError = ref(false)
 let heartbeatRawRequest: AbortController | undefined
-const syslogRawResult = ref<{ status: 'failed' } | { status: 'loaded'; text: string; bytes: number }>()
+const syslogRawResult = shallowRef<{ status: 'failed' } | {
+  status: 'loaded'; text: string; bytes: number; selection: SyslogReplaySelection; row: MappedSyslogFact; after?: CopySyslogCursor
+}>()
 const syslogRawLoading = ref(false)
+const syslogRawSaving = ref(false)
+const syslogRawSaveNotice = ref('')
 let syslogRawRequest: AbortController | undefined
 const copyNotice = ref('')
 const copying = ref(false)
@@ -338,6 +342,7 @@ function clearFacts() {
   heartbeatRawLoading.value = false; heartbeatRawError.value = false
   syslogRawRequest?.abort(); syslogRawRequest = undefined
   syslogRawResult.value = undefined; syslogRawLoading.value = false
+  syslogRawSaveNotice.value = ''
   detailScope.value = undefined
   factRequest?.abort(); factRequest = undefined; facts.value = []; heartbeatFact.value = undefined; historicalAddress.value = null; factEvidence.value = 'independent'
   factError.value = ''; factLoading.value = false
@@ -843,9 +848,12 @@ async function readSyslogRaw(row: MappedSyslogFact) {
   const stillCurrent = () => syslogRawRequest === controller && current(requested, controller)
   syslogRawLoading.value = true
   syslogRawResult.value = undefined
+  syslogRawSaveNotice.value = ''
   try {
     const bytes = await readEnrolledSyslogRaw(requested, row, { after, limit: 32, signal: controller.signal })
-    if (stillCurrent()) syslogRawResult.value = { status: 'loaded', text: new TextDecoder().decode(bytes), bytes: bytes.length }
+    if (stillCurrent()) syslogRawResult.value = {
+      status: 'loaded', text: new TextDecoder().decode(bytes), bytes: bytes.length, selection: requested, row, after,
+    }
   } catch {
     if (stillCurrent()) syslogRawResult.value = { status: 'failed' }
   } finally {
@@ -853,6 +861,32 @@ async function readSyslogRaw(row: MappedSyslogFact) {
       syslogRawRequest = undefined
       syslogRawLoading.value = false
     }
+  }
+}
+async function saveSyslogRaw() {
+  const preview = syslogRawResult.value
+  if (preview?.status !== 'loaded' || syslogRawSaving.value) return
+  const { selection, row, after } = preview
+  const stillCurrent = () => {
+    const binding = trustedScope()
+    return visible && !loading.value && binding?.siteId === selection.siteId && binding.launchId === selection.launchId
+      && syslogRawResult.value === preview && queryScope.value === selection && cursors.value[pageNumber.value] === after
+      && canReadSyslogRaw(row) && visibleSyslogItems.value.includes(row)
+  }
+  if (!stillCurrent()) return
+
+  syslogRawSaving.value = true
+  syslogRawSaveNotice.value = ''
+  const failure = 'Syslog 原始报文保存失败，可重试。'
+  try {
+    const result = await downloadBackendResource(enrolledSyslogRawDownloadRequest(selection, row, { after, limit: 32 }))
+    if (stillCurrent()) syslogRawSaveNotice.value = result.status === 'saved' ? '已核验并保存所选 Syslog 原始报文。'
+      : result.status === 'cancelled' ? '已取消保存 Syslog 原始报文。'
+      : result.status === 'started' ? '已发起保存，尚未确认完成。' : failure
+  } catch {
+    if (stillCurrent()) syslogRawSaveNotice.value = failure
+  } finally {
+    syslogRawSaving.value = false
   }
 }
 const syslogSourcePortLabel = t('ground.history.syslog_source_port', '实际来源端口')
@@ -1134,6 +1168,9 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <template v-else-if="syslogRawResult?.status === 'loaded'">
         <p>已核证 {{ syslogRawResult.bytes }} 字节 · UTF-8 预览</p>
         <pre class="history-raw-preview" data-testid="syslog-history-raw-preview">{{ syslogRawResult.text }}</pre>
+        <el-button v-if="trustedScope()" link :disabled="syslogRawSaving || loading" :loading="syslogRawSaving"
+          data-testid="syslog-history-raw-save" @click="saveSyslogRaw">另存原始报文</el-button>
+        <p v-if="syslogRawSaveNotice" role="status" data-testid="syslog-history-raw-save-status">{{ syslogRawSaveNotice }}</p>
       </template>
       <div class="timeline-controls"><el-button :disabled="loading || copying || !syslogPage.items.length" @click="copyCurrentPage">{{ focusedObservationKey ? '复制当前可见记录' : '复制当前页' }}</el-button><el-button :disabled="loading || pageNumber === 0" @click="readPage(pageNumber - 1, cursors[pageNumber - 1])">上一页</el-button><span>第 {{ pageNumber + 1 }} 页</span><el-button :disabled="loading || !syslogPage.has_more || syslogPage.next_cursor === null" @click="readPage(pageNumber + 1, syslogPage.next_cursor ?? undefined)">下一页</el-button></div>
     </section>
