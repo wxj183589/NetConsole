@@ -1,3 +1,4 @@
+import json
 from threading import Event
 
 import pytest
@@ -50,6 +51,16 @@ def test_native_ac_resource_capture_returns_bounded_raw_and_rows(monkeypatch):
     assert result.resources[0]["connection_time"] == "12-24 10:00:00"
     assert result.resources[0]["resolved_time"].endswith("12-24 10:00:00")
     assert [command for command, _ in session.commands] == list(capture.AC_RESOURCE_CAPTURE_COMMANDS)
+
+    outputs[capture.CONNECTION_RECORD_COMMAND] = ""
+    empty_session = Session()
+    empty_result = capture.capture_native_ac_fit_ap_resources(
+        capture.IntegerAcResourceCapture(8, 2, 3, 4, 5, "PRIMARY", empty_session.host),
+        session=empty_session, budget=ResourceBudget(),
+        sample=lambda: ResourceSample(ResourceBudget().disk_soft_bytes + 1), stop=Event(),
+    )
+    assert empty_result.resources[0]["connection_record_status"] == "unparseable"
+    assert json.loads(empty_result.raw_payload)[capture.CONNECTION_RECORD_COMMAND] == ""
 
 
 @pytest.mark.parametrize("bad_host", ["192.0.2.11"])
