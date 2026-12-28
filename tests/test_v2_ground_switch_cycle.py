@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from functools import partial
 from threading import Event
 from types import SimpleNamespace
@@ -11,6 +11,7 @@ from netconsole.application.rail_transit import v2_persistent_switch_ports as po
 from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
 from netconsole.backend import v2_catalog_switch_parent_child_adapter as switch_adapter
 from netconsole.backend import v2_ground_switch_cycle as ground
+from netconsole.backend import v2_product_local_source as local_source
 from netconsole.backend import v2_product_runtime_admission as admission
 from netconsole.backend import v2_product_switch_lldp_approval as fixed_lldp
 from netconsole.backend import v2_product_switch_ports_approval as fixed_ports
@@ -18,16 +19,20 @@ from netconsole.backend.v2_catalog_switch_collection_service import CatalogSwitc
 from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
 from netconsole.backend.v2_product_runtime_switch_lldp import ProductRuntimeSwitchLldpCoordinator
 from netconsole.backend.v2_product_runtime_switch_ports import ProductRuntimeSwitchPortCoordinator
+from netconsole.backend.v2_product_ssh_credentials import SshConfiguration
 from netconsole.backend.v2_product_switch_port_history import read_exact_switch_lldp_history, read_exact_switch_port_history
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+from netconsole.repositories.v2_persistent_device_import import create_device_import, preview_device_import
 from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 from test_v2_persistent_switch_lldp import _END, _HEADER, _ROW
 from test_v2_persistent_switch_ports import _INTERFACE, _LLDP, _OPTICAL
 from test_v2_product_runtime_optical import ordinary  # noqa: F401
+from test_v2_product_ssh_credentials import configured_store  # noqa: F401
+from test_v2_runtime_metadata_write import admitted  # noqa: F401
 
 
 _LLDP_OPERATION = "SWITCH_LLDP"
@@ -36,6 +41,21 @@ _PORT_OPERATION = "SWITCH_PORT_INVENTORY"
 
 def _selection(operation, device, address):
     return {"operation": operation, "device_id": str(device), "address_id": str(address)}
+
+
+def _use_native_fixture(monkeypatch):
+    for module in (lldp_raw, fixed_lldp, port_raw, fixed_ports):
+        if hasattr(module, "pin_persistent_windows_root"):
+            monkeypatch.setattr(module, "pin_persistent_windows_root", admission.pin_persistent_windows_root)
+        if hasattr(module, "_reserve_persistent_v2_collector"):
+            monkeypatch.setattr(module, "_reserve_persistent_v2_collector", admission._reserve_persistent_v2_collector)
+    for module in (lldp_raw, port_raw, ports):
+        monkeypatch.setattr(module, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    for module in (lldp_raw, port_raw):
+        original = module._publish_approved_empty_pair
+        monkeypatch.setattr(module, "_publish_approved_empty_pair", lambda *args, _original=original, **kwargs: _original(
+            *args, **kwargs, write_and_flush=lambda path, data: path.write_bytes(data),
+        ))
 
 
 @pytest.mark.parametrize("invalid", [
@@ -76,18 +96,7 @@ def test_ground_switch_cycle_reads_native_history_and_retries_exact_stop(ordinar
     credential_resolve = []
     budget = ResourceBudget()
 
-    for module in (lldp_raw, fixed_lldp, port_raw, fixed_ports):
-        if hasattr(module, "pin_persistent_windows_root"):
-            monkeypatch.setattr(module, "pin_persistent_windows_root", admission.pin_persistent_windows_root)
-        if hasattr(module, "_reserve_persistent_v2_collector"):
-            monkeypatch.setattr(module, "_reserve_persistent_v2_collector", admission._reserve_persistent_v2_collector)
-    for module in (lldp_raw, port_raw, ports):
-        monkeypatch.setattr(module, "runtime_mode", lambda: RuntimeMode.DESKTOP)
-    for module in (lldp_raw, port_raw):
-        original = module._publish_approved_empty_pair
-        monkeypatch.setattr(module, "_publish_approved_empty_pair", lambda *args, _original=original, **kwargs: _original(
-            *args, **kwargs, write_and_flush=lambda path, data: path.write_bytes(data),
-        ))
+    _use_native_fixture(monkeypatch)
     port_outputs = dict(zip(ports._COMMANDS, (_INTERFACE, _LLDP, _OPTICAL), strict=True))
     lldp_output = (_HEADER + _ROW + _END).decode()
 
@@ -192,3 +201,110 @@ def test_ground_switch_cycle_reads_native_history_and_retries_exact_stop(ordinar
             service.prepare(_LLDP_OPERATION, device, address, "e" * 32)
         assert successor.stop() is True
         assert len(connections) == 4
+
+
+@pytest.mark.parametrize("operation", [_LLDP_OPERATION, _PORT_OPERATION])
+@pytest.mark.parametrize("correct_during_prepare", [False, True])
+def test_ground_switch_cycle_rejects_same_id_address_correction(
+    admitted, configured_store, monkeypatch, operation, correct_during_prepare,
+):
+    runtime = admitted.owner
+    device, address = admitted.device, 1
+    before_ip, corrected_ip = "192.0.2.1", "192.0.2.4"
+    config = SshConfiguration(22, "synthetic-user", "synthetic-secret")
+    monkeypatch.setattr(local_source, "_write_marker_handle", lambda path, payload: path.write_bytes(payload))
+    monkeypatch.setattr(admission, "_write_marker_handle", lambda path, payload: path.write_bytes(payload))
+    _use_native_fixture(monkeypatch)
+    connections = []
+    port_outputs = dict(zip(ports._COMMANDS, (_INTERFACE, _LLDP, _OPTICAL), strict=True))
+
+    class Host:
+        host = corrected_ip
+
+        def send_command_timing(self, command, **_kwargs):
+            return (_HEADER + _ROW + _END).decode() if operation == _LLDP_OPERATION else port_outputs[command]
+
+    @contextmanager
+    def session(slot, *, credential_provider, **_kwargs):
+        assert credential_provider(slot).slot is slot
+        connections.append(slot.approved_address)
+        yield Host()
+
+    monkeypatch.setattr(fixed_lldp, "open_native_switch_ssh_session", session)
+    monkeypatch.setattr(fixed_ports, "open_native_switch_ssh_session", session)
+
+    def configure(site):
+        anchor = site.save_device("source anchor", kind="switch", org_id=admitted.line, primary_address="192.0.2.2")
+        with closing(site._open("static")) as db:
+            anchor_address, = db.execute("SELECT address_id FROM management_addresses WHERE device_id=?", (anchor,)).fetchone()
+        write_device_metadata(site, device, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
+        return anchor, anchor_address
+
+    with runtime.metadata_writer().open(runtime=runtime) as writer:
+        anchor, anchor_address = writer.mutate(configure, device_metadata=True)
+    runtime.register_local_source(anchor, anchor_address)
+    configured_store.save(device, address, config)
+    original_scope = configured_store.status(device, address)["scope_key"]
+
+    def correct_address():
+        source = f"名称\t类型\t主地址\t备用地址\nbefore\tswitch\t{corrected_ip}\t\n"
+        destination = (admitted.line, "line", "line", None)
+        with runtime.hold_site() as (site, _, __):
+            prepared = preview_device_import(site, source, destination, "DEVICE_NAME", "UPDATE_ONLY")
+        assert not prepared["errors"]
+        with runtime.metadata_writer().open(runtime=runtime) as writer:
+            writer.mutate(lambda site: create_device_import(
+                site, source, destination, prepared["preview_digest"], "DEVICE_NAME", "UPDATE_ONLY",
+            ))
+        target = runtime.preview_target(device, address)
+        assert (target.device_id, target.address_id, target.address, target.role) == (device, address, corrected_ip, "PRIMARY")
+        status = configured_store.status(device, address)
+        assert not status["configured"] and status["unreadable"] and status["scope_key"] != original_scope
+        with pytest.raises(PermissionError, match="scope changed"):
+            configured_store.resolve(device, address, expected_scope=original_scope)
+        configured_store.save(device, address, config, replace_existing=True, expected_scope=status["scope_key"])
+        assert configured_store.status(device, address)["configured"]
+
+    budget = ResourceBudget()
+
+    def sample():
+        return ResourceSample(budget.disk_soft_bytes + 1)
+
+    lldp = ProductRuntimeSwitchLldpCoordinator(runtime, _LLDP_OPERATION, budget=budget, sample=sample)
+    port = ProductRuntimeSwitchPortCoordinator(runtime, _PORT_OPERATION, budget=budget, sample=sample)
+    view = _ReadOnlySite(admitted.site.directory, admitted.site.site_id, Event(), domains=("static",))
+    selected = ((operation, device, address),)
+    with open_catalog_collection_scheduler(runtime_shared=True) as scheduler:
+        service = CatalogSwitchCollectionService(view, scheduler, lldp_owner=lldp, port_owner=port)
+        assert runtime.preview_target(device, address).address == before_ip
+        cycle = ground.reserve_ground_switch_cycle(service, runtime, selected)
+        tasks_before = (admitted.site.directory / "tasks.sqlite3").read_bytes()
+        raw_before = tuple((admitted.site.directory / "raw").rglob("*"))
+        if not correct_during_prepare:
+            correct_address()
+        with monkeypatch.context() as patch:
+            if correct_during_prepare:
+                allocate = runtime.allocate_target
+
+                def correct_before_binding(*args, **kwargs):
+                    correct_address()
+                    return allocate(*args, **kwargs)
+
+                patch.setattr(runtime, "allocate_target", correct_before_binding)
+            results, fault = cycle.run_round()
+        assert not connections
+        with runtime.hold_site() as (site, _, __), closing(site._open("static")) as db:
+            assert db.execute("SELECT 1 FROM source_device_bindings WHERE device_id=?", (device,)).fetchone() is None
+        assert (admitted.site.directory / "tasks.sqlite3").read_bytes() == tasks_before
+        assert tuple((admitted.site.directory / "raw").rglob("*")) == raw_before
+        assert fault == "SWITCH_ROUND_UNCONFIRMED"
+        assert results == [{"owner": "switch_collection", "status": "UNCONFIRMED", "items": []}]
+        with pytest.raises(RuntimeError, match="occupied"):
+            ground.reserve_ground_switch_cycle(service, runtime, selected)
+        assert cycle.stop() is True
+        successor = ground.reserve_ground_switch_cycle(service, runtime, selected)
+        assert cycle.stop() is True
+        renewed, fault = successor.run_round()
+        assert fault is None and renewed[0]["status"] == "COMPLETED"
+        assert connections == [corrected_ip]
+        assert successor.stop() is True

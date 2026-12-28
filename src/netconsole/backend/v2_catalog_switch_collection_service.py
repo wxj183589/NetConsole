@@ -8,6 +8,7 @@ from netconsole.backend.v2_product_runtime_switch_ports import ProductRuntimeSwi
 from netconsole.backend.v2_product_switch_cycle import SwitchCollectionCycle
 from netconsole.core.v2_collection_scheduler import CollectionScheduler
 from netconsole.core.v2_integer_identity import require_id
+from netconsole.repositories.v2_product_runtime_targets import RuntimeTargetPreview
 
 
 _OWNER_TYPES = {
@@ -66,7 +67,7 @@ class CatalogSwitchCollectionService:
         if self._cycle is not None and device_id in self._cycle.devices:
             raise PermissionError("switch device is reserved by a collection cycle")
 
-    def reserve_cycle(self, targets):
+    def reserve_cycle(self, targets, *, expected_targets=None):
         """Reserve one or two exact devices across both switch operations."""
         if type(targets) is not tuple or not 1 <= len(targets) <= 4:
             raise ValueError("bounded switch cycle targets required")
@@ -84,6 +85,15 @@ class CatalogSwitchCollectionService:
             selections.add((operation, device_id))
         if len(addresses) > 2:
             raise ValueError("switch cycle requires at most two devices")
+        previews = {} if expected_targets is None else dict(expected_targets)
+        if expected_targets is not None and (
+            previews.keys() != addresses.items()
+            or any(type(preview) is not RuntimeTargetPreview for preview in previews.values())
+        ):
+            raise ValueError("exact preview required for each reserved switch selection")
+        reserved_targets = tuple(
+            (operation, device, address, previews.get((device, address))) for operation, device, address in targets
+        )
         devices = frozenset(addresses)
         with self._lock:
             if not self.site.active():
@@ -92,7 +102,7 @@ class CatalogSwitchCollectionService:
                 devices & owner.unresolved_switch_devices() for owner in self._owners.values() if owner is not None
             ):
                 raise RuntimeError("switch cycle or device already occupied")
-            self._cycle = SwitchCollectionCycle(self, targets, devices)
+            self._cycle = SwitchCollectionCycle(self, reserved_targets, devices)
             return self._cycle
 
     def _require_cycle(self, cycle):
