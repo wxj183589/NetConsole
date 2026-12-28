@@ -16,6 +16,8 @@ export interface AcFitApConnectionObservation {
   session_id: string
   observed_at_ns: string
   reason: string | null
+  raw_receipt_sha256: string | null
+  fact_count: number | null
   record: { ap_name: string; apid: string; state: string; ip: string | null; device_time: string } | null
 }
 

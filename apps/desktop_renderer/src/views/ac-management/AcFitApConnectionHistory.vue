@@ -2,7 +2,11 @@
 import { onBeforeUnmount, ref, watch } from 'vue'
 import {
   getAcFitApConnectionHistoryPage, type AcFitApConnectionHistoryPage, type AcFitApConnectionHistoryTarget,
+  type AcFitApConnectionObservation,
 } from '../../api/v2AcFitApConnectionHistory'
+import { getV2CollectionTaskStatus } from '../../api/v2CollectionHistory'
+import { validIntegerId } from '../../api/v2IntegerCatalog'
+import { downloadBackendResource } from '../../platform/runtime'
 
 const props = defineProps<{ target: AcFitApConnectionHistoryTarget; apName: string; acName: string }>()
 const emit = defineEmits<{ close: [] }>()
@@ -13,8 +17,11 @@ const observations = ref<AcFitApConnectionHistoryPage['observations']>([])
 const loading = ref(false)
 const error = ref('')
 const days = ref(1)
+const saving = ref<string>()
+const saveNotice = ref('')
 let beforeNs = ''
 let request: AbortController | undefined
+let saveCheck: AbortController | undefined
 
 const reasons: Record<string, string> = {
   RAW_EVIDENCE_UNAVAILABLE: '原始证据缺失或核验失败',
@@ -30,10 +37,62 @@ function observationTime(value: string) {
   return new Date(Number(BigInt(value) / 1_000_000n)).toLocaleString()
 }
 
+function canSaveRaw(row: AcFitApConnectionObservation): row is AcFitApConnectionObservation & { raw_receipt_sha256: string } {
+  return !!row.record && row.reason === null && validIntegerId(row.task_id) && validIntegerId(row.session_id)
+    && typeof row.raw_receipt_sha256 === 'string' && /^[a-f0-9]{64}$/.test(row.raw_receipt_sha256)
+    && typeof row.fact_count === 'number' && Number.isSafeInteger(row.fact_count) && row.fact_count > 0
+}
+
+function resetSave() {
+  saveCheck?.abort()
+  saveCheck = undefined
+  saving.value = undefined
+  saveNotice.value = ''
+}
+
+async function saveRaw(row: AcFitApConnectionObservation) {
+  if (saving.value || !visible.value || !observations.value.includes(row) || !canSaveRaw(row)) return
+  const target = props.target
+  const active = saveCheck = new AbortController()
+  const isCurrent = () => !active.signal.aborted && visible.value && props.target === target && observations.value.includes(row)
+  const { siteId, launchId } = target
+  saving.value = row.task_id
+  saveNotice.value = ''
+  error.value = ''
+  try {
+    const status = await getV2CollectionTaskStatus({ siteId, launchId }, row.task_id, active.signal)
+    if (!isCurrent()) return
+    if (status?.site_id !== siteId || status.launch_id !== launchId || status.operation !== 'AC_FIT_AP_RESOURCES'
+      || status.task_id !== row.task_id || status.session_id !== row.session_id || status.state !== 'COMPLETED'
+      || status.outcome !== 'OBSERVED' || status.fact_count !== row.fact_count || status.completed_at_ns !== row.observed_at_ns) {
+      error.value = '任务回读与该条 AC/FIT-AP 历史不一致，未保存 Raw。'
+      return
+    }
+    const result = await downloadBackendResource({
+      apiPath: '/api/v2/integer/tasks/history/' + row.task_id + '/raw',
+      query: { site_id: siteId, requested_launch_id: launchId, session_id: row.session_id, receipt_sha256: row.raw_receipt_sha256 },
+      suggestedName: 'netconsole-v2-task-' + row.task_id + '.raw',
+      filters: [{ name: 'V2 Raw 文件', extensions: ['raw'] }],
+    })
+    if (!isCurrent()) return
+    if (result.status === 'saved') saveNotice.value = 'Raw 已保存。'
+    else if (result.status === 'started') saveNotice.value = '浏览器已开始下载。'
+    else if (result.status === 'failed') error.value = result.error || 'Raw 保存失败，可重试。'
+  } catch (cause) {
+    if (isCurrent()) error.value = cause instanceof Error ? cause.message : 'Raw 保存失败，可重试。'
+  } finally {
+    if (saveCheck === active) {
+      saveCheck = undefined
+      saving.value = undefined
+    }
+  }
+}
+
 async function load(next = false) {
   request?.abort()
   const active = request = new AbortController()
   if (!next) {
+    resetSave()
     beforeNs = String(BigInt(Date.now()) * 1_000_000n)
     page.value = undefined
     observations.value = []
@@ -60,10 +119,14 @@ watch(() => [props.target, days.value], () => void load(), { immediate: true })
 watch(visible, (value) => {
   if (!value) {
     request?.abort()
+    resetSave()
     emit('close')
   }
 })
-onBeforeUnmount(() => request?.abort())
+onBeforeUnmount(() => {
+  request?.abort()
+  resetSave()
+})
 </script>
 
 <template>
@@ -79,10 +142,11 @@ onBeforeUnmount(() => request?.abort())
       </select>
     </label>
     <p v-if="loading" role="status">正在核实采集证据…</p>
+    <p v-if="saveNotice" role="status">{{ saveNotice }}</p>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
     <div v-if="page" class="connection-history-table" data-testid="ac-fit-ap-connection-history">
       <table v-if="observations.length">
-        <thead><tr><th>采集时间</th><th>当次 AP / APID</th><th>连接记录状态</th><th>记录 IP</th><th>设备记录时间</th><th>任务 / 会话</th></tr></thead>
+        <thead><tr><th>采集时间</th><th>当次 AP / APID</th><th>连接记录状态</th><th>记录 IP</th><th>设备记录时间</th><th>任务 / 会话</th><th>证据</th></tr></thead>
         <tbody>
           <tr v-for="row in observations" :key="row.task_id">
             <td>{{ observationTime(row.observed_at_ns) }}</td>
@@ -94,6 +158,8 @@ onBeforeUnmount(() => request?.abort())
             </template>
             <td v-else colspan="4">{{ reasons[row.reason || ''] || '证据不可用' }}</td>
             <td>{{ row.task_id }} / {{ row.session_id }}</td>
+            <td><el-button v-if="canSaveRaw(row)" type="primary" link :disabled="saving !== undefined"
+              @click="saveRaw(row)">{{ saving === row.task_id ? '保存中…' : '另存当次 AC Raw' }}</el-button></td>
           </tr>
         </tbody>
       </table>
