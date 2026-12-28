@@ -62,10 +62,57 @@ def test_configuration_save_requires_durable_attempt_and_never_reissues_it(appro
     assert sent == ["save force"]
 
 
+@pytest.mark.parametrize(
+    ("kind", "software_version", "profile_id"),
+    (
+        ("ac", "H3C Comware Version 7.1.070", "h3c.comware.v7.wireless_controller.config-save-force.v1"),
+        ("ac", "H3C Comware Version 9.1.081", "h3c.comware.v9.wireless_controller.config-save-force.v1"),
+        ("switch", "H3C Comware Version 7.1.070", "h3c.comware.v7.switch.config-save-force.v1"),
+        ("switch", "H3C Comware Version 9.1.081", "h3c.comware.v9.switch.config-save-force.v1"),
+        ("mr", "H3C Comware Version 7.1.070", "h3c.comware.v7.mobile_router.config-save-force.v1"),
+        ("mr", "H3C Comware Version 9.1.081", "h3c.comware.v9.mobile_router.config-save-force.v1"),
+    ),
+)
+@pytest.mark.parametrize(
+    "reply",
+    (
+        "Save the current configuration successfully.",
+        "Validating file. Please wait....\r\n"
+        "Saved the current configuration to mainboard device successfully.",
+        "save force\r\n"
+        "Validating file. Please wait....\r\n"
+        "Saving docker files need some time.\r\n"
+        "Saving docker files............\r\n"
+        "Done.\r\n"
+        "Saved the current configuration to mainboard device successfully.\r\n"
+        "[AC]\r\n",
+    ),
+)
+def test_declared_h3c_profiles_accept_only_documented_save_success_replies(
+    approved_save, kind, software_version, profile_id, reply,
+):
+    run, sent, _, _ = approved_save
+
+    result = run(
+        reply, kind=kind, software_version=software_version, approved_profile_id=profile_id,
+    )
+
+    assert result.outcome == "OBSERVED"
+    assert sent == ["save force"]
+
+
 @pytest.mark.parametrize("reply, sequence, code", [
     (TimeoutError("disconnected"), 1, "COMMAND_RESPONSE_UNAVAILABLE"),
     ("<switch>", 2, "COMMAND_RESULT_NOT_CONFIRMED"),
     ("Save the current configuration successfully.\r\nError: save failed", 2, "COMMAND_RESULT_NOT_CONFIRMED"),
+    ("Saved the current configuration to mainboard device successfully.\r\nunexpected warning", 2, "COMMAND_RESULT_NOT_CONFIRMED"),
+    ("Configuration is saved to device successfully.", 2, "COMMAND_RESULT_NOT_CONFIRMED"),
+    ("Saved the current configuration of context Admin to mainboard device successfully.", 2, "COMMAND_RESULT_NOT_CONFIRMED"),
+    ("Saved the current configuration of mdc Admin to mainboard device successfully.", 2, "COMMAND_RESULT_NOT_CONFIRMED"),
+    ("[AC] save force\r\n% Invalid input detected at '^' marker.\r\n"
+     "Saved the current configuration to mainboard device successfully.", 2, "COMMAND_RESULT_NOT_CONFIRMED"),
+    ("Save the current configuration successfully.\r\n"
+     "Saved the current configuration to mainboard device successfully.", 2, "COMMAND_RESULT_NOT_CONFIRMED"),
 ])
 def test_send_outcome_is_unconfirmed_without_a_positive_reply(approved_save, reply, sequence, code, tmp_path):
     run, sent, _, _ = approved_save
