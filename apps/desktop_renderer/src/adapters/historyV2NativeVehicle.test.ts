@@ -58,6 +58,16 @@ describe('native vehicle History V2 timeline adapter', () => {
     expect(result.source_mode).toBe('archive-read-only')
   })
 
+  it('uses the clipped assignment window and its exclusive end at nanosecond precision', () => {
+    const start = '2026-12-22T06:00:00.000000000Z'
+    const last = '2026-12-22T17:59:59.999999999Z'
+    expect(nativeVehicleHistoryTimelineResult(page([item(start), item(last)]), query).events).toHaveLength(2)
+    for (const outside of ['2026-12-22T05:59:59.999999999Z', '2026-12-22T18:00:00.000000000Z']) {
+      expect(() => nativeVehicleHistoryTimelineResult(page([item(outside)]), query))
+        .toThrow('outside the selected receive-time window')
+    }
+  })
+
   it('accepts MR facts without RTT and preserves their exact Raw receipt identity', () => {
     const mrItem = {
       ...item('2026-12-22T12:34:56.123456789Z'),

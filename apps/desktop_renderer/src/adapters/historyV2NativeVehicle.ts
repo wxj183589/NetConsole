@@ -140,7 +140,7 @@ export function nativeVehicleHistoryTimelineResult(
   const events = page.items.map(nativeVehicleHistoryTimelineEvent)
   if (events.some(event => {
     const timestamp = timeNanos(event.timestamp)
-    return timestamp < start || timestamp >= end
+    return timestamp < pageStart || timestamp >= pageEnd
   })) {
     throw new Error('Native vehicle History timeline item is outside the selected receive-time window')
   }

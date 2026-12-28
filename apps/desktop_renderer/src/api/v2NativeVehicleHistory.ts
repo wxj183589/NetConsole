@@ -75,6 +75,16 @@ function isSequence(kind: NativeVehicleHistoryKind, value: unknown): value is In
   return kind === 'QUICK_PING' ? value === 0 || isId(value) : isId(value)
 }
 
+function matchesAssignment(location: NativeVehicleHistoryItem['vehicle_location'], query: NativeVehicleHistoryQuery): boolean {
+  const { status, vehicle_id, fleet_code, assignment_ids } = location
+  if (status === 'MATCHED') {
+    return String(vehicle_id) === query.vehicleId
+      && assignment_ids.length === 1 && String(assignment_ids[0]) === query.assignmentId
+  }
+  return vehicle_id === null && fleet_code === null
+    && (status === 'AMBIGUOUS' ? assignment_ids.length > 0 : assignment_ids.length === 0)
+}
+
 function isItem(value: unknown, kind: NativeVehicleHistoryKind): value is NativeVehicleHistoryItem {
   if (!value || typeof value !== 'object') return false
   const item = value as NativeVehicleHistoryItem
@@ -137,8 +147,7 @@ export async function getNativeVehicleHistory(query: NativeVehicleHistoryQuery, 
     || String(page.vehicle_id) !== query.vehicleId || String(page.assignment_id) !== query.assignmentId
     || page.kind !== query.kind || !Array.isArray(page.items) || page.items.length > (query.limit ?? 32)
     || typeof page.has_more !== 'boolean' || (page.has_more !== !!page.next_cursor)
-    || page.items.some((item) => !isItem(item, query.kind)
-      || item.vehicle_location.status === 'AMBIGUOUS' && item.vehicle_location.vehicle_id !== null)
+    || page.items.some((item) => !isItem(item, query.kind) || !matchesAssignment(item.vehicle_location, query))
     || page.next_cursor !== null && (('received_ns' in page.next_cursor)
       ? (query.kind !== 'MR_MESH_LINK' && query.kind !== 'MR_MESH_SWITCH_HISTORY' && query.kind !== 'MR_CHANNEL_BUSY')
         || !/^[1-9][0-9]{0,19}$/.test(page.next_cursor.received_ns) || !isId(page.next_cursor.task_id)

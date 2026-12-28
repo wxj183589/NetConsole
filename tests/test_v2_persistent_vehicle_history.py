@@ -354,6 +354,13 @@ def test_vehicle_mr_history_route_uses_local_source_and_nanosecond_task_cursor(m
             path, params=params | {"after_received_utc": "2026-12-01T12:00:00.000Z"},
             headers={"x-netconsole-session": "s" * 32},
         )
+        for invalid_range in (
+            {"received_from": params["received_before"]},
+            {"after_received_ns": "9223372036854775808"},
+            {"after_received_ns": "1796169600000000000"},  # Exactly at the exclusive end.
+        ):
+            assert client.get(path, params=params | invalid_range,
+                              headers={"x-netconsole-session": "s" * 32}).status_code == 400
 
     assert response.status_code == 200, response.text
     assert invalid.status_code == 400
