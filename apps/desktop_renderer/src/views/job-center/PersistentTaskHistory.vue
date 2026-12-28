@@ -2,6 +2,7 @@
 import { onBeforeUnmount, onDeactivated, ref } from 'vue'
 import { getRuntimeConfig,downloadBackendResource } from '../../platform/runtime'
 import { apiErrorDetail } from '../../api/client'
+import { getV2PersistedTaskRawEvidence } from '../../api/v2CollectionHistory'
 import { readPersistedTaskHistory, readExactSwitchHistory, taskHistoryOperations, taskHistoryStates, taskHistoryTimeKinds, type TaskHistoryTimeKind, type PersistedTaskRow, type TaskHistoryTarget, type ExactPortHistory } from '../../api/v2PersistentTaskHistory'
 import { getIntegerQuickPingHistory, integerQuickPingIdText, quickPingHistoryTarget, quickPingScopeMatches, type IntegerWireId } from '../../api/v2IntegerCatalog'
 import { validateQuickPingHistoryFacts } from '../devices/v2QuickPingHistoryChart'
@@ -32,9 +33,23 @@ function clearPortHistory(){portRequest?.abort();portRequest=undefined;portHisto
 const configContent=ref<NativeConfigContent>(),configError=ref(''),configLoading=ref(false)
 let configRequest:AbortController|undefined
 function clearConfigContent(){configRequest?.abort();configRequest=undefined;configContent.value=undefined;configError.value='';configLoading.value=false}
+const acConnectionCommand = 'display wlan ap all connection-record'
+const acConnectionPreviewLimit = 8192
+const acConnectionPreview = ref<{ row: PersistedTaskRow; text?: string; truncated: boolean }>()
+const acConnectionLoading = ref<PersistedTaskRow>()
+const acConnectionError = ref(false)
+let acConnectionRequest: AbortController | undefined
+function clearAcConnection() {
+  acConnectionRequest?.abort()
+  acConnectionRequest = undefined
+  acConnectionLoading.value = undefined
+  acConnectionPreview.value = undefined
+  acConnectionError.value = false
+}
 let generation=0
 let active: AbortController | undefined
 function reset() {
+  clearAcConnection()
   clearPortHistory();clearConfigContent();generation++;savingRaw.value=rawNotice.value='';quickPingRawReceipts.value={};loadingQuickPingRaw.value=''
   active?.abort()
   active = undefined
@@ -51,6 +66,7 @@ function selectedTime() {
   return {kind:timeKind.value,from:from.toISOString(),before:before.toISOString()}
 }
 async function query(cursor:IntegerWireId | null, direction:'first'|'next'|'previous') {
+  clearAcConnection()
   clearPortHistory();clearConfigContent();generation++;rawNotice.value='';savingRaw.value='';quickPingRawReceipts.value={};loadingQuickPingRaw.value=''
   active?.abort()
   const controller = new AbortController()
@@ -133,6 +149,47 @@ async function saveRaw(row:PersistedTaskRow){
     if(current())rawNotice.value=result.status==='saved'?'已校验并保存所选历史 Raw':result.status==='cancelled'?'已取消保存历史 Raw':'历史 Raw 保存未确认，请核对证据。'
   }catch{if(current())rawNotice.value='历史 Raw 保存未确认，请核对证据。'}
   finally{if(current())savingRaw.value=''}
+}
+function canReadAcConnection(row: PersistedTaskRow) {
+  return !props.copyReadonly && !props.closedRawReplay && row.operation === 'AC_FIT_AP_RESOURCES'
+    && row.device_id !== null && row.address_id !== null && row.role !== null
+    && row.completed_at_ns !== null && typeof row.raw_receipt_sha256 === 'string'
+}
+async function openAcConnection(row: PersistedTaskRow) {
+  const scope = { siteId: props.siteId, launchId: props.launchId }
+  const scopeMatches = () => {
+    const runtime = getRuntimeConfig().integerPersistentReadOnly
+    return runtime?.siteId === scope.siteId && runtime.launchId === scope.launchId
+      && props.siteId === scope.siteId && props.launchId === scope.launchId
+  }
+  const receipt = row.raw_receipt_sha256
+  if (loading.value || acConnectionLoading.value === row || !rows.value.includes(row)
+    || !canReadAcConnection(row) || !receipt || !scopeMatches()) return
+  clearAcConnection()
+  const request = acConnectionRequest = new AbortController()
+  const current = () => acConnectionRequest === request && !request.signal.aborted
+    && scopeMatches() && canReadAcConnection(row) && rows.value.includes(row) && row.raw_receipt_sha256 === receipt
+  acConnectionLoading.value = row
+  try {
+    const payload = await getV2PersistedTaskRawEvidence(scope, String(row.task_id), String(row.session_id), receipt, request.signal)
+    if (!current()) return
+    // Decode the stored command-to-text envelope without interpreting AP identities or Facts.
+    const outputs: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(payload))
+    if (!outputs || typeof outputs !== 'object' || Array.isArray(outputs)) throw new Error('AC Raw 命令封装无效')
+    const entries = Object.entries(outputs)
+    if (!entries.length || entries.some(([command, output]) => !command || typeof output !== 'string')) {
+      throw new Error('AC Raw 命令封装无效')
+    }
+    const text = (outputs as Record<string, string>)[acConnectionCommand]
+    acConnectionPreview.value = { row, text: text?.slice(0, acConnectionPreviewLimit), truncated: (text?.length ?? 0) > acConnectionPreviewLimit }
+  } catch {
+    if (current()) acConnectionError.value = true
+  } finally {
+    if (acConnectionRequest === request) {
+      acConnectionRequest = undefined
+      acConnectionLoading.value = undefined
+    }
+  }
 }
 async function loadQuickPingRawReceipts(row:PersistedTaskRow){
   const scope=getRuntimeConfig().integerPersistentReadOnly,task=integerQuickPingIdText(row.task_id),session=integerQuickPingIdText(row.session_id)
@@ -223,12 +280,27 @@ onDeactivated(leave)
         <td>{{taskHistoryStates[row.state]}}</td><td>{{row.outcome || (row.quick_ping_fact_evidence==='COMMITTED_HISTORY'?'已提交 History':row.quick_ping_fact_evidence==='UNAVAILABLE'?'Facts 证据缺失或不一致':'—')}}<span v-if="row.fact_count!==null"> · {{row.operation==='SYSLOG'&&row.outcome==='DRAIN_UNCONFIRMED'?'已记录 Raw 条目数（未封存 / Facts 未确认）':row.operation==='SYSLOG'&&row.outcome==='RAW_ONLY'?'Raw 封段记录数（Facts 未确认）':'Facts'}} {{row.fact_count}}</span></td>
         <td>{{displayTime(row.admitted_at_ns)}}<small v-if="row.first_probe_received_at">首条探测：{{row.first_probe_received_at}}</small></td>
         <td>{{displayTime(row.completed_at_ns)}}<small v-if="row.last_probe_received_at">末条探测：{{row.last_probe_received_at}}</small></td>
-        <td v-if="!copyReadonly||closedRawReplay"><template v-if="!copyReadonly"><el-button v-if="!closedRawReplay&&row.operation==='CONFIG_SNAPSHOT'&&row.state==='COMPLETED'&&row.outcome==='OBSERVED'&&row.fact_count===2&&row.raw_receipt_sha256&&row.device_id!==null&&row.address_id!==null&&row.role!==null" data-testid="v2-task-config-facts" :disabled="loading||configLoading" :loading="configLoading" @click="openConfigSnapshot(row)">查看配置 Facts</el-button><el-button v-if="!closedRawReplay&&row.operation==='SWITCH_PORT_INVENTORY'&&row.state==='COMPLETED'&&row.outcome==='OBSERVED'&&row.raw_receipt_sha256" data-testid="v2-task-switch-port-facts" :disabled="loading||portLoading" @click="openPortHistory(row)">查看端口明细</el-button><el-button v-if="!closedRawReplay&&row.operation==='SWITCH_LLDP'&&row.state==='COMPLETED'&&row.outcome==='OBSERVED'&&row.raw_receipt_sha256" data-testid="v2-task-switch-lldp-neighbors" :disabled="loading||portLoading" @click="openPortHistory(row)">查看 LLDP 邻居</el-button></template><el-button v-if="row.raw_receipt_sha256" data-testid="v2-persisted-task-raw" :disabled="loading||!!savingRaw" :loading="savingRaw===String(row.task_id)" @click="saveRaw(row)">{{row.operation==='SYSLOG'?'校验并保存完整原始封段':row.state==='CANCELLED'?'校验并保存已取消任务 Raw':'校验并保存 Raw'}}</el-button><template v-else-if="!closedRawReplay&&row.operation==='QUICK_PING'&&row.state==='COMPLETED'&&row.quick_ping_fact_evidence==='COMMITTED_HISTORY'"><el-button v-if="!quickPingRawReceipts[String(row.session_id)]" data-testid="v2-quick-ping-raw-receipts" :disabled="loading||!!loadingQuickPingRaw||!!savingRaw" :loading="loadingQuickPingRaw===String(row.session_id)" @click="loadQuickPingRawReceipts(row)">查看探测 Raw</el-button><el-button v-for="receipt in quickPingRawReceipts[String(row.session_id)]||[]" :key="receipt.sequence" :data-testid="`v2-quick-ping-raw-${receipt.sequence}`" :disabled="loading||!!savingRaw" :loading="savingRaw===`${row.session_id}:${receipt.sequence}`" @click="saveQuickPingRaw(row,receipt)">保存探测 {{receipt.sequence+1}} Raw</el-button></template><span v-else>未登记可核证 Raw</span></td>
+        <td v-if="!copyReadonly||closedRawReplay">
+          <el-button v-if="canReadAcConnection(row)" data-testid="v2-task-ac-connection-raw" :disabled="loading||acConnectionLoading===row"
+            :loading="acConnectionLoading===row" @click="openAcConnection(row)">查看 AC 连接记录回显</el-button>
+          <template v-if="!copyReadonly"><el-button v-if="!closedRawReplay&&row.operation==='CONFIG_SNAPSHOT'&&row.state==='COMPLETED'&&row.outcome==='OBSERVED'&&row.fact_count===2&&row.raw_receipt_sha256&&row.device_id!==null&&row.address_id!==null&&row.role!==null" data-testid="v2-task-config-facts" :disabled="loading||configLoading" :loading="configLoading" @click="openConfigSnapshot(row)">查看配置 Facts</el-button><el-button v-if="!closedRawReplay&&row.operation==='SWITCH_PORT_INVENTORY'&&row.state==='COMPLETED'&&row.outcome==='OBSERVED'&&row.raw_receipt_sha256" data-testid="v2-task-switch-port-facts" :disabled="loading||portLoading" @click="openPortHistory(row)">查看端口明细</el-button><el-button v-if="!closedRawReplay&&row.operation==='SWITCH_LLDP'&&row.state==='COMPLETED'&&row.outcome==='OBSERVED'&&row.raw_receipt_sha256" data-testid="v2-task-switch-lldp-neighbors" :disabled="loading||portLoading" @click="openPortHistory(row)">查看 LLDP 邻居</el-button></template><el-button v-if="row.raw_receipt_sha256" data-testid="v2-persisted-task-raw" :disabled="loading||!!savingRaw" :loading="savingRaw===String(row.task_id)" @click="saveRaw(row)">{{row.operation==='SYSLOG'?'校验并保存完整原始封段':row.state==='CANCELLED'?'校验并保存已取消任务 Raw':'校验并保存 Raw'}}</el-button><template v-else-if="!closedRawReplay&&row.operation==='QUICK_PING'&&row.state==='COMPLETED'&&row.quick_ping_fact_evidence==='COMMITTED_HISTORY'"><el-button v-if="!quickPingRawReceipts[String(row.session_id)]" data-testid="v2-quick-ping-raw-receipts" :disabled="loading||!!loadingQuickPingRaw||!!savingRaw" :loading="loadingQuickPingRaw===String(row.session_id)" @click="loadQuickPingRawReceipts(row)">查看探测 Raw</el-button><el-button v-for="receipt in quickPingRawReceipts[String(row.session_id)]||[]" :key="receipt.sequence" :data-testid="`v2-quick-ping-raw-${receipt.sequence}`" :disabled="loading||!!savingRaw" :loading="savingRaw===`${row.session_id}:${receipt.sequence}`" @click="saveQuickPingRaw(row,receipt)">保存探测 {{receipt.sequence+1}} Raw</el-button></template><span v-else>未登记可核证 Raw</span></td>
       </tr></tbody>
     </table>
     <p v-else-if="loaded">本页没有匹配记录。{{next!==null?'可继续查询下一页。':''}}</p>
     <p v-if="portError" role="alert">{{portError}}</p>
     <p v-if="configError" role="alert">{{configError}}</p>
+    <p v-if="acConnectionError" role="alert">所选 AC 任务的连接记录原始回显无法核实。</p>
+    <section v-if="acConnectionPreview" data-testid="v2-task-ac-connection-preview">
+      <h4>AC 连接记录原始回显</h4>
+      <p>Task {{acConnectionPreview.row.task_id}} · Session {{acConnectionPreview.row.session_id}} · AC {{acConnectionPreview.row.device_id}}
+        · 地址 ID {{acConnectionPreview.row.address_id}} · 采集时{{acConnectionPreview.row.role === 'BACKUP' ? '备用' : '主用'}}</p>
+      <el-button @click="clearAcConnection">关闭回显</el-button>
+      <p><code>{{acConnectionCommand}}</code></p>
+      <p v-if="acConnectionPreview.text === undefined">该历史任务的 Raw 未保留此命令回显。</p>
+      <p v-else-if="acConnectionPreview.text === ''">此命令的原始回显为空。</p>
+      <pre v-else class="ac-connection-output">{{acConnectionPreview.text}}</pre>
+      <p v-if="acConnectionPreview.truncated">回显预览已截断，可保存完整 Raw。</p>
+    </section>
     <section v-if="configContent" data-testid="v2-task-config-detail">
       <h4>所选历史任务配置 Facts（非 Current）</h4>
       <p>Task {{configContent.task_id}} · 设备 {{configContent.device_id}} · 地址 {{configContent.address_id}} · {{displayTime(configContent.observed_at_ns)}}</p>
@@ -261,5 +333,6 @@ onDeactivated(leave)
 .history-controls select,.history-controls input { margin-left:5px; font:inherit; color:var(--el-text-color-primary); background:var(--el-fill-color-blank); border:1px solid var(--el-border-color); padding:4px; }
 .history-table { width:100%; border-collapse:collapse; text-align:left; }
 .history-table small { display:block; }
+.ac-connection-output { max-height: 300px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .history-table th,.history-table td { padding:8px; border-bottom:1px solid var(--el-border-color); }
 </style>
