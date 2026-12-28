@@ -2,7 +2,7 @@
 from contextlib import closing, contextmanager, ExitStack
 from hashlib import sha256
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from sqlite3 import DatabaseError
 
 from netconsole.application.rail_transit.v2_persistent_switch_lldp import ApprovedSwitchLldpSlot
@@ -21,7 +21,7 @@ from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoord
 from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator, BoundedSwitchPreparations
 from netconsole.core.v2_integer_identity import encode_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task,
+    CollectionAdmission, CollectionHistoryItem, admit_collection_task, finish_collection_task, read_collection_task,
     read_collection_history, read_collection_history_task, read_collection_raw_evidence,
     validate_collection_history_tasks_binding, _read_completed_raw_binding,
 )
@@ -131,6 +131,69 @@ class RuntimeSwitchPortOwner(RuntimeFiniteSshDrainOwner, ProductSwitchPortOwner)
                 # records DRAIN_UNCONFIRMED and keeps its separate exit probe.
                 self._pending_closed_index = _PendingSwitchPortIndex(admission, index_ids, witness, error_code)
             raise
+
+    def _record_close_failure(self, grant, admission, index_ids, witness, *, observed_at_ns):
+        try:
+            super()._record_close_failure(grant, admission, index_ids, witness, observed_at_ns=observed_at_ns)
+        except (OSError, RuntimeError, ValueError, DatabaseError):
+            probe = self._exit_probe
+            if probe is not None:
+                # The drain calls this after checking the original parked device lease.
+                def confirm_exit_and_index():
+                    return probe() and self._recover_close_index(grant, admission, index_ids, witness, observed_at_ns)
+
+                self._exit_probe = confirm_exit_and_index
+            raise
+
+    def _recover_close_index(self, original_grant, admission, index_ids, witness, observed_at_ns):
+        runtime = self._runtime_admission
+        with (
+            self._hold_grant(self._selection, self._receipt, self._grant.launch) as grant,
+            runtime.hold_site() as (site, root, held),
+            runtime.hold_local_source(site),
+            site.transaction_guard(),
+        ):
+            item, slot = grant.admission, grant.slot
+            if grant != original_grant or (admission, index_ids) != (item, self._expected_index_ids()):
+                return False
+            payload, receipt = _read_switch_port_pair(root, site, slot, held)
+            if witness is None:
+                if payload or receipt:
+                    return False
+                raw_binding = (None, None, None, None)
+            else:
+                if not payload or witness.observed_at_ns != observed_at_ns or (
+                    sha256(receipt).hexdigest() != witness.receipt_sha256
+                    or receipt != _receipt(slot.target, item.session_id, payload, observed_at_ns)
+                ):
+                    return False
+                raw_binding = (witness.receipt_sha256, slot.raw_file_id, slot.receipt_file_id,
+                               f"switch_port_inventory/session-{item.session_id}/1.raw")
+            expected = CollectionHistoryItem(
+                item.task_id, item.session_id, item.site_id, item.operation, item.source_id,
+                item.generation_id, item.device_id, item.address_id, item.role, observed_at_ns,
+                "DRAIN_UNCONFIRMED", None, *raw_binding,
+            )
+            history = read_collection_history_task(site, item.task_id)
+            if history is None:
+                task = read_collection_task(site, item.task_id)
+                if task is None or (task.state, task.session_id, task.operation, task.fact_count) != (
+                    "RUNNING", item.session_id, item.operation, None,
+                ):
+                    return False
+                finish_collection_task(
+                    site, item, outcome=expected.outcome, error_code="HOST_CLOSE_UNCONFIRMED",
+                    raw_receipt_sha256=expected.raw_receipt_sha256, raw_file_id=expected.raw_file_id,
+                    receipt_file_id=expected.receipt_file_id, raw_locator=expected.raw_locator,
+                    observed_at_ns=expected.observed_at_ns,
+                )
+                history = read_collection_history_task(site, item.task_id)
+            if history not in (expected, replace(expected, outcome="FAILED")):
+                return False
+            validate_collection_history_tasks_binding(site, (history,))
+        if witness is not None:
+            self._collection_result(grant, item, index_ids, expected.outcome, witness.receipt_sha256, None)
+        return True
 
     def _recover_closed_terminal(self):
         pending = self._pending_closed_index

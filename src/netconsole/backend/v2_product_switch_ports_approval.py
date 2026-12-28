@@ -238,6 +238,17 @@ class ProductSwitchPortOwner:
             )
         return self._collection_result(grant, admission, index_ids, outcome, witness.receipt_sha256, None)
 
+    def _record_close_failure(self, grant, admission, index_ids, witness, *, observed_at_ns):
+        if witness is not None:
+            self._record_raw(grant, admission, index_ids, "DRAIN_UNCONFIRMED", witness,
+                             error_code="HOST_CLOSE_UNCONFIRMED")
+            return
+        with _reserve_persistent_v2_collector(
+            grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id,
+        ) as site:
+            finish_collection_task(site, admission, outcome="DRAIN_UNCONFIRMED",
+                error_code="HOST_CLOSE_UNCONFIRMED", observed_at_ns=observed_at_ns)
+
     def _collection_result(self, grant, admission, index_ids, outcome, receipt_sha256, count):
         self._readback = ExactFiniteCollectionReadback(
             admission, index_ids, "FAILED" if outcome == "DRAIN_UNCONFIRMED" else outcome, count, receipt_sha256,
@@ -309,14 +320,10 @@ class ProductSwitchPortOwner:
                     self._exit_probe = exc.take_exit_probe()
                     if projection is not None:
                         retained = SwitchPortRawWitness(projection.observed_at_ns,projection.receipt_sha256)
-                    if retained is not None:
-                        self._record_raw(grant,admission,index_ids,"DRAIN_UNCONFIRMED",retained,error_code="HOST_CLOSE_UNCONFIRMED")
-                    else:
-                        with _reserve_persistent_v2_collector(
-                            grant.slot.reservation,approved_static_file_id=grant.slot.static_file_id,
-                        ) as task_site:
-                            finish_collection_task(task_site,admission,outcome="DRAIN_UNCONFIRMED",
-                                error_code="HOST_CLOSE_UNCONFIRMED",observed_at_ns=time_ns())
+                    self._record_close_failure(
+                        grant, admission, index_ids, retained,
+                        observed_at_ns=retained.observed_at_ns if retained is not None else time_ns(),
+                    )
                     raise
                 except SwitchPortRawOnly as exc:
                     result = self._record_raw(grant,admission,index_ids,"RAW_ONLY",exc.witness,error_code=type(exc).__name__)
