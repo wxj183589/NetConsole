@@ -114,7 +114,11 @@ def install_persistent_fit_ap_resources_route(
                 static.execute("PRAGMA query_only=ON").close()
                 static.execute("BEGIN").close()
                 rows = static.execute(
-                    "SELECT ac.name,ap.name FROM fit_ap_ac r "
+                    "SELECT ac.name,ap.name,EXISTS ("
+                    "SELECT 1 FROM fit_ap_ac peer JOIN devices other ON other.device_id=peer.fit_ap_id "
+                    "WHERE peer.ac_id=r.ac_id AND peer.fit_ap_id<>r.fit_ap_id "
+                    "AND other.kind='fit_ap' AND other.retired=0 AND other.name=ap.name) "
+                    "FROM fit_ap_ac r "
                     "JOIN devices ac ON ac.device_id=r.ac_id "
                     "JOIN devices ap ON ap.device_id=r.fit_ap_id "
                     "JOIN management_addresses a ON a.device_id=ac.device_id "
@@ -124,7 +128,7 @@ def install_persistent_fit_ap_resources_route(
                 ).fetchall()
             if len(rows) != 1:
                 raise HTTPException(404, "FIT-AP is not enrolled under this AC address", headers=_NO_STORE)
-            ac_name, ap_name = rows[0]
+            ac_name, ap_name, conflicting_ap = rows[0]
             current = exact_current(ac, address)
         except HTTPException:
             raise
@@ -148,10 +152,9 @@ def install_persistent_fit_ap_resources_route(
             if re.fullmatch(r"[a-f0-9]{64}", evidence or "") is None or actual != expected:
                 raise HTTPException(409, "AC resource observation changed", headers=_NO_STORE)
         matches = [item for item in current["items"] if item.get("ap_name") == ap_name]
-        names = [item.get("ap_name") for item in current["items"]]
         if not matches:
             status, reason, resource = "unknown", "not_in_observation", None
-        elif names.count(ap_name) != 1 or len(matches) != 1:
+        elif conflicting_ap or len(matches) != 1:
             status, reason, resource = "ambiguous", "ap_name_not_unique", None
         else:
             status, reason, resource = "observed", None, matches[0]
