@@ -1,5 +1,5 @@
 """Shared exact native finite SSH drain lifecycle, not a second scheduler."""
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import re
 from sqlite3 import DatabaseError
 from netconsole.core.v2_integer_identity import encode_id
@@ -9,6 +9,7 @@ from time import time_ns
 from netconsole.backend.v2_product_finite_collection_readback import read_exact_finite_collection
 from netconsole.backend.v2_persistent_collection_admission import run_catalog_collection, CatalogCollectionNotStarted, catalog_collection_job_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
+    CollectionHistoryItem, CollectionTaskStatus, _require_committed_admission,
     confirm_collection_drain, finish_collection_task, read_collection_task, read_collection_history_task,
     _read_completed_raw_binding,
 )
@@ -111,17 +112,39 @@ class RuntimeFiniteSshDrainOwner:
     def shutdown_drained(self):
         if self._stop.is_set() and self._parked_guard is not None:
             self.recover_drain()
-        return self._parked_guard is None and super().shutdown_drained
+        # Runtime pre-dispatch cancellations require exact Tasks/History
+        # proof before falling through to the fixed owner's drain check.
+        return (self._parked_guard is None and (self._used or self._cancelled_unstarted)
+                and super().shutdown_drained)
 
     def _cancel_unstarted_locked(self):
-        if not self._used and not self._cancelled_unstarted:
+        if not self._used and not self._cancelled_unstarted and self._parked_guard is None:
             try:
-                with self._runtime_admission.hold_site() as (site, _, __):
+                with self._runtime_admission.hold_site() as (site, _, __), site.transaction_guard():
                     item = self._drain_admission()
                     status = read_collection_task(site, item.task_id)
-                    if status is not None and status.state == "ADMITTED":
+                    if status is None or (status.task_id, status.session_id, status.operation) != (
+                        item.task_id, item.session_id, item.operation,
+                    ):
+                        raise PermissionError("exact pre-dispatch collection Task changed")
+                    if status.state == "ADMITTED":
                         finish_collection_task(site, item, outcome="CANCELLED", error_code="owner_stopped_before_dispatch")
-                        self._cancelled_unstarted = True
+                        status = read_collection_task(site, item.task_id)
+
+                    with closing(site._open("tasks")) as db:
+                        _require_committed_admission(db, item)
+                    history = read_collection_history_task(site, item.task_id)
+                    if history is None or status != CollectionTaskStatus(
+                        item.task_id, item.session_id, item.operation, "CANCELLED", "CANCELLED",
+                        None, history.observed_at_ns,
+                    ) or history != CollectionHistoryItem(
+                        item.task_id, item.session_id, item.site_id, item.operation, item.source_id,
+                        item.generation_id, item.device_id, item.address_id, item.role,
+                        history.observed_at_ns, "CANCELLED", None, None, None, None, None,
+                    ):
+                        raise PermissionError("pre-dispatch cancellation Tasks and History readback differs")
+                self._cancelled_unstarted = True
+                self._close_unconfirmed = False
             except (OSError, RuntimeError, ValueError, DatabaseError):
                 self._close_unconfirmed = True
                 raise

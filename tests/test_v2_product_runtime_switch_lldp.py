@@ -470,6 +470,117 @@ def test_runtime_lldp_capability_requires_actual_dynamic_schema(ordinary):
         qualify_runtime_switch_lldp(site)
 
 
+@pytest.mark.parametrize("after_commit", [False, True], ids=["before_commit", "after_commit_with_conflict"])
+def test_ground_stop_retries_unstarted_lldp_cancellation(ordinary, monkeypatch, after_commit):  # noqa: F811
+    from dataclasses import replace
+
+    from netconsole.backend import v2_product_runtime_ssh_drain as ssh_drain
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        read_collection_history_task, read_collection_task,
+    )
+
+    fixture = ordinary
+    site = fixture.site
+    device = site.register_device("Unstarted LLDP switch", kind="switch")
+    address = site.register_management_address(device, "BACKUP", "192.0.2.82")
+    write_device_metadata(site, device, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
+    for module in (raw, fixed):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", admission.pin_persistent_windows_root)
+        monkeypatch.setattr(module, "_reserve_persistent_v2_collector", admission._reserve_persistent_v2_collector)
+
+    @contextmanager
+    def live_scope(enrollment, **kwargs):
+        view = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
+        try:
+            yield view
+        finally:
+            view.closed.set()
+
+    def unexpected_ssh(*args, **kwargs):
+        pytest.fail("unstarted cancellation opened SSH")
+
+    monkeypatch.setattr(product, "open_pinned_live_static_catalog_scope", live_scope)
+    monkeypatch.setattr(fixed, "open_native_switch_ssh_session", unexpected_ssh)
+    budget = ResourceBudget()
+    owner = ProductRuntimeSwitchLldpCoordinator(
+        fixture.runtime, "SWITCH_LLDP", budget=budget,
+        sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
+    )
+    request_id = "a" * 32
+    owner.prepare(device, address, request_id)
+    exact_owner = owner.exact_dispatch_owner(device, address, request_id)
+    task = exact_owner._drain_admission()
+    finish = ssh_drain.finish_collection_task
+    attempts = []
+    interrupted = True
+
+    def interrupt_cancellation(native_site, item, **kwargs):
+        assert item == task and kwargs["outcome"] == "CANCELLED"
+        attempts.append(interrupted)
+        if not interrupted or after_commit and len(attempts) == 1:
+            finish(native_site, item, **kwargs)
+        if interrupted:
+            raise sqlite3.OperationalError("injected interruption of pre-dispatch LLDP cancellation")
+
+    def history_with_conflict(native_site, task_id):
+        item = read_collection_history_task(native_site, task_id)
+        if item is not None and item.task_id == task.task_id and interrupted:
+            return replace(item, role="PRIMARY")
+        return item
+
+    def readback():
+        with fixture.runtime.hold_site() as (native_site, _, _held):
+            return (read_collection_task(native_site, task.task_id),
+                    read_collection_history_task(native_site, task.task_id))
+
+    monkeypatch.setattr(ssh_drain, "finish_collection_task", interrupt_cancellation)
+    if after_commit:
+        # Ground signals shutdown more than once. Keep the first response
+        # pending until exact History is available to the owner.
+        monkeypatch.setattr(ssh_drain, "read_collection_history_task", history_with_conflict)
+    scope = {"site_id": str(site.site_id), "launch_id": fixture.launch}
+    headers = {DESKTOP_SESSION_HEADER: "b" * 32}
+    path = "/api/v2/integer/unattended/stop"
+    with product.open_v2_persistent_catalog(
+        fixture.runtime.enrollment, session_token="b" * 32, launch_id=fixture.launch,
+        live_static_enrollment=fixture.runtime.live_static_enrollment, runtime_admission=fixture.runtime,
+        runtime_finite_owners={"SWITCH_LLDP": owner},
+    ) as app, TestClient(app) as client:
+        try:
+            pending = client.post(path, params=scope, headers=headers)
+            assert pending.status_code == 202 and pending.json()["state"] == "DRAIN_PENDING", pending.text
+            first_task, first_history = readback()
+            assert first_task.state == ("CANCELLED" if after_commit else "ADMITTED")
+            assert (first_history is not None) == after_commit
+            interrupted = False
+            stopped = client.post(path, params=scope, headers=headers)
+            terminal, history = readback()
+            assert (terminal.task_id, terminal.session_id, terminal.operation, terminal.state, terminal.outcome,
+                    terminal.completed_at_ns, terminal.fact_count, terminal.raw_receipt_sha256) == (
+                task.task_id, task.session_id, task.operation, "CANCELLED", "CANCELLED",
+                history.observed_at_ns, None, None,
+            )
+            assert (history.task_id, history.session_id, history.site_id, history.operation, history.source_id,
+                    history.generation_id, history.device_id, history.address_id, history.role, history.outcome,
+                    history.fact_count, history.raw_receipt_sha256, history.raw_file_id, history.receipt_file_id,
+                    history.raw_locator) == (
+                task.task_id, task.session_id, task.site_id, task.operation, task.source_id,
+                task.generation_id, device, address, "BACKUP", "CANCELLED", None, None, None, None, None,
+            )
+            if after_commit:
+                assert attempts == [True]
+                assert (terminal, history) == (first_task, first_history)
+            else:
+                assert attempts[0] and attempts.count(False) == 1
+            assert stopped.status_code == 200, stopped.text
+            assert stopped.json()["owners"]["switch_lldp"]["drain"] == "DRAINED"
+        finally:
+            # A failed drain assertion must remain visible after catalog teardown.
+            monkeypatch.setattr(ssh_drain, "finish_collection_task", finish)
+            exact_owner._close_unconfirmed = False
+            exact_owner._cancelled_unstarted = True
+
+
 @pytest.mark.parametrize("stop_first", [False,True])
 def test_two_selected_lldp_switches_share_finite_scheduler_and_exact_task_ownership(ordinary, monkeypatch, stop_first):
     from concurrent.futures import ThreadPoolExecutor
