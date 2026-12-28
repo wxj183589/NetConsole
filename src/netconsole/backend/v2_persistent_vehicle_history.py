@@ -30,6 +30,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
 from netconsole.repositories.v2_persistent_mr_mesh_link import (
     read_native_mesh_history_page,
 )
+from netconsole.repositories.v2_vehicle_online_mr_rounds import read_vehicle_online_mr_rounds
 
 _PATH = "/api/v2/integer/history-index/vehicle-assignment"
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -358,7 +359,7 @@ def _read_vehicle_mr_history_page(
 def install_persistent_vehicle_history_route(
     app: FastAPI, enrollment, launch_id: str, *, lease_active, runtime_admission,
 ) -> None:
-    """Install one exact-assignment Facts slice under the existing runtime lease."""
+    """Install exact-assignment History reads under the existing runtime lease."""
     if runtime_admission is None:
         return
 
@@ -441,4 +442,102 @@ def install_persistent_vehicle_history_route(
         if not lease_active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         response.headers.update(_NO_STORE)
+        return page
+
+    @app.get(_PATH + "/online-mr-rounds")
+    def vehicle_assignment_online_mr_rounds(
+        request: Request, response: Response, site_id: str, requested_launch_id: str,
+        vehicle_id: str, assignment_id: str, admitted_from: str, admitted_before: str,
+        after_admitted_ns: str | None = None, after_task_id: str | None = None,
+        limit: int = Query(default=32, ge=1, le=_MAX_PAGE),
+    ) -> dict:
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        if (site_id, requested_launch_id) != (str(enrollment.site_id), launch_id):
+            raise HTTPException(409, "persistent V2 vehicle History scope changed", headers=_NO_STORE)
+        keys = [key for key, _ in request.query_params.multi_items()]
+        if len(keys) != len(set(keys)) or set(keys) - {
+            "site_id", "requested_launch_id", "vehicle_id", "assignment_id", "admitted_from", "admitted_before",
+            "after_admitted_ns", "after_task_id", "limit",
+        }:
+            raise HTTPException(400, "invalid vehicle Online MR round query", headers=_NO_STORE)
+        try:
+            selected_vehicle, selected_assignment = _id(vehicle_id), _id(assignment_id)
+            start, before = history_utc_millis(admitted_from), history_utc_millis(admitted_before)
+            start_ns = history_epoch_millis(start) * 1_000_000
+            before_ns = history_epoch_millis(before) * 1_000_000
+            if ((start, before) != (admitted_from, admitted_before) or start_ns < 0
+                    or not 0 < before_ns - start_ns <= 31 * 86_400 * 1_000_000_000):
+                raise ValueError("canonical 31-day half-open UTC range required")
+            require_id(before_ns)
+            after = None
+            if after_admitted_ns is not None or after_task_id is not None:
+                after = (_id(after_admitted_ns), _id(after_task_id))
+                if not start_ns <= after[0] < before_ns:
+                    raise ValueError("Online MR round cursor is outside the requested range")
+        except (TypeError, ValueError, OverflowError):
+            raise HTTPException(400, "invalid vehicle Online MR identity, range, or cursor", headers=_NO_STORE) from None
+        if not lease_active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        try:
+            with runtime_admission.hold_site() as (site, _, __), runtime_admission.hold_local_source(site) as identity:
+                page = _read_vehicle_online_mr_round_page(
+                    site, launch_id=launch_id, vehicle_id=selected_vehicle, assignment_id=selected_assignment,
+                    source_id=identity.source_id, generation_id=identity.generation_id, start=start, before=before,
+                    after=after, limit=limit,
+                )
+        except HTTPException:
+            raise
+        except PermissionError:
+            raise HTTPException(403, "vehicle Online MR round scope is not authorized", headers=_NO_STORE) from None
+        except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError) as exc:
+            raise HTTPException(503, "vehicle Online MR round evidence unavailable", headers=_NO_STORE) from exc
+        if not lease_active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        response.headers.update(_NO_STORE)
+        return {"site_id": encode_id(enrollment.site_id), "launch_id": launch_id, **page}
+
+
+def _read_vehicle_online_mr_round_page(
+    site, *, launch_id, vehicle_id, assignment_id, source_id, generation_id, start, before, after, limit,
+):
+    with site.transaction_guard():
+        assignment = _read_assignment(site, vehicle_id=vehicle_id, assignment_id=assignment_id)
+        if assignment is None:
+            raise HTTPException(404, "exact vehicle address assignment is unavailable", headers=_NO_STORE)
+        device_id, address_id, role = assignment["device_id"], assignment["address_id"], assignment["role"]
+        page = {
+            "vehicle_id": encode_id(vehicle_id), "assignment_id": encode_id(assignment_id),
+            "device_id": encode_id(device_id), "address_id": encode_id(address_id), "role": role,
+            "admitted_from": start, "admitted_before": before, "items": [], "next_cursor": None,
+        }
+        lower, upper = max(start, assignment["effective_from"]), min(before, assignment["effective_until"] or before)
+        if lower >= upper:
+            if after is not None:
+                raise HTTPException(400, "Online MR round cursor is outside the selected assignment", headers=_NO_STORE)
+            return page
+        start_ns, before_ns = history_epoch_millis(lower) * 1_000_000, history_epoch_millis(upper) * 1_000_000
+        if after is not None and not start_ns <= after[0] < before_ns:
+            raise HTTPException(400, "Online MR round cursor is outside the selected assignment", headers=_NO_STORE)
+        assignments = _read_overlapping_assignments(
+            site, device_id=device_id, address_id=address_id, role=role, received_from=lower, received_before=upper,
+        )
+        rounds, more = read_vehicle_online_mr_rounds(
+            site, launch_id=launch_id, device_id=device_id, address_id=address_id, role=role,
+            source_id=source_id, generation_id=generation_id, start_ns=start_ns, before_ns=before_ns,
+            after=after, limit=limit,
+        )
+        for row in rounds:
+            page["items"].append({
+                "online_session_id": encode_id(row.online_session_id), "session_state": row.session_state,
+                "round_number": row.round_number, "task_id": encode_id(row.task_id),
+                "session_id": encode_id(row.session_id), "admitted_ns": str(row.admitted_ns),
+                "task_state": row.task_state, "outcome": row.outcome, "raw_receipt_sha256": row.raw_receipt_sha256,
+                "vehicle_location": _assignment_status_ns(
+                    assignments, vehicle_id=vehicle_id, device_id=device_id, address_id=address_id,
+                    role=role, received_ns=row.admitted_ns,
+                ),
+            })
+        if more:
+            page["next_cursor"] = {"admitted_ns": str(rounds[-1].admitted_ns), "task_id": encode_id(rounds[-1].task_id)}
         return page
