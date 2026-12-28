@@ -9,6 +9,7 @@ import HistoryV2TimeNavigator from '../charts/HistoryV2TimeNavigator.vue'
 const readEvents = vi.hoisted(() => vi.fn())
 const readLogs = vi.hoisted(() => vi.fn())
 const readCopiedLogs = vi.hoisted(() => vi.fn())
+const download = vi.hoisted(() => vi.fn())
 vi.mock('../../api/v2ApConnectionEvidence', async original => ({
   ...await original<typeof import('../../api/v2ApConnectionEvidence')>(), readApConnectionEvents: readEvents,
 }))
@@ -23,6 +24,7 @@ vi.mock('../../api/v2CopySyslogHistory', async original => ({
 vi.mock('../../platform/runtime', () => ({
   getRuntimeConfig: () => ({ hostType: 'electron', apiToken: 'local-session' }),
   resolveApiUrl: (path: string) => new URL(path, 'http://127.0.0.1').href,
+  downloadBackendResource: download,
 }))
 
 const target = { siteId: '8', launchId: 'a'.repeat(32), deviceId: '11', addressId: '22', role: 'BACKUP' as const,
@@ -213,6 +215,8 @@ function logResponse(row: MappedSyslogFact, tampered = false) {
 const logPreview = '[data-testid="combined-syslog-raw-preview"]'
 const logRead = '[data-testid="combined-syslog-raw-read"]'
 const logError = '[data-testid="combined-syslog-raw-error"]'
+const logSave = '[data-testid="combined-syslog-raw-save"]'
+const logSaveStatus = '[data-testid="combined-syslog-raw-save-status"]'
 
 it('requests only the selected ordinary Syslog packet from the displayed page and checks the bytes', async () => {
   const row = await logRow()
@@ -226,9 +230,11 @@ it('requests only the selected ordinary Syslog packet from the displayed page an
     await syslog.findAll('button').find(button => button.text() === '下一页')!.trigger('click')
     await flushPromises()
     expect(fetch).not.toHaveBeenCalled()
+    expect(wrapper.find(logSave).exists()).toBe(false)
     await wrapper.get(logRead).trigger('click')
     await vi.waitFor(() => expect(wrapper.get(logError).text()).toContain('未能核证'))
     expect(wrapper.find(logPreview).exists()).toBe(false)
+    expect(wrapper.find(logSave).exists()).toBe(false)
     const url = new URL(fetch.mock.calls[0]![0])
     expect(url.pathname).toBe('/api/v2/integer/history-index/syslog-facts')
     expect(Object.fromEntries(url.searchParams)).toMatchObject({
@@ -239,6 +245,71 @@ it('requests only the selected ordinary Syslog packet from the displayed page an
     })
     await wrapper.get(logRead).trigger('click')
     await vi.waitFor(() => expect(wrapper.get(logPreview).text()).toBe(ordinaryMessage))
+  } finally { wrapper.unmount() }
+})
+
+it.each(['NATIVE_CAPTURE', 'MACHINE_RETURN'] as const)('saves the exact verified %s Syslog message with its page cursor', async origin => {
+  const row = { ...await logRow(), origin }
+  readLogs.mockResolvedValueOnce({ items: [], next_cursor: after }).mockResolvedValueOnce({ items: [row], next_cursor: null })
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(logResponse(row)))
+  download.mockResolvedValueOnce({ status: 'cancelled' }).mockResolvedValueOnce({ status: 'saved' })
+  const wrapper = open({ mrEligible: false })
+  try {
+    await flushPromises()
+    const syslog = wrapper.findAll('.lane').find(lane => lane.get('h4').text() === 'Syslog')!
+    await syslog.findAll('button').find(button => button.text() === '下一页')!.trigger('click')
+    await flushPromises()
+    await wrapper.get(logRead).trigger('click')
+    await vi.waitFor(() => expect(wrapper.get(logPreview).text()).toBe(ordinaryMessage))
+    await wrapper.get(logSave).trigger('click')
+    await flushPromises()
+    expect(download).toHaveBeenCalledExactlyOnceWith({
+      apiPath: '/api/v2/integer/history-index/syslog-facts',
+      query: {
+        site_id: target.siteId, requested_launch_id: target.launchId, device_id: target.deviceId, address_id: target.addressId,
+        received_from_ns: '1798070400000000000', received_before_ns: '1798074000000000000', limit: '32',
+        after_received_ns: after.received_ns, after_session_id: '3', after_raw_stream_id: '4', after_sequence: '10',
+        raw_run_id: '5', raw_segment_id: '6', raw_session_id: '3', raw_stream_id: '4', raw_sequence: '11', raw_received_ns: received,
+        raw_origin: origin, raw_sha256: row.raw_evidence!.sha256, segment_receipt_sha256: receipt,
+      },
+      suggestedName: 'NetConsole-V2-Syslog-5-3-4-11.raw',
+      expectedSizeBytes: ordinaryPacket.length, expectedSha256: row.raw_evidence!.sha256,
+    })
+    expect(wrapper.get(logSaveStatus).text()).toContain('已取消保存')
+    await wrapper.get(logSave).trigger('click')
+    await flushPromises()
+    expect(wrapper.get(logSaveStatus).text()).toContain('已核验并保存')
+  } finally { wrapper.unmount() }
+})
+
+it.each(['marker', 'page', 'target'] as const)('drops a pending Syslog save result after %s', async action => {
+  const row = await logRow()
+  const nextRow = { ...row, sequence: 13, address_id: action === 'target' ? 23 : 22 }
+  const second = { ...row, sequence: 12 }
+  readLogs.mockResolvedValueOnce({ items: [row, second], next_cursor: { ...after, received_ns: received, sequence: 12 } })
+    .mockResolvedValue({ items: [nextRow], next_cursor: null })
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(logResponse(row)).mockResolvedValueOnce(logResponse(nextRow)))
+  let complete!: (result: { status: 'saved' }) => void
+  download.mockImplementationOnce(() => new Promise(resolve => { complete = resolve }))
+  const wrapper = open({ mrEligible: false })
+  try {
+    await flushPromises()
+    await wrapper.findAll(logRead)[0]!.trigger('click')
+    await vi.waitFor(() => expect(wrapper.get(logPreview).text()).toBe(ordinaryMessage))
+    await wrapper.get(logSave).trigger('click')
+    expect(wrapper.get(logSave).attributes('disabled')).toBeDefined()
+    if (action === 'marker') wrapper.getComponent(HistoryV2TimeNavigator).vm.$emit('select-event', 'SYSLOG:' + received + ':3:4:12')
+    if (action === 'page') await wrapper.findAll('.lane').find(lane => lane.get('h4').text() === 'Syslog')!
+      .findAll('button').find(button => button.text() === '下一页')!.trigger('click')
+    if (action === 'target') await wrapper.setProps({ target: { ...target, addressId: '23' } })
+    await flushPromises()
+    expect(wrapper.find(logSave).exists()).toBe(false)
+    await wrapper.findAll(logRead).at(-1)!.trigger('click')
+    await vi.waitFor(() => expect(wrapper.get(logPreview).text()).toBe(ordinaryMessage))
+    complete({ status: 'saved' })
+    await vi.waitFor(() => expect(wrapper.get(logSave).attributes('disabled')).toBeUndefined())
+    expect(wrapper.find(logSaveStatus).exists()).toBe(false)
+    expect(download).toHaveBeenCalledTimes(1)
   } finally { wrapper.unmount() }
 })
 
@@ -278,5 +349,6 @@ it('leaves stopped-copy Syslog rows in fact-only mode', async () => {
     await flushPromises()
     expect(wrapper.text()).toContain('ordinary system message')
     expect(wrapper.find(logRead).exists()).toBe(false)
+    expect(wrapper.find(logSave).exists()).toBe(false)
   } finally { wrapper.unmount() }
 })
