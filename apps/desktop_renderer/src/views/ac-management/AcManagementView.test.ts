@@ -3,7 +3,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 
-import { getV2CollectionHistoryRawEvidence, getV2CollectionTaskStatus } from '../../api/v2CollectionHistory'
+import { getV2CollectionHistory, getV2CollectionHistoryRawEvidence, getV2CollectionTaskStatus } from '../../api/v2CollectionHistory'
 import AcResourceBatchEvidence from './AcResourceBatchEvidence.vue'
 
 import source from './AcManagementView.vue?raw'
@@ -234,6 +234,7 @@ describe('AC Management resource view', () => {
 })
 
 vi.mock('../../api/v2CollectionHistory', () => ({
+  getV2CollectionHistory: vi.fn(),
   getV2CollectionHistoryRawEvidence: vi.fn(),
   getV2CollectionTaskStatus: vi.fn(),
 }))
@@ -245,9 +246,23 @@ it('keeps verified AC batch output readable when the optional command returns em
   const taskId = '51'
   const sessionId = '61'
   const optionalCommand = 'display wlan ap unauthenticated'
+  const item = {
+    ac_id: '1', address_id: '11', role: 'BACKUP', address: '192.0.2.9', name: 'Fixture AC', state: 'observed',
+    reason: null, task_id: taskId, session_id: sessionId, fact_count: 1, raw_receipt_sha256: receipt,
+  } as const
   vi.mocked(getV2CollectionTaskStatus).mockResolvedValue({
     site_id: siteId, launch_id: launchId, task_id: taskId, session_id: sessionId, operation: 'AC_FIT_AP_RESOURCES',
     state: 'COMPLETED', outcome: 'OBSERVED', fact_count: 1, completed_at_ns: '55',
+  })
+  vi.mocked(getV2CollectionHistory).mockResolvedValue({
+    site_id: siteId, launch_id: launchId, operation: 'AC_FIT_AP_RESOURCES',
+    device_id: item.ac_id, address_id: item.address_id, evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX',
+    items: [{
+      site_id: siteId, task_id: taskId, session_id: sessionId, operation: 'AC_FIT_AP_RESOURCES',
+      source_id: '2', generation_id: '3', device_id: item.ac_id, address_id: item.address_id, role: item.role,
+      observed_at_ns: '55', outcome: 'OBSERVED', fact_count: item.fact_count, raw_receipt_sha256: receipt,
+      raw_file_id: 'd'.repeat(32), receipt_file_id: 'e'.repeat(32), raw_locator: `ac_fit_ap_resources/session-${sessionId}/1.raw`,
+    }],
   })
   vi.mocked(getV2CollectionHistoryRawEvidence).mockResolvedValue(new TextEncoder().encode(JSON.stringify({
     'display wlan ap all': 'FIT-AP inventory',
@@ -256,10 +271,7 @@ it('keeps verified AC batch output readable when the optional command returns em
     [optionalCommand]: '',
   })))
   const wrapper = mount(AcResourceBatchEvidence, {
-    props: { siteId, launchId, batchId: 'b'.repeat(32), stateLabel: '已确认', item: {
-      ac_id: '1', address_id: '11', role: 'BACKUP', address: '192.0.2.9', name: 'Fixture AC', state: 'observed',
-      reason: null, task_id: taskId, session_id: sessionId, fact_count: 1, raw_receipt_sha256: receipt,
-    } },
+    props: { siteId, launchId, batchId: 'b'.repeat(32), stateLabel: '已确认', item },
   })
   try {
     await flushPromises()
