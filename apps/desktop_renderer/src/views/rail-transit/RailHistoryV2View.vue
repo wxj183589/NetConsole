@@ -6,7 +6,6 @@ import ArchiveMeshApEvidence from './ArchiveMeshApEvidence.vue'
 import GroundArchiveWmeshSwitches from './GroundArchiveWmeshSwitches.vue'
 import NativeMrArchiveWorkspace from './NativeMrArchiveWorkspace.vue'
 import GroundNativeHistoryPlayback from '../../components/ground-unattended/GroundNativeHistoryPlayback.vue'
-import NativeVehicleHistory from './NativeVehicleHistory.vue'
 import NativeVehicleHistoryTimeline from './NativeVehicleHistoryTimeline.vue'
 import VehicleQualityHistoryReport from './VehicleQualityHistoryReport.vue'
 import GroundLossEventContext from './GroundLossEventContext.vue'
@@ -998,8 +997,6 @@ function formatTime(value: string): string {
         <GroundNativeHistoryPlayback v-else-if="item.key === 'syslog' && nativeHistoryTab === 'syslog'" syslog-only />
       </el-tab-pane>
       <el-tab-pane name="vehicle-history" label="车辆通信历史" lazy>
-        <NativeVehicleHistory v-if="nativeHistoryTab === 'vehicle-history' && nativeScope"
-          :site-id="nativeScope.siteId" :launch-id="nativeScope.launchId" />
         <NativeVehicleHistoryTimeline v-if="nativeHistoryTab === 'vehicle-history' && nativeScope"
           :site-id="nativeScope.siteId" :launch-id="nativeScope.launchId" />
         <p v-else-if="nativeHistoryTab === 'vehicle-history'" role="status">等待当前局点只读绑定</p>

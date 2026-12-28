@@ -190,7 +190,7 @@ onBeforeUnmount(() => { generation++; abortRequests() })
       <el-table-column prop="source_id" label="设备 / 地址 / 角色" min-width="190" />
       <el-table-column label="Raw" min-width="250">
         <template #default="{ row }">
-          <el-button link type="primary" @click.stop="readRaw(row)">读取核验 Raw</el-button>
+          <el-button data-testid="native-vehicle-history-read-raw" link type="primary" @click.stop="readRaw(row)">读取核验 Raw</el-button>
           <span class="muted">{{ row.raw_reference.task_id }} · {{ row.raw_reference.receipt_sha256.slice(0, 12) }}</span>
         </template>
       </el-table-column>

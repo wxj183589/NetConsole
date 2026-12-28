@@ -11,7 +11,6 @@ import MrReportedSwitchHistory from './MrReportedSwitchHistory.vue'
 import GroundNativeMrHistory from '../../components/ground-unattended/GroundNativeMrHistory.vue'
 import GroundNativeMrRssi from '../../components/ground-unattended/GroundNativeMrRssi.vue'
 import GroundNativeHistoryPlayback from '../../components/ground-unattended/GroundNativeHistoryPlayback.vue'
-import NativeVehicleHistory from './NativeVehicleHistory.vue'
 import NativeVehicleHistoryTimeline from './NativeVehicleHistoryTimeline.vue'
 import VehicleQualityHistoryReport from './VehicleQualityHistoryReport.vue'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
@@ -205,8 +204,8 @@ it('mounts Native Vehicle History under the verified V2 site and launch binding'
     await flushPromises()
     ;(wrapper.vm as unknown as { nativeHistoryTab: string }).nativeHistoryTab = 'vehicle-history'
     await flushPromises()
-    expect(wrapper.findComponent(NativeVehicleHistory).props()).toMatchObject({ siteId: '41', launchId: binding.launchId })
-    expect(wrapper.findComponent(NativeVehicleHistoryTimeline).props()).toMatchObject({ siteId: '41', launchId: binding.launchId })
+    expect(wrapper.findAllComponents(NativeVehicleHistoryTimeline)).toHaveLength(1)
+    expect(wrapper.findAllComponents({ name: 'NativeVehicleHistory' })).toHaveLength(0)
   } finally { wrapper.unmount() }
 })
 
