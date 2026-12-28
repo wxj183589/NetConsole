@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { getIntegerHistoryIndex, historyItemCursor, type HistoryCursor, type HistoryIndexItem, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
 import { formatBusinessDateTime } from '../../utils/dateTime'
-import { getEnrolledSyslogHistory, type CopySyslogCursor, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
+import { enrolledSyslogRawDownloadRequest, getEnrolledSyslogHistory, readEnrolledSyslogRaw, type CopySyslogCursor, type MappedSyslogFact, type SyslogReplaySelection } from '../../api/v2CopySyslogHistory'
 import V2SyslogRadioEventCell from '../../views/devices/V2SyslogRadioEventCell.vue'
 import HistoryV2TimeNavigator from '../charts/HistoryV2TimeNavigator.vue'
 import { observationPageMarkers } from './nativeHistoryPageNavigation'
@@ -11,7 +11,7 @@ import {
   getNativeMrHistory, getNativeMeshExactRaw, meshExactRawDownloadRequest, meshObservationDownloadRequest,
   type ExactMeshResultTarget, type MrCommand, type MrHistoryCursor,
 } from '../../api/v2NativeMrHistory'
-import {downloadBackendResource} from '../../platform/runtime'
+import { downloadBackendResource, getRuntimeConfig } from '../../platform/runtime'
 import { syslogMessageDownloadRequest } from '../../api/v2WmeshEventExport'
 import { v2UnattendedHistoryDownloadRequest } from '../../api/v2UnattendedExport'
 import {t} from '../../i18n/runtime'
@@ -25,8 +25,10 @@ type ProbeTarget = HistorySelection & {name:string;address:string}
 type LogTarget = Omit<ProbeTarget,'kind'> & {kind:'SYSLOG'}
 type MeshTarget = Omit<ProbeTarget,'kind'> & {kind:'MR_MESH_LINK'|'AC_MESH_LINK';peer:boolean}
 type Target = ProbeTarget | LogTarget | MeshTarget
-type Row = {kind:'PROBE';target:ProbeTarget;item:HistoryIndexItem}|{kind:'LOG';target:LogTarget;item:MappedSyslogFact}|{kind:'MESH';target:MeshTarget;item:MrCommand}
+type LogRow = {kind:'LOG';target:LogTarget;item:MappedSyslogFact;selection:SyslogReplaySelection;after?:CopySyslogCursor}
+type Row = {kind:'PROBE';target:ProbeTarget;item:HistoryIndexItem}|LogRow|{kind:'MESH';target:MeshTarget;item:MrCommand}
 type Lane = {target:Target; buffer:Row[]; after?:HistoryCursor|CopySyslogCursor|MrHistoryCursor; exhausted:boolean}
+const syslogPageSize = 32
 const props = defineProps<{targets:Target[]}>()
 const emit = defineEmits<{detail:[row:HistoryIndexItem,selection:HistorySelection];nearby:[row:HistoryIndexItem,selection:HistorySelection];
   lossContext:[probe:VerifiedPageProbe,side:SyslogContextSide];clearDetail:[]}>()
@@ -136,6 +138,65 @@ async function saveMrRaw() {
     if (current()) mrRawSaveNotice.value = failure
   } finally { mrRawSaving.value = false }
 }
+const selectedSyslogRaw = computed(() => {
+  const row = rows.value.find(row => rowKey(row) === focused.value)
+  if (row?.kind === 'LOG' && row.item.origin && row.item.raw_evidence) return row
+})
+const syslogRawPreview = ref<{ text: string; bytes: number }>()
+const syslogRawLoading = ref(false), syslogRawReadFailed = ref(false)
+const syslogRawSaving = ref(false), syslogRawSaveNotice = ref('')
+let syslogRawRequest: AbortController | undefined
+function clearSyslogRaw() {
+  syslogRawRequest?.abort()
+  syslogRawRequest = undefined
+  syslogRawPreview.value = undefined
+  syslogRawLoading.value = false
+  syslogRawReadFailed.value = false
+  syslogRawSaveNotice.value = ''
+}
+watch(selectedSyslogRaw, clearSyslogRaw, { flush: 'sync' })
+
+async function readSyslogRaw(row: LogRow) {
+  if (loading.value || !rows.value.includes(row) || !row.item.origin || !row.item.raw_evidence) return
+  if (selectedSyslogRaw.value === row && syslogRawRequest) return
+  selectMarker(rowKey(row))
+  if (selectedSyslogRaw.value !== row) return
+
+  clearSyslogRaw()
+  const pending = syslogRawRequest = new AbortController()
+  const current = () => syslogRawRequest === pending && !pending.signal.aborted
+  syslogRawLoading.value = true
+  try {
+    const bytes = await readEnrolledSyslogRaw(row.selection, row.item, { after: row.after, limit: syslogPageSize, signal: pending.signal })
+    if (current()) syslogRawPreview.value = { text: new TextDecoder().decode(bytes), bytes: bytes.length }
+  } catch {
+    if (current()) syslogRawReadFailed.value = true
+  } finally {
+    if (syslogRawRequest === pending) {
+      syslogRawRequest = undefined
+      syslogRawLoading.value = false
+    }
+  }
+}
+
+function canSaveSyslogRaw() { return getRuntimeConfig().hostType === 'electron' }
+async function saveSyslogRaw() {
+  const row = selectedSyslogRaw.value, preview = syslogRawPreview.value
+  if (!visible || loading.value || syslogRawSaving.value || !row || !preview || !canSaveSyslogRaw()) return
+  const current = () => visible && selectedSyslogRaw.value === row && syslogRawPreview.value === preview
+
+  syslogRawSaving.value = true
+  syslogRawSaveNotice.value = ''
+  const failure = 'Syslog 原始报文保存失败，可重试。'
+  try {
+    const result = await downloadBackendResource(enrolledSyslogRawDownloadRequest(row.selection, row.item, { after: row.after, limit: syslogPageSize }))
+    if (current()) syslogRawSaveNotice.value = result.status === 'saved' ? '已核验并保存所选 Syslog 原始报文。'
+      : result.status === 'cancelled' ? '已取消保存 Syslog 原始报文。'
+      : result.status === 'started' ? '已发起保存，尚未确认完成。' : failure
+  } catch {
+    if (current()) syslogRawSaveNotice.value = failure
+  } finally { syslogRawSaving.value = false }
+}
 function targetLabel(target:Target){
   const source=target.kind==='QUICK_PING'?'快速 Ping':target.kind==='HEARTBEAT'?'Heartbeat':target.kind==='SYSLOG'?'Syslog':target.kind==='MR_MESH_LINK'?'MR Mesh-Link':'AC Mesh-Link'
   return `${source} · ${target.name} · ${target.address}${'peer' in target ? (target.peer ? ' · 其他电脑回传' : ' · 本机') : ''}`
@@ -243,6 +304,7 @@ function compare(a:Row,b:Row){
 }
 async function read(resumePlayback=false):Promise<boolean>{
   if(loading.value||!more.value||!lanes.length||lanes.length>56 || targetCount.value>16 || lanes.filter(l=>l.target.kind==='MR_MESH_LINK'||l.target.kind==='AC_MESH_LINK').length>8)return false
+  clearSyslogRaw()
   const pending=controller=new AbortController()
   // Clone only one bounded page per lane; failures/cancellation preserve the previous committed view and cursor.
   const draft=lanes.map(lane=>({...lane,buffer:[...lane.buffer]}))
@@ -258,10 +320,11 @@ async function read(resumePlayback=false):Promise<boolean>{
         readingTarget=target
         if(target.kind==='SYSLOG'){
           const {role:_role,name:_name,address:_address,...selection}=target
-          if(lane.after&&!('raw_stream_id' in lane.after))throw new Error('cursor')
-          const result=await getEnrolledSyslogHistory(selection,{after:lane.after,limit:32,signal:pending.signal})
+          const after = lane.after
+          if(after&&!('raw_stream_id' in after))throw new Error('cursor')
+          const result=await getEnrolledSyslogHistory(selection,{after,limit:syslogPageSize,signal:pending.signal})
           if(controller!==pending||pending.signal.aborted)return false
-          lane.buffer=result.items.map(item=>({kind:'LOG',target,item}))
+          lane.buffer=result.items.map(item=>({kind:'LOG',target,item,selection,after}))
           lane.exhausted=!result.has_more;lane.after=result.next_cursor??undefined
         }else if(target.kind==='MR_MESH_LINK'||target.kind==='AC_MESH_LINK'){
           const {kind,peer,name:_name,address:_address,...selection}=target
@@ -362,7 +425,7 @@ async function manualNext(){
   playhead.value=order(rows.value[0]!)[0]!
 }
 watch(()=>props.targets,resetFull,{immediate:true,flush:'sync'})
-onBeforeUnmount(()=>{visible=false;stop();clearMrRaw()})
+onBeforeUnmount(()=>{visible=false;stop();clearMrRaw();clearSyslogRaw()})
 const time=(stamp:string)=>formatBusinessDateTime(stamp)+'.'+String(new Date(stamp).getUTCMilliseconds()).padStart(3,'0')
 function logTime(ns:string){
   const value=BigInt(ns)
@@ -473,6 +536,19 @@ function toggleMeshDetail(row: Extract<Row,{kind:'MESH'}>){
           {{logTime(row.item.received_ns)}} · Syslog · {{row.target.name}} · 实际来源 {{row.item.source_ip}} · {{row.item.transport}} · {{row.item.origin==='MACHINE_RETURN'?'其他电脑回传':row.item.origin==='NATIVE_CAPTURE'?'本机采集':'来源性质未标记'}} · {{row.item.message??'未解析'}}
           <V2SyslogRadioEventCell :event="row.item.radio_event"/>
           <span v-if="row.item.reported_time_text">设备钟原文：{{row.item.reported_time_text}}</span>
+          <el-button v-if="row.item.origin && row.item.raw_evidence" link
+            :disabled="loading || (selectedSyslogRaw === row && syslogRawLoading)" :loading="selectedSyslogRaw === row && syslogRawLoading"
+            data-testid="multi-syslog-raw-read" @click="readSyslogRaw(row)">读取原始报文</el-button>
+          <template v-if="selectedSyslogRaw === row">
+            <p v-if="syslogRawReadFailed" role="alert">所选 Syslog 原始报文核验失败，可重试。</p>
+            <template v-if="syslogRawPreview">
+              <p>已核证 {{ syslogRawPreview.bytes }} 字节 · UTF-8 预览</p>
+              <pre class="history-raw-preview" data-testid="multi-syslog-raw-preview">{{ syslogRawPreview.text }}</pre>
+              <el-button v-if="canSaveSyslogRaw()" link :disabled="loading || syslogRawSaving" :loading="syslogRawSaving"
+                data-testid="multi-syslog-raw-save" @click="saveSyslogRaw">另存原始报文</el-button>
+              <p v-if="syslogRawSaveNotice" role="status" data-testid="multi-syslog-raw-save-status">{{ syslogRawSaveNotice }}</p>
+            </template>
+          </template>
         </template>
         <template v-else>
           {{logTime(row.item.received_ns)}} · {{row.target.peer?'其他电脑回传':'本机'}} {{row.target.kind==='AC_MESH_LINK'?'AC':'MR'}} Mesh-Link 命令观测 · {{row.target.name}} · 实际地址 {{row.item.observed_address}} · {{row.target.role==='PRIMARY'?'主管理地址':'备用管理地址'}} · 来源 {{row.item.source_id}} / 代次 {{row.item.generation_id}} · {{row.item.observations.length}} 条真实观测
