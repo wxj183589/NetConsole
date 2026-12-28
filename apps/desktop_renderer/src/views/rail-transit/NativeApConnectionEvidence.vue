@@ -101,13 +101,14 @@ async function load(direction:'first'|'next'|'previous'='first'){
   const index=direction==='first'?0:direction==='next'?page.value:page.value-2
   const cursor=direction==='next'?next.value!:direction==='previous'?starts[index]:undefined
   const continuing=direction==='first'&&rows.value===null&&reconnect.value!==null
-  if(direction==='first')reset(continuing)
-  else clearRaw()
+  if(rawLoading.value)clearRaw()
   const target={...props.target},k=scopeKey(target),current=epoch,controller=request=new AbortController()
   loading.value=true;error.value=''
   try{
     const result=await readApConnectionEvents(target,{after:cursor,signal:controller.signal})
     if(current!==epoch||scopeKey()!==k||request!==controller||controller.signal.aborted)return
+    clearRaw()
+    if(direction==='first'&&!continuing)reconnect.value=null
     rows.value=result.items;page.value=index+1;scanned.value=result.scanned_count;next.value=result.next_cursor
     starts[index]=cursor;starts.splice(index+1)
     if(direction==='next'||continuing)scanReconnect(result.items,target,cursor)
@@ -176,7 +177,7 @@ onBeforeUnmount(reset)
     </div>
     <p v-if="invalidMac" role="alert">{{ t('ground.ap_connection.mac_invalid', '请输入完整 MAC，例如 02:00:00:00:00:B1。') }}</p>
     <p v-if="loading" role="status">正在核证本页已提交日志…</p>
-    <p v-if="error" role="alert">{{error}}</p>
+    <p v-if="error" role="alert">{{error}}<span v-if="rows">。仍显示上次核证的页面。</span></p>
     <p v-if="exporting||exportNotice" data-testid="ap-connection-export-status" role="status">{{exporting?'正在准备 AP 接入事件 Artifact。':exportNotice}}</p>
     <p v-if="rows" data-testid="ap-connection-coverage" role="status">第 {{page}} 页，已扫描 {{scanned}} 条已提交且已关联日志；本页 {{rows.length}} 条 AP 连接报告。<span v-if="hasMacFilter">{{ t('ground.ap_connection.mac_matches', '本批筛选显示 {count} 条，匹配所选字段的当前或此前端点。').replace('{count}', String(visibleRows.length)) }}</span>{{next?'仍有下一批日志。':'已到所选索引窗口末页。'}}空页不代表未发生事件，或其他原始数据不存在。</p>
     <article v-if="reconnect" data-testid="ap-reconnect-evidence">
