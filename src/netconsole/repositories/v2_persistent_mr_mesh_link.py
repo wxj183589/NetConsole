@@ -12,7 +12,8 @@ from netconsole.repositories.v2_integer_foundation import (
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    CollectionAdmission, _commit_collection_finish, _prepare_collection_finish, _tasks_history_transaction,
+    CollectionAdmission, _commit_collection_finish, _prepare_collection_finish, _require_admission_identity,
+    _tasks_history_transaction, _tasks_transaction, _transition_collection_task_in_transaction,
     _verify_collection_schema, read_collection_task,
 )
 
@@ -93,6 +94,16 @@ def current_mr_mesh_scope(
     if status.state not in allowed:
         raise PermissionError("MR Mesh-Link approved address, generation or task/session scope changed")
     return address, status.state
+
+
+def start_mr_mesh_dispatch(site: _ReadOnlySite, admission: CollectionAdmission) -> None:
+    """Commit the one-use MR dispatch claim and start together before opening SSH."""
+    _require_admission_identity(site, admission)
+    if admission.operation not in {"MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY"}:
+        raise ValueError("unsupported MR dispatch operation")
+    with _tasks_transaction(site) as db:
+        _transition_collection_task_in_transaction(db, admission, "ADMITTED", "DISPATCH_CLAIMED")
+        _transition_collection_task_in_transaction(db, admission, "DISPATCH_CLAIMED", "RUNNING")
 
 
 _SWITCH_COLUMNS = ("session_id,sequence,ordinal,device_id,address_id,source_id,generation_id,received_ns,"

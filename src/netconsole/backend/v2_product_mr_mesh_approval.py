@@ -33,7 +33,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, finish_collection_task, transition_collection_task,
 )
 from netconsole.repositories.v2_persistent_mr_mesh_link import (
-    IntegerMrMeshTarget, current_mr_mesh_scope, read_exact_mr_mesh_task,
+    IntegerMrMeshTarget, current_mr_mesh_scope, read_exact_mr_mesh_task, start_mr_mesh_dispatch,
 )
 from netconsole.storage.v2_catalog_operator_receipt import _hex
 from netconsole.storage.v2_host_operator_approval import _hold_product_grant
@@ -303,6 +303,12 @@ class _ProductMeshOwner:
     def _retain_closed_terminal(self, projection, publish_error, index_error):
         """Only the ordinary MR runtime may retain a closed index retry."""
 
+    def _start_dispatch(self, site, admission):
+        transition_collection_task(site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+        self._used = True
+        self._terminal_unconfirmed = True
+        transition_collection_task(site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+
     def read_collection_evidence(self, task_id: int):
         if not self._lock.acquire(blocking=False):
             raise MeshOwnerLockBusy("Mesh-Link owner has not drained")
@@ -355,11 +361,7 @@ class _ProductMeshOwner:
                     )
                     if address != slot.address or self._stop.is_set():
                         raise PermissionError("Mesh-Link approved scope changed or stopped")
-                    # Durable task claim is the one-use witness, not an in-memory flag.
-                    transition_collection_task(site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
-                    self._used = True
-                    self._terminal_unconfirmed = True
-                    transition_collection_task(site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+                    self._start_dispatch(site, admission)
                 projection = None
                 native_closed = False
                 try:
@@ -459,6 +461,11 @@ class ProductMrMeshOwner(_ProductMeshOwner):
     _raw_domain = "mr_mesh_link"
     _pending_type = PendingMrMeshCredential
     _retained_errors = (MrMeshDispatchUnconfirmed,)
+
+    def _start_dispatch(self, site, admission):
+        start_mr_mesh_dispatch(site, admission)
+        self._used = True
+        self._terminal_unconfirmed = True
 
     @staticmethod
     def _hold_grant(*args):
