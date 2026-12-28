@@ -222,6 +222,21 @@ class ProductRuntimeAdmission:
             pass
         return "BLOCKED"
 
+    def read_resident_plan_intent(self):
+        """Return the latest durable explicit resident-plan admission, if any."""
+        from netconsole.backend.v2_product_runtime_resident_plan import read_resident_plan_intent
+
+        return read_resident_plan_intent(self)
+
+    def append_resident_plan_event(self, action, *, plan, syslog_revision, source_id, generation_id, prior=None):
+        """Append one exact-site lifecycle transition under the native admission locks."""
+        from netconsole.backend.v2_product_runtime_resident_plan import append_resident_plan_event
+
+        return append_resident_plan_event(
+            self, action, plan=plan, syslog_revision=syslog_revision, source_id=source_id,
+            generation_id=generation_id, prior=prior,
+        )
+
     @staticmethod
     def _pending_source_matches(site, identity):
         try:
