@@ -1,0 +1,94 @@
+"""Adapt a launch-local Ground selection to the native Catalog switch cycle."""
+
+from sqlite3 import DatabaseError
+
+from netconsole.application.rail_transit.v2_persistent_switch_ports import confirmed_switch_port_vendor
+from netconsole.backend.v2_persistent_collection_admission import CatalogCollectionNotStarted
+from netconsole.backend.v2_product_quick_ping_batch import parse_quick_ping_batch
+from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
+from netconsole.core.v2_integer_identity import encode_id
+from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
+
+
+_OPERATIONS = frozenset({"SWITCH_LLDP", "SWITCH_PORT_INVENTORY"})
+_OWNER = "switch_collection"
+
+
+def parse_unattended_switch_targets(raw):
+    """Accept only bounded, explicit switch operations and exact decimal IDs."""
+    if type(raw) is not list or len(raw) > 4:
+        raise ValueError("select at most two devices and four switch operations")
+    targets = []
+    by_device = {}
+    for row in raw:
+        if (type(row) is not dict or set(row) != {"operation", "device_id", "address_id"}
+                or type(row["operation"]) is not str or row["operation"] not in _OPERATIONS):
+            raise ValueError("select an exact switch operation and address")
+        target, = parse_quick_ping_batch({"targets": [{"device_id": row["device_id"], "address_id": row["address_id"]}]})
+        selection = (row["operation"], target.device_id, target.address_id)
+        if (selection in targets or by_device.setdefault(target.device_id, target.address_id) != target.address_id
+                or len(by_device) > 2):
+            raise ValueError("switch cycle requires distinct operations and one address per device")
+        targets.append(selection)
+    return tuple(targets)
+
+
+def reserve_ground_switch_cycle(service, runtime, targets):
+    """Read current selection and credential status before taking the shared reservation."""
+    if (service is None or not service.site.active() or service.site.site_id != runtime.enrollment.site_id
+            or service.site.directory != runtime.enrollment.root / str(runtime.enrollment.site_id)):
+        raise PermissionError("current Ground switch owner unavailable")
+    credentials = ProductSshCredentialStore(runtime)
+    previews = []
+    with runtime.hold_site() as (site, _, __), site.transaction_guard():
+        for device, address in dict.fromkeys((device, address) for _, device, address in targets):
+            target = preview_runtime_target(site, device, address)
+            if target.kind != "switch":
+                raise PermissionError("Ground switch selection requires a current switch")
+            confirmed_switch_port_vendor(site, device)
+            previews.append(target)
+    for target in previews:
+        status = credentials.status(target.device_id, target.address_id)
+        if (status["configured"], status["unreadable"], status["role"], status["address"]) != (
+            True, False, target.role, target.address,
+        ):
+            raise PermissionError("current saved SSH credential required for the selected switch address")
+    return GroundSwitchCycle(service.reserve_cycle(targets), len(targets))
+
+
+def _wire_evidence(evidence):
+    return [{
+        "operation": item.operation, "outcome": item.outcome, "role": item.role,
+        "task_id": encode_id(item.task_id), "session_id": encode_id(item.session_id),
+        "device_id": encode_id(item.device_id), "address_id": encode_id(item.address_id),
+        "source_id": encode_id(item.source_id), "generation_id": encode_id(item.generation_id),
+        "fact_count": item.fact_count, "raw_receipt_sha256": item.raw_receipt_sha256,
+    } for item in evidence]
+
+
+class GroundSwitchCycle:
+    def __init__(self, cycle, target_count):
+        self._cycle = cycle
+        self._target_count = target_count
+
+    def last_round_items(self):
+        """Return native evidence already confirmed, including results recovered at stop."""
+        return _wire_evidence(self._cycle.last_round_evidence)
+
+    def run_round(self):
+        """Provide a round result for the existing Ground continuation."""
+        try:
+            evidence = self._cycle.run_round()
+        except (CatalogCollectionNotStarted, OSError, RuntimeError, ValueError, DatabaseError):
+            return [{"owner": _OWNER, "status": "UNCONFIRMED", "items": self.last_round_items()}], "SWITCH_ROUND_UNCONFIRMED"
+        if len(evidence) == self._target_count and all(item.outcome == "OBSERVED" for item in evidence):
+            status, fault = "COMPLETED", None
+        elif all(item.outcome == "CANCELLED" for item in evidence):
+            status, fault = "CANCELLED", "SWITCH_ROUND_INCOMPLETE"
+        else:
+            status, fault = "PARTIAL", "SWITCH_ROUND_INCOMPLETE"
+        return [{"owner": _OWNER, "status": status, "items": _wire_evidence(evidence)}], fault
+
+    def stop(self):
+        """Retry the same native handle until its exact work drains."""
+        return self._cycle.stop()
