@@ -4,10 +4,12 @@ import { ElMessage } from 'element-plus'
 import { getVehicleQualityHistoryReport, startVehicleQualityHistoryExport, type VehicleQualityGrain, type VehicleQualityHistoryReport } from '../../api/vehicleQualityHistory'
 import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
 import { isFeatureEnabled, isFeatureVisible } from '../../features'
+import { t } from '../../i18n/runtime'
 
 const props = defineProps<{ siteId: string }>()
-const end = new Date()
-const range = ref<[Date, Date]>([new Date(end.getTime() - 86_400_000), end])
+const MINUTE_MS = 60_000
+const end = reportMinute(Date.now())
+const range = ref<[Date, Date] | null>([new Date(end - 86_400_000), new Date(end)])
 const grain = ref<VehicleQualityGrain>('hour')
 const trainId = ref('')
 const mrId = ref('')
@@ -27,20 +29,34 @@ function rate(value: number | null): string {
 function milliseconds(value: number | null): string {
   return value === null || !Number.isFinite(value) ? '—' : value.toFixed(1) + ' ms'
 }
-function queryFilters() {
-  return { train_id: trainId.value.trim(), mr_id: mrId.value.trim(), mr_role: mrRole.value, section_id: sectionId.value.trim() }
+function reportMinute(time: number): number {
+  return Math.floor(time / MINUTE_MS) * MINUTE_MS
+}
+function reportQuery() {
+  const start = reportMinute(range.value?.[0]?.getTime() ?? NaN)
+  const end = reportMinute(range.value?.[1]?.getTime() ?? NaN)
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start >= end) {
+    error.value = t('ground.vehicle_quality.invalid_range', '请选择开始时间早于结束时间的分钟范围。')
+    return null
+  }
+  return {
+    siteId: props.siteId,
+    start: new Date(start).toISOString(), end: new Date(end).toISOString(),
+    grain: grain.value, timeZone: 'UTC',
+    filters: { train_id: trainId.value.trim(), mr_id: mrId.value.trim(), mr_role: mrRole.value, section_id: sectionId.value.trim() },
+  }
 }
 async function exportHistory(): Promise<void> {
   if (!props.siteId || !isFeatureEnabled('capability.ground_unattended.history_export')) return
-  const [start, finish] = range.value
-  const query = { siteId: props.siteId, start: start.toISOString(), end: finish.toISOString(), grain: grain.value,
-    timeZone: 'UTC', filters: queryFilters() }
+  error.value = ''
+  const query = reportQuery()
+  if (!query) return
   exporting.value = true
   try {
     await submitExportAfterDestinationSelected({
       action: 'rail.vehicle_quality_history',
       suggestedName: 'vehicle_quality_history.csv',
-      context: { siteId: props.siteId, start: query.start, end: query.end, grain: query.grain },
+      context: { siteId: query.siteId, start: query.start, end: query.end, grain: query.grain },
       submit: () => startVehicleQualityHistoryExport(query),
       taskId: task => task.task_id,
     })
@@ -53,15 +69,19 @@ async function exportHistory(): Promise<void> {
 async function load(page = 1): Promise<void> {
   if (!props.siteId) return
   controller?.abort()
+  const requestGeneration = ++generation
+  error.value = ''
+  const query = reportQuery()
+  if (!query) {
+    loading.value = false
+    report.value = null
+    return
+  }
   const active = new AbortController()
   controller = active
-  const requestGeneration = ++generation
   loading.value = true
-  error.value = ''
-  const [start, finish] = range.value
   try {
-    const result = await getVehicleQualityHistoryReport({ siteId: props.siteId, start: start.toISOString(), end: finish.toISOString(),
-      grain: grain.value, timeZone: 'UTC', page, pageSize: 100, filters: queryFilters() }, active.signal)
+    const result = await getVehicleQualityHistoryReport({ ...query, page, pageSize: 100 }, active.signal)
     if (requestGeneration === generation && props.siteId === result.site_id) report.value = result
   } catch (cause) {
     if (requestGeneration === generation && !active.signal.aborted) {
@@ -86,7 +106,7 @@ onBeforeUnmount(() => { generation++; controller?.abort() })
 <template>
   <section class="vehicle-quality-history" aria-label="车辆通信质量历史事实" data-testid="vehicle-quality-history">
     <form class="query-toolbar" @submit.prevent="load()">
-      <el-date-picker v-model="range" type="datetimerange" range-separator="至" start-placeholder="开始时间" end-placeholder="结束时间" />
+      <el-date-picker v-model="range" type="datetimerange" format="YYYY-MM-DD HH:mm" range-separator="至" start-placeholder="开始时间" end-placeholder="结束时间" />
       <el-select v-model="grain" aria-label="时间粒度"><el-option label="总计" value="total" /><el-option label="小时" value="hour" /><el-option label="天" value="day" /></el-select>
       <el-input v-model="trainId" clearable placeholder="列车" />
       <el-input v-model="mrId" clearable placeholder="MR" />

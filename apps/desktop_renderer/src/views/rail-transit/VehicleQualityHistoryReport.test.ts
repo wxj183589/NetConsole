@@ -23,10 +23,11 @@ const result = { schema: 'ground_vehicle_quality_v2' as const, site_id: '41', st
     section_id: 'section-1', position_quality: 'EXACT', source: 'fast_ping', success: 8, loss: 2, timeout: 0,
     collector_error: 0, warmup: 0, not_run: 0, probe_total: 10, loss_rate: 0.2, rtt_count: 8, rtt_avg_ms: 19,
     rtt_p95_ms: 31, rtt_min_ms: 8, rtt_max_ms: 31 }] }
-const stubs = { 'el-date-picker': true, 'el-select': true, 'el-option': true, 'el-input': true,
+const datePicker = { name: 'ReportDatePicker', props: ['modelValue', 'format'], emits: ['update:modelValue'], template: '<div />' }
+const stubs = { 'el-date-picker': datePicker, 'el-select': true, 'el-option': true, 'el-input': true,
   'el-button': { props: ['disabled'], template: `<button :disabled="disabled" @click="$emit('click')"><slot /></button>` },
   'el-table': { props: ['data'], template: '<div data-testid="reported-rows"><span v-for="row in data" :key="row.train_id">{{ row.train_id }}</span><slot /></div>' }, 'el-table-column': true }
-afterEach(() => vi.resetAllMocks())
+afterEach(() => { vi.restoreAllMocks(); vi.resetAllMocks() })
 
 it('exports the current report scope through the user-selected Export Process', async () => {
   getReport.mockResolvedValue(result)
@@ -43,6 +44,42 @@ it('exports the current report scope through the user-selected Export Process', 
     siteId: '41', grain: 'hour', timeZone: 'UTC',
     filters: { train_id: '', mr_id: '', mr_role: '', section_id: '' },
   }))
+  wrapper.unmount()
+})
+
+it('aligns the default range and sends identical minute boundaries for query and export', async () => {
+  vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-26T12:37:52.486Z'))
+  getReport.mockResolvedValue(result)
+  exportMocks.submit.mockImplementation(async options => options.submit())
+  const wrapper = mount(VehicleQualityHistoryReport, { props: { siteId: '41' }, global: { stubs } })
+  await flushPromises()
+  expect(getReport.mock.calls[0][0]).toMatchObject({ start: '2026-12-25T12:37:00.000Z', end: '2026-12-26T12:37:00.000Z' })
+  const picker = wrapper.getComponent({ name: 'ReportDatePicker' })
+  expect(picker.props('format')).toBe('YYYY-MM-DD HH:mm')
+  picker.vm.$emit('update:modelValue', [new Date('2026-12-26T09:15:23.100Z'), new Date('2026-12-26T09:19:58.899Z')])
+  await wrapper.get('form').trigger('submit')
+  await wrapper.get('[data-testid="vehicle-quality-history-export"]').trigger('click')
+  await flushPromises()
+  const expected = { start: '2026-12-26T09:15:00.000Z', end: '2026-12-26T09:19:00.000Z' }
+  expect(getReport.mock.calls[1][0]).toMatchObject(expected)
+  expect(startExport.mock.calls[0][0]).toMatchObject(expected)
+  wrapper.unmount()
+})
+
+it('does not query or open Save As for cleared or empty minute ranges', async () => {
+  getReport.mockResolvedValue(result)
+  const wrapper = mount(VehicleQualityHistoryReport, { props: { siteId: '41' }, global: { stubs } })
+  await flushPromises()
+  const picker = wrapper.getComponent({ name: 'ReportDatePicker' })
+  for (const interval of [null, [new Date('2026-12-26T09:15:00.000Z'), new Date('2026-12-26T09:15:59.999Z')]]) {
+    picker.vm.$emit('update:modelValue', interval)
+    await wrapper.get('form').trigger('submit')
+    await wrapper.get('[data-testid="vehicle-quality-history-export"]').trigger('click')
+    expect(wrapper.get('[role="alert"]').text()).toContain('请选择开始时间早于结束时间的分钟范围')
+  }
+  expect(getReport).toHaveBeenCalledTimes(1)
+  expect(exportMocks.submit).not.toHaveBeenCalled()
+  expect(startExport).not.toHaveBeenCalled()
   wrapper.unmount()
 })
 

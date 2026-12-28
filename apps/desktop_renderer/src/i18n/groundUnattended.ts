@@ -4,6 +4,7 @@ export const groundUnattendedEn: Record<string, string> = {
   'ground.heartbeat.history_continue_retry': 'Retry loading more',
   'ground.heartbeat.history_no_match_yet': 'No matches in the records loaded so far. You can load more.',
   'ground.heartbeat.history_no_match': 'No matching verified facts in the loaded records.',
+  'ground.vehicle_quality.invalid_range': 'Choose a minute range with a start time before the end time.',
   'ground.quality.title': 'Communication quality on this page',
   'ground.history.history_export_source': 'Export source',
   'ground.history.combined_collection_scope': 'The run or session ID filters only the current probe source. Clear it to open the combined timeline.',
