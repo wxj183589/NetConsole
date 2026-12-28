@@ -5,7 +5,7 @@ import { expect, it, vi } from 'vitest'
 const mocks = vi.hoisted(() => ({ apiRequest: vi.fn() }))
 vi.mock('./client', () => ({ apiRequest: mocks.apiRequest }))
 
-import { inspectLocalMeshLog } from './v2LocalMeshLog'
+import { analyzeLocalMeshLog, inspectLocalMeshLog } from './v2LocalMeshLog'
 
 it('sends exactly the selected File bytes and validates the bound result and digest', async () => {
   const scope = { siteId: '41', launchId: 'a'.repeat(32) }
@@ -45,5 +45,27 @@ it('sends exactly the selected File bytes and validates the bound result and dig
   for (const scan of [undefined, { ...eof.scan, zero_count_rows: -1 }, { ...eof.scan, invalid_active_snapshots: 1 }]) {
     mocks.apiRequest.mockResolvedValueOnce({ ...eof, scan })
     await expect(inspectLocalMeshLog(scope, file, expected, signal, 0)).rejects.toThrow('返回的文件范围或摘要无效')
+  }
+})
+
+it('accepts the declared JSON or ZIP size and digest for the exact selected log', async () => {
+  const scope = { siteId: '41', launchId: 'a'.repeat(32) }
+  const file = new File(['raw'], 'selected.log.gz')
+  const signal = new AbortController().signal
+  const expected = 'a'.repeat(64)
+  const result = {
+    report_id: 'b'.repeat(32), report_sha256: 'c'.repeat(64), report_size: 200,
+    record_count: 20001, event_count: 1, issue_count: 0, summary: {},
+    source: { name: file.name, raw_size: file.size, raw_sha256: expected, content_sha256: 'd'.repeat(64) },
+  }
+  for (const format of ['json', 'zip']) {
+    const report = { ...result, report_format: format }
+    mocks.apiRequest.mockResolvedValueOnce(report)
+    await expect(analyzeLocalMeshLog(scope, file, expected, signal)).resolves.toEqual(report)
+  }
+  for (const report of [{ ...result, report_format: 'exe' }, { ...result, report_format: 'zip',
+    source: { ...result.source, raw_sha256: '0'.repeat(64) } }]) {
+    mocks.apiRequest.mockResolvedValueOnce(report)
+    await expect(analyzeLocalMeshLog(scope, file, expected, signal)).rejects.toThrow('返回的文件范围或摘要无效')
   }
 })

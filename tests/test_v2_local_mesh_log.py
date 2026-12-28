@@ -1,13 +1,20 @@
 import asyncio
 import gzip
+import json
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from hashlib import sha256
+from io import BytesIO
+from threading import Event
 from types import SimpleNamespace
+from urllib.parse import urlencode
+from zipfile import ZipFile
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from starlette.requests import ClientDisconnect, Request
 
 from netconsole.application.rail_transit import v2_local_mesh_log as mesh
 from netconsole.backend import v2_local_mesh_log as backend_mesh
@@ -79,11 +86,13 @@ def test_full_local_analysis_returns_source_bound_json_report_without_database_s
         assert response.status_code == 200
         result = response.json()
         assert result["record_count"] == 2 and result["event_count"] == 1
+        assert result["report_format"] == "json"
         assert result["source"]["raw_sha256"] == sha256(raw).hexdigest()
         report = client.get(LOCAL_MESH_INSPECT_PATH + "/reports/" + result["report_id"], params={
             "site_id": "41", "requested_launch_id": "a" * 32,
         }, headers={"X-NetConsole-Session": "synthetic"})
         assert report.status_code == 200
+        assert report.headers["content-type"] == "application/json"
         assert len(report.content) == result["report_size"]
         assert sha256(report.content).hexdigest() == result["report_sha256"]
         body = report.json()
@@ -101,9 +110,53 @@ def test_full_local_analysis_returns_source_bound_json_report_without_database_s
         }, headers={"X-NetConsole-Session": "synthetic"}).status_code == 404
 
 
-def test_full_local_analysis_rejects_report_size_during_bounded_encoding(app, monkeypatch):
-    monkeypatch.setattr(backend_mesh, "_REPORT_TTL_SECONDS", 0.01)
-    monkeypatch.setattr(mesh, "MESH_REPORT_MAX_BYTES", 256)
+def test_full_local_analysis_archives_all_records_and_events_over_old_limit(app):
+    count = 20_001
+    start = datetime(2025, 12, 3, 10, 12, 33)
+    boundary = 20_000
+    switched = _ACTIVE.replace(b"30f5-277a-5a2f", b"30f5-277a-5a30")
+    text = b"".join(
+        f"[1] {start + timedelta(seconds=index):%Y/%m/%d %H:%M:%S}.579 (3)\r\n".encode()
+        + (_ACTIVE if index < boundary else switched)
+        for index in range(count)
+    ) + b"[1] Active invalid row\r\n"
+    raw = gzip.compress(text, mtime=1)
+    raw_digest, content_digest = sha256(raw).hexdigest(), sha256(text).hexdigest()
+    report_scope = {"site_id": "41", "requested_launch_id": "a" * 32}
+    with TestClient(app) as client:
+        response = client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params={
+            **report_scope, "format": "gzip", "source_name": "mr.log.gz", "expected_sha256": raw_digest,
+        }, headers=_HEADERS, content=raw)
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert (result["report_format"], result["record_count"], result["event_count"], result["issue_count"]) == (
+            "zip", count, 1, 1,
+        )
+        report_path = LOCAL_MESH_INSPECT_PATH + "/reports/" + result["report_id"]
+        report = client.get(report_path, params=report_scope, headers=_HEADERS)
+        assert report.status_code == 200
+        assert report.headers["content-type"] == "application/zip"
+        assert len(report.content) == int(report.headers["content-length"]) == result["report_size"]
+        assert sha256(report.content).hexdigest() == report.headers["x-content-sha256"] == result["report_sha256"]
+        with ZipFile(BytesIO(report.content)) as bundle:
+            assert bundle.namelist() == ["mesh-analysis.json"]
+            body = json.loads(bundle.read("mesh-analysis.json"))
+        assert body["source"] == result["source"] == {
+            "name": "mr.log.gz", "raw_size": len(raw), "expanded_size": len(text),
+            "raw_sha256": raw_digest, "content_sha256": content_digest,
+        }
+        assert body["summary"] == result["summary"]
+        assert [row["source_line_number"] for row in body["records"]] == list(range(2, 2 * count + 1, 2))
+        assert body["events"][0]["event_type"] == "ACTIVE_SWITCH"
+        assert body["events"][0]["source_line_number"] == 2 * count
+        assert body["issues"][0]["line_number"] == 2 * count + 1
+        assert client.get(report_path, params=report_scope, headers=_HEADERS).content == report.content
+
+
+@pytest.mark.parametrize("size_limit", ("MESH_REPORT_MAX_BYTES", "_MAX_REPORT_JSON_BYTES"))
+def test_full_local_analysis_rejects_report_size_during_bounded_encoding(app, monkeypatch, size_limit):
+    monkeypatch.setattr(mesh, "_PLAIN_REPORT_BYTES", 128)
+    monkeypatch.setattr(mesh, size_limit, 256)
     with TestClient(app) as client:
         response = client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params={
             **_SCOPE, "source_name": "mr.log",
@@ -122,7 +175,17 @@ def test_full_local_analysis_bounds_record_and_issue_materialization(app, monkey
 
 
 def test_expired_report_payload_is_released_by_its_timer(app, monkeypatch):
-    monkeypatch.setattr(backend_mesh, "_REPORT_TTL_SECONDS", 0.02)
+    monkeypatch.setattr(backend_mesh, "_REPORT_TTL_SECONDS", 0.1)
+    monkeypatch.setattr(mesh, "_REPORT_SPOOL_MEMORY_BYTES", 64)
+    opened = []
+    original = mesh.SpooledTemporaryFile
+
+    def track_spool(**options):
+        spool = original(**options)
+        opened.append(spool)
+        return spool
+
+    monkeypatch.setattr(mesh, "SpooledTemporaryFile", track_spool)
     raw = _CLOCK + _ACTIVE
     with TestClient(app) as client:
         response = client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params={
@@ -131,15 +194,15 @@ def test_expired_report_payload_is_released_by_its_timer(app, monkeypatch):
     assert response.status_code == 200
     report_id = response.json()["report_id"]
     deadline = time.monotonic() + 1
-    while time.monotonic() < deadline:
-        with TestClient(app) as client:
-            expired = client.get(LOCAL_MESH_INSPECT_PATH + "/reports/" + report_id, params={
-                "site_id": "41", "requested_launch_id": "a" * 32,
-            }, headers={"X-NetConsole-Session": "synthetic"})
-        if expired.status_code == 404:
-            break
+    assert len(opened) == 1
+    while not opened[0].closed and time.monotonic() < deadline:
         time.sleep(0.005)
-    assert expired.status_code == 404
+    assert opened[0].closed
+    with TestClient(app) as client:
+        expired = client.get(LOCAL_MESH_INSPECT_PATH + "/reports/" + report_id, params={
+            "site_id": "41", "requested_launch_id": "a" * 32,
+        }, headers=_HEADERS)
+        assert expired.status_code == 404
 
 
 def test_ended_catalog_lease_releases_report_payload(app, site):
@@ -154,6 +217,65 @@ def test_ended_catalog_lease_releases_report_payload(app, site):
             "site_id": "41", "requested_launch_id": "a" * 32,
         }, headers={"X-NetConsole-Session": "synthetic"})
     assert download.status_code == 404
+
+
+def test_replaced_report_closes_after_active_stream_and_disconnected_current_report_can_retry(app, monkeypatch):
+    monkeypatch.setattr(mesh, "_REPORT_SPOOL_MEMORY_BYTES", 64)
+    opened = []
+    original = mesh.SpooledTemporaryFile
+
+    def track_spool(**options):
+        spool = original(**options)
+        opened.append(spool)
+        return spool
+
+    monkeypatch.setattr(mesh, "SpooledTemporaryFile", track_spool)
+    download_route = next(route for route in app.routes if route.path.endswith("/reports/{report_id}"))
+    scope = {"site_id": "41", "requested_launch_id": "a" * 32}
+    asgi_scope = {"type": "http", "asgi": {"spec_version": "2.4"},
+                  "query_string": f"site_id=41&requested_launch_id={scope['requested_launch_id']}".encode(),
+                  "state": {"desktop_session_authenticated": True}}
+
+    async def collect(download, disconnect=False):
+        chunks = []
+
+        async def send(message):
+            if message["type"] == "http.response.body":
+                if disconnect:
+                    raise OSError("client disconnected")
+                chunks.append(message["body"])
+
+        await download(asgi_scope, None, send)
+        return b"".join(chunks)
+
+    with TestClient(app) as client:
+        def generate(name):
+            response = client.post(LOCAL_MESH_INSPECT_PATH + "/analyze", params={
+                **_SCOPE, "source_name": name,
+            }, headers=_HEADERS, content=_CLOCK + _ACTIVE)
+            assert response.status_code == 200
+            return response.json()
+
+        def read(report):
+            return client.get(LOCAL_MESH_INSPECT_PATH + "/reports/" + report["report_id"],
+                              params=scope, headers=_HEADERS)
+
+        original_report = generate("original.log")
+        stream = download_route.endpoint(Request(asgi_scope), original_report["report_id"], **scope)
+        newer_report = generate("newer.log")
+        assert not opened[0].closed
+        assert read(original_report).status_code == 404
+        assert read(newer_report).status_code == 409
+        assert sha256(asyncio.run(collect(stream))).hexdigest() == original_report["report_sha256"]
+        assert opened[0].closed
+
+        second_stream = download_route.endpoint(Request(asgi_scope), newer_report["report_id"], **scope)
+        with pytest.raises(ClientDisconnect):
+            asyncio.run(collect(second_stream, disconnect=True))
+        assert not opened[1].closed
+        assert sha256(read(newer_report).content).hexdigest() == newer_report["report_sha256"]
+        app.state.clear_local_mesh_reports()
+        assert opened[1].closed
 
 
 def test_stream_accepts_split_bom_and_concatenated_gzip_members():
@@ -364,7 +486,11 @@ def test_auth_scope_digest_lease_and_expansion_limits(app, site, monkeypatch):
     assert _post(app, _CLOCK).status_code == 503
 
 
-def test_disconnected_upload_does_not_leave_an_active_inspection(app):
+@pytest.mark.parametrize("suffix", ("", "/analyze"))
+def test_disconnected_upload_does_not_leave_an_active_inspection(app, suffix):
+    path = LOCAL_MESH_INSPECT_PATH + suffix
+    params = {**_SCOPE, "source_name": "mr.log"} if suffix else _SCOPE
+
     async def disconnect():
         events = iter((
             {"type": "http.request", "body": _CLOCK, "more_body": True},
@@ -380,12 +506,81 @@ def test_disconnected_upload_does_not_leave_an_active_inspection(app):
 
         await app({
             "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
-            "scheme": "http", "path": LOCAL_MESH_INSPECT_PATH,
-            "query_string": f"site_id=41&requested_launch_id={'a' * 32}&format=text".encode(),
+            "scheme": "http", "path": path, "query_string": urlencode(params).encode(),
             "headers": [(name.lower().encode(), value.encode()) for name, value in _HEADERS.items()],
             "server": ("test", 80), "client": ("test", 9999),
         }, receive, send)
         return sent
 
     assert asyncio.run(disconnect())[0]["status"] == 408
-    assert _post(app, _CLOCK).status_code == 200
+    with TestClient(app) as client:
+        assert client.post(path, params=params, headers=_HEADERS, content=_CLOCK + _ACTIVE).status_code == 200
+
+
+def test_analysis_disconnect_discards_staged_report_and_keeps_slot_until_worker_exits(app, monkeypatch):
+    original = mesh.LocalMeshLogInspection.analyze_report
+    staged = Event()
+    release_worker = Event()
+    staged_reports = []
+
+    def stage_report(scanner, *, source_name, **kwargs):
+        result, payload = original(scanner, source_name=source_name, **kwargs)
+        if source_name == "disconnected.log":
+            staged_reports.append((result["report_id"], payload))
+            staged.set()
+            assert release_worker.wait(5)
+        return result, payload
+
+    monkeypatch.setattr(mesh.LocalMeshLogInspection, "analyze_report", stage_report)
+
+    async def run():
+        path = LOCAL_MESH_INSPECT_PATH + "/analyze"
+        raw = _CLOCK + _ACTIVE
+        download_scope = {key: _SCOPE[key] for key in ("site_id", "requested_launch_id")}
+        messages = asyncio.Queue()
+        messages.put_nowait({"type": "http.request", "body": raw, "more_body": False})
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+
+        scope = {
+            "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1", "method": "POST", "scheme": "http", "path": path,
+            "query_string": urlencode({**_SCOPE, "source_name": "disconnected.log"}).encode(),
+            "headers": [(name.lower().encode(), value.encode()) for name, value in _HEADERS.items()],
+            "server": ("test", 80), "client": ("test", 9999),
+        }
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            async def generate(name):
+                return await client.post(path, params={**_SCOPE, "source_name": name}, headers=_HEADERS, content=raw)
+
+            async def read(report_id):
+                return await client.get(LOCAL_MESH_INSPECT_PATH + "/reports/" + report_id,
+                                        params=download_scope, headers=_HEADERS)
+
+            previous = await generate("previous.log")
+            assert previous.status_code == 200
+            task = asyncio.create_task(app(scope, messages.get, send))
+            try:
+                assert await asyncio.to_thread(staged.wait, 2)
+                report_id, payload = staged_reports[0]
+                messages.put_nowait({"type": "http.disconnect"})
+                await asyncio.wait_for(task, 2)
+                assert sent[0]["status"] == 408
+                assert (await generate("busy.log")).status_code == 409
+                assert not payload.closed
+            finally:
+                release_worker.set()
+
+            async with asyncio.timeout(2):
+                while not payload.closed:
+                    await asyncio.sleep(0.01)
+
+            assert (await read(report_id)).status_code == 404
+            assert (await read(previous.json()["report_id"])).status_code == 200
+            retry = await generate("retry.log")
+            assert retry.status_code == 200
+            assert (await read(retry.json()["report_id"])).status_code == 200
+
+    asyncio.run(run())

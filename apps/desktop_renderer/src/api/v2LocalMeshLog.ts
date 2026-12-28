@@ -117,6 +117,7 @@ export interface LocalMeshAnalysisResult {
   report_id: string
   report_sha256: string
   report_size: number
+  report_format: 'json' | 'zip'
   record_count: number
   event_count: number
   issue_count: number
@@ -138,11 +139,13 @@ export async function analyzeLocalMeshLog(
   })
   signal.throwIfAborted()
   if (!result || !/^[a-f0-9]{32}$/.test(result.report_id) || !sha256.test(result.report_sha256)
+    || (result.report_format !== 'json' && result.report_format !== 'zip')
     || !Number.isSafeInteger(result.report_size) || result.report_size < 1 || result.report_size > MAX_LOCAL_MESH_BYTES
     || !Number.isSafeInteger(result.record_count) || result.record_count < 0
     || !Number.isSafeInteger(result.event_count) || result.event_count < 0
     || !Number.isSafeInteger(result.issue_count) || result.issue_count < 0
     || result.source?.raw_size !== file.size || !sha256.test(result.source.raw_sha256)
+    || (expectedSha && result.source.raw_sha256 !== expectedSha)
     || !sha256.test(result.source.content_sha256) || !result.summary || typeof result.summary !== 'object') {
     throw Error(t('mesh_local.invalid_result', '返回的文件范围或摘要无效。'))
   }

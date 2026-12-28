@@ -6,13 +6,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 const mocks = vi.hoisted(() => ({
   inspect: vi.fn(),
   analyze: vi.fn(),
-  saveDestination: vi.fn(),
   download: vi.fn(),
   runtime: { hostType: 'electron', integerPersistentReadOnly: { siteId: '41', launchId: 'a'.repeat(32) } },
 }))
 vi.mock('../../api/v2LocalMeshLog', () => ({ inspectLocalMeshLog: mocks.inspect, analyzeLocalMeshLog: mocks.analyze }))
 vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: () => mocks.runtime, downloadBackendResource: mocks.download }))
-vi.mock('../../composables/useUserSelectedExport', () => ({ prepareLocalSaveDestination: mocks.saveDestination }))
 
 import { setActiveSiteContext } from '../../stores/siteContext'
 import V2LocalMeshLogView from './V2LocalMeshLogView.vue'
@@ -26,11 +24,11 @@ const readable = {
 
 const report = {
   report_id: 'c'.repeat(32), report_sha256: 'd'.repeat(64), report_size: 123,
+  report_format: 'json',
   record_count: 5, event_count: 1, issue_count: 0,
   source: { name: 'mr.log', raw_size: 4, expanded_size: 4, raw_sha256: 'a'.repeat(64), content_sha256: 'b'.repeat(64) },
   summary: { record_count: 5 },
 }
-const saveDestination = { mode: 'electron', path: 'capability-path', fileName: 'report.json', directoryLabel: 'test' }
 
 async function choose(wrapper: VueWrapper, file?: File) {
   const field = wrapper.get('input[type="file"]')
@@ -42,7 +40,6 @@ describe('V2 local MR log preview', () => {
   beforeEach(() => {
     mocks.inspect.mockReset()
     mocks.analyze.mockReset()
-    mocks.saveDestination.mockReset()
     mocks.download.mockReset()
     mocks.runtime.integerPersistentReadOnly = { siteId: '41', launchId: 'a'.repeat(32) }
     setActiveSiteContext({ site_id: '41' })
@@ -123,40 +120,50 @@ describe('V2 local MR log preview', () => {
     wrapper.unmount()
   })
 
-  it('runs full-file analysis and saves only after the Save As destination is selected', async () => {
+  it.each(['json', 'zip'])('uses the native Save As action for a verified %s report and supports retry', async (format) => {
     const wrapper = mount(V2LocalMeshLogView)
     const file = new File(['test'], 'mr.log')
     await choose(wrapper, file)
-    mocks.analyze.mockResolvedValue(report)
+    mocks.analyze.mockResolvedValue({ ...report, report_format: format })
     await wrapper.get('[data-testid="mesh-full-analysis-button"]').trigger('click')
     await flushPromises()
     expect(mocks.analyze).toHaveBeenCalledWith(mocks.runtime.integerPersistentReadOnly, file, '', expect.any(AbortSignal))
     expect(wrapper.get('[data-testid="mesh-full-analysis"]').text()).toContain('记录 5')
-    mocks.saveDestination.mockResolvedValueOnce(null)
-    await wrapper.get('[data-testid="mesh-full-analysis"] button').trigger('click')
+    const save = wrapper.get('[data-testid="mesh-full-analysis"] button')
+    expect(save.text()).toContain(format.toUpperCase())
+    mocks.download.mockResolvedValueOnce({ status: 'cancelled' })
+    await save.trigger('click')
     await flushPromises()
-    expect(mocks.download).not.toHaveBeenCalled()
-    mocks.saveDestination.mockResolvedValueOnce(saveDestination)
-    mocks.download.mockResolvedValueOnce({ status: 'saved' })
-    await wrapper.get('[data-testid="mesh-full-analysis"] button').trigger('click')
-    await flushPromises()
-    expect(mocks.download).toHaveBeenCalledWith(expect.objectContaining({
+    expect(mocks.download).toHaveBeenCalledExactlyOnceWith({
       apiPath: '/api/v2/integer/local-mesh-log/inspect/reports/' + report.report_id,
+      query: { site_id: '41', requested_launch_id: 'a'.repeat(32) },
+      suggestedName: 'mesh-analysis-' + report.report_id + '.' + format,
+      filters: [{ name: format === 'zip' ? 'ZIP 压缩包' : 'JSON 文件', extensions: [format] }],
       expectedSizeBytes: report.report_size, expectedSha256: report.report_sha256,
-    }))
+    })
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    mocks.download.mockResolvedValueOnce({ status: 'failed', error: '写入失败' })
+    await save.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toBe('写入失败')
+    mocks.download.mockResolvedValueOnce({ status: 'saved' })
+    await save.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(mocks.analyze).toHaveBeenCalledTimes(1)
     wrapper.unmount()
   })
 
   it.each(['site switch', 'runtime rebind', 'new analysis'])(
-    'discards the pending save destination after %s', async (change) => {
+    'discards a stale save failure after %s', async (change) => {
       const wrapper = mount(V2LocalMeshLogView)
       await choose(wrapper, new File(['test'], 'mr.log'))
       const analyzeButton = wrapper.get('[data-testid="mesh-full-analysis-button"]')
       mocks.analyze.mockResolvedValueOnce(report)
       await analyzeButton.trigger('click')
       await flushPromises()
-      let selectDestination!: (value: typeof saveDestination) => void
-      mocks.saveDestination.mockImplementationOnce(() => new Promise(resolve => { selectDestination = resolve }))
+      let finishDownload!: (value: { status: string; error: string }) => void
+      mocks.download.mockImplementationOnce(() => new Promise(resolve => { finishDownload = resolve }))
       await wrapper.get('[data-testid="mesh-full-analysis"] button').trigger('click')
 
       if (change === 'site switch') {
@@ -168,9 +175,10 @@ describe('V2 local MR log preview', () => {
         await analyzeButton.trigger('click')
         await flushPromises()
       }
-      selectDestination(saveDestination)
+      finishDownload({ status: 'failed', error: '旧报告写入失败' })
       await flushPromises()
-      expect(mocks.download).not.toHaveBeenCalled()
+      expect(mocks.download).toHaveBeenCalledTimes(1)
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false)
       wrapper.unmount()
     },
   )

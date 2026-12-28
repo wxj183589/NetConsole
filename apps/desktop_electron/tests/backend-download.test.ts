@@ -19,6 +19,59 @@ afterEach(async () => {
 })
 
 describe('backend download manager', () => {
+  it.each(['json', 'zip'])('saves an exact local MESH %s report through the persistent product action', async (format) => {
+    const scope = { siteId: '19', launchId: 'a'.repeat(32) }
+    const payload = Buffer.from('synthetic report')
+    const digest = createHash('sha256').update(payload).digest('hex')
+    const request = {
+      apiPath: '/api/v2/integer/local-mesh-log/inspect/reports/' + 'b'.repeat(32),
+      query: { site_id: scope.siteId, requested_launch_id: scope.launchId },
+      suggestedName: 'mesh-analysis.' + format,
+      expectedSizeBytes: payload.length, expectedSha256: digest,
+    }
+    const scopedRequest = validatePersistentArtifactRequest(request, scope)
+    for (const query of [{ ...request.query, site_id: '20' }, { ...request.query, requested_launch_id: 'c'.repeat(32) },
+      { ...request.query, extra: 'value' }]) {
+      expect(() => validatePersistentArtifactRequest({ ...request, query }, scope)).toThrow()
+    }
+    expect(() => validatePersistentArtifactRequest({ ...request, destinationPath: 'C:/unauthorized.zip' }, scope)).toThrow()
+    const directory = await tempDirectory()
+    let target = resolve(directory, request.suggestedName)
+    let wrongFormat = false
+    let wrongBytes = false
+    let accept = false
+    let calls = 0
+    const server = await loopbackServer((req, res) => {
+      calls++
+      expect(req.headers[DESKTOP_SESSION_HEADER.toLowerCase()]).toBe('f'.repeat(48))
+      const url = new URL(req.url ?? '', server.origin)
+      expect(url.pathname).toBe(request.apiPath)
+      expect(Object.fromEntries(url.searchParams)).toEqual(request.query)
+      res.writeHead(200, { 'Cache-Control': 'no-store', 'Content-Length': payload.length,
+        'Content-Type': wrongFormat ? 'application/octet-stream' : 'application/' + format,
+        'X-Content-SHA256': digest })
+      res.end(wrongBytes ? Buffer.alloc(payload.length) : payload)
+    })
+    const manager = new BackendDownloadManager({
+      backend: { getRuntimeInfo: () => ({ baseUrl: server.origin, apiToken: 'f'.repeat(48) }) },
+      dialog: { showSaveDialog: async () => accept ? { canceled: false, filePath: target } : { canceled: true } },
+      window: {}, pathRegistry: new GrantedPathRegistry(), exclusivePublication: true,
+    })
+    expect((await manager.download(scopedRequest)).status).toBe('cancelled')
+    expect(calls).toBe(0)
+    accept = true
+    expect((await manager.download(scopedRequest)).status).toBe('saved')
+    expect(await readFile(target)).toEqual(payload)
+    target = resolve(directory, 'mismatch.' + format)
+    wrongFormat = true
+    expect((await manager.download(scopedRequest)).status).toBe('failed')
+    wrongFormat = false
+    wrongBytes = true
+    expect((await manager.download(scopedRequest)).status).toBe('failed')
+    expect(await readdir(directory)).toEqual([request.suggestedName])
+    await manager.shutdown()
+  })
+
   it('accepts native task operation-based filenames but rejects display labels containing slash or IPv6 colon',()=>{
     const scope={siteId:'8',launchId:'a'.repeat(32)}
     const request={apiPath:'/api/v2/integer/tasks/history/71/raw',query:{site_id:'8',requested_launch_id:scope.launchId,

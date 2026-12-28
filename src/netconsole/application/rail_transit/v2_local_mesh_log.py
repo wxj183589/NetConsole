@@ -6,9 +6,13 @@ import zlib
 from collections.abc import Callable, Iterator
 from datetime import datetime
 from hashlib import sha256
-from io import BytesIO
+from itertools import chain
 from pathlib import Path
+from shutil import copyfileobj
+from tempfile import SpooledTemporaryFile
+from typing import BinaryIO
 from uuid import uuid4
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from netconsole.models.mesh_log_models import ImportedLogFile, dataclass_to_json_dict
 from netconsole.parsers.mesh_log_parser import (
@@ -28,8 +32,11 @@ MAX_MESH_LOG_BYTES = 100 * 1024 * 1024
 MESH_REPORT_MAX_BYTES = 100 * 1024 * 1024
 MESH_PREVIEW_BYTES = 64 * 1024
 _MAX_ROWS = 100
-_MAX_ANALYSIS_ENTRIES = 20_000
+_MAX_ANALYSIS_ENTRIES = 160_000
 _MAX_ANALYSIS_LINE_CHARS = 64 * 1024
+_PLAIN_REPORT_BYTES = 16 * 1024 * 1024
+_MAX_REPORT_JSON_BYTES = 512 * 1024 * 1024
+_REPORT_SPOOL_MEMORY_BYTES = 1024 * 1024
 _TEXT_LINE_END = re.compile(r"\r\n|[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
 _ANALYSIS_ROW = re.compile(r"\s*\[")
 _LINE_END = re.compile(rb"\r\n|[\r\n]")
@@ -68,28 +75,55 @@ def _analysis_lines(text: str, check_active: Callable[[], None]) -> Iterator[str
             yield text[start:]
 
 
-def _encode_analysis_report(header: dict, sections: dict, check_active: Callable[[], None]) -> bytes:
-    payload = BytesIO()
-
-    def append(chunk: bytes) -> None:
-        if payload.tell() + len(chunk) > MESH_REPORT_MAX_BYTES:
-            raise MeshInspectionLimit("MESH analysis report exceeds the supported byte limit")
-        payload.write(chunk)
-
+def _analysis_report_chunks(header: dict, sections: dict, check_active: Callable[[], None]) -> Iterator[bytes]:
     def encode(value) -> bytes:
         return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
-    append(encode(header)[:-1])
+    yield encode(header)[:-1]
     for key, rows in sections.items():
-        append(b"," + encode(key) + b":[")
+        yield b"," + encode(key) + b":["
         for index, row in enumerate(rows):
             check_active()
-            if index:
-                append(b",")
-            append(encode(dataclass_to_json_dict(row)))
-        append(b"]")
-    append(b"}")
-    return payload.getvalue()
+            yield (b"," if index else b"") + encode(dataclass_to_json_dict(row))
+        yield b"]"
+    yield b"}"
+
+
+def _zip_analysis_report(prefix: BinaryIO, chunks: Iterator[bytes], plain_size: int) -> BinaryIO:
+    payload = SpooledTemporaryFile(max_size=_REPORT_SPOOL_MEMORY_BYTES)
+    try:
+        with ZipFile(payload, "w", ZIP_DEFLATED, compresslevel=3) as archive:
+            with archive.open("mesh-analysis.json", "w") as member:
+                prefix.seek(0)
+                copyfileobj(prefix, member, length=MESH_PREVIEW_BYTES)
+                for chunk in chunks:
+                    plain_size += len(chunk)
+                    if plain_size > _MAX_REPORT_JSON_BYTES or payload.tell() > MESH_REPORT_MAX_BYTES:
+                        raise MeshInspectionLimit("MESH analysis report exceeds the supported byte limit")
+                    member.write(chunk)
+        if payload.tell() > MESH_REPORT_MAX_BYTES:
+            raise MeshInspectionLimit("MESH analysis report exceeds the supported byte limit")
+        return payload
+    except BaseException:
+        payload.close()
+        raise
+
+
+def _encode_analysis_report(header: dict, sections: dict, check_active: Callable[[], None]) -> tuple[BinaryIO, str]:
+    payload = SpooledTemporaryFile(max_size=_REPORT_SPOOL_MEMORY_BYTES)
+    try:
+        chunks = _analysis_report_chunks(header, sections, check_active)
+        for chunk in chunks:
+            size = payload.tell()
+            if size + len(chunk) > min(_PLAIN_REPORT_BYTES, MESH_REPORT_MAX_BYTES):
+                zipped = _zip_analysis_report(payload, chain((chunk,), chunks), size)
+                payload.close()
+                return zipped, "zip"
+            payload.write(chunk)
+        return payload, "json"
+    except BaseException:
+        payload.close()
+        raise
 
 
 def _decode(raw: bytes) -> str:
@@ -323,7 +357,7 @@ class LocalMeshLogInspection:
 
     def analyze_report(
         self, *, expected_sha256: str | None, source_name: str, check_active: Callable[[], None],
-    ) -> tuple[dict, bytes]:
+    ) -> tuple[dict, BinaryIO]:
         inspection = self.result(expected_sha256=expected_sha256)
         if self._content is None:
             raise ValueError("complete MESH analysis content was not retained")
@@ -375,13 +409,24 @@ class LocalMeshLogInspection:
                        "content_sha256": inspection["content_sha256"]},
             "summary": dataclass_to_json_dict(summary),
         }
-        payload = _encode_analysis_report(
+        payload, report_format = _encode_analysis_report(
             report, {"records": records, "events": events, "issues": issues}, check_active,
         )
-        return {"source": report["source"], "summary": report["summary"],
-                "report_id": report["analysis_id"], "report_sha256": sha256(payload).hexdigest(),
-                "report_size": len(payload), "record_count": len(records), "event_count": len(events),
-                "issue_count": len(issues)}, payload
+        try:
+            report_size = payload.tell()
+            payload.seek(0)
+            digest = sha256()
+            while chunk := payload.read(MESH_PREVIEW_BYTES):
+                check_active()
+                digest.update(chunk)
+            payload.seek(0)
+            return {"source": report["source"], "summary": report["summary"],
+                    "report_id": report["analysis_id"], "report_sha256": digest.hexdigest(),
+                    "report_format": report_format, "report_size": report_size, "record_count": len(records),
+                    "event_count": len(events), "issue_count": len(issues)}, payload
+        except BaseException:
+            payload.close()
+            raise
 
     def _initial_preview(self) -> dict:
         raw = bytes(self._preview[:MESH_PREVIEW_BYTES])

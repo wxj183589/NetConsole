@@ -15,6 +15,7 @@ import {
   isOpenableArtifactFileName,
   validateArtifactFileName,
   validateBackendDownloadRequest,
+  v2LocalMeshReportDownloadPath,
   v2MrAcRawDownloadPath,
 } from '../shared/validation'
 import type { BackendRuntimeInfo } from './backend-manager'
@@ -230,6 +231,15 @@ export class BackendDownloadManager {
         exactSize = resolveContentLength(response, request.expectedSizeBytes)
         if(this.options.exclusivePublication&&response.headers.get('cache-control')!=='no-store')
           throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','原生证据响应范围未确认。')
+        if (route === 'v2_local_mesh_report') {
+          const mime = validateArtifactFileName(request.suggestedName) === '.zip' ? 'application/zip' : 'application/json'
+          if (response.headers.get('cache-control') !== 'no-store' || !response.headers.has('content-length')
+            || exactSize === undefined || exactSize < 1 || exactSize > 100 * 1024 * 1024
+            || response.headers.get('x-content-sha256') !== request.expectedSha256
+            || response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() !== mime) {
+            throw new DownloadFailure('FILE_INTEGRITY_MISMATCH', 'MESH 分析报告长度、摘要或格式未核实。')
+          }
+        }
         if(route==='v2_mesh_result_raw'){
           const receipt=response.headers.get('x-netconsole-raw-receipt-sha256')
           nativePayloadSha=response.headers.get('x-netconsole-raw-payload-sha256')??undefined
@@ -598,6 +608,7 @@ function downloadRouteCategory(apiPath: string): string {
   if (apiPath.startsWith('/api/file-management/')) return 'file_management'
   if (apiPath.startsWith('/api/config-collection/')) return 'config_collection'
   if (apiPath.startsWith('/api/rail-transit/mesh-analysis/')) return 'mesh_analysis'
+  if (v2LocalMeshReportDownloadPath.test(apiPath)) return 'v2_local_mesh_report'
   if (/^\/api\/v2\/integer\/tasks\/history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)) return 'v2_persisted_task_raw'
   if (/^\/api\/v2\/integer\/quick-ping\/history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)) return 'v2_persisted_task_raw'
   if (/^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)) return 'v2_collection_raw'
