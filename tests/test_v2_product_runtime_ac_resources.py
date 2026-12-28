@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 
 from netconsole.application.rail_transit import v2_persistent_ac_resources as raw
 from netconsole.application.rail_transit import v2_persistent_fit_ap_resources as capture
+from netconsole.application.rail_transit.v2_fit_ap_inventory_export import build_fit_ap_observation_workbook
 from netconsole.backend import v2_product_ac_resources_approval as fixed
 from netconsole.backend import v2_product_runtime_ac_resources as ac_resources_module
 from netconsole.backend import v2_product_runtime_admission as admission_module
@@ -32,6 +33,41 @@ from netconsole.repositories import v2_persistent_collection_tasks as collection
 from netconsole.repositories.v2_persistent_fit_ap_resources import read_fit_ap_resource_current
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 from test_v2_product_runtime_optical import ordinary  # noqa: F401
+
+
+def test_ac_observation_workbook_exports_exact_per_ap_connection_record_match():
+    from io import BytesIO
+    from openpyxl import load_workbook
+
+    current = {
+        "status": "observed", "observed_at_ns": 1_000_000_000,
+        "source_id": 7, "generation_id": 3, "evidence": "a" * 64,
+        "items": [
+            {"ap_name": "matched", "connection_record_status": "observed",
+             "connection_record_observed": True, "connection_state": "Run"},
+            {"ap_name": "unmatched", "connection_record_status": "observed"},
+            {"ap_name": "not-captured"},
+            {"ap_name": "rejected", "connection_record_status": "unsupported_or_rejected",
+             "connection_record_observed": True, "connection_state": "Run"},
+            {"ap_name": "unparseable", "connection_record_status": "unparseable"},
+        ],
+    }
+    payload = build_fit_ap_observation_workbook(
+        current, site_name="fixture", ac_name="AC fixture", role="PRIMARY", address="192.0.2.1",
+    )
+    workbook = load_workbook(BytesIO(payload), read_only=True)
+    rows = iter(workbook["AC采集资源快照"].values)
+    headings = next(rows)
+    selected = {row[0]: dict(zip(headings, row, strict=True)) for row in rows}
+    assert selected["matched"]["逐 AP 连接记录匹配"] is True
+    assert selected["matched"]["连接记录命令状态"] == "observed"
+    assert selected["matched"]["连接记录状态"] == "Run"
+    assert selected["unmatched"]["逐 AP 连接记录匹配"] is False
+    for ap_name in ("not-captured", "rejected", "unparseable"):
+        assert selected[ap_name]["逐 AP 连接记录匹配"] is None
+    explanation = dict(workbook["导出说明"].values)
+    assert "命令成功不代表每台 AP 都匹配" in explanation["连接记录匹配"]
+    workbook.close()
 
 
 def test_ac_parent_adapter_prunes_only_exact_terminal_owner_bindings(ordinary):
@@ -455,7 +491,8 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
             assert report_row["报告序列号"]=="SN-01"
             assert report_row["报告 AP 分组"]=="default"
             assert report_row["报告 AP 状态"]=="R/M"
-            assert report_row["连接记录证据状态"]=="observed"
+            assert report_row["连接记录命令状态"]=="observed"
+            assert report_row["逐 AP 连接记录匹配"] is True
             assert report_row["连接记录状态"]=="Run"
             assert report_row["连接记录 IP"]=="192.0.2.41"
             assert report_row["设备建链时间"]=="12-24 10:00:00"
