@@ -563,6 +563,16 @@ def test_filtered_native_http_workbook_matches_evidence_across_pages_and_bounds_
                 for row in list(workbook["观测证据"].values)[1:])
         finally:
             workbook.close()
+        search = {"site_id": str(site.site_id), "requested_launch_id": _LAUNCH, "mode": "filtered",
+                  "query": "evidence AP 42", "planning_state": "not_recorded"}
+        response = client.get(path, params=search, headers=headers)
+        assert response.status_code == 200, response.text
+        workbook = load_workbook(BytesIO(response.content), data_only=True)
+        try:
+            assert [row[6] for row in list(workbook["轨旁AP业务"].values)[1:]] == ["TEST no evidence AP 42"]
+            assert [row[3] for row in list(workbook["观测证据"].values)[1:]] == ["not_recorded"]
+        finally:
+            workbook.close()
         assert client.get(path,params={**query,"planning_state":"unplanned_online"},headers=headers).status_code==400
         assert client.get(path,params={"site_id":str(site.site_id),"requested_launch_id":_LAUNCH,
             "mode":"selected","selected_ids":str(ap),"planning_state":"not_recorded"},headers=headers).status_code==400

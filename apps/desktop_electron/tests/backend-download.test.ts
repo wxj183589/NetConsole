@@ -378,13 +378,13 @@ describe('backend download manager', () => {
     expect(()=>validatePersistentArtifactRequest({apiPath:'/api/terminal/quick-buttons/export',suggestedName:'old.json'},scope)).toThrow()
     const bytes=Buffer.from('xlsx test bounded payload')
     const directory=await tempDirectory(),target=resolve(directory,'report.xlsx')
-    const tracksideVersions: Array<string | null> = []
+    const tracksideRequests: URLSearchParams[] = []
     const server=await loopbackServer(async(req,res)=>{
       expect(req.headers[DESKTOP_SESSION_HEADER.toLowerCase()]).toBe('f'.repeat(48))
       const url = new URL(req.url ?? '/', 'http://localhost')
       if (url.pathname === '/api/v2/integer/catalog/trackside-ap/export') {
         const version = url.searchParams.get('expected_optical_settings_version')
-        tracksideVersions.push(version)
+        tracksideRequests.push(url.searchParams)
         if (version === 'd'.repeat(64)) {
           res.writeHead(409).end()
           return
@@ -432,6 +432,24 @@ describe('backend download manager', () => {
     expect(()=>validatePersistentArtifactRequest({...filtered,query:{...filtered.query,optical_state:'offline'}},scope)).toThrow()
     expect(()=>validatePersistentArtifactRequest({...filtered,query:{...query,mode:'filtered',optical_state:'observed'}},scope)).toThrow()
 
+    const search = { ...trackside, query: { ...query, mode: 'filtered', query: 'GE1/0/1' } }
+    const planning = { ...trackside, query: { ...query, mode: 'filtered', planning_state: 'not_recorded' } }
+    expect(validatePersistentArtifactRequest(search, scope).query).toEqual(search.query)
+    expect(validatePersistentArtifactRequest(planning, scope).query).toEqual(planning.query)
+    for (const filter of [{ ap_name: 'AP' }, { station: '车站' }, { station_id: '21' }, { organization_id: '21', include_descendants: '1' }]) {
+      const scopedQuery = { ...query, mode: 'filtered', ...filter }
+      expect(validatePersistentArtifactRequest({ ...trackside, query: scopedQuery }, scope).query).toEqual(scopedQuery)
+    }
+    for (const invalid of [
+      { ...trackside.query, query: 'GE1/0/1' },
+      { ...trackside.query, planning_state: 'segment_recorded' },
+      { ...search.query, query: ' ' },
+      { ...search.query, query: 'a'.repeat(201) },
+      { ...planning.query, planning_state: 'unplanned_online' },
+    ]) {
+      expect(() => validatePersistentArtifactRequest({ ...trackside, query: invalid }, scope)).toThrow()
+    }
+
     expect(validatePersistentArtifactRequest(trackside,scope).query).toEqual(trackside.query)
     const withVersion = (version: string) => ({ ...trackside, query: { ...trackside.query, expected_optical_settings_version: version } })
     for (const version of ['', 'D'.repeat(64), 'a'.repeat(63)]) {
@@ -440,7 +458,13 @@ describe('backend download manager', () => {
     expect(await manager.download(validatePersistentArtifactRequest(withVersion('d'.repeat(64)), scope))).toMatchObject({ status: 'failed' })
     await expect(readFile(target)).rejects.toMatchObject({ code: 'ENOENT' })
     expect((await manager.download(validatePersistentArtifactRequest(withVersion('e'.repeat(64)), scope))).status).toBe('saved')
-    expect(tracksideVersions).toEqual(['d'.repeat(64), 'e'.repeat(64)])
+    expect(await readFile(target)).toEqual(bytes)
+    await rm(target)
+    const combined = { ...search, query: { ...search.query, planning_state: 'segment_recorded', expected_optical_settings_version: 'e'.repeat(64) } }
+    expect(await manager.download(validatePersistentArtifactRequest(combined, scope))).toMatchObject({ status: 'saved' })
+    expect(tracksideRequests.map(params => Object.fromEntries(params))).toEqual([
+      withVersion('d'.repeat(64)).query, withVersion('e'.repeat(64)).query, combined.query,
+    ])
     expect(await readFile(target)).toEqual(bytes)
     await manager.shutdown()
     const rawTarget=resolve(directory,'task.raw')
