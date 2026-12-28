@@ -58,4 +58,10 @@ V1 代码仅作为只读参考。D:/NetConsoleData-dev 与 D:/NetConsoleData-dev
 - Quick Ping Raw 保存与 checkpoint recovery 已进入正式调用链，恢复时精确核验 collection admission。AP 时间轴 Raw 与 AC 资源取消 Raw 已有主线入口和定向验证；History/Raw 全业务消费者、统一时间轴和导出闭环仍未完成。
 - P0-19 目标组织 org_id 读回校验已修复；工程属性显式清除、真实 CSV 分布/权限及历史批量数据接入仍未完成。
 - 全来源无人值守、轨旁光衰全链路、其他 V1 MR 指标、车辆多来源回放及 Windows、真实设备、长稳仍有缺口。V1 历史数据批量导入继续暂缓，无需等待该项启动 P0 接管。
-- V1 代码、数据库、原始日志和现场工具继续只读保留。当前没有达到停止日常生产使用 V1 的退役条件。
+- V1 已退出正式研发和生产使用范围。2026-12-29 06:37（UTC+8）在 ROG 本机只读检查时，未观测到可确认为 V1 正式运行的进程。Windows 服务和计划任务均无 NetConsole 匹配项。现场停用、末次采集及数据库写入仍待核验。V1 代码、数据库、原始日志和现场工具继续只读保留。详见 [V1 退役路线图](V1-Retirement-Roadmap.md)。
+
+### 无人值守主线证据
+
+- A113（`560c903a4`）在正式 Ground 入口接通 AC 资源保存计划、冷恢复和原轮次排空，保留原 Task、Session 和 Raw 回执。Python 38 项、Renderer 149 项定向验证通过。真实 AC、Windows 和长期运行仍待验收。相关实现见 [AC 常驻计划恢复](../../src/netconsole/backend/v2_product_runtime_resident_plan.py) 和 [原轮次证据](../../src/netconsole/repositories/v2_ac_resource_resident_origins.py)。
+- E117（`a7e1d6279`）交付 MR Owner 和 Repository 的原周期、端点顺序、激活前发布门禁和终态证据读取。正式复验 12 项通过。Ground 保存、激活和冷恢复的正式接线由 A114 继续完成。相关实现见 [MR 周期 Owner](../../src/netconsole/backend/v2_product_mesh_cycle.py) 和 [MR 会话仓储](../../src/netconsole/repositories/v2_online_mr_sessions.py)。
+- F122（`75848ec83`）交付 Ground 交换机周期适配，复用原生交换机预约、精确回读任务及 Raw 回执、按原句柄重试排空。Ground 正式调用接线及现场交换机验收仍待完成。相关实现见 [交换机周期适配](../../src/netconsole/backend/v2_ground_switch_cycle.py) 和 [定向用例](../../tests/test_v2_ground_switch_cycle.py)。
