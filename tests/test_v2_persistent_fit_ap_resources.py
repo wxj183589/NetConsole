@@ -234,7 +234,15 @@ def test_snapshot_events_need_inventory_state_to_infer_a_transition():
 
 @pytest.mark.parametrize("role", ["PRIMARY", "BACKUP"])
 @pytest.mark.parametrize("record_on_idle", [False, True])
-def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(enrolled_fit_ap, role, record_on_idle):  # noqa: F811
+@pytest.mark.parametrize("serials,serial_conflict", [
+    pytest.param(("SN-01", "sn-01"), False, id="same-serial"),
+    pytest.param((None, "SN-02"), False, id="missing-previous-serial"),
+    pytest.param(("SN-01", None), False, id="missing-current-serial"),
+    pytest.param(("SN-01", "SN-02"), True, id="serial-conflict"),
+])
+def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(  # noqa: F811
+    enrolled_fit_ap, role, record_on_idle, serials, serial_conflict,
+):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
@@ -261,7 +269,7 @@ def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(enroll
             "SELECT device_id FROM source_device_bindings WHERE source_id=? AND generation_id=? AND local_device_id=?",
             (source, generation, keys[3].local_device_id),
         ).fetchone()
-    for task_id, state in ((91, "R/M"), (92, "Idle")):
+    for (task_id, state), serial in zip(((91, "R/M"), (92, "Idle")), serials, strict=True):
         admission = admit_collection_task(
             view, operation="AC_FIT_AP_RESOURCES", session_id=task_id + 100, source_id=source,
             generation_id=generation, device_id=ac_id, address_id=address, role=role,
@@ -273,7 +281,7 @@ def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(enroll
         outputs = {
             "display wlan ap all": (
                 "AP name APID State Model Serial ID Group name Online time\n"
-                f"same name AP 7 {state} WA6624X SN-01 default 1:00:00\n"
+                f"same name AP 7 {state} WA6624X {serial or '-'} default 1:00:00\n"
             ),
             "display wlan ap all address":
                 "AP name IP address MAC address\nsame name AP 192.0.2.41 0011-2233-4455\n",
@@ -288,6 +296,7 @@ def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(enroll
         payload_bytes = _raw_payload(outputs)
         evidence = sha256(payload_bytes).hexdigest()
         resources = list(_resource_rows(outputs, ac_id, observed_at_ns))
+        assert resources[0].get("serial_number") == serial
         capture_identity = IntegerAcResourceCapture(
             site.site_id, source, generation, ac_id, address, role, ac_ip,
         )
@@ -339,11 +348,19 @@ def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(enroll
     assert response.status_code == 200
     payload = response.json()
     assert payload["projection"] == "EXPLICIT_APID_STATE_CHANGES_ONLY_ABSENCE_IS_NOT_OFFLINE"
-    assert len(payload["events"]) == 1
-    assert payload["events"][0]["event_kind"] == "AP_OFFLINE"
-    assert (payload["events"][0]["previous_state"], payload["events"][0]["state"]) == ("online", "offline")
-    assert payload["events"][0]["raw_sha256"] == sha256(raw_path.read_bytes()).hexdigest()
-    assert payload["events"][0]["raw_receipt_sha256"] == sha256(receipt_path.read_bytes()).hexdigest()
+    if serial_conflict:
+        assert payload["events"] == []
+        assert payload["unresolved"] == [{
+            "task_id": direct_page[1][-1]["task_id"], "apid": 7, "reason": "AP_SERIAL_CONFLICT",
+        }]
+    else:
+        event, = payload["events"]
+        assert payload["unresolved"] == []
+        assert event["event_kind"] == "AP_OFFLINE"
+        assert (event["previous_state"], event["state"]) == ("online", "offline")
+        assert event["raw_sha256"] == sha256(raw_path.read_bytes()).hexdigest()
+        assert event["raw_receipt_sha256"] == sha256(receipt_path.read_bytes()).hexdigest()
+        assert (event["role"], event["address"], event["ap_mac"]) == (role, ac_ip, "001122334455")
     detail_params = {key: params[key] for key in ("site_id", "requested_launch_id", "ac_id", "address_id")}
     headers = {DESKTOP_SESSION_HEADER: token}
     with TestClient(app) as client:
@@ -363,17 +380,19 @@ def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(enroll
                               params=params | {"limit": "100"}, headers=headers)
         assert response.status_code == 200
         assert response.json()["events"] == payload["events"]
-        event = response.json()["events"][0]
+        assert response.json()["unresolved"] == payload["unresolved"]
         scope = {"site_id": str(site.site_id), "requested_launch_id": launch_id}
         for prefix, item in zip(("previous_", ""), direct_page[1], strict=True):
-            assert event[prefix + "task_id"] == item["task_id"]
-            assert event[prefix + "session_id"] == item["session_id"]
-            query = scope | {"session_id": str(event[prefix + "session_id"]),
-                             "receipt_sha256": event[prefix + "raw_receipt_sha256"]}
-            path = f"/api/v2/integer/tasks/history/{event[prefix + 'task_id']}/raw"
+            if not serial_conflict:
+                assert event[prefix + "task_id"] == item["task_id"]
+                assert event[prefix + "session_id"] == item["session_id"]
+                assert event[prefix + "raw_sha256"] == item["evidence"]
+                assert event[prefix + "raw_receipt_sha256"] == item["raw_receipt_sha256"]
+            query = scope | {"session_id": str(item["session_id"]), "receipt_sha256": item["raw_receipt_sha256"]}
+            path = f"/api/v2/integer/tasks/history/{item['task_id']}/raw"
             raw = client.get(path, params=query, headers=headers)
             assert raw.status_code == 200
-            assert raw.headers["x-netconsole-raw-payload-sha256"] == event[prefix + "raw_sha256"]
+            assert raw.headers["x-netconsole-raw-payload-sha256"] == item["evidence"]
             assert raw.headers["x-netconsole-raw-receipt-sha256"] == query["receipt_sha256"]
             assert (b"display wlan ap all connection-record" in raw.content) == (prefix == "previous_" or record_on_idle)
             wrong_session = client.get(path, params=query | {"session_id": "999"}, headers=headers)
@@ -381,13 +400,13 @@ def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(enroll
         if record_on_idle:
             connection = client.get(
                 "/api/v2/integer/catalog/ac-fit-ap-resources/connection-history",
-                params=detail_params | {"role": event["role"], "address": event["address"],
-                                        "ap_mac": event["ap_mac"], "from_ns": "92000", "before_ns": "92001"},
+                params=detail_params | {"role": role, "address": ac_ip, "ap_mac": "001122334455",
+                                        "from_ns": "92000", "before_ns": "92001"},
                 headers=headers,
             )
             assert connection.status_code == 200, connection.text
             observation, = connection.json()["observations"]
-            assert observation["raw_receipt_sha256"] == event["raw_receipt_sha256"]
+            assert observation["raw_receipt_sha256"] == direct_page[1][-1]["raw_receipt_sha256"]
             assert (observation["record"]["state"], observation["record"]["device_time"]) == ("Run", "12-28 15:00:00")
         site.retire_device(other_ap)
         restored = client.get(detail_path, params=detail_params | {"fit_ap_id": str(ap)}, headers=headers)
@@ -397,7 +416,8 @@ def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(enroll
         response = client.get("/api/v2/integer/catalog/ac-fit-ap-resources/history-events", params=params | {"limit": "100"},
                              headers={DESKTOP_SESSION_HEADER: token})
     assert response.status_code == 200
-    assert len(response.json()["events"]) == 1
+    assert response.json()["events"] == payload["events"]
+    assert response.json()["unresolved"] == payload["unresolved"]
     with pytest.raises(LookupError, match="not enrolled"):
         read_fit_ap_resource_current(view, ac_id=ac_id, address_id=address)
     with pytest.raises(LookupError, match="not enrolled"):
