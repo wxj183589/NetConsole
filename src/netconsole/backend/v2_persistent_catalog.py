@@ -4369,7 +4369,7 @@ def open_v2_persistent_catalog(
                     raise HTTPException(403,"ordinary saved plan writer unavailable",headers=_NO_STORE)
                 def review_desired(current):
                     desired=reviewed_unattended_plan(current,plan.repository_payload(current.site_id),schema_ready=True)["plan"]
-                    if any(row["state"]!="READY" for key in ("quick_ping_targets","heartbeat_targets") for row in desired[key]):
+                    if any(row["state"]!="READY" for key in ("quick_ping_targets","heartbeat_targets","mr_mesh_targets") for row in desired[key]):
                         raise ValueError("saved plan target unavailable")
                     if plan.syslog:
                         address,port,tcp,udp=read_native_syslog_listener_settings(current)
@@ -4390,7 +4390,7 @@ def open_v2_persistent_catalog(
                     raise ValueError("saved plan commit differs")
                 result=read_saved_unattended_plan()
                 if (result["revision"]!=plan.revision(site.site_id) or not result["schema_ready"]
-                        or any(row["state"]!="READY" for key in ("quick_ping_targets","heartbeat_targets") for row in result["plan"][key])):
+                        or any(row["state"]!="READY" for key in ("quick_ping_targets","heartbeat_targets","mr_mesh_targets") for row in result["plan"][key])):
                     raise ValueError("saved plan cold readback differs")
                 return result
             except PermissionError:

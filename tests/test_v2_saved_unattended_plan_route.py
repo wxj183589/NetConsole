@@ -180,3 +180,31 @@ def test_formal_plan_saves_fresh_syslog_revision_and_cold_launch_explicitly_runs
         assert client.get("/api/v2/integer/unattended/status",params=new_scope,headers=headers).json()["state"]=="DRAINED"
     from test_v2_persistent_heartbeat import assert_synthetic_heartbeat_identity
     assert_synthetic_heartbeat_identity(leaf, hb["run_id"], [(33,23)])
+
+
+def test_mr_mesh_plan_rejects_unusable_identity_before_first_static_write(admitted):
+    owner,site=admitted.owner,admitted.site
+    with owner.metadata_writer().open(runtime=owner) as session:
+        mr_device=session.mutate(lambda current:current.save_device("MR invalid address",kind="mr",org_id=admitted.line,
+            primary_address="192.0.2.88"))
+    with closing(site._open("static")) as db:
+        mr_address=db.execute("SELECT address_id FROM management_addresses WHERE device_id=?",(mr_device,)).fetchone()[0]
+    # Keep the integer identity and MR kind valid, but make the associated
+    # address unusable. The route must reject this before creating the first
+    # saved-plan schema or its backup.
+    with closing(site._open("static",writable=True)) as db,db:
+        db.execute("UPDATE management_addresses SET address=? WHERE address_id=?",("not-an-ip",mr_address))
+    static=site.directory/"static.sqlite3"
+    before=static.read_bytes()
+    path="/api/v2/integer/unattended/plan"
+    scope={"site_id":str(site.site_id),"launch_id":owner.launch_id}
+    headers={"x-netconsole-session":"a"*32}
+    body={"plan":{"quick_ping_targets":[],"heartbeat_targets":[],"mr_mesh_targets":[
+        {"device_id":str(mr_device),"address_id":str(mr_address)}],"syslog":False,"period_seconds":5},
+        "expected_revision":None,"syslog_revision":None}
+    with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,
+        runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app,TestClient(app) as client:
+        denied=client.put(path,params=scope,headers=headers,json=body)
+        assert denied.status_code==409,denied.text
+    assert static.read_bytes()==before
+    assert not list(admitted.control.glob("unattended-plan-before-*"))
