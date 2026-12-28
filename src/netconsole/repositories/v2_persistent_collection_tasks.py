@@ -1369,11 +1369,8 @@ def _is_confirmed_failed_config_raw(session_id, locator, fact_count, observed_at
 
 def _require_confirmed_failed_online_mr_raw(db, item, error_code, *, raw, receipt):
     from netconsole.repositories.v2_integer_foundation import _mr_online_session_schema_ready
-    from netconsole.services.online_mr.v2_native_mesh_projection import MR_MESH_COMMAND
 
-    if (item.raw_locator != f"mr_mesh_link/session-{item.session_id}/1.raw"
-            or not _is_confirmed_native_close(item.observed_at_ns, error_code)
-            or not _mr_online_session_schema_ready(db)):
+    if not _mr_online_session_schema_ready(db):
         raise PermissionError("failed Online MR Raw requires the original native close confirmation")
     owned = db.execute(
         """SELECT s.address FROM mr_online_session_rounds AS r
@@ -1384,6 +1381,18 @@ def _require_confirmed_failed_online_mr_raw(db, item, error_code, *, raw, receip
     ).fetchone()
     if owned is None:
         raise PermissionError("failed Online MR Raw requires its confirmed original session round")
+    _require_failed_online_mr_evidence(item, error_code, owned[0], raw=raw, receipt=receipt)
+
+
+def _require_failed_online_mr_evidence(item, error_code, address, *, raw, receipt):
+    """Verify native drain and Raw proof for an independently bound Online MR round."""
+    from netconsole.services.online_mr.v2_native_mesh_projection import MR_MESH_COMMAND
+
+    if ((item.operation, item.outcome, item.fact_count) != ("MR_MESH_LINK", "FAILED", None)
+            or item.raw_locator != f"mr_mesh_link/session-{item.session_id}/1.raw"
+            or not _is_confirmed_native_close(item.observed_at_ns, error_code)
+            or sha256(receipt).hexdigest() != item.raw_receipt_sha256):
+        raise PermissionError("failed Online MR Raw requires the original native close confirmation")
     metadata = json.loads(receipt)
     if not isinstance(metadata, dict):
         raise PermissionError("failed Online MR Raw requires the original command receipt")
@@ -1394,7 +1403,7 @@ def _require_confirmed_failed_online_mr_raw(db, item, error_code, *, raw, receip
     expected = {
         "schema": 1, "kind": "mr-mesh-link-command", "command": MR_MESH_COMMAND,
         "task_id": item.task_id, "session_id": item.session_id, "sequence": 1,
-        "address": owned[0], "received_ns": item.observed_at_ns,
+        "address": address, "received_ns": item.observed_at_ns,
         "size": len(raw), "raw_sha256": sha256(raw).hexdigest(),
         "target": {
             "site_id": item.site_id, "device_id": item.device_id,

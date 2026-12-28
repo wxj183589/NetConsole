@@ -8,12 +8,14 @@ from time import time_ns
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import _mr_online_session_schema_ready
 from netconsole.repositories.v2_persistent_collection_tasks import (
+    _HOST_CLOSE_CONFIRMED_PREFIX,
     CollectionAdmission,
     CollectionHistoryItem,
     _commit_collection_finish,
     _insert_collection_admission,
     _prepare_collection_finish,
     _require_collection_domains,
+    _require_failed_online_mr_evidence,
     _tasks_history_transaction,
     _tasks_transaction,
     _validate_scope,
@@ -247,9 +249,12 @@ def read_online_mr_terminal_recovery_candidates(site, *, current_launch_id, sour
                  JOIN collection_admissions AS a USING(task_id) JOIN tasks AS t USING(task_id)
                 WHERE r.confirmed=0 AND r.task_id>? AND m.launch_id<>? AND m.state IN ('RUNNING','DRAIN_UNCONFIRMED')
                   AND a.operation=? AND a.source_id=? AND a.generation_id=?
-                  AND (t.state,a.outcome) IN (('COMPLETED','OBSERVED'),('RAW_ONLY','RAW_ONLY'))
+                  AND ((t.state,a.outcome) IN (('COMPLETED','OBSERVED'),('RAW_ONLY','RAW_ONLY'))
+                    OR ((t.state,a.outcome)=('FAILED','FAILED') AND a.fact_count IS NULL
+                        AND a.raw_receipt_sha256 IS NOT NULL AND a.error_code GLOB ?))
                 ORDER BY r.task_id LIMIT ?""",
-            (after_task_id, current_launch_id, _OPERATION, source_id, generation_id, limit),
+            (after_task_id, current_launch_id, _OPERATION, source_id, generation_id,
+             _HOST_CLOSE_CONFIRMED_PREFIX + "*", limit),
         ).fetchall()
     if not site.active():
         raise PermissionError("Online MR recovery page ended with its Tasks lease")
@@ -257,10 +262,11 @@ def read_online_mr_terminal_recovery_candidates(site, *, current_launch_id, sour
 
 
 def confirm_recovered_online_mr_terminal_round(
-    site, online_session_id, history: CollectionHistoryItem, *, observed_address, current_launch_id, source_id, generation_id,
+    site, online_session_id, history: CollectionHistoryItem, *, current_launch_id, source_id, generation_id,
+    observed_address=None, failed_raw=None,
 ):
     """Recheck the exact verified proof before changing only the round flag."""
-    if (history.operation != _OPERATION or history.outcome not in {"OBSERVED", "RAW_ONLY"}
+    if (history.operation != _OPERATION or history.outcome not in {"OBSERVED", "RAW_ONLY", "FAILED"}
             or (history.site_id, history.source_id, history.generation_id) != (site.site_id, source_id, generation_id)):
         raise PermissionError("Online MR terminal proof is out of recovery scope")
     with _tasks_history_transaction(site) as db:
@@ -268,13 +274,13 @@ def confirm_recovered_online_mr_terminal_round(
         indexed = db.execute(
             """SELECT h.task_id,h.session_id,h.site_id,h.operation,h.source_id,h.generation_id,h.device_id,
                       h.address_id,h.role,h.observed_at_ns,h.outcome,h.fact_count,h.raw_receipt_sha256,
-                      h.raw_file_id,h.receipt_file_id,h.raw_locator
+                      h.raw_file_id,h.receipt_file_id,h.raw_locator,m.address,a.error_code
                  FROM mr_online_session_rounds AS r JOIN mr_online_sessions AS m USING(online_session_id)
                  JOIN collection_admissions AS a USING(task_id) JOIN tasks AS t USING(task_id)
                  JOIN sessions AS s ON s.session_id=r.session_id AND s.task_id=r.task_id
                  JOIN history_db.collection_history_index AS h ON h.task_id=r.task_id
                 WHERE r.online_session_id=? AND r.task_id=? AND r.session_id=? AND r.confirmed=0
-                  AND m.launch_id<>? AND m.state IN ('RUNNING','DRAIN_UNCONFIRMED') AND m.address=?
+                  AND m.launch_id<>? AND m.state IN ('RUNNING','DRAIN_UNCONFIRMED')
                   AND (m.device_id,m.address_id,m.role)=(a.device_id,a.address_id,a.role)
                   AND (a.source_id,a.generation_id)=(s.source_id,s.generation_id)
                   AND a.session_id=r.session_id AND t.state=?
@@ -285,10 +291,18 @@ def confirm_recovered_online_mr_terminal_round(
                        h.observed_at_ns,h.outcome,h.fact_count,h.raw_receipt_sha256,h.raw_file_id,
                        h.receipt_file_id,h.raw_locator)""",
             (require_id(online_session_id), history.task_id, history.session_id, _launch(current_launch_id),
-             observed_address, _TERMINAL[history.outcome]),
+             _TERMINAL[history.outcome]),
         ).fetchone()
-        if indexed is None or CollectionHistoryItem(*indexed) != history:
+        if indexed is None or CollectionHistoryItem(*indexed[:-2]) != history:
             raise PermissionError("Online MR terminal proof or round binding changed during recovery")
+        historical_address, error_code = indexed[-2:]
+        if history.outcome == "FAILED":
+            if failed_raw is None:
+                raise PermissionError("Online MR failed round recovery requires committed Raw")
+            raw, receipt = failed_raw
+            _require_failed_online_mr_evidence(history, error_code, historical_address, raw=raw, receipt=receipt)
+        elif observed_address != historical_address:
+            raise PermissionError("Online MR terminal proof differs from the original session address")
         db.execute(
             "UPDATE mr_online_session_rounds SET confirmed=1 WHERE online_session_id=? AND task_id=? AND session_id=?",
             (online_session_id, history.task_id, history.session_id),

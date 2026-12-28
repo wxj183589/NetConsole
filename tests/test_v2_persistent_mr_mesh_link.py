@@ -2230,6 +2230,32 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
                         assert cold.get(exact_path,params=exact_scope).status_code==409
                     finally:
                         raw_path.write_bytes(_RESPONSE)
+
+                    # The successful host-exit transaction committed before the process lost round confirmation.
+                    with closing(connect(site.directory / "tasks.sqlite3")) as db, db:
+                        db.execute("UPDATE mr_online_sessions SET state='DRAIN_UNCONFIRMED' WHERE online_session_id=?",
+                                   (parked["online_session_id"],))
+                        db.execute("UPDATE mr_online_session_rounds SET confirmed=0 WHERE task_id=?", (failed_task,))
+                    assert cold.get(exact_path, params=exact_scope).status_code == 409
+                    assert vehicle_round().raw_receipt_sha256 is None
+                    host_calls = host.calls
+                    new_launch = "9" * 32
+                    new_runtime = runtime.ProductRuntimeAdmission(selection, receipt, new_launch)
+                    fresh_app = FastAPI()
+                    fresh_app.middleware("http")(authenticated_cold_desktop)
+                    install_persisted_task_history(fresh_app, view, new_launch, new_runtime)
+                    from netconsole.repositories.v2_online_mr_sessions import read_online_mr_session
+
+                    with new_runtime.hold_site() as (reopened, _, __):
+                        saved, rounds, _ = read_online_mr_session(reopened, int(parked["online_session_id"]))
+                        assert saved.read_state(new_launch) == "DRAIN_UNCONFIRMED"
+                        assert rounds[0].confirmed and rounds[0].outcome == "FAILED"
+                    with TestClient(fresh_app) as fresh:
+                        fresh.headers["x-test-session"] = "fixture"
+                        response = fresh.get(exact_path, params=exact_scope | {"requested_launch_id": new_launch})
+                        assert response.status_code == 200 and response.content == _RESPONSE, response.text
+                    assert vehicle_round().raw_receipt_sha256 == confirmed["raw_receipt_sha256"]
+                    assert host.calls == host_calls
             finally:
                 positive_exit.set()
                 cycle_close_pending=False
@@ -2665,6 +2691,8 @@ def test_channel_busy_raw_projects_radio_facts_tasks_and_verified_result(native_
     ("OBSERVED", None), ("RAW_ONLY", None), ("OBSERVED", "same_launch"),
     ("OBSERVED", "other_source"), ("OBSERVED", "other_generation"), ("OBSERVED", "session"),
     ("OBSERVED", "address"), ("OBSERVED", "raw"), ("OBSERVED", "receipt"), ("OBSERVED", "history"),
+    ("FAILED", None), ("FAILED", "raw"), ("FAILED", "receipt"), ("FAILED", "address"),
+    ("FAILED", "other_generation"), ("FAILED", "session"), ("FAILED", "unproven_exit"), ("FAILED", "invalid_exit"),
 ])
 def test_online_mr_startup_recovers_only_exact_committed_round(native_mr, outcome, fault):
     from json import loads
@@ -2672,11 +2700,12 @@ def test_online_mr_startup_recovers_only_exact_committed_round(native_mr, outcom
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
     from netconsole.repositories import v2_online_mr_sessions as sessions
     from netconsole.repositories.v2_persistent_collection_tasks import (
-        admit_collection_task, bind_existing_collection_task, read_collection_task, transition_collection_task,
+        admit_collection_task, bind_existing_collection_task, confirm_collection_drain, finish_collection_task,
+        read_collection_task, read_exact_persisted_task_raw, transition_collection_task,
     )
 
     site, slot, raw, receipt, events, confirm = native_mr
-    payload = _RESPONSE if outcome == "OBSERVED" else b"<MR>\n% Unrecognized command\n<MR>\n"
+    payload = b"<MR>\n% Unrecognized command\n<MR>\n" if outcome == "RAW_ONLY" else _RESPONSE
     projection = confirm(payload)
     source = slot.target.source
     target = dict(device_id=slot.target.device_id, address_id=slot.target.address_id, role=slot.target.role)
@@ -2693,12 +2722,26 @@ def test_online_mr_startup_recovers_only_exact_committed_round(native_mr, outcom
     transition_collection_task(view, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
     if outcome == "OBSERVED":
         assert mesh.project_mr_mesh(projection, finalize_closed_task=True) == 2
-    else:
+    elif outcome == "RAW_ONLY":
         mesh.index_closed_mr_mesh_raw_only(
             view, admission, sequence=slot.sequence, observed_at_ns=loads(receipt.read_bytes())["received_ns"],
             raw_receipt_sha256=projection.receipt_sha256, raw_file_id=slot.raw_file_id,
             receipt_file_id=slot.receipt_file_id, error_code="RESPONSE_UNRECOGNIZED",
         )
+    else:
+        received = loads(receipt.read_bytes())["received_ns"]
+        owner = sessions.finish_online_mr_session(view, owner, launch_id=old_launch, state="DRAIN_UNCONFIRMED")
+        finish_collection_task(
+            view, admission, outcome="DRAIN_UNCONFIRMED", error_code="HOST_CLOSE_UNCONFIRMED",
+            raw_receipt_sha256=projection.receipt_sha256, raw_file_id=slot.raw_file_id,
+            receipt_file_id=slot.receipt_file_id, raw_locator=f"mr_mesh_link/session-{slot.session_id}/1.raw",
+            observed_at_ns=received,
+        )
+        if fault != "unproven_exit":
+            confirm_collection_drain(view, admission, confirmed_at_ns=received + 1)
+        if fault is None:
+            with pytest.raises(PermissionError, match="confirmed original session round"):
+                read_exact_persisted_task_raw(view, slot.task_id, slot.session_id, projection.receipt_sha256)
     if fault == "session":
         unrelated = admit_collection_task(
             view, operation=slot.operation, session_id=None,
@@ -2714,6 +2757,10 @@ def test_online_mr_startup_recovers_only_exact_committed_round(native_mr, outcom
     elif fault == "history":
         with closing(site._open("history", writable=True)) as db, db:
             db.execute("DELETE FROM collection_history_index WHERE task_id=?", (slot.task_id,))
+    elif fault == "invalid_exit":
+        with closing(site._open("tasks", writable=True)) as db, db:
+            db.execute("UPDATE collection_admissions SET error_code=? WHERE task_id=?",
+                       ("HOST_CLOSE_UNCONFIRMED;CONFIRMED_1", slot.task_id))
     elif fault in {"raw", "receipt"}:
         path = raw if fault == "raw" else receipt
         path.write_bytes(path.read_bytes() + b"x")
@@ -2747,9 +2794,13 @@ def test_online_mr_startup_recovers_only_exact_committed_round(native_mr, outcom
     if fault is None:
         with runtime.hold_site(exclusive=True) as (reopened, _, __):
             saved, rounds, _ = sessions.read_online_mr_session(reopened, owner.online_session_id)
-            assert saved == owner and saved.read_state(runtime.launch_id) == "INTERRUPTED"
+            expected_state = "DRAIN_UNCONFIRMED" if outcome == "FAILED" else "INTERRUPTED"
+            assert saved == owner and saved.read_state(runtime.launch_id) == expected_state
             assert rounds[0].confirmed and rounds[0].outcome == outcome
             assert read_collection_task(reopened, slot.task_id).raw_receipt_sha256 == projection.receipt_sha256
+            if outcome == "FAILED":
+                history, original = read_exact_persisted_task_raw(reopened, slot.task_id, slot.session_id, projection.receipt_sha256)
+                assert history.outcome == "FAILED" and history.fact_count is None and original == payload
 
 
 def test_native_mr_latest_remains_readable_and_current_can_be_backfilled(native_mr):

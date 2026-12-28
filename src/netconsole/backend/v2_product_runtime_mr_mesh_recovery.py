@@ -1,5 +1,6 @@
 """Recover exact MR/MESH evidence left by an exited product owner."""
 
+from contextlib import ExitStack
 from logging import getLogger
 from sqlite3 import DatabaseError
 
@@ -16,6 +17,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
     read_collection_task,
     read_unfinished_collection_admissions_page,
 )
+from netconsole.services.online_mr.v2_native_mesh_projection import MAX_MR_MESH_RAW
 
 _logger = getLogger(__name__)
 _OPERATIONS = ("MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY")
@@ -23,7 +25,7 @@ _PAGE_SIZE = 64
 
 
 def _recover_online_mr_terminal_rounds(site, root, *, current_launch_id, source_id, generation_id):
-    from netconsole.backend.v2_product_runtime_mr_history import _verified_command
+    from netconsole.backend.v2_product_runtime_mr_history import _read_pinned_command_pair, _verified_command
 
     scope = dict(current_launch_id=current_launch_id, source_id=source_id, generation_id=generation_id)
     recovered = unconfirmed = after_task_id = 0
@@ -38,12 +40,21 @@ def _recover_online_mr_terminal_rounds(site, root, *, current_launch_id, source_
                     item = read_collection_history_task(site, task_id)
                     if (item is None or (item.session_id, item.operation, item.source_id, item.generation_id)
                             != (session_id, "MR_MESH_LINK", source_id, generation_id)
-                            or item.outcome not in {"OBSERVED", "RAW_ONLY"}):
+                            or item.outcome not in {"OBSERVED", "RAW_ONLY", "FAILED"}):
                         raise PermissionError("Online MR terminal History binding changed")
-                    command = _verified_command(site, root, item, allow_raw_only=True)
-                    confirm_recovered_online_mr_terminal_round(
-                        site, online_session_id, item, observed_address=command["observed_address"], **scope,
-                    )
+                    if item.outcome == "FAILED":
+                        with ExitStack() as held:
+                            _, raw, receipt = _read_pinned_command_pair(
+                                site, root, item, held, domain_name="mr_mesh_link", max_raw=MAX_MR_MESH_RAW,
+                            )
+                            confirm_recovered_online_mr_terminal_round(
+                                site, online_session_id, item, failed_raw=(raw, receipt), **scope,
+                            )
+                    else:
+                        command = _verified_command(site, root, item, allow_raw_only=True)
+                        confirm_recovered_online_mr_terminal_round(
+                            site, online_session_id, item, observed_address=command["observed_address"], **scope,
+                        )
                     recovered += 1
                 except (OSError, RuntimeError, ValueError, TypeError, DatabaseError, LookupError) as exc:
                     unconfirmed += 1
