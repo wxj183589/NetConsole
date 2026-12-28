@@ -11,7 +11,6 @@ from ipaddress import ip_address
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_integer_foundation import (
     _DEVICE_ENGINEERING_REASON_DDL,
-    _verify_exact_table,
     _management_address,
     _name,
     _validate_managed_device_target,
@@ -21,6 +20,7 @@ from netconsole.repositories.v2_persistent_device_batch import (
     _id,
     _validate_destination,
 )
+from netconsole.repositories.v2_persistent_device_engineering import _DEFAULTS, _project, _record, _table_reason
 
 _HEADER = ("名称", "类型", "主地址", "备用地址")
 _V1_HEADER = _HEADER + ("设备ID", "原主用地址", "建设阶段", "当前工作状态", "投运状态")
@@ -117,10 +117,7 @@ def _normalize_operation_status(value):
 
 
 def _engineering_values(source, existing=None):
-    values = {
-        "project_phase": "unspecified", "debugging_status": "unspecified",
-        "work_scope_status": "included",
-    }
+    values = dict(_DEFAULTS)
     if existing:
         values.update(existing)
     phase = source.get("建设阶段", "").strip()
@@ -280,7 +277,7 @@ def _prepare_row(db, line, source, org, match_strategy, write_mode, engineering_
             if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_engineering_reasons'").fetchone():
                 reason_row = db.execute("SELECT work_scope_reason FROM device_engineering_reasons WHERE device_id=?", (target[0],)).fetchone()
                 if reason_row is not None:
-                    prior = {**(prior or {}), "work_scope_reason": reason_row[0]}
+                    prior = {**(prior or {}), "work_scope_reason": reason_row[0] or None}
         attributes = _engineering_values(source, prior)
         engineering_fields_present = [
             key for key, source_field in (
@@ -384,6 +381,48 @@ def preview_device_import(site, text, destination, match_strategy="SITE_PRIMARY_
     return {"rows": rows, "errors": errors, "preview_digest": digest}
 
 
+def _write_engineering(db, device_id, attributes, enum_fields_present):
+    prior = db.execute(
+        "SELECT project_phase,debugging_status,work_scope_status,updated_at_ns "
+        "FROM device_engineering_attributes WHERE device_id=?", (device_id,),
+    ).fetchone()
+    has_reason_table = _table_reason(db)
+    prior_reason = db.execute(
+        "SELECT work_scope_reason,updated_at_ns FROM device_engineering_reasons WHERE device_id=?", (device_id,),
+    ).fetchone() if has_reason_table else None
+    values = tuple(attributes[key] for key in _DEFAULTS)
+    enums_changed = bool(enum_fields_present) and values != (
+        tuple(_DEFAULTS.values()) if prior is None else prior[:3]
+    )
+    reason = attributes.get("work_scope_reason")
+    reason_changed = reason != (None if prior_reason is None else prior_reason[0] or None)
+    revisions = {record[-1] for record in (prior, prior_reason) if record is not None}
+    if enums_changed or reason_changed:
+        revision = require_id(max(time.time_ns(), max(revisions, default=0) + 1))
+    elif len(revisions) > 1:
+        # Earlier imports could leave unequal stamps for the same device.
+        revision = max(revisions)
+    else:
+        return
+    if prior is not None or enums_changed:
+        db.execute(
+            "INSERT INTO device_engineering_attributes(device_id,project_phase,debugging_status,work_scope_status,updated_at_ns) "
+            "VALUES (?,?,?,?,?) ON CONFLICT(device_id) DO UPDATE SET project_phase=excluded.project_phase, "
+            "debugging_status=excluded.debugging_status,work_scope_status=excluded.work_scope_status,updated_at_ns=excluded.updated_at_ns",
+            (device_id, *values, revision),
+        )
+    if prior_reason is not None or reason is not None:
+        if not has_reason_table:
+            db.execute(_DEVICE_ENGINEERING_REASON_DDL)
+        # Keep the revision on a cleared reason-only device for compare-and-swap.
+        db.execute(
+            "INSERT INTO device_engineering_reasons(device_id,work_scope_reason,updated_at_ns) VALUES (?,?,?) "
+            "ON CONFLICT(device_id) DO UPDATE SET work_scope_reason=excluded.work_scope_reason, "
+            "updated_at_ns=excluded.updated_at_ns",
+            (device_id, reason or "", revision),
+        )
+
+
 def _write_device(db, row):
     if row["device_id"] is None:
         device_id = require_id(db.execute(
@@ -406,31 +445,7 @@ def _write_device(db, row):
             db.execute("UPDATE management_addresses SET address=? WHERE address_id=?", (address, current[0]))
     attributes = row["engineering_attributes"]
     if attributes is not None:
-        updated_at_ns = time.time_ns()
-        if "work_scope_reason" in attributes:
-            if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_engineering_reasons'").fetchone():
-                _verify_exact_table(db, "device_engineering_reasons", _DEVICE_ENGINEERING_REASON_DDL, "Static device engineering reasons")
-            else:
-                db.execute(_DEVICE_ENGINEERING_REASON_DDL)
-        if row["engineering_fields_present"]:
-            db.execute(
-                "INSERT INTO device_engineering_attributes(device_id,project_phase,debugging_status,work_scope_status,updated_at_ns) "
-                "VALUES (?,?,?,?,?) ON CONFLICT(device_id) DO UPDATE SET project_phase=excluded.project_phase, "
-                "debugging_status=excluded.debugging_status,work_scope_status=excluded.work_scope_status,updated_at_ns=excluded.updated_at_ns",
-                (device_id, attributes["project_phase"], attributes["debugging_status"], attributes["work_scope_status"], updated_at_ns),
-            )
-        if "work_scope_reason" in attributes:
-            reason = attributes["work_scope_reason"]
-            if reason is None:
-                db.execute("DELETE FROM device_engineering_reasons WHERE device_id=?", (device_id,))
-            else:
-                db.execute(
-                    "INSERT INTO device_engineering_reasons(device_id,work_scope_reason,updated_at_ns) VALUES (?,?,?) "
-                    "ON CONFLICT(device_id) DO UPDATE SET work_scope_reason=excluded.work_scope_reason, "
-                    "updated_at_ns=excluded.updated_at_ns "
-                    "WHERE device_engineering_reasons.work_scope_reason <> excluded.work_scope_reason",
-                    (device_id, reason, updated_at_ns),
-                )
+        _write_engineering(db, device_id, attributes, row["engineering_fields_present"])
     return device_id
 
 
@@ -464,18 +479,11 @@ def readback_device_import(site, destination, results):
                 raise BatchScopeChanged("device import address readback mismatch")
             attributes = expected["engineering_attributes"]
             if attributes is not None:
-                if expected["engineering_fields_present"]:
-                    actual = db.execute(
-                        "SELECT project_phase,debugging_status,work_scope_status FROM device_engineering_attributes WHERE device_id=?", (identity,),
-                    ).fetchone()
-                    if actual != (attributes["project_phase"], attributes["debugging_status"], attributes["work_scope_status"]):
-                        raise BatchScopeChanged("device import engineering readback mismatch")
-                if "work_scope_reason" in attributes:
-                    actual_reason_row = db.execute(
-                        "SELECT work_scope_reason FROM device_engineering_reasons WHERE device_id=?", (identity,),
-                    ).fetchone()
-                    actual_reason = None if actual_reason_row is None else actual_reason_row[0]
-                    if actual_reason != attributes["work_scope_reason"]:
-                        raise BatchScopeChanged("device import work scope reason readback mismatch")
+                try:
+                    actual = _project(_record(db, identity))
+                except ValueError as exc:
+                    raise BatchScopeChanged("device import engineering readback mismatch") from exc
+                if any(getattr(actual, key) != attributes.get(key) for key in (*_DEFAULTS, "work_scope_reason")):
+                    raise BatchScopeChanged("device import engineering readback mismatch")
             readback.append({**expected, "device_id": encode_id(identity)})
     return readback

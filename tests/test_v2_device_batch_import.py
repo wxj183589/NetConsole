@@ -525,6 +525,7 @@ def test_v1_work_scope_reason_prefers_current_column_and_supports_keep_and_clear
 
 def test_native_device_import_persists_and_reads_back_work_scope_reason(admitted):
     from netconsole.repositories.v2_integer_foundation import _DEVICE_ENGINEERING_DDL
+    from netconsole.repositories.v2_persistent_device_engineering import read_device_engineering
     from netconsole.repositories.v2_persistent_device_import import (
         create_device_import, parse_import_scope, preview_device_import, readback_device_import,
     )
@@ -547,7 +548,7 @@ def test_native_device_import_persists_and_reads_back_work_scope_reason(admitted
 
     with closing(admitted.site._open("static")) as db:
         assert db.execute("SELECT * FROM device_engineering_attributes WHERE device_id=?", (device_id,)).fetchone() is None
-        saved_reason = db.execute("SELECT * FROM device_engineering_reasons WHERE device_id=?", (device_id,)).fetchone()
+    initial = read_device_engineering(admitted.site, device_id)
 
     def update(**values):
         cells = row.copy()
@@ -563,22 +564,37 @@ def test_native_device_import_persists_and_reads_back_work_scope_reason(admitted
         return readback_device_import(admitted.site, destination, written)[0]
 
     changed = update(建设阶段="二期")
+    phase_revision = read_device_engineering(admitted.site, device_id)
+    assert phase_revision.project_phase == "phase_2"
+    assert phase_revision.updated_at_ns > initial.updated_at_ns
     assert changed["device_id"] == device_id
     assert changed["engineering_attributes"] == {
         "project_phase": "phase_2", "debugging_status": "unspecified",
         "work_scope_status": "included", "work_scope_reason": "当前工作说明",
     }
-    with closing(admitted.site._open("static")) as db:
-        assert db.execute("SELECT * FROM device_engineering_reasons WHERE device_id=?", (device_id,)).fetchone() == saved_reason
+    update(建设阶段="二期")
+    assert read_device_engineering(admitted.site, device_id) == phase_revision
+
+    reason_only = update(当前工作状态说明="仅更新说明")
+    assert reason_only["engineering_attributes"] == {**changed["engineering_attributes"], "work_scope_reason": "仅更新说明"}
+    reason_revision = read_device_engineering(admitted.site, device_id)
+    assert reason_revision.work_scope_reason == "仅更新说明"
+    assert reason_revision.updated_at_ns > phase_revision.updated_at_ns
+
+    # The previous import writer could leave a different stamp on each table.
+    with closing(admitted.site._open("static", writable=True)) as db, db:
+        db.execute("UPDATE device_engineering_attributes SET updated_at_ns=? WHERE device_id=?",
+                   (phase_revision.updated_at_ns, device_id))
+    update(当前工作状态说明="仅更新说明")
+    assert read_device_engineering(admitted.site, device_id) == reason_revision
 
     cleared = update(当前工作状态说明="__CLEAR__")
     assert cleared["engineering_attributes"] == {**changed["engineering_attributes"], "work_scope_reason": None}
-    with closing(admitted.site._open("static")) as db:
-        assert db.execute("SELECT * FROM device_engineering_reasons WHERE device_id=?", (device_id,)).fetchone() is None
-        assert db.execute(
-            "SELECT project_phase,debugging_status,work_scope_status FROM device_engineering_attributes WHERE device_id=?",
-            (device_id,),
-        ).fetchone() == ("phase_2", "unspecified", "included")
+    cleared_revision = read_device_engineering(admitted.site, device_id)
+    assert cleared_revision.work_scope_reason is None
+    assert cleared_revision.updated_at_ns > reason_revision.updated_at_ns
+    update(当前工作状态说明="__CLEAR__")
+    assert read_device_engineering(admitted.site, device_id) == cleared_revision
 
 
 @pytest.mark.parametrize("source_format", ["xlsx", "csv"])
