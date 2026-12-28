@@ -123,26 +123,40 @@ class CatalogSwitchParentChildAdapter:
     def dispatch_parent_child(self, prepared):
         if type(prepared) is not PreparedSwitchChild:
             raise PermissionError("exact prepared switch parent child required")
-        with self._lock:
-            if self._prepared.get((prepared.owner._drain_admission().task_id, prepared.owner._drain_admission().session_id)) is not prepared:
-                raise PermissionError("prepared switch child identity changed")
         admission = prepared.owner._drain_admission()
-        store = ProductSshCredentialStore(prepared.coordinator._admission)
-        status = store.status(prepared.device_id, prepared.address_id)
-        if (status["configured"], status["unreadable"], status["role"]) != (True, False, admission.role):
-            raise PermissionError("saved exact switch SSH credential unavailable")
-        config = store.resolve(prepared.device_id, prepared.address_id, expected_scope=status["scope_key"])
-        if config is None:
-            raise PermissionError("saved exact switch SSH credential unavailable")
-        prepared.coordinator.provide(
-            prepared.request_id, prepared.owner.pending.scope, config.port, config.username, config.password,
-        )
-        del config
-        self._service.run(prepared.operation, prepared.device_id, prepared.address_id, prepared.request_id)
+        with self._lock:
+            if self._prepared.get((admission.task_id, admission.session_id)) is not prepared:
+                raise PermissionError("prepared switch child identity changed")
+        try:
+            self._provide_saved_credentials(prepared, admission.role)
+        except (OSError, RuntimeError, ValueError, DatabaseError) as error:
+            try:
+                settled = prepared.owner.reject_unstarted_credentials()
+            except (OSError, RuntimeError, ValueError, DatabaseError) as settle_error:
+                raise error from settle_error
+            if not settled:
+                raise
+        else:
+            self._service.run(prepared.operation, prepared.device_id, prepared.address_id, prepared.request_id)
         evidence = self.read_parent_child(admission.task_id, admission.session_id)
         if not isinstance(evidence, ParentChildEvidence):
             raise PermissionError("native switch child did not produce terminal History evidence")
         return evidence
+
+    def _provide_saved_credentials(self, prepared, role):
+        store = ProductSshCredentialStore(prepared.coordinator._admission)
+        status = store.status(prepared.device_id, prepared.address_id)
+        if (status["configured"], status["unreadable"], status["role"]) != (True, False, role):
+            raise PermissionError("saved exact switch SSH credential unavailable")
+        config = store.resolve(prepared.device_id, prepared.address_id, expected_scope=status["scope_key"])
+        if config is None:
+            raise PermissionError("saved exact switch SSH credential unavailable")
+        try:
+            prepared.coordinator.provide(
+                prepared.request_id, prepared.owner.pending.scope, config.port, config.username, config.password,
+            )
+        finally:
+            del config
 
     def read_parent_child(self, task_id, session_id):
         with self._lock:

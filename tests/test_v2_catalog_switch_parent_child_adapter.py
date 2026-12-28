@@ -248,14 +248,16 @@ def test_runtime_switch_coordinator_preparation_binds_parent_admission(ordinary,
     assert (evidence.operation, evidence.device_id, evidence.address_id, evidence.role) == (operation, device, address, "BACKUP")
 
 
-@pytest.mark.parametrize("terminal_written", [True, False])
-def test_parent_continues_other_switch_child_after_exact_admission_fails_to_prepare(
-    ordinary, monkeypatch, terminal_written,  # noqa: F811
+@pytest.mark.parametrize("failure", [
+    "preparation", "terminal_write", "credential_missing", "credential_scope", "credential_stop", "credential_write",
+])
+def test_parent_continues_other_switch_child_after_exact_admission_fails_before_dispatch(
+    ordinary, monkeypatch, failure,  # noqa: F811
 ):
     from itertools import count
 
     from netconsole.application.rail_transit.v2_frozen_static_scope import capture_frozen_static_scope
-    from netconsole.backend import v2_product_runtime_switch_lldp, v2_product_runtime_switch_ports
+    from netconsole.backend import v2_product_runtime_ssh_drain, v2_product_runtime_switch_lldp, v2_product_runtime_switch_ports
     from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
     from netconsole.backend.v2_product_trackside_optical_parent import (
         TracksideOpticalChildKind, TracksideOpticalParentService,
@@ -284,12 +286,12 @@ def test_parent_continues_other_switch_child_after_exact_admission_fails_to_prep
 
     def fail_first_provision(*args, **kwargs):
         preparations.append(kwargs["session_id"])
-        if len(preparations) == 1:
+        if len(preparations) == 1 and failure in {"preparation", "terminal_write"}:
             raise OSError("switch Raw slot preparation failed")
         return provision(*args, **kwargs)
 
     monkeypatch.setattr(runtime_admission, "provision_finite_raw", fail_first_provision)
-    if not terminal_written:
+    if failure == "terminal_write":
         def fail_first_terminal_write(site, admission, **kwargs):
             if admission.session_id == preparations[0]:
                 raise OSError("switch terminal History write failed")
@@ -297,15 +299,47 @@ def test_parent_continues_other_switch_child_after_exact_admission_fails_to_prep
 
         for module in (v2_product_runtime_switch_lldp, v2_product_runtime_switch_ports):
             monkeypatch.setattr(module, "finish_collection_task", fail_first_terminal_write)
+    if failure == "credential_write":
+        def fail_credential_terminal_once(site, admission, **kwargs):
+            if not terminal_writes and admission.session_id == preparations[0]:
+                terminal_writes.append(kwargs["outcome"])
+                raise OSError("switch credential failure terminal index unavailable")
+            return finish_collection_task(site, admission, **kwargs)
+
+        terminal_writes = []
+        monkeypatch.setattr(v2_product_runtime_ssh_drain, "finish_collection_task", fail_credential_terminal_once)
 
     with open_catalog_collection_scheduler() as scheduler, f.runtime.hold_site() as (site, _, __):
-        adapter = CatalogSwitchParentChildAdapter(
-            CatalogSwitchCollectionService(site, scheduler, lldp_owner=lldp, port_owner=ports),
-        )
+        switch_service = CatalogSwitchCollectionService(site, scheduler, lldp_owner=lldp, port_owner=ports)
+        adapter = CatalogSwitchParentChildAdapter(switch_service)
+        native_dispatch = adapter.dispatch_parent_child
+        attempted = None
+
+        class _Credentials:
+            def __init__(self, runtime):
+                assert runtime is f.runtime
+
+            def status(self, device_id, address_id):
+                assert (device_id, address_id) == (device, address)
+                return {"configured": failure != "credential_missing", "unreadable": False,
+                        "role": "PRIMARY", "scope_key": "exact"}
+
+            def resolve(self, device_id, address_id, *, expected_scope):
+                assert (device_id, address_id, expected_scope) == (device, address, "exact")
+                if failure == "credential_stop":
+                    attempted.owner.request_shutdown()
+                raise PermissionError("local SSH target scope changed")
+
+        monkeypatch.setattr("netconsole.backend.v2_catalog_switch_parent_child_adapter.ProductSshCredentialStore", _Credentials)
+        monkeypatch.setattr(switch_service, "run", lambda *args: pytest.fail("unavailable credentials reached scheduler"))
 
         def stop_at_dispatch(prepared):
+            nonlocal attempted
             owner = prepared.owner._drain_admission()
             dispatches.append(owner.session_id)
+            if len(dispatches) == 1 and failure.startswith("credential_"):
+                attempted = prepared
+                return native_dispatch(prepared)
             return adapter.cancel_unstarted_parent_child(owner.task_id, owner.session_id)
 
         monkeypatch.setattr(adapter, "dispatch_parent_child", stop_at_dispatch)
@@ -317,31 +351,46 @@ def test_parent_continues_other_switch_child_after_exact_admission_fails_to_prep
         def request_id():
             return f"{next(tokens):032x}"
 
-        if terminal_written:
-            settled, evidence = service.start_pending(site, parent, scope, request_id_factory=request_id)
+        expected = "CANCELLED" if failure == "credential_stop" else "FAILED"
+        if failure == "credential_write":
+            with pytest.raises(PermissionError, match="local SSH target scope changed") as caught:
+                service.start_pending(site, parent, scope, request_id_factory=request_id)
+            assert isinstance(caught.value.__cause__, OSError)
+            assert terminal_writes == ["FAILED"]
+            interrupted = journal.read_parent_children(site, parent.parent_task_id)[0].latest_attempt
+            assert read_collection_task(site, interrupted.owner_task_id).state == "ADMITTED"
+            # A later stop retries the original credential failure terminal, using its exact owner.
+            settled = service.cancel(site, parent.parent_task_id)
             assert settled.aggregate_state == "PARTIAL"
-            assert [item.outcome for item in evidence] == ["FAILED", "CANCELLED"]
+            evidence = (adapter.read_parent_child(interrupted.owner_task_id, interrupted.owner_session_id),)
+        elif failure != "terminal_write":
+            settled, evidence = service.start_pending(site, parent, scope, request_id_factory=request_id)
+            assert settled.aggregate_state == ("CANCELLED" if expected == "CANCELLED" else "PARTIAL")
+            assert [item.outcome for item in evidence] == [expected, "CANCELLED"]
         else:
             with pytest.raises(OSError, match="switch terminal History write failed"):
                 service.start_pending(site, parent, scope, request_id_factory=request_id)
             settled = journal.read_parent_journal(site, parent.parent_task_id)
             assert settled.aggregate_state == "RUNNING"
         failed, cancelled = journal.read_parent_children(site, parent.parent_task_id)
-        assert (failed.state, cancelled.state) == ("FAILED" if terminal_written else "RUNNING", "CANCELLED")
+        assert (failed.state, cancelled.state) == ("RUNNING" if failure == "terminal_write" else expected, "CANCELLED")
         assert [failed.latest_attempt.owner_session_id, cancelled.latest_attempt.owner_session_id] == preparations
-        assert [cancelled.latest_attempt.owner_session_id] == dispatches
+        assert dispatches == (preparations if failure.startswith("credential_") else preparations[1:])
         history = read_collection_history_task(site, failed.latest_attempt.owner_task_id)
-        if terminal_written:
+        if failure != "terminal_write":
             assert (history.task_id, history.session_id, history.operation, history.device_id, history.address_id,
                     history.role, history.outcome, history.raw_receipt_sha256) == (
                 failed.latest_attempt.owner_task_id, failed.latest_attempt.owner_session_id, failed.identity.child_kind,
-                device, address, "PRIMARY", "FAILED", None,
+                device, address, "PRIMARY", expected, None,
             )
+            assert read_collection_task(site, history.task_id).state == expected
+            fresh_adapter = CatalogSwitchParentChildAdapter(switch_service)
+            assert fresh_adapter.read_parent_child(history.task_id, history.session_id) == evidence[0]
         else:
             assert history is None
             assert read_collection_task(site, failed.latest_attempt.owner_task_id).state == "ADMITTED"
         assert service.start_pending(site, parent, scope, request_id_factory=request_id) == (settled, ())
-        assert len(preparations) == 2 and len(dispatches) == 1
+        assert len(preparations) == 2
 
 
 @pytest.mark.parametrize(
@@ -352,6 +401,7 @@ def test_parent_continues_other_switch_child_after_exact_admission_fails_to_prep
 def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(ordinary, monkeypatch, operation, coordinator_type):  # noqa: F811
     from contextlib import closing, contextmanager
     from hashlib import sha256
+    from itertools import count
     import json
     import sqlite3
     from threading import Event
@@ -359,17 +409,24 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
+    from netconsole.application.rail_transit.v2_frozen_static_scope import capture_frozen_static_scope
     from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
     from netconsole.backend import v2_persistent_catalog, v2_product_tasks_history
     from netconsole.backend.desktop_session import DesktopSessionMiddleware
     from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
+    from netconsole.backend.v2_product_trackside_optical_parent import TracksideOpticalChildKind, TracksideOpticalParentService
+    from netconsole.repositories import v2_parent_child_journal as journal
     from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
     from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task, read_collection_task
 
     f = ordinary
     device = f.site.register_device(f"parent dispatch {operation}", kind="switch")
     address = f.site.register_management_address(device, "PRIMARY", "192.0.2.198")
+    sibling = f.site.register_device("sibling switch", kind="switch")
+    sibling_address = f.site.register_management_address(sibling, "PRIMARY", "192.0.2.199")
+    frozen_scope = capture_frozen_static_scope(f.site, address_role="PRIMARY")
     write_device_metadata(f.site, device, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
+    write_device_metadata(f.site, sibling, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
     for module in (switch_lldp_raw, switch_lldp_owner, switch_port_raw, switch_port_owner):
         if hasattr(module, "pin_persistent_windows_root"):
             monkeypatch.setattr(module, "pin_persistent_windows_root", runtime_admission.pin_persistent_windows_root)
@@ -399,7 +456,8 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
         owner_module = switch_port_owner
 
     class _Host:
-        host = "192.0.2.198"
+        def __init__(self, host):
+            self.host = host
 
         def send_command_timing(self, command, **kwargs):
             return payload.decode() if commands is None else commands[command]
@@ -410,23 +468,27 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
 
     @contextmanager
     def session(slot, *, credential_provider, **kwargs):
-        assert slot.approved_address == _Host.host
+        assert slot.approved_address in {"192.0.2.198", "192.0.2.199"}
         connections.append(slot.session_id)
         if close_at == "setup":
             raise HostFitApSshCloseUnconfirmed("fixture SSH close pending", lambda: exit_confirmed)
-        yield _Host()
+        yield _Host(slot.approved_address)
         if close_at == "exit":
             raise HostFitApSshCloseUnconfirmed("fixture SSH close pending", lambda: exit_confirmed)
 
     monkeypatch.setattr(owner_module, "open_native_switch_ssh_session", session)
+
+    unavailable_address = None
+    credential_targets = {device: address, sibling: sibling_address}
 
     class _Credentials:
         def __init__(self, runtime):
             assert runtime is f.runtime
 
         def status(self, selected_device, selected_address):
-            assert (selected_device, selected_address) == (device, address)
-            return {"configured": True, "unreadable": False, "role": "PRIMARY", "scope_key": "verified"}
+            assert credential_targets[selected_device] == selected_address
+            return {"configured": True, "unreadable": selected_address == unavailable_address,
+                    "role": "PRIMARY", "scope_key": "verified"}
 
         def resolve(self, selected_device, selected_address, *, expected_scope):
             assert expected_scope == "verified"
@@ -442,7 +504,7 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
         targets=(SimpleNamespace(
             device_id=str(device), kind="switch",
             ready=True,
-            addresses=(SimpleNamespace(address_id=str(address), role="PRIMARY", address=_Host.host),),
+            addresses=(SimpleNamespace(address_id=str(address), role="PRIMARY", address="192.0.2.198"),),
         ),),
     )
     identity = SimpleNamespace(
@@ -593,6 +655,41 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
                 assert read_collection_task(site, successor.task_id).state == "ADMITTED"
             assert adapter.cancel_parent_child(successor.task_id, successor.session_id) is True
             assert connections == before_retry
+
+        close_at = None
+        if commands is None:
+            payload = _HEADER + _ROW + _END
+        unavailable_address = address
+        children = tuple(journal.ParentChildIdentity(operation, target, target, None, endpoint, "PRIMARY")
+                         for target, endpoint in credential_targets.items())
+        parent_service = TracksideOpticalParentService(journal, {TracksideOpticalChildKind(operation): adapter})
+        sequence = count(1000)
+
+        def next_request_id():
+            return f"{next(sequence):032x}"
+
+        with f.runtime.hold_site() as (site, _, __):
+            parent = parent_service.create(site, operation="TRACKSIDE_AP_UPDATE_ALL", idempotency_key="3" * 32,
+                                           scope=frozen_scope, children=children)
+            connection_count = len(connections)
+            settled, parent_evidence = parent_service.start_pending(site, parent, frozen_scope, request_id_factory=next_request_id)
+            by_device = {item.device_id: item for item in parent_evidence}
+            failed_credential = by_device[device]
+            assert settled.aggregate_state == "PARTIAL"
+            assert (failed_credential.outcome, failed_credential.receipt_refs) == ("FAILED", ())
+            assert by_device[sibling].outcome == "OBSERVED"
+            assert connections[connection_count:] == [by_device[sibling].session_id]
+            assert coordinator.read_current(**current_options) == current
+
+            unavailable_address = None
+            later = parent_service.create(site, operation="TRACKSIDE_AP_UPDATE_ALL", idempotency_key="4" * 32,
+                                          scope=frozen_scope, children=(children[0],))
+            settled, retry_evidence = parent_service.start_pending(site, later, frozen_scope, request_id_factory=next_request_id)
+            successor = retry_evidence[0]
+            assert settled.aggregate_state == "SUCCEEDED"
+            assert (successor.device_id, successor.address_id) == (device, address)
+            assert successor.task_id != failed_credential.task_id and successor.session_id != failed_credential.session_id
+            assert connections[connection_count:] == [by_device[sibling].session_id, successor.session_id]
 
     # The parent can still reference the original receipts under a fresh
     # Product launch without the original switch owners attached.

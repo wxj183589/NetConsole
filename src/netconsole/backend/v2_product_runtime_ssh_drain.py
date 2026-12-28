@@ -20,6 +20,7 @@ class RuntimeFiniteSshDrainOwner:
         self._runtime_capture_lock = Lock()
         self._parked_guard = None
         self._parked_scheduler = None
+        self._unstarted_error_code = None
 
     def _drain_admission(self):
         return self._runtime_binding.admission
@@ -117,8 +118,10 @@ class RuntimeFiniteSshDrainOwner:
         return (self._parked_guard is None and (self._used or self._cancelled_unstarted)
                 and super().shutdown_drained)
 
-    def _cancel_unstarted_locked(self):
+    def _settle_unstarted_locked(self):
         if not self._used and not self._cancelled_unstarted and self._parked_guard is None:
+            outcome = "FAILED" if self._unstarted_error_code else "CANCELLED"
+            error_code = self._unstarted_error_code or "owner_stopped_before_dispatch"
             try:
                 with self._runtime_admission.hold_site() as (site, _, __), site.transaction_guard():
                     item = self._drain_admission()
@@ -128,21 +131,22 @@ class RuntimeFiniteSshDrainOwner:
                     ):
                         raise PermissionError("exact pre-dispatch collection Task changed")
                     if status.state == "ADMITTED":
-                        finish_collection_task(site, item, outcome="CANCELLED", error_code="owner_stopped_before_dispatch")
+                        finish_collection_task(site, item, outcome=outcome, error_code=error_code)
                         status = read_collection_task(site, item.task_id)
 
                     with closing(site._open("tasks")) as db:
                         _require_committed_admission(db, item)
                     history = read_collection_history_task(site, item.task_id)
                     if history is None or status != CollectionTaskStatus(
-                        item.task_id, item.session_id, item.operation, "CANCELLED", "CANCELLED",
+                        item.task_id, item.session_id, item.operation, outcome, outcome,
                         None, history.observed_at_ns,
                     ) or history != CollectionHistoryItem(
                         item.task_id, item.session_id, item.site_id, item.operation, item.source_id,
                         item.generation_id, item.device_id, item.address_id, item.role,
-                        history.observed_at_ns, "CANCELLED", None, None, None, None, None,
+                        history.observed_at_ns, outcome, None, None, None, None, None,
                     ):
-                        raise PermissionError("pre-dispatch cancellation Tasks and History readback differs")
+                        raise PermissionError("pre-dispatch terminal Tasks and History readback differs")
+                # This flag records that the native owner was stopped before dispatch.
                 self._cancelled_unstarted = True
                 self._close_unconfirmed = False
             except (OSError, RuntimeError, ValueError, DatabaseError):
@@ -154,7 +158,7 @@ class RuntimeFiniteSshDrainOwner:
         if not self._lock.acquire(blocking=False):
             return
         try:
-            self._cancel_unstarted_locked()
+            self._settle_unstarted_locked()
         finally:
             self._lock.release()
 
@@ -167,7 +171,23 @@ class RuntimeFiniteSshDrainOwner:
             if self._used or self._parked_guard is not None:
                 return False
             super().request_shutdown()
-            self._cancel_unstarted_locked()
+            self._settle_unstarted_locked()
+            return self._cancelled_unstarted
+        finally:
+            self._lock.release()
+
+    def reject_unstarted_credentials(self):
+        """Settle an unused switch owner after its saved SSH credential preflight failed."""
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            if self._used or self._parked_guard is not None:
+                return False
+            if not self._stop.is_set():
+                # Keep this reason in the original owner if the index needs a retry.
+                self._unstarted_error_code = "SAVED_SWITCH_SSH_CREDENTIAL_UNAVAILABLE"
+            super().request_shutdown()
+            self._settle_unstarted_locked()
             return self._cancelled_unstarted
         finally:
             self._lock.release()
