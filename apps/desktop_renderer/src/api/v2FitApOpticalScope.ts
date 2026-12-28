@@ -67,7 +67,13 @@ export interface LocalOpticalHistoryPage {
   from_ns:string;before_ns:string;evidence:'LOCAL_RAW_RECEIPT_REPARSED_AND_TASK_INDEX'
   scanned_count:number;next_cursor:LocalOpticalHistoryCursor|null
   items:{task_id:IntegerWireId;ac_id?:IntegerWireId;source_id:IntegerWireId;generation_id:IntegerWireId;captured_at_ns:string;completed_at_ns:string
-    role:'PRIMARY'|'BACKUP';address:string;raw_receipt_sha256:string;observations:{interface:string;rx_dbm:number|null;tx_dbm:number|null}[]}[]
+    role:'PRIMARY'|'BACKUP';address:string;raw_receipt_sha256:string;observations:{
+      interface: string
+      rx_dbm: number | null
+      tx_dbm: number | null
+      module_status?: string | null
+      optical_status?: string | null
+    }[]}[]
 }
 const validOpticalHistoryId=(value:unknown)=>(
   typeof value==='number'&&Number.isSafeInteger(value)&&value>0 ||
@@ -95,14 +101,20 @@ export function assertLocalOpticalHistoryPage(scope:FitApOpticalScope,range:Loca
   let previousTime=BigInt(range.cursor?.observed_at_ns??range.fromNs)
   let previousId=BigInt(range.cursor?.task_id??0)
   const validPower=(value:unknown)=>value===null||typeof value==='number'&&Number.isFinite(value)
+  const validStatus = (value: unknown) => value == null
+    || (typeof value === 'string' && value.length <= 80 && /^[^\s\u0000-\u001f\u007f]+$/u.test(value))
   for(const row of page.items){
     if(![row.task_id,row.source_id,row.generation_id,row.captured_at_ns,row.completed_at_ns].every(validOpticalHistoryId)
       ||(row.ac_id!==undefined&&!validOpticalHistoryId(row.ac_id))
       ||!['PRIMARY','BACKUP'].includes(row.role)||typeof row.address!=='string'||!row.address||row.address.length>45
       ||!/^[0-9a-f]{64}$/.test(row.raw_receipt_sha256)||!Array.isArray(row.observations)||!row.observations.length
       ||row.observations.length>128||new Set(row.observations.map(o=>o.interface)).size!==row.observations.length
-      ||row.observations.some(o=>typeof o.interface!=='string'||!o.interface||!validPower(o.rx_dbm)||!validPower(o.tx_dbm)
-        ||o.rx_dbm===null&&o.tx_dbm===null))fail()
+      ||row.observations.some(o => {
+        const statuses = [o.module_status, o.optical_status]
+        return typeof o.interface !== 'string' || !o.interface || !validPower(o.rx_dbm) || !validPower(o.tx_dbm)
+          || !statuses.every(validStatus)
+          || (o.rx_dbm === null && o.tx_dbm === null && !statuses.some(status => status && status !== 'unknown'))
+      }))fail()
     const time=BigInt(row.completed_at_ns),task=BigInt(row.task_id)
     if(time<previousTime||time===previousTime&&task<=previousId||time>=BigInt(range.beforeNs))fail()
     previousTime=time;previousId=task

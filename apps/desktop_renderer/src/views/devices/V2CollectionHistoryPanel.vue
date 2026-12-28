@@ -682,7 +682,7 @@ async function openSwitchHistory(item: HistoryItem) {
         <button type="button" :data-testid="operation === 'AC_MESH_LINK' ? 'ac-complete-local-history' : 'mr-complete-local-history'" :disabled="!meshTarget" @click="openMeshMode('local')">本机选定接收时间窗观测</button>
         <button type="button" :data-testid="operation === 'AC_MESH_LINK' ? 'ac-complete-peer-history' : 'mr-complete-peer-history'" :disabled="!meshTarget" @click="openMeshMode('peer')">回传选定接收时间窗观测</button>
       </template>
-      <button v-if="operation==='FIT_AP_OPTICAL'" type="button" :disabled="state==='loading'" data-testid="local-optical-history" @click="loadLocalOptical()">查看本机光衰历史数值</button>
+      <button v-if="operation==='FIT_AP_OPTICAL'" type="button" :disabled="state==='loading'" data-testid="local-optical-history" @click="loadLocalOptical()">查看本机光衰历史</button>
       <button v-if="operation==='FIT_AP_OPTICAL'" type="button" :disabled="state==='loading' || exporting || !addressRole" data-testid="export-optical-history" @click="exportOpticalHistory()">{{ exporting ? '导出中…' : '导出光衰历史 JSON' }}</button>
       <button v-if="nativeMrArchiveOperation && addressRole" type="button" data-testid="native-mr-archive-history" :disabled="state==='loading'" @click="loadNativeMrArchive()">{{fixedWindow ? `读取当前范围 ${operationLabel} 历史` : '读取 31 天 MR 历史'}}</button>
       <button v-if="nativeMrArchiveOperation && addressRole" type="button" data-testid="native-mr-archive-export" :disabled="nativeMrArchiveExporting" @click="exportNativeMrArchive()">{{nativeMrArchiveExporting?'导出中…':'导出 MR 历史 JSON'}}</button>
@@ -736,17 +736,18 @@ async function openSwitchHistory(item: HistoryItem) {
       <table v-else><thead><tr><th>接口</th><th>状态</th><th>速率</th><th>双工</th><th>邻居设备</th><th>邻居接口</th></tr></thead>
         <tbody><tr v-for="(port,index) in switchHistory.items" :key="index"><td>{{ port.interface_name }}</td><td>{{ port.status ?? '未报告' }}</td><td>{{ port.speed ?? '未报告' }}</td><td>{{ port.duplex ?? '未报告' }}</td><td>{{ port.neighbor_sysname ?? '未报告' }}</td><td>{{ port.neighbor_interface ?? '未报告' }}</td></tr></tbody></table>
     </section>
-    <section v-if="localOptical&&localOpticalPage" aria-label="本机光衰历史数值">
-      <p>本次核查 {{ localOpticalPage.scanned_count }} 个完成时间范围内的任务索引，返回 {{ localOpticalPage.items.length }} 条原始回显已核实的本机光衰报告，未观测和回传记录不计为本机数值。</p>
-      <p v-if="!localOpticalPage.items.length">本页没有已核证的本机光衰数值；不表示设备无光或离线。</p>
+    <section v-if="localOptical&&localOpticalPage" aria-label="本机光衰历史">
+      <p>已核查 {{ localOpticalPage.scanned_count }} 个任务索引，返回 {{ localOpticalPage.items.length }} 条经原始回显核实的本机光衰观测。</p>
+      <p v-if="!localOpticalPage.items.length">本页没有已核实的本机光衰观测。</p>
       <table v-else>
-        <thead><tr><th>管理地址</th><th>采集时 AC ID</th><th>观测时间（原始回显）</th><th>接口</th><th>收光 dBm</th><th>发光 dBm</th><th>证据</th></tr></thead>
+        <thead><tr><th>管理地址</th><th>采集时 AC ID</th><th>观测时间（原始回显）</th><th>接口</th><th>收光 dBm</th><th>发光 dBm</th><th>模块 / 光状态</th><th>证据</th></tr></thead>
         <tbody v-for="item in localOpticalPage.items" :key="item.task_id">
           <tr v-for="row in item.observations" :key="row.interface">
             <td>{{ item.address }} · {{ item.role==='PRIMARY'?'主用':'备用' }}</td>
             <td>{{ item.ac_id ?? '未报告' }}</td>
             <td :title="'任务完成：'+formatOpticalHistoryTime(item.completed_at_ns)">{{ formatOpticalHistoryTime(item.captured_at_ns) }}</td>
             <td>{{ row.interface }}</td><td>{{ row.rx_dbm??'未报告' }}</td><td>{{ row.tx_dbm??'未报告' }}</td>
+            <td>{{ row.module_status ?? 'unknown' }} / {{ row.optical_status ?? 'unknown' }}</td>
             <td><button v-if="row===item.observations[0]" type="button" :data-testid="'local-optical-raw-'+item.task_id" :disabled="replaying===String(item.task_id)" @click="replayLocalOptical(item)">{{ replaying===String(item.task_id)?'读取中…':'回放 Raw' }}</button></td>
           </tr>
         </tbody>
