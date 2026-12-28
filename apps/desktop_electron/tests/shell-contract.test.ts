@@ -30,10 +30,21 @@ const devRuntimeSource = readFileSync(
 )
 
 describe('Electron shell product contract', () => {
-  it('closes the packaged V2 smoke after the renderer reaches interactive state', () => {
+  it('isolates the packaged V2 smoke operator profile and exits at first run', () => {
     expect(persistentCatalogSource).toContain("process.env.NETCONSOLE_ELECTRON_SMOKE_TEST === '1'")
-    expect(persistentCatalogSource).toContain("report.phase === 'interactive' && !smokeCloseScheduled")
-    expect(persistentCatalogSource).toContain('window.close() }, 250)')
+    expect(persistentCatalogSource).toContain('resolveDesktopStorageContext(process.env).runtimeRoot')
+    expect(persistentCatalogSource).toContain('NETCONSOLE_V2_PRODUCT_FIRST_RUN_READY')
+    expect(persistentCatalogSource).toContain("join(approved.operatorDirectory,'catalog-runtime')")
+  })
+
+  it('does not apply Full-only log checks to the isolated V2 Product first-run smoke', () => {
+    const packageSmokeSource = readFileSync(
+      resolve(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'package-smoke.mjs'),
+      'utf8',
+    )
+    expect(packageSmokeSource).toContain('NETCONSOLE_V2_PRODUCT_FIRST_RUN_READY')
+    expect(packageSmokeSource).toContain('if (v2ProductPackageSmoke) {')
+    expect(packageSmokeSource).toContain('validatePackagedRuntimeIdentityLogs(smokeDataRoot)')
   })
 
   it('requires an existing absolute explicit isolated data root and preserves it on exit', () => {

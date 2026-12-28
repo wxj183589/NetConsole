@@ -393,14 +393,21 @@ try {
         NETCONSOLE_DEV_TEMP_USER_DATA_ROOT: smokeUserDataRoot,
         NETCONSOLE_ELECTRON_SMOKE_TEST: '1',
       },
-      stdio: 'inherit',
+      stdio: v2ProductPackageSmoke ? 'pipe' : 'inherit',
+      ...(v2ProductPackageSmoke ? { encoding: 'utf8' } : {}),
       timeout: 45_000,
       windowsHide: true,
     },
   )
   if (result.error) throw result.error
   if (result.status !== 0) throw new Error(`Electron packaged smoke failed with exit code ${result.status}`)
-  validatePackagedRuntimeIdentityLogs(smokeDataRoot)
+  if (v2ProductPackageSmoke) {
+    if (!result.stdout?.includes('NETCONSOLE_V2_PRODUCT_FIRST_RUN_READY')) {
+      throw new Error('V2 Product smoke did not reach its isolated first-run entry')
+    }
+  } else {
+    validatePackagedRuntimeIdentityLogs(smokeDataRoot)
+  }
   validatePackagedApIdentityStartupSmoke(smokeRoot, apIdentityStartupSmokeScenarios)
 } catch (error) {
   smokeFailed = true

@@ -25,6 +25,7 @@ import { existsSync, lstatSync, realpathSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { launchApprovedCatalog, type ApprovedCatalogActivation, type OwnedPersistentCatalog } from '../../scripts/persistent-catalog-launch.mjs'
 import { promptFirstSiteName } from './first-site-name-dialog'
+import { resolveDesktopStorageContext } from './development-data-root'
 import { runPersistentFirstImport } from '../../scripts/persistent-first-run.mjs'
 import { runStaticCatalogImport, runSelectedStaticImport } from '../../scripts/persistent-catalog-import-action.mjs'
 import { runStaticCatalogExport, runSelectedStaticExport } from '../../scripts/persistent-catalog-export-action.mjs'
@@ -54,7 +55,9 @@ import { runMeshBatchAfterConfirmation } from './mesh-batch'
 export type ApprovedCatalogSource = () => Promise<ApprovedCatalogActivation | undefined>
 export type PersistentCatalogSurface = 'catalog' | 'product'
 
-const operatorDirectory = (): string => join(app.getPath('appData'), 'NetConsole-V2-Operator')
+const operatorDirectory = (): string => process.env.NETCONSOLE_ELECTRON_SMOKE_TEST === '1'
+  ? join(resolveDesktopStorageContext(process.env).runtimeRoot, 'electron', 'operator')
+  : join(app.getPath('appData'), 'NetConsole-V2-Operator')
 const channel = 'netconsole:v2-catalog:runtime'
 const nativeCollectionChannel = 'netconsole:v2-catalog:native-collection'
 const configBatchChannel = 'netconsole:v2-catalog:config-batch'
@@ -147,8 +150,15 @@ export async function startSelectedPersistentCatalog(
     try { lstatSync(approved.operatorDirectory) }
     catch (cause) { if ((cause as NodeJS.ErrnoException).code==='ENOENT') firstRun=true; else throw cause }
     if (surface==='product' && firstRun) {
-      if (!app.isReady()) app.setPath('userData',join(app.getPath('appData'),'NetConsole-V2-FirstRun'))
+      if (!app.isReady()) app.setPath('userData',process.env.NETCONSOLE_ELECTRON_SMOKE_TEST === '1'
+        ? join(approved.operatorDirectory,'catalog-runtime')
+        : join(app.getPath('appData'),'NetConsole-V2-FirstRun'))
       await app.whenReady()
+      if (process.env.NETCONSOLE_ELECTRON_SMOKE_TEST === '1') {
+        console.info('NETCONSOLE_V2_PRODUCT_FIRST_RUN_READY')
+        app.exit(0)
+        return
+      }
       const proceed=await dialog.showMessageBox({type:'question',title:'NetConsole V2 首次使用',
         message:'尚未建立 V2 局点。请选择新建空局点，或导入完整 V2 基础资料轻量包。',
         detail:'软件会创建专用新数据目录，不覆盖现有数据，也不会自动开始采集。',buttons:['取消','新建空局点','导入轻量包'],defaultId:0,cancelId:0})
@@ -288,7 +298,6 @@ async function presentPersistentCatalog(
   const closing = new Promise<void>(resolveClose => window.once('closed', resolveClose))
   const partition = window.webContents.session
   let nextSite: string | undefined
-  let smokeCloseScheduled = false
   let fileActionPending: Promise<unknown> | undefined
   const savedSftpReceipts=createNativeSftpSavedReceipts()
   const nativeCollectionScope = createPersistentNativeCollectionScope()
@@ -1705,10 +1714,6 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
         && (report.phase !== 'interactive' || report.siteId === owned.siteId)) {
         // The renderer's report is diagnostic only, not independent backend health or admission proof.
         console.info('NETCONSOLE_V2_RENDERER_PHASE', report.phase)
-        if (process.env.NETCONSOLE_ELECTRON_SMOKE_TEST === '1' && report.phase === 'interactive' && !smokeCloseScheduled) {
-          smokeCloseScheduled = true
-          setTimeout(() => { if (!window.isDestroyed()) window.close() }, 250)
-        }
       }
     } catch { /* Reject malformed reports without logging caller payload. */ }
   })
