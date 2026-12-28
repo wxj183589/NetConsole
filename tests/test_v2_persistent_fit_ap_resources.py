@@ -27,12 +27,12 @@ from netconsole.repositories import v2_persistent_fit_ap_resources as resource_r
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 
 
-@pytest.mark.parametrize(("new_role", "new_address"), [
-    pytest.param("PRIMARY", "192.0.2.29", id="capture-address-changed"),
-    pytest.param("BACKUP", "192.0.2.13", id="capture-role-changed"),
+@pytest.mark.parametrize(("new_role", "new_address", "unproven_mac"), [
+    pytest.param("PRIMARY", "192.0.2.29", "0000-0000-0000", id="capture-address-changed-zero-mac"),
+    pytest.param("BACKUP", "192.0.2.13", "0100-5e00-0001", id="capture-role-changed-group-mac"),
 ])
 def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_identity(  # noqa: F811
-    enrolled_fit_ap, new_role, new_address,
+    enrolled_fit_ap, new_role, new_address, unproven_mac,
 ):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -61,7 +61,7 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
         transition_collection_task(view, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
         inventory_state = "Idle" if index == 1 or offline else "R/M"
         record_state = "Offline" if inventory_state == "Idle" else "Run"
-        records = f"AP name IP address State Time\nAP-01 192.0.2.41 {record_state} 12-28 15:00:0{index}\n"
+        records = f"AP name IP address State Time\nAP-01 192.0.2.41 {record_state} 12-28 15:00:{index:02d}\n"
         if duplicate:
             records += "AP-01 192.0.2.99 Offline 12-28 15:00:00\n"
         outputs = {
@@ -121,10 +121,10 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
             assert response.status_code == 200, response.text
             return response.json()
 
-        def verify_download(row, raw):
+        def verify_download(row, raw, *, attributed=True):
             receipt = sha256(raw.with_suffix(".receipt").read_bytes()).hexdigest()
-            assert row["raw_receipt_sha256"] == receipt
-            assert row["fact_count"] == 1
+            assert row["raw_receipt_sha256"] == (receipt if attributed else None)
+            assert row["fact_count"] == (1 if attributed else None)
             response = client.get(f"/api/v2/integer/tasks/history/{row['task_id']}/raw", params={
                 "site_id": str(site.site_id), "requested_launch_id": launch,
                 "session_id": row["session_id"], "receipt_sha256": receipt,
@@ -225,6 +225,26 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
         broken = read(primary)["observations"]
         assert [(row["record"], row["reason"]) for row in broken[:2]] == [(None, "RAW_EVIDENCE_UNAVAILABLE")] * 2
         assert all(row["raw_receipt_sha256"] is None and row["fact_count"] is None for row in broken)
+
+        unattributed_raw = publish(9, **new_capture, mac=unproven_mac)
+        restored_raw = publish(10, **new_capture)
+        scope = primary | new_scope | {"from_ns": "9000", "before_ns": "11000", "limit": "1"}
+        unproven_page = read(scope | {"ap_mac": unproven_mac})
+        observation, = unproven_page["observations"]
+        assert (observation["observed_at_ns"], observation["session_id"]) == ("9000", "109")
+        assert (observation["record"], observation["reason"]) == (None, "AP_IDENTITY_UNPROVEN")
+        verify_download(observation, unattributed_raw, attributed=False)
+
+        first_page = read(scope)
+        first_row, = first_page["observations"]
+        assert first_row == observation
+        cursor = first_page["next_cursor"]
+        assert (cursor["observed_at_ns"], str(cursor["task_id"])) == ("9000", observation["task_id"])
+        response = read(scope | {"after_ns": cursor["observed_at_ns"], "after_task_id": str(cursor["task_id"])})
+        restored, = response["observations"]
+        assert response["next_cursor"] is None
+        assert restored["session_id"] == "110" and restored["record"]["device_time"] == "12-28 15:00:10"
+        verify_download(restored, restored_raw)
 
 
 def test_resource_snapshot_publishes_current_history_and_restarts(enrolled_fit_ap):  # noqa: F811
