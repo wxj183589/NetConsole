@@ -61,11 +61,11 @@ class SwitchCollectionCycle:
             self._running = True
             self._last_round_evidence = ()
         try:
-            for operation, device_id, address_id in self._targets:
+            for operation, device_id, address_id, expected_target in self._targets:
                 with self._lock:
                     if self._stopped:
                         break
-                    attempt = self._prepare(operation, device_id, address_id)
+                    attempt = self._prepare(operation, device_id, address_id, expected_target)
                 dispatch_error = None
                 try:
                     if attempt.prepared is not None:
@@ -84,12 +84,13 @@ class SwitchCollectionCycle:
             with self._lock:
                 self._running = False
 
-    def _prepare(self, operation, device_id, address_id):
+    def _prepare(self, operation, device_id, address_id, expected_target):
         coordinator = self._service._owner(operation)
         attempt = self._attempt = _SwitchCycleAttempt(coordinator)
         try:
             attempt.prepared = coordinator._prepare_bound_switch(
                 device_id, address_id, token_hex(16), cycle=self, on_admitted=attempt.retain_admission,
+                expected_target=expected_target,
             )
         except _COLLECTION_ERRORS:
             if attempt.admission is None:

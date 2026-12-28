@@ -39,21 +39,21 @@ def reserve_ground_switch_cycle(service, runtime, targets):
             or service.site.directory != runtime.enrollment.root / str(runtime.enrollment.site_id)):
         raise PermissionError("current Ground switch owner unavailable")
     credentials = ProductSshCredentialStore(runtime)
-    previews = []
+    previews = {}
     with runtime.hold_site() as (site, _, __), site.transaction_guard():
         for device, address in dict.fromkeys((device, address) for _, device, address in targets):
             target = preview_runtime_target(site, device, address)
             if target.kind != "switch":
                 raise PermissionError("Ground switch selection requires a current switch")
             confirmed_switch_port_vendor(site, device)
-            previews.append(target)
-    for target in previews:
+            previews[device, address] = target
+    for target in previews.values():
         status = credentials.status(target.device_id, target.address_id)
         if (status["configured"], status["unreadable"], status["role"], status["address"]) != (
             True, False, target.role, target.address,
         ):
             raise PermissionError("current saved SSH credential required for the selected switch address")
-    return GroundSwitchCycle(service.reserve_cycle(targets), len(targets))
+    return GroundSwitchCycle(service.reserve_cycle(targets, expected_targets=previews), len(targets))
 
 
 def _wire_evidence(evidence):

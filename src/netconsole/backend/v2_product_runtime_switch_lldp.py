@@ -409,7 +409,7 @@ class ProductRuntimeSwitchLldpCoordinator(RuntimeSwitchPreparations, RuntimeFini
         return {"session_id":encode_id(current[-1].owner._drain_admission().session_id),
                 "status":"READ" if rows else "UNAVAILABLE","tasks":rows}
 
-    def _make_owner(self, device_id, address_id, *, parent_child=None, on_admitted=None):
+    def _make_owner(self, device_id, address_id, *, parent_child=None, on_admitted=None, expected_target=None):
         from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
         runtime = self._admission
         p = runtime.pins
@@ -419,7 +419,7 @@ class ProductRuntimeSwitchLldpCoordinator(RuntimeSwitchPreparations, RuntimeFini
         from netconsole.application.rail_transit.v2_persistent_switch_ports import confirmed_switch_port_vendor
         with runtime.hold_site() as (site, _, __):
             vendor = confirmed_switch_port_vendor(site, device_id)
-        allocated = runtime.allocate_target(device_id, address_id, self.operation)
+        allocated = runtime.allocate_target(device_id, address_id, self.operation, expected_target=expected_target)
         with runtime.hold_site() as (site, root, held), runtime.hold_local_source(site) as identity:
             target = resolve_runtime_target(site, device_id, address_id, source_id=identity.source_id, generation_id=identity.generation_id)
             if target != allocated or target.kind != preview.kind or (target.address, target.role) != (preview.address, preview.role):

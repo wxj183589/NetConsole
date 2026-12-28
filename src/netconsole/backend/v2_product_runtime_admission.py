@@ -381,9 +381,12 @@ class ProductRuntimeAdmission:
             return resolve_runtime_target(site, device_id, address_id,
                                           source_id=identity.source_id, generation_id=identity.generation_id)
 
-    def allocate_target(self, device_id, address_id, operation="QUICK_PING"):
+    def allocate_target(self, device_id, address_id, operation="QUICK_PING", *, expected_target=None):
+        """Bind the local source after verifying any caller-reviewed endpoint under the native guard."""
         with self.hold_site(static_write=True, _local_binding_write=True) as (site, _, __), site.transaction_guard(), self.hold_local_source(site) as identity:
-            preview_runtime_target(site, device_id, address_id)
+            current = preview_runtime_target(site, device_id, address_id)
+            if expected_target is not None and current != expected_target:
+                raise PermissionError("runtime collection target differs from the reserved exact endpoint")
             write_local_source_binding(site, source=(identity.source_id, identity.generation_id),
                                        device_id=device_id, address_id=address_id)
             return resolve_runtime_target(site, device_id, address_id,
