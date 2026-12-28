@@ -413,6 +413,28 @@ it('accepts a running MR Mesh unattended reservation and returns its cycle evide
   expect(await getIntegerUnattendedStatus(scope)).toEqual(value)
 })
 
+it('accepts an independent MR Mesh cycle with an empty aggregate reservation', async () => {
+  const configured = { configured: true, state: 'READY', drain: 'NOT_PROBED' } as const
+  const value: IntegerUnattendedStatus = {
+    ...ready,
+    aggregate_start_available: true,
+    owners: { ...ready.owners, quick_ping: configured, heartbeat: configured,
+      mr_mesh_link: { configured: true, state: 'OWNED', drain: 'UNCONFIRMED' } },
+    aggregate_reserved_owners: [],
+    mr_mesh_cycle: { cycle_id: 'b'.repeat(32), state: 'waiting', active: true,
+      target: { device_id: '9007199254740993', address_id: '9007199254740994', role: 'PRIMARY', address: '192.0.2.1' },
+      period_seconds: 30, rounds_started: 1, rounds_completed: 1, failure_reason: null, last: null },
+  }
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce(json(value))
+    .mockResolvedValueOnce(json({ ...value, aggregate_reserved_owners: ['mr_mesh_link'] }))
+    .mockResolvedValueOnce(json({ ...value, owners: { ...value.owners, mr_mesh_link: absent } }))
+  vi.stubGlobal('fetch', fetchMock)
+  expect(await getIntegerUnattendedStatus(scope)).toEqual(value)
+  await expect(getIntegerUnattendedStatus(scope)).rejects.toThrow('预约所有者')
+  await expect(getIntegerUnattendedStatus(scope)).rejects.toThrow('MR Mesh cycle status is invalid')
+})
+
 it('validates the bounded Syslog task preview without mistaking it for complete History', async () => {
   const tasks=Array.from({length:128},(_,i)=>({task_id:i+10,session_id:i+200,operation:'SYSLOG',state:'RUNNING',outcome:null,fact_count:null}))
   const run={owner:'syslog',identity_origin:'HOST_BOUND_RUN',run_id:1,session_id:2,tasks_binding:'READ',tasks,tasks_total_count:160,tasks_has_more:true}
