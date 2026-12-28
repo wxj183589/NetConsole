@@ -13,7 +13,7 @@ from netconsole.repositories.v2_integer_foundation import (
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, _commit_collection_finish, _prepare_collection_finish, _tasks_history_transaction,
-    read_collection_task,
+    _verify_collection_schema, read_collection_task,
 )
 
 
@@ -269,12 +269,18 @@ def read_native_mr_mesh_current(site, *, device_id, address_id, role, source_id,
             (site.site_id, "dynamic", _SCHEMA_VERSION),
         ]:
             raise ValueError("MR Mesh-Link Dynamic site identity changed")
-        _verify_exact_table(dynamic, "mr_mesh_link_current", _MR_MESH_LINK_CURRENT_DDL,
-                            "MR Mesh-Link Dynamic Current")
-        row = dynamic.execute(
-            "SELECT device_id,address_id,role,source_id,generation_id,task_id,session_id,received_ns,receipt_sha256,observations_json "
-            "FROM mr_mesh_link_current WHERE device_id=? AND address_id=? AND role=?", (device_id, address_id, role),
+        current_table = dynamic.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mr_mesh_link_current'",
         ).fetchone()
+        if current_table is None:
+            row = None
+        else:
+            _verify_exact_table(dynamic, "mr_mesh_link_current", _MR_MESH_LINK_CURRENT_DDL,
+                                "MR Mesh-Link Dynamic Current")
+            row = dynamic.execute(
+                "SELECT device_id,address_id,role,source_id,generation_id,task_id,session_id,received_ns,receipt_sha256,observations_json "
+                "FROM mr_mesh_link_current WHERE device_id=? AND address_id=? AND role=?", (device_id, address_id, role),
+            ).fetchone()
     if not site.active():
         raise PermissionError("MR Mesh-Link Current lease ended")
     if row is None or row[3:5] != (source_id, generation_id):
@@ -290,6 +296,70 @@ def read_native_mr_mesh_current(site, *, device_id, address_id, role, source_id,
         "generation_id": row[4], "task_id": row[5], "session_id": row[6], "received_ns": row[7],
         "receipt_sha256": row[8], "observations": observations,
     }
+
+
+def read_mr_mesh_current_backfill_candidates(site, *, limit=256):
+    """Select the latest successful native command per target for closed-site repair."""
+    from netconsole.repositories.v2_persistent_collection_tasks import CollectionHistoryItem
+
+    if type(limit) is not int or not 1 <= limit <= 1000 or not site.active():
+        raise ValueError("bounded MR Mesh-Link Current backfill selection required")
+    with site.transaction_guard(), closing(site._open("history")) as db:
+        _verify_collection_schema(db, "history")
+        rows = db.execute(
+            "WITH ranked AS ("
+            "SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,"
+            "observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator,"
+            "ROW_NUMBER() OVER (PARTITION BY device_id,address_id,role ORDER BY observed_at_ns DESC,task_id DESC) AS rank "
+            "FROM collection_history_index WHERE operation='MR_MESH_LINK' AND outcome='OBSERVED') "
+            "SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,"
+            "observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator "
+            "FROM ranked WHERE rank=1 ORDER BY device_id,address_id,role LIMIT ?", (limit + 1,),
+        ).fetchall()
+    if not site.active():
+        raise PermissionError("MR Mesh-Link Current backfill lease ended")
+    return tuple(CollectionHistoryItem(*row) for row in rows[:limit]), len(rows) > limit
+
+
+def backfill_mr_mesh_current_from_verified_command(site, item, observations):
+    """Backfill one Current row after the caller independently verifies exact Raw."""
+    import re
+    from types import SimpleNamespace
+
+    if (item.operation != "MR_MESH_LINK" or item.outcome != "OBSERVED" or item.fact_count is None
+            or type(observations) is not tuple or len(observations) != item.fact_count
+            or not 1 <= len(observations) <= 256):
+        raise ValueError("verified MR Mesh-Link terminal facts are required for Current backfill")
+    match = re.fullmatch(r"mr_mesh_link/session-([1-9][0-9]*)/([1-9][0-9]*)\.raw", item.raw_locator or "")
+    if match is None or int(match[1]) != item.session_id:
+        raise ValueError("verified MR Mesh-Link Raw locator is invalid")
+    sequence = require_id(int(match[2]))
+    rows = tuple((item.session_id, sequence, ordinal, item.device_id, item.address_id, item.source_id,
+                  item.generation_id, item.observed_at_ns, *record, item.raw_receipt_sha256)
+                 for ordinal, record in enumerate(observations, 1))
+    _validate_observations(site, rows)
+    task = read_collection_task(site, item.task_id)
+    expected = (item.session_id, item.operation, "COMPLETED", "OBSERVED", item.fact_count,
+                item.observed_at_ns, item.raw_receipt_sha256)
+    if task is None or (task.session_id, task.operation, task.state, task.outcome, task.fact_count,
+                        task.completed_at_ns, task.raw_receipt_sha256) != expected:
+        raise PermissionError("MR Mesh-Link backfill Task differs from verified History")
+    admission = SimpleNamespace(site_id=item.site_id, task_id=item.task_id, session_id=item.session_id,
+                                operation=item.operation, source_id=item.source_id, generation_id=item.generation_id,
+                                device_id=item.device_id, address_id=item.address_id, role=item.role)
+    with _tasks_history_transaction(site, include_dynamic=True) as db:
+        indexed = db.execute(
+            "SELECT session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,observed_at_ns,"
+            "outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator "
+            "FROM history_db.collection_history_index WHERE task_id=?", (item.task_id,),
+        ).fetchone()
+        if indexed != (item.session_id, item.site_id, item.operation, item.source_id, item.generation_id,
+                       item.device_id, item.address_id, item.role, item.observed_at_ns, item.outcome, item.fact_count,
+                       item.raw_receipt_sha256, item.raw_file_id, item.receipt_file_id, item.raw_locator):
+            raise PermissionError("MR Mesh-Link backfill History changed after Raw verification")
+        _write_observations(db, site, rows, operation="MR_MESH_LINK", schema="history_db")
+        _publish_mr_mesh_current(db, site, admission, rows, item.raw_receipt_sha256)
+    return len(rows)
 
 
 def read_mr_mesh_observations(site, expected, *, operation="MR_MESH_LINK"):

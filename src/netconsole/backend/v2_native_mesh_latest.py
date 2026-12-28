@@ -48,10 +48,9 @@ def install_native_mesh_latest(app,runtime,*,lease_active,verify_command):
                         source_id=identity.source_id, generation_id=identity.generation_id,
                     )
                     if item is not None and item.outcome == "OBSERVED":
-                        if current is None:
-                            raise ValueError("MR Mesh-Link successful History has no Dynamic Current projection")
-                        current_item = read_collection_history_task(site, current["task_id"])
-                        if current_item is None or (
+                        current_item = (read_collection_history_task(site, current["task_id"])
+                                        if current is not None else None)
+                        if current is not None and (current_item is None or (
                             current_item.task_id, current_item.session_id, current_item.operation, current_item.outcome,
                             current_item.fact_count, current_item.device_id, current_item.address_id, current_item.role,
                             current_item.source_id, current_item.generation_id, current_item.observed_at_ns,
@@ -60,7 +59,7 @@ def install_native_mesh_latest(app,runtime,*,lease_active,verify_command):
                             current["task_id"], current["session_id"], "MR_MESH_LINK", "OBSERVED",
                             len(current["observations"]), device, address, role, identity.source_id,
                             identity.generation_id, current["received_ns"], current["receipt_sha256"],
-                        ):
+                        )):
                             raise ValueError("MR Mesh-Link Current differs from its exact Tasks/History terminal record")
                 else:
                     current = None
@@ -84,6 +83,8 @@ def install_native_mesh_latest(app,runtime,*,lease_active,verify_command):
         return {"site_id":encode_id(runtime.enrollment.site_id),"launch_id":runtime.launch_id,
                 "device_id":encode_id(device),"address_id":encode_id(address),"role":role,"operation":operation,
                 "coverage":_COVERAGE,"outcome":item.outcome if item else None,"fact_count":item.fact_count if item else None,
+                **({"current_projection":"MISSING_BACKFILL_REQUIRED" if item is not None and item.outcome == "OBSERVED" and current is None else
+                    "VERIFIED" if current is not None else "NOT_APPLICABLE"} if operation == "MR_MESH_LINK" else {}),
                 "evidence":("NATIVE_LOCAL_SOURCE_NO_VERIFIED_COMMAND" if item is None else
                     "NATIVE_LOCAL_SOURCE_TASKS_RAW_ONLY_RECONCILED" if item.outcome=="RAW_ONLY" else
                     "NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED"),"command":command}

@@ -2285,6 +2285,100 @@ def test_channel_busy_raw_projects_radio_facts_tasks_and_verified_result(native_
     read_site.closed.set()
 
 
+def test_native_mr_latest_remains_readable_and_current_can_be_backfilled(native_mr):
+    from contextlib import contextmanager
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from netconsole.backend.v2_native_mesh_latest import install_native_mesh_latest
+    from netconsole.backend.v2_product_runtime_mr_history import _verified_command
+    from netconsole.repositories.v2_persistent_collection_tasks import bind_existing_collection_task, finish_collection_task, transition_collection_task
+    from netconsole.repositories.v2_persistent_mr_mesh_link import (
+        backfill_mr_mesh_current_from_verified_command, read_latest_native_mesh_history, read_native_mr_mesh_current,
+    )
+
+    site, slot, _raw, _receipt, _events, confirm = native_mr
+    approval = confirm()
+    with mesh._reserve_persistent_v2_collector(
+        slot.reservation, approved_static_file_id=slot.static_file_id, approved_tasks_file_id=slot.tasks_file_id,
+    ) as owned:
+        admission = bind_existing_collection_task(
+            owned, task_id=slot.task_id, session_id=slot.session_id, operation=slot.operation,
+            source_id=slot.target.source.source_id, generation_id=slot.target.source.generation_id,
+            device_id=slot.target.device_id, address_id=slot.target.address_id, role=slot.target.role,
+        )
+        transition_collection_task(owned, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+    assert mesh.project_mr_mesh(approval) == 2
+    with mesh._reserve_persistent_v2_collector(
+        slot.reservation, approved_static_file_id=slot.static_file_id, approved_tasks_file_id=slot.tasks_file_id,
+    ) as owned:
+        admission = bind_existing_collection_task(
+            owned, task_id=slot.task_id, session_id=slot.session_id, operation=slot.operation,
+            source_id=slot.target.source.source_id, generation_id=slot.target.source.generation_id,
+            device_id=slot.target.device_id, address_id=slot.target.address_id, role=slot.target.role,
+        )
+        finish_collection_task(
+            owned, admission, outcome="OBSERVED", fact_count=2, raw_receipt_sha256=approval.receipt_sha256,
+            raw_file_id=slot.raw_file_id, receipt_file_id=slot.receipt_file_id,
+            raw_locator="mr_mesh_link/session-12/1.raw", observed_at_ns=approval.received_ns,
+        )
+
+    with connect(site.directory / "dynamic.sqlite3") as db:
+        db.execute("DELETE FROM mr_mesh_link_current WHERE device_id=? AND address_id=? AND role=?",
+                   (slot.target.device_id, slot.target.address_id, slot.target.role))
+    view = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static", "dynamic", "tasks", "history"))
+    item = read_latest_native_mesh_history(
+        view, operation="MR_MESH_LINK", device_id=slot.target.device_id, address_id=slot.target.address_id,
+        role=slot.target.role, source_id=slot.target.source.source_id, generation_id=slot.target.source.generation_id,
+    )
+    assert item is not None and read_native_mr_mesh_current(
+        view, device_id=slot.target.device_id, address_id=slot.target.address_id, role=slot.target.role,
+        source_id=slot.target.source.source_id, generation_id=slot.target.source.generation_id,
+    ) is None
+
+    @contextmanager
+    def hold_site(*, exclusive=False):
+        with mesh.pin_persistent_windows_root(slot.reservation.enrollment.root) as root:
+            yield view, root, None
+
+    @contextmanager
+    def hold_local_source(_site):
+        yield SimpleNamespace(source_id=slot.target.source.source_id, generation_id=slot.target.source.generation_id)
+
+    runtime = SimpleNamespace(enrollment=SimpleNamespace(site_id=site.site_id), launch_id="a" * 32,
+                              hold_site=hold_site, hold_local_source=hold_local_source)
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def desktop(request, call_next):
+        request.state.desktop_session_authenticated = True
+        return await call_next(request)
+
+    install_native_mesh_latest(app, runtime, lease_active=view.active, verify_command=_verified_command)
+    params = {
+        "site_id": str(site.site_id), "requested_launch_id": runtime.launch_id,
+        "device_id": str(slot.target.device_id), "address_id": str(slot.target.address_id),
+        "role": slot.target.role,
+    }
+    with TestClient(app) as client:
+        response = client.get("/api/v2/integer/history-index/mr-mesh/latest", params=params)
+    assert response.status_code == 200, response.text
+    assert response.json()["command"]["observations"]
+    assert response.json()["current_projection"] == "MISSING_BACKFILL_REQUIRED"
+
+    with mesh.pin_persistent_windows_root(slot.reservation.enrollment.root) as root:
+        command = _verified_command(view, root, item)
+    observations = tuple((
+        row.get("peer_name"), row.get("peer_mac"), row.get("bssid"), row.get("interface"),
+        row.get("reported_link_state"), row.get("rssi"), row.get("radio_mode"), row.get("reported_online_time"),
+    ) for row in command["observations"])
+    assert backfill_mr_mesh_current_from_verified_command(view, item, observations) == 2
+    assert read_native_mr_mesh_current(
+        view, device_id=slot.target.device_id, address_id=slot.target.address_id, role=slot.target.role,
+        source_id=slot.target.source.source_id, generation_id=slot.target.source.generation_id,
+    ) is not None
+    view.closed.set()
+
+
 @pytest.mark.parametrize("native_mr", ["MR_CHANNEL_BUSY"], indirect=True)
 def test_channel_busy_history_index_and_exact_raw_http_routes(native_mr, monkeypatch):
     from contextlib import contextmanager

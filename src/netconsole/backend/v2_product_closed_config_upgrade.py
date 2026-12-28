@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
 from pathlib import Path
+from sqlite3 import DatabaseError
 from threading import Event
 
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import ApprovedV2CollectorReservation
@@ -284,8 +285,15 @@ def _verify_pending_config_proofs(control,receipt,held):
             raise PermissionError("configuration maintenance pending scope differs")
         result_path=control.canonical_root/f"{_PREFIX}{launch}-result.proof"
         _,result,result_id=_control_payload(control,result_path,held,8192)
-        if (result_id==pending_id or result!={"kind":"config-schema-result","pending_sha256":sha256(raw).hexdigest(),
-                "status":result.get("status")} or result.get("status") not in {"upgraded","rolled_back"}):
+        allowed={"kind":"config-schema-result","pending_sha256":sha256(raw).hexdigest(),"status":result.get("status")}
+        if "current_backfill" in result:
+            backfill=result["current_backfill"]
+            if (type(backfill) is not dict or set(backfill)!={"verified","unavailable","bounded"}
+                    or any(type(backfill[key]) is not int or backfill[key]<0 for key in ("verified","unavailable"))
+                    or type(backfill["bounded"]) is not bool):
+                raise PermissionError("configuration MR Mesh-Link backfill proof is invalid")
+            allowed["current_backfill"]=backfill
+        if (result_id==pending_id or result!=allowed or result.get("status") not in {"upgraded","rolled_back"}):
             raise PermissionError("configuration maintenance has not reached confirmed terminal state")
 
 
@@ -411,6 +419,25 @@ def upgrade_closed_product_config_schema(selection, original, launch_id, action,
                     elif action.capability=="MR_MESH_LINK_CURRENT_SCHEMA_V1":
                         upgrade_stopped_config_schema(site,backup_root=result.directory,recheck_stopped=recheck,capability=action.capability)
                         require_mr_mesh_current_schema(site)
+                        from netconsole.backend.v2_product_runtime_mr_history import _verified_command
+                        from netconsole.repositories.v2_persistent_mr_mesh_link import (
+                            backfill_mr_mesh_current_from_verified_command, read_mr_mesh_current_backfill_candidates,
+                        )
+                        candidates, bounded = read_mr_mesh_current_backfill_candidates(site)
+                        verified = unavailable = 0
+                        for item in candidates:
+                            try:
+                                command = _verified_command(site, root, item)
+                                observations = tuple((
+                                    row.get("peer_name"), row.get("peer_mac"), row.get("bssid"), row.get("interface"),
+                                    row.get("reported_link_state"), row.get("rssi"), row.get("radio_mode"),
+                                    row.get("reported_online_time"),
+                                ) for row in command["observations"])
+                                backfill_mr_mesh_current_from_verified_command(site, item, observations)
+                                verified += 1
+                            except (PermissionError, ValueError, TypeError, LookupError, OSError, RuntimeError, DatabaseError):
+                                unavailable += 1
+                        current_backfill={"verified":verified,"unavailable":unavailable,"bounded":bounded}
                     else:
                         upgrade_stopped_config_schema(site,backup_root=result.directory,recheck_stopped=recheck)
                         require_config_snapshot_schema(site)
@@ -420,6 +447,9 @@ def upgrade_closed_product_config_schema(selection, original, launch_id, action,
                     if not all(_digest(source.directory/name)==_digest(result.directory/name) for name in rollback_files):
                         raise
                     status="rolled_back"
-                proof=native_launch._canonical({"kind":"config-schema-result","pending_sha256":sha256(pending).hexdigest(),"status":status})
+                result_fields={"kind":"config-schema-result","pending_sha256":sha256(pending).hexdigest(),"status":status}
+                if action.capability=="MR_MESH_LINK_CURRENT_SCHEMA_V1" and status=="upgraded":
+                    result_fields["current_backfill"]=current_backfill
+                proof=native_launch._canonical(result_fields)
                 _persist(control,control.canonical_root/f"{_PREFIX}{launch_id}-result.proof",proof,forbidden,8192)
                 return status
