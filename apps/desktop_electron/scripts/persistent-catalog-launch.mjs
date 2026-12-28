@@ -170,6 +170,116 @@ export function buildFitApCredentialCommand(scope, requestId, credentials, opera
   return line
 }
 
+const configSaveForceEvents = new Set([
+  'preview-config-save-force', 'confirm-config-save-force', 'provide-config-save-force-credential',
+  'use-config-save-force-credential', 'cancel-config-save-force', 'recover-config-save-force',
+])
+
+export async function previewConfigSaveForce({ siteId, launchId, deviceId, addressId, requestId, send, run, current, saved }) {
+  if (!current() || !canonicalSite(siteId) || !canonicalLaunchId(launchId) || !canonicalLaunchId(requestId)
+      || !canonicalSite(deviceId) || !canonicalSite(addressId)) return 'failed'
+  const preview = await send('preview-config-save-force', requestId, {}, message => {
+    if (message.status === 'failed' && Object.keys(message).length === 3) return 'failed'
+    const plan = message.plan
+    if (message.status !== 'previewed' || Object.keys(message).length !== 4 || !plan
+        || Object.keys(plan).sort().join(',') !== 'command,confirmation_token,kind,profile_id,software_version,target'
+        || plan.command !== 'save force' || !canonicalLaunchId(plan.confirmation_token)
+        || typeof plan.software_version !== 'string' || !plan.software_version.length || plan.software_version.length > 512
+        || /[\u0000-\u001f\u007f]/u.test(plan.software_version)) throw new Error('Invalid configuration save preview')
+    const role = { ac: 'wireless_controller', switch: 'switch', mr: 'mobile_router' }[plan.kind]
+    if (role === undefined || ![7, 9].some(major => plan.profile_id === 'h3c.comware.v' + major + '.' + role + '.config-save-force.v1')) {
+      throw new Error('Invalid configuration save profile')
+    }
+    const target = validateFitApCredentialScope({ ...plan.target, launch_id: launchId }, siteId, launchId, 'config-snapshot')
+    if (target.device_id !== deviceId || target.address_id !== addressId) throw new Error('Invalid configuration save target')
+    return { ...plan, target }
+  })
+  if (typeof preview === 'string') return preview
+  const { confirmation_token, ...review } = preview
+  let confirmed = false
+  return Object.freeze({ ...review, confirm: async () => {
+    if (confirmed || !current()) return 'failed'
+    confirmed = true
+    const prepared = await send('confirm-config-save-force', requestId, { confirmation_token }, message => {
+      if (message.status === 'failed' && Object.keys(message).length === 3) return 'failed'
+      if (message.status !== 'prepared' || Object.keys(message).length !== 6
+          || !canonicalSite(message.task_id) || !canonicalSite(message.session_id)) {
+        throw new Error('Invalid configuration save admission')
+      }
+      const scope = validateFitApCredentialScope(message.scope, siteId, launchId, 'config-snapshot')
+      if (Object.keys(review.target).some(key => review.target[key] !== scope[key])) {
+        throw new Error('Configuration save target changed')
+      }
+      return { scope, task_id: message.task_id, session_id: message.session_id }
+    })
+    if (typeof prepared === 'string') return prepared
+    let credentialRequested = false
+    let credentialAccepted = false
+    let executionRequested = false
+    let cancellationRequested = false
+    const status = values => message => {
+      if (Object.keys(message).length === 3 && values.includes(message.status)) return message.status
+      throw new Error('Invalid configuration save status')
+    }
+    async function provide(command, fields) {
+      if (credentialRequested || cancellationRequested || !current()) return 'failed'
+      credentialRequested = true
+      const result = await send(command, requestId, { scope: prepared.scope, ...fields }, status(['accepted', 'failed']))
+      credentialAccepted = result === 'accepted'
+      return result
+    }
+    return Object.freeze({ ...prepared,
+      provide: credentials => {
+        if (!credentials || Object.keys(credentials).length !== 3 || !Number.isInteger(credentials.port)
+            || credentials.port < 1 || credentials.port > 65535 || typeof credentials.username !== 'string'
+            || !credentials.username.length || credentials.username.length > 255 || credentials.username.includes('\0')
+            || typeof credentials.password !== 'string' || !credentials.password.length || credentials.password.length > 1024
+            || credentials.password.includes('\0')) return Promise.resolve('failed')
+        return provide('provide-config-save-force-credential', credentials)
+      },
+      useSaved: scopeKey => saved && typeof scopeKey === 'string' && /^[0-9a-f]{64}$/u.test(scopeKey)
+        ? provide('use-config-save-force-credential', { scope_key: scopeKey }) : Promise.resolve('failed'),
+      execute: async () => {
+        if (!credentialAccepted || executionRequested || cancellationRequested || !current()) return 'failed'
+        executionRequested = true
+        return run(prepared, requestId)
+      },
+      cancel: async () => {
+        cancellationRequested = true
+        return send('cancel-config-save-force', requestId, {}, status(['drained', 'unconfirmed', 'failed']))
+      },
+      recover: () => send('recover-config-save-force', requestId, {}, status(['drained', 'unconfirmed', 'failed'])),
+    })
+  } })
+}
+
+export async function executeConfigSaveForce(baseUrl, token, prepared, requestId, fetchImpl = fetch) {
+  const { scope, task_id, session_id } = prepared
+  const identity = { site_id: scope.site_id, launch_id: scope.launch_id, device_id: scope.device_id,
+    address_id: scope.address_id, task_id, session_id }
+  const unconfirmed = { ...identity, status: 'unconfirmed', drain: 'DRAIN_PENDING', raw_receipt_sha256: null }
+  try {
+    const origin = new URL(baseUrl)
+    if (origin.protocol !== 'http:' || origin.hostname !== '127.0.0.1' || !origin.port
+        || Number(origin.port) < 1 || Number(origin.port) > 65535 || origin.pathname !== '/'
+        || origin.search || origin.hash || !canonicalLaunchId(requestId)) return unconfirmed
+    const query = new URLSearchParams({ site_id: scope.site_id, requested_launch_id: scope.launch_id,
+      device_id: scope.device_id, address_id: scope.address_id })
+    const response = await fetchImpl(baseUrl + '/api/v2/integer/catalog/config-save-force/execute?' + query, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(75000),
+      headers: { 'X-NetConsole-Session': token, 'X-NetConsole-Config-Save-Force-Request': requestId },
+    })
+    if (!response.ok || response.headers.get('cache-control') !== 'no-store') return unconfirmed
+    const result = await readBoundBody(response)
+    if (!result || Object.keys(result).length !== 9 || Object.keys(identity).some(key => result[key] !== identity[key])
+        || !['observed', 'failed', 'cancelled', 'unconfirmed'].includes(result.status)
+        || !['DRAINED', 'DRAIN_PENDING'].includes(result.drain)
+        || (result.raw_receipt_sha256 === null ? ['observed', 'unconfirmed'].includes(result.status)
+          : typeof result.raw_receipt_sha256 !== 'string' || !/^[0-9a-f]{64}$/u.test(result.raw_receipt_sha256))) return unconfirmed
+    return Object.freeze(result)
+  } catch { return unconfirmed }
+}
+
 async function readBoundBody(response) {
   const reader = response.body?.getReader()
   if (!reader) throw new Error('Catalog readiness missing')
@@ -449,6 +559,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let stoppedSiteCopyTarget
   let selectedStoppedCopy=false
   let configSchemaUpgrade = false
+  let configSaveForceEnabled = false
   let mrSwitchHistorySchemaUpgrade = false
   let quickPingHistorySchemaUpgrade = false
   let mrMeshLinkCurrentSchemaUpgrade = false
@@ -921,6 +1032,20 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     }
   }
 
+  async function prepareConfigSaveForce(deviceId, addressId) {
+    if (!configSaveForceEnabled || !canonicalSite(deviceId) || !canonicalSite(addressId)) return 'failed'
+    const requestId = randomBytes(16).toString('hex')
+    const current = () => !shutdown.requested() && !childExited && !protocolFailure && launchId !== undefined
+    const send = (command, id, fields, validate) => runtimePrivateAction(JSON.stringify({
+      command, request_id: id, site_id: siteId, launch_id: launchId, device_id: deviceId, address_id: addressId, ...fields,
+    }) + '\n', command, id, 15000, validate)
+    return previewConfigSaveForce({
+      siteId, launchId, deviceId, addressId, requestId, send, current,
+      saved: localSshConfiguration,
+      run: (prepared, dispatchId) => executeConfigSaveForce(baseUrl, token, prepared, dispatchId),
+    })
+  }
+
   async function startOpticalBatch(targets) {
     if (!runtimeCollectionOperations.includes('fit-ap') || !localSshConfiguration || !Array.isArray(targets)
       || !targets.length || targets.length > 1000) return 'failed'
@@ -1234,6 +1359,12 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               if (surface !== 'product' || msg.config_schema_upgrade !== true) throw new Error('Invalid configuration upgrade capability')
               configSchemaUpgrade=true
             }
+            if (msg.config_save_force_enabled !== undefined) {
+              if (surface !== 'product' || copyReadonly || msg.config_save_force_enabled !== true) {
+                throw new Error('Invalid controlled configuration write capability')
+              }
+              configSaveForceEnabled = true
+            }
             if (msg.mr_switch_history_schema_upgrade !== undefined) {
               if(surface!=='product'||msg.mr_switch_history_schema_upgrade!==true||copyReadonly) throw new Error('Invalid MR switch history upgrade capability')
               mrSwitchHistorySchemaUpgrade=true
@@ -1417,17 +1548,22 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         } else if (['static-export', 'static-selected-export', 'static-upgrade-export','static-upgrade-apply','trackside-ap-export', 'static-import', 'machine-transfer-export',
           'machine-transfer-import', 'fit-ap-credential', 'switch-lldp-credential',
           'switch-port-inventory-credential', 'ac-fit-ap-resources-credential', 'mr-mesh-link-credential', 'mr-mesh-switch-history-credential', 'mr-channel-busy-credential', 'ac-mesh-link-credential', 'config-snapshot-credential',
-          'runtime-collection-prepare', 'runtime-collection-cancel', 'config-schema-prepare', 'selected-stopped-copy-prepare', 'selected-copy-reader-preview','copy-recovery-preview','copy-recovery-apply', 'runtime-terminal-prepare', 'runtime-terminal-open', 'runtime-terminal-cancel', 'runtime-sftp-upload-prepare', 'runtime-sftp-directory-prepare','runtime-sftp-rename-prepare','runtime-sftp-delete-prepare', 'local-ssh-status', 'local-ssh-save', 'local-ssh-reset','local-ssh-use-prepared', 'start-fit-ap-batch', 'config-batch-start', 'mesh-cycle-start'].includes(msg?.event)) {
+          'runtime-collection-prepare', 'runtime-collection-cancel', 'config-schema-prepare', 'selected-stopped-copy-prepare', 'selected-copy-reader-preview','copy-recovery-preview','copy-recovery-apply', 'runtime-terminal-prepare', 'runtime-terminal-open', 'runtime-terminal-cancel', 'runtime-sftp-upload-prepare', 'runtime-sftp-directory-prepare','runtime-sftp-rename-prepare','runtime-sftp-delete-prepare', 'local-ssh-status', 'local-ssh-save', 'local-ssh-reset','local-ssh-use-prepared', 'start-fit-ap-batch', 'config-batch-start', 'mesh-cycle-start', ...configSaveForceEvents].includes(msg?.event)) {
           const success = ['static-export', 'static-selected-export', 'static-upgrade-export', 'trackside-ap-export', 'machine-transfer-export'].includes(msg.event)
             ? 'saved' : ['static-import', 'static-upgrade-apply', 'machine-transfer-import'].includes(msg.event) ? 'imported' : 'accepted'
-          const runtimeStatuses = msg.event==='copy-recovery-preview'?['prepared','exists','failed']:msg.event==='copy-recovery-apply'?['saved','exists','failed','unconfirmed']:['runtime-sftp-upload-prepare','runtime-sftp-directory-prepare','runtime-sftp-rename-prepare','runtime-sftp-delete-prepare'].includes(msg.event)?['prepared','exists','failed']:['runtime-collection-prepare','runtime-terminal-prepare','config-schema-prepare','selected-stopped-copy-prepare','selected-copy-reader-preview'].includes(msg.event) ? ['prepared','failed']
+          const runtimeStatuses = configSaveForceEvents.has(msg.event) ? (msg.event === 'preview-config-save-force' ? ['previewed','failed']
+            : msg.event === 'confirm-config-save-force' ? ['prepared','failed']
+              : ['cancel-config-save-force','recover-config-save-force'].includes(msg.event) ? ['drained','unconfirmed','failed'] : ['accepted','failed'])
+            : msg.event==='copy-recovery-preview'?['prepared','exists','failed']:msg.event==='copy-recovery-apply'?['saved','exists','failed','unconfirmed']:['runtime-sftp-upload-prepare','runtime-sftp-directory-prepare','runtime-sftp-rename-prepare','runtime-sftp-delete-prepare'].includes(msg.event)?['prepared','exists','failed']:['runtime-collection-prepare','runtime-terminal-prepare','config-schema-prepare','selected-stopped-copy-prepare','selected-copy-reader-preview'].includes(msg.event) ? ['prepared','failed']
             : ['runtime-collection-cancel','runtime-terminal-cancel'].includes(msg.event) ? ['cancelled','unconfirmed','failed']
               : msg.event === 'runtime-terminal-open' ? ['opened','failed'] : null
           if (actionPending && msg.event === actionPending.event && msg.request_id === actionPending.requestId
               && (runtimeStatuses || (msg.event.endsWith('-credential') ? [success, 'failed']
                 : [success, 'exists', ...(['static-upgrade-apply','static-upgrade-export','static-selected-export'].includes(msg.event) ? ['unconfirmed'] : msg.event === 'machine-transfer-export' ? ['unchanged', 'recovered', 'unsupported_static_extension', 'unconfirmed'] : msg.event === 'machine-transfer-import' ? ['metadata_upgrade_required', 'metadata_conflict', 'unconfirmed'] : []), 'failed'])).includes(msg.status)) {
             if (actionPending.validate) {
-              const expectedKeys = (['runtime-collection-prepare','runtime-terminal-prepare','config-schema-prepare','runtime-sftp-upload-prepare','runtime-sftp-directory-prepare','runtime-sftp-rename-prepare','runtime-sftp-delete-prepare','selected-stopped-copy-prepare','selected-copy-reader-preview','copy-recovery-preview'].includes(msg.event) && msg.status === 'prepared')
+              const expectedKeys = (msg.event === 'preview-config-save-force' && msg.status === 'previewed') ? 4
+                : (msg.event === 'confirm-config-save-force' && msg.status === 'prepared') ? 6
+                  : (['runtime-collection-prepare','runtime-terminal-prepare','config-schema-prepare','runtime-sftp-upload-prepare','runtime-sftp-directory-prepare','runtime-sftp-rename-prepare','runtime-sftp-delete-prepare','selected-stopped-copy-prepare','selected-copy-reader-preview','copy-recovery-preview'].includes(msg.event) && msg.status === 'prepared')
                 || (msg.event === 'runtime-terminal-open' && msg.status === 'opened') || (msg.event==='local-ssh-status' && msg.status==='accepted') ? 4 : 3
               if (Object.keys(msg).length !== expectedKeys) throw new Error('Unexpected private runtime response')
               settleAction(actionPending.validate(msg))
@@ -1559,6 +1695,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             ...(acMeshCredentialScope ? { acMeshCredentialScope, provideAcMeshCredential: acMeshActions.provide,
               collectAcMesh: acMeshActions.collect } : {}),
             ...(runtimeCollectionOperations.length ? { runtimeCollectionOperations, prepareRuntimeCollection } : {}),
+            ...(configSaveForceEnabled ? { configSaveForceEnabled: true, prepareConfigSaveForce } : {}),
             ...(localSshConfiguration && runtimeCollectionOperations.includes('fit-ap') ? { startOpticalBatch } : {}),
             ...(localSshConfiguration && runtimeCollectionOperations.includes('ac-fit-ap-resources') ? { startAcResourceBatch } : {}),
             ...(localSshConfiguration && runtimeCollectionOperations.includes('config-snapshot') ? { startConfigBatch } : {}),

@@ -97,6 +97,29 @@ export interface NativeTerminalSession {
   readonly role: 'PRIMARY' | 'BACKUP'; readonly address: string; readonly protocol: 'SSH' | 'TELNET'
   readonly state: 'OPEN' | 'CONNECTING' | 'CLOSING' | 'DRAIN_UNCONFIRMED'
 }
+export interface ConfigSaveForceScope {
+  readonly launch_id: string; readonly site_id: string; readonly source_id: string; readonly generation_id: string
+  readonly local_device_id: string; readonly device_id: string; readonly address_id: string
+  readonly role: 'PRIMARY' | 'BACKUP'; readonly address: string
+}
+export interface ConfigSaveForceResult {
+  readonly site_id: string; readonly launch_id: string; readonly device_id: string; readonly address_id: string
+  readonly task_id: string; readonly session_id: string; readonly status: 'observed' | 'failed' | 'cancelled' | 'unconfirmed'
+  readonly drain: 'DRAINED' | 'DRAIN_PENDING'; readonly raw_receipt_sha256: string | null
+}
+export interface PreparedConfigSaveForce {
+  readonly scope: ConfigSaveForceScope; readonly task_id: string; readonly session_id: string
+  provide(credentials: FitApCredentials): Promise<'accepted' | 'failed' | 'unconfirmed'>
+  useSaved(scopeKey: string): Promise<'accepted' | 'failed' | 'unconfirmed'>
+  execute(): Promise<ConfigSaveForceResult | 'failed' | 'unconfirmed'>
+  cancel(): Promise<'drained' | 'unconfirmed' | 'failed'>
+  recover(): Promise<'drained' | 'unconfirmed' | 'failed'>
+}
+export interface ConfigSaveForcePlan {
+  readonly kind: 'wireless_controller' | 'switch' | 'mobile_router'; readonly software_version: string
+  readonly profile_id: string; readonly command: 'save force'; readonly target: ConfigSaveForceScope
+  confirm(): Promise<PreparedConfigSaveForce | 'failed' | 'unconfirmed'>
+}
 export interface OwnedPersistentCatalog {
   readonly baseUrl: string
   readonly launchId: string
@@ -182,6 +205,8 @@ export interface OwnedPersistentCatalog {
   readonly saveLocalSsh?: (scope:LocalSshCredentialScope,credentials:FitApCredentials) => Promise<'accepted' | 'failed' | 'unconfirmed'>
   readonly resetLocalSsh?: (scope:LocalSshCredentialScope) => Promise<'accepted' | 'failed' | 'unconfirmed'>
   readonly runtimeTerminalEnabled?: true
+  readonly configSaveForceEnabled?: true
+  readonly prepareConfigSaveForce?: (deviceId: string, addressId: string) => Promise<ConfigSaveForcePlan | 'failed' | 'unconfirmed'>
   readonly prepareRuntimeTerminal?: (deviceId:string,addressId:string,protocol:'SSH'|'TELNET') => Promise<'failed'|'unconfirmed'|{
     scope:NativeTerminalCredentialScope
     provide(credentials:FitApCredentials):Promise<NativeTerminalSession|'failed'|'unconfirmed'>

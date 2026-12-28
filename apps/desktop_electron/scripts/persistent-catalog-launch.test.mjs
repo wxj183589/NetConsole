@@ -24,9 +24,76 @@ import {
   buildFitApCredentialCommand,
   collectApprovedFitApOptical,
   isTrustedFitApPromptSender,
+  executeConfigSaveForce,
+  previewConfigSaveForce,
 } from './persistent-catalog-launch.mjs'
 
 const flag = '--v2-persistent-catalog'
+
+test('save force preserves its exact preview, admission and one-shot recovery identity', async () => {
+  const requestId = 'b'.repeat(32)
+  const siteId = '8'
+  const launchId = 'a'.repeat(32)
+  const target = {
+    site_id: siteId, source_id: '12', generation_id: '13', local_device_id: '14',
+    device_id: '9', address_id: '6', role: 'BACKUP', address: '192.0.2.9',
+  }
+  const plan = {
+    command: 'save force', confirmation_token: 'c'.repeat(32), kind: 'switch',
+    profile_id: 'h3c.comware.v9.switch.config-save-force.v1', software_version: 'Comware V9', target,
+  }
+  const calls = []
+  let current = true
+  const send = async (command, id, fields, validate) => {
+    assert.equal(id, requestId)
+    calls.push({ command, fields })
+    let response
+    if (command === 'preview-config-save-force') response = {
+      event: command, request_id: id, status: 'previewed', plan,
+    }
+    else if (command === 'confirm-config-save-force') response = {
+      event: command, request_id: id, status: 'prepared', scope: { ...target, launch_id: launchId },
+      task_id: '21', session_id: '22',
+    }
+    else response = { event: command, request_id: id, status: command === 'recover-config-save-force' ? 'drained' : 'accepted' }
+    return validate(response)
+  }
+  const reviewed = await previewConfigSaveForce({
+    siteId, launchId, deviceId: target.device_id, addressId: target.address_id, requestId, send,
+    current: () => current, saved: true,
+    run: async (prepared, dispatch) => ({ status: 'observed', task_id: prepared.task_id, dispatch }),
+  })
+  assert.equal(reviewed.target.address, target.address)
+  assert.equal(Object.hasOwn(reviewed, 'confirmation_token'), false)
+  const prepared = await reviewed.confirm()
+  assert.equal(prepared.scope.role, 'BACKUP')
+  assert.deepEqual(await prepared.provide({ port: 22, username: 'fixture', password: 'synthetic' }), 'accepted')
+  assert.deepEqual(await prepared.useSaved('d'.repeat(64)), 'failed')
+  assert.deepEqual(await prepared.execute(), { status: 'observed', task_id: '21', dispatch: requestId })
+  assert.equal(await prepared.execute(), 'failed')
+  assert.equal(await prepared.recover(), 'drained')
+  assert.equal(calls.filter(item => item.command === 'provide-config-save-force-credential').length, 1)
+  current = false
+  assert.equal(await reviewed.confirm(), 'failed')
+})
+
+test('save force HTTP uncertainty retains the exact prepared task and never resends', async () => {
+  const prepared = { scope: {
+    site_id: '8', launch_id: 'a'.repeat(32), device_id: '9', address_id: '6',
+  }, task_id: '21', session_id: '22' }
+  let requests = 0
+  const result = await executeConfigSaveForce('http://127.0.0.1:43120', 'e'.repeat(32), prepared, 'b'.repeat(32), async (url, options) => {
+    requests++
+    assert.match(url, /config-save-force\/execute/u)
+    assert.equal(options.method, 'POST')
+    assert.equal(options.headers['X-NetConsole-Config-Save-Force-Request'], 'b'.repeat(32))
+    throw new Error('fixture response unavailable')
+  })
+  assert.equal(result.status, 'unconfirmed')
+  assert.equal(result.task_id, prepared.task_id)
+  assert.equal(result.session_id, prepared.session_id)
+  assert.equal(requests, 1)
+})
 
 test('AC resource batch start preserves the exact batch identity for accepted and unconfirmed replies', () => {
   const requestId = 'a'.repeat(32)
