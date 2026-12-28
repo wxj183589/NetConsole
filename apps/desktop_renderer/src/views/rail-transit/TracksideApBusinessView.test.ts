@@ -2143,7 +2143,108 @@ describe('TracksideApBusinessView mounted behavior', () => {
   })
 
   it.each(
-    (['fit-ap', 'switch-lldp', 'switch-port-inventory', 'recover'] as const).flatMap(operation =>
+    (['switch-lldp', 'switch-port-inventory'] as const).flatMap(operation =>
+      (['unconfirmed', 'rejected'] as const).map(outcome => ({ operation, outcome }))),
+  )('drains the original switch address after $operation returns $outcome with the detail closed', async ({ operation, outcome }) => {
+    const scope = { siteId: '8', launchId: 'a'.repeat(32) }
+    const first: NativeRow = {
+      fit_ap_id: 5, ac_id: 3, planning_state: 'not_recorded', switch_device_id: '9007199254740997',
+      switch_address_id: '9007199254740998', association_state: 'reported_ip_match', ap_optical_state: 'unavailable',
+      lldp_observed_at_ns: '100', ap_optical_observed_at_ns: null, site: 'TEST station', device_name: 'TEST switch',
+      switch_vendor: 'H3C', interface_name: 'GE1/0/1', link_status: null, ap_mac: null, ap_name: 'First AP',
+      switch_rx_power: null, switch_optical_status: null, ap_rx_power: null, ap_optical_status: null, updated_at: '100',
+    }
+    const second: NativeRow = { ...first, fit_ap_id: 6, ap_name: 'Other address AP', switch_address_id: '9007199254740999' }
+    nativeApi.getTracksideApBusinessPage.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,
+      items: [first, second], next_cursor: null, facts_status: 'available', verified_zero_switch_observations: 0 })
+    nativeApi.getIntegerCatalogDevice.mockRejectedValue(new Error('AP catalog unavailable'))
+    nativeApi.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId, items: [], has_more: false })
+    platformMocks.hostType = 'electron'
+    platformMocks.runtimeBinding = scope
+    platformMocks.v2RuntimeCollectionOperations = ['switch-lldp', 'switch-port-inventory']
+    let finish!: (result: { status: string }) => void
+    let reject!: (cause: Error) => void
+    platformMocks.requestV2NativeCollection.mockReturnValue(new Promise((resolve, fail) => { finish = resolve; reject = fail }))
+    platformMocks.recoverV2NativeCollection = vi.fn().mockResolvedValueOnce({ status: 'unconfirmed' })
+      .mockRejectedValueOnce(new Error('Electron response interrupted')).mockResolvedValue({ status: 'drained' })
+    setSiteContextMode('v2-product')
+    setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId })
+    const historyStub = defineComponent({ props: { operation: String }, template: '<span>{{ operation }}</span>' })
+    const floatingStub = defineComponent({ props: { modelValue: Boolean }, emits: ['update:modelValue'],
+      template: '<div v-if="modelValue"><slot /></div>' })
+    const wrapper = mount(TracksideApBusinessView, { global: { directives: { loading: () => undefined }, stubs: {
+      ...ElementStubs, NcDataTable: NcDataTableStub, NcMultiValueFilter: NcMultiValueFilterStub,
+      V2CollectionHistoryPanel: historyStub, NcFloatingWindow: floatingStub, NativeSwitchOpticalHistory: true, RouterLink: true,
+    } } })
+    const lldp = () => buttons(wrapper, '采集当前 LLDP')[0]
+    const ports = () => buttons(wrapper, '采集交换机端口')[0]
+    const recoverLldp = () => buttons(wrapper, '确认原 LLDP 任务排空')
+    const recoverPorts = () => buttons(wrapper, '确认原交换机端口任务排空')
+    const collect = operation === 'switch-lldp' ? lldp : ports
+    const recover = operation === 'switch-lldp' ? recoverLldp : recoverPorts
+    const otherRecovery = operation === 'switch-lldp' ? recoverPorts : recoverLldp
+    const request = { operation, deviceId: String(first.switch_device_id), addressId: String(first.switch_address_id) }
+    const openDetail = async (label: string) => {
+      await buttons(wrapper, label)[0].trigger('click')
+      await flushPromises()
+    }
+    const closeDetail = async () => {
+      wrapper.getComponent(floatingStub).vm.$emit('update:modelValue', false)
+      await flushPromises()
+    }
+    const historyKeys = () => Object.fromEntries(wrapper.findAllComponents(historyStub)
+      .map(panel => [panel.props('operation'), panel.vm.$.vnode.key]))
+    try {
+      await flushPromises()
+      await openDetail('First AP')
+      await collect().trigger('click')
+      expect(platformMocks.requestV2NativeCollection).toHaveBeenCalledExactlyOnceWith(request)
+      await closeDetail()
+      if (outcome === 'unconfirmed') finish({ status: outcome })
+      else reject(new Error('Electron response interrupted'))
+      await flushPromises()
+      await openDetail('Other address AP')
+      expect(lldp().attributes('disabled')).toBeDefined()
+      expect(ports().attributes('disabled')).toBeDefined()
+      expect(recover()).toHaveLength(0)
+      expect(wrapper.text()).toContain('请在原管理地址核对原任务')
+      await closeDetail()
+      await openDetail('First AP')
+      const before = historyKeys()
+      expect(wrapper.text()).toContain('交换机采集结果尚未确认')
+      expect(otherRecovery()).toHaveLength(0)
+      await lldp().trigger('click')
+      await ports().trigger('click')
+      await recover()[0].trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('原任务排空仍未确认')
+      expect(historyKeys()).toEqual(before)
+      await recover()[0].trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('原任务排空未能确认')
+      expect(historyKeys()).toEqual(before)
+      expect(lldp().attributes('disabled')).toBeDefined()
+      expect(ports().attributes('disabled')).toBeDefined()
+      await recover()[0].trigger('click')
+      await flushPromises()
+      expect(platformMocks.recoverV2NativeCollection.mock.calls).toEqual([[request], [request], [request]])
+      expect(platformMocks.requestV2NativeCollection).toHaveBeenCalledTimes(1)
+      expect(recover()).toHaveLength(0)
+      expect(lldp().attributes('disabled')).toBeUndefined()
+      expect(ports().attributes('disabled')).toBeUndefined()
+      expect(wrapper.text()).toContain('原交换机任务资源已确认关闭')
+      const operationKey = operation === 'switch-lldp' ? 'SWITCH_LLDP' : 'SWITCH_PORT_INVENTORY'
+      const otherKey = operation === 'switch-lldp' ? 'SWITCH_PORT_INVENTORY' : 'SWITCH_LLDP'
+      expect(before[operationKey]).toBeDefined()
+      expect(historyKeys()[operationKey]).not.toEqual(before[operationKey])
+      expect(historyKeys()[otherKey]).toEqual(before[otherKey])
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it.each(
+    (['fit-ap', 'switch-lldp', 'switch-port-inventory', 'recover', 'recover-switch'] as const).flatMap(operation =>
       (['other-scope', 'returned-scope'] as const).flatMap(navigation =>
         (['resolved', 'rejected'] as const).map(outcome => ({ operation, navigation, outcome })))),
   )('keeps a new collection busy when an old scope settles ($operation, $navigation, $outcome)', async ({ operation, navigation, outcome }) => {
@@ -2158,8 +2259,9 @@ describe('TracksideApBusinessView mounted behavior', () => {
       link_status: null, ap_mac: null, ap_name: 'TEST AP', switch_rx_power: null,
       switch_optical_status: null, ap_rx_power: null, ap_optical_status: null, updated_at: '100',
     }
+    let pageRow = row
     nativeApi.getTracksideApBusinessPage.mockImplementation(async scope => ({
-      site_id: scope.siteId, launch_id: scope.launchId, items: [row], next_cursor: null,
+      site_id: scope.siteId, launch_id: scope.launchId, items: [pageRow], next_cursor: null,
       facts_status: 'available', verified_zero_switch_observations: 0,
     }))
     nativeApi.listIntegerCatalogOrganizations.mockImplementation(async siteId => ({
@@ -2185,7 +2287,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     platformMocks.recoverV2NativeCollection = vi.fn(enqueue)
     platformMocks.hostType = 'electron'
     platformMocks.runtimeBinding = firstScope
-    platformMocks.v2RuntimeCollectionOperations = ['fit-ap']
+    platformMocks.v2RuntimeCollectionOperations = operation === 'recover-switch' ? ['fit-ap', 'switch-lldp', 'switch-port-inventory'] : ['fit-ap']
     platformMocks.v2NativeCollectionScopes = [
       { operation: 'switch-port-inventory', deviceId: String(row.switch_device_id), addressId: String(row.switch_address_id) },
       { operation: 'switch-lldp', deviceId: String(row.switch_device_id), addressId: String(row.switch_address_id) },
@@ -2205,7 +2307,12 @@ describe('TracksideApBusinessView mounted behavior', () => {
       await buttons(wrapper, 'TEST AP')[0].trigger('click')
       await flushPromises()
       const labels = { 'fit-ap': '采集当前光衰', 'switch-lldp': '采集当前 LLDP',
-        'switch-port-inventory': '采集交换机端口', recover: '确认原任务排空' }
+        'switch-port-inventory': '采集交换机端口', recover: '确认原任务排空', 'recover-switch': '确认原 LLDP 任务排空' }
+      if (operation === 'recover-switch') {
+        platformMocks.requestV2NativeCollection.mockResolvedValueOnce({ status: 'unconfirmed' })
+        await buttons(wrapper, labels['switch-lldp'])[0].trigger('click')
+        await flushPromises()
+      }
       await buttons(wrapper, labels[operation])[0].trigger('click')
       expect(pending).toHaveLength(1)
       const switchScope = async (scope: typeof firstScope) => {
@@ -2216,6 +2323,9 @@ describe('TracksideApBusinessView mounted behavior', () => {
         await flushPromises()
       }
       await switchScope(otherScope)
+      if (operation === 'recover-switch' && navigation === 'returned-scope') {
+        pageRow = { ...row, switch_device_id: '9007199254740999', switch_address_id: '9007199254741000' }
+      }
       if (navigation === 'returned-scope') await switchScope(firstScope)
       await buttons(wrapper, 'TEST AP')[0].trigger('click')
       await flushPromises()
@@ -2227,7 +2337,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
       const opticalReads = nativeApi.getFitApOpticalPage.mock.calls.length
       const lldpReads = nativeApi.getSwitchLldpPage.mock.calls.length
       if (outcome === 'rejected') pending[0].reject(new Error('Old scope transport failed'))
-      else pending[0].resolve({ status: operation === 'recover' ? 'drained' : 'observed' })
+      else pending[0].resolve({ status: operation.startsWith('recover') ? 'drained' : 'observed' })
       await flushPromises()
       expect(start().attributes('disabled')).toBeDefined()
       expect(buttons(wrapper, '采集当前光衰')[0].attributes('disabled')).toBeDefined()
@@ -2242,6 +2352,8 @@ describe('TracksideApBusinessView mounted behavior', () => {
       expect(nativeApi.getSwitchLldpPage).toHaveBeenCalledTimes(lldpReads)
       expect(wrapper.text()).not.toContain('Old scope transport failed')
       expect(wrapper.text()).not.toContain('原任务资源已确认关闭')
+      expect(wrapper.text()).not.toContain('原交换机任务资源已确认关闭')
+      expect(wrapper.text()).not.toContain('原任务排空未能确认')
       pending[1].resolve({ status: 'raw_only' })
       await flushPromises()
       expect(warning).toHaveBeenCalledExactlyOnceWith('交换机端口原始数据已保存，但当前事实尚未发布。')

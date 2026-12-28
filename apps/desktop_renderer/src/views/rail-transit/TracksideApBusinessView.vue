@@ -1201,6 +1201,26 @@ const nativeCollectionBusy = ref(false)
 const nativeCollectionError = ref('')
 const nativeCollectionStatus = ref('')
 const nativeFitApOpticalUnconfirmedKeys = ref<ReadonlySet<string>>(new Set())
+type NativeSwitchOperation = 'switch-lldp' | 'switch-port-inventory'
+type NativeSwitchCollectionRequest = { operation: NativeSwitchOperation; deviceId: string; addressId: string }
+const nativeSwitchCollections = reactive(new Map<string, NativeSwitchCollectionRequest & {
+  status: 'pending' | 'unconfirmed' | 'recovering'
+}>())
+function nativeSwitchCollectionKey(scope: NonNullable<typeof nativeScope.value>, deviceId: string): string {
+  return [scope.siteId, scope.launchId, deviceId].join(':')
+}
+const nativeDetailSwitchCollection = computed(() => {
+  const scope = nativeScope.value
+  const deviceId = nativeDetailRow.value?.switch_device_id
+  return scope && deviceId != null ? nativeSwitchCollections.get(nativeSwitchCollectionKey(scope, String(deviceId))) : undefined
+})
+const nativeDetailSwitchRecovery = computed(() => {
+  nativeRuntimeRevision.value
+  const collection = nativeDetailSwitchCollection.value
+  if (!collection || collection.status === 'pending' || collection.addressId !== String(nativeDetailRow.value?.switch_address_id)) return
+  return getRuntimeConfig().v2RuntimeCollectionOperations?.includes(collection.operation) && getPlatformAdapter().recoverV2NativeCollection
+    ? collection : undefined
+})
 const nativeFitApOpticalUnconfirmed = computed(() => {
   const scope = nativeScope.value
   const row = nativeDetailRow.value
@@ -1219,6 +1239,23 @@ function clearNativeFitApOpticalUnconfirmed(key: string): void {
   const next = new Set(nativeFitApOpticalUnconfirmedKeys.value)
   next.delete(key)
   nativeFitApOpticalUnconfirmedKeys.value = next
+}
+async function requestNativeDetailSwitchCollection(scope: NonNullable<typeof nativeScope.value>, request: NativeSwitchCollectionRequest) {
+  if (getRuntimeConfig().v2RuntimeCollectionOperations?.includes(request.operation) !== true) {
+    return requestV2NativeCollection(request)
+  }
+  // Main fences the entire device. Keep the original address and operation for its proof request.
+  const key = nativeSwitchCollectionKey(scope, request.deviceId)
+  nativeSwitchCollections.set(key, { ...request, status: 'pending' })
+  try {
+    const result = await requestV2NativeCollection(request)
+    if (result.status === 'unconfirmed') nativeSwitchCollections.set(key, { ...request, status: 'unconfirmed' })
+    else nativeSwitchCollections.delete(key)
+    return result
+  } catch (cause) {
+    nativeSwitchCollections.set(key, { ...request, status: 'unconfirmed' })
+    throw cause
+  }
 }
 const nativeApprovedOpticalTargets = computed(() => {
   nativeRuntimeRevision.value
@@ -1554,11 +1591,13 @@ async function collectNativeFitApOptical(): Promise<void> {
 }
 async function collectNativeSwitchLldp(): Promise<void> {
   const row = nativeDetailRow.value
+  const scope = nativeScope.value
   const key = nativeScopeKey.value
   const revision = nativeRevision
   const generation = nativeDetailGeneration
   const previous = nativeLldpPage.value?.observed_at_ns ?? row?.lldp_observed_at_ns ?? null
-  if (nativeCollectionBusy.value || nativeOpticalReviewBusy.value || !key || !row || row.switch_device_id == null || row.switch_address_id == null) return
+  if (nativeCollectionBusy.value || nativeOpticalReviewBusy.value || nativeDetailSwitchCollection.value
+    || !scope || !key || !pageActive.value || !nativeDetailVisible.value || row?.switch_device_id == null || row.switch_address_id == null) return
   const deviceId = String(row.switch_device_id)
   const addressId = String(row.switch_address_id)
   const isCurrent = () => revision === nativeRevision && generation === nativeDetailGeneration
@@ -1570,8 +1609,9 @@ async function collectNativeSwitchLldp(): Promise<void> {
   }
   nativeCollectionBusy.value = true
   nativeCollectionError.value = ''
+  nativeCollectionStatus.value = ''
   try {
-    const result = await requestV2NativeCollection({ operation: 'switch-lldp', deviceId, addressId })
+    const result = await requestNativeDetailSwitchCollection(scope, { operation: 'switch-lldp', deviceId, addressId })
     if (!isCurrent()) return
     if (result.status === 'raw_only') ElMessage.warning('交换机 LLDP 原始数据已保存，但当前事实尚未发布。')
     else if (result.status !== 'observed') throw new Error(result.status === 'unconfirmed' ? '采集结果尚未确认，请勿重复操作。' : '交换机 LLDP 采集失败，未发布当前事实。')
@@ -1587,17 +1627,56 @@ async function collectNativeSwitchLldp(): Promise<void> {
     }
     await refreshNativeBusinessAfterCollection()
   } catch (cause) {
-    if (isCurrent()) nativeCollectionError.value = cause instanceof Error ? cause.message : '交换机 LLDP 采集失败。'
+    if (isCurrent() && !nativeDetailSwitchCollection.value) {
+      nativeCollectionError.value = cause instanceof Error ? cause.message : '交换机 LLDP 采集失败。'
+    }
   } finally {
+    if (revision === nativeRevision) nativeCollectionBusy.value = false
+  }
+}
+async function recoverNativeSwitchCollection(): Promise<void> {
+  const collection = nativeDetailSwitchRecovery.value
+  const scope = nativeScope.value
+  const key = nativeScopeKey.value
+  const revision = nativeRevision
+  const generation = nativeDetailGeneration
+  const recover = getPlatformAdapter().recoverV2NativeCollection
+  if (!scope || !key || !pageActive.value || !nativeDetailVisible.value || nativeCollectionBusy.value
+    || nativeOpticalReviewBusy.value || collection?.status !== 'unconfirmed' || !recover) return
+  const { operation, deviceId, addressId } = collection
+  const collectionKey = nativeSwitchCollectionKey(scope, deviceId)
+  const isCurrent = () => revision === nativeRevision && generation === nativeDetailGeneration
+    && key === nativeScopeKey.value && pageActive.value && nativeDetailVisible.value
+    && String(nativeDetailRow.value?.switch_device_id) === deviceId
+    && String(nativeDetailRow.value?.switch_address_id) === addressId
+  nativeCollectionBusy.value = true
+  nativeCollectionError.value = ''
+  nativeCollectionStatus.value = ''
+  collection.status = 'recovering'
+  try {
+    const result = await recover({ operation, deviceId, addressId })
+    if (result.status === 'drained') {
+      nativeSwitchCollections.delete(collectionKey)
+      if (!isCurrent()) return
+      nativeCollectionStatus.value = '原交换机任务资源已确认关闭；原始数据保留，未重新采集。'
+      if (operation === 'switch-lldp') nativeLldpHistoryRevision.value++
+      else nativeSwitchPortHistoryRevision.value++
+    } else if (isCurrent()) nativeCollectionError.value = '原任务排空仍未确认，请勿重复采集。'
+  } catch {
+    if (isCurrent()) nativeCollectionError.value = '原任务排空未能确认，请勿重复采集。'
+  } finally {
+    if (nativeSwitchCollections.get(collectionKey) === collection) collection.status = 'unconfirmed'
     if (revision === nativeRevision) nativeCollectionBusy.value = false
   }
 }
 async function collectNativeSwitchPort(): Promise<void> {
   const row = nativeDetailRow.value
+  const scope = nativeScope.value
   const key = nativeScopeKey.value
   const revision = nativeRevision
   const detailGeneration = nativeDetailGeneration
-  if (nativeCollectionBusy.value || nativeOpticalReviewBusy.value || !key || !pageActive.value || !nativeDetailVisible.value
+  if (nativeCollectionBusy.value || nativeOpticalReviewBusy.value || nativeDetailSwitchCollection.value
+    || !scope || !key || !pageActive.value || !nativeDetailVisible.value
     || row?.switch_device_id == null || row.switch_address_id == null) return
   const deviceId = tracksideApId(row.switch_device_id)
   const addressId = tracksideApId(row.switch_address_id)
@@ -1612,8 +1691,9 @@ async function collectNativeSwitchPort(): Promise<void> {
   }
   nativeCollectionBusy.value = true
   nativeCollectionError.value = ''
+  nativeCollectionStatus.value = ''
   try {
-    const result = await requestV2NativeCollection({ operation: 'switch-port-inventory', deviceId, addressId })
+    const result = await requestNativeDetailSwitchCollection(scope, { operation: 'switch-port-inventory', deviceId, addressId })
     if (!isCurrent()) return
     if (result.status === 'raw_only') ElMessage.warning('交换机端口原始数据已保存，但当前事实尚未发布。')
     else if (result.status !== 'observed') throw new Error(result.status === 'unconfirmed' ? '采集结果尚未确认，请勿重复操作。' : '交换机端口采集失败，未发布当前事实。')
@@ -1627,7 +1707,9 @@ async function collectNativeSwitchPort(): Promise<void> {
       } else ElMessage.warning('交换机端口采集已返回，但当前事实未能读回；请核对历史记录，不要重复采集。')
     }
   } catch (cause) {
-    if (isCurrent()) nativeCollectionError.value = cause instanceof Error ? cause.message : '交换机端口采集失败。'
+    if (isCurrent() && !nativeDetailSwitchCollection.value) {
+      nativeCollectionError.value = cause instanceof Error ? cause.message : '交换机端口采集失败。'
+    }
   } finally {
     if (revision === nativeRevision) nativeCollectionBusy.value = false
   }
@@ -3458,7 +3540,7 @@ onBeforeUnmount(() => {
           · {{ nativeObservationHint('AP 光衰观测', nativeDetailRow.ap_optical_observed_at_ns) }}，与交换机端口独立。
         </p>
 
-        <el-button v-if="nativeDetailRow.switch_device_id != null && nativeDetailRow.switch_address_id != null && canRequestV2NativeCollection('switch-port-inventory', String(nativeDetailRow.switch_device_id), String(nativeDetailRow.switch_address_id))" type="primary" :loading="nativeCollectionBusy" :disabled="nativeCollectionBusy || nativeOpticalReviewBusy" @click="collectNativeSwitchPort">采集交换机端口</el-button>
+        <el-button v-if="nativeDetailRow.switch_device_id != null && nativeDetailRow.switch_address_id != null && canRequestV2NativeCollection('switch-port-inventory', String(nativeDetailRow.switch_device_id), String(nativeDetailRow.switch_address_id))" type="primary" :loading="nativeCollectionBusy" :disabled="nativeCollectionBusy || nativeOpticalReviewBusy || !!nativeDetailSwitchCollection" @click="collectNativeSwitchPort">采集交换机端口</el-button>
         <p v-if="nativeHistorySiteId && nativeLldpHistoryTarget && nativeDetailRow.association_state !== 'reported_ip_match'">{{ t('trackside_ap.lldp.prior_history_target', '此前已核实的 LLDP 历史目标：') }}{{ nativeLldpHistoryTarget.name || t('trackside_ap.history.unknown_name', '未知名称') }}</p>
         <V2CollectionHistoryPanel
           v-if="nativeHistorySiteId && nativeLldpHistoryTarget"
@@ -3470,8 +3552,20 @@ onBeforeUnmount(() => {
           :address-id="nativeDetailRow.switch_address_id" :interface-name="nativeDetailRow.interface_name"
           :observed-at-ns="nativeDetailRow.switch_port_observed_at_ns" />
         <el-button v-if="nativeDetailRow.switch_address_id != null" :disabled="nativeLldpLoading" @click="loadNativeLldp()">查看交换机 LLDP</el-button>
-        <el-button v-if="nativeDetailRow.switch_device_id != null && nativeDetailRow.switch_address_id != null && canRequestV2NativeCollection('switch-lldp', String(nativeDetailRow.switch_device_id), String(nativeDetailRow.switch_address_id))" type="primary" :loading="nativeCollectionBusy" :disabled="nativeCollectionBusy || nativeOpticalReviewBusy" @click="collectNativeSwitchLldp">采集当前 LLDP</el-button>
         <p v-else-if="nativeDetailRow.association_state === 'reported_ip_match'">有已验证关联，但未确认唯一观测地址，不能打开交换机邻居。</p>
+        <el-button v-if="nativeDetailRow.switch_device_id != null && nativeDetailRow.switch_address_id != null && canRequestV2NativeCollection('switch-lldp', String(nativeDetailRow.switch_device_id), String(nativeDetailRow.switch_address_id))" type="primary" :loading="nativeCollectionBusy" :disabled="nativeCollectionBusy || nativeOpticalReviewBusy || !!nativeDetailSwitchCollection" @click="collectNativeSwitchLldp">采集当前 LLDP</el-button>
+        <el-alert v-if="nativeCollectionError" :title="nativeCollectionError" type="warning" :closable="false" />
+        <p v-if="nativeCollectionStatus" role="status">{{ nativeCollectionStatus }}</p>
+        <template v-if="nativeDetailSwitchCollection && nativeDetailSwitchCollection.status !== 'pending'">
+          <p v-if="!nativeCollectionError" role="alert">
+            交换机采集结果尚未确认，请勿重复采集。
+            <template v-if="nativeDetailSwitchCollection.addressId !== String(nativeDetailRow.switch_address_id)">请在原管理地址核对原任务。</template>
+            <template v-else-if="!nativeDetailSwitchRecovery">请在任务中心核对原任务。</template>
+          </p>
+          <el-button v-if="nativeDetailSwitchRecovery" :disabled="nativeCollectionBusy || nativeOpticalReviewBusy || nativeDetailSwitchRecovery.status === 'recovering'" @click="recoverNativeSwitchCollection">
+            {{ nativeDetailSwitchRecovery.operation === 'switch-lldp' ? '确认原 LLDP 任务排空' : '确认原交换机端口任务排空' }}
+          </el-button>
+        </template>
         <el-alert v-if="nativeLldpError" :title="nativeLldpError" type="warning" :closable="false" />
         <template v-if="nativeLldpPage">
           <p>交换机 LLDP · {{ nativeLldpPage.status === 'absent' ? '没有当前已验证记录' : nativeTime(nativeLldpPage.observed_at_ns) }}</p>
@@ -3546,9 +3640,7 @@ onBeforeUnmount(() => {
           </div>
           <p v-if="!nativeOpticalAddresses.length">没有可用管理地址。</p>
           <el-alert v-if="nativeOpticalError" :title="nativeOpticalError" type="warning" :closable="false" />
-          <el-alert v-if="nativeCollectionError" :title="nativeCollectionError" type="warning" :closable="false" />
           <p v-if="nativeFitApOpticalUnconfirmed" role="status">原 AP 与管理地址已锁定。确认原任务排空后，才可再次采集。</p>
-          <p v-if="nativeCollectionStatus" role="status">{{ nativeCollectionStatus }}</p>
           <p v-if="nativeOpticalLoading">正在读取已保存的当前光衰…</p>
           <NcDataTable v-if="nativeOpticalPage" table-id="trackside-native-ap-optical" route-key="/rail-transit/trackside-ap-business" :data="nativeOpticalPage.items" :columns="nativeOpticalColumns" :row-key="nativeOpticalRowKey" :show-column-settings="false" :height="240" empty-text="本页无已验证的当前光衰记录" />
           <div v-if="nativeOpticalPage" class="actions">
