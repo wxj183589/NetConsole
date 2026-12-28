@@ -19,6 +19,7 @@ import { listNativeConfigHistory,readNativeConfigContent,readNativeConfigRawRece
 import { getV2PersistedTaskRawEvidence } from '../../api/v2CollectionHistory'
 import { decodeV2HistoryRawText } from '../../api/v2HistoryRawText'
 import { integerQuickPingIdText } from '../../api/v2IntegerCatalog'
+import { identity } from '../devices/deviceInventoryIdentity'
 
 function configuredScope() {
   const cfg=getRuntimeConfig()
@@ -48,6 +49,7 @@ let appliedDeviceFilters={search:'',kind:'switch'}
 const devices=ref<InventoryDevice[]>([]),cursor=ref<string|number|null>(null),selected=ref<InventoryDetail>(),address=ref('')
 const histories=ref<ConfigHistoryItem[]>([]),content=ref<NativeConfigContent>(),resultKind=ref<'running'|'saved'|'compare'>('running')
 const historyLoading=ref(false),historyMore=ref(false)
+const addressPageLoading = ref(false), addressPageError = ref('')
 type SnapshotChoice=ConfigSnapshotChoice & {name:string;addressLabel:string;stamp:string}
 const snapshotType=ref<'running'|'saved'>('running')
 const leftChoice=ref<SnapshotChoice>(),rightChoice=ref<SnapshotChoice>()
@@ -265,6 +267,7 @@ function clearEvidence() {
 }
 function clearTarget() {
   detailRequest?.abort();selected.value=undefined;address.value='';clearEvidence()
+  addressPageLoading.value = false; addressPageError.value = ''
   saveForceResult.value=undefined
 }
 function scopeSame(scope:{siteId:string;launchId:string}) {const s=context();return !disposed&&s?.siteId===scope.siteId&&s?.launchId===scope.launchId}
@@ -303,6 +306,45 @@ async function chooseDevice(row:InventoryDevice) {
     const first=addresses.value.find(a=>a.role==='PRIMARY')??addresses.value[0]
     address.value=first?String(first.address_id):''
   }catch{if(scopeSame(scope)&&!call.signal.aborted)error.value='管理地址读取失败'}
+}
+async function loadMoreAddresses() {
+  const scope = context(), device = selected.value
+  if (!scope || !device?.addresses.has_more || addressPageLoading.value || busy.value) return
+  const page = device.addresses
+  const call = detailRequest = new AbortController()
+  const current = () => scopeSame(scope) && !call.signal.aborted && detailRequest === call && selected.value === device
+  addressPageLoading.value = true
+  addressPageError.value = ''
+  try {
+    const cursor = identity(page.next_cursor)
+    if (!cursor || cursor !== identity(page.items.at(-1)?.address_id ?? null)) throw new Error('Invalid address cursor')
+    const next = await getIntegerInventoryDetail(scope.siteId, identity(device.device.device_id), {
+      afterAddressId: cursor, signal: call.signal,
+    })
+    if (!current()) return
+    if (identity(next.site_id) !== scope.siteId || next.launch_id !== scope.launchId
+      || identity(next.device.device_id) !== identity(device.device.device_id)
+      || next.device.kind !== device.device.kind || next.device.retired !== device.device.retired) {
+      throw new Error('Address page target differs')
+    }
+    const nextPage = next.addresses
+    let lastId = BigInt(cursor)
+    for (const item of nextPage.items) {
+      const id = BigInt(identity(item.address_id))
+      if (id <= lastId) throw new Error('Address IDs must advance strictly')
+      lastId = id
+    }
+    const nextCursor = identity(nextPage.next_cursor)
+    if (typeof nextPage.has_more !== 'boolean'
+      || (nextPage.has_more ? !nextPage.items.length || nextCursor !== lastId.toString() : nextCursor !== '')) {
+      throw new Error('Address page cursor differs')
+    }
+    selected.value = { ...device, addresses: { ...nextPage, items: [...page.items, ...nextPage.items] } }
+  } catch {
+    if (current()) addressPageError.value = '加载更多管理地址失败，请重试。'
+  } finally {
+    if (detailRequest === call) addressPageLoading.value = false
+  }
 }
 async function loadHistory(append=false) {
   const scope=historyTarget()
@@ -637,9 +679,12 @@ onBeforeUnmount(()=>{disposed=true;unsubscribeRuntime?.();resetGroup();generatio
       <div id="config-device-selection" v-show="!devicePanelCollapsed" class="device-selection-body">
       <div class="heading-actions">
         <el-select v-model="address" :disabled="busy || !selected" placeholder="管理地址" data-testid="config-address"><el-option v-for="a in addresses" :key="a.address_id" :value="String(a.address_id)" :label="`${a.role==='PRIMARY'?'主':'备'} ${a.address}`"/></el-select>
+        <el-button v-if="selected?.addresses.has_more" data-testid="config-address-more" :disabled="busy || addressPageLoading"
+          :loading="addressPageLoading" @click="loadMoreAddresses">加载更多管理地址</el-button>
         <el-button v-if="!retiredHistoryMode&&kind!=='mr'" data-testid="config-collect" type="primary" :loading="busy&&!saveForcePending" :disabled="!ready||busy" @click="collect">采集 running / saved</el-button>
         <el-button v-if="!retiredHistoryMode&&saveForceAvailable" data-testid="config-save-force" type="warning" :disabled="!target()||busy||groupBusy" :loading="saveForcePending" @click="saveDeviceConfiguration">保存设备配置</el-button>
       </div>
+      <p v-if="addressPageError" role="status">{{addressPageError}}</p>
       <p v-if="saveForceResult" role="status" data-testid="config-save-force-result">
         {{saveForceStatus[saveForceResult.status]}}
         <span v-if="saveForceResult.taskId"> · Task {{saveForceResult.taskId}} · Session {{saveForceResult.sessionId}}</span>
