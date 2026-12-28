@@ -339,6 +339,16 @@ class ProductMeshCycleGroup:
             if cycle_id is not None and cycle_id!=self._cycle_id:raise PermissionError("Mesh-Link group identity changed")
             for member in self._members:member.stop()
 
+    def stop_if_current(self, cycle_id: str) -> None:
+        with self._lock:
+            if cycle_id == self._cycle_id:
+                self.stop(cycle_id)
+
+    def drained_for_cycle(self, cycle_id: str) -> bool:
+        with self._lock:
+            # A replacement can be admitted only after the previous group drains.
+            return cycle_id != self._cycle_id or self.shutdown_drained
+
     def snapshot(self):
         with self._lock:
             rows=[member.snapshot() for member in self._members]

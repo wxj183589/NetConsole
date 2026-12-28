@@ -639,6 +639,7 @@ def open_v2_persistent_catalog(
         aggregate_heartbeat_selected = False
         aggregate_single_heartbeat_selected = False
         aggregate_mesh_selected = False
+        aggregate_mesh_cycle_id = None
         runtime_heartbeat_request = Lock()
         runtime_heartbeat_stop_request = Lock()
         runtime_plan_write = Lock()
@@ -3788,6 +3789,7 @@ def open_v2_persistent_catalog(
         def start_unattended_plan(response, site_id, requested_launch, targets, heartbeat, heartbeat_targets, mesh_targets, syslog_revision, period, *, resident_recovery=None):
             """Use existing admitted owners; never launch a duplicate scheduler or hidden test route."""
             nonlocal aggregate_quick_ping_selected, aggregate_heartbeat_selected, aggregate_single_heartbeat_selected,aggregate_mesh_selected
+            nonlocal aggregate_mesh_cycle_id
             nonlocal cycle_syslog_scope,cycle_syslog_external
             nonlocal resident_cycle_drain_confirmed
             nonlocal resident_cycle_launch_id
@@ -3800,6 +3802,7 @@ def open_v2_persistent_catalog(
                 aggregate_heartbeat_selected = heartbeat is not None or bool(heartbeat_targets)
                 aggregate_single_heartbeat_selected = period is not None and heartbeat is not None
                 aggregate_mesh_selected=bool(mesh_targets)
+                aggregate_mesh_cycle_id = None
             try:
                 if quick_ping_stopping.is_set() or not site.active() or unattended_cycles.reserved:
                     raise HTTPException(409, "unattended launch is stopping or continuation already active", headers=_NO_STORE)
@@ -3922,6 +3925,8 @@ def open_v2_persistent_catalog(
                             selected_live_targets[("MR_MESH_LINK",target.device_id,target.address_id)]["role"],
                             selected_live_targets[("MR_MESH_LINK",target.device_id,target.address_id)]["address"]) for target in mesh_targets)
                         cycle_id=token_hex(16)
+                        # A partial worker start can publish this ID before raising.
+                        aggregate_mesh_cycle_id = cycle_id
                         runtime_mr.cycle.start(cycle_id,cycle_targets,period)
                         mesh_cycle_result={"owner":"mr_mesh_link","status":"QUEUED","cycle_id":cycle_id}
                     except (OSError,RuntimeError,TypeError,ValueError,PermissionError):
@@ -4368,7 +4373,7 @@ def open_v2_persistent_catalog(
         finite_plan_stop_lock=Lock()
         def stop_finite_unattended_plan(generation):
             nonlocal cycle_syslog_scope,cycle_syslog_external
-            nonlocal aggregate_mesh_selected
+            nonlocal aggregate_mesh_selected, aggregate_mesh_cycle_id
             nonlocal ground_syslog_archive_confirmed
             nonlocal resident_cycle_drain_confirmed
             nonlocal resident_cycle_launch_id
@@ -4400,13 +4405,13 @@ def open_v2_persistent_catalog(
                     ping_selected=aggregate_quick_ping_selected
                     hb_selected=aggregate_heartbeat_selected
                     owned_syslog=cycle_syslog_scope
-                    mesh_selected=aggregate_mesh_selected
+                    mesh_cycle_id = aggregate_mesh_cycle_id
                 # The selected owners remain reserved until both real native
                 # drain and the continuation thread's exit are confirmed.
                 if ping_selected:runtime_quick_ping_batch.request_stop()
                 if hb_selected:runtime_heartbeat_batch.request_stop()
-                if mesh_selected and runtime_mr is not None and runtime_mr.cycle is not None:
-                    runtime_mr.cycle.stop()
+                if mesh_cycle_id is not None:
+                    runtime_mr.cycle.stop_if_current(mesh_cycle_id)
                 # Only a listener owned by this reserved plan can delay its drain.
                 if owned_syslog is not None:
                     if not syslog_lock.acquire(blocking=False):return False
@@ -4431,7 +4436,7 @@ def open_v2_persistent_catalog(
                     (not aggregate_single_heartbeat_selected or heartbeat_owner.status()["drained"] is True)
                     and drain_confirmed(runtime_heartbeat_batch.shutdown_drained)
                 )
-                mesh_drained=not mesh_selected or runtime_mr is not None and runtime_mr.cycle is not None and drain_confirmed(lambda:runtime_mr.cycle.shutdown_drained)
+                mesh_drained = mesh_cycle_id is None or drain_confirmed(lambda: runtime_mr.cycle.drained_for_cycle(mesh_cycle_id))
                 if not ping_drained or not hb_drained or not mesh_drained:return False
                 with quick_ping_scope_lock:
                     if not resident_cycle_drain_confirmed:
@@ -4440,6 +4445,7 @@ def open_v2_persistent_catalog(
                     cycle_syslog_scope=None
                     cycle_syslog_external=False
                     aggregate_mesh_selected=False
+                    aggregate_mesh_cycle_id = None
                     if resident_stop is not None:
                         runtime_admission.append_resident_plan_event(
                             "REVOKED", plan=resident_stop.plan, syslog_revision=resident_stop.syslog_revision,

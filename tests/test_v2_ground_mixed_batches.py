@@ -427,6 +427,97 @@ def test_saved_unattended_mr_mesh_plan_routes_two_exact_static_targets_without_p
         _wait(lambda:not client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()["cycle"]["active"])
 
 
+def test_ground_exact_cycle_stop_does_not_stop_independent_mesh_successor(monkeypatch, tmp_path, enrolled):  # noqa: F811
+    import json
+    import sqlite3
+    from io import StringIO
+    from threading import Event
+
+    from netconsole.backend import v2_product_mesh_cycle as mesh_cycles
+    from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
+    from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+
+    owned, *_ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    with sqlite3.connect(owned.enrollment.root / str(owned.enrollment.site_id) / "static.sqlite3") as db:
+        db.execute("UPDATE devices SET kind='mr' WHERE device_id IN (11,33)")
+    budget = ResourceBudget()
+    owner = ProductRuntimeMeshCoordinator(
+        owned, "MR_MESH_LINK", budget=budget,
+        sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
+    )
+    successor_entered = Event()
+    release_successor = Event()
+    preflight_devices = set()
+
+    def controlled_credential(_self, _store, target):
+        if target.device_id not in preflight_devices:
+            preflight_devices.add(target.device_id)
+            return "fixture-scope"
+        if target.device_id == "11":
+            raise PermissionError("injected Ground worker preflight failure")
+        successor_entered.set()
+        assert release_successor.wait(10)
+        return "fixture-scope"
+
+    monkeypatch.setattr(mesh_cycles.ProductMeshCycle, "_credential", controlled_credential)
+    scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
+    headers = {"x-netconsole-session": "a" * 32}
+    with catalog.open_v2_persistent_catalog(
+        owned.enrollment, session_token="a" * 32, launch_id=owned.launch_id,
+        runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
+        runtime_finite_owners={"MR_MESH_LINK": owner},
+    ) as app, TestClient(app) as client:
+        target = {"device_id": "11", "address_id": "21"}
+        source = client.post("/api/v2/integer/runtime/local-source", params=scope, headers=headers, json=target)
+        assert source.status_code == 200
+        plan = {"quick_ping_targets": [], "heartbeat_targets": [], "mr_mesh_targets": [target],
+                "syslog": False, "syslog_revision": None, "period_seconds": 3600}
+        started = client.post("/api/v2/integer/unattended/start", params=scope, headers=headers, json=plan)
+        assert started.status_code == 202, started.text
+        ground_cycle = started.json()["start_results"][0]["cycle_id"]
+        stop_path = "/api/v2/integer/unattended/cycle/stop"
+        generation = {"generation": started.json()["cycle"]["generation"]}
+        successor_id = "b" * 32
+        successor_started = False
+        try:
+            _wait(lambda: owner.cycle.shutdown_drained)
+            original = owner.cycle.snapshot()
+            assert original["cycle_id"] == ground_cycle and original["state"] == "failed"
+            output = StringIO()
+            assert mesh_cycles.runtime_mesh_cycle_private_command(
+                {"command": "start-mesh-cycle", "request_id": successor_id, **scope, "operation": "mr-mesh-link",
+                 "target": {"device_id": "33", "address_id": "23", "role": "PRIMARY", "address": "192.0.2.3"},
+                 "period_seconds": 3600},
+                coordinators={"MR_MESH_LINK": owner}, site_id=owned.enrollment.site_id,
+                launch_id=owned.launch_id, running=lambda: True, output=output,
+            )
+            successor_started = json.loads(output.getvalue())["status"] == "accepted"
+            assert successor_started, output.getvalue()
+            assert successor_entered.wait(5)
+
+            def ground_stopped():
+                stop = client.post(stop_path, params=scope, headers=headers, json=generation)
+                assert stop.status_code in (200, 202), stop.text
+                status = stop.json()
+                successor = status["mr_mesh_cycle"]
+                assert successor["cycle_id"] == successor_id and successor["active"]
+                assert successor["state"] == "preparing", successor
+                if stop.status_code == 202:
+                    return False
+                assert status["cycle"]["state"] == "STOPPED"
+                return True
+
+            _wait(ground_stopped)
+        finally:
+            if successor_started:
+                owner.cycle.stop(successor_id)
+            release_successor.set()
+            _wait(lambda: owner.cycle.shutdown_drained)
+            status = client.get("/api/v2/integer/unattended/status", params=scope, headers=headers).json()
+            if status["cycle"]["local_stop_available"]:
+                _wait(lambda: client.post(stop_path, params=scope, headers=headers, json=generation).status_code == 200)
+
+
 def test_ground_real_disk_pressure_readback_refuses_new_batch_without_losing_stop(monkeypatch,tmp_path,enrolled):
     from types import SimpleNamespace
     from netconsole.backend import v2_persistent_collection_admission as budgets
