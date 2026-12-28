@@ -7,7 +7,7 @@ from netconsole.repositories.v2_persistent_device_batch import BatchScopeChanged
 from netconsole.utils.interface_normalize import display_interface_name, normalize_interface_name
 
 
-_HIGH_SPEED_PORT = re.compile(r"(?:25|40|100)ge[0-9]+(?:[/.:][0-9]+)*")
+_HIGH_SPEED_PORT = re.compile(r"(?P<prefix>(?:25|40|100)ge)\s*(?P<path>[0-9]+(?:[/.:][0-9]+)*)")
 
 
 def _port_identity(name: str) -> str:
@@ -15,7 +15,10 @@ def _port_identity(name: str) -> str:
     # The display formatter also recognizes full high-speed Ethernet prefixes.
     # Match the complete port path before using its shortened form for identity.
     shortened = display_interface_name(canonical).casefold()
-    return shortened if _HIGH_SPEED_PORT.fullmatch(shortened) else canonical
+    high_speed_port = _HIGH_SPEED_PORT.fullmatch(shortened)
+    if high_speed_port:
+        return high_speed_port.group("prefix") + high_speed_port.group("path")
+    return canonical
 
 
 def _port_name(port_name):

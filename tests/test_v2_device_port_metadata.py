@@ -71,20 +71,24 @@ def test_native_ports_reject_full_name_and_short_name_for_the_same_high_speed_po
                                json=values | {"port_name": "HundredGigE1/0/4"})
         assert original.status_code == 200, original.text
 
-        alias = client.post(path, params=scope, headers=headers, json=values | {"port_name": "100GE1/0/4"})
-        assert alias.status_code == 409, alias.text
+        for port_name in ("100GE1/0/4", "100GE 1/0/4", "HundredGigE 1/0/4"):
+            alias = client.post(path, params=scope, headers=headers, json=values | {"port_name": port_name})
+            assert alias.status_code == 409, alias.text
         for port_names in (
-            ["100GE1/0/5", "100ge1/0/4"],
-            ["FortyGigE1/0/4", "40GE1/0/4"],
-            ["Twenty-FiveGigE1/0/2", "25GE1/0/2"],
+            ["100GE1/0/5", "100ge  1/0/4"],
+            ["FortyGigE1/0/4", "40GE 1/0/4"],
+            ["25GE 1/0/2", "Twenty-FiveGigE 1/0/2"],
         ):
             duplicate = client.post(path + "/batch", params=scope, headers=headers,
                                     json=values | {"port_names": port_names})
             assert duplicate.status_code == 409, duplicate.text
 
         distinct = client.post(path + "/batch", params=scope, headers=headers,
-                               json=values | {"port_names": ["100GE1/0/5", "40GE1/0/4", "25GE1/0/2"]})
+                               json=values | {"port_names": ["100GE1/0/5", "40GE 1/0/4", "25GE 1/0/2"]})
         assert distinct.status_code == 200, distinct.text
+        for port_name in ("40GE1/0/4", "Twenty-FiveGigE1/0/2"):
+            alias = client.post(path, params=scope, headers=headers, json=values | {"port_name": port_name})
+            assert alias.status_code == 409, alias.text
         independent = client.post(f"/api/v2/integer/catalog/devices/{second_device}/ports", params=scope,
                                   headers=headers, json=values | {"device_name": "second", "port_name": "100GE1/0/4"})
         assert independent.status_code == 200, independent.text
