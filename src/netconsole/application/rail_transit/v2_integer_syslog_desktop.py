@@ -204,7 +204,7 @@ class _NativeRunHandoff:
                 self._collection_tasks = self.writer.collection_task_states()
             except BaseException:
                 # A later stop must retry the same admission with the original indexes held.
-                terminal_unconfirmed = not clean
+                terminal_unconfirmed = True
             self.stop_failed = True
             raise
         finally:

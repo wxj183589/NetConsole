@@ -1685,6 +1685,159 @@ def test_runtime_syslog_failed_group_restart_keeps_uncertain_raw_and_reserves_ne
     assert len(list(control.glob("syslog-runtime-*-closed.proof"))) == 1
 
 
+@pytest.mark.parametrize("failed_close_step", ["run_marker", "raw_only"])
+def test_runtime_syslog_retries_original_task_after_healthy_stop_close_and_abort_fail(
+    monkeypatch, tmp_path, enrolled, failed_close_step,  # noqa: F811
+):
+    from contextlib import ExitStack
+    from hashlib import sha256
+
+    from test_v2_persistent_syslog_raw_run import synthetic_syslog_admission_state, synthetic_syslog_task_state
+
+    owned, leaf, control, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled, writable_receipt=True)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
+    for module in (raw, history, segment):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
+    for module in (evidence, syslog_runtime_history):
+        monkeypatch.setattr(module, "_protected_profile", protected)
+    for module in (raw, evidence):
+        monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    monkeypatch.setattr(segment, "_publish_approved_empty_pair", lambda *args, **kwargs: pair._publish_approved_empty_pair(
+        *args, **kwargs, write_and_flush=lambda path, data: path.write_bytes(data)))
+
+    close_steps = []
+    abort_attempts = []
+    block_terminal_write = True
+    original_finish = raw.finish_collection_task
+
+    def write_marker(path, data):
+        if path.name == "run.closed":
+            close_steps.append("run_marker")
+            if failed_close_step == "run_marker":
+                raise OSError("injected run.closed write failure")
+        path.write_bytes(data)
+
+    def fail_raw_only(*_args, **_kwargs):
+        close_steps.append("raw_only")
+        raise OSError("injected RAW_ONLY failure before commit")
+
+    def finish_collection_task(site, admission, **kwargs):
+        if kwargs["outcome"] == "DRAIN_UNCONFIRMED":
+            assert site.active()
+            abort_attempts.append((site, admission))
+            if block_terminal_write:
+                raise TimeoutError("injected DRAIN_UNCONFIRMED write timeout")
+        return original_finish(site, admission, **kwargs)
+
+    token = "a" * 32
+    scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
+    headers = {"x-netconsole-session": token}
+    endpoint = "/api/v2/integer/syslog"
+    config = SyslogListenerConfig("127.0.0.1", _port(), True, True)
+    lifecycle = ExitStack()
+    app = lifecycle.enter_context(catalog.open_v2_persistent_catalog(
+        owned.enrollment, session_token=token, launch_id=owned.launch_id, runtime_admission=owned,
+        live_static_enrollment=owned.live_static_enrollment,
+    ))
+    checked_recovery = False
+    try:
+        with TestClient(app) as client:
+            def status():
+                return client.get(endpoint + "/status", params=scope, headers=headers).json()
+
+            source = client.post("/api/v2/integer/runtime/local-source", params=scope, headers=headers,
+                                 json={"device_id": "11", "address_id": "22"})
+            assert source.status_code == 200, source.text
+            revision = status()["saved_listener"]["revision"]
+            saved = client.put(endpoint + "/config", params=scope, headers=headers,
+                               json={**config.as_settings(), "expected_revision": revision})
+            assert saved.status_code == 200, saved.text
+            started = client.post(endpoint + "/reopen", params=scope, headers=headers)
+            assert started.status_code == 200, started.text
+            with socket.create_connection(("127.0.0.1", config.port), timeout=2) as tcp:
+                tcp.sendall(b"9 old-entry")
+            _wait(lambda: status()["storage"]["sealed_records"] == 1)
+            assert not status()["loss"].get("failure_code")
+            task, session, state = synthetic_syslog_admission_state(leaf)
+            assert state == "RUNNING"
+            old_run, = (leaf / "raw" / "syslog").glob("run-*")
+            bound_proof, = control.glob("syslog-runtime-*-1.proof")
+            raw_file = old_run / "1.raw"
+            receipt_file = old_run / "1.receipt"
+            marker = old_run / "run.closed"
+            retained = {path: path.read_bytes() for path in (raw_file, receipt_file, bound_proof)}
+            assert b"old-entry" in retained[raw_file]
+            binding = json.loads(retained[bound_proof])
+            assert (int(binding["task_id"]), int(binding["task_session_id"])) == (task, session)
+
+            with monkeypatch.context() as faults:
+                faults.setattr(raw, "_write_marker_handle", write_marker)
+                faults.setattr(raw, "finish_native_syslog_raw_batch", fail_raw_only)
+                faults.setattr(raw, "finish_collection_task", finish_collection_task)
+                for attempt in range(2):
+                    previous = len(abort_attempts)
+                    stopped = client.post(endpoint + "/stop", params=scope, headers=headers)
+                    assert stopped.status_code == 503, stopped.text
+                    pending = status()
+                    assert pending["state"] == "UNAVAILABLE"
+                    assert pending["resources_released"] is False
+                    assert not owned.collector_guard_drained
+                    assert all(pending[key] is None for key in ("address", "tcp_address", "udp_address"))
+                    assert len(abort_attempts) > previous
+                    if attempt == 0:
+                        assert bool(marker.read_bytes()) == (failed_close_step == "raw_only")
+                        retained[marker] = marker.read_bytes()
+                    assert client.post(endpoint + "/reopen", params=scope, headers=headers).status_code == 503
+                    assert len(list(control.glob("syslog-runtime-*-allocated.proof"))) == 1
+                    assert synthetic_syslog_admission_state(leaf) == (task, session, "RUNNING")
+                    assert runtime_syslog_finalization_rows(leaf) == ([], [])
+
+                block_terminal_write = False
+                assert client.post(endpoint + "/stop", params=scope, headers=headers).status_code == 503
+                released = status()
+                assert released["resources_released"] is True and owned.collector_guard_drained
+                assert (released["state"], released["storage"]["closed"]) == ("UNAVAILABLE", False)
+                assert synthetic_syslog_admission_state(leaf) == (task, session, "DRAIN_UNCONFIRMED")
+                site, admission = abort_attempts[0]
+                assert (admission.task_id, admission.session_id) == (task, session)
+                assert all(current_site is site and current_admission == admission
+                           for current_site, current_admission in abort_attempts)
+                assert not site.active()
+                locator = f"syslog/{old_run.name}/1.raw"
+                with owned.hold_site() as (site, _, __):
+                    item = syslog_runtime_history.read_collection_history_task(site, task)
+                assert (item.session_id, item.outcome, item.fact_count, item.raw_locator, item.raw_receipt_sha256) == (
+                    session, "DRAIN_UNCONFIRMED", 1, locator, sha256(retained[receipt_file]).hexdigest(),
+                )
+                assert runtime_syslog_finalization_rows(leaf) == ([], [("DRAIN_UNCONFIRMED", locator)])
+                retries = len(abort_attempts)
+                assert client.post(endpoint + "/stop", params=scope, headers=headers).status_code == 503
+                assert len(abort_attempts) == retries
+                assert close_steps == (["run_marker"] if failed_close_step == "run_marker" else ["run_marker", "raw_only"])
+                assert not list(control.glob("syslog-runtime-*-closed.proof"))
+                assert all(path.read_bytes() == contents for path, contents in retained.items())
+
+            restarted = client.post(endpoint + "/reopen", params=scope, headers=headers)
+            assert restarted.status_code == 200, restarted.text
+            with socket.create_connection(("127.0.0.1", config.port), timeout=2) as tcp:
+                tcp.sendall(b"9 new-entry")
+            _wait(lambda: status()["storage"]["sealed_records"] == 1)
+            fresh_proof, = set(control.glob("syslog-runtime-*-1.proof")) - {bound_proof}
+            fresh_binding = json.loads(fresh_proof.read_bytes())
+            assert int(fresh_binding["task_id"]) > task and int(fresh_binding["task_session_id"]) > session
+            assert client.post(endpoint + "/stop", params=scope, headers=headers).status_code == 200
+            assert synthetic_syslog_task_state(leaf, task) == "DRAIN_UNCONFIRMED"
+            assert all(path.read_bytes() == contents for path, contents in retained.items())
+            checked_recovery = True
+    finally:
+        try:
+            lifecycle.close()
+        except RuntimeError as error:
+            # Preserve the original test failure if Catalog reports the same failed stop on teardown.
+            if checked_recovery or str(error) != "Syslog owner drain remains unconfirmed":
+                raise
+
+
 @pytest.mark.parametrize("case",["complete","partial","damage","binding"])
 def test_enrolled_restart_finalizes_only_verified_committed_syslog_facts(monkeypatch,tmp_path,enrolled,case):
     from netconsole.backend import v2_product_runtime_syslog_history as replay
