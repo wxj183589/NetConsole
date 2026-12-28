@@ -1,6 +1,6 @@
 """Synthetic V2 AC resource Current/History projection tests."""
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from hashlib import sha256
 import json
 import sqlite3
@@ -311,17 +311,18 @@ def test_snapshot_events_need_inventory_state_to_infer_a_transition():
     pytest.param(("SN-01", "SN-02"), True, id="serial-conflict"),
 ])
 def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(  # noqa: F811
-    enrolled_fit_ap, role, record_on_idle, serials, serial_conflict,
+    enrolled_fit_ap, role, record_on_idle, serials, serial_conflict, monkeypatch,
 ):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
+    from netconsole.backend import v2_persistent_catalog as product
     from netconsole.backend.v2_persistent_fit_ap_resources import install_persistent_fit_ap_resources_route
-    from netconsole.backend.v2_product_tasks_history import install_closed_task_summaries
     from netconsole.application.rail_transit.v2_persistent_ac_resources import _raw_payload, _receipt
     from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import (
         IntegerAcResourceCapture, _resource_rows,
     )
+    from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
 
     site, approval, _, keys, other_ac, *_ = enrolled_fit_ap
     ac_primary, ac_backup = "192.0.2.13", "192.0.2.14"
@@ -393,7 +394,6 @@ def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(  # no
     token, launch_id = "e" * 32, "f" * 32
     app.add_middleware(DesktopSessionMiddleware, token=token)
     install_persistent_fit_ap_resources_route(app, view, launch_id)
-    install_closed_task_summaries(app, view, launch_id)
     direct_page = resource_repository.read_fit_ap_resource_snapshot_event_page(
         view, ac_id=ac_id, address_id=address,
         from_ns=0, before_ns=100_000,
@@ -433,11 +433,30 @@ def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(  # no
         assert (event["role"], event["address"], event["ap_mac"]) == (role, ac_ip, "001122334455")
     detail_params = {key: params[key] for key in ("site_id", "requested_launch_id", "ac_id", "address_id")}
     headers = {DESKTOP_SESSION_HEADER: token}
-    with TestClient(app) as client:
+    enrollment = approval.reservation.enrollment
+    monkeypatch.setattr(product, "open_pinned_catalog_scope", lambda *_args, **_kwargs: nullcontext(view))
+    with (
+        product.open_v2_persistent_catalog(enrollment, session_token=token, launch_id=launch_id,
+                                           prior_launch_close_proof_missing=True) as catalog_app,
+        TestClient(catalog_app) as client,
+    ):
         detail_path = "/api/v2/integer/catalog/ac-fit-ap-resources/detail"
-        before = client.get(detail_path, params=detail_params | {"fit_ap_id": str(ap)}, headers=headers)
+        exact_detail = detail_params | {
+            "fit_ap_id": str(ap), "source_id": str(source), "generation_id": str(generation),
+            "observed_at_ns": str(observed_at_ns), "evidence": evidence,
+        }
+        before = client.get(detail_path, params=exact_detail, headers=headers)
         assert before.status_code == 200 and before.json()["status"] == "observed"
         assert before.json()["resource"]["state_raw"] == "IDLE"
+        write_device_metadata(site, ap, vendor=None, model=None, serial="ＳＮ-０１", expected_updated_at_ns=None)
+        after = client.get(detail_path, params=exact_detail, headers=headers)
+        assert after.status_code == 200, after.text
+        bound = after.json()
+        assert (bound["fit_ap_id"], bound["observed_at_ns"], bound["evidence"]) == (ap, str(observed_at_ns), evidence)
+        if serials[1] == "SN-02":
+            assert (bound["status"], bound["reason"], bound["resource"]) == ("unknown", "ap_serial_conflict", None)
+        else:
+            assert bound == before.json()
         replace_fit_ap_controller(site, other_ap, "same name AP", None, ac_id, "same name AC", None,
                                   ac_primary, ac_backup, expected_ac_id=other_ac)
         for fit_ap_id in (ap, other_ap):
@@ -480,7 +499,7 @@ def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(  # no
             assert (observation["record"]["state"], observation["record"]["device_time"]) == ("Run", "12-28 15:00:00")
         site.retire_device(other_ap)
         restored = client.get(detail_path, params=detail_params | {"fit_ap_id": str(ap)}, headers=headers)
-        assert restored.status_code == 200 and restored.json()["resource"] == before.json()["resource"]
+        assert restored.status_code == 200 and restored.json() == bound
     site.retire_device(ac_id)
     with TestClient(app) as client:
         response = client.get("/api/v2/integer/catalog/ac-fit-ap-resources/history-events", params=params | {"limit": "100"},

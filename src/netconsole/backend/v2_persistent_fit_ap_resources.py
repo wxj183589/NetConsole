@@ -10,10 +10,12 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 
 from netconsole.backend.v2_product_ac_resources_approval import ProductAcResourceOwner
 from netconsole.core.ap_identity.normalizers import normalize_mac_key
+from netconsole.core.fit_ap_serial_identity import fit_ap_serial_identity_key
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.parsers.h3c.ac.state_mapper import (
     FIT_AP_RUNNING_STATE_DISPLAYS, FIT_AP_RUNNING_STATE_TOKENS, STATE_DISPLAY, normalize_fit_ap_state_token,
 )
+from netconsole.repositories.v2_persistent_device_metadata import _record as read_device_metadata_record
 from netconsole.repositories.v2_persistent_fit_ap_resources import (
     read_fit_ap_resource_current, read_fit_ap_resource_snapshot_event_page,
 )
@@ -135,8 +137,10 @@ def install_persistent_fit_ap_resources_route(
                     "AND ac.kind='ac' AND ac.retired=0 AND ap.kind='fit_ap' AND ap.retired=0",
                     (ac, ap, address),
                 ).fetchall()
-            if len(rows) != 1:
-                raise HTTPException(404, "FIT-AP is not enrolled under this AC address", headers=_NO_STORE)
+                if len(rows) != 1:
+                    raise HTTPException(404, "FIT-AP is not enrolled under this AC address", headers=_NO_STORE)
+                metadata = read_device_metadata_record(static, ap)
+            archive_serial = fit_ap_serial_identity_key(metadata.serial) if metadata is not None else ""
             ac_name, ap_name, conflicting_ap = rows[0]
             current = exact_current(ac, address)
         except HTTPException:
@@ -166,7 +170,12 @@ def install_persistent_fit_ap_resources_route(
         elif conflicting_ap or len(matches) != 1:
             status, reason, resource = "ambiguous", "ap_name_not_unique", None
         else:
-            status, reason, resource = "observed", None, matches[0]
+            reported = matches[0].get("serial_number")
+            reported_serial = fit_ap_serial_identity_key(reported) if isinstance(reported, str) else ""
+            if archive_serial and reported_serial and archive_serial != reported_serial:
+                status, reason, resource = "unknown", "ap_serial_conflict", None
+            else:
+                status, reason, resource = "observed", None, matches[0]
         if not site.active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         return {
