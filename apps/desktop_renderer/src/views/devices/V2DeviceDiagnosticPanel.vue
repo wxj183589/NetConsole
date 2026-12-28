@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
+import V2DeviceDiagnosticTaskHistory from './V2DeviceDiagnosticTaskHistory.vue'
 import V2DeviceSoftwareVersionHistory from './V2DeviceSoftwareVersionHistory.vue'
 import type { InventoryDetail } from '../../api/v2DeviceInventory'
 import { canRequestV2NativeCollection, requestV2DeviceDiagnosticBatch, requestV2NativeCollection } from '../../platform/v2NativeCollection'
@@ -10,6 +10,7 @@ import { getDeviceSoftwareVersionCurrent, type DeviceSoftwareVersionCurrent } fr
 import type { V2DeviceDiagnosticBatchItem } from '../../../../desktop_electron/src/shared/bridge'
 
 const props = defineProps<{ siteId: string; launchId: string; detail: InventoryDetail }>()
+type ManagementAddress = InventoryDetail['addresses']['items'][number] & { role: 'PRIMARY' | 'BACKUP' }
 const selectedAddressId = ref('')
 const selectedBatchAddressIds = ref<string[]>([])
 const batchRunning = ref(false)
@@ -23,10 +24,18 @@ const softwareVersionError = ref(false)
 let selectionGeneration = 0
 let softwareVersionGeneration = 0
 const historyGeneration = ref(0)
-const addresses = computed(() => props.detail.addresses.items.filter(row => row.role === 'PRIMARY' || row.role === 'BACKUP'))
+const addresses = computed(() => props.detail.addresses.items.filter(
+  (row): row is ManagementAddress => row.role === 'PRIMARY' || row.role === 'BACKUP',
+))
 const deviceId = computed(() => identity(props.detail.device.device_id))
 const selectedAddress = computed(() => addresses.value.find(row => identity(row.address_id) === selectedAddressId.value))
 const supportedDevice = computed(() => ['switch', 'ac', 'mr'].includes(props.detail.device.kind))
+const historyAddresses = computed(() => addresses.value.filter(row => {
+  const addressId = identity(row.address_id)
+  return addressId === selectedAddressId.value || batchItems.value.some(item =>
+    item.status !== 'not_submitted' && item.device_id === deviceId.value && item.address_id === addressId,
+  )
+}))
 const approved = computed(() => {
   const runtime = getRuntimeConfig()
   if (!supportedDevice.value || !selectedAddress.value || runtime.hostType !== 'electron'
@@ -201,14 +210,12 @@ async function collectBatch(): Promise<void> {
     <p v-else-if="state === 'failed'" role="alert">诊断采集失败，未发布 Current 或 Facts。</p>
     <p v-else-if="state === 'cancelled'" role="status">诊断采集已取消，未发布 Current 或 Facts。</p>
     <p v-else-if="state === 'unconfirmed'" role="alert">诊断任务结果尚未确认，请先查看任务历史。</p>
-    <V2CollectionHistoryPanel v-if="selectedAddress && state !== 'idle'" :key="historyGeneration"
-      :site-id="siteId" :launch-id="launchId" operation="DEVICE_DIAGNOSTIC"
-      :device-id="detail.device.device_id" :address-id="selectedAddress.address_id"
-      :address-role="selectedAddress.role" :auto-load="true" />
-    <V2CollectionHistoryPanel v-for="item in batchItems.filter(row => row.status !== 'not_submitted')"
-      :key="`${historyGeneration}-${item.device_id}-${item.address_id}`" :site-id="siteId" :launch-id="launchId"
-      operation="DEVICE_DIAGNOSTIC" :device-id="item.device_id" :address-id="item.address_id"
-      :address-role="addresses.find(row => identity(row.address_id) === item.address_id)?.role" :auto-load="true" />
+    <template v-if="supportedDevice && approvedTargetScope()">
+      <V2DeviceDiagnosticTaskHistory v-for="address in historyAddresses"
+        :key="historyGeneration + '-' + deviceId + '-' + address.address_id"
+        :site-id="siteId" :launch-id="launchId" :device-id="detail.device.device_id"
+        :address-id="address.address_id" :address-role="address.role" :address="address.address" />
+    </template>
     <V2DeviceSoftwareVersionHistory v-if="selectedAddress && supportedDevice && approvedTargetScope()"
       :key="historyGeneration" :site-id="siteId" :launch-id="launchId"
       :device-id="deviceId" :address-id="identity(selectedAddress.address_id)" />
