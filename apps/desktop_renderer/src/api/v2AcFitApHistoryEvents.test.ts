@@ -42,11 +42,14 @@ describe('AC FIT-AP history event API', () => {
     }
     const options = { fromNs: basePage.from_ns, beforeNs: basePage.before_ns }
     const oldPage = { ...basePage, events: [event] }
-    const exactPage = { ...basePage, events: [{ ...event, previous_session_id: 40, session_id: '9007199254740999' }] }
+    const exactEvent = { ...event, previous_session_id: 40, session_id: '9007199254740999' }
+    const exactPage = { ...basePage, events: [{ ...exactEvent, role: 'BACKUP', address: '192.0.2.23' }] }
     mocks.apiRequest.mockResolvedValueOnce(oldPage).mockResolvedValueOnce(exactPage)
       .mockResolvedValueOnce({ ...basePage, events: [{ ...event, session_id: 41 }] })
+      .mockResolvedValueOnce({ ...basePage, events: [{ ...exactEvent, role: 'BACKUP' }] })
     await expect(getAcFitApHistoryEventPage(target, options)).resolves.toEqual(oldPage)
     await expect(getAcFitApHistoryEventPage(target, options)).resolves.toEqual(exactPage)
+    await expect(getAcFitApHistoryEventPage(target, options)).rejects.toThrow('历史事件证据无效')
     await expect(getAcFitApHistoryEventPage(target, options)).rejects.toThrow('历史事件证据无效')
   })
 })

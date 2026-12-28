@@ -51,12 +51,14 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
         )
         transition_collection_task(view, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
         transition_collection_task(view, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
-        records = f"AP name IP address State Time\nAP-01 192.0.2.41 Run 12-28 15:00:0{index}\n"
+        inventory_state = "Idle" if index == 1 else "R/M"
+        record_state = "Offline" if index == 1 else "Run"
+        records = f"AP name IP address State Time\nAP-01 192.0.2.41 {record_state} 12-28 15:00:0{index}\n"
         if duplicate:
             records += "AP-01 192.0.2.99 Offline 12-28 15:00:00\n"
         outputs = {
             "display wlan ap all": "AP name APID State Model Serial ID Group name Online time\n"
-                                  "AP-01 7 R/M WA6624X SN-01 default 1:00:00\n",
+                                  f"AP-01 7 {inventory_state} WA6624X SN-01 default 1:00:00\n",
             "display wlan ap all address": f"AP name IP address MAC address\nAP-01 192.0.2.41 {mac}\n",
             "display wlan ap all radio": "AP name RID State Channel BW Usage TxPower Clients\n"
                                         "AP-01 1 Up 149 40 27 17 0\n",
@@ -140,6 +142,26 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
         reused_address = read(primary | {"address": "192.0.2.29"})["observations"]
         assert all(row["record"] is None and row["reason"] == "AC_ENDPOINT_UNPROVEN"
                    and row["raw_receipt_sha256"] is None for row in reused_address)
+
+        new_address = "192.0.2.29"
+        with closing(site._open("static", writable=True)) as db, db:
+            db.execute("UPDATE management_addresses SET role='BACKUP',address=? WHERE address_id=?",
+                       (new_address, address_ids["PRIMARY"]))
+        event_window = {"from_ns": "2000", "before_ns": "2001"}
+        event_scope = {key: primary[key] for key in ("site_id", "requested_launch_id", "ac_id", "address_id")}
+        event_page = client.get(path.replace("connection-history", "history-events"),
+                                params=event_scope | event_window, headers=headers)
+        assert event_page.status_code == 200, event_page.text
+        event, = event_page.json()["events"]
+        assert event["event_kind"] == "AP_ONLINE"
+        assert (event["role"], event["address"]) == ("PRIMARY", addresses["PRIMARY"])
+        original = read(primary | event_window | {"role": event["role"], "address": event["address"]})["observations"][0]
+        assert (str(event["task_id"]), str(event["session_id"]), event["raw_receipt_sha256"]) == (
+            original["task_id"], original["session_id"], original["raw_receipt_sha256"],
+        )
+        assert original["record"]["device_time"] == "12-28 15:00:02"
+        current = read(primary | event_window | {"role": "BACKUP", "address": new_address})["observations"][0]
+        assert (current["record"], current["reason"]) == (None, "AC_ENDPOINT_UNPROVEN")
 
         other_endpoint = site.register_management_address(other_ac, "PRIMARY", addresses["PRIMARY"])
         replace_fit_ap_controller(site, approval.request.fit_ap_id, "same name AP", None, other_ac,

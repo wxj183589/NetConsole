@@ -255,11 +255,13 @@ def verify_ac_resource_readback(site, item, payload: bytes):
         raise ValueError("AC resource exact indexed Fact count differs")
 
 
-def verify_ac_resource_history_snapshot(site, snapshot: dict) -> tuple[CollectionHistoryItem, bytes]:
-    """Reconcile one History event snapshot with its committed Raw and Fact."""
-    from netconsole.repositories.v2_persistent_collection_tasks import read_exact_persisted_task_raw
+def verify_ac_resource_history_snapshot(
+    site, snapshot: dict,
+) -> tuple[CollectionHistoryItem, bytes, IntegerAcResourceCapture | None]:
+    """Reconcile the snapshot and recover its original native capture endpoint."""
+    from netconsole.repositories.v2_persistent_collection_tasks import read_exact_persisted_task_raw_evidence
 
-    item, payload = read_exact_persisted_task_raw(
+    item, payload, receipt = read_exact_persisted_task_raw_evidence(
         site, snapshot["task_id"], snapshot["session_id"], snapshot["raw_receipt_sha256"],
     )
     indexed_identity = (
@@ -277,7 +279,16 @@ def verify_ac_resource_history_snapshot(site, snapshot: dict) -> tuple[Collectio
     if (indexed_identity != snapshot_identity or sha256(payload).hexdigest() != snapshot["evidence"]):
         raise ValueError("AC resource History snapshot differs from its exact Raw binding")
     verify_ac_resource_readback(site, item, payload)
-    return item, payload
+    if item.raw_locator != f"ac_fit_ap_resources/session-{item.session_id}/1.raw":
+        return item, payload, None
+    address = json.loads(receipt)["capture"].get("approved_address")
+    if type(address) is not str or not address or len(address) > 253 or "%" in address:
+        return item, payload, None
+    capture = IntegerAcResourceCapture(item.site_id, item.source_id, item.generation_id,
+                                       item.device_id, item.address_id, item.role, address)
+    if receipt != _receipt(capture, item.session_id, payload, item.observed_at_ns):
+        return item, payload, None
+    return item, payload, capture
 
 
 def read_ac_connection_observation(site, snapshot: dict, *, mac: str, role: str, address: str) -> dict:
@@ -294,16 +305,11 @@ def read_ac_connection_observation(site, snapshot: dict, *, mac: str, role: str,
         return {**result, "record": None, "reason": reason, "raw_receipt_sha256": None, "fact_count": None}
 
     try:
-        item, payload = verify_ac_resource_history_snapshot(site, snapshot)
+        item, payload, capture = verify_ac_resource_history_snapshot(site, snapshot)
     except (OSError, LookupError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
         return unavailable("RAW_EVIDENCE_UNAVAILABLE")
 
-    # The address text can change while its Static address ID stays in place.
-    # Verify the requested endpoint against the original native receipt digest.
-    capture = IntegerAcResourceCapture(item.site_id, item.source_id, item.generation_id,
-                                       item.device_id, item.address_id, role, address)
-    expected = _receipt(capture, item.session_id, payload, item.observed_at_ns)
-    if item.role != role or sha256(expected).hexdigest() != item.raw_receipt_sha256:
+    if capture is None or (capture.role, capture.approved_address) != (role, address):
         return unavailable("AC_ENDPOINT_UNPROVEN")
 
     outputs = json.loads(payload)
