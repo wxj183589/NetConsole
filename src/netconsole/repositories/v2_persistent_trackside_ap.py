@@ -799,20 +799,47 @@ def is_current_optical_abnormal_row(row: dict[str, object | None]) -> bool:
     """Classify only positive current AP/switch optical evidence for one exact binding."""
     if not is_ap_optical_applicable(row.get("model")):
         return False
-    if row.get("association_state") != "reported_ip_match" or not (row.get("ap_mac") or row.get("ap_name")):
+    if row.get("association_state") != "reported_ip_match" or not _has_ap_business_identity(row):
         return False
     if str(row.get("link_status") or "").strip().casefold() in {"down", "link_down", "链路断开", "断开"}:
         return False
-    if str(row.get("switch_optical_collection_status") or "").strip().casefold() in _COLLECTION_FAILURES:
+    if any(_is_collection_failure(row.get(field)) for field in (
+        "switch_optical_collection_status", "switch_collection_status",
+        "switch_optical_status", "switch_device_optical_status", "switch_port_status",
+    )):
         return False
     switch_status = str(row.get("switch_optical_status") or "").strip().casefold()
-    module_status = str(row.get("ap_optical_module_status") or "").strip().casefold()
-    switch_module_status = str(row.get("switch_port_status") or "").strip().casefold()
-    if "no_module" in {module_status, switch_module_status} or "无光模块" in {module_status, switch_module_status}:
+    if _explicit_no_module(row):
         return False
-    if switch_status in {"no_light", "无光"} and not (row.get("ap_mac") or row.get("ap_name")):
+    if switch_status in {"no_light", "无光"} and not _has_ap_business_identity(row):
         return False
     return row.get("ap_business_optical_status") == "abnormal" or switch_status == "abnormal"
+
+
+def _has_ap_business_identity(row: dict[str, object | None]) -> bool:
+    missing = {"", "-", "—", "n/a", "na", "none", "null"}
+    return any(
+        str(row.get(field) or "").strip().casefold() not in missing
+        for field in ("ap_mac", "ap_name")
+    )
+
+
+def _is_collection_failure(value: object | None) -> bool:
+    return str(value or "").strip().casefold() in _COLLECTION_FAILURES
+
+
+def _explicit_no_module(row: dict[str, object | None]) -> bool:
+    status_text = " ".join(
+        str(row.get(field) or "")
+        for field in (
+            "ap_optical_module_status", "ap_device_optical_status", "ap_optical_status",
+            "switch_port_status", "switch_optical_status", "switch_device_optical_status",
+        )
+    ).strip().casefold()
+    return any(token in status_text for token in (
+        "no_module", "no module", "no transceiver", "no-transceiver",
+        "无光模块", "未插光模块", "光模块不存在",
+    ))
 
 
 def _read_options(site,*,after_id,limit,ap_name,station,station_id,organization_id,include_descendants,selected_ids):
