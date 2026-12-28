@@ -7,6 +7,7 @@ import V2SyslogRadioEventCell from '../../views/devices/V2SyslogRadioEventCell.v
 import HistoryV2TimeNavigator from '../charts/HistoryV2TimeNavigator.vue'
 import { observationPageMarkers } from './nativeHistoryPageNavigation'
 import { integerQuickPingIdText } from '../../api/v2IntegerCatalog'
+import { decodeV2HistoryRawText } from '../../api/v2HistoryRawText'
 import {
   getNativeMrHistory, getNativeMeshExactRaw, meshExactRawDownloadRequest, meshObservationDownloadRequest,
   type ExactMeshResultTarget, type MrCommand, type MrHistoryCursor,
@@ -111,9 +112,10 @@ async function readMrRaw() {
   try {
     const bytes = await getNativeMeshExactRaw(selected.target, selected.digest, pending.signal)
     if (!current()) return
-    const preview = bytes.slice(0, 64 * 1024)
-    mrRawPreview.value = new TextDecoder().decode(preview)
-      + (preview.length < bytes.length ? '\n【仅显示前 64 KiB，完整原始响应已核证】' : '')
+    const preview = bytes.subarray(0, 64 * 1024)
+    const truncated = preview.length < bytes.length
+    mrRawPreview.value = decodeV2HistoryRawText(preview, truncated)
+      + (truncated ? '\n【仅显示前 64 KiB，完整原始响应已核证】' : '')
   } catch {
     if (current()) mrRawReadFailed.value = true
   } finally {
