@@ -176,14 +176,15 @@ def _inventory_device(row: tuple[object, ...]) -> DeviceInventoryEntry:
 def _engineering_inventory_device(row: tuple[object, ...]) -> EngineeringInventoryEntry:
     device = _inventory_device(row)
     from netconsole.repositories.v2_persistent_device_engineering import validate_device_engineering_fields
+    work_scope_reason = row[11] or None
     values = {"project_phase": row[7], "debugging_status": row[8], "work_scope_status": row[9],
-              "work_scope_reason": row[11]}
+              "work_scope_reason": work_scope_reason}
     if len(validate_device_engineering_fields(values)) != len(values):
         raise ValueError("invalid persisted device engineering attributes")
     return EngineeringInventoryEntry(
         device.device_id, device.name, device.kind, device.org_id, device.retired,
         device.primary_address, device.backup_address, str(row[7]), str(row[8]), str(row[9]),
-        row[11], None if row[10] is None else require_id(row[10]),
+        work_scope_reason, None if row[10] is None else require_id(row[10]),
     )
 
 
