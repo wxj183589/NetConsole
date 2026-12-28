@@ -6,10 +6,11 @@ from sqlite3 import DatabaseError
 
 from netconsole.application.rail_transit.v2_persistent_ac_resources import (
     ApprovedAcResourceSlot, _current_ac_history_item, _read_current_address,
-    read_current_ac_unauthenticated, verify_native_ac_current,
+    read_current_ac_unauthenticated, verify_ac_resource_readback, verify_native_ac_current,
 )
 from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import IntegerAcResourceCapture
 from netconsole.backend.v2_product_ac_resources_approval import ProductAcResourceOwner
+from netconsole.backend.v2_product_finite_collection_readback import read_exact_finite_collection
 from netconsole.backend.v2_product_fit_ap_credentials import PendingAcResourceCredential
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
 from netconsole.backend.v2_persistent_collection_admission import catalog_collection_job_id
@@ -76,8 +77,9 @@ class ParentChildUnresolved:
 class RuntimeAcResourceOwner(RuntimeFiniteSshDrainOwner, ProductAcResourceOwner):
     """Actual source provenance and durable admission replace per-operation grant files."""
 
-    def __init__(self, runtime, binding, *, budget, sample):
+    def __init__(self, runtime, binding, *, budget, sample, ordinary_preparation):
         self._runtime_admission, self._runtime_binding = runtime, binding
+        self.ordinary_preparation = ordinary_preparation
         self._cancelled_unstarted = False
         self._initialize_runtime_drain()
         super().__init__(runtime._selection, runtime._receipt, runtime.launch_id,
@@ -161,6 +163,54 @@ class RuntimeAcResourceOwner(RuntimeFiniteSshDrainOwner, ProductAcResourceOwner)
         finally:
             self._lock.release()
 
+    def recover_dispatch(self) -> bool:
+        """Recover an exact ordinary dispatch after its native guard has drained."""
+        if self._parked_guard is not None and not self.recover_drain():
+            return False
+        if not self._runtime_capture_lock.acquire(blocking=False):
+            return False
+        try:
+            # Hold the same outer lock as run() through cancellation/readback.
+            # This also covers a late collect that already passed route lookup.
+            if self._parked_guard is not None:
+                return False
+            if not self._used and not self.cancel_unstarted_after_rejection():
+                return False
+            if self._close_unconfirmed:
+                return False
+            admission = self._drain_admission()
+            with self._runtime_admission.hold_site() as (site, root, held):
+                with site.transaction_guard():
+                    task = read_closed_collection_task(site, admission.task_id)
+                    history = read_collection_history_task(site, admission.task_id)
+                if task is None or history is None or (
+                    task.task_id, task.session_id, task.operation, history.site_id, history.source_id,
+                    history.generation_id, history.device_id, history.address_id, history.role,
+                ) != (
+                    admission.task_id, admission.session_id, admission.operation, admission.site_id, admission.source_id,
+                    admission.generation_id, admission.device_id, admission.address_id, admission.role,
+                ):
+                    return False
+                if task.state not in {"COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"}:
+                    return False
+                if task.raw_receipt_sha256 is None:
+                    return self._readback is None and task.fact_count is None and all(value is None for value in (
+                        history.raw_locator, history.raw_file_id, history.receipt_file_id,
+                    ))
+                proof = self._readback
+                if proof is None or proof.admission != admission:
+                    return False
+                verified = read_exact_finite_collection(
+                    root, site, held, proof=proof, forbidden_ids=self._drain_forbidden_ids(),
+                )
+                if (verified.task, verified.item) != (task, history):
+                    return False
+                if task.outcome == "OBSERVED":
+                    verify_ac_resource_readback(site, history, verified.payload)
+                return True
+        finally:
+            self._runtime_capture_lock.release()
+
 
 def qualify_runtime_ac_resource(site):
     for domain,table,ddl in (
@@ -214,7 +264,7 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
                     raise RuntimeError("AC resource owner retention full")
                 del self._prepared[stale_id]
             self._seen_requests.add(request_id)
-            owner = self._make_owner(device_id, address_id)
+            owner = self._make_owner(device_id, address_id, batch_preparation=True)
             capture = owner._runtime_binding.slot.capture
             if (capture.role, capture.approved_address) != (expected_role, expected_address):
                 owner.request_shutdown()
@@ -317,6 +367,15 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
             return False
         return self.recover_parked_owner(owner, scheduler, device_id)
 
+    def recover_exact(self, device_id, address_id, dispatch_id):
+        owner = self.exact_dispatch_owner(device_id, address_id, dispatch_id)
+        if not owner.ordinary_preparation:
+            return False
+        try:
+            return owner.recover_dispatch()
+        except (OSError, LookupError, RuntimeError, ValueError, DatabaseError):
+            return False
+
     def request_shutdown(self):
         if self.batch is not None:
             self.batch.stop()
@@ -339,7 +398,7 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
             self.batch.recover()
         return (self.batch is None or not self.batch.busy) and super().shutdown_drained
 
-    def _make_owner(self, device_id, address_id, *, radio=None, parent_child=None):
+    def _make_owner(self, device_id, address_id, *, radio=None, parent_child=None, batch_preparation=False):
         from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
         if radio is not None:
             raise PermissionError("AC resource owner does not accept a radio target")
@@ -382,7 +441,10 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
                 finish_collection_task(site,admitted,outcome="FAILED",error_code=type(exc).__name__)
                 raise
         try:
-            return RuntimeAcResourceOwner(runtime,binding,budget=self._budget,sample=self._sample)
+            return RuntimeAcResourceOwner(
+                runtime, binding, budget=self._budget, sample=self._sample,
+                ordinary_preparation=parent_child is None and not batch_preparation,
+            )
         except BaseException as exc:
             with runtime.hold_site() as (site,_,__):
                 finish_collection_task(site,admitted,outcome="FAILED",error_code=type(exc).__name__)
@@ -635,9 +697,6 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
                 from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
                 _, payload, receipt = read_collection_raw_evidence(site, task_id)
                 if row.outcome == "OBSERVED":
-                    from netconsole.application.rail_transit.v2_persistent_ac_resources import (
-                        verify_ac_resource_readback,
-                    )
                     verify_ac_resource_readback(site, row, payload)
                 refs = (
                     {"kind": "raw_payload", "id": str(row.raw_file_id), "sha256": sha256(payload).hexdigest()},

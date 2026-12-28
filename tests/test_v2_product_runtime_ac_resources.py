@@ -294,6 +294,24 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
             assert result.json()["status"]=="observed" and result.json()["count"]==1
             proof=owner.read_collection_evidence(int(result.json()["task_id"]))
             assert json.loads(proof.payload)==_OUTPUTS and proof.task.state=="COMPLETED"
+            recovered_scope = {"site_id": params["site_id"], "launch_id": f.launch,
+                               "ac_id": str(ac), "address_id": str(backup)}
+
+            def recover(dispatch, expected):
+                response = client.post(path + "/collect/recover", params=params,
+                                       headers=headers | {"x-netconsole-ac-resource-request": dispatch})
+                assert response.status_code == 200, response.text
+                assert response.headers["cache-control"] == "no-store"
+                assert response.json() == recovered_scope | {"status": expected}
+
+            recover("b" * 32, "drained")
+            exact_headers = headers | {"x-netconsole-ac-resource-request": "b" * 32}
+            assert client.post(path + "/collect/recover", params=params | {"address_id": str(f.other_address)},
+                               headers=exact_headers).status_code == 403
+            assert client.post(path + "/collect/recover", params=params | {"requested_launch_id": "e" * 32},
+                               headers=exact_headers).status_code == 409
+            assert client.post(path + "/collect/recover", params=params,
+                               headers=headers | {"x-netconsole-ac-resource-request": "9" * 32}).status_code == 403
             task_id=str(result.json()["task_id"])
             child_evidence = owner.read_parent_child(int(task_id), proof.task.session_id)
             assert (child_evidence.task_id, child_evidence.session_id, child_evidence.operation,
@@ -311,6 +329,7 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
                 original_fact=db.execute("SELECT resources_json FROM fit_ap_resource_facts WHERE task_id=?",
                     (int(task_id),)).fetchone()[0]
                 db.execute("UPDATE fit_ap_resource_facts SET resources_json='[]' WHERE task_id=?",(int(task_id),))
+            recover("b" * 32, "unconfirmed")
             owner._prepared.clear()
             try:
                 with pytest.raises(ValueError,match="committed Fact differs from exact Raw projection"):
@@ -438,10 +457,12 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
             raw_path=site.directory/"raw"/proof.item.raw_locator
             raw_path.write_bytes(b"modified synthetic Raw")
             try:
+                recover("b" * 32, "unconfirmed")
                 assert client.get(path,params=params,headers=headers).status_code==503
                 assert client.get(unauth_path,params=unauth_params,headers=headers).status_code in (409,503)
             finally:
                 raw_path.write_bytes(proof.payload)
+            recover("b" * 32, "drained")
             # Canonical, parseable but incorrect Current is not a completed
             # observation even if its Raw digest/count remain unchanged.
             with closing(site._open("dynamic",writable=True)) as db,db:
@@ -576,6 +597,7 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
             assert retained.task.state==retained.item.outcome=="RAW_ONLY"
             assert retained.item.fact_count is None
             assert retained.item.raw_receipt_sha256==failed.json()["raw_receipt_sha256"]
+            recover("0123456789abcdef" * 2, "drained")
             reopened=_ReadOnlySite(site.directory,site.site_id,Event())
             recovered=read_fit_ap_resource_current(reopened,ac_id=ac,address_id=backup)
             assert recovered==previous
@@ -685,10 +707,75 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
                 db.execute("UPDATE fit_ap_resource_facts SET resources_json='[]' WHERE task_id=?",(result.json()["task_id"],))
             with pytest.raises(ValueError,match="committed Fact differs"):
                 owner.read_collection_evidence(int(result.json()["task_id"]))
+            pending_request = "4" * 32
+            pending_scope = prepare(pending_request)["scope"]
+            assert private({"command": "provide-ac-fit-ap-resources-credential", "request_id": pending_request,
+                            "scope": pending_scope, "port": 22, "username": "fixture",
+                            "password": "synthetic"})["status"] == "accepted"
+            pending = owner.exact_dispatch_owner(ac, backup, pending_request)
+            assert pending.pending.authorized(pending_request)
+            prior_calls = calls.copy()
+            recover(pending_request, "drained")
+            assert not pending.pending.authorized(pending_request)
+            assert client.post(path + "/collect", params=params, headers=headers | {
+                "x-netconsole-ac-resource-request": pending_request,
+            }).status_code == 403
+            with f.runtime.hold_site() as (native, _, __):
+                cancelled = collection_tasks.read_closed_collection_task(native, pending.last_task_id)
+            assert (cancelled.state, cancelled.outcome) == ("CANCELLED", "CANCELLED")
+            with closing(site._open("history", writable=True)) as db, db:
+                db.execute("UPDATE collection_history_index SET role='PRIMARY' WHERE task_id=?", (cancelled.task_id,))
+            try:
+                recover(pending_request, "unconfirmed")
+            finally:
+                with closing(site._open("history", writable=True)) as db, db:
+                    db.execute("UPDATE collection_history_index SET role='BACKUP' WHERE task_id=?", (cancelled.task_id,))
+            recover(pending_request, "drained")
+            assert calls == prior_calls
+
+            from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
+
+            close_confirmed = Event()
+
+            @contextmanager
+            def delayed_close(*args, **kwargs):
+                with session(*args, **kwargs) as transport:
+                    yield transport
+                raise HostFitApSshCloseUnconfirmed("synthetic close pending", close_confirmed.is_set)
+
+            timeout_connection_record = False
+            closing_request = "5b" * 16
+            closing_scope = prepare(closing_request)["scope"]
+            assert private({"command": "provide-ac-fit-ap-resources-credential", "request_id": closing_request,
+                            "scope": closing_scope, "port": 22, "username": "fixture",
+                            "password": "synthetic"})["status"] == "accepted"
+            with monkeypatch.context() as patch:
+                patch.setattr(fixed, "open_native_ac_resource_ssh_session", delayed_close)
+                assert client.post(path + "/collect", params=params, headers=headers | {
+                    "x-netconsole-ac-resource-request": closing_request,
+                }).status_code == 503
+            assert owner.batch.scheduler.budget_snapshot()["parked_native_slots"] == 1
+            closed = owner.exact_dispatch_owner(ac, backup, closing_request)
+            with f.runtime.hold_site() as (native, _, __):
+                unconfirmed = collection_tasks.read_closed_collection_task(native, closed.last_task_id)
+            assert (unconfirmed.state, unconfirmed.outcome) == ("DRAIN_UNCONFIRMED", "DRAIN_UNCONFIRMED")
+            assert unconfirmed.raw_receipt_sha256 is not None
+            recover(closing_request, "unconfirmed")
+            assert owner.batch.scheduler.budget_snapshot()["parked_native_slots"] == 1
+            close_confirmed.set()
+            recover(closing_request, "drained")
+            recover(closing_request, "drained")
+            assert owner.batch.scheduler.budget_snapshot()["parked_native_slots"] == 0
+            with f.runtime.hold_site() as (native, _, __):
+                failed = collection_tasks.read_closed_collection_task(native, closed.last_task_id)
+            assert (failed.state, failed.outcome) == ("FAILED", "FAILED")
+            assert failed.raw_receipt_sha256 == unconfirmed.raw_receipt_sha256 and failed.fact_count is None
+
             assert prepare("d"*32)["status"]=="prepared"
             assert private({"command":"cancel-runtime-collection","operation":"ac-fit-ap-resources","request_id":"d"*32,
                 "site_id":str(site.site_id),"launch_id":f.launch})["status"]=="cancelled"
             assert owner.task_snapshot()["tasks"][0]["state"]=="CANCELLED"
+            recover("d" * 32, "drained")
             stop=client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers)
             assert stop.status_code==200 and stop.json()["owners"]["ac_fit_ap_resources"]["drain"]=="DRAINED"
     assert owner.shutdown_drained
@@ -1113,6 +1200,11 @@ def test_ac_owner_terminalizes_task_when_running_transition_fails(ordinary, enro
     assert task is not None and (task.state, task.outcome) == ("FAILED", "FAILED")
     assert history is not None and (history.task_id, history.outcome) == (task.task_id, "FAILED")
     assert owner.unattended_state == "ATTEMPTED"
+    assert owner.recover_dispatch()
+    with closing(ordinary.site._open("history", writable=True)) as db, db:
+        db.execute("DELETE FROM collection_history_index WHERE task_id=?", (task.task_id,))
+    with pytest.raises(ValueError, match="no committed History row"):
+        owner.recover_dispatch()
 
 
 def _prepare_recovery_test_owner(ordinary_fixture, enrolled_fixture, monkeypatch):

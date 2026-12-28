@@ -134,5 +134,5 @@ def install_persistent_ac_resource_route(
             raise HTTPException(403,"original AC resource recovery scope differs",headers=_NO_STORE) from None
         except (OSError,sqlite3.DatabaseError,TypeError,ValueError,RuntimeError):
             confirmed=False
-        return {"site_id":encode_id(site.site_id),"launch_id":launch_id,"ac_id":encode_id(ac),
-                "address_id":encode_id(address),"status":"drained" if confirmed else "unconfirmed"}
+        return {"site_id": site_id, "launch_id": launch_id, "ac_id": ac_id,
+                "address_id": address_id, "status": "drained" if confirmed else "unconfirmed"}
