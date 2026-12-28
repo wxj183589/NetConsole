@@ -47,6 +47,18 @@ class ResidentPlanIntent:
     launch_id: str
     record_sha256: str
 
+    def can_recover_in(self, launch_id: str) -> bool:
+        return self.launch_id != launch_id and _recoverable_prior(self.action, self.plan)
+
+
+def _recoverable_prior(action: str, plan: dict) -> bool:
+    # A Heartbeat-only claim cannot submit scheduler work before ACTIVE is durable.
+    # Mixed plans can acquire other native owners before that transition.
+    return action == "ACTIVE" or (
+        action == "RECOVERY_CLAIM" and bool(plan["heartbeat"])
+        and not (plan["quick_ping"] or plan["mr_mesh_link"] or plan["syslog_enabled"])
+    )
+
 
 def _canonical(value: dict) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -134,12 +146,13 @@ def _verify_transitions(records: list[dict]) -> None:
             if previous is not None and previous["action"] != "REVOKED":
                 raise PermissionError("resident plan start overlaps an unresolved lifecycle event")
         elif action == "ACTIVE":
-            if previous is None or previous["action"] not in {"START_PENDING", "RECOVERY_CLAIM"} or not _same_intent(previous, record):
+            if (previous is None or previous["action"] not in {"START_PENDING", "RECOVERY_CLAIM"}
+                    or previous["launch_id"] != record["launch_id"] or not _same_intent(previous, record)):
                 raise PermissionError("resident plan activation lacks an exact pending admission")
         elif action == "RECOVERY_CLAIM":
-            if (previous is None or previous["action"] != "ACTIVE" or not _same_intent(previous, record)
-                    or previous["launch_id"] == record["launch_id"]):
-                raise PermissionError("resident plan recovery claim lacks a prior active owner")
+            if (previous is None or not _recoverable_prior(previous["action"], previous["plan"])
+                    or not _same_intent(previous, record) or previous["launch_id"] == record["launch_id"]):
+                raise PermissionError("resident plan recovery claim lacks a recoverable prior owner")
         elif action == "STOP_REQUESTED":
             if previous is None or previous["action"] not in {"ACTIVE", "RECOVERY_CLAIM", "START_PENDING"} or not _same_intent(previous, record):
                 raise PermissionError("resident plan stop request lacks an exact selected intent")
@@ -169,6 +182,8 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
                                generation_id: int, prior: ResidentPlanIntent | None = None) -> ResidentPlanIntent:
     if action not in _ACTIONS:
         raise ValueError("unsupported resident plan event")
+    if action == "RECOVERY_CLAIM" and prior is None:
+        raise ValueError("resident plan recovery claim requires the exact prior event")
     plan = validate_unattended_plan(plan)
     if (plan["site_id"] != runtime.enrollment.site_id or plan["period_seconds"] is None
             or (plan["syslog_enabled"] and (type(syslog_revision) is not str or _HEX64.fullmatch(syslog_revision) is None))
