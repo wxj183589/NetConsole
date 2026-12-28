@@ -5,7 +5,7 @@ import sqlite3
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 
-from netconsole.application.rail_transit.v2_persistent_ac_resources import verify_native_ac_current
+from netconsole.application.rail_transit.v2_persistent_ac_resources import _current_ac_history_item, verify_native_ac_current
 from netconsole.application.rail_transit.v2_trackside_ap_export import build_trackside_ap_workbook
 from netconsole.backend.v2_product_local_source import hold_profile
 from netconsole.backend.v2_product_runtime_optical import _verify_native_optical_page
@@ -105,7 +105,7 @@ def _hold_native_trackside_lldp_verifier(runtime, site, root):
 
 @contextmanager
 def _hold_native_trackside_status_verifier(runtime, site, root, raw_handles):
-    """Recheck local Raw/Tasks/History using the existing native AC verifier."""
+    """Verify AC status provenance and recheck local Raw using the native AC reader."""
     with ExitStack() as held:
         try:
             _, _, local, file_id = held.enter_context(hold_profile(runtime))
@@ -121,15 +121,17 @@ def _hold_native_trackside_status_verifier(runtime, site, root, raw_handles):
             return
 
         def verify(current):
-            if current["source_id"] != local.source_id:
-                return True  # Keep the existing peer/imported reader contract.
+            local_source = current["source_id"] == local.source_id
+            if local_source and current["generation_id"] != local.generation_id:
+                return False
             try:
-                if current["generation_id"] != local.generation_id:
-                    return False
                 target = preview_runtime_target(site, current["ac_id"], current["address_id"])
                 if target.kind != "ac":
                     return False
-                verify_native_ac_current(site, root, raw_handles, current, role=target.role, address=target.address)
+                if local_source:
+                    verify_native_ac_current(site, root, raw_handles, current, role=target.role, address=target.address)
+                else:
+                    _current_ac_history_item(site, current, role=target.role)
             except _STATUS_PROOF_ERRORS:
                 return False
             return True

@@ -781,6 +781,74 @@ def test_formal_summary_route_reads_native_runtime_facts_with_static_fallback(in
         assert result.json()["unknown_count"] == 1 and result.json()["status_facts"] == "unavailable"
 
 
+@pytest.mark.parametrize("history_origin", ["unindexed_peer", "unindexed_local", "exact_peer", "local", "previous_peer_generation"])
+def test_formal_summary_checks_peer_ac_current_against_original_history(inventory, monkeypatch, history_origin):
+    from netconsole.backend import v2_persistent_trackside_ap as routes
+    from netconsole.repositories.v2_persistent_collection_tasks import admit_collection_task, transition_collection_task
+    from netconsole.repositories.v2_persistent_fit_ap_resources import (
+        commit_terminal_fit_ap_resource_snapshot, publish_fit_ap_resource_snapshot,
+    )
+
+    site, scope, ap, _, _, ac, source, *_ = inventory
+    address = site.register_management_address(ac, "PRIMARY", "192.0.2.200")
+    peer = site.register_source("TEST independent peer")
+    peer_generation = site.enroll_source_generation(peer)
+    for local_id, device in enumerate((ac, ap), 1):
+        site.bind_source_device(SourceDeviceKey(peer, peer_generation, local_id), device)
+    items = [{"ap_mac": "aa:bb:cc:dd:ee:ff", "state_raw": "OFFLINE"}]
+    if history_origin in {"unindexed_peer", "unindexed_local"}:
+        current_source, current_generation = (source, 1) if history_origin == "unindexed_local" else (peer, peer_generation)
+        publish_fit_ap_resource_snapshot(scope, task_id=110, session_id=111, ac_id=ac, address_id=address,
+            source_id=current_source, generation_id=current_generation, observed_at_ns=110, evidence="d" * 64, resources=items)
+    else:
+        original_source, original_generation = (source, 1) if history_origin == "local" else (peer, peer_generation)
+        admitted = admit_collection_task(scope, operation="AC_FIT_AP_RESOURCES", session_id=None,
+            source_id=original_source, generation_id=original_generation, device_id=ac, address_id=address,
+            role="PRIMARY", admitted_at_ns=109)
+        transition_collection_task(scope, admitted, expected="ADMITTED", state="DISPATCH_CLAIMED")
+        transition_collection_task(scope, admitted, expected="DISPATCH_CLAIMED", state="RUNNING")
+        commit_terminal_fit_ap_resource_snapshot(scope, admitted, observed_at_ns=110,
+            evidence="d" * 64, resources=items, raw_receipt_sha256="e" * 64, raw_file_id="f" * 32, receipt_file_id="a" * 32)
+        if history_origin == "previous_peer_generation":
+            peer_generation = site.enroll_source_generation(peer)
+            for local_id, device in enumerate((ac, ap), 1):
+                site.bind_source_device(SourceDeviceKey(peer, peer_generation, local_id), device)
+        if history_origin in {"local", "previous_peer_generation"}:
+            with closing(site._open("dynamic", writable=True)) as db, db:
+                db.execute("UPDATE fit_ap_resource_current SET source_id=?,generation_id=? WHERE ac_id=? AND address_id=?",
+                    (peer, peer_generation, ac, address))
+
+    @contextmanager
+    def hold_profile(_runtime):
+        yield None, None, SimpleNamespace(source_id=source, generation_id=1, name="TEST collector", state="COMMITTED"), "profile-id"
+
+    @contextmanager
+    def hold_site():
+        yield scope, None, None
+
+    monkeypatch.setattr(routes, "hold_profile", hold_profile)
+    monkeypatch.setattr(routes, "read_local_source_identity", lambda *_: True)
+    monkeypatch.setattr(routes, "_verify_native_lldp_current", lambda *args, **kwargs: None)
+    runtime = SimpleNamespace(enrollment=SimpleNamespace(site_id=site.site_id, root=site.directory.parent),
+        matches=lambda *_: True, hold_site=hold_site, _local_profile_id="profile-id")
+    live = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=_TOKEN)
+    install_persistent_trackside_ap_route(app, live, _LAUNCH, runtime=runtime)
+    with TestClient(app) as client:
+        result = client.get(_PATH + "/summary", params={
+            "site_id": str(site.site_id), "requested_launch_id": _LAUNCH, "ap_name": "unplanned",
+        }, headers={DESKTOP_SESSION_HEADER: _TOKEN})
+    assert result.status_code == 200, result.text
+    summary = result.json()
+    unavailable = history_origin in {"unindexed_local", "local", "previous_peer_generation"}
+    assert summary["last_reported_online_count"] == 0
+    assert summary["last_reported_offline_count"] == (0 if unavailable else 1)
+    assert summary["unknown_count"] == (1 if unavailable else 0)
+    assert summary["status_facts"] == ("unavailable" if unavailable else "available")
+    assert summary["newest_status_observed_at_ns"] == (None if unavailable else "110")
+
+
 def test_status_reports_remain_independent_of_unavailable_optical_store(inventory):
     from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_inventory_summary
 
