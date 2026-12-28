@@ -60,6 +60,12 @@ def _recoverable_prior(action: str, plan: dict) -> bool:
     )
 
 
+def _is_resident_plan(plan: dict) -> bool:
+    return plan["period_seconds"] is not None or (
+        plan["syslog_enabled"] and not (plan["quick_ping"] or plan["heartbeat"] or plan["mr_mesh_link"])
+    )
+
+
 def _canonical(value: dict) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
@@ -101,7 +107,7 @@ def _parse_event(raw: bytes, expected_metadata: dict, *, sequence: int, previous
                 or _HEX64.fullmatch(record["syslog_revision"]) is None)):
         raise ValueError("resident plan event scope or schema differs")
     plan = validate_unattended_plan(record["plan"])
-    if (plan["site_id"] != int(expected_metadata["site_id"])
+    if (plan["site_id"] != int(expected_metadata["site_id"]) or not _is_resident_plan(plan)
             or plan_digest(plan) != record["plan_digest"]
             or plan["syslog_enabled"] != (record["syslog_revision"] is not None)
             or record["source_id"] != require_id(record["source_id"])
@@ -188,7 +194,7 @@ def append_resident_plan_event(runtime, action: str, *, plan: dict, syslog_revis
     if action == "RECOVERY_CLAIM" and prior is None:
         raise ValueError("resident plan recovery claim requires the exact prior event")
     plan = validate_unattended_plan(plan)
-    if (plan["site_id"] != runtime.enrollment.site_id or plan["period_seconds"] is None
+    if (plan["site_id"] != runtime.enrollment.site_id or not _is_resident_plan(plan)
             or (plan["syslog_enabled"] and (type(syslog_revision) is not str or _HEX64.fullmatch(syslog_revision) is None))
             or (not plan["syslog_enabled"] and syslog_revision is not None)):
         raise ValueError("resident plan must be an exact continued local-site selection")
