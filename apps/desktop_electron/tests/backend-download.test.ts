@@ -127,6 +127,61 @@ describe('backend download manager', () => {
     expect(await readdir(directory)).toEqual([request.suggestedName])
     await manager.shutdown()
   })
+
+  it('saves exact enrolled Syslog fact Raw bytes through the fixed Save As contract', async () => {
+    const scope = { siteId: '19', launchId: 'a'.repeat(32) }
+    const payload = Buffer.from([0, 0x80, 0xff, 0x0d])
+    const payloadSha = createHash('sha256').update(payload).digest('hex')
+    const request = {
+      apiPath: '/api/v2/integer/history-index/syslog-facts',
+      suggestedName: 'NetConsole-V2-Syslog-8-9-10-11.raw',
+      expectedSizeBytes: payload.length, expectedSha256: payloadSha,
+      query: { site_id: scope.siteId, requested_launch_id: scope.launchId, device_id: '17', address_id: '13',
+        received_from_ns: '1', received_before_ns: '100', limit: '1', after_received_ns: '2',
+        after_session_id: '9', after_raw_stream_id: '10', after_sequence: '2', transport: 'TCP', keyword: 'literal',
+        raw_run_id: '8', raw_segment_id: '2', raw_session_id: '9', raw_stream_id: '10', raw_sequence: '11',
+        raw_received_ns: '50', raw_origin: 'MACHINE_RETURN', raw_sha256: payloadSha, segment_receipt_sha256: 'c'.repeat(64) },
+    }
+    for (const change of [
+      { device_id: '18.0' }, { site_id: '20' }, { raw_session_id: '9223372036854775808' }, { raw_sequence: '011' },
+      { raw_origin: 'LEGACY_WMESH_CONVERSION' }, { raw_sha256: 'd'.repeat(64) }, { segment_receipt_sha256: 'invalid' },
+      { after_sequence: '0' }, { extra: 'yes' },
+    ]) {
+      expect(() => validatePersistentArtifactRequest({ ...request, query: { ...request.query, ...change } }, scope)).toThrow()
+    }
+    expect(() => validatePersistentArtifactRequest({ ...request, expectedSizeBytes: 65536 }, scope)).toThrow()
+    expect(() => validatePersistentArtifactRequest({ ...request, expectedSha256: 'd'.repeat(64) }, scope)).toThrow()
+    expect(() => validatePersistentArtifactRequest({ ...request, destinationPath: 'C:/unsafe.raw' }, scope)).toThrow()
+
+    const directory = await tempDirectory()
+    let wrongReceipt = false
+    let target = resolve(directory, request.suggestedName)
+    let observedQuery = ''
+    const server = await loopbackServer((incoming, response) => {
+      observedQuery = incoming.url ?? ''
+      response.writeHead(200, { 'Cache-Control': 'no-store', 'Content-Length': payload.length,
+        'Content-Type': 'application/octet-stream',
+        'x-netconsole-raw-payload-sha256': payloadSha,
+        'x-netconsole-raw-receipt-sha256': wrongReceipt ? 'd'.repeat(64) : request.query.segment_receipt_sha256 })
+      response.end(payload)
+    })
+    const showSaveDialog = vi.fn(async () => ({ canceled: false, filePath: target }))
+    const manager = new BackendDownloadManager({
+      backend: { getRuntimeInfo: () => ({ baseUrl: server.origin, apiToken: 'f'.repeat(48) }) },
+      dialog: { showSaveDialog }, window: {}, pathRegistry: new GrantedPathRegistry(),
+    })
+    expect((await manager.download(validatePersistentArtifactRequest(request, scope))).status).toBe('saved')
+    expect(Object.fromEntries(new URL(observedQuery, server.origin).searchParams)).toEqual(request.query)
+    expect(showSaveDialog).toHaveBeenCalledOnce()
+    expect(await readFile(target)).toEqual(payload)
+    target = resolve(directory, 'bad-size.raw')
+    expect((await manager.download(validatePersistentArtifactRequest({ ...request, expectedSizeBytes: 5 }, scope))).status).toBe('failed')
+    wrongReceipt = true
+    target = resolve(directory, 'bad-receipt.raw')
+    expect((await manager.download(validatePersistentArtifactRequest(request, scope))).status).toBe('failed')
+    expect(await readdir(directory)).toEqual([request.suggestedName])
+    await manager.shutdown()
+  })
   it('saves only explicitly selected current wireless observation without overwrite, validates scope, MIME and actual hash',async()=>{
     const scope={siteId:'8',launchId:'a'.repeat(32)}
     const request={apiPath:'/api/v2/integer/local-diagnostic/wireless-export',query:{site_id:scope.siteId,

@@ -202,7 +202,7 @@ export class BackendDownloadManager {
     )
     try {
       await assertSaveTargetUnchanged(finalPath, expectedTarget)
-      const exclusive=this.options.exclusivePublication||(route==='v2_fit_ap_inventory'||route==='v2_rail_base_data'||route==='v2_wireless_observations'||route==='v2_mesh_result_raw'||route==='v2_persisted_task_raw'||route==='v2_syslog_history_raw'||route==='v2_switch_optical_history_export')
+      const exclusive=this.options.exclusivePublication||(route==='v2_fit_ap_inventory'||route==='v2_rail_base_data'||route==='v2_wireless_observations'||route==='v2_mesh_result_raw'||route==='v2_persisted_task_raw'||route==='v2_syslog_history_raw'||route==='v2_syslog_fact_raw'||route==='v2_switch_optical_history_export')
       if(exclusive&&expectedTarget.kind!=='missing')
         throw new DownloadFailure('SAVE_TARGET_CHANGED','证据导出不覆盖已有文件，请选择新文件名。')
       const runtime = this.options.backend.getRuntimeInfo()
@@ -260,6 +260,15 @@ export class BackendDownloadManager {
               ||!nativePayloadSha||nativePayloadSha!==request.query?.raw_sha256||!/^[a-f0-9]{64}$/.test(nativePayloadSha)
               ||response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!=='application/octet-stream')
             throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','Syslog Raw 鏀舵嵁銆佹憳瑕併€侀暱搴︽垨鏍煎紡鏈‘璁ゃ€?')
+        }
+        if(route==='v2_syslog_fact_raw'){
+          nativePayloadSha=response.headers.get('x-netconsole-raw-payload-sha256')??undefined
+          if(response.headers.get('cache-control')!=='no-store'||!response.headers.has('content-length')
+              ||exactSize===undefined||exactSize>65535
+              ||!nativePayloadSha||nativePayloadSha!==request.query?.raw_sha256||!/^[a-f0-9]{64}$/.test(nativePayloadSha)
+              ||response.headers.get('x-netconsole-raw-receipt-sha256')!==request.query?.segment_receipt_sha256
+              ||response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!=='application/octet-stream')
+            throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','Syslog 单条原始报文证据、长度或格式未确认。')
         }
         if(route==='v2_device_import_template'&&(!response.headers.has('content-length')||exactSize===undefined||exactSize>65536
           ||response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase()!=='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'))
@@ -594,6 +603,7 @@ function downloadRouteCategory(apiPath: string): string {
   if (/^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)) return 'v2_collection_raw'
   if (apiPath === '/api/v2/integer/heartbeat/history') return 'v2_heartbeat_history_raw'
   if (apiPath === '/api/v2/integer/syslog/history/raw') return 'v2_syslog_history_raw'
+  if (apiPath === '/api/v2/integer/history-index/syslog-facts') return 'v2_syslog_fact_raw'
   if (v2MrAcRawDownloadPath.test(apiPath)) return 'v2_mesh_result_raw'
   if (apiPath === '/api/v2/integer/catalog/trackside-ap/export') return 'v2_trackside_ap'
   if (apiPath === '/api/v2/integer/catalog/switch-port-inventory/optical-history/export') return 'v2_switch_optical_history_export'

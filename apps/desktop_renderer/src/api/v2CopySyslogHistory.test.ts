@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { getCopySyslogHistory, getEnrolledSyslogHistory, getCopyUnassociatedSyslogHistory, getEnrolledUnassociatedSyslogHistory, type UnassociatedSyslogSelection, type SyslogReplaySelection, type CopySyslogPage } from './v2CopySyslogHistory'
+import { enrolledSyslogRawDownloadRequest, getCopySyslogHistory, getEnrolledSyslogHistory, getCopyUnassociatedSyslogHistory, getEnrolledUnassociatedSyslogHistory, type UnassociatedSyslogSelection, type SyslogReplaySelection, type CopySyslogPage } from './v2CopySyslogHistory'
 
 const selection: SyslogReplaySelection = { siteId: '9007199254740993', launchId: 'e'.repeat(32), kind: 'SYSLOG', deviceId: '9007199254740994', addressId: '17', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
 const from = String(BigInt(Date.parse(selection.from)) * 1_000_000n)
@@ -53,6 +53,28 @@ it('enrolled Syslog accepts only native Tasks/Raw/Facts reconciliation evidence'
   expect((await getEnrolledSyslogHistory(selection, {limit:1})).items).toEqual([row])
   vi.stubGlobal('fetch', vi.fn(async () => json(page)))
   await expect(getEnrolledSyslogHistory(selection, {limit:1})).rejects.toThrow('Syslog')
+})
+
+it('builds a fixed Save As request from one enrolled Syslog row and its exact Raw receipt', () => {
+  const evidenceRow = { ...row, origin: 'MACHINE_RETURN' as const,
+    raw_evidence: { size: 4, sha256: 'f'.repeat(64), segment_receipt_sha256: 'a'.repeat(64) } }
+  const request = enrolledSyslogRawDownloadRequest({ ...selection, transport: 'TCP', keyword: '真实' }, evidenceRow,
+    { after: { ...cursor, sequence: 2 }, limit: 1 })
+  expect(request).toMatchObject({
+    apiPath: '/api/v2/integer/history-index/syslog-facts',
+    query: {
+      site_id: selection.siteId, requested_launch_id: selection.launchId, device_id: selection.deviceId, address_id: selection.addressId,
+      received_from_ns: from, received_before_ns: before, transport: 'TCP', keyword: '真实', after_sequence: '2',
+      raw_run_id: '3', raw_segment_id: '5', raw_session_id: '7', raw_stream_id: cursor.raw_stream_id,
+      raw_sequence: '3', raw_received_ns: cursor.received_ns, raw_origin: 'MACHINE_RETURN',
+      raw_sha256: 'f'.repeat(64), segment_receipt_sha256: 'a'.repeat(64),
+    },
+    expectedSizeBytes: 4, expectedSha256: 'f'.repeat(64),
+  })
+  expect(request.suggestedName).toMatch(/^[A-Za-z0-9._-]+\.raw$/)
+  expect(() => enrolledSyslogRawDownloadRequest(selection, { ...evidenceRow, raw_evidence: undefined })).toThrow('Syslog')
+  expect(() => enrolledSyslogRawDownloadRequest(selection, { ...evidenceRow, origin: undefined })).toThrow('Syslog')
+  expect(() => enrolledSyslogRawDownloadRequest(selection, { ...evidenceRow, device_id: '18' })).toThrow('Syslog')
 })
 
 it.each([
