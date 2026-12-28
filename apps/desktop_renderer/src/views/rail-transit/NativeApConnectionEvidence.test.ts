@@ -48,6 +48,8 @@ it('exports the exact selected AP connection scope through the V2 Artifact save 
 it.each([
   ['APMGR_AP_ONLINE','AP_ONLINE'],
   ['APMGR_AP_OFFLINE','AP_OFFLINE'],
+  ['APMGR_LOG_ONLINE','AP_ONLINE'],
+  ['APMGR_LOG_OFFLINE','AP_OFFLINE'],
 ] as const)('accepts the APMGR %s event in the API contract',async(reported_event_type,event_kind)=>{
   const event={...row('a'.repeat(64)),reported_event_type,event_kind,ap_name:'Station-AP-01',ap_reported_state:event_kind==='AP_ONLINE'?'RUN':'IDLE'}
   const page={...header,items:[event],scanned_count:1,has_more:false,next_cursor:null}
@@ -64,6 +66,8 @@ it.each([
   {reported_event_type:'APMGR_AP_OFFLINE',event_kind:'AP_OFFLINE',evidence_state:'PARTIAL'},
   {reported_event_type:'APMGR_AP_ONLINE',event_kind:'AP_ONLINE',ap_reported_state:'IDLE'},
   {reported_event_type:'APMGR_AP_OFFLINE',event_kind:'AP_OFFLINE',ap_reported_state:'RUN'},
+  {reported_event_type:'APMGR_LOG_ONLINE',event_kind:'AP_ONLINE',ap_reported_state:'IDLE'},
+  {reported_event_type:'APMGR_LOG_OFFLINE',event_kind:'AP_ONLINE',ap_reported_state:'RUN'},
 ] as const)('rejects an invalid or inconsistent APMGR event from the API contract',async(change)=>{
   m.api.mockResolvedValue({...header,items:[{...row('a'.repeat(64)),...change}],scanned_count:1,has_more:false,next_cursor:null})
   await expect(readApConnectionEvents(target,{signal:new AbortController().signal})).rejects.toThrow('AP 连接事件证据范围或语义无效')
@@ -151,7 +155,7 @@ it('rejects an unverified inferred AP or forged event while retaining no mislead
 it('shows APMGR reports and pairs only same-source same-generation same-name reports',async()=>{
   const sha='a'.repeat(64)
   const online={...row(sha),reported_event_type:'APMGR_AP_ONLINE',event_kind:'AP_ONLINE',ap_name:'Station-AP-01',ap_reported_state:'RUN'} as const
-  const offline={...row(sha),reported_event_type:'APMGR_AP_OFFLINE',event_kind:'AP_OFFLINE',ap_name:'Station-AP-01',ap_reported_state:'IDLE',
+  const offline={...row(sha),reported_event_type:'APMGR_LOG_OFFLINE',event_kind:'AP_OFFLINE',ap_name:'Station-AP-01',ap_reported_state:'IDLE',
     sequence:35,received_ns:String(BigInt(received)+1_234_567_890n)} as const
   const wrapper=shallowMount(NativeApConnectionEvidence,{props:{target},global:{stubs}})
   try{

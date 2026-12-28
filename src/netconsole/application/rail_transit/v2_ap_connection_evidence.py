@@ -12,14 +12,12 @@ import re
 from netconsole.core.ap_identity.normalizers import normalize_mac_key
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_collection_tasks import CollectionHistoryItem
-from netconsole.services.local_network_services.v2_syslog_radio_event import SyslogRadioEvent
+from netconsole.services.local_network_services.v2_syslog_radio_event import APMGR_TRANSITIONS, SyslogRadioEvent
 
-_EVENTS={
+_WMESH_EVENTS={
     "MESH_LINKUP":"LINK_UP",
     "MESH_LINKDOWN":"LINK_DOWN",
     "MESH_ACTIVELINK_SWITCH":"ACTIVE_LINK_SWITCH",
-    "APMGR_AP_ONLINE":"AP_ONLINE",
-    "APMGR_AP_OFFLINE":"AP_OFFLINE",
 }
 _HEX64=re.compile(r"[a-f0-9]{64}")
 _MACHINE_LOCATOR=re.compile(r"machine-transfer/[a-f0-9]{16}-[1-9][0-9]{0,18}\.raw")
@@ -47,9 +45,12 @@ def project_verified_syslog_ap_connection(*,site_id:int,row:tuple,event:SyslogRa
     """
     if type(event) is not SyslogRadioEvent:
         raise ValueError("typed verified radio event required")
-    if event.event_type not in _EVENTS:
-        return None
-    if event.family not in ("WMESH", "APMGR"):
+    ap_transition = APMGR_TRANSITIONS.get(event.event_type) if event.family == "APMGR" else None
+    if ap_transition is not None:
+        event_kind, expected_state, _ = ap_transition
+    elif event.family == "WMESH" and event.event_type in _WMESH_EVENTS:
+        event_kind = _WMESH_EVENTS[event.event_type]
+    else:
         return None
     if (type(row) is not tuple or len(row)!=21 or type(bound) is not CollectionHistoryItem
         or bound.site_id!=require_id(site_id) or bound.operation!="SYSLOG" or bound.outcome!="OBSERVED"
@@ -80,8 +81,7 @@ def project_verified_syslog_ap_connection(*,site_id:int,row:tuple,event:SyslogRa
     # as evidence but cannot assert a transition. A LINK_DOWN does not prove
     # the AP or the device is offline; a switch to a new link is not a train
     # location or per-AP uptime estimate.
-    if event.family == "APMGR":
-        expected_state = "RUN" if event.event_type == "APMGR_AP_ONLINE" else "IDLE"
+    if ap_transition is not None:
         confirmed = (
             event.state == "PARSED"
             and bool(event.ap_name)
@@ -107,7 +107,7 @@ def project_verified_syslog_ap_connection(*,site_id:int,row:tuple,event:SyslogRa
         "received_ns":str(row[8]),"reported_time_text":row[16],"device_time_with_offset":row[17],
         "raw_locator":raw_locator,"raw_sha256":row[10],"segment_receipt_sha256":row[11],
         "raw_bytes":row[9],"origin":origin,
-        "reported_event_type":event.event_type,"event_kind":_EVENTS[event.event_type] if confirmed else None,
+        "reported_event_type":event.event_type,"event_kind":event_kind if confirmed else None,
         "ap_name":event.ap_name,"ap_reported_state":event.ap_reported_state,
         "evidence_state":event.state if confirmed or event.state!="PARSED" else "PARTIAL",
         "peer_mac":event.peer_mac,"previous_peer_mac":event.previous_peer_mac,

@@ -18,6 +18,7 @@ from netconsole.backend.v2_product_runtime_syslog_history import read_held_enrol
 from netconsole.backend.v2_unattended_history_export import iter_enrolled_export
 from netconsole.core.v2_history_index_scope import history_epoch_millis
 from netconsole.core.v2_integer_identity import encode_id,require_id
+from netconsole.services.local_network_services.v2_syslog_radio_event import APMGR_TRANSITIONS
 
 _PATH="/api/v2/integer/history-index/wmesh-event-export"
 _UNASSOCIATED_PATH="/api/v2/integer/history-index/syslog-unassociated-export"
@@ -37,7 +38,7 @@ def _matches(event,message,kind,mac,field,keyword):
     if kind in {"MR_LOG","SYSLOG_ALL","SYSLOG_UNASSOCIATED"}:
         type_match=True
     elif kind=="APMGR_ALL":
-        type_match=event.family=="APMGR" and event.event_type in {"APMGR_AP_ONLINE","APMGR_AP_OFFLINE"}
+        type_match=event.family=="APMGR" and event.event_type in APMGR_TRANSITIONS
     elif kind=="WMESH_ALL":
         type_match=event.family=="WMESH" and event.event_type in {"MESH_LINKUP","MESH_LINKDOWN","MESH_ACTIVELINK_SWITCH"}
     else:
