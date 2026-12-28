@@ -70,9 +70,10 @@ def install_persistent_ac_resource_route(
             try:
                 runtime_owner.batch.stop(batch_id)
                 runtime_owner.batch.recover(batch_id)
+                snapshot = runtime_owner.batch.snapshot(group=batch_id)
             except PermissionError:
                 raise HTTPException(409, "AC resource batch identity changed", headers=_NO_STORE) from None
-            return {"site_id": site_id, "launch_id": launch_id, **runtime_owner.batch.snapshot()}
+            return {"site_id": site_id, "launch_id": launch_id, **snapshot}
 
     @app.post("/api/v2/integer/catalog/ac-fit-ap-resources/collect")
     def collect_ac_resources(

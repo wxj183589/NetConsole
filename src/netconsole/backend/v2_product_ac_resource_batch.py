@@ -78,8 +78,10 @@ class ProductAcResourceBatch:
         with self._lock:
             return self._active
 
-    def snapshot(self, *, summary=False):
+    def snapshot(self, *, summary=False, group=None):
         with self._lock:
+            if group is not None and group != self._group:
+                raise PermissionError("AC resource batch scope changed")
             result = {"batch_id": self._group, "status": self._status}
             if not summary:
                 result["items"] = [row.copy() for row in self._rows]
@@ -156,19 +158,23 @@ class ProductAcResourceBatch:
 
     def recover(self, group=None):
         with self._lock:
-            if group is not None and group != self._group:
+            current_group = self._group
+            if group is not None and group != current_group:
                 raise PermissionError("AC resource batch scope changed")
             if self._active:
                 return False
-            parked = tuple(self._parked.items())
-        for index, owner in parked:
-            device = int(self._rows[index]["ac_id"])
+            parked = tuple(
+                (index, owner, int(self._rows[index]["ac_id"])) for index, owner in self._parked.items()
+            )
+        for index, owner, device in parked:
             if self.coordinator.recover_parked_owner(owner, self.scheduler, device):
                 with self._lock:
-                    if self._parked.get(index) is owner:
+                    if self._group == current_group and self._parked.get(index) is owner:
                         self._parked.pop(index)
                         self._rows[index].update(state="failed", reason="native_exit_confirmed_after_prior_failure")
         with self._lock:
+            if self._group != current_group:
+                raise PermissionError("AC resource batch scope changed")
             if self._status == "drain_unconfirmed" and not self._parked and all(row["state"] != "drain_unconfirmed" for row in self._rows):
                 self._status = "partial"
             return self._status != "drain_unconfirmed"
