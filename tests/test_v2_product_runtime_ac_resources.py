@@ -1041,6 +1041,181 @@ def test_runtime_ac_batch_exact_addresses_raw_facts_and_cold_reparse(ordinary, m
     assert owner.shutdown_drained
 
 
+def test_ground_ac_resource_cycle_exact_admission_observation_and_stop(ordinary, monkeypatch):
+    from hashlib import sha256
+    from time import monotonic, sleep
+
+    from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
+    from netconsole.backend import v2_product_local_source as profile
+    from netconsole.backend import v2_product_runtime_resident_plan as resident
+    from netconsole.backend import v2_product_ssh_credentials as local_ssh
+    from netconsole.backend.v2_product_ac_resource_batch import parse_targets
+
+    f = ordinary
+    site, runtime = f.site, f.runtime
+    ac_id = site.register_device("Ground AC", kind="ac")
+    site.register_management_address(ac_id, "PRIMARY", "192.0.2.90")
+    address_id = site.register_management_address(ac_id, "BACKUP", "192.0.2.81")
+    target = {"device_id": str(ac_id), "address_id": str(address_id), "role": "BACKUP", "address": "192.0.2.81"}
+    direct_targets = parse_targets([{"ac_id": str(ac_id), **{key: value for key, value in target.items() if key != "device_id"}}])
+    selection = {"quick_ping_targets": [], "heartbeat_targets": [], "ac_resource_targets": [target],
+                 "syslog": False, "syslog_revision": None, "period_seconds": 1}
+    ground = "/api/v2/integer/unattended"
+    scope = {"site_id": str(site.site_id), "launch_id": f.launch}
+    catalog_scope = {"site_id": str(site.site_id), "requested_launch_id": f.launch}
+    headers = {DESKTOP_SESSION_HEADER: "b" * 32}
+
+    vault = {}
+
+    def protect(payload, entropy):
+        cipher = sha256(payload + entropy).digest()
+        vault[(cipher, entropy)] = payload
+        return cipher
+
+    monkeypatch.setattr(local_ssh, "protect_windows_data", protect)
+    monkeypatch.setattr(local_ssh, "unprotect_windows_data", lambda cipher, entropy: vault[(cipher, entropy)])
+    monkeypatch.setattr(local_ssh, "_protected_profile", profile._protected_profile)
+    monkeypatch.setattr(resident, "_protected_profile", profile._protected_profile)
+    monkeypatch.setattr(local_ssh, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    for module in (raw, fixed):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", admission_module.pin_persistent_windows_root)
+        monkeypatch.setattr(module, "_reserve_persistent_v2_collector", admission_module._reserve_persistent_v2_collector)
+    for module in (raw, capture):
+        monkeypatch.setattr(module, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    publish = raw._publish_approved_empty_pair
+    monkeypatch.setattr(raw, "_publish_approved_empty_pair", lambda *a, **kw: publish(
+        *a, **kw, write_and_flush=lambda path, data: path.write_bytes(data),
+    ))
+
+    addresses = []
+    close_confirmed = Event()
+    transport = SimpleNamespace(host=target["address"], send_command_timing=lambda command, **kwargs: _OUTPUTS[command])
+
+    @contextmanager
+    def session(slot, *, credential_provider, **kwargs):
+        assert credential_provider(slot).slot == slot
+        addresses.append(slot.capture.approved_address)
+        yield transport
+        if len(addresses) == 3:
+            raise HostFitApSshCloseUnconfirmed("synthetic pending close", close_confirmed.is_set)
+
+    @contextmanager
+    def live_scope(enrollment, **kwargs):
+        view = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
+        try:
+            yield view
+        finally:
+            view.closed.set()
+
+    monkeypatch.setattr(fixed, "open_native_ac_resource_ssh_session", session)
+    monkeypatch.setattr(product, "open_pinned_live_static_catalog_scope", live_scope)
+    budget = ResourceBudget()
+    owner = ProductRuntimeAcResourceCoordinator(runtime, "AC_FIT_AP_RESOURCES", budget=budget,
+                                                sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
+
+    def wait_until(check):
+        deadline = monotonic() + 12
+        while monotonic() < deadline:
+            value = check()
+            if value:
+                return value
+            sleep(.025)
+        pytest.fail(f"Ground AC cycle did not reach the expected state: {addresses!r}, {owner.batch.snapshot()!r}")
+
+    with product.open_v2_persistent_catalog(runtime.enrollment, session_token="b" * 32, launch_id=f.launch,
+            live_static_enrollment=runtime.live_static_enrollment, runtime_admission=runtime,
+            runtime_finite_owners={"AC_FIT_AP_RESOURCES": owner}) as app, TestClient(app) as client:
+        def get(suffix):
+            response = client.get(ground + suffix, params=scope, headers=headers)
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        def start(body):
+            return client.post(ground + "/start", params=scope, headers=headers, json=body)
+
+        def stop(generation):
+            return client.post(ground + "/cycle/stop", params=scope, headers=headers, json={"generation": generation})
+
+        saved = get("/plan")
+        initial = {path: path.read_bytes() for path in site.directory.glob("*.sqlite3")}
+        refused_save = client.put(ground + "/plan", params=scope, headers=headers, json={
+            "plan": selection, "expected_revision": saved["revision"], "syslog_revision": None,
+        })
+        assert refused_save.status_code == 400
+        assert refused_save.json()["detail"] == "saving AC resource targets is not available"
+        assert get("/plan") == saved
+        assert start({key: value for key, value in selection.items() if key != "period_seconds"}).status_code == 400
+        assert start(selection).status_code == 403
+        assert owner.batch.snapshot(summary=True) == {"batch_id": None, "status": "idle"}
+        assert not addresses and all(path.read_bytes() == old for path, old in initial.items())
+
+        store = local_ssh.ProductSshCredentialStore(runtime)
+        store.save(ac_id, address_id, local_ssh.SshConfiguration(22, "fixture", "synthetic"))
+        forged = selection | {"ac_resource_targets": [target | {"address": "192.0.2.90"}]}
+        assert start(forged).status_code == 403
+        with monkeypatch.context() as prior:
+            prior.setattr(type(runtime), "read_resident_plan_intent", lambda self: SimpleNamespace(action="STOP_REQUESTED"))
+            blocked = start(selection)
+            assert blocked.status_code == 409 and "requires confirmed stop" in blocked.json()["detail"]
+        assert owner.batch.snapshot(summary=True) == {"batch_id": None, "status": "idle"}
+        assert not addresses
+
+        accepted = start(selection)
+        assert accepted.status_code == 202, accepted.text
+        assert accepted.json()["start_results"] == [{"owner": "ac_fit_ap_resources", "status": "QUEUED"}]
+        assert accepted.json()["aggregate_reserved_owners"] == ["ac_fit_ap_resources"]
+        first_generation = accepted.json()["cycle"]["generation"]
+        try:
+            def first_round():
+                cycle = get("/status")["cycle"]
+                assert cycle["state"] != "FAILED", (cycle, addresses, owner.batch.snapshot())
+                return cycle["rounds_completed"] == 1
+            wait_until(first_round)
+            assert not owner.batch.busy
+            with pytest.raises(PermissionError):
+                owner.start_batch("d" * 32, direct_targets)
+            assert start(selection).status_code == 409
+            assert stop(first_generation + 1).status_code == 409
+            wait_until(lambda: owner.batch.snapshot(summary=True)["status"] == "drain_unconfirmed")
+            cycle = wait_until(lambda: (row if (row := get("/status")["cycle"])["state"] == "FAILED" else None))
+            assert (cycle["rounds_started"], cycle["rounds_completed"], cycle["fault"]) == (3, 2, "AC_RESOURCE_ROUND_INCOMPLETE")
+            assert addresses == [target["address"]] * 3
+            pending = owner.batch.snapshot()["items"][0]
+            assert owner.batch.scheduler.budget_snapshot()["reserved_raw_bytes"] > 0
+            assert stop(first_generation).status_code == 202
+            assert get("/status")["cycle"]["local_stop_pending"]
+            close_confirmed.set()
+            drained = stop(first_generation)
+            assert drained.status_code == 200, drained.text
+            assert drained.json()["cycle"]["state"] == "STOPPED"
+            assert drained.json()["aggregate_reserved_owners"] == []
+            assert owner.batch.scheduler.budget_snapshot()["reserved_raw_bytes"] == 0
+            assert runtime.collector_guard_drained
+        finally:
+            close_confirmed.set()
+
+        tasks = next(row for row in get("/tasks")["other_runs"] if row["owner"] == "ac_fit_ap_resources")["tasks"]
+        assert [row["state"] for row in tasks].count("COMPLETED") == 2
+        assert next(row for row in tasks if str(row["task_id"]) == str(pending["task_id"]))["state"] == "FAILED"
+        completed = [row for row in tasks if row["state"] == "COMPLETED"]
+        assert len({row["task_id"] for row in completed}) == 2
+        for row in completed:
+            task_id = str(row["task_id"])
+            history = client.get("/api/v2/integer/collection-history", params=catalog_scope | {
+                "operation": "AC_FIT_AP_RESOURCES", "device_id": str(ac_id), "address_id": str(address_id),
+                "task_id": task_id, "collection_id": str(row["session_id"]), "role": "BACKUP",
+            }, headers=headers)
+            assert history.status_code == 200, history.text
+            assert [str(item["task_id"]) for item in history.json()["items"]] == [task_id]
+            original = client.get(f"/api/v2/integer/collection-history/{task_id}/raw", params=catalog_scope, headers=headers)
+            assert original.status_code == 200 and json.loads(original.content) == _OUTPUTS
+
+        owner.start_batch("d" * 32, direct_targets)
+        assert stop(first_generation).status_code == 409
+        wait_until(lambda: owner.batch.snapshot(summary=True, group="d" * 32)["status"] == "completed")
+        assert addresses == [target["address"]] * 4
+
+
 def test_ac_batch_stop_does_not_return_or_cancel_a_successor(ordinary, monkeypatch):
     from time import monotonic, sleep
 

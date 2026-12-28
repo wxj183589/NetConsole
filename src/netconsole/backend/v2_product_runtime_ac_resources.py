@@ -238,11 +238,11 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
             raise RuntimeError("AC resource batch already attached")
         self.batch = ProductAcResourceBatch(self, scheduler, lease_active)
 
-    def start_batch(self, request_id, targets):
+    def start_batch(self, request_id, targets, *, cycle_owner=None):
         with self._lock:
             if self.batch is None or self._stopping:
                 raise PermissionError("AC resource batch unavailable or stopping")
-            self.batch.start(request_id, targets)
+            self.batch.start(request_id, targets, cycle_owner=cycle_owner)
 
     def prepare(self, device_id, address_id, request_id, *, radio=None):
         if radio is not None:

@@ -35,7 +35,7 @@ const runtime = vi.hoisted(() => ({
   taskGate:undefined as Promise<void>|undefined,failStatus:false,loseStopResponse:false,
   statusError: 0,
   wrongStatusLaunch: false,
-  failCatalog:false,failListener:false,catalogGate:undefined as Promise<void>|undefined,batchMode:false,
+  failCatalog:false,failListener:false,catalogGate:undefined as Promise<void>|undefined,batchMode:false,acPlanMode:false,
   aggregateAvailable: false,
   aggregateRequestPending: false,
   planBody: undefined as unknown,
@@ -81,6 +81,7 @@ const scope = { siteId, launchId }
 const binding = { model: 'netconsole-v2-integer', schema_version: 1, site_id: 41, launch_id: launchId }
 const listener = { address: '0.0.0.0', port: 5514, tcp_enabled: true, udp_enabled: true, revision: 'b'.repeat(64) }
 const device = { device_id: 4, name: '已登记检测设备', kind: 'switch', org_id: null, retired: false }
+const acDevice = { ...device, device_id: 19, name: "Ground AC", kind: "ac" }
 const batchDevices=[
   {...device,org_id:15,primary_address:'192.0.2.10',backup_address:'192.0.2.11'},
   {...device,device_id:6,name:'已退役设备',org_id:15,retired:true,primary_address:'192.0.2.12',backup_address:null},
@@ -215,7 +216,14 @@ function installTransport() {
       case 'unattended/start': {
         runtime.planBody = JSON.parse(String(options.body))
         await runtime.startGate
-        const selected=runtime.planBody as {quick_ping_targets:unknown[];heartbeat_targets:unknown[];syslog:boolean}
+        const selected=runtime.planBody as {quick_ping_targets:unknown[];heartbeat_targets:unknown[];ac_resource_targets?:unknown[];syslog:boolean}
+        if (selected.ac_resource_targets?.length) {
+          runtime.cycle={active:true,state:'WAITING',period_seconds:5,rounds_started:1,rounds_completed:1,generation:21,
+            local_stop_available:true,local_stop_pending:false,syslog_ownership:'NONE',
+            last_results:[{owner:'ac_fit_ap_resources',status:'COMPLETED'}],fault:null}
+          runtime.reservedOwners=['ac_fit_ap_resources']
+          return response({...aggregateSnapshot(), start_results:[{owner:'ac_fit_ap_resources',status:'QUEUED'}]},202)
+        }
         if(!selected.quick_ping_targets.length && !selected.heartbeat_targets.length || !selected.syslog) return response({
           ...aggregateSnapshot(),start_results:[
             ...(selected.quick_ping_targets.length?[{owner:'quick_ping',status:'QUEUED'}]:[]),
@@ -297,7 +305,12 @@ function installTransport() {
       case 'quick-ping/history': return response({ ...binding, task_id: 8, session_id: 9,
         target: { device_id: 4, address_id: 5, role: 'PRIMARY', approved_address: '192.0.2.10' }, has_more: false, next_cursor: null,
         facts: [0, 1, 2].map(probe_sequence => ({ probe_sequence, received_at: '2026-12-22T05:00:00Z', outcome: 'REPLY', rtt_ms: 4 })) })
-      case 'catalog/devices': await runtime.catalogGate;return runtime.failCatalog?response({detail:'Catalog unavailable'},503):response({ ...binding, items: [device], has_more: false, next_cursor: null })
+      case 'catalog/devices': await runtime.catalogGate;return runtime.failCatalog?response({detail:'Catalog unavailable'},503):response({ ...binding, items: runtime.acPlanMode ? [device, acDevice] : [device], has_more: false, next_cursor: null })
+      case 'catalog/devices/19': return response({ ...binding, device: acDevice, controller_id: null,
+        ports: { items: [], has_more: false, next_cursor: null }, addresses: { items: [
+          { address_id: 20, role: 'PRIMARY', address: '192.0.2.90' },
+          { address_id: 21, role: 'BACKUP', address: '192.0.2.81' },
+        ], has_more: false, next_cursor: null } })
       case 'catalog/devices/4': return response({ ...binding, device, controller_id: null, ports: { items: [], has_more: false, next_cursor: null },
         addresses: { items: [{ address_id: 5, role: 'PRIMARY', address: '192.0.2.10' }], has_more: false, next_cursor: null } })
       default: return response({ detail: 'unexpected native API' }, 403)
@@ -344,7 +357,7 @@ beforeEach(() => {
   runtime.mrMeshCycle = undefined
   runtime.statusError = 0; runtime.wrongStatusLaunch = false
   runtime.groundSyslogTerminalRecovery = false
-  runtime.drainState = 'OPEN'; runtime.stopResults = []; runtime.stopGate = undefined; runtime.failTasks = false;runtime.taskGate=undefined;runtime.failStatus=false;runtime.loseStopResponse=false; runtime.failCatalog=false;runtime.failListener=false;runtime.catalogGate=undefined;runtime.batchMode=false
+  runtime.drainState = 'OPEN'; runtime.stopResults = []; runtime.stopGate = undefined; runtime.failTasks = false;runtime.taskGate=undefined;runtime.failStatus=false;runtime.loseStopResponse=false; runtime.failCatalog=false;runtime.failListener=false;runtime.catalogGate=undefined;runtime.batchMode=false;runtime.acPlanMode=false
   runtime.finiteStopCalls=[];runtime.groundSyslog=undefined;runtime.groundSyslogStops=0;runtime.aggregateAvailable=false;runtime.aggregateRequestPending=false;runtime.planBody=undefined;runtime.startGate=undefined;runtime.cycle=undefined;runtime.ownerStates={};runtime.resourceAction=undefined;runtime.heartbeatBatch=undefined;runtime.liveTargets=undefined;runtime.reservedOwners=undefined;runtime.heartbeatReady=false;runtime.heartbeatStartBody=undefined;runtime.planCapability=false;runtime.savedPlan=undefined;runtime.savedPutBody=undefined;runtime.syslogStartResult="PARTIAL"
   runtime.syslogStopRelease = undefined; runtime.syslogStopFailed = false
   runtime.syslogRuntimeOwner = false; runtime.syslogStatusError = 0; runtime.syslogAdmitAfterRelease = true
@@ -483,6 +496,50 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
     }finally{wrapper.unmount()}
   })
 
+  it('starts the exact AC backup in Ground and retries only its cycle stop', async () => {
+    runtime.acPlanMode = true
+    runtime.planCapability = true
+    runtime.aggregateAvailable = true
+    const wrapper = await openPage('heartbeat')
+    try {
+      await vi.waitFor(() => expect(wrapper.find('.ground-plan').exists()).toBe(true))
+      const plan = wrapper.get('.ground-plan')
+      await plan.findAll('button').find(button => button.text() === '统一采集配置')!.trigger('click')
+      await vi.waitFor(() => expect(wrapper.find('[data-testid="ground-saved-plan"]').exists()).toBe(true))
+      const [deviceSelect, addressSelect] = wrapper.getComponent({name:'GroundNativeStartPlan'}).findAllComponents({name:'ElSelect'})
+      const add = plan.get('[data-testid="ground-plan-add-ac"]')
+      deviceSelect.vm.$emit('update:modelValue', '4')
+      await flushPromises()
+      expect(add.attributes('disabled')).toBeDefined()
+      deviceSelect.vm.$emit('update:modelValue', '19')
+      await flushPromises()
+      addressSelect.vm.$emit('update:modelValue', '21')
+      await flushPromises()
+      expect(add.attributes('disabled')).toBeUndefined()
+      await add.trigger('click')
+      expect(add.attributes('disabled')).toBeDefined()
+      expect(plan.text()).toContain('Ground AC · 备 192.0.2.81')
+      expect(plan.text()).toContain('含 AC 资源的方案暂不可保存。')
+      expect(plan.get('[data-testid="ground-plan-save"]').attributes('disabled')).toBeDefined()
+      await plan.get('[data-testid="ground-plan-start"]').trigger('click')
+      await vi.waitFor(() => expect(runtime.planBody).toEqual({
+        quick_ping_targets: [], heartbeat_targets: [], mr_mesh_targets: [], syslog: false, syslog_revision: null,
+        ac_resource_targets: [{device_id:'19', address_id:'21', role:'BACKUP', address:'192.0.2.81'}], period_seconds: 5,
+      }))
+      const stop = '[data-testid="v2-unattended-cycle-stop"]'
+      await vi.waitFor(() => expect(wrapper.find(stop).exists()).toBe(true))
+      expect(wrapper.get('[data-testid="v2-unattended-cycle"]').text()).toContain('轮次已完成')
+      await wrapper.get(stop).trigger('click')
+      await vi.waitFor(() => expect(wrapper.get(stop).text()).toBe('继续确认本计划排空'))
+      await wrapper.get(stop).trigger('click')
+      await vi.waitFor(() => expect(wrapper.find(stop).exists()).toBe(false))
+      expect(runtime.finiteStopCalls).toEqual([21, 21])
+      expect(runtime.savedPutBody).toBeUndefined()
+      expect(countPath('/unattended/stop')).toBe(0)
+      assertNoLegacy()
+    } finally { wrapper.unmount() }
+  })
+
   it('explicitly saves a first complete plan then reads it after reopening without starting any collection',async()=>{
     runtime.planCapability=true;runtime.aggregateAvailable=true
     vi.spyOn(ElMessageBox,'confirm').mockResolvedValue(undefined as never)
@@ -502,7 +559,7 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       await wrapper.get('[data-testid="ground-plan-save"]').trigger('click')
       await vi.waitFor(()=>expect(wrapper.text()).toContain('采集方案已保存并确认回读'))
       expect(ElMessageBox.confirm).toHaveBeenCalledTimes(1)
-      expect(runtime.savedPutBody).toEqual({plan:{quick_ping_targets:[{device_id:'4',address_id:'5'}],heartbeat_targets:[{device_id:'4',address_id:'5'}],syslog:false,period_seconds:12},expected_revision:null,syslog_revision:null})
+      expect(runtime.savedPutBody).toEqual({plan:{quick_ping_targets:[{device_id:'4',address_id:'5'}],heartbeat_targets:[{device_id:'4',address_id:'5'}],mr_mesh_targets:[],syslog:false,period_seconds:12},expected_revision:null,syslog_revision:null})
       expect(countPath('/unattended/start')).toBe(0)
       wrapper.unmount()
       wrapper=await openPage('heartbeat')
@@ -596,7 +653,7 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       await plan.get('[data-testid="ground-plan-period"]').setValue('7')
       await plan.get('[data-testid="ground-plan-start"]').trigger('click')
       await vi.waitFor(()=>expect(runtime.planBody).toEqual({quick_ping_targets:[{device_id:'4',address_id:'5'}],
-        heartbeat_targets:[{device_id:'4',address_id:'5'}],syslog:true,syslog_revision:listener.revision,period_seconds:7}))
+        heartbeat_targets:[{device_id:'4',address_id:'5'}],mr_mesh_targets:[],syslog:true,syslog_revision:listener.revision,period_seconds:7}))
       expect(wrapper.get('[data-testid="v2-unattended-stop"]').attributes('disabled')).toBeUndefined()
       expect(countPath('/unattended/start')).toBe(1)
       expect(countPath('/heartbeat/start')).toBe(0)
@@ -647,8 +704,8 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       expect(start.attributes('disabled')).toBeUndefined()
       await start.trigger('click')
       await vi.waitFor(()=>expect(runtime.planBody).toEqual(catalogFailure
-        ? {quick_ping_targets:[],heartbeat_targets:[],syslog:true,syslog_revision:listener.revision}
-        : {quick_ping_targets:[{device_id:'4',address_id:'5'}],heartbeat_targets:[],syslog:false,syslog_revision:null,period_seconds:5}))
+        ? {quick_ping_targets:[],heartbeat_targets:[],mr_mesh_targets:[],syslog:true,syslog_revision:listener.revision}
+        : {quick_ping_targets:[{device_id:'4',address_id:'5'}],heartbeat_targets:[],mr_mesh_targets:[],syslog:false,syslog_revision:null,period_seconds:5}))
       assertNoLegacy()
     }finally{wrapper.unmount()}
   })
@@ -667,7 +724,7 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       const start=plan.get('[data-testid="ground-plan-start"]')
       expect(start.attributes('disabled')).toBeUndefined()
       await start.trigger('click')
-      await vi.waitFor(()=>expect(runtime.planBody).toEqual({quick_ping_targets:[],heartbeat_targets:[],syslog:true,syslog_revision:listener.revision}))
+      await vi.waitFor(()=>expect(runtime.planBody).toEqual({quick_ping_targets:[],heartbeat_targets:[],mr_mesh_targets:[],syslog:true,syslog_revision:listener.revision}))
       assertNoLegacy()
     }finally{release();wrapper.unmount()}
   })
@@ -718,7 +775,7 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       await plan.get('[data-testid="ground-plan-start"]').trigger('click')
       const expected=[{device_id:'4',address_id:'5'},{device_id:'4',address_id:'41'},{device_id:'7',address_id:'70'},
         {device_id:'9',address_id:'90'},{device_id:'9',address_id:'91'}]
-      await vi.waitFor(()=>expect(runtime.planBody).toEqual({quick_ping_targets:expected,heartbeat_targets:expected,
+      await vi.waitFor(()=>expect(runtime.planBody).toEqual({quick_ping_targets:expected,heartbeat_targets:expected,mr_mesh_targets:[],
         syslog:false,syslog_revision:null,period_seconds:5}))
       assertNoLegacy()
     }finally{wrapper.unmount()}

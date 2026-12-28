@@ -23,7 +23,7 @@ export interface IntegerUnattendedOwnerStatus {
   state: typeof OWNER_STATES[number]
   drain: typeof DRAIN_STATES[number]
 }
-export type IntegerUnattendedReservedOwner = 'quick_ping' | 'heartbeat' | 'mr_mesh_link'
+export type IntegerUnattendedReservedOwner = 'quick_ping' | 'heartbeat' | 'mr_mesh_link' | 'ac_fit_ap_resources'
 export interface IntegerMrMeshCycleStatus {
   cycle_id: string | null
   state: 'idle' | 'starting' | 'preparing' | 'running' | 'waiting' | 'stopping' | 'stopped' | 'partial' | 'failed' | 'round_limit' | 'drain_unconfirmed'
@@ -76,7 +76,7 @@ export interface IntegerUnattendedStatus {
     syslog_ownership?: 'NONE'|'OWNED'|'RETAINED_INDEPENDENT'
     rounds_started: number
     rounds_completed: number
-    last_results: Array<{owner:'quick_ping'|'heartbeat';status:'COMPLETED'|'PARTIAL'|'CANCELLED'|'UNCONFIRMED'}>
+    last_results: Array<{owner:'quick_ping'|'heartbeat'|'ac_fit_ap_resources';status:'COMPLETED'|'PARTIAL'|'CANCELLED'|'UNCONFIRMED'}>
     fault: string | null
   }
   owners: Record<UnattendedOwner, IntegerUnattendedOwnerStatus>
@@ -132,8 +132,8 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
   if (meshCycle !== undefined && meshCycle !== null
     && (!validMrMeshCycle(meshCycle) || (meshCycle.active && !result.owners.mr_mesh_link.configured)))
     throw new Error('MR Mesh cycle status is invalid')
-  if (reserved !== undefined && (!Array.isArray(reserved) || reserved.length>3
-    || reserved.some(owner=>owner!=='quick_ping' && owner!=='heartbeat' && owner!=='mr_mesh_link')
+  if (reserved !== undefined && (!Array.isArray(reserved) || reserved.length>4
+    || reserved.some(owner=>!['quick_ping','heartbeat','mr_mesh_link','ac_fit_ap_resources'].includes(owner))
     || new Set(reserved).size!==reserved.length
     || reserved.some(owner=>!result.owners[owner].configured)
     || (cycleReserved && reserved.length===0)
@@ -184,9 +184,9 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
     || !(cycle.period_seconds === null || Number.isInteger(cycle.period_seconds) && cycle.period_seconds >= 1 && cycle.period_seconds <= 3600)
     || !Number.isSafeInteger(cycle.rounds_started) || cycle.rounds_started < 0
     || !Number.isSafeInteger(cycle.rounds_completed) || cycle.rounds_completed < 0 || cycle.rounds_completed > cycle.rounds_started
-    || !Array.isArray(cycle.last_results) || cycle.last_results.length > 2
+    || !Array.isArray(cycle.last_results) || cycle.last_results.length > 3
     || new Set(cycle.last_results.map(item => item.owner)).size !== cycle.last_results.length
-    || cycle.last_results.some(item => !['quick_ping','heartbeat'].includes(item.owner) || !['COMPLETED','PARTIAL','CANCELLED','UNCONFIRMED'].includes(item.status))
+    || cycle.last_results.some(item => !['quick_ping','heartbeat','ac_fit_ap_resources'].includes(item.owner) || !['COMPLETED','PARTIAL','CANCELLED','UNCONFIRMED'].includes(item.status))
     || !(cycle.fault === null || typeof cycle.fault === 'string')
     || (cycle.active && cycle.period_seconds === null)
     || (cycle.generation !== undefined && (!Number.isSafeInteger(cycle.generation) || cycle.generation < 0))
@@ -428,9 +428,16 @@ export async function stopIntegerSyslogRun(scope:IntegerUnattendedScope,runId:st
   return result
 }
 
+export interface IntegerUnattendedAcTarget {
+  device_id: string
+  address_id: string
+  role: 'PRIMARY' | 'BACKUP'
+  address: string
+}
 export interface IntegerUnattendedSelection {
   quick_ping_targets: Array<{ device_id: string; address_id: string }>
   mr_mesh_targets?: Array<{device_id:string;address_id:string}>
+  ac_resource_targets?: IntegerUnattendedAcTarget[]
   heartbeat_target?: { device_id: string; address_id: string } | null
   heartbeat_targets?: Array<{device_id:string;address_id:string}>
   syslog: boolean
@@ -439,7 +446,7 @@ export interface IntegerUnattendedSelection {
 }
 export interface IntegerUnattendedStartResult extends IntegerUnattendedStatus {
   start_results: Array<{
-    owner: 'quick_ping' | 'heartbeat' | 'syslog' | 'mr_mesh_link'
+    owner: 'quick_ping' | 'heartbeat' | 'syslog' | 'mr_mesh_link' | 'ac_fit_ap_resources'
     status: 'ACCEPTED' | 'PARTIAL' | 'CANCELLED' | 'NOT_STARTED' | 'UNCONFIRMED' | 'QUEUED' | 'RETAINED' | 'RETAINED_PARTIAL'
   }>
 }
@@ -447,6 +454,7 @@ export async function startIntegerUnattended(scope: IntegerUnattendedScope, sele
   const targetValid = (target: {device_id:string;address_id:string}) => validIntegerId(target.device_id) && validIntegerId(target.address_id)
   const targets = selection.quick_ping_targets
   const meshTargets=selection.mr_mesh_targets??[]
+  const acTargets=selection.ac_resource_targets??[]
   const heartbeatTargets = selection.heartbeat_targets ?? (selection.heartbeat_target ? [selection.heartbeat_target] : [])
   if (targets.length > 64 || targets.some(target => !targetValid(target))
     || new Set(targets.map(target => target.device_id+'/'+target.address_id)).size !== targets.length
@@ -454,14 +462,18 @@ export async function startIntegerUnattended(scope: IntegerUnattendedScope, sele
     || heartbeatTargets.length>64 || heartbeatTargets.some(target=>!targetValid(target))
     || new Set(heartbeatTargets.map(target=>target.device_id+'/'+target.address_id)).size!==heartbeatTargets.length
     ||meshTargets.length>2||meshTargets.some(target=>!targetValid(target))||new Set(meshTargets.map(target=>target.device_id)).size!==meshTargets.length
+    || acTargets.length>64 || new Set(acTargets.map(target=>target.device_id)).size!==acTargets.length
+    || acTargets.some(target=>!targetValid(target) || !['PRIMARY','BACKUP'].includes(target.role) || !target.address)
     || (selection.syslog ? !selection.syslog_revision || !/^[a-f0-9]{64}$/.test(selection.syslog_revision) : selection.syslog_revision !== null)
     || (selection.period_seconds !== undefined && (!Number.isInteger(selection.period_seconds) || selection.period_seconds < (meshTargets.length ? 5 : 1)
-      || selection.period_seconds > 3600 || (!targets.length && !heartbeatTargets.length && !meshTargets.length)))
+      || selection.period_seconds > 3600 || (!targets.length && !heartbeatTargets.length && !meshTargets.length && !acTargets.length)))
     || (meshTargets.length>0&&selection.period_seconds===undefined)
-    || (!targets.length && !heartbeatTargets.length && !meshTargets.length && !selection.syslog)) throw new Error('请选择有效的无人值守业务及管理地址')
+    || (acTargets.length>0 && (selection.period_seconds===undefined || !!selection.heartbeat_target))
+    || (!targets.length && !heartbeatTargets.length && !meshTargets.length && !acTargets.length && !selection.syslog)) throw new Error('请选择有效的无人值守业务及管理地址')
   const result = await apiRequest<IntegerUnattendedStartResult>(scopePath(scope, 'start'), {method:'POST', body:JSON.stringify(selection), signal, coalesce:false})
   validate(scope, result)
-  const expected = new Set([...(targets.length ? ['quick_ping'] : []), ...(heartbeatTargets.length ? ['heartbeat'] : []),...(meshTargets.length?['mr_mesh_link']:[]), ...(selection.syslog ? ['syslog'] : [])])
+  const expected = new Set([...(targets.length ? ['quick_ping'] : []), ...(heartbeatTargets.length ? ['heartbeat'] : []),
+    ...(meshTargets.length ? ['mr_mesh_link'] : []), ...(acTargets.length ? ['ac_fit_ap_resources'] : []), ...(selection.syslog ? ['syslog'] : [])])
   if (!Array.isArray(result.start_results) || result.start_results.length !== expected.size ||
       result.start_results.some(item => !expected.delete(item.owner) || (!['ACCEPTED','PARTIAL','CANCELLED','NOT_STARTED','UNCONFIRMED','QUEUED'].includes(item.status) && !(item.owner==='syslog'&&['RETAINED','RETAINED_PARTIAL'].includes(item.status)))) || expected.size)
     throw new Error('无人值守各业务启动结果未确认')

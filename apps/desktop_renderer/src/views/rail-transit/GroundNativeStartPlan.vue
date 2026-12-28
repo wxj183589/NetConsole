@@ -8,9 +8,10 @@ import type { IntegerCatalogDevice, IntegerWireId } from '../../api/v2IntegerCat
 import { getIntegerSyslogConfig } from '../../api/v2IntegerSyslog'
 import type { IntegerSyslogSavedListener } from '../../api/v2IntegerSyslog'
 import { startIntegerUnattended, getIntegerSavedUnattendedPlan, saveIntegerUnattendedPlan } from '../../api/v2IntegerUnattended'
-import type { IntegerUnattendedScope, IntegerUnattendedStartResult, IntegerSavedUnattendedPlanResponse, IntegerSavedPlanReviewedTarget } from '../../api/v2IntegerUnattended'
+import type { IntegerUnattendedScope, IntegerUnattendedStartResult, IntegerSavedUnattendedPlanResponse,
+  IntegerSavedPlanReviewedTarget, IntegerUnattendedAcTarget } from '../../api/v2IntegerUnattended'
 
-const props = defineProps<{ scope?: IntegerUnattendedScope; available: boolean }>()
+const props = defineProps<{ scope?: IntegerUnattendedScope; available: boolean; acResourceAvailable?: boolean }>()
 const emit = defineEmits<{ pending: [value: boolean]; changed: [] }>()
 type Address = {id: string; role: 'PRIMARY' | 'BACKUP'; address: string}
 type Selected = {device_id: string; address_id: string; label: string; unavailable?:boolean}
@@ -19,6 +20,7 @@ const search = ref(''), devices = ref<IntegerCatalogDevice[]>([]), next = ref<In
 const deviceId = ref(''), addresses = ref<Address[]>([]), addressId = ref('')
 const pingTargets = ref<Selected[]>([]), heartbeatTargets = ref<Selected[]>([])
 const meshTargets=ref<Selected[]>([])
+const acTargets=ref<Array<Selected & IntegerUnattendedAcTarget>>([])
 const useSyslog = ref(false), listener = ref<IntegerSyslogSavedListener>(), error = ref(''), message = ref('')
 const catalogError = ref(''), listenerError = ref('')
 const result = ref<IntegerUnattendedStartResult['start_results']>([])
@@ -26,21 +28,27 @@ const savedPlan=ref<IntegerSavedUnattendedPlanResponse>(),planEnabled=ref(false)
 const planNotice=ref(''),planError=ref('')
 const reviewRequired = ref(false)
 const repeat = ref(true), periodSeconds = ref(5)
-const finiteSelected = computed(() => pingTargets.value.length > 0 || heartbeatTargets.value.length > 0 || meshTargets.value.length>0)
+const finiteSelected = computed(() => pingTargets.value.length > 0 || heartbeatTargets.value.length > 0
+  || meshTargets.value.length>0 || acTargets.value.length>0)
 const validPeriod = computed(() => Number.isInteger(periodSeconds.value) && periodSeconds.value>=(meshTargets.value.length?5:1) && periodSeconds.value<=3600)
 let catalogRequest: AbortController | undefined, listenerRequest: AbortController | undefined, addressRequest: AbortController | undefined, startRequest: AbortController | undefined, planRequest:AbortController|undefined
 const scopeKey = computed(() => props.scope ? String(props.scope.siteId)+'/'+props.scope.launchId : '')
+const selectedDevice = computed(() => devices.value.find(row => integerQuickPingIdText(row.device_id) === deviceId.value))
+const selectedAddress = computed(() => addresses.value.find(row => row.id === addressId.value))
 const selected = computed<Selected | undefined>(() => {
-  const device = devices.value.find(row => integerQuickPingIdText(row.device_id) === deviceId.value)
-  const address = addresses.value.find(row => row.id === addressId.value)
+  const device = selectedDevice.value
+  const address = selectedAddress.value
   return device && address ? {device_id:deviceId.value,address_id:address.id,label:device.name+' · '+(address.role === 'PRIMARY' ? '主' : '备')+' '+address.address} : undefined
 })
 const heartbeatContains = computed(() => !!selected.value && heartbeatTargets.value.some(row=>row.device_id===selected.value!.device_id && row.address_id===selected.value!.address_id))
 const pingContains = computed(() => !!selected.value && pingTargets.value.some(row => row.device_id===selected.value!.device_id && row.address_id===selected.value!.address_id))
+const canAddAc = computed(() => props.acResourceAvailable && selectedDevice.value?.kind === 'ac' && !!selected.value
+  && acTargets.value.length < 64 && !acTargets.value.some(row=>row.device_id===selected.value?.device_id))
 const unavailableTargets=computed(()=>[...pingTargets.value,...heartbeatTargets.value].filter(row=>row.unavailable).length)
 const canStart = computed(() => props.available && !starting.value && !planSaving.value && !reviewRequired.value && !unavailableTargets.value
   && (finiteSelected.value || useSyslog.value) && (!finiteSelected.value || !loading.value && !addressLoading.value)
   && (!useSyslog.value || !!listener.value && !listenerLoading.value)
+  && (!acTargets.value.length || props.acResourceAvailable && repeat.value)
   && (!finiteSelected.value || !repeat.value || validPeriod.value))
 function matches(scope: IntegerUnattendedScope, response: {site_id:IntegerWireId;launch_id:string}) {
   return String(scope.siteId) === String(response.site_id) && scope.launchId === response.launch_id
@@ -106,7 +114,7 @@ function reset() {
   catalogRequest=undefined;listenerRequest=undefined;addressRequest=undefined;startRequest=undefined;planRequest=undefined
   savedPlan.value=undefined;planEnabled.value=false;planLoading.value=false;planSaving.value=false;planNotice.value='';planError.value=''
   devices.value=[];next.value=null;deviceId.value='';addressId.value='';addresses.value=[]
-  pingTargets.value=[];heartbeatTargets.value=[];meshTargets.value=[];listener.value=undefined;useSyslog.value=false
+  pingTargets.value=[];heartbeatTargets.value=[];meshTargets.value=[];acTargets.value=[];listener.value=undefined;useSyslog.value=false
   result.value=[];error.value='';catalogError.value='';listenerError.value='';message.value='';open.value=false;loading.value=false;listenerLoading.value=false;addressLoading.value=false;reviewRequired.value=false;repeat.value=true;periodSeconds.value=5
   starting.value=false;emit('pending',false)
 }
@@ -117,6 +125,12 @@ function addPing() {
 }
 function addHeartbeat() { if(selected.value && !heartbeatContains.value && heartbeatTargets.value.length<64) heartbeatTargets.value.push({...selected.value}) }
 function addMesh(){if(selected.value&&!meshTargets.value.some(row=>row.device_id===selected.value!.device_id)&&meshTargets.value.length<2)meshTargets.value.push({...selected.value})}
+function addAc(){
+  const target=selected.value, endpoint=selectedAddress.value
+  if(!canAddAc.value || !target || !endpoint)return
+  acTargets.value.push({...target,role:endpoint.role,address:endpoint.address})
+  repeat.value=true
+}
 function addBatch(operation:'quick_ping'|'heartbeat'|'both',items:Selected[]){
   if(starting.value||!props.available)return
   const merge=(current:Selected[])=>{
@@ -138,6 +152,7 @@ async function start() {
   try {
     const response=await startIntegerUnattended(scope,{quick_ping_targets:pingTargets.value.map(wire),mr_mesh_targets:meshTargets.value.map(wire),
       heartbeat_targets:heartbeatTargets.value.map(wire),syslog:useSyslog.value,
+      ...(acTargets.value.length ? {ac_resource_targets:acTargets.value.map(target=>({...wire(target),role:target.role,address:target.address}))} : {}),
       syslog_revision:useSyslog.value ? listener.value!.revision:null,
       ...(finiteSelected.value && repeat.value ? {period_seconds:periodSeconds.value}: {})},request.signal)
     if(startRequest!==request || !matches(scope,response)) return
@@ -188,6 +203,7 @@ async function loadSavedPlan(){
   pingTargets.value=plan.quick_ping_targets.map(selectedFromReview)
   heartbeatTargets.value=plan.heartbeat_targets.map(selectedFromReview)
   meshTargets.value=(plan.mr_mesh_targets??[]).map(selectedFromReview)
+  acTargets.value=[]
   useSyslog.value=plan.syslog;repeat.value=plan.period_seconds!==null
   periodSeconds.value=plan.period_seconds??5
   reviewRequired.value=false;result.value=[];message.value=''
@@ -197,7 +213,7 @@ async function loadSavedPlan(){
   if(plan.syslog)void loadListener()
 }
 const canSavePlan=computed(()=>planEnabled.value&&!!savedPlan.value&&!planLoading.value&&!planSaving.value
-  &&canStart.value)
+  &&!acTargets.value.length&&canStart.value)
 async function savePlan(){
   const scope=props.scope,previous=savedPlan.value
   if(!scope||!previous||!canSavePlan.value)return
@@ -227,8 +243,8 @@ async function savePlan(){
 }
 function refreshSources(){void loadDevices();void loadListener();void readPlanInfo()}
 function showConfiguration() { open.value=!open.value;if(open.value) refreshSources() }
-function newSelection(){pingTargets.value=[];heartbeatTargets.value=[];meshTargets.value=[];useSyslog.value=false;result.value=[];message.value='';reviewRequired.value=false;refreshSources()}
-const sourceNames={quick_ping:'快速 Ping',heartbeat:'Heartbeat',mr_mesh_link:'MR Mesh',syslog:'Syslog'}
+function newSelection(){pingTargets.value=[];heartbeatTargets.value=[];meshTargets.value=[];acTargets.value=[];useSyslog.value=false;result.value=[];message.value='';reviewRequired.value=false;refreshSources()}
+const sourceNames={quick_ping:'快速 Ping',heartbeat:'Heartbeat',mr_mesh_link:'MR Mesh',ac_fit_ap_resources:'AC 资源',syslog:'Syslog'}
 const resultNames={ACCEPTED:'已受理（以实际状态为准）',PARTIAL:'部分启动或完成',CANCELLED:'已取消',NOT_STARTED:'未启动',UNCONFIRMED:'未确认，请核对状态',QUEUED:'已提交续轮，等候实际采集',RETAINED:'保留正在运行的原采集任务（未重新监听）',RETAINED_PARTIAL:'保留部分可用的原采集任务（未重新监听）'}
 </script>
 
@@ -263,6 +279,10 @@ const resultNames={ACCEPTED:'已受理（以实际状态为准）',PARTIAL:'部�
         <el-tag v-for="(target,index) in meshTargets" :key="target.device_id+'/'+target.address_id" :closable="!starting" @close="meshTargets.splice(index,1)">{{target.label}}</el-tag>
         <span v-if="meshTargets.length">MR Mesh 每轮串行采集，最短间隔 5 秒。</span>
       </div>
+      <div v-if="acResourceAvailable || acTargets.length" class="ground-plan-row">
+        <el-button :disabled="starting || !canAddAc" data-testid="ground-plan-add-ac" @click="addAc">加入 AC 资源</el-button>
+        <el-tag v-for="(target,index) in acTargets" :key="target.device_id" :closable="!starting" @close="acTargets.splice(index,1)">{{target.label}}</el-tag>
+      </div>
       <div class="ground-plan-row">
         <el-checkbox v-model="useSyslog" :disabled="starting || (!listener && !useSyslog)">同时启动 Syslog</el-checkbox>
         <span v-if="listener">{{listener.address}}:{{listener.port}} · {{[listener.tcp_enabled?'TCP':'',listener.udp_enabled?'UDP':''].filter(Boolean).join(' / ')}}</span>
@@ -271,7 +291,7 @@ const resultNames={ACCEPTED:'已受理（以实际状态为准）',PARTIAL:'部�
       </div>
       <p v-if="listenerError" role="alert">{{listenerError}}</p>
       <div v-if="finiteSelected" class="ground-plan-row">
-        <el-checkbox v-model="repeat" :disabled="starting || meshTargets.length>0">持续监测</el-checkbox>
+        <el-checkbox v-model="repeat" :disabled="starting || meshTargets.length>0 || acTargets.length>0">持续监测</el-checkbox>
         <label v-if="repeat">每轮结束后等待 <input v-model.number="periodSeconds" type="number" min="1" max="3600" step="1" :disabled="starting" data-testid="ground-plan-period"/> 秒</label>
         <span>每轮执行独立的真实任务，等待上轮排空后才继续，不积压补跑。</span>
       </div>
@@ -283,6 +303,7 @@ const resultNames={ACCEPTED:'已受理（以实际状态为准）',PARTIAL:'部�
         <el-button :disabled="!available || starting || planLoading || planSaving" @click="readPlanInfo">刷新已保存方案</el-button>
         <el-button :disabled="!available || starting || planLoading || planSaving || !savedPlan?.plan" data-testid="ground-plan-load" @click="loadSavedPlan">读取已保存方案</el-button>
         <el-button :disabled="!canSavePlan" :loading="planSaving" data-testid="ground-plan-save" @click="savePlan">保存当前方案</el-button>
+        <span v-if="acTargets.length">含 AC 资源的方案暂不可保存。</span>
         <span v-if="savedPlan && !savedPlan.plan">当前没有已保存方案。</span>
         <span v-if="savedPlan && !savedPlan.schema_ready">首次保存需要受控配置扩展及备份，不会自动停止采集。</span>
         <span v-if="planNotice" role="status">{{ planNotice }}</span>

@@ -66,6 +66,7 @@ class ProductAcResourceBatch:
         self._active = False
         self._seen = set()
         self._group = None
+        self._cycle_owner = None
         self._status = "idle"
         self._rows = []
         self._pending = {}
@@ -87,14 +88,31 @@ class ProductAcResourceBatch:
                 result["items"] = [row.copy() for row in self._rows]
             return result
 
-    def start(self, group, targets):
+    def reserve_cycle(self, owner, targets):
+        store = ProductSshCredentialStore(self.runtime)
+        for target in targets:
+            self._credential_key(store, target)
+        with self._lock:
+            if (self._cycle_owner is not None or self._active or self._parked
+                    or self._status == "drain_unconfirmed" or not self.lease_active()):
+                raise RuntimeError("AC resource batch active or unconfirmed")
+            self._cycle_owner = owner
+
+    def release_cycle(self, owner):
+        with self._lock:
+            if self._cycle_owner is not owner or self._active or self._parked or self._status == "drain_unconfirmed":
+                raise RuntimeError("AC resource cycle release unconfirmed")
+            self._cycle_owner = None
+
+    def start(self, group, targets, *, cycle_owner=None):
         if type(group) is not str or re.fullmatch(r"[0-9a-f]{32}", group) is None:
             raise ValueError("invalid private AC resource batch identity")
         if type(targets) is not tuple or not all(type(item) is AcResourceBatchTarget for item in targets):
             raise ValueError("typed AC resource batch targets required")
         targets = parse_targets([asdict(item) for item in targets])
         with self._lock:
-            if self._active or self._parked or self._status == "drain_unconfirmed" or group in self._seen or not self.lease_active():
+            if (self._cycle_owner is not cycle_owner or self._active or self._parked
+                    or self._status == "drain_unconfirmed" or group in self._seen or not self.lease_active()):
                 raise PermissionError("AC resource batch active, stopped or duplicate")
             self._seen.add(group)
             self._group, self._status, self._active = group, "preflight", True
