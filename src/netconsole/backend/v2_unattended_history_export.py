@@ -19,10 +19,15 @@ from netconsole.application.rail_transit.v2_persistent_syslog_history import _ba
 from netconsole.application.rail_transit.v2_persistent_syslog_segment import PersistentSyslogSeal, _decode as _decode_syslog
 from netconsole.core.v2_history_index_scope import HistoryIndexSelection
 from netconsole.core.v2_integer_identity import require_id
-from netconsole.repositories.v2_persistent_collection_tasks import read_completed_heartbeat_raw_binding
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    read_completed_heartbeat_raw_binding, read_completed_syslog_raw_binding,
+)
 from netconsole.repositories.v2_persistent_heartbeat_facts import read_native_heartbeat_fact, read_stopped_copy_heartbeat_fact
 from netconsole.repositories.v2_persistent_history_index import read_history_index
-from netconsole.repositories.v2_persistent_syslog_facts import _read_verified_syslog_facts
+from netconsole.repositories.v2_persistent_syslog_facts import (
+    _read_verified_syslog_facts, read_site_syslog_export_keys, read_syslog_export_segment_keys,
+)
+from netconsole.services.ground_unattended.history_v2_syslog import _utc_ns as _syslog_utc_ns
 from netconsole.services.ground_unattended.integer_syslog_ingress import IntegerSyslogRawAdmission
 
 
@@ -163,6 +168,41 @@ def _stopped_copy_heartbeat_history(site, *, start, end, device_id, address_id, 
     return rows
 
 
+def _stopped_copy_syslog_history(site, *, start, end):
+    cursor = None
+    seen = set()
+    pending = set()
+    while True:
+        page, more = read_site_syslog_export_keys(site, received_from_ns=start, received_before_ns=end, after=cursor)
+        for key in page:
+            _, session, stream, _, run, segment = key
+            segment_key = (run, session, stream, segment)
+            if segment_key not in seen:
+                if len(seen) + 1 >= _MAX_ROWS:
+                    raise ValueError("导出范围超过单文件上限，请缩小时间范围")
+                identity = dict(run_id=run, session_id=session, raw_stream_id=stream, segment_id=segment)
+                keys, digest = read_syslog_export_segment_keys(site, **identity)
+                if any(not start <= row[0] < end for row in keys):
+                    raise ValueError("所选时间范围截断 Syslog 原始封段，请扩大至完整封段范围")
+                try:
+                    history = read_completed_syslog_raw_binding(site, **identity, fact_count=len(keys), receipt_sha256=digest)
+                except PermissionError as exc:
+                    if not site.active():
+                        raise
+                    raise ValueError("副本中找不到与 Syslog 事实匹配的原生 Tasks/Raw 封段。回传封段需核验导入凭据。") from exc
+                seen.add(segment_key)
+                pending.update(keys)
+                yield history
+            if key not in pending:
+                raise ValueError("副本 Syslog 接收时间索引与完整原始封段不一致")
+            pending.remove(key)
+        if not more:
+            break
+        cursor = page[-1][:4]
+    if pending:
+        raise ValueError("所选副本 Syslog 接收时间索引缺少封段事实")
+
+
 def build_v2_unattended_history_export(
     site,
     *,
@@ -190,9 +230,10 @@ def build_v2_unattended_history_export(
         require_id(collection_id)
         if operation == "FIT_AP_OPTICAL":
             raise ValueError("FIT-AP 光衰导出不接受运行或会话筛选")
-    start = _utc_ns(from_at)
-    end = _utc_ns(before_at)
-    if end <= start or end - start > 31 * 86_400 * 1_000_000_000:
+    copy_syslog = stopped_copy and operation == "SYSLOG"
+    parse_time = _syslog_utc_ns if copy_syslog else _utc_ns
+    start, end = parse_time(from_at), parse_time(before_at)
+    if start is None or end is None or end <= start or end - start > 31 * 86_400 * 1_000_000_000:
         raise ValueError("导出时间范围必须为非空且不超过 31 天的半开区间")
     if collection_id is not None:
         require_id(collection_id)
@@ -203,8 +244,10 @@ def build_v2_unattended_history_export(
     if role is not None and (operation != "HEARTBEAT" or role not in {"PRIMARY", "BACKUP"}):
         raise ValueError("所选 Heartbeat 管理地址角色无效")
 
-    by_received_time = stopped_copy and operation == "HEARTBEAT"
-    if by_received_time:
+    copy_heartbeat = stopped_copy and operation == "HEARTBEAT"
+    if copy_syslog:
+        rows = _stopped_copy_syslog_history(site, start=start, end=end)
+    elif copy_heartbeat:
         rows = _stopped_copy_heartbeat_history(
             site, start=start, end=end, device_id=device_id, address_id=address_id, run_id=collection_id, role=role,
         )
@@ -222,9 +265,9 @@ def build_v2_unattended_history_export(
         if role is not None:
             history_scope["role"] = role
         rows = read_history(site, **history_scope)
-    if not rows:
-        raise LookupError("所选接收时段没有已提交的 Heartbeat 事实" if by_received_time else "所选范围没有已提交的 V2 History")
-    if len(rows) == _MAX_ROWS:
+    if not copy_syslog and not rows:
+        raise LookupError("所选接收时段没有已提交的 Heartbeat 事实" if copy_heartbeat else "所选范围没有已提交的 V2 History")
+    if not copy_syslog and len(rows) == _MAX_ROWS:
         raise ValueError("导出范围超过单文件上限，请缩小时间范围")
 
     items = []
@@ -260,6 +303,8 @@ def build_v2_unattended_history_export(
             },
         })
 
+    if not items:
+        raise LookupError("所选接收时段没有已提交的 Syslog 事实")
     document = {
         "model": "netconsole-v2-unattended-history-export",
         "schema_version": 1,
@@ -271,7 +316,7 @@ def build_v2_unattended_history_export(
         "interval": {"from": from_at, "before": before_at, "end_inclusive": False},
         "items": items,
     }
-    if by_received_time:
+    if stopped_copy:
         document["interval"]["time_basis"] = "RECEIVED_AT"
         document["coverage"] = "COMMITTED_FACTS_ONLY_RAW_ONLY_OR_MISSING_NOT_ENUMERATED"
     return json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -308,7 +353,6 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
     from netconsole.repositories.v2_persistent_history_index import (
         MeshHistoryIndexSelection, read_history_index, read_mesh_history_index,
     )
-    from netconsole.repositories.v2_persistent_syslog_facts import read_site_syslog_export_keys
     from netconsole.repositories.v2_persistent_collection_tasks import (
         CollectionHistoryItem, read_collection_history, read_collection_raw_evidence, read_collection_task,
     )

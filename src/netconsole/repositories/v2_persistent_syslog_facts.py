@@ -411,3 +411,25 @@ def read_site_syslog_export_keys(site, *, received_from_ns, received_before_ns, 
         if not site.active():
             raise PermissionError("site Syslog export lease ended")
         return tuple(rows[:limit]), len(rows)>limit
+
+
+def read_syslog_export_segment_keys(site, *, run_id, session_id, raw_stream_id, segment_id):
+    """Get the complete bounded Facts key set and saved receipt for one segment."""
+    require_id(run_id)
+    with closing(site._open("history")) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        _verify_formal_syslog_schema(db, "history")
+        rows = db.execute(
+            "SELECT received_ns,session_id,raw_stream_id,sequence,run_id,segment_id,receipt_sha256 "
+            "FROM syslog_facts INDEXED BY syslog_facts_segment "
+            "WHERE session_id=? AND raw_stream_id=? AND segment_id=? ORDER BY sequence LIMIT ?",
+            (require_id(session_id), require_id(raw_stream_id), require_id(segment_id), _MAX_BATCH + 1),
+        ).fetchall()
+    if not site.active():
+        raise PermissionError("Syslog export lease ended")
+    if not 1 <= len(rows) <= _MAX_BATCH:
+        raise ValueError("Syslog export segment Facts count is outside the supported bound")
+    digest = rows[0][-1]
+    if any(row[4:] != (run_id, segment_id, digest) for row in rows):
+        raise ValueError("Syslog export segment Facts disagree on their scope or receipt")
+    return tuple(row[:-1] for row in rows), digest
