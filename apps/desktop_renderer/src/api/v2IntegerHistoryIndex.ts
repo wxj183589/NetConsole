@@ -1,4 +1,5 @@
 import { apiRequest } from './client'
+import { getVerifiedRawEvidence } from './v2CollectionHistory'
 import { integerQuickPingIdText, validIntegerId, type IntegerWireId } from './v2IntegerCatalog'
 
 export type HistoryKind = 'QUICK_PING' | 'HEARTBEAT'
@@ -181,6 +182,7 @@ export interface CopyHeartbeatFact {
   origin_run_id?: IntegerWireId
   origin_slot_sequence?: IntegerWireId
   machine_return?: true
+  raw_receipt_sha256?: string
 }
 interface CopyHeartbeatFactResponse {
   model: 'netconsole-v2-integer'
@@ -197,8 +199,11 @@ interface CopyHeartbeatFactResponse {
   received_utc: string
   evidence: 'MANIFEST_BOUND_COMMITTED_FACTS' | 'ENROLLED_TASKS_RAW_FACTS_RECONCILED' | 'ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED'
   fact: CopyHeartbeatFact
+  raw_receipt_sha256?: string
 }
 const heartbeatFactKeys = ['received_at', 'probe_sequence', 'outcome', 'rtt_ms', 'timeout_ms', 'observed_target'] as const
+const heartbeatFactPath = '/api/v2/integer/history-index/heartbeat-fact'
+const heartbeatRawMaxBytes = 64 * 1024
 
 /** This reader is only for a separately opened immutable, verified stopped-copy scope. */
 export function getCopyHeartbeatFact(selection: HistorySelection, row: HistoryIndexItem, signal?: AbortSignal): Promise<CopyHeartbeatFact> {
@@ -209,7 +214,15 @@ export function getEnrolledHeartbeatFact(selection: HistorySelection, row: Histo
   return getVerifiedHeartbeatFact(selection, row, 'ENROLLED_TASKS_RAW_FACTS_RECONCILED', signal)
 }
 
-async function getVerifiedHeartbeatFact(selection: HistorySelection, row: HistoryIndexItem, evidence: CopyHeartbeatFactResponse['evidence'], signal?: AbortSignal): Promise<CopyHeartbeatFact> {
+export async function getEnrolledHeartbeatRawEvidence(
+  selection: HistorySelection, row: HistoryIndexItem, receiptDigest: string, signal?: AbortSignal,
+): Promise<Uint8Array> {
+  const { params } = heartbeatFactQuery(selection, row)
+  params.set('receipt_sha256', receiptDigest)
+  return getVerifiedRawEvidence(`${heartbeatFactPath}/raw?${params}`, receiptDigest, signal, heartbeatRawMaxBytes)
+}
+
+function heartbeatFactQuery(selection: HistorySelection, row: HistoryIndexItem) {
   const ids = { run_id: integerQuickPingIdText(row.run_id), sequence: integerQuickPingIdText(row.sequence),
     source_id: integerQuickPingIdText(row.source_id), generation_id: integerQuickPingIdText(row.generation_id),
     device_id: integerQuickPingIdText(row.device_id), address_id: integerQuickPingIdText(row.address_id) }
@@ -219,8 +232,13 @@ async function getVerifiedHeartbeatFact(selection: HistorySelection, row: Histor
     || row.session_id !== null || row.task_id !== null || !exactHistoryReceiptTime(row.received_at, row.received_utc) || row.received_utc < selection.from || row.received_utc >= selection.before) throw new Error('副本 Heartbeat 历史范围无效')
   const params = new URLSearchParams({ site_id: selection.siteId, requested_launch_id: selection.launchId,
     ...(ids as Record<string, string>), role: row.role, received_utc: row.received_utc })
+  return { ids, params }
+}
+
+async function getVerifiedHeartbeatFact(selection: HistorySelection, row: HistoryIndexItem, evidence: CopyHeartbeatFactResponse['evidence'], signal?: AbortSignal): Promise<CopyHeartbeatFact> {
+  const { ids, params } = heartbeatFactQuery(selection, row)
   signal?.throwIfAborted()
-  const result = await apiRequest<CopyHeartbeatFactResponse>(`/api/v2/integer/history-index/heartbeat-fact?${params}`, { signal, coalesce: false })
+  const result = await apiRequest<CopyHeartbeatFactResponse>(`${heartbeatFactPath}?${params}`, { signal, coalesce: false })
   signal?.throwIfAborted()
   const fact = result?.fact
   const imported = evidence === 'ENROLLED_TASKS_RAW_FACTS_RECONCILED' && result?.evidence === 'ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED'
@@ -241,5 +259,12 @@ async function getVerifiedHeartbeatFact(selection: HistorySelection, row: Histor
     || !Number.isInteger(fact.timeout_ms) || fact.timeout_ms < 1 || fact.timeout_ms > 60_000
     || typeof fact.observed_target !== 'string' || !fact.observed_target.length || fact.observed_target.length > 64 || /\s|[\x00-\x1f]/.test(fact.observed_target)
     || (fact.outcome === 'REPLY' ? typeof fact.rtt_ms !== 'number' || !Number.isFinite(fact.rtt_ms) || fact.rtt_ms < 0 || fact.rtt_ms > 60_000 : fact.outcome !== 'NO_REPLY' || fact.rtt_ms !== null)) throw new Error('副本 Heartbeat 事实身份或证据无效')
+  const receipt = result.raw_receipt_sha256
+  if (receipt !== undefined) {
+    if (result.evidence !== 'ENROLLED_TASKS_RAW_FACTS_RECONCILED' || typeof receipt !== 'string' || !/^[a-f0-9]{64}$/.test(receipt)) {
+      throw new Error('Heartbeat 原始报文回执无效')
+    }
+    return { ...fact, raw_receipt_sha256: receipt }
+  }
   return imported ? { ...fact, machine_return: true } : fact
 }

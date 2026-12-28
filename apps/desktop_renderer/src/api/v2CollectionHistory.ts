@@ -273,7 +273,10 @@ export function getV2PersistedTaskRawEvidence(
   return getVerifiedRawEvidence(`/api/v2/integer/tasks/history/${taskId}/raw?${params}`, receiptDigest, signal)
 }
 
-async function getVerifiedRawEvidence(path: string, receiptDigest: string, signal?: AbortSignal): Promise<Uint8Array> {
+export async function getVerifiedRawEvidence(
+  path: string, receiptDigest: string, signal?: AbortSignal, maxBytes = 4 * 1024 * 1024,
+): Promise<Uint8Array> {
+  signal?.throwIfAborted()
   if (!/^[0-9a-f]{64}$/.test(receiptDigest)) throw new Error('未登记 Raw 收据摘要，不读取该证据。')
   const runtime = getRuntimeConfig()
   const response = await fetch(resolveApiUrl(path), {
@@ -289,10 +292,11 @@ async function getVerifiedRawEvidence(path: string, receiptDigest: string, signa
     throw new Error('Raw 收据绑定或 SHA-256 校验不匹配，未显示证据。')
   }
   const payload = await response.arrayBuffer()
-  if (payload.byteLength < 1 || payload.byteLength > 4 * 1024 * 1024) throw new Error('Raw 历史证据长度无效。')
+  if (payload.byteLength < 1 || payload.byteLength > maxBytes) throw new Error('Raw 历史证据长度无效。')
   const digest = await crypto.subtle.digest('SHA-256', payload)
   const actual = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('')
   if (actual !== payloadHash) throw new Error('Raw SHA-256 校验不匹配，未显示证据。')
+  signal?.throwIfAborted()
   return new Uint8Array(payload)
 }
 

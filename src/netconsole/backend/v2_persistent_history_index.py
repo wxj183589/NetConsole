@@ -210,20 +210,25 @@ def install_persistent_history_index_route(
 
 
     @app.get(f"{_PATH}/heartbeat-fact")
+    @app.get(f"{_PATH}/heartbeat-fact/raw")
     def heartbeat_fact(
         request: Request, response: Response, site_id: str, requested_launch_id: str,
         run_id: str, sequence: str, source_id: str, generation_id: str, device_id: str,
-        address_id: str, role: str, received_utc: str,
+        address_id: str, role: str, received_utc: str, receipt_sha256: str | None = None,
     ):
         if getattr(request.state, "desktop_session_authenticated", False) is not True:
             raise HTTPException(401, "desktop session required", headers=_NO_STORE)
         if (site_id, requested_launch_id) != (str(enrollment.site_id), launch_id):
             raise HTTPException(409, "persistent V2 History scope changed", headers=_NO_STORE)
-        keys = [key for key, _ in request.query_params.multi_items()]
-        if len(keys) != len(set(keys)) or set(keys) != {
+        raw_requested = request.url.path.endswith("/raw")
+        expected_keys = {
             "site_id", "requested_launch_id", "run_id", "sequence", "source_id", "generation_id",
             "device_id", "address_id", "role", "received_utc",
-        }:
+        }
+        if raw_requested:
+            expected_keys.add("receipt_sha256")
+        keys = [key for key, _ in request.query_params.multi_items()]
+        if len(keys) != len(set(keys)) or set(keys) != expected_keys:
             raise HTTPException(400, "invalid enrolled Heartbeat Fact query", headers=_NO_STORE)
         if runtime_admission is None:
             raise HTTPException(403, "enrolled History runtime required", headers=_NO_STORE)
@@ -232,21 +237,33 @@ def install_persistent_history_index_route(
             ids = dict(zip(names, map(_id, (run_id, sequence, source_id, generation_id, device_id, address_id)), strict=True))
             if role not in {"PRIMARY", "BACKUP"} or received_utc != history_utc_millis(received_utc):
                 raise ValueError
+            if raw_requested and not re.fullmatch(r"[a-f0-9]{64}", receipt_sha256 or ""):
+                raise ValueError
         except (TypeError, ValueError):
             raise HTTPException(400, "invalid enrolled Heartbeat Fact scope", headers=_NO_STORE) from None
         if not lease_active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         try:
             with runtime_admission.hold_site() as (site, root, held):
-                row,origin,origin_slot = read_enrolled_heartbeat_fact(
-                    site, root, held, **ids, role=role, received_utc=received_utc, include_origin_slot=True,
+                (row, binding, payload, _), origin, origin_slot = read_enrolled_heartbeat_fact(
+                    site, root, held, **ids, role=role, received_utc=received_utc,
+                    include_raw=True, include_origin_slot=True,
                 )
+                native = origin == "NATIVE_CAPTURE"
+                if raw_requested and (not native or receipt_sha256 != binding.raw_receipt_sha256):
+                    raise PermissionError("selected Heartbeat Raw receipt differs")
         except PermissionError:
             raise HTTPException(403, "exact committed Heartbeat evidence required", headers=_NO_STORE) from None
         except (OSError, RuntimeError, TypeError, ValueError, DatabaseError):
             raise HTTPException(503, "Heartbeat Raw/Facts evidence unavailable", headers=_NO_STORE) from None
         if not lease_active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        if raw_requested:
+            return Response(payload, media_type="application/octet-stream", headers={
+                **_NO_STORE,
+                "X-NetConsole-Raw-Receipt-SHA256": binding.raw_receipt_sha256,
+                "X-NetConsole-Raw-Payload-SHA256": sha256(payload).hexdigest(),
+            })
         response.headers.update(_NO_STORE)
         fact = {"observed_target": row[8], "received_at": row[9],
                 "probe_sequence": encode_id(row[10]) if row[10] else 0,
@@ -257,7 +274,8 @@ def install_persistent_history_index_route(
             "model": "netconsole-v2-integer", "schema_version": 1,
             "site_id": encode_id(enrollment.site_id), "launch_id": launch_id,
             **{name: encode_id(value) for name, value in ids.items()}, "role": role, "received_utc": received_utc,
-            "evidence": "ENROLLED_TASKS_RAW_FACTS_RECONCILED" if origin=="NATIVE_CAPTURE" else "ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED",
+            "evidence": "ENROLLED_TASKS_RAW_FACTS_RECONCILED" if native else "ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED",
+            **({"raw_receipt_sha256": binding.raw_receipt_sha256} if native else {}),
             "fact": fact,
         }
 
@@ -531,7 +549,6 @@ def install_persistent_history_index_route(
     @app.get(f"{_PATH}/ac-mesh-return/{{task_id}}/raw")
     @app.get(f"{_PATH}/mr-mesh-return/{{task_id}}/raw")
     def mr_mesh_return_raw(request: Request, task_id: str, site_id: str, requested_launch_id: str, device_id: str, address_id: str):
-        from hashlib import sha256
         from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
         from netconsole.application.rail_transit.v2_machine_transfer import _verify_imported_mesh_evidence
         operation="AC_MESH_LINK" if request.url.path.startswith(f"{_PATH}/ac-mesh-return/") else "MR_MESH_LINK"
@@ -597,7 +614,6 @@ def install_persistent_history_index_route(
 
     @app.get(f"{_PATH}/resource-return/{{task_id}}/raw")
     def resource_return_raw(request: Request,task_id: str,site_id: str,requested_launch_id: str,operation: str,device_id: str,address_id: str):
-        from hashlib import sha256
         from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
         from netconsole.application.rail_transit.v2_machine_transfer import verify_imported_resource_history
         _mr_return_scope(request,site_id,requested_launch_id,{"site_id","requested_launch_id","operation","device_id","address_id"})

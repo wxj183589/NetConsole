@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFact, getEnrolledHeartbeatFact, historyScopeMatches, exactHistoryReceiptTime, type HistoryIndexItem, type HistoryIndexPage, type HistorySelection } from './v2IntegerHistoryIndex'
+import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFact, getEnrolledHeartbeatFact, getEnrolledHeartbeatRawEvidence, historyScopeMatches, exactHistoryReceiptTime, type HistoryIndexItem, type HistoryIndexPage, type HistorySelection } from './v2IntegerHistoryIndex'
 
 const selection: HistorySelection = { siteId: '9007199254740993', launchId: 'a'.repeat(32), kind: 'QUICK_PING',
   deviceId: '9007199254740995', addressId: '13', role: 'BACKUP', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
@@ -134,6 +134,89 @@ it('requires exact enrolled Tasks/Raw/Facts evidence, never copy-only evidence',
   await expect(getCopyHeartbeatFact(heartbeatSelection, hbRow)).rejects.toThrow('Heartbeat')
   vi.stubGlobal('fetch', vi.fn(async () => json(heartbeatFactResponse)))
   await expect(getEnrolledHeartbeatFact(heartbeatSelection, hbRow)).rejects.toThrow('Heartbeat')
+})
+
+const nativeReceipt = 'c'.repeat(64)
+
+it('accepts the selected Raw receipt from a reconciled native Heartbeat fact', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => json({ ...heartbeatFactResponse,
+    evidence: 'ENROLLED_TASKS_RAW_FACTS_RECONCILED', raw_receipt_sha256: nativeReceipt,
+  })))
+  await expect(getEnrolledHeartbeatFact(heartbeatSelection, hbRow)).resolves.toEqual({ ...heartbeatFactResponse.fact, raw_receipt_sha256: nativeReceipt })
+})
+
+it.each([null, 'bad'])('rejects a malformed native Heartbeat receipt (%s)', async receipt => {
+  vi.stubGlobal('fetch', vi.fn(async () => json({ ...heartbeatFactResponse,
+    evidence: 'ENROLLED_TASKS_RAW_FACTS_RECONCILED', raw_receipt_sha256: receipt,
+  })))
+  await expect(getEnrolledHeartbeatFact(heartbeatSelection, hbRow)).rejects.toThrow('Heartbeat')
+})
+
+it('rejects a Raw receipt offered by either non-native Heartbeat source', async () => {
+  const response = { ...heartbeatFactResponse, raw_receipt_sha256: nativeReceipt }
+  vi.stubGlobal('fetch', vi.fn(async () => json(response)))
+  await expect(getCopyHeartbeatFact(heartbeatSelection, hbRow)).rejects.toThrow('Heartbeat')
+  vi.stubGlobal('fetch', vi.fn(async () => json({ ...response, evidence: 'ENROLLED_MACHINE_RETURN_RAW_FACTS_RECONCILED' })))
+  await expect(getEnrolledHeartbeatFact(heartbeatSelection, hbRow)).rejects.toThrow('Heartbeat')
+})
+
+async function heartbeatRawResponse(payload: string, headers: HeadersInit = {}, status = 200) {
+  const bytes = new TextEncoder().encode(payload)
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
+  const payloadHash = Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('')
+  return new Response(bytes, { status, headers: {
+    'cache-control': 'no-store', 'x-netconsole-raw-receipt-sha256': nativeReceipt,
+    'x-netconsole-raw-payload-sha256': payloadHash, ...headers,
+  } })
+}
+
+it('reads the bound Heartbeat bytes by exact stored IDs and receipt time', async () => {
+  const selected = { ...hbRow, run_id: '9223372036854775807' }
+  const signal = new AbortController().signal
+  const payload = '{"resp":{"host":"10.0.0.3","seq":12,"rtt":2.5}}'
+  const fetchRaw = vi.fn(async (_path: string, _options: RequestInit) => heartbeatRawResponse(payload))
+  vi.stubGlobal('fetch', fetchRaw)
+  await expect(getEnrolledHeartbeatRawEvidence({ ...heartbeatSelection, collectionId: selected.run_id }, selected, nativeReceipt, signal))
+    .resolves.toEqual(new TextEncoder().encode(payload))
+  const [path, options] = fetchRaw.mock.calls[0]!
+  const url = new URL(path, 'http://localhost')
+  expect(url.pathname).toBe('/api/v2/integer/history-index/heartbeat-fact/raw')
+  expect(Object.fromEntries(url.searchParams)).toEqual({
+    site_id: selection.siteId, requested_launch_id: selection.launchId, run_id: selected.run_id, sequence: '12',
+    source_id: '4', generation_id: '5', device_id: selection.deviceId, address_id: '13', role: 'BACKUP',
+    received_utc: selected.received_utc, receipt_sha256: nativeReceipt,
+  })
+  expect(options).toMatchObject({ signal, redirect: 'error' })
+})
+
+it.each<{ payload?: string; headers?: Record<string, string>; status?: number }>([
+  { headers: { 'cache-control': 'public' } },
+  { headers: { 'x-netconsole-raw-receipt-sha256': 'e'.repeat(64) } },
+  { headers: { 'x-netconsole-raw-payload-sha256': 'e'.repeat(64) } },
+  { payload: '' }, { payload: 'x'.repeat(64 * 1024 + 1) }, { status: 403 },
+])('rejects invalid Heartbeat Raw bytes or response metadata', async ({ payload, headers, status }) => {
+  vi.stubGlobal('fetch', vi.fn(async () => heartbeatRawResponse(payload ?? 'verified payload', headers, status)))
+  await expect(getEnrolledHeartbeatRawEvidence(heartbeatSelection, hbRow, nativeReceipt)).rejects.toThrow('Raw')
+})
+
+it('fails before transport if the Heartbeat Raw selection is out of scope or lacks an exact receipt', async () => {
+  const fetchRaw = vi.fn()
+  vi.stubGlobal('fetch', fetchRaw)
+  await expect(getEnrolledHeartbeatRawEvidence({ ...heartbeatSelection, collectionId: '4' }, hbRow, nativeReceipt)).rejects.toThrow('Heartbeat')
+  await expect(getEnrolledHeartbeatRawEvidence(heartbeatSelection, { ...hbRow, received_utc: selection.before }, nativeReceipt)).rejects.toThrow('Heartbeat')
+  await expect(getEnrolledHeartbeatRawEvidence(heartbeatSelection, hbRow, 'bad')).rejects.toThrow('Raw')
+  expect(fetchRaw).not.toHaveBeenCalled()
+})
+
+it('rejects an aborted Heartbeat Raw read even if the transport responds', async () => {
+  let resolve!: (response: Response) => void
+  vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(done => { resolve = done })))
+  const controller = new AbortController()
+  const pending = getEnrolledHeartbeatRawEvidence(heartbeatSelection, hbRow, nativeReceipt, controller.signal)
+  const response = await heartbeatRawResponse('verified payload')
+  controller.abort()
+  resolve(response)
+  await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
 })
 
 const returnedOrigin = { origin_run_id: '9007199254740992', origin_slot_sequence: 4 }
