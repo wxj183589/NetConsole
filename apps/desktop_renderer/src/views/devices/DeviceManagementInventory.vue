@@ -17,7 +17,7 @@ import DeviceInventoryFacts from './DeviceInventoryFacts.vue'
 import V2DeviceDiagnosticPanel from './V2DeviceDiagnosticPanel.vue'
 import { deviceDensityOptions, deviceLayoutKey, devicePaneLimits, readDeviceLayout } from './deviceLayout'
 import { loadUiPreference, readUiPreference, saveUiPreference } from '../../platform/uiPreferences'
-import type { InventoryDevice } from '../../api/v2DeviceInventory'
+import type { InventoryDetail, InventoryDevice } from '../../api/v2DeviceInventory'
 import { useDeviceInventory, type InventoryDetailPosition } from './useDeviceInventory'
 import { useDeviceInventoryWrite } from './useDeviceInventoryWrite'
 import { t } from '../../i18n/runtime'
@@ -406,6 +406,26 @@ function currentDetailScope(): boolean {
       && identity(record.device.device_id) === selected.value)
   } catch { return false }
 }
+function currentDetailConsoleScope() {
+  if (!detail.value || detail.value.device.retired || detailError.value || !currentDetailScope() || !isFeatureEnabled('module.console')) return
+  const scope = currentNativeConsoleScope()
+  if (scope?.siteId === props.expectedSiteId && scope.launchId === props.expectedLaunchId) return scope
+}
+const detailConsoleAvailable = computed(() => Boolean(currentDetailConsoleScope()))
+async function openDetailConsole(address: InventoryDetail['addresses']['items'][number]) {
+  const scope = currentDetailConsoleScope()
+  const record = detail.value
+  if (!scope || !record || !record.addresses.items.includes(address) || (address.role !== 'PRIMARY' && address.role !== 'BACKUP')) return
+  consoleError.value = ''
+  try {
+    await openNativeDeviceConsole(scope, { deviceId: identity(record.device.device_id), addressId: identity(address.address_id), role: address.role })
+  } catch {
+    const current = currentDetailConsoleScope()
+    if (detail.value === record && current?.siteId === scope.siteId && current.launchId === scope.launchId) {
+      consoleError.value = '无法打开控制台工作区'
+    }
+  }
+}
 function openRelatedDevice(id: string, role: 'controller' | 'fit_ap') {
   if (!currentDetailScope() || !detail.value || detailTrail.value.length >= 20 || id === selected.value) return
   const record = detail.value
@@ -637,7 +657,13 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
               </dl></section>
               <section class="device-detail-section"><h3>管理地址</h3><dl>
                 <template v-for="address in detail.addresses.items" :key="String(address.address_id)">
-                  <dt>{{ address.role === 'PRIMARY' ? '主管理地址' : '备用管理地址' }}</dt><dd class="device-address">{{ address.address }} <el-button v-if="sshConfigAvailable && !detail.device.retired" link :disabled="sshConfigBusy || busy" @click="configureSsh(String(address.address_id))">SSH 配置</el-button></dd>
+                  <dt>{{ address.role === 'PRIMARY' ? '主管理地址' : '备用管理地址' }}</dt>
+                  <dd class="device-address">
+                    {{ address.address }}
+                    <el-button v-if="detailConsoleAvailable && (address.role === 'PRIMARY' || address.role === 'BACKUP')" link
+                      :aria-label="'打开控制台 ' + address.address" @click="openDetailConsole(address)">控制台</el-button>
+                    <el-button v-if="sshConfigAvailable && !detail.device.retired" link :disabled="sshConfigBusy || busy" @click="configureSsh(String(address.address_id))">SSH 配置</el-button>
+                  </dd>
                 </template>
               </dl><p v-if="sshConfigStatus" role="status">{{ sshConfigStatus }}</p><p v-if="!detail.addresses.items.length">未配置管理地址</p>
                 <el-button v-if="detail.addresses.has_more" link :disabled="detailLoading" @click="moreDetail('addresses')">加载更多地址</el-button>

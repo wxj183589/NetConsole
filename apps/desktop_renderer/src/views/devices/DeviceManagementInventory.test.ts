@@ -7,8 +7,11 @@ import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
 import { organizationTree } from './useDeviceInventory'
 import { routerKey } from 'vue-router'
 import { ApiRequestError } from '../../api/client'
+import { resetRendererFeaturesForTest, setRendererFeaturesForTest } from '../../features'
+import { clearSiteContext, setActiveSiteContext } from '../../stores/siteContext'
 
 const m = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), organizations: vi.fn(), renameOrganization: vi.fn(), createOrganization: vi.fn(),
+  openConsoleWorkspace: vi.fn(), setReturnTarget: vi.fn(),
   download: vi.fn(), lldp: vi.fn(), lldpStatus: vi.fn(), lldpCollect: vi.fn(), optical: vi.fn(), history: vi.fn(), rawEvidence: vi.fn(), nativeCollect: vi.fn(), configureSsh: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(),moveBatch:vi.fn(),retireSelection:vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: m.lldp, getSwitchLldpCollectionStatus: m.lldpStatus, collectSwitchLldp: m.lldpCollect }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: m.optical }))
@@ -17,10 +20,14 @@ vi.mock('../../api/v2CollectionHistory', async importOriginal => ({
   getV2CollectionHistory: m.history, getV2CollectionHistoryRawEvidence: m.rawEvidence,
 }))
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail,moveDeviceOrganizations:m.moveBatch,retireDeviceSelection:m.retireSelection }))
-vi.mock('../../api/v2IntegerCatalog', () => ({
+vi.mock('../../api/v2IntegerCatalog', async importOriginal => ({
+  ...(await importOriginal<typeof import('../../api/v2IntegerCatalog')>()),
   listIntegerCatalogOrganizations: m.organizations, getIntegerRuntimeReady: m.ready,
   createIntegerCatalogDevice: m.create, updateIntegerCatalogDevice: m.update, retireIntegerCatalogDevice: m.retire,
 }))
+vi.mock('../../stores/workspace', () => ({ useWorkspaceStore: () => ({
+  activeTabId: 'device-inventory', openOrActivateRoute: m.openConsoleWorkspace, setTabReturnTarget: m.setReturnTarget,
+}) }))
 vi.mock('../../api/v2OrganizationInventory', () => ({ renameIntegerCatalogOrganization: m.renameOrganization, createIntegerCatalogOrganization: m.createOrganization }))
 vi.mock('../../platform/runtime', () => ({ downloadBackendResource: m.download, getRuntimeConfig: m.runtime, resolveApiUrl: (path: string) => path, getPlatformAdapter: () => ({ requestV2NativeCollection: m.nativeCollect, configureV2Ssh: m.configureSsh }) }))
 vi.mock('../../components/feedback/useConfirm', () => ({ useConfirm: () => ({ confirm: m.confirm }) }))
@@ -132,6 +139,48 @@ describe('mature persistent inventory', () => {
     await clickText(wrapper, '查看所属组织')
     expect(m.routePush).toHaveBeenCalledTimes(1)
     wrapper.unmount()
+  })
+
+  it('opens the native terminal for the exact detail address and refuses a stale site or launch', async () => {
+    const runtime = { hostType: 'electron', v2RuntimeTerminal: true, integerPersistentReadOnly: { siteId: '8', launchId: launch } }
+    m.runtime.mockReturnValue(runtime)
+    m.openConsoleWorkspace.mockReset().mockResolvedValue({ id: 'native-console' })
+    m.setReturnTarget.mockReset()
+    const record = await m.detail('8', highId)
+    const backupId = '9223372036854775807'
+    record.addresses.items[1].address_id = backupId
+    setRendererFeaturesForTest({ 'module.console': { enabled: true, visible: true } })
+    setActiveSiteContext({ site_id: '8', revision: launch })
+    const wrapper = open()
+    try {
+      await flushPromises()
+      await clickText(wrapper, '详情'); await flushPromises()
+      const primary = wrapper.get('button[aria-label="打开控制台 192.0.2.1"]')
+      const backup = wrapper.get('button[aria-label="打开控制台 198.51.100.8"]')
+      await primary.trigger('click')
+      await backup.trigger('click')
+      await flushPromises()
+      expect(m.openConsoleWorkspace.mock.calls).toEqual([
+        ['/console?site_id=8&terminal_launch=' + launch + '&terminal_device=' + highId + '&terminal_address=3&terminal_role=PRIMARY'],
+        ['/console?site_id=8&terminal_launch=' + launch + '&terminal_device=' + highId + '&terminal_address=' + backupId + '&terminal_role=BACKUP'],
+      ])
+      expect(m.setReturnTarget).toHaveBeenLastCalledWith('native-console', 'device-inventory')
+
+      for (const binding of [{ siteId: '9', launchId: launch }, { siteId: '8', launchId: 'b'.repeat(32) }]) {
+        m.runtime.mockReturnValue({ ...runtime, integerPersistentReadOnly: binding })
+        await backup.trigger('click')
+      }
+      expect(m.openConsoleWorkspace).toHaveBeenCalledTimes(2)
+
+      m.runtime.mockReturnValue(runtime)
+      setRendererFeaturesForTest({ 'module.console': { enabled: false, visible: false } })
+      await flushPromises()
+      expect(wrapper.findAll('button[aria-label^="打开控制台"]')).toHaveLength(0)
+    } finally {
+      wrapper.unmount()
+      clearSiteContext()
+      resetRendererFeaturesForTest()
+    }
   })
 
   it('renames an organization only with the runtime capability and verifies exact persistent readback', async () => {
