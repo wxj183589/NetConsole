@@ -288,6 +288,7 @@ async function presentPersistentCatalog(
   const closing = new Promise<void>(resolveClose => window.once('closed', resolveClose))
   const partition = window.webContents.session
   let nextSite: string | undefined
+  let smokeCloseScheduled = false
   let fileActionPending: Promise<unknown> | undefined
   const savedSftpReceipts=createNativeSftpSavedReceipts()
   const nativeCollectionScope = createPersistentNativeCollectionScope()
@@ -1704,6 +1705,10 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
         && (report.phase !== 'interactive' || report.siteId === owned.siteId)) {
         // The renderer's report is diagnostic only, not independent backend health or admission proof.
         console.info('NETCONSOLE_V2_RENDERER_PHASE', report.phase)
+        if (process.env.NETCONSOLE_ELECTRON_SMOKE_TEST === '1' && report.phase === 'interactive' && !smokeCloseScheduled) {
+          smokeCloseScheduled = true
+          setTimeout(() => { if (!window.isDestroyed()) window.close() }, 250)
+        }
       }
     } catch { /* Reject malformed reports without logging caller payload. */ }
   })

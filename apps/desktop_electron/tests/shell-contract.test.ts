@@ -8,6 +8,10 @@ const source = readFileSync(
   resolve(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'main', 'index.ts'),
   'utf8',
 )
+const persistentCatalogSource = readFileSync(
+  resolve(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'main', 'persistent-catalog-entry.ts'),
+  'utf8',
+)
 const brandingSource = readFileSync(
   resolve(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'main', 'branding.ts'),
   'utf8',
@@ -26,6 +30,12 @@ const devRuntimeSource = readFileSync(
 )
 
 describe('Electron shell product contract', () => {
+  it('closes the packaged V2 smoke after the renderer reaches interactive state', () => {
+    expect(persistentCatalogSource).toContain("process.env.NETCONSOLE_ELECTRON_SMOKE_TEST === '1'")
+    expect(persistentCatalogSource).toContain("report.phase === 'interactive' && !smokeCloseScheduled")
+    expect(persistentCatalogSource).toContain('window.close() }, 250)')
+  })
+
   it('requires an existing absolute explicit isolated data root and preserves it on exit', () => {
     expect(devSource).toContain("import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'")
     expect(devSource).toContain('isolatedDataArgument >= 0 && (!explicitIsolatedDataRoot || !isAbsolute(explicitIsolatedDataRoot))')

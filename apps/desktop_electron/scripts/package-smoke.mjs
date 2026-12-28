@@ -18,6 +18,7 @@ const unpackedRoot = resolve(
 )
 const buildEdition = String(process.env.NETCONSOLE_BUILD_EDITION || 'full').trim().toLowerCase()
 const portablePackageSmoke = process.env.NETCONSOLE_PORTABLE_PACKAGE_SMOKE === '1'
+const v2ProductPackageSmoke = process.argv.includes('--v2-product')
 if (buildEdition !== 'full') {
   throw new Error(`NETCONSOLE_BUILD_EDITION 当前仅允许 full，当前为：${buildEdition}`)
 }
@@ -332,7 +333,9 @@ if (executableNameArgument >= 0) {
   process.exit(0)
 }
 
-const executable = resolve(unpackedRoot, resolveWindowsExecutableName(resolve(appRoot, 'package.json')))
+const executable = resolve(unpackedRoot, v2ProductPackageSmoke
+  ? 'NetConsoleV2.exe'
+  : resolveWindowsExecutableName(resolve(appRoot, 'package.json')))
 const toolRootArgument = process.argv.indexOf('--validate-tool-root')
 if (toolRootArgument >= 0) {
   const toolRoot = process.argv[toolRootArgument + 1]
@@ -354,8 +357,12 @@ validateDeviceCompatibilityProfiles()
 validateFrozenLogPolicy()
 validatePackagedRuntimeFeaturePolicy()
 validatePackagedBuildMetadata()
-validateVersionConsistency()
-validateElevatedLauncher()
+if (v2ProductPackageSmoke) {
+  validateV2ProductBuildMetadata()
+} else {
+  validateVersionConsistency()
+  validateElevatedLauncher()
+}
 validateIperfDistribution()
 validateFpingDistribution()
 const runtimeVersions = readElectronRuntimeVersions()
@@ -1338,6 +1345,33 @@ function validateVersionConsistency() {
     )
   }
   console.log(`VERSION_CONSISTENCY=PASS (${versions[0]})`)
+}
+
+function validateV2ProductBuildMetadata() {
+  const metadataPath = resolve(unpackedRoot, 'resources', 'v2-product-build-metadata.json')
+  const metadata = JSON.parse(readFileSync(metadataPath, 'utf8'))
+  const product = metadata.product_app
+  const hashes = [
+    product?.main_sha256,
+    product?.preload_sha256,
+    metadata.backend?.executable_sha256,
+    metadata.backend?.build_metadata_sha256,
+    metadata.renderer?.build_metadata_sha256,
+    metadata.prepared_app_asar_sha256,
+  ]
+  if (
+    metadata.schema !== 'netconsole.v2-product-build-metadata.v2'
+    || metadata.source_git_commit !== metadata.backend?.build_git_commit_full
+    || metadata.source_git_commit !== metadata.renderer?.build_git_commit_full
+    || product?.name !== 'netconsole-v2-product'
+    || product?.app_id !== 'com.loveok.netconsole.v2'
+    || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u.test(String(product?.version ?? ''))
+    || metadata.renderer?.version !== product.version
+    || hashes.some((hash) => !/^[a-f0-9]{64}$/u.test(String(hash ?? '')))
+  ) {
+    throw new Error('V2 Product 包构建身份或 SHA-256 清单无效。')
+  }
+  console.log('V2_PRODUCT_BUILD_VERSION=' + product.version)
 }
 
 function validatePackagedRuntimeIdentityLogs(dataRoot) {

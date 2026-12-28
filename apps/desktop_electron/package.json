@@ -34,7 +34,7 @@
     "package:portable": "node scripts/package-v2-product.mjs --target portable",
     "package": "pnpm run package:v2-product:dual",
     "package:full": "node scripts/build-edition-installer.mjs full",
-    "smoke:package": "pnpm run package:v2-product:dual && node scripts/package-smoke.mjs",
+    "smoke:package": "pnpm run package:v2-product:dual && node scripts/package-smoke.mjs --v2-product",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
     "test:node-contracts": "node scripts/run-node-contracts.mjs"
