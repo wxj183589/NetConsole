@@ -249,6 +249,35 @@ def read_fit_ap_resource_current(site, *, ac_id: int, address_id: int) -> dict:
     }
 
 
+def _has_common_connection_reference(connection_times: dict[str, str | None], observed_at_ns: int) -> bool:
+    observed = datetime.fromtimestamp(observed_at_ns // 1_000_000_000, UTC).replace(tzinfo=None)
+    max_offset = timedelta(days=1) - datetime.resolution
+    earliest, latest = observed - max_offset, observed + max_offset
+    for raw_time, resolved_time in connection_times.items():
+        matches_earliest = resolve_connection_record_time(raw_time, earliest) == resolved_time
+        matches_latest = resolve_connection_record_time(raw_time, latest) == resolved_time
+        if matches_earliest == matches_latest:
+            if not matches_earliest:
+                return False
+            continue
+        # Within this offset range, a token can switch at most once: between
+        # adjacent years, or between a leap year and no value. Intersect each
+        # row's matching interval with the rest of the snapshot.
+        lower, upper = earliest, latest
+        while upper - lower > datetime.resolution:
+            middle = lower + (upper - lower) // 2
+            matches_middle = resolve_connection_record_time(raw_time, middle) == resolved_time
+            if matches_middle == matches_earliest:
+                lower = middle
+            else:
+                upper = middle
+        if matches_earliest:
+            latest = lower
+        else:
+            earliest = upper
+    return True
+
+
 def _same_resource_projection_except_host_clock(stored_json: str, expected_json: str, observed_at_ns: int) -> bool:
     """Reconcile host-dependent parser metadata against the same original Raw."""
     try:
@@ -257,13 +286,16 @@ def _same_resource_projection_except_host_clock(stored_json: str, expected_json:
         stored, expected = json.loads(stored_json), json.loads(expected_json)
         if _resources_json(stored) != stored_json or len(stored) != len(expected):
             return False
-        observed = datetime.fromtimestamp(observed_at_ns // 1_000_000_000, UTC).replace(tzinfo=None)
-        # The native receipt retains UTC, without the host time zone. The old
-        # nearest-year resolver can switch at most once across all valid UTC
-        # offsets. For Feb 29 the switch may be between a leap year and no value.
-        max_offset = timedelta(days=1) - datetime.resolution
-        references = (observed - max_offset, observed + max_offset)
+        connection_times: dict[str, str | None] = {}
+        reconcile_connection_times = False
         for old, new in zip(stored, expected, strict=True):
+            raw_time = new.get("raw_time")
+            is_connection_record = type(raw_time) is str and new.get("connection_time") == raw_time
+            stored_time = old.get("resolved_time")
+            if is_connection_record:
+                if raw_time in connection_times and connection_times[raw_time] != stored_time:
+                    return False
+                connection_times[raw_time] = stored_time
             if _resources_json([old]) == _resources_json([new]):
                 continue
             for entry in (old, new):
@@ -272,19 +304,17 @@ def _same_resource_projection_except_host_clock(stored_json: str, expected_json:
                         or datetime.fromisoformat(value).isoformat(timespec="seconds") != value):
                     return False
                 del entry["updated_at"]
-            if old.get("resolved_time") != new.get("resolved_time"):
-                raw_time = new.get("raw_time")
-                if type(raw_time) is not str or new.get("connection_time") != raw_time:
+            if stored_time != new.get("resolved_time"):
+                if not is_connection_record:
                     return False
-                allowed = {resolve_connection_record_time(raw_time, reference) for reference in references}
                 for entry in (old, new):
                     if "resolved_time" in entry and type(entry["resolved_time"]) is not str:
                         return False
-                    if entry.pop("resolved_time", None) not in allowed:
-                        return False
+                    entry.pop("resolved_time", None)
+                reconcile_connection_times = True
             if _resources_json([old]) != _resources_json([new]):
                 return False
-        return True
+        return not reconcile_connection_times or _has_common_connection_reference(connection_times, observed_at_ns)
     except (TypeError, ValueError, AttributeError):
         return False
 
