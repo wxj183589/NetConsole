@@ -8,6 +8,7 @@ from netconsole.backend.v2_product_quick_ping_batch import parse_quick_ping_batc
 from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
 from netconsole.core.v2_integer_identity import encode_id
 from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
+from netconsole.repositories.v2_switch_collection_admission import require_switch_device_available
 
 
 SWITCH_CYCLE_OWNERS = {"SWITCH_LLDP": "switch_lldp", "SWITCH_PORT_INVENTORY": "switch_port_inventory"}
@@ -40,12 +41,13 @@ def reserve_ground_switch_cycle(service, runtime, targets):
         raise PermissionError("current Ground switch owner unavailable")
     credentials = ProductSshCredentialStore(runtime)
     previews = {}
-    with runtime.hold_site() as (site, _, __), site.transaction_guard():
+    with runtime.hold_site() as (site, _, __), site.transaction_guard(), runtime.hold_local_source(site) as source:
         for device, address in dict.fromkeys((device, address) for _, device, address in targets):
             target = preview_runtime_target(site, device, address)
             if target.kind != "switch":
                 raise PermissionError("Ground switch selection requires a current switch")
             confirmed_switch_port_vendor(site, device)
+            require_switch_device_available(site, source_id=source.source_id, generation_id=source.generation_id, device_id=device)
             previews[device, address] = target
     for target in previews.values():
         status = credentials.status(target.device_id, target.address_id)

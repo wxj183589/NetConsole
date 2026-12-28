@@ -24,6 +24,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
 )
 from netconsole.repositories.v2_persistent_switch_lldp import _qualify, _READ, read_switch_lldp_current, _lldp_transaction_guard
 from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target, preview_runtime_target
+from netconsole.repositories.v2_switch_collection_admission import require_switch_device_available
 
 
 @dataclass(frozen=True, slots=True)
@@ -420,12 +421,16 @@ class ProductRuntimeSwitchLldpCoordinator(RuntimeSwitchPreparations, RuntimeFini
         with runtime.hold_site() as (site, _, __):
             vendor = confirmed_switch_port_vendor(site, device_id)
         allocated = runtime.allocate_target(device_id, address_id, self.operation, expected_target=expected_target)
-        with runtime.hold_site() as (site, root, held), runtime.hold_local_source(site) as identity:
+        with runtime.hold_site() as (site, root, held), site.transaction_guard(), runtime.hold_local_source(site) as identity:
             target = resolve_runtime_target(site, device_id, address_id, source_id=identity.source_id, generation_id=identity.generation_id)
             if target != allocated or target.kind != preview.kind or (target.address, target.role) != (preview.address, preview.role):
                 raise PermissionError("runtime LLDP selected target changed during allocation")
             if confirmed_switch_port_vendor(site, device_id) != vendor:
                 raise PermissionError("runtime LLDP confirmed vendor changed during allocation")
+            require_switch_device_available(
+                site, source_id=target.source_id, generation_id=target.generation_id, device_id=device_id,
+                parent_child_scope=(parent_child[0], self.operation, address_id) if parent_child is not None else None,
+            )
             qualify_runtime_switch_lldp(site)
             request = IntegerTracksideSwitchRequest(
                 site.site_id, target.source_id, target.generation_id, target.local_device_id,
@@ -439,7 +444,7 @@ class ProductRuntimeSwitchLldpCoordinator(RuntimeSwitchPreparations, RuntimeFini
                 if on_admitted is not None:
                     on_admitted(admitted)
             else:
-                child_ref, admit, expected_role, expected_address = parent_child
+                _, child_ref, admit, expected_role, expected_address = parent_child
                 parent_admission = admit(target.source_id, target.generation_id)
                 admitted = getattr(parent_admission, "admission", None)
                 if (getattr(parent_admission, "child_ref", None) != child_ref
@@ -490,7 +495,7 @@ class ProductRuntimeSwitchLldpCoordinator(RuntimeSwitchPreparations, RuntimeFini
             raise PermissionError("LLDP target is not ready in frozen Static scope")
         return self._prepare_bound_switch(
             device_id, address_id, request_id,
-            parent_child=(child_ref, admit, addresses[0].role, addresses[0].address),
+            parent_child=(parent_task_id, child_ref, admit, addresses[0].role, addresses[0].address),
         )
 
     def read_current(self, *, device_id, address_id, limit, cursor):

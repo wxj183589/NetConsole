@@ -24,9 +24,13 @@ from netconsole.backend.v2_product_switch_port_history import read_exact_switch_
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
-from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    admit_collection_task, finish_collection_task, read_collection_history_task, read_collection_raw_evidence,
+    read_collection_task, transition_collection_task,
+)
 from netconsole.repositories.v2_persistent_device_import import create_device_import, preview_device_import
 from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
+from netconsole.repositories.v2_switch_collection_admission import require_switch_device_available
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 from test_v2_persistent_switch_lldp import _END, _HEADER, _ROW
 from test_v2_persistent_switch_ports import _INTERFACE, _LLDP, _OPTICAL
@@ -120,7 +124,7 @@ def test_ground_switch_cycle_reads_native_history_and_retries_exact_stop(ordinar
 
     class Credentials:
         def __init__(self, runtime):
-            assert runtime is f.runtime
+            assert runtime.enrollment == f.runtime.enrollment
 
         def status(self, selected_device, selected_address):
             credential_status.append((selected_device, selected_address))
@@ -186,6 +190,26 @@ def test_ground_switch_cycle_reads_native_history_and_retries_exact_stop(ordinar
         assert cycle.stop() is False
         with pytest.raises(RuntimeError, match="occupied"):
             service.reserve_cycle(parsed)
+        original = cycle._cycle._attempt.admission
+        with f.runtime.hold_site() as (site, _, __):
+            prior_task = read_collection_task(site, original.task_id)
+            prior_history = read_collection_history_task(site, original.task_id)
+            assert prior_task.state == prior_history.outcome == "DRAIN_UNCONFIRMED"
+            assert prior_history.raw_receipt_sha256
+        cold = admission.ProductRuntimeAdmission(f.runtime._selection, f.runtime._receipt, "c" * 32)
+        cold_lldp = ProductRuntimeSwitchLldpCoordinator(cold, _LLDP_OPERATION, budget=budget, sample=sample)
+        cold_ports = ProductRuntimeSwitchPortCoordinator(cold, _PORT_OPERATION, budget=budget, sample=sample)
+        cold_service = CatalogSwitchCollectionService(view, scheduler, lldp_owner=cold_lldp, port_owner=cold_ports)
+        with pytest.raises(RuntimeError, match="confirmed drain"):
+            ground.reserve_ground_switch_cycle(cold_service, cold, ((_PORT_OPERATION, device, primary),))
+        with pytest.raises(RuntimeError, match="confirmed drain"):
+            cold_service.prepare(_PORT_OPERATION, device, primary, "f" * 32)
+        with pytest.raises(RuntimeError, match="confirmed drain"):
+            cold_service.prepare(_LLDP_OPERATION, device, address, "d" * 32)
+        with cold.hold_site() as (site, _, __):
+            assert read_collection_task(site, original.task_id) == prior_task
+            assert read_collection_history_task(site, original.task_id) == prior_history
+        assert len(connections) == 4
         exit_confirmed = True
         assert cycle.stop() is True
         recovered = cycle.last_round_items()
@@ -195,12 +219,35 @@ def test_ground_switch_cycle_reads_native_history_and_retries_exact_stop(ordinar
         with f.runtime.hold_site() as (site, _, __):
             indexed, raw, _ = read_collection_raw_evidence(site, recovered[1]["task_id"])
         assert indexed.raw_receipt_sha256 == recovered[1]["raw_receipt_sha256"] and raw
-        successor = ground.reserve_ground_switch_cycle(service, f.runtime, parsed)
+        successor = ground.reserve_ground_switch_cycle(cold_service, cold, parsed)
         assert cycle.stop() is True
         with pytest.raises(PermissionError, match="reserved"):
-            service.prepare(_LLDP_OPERATION, device, address, "e" * 32)
+            cold_service.prepare(_LLDP_OPERATION, device, address, "e" * 32)
         assert successor.stop() is True
         assert len(connections) == 4
+
+
+def test_switch_admission_blocks_unfinished_same_source_device(ordinary):  # noqa: F811
+    f = ordinary
+    device = f.site.register_device("Orphaned switch", kind="switch")
+    address = f.site.register_management_address(device, "PRIMARY", "192.0.2.69")
+    with f.runtime.hold_site() as (site, _, __), f.runtime.hold_local_source(site) as local:
+        scope = {"source_id": local.source_id, "generation_id": local.generation_id, "device_id": device}
+        original = admit_collection_task(site, operation=_PORT_OPERATION, session_id=None, address_id=address,
+                                         role="PRIMARY", **scope)
+        for current, following in (("ADMITTED", "DISPATCH_CLAIMED"), ("DISPATCH_CLAIMED", "RUNNING")):
+            with pytest.raises(RuntimeError, match="confirmed drain"):
+                require_switch_device_available(site, **scope)
+            transition_collection_task(site, original, expected=current, state=following)
+        with pytest.raises(RuntimeError, match="confirmed drain"):
+            require_switch_device_available(site, **scope)
+        require_switch_device_available(site, **{**scope, "device_id": f.ap})
+        require_switch_device_available(site, **{**scope, "source_id": local.source_id + 1})
+        require_switch_device_available(site, **{**scope, "generation_id": local.generation_id + 1})
+        assert read_collection_task(site, original.task_id).state == "RUNNING"
+        assert read_collection_history_task(site, original.task_id) is None
+        finish_collection_task(site, original, outcome="FAILED", error_code="SYNTHETIC_CONFIRMED_FAILURE")
+        require_switch_device_available(site, **scope)
 
 
 @pytest.mark.parametrize("operation", [_LLDP_OPERATION, _PORT_OPERATION])
