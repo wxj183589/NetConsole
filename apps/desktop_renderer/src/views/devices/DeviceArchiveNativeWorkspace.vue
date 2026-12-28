@@ -18,7 +18,9 @@ import { identity, scopedDeviceArchiveRoute } from './deviceInventoryIdentity'
 import { useRouter } from 'vue-router'
 import DeviceGroupPanel from './DeviceGroupPanel.vue'
 import PeerSourceEnrollmentPanel from './PeerSourceEnrollmentPanel.vue'
-import { getV2CollectionHistory, getV2CollectionHistoryRawEvidence, type V2CollectionHistoryItem, type V2CollectionHistoryOperation } from '../../api/v2CollectionHistory'
+import { getV2CollectionHistory, getV2CollectionHistoryRawEvidence, getV2PersistedTaskRawEvidence, type V2CollectionHistoryItem, type V2CollectionHistoryOperation } from '../../api/v2CollectionHistory'
+import type { IntegerWireId } from '../../api/v2IntegerCatalog'
+import { readPersistedTaskHistory, taskHistoryStates } from '../../api/v2PersistentTaskHistory'
 
 const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; siteName: string; focusedDeviceId?:string;archiveEditable?:boolean; peerSourceEnabled?:boolean;portCreateEnabled?:boolean;fitApControllerCreateEnabled?:boolean;fitApControllerReplaceEnabled?:boolean }>()
 const {
@@ -123,10 +125,19 @@ const historyChoices = computed(() => [{ value: 'HEARTBEAT' as const, label: 'He
 const historyAddress = ref('')
 const historyOperation = ref<V2CollectionHistoryOperation>('HEARTBEAT')
 const addressChoices = computed(() => (detail.value?.addresses.items || []).filter(a => ['PRIMARY', 'BACKUP'].includes(a.role)))
-const historyItems = ref<V2CollectionHistoryItem[]>([])
+interface ArchiveHistoryItem {
+  taskId: string
+  sessionId: string
+  recordedAtNs: string | null
+  label: string
+  factCount: number | null
+  receipt: string | null
+}
+const historyItems = ref<ArchiveHistoryItem[]>([])
 const historyState = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
 const historyError = ref('')
 const historyMore = ref(false)
+let lldpCursor: IntegerWireId | null = null
 const rawPreview = ref<{ bytes: number; text: string; truncated: boolean }>()
 const rawBusy = ref(false)
 const savingRaw = ref('')
@@ -153,6 +164,7 @@ function resetEvidence(preserveHistory = false) {
   historyState.value = 'idle'
   historyError.value = ''
   historyMore.value = false
+  lldpCursor = null
   rawPreview.value = undefined
   rawBusy.value = false
   rawSaveNotice.value = ''
@@ -172,11 +184,12 @@ function currentTarget() {
   const address = addressChoices.value.find(item => identity(item.address_id) === historyAddress.value)
   if (!device || !address || identity(device.device_id) !== selected.value
     || !historyChoices.value.some(item => item.value === historyOperation.value)) return undefined
-  const role = address.role === 'PRIMARY' || address.role === 'BACKUP'
-    ? address.role as 'PRIMARY' | 'BACKUP'
-    : undefined
-  return { siteId: props.expectedSiteId, launchId: props.expectedLaunchId, deviceId: selected.value,
-    addressId: historyAddress.value, operation: historyOperation.value, role }
+  if (address.role !== 'PRIMARY' && address.role !== 'BACKUP') return undefined
+  return {
+    collection: { siteId: props.expectedSiteId, launchId: props.expectedLaunchId, deviceId: selected.value,
+      addressId: historyAddress.value, operation: historyOperation.value, role: address.role },
+    persisted: { deviceId: device.device_id, addressId: address.address_id, role: address.role },
+  } as const
 }
 function refresh() { void loadOrganizations(); void load(true) }
 const exportBusy = ref(false)
@@ -208,24 +221,45 @@ async function exportArchive(format: 'csv' | 'xlsx' = 'csv') {
 
 
 async function loadHistory(nextPage = false) {
-  const target = currentTarget()
-  if (!target || historyState.value === 'loading') return
+  const selection = currentTarget()
+  if (!selection || historyState.value === 'loading') return
+  const target = selection.collection
   const last = nextPage ? historyItems.value.at(-1) : undefined
   if (nextPage && (!last || !historyMore.value)) return
   const previousItems = nextPage ? [...historyItems.value] : []
+  const cursor = nextPage ? lldpCursor : null
   const key = historyKey.value
   resetEvidence(nextPage)
   const request = historyRequest = new AbortController()
   historyState.value = 'loading'
+  const stillCurrent = () => !request.signal.aborted && historyRequest === request && key === historyKey.value
   try {
+    if (target.operation === 'SWITCH_LLDP') {
+      const { siteId, launchId } = target
+      const page = await readPersistedTaskHistory({ siteId, launchId }, {
+        operation: target.operation, state: '', cursor, target: selection.persisted, signal: request.signal,
+      })
+      if (!stillCurrent()) return
+      historyItems.value = [...previousItems, ...page.items.map(row => ({
+        taskId: identity(row.task_id), sessionId: identity(row.session_id),
+        recordedAtNs: row.completed_at_ns === null ? null : identity(row.completed_at_ns),
+        label: row.outcome && Object.hasOwn(outcomeLabels, row.outcome)
+          ? outcomeLabels[row.outcome as keyof typeof outcomeLabels] : taskHistoryStates[row.state],
+        factCount: row.fact_count, receipt: row.raw_receipt_sha256 ?? null,
+      }))]
+      lldpCursor = page.next_cursor
+      historyMore.value = lldpCursor !== null
+      historyState.value = 'ready'
+      return
+    }
     const result = await getV2CollectionHistory(target, {
-      ...(last ? { afterObservedAtNs: last.observed_at_ns, afterTaskId: last.task_id } : {}), limit: 20, signal: request.signal,
+      ...(last?.recordedAtNs ? { afterObservedAtNs: last.recordedAtNs, afterTaskId: last.taskId } : {}), limit: 20, signal: request.signal,
     })
-    if (request.signal.aborted || historyRequest !== request || key !== historyKey.value) return
+    if (!stillCurrent()) return
     if (identity(result.site_id) !== target.siteId || result.launch_id !== target.launchId || result.operation !== target.operation
       || identity(result.device_id) !== target.deviceId || identity(result.address_id) !== target.addressId
       || result.evidence !== 'COMMITTED_RAW_AND_CURRENT_INDEX' || !Array.isArray(result.items) || result.items.length > 20) throw new Error('档案历史范围已变化')
-    let previous = last ? [BigInt(identity(last.observed_at_ns)), BigInt(identity(last.task_id))] : [0n, 0n]
+    let previous = last?.recordedAtNs ? [BigInt(last.recordedAtNs), BigInt(last.taskId)] : [0n, 0n]
     for (const item of result.items) {
       const stamp = BigInt(identity(item.observed_at_ns)), task = BigInt(identity(item.task_id))
         if (identity(item.site_id) !== target.siteId || identity(item.device_id) !== target.deviceId || identity(item.address_id) !== target.addressId
@@ -235,18 +269,21 @@ async function loadHistory(nextPage = false) {
         || stamp < previous[0] || stamp === previous[0] && task <= previous[1]) throw new Error('档案历史记录身份或时间无效')
       previous = [stamp, task]
     }
-    historyItems.value = nextPage ? [...previousItems, ...result.items] : result.items
+    historyItems.value = [...previousItems, ...result.items.map(item => ({
+      taskId: identity(item.task_id), sessionId: identity(item.session_id), recordedAtNs: identity(item.observed_at_ns),
+      label: outcomeLabels[item.outcome], factCount: item.fact_count, receipt: item.raw_receipt_sha256,
+    }))]
     historyMore.value = result.next_cursor !== null && result.next_cursor !== undefined
     historyState.value = 'ready'
   } catch {
-    if (!request.signal.aborted && historyRequest === request && key === historyKey.value) {
+    if (stillCurrent()) {
       historyState.value = 'error'; historyError.value = '此设备地址的采集档案不可读取或无法核实。'
     }
   }
 }
-async function readRaw(item: V2CollectionHistoryItem) {
-  const target = currentTarget()
-  if (!target || rawBusy.value || !historyItems.value.includes(item) || !item.raw_receipt_sha256) return
+async function readRaw(item: ArchiveHistoryItem) {
+  const target = currentTarget()?.collection
+  if (!target || rawBusy.value || !historyItems.value.includes(item) || !item.receipt) return
   const key = historyKey.value
   rawRequest?.abort()
   const request = rawRequest = new AbortController()
@@ -254,18 +291,20 @@ async function readRaw(item: V2CollectionHistoryItem) {
   rawPreview.value = undefined
   historyError.value = ''
   try {
-    const payload = await getV2CollectionHistoryRawEvidence(target, identity(item.task_id), item.raw_receipt_sha256, request.signal)
+    const payload = target.operation === 'SWITCH_LLDP'
+      ? await getV2PersistedTaskRawEvidence({ siteId: target.siteId, launchId: target.launchId },
+        item.taskId, item.sessionId, item.receipt, request.signal)
+      : await getV2CollectionHistoryRawEvidence(target, item.taskId, item.receipt, request.signal)
     if (request.signal.aborted || rawRequest !== request || key !== historyKey.value) return
     rawPreview.value = { bytes: payload.byteLength, text: new TextDecoder().decode(payload.slice(0, 8192)), truncated: payload.byteLength > 8192 }
   } catch {
     if (!request.signal.aborted && rawRequest === request && key === historyKey.value) historyError.value = '原始证据未能核实，未显示。'
   } finally { if (rawRequest === request) { rawRequest = undefined; rawBusy.value = false } }
 }
-async function saveRaw(item: V2CollectionHistoryItem) {
-  const target = currentTarget()
-  const receipt = item.raw_receipt_sha256
+async function saveRaw(item: ArchiveHistoryItem) {
+  const target = currentTarget()?.collection
+  const { taskId: task, sessionId, receipt } = item
   if (!target || savingRaw.value || historyState.value === 'loading' || !historyItems.value.includes(item) || !receipt) return
-  const task = identity(item.task_id)
   const key = historyKey.value
   const revision = ++rawSaveRevision
   const current = () => key === historyKey.value && historyItems.value.includes(item)
@@ -275,7 +314,7 @@ async function saveRaw(item: V2CollectionHistoryItem) {
   try {
     const result = await downloadBackendResource({
       apiPath: `/api/v2/integer/tasks/history/${task}/raw`,
-      query: { site_id: target.siteId, requested_launch_id: target.launchId, session_id: identity(item.session_id), receipt_sha256: receipt },
+      query: { site_id: target.siteId, requested_launch_id: target.launchId, session_id: sessionId, receipt_sha256: receipt },
       suggestedName: `NetConsole-V2-${target.operation}-${task}.raw`,
     })
     if (!current()) return
@@ -408,10 +447,10 @@ async function saveRaw(item: V2CollectionHistoryItem) {
               <el-alert v-if="historyError" type="warning" :title="historyError" :closable="false" />
               <p v-if="historyState === 'ready' && !historyItems.length">此范围暂无已索引采集档案。</p>
               <ul v-if="historyItems.length" data-testid="archive-history-records">
-                <li v-for="item in historyItems" :key="item.task_id">
-                  {{ time(item.observed_at_ns) }} · {{ outcomeLabels[item.outcome] }} · 事实 {{ item.fact_count ?? '未确认' }} 条
-                  <el-button v-if="item.raw_receipt_sha256" link :disabled="rawBusy" @click="readRaw(item)">查看原始证据</el-button>
-                  <el-button v-if="item.raw_receipt_sha256" link :loading="savingRaw === identity(item.task_id)"
+                <li v-for="item in historyItems" :key="item.taskId">
+                  {{ item.recordedAtNs === null ? '完成时间未记录' : time(item.recordedAtNs) }} · {{ item.label }} · 事实 {{ item.factCount ?? '未确认' }} 条
+                  <el-button v-if="item.receipt" link :disabled="rawBusy" @click="readRaw(item)">查看原始证据</el-button>
+                  <el-button v-if="item.receipt" link :loading="savingRaw === item.taskId"
                     :disabled="!!savingRaw || historyState === 'loading'" @click="saveRaw(item)">保存完整 Raw</el-button>
                 </li>
               </ul>
