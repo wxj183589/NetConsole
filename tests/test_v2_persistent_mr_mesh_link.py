@@ -2356,8 +2356,50 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         group=TestClient(app).get(cycle_path,params=cycle_params).json()
         assert group["active"] and len(group["members"])==2 and group["rounds_started"]==2
         assert {m["target"]["device_id"] for m in group["members"]}=={target["device_id"],target2["device_id"]}
-        assert all("online_session_id" not in member for member in group["members"])
+        group_ids = [member["online_session_id"] for member in group["members"]]
+        assert len(set(group_ids)) == 2 and all(value.isdecimal() for value in group_ids)
         assert all(m["active"] and m["state"]=="running" for m in group["members"])
+
+        # A sibling's legitimate History rollback journal exists until its
+        # transaction ends. The other member must wait on the shared writer gate.
+        from threading import Thread
+        probe_owner = owner.cycle._members[0]._current[1]
+        entered_reserve, finished_reserve = Event(), Event()
+        probe_errors = []
+
+        @contextmanager
+        def reserve_with_probe(*args, **kwargs):
+            with reserve(*args, **kwargs) as held:
+                entered_reserve.set()
+                yield held
+
+        def check_sibling_scope():
+            try:
+                with probe_owner._reserve():
+                    pass
+            except Exception as exc:
+                probe_errors.append(exc)
+            finally:
+                finished_reserve.set()
+
+        with monkeypatch.context() as isolated:
+            isolated.setattr(approvals, "_reserve_persistent_v2_collector", reserve_with_probe)
+            history_db = site.directory / "history.sqlite3"
+            gate = admission.pins.reservation.runtime_guard.transaction_gate
+            with gate, closing(connect(history_db)) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                writer.execute("UPDATE site_meta SET version=version+1")
+                assert history_db.with_name(history_db.name + "-journal").is_file()
+                probe_thread = Thread(target=check_sibling_scope)
+                probe_thread.start()
+                try:
+                    assert entered_reserve.wait(3)
+                    overlapping_probe_rejected = finished_reserve.wait(0.1)
+                finally:
+                    writer.rollback()
+            probe_thread.join(3)
+            assert not overlapping_probe_rejected and finished_reserve.is_set() and not probe_errors, probe_errors
+
         with pytest.raises(PermissionError):owner.prepare(int(target["device_id"]),int(target["address_id"]),"1"*32)
         third=site.register_device("third-cycle-mr",kind="mr")
         third_addr=site.register_management_address(third,"PRIMARY","192.0.2.64")
@@ -2366,7 +2408,6 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         # Exercise actual private owner lock contention immediately after a
         # real native command future returns. Never fabricate receipt/Task
         # success: first exact proof must report busy, second uses real data.
-        from threading import Thread
         original_proof=cycles.ProductMeshCycle._prove_terminal
         contention_seen=Event()
         def with_transient_native_lock(member,native_owner,selected_target):
@@ -2409,12 +2450,65 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         stopped=TestClient(app).post(cycle_path+"/stop",params=cycle_params|{"cycle_id":"f"*32})
         assert stopped.status_code in (200,202)
         group=wait_for(lambda snap:not snap["active"])
-        assert group["state"]=="stopped" and group["rounds_completed"]==2 and owner.cycle.shutdown_drained
+        assert group["state"]=="stopped" and group["rounds_completed"]==2 and owner.cycle.shutdown_drained, group
         assert contention_seen.is_set() and read_contention.is_set()
         for member in group["members"]:
             assert member["last"]["outcome"]=="RAW_ONLY"
             evidence=owner.read_collection_evidence(int(member["last"]["task_id"]))
             assert evidence.payload==_RESPONSE and evidence.item.raw_receipt_sha256==member["last"]["raw_receipt_sha256"]
+
+        pair_url = f"{cycle_path}/sessions/groups/{launch}/{'f' * 32}"
+        with monkeypatch.context() as isolated:
+            isolated.setattr(cycles, "ProductSshCredentialStore", lambda *_: pytest.fail("group replay opened credentials"))
+            with TestClient(cold_app) as cold:
+                cold.headers["x-test-session"] = "fixture"
+                pair = cold.get(pair_url, params=cold_scope)
+                assert pair.status_code == 200 and pair.headers["cache-control"] == "no-store", pair.text
+                groups = pair.json()
+                assert (groups["origin_launch_id"], groups["cycle_id"]) == (launch, "f" * 32)
+                assert [item["online_session_id"] for item in groups["members"]] == group_ids
+                assert [item["target"] for item in groups["members"]] == [target, target2]
+                assert cold.get(pair_url.replace(launch, cold_launch), params=cold_scope).status_code == 404
+                assert cold.get(pair_url.replace("f" * 32, "2" * 32), params=cold_scope).status_code == 404
+                for member, result in zip(groups["members"], group["members"], strict=True):
+                    detail = cold.get(f"{cycle_path}/sessions/{member['online_session_id']}", params=cold_scope).json()
+                    row, = detail["items"]
+                    assert row["confirmed"] and row["raw_receipt_sha256"] == result["last"]["raw_receipt_sha256"]
+                    assert (row["task_id"], row["session_id"]) == (result["last"]["task_id"], result["last"]["session_id"])
+                    exact_raw = cold.get(f"{history_url}/{row['task_id']}/result/raw", params=cold_scope | {
+                        key: member["target"][key] for key in ("device_id", "address_id", "role")
+                    } | {"session_id": row["session_id"], "receipt_sha256": row["raw_receipt_sha256"]})
+                    assert exact_raw.status_code == 200 and exact_raw.content == _RESPONSE, exact_raw.text
+                assert cold.get(cycle_path, params=cold_scope).json()["state"] == "idle"
+            assert not cold_owner._prepared
+
+        # The already-started first thread is still behind the group gate.
+        # A second worker start failure must close both durable members without dispatch.
+        failed_group_id = "c0" * 16
+        thread_starts = 0
+
+        def start_cycle_thread(*args, **kwargs):
+            nonlocal thread_starts
+            thread_starts += 1
+            thread = Thread(*args, **kwargs)
+            if thread_starts == 2:
+                def reject_start():
+                    raise RuntimeError("fixture second worker failed to start")
+                thread.start = reject_start
+            return thread
+
+        with monkeypatch.context() as isolated:
+            isolated.setattr(cycles, "Thread", start_cycle_thread)
+            assert start_group([target, target2], failed_group_id) == "failed"
+        failed_group = wait_for(lambda snap: not snap["active"])
+        assert owner.cycle.shutdown_drained and not owner._cycle_reservations
+        assert failed_group["state"] == "failed" and failed_group["rounds_started"] == 0
+        failed_pair = TestClient(app).get(f"{cycle_path}/sessions/groups/{launch}/{failed_group_id}", params=cycle_params).json()
+        assert [member["state"] for member in failed_pair["members"]] == ["STOPPED", "FAILED"]
+        for member in failed_pair["members"]:
+            response = TestClient(app).get(f"{cycle_path}/sessions/{member['online_session_id']}", params=cycle_params)
+            assert response.status_code == 200 and response.json()["items"] == []
+        assert start_group([target, target2], failed_group_id) == "failed"
 
         assert TestClient(app).get("/api/v2/integer/history-index/mr-mesh",params=history_params | {"role":"PRIMARY"}).status_code==403
         raw_path=site.directory/"raw"/f"mr_mesh_link/session-{item['session_id']}/1.raw"

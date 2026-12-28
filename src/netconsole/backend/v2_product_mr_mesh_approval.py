@@ -110,8 +110,9 @@ def reserve_mr_mesh_scope(slot):
         root.acl.check(handle, protected=False)
         if f"{int(identity.volume):016x}" != root.volume_id or bytes(identity.file_id).hex() != slot.history_file_id:
             raise PermissionError("MR Mesh-Link owner History differs from approval")
-        _no_live_journals(history)
-        _rollback_header(next(root.api.snapshot_chunks(handle, root.api.snapshot_length(handle, 1 << 50)), b""))
+        with site.transaction_guard():
+            _no_live_journals(history)
+            _rollback_header(next(root.api.snapshot_chunks(handle, root.api.snapshot_length(handle, 1 << 50)), b""))
         yield site
 
 
