@@ -68,6 +68,63 @@ describe('native vehicle History V2 timeline adapter', () => {
     expect(event.details).not.toHaveProperty('rtt_ms')
   })
 
+  it('shows matched fleet and Heartbeat RTT, including zero', () => {
+    const heartbeat = item('2026-12-22T12:34:56.123Z')
+    heartbeat.fact = { kind: 'HEARTBEAT', outcome: 'REPLY', rtt_ms: 0, receipt_sha256: 'b'.repeat(64),
+      origin: 'NATIVE_CAPTURE', task_id: '31', sequence: '1', run_id: '32' }
+    heartbeat.raw_ref = { ...heartbeat.raw_ref, kind: 'HEARTBEAT', sequence: '1' }
+
+    expect(nativeVehicleHistoryTimelineEvent(heartbeat).label).toBe('HEARTBEAT · REPLY · T-071 · RTT 0 ms')
+    heartbeat.fact = { ...heartbeat.fact, outcome: 'NO_REPLY', rtt_ms: null }
+    expect(nativeVehicleHistoryTimelineEvent(heartbeat).label).toBe('HEARTBEAT · NO_REPLY · T-071')
+  })
+
+  function mrItem(kind: 'MR_MESH_LINK' | 'MR_MESH_SWITCH_HISTORY' | 'MR_CHANNEL_BUSY', observations: Record<string, unknown>[]): NativeVehicleHistoryItem {
+    const base = item('2026-12-22T12:34:56.123456789Z')
+    return {
+      ...base,
+      fact: { kind, outcome: 'OBSERVED', receipt_sha256: 'c'.repeat(64), origin: 'NATIVE_CAPTURE',
+        observation_semantics: 'OBSERVATION_ONLY', task_id: '33', session_id: '34', source_id: '5', generation_id: '6', observations },
+      raw_ref: { kind, task_id: '33', collection_id: '34', receipt_sha256: 'c'.repeat(64), raw_locator: 'mr/session-34/1.raw' },
+    }
+  }
+
+  it('keeps assignment conflicts visible and summarizes only reported active link RSSI', () => {
+    const mesh = mrItem('MR_MESH_LINK', [
+      { reported_link_state: 'Active(ax)', rssi: -60 }, { reported_link_state: 'ACTIVE', rssi: 0 },
+      { reported_link_state: 'ACTIVE', rssi: null }, { reported_link_state: 'STANDBY', rssi: -99 },
+      { reported_link_state: 'ACTIVE_UNKNOWN', rssi: -101 },
+    ])
+    mesh.vehicle_location = { status: 'AMBIGUOUS', fleet_code: null, vehicle_id: null, assignment_ids: ['81', '82'] }
+    const event = nativeVehicleHistoryTimelineEvent(mesh)
+
+    expect(event.label).toBe('MR_MESH_LINK · OBSERVED · 归属冲突 · 主链路 RSSI 2/3 条 · 平均 -30 · 最低 -60')
+    expect(event.details?.assignment_status).toBe('AMBIGUOUS')
+    expect(event.raw_reference).toMatchObject({ task_id: '33', collection_id: '34', receipt_sha256: 'c'.repeat(64) })
+    if (!('observations' in mesh.fact)) throw new Error('expected MR observation')
+    mesh.fact = { ...mesh.fact, outcome: 'RAW_ONLY', observations: [] }
+    expect(nativeVehicleHistoryTimelineEvent(mesh).label).toBe('MR_MESH_LINK · RAW_ONLY · 归属冲突 · 仅 Raw')
+  })
+
+  it('shows switch evidence with device-reported time and keeps the receive-time marker', () => {
+    const event = nativeVehicleHistoryTimelineEvent(mrItem('MR_MESH_SWITCH_HISTORY', [
+      { reported_switched_at: '12-31 23:59:59', peer_mac: 'abcd-ef01-2345', in_rssi: 54, out_rssi: 0 },
+      { reported_switched_at: '01-01 00:00:00', in_rssi: 56, out_rssi: 51 },
+    ]))
+
+    expect(event.label).toContain('2 条切换观测 · 首条 设备报告时间 12-31 23:59:59 / 对端 abcd-ef01-2345 / In RSSI 54 / Out RSSI 0')
+    expect(event.timestamp).toBe('2026-12-22T12:34:56.123456789Z')
+    expect(event.time_semantic).toBe('receive_time')
+  })
+
+  it('reports channel utilization peaks while distinguishing zero and missing data', () => {
+    const busy = mrItem('MR_CHANNEL_BUSY', [{ tx_busy: 0, rx_busy: null }, { tx_busy: 15 }])
+    busy.vehicle_location = { status: 'UNASSIGNED', fleet_code: null, vehicle_id: null, assignment_ids: [] }
+    expect(nativeVehicleHistoryTimelineEvent(busy).label).toContain('未归属 · 2 条信道观测 · TxBusy 最大 15% · RxBusy 最大 未报告')
+    expect(nativeVehicleHistoryTimelineEvent(mrItem('MR_CHANNEL_BUSY', [{ tx_busy: 0, rx_busy: 0 }])).label)
+      .toContain('TxBusy 最大 0% · RxBusy 最大 0%')
+  })
+
   it('rejects invalid UTC timestamps and page intervals outside the query', () => {
     expect(() => nativeVehicleHistoryTimelineEvent(item('2026-02-30T12:34:56Z'))).toThrow('receive time is invalid')
     expect(() => nativeVehicleHistoryTimelineEvent(item('2026-12-22T12:34:56.1234567890Z'))).toThrow('receive time is invalid')
