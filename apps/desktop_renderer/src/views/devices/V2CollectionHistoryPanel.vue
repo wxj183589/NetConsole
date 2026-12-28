@@ -549,7 +549,8 @@ async function replay(item: HistoryItem) {
   if(nativeMrArchiveMode.value&&!nativeMrBinding)return
   const persistedBinding = persistedPortRawBinding(item)
   if (showingPersistedPorts.value && !persistedBinding) return
-  if (persistedBinding && switchHistoryLoading.value !== item.task_id && String(switchHistory.value?.task_id) !== item.task_id) clearSwitchHistory()
+  if ((props.operation === 'SWITCH_LLDP' || props.operation === 'SWITCH_PORT_INVENTORY')
+      && switchHistoryLoading.value !== item.task_id && String(switchHistory.value?.task_id) !== item.task_id) clearSwitchHistory()
   rawRequest?.abort()
   const request=rawRequest=new AbortController()
   const stillCurrent=()=>current===epoch&&rawRequest===request&&!request.signal.aborted&&items.value.includes(item)
@@ -647,7 +648,7 @@ function persistedSwitchRow(item: HistoryItem): PersistedTaskRow {
 async function openSwitchHistory(item: HistoryItem) {
   if ((props.operation !== 'SWITCH_LLDP' && props.operation !== 'SWITCH_PORT_INVENTORY') || state.value === 'loading' || !items.value.includes(item)) return
   if (showingPersistedPorts.value && !persistedPortRawBinding(item)) return
-  if (showingPersistedPorts.value && replaying.value !== item.task_id && rawPreview.value?.taskId !== item.task_id) {
+  if (replaying.value !== item.task_id && rawPreview.value?.taskId !== item.task_id) {
     rawRequest?.abort()
     rawRequest = undefined
     rawPreview.value = undefined
