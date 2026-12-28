@@ -95,7 +95,8 @@ def test_device_diagnostic_accepts_registered_h3c_mobile_router_profile(monkeypa
     }
 
 
-def test_product_reopens_raw_only_diagnostic_at_exact_address(ordinary, monkeypatch, tmp_path):
+@pytest.mark.parametrize(("outcome", "fact_count"), [("OBSERVED", 1), ("RAW_ONLY", None)])
+def test_product_reopens_diagnostic_at_exact_address(ordinary, monkeypatch, tmp_path, outcome, fact_count):
     site = ordinary.site
     schema_backup = tmp_path / "diagnostic-schema-backup"
     schema_backup.mkdir()
@@ -118,6 +119,8 @@ def test_product_reopens_raw_only_diagnostic_at_exact_address(ordinary, monkeypa
         host = "192.0.2.82"
 
         def send_command_timing(self, command, **_kwargs):
+            if fact_count is not None and command == "display version":
+                return "H3C Comware Software, Version 7.1.070, Release 6607P20\r\nSwitch01 uptime is 1 day"
             return f"synthetic output for {command}"
 
     monkeypatch.setattr(capture, "runtime_mode", lambda: RuntimeMode.DESKTOP)
@@ -155,18 +158,35 @@ def test_product_reopens_raw_only_diagnostic_at_exact_address(ordinary, monkeypa
     scope = {"site_id": str(site.site_id), "requested_launch_id": ordinary.launch}
     target = {"device_id": str(device), "address_id": str(backup)}
     request_id = "b" * 32
+    state = "COMPLETED" if outcome == "OBSERVED" else outcome
 
     prepared = owner.prepare(device, backup, request_id)
     assert prepared["role"] == "BACKUP"
     owner.provide(request_id, prepared, 22, "fixture", "synthetic")
+    headers = {DESKTOP_SESSION_HEADER: "c" * 32}
     with open_product(ordinary.runtime, owner, ordinary.launch, "c" * 32) as app, TestClient(app) as client:
-        collected = client.post(endpoint, params=scope | target, headers={
-            DESKTOP_SESSION_HEADER: "c" * 32, "x-netconsole-device-diagnostic-request": request_id,
+        collected = client.post(endpoint, params=scope | target, headers=headers | {
+            "x-netconsole-device-diagnostic-request": request_id,
         })
         assert collected.status_code == 200, collected.text
         capture_result = collected.json()
-        assert capture_result["status"] == "raw_only"
+        assert (capture_result["status"], capture_result["count"]) == (outcome.lower(), fact_count)
         raw_before_restart = owner.read_collection_evidence(int(capture_result["task_id"])).payload
+        task_id = capture_result["task_id"]
+        task = client.get(f"/api/v2/integer/collection-tasks/{task_id}", params=scope, headers=headers)
+        assert task.status_code == 200, task.text
+        assert (task.json()["state"], task.json()["outcome"], task.json()["fact_count"]) == (state, outcome, fact_count)
+        index = client.get("/api/v2/integer/collection-history",
+                           params=scope | target | {"operation": operation}, headers=headers)
+        assert index.status_code == 200, index.text
+        item, = index.json()["items"]
+        assert (str(item["task_id"]), str(item["session_id"]), item["fact_count"], item["raw_receipt_sha256"]) == (
+            task_id, capture_result["session_id"], fact_count, capture_result["raw_receipt_sha256"],
+        )
+        readback = client.get(f"/api/v2/integer/collection-history/{task_id}/raw", params=scope, headers=headers)
+        assert readback.status_code == 200, readback.text
+        assert readback.content == raw_before_restart
+        assert readback.headers["x-netconsole-raw-receipt-sha256"] == capture_result["raw_receipt_sha256"]
     owner.request_shutdown()
     assert owner.shutdown_drained
 
@@ -182,7 +202,7 @@ def test_product_reopens_raw_only_diagnostic_at_exact_address(ordinary, monkeypa
         assert response.status_code == 200, response.text
         assert len(response.json()["items"]) == 1
         row = response.json()["items"][0]
-        assert (row["state"], row["outcome"], row["fact_count"]) == ("RAW_ONLY", "RAW_ONLY", None)
+        assert (row["state"], row["outcome"], row["fact_count"]) == (state, outcome, fact_count)
         assert (str(row["task_id"]), str(row["session_id"]), row["raw_receipt_sha256"]) == (
             capture_result["task_id"], capture_result["session_id"], capture_result["raw_receipt_sha256"],
         )
@@ -198,7 +218,10 @@ def test_product_reopens_raw_only_diagnostic_at_exact_address(ordinary, monkeypa
         assert raw.headers["x-netconsole-raw-payload-sha256"] == sha256(raw_before_restart).hexdigest()
 
 
-def test_device_diagnostic_route_requires_exact_private_native_dispatch(monkeypatch, tmp_path):
+@pytest.mark.parametrize(("outcome", "fact_count"), [
+    ("OBSERVED", 1), ("RAW_ONLY", None), ("FAILED", None), ("CANCELLED", None),
+])
+def test_device_diagnostic_route_requires_exact_private_native_dispatch(monkeypatch, tmp_path, outcome, fact_count):
     calls = []
 
     class Scheduler:
@@ -217,8 +240,8 @@ def test_device_diagnostic_route_requires_exact_private_native_dispatch(monkeypa
         def run_scheduled(self, scheduler, device_id, address_id, request_id, active):
             calls.append((scheduler, device_id, address_id, request_id, active()))
             return {
-                "task_id": "91", "session_id": "92", "outcome": "RAW_ONLY",
-                "raw_receipt_sha256": "c" * 64,
+                "task_id": "91", "session_id": "92", "outcome": outcome,
+                "fact_count": fact_count, "raw_receipt_sha256": "c" * 64 if outcome in {"OBSERVED", "RAW_ONLY"} else None,
             }
 
     monkeypatch.setattr(routes, "ProductRuntimeConfigSnapshotCoordinator", Owner)
@@ -258,8 +281,8 @@ def test_device_diagnostic_route_requires_exact_private_native_dispatch(monkeypa
         assert response.json() == {
             "site_id": "7", "launch_id": "a" * 32,
             "device_id": "9007199254740993", "address_id": "9007199254740994",
-            "task_id": "91", "session_id": "92", "status": "raw_only",
-            "count": None, "raw_receipt_sha256": "c" * 64,
+            "task_id": "91", "session_id": "92", "status": outcome.lower(),
+            "count": fact_count, "raw_receipt_sha256": "c" * 64 if outcome in {"OBSERVED", "RAW_ONLY"} else None,
         }
         assert calls == [(scheduler, 9007199254740993, 9007199254740994, "b" * 32, True)]
 

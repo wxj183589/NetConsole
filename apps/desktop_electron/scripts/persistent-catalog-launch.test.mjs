@@ -967,6 +967,44 @@ test('device diagnostic batch stops after an unconfirmed HTTP dispatch', async c
     '/api/v2/integer/collection-tasks/42', '/api/v2/integer/collection-history'])
 })
 
+test('device diagnostic confirms the observed software-version fact count against Tasks, History and Raw', async () => {
+  const target = { device_id: '7', address_id: '6' }
+  const scope = { ...target, site_id: '8', launch_id: 'a'.repeat(32),
+    source_id: '1', generation_id: '2', local_device_id: '10', role: 'PRIMARY', address: '192.0.2.1' }
+  const receipt = 'd'.repeat(64)
+  const calls = []
+  const reply = body => Response.json(body, { headers: { 'cache-control': 'no-store' } })
+  const fetchImpl = async (value, options) => {
+    const url = new URL(value)
+    calls.push({ url, options })
+    if (url.pathname.endsWith('/device-diagnostic/collect')) return reply({
+      site_id: scope.site_id, launch_id: scope.launch_id, device_id: scope.device_id, address_id: scope.address_id,
+      task_id: '42', session_id: '43', status: 'observed', count: 1, raw_receipt_sha256: receipt,
+    })
+    if (url.pathname.endsWith('/collection-tasks/42')) return reply({
+      site_id: scope.site_id, launch_id: scope.launch_id, task_id: '42', session_id: '43',
+      operation: 'DEVICE_DIAGNOSTIC', state: 'COMPLETED', outcome: 'OBSERVED', fact_count: 1,
+    })
+    if (url.pathname.endsWith('/collection-history')) return reply({
+      evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX',
+      items: [{ task_id: '42', session_id: '43', outcome: 'OBSERVED', fact_count: 1, raw_receipt_sha256: receipt }],
+    })
+    return new Response('diagnostic Raw', { headers: {
+      'cache-control': 'no-store', 'x-netconsole-raw-receipt-sha256': receipt,
+    } })
+  }
+
+  const result = await runDeviceDiagnosticBatch([target], () => collectApprovedFitApOptical(
+    'http://127.0.0.1:43123', 'token', scope, 'c'.repeat(32), fetchImpl, 'device-diagnostic',
+  ))
+
+  assert.equal(result.status, 'completed')
+  assert.equal(result.items[0].status, 'observed')
+  assert.equal(result.items[0].count, 1)
+  assert.equal(calls.length, 4)
+  assert.ok(calls.every(call => call.options.headers['X-NetConsole-Session'] === 'token'))
+})
+
 test('credential IPC sender must be the exact live isolated modal main frame and fixed document', () => {
   const url = 'data:text/html,fixture'
   const frame = {url}
