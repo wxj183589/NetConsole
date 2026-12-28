@@ -364,7 +364,7 @@ class ProductAcResourceBatch:
                     pass
                 if not drained or task is None:
                     state = "drain_unconfirmed"
-                    self.scheduler.park_device(f"{self.runtime.enrollment.site_id}:{device}", owner_token)
+                    owner_token.park_batch_reservation(self.scheduler, f"{self.runtime.enrollment.site_id}:{device}")
                     with self._lock:
                         self._parked[index] = owner_token
                 elif task["outcome"] in ("OBSERVED", "RAW_ONLY"):

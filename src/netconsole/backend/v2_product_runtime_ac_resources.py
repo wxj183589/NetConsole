@@ -163,8 +163,13 @@ class RuntimeAcResourceOwner(RuntimeFiniteSshDrainOwner, ProductAcResourceOwner)
         finally:
             self._lock.release()
 
+    def park_batch_reservation(self, scheduler, device_key):
+        scheduler.park_device(device_key, self)
+        if self._parked_guard is not None:
+            self.bind_parked_scheduler(scheduler, device_key)
+
     def recover_dispatch(self) -> bool:
-        """Recover an exact ordinary dispatch after its native guard has drained."""
+        """Recover an exact dispatch and verify its durable terminal state."""
         if self._parked_guard is not None and not self.recover_drain():
             return False
         if not self._runtime_capture_lock.acquire(blocking=False):
@@ -351,12 +356,13 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
                 return False
         try:
             key = f"{self._admission.enrollment.site_id}:{device_id}"
-            if not scheduler.owns_parked_device(key, owner) or not owner.shutdown_drained:
+            if not owner.recover_dispatch():
                 return False
-            snapshot = owner.task_snapshot()
-            if snapshot["status"] != "READ" or len(snapshot["tasks"]) != 1:
-                return False
-            return scheduler.release_parked_device(key, owner)
+            # Native drain already releases its bound scheduler reservation.
+            # An unstarted task may only have the batch's scheduler reservation.
+            if scheduler.owns_parked_device(key, owner):
+                scheduler.release_parked_device(key, owner)
+            return not scheduler.owns_parked_device(key, owner)
         except (OSError, RuntimeError, ValueError, DatabaseError):
             return False
 
@@ -377,6 +383,8 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
             return False
 
     def request_shutdown(self):
+        with self._lock:
+            self._stopping = True
         if self.batch is not None:
             self.batch.stop()
             self.batch.recover()
@@ -394,9 +402,8 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
 
     @property
     def shutdown_drained(self):
-        if self._stopping and self.batch is not None and not self.batch.busy:
-            self.batch.recover()
-        return (self.batch is None or not self.batch.busy) and super().shutdown_drained
+        return (self._stopping and (self.batch is None or self.batch.recover())
+                and super().shutdown_drained)
 
     def _make_owner(self, device_id, address_id, *, radio=None, parent_child=None, batch_preparation=False):
         from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
