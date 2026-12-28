@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
+import { setAppLocale } from '../i18n/runtime'
 import type { NativeVehicleHistoryItem, NativeVehicleHistoryPage, NativeVehicleHistoryQuery } from '../api/v2NativeVehicleHistory'
 import { nativeVehicleHistoryTimelineEvent, nativeVehicleHistoryTimelineResult } from './historyV2NativeVehicle'
 
@@ -45,6 +46,8 @@ function page(items: NativeVehicleHistoryItem[], overrides: Partial<NativeVehicl
 }
 
 describe('native vehicle History V2 timeline adapter', () => {
+  afterEach(() => setAppLocale('zh_CN'))
+
   it('preserves sub-millisecond UTC timestamps and accepts the assignment-clipped response window', () => {
     const receivedUtc = '2026-12-22T12:34:56.123456789Z'
     const result = nativeVehicleHistoryTimelineResult(page([item(receivedUtc)]), query)
@@ -123,6 +126,23 @@ describe('native vehicle History V2 timeline adapter', () => {
     expect(nativeVehicleHistoryTimelineEvent(busy).label).toContain('未归属 · 2 条信道观测 · TxBusy 最大 15% · RxBusy 最大 未报告')
     expect(nativeVehicleHistoryTimelineEvent(mrItem('MR_CHANNEL_BUSY', [{ tx_busy: 0, rx_busy: 0 }])).label)
       .toContain('TxBusy 最大 0% · RxBusy 最大 0%')
+  })
+
+  it('uses the active locale for existing event labels without changing their evidence identity', () => {
+    const mesh = mrItem('MR_MESH_LINK', [{ reported_link_state: 'ACTIVE', rssi: -60 }])
+    mesh.vehicle_location = { status: 'AMBIGUOUS', fleet_code: null, vehicle_id: null, assignment_ids: ['81', '82'] }
+    const event = nativeVehicleHistoryTimelineEvent(mesh)
+    const id = event.event_id
+    expect(event.label).toContain('归属冲突 · 主链路 RSSI')
+    setAppLocale('en_US')
+    expect(event.label).toContain('Assignment conflict · Active-link RSSI 1/1 observations · average -60 · minimum -60')
+    expect(event.event_id).toBe(id)
+    expect(event.raw_reference.task_id).toBe('33')
+    expect(nativeVehicleHistoryTimelineEvent(mrItem('MR_MESH_SWITCH_HISTORY', [
+      { reported_switched_at: '12-31 23:59:59', peer_mac: 'abcd-ef01-2345' },
+    ])).label).toContain('1 switch observations · First Device-reported time 12-31 23:59:59 / Peer abcd-ef01-2345')
+    expect(nativeVehicleHistoryTimelineEvent(mrItem('MR_CHANNEL_BUSY', [{ tx_busy: 0 }])).label)
+      .toContain('maximum TxBusy 0% · maximum RxBusy Not reported')
   })
 
   it('rejects invalid UTC timestamps and page intervals outside the query', () => {
