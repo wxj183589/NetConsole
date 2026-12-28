@@ -17,8 +17,9 @@ from netconsole.backend.v2_product_fit_ap_credentials import PendingSwitchLldpCr
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
 from netconsole.core.v2_integer_identity import encode_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
-    CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task,
+    CollectionAdmission, CollectionHistoryItem, admit_collection_task, finish_collection_task, read_collection_task,
     read_collection_history, read_collection_history_task, _read_completed_raw_binding,
+    validate_collection_history_tasks_binding,
 )
 from netconsole.repositories.v2_persistent_switch_lldp import _qualify, _READ, read_switch_lldp_current, _lldp_transaction_guard
 from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target, preview_runtime_target
@@ -95,6 +96,65 @@ class RuntimeSwitchLldpOwner(RuntimeFiniteSshDrainOwner, ProductSwitchLldpOwner)
     def _claim(self, grant, evidence):
         if grant != self._runtime_binding or evidence is not None:
             raise PermissionError("runtime LLDP durable dispatch changed")
+
+    def _record_close_failure(self, grant, admission, witness, proof):
+        try:
+            super()._record_close_failure(grant, admission, witness, proof)
+        except (OSError, RuntimeError, ValueError, DatabaseError):
+            probe = self._exit_probe
+            if probe is not None and proof is not None:
+                # The shared drain calls this under its existing owner locks and
+                # only while the original scheduler reservation is parked.
+                def confirm_exit_and_index():
+                    return probe() and self._recover_close_index(grant, witness, proof)
+
+                self._exit_probe = confirm_exit_and_index
+            raise
+
+    def _recover_close_index(self, original_grant, witness, proof):
+        runtime = self._runtime_admission
+        with (
+            self._hold_grant(self._selection, self._receipt, self._grant.launch) as grant,
+            runtime.hold_site() as (site, root, held),
+            runtime.hold_local_source(site),
+            site.transaction_guard(),
+        ):
+            item, slot = grant.admission, grant.slot
+            if grant != original_grant or (proof.admission, proof.index_ids) != (item, self._expected_index_ids()):
+                return False
+            if witness != replace(
+                witness, reservation=slot.reservation, request=slot.request,
+                approved_address=slot.approved_address, session_id=slot.session_id,
+                static_file_id=slot.static_file_id, dynamic_file_id=slot.dynamic_file_id,
+                vendor=slot.vendor, raw_directory_id=slot.raw_directory_id,
+                raw_file_id=slot.raw_file_id, receipt_file_id=slot.receipt_file_id,
+            ):
+                return False
+            _, stamp = _read_verified_switch_lldp_pair(root, site, held, witness)
+            expected = CollectionHistoryItem(
+                item.task_id, item.session_id, item.site_id, item.operation, item.source_id,
+                item.generation_id, item.device_id, item.address_id, item.role, stamp,
+                "DRAIN_UNCONFIRMED", None, proof.receipt_sha256,
+                proof.raw_file_id, proof.receipt_file_id, proof.raw_locator,
+            )
+            history = read_collection_history_task(site, item.task_id)
+            if history is None:
+                task = read_collection_task(site, item.task_id)
+                if task is None or (task.state, task.session_id, task.operation, task.fact_count) != (
+                    "RUNNING", item.session_id, item.operation, None,
+                ):
+                    return False
+                finish_collection_task(
+                    site, item, outcome=expected.outcome, error_code="HOST_CLOSE_UNCONFIRMED",
+                    raw_receipt_sha256=proof.receipt_sha256, raw_file_id=proof.raw_file_id,
+                    receipt_file_id=proof.receipt_file_id, raw_locator=proof.raw_locator,
+                    observed_at_ns=stamp,
+                )
+                history = read_collection_history_task(site, item.task_id)
+            if history not in (expected, replace(expected, outcome="FAILED")):
+                return False
+            validate_collection_history_tasks_binding(site, (history,))
+            return True
 
     @property
     def index_recovery_pending(self):
