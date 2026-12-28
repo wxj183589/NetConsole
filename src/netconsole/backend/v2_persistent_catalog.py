@@ -3040,6 +3040,7 @@ def open_v2_persistent_catalog(
 
         shutdown_lock = Lock()
         shutdown_result: str | None = None
+        resident_stop_pending = None
         # (original application, original scope, exact archive confirmed).
         # Keep the initial terminal failure as the diagnostic record.
         ground_syslog_terminal_recovery = None
@@ -3316,6 +3317,12 @@ def open_v2_persistent_catalog(
                 if switch_state in {"DRAIN_UNCONFIRMED","BUSY","QUEUED"} or states["mr_mesh_link"]=="NOT_STARTED":
                     states["mr_mesh_link"]=switch_state
             result = shutdown_result
+            if resident_stop_pending is not None and result == "closed":
+                # Native owners may already be drained, while the exact
+                # resident STOP_REQUESTED event still lacks durable REVOKED.
+                # Keep the launch terminal and retryable until that transition
+                # is confirmed by the journal.
+                result = "pending"
             recovery = ground_syslog_terminal_recovery if result == "failed" else None
             if recovery is not None and recovery[2]:
                 result = "closed"
@@ -3483,7 +3490,8 @@ def open_v2_persistent_catalog(
                 drain="DRAINED" if sealed and released else "DRAIN_FAILED" if released else "DRAIN_PENDING"
                 if drain=="DRAINED" and ground_syslog_scope==(application,raw_scope):
                     ground_syslog_archive_confirmed=ground_syslog_scope
-                    if ground_syslog_terminal_recovery == (application, raw_scope, False):
+                    if (ground_syslog_terminal_recovery == (application, raw_scope, False)
+                            and confirm_resident_revoke_locked()):
                         ground_syslog_terminal_recovery = (application, raw_scope, True)
                 result={"site_id":encode_id(site.site_id),"launch_id":launch_id,"run_id":encode_id(selected),
                         "session_id":encode_id(session),"drain":drain,"archive_confirmed":sealed and released}
@@ -4514,34 +4522,48 @@ def open_v2_persistent_catalog(
 
         recover_resident_unattended_plan()
 
-        def stop_unattended_and_revoke():
-            nonlocal resident_cycle_launch_id, resident_cycle_drain_confirmed
-            resident_stop = None
-            if runtime_admission is not None and resident_cycle_launch_id is not None:
-                try:
-                    resident = runtime_admission.read_resident_plan_intent()
-                    if resident is not None and resident.launch_id == resident_cycle_launch_id and resident.action in {
-                        "START_PENDING", "ACTIVE", "RECOVERY_CLAIM", "STOP_REQUESTED",
-                    }:
-                        resident_stop = resident if resident.action == "STOP_REQUESTED" else runtime_admission.append_resident_plan_event(
-                            "STOP_REQUESTED", plan=resident.plan, syslog_revision=resident.syslog_revision,
-                            source_id=resident.source_id, generation_id=resident.generation_id, prior=resident,
-                        )
-                        resident_cycle_launch_id = resident_stop.launch_id
-                except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
-                    return "pending"
-            result = probe_shutdown()
-            if result == "closed" and resident_stop is not None:
-                try:
+        def confirm_resident_revoke_locked() -> bool:
+            nonlocal resident_stop_pending, resident_cycle_launch_id, resident_cycle_drain_confirmed
+            resident_stop = resident_stop_pending
+            if resident_stop is None:
+                return True
+            try:
+                latest = runtime_admission.read_resident_plan_intent()
+                if latest is not None:
+                    if latest != resident_stop:
+                        return False
                     runtime_admission.append_resident_plan_event(
                         "REVOKED", plan=resident_stop.plan, syslog_revision=resident_stop.syslog_revision,
                         source_id=resident_stop.source_id, generation_id=resident_stop.generation_id, prior=resident_stop,
                     )
-                except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
+            except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
+                return False
+            # The validated append-only history may already end in REVOKED
+            # after an uncertain publication or an overlapping cycle stop.
+            resident_cycle_launch_id = None
+            resident_cycle_drain_confirmed = False
+            resident_stop_pending = None
+            return True
+
+        def stop_unattended_and_revoke():
+            nonlocal resident_cycle_launch_id, resident_stop_pending
+            with shutdown_lock:
+                if (resident_stop_pending is None and runtime_admission is not None
+                        and resident_cycle_launch_id is not None):
+                    try:
+                        resident = runtime_admission.read_resident_plan_intent()
+                        if resident is not None and resident.launch_id == resident_cycle_launch_id:
+                            resident_stop_pending = resident if resident.action == "STOP_REQUESTED" else runtime_admission.append_resident_plan_event(
+                                "STOP_REQUESTED", plan=resident.plan, syslog_revision=resident.syslog_revision,
+                                source_id=resident.source_id, generation_id=resident.generation_id, prior=resident,
+                            )
+                            resident_cycle_launch_id = resident_stop_pending.launch_id
+                    except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
+                        return "pending"
+                result = _probe_shutdown_locked()
+                if result == "closed" and not confirm_resident_revoke_locked():
                     return "pending"
-                resident_cycle_launch_id = None
-                resident_cycle_drain_confirmed = False
-            return result
+                return result
 
         install_persistent_unattended_routes(
             app, binding, lease_active=site.active, snapshot=unattended_snapshot, drain=stop_unattended_and_revoke,
