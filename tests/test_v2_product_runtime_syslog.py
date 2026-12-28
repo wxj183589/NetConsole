@@ -14,6 +14,7 @@ from netconsole.application.rail_transit import (
     v2_persistent_syslog_segment as segment,
     v2_persistent_raw_pair as pair,
 )
+from netconsole.backend import v2_product_runtime_syslog_history as syslog_runtime_history
 from netconsole.backend import v2_product_runtime_admission as runtime
 from netconsole.backend import v2_product_syslog_evidence as evidence
 from netconsole.backend import v2_persistent_catalog as catalog
@@ -41,6 +42,123 @@ def _port():
         except OSError:
             continue
     raise OSError("unable to reserve a dual-protocol loopback test port")
+
+
+@pytest.mark.parametrize("exact_stop", [False, True], ids=["terminal-stop", "exact-stop"])
+def test_saved_syslog_only_plan_resumes_after_product_catalog_restart(monkeypatch, tmp_path, enrolled, exact_stop):
+    from netconsole.backend import v2_product_runtime_resident_plan as resident
+    from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
+
+    config = SyslogListenerConfig("127.0.0.1", _port(), True, True)
+    set_syslog_settings = PersistentIntegerSite.set_syslog_settings
+    with monkeypatch.context() as approved_config:
+        approved_config.setattr(PersistentIntegerSite, "set_syslog_settings",
+                                lambda site: set_syslog_settings(site, bind_address=config.address, port=config.port))
+        owned, leaf, control, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled, writable_receipt=True)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
+    for module in (raw, history, segment):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
+    for module in (raw, evidence, resident):
+        monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    for module in (resident, evidence, syslog_runtime_history):
+        monkeypatch.setattr(module, "_protected_profile", protected)
+    monkeypatch.setattr(segment, "_publish_approved_empty_pair", lambda *args, **kwargs:
+                        pair._publish_approved_empty_pair(*args, **kwargs, write_and_flush=lambda path, data: path.write_bytes(data)))
+    pin_raw_object = resident._pin_raw_object
+
+    def pin_event(protected, path, held, **kwargs):
+        handle, file_id = pin_raw_object(protected, path, held, **kwargs)
+        return handle, "d" * 32 if path.name.startswith("unattended-resident-plan-") else file_id
+
+    def create_event(protected, path, held, forbidden):
+        handle, _ = protected.api.create_empty_raw_slot(path, held)
+        protected.acl.check(handle, protected=False)
+        return handle, "d" * 32
+
+    monkeypatch.setattr(resident, "_pin_raw_object", pin_event)
+    monkeypatch.setattr(resident, "_create_file", create_event)
+    scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
+    headers = {"x-netconsole-session": "a" * 32}
+    base = "/api/v2/integer/"
+    start_plan = {"quick_ping_targets": [], "heartbeat_targets": [], "syslog": True, "period_seconds": None}
+
+    def open_product(owner):
+        return catalog.open_v2_persistent_catalog(
+            owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+            runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+        )
+
+    def receive_syslog(client, scope, message):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.sendto(message, ("127.0.0.1", config.port))
+        _wait(lambda: client.get(base + "syslog/status", params=scope, headers=headers).json()["traffic"]["UDP"]["raw_confirmed_records"] == 1)
+
+    with open_product(owned) as app, TestClient(app) as client:
+        source = client.post(base + "runtime/local-source", params=scope, headers=headers, json={"device_id": "11", "address_id": "22"})
+        assert source.status_code == 200, source.text
+        configured = client.get(base + "syslog/config", params=scope, headers=headers)
+        assert configured.status_code == 200, configured.text
+        revision = configured.json()["saved_listener"]["revision"]
+        saved = client.put(base + "unattended/plan", params=scope, headers=headers, json={
+            "plan": start_plan, "expected_revision": None, "syslog_revision": revision,
+        })
+        assert saved.status_code == 200, saved.text
+        saved_only = client.get(base + "unattended/status", params=scope, headers=headers).json()
+        assert "ground_syslog_run" not in saved_only and owned.read_resident_plan_intent() is None
+        started = client.post(base + "unattended/start", params=scope, headers=headers, json=start_plan | {"syslog_revision": revision})
+        assert started.status_code == 202, started.text
+        assert started.json()["cycle"]["state"] == "IDLE", started.text
+        prior_run = started.json()["ground_syslog_run"]
+        first = b"<34>Dec 22 12:00:00 host syslog-before-resident-restart"
+        receive_syslog(client, scope, first)
+
+    restarted = runtime.ProductRuntimeAdmission(owned._selection, owned.static_receipt, "b" * 32)
+    restarted_scope = scope | {"launch_id": restarted.launch_id}
+    with open_product(restarted) as app, TestClient(app) as client:
+        status = client.get(base + "unattended/status", params=restarted_scope, headers=headers)
+        assert status.status_code == 200, status.text
+        assert status.json()["owners"]["syslog"]["state"] == "RUNNING", status.text
+        assert status.json()["cycle"]["state"] == "IDLE", status.text
+        current_run = status.json()["ground_syslog_run"]
+        assert current_run["state"] == "STOP_AVAILABLE"
+        assert current_run["run_id"] != prior_run["run_id"]
+        active = restarted.read_resident_plan_intent()
+        assert active.action == "ACTIVE" and active.launch_id == restarted.launch_id
+        assert active.syslog_revision == revision and active.plan["period_seconds"] is None
+        second = b"<34>Dec 22 12:00:01 host syslog-after-resident-restart"
+        receive_syslog(client, restarted_scope, second)
+        stop_endpoint = base + "unattended/stop"
+        stop_scope = restarted_scope
+        if exact_stop:
+            stop_endpoint = base + f"unattended/syslog-runs/{current_run['run_id']}/stop"
+            stop_scope = restarted_scope | {"session_id": str(current_run["session_id"])}
+            wrong_stop = client.post(stop_endpoint, params=stop_scope | {"session_id": str(prior_run["session_id"])}, headers=headers)
+            assert wrong_stop.status_code == 403, wrong_stop.text
+            assert client.post(base + "syslog/stop", params=restarted_scope, headers=headers).status_code == 409
+            assert client.post(base + "unattended/cycle/stop", params=restarted_scope, headers=headers, json={"generation": 1}).status_code == 409
+            assert restarted.read_resident_plan_intent() == active
+        with monkeypatch.context() as delayed:
+            delayed.setattr(ProductRuntimeSyslog, "stop", lambda self: False)
+            pending = client.post(stop_endpoint, params=stop_scope, headers=headers)
+            assert pending.status_code == 202, pending.text
+            pending_intent = restarted.read_resident_plan_intent()
+            assert pending_intent.action == "STOP_REQUESTED" and pending_intent.plan == active.plan
+            assert not pending.json().get("archive_confirmed")
+        _wait(lambda: client.post(stop_endpoint, params=stop_scope, headers=headers).status_code == 200)
+        stopped = client.get(base + "unattended/status", params=restarted_scope, headers=headers).json()
+        assert stopped["state"] == ("OPEN" if exact_stop else "DRAINED")
+        assert stopped["ground_syslog_run"] == current_run | {"state": "ARCHIVED"}
+        assert restarted.read_resident_plan_intent() is None
+        assert restarted.collector_guard_drained
+
+    revoked = runtime.ProductRuntimeAdmission(owned._selection, owned.static_receipt, "c" * 32)
+    with open_product(revoked) as app, TestClient(app) as client:
+        status = client.get(base + "unattended/status", params=scope | {"launch_id": revoked.launch_id}, headers=headers).json()
+        assert status["owners"]["syslog"]["state"] == "NOT_STARTED" and "ground_syslog_run" not in status
+
+    from test_v2_persistent_syslog_raw_run import assert_synthetic_syslog_raw_hashes
+    assert len(list(control.glob("syslog-runtime-*-closed.proof"))) == 2
+    assert_synthetic_syslog_raw_hashes(leaf, (first, second))
 
 
 def test_product_syslog_releases_writer_and_guard_after_partial_thread_start(monkeypatch, tmp_path, enrolled):

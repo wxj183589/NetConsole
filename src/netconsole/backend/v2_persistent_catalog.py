@@ -693,6 +693,7 @@ def open_v2_persistent_catalog(
         syslog_stopping = Event()
         ground_syslog_scope = None
         ground_syslog_archive_confirmed = None
+        resident_syslog_only_scope = None
         ground_syslog_stop_requested = None
         cycle_syslog_scope = None
         cycle_syslog_external = False
@@ -1687,8 +1688,9 @@ def open_v2_persistent_catalog(
             # Called under syslog_lock. A normal workspace cannot replace
             # the exact run reserved by an active Ground plan. Exact run
             # cancellation from TaskCenter remains available.
-            if (cycle_syslog_scope is not None and (aggregate_start_lock.locked() or unattended_cycles.reserved)
-                    and cycle_syslog_scope == (application,application.current_scope)):
+            active_scope = (application, application.current_scope) if type(application) is ProductRuntimeSyslog else None
+            if active_scope is not None and (resident_syslog_only_scope == active_scope or (
+                    cycle_syslog_scope == active_scope and (aggregate_start_lock.locked() or unattended_cycles.reserved))):
                 raise HTTPException(409,"Syslog belongs to current Ground monitoring plan",headers=_NO_STORE)
 
         @contextmanager
@@ -3482,6 +3484,12 @@ def open_v2_persistent_catalog(
                 raw_scope=application.current_scope if type(application) is ProductRuntimeSyslog else None
                 if raw_scope is None or (raw_scope.run_id,raw_scope.session_id)!=(selected,session):
                     raise HTTPException(403,"exact current Syslog unified task required",headers=_NO_STORE)
+                resident_run = resident_syslog_only_scope == (application, raw_scope)
+                if resident_run and (aggregate_start_lock.locked() or not request_resident_stop_locked()
+                                     or resident_stop_pending is None):
+                    response.status_code = 202
+                    return {"site_id": encode_id(site.site_id), "launch_id": launch_id, "run_id": encode_id(selected),
+                            "session_id": encode_id(session), "drain": "DRAIN_PENDING", "archive_confirmed": False}
                 if ground_syslog_scope==(application,raw_scope):
                     ground_syslog_stop_requested=ground_syslog_scope
                 try:sealed=application.stop() is True
@@ -3489,12 +3497,15 @@ def open_v2_persistent_catalog(
                 released=application.shutdown_resources_released
                 drain="DRAINED" if sealed and released else "DRAIN_FAILED" if released else "DRAIN_PENDING"
                 if drain=="DRAINED" and ground_syslog_scope==(application,raw_scope):
-                    ground_syslog_archive_confirmed=ground_syslog_scope
-                    if (ground_syslog_terminal_recovery == (application, raw_scope, False)
-                            and confirm_resident_revoke_locked()):
-                        ground_syslog_terminal_recovery = (application, raw_scope, True)
+                    if resident_run and not confirm_resident_revoke_locked():
+                        drain = "DRAIN_PENDING"
+                    else:
+                        ground_syslog_archive_confirmed=ground_syslog_scope
+                        if (ground_syslog_terminal_recovery == (application, raw_scope, False)
+                                and confirm_resident_revoke_locked()):
+                            ground_syslog_terminal_recovery = (application, raw_scope, True)
                 result={"site_id":encode_id(site.site_id),"launch_id":launch_id,"run_id":encode_id(selected),
-                        "session_id":encode_id(session),"drain":drain,"archive_confirmed":sealed and released}
+                        "session_id":encode_id(session),"drain":drain,"archive_confirmed":drain=="DRAINED"}
             response.status_code=200 if drain=="DRAINED" else 202 if drain=="DRAIN_PENDING" else 503
             return result
 
@@ -3764,7 +3775,8 @@ def open_v2_persistent_catalog(
             return qp,outcome[0] if outcome else None
 
         def resident_plan_selection(targets, heartbeat, heartbeat_targets, mesh_targets, syslog_revision, period):
-            if runtime_admission is None or period is None:
+            syslog_only = syslog_revision is not None and not (targets or heartbeat or heartbeat_targets or mesh_targets)
+            if runtime_admission is None or (period is None and not syslog_only):
                 return None
             from netconsole.core.v2_unattended_plan_contract import plan_digest
             from netconsole.repositories.v2_persistent_unattended_plan import read_unattended_plan
@@ -3979,6 +3991,7 @@ def open_v2_persistent_catalog(
 
                 def start_saved_syslog():
                     nonlocal ground_syslog_scope,cycle_syslog_scope,ground_syslog_archive_confirmed,ground_syslog_stop_requested
+                    nonlocal resident_syslog_only_scope
                     with syslog_application_for(response, site_id, requested_launch) as application:
                         application.refresh_idle_config()
                         if application.saved_revision != syslog_revision:
@@ -3998,8 +4011,27 @@ def open_v2_persistent_catalog(
                                 ground_syslog_scope=(application,current)
                                 ground_syslog_archive_confirmed=None
                                 ground_syslog_stop_requested=None
+                                if resident_intent is not None and period is None:
+                                    resident_syslog_only_scope = ground_syslog_scope
                                 if period is not None and heartbeat is None:
                                     cycle_syslog_scope=ground_syslog_scope
+
+                def activate_resident_intent():
+                    successful = any(result["status"] in {"QUEUED", "ACCEPTED", "RETAINED", "RETAINED_PARTIAL", "PARTIAL"}
+                                     for result in results)
+                    uncertain = any(result["status"] == "UNCONFIRMED" for result in results)
+                    if not successful or uncertain:
+                        return False
+                    try:
+                        runtime_admission.append_resident_plan_event(
+                            "ACTIVE", plan=resident_intent.plan, syslog_revision=resident_intent.syslog_revision,
+                            source_id=resident_intent.source_id, generation_id=resident_intent.generation_id,
+                            prior=resident_intent,
+                        )
+                    except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
+                        results.append({"owner": "resident_plan", "status": "UNCONFIRMED"})
+                        return False
+                    return True
 
                 if period is not None:
                     resident_cycle_drain_confirmed = False
@@ -4169,24 +4201,10 @@ def open_v2_persistent_catalog(
                         results.extend({"owner":name,"status":"QUEUED"} for name in names)
                     except (RuntimeError, ValueError, OSError):
                         results.extend({"owner":name,"status":"UNCONFIRMED"} for name in names)
-                    if resident_intent is not None:
-                        successful = any(result["status"] in {"QUEUED", "ACCEPTED", "RETAINED", "RETAINED_PARTIAL", "PARTIAL"}
-                                         for result in results)
-                        uncertain = any(result["status"] == "UNCONFIRMED" for result in results)
-                        if successful and not uncertain:
-                            try:
-                                runtime_admission.append_resident_plan_event(
-                                    "ACTIVE", plan=resident_intent.plan,
-                                    syslog_revision=resident_intent.syslog_revision,
-                                    source_id=resident_intent.source_id, generation_id=resident_intent.generation_id,
-                                    prior=resident_intent,
-                                )
-                            except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
-                                results.append({"owner": "resident_plan", "status": "UNCONFIRMED"})
-                            else:
-                                resident_activation_confirmed.set()
-                        if resident_activation_gate is not None:
-                            resident_activation_gate.set()
+                    if resident_intent is not None and activate_resident_intent():
+                        resident_activation_confirmed.set()
+                    if resident_activation_gate is not None:
+                        resident_activation_gate.set()
                     return results
 
                 if heartbeat is not None and not heartbeat_collides:
@@ -4213,6 +4231,8 @@ def open_v2_persistent_catalog(
                     attempt("heartbeat", lambda: heartbeat_owner.start(heartbeat))
                 if heartbeat_targets and not targets:
                     attempt("heartbeat",lambda:runtime_heartbeat_batch.run(heartbeat_targets))
+                if resident_intent is not None:
+                    activate_resident_intent()
                 return results
             finally:
                 aggregate_start_lock.release()
@@ -4394,7 +4414,7 @@ def open_v2_persistent_catalog(
                     if resident is not None and resident.launch_id == resident_cycle_launch_id and resident.action in {
                         "START_PENDING", "ACTIVE", "RECOVERY_CLAIM", "STOP_REQUESTED",
                     }:
-                        if unattended_cycles.snapshot()["generation"] != generation:
+                        if resident.plan["period_seconds"] is None or unattended_cycles.snapshot()["generation"] != generation:
                             raise HTTPException(409, "resident unattended cycle generation changed", headers=_NO_STORE)
                         resident_stop = resident if resident.action == "STOP_REQUESTED" else runtime_admission.append_resident_plan_event(
                             "STOP_REQUESTED", plan=resident.plan, syslog_revision=resident.syslog_revision,
@@ -4473,8 +4493,12 @@ def open_v2_persistent_catalog(
             if runtime_admission is None:
                 return
             try:
-                saved = read_saved_unattended_plan()
-                if saved.get("plan") is None or saved["plan"]["period_seconds"] is None:
+                saved = read_saved_unattended_plan()["plan"]
+                if saved is None:
+                    return
+                if saved["period_seconds"] is None and (not saved["syslog"] or any(
+                    saved[key] for key in ("quick_ping_targets", "heartbeat_targets", "mr_mesh_targets")
+                )):
                     return
                 intent = runtime_admission.read_resident_plan_intent()
                 if intent is None:
@@ -4524,6 +4548,7 @@ def open_v2_persistent_catalog(
 
         def confirm_resident_revoke_locked() -> bool:
             nonlocal resident_stop_pending, resident_cycle_launch_id, resident_cycle_drain_confirmed
+            nonlocal resident_syslog_only_scope
             resident_stop = resident_stop_pending
             if resident_stop is None:
                 return True
@@ -4543,23 +4568,29 @@ def open_v2_persistent_catalog(
             resident_cycle_launch_id = None
             resident_cycle_drain_confirmed = False
             resident_stop_pending = None
+            resident_syslog_only_scope = None
+            return True
+
+        def request_resident_stop_locked() -> bool:
+            nonlocal resident_cycle_launch_id, resident_stop_pending
+            if (resident_stop_pending is None and runtime_admission is not None
+                    and resident_cycle_launch_id is not None):
+                try:
+                    resident = runtime_admission.read_resident_plan_intent()
+                    if resident is not None and resident.launch_id == resident_cycle_launch_id:
+                        resident_stop_pending = resident if resident.action == "STOP_REQUESTED" else runtime_admission.append_resident_plan_event(
+                            "STOP_REQUESTED", plan=resident.plan, syslog_revision=resident.syslog_revision,
+                            source_id=resident.source_id, generation_id=resident.generation_id, prior=resident,
+                        )
+                        resident_cycle_launch_id = resident_stop_pending.launch_id
+                except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
+                    return False
             return True
 
         def stop_unattended_and_revoke():
-            nonlocal resident_cycle_launch_id, resident_stop_pending
             with shutdown_lock:
-                if (resident_stop_pending is None and runtime_admission is not None
-                        and resident_cycle_launch_id is not None):
-                    try:
-                        resident = runtime_admission.read_resident_plan_intent()
-                        if resident is not None and resident.launch_id == resident_cycle_launch_id:
-                            resident_stop_pending = resident if resident.action == "STOP_REQUESTED" else runtime_admission.append_resident_plan_event(
-                                "STOP_REQUESTED", plan=resident.plan, syslog_revision=resident.syslog_revision,
-                                source_id=resident.source_id, generation_id=resident.generation_id, prior=resident,
-                            )
-                            resident_cycle_launch_id = resident_stop_pending.launch_id
-                    except (PermissionError, OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
-                        return "pending"
+                if not request_resident_stop_locked():
+                    return "pending"
                 result = _probe_shutdown_locked()
                 if result == "closed" and not confirm_resident_revoke_locked():
                     return "pending"
