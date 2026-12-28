@@ -26,7 +26,8 @@ _PREFIX = "/api/v2/integer"
 def reader_copy(approved_closed_copy, monkeypatch, request):  # noqa: F811
     f = approved_closed_copy
     fault = getattr(request, "param", None)
-    if fault in {"export-heartbeat", "export-heartbeat-missing", "export-heartbeat-roles"}:
+    if fault in {"export-heartbeat", "export-heartbeat-missing", "export-heartbeat-mismatch",
+                 "export-heartbeat-roles", "export-heartbeat-run"}:
         from contextlib import closing
         import sqlite3
         from threading import Event
@@ -43,9 +44,18 @@ def reader_copy(approved_closed_copy, monkeypatch, request):  # noqa: F811
             db.execute(foundation._HEARTBEAT_HISTORY_RANGE_DDL)
         source = _ReadOnlySite(f.source.directory, f.source.site_id, Event())
         target = dict(device_id=device, address_id=2, target_ip="192.0.2.9")
-        _seed(source, "HEARTBEAT", publish=fault != "export-heartbeat-missing", **target)
+        first, _, _ = _seed(source, "HEARTBEAT", publish=fault != "export-heartbeat-missing", **target)
         if fault == "export-heartbeat-roles":
             _seed(source, "HEARTBEAT", heartbeat_run_id=112, heartbeat_role="BACKUP", **target)
+        if fault == "export-heartbeat-run":
+            assert first.session_id != 111
+            _seed(source, "HEARTBEAT", heartbeat_run_id=first.session_id, **target)
+            _seed(source, "HEARTBEAT", heartbeat_sequence=223, heartbeat_role="BACKUP", **target)
+            _seed(source, "HEARTBEAT", heartbeat_sequence=224,
+                  heartbeat_received_at="2027-01-15T08:00:00.001+08:00", **target)
+        if fault == "export-heartbeat-mismatch":
+            with closing(sqlite3.connect(f.source.directory / "history.sqlite3")) as db, db:
+                db.execute("UPDATE heartbeat_facts SET rtt_ms=3.5")
     else:
         device = _seed_copy_reader_http_fixture(f.source, quick_ping_fault=fault)
     source_before = _directory_rows(f.source.directory)
@@ -603,7 +613,8 @@ def test_native_copy_return_revalidates_original_ready_scope_before_any_host_act
     assert _snapshot(enrollment.root) == before
 
 
-@pytest.mark.parametrize("reader_copy", ["export-heartbeat", "export-heartbeat-missing"], indirect=True)
+@pytest.mark.parametrize("reader_copy", ["export-heartbeat", "export-heartbeat-missing",
+                                         "export-heartbeat-mismatch"], indirect=True)
 def test_stopped_copy_export_reconciles_actual_facts_with_verified_manifest(reader_copy, request):
     import base64
     from hashlib import sha256
@@ -620,9 +631,9 @@ def test_stopped_copy_export_reconciles_actual_facts_with_verified_manifest(read
                 assert client.get(path, params=params).status_code == 401
                 assert client.get(path, params={**params, "requested_launch_id": "c"*32}, headers=_HEADERS).status_code == 409
                 response = client.get(path, params=params, headers=_HEADERS)
-                missing = request.node.callspec.params["reader_copy"] == "export-heartbeat-missing"
-                if missing:
-                    assert response.status_code == 409
+                fault = request.node.callspec.params["reader_copy"]
+                if fault != "export-heartbeat":
+                    assert response.status_code == (404 if fault == "export-heartbeat-missing" else 409)
                     assert "content-disposition" not in response.headers
                 else:
                     assert response.status_code == 200
@@ -640,6 +651,55 @@ def test_stopped_copy_export_reconciles_actual_facts_with_verified_manifest(read
                 admit_collection_task(copy_site, operation="SYSLOG", session_id=None, source_id=None,
                                       generation_id=None, device_id=None, address_id=None, role=None)
             assert copy_site.wait_drained(0.1)
+    assert _directory_rows(f.source.directory) == source_before
+    assert _directory_rows(result.directory) == copy_before
+
+
+@pytest.mark.parametrize("reader_copy", ["export-heartbeat-run"], indirect=True)
+def test_stopped_copy_heartbeat_export_matches_replay_run_and_receive_window(reader_copy):
+    f, result, device, operator, record, stage, source_before, copy_before = reader_copy
+    stage(record)
+    start, end = "2027-01-15T00:00:00.000Z", "2027-01-15T00:00:00.001Z"
+    target = {"site_id": str(result.site_id), "requested_launch_id": _LAUNCH,
+              "device_id": str(device), "address_id": "2", "role": "PRIMARY", "collection_id": "111"}
+    path = _PREFIX + "/unattended/history/export"
+    with reader.hold_approved_product_copy_reader(operator) as (enrollment, manifest):
+        with open_v2_stopped_copy_catalog(enrollment, manifest, session_token=_TOKEN, launch_id=_LAUNCH) as app:
+            with TestClient(app) as client:
+                page = client.get(_PREFIX + "/history-index", headers=_HEADERS, params=target | {
+                    "kind": "HEARTBEAT", "received_from": start, "received_before": end,
+                })
+                assert page.status_code == 200
+                row, = page.json()["items"]
+                params = target | {"operation": "HEARTBEAT", "from_at": start, "before_at": end}
+                exported = client.get(path, headers=_HEADERS, params=params)
+                assert exported.status_code == 200, exported.text
+                document = exported.json()
+                assert document["collection_id"] == 111 and document["interval"]["time_basis"] == "RECEIVED_AT"
+                assert document["coverage"] == "COMMITTED_FACTS_ONLY_RAW_ONLY_OR_MISSING_NOT_ENUMERATED"
+                item, = document["items"]
+                fact, = item["facts"]
+                assert (fact["run_id"], fact["sequence"], fact["role"], fact["received_at"]) == (
+                    row["run_id"], row["sequence"], row["role"], row["received_at"],
+                )
+                session = item["task"]["session_id"]
+                assert session != fact["run_id"]
+                collision = client.get(path, headers=_HEADERS, params=params | {"collection_id": str(session)})
+                assert collision.status_code == 200, collision.text
+                other, = collision.json()["items"]
+                assert other["facts"][0]["run_id"] == session and other["task"]["session_id"] != session
+
+                all_runs = client.get(path, headers=_HEADERS, params={k: v for k, v in params.items() if k != "collection_id"})
+                assert all_runs.status_code == 200, all_runs.text
+                assert {(item["facts"][0]["run_id"], item["facts"][0]["sequence"]) for item in all_runs.json()["items"]} == {
+                    (111, 222), (session, 222),
+                }
+                fractional = client.get(path, headers=_HEADERS, params=params | {
+                    "from_at": "2027-01-15T00:00:00.000500Z", "before_at": "2027-01-15T00:00:00.001500Z",
+                })
+                assert fractional.status_code == 200, fractional.text
+                last, = fractional.json()["items"]
+                assert last["facts"][0]["sequence"] == 224
     assert _directory_rows(f.source.directory) == source_before
     assert _directory_rows(result.directory) == copy_before
 

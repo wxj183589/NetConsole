@@ -146,17 +146,24 @@ def open_v2_stopped_copy_catalog(
             if format != "json":
                 raise HTTPException(400, "V2 无人值守导出仅支持 JSON", headers=_NO_STORE)
             try:
-                payload = build_v2_unattended_history_export(
-                    site, operation=operation, from_at=from_at, before_at=before_at,
-                    device_id=_optional_id(device_id), address_id=_optional_id(address_id),
-                    collection_id=_optional_id(collection_id), role=role,
-                    read_history=read_collection_history, read_task=read_collection_task,
-                    read_raw=read_collection_raw_evidence,
-                )
+                with site.transaction_guard():
+                    payload = build_v2_unattended_history_export(
+                        site, operation=operation, from_at=from_at, before_at=before_at,
+                        device_id=_optional_id(device_id), address_id=_optional_id(address_id),
+                        collection_id=_optional_id(collection_id), role=role, stopped_copy=True,
+                        read_history=read_collection_history, read_task=read_collection_task,
+                        read_raw=read_collection_raw_evidence,
+                    )
             except LookupError as exc:
                 raise HTTPException(404, str(exc), headers=_NO_STORE) from None
+            except PermissionError:
+                if not site.active():
+                    raise HTTPException(503, "stopped-copy lease ended", headers=_NO_STORE) from None
+                raise HTTPException(409, "副本 Tasks、History 或 Raw 证据不一致", headers=_NO_STORE) from None
             except ValueError as exc:
                 raise HTTPException(409, str(exc), headers=_NO_STORE) from None
+            except (OSError, RuntimeError, sqlite3.DatabaseError):
+                raise HTTPException(503, "stopped-copy V2 History export unavailable", headers=_NO_STORE) from None
             if not site.active():
                 raise HTTPException(503, "stopped-copy lease ended", headers=_NO_STORE)
             return Response(
