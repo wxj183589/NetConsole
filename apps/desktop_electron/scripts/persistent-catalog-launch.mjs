@@ -564,6 +564,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let selectedStoppedCopy=false
   let configSchemaUpgrade = false
   let configSaveForceSchemaUpgrade = false
+  let deviceDiagnosticSchemaUpgrade = false
   let configSaveForceEnabled = false
   let mrSwitchHistorySchemaUpgrade = false
   let quickPingHistorySchemaUpgrade = false
@@ -741,6 +742,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
           capability==='QUICK_PING_HISTORY_SCHEMA_V1'?quickPingHistorySchemaUpgrade:
           capability==='MR_MESH_LINK_CURRENT_SCHEMA_V1'?mrMeshLinkCurrentSchemaUpgrade:
           capability==='CONFIG_SAVE_FORCE_SCHEMA_V1'?configSaveForceSchemaUpgrade:
+          capability==='DEVICE_DIAGNOSTIC_SCHEMA_V1'?deviceDiagnosticSchemaUpgrade:
           capability==='CONFIG_SNAPSHOT_SCHEMA_V1'&&configSchemaUpgrade) || copyReadonly || !isAbsolute(backupParent) || backupParent.includes('\0')
         || backupParent.length > 2048) return 'failed'
     const prepareId = randomBytes(16).toString('hex')
@@ -1292,6 +1294,12 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             }
             configSaveForceSchemaUpgrade = true
           }
+          if (msg.device_diagnostic_schema_upgrade !== undefined) {
+            if (surface !== 'product' || !fixedSelection || copyReadonly || msg.device_diagnostic_schema_upgrade !== true) {
+              throw new Error('Invalid device diagnostic schema upgrade capability')
+            }
+            deviceDiagnosticSchemaUpgrade = true
+          }
           if (copyReadonly) {
             if (msg.stopped_copy_readonly !== true || msg.launch_id !== requestedLaunchId
                 || msg.copy_reader_scope !== undefined || msg.export_directory !== undefined
@@ -1686,10 +1694,11 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             ...(selectedStoppedCopy ? {prepareSelectedStoppedCopy,previewSelectedCopyReader,prepareCopyRecovery} : {}),
             ...(configSchemaUpgrade ? {prepareConfigSchemaUpgrade} : {}),
             ...(configSaveForceSchemaUpgrade ? {prepareConfigSaveForceSchemaUpgrade:parent=>prepareConfigSchemaUpgrade(parent,'CONFIG_SAVE_FORCE_SCHEMA_V1')} : {}),
+            ...(deviceDiagnosticSchemaUpgrade ? {prepareDeviceDiagnosticSchemaUpgrade:parent=>prepareConfigSchemaUpgrade(parent,'DEVICE_DIAGNOSTIC_SCHEMA_V1')} : {}),
             ...(mrSwitchHistorySchemaUpgrade ? {prepareMrSwitchHistorySchemaUpgrade:parent=>prepareConfigSchemaUpgrade(parent,'MR_SWITCH_HISTORY_SCHEMA_V1')} : {}),
             ...(quickPingHistorySchemaUpgrade ? {prepareQuickPingHistorySchemaUpgrade:parent=>prepareConfigSchemaUpgrade(parent,'QUICK_PING_HISTORY_SCHEMA_V1')} : {}),
             ...(mrMeshLinkCurrentSchemaUpgrade ? {prepareMrMeshLinkCurrentSchemaUpgrade:parent=>prepareConfigSchemaUpgrade(parent,'MR_MESH_LINK_CURRENT_SCHEMA_V1')} : {}),
-            get configSchemaUpgradeConfirmed() {return (configSchemaUpgrade||configSaveForceSchemaUpgrade||mrSwitchHistorySchemaUpgrade||quickPingHistorySchemaUpgrade||mrMeshLinkCurrentSchemaUpgrade)&&configUpgradeRequest?.status==='upgraded'&&childExited&&childExitClean&&closedEvent&&!protocolFailure},
+            get configSchemaUpgradeConfirmed() {return (configSchemaUpgrade||configSaveForceSchemaUpgrade||deviceDiagnosticSchemaUpgrade||mrSwitchHistorySchemaUpgrade||quickPingHistorySchemaUpgrade||mrMeshLinkCurrentSchemaUpgrade)&&configUpgradeRequest?.status==='upgraded'&&childExited&&childExitClean&&closedEvent&&!protocolFailure},
 
 
             ...(importSiteId && importPreview ? { importSiteId, importPreview, importStaticSnapshot } : {}),

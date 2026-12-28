@@ -616,6 +616,7 @@ async function presentPersistentCatalog(
   for (const [prepare, label] of [
     [owned.prepareConfigSchemaUpgrade, '配置采集中心'],
     [owned.prepareConfigSaveForceSchemaUpgrade, '设备配置保存'],
+    [owned.prepareDeviceDiagnosticSchemaUpgrade, '设备诊断与软件版本'],
     [owned.prepareMrSwitchHistorySchemaUpgrade, 'MR 主链路切换记录'],
     [owned.prepareQuickPingHistorySchemaUpgrade, 'Quick Ping 统一历史'],
     [owned.prepareMrMeshLinkCurrentSchemaUpgrade, 'MR Mesh-Link Current'],

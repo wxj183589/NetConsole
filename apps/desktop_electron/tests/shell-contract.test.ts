@@ -34,10 +34,11 @@ const devRuntimeSource = readFileSync(
 )
 
 describe('Electron shell product contract', () => {
-  it('exposes configuration-save schema upgrade only through the controlled Product menu action', () => {
+  it('exposes configuration-save and device diagnostic schema upgrades through the Product menu', () => {
     expect(persistentCatalogLaunchSource).toContain('config_save_force_schema_upgrade')
     expect(persistentCatalogLaunchSource).toContain("'CONFIG_SAVE_FORCE_SCHEMA_V1'")
     expect(persistentCatalogSource).toContain("[owned.prepareConfigSaveForceSchemaUpgrade, '设备配置保存']")
+    expect(persistentCatalogSource).toContain("[owned.prepareDeviceDiagnosticSchemaUpgrade, '设备诊断与软件版本']")
   })
 
   it('isolates the packaged V2 smoke operator profile and exits at first run', () => {
