@@ -248,6 +248,102 @@ def test_runtime_switch_coordinator_preparation_binds_parent_admission(ordinary,
     assert (evidence.operation, evidence.device_id, evidence.address_id, evidence.role) == (operation, device, address, "BACKUP")
 
 
+def test_switch_cycle_reservation_is_checked_before_manual_or_parent_allocation(ordinary, monkeypatch):  # noqa: F811
+    from contextlib import closing
+    from io import StringIO
+    import json
+
+    from netconsole.application.rail_transit.v2_frozen_static_scope import capture_frozen_static_scope
+    from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
+    from netconsole.backend.v2_product_runtime_mesh import runtime_finite_private_command
+    from netconsole.backend.v2_product_trackside_optical_parent import TracksideOpticalChildKind, TracksideOpticalParentService
+    from netconsole.repositories import v2_parent_child_journal as journal
+
+    f = ordinary
+    device = f.site.register_device("cycle switch", kind="switch")
+    address = f.site.register_management_address(device, "PRIMARY", "192.0.2.198")
+    backup = f.site.register_management_address(device, "BACKUP", "192.0.2.197")
+    independent = f.site.register_device("independent switch", kind="switch")
+    independent_address = f.site.register_management_address(independent, "PRIMARY", "192.0.2.196")
+    scope = capture_frozen_static_scope(f.site, address_role="PRIMARY")
+    write_device_metadata(f.site, device, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
+    write_device_metadata(f.site, independent, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
+    budget = ResourceBudget()
+    lldp = ProductRuntimeSwitchLldpCoordinator(f.runtime, "SWITCH_LLDP", budget=budget, sample=lambda: ResourceSample(0))
+    ports = ProductRuntimeSwitchPortCoordinator(f.runtime, "SWITCH_PORT_INVENTORY", budget=budget, sample=lambda: ResourceSample(0))
+    switch_kind = TracksideOpticalChildKind.SWITCH_PORT_INVENTORY
+    child = journal.ParentChildIdentity(switch_kind.value, device, device, None, address, "PRIMARY")
+    selection = (("SWITCH_LLDP", device, address),)
+    provisions = []
+    provision = runtime_admission.provision_finite_raw
+
+    def record_provision(*args, **kwargs):
+        provisions.append(kwargs["session_id"])
+        return provision(*args, **kwargs)
+
+    monkeypatch.setattr(runtime_admission, "provision_finite_raw", record_provision)
+    with open_catalog_collection_scheduler() as scheduler, f.runtime.hold_site() as (site, _, __):
+        service = CatalogSwitchCollectionService(site, scheduler, lldp_owner=lldp, port_owner=ports)
+        adapter = CatalogSwitchParentChildAdapter(service)
+        parent_service = TracksideOpticalParentService(journal, {switch_kind: adapter})
+
+        def desktop_prepare(token):
+            result = StringIO()
+            message = {
+                "command": "prepare-runtime-collection", "request_id": token, "operation": "switch-port-inventory",
+                "site_id": str(site.site_id), "launch_id": f.launch, "device_id": str(device), "address_id": str(address),
+            }
+            assert runtime_finite_private_command(
+                message, coordinators={"SWITCH_PORT_INVENTORY": ports}, site_id=site.site_id, launch_id=f.launch,
+                running=lambda: True, output=result,
+            )
+            return json.loads(result.getvalue())["status"]
+
+        assert desktop_prepare("1" * 32) == "prepared"
+        with pytest.raises(RuntimeError, match="occupied"):
+            service.reserve_cycle(selection)
+        assert service.cancel("SWITCH_PORT_INVENTORY", device, address, "1" * 32)["drain"] == "DRAINED"
+
+        with pytest.raises(ValueError, match="distinct operations"):
+            service.reserve_cycle((*selection, *selection))
+        with pytest.raises(ValueError, match="one address"):
+            service.reserve_cycle((*selection, ("SWITCH_PORT_INVENTORY", device, backup)))
+        with pytest.raises(ValueError, match="two devices"):
+            service.reserve_cycle((*selection, ("SWITCH_LLDP", independent, independent_address), ("SWITCH_LLDP", 999, 999)))
+        cycle = service.reserve_cycle(selection)
+        with pytest.raises(RuntimeError, match="occupied"):
+            service.reserve_cycle(selection)
+        with pytest.raises(PermissionError, match="reserved"):
+            service.prepare("SWITCH_PORT_INVENTORY", device, address, "2" * 32)
+        assert desktop_prepare("2" * 32) == "failed"
+        parent = parent_service.create(site, operation="TRACKSIDE_AP_UPDATE_ALL", idempotency_key="3" * 32,
+                                       scope=scope, children=(child,))
+        settled, evidence = parent_service.start_pending(site, parent, scope, request_id_factory=lambda: "4" * 32)
+        assert (settled.aggregate_state, evidence) == ("FAILED", ())
+        assert journal.read_parent_children(site, parent.parent_task_id)[0].latest_attempt is None
+        with closing(site._open("tasks")) as tasks:
+            assert tasks.execute("SELECT operation FROM collection_admissions").fetchall() == [("SWITCH_PORT_INVENTORY",)]
+        assert len(provisions) == 1
+
+        service.prepare("SWITCH_PORT_INVENTORY", independent, independent_address, "7" * 32)
+        assert service.cancel("SWITCH_PORT_INVENTORY", independent, independent_address, "7" * 32)["drain"] == "DRAINED"
+        assert cycle.stop() is True
+        parent = parent_service.create(site, operation="TRACKSIDE_AP_UPDATE_ALL", idempotency_key="5" * 32,
+                                       scope=scope, children=(child,))
+
+        def stop_prepared(prepared):
+            with pytest.raises(RuntimeError, match="occupied"):
+                service.reserve_cycle(selection)
+            admission = prepared.owner._drain_admission()
+            return adapter.cancel_unstarted_parent_child(admission.task_id, admission.session_id)
+
+        monkeypatch.setattr(adapter, "dispatch_parent_child", stop_prepared)
+        settled, evidence = parent_service.start_pending(site, parent, scope, request_id_factory=lambda: "6" * 32)
+        assert settled.aggregate_state == "CANCELLED" and len(evidence) == 1
+        assert len(provisions) == 3
+        assert service.reserve_cycle(selection).stop() is True
+
+
 @pytest.mark.parametrize("failure", [
     "preparation", "terminal_write", "credential_missing", "credential_scope", "credential_stop", "credential_write",
 ])
@@ -399,7 +495,9 @@ def test_parent_continues_other_switch_child_after_exact_admission_fails_before_
      ("SWITCH_PORT_INVENTORY", ProductRuntimeSwitchPortCoordinator)],
 )
 def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(ordinary, monkeypatch, operation, coordinator_type):  # noqa: F811
+    from concurrent.futures import ThreadPoolExecutor
     from contextlib import closing, contextmanager
+    from functools import partial
     from hashlib import sha256
     from itertools import count
     import json
@@ -446,37 +544,39 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
 
     from test_v2_persistent_switch_lldp import _END, _HEADER, _ROW
     from test_v2_persistent_switch_ports import _INTERFACE, _LLDP, _OPTICAL
-    if operation == "SWITCH_LLDP":
-        payload = _HEADER + _ROW + _END
-        commands = None
-        owner_module = switch_lldp_owner
-    else:
-        payload = None
-        commands = dict(zip(switch_port_protocol._COMMANDS, (_INTERFACE, _LLDP, _OPTICAL), strict=True))
-        owner_module = switch_port_owner
+    payload = _HEADER + _ROW + _END
+    commands = dict(zip(switch_port_protocol._COMMANDS, (_INTERFACE, _LLDP, _OPTICAL), strict=True))
 
     class _Host:
-        def __init__(self, host):
+        def __init__(self, host, kind):
             self.host = host
+            self.kind = kind
 
         def send_command_timing(self, command, **kwargs):
-            return payload.decode() if commands is None else commands[command]
+            return payload.decode() if self.kind == "SWITCH_LLDP" else commands[command]
 
     close_at = None
     exit_confirmed = False
     connections = []
+    entered = Event()
+    resume = Event()
+    block_session = False
 
     @contextmanager
-    def session(slot, *, credential_provider, **kwargs):
+    def session(kind, slot, *, credential_provider, **kwargs):
         assert slot.approved_address in {"192.0.2.198", "192.0.2.199"}
         connections.append(slot.session_id)
         if close_at == "setup":
             raise HostFitApSshCloseUnconfirmed("fixture SSH close pending", lambda: exit_confirmed)
-        yield _Host(slot.approved_address)
+        if block_session:
+            entered.set()
+            assert resume.wait(10)
+        yield _Host(slot.approved_address, kind)
         if close_at == "exit":
             raise HostFitApSshCloseUnconfirmed("fixture SSH close pending", lambda: exit_confirmed)
 
-    monkeypatch.setattr(owner_module, "open_native_switch_ssh_session", session)
+    monkeypatch.setattr(switch_lldp_owner, "open_native_switch_ssh_session", partial(session, "SWITCH_LLDP"))
+    monkeypatch.setattr(switch_port_owner, "open_native_switch_ssh_session", partial(session, "SWITCH_PORT_INVENTORY"))
 
     unavailable_address = None
     credential_targets = {device: address, sibling: sibling_address}
@@ -498,7 +598,17 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
         "netconsole.backend.v2_catalog_switch_parent_child_adapter.ProductSshCredentialStore", _Credentials,
     )
     budget = ResourceBudget()
-    coordinator = coordinator_type(f.runtime, operation, budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
+
+    def sample():
+        return ResourceSample(budget.disk_soft_bytes + 1)
+
+    coordinator = coordinator_type(f.runtime, operation, budget=budget, sample=sample)
+    if operation == "SWITCH_LLDP":
+        other_operation = "SWITCH_PORT_INVENTORY"
+        other = ProductRuntimeSwitchPortCoordinator(f.runtime, other_operation, budget=budget, sample=sample)
+    else:
+        other_operation = "SWITCH_LLDP"
+        other = ProductRuntimeSwitchLldpCoordinator(f.runtime, other_operation, budget=budget, sample=sample)
     scope = SimpleNamespace(
         site_id=str(f.site.site_id), address_role="PRIMARY",
         targets=(SimpleNamespace(
@@ -526,8 +636,8 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
         view = _ReadOnlySite(f.site.directory, f.site.site_id, Event(), domains=("static",))
         service = CatalogSwitchCollectionService(
             view, scheduler,
-            lldp_owner=coordinator if operation == "SWITCH_LLDP" else None,
-            port_owner=coordinator if operation == "SWITCH_PORT_INVENTORY" else None,
+            lldp_owner=coordinator if operation == "SWITCH_LLDP" else other,
+            port_owner=coordinator if operation == "SWITCH_PORT_INVENTORY" else other,
         )
         adapter = CatalogSwitchParentChildAdapter(service)
         prepared = adapter.prepare_parent_child_target(
@@ -551,7 +661,7 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
             current_options.update(limit=10, cursor=None)
         current = coordinator.read_current(**current_options)
         rejected_output = "% Unrecognized command"
-        if commands is None:
+        if operation == "SWITCH_LLDP":
             payload = rejected_output.encode()
         else:
             commands[switch_port_protocol._COMMANDS[1]] = rejected_output
@@ -564,7 +674,7 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
         assert failed.session_id != evidence.session_id
         assert coordinator.read_current(**current_options) == current
 
-        if commands is None:
+        if operation == "SWITCH_LLDP":
             payload = _HEADER + _ROW + _END
         else:
             commands[switch_port_protocol._COMMANDS[1]] = _LLDP
@@ -657,7 +767,7 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
             assert connections == before_retry
 
         close_at = None
-        if commands is None:
+        if operation == "SWITCH_LLDP":
             payload = _HEADER + _ROW + _END
         unavailable_address = address
         children = tuple(journal.ParentChildIdentity(operation, target, target, None, endpoint, "PRIMARY")
@@ -735,6 +845,97 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
             assert (fresh.device_id, fresh.address_id) == (device, address)
             assert fresh.task_id != rejected.task_id and fresh.session_id != rejected.session_id
             assert connections[connection_count:] == [by_device[sibling].session_id, successor.session_id, fresh.session_id]
+
+        targets = ((operation, device, address), (other_operation, device, address))
+        cycle = service.reserve_cycle(targets)
+        retained = [(len(owner._prepared), len(owner._seen_requests)) for owner in (coordinator, other)]
+        first = cycle.run_round()
+        assert [item.operation for item in first] == [operation, other_operation]
+        assert all(item.outcome == "OBSERVED" and item.raw_receipt_sha256 for item in first)
+        assert [item.session_id for item in first] == connections[-2:]
+        with pytest.raises(PermissionError, match="reserved"):
+            service.prepare(other_operation, device, address, next_request_id())
+        second = cycle.run_round()
+        assert len({item.task_id for item in (*first, *second)}) == 4
+        assert [item.session_id for item in second] == connections[-2:]
+        assert cycle.last_round_evidence == second
+        assert [(len(owner._prepared), len(owner._seen_requests)) for owner in (coordinator, other)] == retained
+        assert cycle.stop() is True
+
+        parked_cycle = service.reserve_cycle(targets)
+        exit_confirmed = False
+        close_at = "exit"
+        with pytest.raises(HostFitApSshCloseUnconfirmed):
+            parked_cycle.run_round()
+        session_id = connections[-1]
+        with f.runtime.hold_site() as (site, _, __), closing(site._open("tasks")) as tasks:
+            task_id = tasks.execute("SELECT task_id FROM collection_admissions WHERE session_id=?", (session_id,)).fetchone()[0]
+        uncertain = adapter.read_parent_child(task_id, session_id)
+        assert uncertain.outcome == "DRAIN_UNCONFIRMED" and uncertain.raw_receipt_sha256
+        assert cycle.stop() is True
+        assert parked_cycle.stop() is False
+        with pytest.raises(PermissionError, match="reserved"):
+            service.prepare(other_operation, device, address, next_request_id())
+        assert adapter.read_parent_child(task_id, session_id) == uncertain
+        exit_confirmed = True
+        assert parked_cycle.stop() is True
+        recovered = adapter.read_parent_child(task_id, session_id)
+        assert recovered.outcome == "FAILED" and recovered.receipt_refs == uncertain.receipt_refs
+        assert parked_cycle.last_round_evidence == (recovered,)
+
+        close_at = None
+        block_session = True
+        active_cycle = service.reserve_cycle(targets)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            pending_round = executor.submit(active_cycle.run_round)
+            try:
+                assert entered.wait(10)
+                assert active_cycle.stop() is False
+                with pytest.raises(PermissionError, match="reserved"):
+                    service.prepare(other_operation, device, address, next_request_id())
+            finally:
+                resume.set()
+            stopped = pending_round.result(timeout=10)
+        native_stop_outcome = "FAILED" if operation == "SWITCH_LLDP" else "CANCELLED"
+        assert len(stopped) == 1 and stopped[0].outcome == native_stop_outcome
+        assert adapter.read_parent_child(stopped[0].task_id, stopped[0].session_id) == stopped[0]
+        assert active_cycle.stop() is True
+        successor_cycle = service.reserve_cycle(targets)
+        assert all(item.outcome == "OBSERVED" for item in successor_cycle.run_round())
+        assert successor_cycle.stop() is True
+
+        from netconsole.repositories import v2_persistent_collection_tasks as tasks
+
+        commit_finish = tasks._commit_collection_finish
+
+        def fail_second_history(db, site, item, **terminal):
+            commit_finish(db, site, item, **terminal)
+            if item.operation == other_operation and terminal["outcome"] == "RAW_ONLY":
+                raise sqlite3.OperationalError("cycle second target History rollback")
+
+        if other_operation == "SWITCH_LLDP":
+            payload = rejected_output.encode()
+        else:
+            commands[switch_port_protocol._COMMANDS[1]] = rejected_output
+        interrupted_cycle = service.reserve_cycle(targets)
+        with monkeypatch.context() as fault:
+            fault.setattr(tasks, "_commit_collection_finish", fail_second_history)
+            with pytest.raises(sqlite3.OperationalError, match="cycle second target History rollback"):
+                interrupted_cycle.run_round()
+        assert len(interrupted_cycle.last_round_evidence) == 1
+        first_result = interrupted_cycle.last_round_evidence[0]
+        assert (first_result.operation, first_result.outcome) == (operation, "OBSERVED")
+        assert first_result.session_id == connections[-2]
+        original_session = connections[-1]
+        with f.runtime.hold_site() as (site, _, __), closing(site._open("tasks")) as db:
+            original_task = db.execute("SELECT task_id FROM collection_admissions WHERE session_id=?", (original_session,)).fetchone()[0]
+            assert read_collection_history_task(site, original_task) is None
+            assert read_collection_task(site, original_task).state == "RUNNING"
+        assert interrupted_cycle.stop() is True
+        completed = interrupted_cycle.last_round_evidence[1]
+        assert (completed.task_id, completed.session_id, completed.outcome) == (original_task, original_session, "RAW_ONLY")
+        assert completed.raw_receipt_sha256
+        assert adapter.read_parent_child(original_task, original_session) == completed
 
     # The parent can still reference the original receipts under a fresh
     # Product launch without the original switch owners attached.
