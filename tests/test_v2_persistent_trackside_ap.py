@@ -161,6 +161,51 @@ def test_business_page_carries_one_pinned_optical_settings_snapshot(inventory):
     assert unknown["optical_settings_version"] is None
 
 
+def test_business_optical_status_uses_confirmed_model_and_strict_threshold(inventory):
+    from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
+
+    site, scope, ap, *_ = inventory
+    write_device_metadata(site, ap, vendor=None, model="WA6521", serial=None, expected_updated_at_ns=None)
+    row = read_trackside_ap_business(
+        scope, optical_threshold_dbm=-7.5, optical_settings_version="c" * 64,
+    )["items"][0]
+    assert row["ap_business_optical_status"] == "normal"
+    assert row["ap_business_optical_reason"] == "rx_at_or_above_threshold"
+
+    inventory[-1](stamp=102, rx=-7.51)
+    row = read_trackside_ap_business(
+        scope, optical_threshold_dbm=-7.5, optical_settings_version="c" * 64,
+    )["items"][0]
+    assert row["ap_business_optical_status"] == "abnormal"
+    assert row["ap_business_optical_reason"] == "rx_below_threshold"
+
+
+def test_business_optical_status_preserves_nonapplicable_unknown_and_failed_provenance(inventory):
+    from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
+
+    site, scope, ap, *_ = inventory
+    row = read_trackside_ap_business(
+        scope, optical_threshold_dbm=-7.5, optical_settings_version="c" * 64,
+    )["items"][0]
+    assert row["ap_business_optical_status"] == "unknown"
+    assert row["ap_business_optical_reason"] == "confirmed_model_unavailable"
+
+    write_device_metadata(site, ap, vendor=None, model="WA6522", serial=None, expected_updated_at_ns=None)
+    page = read_trackside_ap_business(
+        scope, optical_threshold_dbm=-7.5, optical_settings_version="c" * 64,
+    )
+    row = page["items"][0]
+    assert row["ap_business_optical_status"] == "normal"
+    assert row["ap_business_optical_reason"] == "model_not_optically_applicable"
+
+    row = read_trackside_ap_business(
+        scope, optical_threshold_dbm=-7.5, optical_settings_version="c" * 64,
+        _verify_optical=lambda *_: False,
+    )["items"][0]
+    assert row["ap_business_optical_status"] == "unknown"
+    assert row["ap_business_optical_reason"] == "optical_evidence_unverified"
+
+
 def test_conflicting_station_candidate_does_not_fall_back_to_another_switch(inventory):
     site, scope, ap, _, _, _, source, peer, _, _ = inventory
     with closing(site._open("static")) as db:

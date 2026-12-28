@@ -102,7 +102,7 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
     _append_literal(detail, [
         "业务表行号", "FIT-AP整数ID", "AC整数ID", "区间资料状态", "LLDP关联状态", "AP收光观测状态",
         "LLDP观测时间（Unix ns）", "AP光衰观测时间（Unix ns）", "交换机端口观测时间（Unix ns）",
-        "交换机厂商来源", "交换机档案确认时间（Unix ns）",
+        "交换机厂商来源", "交换机档案确认时间（Unix ns）", "AP光衰业务状态", "AP光衰业务判定原因",
     ])
     try:
         total, scanned, cursor, zero_count = 0, 0, None, None
@@ -140,6 +140,7 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
                     row["planning_state"], row["association_state"], row["ap_optical_state"],
                     row["lldp_observed_at_ns"], row["ap_optical_observed_at_ns"], row["switch_port_observed_at_ns"],
                     row.get("switch_vendor_source"), row.get("switch_vendor_updated_at_ns"),
+                    row.get("ap_business_optical_status"), row.get("ap_business_optical_reason"),
                 ])
             next_cursor = page["next_cursor"]
             if next_cursor is None:
@@ -166,7 +167,7 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
             ("关联证据", "仅接受唯一 LLDP 报告管理 IP；重复或未核实关系不推断。MAC 为报告值。"),
             ("交换机厂商", "仅来自唯一已关联交换机的用户确认 Static 档案，不由协议/光衰推断；该时间不计入业务更新时间。"),
             ("交换机端口证据", "链路及收光仅为同一已核实 LLDP 关联交换机、管理地址及端口的独立观测；不代表 AP 在线。"),
-            ("完整范围限制", "不含尚未实现的阈值判定或 AP 在线率；未知不等于失败。"),
+            ("完整范围限制", "AP侧光衰状态按已确认型号、固定阈值与已核实 Current 判定；交换机侧完整异常谓词和 AP 在线率尚未接管。"),
         ):
             _append_literal(notes, [key, value])
         _append_literal(notes, ["Optical threshold dBm", optical_threshold_dbm])
