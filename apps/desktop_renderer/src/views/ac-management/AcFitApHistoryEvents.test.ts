@@ -90,7 +90,7 @@ describe('AC FIT-AP history events consumer', () => {
       expect(wrapper.find('[data-testid=ac-fit-ap-history-connection-record]').exists()).toBe(false)
       const evidence = vi.mocked(getV2PersistedTaskRawEvidence).mockReset()
         .mockResolvedValueOnce(raw({ 'display wlan ap all connection-record': 'previous' }))
-        .mockResolvedValueOnce(raw({ 'display wlan ap all connection-record': 'current' }))
+        .mockResolvedValueOnce(raw({ 'display wlan ap all': 'inventory', 'display wlan ap all connection-record': 'current' }))
       await updates.get('[data-testid=ac-fit-ap-capwap-previous-raw]').trigger('click')
       await flushPromises()
       expect(evidence.mock.calls[0]?.slice(1, 4)).toEqual(['30', '40', event.previous_raw_receipt_sha256])
@@ -99,6 +99,7 @@ describe('AC FIT-AP history events consumer', () => {
       await flushPromises()
       expect(evidence.mock.calls[1]?.slice(1, 4)).toEqual(['31', '41', event.raw_receipt_sha256])
       expect(wrapper.get('[data-testid=ac-fit-ap-history-raw-preview] pre').text()).toBe('current')
+      expect(wrapper.get('[data-testid=ac-fit-ap-history-raw-preview]').text()).not.toContain('inventory')
     } finally {
       wrapper.unmount()
     }
@@ -163,28 +164,37 @@ describe('AC FIT-AP history events consumer', () => {
     }
   })
 
-  it('reads each event snapshot with its exact task, session and receipt', async () => {
+  it('shows the inventory change from the exact Raw pair when the optional connection record still reports Run', async () => {
+    const inventoryHeader = 'AP name APID State Model Serial ID Group name Online time\n'
+    const previousInventory = inventoryHeader + 'AP-01 8 R/M WA6624X SN-01 default 1:00:00'
+    const currentInventory = inventoryHeader + 'AP-01 8 Idle WA6624X SN-01 default 1:00:00'
+    const legacyConnectionRecord = 'AP-01 Run 12-28 15:00:00'
     vi.mocked(getV2PersistedTaskRawEvidence).mockReset()
-      .mockResolvedValueOnce(raw({ 'display wlan ap all connection-record': 'AP-01 Run 12-28 15:00:00' }))
-      .mockResolvedValueOnce(raw({ 'display wlan ap all': 'observed after optional read timeout' }))
-      .mockResolvedValueOnce(raw({ 'display wlan ap all connection-record': '' }))
+      .mockResolvedValueOnce(raw({ 'display wlan ap all': previousInventory, 'display wlan ap all connection-record': legacyConnectionRecord }))
+      .mockResolvedValueOnce(raw({ 'display wlan ap all': currentInventory, 'display wlan ap all connection-record': legacyConnectionRecord }))
+      .mockResolvedValueOnce(raw({ 'display wlan ap all': currentInventory }))
     const wrapper = await openHistoryWithEvidence()
     try {
       await wrapper.get('[data-testid=ac-fit-ap-history-previous-raw]').trigger('click')
       await flushPromises()
       const scope = { siteId: '1', launchId: 'a'.repeat(32) }
       expect(getV2PersistedTaskRawEvidence).toHaveBeenNthCalledWith(1, scope, '30', '40', 'c'.repeat(64), expect.any(AbortSignal))
-      expect(wrapper.get('[data-testid=ac-fit-ap-history-raw-preview]').text()).toContain('AP-01 Run 12-28 15:00:00')
+      expect(wrapper.get('[data-testid=ac-fit-ap-history-raw-preview] pre').text()).toBe(previousInventory)
 
       const current = wrapper.get('[data-testid=ac-fit-ap-history-current-raw]')
       await current.trigger('click')
       await flushPromises()
       expect(getV2PersistedTaskRawEvidence).toHaveBeenNthCalledWith(2, scope, '31', '41', 'd'.repeat(64), expect.any(AbortSignal))
-      expect(wrapper.get('[data-testid=ac-fit-ap-history-raw-preview]').text()).toContain('该快照未采集连接记录命令')
+      const preview = wrapper.get('[data-testid=ac-fit-ap-history-raw-preview]')
+      expect(preview.get('pre').text()).toBe(currentInventory)
+      await preview.get('[data-testid=ac-fit-ap-history-raw-connection-output]').trigger('click')
+      expect(preview.get('pre').text()).toBe(legacyConnectionRecord)
 
       await current.trigger('click')
       await flushPromises()
-      expect(wrapper.get('[data-testid=ac-fit-ap-history-raw-preview]').text()).toContain('连接记录命令回显为空')
+      const inventoryOnly = wrapper.get('[data-testid=ac-fit-ap-history-raw-preview]')
+      expect(inventoryOnly.get('pre').text()).toBe(currentInventory)
+      expect(inventoryOnly.find('[data-testid=ac-fit-ap-history-raw-connection-output]').exists()).toBe(false)
     } finally {
       wrapper.unmount()
     }
@@ -206,6 +216,31 @@ describe('AC FIT-AP history events consumer', () => {
       await flushPromises()
       expect(wrapper.find('[data-testid=ac-fit-ap-history-raw-preview]').exists()).toBe(false)
       expect(wrapper.text()).not.toContain('stale raw')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('keeps a late inventory row reachable from the same verified payload', async () => {
+    const headline = 'AP name APID State Model Serial ID Group name Online time\n'
+    const earlierRows = Array.from({ length: 180 }, (_, index) =>
+      'another AP-' + index + ' ' + (index + 10) + ' R/M WA6624X SN-' + index + ' default 1:00:00\n',
+    ).join('')
+    const selectedRow = 'AP-01 8 Idle WA6624X SN-01 default 1:00:00'
+    const rawRead = vi.mocked(getV2PersistedTaskRawEvidence).mockReset().mockResolvedValueOnce(raw({
+      'display wlan ap all': headline + earlierRows + selectedRow,
+    }))
+    const wrapper = await openHistoryWithEvidence()
+    try {
+      await wrapper.get('[data-testid=ac-fit-ap-history-current-raw]').trigger('click')
+      await flushPromises()
+      const preview = wrapper.get('[data-testid=ac-fit-ap-history-raw-preview]')
+      expect(preview.get('pre').text()).not.toContain(selectedRow)
+      await preview.findAll('button').find(button => button.text() === '下一段回显')!.trigger('click')
+      expect(preview.get('pre').text()).toContain(selectedRow)
+      expect(rawRead).toHaveBeenCalledTimes(1)
+      await preview.findAll('button').find(button => button.text() === '上一段回显')!.trigger('click')
+      expect(preview.get('pre').text()).toContain(headline.trim())
     } finally {
       wrapper.unmount()
     }
