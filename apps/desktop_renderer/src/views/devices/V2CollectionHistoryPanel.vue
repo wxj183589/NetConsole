@@ -232,6 +232,8 @@ async function load(next=false, allAddresses=false) {
   if (persistedPortHistory.value) return loadPersistedSwitchPorts(next, allAddresses)
   const cursor=next?formalCursor.value:null
   if(next&&!cursor)return
+  const previousItems = items.value
+  const previousCursor = formalCursor.value
   reset(); formalCursor.value=cursor; const current=epoch
   state.value = 'loading'
   error.value = ''
@@ -262,6 +264,10 @@ async function load(next=false, allAddresses=false) {
     state.value = 'ready'
   } catch (cause) {
     if(current!==epoch)return
+    if(next){
+      items.value=previousItems
+      formalCursor.value=previousCursor
+    }
     state.value = 'error'
     error.value = cause instanceof Error ? cause.message : '统一采集历史读取失败'
   }
