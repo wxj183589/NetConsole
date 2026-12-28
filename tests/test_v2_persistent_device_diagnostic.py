@@ -262,9 +262,16 @@ def test_product_reopens_diagnostic_at_exact_address(ordinary, monkeypatch, tmp_
         assert raw.headers["x-netconsole-raw-payload-sha256"] == sha256(raw_before_restart).hexdigest()
 
 
-@pytest.mark.parametrize("operation", ["CONFIG_SNAPSHOT", "DEVICE_DIAGNOSTIC"])
-@pytest.mark.parametrize("commit_succeeded", [False, True], ids=["rollback", "lost-ack"])
-def test_product_recovers_terminal_write_after_confirmed_ssh_close(ordinary, monkeypatch, tmp_path, operation, commit_succeeded):
+@pytest.mark.parametrize(("operation", "commit_succeeded", "shutdown_recovery"), [
+    pytest.param("CONFIG_SNAPSHOT", False, False, id="config-rollback"),
+    pytest.param("CONFIG_SNAPSHOT", True, False, id="config-lost-ack"),
+    pytest.param("DEVICE_DIAGNOSTIC", False, False, id="diagnostic-rollback"),
+    pytest.param("DEVICE_DIAGNOSTIC", True, False, id="diagnostic-lost-ack"),
+    pytest.param("DEVICE_DIAGNOSTIC", False, True, id="diagnostic-shutdown"),
+])
+def test_product_recovers_terminal_write_after_confirmed_ssh_close(
+    ordinary, monkeypatch, tmp_path, operation, commit_succeeded, shutdown_recovery,
+):
     from netconsole.repositories import v2_persistent_collection_tasks as tasks
     from test_v2_config_snapshot_capture import _RUNNING, _SAVED
 
@@ -370,7 +377,7 @@ def test_product_recovers_terminal_write_after_confirmed_ssh_close(ordinary, mon
         raw_before = raw_path.read_bytes()
         receipt_before = raw_path.with_suffix(".receipt").read_bytes()
 
-        if not commit_succeeded:
+        if not commit_succeeded and not shutdown_recovery:
             raw_path.write_bytes(raw_before + b"changed")
             try:
                 assert not owner.recover_exact(device, address, request_id)
@@ -379,10 +386,39 @@ def test_product_recovers_terminal_write_after_confirmed_ssh_close(ordinary, mon
             finally:
                 raw_path.write_bytes(raw_before)
 
-        next_request = "e" * 32
-        owner.prepare(device, address, next_request)
-        assert owner.cancel(next_request)
-        assert owner.recover_exact(device, address, request_id)
+        if shutdown_recovery:
+            lifecycle = "/api/v2/integer/unattended"
+            launch_scope = {"site_id": scope["site_id"], "launch_id": scope["requested_launch_id"]}
+            try:
+                raw_path.write_bytes(raw_before + b"changed")
+                try:
+                    pending = client.post(f"{lifecycle}/stop", params=launch_scope, headers=headers)
+                    assert pending.status_code == 202, pending.text
+                    assert pending.json()["state"] == "DRAIN_PENDING"
+                    assert scheduler.owns_parked_device(key, selected)
+                    assert scheduler.active_count == scheduler.pending_count == 0
+                    assert selected.read_control_task().state == "RUNNING"
+                finally:
+                    raw_path.write_bytes(raw_before)
+
+                assert app.state.probe_owned_shutdown() == "closed"
+                assert ordinary.runtime.collector_guard_drained
+                assert pending.json()["owners"]["device_diagnostic"] == {
+                    "configured": True, "state": "DRAIN_UNCONFIRMED", "drain": "UNCONFIRMED",
+                }
+                closed = client.get(f"{lifecycle}/status", params=launch_scope, headers=headers)
+                assert closed.status_code == 200, closed.text
+                assert closed.json()["state"] == "DRAINED"
+                assert closed.json()["owners"]["device_diagnostic"]["drain"] == "DRAINED"
+            finally:
+                # Keep fixture teardown from masking a failed lifecycle assertion.
+                if scheduler.owns_parked_device(key, selected):
+                    owner.recover_exact(device, address, request_id)
+        else:
+            next_request = "e" * 32
+            owner.prepare(device, address, next_request)
+            assert owner.cancel(next_request)
+            assert owner.recover_exact(device, address, request_id)
         assert not scheduler.owns_parked_device(key, selected)
         assert io == ["open", *replies, "close"]
         evidence = selected.read_collection_evidence(admission.task_id)
