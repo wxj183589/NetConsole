@@ -1054,12 +1054,12 @@ def test_ground_ac_resource_cycle_exact_admission_observation_and_stop(ordinary,
     f = ordinary
     site, runtime = f.site, f.runtime
     ac_id = site.register_device("Ground AC", kind="ac")
-    site.register_management_address(ac_id, "PRIMARY", "192.0.2.90")
+    primary_id = site.register_management_address(ac_id, "PRIMARY", "192.0.2.90")
     address_id = site.register_management_address(ac_id, "BACKUP", "192.0.2.81")
     target = {"device_id": str(ac_id), "address_id": str(address_id), "role": "BACKUP", "address": "192.0.2.81"}
     direct_targets = parse_targets([{"ac_id": str(ac_id), **{key: value for key, value in target.items() if key != "device_id"}}])
     selection = {"quick_ping_targets": [], "heartbeat_targets": [], "ac_resource_targets": [target],
-                 "syslog": False, "syslog_revision": None, "period_seconds": 1}
+                 "syslog": False, "syslog_revision": None, "period_seconds": 2}
     ground = "/api/v2/integer/unattended"
     scope = {"site_id": str(site.site_id), "launch_id": f.launch}
     catalog_scope = {"site_id": str(site.site_id), "requested_launch_id": f.launch}
@@ -1136,6 +1136,31 @@ def test_ground_ac_resource_cycle_exact_admission_observation_and_stop(ordinary,
         def stop(generation):
             return client.post(ground + "/cycle/stop", params=scope, headers=headers, json={"generation": generation})
 
+        def private(command, request_id, selected_address=None):
+            message = {"command": command, "operation": "ac-fit-ap-resources", "request_id": request_id, **scope}
+            if selected_address is not None:
+                message.update(device_id=str(ac_id), address_id=str(selected_address))
+            output = StringIO()
+            assert runtime_finite_private_command(message, coordinators={"AC_FIT_AP_RESOURCES": owner},
+                site_id=site.site_id, launch_id=f.launch, running=lambda: True, output=output)
+            assert message == {}
+            return json.loads(output.getvalue())
+
+        def evidence():
+            with runtime.hold_site() as (native_site, _, __), closing(native_site._open("tasks")) as db:
+                task_sessions = tuple(db.execute("SELECT task_id, session_id FROM collection_admissions ORDER BY task_id"))
+            raw_files = set((site.directory / "raw").rglob("*"))
+            return task_sessions, raw_files
+
+        def assert_private_prepare_refused(request_id):
+            before = evidence()
+            rejected = private("prepare-runtime-collection", request_id, address_id)
+            if rejected["status"] == "prepared":
+                private("cancel-runtime-collection", request_id)
+            assert rejected["status"] == "failed" and "scope" not in rejected
+            assert not owner.has_request(request_id)
+            assert evidence() == before
+
         saved = get("/plan")
         initial = {path: path.read_bytes() for path in site.directory.glob("*.sqlite3")}
         refused_save = client.put(ground + "/plan", params=scope, headers=headers, json={
@@ -1160,6 +1185,20 @@ def test_ground_ac_resource_cycle_exact_admission_observation_and_stop(ordinary,
         assert owner.batch.snapshot(summary=True) == {"batch_id": None, "status": "idle"}
         assert not addresses
 
+        first_private = "e" * 32
+        prepared = private("prepare-runtime-collection", first_private, primary_id)
+        assert prepared["status"] == "prepared" and prepared["scope"]["role"] == "PRIMARY"
+        try:
+            before = evidence()
+            blocked = start(selection)
+            if blocked.status_code == 202:
+                stop(blocked.json()["cycle"]["generation"])
+            assert blocked.status_code == 409, blocked.text
+            assert evidence() == before
+            assert get("/status")["aggregate_reserved_owners"] == []
+        finally:
+            assert private("cancel-runtime-collection", first_private)["status"] == "cancelled"
+
         accepted = start(selection)
         assert accepted.status_code == 202, accepted.text
         assert accepted.json()["start_results"] == [{"owner": "ac_fit_ap_resources", "status": "QUEUED"}]
@@ -1172,6 +1211,7 @@ def test_ground_ac_resource_cycle_exact_admission_observation_and_stop(ordinary,
                 return cycle["rounds_completed"] == 1
             wait_until(first_round)
             assert not owner.batch.busy
+            assert_private_prepare_refused("a" * 32)
             with pytest.raises(PermissionError):
                 owner.start_batch("d" * 32, direct_targets)
             assert start(selection).status_code == 409
@@ -1184,6 +1224,7 @@ def test_ground_ac_resource_cycle_exact_admission_observation_and_stop(ordinary,
             assert owner.batch.scheduler.budget_snapshot()["reserved_raw_bytes"] > 0
             assert stop(first_generation).status_code == 202
             assert get("/status")["cycle"]["local_stop_pending"]
+            assert_private_prepare_refused("b" * 32)
             close_confirmed.set()
             drained = stop(first_generation)
             assert drained.status_code == 200, drained.text
@@ -1210,6 +1251,9 @@ def test_ground_ac_resource_cycle_exact_admission_observation_and_stop(ordinary,
             original = client.get(f"/api/v2/integer/collection-history/{task_id}/raw", params=catalog_scope, headers=headers)
             assert original.status_code == 200 and json.loads(original.content) == _OUTPUTS
 
+        successor = private("prepare-runtime-collection", "a" * 32, address_id)
+        assert successor["status"] == "prepared" and successor["scope"]["role"] == "BACKUP"
+        assert private("cancel-runtime-collection", "a" * 32)["status"] == "cancelled"
         owner.start_batch("d" * 32, direct_targets)
         assert stop(first_generation).status_code == 409
         wait_until(lambda: owner.batch.snapshot(summary=True, group="d" * 32)["status"] == "completed")

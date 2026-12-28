@@ -3933,7 +3933,7 @@ def open_v2_persistent_catalog(
                         preview("HEARTBEAT",hb_target.device_id,hb_target.address_id)
                     for mesh_target in mesh_targets:preview("MR_MESH_LINK",mesh_target.device_id,mesh_target.address_id)
                     if ac_targets:
-                        runtime_ac_resources.batch.reserve_cycle(ac_cycle_owner, ac_targets)
+                        runtime_ac_resources.reserve_cycle(ac_cycle_owner, ac_targets)
                         with quick_ping_scope_lock:
                             aggregate_ac_cycle_owner = ac_cycle_owner
                     if syslog_revision is not None:

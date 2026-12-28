@@ -228,7 +228,7 @@ def qualify_runtime_ac_resource(site):
 
 class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, ProductRuntimeFiniteCoordinator):
     operations=frozenset({"AC_FIT_AP_RESOURCES"})
-    _PARENT_TERMINAL_STATES = frozenset({"COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"})
+    _TERMINAL_STATES = frozenset({"COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"})
 
     batch = None
 
@@ -244,11 +244,27 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
                 raise PermissionError("AC resource batch unavailable or stopping")
             self.batch.start(request_id, targets, cycle_owner=cycle_owner)
 
+    def reserve_cycle(self, cycle_owner, targets):
+        selected_devices = {int(target.ac_id) for target in targets}
+        with self._lock:
+            if self.batch is None or self._stopping:
+                raise RuntimeError("AC resource cycle unavailable or stopping")
+            site_id = self._admission.enrollment.site_id
+            for item in self._prepared.values():
+                owner = item.owner
+                if item.device_id not in selected_devices and not owner.ordinary_preparation:
+                    continue
+                job = catalog_collection_job_id(self.operation, site_id, item.device_id)
+                if (not self._has_terminal_task(owner) or self.batch.scheduler.owns_job(job, owner)
+                        or self.batch.scheduler.owns_parked_device(f"{site_id}:{item.device_id}", owner)):
+                    raise RuntimeError("AC resource cycle conflicts with an existing collection")
+            self.batch.reserve_cycle(cycle_owner, targets)
+
     def prepare(self, device_id, address_id, request_id, *, radio=None):
         if radio is not None:
             raise PermissionError("AC resource owner does not accept a radio target")
         with self._lock:
-            if self.batch is not None and self.batch.busy:
+            if self.batch is not None and (self.batch.busy or self.batch.cycle_reserved()):
                 raise RuntimeError("AC resource batch owns finite dispatch")
             return super().prepare(device_id, address_id, request_id)
 
@@ -506,6 +522,8 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
         with self._lock:
             if self._stopping or not _hex(request_id,32) or request_id in self._seen_requests:
                 raise PermissionError("AC resource parent child unavailable or duplicate")
+            if self.batch is not None and self.batch.cycle_reserved(device_id):
+                raise RuntimeError("AC resource cycle owns this device")
             for item in self._prepared.values():
                 if item.device_id==device_id and item.owner.unattended_state in {"BUSY","NOT_STARTED","DRAIN_UNCONFIRMED"}:
                     raise RuntimeError("same AC already owns a native task")
@@ -523,22 +541,27 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
             self._prepared[request_id]=prepared
             return prepared
 
+    def _has_terminal_task(self, owner):
+        if owner.unattended_state in {"BUSY", "NOT_STARTED", "DRAIN_UNCONFIRMED"}:
+            return False
+        admission = owner._runtime_binding.admission
+        snapshot = owner.task_snapshot()
+        tasks = snapshot.get("tasks")
+        if snapshot.get("status") != "READ" or not isinstance(tasks, list) or len(tasks) != 1:
+            return False
+        task = tasks[0]
+        return (str(task.get("task_id")), str(task.get("session_id")), task.get("operation")) == (
+            str(admission.task_id), str(admission.session_id), self.operation,
+        ) and task.get("state") in self._TERMINAL_STATES
+
     def _prune_terminal_parent_owners(self):
         """Release bindings only when their exact native Tasks row is terminal."""
         with self._lock:
             candidates = tuple(self._prepared.items())
         terminal = []
         for request_id, item in candidates:
-            owner = item.owner
             try:
-                admission = owner._runtime_binding.admission
-                snapshot = owner.task_snapshot()
-                tasks = snapshot.get("tasks")
-                if (owner.unattended_state not in {"BUSY", "NOT_STARTED", "DRAIN_UNCONFIRMED"}
-                        and snapshot.get("status") == "READ" and isinstance(tasks, list) and len(tasks) == 1
-                        and (tasks[0].get("task_id"), tasks[0].get("session_id"), tasks[0].get("operation"))
-                            == (str(admission.task_id), str(admission.session_id), self.operation)
-                        and tasks[0].get("state") in self._PARENT_TERMINAL_STATES):
+                if self._has_terminal_task(item.owner):
                     terminal.append((request_id, item))
             except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError, DatabaseError):
                 continue

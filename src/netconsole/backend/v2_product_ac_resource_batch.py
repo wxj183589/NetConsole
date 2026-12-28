@@ -67,6 +67,7 @@ class ProductAcResourceBatch:
         self._seen = set()
         self._group = None
         self._cycle_owner = None
+        self._cycle_devices = frozenset()
         self._status = "idle"
         self._rows = []
         self._pending = {}
@@ -78,6 +79,10 @@ class ProductAcResourceBatch:
     def busy(self):
         with self._lock:
             return self._active
+
+    def cycle_reserved(self, device_id=None):
+        with self._lock:
+            return self._cycle_owner is not None and (device_id is None or device_id in self._cycle_devices)
 
     def snapshot(self, *, summary=False, group=None):
         with self._lock:
@@ -97,12 +102,14 @@ class ProductAcResourceBatch:
                     or self._status == "drain_unconfirmed" or not self.lease_active()):
                 raise RuntimeError("AC resource batch active or unconfirmed")
             self._cycle_owner = owner
+            self._cycle_devices = frozenset(int(target.ac_id) for target in targets)
 
     def release_cycle(self, owner):
         with self._lock:
             if self._cycle_owner is not owner or self._active or self._parked or self._status == "drain_unconfirmed":
                 raise RuntimeError("AC resource cycle release unconfirmed")
             self._cycle_owner = None
+            self._cycle_devices = frozenset()
 
     def start(self, group, targets, *, cycle_owner=None):
         if type(group) is not str or re.fullmatch(r"[0-9a-f]{32}", group) is None:
