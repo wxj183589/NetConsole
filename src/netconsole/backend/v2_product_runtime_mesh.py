@@ -12,13 +12,15 @@ from dataclasses import dataclass
 from sqlite3 import OperationalError, SQLITE_BUSY, SQLITE_LOCKED
 from threading import RLock
 
-from netconsole.application.rail_transit.v2_persistent_ac_mesh_link import AcMeshSlot
+from netconsole.application.rail_transit.v2_persistent_ac_mesh_link import (
+    AcMeshProjection, AcMeshSlot, retry_closed_ac_mesh_index,
+)
 from netconsole.application.rail_transit.v2_persistent_mr_mesh_link import (
     ApprovedMrMeshProjection, ApprovedMrMeshRawSlot, mr_command_contract, retry_closed_mr_mesh_index,
 )
 from netconsole.backend.v2_product_finite_collection_readback import read_exact_finite_collection
 from netconsole.backend.v2_product_ac_mesh_approval import PendingAcMeshCredential, ProductAcMeshOwner
-from netconsole.backend.v2_product_ac_mesh_dispatch import AcMeshDispatchBinding
+from netconsole.backend.v2_product_ac_mesh_dispatch import AcMeshDispatchBinding, AcMeshDispatchUnconfirmed
 from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator, BoundedSwitchPreparations
 from netconsole.backend.v2_product_mr_mesh_approval import PendingMrMeshCredential, ProductMrMeshOwner
 from netconsole.backend.v2_product_mr_mesh_dispatch import MrMeshDispatchBinding, MrMeshDispatchUnconfirmed
@@ -164,6 +166,35 @@ class RuntimeMrChannelBusyOwner(RuntimeMrMeshOwner):
 
 class RuntimeAcMeshOwner(_RuntimeMeshAuthority, ProductAcMeshOwner):
     """AC-specific transport and Facts with ordinary Host-owned admission."""
+
+    _pending_closed_index: tuple[AcMeshProjection, str] | None = None
+
+    def _retain_closed_terminal(self, projection, publish_error, index_error):
+        if (type(publish_error) is AcMeshDispatchUnconfirmed and type(projection) is AcMeshProjection
+                and _is_sqlite_contention(publish_error.__cause__) and _is_sqlite_contention(index_error)):
+            self._pending_closed_index = projection, type(publish_error).__name__
+
+    def _recover_closed_terminal(self):
+        pending = self._pending_closed_index
+        if pending is None:
+            return False
+        projection, error_code = pending
+        with self._hold_grant(self._selection, self._receipt, self._binding.launch_id) as grant:
+            if grant != self._runtime_binding or projection.slot != grant.slot:
+                return False
+            runtime = self._runtime_admission
+            with runtime.hold_site() as (site, root, held), runtime.hold_local_source(site):
+                retry_closed_ac_mesh_index(projection, error_code=error_code)
+                self._remember_terminal_readback(
+                    self._admission(), outcome="RAW_ONLY", count=None, receipt_sha256=projection.receipt_sha256,
+                )
+                readback = read_exact_finite_collection(
+                    root, site, held, proof=self._readback, forbidden_ids=self._drain_forbidden_ids(),
+                )
+                if readback.item.observed_at_ns != projection.received_ns:
+                    return False
+        self._pending_closed_index = None
+        return True
 
 
 @dataclass(frozen=True, slots=True)

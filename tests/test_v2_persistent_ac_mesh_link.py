@@ -808,17 +808,11 @@ def test_product_ac_mesh_host_child_catalog_and_aggregate_ninth_owner(formal_ac_
     assert events==["1.raw","1.receipt","session-closed"]
 
 
-def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant(native_ac, monkeypatch, tmp_path):
-    """Actual shared runtime admission, native pair allocation and finite AC lifecycle; Windows handles emulated."""
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
+@pytest.fixture
+def native_ac_runtime(native_ac, monkeypatch):
+    from netconsole.backend import v2_persistent_catalog as product
     from netconsole.backend import v2_product_runtime_admission as runtime
     from netconsole.backend import v2_product_ac_mesh_approval as approvals
-    from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator, runtime_mesh_private_command
-    from io import StringIO
-    import json
-    from netconsole.backend.v2_persistent_ac_mesh_link import install_persistent_ac_mesh_collect_route
-    from netconsole.core.v2_collection_scheduler import CollectionScheduler
     from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
     from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation
 
@@ -866,6 +860,33 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
         pytest.fail("ordinary runtime must not open AC operator grant")
         yield
     monkeypatch.setattr(approvals,"_hold_ac_grant",denied)
+
+    @contextmanager
+    def live_scope(enrollment, **kwargs):
+        view = _ReadOnlySite(site.directory, site.site_id, Event())
+        try:
+            yield view
+        finally:
+            view.closed.set()
+
+    monkeypatch.setattr(product, "open_pinned_live_static_catalog_scope", live_scope)
+    return selection, receipt, local_source
+
+
+def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant(native_ac, native_ac_runtime, monkeypatch):
+    """Actual shared runtime admission, native pair allocation and finite AC lifecycle; Windows handles emulated."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from io import StringIO
+    import json
+    from netconsole.backend import v2_persistent_catalog as product
+    from netconsole.backend import v2_product_runtime_admission as runtime
+    from netconsole.backend import v2_product_ac_mesh_approval as approvals
+    from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator, runtime_mesh_private_command
+
+    site,old_slot,old_raw,old_receipt,events,host=native_ac
+    old_enrollment=old_slot.reservation.enrollment
+    selection, receipt, local_source = native_ac_runtime
     from threading import Barrier
     from concurrent.futures import ThreadPoolExecutor
     from copy import copy
@@ -925,13 +946,6 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
         "scope":scope,"port":22,"username":"fixture","password":"sensitive-fixture"})
     assert credential["status"]=="accepted" and "sensitive-fixture" not in output.getvalue()
     owner.provide(second_dispatch,second_scope,22,"fixture","second-secret")
-    from netconsole.backend import v2_persistent_catalog as product
-    @contextmanager
-    def live_scope(enrollment,**kwargs):
-        view=_ReadOnlySite(site.directory,site.site_id,Event())
-        try: yield view
-        finally: view.closed.set()
-    monkeypatch.setattr(product,"open_pinned_live_static_catalog_scope",live_scope)
     token="synthetic-runtime-ac-mesh-session"
     params={"site_id":"8","requested_launch_id":launch,"device_id":scope["device_id"],"address_id":scope["address_id"]}
     path="/api/v2/integer/catalog/ac-mesh-link"
@@ -1137,3 +1151,105 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
         response=cold.get(f"{history}/{item.task_id}/raw",params=query|{"session_id":str(item.session_id),"receipt_sha256":item.raw_receipt_sha256})
         assert response.status_code==200 and response.content==observed_cycle.payload
     cold_site.closed.set()
+
+
+def test_runtime_ac_mesh_recovers_exact_closed_raw_after_sqlite_contention(native_ac, native_ac_runtime, monkeypatch):
+    from sqlite3 import OperationalError, SQLITE_BUSY, SQLITE_LOCKED
+
+    from fastapi.testclient import TestClient
+
+    from netconsole.backend import v2_persistent_catalog as product
+    from netconsole.backend import v2_product_ac_mesh_approval as approvals
+    from netconsole.backend import v2_product_mr_mesh_approval as shared_approval
+    from netconsole.backend import v2_product_runtime_mesh as runtime_mesh
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task, read_collection_task
+
+    site, old_slot, _, _, events, host = native_ac
+    selection, receipt, _ = native_ac_runtime
+    launch, ticket = "c" * 32, "d" * 32
+    runtime = ProductRuntimeAdmission(selection, receipt, launch)
+    budget = ResourceBudget()
+    owner = runtime_mesh.ProductRuntimeMeshCoordinator(
+        runtime, "AC_MESH_LINK", budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
+    )
+    device_id, address_id = old_slot.target.ac_id, old_slot.target.address_id
+    scope = owner.prepare(device_id, address_id, ticket)
+    owner.provide(ticket, scope, 22, "fixture", "secret")
+    slot = owner.exact_dispatch_owner(device_id, address_id, ticket)._runtime_binding.slot
+
+    @contextmanager
+    def open_session(slot, *, credential_provider, **kwargs):
+        assert credential_provider(slot).slot == slot
+        yield host
+        events.append("session-closed")
+
+    def fail_publication(*args, **kwargs):
+        assert events[-1] == "session-closed"
+        error = OperationalError("publication write busy")
+        error.sqlite_errorcode = SQLITE_BUSY
+        raise error
+
+    def fail_index(site, admission, *, outcome, **kwargs):
+        assert outcome == "RAW_ONLY" and admission.task_id == slot.task_id
+        error = OperationalError("terminal index locked")
+        error.sqlite_errorcode = SQLITE_LOCKED
+        raise error
+
+    monkeypatch.setattr(approvals, "open_native_ac_mesh_ssh_session", open_session)
+    params = {"site_id": str(site.site_id), "requested_launch_id": launch,
+              "device_id": str(device_id), "address_id": str(address_id)}
+    token = "synthetic-runtime-ac-mesh-session"
+    headers = {"x-netconsole-session": token, "x-netconsole-ac-mesh-request": ticket}
+    collect = "/api/v2/integer/catalog/ac-mesh-link/collect"
+    with product.open_v2_persistent_catalog(
+        old_slot.reservation.enrollment, session_token=token, launch_id=launch,
+        live_static_enrollment=runtime.live_static_enrollment, runtime_admission=runtime,
+        runtime_finite_owners={"AC_MESH_LINK": owner},
+    ) as app, TestClient(app) as client:
+        with monkeypatch.context() as patch:
+            patch.setattr(mesh, "commit_closed_ac_mesh_observations", fail_publication)
+            patch.setattr(shared_approval, "finish_collection_task", fail_index)
+            failed = client.post(collect, params=params, headers=headers)
+        assert failed.status_code == 503, failed.text
+        assert owner.unattended_state == "DRAIN_UNCONFIRMED"
+        raw = site.directory / "raw" / "ac_mesh_link" / f"session-{slot.session_id}" / "1.raw"
+        assert raw.read_bytes() == _RESPONSE.encode()
+        with runtime.hold_site() as (held_site, _, _):
+            assert read_collection_task(held_site, slot.task_id).state == "RUNNING"
+            assert read_collection_history_task(held_site, slot.task_id) is None
+
+        recover = collect + "/recover"
+        assert client.post(recover, params=params, headers={**headers, "x-netconsole-ac-mesh-request": "e" * 32}).status_code == 403
+        raw.write_bytes(b"changed fixture bytes")
+        try:
+            assert client.post(recover, params=params, headers=headers).json()["status"] == "unconfirmed"
+            with runtime.hold_site() as (held_site, _, _):
+                assert read_collection_history_task(held_site, slot.task_id) is None
+        finally:
+            raw.write_bytes(_RESPONSE.encode())
+
+        def fail_readback(*args, **kwargs):
+            raise OSError("terminal readback temporarily unavailable")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime_mesh, "read_exact_finite_collection", fail_readback)
+            assert client.post(recover, params=params, headers=headers).json()["status"] == "unconfirmed"
+        assert owner.unattended_state == "DRAIN_UNCONFIRMED"
+        with runtime.hold_site() as (held_site, _, _):
+            assert read_collection_task(held_site, slot.task_id).state == "RAW_ONLY"
+
+        recovered = client.post(recover, params=params, headers=headers)
+        assert recovered.status_code == 200 and recovered.json()["status"] == "drained", recovered.text
+        assert client.post(recover, params=params, headers=headers).json()["status"] == "drained"
+        evidence = owner.read_collection_evidence(slot.task_id)
+        assert (evidence.item.task_id, evidence.item.session_id, evidence.item.outcome, evidence.item.fact_count) == (
+            slot.task_id, slot.session_id, "RAW_ONLY", None,
+        )
+        assert evidence.payload == _RESPONSE.encode()
+        original = client.get(f"/api/v2/integer/collection-history/{slot.task_id}/raw",
+                              params={"site_id": str(site.site_id), "requested_launch_id": launch}, headers=headers)
+        assert original.status_code == 200 and original.content == evidence.payload
+        assert len(host.calls) == 1
+        with closing(site._open("history")) as db:
+            assert db.execute("SELECT count(*) FROM ac_mesh_link_observations").fetchone() == (0,)
