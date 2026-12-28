@@ -1,14 +1,21 @@
 from contextlib import closing, contextmanager
 from shutil import copyfile
-from sqlite3 import connect
+from sqlite3 import OperationalError, connect
 from threading import Event, RLock
+from types import SimpleNamespace
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
+from netconsole.backend.v2_persistent_catalog import DesktopSessionMiddleware
 from netconsole.backend.v2_product_closed_config_upgrade import config_upgrade_needed
+from netconsole.backend.v2_product_mesh_cycle import install_runtime_mesh_cycles
+from netconsole.backend.v2_product_runtime_mr_mesh_recovery import recover_prior_mr_mesh_pre_dispatch_tasks
 from netconsole.repositories.v2_config_snapshot_schema import upgrade_stopped_config_schema
 from netconsole.repositories.v2_integer_foundation import _build_integer_site
 from netconsole.repositories.v2_online_mr_sessions import (
+    ONLINE_MR_PRE_DISPATCH_RECOVERY_ERROR,
     admit_online_mr_round,
     confirm_online_mr_round,
     create_online_mr_session,
@@ -43,10 +50,16 @@ def site(tmp_path):
 class _Runtime:
     def __init__(self, site):
         self.site = site
+        self.launch_id = _REOPENED
 
     @contextmanager
-    def hold_site(self):
+    def hold_site(self, *, exclusive=False):
         yield self.site, None, None
+
+    @contextmanager
+    def hold_local_source(self, site):
+        assert site is self.site
+        yield SimpleNamespace(**_SOURCE)
 
 
 def _start(site):
@@ -185,3 +198,89 @@ def test_drain_confirmation_requires_matching_raw_receipt_and_survives_restart(s
     header, rounds, tail = read_online_mr_session(reopened, session.online_session_id)
     assert header == stopped and tail is None
     assert rounds[0].confirmed and rounds[0].raw_receipt_sha256 == "a" * 64
+
+
+def test_product_restart_confirms_only_the_original_undispatched_online_mr_round(site):
+    interrupted = _start(site)
+    undelivered = admit_online_mr_round(site, interrupted, launch_id=_LAUNCH, **_SOURCE)
+    other = _start(site)
+    claimed = admit_online_mr_round(site, other, launch_id=_LAUNCH, **_SOURCE)
+    transition_collection_task(site, claimed, expected="ADMITTED", state="DISPATCH_CLAIMED")
+    other_generation = _start(site)
+    different = admit_online_mr_round(site, other_generation, launch_id=_LAUNCH, source_id=7, generation_id=12)
+    site.closed.set()
+    reopened = _ReadOnlySite(site.directory, site.site_id, Event())
+    runtime = _Runtime(reopened)
+    assert recover_prior_mr_mesh_pre_dispatch_tasks(runtime) == (1, 0)
+    assert recover_prior_mr_mesh_pre_dispatch_tasks(runtime) == (0, 0)
+    history = read_collection_history_task(reopened, undelivered.task_id)
+    assert history.outcome == "CANCELLED" and history.raw_receipt_sha256 is None
+    assert read_collection_history_task(reopened, claimed.task_id) is None
+    assert read_collection_task(reopened, different.task_id).state == "ADMITTED"
+    assert read_collection_history_task(reopened, different.task_id) is None
+
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token="s" * 32)
+    install_runtime_mesh_cycles(app, reopened, _REOPENED, scheduler=None, mr=SimpleNamespace(_admission=runtime), ac=None)
+    path = "/api/v2/integer/catalog/mesh-cycle/mr-mesh-link/sessions"
+    params = {"site_id": str(reopened.site_id), "requested_launch_id": _REOPENED}
+    headers = {"x-netconsole-session": "s" * 32}
+    with TestClient(app) as client:
+        response = client.get(f"{path}/{interrupted.online_session_id}", params=params, headers=headers)
+        assert response.status_code == 200
+        page = response.json()
+        assert page["state"] == "INTERRUPTED" and page["closed_at_ns"] is None
+        assert page["items"] == [{
+            "round_number": 1, "task_id": str(undelivered.task_id), "session_id": str(undelivered.session_id),
+            "confirmed": True, "state": "CANCELLED", "outcome": "CANCELLED", "fact_count": None,
+            "raw_receipt_sha256": None, "completed_at_ns": str(history.observed_at_ns),
+        }]
+        response = client.get(f"{path}/{other.online_session_id}", params=params, headers=headers)
+        assert response.status_code == 200
+        untouched = response.json()["items"][0]
+        assert untouched["state"] == "DISPATCH_CLAIMED" and untouched["confirmed"] is False
+
+
+def test_pre_dispatch_recovery_never_cancels_the_current_launch_round(site):
+    live = create_online_mr_session(site, launch_id=_REOPENED, address="192.0.2.10", period_seconds=30, **_TARGET)
+    admission = admit_online_mr_round(site, live, launch_id=_REOPENED, **_SOURCE)
+    assert recover_prior_mr_mesh_pre_dispatch_tasks(_Runtime(site)) == (0, 1)
+    assert read_collection_task(site, admission.task_id).state == "ADMITTED"
+    assert read_collection_history_task(site, admission.task_id) is None
+    assert not read_online_mr_session(site, live.online_session_id)[1][0].confirmed
+
+
+def test_pre_dispatch_confirmation_rolls_back_with_failed_persistence_and_retries(site, monkeypatch):
+    from netconsole.repositories import v2_online_mr_sessions as sessions
+
+    session = _start(site)
+    admission = admit_online_mr_round(site, session, launch_id=_LAUNCH, **_SOURCE)
+    write_terminal = sessions._commit_collection_finish
+
+    def write_then_fail(*args, **kwargs):
+        write_terminal(*args, **kwargs)
+        raise OperationalError("fixture interruption before round confirmation")
+
+    runtime = _Runtime(site)
+    with monkeypatch.context() as faults:
+        faults.setattr(sessions, "_commit_collection_finish", write_then_fail)
+        assert recover_prior_mr_mesh_pre_dispatch_tasks(runtime) == (0, 1)
+    assert read_collection_task(site, admission.task_id).state == "ADMITTED"
+    assert read_collection_history_task(site, admission.task_id) is None
+    assert not read_online_mr_session(site, session.online_session_id)[1][0].confirmed
+    assert recover_prior_mr_mesh_pre_dispatch_tasks(runtime) == (1, 0)
+    assert read_online_mr_session(site, session.online_session_id)[1][0].confirmed
+    assert recover_prior_mr_mesh_pre_dispatch_tasks(runtime) == (0, 0)
+
+
+@pytest.mark.parametrize("history_matches", [True, False])
+def test_restart_reconciles_earlier_pre_dispatch_cancellations_only_with_exact_history(site, history_matches):
+    session = _start(site)
+    admission = admit_online_mr_round(site, session, launch_id=_LAUNCH, **_SOURCE)
+    finish_collection_task(site, admission, outcome="CANCELLED", error_code=ONLINE_MR_PRE_DISPATCH_RECOVERY_ERROR)
+    if not history_matches:
+        with closing(connect(site.directory / "history.sqlite3")) as db, db:
+            db.execute("UPDATE collection_history_index SET address_id=999 WHERE task_id=?", (admission.task_id,))
+    runtime = _Runtime(site)
+    assert recover_prior_mr_mesh_pre_dispatch_tasks(runtime) == ((1, 0) if history_matches else (0, 1))
+    assert read_online_mr_session(site, session.online_session_id)[1][0].confirmed is history_matches

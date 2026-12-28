@@ -8,13 +8,18 @@ from time import time_ns
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import _mr_online_session_schema_ready
 from netconsole.repositories.v2_persistent_collection_tasks import (
+    CollectionAdmission,
+    _commit_collection_finish,
     _insert_collection_admission,
+    _prepare_collection_finish,
     _require_collection_domains,
+    _tasks_history_transaction,
     _tasks_transaction,
     _validate_scope,
 )
 
 _OPERATION = "MR_MESH_LINK"
+ONLINE_MR_PRE_DISPATCH_RECOVERY_ERROR = "OWNER_EXITED_BEFORE_DISPATCH"
 _TERMINAL = {"OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY", "FAILED": "FAILED", "CANCELLED": "CANCELLED"}
 _SESSION_SELECT = """SELECT online_session_id,launch_id,device_id,address_id,role,address,
                             period_seconds,state,created_at_ns,closed_at_ns FROM mr_online_sessions"""
@@ -117,6 +122,111 @@ def admit_online_mr_round(site, session: OnlineMrSession, *, launch_id, source_i
             (session.online_session_id, round_number, admission.task_id, admission.session_id),
         )
         return admission
+
+
+def recover_online_mr_pre_dispatch_round(
+    site, *, task_id, session_id, current_launch_id, source_id, generation_id,
+):
+    """Atomically record an old launch's exact pre-dispatch cancellation and round proof."""
+    task_id, session_id = require_id(task_id), require_id(session_id)
+    current_launch_id = _launch(current_launch_id)
+    source_id, generation_id = require_id(source_id), require_id(generation_id)
+    with _tasks_history_transaction(site) as db:
+        if not _mr_online_session_schema_ready(db):
+            return False
+        row = db.execute(
+            """SELECT r.online_session_id,r.session_id,r.confirmed,m.launch_id,m.state,m.device_id,m.address_id,
+                      m.created_at_ns,
+                      m.role,a.session_id,a.operation,a.source_id,a.generation_id,a.device_id,a.address_id,a.role,
+                      a.outcome,a.fact_count,a.completed_at_ns,a.raw_receipt_sha256,a.raw_file_id,
+                      a.receipt_file_id,a.raw_locator,a.error_code,a.started_at_ns,t.state,
+                      s.task_id,s.source_id,s.generation_id,
+                      h.task_id,h.session_id,h.site_id,h.operation,h.source_id,h.generation_id,h.device_id,
+                      h.address_id,h.role,h.observed_at_ns,h.outcome,h.fact_count,h.raw_receipt_sha256,
+                      h.raw_file_id,h.receipt_file_id,h.raw_locator
+                 FROM mr_online_session_rounds AS r
+                 LEFT JOIN mr_online_sessions AS m USING(online_session_id)
+                 JOIN collection_admissions AS a USING(task_id) JOIN tasks AS t USING(task_id)
+                 LEFT JOIN sessions AS s ON s.session_id=r.session_id
+                 LEFT JOIN history_db.collection_history_index AS h USING(task_id)
+                WHERE r.task_id=?""",
+            (task_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        (online_id, bound_session_id, confirmed, old_launch, session_state, device_id, address_id, session_created_at_ns, role,
+         admitted_session_id, operation, source, generation, admitted_device, admitted_address, admitted_role, outcome,
+         fact_count, completed, raw_receipt, raw_file, receipt_file, raw_locator, stored_error, started, task_state,
+         session_task, session_source, session_generation, *history) = row
+        if (_launch(old_launch) == current_launch_id or session_state not in {"RUNNING", "DRAIN_UNCONFIRMED"}
+                or (bound_session_id, admitted_session_id) != (session_id, session_id) or started is not None
+                or operation != _OPERATION or (source, generation) != (source_id, generation_id)
+                or (device_id, address_id, role) != (admitted_device, admitted_address, admitted_role)
+                or (session_task, session_source, session_generation) != (task_id, source, generation)):
+            raise PermissionError("Online MR restart round no longer matches its original admission")
+        if task_state == "ADMITTED":
+            if confirmed or history[0] is not None or any(value is not None for value in (
+                outcome, fact_count, completed, raw_receipt, raw_file, receipt_file, raw_locator, stored_error,
+            )):
+                raise PermissionError("Online MR pre-dispatch Task has conflicting terminal evidence")
+            admission = CollectionAdmission(
+                site.site_id, task_id, session_id, operation, source, generation,
+                admitted_device, admitted_address, admitted_role,
+            )
+            prepared = _prepare_collection_finish(
+                site, admission, outcome="CANCELLED", error_code=ONLINE_MR_PRE_DISPATCH_RECOVERY_ERROR,
+                observed_at_ns=max(time_ns(), session_created_at_ns),
+            )
+            _commit_collection_finish(db, site, admission, **prepared)
+        else:
+            if (task_state != "CANCELLED" or outcome != "CANCELLED" or fact_count is not None or completed is None
+                    or any(value is not None for value in (raw_receipt, raw_file, receipt_file, raw_locator))
+                    or stored_error != ONLINE_MR_PRE_DISPATCH_RECOVERY_ERROR):
+                raise PermissionError("Online MR restart Task is not an exact no-Raw pre-dispatch cancellation")
+            expected_history = (
+                task_id, session_id, site.site_id, operation, source, generation, admitted_device,
+                admitted_address, admitted_role, completed, "CANCELLED", None, None, None, None, None,
+            )
+            if tuple(history) != expected_history:
+                raise PermissionError("Online MR pre-dispatch cancellation History readback differs")
+            if confirmed:
+                return True
+        if db.execute(
+            "UPDATE mr_online_session_rounds SET confirmed=1 "
+            "WHERE online_session_id=? AND task_id=? AND session_id=? AND confirmed=0",
+            (online_id, task_id, session_id),
+        ).rowcount != 1:
+            raise PermissionError("Online MR pre-dispatch round binding changed during recovery")
+    return True
+
+
+def read_online_mr_pre_dispatch_recovery_candidates(site, *, current_launch_id, source_id, generation_id, after_task_id=0, limit=64):
+    """Page only old-launch, no-Raw cancellations left unconfirmed by an earlier runtime."""
+    _require_collection_domains(site, "tasks")
+    current_launch_id = _launch(current_launch_id)
+    source_id, generation_id = require_id(source_id), require_id(generation_id)
+    if type(after_task_id) is not int or after_task_id < 0 or type(limit) is not int or not 1 <= limit <= 64:
+        raise ValueError("bounded Online MR pre-dispatch recovery page required")
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
+        db.execute("BEGIN")
+        if not _mr_online_session_schema_ready(db):
+            return ()
+        rows = db.execute(
+            """SELECT r.task_id,r.session_id FROM mr_online_session_rounds AS r
+                 JOIN mr_online_sessions AS m USING(online_session_id)
+                 JOIN collection_admissions AS a USING(task_id) JOIN tasks AS t USING(task_id)
+                WHERE r.confirmed=0 AND r.task_id>? AND m.launch_id<>? AND m.state IN ('RUNNING','DRAIN_UNCONFIRMED')
+                  AND a.operation=? AND a.source_id=? AND a.generation_id=? AND t.state='CANCELLED'
+                  AND a.outcome='CANCELLED' AND a.error_code=? AND a.started_at_ns IS NULL
+                  AND a.fact_count IS NULL AND a.raw_receipt_sha256 IS NULL AND a.raw_file_id IS NULL
+                  AND a.receipt_file_id IS NULL AND a.raw_locator IS NULL
+                ORDER BY r.task_id LIMIT ?""",
+            (after_task_id, current_launch_id, _OPERATION, source_id, generation_id,
+             ONLINE_MR_PRE_DISPATCH_RECOVERY_ERROR, limit),
+        ).fetchall()
+    if not site.active():
+        raise PermissionError("Online MR recovery page ended with its Tasks lease")
+    return tuple(rows)
 
 
 def confirm_online_mr_round(site, session: OnlineMrSession, *, launch_id, task_id, session_id,

@@ -3,6 +3,11 @@
 from logging import getLogger
 from sqlite3 import DatabaseError
 
+from netconsole.repositories.v2_online_mr_sessions import (
+    ONLINE_MR_PRE_DISPATCH_RECOVERY_ERROR,
+    read_online_mr_pre_dispatch_recovery_candidates,
+    recover_online_mr_pre_dispatch_round,
+)
 from netconsole.repositories.v2_persistent_collection_tasks import (
     finish_collection_task,
     read_collection_history_task,
@@ -12,7 +17,6 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
 
 _logger = getLogger(__name__)
 _OPERATIONS = ("MR_MESH_LINK", "MR_MESH_SWITCH_HISTORY", "MR_CHANNEL_BUSY")
-_RECOVERY_ERROR = "OWNER_EXITED_BEFORE_DISPATCH"
 _PAGE_SIZE = 64
 
 
@@ -26,6 +30,28 @@ def recover_prior_mr_mesh_pre_dispatch_tasks(runtime) -> tuple[int, int]:
     recovered = unconfirmed = 0
     try:
         with runtime.hold_site(exclusive=True) as (site, _root, _held), runtime.hold_local_source(site) as identity:
+            after_task_id = 0
+            while True:
+                candidates = read_online_mr_pre_dispatch_recovery_candidates(
+                    site, current_launch_id=runtime.launch_id, source_id=identity.source_id,
+                    generation_id=identity.generation_id, after_task_id=after_task_id, limit=_PAGE_SIZE,
+                )
+                for task_id, session_id in candidates:
+                    after_task_id = task_id
+                    try:
+                        if recover_online_mr_pre_dispatch_round(
+                            site, task_id=task_id, session_id=session_id, current_launch_id=runtime.launch_id,
+                            source_id=identity.source_id, generation_id=identity.generation_id,
+                        ):
+                            recovered += 1
+                    except (OSError, RuntimeError, ValueError, TypeError, DatabaseError, PermissionError) as exc:
+                        unconfirmed += 1
+                        _logger.warning(
+                            "Online MR pre-dispatch round recovery unconfirmed task_id=%s reason=%s",
+                            task_id, type(exc).__name__,
+                        )
+                if len(candidates) < _PAGE_SIZE:
+                    break
             for operation in _OPERATIONS:
                 after_task_id = 0
                 while True:
@@ -48,9 +74,15 @@ def recover_prior_mr_mesh_pre_dispatch_tasks(runtime) -> tuple[int, int]:
                                 continue
                             if read_collection_history_task(site, admission.task_id) is not None:
                                 raise PermissionError("pre-dispatch MR/MESH Task already has History")
-                            finish_collection_task(
-                                site, admission, outcome="CANCELLED", error_code=_RECOVERY_ERROR,
+                            online_recovered = operation == "MR_MESH_LINK" and recover_online_mr_pre_dispatch_round(
+                                site, task_id=admission.task_id, session_id=admission.session_id,
+                                current_launch_id=runtime.launch_id, source_id=identity.source_id,
+                                generation_id=identity.generation_id,
                             )
+                            if not online_recovered:
+                                finish_collection_task(
+                                    site, admission, outcome="CANCELLED", error_code=ONLINE_MR_PRE_DISPATCH_RECOVERY_ERROR,
+                                )
                             task = read_collection_task(site, admission.task_id)
                             history = read_collection_history_task(site, admission.task_id)
                             if (task is None or history is None
