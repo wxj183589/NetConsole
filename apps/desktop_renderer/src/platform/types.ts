@@ -15,6 +15,7 @@ import type {
   V2DeviceDiagnosticBatchResult,
   V2NativeTerminalRequest, V2NativeTerminalResult, V2NativeTerminalSnapshotRequest,
   V2ConfigBatchTarget, V2OpticalBatchTarget, V2AcResourceBatchTarget, V2OpticalBatchResult,
+  V2ConfigSaveForceRequest, V2ConfigSaveForceResult,
   V2SwitchBatchRequest, V2SwitchBatchResult, V2MeshBatchRequest, V2MeshBatchResult, V2MeshCycleRequest, V2MeshCycleResult,
   SelectDirectoryResult,
   SelectFileOptions,
@@ -51,6 +52,7 @@ export interface PlatformAdapter {
   startV2DeviceDiagnosticBatch?(request: {readonly targets: readonly V2DeviceDiagnosticBatchTarget[]}): Promise<V2DeviceDiagnosticBatchResult>
   startV2MeshCycle?(request:V2MeshCycleRequest):Promise<V2MeshCycleResult>
   startV2ConfigBatch?(targets: readonly V2ConfigBatchTarget[]): Promise<V2OpticalBatchResult>
+  startV2ConfigSaveForce?(request: V2ConfigSaveForceRequest): Promise<V2ConfigSaveForceResult>
   startV2OpticalBatch?(targets: readonly V2OpticalBatchTarget[]): Promise<V2OpticalBatchResult>
   startV2AcResourceBatch?(targets: readonly V2AcResourceBatchTarget[]): Promise<V2OpticalBatchResult>
   startV2SwitchBatch?(request: V2SwitchBatchRequest): Promise<V2SwitchBatchResult>

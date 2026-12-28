@@ -1,6 +1,7 @@
 import { DEVICE_PANE_LIMITS, UI_PREFERENCE_KEYS } from './bridge'
 import type {
   BackendDownloadRequest,
+  V2ConfigSaveForceRequest,
   ChooseSavePathOptions,
   RendererHostReport,
   RendererWorkloadReport,
@@ -30,6 +31,17 @@ import type {
 } from './bridge'
 
 export const v2MrAcRawDownloadPath = /^\/api\/v2\/integer\/history-index\/(?:mr-mesh|ac-mesh|mr-mesh-switch-history|mr-channel-busy)\/([1-9][0-9]{0,18})\/result\/raw$/
+
+export function validateV2ConfigSaveForceRequest(value: unknown): V2ConfigSaveForceRequest {
+  const validId = (id: unknown): id is string => typeof id === 'string'
+    && /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n
+  if (!value || typeof value !== 'object' || Object.keys(value).sort().join(',') !== 'addressId,deviceId') {
+    throw new Error('Invalid V2 configuration save request')
+  }
+  const { addressId, deviceId } = value as Record<string, unknown>
+  if (!validId(addressId) || !validId(deviceId)) throw new Error('Invalid V2 configuration save target')
+  return { deviceId, addressId }
+}
 
 const MAX_FILTERS = 20
 const MAX_EXTENSIONS = 32

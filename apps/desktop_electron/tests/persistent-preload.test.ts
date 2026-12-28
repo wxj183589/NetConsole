@@ -22,4 +22,10 @@ it('actual persistent product preload exposes bounded clipboard write and report
   const requested={apiPath:'/api/v2/integer/catalog/device-archive/export',query:{site_id:'8',requested_launch_id:'a'.repeat(32)},suggestedName:'report.csv'}
   await bridge.downloadBackendResource(requested)
   expect(ipc.invoke).toHaveBeenLastCalledWith(DESKTOP_IPC.downloadBackendResource,requested)
+  const saveRequest={deviceId:'9007199254740994',addressId:'41'}
+  await bridge.startV2ConfigSaveForce(saveRequest)
+  expect(ipc.invoke).toHaveBeenLastCalledWith('netconsole:v2-catalog:config-save-force',saveRequest)
+  expect(()=>bridge.startV2ConfigSaveForce({...saveRequest,command:'save force'})).toThrow()
+  expect(()=>bridge.startV2ConfigSaveForce({...saveRequest,addressId:'9223372036854775808'})).toThrow()
+  expect(ipc.invoke).toHaveBeenCalledTimes(4)
 })

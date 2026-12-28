@@ -2,7 +2,7 @@ import { contextBridge, ipcRenderer } from 'electron'
 import type { IpcRendererEvent } from 'electron'
 import { DESKTOP_IPC, type BackendStatus, type BackendDownloadRequest, type V2NativeCollectionRequest, type V2NativeTerminalRequest, type V2NativeTerminalSnapshotRequest, type V2OpticalBatchTarget, type V2AcResourceBatchTarget, type V2ConfigExportRequest, type V2ConfigBatchTarget, type V2SwitchBatchRequest, type V2MeshBatchRequest, type V2MeshCycleRequest, type V2DeviceDiagnosticBatchTarget } from '../shared/bridge'
 
-import { validateClipboardText } from '../shared/validation'
+import { validateClipboardText, validateV2ConfigSaveForceRequest } from '../shared/validation'
 
 type ProductNativeCollectionRequest = Omit<V2NativeCollectionRequest, 'operation'> & {
   readonly operation: V2NativeCollectionRequest['operation'] | 'switch-port-inventory'
@@ -17,6 +17,8 @@ contextBridge.exposeInMainWorld('netconsoleDesktop', Object.freeze({
   recoverV2NativeCollection: (request: V2NativeCollectionRequest) => ipcRenderer.invoke('netconsole:v2-catalog:recover-collection',request),
   startV2MeshCycle: (request:V2MeshCycleRequest)=>ipcRenderer.invoke('netconsole:v2-catalog:mesh-cycle',request),
   startV2ConfigBatch: (targets: readonly V2ConfigBatchTarget[]) => ipcRenderer.invoke('netconsole:v2-catalog:config-batch',targets),
+  startV2ConfigSaveForce: (request: unknown) =>
+    ipcRenderer.invoke('netconsole:v2-catalog:config-save-force', validateV2ConfigSaveForceRequest(request)),
   startV2OpticalBatch: (targets: readonly V2OpticalBatchTarget[]) => ipcRenderer.invoke('netconsole:v2-catalog:optical-batch',targets),
   startV2AcResourceBatch: (targets: readonly V2AcResourceBatchTarget[]) => ipcRenderer.invoke('netconsole:v2-catalog:ac-resource-batch',targets),
   startV2SwitchBatch: (request: V2SwitchBatchRequest) => ipcRenderer.invoke('netconsole:v2-catalog:switch-batch',request),

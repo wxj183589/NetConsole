@@ -8,6 +8,7 @@ import {
   type V2OpticalBatchTarget,
   type V2AcResourceBatchTarget,
   type V2ConfigBatchTarget,
+  type V2ConfigSaveForceResult,
   type V2OpticalBatchResult,
   type V2SwitchBatchRequest,
   type V2SwitchBatchResult,
@@ -18,7 +19,7 @@ import {
   type V2MeshBatchTarget,
   type WorkspaceWindowSnapshot,
 } from '../shared/bridge'
-import { validateClipboardText, validateRendererReadyReport, validateWorkspaceWindowSnapshot } from '../shared/validation'
+import { validateClipboardText, validateRendererReadyReport, validateV2ConfigSaveForceRequest, validateWorkspaceWindowSnapshot } from '../shared/validation'
 import { createPersistentShellScope, createPersistentNativeCollectionScope } from '../../scripts/persistent-shell-scope.mjs'
 import { resolveDesktopBackgroundColor } from './config'
 import { existsSync, lstatSync, realpathSync } from 'node:fs'
@@ -49,6 +50,7 @@ import { installWindowSecurity, isTrustedRendererSender, secureWebPreferences } 
 import { runConfirmedSwitchTarget, runSwitchBatchInWaves } from './switch-batch'
 import { requestDeviceDiagnosticBatch } from './device-diagnostic-batch'
 import { runMeshBatchAfterConfirmation } from './mesh-batch'
+import { runConfirmedConfigSaveForce } from './config-save-force'
 
 /** Both source and packaged launchers use the fixed per-user operator authority.
  *  The packaged launcher receives only the fixed package-owned Backend path. */
@@ -61,6 +63,7 @@ const operatorDirectory = (): string => process.env.NETCONSOLE_ELECTRON_SMOKE_TE
 const channel = 'netconsole:v2-catalog:runtime'
 const nativeCollectionChannel = 'netconsole:v2-catalog:native-collection'
 const configBatchChannel = 'netconsole:v2-catalog:config-batch'
+const configSaveForceChannel = 'netconsole:v2-catalog:config-save-force'
 const opticalBatchChannel = 'netconsole:v2-catalog:optical-batch'
 const acResourceBatchChannel = 'netconsole:v2-catalog:ac-resource-batch'
 const switchBatchChannel = 'netconsole:v2-catalog:switch-batch'
@@ -304,12 +307,16 @@ async function presentPersistentCatalog(
   let configBatchFenced = false
   let opticalBatchFenced = false
   let acResourceBatchFenced = false
-  type CollectionBatchKind = 'optical' | 'ac-resource' | 'config' | 'switch' | 'mesh' | 'mesh-cycle' | 'device-diagnostic'
+  type CollectionBatchKind = 'optical' | 'ac-resource' | 'config' | 'switch' | 'mesh' | 'mesh-cycle' | 'device-diagnostic' | 'config-save-force'
   const collectionBatchPending = new Set<CollectionBatchKind>()
   let cancelMeshBatch: (() => void) | undefined
   let activeSwitchBatch:{id:string;controller:AbortController}|undefined
   const fileActionBusy = () => Boolean(fileActionPending) || collectionBatchPending.size > 0
     || nativeCollectionScope.busyForFile() || opticalBatchFenced || acResourceBatchFenced || configBatchFenced
+  const configSaveForceAvailable = surface === 'product' && !owned.copyReadonly
+    && owned.configSaveForceEnabled === true && Boolean(owned.prepareConfigSaveForce)
+    && Boolean(owned.localSshStatus && owned.saveLocalSsh && owned.resetLocalSsh)
+    && owned.runtimeCollectionOperations?.includes('config-snapshot') === true
   const menu: Electron.MenuItemConstructorOptions[] = []
   const isCurrent = () => !window.isDestroyed() && !isStopping() && nextSite === undefined
   const fileMenu: Electron.MenuItemConstructorOptions[] = []
@@ -946,6 +953,7 @@ async function presentPersistentCatalog(
         ...(owned.localSshStatus && owned.saveLocalSsh && owned.resetLocalSsh ? { v2LocalSshConfiguration: true } : {}),
         ...(owned.startMeshCycle ? {v2MeshCycle:true as const} : {}),
         ...(owned.startConfigBatch ? { v2ConfigBatch: true as const } : {}),
+        ...(configSaveForceAvailable ? { v2ConfigSaveForce: true as const } : {}),
         ...(owned.startOpticalBatch ? { v2OpticalBatch: true as const } : {}),
         ...(owned.startAcResourceBatch ? { v2AcResourceBatch: true as const } : {}),
         ...(owned.runtimeCollectionOperations?.includes('switch-lldp') && owned.runtimeCollectionOperations.includes('switch-port-inventory')
@@ -1327,6 +1335,28 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
     collectionBatchPending.add('config')
     try { return await pending }
     finally { collectionBatchPending.delete('config') }
+  })
+  ipcMain.handle(configSaveForceChannel, async (event, value: unknown): Promise<V2ConfigSaveForceResult> => {
+    requireShell(event)
+    const request = validateV2ConfigSaveForceRequest(value)
+    if (!configSaveForceAvailable || fileActionBusy()) {
+      return { ...request, siteId: owned.siteId, launchId: owned.launchId, status: 'failed' }
+    }
+    collectionBatchPending.add('config-save-force')
+    try {
+      return await runConfirmedConfigSaveForce(request, owned, isCurrent, async plan => {
+        const { target } = plan
+        const choice = await dialog.showMessageBox(window, {
+          type: 'warning', title: '确认保存设备配置',
+          message: `${target.address} · ${target.role === 'PRIMARY' ? '主管理地址' : '备用地址'}`,
+          detail: `设备 ${request.deviceId} · ${plan.kind} · ${plan.software_version}\nProfile ${plan.profile_id}\n固定命令：${plan.command}\n使用该地址本机已保存的 SSH 凭据。此操作会写入设备配置。`,
+          buttons: ['取消', '确认执行 save force'], defaultId: 0, cancelId: 0, noLink: true,
+        })
+        return choice.response === 1
+      })
+    } finally {
+      collectionBatchPending.delete('config-save-force')
+    }
   })
   ipcMain.handle(switchBatchChannel, async (event, value: unknown): Promise<V2SwitchBatchResult> => {
     requireShell(event)
@@ -1742,6 +1772,7 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     ipcMain.removeHandler(meshBatchCancelChannel)
     ipcMain.removeHandler(meshCycleChannel)
     ipcMain.removeHandler(configBatchChannel)
+    ipcMain.removeHandler(configSaveForceChannel)
     ipcMain.removeHandler(recoverNativeCollectionChannel)
     ipcMain.removeHandler(localSshChannel)
     ipcMain.removeHandler(nativeTerminalChannel)

@@ -2,11 +2,11 @@
 import { mount,flushPromises } from '@vue/test-utils'
 import { afterEach,expect,it,vi } from 'vitest'
 import { setActiveSiteContext,clearSiteContext,setSiteContextMode } from '../../stores/siteContext'
-const m=vi.hoisted(()=>({site:'8',launch:'a'.repeat(32),api:vi.fn(),request:vi.fn(),batch:vi.fn(),exportFile:vi.fn(),download:vi.fn(),listeners:new Set<(status:{state:string})=>void>()}))
+const m=vi.hoisted(()=>({site:'8',launch:'a'.repeat(32),api:vi.fn(),request:vi.fn(),saveForce:vi.fn(),batch:vi.fn(),exportFile:vi.fn(),download:vi.fn(),listeners:new Set<(status:{state:string})=>void>()}))
 vi.mock('../../platform/runtime',()=>({
-  getRuntimeConfig:()=>({hostType:'electron',integerPersistentReadOnly:{siteId:m.site,launchId:m.launch},v2RuntimeCollectionOperations:['config-snapshot'],v2ConfigBatch:true}),
+  getRuntimeConfig:()=>({hostType:'electron',integerPersistentReadOnly:{siteId:m.site,launchId:m.launch},v2RuntimeCollectionOperations:['config-snapshot'],v2ConfigBatch:true,v2ConfigSaveForce:true}),
   onPlatformRuntimeStatusChanged:(listener:(status:{state:string})=>void)=>{m.listeners.add(listener);return ()=>m.listeners.delete(listener)},
-  getPlatformAdapter:()=>({requestV2NativeCollection:m.request,startV2ConfigBatch:m.batch,exportV2ConfigSnapshot:m.exportFile,downloadBackendResource:m.download}),
+  getPlatformAdapter:()=>({requestV2NativeCollection:m.request,startV2ConfigBatch:m.batch,startV2ConfigSaveForce:m.saveForce,exportV2ConfigSnapshot:m.exportFile,downloadBackendResource:m.download}),
 }))
 vi.mock('../../api/client',()=>({apiRequest:m.api}))
 vi.mock('./ConfigCollectionView.vue',()=>({default:{template:'<div data-testid="legacy-config">legacy</div>'}}))
@@ -18,6 +18,7 @@ it('selects a registered device backup address, runs ordinary native collection 
   setSiteContextMode('legacy');setActiveSiteContext({site_id:m.site,display_name:'测试局点',revision:m.launch})
   const scope={site_id:m.site,launch_id:m.launch,device_id:'9007199254740994',address_id:'12'}
   const device={device_id:scope.device_id,name:'Synthetic switch',kind:'switch',org_id:null,retired:false,primary_address:'192.0.2.1',backup_address:'192.0.2.2'}
+  const mr={...device,device_id:'25',name:'Synthetic MR',kind:'mr',primary_address:'192.0.2.25',backup_address:null}
   const empty={items:[],next_cursor:null,has_more:false}
   let captured=false, batchStarted=false, batchStopped=false, batchCompleted=false, contentFails=false, historyMissing=false
   let terminalBatchState='raw_only'
@@ -31,8 +32,9 @@ it('selects a registered device backup address, runs ordinary native collection 
   m.request.mockImplementation(async()=>{captured=true;return {status:'observed',task_id:'13'}})
   m.exportFile.mockResolvedValue({status:'saved'})
   m.api.mockImplementation(async(path:string)=>{
-    if(path.includes('/catalog/devices?'))return {...scope,items:[device],next_cursor:null,has_more:false}
+    if(path.includes('/catalog/devices?'))return {...scope,items:[path.includes('kind=mr')?mr:device],next_cursor:null,has_more:false}
     if(path.includes('/catalog/devices/'+device.device_id))return {...scope,device,addresses:{...empty,items:[{address_id:11,role:'PRIMARY',address:'192.0.2.1'},{address_id:12,role:'BACKUP',address:'192.0.2.2'}]},ports:empty,fit_aps:empty}
+    if(path.includes('/catalog/devices/'+mr.device_id+'?'))return {...scope,device:mr,addresses:{...empty,items:[{address_id:26,role:'PRIMARY',address:mr.primary_address}]},ports:empty,fit_aps:empty}
     if(path.includes('/config-snapshot/batch-targets?'))return {...scope,items:[{device_id:device.device_id,name:device.name,role:'PRIMARY',address_id:'11',address:'192.0.2.1',eligible:true,reason:null}]}
     if(path.includes('/config-snapshot/batch/stop?')){
       expect(path).toContain(`batch_id=${batchId}`)
@@ -98,6 +100,19 @@ it('selects a registered device backup address, runs ordinary native collection 
     await wrapper.get('button[aria-controls="config-device-selection"]').trigger('click')
     expect(wrapper.get('button[aria-controls="config-device-selection"]').attributes('aria-expanded')).toBe('true')
     expect(wrapper.get('[data-testid="config-address"]').element).toHaveProperty('value','12')
+    const exactSaveResult={siteId:m.site,launchId:m.launch,deviceId:device.device_id,addressId:'12',taskId:'31',sessionId:'32'}
+    m.saveForce.mockResolvedValueOnce({...exactSaveResult,status:'unconfirmed',drain:'DRAIN_PENDING',rawReceiptSha256:'f'.repeat(64)})
+    await wrapper.get('[data-testid="config-save-force"]').trigger('click')
+    await flushPromises()
+    expect(m.saveForce).toHaveBeenCalledExactlyOnceWith({deviceId:device.device_id,addressId:'12'})
+    expect(wrapper.get('[data-testid="config-save-force-result"]').text()).toContain('保存结果未确认')
+    expect(wrapper.get('[data-testid="config-save-force-result"]').text()).toContain('Task 31 · Session 32')
+    expect(wrapper.get('[data-testid="config-save-force-result"]').text()).toContain('Raw '+'f'.repeat(64))
+    await wrapper.get('[data-testid="config-address"]').setValue('11')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="config-save-force-result"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="config-address"]').setValue('12')
+    await flushPromises()
     await wrapper.get('[data-testid="config-collect"]').trigger('click')
     await flushPromises()
     expect(m.request).toHaveBeenCalledExactlyOnceWith({operation:'config-snapshot',deviceId:device.device_id,addressId:'12'})
@@ -318,5 +333,21 @@ it('selects a registered device backup address, runs ordinary native collection 
     expect(wrapper.get('[data-testid="right-snapshot-choice"]').text()).toContain('尚未选择')
     expect(m.api.mock.calls.filter(([path])=>String(path).includes('/catalog/devices?'))).toHaveLength(1)
     expect(m.api.mock.calls.filter(([path])=>String(path).includes('/config-snapshot/batch?'))).toHaveLength(1)
+
+    m.api.mockClear()
+    await wrapper.get('select[aria-label="设备类型"]').setValue('mr')
+    await flushPromises()
+    expect(m.api).toHaveBeenCalledWith(expect.stringContaining('kind=mr'),expect.anything())
+    await wrapper.findAll('button').find(b=>b.text()==='Synthetic MR')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="config-collect"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="config-batch"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('快照历史')
+    expect(m.api.mock.calls.filter(([path])=>String(path).includes('/config-snapshot?'))).toHaveLength(0)
+    m.saveForce.mockResolvedValueOnce({siteId:m.site,launchId:m.launch,deviceId:'25',addressId:'26',status:'observed',taskId:'33',sessionId:'34'})
+    await wrapper.get('[data-testid="config-save-force"]').trigger('click')
+    await flushPromises()
+    expect(m.saveForce).toHaveBeenLastCalledWith({deviceId:'25',addressId:'26'})
+    expect(wrapper.get('[data-testid="config-save-force-result"]').text()).toContain('Task 33 · Session 34')
   }finally{wrapper.unmount();m.launch='a'.repeat(32)}
 })
