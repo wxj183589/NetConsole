@@ -225,6 +225,8 @@ def admit_collection_task(
     values = _validate_scope(site, operation, session_id, source_id, generation_id, device_id, address_id, role)
     stamp = _positive(time_ns() if admitted_at_ns is None else admitted_at_ns, "admitted_at_ns")
     with _tasks_transaction(site) as db:
+        if operation == "CONFIG_SAVE_FORCE" and _has_unresolved_config_save_force(db, values[4]):
+            raise PermissionError("an earlier configuration save still requires resolution for this device")
         return _insert_collection_admission(db, values, operation, role, stamp)
 
 
@@ -479,12 +481,10 @@ def _commit_collection_finish(db, site, admission, *, outcome, fact_count, raw_r
         admission.role, completed, *receipt_fields,
     )
     if admission.operation == "CONFIG_SAVE_FORCE" and raw_locator is not None:
-        if raw_file_id == receipt_file_id or raw_locator != f"config_save_force/session-{admission.session_id}/1.raw":
-            raise ValueError("configuration write Raw locator or file identities differ from the exact attempt scope")
+        if raw_file_id == receipt_file_id:
+            raise ValueError("configuration write Raw file identities must be distinct")
         payload, receipt = _read_committed_collection_raw_pair(site, raw_locator, raw_receipt_sha256)
-        _verify_config_save_force_attempt(
-            raw_locator, admission.session_id, admission.task_id, persisted[0] or completed, payload, json.loads(receipt),
-        )
+        _verify_config_save_force_attempt(site, admission, outcome, raw_locator, persisted[0] or completed, payload, receipt)
     if facts:
         from netconsole.repositories.v2_integer_foundation import _verify_exact_table, _CONFIG_SNAPSHOT_FACTS_DDL
         _verify_exact_table(db, "config_snapshot_facts", _CONFIG_SNAPSHOT_FACTS_DDL,
@@ -807,6 +807,30 @@ def read_collection_tasks(site: _ReadOnlySite, task_ids: tuple[int,...] | list[i
     if len(result)!=len(rows) or not set(result)<=set(ids):
         raise ValueError("collection Tasks snapshot differs from exact identity set")
     return result
+
+
+def _has_unresolved_config_save_force(db, device_id):
+    return db.execute(
+        """SELECT 1 FROM collection_admissions AS ca LEFT JOIN tasks AS t USING(task_id)
+           WHERE ca.operation='CONFIG_SAVE_FORCE' AND ca.device_id=?
+             AND (t.state IS NULL OR t.state IN ('ADMITTED','DISPATCH_CLAIMED','RUNNING','UNCONFIRMED')
+                  OR ca.outcome='UNCONFIRMED' OR ca.outcome IS NULL)
+           LIMIT 1""",
+        (device_id,),
+    ).fetchone() is not None
+
+
+def has_unresolved_config_save_force(site: _ReadOnlySite, device_id: int) -> bool:
+    """Check the exact device, including any management address and generation."""
+    device_id = _positive(device_id, "device_id")
+    _require_collection_read_domains(site, "tasks")
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
+        db.execute("BEGIN")
+        _verify_collection_schema(db, "tasks")
+        unresolved = _has_unresolved_config_save_force(db, device_id)
+    if not site.active():
+        raise ValueError("configuration save Tasks lease ended")
+    return unresolved
 
 
 def read_unfinished_collection_admissions_page(
@@ -1444,14 +1468,43 @@ def _read_committed_collection_raw_pair(site, locator, digest, *, syslog=False):
     return payload, receipt
 
 
-def _verify_config_save_force_attempt(locator, session_id, task_id, completed, payload, metadata):
-    expected = {
-        "kind": "config-save-force-attempt", "raw_sha256": sha256(payload).hexdigest(),
-        "task_id": task_id, "session_id": session_id, "observed_at_ns": completed,
-    }
-    if (metadata != expected or locator != f"config_save_force/session-{session_id}/1.raw"
-            or any(type(metadata[name]) is not int for name in ("task_id", "session_id", "observed_at_ns"))):
-        raise ValueError("configuration write Raw receipt differs from the exact attempt scope")
+def _verify_config_save_force_attempt(site, admission, outcome, locator, completed, payload, receipt):
+    from netconsole.application.rail_transit.v2_config_save_force import _confirmed_response, verify_save_force_payload
+
+    root = f"config_save_force/session-{admission.session_id}"
+    attempt_locator = f"{root}/1.raw"
+    if locator not in {attempt_locator, f"{root}/2.raw"}:
+        raise ValueError("configuration write Raw locator differs from the exact attempt scope")
+
+    def verify_pair(raw, receipt_bytes, observed, phase):
+        metadata = json.loads(receipt_bytes)
+        expected = {
+            "kind": "config-save-force-attempt", "raw_sha256": sha256(raw).hexdigest(),
+            "task_id": admission.task_id, "session_id": admission.session_id, "observed_at_ns": observed,
+        }
+        if (metadata != expected or any(type(metadata[name]) is not int
+                                        for name in ("task_id", "session_id", "observed_at_ns"))):
+            raise ValueError("configuration write Raw receipt differs from the exact attempt scope")
+        return verify_save_force_payload(raw, admission, phase=phase, observed_at_ns=observed)
+
+    if locator == attempt_locator:
+        attempt = verify_pair(payload, receipt, completed, "DISPATCH_PREPARED")
+        if outcome == "OBSERVED" or attempt.get("attempt_receipt_sha256") is not None or attempt.get("output") is not None:
+            raise ValueError("a prepared command cannot certify a saved configuration")
+        return
+    reply = verify_pair(payload, receipt, completed, "RESPONSE_RECEIVED")
+    digest, output = reply.get("attempt_receipt_sha256"), reply.get("output")
+    if (type(digest) is not str or _HEX64.fullmatch(digest) is None or type(output) is not str or not output
+            or outcome not in {"OBSERVED", "UNCONFIRMED"} or (outcome == "OBSERVED") != _confirmed_response(output)):
+        raise ValueError("configuration write result disagrees with exact Raw response evidence")
+    original, original_receipt = _read_committed_collection_raw_pair(site, attempt_locator, digest)
+    metadata = json.loads(original_receipt)
+    if type(metadata) is not dict:
+        raise ValueError("configuration write lacks an exact dispatch receipt")
+    attempt = verify_pair(original, original_receipt, metadata.get("observed_at_ns"), "DISPATCH_PREPARED")
+    if (attempt["scope"] != reply["scope"] or attempt["profile_id"] != reply["profile_id"]
+            or attempt.get("attempt_receipt_sha256") is not None or attempt.get("output") is not None):
+        raise ValueError("configuration write response does not match the original dispatch evidence")
 
 
 def read_collection_raw_evidence(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHistoryItem, bytes, bytes]:
@@ -1501,9 +1554,7 @@ def read_collection_raw_evidence(site: _ReadOnlySite, task_id: int) -> tuple[Col
     if not isinstance(metadata, dict) or metadata.get("kind") != expected_kind or metadata.get("raw_sha256") != sha256(payload).hexdigest():
         raise ValueError("collection History Raw payload differs from its receipt")
     if item.operation == "CONFIG_SAVE_FORCE":
-        _verify_config_save_force_attempt(
-            item.raw_locator, item.session_id, item.task_id, item.observed_at_ns, payload, metadata,
-        )
+        _verify_config_save_force_attempt(site, item, item.outcome, item.raw_locator, item.observed_at_ns, payload, receipt)
     if item.operation == "AC_FIT_AP_RESOURCES" and not item.raw_locator.startswith("machine-transfer/"):
         capture = metadata.get("capture")
         expected_capture = {

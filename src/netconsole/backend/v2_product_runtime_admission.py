@@ -517,7 +517,8 @@ def provision_finite_raw(root, site, held, *, operation_directory, session_id):
     from netconsole.core.v2_integer_identity import require_id
 
     if operation_directory not in {"mr_mesh_link", "mr_mesh_switch_history", "ac_mesh_link", "switch_lldp", "switch_port_inventory",
-                                   "fit_ap_optical", "ac_fit_ap_resources", "config_snapshot"}:
+                                   "fit_ap_optical", "ac_fit_ap_resources", "config_snapshot", "config_save_force",
+                                   "device_diagnostic"}:
         raise ValueError("unsupported finite Raw operation")
     require_id(session_id)
     raw = site.directory / "raw"
@@ -535,7 +536,8 @@ def provision_finite_raw(root, site, held, *, operation_directory, session_id):
     if len(identities) != 4:
         raise ValueError("finite Raw directories alias")
     files = []
-    paths = (scoped / "1.raw", scoped / "1.receipt")
+    sequences = (1, 2) if operation_directory == "config_save_force" else (1,)
+    paths = tuple(path for sequence in sequences for path in (scoped / f"{sequence}.raw", scoped / f"{sequence}.receipt"))
     with ExitStack() as writers:
         for path in paths:
             handle, identity = root.api.create_empty_raw_slot(path, writers)
