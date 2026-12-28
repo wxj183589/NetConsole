@@ -6,7 +6,7 @@ import type { NativeVehicleHistoryItem, NativeVehicleHistoryPage, NativeVehicleH
 import type { RailBaseData } from '../../api/v2RailBaseData'
 import NativeVehicleHistoryTimeline from './NativeVehicleHistoryTimeline.vue'
 
-const requests = vi.hoisted(() => ({ catalog: vi.fn(), history: vi.fn(), raw: vi.fn(), quickPingRaw: vi.fn(), mrRaw: vi.fn() }))
+const requests = vi.hoisted(() => ({ catalog: vi.fn(), history: vi.fn(), raw: vi.fn(), quickPingRaw: vi.fn(), mrRaw: vi.fn(), download: vi.fn() }))
 
 vi.mock('../../api/v2NativeVehicleHistory', () => ({ getNativeVehicleHistory: requests.history }))
 vi.mock('../../api/v2RailBaseData', () => ({ getRailBaseData: requests.catalog }))
@@ -14,7 +14,10 @@ vi.mock('../../api/v2CollectionHistory', () => ({
   getV2CollectionHistoryRawEvidence: requests.raw,
   getV2QuickPingHistoryRawEvidence: requests.quickPingRaw,
 }))
-vi.mock('../../api/v2NativeMrHistory', () => ({ getNativeMrArchiveRawEvidence: requests.mrRaw }))
+vi.mock('../../api/v2NativeMrHistory', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../api/v2NativeMrHistory')>(), getNativeMrArchiveRawEvidence: requests.mrRaw,
+}))
+vi.mock('../../platform/runtime', () => ({ downloadBackendResource: requests.download }))
 
 const binding = { siteId: '41', launchId: 'a'.repeat(32) }
 const assignmentCatalog = {
@@ -121,6 +124,7 @@ function mountTimeline() {
         setup(props, { emit, slots }) { return () => props.modelValue ? h('div', { role: 'dialog' }, [
           h('button', { type: 'button', onClick: () => props.beforeClose?.(() => emit('update:modelValue', false)) }, '关闭'),
           ...(slots.default?.() ?? []),
+          ...(slots.footer?.() ?? []),
         ]) : null } },
       HistoryV2TimeNavigator: true,
     } },
@@ -159,7 +163,86 @@ it.each(['QUICK_PING', 'HEARTBEAT', 'MR_MESH_LINK', 'MR_MESH_SWITCH_HISTORY', 'M
     expect(requests.quickPingRaw).toHaveBeenCalledTimes(kind === 'QUICK_PING' ? 1 : 0)
     expect(requests.raw).toHaveBeenCalledTimes(kind === 'HEARTBEAT' ? 1 : 0)
     expect(requests.mrRaw).toHaveBeenCalledTimes(isMr ? 1 : 0)
+    expect(wrapper.find('[data-testid="native-vehicle-history-save-raw"]').exists()).toBe(isMr)
     expect(wrapper.text()).toContain('task 31')
+  } finally {
+    wrapper.unmount()
+  }
+})
+
+it.each([
+  ['MR_MESH_SWITCH_HISTORY', 'mr-mesh-switch-history'],
+  ['MR_CHANNEL_BUSY', 'mr-channel-busy'],
+] as const)('saves the verified %s evidence with the same exact identity and handles cancellation and failure', async (kind, route) => {
+  requests.history.mockImplementation((query: NativeVehicleHistoryQuery) => historyPage(query, '31'))
+  const preview = deferred<Uint8Array>()
+  requests.mrRaw.mockReturnValue(preview.promise)
+  requests.download.mockResolvedValueOnce({ status: 'cancelled' })
+    .mockResolvedValueOnce({ status: 'failed', error: '写入失败' }).mockResolvedValueOnce({ status: 'saved' })
+  const saveButton = '[data-testid="native-vehicle-history-save-raw"]'
+  const wrapper = mountTimeline()
+  try {
+    await flushPromises()
+    await wrapper.get('select[aria-label="History Facts 类型"]').setValue(kind)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    await wrapper.get('[data-testid="native-vehicle-history-read-raw"]').trigger('click')
+    expect(wrapper.find(saveButton).exists()).toBe(false)
+    preview.resolve(new TextEncoder().encode('verified raw'))
+    await flushPromises()
+
+    await wrapper.get(saveButton).trigger('click')
+    await flushPromises()
+    expect(requests.download).toHaveBeenCalledExactlyOnceWith({
+      apiPath: '/api/v2/integer/history-index/' + route + '/31/result/raw',
+      query: { site_id: '41', requested_launch_id: binding.launchId, device_id: '21', address_id: '23',
+        role: 'PRIMARY', session_id: '32', receipt_sha256: '31'.padStart(64, 'b') },
+      suggestedName: 'netconsole-v2-' + kind.toLowerCase() + '-21-31.raw',
+      filters: [{ name: 'V2 MR Raw 原始证据', extensions: ['raw'] }],
+    })
+    expect(wrapper.text()).not.toContain('已保存原始证据')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+
+    await wrapper.get(saveButton).trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toBe('写入失败')
+    expect(wrapper.get('pre').text()).toBe('verified raw')
+    await wrapper.get(saveButton).trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="status"]').text()).toBe('已保存原始证据。')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(requests.mrRaw).toHaveBeenCalledTimes(1)
+  } finally {
+    wrapper.unmount()
+  }
+})
+
+it('clears the verified Raw action and suppresses a pending save result after changing filters', async () => {
+  requests.history.mockImplementation((query: NativeVehicleHistoryQuery) => historyPage(query, '31'))
+  requests.mrRaw.mockResolvedValue(new TextEncoder().encode('verified raw'))
+  const save = deferred<{ status: 'saved' }>()
+  requests.download.mockReturnValue(save.promise)
+  const saveButton = '[data-testid="native-vehicle-history-save-raw"]'
+  const wrapper = mountTimeline()
+  try {
+    await flushPromises()
+    await wrapper.get('select[aria-label="History Facts 类型"]').setValue('MR_MESH_LINK')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    await wrapper.get('[data-testid="native-vehicle-history-read-raw"]').trigger('click')
+    await flushPromises()
+    await wrapper.get(saveButton).trigger('click')
+    await wrapper.get('select[aria-label="History Facts 类型"]').setValue('MR_CHANNEL_BUSY')
+    expect(wrapper.find(saveButton).exists()).toBe(false)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    await wrapper.get('[data-testid="native-vehicle-history-read-raw"]').trigger('click')
+    await flushPromises()
+    save.resolve({ status: 'saved' })
+    await flushPromises()
+    expect(wrapper.find(saveButton).exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('已保存原始证据')
+    expect(requests.download).toHaveBeenCalledTimes(1)
   } finally {
     wrapper.unmount()
   }
