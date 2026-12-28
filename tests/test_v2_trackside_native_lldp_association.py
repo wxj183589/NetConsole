@@ -19,16 +19,20 @@ from netconsole.backend.v2_persistent_trackside_ap import install_persistent_tra
 from netconsole.backend.v2_product_runtime_switch_lldp import ProductRuntimeSwitchLldpCoordinator
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+from netconsole.core.v2_integer_identity import SourceDeviceKey
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
+from netconsole.repositories.v2_persistent_fit_ap_resources import publish_fit_ap_resource_snapshot
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 from test_v2_persistent_switch_lldp import _END, _HEADER, _ROW
+from test_v2_persistent_switch_ports import _zte_outputs
 from test_v2_product_runtime_optical import ordinary  # noqa: F401
 
 
 @pytest.mark.parametrize("damage", ["raw_missing", "raw_changed"])
 @pytest.mark.parametrize("profile_missing", [False, True])
-def test_native_trackside_association_rejects_unconfirmed_lldp(ordinary, monkeypatch, damage, profile_missing):  # noqa: F811
+@pytest.mark.parametrize("vendor", ["H3C", "ZTE"])
+def test_native_trackside_association_rejects_unconfirmed_lldp(ordinary, monkeypatch, damage, profile_missing, vendor):  # noqa: F811
     f = ordinary
     site = f.site
     station = site.register_organization("Network station", "station")
@@ -37,8 +41,19 @@ def test_native_trackside_association_rejects_unconfirmed_lldp(ordinary, monkeyp
     ac = site.register_device("Network AC", kind="ac")
     ap = site.register_device("Network AP", kind="fit_ap", org_id=station)
     site.enroll_fit_ap(ap, ac)
-    site.register_management_address(ap, "PRIMARY", "192.0.2.20")
-    write_device_metadata(site, switch, vendor="H3C", model=None, serial=None, expected_updated_at_ns=None)
+    site.register_management_address(ap, "PRIMARY", "192.0.2.27" if vendor == "ZTE" else "192.0.2.20")
+    write_device_metadata(site, switch, vendor=vendor, model=None, serial=None, expected_updated_at_ns=None)
+    if vendor == "ZTE":
+        # The peer AC report supplies state independently of the local switch receipt.
+        ac_address = site.register_management_address(ac, "PRIMARY", "192.0.2.83")
+        source = site.register_source("Peer AC fixture")
+        generation = site.enroll_source_generation(source)
+        for local_id, device in enumerate((ac, ap), 1):
+            site.bind_source_device(SourceDeviceKey(source, generation, local_id), device)
+        publish_fit_ap_resource_snapshot(_ReadOnlySite(site.directory, site.site_id, Event()),
+            task_id=200, session_id=201, ac_id=ac, address_id=ac_address, source_id=source,
+            generation_id=generation, observed_at_ns=202, evidence="d" * 64,
+            resources=[{"ap_mac": "02aa.bbcc.0002", "state_raw": "OFFLINE"}])
     for module in (raw, fixed):
         monkeypatch.setattr(module, "pin_persistent_windows_root", admission.pin_persistent_windows_root)
         monkeypatch.setattr(module, "_reserve_persistent_v2_collector", admission._reserve_persistent_v2_collector)
@@ -47,12 +62,15 @@ def test_native_trackside_association_rejects_unconfirmed_lldp(ordinary, monkeyp
     monkeypatch.setattr(raw, "_publish_approved_empty_pair",
         lambda *a, **kw: publish(*a, **kw, write_and_flush=lambda path, body: path.write_bytes(body)))
     payload = _HEADER + _ROW + _END
+    outputs = _zte_outputs()
+    for command in raw._ZTE_LLDP_COMMANDS[1:]:
+        outputs[command] = "ZXR10#" + command + "\n" + outputs[command] + "ZXR10#\n"
 
     class Host:
         host = "192.0.2.81"
 
         def send_command_timing(self, command, **kwargs):
-            return payload.decode()
+            return outputs[command] if vendor == "ZTE" else payload.decode()
 
     @contextmanager
     def session(slot, *, credential_provider, **kwargs):
@@ -95,18 +113,27 @@ def test_native_trackside_association_rejects_unconfirmed_lldp(ordinary, monkeyp
             before = client.get(business, params=scoped, headers=headers)
             assert before.status_code == 200, before.text
             assert before.json()["items"][0]["association_state"] == "reported_ip_match"
+            if vendor == "ZTE" and not profile_missing:
+                summary = client.get(business + "/summary", params=scoped, headers=headers)
+                assert summary.status_code == 200 and summary.json()["last_reported_offline_count"] == 1, summary.text
             raw_path = site.directory / "raw" / proof.item.raw_locator
             original_raw = raw_path.read_bytes()
             if damage == "raw_missing":
                 raw_path.unlink()
             else:
-                raw_path.write_bytes(payload.replace(b"NEIGHBOR", b"OTHER___"))
+                needle = b"PEER" if vendor == "ZTE" else b"NEIGHBOR"
+                raw_path.write_bytes(original_raw.replace(needle, b"X" * len(needle)))
             assert client.get(direct, params=target, headers=headers).status_code == 503
             page = client.get(business, params=scoped, headers=headers)
             assert page.status_code == 200, page.text
             row = page.json()["items"][0]
             assert row["association_state"] == "unavailable", row
             assert row["switch_device_id"] is None and row["switch_address_id"] is None, row
+            if vendor == "ZTE":
+                summary = client.get(business + "/summary", params=scoped, headers=headers)
+                assert summary.status_code == 200, summary.text
+                assert summary.json()["last_reported_offline_count"] == 0, summary.text
+                assert summary.json()["unknown_count"] == 1, summary.text
             unavailable = client.get(business, params=scoped | {"association_state": "unavailable"}, headers=headers)
             confirmed = client.get(business, params=scoped | {"association_state": "reported_ip_match"}, headers=headers)
             assert unavailable.status_code == 200 and len(unavailable.json()["items"]) == 1, unavailable.text
@@ -122,3 +149,6 @@ def test_native_trackside_association_rejects_unconfirmed_lldp(ordinary, monkeyp
             raw_path.write_bytes(original_raw)
             recovered = client.get(business, params=scoped, headers=headers)
             assert recovered.status_code == 200 and recovered.json()["items"][0]["association_state"] == "reported_ip_match", recovered.text
+            if vendor == "ZTE" and not profile_missing:
+                summary = client.get(business + "/summary", params=scoped, headers=headers)
+                assert summary.status_code == 200 and summary.json()["last_reported_offline_count"] == 1, summary.text
