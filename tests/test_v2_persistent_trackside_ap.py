@@ -294,7 +294,9 @@ def test_equivalent_ipv6_management_address_matches_current_lldp_without_rewriti
 
 
 def test_unconfirmed_lldp_candidate_never_promotes_other_candidate_or_erases_optical(inventory):
-    site, scope, ap, missing, _, _, source, peer, _, _ = inventory
+    from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_inventory_summary
+
+    site, scope, ap, missing, _, ac, source, peer, lldp, _ = inventory
     with closing(site._open("static")) as db:
         switch, address = db.execute("SELECT d.device_id,a.address_id FROM devices d JOIN management_addresses a USING(device_id) WHERE d.name='TEST zero switch'").fetchone()
     data = json.dumps([peer], sort_keys=True, separators=(",", ":"))
@@ -305,6 +307,15 @@ def test_unconfirmed_lldp_candidate_never_promotes_other_candidate_or_erases_opt
     assert row["switch_device_id"] is row["interface_name"] is row["link_status"] is None
     assert row["ap_optical_state"] == "observed" and row["ap_rx_power"] == -7.5
     assert absent["fit_ap_id"] == missing and absent["association_state"] == "not_observed"
+    other_mac = "02:00:00:00:00:07"
+    site.enroll_fit_ap(missing, ac)
+    site.bind_source_device(SourceDeviceKey(source, 1, 5), missing)
+    lldp([peer, {"neighbor_ip": "192.0.2.22", "neighbor_mac": other_mac, "local_interface": "GE1/0/7"}], stamp=103)
+    publish_trackside_ap_states(inventory, [{"ap_mac": peer["neighbor_mac"], "state_raw": "OFFLINE"},
+        {"ap_mac": other_mac, "state_raw": "R/M"}])
+    summary = read_trackside_ap_inventory_summary(scope, _verify_lldp=lambda row: row[0] != switch)
+    assert summary["last_reported_offline_count"] == 0 and summary["unknown_count"] == 1
+    assert summary["last_reported_online_count"] == 1
 
 
 def test_unconfirmed_zero_is_excluded_from_verified_zero_count(inventory):
@@ -600,18 +611,25 @@ def test_status_summary_spans_pages_and_deduplicates_shared_mac(inventory, monke
 
 
 @pytest.mark.parametrize("separate_ac", [False, True])
-def test_status_mac_owners_are_site_wide_even_with_name_or_station_filter(inventory, separate_ac):
+def test_status_mac_owners_are_site_wide_even_with_name_or_station_filter(inventory, separate_ac, monkeypatch):
+    from netconsole.repositories import v2_persistent_trackside_ap as repository
     from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_inventory_summary
     from netconsole.repositories.v2_persistent_fit_ap_resources import publish_fit_ap_resource_snapshot
 
-    site, scope, ap, _, _, ac, source, peer, lldp, _ = inventory
+    site, scope, ap, _, _, ac, source, peer, _, _ = inventory
+    monkeypatch.setattr(repository, "_MAX_PAGE", 1)
     other_station = site.register_organization("TEST duplicate station", "station")
     duplicate = site.register_device("TEST duplicate AP", kind="fit_ap", org_id=other_station)
     site.bind_source_device(SourceDeviceKey(source, 1, 30), duplicate)
     site.register_management_address(duplicate, "PRIMARY", "198.51.100.7")
     controller = site.register_device("TEST second AC", kind="ac") if separate_ac else ac
     site.enroll_fit_ap(duplicate, controller)
-    lldp([peer, peer | {"neighbor_ip": "198.51.100.7", "local_interface": "GE1/0/7"}], stamp=109)
+    switch = site.register_device("TEST second switch", kind="switch", org_id=other_station)
+    switch_address = site.register_management_address(switch, "PRIMARY", "198.51.100.10")
+    site.bind_source_device(SourceDeviceKey(source, 1, 32), switch)
+    data = json.dumps([peer | {"neighbor_ip": "198.51.100.7", "local_interface": "GE1/0/7"}],
+        sort_keys=True, separators=(",", ":"))
+    _publish_verified_switch_lldp(scope, (switch, switch_address, source, 1, 109, "e" * 64, data))
     items = [{"ap_mac": peer["neighbor_mac"], "state_raw": "R/M"}]
     publish_trackside_ap_states(inventory, items)
     if separate_ac:
@@ -623,9 +641,10 @@ def test_status_mac_owners_are_site_wide_even_with_name_or_station_filter(invent
         station = db.execute("SELECT org_id FROM devices WHERE device_id=?", (ap,)).fetchone()[0]
     for filters, count in (({}, 3), ({"ap_name": "unplanned"}, 1), ({"station_id": station}, 1),
                            ({"ap_name": "duplicate AP"}, 1), ({"station_id": other_station}, 1)):
-        summary = read_trackside_ap_inventory_summary(scope, **filters)
-        assert summary["inventory_count"] == summary["unknown_count"] == count
-        assert summary["last_reported_online_count"] == summary["last_reported_offline_count"] == 0
+        for verify in (None, lambda row: row[0] != switch):
+            summary = read_trackside_ap_inventory_summary(scope, _verify_lldp=verify, **filters)
+            assert summary["inventory_count"] == summary["unknown_count"] == count
+            assert summary["last_reported_online_count"] == summary["last_reported_offline_count"] == 0
 
 
 def test_status_without_lldp_does_not_trust_name_ip_or_ac_membership(inventory):
@@ -732,6 +751,7 @@ def test_formal_summary_route_reads_native_runtime_facts_with_static_fallback(in
     monkeypatch.setattr(routes, "hold_profile", hold_profile)
     monkeypatch.setattr(routes, "read_local_source_identity", lambda *args: True)
     monkeypatch.setattr(routes, "verify_native_ac_current", lambda *args, **kwargs: None)
+    monkeypatch.setattr(routes, "_verify_native_lldp_current", lambda *args, **kwargs: None)
 
     @contextmanager
     def hold_site(**kwargs):

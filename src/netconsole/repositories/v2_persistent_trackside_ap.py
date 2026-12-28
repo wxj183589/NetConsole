@@ -322,7 +322,8 @@ def _zero_switch_rows(dynamic):
 
 
 def _read_current(site, static, dynamic, site_id, page, *, page_addresses=None, matching=None, zero=None, qualified=False,
-                  port_index=None, include_optical=True, _verify_optical=None, _verify_ports=None, _verify_lldp=None):
+                  port_index=None, include_optical=True, _verify_optical=None, _verify_ports=None, _verify_lldp=None,
+                  status_mac_owners=None):
     if not qualified:
         _qualify_lldp(dynamic, site_id)
         if include_optical:
@@ -394,6 +395,13 @@ def _read_current(site, static, dynamic, site_id, page, *, page_addresses=None, 
         ap = next(iter(matched))
         if ap not in ids:
             continue
+        reported_mac = peer.get("neighbor_mac")
+        if status_mac_owners is not None:
+            # Rejected evidence cannot establish an identity, but its removal
+            # must not silently make another AP's reported MAC unique.
+            mac = _complete_mac(reported_mac)
+            if mac is not None:
+                status_mac_owners[mac].add(ap)
         if _verify_lldp is not None and not _verify_lldp(row[:6]):
             unavailable_associations.add(ap)
             continue
@@ -405,7 +413,6 @@ def _read_current(site, static, dynamic, site_id, page, *, page_addresses=None, 
             # The ambiguous flag prevents location, port and drill-down use.
         # Multiple management interfaces of the same switch may report the
         # same port. They agree only if the reported MAC also agrees.
-        reported_mac = peer.get("neighbor_mac")
         mac_key = re.sub(r"[^0-9a-f]", "", reported_mac.lower()) if (
             reported_mac is not None and _MAC.fullmatch(reported_mac)
         ) else reported_mac
@@ -492,7 +499,7 @@ def _validate_inventory_filters(ap_name: str | None, station: str | None, statio
 
 def read_trackside_ap_inventory_summary(
     site, *, ap_name: str | None = None, station: str | None = None, station_id: int | None = None,
-    organization_id: int | None = None, include_descendants: bool = False, _verify_resources=None,
+    organization_id: int | None = None, include_descendants: bool = False, _verify_resources=None, _verify_lldp=None,
 ) -> dict:
     """Filtered inventory and last verified reports, never live reachability."""
     if not site.active():
@@ -522,8 +529,9 @@ def read_trackside_ap_inventory_summary(
                  AND (? IS NULL OR ap.org_id IN (SELECT org_id FROM selected_orgs))""",
             (organization_id, int(include_descendants), ap_name, ap_name, station, station, station_id, station_id, organization_id),
         ).fetchone()
-        states = _last_reported_summary(static, site, total, verify_resources=_verify_resources, ap_name=ap_name, station=station,
-            station_id=station_id, organization_id=organization_id, include_descendants=include_descendants)
+        states = _last_reported_summary(static, site, total, verify_resources=_verify_resources, verify_lldp=_verify_lldp,
+            ap_name=ap_name, station=station, station_id=station_id, organization_id=organization_id,
+            include_descendants=include_descendants)
     return {"inventory_count": total, "planned_count": planned, "assigned_station_count": grouped, "linked_ac_count": linked,
             "planning_target_count": None, "completion_rate": None, **states}
 
@@ -597,23 +605,18 @@ def _load_status_reports(static, dynamic, site_id, acs, cache, verify_resources)
         cache["reports"][ac].append((source, generation, stamp, by_mac))
 
 
-def _last_reported_page(static, dynamic, site_id, page, cache, verify_resources):
-    _, candidates, ambiguous, _, _, _, _ = _read_current(None, static, dynamic, site_id, page, include_optical=False)
+def _last_reported_page(static, dynamic, site_id, page, cache, verify_resources, verify_lldp):
+    _, candidates, ambiguous, _, _, _, unavailable = _read_current(None, static, dynamic, site_id, page,
+        include_optical=False, zero=[], _verify_lldp=verify_lldp, status_mac_owners=cache["owners"])
     targets = {}
     for ap, _, _, ac, *_ in page:
         matches = candidates.get(ap, {})
-        for _, _, reported_mac in matches:
-            mac = _complete_mac(reported_mac)
-            if mac is not None:
-                cache["owners"][mac].add(ap)
-        if ap in ambiguous or len(matches) != 1:
+        if ac is None or ap in unavailable or ap in ambiguous or len(matches) != 1:
             continue
         (_, _, mac), _ = next(iter(matches.items()))
         mac = _complete_mac(mac)
         if mac is not None:
-            cache["owners"][mac].add(ap)
-            if ac is not None:
-                targets[ap] = ac, mac
+            targets[ap] = ac, mac
     if not targets:
         return {}
     _load_status_reports(static, dynamic, site_id, (ac for ac, _ in targets.values()), cache, verify_resources)
@@ -633,7 +636,7 @@ def _last_reported_page(static, dynamic, site_id, page, cache, verify_resources)
     return result
 
 
-def _last_reported_summary(static, site, total, *, verify_resources=None, **filters):
+def _last_reported_summary(static, site, total, *, verify_resources=None, verify_lldp=None, **filters):
     result = {"status_basis": "last_verified_observation", "status_facts": "unavailable",
         "last_reported_online_count": 0, "last_reported_offline_count": 0, "unknown_count": total,
         "oldest_status_observed_at_ns": None, "newest_status_observed_at_ns": None}
@@ -653,7 +656,7 @@ def _last_reported_summary(static, site, total, *, verify_resources=None, **filt
             _begin_read(dynamic)
             for start in range(0, len(rows), _MAX_PAGE):
                 reports.update(_last_reported_page(static, dynamic, site.site_id, rows[start:start + _MAX_PAGE],
-                    cache, verify_resources))
+                    cache, verify_resources, verify_lldp))
         times = []
         for ap, (identity, category, stamp) in reports.items():
             if ap not in selected or len(cache["owners"][identity[1]]) != 1 or category == "unknown":

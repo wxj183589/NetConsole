@@ -242,8 +242,11 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
             if runtime is not None and "dynamic" not in site.domains:
                 try:
                     with runtime.hold_site() as (native, root, held), native.transaction_guard():
-                        with _hold_native_trackside_status_verifier(runtime, native, root, held) as verify:
-                            summary = read_trackside_ap_inventory_summary(native, _verify_resources=verify, **options)
+                        with ExitStack() as verifiers:
+                            resources = verifiers.enter_context(_hold_native_trackside_status_verifier(runtime, native, root, held))
+                            lldp = verifiers.enter_context(_hold_native_trackside_lldp_verifier(runtime, native, root))
+                            summary = read_trackside_ap_inventory_summary(native, _verify_resources=resources,
+                                _verify_lldp=lldp, **options)
                 except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
                     summary = read_trackside_ap_inventory_summary(site, **options)
             else:
