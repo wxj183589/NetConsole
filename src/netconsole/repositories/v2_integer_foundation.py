@@ -1061,6 +1061,8 @@ _DATA_LAYERS = ("raw", "facts", "derived", "archive")
 _ADDRESS_CORRECTION_TABLES = {
     "dynamic": {
         "device_state": "SELECT 1 FROM device_state LIMIT 1",
+        "device_software_version_current": "SELECT 1 FROM device_software_version_current LIMIT 1",
+        "heartbeat_current": "SELECT 1 FROM heartbeat_current LIMIT 1",
         "fit_ap_optical_current": "SELECT 1 FROM fit_ap_optical_current LIMIT 1",
         "fit_ap_resource_current": "SELECT 1 FROM fit_ap_resource_current LIMIT 1",
         "switch_lldp_current": "SELECT 1 FROM switch_lldp_current LIMIT 1",
@@ -1085,6 +1087,7 @@ _ADDRESS_CORRECTION_TABLES = {
         "quick_ping_test_samples_v1": "SELECT 1 FROM quick_ping_test_samples_v1 LIMIT 1",
         "heartbeat_test_facts_v1": "SELECT 1 FROM heartbeat_test_facts_v1 LIMIT 1",
         "quick_ping_facts": "SELECT 1 FROM quick_ping_facts LIMIT 1",
+        "device_software_version_facts": "SELECT 1 FROM device_software_version_facts LIMIT 1",
         "heartbeat_facts": "SELECT 1 FROM heartbeat_facts LIMIT 1",
         "collection_history_index": "SELECT 1 FROM collection_history_index LIMIT 1",
         "config_snapshot_facts": "SELECT 1 FROM config_snapshot_facts LIMIT 1",
@@ -1092,6 +1095,9 @@ _ADDRESS_CORRECTION_TABLES = {
         "fit_ap_resource_facts": "SELECT 1 FROM fit_ap_resource_facts LIMIT 1",
         "switch_port_facts": "SELECT 1 FROM switch_port_facts LIMIT 1",
         "ac_mesh_link_observations": "SELECT 1 FROM ac_mesh_link_observations LIMIT 1",
+        "mr_mesh_link_observations": "SELECT 1 FROM mr_mesh_link_observations LIMIT 1",
+        "mr_mesh_switch_history_facts": "SELECT 1 FROM mr_mesh_switch_history_facts LIMIT 1",
+        "mr_channel_busy_facts": "SELECT 1 FROM mr_channel_busy_facts LIMIT 1",
         "sqlite_sequence": "SELECT 1 FROM sqlite_sequence LIMIT 1",
     },
 }

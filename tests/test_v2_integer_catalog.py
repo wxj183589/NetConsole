@@ -250,6 +250,23 @@ def test_address_correction_checks_current_collection_tables(isolated):
     assert catalog.IntegerCatalog(site).get_device(device).addresses.items[0].address_id == address
 
 
+def test_organization_retirement_refuses_formal_heartbeat_current_evidence(isolated):
+    site = foundation.initialize_integer_site(isolated, 76)
+    line = site.register_organization("line", "line")
+    station = site.register_organization("station", "station", line)
+    with closing(site._open("dynamic", writable=True)) as db, db:
+        db.execute(
+            "INSERT INTO heartbeat_current VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (1, 1, "PRIMARY", 1, 1, 1, 1, "192.0.2.1", "2026-12-28T00:00:00Z",
+             0, "REPLY", 1.0, 1000, "a" * 64),
+        )
+
+    with pytest.raises(ValueError, match="prior collection evidence"):
+        site.retire_unused_organization(
+            station, expected_name="station", expected_kind="station", expected_parent_id=line,
+        )
+
+
 @pytest.mark.parametrize("evidence", ["dynamic", "tasks", "history", "raw", "detached_archive", "binding", "unknown_schema"])
 def test_address_correction_refuses_collection_or_unknown_evidence_without_touching_original(isolated, evidence):
     site = foundation.initialize_integer_site(isolated, 74)
