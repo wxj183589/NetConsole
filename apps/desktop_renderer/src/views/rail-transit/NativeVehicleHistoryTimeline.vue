@@ -13,99 +13,88 @@ const props = defineProps<{ siteId: string; launchId: string }>()
 const catalog = ref<RailBaseData | null>(null)
 const assignmentId = ref('')
 const kind = ref<NativeVehicleHistoryKind>('QUICK_PING')
-const range = ref<[Date, Date]>([new Date(Date.now() - 86_400_000), new Date()])
+const range = ref<[Date, Date] | null>([new Date(Date.now() - 86_400_000), new Date()])
 const events = ref<NativeVehicleHistoryTimelineEvent[]>([])
 const cursor = ref<NativeVehicleHistoryCursor | null>(null)
 const selectedEventId = ref('')
 const loading = ref(false)
 const loadingMore = ref(false)
-const error = ref('')
+const catalogError = ref('')
+const pageError = ref('')
 const rawOpen = ref(false)
 const rawLoading = ref(false)
 const rawText = ref('')
 const rawError = ref('')
-let request: AbortController | null = null
+let catalogRequest: AbortController | null = null
+let pageRequest: AbortController | null = null
 let rawRequest: AbortController | null = null
-let generation = 0
 
 const assignments = computed(() => catalog.value?.vehicle_assignments ?? [])
 const selectedAssignment = computed(() => assignments.value.find(row => String(row.assignment_id) === assignmentId.value))
 const selectedEvent = computed(() => events.value.find(row => row.event_id === selectedEventId.value) ?? null)
-const viewport = computed<HistoryV2Viewport | null>(() => ({
-  start_time: range.value[0].toISOString(),
-  end_time: range.value[1].toISOString(),
-}))
+const error = computed(() => catalogError.value || pageError.value)
+const viewport = computed<HistoryV2Viewport | null>(() => {
+  const [start, end] = range.value || []
+  return start && end ? { start_time: start.toISOString(), end_time: end.toISOString() } : null
+})
 
 function assignmentLabel(item: NonNullable<RailBaseData['vehicle_assignments']>[number]): string {
   return [item.fleet_code, item.device_name, item.role].join(' · ')
 }
 
-function abortRequests(): void {
-  request?.abort()
-  request = null
-  rawRequest?.abort()
-  rawRequest = null
-}
-
 async function loadCatalog(): Promise<void> {
-  abortRequests()
-  const active = ++generation
+  catalogRequest?.abort()
+  resetQuery()
   const controller = new AbortController()
-  request = controller
+  catalogRequest = controller
   catalog.value = null
   assignmentId.value = ''
-  events.value = []
-  cursor.value = null
-  error.value = ''
+  catalogError.value = ''
   try {
     const result = await getRailBaseData({ siteId: props.siteId, launchId: props.launchId }, controller.signal)
-    if (active !== generation || controller.signal.aborted) return
+    if (controller.signal.aborted) return
     catalog.value = result
     assignmentId.value = result.vehicle_assignments[0] ? String(result.vehicle_assignments[0].assignment_id) : ''
   } catch (cause) {
-    if (active === generation && !controller.signal.aborted) error.value = cause instanceof Error ? cause.message : String(cause)
+    if (!controller.signal.aborted) catalogError.value = cause instanceof Error ? cause.message : String(cause)
+  } finally {
+    if (catalogRequest === controller) catalogRequest = null
   }
 }
 
 async function loadPage(after?: NativeVehicleHistoryCursor): Promise<void> {
   const assignment = selectedAssignment.value
-  if (!assignment || !props.siteId || !props.launchId) return
-  request?.abort()
-  const active = ++generation
+  const queryViewport = viewport.value
+  if (!assignment || !queryViewport || !props.siteId || !props.launchId) return
+  if (after) pageRequest?.abort()
+  else resetQuery()
   const controller = new AbortController()
-  request = controller
-  if (after) loadingMore.value = true
-  else {
-    loading.value = true
-    events.value = []
-    cursor.value = null
-    selectedEventId.value = ''
-  }
-  error.value = ''
+  pageRequest = controller
+  loading.value = !after
+  loadingMore.value = !!after
+  pageError.value = ''
   const query = {
     siteId: props.siteId,
     launchId: props.launchId,
     vehicleId: String(assignment.vehicle_id),
     assignmentId: String(assignment.assignment_id),
     kind: kind.value,
-    receivedFrom: range.value[0].toISOString(),
-    receivedBefore: range.value[1].toISOString(),
+    receivedFrom: queryViewport.start_time,
+    receivedBefore: queryViewport.end_time,
     cursor: after,
     limit: 32,
   }
   try {
     const page = await getNativeVehicleHistory(query, controller.signal)
-    if (active !== generation || controller.signal.aborted) return
+    if (controller.signal.aborted) return
     const result = nativeVehicleHistoryTimelineResult(page, query)
     events.value = after ? [...events.value, ...result.events] : result.events
     cursor.value = page.next_cursor
   } catch (cause) {
-    if (active === generation && !controller.signal.aborted) {
-      error.value = cause instanceof Error ? cause.message : String(cause)
-      if (!after) events.value = []
-    }
+    if (!controller.signal.aborted) pageError.value = cause instanceof Error ? cause.message : String(cause)
   } finally {
-    if (active === generation) {
+    if (pageRequest === controller) {
+      pageRequest = null
       loading.value = false
       loadingMore.value = false
     }
@@ -122,20 +111,32 @@ function selectRow(event: NativeVehicleHistoryTimelineEvent): void {
 
 function closeRaw(): void {
   rawRequest?.abort()
+  rawRequest = null
+  rawOpen.value = false
+  rawLoading.value = false
+  rawText.value = ''
+  rawError.value = ''
 }
 
-function selectAssignment(value: string): void {
-  assignmentId.value = value
-  resetQuery()
+function dismissRaw(done: () => void): void {
+  closeRaw()
+  done()
 }
 
 function resetQuery(): void {
+  pageRequest?.abort()
+  pageRequest = null
+  loading.value = false
+  loadingMore.value = false
+  pageError.value = ''
   events.value = []
   cursor.value = null
   selectedEventId.value = ''
+  closeRaw()
 }
 
 async function readRaw(event: NativeVehicleHistoryTimelineEvent): Promise<void> {
+  if (!events.value.includes(event)) return
   rawRequest?.abort()
   selectedEventId.value = event.event_id
   const controller = new AbortController()
@@ -176,24 +177,29 @@ async function readRaw(event: NativeVehicleHistoryTimelineEvent): Promise<void> 
   }
 }
 
+watch([assignmentId, kind, range], resetQuery, { flush: 'sync' })
 watch(() => [props.siteId, props.launchId], () => { void loadCatalog() }, { immediate: true })
-onBeforeUnmount(() => { generation++; abortRequests() })
+onBeforeUnmount(() => {
+  catalogRequest?.abort()
+  pageRequest?.abort()
+  rawRequest?.abort()
+})
 </script>
 
 <template>
   <section class="native-vehicle-history-timeline" aria-label="车辆通信 History V2 时间线">
     <form class="query" @submit.prevent="loadPage()">
-      <el-select :model-value="assignmentId" aria-label="车辆与 MR 地址" placeholder="选择车辆与 MR 地址" :disabled="!assignments.length" @update:model-value="selectAssignment">
+      <el-select v-model="assignmentId" aria-label="车辆与 MR 地址" placeholder="选择车辆与 MR 地址" :disabled="!assignments.length">
         <el-option v-for="item in assignments" :key="item.assignment_id" :label="assignmentLabel(item)" :value="String(item.assignment_id)" />
       </el-select>
-      <el-select v-model="kind" aria-label="History Facts 类型" @change="resetQuery">
+      <el-select v-model="kind" aria-label="History Facts 类型">
         <el-option label="Quick Ping" value="QUICK_PING" />
         <el-option label="Heartbeat" value="HEARTBEAT" />
         <el-option label="MR Mesh-Link" value="MR_MESH_LINK" />
         <el-option label="MR 主链路切换记录" value="MR_MESH_SWITCH_HISTORY" />
         <el-option label="MR Channel Busy" value="MR_CHANNEL_BUSY" />
       </el-select>
-      <el-date-picker v-model="range" type="datetimerange" range-separator="至" start-placeholder="接收时间起点" end-placeholder="接收时间终点" @change="resetQuery" />
+      <el-date-picker v-model="range" type="datetimerange" range-separator="至" start-placeholder="接收时间起点" end-placeholder="接收时间终点" />
       <el-button native-type="submit" type="primary" :loading="loading">查询</el-button>
     </form>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
@@ -214,7 +220,7 @@ onBeforeUnmount(() => { generation++; abortRequests() })
     </el-table>
     <el-empty v-else-if="!loading && !error && assignments.length" description="所选分配与时间范围内没有 History 事实" :image-size="56" />
     <div v-if="cursor" class="more"><el-button :loading="loadingMore" @click="loadPage(cursor!)">继续读取</el-button></div>
-    <el-dialog v-model="rawOpen" title="已核验 Raw 证据" width="min(900px, 92vw)" @closed="closeRaw">
+    <el-dialog :model-value="rawOpen" title="已核验 Raw 证据" width="min(900px, 92vw)" :before-close="dismissRaw">
       <p v-if="selectedEvent" class="raw-context">{{ selectedEvent.raw_reference.kind }} · task {{ selectedEvent.raw_reference.task_id }} · {{ selectedEvent.raw_reference.receipt_sha256 }}</p>
       <p v-if="rawLoading" role="status">正在读取并核验 Raw…</p>
       <el-alert v-else-if="rawError" :title="rawError" type="error" :closable="false" />

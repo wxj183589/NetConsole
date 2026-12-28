@@ -2,7 +2,7 @@
 import { defineComponent, h, type VNode } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
-import type { NativeVehicleHistoryItem, NativeVehicleHistoryPage } from '../../api/v2NativeVehicleHistory'
+import type { NativeVehicleHistoryItem, NativeVehicleHistoryPage, NativeVehicleHistoryQuery } from '../../api/v2NativeVehicleHistory'
 import type { RailBaseData } from '../../api/v2RailBaseData'
 import NativeVehicleHistoryTimeline from './NativeVehicleHistoryTimeline.vue'
 
@@ -32,10 +32,11 @@ const assignmentCatalog = {
 } as unknown as RailBaseData
 
 const button = defineComponent({
-  props: { type: String },
+  props: { type: String, loading: Boolean },
   emits: ['click'],
   setup(props, { emit, slots }) {
-    return () => h('button', { type: props.type ?? 'button', onClick: (event: MouseEvent) => emit('click', event) }, slots.default?.())
+    return () => h('button', { type: props.type ?? 'button', disabled: props.loading,
+      onClick: (event: MouseEvent) => emit('click', event) }, slots.default?.())
   },
 })
 
@@ -63,60 +64,77 @@ const select = defineComponent({
 
 afterEach(() => vi.resetAllMocks())
 
-it.each(['QUICK_PING', 'HEARTBEAT', 'MR_MESH_LINK', 'MR_MESH_SWITCH_HISTORY', 'MR_CHANNEL_BUSY'] as const)('reads %s Raw through the selected evidence route and displays its payload', async (kind) => {
-  const pageEnd = new Date(Date.now() - 1_000)
-  const pageStart = new Date(Date.now() - 23 * 60 * 60 * 1000)
-  const receivedUtc = new Date(Date.now() - 60_000).toISOString()
-  const receipt = 'b'.repeat(64)
-  const captureLaunch = 'c'.repeat(32)
-  const sequence = kind === 'QUICK_PING' ? 0 : 5
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise
+    reject = rejectPromise
+  })
+  return { promise, resolve, reject }
+}
+
+function historyPage(query: NativeVehicleHistoryQuery, taskId: string, more = false): NativeVehicleHistoryPage {
+  const { kind, receivedFrom, receivedBefore } = query
+  const receivedAt = new Date(Date.parse(receivedFrom) + Number(taskId) * 1_000).toISOString()
+  const sessionId = String(Number(taskId) + 1)
+  const receipt = taskId.padStart(64, 'b')
   const isMr = kind !== 'QUICK_PING' && kind !== 'HEARTBEAT'
-  const reference = { kind, task_id: '31', collection_id: '32', receipt_sha256: receipt,
-    ...(isMr ? { raw_locator: kind.toLowerCase() + '/session-32/1.raw' } : { sequence }),
-    ...(kind === 'QUICK_PING' ? { capture_launch_id: captureLaunch } : {}) }
-  const proof = { receipt_sha256: receipt, origin: 'NATIVE_CAPTURE', task_id: '31' }
+  const sequence = kind === 'QUICK_PING' ? 0 : 5
+  const captureProof = kind === 'QUICK_PING' ? { capture_launch_id: 'c'.repeat(32) } : {}
+  const proof = { receipt_sha256: receipt, origin: 'NATIVE_CAPTURE', task_id: taskId }
   const fact: NativeVehicleHistoryItem['fact'] = isMr
-    ? { ...proof, kind, outcome: 'RAW_ONLY', observation_semantics: 'RAW_ONLY_UNPARSED', session_id: '32',
+    ? { ...proof, kind, outcome: 'RAW_ONLY', observation_semantics: 'RAW_ONLY_UNPARSED', session_id: sessionId,
         source_id: '5', generation_id: '6', observations: [] }
     : { ...proof, kind, outcome: 'REPLY', rtt_ms: 4, sequence,
-        ...(kind === 'QUICK_PING' ? { session_id: '32', capture_launch_id: captureLaunch } : { run_id: '32' }) }
-  const page: NativeVehicleHistoryPage = {
-    site_id: '41',
-    launch_id: binding.launchId,
-    vehicle_id: '71',
-    assignment_id: '81',
-    kind,
-    received_from: pageStart.toISOString(),
-    received_before: pageEnd.toISOString(),
-    items: [{
-      received_at: receivedUtc,
-      received_utc: receivedUtc,
-      source_id: '5',
-      generation_id: '6',
-      device_id: '21',
-      address_id: '23',
-      role: 'PRIMARY',
-      vehicle_location: { status: 'MATCHED', vehicle_id: '71', fleet_code: 'T-071', assignment_ids: ['81'] },
-      fact,
-      raw_ref: reference,
-    }],
-    has_more: false,
-    next_cursor: null,
+        ...(kind === 'QUICK_PING' ? { session_id: sessionId, ...captureProof } : { run_id: sessionId }) }
+  return {
+    site_id: query.siteId, launch_id: query.launchId, vehicle_id: query.vehicleId, assignment_id: query.assignmentId, kind,
+    received_from: receivedFrom, received_before: receivedBefore, has_more: more,
+    next_cursor: more ? { received_utc: receivedAt, collection_id: sessionId, sequence } : null,
+    items: [{ received_at: receivedAt, received_utc: receivedAt, source_id: '5', generation_id: '6', device_id: '21',
+      address_id: '23', role: 'PRIMARY',
+      vehicle_location: { status: 'MATCHED', vehicle_id: query.vehicleId, fleet_code: 'T-071', assignment_ids: [query.assignmentId] },
+      fact, raw_ref: { kind, task_id: taskId, collection_id: sessionId, receipt_sha256: receipt,
+        ...(isMr ? { raw_locator: kind.toLowerCase() + '/session-' + sessionId + '/1.raw' } : { sequence }), ...captureProof } }],
   }
-  requests.catalog.mockResolvedValue(assignmentCatalog)
-  requests.history.mockResolvedValue(page)
+}
+
+function mountTimeline() {
+  const [assignment] = assignmentCatalog.vehicle_assignments
+  requests.catalog.mockResolvedValue({ ...assignmentCatalog, vehicle_assignments: [assignment,
+    { ...assignment, assignment_id: '82', address_id: '24', role: 'BACKUP' },
+    { ...assignment, assignment_id: '83', vehicle_id: '72', fleet_code: 'T-072' }] })
+  return mount(NativeVehicleHistoryTimeline, {
+    props: binding,
+    global: { stubs: {
+      ElButton: button, ElSelect: select, ElOption: { props: ['value', 'label'], template: '<option :value="value">{{ label }}</option>' },
+      ElDatePicker: { emits: ['update:modelValue', 'change'], setup(_, { emit }) {
+        return () => h('button', { type: 'button', 'data-testid': 'change-date-range', onClick: () => {
+          const range = [new Date('2026-12-22T00:00:00Z'), new Date('2026-12-23T00:00:00Z')]
+          emit('update:modelValue', range)
+          emit('change', range)
+        } })
+      } },
+      ElAlert: { props: ['title'], template: '<p role="alert">{{ title }}</p>' }, ElEmpty: true,
+      ElTable: table, ElTableColumn: true, ElDialog: { props: ['modelValue', 'beforeClose'],
+        setup(props, { emit, slots }) { return () => props.modelValue ? h('div', { role: 'dialog' }, [
+          h('button', { type: 'button', onClick: () => props.beforeClose?.(() => emit('update:modelValue', false)) }, '关闭'),
+          ...(slots.default?.() ?? []),
+        ]) : null } },
+      HistoryV2TimeNavigator: true,
+    } },
+  })
+}
+
+it.each(['QUICK_PING', 'HEARTBEAT', 'MR_MESH_LINK', 'MR_MESH_SWITCH_HISTORY', 'MR_CHANNEL_BUSY'] as const)('reads %s Raw through the selected evidence route and displays its payload', async (kind) => {
+  const isMr = kind !== 'QUICK_PING' && kind !== 'HEARTBEAT'
+  requests.history.mockImplementation((query: NativeVehicleHistoryQuery) => historyPage(query, '31'))
   requests.raw.mockResolvedValue(new TextEncoder().encode('{"evidence":"verified"}'))
   requests.quickPingRaw.mockResolvedValue(new TextEncoder().encode('{"evidence":"verified"}'))
   requests.mrRaw.mockResolvedValue(new Uint8Array([0xd6, 0xd0, 0xce, 0xc4]))
 
-  const wrapper = mount(NativeVehicleHistoryTimeline, {
-    props: binding,
-    global: { stubs: {
-      ElButton: button, ElSelect: select, ElOption: { props: ['value', 'label'], template: '<option :value="value">{{ label }}</option>' },
-      ElDatePicker: true, ElAlert: true, ElEmpty: true,
-      ElTable: table, ElTableColumn: true, ElDialog: { template: '<div><slot /></div>' }, HistoryV2TimeNavigator: true,
-    } },
-  })
+  const wrapper = mountTimeline()
 
   try {
     await flushPromises()
@@ -126,6 +144,9 @@ it.each(['QUICK_PING', 'HEARTBEAT', 'MR_MESH_LINK', 'MR_MESH_SWITCH_HISTORY', 'M
     await wrapper.get('[data-testid="native-vehicle-history-read-raw"]').trigger('click')
     await flushPromises()
 
+    const [query] = requests.history.mock.calls[0]!
+    const reference = historyPage(query, '31').items[0]!.raw_ref
+    const receipt = reference.receipt_sha256
     if (isMr) {
       expect(requests.mrRaw).toHaveBeenCalledExactlyOnceWith({ ...binding, deviceId: '21', addressId: '23', role: 'PRIMARY',
         operation: kind, taskId: '31', sessionId: '32', receiptSha256: receipt }, expect.any(AbortSignal))
@@ -139,6 +160,102 @@ it.each(['QUICK_PING', 'HEARTBEAT', 'MR_MESH_LINK', 'MR_MESH_SWITCH_HISTORY', 'M
     expect(requests.raw).toHaveBeenCalledTimes(kind === 'HEARTBEAT' ? 1 : 0)
     expect(requests.mrRaw).toHaveBeenCalledTimes(isMr ? 1 : 0)
     expect(wrapper.text()).toContain('task 31')
+  } finally {
+    wrapper.unmount()
+  }
+})
+
+it.each(['vehicle', 'assignment', 'source', 'range', 'site', 'launch'])('invalidates a pending page when the %s changes', async scope => {
+  const oldPage = deferred<NativeVehicleHistoryPage>()
+  requests.history.mockReturnValueOnce(oldPage.promise).mockImplementation((query: NativeVehicleHistoryQuery) => historyPage(query, '42'))
+  const wrapper = mountTimeline()
+  try {
+    await flushPromises()
+    await wrapper.get('form').trigger('submit')
+    const [query, signal] = requests.history.mock.calls[0]!
+
+    if (scope === 'vehicle' || scope === 'assignment') {
+      await wrapper.get('select[aria-label="车辆与 MR 地址"]').setValue(scope === 'vehicle' ? '83' : '82')
+    }
+    else if (scope === 'source') await wrapper.get('select[aria-label="History Facts 类型"]').setValue('HEARTBEAT')
+    else if (scope === 'range') await wrapper.get('[data-testid="change-date-range"]').trigger('click')
+    else if (scope === 'site') await wrapper.setProps({ siteId: '43' })
+    else await wrapper.setProps({ launchId: 'c'.repeat(32) })
+    oldPage.resolve(historyPage(query, '31', true))
+    await flushPromises()
+    expect(wrapper.findAll('[data-testid="native-vehicle-history-read-raw"]')).toHaveLength(0)
+    expect(wrapper.text()).not.toContain('继续读取')
+    expect(signal.aborted).toBe(true)
+    expect(wrapper.get('form button:last-child').attributes('disabled')).toBeUndefined()
+
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.text()).toContain('42 ·')
+  } finally {
+    wrapper.unmount()
+  }
+})
+
+it('cancels pending Raw proof and clears its preview when the query changes', async () => {
+  const raw = deferred<Uint8Array>()
+  requests.history.mockImplementation((query: NativeVehicleHistoryQuery) => historyPage(query, '31'))
+  requests.quickPingRaw.mockReturnValue(raw.promise)
+  const wrapper = mountTimeline()
+  try {
+    await flushPromises()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    await wrapper.get('[data-testid="native-vehicle-history-read-raw"]').trigger('click')
+    expect(wrapper.get('[role="dialog"]').text()).toContain('QUICK_PING · task 31')
+    const signal = requests.quickPingRaw.mock.calls[0]![2]
+
+    await wrapper.get('select[aria-label="History Facts 类型"]').setValue('HEARTBEAT')
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(signal.aborted).toBe(true)
+
+    raw.resolve(new TextEncoder().encode('stale Raw proof'))
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('stale Raw proof')
+  } finally {
+    wrapper.unmount()
+  }
+})
+
+it('appends a current page, preserves its selected Raw proof and ignores a stale page error', async () => {
+  const nextPage = deferred<NativeVehicleHistoryPage>()
+  requests.history
+    .mockImplementationOnce((query: NativeVehicleHistoryQuery) => historyPage(query, '31', true))
+    .mockImplementationOnce((query: NativeVehicleHistoryQuery) => historyPage(query, '41', true))
+    .mockReturnValueOnce(nextPage.promise)
+    .mockRejectedValueOnce(new Error('current query failure'))
+  requests.quickPingRaw.mockResolvedValue(new TextEncoder().encode('verified current proof'))
+  const wrapper = mountTimeline()
+  try {
+    await flushPromises()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    await wrapper.get('[data-testid="native-vehicle-history-read-raw"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('.more button').trigger('click')
+    await flushPromises()
+    expect(requests.history.mock.calls[1]![0].cursor).toMatchObject({ collection_id: '32', sequence: 0 })
+    expect(wrapper.findAll('[data-testid="native-vehicle-history-read-raw"]')).toHaveLength(2)
+    expect(wrapper.get('[role="dialog"]').text()).toContain('task 31')
+    expect(wrapper.get('[role="dialog"]').text()).toContain('verified current proof')
+
+    await wrapper.get('[role="dialog"] button').trigger('click')
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    await wrapper.get('.more button').trigger('click')
+    const [, signal] = requests.history.mock.calls[2]!
+    expect(wrapper.get('.more button').attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-testid="change-date-range"]').trigger('click')
+    expect(signal.aborted).toBe(true)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    nextPage.reject(new Error('stale next page failure'))
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toBe('current query failure')
+    expect(wrapper.find('.more').exists()).toBe(false)
   } finally {
     wrapper.unmount()
   }
