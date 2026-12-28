@@ -75,7 +75,8 @@ def read_verified_connection_times(
             continue
         apid, mac = _apid(row.get("apid")), normalize_mac_key(address.get("ap_mac"))
         raw_time = record["connection_time"]
-        if (apid is None or apids[apid] != 1 or mac in (None, "000000000000") or macs[mac] != 1
+        if (apid is None or apids[apid] != 1 or mac is None or mac == "000000000000"
+                or int(mac[:2], 16) & 1 or macs[mac] != 1
                 or record["ap_mac"] not in (None, mac)
                 or _apid(fact.get("apid")) != apid or normalize_mac_key(fact.get("ap_mac")) != mac
                 or classify_fit_ap_state(row.get("state_raw")) != "online"

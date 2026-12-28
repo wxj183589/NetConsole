@@ -28,6 +28,10 @@ from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
     pytest.param({"endpoint": "192.0.2.14"}, False, id="original-endpoint-changed"),
     pytest.param({"serial": "SN-02"}, False, id="serial-conflict"),
     pytest.param({"mac": "0011-2233-4466"}, False, id="mac-conflict"),
+    pytest.param({"shared_mac": "0100-5e00-0001"}, False, id="multicast-ap-mac"),
+    pytest.param({"shared_mac": "ffff-ffff-ffff"}, False, id="broadcast-ap-mac"),
+    pytest.param({"shared_mac": "0000-0000-0000"}, False, id="zero-ap-mac"),
+    pytest.param({"shared_mac": "0200-0000-0001"}, True, id="locally-administered-unicast-ap-mac"),
     pytest.param({"device_time": "12-28 14:59:59"}, False, id="clock-regression"),
     pytest.param({"device_time": "12-29 00:00:00"}, False, id="clock-day-changed"),
     pytest.param({"device_time": "12-28 25:00:02"}, False, id="invalid-device-time"),
@@ -95,9 +99,12 @@ def test_capwap_establishment_time_updates_keep_exact_snapshot_proof(enrolled_fi
             "raw_sha256": sha256(raw).hexdigest(), "raw_receipt_sha256": sha256(receipt).hexdigest(),
         }
 
-    prior_raw, prior_proof = publish(1, device_time="12-28 15:00:01")
-    current_raw, current_proof = publish(2, **later)
-    publish(3, **later)
+    current = dict(later)
+    shared_mac = current.pop("shared_mac", "0011-2233-4455")
+    current.setdefault("mac", shared_mac)
+    prior_raw, prior_proof = publish(1, device_time="12-28 15:00:01", mac=shared_mac)
+    current_raw, current_proof = publish(2, **current)
+    publish(3, **current)
     app = FastAPI()
     token, launch = "e" * 32, "f" * 32
     app.add_middleware(DesktopSessionMiddleware, token=token)
@@ -128,7 +135,7 @@ def test_capwap_establishment_time_updates_keep_exact_snapshot_proof(enrolled_fi
         assert update == {
             "ac_id": ac_id, "address_id": address_id, "role": "PRIMARY", "address": "192.0.2.13",
             "source_id": source_id, "generation_id": generation_id,
-            "apid": 7, "ap_name": "AP-01", "ap_mac": "001122334455",
+            "apid": 7, "ap_name": "AP-01", "ap_mac": shared_mac.replace("-", ""),
             "device_time_source": "AC_CONNECTION_RECORD", "observed_at_source": "AC_RESOURCE_CAPTURE",
             "previous_device_time": "12-28 15:00:01", "device_time": "12-28 15:00:02",
             **{f"previous_{key}": value for key, value in prior_proof.items()}, **current_proof,
