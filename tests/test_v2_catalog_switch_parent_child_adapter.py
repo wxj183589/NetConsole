@@ -255,8 +255,12 @@ def test_runtime_switch_coordinator_preparation_binds_parent_admission(ordinary,
 )
 def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(ordinary, monkeypatch, operation, coordinator_type):  # noqa: F811
     from contextlib import contextmanager
+    from hashlib import sha256
     from threading import Event
 
+    from fastapi.testclient import TestClient
+
+    from netconsole.backend import v2_persistent_catalog
     from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
     from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 
@@ -369,6 +373,54 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
         assert (persisted.outcome, persisted.raw_receipt_sha256, persisted.receipt_refs) == (
             evidence.outcome, evidence.raw_receipt_sha256, evidence.receipt_refs,
         )
+        current_options = {"device_id": device, "address_id": address}
+        if operation == "SWITCH_LLDP":
+            current_options.update(limit=10, cursor=None)
+        current = coordinator.read_current(**current_options)
+        rejected_output = "% Unrecognized command"
+        if commands is None:
+            payload = rejected_output.encode()
+        else:
+            commands[switch_port_protocol._COMMANDS[1]] = rejected_output
+        failed = adapter.dispatch_parent_child(adapter.prepare_parent_child_target(
+            parent_task_id=8, child_ref=child_ref, scope=scope, identity=identity, request_id="a" * 32, admit=admit,
+        ))
+        assert (failed.device_id, failed.address_id, failed.role, failed.outcome, failed.fact_count) == (
+            device, address, "PRIMARY", "RAW_ONLY", None,
+        )
+        assert failed.session_id != evidence.session_id
+        assert coordinator.read_current(**current_options) == current
+
+    # The parent can still reference the original receipts under a fresh
+    # Product launch without the original switch owners attached.
+    @contextmanager
+    def live_scope(enrollment, **kwargs):
+        view = _ReadOnlySite(f.site.directory, f.site.site_id, Event(), domains=("static",))
+        try:
+            yield view
+        finally:
+            view.closed.set()
+
+    monkeypatch.setattr(v2_persistent_catalog, "open_pinned_live_static_catalog_scope", live_scope)
+    restarted = runtime_admission.ProductRuntimeAdmission(f.runtime._selection, f.runtime._receipt, "8" * 32)
+    query = {"site_id": str(f.site.site_id), "requested_launch_id": restarted.launch_id}
+    headers = {"X-NetConsole-Session": "b" * 32}
+    with v2_persistent_catalog.open_v2_persistent_catalog(
+        restarted.enrollment, session_token="b" * 32, launch_id=restarted.launch_id,
+        live_static_enrollment=restarted.live_static_enrollment, runtime_admission=restarted,
+    ) as app, TestClient(app) as client:
+        for item, other in ((evidence, failed), (failed, evidence)):
+            launch_local = f"/api/v2/integer/collection-history/{item.task_id}/raw"
+            assert client.get(launch_local, params=query, headers=headers).status_code == 403
+            raw_path = f"/api/v2/integer/tasks/history/{item.task_id}/raw"
+            exact = {**query, "session_id": str(item.session_id), "receipt_sha256": item.raw_receipt_sha256}
+            replay = client.get(raw_path, params=exact, headers=headers)
+            assert replay.status_code == 200, replay.text
+            payload_digest = next(ref["sha256"] for ref in item.receipt_refs if ref["kind"] == "raw_payload")
+            assert sha256(replay.content).hexdigest() == payload_digest
+            assert (rejected_output.encode() in replay.content) == (item.outcome == "RAW_ONLY")
+            assert client.get(raw_path, params={**exact, "session_id": str(other.session_id)}, headers=headers).status_code == 409
+            assert client.get(raw_path, params={**exact, "receipt_sha256": other.raw_receipt_sha256}, headers=headers).status_code == 409
 
 
 @pytest.mark.parametrize(

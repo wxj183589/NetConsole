@@ -54,7 +54,7 @@ vi.mock('../../api/v2OpticalParent', () => ({
 }))
 vi.mock('../../api/v2CollectionHistory', async importOriginal => ({
   ...await importOriginal<typeof import('../../api/v2CollectionHistory')>(),
-  getV2CollectionHistoryRawEvidence: opticalRaw,
+  getV2PersistedTaskRawEvidence: opticalRaw,
 }))
 const taskApi = vi.hoisted(() => ({
   acknowledgeAllTaskAlerts: vi.fn(),
@@ -739,12 +739,13 @@ describe('TracksideApBusinessView mounted behavior', () => {
     platformMocks.v2OpticalBatch = true
     platformMocks.v2RuntimeCollectionOperations = ['fit-ap']
     platformMocks.getOpticalBatch.mockResolvedValue({site_id:scope.siteId,launch_id:scope.launchId,batch_id:null,status:'idle',items:[]})
-    parentApi.start.mockResolvedValue({site_id:scope.siteId,launch_id:scope.launchId,parent_task_id:71,status:'partial',items:[
+    const parentResult = {site_id:scope.siteId,launch_id:scope.launchId,parent_task_id:71,status:'partial',items:[
       {kind:'FIT_AP_OPTICAL',scope_target_id:'101',target_id:'101',resource_id:null,address_id:'201',role:'BACKUP',address:'192.0.2.21',state:'observed',reason_code:null,task_id:'301',session_id:'401',fact_count:2,raw_receipt_sha256:'a'.repeat(64),fit_ap_id:'101',ac_id:'82'},
       {kind:'AC_RESOURCES',scope_target_id:'101',target_id:'82',resource_id:null,address_id:'202',role:'PRIMARY',address:'192.0.2.82',state:'failed',reason_code:'credential_unavailable',task_id:null,session_id:null,fact_count:null,raw_receipt_sha256:null,fit_ap_id:null,ac_id:null},
       {kind:'SWITCH_PORT_INVENTORY',scope_target_id:'101',target_id:'83',resource_id:null,address_id:'203',role:'PRIMARY',address:'192.0.2.83',state:'observed',reason_code:null,task_id:'303',session_id:'403',fact_count:4,raw_receipt_sha256:'b'.repeat(64),fit_ap_id:null,ac_id:null},
       {kind:'SWITCH_LLDP',scope_target_id:'101',target_id:'83',resource_id:null,address_id:'203',role:'PRIMARY',address:'192.0.2.83',state:'raw_only',reason_code:null,task_id:'304',session_id:'404',fact_count:null,raw_receipt_sha256:'c'.repeat(64),fit_ap_id:null,ac_id:null},
-    ]})
+    ]}
+    parentApi.start.mockResolvedValue(parentResult)
     setSiteContextMode('v2-product')
     setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId })
     const router = createRouter({ history: createMemoryHistory(), routes: [
@@ -851,11 +852,43 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(wrapper.findComponent(ParentHistoryStub).props()).toMatchObject({
       operation: 'SWITCH_PORT_INVENTORY', deviceId: '83', addressId: '203', addressRole: 'PRIMARY', autoLoad: true,
     })
-    opticalRaw.mockResolvedValueOnce(new TextEncoder().encode('verified parent switch Raw'))
-    await wrapper.findAll('[data-testid="native-parent-dependency-raw-read"]')[0]!.trigger('click')
+    opticalRaw.mockReset()
+    let finishPortRaw!: (value: Uint8Array) => void
+    opticalRaw.mockImplementationOnce(() => new Promise<Uint8Array>(resolve => { finishPortRaw = resolve }))
+    const parentRawButtons = wrapper.findAll('[data-testid="native-parent-dependency-raw-read"]')
+    await parentRawButtons[0]!.trigger('click')
+    const previousSignal = opticalRaw.mock.calls[0]![4] as AbortSignal
+    expect(opticalRaw).toHaveBeenNthCalledWith(1, scope, '303', '403', 'b'.repeat(64), previousSignal)
+    await parentHistoryButtons[1]!.trigger('click')
+    expect(previousSignal.aborted).toBe(true)
+    opticalRaw.mockRejectedValueOnce(new Error('persisted evidence unavailable'))
+    await parentRawButtons[1]!.trigger('click')
     await flushPromises()
-    expect(opticalRaw).toHaveBeenCalledWith(scope, '303', 'b'.repeat(64), expect.any(AbortSignal))
-    expect(wrapper.get('[data-testid="native-parent-dependency-raw-preview"]').text()).toContain('verified parent switch Raw')
+    expect(wrapper.text()).toContain('本次采集的原始回显不可用或校验失败')
+    expect(wrapper.find('[data-testid="native-parent-dependency-raw-preview"]').exists()).toBe(false)
+    opticalRaw.mockResolvedValueOnce(new TextEncoder().encode('verified parent failed LLDP Raw'))
+    await parentRawButtons[1]!.trigger('click')
+    finishPortRaw(new TextEncoder().encode('stale parent port Raw'))
+    await flushPromises()
+    expect(opticalRaw).toHaveBeenNthCalledWith(2, scope, '304', '404', 'c'.repeat(64), expect.any(AbortSignal))
+    expect(opticalRaw).toHaveBeenNthCalledWith(3, scope, '304', '404', 'c'.repeat(64), expect.any(AbortSignal))
+    const verifiedRaw = wrapper.get('[data-testid="native-parent-dependency-raw-preview"]').text()
+    expect(verifiedRaw).toContain('Task 304 · Session 404')
+    expect(verifiedRaw).toContain('verified parent failed LLDP Raw')
+    expect(wrapper.text()).not.toContain('stale parent port Raw')
+    opticalRaw.mockImplementationOnce(async (_scope, _taskId, _sessionId, _receipt, signal: AbortSignal) => {
+      await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))
+      return new TextEncoder().encode('stale parent result after status refresh')
+    })
+    await parentRawButtons[1]!.trigger('click')
+    const refreshSignal = opticalRaw.mock.calls[3]![4] as AbortSignal
+    parentApi.status.mockResolvedValueOnce({ ...parentResult, items: parentResult.items.map(item => item.kind === 'SWITCH_LLDP'
+      ? { ...item, task_id: '305', session_id: '405', raw_receipt_sha256: 'd'.repeat(64) } : item) })
+    await buttons(wrapper, '刷新批次状态')[0]!.trigger('click')
+    await flushPromises()
+    expect(parentApi.status).toHaveBeenCalledWith(scope, 71, expect.any(AbortSignal))
+    expect(refreshSignal.aborted).toBe(true)
+    expect(wrapper.find('[aria-label="所选 AC 或交换机依赖项采集历史"]').exists()).toBe(false)
     expect(platformMocks.startOpticalBatch).not.toHaveBeenCalled()
     // Selecting the same-named unrelated organization by exact identity
     // neither includes the prior station nor infers a shared plan.
@@ -1700,13 +1733,13 @@ describe('TracksideApBusinessView mounted behavior', () => {
       opticalRaw.mockResolvedValueOnce(new TextEncoder().encode('Second AP optical raw'))
       await historyButtons[0].trigger('click')
       await wrapper.get('[data-testid="native-optical-batch-raw-read"]').trigger('click')
-      const previousSignal = opticalRaw.mock.calls[0]![3] as AbortSignal
-      expect(opticalRaw).toHaveBeenNthCalledWith(1, scope, '11', 'a'.repeat(64), previousSignal)
+      const previousSignal = opticalRaw.mock.calls[0]![4] as AbortSignal
+      expect(opticalRaw).toHaveBeenNthCalledWith(1, scope, '11', '21', 'a'.repeat(64), previousSignal)
       await historyButtons[1].trigger('click')
       expect(previousSignal.aborted).toBe(true)
       await wrapper.get('[data-testid="native-optical-batch-raw-read"]').trigger('click')
       await flushPromises()
-      expect(opticalRaw).toHaveBeenNthCalledWith(2, scope, '12', 'b'.repeat(64), expect.any(AbortSignal))
+      expect(opticalRaw).toHaveBeenNthCalledWith(2, scope, '12', '22', 'b'.repeat(64), expect.any(AbortSignal))
       finishFirstRaw(new TextEncoder().encode('First AP stale optical raw'))
       await flushPromises()
       const preview = wrapper.get('[data-testid="native-optical-batch-raw-preview"]')
