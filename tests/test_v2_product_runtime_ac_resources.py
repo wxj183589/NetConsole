@@ -60,13 +60,13 @@ def test_ac_observation_workbook_exports_exact_per_ap_connection_record_match():
     headings = next(rows)
     selected = {row[0]: dict(zip(headings, row, strict=True)) for row in rows}
     assert selected["matched"]["逐 AP 连接记录匹配"] is True
-    assert selected["matched"]["连接记录命令状态"] == "observed"
+    assert selected["matched"]["连接记录证据状态"] == "observed"
     assert selected["matched"]["连接记录状态"] == "Run"
     assert selected["unmatched"]["逐 AP 连接记录匹配"] is False
     for ap_name in ("not-captured", "rejected", "unparseable"):
         assert selected[ap_name]["逐 AP 连接记录匹配"] is None
     explanation = dict(workbook["导出说明"].values)
-    assert "命令成功不代表每台 AP 都匹配" in explanation["连接记录匹配"]
+    assert "连接记录证据状态表示命令结果" in explanation["连接记录匹配"]
     workbook.close()
 
 
@@ -491,7 +491,7 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
             assert report_row["报告序列号"]=="SN-01"
             assert report_row["报告 AP 分组"]=="default"
             assert report_row["报告 AP 状态"]=="R/M"
-            assert report_row["连接记录命令状态"]=="observed"
+            assert report_row["连接记录证据状态"]=="observed"
             assert report_row["逐 AP 连接记录匹配"] is True
             assert report_row["连接记录状态"]=="Run"
             assert report_row["连接记录 IP"]=="192.0.2.41"
