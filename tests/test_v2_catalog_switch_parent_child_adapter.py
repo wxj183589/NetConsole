@@ -353,6 +353,7 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
     from contextlib import closing, contextmanager
     from hashlib import sha256
     import json
+    import sqlite3
     from threading import Event
 
     from fastapi import FastAPI
@@ -405,10 +406,12 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
 
     close_at = None
     exit_confirmed = False
+    connections = []
 
     @contextmanager
     def session(slot, *, credential_provider, **kwargs):
         assert slot.approved_address == _Host.host
+        connections.append(slot.session_id)
         if close_at == "setup":
             raise HostFitApSshCloseUnconfirmed("fixture SSH close pending", lambda: exit_confirmed)
         yield _Host()
@@ -535,6 +538,61 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
             else:
                 failed_without_raw = closed
             assert coordinator.read_current(**current_options) == current
+
+        if operation == "SWITCH_LLDP":
+            from netconsole.repositories import v2_persistent_collection_tasks as tasks
+
+            close_at = None
+            payload = rejected_output.encode()
+            prepared = adapter.prepare_parent_child_target(
+                parent_task_id=10, child_ref=child_ref, scope=scope, identity=identity,
+                request_id="1" * 32, admit=admit,
+            )
+            native = prepared.owner._drain_admission()
+            commit_finish = tasks._commit_collection_finish
+
+            def interrupt_raw_index(db, site, task, **terminal):
+                commit_finish(db, site, task, **terminal)
+                if task == native and terminal["outcome"] == "RAW_ONLY":
+                    raise sqlite3.OperationalError("injected switch child Raw index rollback")
+
+            with monkeypatch.context() as fault:
+                fault.setattr(tasks, "_commit_collection_finish", interrupt_raw_index)
+                with pytest.raises(sqlite3.OperationalError, match="switch child Raw index rollback"):
+                    adapter.dispatch_parent_child(prepared)
+            unresolved = adapter.read_parent_child(native.task_id, native.session_id)
+            assert isinstance(unresolved, ParentChildUnresolved) and unresolved.state == "RUNNING"
+            assert prepared.owner.index_recovery_pending
+            before_retry = connections.copy()
+            raw_path = f.site.directory / "raw" / "switch_lldp" / f"session-{native.session_id}" / "1.raw"
+            original_raw = raw_path.read_bytes()
+            original_receipt = raw_path.with_suffix(".receipt").read_bytes()
+            assert original_raw == payload and original_receipt
+            assert adapter.cancel_parent_child(native.task_id, native.session_id + 1) is False
+            raw_path.write_bytes(original_raw + b" changed fixture")
+            try:
+                assert adapter.cancel_parent_child(native.task_id, native.session_id) is False
+                assert adapter.read_parent_child(native.task_id, native.session_id) == unresolved
+            finally:
+                raw_path.write_bytes(original_raw)
+            assert adapter.cancel_parent_child(native.task_id, native.session_id) is True
+            recovered = adapter.read_parent_child(native.task_id, native.session_id)
+            assert (recovered.task_id, recovered.session_id, recovered.operation, recovered.source_id,
+                    recovered.generation_id, recovered.device_id, recovered.address_id, recovered.role,
+                    recovered.outcome, recovered.fact_count, recovered.raw_receipt_sha256) == (
+                native.task_id, native.session_id, operation, native.source_id, native.generation_id, device,
+                address, native.role, "RAW_ONLY", None, sha256(original_receipt).hexdigest(),
+            )
+            assert coordinator.read_current(**current_options) == current
+            successor = adapter.prepare_parent_child_target(
+                parent_task_id=11, child_ref=child_ref, scope=scope, identity=identity,
+                request_id="2" * 32, admit=admit,
+            ).owner._drain_admission()
+            assert adapter.cancel_parent_child(native.task_id, native.session_id) is True
+            with f.runtime.hold_site() as (site, _, __):
+                assert read_collection_task(site, successor.task_id).state == "ADMITTED"
+            assert adapter.cancel_parent_child(successor.task_id, successor.session_id) is True
+            assert connections == before_retry
 
     # The parent can still reference the original receipts under a fresh
     # Product launch without the original switch owners attached.
