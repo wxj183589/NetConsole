@@ -1,9 +1,9 @@
 # NetConsole V2 Web Scripts / Tests Cleanup Audit
 
-审计日期：2026-12-28  
-仓库：`wxj183589/NetConsole`  
-审计基线：`nc-v2`，完整 SHA `1993999efb03bfd992302a781e430d2899491263`  
-审计分支：`audit/v2-web-scripts-tests-cleanup-20261228`  
+审计日期：2026-12-28
+仓库：`wxj183589/NetConsole`
+审计基线：`nc-v2`，完整 SHA `1993999efb03bfd992302a781e430d2899491263`
+审计分支：`audit/v2-web-scripts-tests-cleanup-20261228`
 报告状态：第一轮全面盘点完成；没有执行证据不足的删除。
 
 ## 1. 结论摘要
@@ -226,4 +226,3 @@ include: ['tests/**/*.test.ts', 'scripts/dev-runtime.test.mjs']
 ## 11. 交付边界
 
 本次只新增此审计报告，未修改 `nc-v2` 正式分支，未修改生产业务代码，未删除历史数据、迁移能力或有效回归测试，未执行 `git clean -fdx`、批量目录删除或强制推送，也未创建未经审查的生产 PR。
-
