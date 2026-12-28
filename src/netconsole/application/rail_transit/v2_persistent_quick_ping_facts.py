@@ -522,7 +522,9 @@ def read_persisted_quick_ping_task_state(approval: TrustedQuickPingFactsApproval
         return read_exact_quick_ping_task_state(site, start.scope.approved_request, start.approved_admission)
 
 
-def finish_stopped_quick_ping(approval: TrustedQuickPingFactsApproval, stopped: QuickPingStopped) -> None:
+def finish_stopped_quick_ping(
+    approval: TrustedQuickPingFactsApproval, stopped: QuickPingStopped, *, retry: bool = False,
+) -> None:
     """Commit exact owner-confirmed cancellation while retaining verified Raw."""
     if type(approval) is not TrustedQuickPingFactsApproval or type(stopped) is not QuickPingStopped:
         raise PermissionError("trusted Quick Ping stop evidence is required")
@@ -543,7 +545,11 @@ def finish_stopped_quick_ping(approval: TrustedQuickPingFactsApproval, stopped: 
     with _held_quick_ping_history(
         start.scope.reservation, start.scope.tasks_file_id, approval.history_file_id, writer=True,
     ) as (site, root, held, _history):
-        _require_claimed_raw_scope(site, claim)
+        # A retry may follow a committed cancellation whose result was lost.
+        # Recheck the original Raw and let the terminal transaction check the existing row.
+        already_cancelled = retry and read_exact_quick_ping_task_state(site, request, admitted) == "CANCELLED"
+        if not already_cancelled:
+            _require_claimed_raw_scope(site, claim)
         by_sequence = {item.sequence: item for item in receipts}
         for slot in approval.slots:
             _cold_verified_slot(root, slot, site.directory, held, claim, by_sequence.get(slot.sequence))

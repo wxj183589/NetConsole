@@ -260,7 +260,11 @@ def test_quick_ping_cancellation_requires_exact_raw_and_exit(monkeypatch, tmp_pa
             recover_exit.set()
 
 
-def test_direct_quick_ping_cancellation_preserves_unverified_raw(monkeypatch, tmp_path, enrolled):
+@pytest.mark.parametrize("fault", ["corrupt_raw", "rollback", "after_commit", "shutdown_rollback"])
+def test_direct_quick_ping_cancellation_preserves_original_evidence(monkeypatch, tmp_path, enrolled, fault):
+    from contextlib import closing
+
+    from netconsole.repositories import v2_persistent_collection_tasks as collection_tasks
     owned, leaf, _, pin, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
     for module in (facts, raw, provision, runner):
         monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
@@ -269,7 +273,37 @@ def test_direct_quick_ping_cancellation_preserves_unverified_raw(monkeypatch, tm
     monkeypatch.setattr(desktop, "runtime_mode", lambda: desktop.RuntimeMode.DESKTOP)
     monkeypatch.setattr(native, "runtime_mode", lambda: desktop.RuntimeMode.DESKTOP)
     raw_saved, child_stopped, drain = Event(), Event(), Event()
+    terminal_entered, terminal_resume = Event(), Event()
     payload = b"finite direct raw evidence"
+    launches = []
+    terminal_attempts = []
+    busy = True
+    commit = collection_tasks._commit_collection_finish
+    finish = facts.finish_collection_task
+
+    def inject_busy():
+        error = sqlite3.OperationalError("injected SQLite BUSY during cancellation")
+        error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        raise error
+
+    def commit_terminal(db, site, admission, **kwargs):
+        commit(db, site, admission, **kwargs)
+        if kwargs["outcome"] == "CANCELLED" and fault in {"rollback", "shutdown_rollback"} and busy:
+            assert db.in_transaction
+            inject_busy()
+
+    def finish_terminal(site, admission, **kwargs):
+        if kwargs["outcome"] == "CANCELLED":
+            terminal_attempts.append(admission)
+            if fault == "shutdown_rollback" and len(terminal_attempts) == 1:
+                terminal_entered.set()
+                assert terminal_resume.wait(8)
+        finish(site, admission, **kwargs)
+        if kwargs["outcome"] == "CANCELLED" and fault == "after_commit" and busy:
+            inject_busy()
+
+    monkeypatch.setattr(collection_tasks, "_commit_collection_finish", commit_terminal)
+    monkeypatch.setattr(facts, "finish_collection_task", finish_terminal)
 
     class Child:
         def request_stop(self):
@@ -284,7 +318,11 @@ def test_direct_quick_ping_cancellation_preserves_unverified_raw(monkeypatch, tm
         def finish(self):
             return 0
 
-    monkeypatch.setattr(native, "_spawn_desktop", lambda *_args: Child())
+    def spawn(*args):
+        launches.append(args)
+        return Child()
+
+    monkeypatch.setattr(native, "_spawn_desktop", spawn)
     headers = {"x-netconsole-session": "a" * 32}
     scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
     selection = {"device_id": "11", "address_id": "22"}
@@ -300,7 +338,8 @@ def test_direct_quick_ping_cancellation_preserves_unverified_raw(monkeypatch, tm
             status = client.get(base + "quick-ping/status", params=scope, headers=headers).json()
             task, session = int(status["task_id"]), int(status["session_id"])
             folder = leaf / "raw" / "quick_ping" / f"task-{task}-session-{session}"
-            (folder / "1.receipt").write_bytes(b"{}")
+            if fault == "corrupt_raw":
+                (folder / "1.receipt").write_bytes(b"{}")
             saved = {path.name: path.read_bytes() for path in folder.iterdir()}
             cancel_path = base + f"unattended/tasks/{task}/cancel"
             params = {**scope, "session_id": str(session), "operation": "QUICK_PING"}
@@ -309,32 +348,74 @@ def test_direct_quick_ping_cancellation_preserves_unverified_raw(monkeypatch, tm
             accepted = client.post(cancel_path, params=params, headers=headers)
             assert accepted.status_code == 202 and accepted.json()["state"] == "DISPATCH_CLAIMED"
             drain.set()
+            if fault == "shutdown_rollback":
+                assert terminal_entered.wait(5)
+                assert app.state.probe_owned_shutdown() == "pending"
+                terminal_resume.set()
             result = start.result(timeout=5)
             assert result.status_code == 503, result.text
             status = client.get(base + "quick-ping/status", params=scope, headers=headers).json()
-            assert status["status"] == "failed"
-            with sqlite3.connect(leaf / "tasks.sqlite3") as db:
+            assert status["status"] == ("failed" if fault == "corrupt_raw" else "drain_unconfirmed")
+            durable_state = "CANCELLED" if fault == "after_commit" else "DISPATCH_CLAIMED"
+            with closing(sqlite3.connect(leaf / "tasks.sqlite3")) as db:
                 row = db.execute(
                     "SELECT state FROM tasks JOIN sessions USING (task_id) WHERE task_id=? AND session_id=?",
                     (task, session),
                 ).fetchone()
-                assert row == ("DISPATCH_CLAIMED",)
-            with sqlite3.connect(leaf / "history.sqlite3") as db:
+                assert row == (durable_state,)
+            with closing(sqlite3.connect(leaf / "history.sqlite3")) as db:
                 history = db.execute(
-                    "SELECT outcome, fact_count, raw_locator FROM collection_history_index WHERE task_id=? AND session_id=?",
+                    "SELECT outcome, fact_count, raw_locator, observed_at_ns FROM collection_history_index "
+                    "WHERE task_id=? AND session_id=?",
                     (task, session),
                 ).fetchall()
-                assert history == []
+                assert [row[:3] for row in history] == ([("CANCELLED", None, None)] if fault == "after_commit" else [])
                 assert db.execute("SELECT count(*) FROM quick_ping_facts WHERE session_id=?", (session,)).fetchone() == (0,)
                 assert db.execute(
                     "SELECT count(*) FROM quick_ping_completion_evidence WHERE task_id=? AND session_id=?", (task, session),
                 ).fetchone() == (0,)
+            if fault != "corrupt_raw":
+                previous = len(terminal_attempts)
+                pending = client.post(cancel_path, params=params, headers=headers)
+                assert pending.status_code == 202, pending.text
+                assert (pending.json()["state"], pending.json()["drain"]) == (durable_state, "DRAIN_PENDING")
+                assert len(terminal_attempts) > previous
+                previous = len(terminal_attempts)
+                wrong = client.post(cancel_path, params={**params, "session_id": str(session + 1)}, headers=headers)
+                assert wrong.status_code == 403 and len(terminal_attempts) == previous
+                busy = False
+                if fault == "shutdown_rollback":
+                    assert app.state.probe_owned_shutdown() == "closed"
+                if fault == "after_commit":
+                    stopped = client.post(base + "quick-ping/stop", params=scope, headers=headers)
+                    assert stopped.status_code == 200 and stopped.json()["status"] == "cancelled", stopped.text
+
             drained = client.post(cancel_path, params=params, headers=headers)
-            assert drained.status_code == 200 and drained.json()["state"] == "DISPATCH_CLAIMED"
+            expected = "DISPATCH_CLAIMED" if fault == "corrupt_raw" else "CANCELLED"
+            assert drained.status_code == 200 and drained.json()["state"] == expected, drained.text
             assert drained.json()["drain"] == "DRAINED"
+            if expected == "CANCELLED":
+                assert drained.json()["native_outcome"] == "CANCELLED"
+                assert terminal_attempts and all((item.task_id, item.session_id) == (task, session)
+                                                 for item in terminal_attempts)
+                with closing(sqlite3.connect(leaf / "history.sqlite3")) as db:
+                    committed = db.execute(
+                        "SELECT outcome, fact_count, raw_locator, observed_at_ns FROM collection_history_index "
+                        "WHERE task_id=? AND session_id=?", (task, session),
+                    ).fetchall()
+                assert [row[:3] for row in committed] == [("CANCELLED", None, None)]
+                if history:
+                    assert committed == history
+                previous = len(terminal_attempts)
+                repeated = client.post(cancel_path, params=params, headers=headers)
+                assert repeated.status_code == 200 and repeated.json() == drained.json()
+                assert len(terminal_attempts) == previous
+            assert len(launches) == 1
             assert saved["1.raw"] == payload
             assert {path.name: path.read_bytes() for path in folder.iterdir()} == saved
         finally:
+            busy = False
+            terminal_resume.set()
             child_stopped.set()
             drain.set()
 

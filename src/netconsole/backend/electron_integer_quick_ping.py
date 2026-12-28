@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from contextlib import asynccontextmanager
-from sqlite3 import Error as SQLiteError
+from sqlite3 import Error as SQLiteError, OperationalError
 from threading import Lock
 
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -15,7 +15,7 @@ from netconsole.application.rail_transit.v2_integer_quick_ping import (
 )
 from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
     PublishedQuickPingCompletion, TrustedQuickPingFactsApproval,
-    finish_stopped_quick_ping, publish_verified_quick_ping_completion,
+    _is_sqlite_busy, finish_stopped_quick_ping, publish_verified_quick_ping_completion,
     read_published_quick_ping_facts,
     require_ready_quick_ping_facts,
 )
@@ -55,6 +55,7 @@ class IntegerQuickPingDesktopApplication:
         self._completion_writer = completion_writer
         self._adapter = WindowsDesktopQuickPingAdapter(approval.start, approval.slots)
         self._run = None
+        self._pending_stop: QuickPingStopped | None = None
 
     @property
     def approval(self) -> TrustedQuickPingFactsApproval:
@@ -71,11 +72,25 @@ class IntegerQuickPingDesktopApplication:
                 self._run = self._adapter.run()
             except QuickPingStopped as stopped:
                 if finalize_stop:
-                    finish_stopped_quick_ping(self._approval, stopped)
+                    try:
+                        finish_stopped_quick_ping(self._approval, stopped)
+                    except OperationalError as error:
+                        if _is_sqlite_busy(error):
+                            self._pending_stop = stopped
+                        raise
                 raise
         return publish_verified_quick_ping_completion(
             self._approval, self._run, current_launch_id=self._approval.launch_id,
         )
+
+    def retry_stop_finalization(self) -> bool:
+        """Finish only this application's retained owner-confirmed stop."""
+        stopped = self._pending_stop
+        if stopped is None:
+            return False
+        finish_stopped_quick_ping(self._approval, stopped, retry=True)
+        self._pending_stop = None
+        return True
 
     def persist_completion(self, completion: PublishedQuickPingCompletion) -> bool:
         """Publish only via the optional protected Host writer."""
