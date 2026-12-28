@@ -595,6 +595,17 @@ def test_native_device_import_persists_and_reads_back_work_scope_reason(admitted
     assert cleared_revision.updated_at_ns > reason_revision.updated_at_ns
     update(当前工作状态说明="__CLEAR__")
     assert read_device_engineering(admitted.site, device_id) == cleared_revision
+    owner = admitted.owner
+    headers = {"x-netconsole-session": "a" * 32}
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+        runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        inventory = client.get("/api/v2/integer/catalog/devices", params={"site_id": "8", "inventory": "true"}, headers=headers)
+        assert inventory.status_code == 200, inventory.text
+        fields = next(row["engineering_attributes"] for row in inventory.json()["items"] if row["device_id"] == device_id)
+        assert fields["work_scope_reason"] is None
+        assert fields["updated_at_ns"] == str(cleared_revision.updated_at_ns)
 
 
 @pytest.mark.parametrize("source_format", ["xlsx", "csv"])
