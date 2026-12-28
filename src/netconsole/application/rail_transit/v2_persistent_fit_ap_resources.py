@@ -216,7 +216,7 @@ def capture_native_ac_fit_ap_resources(
                 command, read_timeout=30, last_read=2, strip_prompt=False, strip_command=False,
             )
             if (type(output) is not str or len(output.encode("utf-8")) > _MAX_RAW_BYTES
-                or (command != UNAUTHENTICATED_AP_COMMAND and not output)):
+                or (command not in {UNAUTHENTICATED_AP_COMMAND, CONNECTION_RECORD_COMMAND} and not output)):
                 raise ValueError("AC resource response is not bounded decoded text")
             # Check the cumulative original envelope before accepting the next
             # response; retain any already accepted complete command bytes.
