@@ -2,7 +2,7 @@
 import { mount,flushPromises } from '@vue/test-utils'
 import { afterEach,expect,it,vi } from 'vitest'
 import { setActiveSiteContext,setSiteContextMode,clearSiteContext } from '../../stores/siteContext'
-import { defineComponent } from 'vue'
+import { defineComponent,h } from 'vue'
 const m=vi.hoisted(()=>({api:vi.fn(),start:vi.fn(),launch:'a'.repeat(32),scope:'8'}))
 vi.mock('../../platform/runtime',()=>({
   getRuntimeConfig:()=>({hostType:'electron',v2MeshCycle:true,v2RuntimeCollectionOperations:['mr-mesh-link','ac-mesh-link','mr-channel-busy'],integerPersistentReadOnly:{siteId:m.scope,launchId:m.launch}}),
@@ -68,7 +68,8 @@ it('ordinary mature route selects registered backup, starts actual private cycle
   let state='idle'
   const evidence={task_id:'31',session_id:'32',outcome:'OBSERVED',fact_count:2,raw_receipt_sha256:'d'.repeat(64),observed_at_ns:'1766505600123456789'}
   const current=()=>({...binding,state,active:state==='waiting',cycle_id:state==='idle'?null:cycleId,target:state==='idle'?null:target,
-    period_seconds:state==='idle'?null:30,rounds_started:state==='idle'?0:1,rounds_completed:state==='idle'?0:1,failure_reason:state==='failed'?'TARGET_OR_CREDENTIAL_CHANGED':null,last:state==='idle'?null:state==='stopped'?{...evidence,task_id:'33',session_id:'34',outcome:'RAW_ONLY',fact_count:null}:evidence})
+    period_seconds:state==='idle'?null:30,rounds_started:state==='idle'?0:1,rounds_completed:state==='idle'?0:1,failure_reason:state==='failed'?'TARGET_OR_CREDENTIAL_CHANGED':null,last:state==='idle'?null:state==='stopped'?{...evidence,task_id:'33',session_id:'34',outcome:'RAW_ONLY',fact_count:null}:evidence,
+    ...(state==='idle'?{}:{online_session_id:'539'})})
   m.start.mockImplementation(async()=>{state='waiting';return {status:'accepted',cycleId}})
   m.api.mockImplementation(async(path:string,options:RequestInit={})=>{
     if(path.includes('/catalog/devices?'))return {...binding,items:[device],has_more:false,next_cursor:null}
@@ -94,6 +95,7 @@ it('ordinary mature route selects registered backup, starts actual private cycle
     await flushPromises()
     expect(m.start).toHaveBeenCalledExactlyOnceWith({operation:'mr-mesh-link',target,periodSeconds:30})
     expect(wrapper.text()).toContain('等待下一周期')
+    expect(wrapper.get('[data-testid="mesh-cycle-online-session"]').text()).toContain('539')
     expect(wrapper.text()).toContain('Facts 2')
     expect(wrapper.get('[data-testid="verified-history"]').text()).toContain('21 23')
     await wrapper.findAll('button').find(b=>b.text()==='停止并排空')!.trigger('click')
@@ -106,6 +108,54 @@ it('ordinary mature route selects registered backup, starts actual private cycle
     expect(wrapper.get('[data-testid="mesh-cycle-failure"]').text()).toContain('不代表本轮成功')
     expect(wrapper.get('[data-testid="verified-history"]').text()).toContain('21 23 31 OBSERVED')
     expect(m.api.mock.calls.some(([path])=>path.includes('/online-mr/'))).toBe(false)
+  }finally{wrapper.unmount()}
+})
+
+it('reads interrupted Online MR sessions by exact integer ID and opens only a selected proven round',async()=>{
+  setSiteContextMode('v2-product');setActiveSiteContext({site_id:'8',display_name:'Synthetic site',revision:m.launch})
+  const binding={site_id:'8',launch_id:m.launch},proof='d'.repeat(64),savedAt='1766505600123456789'
+  const target={device_id:'21',address_id:'23',role:'BACKUP',address:'192.0.2.2'}
+  const persisted={...binding,online_session_id:'539',target,period_seconds:30,state:'INTERRUPTED',created_at_ns:savedAt,closed_at_ns:null}
+  const completed=Array.from({length:32},(_,index)=>({round_number:index+1,task_id:String(101+index),session_id:String(201+index),
+    confirmed:true,state:'COMPLETED',outcome:'OBSERVED',fact_count:2,raw_receipt_sha256:proof,completed_at_ns:savedAt}))
+  let mismatched=false
+  m.api.mockImplementation(async(path:string,options:RequestInit={})=>{
+    if(path.includes('/catalog/devices?'))return {...binding,items:[],has_more:false,next_cursor:null}
+    if(path.includes('/mesh-cycle/mr-mesh-link?'))return {...binding,cycle_id:null,state:'idle',target:null,active:false,period_seconds:null,rounds_started:0,rounds_completed:0,last:null,failure_reason:null}
+    if(path.includes('/sessions/539?')){
+      expect(options.method).toBeUndefined();expect(path).toContain('requested_launch_id='+m.launch)
+      if(mismatched)return {...persisted,launch_id:'c'.repeat(32),items:completed,next_round:32}
+      if(path.includes('after_round=32'))return {...persisted,items:[{round_number:33,task_id:'133',session_id:'233',
+        confirmed:false,state:'RUNNING',outcome:null,fact_count:null,raw_receipt_sha256:null,completed_at_ns:null}],next_round:null}
+      return {...persisted,items:completed,next_round:32}
+    }
+    throw Error('unexpected '+path)
+  })
+  const input=defineComponent({props:['modelValue'],emits:['update:modelValue'],
+    setup(props,{emit}){return ()=>h('input',{value:props.modelValue,onInput:(event:Event)=>emit('update:modelValue',(event.target as HTMLInputElement).value)})}})
+  const wrapper=mount(OnlineMrRealtimeEntry,{global:{stubs:{
+    ElSelect:select,ElOption:{props:['label','value'],template:'<option :value="value">{{label}}</option>'},
+    ElInput:input,ElInputNumber:true,ElButton:button,ElAlert:{props:['title'],template:'<aside>{{title}}</aside>'}
+  }}})
+  try{
+    await flushPromises()
+    const archive=wrapper.get('[data-testid="online-mr-session-readback"]')
+    await archive.get('[aria-label="在线 MR 会话 ID"]').setValue('539')
+    const query=archive.get('[data-testid="online-mr-session-query"]')
+    await query.trigger('click');await flushPromises()
+    expect(archive.text()).toContain('因运行中断，排空未确认')
+    expect(archive.findAll('[data-testid="online-mr-session-round"]')).toHaveLength(32)
+    expect(archive.find('[data-testid="verified-history"]').exists()).toBe(false)
+    await archive.findAll('[data-testid="online-mr-session-round-evidence"]')[0].trigger('click');await flushPromises()
+    expect(archive.get('[data-testid="verified-history"]').text()).toBe('21 23 101 OBSERVED '+proof)
+    await archive.get('[data-testid="online-mr-session-next"]').trigger('click');await flushPromises()
+    expect(archive.get('[data-testid="online-mr-session-round"]').text()).toContain('终态未核对')
+    expect(archive.find('[data-testid="verified-history"]').exists()).toBe(false)
+    mismatched=true
+    await query.trigger('click');await flushPromises()
+    expect(archive.text()).toContain('会话回查失败')
+    expect(archive.find('[data-testid="online-mr-session-round"]').exists()).toBe(false)
+    expect(m.start).not.toHaveBeenCalled()
   }finally{wrapper.unmount()}
 })
 

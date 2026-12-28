@@ -2021,6 +2021,23 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         assert TestClient(app).post(cycle_path+"/stop",params=cycle_params|{"cycle_id":"4"*32}).status_code==409
         second=wait_for(lambda snap:snap["rounds_completed"]==2 and snap["state"]=="waiting")
         assert first["last"]["task_id"]!=second["last"]["task_id"]
+        online_id=first["online_session_id"]
+        assert online_id.isdecimal() and second["online_session_id"]==online_id
+        online_url=f"{cycle_path}/sessions/{online_id}"
+        with TestClient(app) as client:
+            page=client.get(online_url,params=cycle_params|{"limit":"1"})
+            assert page.status_code==200 and page.headers["cache-control"]=="no-store",page.text
+            page=page.json()
+            assert page["state"]=="RUNNING" and page["target"]==target and page["next_round"]==1
+            head,=page["items"]
+            assert head["round_number"]==1 and head["confirmed"]
+            assert (head["task_id"],head["session_id"],head["raw_receipt_sha256"])==tuple(
+                first["last"][key] for key in ("task_id","session_id","raw_receipt_sha256"))
+            assert client.get(online_url,params=cycle_params|{"limit":"33"}).status_code==400
+            assert client.get(online_url,params=cycle_params|{"after_round":"01"}).status_code==400
+            assert client.get(online_url,params=[*cycle_params.items(),("limit","1"),("limit","2")]).status_code==400
+            assert client.get(f"{cycle_path}/sessions/{'0'+online_id}",params=cycle_params).status_code==400
+            assert client.get(online_url,params=cycle_params|{"requested_launch_id":"7"*32}).status_code==409
         for snap in [first,second]:
             evidence=owner.read_collection_evidence(int(snap["last"]["task_id"]))
             assert evidence.payload==_RESPONSE and evidence.item.fact_count==2 and evidence.item.raw_receipt_sha256==snap["last"]["raw_receipt_sha256"]
@@ -2028,6 +2045,43 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         assert stopped.status_code in (200,202)
         final=wait_for(lambda snap:not snap["active"])
         assert final["state"]=="stopped" and final["rounds_completed"]==2 and host.calls==3
+        with admission.hold_site() as (owned,_,__):
+            interrupted=cycles.create_online_mr_session(owned,launch_id=launch,device_id=int(target["device_id"]),
+                address_id=int(target["address_id"]),role="BACKUP",address=target["address"],period_seconds=5)
+        cold_launch="7"*32
+        cold_runtime=runtime.ProductRuntimeAdmission(selection,receipt,cold_launch)
+        cold_owner=ProductRuntimeMeshCoordinator(cold_runtime,"MR_MESH_LINK",budget=budget,
+            sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
+        cold_app=FastAPI()
+        @cold_app.middleware("http")
+        async def authenticated_cold_desktop(request,call_next):
+            request.state.desktop_session_authenticated=request.headers.get("x-test-session")=="fixture"
+            return await call_next(request)
+        with monkeypatch.context() as isolated:
+            isolated.setattr(cycles,"ProductSshCredentialStore",lambda *_:pytest.fail("historical read opened credentials"))
+            cycles.install_runtime_mesh_cycles(cold_app,view,cold_launch,scheduler=scheduler,mr=cold_owner,ac=None)
+            install_runtime_mr_history(cold_app,cold_runtime,lease_active=view.active)
+            cold_scope=cycle_params|{"requested_launch_id":cold_launch}
+            with TestClient(cold_app) as cold:
+                assert cold.get(online_url,params=cold_scope).status_code==401
+                cold.headers["x-test-session"]="fixture"
+                result=cold.get(online_url,params=cold_scope|{"after_round":"1"})
+                assert result.status_code==200,result.text
+                tail=result.json()
+                assert tail["online_session_id"]==online_id and tail["state"]=="STOPPED"
+                assert tail["next_round"] is None and tail["closed_at_ns"] is not None
+                round_two,=tail["items"]
+                assert round_two["confirmed"] and round_two["round_number"]==2
+                raw_scope=cold_scope|{"device_id":target["device_id"],"address_id":target["address_id"],
+                    "role":"BACKUP","session_id":round_two["session_id"],"receipt_sha256":round_two["raw_receipt_sha256"]}
+                raw_url=f"{history_url}/{round_two['task_id']}/result/raw"
+                raw=cold.get(raw_url,params=raw_scope)
+                assert raw.status_code==200 and raw.content==_RESPONSE,raw.text
+                assert cold.get(raw_url,params=raw_scope|{"receipt_sha256":"f"*64}).status_code==403
+                stale=cold.get(f"{cycle_path}/sessions/{interrupted.online_session_id}",params=cold_scope)
+                assert stale.status_code==200 and stale.json()["state"]=="INTERRUPTED" and stale.json()["items"]==[]
+                assert cold.get(cycle_path,params=cold_scope).json()["state"]=="idle"
+            assert not cold_owner._prepared and host.calls==3
         entered_cycle=Event()
         def blocked(*args,**kwargs):
             host.calls+=1;entered_cycle.set()
@@ -2039,6 +2093,9 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             assert entered_cycle.wait(3)
             active=TestClient(app).get(cycle_path,params=cycle_params).json()
             assert active["active"] and active["rounds_started"]==1
+            admitted=TestClient(app).get(f"{cycle_path}/sessions/{active['online_session_id']}",params=cycle_params).json()
+            current_round,=admitted["items"]
+            assert admitted["state"]=="RUNNING" and current_round["state"]=="RUNNING" and not current_round["confirmed"]
             # A second actual finite device runs while the cycle's native
             # command is blocked; the shared scheduler permits unrelated
             # devices but never allows an extra command on the reserved one.
@@ -2055,6 +2112,49 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             assert final["last"]["outcome"]=="RAW_ONLY"
             drain_evidence=owner.read_collection_evidence(int(final["last"]["task_id"]))
             assert drain_evidence.payload==_RESPONSE and drain_evidence.item.raw_receipt_sha256==final["last"]["raw_receipt_sha256"]
+
+        # A Raw provision failure still closes its precisely admitted round
+        # without entering the scheduler or overwriting previous Raw.
+        calls_before_failure=host.calls
+        def fail_provision(*args,**kwargs):
+            raise OSError("fixture could not prepare Raw")
+        with monkeypatch.context() as isolated:
+            isolated.setattr(runtime,"provision_finite_raw",fail_provision)
+            assert start_cycle("BACKUP","6"*32)=="accepted"
+            failed=wait_for(lambda snap:snap["state"]=="failed")
+            assert failed["failure_reason"]=="TASK_PREPARATION_FAILED" and host.calls==calls_before_failure
+            assert failed["rounds_started"]==failed["rounds_completed"]==1
+            failed_page=TestClient(app).get(f"{cycle_path}/sessions/{failed['online_session_id']}",params=cycle_params).json()
+            failed_round,=failed_page["items"]
+            assert failed_page["state"]=="FAILED" and failed_round["confirmed"] and failed_round["outcome"]=="FAILED"
+            assert failed_round["raw_receipt_sha256"] is None and failed_round["task_id"]==failed["last"]["task_id"]
+
+        # Positive exit proof can close a parked session that retained Raw
+        # from a failed command. No later round can start while it is parked.
+        with monkeypatch.context() as isolated:
+            isolated.setattr(approvals,"open_native_mr_mesh_ssh_session",open_session)
+            cycle_close_pending=True
+            positive_exit.clear()
+            try:
+                assert start_cycle("BACKUP","7"*32)=="accepted"
+                parked=wait_for(lambda snap:snap["state"]=="drain_unconfirmed")
+                assert not owner.cycle.shutdown_drained
+                parked_url=f"{cycle_path}/sessions/{parked['online_session_id']}"
+                with TestClient(app) as client:
+                    blocked=client.get(parked_url,params=cycle_params).json()
+                    blocked_round,=blocked["items"]
+                    assert blocked["state"]=="DRAIN_UNCONFIRMED" and not blocked_round["confirmed"]
+                    assert blocked_round["raw_receipt_sha256"] and start_cycle("BACKUP","8"*32)=="failed"
+                    positive_exit.set()
+                    assert client.post(cycle_path+"/stop",params=cycle_params|{"cycle_id":"7"*32}).status_code==200
+                    recovered=client.get(parked_url,params=cycle_params).json()
+                    confirmed,=recovered["items"]
+                    assert recovered["state"]=="PARTIAL" and confirmed["confirmed"] and confirmed["outcome"]=="FAILED"
+                    assert confirmed["raw_receipt_sha256"]==blocked_round["raw_receipt_sha256"]
+            finally:
+                positive_exit.set()
+                cycle_close_pending=False
+                owner.cycle.shutdown_drained
 
         # The real next cycle revalidates the saved credential before creating
         # a task. A user removing that credential after an observed round must
@@ -2112,6 +2212,7 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         group=TestClient(app).get(cycle_path,params=cycle_params).json()
         assert group["active"] and len(group["members"])==2 and group["rounds_started"]==2
         assert {m["target"]["device_id"] for m in group["members"]}=={target["device_id"],target2["device_id"]}
+        assert all("online_session_id" not in member for member in group["members"])
         assert all(m["active"] and m["state"]=="running" for m in group["members"])
         with pytest.raises(PermissionError):owner.prepare(int(target["device_id"]),int(target["address_id"]),"1"*32)
         third=site.register_device("third-cycle-mr",kind="mr")

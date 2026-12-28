@@ -6,7 +6,7 @@ import { getNativeMeshLatest,getNativeMeshExactResult,getNativeMeshExactRaw,mesh
 import { wmeshReceivedUtc } from './nativeWmeshHistory'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 
-const props=defineProps<{operation:'MR_MESH_LINK'|'AC_MESH_LINK';target?:{deviceId:string;addressId:string;address:string;name:string;role:string};refreshKey?:string;exact?:ExactMeshResultTarget}>()
+const props=defineProps<{operation:'MR_MESH_LINK'|'AC_MESH_LINK';target?:{deviceId:string;addressId:string;address:string;name:string;role:string};refreshKey?:string;exact?:ExactMeshResultTarget;historical?:boolean}>()
 const selected=computed<NativeMeshLatestTarget|undefined>(()=>{
   const scope=getRuntimeConfig().integerPersistentReadOnly,site=activeSiteContext.value,t=props.target
   if(props.exact){
@@ -68,9 +68,9 @@ onBeforeUnmount(reset)
 </script>
 <template>
   <section v-if="selected" class="mesh-latest" data-testid="mesh-latest">
-    <h3>{{exact?'本周期最近已核证命令':'最近一次已核证采集'}}</h3>
-    <p>{{exact?'按该周期实际 Task、Session 及收据读取已保存命令（含仅原始响应）':'读取本机当前登记来源的最近已保存命令（含仅原始响应）'}}；这是采集时设备报告，不代表此刻实时链路。</p>
-    <el-button size="small" :disabled="loading" data-testid="mesh-latest-refresh" @click="load">刷新最近一次采集</el-button>
+    <h3>{{historical?'所选轮次证据':exact?'本周期最近已核证命令':'最近一次已核证采集'}}</h3>
+    <p>{{historical?'按所选轮次的 Task、Session 及收据读取已保存命令':exact?'按该周期实际 Task、Session 及收据读取已保存命令（含仅原始响应）':'读取本机当前登记来源的最近已保存命令（含仅原始响应）'}}；这是采集时设备报告，不代表此刻实时链路。</p>
+    <el-button size="small" :disabled="loading" data-testid="mesh-latest-refresh" @click="load">{{historical?'重新核证轮次':'刷新最近一次采集'}}</el-button>
     <p v-if="loading" role="status">正在核证最近保存的命令…</p>
     <el-alert v-if="error" :title="error" type="warning" :closable="false"/>
     <p v-if="current===null" role="status">当前管理地址暂无已核证的本机命令。</p>

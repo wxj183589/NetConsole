@@ -25,12 +25,22 @@ from netconsole.backend.v2_product_mr_mesh_dispatch import MrMeshDispatchBinding
 from netconsole.core.v2_collection_resources import ResourceBudget
 from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id, encode_id
 from netconsole.repositories.v2_persistent_ac_mesh_link import IntegerAcMeshTarget, _qualify as qualify_ac
+from netconsole.repositories.v2_online_mr_sessions import admit_online_mr_round, confirm_online_mr_round
 from netconsole.repositories.v2_persistent_collection_tasks import admit_collection_task, finish_collection_task
 from netconsole.repositories.v2_persistent_mr_mesh_link import IntegerMrMeshTarget, _qualify as qualify_mr
 from netconsole.storage.v2_catalog_operator_receipt import _hex
 
 _TERMINAL = frozenset({"COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"})
 _MAX_RETAINED = 64
+
+
+class OnlineMrRoundPreparationFailed(RuntimeError):
+    """A persisted Online MR round failed before dispatch."""
+
+    def __init__(self,admission,*,confirmed):
+        super().__init__("Online MR round preparation failed")
+        self.admission=admission
+        self.confirmed=confirmed
 
 
 def _is_sqlite_contention(error):
@@ -213,7 +223,7 @@ class ProductRuntimeFiniteCoordinator:
         if len(self._prepared) >= _MAX_RETAINED:
             self._prepared.popitem(last=False)
 
-    def prepare(self, device_id: int, address_id: int, request_id: str, *, radio=None) -> dict:
+    def prepare(self, device_id: int, address_id: int, request_id: str, *, radio=None, online_session=None) -> dict:
         """Private parent-only prepare. No device connection or credential yet."""
         require_id(device_id); require_id(address_id)
         if not _hex(request_id, 32):
@@ -226,10 +236,12 @@ class ProductRuntimeFiniteCoordinator:
             # never becomes an internal business identity. Reserve its use
             # before any allocation that might fail after consuming IDs.
             self._seen_requests.add(request_id)
-            owner = (
-                self._make_owner(device_id, address_id, radio=radio)
-                if radio is not None else self._make_owner(device_id, address_id)
-            )
+            options = {}
+            if radio is not None:
+                options["radio"] = radio
+            if online_session is not None:
+                options["online_session"] = online_session
+            owner = self._make_owner(device_id, address_id, **options)
             self._retain_prepared()
             self._prepared[request_id] = _Prepared(request_id, owner, device_id, address_id)
             return owner.pending.scope
@@ -370,10 +382,12 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                 return ProductRuntimeFiniteCoordinator.prepare(self,device_id,address_id,request_id,radio=radio)
             return super().prepare(device_id,address_id,request_id)
 
-    def prepare_cycle(self,token,device_id,address_id,request_id,*,radio=None):
+    def prepare_cycle(self,token,device_id,address_id,request_id,*,radio=None,online_session=None):
         with self._lock:
             if self._cycle_reservations.get(token)!=device_id:
                 raise PermissionError("runtime Mesh-Link cycle device ownership differs")
+            if online_session is not None and self.operation != "MR_MESH_LINK":
+                raise PermissionError("Online MR rounds require the MR Mesh-Link owner")
             if self.operation=="MR_CHANNEL_BUSY":
                 if type(radio) is not int or radio not in (1, 2, 3):
                     raise ValueError("MR Channel Busy cycle requires an exact radio selector")
@@ -381,7 +395,7 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
             else:
                 if radio is not None:
                     raise ValueError("radio selector is reserved for MR Channel Busy cycles")
-                scope = super().prepare(device_id,address_id,request_id)
+                scope = super().prepare(device_id,address_id,request_id,online_session=online_session)
             return scope,self._get(request_id,device_id,address_id).owner
 
     def require_channel_busy_radio(self, device_id, address_id, dispatch_id, radio):
@@ -432,7 +446,24 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                 continue
         return rows
 
-    def _make_owner(self, device_id: int, address_id: int, *, radio=None):
+    def _fail_pre_dispatch(self, site, admitted, online_session, exc):
+        # Allocated IDs and partial Raw are never reused or overwritten. The
+        # owner has not entered the scheduler and no credential was delivered.
+        try:
+            finish_collection_task(site, admitted, outcome="FAILED", error_code=type(exc).__name__)
+            if online_session is not None:
+                confirm_online_mr_round(
+                    site,online_session,launch_id=self._admission.launch_id,task_id=admitted.task_id,
+                    session_id=admitted.session_id,outcome="FAILED",fact_count=None,raw_receipt_sha256=None,
+                )
+        except Exception as failure:
+            if online_session is not None:
+                raise OnlineMrRoundPreparationFailed(admitted,confirmed=False) from failure
+            raise
+        if online_session is not None:
+            raise OnlineMrRoundPreparationFailed(admitted,confirmed=True) from exc
+
+    def _make_owner(self, device_id: int, address_id: int, *, radio=None, online_session=None):
         from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
         from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
 
@@ -464,11 +495,22 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                 site.site_id, SourceDeviceKey(selected.source_id, selected.generation_id, selected.local_device_id),
                 selected.device_id, selected.address_id, selected.role,
             )
-            admitted = admit_collection_task(
-                site, operation=self.operation, session_id=None, source_id=selected.source_id,
-                generation_id=selected.generation_id, device_id=selected.device_id, address_id=selected.address_id,
-                role=selected.role,
-            )
+            if online_session is None:
+                admitted = admit_collection_task(
+                    site, operation=self.operation, session_id=None, source_id=selected.source_id,
+                    generation_id=selected.generation_id, device_id=selected.device_id, address_id=selected.address_id,
+                    role=selected.role,
+                )
+            else:
+                if (site.site_id, selected.device_id, selected.address_id, selected.role, selected.address) != (
+                    online_session.site_id, online_session.device_id, online_session.address_id,
+                    online_session.role, online_session.address,
+                ):
+                    raise PermissionError("Online MR round target differs from the exact session")
+                admitted = admit_online_mr_round(
+                    site,online_session,launch_id=self._admission.launch_id,
+                    source_id=selected.source_id,generation_id=selected.generation_id,
+                )
             try:
                 directory_id, raw_file_id, receipt_file_id = provision_finite_raw(
                     root, site, held, operation_directory=raw_domain, session_id=admitted.session_id,
@@ -480,8 +522,7 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
                 )
                 binding = (AcMeshDispatchBinding if ac else MrMeshDispatchBinding)(slot, self._admission.launch_id)
             except BaseException as exc:
-                # Allocated IDs and partial Raw are never reused or overwritten.
-                finish_collection_task(site, admitted, outcome="FAILED", error_code=type(exc).__name__)
+                self._fail_pre_dispatch(site,admitted,online_session,exc)
                 raise
         try:
             owner_type = (RuntimeAcMeshOwner if ac else RuntimeMrChannelBusyOwner if channel_busy
@@ -491,7 +532,7 @@ class ProductRuntimeMeshCoordinator(BoundedSwitchPreparations, RuntimeFiniteSshD
             )
         except BaseException as exc:
             with self._admission.hold_site() as (site, _, __):
-                finish_collection_task(site, admitted, outcome="FAILED", error_code=type(exc).__name__)
+                self._fail_pre_dispatch(site,admitted,online_session,exc)
             raise
 
     def read_current_observation(self, device_id:int, address_id:int):

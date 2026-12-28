@@ -3,7 +3,7 @@ import { computed,onBeforeUnmount,onMounted,ref,watch } from 'vue'
 import { getRuntimeConfig,getPlatformRuntimeStatus,onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { activeSiteContext,siteContextState } from '../../stores/siteContext'
 import { getIntegerInventoryDetail,listIntegerInventory,type InventoryDevice,type InventoryDetail } from '../../api/v2DeviceInventory'
-import {readMeshCycle,startMeshCycle,stopMeshCycle,type MeshCycleOperation,type MeshCycleState,type MeshCycleFailure} from '../../api/v2MeshCycle'
+import {readMeshCycle,readOnlineMrSession,startMeshCycle,stopMeshCycle,type MeshCycleOperation,type MeshCycleState,type MeshCycleFailure,type OnlineMrSessionPage,type OnlineMrSessionRound} from '../../api/v2MeshCycle'
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 import type { V2MeshBatchTarget } from '../../../../desktop_electron/src/shared/bridge'
 import type { ExactMeshResultTarget, MrHistoryTarget } from '../../api/v2NativeMrHistory'
@@ -17,6 +17,8 @@ const detail=ref<InventoryDetail>(),deviceId=ref(''),addressId=ref(''),period=re
 const cycle=ref<MeshCycleState>(),histories=ref<ExactMeshResultTarget[]>([]),basket=ref<V2MeshBatchTarget[]>([])
 const historyMember=ref<{cycleId:string;target:V2MeshBatchTarget}>(),historyRange=ref<[Date,Date]|null>(null),appliedHistory=ref<MrHistoryTarget>()
 const stopUncertain=ref<string|null>(null)
+const onlineSessionId=ref(''),onlineSession=ref<OnlineMrSessionPage>(),sessionEvidence=ref<ExactMeshResultTarget>()
+const sessionLoading=ref(false),sessionError=ref('')
 const busy=ref(false),catalogLoading=ref(false),error=ref('')
 const supported=()=>getRuntimeConfig().v2RuntimeCollectionOperations??[]
 const kind=()=>operation.value==='ac-mesh-link'?'ac':'mr'
@@ -33,6 +35,8 @@ const canStart=computed(()=>available.value&&statusVerified.value&&!locked.value
   (operation.value==='mr-channel-busy'?!!radio.value&&!!address.value&&!!selected.value:basket.value.length>0||!!address.value&&!!selected.value)&&
   Number.isInteger(period.value)&&period.value>=5&&period.value<=3600)
 const states:Record<MeshCycleState['state'],string>={idle:'未启动',starting:'准备中',preparing:'核对身份及创建任务',running:'实际调度/采集',waiting:'等待下一周期',stopping:'停止并排空',stopped:'已停止',failed:'启动失败或未完成',partial:'部分完成，请检查已保存结果',drain_unconfirmed:'排空未确认',round_limit:'达到本次运行累计轮数上限'}
+const sessionStates:Record<OnlineMrSessionPage['state'],string>={RUNNING:'采集中',INTERRUPTED:'因运行中断，排空未确认',
+  STOPPED:'已停止',PARTIAL:'部分完成',FAILED:'失败',DRAIN_UNCONFIRMED:'排空未确认',ROUND_LIMIT:'达到轮数上限'}
 const failureLabels:Record<MeshCycleFailure,string>={WORKER_START_FAILED:'周期工作线程未能启动',TARGET_OR_CREDENTIAL_CHANGED:'所选管理地址或本机 SSH 凭据已变化，请重新核对配置',TASK_PREPARATION_FAILED:'本轮任务准备失败，请核对当前采集资源',CREDENTIAL_DELIVERY_FAILED:'本轮 SSH 凭据未能交给采集任务，请核对配置',COLLECTION_OR_TERMINAL_CHECK_FAILED:'本轮采集或终态核验失败，请检查任务中心',ROUND_NOT_OBSERVED:'本轮未形成已解析观测，请检查保留的原始回显',DRAIN_UNCONFIRMED:'资源排空尚未确认，请再次检查停止状态',DRAIN_RECOVERED:'先前未确认的资源排空已核证，请核对保留的任务结果',ROUND_LIMIT:'达到周期执行上限，可重新启动'}
 const pollWarning='周期采集状态未确认，请核对任务中心；不会自动重试启动'
 const stopWarning='停止未确认，请再次检查；没有标记已排空'
@@ -56,12 +60,34 @@ function confirmCycleState(state:MeshCycleState){
   if(stopUncertain.value===state.cycle_id&&!state.active&&state.state!=='drain_unconfirmed')stopUncertain.value=null
 }
 let generation=0,request:AbortController|undefined,detailRequest:AbortController|undefined,pollRequest:AbortController|undefined,stopRequest:AbortController|undefined,timer:ReturnType<typeof setTimeout>|undefined
+let sessionRequest:AbortController|undefined
 let removeStatus:(()=>void)|undefined,disposed=false
 function clear(){
   generation++;request?.abort();detailRequest?.abort();cancelPoll();stopRequest?.abort();stopRequest=undefined
   devices.value=[];cursor.value=null;detail.value=undefined;deviceId.value='';addressId.value='';cycle.value=undefined;histories.value=[];basket.value=[]
   closeHistory();stopUncertain.value=null;radio.value=undefined
+  sessionRequest?.abort();sessionRequest=undefined;onlineSessionId.value='';onlineSession.value=undefined
+  sessionEvidence.value=undefined;sessionError.value='';sessionLoading.value=false
   busy.value=false;catalogLoading.value=false;error.value='';available.value=false;statusVerified.value=false
+}
+async function loadOnlineSession(id=onlineSessionId.value.trim(),afterRound=0){
+  const binding=scope(),epoch=generation
+  if(!binding||operation.value!=='mr-mesh-link'||!id||sessionLoading.value)return
+  onlineSessionId.value=id;onlineSession.value=undefined;sessionEvidence.value=undefined;sessionError.value=''
+  const call=sessionRequest=new AbortController();sessionLoading.value=true
+  try{
+    const page=await readOnlineMrSession(binding,id,afterRound,call.signal)
+    if(epoch===generation&&sessionRequest===call&&!call.signal.aborted)onlineSession.value=page
+  }catch{if(epoch===generation&&sessionRequest===call&&!call.signal.aborted)sessionError.value='会话回查失败，请核对会话 ID 和当前局点'}
+  finally{if(sessionRequest===call){sessionRequest=undefined;sessionLoading.value=false}}
+}
+function selectSessionEvidence(round:OnlineMrSessionRound){
+  const page=onlineSession.value
+  if(!page||!round.confirmed||!round.raw_receipt_sha256||(round.outcome!=='OBSERVED'&&round.outcome!=='RAW_ONLY'))return
+  const target=page.target
+  sessionEvidence.value={siteId:page.site_id,launchId:page.launch_id,deviceId:target.device_id,addressId:target.address_id,
+    address:target.address,role:target.role,operation:'MR_MESH_LINK',taskId:round.task_id,sessionId:round.session_id,
+    receiptSha256:round.raw_receipt_sha256,outcome:round.outcome,factCount:round.fact_count}
 }
 async function load(append=false){
   const binding=scope(),mode=operation.value,epoch=generation
@@ -201,11 +227,35 @@ onBeforeUnmount(()=>{disposed=true;clear();removeStatus?.()})
     <el-alert v-if="error" :title="error" type="warning" :closable="false"/>
     <el-alert v-if="stopUncertain" :title="stopWarning" type="warning" :closable="false"/>
     <section v-if="cycle" class="status"><strong>{{states[cycle.state]}}</strong>
+      <el-button v-if="cycle.online_session_id" :disabled="sessionLoading||!statusVerified" data-testid="mesh-cycle-online-session"
+        @click="loadOnlineSession(cycle.online_session_id)">回查 MR 会话 {{cycle.online_session_id}}</el-button>
       <span v-if="cycle.target">{{cycle.target.address}} · {{cycle.target.role==='PRIMARY'?'主管理':'备用'}}<template v-if="cycle.target.radio"> · Radio {{cycle.target.radio}}</template></span>
       <span>已创建轮次 {{cycle.rounds_started}}，已核对终态 {{cycle.rounds_completed}}</span>
       <span v-if="cycle.failure_reason" role="alert" data-testid="mesh-cycle-failure">{{failureLabels[cycle.failure_reason]}}；最近终态仅表示已完成的轮次，不代表本轮成功。</span>
       <el-button v-if="cycle.target" :disabled="!statusVerified" data-testid="mesh-cycle-history-target" @click="selectHistory(cycle.target)">查看此管理地址历史</el-button>
       <span v-if="cycle.last">最近终态 {{cycle.last.outcome}} · Facts {{cycle.last.fact_count??'未确认'}} · {{cycle.last.raw_receipt_sha256?'Raw 回执已核证':'无 Raw 回执证据'}}</span>
+    </section>
+    <section v-if="operation==='mr-mesh-link'&&available" class="session-readback" data-testid="online-mr-session-readback">
+      <div class="toolbar">
+        <el-input v-model="onlineSessionId" aria-label="在线 MR 会话 ID" placeholder="在线 MR 会话 ID" maxlength="19" inputmode="numeric"
+          :disabled="sessionLoading" @keyup.enter="loadOnlineSession()"/>
+        <el-button :disabled="sessionLoading||!onlineSessionId.trim()" data-testid="online-mr-session-query" @click="loadOnlineSession()">只读回查</el-button>
+        <span v-if="sessionLoading" role="status">正在回查已保存轮次</span>
+      </div>
+      <el-alert v-if="sessionError" :title="sessionError" type="warning" :closable="false"/>
+      <template v-if="onlineSession">
+        <p>MR 会话 {{onlineSession.online_session_id}} · {{onlineSession.target.address}} · {{sessionStates[onlineSession.state]}}</p>
+        <div v-for="round in onlineSession.items" :key="round.round_number" class="status" data-testid="online-mr-session-round">
+          <span>第 {{round.round_number}} 轮 · 任务 {{round.task_id}} · 采集会话 {{round.session_id}}</span>
+          <span>{{round.outcome??round.state}} · {{round.confirmed?'已核对终态':'终态未核对'}}</span>
+          <el-button v-if="round.confirmed&&(round.outcome==='OBSERVED'||round.outcome==='RAW_ONLY')&&round.raw_receipt_sha256"
+            data-testid="online-mr-session-round-evidence" @click="selectSessionEvidence(round)">查看该轮证据</el-button>
+        </div>
+        <p v-if="!onlineSession.items.length" role="status">此页没有已登记轮次。</p>
+        <el-button v-if="onlineSession.next_round!==null" data-testid="online-mr-session-next"
+          @click="loadOnlineSession(onlineSession.online_session_id,onlineSession.next_round)">下一页</el-button>
+      </template>
+      <NativeMeshLatestObservation v-if="sessionEvidence" operation="MR_MESH_LINK" :exact="sessionEvidence" historical/>
     </section>
     <section v-for="member in cycle?.members||[]" :key="member.target?.device_id" class="status" data-testid="mesh-cycle-member">
       <strong>{{member.target?.address}} · {{member.target?.role==='BACKUP'?'备用':'主用'}} · {{states[member.state]}}</strong>
@@ -232,4 +282,5 @@ onBeforeUnmount(()=>{disposed=true;clear();removeStatus?.()})
 </template>
 <style scoped>
 .mr-workspace{padding:16px;display:flex;flex-direction:column;gap:12px}.toolbar,.status{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.toolbar .el-select,.toolbar .el-input{width:210px}.status{padding:10px;border:1px solid var(--el-border-color-light)}header p{color:var(--nc-text-secondary)}
+.session-readback{display:flex;flex-direction:column;align-items:flex-start;gap:8px}.session-readback p{margin:0}
 </style>

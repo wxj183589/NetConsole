@@ -13,8 +13,13 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from netconsole.backend.v2_persistent_collection_admission import catalog_collection_job_id
 from netconsole.backend.v2_product_runtime_ssh_drain import run_native_finite_ssh_collection
 from netconsole.backend.v2_product_mr_mesh_approval import MeshOwnerLockBusy
+from netconsole.backend.v2_product_runtime_mesh import OnlineMrRoundPreparationFailed, _is_sqlite_contention
 from netconsole.backend.v2_product_ssh_credentials import ProductSshCredentialStore
 from netconsole.core.v2_integer_identity import require_id
+from netconsole.repositories.v2_online_mr_sessions import (
+    confirm_online_mr_round, create_online_mr_session, finish_online_mr_session, read_online_mr_session,
+)
+from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task
 
 _OPERATIONS={"mr-mesh-link":"MR_MESH_LINK","ac-mesh-link":"AC_MESH_LINK","mr-channel-busy":"MR_CHANNEL_BUSY"}
 _MAX_ROUNDS=100000
@@ -74,6 +79,8 @@ class ProductMeshCycle:
         self._parked=None
         self._parked_proof_failed=False
         self._failure_reason=None
+        self._online_session=None
+        self._pending_online_finish=None
 
     @property
     def active(self):
@@ -84,10 +91,13 @@ class ProductMeshCycle:
             target = asdict(self._target) if self._target else None
             if target is not None and target["radio"] is None:
                 del target["radio"]
-            return {"cycle_id":self._cycle_id,"state":self._state,"active":self._active,
+            snapshot={"cycle_id":self._cycle_id,"state":self._state,"active":self._active,
                     "target":target,"period_seconds":self._period,
                     "rounds_started":self._started,"rounds_completed":self._completed,
                     "failure_reason":self._failure_reason,"last":self._last.copy() if self._last else None}
+            if self._online_session is not None:
+                snapshot["online_session_id"]=str(self._online_session.online_session_id)
+            return snapshot
 
     def _credential(self,store,target):
         device,address=int(target.device_id),int(target.address_id)
@@ -105,7 +115,7 @@ class ProductMeshCycle:
             raise PermissionError("native cycle saved credential unavailable")
         return status["scope_key"]
 
-    def start(self,cycle_id,target,period,*,reserved=None,gate=None):
+    def start(self,cycle_id,target,period,*,reserved=None,gate=None,persist_online_mr=False):
         if (type(cycle_id) is not str or not re.fullmatch("[a-f0-9]{32}",cycle_id)
                 or type(target) is not MeshCycleTarget or type(period) is not int or not 5<=period<=3600):
             raise ValueError("invalid native cycle start")
@@ -119,6 +129,19 @@ class ProductMeshCycle:
             if self._active or self._parked is not None or cycle_id in self._seen or len(self._seen)>=1000 or self._lifetime_rounds>=_MAX_ROUNDS or not self.site.active():
                 raise PermissionError("Mesh-Link cycle unavailable")
             if reserved is None:self.coordinator.reserve_cycle(token,int(target.device_id))
+            try:
+                online_session=None
+                if persist_online_mr:
+                    with self.runtime.hold_site() as (site, _, __):
+                        online_session=create_online_mr_session(
+                            site,launch_id=self.runtime.launch_id,device_id=int(target.device_id),
+                            address_id=int(target.address_id),role=target.role,address=target.address,period_seconds=period,
+                        )
+            except BaseException:
+                if reserved is None:self.coordinator.release_cycle(token)
+                raise
+            self._online_session=online_session
+            self._pending_online_finish=None
             self._seen.add(cycle_id)
             self._cycle_id,self._target,self._period,self._token=cycle_id,target,period,token
             self._active=True;self._state="starting";self._stop.clear()
@@ -127,9 +150,48 @@ class ProductMeshCycle:
             Thread(target=self._run,args=(target,period,store,key,token,gate),name="v2-mesh-observation-cycle",daemon=False).start()
         except BaseException:
             with self._lock:
-                self._active=False;self._state="failed";self._failure_reason="WORKER_START_FAILED"
-                self.coordinator.release_cycle(token)
+                try:self._finalize("failed","WORKER_START_FAILED")
+                finally:self.coordinator.release_cycle(token)
             raise
+
+    def _confirm_online_round(self,owner,evidence):
+        session=self._online_session
+        if session is None:return
+        task_id,session_id=int(evidence["task_id"]),int(evidence["session_id"])
+        outcome=evidence["outcome"]
+        receipt=evidence["raw_receipt_sha256"]
+        with self.runtime.hold_site() as (site, _, __):
+            if outcome=="FAILED":
+                # A positive host-exit recovery can leave verified Raw on an
+                # unsuccessful Task. Keep it in replay without claiming Facts.
+                task=read_collection_task(site,task_id)
+                if task is not None and task.raw_receipt_sha256 is not None:
+                    item=owner.read_collection_evidence(task_id).item
+                    if (item.task_id,item.session_id,item.outcome,item.raw_receipt_sha256)!=(
+                            task_id,session_id,outcome,task.raw_receipt_sha256):
+                        raise PermissionError("Online MR recovered Raw evidence differs")
+                    receipt=item.raw_receipt_sha256
+            confirm_online_mr_round(
+                site,session,launch_id=self.runtime.launch_id,task_id=task_id,session_id=session_id,
+                outcome=outcome,fact_count=evidence["fact_count"],raw_receipt_sha256=receipt,
+            )
+
+    def _finish_online_session(self,state):
+        if self._online_session is not None:
+            with self.runtime.hold_site() as (site, _, __):
+                self._online_session=finish_online_mr_session(
+                    site,self._online_session,launch_id=self.runtime.launch_id,state=state.upper(),
+                )
+
+    def _finalize(self,state,reason):
+        try:
+            self._finish_online_session(state)
+        except _ERRORS:
+            self._pending_online_finish=(state,reason)
+            state="drain_unconfirmed";reason="DRAIN_UNCONFIRMED"
+        else:
+            self._pending_online_finish=None
+        self._state=state;self._active=False;self._failure_reason=reason
 
     def _running(self):
         return not self._stop.is_set() and self.site.active()
@@ -207,7 +269,8 @@ class ProductMeshCycle:
                     stage="TASK_PREPARATION_FAILED"
                     with self._lock:
                         if not self._running():break
-                        scope,owner=self.coordinator.prepare_cycle(token,device,address,dispatch,radio=target.radio)
+                        options={} if self._online_session is None else {"online_session":self._online_session}
+                        scope,owner=self.coordinator.prepare_cycle(token,device,address,dispatch,radio=target.radio,**options)
                         self._current=(dispatch,owner,target)
                         self._started+=1
                         self._lifetime_rounds+=1
@@ -230,6 +293,7 @@ class ProductMeshCycle:
                         evidence["outcome"].lower(),evidence["task_id"],evidence["session_id"],evidence["fact_count"],evidence["raw_receipt_sha256"]):
                         raise RuntimeError("Mesh-Link cycle returned evidence differs")
                     with self._lock:
+                        self._confirm_online_round(owner,evidence)
                         self._last=evidence;self._completed+=1
                     if evidence["outcome"]!="OBSERVED":
                         final="partial" if self._running() else "stopped"
@@ -238,7 +302,17 @@ class ProductMeshCycle:
                 except Exception as exc:
                     # A worker exception must never present a falsely drained
                     # cycle. Keep its exact owner until terminal evidence.
-                    if owner is None:
+                    if isinstance(exc,OnlineMrRoundPreparationFailed):
+                        with self._lock:
+                            self._started+=1
+                            self._lifetime_rounds+=1
+                            if exc.confirmed:
+                                self._completed+=1
+                                self._last={"task_id":str(exc.admission.task_id),"session_id":str(exc.admission.session_id),
+                                            "outcome":"FAILED","fact_count":None,"raw_receipt_sha256":None,"observed_at_ns":None}
+                        final="failed" if exc.confirmed else "drain_unconfirmed"
+                        failure=stage if exc.confirmed else "DRAIN_UNCONFIRMED"
+                    elif owner is None:
                         final="failed" if self._running() else "stopped"
                         failure=stage if final=="failed" else None
                     elif proof_started:
@@ -247,14 +321,19 @@ class ProductMeshCycle:
                         # by immediately asking for a second proof.
                         with self._lock:
                             self._parked=(owner,target,token)
-                            self._parked_proof_failed=not isinstance(exc,(_TerminalProofPending,MeshOwnerLockBusy))
+                            self._parked_proof_failed=not (
+                                isinstance(exc,(_TerminalProofPending,MeshOwnerLockBusy))
+                                or (self._online_session is not None and _is_sqlite_contention(exc))
+                            )
                         final="drain_unconfirmed"
                         failure="DRAIN_UNCONFIRMED"
                     else:
                         try:
                             self._cancel((dispatch,owner,target))
                             evidence=self._prove_terminal_after_dispatch(owner,target)
-                            with self._lock:self._last=evidence;self._completed+=1
+                            with self._lock:
+                                self._confirm_online_round(owner,evidence)
+                                self._last=evidence;self._completed+=1
                             final="stopped" if not self._running() else "partial"
                             failure=stage if final=="partial" else None
                         except Exception:
@@ -272,14 +351,17 @@ class ProductMeshCycle:
                 final="round_limit";failure="ROUND_LIMIT"
         finally:
             with self._lock:
-                self._state=final;self._active=False;self._failure_reason=failure
+                self._finalize(final,failure)
                 if self._parked is None:self.coordinator.release_cycle(token)
 
     def observe_recovery(self):
         with self._lock:
             parked=self._parked
             if parked is not None and (self._active or self._parked_proof_failed):return False
-        if parked is None:return True
+            if parked is None:
+                if self._pending_online_finish is not None:
+                    self._finalize(*self._pending_online_finish)
+                return self._state!="drain_unconfirmed"
         owner,target,token=parked
         try:
             if owner.unattended_state=="DRAIN_UNCONFIRMED" and not owner.recover_drain():return False
@@ -287,7 +369,13 @@ class ProductMeshCycle:
         except _ERRORS:return False
         with self._lock:
             if self._parked is parked:
-                self._last=evidence;self._completed+=1;self._parked=None
+                try:
+                    self._confirm_online_round(owner,evidence)
+                    self._finish_online_session("partial")
+                except _ERRORS:return False
+                self._pending_online_finish=None
+                self._last=evidence;self._completed+=1
+                self._parked=None
                 self._state="partial";self._failure_reason="DRAIN_RECOVERED"
                 self.coordinator.release_cycle(token)
         return True
@@ -315,11 +403,12 @@ class ProductMeshCycleGroup:
     def shutdown_drained(self):
         with self._lock:return all(member.shutdown_drained for member in self._members)
 
-    def start(self,cycle_id,target,period):
+    def start(self,cycle_id,target,period,*,persist_online_mr=False):
         targets=target if type(target) is tuple else (target,)
         if (type(cycle_id) is not str or not re.fullmatch("[a-f0-9]{32}",cycle_id) or type(period) is not int or not 5<=period<=3600
                 or not 1<=len(targets)<=2 or any(type(t) is not MeshCycleTarget for t in targets) or len({t.device_id for t in targets})!=len(targets)
-                or (self.coordinator.operation=="MR_CHANNEL_BUSY" and len(targets)!=1)):
+                or (self.coordinator.operation=="MR_CHANNEL_BUSY" and len(targets)!=1)
+                or (persist_online_mr and (self.coordinator.operation!="MR_MESH_LINK" or len(targets)!=1))):
             raise ValueError("select one or two distinct Mesh-Link devices")
         with self._lock:
             if not self.shutdown_drained:raise PermissionError("previous Mesh-Link group not drained")
@@ -337,7 +426,7 @@ class ProductMeshCycleGroup:
             self._members=members;self._cycle_id=cycle_id
             try:
                 for member,t,key,token in zip(members,targets,keys,tokens,strict=True):
-                    member.start(cycle_id,t,period,reserved=(store,key,token),gate=gate)
+                    member.start(cycle_id,t,period,reserved=(store,key,token),gate=gate,persist_online_mr=persist_online_mr)
                     started.append(member)
             except BaseException:
                 for member in started:member.stop(cycle_id)
@@ -411,6 +500,49 @@ def install_runtime_mesh_cycles(app:FastAPI,site,launch_id,*,scheduler,mr,ac,cha
         if result["active"] or result["state"]=="drain_unconfirmed":response.status_code=202
         return {"site_id":site_id,"launch_id":launch_id,**result}
 
+    if mr is not None:
+        @app.get("/api/v2/integer/catalog/mesh-cycle/mr-mesh-link/sessions/{online_session_id}")
+        def session_read(request:Request,response:Response,online_session_id:str,site_id:str,
+                         requested_launch_id:str,after_round:str|None=None,limit:str|None=None):
+            keys=["site_id","requested_launch_id"]
+            if after_round is not None:keys.append("after_round")
+            if limit is not None:keys.append("limit")
+            check(request,response,"mr-mesh-link",site_id,requested_launch_id,keys)
+            try:
+                if re.fullmatch(r"[1-9][0-9]{0,18}",online_session_id) is None:
+                    raise ValueError("invalid exact Online MR session identity")
+                exact_id=require_id(int(online_session_id))
+                if after_round is not None and re.fullmatch(r"0|[1-9][0-9]{0,5}",after_round) is None:
+                    raise ValueError("invalid Online MR round cursor")
+                if limit is not None and re.fullmatch(r"[1-9][0-9]?",limit) is None:
+                    raise ValueError("invalid Online MR round page size")
+                cursor=0 if after_round is None else int(after_round)
+                page_size=32 if limit is None else int(limit)
+                if cursor>_MAX_ROUNDS or page_size>32:
+                    raise ValueError("Online MR page out of bounds")
+            except ValueError:
+                raise HTTPException(400,"invalid exact Online MR session query",headers=_NO_STORE) from None
+            try:
+                with mr._admission.hold_site() as (owned, _, __):
+                    page=read_online_mr_session(owned,exact_id,after_round=cursor,limit=page_size)
+            except _ERRORS:
+                raise HTTPException(409,"Online MR session evidence unavailable",headers=_NO_STORE) from None
+            if not site.active():raise HTTPException(503,"Mesh-Link cycle site ended",headers=_NO_STORE)
+            if page is None:raise HTTPException(404,"Online MR session not found",headers=_NO_STORE)
+            session,rounds,next_round=page
+            items=[]
+            for row in rounds:
+                item=asdict(row)
+                for field in ("task_id","session_id","completed_at_ns"):
+                    if item[field] is not None:item[field]=str(item[field])
+                items.append(item)
+            return {"site_id":site_id,"launch_id":launch_id,"online_session_id":online_session_id,
+                    "target":{"device_id":str(session.device_id),"address_id":str(session.address_id),
+                              "role":session.role,"address":session.address},"period_seconds":session.period_seconds,
+                    "state":session.read_state(launch_id),"created_at_ns":str(session.created_at_ns),
+                    "closed_at_ns":None if session.closed_at_ns is None else str(session.closed_at_ns),
+                    "items":items,"next_round":next_round}
+
 
 def runtime_mesh_cycle_private_command(message,*,coordinators,site_id,launch_id,running,output):
     if type(message) is not dict or message.get("command")!="start-mesh-cycle":return False
@@ -434,7 +566,10 @@ def runtime_mesh_cycle_private_command(message,*,coordinators,site_id,launch_id,
             if type(target) is not list or not 1<=len(target)<=2:raise ValueError("invalid Mesh-Link cycle group")
             target=tuple(parse_mesh_cycle_target(t) for t in target)
         else:target=parse_mesh_cycle_target(target)
-        owner.cycle.start(cycle,target,message["period_seconds"])
+        if operation=="MR_MESH_LINK" and (type(target) is MeshCycleTarget or len(target)==1):
+            owner.cycle.start(cycle,target,message["period_seconds"],persist_online_mr=True)
+        else:
+            owner.cycle.start(cycle,target,message["period_seconds"])
         result["status"]="accepted"
     except _ERRORS:pass
     finally:message.clear()
