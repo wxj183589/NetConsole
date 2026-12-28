@@ -1,5 +1,6 @@
 """Read-only optical route installed only inside the authenticated integer Catalog."""
 
+from hashlib import sha256
 import re
 import sqlite3
 
@@ -98,6 +99,34 @@ def install_persistent_fit_ap_optical_route(
                 raise HTTPException(503,"native optical History evidence unavailable",headers=_NO_STORE) from None
             return {"site_id":encode_id(site.site_id),"launch_id":launch_id,"fit_ap_id":encode_id(ap),"address_id":encode_id(address),
                 "from_ns":str(start),"before_ns":str(end),"evidence":"LOCAL_RAW_RECEIPT_REPARSED_AND_TASK_INDEX",**page}
+
+        @app.get("/api/v2/integer/catalog/fit-ap-optical/local-history/{task_id}/raw")
+        def local_optical_history_raw(
+            request: Request, response: Response, site_id: str, requested_launch_id: str,
+            fit_ap_id: str, address_id: str, task_id: str, session_id: str, ac_id: str, receipt_sha256: str,
+        ):
+            batch_scope(request, response, site_id, requested_launch_id)
+            keys = sorted(key for key, _ in request.query_params.multi_items())
+            if keys != ["ac_id", "address_id", "fit_ap_id", "receipt_sha256", "requested_launch_id", "session_id", "site_id"] or (
+                re.fullmatch(r"[a-f0-9]{64}", receipt_sha256) is None
+            ):
+                raise HTTPException(400, "invalid local optical Raw scope", headers=_NO_STORE)
+            ap, address, task, session, ac = map(_id, (fit_ap_id, address_id, task_id, session_id, ac_id))
+            try:
+                payload = runtime_owner.read_local_optical_history_raw(
+                    fit_ap_id=ap, address_id=address, task_id=task, session_id=session, ac_id=ac,
+                    receipt_sha256=receipt_sha256,
+                )
+            except LookupError:
+                raise HTTPException(404, "native optical Raw evidence not found", headers=_NO_STORE) from None
+            except (PermissionError, ValueError, OSError, RuntimeError, sqlite3.DatabaseError):
+                raise HTTPException(503, "native optical Raw evidence unavailable", headers=_NO_STORE) from None
+            batch_scope(request, response, site_id, requested_launch_id)
+            return Response(payload, media_type="application/octet-stream", headers={
+                **_NO_STORE,
+                "X-NetConsole-Raw-Receipt-SHA256": receipt_sha256,
+                "X-NetConsole-Raw-Payload-SHA256": sha256(payload).hexdigest(),
+            })
 
     if runtime_owner is not None:
         @app.post("/api/v2/integer/catalog/fit-ap-optical/recover")

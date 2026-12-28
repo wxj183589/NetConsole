@@ -66,7 +66,7 @@ export interface LocalOpticalHistoryPage {
   site_id:IntegerWireId;launch_id:string;fit_ap_id:IntegerWireId;address_id:IntegerWireId
   from_ns:string;before_ns:string;evidence:'LOCAL_RAW_RECEIPT_REPARSED_AND_TASK_INDEX'
   scanned_count:number;next_cursor:LocalOpticalHistoryCursor|null
-  items:{task_id:IntegerWireId;ac_id?:IntegerWireId;source_id:IntegerWireId;generation_id:IntegerWireId;captured_at_ns:string;completed_at_ns:string
+  items:{task_id:IntegerWireId;session_id?:IntegerWireId;ac_id?:IntegerWireId;source_id:IntegerWireId;generation_id:IntegerWireId;captured_at_ns:string;completed_at_ns:string
     role:'PRIMARY'|'BACKUP';address:string;raw_receipt_sha256:string;observations:{
       interface: string
       rx_dbm: number | null
@@ -91,6 +91,26 @@ export function localOpticalHistoryPath(scope:FitApOpticalScope,range:LocalOptic
   if(range.cursor){query.set('cursor_ns',range.cursor.observed_at_ns);query.set('cursor_task',String(range.cursor.task_id))}
   return '/api/v2/integer/catalog/fit-ap-optical/local-history?'+query
 }
+export interface LocalOpticalHistoryRawReference {
+  task_id: IntegerWireId
+  session_id: IntegerWireId
+  ac_id: IntegerWireId
+  raw_receipt_sha256: string
+}
+
+export function localOpticalHistoryRawPath(scope: FitApOpticalScope, item: LocalOpticalHistoryRawReference): string {
+  if (![scope.siteId, scope.fitApId, scope.addressId, item.task_id, item.session_id, item.ac_id].every(validOpticalHistoryId)
+    || !/^[a-f0-9]{32}$/.test(scope.launchId) || !/^[a-f0-9]{64}$/.test(item.raw_receipt_sha256)) {
+    throw new Error('本机光衰 Raw 证据身份无效')
+  }
+  const query = new URLSearchParams({
+    site_id: String(scope.siteId), requested_launch_id: scope.launchId, fit_ap_id: String(scope.fitApId),
+    address_id: String(scope.addressId), session_id: String(item.session_id), ac_id: String(item.ac_id),
+    receipt_sha256: item.raw_receipt_sha256,
+  })
+  return '/api/v2/integer/catalog/fit-ap-optical/local-history/' + item.task_id + '/raw?' + query
+}
+
 export function assertLocalOpticalHistoryPage(scope:FitApOpticalScope,range:LocalOpticalHistoryRange,page:LocalOpticalHistoryPage):void {
   localOpticalHistoryPath(scope,range)
   const fail=()=>{throw new Error('本机光衰历史范围或原始证据不一致')}
@@ -106,6 +126,7 @@ export function assertLocalOpticalHistoryPage(scope:FitApOpticalScope,range:Loca
   for(const row of page.items){
     if(![row.task_id,row.source_id,row.generation_id,row.captured_at_ns,row.completed_at_ns].every(validOpticalHistoryId)
       ||(row.ac_id!==undefined&&!validOpticalHistoryId(row.ac_id))
+      ||(row.session_id!==undefined&&!validOpticalHistoryId(row.session_id))
       ||!['PRIMARY','BACKUP'].includes(row.role)||typeof row.address!=='string'||!row.address||row.address.length>45
       ||!/^[0-9a-f]{64}$/.test(row.raw_receipt_sha256)||!Array.isArray(row.observations)||!row.observations.length
       ||row.observations.length>128||new Set(row.observations.map(o=>o.interface)).size!==row.observations.length

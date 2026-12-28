@@ -11,7 +11,7 @@ import { readExactSwitchHistory, readPersistedTaskHistory, type ExactPortHistory
 import { fitApOpticalHistoryLabel } from '../../i18n/fitApOpticalHistory'
 import GroundNativeMrHistory from '../../components/ground-unattended/GroundNativeMrHistory.vue'
 import { getNativeMrArchive, getNativeMrArchiveRawEvidence, getNativeMrChannelBusyResult, nativeMrArchiveDownloadRequest, nativeMrArchiveRawDownloadRequest, type MrArchiveCursor, type MrHistoryTarget, type NativeMrArchiveOperation, type NativeMrArchiveRawTarget, type NativeMrChannelBusyObservation } from '../../api/v2NativeMrHistory'
-import { getLocalOpticalHistory } from '../../api/v2FitApOptical'
+import { getLocalOpticalHistory, getLocalOpticalHistoryRaw } from '../../api/v2FitApOptical'
 import type { LocalOpticalHistoryPage, LocalOpticalHistoryCursor } from '../../api/v2FitApOpticalScope'
 import { v2UnattendedHistoryDownloadRequest } from '../../api/v2UnattendedExport'
 import { downloadBackendResource } from '../../platform/runtime'
@@ -358,14 +358,19 @@ async function loadLocalOptical(next=false){
 }
 async function replayLocalOptical(item:LocalOpticalHistoryPage['items'][number]){
   if(!localOptical.value||!localOpticalPage.value?.items.includes(item)||props.operation!=='FIT_AP_OPTICAL'||
-    !validIntegerId(String(item.task_id))||!item.raw_receipt_sha256||!/^[a-f0-9]{64}$/.test(item.raw_receipt_sha256)||
+    item.ac_id == null || item.session_id == null || !validIntegerId(String(item.task_id))||
+    !item.raw_receipt_sha256||!/^[a-f0-9]{64}$/.test(item.raw_receipt_sha256)||
     !['PRIMARY','BACKUP'].includes(item.role))return
   rawRequest?.abort()
   const request=rawRequest=new AbortController(),current=epoch
   const stillCurrent=()=>current===epoch&&rawRequest===request&&!request.signal.aborted&&localOpticalPage.value?.items.includes(item)
   replaying.value=String(item.task_id);rawPreview.value=undefined;error.value=''
   try{
-    const payload=await getV2CollectionHistoryRawEvidence({siteId:String(props.siteId),launchId:props.launchId},String(item.task_id),item.raw_receipt_sha256,request.signal)
+    const payload = await getLocalOpticalHistoryRaw({
+      siteId: props.siteId, launchId: props.launchId, fitApId: props.deviceId, addressId: props.addressId,
+    }, {
+      task_id: item.task_id, session_id: item.session_id, ac_id: item.ac_id, raw_receipt_sha256: item.raw_receipt_sha256,
+    }, request.signal)
     if(!stillCurrent())return
     const previewText=decodeV2HistoryRawText(payload)
     rawPreview.value={taskId:String(item.task_id),bytes:payload.byteLength,text:previewText.slice(0,8192),truncated:previewText.length>8192}
@@ -748,7 +753,7 @@ async function openSwitchHistory(item: HistoryItem) {
             <td :title="'任务完成：'+formatOpticalHistoryTime(item.completed_at_ns)">{{ formatOpticalHistoryTime(item.captured_at_ns) }}</td>
             <td>{{ row.interface }}</td><td>{{ row.rx_dbm??'未报告' }}</td><td>{{ row.tx_dbm??'未报告' }}</td>
             <td>{{ row.module_status ?? 'unknown' }} / {{ row.optical_status ?? 'unknown' }}</td>
-            <td><button v-if="row===item.observations[0]" type="button" :data-testid="'local-optical-raw-'+item.task_id" :disabled="replaying===String(item.task_id)" @click="replayLocalOptical(item)">{{ replaying===String(item.task_id)?'读取中…':'回放 Raw' }}</button></td>
+            <td><button v-if="row===item.observations[0] && item.ac_id != null && item.session_id != null" type="button" :data-testid="'local-optical-raw-'+item.task_id" :disabled="replaying===String(item.task_id)" @click="replayLocalOptical(item)">{{ replaying===String(item.task_id)?'读取中…':'回放 Raw' }}</button></td>
           </tr>
         </tbody>
       </table>

@@ -1,4 +1,5 @@
 from contextlib import closing, contextmanager
+from hashlib import sha256
 from time import time_ns
 
 from fastapi.testclient import TestClient
@@ -10,6 +11,7 @@ from netconsole.backend import v2_product_runtime_admission as runtime_admission
 from netconsole.backend.v2_product_runtime_optical import ProductRuntimeOpticalCoordinator
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
 from test_v2_runtime_metadata_write import admitted  # noqa:F401
 
 def test_native_fit_ap_assignment_and_explicit_replacement(admitted):
@@ -61,6 +63,7 @@ def test_reassignment_preserves_prior_optical_raw_and_history(admitted, monkeypa
         new_ac = writer.mutate(lambda site: site.save_device("New AC", kind="ac", primary_address="192.0.2.20"))
         ap = writer.mutate(lambda site: site.save_device("AP", kind="fit_ap"))
         address = writer.mutate(lambda site: site.register_management_address(ap, "PRIMARY", "192.0.2.30"))
+        backup = writer.mutate(lambda site: site.register_management_address(ap, "BACKUP", "192.0.2.31"))
         writer.mutate(lambda site: site.enroll_fit_ap(ap, old_ac))
     update_file = lambda path, data: path.write_bytes(data)
     monkeypatch.setattr(local_source, "_write_marker_handle", update_file)
@@ -136,7 +139,10 @@ def test_reassignment_preserves_prior_optical_raw_and_history(admitted, monkeypa
         assert after_raw.status_code == 200 and after_raw.content == before_raw.content
         assert after_raw.headers["X-NetConsole-Raw-Receipt-SHA256"] == before_raw.headers["X-NetConsole-Raw-Receipt-SHA256"]
 
-    restarted = admitted.admission()
+    reopened = admitted.admission()
+    restarted = runtime_admission.ProductRuntimeAdmission(admitted.selection, reopened._receipt, "e" * 32)
+    cold_scope = scope | {"requested_launch_id": restarted.launch_id}
+    cold_optical_query = optical_query | cold_scope
     cold_coordinator = ProductRuntimeOpticalCoordinator(
         restarted, "FIT_AP_OPTICAL", budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
     )
@@ -148,17 +154,44 @@ def test_reassignment_preserves_prior_optical_raw_and_history(admitted, monkeypa
                             params={"site_id": "8", "inventory": "true"}, headers=headers)
         assert detail.status_code == 200 and detail.json()["controller_id"] == new_ac, detail.text
         history = client.get(optical_path + "/local-history", params={
-            **optical_query, "from_ns": str(start), "before_ns": str(time_ns()),
+            **cold_optical_query, "from_ns": str(start), "before_ns": str(time_ns()),
         }, headers=headers)
         assert history.status_code == 200, history.text
         row, = history.json()["items"]
         assert row["task_id"] == task_id and row["ac_id"] == old_ac and row["observations"][0]["rx_dbm"] == -7.55
+        raw = optical_path + f"/local-history/{task_id}/raw"
+        raw_query = cold_optical_query | {
+            "session_id": str(row["session_id"]), "ac_id": str(row["ac_id"]),
+            "receipt_sha256": row["raw_receipt_sha256"],
+        }
+        assert client.get(raw_path, params=cold_scope, headers=headers).status_code == 403
+        assert client.get(raw, params=raw_query).status_code == 401
+        assert client.get(raw, params=raw_query | {"requested_launch_id": "f" * 32}, headers=headers).status_code == 409
+        assert client.get(raw, params=[*raw_query.items(), ("ac_id", str(old_ac))], headers=headers).status_code == 400
+        for wrong_scope in (
+            {"ac_id": str(new_ac)}, {"address_id": str(backup)},
+            {"session_id": str(int(row["session_id"]) + 1)}, {"receipt_sha256": "0" * 64},
+        ):
+            assert client.get(raw, params=raw_query | wrong_scope, headers=headers).status_code == 404
+        raw_replay = client.get(raw, params=raw_query, headers=headers)
+        assert raw_replay.status_code == 200 and raw_replay.content == before_raw.content
+        assert raw_replay.headers["Cache-Control"] == "no-store"
+        assert raw_replay.headers["X-NetConsole-Raw-Receipt-SHA256"] == row["raw_receipt_sha256"]
+        assert raw_replay.headers["X-NetConsole-Raw-Payload-SHA256"] == sha256(before_raw.content).hexdigest()
+        with restarted.hold_site() as (site, _, __):
+            item = read_collection_history_task(site, int(task_id))
+        stored_raw = admitted.site.directory / "raw" / item.raw_locator
+        try:
+            stored_raw.write_bytes(raw_replay.content + b"tampered")
+            assert client.get(raw, params=raw_query, headers=headers).status_code == 503
+        finally:
+            stored_raw.write_bytes(raw_replay.content)
         next_dispatch = "d" * 32
         prepared = cold_coordinator.prepare(ap, address, next_dispatch)
         cold_coordinator.provide(next_dispatch, prepared, 22, "fixture", "fixture")
-        capture = client.post(optical_path + "/collect", params=optical_query,
+        capture = client.post(optical_path + "/collect", params=cold_optical_query,
                               headers={**headers, "x-netconsole-optical-request": next_dispatch})
         assert capture.status_code == 200 and capture.json()["status"] == "observed", capture.text
-        current = client.get(optical_path, params=optical_query, headers=headers)
+        current = client.get(optical_path, params=cold_optical_query, headers=headers)
         assert current.status_code == 200 and current.json()["items"][0]["ac_id"] == new_ac
     assert calls == ["display transceiver diagnosis interface"] * 2
