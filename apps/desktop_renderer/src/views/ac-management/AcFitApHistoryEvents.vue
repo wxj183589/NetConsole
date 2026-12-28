@@ -32,6 +32,10 @@ let requestVersion = 0
 
 const connectionRecordCommand = 'display wlan ap all connection-record'
 const rawPreviewLimit = 8192
+const endpointReasonLabels = new Map([
+  ['AC_ENDPOINT_CHANGED', '采集时的 AC 地址或主备角色变化'],
+  ['AC_ENDPOINT_UNPROVEN', '无法核实当次 AC 采集地址或角色'],
+])
 
 const stateLabel = (state: string) => state === 'online' ? '运行' : state === 'offline' ? '离线' : '未知'
 const eventLabel = (event: AcFitApHistoryEvent) => `${stateLabel(event.previous_state)} → ${stateLabel(event.state)}`
@@ -238,7 +242,7 @@ onBeforeUnmount(() => {
       <section v-if="pages.some(item => item.unresolved.length)" class="event-unresolved">
         <h4>无法确认的记录</h4>
         <p v-for="(item, index) in pages.flatMap(item => item.unresolved)" :key="`${item.task_id}:${item.apid ?? index}:${item.reason}`">
-          任务 {{ item.task_id }} · {{ item.apid ? `APID ${item.apid} · ` : '' }}{{ item.reason }}
+          任务 {{ item.task_id }} · {{ item.apid ? `APID ${item.apid} · ` : '' }}{{ endpointReasonLabels.get(item.reason) ?? item.reason }}
         </p>
       </section>
       <div class="event-actions">

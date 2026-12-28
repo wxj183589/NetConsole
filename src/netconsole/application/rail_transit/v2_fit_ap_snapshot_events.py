@@ -7,12 +7,16 @@ and only a unique AC-scoped integer APID can carry state across observations.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from typing import TYPE_CHECKING
 
 from netconsole.core.ap_identity.normalizers import normalize_mac_key
 from netconsole.core.fit_ap_serial_identity import fit_ap_serial_identity_key
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.parsers.h3c.ac.state_mapper import classify_fit_ap_state
+
+if TYPE_CHECKING:
+    from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import IntegerAcResourceCapture
 
 _APID = re.compile(r"[0-9]{1,18}")
 _SHA256 = re.compile(r"[a-f0-9]{64}")
@@ -69,12 +73,15 @@ def _state(item: dict) -> str:
     return classify_fit_ap_state(inventory_state) if type(inventory_state) is str else "unknown"
 
 
-def project_fit_ap_snapshot_events(snapshots: Iterable[dict]) -> dict:
-    """Return state changes only when two complete same-lineage snapshots agree.
+def project_fit_ap_snapshot_events(
+    snapshots: Iterable[dict], *, captures: Mapping[int, IntegerAcResourceCapture],
+) -> dict:
+    """Return state changes only across snapshots with the same verified capture scope.
 
     Each input row must already be selected from the exact AC FIT-AP Facts and
-    its matching OBSERVED collection-history entry. Both the raw payload digest
-    and receipt digest are copied into each transition for later evidence lookup.
+    its matching OBSERVED collection-history entry. Captures are keyed by task
+    and verified against their original receipts. A missing capture breaks the
+    comparison. Each transition retains both Raw and receipt digests.
     """
     ordered = [_snapshot(row) for row in snapshots]
     ordered.sort(key=lambda row: (row["observed_at_ns"], row["task_id"]))
@@ -82,16 +89,23 @@ def project_fit_ap_snapshot_events(snapshots: Iterable[dict]) -> dict:
     unresolved: list[dict] = []
     prior_by_apid: dict[int, tuple[dict, dict]] = {}
     prior_lineage: tuple[int, int, int, int] | None = None
-    prior_snapshot: dict | None = None
+    prior_capture: IntegerAcResourceCapture | None = None
     for current in ordered:
         lineage = (current["ac_id"], current["address_id"], current["source_id"], current["generation_id"])
+        capture = captures.get(current["task_id"])
         current_by_apid, row_unresolved = _index_snapshot(current)
         unresolved.extend(row_unresolved)
-        if prior_lineage is not None and lineage != prior_lineage:
-            unresolved.append({"task_id": encode_id(current["task_id"]),
-                               "reason": "SOURCE_GENERATION_OR_TARGET_CHANGED"})
-            prior_by_apid = {}
-        elif prior_snapshot is not None:
+        reason = None
+        if prior_lineage is not None:
+            if lineage != prior_lineage:
+                reason = "SOURCE_GENERATION_OR_TARGET_CHANGED"
+            elif prior_capture is None or capture is None:
+                reason = "AC_ENDPOINT_UNPROVEN"
+            elif prior_capture != capture:
+                reason = "AC_ENDPOINT_CHANGED"
+        if reason is not None:
+            unresolved.append({"task_id": encode_id(current["task_id"]), "reason": reason})
+        elif capture is not None:
             for apid, item in current_by_apid.items():
                 previous = prior_by_apid.get(apid)
                 if previous is None:
@@ -121,6 +135,8 @@ def project_fit_ap_snapshot_events(snapshots: Iterable[dict]) -> dict:
                     "address_id": encode_id(current["address_id"]),
                     "source_id": encode_id(current["source_id"]),
                     "generation_id": encode_id(current["generation_id"]),
+                    "role": capture.role,
+                    "address": capture.approved_address,
                     "apid": encode_id(apid),
                     "ap_mac": new_mac or old_mac,
                     "ap_name": item.get("ap_name"),
@@ -138,5 +154,5 @@ def project_fit_ap_snapshot_events(snapshots: Iterable[dict]) -> dict:
                 })
         prior_by_apid = {apid: (current, item) for apid, item in current_by_apid.items()}
         prior_lineage = lineage
-        prior_snapshot = current
+        prior_capture = capture
     return {"events": events, "unresolved": unresolved}
