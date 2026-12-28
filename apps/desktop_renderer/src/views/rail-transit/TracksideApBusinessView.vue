@@ -1030,14 +1030,18 @@ const nativeQueryDraft = ref('')
 const nativeAppliedQuery = ref('')
 const nativeWorkbookBusy=ref(false)
 const nativeWorkbookAvailable=computed(()=>!!nativeScope.value&&getRuntimeConfig().v2LocalSshConfiguration===true)
-const nativeWorkbookFiltered=computed(()=>!!(nativePlanningFilter.value||nativeAppliedQuery.value||nativeApplied.value.apName||nativeApplied.value.station||nativeApplied.value.stationId!==undefined||nativeApplied.value.organizationId!==undefined))
+const nativeWorkbookFiltered = computed(() => nativeOpticalAnomalyOnly.value
+  ? Boolean(nativePage.value?.optical_settings_version)
+  : Boolean(nativePlanningFilter.value || nativeAppliedQuery.value || nativeApplied.value.apName || nativeApplied.value.station
+      || nativeApplied.value.stationId !== undefined || nativeApplied.value.organizationId !== undefined))
 async function exportNativeCurrentWorkbook(mode:'visible'|'selected'|'filtered'){
   const scope=nativeScope.value,key=nativeScopeKey.value
   const page = nativePage.value
   if(!scope||!page||!nativeWorkbookAvailable.value||nativeWorkbookBusy.value||nativeLoading.value)return
   try{
     const query=tracksideApWorkbookQuery(scope,mode==='filtered'?{filters:{...nativeApplied.value},query:nativeAppliedQuery.value, opticalState:nativeOpticalFilter.value||undefined,
-      associationState:nativeAssociationFilter.value||undefined,planningState:nativePlanningFilter.value||undefined}:
+      associationState:nativeAssociationFilter.value||undefined,planningState:nativePlanningFilter.value||undefined,
+      opticalAnomalyOnly:nativeOpticalAnomalyOnly.value}:
       {ids:(mode==='visible'?nativeVisibleRows.value:nativeSelectedApRows.value).map(row=>row.fit_ap_id)}, page.optical_settings_version)
     nativeWorkbookBusy.value=true
     const result=await downloadBackendResource({apiPath:'/api/v2/integer/catalog/trackside-ap/export',query,

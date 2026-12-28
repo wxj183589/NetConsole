@@ -323,15 +323,17 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
             selected_ids:str|None=Query(None,max_length=1280),ap_name:str|None=Query(None,max_length=200),
             station:str|None=Query(None,max_length=200),station_id:str|None=None,organization_id:str|None=None,include_descendants:str|None=None,
             optical_state:str|None=Query(None,max_length=20),association_state:str|None=Query(None,max_length=20),planning_state:str|None=Query(None,max_length=20),
+            optical_anomaly_only:str|None=Query(None,max_length=1),
             query:str|None=Query(None,max_length=200),
             expected_optical_settings_version:str|None=Query(None,max_length=64)):
-            allowed={"site_id","requested_launch_id","mode","selected_ids","ap_name","station","station_id","organization_id","include_descendants","optical_state","association_state","planning_state","query","expected_optical_settings_version"}
+            allowed={"site_id","requested_launch_id","mode","selected_ids","ap_name","station","station_id","organization_id","include_descendants","optical_state","association_state","planning_state","optical_anomaly_only","query","expected_optical_settings_version"}
             require_scope(request,response,site_id,requested_launch_id,allowed)
+            anomaly_only = optical_anomaly_only == "1"
             if expected_optical_settings_version is not None and re.fullmatch(r"[a-f0-9]{64}",expected_optical_settings_version) is None:
                 raise HTTPException(400,"invalid expected optical Settings version",headers=_NO_STORE)
             selected=()
             if mode=="selected":
-                if selected_ids is None or set(request.query_params.keys()) & {"ap_name","station","station_id","organization_id","include_descendants","optical_state","association_state","planning_state","query"}:
+                if selected_ids is None or set(request.query_params.keys()) & {"ap_name","station","station_id","organization_id","include_descendants","optical_state","association_state","planning_state","optical_anomaly_only","query"}:
                     raise HTTPException(400,"exact selected AP scope required",headers=_NO_STORE)
                 try:
                     values=selected_ids.split(",")
@@ -342,12 +344,16 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
                 raise HTTPException(400,"invalid AP export scope",headers=_NO_STORE)
             try:
                 validate_trackside_ap_evidence_filters(optical_state,association_state,planning_state)
+                if optical_anomaly_only not in (None, "0", "1"):
+                    raise ValueError("invalid optical anomaly filter")
             except ValueError:
                 raise HTTPException(400,"invalid AP evidence filter",headers=_NO_STORE) from None
+            if anomaly_only and expected_optical_settings_version is None:
+                raise HTTPException(400,"optical anomaly export requires the page optical Settings version",headers=_NO_STORE)
             query = query.strip() if query and query.strip() else None
             station_key=require_filters(ap_name,station,station_id)
             organization,descendants=require_organization(station,station_id,organization_id,include_descendants)
-            if mode=="filtered" and all(v is None for v in (ap_name,station,station_key,organization,planning_state,query)):
+            if mode=="filtered" and not anomaly_only and all(v is None for v in (ap_name,station,station_key,organization,planning_state,query)):
                 raise HTTPException(400,"explicit AP inventory filter required",headers=_NO_STORE)
             try:
                 # A full multi-page Current report is a point-in-time read.
@@ -369,6 +375,7 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str, *,
                         workbook=build_trackside_ap_workbook(native,launch_id=launch_id,ap_name=ap_name,station=station,
                             station_id=station_key,organization_id=organization,include_descendants=descendants,selected_ids=selected,
                             optical_state=optical_state,association_state=association_state,planning_state=planning_state,query=query,
+                            optical_anomaly_only=anomaly_only,
                             optical_threshold_dbm=optical_threshold_dbm,optical_settings_version=optical_settings_version,
                             _verify_optical=verify_optical,_verify_ports=verify_ports,_verify_lldp=verify_lldp)
                     if not native.active():

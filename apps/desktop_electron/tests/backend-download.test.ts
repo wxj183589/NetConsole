@@ -434,8 +434,13 @@ describe('backend download manager', () => {
 
     const search = { ...trackside, query: { ...query, mode: 'filtered', query: 'GE1/0/1' } }
     const planning = { ...trackside, query: { ...query, mode: 'filtered', planning_state: 'not_recorded' } }
+    const version = 'e'.repeat(64)
+    const anomaly = { ...trackside, query: { ...query, mode: 'filtered', optical_anomaly_only: '1', expected_optical_settings_version: version } }
     expect(validatePersistentArtifactRequest(search, scope).query).toEqual(search.query)
     expect(validatePersistentArtifactRequest(planning, scope).query).toEqual(planning.query)
+    expect(validatePersistentArtifactRequest(anomaly, scope).query).toEqual(anomaly.query)
+    const disabledAnomaly = { ...filtered, query: { ...filtered.query, optical_anomaly_only: '0' } }
+    expect(validatePersistentArtifactRequest(disabledAnomaly, scope).query).toEqual(disabledAnomaly.query)
     for (const filter of [{ ap_name: 'AP' }, { station: '车站' }, { station_id: '21' }, { organization_id: '21', include_descendants: '1' }]) {
       const scopedQuery = { ...query, mode: 'filtered', ...filter }
       expect(validatePersistentArtifactRequest({ ...trackside, query: scopedQuery }, scope).query).toEqual(scopedQuery)
@@ -446,6 +451,12 @@ describe('backend download manager', () => {
       { ...search.query, query: ' ' },
       { ...search.query, query: 'a'.repeat(201) },
       { ...planning.query, planning_state: 'unplanned_online' },
+      { ...trackside.query, optical_anomaly_only: '1', expected_optical_settings_version: version },
+      { ...anomaly.query, selected_ids: '21' },
+      { ...anomaly.query, mode: 'all' },
+      { ...anomaly.query, optical_anomaly_only: '0' },
+      { ...filtered.query, optical_anomaly_only: '2' },
+      { ...query, mode: 'filtered', optical_anomaly_only: '1' },
     ]) {
       expect(() => validatePersistentArtifactRequest({ ...trackside, query: invalid }, scope)).toThrow()
     }
@@ -462,8 +473,11 @@ describe('backend download manager', () => {
     await rm(target)
     const combined = { ...search, query: { ...search.query, planning_state: 'segment_recorded', expected_optical_settings_version: 'e'.repeat(64) } }
     expect(await manager.download(validatePersistentArtifactRequest(combined, scope))).toMatchObject({ status: 'saved' })
+    expect(await readFile(target)).toEqual(bytes)
+    await rm(target)
+    expect(await manager.download(validatePersistentArtifactRequest(anomaly, scope))).toMatchObject({ status: 'saved' })
     expect(tracksideRequests.map(params => Object.fromEntries(params))).toEqual([
-      withVersion('d'.repeat(64)).query, withVersion('e'.repeat(64)).query, combined.query,
+      withVersion('d'.repeat(64)).query, withVersion('e'.repeat(64)).query, combined.query, anomaly.query,
     ])
     expect(await readFile(target)).toEqual(bytes)
     await manager.shutdown()

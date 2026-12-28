@@ -63,6 +63,7 @@ def _append_business(sheet, row):
 def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=None, station_id=None,
                                organization_id=None, include_descendants=False, selected_ids=(),
                                optical_state=None, association_state=None, planning_state=None, query=None,
+                               optical_anomaly_only: bool = False,
                                optical_threshold_dbm=None, optical_settings_version=None,
                                _verify_optical=None, _verify_ports=None, _verify_lldp=None) -> TracksideApWorkbook:
     """Read all bounded pages only with a closed full native Catalog lease.
@@ -85,10 +86,12 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
     ):
         raise PermissionError("trackside AP workbook requires a closed exact site Catalog")
     validate_trackside_ap_evidence_filters(optical_state, association_state, planning_state)
+    if type(optical_anomaly_only) is not bool or (optical_anomaly_only and optical_threshold_dbm is None):
+        raise ValueError("trackside AP anomaly export requires available optical Settings")
     if query is not None and (type(query) is not str or len(query) > 200):
         raise ValueError("invalid trackside AP search query")
     query = query.strip() if query and query.strip() else None
-    bounded_scope = any(value is not None for value in (ap_name,station,station_id,organization_id,planning_state,query))
+    bounded_scope = optical_anomaly_only or any(value is not None for value in (ap_name,station,station_id,organization_id,planning_state,query))
     evidence_filtered = optical_state is not None or association_state is not None or planning_state is not None
     if selected_ids and (bounded_scope or evidence_filtered):
         raise ValueError("explicit AP selection cannot be mixed with filters")
@@ -131,7 +134,8 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
                 if scanned > _MAX_ROWS:
                     raise ValueError("trackside AP full export exceeds bounded row limit")
                 actual.add(ap_id)
-                if (not matches_trackside_ap_evidence(row,optical_state,association_state,planning_state)
+                if (not matches_trackside_ap_evidence(row,optical_state,association_state,planning_state,
+                        optical_anomaly_only=optical_anomaly_only)
                     or not matches_trackside_ap_query(row,query)):
                     continue
                 total += 1
@@ -159,6 +163,7 @@ def build_trackside_ap_workbook(site, *, launch_id: str, ap_name=None, station=N
             ("已核查范围内 AP 数", scanned),
             ("区间资料状态筛选", planning_state or "全部"),
             ("AP光衰观测状态筛选", optical_state or "全部"), ("LLDP关联状态筛选", association_state or "全部"),
+            ("AP光衰业务筛选", "仅业务异常" if optical_anomaly_only else "全部"),
             ("已验证零邻居交换机管理地址观测数", zero_count),
             ("导出范围", scope_description),
             ("AP名称筛选",ap_name),("全局检索",query),("站点名称筛选",station),("站点/组织整数编号",str(station_id or organization_id) if station_id or organization_id else None),

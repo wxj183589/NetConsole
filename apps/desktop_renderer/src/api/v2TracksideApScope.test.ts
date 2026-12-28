@@ -170,6 +170,10 @@ it('binds reports to a validated optical Settings version when the page provides
     mode: 'filtered', ap_name: 'AP', expected_optical_settings_version: version,
   })
   expect(tracksideApWorkbookQuery(scope, { ids: [7] }, null)).not.toHaveProperty('expected_optical_settings_version')
+  expect(tracksideApWorkbookQuery(scope, { filters: {}, opticalAnomalyOnly: true }, version)).toMatchObject({
+    mode: 'filtered', optical_anomaly_only: '1', expected_optical_settings_version: version,
+  })
+  expect(() => tracksideApWorkbookQuery(scope, { filters: {}, opticalAnomalyOnly: true }, null)).toThrow()
 })
 
 it('carries global trackside search into paging and workbook scopes',()=>{

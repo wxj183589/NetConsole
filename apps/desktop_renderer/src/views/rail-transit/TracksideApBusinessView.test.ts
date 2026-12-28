@@ -942,7 +942,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     }
   })
 
-  it('filters only the Trackside AP page by business optical abnormality and leaves filtered XLSX scope unchanged', async () => {
+  it('uses the same pinned business optical anomaly filter for the page and cross-page workbook', async () => {
     const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
     const row: NativeRow = {
       fit_ap_id: '9007199254740995', ac_id: null, planning_state: 'not_recorded',
@@ -963,9 +963,6 @@ describe('TracksideApBusinessView mounted behavior', () => {
     const wrapper = await mountView()
     const downloadError = vi.spyOn(ElMessage, 'error').mockImplementation(() => '' as never)
     try {
-      await wrapper.get('input[placeholder="AP 名称（全局）"]').setValue('AP')
-      await buttons(wrapper, '查询')[0].trigger('click')
-      await flushPromises()
       await wrapper.findAll('.toolbar input[type="checkbox"]')[0].setValue(true)
       await flushPromises()
       expect(nativeApi.getTracksideApBusinessPage.mock.lastCall?.[1]).toMatchObject({ opticalAnomalyOnly: true, after: undefined })
@@ -974,10 +971,9 @@ describe('TracksideApBusinessView mounted behavior', () => {
       await buttons(wrapper, '导出当前范围与观测筛选 Excel（跨页）')[0].trigger('click')
       await flushPromises()
       expect(platformMocks.downloadBackendResource.mock.lastCall?.[0].query).toMatchObject({
-        site_id: scope.siteId, requested_launch_id: scope.launchId, mode: 'filtered', ap_name: 'AP',
+        site_id: scope.siteId, requested_launch_id: scope.launchId, mode: 'filtered', optical_anomaly_only: '1',
         expected_optical_settings_version: page.optical_settings_version,
       })
-      expect(platformMocks.downloadBackendResource.mock.lastCall?.[0].query).not.toHaveProperty('optical_anomaly_only')
       expect(downloadError).toHaveBeenCalledWith(expect.stringContaining('请刷新轨旁 AP 页面后重试'))
 
       nativeApi.getTracksideApBusinessPage.mockResolvedValue({ ...page, optical_threshold_dbm: -7.4, optical_settings_version: 'e'.repeat(64) })
@@ -988,6 +984,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
       expect(platformMocks.downloadBackendResource.mock.lastCall?.[0].query).toMatchObject({
         mode: 'selected', selected_ids: row.fit_ap_id, expected_optical_settings_version: 'e'.repeat(64),
       })
+      expect(platformMocks.downloadBackendResource.mock.lastCall?.[0].query).not.toHaveProperty('optical_anomaly_only')
     } finally {
       downloadError.mockRestore()
       wrapper.unmount()
