@@ -404,7 +404,8 @@ def readback_device_import(site, destination, results):
         for expected in results:
             identity = expected["device_id"]
             device = db.execute("SELECT name,kind,org_id,retired FROM devices WHERE device_id=?", (identity,)).fetchone()
-            if device is None or device[0] != expected["name"] or device[1] != expected["kind"] or device[3]:
+            if (device is None or device[0] != expected["name"] or device[1] != expected["kind"]
+                    or device[2] != expected["org_id"] or device[3]):
                 raise BatchScopeChanged("device import readback mismatch")
             addresses = _current_addresses(db, identity)
             expected_addresses = {
