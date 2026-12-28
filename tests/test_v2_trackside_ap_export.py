@@ -68,6 +68,35 @@ def test_workbook_keeps_missing_optical_settings_unknown(inventory):  # noqa: F8
         workbook.close()
 
 
+def test_workbook_exports_the_same_ap_business_optical_classification(inventory):  # noqa: F811
+    from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
+    from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_business
+
+    site, scope, ap, *_ = inventory
+    write_device_metadata(site, ap, vendor=None, model="WA6521", serial=None, expected_updated_at_ns=None)
+    threshold = -7.4
+    page = read_trackside_ap_business(
+        scope, optical_threshold_dbm=threshold, optical_settings_version="d" * 64,
+    )
+    row = page["items"][0]
+    assert (row["ap_business_optical_status"], row["ap_business_optical_reason"]) == (
+        "abnormal", "rx_below_threshold",
+    )
+
+    result = export.build_trackside_ap_workbook(
+        scope, launch_id=_LAUNCH, optical_threshold_dbm=threshold,
+        optical_settings_version="d" * 64,
+    )
+    workbook = load_workbook(BytesIO(result.data), data_only=True)
+    try:
+        evidence = list(workbook["观测证据"].values)
+        assert evidence[1][-2:] == (
+            row["ap_business_optical_status"], row["ap_business_optical_reason"],
+        )
+    finally:
+        workbook.close()
+
+
 def test_workbook_marks_formal_station_conflict_without_discarding_independent_optical(inventory):  # noqa: F811
     site, scope, ap, *_ = inventory
     parent=site.register_organization("TEST another line", "line")
@@ -349,8 +378,9 @@ def test_workbook_uses_confirmed_vendor_shared_snapshot_and_independent_static_t
         assert rows[1][2]=="Confirmed vendor" and rows[1][12]==live["updated_at"]
         assert rows[2][2]=="未知"
         evidence=list(workbook["观测证据"].values)
-        assert evidence[1][-2:]==("USER_CONFIRMED",str(proof.updated_at_ns))
-        assert evidence[2][-2:]==(None,None)
+        assert evidence[1][9:11]==("USER_CONFIRMED",str(proof.updated_at_ns))
+        assert evidence[1][11:]==("unknown","confirmed_model_unavailable")
+        assert evidence[2][-2:]==("unknown","confirmed_model_unavailable")
     finally:
         workbook.close()
     assert all(p.read_bytes()==raw for p,raw in before.items())
