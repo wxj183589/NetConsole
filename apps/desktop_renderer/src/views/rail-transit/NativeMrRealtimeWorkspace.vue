@@ -123,10 +123,13 @@ async function loadOnlineSession(id=onlineSessionId.value.trim(),afterRound=0,ex
   const binding=scope(),epoch=generation
   if(!binding||operation.value!=='mr-mesh-link'||!id||sessionLoading.value)return
   const previousPage=onlineSession.value
-  const retryPage=afterRound>0&&previousPage?.next_round===afterRound&&previousPage.online_session_id===id&&
-    previousPage.site_id===binding.siteId&&previousPage.launch_id===binding.launchId?previousPage:undefined
+  const continuingPage=afterRound>0&&previousPage?.next_round===afterRound&&previousPage.online_session_id===id&&
+    previousPage.site_id===binding.siteId&&previousPage.launch_id===binding.launchId
   if(!onlineGroup.value?.members.some(member=>member.online_session_id===id))onlineGroup.value=undefined
-  onlineSessionId.value=id;onlineSession.value=undefined;sessionEvidence.value=undefined;sessionError.value='';failedRoundSaveNotice.value=''
+  onlineSessionId.value=id;sessionError.value=''
+  if(!continuingPage){
+    onlineSession.value=undefined;sessionEvidence.value=undefined;failedRoundSaveNotice.value=''
+  }
   const call=sessionRequest=new AbortController();sessionLoading.value=true
   try{
     const page=await readOnlineMrSession(binding,id,afterRound,call.signal)
@@ -135,11 +138,12 @@ async function loadOnlineSession(id=onlineSessionId.value.trim(),afterRound=0,ex
       page.target.role!==expected.target.role||page.target.address!==expected.target.address||
       page.group?.origin_launch_id!==expected.group?.origin_launch_id||page.group?.cycle_id!==expected.group?.cycle_id||
       page.group?.position!==expected.group?.position))throw Error('MR 会话与所选周期组成员不一致')
-    if(epoch===generation&&sessionRequest===call&&!call.signal.aborted)onlineSession.value=page
+    if(epoch===generation&&sessionRequest===call&&!call.signal.aborted){
+      onlineSession.value=page;sessionEvidence.value=undefined;failedRoundSaveNotice.value=''
+    }
   }catch{
     if(epoch===generation&&sessionRequest===call&&!call.signal.aborted){
-      onlineSession.value=retryPage
-      sessionError.value=retryPage?'此页之后的 MR 轮次读取失败，请重试下一页。':'会话回查失败，请核对会话 ID 和当前局点'
+      sessionError.value=continuingPage?'此页之后的 MR 轮次读取失败，请重试下一页。':'会话回查失败，请核对会话 ID 和当前局点'
     }
   }
   finally{if(sessionRequest===call){sessionRequest=undefined;sessionLoading.value=false}}
@@ -411,7 +415,7 @@ onBeforeUnmount(()=>{disposed=true;clear();removeStatus?.()})
         </div>
         <p v-if="failedRoundSaveNotice" role="status">{{failedRoundSaveNotice}}</p>
         <p v-if="!onlineSession.items.length" role="status">此页没有已登记轮次。</p>
-        <el-button v-if="onlineSession.next_round!==null" data-testid="online-mr-session-next"
+        <el-button v-if="onlineSession.next_round!==null" :disabled="sessionLoading" data-testid="online-mr-session-next"
           @click="loadOnlineSession(onlineSession.online_session_id,onlineSession.next_round,onlineSession)">下一页</el-button>
       </template>
       <NativeMeshLatestObservation v-if="sessionEvidence" operation="MR_MESH_LINK" :exact="sessionEvidence" historical/>
