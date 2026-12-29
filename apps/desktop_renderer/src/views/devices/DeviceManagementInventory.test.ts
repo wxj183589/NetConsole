@@ -594,6 +594,46 @@ describe('mature persistent inventory', () => {
     wrapper.unmount()
   })
 
+  it('shows optical Facts for a closed backup address from its original port capture', async () => {
+    const closedBackup = { ...oldAddressEntry, role: 'BACKUP', address: '192.0.2.82' }
+    const task = { task_id: '32', session_id: '42', operation: 'SWITCH_PORT_INVENTORY', state: 'COMPLETED',
+      device_id: highId, address_id: oldAddressId, role: 'BACKUP', current_address: null,
+      completed_at_ns: '1797916300000000000', outcome: 'OBSERVED', fact_count: 2, raw_receipt_sha256: 'a'.repeat(64) }
+    m.addressHistory.mockReset().mockResolvedValue({ ...oldAddressPage, items: [closedBackup] })
+    m.persistedHistory.mockResolvedValueOnce({ site_id: '8', launch_id: launch, next_cursor: null,
+      unknown_time_count: 0, items: [task] })
+    m.switchFacts.mockResolvedValueOnce({ ...task, site_id: '8', launch_id: launch,
+      vendor: 'H3C', captured_address: closedBackup.address, observed_at_ns: task.completed_at_ns,
+      receipt_sha256: task.raw_receipt_sha256, evidence: 'NATIVE_RAW_REPARSED_COMMITTED_FACTS',
+      items: [{ interface_name: 'GE1/0/1', rx_power: '-10.10 dBm', tx_power: '0' },
+        { interface_name: 'GE1/0/2', rx_power: null, tx_power: 'N/A' }],
+    })
+    const wrapper = open(false, false, false, true)
+    try {
+      await flushPromises()
+      await clickText(wrapper, '详情'); await flushPromises()
+      const currentReads = m.lldp.mock.calls.length
+      await wrapper.get(addressHistoryToggle).trigger('click'); await flushPromises()
+      const history = wrapper.get('.closed-address-history')
+      await history.get('[data-testid="switch-closed-address-' + oldAddressId + '"]').trigger('click')
+      await history.get('[data-testid="switch-port-history-selected"]').trigger('click'); await flushPromises()
+      const scope = { siteId: '8', launchId: launch }
+      expect(m.persistedHistory).toHaveBeenCalledExactlyOnceWith(scope, expect.objectContaining({
+        operation: 'SWITCH_PORT_INVENTORY', target: { deviceId: highId, addressId: oldAddressId, role: 'BACKUP' },
+      }))
+      await history.get('[data-testid="collection-history-switch-port-facts"]').trigger('click'); await flushPromises()
+      expect(m.switchFacts).toHaveBeenCalledExactlyOnceWith(scope, task, expect.any(AbortSignal))
+      expect(m.lldp).toHaveBeenCalledTimes(currentReads)
+      const facts = history.get('[data-testid="collection-history-switch-port-facts-panel"]')
+      expect(facts.text()).toContain(closedBackup.address)
+      expect(facts.get('thead').text()).toContain('收光 (dBm)')
+      expect(facts.get('thead').text()).toContain('发光 (dBm)')
+      const [first, second] = facts.findAll('tbody tr')
+      expect(first!.findAll('td').map(cell => cell.text())).toEqual(['GE1/0/1', '未报告', '未报告', '未报告', '-10.10', '0', '未报告', '未报告'])
+      expect(second!.findAll('td').map(cell => cell.text())).toEqual(['GE1/0/2', '未报告', '未报告', '未报告', '未报告', '未报告', '未报告', '未报告'])
+    } finally { wrapper.unmount() }
+  })
+
   it('rejects mismatched old address history and clears an in-flight read when the detail closes', async () => {
     m.addressHistory.mockReset().mockResolvedValueOnce({ ...oldAddressPage, device_id: '9007199254740994' })
     const wrapper = open(false, false, false, true); await flushPromises()

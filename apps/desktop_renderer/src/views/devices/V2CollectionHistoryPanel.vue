@@ -668,6 +668,11 @@ function persistedSwitchRow(item: HistoryItem): PersistedTaskRow {
   }
 }
 
+function formatSwitchHistoryOpticalPower(value?: string | null): string {
+  const numeric = value?.trim().match(/^([-+]?(?:\d+(?:\.\d*)?|\.\d+))(?:\s*dBm)?$/i)?.[1]
+  return numeric !== undefined && Number.isFinite(Number(numeric)) ? numeric : '未报告'
+}
+
 async function openSwitchHistory(item: HistoryItem) {
   if ((props.operation !== 'SWITCH_LLDP' && props.operation !== 'SWITCH_PORT_INVENTORY') || state.value === 'loading' || !items.value.includes(item)) return
   if (showingPersistedSwitchHistory.value && !persistedSwitchRawBinding(item)) return
@@ -782,8 +787,16 @@ async function openSwitchHistory(item: HistoryItem) {
       <h5>交换机端口 Facts · {{ switchHistory.captured_address }} · {{ switchHistory.vendor }} · {{ switchHistory.observed_at_ns }}</h5>
       <p v-if="showingPersistedSwitchHistory">Task {{ switchHistory.task_id }} · Session {{ switchHistory.session_id }} · 地址 {{ switchHistory.address_id }} · {{ switchHistory.role === 'PRIMARY' ? '主用' : '备用' }}</p>
       <p v-if="!switchHistory.items.length" role="status">原始回显核实为零条交换机端口记录。</p>
-      <table v-else><thead><tr><th>接口</th><th>状态</th><th>速率</th><th>双工</th><th>邻居设备</th><th>邻居接口</th></tr></thead>
-        <tbody><tr v-for="(port,index) in switchHistory.items" :key="index"><td>{{ port.interface_name }}</td><td>{{ port.status ?? '未报告' }}</td><td>{{ port.speed ?? '未报告' }}</td><td>{{ port.duplex ?? '未报告' }}</td><td>{{ port.neighbor_sysname ?? '未报告' }}</td><td>{{ port.neighbor_interface ?? '未报告' }}</td></tr></tbody></table>
+      <table v-else>
+        <thead><tr><th>接口</th><th>状态</th><th>速率</th><th>双工</th><th>收光 (dBm)</th><th>发光 (dBm)</th><th>邻居设备</th><th>邻居接口</th></tr></thead>
+        <tbody>
+          <tr v-for="(port,index) in switchHistory.items" :key="index">
+            <td>{{ port.interface_name }}</td><td>{{ port.status ?? '未报告' }}</td><td>{{ port.speed ?? '未报告' }}</td><td>{{ port.duplex ?? '未报告' }}</td>
+            <td>{{ formatSwitchHistoryOpticalPower(port.rx_power) }}</td><td>{{ formatSwitchHistoryOpticalPower(port.tx_power) }}</td>
+            <td>{{ port.neighbor_sysname ?? '未报告' }}</td><td>{{ port.neighbor_interface ?? '未报告' }}</td>
+          </tr>
+        </tbody>
+      </table>
     </section>
     <section v-if="localOptical&&localOpticalPage" aria-label="本机光衰历史">
       <p>已核查 {{ localOpticalPage.scanned_count }} 个任务索引，返回 {{ localOpticalPage.items.length }} 条经原始回显核实的本机光衰观测。</p>
