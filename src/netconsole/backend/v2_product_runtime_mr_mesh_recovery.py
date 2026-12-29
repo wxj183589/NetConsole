@@ -264,7 +264,7 @@ def _recover_online_mr_terminal_rounds(runtime, site, root, *, source_id, genera
                                 site, online_session_id, item, failed_raw=(raw, receipt), **scope,
                             )
                     else:
-                        command = _verified_command(site, root, item, allow_raw_only=True)
+                        command = _verified_command(site, root, item, allow_raw_only=True, allow_retired=True)
                         confirm_recovered_online_mr_terminal_round(
                             site, online_session_id, item, observed_address=command["observed_address"], **scope,
                         )
