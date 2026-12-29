@@ -1,4 +1,4 @@
-"""Original finite configuration Task recovery at product owner construction."""
+"""Original configuration and diagnostic Task recovery at product owner construction."""
 
 from contextlib import ExitStack, closing, contextmanager
 from hashlib import sha256
@@ -17,13 +17,14 @@ from netconsole.repositories import v2_persistent_collection_tasks as tasks
 from netconsole.storage import v2_persistent_bootstrap as native_bootstrap
 from test_v2_config_read_runtime_origin import _upgrade_diagnostic
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
+from test_v2_product_runtime_config_save_force import product_save  # noqa: F401
 from test_v2_product_runtime_optical import ordinary  # noqa: F401
 
 
-def _config_owner(runtime):
+def _owner(runtime, operation):
     budget = ResourceBudget()
     return reads.ProductRuntimeConfigSnapshotCoordinator(
-        runtime, "CONFIG_SNAPSHOT", budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
+        runtime, operation, budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
     )
 
 
@@ -46,6 +47,7 @@ def _write_closed_launch_fixture(runtime, launch_id):
     return closed
 
 
+@pytest.mark.parametrize("operation", ["CONFIG_SNAPSHOT", "DEVICE_DIAGNOSTIC"])
 @pytest.mark.parametrize(("evidence", "expected"), [
     ("verified", "CANCELLED"),
     ("not-provisioned", "CANCELLED"),
@@ -62,18 +64,24 @@ def _write_closed_launch_fixture(runtime, launch_id):
     ("exclusive-unavailable", "ADMITTED"),
     ("same-launch", "ADMITTED"),
 ])
-def test_product_config_owner_recovers_only_original_proven_unstarted_task(ordinary, monkeypatch, tmp_path, evidence, expected):
+def test_product_config_owner_recovers_only_original_proven_unstarted_task(
+    ordinary, monkeypatch, tmp_path, operation, evidence, expected,
+):
     prior = ordinary.runtime
     monkeypatch.setattr(native_bootstrap, "pin_operator_private_windows_profile", local_source._protected_profile)
     site = ordinary.site
-    device = site.register_device("Config recovery test switch", kind="switch")
+    diagnostic = operation == "DEVICE_DIAGNOSTIC"
+    if diagnostic:
+        _upgrade_diagnostic(site, tmp_path / "diagnostic-schema-backup")
+    kind = "mr" if diagnostic and evidence != "dispatch-claimed" else "switch"
+    device = site.register_device("Configuration read recovery target", kind=kind)
     address = site.register_management_address(device, "PRIMARY", "192.0.2.81")
-    owner = _config_owner(prior)
+    owner = _owner(prior, operation)
     request = "b" * 32
     owner.prepare(device, address, request)
     binding = owner.exact_dispatch_owner(device, address, request)._runtime_binding
     admitted = binding.admission
-    scope = reads.config_read_runtime_scope_digest(prior, admitted.operation, binding.target, "switch")
+    scope = reads.config_read_runtime_scope_digest(prior, admitted.operation, binding.target, kind)
     proof = sha256(f"{admitted.task_id}:{admitted.session_id}:{prior.launch_id}:{scope}".encode("ascii")).hexdigest()
     with closing(site._open("tasks", writable=True)) as db, db:
         assert db.execute("SELECT * FROM config_read_runtime_origins").fetchall() == [
@@ -95,7 +103,8 @@ def test_product_config_owner_recovers_only_original_proven_unstarted_task(ordin
             assert db.execute("PRAGMA foreign_key_check").fetchall() == []
         original_origin = db.execute("SELECT * FROM config_read_runtime_origins").fetchall()
 
-    folder = site.directory / "raw" / "config_snapshot" / f"session-{admitted.session_id}"
+    operation_directory = "device_diagnostic" if diagnostic else "config_snapshot"
+    folder = site.directory / "raw" / operation_directory / f"session-{admitted.session_id}"
     if evidence == "nonempty-raw":
         (folder / "1.raw").write_bytes(b"retain this fixture")
     if evidence == "partial-raw":
@@ -107,10 +116,16 @@ def test_product_config_owner_recovers_only_original_proven_unstarted_task(ordin
     raw_before = {path.name: path.read_bytes() for path in folder.iterdir()} if folder.exists() else None
     if evidence == "existing-facts":
         with closing(site._open("history", writable=True)) as db, db:
-            db.execute("INSERT INTO config_snapshot_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
-                admitted.task_id, admitted.session_id, admitted.site_id, admitted.source_id, admitted.generation_id,
-                admitted.device_id, admitted.address_id, admitted.role, 1, "running", "a" * 64, "b" * 64, 16, 2,
-            ))
+            if diagnostic:
+                db.execute("INSERT INTO device_software_version_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", (
+                    admitted.task_id, admitted.session_id, admitted.site_id, device, address,
+                    admitted.source_id, admitted.generation_id, admitted.role, 1, "a" * 64, "Version 7", "7", None,
+                ))
+            else:
+                db.execute("INSERT INTO config_snapshot_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
+                    admitted.task_id, admitted.session_id, admitted.site_id, admitted.source_id, admitted.generation_id,
+                    device, address, admitted.role, 1, "running", "a" * 64, "b" * 64, 16, 2,
+                ))
     if evidence == "terminal-rollback":
         original_finish = tasks._commit_collection_finish
 
@@ -155,7 +170,7 @@ def test_product_config_owner_recovers_only_original_proven_unstarted_task(ordin
 
         with monkeypatch.context() as patch:
             patch.setattr(runtime, "hold_site", hold_site)
-            cold_owner = _config_owner(runtime)
+            cold_owner = _owner(runtime, operation)
         with runtime.hold_site() as (view, _, __):
             original = tasks.read_collection_task(view, admitted.task_id)
             history = tasks.read_collection_history_task(view, admitted.task_id)
@@ -189,7 +204,8 @@ def test_product_config_owner_recovers_only_original_proven_unstarted_task(ordin
         assert cold_owner.cancel("d" * 32)
         return
     backup = site.register_management_address(device, "BACKUP", "192.0.2.82")
-    with pytest.raises(PermissionError, match="previous configuration snapshot for this device remains unresolved"):
+    label = "device diagnostic" if diagnostic else "configuration snapshot"
+    with pytest.raises(PermissionError, match=f"previous {label} for this device remains unresolved"):
         cold_owner.prepare(device, backup, "d" * 32)
     with closing(site._open("tasks")) as db:
         assert db.execute("SELECT COUNT(*) FROM tasks").fetchone() == (2,)
@@ -198,10 +214,43 @@ def test_product_config_owner_recovers_only_original_proven_unstarted_task(ordin
     cold_owner.prepare(other, other_address, "e" * 32)
     assert cold_owner.cancel("e" * 32)
     if evidence == "dispatch-claimed":
-        _upgrade_diagnostic(site, tmp_path / "diagnostic-schema-backup")
-        budget = ResourceBudget()
-        diagnostic = reads.ProductRuntimeConfigSnapshotCoordinator(
-            runtime, "DEVICE_DIAGNOSTIC", budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
-        )
-        diagnostic.prepare(device, address, "f" * 32)
-        assert diagnostic.cancel("f" * 32)
+        if not diagnostic:
+            _upgrade_diagnostic(site, tmp_path / "diagnostic-schema-backup")
+        other_operation = "CONFIG_SNAPSHOT" if diagnostic else "DEVICE_DIAGNOSTIC"
+        other_owner = _owner(runtime, other_operation)
+        other_owner.prepare(device, address, "f" * 32)
+        assert other_owner.cancel("f" * 32)
+
+
+def test_diagnostic_cold_cancel_preserves_previous_software_version(product_save, monkeypatch):
+    prior = product_save.runtime
+    site = product_save.site
+    monkeypatch.setattr(native_bootstrap, "pin_operator_private_windows_profile", local_source._protected_profile)
+    device, address = product_save.diagnose(kind="switch")
+    current = site.directory / "dynamic.sqlite3"
+    before = current.read_bytes()
+    with closing(site._open("history")) as db:
+        facts = db.execute("SELECT * FROM device_software_version_facts").fetchall()
+    assert len(facts) == 1
+
+    operation = "DEVICE_DIAGNOSTIC"
+    prior_owner = _owner(prior, operation)
+    request = "b" * 32
+    prior_owner.prepare(device, address, request)
+    admitted = prior_owner.exact_dispatch_owner(device, address, request)._drain_admission()
+    config = _owner(prior, "CONFIG_SNAPSHOT")
+    config.prepare(device, address, request)
+    config_admitted = config.exact_dispatch_owner(device, address, request)._drain_admission()
+    _write_closed_launch_fixture(prior, prior.launch_id)
+    monkeypatch.setattr(reads, "_open_direct", lambda *_a, **_kw: pytest.fail("cold startup dispatched SSH"))
+
+    runtime = ProductRuntimeAdmission(prior._selection, prior._receipt, "c" * 32)
+    _owner(runtime, operation)
+    with runtime.hold_site() as (view, _, __):
+        status = tasks.read_collection_task(view, admitted.task_id)
+        assert (status.task_id, status.session_id, status.state) == (admitted.task_id, admitted.session_id, "CANCELLED")
+        assert tasks.read_collection_task(view, config_admitted.task_id).state == "ADMITTED"
+        assert tasks.read_collection_history_task(view, config_admitted.task_id) is None
+    assert current.read_bytes() == before
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT * FROM device_software_version_facts").fetchall() == facts

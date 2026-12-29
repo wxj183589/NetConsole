@@ -36,6 +36,12 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
 from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
 
 
+_CONFIG_READ_TARGETS = {
+    "CONFIG_SNAPSHOT": (frozenset({"switch", "ac"}), "config_snapshot"),
+    "DEVICE_DIAGNOSTIC": (frozenset({"switch", "ac", "mr"}), "device_diagnostic"),
+}
+
+
 @dataclass(frozen=True, slots=True)
 class _Binding:
     target: IntegerConfigSnapshotTarget
@@ -614,11 +620,9 @@ class RuntimeConfigSnapshotOwner:
 class ProductRuntimeConfigSnapshotCoordinator(RuntimeFiniteSshDrainCoordinator, ProductRuntimeFiniteCoordinator):
     def __init__(self, admission, operation, *, budget, sample):
         super().__init__(admission, operation, budget=budget, sample=sample)
-        if operation == "CONFIG_SNAPSHOT":
-            from netconsole.backend.v2_product_runtime_config_snapshot_recovery import (
-                recover_prior_config_snapshot_pre_dispatch_tasks,
-            )
-            recover_prior_config_snapshot_pre_dispatch_tasks(admission)
+        from netconsole.backend.v2_product_runtime_config_snapshot_recovery import recover_prior_config_read_tasks
+
+        recover_prior_config_read_tasks(admission, operation)
 
     def parked_dispatch(self, device_id, address_id, dispatch_id):
         # A queued request rejected after stop has no native session to park.
@@ -679,13 +683,13 @@ class ProductRuntimeConfigSnapshotCoordinator(RuntimeFiniteSshDrainCoordinator, 
         if batch is not None and batch.busy:return "BUSY"
         return super().unattended_state
 
-    operations = frozenset({"CONFIG_SNAPSHOT", "DEVICE_DIAGNOSTIC"})
+    operations = frozenset(_CONFIG_READ_TARGETS)
 
     def _make_owner(self, device_id, address_id):
         runtime = self._admission
         preview = runtime.preview_target(device_id,address_id)
         diagnostic = self.operation == "DEVICE_DIAGNOSTIC"
-        supported_kinds = {"switch", "ac", "mr"} if diagnostic else {"switch", "ac"}
+        supported_kinds, operation_directory = _CONFIG_READ_TARGETS[self.operation]
         if preview.kind not in supported_kinds:
             raise PermissionError("configuration or device diagnostic target kind is unsupported")
         with runtime.hold_site() as (site,_,__):
@@ -711,7 +715,6 @@ class ProductRuntimeConfigSnapshotCoordinator(RuntimeFiniteSshDrainCoordinator, 
                 scope_sha256=config_read_runtime_scope_digest(runtime, self.operation, target, current.kind),
             )
             try:
-                operation_directory = "device_diagnostic" if diagnostic else "config_snapshot"
                 ids=provision_finite_raw(root,site,held,operation_directory=operation_directory,session_id=admission.session_id)
                 binding = _Binding(target,admission,*ids,operation_directory=operation_directory,device_kind=current.kind)
                 return RuntimeConfigSnapshotOwner(runtime,binding,budget=self._budget,sample=self._sample)
