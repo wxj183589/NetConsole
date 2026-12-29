@@ -838,6 +838,7 @@ def test_saved_ground_sources_drain_before_stop_revokes_plan(monkeypatch, tmp_pa
         )
 
     if restart:
+        monkeypatch.setattr(syslog_runtime_history, "_protected_profile", protected)
         monkeypatch.setattr(grants, "_protected_profile", protected)
         monkeypatch.setattr(native, "_write_marker_handle", lambda path, data: path.write_bytes(data))
         original_receipt = owned.static_receipt
@@ -896,6 +897,8 @@ def test_saved_ground_sources_drain_before_stop_revokes_plan(monkeypatch, tmp_pa
             assert owned.read_resident_plan_intent().action == "ACTIVE"
             if restart:
                 running_tasks = get(ground + "tasks")
+                original_syslog = next(row for row in running_tasks["other_runs"] if row["owner"] == "syslog")
+                syslog_task, = original_syslog["tasks"]
                 ping_task, = running_tasks["quick_ping_batch_tasks"]
                 heartbeat_window, = running_tasks["heartbeat_batch_windows"]
                 heartbeat_tasks_blocked.set()
@@ -950,6 +953,26 @@ def test_saved_ground_sources_drain_before_stop_revokes_plan(monkeypatch, tmp_pa
             # Terminal drain can finish after the exact cycle stop response,
             # while the independently durable resident intent remains pending.
             _wait(lambda: app.state.probe_owned_shutdown() == "closed")
+            receipt_path = control / "catalog-enrollment.json"
+            receipt_bytes = receipt_path.read_bytes()
+            approved = json.loads(receipt_bytes)
+            approved["static_snapshot_sha256"] = "0" * 64
+            receipt_path.write_bytes(native._canonical(approved))
+            try:
+                stale = get(ground + "tasks")
+                stale_syslog = next(row for row in stale["other_runs"] if row["owner"] == "syslog")
+                assert stale_syslog["tasks_binding"] == "UNAVAILABLE" and not stale_syslog["tasks"]
+                assert stale["quick_ping_batch_tasks"] == drained["quick_ping_batch_tasks"]
+                assert stale["heartbeat_batch_windows"] == drained["heartbeat_batch_windows"]
+            finally:
+                receipt_path.write_bytes(receipt_bytes)
+            restored = get(ground + "tasks")
+            archived = next(row for row in restored["other_runs"] if row["owner"] == "syslog")
+            archived_task, = archived["tasks"]
+            assert (archived["run_id"], archived["session_id"]) == (original_syslog["run_id"], original_syslog["session_id"])
+            assert (archived_task["task_id"], archived_task["session_id"], archived_task["state"]) == (
+                syslog_task["task_id"], syslog_task["session_id"], "COMPLETED",
+            )
             successor = app.state.capture_catalog_successor()
             assert successor == owned.static_receipt and successor != original_receipt
             stop_intent = owned.read_resident_plan_intent()
@@ -973,6 +996,17 @@ def test_saved_ground_sources_drain_before_stop_revokes_plan(monkeypatch, tmp_pa
         restarted = runtime.ProductRuntimeAdmission(owned._selection, successor, "b" * 32)
         scope = query | {"launch_id": restarted.launch_id}
         with open_product(restarted) as app, TestClient(app) as client:
+            task_id, session_id = int(syslog_task["task_id"]), int(syslog_task["session_id"])
+            with restarted.hold_site() as (site, _, __):
+                archived_task = syslog_runtime_history.read_collection_history_task(site, task_id)
+            assert archived_task.session_id == session_id
+            raw_response = client.get(base + f"tasks/history/{task_id}/raw", params={
+                "site_id": scope["site_id"], "requested_launch_id": scope["launch_id"],
+                "session_id": str(session_id), "receipt_sha256": archived_task.raw_receipt_sha256,
+            }, headers=headers)
+            assert raw_response.status_code == 200, raw_response.text
+            assert raw_response.content == (leaf / "raw" / archived_task.raw_locator).read_bytes()
+            assert payload in raw_response.content
             status = client.get(ground + "status", params=scope, headers=headers).json()
             assert status["cycle"]["rounds_started"] == 0 and "ground_syslog_run" not in status
             overlapping = client.post(ground + "start", params=scope, headers=headers, json=request)
