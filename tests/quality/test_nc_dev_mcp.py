@@ -1,6 +1,5 @@
 import asyncio
 import importlib.util
-import json
 import os
 import subprocess
 import sys
@@ -19,10 +18,7 @@ def test_source_metadata_fixed_scope(monkeypatch, tmp_path):
     assert "path" not in result
 
 
-def test_dev_server_not_selected_by_product_package_configuration():
-    package = json.loads((SOURCE / "apps/desktop_electron/package.json").read_text(encoding="utf-8"))
-    assert set(package["build"]["files"]) == {"dist/main/**/*", "dist/preload/**/*", "package.json"}
-    assert "nc_dev_mcp" not in json.dumps(package["build"])
+def test_dev_server_is_outside_the_product_python_package():
     config = (SOURCE / "pyproject.toml").read_text(encoding="utf-8")
     assert 'where = ["src"]' in config
     assert "mcp==" not in config

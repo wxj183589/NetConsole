@@ -237,10 +237,13 @@ test('requires the short packager to carry the same lock and critical dependency
 test('uses one prepared directory for both prepackaged targets', () => {
   const portable = createPrepackagedBuildArgs('portable', 'D:\\v2-app', 'D:\\v2\\win-unpacked')
   const nsis = createPrepackagedBuildArgs('nsis', 'D:\\v2-app', 'D:\\v2\\win-unpacked')
-  assert.equal(portable[portable.indexOf('--prepackaged') + 1], 'D:\\v2\\win-unpacked')
-  assert.equal(nsis[nsis.indexOf('--prepackaged') + 1], 'D:\\v2\\win-unpacked')
-  assert.match(portable.at(-1), /portable/u)
-  assert.match(nsis.at(-1), /setup/u)
+  for (const [args, target, artifact] of [[portable, 'portable', 'portable'], [nsis, 'nsis', 'setup']]) {
+    assert.deepEqual(args.slice(0, -1), [
+      '--projectDir', 'D:\\v2-app', '--prepackaged', 'D:\\v2\\win-unpacked', '--win', target, '--x64',
+    ])
+    assert.equal(args.at(-1), '--config.win.artifactName=NetConsoleV2-${version}-${arch}-'
+      + artifact + '.${ext}')
+  }
 })
 
 test('accepts pnpm forwarding an argument separator after the configured target', () => {

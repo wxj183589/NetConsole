@@ -40,6 +40,8 @@ test('emits official isolated V2 portable and NSIS target contracts', async () =
   assert.match(packageJson.scripts['package:v2-product:portable'], /package-v2-product\.mjs --target portable/u)
   assert.match(packageJson.scripts['package:v2-product:nsis'], /package-v2-product\.mjs --target nsis/u)
 
+  assert.equal(packageJson.build, undefined)
+
   for (const target of ['portable', 'nsis']) {
     const root = await mkdtemp(join(tmpdir(), `netconsole-v2-product-${target}-`))
     try {
@@ -48,10 +50,14 @@ test('emits official isolated V2 portable and NSIS target contracts', async () =
       assert.equal(generated.version, V2_PRODUCT_VERSION)
       assert.deepEqual(generated.build.win.target, [{ target, arch: ['x64'] }])
       assert.equal(generated.build.appId, 'com.loveok.netconsole.v2')
+      assert.equal(generated.build.win.executableName, 'NetConsoleV2')
+      assert.deepEqual(generated.build.files, ['dist/main/**/*', 'dist/preload/**/*', 'package.json'])
       assert.equal(generated.build.forceCodeSigning, false)
       assert.match(generated.build.icon, /resources\/branding\/netconsole\.ico$/u)
       if (target === 'nsis') {
         assert.equal(generated.build.nsis.perMachine, false)
+        assert.equal(generated.build.nsis.deleteAppDataOnUninstall, false)
+        assert.equal(generated.build.nsis.script, undefined)
         assert.equal(generated.build.nsis.include, undefined)
         assert.equal(generated.build.nsis.installerIcon, generated.build.icon)
         assert.equal(generated.build.nsis.uninstallerIcon, generated.build.icon)

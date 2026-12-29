@@ -1077,6 +1077,6 @@
 - [Vue 路由](../../apps/desktop_renderer/src/router/routes.ts)
 - [导航及兼容元数据](../../apps/desktop_renderer/src/navigation/registry.ts)
 - [受管 Backend 进程](../../apps/desktop_electron/src/main/backend-manager.ts)
-- [安装事务与日志](../../apps/desktop_electron/build/installer-data-root.nsh)
+- V1 安装事务与日志保存在冻结的 `nc-v1:apps/desktop_electron/build/installer-data-root.nsh`。
 - [测试分层和隔离](../testing/BASELINE.md)
 - [发布功能矩阵](../release/PACKAGED_FEATURE_MATRIX.md)
