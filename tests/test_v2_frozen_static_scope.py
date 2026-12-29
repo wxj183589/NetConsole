@@ -1,8 +1,10 @@
 from contextlib import closing
+import json
 
 import pytest
 
 from netconsole.repositories import v2_integer_foundation as foundation
+from netconsole.repositories.v2_persistent_rail_placement import add_rail_placement
 from netconsole.application.rail_transit.v2_frozen_static_scope import (
     FrozenStaticScopeDriftError,
     capture_frozen_static_scope,
@@ -98,6 +100,26 @@ def test_scope_id_ignores_unrelated_static_revision_but_revalidation_catches_sco
     assert raised.value.expected_scope_snapshot_id == first.scope_snapshot_id
     assert raised.value.actual_scope_snapshot_id != first.scope_snapshot_id
     assert switch_id in {int(target.device_id) for target in first.targets}
+
+
+def test_frozen_scope_keeps_its_projection_after_fit_ap_segment_period_registration(site):
+    line = site.register_organization("Line", "line")
+    start = site.register_organization("A", "station", line)
+    end = site.register_organization("B", "station", line)
+    segment = site.register_rail_segment(start, end, "UP")
+    ac = _add_device(site, "AC-1", "ac", "192.0.2.16")
+    ap = _add_device(site, "AP-1", "fit_ap", "192.0.2.17")
+    _associate(site, ap, ac)
+    before = capture_frozen_static_scope(site)
+    narrow_snapshot = site.export_static_snapshot()
+
+    assert add_rail_placement(site, ap, segment, allow_period_schema=True)
+
+    assert revalidate_frozen_static_scope(site, before) == before
+    assert site.export_static_snapshot() == narrow_snapshot
+    archive = json.loads(site.export_static_snapshot(include_rail=True))
+    assert archive["schema"] == 16
+    assert archive["records"]["fit_ap_segment_assignment_periods"][0]["fit_ap_id"] == ap
 
 
 @pytest.mark.parametrize("change", ("address", "association"))

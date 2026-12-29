@@ -310,19 +310,7 @@ def _verify_rows(db,records):
 
 
 def _static_snapshot(site):
-    with closing(site._open("static")) as db:
-        names={row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
-    return site.export_static_snapshot(
-        include_rail={"rail_segments","fit_ap_segments"} <= names,
-        include_site_profile={"site_profile","vehicles"} <= names,
-        include_collection_config="syslog_settings" in names,
-        include_device_metadata="device_metadata" in names,
-        include_organization_retirement="organization_retirements" in names,
-        include_unattended_plan="unattended_plan_options" in names,
-        include_unattended_mesh_plan="unattended_plan_mesh_targets" in names,
-        include_device_engineering="device_engineering_attributes" in names,
-        include_vehicle_assignments="vehicle_device_address_assignments" in names,
-    )
+    return site._export_complete_static_snapshot()
 
 
 def apply_static_upgrade(site,raw:bytes,*,expected_base:str,site_label_guard=None):

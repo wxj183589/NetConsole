@@ -184,3 +184,27 @@ test('schema-15 Static confirmation preserves bounded switch, AC and FIT-AP peri
     assert.throws(() => validateStaticImportPreview(bad, summary.site_id), /Invalid/)
   }
 })
+
+test('schema-16 Static import confirms closed FIT-AP segment periods and optional complete extensions', async () => {
+  const preview = { ...summary, snapshot_schema: 16, fit_ap_segments: 0, fit_ap_segment_assignment_periods: 19 }
+  assert.deepEqual(validateStaticImportPreview(preview, summary.site_id), preview)
+  const withPlan = { ...preview, unattended_plan_options: 1, unattended_plan_targets: 0,
+    unattended_plan_switch_targets: 4, unattended_plan_ac_targets: 2, fit_ap_assignment_periods: 1 }
+  assert.deepEqual(validateStaticImportPreview(withPlan, summary.site_id), withPlan)
+  const { fit_ap_segment_assignment_periods, ...missing } = preview
+  for (const bad of [missing, { ...preview, fit_ap_segment_assignment_periods: 0 },
+    { ...preview, fit_ap_segment_assignment_periods: 1.5 }, { ...preview, fit_ap_segment_assignment_periods: 49000 },
+    { ...preview, snapshot_schema: 15 }, { ...preview, unattended_plan_targets: 0 },
+    { ...preview, unattended_plan_options: 1 }, { ...preview, unattended_plan_switch_targets: 0 },
+    { ...preview, unattended_plan_ac_targets: 0 }, { ...withPlan, unattended_plan_switch_targets: 5 }]) {
+    assert.throws(() => validateStaticImportPreview(bad, summary.site_id), /Invalid/)
+  }
+  const previewId = 'b'.repeat(32)
+  assert.equal(await runSelectedStaticImport({
+    owned: { siteChoices: ['1'], previewSelectedStatic: async () => ({ previewId, preview }),
+      importSelectedStatic: async token => { assert.equal(token, previewId); return 'imported' } },
+    isCurrent: () => true,
+    choose: async () => ({ canceled: false, filePaths: ['D:\\Downloads\\Static.json'] }),
+    confirm: async confirmed => { assert.deepEqual(confirmed, preview); return true },
+  }), 'imported')
+})
