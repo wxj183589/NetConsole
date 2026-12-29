@@ -665,7 +665,7 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
                   <el-button v-if="detail.controller_id !== null" link type="primary" :disabled="detailLoading || detailTrail.length >= 20"
                     @click="openRelatedDevice(String(detail.controller_id), 'controller')">{{ detail.controller_name || '查看已关联 AC' }}</el-button>
                   <span v-else>未关联</span>
-                  <FitApControllerRegistration v-if="!detail.device.retired&&(detail.controller_id===null?fitApControllerCreateAllowed:fitApControllerReplaceAllowed)" :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" :names="names" :disabled="busy||detailLoading" @saved="()=>detail&&showDetail(detail.device)"/>
+                  <FitApControllerRegistration v-if="!detail.device.retired&&(detail.controller_id===null?fitApControllerCreateAllowed:fitApControllerReplaceAllowed)" :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" :names="names" :disabled="busy||detailLoading" @saved="()=>detail&&showDetail(detail.device)" @refresh="()=>detail&&showDetail(detail.device)"/>
                 </dd></template>
               </dl></section>
               <section class="device-detail-section"><h3>管理地址</h3><dl>

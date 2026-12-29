@@ -460,7 +460,7 @@ async function saveRaw(item: ArchiveHistoryItem) {
               </template></dl>
               <el-button v-if="detail.addresses.has_more" :disabled="detailLoading" link @click="showDetail(detail.device, 'addresses')">读取更多地址</el-button>
             </section>
-            <section v-if="detail.device.kind==='fit_ap'"><h3>所属 AC 工程关联</h3><p>{{detail.controller_name??'未关联'}}</p><FitApControllerRegistration v-if="!detail.device.retired&&(detail.controller_id===null?fitApControllerCreateEnabled:fitApControllerReplaceEnabled)" :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" :names="names" :disabled="detailLoading" @saved="()=>detail&&showDetail(detail.device)"/></section>
+            <section v-if="detail.device.kind==='fit_ap'"><h3>所属 AC 工程关联</h3><p>{{detail.controller_name??'未关联'}}</p><FitApControllerRegistration v-if="!detail.device.retired&&(detail.controller_id===null?fitApControllerCreateEnabled:fitApControllerReplaceEnabled)" :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" :names="names" :disabled="detailLoading" @saved="()=>detail&&showDetail(detail.device)" @refresh="()=>detail&&showDetail(detail.device)"/></section>
             <section><h3>已登记端口及接口</h3><p v-if="!detail.ports.items.length">暂无已登记端口</p>
               <ul><li v-for="port in detail.ports.items" :key="identity(port.port_id)">{{ port.name }}</li></ul>
               <el-button v-if="detail.ports.has_more" :disabled="detailLoading" link @click="showDetail(detail.device, 'ports')">读取更多端口</el-button>

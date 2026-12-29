@@ -219,7 +219,7 @@ def test_ac_connection_history_requires_original_endpoint_and_same_snapshot_iden
 
         other_endpoint = site.register_management_address(other_ac, "PRIMARY", addresses["PRIMARY"])
         replace_fit_ap_controller(site, approval.request.fit_ap_id, "same name AP", None, other_ac,
-                                  "same name AC", None, addresses["PRIMARY"], None, expected_ac_id=ac)
+                                  "same name AC", None, addresses["PRIMARY"], None, expected_ac_id=ac, expected_assignment_period=0)
         new_controller = read(primary | {"ac_id": str(other_ac), "address_id": str(other_endpoint)})
         assert new_controller["observations"] == []
         old_controller = read(primary | {"limit": "1"})["observations"][0]
@@ -547,7 +547,7 @@ def test_ac_fit_ap_history_events_route_uses_complete_raw_bound_snapshots(  # no
         else:
             assert bound == before.json()
         replace_fit_ap_controller(site, other_ap, "same name AP", None, ac_id, "same name AC", None,
-                                  ac_primary, ac_backup, expected_ac_id=other_ac)
+                                  ac_primary, ac_backup, expected_ac_id=other_ac, expected_assignment_period=0)
         for fit_ap_id in (ap, other_ap):
             response = client.get(detail_path, params=detail_params | {"fit_ap_id": str(fit_ap_id)}, headers=headers)
             assert response.status_code == 200

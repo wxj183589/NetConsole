@@ -1682,7 +1682,7 @@ def test_enrolled_primary_product_new_sites_allocate_persisted_ids_and_cold_read
         fit_address=source.register_management_address(fit,"PRIMARY","192.0.2.24")
         replacement=source.save_device("New AC",kind="ac",org_id=station,primary_address="192.0.2.25")
         source.enroll_fit_ap(fit,ac)
-        replace_fit_ap_controller(source,fit,"AP",station,replacement,"New AC",station,"192.0.2.25",None,expected_ac_id=ac)
+        replace_fit_ap_controller(source,fit,"AP",station,replacement,"New AC",station,"192.0.2.25",None,expected_ac_id=ac, expected_assignment_period=0)
         source.retire_unused_organization(blank,expected_name="Unused",expected_kind="other",expected_parent_id=line)
         with closing(source._open("static",writable=True)) as db,db:
             db.execute("INSERT INTO device_metadata VALUES(?,?,?,?,?,?)",(device,"Vendor","Model","Serial","USER_CONFIRMED",101))

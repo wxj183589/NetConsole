@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from hashlib import sha256
 import json
@@ -15,7 +16,7 @@ from netconsole.backend import v2_product_runtime_admission as runtime_admission
 from netconsole.backend.v2_product_runtime_optical import ProductRuntimeOpticalCoordinator
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
-from netconsole.core.v2_integer_identity import SourceDeviceKey
+from netconsole.core.v2_integer_identity import JSON_MAX_SAFE_ID, SourceDeviceKey
 from netconsole.repositories.v2_integer_foundation import initialize_integer_site, initialize_integer_site_from_snapshot
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
@@ -45,8 +46,11 @@ def test_native_fit_ap_assignment_and_explicit_replacement(admitted):
         assert c.post(path,params=scope,headers=headers,json=values|{"ac_id":str(admitted.device),"ac_name":"before","ac_primary_address":"192.0.2.1","ac_backup_address":None}).status_code==409
         result=c.post(path,params=scope,headers=headers,json=values);assert result.status_code==200,result.text
         assert result.json()["ac_id"]==ac
-        replacement={**values,"ac_id":str(second),"ac_name":"AC B","ac_primary_address":"192.0.2.20","ac_backup_address":None,"expected_ac_id":str(ac)}
-        assert c.post(path,params=scope,headers=headers,json={k:v for k,v in replacement.items() if k!="expected_ac_id"}).status_code==409
+        replacement={**values,"ac_id":str(second),"ac_name":"AC B","ac_primary_address":"192.0.2.20","ac_backup_address":None,"expected_ac_id":str(ac),"expected_assignment_period":"0"}
+        assert c.post(path,params=scope,headers=headers,json={k:v for k,v in replacement.items() if not k.startswith("expected_")}).status_code==409
+        assert c.put(path,params=scope,headers=headers,json={k:v for k,v in replacement.items() if k!="expected_assignment_period"}).status_code==422
+        for malformed, status in ((0,422),(None,422),("00",400),("-1",400),("9223372036854775808",400)):
+            assert c.put(path,params=scope,headers=headers,json=replacement|{"expected_assignment_period":malformed}).status_code==status
         assert c.put(path,params=scope,json=replacement).status_code==401
         assert c.put(path,params=scope|{"site_id":"9"},headers=headers,json=replacement).status_code==409
         assert c.put(path,params=scope|{"requested_launch_id":"b"*32},headers=headers,json=replacement).status_code==409
@@ -66,6 +70,77 @@ def test_native_fit_ap_assignment_and_explicit_replacement(admitted):
         with closing(s._open("static")) as db:
             assert db.execute("SELECT * FROM fit_ap_ac").fetchall()==[(ap,second)]
     assert all(f.read_bytes()==raw for f,raw in other.items())
+
+
+
+def test_reattaching_the_original_ac_refuses_an_old_confirmation(admitted):
+    owner = admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as writer:
+        ac_a = writer.mutate(lambda site: site.save_device("AC A", kind="ac", primary_address="192.0.2.10"))
+        ac_b = writer.mutate(lambda site: site.save_device("AC B", kind="ac", primary_address="192.0.2.20"))
+        ac_c = writer.mutate(lambda site: site.save_device("AC C", kind="ac", primary_address="192.0.2.30"))
+        ap = writer.mutate(lambda site: site.save_device("AP", kind="fit_ap"))
+        writer.mutate(lambda site: site.enroll_fit_ap(ap, ac_a))
+    detail_path = f"/api/v2/integer/catalog/devices/{ap}"
+    path = f"{detail_path}/fit-ap-controller"
+    scope = {"site_id": "8", "requested_launch_id": owner.launch_id}
+    headers = {"x-netconsole-session": "a" * 32}
+
+    def selection(ac, name, address, displayed_assignment):
+        previous, period = displayed_assignment
+        return {
+            "ap_name": "AP", "ap_org_id": None, "ac_id": str(ac), "ac_name": name, "ac_org_id": None,
+            "ac_primary_address": address, "ac_backup_address": None,
+            "expected_ac_id": str(previous), "expected_assignment_period": period,
+        }
+
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id, runtime_admission=owner,
+        live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        def assignment():
+            result = client.get(detail_path, params={"site_id": "8", "inventory": "true"}, headers=headers)
+            assert result.status_code == 200, result.text
+            return result.json()["controller_id"], result.json()["controller_assignment_period"]
+
+        def replace(payload):
+            return client.put(path, params=scope, headers=headers, json=payload)
+
+        original = assignment()
+        assert original == (ac_a, "0")
+        stale = selection(ac_c, "AC C", "192.0.2.30", original)
+        changed = replace(selection(ac_b, "AC B", "192.0.2.20", original))
+        assert changed.status_code == 200, changed.text
+        next_assignment = assignment()
+        assert next_assignment == (ac_b, "1")
+        changed = replace(selection(ac_a, "AC A", "192.0.2.10", next_assignment))
+        assert changed.status_code == 200, changed.text
+        rejected = replace(stale)
+        assert rejected.status_code == 409, rejected.text
+        latest = assignment()
+        assert latest == (ac_a, "2")
+        no_change = replace(selection(ac_a, "AC A", "192.0.2.10", latest))
+        assert no_change.status_code == 400, no_change.text
+        assert assignment() == latest
+
+        replacement = selection(ac_c, "AC C", "192.0.2.30", latest)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            competing = list(pool.map(replace, (replacement, replacement)))
+        assert sorted(result.status_code for result in competing) == [200, 409], [result.text for result in competing]
+        assert assignment() == (ac_c, "3")
+
+        large_period = JSON_MAX_SAFE_ID + 2
+        with owner.metadata_writer().open(runtime=owner) as writer:
+            def seed_large_period(site):
+                with closing(site._open("static", writable=True)) as db, db:
+                    db.execute("UPDATE fit_ap_assignment_periods SET assignment_period=? WHERE fit_ap_id=?", (large_period, ap))
+
+            writer.mutate(seed_large_period)
+        latest = assignment()
+        assert latest == (ac_c, str(large_period))
+        changed = replace(selection(ac_a, "AC A", "192.0.2.10", latest))
+        assert changed.status_code == 200, changed.text
+        assert assignment() == (ac_a, str(large_period + 1))
 
 
 @pytest.mark.parametrize(
@@ -136,7 +211,8 @@ def test_reassignment_preserves_prior_optical_raw_and_history(admitted, monkeypa
     relation_path = f"/api/v2/integer/catalog/devices/{ap}/fit-ap-controller"
     replacement = {
         "ap_name": "AP", "ap_org_id": None, "ac_id": str(new_ac), "ac_name": "New AC", "ac_org_id": None,
-        "ac_primary_address": "192.0.2.20", "ac_backup_address": None, "expected_ac_id": str(old_ac),
+        "ac_primary_address": "192.0.2.20", "ac_backup_address": None,
+        "expected_ac_id": str(old_ac), "expected_assignment_period": "0",
     }
     with catalog.open_v2_persistent_catalog(
         owner.enrollment, session_token=token, launch_id=owner.launch_id, runtime_admission=owner,
@@ -178,7 +254,7 @@ def test_reassignment_preserves_prior_optical_raw_and_history(admitted, monkeypa
         if return_to_original:
             restored = client.put(relation_path, params=scope, headers=headers, json=replacement | {
                 "ac_id": str(old_ac), "ac_name": "Old AC", "ac_primary_address": "192.0.2.10",
-                "expected_ac_id": str(new_ac),
+                "expected_ac_id": str(new_ac), "expected_assignment_period": "1",
             })
             assert restored.status_code == 200 and restored.json()["ac_id"] == old_ac, restored.text
 
@@ -197,6 +273,7 @@ def test_reassignment_preserves_prior_optical_raw_and_history(admitted, monkeypa
         detail = client.get(relation_path.removesuffix("/fit-ap-controller"),
                             params={"site_id": "8", "inventory": "true"}, headers=headers)
         assert detail.status_code == 200 and detail.json()["controller_id"] == expected_controller, detail.text
+        assert detail.json()["controller_assignment_period"] == ("2" if return_to_original else "1")
         history = client.get(optical_path + "/local-history", params={
             **cold_optical_query, "from_ns": str(start), "before_ns": str(time_ns()),
         }, headers=headers)
@@ -296,8 +373,8 @@ def test_trackside_hides_prior_fit_ap_optical_after_assignment_cycle(isolated):
     observed, = read_trackside_ap_business(original)["items"]
     assert observed["ap_optical_state"] == "observed" and observed["ap_rx_power"] == -7.55
 
-    replace_fit_ap_controller(site, ap, "AP", None, ac_b, "AC B", None, "192.0.2.20", None, expected_ac_id=ac_a)
-    replace_fit_ap_controller(site, ap, "AP", None, ac_a, "AC A", None, "192.0.2.10", None, expected_ac_id=ac_b)
+    replace_fit_ap_controller(site, ap, "AP", None, ac_b, "AC B", None, "192.0.2.20", None, expected_ac_id=ac_a, expected_assignment_period=0)
+    replace_fit_ap_controller(site, ap, "AP", None, ac_a, "AC A", None, "192.0.2.10", None, expected_ac_id=ac_b, expected_assignment_period=1)
     reopened = _ReadOnlySite(site.directory, site.site_id, Event())
     row, = read_trackside_ap_business(reopened)["items"]
     assert row["ap_optical_state"] == "not_observed" and row["ap_rx_power"] is None
