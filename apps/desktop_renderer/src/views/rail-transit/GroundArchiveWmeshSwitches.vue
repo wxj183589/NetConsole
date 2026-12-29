@@ -66,7 +66,6 @@ const importedMrMesh = ref(false)
 const importedMrMeshCursor = ref<{observed_at_ns:string;task_id:string}|null>(null)
 type LocalMrCursor={observed_at_ns:string;task_id:string}
 const localMrMeshCursor=ref<LocalMrCursor|null>(null),localMrMeshPage=ref(0)
-let localMrMeshStarts:Array<LocalMrCursor|undefined>=[undefined]
 const nativeMrMeshHistoryError = ref('')
 const nativeMrMeshHistoryLoading = ref(false)
 const nativeMrMeshCollecting = ref(false)
@@ -137,7 +136,7 @@ function clearMrMeshHistory() {
   clearMrMeshPageEvidence()
   nativeMrMeshHistoryLoading.value=false; nativeMrMeshHistory.value=null; nativeMrMeshHistoryError.value=''
   importedMrMesh.value=false; importedMrMeshCursor.value=null
-  localMrMeshCursor.value=null;localMrMeshPage.value=0;localMrMeshStarts=[undefined]
+  localMrMeshCursor.value=null;localMrMeshPage.value=0
 }
 function openMeshMode(mode:'local'|'peer'){
   if(!meshTarget.value)return
@@ -326,22 +325,32 @@ async function readNativeMrMeshHistory(direction:'first'|'next'|'previous'='firs
   if(direction!=='first'&&(importedMrMesh.value||nativeMrMeshHistory.value===null))return
   if(direction==='next'&&!localMrMeshCursor.value||direction==='previous'&&localMrMeshPage.value===0)return
   const pageNumber=direction==='first'?0:direction==='next'?localMrMeshPage.value+1:localMrMeshPage.value-1
-  const start=direction==='next'?localMrMeshCursor.value!:direction==='previous'?localMrMeshStarts[pageNumber]:undefined
+  const start=direction==='next'?localMrMeshCursor.value!:undefined
   meshMode.value=null
-  if(direction==='first')clearMrMeshHistory()
-  else {
-    cancelMrMeshRaw()
-    if(mrTaskAnalysisRequest)clearMrTaskAnalysis()
-  }
   nativeMrMeshHistoryLoading.value=true;nativeMrMeshHistoryError.value=''
   const signal = (mrMeshHistoryRequest = new AbortController()).signal
   try {
-    const page = await getNativeMrArchive(target,{after:start,signal})
+    let page = await getNativeMrArchive(target,{after:start,signal})
+    // The backend cursor is forward-only. Reusing the cursor recorded before
+    // the current page would request the current page again, not the previous
+    // one. Re-read only the bounded pages needed for the target page and keep
+    // the current result untouched until the whole request succeeds.
+    if(direction==='previous') {
+      let cursor: LocalMrCursor | null = null
+      for(let index=0;index<pageNumber;index++) {
+        if(!page.next_cursor) throw new Error('MR Mesh-Link History 上一页游标不可用。')
+        cursor=page.next_cursor
+        page=await getNativeMrArchive(target,{after:cursor,signal})
+      }
+    }
     if(signal.aborted||!currentBinding(key)||meshSelection.value!==selection||mrMeshHistoryRequest?.signal!==signal)return
-    if(direction!=='first')clearMrMeshPageEvidence()
+    clearMrMeshPageEvidence()
+    if(direction==='first') {
+      importedMrMesh.value=false
+      importedMrMeshCursor.value=null
+    }
     nativeMrMeshHistory.value=page.items;localMrMeshPage.value=pageNumber
     localMrMeshCursor.value=page.next_cursor
-    localMrMeshStarts[pageNumber]=start;localMrMeshStarts.splice(pageNumber+1)
   } catch (cause) {
     if(!signal.aborted&&currentBinding(key)&&meshSelection.value===selection&&mrMeshHistoryRequest?.signal===signal)
       nativeMrMeshHistoryError.value= cause instanceof Error ? cause.message : 'MR Mesh-Link History 不可读。'
