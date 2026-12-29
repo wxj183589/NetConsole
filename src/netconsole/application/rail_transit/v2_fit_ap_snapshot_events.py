@@ -7,6 +7,7 @@ and only a unique AC-scoped integer APID can carry state across observations.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING
 
@@ -95,12 +96,15 @@ def project_fit_ap_snapshot_events(
     events: list[dict] = []
     unresolved: list[dict] = []
     prior_by_apid: dict[int, tuple[dict, dict]] = {}
+    prior_mac_counts: Counter[str | None] = Counter()
     prior_lineage: tuple[int, int, int, int] | None = None
     prior_capture: IntegerAcResourceCapture | None = None
     for current in ordered:
         lineage = (current["ac_id"], current["address_id"], current["source_id"], current["generation_id"])
         capture = captures.get(current["task_id"])
         current_by_apid, row_unresolved = _index_snapshot(current)
+        # Count across all rows so a duplicate APID cannot hide a shared MAC.
+        current_mac_counts = Counter(_physical_ap_mac(item.get("ap_mac")) for item in current["resources"])
         unresolved.extend(row_unresolved)
         reason = None
         if prior_lineage is not None:
@@ -123,6 +127,8 @@ def project_fit_ap_snapshot_events(
                 old_mac = _physical_ap_mac(old_mac_value)
                 new_mac = _physical_ap_mac(new_mac_value)
                 if ((old_mac_value and old_mac is None) or (new_mac_value and new_mac is None)
+                        or (old_mac is not None and prior_mac_counts[old_mac] > 1)
+                        or (new_mac is not None and current_mac_counts[new_mac] > 1)
                         or (old_mac is not None and new_mac is not None and old_mac != new_mac)):
                     unresolved.append({"task_id": encode_id(current["task_id"]),
                                        "apid": encode_id(apid), "reason": "AP_MAC_CONFLICT"})
@@ -169,6 +175,7 @@ def project_fit_ap_snapshot_events(
                     "raw_receipt_sha256": current["raw_receipt_sha256"],
                 })
         prior_by_apid = {apid: (current, item) for apid, item in current_by_apid.items()}
+        prior_mac_counts = current_mac_counts
         prior_lineage = lineage
         prior_capture = capture
     return {"events": events, "unresolved": unresolved}
