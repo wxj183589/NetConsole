@@ -7,11 +7,11 @@ from pathlib import Path
 import pytest
 
 from netconsole.core.paths import PathResolver
+from netconsole.core.legacy_startup_environment import prepare_startup_environment
 from netconsole.core.runtime_environment import (
     ProductionWriteBlockedError,
     data_environment,
     data_root,
-    prepare_startup_environment,
     require_production_write_allowed,
     write_data_environment,
 )

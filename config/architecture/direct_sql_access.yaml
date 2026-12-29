@@ -110,7 +110,7 @@
   {"path":"src/netconsole/core/sqlite_utils.py","classification":"REPOSITORY_REQUIRED","owner":"data","reason":"统一 SQLite 连接工厂。"},
   {"path":"src/netconsole/core/database.py","classification":"REPOSITORY_REQUIRED","owner":"data","reason":"主数据库兼容 facade 通过统一连接工厂获取连接。"},
   {"path":"src/netconsole/core/data_root_configuration.py","classification":"REPOSITORY_REQUIRED","owner":"data","reason":"安装数据根能力探针仅在候选根创建随机临时 SQLite，验证写锁后关闭连接并清理全部 sidecar，不访问业务数据库。"},
-  {"path":"src/netconsole/core/runtime_environment.py","classification":"READ_ONLY_DATA_GATEWAY","owner":"data","reason":"源码开发启动恢复仅以 SQLite mode=ro 做局点完整性与 schema_metadata 存在性预检，不创建、迁移或修改业务数据库。"},
+  {"path":"src/netconsole/core/legacy_startup_environment.py","classification":"READ_ONLY_DATA_GATEWAY","owner":"data","reason":"源码开发启动恢复仅以 SQLite mode=ro 做局点完整性与 schema_metadata 存在性预检，不创建、迁移或修改业务数据库。"},
   {"path":"src/netconsole/repositories/mesh_catalog_repository.py","classification":"REPOSITORY_REQUIRED","owner":"mesh","reason":"MESH catalog Repository。"},
   {"path":"src/netconsole/services/mesh_catalog_index_service.py","classification":"READ_ONLY_DATA_GATEWAY","owner":"mesh","reason":"MESH 目录索引调度只以 mode=ro 读取自有 catalog 的 readiness 状态，避免检查阶段创建或迁移数据库。"},
   {"path":"src/netconsole/repositories/mesh_mr_repository.py","classification":"REPOSITORY_REQUIRED","owner":"mesh","reason":"MESH/MR Repository。"},
