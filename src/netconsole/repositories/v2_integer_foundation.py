@@ -25,7 +25,8 @@ from netconsole.repositories.v2_persistent_device_replacement import (
     DEVICE_REPLACEMENTS_DDL, DEVICE_REPLACEMENT_PROJECTIONS, replacement_schema_present,
 )
 from netconsole.repositories.v2_persistent_management_address import (
-    MANAGEMENT_ADDRESS_PERIODS_DDL, MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS, management_address_period_schema_present,
+    MANAGEMENT_ADDRESS_PERIODS_DDL, MANAGEMENT_ADDRESS_PERIOD_PROJECTIONS, active_management_address_filter,
+    management_address_is_closed, management_address_period_schema_present,
 )
 from netconsole.repositories.v2_persistent_unattended_plan import (
     _STATIC_UNATTENDED_PLAN_PROJECTIONS, _STATIC_UNATTENDED_MESH_PROJECTION, _unattended_schema_present, _create_unattended_plan_schema, _read_plan,
@@ -1453,6 +1454,11 @@ def _require_unused_address_correction(
     """
     device_ids = tuple({device_id for device_id, _ in targets})
     address_ids = tuple(address_id for _, address_id in targets)
+    if management_address_period_schema_present(static) and static.execute(
+        "SELECT 1 FROM management_address_periods WHERE address_id IN (" + ",".join("?" for _ in address_ids) + ") LIMIT 1",
+        address_ids,
+    ).fetchone() is not None:
+        raise ValueError(_ADDRESS_CORRECTION_BLOCKED)
     for table, column, ids in (
         ("source_device_bindings", "device_id", device_ids),
         ("unattended_plan_targets", "address_id", address_ids),
@@ -2282,13 +2288,14 @@ class IntegerSite:
                     raise ValueError("device kind cannot change while an AC/FIT-AP relationship exists")
                 if (primary_address is _UNCHANGED_ADDRESS) != (backup_address is _UNCHANGED_ADDRESS):
                     raise ValueError("both management addresses must be supplied together")
+                active = active_management_address_filter(connection)
                 if primary_address is not _UNCHANGED_ADDRESS:
                     requested_addresses = {
                         role: _management_address(address)
                         for role, address in (("PRIMARY", primary_address), ("BACKUP", backup_address))
                     }
                     current_addresses = connection.execute(
-                        "SELECT address_id, role, address FROM management_addresses WHERE device_id = ?",
+                        f"SELECT address_id, role, address FROM management_addresses a WHERE device_id=?{active}",
                         (device_id,),
                     ).fetchall()
                     if expected_addresses is not None:
@@ -2331,12 +2338,12 @@ class IntegerSite:
                         # commits, while the cross-store read locks remain held.
                         _require_empty_address_evidence_layers(self.directory)
                 if (name, kind, org_id) != (row[2], row[1], row[3]) and connection.execute(
-                    """SELECT 1 FROM management_addresses current_address
-                       JOIN devices peer ON peer.device_id <> current_address.device_id
+                    f"""SELECT 1 FROM management_addresses a
+                       JOIN devices peer ON peer.device_id <> a.device_id
                        JOIN management_addresses peer_address ON peer_address.device_id = peer.device_id
-                       WHERE current_address.device_id = ? AND current_address.role = 'PRIMARY'
+                       WHERE a.device_id=? AND a.role='PRIMARY'{active}
                          AND peer.name = ? AND peer.kind = ? AND peer.org_id IS ?
-                         AND peer_address.role = 'PRIMARY' AND peer_address.address = current_address.address
+                         AND peer_address.role = 'PRIMARY' AND peer_address.address = a.address
                        LIMIT 1""", (device_id, name, kind, org_id),
                 ).fetchone():
                     raise DeviceEditConflict("device identity already exists; reconcile before editing")
@@ -2376,7 +2383,15 @@ class IntegerSite:
                 (device_id, role, canonical),
             ).fetchone()
             if existing is not None:
+                if management_address_is_closed(connection, existing[0]):
+                    raise DeviceEditConflict("closed management address cannot be registered again")
                 return require_id(existing[0])
+            if management_address_period_schema_present(connection) and connection.execute(
+                """SELECT 1 FROM management_address_periods p JOIN management_addresses a USING(address_id)
+                   WHERE a.device_id=? AND a.role=? LIMIT 1""",
+                (device_id, role),
+            ).fetchone() is not None:
+                raise DeviceEditConflict("management address role already has a recorded lifecycle")
             return require_id(connection.execute(
                 "INSERT INTO management_addresses(device_id,role,address) VALUES (?, ?, ?)", (device_id, role, canonical),
             ).lastrowid)
@@ -2459,8 +2474,9 @@ class IntegerSite:
                 "SELECT 1 FROM organizations WHERE org_id=?", (org_id,),
             ).fetchone() is None:
                 raise ValueError("device organization does not exist in this site")
+            active = active_management_address_filter(connection)
             rows = connection.execute(
-                "SELECT role,address FROM management_addresses WHERE device_id=?", (device_id,),
+                f"SELECT role,address FROM management_addresses a WHERE device_id=?{active}", (device_id,),
             ).fetchall()
             requested = {role:address for role,address in (("PRIMARY",primary),("BACKUP",backup)) if address is not None}
             current = dict(rows)

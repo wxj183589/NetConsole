@@ -4,6 +4,7 @@ from contextlib import closing
 from typing import TYPE_CHECKING
 
 from netconsole.core.v2_integer_identity import require_id
+from netconsole.repositories.v2_persistent_management_address import active_management_address_filter
 
 if TYPE_CHECKING:
     from netconsole.repositories.v2_integer_foundation import IntegerSite
@@ -62,8 +63,9 @@ def register_device_replacement(
         ).fetchone()
         if old != (name, kind, org_id, 1):
             raise DeviceEditConflict("replacement requires the exact retired device and its installation metadata")
+        active = active_management_address_filter(db)
         addresses = db.execute(
-            "SELECT address_id, role, address FROM management_addresses WHERE device_id=? ORDER BY role",
+            f"SELECT address_id, role, address FROM management_addresses a WHERE device_id=?{active} ORDER BY role",
             (old_device_id,),
         ).fetchall()
         if ([(role, address) for _, role, address in addresses]
@@ -76,9 +78,9 @@ def register_device_replacement(
         ).fetchone() is not None:
             raise DeviceEditConflict("this retired device already has a registered replacement")
         if db.execute(
-            """SELECT 1 FROM devices d JOIN management_addresses a USING (device_id)
+            f"""SELECT 1 FROM devices d JOIN management_addresses a USING (device_id)
                WHERE d.retired=0 AND d.name=? AND d.kind=? AND d.org_id IS ?
-                 AND a.role='PRIMARY' AND a.address=? LIMIT 1""",
+                 AND a.role='PRIMARY' AND a.address=?{active} LIMIT 1""",
             (name, kind, org_id, primary_address),
         ).fetchone() is not None:
             raise DeviceEditConflict("an active device already uses this installation identity")
