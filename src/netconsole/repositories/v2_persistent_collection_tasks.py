@@ -1977,9 +1977,9 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
 def read_native_syslog_abandoned_prefix(site,run_id):
     """Read a contiguous already-terminal unsealed segment prefix as a paging hint.
 
-    This is not authority to close or promote a run. Only matching existing
-    DRAIN_UNCONFIRMED Tasks and History rows in the exact locator scope can
-    avoid redoing their work; holes or divergent rows restart conservatively.
+    A process may exit after committing a RAW_ONLY batch and before publishing
+    its independent close proof. Include that batch and DRAIN_UNCONFIRMED rows
+    only when Tasks and History match exactly. The prefix is a paging hint.
     """
     _require_collection_read_domains(site,"tasks","history")
     run_id=require_id(run_id)
@@ -2009,7 +2009,7 @@ def read_native_syslog_abandoned_prefix(site,run_id):
             counts=db.execute(f"""WITH scoped AS (
                 SELECT h.*,CAST(substr(raw_locator,?,length(raw_locator)-?-4) AS INTEGER) AS segment
                 FROM {source} WHERE h.raw_locator>=? AND h.raw_locator<?
-                  AND h.operation='SYSLOG' AND h.outcome='DRAIN_UNCONFIRMED'
+                  AND h.operation='SYSLOG' AND h.outcome IN ('RAW_ONLY','DRAIN_UNCONFIRMED')
               ), verified AS (
                 SELECT h.segment FROM scoped h JOIN collection_admissions ca ON ca.task_id=h.task_id
                 JOIN tasks t ON t.task_id=ca.task_id JOIN sessions s ON s.session_id=ca.session_id
@@ -2025,7 +2025,7 @@ def read_native_syslog_abandoned_prefix(site,run_id):
                   AND ca.raw_file_id=h.raw_file_id AND ca.receipt_file_id=h.receipt_file_id
                   AND length(h.raw_receipt_sha256)=64 AND length(h.raw_file_id)=32
                   AND length(h.receipt_file_id)=32 AND h.fact_count BETWEEN 1 AND 64
-                  AND t.state='DRAIN_UNCONFIRMED'
+                  AND t.state=h.outcome
               )
               SELECT (SELECT count(*) FROM scoped),count(*),count(DISTINCT segment),min(segment),max(segment)
               FROM verified""",(len(prefix)+1,len(prefix),prefix,upper,prefix,site.site_id)).fetchone()

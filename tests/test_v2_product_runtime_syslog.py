@@ -3813,22 +3813,29 @@ def test_selected_unassociated_export_keeps_source_and_saved_state_independent(m
         finally:path.write_bytes(initial)
 
 
-@pytest.mark.parametrize("case", ["bound", "old_proof", "wrong_task", "bounded", "marker_only", "marker_wrong_launch"])
+@pytest.mark.parametrize("case", ["bound", "old_proof", "wrong_task", "bounded", "marker_only", "marker_wrong_launch", "partial_raw_close"])
 def test_native_syslog_abandoned_confirmed_segment_preserves_actual_task_without_inventing_archive(monkeypatch,tmp_path,enrolled,case):
-    """Real socket and durable Raw/Host proof; injected process-loss seam skips all normal close/abort."""
+    """Recover actual socket ingress and durable Raw evidence after simulated process loss."""
     from netconsole.backend import v2_product_runtime_syslog_history as replay
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
     from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
+    from netconsole.repositories.v2_persistent_collection_tasks import read_native_syslog_abandoned_prefix
     from hashlib import sha256
     owned,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled,writable_receipt=True)
-    interrupted_close = case in {"marker_only", "marker_wrong_launch"}
+    partial_close = case == "partial_raw_close"
+    interrupted_close = case in {"marker_only", "marker_wrong_launch", "partial_raw_close"}
+    segment_count = 2 if case == "bounded" or partial_close else 1
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
     for module in (raw,history,segment):monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
     for module in (raw,evidence):monkeypatch.setattr(module,"_write_marker_handle",lambda path,data:path.write_bytes(data))
     for module in (evidence,replay):monkeypatch.setattr(module,"_protected_profile",protected)
     monkeypatch.setattr(segment,"_publish_approved_empty_pair",lambda *a,**kw:pair._publish_approved_empty_pair(
         *a,**kw,write_and_flush=lambda path,data:path.write_bytes(data)))
+    finish_raw_batch = raw.finish_native_syslog_raw_batch
+
     def interrupt_batch(site, entries):
+        if partial_close and entries[0].raw_locator.endswith("/1.raw"):
+            return finish_raw_batch(site, entries)
         raise OSError("fixture process loss before Raw Task finalization")
 
     def process_loss(self,*,clean):
@@ -3852,6 +3859,8 @@ def test_native_syslog_abandoned_confirmed_segment_preserves_actual_task_without
         loss.setattr(desktop._NativeRunHandoff,"finish",process_loss)
         if interrupted_close:
             loss.setattr(raw,"finish_native_syslog_raw_batch",interrupt_batch)
+        if partial_close:
+            loss.setattr(raw, "NATIVE_SYSLOG_RAW_FINALIZATION_BATCH", 1)
         with pytest.raises(RuntimeError,match="Syslog owner drain remains unconfirmed"), catalog.open_v2_persistent_catalog(
                 owned.enrollment,session_token="a"*32,launch_id=owned.launch_id,runtime_admission=owned,
                 live_static_enrollment=owned.live_static_enrollment) as app,TestClient(app) as client:
@@ -3861,7 +3870,7 @@ def test_native_syslog_abandoned_confirmed_segment_preserves_actual_task_without
                 "expected_revision":status()["saved_listener"]["revision"]}).status_code==200
             assert client.post(url+"/reopen",params=scope,headers=headers).status_code==200
             with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
-                for step in range(2 if case=="bounded" else 1):
+                for step in range(segment_count):
                     udp.sendto(f"<34>Dec 22 12:00:00 host process-loss-{step}".encode(),("127.0.0.1",config.port))
                     _wait(lambda:status()["traffic"]["UDP"]["raw_confirmed_records"]==step+1)
             assert status()["confirmed_facts"]==0
@@ -3870,18 +3879,28 @@ def test_native_syslog_abandoned_confirmed_segment_preserves_actual_task_without
     old_run,=(leaf/"raw"/"syslog").glob("run-*")
     original={path.name:path.read_bytes() for path in old_run.iterdir()}
     expected_files = {"1.raw", "1.receipt"}
-    if case == "bounded":
+    if segment_count == 2:
         expected_files.update(("2.raw", "2.receipt"))
     if interrupted_close:
         expected_files.add("run.closed")
     assert set(original) == expected_files
     assert not list(control.glob("syslog-runtime-*-closed.proof"))
-    proof,=control.glob("syslog-runtime-*-1.proof")
+    target_segment = 2 if partial_close else 1
+    proof,=control.glob(f"syslog-runtime-*-{target_segment}.proof")
     image=json.loads(proof.read_bytes());assert image["schema"]==2
     from test_v2_persistent_syslog_raw_run import synthetic_syslog_admission_state, synthetic_syslog_task_state, set_synthetic_syslog_history_stamp
-    task, session, state = synthetic_syslog_admission_state(leaf)
+    prefix_rows = []
+    if partial_close:
+        first_task, _, first_state = synthetic_syslog_admission_state(leaf)
+        assert first_state == "RAW_ONLY"
+        task, session = int(image["task_id"]), int(image["task_session_id"])
+        assert task != first_task
+        state = synthetic_syslog_task_state(leaf, task)
+        prefix_rows = [("RAW_ONLY", f"syslog/{old_run.name}/1.raw")]
+    else:
+        task, session, state = synthetic_syslog_admission_state(leaf)
     assert state=="RUNNING" and int(image["task_id"])==task and int(image["task_session_id"])==session
-    assert runtime_syslog_finalization_rows(leaf)==([],[])
+    assert runtime_syslog_finalization_rows(leaf)==([],prefix_rows)
     if case=="old_proof":
         image["schema"]=1;del image["task_id"];del image["task_session_id"]
         proof.write_bytes(segment._canonical(image))
@@ -3889,7 +3908,8 @@ def test_native_syslog_abandoned_confirmed_segment_preserves_actual_task_without
         image["task_session_id"]=session+999
         proof.write_bytes(segment._canonical(image))
     before_proof=proof.read_bytes()
-    if case=="bounded":monkeypatch.setattr(replay,"_ABANDONED_SEGMENT_BUDGET",1)
+    if case=="bounded" or partial_close:
+        monkeypatch.setattr(replay,"_ABANDONED_SEGMENT_BUDGET",1)
     if interrupted_close:
         from netconsole.backend import v2_product_runtime_syslog as runtime_syslog
         monkeypatch.setattr(runtime_syslog, "_ABANDONED_RUN_BUDGET", 1)
@@ -3903,6 +3923,15 @@ def test_native_syslog_abandoned_confirmed_segment_preserves_actual_task_without
     scope={"site_id":str(restarted.enrollment.site_id),"launch_id":restarted.launch_id}
     with catalog.open_v2_persistent_catalog(restarted.enrollment,session_token="a"*32,launch_id=restarted.launch_id,
             runtime_admission=restarted,live_static_enrollment=restarted.live_static_enrollment) as app,TestClient(app) as client:
+        if partial_close:
+            with restarted.hold_site() as (site, _, __):
+                assert read_native_syslog_abandoned_prefix(site, run_id) == 1
+            stamp = set_synthetic_syslog_history_stamp(leaf, first_task)
+            try:
+                with restarted.hold_site() as (site, _, __):
+                    assert read_native_syslog_abandoned_prefix(site, run_id) == 0
+            finally:
+                set_synthetic_syslog_history_stamp(leaf, first_task, stamp=stamp)
         started=client.post(url+"/reopen",params=scope,headers=headers)
         assert started.status_code==200,started.text
         recovery=started.json()["finalization_recovery"]
@@ -3915,7 +3944,8 @@ def test_native_syslog_abandoned_confirmed_segment_preserves_actual_task_without
             with restarted.hold_site() as (site,_,__):
                 item=replay.read_collection_history_task(site,task)
                 assert item.outcome=="DRAIN_UNCONFIRMED" and item.fact_count==1
-                assert item.raw_receipt_sha256==sha256(original["1.receipt"]).hexdigest()
+                assert (item.task_id, item.session_id) == (task, session)
+                assert item.raw_receipt_sha256==sha256(original[f"{target_segment}.receipt"]).hexdigest()
             with pytest.raises(PermissionError,match="not independently sealed"):
                 replay.read_enrolled_syslog_task_raw(restarted,task)
         assert client.post(url+"/stop",params=scope,headers=headers).status_code==200
@@ -3928,7 +3958,6 @@ def test_native_syslog_abandoned_confirmed_segment_preserves_actual_task_without
             assert not second_recovery["abandoned_more_segments"]
             assert client.post(url + "/stop", params=scope, headers=headers).status_code == 200
     if case=="bounded":
-        from netconsole.repositories.v2_persistent_collection_tasks import read_native_syslog_abandoned_prefix
         third=ProductRuntimeAdmission(owned._selection,owned._receipt,"c"*32)
         scope={"site_id":str(third.enrollment.site_id),"launch_id":third.launch_id}
         with catalog.open_v2_persistent_catalog(third.enrollment,session_token="a"*32,launch_id=third.launch_id,
@@ -3954,7 +3983,11 @@ def test_native_syslog_abandoned_confirmed_segment_preserves_actual_task_without
     assert proof.read_bytes()==before_proof
     assert not (control / f"{close_prefix}-{owned.launch_id}-closed.proof").exists()
     rows,history_rows=runtime_syslog_finalization_rows(leaf)
-    assert rows==[] and [item[0] for item in history_rows]==(["DRAIN_UNCONFIRMED"]*(2 if case=="bounded" else 1) if recoverable else [])
+    assert history_rows[:len(prefix_rows)] == prefix_rows
+    expected_outcomes = [item[0] for item in prefix_rows]
+    if recoverable:
+        expected_outcomes.extend(["DRAIN_UNCONFIRMED"] * (2 if case == "bounded" else 1))
+    assert rows==[] and [item[0] for item in history_rows]==expected_outcomes
 
 
 @pytest.mark.parametrize("paging", ["same_page", "next_launch", "torn_cursor"])
