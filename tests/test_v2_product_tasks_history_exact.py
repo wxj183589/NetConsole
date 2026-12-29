@@ -1,5 +1,6 @@
 from contextlib import closing, contextmanager
 from hashlib import sha256
+import json
 from types import SimpleNamespace
 import sqlite3
 from threading import Event
@@ -11,6 +12,9 @@ from netconsole.backend import v2_persistent_catalog as backend
 from netconsole.backend import v2_product_tasks_history as tasks_history
 from netconsole.backend.v2_product_tasks_history import _NO_STORE
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    admit_collection_task, confirm_collection_drain, finish_collection_task, transition_collection_task,
+)
 pytest_plugins = ("test_v2_persistent_collection_tasks",)
 
 
@@ -133,6 +137,63 @@ def test_closed_tasks_history_raw_replays_exact_committed_observation(collection
         assert client.get(endpoint, params=scope | {"receipt_sha256": sha256(raw.read_bytes()).hexdigest()}, headers=headers).status_code == 409
         assert client.get(endpoint, params=scope).status_code == 401
     assert sha256(receipt.read_bytes()).hexdigest() == scope["receipt_sha256"]
+
+
+def test_closed_history_raw_requires_original_ac_close_confirmation(collection_site, monkeypatch):
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    admission = admit_collection_task(
+        view, operation="AC_FIT_AP_RESOURCES", session_id=9001, source_id=2, generation_id=3,
+        device_id=4, address_id=5, role="BACKUP", admitted_at_ns=20,
+    )
+    transition_collection_task(view, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+    transition_collection_task(view, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+    locator = "ac_fit_ap_resources/session-9001/1.raw"
+    raw = view.directory / "raw" / locator
+    raw.parent.mkdir(parents=True)
+    payload = b"synthetic AC resource evidence"
+    receipt = json.dumps({
+        "schema": 1, "kind": "ac-fit-ap-resources", "raw_sha256": sha256(payload).hexdigest(),
+        "session_id": 9001, "observed_at_ns": 21, "size": len(payload),
+        "capture": {"site_id": 1, "source_id": 2, "generation_id": 3, "ac_id": 4,
+                    "address_id": 5, "role": "BACKUP"},
+    }).encode()
+    digest = sha256(receipt).hexdigest()
+    raw.write_bytes(payload)
+    raw.with_suffix(".receipt").write_bytes(receipt)
+    finish_collection_task(
+        view, admission, outcome="DRAIN_UNCONFIRMED", observed_at_ns=21, error_code="HOST_CLOSE_UNCONFIRMED",
+        raw_receipt_sha256=digest, raw_file_id="b" * 32, receipt_file_id="c" * 32, raw_locator=locator,
+    )
+    app, token, launch = _open_closed_app(view, monkeypatch)
+    scope = {"site_id": str(view.site_id), "requested_launch_id": launch}
+    exact = scope | {"session_id": str(admission.session_id), "receipt_sha256": digest}
+    headers = {"x-netconsole-session": token}
+    tasks = "/api/v2/integer/tasks/history"
+    task_raw = f"{tasks}/{admission.task_id}/raw"
+    collection_raw = f"/api/v2/integer/collection-history/{admission.task_id}/raw"
+
+    with app as opened, TestClient(opened) as client:
+        assert client.get(task_raw, params=exact, headers=headers).status_code == 409
+        assert client.get(collection_raw, params=scope, headers=headers).status_code == 403
+        confirm_collection_drain(view, admission, confirmed_at_ns=22)
+        response = client.get(tasks, params=scope, headers=headers)
+        assert response.status_code == 200, response.text
+        row, = response.json()["items"]
+        assert row["raw_receipt_sha256"] == digest
+        for path, params in ((task_raw, exact), (collection_raw, scope)):
+            response = client.get(path, params=params, headers=headers)
+            assert response.status_code == 200, response.text
+            assert response.content == payload
+
+        with closing(sqlite3.connect(view.directory / "tasks.sqlite3")) as db, db:
+            db.execute("UPDATE collection_admissions SET error_code='HOST_CLOSE_UNCONFIRMED' WHERE task_id=?",
+                       (admission.task_id,))
+        response = client.get(tasks, params=scope, headers=headers)
+        assert response.status_code == 200, response.text
+        row, = response.json()["items"]
+        assert row["raw_receipt_sha256"] is None
+        assert client.get(task_raw, params=exact, headers=headers).status_code == 409
+        assert client.get(collection_raw, params=scope, headers=headers).status_code == 403
 
 
 @pytest.mark.parametrize("damage", ["missing", "owner", "source", "generation"])

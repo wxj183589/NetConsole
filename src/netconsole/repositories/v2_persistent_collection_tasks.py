@@ -1416,6 +1416,14 @@ def _is_confirmed_failed_ac_raw(session_id, locator, fact_count, observed_at_ns,
             and _is_confirmed_native_close(observed_at_ns, error_code))
 
 
+def _require_confirmed_failed_ac_raw(site: _ReadOnlySite, item: CollectionHistoryItem) -> None:
+    error_code = _require_raw_tasks_history_binding(site, item)
+    if (item.outcome != "FAILED" or item.role not in _ROLES or item.raw_file_id == item.receipt_file_id
+            or not _is_confirmed_failed_ac_raw(
+                item.session_id, item.raw_locator, item.fact_count, item.observed_at_ns, error_code)):
+        raise PermissionError("failed AC resource Raw requires the original native close confirmation")
+
+
 def _is_confirmed_failed_config_raw(session_id, locator, fact_count, observed_at_ns, error_code):
     return (fact_count is None and locator == f"config_snapshot/session-{session_id}/1.raw"
             and _is_confirmed_native_close(observed_at_ns, error_code))
@@ -1795,10 +1803,7 @@ def read_exact_persisted_task_raw_evidence(
         _require_confirmed_failed_switch_raw(site, item, payload, receipt)
         return item, payload, receipt
     if (item.operation, item.outcome) == ("AC_FIT_AP_RESOURCES", "FAILED"):
-        error_code = _require_raw_tasks_history_binding(site, item)
-        if (item.role not in _ROLES or item.raw_file_id == item.receipt_file_id or not _is_confirmed_failed_ac_raw(
-                item.session_id, item.raw_locator, item.fact_count, item.observed_at_ns, error_code)):
-            raise PermissionError("failed AC resource Raw requires the original native close confirmation")
+        _require_confirmed_failed_ac_raw(site, item)
         return item, payload, receipt
     if item.operation == "CONFIG_SAVE_FORCE":
         _require_raw_tasks_history_binding(site, item)
@@ -1849,6 +1854,8 @@ def read_closed_collection_raw(
         item, payload, receipt = read_collection_raw_evidence(site, task_id)
         if require_failed_switch_proof and item.outcome == "FAILED" and item.operation in _NATIVE_SWITCH_RAW_DOMAINS:
             _require_confirmed_failed_switch_raw(site, item, payload, receipt)
+        elif item.operation == "AC_FIT_AP_RESOURCES" and item.outcome in {"FAILED", "DRAIN_UNCONFIRMED"}:
+            _require_confirmed_failed_ac_raw(site, item)
         elif item.outcome == "FAILED" and item.operation in _FINITE_MR_RAW_OPERATIONS:
             _require_failed_mr_raw_binding(site, item, payload, receipt)
         else:
