@@ -14,7 +14,6 @@ from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import (
 from netconsole.application.rail_transit.v2_persistent_syslog_segment import (
     PersistentSyslogSeal, TrustedPersistentSyslogSegment, _pin_segment_directory, _read_held_segment_evidence,
 )
-from netconsole.application.rail_transit.v2_static_catalog_upgrade import _static_snapshot
 from netconsole.core.v2_integer_identity import SQLITE_MAX_ID
 from netconsole.repositories.v2_integer_foundation import IntegerSite
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
@@ -260,6 +259,7 @@ def _held_projection(approval: TrustedPersistentSyslogHistory, *, writer: bool):
 
 class _PinnedStaticSnapshot:
     export_static_snapshot = IntegerSite.export_static_snapshot
+    _export_complete_static_snapshot = IntegerSite._export_complete_static_snapshot
 
     def __init__(self, site):
         self.site_id = site.site_id
@@ -272,7 +272,7 @@ def _capture_static_matches(site, expected_sha256):
     # supplies defaults outside those scopes. Each scope still binds every
     # device, retired flag and address the Syslog source lookup uses.
     exports = (
-        lambda: _static_snapshot(snapshot),
+        snapshot._export_complete_static_snapshot,
         lambda: snapshot.export_static_snapshot(include_site_profile=True),
         lambda: snapshot.export_static_snapshot(include_rail=True),
         snapshot.export_static_snapshot,
