@@ -494,15 +494,38 @@ def read_online_mr_dispatched_recovery_candidates(site, *, current_launch_id, so
     return tuple(OnlineMrDispatchedRound(*row[:6], CollectionAdmission(site.site_id, *row[6:])) for row in rows)
 
 
-def finish_retired_online_mr_dispatched_round(site, candidate: OnlineMrDispatchedRound, *, current_launch_id):
-    """Commit an original failed round while the caller holds exact launch and Raw proof."""
+def finish_retired_online_mr_dispatched_round(site, candidate: OnlineMrDispatchedRound, *, current_launch_id,
+                                             projection=None):
+    """Commit the original round while the caller holds exact launch and Raw proof."""
     admission = candidate.admission
     if _launch(candidate.launch_id) == _launch(current_launch_id):
         raise PermissionError("Online MR dispatch recovery requires a retired launch")
-    prepared = _prepare_collection_finish(
-        site, admission, outcome="FAILED", error_code="RETIRED_LAUNCH_CLOSED_WITHOUT_RAW",
-        observed_at_ns=max(time_ns(), candidate.started_at_ns or candidate.admitted_at_ns),
-    )
+    if projection is None:
+        prepared = _prepare_collection_finish(
+            site, admission, outcome="FAILED", error_code="RETIRED_LAUNCH_CLOSED_WITHOUT_RAW",
+            observed_at_ns=max(time_ns(), candidate.started_at_ns or candidate.admitted_at_ns),
+        )
+    else:
+        from netconsole.application.rail_transit.v2_persistent_mr_mesh_link import ApprovedMrMeshProjection
+
+        if type(projection) is not ApprovedMrMeshProjection or candidate.task_state != "RUNNING":
+            raise PermissionError("retired Online MR Raw requires the original started command")
+        slot = projection.slot
+        target = slot.target
+        if ((slot.operation, slot.task_id, slot.session_id, slot.address, slot.sequence,
+             target.site_id, target.device_id, target.address_id, target.role,
+             target.source.source_id, target.source.generation_id)
+                != (_OPERATION, admission.task_id, admission.session_id, candidate.address, 1,
+                    site.site_id, admission.device_id, admission.address_id, admission.role,
+                    admission.source_id, admission.generation_id)
+                or projection.received_ns is None or projection.received_ns < candidate.started_at_ns):
+            raise PermissionError("retired Online MR Raw differs from the original session")
+        prepared = _prepare_collection_finish(
+            site, admission, outcome="RAW_ONLY", error_code="RETIRED_LAUNCH_CLOSED_WITH_RAW",
+            observed_at_ns=projection.received_ns, raw_receipt_sha256=projection.receipt_sha256,
+            raw_file_id=slot.raw_file_id, receipt_file_id=slot.receipt_file_id,
+            raw_locator=f"mr_mesh_link/session-{admission.session_id}/1.raw",
+        )
     with _tasks_history_transaction(site) as db:
         _require_schema(db)
         row = db.execute(_DISPATCHED_ROUND_SELECT + " AND r.task_id=?", (admission.task_id,)).fetchone()
