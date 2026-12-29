@@ -4146,9 +4146,12 @@ def test_selected_unassociated_export_keeps_source_and_saved_state_independent(m
         finally:path.write_bytes(initial)
 
 
-@pytest.mark.parametrize("case", ["bound", "old_proof", "wrong_task", "bounded", "marker_only", "marker_wrong_launch", "partial_raw_close"])
+@pytest.mark.parametrize("case", ["bound", "old_proof", "wrong_task", "bounded", "marker_only", "marker_wrong_launch",
+                                     "partial_raw_close", "busy_released", "busy_held", "busy_proof_changed"])
 def test_native_syslog_abandoned_confirmed_segment_preserves_actual_task_without_inventing_archive(monkeypatch,tmp_path,enrolled,case):
     """Recover actual socket ingress and durable Raw evidence after simulated process loss."""
+    import sqlite3
+    from contextlib import closing
     from netconsole.backend import v2_product_runtime_syslog_history as replay
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
     from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
@@ -4252,7 +4255,7 @@ def test_native_syslog_abandoned_confirmed_segment_preserves_actual_task_without
         # Inert name collision. The real launch's close proof remains absent.
         (control / f"{close_prefix}-{'f' * 32}-closed.proof").mkdir()
     restarted=ProductRuntimeAdmission(owned._selection,owned._receipt,"b"*32)
-    recoverable = interrupted_close or case in {"bound", "bounded"}
+    recoverable = interrupted_close or case in {"bound", "bounded", "busy_released"}
     scope={"site_id":str(restarted.enrollment.site_id),"launch_id":restarted.launch_id}
     with catalog.open_v2_persistent_catalog(restarted.enrollment,session_token="a"*32,launch_id=restarted.launch_id,
             runtime_admission=restarted,live_static_enrollment=restarted.live_static_enrollment) as app,TestClient(app) as client:
@@ -4265,12 +4268,48 @@ def test_native_syslog_abandoned_confirmed_segment_preserves_actual_task_without
                     assert read_native_syslog_abandoned_prefix(site, run_id) == 0
             finally:
                 set_synthetic_syslog_history_stamp(leaf, first_task, stamp=stamp)
-        started=client.post(url+"/reopen",params=scope,headers=headers)
+        if case.startswith("busy_"):
+            attempts = []
+            finish = replay.finish_collection_task
+            tasks_uri = (leaf / "tasks.sqlite3").as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(tasks_uri, uri=True, isolation_level=None, check_same_thread=False)) as reader:
+                reader.execute("BEGIN")
+                assert reader.execute("SELECT state FROM tasks WHERE task_id=?", (task,)).fetchone() == ("RUNNING",)
+
+                def record_terminal_attempt(site, admission, **kwargs):
+                    assert (admission.task_id, admission.session_id) == (task, session)
+                    try:
+                        finish(site, admission, **kwargs)
+                    except sqlite3.OperationalError as exc:
+                        assert exc.sqlite_errorcode == sqlite3.SQLITE_BUSY
+                        attempts.append("busy")
+                        raise
+                    attempts.append("committed")
+
+                def release_at_retry(seconds):
+                    assert seconds == 0.05 and attempts == ["busy"]
+                    if case != "busy_held":
+                        reader.rollback()
+                    if case == "busy_proof_changed":
+                        proof.write_bytes(before_proof[:-1])
+
+                with monkeypatch.context() as contention:
+                    contention.setattr(replay, "finish_collection_task", record_terminal_attempt)
+                    contention.setattr(replay, "sleep", release_at_retry)
+                    started = client.post(url + "/reopen", params=scope, headers=headers)
+            assert attempts == {"busy_released": ["busy", "committed"], "busy_held": ["busy", "busy"],
+                                "busy_proof_changed": ["busy"]}[case]
+            if case == "busy_proof_changed":
+                assert proof.read_bytes() == before_proof[:-1]
+                proof.write_bytes(before_proof)
+        else:
+            started = client.post(url + "/reopen", params=scope, headers=headers)
         assert started.status_code==200,started.text
         recovery=started.json()["finalization_recovery"]
         assert recovery["abandoned_recovery_state"]=="UNCONFIRMED"
         assert recovery["abandoned_confirmed_segments"]==(1 if recoverable else 0)
-        if case=="bounded":assert recovery["abandoned_more_segments"]
+        if case in {"bounded", "busy_held", "busy_proof_changed"}:
+            assert recovery["abandoned_more_segments"]
         state=synthetic_syslog_task_state(leaf, task)
         assert state==("DRAIN_UNCONFIRMED" if recoverable else "RUNNING")
         if recoverable:

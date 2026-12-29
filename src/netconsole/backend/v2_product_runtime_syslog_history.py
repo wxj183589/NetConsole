@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sqlite3
+from time import sleep
 
 from netconsole.application.rail_transit.v2_legacy_wmesh_history import (
     read_held_legacy_wmesh_segment, read_legacy_wmesh_control_approval,
@@ -188,9 +189,28 @@ def _recover_unclosed_syslog_tasks(runtime, control, held, site, root, identity,
                 raise PermissionError("Syslog abandoned segment Task identity differs")
             if status.state=="RUNNING" and status.outcome is None:
                 locator=f"syslog/run-{run_id}-session-{run_id}-stream-{run_id}/{segment_id}.raw"
-                finish_collection_task(site,admission,outcome="DRAIN_UNCONFIRMED",fact_count=seal.count,
-                    raw_receipt_sha256=seal.receipt_sha256,raw_file_id=slot.raw_file_id,receipt_file_id=slot.receipt_file_id,
-                    raw_locator=locator,error_code="SYSLOG_RAW_STOP_UNCONFIRMED")
+                terminal = {
+                    "outcome": "DRAIN_UNCONFIRMED",
+                    "fact_count": seal.count,
+                    "raw_receipt_sha256": seal.receipt_sha256,
+                    "raw_file_id": slot.raw_file_id,
+                    "receipt_file_id": slot.receipt_file_id,
+                    "raw_locator": locator,
+                    "error_code": "SYSLOG_RAW_STOP_UNCONFIRMED",
+                }
+                try:
+                    finish_collection_task(site, admission, **terminal)
+                except sqlite3.OperationalError as exc:
+                    if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) != sqlite3.SQLITE_BUSY:
+                        raise
+                    # The transaction rolled back. Recheck the same Task and
+                    # independent segment evidence while the Raw pins stay held.
+                    sleep(0.05)
+                    if (read_collection_task(site, admission.task_id) != status
+                            or evidence.read_bound_segment(segment_id) != (witness, admission)):
+                        raise PermissionError("Syslog abandoned Task evidence changed before recovery retry") from exc
+                    _read_held_segment_evidence(root, run, pins, slot, seal)
+                    finish_collection_task(site, admission, **terminal)
                 task=read_collection_task(site,admission.task_id)
                 item=read_collection_history_task(site,admission.task_id)
                 if (task is None or item is None or task.state!="DRAIN_UNCONFIRMED" or
