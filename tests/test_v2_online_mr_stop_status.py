@@ -26,11 +26,12 @@ from test_v2_product_heartbeat_approval import _wait
 from test_v2_product_runtime_heartbeat import enrolled, runtime_site_fixture  # noqa: F401
 
 
-@pytest.mark.parametrize(("terminal_fault", "completed_before_stop"), [
-    ("sqlite_busy", 1), ("identity_mismatch", 1), ("sqlite_busy", 0),
+@pytest.mark.parametrize(("terminal_fault", "completed_before_stop", "request_stop"), [
+    ("sqlite_busy", 1, True), ("identity_mismatch", 1, True),
+    ("sqlite_busy", 0, True), ("sqlite_busy", 0, False),
 ])
-def test_online_mr_status_rechecks_only_the_original_confirmed_stop(
-    monkeypatch, tmp_path, enrolled, terminal_fault, completed_before_stop,
+def test_online_mr_status_rechecks_only_the_original_confirmed_terminal_state(
+    monkeypatch, tmp_path, enrolled, terminal_fault, completed_before_stop, request_stop,
 ):
     runtime, leaf, _, pin, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
     with closing(connect(leaf / "static.sqlite3")) as db, db:
@@ -53,11 +54,13 @@ def test_online_mr_status_rechecks_only_the_original_confirmed_stop(
             assert current is runtime
 
         def status(self, device, address):
+            configured = True
             if not completed_before_stop and current_thread().name == "v2-mesh-observation-cycle":
                 before_first_dispatch.set()
                 assert release_first_dispatch.wait(timeout=10)
+                configured = request_stop
             target = runtime.preview_target(device, address)
-            return {"configured": True, "unreadable": False, "role": target.role,
+            return {"configured": configured, "unreadable": False, "role": target.role,
                     "address": target.address, "scope_key": str(address)}
 
         def resolve(self, device, address, expected_scope):
@@ -148,7 +151,8 @@ def test_online_mr_status_rechecks_only_the_original_confirmed_stop(
                     writer.execute("BEGIN IMMEDIATE")
                 else:
                     fault.setattr(cycles, "finish_online_mr_session", wrong_identity)
-                assert stop().status_code == 202
+                if request_stop:
+                    assert stop().status_code == 202
                 release_first_dispatch.set()
                 _wait(lambda: owner.cycle.snapshot()["state"] == "drain_unconfirmed")
                 assert client.get(route, params=params, headers=headers).json()["state"] == "drain_unconfirmed"
@@ -182,13 +186,15 @@ def test_online_mr_status_rechecks_only_the_original_confirmed_stop(
                 polled = stop()
                 assert polled.status_code == 200
             assert client.get(route, params=params, headers=headers).json() == polled.json()
-        stopped = polled.json()
-        assert stopped["cycle_id"] == request_id and stopped["state"] == "stopped"
-        assert stopped["last"] == prior["last"] and stopped["rounds_completed"] == completed_before_stop
+        terminal = polled.json()
+        expected_state = "stopped" if request_stop else "failed"
+        assert terminal["cycle_id"] == request_id and terminal["state"] == expected_state
+        assert terminal["failure_reason"] == (None if request_stop else "TARGET_OR_CREDENTIAL_CHANGED")
+        assert terminal["last"] == prior["last"] and terminal["rounds_completed"] == completed_before_stop
 
         with runtime.hold_site() as (site, _, __):
             session, rounds, _ = read_online_mr_session(site, session_id)
-            assert session.state == "STOPPED" and session.closed_at_ns is not None
+            assert session.state == expected_state.upper() and session.closed_at_ns is not None
             assert len(rounds) == completed_before_stop
             if completed_before_stop:
                 assert rounds[0].task_id == admitted_task and rounds[0].confirmed
@@ -203,6 +209,10 @@ def test_online_mr_status_rechecks_only_the_original_confirmed_stop(
         assert commands == closed_sessions == []
         assert writer.execute("SELECT count(*) FROM collection_admissions WHERE operation='MR_MESH_LINK'").fetchone() == (0,)
         assert not (leaf / "raw" / "mr_mesh_link").exists()
+        if not request_stop:
+            assert not owner._cycle_reservations
+            assert owner.cycle.shutdown_drained
+            return
 
         restarted_id = "e" * 32
         start(restarted_id)
