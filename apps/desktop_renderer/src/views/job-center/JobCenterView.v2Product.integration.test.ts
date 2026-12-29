@@ -38,7 +38,9 @@ vi.mock('../../api/v2IntegerUnattended', async original => ({
   stopIntegerHeartbeatWindow: mocks.stopIntegerHeartbeatWindow,
   stopIntegerSyslogRun: mocks.stopIntegerSyslogRun,
 }))
-vi.mock('../../api/v2OpticalBatch',()=>({stopOpticalBatch:mocks.stopOpticalBatch}))
+vi.mock('../../api/v2OpticalBatch', async original => ({
+  ...await original<typeof import('../../api/v2OpticalBatch')>(), stopOpticalBatch: mocks.stopOpticalBatch,
+}))
 vi.mock('../../api/v2IntegerCatalog', async original => ({ ...await original<typeof import('../../api/v2IntegerCatalog')>(), getIntegerRuntimeReady: mocks.getIntegerRuntimeReady }))
 vi.mock('../../api/client', () => ({
   apiRequest: (...args: unknown[]) => Promise.resolve(mocks.apiRequest(...args)).then((value: {items?: Record<string, unknown>[]}) => {
@@ -694,16 +696,20 @@ describe('JobCenterView V2 product integration', () => {
     wrapper.unmount()
   })
 
-  it('finds the original AC batch from a historical task and keeps unsettled rows read-only', async () => {
+  it.each([
+    { operation: 'AC_FIT_AP_RESOURCES', route: 'ac-fit-ap-resources', kind: 'ac', heading: 'AC/FIT-AP 历史批次' },
+    { operation: 'FIT_AP_OPTICAL', route: 'fit-ap-optical', kind: 'optical', heading: 'FIT-AP 光功率历史批次' },
+  ])('finds the original $operation batch from a historical task and keeps unsettled rows read-only', async ({ operation, route, kind, heading }) => {
     const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': AlertStub, 'el-skeleton': true, RouterLink: true } } })
-    const task = { task_id: 30, session_id: 31, operation: 'AC_FIT_AP_RESOURCES', state: 'DISPATCH_CLAIMED',
+    const task = { task_id: 30, session_id: 31, operation, state: 'DISPATCH_CLAIMED',
       device_id: 11, address_id: 22, role: 'BACKUP', device_name: null, current_address: '192.0.2.50',
       admitted_at_ns: 100, completed_at_ns: null, outcome: null, fact_count: null, raw_receipt_sha256: null,
       quick_ping_fact_evidence: null, first_probe_received_at: null, last_probe_received_at: null }
     const historyPage = { site_id: scope.siteId, launch_id: scope.launchId, items: [task], next_cursor: null, unknown_time_count: 0 }
     const batch = { site_id: scope.siteId, launch_id: scope.launchId, batch_launch_id: 'b'.repeat(32), batch_id: 'c'.repeat(32),
       status: 'drain_unconfirmed', selected_count: 2, items: [{
-        task_id: '30', session_id: '31', ac_id: '11', address_id: '22', role: 'BACKUP', name: null, address: '192.0.2.23',
+        task_id: '30', session_id: '31', address_id: '22', role: 'BACKUP', name: null, address: '192.0.2.23',
+        ...(kind === 'optical' ? { device_id: '11', ac_id: '12' } : { ac_id: '11' }),
         state: 'drain_unconfirmed', reason: 'prior_launch_drain_unconfirmed', fact_count: null, raw_receipt_sha256: null,
       }] }
     try {
@@ -713,15 +719,17 @@ describe('JobCenterView V2 product integration', () => {
       mocks.apiRequest.mockResolvedValueOnce(historyPage).mockResolvedValueOnce(batch)
       await query.trigger('click')
       await flushPromises()
-      const action = () => history.get('[data-testid="v2-task-ac-prior-batch"]')
+      const action = () => history.get('[data-testid="v2-task-' + kind + '-prior-batch"]')
       await action().trigger('click')
       await flushPromises()
       const [path, options] = mocks.apiRequest.mock.lastCall!
       const url = new URL(path, 'http://localhost')
-      expect(url.pathname).toBe('/api/v2/integer/catalog/ac-fit-ap-resources/batch/status')
+      expect(url.pathname).toBe('/api/v2/integer/catalog/' + route + '/batch/status')
       expect(Object.fromEntries(url.searchParams)).toEqual({ site_id: scope.siteId, requested_launch_id: scope.launchId, task_id: '30', session_id: '31' })
       expect(options.method).toBeUndefined()
-      const detail = () => history.find('[data-testid="v2-task-ac-prior-batch-detail"]')
+      const detail = () => history.find('[data-testid="v2-task-' + kind + '-prior-batch-detail"]')
+      expect(detail().get('h4').text()).toBe(heading)
+      if (kind === 'optical') expect(detail().findAll('td').slice(0, 2).map(cell => cell.text())).toEqual(['11', '12'])
       expect(detail().text()).toContain('排空未确认 · 已登记 1 / 2 个选中目标')
       expect(detail().text()).toContain('192.0.2.23 · 备用')
       expect(detail().text()).not.toContain('192.0.2.50')

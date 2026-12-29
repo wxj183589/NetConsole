@@ -896,6 +896,9 @@ def test_native_optical_group_private_saved_credentials_actual_scheduler_and_raw
             result=wait(client)
             assert result["status"]=="completed",result
             assert [r["state"] for r in result["items"]]==["observed","observed"]
+            first = result["items"][0]
+            assert client.get(path, params=scope | {"task_id": first["task_id"], "session_id": first["session_id"]},
+                              headers=headers).status_code == 404
             assert f.calls==["display transceiver diagnosis interface","closed"]*2
             for row in result["items"]:
                 evidence=f.coordinator.read_collection_evidence(int(row["task_id"]))
@@ -1000,7 +1003,20 @@ def test_native_optical_group_private_saved_credentials_actual_scheduler_and_raw
             "name": None, "reason": None, "task_id": str(cancelled["task_id"]),
             "session_id": str(cancelled["session_id"]),
         }]
+        history = client.get("/api/v2/integer/tasks/history", params=cold_scope | {"operation": "FIT_AP_OPTICAL"}, headers=headers)
+        assert history.status_code == 200, history.text
         for row in result["items"]:
+            stored = next(item for item in history.json()["items"] if str(item["task_id"]) == row["task_id"])
+            assert str(stored["session_id"]) == row["session_id"]
+            by_task = cold_scope | {"task_id": stored["task_id"], "session_id": stored["session_id"]}
+            discovered = client.get(path, params=by_task, headers=headers)
+            assert discovered.status_code == 200 and discovered.json() == replay.json(), discovered.text
+            assert client.get(path, params=by_task).status_code == 401
+            assert client.get(path, params=by_task | {"requested_launch_id": f.launch}, headers=headers).status_code == 409
+            assert client.get(path, params=by_task | {"session_id": int(stored["session_id"]) + 1}, headers=headers).status_code == 404
+            assert client.get(path, params=by_task | {"task_id": "0" + str(stored["task_id"])}, headers=headers).status_code == 400
+            assert client.get(path, params=by_task | {"batch_id": result["batch_id"]}, headers=headers).status_code == 400
+            assert client.get(path, params=cold_scope | {"task_id": stored["task_id"]}, headers=headers).status_code == 400
             raw = client.get(
                 f'/api/v2/integer/catalog/fit-ap-optical/local-history/{row["task_id"]}/raw', params=cold_scope | {
                     "fit_ap_id": row["device_id"], "address_id": row["address_id"], "ac_id": row["ac_id"],
@@ -1011,6 +1027,7 @@ def test_native_optical_group_private_saved_credentials_actual_scheduler_and_raw
         with closing(f.site._open("tasks", writable=True)) as db, db:
             db.execute("UPDATE fit_ap_optical_batch_origins SET ac_id=? WHERE task_id=?", (999, expected[0][0]))
         assert client.get(path, params=previous, headers=headers).status_code == 503
+        assert client.get(path, params=by_task, headers=headers).status_code == 503
         assert f.calls == ["display transceiver diagnosis interface", "closed"] * 3
 
 def test_optical_batch_origin_insert_failure_rolls_back_exact_admission(ordinary, monkeypatch):
@@ -1808,6 +1825,7 @@ def test_optical_batch_reports_exact_admitted_failure_when_raw_slot_cannot_be_pr
         assert len(provisioned)==1 and not f.calls
         fresh = admission_module.ProductRuntimeAdmission(f.runtime._selection, f.runtime._receipt, "9" * 32)
         cold = _read_prior_batch(fresh, f.launch, "d" * 32)
+        assert _read_prior_batch(fresh, task_identity=(int(row["task_id"]), int(row["session_id"]))) == cold
         original, = cold["items"]
         assert original == row | {
             "name": None, "reason": "prior_launch_drain_unconfirmed" if terminal_uncertain else None,

@@ -4,7 +4,7 @@ const mocks = vi.hoisted(() => ({ start: vi.fn(), request:vi.fn(), adapter: {} a
 vi.mock('../platform/runtime', () => ({ getPlatformAdapter: () => mocks.adapter }))
 vi.mock('./client',()=>({apiRequest:mocks.request}))
 
-import { getOpticalBatch, startOpticalBatch } from './v2OpticalBatch'
+import { getOpticalBatch, getPriorOpticalBatchForTask, startOpticalBatch } from './v2OpticalBatch'
 
 const targets = [
   { device_id: '9007199254740995', address_id: '9007199254741001', ac_id: '9007199254741005', role: 'PRIMARY' as const, address: '192.0.2.11' },
@@ -51,5 +51,30 @@ it('accepts independently confirmed failed Raw without claiming Facts, rejects m
   for(const change of [{task_id:null},{fact_count:1},{raw_receipt_sha256:'invalid'}]){
     mocks.request.mockResolvedValueOnce({...group,items:[{...item,...change}]})
     await expect(getOpticalBatch(scope,undefined,batchId)).rejects.toThrow('AP 恢复原始证据无效')
+  }
+})
+
+it('binds the prior optical batch to the exact task, original AP endpoint and unresolved state', async () => {
+  const scope = { siteId: '9', launchId: 'c'.repeat(32) }
+  const target = { taskId: 41, sessionId: 42, fitApId: targets[0].device_id,
+    addressId: targets[0].address_id, role: targets[0].role }
+  const item = { ...targets[0], name: null, state: 'drain_unconfirmed', reason: 'prior_launch_drain_unconfirmed',
+    task_id: '41', session_id: '42', fact_count: null, raw_receipt_sha256: null }
+  const batch = { site_id: scope.siteId, launch_id: scope.launchId, batch_id: 'd'.repeat(32),
+    batch_launch_id: 'e'.repeat(32), status: 'drain_unconfirmed', selected_count: 2, items: [item] }
+  const { signal } = new AbortController()
+  mocks.request.mockResolvedValueOnce(batch)
+  await expect(getPriorOpticalBatchForTask(scope, target, signal)).resolves.toEqual(batch)
+  expect(mocks.request).toHaveBeenLastCalledWith(
+    '/api/v2/integer/catalog/fit-ap-optical/batch/status?site_id=9&requested_launch_id=' + scope.launchId + '&task_id=41&session_id=42',
+    { signal, coalesce: false },
+  )
+  for (const change of [{ session_id: '43' }, { device_id: targets[1].device_id }, { role: 'BACKUP' }, { fact_count: 1 }]) {
+    mocks.request.mockResolvedValueOnce({ ...batch, items: [{ ...item, ...change }] })
+    await expect(getPriorOpticalBatchForTask(scope, target, signal)).rejects.toThrow('历史批次证据与所选任务不一致')
+  }
+  for (const change of [{ batch_launch_id: scope.launchId }, { selected_count: 0 }, { status: 'partial' }]) {
+    mocks.request.mockResolvedValueOnce({ ...batch, ...change })
+    await expect(getPriorOpticalBatchForTask(scope, target, signal)).rejects.toThrow('历史批次证据与所选任务不一致')
   }
 })

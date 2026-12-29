@@ -32,6 +32,20 @@ def admit_optical_batch_target(site, *, target, address, launch_id, origin):
     return admission
 
 
+def read_optical_batch_key(site, task_id: int, session_id: int) -> tuple[str, str]:
+    """Resolve one original batch by exact persisted Task and Session."""
+    tasks._require_collection_domains(site, "tasks")
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
+        if _optical_batch_origin_schema_ready(db):
+            row = db.execute(
+                "SELECT launch_id,batch_id FROM fit_ap_optical_batch_origins WHERE task_id=? AND session_id=?",
+                (task_id, session_id),
+            ).fetchone()
+            if row is not None:
+                return row
+    raise LookupError("ordinary optical batch not found for task")
+
+
 def read_optical_batch_targets(site, *, launch_id, batch_id):
     """Read exact original AP, AC and endpoint membership in selection order."""
     tasks._require_collection_domains(site, "tasks")
