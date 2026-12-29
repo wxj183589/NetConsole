@@ -2885,6 +2885,7 @@ def open_v2_persistent_catalog(
                     raise ValueError("exact selected AC address snapshot required")
                 args = (ap_id, payload["ap_name"], ap_org, ac_id, payload["ac_name"], ac_org,
                         payload["ac_primary_address"], payload["ac_backup_address"])
+                committed_period = 0
                 if replacing:
                     expected_ac_id = _id(payload["expected_ac_id"])
                     period = payload["expected_assignment_period"]
@@ -2895,10 +2896,11 @@ def open_v2_persistent_catalog(
                             current, *args, expected_ac_id=expected_ac_id,
                             expected_assignment_period=expected_assignment_period,
                         ))
+                    committed_period = expected_assignment_period + 1
                 else:
                     mutate(writer, lambda current: register_fit_ap_controller(current, *args))
                 with runtime_metadata.hold_site() as (current, _, __):
-                    result = readback_fit_ap_controller(current, ap_id, ac_id)
+                    result = readback_fit_ap_controller(current, ap_id, ac_id, committed_period)
             except BatchScopeChanged as exc:
                 raise HTTPException(409,str(exc),headers=_NO_STORE) from None
             except OSError as exc:

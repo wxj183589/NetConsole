@@ -17,6 +17,7 @@ from netconsole.backend.v2_product_runtime_optical import ProductRuntimeOpticalC
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.core.v2_integer_identity import JSON_MAX_SAFE_ID, SourceDeviceKey
+from netconsole.repositories import v2_persistent_fit_ap_assignment as fit_ap_assignment
 from netconsole.repositories.v2_integer_foundation import initialize_integer_site, initialize_integer_site_from_snapshot
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
@@ -141,6 +142,71 @@ def test_reattaching_the_original_ac_refuses_an_old_confirmation(admitted):
         changed = replace(selection(ac_a, "AC A", "192.0.2.10", latest))
         assert changed.status_code == 200, changed.text
         assert assignment() == (ac_a, str(large_period + 1))
+
+
+@pytest.mark.parametrize("is_replacement", [False, True], ids=["register", "replace"])
+def test_fit_ap_controller_write_cannot_acknowledge_a_later_assignment(admitted, monkeypatch, is_replacement):  # noqa: F811
+    owner = admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as writer:
+        ac_a = writer.mutate(lambda site: site.save_device("AC A", kind="ac", primary_address="192.0.2.10"))
+        ac_b = writer.mutate(lambda site: site.save_device("AC B", kind="ac", primary_address="192.0.2.20"))
+        ap = writer.mutate(lambda site: site.save_device("AP", kind="fit_ap"))
+        if is_replacement:
+            writer.mutate(lambda site: site.enroll_fit_ap(ap, ac_a))
+
+    original_hold_site = owner.hold_site
+    mutation_period = int(is_replacement)
+
+    @contextmanager
+    def resume_after_other_controller_writes(**kwargs):
+        # Inject two approved writes in the gap between the handler's mutation and readback.
+        owner.hold_site = original_hold_site
+        with owner.metadata_writer().open(runtime=owner) as writer:
+            writer.mutate(lambda site: replace_fit_ap_controller(
+                site, ap, "AP", None, ac_a, "AC A", None, "192.0.2.10", None,
+                expected_ac_id=ac_b, expected_assignment_period=mutation_period,
+            ))
+            writer.mutate(lambda site: replace_fit_ap_controller(
+                site, ap, "AP", None, ac_b, "AC B", None, "192.0.2.20", None,
+                expected_ac_id=ac_a, expected_assignment_period=mutation_period + 1,
+            ))
+        with original_hold_site(**kwargs) as held:
+            yield held
+
+    mutation = (fit_ap_assignment.replace_fit_ap_controller if is_replacement
+                else fit_ap_assignment.register_fit_ap_controller)
+
+    def arm_readback_race(*args, **kwargs):
+        result = mutation(*args, **kwargs)
+        monkeypatch.setattr(owner, "hold_site", resume_after_other_controller_writes)
+        return result
+
+    monkeypatch.setattr(fit_ap_assignment, mutation.__name__, arm_readback_race)
+    payload = {
+        "ap_name": "AP", "ap_org_id": None, "ac_id": str(ac_b), "ac_name": "AC B", "ac_org_id": None,
+        "ac_primary_address": "192.0.2.20", "ac_backup_address": None,
+    }
+    if is_replacement:
+        payload.update(expected_ac_id=str(ac_a), expected_assignment_period="0")
+    with catalog.open_v2_persistent_catalog(
+        owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id, runtime_admission=owner,
+        live_static_enrollment=owner.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        detail_path = f"/api/v2/integer/catalog/devices/{ap}"
+        result = client.request(
+            "PUT" if is_replacement else "POST", f"{detail_path}/fit-ap-controller",
+            params={"site_id": "8", "requested_launch_id": owner.launch_id},
+            headers={"x-netconsole-session": "a" * 32}, json=payload,
+        )
+        assert result.status_code == 409, result.text
+        assert result.json()["detail"] == "FIT-AP controller readback mismatch"
+
+    restarted = admitted.admission()
+    with restarted.hold_site() as (site, _, __), closing(site._open("static")) as db:
+        assert db.execute("SELECT ac_id FROM fit_ap_ac WHERE fit_ap_id=?", (ap,)).fetchone() == (ac_b,)
+        assert db.execute("SELECT assignment_period FROM fit_ap_assignment_periods WHERE fit_ap_id=?", (ap,)).fetchone() == (
+            mutation_period + 2,
+        )
 
 
 @pytest.mark.parametrize(
