@@ -1607,6 +1607,10 @@ class DeviceEditConflict(ValueError):
     """The editable device snapshot changed after the caller read it."""
 
 
+class OrganizationParentConflict(ValueError):
+    """The selected parent changed before the child could be registered."""
+
+
 def _scoped(root: Path) -> Path:
     approved = safe_path(test_data_root_base() / "_runs")
     if (
@@ -2010,24 +2014,42 @@ class IntegerSite:
                 raise ValueError("only FIT-AP devices can be assigned to a rail segment")
             db.execute("INSERT INTO fit_ap_segments VALUES (?, ?)", (fit_ap_id, segment_id))
 
-    def register_managed_organization(self, name: str, kind: str, parent_id: int) -> int:
+    def register_managed_organization(
+        self, name: str, kind: str, parent_id: int, *, expected_parent: tuple[str, str, int | None] | None = None,
+    ) -> int:
         """Allocate a new ordinary organization under an exact existing parent."""
         if type(kind) is not str or kind not in {"station","depot","parking_yard","other"}:
             raise ValueError("ordinary organization creation requires an explicit business node kind")
-        return self.register_organization(name,kind,require_id(parent_id),_ordinary_create=True)
+        return self.register_organization(name, kind, require_id(parent_id), _ordinary_create=True, expected_parent=expected_parent)
 
-    def register_organization(self, name: str, kind: str, parent_id: int | None = None, *, _ordinary_create=False) -> int:
+    def register_organization(
+        self, name: str, kind: str, parent_id: int | None = None, *, _ordinary_create=False,
+        expected_parent: tuple[str, str, int | None] | None = None,
+    ) -> int:
         name = _name(name)
         if kind not in {"line", "station", "depot", "parking_yard", "other"}:
             raise ValueError("invalid V2 organization kind")
         if parent_id is not None:
             require_id(parent_id)
+        elif expected_parent is not None:
+            raise ValueError("expected organization metadata requires a parent identity")
         with closing(self._open("static", writable=True)) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
-            if parent_id is not None and connection.execute(
-                "SELECT 1 FROM organizations WHERE org_id = ?", (parent_id,),
-            ).fetchone() is None:
-                raise ValueError("organization parent does not exist")
+            if parent_id is not None:
+                parent = connection.execute(
+                    "SELECT name,kind,parent_org_id FROM organizations WHERE org_id = ?", (parent_id,),
+                ).fetchone()
+                if expected_parent is not None:
+                    has_retirements = connection.execute(
+                        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='organization_retirements'",
+                    ).fetchone()
+                    retired = has_retirements and connection.execute(
+                        "SELECT 1 FROM organization_retirements WHERE org_id=?", (parent_id,),
+                    ).fetchone()
+                    if parent != expected_parent or retired:
+                        raise OrganizationParentConflict("organization parent changed; refresh before creating")
+                elif parent is None:
+                    raise ValueError("organization parent does not exist")
             existing = connection.execute(
                 """SELECT org_id FROM organizations
                    WHERE name = ? AND kind = ?

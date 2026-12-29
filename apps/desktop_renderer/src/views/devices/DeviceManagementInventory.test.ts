@@ -346,7 +346,9 @@ describe('mature persistent inventory', () => {
     await wrapper.get('[data-testid="organization-create-name"]').setValue('New Station')
     await wrapper.get('[data-testid="organization-create-save"]').trigger('click')
     await flushPromises()
-    expect(m.createOrganization).toHaveBeenCalledExactlyOnceWith('8', { name: 'New Station', kind: 'station', parent_id: '1' })
+    expect(m.createOrganization).toHaveBeenCalledExactlyOnceWith('8', launch, {
+      name: 'New Station', kind: 'station', parent_id: '1', expected_parent: { name: 'Line', kind: 'line', parent_id: null },
+    })
     expect(m.organizations).toHaveBeenCalledTimes(3)
     expect(wrapper.find('[data-testid="organization-create-save"]').exists()).toBe(false)
     wrapper.unmount()

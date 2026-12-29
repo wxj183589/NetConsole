@@ -21,6 +21,7 @@ import type { InventoryDetail, InventoryDevice } from '../../api/v2DeviceInvento
 import { useDeviceInventory, type InventoryDetailPosition } from './useDeviceInventory'
 import { useDeviceInventoryWrite } from './useDeviceInventoryWrite'
 import { t } from '../../i18n/runtime'
+import { apiErrorDetail } from '../../api/client'
 import { identity } from './deviceInventoryIdentity'
 import { downloadBackendResource, getRuntimeConfig, getPlatformAdapter } from '../../platform/runtime'
 import { exportDefinition } from '../../platform/exportActionRegistry'
@@ -135,7 +136,10 @@ async function saveOrganizationCreate() {
   organizationCreateBusy.value = true
   organizationCreateError.value = ''
   try {
-    const result = await createIntegerCatalogOrganization(site, { name, kind: organizationCreateKind.value, parent_id: identity(parent.org_id) })
+    const result = await createIntegerCatalogOrganization(site, launchId, {
+      name, kind: organizationCreateKind.value, parent_id: identity(parent.org_id),
+      expected_parent: { name: parent.name, kind: parent.kind, parent_id: parent.parent_org_id },
+    })
     if (props.expectedSiteId !== site || props.expectedLaunchId !== launchId
         || identity(result.site_id) !== site || result.launch_id !== launchId || !result.org_id) {
       throw new Error('组织创建回执与当前局点不匹配')
@@ -153,7 +157,10 @@ async function saveOrganizationCreate() {
     await refresh()
   } catch (cause) {
     if (props.expectedSiteId === site && props.expectedLaunchId === launchId) {
-      organizationCreateError.value = cause instanceof Error ? cause.message : '组织创建未确认'
+      if (apiErrorDetail(cause).code === 'ORGANIZATION_PARENT_CHANGED') {
+        organizationCreateError.value = '上级组织已变化，请刷新后重新选择。'
+        await loadOrganizations()
+      } else organizationCreateError.value = cause instanceof Error ? cause.message : '组织创建未确认'
     }
   } finally { organizationCreateBusy.value = false }
 }

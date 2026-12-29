@@ -132,6 +132,7 @@ export function useOrganizationInventoryCreate(
     const target = organizations().find(item => identity(item.org_id) === parent && !item.retired)
     const targetExpected = target ? { name: target.name, kind: target.kind, parent_id: target.parent_org_id } : undefined
     const editing = mode.value === 'edit'
+    if (!editing && !targetExpected) return
     const previous = original.value ? { ...original.value } : undefined
     const name = form.name.trim(), kind = form.kind
     busy.value = true
@@ -187,7 +188,9 @@ export function useOrganizationInventoryCreate(
             expected_name: previous.name, expected_kind: previous.kind,
             expected_parent_id: previous.parent_org_id,
           })
-          : await createIntegerCatalogOrganization(site, { name, kind: kind as IntegerOrganizationKind, parent_id: wireParent(parent) })
+          : await createIntegerCatalogOrganization(site, launch, {
+            name, kind: kind as IntegerOrganizationKind, parent_id: wireParent(parent), expected_parent: targetExpected!,
+          })
       receivedReceipt = true
       if (!active(site, launch, stamp)) return
       if (exactMove && (!("parent_id" in result) || identity(result.parent_id as string) !== parent)) throw new Error("组织移动回执未确认")
@@ -206,6 +209,11 @@ export function useOrganizationInventoryCreate(
       if (!active(site, launch, stamp)) return
       if (dispatched && !receivedReceipt) {
         const detail = apiErrorDetail(cause)
+        if (!editing && detail.code === 'ORGANIZATION_PARENT_CHANGED') {
+          error.value = '上级组织已变化，请刷新后重新选择。'
+          await reload()
+          return
+        }
         if ([400, 401, 403, 404, 405, 422].includes(detail.status)) {
           const message = detail.originalMessage.toLowerCase()
           error.value = message.includes('cycle') || message.includes('own parent')

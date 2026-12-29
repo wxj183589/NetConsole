@@ -6,12 +6,15 @@ vi.mock('./client', () => ({ apiRequest: request }))
 
 describe('native organization creation', () => {
   it('dispatches one exact integer organization POST without coalescing', async () => {
-    const payload = { name: 'Station', kind: 'station' as const, parent_id: '9007199254740993' }
+    const payload = {
+      name: 'Station', kind: 'station' as const, parent_id: '9007199254740993',
+      expected_parent: { name: 'West', kind: 'other', parent_id: '9007199254740994' },
+    }
     const receipt = { site_id: 7, launch_id: 'a'.repeat(32), org_id: 9 }
     request.mockResolvedValue(receipt)
-    expect(await createIntegerCatalogOrganization('7', payload)).toEqual(receipt)
+    expect(await createIntegerCatalogOrganization('7', receipt.launch_id, payload)).toEqual(receipt)
     expect(request).toHaveBeenCalledTimes(1)
-    expect(request).toHaveBeenCalledWith('/api/v2/integer/catalog/organizations?site_id=7',
+    expect(request).toHaveBeenCalledWith('/api/v2/integer/catalog/organizations?site_id=7&requested_launch_id=' + receipt.launch_id,
       { method: 'POST', body: JSON.stringify(payload), coalesce: false })
   })
   it('dispatches one exact existing-organization PUT preserving full integer precision and nullable parent', async () => {

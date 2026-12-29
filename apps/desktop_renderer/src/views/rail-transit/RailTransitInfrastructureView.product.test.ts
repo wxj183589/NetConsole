@@ -134,7 +134,10 @@ describe('mature native organization workspace', () => {
     await enterCreate(wrapper)
     await button(wrapper, '保存').trigger('click'); await flushPromises()
     expect(m.create).toHaveBeenCalledTimes(1)
-    expect(m.create).toHaveBeenCalledWith(site, { name: 'New Station', kind: 'station', parent_id: highId })
+    expect(m.create).toHaveBeenCalledWith(site, launch, {
+      name: 'New Station', kind: 'station', parent_id: highId,
+      expected_parent: { name: 'Demo Station', kind: 'station', parent_id: 1 },
+    })
     expect(m.organizations.mock.calls.length).toBeGreaterThan(1)
     expect(m.list.mock.lastCall?.[1].organization).toBe(id)
     expect(wrapper.text()).toContain('已新增组织并重新读取实际资料')
@@ -152,9 +155,28 @@ describe('mature native organization workspace', () => {
     const wrapper=await open(); await flushPromises()
     await enterCreate(wrapper)
     await button(wrapper,'保存').trigger('click'); await flushPromises()
-    expect(m.create).toHaveBeenCalledWith(site,{name:'New Station',kind:'station',parent_id:highId})
+    expect(m.create).toHaveBeenCalledWith(site, launch, {
+      name: 'New Station', kind: 'station', parent_id: highId,
+      expected_parent: { name: 'Demo Station', kind: 'station', parent_id: 1 },
+    })
     expect(wrapper.text()).toContain('已新增组织并重新读取实际资料')
     expect(m.updateOrg).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+  it('refreshes a changed parent while keeping the station form open', async () => {
+    m.ready.mockResolvedValue({ ...ready, organization_create_enabled: true })
+    m.create.mockImplementationOnce(async () => {
+      m.organizations.mockResolvedValue(pages([orgRows[0], { ...orgRows[1], name: 'Renamed Station' }]))
+      throw new ApiRequestError('parent changed', 409, 'ORGANIZATION_PARENT_CHANGED')
+    })
+    const wrapper = await open(); await flushPromises()
+    await enterCreate(wrapper)
+    await button(wrapper, '保存').trigger('click'); await flushPromises()
+    expect(m.create).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('上级组织已变化，请刷新后重新选择。')
+    expect(wrapper.text()).toContain('Renamed Station')
+    expect(wrapper.text()).not.toContain('已新增组织并重新读取实际资料')
+    expect(button(wrapper, '保存').exists()).toBe(true)
     wrapper.unmount()
   })
   it('requires explicit confirmation and exact scoped empty organization readback before reporting removal', async () => {

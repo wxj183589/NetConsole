@@ -2929,16 +2929,37 @@ def open_v2_persistent_catalog(
             return {**binding,"created_site_id":encode_id(new_site),"restart_required":True}
 
         @app.post("/api/v2/integer/catalog/organizations")
-        def create_organization(response: Response, site_id: str, payload: object = Body(...)) -> dict:
+        def create_organization(request: Request, response: Response, site_id: str, requested_launch_id: str | None = None,
+                                payload: object = Body(...)) -> dict:
+            from netconsole.repositories.v2_integer_foundation import OrganizationParentConflict
+
             writer = write_scope(site_id, response, metadata=True)
-            if type(payload) is not dict or set(payload) != {"name", "kind", "parent_id"}:
+            fields = {"name", "kind", "parent_id"}
+            if type(payload) is not dict or set(payload) not in (fields, fields | {"expected_parent"}):
                 raise HTTPException(422, "organization payload must contain the native V2 fields", headers=_NO_STORE)
+            exact_parent = "expected_parent" in payload
+            if writer is runtime_metadata and not exact_parent:
+                raise HTTPException(422, "exact organization parent metadata required", headers=_NO_STORE)
+            if exact_parent and (requested_launch_id != launch_id or sorted(k for k, _ in request.query_params.multi_items())
+                                 != ["requested_launch_id", "site_id"]):
+                raise HTTPException(409, "organization creation scope changed", headers=_NO_STORE)
             try:
                 parent = _wire_optional_id(payload["parent_id"], allow_none=True)
-                if writer is runtime_metadata and parent is None:
-                    raise ValueError("invalid organization parent")
-                org_id = mutate(writer, lambda site: site.register_managed_organization(payload["name"], payload["kind"], parent)
-                                if writer is runtime_metadata else site.register_organization(payload["name"], payload["kind"], parent))
+                expected = None
+                if exact_parent:
+                    value = payload["expected_parent"]
+                    if (parent is None or type(value) is not dict or set(value) != {"name", "kind", "parent_id"}
+                            or type(value["name"]) is not str or type(value["kind"]) is not str):
+                        raise ValueError("exact organization parent metadata required")
+                    expected = (value["name"], value["kind"], _wire_optional_id(value["parent_id"], allow_none=True))
+                org_id = mutate(writer, lambda site: site.register_managed_organization(
+                    payload["name"], payload["kind"], parent, expected_parent=expected,
+                ) if writer is runtime_metadata else site.register_organization(
+                    payload["name"], payload["kind"], parent, expected_parent=expected,
+                ))
+            except OrganizationParentConflict as exc:
+                raise HTTPException(409, detail={"code": "ORGANIZATION_PARENT_CHANGED", "message": "上级组织已变化，请刷新后重新选择。"},
+                                    headers=_NO_STORE) from exc
             except (OSError, sqlite3.DatabaseError) as exc:
                 raise HTTPException(409, "persistent V2 Catalog write could not be committed", headers=_NO_STORE) from exc
             except ValueError as exc:

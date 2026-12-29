@@ -7,6 +7,7 @@ export interface IntegerOrganizationCreate {
   name: string
   kind: IntegerOrganizationKind
   parent_id: IntegerWireId
+  expected_parent: IntegerOrganizationExpectation
 }
 
 interface IntegerOrganizationReceipt {
@@ -17,10 +18,10 @@ interface IntegerOrganizationReceipt {
 
 /** The persistent owner, not the renderer, authorizes this single write. */
 export function createIntegerCatalogOrganization(
-  siteId: string, payload: IntegerOrganizationCreate,
+  siteId: string, launchId: string, payload: IntegerOrganizationCreate,
 ): Promise<IntegerOrganizationReceipt> {
   return apiRequest<IntegerOrganizationReceipt>(
-    `/api/v2/integer/catalog/organizations?site_id=${encodeURIComponent(siteId)}`,
+    `/api/v2/integer/catalog/organizations?site_id=${encodeURIComponent(siteId)}&requested_launch_id=${encodeURIComponent(launchId)}`,
     { method: 'POST', body: JSON.stringify(payload), coalesce: false },
   )
 }

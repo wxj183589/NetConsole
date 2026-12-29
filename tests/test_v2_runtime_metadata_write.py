@@ -1267,22 +1267,28 @@ def test_ordinary_organization_creation_http_scoped_parent_and_stable_readback(a
     previous=owner.static_receipt
     params={"site_id":str(site_id)}
     headers={"x-netconsole-session":"a"*32}
-    payload={"name":"Verified new station","kind":"station","parent_id":1}
+    with owner.hold_site() as (site, _, __), closing(site._open("static")) as db:
+        parent_name, = db.execute("SELECT name FROM organizations WHERE org_id=1").fetchone()
+    payload={"name":"Verified new station","kind":"station","parent_id":1,
+             "expected_parent":{"name":parent_name,"kind":"line","parent_id":None}}
+    create_params = {**params, "requested_launch_id": owner.launch_id}
     path="/api/v2/integer/catalog/organizations"
     with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,
             runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app, TestClient(app) as client:
         caps=client.get("/api/v2/integer/ready",headers=headers).json()
         assert caps["organization_create_enabled"] and not caps["write_enabled"]
-        assert client.post(path,params=params,json=payload).status_code==401
+        assert client.post(path,params=create_params,json=payload).status_code==401
         assert client.post(path,params={"site_id":str(8 if additive else 9)},headers=headers,json=payload).status_code==409
+        assert client.post(path,params=params,headers=headers,json=payload).status_code==409
+        assert client.post(path,params=create_params,headers=headers,json={k:v for k,v in payload.items() if k!="expected_parent"}).status_code==422
         for invalid in ({"parent_id":None},{"parent_id":9999},{"kind":"line"},{"kind":{}},{"org_id":20}):
-            assert client.post(path,params=params,headers=headers,json={**payload,**invalid}).status_code in (400,422)
+            assert client.post(path,params=create_params,headers=headers,json={**payload,**invalid}).status_code in (400,409,422)
         assert owner.static_receipt==previous
-        result=client.post(path,params=params,headers=headers,json=payload)
+        result=client.post(path,params=create_params,headers=headers,json=payload)
         assert result.status_code==200,result.text
         org_id=result.json()["org_id"]
         assert org_id>1
-        assert client.post(path,params=params,headers=headers,json=payload).status_code==400
+        assert client.post(path,params=create_params,headers=headers,json=payload).status_code==400
         assert client.put(f"{path}/{org_id}",params=params,headers=headers,json={"name":"move","parent_id":None}).status_code==404
         result=client.get(path,params=params,headers=headers)
         assert result.status_code==200
@@ -1297,6 +1303,69 @@ def test_ordinary_organization_creation_http_scoped_parent_and_stable_readback(a
                 org_id,"Verified new station","station",1)
             assert db.execute("SELECT line_org_id FROM site_profile").fetchall()==[(1,)]
     assert owner.static_receipt!=previous
+
+
+@pytest.mark.parametrize("change", ["rename", "move", "retire"])
+def test_organization_creation_rejects_changed_parent_without_publishing(admitted, change):
+    owner = admitted.owner
+    line = admitted.line
+    with owner.metadata_writer().open(runtime=owner) as writer:
+        parent = writer.mutate(lambda site: site.register_organization("Original parent", "other", line))
+        target = writer.mutate(lambda site: site.register_organization("New location", "other", line))
+        if change == "move":
+            foreign_line = writer.mutate(lambda site: site.register_organization("Other line", "line"))
+    previous = {"name": "Original parent", "kind": "other", "parent_id": line}
+    creation = {"name": "Confirmed station", "kind": "station", "parent_id": parent, "expected_parent": previous}
+    base = "/api/v2/integer/catalog/organizations"
+    query = {"site_id": "8"}
+    scoped = {**query, "requested_launch_id": owner.launch_id}
+    headers = {"x-netconsole-session": "a" * 32}
+    with catalog.open_v2_persistent_catalog(owner.enrollment, session_token="a" * 32, launch_id=owner.launch_id,
+            runtime_admission=owner, live_static_enrollment=owner.live_static_enrollment) as app, TestClient(app) as client:
+        if change == "move":
+            before_move = owner.static_receipt
+            cross_line = client.put(f"{base}/{parent}/move", params=scoped, headers=headers, json={
+                "expected": previous, "target_id": foreign_line,
+                "expected_target": {"name": "Other line", "kind": "line", "parent_id": None},
+            })
+            assert cross_line.status_code == 400 and "cross-line" in cross_line.json()["detail"]
+            assert owner.static_receipt == before_move
+            changed = client.put(f"{base}/{parent}/move", params=scoped, headers=headers, json={
+                "expected": previous, "target_id": target, "expected_target": {
+                    "name": "New location", "kind": "other", "parent_id": line,
+                },
+            })
+            current = {**previous, "parent_id": target}
+        else:
+            expectation = {"expected_name": "Original parent", "expected_kind": "other", "expected_parent_id": line}
+            if change == "rename":
+                changed = client.put(f"{base}/{parent}/rename", params=query, headers=headers,
+                                     json={**expectation, "name": "Renamed parent"})
+                current = {**previous, "name": "Renamed parent"}
+            else:
+                changed = client.request("DELETE", f"{base}/{parent}/retire", params=query, headers=headers, json=expectation)
+        assert changed.status_code == 200, changed.text
+
+        receipt = owner.static_receipt
+        files = {path: path.read_bytes() for path in (
+            admitted.marker, admitted.receipt_path, *admitted.site.directory.glob("*.sqlite3"),
+        )}
+        conflict = client.post(base, params=scoped, headers=headers, json=creation)
+        assert conflict.status_code == 409, conflict.text
+        assert conflict.json()["detail"]["code"] == "ORGANIZATION_PARENT_CHANGED"
+        assert owner.static_receipt == receipt
+        assert all(path.read_bytes() == snapshot for path, snapshot in files.items())
+        if change == "retire":
+            return
+
+        accepted = client.post(base, params=scoped, headers=headers, json={**creation, "expected_parent": current})
+        assert accepted.status_code == 200, accepted.text
+        org_id = accepted.json()["org_id"]
+
+    with admitted.admission().hold_site() as (site, _, __), closing(site._open("static")) as db:
+        assert db.execute("SELECT name,kind,parent_org_id FROM organizations WHERE org_id=?", (org_id,)).fetchone() == (
+            "Confirmed station", "station", parent,
+        )
 
 
 @pytest.mark.parametrize("has_backup",[False,True])
@@ -1349,7 +1418,12 @@ def test_ordinary_unused_organization_removal_keeps_exportable_highwater(admitte
             runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app, TestClient(app) as client:
         assert client.get("/api/v2/integer/ready",headers=headers).json()["organization_retire_unused_enabled"]
         def add(name,parent=1):
-            response=client.post(path,params=params,headers=headers,json={"name":name,"kind":"station","parent_id":parent})
+            organizations = client.get(path, params=params, headers=headers).json()["items"]
+            selected = next(row for row in organizations if row["org_id"] == parent)
+            response=client.post(path,params={**params,"requested_launch_id":owner.launch_id},headers=headers,json={
+                "name":name,"kind":"station","parent_id":parent,
+                "expected_parent":{"name":selected["name"],"kind":selected["kind"],"parent_id":selected["parent_org_id"]},
+            })
             assert response.status_code==200,response.text
             return response.json()["org_id"]
         unused=add("unused"); linked=add("linked"); parent=add("parent"); highest=add("child",parent)
@@ -1369,7 +1443,11 @@ def test_ordinary_unused_organization_removal_keeps_exportable_highwater(admitte
         assert add("new")>highest
         rows=client.get(path,params=params,headers=headers).json()["items"]
         assert next(row for row in rows if row["org_id"]==unused)["retired"] is True
-        assert client.post(path,params=params,headers=headers,json={"name":"forbidden","kind":"station","parent_id":unused}).status_code in (400,409)
+        blocked = client.post(path,params={**params,"requested_launch_id":owner.launch_id},headers=headers,json={
+            "name":"forbidden","kind":"station","parent_id":unused,
+            "expected_parent":{"name":"unused","kind":"station","parent_id":1},
+        })
+        assert blocked.status_code == 409 and blocked.json()["detail"]["code"] == "ORGANIZATION_PARENT_CHANGED"
         assert client.put(f"{path}/{unused}/rename",params=params,headers=headers,
             json={"name":"revive","expected_name":"unused","expected_kind":"station","expected_parent_id":1}).status_code==400
     restarted=(runtime.ProductRuntimeAdmission(f.selection,owner.static_receipt,"b"*32,verified_primary_anchor=f.proof)
