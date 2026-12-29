@@ -69,6 +69,7 @@ def require_resident_switch_completed(runtime, site, owner, *, activation_sha256
         or evidence.raw_receipt_sha256 is None for _, evidence in members
     ):
         raise PermissionError("resident switch recovery lacks a complete round of original observations")
+    return origin.rounds_completed
 
 
 def _require_resident_switch_ac_completed(site, origin, owner, activation_sha256):

@@ -241,6 +241,161 @@ def test_switch_claim_shape_requires_supported_siblings_and_active_predecessors(
         for field in ("quick_ping", "heartbeat", "mr_mesh_link"):
             assert not replace(active, plan=switch_plan | {field: [target]}).can_recover_in(other_launch)
             assert not replace(with_listener, plan=syslog_plan | {field: [target]}).can_recover_in(other_launch)
+    mr_cycle = {"cycle_id": "d" * 32, "targets": [target | {"role": "PRIMARY", "address": "192.0.2.1"}]}
+    assert not replace(active, plan=plan | {"mr_mesh_link": [target]}, mr_cycle=mr_cycle).can_recover_in(other_launch)
+    lldp = [row for row in plan["switch_targets"] if row["operation"] == _LLDP_OPERATION]
+    mixed = replace(active, plan=plan | {"switch_targets": lldp, "mr_mesh_link": [target]}, mr_cycle=mr_cycle)
+    assert mixed.can_recover_in(other_launch)
+    for action in ("START_PENDING", "RECOVERY_CLAIM", "STOP_REQUESTED"):
+        assert not replace(mixed, action=action).can_recover_in(other_launch)
+    for sibling, selected in ((AC_PLAN_FIELD, ac_plan[AC_PLAN_FIELD]), ("syslog_enabled", True),
+                              ("quick_ping", [target]), ("heartbeat", [target])):
+        candidate = replace(mixed, plan=mixed.plan | {sibling: selected}, switch_syslog_run_id=1)
+        assert not candidate.can_recover_in(other_launch)
+
+
+@pytest.mark.parametrize("gap", [None, "switch_raw", "mr_raw", "mr_history", "mr_endpoint", "stop_requested", "claim_reread"])
+def test_saved_switch_lldp_and_mr_recover_only_with_both_original_owners(
+    switch_runtime, cold_switch_launch, monkeypatch, gap,
+):
+    from netconsole.application.rail_transit import v2_persistent_mr_mesh_link as mesh
+    from netconsole.backend import v2_product_mr_mesh_approval as approval
+    from netconsole.backend import v2_product_mr_mesh_dispatch as dispatch
+    from netconsole.backend import v2_product_ssh_credentials as ssh
+    from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeMeshCoordinator
+    from netconsole.backend.v2_unattended_plan import parse_saved_unattended_plan
+    from netconsole.repositories.v2_integer_foundation import _MR_MESH_HISTORY_RANGE_DDL, _MR_MESH_LINK_DDL
+    from test_v2_persistent_mr_mesh_link import MR_MESH_COMMAND, _RESPONSE
+
+    f, guard, owners, payload, _, budget, sample = switch_runtime
+    enable_resident_journal(monkeypatch)
+    with closing(f.site._open("history", writable=True)) as db, db:
+        db.execute(_MR_MESH_LINK_DDL)
+        db.execute(_MR_MESH_HISTORY_RANGE_DDL)
+    for module in (mesh, approval, dispatch):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", admission.pin_persistent_windows_root)
+        monkeypatch.setattr(module, "_reserve_persistent_v2_collector", admission._reserve_persistent_v2_collector)
+    monkeypatch.setattr(mesh, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.setattr(ssh, "_protected_profile", local_source._protected_profile)
+    monkeypatch.setattr(ssh, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    monkeypatch.setattr(ssh, "protect_windows_data", lambda data, entropy: data[::-1])
+    monkeypatch.setattr(ssh, "unprotect_windows_data", lambda data, entropy: data[::-1])
+    publish = dispatch._publish_approved_empty_pair
+    monkeypatch.setattr(dispatch, "_publish_approved_empty_pair", lambda *a, **kw: publish(
+        *a, **kw, write_and_flush=lambda path, data: path.write_bytes(data),
+    ))
+
+    mr = f.site.register_device("Ground MR", kind="mr")
+    address = f.site.register_management_address(mr, "BACKUP", "192.0.2.81")
+    ssh.ProductSshCredentialStore(f.runtime).save(mr, address, ssh.SshConfiguration(22, "fixture", "synthetic"))
+    mr_commands = []
+
+    @contextmanager
+    def open_session(slot, *, credential_provider, **kwargs):
+        assert credential_provider(slot).slot == slot
+
+        def respond(command, **kwargs):
+            assert command == MR_MESH_COMMAND
+            mr_commands.append(slot.session_id)
+            return _RESPONSE.decode()
+
+        yield SimpleNamespace(host=slot.address, send_command_timing=respond)
+
+    monkeypatch.setattr(approval, "open_native_mr_mesh_ssh_session", open_session)
+
+    def with_mr(runtime, finite_owners):
+        return finite_owners | {"MR_MESH_LINK": ProductRuntimeMeshCoordinator(
+            runtime, "MR_MESH_LINK", budget=budget, sample=sample,
+        )}
+
+    lldp = next(row for row in payload["switch_targets"] if row["operation"] == _LLDP_OPERATION)
+    plan = {key: value for key, value in payload.items() if key != "syslog_revision"} | {
+        "switch_targets": [lldp | {"role": "BACKUP", "address": "192.0.2.69"}],
+        "mr_mesh_targets": [{"device_id": str(mr), "address_id": str(address)}],
+    }
+    start = plan | {"syslog_revision": None}
+    save_unattended_plan(f.site, parse_saved_unattended_plan(plan).repository_payload(f.site.site_id), None)
+    with _ground_requests(f.runtime, guard, owners=with_mr(f.runtime, owners)) as (app, request):
+        saved = request("GET", "/plan")
+        assert saved.status_code == 200 and saved.json()["plan"]["mr_mesh_targets"][0]["state"] == "READY"
+        response = request("POST", "/start", json=start)
+        assert response.status_code == 202, response.text
+        cycle = _wait(lambda: request("GET", "/status").json()["cycle"],
+                      lambda value: value["rounds_completed"] == 1 or value["state"] == "FAILED")
+        assert cycle["rounds_completed"] == 1, request("GET", "/status").text
+        _wait(app.state.probe_owned_shutdown, lambda value: value == "closed")
+    active = f.runtime.read_resident_plan_intent()
+    assert active.action == "ACTIVE" and len(guard.connections) == len(mr_commands) == 1
+    raw_files = {op: next((f.site.directory / "raw" / op).rglob("*.raw"))
+                 for op in ("switch_lldp", "mr_mesh_link")}
+    original_raw = {op: path.read_bytes() for op, path in raw_files.items()}
+
+    if gap in {"switch_raw", "mr_raw"}:
+        raw_files["switch_lldp" if gap == "switch_raw" else "mr_mesh_link"].write_bytes(b"changed fixture Raw")
+    elif gap == "mr_history":
+        with closing(f.site._open("history", writable=True)) as db, db:
+            db.execute("UPDATE collection_history_index SET observed_at_ns=observed_at_ns+1 WHERE operation='MR_MESH_LINK'")
+    elif gap == "mr_endpoint":
+        with closing(f.site._open("static", writable=True)) as db, db:
+            db.execute("UPDATE management_addresses SET address='192.0.2.82' WHERE address_id=?", (address,))
+    elif gap == "stop_requested":
+        f.runtime.append_resident_plan_event(
+            "STOP_REQUESTED", plan=active.plan, syslog_revision=None,
+            source_id=active.source_id, generation_id=active.generation_id, prior=active,
+        )
+
+    prior = f.runtime.read_resident_plan_intent()
+    before = _events(f.runtime)
+    origins = _origin_progress(f.site)
+    cold, cold_owners = cold_switch_launch()
+    if gap == "claim_reread":
+        append = cold.append_resident_plan_event
+
+        def append_with_raw_loss(action, **kwargs):
+            if action == "RECOVERY_CLAIM":
+                raw_files["mr_mesh_link"].write_bytes(b"changed after recovery preflight")
+            return append(action, **kwargs)
+
+        monkeypatch.setattr(cold, "append_resident_plan_event", append_with_raw_loss)
+    with _ground_requests(cold, guard, owners=with_mr(cold, cold_owners)) as (_, request):
+        if gap is None:
+            cycle = _wait(lambda: request("GET", "/status").json()["cycle"],
+                          lambda value: value["rounds_completed"] == 1 or value["state"] == "FAILED")
+            assert cycle["rounds_completed"] == 1, cycle
+            successor = cold.read_resident_plan_intent()
+            assert (successor.action, successor.plan, successor.launch_id) == ("ACTIVE", active.plan, cold.launch_id)
+            assert successor.switch_cycle_id != active.switch_cycle_id
+            assert successor.mr_cycle["targets"] == active.mr_cycle["targets"]
+            assert successor.mr_cycle["cycle_id"] != active.mr_cycle["cycle_id"]
+            assert request("POST", "/start", json=start).status_code == 409
+            assert len(guard.connections) == len(set(mr_commands)) == 2
+            assert {op: path.read_bytes() for op, path in raw_files.items()} == original_raw
+            assert [event["action"] for event in _events(cold)] == ["START_PENDING", "ACTIVE", "RECOVERY_CLAIM", "ACTIVE"]
+            _wait(lambda: request("POST", "/cycle/stop", json={"generation": cycle["generation"]}),
+                  lambda response: response.status_code == 200)
+        else:
+            status = request("GET", "/status").json()
+            blocked = "RESIDENT_SWITCH_ADMISSION_UNCONFIRMED" if gap == "claim_reread" else "RESIDENT_SWITCH_RECOVERY_BLOCKED"
+            assert status["cycle"]["fault"] == blocked
+            assert request("POST", "/start", json=start).status_code == 409
+            assert cold.read_resident_plan_intent() == prior and _events(cold) == before
+            observed_origins = _origin_progress(f.site)
+            if gap == "claim_reread":
+                assert observed_origins[:-1] == origins
+                assert observed_origins[-1][0] == cold.launch_id and observed_origins[-1][2:4] == (0, 0)
+                assert observed_origins[-1][4] is not None
+            else:
+                assert observed_origins == origins
+            assert len(guard.connections) == len(mr_commands) == 1
+            pending = gap in {"switch_raw", "mr_history"}
+            stopped = _wait(lambda: request("POST", "/stop"),
+                            lambda response: response.status_code == (202 if pending else 200))
+            if pending:
+                assert stopped.json()["state"] == "DRAIN_PENDING"
+                intent = cold.read_resident_plan_intent()
+                assert intent.action == "STOP_REQUESTED"
+                assert (intent.switch_cycle_id, intent.mr_cycle) == (active.switch_cycle_id, active.mr_cycle)
+    assert (cold.read_resident_plan_intent() is None) == (gap not in {"switch_raw", "mr_history"})
 
 
 @pytest.fixture
