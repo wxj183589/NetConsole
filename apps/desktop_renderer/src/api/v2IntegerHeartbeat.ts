@@ -71,6 +71,7 @@ export interface IntegerHeartbeatCurrent extends IntegerHeartbeatCurrentTarget {
   rtt_ms?: number | null
   timeout_ms?: number
   receipt_sha256?: string
+  fresh_for_ms?: number | null
 }
 
 export interface IntegerHeartbeatCurrentReadback extends Omit<IntegerHeartbeatBinding, 'run_id'> {
@@ -273,8 +274,12 @@ export async function getIntegerHeartbeatCurrent(
       .some(id => integerHeartbeatIdText(id) === null)
     || (target.role !== 'PRIMARY' && target.role !== 'BACKUP')
   )) throw new Error('Heartbeat Current target selection is invalid')
+  const wireTargets = targets.map(target => ({
+    device_id: integerHeartbeatIdText(target.device_id), address_id: integerHeartbeatIdText(target.address_id),
+    source_id: integerHeartbeatIdText(target.source_id), generation_id: integerHeartbeatIdText(target.generation_id), role: target.role,
+  }))
   const response = await apiRequest<IntegerHeartbeatCurrentReadback>(heartbeatPath(scope, 'current'), {
-    method: 'POST', body: JSON.stringify({ targets }), signal, coalesce: false,
+    method: 'POST', body: JSON.stringify({ targets: wireTargets }), signal, coalesce: false,
   })
   assertBinding(scope, { ...response, run_id: null }, true)
   if (!Array.isArray(response.current) || response.current.length !== targets.length || response.count !== targets.length) {
@@ -288,7 +293,7 @@ export async function getIntegerHeartbeatCurrent(
   const seen = new Set<string>()
   const currentFields = new Set([
     'device_id', 'address_id', 'role', 'source_id', 'generation_id', 'status', 'run_id', 'sequence',
-    'target', 'received_at', 'probe_sequence', 'rtt_ms', 'timeout_ms', 'receipt_sha256',
+    'target', 'received_at', 'probe_sequence', 'rtt_ms', 'timeout_ms', 'receipt_sha256', 'fresh_for_ms',
   ])
   for (const row of response.current) {
     if (!row || typeof row !== 'object') throw new Error('Host returned an invalid Heartbeat Current row')
@@ -301,9 +306,10 @@ export async function getIntegerHeartbeatCurrent(
     if (row.status === 'UNKNOWN') {
       if (Object.keys(row).length !== 6) throw new Error('Host returned an invalid unknown Heartbeat Current row')
     } else if (!integerHeartbeatIdText(row.run_id) || !integerHeartbeatIdText(row.sequence)
-      || typeof row.target !== 'string' || !row.target || typeof row.received_at !== 'string'
+      || typeof row.target !== 'string' || !row.target || typeof row.received_at !== 'string' || !Number.isFinite(Date.parse(row.received_at))
       || integerHeartbeatIdText(row.probe_sequence) === null && row.probe_sequence !== 0
       || !Number.isInteger(row.timeout_ms) || row.timeout_ms! < 1 || row.timeout_ms! > 60_000
+      || (row.fresh_for_ms !== null && (!Number.isInteger(row.fresh_for_ms) || row.fresh_for_ms! < 0 || row.fresh_for_ms! > 0x7fffffff))
       || (row.status === 'REPLY'
         ? typeof row.rtt_ms !== 'number' || !Number.isFinite(row.rtt_ms) || row.rtt_ms < 0
         : row.rtt_ms !== null)

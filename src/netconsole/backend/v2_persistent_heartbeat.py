@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from concurrent.futures import Future, TimeoutError, CancelledError
-from time import monotonic
+from time import monotonic, time_ns
 import sqlite3
 from threading import Event, RLock
 
@@ -12,6 +12,7 @@ from netconsole.backend.electron_integer_heartbeat import IntegerHeartbeatDeskto
 from netconsole.backend.v2_product_heartbeat_approval import ProductHeartbeatFactory
 from netconsole.backend.v2_persistent_collection_admission import _QUEUE_START_SECONDS, _RAW_LIMIT, catalog_collection_job_id
 from netconsole.core.v2_collection_scheduler import ScheduleAdmission, CollectionPrelaunchResourceBlocked
+from netconsole.core.v2_history_index_scope import history_epoch_millis
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
 
@@ -456,6 +457,20 @@ def install_persistent_heartbeat_routes(
                     read_native_heartbeat_current,
                 )
                 current_rows = read_native_heartbeat_current(site, tuple(targets))
+            from netconsole.backend.v2_product_runtime_heartbeat import _PERIOD_MS
+
+            now_ms = time_ns() // 1_000_000
+            for row in current_rows:
+                for key in ("device_id", "address_id", "source_id", "generation_id", "run_id", "sequence"):
+                    if key in row:
+                        row[key] = encode_id(row[key])
+                if row["status"] != "UNKNOWN":
+                    if row["probe_sequence"] != 0:
+                        row["probe_sequence"] = encode_id(row["probe_sequence"])
+                    age_ms = now_ms - history_epoch_millis(row["received_at"])
+                    # Use the Heartbeat freshness policy against the native probe cadence.
+                    ttl_ms = max(5_000, 3 * _PERIOD_MS + row["timeout_ms"])
+                    row["fresh_for_ms"] = max(0, ttl_ms - age_ms) if age_ms >= 0 else None
         except PermissionError:
             raise HTTPException(403, "Heartbeat Current target is outside the enrolled runtime", headers=_NO_STORE) from None
         except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):

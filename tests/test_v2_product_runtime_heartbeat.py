@@ -212,6 +212,9 @@ def test_unattended_periodic_heartbeat_only_preserves_verified_round(monkeypatch
 
 
 def test_unattended_cycle_local_stop_drains_exact_single_heartbeat(monkeypatch, tmp_path, enrolled):  # noqa: F811
+    from netconsole.backend import v2_persistent_heartbeat as heartbeat_routes
+    from netconsole.core.v2_history_index_scope import history_epoch_millis
+
     entered, exited = Event(), Event()
     owned, _, _, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled, extra_devices=True)
 
@@ -266,11 +269,22 @@ def test_unattended_cycle_local_stop_drains_exact_single_heartbeat(monkeypatch, 
             facts = client.get(base + "heartbeat/facts", params=scope, headers=headers).json()
             assert facts["count"] == 1
             fact = facts["facts"][0]
-            current = client.post(base + "heartbeat/current", params=scope, headers=headers, json={"targets": [{
+            targets = {"targets": [{
                 key: str(fact[key]) for key in ("device_id", "address_id", "source_id", "generation_id")
-            } | {"role": fact["role"]}]})
-            assert current.status_code == 200, current.text
-            assert current.json()["current"][0]["status"] == "REPLY"
+            } | {"role": fact["role"]}]}
+            stamp_ms = history_epoch_millis(_STAMP)
+
+            def read_current(age_ms):
+                monkeypatch.setattr(heartbeat_routes, "time_ns", lambda: (stamp_ms + age_ms) * 1_000_000)
+                response = client.post(base + "heartbeat/current", params=scope, headers=headers, json=targets)
+                assert response.status_code == 200, response.text
+                return response.json()["current"][0]
+
+            fresh = read_current(4_999)
+            assert (fresh["status"], fresh["fresh_for_ms"]) == ("REPLY", 1)
+            assert read_current(5_000) == {**fresh, "fresh_for_ms": 0}
+            assert read_current(-1) == {**fresh, "fresh_for_ms": None}
+            assert client.get(base + "heartbeat/facts", params=scope, headers=headers).json() == facts
         finally:
             _wait(lambda: client.post(base + "unattended/stop", params=scope, headers=headers).status_code == 200)
 
