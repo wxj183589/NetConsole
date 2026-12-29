@@ -42,6 +42,14 @@ def management_address_period_schema_present(db) -> bool:
     return True
 
 
+def management_address_is_closed(db, address_id: int) -> bool:
+    """Check eligibility of an already matched address in the caller's Static snapshot."""
+    return management_address_period_schema_present(db) and db.execute(
+        "SELECT 1 FROM management_address_periods WHERE address_id=? AND closed_at_ns IS NOT NULL",
+        (address_id,),
+    ).fetchone() is not None
+
+
 def change_switch_primary_address(
     site: "IntegerSite", device_id: int, *, expected_address_id: int, expected_address: str,
     replacement_address: str, allow_period_schema: bool = False,

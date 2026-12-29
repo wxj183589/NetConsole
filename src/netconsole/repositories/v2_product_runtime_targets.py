@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from ipaddress import ip_address
 
 from netconsole.core.v2_integer_identity import require_id
+from netconsole.repositories.v2_persistent_management_address import management_address_is_closed
 from netconsole.repositories.v2_persistent_quick_ping_admission import QuickPingAdmission, _admit_under_held_pins
 
 
@@ -23,6 +24,7 @@ def resolve_runtime_target(site, device_id: int, address_id: int, *, source_id: 
     require_id(device_id)
     require_id(address_id)
     with site.transaction_guard(), closing(site._open("static")) as db:
+        db.execute("BEGIN")
         rows = db.execute(
             """SELECT d.device_id,a.address_id,b.source_id,b.generation_id,b.local_device_id,
                       a.role,a.address,d.kind
@@ -34,8 +36,10 @@ def resolve_runtime_target(site, device_id: int, address_id: int, *, source_id: 
                                       WHERE g.source_id=b.source_id)
                LIMIT 2""", (device_id, address_id, require_id(source_id), require_id(generation_id)),
         ).fetchall()
-    if len(rows) != 1:
-        raise PermissionError("runtime target has no unique current registered source binding")
+        if len(rows) != 1:
+            raise PermissionError("runtime target has no unique current registered source binding")
+        if management_address_is_closed(db, address_id):
+            raise PermissionError("runtime target management address is closed")
     target = RuntimeCollectionTarget(*rows[0])
     address = ip_address(target.address)
     if str(address) != target.address or address.is_unspecified or address.is_multicast:
@@ -60,13 +64,14 @@ def preview_runtime_target(site, device_id: int, address_id: int):
     require_id(device_id)
     require_id(address_id)
     with site.transaction_guard(), closing(site._open("static")) as db:
+        db.execute("BEGIN")
         row = db.execute(
             """SELECT d.device_id,a.address_id,a.role,a.address,d.kind
                FROM management_addresses a JOIN devices d USING(device_id)
                WHERE d.device_id=? AND a.address_id=? AND d.retired=0""", (device_id,address_id),
         ).fetchone()
-    if row is None:
-        raise PermissionError("selected management address is not current")
+        if row is None or management_address_is_closed(db, address_id):
+            raise PermissionError("selected management address is not current")
     address = ip_address(row[3])
     if str(address) != row[3] or address.is_unspecified or address.is_multicast:
         raise PermissionError("selected address is not a usable canonical management address")

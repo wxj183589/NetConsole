@@ -21,6 +21,7 @@ from netconsole.repositories.v2_integer_foundation import (
     _with_config_save_force,
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
+from netconsole.repositories.v2_persistent_management_address import management_address_is_closed
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +64,7 @@ class ClaimedQuickPingDispatch:
 
 def _current_target_address(site: _ReadOnlySite, request: QuickPingAdmission) -> str | None:
     with site.transaction_guard(), closing(site._open("static")) as db:
+        db.execute("BEGIN")
         row = db.execute(
             """SELECT a.address FROM management_addresses AS a JOIN devices AS d USING(device_id)
                WHERE a.address_id=? AND d.device_id=? AND a.role=? AND d.retired=0
@@ -73,7 +75,7 @@ def _current_target_address(site: _ReadOnlySite, request: QuickPingAdmission) ->
             (request.address_id, request.device_id, request.role,
              request.generation_id, request.source_id, request.source_id, request.generation_id),
         ).fetchone()
-        return row[0] if row else None
+        return row[0] if row is not None and not management_address_is_closed(db, request.address_id) else None
 
 
 def _unused_quick_ping_admission(site: _ReadOnlySite, request: QuickPingAdmission) -> bool:

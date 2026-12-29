@@ -9,6 +9,7 @@ import pytest
 
 from netconsole.application.rail_transit.v2_static_catalog_upgrade import compare_static_upgrade
 from netconsole.backend import v2_persistent_catalog_writer as writer
+from netconsole.core.v2_integer_identity import SourceDeviceKey
 from netconsole.core.v2_static_snapshot_validation import (
     MANAGEMENT_ADDRESS_PERIOD_SNAPSHOT_SCHEMA, preflight_static_snapshot,
 )
@@ -16,6 +17,12 @@ from netconsole.repositories import v2_persistent_management_address as addresse
 from netconsole.repositories.v2_integer_foundation import (
     DeviceEditConflict, PersistentIntegerSite, StaticSnapshotCapacityError, initialize_integer_site_from_snapshot,
 )
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    admit_collection_task, finish_collection_task, read_collection_history, read_exact_persisted_task_raw_evidence,
+    transition_collection_task,
+)
+from netconsole.repositories.v2_persistent_quick_ping_admission import QuickPingAdmission, _admit_under_held_pins
+from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target, resolve_runtime_target
 from test_v2_runtime_metadata_write import admitted as runtime_fixture
 
 admitted = runtime_fixture
@@ -131,6 +138,66 @@ def test_snapshot_round_trip_preserves_periods_and_upgrade_does_not_replace_them
         compare_static_upgrade(old_snapshot, snapshot, site_id=8, allow_existing=True)
     with pytest.raises(ValueError, match="cannot change management address periods"):
         compare_static_upgrade(snapshot, old_snapshot, site_id=8, allow_existing=True)
+
+
+def test_closed_address_rejects_new_targets_but_exact_task_history_and_raw_remain(admitted):
+    owner = admitted.owner
+    device = admitted.device
+
+    def bind_source(site):
+        source_id = site.register_source("simulated collector")
+        generation_id = site.enroll_source_generation(source_id)
+        site.bind_source_device(SourceDeviceKey(source_id, generation_id, 41), device)
+        return source_id, generation_id
+
+    with owner.metadata_writer().open(runtime=owner) as writer_session:
+        source, generation = writer_session.mutate(bind_source)
+        backup_id = writer_session.mutate(
+            lambda site: site.register_management_address(device, "BACKUP", "192.0.2.10"),
+        )
+    source_scope = {"source_id": source, "generation_id": generation}
+    payload = b"synthetic LLDP observation"
+    receipt = json.dumps({"kind": "switch-lldp", "raw_sha256": sha256(payload).hexdigest()}).encode()
+    digest = sha256(receipt).hexdigest()
+    with owner.hold_site() as (site, _, __):
+        assert preview_runtime_target(site, device, 1).address == "192.0.2.1"
+        assert resolve_runtime_target(site, device, 1, **source_scope).local_device_id == 41
+        task = admit_collection_task(
+            site, operation="SWITCH_LLDP", session_id=9001, device_id=device, address_id=1,
+            role="PRIMARY", admitted_at_ns=10, **source_scope,
+        )
+        transition_collection_task(site, task, expected="ADMITTED", state="RUNNING")
+        locator = "switch_lldp/session-9001/1.raw"
+        raw_path = site.directory / "raw" / locator
+        raw_path.parent.mkdir(parents=True)
+        raw_path.write_bytes(payload)
+        raw_path.with_suffix(".receipt").write_bytes(receipt)
+        finish_collection_task(
+            site, task, outcome="OBSERVED", fact_count=1, raw_receipt_sha256=digest, raw_file_id="b" * 32,
+            receipt_file_id="c" * 32, raw_locator=locator, observed_at_ns=11,
+        )
+        original = read_exact_persisted_task_raw_evidence(site, task.task_id, task.session_id, digest)
+
+    new_id = _change(admitted)
+    reopened = admitted.admission()
+    with reopened.hold_site() as (site, _, __):
+        with pytest.raises(PermissionError, match="selected management address is not current"):
+            preview_runtime_target(site, device, 1)
+        with pytest.raises(PermissionError, match="management address is closed"):
+            resolve_runtime_target(site, device, 1, **source_scope)
+        quick_ping = QuickPingAdmission(site.site_id, 1, source, generation, device, 1, "PRIMARY")
+        with pytest.raises(ValueError, match="approved Quick Ping target or address is not current"):
+            _admit_under_held_pins(site, quick_ping, approved_address="192.0.2.1")
+        with closing(site._open("tasks")) as db:
+            assert db.execute("SELECT task_id FROM tasks").fetchall() == [(task.task_id,)]
+        assert preview_runtime_target(site, device, new_id).address == "192.0.2.2"
+        assert resolve_runtime_target(site, device, new_id, **source_scope).address == "192.0.2.2"
+        assert resolve_runtime_target(site, device, backup_id, **source_scope).role == "BACKUP"
+        assert read_collection_history(site, operation="SWITCH_LLDP", device_id=device, address_id=new_id) == ()
+        assert read_collection_history(site, operation="SWITCH_LLDP", device_id=device, address_id=1) == (original[0],)
+        assert read_exact_persisted_task_raw_evidence(site, task.task_id, task.session_id, digest) == original
+        with pytest.raises(PermissionError, match="task/receipt scope changed"):
+            read_exact_persisted_task_raw_evidence(site, task.task_id, task.session_id + 1, digest)
 
 
 def test_snapshot_validation_rejects_rebinding_a_successor(admitted):
