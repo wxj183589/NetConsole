@@ -265,6 +265,71 @@ describe('AC FIT-AP history events consumer', () => {
     vi.restoreAllMocks()
   })
 
+  it('replays an older event from the selected window and discards late pages and Raw from the old window', async () => {
+    const dayMs = 86_400_000
+    const beforeMs = 1_780_086_400_000
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(beforeMs)
+    const eventFromTwoDaysAgo = {
+      ...event, ap_name: 'AP-older', observed_at_ns: String(BigInt(beforeMs - 2 * dayMs) * 1_000_000n),
+      previous_task_id: '50', task_id: '51', previous_session_id: '60', session_id: '61',
+      previous_raw_receipt_sha256: 'e'.repeat(64), raw_receipt_sha256: 'f'.repeat(64),
+    }
+    const olderCursor = { observed_at_ns: eventFromTwoDaysAgo.observed_at_ns, task_id: eventFromTwoDaysAgo.task_id }
+    const wrapper = await openHistory({ ...first, events: [event] })
+    const read = vi.mocked(getAcFitApHistoryEventPage)
+    let finishOldPage!: (value: AcFitApHistoryEventPage) => void
+    read.mockImplementationOnce(() => new Promise(resolve => { finishOldPage = resolve }))
+      .mockResolvedValueOnce({ ...first, events: [eventFromTwoDaysAgo], unresolved: [], next_cursor: olderCursor })
+      .mockResolvedValueOnce(second)
+    let finishOldRaw!: (value: Uint8Array) => void
+    const readRaw = vi.mocked(getV2PersistedTaskRawEvidence).mockReset()
+      .mockImplementationOnce(() => new Promise(resolve => { finishOldRaw = resolve }))
+      .mockResolvedValueOnce(raw({ 'display wlan ap all': 'older previous inventory' }))
+      .mockResolvedValueOnce(raw({ 'display wlan ap all': 'older current inventory' }))
+    try {
+      const range = wrapper.get<HTMLSelectElement>('select')
+      expect(range.element.value).toBe('1')
+      expect(read.mock.calls[0]?.[1]).toMatchObject({ fromNs: beforeMs - dayMs, beforeNs: beforeMs })
+      await wrapper.get('[data-testid=ac-fit-ap-history-current-raw]').trigger('click')
+      await wrapper.get('.event-actions button').trigger('click')
+      await range.setValue('7')
+      expect(readRaw.mock.calls[0]?.[4]?.aborted).toBe(true)
+      expect(read.mock.calls[1]?.[1].signal?.aborted).toBe(true)
+      expect(read.mock.calls[2]?.[1]).toMatchObject({ fromNs: beforeMs - 7 * dayMs, beforeNs: beforeMs, after: undefined })
+      finishOldPage({ ...second, unresolved: [{ task_id: '99', reason: 'LATE_OLD_PAGE' }] })
+      finishOldRaw(raw({ 'display wlan ap all': 'late old Raw' }))
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('LATE_OLD_PAGE')
+      expect(wrapper.find('[data-testid=ac-fit-ap-history-raw-preview]').exists()).toBe(false)
+      expect(wrapper.findAll('[data-testid=ac-fit-ap-history-current-raw]')).toHaveLength(1)
+
+      clock.mockReturnValue(beforeMs + dayMs)
+      await wrapper.get('.event-actions button').trigger('click')
+      await flushPromises()
+      expect(read.mock.calls[3]?.[1]).toMatchObject({ fromNs: beforeMs - 7 * dayMs, beforeNs: beforeMs, after: olderCursor })
+      const scope = { siteId: '1', launchId: 'a'.repeat(32) }
+      await wrapper.get('[data-testid=ac-fit-ap-history-previous-raw]').trigger('click')
+      await flushPromises()
+      expect(readRaw).toHaveBeenNthCalledWith(2, scope, '50', '60', 'e'.repeat(64), expect.any(AbortSignal))
+      expect(wrapper.get('[data-testid=ac-fit-ap-history-raw-preview] pre').text()).toBe('older previous inventory')
+      await wrapper.get('[data-testid=ac-fit-ap-history-current-raw]').trigger('click')
+      await flushPromises()
+      expect(readRaw).toHaveBeenNthCalledWith(3, scope, '51', '61', 'f'.repeat(64), expect.any(AbortSignal))
+      expect(wrapper.get('[data-testid=ac-fit-ap-history-raw-preview] pre').text()).toBe('older current inventory')
+
+      read.mockResolvedValueOnce(second)
+      await range.setValue('31')
+      await flushPromises()
+      expect(read.mock.calls[4]?.[1]).toMatchObject({
+        fromNs: beforeMs - 30 * dayMs, beforeNs: beforeMs + dayMs, after: undefined,
+      })
+      expect(wrapper.find('[data-testid=ac-fit-ap-history-raw-preview]').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+      clock.mockRestore()
+    }
+  })
+
   it('aborts an in-flight request when AC target changes', async () => {
     let signal: AbortSignal | undefined
     vi.mocked(getAcFitApHistoryEventPage).mockImplementation((_target, options) => {

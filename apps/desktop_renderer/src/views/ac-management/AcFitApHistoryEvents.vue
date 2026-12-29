@@ -17,6 +17,7 @@ const props = defineProps<{
 const inventoryCommand = 'display wlan ap all'
 const connectionRecordCommand = 'display wlan ap all connection-record'
 const rawPreviewLimit = 8192
+const dayMs = 86_400_000
 type RawCommand = typeof inventoryCommand | typeof connectionRecordCommand
 
 const visible = ref(false)
@@ -33,6 +34,7 @@ const rawPage = computed(() => rawOutput.value?.slice(rawOffset.value, rawOffset
 const connectionObservation = ref<AcFitApConnectionObservation['record']>()
 const rawLoading = ref(false)
 const rawError = ref('')
+const days = ref(1)
 const fromNs = ref<number>()
 const beforeNs = ref<number>()
 let controller: AbortController | undefined
@@ -63,8 +65,9 @@ async function load(next = false) {
     if (!next) {
       clearRaw()
       pages.value = []
+      page.value = undefined
       beforeNs.value = Date.now()
-      fromNs.value = beforeNs.value - 24 * 60 * 60 * 1000
+      fromNs.value = beforeNs.value - days.value * dayMs
     }
     if (fromNs.value === undefined || beforeNs.value === undefined) return
     const result = await getAcFitApHistoryEventPage({
@@ -180,6 +183,10 @@ async function openConnectionRecord(event: AcFitApHistoryEvent) {
   }
 }
 
+watch(days, () => {
+  if (visible.value) void load()
+})
+
 watch(visible, value => {
   if (!value) clearRaw()
 })
@@ -207,6 +214,14 @@ onBeforeUnmount(() => {
 <template>
   <el-button data-testid="ac-fit-ap-history-events-open" @click="open">查询 AC/FIT-AP 历史</el-button>
   <el-dialog v-model="visible" title="AC/FIT-AP 历史" width="min(960px, 92vw)">
+    <label v-if="visible" class="history-range">
+      观测范围
+      <select v-model.number="days">
+        <option :value="1">近 24 小时</option>
+        <option :value="7">近 7 天</option>
+        <option :value="31">近 31 天</option>
+      </select>
+    </label>
     <div v-loading="loading" data-testid="ac-fit-ap-history-events">
       <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
       <p class="coverage-note">仅使用完整已提交快照和 Raw 回执生成 APID 明确的状态变化。AP 缺席不会生成离线事件；来源或 generation 改变时会列为无法确认。</p>
@@ -282,6 +297,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.history-range { display: inline-flex; align-items: center; gap: 8px; margin-bottom: 12px; }
 .coverage-note { color: var(--el-text-color-secondary); line-height: 1.5; margin: 0 0 12px; }
 .event-evidence, .event-unresolved { margin-top: 14px; overflow-wrap: anywhere; }
 .event-evidence h4, .event-unresolved h4 { margin: 0 0 6px; }
