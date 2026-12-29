@@ -247,6 +247,10 @@ async function load(next=false, allAddresses=false) {
   if(next&&!cursor)return
   const previousItems = items.value
   const previousCursor = formalCursor.value
+  const previousRawPreview = rawPreview.value
+  const previousSwitchHistory = switchHistory.value
+  const previousSwitchHistoryError = switchHistoryError.value
+  const previousRawSaveNotice = rawSaveNotice.value
   reset(); formalCursor.value=cursor; const current=epoch
   state.value = 'loading'
   error.value = ''
@@ -277,9 +281,13 @@ async function load(next=false, allAddresses=false) {
     state.value = 'ready'
   } catch (cause) {
     if(current!==epoch)return
-    if(next){
+    if(previousItems.length || previousCursor !== null || previousRawPreview || previousSwitchHistory){
       items.value=previousItems
       formalCursor.value=previousCursor
+      rawPreview.value=previousRawPreview
+      switchHistory.value=previousSwitchHistory
+      switchHistoryError.value=previousSwitchHistoryError
+      rawSaveNotice.value=previousRawSaveNotice
     }
     state.value = 'error'
     error.value = cause instanceof Error ? cause.message : '统一采集历史读取失败'
