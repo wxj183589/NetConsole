@@ -16,6 +16,7 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
 from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite, initialize_integer_site
 from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt
+from test_v2_runtime_metadata_write import admitted  # noqa:F401
 from test_v2_static_catalog_native_roundtrip import _add_schema9_vehicle_assignment
 
 
@@ -167,6 +168,62 @@ def test_selected_static_preview_keeps_declared_vehicle_package_schema(session):
             ]
         assert imported.export_static_snapshot(include_collection_config=True) == session.incoming
     assert all((session.root/path).read_bytes() == data for path, data in session.before.items())
+
+
+def test_selected_upgrade_adds_first_exact_vehicle_assignment(admitted, monkeypatch, tmp_path):
+    from netconsole.application.rail_transit import v2_static_catalog_upgrade as upgrade
+    from netconsole.backend.v2_persistent_catalog_writer import _static_snapshot
+    from netconsole.repositories.v2_integer_foundation import initialize_integer_site_from_snapshot
+    from netconsole.repositories.v2_static_catalog_export import export_static_catalog
+
+    owner, site = admitted.owner, admitted.site
+    prior = owner.static_receipt
+    base = _static_snapshot(site)
+    other_stores = {path: path.read_bytes() for path in site.directory.glob("*.sqlite3") if path.name != "static.sqlite3"}
+    source_root = tmp_path / "vehicle-source"
+    source_root.mkdir()
+    source = initialize_integer_site_from_snapshot(source_root, site.site_id, base)
+    yard = source.register_organization("Synthetic yard", "parking_yard", parent_id=admitted.line)
+    vehicle = source.register_vehicle("Vehicle-001", home_org_id=yard)
+    _add_schema9_vehicle_assignment(source, yard, vehicle)
+    target = _static_snapshot(source)
+    package = upgrade.create_static_upgrade(base, target, site_id=site.site_id)
+    assert json.loads(package)["schema"] == 9
+    download = tmp_path / "Selected"
+    download.mkdir()
+    path = download / "车辆设备地址升级.json"
+    path.write_bytes(package)
+
+    @contextmanager
+    def pin(folder):
+        assert folder == download
+        yield SimpleNamespace(canonical_root=folder, volume_id=prior.root_volume_id,
+                              file_id=folder.stat().st_ino.to_bytes(16, "little").hex(),
+                              api=admitted.Native(), acl=admitted.Acl())
+
+    monkeypatch.setattr(selected, "pin_selected_windows_directory", pin)
+    actions = _SelectedStaticActions(operator=admitted.control.parent, receipt=prior,
+                                     capture=lambda: _static_snapshot(site), verify_owner=lambda: True, runtime=owner)
+
+    def command(name, **fields):
+        output = StringIO()
+        message = {"command": name, "request_id": "a" * 32, "site_id": site.site_id, "launch_id": owner.launch_id, **fields}
+        assert actions.command(message, site_id=site.site_id, launch_id=owner.launch_id, output=output)
+        return json.loads(output.getvalue())
+
+    review = command("preview-selected-static-upgrade", path=str(path))
+    assert review["status"] == "preview", review
+    assert review["preview"]["counts"] == {"organizations": 1, "vehicles": 1, "devices": 1,
+                                             "management_addresses": 1, "vehicle_device_address_assignments": 1}
+    assert _static_snapshot(site) == base and owner.static_receipt == prior
+    assert command("apply-selected-static-upgrade", preview_id=review["preview_id"])["status"] == "imported"
+    assert command("apply-selected-static-upgrade", preview_id=review["preview_id"])["status"] == "failed"
+    assert command("preview-selected-static-upgrade", path=str(path))["status"] == "unchanged"
+    reopened = admitted.admission()
+    assert reopened.static_receipt.static_snapshot_sha256 == sha256(target).hexdigest()
+    with reopened.hold_site() as (current, _, __):
+        assert export_static_catalog(current, site_id=site.site_id) == target
+    assert all(path.read_bytes() == data for path, data in other_stores.items())
 
 
 def test_selected_import_rejects_changed_file_identity_or_unenrolled_session(session):

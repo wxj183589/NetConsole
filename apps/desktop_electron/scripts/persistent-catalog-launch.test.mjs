@@ -244,7 +244,8 @@ async function withStaticImportWire(context, preview, run) {
     commands.push(command)
     if (commands.length === 1) emit({ event: 'listening', port: server.address().port, site_id: '8',
       site_choices: ['8'], requested_launch_id: command.launch_id, launch_id: command.launch_id,
-      selected_static_export: true, selected_static_import: true, import_site_id: approvedSiteId, import_preview: preview })
+      selected_static_export: true, selected_static_import: true, selected_static_upgrade: true,
+      import_site_id: approvedSiteId, import_preview: preview })
     else requests.emit('command', command)
   }
   child.stdin.end = () => child.emit('close', 1, null)
@@ -380,6 +381,22 @@ test('schema-9 child protocol rejects mismatched sites and malformed import rece
       assert.equal(await reply, 'unconfirmed')
     })
   }
+})
+
+test('selected Static upgrade accepts exact vehicle address assignment counts', async context => {
+  await withStaticImportWire(context, vehiclePreview, async ({ launch, commands, emit, child }) => {
+    const owned = await launch()
+    const selected = owned.previewSelectedStaticUpgrade('D:\\Downloads\\Upgrade.json')
+    const request = commands.at(-1)
+    assert.equal(request.command, 'preview-selected-static-upgrade')
+    const preview = { site_id: owned.siteId, base_snapshot_sha256: 'b'.repeat(64), target_snapshot_sha256: 'c'.repeat(64),
+      counts: { organizations: 1, vehicles: 1, devices: 1, management_addresses: 1, vehicle_device_address_assignments: 1 } }
+    emit({ event: 'static-upgrade-preview', request_id: request.request_id, status: 'preview',
+      preview_id: request.request_id, preview })
+    child.emit('exit', 0, null)
+    child.emit('close', 0, null)
+    assert.deepEqual(await selected, { previewId: request.request_id, preview })
+  })
 })
 
 test('FIT-AP preparation and cancellation timeouts require exact private drain proof', { timeout: 6000 }, async context => {

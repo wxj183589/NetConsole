@@ -168,7 +168,7 @@ def _read_selected_upgrade(path,*,operator,runtime,capture):
             raise ValueError("selected upgrade base does not match the current exact enrolled Static")
         from netconsole.core.v2_static_snapshot_validation import AC_UNATTENDED_SNAPSHOT_SCHEMA, SWITCH_UNATTENDED_SNAPSHOT_SCHEMA
         previous,following,delta=compare_static_upgrade(base,target,site_id=site_id,
-            allow_existing=json.loads(raw)["schema"] in (2,12,AC_UNATTENDED_SNAPSHOT_SCHEMA,SWITCH_UNATTENDED_SNAPSHOT_SCHEMA))
+            allow_existing=json.loads(raw)["schema"] in (2,9,12,AC_UNATTENDED_SNAPSHOT_SCHEMA,SWITCH_UNATTENDED_SNAPSHOT_SCHEMA))
         old_orgs={row["org_id"]:row for row in previous.records["organizations"]}
         old_devices={row["device_id"]:row for row in previous.records["devices"]}
         old_archives={row["device_id"]:row for row in previous.records.get("device_metadata",())}
