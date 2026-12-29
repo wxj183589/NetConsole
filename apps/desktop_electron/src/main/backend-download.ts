@@ -17,6 +17,7 @@ import {
   validateBackendDownloadRequest,
   v2LocalMeshReportDownloadPath,
   v2MrAcRawDownloadPath,
+  v2VehicleQualityExportPath,
 } from '../shared/validation'
 import type { BackendRuntimeInfo } from './backend-manager'
 import type { DesktopLogger } from './logger'
@@ -240,6 +241,11 @@ export class BackendDownloadManager {
             throw new DownloadFailure('FILE_INTEGRITY_MISMATCH', 'MESH 分析报告长度、摘要或格式未核实。')
           }
         }
+        if (route === 'v2_vehicle_quality_export' && (
+          response.headers.get('cache-control') !== 'no-store' || !response.headers.has('content-length')
+          || response.headers.get('x-content-sha256') !== request.expectedSha256
+          || response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() !== 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        )) throw new DownloadFailure('FILE_INTEGRITY_MISMATCH', '车辆探测报告长度、摘要或格式未确认。')
         if(route==='v2_mesh_result_raw'){
           const receipt=response.headers.get('x-netconsole-raw-receipt-sha256')
           nativePayloadSha=response.headers.get('x-netconsole-raw-payload-sha256')??undefined
@@ -609,6 +615,7 @@ function downloadRouteCategory(apiPath: string): string {
   if (apiPath.startsWith('/api/config-collection/')) return 'config_collection'
   if (apiPath.startsWith('/api/rail-transit/mesh-analysis/')) return 'mesh_analysis'
   if (v2LocalMeshReportDownloadPath.test(apiPath)) return 'v2_local_mesh_report'
+  if (v2VehicleQualityExportPath.test(apiPath)) return 'v2_vehicle_quality_export'
   if (/^\/api\/v2\/integer\/tasks\/history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)) return 'v2_persisted_task_raw'
   if (/^\/api\/v2\/integer\/quick-ping\/history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)) return 'v2_persisted_task_raw'
   if (/^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)) return 'v2_collection_raw'

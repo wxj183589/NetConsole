@@ -85,7 +85,7 @@ def run_generic_export_handler(job: ExportJob, progress_callback: ProgressCallba
     tmp_path.parent.mkdir(parents=True, exist_ok=True)
     row_count = 0
     if job.job_type == "v2_vehicle_quality_xlsx":
-        from netconsole.backend.v2_vehicle_quality_report import render_vehicle_quality_report
+        from netconsole.backend.v2_vehicle_quality_workbook import render_vehicle_quality_report
 
         report = render_vehicle_quality_report(Path(payload["snapshot_path"]), payload["snapshot_sha256"], tmp_path,
                                                 should_cancel=should_cancel)

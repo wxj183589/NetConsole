@@ -1,10 +1,12 @@
 from contextlib import closing, contextmanager
 from hashlib import sha256
+from io import BytesIO
 import json
 from sqlite3 import connect
 from subprocess import run
 import sys
 from threading import Event, RLock
+from time import monotonic, sleep
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
@@ -13,9 +15,11 @@ import pytest
 
 from netconsole.application.rail_transit import v2_persistent_heartbeat_desktop as heartbeat
 from netconsole.backend import v2_persistent_catalog as catalog, v2_vehicle_quality_report as report
+from netconsole.backend import v2_vehicle_quality_workbook as workbook_renderer
 from netconsole.core.v2_integer_identity import encode_id
 from netconsole.repositories.v2_integer_foundation import _build_integer_site, _create_vehicle_assignment_schema
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories.v2_product_export_tasks import _EXPORT_TASK_DDL
 from netconsole.services.export.common_exporters import ExportCancelled
 from netconsole.services.export.export_job import ExportJob
 from test_v2_persistent_collector_lease import enrolled  # noqa: F401
@@ -92,7 +96,8 @@ def _build(staging, runtime, **changes):
     source = staging.with_suffix(".json")
     digest = report.prepare_vehicle_quality_snapshot(runtime, source, **selection)
     try:
-        return report.render_vehicle_quality_report(source, digest, staging, should_cancel=selection.get("should_cancel"))
+        return workbook_renderer.render_vehicle_quality_report(source, digest, staging,
+                                                                should_cancel=selection.get("should_cancel"))
     finally:
         source.unlink()
 
@@ -202,7 +207,7 @@ def test_removes_partial_output_when_workbook_save_fails(monkeypatch, tmp_path, 
         handle.write(b"partial")
         raise OSError("staging volume stopped accepting writes")
 
-    monkeypatch.setattr(report.Workbook, "save", fail_after_create)
+    monkeypatch.setattr(workbook_renderer.Workbook, "save", fail_after_create)
     staging = tmp_path / "report.xlsx"
     with pytest.raises(OSError, match="stopped accepting"):
         _build(staging, one_probe)
@@ -211,13 +216,13 @@ def test_removes_partial_output_when_workbook_save_fails(monkeypatch, tmp_path, 
 
 def test_concurrent_staging_collision_preserves_other_file(monkeypatch, tmp_path, one_probe):
     staging = tmp_path / "report.xlsx"
-    save = report.Workbook.save
+    save = workbook_renderer.Workbook.save
 
     def create_collision(book, handle):
         save(book, handle)
         staging.write_bytes(b"other attempt")
 
-    monkeypatch.setattr(report.Workbook, "save", create_collision)
+    monkeypatch.setattr(workbook_renderer.Workbook, "save", create_collision)
     with pytest.raises(FileExistsError):
         _build(staging, one_probe)
     assert staging.read_bytes() == b"other attempt"
@@ -300,3 +305,114 @@ def test_native_heartbeat_report_reads_original_committed_task_and_raw(monkeypat
         assert (detail["O2"].value, detail["P2"].value, detail["Q2"].value, detail["R2"].value, detail["S2"].value) == (
             str(task), str(run), "1", None, digest,
         )
+
+
+def test_native_vehicle_export_publishes_exact_artifact_and_resolves_it_after_restart(monkeypatch, tmp_path, enrolled):  # noqa: F811
+    runtime, leaf, *_ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    _seed_assignments(leaf, device_id=11, address_id=22, role="BACKUP")
+    with closing(connect(leaf / "tasks.sqlite3")) as db, db:
+        db.execute(_EXPORT_TASK_DDL)
+    enrollment, launch = runtime.enrollment, runtime.launch_id
+    token = "a" * 32
+    scope = {"site_id": str(enrollment.site_id), "requested_launch_id": launch}
+    headers = {"x-netconsole-session": token}
+    request = {
+        "vehicle_id": "11", "assignment_id": "17", "device_id": "11", "address_id": "22", "role": "BACKUP",
+        "effective_from": EFFECTIVE_FROM, "effective_until": EFFECTIVE_UNTIL,
+        "kind": "HEARTBEAT", "received_from": START, "received_before": BEFORE, "request_key": "7" * 32,
+    }
+    route = "/api/v2/integer/vehicle-quality/exports"
+    with catalog.open_v2_persistent_catalog(enrollment, session_token=token, launch_id=launch,
+            runtime_admission=runtime, live_static_enrollment=runtime.live_static_enrollment) as app, TestClient(app) as client:
+        local_scope = {"site_id": scope["site_id"], "launch_id": launch}
+        assert client.post("/api/v2/integer/runtime/local-source", params=local_scope, headers=headers,
+                           json={"device_id": "11", "address_id": "22"}).status_code == 200
+        assert client.post(route, params=scope, json=request).status_code == 401
+        assert client.post(route, params=scope | {"requested_launch_id": "9" * 32}, headers=headers,
+                           json=request).status_code == 409
+        assert client.post(route, params=scope, headers=headers, json=request | {"output_path": "escape.xlsx"}).status_code == 422
+        assert client.get(route, params=scope, headers=headers).json()["items"] == []
+        admitted = client.post(route, params=scope, headers=headers, json=request)
+        assert admitted.status_code == 202, admitted.text
+        task_id = admitted.json()["task_id"]
+        task_route = f"{route}/{task_id}"
+        deadline = monotonic() + 25
+        while monotonic() < deadline:
+            result = client.get(task_route, params=scope, headers=headers)
+            assert result.status_code == 200, result.text
+            task = result.json()
+            if task["status"] not in {"ADMITTED", "RUNNING"}:
+                break
+            sleep(0.1)
+        assert task["status"] == "COMPLETED", task
+        artifact = task["artifact_download"]
+        output = client.get(artifact["api_path"], params=artifact["query"], headers=headers)
+        assert output.status_code == 200, output.text
+        assert output.headers["X-Content-Sha256"] == artifact["sha256"] == sha256(output.content).hexdigest()
+        assert len(output.content) == artifact["size_bytes"]
+        assert client.get(f"{task_route}/artifacts/{int(task_id) + 1}", params=scope, headers=headers).status_code == 404
+        with closing(load_workbook(BytesIO(output.content))) as workbook:
+            assert dict(workbook["报告范围"].values)["已核验观测数"] == 0
+    assert sorted(path.name for path in (leaf / "artifacts" / "vehicle-quality").iterdir()) == [f"{task_id}.xlsx"]
+
+    next_launch = "9" * 32
+    restarted = type(runtime)(runtime._selection, runtime._receipt, next_launch)
+    with catalog.open_v2_persistent_catalog(enrollment, session_token=token, launch_id=next_launch,
+            runtime_admission=restarted, live_static_enrollment=restarted.live_static_enrollment) as app, TestClient(app) as client:
+        next_scope = scope | {"requested_launch_id": next_launch}
+        records = client.get(route, params=next_scope, headers=headers).json()["items"]
+        assert len(records) == 1 and records[0]["origin_launch_id"] == launch
+        recovered = records[0]["artifact_download"]
+        assert recovered == artifact | {"query": next_scope}
+        assert client.get(recovered["api_path"], params=scope, headers=headers).status_code == 409
+        assert client.get(recovered["api_path"], params=next_scope, headers=headers).content == output.content
+        artifact_file = leaf / "artifacts" / "vehicle-quality" / f"{task_id}.xlsx"
+        artifact_file.write_bytes(bytes([output.content[0] ^ 1]) + output.content[1:])
+        assert client.get(recovered["api_path"], params=next_scope, headers=headers).status_code == 409
+
+
+def test_native_vehicle_export_cancel_persists_before_worker_drains(monkeypatch, tmp_path, enrolled):  # noqa: F811
+    runtime, leaf, *_ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    _seed_assignments(leaf, device_id=11, address_id=22, role="BACKUP")
+    with closing(connect(leaf / "tasks.sqlite3")) as db, db:
+        db.execute(_EXPORT_TASK_DDL)
+    claimed = Event()
+    cancelled = Event()
+
+    def prepare(*_args, should_cancel, **_kwargs):
+        claimed.set()
+        assert cancelled.wait(5)
+        assert should_cancel()
+        raise ExportCancelled("cancelled")
+
+    monkeypatch.setattr(report, "prepare_vehicle_quality_snapshot", prepare)
+    token = "a" * 32
+    scope = {"site_id": str(runtime.enrollment.site_id), "requested_launch_id": runtime.launch_id}
+    headers = {"x-netconsole-session": token}
+    route = "/api/v2/integer/vehicle-quality/exports"
+    request = {
+        "vehicle_id": "11", "assignment_id": "17", "device_id": "11", "address_id": "22", "role": "BACKUP",
+        "effective_from": EFFECTIVE_FROM, "effective_until": EFFECTIVE_UNTIL,
+        "kind": "HEARTBEAT", "received_from": START, "received_before": BEFORE, "request_key": "8" * 32,
+    }
+    with catalog.open_v2_persistent_catalog(runtime.enrollment, session_token=token, launch_id=runtime.launch_id,
+            runtime_admission=runtime, live_static_enrollment=runtime.live_static_enrollment) as app, TestClient(app) as client:
+        admitted = client.post(route, params=scope, headers=headers, json=request)
+        assert admitted.status_code == 202, admitted.text
+        task_id = admitted.json()["task_id"]
+        task_route = f"{route}/{task_id}"
+        try:
+            assert claimed.wait(4)
+            assert client.post(f"{task_route}/cancel", params=scope, headers=headers).status_code == 200
+            assert client.get(task_route, params=scope, headers=headers).json()["status"] == "CANCEL_REQUESTED"
+            assert client.get(f"{task_route}/artifacts/{task_id}", params=scope, headers=headers).status_code == 404
+        finally:
+            cancelled.set()
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            task = client.get(task_route, params=scope, headers=headers).json()
+            if task["status"] == "CANCELLED":
+                break
+            sleep(0.05)
+        assert task["status"] == "CANCELLED" and task["artifact_download"] is None
+    assert not list((leaf / "artifacts" / "vehicle-quality").iterdir())

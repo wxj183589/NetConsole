@@ -1,5 +1,5 @@
 import type { BackendDownloadRequest } from '../shared/bridge'
-import { validateBackendDownloadRequest, v2LocalMeshReportDownloadPath, v2MrAcRawDownloadPath } from '../shared/validation'
+import { validateBackendDownloadRequest, v2LocalMeshReportDownloadPath, v2MrAcRawDownloadPath, v2VehicleQualityExportPath } from '../shared/validation'
 const paths=new Set([
   '/api/v2/integer/catalog/devices/batch-create/template',
   '/api/v2/integer/catalog/device-archive/export',
@@ -23,8 +23,10 @@ export function validatePersistentArtifactRequest(value:unknown,scope:{siteId:st
   const syslogRaw=request.apiPath==='/api/v2/integer/syslog/history/raw'
   const syslogFactRaw=request.apiPath==='/api/v2/integer/history-index/syslog-facts'
   const localMeshReport=v2LocalMeshReportDownloadPath.test(request.apiPath)
+  const vehicleQualityExport=v2VehicleQualityExportPath.test(request.apiPath)
   const allowedKeys=['apiPath','query','suggestedName','filters']
-  if(syslogFactRaw||localMeshReport)allowedKeys.push('expectedSizeBytes','expectedSha256')
+  if(syslogFactRaw||localMeshReport||vehicleQualityExport)allowedKeys.push('expectedSizeBytes','expectedSha256')
+  if(vehicleQualityExport)allowedKeys.push('destinationPath')
   if(Object.keys(value).some(key=>!allowedKeys.includes(key)))
     throw new TypeError('Native V2 export requires an independent Save dialog')
   if(!paths.has(request.apiPath)&&!/^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/.test(request.apiPath)
@@ -33,6 +35,7 @@ export function validatePersistentArtifactRequest(value:unknown,scope:{siteId:st
     &&!syslogRaw
     &&!syslogFactRaw
     &&!localMeshReport
+    &&!vehicleQualityExport
     &&!v2MrAcRawDownloadPath.test(request.apiPath))
     throw new TypeError('Unapproved native V2 export route')
   const heartbeatRaw = request.apiPath === '/api/v2/integer/heartbeat/history'

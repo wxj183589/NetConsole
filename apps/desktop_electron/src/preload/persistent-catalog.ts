@@ -2,7 +2,7 @@ import { contextBridge, ipcRenderer } from 'electron'
 import type { IpcRendererEvent } from 'electron'
 import { DESKTOP_IPC, type BackendStatus, type BackendDownloadRequest, type V2NativeCollectionRequest, type V2NativeTerminalRequest, type V2NativeTerminalSnapshotRequest, type V2OpticalBatchTarget, type V2AcResourceBatchTarget, type V2ConfigExportRequest, type V2ConfigBatchTarget, type V2SwitchBatchRequest, type V2MeshBatchRequest, type V2MeshCycleRequest, type V2DeviceDiagnosticBatchTarget } from '../shared/bridge'
 
-import { validateClipboardText, validateV2ConfigSaveForceRequest } from '../shared/validation'
+import { validateChooseSavePathOptions, validateClipboardText, validateV2ConfigSaveForceRequest } from '../shared/validation'
 
 type ProductNativeCollectionRequest = Omit<V2NativeCollectionRequest, 'operation'> & {
   readonly operation: V2NativeCollectionRequest['operation'] | 'switch-port-inventory'
@@ -38,6 +38,7 @@ contextBridge.exposeInMainWorld('netconsoleDesktop', Object.freeze({
   deleteV2NativeSftp: (request:{handle:string;remoteSource:string}) => ipcRenderer.invoke('netconsole:v2-catalog:sftp-delete',request),
   uploadV2NativeSftp: (request: {handle:string;remoteDirectory:string}) => ipcRenderer.invoke('netconsole:v2-catalog:sftp-upload',request),
   writeClipboardText: (text:string)=>ipcRenderer.invoke(DESKTOP_IPC.writeClipboardText,validateClipboardText(text)),
+  chooseSavePath: (options: unknown) => ipcRenderer.invoke(DESKTOP_IPC.chooseSavePath, validateChooseSavePathOptions(options)),
   downloadBackendResource: (request:BackendDownloadRequest)=>ipcRenderer.invoke(DESKTOP_IPC.downloadBackendResource,request),
   getAppInfo: () => ipcRenderer.invoke(DESKTOP_IPC.getAppInfo),
   getBackendStatus: () => ipcRenderer.invoke(DESKTOP_IPC.getBackendStatus),

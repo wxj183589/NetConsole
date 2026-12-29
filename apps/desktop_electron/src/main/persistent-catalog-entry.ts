@@ -19,11 +19,11 @@ import {
   type V2MeshBatchTarget,
   type WorkspaceWindowSnapshot,
 } from '../shared/bridge'
-import { validateClipboardText, validateRendererReadyReport, validateV2ConfigSaveForceRequest, validateWorkspaceWindowSnapshot } from '../shared/validation'
+import { validateArtifactFileName, validateChooseSavePathOptions, validateClipboardText, validateRendererReadyReport, validateV2ConfigSaveForceRequest, validateWorkspaceWindowSnapshot } from '../shared/validation'
 import { createPersistentShellScope, createPersistentNativeCollectionScope, finishPersistentNativeCollection } from '../../scripts/persistent-shell-scope.mjs'
 import { resolveDesktopBackgroundColor } from './config'
 import { existsSync, lstatSync, realpathSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 import { launchApprovedCatalog, type ApprovedCatalogActivation, type OwnedPersistentCatalog } from '../../scripts/persistent-catalog-launch.mjs'
 import { promptFirstSiteName } from './first-site-name-dialog'
 import { resolveDesktopStorageContext } from './development-data-root'
@@ -626,6 +626,7 @@ async function presentPersistentCatalog(
     [owned.prepareMrMeshLinkCurrentSchemaUpgrade, 'MR Mesh-Link Current'],
     [owned.prepareMrOnlineSessionSchemaUpgrade, '在线 MR 会话记录'],
     [owned.prepareSyslogReporterRoleSchemaUpgrade, 'WMESH 报告来源角色记录'],
+    [owned.prepareVehicleQualityExportSchemaUpgrade, '车辆探测质量报告'],
   ] as const) {
     if (surface !== 'product' || !prepare || owned.copyReadonly) continue
     fileMenu.push({
@@ -650,7 +651,7 @@ async function presentPersistentCatalog(
           const result=await prepared.run().catch(()=>'unconfirmed' as const)
           if(!window.isDestroyed()){
             const messages={upgraded:`整站备份已核验，${label}结构升级及冷读确认。现在重新打开当前局点。`,
-              rolled_back:'升级未通过，两个数据库已核对恢复原始字节。保留备份，原局点保持停止。',
+              rolled_back:'升级未通过，相关数据库已核对原始字节。保留备份，原局点保持停止。',
               failed:'升级条件未确认，未执行结构变更。原局点保持停止。',
               unconfirmed:'升级或备份最终状态尚未确认。不会自动重开局点；请保留备份，不要重复执行。'}
             await dialog.showMessageBox(window,{type:result==='upgraded'?'info':'warning',message:messages[result]})
@@ -1020,10 +1021,29 @@ async function presentPersistentCatalog(
       return {success:true}
     }catch{return {success:false,error:'无法写入系统剪贴板'}}
   })
+  const artifactPaths = new GrantedPathRegistry()
   const nativeArtifactDownloads=new BackendDownloadManager({
     backend:{getRuntimeInfo:()=>({baseUrl:owned.baseUrl,apiToken:owned.token})},dialog:{
       showSaveDialog:(_window,options)=>dialog.showSaveDialog(window,options),
-    },window,pathRegistry:new GrantedPathRegistry(),downloadsDirectory:()=>app.getPath('downloads'),exclusivePublication:true,
+    },window,pathRegistry:artifactPaths,downloadsDirectory:()=>app.getPath('downloads'),exclusivePublication:true,
+  })
+  ipcMain.handle(DESKTOP_IPC.chooseSavePath, async (event, value: unknown) => {
+    requireShell(event)
+    if (surface !== 'product' || owned.copyReadonly || fileActionBusy()) throw new Error('当前局点工作簿另存为不可用')
+    const options = validateChooseSavePathOptions(value)
+    if (options.directoryPath || validateArtifactFileName(options.suggestedName) !== '.xlsx'
+      || options.filters?.some(item => item.extensions.some(extension => extension !== 'xlsx'))) {
+      throw new TypeError('当前局点只接受 XLSX 另存为')
+    }
+    const pending = (async () => {
+      const result = await dialog.showSaveDialog(window, { defaultPath: options.suggestedName, filters: options.filters })
+      if (result.canceled || !result.filePath || !isCurrent()) return { cancelled: true }
+      if (validateArtifactFileName(basename(result.filePath)) !== '.xlsx') throw new TypeError('请选择 XLSX 文件名')
+      return { cancelled: false, path: await artifactPaths.grantSavePath(result.filePath) }
+    })()
+    fileActionPending = pending
+    try { return await pending }
+    finally { if (fileActionPending === pending) fileActionPending = undefined }
   })
   ipcMain.handle(DESKTOP_IPC.downloadBackendResource,async(event,value:unknown)=>{
     requireShell(event)
@@ -1798,6 +1818,7 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     ipcMain.removeHandler(nativeSftpDeleteChannel)
     ipcMain.removeHandler(nativeConfigExportChannel)
     ipcMain.removeHandler(DESKTOP_IPC.downloadBackendResource)
+    ipcMain.removeHandler(DESKTOP_IPC.chooseSavePath)
     ipcMain.removeHandler(DESKTOP_IPC.writeClipboardText)
     for (const shellChannel of shellChannels) ipcMain.removeHandler(shellChannel)
     removeStatus()
@@ -1805,6 +1826,7 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     if (!window.isDestroyed()) window.destroy()
     setWindow(undefined)
     await Promise.allSettled([nativeArtifactDownloads.shutdown(),fileActionPending, nativeCollectionScope.drainHttp()])
+    artifactPaths.clear()
     await partition.clearStorageData()
     await partition.closeAllConnections()
   }

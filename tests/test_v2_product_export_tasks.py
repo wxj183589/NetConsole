@@ -40,7 +40,7 @@ def legacy_site_request(tmp_path, monkeypatch):
         foundation._create_vehicle_assignment_schema(connection)
     assignment_id = add_vehicle_device_address_assignment(
         site, vehicle_id=vehicle_id, device_id=device_id, address_id=address_id,
-        role="PRIMARY", effective_from=_START,
+        role="PRIMARY", expected_address="192.0.2.10", effective_from=_START,
     )
     requested = exports.VehicleQualityExportRequest(
         vehicle_id, assignment_id, device_id, address_id, "PRIMARY", _START, None, "QUICK_PING", _START, _END,

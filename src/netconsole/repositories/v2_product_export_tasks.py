@@ -372,3 +372,44 @@ def read_vehicle_quality_artifact(site: _ReadOnlySite, *, task_id: int, artifact
     if task is None or task.artifact is None or task.artifact.artifact_id != artifact_id:
         return None
     return task.artifact
+
+
+def settle_prior_vehicle_quality_exports(site: _ReadOnlySite, launch_id: str) -> None:
+    """Fence interrupted exports without replaying jobs or adopting partial files."""
+    _require_collection_domains(site, "tasks")
+    _validate_token(launch_id, "launch")
+    with _tasks_transaction(site) as db:
+        if not _schema(db):
+            return
+        rows = db.execute(
+            "SELECT task_id FROM product_export_tasks WHERE origin_launch_id<>? "
+            "AND state IN ('ADMITTED','RUNNING','CANCEL_REQUESTED') ORDER BY task_id LIMIT 2", (launch_id,),
+        ).fetchall()
+        if len(rows) > 1:
+            raise ValueError("multiple unsettled Product export Tasks")
+        for (task_id,) in rows:
+            task = _select_task(db, site.site_id, task_id)
+            target = "FAILED" if task.state == "ADMITTED" else "DRAIN_UNCONFIRMED"
+            _update_task_state(db, task_id, task.state, target)
+            db.execute("UPDATE product_export_tasks SET state=?,updated_at_ns=? WHERE task_id=?",
+                       (target, max(time_ns(), task.updated_at_ns), task_id))
+
+
+def page_vehicle_quality_export_tasks(site: _ReadOnlySite, *, before_task_id: int | None = None):
+    """Read the most recent 20 exports and a stable descending cursor."""
+    _require_collection_domains(site, "tasks")
+    if before_task_id is not None:
+        require_id(before_task_id)
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("BEGIN")
+        if not _schema(db):
+            return (), None
+        where = "site_id=?" if before_task_id is None else "site_id=? AND task_id<?"
+        args = (site.site_id,) if before_task_id is None else (site.site_id, before_task_id)
+        keys = db.execute(f"SELECT task_id FROM product_export_tasks WHERE {where} ORDER BY task_id DESC LIMIT 21",
+                          args).fetchall()
+        items = tuple(_select_task(db, site.site_id, task_id) for (task_id,) in keys[:20])
+        if not site.active():
+            raise ValueError("Product Tasks lease ended during export read")
+        return items, keys[19][0] if len(keys) > 20 else None
