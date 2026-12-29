@@ -206,7 +206,7 @@ def test_cold_product_start_settles_only_the_exact_old_online_mr_round(
     elif proof.startswith("retired_device_"):
         catalog_site = PersistentIntegerSite(leaf.parent, admitted.site_id)
         assert catalog_site.retire_managed_device(admitted.device_id)
-        with closing(connect(leaf / "static.sqlite3")) as db, db:
+        with closing(catalog_site._open("static", writable=True)) as db, db:
             db.execute("INSERT INTO devices(device_id,name,kind) VALUES(99,'replacement','mr')")
             db.execute("INSERT INTO management_addresses VALUES(99,99,?,?)", (target.role, target.address))
             if proof == "retired_device_unbound_pair":
