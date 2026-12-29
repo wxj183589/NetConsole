@@ -72,6 +72,26 @@ def test_registry_contains_all_existing_task_types() -> None:
     } <= tasks
 
 
+def test_all_native_background_job_entrypoints_are_registered() -> None:
+    """Guard every direct BackgroundJob call against an unregistered task type."""
+
+    native_entrypoints = {
+        "ac_command_action_execute",
+        "ac_fit_ap_delete_many",
+        "file_management_download",
+        "file_management_mesh_import",
+        "fit_ap_metadata_import",
+        "fit_ap_metadata_save",
+        "ground_syslog_delete",
+        "omnipeek_name_table_preview",
+        "online_mr_collection_start",
+        "open_source_notice_scan",
+        "system_maintenance_cleanup",
+    }
+
+    assert native_entrypoints <= set(registered_task_types())
+
+
 def test_task_state_transition_model_covers_every_state_and_rejects_late_overwrites() -> None:
     active = frozenset({TaskState.PENDING, TaskState.STARTING, TaskState.RUNNING, TaskState.STOPPING})
     def snapshot(state: TaskState) -> TaskSnapshot:
