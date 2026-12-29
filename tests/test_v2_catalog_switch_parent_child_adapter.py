@@ -941,64 +941,68 @@ def test_parent_switch_adapter_dispatches_native_owner_and_returns_raw_receipt(o
             assert connections == [*before_retry, native.session_id]
             assert sent_commands == sent_before_cancel
 
-            prepared = adapter.prepare_parent_child_target(
-                parent_task_id=13, child_ref=child_ref, scope=scope, identity=identity, request_id="6" * 32, admit=admit,
-            )
-            native = prepared.owner._drain_admission()
-            device_key = f"{f.site.site_id}:{device}"
-            native_finish = switch_lldp_owner.finish_collection_task
+        prepared = adapter.prepare_parent_child_target(
+            parent_task_id=13, child_ref=child_ref, scope=scope, identity=identity, request_id="6" * 32, admit=admit,
+        )
+        native = prepared.owner._drain_admission()
+        device_key = f"{f.site.site_id}:{device}"
+        owner_module = switch_lldp_owner if operation == "SWITCH_LLDP" else switch_port_owner
+        native_finish = owner_module.finish_collection_task
 
-            def fail_after_commit(site, task, **terminal):
-                native_finish(site, task, **terminal)
-                if task == native and terminal["outcome"] == "CANCELLED":
-                    raise sqlite3.OperationalError("injected switch child no-Raw post-commit failure")
+        def fail_after_commit(site, task, **terminal):
+            native_finish(site, task, **terminal)
+            if task == native and terminal["outcome"] == "CANCELLED":
+                raise sqlite3.OperationalError("injected switch child no-Raw post-commit failure")
 
-            block_session = True
-            with monkeypatch.context() as fault:
-                fault.setattr(switch_lldp_owner, "finish_collection_task", fail_after_commit)
-                with ThreadPoolExecutor(max_workers=1) as executor:
-                    pending_child = executor.submit(adapter.dispatch_parent_child, prepared)
-                    try:
-                        assert entered.wait(10)
-                        assert adapter.cancel_parent_child(native.task_id, native.session_id) is False
-                    finally:
-                        resume.set()
-                    with pytest.raises(sqlite3.OperationalError, match="no-Raw post-commit failure"):
-                        pending_child.result(timeout=10)
-            block_session = False
-            entered.clear()
-            resume.clear()
-
-            with f.runtime.hold_site() as (site, _, __):
-                terminal = read_collection_task(site, native.task_id)
-                history = read_collection_history_task(site, native.task_id)
-                assert (terminal.state, history.outcome) == ("CANCELLED", "CANCELLED")
-
-            assert scheduler.owns_parked_device(device_key, prepared.owner)
-            raw_path = f.site.directory / "raw" / "switch_lldp" / f"session-{native.session_id}" / "1.raw"
-            assert raw_path.read_bytes() == raw_path.with_suffix(".receipt").read_bytes() == b""
-            try:
-                raw_path.write_bytes(b"unexpected fixture bytes")
-                try:
-                    assert adapter.cancel_parent_child(native.task_id, native.session_id) is False
-                    with prepared.owner._lock:
-                        assert adapter.cancel_parent_child(native.task_id, native.session_id) is False
-                    assert scheduler.owns_parked_device(device_key, prepared.owner)
-                finally:
-                    raw_path.write_bytes(b"")
-                assert adapter.cancel_parent_child(native.task_id, native.session_id) is True
-                assert not scheduler.owns_parked_device(device_key, prepared.owner)
-            finally:
-                prepared.owner.recover_drain()
-            assert adapter.cancel_parent_child(native.task_id, native.session_id) is True
-            with f.runtime.hold_site() as (site, _, __):
-                assert read_collection_task(site, native.task_id) == terminal
-                assert read_collection_history_task(site, native.task_id) == history
-            assert coordinator.read_current(**current_options) == current
-            assert connections == [*before_retry, cancelled.session_id, native.session_id]
-            assert sent_commands == sent_before_cancel
-
+        before_postcommit = connections.copy()
+        sent_before_postcommit = sent_commands.copy()
         close_at = None
+        block_session = True
+        with monkeypatch.context() as fault:
+            fault.setattr(owner_module, "finish_collection_task", fail_after_commit)
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                pending_child = executor.submit(adapter.dispatch_parent_child, prepared)
+                try:
+                    assert entered.wait(10)
+                    assert adapter.cancel_parent_child(native.task_id, native.session_id) is False
+                finally:
+                    resume.set()
+                with pytest.raises(sqlite3.OperationalError, match="no-Raw post-commit failure"):
+                    pending_child.result(timeout=10)
+        block_session = False
+        entered.clear()
+        resume.clear()
+
+        with f.runtime.hold_site() as (site, _, __):
+            terminal = read_collection_task(site, native.task_id)
+            history = read_collection_history_task(site, native.task_id)
+            assert (terminal.state, history.outcome) == ("CANCELLED", "CANCELLED")
+
+        assert scheduler.owns_parked_device(device_key, prepared.owner)
+        raw_operation = "switch_lldp" if operation == "SWITCH_LLDP" else "switch_port_inventory"
+        raw_path = f.site.directory / "raw" / raw_operation / f"session-{native.session_id}" / "1.raw"
+        assert raw_path.read_bytes() == raw_path.with_suffix(".receipt").read_bytes() == b""
+        try:
+            raw_path.write_bytes(b"unexpected fixture bytes")
+            try:
+                assert adapter.cancel_parent_child(native.task_id, native.session_id) is False
+                assert scheduler.owns_parked_device(device_key, prepared.owner)
+            finally:
+                raw_path.write_bytes(b"")
+            with prepared.owner._lock:
+                assert adapter.cancel_parent_child(native.task_id, native.session_id) is False
+            assert adapter.cancel_parent_child(native.task_id, native.session_id) is True
+            assert not scheduler.owns_parked_device(device_key, prepared.owner)
+        finally:
+            prepared.owner.recover_drain()
+        assert adapter.cancel_parent_child(native.task_id, native.session_id) is True
+        with f.runtime.hold_site() as (site, _, __):
+            assert read_collection_task(site, native.task_id) == terminal
+            assert read_collection_history_task(site, native.task_id) == history
+        assert coordinator.read_current(**current_options) == current
+        assert connections == [*before_postcommit, native.session_id]
+        assert sent_commands == sent_before_postcommit
+
         if operation == "SWITCH_LLDP":
             payload = _HEADER + _ROW + _END
         unavailable_address = address

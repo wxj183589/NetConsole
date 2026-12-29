@@ -413,6 +413,13 @@ def _verified_native_port_current(site, root, current, *, device_id, address_id,
 class ProductRuntimeSwitchPortCoordinator(RuntimeSwitchPreparations, RuntimeFiniteSshDrainCoordinator, ProductRuntimeFiniteCoordinator):
     operations = frozenset({"SWITCH_PORT_INVENTORY"})
 
+    def _control_status(self, item, scheduler):
+        status = super()._control_status(item, scheduler)
+        admission = item.owner._drain_admission()
+        if scheduler.owns_parked_device(f"{admission.site_id}:{admission.device_id}", item.owner):
+            status["individual_cancel_available"] = True
+        return status
+
     def control_tasks(self,scheduler):
         # Expose all actual current live owners and the latest terminal task.
         # History belongs to the separate bounded persistent Tasks query.
