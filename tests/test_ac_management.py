@@ -2309,7 +2309,7 @@ AP-ONLINE               1   Up    149     40  27    17      0
 
 
 def test_address_radio_merge_by_ap_name_with_chinese_names():
-    _summary, resources = h3c_ac_collect_service.parse_ac_resource_outputs(
+    summary, resources = h3c_ac_collect_service.parse_ac_resource_outputs(
         {
             "display wlan ap all": """
 AP name                        APID State Model           Serial ID            Group name             Online time   Clients Mode  IP address
@@ -2332,6 +2332,8 @@ AP name                        IP address      State     Time
         "ac-1",
         "run-1",
         "files/rail_transit/trackside_ap/raw/ac/run-1/ac.log",
+        collected_at="2026-10-25T00:15:00+00:00",
+        site_key="site-1",
     )
 
     assert resources[0]["ap_name"] == "站厅_AP-01"
@@ -2339,6 +2341,11 @@ AP name                        IP address      State     Time
     assert resources[0]["ap_mac"] == "10b6-5e92-d3e0"
     assert resources[0]["rid1_channel"] == "149"
     assert resources[0]["rid2_tx_power"] == "17"
+    assert resources[0]["site_key"] == "site-1"
+    assert resources[0]["connection_record_observed"] is True
+    assert resources[0]["resolved_time"] == "2026-10-25 00:10:00"
+    for key in ("ac_device_uuid", "collect_run_uuid", "raw_log_path", "collected_at", "updated_at"):
+        assert resources[0][key] == summary[key]
 
 
 def test_address_output_missing_offline_ap_keeps_persisted_mac(tmp_path):

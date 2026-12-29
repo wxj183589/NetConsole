@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 import re
 
-from netconsole.services.ap_identity.normalizers import normalize_mac_key
+from netconsole.core.ap_identity.normalizers import normalize_mac_key
 
 
 _ROW = re.compile(

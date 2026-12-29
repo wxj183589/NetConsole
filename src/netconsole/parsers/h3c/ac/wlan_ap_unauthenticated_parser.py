@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import re
 
+from netconsole.core.ap_identity.normalizers import normalize_mac_key
 from netconsole.parsers.h3c.ac.state_mapper import map_fit_ap_state
-from netconsole.services.ap_identity.normalizers import normalize_mac_key
 
 
 WLAN_AP_UNAUTHENTICATED_SOURCE = "wlan_ap_unauthenticated"
