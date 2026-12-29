@@ -98,10 +98,11 @@ const table = defineComponent({
   },
 })
 
-function mountPage(options: { range?: [string, string]; effectiveUntil?: string } = {}) {
-  api.catalog.mockResolvedValue(options.effectiveUntil ? { ...catalog, vehicle_assignments: [
-    { ...catalog.vehicle_assignments[0], effective_until: options.effectiveUntil },
-  ] } : catalog)
+function mountPage(options: { range?: [string, string]; effectiveUntil?: string; assignments?: RailBaseData['vehicle_assignments'] } = {}) {
+  const assignments = options.assignments ?? (options.effectiveUntil
+    ? [{ ...catalog.vehicle_assignments[0], effective_until: options.effectiveUntil }]
+    : catalog.vehicle_assignments)
+  api.catalog.mockResolvedValue({ ...catalog, vehicle_assignments: assignments })
   return mount(NativeVehicleQualityHistory, {
     props: binding,
     global: { stubs: {
@@ -112,7 +113,106 @@ function mountPage(options: { range?: [string, string]; effectiveUntil?: string 
     } },
   })
 }
-afterEach(() => vi.resetAllMocks())
+afterEach(() => { vi.resetAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers() })
+
+async function verifiedRaw(payload: string, receipt: string): Promise<Response> {
+  const bytes = new TextEncoder().encode(payload)
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
+  return new Response(bytes, { headers: {
+    'cache-control': 'no-store', 'x-netconsole-raw-receipt-sha256': receipt,
+    'x-netconsole-raw-payload-sha256': Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join(''),
+  } })
+}
+
+it('replays only the clicked native Heartbeat slot under its exact assignment address and role', async () => {
+  const primary = catalog.vehicle_assignments[0]!
+  const backup = { ...primary, assignment_id: '82', address_id: '24', address: '192.0.2.3', role: 'BACKUP' as const }
+  const nativeApi = await vi.importActual<typeof import('../../api/v2NativeVehicleHistory')>('../../api/v2NativeVehicleHistory')
+  api.history.mockImplementation(nativeApi.getNativeVehicleHistory)
+  const received = '2026-12-25T01:02:03.456Z'
+  const selectedReceipt = '52'.padStart(64, 'b')
+  const otherReceipt = '51'.padStart(64, 'b')
+  api.request.mockImplementation(async (path: string) => {
+    const url = new URL(path, 'http://localhost')
+    expect(url.pathname).toBe('/api/v2/integer/history-index/vehicle-assignment')
+    const params = url.searchParams
+    expect(Object.fromEntries(params)).toMatchObject({ site_id: '41', requested_launch_id: binding.launchId,
+      vehicle_id: '71', assignment_id: '82', kind: 'HEARTBEAT' })
+    const query = { ...binding, assignmentId: '82', vehicleId: '71', kind: 'HEARTBEAT' as const,
+      receivedFrom: params.get('received_from')!, receivedBefore: params.get('received_before')! }
+    const rows = [probe(query, { taskId: '52', outcome: 'REPLY', rtt: 4, received }),
+      probe(query, { taskId: '54', outcome: 'NO_REPLY', rtt: null, received: '2026-12-25T01:02:04.456Z', origin: 'MACHINE_RETURN' })]
+    return page(query, rows.map(row => ({ ...row, source_id: 5, generation_id: 6, device_id: 21, address_id: 24, role: backup.role,
+      raw_ref: { ...row.raw_ref, collection_id: Number(row.raw_ref.collection_id), sequence: 1 },
+      fact: { ...row.fact, run_id: Number(row.raw_ref.collection_id), sequence: 1 } as NativeVehicleHistoryItem['fact'],
+      vehicle_location: { ...row.vehicle_location, assignment_ids: ['82'] },
+    })))
+  })
+  const fetchRaw = vi.fn<(path: string, options: RequestInit) => Promise<Response>>()
+    .mockImplementationOnce(() => verifiedRaw('wrong address bytes', otherReceipt))
+    .mockImplementationOnce(() => verifiedRaw('matching backup bytes', selectedReceipt))
+  vi.stubGlobal('fetch', fetchRaw)
+  const wrapper = mountPage({ range: ['2026-12-23T00:00:00Z', '2026-12-26T00:00:00Z'], assignments: [primary, backup] })
+  try {
+    await flushPromises()
+    await wrapper.get('[aria-label="车辆与 MR 地址分配"]').setValue('82')
+    await wrapper.get('[aria-label="探测类型"]').setValue('HEARTBEAT')
+    await wrapper.get('[data-testid="set-range"]').trigger('click')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    const table = wrapper.get('[aria-label="本页探测明细"]')
+    expect(table.findAll('tr')).toHaveLength(2)
+    expect(table.findAll('button')).toHaveLength(1)
+    await table.get('button').trigger('click')
+    const raw = wrapper.get('[aria-label="车辆探测 Raw"]')
+    await vi.waitFor(() => expect(raw.get('[role="alert"]').text()).toContain('SHA-256'))
+    expect(raw.text()).not.toContain('wrong address bytes')
+    await table.get('button').trigger('click')
+    await vi.waitFor(() => expect(raw.get('pre').text()).toBe('matching backup bytes'))
+    expect(raw.text()).toContain('任务 52 · 序号 1')
+    expect(fetchRaw).toHaveBeenCalledTimes(2)
+    for (const [path] of fetchRaw.mock.calls) {
+      const url = new URL(path, 'http://localhost')
+      expect(url.pathname).toBe('/api/v2/integer/history-index/heartbeat-fact/raw')
+      expect(Object.fromEntries(url.searchParams)).toEqual({ site_id: '41', requested_launch_id: binding.launchId,
+        run_id: '53', sequence: '1', source_id: '5', generation_id: '6', device_id: '21', address_id: '24',
+        role: 'BACKUP', received_utc: received, receipt_sha256: selectedReceipt })
+    }
+  } finally { wrapper.unmount() }
+})
+
+it.each(['site', 'window'] as const)('does not display Quick Ping Raw when the %s changes during replay', async change => {
+  vi.setSystemTime(new Date('2026-12-28T00:00:00Z'))
+  api.history.mockImplementation(async (query: NativeVehicleHistoryQuery) => page(query, [probe(query, { taskId: '51', outcome: 'REPLY', rtt: 2 })]))
+  let finish!: (response: Response) => void
+  const fetchRaw = vi.fn((_path: string, _options: RequestInit) => new Promise<Response>(resolve => { finish = resolve }))
+  vi.stubGlobal('fetch', fetchRaw)
+  const wrapper = mountPage({ range: ['2026-12-24T00:00:00Z', '2026-12-26T00:00:00Z'] })
+  try {
+    await flushPromises()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    await wrapper.get('[aria-label="本页探测明细"] button').trigger('click')
+    expect(wrapper.get('[aria-label="车辆探测 Raw"]').text()).toContain('正在读取并核验')
+    const [path, options] = fetchRaw.mock.calls[0]!
+    const url = new URL(path, 'http://localhost')
+    const receipt = '51'.padStart(64, 'b')
+    expect(url.pathname).toBe('/api/v2/integer/quick-ping/history/51/raw')
+    expect(Object.fromEntries(url.searchParams)).toEqual({ site_id: '41', launch_id: binding.launchId,
+      prior_launch_id: 'c'.repeat(32), session_id: '52', probe_sequence: '0', receipt_sha256: receipt })
+    if (change === 'site') {
+      api.catalog.mockResolvedValue({ ...catalog, site_id: '42' })
+      await wrapper.setProps({ siteId: '42' })
+    } else {
+      await wrapper.get('[data-testid="set-range"]').trigger('click')
+    }
+    expect(options.signal?.aborted).toBe(true)
+    finish(await verifiedRaw('old window bytes', receipt))
+    await flushPromises()
+    expect(wrapper.find('[aria-label="车辆探测 Raw"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('old window bytes')
+  } finally { wrapper.unmount() }
+})
 
 const exportRoute = '/api/v2/integer/vehicle-quality/exports'
 const exportScope = { site_id: binding.siteId, launch_id: binding.launchId }
