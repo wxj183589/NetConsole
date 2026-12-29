@@ -55,8 +55,6 @@ def run_background_task(job: BackgroundJob, progress_callback: ProgressCallback 
         return _vehicle_mr_event_page(params, progress_callback, should_cancel)
     if job.task_type == "vehicle_mr_history_query":
         return _vehicle_mr_history_query(params, progress_callback, should_cancel)
-    if job.task_type == "fit_ap_metadata_import":
-        return _fit_ap_metadata_import(params, progress_callback, should_cancel)
     if job.task_type == "ac_overview_refresh":
         return _ac_overview_refresh(params, progress_callback, should_cancel)
     if job.task_type == "ac_fit_ap_resources_refresh":
@@ -727,19 +725,6 @@ def _jsonable_vehicle_ap_lookup(ap_lookup: object) -> dict[str, object]:
         else:
             result[key] = value
     return result
-
-
-def _fit_ap_metadata_import(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
-    from netconsole.core.database import Database
-    from netconsole.repositories.ac_repository import AcRepository
-    from netconsole.services.fit_ap_import_export import FitApImportExportService
-
-    _emit(progress, "fit_ap_metadata_import", 0, 1, "正在导入 FIT-AP 元数据")
-    _check_cancel(should_cancel)
-    service = FitApImportExportService(AcRepository(Database(Path(str(params.get("db_path") or "")))))
-    result = service.import_metadata_file(Path(str(params.get("path") or "")))
-    _emit(progress, "fit_ap_metadata_import", 1, 1, "FIT-AP 元数据导入完成")
-    return {"updated": result.updated, "skipped": result.skipped, "errors": list(result.errors)}
 
 
 def _ac_overview_refresh(params: dict[str, Any], progress: ProgressCallback | None, should_cancel: CancelCallback | None) -> dict[str, Any]:
