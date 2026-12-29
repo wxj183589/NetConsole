@@ -13,6 +13,7 @@ import {
   createPnpmInvocation,
   inspectPackagerRoot,
   nsisTemplatePathDiagnostic,
+  parseV2ProductArgs,
   stagePreparedBundleMetadata,
   V2_PNPM_VERSION,
   V2_PRODUCT_BUILD_METADATA_NAME,
@@ -238,6 +239,20 @@ test('uses one prepared directory for both prepackaged targets', () => {
   assert.equal(nsis[nsis.indexOf('--prepackaged') + 1], 'D:\\v2\\win-unpacked')
   assert.match(portable.at(-1), /portable/u)
   assert.match(nsis.at(-1), /setup/u)
+})
+
+test('accepts pnpm forwarding an argument separator after the configured target', () => {
+  const preparedDir = resolve('prepared-fixture')
+  assert.deepEqual(parseV2ProductArgs(['--target', 'nsis', '--', '--prepared-dir', preparedDir]), {
+    target: 'nsis',
+    preparedDir,
+  })
+  for (const pathArgs of [[], ['relative']]) {
+    assert.throws(
+      () => parseV2ProductArgs(['--target', 'both', '--', '--prepared-dir', ...pathArgs]),
+      /must be an absolute path/u,
+    )
+  }
 })
 
 test('rejects an incomplete prepared V2 bundle', async () => {
