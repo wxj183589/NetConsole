@@ -1,38 +1,15 @@
 """Task admission and read-only provenance for an ordinary AC resource batch."""
 
 from contextlib import closing
-from dataclasses import dataclass
-from hashlib import sha256
-import json
 from time import time_ns
 
 from netconsole.repositories import v2_persistent_collection_tasks as tasks
+from netconsole.repositories.v2_finite_batch_origins import FiniteBatchOrigin as AcResourceBatchOrigin, batch_origin_proof
 from netconsole.repositories.v2_integer_foundation import _ac_resource_batch_origin_schema_ready, _verify_collection_schema
 from netconsole.storage.v2_catalog_operator_receipt import _hex
 
 
 _OPERATION = "AC_FIT_AP_RESOURCES"
-
-
-@dataclass(frozen=True, slots=True)
-class AcResourceBatchOrigin:
-    batch_id: str
-    position: int
-    selected_count: int
-
-    def __post_init__(self):
-        if (not _hex(self.batch_id, 32) or type(self.position) is not int
-                or type(self.selected_count) is not int or not 1 <= self.position <= self.selected_count <= 1000):
-            raise ValueError("invalid ordinary AC resource batch identity")
-
-
-def _proof(admission, address, launch_id, origin):
-    values = (
-        admission.site_id, admission.operation, launch_id, origin.batch_id, origin.position, origin.selected_count,
-        admission.task_id, admission.session_id, admission.source_id, admission.generation_id,
-        admission.device_id, admission.address_id, admission.role, address,
-    )
-    return sha256(json.dumps(values, separators=(",", ":")).encode("ascii")).hexdigest()
 
 
 def admit_ac_resource_batch_target(site, *, capture, launch_id, origin):
@@ -47,7 +24,7 @@ def admit_ac_resource_batch_target(site, *, capture, launch_id, origin):
             "INSERT INTO ac_resource_batch_origins VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (admission.task_id, admission.session_id, launch_id, origin.batch_id, origin.position,
              origin.selected_count, admission.device_id, capture.approved_address,
-             _proof(admission, capture.approved_address, launch_id, origin)),
+             batch_origin_proof(admission, capture.approved_address, launch_id, origin)),
         )
         if inserted.rowcount != 1:
             raise ValueError("ordinary AC resource batch origin was not committed")
@@ -91,7 +68,7 @@ def read_ac_resource_batch_targets(site, *, launch_id, batch_id):
             admission = tasks.CollectionAdmission(site.site_id, task_id, session_id, operation, source, generation,
                                                    device_id, endpoint, role)
             tasks._require_committed_admission(db, admission)
-            if proof != _proof(admission, address, launch_id, origin) or count != rows[0][3]:
+            if proof != batch_origin_proof(admission, address, launch_id, origin) or count != rows[0][3]:
                 raise ValueError("ordinary AC resource batch origin does not match its original admission")
             result.append((origin, admission, address))
     return tuple(result)

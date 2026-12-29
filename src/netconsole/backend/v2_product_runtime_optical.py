@@ -18,10 +18,12 @@ from netconsole.backend.v2_product_fit_ap_optical_approval import ProductFitApOp
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
 from netconsole.backend.v2_persistent_collection_admission import catalog_collection_job_id
 from netconsole.core.v2_integer_identity import SourceDeviceKey, encode_id, require_id
+from netconsole.repositories.v2_finite_batch_origins import FiniteBatchOrigin
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task, read_collection_tasks, read_failed_optical_raw_binding, read_collection_history, read_collection_history_task, _read_completed_raw_binding,
     validate_collection_history_tasks_binding,
 )
+from netconsole.repositories.v2_fit_ap_optical_batch_origins import admit_optical_batch_target
 from netconsole.repositories.v2_persistent_fit_ap_target import IntegerFitApRequest, _read_current_fit_ap_address
 from netconsole.repositories.v2_persistent_fit_ap_optical import read_fit_ap_optical_current, _qualify
 from netconsole.repositories.v2_integer_foundation import read_fit_ap_assignment_periods
@@ -527,11 +529,14 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                 raise PermissionError("FIT-AP optical collection must finish or be cancelled before reassignment")
             yield
 
-    def prepare_batch_target(self, device_id,address_id,request_id,expected_ac_id,expected_role,expected_address):
+    def prepare_batch_target(self, device_id, address_id, request_id, expected_ac_id, expected_role, expected_address,
+                             *, ordinary_origin: FiniteBatchOrigin):
         from netconsole.backend.v2_product_runtime_mesh import _MAX_RETAINED, _Prepared, _TERMINAL
         from netconsole.storage.v2_catalog_operator_receipt import _hex
         from netconsole.core.v2_integer_identity import require_id
         require_id(device_id);require_id(address_id);require_id(expected_ac_id)
+        if type(ordinary_origin) is not FiniteBatchOrigin:
+            raise PermissionError("optical batch requires exact original membership")
         with self._lock:
             if self.batch is None or not self.batch.busy or self._stopping or not _hex(request_id,32) or request_id in self._seen_requests:
                 raise PermissionError("optical batch not active or duplicate dispatch")
@@ -549,7 +554,10 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                     raise RuntimeError("optical owner retention full")
                 del self._prepared[stale_id]
             self._seen_requests.add(request_id)
-            owner = self._make_owner(device_id,address_id,expected_scope=(expected_ac_id,expected_role,expected_address))
+            owner = self._make_owner(
+                device_id, address_id, expected_scope=(expected_ac_id, expected_role, expected_address),
+                ordinary_origin=ordinary_origin,
+            )
             self._prepared[request_id] = _Prepared(request_id,owner,device_id,address_id)
             # Return the exact mounted owner scope. The batch compares it and
             # retains/cancels an actual admission if Static subsequently
@@ -699,8 +707,11 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                 raise PermissionError("runtime optical controller local binding cannot be safely allocated")
             return controller_id, None, addresses[0][0]
 
-    def _make_owner(self, device_id: int, address_id: int, *, radio=None, expected_scope:tuple[int,str,str]|None=None, parent_child=None):
+    def _make_owner(self, device_id: int, address_id: int, *, radio=None, expected_scope: tuple[int, str, str] | None = None,
+                    parent_child=None, ordinary_origin: FiniteBatchOrigin | None = None):
         from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
+        if ordinary_origin is not None and (expected_scope is None or parent_child is not None):
+            raise PermissionError("ordinary optical batch membership requires its own exact target scope")
         if radio is not None:
             raise ValueError("FIT-AP optical does not accept a radio selector")
 
@@ -746,12 +757,16 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                 if expected_scope is not None and (target.ac_id,target.role,ap.address)!=expected_scope:
                     raise OpticalBatchScopeChanged("selected optical scope changed before admission")
                 approved = TrustedFitApTargetApproval(p.reservation, target, ap.address)
-            if parent_child is None:
+                if ordinary_origin is not None:
+                    admitted = admit_optical_batch_target(
+                        site, target=target, address=ap.address, launch_id=runtime.launch_id, origin=ordinary_origin,
+                    )
+            if ordinary_origin is None and parent_child is None:
                 admitted = admit_collection_task(
                     site, operation=self.operation, session_id=None, source_id=ap.source_id,
                     generation_id=ap.generation_id, device_id=ap.device_id, address_id=ap.address_id, role=ap.role,
                 )
-            else:
+            elif parent_child is not None:
                 child_ref, admit, expected_role, expected_address, expected_ac_id = parent_child
                 if (ap.role, ap.address, controller_id) != (expected_role, expected_address, expected_ac_id):
                     raise PermissionError("runtime optical target differs from frozen parent child")
