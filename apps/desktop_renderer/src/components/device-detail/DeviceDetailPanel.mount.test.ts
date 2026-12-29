@@ -328,6 +328,45 @@ describe('Device detail recent-change states', () => {
     expect(mocks.getDeviceRecentChanges).not.toHaveBeenCalled()
     wrapper.unmount()
   })
+
+  it('keeps verified recent rows when a later history read fails', async () => {
+    mocks.getDeviceRecentChangeCounts.mockResolvedValue({
+      items: [{ kind: 'interface', object_name: 'GE1/0/1', recent_count: 1 }],
+    })
+    mocks.getDeviceDetailSection.mockResolvedValue({
+      items: [{ interface_name: 'GE1/0/1', link_status: 'up' }],
+      total: 1,
+      page: 1,
+      page_size: 50,
+      total_pages: 1,
+      source: { available: true, source: 'snapshot', collected_at: '', reason: null },
+    })
+    mocks.getDeviceRecentChanges.mockResolvedValueOnce({
+      items: [{ collected_at: '2026-08-10T00:00:00Z', values: { interface_name: 'GE1/0/1', link_status: 'up' } }],
+      total: 1,
+      page: 1,
+      page_size: 10,
+      total_pages: 1,
+      source: { available: true, source: 'history', collected_at: '', reason: null },
+    })
+    const wrapper = await renderPanel()
+    await wrapper.get('[data-testid="tab-interfaces"]').trigger('click')
+    await flushPromises()
+    const action = wrapper.findAll('button').find((button) => button.text() === '最近变化 (1)')
+    expect(action).toBeTruthy()
+    await action!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('共 1 条最近变化')
+
+    await wrapper.findAll('button').find((button) => button.text() === '关闭')!.trigger('click')
+    mocks.getDeviceRecentChanges.mockRejectedValueOnce(new Error('HISTORY_API_ERROR'))
+    await wrapper.findAll('button').find((button) => button.text() === '最近变化 (1)')!.trigger('click')
+    await flushPromises()
+    expect(mocks.getDeviceRecentChanges).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[title="HISTORY_API_ERROR"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('共 1 条最近变化')
+    wrapper.unmount()
+  })
 })
 
 describe('DeviceDetailPanel mounted interactions', () => {
