@@ -999,9 +999,22 @@ def test_native_fit_ap_detail_reports_absent_current_as_unknown(enrolled_fit_ap)
     assert response.json()["resource"] is None
 
 
-def test_ac_resource_capture_persists_raw_before_facts_and_reopens(enrolled_fit_ap, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("archive_state", ["legacy", "unique", "cross_ac_duplicate", "updated_during_capture"])
+def test_ac_resource_capture_persists_raw_before_facts_and_reopens(enrolled_fit_ap, monkeypatch, archive_state):  # noqa: F811
     from dataclasses import replace
+    from netconsole.application.rail_transit.v2_machine_transfer import _verify_native_base_return_projection
+    from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
+
     site, approval, *_ = enrolled_fit_ap
+    fit_ap_id = approval.request.fit_ap_id
+    metadata = None
+    if archive_state != "legacy":
+        metadata = write_device_metadata(site, fit_ap_id, vendor=None, model=None, serial="sn-01",
+                                         expected_updated_at_ns=None)
+    if archive_state == "cross_ac_duplicate":
+        with closing(site._open("static")) as static:
+            other_ap = static.execute("SELECT fit_ap_id FROM fit_ap_ac WHERE ac_id<>?", (approval.request.ac_id,)).fetchone()[0]
+        write_device_metadata(site, other_ap, vendor=None, model=None, serial="SN-01", expected_updated_at_ns=None)
     ac_address = site.register_management_address(approval.request.ac_id, "PRIMARY", "192.0.2.13")
     enrollment = approval.reservation.enrollment
     request = capture.IntegerAcResourceCapture(
@@ -1080,6 +1093,9 @@ def test_ac_resource_capture_persists_raw_before_facts_and_reopens(enrolled_fit_
         host = "192.0.2.13"
 
         def send_command_timing(self, command, **_kwargs):
+            if archive_state == "updated_during_capture" and command == capture.CONNECTION_RECORD_COMMAND:
+                write_device_metadata(site, fit_ap_id, vendor=None, model=None, serial="SN-02",
+                                      expected_updated_at_ns=metadata.updated_at_ns)
             return outputs[command]
 
     projection = ac_resources.capture_approved_ac_resources(
@@ -1116,6 +1132,27 @@ def test_ac_resource_capture_persists_raw_before_facts_and_reopens(enrolled_fit_
         )
     restarted = _ReadOnlySite(site.directory, site.site_id, Event())
     assert read_fit_ap_resource_current(restarted, ac_id=request.ac_id, address_id=request.address_id)["status"] == "observed"
+    if archive_state == "unique":
+        write_device_metadata(site, fit_ap_id, vendor=None, model=None, serial="SN-02",
+                              expected_updated_at_ns=metadata.updated_at_ns)
+
+    _, snapshots, _ = resource_repository.read_fit_ap_resource_snapshot_event_page(
+        restarted, ac_id=request.ac_id, address_id=request.address_id, from_ns=0, before_ns=200, limit=1,
+    )
+    snapshot, = snapshots
+    observation = ac_resources.read_ac_connection_observation(
+        restarted, snapshot, mac="001122334455", role="PRIMARY", address="192.0.2.13",
+    )
+    assert observation["record"]["device_time"] == "12-24 10:00:00"
+    assert observation.get("fit_ap_id") == (fit_ap_id if archive_state == "unique" else None)
+    retained = json.loads(projection.raw_payload)
+    assert {command: retained[command] for command in outputs} == outputs
+    assert (capture.FIT_AP_CAPTURE_IDENTITY in retained) == (archive_state == "unique")
+    assert _verify_native_base_return_projection({
+        "operation": "AC_FIT_AP_RESOURCES", "device_local_id": request.ac_id,
+        "observed_at_ns": projection.observed_at_ns, "items": list(projection.resources),
+    }, projection.raw_payload, site_id=site.site_id, source_id=request.source_id,
+        generation_id=request.generation_id, required=True)
 
 
 def test_live_ac_current_requires_exact_idle_owner_and_pins_current_source_generation(enrolled_fit_ap, monkeypatch):  # noqa: F811
