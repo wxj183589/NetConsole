@@ -14,8 +14,10 @@ from netconsole.backend.v2_catalog_switch_parent_child_adapter import (
 )
 from netconsole.backend.v2_persistent_collection_admission import CatalogCollectionNotStarted, catalog_collection_job_id
 from netconsole.repositories.v2_ground_switch_dispatch_origins import (
-    GroundSwitchDispatch, read_ground_switch_dispatch_origins,
+    GroundSwitchDispatch, close_ground_switch_cycle, complete_ground_switch_round, create_ground_switch_cycle_origin,
+    read_ground_switch_dispatch_origins, start_ground_switch_round,
 )
+from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, finish_collection_task, read_exact_persisted_task_raw_evidence,
 )
@@ -78,6 +80,8 @@ class SwitchCollectionCycle:
         self._released = False
         self._attempt = None
         self._last_round_evidence = ()
+        self._origin_runtime = None
+        self._origin = None
 
     @property
     def devices(self):
@@ -92,6 +96,25 @@ class SwitchCollectionCycle:
         with self._lock:
             return self._last_round_evidence
 
+    def persist_origin(self, runtime, expected_source):
+        """Record the reviewed selection before publishing the Ground cycle to its caller."""
+        with self._lock, runtime.hold_site() as (site, _, __), site.transaction_guard(), runtime.hold_local_source(site) as source:
+            if self._origin is not None or self._running or self._stopped:
+                raise PermissionError("Ground switch cycle origin cannot be rebound")
+            if (source.source_id, source.generation_id) != expected_source:
+                raise PermissionError("Ground switch cycle source changed during admission")
+            selected = []
+            for operation, device, address, preview in self._targets:
+                if preview is None or preview_runtime_target(site, device, address) != preview:
+                    raise PermissionError("Ground switch cycle endpoint changed during admission")
+                selected.append({"operation": operation, "device_id": device, "address_id": address,
+                                 "role": preview.role, "address": preview.address})
+            self._origin = create_ground_switch_cycle_origin(
+                site, launch_id=runtime.launch_id, cycle_id=self._cycle_id, source_id=source.source_id,
+                generation_id=source.generation_id, targets=selected,
+            )
+            self._origin_runtime = runtime
+
     def run_round(self) -> tuple[ParentChildEvidence, ...]:
         """Return terminal evidence in target order and keep the reservation between rounds."""
         with self._lock:
@@ -99,9 +122,17 @@ class SwitchCollectionCycle:
             if self._running or self._stopped or self._attempt is not None:
                 raise RuntimeError("switch collection cycle unavailable or prior dispatch unconfirmed")
             self._running = True
-            self._round_number += 1
             self._last_round_evidence = ()
         try:
+            if self._origin is None:
+                self._round_number += 1
+            else:
+                runtime = self._origin_runtime
+                with runtime.hold_site() as (site, _, __), site.transaction_guard(), runtime.hold_local_source(site) as source:
+                    if (source.source_id, source.generation_id) != (self._origin.source_id, self._origin.generation_id):
+                        raise PermissionError("Ground switch cycle source changed before its round")
+                    self._origin = start_ground_switch_round(site, self._origin)
+                    self._round_number = self._origin.rounds_started
             for position, (operation, device_id, address_id, expected_target) in enumerate(self._targets, 1):
                 with self._lock:
                     if self._stopped:
@@ -121,10 +152,23 @@ class SwitchCollectionCycle:
                         if dispatch_error is not None:
                             raise dispatch_error from readback_error
                         raise
+            with self._lock:
+                self._confirm_origin_round()
             return self.last_round_evidence
         finally:
             with self._lock:
                 self._running = False
+
+    def _confirm_origin_round(self):
+        origin = self._origin
+        evidence = self._last_round_evidence
+        if (origin is None or origin.rounds_started == origin.rounds_completed
+                or len(evidence) != len(origin.targets) or any(item.outcome != "OBSERVED" for item in evidence)):
+            return
+        with self._origin_runtime.hold_site() as (site, _, __):
+            self._origin = complete_ground_switch_round(
+                site, origin, tuple((item.task_id, item.session_id) for item in evidence),
+            )
 
     def _prepare(self, operation, device_id, address_id, expected_target, dispatch):
         coordinator = self._service._owner(operation)
@@ -132,7 +176,7 @@ class SwitchCollectionCycle:
         try:
             attempt.prepared = coordinator._prepare_bound_switch(
                 device_id, address_id, dispatch.dispatch_id, cycle=self, on_admitted=attempt.retain_admission,
-                expected_target=expected_target, ground_dispatch=dispatch,
+                expected_target=expected_target, ground_dispatch=dispatch, require_cycle_origin=self._origin is not None,
             )
         except _COLLECTION_ERRORS:
             if attempt.admission is None:
@@ -199,6 +243,13 @@ class SwitchCollectionCycle:
                     return False
             if self._running:
                 return False
+            if self._origin is not None:
+                try:
+                    self._confirm_origin_round()
+                    with self._origin_runtime.hold_site() as (site, _, __):
+                        self._origin = close_ground_switch_cycle(site, self._origin)
+                except _COLLECTION_ERRORS:
+                    return False
             self._service._release_cycle(self)
             self._released = True
             return True

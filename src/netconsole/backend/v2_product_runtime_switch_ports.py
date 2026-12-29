@@ -369,7 +369,7 @@ class ProductRuntimeSwitchPortCoordinator(RuntimeSwitchPreparations, RuntimeFini
         return result
 
     def _make_owner(self, device_id, address_id, *, parent_child=None, on_admitted=None, expected_target=None,
-                    ground_dispatch=None):
+                    ground_dispatch=None, require_cycle_origin=False):
         from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
         runtime = self._admission
         p = runtime.pins
@@ -399,6 +399,7 @@ class ProductRuntimeSwitchPortCoordinator(RuntimeSwitchPreparations, RuntimeFini
                     raise ValueError("Ground switch dispatch requires its exact cycle owner")
                 admitted = admit_ground_switch_dispatch(
                     site, launch_id=runtime.launch_id, dispatch=ground_dispatch, operation=self.operation, target=target,
+                    require_cycle_origin=require_cycle_origin,
                 )
                 on_admitted(admitted)
             elif parent_child is None:

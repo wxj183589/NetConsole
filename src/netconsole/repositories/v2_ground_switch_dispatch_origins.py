@@ -1,12 +1,16 @@
 """Exact Tasks provenance for Ground switch rounds."""
 
+import json
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from ipaddress import ip_address
 from time import time_ns
 
 from netconsole.core.v2_integer_identity import require_id
-from netconsole.repositories.v2_integer_foundation import _ground_switch_dispatch_origin_schema_ready, _verify_collection_schema
+from netconsole.core.v2_unattended_plan_contract import validate_unattended_switch_targets
+from netconsole.repositories.v2_integer_foundation import (
+    _ground_switch_cycle_origin_schema_ready, _ground_switch_dispatch_origin_schema_ready, _verify_collection_schema,
+)
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, _commit_collection_finish, _insert_collection_admission, _prepare_collection_finish,
     _require_collection_domains, _tasks_history_transaction, _tasks_transaction, _validate_scope,
@@ -15,6 +19,7 @@ from netconsole.storage.v2_catalog_operator_receipt import _hex
 
 
 _OPERATIONS = ("SWITCH_LLDP", "SWITCH_PORT_INVENTORY")
+_TARGET_FIELDS = ("operation", "device_id", "address_id", "role", "address")
 GROUND_SWITCH_RECOVERY_PAGE_SIZE = 64
 
 
@@ -39,6 +44,20 @@ class GroundSwitchDispatchOrigin:
     address: str
 
 
+@dataclass(frozen=True, slots=True)
+class GroundSwitchCycleOrigin:
+    site_id: int
+    launch_id: str
+    cycle_id: str
+    source_id: int
+    generation_id: int
+    targets: tuple[tuple[str, int, int, str, str], ...]
+    rounds_started: int
+    rounds_completed: int
+    created_at_ns: int
+    closed_at_ns: int | None
+
+
 def _require_endpoint(operation, address):
     if operation not in _OPERATIONS or type(address) is not str or "%" in address:
         raise ValueError("Ground switch dispatch requires an exact switch operation and endpoint")
@@ -47,13 +66,116 @@ def _require_endpoint(operation, address):
         raise ValueError("Ground switch dispatch requires an exact switch operation and endpoint")
 
 
-def admit_ground_switch_dispatch(site, *, launch_id, dispatch, operation, target):
+def _cycle_targets(raw):
+    targets = validate_unattended_switch_targets(raw)
+    if not targets:
+        raise ValueError("Ground switch cycle requires at least one exact target")
+    return tuple(tuple(row[key] for key in _TARGET_FIELDS) for row in targets)
+
+
+def _cycle_targets_json(targets):
+    return json.dumps([dict(zip(_TARGET_FIELDS, target, strict=True)) for target in targets],
+                      sort_keys=True, separators=(",", ":"))
+
+
+def _read_cycle_origin(db, site_id, launch_id, cycle_id):
+    if not _ground_switch_cycle_origin_schema_ready(db):
+        return None
+    row = db.execute(
+        """SELECT source_id,generation_id,targets_json,rounds_started,rounds_completed,created_at_ns,closed_at_ns
+           FROM ground_switch_cycle_origins WHERE launch_id=? AND cycle_id=?""",
+        (launch_id, cycle_id),
+    ).fetchone()
+    if row is None:
+        return None
+    source_id, generation_id, targets_json, *progress = row
+    targets = _cycle_targets(json.loads(targets_json))
+    if _cycle_targets_json(targets) != targets_json:
+        raise PermissionError("Ground switch cycle target order or encoding is unconfirmed")
+    return GroundSwitchCycleOrigin(site_id, launch_id, cycle_id, source_id, generation_id, targets, *progress)
+
+
+def read_ground_switch_cycle_origin(site, *, launch_id, cycle_id):
+    """Read the original ordered endpoint scope and round boundaries from Tasks."""
+    if not _hex(launch_id, 32) or not _hex(cycle_id, 32):
+        raise ValueError("exact Ground switch launch and cycle required")
+    _require_collection_domains(site, "tasks")
+    with site.transaction_guard(), closing(site._open("tasks")) as db:
+        db.execute("BEGIN")
+        _verify_collection_schema(db, "tasks")
+        return _read_cycle_origin(db, site.site_id, launch_id, cycle_id)
+
+
+def create_ground_switch_cycle_origin(site, *, launch_id, cycle_id, source_id, generation_id, targets):
+    if not _hex(launch_id, 32) or not _hex(cycle_id, 32):
+        raise ValueError("exact Ground switch launch and cycle required")
+    origin = GroundSwitchCycleOrigin(site.site_id, launch_id, cycle_id, require_id(source_id),
+                                    require_id(generation_id), _cycle_targets(targets), 0, 0, time_ns(), None)
+    with _tasks_transaction(site) as db:
+        _ground_switch_cycle_origin_schema_ready(db, create=True)
+        db.execute("INSERT INTO ground_switch_cycle_origins VALUES(?,?,?,?,?,0,0,?,NULL)",
+                   (launch_id, cycle_id, origin.source_id, origin.generation_id,
+                    _cycle_targets_json(origin.targets), origin.created_at_ns))
+        if _read_cycle_origin(db, site.site_id, launch_id, cycle_id) != origin:
+            raise PermissionError("Ground switch cycle origin readback differs")
+    return origin
+
+
+def _write_cycle_progress(site, origin, updated, members=None):
+    with _tasks_transaction(site) as db:
+        key = origin.launch_id, origin.cycle_id
+        if _read_cycle_origin(db, site.site_id, *key) != origin or origin.closed_at_ns is not None:
+            raise PermissionError("Ground switch cycle origin changed or closed")
+        if members is not None:
+            dispatches = _read_dispatch_origins(db, site.site_id, *key, updated.rounds_completed)
+            persisted = tuple((item.admission.task_id, item.admission.session_id) for item in dispatches)
+            if len(dispatches) != len(origin.targets) or members != persisted:
+                raise PermissionError("Ground switch round members differ from the original cycle")
+        db.execute(
+            """UPDATE ground_switch_cycle_origins SET rounds_started=?,rounds_completed=?,closed_at_ns=?
+               WHERE launch_id=? AND cycle_id=?""",
+            (updated.rounds_started, updated.rounds_completed, updated.closed_at_ns, *key),
+        )
+        if _read_cycle_origin(db, site.site_id, *key) != updated:
+            raise PermissionError("Ground switch cycle progress readback differs")
+    return updated
+
+
+def start_ground_switch_round(site, origin):
+    if origin.rounds_started != origin.rounds_completed:
+        raise PermissionError("prior Ground switch round is incomplete")
+    return _write_cycle_progress(site, origin, replace(origin, rounds_started=origin.rounds_started + 1))
+
+
+def complete_ground_switch_round(site, origin, members):
+    if origin.rounds_started != origin.rounds_completed + 1:
+        raise PermissionError("Ground switch cycle has no open round")
+    return _write_cycle_progress(site, origin, replace(origin, rounds_completed=origin.rounds_started), members)
+
+
+def close_ground_switch_cycle(site, origin):
+    return _write_cycle_progress(site, origin, replace(origin, closed_at_ns=max(time_ns(), origin.created_at_ns)))
+
+
+def admit_ground_switch_dispatch(site, *, launch_id, dispatch, operation, target, require_cycle_origin=False):
     if not _hex(launch_id, 32) or type(dispatch) is not GroundSwitchDispatch or target.kind != "switch":
         raise ValueError("exact Ground switch launch and dispatch required")
     _require_endpoint(operation, target.address)
     values = _validate_scope(site, operation, None, target.source_id, target.generation_id,
                              target.device_id, target.address_id, target.role)
     with _tasks_transaction(site) as db:
+        cycle = _read_cycle_origin(db, site.site_id, launch_id, dispatch.cycle_id)
+        if cycle is None and require_cycle_origin:
+            raise PermissionError("Ground switch dispatch requires its original cycle")
+        if cycle is not None:
+            prior = _read_dispatch_origins(db, site.site_id, launch_id, cycle.cycle_id, dispatch.round_number)
+            if (cycle.closed_at_ns is not None or cycle.rounds_started != dispatch.round_number
+                    or cycle.rounds_completed >= dispatch.round_number or dispatch.position != len(prior) + 1
+                    or dispatch.position > len(cycle.targets)
+                    or cycle.targets[dispatch.position - 1] != (
+                        operation, target.device_id, target.address_id, target.role, target.address,
+                    ) or (cycle.source_id, cycle.generation_id) != (target.source_id, target.generation_id)):
+                raise PermissionError("Ground switch dispatch differs from its exact open cycle round")
         _ground_switch_dispatch_origin_schema_ready(db, create=True)
         admission = _insert_collection_admission(db, values, operation, target.role, time_ns())
         db.execute(
@@ -78,7 +200,10 @@ def read_ground_switch_dispatch_origins(site, *, launch_id, cycle_id, round_numb
 
 
 def _read_dispatch_origins(db, site_id, launch_id, cycle_id, round_number):
+    cycle = _read_cycle_origin(db, site_id, launch_id, cycle_id)
     if not _ground_switch_dispatch_origin_schema_ready(db):
+        if cycle is not None and round_number <= cycle.rounds_completed:
+            raise PermissionError("completed Ground switch round lacks its original dispatches")
         return ()
     rows = db.execute(
         """SELECT o.position, o.dispatch_id, o.address, o.task_id, o.session_id, o.operation,
@@ -92,6 +217,11 @@ def _read_dispatch_origins(db, site_id, launch_id, cycle_id, round_number):
            WHERE o.launch_id=? AND o.cycle_id=? AND o.round_number=? ORDER BY o.position""",
         (launch_id, cycle_id, round_number),
     ).fetchall()
+    if cycle is not None and (
+        len(rows) > len(cycle.targets) or (rows and round_number > cycle.rounds_started)
+        or (round_number <= cycle.rounds_completed and len(rows) != len(cycle.targets))
+    ):
+        raise PermissionError("Ground switch round membership differs from its cycle progress")
     origins = []
     for index, (position, dispatch_id, address, task_id, *scope) in enumerate(rows, 1):
         origin_scope, admission_scope, session_and_task = scope[:7], scope[7:14], scope[14:]
@@ -100,6 +230,11 @@ def _read_dispatch_origins(db, site_id, launch_id, cycle_id, round_number):
         if (position != index or origin_scope != admission_scope
                 or session_and_task != [task_id, source_id, generation_id, task_id, None]):
             raise PermissionError("Ground switch dispatch origin differs from its original Task and Session")
+        if cycle is not None and (
+            cycle.targets[index - 1] != (operation, device_id, address_id, role, address)
+            or (cycle.source_id, cycle.generation_id) != (source_id, generation_id)
+        ):
+            raise PermissionError("Ground switch dispatch differs from its original cycle selection")
         dispatch = GroundSwitchDispatch(cycle_id, round_number, position, dispatch_id)
         admission = CollectionAdmission(site_id, task_id, session_id, operation, source_id,
                                         generation_id, device_id, address_id, role)
