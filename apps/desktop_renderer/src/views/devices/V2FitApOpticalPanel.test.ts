@@ -31,7 +31,7 @@ it('renders null without fabricating zero; pages with exact address and cursor',
   await wrapper.get('select').setValue('12')
   await flushPromises()
   expect(wrapper.findAll('td').map(cell => cell.text())).toEqual([
-    'GE1/0/2', 'failed / alarm', '未记录', '0', '900719925474099300',
+    'GE1/0/2', 'failed / alarm', '未记录', '0', '900719925474099300', '1',
   ])
   await wrapper.findAll('button').find(button => button.text() === '下一页')!.trigger('click')
   await flushPromises()
@@ -39,6 +39,18 @@ it('renders null without fabricating zero; pages with exact address and cursor',
     siteId: props.siteId, launchId: props.launchId, fitApId: 9, addressId: '12',
   }, { after: 'GE1/0/2', signal: expect.any(AbortSignal) })
   expect(wrapper.text()).toContain('本页无已验证')
+  wrapper.unmount()
+})
+
+it.each([{role:'BACKUP'}, {address:'192.0.2.77'}])('invalidates the selected address on %o', async change => {
+  mocks.getFitApOpticalPage.mockResolvedValueOnce(empty)
+  const wrapper = mount(V2FitApOpticalPanel, { props })
+  await wrapper.get('select').setValue('12')
+  await flushPromises()
+  expect(wrapper.text()).toContain('本页无已验证')
+  await wrapper.setProps({addresses:[{...props.addresses[0]!, ...change}]})
+  expect(wrapper.get('select').element.value).toBe('')
+  expect(wrapper.text()).not.toContain('本页无已验证')
   wrapper.unmount()
 })
 
