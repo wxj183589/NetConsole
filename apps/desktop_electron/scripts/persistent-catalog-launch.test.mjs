@@ -481,6 +481,121 @@ test('FIT-AP preparation and cancellation timeouts require exact private drain p
   }
 })
 
+test('native terminal failed open closes only the exact retained handle and preserves uncertain drain', async context => {
+  const child = new EventEmitter()
+  child.stdin = new EventEmitter()
+  child.stdout = new PassThrough()
+  const commands = []
+  const closeRequests = []
+  const emit = message => child.stdout.write(JSON.stringify(message) + '\n')
+  const handle = '9007199254740993'
+  let closeStatus = 202
+  let closeLaunchId
+  let closeCacheControl = true
+  const server = createServer((req, res) => {
+    const { session_token, launch_id } = commands[0]
+    assert.equal(req.headers['x-netconsole-session'], session_token)
+    res.setHeader('Cache-Control', 'no-store')
+    if (req.url === '/api/v2/integer/ready') {
+      res.end(JSON.stringify({ model: 'netconsole-v2-integer', schema_version: 1, status: 'ready',
+        profile: 'persistent-readonly', site_id: '8', launch_id }))
+      return
+    }
+    closeRequests.push([req.method, req.url])
+    if (!closeCacheControl) res.removeHeader('Cache-Control')
+    res.statusCode = closeStatus
+    res.end(JSON.stringify({ site_id: '8', launch_id: closeLaunchId ?? launch_id,
+      status: closeStatus === 200 ? 'closed' : 'drain_pending' }))
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  child.stdin.write = line => {
+    const command = JSON.parse(line)
+    commands.push(command)
+    if (commands.length === 1) {
+      emit({ event: 'listening', port: server.address().port, site_id: '8', site_choices: ['8'],
+        requested_launch_id: command.launch_id, launch_id: command.launch_id,
+        runtime_terminal_enabled: true, local_ssh_configuration: true })
+    } else if (command.command === 'prepare-runtime-terminal') {
+      emit({ event: 'runtime-terminal-prepare', request_id: command.request_id, status: 'prepared', scope: {
+        site_id: command.site_id, launch_id: command.launch_id, device_id: command.device_id,
+        address_id: command.address_id, role: 'BACKUP', address: '192.0.2.1', protocol: command.protocol,
+      } })
+    }
+  }
+  child.stdin.end = () => queueMicrotask(() => {
+    emit({ event: 'closed' })
+    child.emit('exit', 0, null)
+    child.emit('close', 0, null)
+  })
+  const mockedSpawn = context.mock.method(childProcess, 'spawn', () => child)
+  syncBuiltinESMExports()
+  try {
+    const root = resolve('.')
+    const owned = await launchApprovedCatalog({ operatorDirectory: join(root, 'NetConsole-V2-Operator'),
+      pythonExecutable: process.execPath, backendSourceRoot: root }, { surface: 'product' })
+    const credentials = { username: 'fixture', password: 'synthetic', port: 22 }
+    const session = { session_handle: handle, device_id: '9', address_id: '6', role: 'BACKUP',
+      address: '192.0.2.1', protocol: 'SSH', state: 'DRAIN_UNCONFIRMED' }
+    const reply = (status, extra) => emit({ event: 'runtime-terminal-open', request_id: commands.at(-1).request_id,
+      status, ...extra })
+
+    const ordinary = await owned.prepareRuntimeTerminal('9', '6', 'SSH')
+    const failure = ordinary.provide(credentials)
+    reply('failed')
+    assert.equal(await failure, 'failed')
+    assert.equal(closeRequests.length, 0)
+
+    const pending = await owned.prepareRuntimeTerminal('9', '6', 'TELNET')
+    const pendingDrain = pending.provide(credentials)
+    reply('unconfirmed', { session })
+    assert.equal(await pendingDrain, 'unconfirmed')
+
+    closeStatus = 200
+    closeLaunchId = 'f'.repeat(32)
+    const mismatched = await owned.prepareRuntimeTerminal('9', '6', 'SSH')
+    const mismatchedDrain = mismatched.useSaved('a'.repeat(64))
+    assert.equal(commands.at(-1).command, 'runtime-terminal-use-saved')
+    reply('unconfirmed', { session })
+    assert.equal(await mismatchedDrain, 'unconfirmed')
+
+    closeLaunchId = undefined
+    closeCacheControl = false
+    const uncachedProof = await owned.prepareRuntimeTerminal('9', '6', 'SSH')
+    const unverifiedDrain = uncachedProof.useSaved('a'.repeat(64))
+    reply('unconfirmed', { session })
+    assert.equal(await unverifiedDrain, 'unconfirmed')
+
+    closeCacheControl = true
+    const confirmed = await owned.prepareRuntimeTerminal('9', '6', 'SSH')
+    const confirmedDrain = confirmed.useSaved('a'.repeat(64))
+    reply('unconfirmed', { session })
+    assert.equal(await confirmedDrain, 'failed')
+    assert.deepEqual(closeRequests, Array.from({ length: 4 }, () => [
+      'DELETE', '/api/v2/integer/terminal/sessions/' + handle + '?site_id=8&requested_launch_id=' + owned.launchId,
+    ]))
+
+    const next = await owned.prepareRuntimeTerminal('9', '6', 'SSH')
+    const opened = next.provide(credentials)
+    const live = { ...session, session_handle: 12, device_id: 9, address_id: 6, state: 'OPEN' }
+    reply('opened', { session: live })
+    assert.deepEqual(await opened, live)
+
+    const malformed = await owned.prepareRuntimeTerminal('9', '6', 'SSH')
+    const rejected = malformed.provide(credentials)
+    reply('unconfirmed', { session: { ...session, device_id: 10 } })
+    assert.equal((await owned.getBackendStatus()).state, 'failed')
+    assert.equal(closeRequests.length, 4)
+    child.emit('exit', 1, null)
+    assert.equal(await rejected, 'unconfirmed')
+  } finally {
+    child.emit('close', 0, null)
+    mockedSpawn.mock.restore()
+    syncBuiltinESMExports()
+    child.stdout.end()
+    await new Promise(resolve => server.close(resolve))
+  }
+})
+
 test('Product schema upgrade requires a valid capability and confirmed close', async context => {
   const cases = [
     { name: 'rejects non-boolean upgrade', fields: { config_save_force_schema_upgrade: 'true' } },

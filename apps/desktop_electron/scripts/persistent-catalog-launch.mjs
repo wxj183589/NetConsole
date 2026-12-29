@@ -1010,14 +1010,41 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     })
     if (typeof prepared === 'string') return prepared
     let consumed = false
-    const validateOpen=msg=>{
-      if (msg.status!=='opened') return msg.status
-      const session=msg.session
-      if (!session || Object.keys(session).length!==7 || !canonicalSite(String(session.session_handle))
-        || String(session.device_id)!==deviceId || String(session.address_id)!==addressId || session.protocol!==protocol
-        || session.role!==prepared.role || session.address!==prepared.address || session.state!=='OPEN')
+    const exactId = value => typeof value === 'string' ? canonicalSite(value)
+      : Number.isSafeInteger(value) && canonicalSite(String(value))
+    const validateOpen = msg => {
+      if (msg.status === 'failed') return msg.status
+      const session = msg.session
+      const state = msg.status === 'opened' ? 'OPEN' : 'DRAIN_UNCONFIRMED'
+      if (!session || Object.keys(session).length !== 7 || !exactId(session.session_handle)
+        || !exactId(session.device_id) || String(session.device_id) !== deviceId
+        || !exactId(session.address_id) || String(session.address_id) !== addressId
+        || (msg.status === 'opened' ? session.protocol !== protocol : !['SSH', 'TELNET'].includes(session.protocol))
+        || session.role !== prepared.role || session.address !== prepared.address || session.state !== state)
         throw new Error('Native terminal open differs from exact selected target')
       return Object.freeze({...session})
+    }
+    const sendOpen = async line => {
+      const pending = runtimePrivateAction(line, 'runtime-terminal-open', requestId, 45000, validateOpen)
+      line = undefined
+      const result = await pending
+      if (typeof result === 'string' || result.state === 'OPEN') return result
+      if (shutdown.requested() || childExited || protocolFailure) return 'unconfirmed'
+      const query = new URLSearchParams({ site_id: prepared.site_id, requested_launch_id: prepared.launch_id })
+      try {
+        const response = await fetch(`http://127.0.0.1:${announced}/api/v2/integer/terminal/sessions/${result.session_handle}?${query}`, {
+          method: 'DELETE', redirect: 'error', signal: AbortSignal.timeout(5000),
+          headers: { 'X-NetConsole-Session': token },
+        })
+        if (response.status === 200 && response.headers.get('cache-control') === 'no-store') {
+          const proof = await response.json()
+          if (Object.keys(proof).length === 3 && proof.site_id === prepared.site_id
+              && proof.launch_id === prepared.launch_id && proof.status === 'closed') return 'failed'
+        } else {
+          await response.body?.cancel()
+        }
+      } catch { /* The child still owns the exact handle until drain is confirmed. */ }
+      return 'unconfirmed'
     }
     return {
       scope: prepared,
@@ -1031,15 +1058,15 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         consumed=true
         let line=JSON.stringify({command:'provide-runtime-terminal-credential',request_id:requestId,scope:prepared,
           port:credentials.port,username:credentials.username,password:credentials.password,cols:120,rows:32})+'\n'
-        const result=await runtimePrivateAction(line,'runtime-terminal-open',requestId,45000,validateOpen)
+        const result = sendOpen(line)
         line=undefined
         return result
       },
       useSaved: async scopeKey=>{
         if (consumed || protocol!=='SSH' || !localSshConfiguration || typeof scopeKey!=='string' || !/^[a-f0-9]{64}$/.test(scopeKey)) return 'failed'
         consumed=true
-        return runtimePrivateAction(JSON.stringify({command:'runtime-terminal-use-saved',request_id:requestId,
-          scope:prepared,scope_key:scopeKey,cols:120,rows:32})+'\n','runtime-terminal-open',requestId,45000,validateOpen)
+        return sendOpen(JSON.stringify({command:'runtime-terminal-use-saved',request_id:requestId,
+          scope:prepared,scope_key:scopeKey,cols:120,rows:32})+'\n')
       },
       cancel: async () => {
         if (consumed) return 'unconfirmed'
@@ -1629,7 +1656,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               : ['cancel-config-save-force','recover-config-save-force'].includes(msg.event) ? ['drained','unconfirmed','failed'] : ['accepted','failed'])
             : msg.event==='copy-recovery-preview'?['prepared','exists','failed']:msg.event==='copy-recovery-apply'?['saved','exists','failed','unconfirmed']:['runtime-sftp-upload-prepare','runtime-sftp-directory-prepare','runtime-sftp-rename-prepare','runtime-sftp-delete-prepare'].includes(msg.event)?['prepared','exists','failed']:['runtime-collection-prepare','runtime-terminal-prepare','config-schema-prepare','selected-stopped-copy-prepare','selected-copy-reader-preview'].includes(msg.event) ? ['prepared','failed']
             : ['runtime-collection-cancel','runtime-terminal-cancel'].includes(msg.event) ? ['cancelled','unconfirmed','failed']
-              : msg.event === 'runtime-terminal-open' ? ['opened','failed'] : null
+              : msg.event === 'runtime-terminal-open' ? ['opened','unconfirmed','failed'] : null
           if (actionPending && msg.event === actionPending.event && msg.request_id === actionPending.requestId
               && (runtimeStatuses || (msg.event.endsWith('-credential') ? [success, 'failed']
                 : [success, 'exists', ...(['static-upgrade-apply','static-upgrade-export','static-selected-export'].includes(msg.event) ? ['unconfirmed'] : msg.event === 'machine-transfer-export' ? ['unchanged', 'recovered', 'unsupported_static_extension', 'unconfirmed'] : msg.event === 'machine-transfer-import' ? ['metadata_upgrade_required', 'metadata_conflict', 'unconfirmed'] : []), 'failed'])).includes(msg.status)) {
@@ -1637,7 +1664,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               const expectedKeys = (msg.event === 'preview-config-save-force' && msg.status === 'previewed') ? 4
                 : (msg.event === 'confirm-config-save-force' && msg.status === 'prepared') ? 6
                   : (['runtime-collection-prepare','runtime-terminal-prepare','config-schema-prepare','runtime-sftp-upload-prepare','runtime-sftp-directory-prepare','runtime-sftp-rename-prepare','runtime-sftp-delete-prepare','selected-stopped-copy-prepare','selected-copy-reader-preview','copy-recovery-preview'].includes(msg.event) && msg.status === 'prepared')
-                || (msg.event === 'runtime-terminal-open' && msg.status === 'opened') || (msg.event==='local-ssh-status' && msg.status==='accepted') ? 4 : 3
+                || (msg.event === 'runtime-terminal-open' && ['opened', 'unconfirmed'].includes(msg.status)) || (msg.event==='local-ssh-status' && msg.status==='accepted') ? 4 : 3
               if (Object.keys(msg).length !== expectedKeys) throw new Error('Unexpected private runtime response')
               settleAction(actionPending.validate(msg))
             } else settleAction(msg.status)

@@ -59,6 +59,7 @@ class _Session:
     lock: Lock = field(default_factory=Lock, repr=False)
     stop: Event = field(default_factory=Event, repr=False)
     state: str = "CONNECTING"
+    open_confirmed: bool = False
     sequence: int = 0
     chunk: str = field(default="", repr=False)
     sftp_browser: object | None = field(default=None, repr=False)
@@ -70,6 +71,12 @@ class _Session:
             "address_id": encode_id(self.selection.address_id), "role": self.selection.role,
             "address": self.selection.address, "protocol": self.selection.protocol, "state": self.state,
         }
+
+
+class _TerminalOpenDrainPending(RuntimeError):
+    def __init__(self, session: _Session):
+        super().__init__("native terminal open drain unconfirmed")
+        self.session = {**session.snapshot(), "state": "DRAIN_UNCONFIRMED"}
 
 
 class ProductRuntimeTerminal:
@@ -107,6 +114,20 @@ class ProductRuntimeTerminal:
         if type(cols) is not int or not 20 <= cols <= 400 or type(rows) is not int or not 5 <= rows <= 200:
             raise ValueError("invalid native terminal dimensions")
 
+    @staticmethod
+    def _same_open_target(left, right):
+        return (left.device_id, left.address_id, left.role, left.address) == (
+            right.device_id, right.address_id, right.role, right.address,
+        )
+
+    def _retry_failed_open_drain(self, selection):
+        with self._lock:
+            failed = next((session for session in self._sessions.values()
+                           if self._same_open_target(session.selection, selection) and not session.open_confirmed
+                           and session.state == "DRAIN_UNCONFIRMED"), None)
+        if failed is not None and not self.close(failed.handle):
+            raise _TerminalOpenDrainPending(failed)
+
     def open(self, selection: NativeTerminalSelection, credential: NativeTerminalCredential, *, cols=120, rows=32):
         """Trusted parent only; renderer never sends a raw host or credential to HTTP."""
         self._dimensions(cols, rows)
@@ -122,10 +143,17 @@ class ProductRuntimeTerminal:
                 target = preview_runtime_target(site, selection.device_id, selection.address_id)
                 if (target.role, target.address) != (selection.role, selection.address):
                     raise PermissionError("native terminal selected address changed")
+                self._retry_failed_open_drain(selection)
                 with self._lock:
                     if (self._stopping or len(self._sessions) >= _MAX_LIVE
                             or not decide_pressure(self._sample(), self._budget).may_start_capture):
                         raise RuntimeError("native terminal admission unavailable")
+                    pending = next((item for item in self._sessions.values()
+                                    if self._same_open_target(item.selection, selection) and not item.open_confirmed), None)
+                    if pending is not None and pending.state == "DRAIN_UNCONFIRMED":
+                        raise _TerminalOpenDrainPending(pending)
+                    if pending is not None:
+                        raise RuntimeError("native terminal opening already in progress")
                     handle = require_id(self._next_handle)
                     self._next_handle += 1
                     transport = self._factory(selection, credential)
@@ -137,12 +165,17 @@ class ProductRuntimeTerminal:
                 transport.connect(cols, rows)
                 if session.stop.is_set() or preview_runtime_target(site, target.device_id, target.address_id) != target:
                     raise PermissionError("native terminal scope changed during connection")
-            session.state = "OPEN"
-            return session.snapshot()
+            with self._lock:
+                if self._stopping or session.stop.is_set():
+                    raise InterruptedError("native terminal opening cancelled")
+                session.state = "OPEN"
+                session.open_confirmed = True
+                return session.snapshot()
         except BaseException:
             if session is None:
                 raise
-            self._close_locked(session)
+            if not self._close_locked(session):
+                raise _TerminalOpenDrainPending(session) from None
             raise RuntimeError("native terminal connection unavailable") from None
         finally:
             if session is not None:
@@ -488,7 +521,7 @@ class ProductRuntimeTerminal:
                 if handle<self._next_handle:
                     return True  # exact launch-local handle has already released
                 raise PermissionError("native terminal live handle unavailable")
-        session.stop.set()
+            session.stop.set()
         try:
             session.transport.interrupt()
         except Exception:
@@ -671,6 +704,10 @@ def runtime_terminal_private_command(message, *, requests, site_id, launch_id, r
             else:
                 if requests.cancel(request_id):
                     result["status"]="cancelled"
+    except _TerminalOpenDrainPending as exc:
+        result["session"] = {**exc.session, "session_handle": str(exc.session["session_handle"]),
+                             "device_id": str(exc.session["device_id"]), "address_id": str(exc.session["address_id"])}
+        result["status"] = "unconfirmed"
     except (OSError,RuntimeError,TypeError,ValueError,DatabaseError,LookupError):
         pass
     finally:
