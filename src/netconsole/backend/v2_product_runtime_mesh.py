@@ -32,7 +32,7 @@ from netconsole.backend.v2_product_mr_mesh_dispatch import (
 from netconsole.core.v2_collection_resources import ResourceBudget
 from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id, encode_id
 from netconsole.repositories.v2_persistent_ac_mesh_link import IntegerAcMeshTarget, _qualify as qualify_ac
-from netconsole.repositories.v2_ac_mesh_runtime_origins import admit_ordinary_ac_mesh
+from netconsole.repositories.v2_ac_mesh_runtime_origins import admit_ordinary_ac_mesh, start_ordinary_ac_mesh_dispatch
 from netconsole.repositories.v2_mr_runtime_dispatch_origins import record_mr_runtime_dispatch_origin
 from netconsole.repositories.v2_online_mr_sessions import admit_online_mr_round, finish_online_mr_pre_dispatch_failure
 from netconsole.repositories.v2_persistent_collection_tasks import (
@@ -293,6 +293,14 @@ class RuntimeAcMeshOwner(_RuntimeMeshAuthority, ProductAcMeshOwner):
     """AC-specific transport and Facts with ordinary Host-owned admission."""
 
     _pending_closed_index: tuple[AcMeshProjection, str] | None = None
+
+    def _start_dispatch(self, site, admission):
+        binding = self._runtime_binding
+        slot = binding.slot
+        scope = ac_mesh_runtime_scope_digest(self._runtime_admission, slot.target, slot.address)
+        start_ordinary_ac_mesh_dispatch(site, admission, slot, binding.launch_id, scope)
+        self._used = True
+        self._terminal_unconfirmed = True
 
     def _retain_closed_terminal(self, projection, publish_error, index_error):
         if (type(publish_error) is AcMeshDispatchUnconfirmed and type(projection) is AcMeshProjection
