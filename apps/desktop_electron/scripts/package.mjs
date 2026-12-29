@@ -16,7 +16,6 @@ const releaseRoot = resolve(projectRoot, 'dist', '_build', 'backend-release', `v
 const stagingRoot = resolve(appRoot, 'dist', 'package-resources')
 const backendStaging = resolve(stagingRoot, 'backend')
 const edition = String(process.env.NETCONSOLE_BUILD_EDITION || 'full').trim().toLowerCase()
-const portableBuild = process.env.NETCONSOLE_PORTABLE_BUILD === '1'
 const args = process.argv.slice(2)
 if (args.length && !(args.length === 1 && args[0] === '--v2-product')) {
   throw new Error('Unknown Backend package profile')
@@ -32,13 +31,11 @@ const env = { ...process.env, NETCONSOLE_BUILD_EDITION: edition, NETCONSOLE_REND
 const sourceRoot = resolve(projectRoot, 'src')
 env.PYTHONPATH = env.PYTHONPATH ? `${sourceRoot}${delimiter}${env.PYTHONPATH}` : sourceRoot
 
-if (!portableBuild) {
-  execFileSync(
-    python,
-    ['-m', 'scripts.build.build_installer', '--prepare-identity'],
-    { cwd: projectRoot, env, stdio: 'inherit' },
-  )
-}
+execFileSync(
+  python,
+  ['-m', 'scripts.build.build_metadata', '--package-version', version],
+  { cwd: projectRoot, env, stdio: 'inherit' },
+)
 
 execFileSync(
   python,
