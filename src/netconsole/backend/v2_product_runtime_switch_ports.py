@@ -20,6 +20,7 @@ from netconsole.backend.v2_product_finite_collection_readback import (
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
 from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator, RuntimeSwitchPreparations
 from netconsole.core.v2_integer_identity import encode_id
+from netconsole.repositories.v2_ground_switch_dispatch_origins import admit_ground_switch_dispatch
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, CollectionHistoryItem, admit_collection_task, finish_collection_task, read_collection_task,
     read_collection_history, read_collection_history_task, read_collection_raw_evidence,
@@ -367,7 +368,8 @@ class ProductRuntimeSwitchPortCoordinator(RuntimeSwitchPreparations, RuntimeFini
             except (OSError,RuntimeError,ValueError,DatabaseError):continue
         return result
 
-    def _make_owner(self, device_id, address_id, *, parent_child=None, on_admitted=None, expected_target=None):
+    def _make_owner(self, device_id, address_id, *, parent_child=None, on_admitted=None, expected_target=None,
+                    ground_dispatch=None):
         from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
         runtime = self._admission
         p = runtime.pins
@@ -392,7 +394,14 @@ class ProductRuntimeSwitchPortCoordinator(RuntimeSwitchPreparations, RuntimeFini
                 site.site_id, target.source_id, target.generation_id, target.local_device_id,
                 target.device_id, target.address_id, target.role,
             )
-            if parent_child is None:
+            if ground_dispatch is not None:
+                if parent_child is not None or on_admitted is None:
+                    raise ValueError("Ground switch dispatch requires its exact cycle owner")
+                admitted = admit_ground_switch_dispatch(
+                    site, launch_id=runtime.launch_id, dispatch=ground_dispatch, operation=self.operation, target=target,
+                )
+                on_admitted(admitted)
+            elif parent_child is None:
                 admitted = admit_collection_task(
                     site, operation=self.operation, session_id=None, source_id=target.source_id,
                     generation_id=target.generation_id, device_id=target.device_id, address_id=target.address_id, role=target.role,

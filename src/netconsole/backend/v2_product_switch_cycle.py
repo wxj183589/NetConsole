@@ -1,6 +1,7 @@
 """Bounded switch rounds using the Catalog's native finite collectors."""
 
 from dataclasses import dataclass
+import json
 from secrets import token_hex
 from sqlite3 import DatabaseError
 from threading import Lock
@@ -12,16 +13,49 @@ from netconsole.backend.v2_catalog_switch_parent_child_adapter import (
     read_switch_collection_evidence,
 )
 from netconsole.backend.v2_persistent_collection_admission import CatalogCollectionNotStarted, catalog_collection_job_id
-from netconsole.repositories.v2_persistent_collection_tasks import CollectionAdmission, finish_collection_task
+from netconsole.repositories.v2_ground_switch_dispatch_origins import (
+    GroundSwitchDispatch, read_ground_switch_dispatch_origins,
+)
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    CollectionAdmission, finish_collection_task, read_exact_persisted_task_raw_evidence,
+)
 
 
 _COLLECTION_ERRORS = (OSError, RuntimeError, ValueError, DatabaseError)
 _TERMINAL_OUTCOMES = frozenset({"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED"})
 
 
+def read_ground_switch_round_evidence(runtime, *, launch_id, cycle_id, round_number):
+    """Read the exact admitted portion of a round. Launch closure requires separate proof."""
+    with runtime.hold_site() as (site, _, __), site.transaction_guard():
+        origins = read_ground_switch_dispatch_origins(
+            site, launch_id=launch_id, cycle_id=cycle_id, round_number=round_number,
+        )
+        return tuple((origin, _read_dispatch_evidence(runtime, site, origin)) for origin in origins)
+
+
+def _read_dispatch_evidence(runtime, site, origin):
+    admission = origin.admission
+    evidence = read_switch_collection_evidence(runtime, admission.task_id, admission.session_id, admission=admission)
+    if (isinstance(evidence, ParentChildEvidence) and evidence.outcome in _TERMINAL_OUTCOMES
+            and evidence.raw_receipt_sha256 is not None):
+        item, _, receipt = read_exact_persisted_task_raw_evidence(
+            site, admission.task_id, admission.session_id, evidence.raw_receipt_sha256,
+        )
+        metadata = json.loads(receipt)
+        if type(metadata) is not dict:
+            raise ValueError("Ground switch receipt lacks its exact endpoint")
+        scope = metadata if item.operation == "SWITCH_LLDP" else metadata.get("capture")
+        key = "address" if item.operation == "SWITCH_LLDP" else "approved_address"
+        if type(scope) is not dict or scope.get(key) != origin.address:
+            raise PermissionError("Ground switch Raw endpoint differs from its original dispatch")
+    return evidence
+
+
 @dataclass(slots=True)
 class _SwitchCycleAttempt:
     coordinator: object
+    dispatch: GroundSwitchDispatch
     admission: CollectionAdmission | None = None
     prepared: object | None = None
 
@@ -36,6 +70,8 @@ class SwitchCollectionCycle:
         self._service = service
         self._targets = targets
         self._devices = devices
+        self._cycle_id = token_hex(16)
+        self._round_number = 0
         self._lock = Lock()
         self._running = False
         self._stopped = False
@@ -46,6 +82,10 @@ class SwitchCollectionCycle:
     @property
     def devices(self):
         return self._devices
+
+    @property
+    def cycle_id(self):
+        return self._cycle_id
 
     @property
     def last_round_evidence(self) -> tuple[ParentChildEvidence, ...]:
@@ -59,13 +99,15 @@ class SwitchCollectionCycle:
             if self._running or self._stopped or self._attempt is not None:
                 raise RuntimeError("switch collection cycle unavailable or prior dispatch unconfirmed")
             self._running = True
+            self._round_number += 1
             self._last_round_evidence = ()
         try:
-            for operation, device_id, address_id, expected_target in self._targets:
+            for position, (operation, device_id, address_id, expected_target) in enumerate(self._targets, 1):
                 with self._lock:
                     if self._stopped:
                         break
-                    attempt = self._prepare(operation, device_id, address_id, expected_target)
+                    dispatch = GroundSwitchDispatch(self._cycle_id, self._round_number, position, token_hex(16))
+                    attempt = self._prepare(operation, device_id, address_id, expected_target, dispatch)
                 dispatch_error = None
                 try:
                     if attempt.prepared is not None:
@@ -84,13 +126,13 @@ class SwitchCollectionCycle:
             with self._lock:
                 self._running = False
 
-    def _prepare(self, operation, device_id, address_id, expected_target):
+    def _prepare(self, operation, device_id, address_id, expected_target, dispatch):
         coordinator = self._service._owner(operation)
-        attempt = self._attempt = _SwitchCycleAttempt(coordinator)
+        attempt = self._attempt = _SwitchCycleAttempt(coordinator, dispatch)
         try:
             attempt.prepared = coordinator._prepare_bound_switch(
-                device_id, address_id, token_hex(16), cycle=self, on_admitted=attempt.retain_admission,
-                expected_target=expected_target,
+                device_id, address_id, dispatch.dispatch_id, cycle=self, on_admitted=attempt.retain_admission,
+                expected_target=expected_target, ground_dispatch=dispatch,
             )
         except _COLLECTION_ERRORS:
             if attempt.admission is None:
@@ -119,6 +161,13 @@ class SwitchCollectionCycle:
     def _finish_attempt(self, attempt):
         admission = attempt.admission
         runtime = attempt.coordinator._admission
+        dispatch = attempt.dispatch
+        with runtime.hold_site() as (site, _, __):
+            origins = read_ground_switch_dispatch_origins(
+                site, launch_id=runtime.launch_id, cycle_id=dispatch.cycle_id, round_number=dispatch.round_number,
+            )
+        if not origins or (origins[-1].dispatch, origins[-1].admission) != (dispatch, admission):
+            raise PermissionError("Ground switch collection has no exact original dispatch")
         evidence = read_switch_collection_evidence(runtime, admission.task_id, admission.session_id, admission=admission)
         if attempt.prepared is None and isinstance(evidence, ParentChildUnresolved) and evidence.state == "ADMITTED":
             # This admission never mounted a native owner or entered the scheduler.

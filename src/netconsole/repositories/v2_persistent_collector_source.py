@@ -14,6 +14,7 @@ from netconsole.repositories.v2_integer_foundation import (
     _DEVICE_METADATA_DDL,_ORGANIZATION_RETIREMENT_DDL,_MR_SWITCH_HISTORY_FACTS_DDL,
     _DEVICE_ENGINEERING_DDL,
     _HEARTBEAT_CURRENT_DDL, _MR_MESH_LINK_CURRENT_DDL, _config_read_runtime_origin_schema_ready,
+    _ground_switch_dispatch_origin_schema_ready,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 from netconsole.repositories.v2_persistent_device_replacement import DEVICE_REPLACEMENTS_DDL
@@ -90,6 +91,8 @@ def _validate(db: sqlite3.Connection, site_id: int, domain: str) -> None:
         try:
             if _config_read_runtime_origin_schema_ready(db):
                 expected.add("config_read_runtime_origins")
+            if _ground_switch_dispatch_origin_schema_ready(db):
+                expected.add("ground_switch_dispatch_origins")
         except ValueError as exc:
             raise ValueError("collector source registration found unexpected optional native schema") from exc
     if domain == "static":

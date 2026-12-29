@@ -20,10 +20,12 @@ from netconsole.backend.v2_persistent_collection_admission import open_catalog_c
 from netconsole.backend.v2_product_runtime_switch_lldp import ProductRuntimeSwitchLldpCoordinator
 from netconsole.backend.v2_product_runtime_switch_ports import ProductRuntimeSwitchPortCoordinator
 from netconsole.backend.v2_product_ssh_credentials import SshConfiguration
+from netconsole.backend.v2_product_switch_cycle import read_ground_switch_round_evidence
 from netconsole.backend.v2_product_switch_port_history import read_exact_switch_lldp_history, read_exact_switch_port_history
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories.v2_persistent_collector_source import require_unused_peer_stores
 from netconsole.repositories.v2_persistent_collection_tasks import (
     admit_collection_task, finish_collection_task, read_collection_history_task, read_collection_raw_evidence,
     read_collection_task, transition_collection_task,
@@ -155,6 +157,14 @@ def test_ground_switch_cycle_reads_native_history_and_retries_exact_stop(ordinar
     view = _ReadOnlySite(f.site.directory, f.site.site_id, Event(), domains=("static",))
     with open_catalog_collection_scheduler(runtime_shared=True) as scheduler:
         service = CatalogSwitchCollectionService(view, scheduler, lldp_owner=lldp, port_owner=port)
+        dispatches = []
+        run = service._run
+
+        def record_dispatch(owner, device_id, address_id, dispatch_id):
+            dispatches.append(dispatch_id)
+            return run(owner, device_id, address_id, dispatch_id)
+
+        monkeypatch.setattr(service, "_run", record_dispatch)
         with pytest.raises(PermissionError, match="current switch"):
             ground.reserve_ground_switch_cycle(service, f.runtime, ((_LLDP_OPERATION, f.ap, f.backup),))
         with pytest.raises(PermissionError, match="vendor"):
@@ -200,6 +210,27 @@ def test_ground_switch_cycle_reads_native_history_and_retries_exact_stop(ordinar
         cold_lldp = ProductRuntimeSwitchLldpCoordinator(cold, _LLDP_OPERATION, budget=budget, sample=sample)
         cold_ports = ProductRuntimeSwitchPortCoordinator(cold, _PORT_OPERATION, budget=budget, sample=sample)
         cold_service = CatalogSwitchCollectionService(view, scheduler, lldp_owner=cold_lldp, port_owner=cold_ports)
+        round_scope = {"launch_id": f.runtime.launch_id, "cycle_id": cycle.cycle_id}
+        assert read_ground_switch_round_evidence(cold, **{**round_scope, "launch_id": cold.launch_id}, round_number=1) == ()
+        assert read_ground_switch_round_evidence(cold, **{**round_scope, "cycle_id": "0" * 32}, round_number=1) == ()
+        assert read_ground_switch_round_evidence(cold, **round_scope, round_number=3) == ()
+        cold_first = read_ground_switch_round_evidence(cold, **round_scope, round_number=1)
+        cold_second = read_ground_switch_round_evidence(cold, **round_scope, round_number=2)
+        assert [evidence.outcome for _, evidence in cold_first] == ["OBSERVED", "OBSERVED"]
+        assert [evidence.outcome for _, evidence in cold_second] == ["OBSERVED", "DRAIN_UNCONFIRMED"]
+        assert cold_second[1][0].admission == original
+        dispatch_ids = []
+        for round_number, entries, expected_connections in ((1, cold_first, connections[:2]), (2, cold_second, connections[2:])):
+            for position, ((origin, evidence), (operation, session_id)) in enumerate(zip(entries, expected_connections, strict=True), 1):
+                assert (origin.launch_id, origin.dispatch.cycle_id, origin.dispatch.round_number, origin.dispatch.position) == (
+                    f.runtime.launch_id, cycle.cycle_id, round_number, position,
+                )
+                dispatch_ids.append(origin.dispatch.dispatch_id)
+                assert (evidence.operation, evidence.session_id, origin.address) == (operation, session_id, Host.host)
+                assert (origin.admission.task_id, origin.admission.source_id, origin.admission.generation_id) == (
+                    evidence.task_id, evidence.source_id, evidence.generation_id,
+                )
+        assert dispatch_ids == dispatches and len(set(dispatch_ids)) == 4
         with pytest.raises(RuntimeError, match="confirmed drain"):
             ground.reserve_ground_switch_cycle(cold_service, cold, ((_PORT_OPERATION, device, primary),))
         with pytest.raises(RuntimeError, match="confirmed drain"):
@@ -219,12 +250,41 @@ def test_ground_switch_cycle_reads_native_history_and_retries_exact_stop(ordinar
         with f.runtime.hold_site() as (site, _, __):
             indexed, raw, _ = read_collection_raw_evidence(site, recovered[1]["task_id"])
         assert indexed.raw_receipt_sha256 == recovered[1]["raw_receipt_sha256"] and raw
+        closed_round = read_ground_switch_round_evidence(cold, **round_scope, round_number=2)
+        assert closed_round[0] == cold_second[0]
+        assert closed_round[1][0] == cold_second[1][0]
+        assert (closed_round[1][1].outcome, closed_round[1][1].raw_receipt_sha256) == ("FAILED", indexed.raw_receipt_sha256)
         successor = ground.reserve_ground_switch_cycle(cold_service, cold, parsed)
+        assert successor.cycle_id != cycle.cycle_id
         assert cycle.stop() is True
         with pytest.raises(PermissionError, match="reserved"):
             cold_service.prepare(_LLDP_OPERATION, device, address, "e" * 32)
         assert successor.stop() is True
         assert len(connections) == 4
+
+        unused = f.site.register_device("Unused switch", kind="switch")
+        f.site.register_management_address(unused, "PRIMARY", "192.0.2.79")
+        with pytest.raises(ValueError, match="requires no collection evidence"):
+            f.site.save_device("Unused switch", device_id=unused, kind="switch",
+                               primary_address="192.0.2.80", backup_address=None)
+        with pytest.raises(ValueError, match="collector source registration"):
+            require_unused_peer_stores(f.site.directory, f.site.site_id)
+
+        with closing(f.site._open("tasks", writable=True)) as db, db:
+            db.execute("UPDATE ground_switch_dispatch_origins SET generation_id=generation_id+1 WHERE task_id=?",
+                       (original.task_id,))
+        with pytest.raises(PermissionError, match="differs from its original Task and Session"):
+            read_ground_switch_round_evidence(cold, **round_scope, round_number=2)
+        with closing(f.site._open("tasks", writable=True)) as db, db:
+            db.execute("UPDATE ground_switch_dispatch_origins SET generation_id=? WHERE task_id=?",
+                       (original.generation_id, original.task_id))
+            db.execute("UPDATE ground_switch_dispatch_origins SET address=? WHERE task_id=?", ("192.0.2.98", original.task_id))
+        with pytest.raises(PermissionError, match="Raw endpoint differs"):
+            read_ground_switch_round_evidence(cold, **round_scope, round_number=2)
+        with closing(f.site._open("tasks", writable=True)) as db, db:
+            db.execute("CREATE INDEX invalid_switch_origin_index ON ground_switch_dispatch_origins(address)")
+        with pytest.raises(ValueError, match="origin schema has unexpected objects"):
+            read_ground_switch_round_evidence(cold, **round_scope, round_number=2)
 
 
 def test_switch_admission_blocks_unfinished_same_source_device(ordinary):  # noqa: F811

@@ -74,6 +74,10 @@ class GroundSwitchCycle:
         self._target_count = len(targets)
         self.reserved_owners = tuple(dict.fromkeys(SWITCH_CYCLE_OWNERS[operation] for operation, _, _ in targets))
 
+    @property
+    def cycle_id(self):
+        return self._cycle.cycle_id
+
     def last_round_items(self):
         """Return native evidence already confirmed, including results recovered at stop."""
         return _wire_evidence(self._cycle.last_round_evidence)
