@@ -677,7 +677,7 @@ async function exportInventory(selectedOnly = false, format: 'csv' | 'xlsx' = 'c
                 <p v-if="!detail.ports.items.length">暂无端口资料</p>
                 <ul class="inventory-related-list"><li v-for="port in detail.ports.items" :key="String(port.port_id)">{{ port.name }}</li></ul>
                 <el-button v-if="detail.ports.has_more" link :disabled="detailLoading" @click="moreDetail('ports')">加载更多端口</el-button>
-                <DevicePortRegistration v-if="portCreateAllowed" :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" :disabled="busy||detailLoading" @created="()=>detail&&showDetail(detail.device)"/>
+                <DevicePortRegistration v-if="portCreateAllowed" :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" :disabled="busy||detailLoading" @created="showDetail(detail.device, 'ports')"/>
               </section>
               <section v-if="detail.device.kind === 'ac'" class="device-detail-section"><h3>关联 FIT-AP</h3>
                 <el-input v-model="fitApSearchInput" data-testid="fit-ap-search" maxlength="100" clearable

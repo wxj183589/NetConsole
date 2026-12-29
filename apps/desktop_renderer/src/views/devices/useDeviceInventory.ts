@@ -134,10 +134,11 @@ export function useDeviceInventory(scope: InventoryScope) {
     detailLoading.value = true
     detailError.value = ''
     try {
-      const cursor = part ? prior?.[part].next_cursor : undefined
-      if (part && (cursor == null || !prior?.[part].has_more)) return
+      // Registration can add ports after a previously exhausted page.
+      const cursor = part === 'ports' ? prior?.ports.items.at(-1)?.port_id : part ? prior?.[part].next_cursor : undefined
+      if (part && (!prior || (part !== 'ports' && (cursor == null || !prior[part].has_more)))) return
       let result = await getIntegerInventoryDetail(site, id, {
-        ...(part === 'addresses' ? { afterAddressId: cursor! } : part === 'ports' ? { afterPortId: cursor! }
+        ...(part === 'addresses' ? { afterAddressId: cursor! } : part === 'ports' ? { afterPortId: cursor ?? undefined }
           : part === 'fit_aps' ? { afterFitApId: cursor! } : {}), fitApSearch: fitApSearch.value, signal: request.signal,
       })
       if (request.signal.aborted || request !== detailRequest || selected.value !== id) return
