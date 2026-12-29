@@ -11,7 +11,6 @@ from netconsole.repositories.v2_ground_switch_dispatch_origins import (
     GROUND_SWITCH_RECOVERY_PAGE_SIZE, finish_retired_ground_switch_dispatch,
     read_ground_switch_dispatch_origins, read_retired_ground_switch_candidates,
 )
-from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
 from netconsole.storage import v2_catalog_operator_receipt
 
 
@@ -62,10 +61,6 @@ def recover_prior_ground_switch_dispatches(runtime):
                     admission = origin.admission
                     if (admission.source_id, admission.generation_id) != (source.source_id, source.generation_id):
                         raise PermissionError("Ground switch dispatch source changed")
-                    target = resolve_runtime_target(site, admission.device_id, admission.address_id,
-                                                    source_id=source.source_id, generation_id=source.generation_id)
-                    if (target.kind, target.role, target.address) != ("switch", admission.role, origin.address):
-                        raise PermissionError("Ground switch endpoint differs from the original dispatch")
                     with v2_catalog_operator_receipt._protected_profile(location.directory) as control, ExitStack() as held:
                         if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
                             raise PermissionError("Ground switch recovery CONTROL identity changed")
