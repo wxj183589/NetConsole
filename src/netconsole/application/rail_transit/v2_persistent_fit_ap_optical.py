@@ -303,22 +303,32 @@ def _power(value: object) -> float | None:
 
 
 def _read_verified_native_optical_record(site, root, item):
-    from ipaddress import ip_address
-    from netconsole.core.v2_integer_identity import SourceDeviceKey
     from netconsole.repositories.v2_persistent_collection_tasks import _read_completed_raw_binding
-    from netconsole.repositories.v2_persistent_fit_ap_target import IntegerFitApRequest
 
     if item.role not in ("PRIMARY", "BACKUP") or type(item.fact_count) is not int or not 1<=item.fact_count<=128:
         raise PermissionError("native optical History captured role/count differs")
-    locator=item.raw_locator
-    found=re.fullmatch(r"fit_ap_optical/session-([1-9][0-9]{0,18})/([1-9][0-9]{0,18})\.raw",locator)
-    if found is None or int(found.group(1))!=item.session_id:
-        raise PermissionError("native optical History locator differs")
-    verified=_read_completed_raw_binding(site,operation=item.operation,locator=locator,
+    verified=_read_completed_raw_binding(site,operation=item.operation,locator=item.raw_locator,
         source_id=item.source_id,generation_id=item.generation_id,device_id=item.device_id,
         address_id=item.address_id,role=item.role,fact_count=item.fact_count,receipt_sha256=item.raw_receipt_sha256)
     if verified!=item:
         raise PermissionError("native optical History index changed")
+    request, address, stamp, payload, _ = _read_verified_native_optical_pair(site, root, item)
+    rows = _fit_ap_optical_rows(payload)
+    if len(rows) != item.fact_count:
+        raise ValueError("native optical History observed count differs")
+    return request, address, stamp, rows, payload
+
+
+def _read_verified_native_optical_pair(site, root, item):
+    """Read the pinned Raw pair and its original source, endpoint and capture time."""
+    from ipaddress import ip_address
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+    from netconsole.repositories.v2_persistent_fit_ap_target import IntegerFitApRequest
+
+    locator = item.raw_locator
+    found = re.fullmatch(r"fit_ap_optical/session-([1-9][0-9]{0,18})/([1-9][0-9]{0,18})\.raw", locator or "")
+    if found is None or int(found.group(1)) != item.session_id:
+        raise PermissionError("native optical History locator differs")
     path=site.directory/"raw"/locator
     with ExitStack() as held:
         for folder in (path.parent.parent.parent,path.parent.parent,path.parent):
@@ -332,14 +342,15 @@ def _read_verified_native_optical_record(site, root, item):
         if sha256(receipt).hexdigest()!=item.raw_receipt_sha256:
             raise ValueError("native optical History receipt digest differs")
         try:
-            meta=json.loads(receipt)
-            cap=dict(meta["capture"]);target=dict(cap.pop("target"))
-            for key in ("controller","target"):
-                target[key]=SourceDeviceKey(**target[key])
-            request=IntegerFitApRequest(**target)
-            capture=FitApOpticalCapture(target=request,**cap)
-            stamp=require_id(meta["observed_at_ns"])
-            address=meta["address"]
+            metadata = json.loads(receipt)
+            capture_fields = dict(metadata["capture"])
+            target_fields = dict(capture_fields.pop("target"))
+            for key in ("controller", "target"):
+                target_fields[key] = SourceDeviceKey(**target_fields[key])
+            request = IntegerFitApRequest(**target_fields)
+            capture = FitApOpticalCapture(target=request, **capture_fields)
+            stamp = require_id(metadata["observed_at_ns"])
+            address = metadata["address"]
             if (type(address) is not str or "%" in address or str(ip_address(address))!=address
                     or ip_address(address).is_unspecified or ip_address(address).is_multicast
                     or address=="255.255.255.255"):
@@ -358,10 +369,7 @@ def _read_verified_native_optical_record(site, root, item):
                      WHERE source_id=? AND generation_id=? AND local_device_id=?""",
                      (source_key.source_id,source_key.generation_id,source_key.local_device_id)).fetchone()!=(device,):
                     raise PermissionError("native optical History recorded device binding differs")
-        rows=_fit_ap_optical_rows(payload)
-        if len(rows)!=item.fact_count:
-            raise ValueError("native optical History observed count differs")
-    return request, address, stamp, rows, payload
+    return request, address, stamp, payload, receipt
 
 
 def read_native_fit_ap_optical_history_raw(

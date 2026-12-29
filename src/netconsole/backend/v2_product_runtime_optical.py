@@ -6,9 +6,11 @@ import re
 from dataclasses import dataclass
 from sqlite3 import DatabaseError
 
+from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
 from netconsole.application.rail_transit.v2_persistent_fit_ap import FitApOpticalCapture, TrustedFitApTargetApproval, _fit_ap_optical_rows, _MAX_OPTICAL_BYTES
 from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import (
-    ApprovedFitApOpticalSlot, NativeFitApOpticalDeferred, _verify_fit_ap_optical_receipt, _power, _RECEIPT_LIMIT,
+    ApprovedFitApOpticalSlot, NativeFitApOpticalDeferred, _read_verified_native_optical_pair,
+    _verify_fit_ap_optical_receipt, _power, _RECEIPT_LIMIT,
 )
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.backend.v2_product_fit_ap_credentials import PendingFitApCredential
@@ -18,6 +20,7 @@ from netconsole.backend.v2_persistent_collection_admission import catalog_collec
 from netconsole.core.v2_integer_identity import SourceDeviceKey, encode_id, require_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task, read_collection_tasks, read_failed_optical_raw_binding, read_collection_history, read_collection_history_task, _read_completed_raw_binding,
+    validate_collection_history_tasks_binding,
 )
 from netconsole.repositories.v2_persistent_fit_ap_target import IntegerFitApRequest, _read_current_fit_ap_address
 from netconsole.repositories.v2_persistent_fit_ap_optical import read_fit_ap_optical_current, _qualify
@@ -897,6 +900,9 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
         config=store.resolve(device_id,address_id,expected_scope=key)
         if config is None or not self.batch.lease_active():
             raise PermissionError("optical parent child credential or lease unavailable")
+        scheduler = self.batch.scheduler
+        site_id = self._admission.enrollment.site_id
+        device_key = f"{site_id}:{device_id}"
         deadline=monotonic()+_QUEUE_START_SECONDS
         def run(stop):
             if stop.is_set() or monotonic()>=deadline or not self.batch.lease_active():
@@ -906,9 +912,14 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                 return self.run(device_id,address_id,dispatch_id=request_id)
             except NativeFitApOpticalDeferred:
                 return True
-        admission,future=self.batch.scheduler.submit(catalog_collection_job_id(self.operation,self._admission.enrollment.site_id,device_id),
-            f"{self._admission.enrollment.site_id}:{device_id}",run,estimated_raw_bytes=_RAW_LIMIT,
-            dependency_keys=(f"{self._admission.enrollment.site_id}:{target_binding.ac_id}",),owner_token=owner)
+            except HostFitApSshCloseUnconfirmed:
+                return False  # The parent reads the exact pending drain below.
+            finally:
+                if owner._drain_stack is not None:
+                    scheduler.park_device(device_key, owner)
+        admission,future=scheduler.submit(catalog_collection_job_id(self.operation,site_id,device_id),
+            device_key,run,estimated_raw_bytes=_RAW_LIMIT,
+            dependency_keys=(f"{site_id}:{target_binding.ac_id}",),owner_token=owner)
         if admission!=ScheduleAdmission.ACCEPTED or future is None:
             raise RuntimeError("optical parent child scheduler admission rejected")
         future.result(timeout=_QUEUE_START_SECONDS+120)
@@ -965,23 +976,22 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
     def _parent_child_evidence(self, owner):
         admission = owner._runtime_binding.admission
         if owner.unattended_state == "DRAIN_UNCONFIRMED":
-            with self._admission.hold_site() as (site, _, __):
-                task = read_collection_task(site, admission.task_id)
-            if task is None or (task.session_id, task.operation, task.state, task.outcome) != (
-                admission.session_id, admission.operation, "DRAIN_UNCONFIRMED", "DRAIN_UNCONFIRMED",
-            ):
+            if owner._drain_expected is None:
                 raise PermissionError("exact FIT-AP optical drain task unavailable")
-            return ParentChildEvidence(
-                task.task_id, task.session_id, task.operation, admission.source_id, admission.generation_id,
-                admission.device_id, admission.address_id, admission.role, "DRAIN_UNCONFIRMED", None, None, (),
+            return self._read_persisted_parent_child(
+                admission.task_id, admission.session_id, expected_drain=owner._drain_expected,
             )
+        if owner._readback is None and owner.shutdown_drained:
+            return self._read_persisted_parent_child(admission.task_id, admission.session_id)
         proof = owner.read_collection_evidence(owner.last_task_id)
         row = proof.item
         refs = ()
         if row.raw_receipt_sha256 is not None:
             with self._admission.hold_site() as (site, _, __):
                 from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
-                _, payload, receipt = read_collection_raw_evidence(site, row.task_id)
+                indexed, payload, receipt = read_collection_raw_evidence(site, row.task_id)
+                if (indexed, payload) != (row, proof.payload):
+                    raise PermissionError("optical parent child Raw differs from exact Owner readback")
             slot = owner._runtime_binding.slot
             refs = (
                 {"kind": "raw_payload", "id": str(slot.raw_file_id), "sha256": sha256(payload).hexdigest()},
@@ -993,9 +1003,10 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
             row.raw_receipt_sha256, refs,
         )
 
-    def _read_persisted_parent_child(self, task_id, session_id):
-        from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
-        with self._admission.hold_site() as (site, _, __):
+    def _read_persisted_parent_child(self, task_id, session_id, *, expected_drain=None):
+        from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+
+        with self._admission.hold_site() as (site, root, _), site.transaction_guard():
             task = read_collection_task(site, task_id)
             row = read_collection_history_task(site, task_id)
             if task is None or (task.session_id, task.operation) != (session_id, self.operation):
@@ -1016,21 +1027,29 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
                 or row.operation != self.operation
             ):
                 raise PermissionError("persisted FIT-AP parent child Tasks and History evidence differs")
+            if expected_drain is not None and row != expected_drain:
+                raise ValueError("optical parent child drain differs from original Owner evidence")
+            validate_collection_history_tasks_binding(site, (row,))
+            if row.outcome == "DRAIN_UNCONFIRMED" and row.fact_count is not None:
+                raise ValueError("unconfirmed FIT-AP optical drain cannot claim Facts")
             refs = ()
             if row.raw_receipt_sha256 is not None:
-                from netconsole.repositories.v2_persistent_collection_tasks import (
-                    _read_completed_raw_binding, read_collection_raw_evidence,
-                )
-                exact = _read_completed_raw_binding(
-                    site, operation=self.operation, locator=row.raw_locator, source_id=row.source_id,
-                    generation_id=row.generation_id, device_id=row.device_id, address_id=row.address_id,
-                    role=row.role, fact_count=row.fact_count, receipt_sha256=row.raw_receipt_sha256,
-                    allow_raw_only=row.outcome == "RAW_ONLY",
-                    allow_failed_optical=row.outcome == "FAILED",
-                )
-                if exact != row:
-                    raise PermissionError("persisted FIT-AP parent child Raw binding differs")
-                _, payload, receipt = read_collection_raw_evidence(site, task_id)
+                if row.outcome != "DRAIN_UNCONFIRMED":
+                    exact = _read_completed_raw_binding(
+                        site, operation=self.operation, locator=row.raw_locator, source_id=row.source_id,
+                        generation_id=row.generation_id, device_id=row.device_id, address_id=row.address_id,
+                        role=row.role, fact_count=row.fact_count, receipt_sha256=row.raw_receipt_sha256,
+                        allow_raw_only=row.outcome == "RAW_ONLY",
+                        allow_failed_optical=row.outcome == "FAILED",
+                    )
+                    if exact != row:
+                        raise PermissionError("persisted FIT-AP parent child Raw binding differs")
+                if row.outcome in {"DRAIN_UNCONFIRMED", "FAILED"}:
+                    _, _, captured_at, payload, receipt = _read_verified_native_optical_pair(site, root, row)
+                    if captured_at > row.observed_at_ns:
+                        raise ValueError("optical parent child capture time follows its durable completion time")
+                else:
+                    _, payload, receipt = read_collection_raw_evidence(site, task_id)
                 refs = (
                     {"kind": "raw_payload", "id": str(row.raw_file_id), "sha256": sha256(payload).hexdigest()},
                     {"kind": "raw_receipt", "id": str(row.receipt_file_id), "sha256": sha256(receipt).hexdigest()},
