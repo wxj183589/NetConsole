@@ -139,22 +139,29 @@ def switch_runtime(ordinary, monkeypatch):  # noqa: F811
 
 
 @pytest.mark.parametrize("operation", [_LLDP_OPERATION, _PORT_OPERATION])
-def test_ground_switch_origin_insert_failure_rolls_back_original_admission(switch_runtime, monkeypatch, operation):
+@pytest.mark.parametrize("failure_point", ["origin", "commit"])
+def test_ground_switch_admission_failure_rolls_back_tasks_and_origin(switch_runtime, monkeypatch, operation, failure_point):
     f, guard, owners, payload, *_ = switch_runtime
     offered = next(target for target in payload["switch_targets"] if target["operation"] == operation)
     connect = sqlite3.connect
     attempted = []
 
-    def reject_origin_write(action, table, *_):
-        if action == sqlite3.SQLITE_INSERT and table == "ground_switch_dispatch_origins":
-            attempted.append(table)
-            return sqlite3.SQLITE_DENY
-        return sqlite3.SQLITE_OK
-
     def guarded_connect(database, *args, **kwargs):
+        writes_origin = False
+
+        def reject_admission(action, argument, *_):
+            nonlocal writes_origin
+            inserting_origin = action == sqlite3.SQLITE_INSERT and argument == "ground_switch_dispatch_origins"
+            writes_origin |= inserting_origin
+            committing_origin = writes_origin and action == sqlite3.SQLITE_TRANSACTION and argument == "COMMIT"
+            if (inserting_origin and failure_point == "origin") or (committing_origin and failure_point == "commit"):
+                attempted.append(failure_point)
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
         db = connect(database, *args, **kwargs)
         if str(database).endswith("/tasks.sqlite3?mode=rw"):
-            db.set_authorizer(reject_origin_write)
+            db.set_authorizer(reject_admission)
         return db
 
     uri = (f.site.directory / "tasks.sqlite3").as_uri() + "?mode=ro"
@@ -184,7 +191,7 @@ def test_ground_switch_origin_insert_failure_rolls_back_original_admission(switc
             result = _wait(lambda: request("GET", "/status").json(),
                            lambda status: status["cycle"]["state"] in {"WAITING", "FAILED"})
             assert (result["cycle"]["state"], guard.connections, task_snapshot()) == ("FAILED", [], before)
-            assert attempted == ["ground_switch_dispatch_origins"]
+            assert attempted == [failure_point]
             with closing(connect(uri, uri=True)) as db:
                 assert db.execute(
                     "SELECT rounds_started,rounds_completed,closed_at_ns FROM ground_switch_cycle_origins"

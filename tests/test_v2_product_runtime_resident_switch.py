@@ -38,7 +38,7 @@ from netconsole.core.v2_unattended_plan_contract import AC_PLAN_FIELD, plan_dige
 from netconsole.repositories.v2_ground_switch_dispatch_origins import read_ground_switch_cycle_origin
 from netconsole.repositories.v2_integer_foundation import _FORMAL_SYSLOG_SCHEMA
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
-from netconsole.repositories.v2_persistent_unattended_plan import save_unattended_plan
+from netconsole.repositories.v2_persistent_unattended_plan import read_unattended_plan, save_unattended_plan
 from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
 from netconsole.storage import v2_catalog_operator_receipt as controls
 from test_v2_config_snapshot_cold_recovery import _write_closed_launch_fixture
@@ -825,6 +825,91 @@ def test_stopping_owned_syslog_fences_new_switch_dispatch(
         assert request("GET", "/status").json()["cycle"]["rounds_started"] == 0
         assert cold.read_resident_plan_intent() is None
         assert len(guard.connections) == admitted_switches
+
+
+@pytest.mark.parametrize("saved_switch_syslog_runtime", [True], indirect=True, ids=["with-ac"])
+@pytest.mark.parametrize("second_operation", [_LLDP_OPERATION, _PORT_OPERATION])
+@pytest.mark.parametrize("second_admitted", [False, True], ids=["stop-first", "admit-first"])
+def test_owned_syslog_stop_orders_switch_task_admission(
+    saved_switch_syslog_runtime, monkeypatch, second_operation, second_admitted,
+):
+    f, guard, owners, payload, config, _, _ = saved_switch_syslog_runtime
+    if payload["switch_targets"][-1]["operation"] != second_operation:
+        plan = read_unattended_plan(f.site)
+        save_unattended_plan(f.site, plan | {"switch_targets": plan["switch_targets"][::-1]}, plan_digest(plan))
+        payload = payload | {"switch_targets": payload["switch_targets"][::-1]}
+    first_operation = payload["switch_targets"][0]["operation"]
+    reached, release = Event(), Event()
+    prepare = switch_cycle.SwitchCollectionCycle._prepare
+    dispatch_switch = switch_cycle.SwitchCollectionCycle._dispatch
+
+    def wait_on_second(dispatch):
+        if dispatch.position == 2:
+            reached.set()
+            assert release.wait(10)
+
+    def hold_before_admission(cycle, operation, device_id, address_id, expected_target, dispatch):
+        wait_on_second(dispatch)
+        return prepare(cycle, operation, device_id, address_id, expected_target, dispatch)
+
+    def hold_after_admission(cycle, attempt):
+        wait_on_second(attempt.dispatch)
+        return dispatch_switch(cycle, attempt)
+
+    if second_admitted:
+        monkeypatch.setattr(switch_cycle.SwitchCollectionCycle, "_dispatch", hold_after_admission)
+    else:
+        monkeypatch.setattr(switch_cycle.SwitchCollectionCycle, "_prepare", hold_before_admission)
+
+    with _ground_requests(f.runtime, guard, owners=owners) as (app, request):
+        try:
+            started = request("POST", "/start", json=payload)
+            assert started.status_code == 202, started.text
+            assert reached.wait(10)
+            assert [operation for operation, _ in guard.connections] == [first_operation]
+            active = f.runtime.read_resident_plan_intent()
+
+            def read_evidence():
+                return switch_cycle.read_ground_switch_round_evidence(
+                    f.runtime, launch_id=active.launch_id, cycle_id=active.switch_cycle_id, round_number=1,
+                )
+
+            before_stop = read_evidence()
+            assert len(before_stop) == 1 + second_admitted
+            assert before_stop[0][1].outcome == "OBSERVED" and before_stop[0][1].raw_receipt_sha256
+            if second_admitted:
+                assert before_stop[1][1].state == "ADMITTED"
+
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                udp.sendto(b"<34>Dec 22 12:00:00 switch-admission-boundary", (config.address, config.port))
+            _wait(lambda: request("GET", "/api/v2/integer/syslog/status").json(),
+                  lambda body: body["traffic"]["UDP"]["raw_confirmed_records"] == 1)
+            run_id = active.switch_syslog_run_id
+            stopped = request("POST", f"/syslog-runs/{run_id}/stop", params={"session_id": str(run_id)})
+            assert stopped.status_code == 200 and stopped.json()["archive_confirmed"], stopped.text
+            assert [operation for operation, _ in guard.connections] == [first_operation]
+            assert read_evidence() == before_stop
+
+            release.set()
+            cycle = _wait(lambda: request("GET", "/status").json()["cycle"], lambda body: not body["active"])
+            assert cycle["rounds_completed"] == 0
+            expected_operations = [first_operation, second_operation] if second_admitted else [first_operation]
+            assert [operation for operation, _ in guard.connections] == expected_operations
+            _wait(lambda: request("POST", "/cycle/stop", json={"generation": cycle["generation"]}),
+                  lambda response: response.status_code == 200)
+        finally:
+            release.set()
+            _wait(app.state.probe_owned_shutdown, lambda result: result == "closed")
+
+    after_stop = read_evidence()
+    assert [origin for origin, _ in after_stop] == [origin for origin, _ in before_stop]
+    assert all(item.outcome == "OBSERVED" and item.raw_receipt_sha256 for _, item in after_stop)
+    with closing(f.site._open("tasks")) as db:
+        assert db.execute("SELECT COUNT(*) FROM collection_admissions WHERE operation=?", (second_operation,)).fetchone() == (
+            int(second_admitted),
+        )
+    raw_directory = f.site.directory / "raw" / second_operation.lower()
+    assert len(list(raw_directory.glob("session-*"))) == int(second_admitted)
 
 
 @pytest.mark.parametrize("gap", [None, "legacy", "batch", "member", "raw", "source"])
