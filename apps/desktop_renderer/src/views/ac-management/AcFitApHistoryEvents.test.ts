@@ -76,15 +76,17 @@ describe('AC FIT-AP history events consumer', () => {
     }
   })
 
-  it('shows the reported CAPWAP time update with both exact captures when there are no state changes', async () => {
+  it.each([undefined, '9007199254740993'])('shows CAPWAP times and both captures (FIT-AP ID %s)', async (fit_ap_id) => {
     const wrapper = await openHistory({ ...second, capwap_establishment_updates: [{
-      ...event, previous_observed_at_ns: '1780039000000',
+      ...event, fit_ap_id, previous_observed_at_ns: '1780039000000',
       device_time_source: 'AC_CONNECTION_RECORD', observed_at_source: 'AC_RESOURCE_CAPTURE',
       previous_device_time: '12-28 15:00:01', device_time: '12-28 15:00:02',
     }] })
     try {
       const updates = wrapper.get('[data-testid=ac-fit-ap-capwap-time-updates]')
       expect(updates.text()).toContain('设备记录时间 12-28 15:00:01 → 12-28 15:00:02')
+      if (fit_ap_id === undefined) expect(updates.text()).not.toContain('FIT-AP ID')
+      else expect(updates.text()).toContain('FIT-AP ID 9007199254740993')
       expect(updates.text()).toContain('备用 192.0.2.23')
       expect(updates.text()).toContain('采集时间')
       expect(wrapper.find('[data-testid=ac-fit-ap-history-connection-record]').exists()).toBe(false)

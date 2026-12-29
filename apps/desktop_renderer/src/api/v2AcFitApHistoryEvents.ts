@@ -44,6 +44,7 @@ export interface AcFitApCapwapEstablishmentUpdate extends Required<AcFitApHistor
   role: 'PRIMARY' | 'BACKUP'
   address: string
   apid: IntegerWireId
+  fit_ap_id?: IntegerWireId
   ap_mac: string
   ap_name: string
   device_time_source: 'AC_CONNECTION_RECORD'
@@ -127,6 +128,7 @@ function validCapwapUpdate(
     && integerQuickPingIdText(update.address_id) === String(target.addressId)
     && [update.source_id, update.generation_id, update.apid, update.previous_task_id, update.task_id,
       update.previous_session_id, update.session_id].every(id)
+    && (update.fit_ap_id === undefined || id(update.fit_ap_id))
     && String(update.previous_task_id) !== String(update.task_id)
     && (update.role === 'PRIMARY' || update.role === 'BACKUP') && typeof update.address === 'string'
     && update.address.length > 0 && update.address.length <= 253 && !update.address.includes('%')

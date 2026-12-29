@@ -262,7 +262,9 @@ onBeforeUnmount(() => {
       <section v-if="capwapUpdates.length" class="event-evidence" data-testid="ac-fit-ap-capwap-time-updates">
         <h4>最近接入时刻更新</h4>
         <p v-for="update in capwapUpdates" :key="`${update.task_id}:${update.apid}`">
-          {{ update.ap_name }} · APID {{ update.apid }} · {{ update.role === 'PRIMARY' ? '主用' : '备用' }} {{ update.address }}
+          {{ update.ap_name }} · APID {{ update.apid }}<template
+            v-if="update.fit_ap_id !== undefined"> · FIT-AP ID {{ update.fit_ap_id }}</template>
+          · {{ update.role === 'PRIMARY' ? '主用' : '备用' }} {{ update.address }}
           <br>设备记录时间 {{ update.previous_device_time }} → {{ update.device_time }}
           <br>采集时间 {{ timeLabel(update.previous_observed_at_ns) }} → {{ timeLabel(update.observed_at_ns) }}
           <el-button link type="primary" data-testid="ac-fit-ap-capwap-previous-raw" :disabled="rawLoading"
