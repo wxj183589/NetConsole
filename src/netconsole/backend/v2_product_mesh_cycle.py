@@ -83,6 +83,7 @@ class ProductMeshCycle:
         self._online_session=None
         self._pending_pre_dispatch=None
         self._pending_online_finish=None
+        self._online_stop_finish_busy = False
 
     @property
     def active(self):
@@ -120,6 +121,7 @@ class ProductMeshCycle:
     def _begin(self,cycle_id,target,period,token,online_session,group_stop):
         self._online_session=online_session
         self._pending_online_finish=None
+        self._online_stop_finish_busy = False
         self._seen.add(cycle_id)
         self._cycle_id,self._target,self._period,self._token=cycle_id,target,period,token
         self._active,self._state=True,"starting"
@@ -193,10 +195,14 @@ class ProductMeshCycle:
         self._completed += 1
 
     def _finalize(self,state,reason):
+        self._online_stop_finish_busy = False
         try:
             self._finish_online_session(state)
-        except _ERRORS:
+        except _ERRORS as exc:
             self._pending_online_finish=(state,reason)
+            self._online_stop_finish_busy = (
+                state == "stopped" and self._stop.is_set() and _is_sqlite_contention(exc)
+            )
             state="drain_unconfirmed";reason="DRAIN_UNCONFIRMED"
         else:
             self._pending_online_finish=None
@@ -370,6 +376,25 @@ class ProductMeshCycle:
             if on_failure is not None and failure is not None:
                 on_failure()
 
+    def recover_stopped_for_status(self, cycle_id):
+        """Retry only an exact, previously proved stop whose terminal write was busy."""
+        with self._lock:
+            if (
+                self._cycle_id != cycle_id or self._active or not self._online_stop_finish_busy
+                or self._parked is not None or self._pending_pre_dispatch is not None
+                or self._last is None or self._started != self._completed
+            ):
+                return
+            # Polling skips an occupied runtime transaction gate. The eventual
+            # terminal write uses the same reentrant gate and zero SQLite busy timeout.
+            gate = self.runtime.pins.reservation.runtime_guard.transaction_gate
+            if not gate.acquire(blocking=False):
+                return
+            try:
+                self.observe_recovery()
+            finally:
+                gate.release()
+
     def observe_recovery(self):
         with self._lock:
             if self._pending_pre_dispatch is not None:
@@ -533,6 +558,12 @@ class ProductMeshCycleGroup:
             # A replacement can be admitted only after the previous group drains.
             return cycle_id != self._cycle_id or self.shutdown_drained
 
+    def recover_stopped_for_status(self):
+        with self._lock:
+            cycle_id, members = self._cycle_id, self._members
+        for member in members:
+            member.recover_stopped_for_status(cycle_id)
+
     def snapshot(self):
         with self._lock:
             rows=[member.snapshot() for member in self._members]
@@ -583,6 +614,8 @@ def install_runtime_mesh_cycles(app:FastAPI,site,launch_id,*,scheduler,mr,ac,cha
     @app.get(path)
     def status(request:Request,response:Response,operation:str,site_id:str,requested_launch_id:str):
         cycle=check(request,response,operation,site_id,requested_launch_id,("site_id","requested_launch_id"))
+        if operation == "mr-mesh-link":
+            cycle.recover_stopped_for_status()
         return {"site_id":site_id,"launch_id":launch_id,**cycle.snapshot()}
     @app.post(path+"/stop")
     def stop(request:Request,response:Response,operation:str,site_id:str,requested_launch_id:str,cycle_id:str):
