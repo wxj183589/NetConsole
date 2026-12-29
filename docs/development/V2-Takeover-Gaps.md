@@ -16,7 +16,7 @@
 | P0-06 | 交换机、LLDP、轨旁 AP 和光衰真实闭环 | F | src/netconsole/services/switch_lldp_v2.py；src/netconsole/services/trackside_ap_* | 真实设备身份、端口、LLDP、双侧光衰和全站批量操作一致 | PARTIAL。F103（fd8d66f7d）在正式轨旁 AP 状态汇总核验 LLDP Raw，并在身份歧义计算中保留被拒观察的 MAC。 |
 | P0-07 | History/Raw 全业务消费者闭环 | B/E | src/netconsole/services/raw_capture.py；src/netconsole/services/history_export_service.py；src/netconsole/application/rail_transit/v2_machine_transfer.py；apps/desktop_renderer/src/components/ground-unattended/GroundNativeCombinedHistory.vue；apps/desktop_renderer/src/views/devices/V2CollectionHistoryPanel.vue；apps/desktop_renderer/src/views/rail-transit/QuickPingPage.vue；apps/desktop_renderer/src/views/rail-transit/NativeVehicleHistoryTimeline.vue | 失败、取消、重试和恢复结果保留 Raw，并可在正式入口按精确任务/采集身份查询、回放和导出 | PARTIAL。B076 Raw 保存（源 `3db5eb19e`，主线 `5620c8388`）及 B077 精确 admission 恢复（源 `1daf73dec`、主线 `5bb069212` 代码树一致）已进入主线。B081（`1deddd6f7`）通过专用 probe 端点按任务、采集会话、探测序号、采集启动身份和回执摘要读取车辆 Quick Ping Raw。B082（`2edfb8b54`）按操作、设备、地址、角色、任务、会话和回执读取原生 MR Raw。B083（源 `c6b70e4f8`，主线 `505e3ef0e`）在车辆时间线筛选或分页变化时取消失效请求并丢弃过期页和 Raw 响应。B085（主线 `adb84d674`）在地面组合时间轴从 AP marker 精确读取 Raw。C082（主线 `e49183f79`）支持保存已取消 AC 资源的 Raw 回执，并在写出前核对任务会话身份。B089（`3b9f082d6`）通过精确探针端点预览地面组合历史中的 Quick Ping Raw，切换范围时取消旧请求。E093（`0479e7053`）统一归档 MR Channel Busy 的查询、分页与 XLSX 半开窗。B090（`3b191a2d9`）清理失效的 Heartbeat 历史 Raw 及在途响应。C084（`2b3f67d80`）补任务中心 AC 连接记录 Raw 回显。B086（`47e17b13d`）已进入主线并支持按运行与接收时间导出停机副本 Heartbeat。全来源覆盖、导出闭环和现场仍待验证。B095（072d2b66e）为地面 Heartbeat 历史回放接入精确回执及 Raw 负载摘要校验，区分原生采集、Machine Return 和副本证据。 |
 | P0-08 | Electron 正式入口覆盖成熟业务 | D/E/F | apps/desktop_electron；apps/desktop_renderer/src/views | 设备、采集、任务、历史、诊断、导出、MR/MESH 通过正式 Electron 入口可用 | PARTIAL |
-| P0-09 | Windows 实机与安装升级 | RC/D | apps/desktop_electron；scripts/packaging | Portable、NSIS、首次安装、升级、卸载和用户数据保护完成验证 | NOT VERIFIED |
+| P0-09 | Windows 实机与安装升级 | RC/D | apps/desktop_electron；scripts/packaging | Portable、NSIS、首次安装、升级、卸载和用户数据保护完成验证 | NOT VERIFIED。ROG 现有 Windows 解包候选的 Product、Backend 和 Renderer 元数据绑定 `77890dd018894c4ef64957aefb6802468f822bf5`。以下主线切片仅有源码级定向验收。当前主线的正式 Windows 包、GUI、安装升级与现场验证待完成。 |
 | P0-10 | V1 历史数据受控读取和未来导入边界 | B/RC | scripts/storage/build_v1_v2_history_import_plan.py；tests/storage/test_build_v1_v2_history_import_plan.py；docs/development/V1-Data-Preservation-Plan.md | 来源身份、目标整数身份和可重复导入计划可审查；历史数据批量导入保持暂缓 | PARTIAL；不读取/迁移生产历史数据；原始资产实物清单、来源身份盘点与受控导入计划验收尚未完成 |
 | P0-11 | 全来源无人值守与 Heartbeat Current/计划恢复 | A（计划生命周期）；B（Current） | src/netconsole/backend/v2_product_runtime_admission.py；src/netconsole/backend/v2_product_runtime_heartbeat_recovery.py；src/netconsole/backend/v2_product_runtime_resident_plan.py；src/netconsole/backend/v2_persistent_unattended.py；src/netconsole/repositories/v2_persistent_heartbeat_facts.py；src/netconsole/backend/v2_persistent_catalog.py；tests/test_v2_product_runtime_resident_plan.py；tests/test_v2_product_runtime_heartbeat.py；tests/test_v2_saved_unattended_plan_route.py；tests/test_v2_unattended_cycle_owner.py；tests/test_v2_product_runtime_syslog.py | Heartbeat 常驻计划和 Scheduler lease 在进程重启后按精确身份恢复；各来源计划通过统一生命周期控制，并保留 Task/Raw/Current/History 证据 | PARTIAL。A082 常驻计划生命周期与 A089 预检后恢复认领已有主线证据。A090（`e17dab18f`）在失败续轮中保留精确本地停止入口；合入后定向 27 Python、4 Renderer 测试通过。A094（`f5e014cfe`）仅停止本 Ground 计划持有的 MR/MESH cycle ID，并按该 ID 核验排空。B090（`3b191a2d9`）保护切换历史范围后的 Heartbeat Raw 预览。A095（`0db368fe5`）已进入主线并恢复未派发任务的取消排空。全来源统一生命周期、真实设备与长稳仍待完成 |
 | P0-12 | V1 配置 `save force` 受控能力进入 V2 Product | D | V1 `ConfigCollectionWebService` → `config_web_save_force` → `ConfigLifecycleService`；V2 `device_command_profile_service.py`、`v2_config_snapshot_schema.py`、`v2_persistent_collection_tasks.py`、`apps/desktop_electron/scripts/persistent-catalog-launch.mjs`；对应 `tests/test_device_command_profile_service.py`、`tests/test_v2_config_snapshot_schema.py`、`tests/test_v2_persistent_collection_tasks.py`、`apps/desktop_electron/scripts/persistent-catalog-launch.test.mjs` | 已声明支持类型的正式能力范围和设备角色经核实，Product 页面、Owner、Task/History/Raw 与现场写入闭环完成 | PARTIAL。V1 最多 50 台 H3C 调试范围设备，预览与确认单次消费，设备间可取消并记录检查点，命令结果保留 Raw 审计。D083（主线 `74bd6bf42`）已将受控保存接入 Electron Owner；主线 Product Profile 精确登记 H3C Comware V7/V9 与 AC、交换机、MR 角色组合的六个 `config-save-force` profiles（见 `device_command_profile_service.py`）。配置快照升级、Tasks/History、精确尝试 Raw 和 `UNCONFIRMED` 终态已有主线证据，保存动作不采集 Facts。D084 Product 页面、IPC 与结构化超时排空恢复，以及 D085 旧站点 V2 Schema 升级入口已进入主线。Windows 与真实设备写入仍待验收。 |
@@ -77,6 +77,22 @@
 
 A112 已进入主线 `9af0632f8`，对应 P0-03、P0-05，均为 PARTIAL。[地面无人值守入口](../../apps/desktop_renderer/src/views/rail-transit/GroundNativeEntry.vue)可从当前窗口手工启停 AC 资源周期，[AC 资源 Owner](../../src/netconsole/backend/v2_product_runtime_ac_resources.py)在周期等待和停机未确认时拒绝单次采集准备，已有单次准备也会阻止地面周期准入。排空确认后可重新准备。[运行时用例](../../tests/test_v2_product_runtime_ac_resources.py)核验两轮 Task、Raw 和 History，拒绝请求时无新增 Task 或 Raw，已保存计划仍拒绝 AC 资源目标。Windows GUI、真实设备和现场长稳待验。
 
+### 交换机保存计划与采集恢复
+
+通过 GitHub 回读核对至 `nc-v2@78ae18539f30d3867afa4ac0e83b4c8b05b52c72`。以下为对应提交的定向结果，关联缺口仍为 PARTIAL。
+
+| 切片 | 主线提交 | 正式调用与定向证据 |
+| --- | --- | --- |
+| B127 | `1411e9a17` | P0-03、P0-07。[Ground 常驻计划](../../src/netconsole/backend/v2_product_runtime_resident_plan.py)经原启动关闭凭证核验后，允许 Quick Ping、Heartbeat、Syslog 混合计划从已认领的中断状态继续，保留原 Syslog Raw。[Python 定向验收](../../tests/test_v2_product_runtime_resident_plan.py) 26 项通过。旧构建无法解释新增的重复认领转换，正式产品升级与回退矩阵待验。 |
+| E130 | `68e2421f8` | P0-07。[任务历史仓储](../../src/netconsole/repositories/v2_persistent_collection_tasks.py)在原生退出已确认且原任务、会话与回执匹配时，允许从任务中心及闭合副本回读 MR 切换历史和 Channel Busy 的失败 Raw。[Python 定向验收](../../tests/test_v2_persistent_mr_mesh_link.py) 14 项、Renderer 4 项通过。 |
+| F128 | `faf143181` | P0-03、P0-04、P0-06。Static 15 保存并冷读有序交换机 LLDP 和端口目标，经[目标端点复核](../../src/netconsole/backend/v2_ground_switch_cycle.py)后可在 Ground 显式启动。[自动常驻恢复](../../src/netconsole/backend/v2_product_runtime_resident_plan.py)仍拦截含交换机目标的计划。[Python 定向验收](../../tests/test_v2_saved_unattended_plan_route.py) 57 项、Electron 13 项、Renderer 58 项与 Vue 类型检查通过。 |
+| A123 | `e48e589bc` | P0-03、P0-06。[Ground 停止入口](../../src/netconsole/backend/v2_persistent_catalog.py)续停时根据最新排空凭证结算原交换机轮次。[Python 定向验收](../../tests/test_v2_ground_switch_launch.py) 19 项通过，覆盖端点、错误代次和混合 Heartbeat。 |
+| D117 | `57d035a64` | P0-03、P0-04。[配置批采预检](../../src/netconsole/backend/v2_product_config_batch.py)将已确认地址传到共享准备入口，凭据核验期间 CSV 改绑会在分配 Task、会话、来源绑定及 Raw 之前拒绝旧地址，也不会发 SSH。[Python 定向验收](../../tests/test_v2_product_config_batch.py) 8 项通过。AC/MESH 聚合计数另有基线失败，本切片未重跑该用例。 |
+| E125 | `5f98b1701` | P0-07。[正式 MR 页面](../../apps/desktop_renderer/src/views/rail-transit/NativeMrRealtimeWorkspace.vue)续页失败后保留同一会话的上一已核证页，可用原轮次游标重试。切站取消旧请求。[Renderer 定向验收](../../apps/desktop_renderer/src/views/rail-transit/NativeMrRealtimeWorkspace.integration.test.ts) 4 个文件 36 项通过，Vue 类型检查通过。 |
+| C114 | `78ae18539` | P0-05、P0-16。[FIT-AP 接入事件投影](../../src/netconsole/application/rail_transit/v2_fit_ap_snapshot_events.py)在前一或当前快照存在共享物理 MAC 时，标记身份冲突并跳过该状态事件，原 Raw 仍可下载。[Python 定向验收](../../tests/test_v2_persistent_fit_ap_resources.py) 58 项通过。 |
+
+V2 仍需完成全来源无人值守、真实设备和数据、Windows 正式安装与 GUI、长稳验收。V1 现场停用、末次采集和写入待核验，批量历史导入继续暂缓。
+
 ## 历史验证记录
 
 - 早期候选基线 11-file suite 为 393 passed、11 failed，11 项失败在固定干净 aa9 基线的相同节点复现。F087 定向为 167 passed、1 skipped，Renderer 4 files 为 10 passed，vue-tsc PASS。
@@ -94,7 +110,7 @@ A112 已进入主线 `9af0632f8`，对应 P0-03、P0-05，均为 PARTIAL。[地�
 
 ## 当前最高优先级
 
-1. 先完成 P0-01、P0-02、P0-03 和 P0-04 的生产调用链。
-2. 同步推进 P0-05、P0-06 和 P0-07 的真实设备与证据闭环。
-3. 完成 P0-08、P0-09 并记录 V2 独立接管和 V1 现场停用的核验结果。
-4. P0-10 保持接口和来源身份准备，不把批量导入作为当前研发门禁。
+1. 优先完成统一采集引擎和 Owner/Scheduler，再验收四库跨域一致性。对应清单 P0-03、P0-04。
+2. 依次推进基础业务、MESH/MR 采集与回放、AC/FIT-AP 接入事件和全来源无人值守，按本清单对应业务缺口验收。
+3. 主体业务成熟后推进正式产品与 Windows 验收，最后完善车辆质量指标和报表。
+4. P0-10 保留历史来源身份与接口准备，批量导入继续暂缓。

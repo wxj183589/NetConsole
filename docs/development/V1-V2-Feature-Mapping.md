@@ -2,7 +2,7 @@
 
 ## 盘点基线
 
-- 盘点日期：2026-12-28。
+- 首次盘点日期为 2026-12-28。本轮复核日期为 2026-12-29，GitHub 主线证据截至 `78ae18539f30d3867afa4ac0e83b4c8b05b52c72`。
 - V2 正式仓库：D:/study/NetConsole-Workspace/NetConsole。
 - V2 正式主线为 `nc-v2`。本轮源码原盘点基线为 `nc-v2@c81b6adf53109bd6c37b2ec0a1c604ff6a0581f0`。C086 和 E097 已按本地与 GitHub 独立回读一致的 `nc-v2@67340cf6407aaedf848517aad34b8a9d3e2160f5` 补录。F103、A100、B095 的本轮证据按 nc-v2@9600cd0aca37d743aeee77709f803bdefb8d2aff 核对。V2 产品版本以 `src/netconsole/core/version.py` 的 `V2_PRODUCT_VERSION` 为准。
 - V2 是唯一正式产品。V1 已按产品决策退出研发和生产使用范围，仅保留历史参考和归档。现场 V1 进程停用、末次采集和写入未核验。以下接管状态依据核对基线，历史结果保留原验证范围。新增主线调用链证据见 [P0 缺口清单](V2-Takeover-Gaps.md)。
@@ -54,7 +54,7 @@ V1 代码仅作为只读参考。D:/NetConsoleData-dev 与 D:/NetConsoleData-dev
 
 ## 当前判断
 
-- 本次核对 Ground 排空、Channel Busy、Heartbeat、设备配置保存与诊断升级、轨旁 AP XLSX 、FIT-AP 连接记录与车辆通信质量历史。各切片的调用链及原验证范围见 [V2 接管缺口清单](V2-Takeover-Gaps.md#本轮主线证据)。现场验收等级沿用各业务记录。
+- 矩阵 21 项业务中，16 项为 B、5 项为 C，A 为 0。另有 1 项 G 类归档资产。本轮新增证据覆盖 Ground 采集恢复、交换机保存计划和显式启停、MR 历史与失败 Raw、配置批采身份和 FIT-AP 接入事件，业务评级未变化。Windows 制品和现场边界见 [V2 接管缺口清单](V2-Takeover-Gaps.md)。
 - Quick Ping Raw 保存与 checkpoint recovery 已进入正式调用链，恢复时精确核验 collection admission。AP 时间轴 Raw 与 AC 资源取消 Raw 已有主线入口和定向验证；History/Raw 全业务消费者、统一时间轴和导出闭环仍未完成。
 - P0-19 目标组织 org_id 读回校验已修复；工程属性显式清除、真实 CSV 分布/权限及历史批量数据接入仍未完成。
 - 全来源无人值守、轨旁光衰全链路、其他 V1 MR 指标、车辆多来源回放及 Windows、真实设备、长稳仍有缺口。V1 历史数据批量导入继续暂缓，无需等待该项启动 P0 接管。
@@ -66,4 +66,5 @@ V1 代码仅作为只读参考。D:/NetConsoleData-dev 与 D:/NetConsoleData-dev
 - E117（`a7e1d6279`）交付 MR Owner 和 Repository 的原周期、端点顺序、激活前发布门禁和终态证据读取。正式复验 12 项通过。A114 已将这些能力接入 Ground 正式保存计划。相关实现见 [MR 周期 Owner](../../src/netconsole/backend/v2_product_mesh_cycle.py) 和 [MR 会话仓储](../../src/netconsole/repositories/v2_online_mr_sessions.py)。
 - A114（`db7e1efa0`）已在 Ground 正式入口接通 MR 保存计划、激活、停止排空及冷恢复。正式复验 5 项通过，覆盖单 MR、双 MR 和双 MR 加 Heartbeat。缺原关闭凭证或 History 不一致时保持原计划并阻断自动续采。真实 MR、Windows 和长稳仍待验收。相关实现见 [Ground 正式入口](../../src/netconsole/backend/v2_persistent_catalog.py) 和 [主线定向用例](../../tests/test_v2_product_runtime_resident_plan.py)。
 - E119（`8c6c72687`）在 SQLite 写锁解除后，按原 admission 重试未派发 MR 任务的取消，并以 Tasks 和 History 的终态证据确认排空。相关实现见 [MR 运行时 Owner](../../src/netconsole/backend/v2_product_runtime_mesh.py)。
-- F122（`75848ec83`）交付 Ground 交换机周期适配。F123（`3d7652f4e`）在写入来源绑定前重新核对预检端点，拒绝已漂移的设备地址。F124（`5afe76ecb`）已在正式 Ground 界面及启动接口接通 LLDP 与端口采集，覆盖独立交换机周期及与 MR、Heartbeat 混合运行。定向用例验证原任务与会话的 Raw 回执可回读，旧代次停止请求被拒绝，原 SSH 排空未确认时保持停止待确认，确认后才返回已停止。交换机选择仅限本次启动，冷恢复、真实设备、Electron GUI 和长稳仍待验收。见 [交换机周期适配](../../src/netconsole/backend/v2_ground_switch_cycle.py) 和 [正式入口定向用例](../../tests/test_v2_ground_switch_launch.py)。
+- F122（`75848ec83`）交付 Ground 交换机周期适配。F123（`3d7652f4e`）在写入来源绑定前重新核对预检端点，拒绝已漂移的设备地址。F124（`5afe76ecb`）已在正式 Ground 界面及启动接口接通 LLDP 与端口采集，覆盖独立交换机周期及与 MR、Heartbeat 混合运行。定向用例验证原任务与会话的 Raw 回执可回读，旧代次停止请求被拒绝，原 SSH 排空未确认时保持停止待确认，确认后才返回已停止。F124 当时的交换机选择仅限本次启动。见 [交换机周期适配](../../src/netconsole/backend/v2_ground_switch_cycle.py) 和 [正式入口定向用例](../../tests/test_v2_ground_switch_launch.py)。
+- F128（`faf143181`）保存并冷读交换机 LLDP 和端口目标，经端点复核可显式启动。A123（`e48e589bc`）在续停时按原排空凭证结算轮次。含交换机目标的计划仍拦截自动常驻恢复，B127 的探测和 Syslog 中断续跑能力仅覆盖其已核实的混合来源。真实设备、Electron GUI 和全来源长稳待验收。见 [本轮主线证据](V2-Takeover-Gaps.md#交换机保存计划与采集恢复)。
