@@ -23,6 +23,13 @@ export interface AcResourceBatchStatus {
   items: AcResourceBatchItem[]
 }
 
+export interface PriorAcResourceBatchStatus extends AcResourceBatchStatus {
+  batch_id: string
+  batch_launch_id: string
+  status: 'completed' | 'partial' | 'drain_unconfirmed'
+  selected_count: number
+}
+
 interface BatchScope { siteId: IntegerWireId; launchId: string }
 
 function id(value: unknown): value is IntegerWireId {
@@ -63,6 +70,38 @@ export async function getAcResourceBatch(scope: BatchScope, signal?: AbortSignal
   return check(scope, await apiRequest<AcResourceBatchStatus>(
     `/api/v2/integer/catalog/ac-fit-ap-resources/batch/status?${query}`, { signal, coalesce: false },
   ), expectedBatchId)
+}
+
+export async function getPriorAcResourceBatchForTask(scope: BatchScope, target: {
+  taskId: IntegerWireId; sessionId: IntegerWireId; acId: IntegerWireId; addressId: IntegerWireId; role: 'PRIMARY' | 'BACKUP';
+}, signal: AbortSignal): Promise<PriorAcResourceBatchStatus> {
+  const integers = [scope.siteId, target.taskId, target.sessionId, target.acId, target.addressId]
+  if (!integers.every(id) || !/^[0-9a-f]{32}$/.test(scope.launchId)) throw new Error('AC/FIT-AP 历史批量范围无效')
+  const query = new URLSearchParams({ site_id: String(scope.siteId), requested_launch_id: scope.launchId,
+    task_id: String(target.taskId), session_id: String(target.sessionId) })
+  const batch = await apiRequest<PriorAcResourceBatchStatus>(
+    `/api/v2/integer/catalog/ac-fit-ap-resources/batch/status?${query}`, { signal, coalesce: false },
+  )
+  signal.throwIfAborted()
+  check(scope, batch)
+  const selected = batch.items.filter(item => String(item.task_id) === String(target.taskId)
+    && String(item.session_id) === String(target.sessionId))
+  const drainUnconfirmed = batch.items.some(item => item.state === 'drain_unconfirmed')
+  if (typeof batch.batch_id !== 'string' || typeof batch.batch_launch_id !== 'string'
+    || !/^[0-9a-f]{32}$/.test(batch.batch_launch_id) || batch.batch_launch_id === scope.launchId
+    || !['completed', 'partial', 'drain_unconfirmed'].includes(batch.status)
+    || (batch.status === 'drain_unconfirmed') !== drainUnconfirmed
+    || !Number.isInteger(batch.selected_count) || batch.selected_count < batch.items.length || batch.selected_count > 1000
+    || (batch.status === 'completed' && (batch.selected_count !== batch.items.length
+      || batch.items.some(item => item.state !== 'observed' && item.state !== 'raw_only')))
+    || batch.items.some(item => !item.task_id || !item.session_id
+      || !['observed', 'raw_only', 'failed', 'cancelled', 'drain_unconfirmed'].includes(item.state)
+      || (item.state === 'drain_unconfirmed' && (item.fact_count !== null || item.raw_receipt_sha256 !== null)))
+    || selected.length !== 1 || String(selected[0]?.ac_id) !== String(target.acId)
+    || String(selected[0]?.address_id) !== String(target.addressId) || selected[0]?.role !== target.role) {
+    throw new Error('AC/FIT-AP 历史批量证据与所选任务不一致')
+  }
+  return batch
 }
 
 export async function stopAcResourceBatch(scope: BatchScope, batchId: string, signal?: AbortSignal): Promise<AcResourceBatchStatus> {

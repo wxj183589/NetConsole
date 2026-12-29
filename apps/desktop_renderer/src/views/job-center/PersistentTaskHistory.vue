@@ -8,6 +8,7 @@ import { getIntegerQuickPingHistory, integerQuickPingIdText, quickPingHistoryTar
 import { validateQuickPingHistoryFacts } from '../devices/v2QuickPingHistoryChart'
 import { scopedDeviceArchiveRoute } from '../devices/deviceInventoryIdentity'
 import { readNativeConfigContent, type NativeConfigContent } from '../../api/v2ConfigSnapshot'
+import { getPriorAcResourceBatchForTask, type PriorAcResourceBatchStatus } from '../../api/v2AcResourceBatch'
 
 const props = defineProps<{siteId: string; launchId: string; copyReadonly?: boolean; closedRawReplay?: boolean}>()
 const operation = ref<keyof typeof taskHistoryOperations | ''>('')
@@ -33,6 +34,21 @@ function clearPortHistory(){portRequest?.abort();portRequest=undefined;portHisto
 const configContent=ref<NativeConfigContent>(),configError=ref(''),configLoading=ref(false)
 let configRequest:AbortController|undefined
 function clearConfigContent(){configRequest?.abort();configRequest=undefined;configContent.value=undefined;configError.value='';configLoading.value=false}
+const priorAcBatch = ref<PriorAcResourceBatchStatus>()
+const priorAcBatchLoading = ref<PersistedTaskRow>()
+const priorAcBatchError = ref('')
+let priorAcBatchRequest: AbortController | undefined
+const priorAcBatchStatusLabels = { completed: '已完成', partial: '部分结果', drain_unconfirmed: '排空未确认' }
+const priorAcBatchItemLabels: Partial<Record<PriorAcResourceBatchStatus['items'][number]['state'], string>> = {
+  observed: '已确认', raw_only: '仅原始数据', failed: '失败', cancelled: '已取消', drain_unconfirmed: '排空未确认',
+}
+function clearPriorAcBatch() {
+  priorAcBatchRequest?.abort()
+  priorAcBatchRequest = undefined
+  priorAcBatch.value = undefined
+  priorAcBatchLoading.value = undefined
+  priorAcBatchError.value = ''
+}
 const acConnectionCommand = 'display wlan ap all connection-record'
 const acSwitchOverCommand = 'display wlan ap statistics switch-over-record'
 const acConnectionPreviewLimit = 8192
@@ -57,6 +73,7 @@ function clearAcConnection() {
 let generation=0
 let active: AbortController | undefined
 function reset() {
+  clearPriorAcBatch()
   clearAcConnection()
   clearPortHistory();clearConfigContent();generation++;savingRaw.value=rawNotice.value='';quickPingRawReceipts.value={};loadingQuickPingRaw.value=''
   active?.abort()
@@ -74,6 +91,7 @@ function selectedTime() {
   return {kind:timeKind.value,from:from.toISOString(),before:before.toISOString()}
 }
 async function query(cursor:IntegerWireId | null, direction:'first'|'next'|'previous') {
+  clearPriorAcBatch()
   clearAcConnection()
   clearPortHistory();clearConfigContent();generation++;rawNotice.value='';savingRaw.value='';quickPingRawReceipts.value={};loadingQuickPingRaw.value=''
   active?.abort()
@@ -110,6 +128,35 @@ function selectTarget(row:PersistedTaskRow, exactAddress:boolean) {
   reset();void query(null,'first')
 }
 function clearTarget(){target.value=undefined;targetLabel.value='';reset();void query(null,'first')}
+function canReadPriorAcBatch(row: PersistedTaskRow) {
+  return !props.copyReadonly && !props.closedRawReplay && row.operation === 'AC_FIT_AP_RESOURCES'
+    && row.device_id !== null && row.address_id !== null && row.role !== null
+}
+async function openPriorAcBatch(row: PersistedTaskRow) {
+  const scope = { siteId: props.siteId, launchId: props.launchId }
+  const scopeMatches = () => {
+    const runtime = getRuntimeConfig().integerPersistentReadOnly
+    return runtime?.siteId === scope.siteId && runtime.launchId === scope.launchId
+      && props.siteId === scope.siteId && props.launchId === scope.launchId
+  }
+  if (!canReadPriorAcBatch(row) || !rows.value.includes(row) || !scopeMatches() || loading.value
+    || row.device_id === null || row.address_id === null || row.role === null) return
+  clearPriorAcBatch()
+  const request = priorAcBatchRequest = new AbortController()
+  const current = () => priorAcBatchRequest === request && !request.signal.aborted
+    && scopeMatches() && canReadPriorAcBatch(row) && rows.value.includes(row)
+  priorAcBatchLoading.value = row
+  try {
+    const batch = await getPriorAcResourceBatchForTask(scope, {
+      taskId: row.task_id, sessionId: row.session_id, acId: row.device_id, addressId: row.address_id, role: row.role,
+    }, request.signal)
+    if (current()) priorAcBatch.value = batch
+  } catch {
+    if (current()) priorAcBatchError.value = '所选任务的跨启动 AC 批次证据不可用。'
+  } finally {
+    if (priorAcBatchRequest === request) priorAcBatchLoading.value = undefined
+  }
+}
 async function openPortHistory(row:PersistedTaskRow) {
   if(props.copyReadonly||loading.value||!rows.value.includes(row))return
   clearPortHistory();const request=portRequest=new AbortController()
@@ -309,6 +356,8 @@ onDeactivated(leave)
         <td>{{displayTime(row.admitted_at_ns)}}<small v-if="row.first_probe_received_at">首条探测：{{row.first_probe_received_at}}</small></td>
         <td>{{displayTime(row.completed_at_ns)}}<small v-if="row.last_probe_received_at">末条探测：{{row.last_probe_received_at}}</small></td>
         <td v-if="!copyReadonly||closedRawReplay">
+          <el-button v-if="canReadPriorAcBatch(row)" data-testid="v2-task-ac-prior-batch" :disabled="loading||priorAcBatchLoading===row"
+            :loading="priorAcBatchLoading===row" @click="openPriorAcBatch(row)">查看跨启动批次</el-button>
           <el-button v-if="canReadAcConnection(row)" data-testid="v2-task-ac-connection-raw" :disabled="loading||acConnectionLoading===row"
             :loading="acConnectionLoading===row" @click="openAcConnection(row)">查看 AC 连接与切换回显</el-button>
           <template v-if="!copyReadonly"><el-button v-if="!closedRawReplay&&row.operation==='CONFIG_SNAPSHOT'&&row.state==='COMPLETED'&&row.outcome==='OBSERVED'&&row.fact_count===2&&row.raw_receipt_sha256&&row.device_id!==null&&row.address_id!==null&&row.role!==null" data-testid="v2-task-config-facts" :disabled="loading||configLoading" :loading="configLoading" @click="openConfigSnapshot(row)">查看配置 Facts</el-button><el-button v-if="!closedRawReplay&&row.operation==='SWITCH_PORT_INVENTORY'&&row.state==='COMPLETED'&&row.outcome==='OBSERVED'&&row.raw_receipt_sha256" data-testid="v2-task-switch-port-facts" :disabled="loading||portLoading" @click="openPortHistory(row)">查看端口明细</el-button><el-button v-if="!closedRawReplay&&row.operation==='SWITCH_LLDP'&&row.state==='COMPLETED'&&row.outcome==='OBSERVED'&&row.raw_receipt_sha256" data-testid="v2-task-switch-lldp-neighbors" :disabled="loading||portLoading" @click="openPortHistory(row)">查看 LLDP 邻居</el-button></template><el-button v-if="row.raw_receipt_sha256" data-testid="v2-persisted-task-raw" :disabled="loading||!!savingRaw" :loading="savingRaw===String(row.task_id)" @click="saveRaw(row)">{{row.operation==='SYSLOG'?'校验并保存完整原始封段':row.state==='CANCELLED'?'校验并保存已取消任务 Raw':'校验并保存 Raw'}}</el-button><template v-else-if="!closedRawReplay&&row.operation==='QUICK_PING'&&row.state==='COMPLETED'&&row.quick_ping_fact_evidence==='COMMITTED_HISTORY'"><el-button v-if="!quickPingRawReceipts[String(row.session_id)]" data-testid="v2-quick-ping-raw-receipts" :disabled="loading||!!loadingQuickPingRaw||!!savingRaw" :loading="loadingQuickPingRaw===String(row.session_id)" @click="loadQuickPingRawReceipts(row)">查看探测 Raw</el-button><el-button v-for="receipt in quickPingRawReceipts[String(row.session_id)]||[]" :key="receipt.sequence" :data-testid="`v2-quick-ping-raw-${receipt.sequence}`" :disabled="loading||!!savingRaw" :loading="savingRaw===`${row.session_id}:${receipt.sequence}`" @click="saveQuickPingRaw(row,receipt)">保存探测 {{receipt.sequence+1}} Raw</el-button></template><span v-else>未登记可核证 Raw</span></td>
@@ -317,6 +366,19 @@ onDeactivated(leave)
     <p v-else-if="loaded">本页没有匹配记录。{{next!==null?'可继续查询下一页。':''}}</p>
     <p v-if="portError" role="alert">{{portError}}</p>
     <p v-if="configError" role="alert">{{configError}}</p>
+    <p v-if="priorAcBatchError" role="alert">{{priorAcBatchError}}</p>
+    <section v-if="priorAcBatch" data-testid="v2-task-ac-prior-batch-detail">
+      <h4>AC/FIT-AP 历史批次</h4>
+      <el-button @click="clearPriorAcBatch">关闭批次</el-button>
+      <p>{{priorAcBatchStatusLabels[priorAcBatch.status]}} · 已登记 {{priorAcBatch.items.length}} / {{priorAcBatch.selected_count}} 个选中目标</p>
+      <table class="history-table">
+        <thead><tr><th>AC</th><th>采集地址</th><th>任务 / 会话</th><th>状态</th></tr></thead>
+        <tbody><tr v-for="item in priorAcBatch.items" :key="item.ac_id">
+          <td>{{item.ac_id}}</td><td>{{item.address}} · {{item.role === 'BACKUP' ? '备用' : '主用'}}</td>
+          <td>{{item.task_id}} / {{item.session_id}}</td><td>{{priorAcBatchItemLabels[item.state]}}</td>
+        </tr></tbody>
+      </table>
+    </section>
     <p v-if="acConnectionError" role="alert">所选 AC 任务的连接记录原始回显无法核实。</p>
     <section v-if="acConnectionPreview" data-testid="v2-task-ac-connection-preview">
       <h4>AC 连接记录原始回显</h4>
